@@ -38,6 +38,7 @@ spec:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
       labels:
         {{- include "nvsentinel.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/part-of: nvsentinel
     spec:
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:

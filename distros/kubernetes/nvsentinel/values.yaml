@@ -714,6 +714,9 @@ nodeConditionCleanup:
 # See values-postgresql.yaml for a complete PostgreSQL configuration example
 postgresql:
   enabled: false
+  # Selected by the metrics-access NetworkPolicy, which matches on this label.
+  commonLabels:
+    app.kubernetes.io/part-of: nvsentinel
 
 # PodMonitor configuration for Prometheus Operator
 # Disable this if using standard Prometheus with annotations instead

@@ -117,6 +117,9 @@ mongodb:
       tag: "2.5.2"
       pullPolicy: IfNotPresent
 
+  # Selected by the metrics-access NetworkPolicy, which matches on this label.
+  podLabels:
+    app.kubernetes.io/part-of: nvsentinel
   global:
     imagePullSecrets: []
   image:
@@ -375,6 +378,9 @@ psmdbVersion: ""
 validateDeployedCrVersion: false
 
 psmdb-operator:
+  # Selected by the metrics-access NetworkPolicy, which matches on this label.
+  podLabels:
+    app.kubernetes.io/part-of: nvsentinel
   nodeSelector: {}
   tolerations: []
 
@@ -385,6 +391,9 @@ psmdb-db:
     rs0:
       name: rs0
       size: 3
+      # Selected by the metrics-access NetworkPolicy, which matches on this label.
+      labels:
+        app.kubernetes.io/part-of: nvsentinel
       # Must match mongodb-store.oplogSizeMB. The operator merges this into
       # mongod.conf. Overriding this block replaces the whole string; on an
       # IPv6 cluster, a custom string must also set net.ipv6: true.
