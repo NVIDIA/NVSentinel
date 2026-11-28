@@ -34,6 +34,7 @@ func TestNewDeviceFilter_GPUDefault_ListsResourceNamesAndDriver(t *testing.T) {
 	filter := newDeviceFilter(modeltest.GPUEntityTypes())
 	assert.Equal(t, map[string]bool{"nvidia.com/gpu": true, "nvidia.com/pgpu": true}, filter.resourceNames)
 	assert.Equal(t, map[string]string{model.GPUDRADriverName: "uuid"}, filter.attributeByDriver)
+	assert.Equal(t, map[string]string{"nvidia.com/gpu": "::", "nvidia.com/pgpu": "::"}, filter.separatorByResource)
 }
 
 func TestAttributeValue_QualifiedAndUnqualifiedNames(t *testing.T) {

@@ -26,7 +26,7 @@ func GPUEntityTypes() model.PartialRemediationEntityTypes {
 	return model.PartialRemediationEntityTypes{
 		model.GPUUUIDEntityType: {
 			Devices: []model.PartialRemediationDevice{
-				{ResourceNames: []string{"nvidia.com/gpu", "nvidia.com/pgpu"}},
+				{ResourceNames: []string{"nvidia.com/gpu", "nvidia.com/pgpu"}, ReplicaSeparator: "::"},
 				{
 					Driver:               model.GPUDRADriverName,
 					DeviceClasses:        []string{model.GPUDRADriverName},

@@ -113,6 +113,7 @@ global:
     GPU_UUID:
       devices:
         - resourceNames: ["nvidia.com/gpu", "nvidia.com/pgpu"]
+          replicaSeparator: "::"
         - driver: gpu.nvidia.com
           deviceClasses: ["gpu.nvidia.com"]
           entityValueAttribute: uuid
@@ -120,7 +121,7 @@ global:
 ```
 
 - Each key is an entity type of health events, such as `GPU_UUID`.
-- `devices` lists how pods get a device of that type. A device-plugin entry sets `resourceNames`, the exact resource names that pods request. A DRA entry sets `driver`, the name that the kubelet reports for an allocated device, `deviceClasses`, the DeviceClass names that pods use in their claims, and `entityValueAttribute`, the ResourceSlice attribute whose value health events report for the device. One entry cannot set both kinds of fields.
+- `devices` lists how pods get a device of that type. A device-plugin entry sets `resourceNames`, the exact resource names that pods request. A DRA entry sets `driver`, the name that the kubelet reports for an allocated device, `deviceClasses`, the DeviceClass names that pods use in their claims, and `entityValueAttribute`, the ResourceSlice attribute whose value health events report for the device. One entry cannot set both kinds of fields. A device-plugin entry can also set `replicaSeparator`; see [GPU sharing](#gpu-sharing).
 - `scopedActions` lists the actions, built-in or custom, that repair one device of the type. An action can be listed under only one entity type. Any other action drains the full node.
 
 The chart fails the install if an entry breaks these rules, and the node-drainer checks them again when it starts.
@@ -161,6 +162,14 @@ For a health event that has a recorded drain decision, the already-drained check
 global:
   partialDrainEnabled: true
 ```
+
+#### GPU sharing
+
+With GPU sharing in the NVIDIA device plugin, time-slicing or MPS, the plugin reports each replica of a GPU as `<uuid>::<replica>`, such as `GPU-aaaa::0` and `GPU-aaaa::1`. Health events name the GPU by its UUID, `GPU-aaaa`. The default entry sets `replicaSeparator: "::"`, so the pod device mapper records only the part before `::`. A partial drain for `GPU-aaaa` then evicts every pod that uses a replica of that GPU.
+
+A resource name can have only one `replicaSeparator`. Set it only for a device plugin that adds such a suffix. For a plugin whose IDs contain the separator as part of the device ID, leave it empty, which records the IDs as they are. DRA entries cannot set it.
+
+After an upgrade to a chart with this setting, a pod keeps the IDs with the replica suffix in its annotation until the mapper on its node finishes a poll. Until then, a partial drain finds no pod that uses a shared GPU, as before the upgrade.
 
 #### Changing entityValueAttribute
 

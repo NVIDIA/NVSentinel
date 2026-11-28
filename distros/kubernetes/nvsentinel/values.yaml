@@ -273,7 +273,10 @@ global:
   # true. Each key is an entity type of health events. devices lists how pods get
   # a device of that type: a device-plugin entry with resourceNames, or a DRA
   # entry with driver, deviceClasses and entityValueAttribute (the ResourceSlice
-  # attribute whose value health events report). scopedActions lists the actions,
+  # attribute whose value health events report). A device-plugin entry can set
+  # replicaSeparator: with GPU sharing (time-slicing or MPS) the NVIDIA device
+  # plugin reports each replica as <uuid>::<n>, and the pod device mapper records
+  # only the part before "::". scopedActions lists the actions,
   # built-in or custom, that repair one device of the type; node-drainer drains
   # only the pods that use that device for them. An action can be scoped to only
   # one entity type. Add a device type under another key. To stop partial drains
@@ -283,6 +286,7 @@ global:
     GPU_UUID:
       devices:
         - resourceNames: ["nvidia.com/gpu", "nvidia.com/pgpu"]
+          replicaSeparator: "::"
         - driver: gpu.nvidia.com
           deviceClasses: ["gpu.nvidia.com"]
           entityValueAttribute: uuid

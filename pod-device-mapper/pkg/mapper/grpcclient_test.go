@@ -401,3 +401,51 @@ func TestListPodResources_DRALookupFails_ReturnsOtherPodsAndTheError(t *testing.
 		"default/plugin-pod": {Devices: map[string][]string{"nvidia.com/gpu": {"GPU-plugin"}}},
 	}, devicesPerPod)
 }
+
+func TestListPodResources_SharedGPUReplicas_RecordTheGPUOnce(t *testing.T) {
+	// With time-slicing or MPS, the NVIDIA device plugin reports each replica as <uuid>::<n>. Health events
+	// name the GPU by its UUID, so the annotation must hold the UUID for a partial drain to find the pods.
+	client := newTestKubeletGRPCClient(nil, 0, map[string]map[string][]deviceInfo{
+		"shared-a": {
+			"container-1": {
+				{resourceName: "nvidia.com/gpu", id: "GPU-aaaa::0"},
+				{resourceName: "nvidia.com/gpu", id: "GPU-aaaa::3"},
+			},
+			"container-2": {{resourceName: "nvidia.com/gpu", id: "GPU-bbbb::1"}},
+		},
+		"shared-b": {
+			"container-3": {{resourceName: "nvidia.com/gpu", id: "GPU-aaaa::1"}},
+		},
+		"exclusive": {
+			"container-4": {{resourceName: "nvidia.com/gpu", id: "GPU-cccc"}},
+		},
+	})
+
+	devicesPerPod, err := client.ListPodResources()
+	require.NoError(t, err)
+	assert.Equal(t, map[string]*model.DeviceAnnotation{
+		"default/shared-a":  {Devices: map[string][]string{"nvidia.com/gpu": {"GPU-aaaa", "GPU-bbbb"}}},
+		"default/shared-b":  {Devices: map[string][]string{"nvidia.com/gpu": {"GPU-aaaa"}}},
+		"default/exclusive": {Devices: map[string][]string{"nvidia.com/gpu": {"GPU-cccc"}}},
+	}, devicesPerPod)
+}
+
+func TestListPodResources_NoReplicaSeparator_KeepsTheIDs(t *testing.T) {
+	entityTypes := model.PartialRemediationEntityTypes{
+		"ACCEL_SERIAL": {
+			Devices: []model.PartialRemediationDevice{{ResourceNames: []string{"example.com/accel"}}},
+		},
+	}
+	client := newTestKubeletGRPCClient(nil, 0, map[string]map[string][]deviceInfo{
+		"accel-pod": {
+			"container-1": {{resourceName: "example.com/accel", id: "SN::1"}},
+		},
+	})
+	client.filter = newDeviceFilter(entityTypes)
+
+	devicesPerPod, err := client.ListPodResources()
+	require.NoError(t, err)
+	assert.Equal(t, map[string]*model.DeviceAnnotation{
+		"default/accel-pod": {Devices: map[string][]string{"example.com/accel": {"SN::1"}}},
+	}, devicesPerPod)
+}

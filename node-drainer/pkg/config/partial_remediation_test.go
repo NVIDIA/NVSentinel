@@ -41,6 +41,7 @@ const renderedEntityTypes = `
 
     [[partialRemediationEntityTypes.GPU_UUID.devices]]
       resourceNames = ["nvidia.com/gpu", "nvidia.com/pgpu"]
+      replicaSeparator = "::"
 
     [[partialRemediationEntityTypes.GPU_UUID.devices]]
       deviceClasses = ["gpu.nvidia.com"]
