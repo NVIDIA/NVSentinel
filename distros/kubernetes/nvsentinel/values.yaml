@@ -408,6 +408,10 @@ global:
 # The metrics-access network policy restricts ingress to metrics ports only.
 # This can block other services (e.g., cert-manager webhook) when deployed
 # in the same namespace. Set enabled=false to disable the network policy.
+# The policy selects pods labeled app.kubernetes.io/part-of: nvsentinel. When upgrading
+# from a release without that label, a DaemonSet with updateStrategy.type: OnDelete keeps
+# its old, unlabeled pods, and the policy does not restrict them until they are deleted.
+# Delete those pods after the upgrade, as for any other OnDelete change.
 networkPolicy:
   enabled: true
 

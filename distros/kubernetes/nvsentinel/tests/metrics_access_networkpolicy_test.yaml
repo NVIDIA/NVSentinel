@@ -223,3 +223,32 @@ tests:
           value: nvsentinel
       - notExists:
           path: spec.selector.matchLabels["app.kubernetes.io/part-of"]
+
+  - it: keeps part-of nvsentinel when podLabels sets the same key, and renders it once
+    templates:
+      - charts/kubernetes-object-monitor/templates/deployment.yaml
+      - charts/labeler/templates/deployment.yaml
+      - charts/labeler/templates/nvidia-labeler-deployment.yaml
+      - charts/nvcre-certification-monitor/templates/deployment.yaml
+    set:
+      kubernetes-object-monitor.podLabels:
+        app.kubernetes.io/part-of: something-else
+        team: gpu-infra
+      labeler.podLabels:
+        app.kubernetes.io/part-of: something-else
+        team: gpu-infra
+      nvcre-certification-monitor.podLabels:
+        app.kubernetes.io/part-of: something-else
+        team: gpu-infra
+    documentSelector:
+      path: kind
+      value: Deployment
+      matchMany: true
+      skipEmptyTemplates: true
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/part-of"]
+          value: nvsentinel
+      - equal:
+          path: spec.template.metadata.labels.team
+          value: gpu-infra

@@ -334,6 +334,14 @@ mongodb:
 
   arbiter:
     enabled: false
+    # Selected by the metrics-access NetworkPolicy, which matches on this label.
+    podLabels:
+      app.kubernetes.io/part-of: nvsentinel
+
+  hidden:
+    # Selected by the metrics-access NetworkPolicy, which matches on this label.
+    podLabels:
+      app.kubernetes.io/part-of: nvsentinel
 
   metrics:
     enabled: true
