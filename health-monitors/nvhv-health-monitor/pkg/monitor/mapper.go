@@ -90,7 +90,7 @@ func (m *Monitor) faultEvent(r verdict.Result) *pb.HealthEvent {
 		Agent:              m.cfg.Agent,
 		NodeName:           m.cfg.NodeName,
 		ComponentClass:     strings.ToUpper(r.Category),
-		CheckName:          CheckNamePrefix + r.CheckID,
+		CheckName:          CheckNamePrefix + pascalCase(r.CheckID),
 		IsFatal:            r.Severity == verdict.Critical,
 		Message:            strings.Join(r.Messages, "; "),
 		RecommendedAction:  recommendedAction(r),
@@ -99,6 +99,32 @@ func (m *Monitor) faultEvent(r verdict.Result) *pb.HealthEvent {
 		GeneratedTimestamp: timestamppb.New(m.cfg.Now()),
 		ProcessingStrategy: m.cfg.ProcessingStrategy,
 	}
+}
+
+func pascalCase(id string) string {
+	var b strings.Builder
+
+	prevNumber := false
+
+	for _, word := range strings.Split(id, "_") {
+		if word == "" {
+			continue
+		}
+
+		number := isNumber(word)
+		if number && prevNumber {
+			b.WriteByte('_')
+		}
+
+		b.WriteString(strings.ToUpper(word[:1]) + word[1:])
+		prevNumber = number
+	}
+
+	return b.String()
+}
+
+func isNumber(word string) bool {
+	return strings.Trim(word, "0123456789") == ""
 }
 
 // recommendedAction follows the ADR: a "monitor" operational state needs no

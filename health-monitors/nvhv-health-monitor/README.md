@@ -51,7 +51,7 @@ connector socket, or a central connector when `HEALTH_PUBLISH_TARGET` is set.
 |---|---|---|
 | `--nvhv-address` | `127.0.0.1:8080` | NVHV gRPC address |
 | `--poll-interval` | `15s` | Poll interval |
-| `--request-timeout` | poll interval | Timeout of one NVHV call; may not exceed the poll interval |
+| `--request-timeout` | `160s` | Timeout of one NVHV call; keep it above NVHV's own request timeout |
 | `--unreachable-threshold` | `5m` | Outage length before `NVHVUnreachable` |
 | `--node-name` | `$NODE_NAME` | Node name |
 | `--collection-failure-threshold` | `5m` | How long a kind of check may keep failing to collect data before `NVHV<kind>CollectionFailure` |

@@ -101,7 +101,7 @@ func TestEventFields(t *testing.T) {
 	assert.Equal(t, "nvhv-health-monitor", e.Agent)
 	assert.Equal(t, "node-1", e.NodeName)
 	assert.Equal(t, "GPU", e.ComponentClass)
-	assert.Equal(t, "NVHVrow_remap", e.CheckName)
+	assert.Equal(t, "NVHVRowRemap", e.CheckName)
 	assert.True(t, e.IsFatal)
 	assert.False(t, e.IsHealthy)
 	assert.Equal(t, "msg row_remap", e.Message)
@@ -676,4 +676,17 @@ func TestWindowPositionIsSavedAndRestored(t *testing.T) {
 	from, to := window(t, m2.Request())
 	assert.Equal(t, int64(1000), from)
 	assert.Equal(t, int64(1315), to)
+}
+
+func TestPascalCase(t *testing.T) {
+	for id, want := range map[string]string{
+		"gpu_xid_48":            "GpuXid48",
+		"nvlink_fabric_health":  "NvlinkFabricHealth",
+		"gpu_xid_informational": "GpuXidInformational",
+		"cpu_count":             "CpuCount",
+		"gpu_xid_149_4":         "GpuXid149_4",
+		"gpu_xid_149_26":        "GpuXid149_26",
+	} {
+		assert.Equal(t, want, pascalCase(id), id)
+	}
 }

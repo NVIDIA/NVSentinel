@@ -78,6 +78,8 @@ func (p *Publisher) Publish(ctx context.Context, events []*pb.HealthEvent) error
 
 	for _, e := range events {
 		metrics.EventsPublished.WithLabelValues(p.nodeName, e.GetCheckName(), strconv.FormatBool(e.GetIsFatal())).Inc()
+		slog.Info("Published health event", "check", e.GetCheckName(), "fatal", e.GetIsFatal(),
+			"healthy", e.GetIsHealthy(), "action", e.GetRecommendedAction().String(), "message", e.GetMessage())
 	}
 
 	return nil

@@ -229,11 +229,6 @@ func (m *Monitor) handleVerdict(ctx context.Context, v *verdict.Verdict) bool {
 
 			return false
 		}
-
-		for _, e := range events {
-			slog.Info("Published", "check", e.GetCheckName(), "fatal", e.GetIsFatal(),
-				"action", e.GetRecommendedAction().String(), "message", e.GetMessage())
-		}
 	}
 
 	m.reported = next

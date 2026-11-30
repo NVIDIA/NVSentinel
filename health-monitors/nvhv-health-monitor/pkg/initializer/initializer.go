@@ -43,7 +43,7 @@ type Params struct {
 	NVHVAddress            string
 	NodeName               string
 	PollInterval           time.Duration
-	RequestTimeout         time.Duration // zero means the poll interval
+	RequestTimeout         time.Duration
 	UnreachableAfter       time.Duration
 	CollectionFailureAfter time.Duration
 	MetricsPort            int
@@ -160,13 +160,8 @@ func validate(params Params) (time.Duration, pb.ProcessingStrategy, error) {
 		return 0, 0, errors.New("poll-interval must be positive")
 	}
 
-	timeout := params.RequestTimeout
-	if timeout == 0 {
-		timeout = params.PollInterval
-	}
-
-	if timeout < 0 || timeout > params.PollInterval {
-		return 0, 0, fmt.Errorf("request-timeout must be positive and at most the poll interval (%s)", params.PollInterval)
+	if params.RequestTimeout <= 0 {
+		return 0, 0, errors.New("request-timeout must be positive")
 	}
 
 	strategy, ok := pb.ProcessingStrategy_value[params.ProcessingStrategy]
@@ -174,5 +169,5 @@ func validate(params Params) (time.Duration, pb.ProcessingStrategy, error) {
 		return 0, 0, fmt.Errorf("unexpected processingStrategy value: %q", params.ProcessingStrategy)
 	}
 
-	return timeout, pb.ProcessingStrategy(strategy), nil
+	return params.RequestTimeout, pb.ProcessingStrategy(strategy), nil
 }
