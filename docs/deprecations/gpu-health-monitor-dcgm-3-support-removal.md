@@ -38,16 +38,26 @@ Labeler reads the new DCGM pod image and changes the node label to `4.x`.
 
 ### External Hostengine Mode
 
-In `external-hostengine` mode, you manage the hostengine.
+In `external-hostengine` mode, you manage the hostengine. Remove the `3.x` label before you upgrade the hostengine. Otherwise, the DCGM 3.x GPU Health Monitor pod fails to connect to the upgraded hostengine. Under the default `fault-quarantine` rules, that fatal health event quarantines the node. Replace `my-node` with the name of your node in the steps below.
 
-1. Upgrade the hostengine on the node to DCGM 4.x.
-2. Change the node label to `4.x`:
+1. Remove the `nvsentinel.dgxc.nvidia.com/dcgm.version` label from the node to stop the DCGM 3.x GPU Health Monitor pod:
 
    ```bash
-   kubectl label node <node-name> nvsentinel.dgxc.nvidia.com/dcgm.version=4.x --overwrite
+   kubectl label node my-node nvsentinel.dgxc.nvidia.com/dcgm.version-
    ```
 
-The GPU Health Monitor image must match the major version of the hostengine. Change the label immediately after the hostengine upgrade.
+2. Confirm that no GPU Health Monitor pod runs on the node:
+
+   ```bash
+   kubectl get pods -A -l app.kubernetes.io/name=gpu-health-monitor --field-selector spec.nodeName=my-node
+   ```
+
+3. Upgrade the hostengine on the node to DCGM 4.x.
+4. Label the node `4.x` so NVSentinel schedules the DCGM 4.x GPU Health Monitor pod:
+
+   ```bash
+   kubectl label node my-node nvsentinel.dgxc.nvidia.com/dcgm.version=4.x --overwrite
+   ```
 
 ### Embedded Mode
 

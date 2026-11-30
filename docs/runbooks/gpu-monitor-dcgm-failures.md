@@ -140,7 +140,7 @@ kubectl get pods -n nvsentinel -l app.kubernetes.io/name=gpu-health-monitor -o w
 kubectl get nodes -L nvsentinel.dgxc.nvidia.com/dcgm.version
 ```
 
-Every GPU node needs `nvsentinel.dgxc.nvidia.com/dcgm.version` set to `4.x`. The GPU Health Monitor DaemonSet selects nodes by this label in all three source modes. Thus, an unlabeled node is never a scheduling target. The DaemonSet stays healthy and reports no error, because Kubernetes never places a pod there that can fail.
+Every GPU node needs `nvsentinel.dgxc.nvidia.com/dcgm.version` set to `4.x`. The GPU Health Monitor DaemonSet selects nodes by this label in all three source modes. Thus, an unlabeled node or a node labeled `3.x` is never a scheduling target. The DaemonSet stays healthy and reports no error, because Kubernetes never places a pod there that can fail. If a node has the `3.x` label, see [GPU Health Monitor: DCGM 3.x Support Removal](../deprecations/gpu-health-monitor-dcgm-3-support-removal.md).
 
 The mode that you run decides whether a missing label is a bug or an expected setup step:
 

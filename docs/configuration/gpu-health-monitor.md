@@ -43,7 +43,7 @@ The GPU Health Monitor starts an in-process DCGM hostengine and exposes it to po
 
 ## DCGM Version Selection
 
-The GPU Health Monitor supports DCGM 4.x only. It runs only on nodes that have the `nvsentinel.dgxc.nvidia.com/dcgm.version=4.x` label.
+The GPU Health Monitor supports DCGM 4.x only. It runs only on nodes that have the `nvsentinel.dgxc.nvidia.com/dcgm.version=4.x` label. For nodes that run DCGM 3.x or carry the `3.x` label, see [GPU Health Monitor: DCGM 3.x Support Removal](../deprecations/gpu-health-monitor-dcgm-3-support-removal.md).
 
 In `operator-service` mode, `nvidia-labeler` sets this label from the version in the DCGM pod image. In `external-hostengine` and `embedded-mode`, you must supply the label.
 
@@ -189,7 +189,7 @@ kubectl label node -l <your-selector> nvsentinel.dgxc.nvidia.com/dcgm.version=4.
 
 The `--overwrite` flag replaces an existing value, for example `3.x`. Without the flag, `kubectl` rejects the change on a node that already has the label.
 
-In `external-hostengine` mode, label a node `4.x` only when its hostengine runs DCGM 4.x. If the hostengine runs DCGM 3.x and the node has the label `4.x`, the node gets the 4.x image of the GPU Health Monitor. That image then fails against the hostengine.
+In `external-hostengine` mode, label a node `4.x` only when its hostengine runs DCGM 4.x. If the hostengine runs DCGM 3.x and the node has the label `4.x`, the node gets the 4.x image of the GPU Health Monitor. That image then fails against the hostengine. To upgrade a node from DCGM 3.x without quarantining it, see [External Hostengine Mode](../deprecations/gpu-health-monitor-dcgm-3-support-removal.md#external-hostengine-mode).
 
 In `embedded-mode`, the GPU Health Monitor image contains DCGM. Label each GPU node `4.x`. A DCGM upgrade on the host is not necessary.
 
