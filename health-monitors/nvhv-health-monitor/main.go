@@ -43,7 +43,7 @@ var (
 	commit  = "none"
 	date    = "unknown"
 
-	nvhvAddress = flag.String("nvhv-address", "127.0.0.1:18090",
+	nvhvAddress = flag.String("nvhv-address", "127.0.0.1:8080",
 		"Loopback address of NVHV's gRPC verdict API")
 	pollInterval = flag.Duration("poll-interval", 15*time.Second,
 		"How often to call NVHV")
