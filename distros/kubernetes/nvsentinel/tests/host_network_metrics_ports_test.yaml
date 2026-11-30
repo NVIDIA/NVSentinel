@@ -14,9 +14,8 @@
 
 suite: Host-network metrics ports in external-hostengine mode
 templates:
-  # The GPU monitor DaemonSets include their ConfigMap for its checksum.
+  # The GPU monitor DaemonSet includes its ConfigMap for its checksum.
   - charts/gpu-health-monitor/templates/configmap.yaml
-  - charts/gpu-health-monitor/templates/daemonset-dcgm-3.x.yaml
   - charts/gpu-health-monitor/templates/daemonset-dcgm-4.x.yaml
   - charts/metadata-collector/templates/daemonset.yaml
 set:
@@ -24,10 +23,8 @@ set:
   global.gpuHealthMonitor.enabled: true
   global.metadataCollector.enabled: true
 tests:
-  - it: uses host-network metrics port 2112 in both GPU health monitor variants
-    templates:
-      - charts/gpu-health-monitor/templates/daemonset-dcgm-3.x.yaml
-      - charts/gpu-health-monitor/templates/daemonset-dcgm-4.x.yaml
+  - it: uses host-network metrics port 2112 in the GPU health monitor
+    template: charts/gpu-health-monitor/templates/daemonset-dcgm-4.x.yaml
     asserts:
       - equal:
           path: spec.template.spec.hostNetwork

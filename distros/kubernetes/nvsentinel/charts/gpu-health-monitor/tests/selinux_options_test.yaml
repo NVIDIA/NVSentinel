@@ -15,7 +15,6 @@
 suite: selinux options
 templates:
   - templates/daemonset-dcgm-4.x.yaml
-  - templates/daemonset-dcgm-3.x.yaml
   - templates/configmap.yaml
 set:
   global.platformConnectorAuth.enabled: false
@@ -28,23 +27,6 @@ tests:
 
   - it: must set pod SELinux options from global.seLinuxOptions (4.x)
     template: templates/daemonset-dcgm-4.x.yaml
-    set:
-      global.seLinuxOptions:
-        type: spc_t
-    asserts:
-      - equal:
-          path: spec.template.spec.securityContext.seLinuxOptions
-          value:
-            type: spc_t
-
-  - it: must not set pod SELinux options by default (3.x)
-    template: templates/daemonset-dcgm-3.x.yaml
-    asserts:
-      - notExists:
-          path: spec.template.spec.securityContext
-
-  - it: must set pod SELinux options from global.seLinuxOptions (3.x)
-    template: templates/daemonset-dcgm-3.x.yaml
     set:
       global.seLinuxOptions:
         type: spc_t
