@@ -199,7 +199,8 @@ func (c *FaultRemediationClient) CreateMaintenanceResource(ctx context.Context, 
 	templateData := templateDataFromEvent(healthEvent, healthEventID, traceID, tracing.SpanIDFromSpan(span),
 		recommendedActionName, groupConfig.ImpactedEntityScopeValue, maintenanceResource)
 
-	actualCRName, err := c.createMaintenanceCR(ctx, selectedTemplate, templateData, actionKey, node, healthEventData)
+	actualCRName, err := c.createMaintenanceCR(ctx, selectedTemplate, templateData, actionKey,
+		groupConfig.EffectiveEquivalenceGroup, node, healthEventData)
 	if err != nil {
 		tracing.RecordError(span, err)
 		span.SetAttributes(
@@ -251,7 +252,8 @@ func templateDataFromEvent(healthEvent *protos.HealthEvent, healthEventID, trace
 
 // createMaintenanceCR renders the template, sets owner ref, and creates the maintenance CR.
 func (c *FaultRemediationClient) createMaintenanceCR(ctx context.Context, selectedTemplate *template.Template,
-	templateData TemplateData, actionKey string, node *corev1.Node, healthEventData *events.HealthEventData,
+	templateData TemplateData, actionKey string, group string, node *corev1.Node,
+	healthEventData *events.HealthEventData,
 ) (string, error) {
 	ctx, span := tracing.StartSpan(ctx, "fault_remediation.create_maintenance_cr")
 	defer span.End()
@@ -275,27 +277,24 @@ func (c *FaultRemediationClient) createMaintenanceCR(ctx context.Context, select
 
 	slog.DebugContext(ctx, "Generated YAML from template", "template", actionKey, "yaml", yamlStr)
 	crdtemplates.SetNodeOwnerRef(maintenance, node)
+	setEquivalenceGroupMarker(maintenance, group)
 
-	err = c.client.Create(ctx, maintenance)
+	created, err := c.createOrReuseMaintenanceCR(ctx, maintenance)
 	if err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			tracing.RecordError(span, err)
-			span.SetAttributes(
-				attribute.String("fault_remediation.error.type", "maintenance_cr_already_exists_error"),
-				attribute.String("fault_remediation.error.message", err.Error()),
-			)
-
-			return c.reuseExistingMaintenanceCR(ctx, maintenance, templateData)
-		}
-
 		tracing.RecordError(span, err)
 		span.SetAttributes(
 			attribute.String("fault_remediation.error.type", "create_maintenance_cr_error"),
 			attribute.String("fault_remediation.error.message", err.Error()),
 		)
 
-		return "", fmt.Errorf("failed to create maintenance CR: %w", err)
-	} else if healthEventData.HealthEventStatus != nil && healthEventData.HealthEventStatus.DrainFinishTimestamp != nil {
+		return "", err
+	}
+
+	if !created {
+		return maintenance.GetName(), nil
+	}
+
+	if healthEventData.HealthEventStatus != nil && healthEventData.HealthEventStatus.DrainFinishTimestamp != nil {
 		duration := time.Since(healthEventData.HealthEventStatus.DrainFinishTimestamp.AsTime()).Seconds()
 		if duration > 0 {
 			slog.InfoContext(ctx, "Fault remediation CR generation duration",
@@ -311,67 +310,176 @@ func (c *FaultRemediationClient) createMaintenanceCR(ctx context.Context, select
 	return maintenance.GetName(), nil
 }
 
-// ErrMaintenanceCRTargetMismatch reports that a maintenance CR with the generated name already exists
-// but does not name the node and device that this attempt selected. The CR name comes from the node and
-// the event ID only, so a CR that an earlier version created for another device of the same event can hold
-// the name. Callers leave the event unresolved and keep that CR intact.
-var ErrMaintenanceCRTargetMismatch = errors.New("existing maintenance CR targets another node or device")
-
-// reuseExistingMaintenanceCR returns the name of an existing CR with the generated name only when its spec
-// names the same node and, for a scoped action, the same impacted entity value.
-func (c *FaultRemediationClient) reuseExistingMaintenanceCR(ctx context.Context,
-	maintenance *unstructured.Unstructured, templateData TemplateData,
-) (string, error) {
-	existing := &unstructured.Unstructured{}
-	existing.SetGroupVersionKind(maintenance.GroupVersionKind())
-
-	key := types.NamespacedName{Namespace: maintenance.GetNamespace(), Name: maintenance.GetName()}
-	if err := c.client.Get(ctx, key, existing); err != nil {
-		return "", fmt.Errorf("reading existing maintenance CR %s: %w", maintenance.GetName(), err)
+// setEquivalenceGroupMarker records on the CR the equivalence group that it remediates. The CR name comes from the
+// node and the event ID only, so a later CR can take the name of a deleted CR for another group. The marker lets the
+// CR status checks reject a group reference that the new CR does not serve.
+func setEquivalenceGroupMarker(maintenance *unstructured.Unstructured, group string) {
+	if group == "" {
+		return
 	}
 
-	values := specStringValues(existing.Object["spec"])
-	if !values[templateData.NodeName] ||
-		(templateData.ImpactedEntityScopeValue != "" && !values[templateData.ImpactedEntityScopeValue]) {
-		slog.WarnContext(ctx, "Maintenance CR already exists for another target; keeping it and leaving the event unresolved",
-			"CR", maintenance.GetName(), "node", templateData.NodeName,
-			"impactedEntityScopeValue", templateData.ImpactedEntityScopeValue)
+	annotations := maintenance.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
 
-		return "", fmt.Errorf("%w: CR %s does not name node %s and %q", ErrMaintenanceCRTargetMismatch,
-			maintenance.GetName(), templateData.NodeName, templateData.ImpactedEntityScopeValue)
+	annotations[crstatus.EquivalenceGroupAnnotationKey] = group
+	maintenance.SetAnnotations(annotations)
+}
+
+// ErrMaintenanceCRTargetMismatch reports that a maintenance CR with the generated name already exists
+// but does not have the spec that this attempt rendered. The CR name comes from the node and the event ID
+// only, so a CR that an earlier version created for another device of the same event can hold the name.
+// Callers leave the event unresolved and keep that CR intact.
+var ErrMaintenanceCRTargetMismatch = errors.New("existing maintenance CR targets another node or device")
+
+// ErrMaintenanceCRUnverified reports that a maintenance CR with the generated name exists, or existed, but
+// could not be read to check its target. Callers handle it like ErrMaintenanceCRTargetMismatch.
+var ErrMaintenanceCRUnverified = errors.New("existing maintenance CR could not be verified")
+
+// IsMaintenanceCRCollision reports whether err means that another CR holds, or may hold, the generated name.
+// Such an attempt created no CR and observed no failure, so the event stays unresolved and is retried.
+func IsMaintenanceCRCollision(err error) bool {
+	return errors.Is(err, ErrMaintenanceCRTargetMismatch) || errors.Is(err, ErrMaintenanceCRUnverified)
+}
+
+// maxMaintenanceCRCreates bounds the create calls of one attempt. The CR that holds the name can be deleted between
+// the create that reports AlreadyExists and the read that verifies it, so the create runs once more.
+const maxMaintenanceCRCreates = 2
+
+// createOrReuseMaintenanceCR creates the maintenance CR, or reuses an existing CR with the same name and target. It
+// reports whether it created the CR. A CR for another target returns ErrMaintenanceCRTargetMismatch, and a CR that
+// cannot be read returns ErrMaintenanceCRUnverified.
+func (c *FaultRemediationClient) createOrReuseMaintenanceCR(ctx context.Context,
+	maintenance *unstructured.Unstructured,
+) (bool, error) {
+	for range maxMaintenanceCRCreates {
+		err := c.client.Create(ctx, maintenance)
+		if err == nil {
+			return true, nil
+		}
+
+		if !apierrors.IsAlreadyExists(err) {
+			return false, fmt.Errorf("failed to create maintenance CR: %w", err)
+		}
+
+		existing := &unstructured.Unstructured{}
+		existing.SetGroupVersionKind(maintenance.GroupVersionKind())
+
+		key := types.NamespacedName{Namespace: maintenance.GetNamespace(), Name: maintenance.GetName()}
+
+		err = c.client.Get(ctx, key, existing)
+		if apierrors.IsNotFound(err) {
+			slog.InfoContext(ctx, "Maintenance CR was deleted after the create found it, creating it again",
+				"CR", maintenance.GetName())
+
+			continue
+		}
+
+		if err != nil {
+			return false, fmt.Errorf("%w: reading maintenance CR %s: %w", ErrMaintenanceCRUnverified,
+				maintenance.GetName(), err)
+		}
+
+		return false, checkExistingMaintenanceCR(ctx, maintenance, existing)
+	}
+
+	return false, fmt.Errorf("%w: maintenance CR %s was deleted again before it could be read",
+		ErrMaintenanceCRUnverified, maintenance.GetName())
+}
+
+// checkExistingMaintenanceCR accepts an existing CR with the generated name only when it has the rendered spec and,
+// if it carries an equivalence group marker, the same group. Otherwise it keeps the CR and returns
+// ErrMaintenanceCRTargetMismatch.
+func checkExistingMaintenanceCR(ctx context.Context, desired, existing *unstructured.Unstructured) error {
+	desiredGroup := desired.GetAnnotations()[crstatus.EquivalenceGroupAnnotationKey]
+	existingGroup := existing.GetAnnotations()[crstatus.EquivalenceGroupAnnotationKey]
+	sameGroup := existingGroup == "" || existingGroup == desiredGroup
+
+	if !sameGroup || !specMatches(desired.Object["spec"], existing.Object["spec"]) {
+		slog.WarnContext(ctx, "Maintenance CR already exists for another target; keeping it and leaving the event unresolved",
+			"CR", desired.GetName(), "group", desiredGroup, "existingGroup", existingGroup)
+
+		return fmt.Errorf("%w: CR %s does not have the rendered spec of group %s", ErrMaintenanceCRTargetMismatch,
+			desired.GetName(), desiredGroup)
 	}
 
 	slog.InfoContext(ctx, "Maintenance CR already exists for the same target, treating as success",
-		"CR", maintenance.GetName(), "node", templateData.NodeName)
+		"CR", desired.GetName(), "group", desiredGroup)
 
-	return maintenance.GetName(), nil
+	return nil
 }
 
-// specStringValues collects every string in a CR spec. Templates place the node name and the impacted
-// entity value in kind-specific fields, so the check looks for the values rather than at fixed paths.
-func specStringValues(value any) map[string]bool {
-	values := map[string]bool{}
+// specMatches reports whether every leaf of the desired spec equals the value at the same path in the existing spec.
+// Fields that only the existing spec has, such as CRD defaults, are ignored. A list matches only a list of the same
+// length whose items match in order, so a selector for GPUs A and B does not match a selector for A.
+func specMatches(desired, existing any) bool {
+	switch typed := desired.(type) {
+	case map[string]any:
+		return specMapMatches(typed, existing)
+	case []any:
+		return specListMatches(typed, existing)
+	default:
+		return scalarsEqual(typed, existing)
+	}
+}
 
-	var walk func(any)
+func specMapMatches(desired map[string]any, existing any) bool {
+	existingMap, ok := existing.(map[string]any)
+	if !ok {
+		return false
+	}
 
-	walk = func(v any) {
-		switch typed := v.(type) {
-		case string:
-			values[typed] = true
-		case map[string]any:
-			for _, nested := range typed {
-				walk(nested)
-			}
-		case []any:
-			for _, nested := range typed {
-				walk(nested)
-			}
+	for key, value := range desired {
+		if !specMatches(value, existingMap[key]) {
+			return false
 		}
 	}
 
-	walk(value)
+	return true
+}
 
-	return values
+func specListMatches(desired []any, existing any) bool {
+	existingList, ok := existing.([]any)
+	if !ok || len(existingList) != len(desired) {
+		return false
+	}
+
+	for i := range desired {
+		if !specMatches(desired[i], existingList[i]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// scalarsEqual compares two leaf values. The rendered template decodes numbers as float64 and the API server returns
+// integers as int64, so numbers compare by value.
+func scalarsEqual(desired, existing any) bool {
+	desiredNumber, desiredIsNumber := numberValue(desired)
+	existingNumber, existingIsNumber := numberValue(existing)
+
+	if desiredIsNumber || existingIsNumber {
+		return desiredIsNumber && existingIsNumber && desiredNumber == existingNumber
+	}
+
+	return desired == existing
+}
+
+func numberValue(value any) (float64, bool) {
+	switch typed := value.(type) {
+	case int:
+		return float64(typed), true
+	case int32:
+		return float64(typed), true
+	case int64:
+		return float64(typed), true
+	case float64:
+		return typed, true
+	default:
+		return 0, false
+	}
 }
 
 // updateRemediationAnnotationIfNeeded updates node remediation state when equivalence group

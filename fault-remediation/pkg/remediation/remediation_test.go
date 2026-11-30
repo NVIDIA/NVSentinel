@@ -35,6 +35,7 @@ import (
 	"path/filepath"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"strings"
 	"testing"
 	"text/template"
@@ -600,40 +601,38 @@ func TestRemediationClientGetters(t *testing.T) {
 	assert.Equal(t, "templates", c.GetConfig().Template.MountPath)
 }
 
-// An earlier version could create the GPUReset of an event for another GPU of that event. The CR name
-// comes from the node and the event ID only, so a new attempt for the newly selected GPU hits AlreadyExists.
-// The existing CR is reused only when it names the selected node and GPU.
-func TestCreateMaintenanceResource_ExistingCRWithSameName_ReusedOnlyForSameTarget(t *testing.T) {
-	const nodeName, eventID = "node-a", "event-1"
+const (
+	collisionNode    = "node-a"
+	collisionEventID = "event-1"
+	collisionGPUA    = "GPU-aaaa"
+	collisionGPUB    = "GPU-bbbb"
+	collisionCRName  = "maintenance-" + collisionNode + "-" + collisionEventID
+	collisionGroupA  = "reset-" + collisionGPUA
+)
 
-	gvk := schema.GroupVersionKind{Group: "janitor.dgxc.nvidia.com", Version: "v1alpha1", Kind: "GPUReset"}
-	existingFor := func(uuid string) *unstructured.Unstructured {
-		cr := &unstructured.Unstructured{}
-		cr.SetGroupVersionKind(gvk)
-		cr.SetName("maintenance-" + nodeName + "-" + eventID)
-		cr.Object["spec"] = map[string]any{
-			"nodeName": nodeName,
-			"selector": map[string]any{"uuids": []any{uuid}},
-		}
+var gpuResetGVK = schema.GroupVersionKind{Group: "janitor.dgxc.nvidia.com", Version: "v1alpha1", Kind: "GPUReset"}
 
-		return cr
-	}
+func gpuResetCR(spec map[string]any, annotations map[string]string) *unstructured.Unstructured {
+	cr := &unstructured.Unstructured{}
+	cr.SetGroupVersionKind(gpuResetGVK)
+	cr.SetName(collisionCRName)
+	cr.SetAnnotations(annotations)
+	cr.Object["spec"] = spec
 
-	tests := []struct {
-		name         string
-		existingUUID string
-		wantMismatch bool
-	}{
-		{name: "legacy CR for another GPU", existingUUID: "GPU-bbbb", wantMismatch: true},
-		{name: "CR for the selected GPU", existingUUID: "GPU-aaaa"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			fakeClient := fake.NewClientBuilder().
-				WithObjects(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}, existingFor(tt.existingUUID)).
-				Build()
+	return cr
+}
 
-			tmpl, err := template.New("gpureset").Parse(`apiVersion: {{.ApiGroup}}/{{.Version}}
+func gpuResetSpec(node string, uuids ...any) map[string]any {
+	return map[string]any{"nodeName": node, "selector": map[string]any{"uuids": uuids}}
+}
+
+// newCollisionTest returns a client that renders the shipped GPUReset spec, and an event that lists GPU A
+// before GPU B, so the selector picks A.
+func newCollisionTest(t *testing.T, k8sClient client.Client) (*FaultRemediationClient, *events.HealthEventData,
+	*common.EquivalenceGroupConfig) {
+	t.Helper()
+
+	tmpl, err := template.New("gpureset").Parse(`apiVersion: {{.ApiGroup}}/{{.Version}}
 kind: GPUReset
 metadata:
   name: maintenance-{{.NodeName}}-{{.HealthEventID}}
@@ -642,53 +641,240 @@ spec:
   selector:
     uuids:
       - {{.ImpactedEntityScopeValue}}`)
-			require.NoError(t, err)
+	require.NoError(t, err)
 
-			actions := map[string]config.MaintenanceResource{
-				protos.RecommendedAction_COMPONENT_RESET.String(): {
-					Version: "v1alpha1", ApiGroup: "janitor.dgxc.nvidia.com", Kind: "GPUReset",
-					TemplateFileName: "gpu-reset.yaml", EquivalenceGroup: "reset", ImpactedEntityScope: "GPU_UUID",
-				},
-			}
-			remediationClient := &FaultRemediationClient{
-				client:            fakeClient,
-				remediationConfig: config.TomlConfig{RemediationActions: actions},
-				templates:         map[string]*template.Template{protos.RecommendedAction_COMPONENT_RESET.String(): tmpl},
-			}
+	actions := map[string]config.MaintenanceResource{
+		protos.RecommendedAction_COMPONENT_RESET.String(): {
+			Version: "v1alpha1", ApiGroup: "janitor.dgxc.nvidia.com", Kind: "GPUReset",
+			TemplateFileName: "gpu-reset.yaml", EquivalenceGroup: "reset", ImpactedEntityScope: "GPU_UUID",
+		},
+	}
+	remediationClient := &FaultRemediationClient{
+		client:            k8sClient,
+		remediationConfig: config.TomlConfig{RemediationActions: actions},
+		templates:         map[string]*template.Template{protos.RecommendedAction_COMPONENT_RESET.String(): tmpl},
+	}
 
-			// The event lists GPU A first, so the selector now picks A.
-			eventData := &events.HealthEventData{
-				ID: eventID,
-				HealthEvent: &protos.HealthEvent{
-					NodeName: nodeName, RecommendedAction: protos.RecommendedAction_COMPONENT_RESET,
-					EntitiesImpacted: []*protos.Entity{
-						{EntityType: "GPU_UUID", EntityValue: "GPU-aaaa"},
-						{EntityType: "GPU_UUID", EntityValue: "GPU-bbbb"},
-					},
+	eventData := &events.HealthEventData{
+		ID: collisionEventID,
+		HealthEvent: &protos.HealthEvent{
+			NodeName: collisionNode, RecommendedAction: protos.RecommendedAction_COMPONENT_RESET,
+			EntitiesImpacted: []*protos.Entity{
+				{EntityType: "GPU_UUID", EntityValue: collisionGPUA},
+				{EntityType: "GPU_UUID", EntityValue: collisionGPUB},
+			},
+		},
+	}
+	groupConfig, err := common.GetGroupConfigForEvent(actions, eventData.HealthEvent)
+	require.NoError(t, err)
+	require.Equal(t, collisionGroupA, groupConfig.EffectiveEquivalenceGroup)
+
+	return remediationClient, eventData, groupConfig
+}
+
+func getCollisionCR(t *testing.T, k8sClient client.Client) *unstructured.Unstructured {
+	t.Helper()
+
+	cr := &unstructured.Unstructured{}
+	cr.SetGroupVersionKind(gpuResetGVK)
+	require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Name: collisionCRName}, cr))
+
+	return cr
+}
+
+// The CR name comes from the node and the event ID only, so a new attempt can hit AlreadyExists on a CR that
+// targets something else. The existing CR is reused only when every leaf of the rendered spec has the same value
+// at the same path, and when its equivalence group marker, if any, names the same group.
+func TestCreateMaintenanceResource_ExistingCRWithSameName_ReusedOnlyForSameTarget(t *testing.T) {
+	tests := []struct {
+		name         string
+		existing     *unstructured.Unstructured
+		wantMismatch bool
+	}{
+		{name: "exact match", existing: gpuResetCR(gpuResetSpec(collisionNode, collisionGPUA), nil)},
+		{
+			name: "extra defaulted fields still match",
+			existing: gpuResetCR(map[string]any{
+				"nodeName":       collisionNode,
+				"selector":       map[string]any{"uuids": []any{collisionGPUA}, "pciBusIDs": []any{}},
+				"timeoutSeconds": int64(600),
+			}, nil),
+		},
+		{
+			name:     "marker for the same group",
+			existing: gpuResetCR(gpuResetSpec(collisionNode, collisionGPUA), map[string]string{"nvsentinel.nvidia.com/equivalence-group": collisionGroupA}),
+		},
+		{
+			name:         "legacy CR for another GPU",
+			existing:     gpuResetCR(gpuResetSpec(collisionNode, collisionGPUB), nil),
+			wantMismatch: true,
+		},
+		{
+			name:         "wrong node",
+			existing:     gpuResetCR(gpuResetSpec("node-b", collisionGPUA), nil),
+			wantMismatch: true,
+		},
+		{
+			name: "selected UUID only in an unrelated field",
+			existing: gpuResetCR(map[string]any{
+				"nodeName": collisionNode,
+				"selector": map[string]any{"uuids": []any{collisionGPUB}},
+				"diagnostics": map[string]any{
+					"impactedEntities": []any{collisionGPUA, collisionGPUB},
+					"selector":         map[string]any{"uuids": []any{collisionGPUA}},
 				},
-			}
-			groupConfig, err := common.GetGroupConfigForEvent(actions, eventData.HealthEvent)
-			require.NoError(t, err)
-			require.Equal(t, "GPU-aaaa", groupConfig.ImpactedEntityScopeValue)
+			}, nil),
+			wantMismatch: true,
+		},
+		{
+			name:         "broader selector",
+			existing:     gpuResetCR(gpuResetSpec(collisionNode, collisionGPUA, collisionGPUB), nil),
+			wantMismatch: true,
+		},
+		{
+			name:         "marker for another group",
+			existing:     gpuResetCR(gpuResetSpec(collisionNode, collisionGPUA), map[string]string{"nvsentinel.nvidia.com/equivalence-group": "reset"}),
+			wantMismatch: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fakeClient := fake.NewClientBuilder().
+				WithObjects(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: collisionNode}}, tt.existing.DeepCopy()).
+				Build()
+			remediationClient, eventData, groupConfig := newCollisionTest(t, fakeClient)
 
 			crName, err := remediationClient.CreateMaintenanceResource(context.Background(), eventData, groupConfig)
 
+			kept := getCollisionCR(t, fakeClient)
+			assert.Equal(t, tt.existing.Object["spec"], kept.Object["spec"], "the existing CR must stay intact")
+			assert.Equal(t, tt.existing.GetAnnotations(), kept.GetAnnotations(), "the existing CR must stay intact")
+
 			if !tt.wantMismatch {
 				require.NoError(t, err)
-				require.Equal(t, "maintenance-"+nodeName+"-"+eventID, crName)
+				require.Equal(t, collisionCRName, crName)
 
 				return
 			}
 
 			require.ErrorIs(t, err, ErrMaintenanceCRTargetMismatch)
+			require.True(t, IsMaintenanceCRCollision(err))
 			require.Empty(t, crName)
+		})
+	}
+}
 
-			kept := &unstructured.Unstructured{}
-			kept.SetGroupVersionKind(gvk)
-			require.NoError(t, fakeClient.Get(context.Background(),
-				types.NamespacedName{Name: "maintenance-" + nodeName + "-" + eventID}, kept))
-			uuids, _, _ := unstructured.NestedStringSlice(kept.Object, "spec", "selector", "uuids")
-			require.Equal(t, []string{"GPU-bbbb"}, uuids, "the legacy CR must stay intact")
+// A CR that fault-remediation creates names its equivalence group, so a later CR that takes the name of a deleted
+// CR cannot serve the deleted CR's group.
+func TestCreateMaintenanceResource_NewCRCarriesEquivalenceGroupMarker(t *testing.T) {
+	fakeClient := fake.NewClientBuilder().
+		WithObjects(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: collisionNode}}).
+		Build()
+	remediationClient, eventData, groupConfig := newCollisionTest(t, fakeClient)
+
+	crName, err := remediationClient.CreateMaintenanceResource(context.Background(), eventData, groupConfig)
+	require.NoError(t, err)
+	require.Equal(t, collisionCRName, crName)
+
+	created := getCollisionCR(t, fakeClient)
+	assert.Equal(t, collisionGroupA, created.GetAnnotations()["nvsentinel.nvidia.com/equivalence-group"])
+	assert.Equal(t, gpuResetSpec(collisionNode, collisionGPUA), created.Object["spec"])
+}
+
+// The CR that holds the name can vanish between the create that reports AlreadyExists and the read that checks
+// it, or the read can fail. The create runs once more after a NotFound read. A CR that still cannot be read is
+// reported as ErrMaintenanceCRUnverified, which callers retry, never as a remediation failure.
+func TestCreateMaintenanceResource_UnverifiedCollision(t *testing.T) {
+	alreadyExists := apierrors.NewAlreadyExists(schema.GroupResource{Group: gpuResetGVK.Group, Resource: "gpuresets"},
+		collisionCRName)
+	notFound := apierrors.NewNotFound(schema.GroupResource{Group: gpuResetGVK.Group, Resource: "gpuresets"},
+		collisionCRName)
+
+	tests := []struct {
+		name            string
+		alreadyExistsN  int
+		getErr          error
+		wantErr         error
+		wantCreateCalls int
+		wantCreated     bool
+	}{
+		{
+			name: "deleted between create and read, created on retry", alreadyExistsN: 1, getErr: notFound,
+			wantCreateCalls: 2, wantCreated: true,
+		},
+		{
+			name: "deleted again before the second read", alreadyExistsN: 2, getErr: notFound,
+			wantErr: ErrMaintenanceCRUnverified, wantCreateCalls: 2,
+		},
+		{
+			name: "read fails", alreadyExistsN: 1, getErr: apierrors.NewServiceUnavailable("etcd timeout"),
+			wantErr: ErrMaintenanceCRUnverified, wantCreateCalls: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			createCalls := 0
+			fakeClient := fake.NewClientBuilder().
+				WithObjects(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: collisionNode}}).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						createCalls++
+						if createCalls <= tt.alreadyExistsN {
+							return alreadyExists
+						}
+
+						return c.Create(ctx, obj, opts...)
+					},
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
+						opts ...client.GetOption) error {
+						if key.Name == collisionCRName {
+							return tt.getErr
+						}
+
+						return c.Get(ctx, key, obj, opts...)
+					},
+				}).
+				Build()
+			remediationClient, eventData, groupConfig := newCollisionTest(t, fakeClient)
+
+			crName, err := remediationClient.CreateMaintenanceResource(context.Background(), eventData, groupConfig)
+			assert.Equal(t, tt.wantCreateCalls, createCalls)
+
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				require.True(t, IsMaintenanceCRCollision(err), "callers must retry the event")
+				require.NotErrorIs(t, err, ErrMaintenanceCRTargetMismatch)
+				require.Empty(t, crName)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, collisionCRName, crName)
+		})
+	}
+}
+
+func TestSpecMatches(t *testing.T) {
+	tests := []struct {
+		name     string
+		desired  any
+		existing any
+		want     bool
+	}{
+		{name: "rendered float matches stored integer", desired: map[string]any{"id": float64(3)}, existing: map[string]any{"id": int64(3)}, want: true},
+		{name: "different numbers", desired: map[string]any{"id": float64(3)}, existing: map[string]any{"id": int64(4)}},
+		{name: "number does not match its string form", desired: map[string]any{"id": float64(3)}, existing: map[string]any{"id": "3"}},
+		{name: "rendered null matches a pruned field", desired: map[string]any{"x": nil}, existing: map[string]any{}, want: true},
+		{name: "missing desired field", desired: map[string]any{"x": "a"}, existing: map[string]any{}},
+		{name: "list against a scalar", desired: []any{"a"}, existing: "a"},
+		{name: "map against a list", desired: map[string]any{"a": "b"}, existing: []any{"b"}},
+		{name: "same list in another order", desired: []any{"a", "b"}, existing: []any{"b", "a"}},
+		{name: "list items with extra defaulted fields", desired: []any{map[string]any{"a": "b"}}, existing: []any{map[string]any{"a": "b", "c": "d"}}, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, specMatches(tt.desired, tt.existing))
 		})
 	}
 }

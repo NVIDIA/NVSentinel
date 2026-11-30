@@ -177,7 +177,7 @@ func TestGetCRState_GetError(t *testing.T) {
 			}).Build()
 			checker := NewCRStatusChecker(c, cfg, false)
 
-			state, err := checker.GetCRState(context.Background(), "reboot", "maintenance-node-1")
+			state, err := checker.GetCRState(context.Background(), "reboot", "maintenance-node-1", "restart")
 			if tt.expectErr {
 				require.Error(t, err)
 				assert.ErrorIs(t, err, tt.getErr)
@@ -186,6 +186,50 @@ func TestGetCRState_GetError(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, tt.expected, state)
 			}
+		})
+	}
+}
+
+// The CR name comes from the node and the event ID only. After a recorded CR is deleted, a CR for another
+// equivalence group can take its name, and it must not count for the recorded group. A CR without a marker,
+// such as one from an earlier version, is read for any group.
+func TestGetCRState_EquivalenceGroupMarker(t *testing.T) {
+	cfg := map[string]config.MaintenanceResource{
+		"reset": {
+			ApiGroup:              "janitor.dgxc.nvidia.com",
+			Version:               "v1alpha1",
+			Kind:                  "GPUReset",
+			CompleteConditionType: "Complete",
+		},
+	}
+
+	tests := []struct {
+		name     string
+		marker   string
+		expected CRState
+	}{
+		{name: "marker for the recorded group", marker: "reset-GPU-b", expected: CRStateInProgress},
+		{name: "marker for another group", marker: "reset-GPU-a", expected: CRStateNotFound},
+		{name: "no marker", expected: CRStateInProgress},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cr := &unstructured.Unstructured{}
+			cr.SetGroupVersionKind(schema.GroupVersionKind{
+				Group: "janitor.dgxc.nvidia.com", Version: "v1alpha1", Kind: "GPUReset",
+			})
+			cr.SetName("maintenance-node-1-event-1")
+
+			if tt.marker != "" {
+				cr.SetAnnotations(map[string]string{EquivalenceGroupAnnotationKey: tt.marker})
+			}
+
+			checker := NewCRStatusChecker(fake.NewClientBuilder().WithObjects(cr).Build(), cfg, false)
+
+			state, err := checker.GetCRState(context.Background(), "reset", "maintenance-node-1-event-1", "reset-GPU-b")
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, state)
 		})
 	}
 }

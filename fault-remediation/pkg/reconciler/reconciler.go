@@ -463,10 +463,10 @@ func (r *FaultRemediationReconciler) performRemediation(ctx context.Context,
 
 	crName, createMaintenanceResourceError := r.Config.RemediationClient.CreateMaintenanceResource(ctx,
 		healthEventData, groupConfig)
-	if errors.Is(createMaintenanceResourceError, remediation.ErrMaintenanceCRTargetMismatch) {
-		// A CR from an earlier version holds the name but targets another device. Nothing was
-		// created and nothing failed, so keep the label and leave the event for a retry.
-		metrics.ProcessingErrors.WithLabelValues("cr_target_mismatch", nodeName).Inc()
+	if remediation.IsMaintenanceCRCollision(createMaintenanceResourceError) {
+		// Another CR holds, or may hold, the name. Nothing was created and nothing failed, so keep
+		// the label and leave the event for a retry.
+		metrics.ProcessingErrors.WithLabelValues(collisionErrorType(createMaintenanceResourceError), nodeName).Inc()
 		tracing.RecordError(span, createMaintenanceResourceError)
 
 		return "", createMaintenanceResourceError
@@ -917,8 +917,8 @@ func (r *FaultRemediationReconciler) coveredByActiveRemediationCR(
 	// The groups come from a map, so a CR that confirms coverage wins over an unreadable one regardless of order.
 	var firstErr error
 
-	for _, groupState := range common.FilterEquivalenceGroupStates(groupConfig, remediationState) {
-		state, err := statusChecker.GetCRState(ctx, groupState.ActionName, groupState.MaintenanceCR)
+	for group, groupState := range common.FilterEquivalenceGroupStates(groupConfig, remediationState) {
+		state, err := statusChecker.GetCRState(ctx, groupState.ActionName, groupState.MaintenanceCR, group)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -1908,23 +1908,50 @@ func (r *FaultRemediationReconciler) runLogCollectorAndRemediate(
 	}
 
 	_, performRemediationErr := r.performRemediation(ctx, healthEventWithStatus, groupConfig)
+	if remediation.IsMaintenanceCRCollision(performRemediationErr) {
+		return r.leaveCollidedEventUnresolved(ctx, span, nodeName, groupConfig.EffectiveEquivalenceGroup,
+			maxAttempts > 0, performRemediationErr)
+	}
 
 	return r.recordRemediationResult(ctx, span, healthEventStore, eventWithToken, nodeName, performRemediationErr)
 }
 
-// recordRemediationResult stores the outcome of a remediation attempt. A CR target mismatch leaves the event
-// unresolved: no FaultRemediated status, and the error retries it with backoff.
+// leaveCollidedEventUnresolved handles an attempt that found another CR holding the generated name, or could not
+// verify the CR that holds it. The attempt created no CR, so it gives the attempt back to the group's budget. It
+// writes no FaultRemediated status and no checkpoint, and the error retries the event with backoff.
+func (r *FaultRemediationReconciler) leaveCollidedEventUnresolved(ctx context.Context, span oteltrace.Span,
+	nodeName, group string, attemptRecorded bool, collisionErr error,
+) (ctrl.Result, error) {
+	span.SetAttributes(attribute.String("fault_remediation.error.type", collisionErrorType(collisionErr)))
+
+	if !attemptRecorded {
+		return ctrl.Result{}, collisionErr
+	}
+
+	if err := r.annotationManager.ReleaseRemediationAttempt(ctx, nodeName, group); err != nil {
+		slog.ErrorContext(ctx, "Failed to release remediation attempt after a CR name collision",
+			"node", nodeName, "group", group, "error", err)
+
+		return ctrl.Result{}, errors.Join(collisionErr, err)
+	}
+
+	return ctrl.Result{}, collisionErr
+}
+
+// collisionErrorType returns the error_type metric label for a CR name collision.
+func collisionErrorType(err error) string {
+	if errors.Is(err, remediation.ErrMaintenanceCRUnverified) {
+		return "cr_target_unverified"
+	}
+
+	return "cr_target_mismatch"
+}
+
+// recordRemediationResult stores the outcome of a remediation attempt.
 func (r *FaultRemediationReconciler) recordRemediationResult(ctx context.Context, span oteltrace.Span,
 	healthEventStore datastore.HealthEventStore, eventWithToken datastore.EventWithToken, nodeName string,
 	performRemediationErr error,
 ) (ctrl.Result, error) {
-	if errors.Is(performRemediationErr, remediation.ErrMaintenanceCRTargetMismatch) {
-		// Leave the event unresolved: no FaultRemediated status, and the error retries it with backoff.
-		span.SetAttributes(attribute.String("fault_remediation.error.type", "cr_target_mismatch"))
-
-		return ctrl.Result{}, performRemediationErr
-	}
-
 	nodeRemediatedStatus := performRemediationErr == nil
 	if performRemediationErr != nil {
 		span.SetAttributes(
@@ -2231,7 +2258,7 @@ func (r *FaultRemediationReconciler) evaluateExistingCR(
 ) (existingCRDecision, error) {
 	crName := groupState.state.MaintenanceCR
 
-	crState, err := statusChecker.GetCRState(ctx, groupState.state.ActionName, crName)
+	crState, err := statusChecker.GetCRState(ctx, groupState.state.ActionName, crName, groupState.name)
 	if err != nil {
 		return existingCRDecision{}, err
 	}
