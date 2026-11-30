@@ -124,12 +124,27 @@ func (c *FaultQuarantineClient) CreateValidationRequestResource(ctx context.Cont
 		return nil
 	}
 
-	_, err := c.DynamicClient.Resource(gvr).Create(ctx, obj, metav1.CreateOptions{})
-	if err != nil && !errors.IsAlreadyExists(err) {
+	resource := c.DynamicClient.Resource(gvr)
+	nativeRequest := gvr.Group == "nvsentinel.nvidia.com" && gvr.Resource == "validationrequests"
+	created, err := resource.Create(ctx, obj, metav1.CreateOptions{})
+
+	if errors.IsAlreadyExists(err) && !nativeRequest {
+		return nil
+	}
+
+	if errors.IsAlreadyExists(err) {
+		created, err = resource.Get(ctx, obj.GetName(), metav1.GetOptions{})
+	}
+
+	if err != nil {
 		return fmt.Errorf("failed to create ValidationRequest %s: %w", obj.GetName(), err)
 	}
 
-	return nil
+	if !nativeRequest {
+		return nil
+	}
+
+	return c.registerValidationRequestHold(ctx, obj, created)
 }
 
 func (c *FaultQuarantineClient) EnsureCircuitBreakerConfigMap(ctx context.Context,

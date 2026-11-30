@@ -377,6 +377,8 @@ status:
 
 When fault-quarantine creates a ValidationRequest, it keeps the cordon and every taint that it applied during the quarantine session. After that, fault-quarantine does not track them. When validation passes, lifecycle-manager releases them.
 
+Before it clears the quarantine annotation, fault-quarantine registers the ValidationRequest in the node's validation session. If registration fails, it keeps the quarantine annotation and retries. Registration preserves other requests and failed validation holds. Lifecycle-manager uses resource-version checks when it updates the session, so completing an earlier request cannot overwrite a concurrently registered hold.
+
 For this reason, list every taint that a fault-quarantine rule-set applies in lifecycle-manager schedulingGate.taints. If a taint is not in the list, lifecycle-manager never removes it. Test pods also do not tolerate such a taint, unless the provider template tolerates it. For example, the default k8s-job-template.yaml tolerates NoExecute taints.
 
 Keep the not-under-quarantine readiness criterion. With this criterion, a new quarantine fails the pending validation, and lifecycle-manager does not release the node.

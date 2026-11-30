@@ -56,3 +56,28 @@ func MarshalValidationSession(entries []ValidationSessionEntry) (string, error) 
 
 	return string(b), nil
 }
+
+// EnsureValidationSessionEntry adds a hold without replacing other requests or resetting a failed hold.
+// A request that omitted tests at creation receives its resolved tests when lifecycle-manager registers it.
+func EnsureValidationSessionEntry(value string, entry ValidationSessionEntry) (string, error) {
+	entries, err := ParseValidationSession(value)
+	if err != nil {
+		return "", err
+	}
+
+	for i := range entries {
+		if entries[i].Name != entry.Name {
+			continue
+		}
+
+		if len(entries[i].Tests) != 0 || len(entry.Tests) == 0 {
+			return value, nil
+		}
+
+		entries[i].Tests = entry.Tests
+
+		return MarshalValidationSession(entries)
+	}
+
+	return MarshalValidationSession(append(entries, entry))
+}

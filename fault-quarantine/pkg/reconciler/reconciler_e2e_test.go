@@ -45,6 +45,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
+	annotationutil "github.com/nvidia/nvsentinel/commons/pkg/annotation"
 	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
@@ -1958,10 +1959,18 @@ func TestE2E_ValidationRequestCreatedWhenEventDrained(t *testing.T) {
 		return len(listValidationRequestTests(ctx, t, nodeName)) == 1
 	}, eventuallyTimeout, eventuallyPollInterval, "A ValidationRequest should be created")
 	assert.ElementsMatch(t, []string{"dcgm-diag-test", "nccl-test"}, listValidationRequestTests(ctx, t, nodeName)[0])
+	require.Eventually(t, func() bool {
+		node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+		return err == nil && node.Annotations[common.QuarantineHealthEventAnnotationKey] == ""
+	}, eventuallyTimeout, eventuallyPollInterval, "FQ should finish its recovery update")
 
 	t.Log("Verify the node stays cordoned and tainted pending validation")
 	node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 	require.NoError(t, err)
+	entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "The validation hold must exist before FQ releases its quarantine hold")
+	assert.ElementsMatch(t, []string{"dcgm-diag-test", "nccl-test"}, entries[0].Tests)
 	assert.True(t, node.Spec.Unschedulable, "Node should stay unschedulable pending validation")
 	verifyFQTaintPresent(t, node, "nvidia.com/gpu-xid-error")
 	assert.Empty(t, node.Annotations[common.QuarantineHealthEventAppliedTaintsAnnotationKey],
