@@ -15,14 +15,95 @@
 package controller
 
 import (
+	"maps"
 	"testing"
 
+	annotationutil "github.com/nvidia/nvsentinel/commons/pkg/annotation"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/nvidia/nvsentinel/lifecycle-manager/api/v1alpha1"
 )
+
+// TestReleaseNodeFromSession_LabelGate_ReleasesOnlyAtSessionEnd checks shared gate release and retries.
+func TestReleaseNodeFromSession_LabelGate_ReleasesOnlyAtSessionEnd(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "pending", true: "failed"}[failed], func(t *testing.T) {
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"fault": "active"}, Annotations: map[string]string{}},
+				Spec: corev1.NodeSpec{Unschedulable: true, Taints: []corev1.Taint{{Key: "fault", Value: "active", Effect: corev1.TaintEffectNoSchedule}}}}
+			session, err := annotationutil.MarshalValidationSession([]annotationutil.ValidationSessionEntry{
+				{Name: "first"}, {Name: "second", Failed: failed},
+			})
+			require.NoError(t, err)
+			node.Annotations[annotationutil.ValidationSessionKey] = session
+			gate := &v1alpha1.SchedulingGateConfig{
+				Labels: []v1alpha1.LabelConfig{{Key: "fault", Value: "active", Remove: true}},
+				Taints: []v1alpha1.TaintConfig{{Key: "fault", Value: "active", Effect: corev1.TaintEffectNoSchedule, Remove: true}},
+			}
+			gate.Cordon.Remove = true
+			_, err = releaseNodeFromSession(node, "first", nil, gate)
+			require.NoError(t, err)
+			require.Equal(t, "active", node.Labels["fault"])
+			require.True(t, node.Spec.Unschedulable)
+			require.Len(t, node.Spec.Taints, 1)
+			// The failed entry is released only through the existing explicit deletion/supersession policy.
+			_, err = releaseNodeFromSession(node, "second", nil, gate)
+			require.NoError(t, err)
+			require.NotContains(t, node.Labels, "fault")
+			require.False(t, node.Spec.Unschedulable)
+			require.Empty(t, node.Spec.Taints)
+			changed, err := releaseNodeFromSession(node, "first", nil, gate)
+			require.NoError(t, err)
+			require.False(t, changed)
+		})
+	}
+}
+
+// TestApplySchedulingGateRelease_LabelMatching_RemovesOnlyConfiguredValues checks the taint-style matching contract.
+func TestApplySchedulingGateRelease_LabelMatching_RemovesOnlyConfiguredValues(t *testing.T) {
+	tests := []struct {
+		name       string
+		labels     map[string]string
+		configured []v1alpha1.LabelConfig
+		removed    bool
+	}{
+		{name: "matching pre-existing label", labels: map[string]string{"fault": "active"}, configured: []v1alpha1.LabelConfig{{Key: "fault", Value: "active", Remove: true}}, removed: true},
+		{name: "different value", labels: map[string]string{"fault": "external"}, configured: []v1alpha1.LabelConfig{{Key: "fault", Value: "active", Remove: true}}},
+		{name: "remove false", labels: map[string]string{"fault": "active"}, configured: []v1alpha1.LabelConfig{{Key: "fault", Value: "active"}}},
+		{name: "unconfigured label", labels: map[string]string{"fault": "active"}},
+		{name: "empty value", labels: map[string]string{"fault": ""}, configured: []v1alpha1.LabelConfig{{Key: "fault", Value: "", Remove: true}}, removed: true},
+		{name: "missing empty-value label", labels: map[string]string{}, configured: []v1alpha1.LabelConfig{{Key: "fault", Value: "", Remove: true}}},
+		{name: "nil labels", configured: []v1alpha1.LabelConfig{{Key: "fault", Value: "active", Remove: true}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			before := maps.Clone(tt.labels)
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Labels: tt.labels}}
+			changed := applySchedulingGateRelease(node, &v1alpha1.SchedulingGateConfig{Labels: tt.configured})
+			require.Equal(t, tt.removed, changed)
+			if tt.removed {
+				require.NotContains(t, node.Labels, "fault")
+			} else {
+				require.Equal(t, before, node.Labels)
+			}
+			require.False(t, applySchedulingGateRelease(node, &v1alpha1.SchedulingGateConfig{Labels: tt.configured}))
+		})
+	}
+}
+
+// TestReleaseNodeFromSession_MissingEntry_PreservesGates checks that an unrelated request cannot release gates.
+func TestReleaseNodeFromSession_MissingEntry_PreservesGates(t *testing.T) {
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"fault": "active"}}, Spec: corev1.NodeSpec{Unschedulable: true}}
+	changed, err := releaseNodeFromSession(node, "unknown", nil, &v1alpha1.SchedulingGateConfig{
+		Labels: []v1alpha1.LabelConfig{{Key: "fault", Value: "active", Remove: true}}, Cordon: v1alpha1.CordonConfig{Remove: true},
+	})
+	require.NoError(t, err)
+	require.False(t, changed)
+	require.Equal(t, "active", node.Labels["fault"])
+	require.True(t, node.Spec.Unschedulable)
+}
 
 func TestReadinessViolations_Message_NamesEveryViolationInOrder(t *testing.T) {
 	tests := []struct {

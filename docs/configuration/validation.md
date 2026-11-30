@@ -363,6 +363,10 @@ status:
 | cordon.labelPrefix | string | The prefix for the cordon-by, cordon-reason and cordon-timestamp labels, and the matching uncordon-* labels, that the controller writes when cordon.remove is true |
 | taints[].key, .value, .effect | string | Identifies a taint that test pods must tolerate during validation. The controller does not apply these taints. It expects another process to apply them before the creation of the ValidationRequest. Every test pod automatically tolerates node.kubernetes.io/unschedulable and every taint in this list, whether or not the taint is present on the node. The default k8s-job-template.yaml also tolerates every NoExecute taint |
 | taints[].remove | bool | Whether the controller removes this specific taint when validation completes. For a taint that exists for reasons other than a validation gate, set false |
+| labels[].key, .value | string | Identifies a label to remove. The key must exist and its value must match exactly. An empty value is valid. The controller does not apply labels |
+| labels[].remove | bool | Whether to remove a matching label at the same release point as taints and cordon. Defaults to false. The default labels list is empty |
+
+Label keys and values must satisfy Kubernetes label syntax, even when `remove` is false. Empty values are valid. Invalid entries prevent lifecycle-manager startup. The error identifies the entry index and field.
 
 ### fault-quarantine.validation
 
@@ -376,6 +380,12 @@ status:
 | partialDrainEnabled | bool | Must match node-drainer partialDrainEnabled. When false, a completed drain of a COMPONENT_RESET event counts as a full drain. Defaults to false. Set both with global.partialDrainEnabled |
 
 When fault-quarantine creates a ValidationRequest, it keeps the cordon and every taint that it applied during the quarantine session. After that, fault-quarantine does not track them. When validation passes, lifecycle-manager releases them.
+
+Fault-quarantine also retains rule labels when it creates a ValidationRequest. List each label that lifecycle-manager must remove in `schedulingGate.labels`, with its exact key and value and `remove: true`. Labels not configured for removal remain on the node. Pending, failed, and readiness-blocked validation retains the labels. Another outstanding request also blocks release.
+
+Label removal uses configuration authorization, as with taints. Lifecycle-manager does not track label ownership. A matching label is removed even if it existed before quarantine. A different current value is retained. A same-value write by another controller is not distinguishable from the configured gate.
+
+Set `remove: true` only for dedicated fault-quarantine labels. Leave shared labels unconfigured or set `remove: false`. The other controller or an operator must remove shared labels. Request deletion follows the same readiness and session rules as taint release.
 
 For this reason, list every taint that a fault-quarantine rule-set applies in lifecycle-manager schedulingGate.taints. If a taint is not in the list, lifecycle-manager never removes it. Test pods also do not tolerate such a taint, unless the provider template tolerates it. For example, the default k8s-job-template.yaml tolerates NoExecute taints.
 

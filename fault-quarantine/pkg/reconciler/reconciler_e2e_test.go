@@ -1980,7 +1980,7 @@ func TestE2E_ValidationRequestCreatedWhenEventDrained(t *testing.T) {
 		"nvsentinel-state label should be removed")
 }
 
-func TestE2E_ValidationRequestCreationKeepsTaints(t *testing.T) {
+func TestValidationRequestCreation_Recovery_RetainsConfiguredGates(t *testing.T) {
 	tests := []struct {
 		name    string
 		drained bool
@@ -2024,6 +2024,7 @@ func TestE2E_ValidationRequestCreationKeepsTaints(t *testing.T) {
 							{Kind: "HealthEvent", Expression: "event.checkName == 'GpuXidError' && event.isFatal == true"},
 						}},
 						Taint: config.Taint{Key: "nvidia.com/gpu-xid-error", Value: "true", Effect: "NoSchedule"},
+						Label: config.Label{Key: "nvidia.com/gpu-validation", Value: "active"},
 					},
 				},
 				Validation: validation,
@@ -2060,9 +2061,11 @@ func TestE2E_ValidationRequestCreationKeepsTaints(t *testing.T) {
 			if tc.drained {
 				assert.Len(t, listValidationRequestTests(ctx, t, nodeName), 1)
 				verifyFQTaintPresent(t, node, "nvidia.com/gpu-xid-error")
+				assert.Equal(t, "active", node.Labels["nvidia.com/gpu-validation"])
 			} else {
 				assert.Empty(t, listValidationRequestTests(ctx, t, nodeName))
 				verifyFQTaintAbsent(t, node, "nvidia.com/gpu-xid-error")
+				assert.NotContains(t, node.Labels, "nvidia.com/gpu-validation")
 			}
 		})
 	}
@@ -2093,6 +2096,7 @@ func TestE2E_ValidationRequestCreationFailureKeepsNodeQuarantined(t *testing.T) 
 				}},
 				Taint:  config.Taint{Key: "nvidia.com/gpu-xid-error", Value: "true", Effect: "NoSchedule"},
 				Cordon: config.Cordon{ShouldCordon: true},
+				Label:  config.Label{Key: "nvidia.com/validation-create-failure", Value: "active"},
 			},
 		},
 		Validation: config.ValidationConfig{
@@ -2145,6 +2149,7 @@ func TestE2E_ValidationRequestCreationFailureKeepsNodeQuarantined(t *testing.T) 
 	node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.True(t, node.Spec.Unschedulable, "Node should remain cordoned after failed ValidationRequest creation")
+	assert.Equal(t, "active", node.Labels["nvidia.com/validation-create-failure"])
 	verifyNodeTaintsMatch(t, node, []config.Taint{
 		{Key: "nvidia.com/gpu-xid-error", Value: "true", Effect: "NoSchedule"},
 	})

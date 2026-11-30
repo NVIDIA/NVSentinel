@@ -25,7 +25,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	annotationutil "github.com/nvidia/nvsentinel/commons/pkg/annotation"
@@ -483,16 +482,9 @@ func (r *ValidationRequestReconciler) patchNodeWithRetry(ctx context.Context, no
 			return nil
 		}
 
-		patch, err := kubeclient.NodeMergePatch(original, &node)
-		if err != nil {
-			return fmt.Errorf("build merge patch for node %q: %w", nodeName, err)
-		}
+		patch := client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})
 
-		if patch == nil {
-			return nil
-		}
-
-		return r.Patch(ctx, &node, client.RawPatch(types.MergePatchType, patch))
+		return r.Patch(ctx, &node, patch)
 	})
 }
 
@@ -532,6 +524,21 @@ func applySchedulingGateRelease(node *corev1.Node, schedulingGate *v1alpha1.Sche
 	remainingTaints, taintsChanged := removeConfiguredTaints(node.Spec.Taints, schedulingGate.Taints)
 	node.Spec.Taints = remainingTaints
 	changed = changed || taintsChanged
+
+	return removeConfiguredLabels(node.Labels, schedulingGate.Labels) || changed
+}
+
+func removeConfiguredLabels(labels map[string]string, configured []v1alpha1.LabelConfig) bool {
+	changed := false
+
+	for _, cfg := range configured {
+		value, exists := labels[cfg.Key]
+		if cfg.Remove && exists && value == cfg.Value {
+			delete(labels, cfg.Key)
+
+			changed = true
+		}
+	}
 
 	return changed
 }

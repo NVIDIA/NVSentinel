@@ -345,6 +345,78 @@ func expectAttemptFailedReadiness(vr v1alpha1.ValidationRequest, nodeNames ...st
 }
 
 var _ = Describe("Validation release readiness check", func() {
+	It("releases configured pre-existing labels with the existing scheduling gates", func() {
+		fixture := newReleaseFixture("validation-label-gate", releaseFixtureOptions{
+			nodeLabels: map[string]string{"example.com/fault": "active", "example.com/shared": "keep"},
+		}, "release-label-gate")
+		fixture.config.Validation.Spec.SchedulingGate.Labels = []v1alpha1.LabelConfig{
+			{Key: "example.com/fault", Value: "active", Remove: true},
+			{Key: "example.com/shared", Value: "keep", Remove: false},
+		}
+		vr := fixture.running()
+		node := getNode(ctx, fixture.nodeNames[0])
+		Expect(node.Labels["example.com/fault"]).To(Equal("active"))
+		Expect(node.Spec.Unschedulable).To(BeTrue())
+		Expect(node.Spec.Taints).To(ContainElement(releaseGateTaint))
+		Expect(updateObjectStatusForAllTestGroups(ctx, &vr, testSuccessCondType)).To(Succeed())
+		vr = fixture.reconcile()
+		Expect(vr.Status.Phase).To(Equal(v1alpha1.PhaseSucceeded))
+		node = getNode(ctx, node.Name)
+		Expect(node.Labels).NotTo(HaveKey("example.com/fault"))
+		Expect(node.Labels["example.com/shared"]).To(Equal("keep"))
+		Expect(node.Spec.Unschedulable).To(BeFalse())
+		Expect(node.Spec.Taints).NotTo(ContainElement(releaseGateTaint))
+	})
+
+	DescribeTable("rechecks concurrent changes during a metadata-only label release", func(newFault bool) {
+		fixture := newReleaseFixture("validation-label-race", releaseFixtureOptions{
+			nodeLabels: map[string]string{"example.com/fault": "active"},
+		}, "release-label-race")
+		fixture.config.Validation.Spec.SchedulingGate = &v1alpha1.SchedulingGateConfig{
+			Labels: []v1alpha1.LabelConfig{{Key: "example.com/fault", Value: "active", Remove: true}},
+		}
+		vr := fixture.running()
+		node := getNode(ctx, fixture.nodeNames[0])
+		node.Spec.Unschedulable = false
+		node.Spec.Taints = nil
+		Expect(k8sClient.Update(ctx, &node)).To(Succeed())
+		fired := false
+		fixture.client.beforePatch = func(ctx context.Context, obj client.Object) error {
+			desired, ok := obj.(*corev1.Node)
+			if fired || !ok || desired.Name != node.Name {
+				return nil
+			}
+			if _, exists := desired.Labels["example.com/fault"]; exists {
+				return nil
+			}
+			fired = true
+			latest := getNode(ctx, node.Name)
+			if newFault {
+				latest.Annotations[releaseQuarantineAnnotation] = releaseQuarantineEvent
+			} else {
+				latest.Labels["example.com/fault"] = "external"
+			}
+			return k8sClient.Update(ctx, &latest)
+		}
+		Expect(updateObjectStatusForAllTestGroups(ctx, &vr, testSuccessCondType)).To(Succeed())
+		vr = fixture.reconcile()
+		Expect(fired).To(BeTrue())
+		Expect(fixture.client.conflicts).To(BeNumerically(">", 0))
+		node = getNode(ctx, node.Name)
+		if newFault {
+			expectReleaseBlocked(vr, readinessViolation{node: node.Name, criterion: "not-under-quarantine"})
+			Expect(node.Labels["example.com/fault"]).To(Equal("active"))
+		} else {
+			Expect(vr.Status.Phase).To(Equal(v1alpha1.PhaseSucceeded))
+			Expect(node.Labels["example.com/fault"]).To(Equal("external"))
+		}
+		Expect(node.Spec.Unschedulable).To(BeFalse())
+		Expect(node.Spec.Taints).To(BeEmpty())
+	},
+		Entry("new quarantine blocks release", true),
+		Entry("external value is retained", false),
+	)
+
 	DescribeTable("retains the gate and fails the request when a quarantine starts before release",
 		func(timing, annotation string) {
 			nodeName := "release-" + timing

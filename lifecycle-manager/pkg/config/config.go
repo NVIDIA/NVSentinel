@@ -377,5 +377,21 @@ func validateSchedulingGate(cfg *v1alpha1.ValidationConfiguration) []error {
 		}
 	}
 
+	return append(errs, validateSchedulingGateLabels(cfg.Spec.SchedulingGate.Labels)...)
+}
+
+func validateSchedulingGateLabels(labels []v1alpha1.LabelConfig) []error {
+	var errs []error
+
+	for i, label := range labels {
+		if msgs := validation.IsQualifiedName(label.Key); len(msgs) != 0 {
+			errs = append(errs, fmt.Errorf("spec.schedulingGate.labels[%d].key: %s", i, strings.Join(msgs, ", ")))
+		}
+
+		if msgs := validation.IsValidLabelValue(label.Value); len(msgs) != 0 {
+			errs = append(errs, fmt.Errorf("spec.schedulingGate.labels[%d].value: %s", i, strings.Join(msgs, ", ")))
+		}
+	}
+
 	return errs
 }

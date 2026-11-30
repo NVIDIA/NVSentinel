@@ -15,11 +15,45 @@
 package reconciler
 
 import (
+	"context"
 	"testing"
 
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/config"
+	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/metrics"
 	"github.com/stretchr/testify/assert"
 )
+
+// TestUpdateUncordonMetrics_ValidationGate_CountsOnlyFQRemovals checks deferred label cleanup metrics.
+func TestUpdateUncordonMetrics_ValidationGate_CountsOnlyFQRemovals(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		validation bool
+		dryRun     bool
+		want       float64
+	}{
+		{name: "FQ removes labels", want: 1},
+		{name: "LM will remove labels", validation: true},
+		{name: "dry run", dryRun: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			key := "example.com/fault-" + generateShortTestID()
+			r := &Reconciler{config: ReconcilerConfig{DryRun: tt.dryRun}}
+			before := getCounterVecValue(t, metrics.LabelsRemoved, key)
+			r.updateUncordonMetrics(context.Background(), "metrics-"+generateShortTestID(), nil,
+				[]config.Label{{Key: key, Value: "active"}}, false, tt.validation)
+			assert.Equal(t, before+tt.want, getCounterVecValue(t, metrics.LabelsRemoved, key))
+		})
+	}
+}
+
+// TestBuildUncordonLabelsToRemove_ValidationHandoff_RetainsRuleLabels checks both cleanup paths.
+func TestBuildUncordonLabelsToRemove_ValidationHandoff_RetainsRuleLabels(t *testing.T) {
+	r := &Reconciler{cordonedByLabelKey: "cordoned-by"}
+	labels := []config.Label{{Key: "example.com/fault", Value: "active"}}
+	assert.Contains(t, r.buildUncordonLabelsToRemove(labels, false), "example.com/fault")
+	assert.NotContains(t, r.buildUncordonLabelsToRemove(labels, true), "example.com/fault")
+	assert.NotContains(t, r.buildUncordonLabelsToRemove(labels, true), "cordoned-by")
+}
 
 func TestSelectRuleLabelUsesPriorityThenConfigurationOrder(t *testing.T) {
 	selected := map[string]selectedLabel{}
