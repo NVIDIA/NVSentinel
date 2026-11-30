@@ -3207,6 +3207,78 @@ func TestReconciler_CustomDrainDeletedNode_ReplacedBeforeTheRetry_StillCancels(t
 	require.Empty(t, list.Items, "no DrainRequest is created for the replacement")
 }
 
+// A cancellation of the node's quarantine that arrives while a deleted node's cleanup is pending
+// does not end the event early: the event stays retryable until its DrainRequest is deleted.
+func TestReconciler_CustomDrainDeletedNode_UnquarantineWhileCleanupPending_KeepsRetrying(t *testing.T) {
+	customDrainCfg := config.CustomDrainConfig{
+		Enabled:               true,
+		TemplateMountPath:     "../customdrain/testdata",
+		TemplateFileName:      "drain-template.yaml",
+		Namespace:             "default",
+		ApiGroup:              "drain.example.com",
+		Version:               "v1alpha1",
+		Kind:                  "DrainRequest",
+		StatusConditionType:   "Complete",
+		StatusConditionStatus: "True",
+	}
+
+	setup := setupCustomDrainTest(t, customDrainCfg)
+
+	nodeName := "custom-drain-unquarantined-node"
+	createNode(setup.ctx, t, setup.client, nodeName)
+	createNamespace(setup.ctx, t, setup.client, "default")
+	createPod(setup.ctx, t, setup.client, "default", "pod-1", nodeName, v1.PodRunning, nil, nil, nil)
+
+	gvr := schema.GroupVersionResource{Group: "drain.example.com", Version: "v1alpha1", Resource: "drainrequests"}
+	crName := customdrain.GenerateCRName(nodeName, nodeName+"-event")
+	crExists := func() bool {
+		_, err := setup.dynamicClient.Resource(gvr).Namespace("default").Get(setup.ctx, crName, metav1.GetOptions{})
+		return err == nil
+	}
+
+	event := createHealthEvent(healthEventOptions{nodeName: nodeName, nodeQuarantined: model.Quarantined})
+	setup.mockDB.storeEvent(nodeName, event)
+
+	var failDeletes atomic.Bool
+
+	r := newCustomDrainReconciler(t, setup, customDrainCfg, toggledDeleteDynamicClient{setup.dynamicClient, &failDeletes})
+
+	err := r.ProcessEventGeneric(setup.ctx, event, setup.mockDB, setup.healthEventStore, nodeName)
+	require.ErrorContains(t, err, "waiting for custom drain CR to complete")
+	require.Eventually(t, crExists, 10*time.Second, 500*time.Millisecond, "DrainRequest CR should be created")
+
+	require.NoError(t, setup.client.CoreV1().Nodes().Delete(setup.ctx, nodeName, metav1.DeleteOptions{}))
+	require.Eventually(t, func() bool {
+		_, err := setup.informersInstance.GetNode(nodeName)
+		return errors.IsNotFound(err)
+	}, 10*time.Second, 100*time.Millisecond, "the node cache should drop the deleted node")
+
+	failDeletes.Store(true)
+
+	err = r.ProcessEventGeneric(setup.ctx, event, setup.mockDB, setup.healthEventStore, nodeName)
+	require.ErrorContains(t, err, "injected DrainRequest delete failure")
+
+	// The node's quarantine ends while the cleanup is pending.
+	r.HandleCancellation(setup.ctx, "", nodeName, model.UnQuarantined)
+
+	updatesBefore := setup.mockDB.updates.Load()
+	err = r.ProcessEventGeneric(setup.ctx, event, setup.mockDB, setup.healthEventStore, nodeName)
+	require.ErrorContains(t, err, "injected DrainRequest delete failure", "the event stays retryable")
+	require.Equal(t, updatesBefore, setup.mockDB.updates.Load(), "no status is written while the cleanup fails")
+	require.True(t, crExists())
+
+	failDeletes.Store(false)
+
+	err = r.ProcessEventGeneric(setup.ctx, event, setup.mockDB, setup.healthEventStore, nodeName)
+	require.NoError(t, err)
+
+	statuses := setup.mockDB.recordedEvictionStatuses()
+	require.NotEmpty(t, statuses)
+	require.Equal(t, string(model.Cancelled), statuses[len(statuses)-1])
+	require.Eventually(t, func() bool { return !crExists() }, 10*time.Second, 500*time.Millisecond,
+		"the DrainRequest is deleted before the event ends")
+}
+
 // A DrainRequest kind the API server stopped serving, as after its CRD is removed, leaves nothing to
 // delete: the event of a deleted node ends although discovery no longer finds the kind.
 func TestReconciler_CustomDrainDeletedNode_KindNoLongerServed_EventEnds(t *testing.T) {

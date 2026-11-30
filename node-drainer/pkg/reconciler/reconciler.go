@@ -426,7 +426,12 @@ func (r *Reconciler) ProcessEventGeneric(ctx context.Context,
 
 	nodeQuarantinedStatus := healthEventWithStatus.HealthEventStatus.NodeQuarantined
 
-	if r.isEventCancelled(eventID, nodeName, (*model.Status)(&nodeQuarantinedStatus),
+	// An event whose node was found deleted finishes that cancellation, which deletes its
+	// DrainRequest before the event turns terminal. The ordinary cancellation below would write
+	// Cancelled even if that delete failed, and leave the DrainRequest behind.
+	_, deletedNodeCancelPending := r.deletedNodeCancels.Load(eventID)
+
+	if !deletedNodeCancelPending && r.isEventCancelled(eventID, nodeName, (*model.Status)(&nodeQuarantinedStatus),
 		healthEventWithStatus.CreatedAt) {
 		slog.InfoContext(ctx, "Event was cancelled, performing cleanup", "node", nodeName, "eventID", eventID)
 
@@ -676,7 +681,11 @@ func (r *Reconciler) executeTerminalAction(ctx context.Context, action *evaluato
 
 		if action.NodeDeleted {
 			r.deletedNodeCancels.Delete(eventID)
-			r.queueManager.ClearNodeDraining(nodeName)
+
+			// A newer event of the same node name, as for a replacement, keeps the node's drain.
+			if !r.newerDrainInProgress(nodeName, healthEvent.CreatedAt) {
+				r.queueManager.ClearNodeDraining(nodeName)
+			}
 		}
 
 		return nil
