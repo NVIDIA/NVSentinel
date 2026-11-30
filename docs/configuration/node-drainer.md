@@ -165,7 +165,22 @@ global:
 
 #### GPU sharing
 
-With GPU sharing in the NVIDIA device plugin, time-slicing or MPS, the plugin reports each replica of a GPU as `<uuid>::<replica>`, such as `GPU-aaaa::0` and `GPU-aaaa::1`. Health events name the GPU by its UUID, `GPU-aaaa`. The default entry sets `replicaSeparator: "::"`, so the pod device mapper records only the part before `::`. A partial drain for `GPU-aaaa` then evicts every pod that uses a replica of that GPU.
+With GPU sharing in the NVIDIA device plugin, time-slicing or MPS, the plugin reports each replica of a GPU as `<uuid>::<replica>`, such as `GPU-aaaa::0` and `GPU-aaaa::1`. Health events name the GPU by its UUID, `GPU-aaaa`. The default entry sets `replicaSeparator: "::"`, so the pod device mapper records only the part before the first `::`. A partial drain for `GPU-aaaa` then evicts every pod that uses a replica of that GPU.
+
+With `renameByDefault: true` in the sharing configuration of the device plugin, shared GPUs are advertised under a renamed resource, `nvidia.com/gpu.shared`, which the default entry does not list. The mapper does not record pods that request it, and a partial drain does not evict them. List the renamed resource in the same entry as `nvidia.com/gpu`, so that it gets the same `replicaSeparator`. Helm replaces a list instead of merging it, so repeat the other entries:
+
+```yaml
+global:
+  partialRemediationEntityTypes:
+    GPU_UUID:
+      devices:
+        - resourceNames: ["nvidia.com/gpu", "nvidia.com/pgpu", "nvidia.com/gpu.shared"]
+          replicaSeparator: "::"
+        - driver: gpu.nvidia.com
+          deviceClasses: ["gpu.nvidia.com"]
+          entityValueAttribute: uuid
+      scopedActions: ["COMPONENT_RESET"]
+```
 
 A resource name can have only one `replicaSeparator`. Set it only for a device plugin that adds such a suffix. For a plugin whose IDs contain the separator as part of the device ID, leave it empty, which records the IDs as they are. DRA entries cannot set it.
 

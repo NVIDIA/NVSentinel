@@ -45,7 +45,8 @@ type PartialRemediationDevice struct {
 	ResourceNames []string `toml:"resourceNames"`
 	// ReplicaSeparator, for a device-plugin entry, separates the device ID from a replica suffix that the
 	// plugin adds when it shares one device, such as "::" in GPU-aaaa::0 from the NVIDIA device plugin with
-	// time-slicing or MPS. The pod device mapper records only the part before it. Empty records IDs as they are.
+	// time-slicing or MPS. The pod device mapper records only the part before its first occurrence. Empty records
+	// IDs as they are.
 	ReplicaSeparator string `toml:"replicaSeparator"`
 	// Driver is the name that the kubelet reports for an allocated DRA device.
 	Driver string `toml:"driver"`
