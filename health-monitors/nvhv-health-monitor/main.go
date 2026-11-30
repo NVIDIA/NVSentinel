@@ -47,8 +47,8 @@ var (
 		"Loopback address of NVHV's gRPC verdict API")
 	pollInterval = flag.Duration("poll-interval", 15*time.Second,
 		"How often to call NVHV")
-	requestTimeout = flag.Duration("request-timeout", 0,
-		"Timeout of one NVHV call; defaults to the poll interval and may not exceed it")
+	requestTimeout = flag.Duration("request-timeout", 90*time.Second,
+		"Timeout of one NVHV call; keep it above NVHV's collection timeout (60s by default), so NVHV can report a stuck source as a collection failure before the call ends")
 	nodeName = flag.String("node-name", os.Getenv("NODE_NAME"),
 		"Node name. Defaults to the NODE_NAME environment variable")
 )
@@ -103,16 +103,11 @@ func validateFlags() (time.Duration, error) {
 		return 0, errors.New("poll-interval must be positive")
 	}
 
-	timeout := *requestTimeout
-	if timeout == 0 {
-		timeout = *pollInterval
+	if *requestTimeout <= 0 {
+		return 0, errors.New("request-timeout must be positive")
 	}
 
-	if timeout < 0 || timeout > *pollInterval {
-		return 0, fmt.Errorf("request-timeout must be positive and at most the poll interval (%s)", *pollInterval)
-	}
-
-	return timeout, nil
+	return *requestTimeout, nil
 }
 
 // logVerdict is a placeholder until verdicts are turned into health events.

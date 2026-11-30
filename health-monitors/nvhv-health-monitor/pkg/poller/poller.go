@@ -41,8 +41,8 @@ type Poller struct {
 	// defaults.
 	Request  func() verdict.Request
 	Interval time.Duration
-	// Timeout bounds one Evaluate call. It should not exceed Interval, so a
-	// call never outlives the next poll.
+	// Timeout bounds one Evaluate call. Polls do not overlap: a call that
+	// outlasts Interval delays the next poll.
 	Timeout time.Duration
 }
 
