@@ -25,7 +25,7 @@ Find the nodes that run DCGM 3.x:
 kubectl get nodes -l nvsentinel.dgxc.nvidia.com/dcgm.version=3.x
 ```
 
-Upgrade DCGM on these nodes to 4.x before you upgrade NVSentinel to the release that removes DCGM 3.x support. The steps depend on `global.dcgm.mode`.
+Before you upgrade NVSentinel to the release that removes DCGM 3.x support, do the steps for your `global.dcgm.mode`.
 
 ### Operator Service Mode
 
