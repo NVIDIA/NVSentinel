@@ -183,8 +183,8 @@ Label every GPU node with its DCGM major version. The only accepted values are `
 # One node
 kubectl label node <node-name> nvsentinel.dgxc.nvidia.com/dcgm.version=4.x --overwrite
 
-# Many nodes at once. Use a selector that matches only the nodes running DCGM 4.x.
-kubectl label node -l <your-4.x-selector> nvsentinel.dgxc.nvidia.com/dcgm.version=4.x --overwrite
+# Many nodes at once. In external-hostengine mode, match only the nodes whose hostengine runs DCGM 4.x.
+kubectl label node -l <your-selector> nvsentinel.dgxc.nvidia.com/dcgm.version=4.x --overwrite
 ```
 
 The `--overwrite` flag replaces an existing value, for example `3.x`. Without the flag, `kubectl` rejects the change on a node that already has the label.
@@ -193,7 +193,7 @@ In `external-hostengine` mode, label a node `4.x` only when its hostengine runs 
 
 In `embedded-mode`, the GPU Health Monitor image contains DCGM. Label each GPU node `4.x`. A DCGM upgrade on the host is not necessary.
 
-If your fleet is truly uniform, `nvidia.com/gpu.present=true` is a usable selector. This label comes from Node Feature Discovery, which the GPU Operator installs. If you run neither Node Feature Discovery nor the GPU Operator, use your own selector. This is common in `embedded-mode`.
+In `embedded-mode`, or in `external-hostengine` mode when every hostengine runs DCGM 4.x, `nvidia.com/gpu.present=true` is a usable selector. This label comes from Node Feature Discovery, which the GPU Operator installs. If you run neither Node Feature Discovery nor the GPU Operator, use your own selector. This is common in `embedded-mode`.
 
 Make sure that a GPU Health Monitor pod runs on each labeled node:
 
