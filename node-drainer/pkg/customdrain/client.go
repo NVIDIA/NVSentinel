@@ -25,7 +25,6 @@ import (
 	"text/template"
 
 	"k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -249,31 +248,13 @@ func (c *Client) GetCRStatus(ctx context.Context, crName string) (bool, bool, er
 	return true, c.isCRComplete(*cr), nil
 }
 
-// DeleteDrainCR deletes the named drain CR. A CR that is already gone is not an error.
+// DeleteDrainCR deletes the named drain CR. A CR that is already gone is not an error. It uses
+// the resource resolved at startup: the configured group, version and kind always map to it, and
+// a discovery lookup can miss a kind it still serves when part of discovery fails. The API server
+// answers NotFound if the kind is no longer served.
 func (c *Client) DeleteDrainCR(ctx context.Context, crName string) error {
-	gvk := schema.GroupVersionKind{
-		Group:   c.config.ApiGroup,
-		Version: c.config.Version,
-		Kind:    c.config.Kind,
-	}
-
-	resource := c.resource
-
-	mapping, err := c.restMapper.RESTMappingWithContext(ctx, gvk.GroupKind(), gvk.Version)
-
-	switch {
-	case err == nil:
-		resource = mapping.Resource
-	case meta.IsNoMatchError(err):
-		// Discovery can miss a kind it still serves when part of it fails, so a no-match does not
-		// show the kind is gone. Delete with the resource resolved at startup: the API server
-		// answers NotFound if the kind is no longer served.
-	default:
-		return fmt.Errorf("failed to get REST mapping for %s: %w", gvk, err)
-	}
-
-	err = c.dynamicClient.
-		Resource(resource).
+	err := c.dynamicClient.
+		Resource(c.resource).
 		Namespace(c.config.Namespace).
 		Delete(ctx, crName, metav1.DeleteOptions{DryRun: c.dryRunMode})
 

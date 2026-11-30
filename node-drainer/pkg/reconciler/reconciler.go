@@ -94,6 +94,12 @@ type Reconciler struct {
 	nodeEventsMap       map[string]eventStatusMap
 	cancelledNodes      map[string]cancellationCutoff
 	nodeEventsMapMu     sync.Mutex
+	// deletedNodeCancels holds the IDs of events whose node was found deleted and whose
+	// cancellation has not finished, as when their DrainRequest could not be deleted. Their retry
+	// finishes the cancellation without looking at the node again: a node of the same name may
+	// have registered meanwhile, and the old node's DrainRequest must not drain it. A restart
+	// forgets them, and the event is then evaluated again.
+	deletedNodeCancels sync.Map
 }
 
 // NewReconciler creates the drain evaluator and registers the reconciler with its event queue.
@@ -471,6 +477,16 @@ func (r *Reconciler) ProcessEventGeneric(ctx context.Context,
 func (r *Reconciler) evaluateEvent(ctx context.Context, healthEvent model.HealthEventWithStatus,
 	event datastore.Event, database queue.DataStore, healthEventStore datastore.HealthEventStore, nodeName string,
 ) (*evaluator.DrainActionResult, error) {
+	if _, pending := r.deletedNodeCancels.Load(utils.ExtractEventID(event)); pending {
+		slog.InfoContext(ctx, "Finishing the cancellation of an event whose node was deleted", "node", nodeName)
+
+		return &evaluator.DrainActionResult{
+			Action:      evaluator.ActionCancel,
+			Status:      model.Cancelled,
+			NodeDeleted: true,
+		}, nil
+	}
+
 	recordDecision := func(ctx context.Context, decision *protos.DrainDecision) error {
 		if err := r.recordNewDrainDecision(ctx, decision, event, database, nodeName); err != nil {
 			return err
@@ -639,8 +655,11 @@ func (r *Reconciler) executeTerminalAction(ctx context.Context, action *evaluato
 		r.clearEventStatus(eventID, nodeName)
 
 		// A deleted node's DrainRequest can no longer complete. It is deleted before the event
-		// turns terminal, so a failed or timed-out deletion is retried with the event.
+		// turns terminal, so a failed or timed-out deletion is retried with the event, and the
+		// retry finishes this cancellation whatever node of the name exists by then.
 		if action.NodeDeleted {
+			r.deletedNodeCancels.Store(eventID, struct{}{})
+
 			cleanupCtx, cancel := context.WithTimeout(ctx, deletedNodeCleanupTimeout)
 			err := r.deleteCustomDrainCR(cleanupCtx, nodeName, event)
 
@@ -656,6 +675,7 @@ func (r *Reconciler) executeTerminalAction(ctx context.Context, action *evaluato
 		}
 
 		if action.NodeDeleted {
+			r.deletedNodeCancels.Delete(eventID)
 			r.queueManager.ClearNodeDraining(nodeName)
 		}
 

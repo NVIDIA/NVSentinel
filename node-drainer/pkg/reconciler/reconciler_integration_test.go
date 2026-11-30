@@ -3104,6 +3104,109 @@ func TestReconciler_CustomDrainDeletedNode_FailedCRDeletionIsRetried(t *testing.
 	}, 10*time.Second, 500*time.Millisecond, "the retry deletes the DrainRequest CR")
 }
 
+// toggledDeleteDynamicClient fails every Delete while fail is set, and passes the rest through.
+type toggledDeleteDynamicClient struct {
+	dynamic.Interface
+	fail *atomic.Bool
+}
+
+func (c toggledDeleteDynamicClient) Resource(gvr schema.GroupVersionResource) dynamic.NamespaceableResourceInterface {
+	return toggledDeleteResource{c.Interface.Resource(gvr), c.fail}
+}
+
+type toggledDeleteResource struct {
+	dynamic.NamespaceableResourceInterface
+	fail *atomic.Bool
+}
+
+func (r toggledDeleteResource) Namespace(namespace string) dynamic.ResourceInterface {
+	return toggledDeleteNamespacedResource{r.NamespaceableResourceInterface.Namespace(namespace), r.fail}
+}
+
+type toggledDeleteNamespacedResource struct {
+	dynamic.ResourceInterface
+	fail *atomic.Bool
+}
+
+func (r toggledDeleteNamespacedResource) Delete(ctx context.Context, name string, options metav1.DeleteOptions,
+	subresources ...string) error {
+	if r.fail.Load() {
+		return fmt.Errorf("injected DrainRequest delete failure")
+	}
+
+	return r.ResourceInterface.Delete(ctx, name, options, subresources...)
+}
+
+// A node of the same name that registers while the cancellation of the deleted node's event is
+// retried is a replacement: the retry still cancels the event and deletes its DrainRequest, and
+// creates none for the new node.
+func TestReconciler_CustomDrainDeletedNode_ReplacedBeforeTheRetry_StillCancels(t *testing.T) {
+	customDrainCfg := config.CustomDrainConfig{
+		Enabled:               true,
+		TemplateMountPath:     "../customdrain/testdata",
+		TemplateFileName:      "drain-template.yaml",
+		Namespace:             "default",
+		ApiGroup:              "drain.example.com",
+		Version:               "v1alpha1",
+		Kind:                  "DrainRequest",
+		StatusConditionType:   "Complete",
+		StatusConditionStatus: "True",
+	}
+
+	setup := setupCustomDrainTest(t, customDrainCfg)
+
+	nodeName := "custom-drain-replaced-node"
+	createNode(setup.ctx, t, setup.client, nodeName)
+	createNamespace(setup.ctx, t, setup.client, "default")
+	createPod(setup.ctx, t, setup.client, "default", "pod-1", nodeName, v1.PodRunning, nil, nil, nil)
+
+	gvr := schema.GroupVersionResource{Group: "drain.example.com", Version: "v1alpha1", Resource: "drainrequests"}
+	crName := customdrain.GenerateCRName(nodeName, nodeName+"-event")
+	crExists := func() bool {
+		_, err := setup.dynamicClient.Resource(gvr).Namespace("default").Get(setup.ctx, crName, metav1.GetOptions{})
+		return err == nil
+	}
+
+	event := createHealthEvent(healthEventOptions{nodeName: nodeName, nodeQuarantined: model.Quarantined})
+	setup.mockDB.storeEvent(nodeName, event)
+
+	err := setup.reconciler.ProcessEventGeneric(setup.ctx, event, setup.mockDB, setup.healthEventStore, nodeName)
+	require.ErrorContains(t, err, "waiting for custom drain CR to complete")
+	require.Eventually(t, crExists, 10*time.Second, 500*time.Millisecond, "DrainRequest CR should be created")
+
+	require.NoError(t, setup.client.CoreV1().Nodes().Delete(setup.ctx, nodeName, metav1.DeleteOptions{}))
+	require.Eventually(t, func() bool {
+		_, err := setup.informersInstance.GetNode(nodeName)
+		return errors.IsNotFound(err)
+	}, 10*time.Second, 100*time.Millisecond, "the node cache should drop the deleted node")
+
+	var failDeletes atomic.Bool
+
+	failDeletes.Store(true)
+
+	r := newCustomDrainReconciler(t, setup, customDrainCfg, toggledDeleteDynamicClient{setup.dynamicClient, &failDeletes})
+	err = r.ProcessEventGeneric(setup.ctx, event, setup.mockDB, setup.healthEventStore, nodeName)
+	require.ErrorContains(t, err, "injected DrainRequest delete failure")
+	require.True(t, crExists())
+
+	createNode(setup.ctx, t, setup.client, nodeName)
+	waitForNodeInInformer(t, setup.informersInstance, nodeName)
+	failDeletes.Store(false)
+
+	err = r.ProcessEventGeneric(setup.ctx, event, setup.mockDB, setup.healthEventStore, nodeName)
+	require.NoError(t, err, "the retry cancels the event of the replaced node")
+
+	statuses := setup.mockDB.recordedEvictionStatuses()
+	require.NotEmpty(t, statuses)
+	require.Equal(t, string(model.Cancelled), statuses[len(statuses)-1])
+	require.Eventually(t, func() bool { return !crExists() }, 10*time.Second, 500*time.Millisecond,
+		"the old node's DrainRequest is deleted, not reused for the replacement")
+
+	list, err := setup.dynamicClient.Resource(gvr).Namespace("default").List(setup.ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Empty(t, list.Items, "no DrainRequest is created for the replacement")
+}
+
 // A DrainRequest kind the API server stopped serving, as after its CRD is removed, leaves nothing to
 // delete: the event of a deleted node ends although discovery no longer finds the kind.
 func TestReconciler_CustomDrainDeletedNode_KindNoLongerServed_EventEnds(t *testing.T) {
