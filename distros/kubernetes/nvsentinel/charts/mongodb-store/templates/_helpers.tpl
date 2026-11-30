@@ -293,6 +293,26 @@ is force, or auto (the default) on a cluster with the OpenShift security API.
 {{- end }}
 
 {{/*
+securityContext for the Bitnami MongoDB init containers (mongodb.initContainers),
+rendered with the Bitnami subchart as the context. The kubectl helper image sets
+no user. The containers take runAsUser and runAsGroup from podSecurityContext
+when it is enabled and sets them, so a cluster that requires a specific UID
+range keeps working, and fall back to 1001, the user the earlier Bitnami kubectl
+image ran them as. The subchart's renderSecurityContext then removes both on
+OpenShift, so the platform assigns them from the namespace's range.
+*/}}
+{{- define "mongodb-store.bitnamiInitSecurityContext" -}}
+{{- $pod := .Values.podSecurityContext | default dict -}}
+{{- $user := 1001 -}}
+{{- $group := 1001 -}}
+{{- if $pod.enabled -}}
+{{- $user = $pod.runAsUser | default 1001 -}}
+{{- $group = $pod.runAsGroup | default 1001 -}}
+{{- end -}}
+{{- include "common.compatibility.renderSecurityContext" (dict "secContext" (dict "runAsUser" $user "runAsGroup" $group "runAsNonRoot" true "allowPrivilegeEscalation" false "capabilities" (dict "drop" (list "ALL")) "seccompProfile" (dict "type" "RuntimeDefault")) "context" .) -}}
+{{- end }}
+
+{{/*
 securityContext for the kubectl helper containers of the create-mongodb-database
 Job. The helper image sets no user, so without this they would run as root.
 1001 is the user the earlier Bitnami kubectl image ran as. On OpenShift the
