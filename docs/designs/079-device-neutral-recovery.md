@@ -60,9 +60,33 @@ The umbrella validation template checks the `identity` block, and fault-quaranti
 
 Both components keep today's check name and error code matching. In both, an identity match still needs the other entities of the fault, apart from its slot entities, to match. A fault that recorded no slot entities clears only by identity. A fault that recorded both `GPU` and `PCI` needs both to match, so two GPUs that swap indices after a reboot do not clear each other's faults.
 
-**fault-quarantine** stores one key for each entity of the fault and releases the node only when no key is left. A slot match needs the healthy event to name the identity entity type, whatever its value, and every slot entity of the fault. An identity match also removes the slot keys that the fault recorded for that identity when the healthy event names the same slot entity types, whatever their values, so a device that moved after a reboot releases the node. Only a fault with one identity has an unambiguous slot. For a fault that names several identities, an identity match removes only the identity key, and its slot keys clear by slot match or exact match. If a reboot changes those slot values, the slot keys stay and the node stays cordoned until an operator clears them. The slot entities are also kept in the event metadata under the existing `nvsentinel.dgxc.nvidia.com/gpu-recovery-slot` key, as for GPUs today, so they survive compaction of the node annotation. If a monitor breaks the contract in [Decision](#decision) and sends fewer entity types in the healthy event, the keys for the missing types stay and the node stays cordoned. This fails closed.
+#### fault-quarantine
 
-**platform-connectors** clears a condition message by slot when the message contains every entity of the healthy event apart from the identity. It clears a message by identity when the message names the full identity and every non-slot entity of the healthy event, whatever its slot entities, as it does for GPUs since #2377. It shortens an identity value in a long message only when the message also names a slot entity, so the shortened message can still clear by slot. When even the shortened messages do not fit, platform-connectors cuts the last message at the byte level, which can remove its slot entities. That message then clears only by a healthy event with no entities. A shortened message does not clear by identity, because two devices can share the shortened value, as for GPUs since #2377. After a reboot that moves such a device, its condition stays `True` until a healthy event with no entities clears it. If a monitor breaks the contract, a healthy event with more entity types leaves the condition `True`, and one with fewer entity types clears it. A fault that names several devices is one message, so a healthy event for one of them clears the whole message, as today. The condition can then report the node healthy while another device of that fault is still faulty, and fault-quarantine keeps the node cordoned. Clearing is safe because node conditions do not drive quarantine, drain or remediation. The rule for messages written before they carried the PCI address stays GPU-only, because no other device type has such messages, and a later release removes it.
+fault-quarantine stores one key for each entity of the fault, and releases the node only when no key is left. It keeps the slot entities of a fault in the event metadata under the existing `nvsentinel.dgxc.nvidia.com/gpu-recovery-slot` key, as for GPUs today, so that they survive compaction of the node annotation.
+
+- **Slot match.** The healthy event names the identity type, whatever its value, and every slot entity of the fault. All keys of the fault clear.
+- **Identity match.** The healthy event names the same identity. If it also names the same slot types, whatever their values, the slot keys of that identity clear too, so a device that moved after a reboot releases the node. This is new: today the key of the old GPU index stays.
+
+The node stays cordoned in these cases:
+
+- The fault names several identities, so its slot keys cannot be tied to one of them. An identity match then clears only the identity key. If a reboot changed the slot values, the slot keys stay until an operator clears them.
+- A monitor breaks the contract in [Decision](#decision) and sends fewer entity types. The keys of the missing types stay. This fails closed.
+
+#### platform-connectors
+
+platform-connectors stores one condition message for each fault.
+
+- **Slot match.** The message contains every entity of the healthy event apart from the identity.
+- **Identity match.** The message names the full identity and every non-slot entity of the healthy event, whatever its slot entities, as for GPUs since #2377.
+
+Some messages clear later than the device, or earlier:
+
+- To save space, a long message can keep only a shortened identity, but only when it also names a slot entity. A shortened identity never matches, because two devices can share it. So after a reboot that moves the device, the message stays until a healthy event with no entities clears it.
+- When even the shortened messages do not fit, the last message is cut at the byte level and can lose its slot entities. Only a healthy event with no entities clears it.
+- A fault that names several devices is one message. A healthy event for one of them clears the whole message, as today, while another device can still be faulty.
+- A monitor that breaks the contract with more entity types leaves the message; with fewer entity types it clears it.
+
+In each case only the node condition is wrong. fault-quarantine keeps its own state, and node conditions do not drive quarantine, drain or remediation. The rule for messages written before they carried the PCI address stays GPU-only, because no other device type has such messages, and a later release removes it.
 
 ### Backwards compatibility
 
