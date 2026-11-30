@@ -10,7 +10,7 @@ The current [cleanup hook](../../distros/kubernetes/nvsentinel/templates/node-co
 
 ## Decision
 
-Use a **Hash-named cleanup Job** with no Helm or Argo CD hook annotations. It resolves retired faults through normal health-event ingestion before removing obsolete conditions.
+Use a **Hash-named cleanup Job** with no Helm or Argo CD hook annotations. [Monitor-owned retirement](#monitor-owned-retirement) is under review as the default path for checks whose monitor still runs, with the Job kept for the cases it cannot cover. It resolves retired faults through normal health-event ingestion before removing obsolete conditions.
 
 | Target | Condition | Quarantine annotation and cordon |
 |---|---|---|
@@ -127,11 +127,13 @@ These are identity constraints, not a promise that every tool accepts unnamed or
 
 There is no reviewed list for this case, so the candidates must be computed. That needs the stored events, and the Job has no datastore access. So platform-connectors computes the candidates when it starts with an override rule set that it has not checked before:
 
-1. For each tracked fault of an NVSentinel-owned condition that is `True`, read the latest stored unhealthy event with the same identity.
+1. For each tracked fault of an NVSentinel-owned condition, whether the condition is `True` or `False`, read the latest stored unhealthy event with the same identity. Apply the same ownership and identity checks as for retired faults. A `False` condition can still have a tracked fault that keeps the node quarantined.
 2. Run that event through the current transformers. It is a candidate if the result is healthy or no longer fatal.
 3. By default, only log and count the candidates. With `platformConnector.overrideRecovery.enabled`, publish recovery events built as in step 3 of [Recovery of retired faults](#recovery-of-retired-faults), with the message `Healthy event for check <checkName>, published after an override change`. The UID fence and the completion rules apply unchanged.
 
 A candidate whose check is not in the known-check inventory may be a missing retirement entry. It is only reported, never recovered.
+
+"A rule set it has not checked before" is defined by a scan key: the SHA-256 of the effective override rules, the value of `platformConnector.overrideRecovery.enabled`, and `platformConnector.overrideRecovery.rescanGeneration`. After a complete scan, platform-connectors stores the key in the datastore, in the same database as the health events, so it survives restarts and is shared by all replicas. A scan runs at start whenever the stored key differs. So changing a rule, enabling recovery after reviewing the logged candidates, or incrementing `rescanGeneration` each causes one new scan. An interrupted scan stores nothing and runs again at the next start.
 
 ### Rollout and hook migration
 
@@ -186,6 +188,39 @@ Run dry-run first on an explicit node selector. Export candidate identities for 
 - Keep disabled recovery opt-in and preserve session release rules.
 
 ## Alternatives Considered
+
+### Monitor-owned retirement
+
+A reviewer proposed that the health monitor that owns a check also clears it when the check is retired, so that ownership is clear: each publisher cleans up the conditions and faults of its own checks, and no separate Job does it.
+
+How it would work:
+
+1. Each monitor ships the list of checks it retired, in code, with the release that retires them. It keeps the list for the supported skipped-release upgrade window.
+2. When the monitor starts on a node, it publishes one healthy event per retired check: its own agent, component class and version, no entities, action `NONE`, and the metadata key `nvsentinel.nvidia.com/retired-check: "true"`.
+3. Fault-quarantine needs no change. A healthy event without entities already removes every tracked entity of that check (`health_events_annotation_map.go`), and quarantine release follows its normal rules.
+4. Platform-connectors needs one change. Today a healthy event for a missing condition creates a `False` condition (`processNodeCondition`), so repeating step 2 at every start would recreate the stale entries. For an event with the retired-check key, the condition writer instead removes the condition of that type if its Reason matches the ownership convention, and creates nothing when it is absent.
+
+The events repeat at every start and are idempotent. Fault-quarantine skips a healthy event with no tracked fault, and the removal is a no-op once the condition is gone. A renamed check is the same case: the monitor publishes the new name, and lists the old one as retired.
+
+Changes needed:
+
+- A shared helper in `commons/pkg/healthpub` that publishes the retirement events, used by each NVSentinel monitor (GPU, syslog, NIC, CSP, Kubernetes object, and others) with its own retired list.
+- The retired-check handling in the platform-connectors condition writer, with tests for removal, absence and a mismatched Reason.
+- Version skew: an older connector treats the event as an ordinary healthy event and writes `False`, which still clears the fault. Upgrade the connector before the monitors to get the removal.
+
+Compared with the cleanup Job:
+
+| | Monitor-owned retirement | Cleanup Job |
+|---|---|---|
+| Ownership | The publisher retires its own checks | A separate Job acts on behalf of publishers |
+| Authority | Uses each monitor's existing publish path; no cross-node token, no `nodes/status` patch | Needs a connector allowlist entry and `nodes/status` patch |
+| Coverage | Only checks whose monitor still runs on the node | Any check in the reviewed inventory |
+| Removed monitors, third-party publishers | Not covered | Covered |
+| Disabled checks | Not covered; disabling is not retirement, and the monitor cannot verify repair | Opt-in recovery |
+| Override reclassification (#2520) | Not covered | Covered by the connector scan |
+| Operator steps | None | Enable, dry-run, scope |
+
+Recommendation: use monitor-owned retirement as the default path for checks whose monitor still runs. It covers the common case, a monitor dropping or renaming one of its checks, with clear ownership and no new authority. Keep the cleanup Job, opt-in and off by default, for the cases a monitor cannot cover: a removed monitor, an opt-in recovery of a disabled check, and override reclassification. If reviewers prefer one mechanism, monitor-owned retirement alone is simpler, but the conditions and faults of a removed monitor then need manual cleanup by an operator.
 
 ### Platform-connectors startup reconciliation
 
