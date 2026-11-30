@@ -43,10 +43,7 @@ The GPU Health Monitor starts an in-process DCGM hostengine and exposes it to po
 
 ## DCGM Version Selection
 
-> [!WARNING]
-> **Deprecated:** DCGM 3.x support is deprecated and will be removed on 30 November 2026. DCGM 3.x is end-of-life and gets no more patches. After the removal, NVSentinel will not detect faults on nodes that run DCGM 3.x. To find these nodes, run `kubectl get nodes -l nvsentinel.dgxc.nvidia.com/dcgm.version=3.x`. Upgrade DCGM on these nodes to 4.x. For the details, refer to [GPU Health Monitor: DCGM 3.x Support Removal](../deprecations/gpu-health-monitor-dcgm-3-support-removal.md).
-
-Use a GPU Health Monitor image that has the same DCGM major version as its hostengine. The `nvsentinel.dgxc.nvidia.com/dcgm.version` node label selects the 3.x or 4.x image of the GPU Health Monitor.
+The GPU Health Monitor supports DCGM 4.x only. It runs only on nodes that have the `nvsentinel.dgxc.nvidia.com/dcgm.version=4.x` label.
 
 In `operator-service` mode, `nvidia-labeler` sets this label from the version in the DCGM pod image. In `external-hostengine` and `embedded-mode`, you must supply the label.
 
@@ -166,7 +163,7 @@ The GPU Operator sets the label to `true` again before the new driver loads. Thu
 
 ### DCGM Version Node Label
 
-The GPU Health Monitor has one DaemonSet for each DCGM major version. Each DaemonSet selects nodes by the `nvsentinel.dgxc.nvidia.com/dcgm.version` label. Thus, every node gets the GPU Health Monitor image that matches its DCGM. The chart renders this `nodeSelector` in all three modes, but only `operator-service` supplies the label for you.
+The GPU Health Monitor DaemonSet selects nodes by the `nvsentinel.dgxc.nvidia.com/dcgm.version=4.x` label. Thus, the GPU Health Monitor runs only on nodes whose DCGM matches its image. The chart renders this `nodeSelector` in all three modes, but only `operator-service` supplies the label for you.
 
 | Mode | Who sets the label |
 |---|---|
@@ -180,19 +177,17 @@ One case still removes the label. NVSentinel does not manage a node that has the
 
 An unlabeled node runs no GPU Health Monitor pod, and nothing reports an error. The DaemonSet stays healthy, because Kubernetes never schedules a pod that it can reject. GPU health monitoring is silently absent on that node.
 
-Label every GPU node with its DCGM major version. The only accepted values are `3.x` and `4.x`. `nvidia-labeler` treats any other value as absent.
+Label every GPU node with its DCGM major version. The only accepted values are `3.x` and `4.x`. `nvidia-labeler` treats any other value as absent. The GPU Health Monitor runs only on nodes with the label `4.x`.
 
 ```bash
 # One node
 kubectl label node <node-name> nvsentinel.dgxc.nvidia.com/dcgm.version=4.x
 
-# Many nodes at once. Label each DCGM version separately, using a selector that
-# matches only the nodes running that version.
+# Many nodes at once. Use a selector that matches only the nodes running DCGM 4.x.
 kubectl label node -l <your-4.x-selector> nvsentinel.dgxc.nvidia.com/dcgm.version=4.x
-kubectl label node -l <your-3.x-selector> nvsentinel.dgxc.nvidia.com/dcgm.version=3.x
 ```
 
-Do not label every GPU node with one version. If a node runs DCGM 3.x and has the label `4.x`, it gets the 4.x image of the GPU Health Monitor. That image then fails against the hostengine that it finds.
+Label a node `4.x` only when it runs DCGM 4.x. If a node runs DCGM 3.x and has the label `4.x`, it gets the 4.x image of the GPU Health Monitor. That image then fails against the hostengine that it finds.
 
 If your fleet is truly uniform, `nvidia.com/gpu.present=true` is a usable selector. This label comes from Node Feature Discovery, which the GPU Operator installs. If you run neither Node Feature Discovery nor the GPU Operator, use your own selector. This is common in `embedded-mode`.
 
