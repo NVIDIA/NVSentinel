@@ -193,8 +193,6 @@ In `external-hostengine` mode, label a node `4.x` only when its hostengine runs 
 
 In `embedded-mode`, the GPU Health Monitor image contains DCGM. Label each GPU node `4.x`. A DCGM upgrade on the host is not necessary.
 
-In `embedded-mode`, or in `external-hostengine` mode when every hostengine runs DCGM 4.x, `nvidia.com/gpu.present=true` is a usable selector.
-
 Make sure that a GPU Health Monitor pod runs on each labeled node:
 
 ```bash
