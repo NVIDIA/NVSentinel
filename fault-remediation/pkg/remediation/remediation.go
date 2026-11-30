@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -32,6 +33,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -283,10 +285,7 @@ func (c *FaultRemediationClient) createMaintenanceCR(ctx context.Context, select
 				attribute.String("fault_remediation.error.message", err.Error()),
 			)
 
-			slog.InfoContext(ctx, "Maintenance CR already exists for node, treating as success",
-				"CR", maintenance.GetName(), "node", healthEventData.HealthEvent.NodeName)
-
-			return maintenance.GetName(), nil
+			return c.reuseExistingMaintenanceCR(ctx, maintenance, templateData)
 		}
 
 		tracing.RecordError(span, err)
@@ -310,6 +309,69 @@ func (c *FaultRemediationClient) createMaintenanceCR(ctx context.Context, select
 		"crName", maintenance.GetName(), "node", healthEventData.HealthEvent.NodeName, "template", actionKey)
 
 	return maintenance.GetName(), nil
+}
+
+// ErrMaintenanceCRTargetMismatch reports that a maintenance CR with the generated name already exists
+// but does not name the node and device that this attempt selected. The CR name comes from the node and
+// the event ID only, so a CR that an earlier version created for another device of the same event can hold
+// the name. Callers leave the event unresolved and keep that CR intact.
+var ErrMaintenanceCRTargetMismatch = errors.New("existing maintenance CR targets another node or device")
+
+// reuseExistingMaintenanceCR returns the name of an existing CR with the generated name only when its spec
+// names the same node and, for a scoped action, the same impacted entity value.
+func (c *FaultRemediationClient) reuseExistingMaintenanceCR(ctx context.Context,
+	maintenance *unstructured.Unstructured, templateData TemplateData,
+) (string, error) {
+	existing := &unstructured.Unstructured{}
+	existing.SetGroupVersionKind(maintenance.GroupVersionKind())
+
+	key := types.NamespacedName{Namespace: maintenance.GetNamespace(), Name: maintenance.GetName()}
+	if err := c.client.Get(ctx, key, existing); err != nil {
+		return "", fmt.Errorf("reading existing maintenance CR %s: %w", maintenance.GetName(), err)
+	}
+
+	values := specStringValues(existing.Object["spec"])
+	if !values[templateData.NodeName] ||
+		(templateData.ImpactedEntityScopeValue != "" && !values[templateData.ImpactedEntityScopeValue]) {
+		slog.WarnContext(ctx, "Maintenance CR already exists for another target; keeping it and leaving the event unresolved",
+			"CR", maintenance.GetName(), "node", templateData.NodeName,
+			"impactedEntityScopeValue", templateData.ImpactedEntityScopeValue)
+
+		return "", fmt.Errorf("%w: CR %s does not name node %s and %q", ErrMaintenanceCRTargetMismatch,
+			maintenance.GetName(), templateData.NodeName, templateData.ImpactedEntityScopeValue)
+	}
+
+	slog.InfoContext(ctx, "Maintenance CR already exists for the same target, treating as success",
+		"CR", maintenance.GetName(), "node", templateData.NodeName)
+
+	return maintenance.GetName(), nil
+}
+
+// specStringValues collects every string in a CR spec. Templates place the node name and the impacted
+// entity value in kind-specific fields, so the check looks for the values rather than at fixed paths.
+func specStringValues(value any) map[string]bool {
+	values := map[string]bool{}
+
+	var walk func(any)
+
+	walk = func(v any) {
+		switch typed := v.(type) {
+		case string:
+			values[typed] = true
+		case map[string]any:
+			for _, nested := range typed {
+				walk(nested)
+			}
+		case []any:
+			for _, nested := range typed {
+				walk(nested)
+			}
+		}
+	}
+
+	walk(value)
+
+	return values
 }
 
 // updateRemediationAnnotationIfNeeded updates node remediation state when equivalence group

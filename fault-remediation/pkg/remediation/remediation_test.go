@@ -599,3 +599,96 @@ func TestRemediationClientGetters(t *testing.T) {
 	assert.NotNil(t, c.GetStatusChecker())
 	assert.Equal(t, "templates", c.GetConfig().Template.MountPath)
 }
+
+// An earlier version could create the GPUReset of an event for another GPU of that event. The CR name
+// comes from the node and the event ID only, so a new attempt for the newly selected GPU hits AlreadyExists.
+// The existing CR is reused only when it names the selected node and GPU.
+func TestCreateMaintenanceResource_ExistingCRWithSameName_ReusedOnlyForSameTarget(t *testing.T) {
+	const nodeName, eventID = "node-a", "event-1"
+
+	gvk := schema.GroupVersionKind{Group: "janitor.dgxc.nvidia.com", Version: "v1alpha1", Kind: "GPUReset"}
+	existingFor := func(uuid string) *unstructured.Unstructured {
+		cr := &unstructured.Unstructured{}
+		cr.SetGroupVersionKind(gvk)
+		cr.SetName("maintenance-" + nodeName + "-" + eventID)
+		cr.Object["spec"] = map[string]any{
+			"nodeName": nodeName,
+			"selector": map[string]any{"uuids": []any{uuid}},
+		}
+
+		return cr
+	}
+
+	tests := []struct {
+		name         string
+		existingUUID string
+		wantMismatch bool
+	}{
+		{name: "legacy CR for another GPU", existingUUID: "GPU-bbbb", wantMismatch: true},
+		{name: "CR for the selected GPU", existingUUID: "GPU-aaaa"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fakeClient := fake.NewClientBuilder().
+				WithObjects(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}, existingFor(tt.existingUUID)).
+				Build()
+
+			tmpl, err := template.New("gpureset").Parse(`apiVersion: {{.ApiGroup}}/{{.Version}}
+kind: GPUReset
+metadata:
+  name: maintenance-{{.NodeName}}-{{.HealthEventID}}
+spec:
+  nodeName: {{.NodeName}}
+  selector:
+    uuids:
+      - {{.ImpactedEntityScopeValue}}`)
+			require.NoError(t, err)
+
+			actions := map[string]config.MaintenanceResource{
+				protos.RecommendedAction_COMPONENT_RESET.String(): {
+					Version: "v1alpha1", ApiGroup: "janitor.dgxc.nvidia.com", Kind: "GPUReset",
+					TemplateFileName: "gpu-reset.yaml", EquivalenceGroup: "reset", ImpactedEntityScope: "GPU_UUID",
+				},
+			}
+			remediationClient := &FaultRemediationClient{
+				client:            fakeClient,
+				remediationConfig: config.TomlConfig{RemediationActions: actions},
+				templates:         map[string]*template.Template{protos.RecommendedAction_COMPONENT_RESET.String(): tmpl},
+			}
+
+			// The event lists GPU A first, so the selector now picks A.
+			eventData := &events.HealthEventData{
+				ID: eventID,
+				HealthEvent: &protos.HealthEvent{
+					NodeName: nodeName, RecommendedAction: protos.RecommendedAction_COMPONENT_RESET,
+					EntitiesImpacted: []*protos.Entity{
+						{EntityType: "GPU_UUID", EntityValue: "GPU-aaaa"},
+						{EntityType: "GPU_UUID", EntityValue: "GPU-bbbb"},
+					},
+				},
+			}
+			groupConfig, err := common.GetGroupConfigForEvent(actions, eventData.HealthEvent)
+			require.NoError(t, err)
+			require.Equal(t, "GPU-aaaa", groupConfig.ImpactedEntityScopeValue)
+
+			crName, err := remediationClient.CreateMaintenanceResource(context.Background(), eventData, groupConfig)
+
+			if !tt.wantMismatch {
+				require.NoError(t, err)
+				require.Equal(t, "maintenance-"+nodeName+"-"+eventID, crName)
+
+				return
+			}
+
+			require.ErrorIs(t, err, ErrMaintenanceCRTargetMismatch)
+			require.Empty(t, crName)
+
+			kept := &unstructured.Unstructured{}
+			kept.SetGroupVersionKind(gvk)
+			require.NoError(t, fakeClient.Get(context.Background(),
+				types.NamespacedName{Name: "maintenance-" + nodeName + "-" + eventID}, kept))
+			uuids, _, _ := unstructured.NestedStringSlice(kept.Object, "spec", "selector", "uuids")
+			require.Equal(t, []string{"GPU-bbbb"}, uuids, "the legacy CR must stay intact")
+		})
+	}
+}

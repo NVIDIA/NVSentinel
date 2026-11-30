@@ -463,6 +463,15 @@ func (r *FaultRemediationReconciler) performRemediation(ctx context.Context,
 
 	crName, createMaintenanceResourceError := r.Config.RemediationClient.CreateMaintenanceResource(ctx,
 		healthEventData, groupConfig)
+	if errors.Is(createMaintenanceResourceError, remediation.ErrMaintenanceCRTargetMismatch) {
+		// A CR from an earlier version holds the name but targets another device. Nothing was
+		// created and nothing failed, so keep the label and leave the event for a retry.
+		metrics.ProcessingErrors.WithLabelValues("cr_target_mismatch", nodeName).Inc()
+		tracing.RecordError(span, createMaintenanceResourceError)
+
+		return "", createMaintenanceResourceError
+	}
+
 	if createMaintenanceResourceError != nil {
 		metrics.ProcessingErrors.WithLabelValues("cr_creation_failed", nodeName).Inc()
 		tracing.RecordError(span, createMaintenanceResourceError)
@@ -1900,6 +1909,22 @@ func (r *FaultRemediationReconciler) runLogCollectorAndRemediate(
 
 	_, performRemediationErr := r.performRemediation(ctx, healthEventWithStatus, groupConfig)
 
+	return r.recordRemediationResult(ctx, span, healthEventStore, eventWithToken, nodeName, performRemediationErr)
+}
+
+// recordRemediationResult stores the outcome of a remediation attempt. A CR target mismatch leaves the event
+// unresolved: no FaultRemediated status, and the error retries it with backoff.
+func (r *FaultRemediationReconciler) recordRemediationResult(ctx context.Context, span oteltrace.Span,
+	healthEventStore datastore.HealthEventStore, eventWithToken datastore.EventWithToken, nodeName string,
+	performRemediationErr error,
+) (ctrl.Result, error) {
+	if errors.Is(performRemediationErr, remediation.ErrMaintenanceCRTargetMismatch) {
+		// Leave the event unresolved: no FaultRemediated status, and the error retries it with backoff.
+		span.SetAttributes(attribute.String("fault_remediation.error.type", "cr_target_mismatch"))
+
+		return ctrl.Result{}, performRemediationErr
+	}
+
 	nodeRemediatedStatus := performRemediationErr == nil
 	if performRemediationErr != nil {
 		span.SetAttributes(
@@ -1909,7 +1934,7 @@ func (r *FaultRemediationReconciler) runLogCollectorAndRemediate(
 		tracing.RecordError(span, performRemediationErr)
 	}
 
-	if err = r.updateNodeRemediatedStatus(ctx, healthEventStore, eventWithToken, nodeRemediatedStatus); err != nil {
+	if err := r.updateNodeRemediatedStatus(ctx, healthEventStore, eventWithToken, nodeRemediatedStatus); err != nil {
 		metrics.ProcessingErrors.WithLabelValues("update_status_error", nodeName).Inc()
 		slog.ErrorContext(ctx, "Error updating remediation status for node", "error", err)
 		tracing.RecordError(span, err)

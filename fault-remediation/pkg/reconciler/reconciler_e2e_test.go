@@ -34,6 +34,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic"
@@ -2860,4 +2861,126 @@ func TestReconcile_AlreadyDrainedEventWithStaleStateLabel_RemediatesOnlyActiveUn
 				"the event should be checkpointed")
 		})
 	}
+}
+
+// An event with GPUs A and B already has a GPUReset for B from the old selector, which did not pick the
+// first GPU in event order. On replay the selector picks A, and the create hits AlreadyExists because the CR
+// name comes from the node and the event ID. The CR for B must stay intact, and the event must stay
+// unresolved: no FaultRemediated status, no remediation label, no checkpoint.
+func TestReconcile_ReplayWithLegacyCRForAnotherGPU_LeavesEventUnresolved(t *testing.T) {
+	ctx, cancel := context.WithTimeout(testContext, 30*time.Second)
+	defer cancel()
+
+	const (
+		gpuA = "GPU-aaaaaaaa-0000-0000-0000-000000000001"
+		gpuB = "GPU-bbbbbbbb-0000-0000-0000-000000000002"
+	)
+
+	gvr := schema.GroupVersionResource{Group: "janitor.dgxc.nvidia.com", Version: "v1alpha1", Resource: "gpuresets"}
+	nodeName := testutils.GenerateTestNodeName("legacy-gpureset")
+	eventID := "legacy-gpureset-event"
+	crName := "maintenance-" + nodeName + "-" + eventID
+
+	event := &protos.HealthEvent{
+		Id:                eventID,
+		NodeName:          nodeName,
+		RecommendedAction: protos.RecommendedAction_COMPONENT_RESET,
+		EntitiesImpacted: []*protos.Entity{
+			{EntityType: "GPU_UUID", EntityValue: gpuA},
+			{EntityType: "GPU_UUID", EntityValue: gpuB},
+		},
+	}
+	createTestNode(ctx, nodeName, quarantineAnnotationForTest(t, event), map[string]string{"test": "label"})
+	defer func() {
+		_ = testDynamic.Resource(gvr).Delete(ctx, crName, metav1.DeleteOptions{})
+		_ = testClient.CoreV1().Nodes().Delete(ctx, nodeName, metav1.DeleteOptions{})
+	}()
+
+	legacy := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "janitor.dgxc.nvidia.com/v1alpha1",
+		"kind":       "GPUReset",
+		"metadata":   map[string]any{"name": crName},
+		"spec": map[string]any{
+			"nodeName": nodeName,
+			"selector": map[string]any{"uuids": []any{gpuB}},
+		},
+	}}
+	_, err := testDynamic.Resource(gvr).Create(ctx, legacy, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	stateManager := statemanager.NewStateManager(testClient)
+	for _, label := range []statemanager.NVSentinelStateLabelValue{
+		statemanager.QuarantinedLabelValue, statemanager.DrainingLabelValue,
+	} {
+		_, err := stateManager.UpdateNVSentinelStateNodeLabel(ctx, nodeName, label, false)
+		require.NoError(t, err)
+	}
+
+	require.Eventually(t, func() bool {
+		cached := &corev1.Node{}
+		err := ctrlRuntimeClient.Get(ctx, client.ObjectKey{Name: nodeName}, cached)
+
+		return err == nil &&
+			cached.Labels[statemanager.NVSentinelStateLabelKey] == string(statemanager.DrainingLabelValue)
+	}, 5*time.Second, 50*time.Millisecond, "the cache should show the state label")
+
+	var statusWrites []datastore.HealthEventStatus
+
+	store := &MockHealthEventStore{}
+	store.UpdateHealthEventStatusFn = func(_ context.Context, id string, status datastore.HealthEventStatus) error {
+		if id == eventID {
+			statusWrites = append(statusWrites, status)
+		}
+
+		return nil
+	}
+	store.SeedEvent(t, datastore.Event{
+		"_id": eventID,
+		"healtheventstatus": map[string]any{
+			"nodequarantined":        string(model.Quarantined),
+			"userpodsevictionstatus": map[string]any{"status": string(model.AlreadyDrained)},
+		},
+		"healthevent": map[string]any{
+			"id":                eventID,
+			"nodename":          nodeName,
+			"recommendedaction": int32(protos.RecommendedAction_COMPONENT_RESET),
+			"entitiesimpacted": []any{
+				map[string]any{"entitytype": "GPU_UUID", "entityvalue": gpuA},
+				map[string]any{"entitytype": "GPU_UUID", "entityvalue": gpuB},
+			},
+		},
+	})
+
+	remediationClient, err := createTestRemediationClient(false, restartAndResetRemediationActions)
+	require.NoError(t, err)
+
+	cfg := ReconcilerConfig{
+		RemediationClient: remediationClient,
+		StateManager:      stateManager,
+		NodeReader:        ctrlRuntimeAPIReader,
+		UpdateMaxRetries:  3,
+		UpdateRetryDelay:  100 * time.Millisecond,
+	}
+	watcher := NewMockChangeStreamWatcher()
+	r := NewFaultRemediationReconciler(nil, watcher, store, cfg, false)
+	mismatchesBefore := getCounterVecValue(t, metrics.ProcessingErrors, "cr_target_mismatch", nodeName)
+
+	_, err = r.Reconcile(ctx, reconcileRequest{documentID: eventID, resumeToken: "legacy-gpureset-token"})
+	require.ErrorIs(t, err, remediation.ErrMaintenanceCRTargetMismatch, "the event must be retried")
+
+	kept, err := testDynamic.Resource(gvr).Get(ctx, crName, metav1.GetOptions{})
+	require.NoError(t, err)
+	uuids, _, _ := unstructured.NestedStringSlice(kept.Object, "spec", "selector", "uuids")
+	assert.Equal(t, []string{gpuB}, uuids, "the legacy CR for B must stay intact")
+
+	for _, status := range statusWrites {
+		assert.Nil(t, status.FaultRemediated, "the event must stay unresolved")
+	}
+
+	node, err := testClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.NotEqual(t, string(statemanager.RemediationFailedLabelValue), node.Labels[statemanager.NVSentinelStateLabelKey])
+	assert.NotEqual(t, string(statemanager.RemediationSucceededLabelValue), node.Labels[statemanager.NVSentinelStateLabelKey])
+	assert.Empty(t, watcher.MarkProcessedTokens(), "the event must not be checkpointed")
+	assert.Equal(t, mismatchesBefore+1, getCounterVecValue(t, metrics.ProcessingErrors, "cr_target_mismatch", nodeName))
 }
