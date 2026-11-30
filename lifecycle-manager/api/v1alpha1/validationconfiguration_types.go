@@ -119,6 +119,21 @@ type SchedulingGateConfig struct {
 
 	// +optional
 	Taints []TaintConfig `json:"taints,omitempty"`
+
+	// Labels lists matching labels to remove when the validation scheduling gate releases.
+	// +optional
+	Labels []LabelConfig `json:"labels,omitempty"`
+}
+
+// LabelConfig permits removal of a matching label after validation.
+type LabelConfig struct {
+	// Key is the label key.
+	Key string `json:"key"`
+	// Value is the exact label value, including an empty value.
+	Value string `json:"value"`
+	// Remove enables deletion of a label with this exact key and value, regardless of its origin.
+	// +optional
+	Remove bool `json:"remove,omitempty"`
 }
 
 // CordonConfig controls whether nodes are uncordoned after validation.

@@ -59,6 +59,10 @@ extraEnv: []
 # to automatically generate the lifecycle-manager ClusterRole
 config:
   schedulingGate:
+    # Remove matching labels at the same release point as configured taints.
+    # Set remove: true only for dedicated gate labels; pre-existing matches are also removed.
+    # Example: [{key: example.com/fault, value: active, remove: true}]
+    labels: []
     cordon:
       remove: true
       labelPrefix: "k8saas.nvidia.com/"

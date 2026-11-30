@@ -2233,7 +2233,8 @@ func (r *Reconciler) performUncordon(
 		return true, fmt.Errorf("failed to untaint and uncordon node %s: %w", event.NodeName, err)
 	}
 
-	r.updateUncordonMetrics(ctx, event.NodeName, taintsToBeRemoved, ruleLabelsToRemove, isUnCordon)
+	r.updateUncordonMetrics(ctx, event.NodeName, taintsToBeRemoved, ruleLabelsToRemove, isUnCordon,
+		validationRequestCreated)
 
 	span.SetAttributes(
 		attribute.Bool("fault_quarantine.action.uncordon", isUnCordon),
@@ -2248,10 +2249,10 @@ func (r *Reconciler) buildUncordonLabelsToRemove(ruleLabelsToRemove []config.Lab
 	labelsToRemove := []string{statemanager.NVSentinelStateLabelKey}
 	if !validationRequestCreated {
 		labelsToRemove = append(labelsToRemove, r.cordonedByLabelKey, r.cordonedReasonLabelKey, r.cordonedTimestampLabelKey)
-	}
 
-	for _, label := range ruleLabelsToRemove {
-		labelsToRemove = append(labelsToRemove, label.Key)
+		for _, label := range ruleLabelsToRemove {
+			labelsToRemove = append(labelsToRemove, label.Key)
+		}
 	}
 
 	return labelsToRemove
@@ -2403,6 +2404,7 @@ func (r *Reconciler) updateUncordonMetrics(
 	taintsToBeRemoved []config.Taint,
 	labelsToBeRemoved []config.Label,
 	isUnCordon bool,
+	validationRequestCreated bool,
 ) {
 	if r.config.DryRun {
 		metrics.DryRunActions.WithLabelValues(metrics.DryRunActionUnquarantine).Inc()
@@ -2417,8 +2419,10 @@ func (r *Reconciler) updateUncordonMetrics(
 		metrics.TaintsRemoved.WithLabelValues(taint.Key, taint.Effect).Inc()
 	}
 
-	for _, label := range labelsToBeRemoved {
-		metrics.LabelsRemoved.WithLabelValues(label.Key).Inc()
+	if !validationRequestCreated {
+		for _, label := range labelsToBeRemoved {
+			metrics.LabelsRemoved.WithLabelValues(label.Key).Inc()
+		}
 	}
 
 	if isUnCordon {
