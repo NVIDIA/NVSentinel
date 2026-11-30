@@ -49,7 +49,7 @@ connector socket, or a central connector when `HEALTH_PUBLISH_TARGET` is set.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--nvhv-address` | `127.0.0.1:18090` | NVHV gRPC address |
+| `--nvhv-address` | `127.0.0.1:8080` | NVHV gRPC address |
 | `--poll-interval` | `15s` | Poll interval |
 | `--request-timeout` | poll interval | Timeout of one NVHV call; may not exceed the poll interval |
 | `--unreachable-threshold` | `5m` | Outage length before `NVHVUnreachable` |
