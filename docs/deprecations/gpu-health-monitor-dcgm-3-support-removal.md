@@ -29,7 +29,7 @@ Before you upgrade NVSentinel to the release that removes DCGM 3.x support, do t
 
 ### Operator Service Mode
 
-In `operator-service` mode, the GPU Operator runs DCGM. Make the change in the GPU Operator, not in NVSentinel. Follow [GPU Driver and GPU Operator Upgrades](../runbooks/driver-upgrades.md) during the change. Otherwise, NVSentinel can quarantine nodes while the DCGM pods restart. Do one of these steps:
+In `operator-service` mode, the GPU Operator runs DCGM. Make the change in the GPU Operator, not in NVSentinel. Follow [GPU Driver and GPU Operator Upgrades](../runbooks/driver-upgrades.md) during the change. Otherwise, NVSentinel can quarantine nodes while the DCGM pods restart. Record which nodes already have `k8saas.nvidia.com/ManagedByNVSentinel=false` before you start, and keep that label on those nodes afterward. Do one of these steps:
 
 - Set the GPU Operator `dcgm.version` Helm value to a DCGM 4.x image.
 - Upgrade to a GPU Operator release that includes DCGM 4.x.
@@ -66,7 +66,3 @@ In `embedded-mode`, the GPU Health Monitor image contains DCGM. Change the node 
 ```bash
 kubectl label node <node-name> nvsentinel.dgxc.nvidia.com/dcgm.version=4.x --overwrite
 ```
-
-## Feedback
-
-If you have concerns, give your feedback in [PR #2102](https://github.com/NVIDIA/NVSentinel/pull/2102).
