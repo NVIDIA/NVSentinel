@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -171,6 +172,7 @@ func (c *Collector) populateNICTopology(ctx context.Context, metadata *model.GPU
 	}
 
 	populateGPUNUMANodes(metadata, matrix, columns)
+	populateUnidentifiedGPUs(metadata, matrix, columns)
 
 	if len(matrix.NICs) == 0 {
 		slog.Info("No InfiniBand NICs reported by nvidia-smi topo -m, nic_topology will be empty")
@@ -213,6 +215,47 @@ func populateGPUNUMANodes(metadata *model.GPUMetadata, matrix *nic.TopoMatrix, c
 		if ok && col < len(matrix.GPUNUMANodes) {
 			metadata.GPUs[i].NUMANode = matrix.GPUNUMANodes[col]
 		}
+	}
+}
+
+// populateUnidentifiedGPUs records the topology of each GPU that has a matrix column but is missing
+// from metadata.GPUs because its identity could not be read. Leaving it out of the topology altogether
+// would change how consumers classify NICs: a NIC that is PIX to only that GPU, on its NUMA node, would
+// look like a management NIC.
+func populateUnidentifiedGPUs(metadata *model.GPUMetadata, matrix *nic.TopoMatrix, columns map[int]int) {
+	collected := make(map[int]struct{}, len(metadata.GPUs))
+	for _, gpu := range metadata.GPUs {
+		collected[gpu.GPUID] = struct{}{}
+	}
+
+	ids := make([]int, 0, len(columns))
+	for id := range columns {
+		if _, ok := collected[id]; !ok {
+			ids = append(ids, id)
+		}
+	}
+
+	sort.Ints(ids)
+
+	for _, id := range ids {
+		col := columns[id]
+		gpu := model.UnidentifiedGPU{GPUID: id, NUMANode: -1}
+
+		if col < len(matrix.GPUNUMANodes) {
+			gpu.NUMANode = matrix.GPUNUMANodes[col]
+		}
+
+		for _, name := range matrix.NICs {
+			if levels := matrix.Relationships[name]; col < len(levels) {
+				if gpu.NICTopology == nil {
+					gpu.NICTopology = make(map[string]string, len(matrix.NICs))
+				}
+
+				gpu.NICTopology[name] = levels[col]
+			}
+		}
+
+		metadata.UnidentifiedGPUs = append(metadata.UnidentifiedGPUs, gpu)
 	}
 }
 

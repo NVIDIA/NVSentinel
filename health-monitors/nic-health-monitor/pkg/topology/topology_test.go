@@ -697,3 +697,28 @@ func TestClassifier_ConcurrentUseFromBothPollingLoops(t *testing.T) {
 
 	wg.Wait()
 }
+
+// The NIC is PIX to GPU0 and SYS to GPU1, and GPU0 is the only GPU on the NIC's NUMA node. When GPU0's
+// identity lookup fails, the collector publishes metadata for GPU1 only, and keeps GPU0's topology in
+// unidentified_gpus. The NIC must stay compute instead of becoming a management NIC that is not monitored.
+func TestClassify_UnidentifiedGPUKeepsItsNICCompute(t *testing.T) {
+	published := &model.GPUMetadata{
+		GPUs:        []model.GPUInfo{{GPUID: 1, PCIAddress: "0000:15:00.0", NUMANode: 1}},
+		NICTopology: map[string][]string{"mlx5_0": {"SYS"}},
+		UnidentifiedGPUs: []model.UnidentifiedGPU{
+			{GPUID: 0, NUMANode: 0, NICTopology: map[string]string{"mlx5_0": "PIX"}},
+		},
+	}
+	reader := readerForTest(map[string]int{"mlx5_0": 0}, map[string]string{})
+
+	c, err := LoadFromMetadata(writeMetadata(t, published), reader)
+	require.NoError(t, err)
+	assert.Equal(t, RoleCompute, c.RoleOf("mlx5_0"))
+	assert.False(t, c.IsManagementNIC("mlx5_0"))
+
+	// The same metadata without unidentified_gpus is what an older collector published.
+	published.UnidentifiedGPUs = nil
+	c, err = LoadFromMetadata(writeMetadata(t, published), readerForTest(map[string]int{"mlx5_0": 0}, map[string]string{}))
+	require.NoError(t, err)
+	assert.Equal(t, RoleManagement, c.RoleOf("mlx5_0"), "without GPU0's topology the NIC looks like management")
+}

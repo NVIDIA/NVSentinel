@@ -382,6 +382,18 @@ func TestCollect_GPUIdentityFailures_KeepsHealthyGPUs(t *testing.T) {
 			for _, gpu := range written.GPUs {
 				assert.Equal(t, gpu.GPUID, gpu.NUMANode)
 			}
+
+			// A skipped GPU keeps its NUMA node and NIC levels in unidentified_gpus, so the NIC
+			// monitor can still classify the NICs that only it uses.
+			var wantUnidentified []model.UnidentifiedGPU
+			for id := range 4 {
+				if _, skipped := tc.errors[id]; skipped {
+					wantUnidentified = append(wantUnidentified, model.UnidentifiedGPU{
+						GPUID: id, NUMANode: id, NICTopology: map[string]string{"mlx5_0": levels[id]},
+					})
+				}
+			}
+			assert.Equal(t, wantUnidentified, written.UnidentifiedGPUs)
 		})
 	}
 }
