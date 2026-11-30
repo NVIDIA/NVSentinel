@@ -31,8 +31,9 @@ import (
 
 const healthEventsCleanupLockKey int64 = 2026112401
 
-// Keep at least a day of events, as the changelog retention does.
-const minimumHealthEventsRetention = 24 * time.Hour
+// Keep at least a week of events. health-events-analyzer's default MultipleRemediations rule counts
+// a node's remediations over the last 7 days, so a shorter retention would quietly stop it firing.
+const minimumHealthEventsRetention = 7 * 24 * time.Hour
 
 const minimumHealthEventsCleanupInterval = time.Minute
 
@@ -52,50 +53,104 @@ const healthEventsCleanupPrerequisitesQuery = `SELECT
  WHERE i.indexrelid = to_regclass('idx_changelog_table_record')
  AND i.indrelid = to_regclass('datastore_changelog') AND i.indisvalid)`
 
+// The open-quarantine check probes these two indexes for every expired quarantined event. Without
+// them it would read all of a node's events for each one, and a node can have hundreds of thousands.
+// The cleaner builds them CONCURRENTLY under its lock, so they never block the components' writes;
+// building them at setup without CONCURRENTLY would.
+var healthEventsCleanupIndexes = []struct{ name, create string }{
+	{"idx_health_events_quarantine_ends", "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_health_events_quarantine_ends " +
+		"ON health_events (node_name, created_at) WHERE " + quarantineEnded("")},
+	{"idx_health_events_node_created", "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_health_events_node_created " +
+		"ON health_events (node_name, created_at)"},
+}
+
+const healthEventsCleanupIndexStateQuery = `SELECT i.indisvalid FROM pg_index i
+ WHERE i.indexrelid = to_regclass($1::text) AND i.indrelid = to_regclass('health_events')`
+
 // healthEventsDrainInProgress matches an event whose drain node-drainer is running: its cold start
 // resumes it. A quarantined event whose drain never started is not kept. Kept, it could outlive the
-// later event that ended its quarantine, and a cold start would then replay it as active. Older
-// documents spell the key Status; each spelling is checked on its own, so an empty one cannot hide
-// the other. Containment uses idx_health_events_document_gin and is never NULL.
+// later event that ended its quarantine, and a cold start would then replay it as active. Only the
+// status key counts: node-drainer's cold start resumes and cancels by it alone, so a row whose
+// legacy Status says InProgress is never resumed or cleared, and keeping it would keep it forever.
+// Containment uses idx_health_events_document_gin and is never NULL.
 const healthEventsDrainInProgress = `(
- document @> '{"healtheventstatus":{"userpodsevictionstatus":{"status":"InProgress"}}}'
- OR document @> '{"healtheventstatus":{"userpodsevictionstatus":{"Status":"InProgress"}}}')`
+ document @> '{"healtheventstatus":{"userpodsevictionstatus":{"status":"InProgress"}}}')`
+
+// quarantineEnded matches an UnQuarantined or Cancelled event, in both spellings of the key, as
+// the readers' COALESCE does. idx_health_events_quarantine_ends indexes exactly these rows. An empty
+// alias leaves the columns unqualified, as an index predicate needs.
+func quarantineEnded(alias string) string {
+	if alias != "" {
+		alias += "."
+	}
+
+	return fmt.Sprintf(`(%[1]sdocument @> '{"healtheventstatus":{"nodequarantined":"UnQuarantined"}}'
+  OR %[1]sdocument @> '{"healtheventstatus":{"nodequarantined":"Cancelled"}}'
+  OR %[1]sdocument @> '{"healtheventstatus":{"nodeQuarantined":"UnQuarantined"}}'
+  OR %[1]sdocument @> '{"healtheventstatus":{"nodeQuarantined":"Cancelled"}}')`, alias)
+}
 
 // healthEventsEndsKeptDrain matches an UnQuarantined or Cancelled event of a node whose kept drain
 // started before it. A drain can stay InProgress after its quarantine ended, as when node-drainer
 // restarts before it stores the cancellation. Its cold start then cancels the drain only while
 // this later event exists, so the event stays until the drain is no longer InProgress.
-const healthEventsEndsKeptDrain = `((document @> '{"healtheventstatus":{"nodequarantined":"UnQuarantined"}}'
-  OR document @> '{"healtheventstatus":{"nodequarantined":"Cancelled"}}'
-  OR document @> '{"healtheventstatus":{"nodeQuarantined":"UnQuarantined"}}'
-  OR document @> '{"healtheventstatus":{"nodeQuarantined":"Cancelled"}}')
+var healthEventsEndsKeptDrain = `(` + quarantineEnded("") + `
  AND EXISTS (SELECT 1 FROM health_events AS drain
   WHERE drain.node_name = health_events.node_name AND drain.created_at < health_events.created_at
-  AND (drain.document @> '{"healtheventstatus":{"userpodsevictionstatus":{"status":"InProgress"}}}'
-   OR drain.document @> '{"healtheventstatus":{"userpodsevictionstatus":{"Status":"InProgress"}}}')))`
+  AND drain.document @> '{"healtheventstatus":{"userpodsevictionstatus":{"status":"InProgress"}}}'))`
+
+// healthEventsQuarantineOpen matches a Quarantined or AlreadyQuarantined event of a node whose
+// quarantine has not ended: no later UnQuarantined or Cancelled event. fault-remediation's pending
+// remediations are such events, and it drops one whose row is gone, leaving the node quarantined.
+// A quarantined node that is deleted gets no end event, so the event is kept only while its node
+// has an event newer than the cutoff ($1): a deleted node's events expire one retention after its
+// last. The two probes use idx_health_events_quarantine_ends and idx_health_events_node_created.
+var healthEventsQuarantineOpen = `((document @> '{"healtheventstatus":{"nodequarantined":"Quarantined"}}'
+  OR document @> '{"healtheventstatus":{"nodequarantined":"AlreadyQuarantined"}}'
+  OR document @> '{"healtheventstatus":{"nodeQuarantined":"Quarantined"}}'
+  OR document @> '{"healtheventstatus":{"nodeQuarantined":"AlreadyQuarantined"}}')
+ AND NOT EXISTS (SELECT 1 FROM health_events AS ended
+  WHERE ended.node_name = health_events.node_name AND ended.created_at > health_events.created_at
+  AND ` + quarantineEnded("ended") + `)
+ AND EXISTS (SELECT 1 FROM health_events AS recent
+  WHERE recent.node_name = health_events.node_name AND recent.created_at >= $1))`
 
 // A batch picks its rows from idx_health_events_created_id, after the position the previous batch
 // of the run reached, and deletes them by primary key. It reads only its own rows and the kept
 // rows it passes, however large the expired backlog is, and a run passes each kept row once. A
 // join on the candidates lets the planner hash every expired row for each batch. The outer
 // conditions are checked again against a row a concurrent writer updates.
-const healthEventsDeleteQuery = `DELETE FROM health_events
+var healthEventsDeleteQuery = `DELETE FROM health_events
 WHERE id = ANY (ARRAY(
  SELECT id FROM health_events
  WHERE created_at < $1 AND (created_at, id) > ($3, $4::uuid)
  AND NOT ` + healthEventsDrainInProgress + `
  AND NOT ` + healthEventsEndsKeptDrain + `
+ AND NOT ` + healthEventsQuarantineOpen + `
  ORDER BY created_at, id LIMIT $2
 )) AND NOT ` + healthEventsDrainInProgress + `
 AND NOT ` + healthEventsEndsKeptDrain + `
+AND NOT ` + healthEventsQuarantineOpen + `
 RETURNING id::text, created_at`
 
-// The health_events trigger logs every delete to the changelog with a copy of the row. No
-// consumer acts on a delete, and nothing cleans the changelog yet (#2170), so keeping those
-// rows would only move the expired events into datastore_changelog. They are removed in the
-// transaction that wrote them, so no consumer can read them.
+// The health_events trigger skips the cleaner's deletes (healthEventsCleanupBatchSettings). A
+// trigger from before that setting still logs them, with a copy of the row. No consumer acts on a
+// delete, and nothing cleans the changelog yet (#2170), so keeping those rows would only move the
+// expired events into datastore_changelog. They are removed in the transaction that wrote them, so
+// no consumer can read them.
 const healthEventsDeleteChangesQuery = `DELETE FROM datastore_changelog
 WHERE table_name = 'health_events' AND operation = 'DELETE' AND record_id = ANY($1::uuid[])`
+
+// healthEventsCleanupBatchSettings configures each batch's transaction:
+//   - lock_timeout and statement_timeout: a batch that waits on a row lock gives up instead of
+//     waiting forever. Meanwhile a component that starts would queue its table setup behind it,
+//     and every query on health_events behind that.
+//   - nvsentinel.health_events_cleanup: log_table_changes() then neither writes a changelog row nor
+//     sends a NOTIFY for the batch's deletes. A batch of 10,000 notices would overflow the 1000 ids
+//     a watcher keeps, so a real change that commits meanwhile could be missed.
+const healthEventsCleanupBatchSettings = `SELECT set_config('lock_timeout', '5s', true),
+ set_config('statement_timeout', '60s', true),
+ set_config('nvsentinel.health_events_cleanup', 'on', true)`
 
 type healthEventsCleanupConfig struct {
 	retention  time.Duration
@@ -244,6 +299,10 @@ func (c *healthEventsCleaner) run(ctx context.Context) (int64, error) {
 		return 0, nil
 	}
 
+	if err := ensureHealthEventsCleanupIndexes(ctx, conn); err != nil {
+		return 0, err
+	}
+
 	var now time.Time
 	if err := conn.QueryRowContext(ctx, "SELECT clock_timestamp()").Scan(&now); err != nil {
 		return 0, fmt.Errorf("read health events cleanup database clock: %w", err)
@@ -257,6 +316,37 @@ func (c *healthEventsCleaner) run(ctx context.Context) (int64, error) {
 	}
 
 	return total, err
+}
+
+// ensureHealthEventsCleanupIndexes builds the indexes the batches need. A build that failed or was
+// cancelled leaves an INVALID index, which IF NOT EXISTS would keep, so that one is dropped and built
+// again. Only the cleaner builds them, and only under its lock.
+func ensureHealthEventsCleanupIndexes(ctx context.Context, conn *sql.Conn) error {
+	for _, index := range healthEventsCleanupIndexes {
+		var valid bool
+
+		err := conn.QueryRowContext(ctx, healthEventsCleanupIndexStateQuery, index.name).Scan(&valid)
+
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+		case err != nil:
+			return fmt.Errorf("check health events cleanup index %s: %w", index.name, err)
+		case valid:
+			continue
+		default:
+			if _, err := conn.ExecContext(ctx, "DROP INDEX CONCURRENTLY IF EXISTS "+index.name); err != nil {
+				return fmt.Errorf("drop invalid health events cleanup index %s: %w", index.name, err)
+			}
+		}
+
+		slog.Info("Building health events cleanup index", "index", index.name)
+
+		if _, err := conn.ExecContext(ctx, index.create); err != nil {
+			return fmt.Errorf("build health events cleanup index %s: %w", index.name, err)
+		}
+	}
+
+	return nil
 }
 
 // healthEventsPosition is a (created_at, id) position in the order the batches walk.
@@ -313,6 +403,10 @@ func (c *healthEventsCleaner) deleteBatch(
 			slog.Warn("Rollback health events cleanup batch failed", "error", err)
 		}
 	}()
+
+	if _, err := tx.ExecContext(ctx, healthEventsCleanupBatchSettings); err != nil {
+		return 0, after, fmt.Errorf("configure health events cleanup batch: %w", err)
+	}
 
 	ids, reached, err := deleteExpiredHealthEvents(ctx, tx, cutoff, c.config.batchSize, after)
 	if err != nil {

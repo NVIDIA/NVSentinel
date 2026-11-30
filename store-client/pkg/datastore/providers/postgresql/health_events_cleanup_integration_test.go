@@ -205,10 +205,11 @@ func TestHealthEventsCleaner_Integration_DeletesExpiredEventsAndOwnChanges(t *te
 	require.Equal(t, int64(1), n)
 }
 
-// The events of drains in progress stay however old they are, in both key spellings, and a run
-// deletes past them in order: batches continue after the last event they deleted. A quarantined
-// event whose drain never started goes, together with the later event that ended its quarantine,
-// so no stale record outlives its end and is replayed on restart.
+// The events of drains in progress stay however old they are, and a run deletes past them in
+// order: batches continue after the last event they deleted. A quarantined event whose drain never
+// started goes, together with the later event that ended its quarantine, so no stale record
+// outlives its end and is replayed on restart. A legacy Status of InProgress does not count:
+// node-drainer never resumes or clears it.
 func TestHealthEventsCleaner_Integration_KeepsDrainsInProgress(t *testing.T) {
 	dsn := os.Getenv("NVSENTINEL_TEST_POSTGRES_DSN")
 	if dsn == "" {
@@ -250,7 +251,7 @@ func TestHealthEventsCleaner_Integration_KeepsDrainsInProgress(t *testing.T) {
 		{"keep-in-progress", `{"healtheventstatus":{"nodequarantined":"Quarantined","userpodsevictionstatus":{"status":"InProgress"}}}`},
 		{"delete-drained", `{"healtheventstatus":{"nodequarantined":"Quarantined","userpodsevictionstatus":{"status":"Succeeded"}}}`},
 		{"delete-stale-not-started", `{"healtheventstatus":{"nodequarantined":"Quarantined","userpodsevictionstatus":{"status":""}}}`},
-		{"keep-legacy-in-progress", `{"healtheventstatus":{"nodeQuarantined":"AlreadyQuarantined","userpodsevictionstatus":{"Status":"InProgress"}}}`},
+		{"delete-legacy-in-progress", `{"healtheventstatus":{"nodeQuarantined":"AlreadyQuarantined","userpodsevictionstatus":{"Status":"InProgress"}}}`},
 		{"delete-session-end", `{"healtheventstatus":{"nodequarantined":"UnQuarantined","userpodsevictionstatus":{"status":"Succeeded"}}}`},
 		{"delete-no-drain-status", `{"healtheventstatus":{"nodequarantined":"AlreadyQuarantined"}}`},
 		{"delete-no-status", `{}`},
@@ -268,7 +269,7 @@ func TestHealthEventsCleaner_Integration_KeepsDrainsInProgress(t *testing.T) {
 
 	n, err := cleaner.run(ctx)
 	require.NoError(t, err)
-	require.Equal(t, int64(6), n, "three full batches of 2, then an empty one")
+	require.Equal(t, int64(7), n, "three full batches of 2, then a short one of 1")
 
 	rows, err := db.QueryContext(ctx, `SELECT node_name FROM health_events ORDER BY created_at`)
 	require.NoError(t, err)
@@ -283,13 +284,12 @@ func TestHealthEventsCleaner_Integration_KeepsDrainsInProgress(t *testing.T) {
 
 	require.NoError(t, rows.Err())
 	require.NoError(t, rows.Close())
-	require.Equal(t, []string{"keep-in-progress", "keep-legacy-in-progress", "keep-fresh"}, kept)
+	require.Equal(t, []string{"keep-in-progress", "keep-fresh"}, kept)
 }
 
 // A drain that stayed InProgress after its quarantine ended keeps the later UnQuarantined and
 // Cancelled events of its node, which node-drainer's cold start needs to cancel it. Once the drain
-// is no longer InProgress, both expire. A legacy Status of InProgress counts even when the current
-// key is empty.
+// is no longer InProgress, both expire. A legacy Status of InProgress does not keep a drain or its end.
 func TestHealthEventsCleaner_Integration_KeepsTheEndOfAKeptDrain(t *testing.T) {
 	dsn := os.Getenv("NVSENTINEL_TEST_POSTGRES_DSN")
 	if dsn == "" {
@@ -373,8 +373,8 @@ func TestHealthEventsCleaner_Integration_KeepsTheEndOfAKeptDrain(t *testing.T) {
 
 	n, err := cleaner.run(ctx)
 	require.NoError(t, err)
-	require.Equal(t, int64(2), n)
-	require.Equal(t, []string{"x-drain", "x-unquarantined", "x-cancelled", "z-legacy-drain", "z-unquarantined"}, kept(t))
+	require.Equal(t, int64(4), n)
+	require.Equal(t, []string{"x-drain", "x-unquarantined", "x-cancelled"}, kept(t))
 
 	// node-drainer's cold start cancels node-x's stale drain: its end events are no longer needed.
 	_, err = db.ExecContext(ctx, `UPDATE health_events SET document = $1::jsonb WHERE event_type = 'x-drain'`,
@@ -384,5 +384,312 @@ func TestHealthEventsCleaner_Integration_KeepsTheEndOfAKeptDrain(t *testing.T) {
 	n, err = cleaner.run(ctx)
 	require.NoError(t, err)
 	require.Equal(t, int64(3), n)
-	require.Equal(t, []string{"z-legacy-drain", "z-unquarantined"}, kept(t))
+	require.Empty(t, kept(t))
+}
+
+// openEventsCleanupIntegrationDB opens a schema of its own in the database of
+// NVSENTINEL_TEST_POSTGRES_DSN, with the production tables and triggers, and drops it at the end.
+// It returns the connection string of that schema too.
+func openEventsCleanupIntegrationDB(t *testing.T, prefix string) (*sql.DB, string) {
+	t.Helper()
+
+	dsn := os.Getenv("NVSENTINEL_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("set NVSENTINEL_TEST_POSTGRES_DSN to run PostgreSQL retention tests")
+	}
+
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		var err error
+		dsn, err = pq.ParseURL(dsn)
+		require.NoError(t, err)
+	}
+
+	admin, err := sql.Open("postgres", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { admin.Close() })
+
+	schema := fmt.Sprintf("%s_%d", prefix, time.Now().UnixNano())
+	_, err = admin.ExecContext(t.Context(), "CREATE SCHEMA "+pq.QuoteIdentifier(schema))
+	require.NoError(t, err)
+
+	schemaDSN := dsn + " search_path=" + schema + ",public"
+
+	db, err := sql.Open("postgres", schemaDSN)
+	require.NoError(t, err)
+
+	t.Cleanup(func() {
+		db.Close()
+
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err := admin.ExecContext(cleanupCtx, "DROP SCHEMA "+pq.QuoteIdentifier(schema)+" CASCADE")
+		require.NoError(t, err)
+	})
+
+	require.NoError(t, createTables(t.Context(), db))
+
+	return db, schemaDSN
+}
+
+func insertExpiredHealthEvents(t *testing.T, db *sql.DB, nodes ...string) {
+	t.Helper()
+
+	for i, node := range nodes {
+		_, err := db.ExecContext(t.Context(), `INSERT INTO health_events (node_name, document, created_at)
+ VALUES ($1, '{}'::jsonb, clock_timestamp() - interval '40 days' + make_interval(secs => $2))`, node, i)
+		require.NoError(t, err)
+	}
+}
+
+// The cleaner's deletes write no changelog row and send no NOTIFY, so a batch cannot flood the
+// watchers. Any other delete of a health event is still logged and notified.
+func TestHealthEventsCleaner_Integration_SkipsTheChangelogAndNotifyOfItsDeletes(t *testing.T) {
+	db, schemaDSN := openEventsCleanupIntegrationDB(t, "events_notify")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	listener := pq.NewListener(schemaDSN, time.Second, time.Second, nil)
+	defer listener.Close()
+	require.NoError(t, listener.Listen("nvsentinel_changes"))
+
+	insertExpiredHealthEvents(t, db, "expired-a", "expired-b", "expired-c", "expired-d")
+
+	// Read the notices of the inserts, so only later ones remain.
+	deletes := func(t *testing.T, wait time.Duration) int {
+		t.Helper()
+
+		n := 0
+
+		for {
+			select {
+			case notice := <-listener.Notify:
+				if notice != nil && strings.Contains(notice.Extra, `"operation" : "DELETE"`) {
+					n++
+				}
+			case <-time.After(wait):
+				return n
+			}
+		}
+	}
+	require.Zero(t, deletes(t, time.Second))
+
+	cleaner := &healthEventsCleaner{db: db, config: healthEventsCleanupConfig{720 * time.Hour, time.Hour, 2, 10}}
+
+	n, err := cleaner.run(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(4), n)
+	require.Zero(t, deletes(t, time.Second), "the cleaner's deletes send no NOTIFY")
+
+	var logged int
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT count(*) FROM datastore_changelog WHERE operation = 'DELETE'`).Scan(&logged))
+	require.Zero(t, logged)
+
+	// The setting is local to the cleaner's transactions: a later delete on a pooled connection
+	// is logged and notified as before.
+	insertExpiredHealthEvents(t, db, "deleted-by-hand")
+	require.Zero(t, deletes(t, time.Second))
+
+	_, err = db.ExecContext(ctx, `DELETE FROM health_events WHERE node_name = 'deleted-by-hand'`)
+	require.NoError(t, err)
+	require.Equal(t, 1, deletes(t, 2*time.Second))
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT count(*) FROM datastore_changelog WHERE operation = 'DELETE'`).Scan(&logged))
+	require.Equal(t, 1, logged)
+}
+
+// A batch that waits on a row lock gives up after lock_timeout and ends the run, and the next
+// run deletes the event once the lock is gone.
+func TestHealthEventsCleaner_Integration_LockTimeoutEndsTheRun(t *testing.T) {
+	db, _ := openEventsCleanupIntegrationDB(t, "events_lock")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	insertExpiredHealthEvents(t, db, "locked")
+
+	holder, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+
+	defer func() { _ = holder.Rollback() }()
+
+	_, err = holder.ExecContext(ctx, `SELECT id FROM health_events WHERE node_name = 'locked' FOR UPDATE`)
+	require.NoError(t, err)
+
+	cleaner := &healthEventsCleaner{db: db, config: healthEventsCleanupConfig{720 * time.Hour, time.Hour, 2, 10}}
+
+	start := time.Now()
+	n, err := cleaner.run(ctx)
+	require.Error(t, err)
+	require.Zero(t, n)
+
+	var pqErr *pq.Error
+	require.ErrorAs(t, err, &pqErr)
+	require.Equal(t, pq.ErrorCode("55P03"), pqErr.Code, "lock_not_available")
+	require.Less(t, time.Since(start), 15*time.Second)
+
+	// The timeouts are local to the batch: the pooled connection keeps no lock_timeout.
+	var lockTimeout string
+	require.NoError(t, db.QueryRowContext(ctx, "SHOW lock_timeout").Scan(&lockTimeout))
+	require.Equal(t, "0", lockTimeout)
+
+	require.NoError(t, holder.Rollback())
+
+	n, err = cleaner.run(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), n)
+}
+
+// The events of a quarantine that has not ended stay while their node is active, and expire once
+// a later UnQuarantined or Cancelled event ends it, or once the node has had no event for a
+// retention: a quarantined node that is deleted gets no end event.
+func TestHealthEventsCleaner_Integration_KeepsOpenQuarantinesOfActiveNodes(t *testing.T) {
+	db, _ := openEventsCleanupIntegrationDB(t, "events_open")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	const (
+		quarantined   = `{"healtheventstatus":{"nodequarantined":"Quarantined","userpodsevictionstatus":{"status":"Succeeded"}}}`
+		already       = `{"healtheventstatus":{"nodequarantined":"AlreadyQuarantined","userpodsevictionstatus":{"status":"AlreadyDrained"}}}`
+		camelCase     = `{"healtheventstatus":{"nodeQuarantined":"Quarantined"}}`
+		unquarantined = `{"healtheventstatus":{"nodequarantined":"UnQuarantined"}}`
+		cancelled     = `{"healtheventstatus":{"nodequarantined":"Cancelled"}}`
+	)
+
+	insert := func(t *testing.T, key, node, document string, expired bool, second int) {
+		t.Helper()
+
+		age := "interval '0 days'"
+		if expired {
+			age = "interval '40 days'"
+		}
+
+		_, err := db.ExecContext(ctx, `INSERT INTO health_events (node_name, event_type, document, created_at)
+ VALUES ($1, $2, $3::jsonb, clock_timestamp() - `+age+` + make_interval(secs => $4))`, node, key, document, second)
+		require.NoError(t, err)
+	}
+
+	// Oldest first.
+	for i, event := range []struct {
+		key, node, document string
+		expired             bool
+	}{
+		{"open-quarantined", "open", quarantined, true},
+		{"open-already", "open", already, true},
+		{"ended-quarantined", "ended", quarantined, true},
+		{"ended-unquarantined", "ended", unquarantined, true},
+		{"cancelled-quarantined", "cancelled", quarantined, true},
+		{"deleted-quarantined", "deleted", quarantined, true},
+		{"deleted-already", "deleted", already, true},
+		{"camel-quarantined", "camel", camelCase, true},
+		{"ends-later-quarantined", "ends-later", quarantined, true},
+		{"open-fresh", "open", already, false},
+		{"ended-fresh", "ended", already, false},
+		{"cancelled-cancelled", "cancelled", cancelled, false},
+		{"camel-fresh", "camel", `{}`, false},
+		{"ends-later-unquarantined", "ends-later", unquarantined, false},
+	} {
+		insert(t, event.key, event.node, event.document, event.expired, i)
+	}
+
+	kept := func(t *testing.T) []string {
+		t.Helper()
+
+		rows, err := db.QueryContext(ctx, `SELECT event_type FROM health_events WHERE created_at < clock_timestamp() - interval '1 day' ORDER BY created_at`)
+		require.NoError(t, err)
+
+		var keys []string
+
+		for rows.Next() {
+			var key string
+			require.NoError(t, rows.Scan(&key))
+			keys = append(keys, key)
+		}
+
+		require.NoError(t, rows.Err())
+		require.NoError(t, rows.Close())
+
+		return keys
+	}
+
+	cleaner := &healthEventsCleaner{db: db, config: healthEventsCleanupConfig{720 * time.Hour, time.Hour, 2, 10}}
+
+	n, err := cleaner.run(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(6), n)
+	require.Equal(t, []string{"open-quarantined", "open-already", "camel-quarantined"}, kept(t),
+		"an open quarantine of an active node stays; an ended one, or one of a quiet node, goes")
+
+	// The run built the indexes, and the open-quarantine probes use them.
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	_, err = conn.ExecContext(ctx, "SET enable_seqscan = off")
+	require.NoError(t, err)
+
+	planRows, err := conn.QueryContext(ctx, "EXPLAIN "+healthEventsDeleteQuery,
+		time.Now().Add(-720*time.Hour), 2, healthEventsStart.createdAt, healthEventsStart.id)
+	require.NoError(t, err)
+
+	var plan strings.Builder
+
+	for planRows.Next() {
+		var line string
+		require.NoError(t, planRows.Scan(&line))
+		plan.WriteString(line + "\n")
+	}
+
+	require.NoError(t, planRows.Err())
+	require.NoError(t, planRows.Close())
+	require.Contains(t, plan.String(), "idx_health_events_quarantine_ends")
+	require.Contains(t, plan.String(), "idx_health_events_node_created")
+
+	// The quarantine of node open ends: its events expire.
+	insert(t, "open-unquarantined", "open", unquarantined, false, 100)
+
+	n, err = cleaner.run(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), n)
+	require.Equal(t, []string{"camel-quarantined"}, kept(t))
+}
+
+// A failed or cancelled CONCURRENTLY build leaves an INVALID index. The next run drops and builds it.
+func TestHealthEventsCleaner_Integration_RebuildsAnInvalidIndex(t *testing.T) {
+	db, _ := openEventsCleanupIntegrationDB(t, "events_index")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	// A unique index on a column with duplicates fails CONCURRENTLY and stays INVALID, under the
+	// name the cleaner uses.
+	insertExpiredHealthEvents(t, db, "same", "same")
+
+	_, err := db.ExecContext(ctx,
+		"CREATE UNIQUE INDEX CONCURRENTLY idx_health_events_node_created ON health_events (node_name)")
+	require.Error(t, err)
+
+	valid := func(t *testing.T) bool {
+		t.Helper()
+
+		var v bool
+		require.NoError(t, db.QueryRowContext(ctx, healthEventsCleanupIndexStateQuery, "idx_health_events_node_created").Scan(&v))
+
+		return v
+	}
+	require.False(t, valid(t))
+
+	cleaner := &healthEventsCleaner{db: db, config: healthEventsCleanupConfig{720 * time.Hour, time.Hour, 2, 10}}
+
+	n, err := cleaner.run(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), n)
+	require.True(t, valid(t))
+
+	var definition string
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT pg_get_indexdef(to_regclass('idx_health_events_node_created'))`).Scan(&definition))
+	require.Contains(t, definition, "(node_name, created_at)")
 }

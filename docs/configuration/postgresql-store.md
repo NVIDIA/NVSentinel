@@ -117,10 +117,17 @@ global:
 
 The chart passes these to the components as `DATASTORE_HEALTH_EVENTS_RETENTION`, `DATASTORE_HEALTH_EVENTS_CLEANUP_INTERVAL`, `DATASTORE_HEALTH_EVENTS_CLEANUP_BATCH_SIZE` and `DATASTORE_HEALTH_EVENTS_CLEANUP_MAX_BATCHES`. A component reads them when it starts.
 
-- Retention is off by default. The value is a Go duration: `720h` is valid, `30d` is not. The minimum is `24h`, and the interval must be at least `1m`. An invalid value logs a warning and leaves retention off; it never stops a component.
-- As with the MongoDB TTL, an event expires by the time it was stored. The exception is the event of a drain in progress (`InProgress`): it stays until the drain ends, so a node-drainer restart can resume it. A quarantined event whose drain never started expires as usual. If it stayed, it could outlive the later event that ended its quarantine, and a restart would replay it. Choose a retention longer than the longest window of your health-events-analyzer rules.
+- Retention is off by default. The value is a Go duration: `720h` is valid, `30d` is not. The minimum is `168h` (7 days), the window of health-events-analyzer's default `MultipleRemediations` rule, and the interval must be at least `1m`. An invalid value logs a warning and leaves retention off; it never stops a component.
+- As with the MongoDB TTL, an event expires by the time it was stored. The cleanup keeps three kinds of expired events:
+  - the event of a drain in progress (`healtheventstatus.userpodsevictionstatus.status` is `InProgress`). It stays until the drain ends, so a node-drainer restart can resume it;
+  - the `UnQuarantined` and `Cancelled` events of a node whose kept drain started before them. node-drainer's cold start needs them to cancel that drain;
+  - the `Quarantined` and `AlreadyQuarantined` events of a node whose quarantine has not ended (no later `UnQuarantined` or `Cancelled` event), while that node has any event newer than the retention. fault-remediation's pending remediations are such events. A quarantined node that is deleted gets no end event, so its events expire one retention after its last event.
+
+  Choose a retention longer than the longest window of your health-events-analyzer rules.
 - The components that open the store run the cleanup: fault-quarantine, node-drainer, fault-remediation and health-events-analyzer. An advisory lock keeps it to one run at a time. Each run deletes at most `batchSize` × `maxBatches` events, so a large existing backlog drains over several runs. Each batch continues after the last event the previous one deleted, so a run reads each kept event once.
-- The deletes are not kept in `datastore_changelog`. No component acts on a delete, and the changelog has no cleanup yet ([#2170](https://github.com/NVIDIA/NVSentinel/issues/2170)).
+- The deletes are not kept in `datastore_changelog`, and they send no `NOTIFY`, so a batch does not flood the change stream watchers. No component acts on a delete, and the changelog has no cleanup yet ([#2170](https://github.com/NVIDIA/NVSentinel/issues/2170)).
+- Each batch runs with a `lock_timeout` of 5 seconds and a `statement_timeout` of 60 seconds. A batch that waits on a row lock ends the run, and the next run tries again.
+- The first run builds two indexes with `CREATE INDEX CONCURRENTLY`, so they do not block writes: `idx_health_events_quarantine_ends` and `idx_health_events_node_created`. They keep the check for open quarantines fast on a node with many events. If a build fails, the next run drops the invalid index and builds it again.
 - New events reuse the space of deleted ones, but the table file does not shrink. To return the space of a large backlog to the operating system, use `pg_repack`, or `VACUUM FULL health_events` in a maintenance window (it locks the table).
 
 ## Verify after install

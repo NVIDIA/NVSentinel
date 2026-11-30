@@ -553,6 +553,12 @@ func createChangeTriggers(ctx context.Context, db *sql.DB) error {
 		DECLARE
 			changelog_id BIGINT;
 		BEGIN
+			-- The health events retention deletes in batches of up to 10,000 rows. No consumer
+			-- acts on a delete, and a NOTIFY for each would overflow the watchers.
+			IF TG_OP = 'DELETE' AND TG_TABLE_NAME = 'health_events'
+				AND current_setting('nvsentinel.health_events_cleanup', true) = 'on' THEN
+				RETURN OLD;
+			END IF;
 			IF TG_OP = 'DELETE' THEN
 				INSERT INTO datastore_changelog (table_name, record_id, operation, old_values)
 				VALUES (TG_TABLE_NAME, OLD.id, TG_OP, to_jsonb(OLD))

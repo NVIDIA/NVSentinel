@@ -29,11 +29,13 @@ import (
 )
 
 func TestLoadHealthEventsCleanupConfig_Retention_ValidateOrDisable(t *testing.T) {
-	for _, raw := range []string{"", "0", "30d", "-24h", "23h59m", "broken", "999999999999999999999h", "24h", "720h"} {
+	for _, raw := range []string{
+		"", "0", "30d", "-24h", "24h", "167h59m", "broken", "999999999999999999999h", "168h", "720h",
+	} {
 		t.Run(raw, func(t *testing.T) {
 			t.Setenv("DATASTORE_HEALTH_EVENTS_RETENTION", raw)
 			c := loadHealthEventsCleanupConfig(nil)
-			if raw != "24h" && raw != "720h" {
+			if raw != "168h" && raw != "720h" {
 				require.Zero(t, c.retention)
 				return
 			}
@@ -48,7 +50,7 @@ func TestLoadHealthEventsCleanupConfig_Retention_ValidateOrDisable(t *testing.T)
 }
 
 func TestLoadHealthEventsCleanupConfig_OptionsOverrideEnvironment(t *testing.T) {
-	t.Setenv("DATASTORE_HEALTH_EVENTS_RETENTION", "24h")
+	t.Setenv("DATASTORE_HEALTH_EVENTS_RETENTION", "168h")
 	t.Setenv("DATASTORE_HEALTH_EVENTS_CLEANUP_INTERVAL", "2h")
 	c := loadHealthEventsCleanupConfig(map[string]string{
 		"healthEventsRetention":         "720h",
@@ -104,9 +106,19 @@ func expectEventsCleanupStart(mock sqlmock.Sqlmock, ready bool) {
 		WillReturnRows(sqlmock.NewRows([]string{"ready"}).AddRow(ready))
 
 	if ready {
+		for range healthEventsCleanupIndexes {
+			mock.ExpectQuery(regexp.QuoteMeta(healthEventsCleanupIndexStateQuery)).
+				WillReturnRows(sqlmock.NewRows([]string{"valid"}).AddRow(true))
+		}
+
 		mock.ExpectQuery("SELECT clock_timestamp").
 			WillReturnRows(sqlmock.NewRows([]string{"now"}).AddRow(eventsCleanupTestNow))
 	}
+}
+
+// expectEventsBatchSettings expects the lock and statement timeouts and the changelog skip of a batch.
+func expectEventsBatchSettings(mock sqlmock.Sqlmock) *sqlmock.ExpectedExec {
+	return mock.ExpectExec(regexp.QuoteMeta(healthEventsCleanupBatchSettings)).WillReturnResult(sqlmock.NewResult(0, 0))
 }
 
 func expectEventsCleanupUnlock(mock sqlmock.Sqlmock) {
@@ -120,6 +132,7 @@ func expectEventsCleanupUnlock(mock sqlmock.Sqlmock) {
 func expectEventsBatch(t *testing.T, mock sqlmock.Sqlmock, after healthEventsPosition, seconds ...int) healthEventsPosition {
 	t.Helper()
 	mock.ExpectBegin()
+	expectEventsBatchSettings(mock)
 
 	base := eventsCleanupTestNow.Add(-60 * 24 * time.Hour)
 	rows := sqlmock.NewRows([]string{"id", "created_at"})
@@ -174,6 +187,11 @@ func TestHealthEventsCleaner_Prerequisites_NoDelete(t *testing.T) {
 					q.WillReturnRows(sqlmock.NewRows([]string{"ready"}).AddRow(mode == "clock error"))
 				}
 				if mode == "clock error" {
+					for range healthEventsCleanupIndexes {
+						mock.ExpectQuery(regexp.QuoteMeta(healthEventsCleanupIndexStateQuery)).
+							WillReturnRows(sqlmock.NewRows([]string{"valid"}).AddRow(true))
+					}
+
 					mock.ExpectQuery("SELECT clock_timestamp").WillReturnError(sql.ErrConnDone)
 				}
 				expectEventsCleanupUnlock(mock)
@@ -221,7 +239,7 @@ func TestHealthEventsCleaner_Batches_ContinueAfterTheLastEventAndStopOnShortBatc
 }
 
 func TestHealthEventsCleaner_TransactionErrors_RollbackAndEndRun(t *testing.T) {
-	for _, phase := range []string{"begin", "event delete", "rows", "changelog delete", "commit"} {
+	for _, phase := range []string{"begin", "settings", "event delete", "rows", "changelog delete", "commit"} {
 		t.Run(phase, func(t *testing.T) {
 			c, mock := newEventsCleanupTest(t)
 			expectEventsCleanupStart(mock, true)
@@ -229,7 +247,11 @@ func TestHealthEventsCleaner_TransactionErrors_RollbackAndEndRun(t *testing.T) {
 			begin := mock.ExpectBegin()
 			if phase == "begin" {
 				begin.WillReturnError(sql.ErrConnDone)
+			} else if phase == "settings" {
+				expectEventsBatchSettings(mock).WillReturnError(sql.ErrConnDone)
+				mock.ExpectRollback()
 			} else {
+				expectEventsBatchSettings(mock)
 				del := mock.ExpectQuery(regexp.QuoteMeta(healthEventsDeleteQuery))
 				switch phase {
 				case "event delete":
@@ -302,6 +324,7 @@ func TestHealthEventsCleaner_DeleteSQL_ExpiresByInsertTimeAndDropsOwnChanges(t *
 	// Inside the candidates and again on the row deleted, as a concurrent writer may update it.
 	require.Equal(t, 2, strings.Count(healthEventsDeleteQuery, "AND NOT "+healthEventsDrainInProgress))
 	require.Equal(t, 2, strings.Count(healthEventsDeleteQuery, "AND NOT "+healthEventsEndsKeptDrain))
+	require.Equal(t, 2, strings.Count(healthEventsDeleteQuery, "AND NOT "+healthEventsQuarantineOpen))
 	require.NotContains(t, healthEventsDrainInProgress, "COALESCE", "an empty key must not hide the other spelling")
 	require.Contains(t, healthEventsDeleteChangesQuery, "table_name = 'health_events'")
 	require.Contains(t, healthEventsDeleteChangesQuery, "operation = 'DELETE'")
@@ -365,4 +388,67 @@ func TestHealthEventsCleaner_StoreCloseTimeout_StillClosesPool(t *testing.T) {
 	require.ErrorContains(t, db.PingContext(t.Context()), "database is closed")
 	require.NoError(t, mock.ExpectationsWereMet())
 	close(stuck.done)
+}
+
+// The cleaner builds a missing index, rebuilds an INVALID leftover of a failed build, and deletes
+// nothing when a check or a build fails.
+func TestHealthEventsCleaner_Indexes_BuildOrRebuildOrNoDelete(t *testing.T) {
+	ends, nodeCreated := healthEventsCleanupIndexes[0], healthEventsCleanupIndexes[1]
+
+	for _, mode := range []string{"missing", "invalid", "state error", "drop error", "build error"} {
+		t.Run(mode, func(t *testing.T) {
+			c, mock := newEventsCleanupTest(t)
+			mock.ExpectQuery(regexp.QuoteMeta("SELECT pg_try_advisory_lock($1)")).
+				WillReturnRows(sqlmock.NewRows([]string{"locked"}).AddRow(true))
+			mock.ExpectQuery(regexp.QuoteMeta(healthEventsCleanupPrerequisitesQuery)).
+				WillReturnRows(sqlmock.NewRows([]string{"ready"}).AddRow(true))
+
+			state := mock.ExpectQuery(regexp.QuoteMeta(healthEventsCleanupIndexStateQuery)).WithArgs(ends.name)
+
+			switch mode {
+			case "missing", "build error":
+				state.WillReturnRows(sqlmock.NewRows([]string{"valid"}))
+			case "state error":
+				state.WillReturnError(sql.ErrConnDone)
+			default:
+				state.WillReturnRows(sqlmock.NewRows([]string{"valid"}).AddRow(false))
+				drop := mock.ExpectExec(regexp.QuoteMeta("DROP INDEX CONCURRENTLY IF EXISTS " + ends.name))
+
+				if mode == "drop error" {
+					drop.WillReturnError(sql.ErrConnDone)
+				} else {
+					drop.WillReturnResult(sqlmock.NewResult(0, 0))
+				}
+			}
+
+			if mode == "missing" || mode == "invalid" || mode == "build error" {
+				build := mock.ExpectExec(regexp.QuoteMeta(ends.create))
+				if mode == "build error" {
+					build.WillReturnError(sql.ErrConnDone)
+				} else {
+					build.WillReturnResult(sqlmock.NewResult(0, 0))
+				}
+			}
+
+			if mode == "missing" || mode == "invalid" {
+				mock.ExpectQuery(regexp.QuoteMeta(healthEventsCleanupIndexStateQuery)).WithArgs(nodeCreated.name).
+					WillReturnRows(sqlmock.NewRows([]string{"valid"}).AddRow(true))
+				mock.ExpectQuery("SELECT clock_timestamp").
+					WillReturnRows(sqlmock.NewRows([]string{"now"}).AddRow(eventsCleanupTestNow))
+				c.config.maxBatches = 1
+				expectEventsBatch(t, mock, healthEventsStart)
+			}
+
+			expectEventsCleanupUnlock(mock)
+
+			n, err := c.run(t.Context())
+			require.Zero(t, n)
+
+			if mode == "missing" || mode == "invalid" {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
 }
