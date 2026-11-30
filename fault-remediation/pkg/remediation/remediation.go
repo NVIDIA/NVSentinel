@@ -36,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -232,66 +233,6 @@ func (c *FaultRemediationClient) CreateMaintenanceResource(ctx context.Context, 
 	return actualCRName, nil
 }
 
-// CheckMaintenanceCRName reads the CR that holds the name this event would create, before an attempt is counted. It
-// returns nil if no CR holds the name or the CR has the rendered target. A CR for another target returns
-// ErrMaintenanceCRTargetMismatch, and a CR that cannot be read returns ErrMaintenanceCRUnverified. A CR that cannot be
-// rendered returns nil, so that CreateMaintenanceResource reports the error as a failed attempt.
-func (c *FaultRemediationClient) CheckMaintenanceCRName(ctx context.Context, healthEventData *events.HealthEventData,
-	groupConfig *common.EquivalenceGroupConfig,
-) error {
-	if len(c.dryRunMode) > 0 {
-		return nil
-	}
-
-	desired, rendered := c.renderForNameCheck(ctx, healthEventData, groupConfig)
-	if !rendered {
-		return nil
-	}
-
-	existing := &unstructured.Unstructured{}
-	existing.SetGroupVersionKind(desired.GroupVersionKind())
-
-	err := c.client.Get(ctx, types.NamespacedName{Namespace: desired.GetNamespace(), Name: desired.GetName()}, existing)
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-
-	if err != nil {
-		return fmt.Errorf("%w: reading maintenance CR %s: %w", ErrMaintenanceCRUnverified, desired.GetName(), err)
-	}
-
-	return checkExistingMaintenanceCR(ctx, desired, existing)
-}
-
-// renderForNameCheck renders the CR that CreateMaintenanceResource would create, with its equivalence group marker. It
-// returns false if the action has no template or the template fails, because CreateMaintenanceResource reports those
-// errors and counts the attempt.
-func (c *FaultRemediationClient) renderForNameCheck(ctx context.Context, healthEventData *events.HealthEventData,
-	groupConfig *common.EquivalenceGroupConfig,
-) (*unstructured.Unstructured, bool) {
-	healthEvent := healthEventData.HealthEvent
-	recommendedActionName := model.GetEffectiveActionName(healthEvent)
-
-	maintenanceResource, selectedTemplate, _, err :=
-		c.selectRemediationActionAndTemplate(ctx, recommendedActionName, healthEvent.NodeName)
-	if err != nil {
-		return nil, false
-	}
-
-	templateData := templateDataFromEvent(healthEvent, healthEventData.ID,
-		tracing.TraceIDFromMetadata(healthEvent.GetMetadata()), "", recommendedActionName,
-		groupConfig.ImpactedEntityScopeValue, maintenanceResource)
-
-	desired, _, err := crdtemplates.Render(selectedTemplate, templateData)
-	if err != nil {
-		return nil, false
-	}
-
-	setEquivalenceGroupMarker(desired, groupConfig.EffectiveEquivalenceGroup)
-
-	return desired, true
-}
-
 // templateDataFromEvent builds TemplateData from health event and maintenance resource.
 func templateDataFromEvent(healthEvent *protos.HealthEvent, healthEventID, traceID, spanID, recommendedActionName,
 	impactedEntityScopeValue string, maintenanceResource config.MaintenanceResource,
@@ -389,18 +330,16 @@ func setEquivalenceGroupMarker(maintenance *unstructured.Unstructured, group str
 	maintenance.SetAnnotations(annotations)
 }
 
-// ErrMaintenanceCRTargetMismatch reports that a maintenance CR with the generated name already exists
-// but does not have the spec that this attempt rendered. The CR name comes from the node and the event ID
-// only, so a CR that an earlier version created for another device of the same event can hold the name.
-// Callers leave the event unresolved and keep that CR intact.
+// ErrMaintenanceCRTargetMismatch reports that a CR for another target holds the generated name, which comes from the
+// node and the event ID only. Callers keep that CR and leave the event unresolved.
 var ErrMaintenanceCRTargetMismatch = errors.New("existing maintenance CR targets another node or device")
 
 // ErrMaintenanceCRUnverified reports that a maintenance CR with the generated name exists, or existed, but
 // could not be read to check its target. Callers handle it like ErrMaintenanceCRTargetMismatch.
 var ErrMaintenanceCRUnverified = errors.New("existing maintenance CR could not be verified")
 
-// IsMaintenanceCRCollision reports whether err means that another CR holds, or may hold, the generated name.
-// Such an attempt created no CR and observed no failure, so the event stays unresolved and is retried.
+// IsMaintenanceCRCollision reports whether another CR holds, or may hold, the generated name. Nothing was created
+// and nothing failed, so the event is retried.
 func IsMaintenanceCRCollision(err error) bool {
 	return errors.Is(err, ErrMaintenanceCRTargetMismatch) || errors.Is(err, ErrMaintenanceCRUnverified)
 }
@@ -410,8 +349,7 @@ func IsMaintenanceCRCollision(err error) bool {
 const maxMaintenanceCRCreates = 2
 
 // createOrReuseMaintenanceCR creates the maintenance CR, or reuses an existing CR with the same name and target. It
-// reports whether it created the CR. A CR for another target returns ErrMaintenanceCRTargetMismatch, and a CR that
-// cannot be read returns ErrMaintenanceCRUnverified.
+// reports whether it created the CR.
 func (c *FaultRemediationClient) createOrReuseMaintenanceCR(ctx context.Context,
 	maintenance *unstructured.Unstructured,
 ) (bool, error) {
@@ -472,21 +410,21 @@ func checkExistingMaintenanceCR(ctx context.Context, desired, existing *unstruct
 	return nil
 }
 
-// targetMatches compares the target of the rendered CR with the existing CR. A GPUReset targets its node and its
-// complete GPU selector. For other kinds, the rendered spec is the target.
+// janitorGPUReset is the Janitor GPUReset, whose target is its node and its complete GPU selector.
+var janitorGPUReset = schema.GroupKind{Group: "janitor.dgxc.nvidia.com", Kind: "GPUReset"}
+
+// targetMatches compares the target of the rendered CR with the existing CR. For a kind other than the Janitor
+// GPUReset, the rendered spec is the target.
 func targetMatches(desired, existing *unstructured.Unstructured) bool {
-	if desired.GetKind() == gpuResetKind {
+	if desired.GroupVersionKind().GroupKind() == janitorGPUReset {
 		return gpuResetTargetMatches(desired.Object["spec"], existing.Object["spec"])
 	}
 
 	return specMatches(desired.Object["spec"], existing.Object["spec"])
 }
 
-const gpuResetKind = "GPUReset"
-
-// gpuResetTargetMatches reports whether two GPUReset specs name the same node and the same GPU selector. Janitor resets
-// every UUID and PCI bus ID in the selector, and an omitted or empty selector means all GPUs. The selectors must
-// therefore hold the same sets of UUIDs and PCI bus IDs.
+// gpuResetTargetMatches requires the same node and the same sets of UUIDs and PCI bus IDs. Janitor resets every
+// device in the selector, and an omitted or empty selector means all GPUs.
 func gpuResetTargetMatches(desired, existing any) bool {
 	desiredSpec, _ := desired.(map[string]any)
 	existingSpec, _ := existing.(map[string]any)
@@ -506,8 +444,7 @@ func gpuResetTargetMatches(desired, existing any) bool {
 	return ok && slices.Equal(desiredUUIDs, existingUUIDs) && slices.Equal(desiredPCIBusIDs, existingPCIBusIDs)
 }
 
-// gpuResetSelector returns the sorted UUIDs and PCI bus IDs of a GPUReset selector. An omitted selector is empty. It
-// returns false for a selector it cannot read, including one with other fields.
+// gpuResetSelector returns the sorted UUIDs and PCI bus IDs of a selector, and false for a selector with other fields.
 func gpuResetSelector(selector any) ([]string, []string, bool) {
 	if selector == nil {
 		return nil, nil, true
@@ -559,7 +496,7 @@ func stringSet(value any) ([]string, bool) {
 
 // specMatches reports whether every leaf of the desired spec equals the value at the same path in the existing spec.
 // Fields that only the existing spec has, such as CRD defaults, are ignored. A list matches only a list of the same
-// length whose items match in order, so a selector for GPUs A and B does not match a selector for A.
+// length whose items match in order.
 func specMatches(desired, existing any) bool {
 	switch typed := desired.(type) {
 	case map[string]any:
@@ -605,8 +542,7 @@ func specListMatches(desired []any, existing any) bool {
 const maxExactNumber = 1 << 53
 
 // scalarsEqual compares two leaf values. The rendered template decodes numbers as float64 and the API server returns
-// integers as int64, so numbers compare by value. A number with a magnitude above 2^53 can lose digits in the
-// rendered template, so it never matches.
+// integers as int64, so numbers compare by value, and a number above 2^53 in magnitude never matches.
 func scalarsEqual(desired, existing any) bool {
 	desiredNumber, desiredIsNumber := numberValue(desired)
 	existingNumber, existingIsNumber := numberValue(existing)
@@ -619,8 +555,8 @@ func scalarsEqual(desired, existing any) bool {
 	return desired == existing
 }
 
-// numberValue returns a number as float64. An integer above 2^53 in magnitude is returned as +Inf, so that its
-// conversion cannot round it into the exact range.
+// numberValue returns a number as float64. An integer above 2^53 in magnitude becomes +Inf, so that rounding cannot
+// bring it into the exact range.
 func numberValue(value any) (float64, bool) {
 	switch typed := value.(type) {
 	case int:

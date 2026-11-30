@@ -17,8 +17,6 @@ package reconciler
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"sync"
 	"testing"
 	"time"
 
@@ -64,8 +62,8 @@ type gpuResetReplay struct {
 	r        *FaultRemediationReconciler
 	watcher  *MockChangeStreamWatcher
 
-	mu           sync.Mutex
-	statusWrites map[string][]datastore.HealthEventStatus
+	// faultRemediated holds the FaultRemediated values written for the replayed event, by synchronous reconciles.
+	faultRemediated []*bool
 }
 
 func gpuResetEvent(id, nodeName string, uuids ...string) *protos.HealthEvent {
@@ -84,10 +82,9 @@ func newGPUResetReplay(ctx context.Context, t *testing.T, prefix string, maxAtte
 	nodeName := testutils.GenerateTestNodeName(prefix)
 	eventID := prefix + "-event"
 	replay := &gpuResetReplay{
-		nodeName:     nodeName,
-		eventID:      eventID,
-		crName:       "maintenance-" + nodeName + "-" + eventID,
-		statusWrites: map[string][]datastore.HealthEventStatus{},
+		nodeName: nodeName,
+		eventID:  eventID,
+		crName:   "maintenance-" + nodeName + "-" + eventID,
 	}
 
 	healthEvents := []*protos.HealthEvent{gpuResetEvent(eventID, nodeName, replayGPUA, replayGPUB)}
@@ -124,10 +121,9 @@ func newGPUResetReplay(ctx context.Context, t *testing.T, prefix string, maxAtte
 
 	store := &MockHealthEventStore{}
 	store.UpdateHealthEventStatusFn = func(_ context.Context, id string, status datastore.HealthEventStatus) error {
-		replay.mu.Lock()
-		defer replay.mu.Unlock()
-
-		replay.statusWrites[id] = append(replay.statusWrites[id], status)
+		if id == eventID && status.FaultRemediated != nil {
+			replay.faultRemediated = append(replay.faultRemediated, status.FaultRemediated)
+		}
 
 		return nil
 	}
@@ -224,21 +220,6 @@ func (g *gpuResetReplay) state(ctx context.Context, t *testing.T) *annotation.Re
 	return state
 }
 
-func (g *gpuResetReplay) faultRemediatedWrites(eventID string) []*bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-
-	var writes []*bool
-
-	for _, status := range g.statusWrites[eventID] {
-		if status.FaultRemediated != nil {
-			writes = append(writes, status.FaultRemediated)
-		}
-	}
-
-	return writes
-}
-
 func getGPUReset(ctx context.Context, t *testing.T, name string) (*unstructured.Unstructured, []string) {
 	t.Helper()
 
@@ -251,48 +232,55 @@ func getGPUReset(ctx context.Context, t *testing.T, name string) (*unstructured.
 	return cr, uuids
 }
 
-// On replay the selector picks A, and the legacy CR for B holds the name. The CR for B and its group association must
-// stay intact, and the event must stay unresolved: no FaultRemediated status, no label change, no checkpoint. Once
-// the legacy CR is deleted, the event goes on to remediate A.
-func TestReconcile_ReplayWithLegacyCRForAnotherGPU_LeavesEventUnresolved(t *testing.T) {
+// On replay the selector picks A, and the legacy CR for B holds the name. With one attempt allowed, each pass must
+// keep B's CR and association, leave the event unresolved, and give the attempt back. Once the legacy CR is deleted,
+// the only attempt creates A's CR instead of giving up with remediation-failed.
+func TestReconcile_ReplayWithLegacyCRForAnotherGPU_WaitsWithoutUsingAttempts(t *testing.T) {
 	ctx, cancel := context.WithTimeout(testContext, 30*time.Second)
 	defer cancel()
 
-	g := newGPUResetReplay(ctx, t, "legacy-gpureset", 0)
+	g := newGPUResetReplay(ctx, t, "legacy-gpureset", 1)
 	legacy := g.createLegacyCR(ctx, t, replayGPUB)
 	require.NoError(t, g.r.annotationManager.UpdateRemediationState(ctx, g.nodeName, "reset-"+replayGPUB, g.crName,
 		protos.RecommendedAction_COMPONENT_RESET.String()))
 
-	mismatchesBefore := getCounterVecValue(t, metrics.ProcessingErrors, "cr_target_mismatch", g.nodeName)
+	for pass := range 2 {
+		mismatchesBefore := getCounterVecValue(t, metrics.ProcessingErrors, "cr_target_mismatch", g.nodeName)
 
-	_, err := g.reconcile(ctx, g.eventID)
-	assert.ErrorIs(t, err, remediation.ErrMaintenanceCRTargetMismatch, "the event must be retried")
+		_, err := g.reconcile(ctx, g.eventID)
+		assert.ErrorIs(t, err, remediation.ErrMaintenanceCRTargetMismatch, "pass %d: the event must be retried", pass)
 
-	kept, uuids := getGPUReset(ctx, t, g.crName)
-	assert.Equal(t, legacy.GetUID(), kept.GetUID(), "the legacy CR must not be replaced")
-	assert.Equal(t, []string{replayGPUB}, uuids, "the legacy CR for B must stay intact")
+		kept, uuids := getGPUReset(ctx, t, g.crName)
+		assert.Equal(t, legacy.GetUID(), kept.GetUID(), "the legacy CR must not be replaced")
+		assert.Equal(t, []string{replayGPUB}, uuids, "the legacy CR for B must stay intact")
 
-	state := g.state(ctx, t)
-	assert.Equal(t, g.crName, state.EquivalenceGroups["reset-"+replayGPUB].MaintenanceCR, "B keeps its association")
-	assert.NotContains(t, state.EquivalenceGroups, "reset-"+replayGPUA, "A must not be associated with B's CR")
+		state := g.state(ctx, t)
+		assert.Equal(t, g.crName, state.EquivalenceGroups["reset-"+replayGPUB].MaintenanceCR, "B keeps its association")
+		assert.NotContains(t, state.EquivalenceGroups, "reset-"+replayGPUA,
+			"A must not be associated with B's CR, and the wait must not use an attempt")
 
-	assert.Empty(t, g.faultRemediatedWrites(g.eventID), "the event must stay unresolved")
-	assert.Equal(t, string(statemanager.DrainingLabelValue), nodeStateLabel(ctx, t, g.nodeName),
-		"the state label stays unchanged while the event waits")
-	assert.Empty(t, g.watcher.MarkProcessedTokens(), "the event must not be checkpointed")
-	assert.Equal(t, mismatchesBefore+1, getCounterVecValue(t, metrics.ProcessingErrors, "cr_target_mismatch", g.nodeName))
+		assert.Empty(t, g.faultRemediated, "the event must stay unresolved")
+		assert.Equal(t, string(statemanager.RemediatingLabelValue), nodeStateLabel(ctx, t, g.nodeName),
+			"the remediating label stays while the event waits")
+		assert.Empty(t, g.watcher.MarkProcessedTokens(), "the event must not be checkpointed")
+		assert.Equal(t, mismatchesBefore+1,
+			getCounterVecValue(t, metrics.ProcessingErrors, "cr_target_mismatch", g.nodeName))
+	}
 
 	g.deleteCR(ctx, t, g.crName)
 
-	_, err = g.reconcile(ctx, g.eventID)
+	_, err := g.reconcile(ctx, g.eventID)
 	require.NoError(t, err)
 
 	created, uuids := getGPUReset(ctx, t, g.crName)
 	assert.NotEqual(t, legacy.GetUID(), created.GetUID())
 	assert.Equal(t, []string{replayGPUA}, uuids, "the event must go on to remediate A")
 	assert.Equal(t, "reset-"+replayGPUA, created.GetAnnotations()[crstatus.EquivalenceGroupAnnotationKey])
-	assert.Equal(t, g.crName, g.state(ctx, t).EquivalenceGroups["reset-"+replayGPUA].MaintenanceCR)
-	assert.Equal(t, []*bool{new(true)}, g.faultRemediatedWrites(g.eventID))
+
+	groupA := g.state(ctx, t).EquivalenceGroups["reset-"+replayGPUA]
+	assert.Equal(t, g.crName, groupA.MaintenanceCR)
+	assert.Equal(t, 1, groupA.AttemptCount)
+	assert.Equal(t, []*bool{new(true)}, g.faultRemediated)
 	assert.Equal(t, string(statemanager.RemediationSucceededLabelValue), nodeStateLabel(ctx, t, g.nodeName))
 }
 
@@ -340,43 +328,4 @@ func TestReconcile_CRNameTakenByAnotherGroup_GivesNoCoverageToStaleGroup(t *test
 
 	_, uuids = getGPUReset(ctx, t, g.crName)
 	assert.Equal(t, []string{replayGPUA}, uuids, "A's CR stays intact")
-}
-
-// failingRelease is an annotation manager whose ReleaseRemediationAttempt fails, like a lost Node update.
-type failingRelease struct {
-	annotation.NodeAnnotationManagerInterface
-}
-
-func (failingRelease) ReleaseRemediationAttempt(context.Context, string, string) error {
-	return errors.New("node update failed")
-}
-
-// With one attempt allowed, a name collision must not spend it. The collision is found before an attempt is counted,
-// so even a failed release cannot leave the budget spent. After the legacy CR is deleted, the next pass creates A's
-// CR instead of giving up with remediation-failed.
-func TestReconcile_CRNameCollision_DoesNotUseAttemptBudget(t *testing.T) {
-	ctx, cancel := context.WithTimeout(testContext, 30*time.Second)
-	defer cancel()
-
-	g := newGPUResetReplay(ctx, t, "collision-budget", 1)
-	g.r.annotationManager = failingRelease{NodeAnnotationManagerInterface: g.r.annotationManager}
-	g.createLegacyCR(ctx, t, replayGPUB)
-
-	for range 2 {
-		_, err := g.reconcile(ctx, g.eventID)
-		require.ErrorIs(t, err, remediation.ErrMaintenanceCRTargetMismatch)
-		assert.NotContains(t, g.state(ctx, t).EquivalenceGroups, "reset-"+replayGPUA, "the wait must not use an attempt")
-		assert.NotEqual(t, string(statemanager.RemediationFailedLabelValue), nodeStateLabel(ctx, t, g.nodeName))
-	}
-
-	g.deleteCR(ctx, t, g.crName)
-
-	_, err := g.reconcile(ctx, g.eventID)
-	require.NoError(t, err)
-
-	_, uuids := getGPUReset(ctx, t, g.crName)
-	assert.Equal(t, []string{replayGPUA}, uuids)
-	assert.Equal(t, 1, g.state(ctx, t).EquivalenceGroups["reset-"+replayGPUA].AttemptCount)
-	assert.Equal(t, string(statemanager.RemediationSucceededLabelValue), nodeStateLabel(ctx, t, g.nodeName))
-	assert.Equal(t, []*bool{new(true)}, g.faultRemediatedWrites(g.eventID))
 }
