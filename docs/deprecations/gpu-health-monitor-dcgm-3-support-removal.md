@@ -1,10 +1,10 @@
 # GPU Health Monitor: DCGM 3.x Support Removal
 
-DCGM 3.x support in the GPU Health Monitor is deprecated. It will be removed on 30 November 2026.
+The GPU Health Monitor supports DCGM 4.x only. DCGM 3.x support is removed.
 
 | Field | Value |
 |---|---|
-| Status | Deprecated |
+| Status | Removed |
 | Component | GPU Health Monitor |
 | Removal | 30 November 2026 |
 | Removal PR | [PR #2102](https://github.com/NVIDIA/NVSentinel/pull/2102) |
@@ -13,11 +13,11 @@ DCGM 3.x support in the GPU Health Monitor is deprecated. It will be removed on 
 
 DCGM 3.x is end-of-life. The [DCGM product lifecycle](https://github.com/NVIDIA/DCGM/blob/master/docs/support_EOL.md) supports each minor release for one year. After that, the release becomes a legacy release, and DCGM creates no more patch releases for it. DCGM 3.3.9 and all earlier releases are legacy releases. The last update to the 3.3.x branch was about two years ago. The branch gets no security fixes, and it does not support newer GPU platforms.
 
-The GPU Health Monitor provides one DaemonSet and one image for each DCGM major version. Each release builds, tests and publishes the 3.x image and DaemonSet for an unsupported DCGM version. After the removal, the GPU Health Monitor supports only DCGM 4.x. New DCGM features then need to support only DCGM 4.x.
+A separate 3.x image and DaemonSet for an unsupported DCGM version cost build, test and publish time in each release. With one DCGM major version, new DCGM features need to support only DCGM 4.x.
 
 ## Impact
 
-After the removal, NVSentinel will not detect faults on nodes that run DCGM 3.x. The removal does not affect nodes that run DCGM 4.x.
+NVSentinel does not detect faults on nodes that run DCGM 3.x. These nodes run no GPU Health Monitor pod, and nothing reports an error. The removal does not affect nodes that run DCGM 4.x.
 
 ## Required Action
 

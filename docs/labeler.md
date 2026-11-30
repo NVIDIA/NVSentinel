@@ -17,7 +17,7 @@ Different clusters have different GPU software configurations:
 The Labeler lets NVSentinel adapt automatically:
 
 - **No per-cluster configuration**: Deploy the same Helm chart everywhere.
-- **Automatic component selection**: Health monitors automatically use the correct DCGM API version.
+- **Automatic component selection**: Health monitors run only on nodes where their DCGM version matches.
 - **Runtime adaptation**: Components use different behavior for Kata Containers and for the standard runtime.
 - **Self-healing**: The Labeler updates labels automatically when the infrastructure changes.
 
@@ -40,7 +40,7 @@ NVSentinel components read these labels and configure themselves accordingly. Bo
 
 For example:
 
-- GPU Health Monitor uses the DCGM version label to select the correct DCGM API version
+- GPU Health Monitor runs only on nodes where the DCGM version label is `4.x`
 - Syslog Health Monitor uses the Kata label to adjust log collection methods
 - Components automatically adapt without manual reconfiguration
 
