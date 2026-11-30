@@ -30,6 +30,8 @@ import (
 type FaultRemediationClientInterface interface {
 	CreateMaintenanceResource(ctx context.Context, healthEventData *events.HealthEventData,
 		groupConfig *common.EquivalenceGroupConfig) (string, error)
+	CheckMaintenanceCRName(ctx context.Context, healthEventData *events.HealthEventData,
+		groupConfig *common.EquivalenceGroupConfig) error
 	RunLogCollectorJob(ctx context.Context, nodeName string, eventId string) (ctrl.Result, error)
 	GetAnnotationManager() annotation.NodeAnnotationManagerInterface
 	GetStatusChecker() crstatus.CRStatusCheckerInterface

@@ -1874,6 +1874,19 @@ func (r *FaultRemediationReconciler) runLogCollectorAndRemediate(
 ) (ctrl.Result, error) {
 	span := tracing.SpanFromContext(ctx)
 
+	// A CR for another target that holds the name blocks this event until it is gone. Find it before the cap is
+	// checked or an attempt is counted, so that the wait cannot spend the budget.
+	if err := r.Config.RemediationClient.CheckMaintenanceCRName(ctx, &events.HealthEventData{
+		ID:                    healthEventWithStatus.ID,
+		HealthEventWithStatus: healthEventWithStatus.HealthEventWithStatus,
+	}, groupConfig); err != nil {
+		metrics.ProcessingErrors.WithLabelValues(collisionErrorType(err), nodeName).Inc()
+		span.SetAttributes(attribute.String("fault_remediation.error.type", collisionErrorType(err)))
+		tracing.RecordError(span, err)
+
+		return ctrl.Result{}, err
+	}
+
 	// Give up before log collection when the group is already capped; see tryStopIfAlreadyCapped.
 	maxAttempts := r.Config.RemediationClient.GetConfig().MaxRemediationAttempts
 	if maxAttempts > 0 {
@@ -1916,9 +1929,9 @@ func (r *FaultRemediationReconciler) runLogCollectorAndRemediate(
 	return r.recordRemediationResult(ctx, span, healthEventStore, eventWithToken, nodeName, performRemediationErr)
 }
 
-// leaveCollidedEventUnresolved handles an attempt that found another CR holding the generated name, or could not
-// verify the CR that holds it. The attempt created no CR, so it gives the attempt back to the group's budget. It
-// writes no FaultRemediated status and no checkpoint, and the error retries the event with backoff.
+// leaveCollidedEventUnresolved handles an attempt that found another CR holding the generated name at create time,
+// after CheckMaintenanceCRName found none. The attempt created no CR, so it gives the attempt back to the group's
+// budget. It writes no FaultRemediated status and no checkpoint, and the error retries the event with backoff.
 func (r *FaultRemediationReconciler) leaveCollidedEventUnresolved(ctx context.Context, span oteltrace.Span,
 	nodeName, group string, attemptRecorded bool, collisionErr error,
 ) (ctrl.Result, error) {

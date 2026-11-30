@@ -17,6 +17,7 @@ package reconciler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -250,9 +251,9 @@ func getGPUReset(ctx context.Context, t *testing.T, name string) (*unstructured.
 	return cr, uuids
 }
 
-// On replay the selector picks A, and the create hits AlreadyExists on the legacy CR for B. The CR for B and its
-// group association must stay intact, and the event must stay unresolved: no FaultRemediated status, no terminal
-// label, no checkpoint. Once the legacy CR is deleted, the event goes on to remediate A.
+// On replay the selector picks A, and the legacy CR for B holds the name. The CR for B and its group association must
+// stay intact, and the event must stay unresolved: no FaultRemediated status, no label change, no checkpoint. Once
+// the legacy CR is deleted, the event goes on to remediate A.
 func TestReconcile_ReplayWithLegacyCRForAnotherGPU_LeavesEventUnresolved(t *testing.T) {
 	ctx, cancel := context.WithTimeout(testContext, 30*time.Second)
 	defer cancel()
@@ -276,8 +277,8 @@ func TestReconcile_ReplayWithLegacyCRForAnotherGPU_LeavesEventUnresolved(t *test
 	assert.NotContains(t, state.EquivalenceGroups, "reset-"+replayGPUA, "A must not be associated with B's CR")
 
 	assert.Empty(t, g.faultRemediatedWrites(g.eventID), "the event must stay unresolved")
-	assert.Equal(t, string(statemanager.RemediatingLabelValue), nodeStateLabel(ctx, t, g.nodeName),
-		"the remediating label stays while the event waits")
+	assert.Equal(t, string(statemanager.DrainingLabelValue), nodeStateLabel(ctx, t, g.nodeName),
+		"the state label stays unchanged while the event waits")
 	assert.Empty(t, g.watcher.MarkProcessedTokens(), "the event must not be checkpointed")
 	assert.Equal(t, mismatchesBefore+1, getCounterVecValue(t, metrics.ProcessingErrors, "cr_target_mismatch", g.nodeName))
 
@@ -341,13 +342,24 @@ func TestReconcile_CRNameTakenByAnotherGroup_GivesNoCoverageToStaleGroup(t *test
 	assert.Equal(t, []string{replayGPUA}, uuids, "A's CR stays intact")
 }
 
-// With one attempt allowed, a name collision must not spend it. Each wait leaves the budget untouched, and after
-// the legacy CR is deleted the next pass creates A's CR instead of giving up with remediation-failed.
+// failingRelease is an annotation manager whose ReleaseRemediationAttempt fails, like a lost Node update.
+type failingRelease struct {
+	annotation.NodeAnnotationManagerInterface
+}
+
+func (failingRelease) ReleaseRemediationAttempt(context.Context, string, string) error {
+	return errors.New("node update failed")
+}
+
+// With one attempt allowed, a name collision must not spend it. The collision is found before an attempt is counted,
+// so even a failed release cannot leave the budget spent. After the legacy CR is deleted, the next pass creates A's
+// CR instead of giving up with remediation-failed.
 func TestReconcile_CRNameCollision_DoesNotUseAttemptBudget(t *testing.T) {
 	ctx, cancel := context.WithTimeout(testContext, 30*time.Second)
 	defer cancel()
 
 	g := newGPUResetReplay(ctx, t, "collision-budget", 1)
+	g.r.annotationManager = failingRelease{NodeAnnotationManagerInterface: g.r.annotationManager}
 	g.createLegacyCR(ctx, t, replayGPUB)
 
 	for range 2 {

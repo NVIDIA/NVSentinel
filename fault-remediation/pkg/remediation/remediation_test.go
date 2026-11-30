@@ -732,6 +732,24 @@ func TestCreateMaintenanceResource_ExistingCRWithSameName_ReusedOnlyForSameTarge
 			wantMismatch: true,
 		},
 		{
+			name: "extra PCI bus ID",
+			existing: gpuResetCR(map[string]any{
+				"nodeName": collisionNode,
+				"selector": map[string]any{"uuids": []any{collisionGPUA}, "pciBusIDs": []any{"0000:02:00.0"}},
+			}, nil),
+			wantMismatch: true,
+		},
+		{
+			name:         "omitted selector resets all GPUs",
+			existing:     gpuResetCR(map[string]any{"nodeName": collisionNode}, nil),
+			wantMismatch: true,
+		},
+		{
+			name:         "empty selector resets all GPUs",
+			existing:     gpuResetCR(map[string]any{"nodeName": collisionNode, "selector": map[string]any{}}, nil),
+			wantMismatch: true,
+		},
+		{
 			name:         "marker for another group",
 			existing:     gpuResetCR(gpuResetSpec(collisionNode, collisionGPUA), map[string]string{"nvsentinel.nvidia.com/equivalence-group": "reset"}),
 			wantMismatch: true,
@@ -870,11 +888,131 @@ func TestSpecMatches(t *testing.T) {
 		{name: "list against a scalar", desired: []any{"a"}, existing: "a"},
 		{name: "map against a list", desired: map[string]any{"a": "b"}, existing: []any{"b"}},
 		{name: "same list in another order", desired: []any{"a", "b"}, existing: []any{"b", "a"}},
+		{name: "integer at 2^53", desired: float64(1 << 53), existing: int64(1 << 53), want: true},
+		{name: "integer above 2^53 never matches", desired: float64(1<<53 + 2), existing: int64(1<<53 + 2)},
+		{name: "integers that differ above 2^53", desired: float64(1 << 53), existing: int64(1<<53 + 1)},
 		{name: "list items with extra defaulted fields", desired: []any{map[string]any{"a": "b"}}, existing: []any{map[string]any{"a": "b", "c": "d"}}, want: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, specMatches(tt.desired, tt.existing))
+		})
+	}
+}
+
+// A GPUReset targets its node and its complete selector. Janitor resets every UUID and PCI bus ID in the selector,
+// and an omitted or empty selector resets all GPUs.
+func TestGPUResetTargetMatches(t *testing.T) {
+	scoped := func(fields map[string]any) map[string]any {
+		return map[string]any{"nodeName": "node-a", "selector": fields}
+	}
+
+	tests := []struct {
+		name     string
+		desired  any
+		existing any
+		want     bool
+	}{
+		{
+			name:    "exact match",
+			desired: scoped(map[string]any{"uuids": []any{"GPU-a"}}), existing: scoped(map[string]any{"uuids": []any{"GPU-a"}}),
+			want: true,
+		},
+		{
+			name:     "same sets in another order",
+			desired:  scoped(map[string]any{"uuids": []any{"GPU-a", "GPU-b"}}),
+			existing: scoped(map[string]any{"uuids": []any{"GPU-b", "GPU-a", "GPU-b"}, "pciBusIDs": []any{}}),
+			want:     true,
+		},
+		{
+			name:     "extra PCI bus ID",
+			desired:  scoped(map[string]any{"uuids": []any{"GPU-a"}}),
+			existing: scoped(map[string]any{"uuids": []any{"GPU-a"}, "pciBusIDs": []any{"0000:02:00.0"}}),
+		},
+		{
+			name:     "omitted selector against a scoped one",
+			desired:  map[string]any{"nodeName": "node-a"},
+			existing: scoped(map[string]any{"uuids": []any{"GPU-a"}}),
+		},
+		{
+			name:     "scoped selector against an omitted one",
+			desired:  scoped(map[string]any{"uuids": []any{"GPU-a"}}),
+			existing: map[string]any{"nodeName": "node-a"},
+		},
+		{
+			name:    "omitted selector equals an empty selector",
+			desired: map[string]any{"nodeName": "node-a"}, existing: scoped(map[string]any{}),
+			want: true,
+		},
+		{
+			name:    "empty lists equal an empty selector",
+			desired: scoped(map[string]any{"uuids": []any{}}), existing: scoped(map[string]any{}),
+			want: true,
+		},
+		{
+			name:     "wrong node",
+			desired:  scoped(map[string]any{"uuids": []any{"GPU-a"}}),
+			existing: map[string]any{"nodeName": "node-b", "selector": map[string]any{"uuids": []any{"GPU-a"}}},
+		},
+		{
+			name:     "unknown selector field",
+			desired:  scoped(map[string]any{"uuids": []any{"GPU-a"}}),
+			existing: scoped(map[string]any{"uuids": []any{"GPU-a"}, "indexes": []any{"0"}}),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, gpuResetTargetMatches(tt.desired, tt.existing))
+		})
+	}
+}
+
+// CheckMaintenanceCRName reads the CR that holds the name before an attempt is counted, so a wait on another
+// target's CR never spends the attempt budget.
+func TestCheckMaintenanceCRName(t *testing.T) {
+	tests := []struct {
+		name     string
+		existing *unstructured.Unstructured
+		getErr   error
+		wantErr  error
+	}{
+		{name: "no CR holds the name"},
+		{name: "CR with the same target", existing: gpuResetCR(gpuResetSpec(collisionNode, collisionGPUA), nil)},
+		{
+			name: "CR for another GPU", existing: gpuResetCR(gpuResetSpec(collisionNode, collisionGPUB), nil),
+			wantErr: ErrMaintenanceCRTargetMismatch,
+		},
+		{name: "CR read fails", getErr: apierrors.NewServiceUnavailable("etcd timeout"), wantErr: ErrMaintenanceCRUnverified},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			builder := fake.NewClientBuilder().
+				WithObjects(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: collisionNode}}).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
+						opts ...client.GetOption) error {
+						if tt.getErr != nil && key.Name == collisionCRName {
+							return tt.getErr
+						}
+
+						return c.Get(ctx, key, obj, opts...)
+					},
+				})
+			if tt.existing != nil {
+				builder = builder.WithObjects(tt.existing)
+			}
+
+			remediationClient, eventData, groupConfig := newCollisionTest(t, builder.Build())
+
+			err := remediationClient.CheckMaintenanceCRName(context.Background(), eventData, groupConfig)
+			if tt.wantErr == nil {
+				require.NoError(t, err)
+
+				return
+			}
+
+			require.ErrorIs(t, err, tt.wantErr)
+			require.True(t, IsMaintenanceCRCollision(err))
 		})
 	}
 }

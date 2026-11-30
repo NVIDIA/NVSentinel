@@ -57,6 +57,9 @@ import (
 type MockK8sClient struct {
 	createMaintenanceResourceFn func(ctx context.Context, healthEventData *events.HealthEventData,
 		groupConfig *common.EquivalenceGroupConfig) (string, error)
+	// checkMaintenanceCRNameFn defaults to no CR holding the name.
+	checkMaintenanceCRNameFn func(ctx context.Context, healthEventData *events.HealthEventData,
+		groupConfig *common.EquivalenceGroupConfig) error
 	runLogCollectorJobFn      func(ctx context.Context, nodeName string) (ctrl.Result, error)
 	annotationManagerOverride annotation.NodeAnnotationManagerInterface
 	mockStatusChecker         *mockStatusChecker
@@ -99,6 +102,15 @@ func (m *MockNodeReader) List(
 
 func (m *MockK8sClient) CreateMaintenanceResource(ctx context.Context, healthEventData *events.HealthEventData, groupConfig *common.EquivalenceGroupConfig) (string, error) {
 	return m.createMaintenanceResourceFn(ctx, healthEventData, groupConfig)
+}
+
+func (m *MockK8sClient) CheckMaintenanceCRName(ctx context.Context, healthEventData *events.HealthEventData,
+	groupConfig *common.EquivalenceGroupConfig) error {
+	if m.checkMaintenanceCRNameFn == nil {
+		return nil
+	}
+
+	return m.checkMaintenanceCRNameFn(ctx, healthEventData, groupConfig)
 }
 
 func (m *MockK8sClient) RunLogCollectorJob(ctx context.Context, nodeName string, eventId string) (ctrl.Result, error) {
@@ -3930,8 +3942,8 @@ func TestPartialRecoveryDoesNotFailRemediationForEventWithoutScopedEntity(t *tes
 	assert.Equal(t, 1, markProcessedCount)
 }
 
-// A collision that cannot be verified, because the CR that holds the name vanished again or could not be read,
-// created nothing and observed no failure. The event stays unresolved: no remediation-failed label, no
+// A collision found at create time, after CheckMaintenanceCRName found no CR, that cannot be verified because the CR
+// that holds the name vanished again or could not be read, created nothing and observed no failure. The event stays unresolved: no remediation-failed label, no
 // FaultRemediated status, no checkpoint, and the attempt goes back to the budget.
 func TestRunLogCollectorAndRemediate_UnverifiedCollision_LeavesEventUnresolved(t *testing.T) {
 	tests := []struct {
