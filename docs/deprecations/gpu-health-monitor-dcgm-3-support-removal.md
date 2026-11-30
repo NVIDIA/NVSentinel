@@ -17,7 +17,7 @@ A separate 3.x image and DaemonSet for an unsupported DCGM version cost build, t
 
 ## Impact
 
-NVSentinel does not detect faults on nodes that run DCGM 3.x. These nodes run no GPU Health Monitor pod, and nothing reports an error. The removal does not affect nodes that run DCGM 4.x.
+NVSentinel does not detect faults on nodes that have the label `nvsentinel.dgxc.nvidia.com/dcgm.version=3.x`. These nodes run no GPU Health Monitor pod, and nothing reports an error. The label decides this, not the DCGM version on the node. In `external-hostengine` and `embedded-mode`, you manage the label, and a node keeps the label `3.x` after a DCGM upgrade. Change the label to `4.x` on each of these nodes. The removal does not affect nodes with the label `4.x`.
 
 ## Required Action
 
