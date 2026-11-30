@@ -198,6 +198,47 @@ tests:
           path: spec.template.spec.initContainers[0].securityContext.runAsGroup
           value: 1001
 
+  - it: keeps a group 0 set in the pod securityContext
+    template: charts/mongodb-store/charts/mongodb/templates/replicaset/statefulset.yaml
+    set:
+      global.mongodbStore.enabled: true
+      mongodb-store.useBitnami: true
+      mongodb-store.usePerconaOperator: false
+      mongodb-store.mongodb.podSecurityContext.runAsUser: 2000
+      mongodb-store.mongodb.podSecurityContext.runAsGroup: 0
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[0].securityContext.runAsUser
+          value: 2000
+      - equal:
+          path: spec.template.spec.initContainers[0].securityContext.runAsGroup
+          value: 0
+      - equal:
+          path: spec.template.spec.initContainers[1].securityContext.runAsUser
+          value: 2000
+      - equal:
+          path: spec.template.spec.initContainers[1].securityContext.runAsGroup
+          value: 0
+
+  - it: keeps a seccomp profile set in the pod securityContext
+    template: charts/mongodb-store/charts/mongodb/templates/replicaset/statefulset.yaml
+    set:
+      global.mongodbStore.enabled: true
+      mongodb-store.useBitnami: true
+      mongodb-store.usePerconaOperator: false
+      mongodb-store.mongodb.podSecurityContext.seccompProfile:
+        type: Localhost
+        localhostProfile: profiles/mongodb.json
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[0].securityContext.seccompProfile
+          value: &podSeccompProfile
+            type: Localhost
+            localhostProfile: profiles/mongodb.json
+      - equal:
+          path: spec.template.spec.initContainers[1].securityContext.seccompProfile
+          value: *podSeccompProfile
+
   - it: ignores the pod securityContext user when the pod securityContext is disabled
     template: charts/mongodb-store/charts/mongodb/templates/replicaset/statefulset.yaml
     set:
