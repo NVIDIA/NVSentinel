@@ -155,7 +155,7 @@ For custom condition policies:
 - Use a stable, unique policy name. The name becomes the HealthEvent `checkName`.
 - Match the exact condition type and reason that the custom NPD monitor sets.
 - Assign a unique error code. Before you enable downstream remediation, validate the policy in a non-production cluster.
-- Make NPD set the same condition to `False` only after a validated recovery.
+- Make NPD set the same condition to `False` only after a validated recovery. If the monitor resets the condition on restart instead, add a `recoveryPredicate` like the ones in `values-npd-remediation.yaml`.
 
 For more CEL expression examples, see [KOM policy configuration](../configuration/kubernetes-object-monitor.md).
 
@@ -268,7 +268,39 @@ kubectl wait --for=create pod \
 # pod/<new-npd-pod> created
 ```
 
-After the restart, a `False` condition only shows that the NPD process reset its state. It does not prove recovery from a real failure. An NPD restart can also make KOM see a healthy transition, which can cancel an active break-fix workflow. For this reason, use this procedure only on the test node, after validation.
+After the restart, a `False` condition only shows that the NPD process reset its state. It does not prove recovery from a real failure. The three policies in `values-npd-remediation.yaml` set `recoveryPredicate`, so KOM does not publish a healthy event for this reset: the node stays unhealthy, and any active break-fix processing continues. To release the test node, follow [Recover a node](#recover-a-node).
+
+### Recover a node
+
+KOM keeps a matched node unhealthy until the node is deleted (for example, by `REPLACE_VM`) or until an operator acknowledges the condition reset after verifying recovery. To recover a node without replacing it:
+
+1. Validate the repair, then restart NPD on the node as shown above so that NPD resets the source condition to `False`.
+2. Wait until the matched source condition reports `False`, and read its `lastTransitionTime` directly from the node status (do not use your workstation clock):
+
+```bash
+kubectl wait --for=condition=XfsShutdown=False "node/$NODE" --timeout=2m
+
+TRANSITION_TIME=$(kubectl get node "$NODE" \
+  -o jsonpath='{.status.conditions[?(@.type=="XfsShutdown")].lastTransitionTime}')
+test -n "$TRANSITION_TIME"
+echo "$TRANSITION_TIME"
+```
+
+3. Record that `lastTransitionTime` in the recovery annotation for the matched policy:
+
+| KOM policy | Source condition | Recovery annotation |
+| --- | --- | --- |
+| `NPDXfsShutdown` | `XfsShutdown` | `recovery.nvsentinel.nvidia.com/npd-xfs-shutdown` |
+| `NPDCperHardwareErrorFatal` | `CperHardwareErrorFatal` | `recovery.nvsentinel.nvidia.com/npd-cper-hardware-error-fatal` |
+| `NPDReadonlyFilesystem` | `ReadonlyFilesystem` | `recovery.nvsentinel.nvidia.com/npd-readonly-filesystem` |
+
+```bash
+kubectl annotate node "$NODE" \
+  "recovery.nvsentinel.nvidia.com/npd-xfs-shutdown=$TRANSITION_TIME" \
+  --overwrite
+```
+
+KOM publishes the healthy event when the condition is `False` and the annotation timestamp matches the condition's `lastTransitionTime`. Because the timestamp comes from the node condition itself rather than the operator's workstation, clock skew between the workstation and the node cannot affect matching. If you recorded the annotation before the condition transitioned to `False`, wait for `False`, read the updated `lastTransitionTime`, and overwrite the annotation. A value that is not an RFC 3339 timestamp keeps the node unhealthy and increments `k8s_object_monitor_policy_evaluation_errors_total` with reason `recovery_predicate_error`. The annotation may remain on the node: a later fault and subsequent reset produce a new `lastTransitionTime` (assuming the node clock does not repeat the earlier timestamp), so the old annotation does not release it.
 
 ---
 
@@ -381,7 +413,12 @@ Follow these requirements:
    - Select only the NPD pod scheduled on the validation node, delete it, and
      wait for its replacement.
    - Explain that restarting NPD resets process-owned permanent conditions and
-     does not prove that a real fault recovered.
+     does not prove that a real fault recovered, so KOM keeps the node
+     unhealthy until recovery is acknowledged.
+   - Wait for the matched source condition to become False, read its
+     lastTransitionTime from the node status, and set the matching
+     recovery.nvsentinel.nvidia.com/npd-* annotation with --overwrite to
+     release the validation node.
 
 Show each command before executing it. Do not run Helm, kubectl mutation, SSH,
 or kernel-message injection commands until I confirm the Kubernetes context,
