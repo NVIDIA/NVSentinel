@@ -70,8 +70,11 @@
 //   - [NO LABEL]: No nvsentinel-state label present (healthy node)
 //   - [TERMINAL]: Terminal states with no forward transitions
 //   - remediation-succeeded and remediation-failed are terminal for a single failure, but
-//     fault-remediation may recompute between them on a partial recovery, and either may
-//     return to remediating when a new remediation cycle starts (see below)
+//     fault-remediation may recompute between them on a partial recovery, move either of
+//     them to remediation-stopped when every remaining active failure is stopped, and
+//     return either of them to remediating when a new remediation cycle starts (see below)
+//   - drain-stopped and remediation-stopped record a rule-set stop. They are not terminal.
+//     The diagram shows the main flow only. The lists below include the stop transitions.
 //   - All state names match the dgxc.nvidia.com/nvsentinel-state label values
 //   - Label removal (removeStateLabel=true) bypasses all validation
 //
@@ -85,20 +88,32 @@
 //	Drain Phase:
 //	  quarantined → draining       (node-drainer starts drain)
 //	  quarantined → drain-succeeded (node-drainer: no pods to drain, or DrainOverrides.Skip)
+//	  quarantined → drain-stopped  (a rule set stops the drain)
 //	  draining → drain-succeeded   (node-drainer: drain completed)
 //	  draining → drain-failed      (node-drainer: drain failed)
+//	  drain-stopped → draining     (a later event drains the node)
+//	  drain-stopped → drain-succeeded (a later event finds no pods to drain)
 //
 //	Remediation Phase:
 //	  drain-succeeded → remediating              (fault-remediation starts remediation)
 //	  drain-succeeded → remediation-failed       (recommended action is unsupported)
+//	  drain-succeeded → remediation-stopped      (a rule set stops the remediation)
 //	  remediating → remediation-succeeded        (fault-remediation: success)
 //	  remediating → remediation-failed           (fault-remediation: failure)
+//	  remediating → remediation-stopped          (recompute: every remaining active failure is stopped)
+//	  remediation-stopped → remediating          (fault-remediation starts remediation for a later event)
+//	  remediation-stopped → remediation-succeeded (remediation for a later event succeeds)
+//	  remediation-stopped → remediation-failed   (remediation for a later event fails or is unsupported)
 //
 //	Partial-recovery recompute (node stays quarantined by other active failures):
 //	  remediation-failed → remediation-succeeded (fault-remediation: recovered failure was the
 //	                                              only failed one; remaining failures are remediated)
 //	  remediation-succeeded → remediation-failed (fault-remediation: a remaining active failure is
 //	                                              unsupported or failed remediation)
+//	  remediation-succeeded → remediation-stopped (fault-remediation: every remaining active failure
+//	                                               is stopped)
+//	  remediation-failed → remediation-stopped    (fault-remediation: every remaining active failure
+//	                                               is stopped)
 //
 //	Re-remediation (a new remediation cycle starts while the node stays quarantined):
 //	  remediation-succeeded → remediating (fault-remediation: a new remediation-ready event
@@ -123,10 +138,15 @@
 //	Invalid Transitions:
 //	  drain-succeeded → drain-failed           (cannot reverse drain result)
 //	  drain-failed → remediating               (terminal state - no remediation)
-//	  remediation-succeeded → * (except remediation-failed via partial-recovery recompute
-//	                             and remediating via re-remediation)
-//	  remediation-failed → * (except remediation-succeeded via partial-recovery recompute
-//	                          and remediating via re-remediation)
+//	  drain-stopped → drain-failed             (a drain must start before it can fail)
+//	  drain-stopped → remediating              (the node was not drained)
+//	  quarantined → remediation-stopped        (remediation follows a completed drain)
+//	  remediation-succeeded → * (except remediation-failed via partial-recovery recompute,
+//	                             remediating via re-remediation, and remediation-stopped when
+//	                             every remaining active failure is stopped)
+//	  remediation-failed → * (except remediation-succeeded via partial-recovery recompute,
+//	                          remediating via re-remediation, and remediation-stopped when
+//	                          every remaining active failure is stopped)
 //
 // # Example Sequences
 //
@@ -148,6 +168,12 @@
 //  6. Canceled drain (healthy event):
 //     none → quarantined → draining → (no label)
 //
+//  7. Stopped drain:
+//     none → quarantined → drain-stopped → (no label)
+//
+//  8. Stopped remediation:
+//     none → quarantined → drain-succeeded → remediation-stopped → (no label)
+//
 // # Validation Behavior
 //
 // When removeStateLabel=true: No validation, label removal allowed from any state
@@ -163,13 +189,18 @@
 // drain-failed has no valid forward transitions (only label removal):
 //   - drain-failed: Remediation doesn't process failed drains
 //
-// remediation-succeeded and remediation-failed are terminal for a single failure. Two forward
-// transitions are allowed: between the two of them, when fault-remediation recomputes the node
-// label from the remaining active failures during a partial recovery, and back to remediating,
-// when fault-remediation starts a new remediation cycle (a remediation-ready event arrived after
-// the previous maintenance CR completed, or a failed CR is retried with a new CR):
+// remediation-succeeded and remediation-failed are terminal for a single failure. Forward
+// transitions are allowed between the two of them, back to remediating, and to
+// remediation-stopped. fault-remediation recomputes the node label from the remaining active
+// failures during a partial recovery, including when every remaining failure is stopped. It
+// also returns to remediating when a new remediation cycle starts (a remediation-ready event
+// arrived after the previous maintenance CR completed, or a failed CR is retried with a new CR):
 //   - remediation-succeeded: Success state (may be recomputed or re-enter remediating)
 //   - remediation-failed: Failure state (may be recomputed or re-enter remediating)
+//
+// drain-stopped and remediation-stopped are not terminal. A later event in the same quarantine
+// session can move drain-stopped to draining or drain-succeeded, and remediation-stopped to
+// remediating, remediation-succeeded, or remediation-failed. Label removal still accepts both.
 package statemanager
 
 import (
@@ -198,11 +229,13 @@ const (
 	DrainingLabelValue       NVSentinelStateLabelValue = "draining"
 	DrainSucceededLabelValue NVSentinelStateLabelValue = "drain-succeeded"
 	DrainFailedLabelValue    NVSentinelStateLabelValue = "drain-failed"
+	DrainStoppedLabelValue   NVSentinelStateLabelValue = "drain-stopped"
 
 	// Label values applied by the fault-remediation:
 	RemediatingLabelValue          NVSentinelStateLabelValue = "remediating"
 	RemediationSucceededLabelValue NVSentinelStateLabelValue = "remediation-succeeded"
 	RemediationFailedLabelValue    NVSentinelStateLabelValue = "remediation-failed"
+	RemediationStoppedLabelValue   NVSentinelStateLabelValue = "remediation-stopped"
 )
 
 /*
@@ -220,15 +253,23 @@ Example label sequences:
  4. Failed draining: quarantined → draining → drain-failed (terminal state, label remains,
     no remediation)
  5. Canceled drain: quarantined → draining → (label removed via healthy event)
+ 6. Stopped drain: quarantined → drain-stopped (label remains until the quarantine ends)
+ 7. Stopped remediation: quarantined → drain-succeeded → remediation-stopped (label remains
+    until the quarantine ends)
 
 drain-failed has no valid forward transitions; fault-remediation only consumes drain-succeeded and does
 not remediate drain-failed nodes. remediation-failed and remediation-succeeded are terminal for a single
 failure, but fault-remediation may recompute between them during a partial recovery (a tracked failure
-clears while the node stays quarantined by other active failures).
+clears while the node stays quarantined by other active failures). drain-stopped and
+remediation-stopped are not terminal: a later event in the same quarantine can move the node on.
 
 State transition validation: UpdateNVSentinelStateNodeLabel validates state transitions for observability (emits
 metrics/errors for unexpected transitions) but does NOT validate when removing labels (removeStateLabel=true). This
 allows canceled drains and healthy events to remove labels from any state without triggering validation errors.
+
+UpdateNVSentinelStateNodeLabelIfMatch sets the label only when the current value is one of the given
+values. The check and the write share one conflict-retried loop, so a concurrent writer cannot have a
+later state overwritten. The same transition check runs when the label is written.
 */
 type StateManager interface {
 	UpdateNVSentinelStateNodeLabel(ctx context.Context, nodeName string,
@@ -335,60 +376,44 @@ func (manager *stateManager) UpdateNVSentinelStateNodeLabel(ctx context.Context,
 // UpdateNVSentinelStateNodeLabelIfMatch atomically sets the state label to newStateLabelValue only when its
 // latest value is one of expectedValues. A missing label is not added. As in RemoveNVSentinelStateNodeLabelIfMatch,
 // the check and the update share the conflict-retried read/update loop, so a newer state written concurrently is
-// kept. The caller names the states it may replace, so the transition is not validated and no unexpected-transition
-// metric is counted.
+// kept. As in UpdateNVSentinelStateNodeLabel, an unexpected transition still writes the label and then returns the
+// validation error, so the bool can be true with a non-nil error. An empty newStateLabelValue returns an error
+// without a write: label removal has its own methods.
 func (manager *stateManager) UpdateNVSentinelStateNodeLabelIfMatch(
 	ctx context.Context,
 	nodeName string,
 	newStateLabelValue NVSentinelStateLabelValue,
 	expectedValues ...NVSentinelStateLabelValue,
 ) (bool, error) {
-	nodeModified := false
+	if newStateLabelValue == "" {
+		return false, fmt.Errorf("new state label value is empty for node %s", nodeName)
+	}
 
-	err := retry.OnError(retry.DefaultRetry, errors.IsConflict, func() error {
-		node, err := manager.clientSet.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
-		if err != nil {
-			return err
-		}
+	updated, previousValue, err := manager.updateStateLabelIfMatch(ctx, nodeName, newStateLabelValue, expectedValues)
+	if err != nil {
+		return false, fmt.Errorf("failed to update node %s to conditionally set label: %w", nodeName, err)
+	}
 
-		currentValue, exists := node.Labels[NVSentinelStateLabelKey]
-		if !exists {
-			slog.Info("Skipping conditional label update because the state label is absent",
-				"node", nodeName,
-				"label", NVSentinelStateLabelKey,
-				"target", newStateLabelValue)
+	if !updated {
+		return false, nil
+	}
 
-			return nil
-		}
+	slog.Info("Label conditionally updated successfully for node",
+		"label", NVSentinelStateLabelKey,
+		"previousValue", previousValue,
+		"value", newStateLabelValue,
+		"node", nodeName)
 
-		if !slices.Contains(expectedValues, NVSentinelStateLabelValue(currentValue)) {
-			slog.Info("Skipping conditional label update because the current value is not expected",
-				"node", nodeName,
-				"label", NVSentinelStateLabelKey,
-				"value", currentValue,
-				"target", newStateLabelValue)
+	validationErr := validateStateTransition(nodeName, previousValue, true, newStateLabelValue)
+	if validationErr != nil {
+		slog.Warn("Invalid state transition",
+			"node", nodeName,
+			"from", previousValue,
+			"to", newStateLabelValue,
+			"error", validationErr)
+	}
 
-			return nil
-		}
-
-		node.Labels[NVSentinelStateLabelKey] = string(newStateLabelValue)
-
-		if _, err = manager.clientSet.CoreV1().Nodes().Update(ctx, node, metav1.UpdateOptions{}); err != nil {
-			return fmt.Errorf("failed to update node %s to conditionally set label: %w", nodeName, err)
-		}
-
-		nodeModified = true
-
-		slog.Info("Label conditionally updated successfully for node",
-			"label", NVSentinelStateLabelKey,
-			"previousValue", currentValue,
-			"value", newStateLabelValue,
-			"node", nodeName)
-
-		return nil
-	})
-
-	return nodeModified, err
+	return true, validationErr
 }
 
 // RemoveNVSentinelStateNodeLabelIfMatch atomically removes the state label only when its latest
@@ -399,12 +424,36 @@ func (manager *stateManager) RemoveNVSentinelStateNodeLabelIfMatch(
 	nodeName string,
 	expectedValues ...NVSentinelStateLabelValue,
 ) (bool, error) {
-	expected := make(map[string]struct{}, len(expectedValues))
-	for _, value := range expectedValues {
-		expected[string(value)] = struct{}{}
+	removed, previousValue, err := manager.updateStateLabelIfMatch(ctx, nodeName, "", expectedValues)
+	if err != nil {
+		return false, fmt.Errorf("failed to update node %s to conditionally remove label: %w", nodeName, err)
 	}
 
-	nodeModified := false
+	if removed {
+		slog.Info("Label conditionally removed successfully for node",
+			"label", NVSentinelStateLabelKey,
+			"previousValue", previousValue,
+			"node", nodeName)
+	}
+
+	return removed, nil
+}
+
+// updateStateLabelIfMatch sets the state label to newValue, or removes it when newValue is empty, only when the
+// latest label value is one of expectedValues. A conflict reads the node again and repeats the check. It returns
+// whether the node was written and the label value that the write replaced.
+func (manager *stateManager) updateStateLabelIfMatch(
+	ctx context.Context,
+	nodeName string,
+	newValue NVSentinelStateLabelValue,
+	expectedValues []NVSentinelStateLabelValue,
+) (bool, string, error) {
+	if len(expectedValues) == 0 {
+		return false, "", nil
+	}
+
+	written := false
+	previousValue := ""
 
 	err := retry.OnError(retry.DefaultRetry, errors.IsConflict, func() error {
 		node, err := manager.clientSet.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
@@ -413,40 +462,43 @@ func (manager *stateManager) RemoveNVSentinelStateNodeLabelIfMatch(
 		}
 
 		currentValue, exists := node.Labels[NVSentinelStateLabelKey]
-		if !exists {
-			slog.Info("Label already absent",
-				"node", nodeName,
-				"label", NVSentinelStateLabelKey)
-
-			return nil
-		}
-
-		if _, matches := expected[currentValue]; !matches {
-			slog.Info("Skipping conditional label removal because the current value is not owned",
+		if !exists || !slices.Contains(expectedValues, NVSentinelStateLabelValue(currentValue)) {
+			slog.Info("Skipping conditional state label change because the current value is not expected",
 				"node", nodeName,
 				"label", NVSentinelStateLabelKey,
-				"value", currentValue)
+				"labelPresent", exists,
+				"value", currentValue,
+				"target", newValue)
 
 			return nil
 		}
 
-		delete(node.Labels, NVSentinelStateLabelKey)
+		if newValue != "" && currentValue == string(newValue) {
+			slog.Info("No update needed for node",
+				"node", nodeName,
+				"label", NVSentinelStateLabelKey,
+				"value", newValue)
 
-		if _, err = manager.clientSet.CoreV1().Nodes().Update(ctx, node, metav1.UpdateOptions{}); err != nil {
-			return fmt.Errorf("failed to update node %s to conditionally remove label: %w", nodeName, err)
+			return nil
 		}
 
-		nodeModified = true
+		if newValue == "" {
+			delete(node.Labels, NVSentinelStateLabelKey)
+		} else {
+			node.Labels[NVSentinelStateLabelKey] = string(newValue)
+		}
 
-		slog.Info("Label conditionally removed successfully for node",
-			"label", NVSentinelStateLabelKey,
-			"previousValue", currentValue,
-			"node", nodeName)
+		if _, err = manager.clientSet.CoreV1().Nodes().Update(ctx, node, metav1.UpdateOptions{}); err != nil {
+			return err
+		}
+
+		written = true
+		previousValue = currentValue
 
 		return nil
 	})
 
-	return nodeModified, err
+	return written, previousValue, err
 }
 
 // validateStateTransition detects unexpected state transitions for observability.
@@ -472,21 +524,38 @@ func validateStateTransition(nodeName, currentValue string, exists bool, targetS
 
 	// Define expected transitions based on the normal state machine flow
 	validTransitions := map[NVSentinelStateLabelValue][]NVSentinelStateLabelValue{
-		QuarantinedLabelValue:    {DrainingLabelValue, DrainSucceededLabelValue},
-		DrainingLabelValue:       {DrainSucceededLabelValue, DrainFailedLabelValue},
-		DrainSucceededLabelValue: {RemediatingLabelValue, RemediationFailedLabelValue},
-		DrainFailedLabelValue:    {}, // Terminal state - fault-remediation doesn't consume drain-failed
-		RemediatingLabelValue:    {RemediationSucceededLabelValue, RemediationFailedLabelValue},
+		QuarantinedLabelValue: {DrainingLabelValue, DrainSucceededLabelValue, DrainStoppedLabelValue},
+		DrainingLabelValue:    {DrainSucceededLabelValue, DrainFailedLabelValue},
+		DrainSucceededLabelValue: {
+			RemediatingLabelValue, RemediationFailedLabelValue, RemediationStoppedLabelValue,
+		},
+		DrainFailedLabelValue: {}, // Terminal state - fault-remediation doesn't consume drain-failed
+		// drain-stopped is not terminal. A later event can drain the node after the label that
+		// selected the stop no longer matches. A drain must pass through draining before it can fail.
+		DrainStoppedLabelValue: {DrainingLabelValue, DrainSucceededLabelValue},
+		RemediatingLabelValue: {
+			RemediationSucceededLabelValue, RemediationFailedLabelValue, RemediationStoppedLabelValue,
+		},
 		// remediation-succeeded and remediation-failed are terminal for a single failure, but a
 		// partial recovery (a tracked failure clears while the node stays quarantined) lets
 		// fault-remediation recompute the node label from the remaining active failures, which can
-		// move between the two terminal remediation outcomes. Both states can also return to
-		// remediating: a new remediation-ready event can arrive after an equivalent maintenance CR
-		// completed (for example a post-reboot fault while the node is still quarantined), and a
-		// failed CR is retried with a new CR, so fault-remediation legitimately starts another
-		// remediation cycle within the same quarantine session.
-		RemediationSucceededLabelValue: {RemediationFailedLabelValue, RemediatingLabelValue},
-		RemediationFailedLabelValue:    {RemediationSucceededLabelValue, RemediatingLabelValue},
+		// move between the two terminal remediation outcomes or to remediation-stopped when every
+		// remaining failure is stopped. Both states can also return to remediating: a new
+		// remediation-ready event can arrive after an equivalent maintenance CR completed (for
+		// example a post-reboot fault while the node is still quarantined), and a failed CR is
+		// retried with a new CR, so fault-remediation legitimately starts another remediation cycle
+		// within the same quarantine session.
+		RemediationSucceededLabelValue: {
+			RemediationFailedLabelValue, RemediatingLabelValue, RemediationStoppedLabelValue,
+		},
+		RemediationFailedLabelValue: {
+			RemediationSucceededLabelValue, RemediatingLabelValue, RemediationStoppedLabelValue,
+		},
+		// remediation-stopped is not terminal. A later event can move the node into an active or
+		// completed remediation state.
+		RemediationStoppedLabelValue: {
+			RemediatingLabelValue, RemediationSucceededLabelValue, RemediationFailedLabelValue,
+		},
 	}
 
 	currentState := NVSentinelStateLabelValue(currentValue)
