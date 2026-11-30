@@ -25,7 +25,7 @@ A health event names a device with several entities. A GPU fault names the PCI a
 
 A healthy event after either change does not name the same entities as the fault. Without special handling, the fault never clears: fault-quarantine keeps the node cordoned, and platform-connectors keeps the node condition true.
 
-fault-quarantine and platform-connectors handle both cases today, but only for GPUs: a healthy event clears a fault when it names the same slot or the same UUID. Their code checks for the `GPU` component class and the `GPU`, `PCI` and `GPU_UUID` entity types by name.
+Today only GPUs get special handling. Both components clear a fault when a healthy event names the same slot. Only platform-connectors also clears it by the same UUID ([#2377](https://github.com/NVIDIA/NVSentinel/pull/2377)). In fault-quarantine, the UUID clears its own key but the key of the old GPU index stays, so after a reboot that moves the index the node stays cordoned. Their code checks for the `GPU` component class and the `GPU`, `PCI` and `GPU_UUID` entity types by name.
 
 A device of another type gets none of this. After a replacement or a reboot, its fault can stay until an operator clears it by hand.
 
@@ -46,9 +46,9 @@ The key is the entity type that stays with the device, such as `GPU_UUID`. `slot
 
 fault-quarantine and platform-connectors read this block instead of the `GPU` component class and the `GPU`, `PCI` and `GPU_UUID` entity types that their code checks for today. A healthy event clears a stored fault when it names the same identity, wherever the device now is, or when it is of a listed component class and names the same slot, whatever the new identity. An entity type without an `identity` block clears only on an exact entity match, as every non-GPU type does today.
 
-This matching depends on one contract that health monitors must keep: for one check, the healthy event names the same entity types as the fault it recovers. Only the value of the identity may differ, after a replacement. A healthy event with no entities still clears every fault of the check, as today. Today's GPU monitors keep this contract, and a monitor for another device must keep it too. The components react differently when a monitor breaks it, as [Matching details](#matching-details) explains.
+This matching depends on one contract that health monitors must keep: for one check, the healthy event names the same entity types as the fault it recovers. Only values may differ: the identity after a replacement, and the slot entities after a reboot. A healthy event with no entities still clears every fault of the check, as today. Today's GPU monitors keep this contract, and a monitor for another device must keep it too. The components react differently when a monitor breaks it, as [Matching details](#matching-details) explains.
 
-The chart default gives the `GPU_UUID` entry `componentClasses: ["GPU"]` and `slotEntityTypes: ["GPU", "PCI"]`, which reproduces today's behaviour.
+The chart default gives the `GPU_UUID` entry `componentClasses: ["GPU"]` and `slotEntityTypes: ["GPU", "PCI"]`. This keeps today's GPU behaviour, except that fault-quarantine now also clears a GPU fault by its UUID after a reboot.
 
 ## Implementation
 
@@ -60,25 +60,26 @@ The umbrella validation template checks the `identity` block, and fault-quaranti
 
 Both components keep today's check name and error code matching. In both, an identity match still needs the other entities of the fault, apart from its slot entities, to match. A fault that recorded no slot entities clears only by identity. A fault that recorded both `GPU` and `PCI` needs both to match, so two GPUs that swap indices after a reboot do not clear each other's faults.
 
-**fault-quarantine** stores one key for each entity of the fault and releases the node only when no key is left. A slot match needs the healthy event to name every slot entity of the fault. The slot entities are also kept in the event metadata under the existing `nvsentinel.dgxc.nvidia.com/gpu-recovery-slot` key, as for GPUs today, so they survive compaction of the node annotation. If a monitor breaks the contract in [Decision](#decision) and sends fewer entity types in the healthy event, the keys for the missing types stay and the node stays cordoned. This fails closed.
+**fault-quarantine** stores one key for each entity of the fault and releases the node only when no key is left. A slot match needs the healthy event to name every slot entity of the fault. An identity match also removes the slot keys that the fault recorded for that identity, whatever slot the healthy event names, so a device that moved after a reboot releases the node. Only a fault with one identity has an unambiguous slot. For a fault that names several identities, an identity match removes only the identity key, and its slot keys clear by slot match or exact match. The slot entities are also kept in the event metadata under the existing `nvsentinel.dgxc.nvidia.com/gpu-recovery-slot` key, as for GPUs today, so they survive compaction of the node annotation. If a monitor breaks the contract in [Decision](#decision) and sends fewer entity types in the healthy event, the keys for the missing types stay and the node stays cordoned. This fails closed.
 
-**platform-connectors** clears a condition message when the message contains every entity of the healthy event, after it drops the identity for a slot match. It shortens an identity value in a long message only when the message also names a slot entity, so the shortened message can still clear by slot. If a monitor breaks the contract, a healthy event with more entity types leaves the condition `True`, and one with fewer entity types clears it. Clearing is safe because node conditions do not drive quarantine, drain or remediation. The rule for messages written before they carried the PCI address stays GPU-only, because no other device type has such messages, and a later release removes it.
+**platform-connectors** clears a condition message by slot when the message contains every entity of the healthy event apart from the identity. It clears a message by identity when the message names the full identity and every non-slot entity of the healthy event, whatever its slot entities, as it does for GPUs since #2377. It shortens an identity value in a long message only when the message also names a slot entity, so the shortened message can still clear by slot. If a monitor breaks the contract, a healthy event with more entity types leaves the condition `True`, and one with fewer entity types clears it. Clearing is safe because node conditions do not drive quarantine, drain or remediation. The rule for messages written before they carried the PCI address stays GPU-only, because no other device type has such messages, and a later release removes it.
 
 ### Backwards compatibility
 
-Helm merges maps, so a user who sets their own `GPU_UUID` entry keeps the default `identity` block unless they set it to `null`, which turns replaced-GPU recovery off. The configuration reference says so. The node annotation, the condition message format, the protobuf and the store do not change. During an upgrade, an old platform-connectors uses the GPU-only rules and a new one uses the configured rules, which are the same with the default.
+Helm merges maps, so a user who sets their own `GPU_UUID` entry keeps the default `identity` block unless they set it to `null`, which turns replaced-GPU recovery off. The configuration reference says so. The node annotation, the condition message format, the protobuf and the store do not change. During an upgrade, an old platform-connectors uses the GPU-only rules and a new one uses the configured rules, which are the same with the default. An old fault-quarantine keeps a node cordoned after a GPU index change, as today, until the new version processes the next healthy event.
 
 ## Rationale
 
 - **One list of device types.** ADR-070 and #2418 put the recovery roles in the entity-type map. A second map would list the same types again and could disagree with the first.
 - **Configuration, not code.** A platform adds recovery for its device without a code change in the core.
-- **Today's behaviour is the default.** The `identity` block generalises the existing GPU code. It does not change how GPU faults clear.
+- **Today's behaviour is the default.** The `identity` block generalises the existing GPU code. The only change for GPU faults is the fault-quarantine fix for a moved GPU index.
 
 ## Consequences
 
 ### Positive
 
 - Faults of any configured device type clear after a replacement or a reboot.
+- fault-quarantine releases a node after a reboot that moves a GPU index, which it does not do today.
 - fault-quarantine and platform-connectors no longer name GPU entity types, except for the legacy message rule that will be removed.
 
 ### Negative
