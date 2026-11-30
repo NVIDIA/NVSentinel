@@ -143,6 +143,8 @@ jobs:
             path: .
           - module: labeler
             path: .
+          - module: nvidia-labeler
+            path: .
           - module: node-drainer
             path: .
           - module: fault-remediation
@@ -168,6 +170,8 @@ jobs:
           - module: preflight
             path: .
           - module: lifecycle-manager
+            path: .
+          - module: pod-device-mapper
             path: .
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
