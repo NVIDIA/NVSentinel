@@ -107,7 +107,7 @@ When you enable the flag, the chart makes these changes:
 
 Every node must boot with IPv6 enabled. On a node with `ipv6.disable=1`, the GPU health monitor cannot bind `::`, and it crash-loops.
 
-The flag does not change the charts that NVSentinel does not ship. On an IPv6 cluster, the DCGM host engine of the GPU Operator binds `0.0.0.0` by default. Then the labeler sets no DCGM version label, and the GPU health monitor schedules no pods. Set the bind address in the GPU Operator chart:
+The flag does not change the charts that NVSentinel does not ship. On an IPv6 cluster, the DCGM host engine of the GPU Operator binds `0.0.0.0` by default. Then `nvidia-labeler` sets no DCGM version label, and the GPU health monitor schedules no pods. Set the bind address in the GPU Operator chart:
 
 ```yaml
 dcgm:
@@ -190,7 +190,7 @@ A pod can preempt another pod only when its own priority is higher. Thus, on a s
 Assign a priority class to prevent this. The two values use the same split as the node-scheduling values above:
 
 - `priorityClassName` covers the node-level agents: the health monitor, metadata collector and nic-health-monitor DaemonSets, the preflight image cache, and platform-connectors.
-- `systemPriorityClassName` covers the control-plane components, for example labeler, health-events-analyzer, fault-quarantine and node-drainer.
+- `systemPriorityClassName` covers the control-plane components, for example labeler, nvidia-labeler, health-events-analyzer, fault-quarantine and node-drainer.
 
 Both values apply only to the components that NVSentinel's own charts render. The datastore needs its own key. See [Scope](#scope-nvsentinel-components-only) below.
 
@@ -251,14 +251,22 @@ global:
 
 ### SELinux
 
-This value sets the SELinux options for the pods that share host directories and do not run privileged: platform-connectors, syslog-health-monitor and nic-health-monitor. Privileged pods already run as `spc_t`.
+This value sets the SELinux options for the pods that share host directories and do not run privileged:
+
+- platform-connectors, gpu-health-monitor, syslog-health-monitor, nic-health-monitor and pod-device-mapper. In `embedded-mode`, gpu-health-monitor runs privileged and does not need this value.
+- The modules that publish through the platform-connector socket: csp-health-monitor, health-events-analyzer, kubernetes-object-monitor, lifecycle-manager, nvcre-certification-monitor and slurm-drain-monitor.
+- When `global.auditLogging.enabled` is `true`, the modules that write audit logs to `/var/log/nvsentinel` on the node: fault-quarantine, fault-remediation, janitor, janitor-provider, labeler, nvidia-labeler, node-drainer and the platform-connector Deployment.
+
+Privileged pods already run as `spc_t`.
 
 ```yaml
 global:
   seLinuxOptions: {}   # default: nothing rendered
 ```
 
-On some SELinux-enforcing nodes, the container runtime applies SELinux labels. On those nodes, these pods run as `container_t`, and SELinux denies them access to the shared host paths. Then platform-connectors cannot create `/var/run/nvsentinel.sock`, so no monitor can publish health events. This applies to RKE2 with SELinux support. The RPM install of RKE2 enables this support by default on SUSE Linux Enterprise Server 16 and RHEL. On those nodes, set:
+On some SELinux-enforcing nodes, the container runtime applies SELinux labels. On those nodes, these pods run as `container_t`, and SELinux denies them access to the shared host paths. Then platform-connectors cannot create `/var/run/nvsentinel.sock`, the modules cannot reach it, and the audit log directory cannot be prepared, so no monitor can publish health events. Also, the pod-device-mapper pods cannot reach the kubelet PodResources socket, and they exit. They then do not write the `dgxc.nvidia.com/devices` annotation that partial drains need. The denials for the socket clients and for the pod-device-mapper pods are `dontaudit` rules, so they do not appear in the audit log.
+
+RKE2 with SELinux support applies SELinux labels to containers. The RPM install of RKE2 enables this support by default on SUSE Linux Enterprise Server 16 and RHEL. On those nodes, set:
 
 ```yaml
 global:
@@ -316,7 +324,7 @@ global:
 
 ### Kubelet Root Directory
 
-This value is the kubelet `--root-dir`. The chart mounts `<kubeletRootDir>/pod-resources` from the host at the fixed path that the metadata collector reads. See [Kubelet Root Directory](./metadata-collector.md#kubelet-root-directory).
+This value is the kubelet `--root-dir`. The chart mounts `<kubeletRootDir>/pod-resources` from the host at the fixed path that the pod device mapper reads. See [Kubelet Root Directory](./pod-device-mapper.md#kubelet-root-directory).
 
 ```yaml
 global:
@@ -352,9 +360,15 @@ nodeConditionCleanup:
   deprecatedConditions: []
   # - "OldConditionType1"
   # - "OldConditionType2"
+  image:
+    repository: docker.io/alpine/k8s
+    tag: "1.37.2"
+    pullPolicy: IfNotPresent
 ```
 
 The hook runs as a Helm `post-upgrade` job. Thus, with Helm, it acts on an upgrade, not on a new installation. With Argo CD, the hook runs after every sync (`argocd.argoproj.io/hook: PostSync`), including the first sync. While `deprecatedConditions` is empty, the hook does nothing. List only the conditions that you are sure are retired. If you delete a live condition, the node loses its current health state until the monitor writes the condition again.
+
+If you mirror images into a private registry, change `image`. The hook runs its script with `/bin/bash`, so a replacement image needs `bash`, `kubectl`, `jq`, `awk`, `grep`, `wc`, `tr` and `sleep`, and images for every node architecture you run. The hook runs as UID 65534 with a read-only root filesystem and all capabilities dropped.
 
 ### PodMonitor
 

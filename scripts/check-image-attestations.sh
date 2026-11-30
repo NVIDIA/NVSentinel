@@ -65,10 +65,12 @@ KO_IMAGES=(
     "nvsentinel/kubernetes-object-monitor"
     "nvsentinel/nvcre-certification-monitor"
     "nvsentinel/labeler"
+    "nvsentinel/nvidia-labeler"
     "nvsentinel/node-drainer"
     "nvsentinel/janitor"
     "nvsentinel/janitor-provider"
     "nvsentinel/platform-connectors"
+    "nvsentinel/pod-device-mapper"
 )
 
 DOCKER_IMAGES=(
