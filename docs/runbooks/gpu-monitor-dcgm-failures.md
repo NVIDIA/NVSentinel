@@ -142,14 +142,6 @@ kubectl get nodes -L nvsentinel.dgxc.nvidia.com/dcgm.version
 
 Every GPU node needs `nvsentinel.dgxc.nvidia.com/dcgm.version` set to `4.x`. The GPU Health Monitor DaemonSet selects nodes by this label in all three source modes. Thus, an unlabeled node is never a scheduling target. The DaemonSet stays healthy and reports no error, because Kubernetes never places a pod there that can fail.
 
-A node with the label `3.x` also runs no GPU Health Monitor pod. NVSentinel has no GPU Health Monitor for DCGM 3.x, which is end-of-life. The fix depends on the mode:
-
-- **`operator-service`** — upgrade the GPU Operator DCGM to 4.x. `nvidia-labeler` then changes the label to `4.x`.
-- **`external-hostengine`** — upgrade the hostengine on the node to DCGM 4.x. Then change the label to `4.x` with `kubectl label --overwrite`.
-- **`embedded-mode`** — the GPU Health Monitor image contains DCGM. Change the label to `4.x` with `kubectl label --overwrite`. A DCGM upgrade on the host is not necessary.
-
-For more information, see [DCGM Version Selection](../configuration/gpu-health-monitor.md#dcgm-version-selection).
-
 The mode that you run decides whether a missing label is a bug or an expected setup step:
 
 - **`operator-service`** — `nvidia-labeler` sets the label from the version in the GPU Operator DCGM pod image. A missing label means that `nvidia-labeler` was not able to read a usable DCGM pod for that node. This is not the same as an absent pod. Do the checks in this order:

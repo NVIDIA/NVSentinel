@@ -124,7 +124,7 @@ def _read_node_uptime_seconds() -> float:
 def _run_dcgm_server(port: int, bind_address: str) -> None:
     """Expose the embedded hostengine over TCP for local DCGM clients.
 
-    Requires DCGM Python bindings 4.5 or later, which ship dcgmServerRun.
+    DCGM 4.x ships dcgmServerRun in its Python bindings.
     """
     dcgm_agent.dcgmServerRun(port, bind_address, DCGM_CONNECTION_TYPE_TCP)
 

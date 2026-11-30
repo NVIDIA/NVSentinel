@@ -13,8 +13,6 @@ The GPU Health Monitor supports DCGM 4.x only. DCGM 3.x support is removed.
 
 DCGM 3.x is end-of-life. The [DCGM product lifecycle](https://github.com/NVIDIA/DCGM/blob/master/docs/support_EOL.md) supports each minor release for one year. After that, the release becomes a legacy release, and DCGM creates no more patch releases for it. DCGM 3.3.9 and all earlier releases are legacy releases. The last update to the 3.3.x branch was about two years ago. The branch gets no security fixes, and it does not support newer GPU platforms.
 
-A separate 3.x image and DaemonSet for an unsupported DCGM version cost build, test and publish time in each release. With one DCGM major version, new DCGM features need to support only DCGM 4.x.
-
 ## Impact
 
 NVSentinel does not detect faults on nodes that have the label `nvsentinel.dgxc.nvidia.com/dcgm.version=3.x`. These nodes run no GPU Health Monitor pod, and nothing reports an error. The label decides this, not the DCGM version on the node. In `external-hostengine` and `embedded-mode`, you manage the label, and a node keeps the label `3.x` after a DCGM upgrade. Change the label to `4.x` on each of these nodes. The removal does not affect nodes with the label `4.x`.
