@@ -722,3 +722,29 @@ func TestClassify_UnidentifiedGPUKeepsItsNICCompute(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, RoleManagement, c.RoleOf("mlx5_0"), "without GPU0's topology the NIC looks like management")
 }
+
+// A truncated matrix leaves an empty cell for the skipped GPU. It must not join the NIC's levels: an
+// all-SYS BlueField DPU would stop being all-SYS, bypass the DPU exclusion and be monitored as storage.
+func TestClassify_UnidentifiedGPUInvalidLevelKeepsBlueFieldExcluded(t *testing.T) {
+	path := writeMetadata(t, &model.GPUMetadata{
+		GPUs:        []model.GPUInfo{{GPUID: 1, PCIAddress: "0009:01:00.0", NUMANode: 0}},
+		NICTopology: map[string][]string{"roceP6p3s0": {"SYS"}},
+		UnidentifiedGPUs: []model.UnidentifiedGPU{
+			{GPUID: 0, NUMANode: 0, NICTopology: map[string]string{"roceP6p3s0": ""}},
+		},
+	})
+	reader := &sysfs.MockReader{
+		ReadIBDeviceNUMAFunc: func(string) (int, error) { return 0, nil },
+		ReadIBDeviceFieldFunc: func(_, field string) (string, error) {
+			if field == "hca_type" {
+				return "MT41692", nil
+			}
+
+			return "", nil
+		},
+	}
+
+	c, err := LoadFromMetadata(path, reader)
+	require.NoError(t, err)
+	assert.Equal(t, RoleManagement, c.RoleOf("roceP6p3s0"))
+}

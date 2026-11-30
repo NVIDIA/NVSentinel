@@ -35,6 +35,7 @@ func newSkippedGPUCounter(reg prometheus.Registerer) prometheus.Counter {
 	return promauto.With(reg).NewCounter(prometheus.CounterOpts{
 		Name: "metadata_collector_gpus_skipped_total",
 		Help: "GPUs that NVML lists but whose handle, UUID, PCI address, or name could not be read. " +
-			"These GPUs are missing from gpu_metadata.json. Collection fails if all GPUs are skipped.",
+			"These GPUs are missing from gpus in gpu_metadata.json; their topology can appear in unidentified_gpus. " +
+			"Collection fails if all GPUs are skipped.",
 	})
 }

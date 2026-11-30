@@ -185,10 +185,6 @@ func NewOverrideClassifier(reader sysfs.Reader, procNetRoutePath ...string) *Cla
 	return c
 }
 
-// populateGPUNUMASet reads each GPU's NUMA node from the metadata file
-// (populated by the metadata collector from `nvidia-smi topo -m`).
-// GPUs with numa_node < 0 (unknown) are skipped. The caller checks
-// that the resulting set is non-empty and fails to start if not.
 // mergeUnidentifiedGPUs adds the GPUs that the metadata collector could not identify to the
 // classification inputs. They still host compute traffic, so their NUMA nodes join the GPU NUMA set
 // and their NIC levels join each NIC's levels. Without them, a NIC that is PIX to only such a GPU
@@ -209,13 +205,22 @@ func (c *Classifier) mergeUnidentifiedGPUs(gpus []model.UnidentifiedGPU) {
 		}
 
 		for name, level := range g.NICTopology {
-			merged[name] = append(merged[name], level)
+			// Only the levels that classification reads. Any other value, such as an empty cell from
+			// a truncated matrix, would clear allSYS and bypass the BlueField DPU exclusion.
+			switch level {
+			case LevelPIX, LevelPXB, LevelPHB, LevelNODE, LevelSYS:
+				merged[name] = append(merged[name], level)
+			}
 		}
 	}
 
 	c.topology = merged
 }
 
+// populateGPUNUMASet reads each GPU's NUMA node from the metadata file
+// (populated by the metadata collector from `nvidia-smi topo -m`).
+// GPUs with numa_node < 0 (unknown) are skipped. The caller checks
+// that the resulting set is non-empty and fails to start if not.
 func (c *Classifier) populateGPUNUMASet(gpus []model.GPUInfo) {
 	for _, g := range gpus {
 		if g.NUMANode < 0 {

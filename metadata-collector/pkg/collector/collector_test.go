@@ -398,6 +398,25 @@ func TestCollect_GPUIdentityFailures_KeepsHealthyGPUs(t *testing.T) {
 	}
 }
 
+// An empty cell for a skipped GPU, from a truncated matrix row, is not published.
+func TestCollect_UnidentifiedGPU_SkipsInvalidLevels(t *testing.T) {
+	fake := &fakeNVMLClient{
+		deviceCount: 2, driverVersion: "560.35.03", gpuErrors: map[int]error{0: gonvml.ERROR_GPU_IS_LOST},
+	}
+	topo := &fakeNICTopoCollector{matrix: &nic.TopoMatrix{
+		GPUs:          []string{"GPU0", "GPU1"},
+		GPUNUMANodes:  []int{0, 1},
+		NICs:          []string{"mlx5_0", "mlx5_1"},
+		Relationships: map[string][]string{"mlx5_0": {"", "SYS"}, "mlx5_1": {"NV12", "PIX"}},
+	}}
+
+	metadata, err := NewCollector(fake, topo).Collect(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, []model.UnidentifiedGPU{
+		{GPUID: 0, NUMANode: 0, NICTopology: map[string]string{"mlx5_1": "NV12"}},
+	}, metadata.UnidentifiedGPUs)
+}
+
 func TestCollect_AllGPUsLost_ReturnsError(t *testing.T) {
 	fake := &fakeNVMLClient{
 		deviceCount: 2, driverVersion: "560.35.03",

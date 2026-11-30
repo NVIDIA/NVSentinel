@@ -246,7 +246,7 @@ func populateUnidentifiedGPUs(metadata *model.GPUMetadata, matrix *nic.TopoMatri
 		}
 
 		for _, name := range matrix.NICs {
-			if levels := matrix.Relationships[name]; col < len(levels) {
+			if levels := matrix.Relationships[name]; col < len(levels) && validTopoLevel(levels[col]) {
 				if gpu.NICTopology == nil {
 					gpu.NICTopology = make(map[string]string, len(matrix.NICs))
 				}
@@ -257,6 +257,24 @@ func populateUnidentifiedGPUs(metadata *model.GPUMetadata, matrix *nic.TopoMatri
 
 		metadata.UnidentifiedGPUs = append(metadata.UnidentifiedGPUs, gpu)
 	}
+}
+
+// validTopoLevel reports whether level is a topology level that nvidia-smi topo -m prints. The parser leaves
+// an empty cell for a missing or truncated row, and publishing it would change how consumers classify NICs.
+func validTopoLevel(level string) bool {
+	switch level {
+	case "X", "PIX", "PXB", "PHB", "NODE", "SYS":
+		return true
+	}
+
+	digits, ok := strings.CutPrefix(level, "NV")
+	if !ok || digits == "" {
+		return false
+	}
+
+	_, err := strconv.Atoi(digits)
+
+	return err == nil
 }
 
 // topoColumnsByGPUID maps the GPU index in each topo matrix column label
