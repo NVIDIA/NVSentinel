@@ -183,7 +183,7 @@ func (client *kubeletGRPClient) collectAllocations(response *v1.ListPodResources
 		for _, container := range pod.GetContainers() {
 			for _, device := range container.GetDevices() {
 				if client.filter.resourceNames[device.GetResourceName()] {
-					allocationOf(allocations, podKey).addDevicePluginIDs(device.GetResourceName(),
+					allocationOf(allocations, podKey).addDevicePluginIDs(client.filter, device.GetResourceName(),
 						device.GetDeviceIds())
 				}
 			}
@@ -221,9 +221,11 @@ func allocationOf(allocations map[string]*podAllocation, podKey string) *podAllo
 	return allocation
 }
 
-func (allocation *podAllocation) addDevicePluginIDs(resourceName string, ids []string) {
-	if len(ids) > 0 {
-		allocation.devices[resourceName] = append(allocation.devices[resourceName], ids...)
+// addDevicePluginIDs records the IDs of the resource. sortAndRemoveDuplicateDevices later removes the duplicates
+// that two replicas of one shared device leave.
+func (allocation *podAllocation) addDevicePluginIDs(filter deviceFilter, resourceName string, ids []string) {
+	for _, id := range ids {
+		allocation.devices[resourceName] = append(allocation.devices[resourceName], filter.deviceID(resourceName, id))
 	}
 }
 
