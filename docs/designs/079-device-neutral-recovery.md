@@ -52,6 +52,27 @@ A monitor that must detect moved and replaced devices keeps an inventory of the 
 | Identity A at slot S | Identity B at slot S, A absent | B's current state, then healthy events for A with the stored entities |
 | Identity A at slot S | A absent, slot S empty | Nothing for A |
 
+The following diagram shows a GPU that was replaced while the node was down, with a new GPU that is faulty:
+
+```mermaid
+sequenceDiagram
+    participant M as gpu-health-monitor
+    participant I as Inventory (hostPath)
+    participant PC as platform-connectors
+    participant FQ as fault-quarantine
+
+    Note over FQ: Stored fault for GPU A<br/>(GPU:0, PCI:X, UUID:A)
+    Note over M: Node reboots, GPU B replaced A in slot 0
+    M->>I: Read stored inventory
+    I-->>M: A at GPU:0, PCI:X
+    M->>M: Compare with current GPUs:<br/>B at GPU:0, PCI:X, A absent
+    M->>PC: Current state: B faulty (GPU:0, PCI:X, UUID:B)
+    PC->>FQ: B's fault, through the event store<br/>Node stays cordoned
+    M->>PC: Healthy for A (GPU:0, PCI:X, UUID:A)
+    PC->>FQ: Healthy for A, through the event store<br/>Clears A's fault only (UUID:A is not in B's fault)
+    M->>I: Write new inventory after PC accepted the events
+```
+
 The monitor reports the current state first. If the device is still faulty, its new fault is stored before the old fault clears, so fault-quarantine does not release the node between the two events.
 
 The monitor writes the new inventory only after platform-connectors accepted all these events. If it restarts before that, the next start finds the same difference and sends the events again. A repeated healthy event matches nothing.
