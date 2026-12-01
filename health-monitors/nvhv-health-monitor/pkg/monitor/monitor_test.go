@@ -204,6 +204,18 @@ func TestUnreachableThreshold(t *testing.T) {
 	assert.Len(t, h.batches, 3, "a new outage sends a new event")
 }
 
+func TestUnreachableMessageNamesAnIncompatibleSchema(t *testing.T) {
+	h := newHarness()
+	err := fmt.Errorf("%w: severity enum has FUTURE", nvhvclient.ErrIncompatibleSchema)
+
+	h.m.Handle(context.Background(), nil, err)
+	h.now = h.now.Add(6 * time.Minute)
+	h.m.Handle(context.Background(), nil, err)
+
+	require.Len(t, h.batches, 1)
+	assert.Contains(t, h.batches[0][0].Message, "schema")
+}
+
 func TestUnreachableMetrics(t *testing.T) {
 	h := newHarness()
 	unreachable := metrics.Unreachable.WithLabelValues("node-1")

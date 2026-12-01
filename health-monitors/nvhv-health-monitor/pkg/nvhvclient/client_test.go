@@ -107,6 +107,25 @@ func TestSchemaIsReadOnceAndAgainAfterAFailedCall(t *testing.T) {
 	assert.Equal(t, 2, srv.ReflectionCalls(), "a failed call makes the next one read the schema again")
 }
 
+func TestEvaluateFailsOnASeverityTheMonitorDoesNotKnow(t *testing.T) {
+	srv, addr := mocknvhv.Start(t, mocknvhv.Options{})
+	c := New(dial(t, addr))
+
+	// The mock sends a name its enum lacks as the zero value, as an unset
+	// severity would come.
+	srv.Set(&verdict.Verdict{Results: []verdict.Result{{CheckID: "gpu_xid_48", Category: "xid", Severity: "FUTURE"}}}, nil)
+
+	_, err := c.Evaluate(ctx(t), verdict.Request{})
+	require.ErrorIs(t, err, ErrIncompatibleSchema)
+	assert.ErrorContains(t, err, "gpu_xid_48")
+
+	srv.Set(sampleVerdict(), nil)
+
+	_, err = c.Evaluate(ctx(t), verdict.Request{})
+	require.NoError(t, err)
+	assert.Equal(t, 2, srv.ReflectionCalls(), "the next poll reads the schema again")
+}
+
 // filesWith returns the mock's schema with edit applied to its file proto.
 func filesWith(t *testing.T, edit func(*descriptorpb.FileDescriptorProto)) *protoregistry.Files {
 	t.Helper()
@@ -118,6 +137,20 @@ func filesWith(t *testing.T, edit func(*descriptorpb.FileDescriptorProto)) *prot
 	require.NoError(t, err)
 
 	return files
+}
+
+func renameEnumValue(fdp *descriptorpb.FileDescriptorProto, enum, from, to string) {
+	for _, e := range fdp.GetEnumType() {
+		if e.GetName() != enum {
+			continue
+		}
+
+		for _, v := range e.GetValue() {
+			if v.GetName() == from {
+				v.Name = proto.String(to)
+			}
+		}
+	}
 }
 
 func message(fdp *descriptorpb.FileDescriptorProto, name string) *descriptorpb.DescriptorProto {
@@ -190,6 +223,26 @@ func TestNewSchemaRejectsAChangeThatBreaksTheMonitor(t *testing.T) {
 				}
 			},
 			"CRITICAL",
+		},
+		"a severity the monitor does not know": {
+			func(f *descriptorpb.FileDescriptorProto) {
+				for _, e := range f.EnumType {
+					if e.GetName() == "Severity" {
+						e.Value = append(e.Value, &descriptorpb.EnumValueDescriptorProto{
+							Name: proto.String("FUTURE"), Number: proto.Int32(99),
+						})
+					}
+				}
+			},
+			"FUTURE",
+		},
+		"the xid category was renamed": {
+			func(f *descriptorpb.FileDescriptorProto) { renameEnumValue(f, "Category", "xid", "gpu_xid") },
+			"xid",
+		},
+		"the monitor state was renamed": {
+			func(f *descriptorpb.FileDescriptorProto) { renameEnumValue(f, "OperationalState", "monitor", "watch") },
+			"monitor",
 		},
 		"no Evaluate method": {
 			func(f *descriptorpb.FileDescriptorProto) { f.Service[0].Method = nil },

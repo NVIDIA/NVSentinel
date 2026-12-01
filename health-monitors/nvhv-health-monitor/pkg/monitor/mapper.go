@@ -136,7 +136,7 @@ func isNumber(word string) bool {
 // recommendedAction maps a result to an action: a "monitor" operational state
 // needs no action; otherwise the first remediation action decides.
 func recommendedAction(r verdict.Result) pb.RecommendedAction {
-	if r.OperationalState == "monitor" {
+	if r.OperationalState == verdict.StateMonitor {
 		return pb.RecommendedAction_NONE
 	}
 

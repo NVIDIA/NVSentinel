@@ -16,6 +16,7 @@ package nvhvclient
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -155,6 +156,10 @@ func (s *schema) bindCheck() error {
 		return f.err
 	}
 
+	if err := requireEnumValue(s.check.category, verdict.CategoryXid); err != nil {
+		return err
+	}
+
 	observed := cm.Fields().ByName("observed_values")
 	if observed == nil || !observed.IsMap() || observed.MapValue().Kind() != protoreflect.MessageKind {
 		return fmt.Errorf("%w: %s.observed_values must be a map of messages", ErrIncompatibleSchema, cm.FullName())
@@ -174,15 +179,41 @@ func (s *schema) bindAction() error {
 		steps: f.require(am, "remediation_actions", protoreflect.StringKind, true),
 	}
 
-	return f.err
+	if f.err != nil {
+		return f.err
+	}
+
+	return requireEnumValue(s.action.state, verdict.StateMonitor)
 }
 
-// checkSeverities checks that the severity enum has every severity the monitor
-// knows.
+// requireEnumValue checks that an enum the monitor's rules depend on still has
+// the named value, so a renamed one is reported at the first poll instead of
+// changing what the monitor does.
+func requireEnumValue(fd protoreflect.FieldDescriptor, name string) error {
+	if fd.Enum().Values().ByName(protoreflect.Name(name)) == nil {
+		return fmt.Errorf("%w: %s enum has no %s", ErrIncompatibleSchema, fd.Enum().FullName(), name)
+	}
+
+	return nil
+}
+
+// checkSeverities checks that the severity enum has exactly the severities the
+// monitor knows, besides its zero value. A severity NVHV adds is reported at
+// the first poll, not misread as a result that says nothing.
 func (s *schema) checkSeverities() error {
+	values := s.check.severity.Enum().Values()
+
 	for _, name := range verdict.Severities {
-		if s.check.severity.Enum().Values().ByName(protoreflect.Name(name)) == nil {
+		if values.ByName(protoreflect.Name(name)) == nil {
 			return fmt.Errorf("%w: severity enum has no %s", ErrIncompatibleSchema, name)
+		}
+	}
+
+	for i := range values.Len() {
+		v := values.Get(i)
+		if v.Number() != 0 && !slices.Contains(verdict.Severities, verdict.Severity(v.Name())) {
+			return fmt.Errorf("%w: severity enum has %s, which the monitor does not know",
+				ErrIncompatibleSchema, v.Name())
 		}
 	}
 
@@ -203,23 +234,37 @@ func (s *schema) bindValue() error {
 }
 
 // decode reads a reply into plain verdict values.
-func (s *schema) decode(m protoreflect.Message) *verdict.Verdict {
+func (s *schema) decode(m protoreflect.Message) (*verdict.Verdict, error) {
 	v := &verdict.Verdict{SchemaVersion: m.Get(s.version).String()}
 
 	list := m.Get(s.results).List()
 	for i := range list.Len() {
-		v.Results = append(v.Results, s.decodeResult(list.Get(i).Message()))
+		r, err := s.decodeResult(list.Get(i).Message())
+		if err != nil {
+			return nil, err
+		}
+
+		v.Results = append(v.Results, r)
 	}
 
-	return v
+	return v, nil
 }
 
-func (s *schema) decodeResult(m protoreflect.Message) verdict.Result {
+// decodeResult reads one check result. A severity the monitor does not know,
+// such as an unset one or a number missing from the enum, fails the whole
+// reply: dropping the result could lose an Xid for good.
+func (s *schema) decodeResult(m protoreflect.Message) (verdict.Result, error) {
 	c := s.check
+
+	sev := verdict.Severity(enumName(m, c.severity))
+	if !slices.Contains(verdict.Severities, sev) {
+		return verdict.Result{}, fmt.Errorf("%w: check %s has severity %s, which the monitor does not know",
+			ErrIncompatibleSchema, m.Get(c.id).String(), sev)
+	}
 
 	r := verdict.Result{
 		CheckID:          m.Get(c.id).String(),
-		Severity:         verdict.Severity(enumName(m, c.severity)),
+		Severity:         sev,
 		Category:         enumName(m, c.category),
 		Skipped:          m.Get(c.skipped).Bool(),
 		Messages:         stringList(m.Get(c.messages).List()),
@@ -233,7 +278,7 @@ func (s *schema) decodeResult(m protoreflect.Message) verdict.Result {
 		r.RemediationActions = stringList(am.Get(s.action.steps).List())
 	}
 
-	return r
+	return r, nil
 }
 
 // observedStrings keeps the observed values that are strings.

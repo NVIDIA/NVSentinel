@@ -59,7 +59,7 @@ func TestPublishSendsOneBatchAndCountsEvents(t *testing.T) {
 	p := New(client, testTarget, "pub-node")
 
 	published := func(check string) float64 {
-		return testutil.ToFloat64(metrics.EventsPublished.WithLabelValues("pub-node", check, "true"))
+		return testutil.ToFloat64(metrics.EventsPublished.WithLabelValues("pub-node", check, "true", "false"))
 	}
 	before := published("NVHVa")
 

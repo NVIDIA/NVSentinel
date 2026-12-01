@@ -112,7 +112,7 @@ func (m *Monitor) Handle(ctx context.Context, v *verdict.Verdict, err error) {
 	if err != nil {
 		metrics.Unreachable.WithLabelValues(m.cfg.NodeName).Set(1)
 		metrics.EvaluateFailures.WithLabelValues(m.cfg.NodeName, failureCode(err)).Inc()
-		m.handleUnreachable(ctx)
+		m.handleUnreachable(ctx, err)
 
 		return
 	}
@@ -181,8 +181,9 @@ func (m *Monitor) outageEvent(checkName, message string, healthy bool) *pb.Healt
 
 // handleUnreachable sends one NVHVUnreachable event once NVHV has been
 // unreachable for longer than the threshold. Nothing else changes: a failed
-// call neither raises nor clears a fault.
-func (m *Monitor) handleUnreachable(ctx context.Context) {
+// call neither raises nor clears a fault. The message follows the last failure:
+// an incompatible schema needs the monitor or NVHV changed, not NVHV restarted.
+func (m *Monitor) handleUnreachable(ctx context.Context, err error) {
 	now := m.cfg.Now()
 	if m.failingSince.IsZero() {
 		m.failingSince = now
@@ -193,6 +194,10 @@ func (m *Monitor) handleUnreachable(ctx context.Context) {
 	}
 
 	msg := "NVHV is unreachable; check its logs and the GPU driver state"
+	if errors.Is(err, nvhvclient.ErrIncompatibleSchema) {
+		msg = "NVHV's verdict schema does not match this monitor; run an NVHV release it supports"
+	}
+
 	if m.publishOne(ctx, m.outageEvent(UnreachableCheckName, msg, false)) {
 		m.unreachableSent = true
 		m.saveState()
@@ -341,7 +346,7 @@ func (m *Monitor) advanceWindow() {
 // must be read again, and the Xid lines in it must not be lost.
 func xidCollected(v *verdict.Verdict) bool {
 	for _, r := range v.Results {
-		if r.Category == "xid" && (r.Severity == verdict.Unknown || isCollectionFailure(r)) {
+		if r.Category == verdict.CategoryXid && (r.Severity == verdict.Unknown || isCollectionFailure(r)) {
 			return false
 		}
 	}

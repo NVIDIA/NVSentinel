@@ -21,10 +21,11 @@ import (
 )
 
 const (
-	labelNode  = "node"
-	labelCode  = "code"
-	labelCheck = "check"
-	labelFatal = "is_fatal"
+	labelNode    = "node"
+	labelCode    = "code"
+	labelCheck   = "check"
+	labelFatal   = "is_fatal"
+	labelHealthy = "is_healthy"
 )
 
 var (
@@ -45,7 +46,7 @@ var (
 	EventsPublished = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "nvhv_health_monitor_events_published_total",
 		Help: "Total number of health events delivered to the platform connector",
-	}, []string{labelNode, labelCheck, labelFatal})
+	}, []string{labelNode, labelCheck, labelFatal, labelHealthy})
 
 	// PublishFailures counts batches the platform connector did not accept.
 	PublishFailures = promauto.NewCounterVec(prometheus.CounterOpts{
