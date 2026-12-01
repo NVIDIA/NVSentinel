@@ -206,7 +206,8 @@ The events repeat at every start and are idempotent. Fault-quarantine skips a he
 
 Changes needed:
 
-- A shared helper in `commons/pkg/healthpub` that publishes the retirement events, used by each NVSentinel monitor (GPU, syslog, NIC, CSP, Kubernetes object, and others) with its own retired list.
+- A shared helper in `commons/pkg/healthpub` that publishes the retirement events, used by each node-local NVSentinel monitor (the DaemonSet monitors such as GPU, syslog and NIC) with its own retired list. Cluster-scoped publishers, such as the CSP and Kubernetes object monitors, publish for other Nodes, so the node-name check would reject their retirement events. Their retired checks go through the cleanup Job. The path also needs tokens with a node claim (Kubernetes 1.30 or later with pod node info, see [Platform Connectors](../platform-connectors.md)). Without one, the connector rejects the event and the Job path applies.
+- An ownership check in the connector: it accepts a retired-check event only if the publisher's authenticated service account is the one the chart deploys for the event's agent, so a monitor can retire only its own checks.
 - The retired-check handling in the platform-connectors condition writer, with tests for removal, absence and a mismatched Reason.
 - Version skew: an older connector treats the event as an ordinary healthy event and writes `False`, which still clears the fault. Upgrade the connector before the monitors to get the removal.
 
@@ -247,6 +248,13 @@ Recommendation: use monitor-owned retirement as the default path for checks whos
 ### Delete by age or infer recovery from silence
 
 **Rejected** because neither proves retirement or repair. Supported checks retain their existing recovery procedures.
+
+## Open questions
+
+These two points depend on which option the maintainers choose, and are settled with that choice.
+
+1. **Scope of the Job's publishing permission.** Allowlisting the Job's identity lets it publish for any agent, check and Node that the connector serves, wider than its reviewed inventory and node selector. Proposed direction: the connector enforces a policy for that identity, rendered from the same values. It accepts only healthy events with action `NONE` and the cleanup metadata, for agent and check pairs in the retired inventory, on Nodes that match the Job's selector. It rejects and counts anything else.
+2. **Fencing to the fault, not only the Node.** The UID fence ties a recovery to a Node incarnation, so a delayed recovery could still clear a newer fault with the same identity on that Node. This matters mostly for the override scan, where the check is still active. Proposed direction: the recovery event carries the record ID of the tracked fault, which is the ID of its quarantine annotation entry. Fault-quarantine removes only that entry, atomically, and skips if the Node now tracks a different record for that identity. The condition writer clears only when that record is no longer tracked and the condition did not transition after the fault's creation time.
 
 ## Notes
 
