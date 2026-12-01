@@ -486,3 +486,86 @@ func TestNodeMergePatch_ReturnsExpectedPatch(t *testing.T) {
 		})
 	}
 }
+
+func TestNodePatcher_Current_ReadsNodeOnlyForWriteNotInCache(t *testing.T) {
+	testCases := []struct {
+		name string
+		// writeFirst makes the patcher write the node before Current is called.
+		writeFirst bool
+		// cacheHasWrite passes the written node as the cached one.
+		cacheHasWrite bool
+		noCache       bool
+		expectGet     bool
+		expectLabel   string
+	}{
+		{
+			name:        "without a write, the cached node is returned",
+			expectLabel: "cached",
+		},
+		{
+			name:        "a write not yet in the cache reads the node",
+			writeFirst:  true,
+			expectGet:   true,
+			expectLabel: "written",
+		},
+		{
+			name:          "a write already in the cache returns the cached node",
+			writeFirst:    true,
+			cacheHasWrite: true,
+			expectLabel:   "written",
+		},
+		{
+			name:        "without a cache, the node is read",
+			noCache:     true,
+			expectGet:   true,
+			expectLabel: "cached",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cached := node(map[string]string{"state": "cached"}, nil)
+			clientset := fake.NewSimpleClientset(cached.DeepCopy())
+			var patcher NodePatcher
+
+			if tc.writeFirst {
+				_, err := patcher.Patch(t.Context(), clientset.CoreV1().Nodes(), cached.Name, cached,
+					func(node *v1.Node) error {
+						node.Labels["state"] = "written"
+						return nil
+					})
+				require.NoError(t, err)
+
+				// The fake clientset keeps the resourceVersion on a patch, so give the cache an older one.
+				cached = cached.DeepCopy()
+				cached.ResourceVersion = "0"
+			}
+
+			if tc.cacheHasWrite {
+				written, err := clientset.CoreV1().Nodes().Get(t.Context(), cached.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+
+				cached = written
+			}
+
+			if tc.noCache {
+				cached = nil
+			}
+
+			clientset.ClearActions()
+			current, err := patcher.Current(t.Context(), clientset.CoreV1().Nodes(), "node-1", cached)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expectLabel, current.Labels["state"])
+
+			if !tc.expectGet {
+				assert.Empty(t, clientset.Actions(), "the cached node must be returned without an API call")
+				assert.Same(t, cached, current)
+
+				return
+			}
+
+			require.Len(t, clientset.Actions(), 1)
+			assert.Equal(t, "get", clientset.Actions()[0].GetVerb())
+		})
+	}
+}

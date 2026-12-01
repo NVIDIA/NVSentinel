@@ -1042,6 +1042,48 @@ func TestUpdateNode_ConcurrentTaintUpdate_RetriesFromLiveNode(t *testing.T) {
 	assert.Contains(t, updated.Spec.Taints, concurrentTaint)
 }
 
+// TestGetNode_OwnWriteNotInCache_ReadsLiveNode verifies that GetNode returns the cached node until the client writes
+// the node, and then the node from the API server while the cache does not have the write. The status is stripped
+// from the node read from the API server, as it is from the cache.
+func TestGetNode_OwnWriteNotInCache_ReadsLiveNode(t *testing.T) {
+	ctx := t.Context()
+	nodeName := testutils.GenerateTestNodeName("get-node-own-write")
+	createTestNode(ctx, t, nodeName, map[string]string{
+		common.QuarantineHealthEventAnnotationKey:           `[{"checkName":"GpuNvlinkWatch"}]`,
+		common.QuarantineHealthEventIsCordonedAnnotationKey: common.QuarantineHealthEventIsCordonedAnnotationValueTrue,
+	}, nil, nil, true)
+	t.Cleanup(func() {
+		_ = testClient.CoreV1().Nodes().Delete(context.Background(), nodeName, metav1.DeleteOptions{})
+	})
+
+	live, err := testClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	require.NoError(t, err)
+	live.Status.Conditions = []v1.NodeCondition{{Type: v1.NodeReady, Status: v1.ConditionTrue}}
+	_, err = testClient.CoreV1().Nodes().UpdateStatus(ctx, live, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	cached, err := testClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	require.NoError(t, err)
+	cached.Status = v1.NodeStatus{}
+
+	client := &FaultQuarantineClient{Clientset: testClient, NodeInformer: cachedNodeInformer(t, cached)}
+
+	node, err := client.GetNode(ctx, nodeName)
+	require.NoError(t, err)
+	assert.Same(t, cached, node, "without a write by the client, GetNode must return the cached node")
+
+	require.NoError(t, client.UnQuarantineNodeAndRemoveAnnotations(ctx, nodeName, nil, true,
+		[]string{common.QuarantineHealthEventAnnotationKey, common.QuarantineHealthEventIsCordonedAnnotationKey},
+		nil, nil))
+
+	node, err = client.GetNode(ctx, nodeName)
+	require.NoError(t, err)
+	assert.False(t, node.Spec.Unschedulable, "GetNode must return the uncordon that the cache does not have")
+	assert.NotContains(t, node.Annotations, common.QuarantineHealthEventAnnotationKey)
+	assert.Empty(t, node.Status.Conditions, "the status must be stripped, as it is from the cache")
+	assert.True(t, cached.Spec.Unschedulable, "the cache must be left as it was")
+}
+
 // TestApplyTaints_DeduplicatesByKeyAndEffect verifies that taints with the same
 // Key/Effect pair are updated in place and deduplicated while new pairs are appended.
 func TestApplyTaints_DeduplicatesByKeyAndEffect(t *testing.T) {

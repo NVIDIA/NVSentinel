@@ -237,6 +237,30 @@ func (c *FaultQuarantineClient) UpdateNode(ctx context.Context, nodeName string,
 	return nil
 }
 
+// GetNode returns the node to decide from. It reads the informer cache, unless a write that this client made to the
+// node is not in the cache yet. Then it reads the node from the API server, so the decision does not use a state that
+// fault-quarantine already changed. For example, an event that arrives just after a recovery uncordoned the node must
+// see the node as not quarantined, or it adds a fault to the node without cordoning it.
+//
+// The status is stripped from a node read from the API server, as it is from the cached view.
+func (c *FaultQuarantineClient) GetNode(ctx context.Context, nodeName string) (*v1.Node, error) {
+	cached, err := c.NodeInformer.GetNode(nodeName)
+	if err != nil {
+		return nil, err
+	}
+
+	node, err := c.nodePatcher.Current(ctx, c.Clientset.CoreV1().Nodes(), nodeName, cached)
+	if err != nil {
+		return nil, err
+	}
+
+	if node != cached {
+		node.Status = v1.NodeStatus{}
+	}
+
+	return node, nil
+}
+
 func (c *FaultQuarantineClient) cachedNodeForPatch(nodeName string) *v1.Node {
 	if c.NodeInformer == nil || !c.NodeInformer.HasSynced() {
 		return nil

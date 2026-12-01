@@ -52,15 +52,7 @@ func (p *NodePatcher) Patch(
 	cached *v1.Node,
 	mutate func(*v1.Node) error,
 ) (bool, error) {
-	var current *v1.Node
-
-	err := RetryNodePatch(func() error {
-		var err error
-
-		current, err = p.currentNode(ctx, nodes, nodeName, cached)
-
-		return err
-	})
+	current, err := p.Current(ctx, nodes, nodeName, cached)
 	if err != nil {
 		return false, err
 	}
@@ -112,6 +104,36 @@ func (p *NodePatcher) Patch(
 	}
 
 	return changed, nil
+}
+
+// Current returns the Node as this patcher last left it: cached, unless a write
+// that this patcher made is not yet in cached, in which case it reads the Node
+// from the API server. cached may be nil when an informer is unavailable; then
+// Current also reads the Node from the API server.
+//
+// Use it to decide from a Node that this patcher may have just written. An
+// informer delivers that write only some time after the write returns, and a
+// decision from the older copy acts on a state that the write already changed.
+func (p *NodePatcher) Current(
+	ctx context.Context,
+	nodes typedcorev1.NodeInterface,
+	nodeName string,
+	cached *v1.Node,
+) (*v1.Node, error) {
+	var current *v1.Node
+
+	err := RetryNodePatch(func() error {
+		var err error
+
+		current, err = p.currentNode(ctx, nodes, nodeName, cached)
+
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return current, nil
 }
 
 func (p *NodePatcher) currentNode(
