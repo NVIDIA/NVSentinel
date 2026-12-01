@@ -33,11 +33,11 @@ This puts device knowledge in the core. Each new device type would need its own 
 
 ## Decision
 
-Health monitors own device recovery, and the core clears a fault only when a healthy event names exactly its entities. A healthy event with no entities still clears every fault of its check, as today.
+Health monitors own device recovery, and the core clears a fault only when a healthy event names all of its entities. A healthy event with no entities still clears every fault of its check, as today.
 
-A monitor that publishes device-scoped faults tracks each device by an identity that stays with the physical device, such as `GPU_UUID`. When a device moved or was replaced in the same slot, the monitor reports the current state of its devices and then sends a healthy event for the old device. For a moved device, the event names the entities it reported before. For a replaced device, it names only the old identity, because the slot now belongs to the new device. When a device is missing and no new device took its slot, it sends nothing, so the fault stays.
+A monitor that publishes device-scoped faults tracks each device by an identity that stays with the physical device, such as `GPU_UUID`. When a device moved or was replaced in the same slot, the monitor reports the current state of its devices and then sends a healthy event with the entities it reported before for the old device. When a device is missing and no new device took its slot, it sends nothing, so the fault stays.
 
-The monitors change in one release. fault-quarantine and platform-connectors keep their rules for replaced GPUs for that release, so that faults stored before a monitor's first inventory still clear, and remove them in the next release.
+The change takes two releases. The first adds the device inventory, the healthy events for moved devices and the matching by fault, and keeps the core rules for replaced GPUs, so that faults stored before a monitor's first inventory still clear. The second adds the healthy events for replaced devices and removes those rules.
 
 ## Implementation
 
@@ -49,14 +49,14 @@ A monitor that must detect moved and replaced devices keeps an inventory of the 
 |---|---|---|
 | Identity A at slot S | A at slot S | Nothing special |
 | Identity A at slot S | A at another slot | A's current state, then healthy events for A with the stored entities |
-| Identity A at slot S | Identity B at slot S, A absent | B's current state, then healthy events that name only identity A |
+| Identity A at slot S | Identity B at slot S, A absent | B's current state, then healthy events for A with the stored entities |
 | Identity A at slot S | A absent, slot S empty | Nothing for A |
 
-The monitor reports the current state first. If the device is still faulty, its new fault is stored before the old fault clears, so fault-quarantine does not release the node between the two events. The healthy event for a replaced device leaves out the slot, so that it cannot match the fault of the new device in that slot.
+The monitor reports the current state first. If the device is still faulty, its new fault is stored before the old fault clears, so fault-quarantine does not release the node between the two events.
 
 The monitor writes the new inventory only after platform-connectors accepted all these events. If it restarts before that, the next start finds the same difference and sends the events again. A repeated healthy event matches nothing.
 
-The last row is the case that must fail closed. A GPU that fell off the bus is absent, and its slot holds no new GPU, so its fault stays. Only a new identity in the same slot tells the monitor that the old device was replaced.
+The last row is the case that must fail closed. A GPU that fell off the bus is absent, and its slot holds no new GPU, so its fault stays. Only a new identity in the same slot tells the monitor that the old device was replaced, so the inventory keeps a missing device until a new device takes its slot.
 
 The monitor sends the healthy events for each of its checks, because it does not know which checks have a stored fault. A healthy event for a device without a fault matches nothing, so the extra events change nothing.
 
@@ -72,24 +72,24 @@ It gets the GPU UUID from the metadata that metadata-collector writes, which als
 
 ### Core
 
-fault-quarantine and platform-connectors clear a fault on an exact entity match, as they do today for every non-GPU device. The GPU-specific code goes away in two steps:
+platform-connectors already clears a condition message only when the healthy event names all of its entities. fault-quarantine stores one key for each entity and removes every key that a healthy event names, so a healthy event for one device can remove a key that another device's current fault also uses. For example, after a GPU falls off the bus and the other GPUs move to lower indices, the healthy events for their old entities can remove all keys of a GPU that is still faulty, and the node is released. fault-quarantine changes to match by fault: a healthy event removes a key only when it names all entities of the fault that the key belongs to.
 
-- **With the monitors.** platform-connectors removes the moved-index rule (#2377). The rule matches the GPU UUID alone, so the healthy event for a moved GPU's stored entities would also clear the fault that the GPU reported at its new index.
-- **One release later.** fault-quarantine and platform-connectors remove the replaced-GPU matching and the rule for condition messages written before they carried the PCI address. fault-quarantine stops writing the `nvsentinel.dgxc.nvidia.com/gpu-recovery-slot` metadata in the node annotation.
+The GPU-specific code goes away in two steps:
 
-The replaced-GPU rules need a GPU index or a PCI address in the healthy event, so they never match the identity-only event for a replaced GPU. The monitor events are therefore safe with every version of the core.
+- **First release.** fault-quarantine matches by fault, and platform-connectors removes the moved-index rule (#2377). The rule matches the GPU UUID alone, so the healthy event for a moved GPU's stored entities would also clear the fault that the GPU reported at its new index.
+- **Second release.** fault-quarantine and platform-connectors remove the replaced-GPU matching and the rule for condition messages written before they carried the PCI address. fault-quarantine stops writing the `nvsentinel.dgxc.nvidia.com/gpu-recovery-slot` metadata in the node annotation. The replaced-GPU rules match on the slot alone, so they would also clear the fault of the new GPU in that slot. The monitors send the healthy events for replaced devices only from this release.
 
 ### Backwards compatibility
 
 - **Entities and formats.** The monitors keep the entities they send today, so the condition message format, the analyzer metrics that use the PCI address and GPU index, and the protobuf do not change.
-- **Slot metadata.** The later release stops writing the `gpu-recovery-slot` metadata in the node annotation. Only fault-quarantine reads it, for the replaced-GPU matching that the same release removes. An older fault-quarantine that reads an annotation without it reads the slot from the stored entities instead, as it does for faults stored before the metadata existed.
-- **Inventory on first start.** A monitor that starts without a stored inventory cannot detect a device that was replaced before that start, for example a GPU swapped while the node was in repair during the upgrade. The core keeps its rules for replaced GPUs for one release, so these faults still clear. A GPU index that moved before the first inventory has no rule after #2377 is removed: fault-quarantine already keeps that node cordoned today, and platform-connectors now also keeps the fault in the node condition.
+- **Slot metadata.** The second release stops writing the `gpu-recovery-slot` metadata in the node annotation. Only fault-quarantine reads it, for the replaced-GPU matching that the same release removes. An older fault-quarantine that reads an annotation without it reads the slot from the stored entities instead, as it does for faults stored before the metadata existed.
+- **Inventory on first start.** A monitor that starts without a stored inventory cannot detect a device that was replaced before that start, for example a GPU swapped while the node was in repair during the upgrade. The first release keeps the core rules for replaced GPUs, so these faults still clear. A GPU index that moved before the first inventory has no rule after #2377 is removed: fault-quarantine already keeps that node cordoned today, and platform-connectors now also keeps the fault in the node condition.
 
 ## Rationale
 
 - **The monitor knows the device.** Only the monitor can tell a replaced device from a missing one, and only it knows which entities it reported.
 - **A vendor-neutral core.** fault-quarantine and platform-connectors lose their GPU names, as ADR-070 asks, and a new device type needs no change in the core.
-- **One rule for the core.** An exact entity match is how every non-GPU device works today, so the core has one recovery rule to test and explain.
+- **One rule for the core.** fault-quarantine and platform-connectors clear a fault only when a healthy event names all of its entities, so the core has one recovery rule to test and explain.
 
 ## Consequences
 
