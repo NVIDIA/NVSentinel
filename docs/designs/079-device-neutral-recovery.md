@@ -118,6 +118,12 @@ An `identity` block in `global.partialRemediationEntityTypes` would name the ide
 
 **Rejected** because: the core would still decide what a device is and when it is fixed, with a growing list of limits for faults that name several devices, shortened condition messages and monitors that send fewer entities. Each new device type would still depend on the core rules being right for it.
 
+### platform-connectors handles the recovery
+
+platform-connectors would keep the inventory for each node from the events it receives, detect moved and replaced devices, and clear the old faults for the monitors.
+
+**Rejected** because: platform-connectors sees only the events, not the devices. A device that sends no event can be missing, or it can be healthy with a monitor that reports only changes, so platform-connectors cannot tell a missing device from a replaced one without the monitor. It would also need to know which entity types are the identity and the slot of each device type, which puts device knowledge back in the core, against ADR-070.
+
 ### Monitors send only the identity
 
 Monitors would drop the GPU index and PCI address, so that a moved GPU keeps the same entities.
