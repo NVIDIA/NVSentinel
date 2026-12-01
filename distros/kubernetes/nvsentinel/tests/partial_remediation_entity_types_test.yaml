@@ -31,7 +31,7 @@ tests:
           pattern: '\n\[partialRemediationEntityTypes\]\n  \[partialRemediationEntityTypes\.GPU_UUID\]\n    scopedActions = \["COMPONENT_RESET"\]\n'
       - matchRegex:
           path: data["config.toml"]
-          pattern: '\[\[partialRemediationEntityTypes\.GPU_UUID\.devices\]\]\n +resourceNames = \["nvidia\.com/gpu", "nvidia\.com/pgpu"\]\n'
+          pattern: '\[\[partialRemediationEntityTypes\.GPU_UUID\.devices\]\]\n +replicaSeparator = "::"\n +resourceNames = \["nvidia\.com/gpu", "nvidia\.com/pgpu", "nvidia\.com/gpu\.shared"\]\n'
       - matchRegex:
           path: data["config.toml"]
           pattern: '\[\[partialRemediationEntityTypes\.GPU_UUID\.devices\]\]\n +deviceClasses = \["gpu\.nvidia\.com"\]\n +driver = "gpu\.nvidia\.com"\n +entityValueAttribute = "uuid"\n'
@@ -332,3 +332,30 @@ tests:
     asserts:
       - hasDocuments:
           count: 0
+
+  - it: fails for a replicaSeparator on a DRA entry
+    template: templates/partial-remediation-entity-types-validation.yaml
+    set:
+      global.partialRemediationEntityTypes.ACCEL_SERIAL:
+        devices:
+          - driver: accel.example.com
+            deviceClasses: ["accel.example.com"]
+            entityValueAttribute: serial
+            replicaSeparator: "::"
+        scopedActions: ["accel-reset"]
+    asserts:
+      - failedTemplate:
+          errorMessage: global.partialRemediationEntityTypes.ACCEL_SERIAL.devices[0] is a DRA entry. replicaSeparator applies only to an entry with resourceNames.
+
+  - it: fails for a resource name with two replicaSeparator values
+    template: templates/partial-remediation-entity-types-validation.yaml
+    set:
+      global.partialRemediationEntityTypes.GPU_UUID:
+        devices:
+          - resourceNames: ["nvidia.com/gpu"]
+            replicaSeparator: "::"
+          - resourceNames: ["nvidia.com/gpu"]
+        scopedActions: ["COMPONENT_RESET"]
+    asserts:
+      - failedTemplate:
+          errorMessage: Resource name nvidia.com/gpu is listed with replicaSeparator "::" and "". A resource name can have only one.
