@@ -1,4 +1,4 @@
-# ADR-072: Data Model - A MIG Instance Belongs to One GPU
+# ADR-080: Data Model - A MIG Instance Belongs to One GPU
 
 Status: Proposed (tracking issue [#1914](https://github.com/NVIDIA/NVSentinel/issues/1914), question raised on [#2318](https://github.com/NVIDIA/NVSentinel/pull/2318))
 
@@ -6,7 +6,7 @@ Status: Proposed (tracking issue [#1914](https://github.com/NVIDIA/NVSentinel/is
 
 Issue #1914 reports a GB200 fleet of 287 nodes with four GPUs each. Two nodes were switched to MIG with the `3g.93gb` profile. GPU Feature Discovery (GFD) then set their product to `NVIDIA-GB200-MIG-3g.93gb`, and the labeler counted 8 devices on each. The plain partition learned 8, and 285 nodes that never changed ended at `gpu.count.current=4` and `gpu.count.expected=8`. The reporter then pinned both partitions with `expectedCountOverrides` and asked for a relearn to get off the pin.
 
-The relearn record in #2318 (ADR-071) adds an explicit relearn, and its prevention part keeps a learned count in the partition it was learned in. That repairs the ratchet, but the GPU class still reports eight devices on four GPUs.
+The relearn record proposed in #2318 adds an explicit relearn, and its prevention part keeps a learned count in the partition it was learned in. That repairs the ratchet, but the GPU class still reports eight devices on four GPUs.
 
 On #2318 a maintainer asked whether each MIG instance should be a device, or whether NVSentinel should count the hardware underneath. The questions included whether all instances go bad with their GPU, and how contained, uncontained and fatal errors behave. This record is that data model.
 
@@ -245,7 +245,7 @@ The GPU class keeps counting instances under the single strategy, and the partit
 ## References
 
 - [ADR-043: Expected Device Count Labels](043-expected-device-count-labels.md)
-- ADR-071: Labeler - Explicit Relearn of Expected Device Counts, in [#2318](https://github.com/NVIDIA/NVSentinel/pull/2318)
+- Labeler - Explicit Relearn of Expected Device Counts, the record proposed in [#2318](https://github.com/NVIDIA/NVSentinel/pull/2318)
 - [ADR-064: Node and Device Selection in Each Component](064-node-and-device-selection.md)
 - Issue [#1914](https://github.com/NVIDIA/NVSentinel/issues/1914), PRs [#2060](https://github.com/NVIDIA/NVSentinel/pull/2060), [#2108](https://github.com/NVIDIA/NVSentinel/pull/2108), [#1736](https://github.com/NVIDIA/NVSentinel/pull/1736) and [#2317](https://github.com/NVIDIA/NVSentinel/pull/2317)
 - [Labeler configuration](../configuration/labeler.md)
