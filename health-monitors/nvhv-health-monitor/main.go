@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // nvhv-health-monitor polls NVHV (health-validation serve) over loopback gRPC
-// for a node verdict and turns it into NVSentinel health events (ADR-076).
+// for a node verdict and turns it into NVSentinel health events.
 package main
 
 import (

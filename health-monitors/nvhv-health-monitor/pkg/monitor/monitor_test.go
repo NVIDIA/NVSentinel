@@ -678,6 +678,32 @@ func TestWindowPositionIsSavedAndRestored(t *testing.T) {
 	assert.Equal(t, int64(1315), to)
 }
 
+func TestWindowDoesNotAdvancePastTheReadTime(t *testing.T) {
+	for name, back := range map[string]time.Duration{
+		"restart in the same second": 0,
+		"clock stepped back":         5 * time.Second,
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness()
+
+			saved := statefile.State{XidLastTo: 1000}
+			h.now = time.Unix(1000, 700_000_000).Add(-back)
+			h.m = h.restarted(&saved)
+
+			from, to := window(t, h.m.Request())
+			assert.Equal(t, int64(1000), from)
+			assert.Equal(t, int64(1001), to, "the request still ends after its start")
+			h.poll()
+
+			// An Xid logged later in second 1001 must be in the next window.
+			h.now = time.Unix(1015, 0)
+			from, to = window(t, h.m.Request())
+			assert.Equal(t, int64(1000), from, "second 1001 was not marked read early")
+			assert.Equal(t, int64(1015), to)
+		})
+	}
+}
+
 func TestPascalCase(t *testing.T) {
 	for id, want := range map[string]string{
 		"gpu_xid_48":            "GpuXid48",

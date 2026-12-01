@@ -304,15 +304,18 @@ func failureCode(err error) string {
 // starts where the last delivered window ended, so an Xid line is in exactly one
 // verdict, and a window that failed is read again, as part of the next one. With
 // no saved position the first window starts at the end of the journal, so Xids
-// logged before the monitor started are not replayed.
+// logged before the monitor started are not replayed. When the clock is not past
+// lastTo (a restart in the same second, or the clock stepped back), the request
+// still ends after lastTo but the window does not advance: a second is never
+// marked read before it is over.
 func (m *Monitor) Request() verdict.Request {
 	now := m.cfg.Now().Unix()
 	if m.lastTo == 0 {
 		m.lastTo = now - 1
 	}
 
-	m.windowTo = max(now, m.lastTo+1)
-	from, to := m.lastTo, m.windowTo
+	from, to := m.lastTo, max(now, m.lastTo+1)
+	m.windowTo = min(to, now)
 
 	return verdict.Request{XidFrom: &from, XidTo: &to}
 }

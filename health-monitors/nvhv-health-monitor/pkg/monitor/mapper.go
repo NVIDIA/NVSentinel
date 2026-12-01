@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package monitor turns NVHV verdicts into NVSentinel health events (ADR-076).
+// Package monitor turns NVHV verdicts into NVSentinel health events.
 //
 // Faults are reported as unhealthy events only, with no recovery event: only the
 // outage events (NVHVUnreachable, NVHV<kind>CollectionFailure) get a healthy
@@ -127,8 +127,8 @@ func isNumber(word string) bool {
 	return strings.Trim(word, "0123456789") == ""
 }
 
-// recommendedAction follows the ADR: a "monitor" operational state needs no
-// action; otherwise the first remediation action decides.
+// recommendedAction maps a result to an action: a "monitor" operational state
+// needs no action; otherwise the first remediation action decides.
 func recommendedAction(r verdict.Result) pb.RecommendedAction {
 	if r.OperationalState == "monitor" {
 		return pb.RecommendedAction_NONE

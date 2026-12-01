@@ -16,7 +16,6 @@ package monitor
 
 import (
 	"context"
-	"slices"
 	"strings"
 
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/verdict"
@@ -96,22 +95,10 @@ func (m *Monitor) handleCollection(ctx context.Context, v *verdict.Verdict) {
 			continue
 		}
 
-		if m.publishOne(ctx, m.outageEvent(collectionFailureName(category), collectionMessage(results), false)) {
+		msg := strings.Join(results[0].Messages, "; ")
+		if m.publishOne(ctx, m.outageEvent(collectionFailureName(category), msg, false)) {
 			ep.sent = true
 			m.saveState()
 		}
 	}
-}
-
-// collectionMessage is NVHV's own message of the first failing check, by check
-// ID so it is stable from poll to poll.
-func collectionMessage(failed []verdict.Result) string {
-	first := slices.MinFunc(failed, func(a, b verdict.Result) int { return strings.Compare(a.CheckID, b.CheckID) })
-
-	msg := strings.Join(first.Messages, "; ")
-	if msg == "" {
-		msg = "NVHV could not collect the data of check " + first.CheckID
-	}
-
-	return msg
 }
