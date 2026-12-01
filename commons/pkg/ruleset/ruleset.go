@@ -21,7 +21,8 @@
 // type and adds one outcome field, such as drain or remediation.
 //
 // Validate and CheckUndecoded check the configuration at startup. Compile and
-// Evaluate select the rule set that applies to one decision.
+// Evaluate select the rule set that applies to one decision. Metrics counts
+// the wins and the evaluation errors of those decisions.
 package ruleset
 
 const (

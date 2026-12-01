@@ -112,7 +112,8 @@ global:
   partialRemediationEntityTypes:
     GPU_UUID:
       devices:
-        - resourceNames: ["nvidia.com/gpu", "nvidia.com/pgpu"]
+        - resourceNames: ["nvidia.com/gpu", "nvidia.com/pgpu", "nvidia.com/gpu.shared"]
+          replicaSeparator: "::"
         - driver: gpu.nvidia.com
           deviceClasses: ["gpu.nvidia.com"]
           entityValueAttribute: uuid
@@ -120,7 +121,7 @@ global:
 ```
 
 - Each key is an entity type of health events, such as `GPU_UUID`.
-- `devices` lists how pods get a device of that type. A device-plugin entry sets `resourceNames`, the exact resource names that pods request. A DRA entry sets `driver`, the name that the kubelet reports for an allocated device, `deviceClasses`, the DeviceClass names that pods use in their claims, and `entityValueAttribute`, the ResourceSlice attribute whose value health events report for the device. One entry cannot set both kinds of fields.
+- `devices` lists how pods get a device of that type. A device-plugin entry sets `resourceNames`, the exact resource names that pods request. A DRA entry sets `driver`, the name that the kubelet reports for an allocated device, `deviceClasses`, the DeviceClass names that pods use in their claims, and `entityValueAttribute`, the ResourceSlice attribute whose value health events report for the device. One entry cannot set both kinds of fields. A device-plugin entry can also set `replicaSeparator`; see [GPU sharing](#gpu-sharing).
 - `scopedActions` lists the actions, built-in or custom, that repair one device of the type. An action can be listed under only one entity type. Any other action drains the full node.
 
 The chart fails the install if an entry breaks these rules, and the node-drainer checks them again when it starts.
@@ -161,6 +162,29 @@ For a health event that has a recorded drain decision, the already-drained check
 global:
   partialDrainEnabled: true
 ```
+
+#### GPU sharing
+
+With GPU sharing in the NVIDIA device plugin, time-slicing or MPS, the plugin reports each replica of a GPU as `<uuid>::<replica>`, such as `GPU-aaaa::0` and `GPU-aaaa::1`. Health events name the GPU by its UUID, `GPU-aaaa`. The default entry sets `replicaSeparator: "::"`, so the pod device mapper records only the part before the first `::`. A partial drain for `GPU-aaaa` then evicts every pod that uses a replica of that GPU.
+
+With `renameByDefault: true`, the NVIDIA device plugin advertises shared GPUs as `nvidia.com/gpu.shared`. The default device-plugin entry includes this resource.
+
+The NVIDIA device plugin uses only this name for renamed shared GPUs; it does not accept other names. If another device plugin advertises shared GPUs under a different resource name with the same `<uuid>::<replica>` IDs, add that name to the same device-plugin entry, so that it uses the same `replicaSeparator`. Helm replaces the `devices` list when you override it. Include the DRA entry in the override to keep it.
+
+```yaml
+global:
+  partialRemediationEntityTypes:
+    GPU_UUID:
+      devices:
+        - resourceNames: ["nvidia.com/gpu", "nvidia.com/pgpu", "nvidia.com/gpu.shared", "example.com/gpu.shared"]
+          replicaSeparator: "::"
+        - driver: gpu.nvidia.com
+          deviceClasses: ["gpu.nvidia.com"]
+          entityValueAttribute: uuid
+      scopedActions: ["COMPONENT_RESET"]
+```
+
+A resource name can have only one `replicaSeparator`. Set it only for a device plugin that adds such a suffix. For a plugin whose IDs contain the separator as part of the device ID, leave it empty, which records the IDs as they are. DRA entries cannot set it.
 
 #### Changing entityValueAttribute
 
@@ -281,7 +305,7 @@ node-drainer:
   drainGPUPods: false
 ```
 
-The node-drainer detects GPU resource requests through device annotations added to pods by the pod device mapper. Pods with device annotations are identified as GPU workloads and eligible for eviction. A pod without the annotation is also a GPU workload if it requests a device of any entity type in [`global.partialRemediationEntityTypes`](#partial-drain), through a container limit for one of its `resourceNames` or a DRA ResourceClaim for one of its `deviceClasses`. By default, these are `nvidia.com/gpu` and `nvidia.com/pgpu` container limits, and the `gpu.nvidia.com` DeviceClass. If the node-drainer cannot read a ResourceClaim, the drain stops and retries.
+The node-drainer detects GPU resource requests through device annotations added to pods by the pod device mapper. Pods with device annotations are identified as GPU workloads and eligible for eviction. A pod without the annotation is also a GPU workload if it requests a device of any entity type in [`global.partialRemediationEntityTypes`](#partial-drain), through a container limit for one of its `resourceNames` or a DRA ResourceClaim for one of its `deviceClasses`. The default container limits are `nvidia.com/gpu`, `nvidia.com/pgpu` and `nvidia.com/gpu.shared`. The default DeviceClass is `gpu.nvidia.com`. If the node-drainer cannot read a ResourceClaim, the drain stops and retries.
 
 The pod device mapper adds device annotations to pods that request GPU resources. The annotations have this format:
 
