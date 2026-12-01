@@ -35,6 +35,7 @@ import (
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/connectors"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/connectors/grpcsink"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/connectors/kubernetes"
+	"github.com/nvidia/nvsentinel/platform-connectors/pkg/connectors/nodehealth"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/connectors/prom"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/connectors/store"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/ringbuffer"
@@ -59,7 +60,7 @@ type ConnectorOptions struct {
 type Connectors struct {
 	// Set is what the request handler hands every batch to.
 	Set connectors.Set
-	// Store is the store connector, nil when config.json enables none.
+	// Store is the database store connector, nil when config.json enables none.
 	Store *store.DatabaseStoreConnector
 
 	opts   Options
@@ -127,6 +128,10 @@ func BuildConnectors(
 		c.stopCh = make(chan struct{})
 	}
 
+	if err := c.addNodeHealth(ctx, raw); err != nil {
+		return nil, err
+	}
+
 	if err := c.addStore(ctx, raw); err != nil {
 		return nil, err
 	}
@@ -142,7 +147,8 @@ func BuildConnectors(
 	c.addProm(ctx, raw)
 
 	slog.InfoContext(ctx, "Connectors built", "members", len(c.Set), "queued", mode.Queued,
-		"store", c.Store != nil, "grpcSink", c.sink != nil)
+		"store", c.Store != nil, "kubernetesStore", configfile.Bool(raw, "enableKubernetesStorePlatformConnector"),
+		"grpcSink", c.sink != nil)
 
 	return c, nil
 }
@@ -167,6 +173,44 @@ func (c *Connectors) addStore(ctx context.Context, raw map[string]any) error {
 
 	// Never best effort: inside the request its write is the reply.
 	c.add(ctx, queue, "databaseStore", c.Store, false)
+
+	return nil
+}
+
+// addNodeHealth adds the store connector of Kubernetes mode (ADR-067), which writes NodeHealth objects in
+// place of a database. Kubernetes mode runs without a database, so a database store connector beside it is
+// a configuration error.
+func (c *Connectors) addNodeHealth(ctx context.Context, raw map[string]any) error {
+	if !configfile.Bool(raw, "enableKubernetesStorePlatformConnector") {
+		return nil
+	}
+
+	if configfile.Bool(raw, "enableMongoDBStorePlatformConnector") ||
+		configfile.Bool(raw, "enablePostgresDBStorePlatformConnector") {
+		return errors.New("enableKubernetesStorePlatformConnector is set together with a database store " +
+			"connector, but Kubernetes mode runs without a database")
+	}
+
+	maxRetries, err := configfile.Int64(raw, "StoreConnectorMaxRetries")
+	if err != nil {
+		return fmt.Errorf("kubernetes store connector settings: %w", err)
+	}
+
+	copyIdleTime, err := configfile.Duration(raw, "KubernetesStoreCopyIdleTime")
+	if err != nil {
+		return fmt.Errorf("kubernetes store connector settings: %w", err)
+	}
+
+	queue := c.queue(ctx, "nodeHealth")
+
+	connector, err := nodehealth.Initialize(ctx, queue, c.opts.KubeconfigPath, c.k8s.QPS, c.k8s.Burst,
+		copyIdleTime, int(maxRetries))
+	if err != nil {
+		return fmt.Errorf("failed to initialize Kubernetes store connector: %w", err)
+	}
+
+	// Never best effort: inside the request its write is the reply.
+	c.add(ctx, queue, "nodeHealth", connector, false)
 
 	return nil
 }
