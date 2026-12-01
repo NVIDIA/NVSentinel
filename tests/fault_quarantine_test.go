@@ -19,7 +19,9 @@ package tests
 
 import (
 	"context"
+	"fmt"
 	"testing"
+	"time"
 
 	"tests/helpers"
 
@@ -298,7 +300,9 @@ func TestCircuitBreakerCursorCreateSkipsAccumulatedEvents(t *testing.T) {
 
 		// Send event while CB is TRIPPED - this will accumulate in datastore
 		t.Logf("Sending event for node %s while CB is TRIPPED (should accumulate)", testCtx.NodeName)
-		const accumulatedMessage = "Accumulated event while CB tripped"
+		// The message is unique per run, so an event stored by an earlier run on the same node
+		// cannot satisfy the wait below.
+		accumulatedMessage := fmt.Sprintf("Accumulated event while CB tripped %d", time.Now().UnixNano())
 		event := helpers.NewHealthEvent(testCtx.NodeName).
 			WithErrorCode("79").
 			WithMessage(accumulatedMessage)

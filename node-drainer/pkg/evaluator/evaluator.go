@@ -16,6 +16,7 @@ package evaluator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -620,6 +621,7 @@ func isTerminalStatus(status model.Status) bool {
 func (e *NodeDrainEvaluator) evaluateCustomDrain(ctx context.Context, healthEvent model.HealthEventWithStatus,
 	partialDrainEntity *protos.Entity) (*DrainActionResult, error) {
 	nodeName := healthEvent.HealthEvent.NodeName
+	// HealthEvent.Id holds the record ID here. ProcessEventGeneric sets it.
 	eventID := healthEvent.HealthEvent.Id
 
 	if eventID == "" {
@@ -847,6 +849,14 @@ func (e *NodeDrainEvaluator) isNodeAlreadyDrained(ctx context.Context, currentEv
 
 	alreadyDrained, err := drain.IsNodeDrained(ctx, healthEventStore, nodeName, events, currentEventId,
 		currentPartialDrainEntity, e.config.PartialDrainEnabled)
+	if errors.Is(err, drain.ErrHealthEventNotFound) {
+		// The earlier events that are gone cannot show a drain, so the current event drains the node.
+		slog.WarnContext(ctx, "Earlier health event of the quarantine is no longer in the datastore, draining for "+
+			"the current event", "node", nodeName, "error", err)
+
+		return false, true, nil
+	}
+
 	if err != nil {
 		return false, true, err
 	}
