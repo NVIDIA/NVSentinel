@@ -250,6 +250,81 @@ func TestXIDTracking(t *testing.T) {
 		require.NotNil(t, events, "Should generate event for a GPU without a recent XID")
 	})
 
+	t.Run("Another XID then GPU fallen off - should generate event", func(t *testing.T) {
+		// None of these XIDs says that the GPU is off the bus, so the fallen off line that
+		// follows is the only report of that fault.
+		otherXIDs := map[string]string{
+			"XID 13": "NVRM: Xid (PCI:0000:b3:00): 13, pid=4242, name=python3, Graphics SM Warp Exception " +
+				"on (GPC 1, TPC 3, SM 0): Out Of Range Address",
+			"XID 31": "NVRM: Xid (PCI:0000:b3:00): 31, pid=4242, name=python3, Ch 00000008, intr 10000000. " +
+				"MMU Fault: ENGINE GRAPHICS GPCCLIENT_T1_0 faulted @ 0x7f2b_00000000. Fault is of type FAULT_PDE",
+			"XID 43": "NVRM: Xid (PCI:0000:b3:00): 43, pid=4242, name=python3, Ch 00000010",
+			"XID 45": "NVRM: Xid (PCI:0000:b3:00): 45, pid=4242, name=python3, Ch 00000010",
+			"XID 48": "NVRM: Xid (PCI:0000:b3:00): 48, pid=0, name=, An uncorrectable double bit error (DBE) " +
+				"has been detected on GPU in the framebuffer at partition 0, subpartition 0.",
+		}
+
+		fallenMsg := "[ 1843.308145] NVRM: The NVIDIA GPU 0000:b3:00.0\n" +
+			"               NVRM: (PCI ID: 10de:26b5) installed in this system has\n" +
+			"               NVRM: fallen off the bus and is not responding to commands."
+
+		for name, xidMsg := range otherXIDs {
+			t.Run(name, func(t *testing.T) {
+				handler, err := NewGPUFallenHandler(
+					"test-node",
+					"test-agent",
+					"GPU",
+					"test-check",
+					pb.ProcessingStrategy_EXECUTE_REMEDIATION,
+				)
+				require.NoError(t, err)
+				defer handler.Close()
+
+				events, err := handler.ProcessLine(xidMsg)
+				require.NoError(t, err)
+				assert.Nil(t, events, "XID handler should process XID, not gpufallen handler")
+
+				events, err = handler.ProcessLine(fallenMsg)
+				require.NoError(t, err)
+				require.NotNil(t, events, "Should generate event when the recent XID is not XID 79")
+				require.Len(t, events.Events, 1)
+				assert.True(t, events.Events[0].IsFatal)
+				assert.Equal(t, []string{"GPU_FALLEN_OFF_BUS"}, events.Events[0].ErrorCode)
+			})
+		}
+	})
+
+	t.Run("XID 79 then another XID then GPU fallen off - should suppress event", func(t *testing.T) {
+		handler, err := NewGPUFallenHandler(
+			"test-node",
+			"test-agent",
+			"GPU",
+			"test-check",
+			pb.ProcessingStrategy_EXECUTE_REMEDIATION,
+		)
+		require.NoError(t, err)
+		defer handler.Close()
+
+		xidMsgs := []string{
+			"NVRM: Xid (PCI:0000:b3:00): 79, pid='<unknown>', name=<unknown>, GPU has fallen off the bus.",
+			"NVRM: Xid (PCI:0000:b3:00): 154, GPU recovery action changed from 0x0 (None) to 0x2 (OS Reboot)",
+		}
+
+		for _, xidMsg := range xidMsgs {
+			events, err := handler.ProcessLine(xidMsg)
+			require.NoError(t, err)
+			assert.Nil(t, events, "XID handler should process XID, not gpufallen handler")
+		}
+
+		// The later XID must not replace the record of XID 79.
+		fallenMsg := "[ 1843.308145] NVRM: The NVIDIA GPU 0000:b3:00.0\n" +
+			"               NVRM: (PCI ID: 10de:26b5) installed in this system has\n" +
+			"               NVRM: fallen off the bus and is not responding to commands."
+		events, err := handler.ProcessLine(fallenMsg)
+		require.NoError(t, err)
+		assert.Nil(t, events, "Should suppress GPU fallen off when a recent XID 79 exists")
+	})
+
 	t.Run("GPU fallen off without prior XID - should generate event", func(t *testing.T) {
 		// Create fresh handler
 		handler2, err := NewGPUFallenHandler(

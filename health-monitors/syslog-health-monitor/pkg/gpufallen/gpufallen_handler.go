@@ -71,8 +71,8 @@ func (h *GPUFallenHandler) SetXIDWindow(window time.Duration) {
 
 // ProcessLine processes a single syslog line and returns any generated health events.
 func (h *GPUFallenHandler) ProcessLine(message string) (*pb.HealthEvents, error) {
-	// First check if this is an XID message and track it. A fallen off the bus line is
-	// skipped after a recent XID only because the XID check reports that fault.
+	// First check if this is an XID 79 message and track it. A fallen off the bus line is
+	// skipped after a recent XID 79 only because the XID check reports that fault.
 	if h.XIDCheckEnabled {
 		h.trackXIDIfPresent(message)
 	}
@@ -86,7 +86,8 @@ func (h *GPUFallenHandler) ProcessLine(message string) (*pb.HealthEvents, error)
 	return h.createHealthEventFromError(event), nil
 }
 
-// trackXIDIfPresent checks if the message contains an XID error and records it
+// trackXIDIfPresent checks if the message contains XID 79 and records it. Any other XID on
+// the GPU is a different fault, so it must not hide a GPU that the driver later finds dead.
 func (h *GPUFallenHandler) trackXIDIfPresent(message string) {
 	matches := common.XIDPattern.FindStringSubmatch(message)
 	if len(matches) < 3 {
@@ -102,6 +103,10 @@ func (h *GPUFallenHandler) trackXIDIfPresent(message string) {
 			"xid_string", matches[2],
 			"error", err)
 
+		return
+	}
+
+	if xidCode != xidGPUFallenOffBus {
 		return
 	}
 
@@ -125,7 +130,7 @@ func normalizePCIAddress(pciAddr string) string {
 	return strings.ToLower(pciAddr)
 }
 
-// hasRecentXID checks if a PCI address has had an XID error within the time window
+// hasRecentXID checks if a PCI address has had XID 79 within the time window
 // and opportunistically cleans up expired entries to prevent memory leaks
 func (h *GPUFallenHandler) hasRecentXID(pciAddr string) bool {
 	pciAddr = normalizePCIAddress(pciAddr)
@@ -204,7 +209,7 @@ func (h *GPUFallenHandler) parseGPUFallenError(message string) *gpuFallenErrorEv
 
 	pciAddr := m[1]
 
-	// Check if this PCI address has had a recent XID error
+	// Check if this PCI address has had a recent XID 79
 	// If so, skip generating an event to avoid duplicates with XID handler
 	if h.hasRecentXID(pciAddr) {
 		return nil

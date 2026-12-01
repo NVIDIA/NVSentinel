@@ -23,6 +23,10 @@ import (
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 )
 
+// xidGPUFallenOffBus is the XID that the driver logs when a running GPU falls off the bus. No
+// other XID reports the same fault as the fallen off the bus line.
+const xidGPUFallenOffBus = 79
+
 var (
 	// Pattern to match GPU falling off the bus errors
 	// This is most likely a single journal line that may contain newlines within it
@@ -37,7 +41,7 @@ var (
 	rePCIIDPattern = regexp.MustCompile(`PCI ID: ([0-9a-fA-F:]+)`)
 )
 
-// xidRecord tracks when an XID error was seen for a PCI address
+// xidRecord tracks when XID 79 was seen for a PCI address
 type xidRecord struct {
 	timestamp time.Time
 	xidCode   int
@@ -51,8 +55,8 @@ type GPUFallenHandler struct {
 	checkName             string
 	processingStrategy    pb.ProcessingStrategy
 	mu                    sync.RWMutex
-	recentXIDs            map[string]xidRecord // pciAddr -> XID record
-	xidWindow             time.Duration        // how long to remember XID errors
+	recentXIDs            map[string]xidRecord // pciAddr -> XID 79 record
+	xidWindow             time.Duration        // how long to remember XID 79
 	cancelCleanup         context.CancelFunc   // stops the cleanup goroutine
 
 	// XIDCheckEnabled says whether the XID check reports XIDs on this node. Set it before
