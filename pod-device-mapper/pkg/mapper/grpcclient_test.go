@@ -430,6 +430,20 @@ func TestListPodResources_SharedGPUReplicas_RecordTheGPUOnce(t *testing.T) {
 	}, devicesPerPod)
 }
 
+func TestListPodResources_RenamedSharedGPU_RecordsTheGPUUUID(t *testing.T) {
+	client := newTestKubeletGRPCClient(nil, 0, map[string]map[string][]deviceInfo{
+		"shared-pod": {
+			"container-1": {{resourceName: "nvidia.com/gpu.shared", id: "GPU-aaaa::0"}},
+		},
+	})
+
+	devicesPerPod, err := client.ListPodResources()
+	require.NoError(t, err)
+	assert.Equal(t, map[string]*model.DeviceAnnotation{
+		"default/shared-pod": {Devices: map[string][]string{"nvidia.com/gpu.shared": {"GPU-aaaa"}}},
+	}, devicesPerPod)
+}
+
 func TestListPodResources_NoReplicaSeparator_KeepsTheIDs(t *testing.T) {
 	entityTypes := model.PartialRemediationEntityTypes{
 		"ACCEL_SERIAL": {

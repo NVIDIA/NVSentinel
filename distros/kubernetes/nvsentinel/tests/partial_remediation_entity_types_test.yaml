@@ -31,7 +31,7 @@ tests:
           pattern: '\n\[partialRemediationEntityTypes\]\n  \[partialRemediationEntityTypes\.GPU_UUID\]\n    scopedActions = \["COMPONENT_RESET"\]\n'
       - matchRegex:
           path: data["config.toml"]
-          pattern: '\[\[partialRemediationEntityTypes\.GPU_UUID\.devices\]\]\n +replicaSeparator = "::"\n +resourceNames = \["nvidia\.com/gpu", "nvidia\.com/pgpu"\]\n'
+          pattern: '\[\[partialRemediationEntityTypes\.GPU_UUID\.devices\]\]\n +replicaSeparator = "::"\n +resourceNames = \["nvidia\.com/gpu", "nvidia\.com/pgpu", "nvidia\.com/gpu\.shared"\]\n'
       - matchRegex:
           path: data["config.toml"]
           pattern: '\[\[partialRemediationEntityTypes\.GPU_UUID\.devices\]\]\n +deviceClasses = \["gpu\.nvidia\.com"\]\n +driver = "gpu\.nvidia\.com"\n +entityValueAttribute = "uuid"\n'

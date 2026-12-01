@@ -40,7 +40,7 @@ const renderedEntityTypes = `
     scopedActions = ["COMPONENT_RESET"]
 
     [[partialRemediationEntityTypes.GPU_UUID.devices]]
-      resourceNames = ["nvidia.com/gpu", "nvidia.com/pgpu"]
+      resourceNames = ["nvidia.com/gpu", "nvidia.com/pgpu", "nvidia.com/gpu.shared"]
       replicaSeparator = "::"
 
     [[partialRemediationEntityTypes.GPU_UUID.devices]]

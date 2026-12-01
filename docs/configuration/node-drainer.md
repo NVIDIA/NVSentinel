@@ -112,7 +112,7 @@ global:
   partialRemediationEntityTypes:
     GPU_UUID:
       devices:
-        - resourceNames: ["nvidia.com/gpu", "nvidia.com/pgpu"]
+        - resourceNames: ["nvidia.com/gpu", "nvidia.com/pgpu", "nvidia.com/gpu.shared"]
           replicaSeparator: "::"
         - driver: gpu.nvidia.com
           deviceClasses: ["gpu.nvidia.com"]
@@ -167,14 +167,16 @@ global:
 
 With GPU sharing in the NVIDIA device plugin, time-slicing or MPS, the plugin reports each replica of a GPU as `<uuid>::<replica>`, such as `GPU-aaaa::0` and `GPU-aaaa::1`. Health events name the GPU by its UUID, `GPU-aaaa`. The default entry sets `replicaSeparator: "::"`, so the pod device mapper records only the part before the first `::`. A partial drain for `GPU-aaaa` then evicts every pod that uses a replica of that GPU.
 
-With `renameByDefault: true` in the sharing configuration of the device plugin, shared GPUs are advertised under a renamed resource, `nvidia.com/gpu.shared`, which the default entry does not list. The mapper does not record pods that request it, and a partial drain does not evict them. List the renamed resource in the same entry as `nvidia.com/gpu`, so that it gets the same `replicaSeparator`. Helm replaces a list instead of merging it, so repeat the other entries:
+With `renameByDefault: true`, the NVIDIA device plugin advertises shared GPUs as `nvidia.com/gpu.shared`. The default device-plugin entry includes this resource.
+
+If you use a custom name for shared GPUs, add it to the same device-plugin entry. The custom name then uses the same `replicaSeparator`. Helm replaces the `devices` list when you override it. Include the DRA entry in the override to keep it.
 
 ```yaml
 global:
   partialRemediationEntityTypes:
     GPU_UUID:
       devices:
-        - resourceNames: ["nvidia.com/gpu", "nvidia.com/pgpu", "nvidia.com/gpu.shared"]
+        - resourceNames: ["nvidia.com/gpu", "nvidia.com/pgpu", "nvidia.com/gpu.shared", "example.com/gpu.shared"]
           replicaSeparator: "::"
         - driver: gpu.nvidia.com
           deviceClasses: ["gpu.nvidia.com"]
@@ -183,8 +185,6 @@ global:
 ```
 
 A resource name can have only one `replicaSeparator`. Set it only for a device plugin that adds such a suffix. For a plugin whose IDs contain the separator as part of the device ID, leave it empty, which records the IDs as they are. DRA entries cannot set it.
-
-After an upgrade to a chart with this setting, a pod keeps the IDs with the replica suffix in its annotation until the mapper on its node finishes a poll. Until then, a partial drain finds no pod that uses a shared GPU, as before the upgrade.
 
 #### Changing entityValueAttribute
 
@@ -305,7 +305,7 @@ node-drainer:
   drainGPUPods: false
 ```
 
-The node-drainer detects GPU resource requests through device annotations added to pods by the pod device mapper. Pods with device annotations are identified as GPU workloads and eligible for eviction. A pod without the annotation is also a GPU workload if it requests a device of any entity type in [`global.partialRemediationEntityTypes`](#partial-drain), through a container limit for one of its `resourceNames` or a DRA ResourceClaim for one of its `deviceClasses`. By default, these are `nvidia.com/gpu` and `nvidia.com/pgpu` container limits, and the `gpu.nvidia.com` DeviceClass. If the node-drainer cannot read a ResourceClaim, the drain stops and retries.
+The node-drainer detects GPU resource requests through device annotations added to pods by the pod device mapper. Pods with device annotations are identified as GPU workloads and eligible for eviction. A pod without the annotation is also a GPU workload if it requests a device of any entity type in [`global.partialRemediationEntityTypes`](#partial-drain), through a container limit for one of its `resourceNames` or a DRA ResourceClaim for one of its `deviceClasses`. The default container limits are `nvidia.com/gpu`, `nvidia.com/pgpu` and `nvidia.com/gpu.shared`. The default DeviceClass is `gpu.nvidia.com`. If the node-drainer cannot read a ResourceClaim, the drain stops and retries.
 
 The pod device mapper adds device annotations to pods that request GPU resources. The annotations have this format:
 
