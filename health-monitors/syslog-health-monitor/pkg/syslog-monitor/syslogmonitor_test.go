@@ -2180,3 +2180,84 @@ func TestGPUFallenOffSuppressionNeedsXIDCheck(t *testing.T) {
 		})
 	}
 }
+
+// TestGPUFallenOff_AfterAnotherXID_IsStillReported runs the XID check and the GPU fallen off
+// check over the same journal. The XID check reports XID 79 as fatal, so the fallen off the
+// bus line after it is a duplicate. It reports XID 45 as not fatal, so the fallen off the bus
+// line after that one is the only fatal report for the GPU.
+func TestGPUFallenOff_AfterAnotherXID_IsStillReported(t *testing.T) {
+	// The driver logs this when it probes a GPU that does not answer. It logs no XID 79 with it.
+	fallenLine := "NVRM: The NVIDIA GPU 0000:b3:00.0\n" +
+		"NVRM: (PCI ID: 10de:2330) installed in this system has\n" +
+		"NVRM: fallen off the bus and is not responding to commands."
+
+	for _, tc := range []struct {
+		name            string
+		xidLine         string
+		wantFatalChecks []string
+	}{
+		{
+			name:            "after XID 79",
+			xidLine:         "NVRM: Xid (PCI:0000:b3:00): 79, pid='<unknown>', name=<unknown>, GPU has fallen off the bus.",
+			wantFatalChecks: []string{XIDErrorCheck},
+		},
+		{
+			name:            "after XID 45",
+			xidLine:         "NVRM: Xid (PCI:0000:b3:00): 45, pid=4242, name=python3, Ch 00000010",
+			wantFatalChecks: []string{GPUFallenOffCheck},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			stateFilePath := filepath.Join(dir, "state.json")
+			checks := []CheckDefinition{
+				{Name: XIDErrorCheck, JournalPath: "/journal/" + XIDErrorCheck},
+				{Name: GPUFallenOffCheck, JournalPath: "/journal/" + GPUFallenOffCheck},
+			}
+
+			// On a node every check reads the same kernel journal with its own cursor.
+			mockFactory := NewMockJournalFactory()
+			for _, check := range checks {
+				mockFactory.JournalsByPath[check.JournalPath] = &MockJournal{
+					Entries: []MockJournalEntry{
+						{Message: "kernel: an earlier line", Cursor: "cursor-0"},
+						{Message: tc.xidLine, Cursor: "cursor-1"},
+						{Message: fallenLine, Cursor: "cursor-2"},
+					},
+					CurrentPosition: -1,
+				}
+			}
+
+			bootID, _ := fetchCurrentBootID()
+			stateData, err := json.Marshal(syslogMonitorState{
+				Version:           stateFileVersion,
+				BootID:            bootID,
+				CheckLastCursors:  map[string]string{XIDErrorCheck: "cursor-0", GPUFallenOffCheck: "cursor-0"},
+				BootStartScanDone: true,
+			})
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(stateFilePath, stateData, 0o600))
+
+			client := &mockPlatformConnectorClient{}
+			sm, err := NewSyslogMonitorWithFactory(TEST_NODE, checks, client,
+				TEST_AGENT, TEST_COMPONENT, "60s", stateFilePath, mockFactory,
+				"", filepath.Join(dir, "metadata.json"), pb.ProcessingStrategy_EXECUTE_REMEDIATION,
+				"", "", nil, "tcp://test", 30*time.Minute)
+			require.NoError(t, err)
+			require.NoError(t, sm.Run(context.Background()))
+
+			var fatalChecks []string
+
+			for _, batch := range client.RecordedHealthEvents {
+				for _, event := range batch.GetEvents() {
+					if event.GetIsFatal() && !event.GetIsHealthy() {
+						fatalChecks = append(fatalChecks, event.GetCheckName())
+					}
+				}
+			}
+
+			assert.Equal(t, tc.wantFatalChecks, fatalChecks,
+				"one fatal health event must report that GPU 0000:b3:00.0 is off the bus")
+		})
+	}
+}
