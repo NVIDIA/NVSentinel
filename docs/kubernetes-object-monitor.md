@@ -24,7 +24,7 @@ The monitor uses policies that you define:
 1. **Watch resources**: Uses Kubernetes controllers to watch specified resource types (for example, Nodes, Pods, Jobs, and CRDs)
 2. **Evaluate health state**: Evaluates CEL expressions against resource state
 3. **Detect unhealthy state**: When a CEL expression evaluates to **true**, the monitor considers the resource unhealthy and generates an unhealthy health event
-4. **Detect recovery**: When a CEL expression evaluates to **false**, the monitor considers the resource healthy and automatically sends a healthy health event
+4. **Detect recovery**: When a CEL expression evaluates to **false**, the monitor considers the resource healthy and automatically sends a healthy health event. A policy can set `recoveryPredicate` to require an additional condition before the monitor sends the healthy health event
 5. **Map to nodes**: Associates the health event with a specific node, with CEL expressions
 6. **Publish events**: Sends health events to Platform Connectors, so that the NVSentinel core modules process them
 
@@ -118,6 +118,18 @@ Available variables in predicates:
 - `resource`: The Kubernetes resource that the monitor evaluates
 - `now`: Current timestamp
 - `lookup(version, kind, namespace, name)`: Fetch related resources
+
+#### Recovery Predicate (Optional)
+```yaml
+recoveryPredicate:
+  expression: |
+    # CEL expression evaluated after a matched resource's predicate turns false
+    # When true: healthy event is sent
+    # When false: the match is kept and no event is sent
+    "recovery.example.com/verified" in resource.metadata.annotations
+```
+
+Some sources report a fault once and later reset their signal without checking whether the fault was repaired. For example, an NPD `SystemLogMonitor` condition stays `True` until NPD restarts, and the restart sets it back to `False`. Without `recoveryPredicate`, KOM reads that reset as a recovery. With it, the match is kept until the recovery predicate is true or the resource is deleted. The match is saved in the node annotation, so it survives a monitor restart. The recovery predicate uses the same variables as the predicate, and the cache keeps the fields it reads.
 
 #### Node Association (Optional)
 

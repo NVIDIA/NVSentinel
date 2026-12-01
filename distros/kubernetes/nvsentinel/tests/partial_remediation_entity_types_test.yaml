@@ -31,7 +31,7 @@ tests:
           pattern: '\n\[partialRemediationEntityTypes\]\n  \[partialRemediationEntityTypes\.GPU_UUID\]\n    scopedActions = \["COMPONENT_RESET"\]\n'
       - matchRegex:
           path: data["config.toml"]
-          pattern: '\[\[partialRemediationEntityTypes\.GPU_UUID\.devices\]\]\n +resourceNames = \["nvidia\.com/gpu", "nvidia\.com/pgpu"\]\n'
+          pattern: '\[\[partialRemediationEntityTypes\.GPU_UUID\.devices\]\]\n +replicaSeparator = "::"\n +resourceNames = \["nvidia\.com/gpu", "nvidia\.com/pgpu", "nvidia\.com/gpu\.shared"\]\n'
       - matchRegex:
           path: data["config.toml"]
           pattern: '\[\[partialRemediationEntityTypes\.GPU_UUID\.devices\]\]\n +deviceClasses = \["gpu\.nvidia\.com"\]\n +driver = "gpu\.nvidia\.com"\n +entityValueAttribute = "uuid"\n'
@@ -294,6 +294,22 @@ tests:
       - failedTemplate:
           errorMessage: Device name gpu.nvidia.com is listed under both GPU_SERIAL and GPU_UUID. The pod device annotation does not record the entity type, so a device name can belong to only one entity type.
 
+  - it: fails for a driver with two entityValueAttribute values
+    template: templates/partial-remediation-entity-types-validation.yaml
+    set:
+      global.partialRemediationEntityTypes.GPU_UUID:
+        devices:
+          - driver: gpu.nvidia.com
+            deviceClasses: ["gpu.nvidia.com"]
+            entityValueAttribute: uuid
+          - driver: gpu.nvidia.com
+            deviceClasses: ["mig.nvidia.com"]
+            entityValueAttribute: serial
+        scopedActions: ["COMPONENT_RESET"]
+    asserts:
+      - failedTemplate:
+          errorMessage: global.partialRemediationEntityTypes.GPU_UUID lists driver gpu.nvidia.com with entityValueAttribute uuid and serial. A driver can have only one.
+
   - it: fails for a DeviceClass under two entity types
     template: templates/partial-remediation-entity-types-validation.yaml
     set:
@@ -316,3 +332,30 @@ tests:
     asserts:
       - hasDocuments:
           count: 0
+
+  - it: fails for a replicaSeparator on a DRA entry
+    template: templates/partial-remediation-entity-types-validation.yaml
+    set:
+      global.partialRemediationEntityTypes.ACCEL_SERIAL:
+        devices:
+          - driver: accel.example.com
+            deviceClasses: ["accel.example.com"]
+            entityValueAttribute: serial
+            replicaSeparator: "::"
+        scopedActions: ["accel-reset"]
+    asserts:
+      - failedTemplate:
+          errorMessage: global.partialRemediationEntityTypes.ACCEL_SERIAL.devices[0] is a DRA entry. replicaSeparator applies only to an entry with resourceNames.
+
+  - it: fails for a resource name with two replicaSeparator values
+    template: templates/partial-remediation-entity-types-validation.yaml
+    set:
+      global.partialRemediationEntityTypes.GPU_UUID:
+        devices:
+          - resourceNames: ["nvidia.com/gpu"]
+            replicaSeparator: "::"
+          - resourceNames: ["nvidia.com/gpu"]
+        scopedActions: ["COMPONENT_RESET"]
+    asserts:
+      - failedTemplate:
+          errorMessage: Resource name nvidia.com/gpu is listed with replicaSeparator "::" and "". A resource name can have only one.

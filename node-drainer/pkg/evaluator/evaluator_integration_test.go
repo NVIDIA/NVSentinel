@@ -215,6 +215,20 @@ func TestEvaluator_IsNodeAlreadyDrained(t *testing.T) {
 			expectedIsAlreadyDrained: false,
 		},
 		{
+			name:     "Node not drained: the earlier event is no longer in the store",
+			nodeName: "test-node",
+			annotationHealthEvents: []*protos.HealthEvent{
+				{
+					Id: "68ba1f82edf24b925c99cce8",
+				},
+			},
+			healthEventsFromStore:    [][]datastore.HealthEventWithStatus{{}},
+			partialDrainEnabled:      true,
+			expectError:              false,
+			expectedErrMessage:       "",
+			expectedIsAlreadyDrained: false,
+		},
+		{
 			name:     "Multiple events returned from FindHealthEventsByQuery",
 			nodeName: "test-node",
 			annotationHealthEvents: []*protos.HealthEvent{
