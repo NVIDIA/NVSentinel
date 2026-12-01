@@ -16,6 +16,7 @@ package evaluator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/drain"
+	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
@@ -37,6 +39,16 @@ import (
 
 const (
 	customDrainPollInterval = 30 * time.Second
+)
+
+// The node state label values an AlreadyDrained result moves to drain-succeeded. A drain CR that completed
+// replaces draining, or quarantined when the draining write did not land. DrainOverrides.Skip drains nothing,
+// so it replaces only quarantined: a draining label there belongs to the drain of another event.
+var (
+	customDrainCompletedFrom = []statemanager.NVSentinelStateLabelValue{
+		statemanager.QuarantinedLabelValue, statemanager.DrainingLabelValue,
+	}
+	drainSkippedFrom = []statemanager.NVSentinelStateLabelValue{statemanager.QuarantinedLabelValue}
 )
 
 // DrainScope distinguishes a whole-node drain from one scoped to a single entity. It is used
@@ -114,7 +126,11 @@ func checkPreconditions(ctx context.Context, healthEvent model.HealthEventWithSt
 		slog.InfoContext(ctx, "DrainOverrides.Skip is true, skipping drain for node",
 			"node", nodeName)
 
-		return &DrainActionResult{Action: ActionMarkAlreadyDrained, Status: model.AlreadyDrained}
+		return &DrainActionResult{
+			Action:             ActionMarkAlreadyDrained,
+			Status:             model.AlreadyDrained,
+			DrainSucceededFrom: drainSkippedFrom,
+		}
 	}
 
 	return nil
@@ -131,25 +147,11 @@ func (e *NodeDrainEvaluator) EvaluateEventWithDatabase(ctx context.Context, heal
 	nodeName := healthEvent.HealthEvent.NodeName
 	statusStr := healthEvent.HealthEventStatus.NodeQuarantined
 
+	// The event has no entity for its scoped action. Return the error so the queue retries the event with
+	// backoff: a fix to scopedActions lets the drain continue. A terminal Failed status would end the drain.
 	partialDrainEntity, err := e.eventDrainScope(healthEvent)
 	if err != nil {
-		slog.ErrorContext(ctx, "Failed to check if node should be partially drained",
-			"node", nodeName,
-			"error", err)
-
-		_, span := tracing.StartSpan(ctx, "node_drainer.evaluate_event")
-		defer span.End()
-
-		tracing.RecordError(span, err)
-		span.SetAttributes(
-			attribute.String("node_drainer.error.type", "partial_drain_check_failed"),
-			attribute.String("node_drainer.error.message", err.Error()),
-		)
-
-		return &DrainActionResult{
-			Action: ActionUpdateStatus,
-			Status: model.StatusFailed,
-		}, nil
+		return nil, fmt.Errorf("failed to find the partial drain entity for node %s: %w", nodeName, err)
 	}
 
 	result := e.handleAlreadyQuarantined(ctx, statusStr, healthEvent, partialDrainEntity, healthEventStore)
@@ -177,7 +179,8 @@ func (e *NodeDrainEvaluator) eventDrainScope(healthEvent model.HealthEventWithSt
 		return recorded.GetScope(), nil
 	}
 
-	return drain.PartialDrainEntity(healthEvent.HealthEvent, e.config.PartialDrainEnabled)
+	return drain.PartialDrainEntity(healthEvent.HealthEvent, e.config.PartialDrainEnabled,
+		e.config.PartialRemediationEntityTypes)
 }
 
 // selectDrainMethod chooses BuiltIn or Custom for this event. A new decision carries the
@@ -261,7 +264,7 @@ func (e *NodeDrainEvaluator) countRecordedDrainGuard(ctx context.Context, nodeNa
 // recordAndEvaluateNewDecision stores a new decision, then returns the drain action for it.
 // The built-in checks can force-delete pods past their deadline, so they run only after the store.
 // The custom drain checks only read; they run first so that an event whose node the CR of another
-// event has already drained is marked AlreadyDrained and gets no decision. The completed CR of
+// event has already drained is marked AlreadyDrained and records only its scope. The completed CR of
 // this event still gets the Custom decision. That CR has no record when its drain started before
 // node-drainer recorded decisions.
 func (e *NodeDrainEvaluator) recordAndEvaluateNewDecision(ctx context.Context, decision *protos.DrainDecision,
@@ -278,8 +281,14 @@ func (e *NodeDrainEvaluator) recordAndEvaluateNewDecision(ctx context.Context, d
 	}
 
 	action, err := e.evaluateCustomDrain(ctx, healthEvent, partialDrainEntity)
-	if err != nil || action == nil || action.drainedByOtherCR {
+	if err != nil || action == nil {
 		return action, err
+	}
+
+	if action.drainedByOtherCR {
+		action.DrainDecision = &protos.DrainDecision{Scope: partialDrainEntity}
+
+		return action, nil
 	}
 
 	if err := storeDrainDecision(ctx, recordDecision, decision, nodeName); err != nil {
@@ -391,13 +400,26 @@ func (e *NodeDrainEvaluator) handleAlreadyQuarantined(ctx context.Context, statu
 	}
 
 	if isDrained {
-		return &DrainActionResult{
-			Action: ActionMarkAlreadyDrained,
-			Status: model.AlreadyDrained,
-		}
+		return coveredDrainResult(healthEvent, partialDrainEntity)
 	}
 
 	return nil
+}
+
+// coveredDrainResult marks the event AlreadyDrained and, when it has no record yet, carries the
+// scope to store. A nil scope is a drain of the full node. An event that already has a record
+// keeps that record.
+func coveredDrainResult(healthEvent model.HealthEventWithStatus, partialDrainEntity *protos.Entity) *DrainActionResult {
+	result := &DrainActionResult{
+		Action: ActionMarkAlreadyDrained,
+		Status: model.AlreadyDrained,
+	}
+
+	if healthEvent.HealthEventStatus.GetDrainDecision() == nil {
+		result.DrainDecision = &protos.DrainDecision{Scope: partialDrainEntity}
+	}
+
+	return result
 }
 
 // evaluateUserNamespaceActions selects the next drain action using pod policies
@@ -599,6 +621,7 @@ func isTerminalStatus(status model.Status) bool {
 func (e *NodeDrainEvaluator) evaluateCustomDrain(ctx context.Context, healthEvent model.HealthEventWithStatus,
 	partialDrainEntity *protos.Entity) (*DrainActionResult, error) {
 	nodeName := healthEvent.HealthEvent.NodeName
+	// HealthEvent.Id holds the record ID here. ProcessEventGeneric sets it.
 	eventID := healthEvent.HealthEvent.Id
 
 	if eventID == "" {
@@ -663,9 +686,10 @@ func (e *NodeDrainEvaluator) evaluateCustomDrain(ctx context.Context, healthEven
 				"node", nodeName)
 
 			return &DrainActionResult{
-				Action:           ActionMarkAlreadyDrained,
-				Status:           model.AlreadyDrained,
-				drainedByOtherCR: true,
+				Action:             ActionMarkAlreadyDrained,
+				Status:             model.AlreadyDrained,
+				DrainSucceededFrom: customDrainCompletedFrom,
+				drainedByOtherCR:   true,
 			}, nil
 		}
 
@@ -704,8 +728,9 @@ func (e *NodeDrainEvaluator) evaluateCustomDrain(ctx context.Context, healthEven
 	)
 
 	return &DrainActionResult{
-		Action: ActionMarkAlreadyDrained,
-		Status: model.AlreadyDrained,
+		Action:             ActionMarkAlreadyDrained,
+		Status:             model.AlreadyDrained,
+		DrainSucceededFrom: customDrainCompletedFrom,
 	}, nil
 }
 
@@ -824,6 +849,14 @@ func (e *NodeDrainEvaluator) isNodeAlreadyDrained(ctx context.Context, currentEv
 
 	alreadyDrained, err := drain.IsNodeDrained(ctx, healthEventStore, nodeName, events, currentEventId,
 		currentPartialDrainEntity, e.config.PartialDrainEnabled)
+	if errors.Is(err, drain.ErrHealthEventNotFound) {
+		// The earlier events that are gone cannot show a drain, so the current event drains the node.
+		slog.WarnContext(ctx, "Earlier health event of the quarantine is no longer in the datastore, draining for "+
+			"the current event", "node", nodeName, "error", err)
+
+		return false, true, nil
+	}
+
 	if err != nil {
 		return false, true, err
 	}
@@ -831,11 +864,27 @@ func (e *NodeDrainEvaluator) isNodeAlreadyDrained(ctx context.Context, currentEv
 	return alreadyDrained, true, nil
 }
 
+// ScopeForEvent reports the drain scope for a metric label. A recorded decision wins, so a change
+// to partialDrainEnabled does not relabel a drain that already happened. A nil decision is derived.
+func ScopeForEvent(decision *protos.DrainDecision, healthEvent *protos.HealthEvent,
+	partialDrainEnabled bool, entityTypes model.PartialRemediationEntityTypes) (DrainScope, *protos.Entity) {
+	if decision != nil {
+		if scope := decision.GetScope(); scope != nil {
+			return DrainScopePartial, scope
+		}
+
+		return DrainScopeFull, nil
+	}
+
+	return DrainScopeFor(healthEvent, partialDrainEnabled, entityTypes)
+}
+
 // DrainScopeFor reports whether the event drains the whole node or a single entity, and the
 // entity when the drain is partial. Callers need both, so returning them together keeps the
 // scope label and the entity from being derived independently and drifting apart.
-func DrainScopeFor(healthEvent *protos.HealthEvent, partialDrainEnabled bool) (DrainScope, *protos.Entity) {
-	entity, err := drain.PartialDrainEntity(healthEvent, partialDrainEnabled)
+func DrainScopeFor(healthEvent *protos.HealthEvent, partialDrainEnabled bool,
+	entityTypes model.PartialRemediationEntityTypes) (DrainScope, *protos.Entity) {
+	entity, err := drain.PartialDrainEntity(healthEvent, partialDrainEnabled, entityTypes)
 	if err != nil || entity == nil {
 		return DrainScopeFull, nil
 	}

@@ -210,12 +210,18 @@ global:
   gpuDraEnabled: false
 
   # SELinux options for the pods that share host directories without running
-  # privileged: platform-connectors, syslog-health-monitor and
-  # nic-health-monitor. Privileged pods already run as spc_t.
+  # privileged: platform-connectors, gpu-health-monitor, syslog-health-monitor,
+  # nic-health-monitor and pod-device-mapper; the modules that publish through
+  # the platform-connector socket (csp-health-monitor, health-events-analyzer,
+  # kubernetes-object-monitor, lifecycle-manager, nvcre-certification-monitor,
+  # slurm-drain-monitor); and, when auditLogging is enabled, the modules that
+  # write audit logs to the node. Privileged pods already run as spc_t.
   # On SELinux-enforcing nodes with RKE2 SELinux support (the default for RKE2
   # RPM installs on SLES 16 and RHEL), container_t is denied the shared host
-  # paths (/var/run/nvsentinel, the NIC monitor state directories), so the
-  # platform-connector socket is never created and no monitor can publish.
+  # paths (/var/run/nvsentinel, /var/log/nvsentinel, the NIC monitor state
+  # directories, the kubelet pod-resources socket), so the platform-connector
+  # socket is never created or cannot be reached, the audit log directory
+  # cannot be prepared, and pod-device-mapper exits.
   # Set {type: spc_t} on those nodes. Empty (default) renders nothing.
   seLinuxOptions: {}
 
@@ -487,6 +493,14 @@ platformConnector:
       #   override:
       #     isFatal: false
       #     recommendedAction: "CONTACT_SUPPORT"
+      #
+      # Example rule - send a fault to a custom action. Set both fields; the name must have an
+      # entry in fault-remediation's maintenance.actions:
+      # - name: "nvlink-to-hardware-repair"
+      #   when: 'event.checkName == "GpuNvlinkWatch" && event.isFatal == true'
+      #   override:
+      #     recommendedAction: "CUSTOM"
+      #     customRecommendedAction: "hardware-repair"
 
   # The deployment platform connector (central Deployment, experimental). See
   # docs/configuration/platform-connectors.md#deployment-platform-connector.
@@ -1162,6 +1176,26 @@ kubernetes-object-monitor:
   # Where health events go: socket or deployment. See docs/configuration/platform-connectors.md.
   publishTo: socket
 
+  # Policies are defined in charts/kubernetes-object-monitor/values.yaml and
+  # values-npd-remediation.yaml. Setting this list replaces the defaults. Each
+  # policy may set recoveryPredicate: when its predicate stops matching, the
+  # resource is reported healthy only once this CEL expression is also true;
+  # until then the match is kept. See docs/configuration/kubernetes-object-monitor.md.
+  # policies:
+  #   - name: NPDXfsShutdown
+  #     ...
+  #     predicate:
+  #       expression: |
+  #         resource.status.conditions.exists(c,
+  #           c.type == "XfsShutdown" && c.status != "False")
+  #     recoveryPredicate:
+  #       expression: |
+  #         "recovery.nvsentinel.nvidia.com/npd-xfs-shutdown" in resource.metadata.annotations &&
+  #         resource.status.conditions.exists(c,
+  #           c.type == "XfsShutdown" && c.status == "False" &&
+  #           timestamp(string(resource.metadata.annotations["recovery.nvsentinel.nvidia.com/npd-xfs-shutdown"])) ==
+  #             timestamp(c.lastTransitionTime))
+
 ################################################################################
 # NVCRE-CERTIFICATION-MONITOR CONFIGURATION
 #
@@ -1233,6 +1267,12 @@ gpu-health-monitor:
     # GpuDcgmConnectivityFailure with CONTACT_SUPPORT regardless of this setting.
     # Set to false only after validating embedded-mode detections on your fleet.
     probeStoreOnly: true
+
+    # Dry-run for NVSwitch health events. While true every event whose entity is
+    # an NVSwitch is persisted/exported but kept out of remediation, whichever
+    # DCGM watch reported it. Set to false to give NVSwitch events the same
+    # processing strategy as GPU events from the same check.
+    nvswitchStoreOnly: true
 
   # DCGM connection lifecycle configuration
   dcgmConnectivity:
@@ -1360,8 +1400,9 @@ gpu-health-monitor:
 # LABELER CONFIGURATION
 #
 # Labels nodes based on their capabilities and features.
-# Currently detects: Kata Containers support
-# Runs as Deployment to label all nodes in the cluster.
+# Runs two Deployments that label all nodes in the cluster:
+#   - labeler: Kata Containers support and device counts.
+#   - nvidia-labeler: DCGM version and NVIDIA driver, from the DCGM and driver pods.
 ################################################################################
 labeler:
   # Number of replicas for the labeler deployment
@@ -1380,6 +1421,16 @@ labeler:
     repository: ghcr.io/nvidia/nvsentinel/labeler
     pullPolicy: IfNotPresent
     tag: ""
+
+  # The NVIDIA labeler. The GPU, syslog and NIC health monitors and metadata-collector
+  # select nodes on its labels, so the chart refuses enabled: false while one of them
+  # is enabled.
+  nvidiaLabeler:
+    enabled: true
+    image:
+      repository: ghcr.io/nvidia/nvsentinel/nvidia-labeler
+      pullPolicy: IfNotPresent
+      tag: ""
 
   podAnnotations: {}
 
@@ -1401,22 +1452,22 @@ labeler:
   # Leave empty to only check default label
   kataLabelOverride: ""
 
-  # Pre-installed driver configuration
-  # When enabled, the labeler sets nvsentinel.dgxc.nvidia.com/driver.installed=true
+  # Pre-installed driver configuration (nvidia-labeler)
+  # When enabled, nvidia-labeler sets nvsentinel.dgxc.nvidia.com/driver.installed=true
   # on all nodes with nvidia.com/gpu.present=true, skipping driver pod detection.
   assumeDriverInstalled: false
 
-  # DCGM pod discovery
+  # DCGM pod discovery (nvidia-labeler)
   # Comma-separated values of the `app` pod label used to find the DCGM pod on each node.
   # The default matches both the classic GPU Operator DCGM DaemonSet (nvidia-dcgm) and the
   # GPUCluster/DRA-mode one (nvidia-dcgm-dra).
   dcgmAppLabel: "nvidia-dcgm,nvidia-dcgm-dra"
 
-  # Driver pod discovery
+  # Driver pod discovery (nvidia-labeler)
   # Value of the `app` pod label used to find the GPU Operator driver pod on each node.
   driverAppLabel: "nvidia-driver-daemonset"
 
-  # GKE driver installer discovery
+  # GKE driver installer discovery (nvidia-labeler)
   # Value of the `k8s-app` pod label used to find the GKE driver installer pod on each node.
   gkeInstallerAppLabel: "nvidia-driver-installer"
 
@@ -1704,6 +1755,10 @@ janitor:
       
       # Write a reboot attribution message to the node's syslog before rebooting
       writeSyslog: false
+      
+      # PriorityClass for the reboot Job's pod (optional), e.g. system-node-critical so the
+      # kubelet admits the pod on a node under DiskPressure. Empty sets no priority class.
+      rebootJobPriorityClassName: ""
     
     # AWS-specific configuration (only needed when provider=aws)
     aws:
@@ -1727,7 +1782,7 @@ janitor:
       
       # Setup steps for AWS:
       # 1. Create IAM role with trust relationship to OIDC provider
-      # 2. Attach policy with ec2:RebootInstances permission
+      # 2. Attach policy with ec2:RebootInstances and ec2:TerminateInstances permissions
       # 3. Annotate service account with role ARN
       # 4. Janitor pods will use IRSA to assume the role
     

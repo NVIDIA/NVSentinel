@@ -20,12 +20,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
@@ -55,9 +57,21 @@ const (
 	drainDecisionKey = "healtheventstatus.draindecision"
 )
 
+// errDrainDecisionAlreadyRecorded means another writer stored the decision first.
+// The status update did not match, so the queue retries and follows the stored record.
+var errDrainDecisionAlreadyRecorded = errors.New("drain decision already recorded")
+
+// builtInDrainCoveredFrom lists the node state label values that move to drain-succeeded when an event that recorded
+// the built-in drain is covered by the completed drain of another event.
+var builtInDrainCoveredFrom = []statemanager.NVSentinelStateLabelValue{
+	statemanager.QuarantinedLabelValue, statemanager.DrainingLabelValue,
+}
+
 type eventStatus struct {
 	status    model.Status
 	createdAt time.Time
+	// builtInDrain is set once the event drains the node with the built-in drain. See markDrainSucceeded.
+	builtInDrain bool
 }
 
 type eventStatusMap map[string]eventStatus
@@ -392,7 +406,9 @@ func (r *Reconciler) ProcessEventGeneric(ctx context.Context,
 
 	eventID := utils.ExtractEventID(event)
 
-	if healthEventWithStatus.HealthEvent != nil && healthEventWithStatus.HealthEvent.Id == "" {
+	// The custom drain CR and the quarantine annotation entry of the event carry the record ID, not the id that the
+	// producer set, so HealthEvent.Id holds the record ID here. fault-quarantine replaces the id the same way.
+	if healthEventWithStatus.HealthEvent != nil {
 		if docID, err := utils.ExtractDocumentID(event); err == nil {
 			healthEventWithStatus.HealthEvent.Id = docID
 		}
@@ -517,16 +533,7 @@ func (r *Reconciler) recordNewDrainDecision(ctx context.Context, decision *proto
 		return fmt.Errorf("failed to extract document ID for drain decision: %w", err)
 	}
 
-	stored := &datastore.DrainDecision{
-		RuleSet:    decision.GetRuleSet(),
-		Method:     decision.GetMethod(),
-		Stopped:    decision.GetStopped(),
-		ReusedFrom: decision.GetReusedFrom(),
-	}
-
-	if scope := decision.GetScope(); scope != nil {
-		stored.Scope = &datastore.Entity{EntityType: scope.GetEntityType(), EntityValue: scope.GetEntityValue()}
-	}
+	stored := storedDrainDecision(decision)
 
 	filter := map[string]any{
 		fieldID:          documentID,
@@ -573,6 +580,22 @@ func (r *Reconciler) recordNewDrainDecision(ctx context.Context, decision *proto
 	return nil
 }
 
+// storedDrainDecision copies a proto decision into the store type, including a partial-drain scope.
+func storedDrainDecision(decision *protos.DrainDecision) *datastore.DrainDecision {
+	stored := &datastore.DrainDecision{
+		RuleSet:    decision.GetRuleSet(),
+		Method:     decision.GetMethod(),
+		Stopped:    decision.GetStopped(),
+		ReusedFrom: decision.GetReusedFrom(),
+	}
+
+	if scope := decision.GetScope(); scope != nil {
+		stored.Scope = &datastore.Entity{EntityType: scope.GetEntityType(), EntityValue: scope.GetEntityValue()}
+	}
+
+	return stored
+}
+
 func (r *Reconciler) executeAction(ctx context.Context, action *evaluator.DrainActionResult,
 	healthEvent model.HealthEventWithStatus, event datastore.Event, database queue.DataStore, eventID string) error {
 	r.updateDrainSessionTracing(ctx, action, healthEvent)
@@ -606,7 +629,7 @@ func (r *Reconciler) executeTerminalAction(ctx context.Context, action *evaluato
 		return r.executeSkip(ctx, nodeName, healthEvent, event, database)
 
 	case evaluator.ActionMarkAlreadyDrained:
-		return r.handleMarkAlreadyDrained(ctx, eventID, nodeName, healthEvent, event, database, action.Status)
+		return r.handleMarkAlreadyDrained(ctx, eventID, nodeName, healthEvent, event, database, action)
 
 	case evaluator.ActionUpdateStatus:
 		r.clearEventStatus(eventID, nodeName)
@@ -641,15 +664,20 @@ func (r *Reconciler) executeDrainAction(ctx context.Context, action *evaluator.D
 		return r.executeCustomDrain(ctx, action, healthEvent, event, database, action.PartialDrainEntity)
 
 	case evaluator.ActionEvictImmediate:
+		r.markBuiltInDrain(eventID, nodeName)
 		r.updateNodeDrainStatus(ctx, nodeName, &healthEvent, true)
+
 		return r.executeImmediateEviction(ctx, action, healthEvent, action.PartialDrainEntity)
 
 	case evaluator.ActionEvictWithTimeout:
+		r.markBuiltInDrain(eventID, nodeName)
 		r.updateNodeDrainStatus(ctx, nodeName, &healthEvent, true)
+
 		return r.executeTimeoutEviction(ctx, action, healthEvent, eventID, action.PartialDrainEntity)
 
 	case evaluator.ActionCheckCompletion:
 		slog.DebugContext(ctx, "Executing ActionCheckCompletion", "node", nodeName)
+		r.markBuiltInDrain(eventID, nodeName)
 		r.updateNodeDrainStatus(ctx, nodeName, &healthEvent, true)
 
 		return r.executeCheckCompletion(ctx, action, healthEvent, action.PartialDrainEntity)
@@ -692,10 +720,21 @@ func (r *Reconciler) setDrainScope(ds *queue.DrainSession, action *evaluator.Dra
 
 func (r *Reconciler) handleMarkAlreadyDrained(ctx context.Context, eventID, nodeName string,
 	healthEvent model.HealthEventWithStatus, event datastore.Event, database queue.DataStore,
-	status model.Status) error {
+	action *evaluator.DrainActionResult) error {
+	// An event that recorded the built-in drain ends here when the completed drain of another event covers it. That
+	// completed drain kept the node draining while this drain ran (see markDrainSucceeded), so this event moves the
+	// label and ends the draining state now. The recorded method, unlike the tracked state of the event, is still
+	// there when this pass is retried or node-drainer restarted.
+	if len(action.DrainSucceededFrom) == 0 &&
+		healthEvent.HealthEventStatus.GetDrainDecision().GetMethod() == model.DrainMethodBuiltIn {
+		covered := *action
+		covered.DrainSucceededFrom = builtInDrainCoveredFrom
+		action = &covered
+	}
+
 	r.clearEventStatus(eventID, nodeName)
 
-	err := r.executeMarkAlreadyDrained(ctx, healthEvent, event, database, status)
+	err := r.executeMarkAlreadyDrained(ctx, healthEvent, event, database, action)
 	if err == nil {
 		r.deleteCustomDrainCRIfEnabled(ctx, nodeName, event)
 	}
@@ -722,9 +761,9 @@ func (r *Reconciler) executeSkip(ctx context.Context,
 		podsEvictionStatus := healthEvent.HealthEventStatus.UserPodsEvictionStatus
 		podsEvictionStatus.Status = string(model.StatusSucceeded)
 
-		if err := r.updateNodeUserPodsEvictedStatus(ctx, database, event, healthEvent.HealthEvent,
+		if err := r.updateNodeUserPodsEvictedStatus(ctx, database, event, healthEvent,
 			podsEvictionStatus, nodeName,
-			metrics.DrainStatusCancelled); err != nil {
+			metrics.DrainStatusCancelled, nil); err != nil {
 			slog.ErrorContext(ctx, "Failed to update MongoDB status for unquarantined node",
 				"node", nodeName,
 				"error", err)
@@ -904,7 +943,8 @@ func (r *Reconciler) executeCheckCompletion(ctx context.Context, action *evaluat
 }
 
 func (r *Reconciler) executeMarkAlreadyDrained(ctx context.Context,
-	healthEvent model.HealthEventWithStatus, event datastore.Event, database queue.DataStore, status model.Status) error {
+	healthEvent model.HealthEventWithStatus, event datastore.Event, database queue.DataStore,
+	action *evaluator.DrainActionResult) error {
 	ctx, span := tracing.StartSpan(ctx, "node_drainer.execute_mark_already_drained")
 	defer span.End()
 
@@ -917,11 +957,80 @@ func (r *Reconciler) executeMarkAlreadyDrained(ctx context.Context,
 		return fmt.Errorf("missing UserPodsEvictionStatus for node %s", nodeName)
 	}
 
-	podsEvictionStatus := healthEvent.HealthEventStatus.UserPodsEvictionStatus
-	podsEvictionStatus.Status = string(status)
+	// The label moves before the status is stored, as in executeUpdateStatus: a failed write requeues the
+	// event, while a stored AlreadyDrained status is terminal and would leave the label behind.
+	if len(action.DrainSucceededFrom) > 0 {
+		if err := r.markDrainSucceeded(ctx, nodeName, action.DrainSucceededFrom); err != nil {
+			return err
+		}
+	}
 
-	return r.updateNodeUserPodsEvictedStatus(ctx, database, event, healthEvent.HealthEvent, podsEvictionStatus,
-		nodeName, metrics.DrainStatusSkipped)
+	podsEvictionStatus := healthEvent.HealthEventStatus.UserPodsEvictionStatus
+	podsEvictionStatus.Status = string(action.Status)
+
+	// An event that already has a record keeps it. A new scope-only note is written with the status.
+	var record *protos.DrainDecision
+	if healthEvent.HealthEventStatus.GetDrainDecision() == nil {
+		record = action.DrainDecision
+	}
+
+	return r.updateNodeUserPodsEvictedStatus(ctx, database, event, healthEvent, podsEvictionStatus,
+		nodeName, metrics.DrainStatusSkipped, record)
+}
+
+// markDrainSucceeded moves the node state label to drain-succeeded when it reads one of the given values.
+// A label another module has moved on, or removed, stays as it is. A deleted node has no label to move and
+// nothing left to drain, so its event is still marked AlreadyDrained.
+//
+// Unlike the cancellation path, this does not check newerDrainInProgress. That check counts every processed
+// event, including a later event that only waits on the completed CR, and such an event is marked covered once
+// this one is drained, so it would never move the label. On the custom path a later event creates no CR of its
+// own while this one exists. Only another event that runs the built-in drain keeps the node draining.
+func (r *Reconciler) markDrainSucceeded(ctx context.Context, nodeName string,
+	from []statemanager.NVSentinelStateLabelValue) error {
+	// The custom drain and the built-in drain can run on the node at the same time when its labels change between
+	// two events, because each event keeps the drain method it recorded. That built-in drain moves the label and
+	// ends the draining state when it completes, or when its next pass finds it covered by this drain
+	// (handleMarkAlreadyDrained).
+	if r.builtInDrainInProgress(nodeName) {
+		slog.InfoContext(ctx, "A built-in drain of the node is in progress, keeping its draining state",
+			"node", nodeName)
+
+		return nil
+	}
+
+	nodeModified, err := r.Config.StateManager.UpdateNVSentinelStateNodeLabelIfMatch(ctx, nodeName,
+		statemanager.DrainSucceededLabelValue, from...)
+	if err != nil && !apierrors.IsNotFound(err) {
+		slog.ErrorContext(ctx, "Failed to update node label",
+			"label", statemanager.DrainSucceededLabelValue,
+			"node", nodeName,
+			"nodeModified", nodeModified,
+			"error", err)
+		metrics.ProcessingErrors.WithLabelValues("label_update_error", nodeName).Inc()
+
+		span := tracing.SpanFromContext(ctx)
+		tracing.RecordError(span, err)
+		span.SetAttributes(
+			attribute.String("node_drainer.error.type", "label_update_error"),
+			attribute.String("node_drainer.error.message", err.Error()),
+		)
+
+		// An error after the label was written reports an unexpected transition, as in executeUpdateStatus, so the
+		// event goes on. Only a write that did not land is retried.
+		if !nodeModified {
+			return fmt.Errorf("failed to update node %s label to %s: %w", nodeName,
+				statemanager.DrainSucceededLabelValue, err)
+		}
+	}
+
+	// A result that may replace draining comes from a completed drain, so the node leaves the draining state
+	// whether or not the label moved.
+	if slices.Contains(from, statemanager.DrainingLabelValue) {
+		r.queueManager.ClearNodeDraining(nodeName)
+	}
+
+	return nil
 }
 
 func (r *Reconciler) executeCancelStatus(ctx context.Context,
@@ -941,8 +1050,8 @@ func (r *Reconciler) executeCancelStatus(ctx context.Context,
 	podsEvictionStatus := healthEvent.HealthEventStatus.UserPodsEvictionStatus
 	podsEvictionStatus.Status = string(status)
 
-	if err := r.updateNodeUserPodsEvictedStatus(ctx, database, event, healthEvent.HealthEvent, podsEvictionStatus,
-		nodeName, metrics.DrainStatusCancelled); err != nil {
+	if err := r.updateNodeUserPodsEvictedStatus(ctx, database, event, healthEvent, podsEvictionStatus,
+		nodeName, metrics.DrainStatusCancelled, nil); err != nil {
 		tracing.RecordError(span, err)
 		span.SetAttributes(
 			attribute.String("node_drainer.error.type", "update_cancel_status_error"),
@@ -1005,8 +1114,8 @@ func (r *Reconciler) executeUpdateStatus(ctx context.Context, healthEvent model.
 		r.queueManager.ClearNodeDraining(nodeName)
 	}
 
-	return r.updateNodeUserPodsEvictedStatus(ctx, database, event, healthEvent.HealthEvent, podsEvictionStatus,
-		nodeName, metrics.DrainStatusDrained)
+	return r.updateNodeUserPodsEvictedStatus(ctx, database, event, healthEvent, podsEvictionStatus,
+		nodeName, metrics.DrainStatusDrained, nil)
 }
 
 func (r *Reconciler) updateNodeDrainStatus(ctx context.Context,
@@ -1061,8 +1170,8 @@ func (r *Reconciler) updateNodeDrainStatus(ctx context.Context,
 }
 
 func (r *Reconciler) updateNodeUserPodsEvictedStatus(ctx context.Context, database queue.DataStore,
-	event datastore.Event, healthEvent *protos.HealthEvent, userPodsEvictionStatus *protos.OperationStatus,
-	nodeName string, drainStatus string) error {
+	event datastore.Event, healthEvent model.HealthEventWithStatus, userPodsEvictionStatus *protos.OperationStatus,
+	nodeName string, drainStatus string, record *protos.DrainDecision) error {
 	ctx, span := tracing.StartSpan(ctx, "node_drainer.update_user_pods_eviction_status")
 	defer span.End()
 	// Extract the document ID (preserving native type for MongoDB)
@@ -1095,9 +1204,12 @@ func (r *Reconciler) updateNodeUserPodsEvictedStatus(ctx context.Context, databa
 	}
 
 	filter := map[string]any{fieldID: documentID}
-	update := map[string]any{opSet: updateFields}
 
-	_, err = database.UpdateDocument(ctx, filter, update)
+	err = writeUserPodsEvictionStatus(ctx, database, filter, updateFields, record, nodeName)
+	if errors.Is(err, errDrainDecisionAlreadyRecorded) {
+		return err
+	}
+
 	if err != nil {
 		metrics.ProcessingErrors.WithLabelValues("update_status_error", nodeName).Inc()
 		tracing.RecordError(span, err)
@@ -1115,7 +1227,13 @@ func (r *Reconciler) updateNodeUserPodsEvictedStatus(ctx context.Context, databa
 		attribute.String("node_drainer.user_pods_eviction_status", string(userPodsEvictionStatus.Status)),
 	)
 
-	drainScope, partialEntity := evaluator.DrainScopeFor(healthEvent, r.Config.TomlConfig.PartialDrainEnabled)
+	metricDecision := record
+	if metricDecision == nil {
+		metricDecision = healthEvent.HealthEventStatus.GetDrainDecision()
+	}
+
+	drainScope, partialEntity := evaluator.ScopeForEvent(metricDecision, healthEvent.HealthEvent,
+		r.Config.TomlConfig.PartialDrainEnabled, r.Config.TomlConfig.PartialRemediationEntityTypes)
 
 	slog.InfoContext(ctx, "Health event status has been updated",
 		"documentID", documentID,
@@ -1128,6 +1246,51 @@ func (r *Reconciler) updateNodeUserPodsEvictedStatus(ctx context.Context, databa
 	}
 
 	return nil
+}
+
+// writeUserPodsEvictionStatus stores the eviction status and, when record is set, the drain
+// decision in one update. The decision matches only while none is stored.
+func writeUserPodsEvictionStatus(ctx context.Context, database queue.DataStore, filter, updateFields map[string]any,
+	record *protos.DrainDecision, nodeName string) error {
+	addNewDrainDecision(filter, updateFields, record)
+
+	result, err := database.UpdateDocument(ctx, filter, map[string]any{opSet: updateFields})
+	if err != nil {
+		return err
+	}
+
+	if !drainDecisionLostRace(record, result) {
+		return nil
+	}
+
+	slog.WarnContext(ctx, "Drain decision already recorded by another writer, requeueing to follow it",
+		"node", nodeName,
+		"scopeEntityType", record.GetScope().GetEntityType(),
+		"scopeEntityValue", record.GetScope().GetEntityValue())
+
+	return fmt.Errorf("drain decision for node %s already recorded, requeueing to follow it: %w",
+		nodeName, errDrainDecisionAlreadyRecorded)
+}
+
+// addNewDrainDecision adds a compare-and-set drain decision to the status update.
+// A nil record leaves the update as a status write only.
+func addNewDrainDecision(filter, updateFields map[string]any, record *protos.DrainDecision) {
+	if record == nil {
+		return
+	}
+
+	filter[drainDecisionKey] = nil
+	updateFields[drainDecisionKey] = storedDrainDecision(record)
+}
+
+// drainDecisionLostRace reports that the decision write matched no document.
+// That happens when another writer stored a decision first.
+func drainDecisionLostRace(record *protos.DrainDecision, result *client.UpdateResult) bool {
+	if record == nil {
+		return false
+	}
+
+	return result == nil || result.MatchedCount == 0
 }
 
 // observeEvictionDurationIfSucceeded observes eviction duration metric if status is succeeded and timestamp is present
@@ -1259,6 +1422,16 @@ func (r *Reconciler) isEventCancelled(
 	r.nodeEventsMapMu.Lock()
 	defer r.nodeEventsMapMu.Unlock()
 
+	// An event that fault-quarantine marked Cancelled in the datastore is cancelled. The
+	// cancellation in memory is lost at a restart, and the startup scan then queues the event
+	// with its stored Cancelled status. The worker also reads the event again before each
+	// pass, so a queued event whose memory mark was cleared still stops here.
+	if nodeQuarantinedStatus != nil && *nodeQuarantinedStatus == model.Cancelled {
+		r.trackCancelledEventLocked(eventID, nodeName, eventCreatedAt)
+
+		return true
+	}
+
 	// Don't apply node-level cancellation to UnQuarantined events themselves.
 	// UnQuarantined events must process normally to set userpodsevictionstatus=Succeeded
 	// so that FR can process them and clear remediation annotations.
@@ -1268,16 +1441,7 @@ func (r *Reconciler) isEventCancelled(
 	// Check node-level cancellation flag for non-UnQuarantined events
 	// (handles race condition where UnQuarantined arrives before Quarantined events are processed)
 	if !isUnQuarantinedEvent && nodeCancelled && eventAtOrBeforeCutoff(eventCreatedAt, cutoff) {
-		// Ensure the event is tracked so clearEventStatus can clean up the flag
-		eventsMap, exists := r.nodeEventsMap[nodeName]
-		if !exists {
-			eventsMap = make(eventStatusMap)
-			r.nodeEventsMap[nodeName] = eventsMap
-		}
-
-		if _, ok := eventsMap[eventID]; !ok {
-			eventsMap[eventID] = eventStatus{status: model.Cancelled, createdAt: eventCreatedAt}
-		}
+		r.trackCancelledEventLocked(eventID, nodeName, eventCreatedAt)
 
 		return true
 	}
@@ -1291,6 +1455,35 @@ func (r *Reconciler) isEventCancelled(
 	trackedEvent, eventExists := eventsMap[eventID]
 
 	return eventExists && trackedEvent.status == model.Cancelled
+}
+
+// trackCancelledEventLocked makes sure a cancelled event is tracked, so clearEventStatus can
+// clean up the flag. The caller holds nodeEventsMapMu.
+func (r *Reconciler) trackCancelledEventLocked(eventID string, nodeName string, eventCreatedAt time.Time) {
+	eventsMap, exists := r.nodeEventsMap[nodeName]
+	if !exists {
+		eventsMap = make(eventStatusMap)
+		r.nodeEventsMap[nodeName] = eventsMap
+	}
+
+	if _, ok := eventsMap[eventID]; !ok {
+		eventsMap[eventID] = eventStatus{status: model.Cancelled, createdAt: eventCreatedAt}
+	}
+}
+
+// newerDrainInProgress reports whether an event created after the given time is in progress on
+// the node.
+func (r *Reconciler) newerDrainInProgress(nodeName string, eventCreatedAt time.Time) bool {
+	r.nodeEventsMapMu.Lock()
+	defer r.nodeEventsMapMu.Unlock()
+
+	for _, trackedEvent := range r.nodeEventsMap[nodeName] {
+		if trackedEvent.status == model.StatusInProgress && trackedEvent.createdAt.After(eventCreatedAt) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func eventAtOrBeforeCutoff(eventCreatedAt time.Time, cutoff cancellationCutoff) bool {
@@ -1312,11 +1505,37 @@ func (r *Reconciler) markEventInProgress(
 	}
 
 	r.nodeEventsMap[nodeName][eventID] = eventStatus{
-		status:    model.StatusInProgress,
-		createdAt: eventCreatedAt,
+		status:       model.StatusInProgress,
+		createdAt:    eventCreatedAt,
+		builtInDrain: r.nodeEventsMap[nodeName][eventID].builtInDrain,
 	}
 
 	slog.DebugContext(ctx, "Event marked as in progress", "node", nodeName, "eventID", eventID)
+}
+
+// markBuiltInDrain records that the tracked event drains the node with the built-in drain.
+func (r *Reconciler) markBuiltInDrain(eventID string, nodeName string) {
+	r.nodeEventsMapMu.Lock()
+	defer r.nodeEventsMapMu.Unlock()
+
+	if trackedEvent, exists := r.nodeEventsMap[nodeName][eventID]; exists {
+		trackedEvent.builtInDrain = true
+		r.nodeEventsMap[nodeName][eventID] = trackedEvent
+	}
+}
+
+// builtInDrainInProgress reports whether an event in progress drains the node with the built-in drain.
+func (r *Reconciler) builtInDrainInProgress(nodeName string) bool {
+	r.nodeEventsMapMu.Lock()
+	defer r.nodeEventsMapMu.Unlock()
+
+	for _, trackedEvent := range r.nodeEventsMap[nodeName] {
+		if trackedEvent.status == model.StatusInProgress && trackedEvent.builtInDrain {
+			return true
+		}
+	}
+
+	return false
 }
 
 func (r *Reconciler) clearEventStatus(eventID string, nodeName string) {
@@ -1357,9 +1576,9 @@ func (r *Reconciler) handleCancelledEvent(ctx context.Context, nodeName string,
 	podsEvictionStatus := healthEvent.HealthEventStatus.UserPodsEvictionStatus
 	podsEvictionStatus.Status = string(model.Cancelled)
 
-	if err := r.updateNodeUserPodsEvictedStatus(ctx, database, event, healthEvent.HealthEvent,
+	if err := r.updateNodeUserPodsEvictedStatus(ctx, database, event, *healthEvent,
 		podsEvictionStatus, nodeName,
-		metrics.DrainStatusCancelled); err != nil {
+		metrics.DrainStatusCancelled, nil); err != nil {
 		slog.ErrorContext(ctx, "Failed to update MongoDB status for cancelled event",
 			"node", nodeName,
 			"error", err)
@@ -1374,7 +1593,12 @@ func (r *Reconciler) handleCancelledEvent(ctx context.Context, nodeName string,
 
 	r.deleteCustomDrainCRIfEnabled(ctx, nodeName, event)
 
-	if _, err := r.Config.StateManager.UpdateNVSentinelStateNodeLabel(ctx,
+	// The draining label and state belong to the node, not to one event. A newer event that is
+	// still draining the node keeps them, so only its own completion or cancellation clears them.
+	if r.newerDrainInProgress(nodeName, healthEvent.CreatedAt) {
+		slog.InfoContext(ctx, "A newer drain of the node is in progress, keeping its draining label",
+			"node", nodeName, "eventID", eventID)
+	} else if _, err := r.Config.StateManager.UpdateNVSentinelStateNodeLabel(ctx,
 		nodeName, statemanager.DrainingLabelValue, true); err != nil {
 		slog.ErrorContext(ctx, "Failed to remove draining label for cancelled event",
 			"node", nodeName,

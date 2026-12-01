@@ -58,6 +58,10 @@ spec:
       {{- if .Values.global.auditLogging.enabled }}
       securityContext:
         fsGroup: 65532
+        {{- with ((.Values.global).seLinuxOptions) }}
+        seLinuxOptions:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
       {{- end }}
       {{- if .Values.global.auditLogging.enabled }}
       initContainers:
@@ -106,6 +110,10 @@ spec:
             {{- if .Values.csp.generic.imagePullSecrets }}
             - name: GENERIC_REBOOT_IMAGE_PULL_SECRETS
               value: {{ .Values.csp.generic.imagePullSecrets | quote }}
+            {{- end }}
+            {{- if .Values.csp.generic.rebootJobPriorityClassName }}
+            - name: GENERIC_REBOOT_JOB_PRIORITY_CLASS_NAME
+              value: {{ .Values.csp.generic.rebootJobPriorityClassName | quote }}
             {{- end }}
             {{- end }}
             {{- if eq (lower (.Values.csp.provider | default "kind")) "label" }}

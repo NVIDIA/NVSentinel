@@ -26,6 +26,7 @@ BLACK_VERSION := $(shell $(YQ) '.linting.black' .versions.yaml)
 DEADCODE_VERSION := $(shell $(YQ) '.go_tools.deadcode' .versions.yaml)
 DOCKER_BUILDX_VERSION := $(shell $(YQ) '.container_tools.docker_buildx' .versions.yaml)
 GO_VERSION := $(shell $(YQ) '.languages.go' .versions.yaml)
+GO_LICENSES_VERSION := $(shell $(YQ) '.go_tools.go_licenses' .versions.yaml)
 GOCOVER_COBERTURA_VERSION := $(shell $(YQ) '.go_tools.gocover_cobertura' .versions.yaml)
 GOLANGCI_LINT_VERSION := $(shell $(YQ) '.go_tools.golangci_lint' .versions.yaml)
 GOTESTSUM_VERSION := $(shell $(YQ) '.go_tools.gotestsum' .versions.yaml)
@@ -50,11 +51,13 @@ GO_MODULES := \
 	health-events-analyzer \
 	fault-quarantine \
 	labeler \
+	nvidia-labeler \
 	node-drainer \
 	fault-remediation \
 	janitor \
 	lifecycle-manager \
 	metadata-collector \
+	pod-device-mapper \
 	event-exporter \
 	store-client \
 	commons
@@ -133,7 +136,7 @@ dev-env-setup: ## Setup complete development environment (installs all required 
 
 # Install lint tools
 .PHONY: install-lint-tools
-install-lint-tools: install-golangci-lint install-gotestsum install-gocover-cobertura install-deadcode ## Install all lint tools (golangci-lint, gotestsum, gocover-cobertura, deadcode)
+install-lint-tools: install-golangci-lint install-gotestsum install-gocover-cobertura install-deadcode install-go-licenses ## Install all lint tools (golangci-lint, gotestsum, gocover-cobertura, deadcode, go-licenses)
 	@echo "All lint tools installed successfully"
 	@echo ""
 	@echo "=== Installed Tool Versions and Locations ==="
@@ -170,18 +173,18 @@ install-lint-tools: install-golangci-lint install-gotestsum install-gocover-cobe
 install-golangci-lint:
 	@echo "Installing golangci-lint $(GOLANGCI_LINT_VERSION)..."
 	@if command -v golangci-lint >/dev/null 2>&1; then \
-		current_version=$$(golangci-lint version 2>/dev/null | grep -o 'v[0-9]\+\.[0-9]\+\.[0-9]\+' || echo "unknown"); \
-		if [ "$$current_version" = "$(GOLANGCI_LINT_VERSION)" ]; then \
+		current_version=$$(golangci-lint version --short 2>/dev/null || echo "unknown"); \
+		if [ "v$$current_version" = "$(GOLANGCI_LINT_VERSION)" ]; then \
 			echo "golangci-lint $(GOLANGCI_LINT_VERSION) is already installed at $$(which golangci-lint)"; \
 		else \
 			existing_path=$$(which golangci-lint); \
 			install_dir=$$(dirname "$$existing_path"); \
 			echo "Current version: $$current_version at $$existing_path, installing $(GOLANGCI_LINT_VERSION) to $$install_dir..."; \
-			curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b "$$install_dir" $(GOLANGCI_LINT_VERSION); \
+			curl -sSfL https://golangci-lint.run/install.sh | sh -s -- -b "$$install_dir" $(GOLANGCI_LINT_VERSION); \
 		fi; \
 	else \
 		echo "golangci-lint not found, installing $(GOLANGCI_LINT_VERSION) to $(GOPATH)/bin..."; \
-		curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $(GOPATH)/bin $(GOLANGCI_LINT_VERSION); \
+		curl -sSfL https://golangci-lint.run/install.sh | sh -s -- -b $(GOPATH)/bin $(GOLANGCI_LINT_VERSION); \
 	fi
 	@echo "golangci-lint installation complete"
 
@@ -216,6 +219,17 @@ install-deadcode:
 		$(GO) install golang.org/x/tools/cmd/deadcode@$(DEADCODE_VERSION); \
 	else \
 		echo "deadcode is already installed"; \
+	fi
+
+# Install go-licenses
+.PHONY: install-go-licenses
+install-go-licenses:
+	@echo "Installing go-licenses..."
+	@if ! command -v go-licenses >/dev/null 2>&1; then \
+		echo "go-licenses not found, installing..."; \
+		$(GO) install github.com/google/go-licenses/v2@$(GO_LICENSES_VERSION); \
+	else \
+		echo "go-licenses is already installed"; \
 	fi
 
 # Install Go $(GO_VERSION) for CI environments (Linux and macOS, amd64 and arm64)
@@ -290,7 +304,7 @@ install-go-ci: ## Install Go $(GO_VERSION) for CI environments (Linux/macOS, amd
 
 # Lint and test all modules (delegates to sub-Makefiles)
 .PHONY: lint-test-all
-lint-test-all: protos-lint license-headers-lint gomod-lint renovate-lint openvex-lint dead-code-lint health-monitors-lint-test-all go-lint-test-all python-lint-test-all kubernetes-distro-lint log-collector-lint gpu-reset-lint ## Lint and test all modules
+lint-test-all: protos-lint license-headers-lint dependency-licenses-lint gomod-lint renovate-lint openvex-lint dead-code-lint health-monitors-lint-test-all go-lint-test-all python-lint-test-all kubernetes-distro-lint log-collector-lint gpu-reset-lint ## Lint and test all modules
 
 # Health monitors lint-test (delegate to health-monitors/Makefile)
 .PHONY: health-monitors-lint-test-all
@@ -375,6 +389,12 @@ license-headers-lint: ## Check license headers in source files
 		-ignore '**/*pb2*' \
 		-ignore '**/vendor/**' \
 		.
+
+# Check the licenses of the core modules' third-party Go dependencies
+.PHONY: dependency-licenses-lint
+dependency-licenses-lint: ## Fail on a core module dependency whose license is not allowed by .dependency-licenses.yaml
+	@echo "Checking dependency licenses of the core modules..."
+	./scripts/check-dependency-licenses.sh
 
 # Check go.mod files for proper replace directives
 .PHONY: gomod-lint
@@ -512,6 +532,16 @@ lint-test-metadata-collector:
 	@echo "Linting and testing metadata-collector..."
 	$(MAKE) -C metadata-collector lint-test
 
+.PHONY: lint-test-nvidia-labeler
+lint-test-nvidia-labeler:
+	@echo "Linting and testing nvidia-labeler..."
+	$(MAKE) -C nvidia-labeler lint-test
+
+.PHONY: lint-test-pod-device-mapper
+lint-test-pod-device-mapper:
+	@echo "Linting and testing pod-device-mapper..."
+	$(MAKE) -C pod-device-mapper lint-test
+
 .PHONY: lint-test-event-exporter
 lint-test-event-exporter:
 	@echo "Linting and testing event-exporter..."
@@ -606,6 +636,12 @@ helm-test:
 			helm unittest "$$chart_dir" || exit 1; \
 			echo ""; \
 		fi; \
+	done
+	@# Shell tests for scripts shipped in the umbrella chart (need bash and jq).
+	@for t in distros/kubernetes/nvsentinel/tests/*_test.sh; do \
+		[ -e "$$t" ] || continue; \
+		echo "Running shell test: $$t"; \
+		bash "$$t" || exit 1; \
 	done
 	@echo "✅ All Helm chart unit tests passed"
 
@@ -709,10 +745,6 @@ ko-publish: ## Build and publish all ko-based container images
 	@./scripts/buildko.sh
 
 # GPU health monitor Docker targets (special cases with DCGM versions)
-.PHONY: docker-gpu-health-monitor-dcgm3
-docker-gpu-health-monitor-dcgm3:
-	$(MAKE) -C docker build-gpu-health-monitor-dcgm3
-
 .PHONY: docker-gpu-health-monitor-dcgm4
 docker-gpu-health-monitor-dcgm4:
 	$(MAKE) -C docker build-gpu-health-monitor-dcgm4

@@ -208,6 +208,12 @@ func TestNodeDrainerEvictionModes(t *testing.T) {
 }
 
 func TestNodeDrainerPartialDrain(t *testing.T) {
+	const (
+		partialDrainMessage = "NVRM: Xid (PCI:0002:00:00): 119, pid=1582259, name=nvc:[driver]"
+		// Must match the GPU that data/busybox-pod-with-devices.yaml requests.
+		partialDrainGPU = "GPU-455d8f70-2051-db6c-0430-ffc457bff834"
+	)
+
 	feature := features.New("TestNodeDrainerPartialDrain").
 		WithLabel("suite", "node-drainer")
 
@@ -244,12 +250,12 @@ func TestNodeDrainerPartialDrain(t *testing.T) {
 
 		event := helpers.NewHealthEvent(testCtx.NodeName).
 			WithErrorCode("119").
-			WithMessage("NVRM: Xid (PCI:0002:00:00): 119, pid=1582259, name=nvc:[driver]").
+			WithMessage(partialDrainMessage).
 			WithRecommendedAction(2).
 			WithEntitiesImpacted([]helpers.EntityImpacted{
 				{
 					EntityType:  "GPU_UUID",
-					EntityValue: "GPU-455d8f70-2051-db6c-0430-ffc457bff834",
+					EntityValue: partialDrainGPU,
 				},
 			})
 		helpers.SendHealthEvent(ctx, t, event)
@@ -297,12 +303,12 @@ func TestNodeDrainerPartialDrain(t *testing.T) {
 
 		event := helpers.NewHealthEvent(testCtx.NodeName).
 			WithErrorCode("119").
-			WithMessage("NVRM: Xid (PCI:0002:00:00): 119, pid=1582259, name=nvc:[driver]").
+			WithMessage(partialDrainMessage).
 			WithRecommendedAction(2).
 			WithEntitiesImpacted([]helpers.EntityImpacted{
 				{
 					EntityType:  "GPU_UUID",
-					EntityValue: "GPU-455d8f70-2051-db6c-0430-ffc457bff834",
+					EntityValue: partialDrainGPU,
 				},
 			})
 		helpers.SendHealthEvent(ctx, t, event)
@@ -317,6 +323,19 @@ func TestNodeDrainerPartialDrain(t *testing.T) {
 			require.Fail(t, "timed out waiting desired label changes")
 		}
 
+		var entityType, entityValue, method string
+
+		require.Eventually(t, func() bool {
+			var ok bool
+			entityType, entityValue, method, ok = helpers.HealthEventDrainScope(ctx, t, client.RESTConfig(), client,
+				testCtx.NodeName, partialDrainMessage)
+
+			return ok
+		}, helpers.EventuallyWaitTimeout, helpers.WaitInterval, "covered event should record its drain scope")
+		require.Equal(t, "GPU_UUID", entityType)
+		require.Equal(t, partialDrainGPU, entityValue)
+		require.Empty(t, method, "a covered event records the scope and no method")
+
 		t.Log("Phase 2: Pods not leveraging impacted GPU should not be drained")
 		helpers.AssertPodsNeverDeleted(ctx, t, client, "immediate-test", immediateEvictionPods)
 
@@ -325,20 +344,40 @@ func TestNodeDrainerPartialDrain(t *testing.T) {
 
 		return ctx
 	})
-	feature.Assess("Partial drain failure from GPU UUID missing", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+	feature.Assess("Partial drain is retried if the GPU UUID is missing", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client, err := c.NewClient()
 		require.NoError(t, err)
 
+		// The evaluator returns an error for an event without its scoped entity, and the queue retries it, so a fix
+		// to the configuration lets the drain continue.
+		evaluateErrors := map[string]string{"error_type": "evaluate_event_error", "node": testCtx.NodeName}
+		errorsBefore, err := helpers.NodeDrainerMetric(ctx, t, c, "node_drainer_processing_errors_total", evaluateErrors)
+		require.NoError(t, err, "the baseline needs a successful scrape of every node-drainer replica")
+
 		event := helpers.NewHealthEvent(testCtx.NodeName).
 			WithErrorCode("119").
-			WithMessage("NVRM: Xid (PCI:0002:00:00): 119, pid=1582259, name=nvc:[driver]").
+			WithMessage(partialDrainMessage).
 			WithRecommendedAction(2)
 
 		helpers.SendHealthEvent(ctx, t, event)
 
-		t.Log("Phase 1: Wait for node to have drain-failed label")
-		helpers.WaitForNodeLabel(ctx, t, client, testCtx.NodeName, statemanager.NVSentinelStateLabelKey,
-			string(statemanager.DrainFailedLabelValue))
+		t.Log("Phase 1: Wait for node-drainer to evaluate the event and retry it")
+		require.Eventually(t, func() bool {
+			errors, err := helpers.NodeDrainerMetric(ctx, t, c, "node_drainer_processing_errors_total", evaluateErrors)
+			if err != nil {
+				t.Logf("retrying the scrape: %v", err)
+
+				return false
+			}
+
+			return errors >= errorsBefore+2
+		}, helpers.EventuallyWaitTimeout, helpers.WaitInterval)
+
+		t.Log("Phase 2: The node does not have the drain-failed label")
+		node, err := helpers.GetNodeByName(ctx, client, testCtx.NodeName)
+		require.NoError(t, err)
+		require.NotEqual(t, string(statemanager.DrainFailedLabelValue),
+			node.Labels[statemanager.NVSentinelStateLabelKey])
 
 		return ctx
 	})

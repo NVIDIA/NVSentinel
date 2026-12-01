@@ -217,6 +217,7 @@ include('../health-monitors/syslog-health-monitor/Tiltfile')
 include('../health-monitors/slurm-drain-monitor/Tiltfile')
 include('../health-monitors/nic-health-monitor/Tiltfile')
 include('../labeler/Tiltfile')
+include('../nvidia-labeler/Tiltfile')
 include('../log-collector/Tiltfile')
 include('../preflight/Tiltfile')
 include('../gpu-reset/Tiltfile')
@@ -293,7 +294,7 @@ k8s_yaml(yaml)
 
 # Check if using Percona operator (only relevant when using MongoDB)
 use_percona = effective_values.get('mongodb-store', {}).get('usePerconaOperator', False) if not use_postgresql else False
-# Job name is create-mongodb-database-<ttl>-<scriptHash>; read it from the render.
+# Job name is create-mongodb-database-<ttl>-<hash>; read it from the render.
 mongodb_init_job = None
 for obj in decode_yaml_stream(yaml):
     if not obj:
@@ -457,7 +458,7 @@ if not skip_kwok_nodes:
         new_name='kwok-fake-nodes',
         objects=kwok_all_node_names,
         resource_deps=['kwok', 'platform-connectors', 'fault-quarantine', 'fault-remediation',
-            'labeler', 'node-drainer', datastore_resource, 'simple-health-client'
+            'labeler', 'nvidia-labeler', 'node-drainer', datastore_resource, 'simple-health-client'
         ],
     )
 
@@ -502,7 +503,7 @@ k8s_resource(
 local_resource(
     'nic-metadata-stub',
     cmd='./inject-nic-metadata-stub.sh',
-    resource_deps=['platform-connectors', 'labeler'],
+    resource_deps=['platform-connectors', 'nvidia-labeler'],
     allow_parallel=True,
 )
 
@@ -568,10 +569,6 @@ k8s_resource(
         'pod-ready:stage',
     ],
     resource_deps=['kwok']
-)
-k8s_resource(
-    workload='gpu-health-monitor-dcgm-3.x',
-    pod_readiness='ignore'
 )
 k8s_resource(
     workload='syslog-health-monitor-kata',
