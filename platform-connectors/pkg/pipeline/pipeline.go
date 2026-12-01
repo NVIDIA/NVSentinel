@@ -32,6 +32,12 @@ type Transformer interface {
 	Name() string
 }
 
+// DeduplicatorStage is the name of the deduplication stage. This stage never drops an event. It marks a
+// repeated event STORE_AND_ANALYSE, and it can also mark a new event by mistake, for example when a
+// connector replica missed the clear. So the Kubernetes store connector reads the strategy of each event
+// before dedup, as Process returns it.
+const DeduplicatorStage = "Deduplicator"
+
 // Pipeline runs configured transformers for each event.
 type Pipeline struct {
 	transformers []Transformer
@@ -55,21 +61,33 @@ func (p *Pipeline) Close() {
 	}
 }
 
-// ProcessBatch runs every event of one batch through the pipeline, in order.
-func (p *Pipeline) ProcessBatch(ctx context.Context, events []*pb.HealthEvent) {
-	for _, event := range events {
-		p.Process(ctx, event)
+// ProcessBatch runs every event of one batch through the pipeline, in order. It returns the strategy that
+// Process returns for each event.
+func (p *Pipeline) ProcessBatch(ctx context.Context, events []*pb.HealthEvent) []pb.ProcessingStrategy {
+	beforeDedup := make([]pb.ProcessingStrategy, len(events))
+
+	for i, event := range events {
+		beforeDedup[i] = p.Process(ctx, event)
 	}
+
+	return beforeDedup
 }
 
-// Process applies the pipeline to the event.
-func (p *Pipeline) Process(ctx context.Context, event *pb.HealthEvent) {
+// Process applies the pipeline to the event. It returns the strategy before dedup, which is the processing
+// strategy of the event with the changes of all stages except the deduplication stage. The chart puts the
+// deduplication stage last, so the result is the strategy before that stage. A stage after it still counts.
+func (p *Pipeline) Process(ctx context.Context, event *pb.HealthEvent) pb.ProcessingStrategy {
 	ctx, span := tracing.StartSpan(ctx, "platform_connector.pipeline.process")
 	defer span.End()
 
-	var failedCount int
+	var (
+		failedCount int
+		strategy    = event.GetProcessingStrategy()
+	)
 
 	for _, t := range p.transformers {
+		before := event.GetProcessingStrategy()
+
 		if err := t.Transform(ctx, event); err != nil {
 			failedCount++
 
@@ -84,7 +102,13 @@ func (p *Pipeline) Process(ctx context.Context, event *pb.HealthEvent) {
 				attribute.String("platform_connector.pipeline.error.message", err.Error()),
 			))
 		}
+
+		if t.Name() != DeduplicatorStage && event.GetProcessingStrategy() != before {
+			strategy = event.GetProcessingStrategy()
+		}
 	}
 
 	span.SetAttributes(attribute.Int("platform_connector.pipeline.failed_stage_count", failedCount))
+
+	return strategy
 }

@@ -18,6 +18,7 @@ import (
 	"context"
 	"log/slog"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang/protobuf/ptypes/empty"
@@ -27,6 +28,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -179,8 +181,9 @@ func (p *PlatformConnectorServer) handle(ctx context.Context, he *pb.HealthEvent
 		return outcomeRejected, err
 	}
 
+	var beforeDedup []pb.ProcessingStrategy
 	if p.Pipeline != nil {
-		p.Pipeline.ProcessBatch(ctx, he.GetEvents())
+		beforeDedup = p.Pipeline.ProcessBatch(ctx, he.GetEvents())
 	}
 
 	// Counted after the pipeline so processing_strategy reflects the final stored
@@ -196,7 +199,7 @@ func (p *PlatformConnectorServer) handle(ctx context.Context, he *pb.HealthEvent
 	}
 
 	if p.Connector != nil {
-		if err := p.Connector.ProcessBatch(ctx, he); err != nil {
+		if err := p.Connector.ProcessBatch(connectors.WithStrategiesBeforeDedup(ctx, beforeDedup), he); err != nil {
 			tracing.RecordError(span, err)
 
 			return outcomeFailed, batchFailure(ctx, err, eventCount)
@@ -206,10 +209,14 @@ func (p *PlatformConnectorServer) handle(ctx context.Context, he *pb.HealthEvent
 	return outcomeOK, nil
 }
 
-// batchFailure turns a connector's failure into the reply: the caller's own
-// cancellation when it gave up (it resends with the same key); a status the
-// connector chose itself (a batch the datastore refuses as sent, which a
-// resend would not change); Unavailable otherwise, so that the caller retries.
+// batchFailure turns a connector's failure into the reply. If the caller gave
+// up, the reply is the caller's own cancellation. The caller then resends the
+// batch with the same key. If the connector chose a status itself, the reply is
+// that status, which tells the caller whether to resend. The caller does not resend
+// after InvalidArgument, for a batch that the datastore refuses as sent. It
+// resends after Unavailable or ResourceExhausted from the Kubernetes store
+// connector. If the connector chose no status, the reply is Unavailable, so
+// that the caller retries.
 func batchFailure(ctx context.Context, err error, eventCount int) error {
 	if ctx.Err() != nil {
 		return status.FromContextError(ctx.Err()).Err()
@@ -223,3 +230,22 @@ func batchFailure(ctx context.Context, err error, eventCount int) error {
 
 	return status.Errorf(codes.Unavailable, "batch not processed: %v", err)
 }
+
+// ConnectionTagger is the gRPC stats handler that gives each client connection an id, unique in this
+// process. Every request of the connection carries the id in its context (see connectors.Connection). The
+// Kubernetes store connector keeps state for each monitor connection.
+type ConnectionTagger struct {
+	last atomic.Uint64
+}
+
+func (t *ConnectionTagger) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return connectors.WithConnection(ctx, t.last.Add(1))
+}
+
+func (*ConnectionTagger) HandleConn(context.Context, stats.ConnStats) {}
+
+func (*ConnectionTagger) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+	return ctx
+}
+
+func (*ConnectionTagger) HandleRPC(context.Context, stats.RPCStats) {}

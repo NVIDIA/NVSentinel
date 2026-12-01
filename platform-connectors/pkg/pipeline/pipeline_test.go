@@ -141,3 +141,67 @@ func TestPipeline_ProcessBatch_EveryEventPassesEveryTransformer(t *testing.T) {
 	assert.Equal(t, 3, first.processed)
 	assert.Equal(t, 3, second.processed)
 }
+
+// TestPipeline_ProcessBatch_ReturnsStrategiesBeforeDedup: ProcessBatch returns
+// the strategies with the changes of all stages except the deduplication
+// stage. So a repeat mark of the deduplication stage does not hide a fault
+// from the Kubernetes store connector. A STORE_ONLY mark of another stage
+// counts, before or after the deduplication stage. With no deduplication
+// stage, it returns the strategies after the last stage.
+func TestPipeline_ProcessBatch_ReturnsStrategiesBeforeDedup(t *testing.T) {
+	storeOnly := &mockTransformer{name: "MetadataAugmentor", mutate: func(e *pb.HealthEvent) {
+		if e.NodeName == "opted-out" {
+			e.ProcessingStrategy = pb.ProcessingStrategy_STORE_ONLY
+		}
+	}}
+	dedup := &mockTransformer{name: DeduplicatorStage, mutate: func(e *pb.HealthEvent) {
+		e.ProcessingStrategy = pb.ProcessingStrategy_STORE_AND_ANALYSE
+	}}
+
+	tests := []struct {
+		name   string
+		stages []Transformer
+		// wantStored is the strategy of each event after the pipeline, which the batch keeps.
+		wantStored []pb.ProcessingStrategy
+	}{
+		{
+			name:   "with the deduplication stage",
+			stages: []Transformer{storeOnly, dedup},
+			wantStored: []pb.ProcessingStrategy{
+				pb.ProcessingStrategy_STORE_AND_ANALYSE, pb.ProcessingStrategy_STORE_AND_ANALYSE,
+			},
+		},
+		{
+			name:   "without the deduplication stage",
+			stages: []Transformer{storeOnly},
+			wantStored: []pb.ProcessingStrategy{
+				pb.ProcessingStrategy_EXECUTE_REMEDIATION, pb.ProcessingStrategy_STORE_ONLY,
+			},
+		},
+		{
+			name:   "with a stage after the deduplication stage",
+			stages: []Transformer{dedup, storeOnly},
+			wantStored: []pb.ProcessingStrategy{
+				pb.ProcessingStrategy_STORE_AND_ANALYSE, pb.ProcessingStrategy_STORE_ONLY,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			batch := []*pb.HealthEvent{
+				{NodeName: "repeat", ProcessingStrategy: pb.ProcessingStrategy_EXECUTE_REMEDIATION},
+				{NodeName: "opted-out", ProcessingStrategy: pb.ProcessingStrategy_EXECUTE_REMEDIATION},
+			}
+
+			before := New(tt.stages...).ProcessBatch(context.Background(), batch)
+
+			assert.Equal(t, []pb.ProcessingStrategy{
+				pb.ProcessingStrategy_EXECUTE_REMEDIATION, pb.ProcessingStrategy_STORE_ONLY,
+			}, before)
+			assert.Equal(t, tt.wantStored, []pb.ProcessingStrategy{
+				batch[0].ProcessingStrategy, batch[1].ProcessingStrategy,
+			}, "the batch keeps the strategies after the pipeline")
+		})
+	}
+}
