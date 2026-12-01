@@ -169,7 +169,7 @@ With GPU sharing in the NVIDIA device plugin, time-slicing or MPS, the plugin re
 
 With `renameByDefault: true`, the NVIDIA device plugin advertises shared GPUs as `nvidia.com/gpu.shared`. The default device-plugin entry includes this resource.
 
-If you use a custom name for shared GPUs, add it to the same device-plugin entry. The custom name then uses the same `replicaSeparator`. Helm replaces the `devices` list when you override it. Include the DRA entry in the override to keep it.
+The NVIDIA device plugin uses only this name for renamed shared GPUs; it does not accept other names. If another device plugin advertises shared GPUs under a different resource name with the same `<uuid>::<replica>` IDs, add that name to the same device-plugin entry, so that it uses the same `replicaSeparator`. Helm replaces the `devices` list when you override it. Include the DRA entry in the override to keep it.
 
 ```yaml
 global:
