@@ -2134,58 +2134,11 @@ func TestBootIDChange_RejectedFlushDoesNotBlockTheChecks(t *testing.T) {
 	require.Contains(t, string(persisted), pending, "the new BootID is persisted")
 }
 
-// TestGPUFallenOffSuppressionNeedsXIDCheck: the GPU fallen off check skips a
-// fallen off the bus line after a recent XID on the same GPU only when the XID
-// check runs and reports that XID; on its own it keeps the event.
-func TestGPUFallenOffSuppressionNeedsXIDCheck(t *testing.T) {
-	xidLine := "NVRM: Xid (PCI:0000:b3:00): 79, pid='<unknown>', name=<unknown>, GPU has fallen off the bus."
-	fallenLine := "NVRM: The NVIDIA GPU 0000:b3:00.0 fallen off the bus and is not responding to commands."
-
-	for _, tc := range []struct {
-		name       string
-		checks     []string
-		wantReport bool
-	}{
-		{name: "GPU fallen off check only", checks: []string{GPUFallenOffCheck}, wantReport: true},
-		{name: "with the XID check", checks: []string{XIDErrorCheck, GPUFallenOffCheck}, wantReport: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			factory := NewFakeJournalFactory()
-
-			var checks []CheckDefinition
-
-			for _, name := range tc.checks {
-				path := "/journal/" + name
-				factory.AddJournal(path, NewFakeJournal())
-				checks = append(checks, CheckDefinition{Name: name, JournalPath: path})
-			}
-
-			testStateFile := filepath.Join(t.TempDir(), "state.json")
-
-			sm, err := NewSyslogMonitorWithFactory(TEST_NODE, checks, &mockPlatformConnectorClient{},
-				TEST_AGENT, TEST_COMPONENT, "60s", testStateFile, factory,
-				"http://localhost:8080", "/tmp/metadata.json", pb.ProcessingStrategy_EXECUTE_REMEDIATION,
-				"", "", nil, "tcp://test", 30*time.Minute)
-			require.NoError(t, err)
-
-			handler := sm.checkToHandlerMap[GPUFallenOffCheck]
-			require.NotNil(t, handler)
-
-			_, err = handler.ProcessLine(xidLine)
-			require.NoError(t, err)
-
-			events, err := handler.ProcessLine(fallenLine)
-			require.NoError(t, err)
-			assert.Equal(t, tc.wantReport, events != nil)
-		})
-	}
-}
-
-// TestGPUFallenOff_AfterAnotherXID_IsStillReported runs the XID check and the GPU fallen off
-// check over the same journal. The XID check reports XID 79 as fatal, so the fallen off the
-// bus line after it is a duplicate. It reports XID 45 as not fatal, so the fallen off the bus
-// line after that one is the only fatal report for the GPU.
-func TestGPUFallenOff_AfterAnotherXID_IsStillReported(t *testing.T) {
+// TestGPUFallenOff_IsReportedAfterAnyXID runs the XID check and the GPU fallen off check over
+// the same journal. The fallen off check reports the fallen off the bus line whatever XID the
+// XID check reported for the GPU before. After XID 79 that is two fatal events for one fault,
+// and after XID 45 it is the only fatal event for the GPU.
+func TestGPUFallenOff_IsReportedAfterAnyXID(t *testing.T) {
 	// The driver logs this when it probes a GPU that does not answer. It logs no XID 79 with it.
 	fallenLine := "NVRM: The NVIDIA GPU 0000:b3:00.0\n" +
 		"NVRM: (PCI ID: 10de:2330) installed in this system has\n" +
@@ -2199,7 +2152,7 @@ func TestGPUFallenOff_AfterAnotherXID_IsStillReported(t *testing.T) {
 		{
 			name:            "after XID 79",
 			xidLine:         "NVRM: Xid (PCI:0000:b3:00): 79, pid='<unknown>', name=<unknown>, GPU has fallen off the bus.",
-			wantFatalChecks: []string{XIDErrorCheck},
+			wantFatalChecks: []string{XIDErrorCheck, GPUFallenOffCheck},
 		},
 		{
 			name:            "after XID 45",
@@ -2257,7 +2210,7 @@ func TestGPUFallenOff_AfterAnotherXID_IsStillReported(t *testing.T) {
 			}
 
 			assert.Equal(t, tc.wantFatalChecks, fatalChecks,
-				"one fatal health event must report that GPU 0000:b3:00.0 is off the bus")
+				"the fallen off check must report that GPU 0000:b3:00.0 is off the bus")
 		})
 	}
 }
