@@ -341,15 +341,25 @@ func (m *Monitor) advanceWindow() {
 	m.saveState()
 }
 
-// xidCollected reports whether the Xid checks read their window: an UNKNOWN or
-// collection-failure result of the xid category means the window failed, so it
-// must be read again, and the Xid lines in it must not be lost.
+// xidCollected reports whether the Xid checks read their window: at least one
+// xid result ran, and none is UNKNOWN or a collection failure. Otherwise the
+// window is read again, so its Xid lines are not lost. A verdict with no xid
+// result that ran, such as NVHV's collection_source_busy reply while a source
+// call is stuck, read nothing.
 func xidCollected(v *verdict.Verdict) bool {
+	ran := false
+
 	for _, r := range v.Results {
-		if r.Category == verdict.CategoryXid && (r.Severity == verdict.Unknown || isCollectionFailure(r)) {
+		if r.Category != verdict.CategoryXid || r.Skipped {
+			continue
+		}
+
+		if r.Severity == verdict.Unknown || isCollectionFailure(r) {
 			return false
 		}
+
+		ran = true
 	}
 
-	return true
+	return ran
 }

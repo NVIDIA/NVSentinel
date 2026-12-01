@@ -557,6 +557,9 @@ func TestPassNamingNoEntityClearsEveryFaultOfTheCheck(t *testing.T) {
 	assert.Len(t, h.batches, 2, "the fault is reported again after the check passed")
 }
 
+// xidPass is an Xid check that read its window and found nothing.
+var xidPass = verdict.Result{CheckID: "gpu_xid_48", Category: verdict.CategoryXid, Severity: verdict.Pass}
+
 func window(t *testing.T, r verdict.Request) (from, to int64) {
 	t.Helper()
 	require.NotNil(t, r.XidFrom)
@@ -570,11 +573,38 @@ func TestWindowAdvancesAfterADeliveredPoll(t *testing.T) {
 
 	h.m.Request()
 	h.now = h.now.Add(15 * time.Second)
-	h.poll() // nothing to deliver, nothing failed
+	h.poll(xidPass) // nothing to deliver, nothing failed
 
 	from, to := window(t, h.m.Request())
 	assert.Equal(t, int64(1000), from, "the next window starts where the last one ended")
 	assert.Equal(t, int64(1015), to)
+}
+
+// While a source call is stuck, NVHV answers with collection_source_busy alone:
+// no check ran, so the Xid window was not read and must be read again.
+func TestWindowDoesNotAdvanceWhenNoXidCheckRan(t *testing.T) {
+	busy := collectionResultIn("collection_source_busy", "node", verdict.Unknown, "retry_collection")
+	skipped := xidPass
+	skipped.Skipped = true
+
+	for name, v := range map[string][]verdict.Result{
+		"source busy":        {busy},
+		"xid checks skipped": {skipped},
+		"no results":         nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness()
+
+			h.m.Request()
+			h.now = h.now.Add(15 * time.Second)
+			h.poll(v...)
+
+			h.now = h.now.Add(15 * time.Second)
+			from, to := window(t, h.m.Request())
+			assert.Equal(t, int64(999), from, "the unread window is read again")
+			assert.Equal(t, int64(1030), to)
+		})
+	}
 }
 
 func TestWindowDoesNotAdvanceWhenTheCallFailed(t *testing.T) {
@@ -603,7 +633,7 @@ func TestWindowDoesNotAdvanceWhenPublishingFailed(t *testing.T) {
 	assert.Equal(t, int64(999), from, "an Xid line must not be lost")
 
 	h.failing = false
-	h.poll(result("c", verdict.Critical, "GPU-1"))
+	h.poll(result("c", verdict.Critical, "GPU-1"), xidPass)
 	assert.Len(t, h.batches, 1)
 
 	from, _ = window(t, h.m.Request())
@@ -632,7 +662,7 @@ func TestWindowDoesNotAdvanceWhenAnXidCheckFailedToCollect(t *testing.T) {
 	h := newHarness()
 	h.m.Request()
 	h.now = h.now.Add(15 * time.Second)
-	h.poll(collectionResultIn("d", "gpu", verdict.Unknown, "check_collection"))
+	h.poll(collectionResultIn("d", "gpu", verdict.Unknown, "check_collection"), xidPass)
 
 	from, _ := window(t, h.m.Request())
 	assert.Equal(t, int64(1000), from)
@@ -647,7 +677,7 @@ func TestWindowPositionIsSavedAndRestored(t *testing.T) {
 
 	h.m.Request() // the window ends at 1000, when the request is built
 	h.now = h.now.Add(15 * time.Second)
-	h.poll()
+	h.poll(xidPass)
 	assert.Equal(t, int64(1000), saved.XidLastTo)
 
 	// A restarted monitor resumes from the saved position, so the downtime is
@@ -675,7 +705,7 @@ func TestWindowDoesNotAdvancePastTheReadTime(t *testing.T) {
 			from, to := window(t, h.m.Request())
 			assert.Equal(t, int64(1000), from)
 			assert.Equal(t, int64(1001), to, "the request still ends after its start")
-			h.poll()
+			h.poll(xidPass)
 
 			// An Xid logged later in second 1001 must be in the next window.
 			h.now = time.Unix(1015, 0)
