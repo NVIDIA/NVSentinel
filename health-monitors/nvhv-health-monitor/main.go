@@ -45,7 +45,9 @@ var (
 	pollInterval = flag.Duration("poll-interval", 15*time.Second,
 		"How often to call NVHV")
 	requestTimeout = flag.Duration("request-timeout", 160*time.Second,
-		"Timeout of one NVHV call; keep it above NVHV's own request timeout, so NVHV can report a stuck source as a collection failure before the call ends")
+		"Timeout of one NVHV call. A call normally returns well within the poll interval, and polls never overlap: "+
+			"a slow call only delays the next poll. Keep it above NVHV's own request timeout, so NVHV can report "+
+			"a stuck source as a collection failure before the call ends")
 	nodeName = flag.String("node-name", os.Getenv("NODE_NAME"),
 		"Node name. Defaults to the NODE_NAME environment variable")
 	unreachableAfter = flag.Duration("unreachable-threshold", 5*time.Minute,

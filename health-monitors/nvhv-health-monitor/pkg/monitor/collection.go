@@ -21,11 +21,8 @@ import (
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/verdict"
 )
 
-// collectionFailureName is the check name of the event sent when NVHV answers
-// but keeps failing to collect the data of one kind of check, so each kind has
-// its own node condition. The kind is the verdict's own category, so a category
-// NVHV adds later gets its own name without a change here: NVHVXIDCollectionFailure,
-// NVHVGPUCollectionFailure, NVHVNODECollectionFailure, and so on.
+// collectionFailureName gives each kind of check (the verdict's category) its
+// own check name and node condition, such as NVHVXIDCollectionFailure.
 func collectionFailureName(category string) string {
 	return CheckNamePrefix + strings.ToUpper(category) + "CollectionFailure"
 }
@@ -40,27 +37,42 @@ func isCollectionFailure(r verdict.Result) bool {
 	return len(actions) > 0 && (actions[0] == "retry_collection" || actions[0] == "check_collection")
 }
 
-// handleCollection sends one node-level NVHV<kind>CollectionFailure event per
-// kind of check once that kind's collection has been failing on every poll for
-// longer than the threshold, and not while NVHVUnreachable is raised. When the
-// kind collects again, shown by an evaluated result of that kind and none
-// failing, it sends the healthy event. A kind missing from the verdict, or only
-// UNKNOWN, recovers nothing: its raised event stays. A failure that was never
-// sent just ends its episode.
+// handleCollection raises and clears the NVHV<kind>CollectionFailure events of
+// one verdict.
 func (m *Monitor) handleCollection(ctx context.Context, v *verdict.Verdict) {
-	failed := map[string][]verdict.Result{}
-	collecting := map[string]bool{}
+	failed, collecting := collectionByCategory(v)
+
+	m.endCollectionEpisodes(ctx, failed, collecting)
+	m.raiseCollectionFailures(ctx, failed)
+}
+
+// collectionByCategory returns, per category, the first result that failed to
+// collect, and whether any result of the category was evaluated.
+func collectionByCategory(v *verdict.Verdict) (failed map[string]verdict.Result, collecting map[string]bool) {
+	failed = map[string]verdict.Result{}
+	collecting = map[string]bool{}
 
 	for _, r := range v.Results {
 		switch {
 		case r.Skipped:
 		case isCollectionFailure(r):
-			failed[r.Category] = append(failed[r.Category], r)
+			if _, ok := failed[r.Category]; !ok {
+				failed[r.Category] = r
+			}
 		case evaluated(r):
 			collecting[r.Category] = true
 		}
 	}
 
+	return failed, collecting
+}
+
+// endCollectionEpisodes ends the episode of each kind that no longer fails: one
+// never sent is dropped, and a sent one gets its healthy event once the kind
+// collects again. A kind missing from the verdict, or only UNKNOWN, has not.
+func (m *Monitor) endCollectionEpisodes(
+	ctx context.Context, failed map[string]verdict.Result, collecting map[string]bool,
+) {
 	for category, ep := range m.collection {
 		if _, ok := failed[category]; ok {
 			continue
@@ -81,10 +93,15 @@ func (m *Monitor) handleCollection(ctx context.Context, v *verdict.Verdict) {
 			m.saveState()
 		}
 	}
+}
 
+// raiseCollectionFailures starts an episode for each kind that fails, and sends
+// its unhealthy event once the kind has failed for longer than the threshold,
+// unless NVHVUnreachable is raised.
+func (m *Monitor) raiseCollectionFailures(ctx context.Context, failed map[string]verdict.Result) {
 	now := m.cfg.Now()
 
-	for category, results := range failed {
+	for category, first := range failed {
 		ep := m.collection[category]
 		if ep == nil {
 			ep = &collectionEpisode{since: now}
@@ -95,9 +112,10 @@ func (m *Monitor) handleCollection(ctx context.Context, v *verdict.Verdict) {
 			continue
 		}
 
-		msg := strings.Join(results[0].Messages, "; ")
+		msg := strings.Join(first.Messages, "; ")
 		if m.publishOne(ctx, m.outageEvent(collectionFailureName(category), msg, false)) {
 			ep.sent = true
+
 			m.saveState()
 		}
 	}

@@ -40,35 +40,31 @@ import (
 
 // Params holds the command-line parameters.
 type Params struct {
-	NVHVAddress            string
-	NodeName               string
-	PollInterval           time.Duration
-	RequestTimeout         time.Duration
-	UnreachableAfter       time.Duration
-	CollectionFailureAfter time.Duration
-	MetricsPort            int
-	// StateFile keeps the raised outage events across restarts; empty disables it.
-	StateFile string
-	// ProcessingStrategy is set on every event: a name of pb.ProcessingStrategy,
-	// STORE_ONLY by default (the flag's default).
-	ProcessingStrategy string
-
+	NVHVAddress             string
+	NodeName                string
+	PollInterval            time.Duration
+	RequestTimeout          time.Duration
+	UnreachableAfter        time.Duration
+	CollectionFailureAfter  time.Duration
+	MetricsPort             int
+	StateFile               string
+	ProcessingStrategy      string
 	PlatformConnectorSocket string
 	PlatformConnectorToken  string
 }
 
 // Components holds the initialized runtime components.
 type Components struct {
-	Poller    *poller.Poller
-	Server    server.Server
-	Publisher *publisher.Publisher
+	Poller *poller.Poller
+	Server server.Server
 
-	nvhvConn *grpc.ClientConn
+	publisher *publisher.Publisher
+	nvhvConn  *grpc.ClientConn
 }
 
 // Close releases the publisher and the NVHV connection.
 func (c *Components) Close() {
-	c.Publisher.Close()
+	c.publisher.Close()
 
 	if err := c.nvhvConn.Close(); err != nil {
 		slog.Warn("Close NVHV connection", "error", err)
@@ -77,7 +73,7 @@ func (c *Components) Close() {
 
 // InitializeAll validates the parameters and builds every component.
 func InitializeAll(params Params) (*Components, error) {
-	timeout, strategy, err := validate(params)
+	strategy, err := validate(params)
 	if err != nil {
 		return nil, err
 	}
@@ -93,7 +89,8 @@ func InitializeAll(params Params) (*Components, error) {
 	// connector directly; otherwise it dials the node-local socket. The option
 	// hands the connection to the publisher, which closes it in Close.
 	_, pcClient, pubOpt, err := healthpub.DialFromEnvOr(func() (*grpc.ClientConn, error) {
-		return grpc.NewClient(params.PlatformConnectorSocket, grpcclient.InsecureDialOptions(params.PlatformConnectorToken)...)
+		return grpc.NewClient(params.PlatformConnectorSocket,
+			grpcclient.InsecureDialOptions(params.PlatformConnectorToken)...)
 	})
 	if err != nil {
 		_ = nvhvConn.Close()
@@ -105,7 +102,7 @@ func InitializeAll(params Params) (*Components, error) {
 
 	stateFile := statefile.File{Path: params.StateFile}
 
-	restored, err := stateFile.Load()
+	saved, err := stateFile.ReadSavedState()
 	if err != nil {
 		slog.Warn("Read state file; starting without it", "path", params.StateFile, "error", err)
 	}
@@ -117,15 +114,15 @@ func InitializeAll(params Params) (*Components, error) {
 		CollectionFailureAfter: params.CollectionFailureAfter,
 		Publish:                pub.Publish,
 		ProcessingStrategy:     strategy,
-		Restore:                restored,
-		Save:                   stateFile.Save,
+		SavedState:             saved,
+		Save:                   stateFile.WriteState,
 	})
 
 	// Healthy while polls keep completing. A failed call to NVHV still counts:
 	// NVHV being down is reported by the NVHVUnreachable event and the
 	// unreachable metric, and restarting this container would not help. A poll
 	// blocked on the central platform connector is waiting, not hung.
-	healthChecker := server.NewPollingHealthChecker(3*params.PollInterval + timeout)
+	healthChecker := server.NewPollingHealthChecker(3*params.PollInterval + params.RequestTimeout)
 	healthChecker.AllowWaitingOn(pub.WaitingOnServer)
 
 	return &Components{
@@ -137,37 +134,36 @@ func InitializeAll(params Params) (*Components, error) {
 			},
 			Request:  m.Request,
 			Interval: params.PollInterval,
-			Timeout:  timeout,
+			Timeout:  params.RequestTimeout,
 		},
 		Server: server.NewServer(
 			server.WithPort(params.MetricsPort),
 			server.WithPrometheusMetrics(),
 			server.WithHealthCheck(healthChecker),
 		),
-		Publisher: pub,
+		publisher: pub,
 		nvhvConn:  nvhvConn,
 	}, nil
 }
 
-// validate checks the parameters and returns the effective request timeout and
-// the processing strategy.
-func validate(params Params) (time.Duration, pb.ProcessingStrategy, error) {
+// validate checks the parameters and returns the processing strategy.
+func validate(params Params) (pb.ProcessingStrategy, error) {
 	if params.NodeName == "" {
-		return 0, 0, errors.New("node name is required (--node-name or NODE_NAME)")
+		return 0, errors.New("node name is required (--node-name or NODE_NAME)")
 	}
 
 	if params.PollInterval <= 0 {
-		return 0, 0, errors.New("poll-interval must be positive")
+		return 0, errors.New("poll-interval must be positive")
 	}
 
 	if params.RequestTimeout <= 0 {
-		return 0, 0, errors.New("request-timeout must be positive")
+		return 0, errors.New("request-timeout must be positive")
 	}
 
 	strategy, ok := pb.ProcessingStrategy_value[params.ProcessingStrategy]
 	if !ok {
-		return 0, 0, fmt.Errorf("unexpected processingStrategy value: %q", params.ProcessingStrategy)
+		return 0, fmt.Errorf("unexpected processingStrategy value: %q", params.ProcessingStrategy)
 	}
 
-	return params.RequestTimeout, pb.ProcessingStrategy(strategy), nil
+	return pb.ProcessingStrategy(strategy), nil
 }

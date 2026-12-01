@@ -36,8 +36,9 @@ import (
 // unreachable.
 const UnreachableCheckName = "NVHVUnreachable"
 
-// PublishFunc delivers one batch of events; it returns nil only once the batch
-// was delivered.
+// PublishFunc delivers one batch of events. It returns nil once the batch was
+// delivered or was refused for good (sending it again would get the same
+// answer); an error means it is offered again on the next poll.
 type PublishFunc func(ctx context.Context, events []*pb.HealthEvent) error
 
 // Config configures a Monitor.
@@ -52,9 +53,9 @@ type Config struct {
 	// NVHV<kind>CollectionFailure event is sent.
 	CollectionFailureAfter time.Duration
 	Publish                PublishFunc
-	// Restore is the state saved by an earlier instance: the outage events it
-	// had raised and not yet cleared.
-	Restore statefile.State
+	// SavedState is the state saved by an earlier instance: the outage events
+	// it had raised and not yet cleared, and its Xid window position.
+	SavedState statefile.State
 	// Save is called whenever the raised outage events change. A failure is
 	// logged and does not stop the monitor.
 	Save func(statefile.State) error
@@ -100,7 +101,7 @@ func New(cfg Config) *Monitor {
 	}
 
 	m := &Monitor{cfg: cfg, reported: map[string]fault{}, collection: map[string]*collectionEpisode{}}
-	m.restore(cfg.Restore)
+	m.applySavedState(cfg.SavedState)
 
 	return m
 }
@@ -121,6 +122,7 @@ func (m *Monitor) Handle(ctx context.Context, v *verdict.Verdict, err error) {
 	m.failingSince = time.Time{}
 
 	m.handleReachable(ctx)
+
 	delivered := m.handleVerdict(ctx, v)
 	if delivered && xidCollected(v) {
 		m.advanceWindow()
@@ -190,7 +192,8 @@ func (m *Monitor) handleUnreachable(ctx context.Context) {
 		return
 	}
 
-	if m.publishOne(ctx, m.outageEvent(UnreachableCheckName, "NVHV is unreachable; check its logs and the GPU driver state", false)) {
+	msg := "NVHV is unreachable; check its logs and the GPU driver state"
+	if m.publishOne(ctx, m.outageEvent(UnreachableCheckName, msg, false)) {
 		m.unreachableSent = true
 		m.saveState()
 	}
@@ -217,6 +220,7 @@ func (m *Monitor) handleVerdict(ctx context.Context, v *verdict.Verdict) bool {
 			f := newFault(r)
 			if prev, ok := next[f.key()]; !ok || prev.fingerprint != f.fingerprint {
 				next[f.key()] = f
+
 				events = append(events, m.faultEvent(r))
 			}
 		}
@@ -251,16 +255,17 @@ func forget(reported map[string]fault, r verdict.Result) {
 			continue
 		}
 
-		if len(entities) == 0 || slices.ContainsFunc(f.entities, func(e string) bool { return slices.Contains(entities, e) }) {
+		shared := slices.ContainsFunc(f.entities, func(e string) bool { return slices.Contains(entities, e) })
+		if len(entities) == 0 || shared {
 			delete(reported, k)
 		}
 	}
 }
 
-// restore applies the state of an earlier instance. A restored outage counts as
-// raised, so its healthy event is sent when the outage ends and its unhealthy
-// event is not sent again.
-func (m *Monitor) restore(s statefile.State) {
+// applySavedState continues from the state an earlier instance saved. An outage
+// it had raised counts as raised, so its healthy event is sent when the outage
+// ends and its unhealthy event is not sent again.
+func (m *Monitor) applySavedState(s statefile.State) {
 	m.unreachableSent = s.UnreachableRaised
 	m.lastTo = s.XidLastTo
 

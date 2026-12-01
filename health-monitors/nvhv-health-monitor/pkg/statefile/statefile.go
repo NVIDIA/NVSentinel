@@ -37,14 +37,15 @@ type State struct {
 	XidLastTo int64 `json:"xidLastTo,omitempty"`
 }
 
-// File is a state file. An empty path disables it: Load returns an empty State
-// and Save does nothing.
+// File is a state file. An empty path disables it: ReadSavedState returns an empty
+// State and WriteState does nothing.
 type File struct {
 	Path string
 }
 
-// Load reads the state. A missing file is an empty State, not an error.
-func (f File) Load() (State, error) {
+// ReadSavedState reads the state an earlier instance saved. A missing file is an
+// empty State, not an error.
+func (f File) ReadSavedState() (State, error) {
 	var s State
 
 	if f.Path == "" {
@@ -67,11 +68,11 @@ func (f File) Load() (State, error) {
 	return s, nil
 }
 
-// Save writes the state crash-safely. It writes a temporary file in the same
+// WriteState writes the state crash-safely. It writes a temporary file in the same
 // directory, flushes it to disk, renames it over the state file, and flushes the
 // directory, so after a crash or power loss the file holds either the old state
 // or the new one, never a partial write.
-func (f File) Save(s State) error {
+func (f File) WriteState(s State) error {
 	if f.Path == "" {
 		return nil
 	}

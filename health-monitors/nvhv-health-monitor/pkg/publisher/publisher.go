@@ -37,10 +37,7 @@ type Publisher struct {
 	nodeName string
 }
 
-// New creates a Publisher. target is the platform connector socket target
-// (typically "unix:///var/run/nvsentinel.sock"); opts are forwarded to
-// healthpub.New, the initializer passing the option healthpub.DialFromEnvOr
-// returns.
+// New creates a Publisher for the platform connector at target.
 func New(client pb.PlatformConnectorClient, target, nodeName string, opts ...healthpub.Option) *Publisher {
 	return &Publisher{
 		pub:      healthpub.New(client, target, AgentName, opts...),

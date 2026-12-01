@@ -27,15 +27,15 @@ func TestRoundTrip(t *testing.T) {
 	f := File{Path: filepath.Join(t.TempDir(), "sub", "state.json")}
 
 	want := State{UnreachableRaised: true, CollectionRaised: []string{"xid", "gpu"}, XidLastTo: 1700000000}
-	require.NoError(t, f.Save(want))
+	require.NoError(t, f.WriteState(want))
 
-	got, err := f.Load()
+	got, err := f.ReadSavedState()
 	require.NoError(t, err)
 	assert.Equal(t, want, got)
 }
 
 func TestMissingFileIsEmptyState(t *testing.T) {
-	got, err := File{Path: filepath.Join(t.TempDir(), "none.json")}.Load()
+	got, err := File{Path: filepath.Join(t.TempDir(), "none.json")}.ReadSavedState()
 	require.NoError(t, err)
 	assert.Equal(t, State{}, got)
 }
@@ -44,15 +44,15 @@ func TestCorruptFileIsAnError(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	require.NoError(t, os.WriteFile(path, []byte("{not json"), 0o600))
 
-	_, err := File{Path: path}.Load()
+	_, err := File{Path: path}.ReadSavedState()
 	assert.Error(t, err)
 }
 
 func TestEmptyPathDisablesTheFile(t *testing.T) {
 	f := File{}
-	require.NoError(t, f.Save(State{UnreachableRaised: true}))
+	require.NoError(t, f.WriteState(State{UnreachableRaised: true}))
 
-	got, err := f.Load()
+	got, err := f.ReadSavedState()
 	require.NoError(t, err)
 	assert.Equal(t, State{}, got)
 }
@@ -62,15 +62,15 @@ func TestFailedSaveKeepsTheOldStateAndLeavesNoTemporaryFile(t *testing.T) {
 	f := File{Path: filepath.Join(dir, "state.json")}
 
 	want := State{UnreachableRaised: true, CollectionRaised: []string{"xid"}}
-	require.NoError(t, f.Save(want))
+	require.NoError(t, f.WriteState(want))
 
 	// A directory in the way makes the final rename fail.
 	blocked := File{Path: filepath.Join(dir, "blocked")}
 	require.NoError(t, os.Mkdir(blocked.Path, 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(blocked.Path, "keep"), nil, 0o600))
-	require.Error(t, blocked.Save(State{}))
+	require.Error(t, blocked.WriteState(State{}))
 
-	got, err := f.Load()
+	got, err := f.ReadSavedState()
 	require.NoError(t, err)
 	assert.Equal(t, want, got, "the existing state file is untouched")
 

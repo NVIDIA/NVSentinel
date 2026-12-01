@@ -34,8 +34,6 @@ import (
 )
 
 const (
-	// CheckNamePrefix keeps NVHV check names from colliding with the check
-	// names of the monitors NVHV's checks replace.
 	CheckNamePrefix = "NVHV"
 
 	entityGPUUUID = "GPU_UUID"
@@ -47,6 +45,11 @@ const (
 	observedGPU = "gpu_id"
 )
 
+// pciAddress matches a PCI address, such as 0000:8a:00.0 or 8a:00: an optional
+// domain, the bus, the device (00-1f) and an optional function (0-7). NVHV's
+// verdict has no field for a PCI address: a check puts it among its free-form
+// observed values. So entitiesOf takes any observed value that looks like one
+// as a PCI entity of the event, whatever its key.
 var pciAddress = regexp.MustCompile(`^(?:[0-9a-fA-F]{4,}:)?[0-9a-fA-F]{2}:[01][0-9a-fA-F](?:\.[0-7])?$`)
 
 // fault is one reported non-PASS check result.
@@ -69,17 +72,19 @@ func evaluated(r verdict.Result) bool {
 	switch r.Severity {
 	case verdict.Pass, verdict.Info, verdict.Warning, verdict.Critical:
 		return true
+	case verdict.Unknown:
+		return false
 	default:
+		// A severity this monitor does not know yet.
 		return false
 	}
 }
 
 func newFault(r verdict.Result) fault {
 	return fault{
-		checkID:  r.CheckID,
-		entities: slices.Sorted(slices.Values(r.AffectedEntities)),
-		fingerprint: fmt.Sprintf("%s|%s|%s", r.Severity, recommendedAction(r),
-			strings.Join(r.Messages, "; ")),
+		checkID:     r.CheckID,
+		entities:    slices.Sorted(slices.Values(r.AffectedEntities)),
+		fingerprint: fmt.Sprintf("%s|%s", r.Severity, recommendedAction(r)),
 	}
 }
 
@@ -117,6 +122,7 @@ func pascalCase(id string) string {
 		}
 
 		b.WriteString(strings.ToUpper(word[:1]) + word[1:])
+
 		prevNumber = number
 	}
 

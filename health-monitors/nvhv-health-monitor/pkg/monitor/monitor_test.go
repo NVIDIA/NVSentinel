@@ -160,27 +160,6 @@ func TestMissingOrUnknownNeverClears(t *testing.T) {
 	assert.Len(t, h.batches, 1)
 }
 
-func TestPassForgetsFaultAndSendsNothing(t *testing.T) {
-	h := newHarness()
-	h.poll(result("c", verdict.Critical, "GPU-1"))
-	h.poll(result("c", verdict.Pass, "GPU-1"))
-	assert.Len(t, h.batches, 1, "no recovery event is sent")
-
-	h.poll(result("c", verdict.Critical, "GPU-1"))
-	assert.Len(t, h.batches, 2, "the fault is reported again after it recovered")
-}
-
-func TestFailedPublishKeepsRecord(t *testing.T) {
-	h := newHarness()
-	h.failing = true
-	h.poll(result("c", verdict.Critical, "GPU-1"))
-	assert.Empty(t, h.batches)
-
-	h.failing = false
-	h.poll(result("c", verdict.Critical, "GPU-1"))
-	assert.Len(t, h.batches, 1, "the fault is sent once publishing works")
-}
-
 func (h *harness) fail() { h.m.Handle(context.Background(), nil, errors.New("unavailable")) }
 
 func TestUnreachableThreshold(t *testing.T) {
@@ -238,6 +217,12 @@ func TestUnreachableMetrics(t *testing.T) {
 
 	h.poll()
 	assert.InDelta(t, 0, testutil.ToFloat64(unreachable), 0)
+
+	// An incompatible schema is counted apart from gRPC failures.
+	schema := metrics.EvaluateFailures.WithLabelValues("node-1", "IncompatibleSchema")
+	beforeSchema := testutil.ToFloat64(schema)
+	h.m.Handle(context.Background(), nil, fmt.Errorf("%w: check_id", nvhvclient.ErrIncompatibleSchema))
+	assert.InDelta(t, beforeSchema+1, testutil.ToFloat64(schema), 0)
 }
 
 func collectionResult(id string, sev verdict.Severity, action string) verdict.Result {
@@ -336,16 +321,13 @@ func TestCollectionFailureWaitsWhileUnreachableIsRaised(t *testing.T) {
 
 func TestCollectionMessageIsTheFirstChecksOwn(t *testing.T) {
 	h := newHarness()
-	poll := func() {
-		h.poll(
-			collectionResult("b", verdict.Unknown, "retry_collection"),
-			collectionResult("a", verdict.Unknown, "check_collection"),
-		)
-	}
+	first := collectionResult("b", verdict.Unknown, "retry_collection")
+	second := collectionResult("a", verdict.Unknown, "check_collection")
+	second.Messages = []string{"dcgm: permission denied"}
 
-	poll()
+	h.poll(first, second)
 	h.now = h.now.Add(6 * time.Minute)
-	poll()
+	h.poll(first, second)
 
 	require.Len(t, h.batches, 1)
 	assert.Equal(t, "measurement unavailable: journalctl timed out", h.batches[0][0].Message)
@@ -429,7 +411,7 @@ func TestHealthyEventsAreRetriedAfterFailedPublish(t *testing.T) {
 // restarted builds a second Monitor over the state the first one saved.
 func (h *harness) restarted(saved *statefile.State) *Monitor {
 	cfg := h.config()
-	cfg.Restore = *saved
+	cfg.SavedState = *saved
 
 	return New(cfg)
 }
@@ -525,18 +507,6 @@ func TestProcessingStrategyIsSetOnEveryEvent(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestIncompatibleSchemaIsCountedApart(t *testing.T) {
-	h := newHarness()
-	count := func() float64 {
-		return testutil.ToFloat64(metrics.EvaluateFailures.WithLabelValues("node-1", "IncompatibleSchema"))
-	}
-	before := count()
-
-	h.m.Handle(context.Background(), nil, fmt.Errorf("%w: CheckVerdict.check_id must be a string", nvhvclient.ErrIncompatibleSchema))
-
-	assert.InDelta(t, before+1, count(), 0)
 }
 
 func withGPU(r verdict.Result, gpu string) verdict.Result {

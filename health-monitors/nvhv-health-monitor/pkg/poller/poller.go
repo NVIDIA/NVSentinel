@@ -72,6 +72,7 @@ func (p *Poller) pollOnce(ctx context.Context) {
 	}
 
 	v, err := p.Evaluator.Evaluate(callCtx, r)
+
 	if ctx.Err() != nil {
 		return // shutting down; not an NVHV failure
 	}

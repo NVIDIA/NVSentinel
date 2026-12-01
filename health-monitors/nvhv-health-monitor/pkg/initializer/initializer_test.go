@@ -27,23 +27,22 @@ import (
 func TestValidate(t *testing.T) {
 	ok := Params{NodeName: "n", PollInterval: 15 * time.Second, RequestTimeout: 90 * time.Second, ProcessingStrategy: "STORE_ONLY"}
 
-	timeout, strategy, err := validate(ok)
-	require.NoError(t, err)
-	assert.Equal(t, 90*time.Second, timeout, "the timeout may exceed the poll interval")
+	strategy, err := validate(ok)
+	require.NoError(t, err, "the timeout may exceed the poll interval")
 	assert.Equal(t, pb.ProcessingStrategy_STORE_ONLY, strategy)
 
-	_, _, err = validate(Params{PollInterval: time.Second})
+	_, err = validate(Params{PollInterval: time.Second})
 	assert.ErrorContains(t, err, "node name is required")
 
-	_, _, err = validate(Params{NodeName: "n"})
+	_, err = validate(Params{NodeName: "n"})
 	assert.ErrorContains(t, err, "poll-interval must be positive")
 
 	ok.RequestTimeout = 0
-	_, _, err = validate(ok)
+	_, err = validate(ok)
 	assert.ErrorContains(t, err, "request-timeout must be positive")
 
 	ok.RequestTimeout = time.Minute
 	ok.ProcessingStrategy = "NOT_A_STRATEGY"
-	_, _, err = validate(ok)
+	_, err = validate(ok)
 	assert.ErrorContains(t, err, "unexpected processingStrategy value")
 }
