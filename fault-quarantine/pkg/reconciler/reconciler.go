@@ -36,6 +36,7 @@ import (
 
 	annotationutil "github.com/nvidia/nvsentinel/commons/pkg/annotation"
 	cordonlabels "github.com/nvidia/nvsentinel/commons/pkg/labels"
+	"github.com/nvidia/nvsentinel/commons/pkg/nodeloop"
 	"github.com/nvidia/nvsentinel/commons/pkg/server"
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
@@ -131,6 +132,12 @@ type Reconciler struct {
 	sessionEndLocks sync.Map
 	// pendingCancels tracks the queued nodes that aren't finished yet.
 	pendingCancels pendingCancellations
+
+	// Kubernetes mode (ADR-067, nodestore_loop.go). All four are zero with a database.
+	nodeStore    datastore.NodeStore
+	loop         *nodeloop.Loop
+	ruleSetEvals []evaluator.RuleSetEvaluatorIface
+	rulesets     rulesetsConfig
 }
 
 var (
@@ -210,6 +217,15 @@ func (r *Reconciler) Start(ctx context.Context) error {
 	}
 	defer ds.Close(ctx)
 
+	if ds.Provider() == datastore.ProviderKubernetes {
+		return r.runNodeStoreLoop(ctx, ds)
+	}
+
+	return r.runDatabaseLoop(ctx, ds)
+}
+
+// runDatabaseLoop runs fault-quarantine with a database: it handles each health event of the change stream.
+func (r *Reconciler) runDatabaseLoop(ctx context.Context, ds datastore.DataStore) error {
 	// Get database client and change stream watcher from datastore
 	datastoreAdapter, ok := ds.(interface {
 		GetDatabaseClient() client.DatabaseClient
@@ -309,7 +325,7 @@ func (r *Reconciler) prepareEventProcessing(ctx context.Context,
 		return nil, rulesetsConfig{}, fmt.Errorf("failed to initialize rule set evaluators: %w", err)
 	}
 
-	validationClient, err := validation.NewValidationClient(r.config.TomlConfig, r.k8sClient, ds.HealthEventStore())
+	validationClient, err := r.newValidationClient(ds)
 	if err != nil {
 		return nil, rulesetsConfig{}, fmt.Errorf("failed to initialize validation client: %w", err)
 	}
@@ -325,6 +341,16 @@ func (r *Reconciler) prepareEventProcessing(ctx context.Context,
 	r.initializeQuarantineMetrics(ctx)
 
 	return ruleSetEvals, cfg, nil
+}
+
+// newValidationClient returns the ADR-049 validation client. In Kubernetes mode, a full drain is a Succeeded drain
+// record of the session with no scope (ADR-067). With a database, it is the drain history of the events, as today.
+func (r *Reconciler) newValidationClient(ds datastore.DataStore) (*validation.ValidationClient, error) {
+	if ds.Provider() == datastore.ProviderKubernetes {
+		return validation.NewValidationClientWithDrainCheck(r.config.TomlConfig, r.k8sClient, r.fullyDrainedInSession)
+	}
+
+	return validation.NewValidationClient(r.config.TomlConfig, r.k8sClient, ds.HealthEventStore())
 }
 
 func (r *Reconciler) configureColdStart(
@@ -992,8 +1018,15 @@ func (r *Reconciler) evaluateRulesets(
 
 		creatorID := event.Metadata["creator_id"]
 		labelsMap.LoadOrStore(r.cordonedByLabelKey, event.Agent+"-"+creatorID)
+
+		// A view of Kubernetes mode has no message, so the reason there is the check name (ADR-067).
+		reason := event.Message
+		if r.nodeStore != nil {
+			reason = event.CheckName
+		}
+
 		labelsMap.Store(r.cordonedReasonLabelKey,
-			formatCordonOrUncordonReasonValue(event.Message, 63))
+			formatCordonOrUncordonReasonValue(reason, 63))
 
 		span.SetAttributes(attribute.String("fault_quarantine.ruleset.override", "force_quarantine"))
 	}
