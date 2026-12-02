@@ -16,6 +16,7 @@ package xid
 
 import (
 	"regexp"
+	"time"
 
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/health-monitors/syslog-health-monitor/pkg/cancellation"
@@ -43,6 +44,15 @@ type XIDHandler struct {
 
 	// cancellations is the per-check rule map; nil disables emission.
 	cancellations cancellation.Resolver
+
+	// uuidLookupRetryTimeout and uuidLookupRetryInterval bound the retries of a
+	// GPU UUID lookup, because the GPU metadata can be missing for a short time
+	// after a boot.
+	uuidLookupRetryTimeout  time.Duration
+	uuidLookupRetryInterval time.Duration
+	// uuidLookupFailing is set when a lookup failed after its retries, so that
+	// the XIDs that follow do not wait again until a lookup succeeds.
+	uuidLookupFailing bool
 }
 
 type trackedEntities struct {

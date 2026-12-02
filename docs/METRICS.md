@@ -484,6 +484,7 @@ XID (GPU Error ID) errors are NVIDIA GPU driver errors:
 | `syslog_health_monitor_xid_processing_latency_seconds` | Histogram | - | Histogram of XID processing latency |
 | `syslog_health_monitor_cancellations_emitted_total` | Counter | `check`, `source_error_code`, `target_error_code` | Total number of synthetic cancellation health events that configured rules emitted |
 | `syslog_health_monitor_xid_empty_driver_version_total` | Counter | `node` | Total number of XID decode requests sent with an empty driver version |
+| `syslog_health_monitor_gpu_uuid_lookup_failures_total` | Counter | `node` | Total number of XIDs published without device entities, as a reboot, because the GPU metadata had no GPU for the PCI address of the XID after the retries |
 
 #### SXID Error Metrics
 

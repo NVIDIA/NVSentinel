@@ -1159,6 +1159,7 @@ func TestBootIDChange_RealJournalFormat_ReportsCurrentBootXIDsOnce(t *testing.T)
 	require.NoError(t, os.WriteFile(stateFilePath, stateData, 0o600))
 
 	client := &mockPlatformConnectorClient{}
+	writeGPUMetadata(t, dir+"/metadata.json", "0000:3b:00.0")
 	sm, err := NewSyslogMonitorWithFactory(TEST_NODE, []CheckDefinition{check}, client,
 		TEST_AGENT, TEST_COMPONENT, "60s", stateFilePath, mockFactory,
 		"", dir+"/metadata.json", pb.ProcessingStrategy_EXECUTE_REMEDIATION,
@@ -2058,6 +2059,7 @@ func TestExecuteCheck_InvalidUTF8Line_DoesNotStopTheCheck(t *testing.T) {
 			fakeJournalFactory.AddJournal(check.JournalPath, fakeJournal)
 
 			client := &marshallingPlatformConnectorClient{}
+			writeGPUMetadata(t, dir+"/metadata.json", "0000:3b:00.0")
 			sm, err := NewSyslogMonitorWithFactory(TEST_NODE, []CheckDefinition{check}, client,
 				TEST_AGENT, TEST_COMPONENT, "60s", dir+"/state.json", fakeJournalFactory,
 				"", dir+"/metadata.json", pb.ProcessingStrategy_EXECUTE_REMEDIATION,
@@ -2179,4 +2181,15 @@ func TestGPUFallenOffSuppressionNeedsXIDCheck(t *testing.T) {
 			assert.Equal(t, tc.wantReport, events != nil)
 		})
 	}
+}
+
+// writeGPUMetadata writes a GPU metadata file with one GPU at pci, so that the
+// XID handler finds its GPU UUID without waiting for the metadata.
+func writeGPUMetadata(t *testing.T, path, pci string) {
+	t.Helper()
+
+	content := fmt.Sprintf(`{"version": "1.0", "timestamp": "2026-12-01T00:00:00Z", "node_name": %q,
+"gpus": [{"gpu_id": 0, "uuid": "GPU-00000000-0000-0000-0000-000000000000", "pci_address": %q,
+"serial_number": "0", "device_name": "NVIDIA H100", "nvlinks": []}], "nvswitches": []}`, TEST_NODE, pci)
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 }
