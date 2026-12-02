@@ -57,15 +57,15 @@ type Components struct {
 func InitializeAll(ctx context.Context, params InitializationParams) (*Components, error) {
 	slog.InfoContext(ctx, "Starting fault quarantine module initialization")
 
-	tokenConfig, err := storeconfig.TokenConfigFromEnv("fault-quarantine")
-	if err != nil {
-		return nil, fmt.Errorf("failed to load token configuration: %w", err)
-	}
-
 	// Load datastore configuration using new pattern
 	datastoreConfig, err := datastore.LoadDatastoreConfig()
 	if err != nil {
 		return nil, fmt.Errorf("failed to load datastore configuration: %w", err)
+	}
+
+	tokenConfig, err := storeconfig.TokenConfigFromEnv("fault-quarantine")
+	if err != nil {
+		return nil, fmt.Errorf("failed to load token configuration: %w", err)
 	}
 
 	builder := client.GetPipelineBuilder()
