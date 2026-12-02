@@ -21,7 +21,7 @@
 #     and sed, writing to /tmp
 #   - create-mongodb-database Job (Bitnami and Percona): sh -c with kubectl,
 #     head, base64, tr, sed, grep, cut and sleep, read-only root filesystem
-#   - node-condition-cleanup hook: /bin/bash with kubectl, jq, awk, grep, wc, tr
+#   - node-condition-cleanup hook: /bin/sh with kubectl, awk, grep, sed, wc, tr
 #     and sleep, as UID 65534 with a read-only root filesystem and no
 #     capabilities
 # alpine/kubectl sets no user, so the mongodb-store helpers set runAsUser 1001
@@ -425,7 +425,7 @@ tests:
           path: spec.template.spec.initContainers[0].command[2]
           pattern: head -c 768 /dev/urandom \| base64 \| tr -d '\\n' \| head -c 1024
 
-  - it: uses a maintained default image with bash and jq for the node-condition cleanup hook
+  - it: uses the maintained default image for the node-condition cleanup hook
     template: templates/node-condition-cleanup-hook.yaml
     set:
       nodeConditionCleanup.enabled: true
@@ -437,13 +437,16 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.containers[0].image
-          value: docker.io/alpine/k8s:1.37.2
+          value: docker.io/alpine/kubectl:1.37.2
       - equal:
           path: spec.template.spec.containers[0].command[0]
-          value: /bin/bash
+          value: /bin/sh
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
-          pattern: jq -c '\.status\.conditions // \[\]'
+          pattern: jsonpath='\{\.metadata\.resourceVersion\}
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: \|\s*jq\b
       - equal:
           path: spec.template.spec.containers[0].securityContext.runAsUser
           value: 65534
@@ -496,7 +499,7 @@ tests:
     template: templates/node-condition-cleanup-hook.yaml
     set:
       nodeConditionCleanup.enabled: true
-      nodeConditionCleanup.image.repository: registry.example.com/mirror/k8s
+      nodeConditionCleanup.image.repository: registry.example.com/mirror/kubectl
       nodeConditionCleanup.image.tag: "1.37.2"
     documentSelector:
       path: kind
@@ -504,4 +507,4 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.containers[0].image
-          value: registry.example.com/mirror/k8s:1.37.2
+          value: registry.example.com/mirror/kubectl:1.37.2

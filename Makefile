@@ -637,7 +637,7 @@ helm-test:
 			echo ""; \
 		fi; \
 	done
-	@# Shell tests for scripts shipped in the umbrella chart (need bash and jq).
+	@# Shell tests for scripts shipped in the umbrella chart (need bash; the scripts run with sh).
 	@for t in distros/kubernetes/nvsentinel/tests/*_test.sh; do \
 		[ -e "$$t" ] || continue; \
 		echo "Running shell test: $$t"; \

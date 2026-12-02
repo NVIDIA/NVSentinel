@@ -123,7 +123,7 @@ spec:
         - name: DEPRECATED_CONDITIONS
           value: {{ .Values.nodeConditionCleanup.deprecatedConditions | join "," | quote }}
         command:
-        - /bin/bash
+        - /bin/sh
         - -c
         - |
 {{ .Files.Get "files/node-condition-cleanup.sh" | indent 10 }}
