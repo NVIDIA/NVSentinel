@@ -477,7 +477,7 @@ One node condition message can carry several health events. The connector compac
 
 If the result still does not fit, the connector removes diagnostic text. It also shortens GPU UUID values to 8 characters plus `...` when the same entry also has a GPU or PCI identifier. This form keeps the error code, entity tokens and recommended action. The connector uses this form only when it saves bytes.
 
-A healthy GPU event clears an entry that names its GPU index and PCI address, so a shortened entry still clears.
+A healthy event clears an entry that names every entity of the event. A shortened UUID still matches the complete UUID of the healthy event by its prefix, and the GPU index and PCI address must match too, so a shortened entry still clears.
 
 If the list still exceeds the limit, a byte-level cut is the final fallback. Lower this value to fit more health events into one condition. Raise it to keep more of the original text of each health event.
 

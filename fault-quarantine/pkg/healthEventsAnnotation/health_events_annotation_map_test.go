@@ -1052,8 +1052,7 @@ func TestAddOrUpdateEvent_PartialEscalationSurvivesJSONRoundTrip(t *testing.T) {
 	}
 }
 
-func TestReplacedGPURecoverySurvivesCompactionAndRoundTrip(t *testing.T) {
-	// A GPU_UUID fault that also carries its slot: the GPU index and PCI address.
+func TestFaultEntitiesSurviveEscalationCompactionAndRoundTrip(t *testing.T) {
 	fault := &protos.HealthEvent{
 		Version: 1, Agent: "gpu-health-monitor", ComponentClass: "GPU", CheckName: "GpuXidError", NodeName: "node-a",
 		RecommendedAction: protos.RecommendedAction_COMPONENT_RESET,
@@ -1066,9 +1065,8 @@ func TestReplacedGPURecoverySurvivesCompactionAndRoundTrip(t *testing.T) {
 	annotation := NewHealthEventsAnnotationMap()
 	require.True(t, annotation.AddOrUpdateEvent(fault))
 
-	// An escalation on the slot entities overwrites the GPU and PCI keys with a new action, so
-	// compaction projects the GPU_UUID entry down to the GPU_UUID key alone and drops the slot
-	// entities from its EntitiesImpacted.
+	// An escalation on the GPU index and PCI address overwrites those keys with a new action, so
+	// compaction projects the GPU_UUID entry down to the GPU_UUID key alone.
 	escalated := &protos.HealthEvent{
 		Version: 1, Agent: "gpu-health-monitor", ComponentClass: "GPU", CheckName: "GpuXidError", NodeName: "node-a",
 		RecommendedAction: protos.RecommendedAction_CONTACT_SUPPORT,
@@ -1079,7 +1077,6 @@ func TestReplacedGPURecoverySurvivesCompactionAndRoundTrip(t *testing.T) {
 	}
 	require.True(t, annotation.AddOrUpdateEvent(escalated))
 
-	// Round trip: actions stay correct and the slot survives in metadata.
 	encoded, err := json.Marshal(annotation)
 	require.NoError(t, err)
 	roundTripped := NewHealthEventsAnnotationMap()
@@ -1094,14 +1091,10 @@ func TestReplacedGPURecoverySurvivesCompactionAndRoundTrip(t *testing.T) {
 	assert.Equal(t, protos.RecommendedAction_COMPONENT_RESET, stored.GetRecommendedAction())
 	require.Len(t, stored.EntitiesImpacted, 1,
 		"compaction should have projected EntitiesImpacted down to the GPU_UUID key alone")
-	assert.Equal(t, "GPU_UUID", stored.EntitiesImpacted[0].EntityType,
-		"the GPU and PCI slot entities should be projected out of EntitiesImpacted")
-	assert.Equal(t, "GPU-old", stored.EntitiesImpacted[0].EntityValue)
-	require.Len(t, gpuSlotEntities(stored), 2, "the slot must survive compaction via metadata")
+	require.Len(t, faultEntitiesOf(stored), 3, "the fault's entities must survive compaction via metadata")
 
-	// A replaced GPU keeps its slot but gets a new UUID: a healthy event for the same slot clears
-	// the old UUID fault.
-	healthy := &protos.HealthEvent{
+	// A new GPU in the same slot does not belong to the old GPU's fault.
+	newGPU := &protos.HealthEvent{
 		Version: 1, Agent: "gpu-health-monitor", ComponentClass: "GPU", CheckName: "GpuXidError", NodeName: "node-a",
 		IsHealthy: true,
 		EntitiesImpacted: []*protos.Entity{
@@ -1110,11 +1103,18 @@ func TestReplacedGPURecoverySurvivesCompactionAndRoundTrip(t *testing.T) {
 			{EntityType: "PCI", EntityValue: "0000:03:00"},
 		},
 	}
-	require.Positive(t, roundTripped.RemoveEvent(healthy),
-		"the healthy event for the slot should clear the old UUID fault")
+	roundTripped.RemoveEvent(newGPU)
 
 	_, stillThere := roundTripped.Events[uuidKey]
-	assert.False(t, stillThere, "the old GPU_UUID fault should be cleared after the GPU is replaced")
+	assert.True(t, stillThere, "a healthy event for another GPU must not clear the old fault")
+
+	// The healthy event with the old GPU's entities clears it.
+	oldGPU := proto.Clone(newGPU).(*protos.HealthEvent)
+	oldGPU.EntitiesImpacted[0].EntityValue = "GPU-old"
+	require.Positive(t, roundTripped.RemoveEvent(oldGPU))
+
+	_, stillThere = roundTripped.Events[uuidKey]
+	assert.False(t, stillThere, "the old GPU_UUID fault should be cleared by its own entities")
 }
 
 func TestAddOrUpdateEventFiltered_CompoundEventsRemainCompact(t *testing.T) {
@@ -1236,8 +1236,8 @@ func gpuSlot(idx, pci, uuid string) []*protos.Entity {
 	}
 }
 
-// TestRemoveEvent_ReplacedGPU: a healthy event clears the keys of a replaced
-// GPU only when it covers the stored fault's GPU and PCI.
+// TestRemoveEvent_ReplacedGPU: a healthy event clears the fault of a replaced
+// GPU only when it names the replaced GPU's own entities.
 func TestRemoveEvent_ReplacedGPU(t *testing.T) {
 	uuidOnly := &protos.Entity{EntityType: "GPU_UUID", EntityValue: "GPU-new0"}
 
@@ -1247,33 +1247,22 @@ func TestRemoveEvent_ReplacedGPU(t *testing.T) {
 		wantRemaining int
 	}{
 		{
-			name:          "new UUID in the same slot clears all keys",
-			healthy:       gpuEvent(true, "NVLINK_DOWN", gpuSlot("0", "0000:04:00", "GPU-new0")...),
+			name:          "stored entities of the old GPU clear all keys",
+			healthy:       gpuEvent(true, "NVLINK_DOWN", gpuSlot("0", "0000:04:00", "GPU-old0")...),
 			wantRemaining: 0,
 		},
 		{
+			name:          "new UUID in the same slot clears nothing",
+			healthy:       gpuEvent(true, "NVLINK_DOWN", gpuSlot("0", "0000:04:00", "GPU-new0")...),
+			wantRemaining: 3,
+		},
+		{
 			name:          "different error code clears nothing",
-			healthy:       gpuEvent(true, "FIELD_VIOLATION", gpuSlot("0", "0000:04:00", "GPU-new0")...),
+			healthy:       gpuEvent(true, "FIELD_VIOLATION", gpuSlot("0", "0000:04:00", "GPU-old0")...),
 			wantRemaining: 3,
 		},
 		{
-			name:          "different slot clears nothing",
-			healthy:       gpuEvent(true, "NVLINK_DOWN", gpuSlot("2", "0000:06:00", "GPU-new2")...),
-			wantRemaining: 3,
-		},
-		{
-			name:          "different PCI is another GPU and clears nothing",
-			healthy:       gpuEvent(true, "NVLINK_DOWN", gpuSlot("0", "0000:05:00", "GPU-new0")...),
-			wantRemaining: 3,
-		},
-		{
-			name: "no PCI and a different UUID is another GPU and clears nothing",
-			healthy: gpuEvent(true, "NVLINK_DOWN",
-				&protos.Entity{EntityType: "GPU", EntityValue: "0"}, uuidOnly),
-			wantRemaining: 3,
-		},
-		{
-			name:          "UUID-only event only matches its own UUID",
+			name:          "UUID-only event of another GPU clears nothing",
 			healthy:       gpuEvent(true, "NVLINK_DOWN", uuidOnly),
 			wantRemaining: 3,
 		},
@@ -1300,40 +1289,6 @@ func TestGetEvent_UnhealthyReplacedGPUDoesNotMatchOldUUID(t *testing.T) {
 	_, found := hem.GetEvent(unhealthy)
 
 	assert.False(t, found)
-}
-
-// TestRemoveEvent_AllGPUsReplacedEmptiesMap: after all GPUs of a node are replaced the map is empty.
-func TestRemoveEvent_AllGPUsReplacedEmptiesMap(t *testing.T) {
-	hem := NewHealthEventsAnnotationMap()
-	pci := []string{"0000:04:00", "0000:05:00", "0000:06:00", "0000:07:00"}
-
-	for i := range pci {
-		for _, code := range []string{"NVLINK_DOWN", "FIELD_VIOLATION"} {
-			hem.AddOrUpdateEvent(gpuEvent(false, code, gpuSlot(fmt.Sprint(i), pci[i], fmt.Sprintf("GPU-old%d", i))...))
-		}
-	}
-
-	require.Equal(t, 24, hem.Count(), "4 GPUs x 2 codes x (GPU, PCI, GPU_UUID)")
-
-	for i := range pci {
-		healthy := gpuEvent(true, "", gpuSlot(fmt.Sprint(i), pci[i], fmt.Sprintf("GPU-new%d", i))...)
-		assert.Equal(t, 6, hem.RemoveEvent(healthy), "GPU %d", i)
-	}
-
-	assert.True(t, hem.IsEmpty(), "stale keys left: %d", hem.Count())
-}
-
-// TestRemoveEvent_ReplacedGPUInCompoundEvent: one GPU recovering never empties the map; the last one does.
-func TestRemoveEvent_ReplacedGPUInCompoundEvent(t *testing.T) {
-	hem := NewHealthEventsAnnotationMap()
-	stored := append(gpuSlot("0", "0000:04:00", "GPU-old0"), gpuSlot("1", "0000:05:00", "GPU-old1")...)
-	hem.AddOrUpdateEvent(gpuEvent(false, "NVLINK_DOWN", stored...))
-
-	hem.RemoveEvent(gpuEvent(true, "NVLINK_DOWN", gpuSlot("0", "0000:04:00", "GPU-new0")...))
-	assert.False(t, hem.IsEmpty(), "GPU 1 has not recovered, node must stay quarantined")
-
-	hem.RemoveEvent(gpuEvent(true, "NVLINK_DOWN", gpuSlot("1", "0000:05:00", "GPU-new1")...))
-	assert.True(t, hem.IsEmpty(), "stale keys left: %d", hem.Count())
 }
 
 // TestRemoveEvent_StaleEventsAfterIndexShift_KeepFaultyGPUQuarantined: GPU 0 falls off the bus, GPU 1
@@ -1388,10 +1343,16 @@ func TestRemoveEvent_CompoundFault_ClearsOneDeviceAtATime(t *testing.T) {
 	assert.True(t, hem.IsEmpty(), "stale keys left: %d", hem.Count())
 }
 
-// TestRemoveEvent_ReplacedGPUWithFaultyReplacement_KeepsReplacementQuarantined: GPU A is replaced by GPU
-// B in the same slot and B is faulty. The healthy event for A's stored entities clears A's fault and
-// keeps B's, so the node stays quarantined. B's own recovery then empties the map.
-func TestRemoveEvent_ReplacedGPUWithFaultyReplacement_KeepsReplacementQuarantined(t *testing.T) {
+// TestRemoveEvent_ReplacedGPU_ClearsOnlyTheOldGPU: GPU A is replaced by GPU B in the same slot and B
+// is faulty. The healthy event for A's stored entities clears A's fault and keeps B's, on the check
+// where A had a fault and on a check where only B has one.
+func TestRemoveEvent_ReplacedGPU_ClearsOnlyTheOldGPU(t *testing.T) {
+	otherCheck := func(e *protos.HealthEvent) *protos.HealthEvent {
+		e.CheckName = "GpuXidError"
+
+		return e
+	}
+
 	tests := []struct {
 		name   string
 		action protos.RecommendedAction
@@ -1412,17 +1373,34 @@ func TestRemoveEvent_ReplacedGPUWithFaultyReplacement_KeepsReplacementQuarantine
 			faultB.RecommendedAction = tt.action
 			hem.AddOrUpdateEvent(faultB)
 
+			faultBOtherCheck := otherCheck(gpuEvent(false, "XID_79", gpuSlot("0", "0000:04:00", "GPU-B")...))
+			hem.AddOrUpdateEvent(faultBOtherCheck)
+
 			hem.RemoveEvent(gpuEvent(true, "", gpuSlot("0", "0000:04:00", "GPU-A")...))
+			hem.RemoveEvent(otherCheck(gpuEvent(true, "", gpuSlot("0", "0000:04:00", "GPU-A")...)))
 
 			require.False(t, hem.IsEmpty(), "GPU B is faulty, node must stay quarantined")
 
-			_, found := hem.GetEvent(gpuEvent(false, "", &protos.Entity{EntityType: "GPU_UUID", EntityValue: "GPU-B"}))
-			assert.True(t, found, "GPU B's fault must stay")
+			uuid := func(v string) *protos.Entity { return &protos.Entity{EntityType: "GPU_UUID", EntityValue: v} }
 
-			_, found = hem.GetEvent(gpuEvent(false, "", &protos.Entity{EntityType: "GPU_UUID", EntityValue: "GPU-A"}))
+			_, found := hem.GetEvent(gpuEvent(false, "", uuid("GPU-A")))
 			assert.False(t, found, "GPU A's fault must clear")
 
+			_, found = hem.GetEvent(gpuEvent(false, "", uuid("GPU-B")))
+			assert.True(t, found, "GPU B's fault on the same check must stay")
+
+			_, found = hem.GetEvent(otherCheck(gpuEvent(false, "", uuid("GPU-B"))))
+			assert.True(t, found, "GPU B's fault on the other check must stay")
+
+			for _, key := range []string{"GPU", "PCI"} {
+				value := map[string]string{"GPU": "0", "PCI": "0000:04:00"}[key]
+				_, found = hem.GetEvent(otherCheck(gpuEvent(false, "",
+					&protos.Entity{EntityType: key, EntityValue: value})))
+				assert.True(t, found, "GPU B's %s key on the other check must stay", key)
+			}
+
 			hem.RemoveEvent(gpuEvent(true, "", gpuSlot("0", "0000:04:00", "GPU-B")...))
+			hem.RemoveEvent(otherCheck(gpuEvent(true, "", gpuSlot("0", "0000:04:00", "GPU-B")...)))
 			assert.True(t, hem.IsEmpty(), "stale keys left: %d", hem.Count())
 		})
 	}
@@ -1453,20 +1431,43 @@ func TestRemoveEvent_FaultEntitiesSurviveCompactionAndRoundTrip(t *testing.T) {
 	assert.True(t, restored.IsEmpty())
 }
 
-// TestRemoveEvent_AnnotationWithoutFaultEntities_StillMatches: an annotation written by an older
-// fault-quarantine, without the recorded entities, still loads, and its faults still clear.
-func TestRemoveEvent_AnnotationWithoutFaultEntities_StillMatches(t *testing.T) {
-	old := []*protos.HealthEvent{gpuEvent(false, "NVLINK_DOWN", gpuSlot("0", "0000:04:00", "GPU-0")...)}
-	data, err := json.Marshal(old)
-	require.NoError(t, err)
+// TestRemoveEvent_AnnotationFromOlderVersion_StillMatches: an annotation written by an older
+// fault-quarantine, without the recorded entities or with the GPU slot metadata it used to write,
+// still loads, and its faults clear only through their own entities.
+func TestRemoveEvent_AnnotationFromOlderVersion_StillMatches(t *testing.T) {
+	tests := []struct {
+		name     string
+		metadata map[string]string
+	}{
+		{name: "no metadata"},
+		{
+			name: "GPU slot metadata",
+			metadata: map[string]string{
+				"nvsentinel.dgxc.nvidia.com/gpu-recovery-slot": `[{"entityType":"GPU","entityValue":"0"},` +
+					`{"entityType":"PCI","entityValue":"0000:04:00"}]`,
+			},
+		},
+	}
 
-	hem := NewHealthEventsAnnotationMap()
-	require.NoError(t, json.Unmarshal(data, hem))
-	require.Equal(t, 3, hem.Count())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fault := gpuEvent(false, "NVLINK_DOWN", gpuSlot("0", "0000:04:00", "GPU-0")...)
+			fault.Metadata = tt.metadata
 
-	assert.Zero(t, hem.RemoveEvent(gpuEvent(true, "", gpuSlot("0", "0000:05:00", "GPU-9")...)))
-	assert.Equal(t, 3, hem.RemoveEvent(gpuEvent(true, "", gpuSlot("0", "0000:04:00", "GPU-0")...)))
-	assert.True(t, hem.IsEmpty())
+			data, err := json.Marshal([]*protos.HealthEvent{fault})
+			require.NoError(t, err)
+
+			hem := NewHealthEventsAnnotationMap()
+			require.NoError(t, json.Unmarshal(data, hem))
+			require.Equal(t, 3, hem.Count())
+
+			assert.Zero(t, hem.RemoveEvent(gpuEvent(true, "", gpuSlot("0", "0000:05:00", "GPU-9")...)))
+			assert.Zero(t, hem.RemoveEvent(gpuEvent(true, "", gpuSlot("0", "0000:04:00", "GPU-9")...)),
+				"a new GPU in the same slot does not clear the old fault")
+			assert.Equal(t, 3, hem.RemoveEvent(gpuEvent(true, "", gpuSlot("0", "0000:04:00", "GPU-0")...)))
+			assert.True(t, hem.IsEmpty())
+		})
+	}
 }
 
 // TestAddOrUpdateEvent_RecordsFaultEntities: a fault with more than one entity records them in its
@@ -1499,4 +1500,25 @@ func TestAddOrUpdateEvent_RecordsFaultEntities(t *testing.T) {
 			assert.False(t, ok, "the caller's event must not be changed")
 		})
 	}
+}
+
+// TestRemoveEvent_FaultWithoutUUID_ClearsOnlyThroughItsOwnEntities: a fault that names no GPU UUID is not
+// cleared by a healthy event that adds a UUID, because that UUID does not belong to the fault. A healthy
+// event with the fault's own entities clears it.
+func TestRemoveEvent_FaultWithoutUUID_ClearsOnlyThroughItsOwnEntities(t *testing.T) {
+	slotOnly := []*protos.Entity{
+		{EntityType: "GPU", EntityValue: "0"},
+		{EntityType: "PCI", EntityValue: "0000:04:00"},
+	}
+
+	hem := NewHealthEventsAnnotationMap()
+	hem.AddOrUpdateEvent(gpuEvent(false, "NVLINK_DOWN", slotOnly...))
+	require.Equal(t, 2, hem.Count())
+
+	assert.Zero(t, hem.RemoveEvent(gpuEvent(true, "", gpuSlot("0", "0000:04:00", "GPU-A")...)),
+		"a healthy event that names a UUID the fault does not have must not clear it")
+	assert.False(t, hem.IsEmpty())
+
+	assert.Equal(t, 2, hem.RemoveEvent(gpuEvent(true, "", slotOnly...)))
+	assert.True(t, hem.IsEmpty())
 }

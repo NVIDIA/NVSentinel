@@ -8933,7 +8933,9 @@ func TestE2E_ManualUntaintAnnotationCleanup(t *testing.T) {
 	}, eventuallyTimeout, eventuallyPollInterval, "Manual untaint annotation should be removed, FQ annotations added with taint applied")
 }
 
-// TestE2E_ReplacedGPUsUncordonNode: a node whose GPUs were replaced (same slots, new UUIDs) is uncordoned.
+// TestE2E_ReplacedGPUsUncordonNode: a node whose GPUs were replaced (same slots, new UUIDs) stays
+// cordoned for healthy events of the new GPUs, and is uncordoned by healthy events that name the
+// entities of the replaced GPUs.
 func TestE2E_ReplacedGPUsUncordonNode(t *testing.T) {
 	ctx, cancel := context.WithTimeout(e2eTestContext, 30*time.Second)
 	defer cancel()
@@ -8992,11 +8994,24 @@ func TestE2E_ReplacedGPUsUncordonNode(t *testing.T) {
 		}, eventuallyTimeout, eventuallyPollInterval, "GPU %d should be tracked", i)
 	}
 
-	t.Log("Replace the GPUs: same index and PCI address, new UUIDs")
+	t.Log("Replace the GPUs: the new GPUs report healthy in the same slots")
 	for i := 0; i < 4; i++ {
 		mockWatcher.EventsChan <- &TestEvent{Data: createHealthEventBSON(
 			generateTestID(), nodeName, "GpuNvlinkWatch", true, false,
 			slot(i, fmt.Sprintf("GPU-new%d", i)), model.StatusInProgress,
+		)}
+	}
+
+	require.Never(t, func() bool {
+		node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+		return err == nil && !node.Spec.Unschedulable
+	}, neverTimeout, eventuallyPollInterval, "healthy events of the new GPUs must not uncordon the node")
+
+	t.Log("The monitor sends healthy events with the entities of the replaced GPUs")
+	for i := 0; i < 4; i++ {
+		mockWatcher.EventsChan <- &TestEvent{Data: createHealthEventBSON(
+			generateTestID(), nodeName, "GpuNvlinkWatch", true, false,
+			slot(i, fmt.Sprintf("GPU-old%d", i)), model.StatusInProgress,
 		)}
 
 		remaining := 12 - 3*(i+1)
@@ -9090,8 +9105,14 @@ func TestE2E_StaleRecoveryAfterIndexShift_KeepsNodeCordoned(t *testing.T) {
 	send(true, gpu("1", "0000:05:00", "GPU-1"))
 	send(true, gpu("2", "0000:06:00", "GPU-2"))
 
-	require.Eventually(t, func() bool { return trackedKeys() == 3 }, eventuallyTimeout, eventuallyPollInterval,
-		"only the old GPU index key should clear; the current fault keeps its keys")
+	// The old and the current fault share the PCI and UUID keys. Which fault owns them after the
+	// annotation round trip depends on the order of the stored events, so the old fault's healthy
+	// event removes either only GPU:2 (3 keys left) or GPU:2, PCI and UUID (1 key left). In both
+	// cases the current fault keeps at least its GPU:1 key.
+	require.Eventually(t, func() bool {
+		n := trackedKeys()
+		return n == 1 || n == 3
+	}, eventuallyTimeout, eventuallyPollInterval, "the old fault's healthy event should be processed")
 	require.Never(t, func() bool {
 		node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 		return err == nil && !node.Spec.Unschedulable

@@ -350,47 +350,13 @@ func (r *K8sConnector) aggregateEventMessages(messages []string, events []*proto
 		case !event.IsHealthy:
 			messages = r.addMessageIfNotExist(messages, event)
 		case len(event.EntitiesImpacted) > 0:
-			entities := recoveryEntities(event)
-			messages = r.removeImpactedEntitiesMessagesScoped(messages, entities, event.ErrorCode)
-
-			if strings.EqualFold(event.ComponentClass, "GPU") {
-				messages = removeLegacyGPUMessages(messages, entities, event.ErrorCode)
-			}
+			messages = r.removeImpactedEntitiesMessagesScoped(messages, event.EntitiesImpacted, event.ErrorCode)
 		default: // healthy event with no impacted entities — full recovery, clear all messages
 			messages = []string{}
 		}
 	}
 
 	return messages
-}
-
-// recoveryEntities drops the physical GPU UUID from recovery identity when a
-// stable GPU slot identifier is available. A replacement GPU keeps its logical
-// index or PCI address but receives a new UUID, so requiring the UUID would
-// leave the historical node condition active after the hardware is healthy.
-func recoveryEntities(event *protos.HealthEvent) []*protos.Entity {
-	if !strings.EqualFold(event.ComponentClass, "GPU") {
-		return event.EntitiesImpacted
-	}
-
-	hasStableGPUIdentity := false
-	entities := make([]*protos.Entity, 0, len(event.EntitiesImpacted))
-
-	for _, entity := range event.EntitiesImpacted {
-		if strings.EqualFold(entity.EntityType, "GPU") || strings.EqualFold(entity.EntityType, "PCI") {
-			hasStableGPUIdentity = true
-		}
-
-		if !strings.EqualFold(entity.EntityType, "GPU_UUID") {
-			entities = append(entities, entity)
-		}
-	}
-
-	if !hasStableGPUIdentity {
-		return event.EntitiesImpacted
-	}
-
-	return entities
 }
 
 func parseMessages(message string) []string {
@@ -616,71 +582,6 @@ func (r *K8sConnector) removeImpactedEntitiesMessagesScoped(
 	}
 
 	return newMessages
-}
-
-// removeLegacyGPUMessages removes GPU faults recorded before messages carried a
-// PCI token, keeping messages that do not match errorCodes.
-func removeLegacyGPUMessages(messages []string, entities []*protos.Entity, errorCodes []string) []string {
-	var kept []string
-
-	for _, msg := range messages {
-		if !legacyGPUMessageMatches(msg, entities) || !messageMatchesAnyErrorCode(msg, errorCodes) {
-			kept = append(kept, msg)
-		}
-	}
-
-	return kept
-}
-
-// legacyGPUMessageMatches reports whether msg is a complete entry written before
-// PCI tokens existed whose identity starts with the recovered GPU and names
-// every other non-PCI entity.
-func legacyGPUMessageMatches(msg string, entities []*protos.Entity) bool {
-	tokens, ok := legacyIdentityTokens(msg)
-	if !ok {
-		return false
-	}
-
-	hasGPU := false
-
-	for _, entity := range entities {
-		token := entity.EntityType + ":" + entity.EntityValue
-
-		switch entity.EntityType {
-		case "PCI": // absence checked by legacyIdentityTokens
-		case "GPU":
-			if tokens[0] != token {
-				return false
-			}
-
-			hasGPU = true
-		default:
-			if !slices.Contains(tokens, token) {
-				return false
-			}
-		}
-	}
-
-	return hasGPU
-}
-
-// legacyIdentityTokens returns the non-ErrorCode identity tokens of msg when it
-// is a complete entry without a PCI token. Truncated entries do not qualify.
-func legacyIdentityTokens(msg string) ([]string, bool) {
-	raIdx := strings.LastIndex(msg, recommendedActionMarker)
-	if raIdx < 0 {
-		return nil, false
-	}
-
-	identity, diagnostic := splitIdentityAndDiagnostic(msg[:raIdx])
-	tokens := slices.DeleteFunc(strings.Fields(identity), func(token string) bool {
-		return strings.HasPrefix(token, "ErrorCode:")
-	})
-	hasPCI := slices.ContainsFunc(tokens, func(token string) bool {
-		return strings.HasPrefix(token, "PCI:")
-	})
-
-	return tokens, len(tokens) > 0 && !hasPCI && !strings.HasPrefix(diagnostic, "PCI:")
 }
 
 // messageMatchesAnyErrorCode reports whether msg carries one of errorCodes.
@@ -1432,16 +1333,16 @@ func splitIdentityAndDiagnostic(beforeRA string) (string, string) {
 }
 
 // shortIdentityUUIDLen is how many characters of a GPU_UUID value an entry keeps
-// when it is shrunk to make room. A shortened entry recovers through its GPU
-// index and PCI address; the shortened UUID preserves the token used by
-// deduplication.
+// when it is shrunk to make room. A healthy event with the complete UUID still
+// matches the shortened token by its prefix, and the entry's other entities must
+// match too; the shortened UUID preserves the token used by deduplication.
 const shortIdentityUUIDLen = 8
 
 // shortenIdentityForSpace rewrites a complete entry to the shortest form that a
 // recovery event and the identity match still recognise: the ErrorCode and entity
 // tokens, the GPU_UUID value cut to shortIdentityUUIDLen characters plus the
-// truncation suffix when the entry also names a GPU index or PCI address (the
-// tokens recoveryEntities matches on), no diagnostic text, and the Recommended
+// truncation suffix when the entry also names a GPU index or PCI address, which
+// keep a shortened UUID from matching another GPU, no diagnostic text, and the Recommended
 // Action. Entries without the Recommended Action marker, or whose rewritten
 // form saves no space, are returned unchanged.
 func shortenIdentityForSpace(msg string) string {
