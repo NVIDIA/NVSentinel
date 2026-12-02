@@ -17,6 +17,7 @@ package drain
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -26,6 +27,10 @@ import (
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 	"github.com/nvidia/nvsentinel/store-client/pkg/query"
 )
+
+// ErrHealthEventNotFound means that a health event is no longer in the datastore, for example because the
+// quarantine of its node outlasted the event retention.
+var ErrHealthEventNotFound = errors.New("health event not found")
 
 /*
 IsNodeDrained returns if the given node is drained based on the current status of HealthEvents. The HealthEvent ID
@@ -54,10 +59,15 @@ In both contexts, the scope of an earlier event comes from its recorded drain de
 with no scope is a full drain. A record with a scope is a partial drain of that entity. partialDrainEnabled is used
 only for an event that has no record, such as an event written before node-drainer recorded decisions. When it is
 false, an event with no record is treated as fully drained.
+
+An event that is no longer in the datastore proves nothing. If no other event proves the drain, the returned error
+wraps ErrHealthEventNotFound, so that each caller decides how to treat a drain it cannot check.
 */
 func IsNodeDrained(ctx context.Context, healthEventStore datastore.HealthEventStore, nodeName string,
 	events []*protos.HealthEvent, excludeEventID string, currentPartialEntity *protos.Entity,
 	partialDrainEnabled bool) (bool, error) {
+	var notFoundErr error
+
 	for _, event := range events {
 		if event == nil || len(event.Id) == 0 || event.Id == excludeEventID {
 			continue
@@ -65,6 +75,12 @@ func IsNodeDrained(ctx context.Context, healthEventStore datastore.HealthEventSt
 
 		provesDrained, err := didDrainCompleteForEvent(ctx, healthEventStore, nodeName, event.Id, currentPartialEntity,
 			partialDrainEnabled)
+		if errors.Is(err, ErrHealthEventNotFound) {
+			notFoundErr = err
+
+			continue
+		}
+
 		if err != nil {
 			return false, err
 		}
@@ -74,7 +90,7 @@ func IsNodeDrained(ctx context.Context, healthEventStore datastore.HealthEventSt
 		}
 	}
 
-	return false, nil
+	return false, notFoundErr
 }
 
 func didDrainCompleteForEvent(ctx context.Context, healthEventStore datastore.HealthEventStore, nodeName,
@@ -137,6 +153,10 @@ func getHealthEventFromId(ctx context.Context, healthEventStore datastore.Health
 	events, err := healthEventStore.FindHealthEventsByQuery(ctx, q)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to query health events for node %s and event ID %s: %w", nodeName, id, err)
+	}
+
+	if len(events) == 0 {
+		return nil, nil, fmt.Errorf("%w: node %s, event ID %s", ErrHealthEventNotFound, nodeName, id)
 	}
 
 	if len(events) != 1 {

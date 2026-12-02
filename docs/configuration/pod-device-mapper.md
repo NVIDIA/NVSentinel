@@ -92,7 +92,7 @@ The poll period is 30 seconds. Thus, the default tolerates five minutes of failu
 
 The pod device mapper records the devices that [`global.partialRemediationEntityTypes`](node-drainer.md#partial-drain) lists, the same value that the node-drainer reads. The chart renders it into the `pod-device-mapper` ConfigMap, which the mapper reads at start. With the default `RollingUpdate` strategy, a change to the value restarts the mapper pods. With `OnDelete`, each mapper pod keeps the old value until you delete it.
 
-- For a device-plugin entry, the mapper records the device IDs that the kubelet reports under each of the `resourceNames`.
+- For a device-plugin entry, the mapper records the device IDs that the kubelet reports under each of the `resourceNames`. If the entry sets `replicaSeparator`, the mapper records only the part of an ID before the first occurrence of it, once for each device. The default GPU entry uses `::` for `nvidia.com/gpu`, `nvidia.com/pgpu` and `nvidia.com/gpu.shared`. The mapper records `GPU-aaaa::0` and `GPU-aaaa::1` as `GPU-aaaa`. See [GPU sharing](node-drainer.md#gpu-sharing).
 - For a DRA entry, the kubelet reports each allocated device with its driver, pool and device name. The mapper finds that device in the ResourceSlices of its node, and records the value of the `entityValueAttribute` attribute under the `driver` name. A driver can name its own attributes without its domain, so `uuid` and `gpu.nvidia.com/uuid` are the same attribute of the `gpu.nvidia.com` driver. The attribute must have a string value. Only ResourceSlices that set `spec.nodeName` to the node are read.
 
 For a full GPU, the NVIDIA DRA driver sets the `uuid` attribute to the GPU UUID from NVML. This is the same value that the GPU health monitor reports as `GPU_UUID`, so the default entry matches the events. For other NVIDIA DRA devices, `uuid` has a different value, so partial drains for `GPU_UUID` do not match them: a MIG device has the UUID of the MIG device (`MIG-...`), and a GPU for VFIO passthrough has a UUID that the driver derives from the PCI address.
@@ -133,7 +133,8 @@ NODE_NAME=gpu-node-1 pod-device-mapper \
   scopedActions = ["COMPONENT_RESET"]
 
   [[partialRemediationEntityTypes.GPU_UUID.devices]]
-    resourceNames = ["nvidia.com/gpu", "nvidia.com/pgpu"]
+    replicaSeparator = "::"
+    resourceNames = ["nvidia.com/gpu", "nvidia.com/pgpu", "nvidia.com/gpu.shared"]
 
   [[partialRemediationEntityTypes.GPU_UUID.devices]]
     deviceClasses = ["gpu.nvidia.com"]

@@ -36,7 +36,7 @@ func accelEntityType(actions ...string) PartialRemediationEntityType {
 func gpuEntityType() PartialRemediationEntityType {
 	return PartialRemediationEntityType{
 		Devices: []PartialRemediationDevice{
-			{ResourceNames: []string{"nvidia.com/gpu", "nvidia.com/pgpu"}},
+			{ResourceNames: []string{"nvidia.com/gpu", "nvidia.com/pgpu", "nvidia.com/gpu.shared"}, ReplicaSeparator: "::"},
 			{Driver: GPUDRADriverName, DeviceClasses: []string{GPUDRADriverName}, EntityValueAttribute: "uuid"},
 		},
 		ScopedActions: []string{"COMPONENT_RESET"},
@@ -61,6 +61,33 @@ func TestPartialRemediationEntityTypesValidate(t *testing.T) {
 		{
 			name:  "entity type without scoped actions",
 			types: PartialRemediationEntityTypes{"ACCEL_SERIAL": accelEntityType()},
+		},
+		{
+			name: "replica separator on a device-plugin entry",
+			types: PartialRemediationEntityTypes{"ACCEL_SERIAL": {
+				Devices:       []PartialRemediationDevice{{ResourceNames: []string{"example.com/accel"}, ReplicaSeparator: "#"}},
+				ScopedActions: []string{"accel-reset"},
+			}},
+		},
+		{
+			name: "replica separator on a DRA entry",
+			types: PartialRemediationEntityTypes{"ACCEL_SERIAL": {
+				Devices: []PartialRemediationDevice{{
+					Driver: "accel.example.com", DeviceClasses: []string{"accel"}, EntityValueAttribute: "serial",
+					ReplicaSeparator: "::",
+				}},
+			}},
+			wantErr: []string{"devices[0]: replicaSeparator applies only to an entry with resourceNames"},
+		},
+		{
+			name: "resource name with two replica separators",
+			types: PartialRemediationEntityTypes{"ACCEL_SERIAL": {
+				Devices: []PartialRemediationDevice{
+					{ResourceNames: []string{"example.com/accel"}, ReplicaSeparator: "::"},
+					{ResourceNames: []string{"example.com/accel"}},
+				},
+			}},
+			wantErr: []string{`resource name example.com/accel is listed with replicaSeparator "::" and ""`},
 		},
 		{
 			name:    "empty entity type name",
@@ -242,8 +269,9 @@ func TestPartialRemediationEntityTypesEntityTypeForAction(t *testing.T) {
 func TestPartialRemediationEntityTypeNames(t *testing.T) {
 	gpu := gpuEntityType()
 
-	if got, want := gpu.AnnotationKeys(), []string{"nvidia.com/gpu", "nvidia.com/pgpu", "gpu.nvidia.com"}; !slices.Equal(got, want) {
-		t.Errorf("AnnotationKeys() = %q, want %q", got, want)
+	annotationKeys := []string{"nvidia.com/gpu", "nvidia.com/pgpu", "nvidia.com/gpu.shared", "gpu.nvidia.com"}
+	if got := gpu.AnnotationKeys(); !slices.Equal(got, annotationKeys) {
+		t.Errorf("AnnotationKeys() = %q, want %q", got, annotationKeys)
 	}
 
 	if got, want := gpu.DeviceClasses(), []string{"gpu.nvidia.com"}; !slices.Equal(got, want) {
@@ -264,7 +292,8 @@ func TestPartialRemediationEntityTypeNames(t *testing.T) {
 		t.Errorf("AllDevices().DeviceClasses() = %q, want %q", got, want)
 	}
 
-	if got, want := all.ResourceNames(), []string{"nvidia.com/gpu", "nvidia.com/pgpu"}; !slices.Equal(got, want) {
-		t.Errorf("AllDevices().ResourceNames() = %q, want %q", got, want)
+	resourceNames := []string{"nvidia.com/gpu", "nvidia.com/pgpu", "nvidia.com/gpu.shared"}
+	if got := all.ResourceNames(); !slices.Equal(got, resourceNames) {
+		t.Errorf("AllDevices().ResourceNames() = %q, want %q", got, resourceNames)
 	}
 }

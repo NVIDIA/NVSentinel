@@ -24,6 +24,7 @@
 type, so a device name or DeviceClass can belong to only one entity type. */}}
 {{- $nameOwner := dict }}
 {{- $deviceClassOwner := dict }}
+{{- $replicaSeparator := dict }}
 {{- range $name := keys $types | sortAlpha }}
 {{- if eq $name "" }}
 {{- fail "global.partialRemediationEntityTypes has an entity type with an empty name" }}
@@ -51,6 +52,9 @@ one attribute for each driver. */}}
 {{- if not (or $isDevicePlugin $isDRA) }}
 {{- fail (printf "%s.devices[%d] is empty. Set resourceNames, or driver, deviceClasses and entityValueAttribute." $path $i) }}
 {{- end }}
+{{- if and $isDRA $device.replicaSeparator }}
+{{- fail (printf "%s.devices[%d] is a DRA entry. replicaSeparator applies only to an entry with resourceNames." $path $i) }}
+{{- end }}
 {{- if and $isDRA (not (and $device.driver $device.deviceClasses $device.entityValueAttribute)) }}
 {{- fail (printf "%s.devices[%d] is a DRA entry, so it needs driver, deviceClasses and entityValueAttribute." $path $i) }}
 {{- end }}
@@ -68,6 +72,14 @@ one attribute for each driver. */}}
 {{- fail (printf "Device name %s is listed under both %s and %s. The pod device annotation does not record the entity type, so a device name can belong to only one entity type." $deviceName (index $nameOwner $deviceName) $name) }}
 {{- end }}
 {{- $_ := set $nameOwner $deviceName $name }}
+{{- end }}
+{{- /* The pod device mapper strips the replica suffix by resource name, so a resource name has one separator. */}}
+{{- range $resourceName := $device.resourceNames | default list }}
+{{- $separator := $device.replicaSeparator | default "" }}
+{{- if and (hasKey $replicaSeparator $resourceName) (ne (index $replicaSeparator $resourceName) $separator) }}
+{{- fail (printf "Resource name %s is listed with replicaSeparator %q and %q. A resource name can have only one." $resourceName (index $replicaSeparator $resourceName) $separator) }}
+{{- end }}
+{{- $_ := set $replicaSeparator $resourceName $separator }}
 {{- end }}
 {{- range $deviceClass := $device.deviceClasses | default list }}
 {{- if and (hasKey $deviceClassOwner $deviceClass) (ne (index $deviceClassOwner $deviceClass) $name) }}

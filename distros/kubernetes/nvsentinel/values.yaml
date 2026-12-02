@@ -273,7 +273,10 @@ global:
   # true. Each key is an entity type of health events. devices lists how pods get
   # a device of that type: a device-plugin entry with resourceNames, or a DRA
   # entry with driver, deviceClasses and entityValueAttribute (the ResourceSlice
-  # attribute whose value health events report). scopedActions lists the actions,
+  # attribute whose value health events report). A device-plugin entry can set
+  # replicaSeparator: with GPU sharing (time-slicing or MPS) the NVIDIA device
+  # plugin reports each replica as <uuid>::<n>, and the pod device mapper records
+  # only the part before "::". scopedActions lists the actions,
   # built-in or custom, that repair one device of the type; node-drainer drains
   # only the pods that use that device for them. An action can be scoped to only
   # one entity type. Add a device type under another key. To stop partial drains
@@ -282,7 +285,8 @@ global:
   partialRemediationEntityTypes:
     GPU_UUID:
       devices:
-        - resourceNames: ["nvidia.com/gpu", "nvidia.com/pgpu"]
+        - resourceNames: ["nvidia.com/gpu", "nvidia.com/pgpu", "nvidia.com/gpu.shared"]
+          replicaSeparator: "::"
         - driver: gpu.nvidia.com
           deviceClasses: ["gpu.nvidia.com"]
           entityValueAttribute: uuid
@@ -697,9 +701,14 @@ nodeConditionCleanup:
   deprecatedConditions: []
   # - "OldConditionType1"
   # - "OldConditionType2"
+  # The hook runs files/node-condition-cleanup.sh with /bin/bash as UID 65534,
+  # with a read-only root filesystem and no capabilities. The script needs bash,
+  # kubectl, jq, awk, grep, wc, tr and sleep. alpine/k8s is Alpine with kubectl,
+  # bash and jq, published for amd64 and arm64. The smaller alpine/kubectl that
+  # the mongodb-store helpers use has neither bash nor jq.
   image:
-    repository: docker.io/bitnamilegacy/kubectl
-    tag: "1.30.6"
+    repository: docker.io/alpine/k8s
+    tag: "1.37.2"
     pullPolicy: IfNotPresent
   resources:
     limits:
