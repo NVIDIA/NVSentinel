@@ -130,7 +130,8 @@ func Run(ctx context.Context, role Role, opts Options) error {
 
 	grpcServer := grpc.NewServer(append(spec.ServerOptions, grpc.StatsHandler(&server.ConnectionTagger{}),
 		grpc.ChainUnaryInterceptor(spec.Interceptors...))...)
-	pb.RegisterPlatformConnectorServer(grpcServer, &server.PlatformConnectorServer{Pipeline: pipe, Connector: conns.Set})
+	pb.RegisterPlatformConnectorServer(grpcServer,
+		&server.PlatformConnectorServer{Pipeline: pipe, Connector: conns.Set, BeforeDedup: conns.BeforeDedup})
 
 	return serve(ctx, cancel, spec, grpcServer, conns, opts.MetricsPort)
 }

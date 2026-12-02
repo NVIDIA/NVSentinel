@@ -217,8 +217,8 @@ func TestRun_ReadyzFollowsTheRole(t *testing.T) {
 	}
 }
 
-// connectionRecorder is a role that adds itself to the connector set of the role it wraps. As a connector, it
-// records the connection id of each batch.
+// connectionRecorder is a role that makes itself the Kubernetes store connector (BeforeDedup) of the role it
+// wraps. As a connector, it records the connection id of each batch.
 type connectionRecorder struct {
 	bootstrap.Role
 
@@ -229,7 +229,7 @@ type connectionRecorder struct {
 func (r *connectionRecorder) Server(
 	ctx context.Context, raw map[string]any, opts bootstrap.Options, conns *bootstrap.Connectors,
 ) (*bootstrap.Spec, error) {
-	conns.Set = append(conns.Set, r)
+	conns.BeforeDedup = r
 
 	return r.Role.Server(ctx, raw, opts, conns)
 }
@@ -244,8 +244,8 @@ func (r *connectionRecorder) ProcessBatch(ctx context.Context, _ *pb.HealthEvent
 }
 
 // TestRun_TwoClients_EachConnectionHasItsOwnID: Run gives each client connection its own id, and every batch
-// of the connection carries it. The Kubernetes store connector keeps the state of each monitor connection by
-// this id.
+// of the connection carries it. Run hands the batches to the Kubernetes store connector, which keeps the state
+// of each monitor connection by this id.
 func TestRun_TwoClients_EachConnectionHasItsOwnID(t *testing.T) {
 	socket := filepath.Join(t.TempDir(), "pc.sock")
 	opts := bootstrap.Options{ConfigPath: writeTestConfig(t), MetricsPort: freePort(t)}

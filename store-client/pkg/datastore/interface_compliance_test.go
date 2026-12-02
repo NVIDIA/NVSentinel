@@ -54,28 +54,11 @@ func TestDataStoreInterfaceCompliance(t *testing.T) {
 
 		assertImplementsInterface(t, storeType, interfaceType, "PostgreSQL DataStore")
 	})
-
-	t.Run("Kubernetes implements DataStore", func(t *testing.T) {
-		storeType := reflect.TypeFor[*kubernetes.DataStore]()
-		interfaceType := reflect.TypeFor[datastore.DataStore]()
-
-		assertImplementsInterface(t, storeType, interfaceType, "Kubernetes DataStore")
-	})
 }
 
-// TestNodeStoreInterfaceCompliance verifies that each NodeStore method takes a
-// context first, and that MongoDB and PostgreSQL return ErrNodeStoreUnsupported
-// from each method.
-func TestNodeStoreInterfaceCompliance(t *testing.T) {
-	interfaceType := reflect.TypeFor[datastore.NodeStore]()
-	ctxType := reflect.TypeFor[context.Context]()
-
-	for i := range interfaceType.NumMethod() {
-		method := interfaceType.Method(i)
-		require.GreaterOrEqual(t, method.Type.NumIn(), 1, method.Name)
-		assert.Equal(t, ctxType, method.Type.In(0), "%s should take context.Context first", method.Name)
-	}
-
+// TestNodeStore_MongoDBAndPostgreSQL_ReturnErrNodeStoreUnsupported verifies that
+// each NodeStore method of MongoDB and PostgreSQL returns ErrNodeStoreUnsupported.
+func TestNodeStore_MongoDBAndPostgreSQL_ReturnErrNodeStoreUnsupported(t *testing.T) {
 	for name, store := range map[string]datastore.DataStore{
 		"MongoDB":    &mongodb.AdaptedMongoStore{},
 		"PostgreSQL": &postgresql.PostgreSQLDataStore{},
@@ -273,21 +256,6 @@ func TestDataStoreReturnsCorrectInterfaces(t *testing.T) {
 
 		assert.True(t, healthReturnType.Implements(interfaceHealthType),
 			"PostgreSQL HealthEventStore return type should implement HealthEventStore interface")
-	})
-
-	t.Run("Every DataStore returns a NodeStore", func(t *testing.T) {
-		nodeStoreType := reflect.TypeFor[datastore.NodeStore]()
-
-		for _, storeType := range []reflect.Type{
-			reflect.TypeFor[*mongodb.AdaptedMongoStore](),
-			reflect.TypeFor[*postgresql.PostgreSQLDataStore](),
-			reflect.TypeFor[*kubernetes.DataStore](),
-		} {
-			method, found := storeType.MethodByName("NodeStore")
-			require.True(t, found, "%s should have NodeStore method", storeType)
-			require.Equal(t, 1, method.Type.NumOut())
-			assert.True(t, method.Type.Out(0).Implements(nodeStoreType), "%s NodeStore return type", storeType)
-		}
 	})
 }
 

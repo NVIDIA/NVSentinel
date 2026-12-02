@@ -48,14 +48,16 @@ var (
 
 	rejectedFaults = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "platform_connector_nodehealth_rejected_faults_total",
-		Help: "New faults that found no room in a full NodeHealth object, counted at each attempt. The " +
-			"deployment platform connector rejects their batch with RESOURCE_EXHAUSTED; the DaemonSet tries it again.",
+		Help: "Attempts to open a new fault in a full NodeHealth object, one count for each attempt. The " +
+			"deployment platform connector replies RESOURCE_EXHAUSTED, so that the monitor sends the batch again. " +
+			"The DaemonSet retries the batch until its retries run out.",
 	})
 
 	droppedFaults = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "platform_connector_nodehealth_dropped_faults_total",
-		Help: "New faults that the DaemonSet dropped because a full NodeHealth object had no room for them, " +
-			"when its retries ran out or its loop stopped",
+		Help: "New faults that the DaemonSet dropped, one count for each fault. The NodeHealth object was still " +
+			"full when the retries of the DaemonSet ran out or its loop stopped. The DaemonSet writes no record " +
+			"of these faults.",
 	})
 
 	// New registers the metrics above, so a database install, which imports this package but builds no
@@ -117,7 +119,7 @@ func New(writer *k8sstore.Writer, ringBuffer *ringbuffer.RingBuffer, maxRetries 
 //
 // The monitor sends the batch again after each of these codes.
 func (c *Connector) ProcessBatch(ctx context.Context, he *pb.HealthEvents) error {
-	_, err := c.apply(ctx, connectors.Connection(ctx), he.GetEvents(), connectors.StrategiesBeforeDedup(ctx))
+	_, err := c.apply(ctx, connectors.Connection(ctx), he.GetEvents())
 
 	switch {
 	case err == nil:
@@ -130,10 +132,8 @@ func (c *Connector) ProcessBatch(ctx context.Context, he *pb.HealthEvents) error
 }
 
 // apply writes the events that can change the cluster, and counts what it wrote.
-func (c *Connector) apply(
-	ctx context.Context, conn uint64, events []*pb.HealthEvent, beforeDedup []pb.ProcessingStrategy,
-) (k8sstore.Result, error) {
-	result, err := c.writer.ApplyHealthEvents(ctx, conn, remediable(events, beforeDedup))
+func (c *Connector) apply(ctx context.Context, conn uint64, events []*pb.HealthEvent) (k8sstore.Result, error) {
+	result, err := c.writer.ApplyHealthEvents(ctx, conn, remediable(events))
 
 	for _, write := range result.Writes {
 		for _, reason := range write.Reasons {
@@ -146,20 +146,15 @@ func (c *Connector) apply(
 	return result, err
 }
 
-// remediable returns the events that can change the cluster: EXECUTE_REMEDIATION, as the pipeline left
-// them before the deduplication stage. STORE_ONLY and STORE_AND_ANALYSE events must not change the cluster,
-// and Kubernetes mode keeps no record of them. Without strategies from the pipeline, it reads the strategy
-// of each event.
-func remediable(events []*pb.HealthEvent, beforeDedup []pb.ProcessingStrategy) []*pb.HealthEvent {
+// remediable returns the events that can change the cluster: EXECUTE_REMEDIATION. STORE_ONLY and
+// STORE_AND_ANALYSE events must not change the cluster, and Kubernetes mode keeps no record of them. The
+// server gives this connector the events as they are before the deduplication stage. So a wrong repeat mark
+// of that stage cannot hide a fault.
+func remediable(events []*pb.HealthEvent) []*pb.HealthEvent {
 	var selected []*pb.HealthEvent
 
-	for i, event := range events {
-		strategy := event.GetProcessingStrategy()
-		if len(beforeDedup) == len(events) {
-			strategy = beforeDedup[i]
-		}
-
-		if strategy == pb.ProcessingStrategy_EXECUTE_REMEDIATION {
+	for _, event := range events {
+		if event.GetProcessingStrategy() == pb.ProcessingStrategy_EXECUTE_REMEDIATION {
 			selected = append(selected, event)
 		}
 	}
@@ -209,7 +204,7 @@ func (c *Connector) writeWithRetry(ctx context.Context, item *ringbuffer.QueuedH
 	delay, maxDelay := c.ringBuffer.RetryDelays()
 
 	for retries := 0; ; retries++ {
-		result, err := c.apply(ctx, item.Connection, item.Events.GetEvents(), item.StrategiesBeforeDedup)
+		result, err := c.apply(ctx, item.Connection, item.Events.GetEvents())
 		if err == nil {
 			return nil
 		}

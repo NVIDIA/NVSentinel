@@ -15,6 +15,7 @@
 package kubernetes
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -39,9 +40,9 @@ const (
 	// node. It is also how long the writer keeps the state of a connection with no batch.
 	DefaultCopyIdleTime = 10 * time.Minute
 
-	// repeatReadAge is the age of a copy at which a repeat, or a clear that finds no open fault, makes the
-	// writer read the object again. So the writer sees a report-again request, and a fault that another
-	// replica opened, within about one minute.
+	// repeatReadAge is the age of a copy at which a repeat that causes no write makes the writer read the
+	// object again. So the writer sees a report-again request within about one minute. A clear that finds no
+	// open fault of the copy does not wait for this age (see current).
 	repeatReadAge = time.Minute
 
 	// sweepInterval is how often the writer drops the copies and connections that were idle too long.
@@ -101,8 +102,8 @@ type Writer struct {
 // nodeCopy is the copy of the object of one node. Its mutex serializes the batches for the node.
 type nodeCopy struct {
 	mu sync.Mutex
-	// valid is true after a read that finds the Node. A failed read or write, a read that finds no Node, or an
-	// object that the Node does not own makes it false.
+	// valid is true after a read that finds the Node. A failed read or write, or a read that finds no Node, makes
+	// it false. So does a plan for an object that the Node does not own.
 	valid bool
 	// object is nil when the node has no object, and nodeUID is empty when the Node does not exist.
 	object  *v1alpha1.NodeHealth
@@ -252,17 +253,17 @@ func (w *Writer) applyNode(
 // the copy is not valid. It also reads them at the first batch for the node on the connection, because
 // another replica can have written earlier events. With a valid copy, it reads again in the first of these
 // cases that applies:
-//   - When a repeat or a clear causes no write and the copy is older than repeatReadAge, it reads the Node
-//     and the object again. So it sees a report-again request, also in a batch that writes other changes. It
-//     also sees a fault that another replica opened, which the clear must remove.
+//   - When a repeat causes no write and the copy is older than repeatReadAge, it reads the Node and the
+//     object again. So it sees a report-again request, also in a batch that writes other changes.
 //   - Before a write, it reads the Node again. A Node with the same name can have replaced the Node of the
 //     copy. The write must check the owner of the object against the Node as it is now.
-//   - When a new fault finds no room and the batch writes nothing, it reads the object again, because
-//     another writer can have made room. A write needs no such read, because it fails when another writer
-//     changed spec.
+//   - When the batch writes nothing, it reads the object again if a clear finds no open fault of the copy. It
+//     makes the same read if a new fault finds no room. Another writer can have opened the fault or made room.
+//     A monitor can send a clear only once, so this read does not wait for the copy to be old. It costs two
+//     reads for each such batch. A write needs no such read, because it fails when another writer changed spec.
 //
-// Until the copy is repeatReadAge old, a repeat or a clear that writes nothing reads nothing. So the writer
-// accepts it for a replaced Node with no ErrEarlierNode.
+// Until the copy is repeatReadAge old, a repeat that writes nothing reads nothing. So the writer accepts it
+// for a replaced Node with no ErrEarlierNode.
 func (w *Writer) current(
 	ctx context.Context, conn uint64, node string, c *nodeCopy, first bool, events []*protos.HealthEvent,
 ) (*batch, error) {
@@ -275,11 +276,11 @@ func (w *Writer) current(
 	switch {
 	case err != nil || b == nil:
 		return b, err
-	case b.quiet && w.now().Sub(c.readAt) >= repeatReadAge:
+	case b.quietRepeat && w.now().Sub(c.readAt) >= repeatReadAge:
 		return w.readAndPlan(ctx, conn, node, c, events)
 	case b.changed():
 		return w.checkNode(ctx, conn, node, c, b, events)
-	case b.noRoom() > 0:
+	case b.unmatchedClear, b.noRoom() > 0:
 		return w.readAndPlan(ctx, conn, node, c, events)
 	default:
 		return b, nil
@@ -305,29 +306,98 @@ func (w *Writer) checkNode(
 	return w.readAndPlan(ctx, conn, node, c, events)
 }
 
-// writeOrRetry writes the batch. After a failed write, it reads the object again and handles the events
-// once more. It returns the batch that it wrote, or the batch of the second pass when that writes nothing.
+// writeOrRetry writes the batch. After each failed write, it reads the Node and the object again, and it returns
+// the error of that read if the read fails. If the Node owns the object and the object has the spec of the
+// batch, it returns the batch as written. If not, after the first failed write, it handles the events once more
+// and writes at most once more. If not, after the second failed write, it returns the error of that write. It
+// returns the batch that it wrote, the batch of the second pass when that writes nothing, or no batch when the
+// Node is gone.
+//
+// A failed write can be in the object, for example when the API server stored the write but the reply was
+// lost. A write of another writer with the same result can also be in the object. writeOrRetry accepts such a
+// write, because a second pass, or a retry of the failed batch, applies the events again. For example, either
+// one writes a forcePublish repeat once more, with a new number.
+//
+// After a stored write, a Node with the same name can replace the Node that owns the object. The owner check
+// then rejects the write. So the batch fails: with ErrEarlierNode when the stored write is the first write, or
+// with the error of the second write.
 func (w *Writer) writeOrRetry(
 	ctx context.Context, conn uint64, node string, c *nodeCopy, b *batch, events []*protos.HealthEvent,
 ) (*batch, error) {
 	err := w.write(ctx, node, c, b)
-	if err == nil {
-		return b, nil
-	}
 
-	if ctx.Err() != nil {
-		return nil, fmt.Errorf("write the NodeHealth object of node %s: %w", node, err)
-	}
+	for failures := 1; err != nil; failures++ {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("write the NodeHealth object of node %s: %w", node, err)
+		}
 
-	if b, err = w.readAndPlan(ctx, conn, node, c, events); err != nil || b == nil || !b.changed() {
-		return b, err
-	}
+		if err := w.read(ctx, node, c); err != nil {
+			return nil, err
+		}
 
-	if err := w.write(ctx, node, c, b); err != nil {
-		return nil, fmt.Errorf("write the NodeHealth object of node %s: %w", node, err)
+		// Known limit: when another writer changes spec after a failed write that was stored, the specs differ. Then
+		// the second pass, or a retry of the batch, applies the events again. Compare each fault that the batch writes
+		// or removes, in place of the whole spec, if this matters.
+		if c.holds(b) {
+			return b, nil
+		}
+
+		if failures == 2 {
+			return nil, fmt.Errorf("write the NodeHealth object of node %s: %w", node, err)
+		}
+
+		if b, err = w.plan(conn, node, c, events); err != nil || b == nil || !b.changed() {
+			return b, err
+		}
+
+		err = w.write(ctx, node, c, b)
 	}
 
 	return b, nil
+}
+
+// holds reports whether the Node of the copy owns the object of the copy, and the object has the spec of b.
+func (c *nodeCopy) holds(b *batch) bool {
+	return c.object != nil && ownedBy(c.object, c.nodeUID) && sameSpec(c.object.Spec, b.spec())
+}
+
+// sameSpec reports whether two specs hold the same values as the API server stores them. It compares their
+// JSON, so it ignores the nanoseconds that metav1.MicroTime keeps in memory, and a nil list or map counts as
+// an empty one. An override object that sets no flag counts as no object, as in equalOverrides. A patch keeps
+// such an object of the copy, also where the spec of the batch has no object. A spec that JSON cannot encode
+// counts as different, so the writer does not accept the failed write.
+func sameSpec(a, b v1alpha1.NodeHealthSpec) bool {
+	x, err := json.Marshal(withoutEmptyOverrides(a))
+	if err != nil {
+		return false
+	}
+
+	y, err := json.Marshal(withoutEmptyOverrides(b))
+
+	return err == nil && bytes.Equal(x, y)
+}
+
+// withoutEmptyOverrides returns a copy of spec with no override object that sets no flag.
+func withoutEmptyOverrides(spec v1alpha1.NodeHealthSpec) *v1alpha1.NodeHealthSpec {
+	out := spec.DeepCopy()
+
+	for _, check := range out.Checks {
+		for _, device := range check.Devices {
+			for i := range device.Faults {
+				fault := &device.Faults[i]
+
+				if equalOverrides(fault.QuarantineOverrides, nil) {
+					fault.QuarantineOverrides = nil
+				}
+
+				if equalOverrides(fault.DrainOverrides, nil) {
+					fault.DrainOverrides = nil
+				}
+			}
+		}
+	}
+
+	return out
 }
 
 // readAndPlan reads the Node and the object, and applies the events to the object.

@@ -60,6 +60,10 @@ type ConnectorOptions struct {
 type Connectors struct {
 	// Set is what the request handler hands every batch to.
 	Set connectors.Set
+	// BeforeDedup is the Kubernetes store connector, or its ring buffer on the
+	// queued path, nil when config.json does not enable it. The request
+	// handler hands it each batch as it is before the deduplication stage.
+	BeforeDedup connectors.Connector
 	// Store is the database store connector, nil when config.json enables none.
 	Store *store.DatabaseStoreConnector
 
@@ -147,8 +151,7 @@ func BuildConnectors(
 	c.addProm(ctx, raw)
 
 	slog.InfoContext(ctx, "Connectors built", "members", len(c.Set), "queued", mode.Queued,
-		"store", c.Store != nil, "kubernetesStore", configfile.Bool(raw, "enableKubernetesStorePlatformConnector"),
-		"grpcSink", c.sink != nil)
+		"store", c.Store != nil, "kubernetesStore", c.BeforeDedup != nil, "grpcSink", c.sink != nil)
 
 	return c, nil
 }
@@ -210,7 +213,7 @@ func (c *Connectors) addNodeHealth(ctx context.Context, raw map[string]any) erro
 	}
 
 	// Never best effort: inside the request its write is the reply.
-	c.add(ctx, queue, "nodeHealth", connector, false)
+	c.BeforeDedup = c.member(ctx, queue, "nodeHealth", connector, false)
 
 	return nil
 }
@@ -296,12 +299,20 @@ func (c *Connectors) queue(ctx context.Context, name string) *ringbuffer.RingBuf
 	return queue
 }
 
-// add puts a connector into the set: on the queued path its ring buffer is
-// the member and its loop is started; otherwise the connector itself is,
-// wrapped in BestEffort when its failure must not fail the batch.
+// add puts a connector into the set, as member returns it.
 func (c *Connectors) add(
 	ctx context.Context, queue *ringbuffer.RingBuffer, name string, connector looped, bestEffort bool,
 ) {
+	c.Set = append(c.Set, c.member(ctx, queue, name, connector, bestEffort))
+}
+
+// member returns what the request handler hands a batch to for a connector.
+// On the queued path, that is its ring buffer, and member starts the loop that
+// drains it. Otherwise it is the connector itself, wrapped in BestEffort when
+// its failure must not fail the batch.
+func (c *Connectors) member(
+	ctx context.Context, queue *ringbuffer.RingBuffer, name string, connector looped, bestEffort bool,
+) connectors.Connector {
 	if queue != nil {
 		// Shutdown waits for the loop, and cancels its context only when it
 		// is still running at the drain timeout.
@@ -315,18 +326,14 @@ func (c *Connectors) add(
 			connector.FetchAndProcessHealthMetric(loopCtx)
 		})
 
-		c.Set = append(c.Set, queue)
-
-		return
+		return queue
 	}
 
 	if bestEffort {
-		c.Set = append(c.Set, connectors.BestEffort(name, connector, c.mode.BestEffortTimeout))
-
-		return
+		return connectors.BestEffort(name, connector, c.mode.BestEffortTimeout)
 	}
 
-	c.Set = append(c.Set, connector)
+	return connector
 }
 
 // Shutdown stops the connectors once the server accepts no more requests:

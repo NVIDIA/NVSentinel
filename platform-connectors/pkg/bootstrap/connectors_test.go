@@ -193,9 +193,11 @@ func TestBuildConnectors_InvalidKubernetesStoreSettings_ReturnsError(t *testing.
 	}
 }
 
-// TestBuildConnectors_KubernetesStore_QueuedAndDirect: direct, the Kubernetes
-// store connector itself is the member, never wrapped as best effort, so a
-// failed write fails the batch. Queued, its ring buffer is the member.
+// TestBuildConnectors_KubernetesStore_QueuedAndDirect: the Kubernetes store
+// connector is BeforeDedup, not a member of the set, because it gets its own
+// batch from before the deduplication stage. Direct, BeforeDedup is the
+// connector itself, never wrapped as best effort, so a failed write fails the
+// batch. Queued, BeforeDedup is its ring buffer.
 func TestBuildConnectors_KubernetesStore_QueuedAndDirect(t *testing.T) {
 	testEnv := &envtest.Environment{
 		CRDDirectoryPaths: []string{filepath.Join("..", "..", "..", "distros", "kubernetes", "nvsentinel", "charts",
@@ -221,12 +223,12 @@ func TestBuildConnectors_KubernetesStore_QueuedAndDirect(t *testing.T) {
 	}
 
 	tests := []struct {
-		name   string
-		mode   ConnectorOptions
-		member connectors.Connector
+		name        string
+		mode        ConnectorOptions
+		beforeDedup connectors.Connector
 	}{
-		{name: "direct", mode: ConnectorOptions{BestEffortTimeout: time.Second}, member: &nodehealth.Connector{}},
-		{name: "queued", mode: ConnectorOptions{Queued: true}, member: &ringbuffer.RingBuffer{}},
+		{name: "direct", mode: ConnectorOptions{BestEffortTimeout: time.Second}, beforeDedup: &nodehealth.Connector{}},
+		{name: "queued", mode: ConnectorOptions{Queued: true}, beforeDedup: &ringbuffer.RingBuffer{}},
 	}
 
 	for _, tt := range tests {
@@ -235,8 +237,8 @@ func TestBuildConnectors_KubernetesStore_QueuedAndDirect(t *testing.T) {
 			require.NoError(t, err)
 			defer built.Shutdown(context.Background())
 
-			require.Len(t, built.Set, 1)
-			require.IsType(t, tt.member, built.Set[0])
+			require.Empty(t, built.Set)
+			require.IsType(t, tt.beforeDedup, built.BeforeDedup)
 		})
 	}
 }

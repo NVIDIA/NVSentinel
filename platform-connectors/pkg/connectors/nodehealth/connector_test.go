@@ -160,11 +160,10 @@ func fill(t *testing.T, c *Connector, node string) {
 	require.NoError(t, c.ProcessBatch(t.Context(), &pb.HealthEvents{Events: []*pb.HealthEvent{xid(node, all...)}}))
 }
 
-// ADR-067: the connector uses only the events whose strategy before the deduplication stage is
-// EXECUTE_REMEDIATION, healthy or unhealthy. For example, a node can get the label
-// nvsentinel.dgxc.nvidia.com/managed=false after a fault opened. Its later events are STORE_ONLY, and they must
-// not clear the fault.
-func TestProcessBatch_StrategiesBeforeDedup_WritesOnlyExecuteRemediationEvents(t *testing.T) {
+// ADR-067: the connector uses only the EXECUTE_REMEDIATION events, healthy or unhealthy. For example, a node
+// can get the label nvsentinel.dgxc.nvidia.com/managed=false after a fault opened. Its later events are
+// STORE_ONLY, and they must not clear the fault.
+func TestProcessBatch_MixedStrategies_WritesOnlyExecuteRemediationEvents(t *testing.T) {
 	const (
 		remediate = pb.ProcessingStrategy_EXECUTE_REMEDIATION
 		storeOnly = pb.ProcessingStrategy_STORE_ONLY
@@ -172,11 +171,9 @@ func TestProcessBatch_StrategiesBeforeDedup_WritesOnlyExecuteRemediationEvents(t
 	)
 
 	type event struct {
-		code    string
-		healthy bool
-		// strategy is the strategy after the pipeline, and beforeDedup the strategy before the deduplication
-		// stage.
-		strategy, beforeDedup pb.ProcessingStrategy
+		code     string
+		healthy  bool
+		strategy pb.ProcessingStrategy
 	}
 
 	tests := []struct {
@@ -189,25 +186,25 @@ func TestProcessBatch_StrategiesBeforeDedup_WritesOnlyExecuteRemediationEvents(t
 		wantOpenWrites float64
 	}{
 		{
-			name: "a wrong repeat mark of the deduplication stage does not hide a fault",
+			name: "only the EXECUTE_REMEDIATION event opens a fault",
 			events: []event{
-				{code: "marked-by-dedup", strategy: analyse, beforeDedup: remediate},
-				{code: "store-only", strategy: storeOnly, beforeDedup: storeOnly},
-				{code: "analyse", strategy: analyse, beforeDedup: analyse},
+				{code: "remediate", strategy: remediate},
+				{code: "store-only", strategy: storeOnly},
+				{code: "analyse", strategy: analyse},
 			},
-			wantOpen:       []string{"marked-by-dedup"},
+			wantOpen:       []string{"remediate"},
 			wantOpenWrites: 1,
 		},
 		{
 			name:     "a healthy STORE_ONLY event clears no fault",
 			open:     "48",
-			events:   []event{{code: "48", healthy: true, strategy: storeOnly, beforeDedup: storeOnly}},
+			events:   []event{{code: "48", healthy: true, strategy: storeOnly}},
 			wantOpen: []string{"48"},
 		},
 		{
 			name:     "a healthy STORE_AND_ANALYSE event clears no fault",
 			open:     "48",
-			events:   []event{{code: "48", healthy: true, strategy: analyse, beforeDedup: analyse}},
+			events:   []event{{code: "48", healthy: true, strategy: analyse}},
 			wantOpen: []string{"48"},
 		},
 	}
@@ -223,17 +220,15 @@ func TestProcessBatch_StrategiesBeforeDedup_WritesOnlyExecuteRemediationEvents(t
 			}
 
 			batch := &pb.HealthEvents{}
-			beforeDedup := make([]pb.ProcessingStrategy, len(tt.events))
 
-			for i, e := range tt.events {
+			for _, e := range tt.events {
 				event := xid(node, e.code)
 				event.IsHealthy, event.IsFatal, event.ProcessingStrategy = e.healthy, !e.healthy, e.strategy
-				batch.Events, beforeDedup[i] = append(batch.Events, event), e.beforeDedup
+				batch.Events = append(batch.Events, event)
 			}
 
 			opens := testutil.ToFloat64(writes.WithLabelValues(node, string(k8sstore.ReasonOpen)))
-			ctx := connectors.WithStrategiesBeforeDedup(connectors.WithConnection(t.Context(), 1), beforeDedup)
-			require.NoError(t, c.ProcessBatch(ctx, batch))
+			require.NoError(t, c.ProcessBatch(connectors.WithConnection(t.Context(), 1), batch))
 
 			assert.Equal(t, tt.wantOpen, openCodes(t, node))
 			assert.Equal(t, opens+tt.wantOpenWrites,
@@ -271,18 +266,17 @@ func TestProcessBatch_EarlierNode_UnavailableBeforeResourceExhausted(t *testing.
 	assert.Equal(t, codes.Unavailable, status.Code(err), "UNAVAILABLE is the first reply that applies, got %v", err)
 }
 
-// The DaemonSet writes each queued batch in order, with the connection and the strategies before the
-// deduplication stage that its request gave it.
+// The DaemonSet writes the EXECUTE_REMEDIATION events of each queued batch in order, with the connection that
+// its request gave it. A forcePublish repeat writes once on each connection.
 func TestFetchAndProcessHealthMetric_QueuedBatches_WrittenWithTheirOrigin(t *testing.T) {
 	// queued is one batch that a request queues. Its events have no node: the test sets the node.
 	type queued struct {
-		conn        uint64
-		events      []*pb.HealthEvent
-		beforeDedup []pb.ProcessingStrategy
+		conn   uint64
+		events []*pb.HealthEvent
 	}
 
-	marked, storeOnly := xid("", "marked-by-dedup"), xid("", "store-only")
-	marked.ProcessingStrategy = pb.ProcessingStrategy_STORE_AND_ANALYSE
+	analyse, storeOnly := xid("", "analyse"), xid("", "store-only")
+	analyse.ProcessingStrategy = pb.ProcessingStrategy_STORE_AND_ANALYSE
 	storeOnly.ProcessingStrategy = pb.ProcessingStrategy_STORE_ONLY
 
 	forced := xid("", "48")
@@ -306,20 +300,16 @@ func TestFetchAndProcessHealthMetric_QueuedBatches_WrittenWithTheirOrigin(t *tes
 			wantSeq:  2,
 		},
 		{
-			name: "strategies before the deduplication stage that differ from the strategies of the events",
-			batches: []queued{{
-				conn: 3, events: []*pb.HealthEvent{marked, storeOnly},
-				beforeDedup: []pb.ProcessingStrategy{
-					pb.ProcessingStrategy_EXECUTE_REMEDIATION, pb.ProcessingStrategy_STORE_ONLY,
-				},
-			}},
-			wantOpen: []string{"marked-by-dedup"},
+			name:     "a batch with STORE_AND_ANALYSE and STORE_ONLY events",
+			batches:  []queued{{conn: 3, events: []*pb.HealthEvent{xid("", "48"), analyse, storeOnly}}},
+			wantOpen: []string{"48"},
 			wantSeq:  1,
 		},
 		{
 			name: "forcePublish repeats on two connections",
 			batches: []queued{
 				{conn: 21, events: []*pb.HealthEvent{xid("", "48")}},
+				{conn: 21, events: []*pb.HealthEvent{forced}},
 				{conn: 21, events: []*pb.HealthEvent{forced}},
 				{conn: 22, events: []*pb.HealthEvent{forced}},
 			},
@@ -340,8 +330,8 @@ func TestFetchAndProcessHealthMetric_QueuedBatches_WrittenWithTheirOrigin(t *tes
 					e.NodeName = node
 				}
 
-				ctx := connectors.WithStrategiesBeforeDedup(connectors.WithConnection(t.Context(), b.conn), b.beforeDedup)
-				require.NoError(t, queue.ProcessBatch(ctx, &pb.HealthEvents{Events: b.events}))
+				require.NoError(t, queue.ProcessBatch(connectors.WithConnection(t.Context(), b.conn),
+					&pb.HealthEvents{Events: b.events}))
 			}
 
 			queue.ShutDownHealthMetricQueue()

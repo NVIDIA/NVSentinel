@@ -31,50 +31,30 @@ import (
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/pipeline"
 )
 
-// originConnector records what the context of each batch tells about it.
-type originConnector struct {
+// connectionRecorder records the connection id of each batch.
+type connectionRecorder struct {
 	mu          sync.Mutex
 	connections []uint64
-	beforeDedup [][]pb.ProcessingStrategy
-	stored      [][]pb.ProcessingStrategy
 }
 
-func (o *originConnector) ProcessBatch(ctx context.Context, he *pb.HealthEvents) error {
-	o.mu.Lock()
-	defer o.mu.Unlock()
+func (r *connectionRecorder) ProcessBatch(ctx context.Context, _ *pb.HealthEvents) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 
-	o.connections = append(o.connections, connectors.Connection(ctx))
-	o.beforeDedup = append(o.beforeDedup, connectors.StrategiesBeforeDedup(ctx))
-
-	var stored []pb.ProcessingStrategy
-	for _, e := range he.GetEvents() {
-		stored = append(stored, e.GetProcessingStrategy())
-	}
-
-	o.stored = append(o.stored, stored)
+	r.connections = append(r.connections, connectors.Connection(ctx))
 
 	return nil
 }
 
-// markRepeat stands in for the deduplication stage: it marks every event as a repeat.
-type markRepeat struct{}
-
-func (markRepeat) Transform(_ context.Context, e *pb.HealthEvent) error {
-	e.ProcessingStrategy = pb.ProcessingStrategy_STORE_AND_ANALYSE
-
-	return nil
-}
-
-func (markRepeat) Name() string { return pipeline.DeduplicatorStage }
-
-// The server gives each client connection its own id, the same for every batch on it. It also gives the
-// connectors the strategies of the events before the deduplication stage.
-func TestHealthEventOccurredV1_TwoConnections_BatchesCarryTheirOrigin(t *testing.T) {
-	recorder := &originConnector{}
+// The server gives each client connection its own id, the same for every batch on it. The Kubernetes store
+// connector gets its own batch, and the id with it.
+func TestHealthEventOccurredV1_TwoConnections_BatchesCarryTheirConnection(t *testing.T) {
+	recorder := &connectionRecorder{}
 
 	listener := bufconn.Listen(1 << 20)
 	grpcServer := grpc.NewServer(grpc.StatsHandler(&ConnectionTagger{}))
-	pb.RegisterPlatformConnectorServer(grpcServer, newServer(recorder, pipeline.New(markRepeat{})))
+	pb.RegisterPlatformConnectorServer(grpcServer,
+		&PlatformConnectorServer{Pipeline: pipeline.New(), BeforeDedup: recorder})
 
 	go func() { _ = grpcServer.Serve(listener) }()
 	t.Cleanup(grpcServer.Stop)
@@ -106,8 +86,4 @@ func TestHealthEventOccurredV1_TwoConnections_BatchesCarryTheirOrigin(t *testing
 	assert.NotZero(t, recorder.connections[0])
 	assert.Equal(t, recorder.connections[0], recorder.connections[1], "one id for each connection")
 	assert.NotEqual(t, recorder.connections[0], recorder.connections[2], "another connection, another id")
-
-	assert.Equal(t, []pb.ProcessingStrategy{pb.ProcessingStrategy_EXECUTE_REMEDIATION}, recorder.beforeDedup[0])
-	assert.Equal(t, []pb.ProcessingStrategy{pb.ProcessingStrategy_STORE_AND_ANALYSE}, recorder.stored[0],
-		"the batch itself keeps the mark of the deduplication stage")
 }

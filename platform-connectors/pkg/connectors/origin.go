@@ -14,20 +14,11 @@
 
 package connectors
 
-import (
-	"context"
+import "context"
 
-	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
-)
-
-// The context of ProcessBatch carries two values about the batch besides its events. They are the
-// connection that sent the batch, and the processing strategy of each event before the deduplication stage.
-// Only the Kubernetes store connector reads them. A ring buffer keeps them with the batch.
-
-type (
-	connectionKey            struct{}
-	strategiesBeforeDedupKey struct{}
-)
+// connectionKey is the key of the connection that sent a batch, in the context of ProcessBatch. Only the
+// Kubernetes store connector reads the connection. A ring buffer keeps it with the batch.
+type connectionKey struct{}
 
 // WithConnection returns ctx with id, which identifies one client connection in this process. The server
 // tags the context of each connection, so every batch of the connection carries the same id.
@@ -40,17 +31,4 @@ func Connection(ctx context.Context) uint64 {
 	id, _ := ctx.Value(connectionKey{}).(uint64)
 
 	return id
-}
-
-// WithStrategiesBeforeDedup returns ctx with the processing strategy of each event before the deduplication
-// stage, in the order of the batch.
-func WithStrategiesBeforeDedup(ctx context.Context, strategies []pb.ProcessingStrategy) context.Context {
-	return context.WithValue(ctx, strategiesBeforeDedupKey{}, strategies)
-}
-
-// StrategiesBeforeDedup returns the strategies that WithStrategiesBeforeDedup set, or nil.
-func StrategiesBeforeDedup(ctx context.Context) []pb.ProcessingStrategy {
-	strategies, _ := ctx.Value(strategiesBeforeDedupKey{}).([]pb.ProcessingStrategy)
-
-	return strategies
 }

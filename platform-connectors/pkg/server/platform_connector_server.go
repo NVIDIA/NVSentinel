@@ -16,8 +16,10 @@ package server
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -99,7 +101,7 @@ func init() {
 
 // PlatformConnectorServer serves the PlatformConnector gRPC service for both
 // roles of the binary. A batch is validated, run through the pipeline and
-// handed to Connector, whose result is the reply. The node-local DaemonSet
+// handed to the connectors, whose result is the reply. The node-local DaemonSet
 // wires a set of ring buffers, so the reply is immediate and the connectors
 // process the batch later with their own retries; the deployment platform
 // connector wires the connectors themselves, so the reply waits for the
@@ -108,6 +110,11 @@ type PlatformConnectorServer struct {
 	pb.UnimplementedPlatformConnectorServer
 	Pipeline  *pipeline.Pipeline
 	Connector connectors.Connector
+	// BeforeDedup, if set, gets its own batch: each event with the changes of
+	// every pipeline stage except the deduplication stage. It is the
+	// Kubernetes store connector, or its ring buffer. The reply waits for it
+	// and for Connector. Without it, the pipeline copies no event.
+	BeforeDedup connectors.Connector
 }
 
 // ApplyEventDefaultsAndValidate fills per-event defaults in place and rejects
@@ -181,10 +188,7 @@ func (p *PlatformConnectorServer) handle(ctx context.Context, he *pb.HealthEvent
 		return outcomeRejected, err
 	}
 
-	var beforeDedup []pb.ProcessingStrategy
-	if p.Pipeline != nil {
-		beforeDedup = p.Pipeline.ProcessBatch(ctx, he.GetEvents())
-	}
+	beforeDedup := p.runPipeline(ctx, he)
 
 	// Counted after the pipeline so processing_strategy reflects the final stored
 	// value: a transformer can move an event to STORE_ONLY, and the label should name
@@ -198,15 +202,65 @@ func (p *PlatformConnectorServer) handle(ctx context.Context, he *pb.HealthEvent
 		).Inc()
 	}
 
-	if p.Connector != nil {
-		if err := p.Connector.ProcessBatch(connectors.WithStrategiesBeforeDedup(ctx, beforeDedup), he); err != nil {
-			tracing.RecordError(span, err)
+	if err := p.dispatch(ctx, he, beforeDedup); err != nil {
+		tracing.RecordError(span, err)
 
-			return outcomeFailed, batchFailure(ctx, err, eventCount)
-		}
+		return outcomeFailed, batchFailure(ctx, err, eventCount)
 	}
 
 	return outcomeOK, nil
+}
+
+// runPipeline runs the batch through the pipeline and returns the batch for
+// BeforeDedup. Without a pipeline, that batch is he. Without BeforeDedup, the
+// pipeline copies no event and runPipeline returns nil.
+func (p *PlatformConnectorServer) runPipeline(ctx context.Context, he *pb.HealthEvents) *pb.HealthEvents {
+	if p.Pipeline == nil {
+		return he
+	}
+
+	if p.BeforeDedup == nil {
+		p.Pipeline.ProcessBatch(ctx, he.GetEvents())
+
+		return nil
+	}
+
+	return &pb.HealthEvents{
+		Version: he.GetVersion(),
+		Events:  p.Pipeline.ProcessBatchAndKeepBeforeDedup(ctx, he.GetEvents()),
+	}
+}
+
+// dispatch hands he to Connector and beforeDedup to BeforeDedup at the same
+// time, and waits for both. It joins their errors, the error of BeforeDedup
+// first, so that the reply carries the status that BeforeDedup chose (see
+// batchFailure).
+func (p *PlatformConnectorServer) dispatch(ctx context.Context, he, beforeDedup *pb.HealthEvents) error {
+	if p.BeforeDedup == nil {
+		return processBatch(ctx, p.Connector, he)
+	}
+
+	var (
+		wg             sync.WaitGroup
+		beforeDedupErr error
+	)
+
+	wg.Go(func() { beforeDedupErr = p.BeforeDedup.ProcessBatch(ctx, beforeDedup) })
+
+	err := processBatch(ctx, p.Connector, he)
+
+	wg.Wait()
+
+	return errors.Join(beforeDedupErr, err)
+}
+
+// processBatch hands he to c, if c is set.
+func processBatch(ctx context.Context, c connectors.Connector, he *pb.HealthEvents) error {
+	if c == nil {
+		return nil
+	}
+
+	return c.ProcessBatch(ctx, he)
 }
 
 // batchFailure turns a connector's failure into the reply. If the caller gave

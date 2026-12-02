@@ -64,9 +64,10 @@ type batch struct {
 	forcedNow []string
 	// rejected holds the new faults that found no room, unless a later event of the batch opened them.
 	rejected map[string]bool
-	// quiet is true when an event caused no write: a repeat of an open fault, or a clear that found no open
-	// fault.
-	quiet bool
+	// quietRepeat is true when a repeat of an open fault caused no write.
+	quietRepeat bool
+	// unmatchedClear is true when a healthy event found no open fault of the copy to clear.
+	unmatchedClear bool
 	// newSeq is spec.seq after the write.
 	newSeq int64
 }
@@ -164,8 +165,10 @@ func (b *batch) apply(e *protos.HealthEvent) {
 	}
 }
 
-// clear removes each open fault that healthy event h clears. A healthy event for a fault that is not open
-// does nothing.
+// clear removes each open fault that healthy event h clears. A healthy event that finds no open fault of the
+// copy sets unmatchedClear, also when it removes a fault that the batch opened. Then the writer checks the
+// object as it is now before it accepts the batch. Another writer can have opened the fault after this writer
+// read the copy.
 func (b *batch) clear(h *protos.HealthEvent) {
 	id := checkOf(h)
 	matched := false
@@ -182,13 +185,13 @@ func (b *batch) clear(h *protos.HealthEvent) {
 				}
 
 				fault.removed = true
-				matched = true
-				b.cleared = b.cleared || fault.index >= 0
+				matched = matched || fault.index >= 0
 			}
 		}
 	}
 
-	b.quiet = b.quiet || !matched
+	b.cleared = b.cleared || matched
+	b.unmatchedClear = b.unmatchedClear || !matched
 }
 
 // report applies one fault that unhealthy event e reports: the one with the given error code.
@@ -229,7 +232,7 @@ func (b *batch) report(e *protos.HealthEvent, id checkID, entities []v1alpha1.En
 		fault.cur = merge(fault.cur, next)
 		b.write(fault, ReasonForcePublish)
 	default:
-		b.quiet = true
+		b.quietRepeat = true
 
 		return
 	}
@@ -395,7 +398,8 @@ func (b *batch) reasonList() []WriteReason {
 	return reasons
 }
 
-// spec returns the spec after the batch, for a new object.
+// spec returns the spec after the batch. A create stores this spec. A patch of the copy stores the same values
+// in the fields that this build knows. But the patch keeps each override object of the copy.
 func (b *batch) spec() v1alpha1.NodeHealthSpec {
 	return v1alpha1.NodeHealthSpec{Seq: b.newSeq, Checks: b.aliveChecks()}
 }

@@ -166,12 +166,17 @@ func newTestWriter() (*Writer, *fakeClock) {
 
 // recordingClient keeps the Create and Patch calls of a writer, in order, with the reason of each failure. It
 // also keeps the operations of each JSON Patch, without the test operations of the write condition. When a test
-// sets fail, each Create and Patch fails with it and does not go to the API server.
+// sets fail, each Create and Patch fails with it and does not go to the API server. When a test sets lostReply,
+// the next Create or Patch that the API server accepts fails with it, once. So the write is stored, but the
+// writer gets an error, as when the reply is lost. When a test also sets onLostReply, the client calls it once,
+// between the stored write and the error.
 type recordingClient struct {
 	client.Client
-	calls []string
-	ops   [][]string
-	fail  error
+	calls       []string
+	ops         [][]string
+	fail        error
+	lostReply   error
+	onLostReply func()
 }
 
 func (c *recordingClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
@@ -179,7 +184,7 @@ func (c *recordingClient) Create(ctx context.Context, obj client.Object, opts ..
 		return c.record("create", c.fail)
 	}
 
-	return c.record("create", c.Client.Create(ctx, obj, opts...))
+	return c.record("create", c.reply(c.Client.Create(ctx, obj, opts...)))
 }
 
 func (c *recordingClient) Patch(
@@ -209,7 +214,24 @@ func (c *recordingClient) Patch(
 		return c.record("patch", c.fail)
 	}
 
-	return c.record("patch", c.Client.Patch(ctx, obj, patch, opts...))
+	return c.record("patch", c.reply(c.Client.Patch(ctx, obj, patch, opts...)))
+}
+
+// reply returns err, the reply of the API server. After a call that the API server accepted, it returns
+// lostReply once, when the test set it. It calls onLostReply first, once, when the test set it.
+func (c *recordingClient) reply(err error) error {
+	if err != nil || c.lostReply == nil {
+		return err
+	}
+
+	hook := c.onLostReply
+	err, c.lostReply, c.onLostReply = c.lostReply, nil, nil
+
+	if hook != nil {
+		hook()
+	}
+
+	return err
 }
 
 func (c *recordingClient) record(call string, err error) error {
@@ -621,21 +643,73 @@ func TestApplyHealthEvents_ReportAgain_OldCopyReadBeforeOtherWrite(t *testing.T)
 	assert.Equal(t, int64(3), got["a"].Seq, "the repeat of a has a new number")
 }
 
-// A clear that finds no open fault in a copy older than repeatReadAge reads the object again, as a quiet
-// repeat does. So it removes a fault that another replica opened after the copy was read.
-func TestApplyHealthEvents_ClearOfFaultThatOtherWriterOpened_ReadsAgainWhenCopyIsOld(t *testing.T) {
-	node, _ := newNode(t)
-	first, clock := newTestWriter()
-	other, _ := newTestWriter()
+// Another replica opens fault 64 after the first writer read the object. Then the recovery arrives on the
+// connection of the first writer, while its copy is fresh. A monitor can send the recovery only once. If the
+// batch writes nothing, the writer reads the object again, because the clear finds no open fault of the copy.
+// If the batch writes, the write fails, because the other writer changed spec. In all cases, the writer removes
+// the fault.
+func TestApplyHealthEvents_ClearOfFaultThatOtherWriterOpened_ReadsAgainWhenCopyIsFresh(t *testing.T) {
+	tests := []struct {
+		name string
+		// open makes the first writer open fault 48 before the other writer opens 64. Otherwise the first writer
+		// gets a healthy event, so its copy has no object.
+		open bool
+		// openFirst puts an open of fault 64 before the recovery in the batch. The recovery removes that open, but
+		// it finds no open fault of the copy.
+		openFirst bool
+		// write puts a new fault 79 in the batch of the recovery, so the batch writes.
+		write       bool
+		wantReasons []WriteReason
+		want        []string
+	}{
+		{name: "copy with an object", open: true, wantReasons: []WriteReason{ReasonClear}, want: []string{"48"}},
+		{name: "copy with no object", wantReasons: []WriteReason{ReasonClear}},
+		{
+			name: "copy with an object, batch that writes", open: true, write: true,
+			wantReasons: []WriteReason{ReasonOpen, ReasonClear}, want: []string{"48", "79"},
+		},
+		{
+			name: "copy with no object, batch that writes", write: true,
+			wantReasons: []WriteReason{ReasonOpen, ReasonClear}, want: []string{"79"},
+		},
+		{
+			name: "copy with an object, batch that opens 64 first", open: true, openFirst: true,
+			wantReasons: []WriteReason{ReasonClear}, want: []string{"48"},
+		},
+		{
+			name: "copy with no object, batch that opens 64 first", openFirst: true,
+			wantReasons: []WriteReason{ReasonClear},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node, _ := newNode(t)
+			first, _ := newTestWriter()
+			other, _ := newTestWriter()
 
-	apply(t, first, 1, unhealthy(node))
-	apply(t, other, 1, unhealthy(node, codes("64")))
+			if tt.open {
+				apply(t, first, 1, unhealthy(node))
+			} else {
+				apply(t, first, 1, healthy(node))
+			}
 
-	clock.Add(repeatReadAge)
+			apply(t, other, 1, unhealthy(node, codes("64")))
 
-	result := apply(t, first, 1, healthy(node, codes("64")))
-	assert.Equal(t, []NodeWrite{{Node: node, Reasons: []WriteReason{ReasonClear}}}, result.Writes)
-	assert.Equal(t, []string{"48"}, keys(faults(t, get(t, node))))
+			var events []*protos.HealthEvent
+			if tt.openFirst {
+				events = append(events, unhealthy(node, codes("64")))
+			}
+
+			events = append(events, healthy(node, codes("64")))
+			if tt.write {
+				events = append(events, unhealthy(node, codes("79")))
+			}
+
+			result := apply(t, first, 1, events...)
+			assert.Equal(t, []NodeWrite{{Node: node, Reasons: tt.wantReasons}}, result.Writes)
+			assert.ElementsMatch(t, tt.want, keys(faults(t, get(t, node))))
+		})
+	}
 }
 
 func TestApplyHealthEvents_NewConnection_ReadsObjectAgain(t *testing.T) {
@@ -940,6 +1014,8 @@ func TestApplyHealthEvents_OtherReplicaWroteFirst_ReadsAgain(t *testing.T) {
 	})
 }
 
+// A consumer write to status does not change the generation, so it never makes a write of the platform
+// connector fail. The write of the connector keeps status.
 func TestApplyHealthEvents_StatusWrite_DoesNotFailConnectorWrite(t *testing.T) {
 	node, _ := newNode(t)
 	w, recorder := newRecordingWriter()
@@ -947,9 +1023,11 @@ func TestApplyHealthEvents_StatusWrite_DoesNotFailConnectorWrite(t *testing.T) {
 	apply(t, w, 1, unhealthy(node, codes("a")))
 
 	object := get(t, node)
+	generation := object.Generation
 	object.Status.FaultQuarantine = &v1alpha1.FaultQuarantineStatus{Session: 1,
 		State: v1alpha1.QuarantineStateQuarantined}
 	require.NoError(t, testClient.Status().Update(t.Context(), object))
+	assert.Equal(t, generation, object.Generation, "the status write keeps the generation")
 
 	apply(t, w, 1, unhealthy(node, codes("b")))
 	assert.Equal(t, []string{"create", "patch"}, recorder.calls, "the first patch did not fail")
@@ -1187,8 +1265,8 @@ func TestApplyHealthEvents_CopyDroppedOnBusyConnection_ReadsAgainAndWrites(t *te
 	assert.Contains(t, faults(t, get(t, quiet)), "64")
 }
 
-// After a failed write, the writer reads the object again and writes once more. If that write also fails, the
-// batch fails. So the deployment platform connector replies UNAVAILABLE.
+// After a failed write, the writer reads the object again and writes once more. If that write also fails and is
+// not in the object, the batch fails. So the deployment platform connector replies UNAVAILABLE.
 func TestApplyHealthEvents_WriteFailsTwice_ReturnsError(t *testing.T) {
 	tests := []struct {
 		name string
@@ -1225,6 +1303,134 @@ func TestApplyHealthEvents_WriteFailsTwice_ReturnsError(t *testing.T) {
 			assert.Equal(t, []string{tt.want, tt.want}, recorder.calls,
 				"the writer read the object again and tried once more")
 			assert.Equal(t, before, resourceVersion(), "the stored object is unchanged")
+		})
+	}
+}
+
+// The API server stores a write, but the writer gets an error, as when the reply is lost. The writer reads the
+// object again and finds the spec of the batch. So it accepts the batch with no second write. A second pass
+// writes the forcePublish report again, with one more number. The writer also records the forcePublish report
+// of the connection, so the same report again writes nothing.
+func TestApplyHealthEvents_FailedWriteThatWasStored_AcceptsBatchWithNoSecondWrite(t *testing.T) {
+	drainSkipped := func(e *protos.HealthEvent) { e.DrainOverrides = &protos.BehaviourOverrides{Skip: true} }
+
+	tests := []struct {
+		name string
+		// before holds one batch for each item: the options of an unhealthy event that the writer applies before
+		// the forcePublish report.
+		before     [][]eventOpt
+		wantCall   string
+		wantReason WriteReason
+		wantSeq    int64
+	}{
+		{name: "patch", before: [][]eventOpt{{}}, wantCall: "patch Timeout", wantReason: ReasonForcePublish,
+			wantSeq: 2},
+		{
+			// The second event clears the force flag, so the stored override object sets no flag.
+			name: "patch that keeps an override object with no flag", before: [][]eventOpt{{forced}, {}},
+			wantCall: "patch Timeout", wantReason: ReasonForcePublish, wantSeq: 3,
+		},
+		{
+			// The second event clears the skip flag, so the stored drain override object sets no flag.
+			name: "patch that keeps a drain override object with no flag", before: [][]eventOpt{{drainSkipped}, {}},
+			wantCall: "patch Timeout", wantReason: ReasonForcePublish, wantSeq: 3,
+		},
+		{name: "create", wantCall: "create Timeout", wantReason: ReasonOpen, wantSeq: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node, _ := newNode(t)
+			w, recorder := newRecordingWriter()
+
+			for _, opts := range tt.before {
+				apply(t, w, 1, unhealthy(node, opts...))
+			}
+
+			recorder.calls, recorder.lostReply = nil, apierrors.NewTimeoutError("the reply is lost", 0)
+
+			result := apply(t, w, 2, unhealthy(node, metadata("forcePublish", "true")))
+			assert.Equal(t, []NodeWrite{{Node: node, Reasons: []WriteReason{tt.wantReason}}}, result.Writes)
+			assert.Equal(t, []string{tt.wantCall}, recorder.calls, "one write")
+			assert.Equal(t, tt.wantSeq, get(t, node).Spec.Seq, "one more number")
+
+			result = apply(t, w, 2, unhealthy(node, metadata("forcePublish", "true")))
+			assert.Empty(t, result.Writes, "the connection already wrote its forcePublish report")
+			assert.Equal(t, []string{tt.wantCall}, recorder.calls, "no write for the same report")
+		})
+	}
+}
+
+// The first patch fails its generation test, because another writer changed spec. The API server stores the
+// second patch, but the writer gets an error, as when the reply is lost. The writer reads the object again and
+// finds the spec of the second pass. So it accepts the batch with no third write. The connection also records
+// its forcePublish report, so the same report again writes nothing.
+func TestApplyHealthEvents_FailedSecondWriteThatWasStored_AcceptsBatchWithNoThirdWrite(t *testing.T) {
+	node, _ := newNode(t)
+	w, recorder := newRecordingWriter()
+	other, _ := newTestWriter()
+	force := metadata("forcePublish", "true")
+
+	apply(t, w, 1, unhealthy(node))
+	apply(t, other, 1, unhealthy(node, codes("64")))
+
+	recorder.calls, recorder.lostReply = nil, apierrors.NewTimeoutError("the reply is lost", 0)
+
+	result := apply(t, w, 1, unhealthy(node, force))
+	assert.Equal(t, []NodeWrite{{Node: node, Reasons: []WriteReason{ReasonForcePublish}}}, result.Writes)
+	assert.Equal(t, []string{"patch Invalid", "patch Timeout"}, recorder.calls, "two writes")
+	assert.Equal(t, int64(3), get(t, node).Spec.Seq, "one more number")
+
+	result = apply(t, w, 1, unhealthy(node, force))
+	assert.Empty(t, result.Writes, "the connection already wrote its forcePublish report")
+	assert.Equal(t, []string{"patch Invalid", "patch Timeout"}, recorder.calls, "no write for the same report")
+}
+
+// The API server stores a write, but the writer gets an error, as when the reply is lost. Before the writer reads
+// the object again, a Node with the same name replaces the Node. So the stored write is in the object of the
+// earlier Node, which the garbage collector deletes. The writer rejects the batch, also when the stored write is
+// the second write. So the monitor sends the batch again, and the batch then fails with ErrEarlierNode.
+func TestApplyHealthEvents_NodeReplacedAfterLostReply_ReturnsErrEarlierNode(t *testing.T) {
+	tests := []struct {
+		name string
+		// existing creates the object before the batch, so that the writer patches it.
+		existing bool
+		// conflict makes another writer change spec first. So the first patch fails, and the reply of the
+		// second patch is lost.
+		conflict bool
+		// wantEarlier is true when the first attempt fails with ErrEarlierNode, and false when it fails with the
+		// error of the second write.
+		wantEarlier bool
+	}{
+		{name: "create", wantEarlier: true},
+		{name: "patch", existing: true, wantEarlier: true},
+		{name: "second patch", existing: true, conflict: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node, oldUID := newNode(t)
+			w, recorder := newRecordingWriter()
+
+			if tt.existing {
+				apply(t, w, 1, unhealthy(node))
+			}
+
+			if tt.conflict {
+				other, _ := newTestWriter()
+				apply(t, other, 1, unhealthy(node, codes("64")))
+			}
+
+			recorder.lostReply = apierrors.NewTimeoutError("the reply is lost", 0)
+			recorder.onLostReply = func() { replaceNode(t, node) }
+
+			batch := []*protos.HealthEvent{unhealthy(node, codes("79"))}
+
+			_, err := w.ApplyHealthEvents(t.Context(), 1, batch)
+			require.Error(t, err, "the writer rejects the stored write")
+			assert.Equal(t, tt.wantEarlier, errors.Is(err, ErrEarlierNode), "the error: %v", err)
+
+			_, err = w.ApplyHealthEvents(t.Context(), 1, batch)
+			require.ErrorIs(t, err, ErrEarlierNode, "the batch sent again")
+			assert.Equal(t, oldUID, get(t, node).OwnerReferences[0].UID, "the object still belongs to the earlier Node")
 		})
 	}
 }

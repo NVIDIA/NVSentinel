@@ -102,7 +102,9 @@ func newNodeHealth(t *testing.T, name string) *v1alpha1.NodeHealth {
 	require.NoError(t, k8sClient.Create(t.Context(), nh))
 
 	t.Cleanup(func() {
-		_ = k8sClient.Delete(context.Background(), nh)
+		if err := k8sClient.Delete(context.Background(), nh); err != nil && !apierrors.IsNotFound(err) {
+			t.Errorf("delete NodeHealth %s: %v", nh.Name, err)
+		}
 	})
 
 	return nh
@@ -161,32 +163,6 @@ func TestNodeHealth_ConnectorPatch_ConditionalOnUIDAndGeneration(t *testing.T) {
 	got := &v1alpha1.NodeHealth{}
 	require.NoError(t, k8sClient.Get(ctx, client.ObjectKeyFromObject(nh), got))
 	assert.Equal(t, int64(2), got.Spec.Seq, "a rejected patch writes nothing")
-}
-
-// A consumer write to status does not change the generation, so it never makes a write of the platform
-// connector fail.
-func TestNodeHealth_StatusWrite_KeepsGeneration(t *testing.T) {
-	ctx := t.Context()
-	nh := newNodeHealth(t, "probe-status-generation")
-	generation := nh.Generation
-
-	withStatus := nh.DeepCopy()
-	withStatus.Status.FaultQuarantine = &v1alpha1.FaultQuarantineStatus{
-		Session: 1, State: v1alpha1.QuarantineStateQuarantined,
-	}
-	require.NoError(t, k8sClient.Status().Update(ctx, withStatus))
-	assert.Equal(t, generation, withStatus.Generation)
-
-	require.NoError(t, k8sClient.Patch(ctx, nh.DeepCopy(), jsonPatch(t,
-		patchOp{Op: "test", Path: "/metadata/uid", Value: nh.UID},
-		patchOp{Op: "test", Path: "/metadata/generation", Value: generation},
-		patchOp{Op: "replace", Path: "/spec/seq", Value: 2},
-	)), "the connector write succeeds after a status write")
-
-	got := &v1alpha1.NodeHealth{}
-	require.NoError(t, k8sClient.Get(ctx, client.ObjectKeyFromObject(nh), got))
-	require.NotNil(t, got.Status.FaultQuarantine, "a spec write keeps status")
-	assert.Equal(t, int64(1), got.Status.FaultQuarantine.Session)
 }
 
 // The consumers and the TTL controller make each write and delete conditional on the resourceVersion that

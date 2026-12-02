@@ -26,7 +26,6 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
-	"github.com/nvidia/nvsentinel/platform-connectors/pkg/connectors"
 )
 
 var (
@@ -332,32 +331,4 @@ func TestRingBuffer_CountRetry_CountsInTheRequeueSeries(t *testing.T) {
 	if got := testutil.ToFloat64(series) - before; got != 2 {
 		t.Errorf("Expected a requeue to count in the same series, got %v after both", got)
 	}
-}
-
-// TestRingBuffer_ProcessBatch_KeepsOrigin: a queued batch keeps the connection
-// and the strategies before deduplication from the request context, because
-// the connector writes it after the request ends.
-func TestRingBuffer_ProcessBatch_KeepsOrigin(t *testing.T) {
-	rb := NewRingBuffer("origin-test", context.Background())
-	defer rb.ShutDownHealthMetricQueue()
-
-	strategies := []protos.ProcessingStrategy{protos.ProcessingStrategy_EXECUTE_REMEDIATION}
-	reqCtx := connectors.WithStrategiesBeforeDedup(connectors.WithConnection(context.Background(), 7), strategies)
-
-	if err := rb.ProcessBatch(reqCtx, &protos.HealthEvents{Events: []*protos.HealthEvent{{NodeName: "n"}}}); err != nil {
-		t.Fatalf("ProcessBatch: %v", err)
-	}
-
-	item, quit := rb.Dequeue()
-	if quit {
-		t.Fatal("queue shut down")
-	}
-
-	if item.Connection != 7 || len(item.StrategiesBeforeDedup) != 1 ||
-		item.StrategiesBeforeDedup[0] != protos.ProcessingStrategy_EXECUTE_REMEDIATION {
-		t.Fatalf("queued batch lost its origin: connection %d, strategies %v", item.Connection,
-			item.StrategiesBeforeDedup)
-	}
-
-	rb.HealthMetricEleProcessingCompleted(item)
 }
