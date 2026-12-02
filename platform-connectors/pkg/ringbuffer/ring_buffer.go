@@ -25,6 +25,7 @@ import (
 	"k8s.io/client-go/util/workqueue"
 
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/platform-connectors/pkg/connectors"
 )
 
 const (
@@ -43,6 +44,10 @@ type QueuedHealthEvents struct {
 	// batch on its first write attempt. It stays on the batch, so a retried
 	// insert stores each event once.
 	BatchKey string
+	// Connection is the connection that sent the batch, from the context of
+	// the request (see connectors.Connection), for the Kubernetes store
+	// connector.
+	Connection uint64
 }
 
 func NewQueuedHealthEvents(events *protos.HealthEvents) *QueuedHealthEvents {
@@ -125,9 +130,13 @@ func (rb *RingBuffer) Enqueue(item *QueuedHealthEvents) {
 // ProcessBatch queues the batch and returns at once. The connector draining
 // this buffer processes it later, with its own retries; the caller's span
 // travels with the batch so that processing joins the same trace. It lets a
-// buffer stand in for its connector in the server's connector set.
+// buffer stand in for its connector in the server.
 func (rb *RingBuffer) ProcessBatch(ctx context.Context, he *protos.HealthEvents) error {
-	rb.Enqueue(&QueuedHealthEvents{Events: he, ParentSpanContext: trace.SpanContextFromContext(ctx)})
+	rb.Enqueue(&QueuedHealthEvents{
+		Events:            he,
+		ParentSpanContext: trace.SpanContextFromContext(ctx),
+		Connection:        connectors.Connection(ctx),
+	})
 
 	return nil
 }

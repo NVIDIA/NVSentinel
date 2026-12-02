@@ -118,6 +118,11 @@ func (a *AdaptedMongoStore) HealthEventStore() datastore.HealthEventStore {
 	return a.healthStore
 }
 
+// NodeStore returns ErrNodeStoreUnsupported from each method until MongoDB implements NodeStore.
+func (a *AdaptedMongoStore) NodeStore() datastore.NodeStore {
+	return datastore.UnsupportedNodeStore{}
+}
+
 // Ping tests the connection
 func (a *AdaptedMongoStore) Ping(ctx context.Context) error {
 	return a.databaseClient.Ping(ctx)

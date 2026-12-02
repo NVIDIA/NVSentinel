@@ -52,6 +52,10 @@ func (p *Poller) Run(ctx context.Context) {
 	defer ticker.Stop()
 
 	for {
+		if ctx.Err() != nil {
+			return
+		}
+
 		p.pollOnce(ctx)
 
 		select {
@@ -72,6 +76,7 @@ func (p *Poller) pollOnce(ctx context.Context) {
 	}
 
 	v, err := p.Evaluator.Evaluate(callCtx, r)
+
 	if ctx.Err() != nil {
 		return // shutting down; not an NVHV failure
 	}

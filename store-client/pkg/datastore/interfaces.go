@@ -23,6 +23,9 @@ type DataStore interface {
 	// Health Events (Platform Connectors, Fault Quarantine, etc.)
 	HealthEventStore() HealthEventStore
 
+	// NodeStore keeps the state of each node for the consumers of health events (ADR-067).
+	NodeStore() NodeStore
+
 	// Connection management
 	Ping(ctx context.Context) error
 	Close(ctx context.Context) error
