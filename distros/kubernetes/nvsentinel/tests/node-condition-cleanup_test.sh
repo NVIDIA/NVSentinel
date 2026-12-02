@@ -32,15 +32,16 @@ export STUB_DIR
 trap 'rm -rf "$STUB_DIR"' EXIT
 
 # Stub kubectl: three nodes at resourceVersion 7, each with the condition types in TYPES
-# (default "Ready Old"), printed Go-quoted one per line like kubectl's printf "%q" does.
-# TYPES_RAW replaces them with lines copied from a real kubectl (e.g. "X\nOldA" for a type
-# that contains a line break, "" for an empty type). Every patch is
+# (default "Ready Old"), printed one per line as "x" + hex bytes like kubectl's
+# printf "x%x" does. TYPES_RAW replaces them with one type per line in printf %b notation
+# (e.g. 'X\nOldA' for a type that contains a line break, an empty line for an empty type).
+# Every patch is
 # appended to $STUB_DIR/patches as "<node> <patch>". A patch fails for the nodes listed in
 # FAIL_NODES (space separated); with PATCH_ERR=notfound the failure is a NotFound (node
 # deleted mid-run), with PATCH_ERR=conflict it is a Conflict on the first patch of that node
 # only, with PATCH_ERR=invalid it is the API server's validation error for a stale index on
-# the first patch only, after which the node is at resourceVersion 8 (another writer removed
-# a condition), with PATCH_ERR=invalid-same it is that error every time while the node
+# the first patch only, after which the node is at resourceVersion 8 and its first condition
+# is gone (another writer removed it), with PATCH_ERR=invalid-same it is that error every time while the node
 # stays at 7, with PATCH_ERR=invalid-moving it is that error every time and the node moves
 # to a new resourceVersion each time, with PATCH_ERR=invalid-gone it is that error and
 # the node is deleted right after it, and with PATCH_ERR=forbidden-moving it is a Forbidden
@@ -85,9 +86,14 @@ get)
           printf '%s\n' "$TYPES_RAW"
         else
           for t in ${TYPES:-Ready Old}; do
-            printf '%s\n' "$t" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/"/' -e 's/$/"/'
+            printf '%s\n' "$t" | sed 's/\\/\\\\/g'
           done
-        fi
+        fi | {
+          [ -e "$STUB_DIR/changed-$3" ] && read -r _
+          while IFS= read -r t; do
+            printf 'x%s\n' "$(printf '%b' "$t" | od -An -v -tx1 | tr -d ' \n')"
+          done
+        }
         ;;
       *) echo "$rv" ;;
     esac
@@ -207,8 +213,8 @@ fi
 status=0
 output=$(PATCH_ERR=invalid run_cleanup "node-b") || status=$?
 if [ "$status" -ne 0 ] || [ "$(grep -c '^node-b ' "$STUB_DIR/patches")" -ne 2 ] ||
-  ! grep -qF 'node-b [{"op":"replace","path":"/metadata/resourceVersion","value":"8"}' "$STUB_DIR/patches"; then
-  fail "expected exit 0 and a second patch for node-b at resourceVersion 8 (status $status)"
+  ! grep -qxF 'node-b [{"op":"replace","path":"/metadata/resourceVersion","value":"8"},{"op":"remove","path":"/status/conditions/0"}]' "$STUB_DIR/patches"; then
+  fail "expected exit 0 and a second patch for node-b removing index 0 at resourceVersion 8 (status $status)"
 fi
 
 # The same error while the node did not change is final.
@@ -219,44 +225,41 @@ if [ "$status" -eq 0 ] || [ "$(grep -c '^node-b ' "$STUB_DIR/patches")" -ne 1 ] 
   fail "expected exit 1 after one patch for node-b when the node did not change (status $status)"
 fi
 
-# Types are compared whole, as kubectl prints them Go-quoted: a type with a line break
-# ("X\nOldA"), an empty type and a type that contains a quote are not split or matched by
-# accident, and the indexes after them stay right. These lines are what kubectl printed for
-# such a node.
+# Types are compared whole as bytes: a type with a line break, a type with a quote, an empty
+# type and a literal backslash are not split or matched by accident, and the indexes after
+# them stay right.
 status=0
-output=$(DEPRECATED='OldA,Back\tick' TYPES_RAW='"Ready"
-"X\nOldA"
-"Q\"OldA"
-""
-"OldA"
-"Back\\tick"
-"Keep"' NODES="node-a" run_cleanup "") || status=$?
+output=$(DEPRECATED='OldA,Back\tick' TYPES_RAW='Ready
+X\nOldA
+Q"OldA
+
+OldA
+Back\\tick
+Keep' NODES="node-a" run_cleanup "") || status=$?
 expected='node-a [{"op":"replace","path":"/metadata/resourceVersion","value":"7"},{"op":"remove","path":"/status/conditions/5"},{"op":"remove","path":"/status/conditions/4"}]'
 if [ "$status" -ne 0 ] || ! grep -qxF "$expected" "$STUB_DIR/patches" ||
   ! grep -qF 'node-a: removed 2 condition(s): OldA Back\tick' <<< "$output"; then
   fail "expected only indexes 5 and 4 removed (status $status), got $(cat "$STUB_DIR/patches" 2>/dev/null)"
 fi
 
-# A real tab and a real double quote in a configured type are quoted the way kubectl prints
-# them ("Tab\there", "Q\"x"), so those types match and nothing else does.
+# A tab, a double quote, a carriage return and a non-breaking space in a configured type
+# match exactly that type and nothing that only looks like it.
 tab=$(printf '\t')
+cr=$(printf '\r')
+nbsp=$(printf '\302\240')
 status=0
-output=$(DEPRECATED="Tab${tab}here,Q\"x" TYPES_RAW='"Ready"
-"Tab here"
-"Tab\there"
-"Qx"
-"Q\"x"' NODES="node-a" run_cleanup "") || status=$?
-expected='node-a [{"op":"replace","path":"/metadata/resourceVersion","value":"7"},{"op":"remove","path":"/status/conditions/4"},{"op":"remove","path":"/status/conditions/2"}]'
+output=$(DEPRECATED="Tab${tab}here,Q\"x,Old${cr},N${nbsp}B" TYPES_RAW='Ready
+Tab here
+Tab\there
+Qx
+Q"x
+Old
+Old\r
+N B
+N\0302\0240B' NODES="node-a" run_cleanup "") || status=$?
+expected='node-a [{"op":"replace","path":"/metadata/resourceVersion","value":"7"},{"op":"remove","path":"/status/conditions/8"},{"op":"remove","path":"/status/conditions/6"},{"op":"remove","path":"/status/conditions/4"},{"op":"remove","path":"/status/conditions/2"}]'
 if [ "$status" -ne 0 ] || ! grep -qxF "$expected" "$STUB_DIR/patches"; then
-  fail "expected indexes 4 and 2 removed for a tab and a quote (status $status), got $(cat "$STUB_DIR/patches" 2>/dev/null)"
-fi
-
-# Another control character in a configured type (here a carriage return) could never match
-# kubectl's quoted output, so it fails the hook before anything is patched.
-status=0
-output=$(DEPRECATED="Old$(printf '\r')" run_cleanup "") || status=$?
-if [ "$status" -eq 0 ] || [ -e "$STUB_DIR/patches" ] || ! grep -q "control character" <<< "$output"; then
-  fail "expected exit 1 and no patch for a configured type with a carriage return (status $status)"
+  fail "expected indexes 8, 6, 4 and 2 removed (status $status), got $(cat "$STUB_DIR/patches" 2>/dev/null)"
 fi
 
 # A configured condition type with a line break fails the hook before anything is patched.

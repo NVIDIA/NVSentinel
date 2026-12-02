@@ -366,9 +366,9 @@ nodeConditionCleanup:
     pullPolicy: IfNotPresent
 ```
 
-The hook runs as a Helm `post-upgrade` job. Thus, with Helm, it acts on an upgrade, not on a new installation. With Argo CD, the hook runs after every sync (`argocd.argoproj.io/hook: PostSync`), including the first sync. While `deprecatedConditions` is empty, the hook does nothing. List only the conditions that you are sure are retired. Write each type exactly as it appears on the node. A type that contains a control character other than a tab, such as a line break, makes the hook fail before it changes any node. A type with a character that kubectl prints escaped, such as a non-breaking space, never matches. If you delete a live condition, the node loses its current health state until the monitor writes the condition again.
+The hook runs as a Helm `post-upgrade` job. Thus, with Helm, it acts on an upgrade, not on a new installation. With Argo CD, the hook runs after every sync (`argocd.argoproj.io/hook: PostSync`), including the first sync. While `deprecatedConditions` is empty, the hook does nothing. List only the conditions that you are sure are retired. Write each type exactly as it appears on the node. A type that contains a line break makes the hook fail before it changes any node. If you delete a live condition, the node loses its current health state until the monitor writes the condition again.
 
-If you mirror images into a private registry, change `image`. The hook runs its script with `/bin/sh`, so a replacement image needs a POSIX `sh`, `kubectl`, `awk`, `grep`, `sed`, `wc`, `tr` and `sleep` (with fractional seconds), and images for every node architecture you run. The hook runs as UID 65534 with a read-only root filesystem and all capabilities dropped.
+If you mirror images into a private registry, change `image`. The hook runs its script with `/bin/sh`, so a replacement image needs a POSIX `sh`, `kubectl`, `awk`, `grep`, `od`, `sed`, `wc`, `tr` and `sleep` (with fractional seconds), and images for every node architecture you run. The hook runs as UID 65534 with a read-only root filesystem and all capabilities dropped.
 
 ### PodMonitor
 

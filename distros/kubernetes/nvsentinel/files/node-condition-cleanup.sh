@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# POSIX sh with kubectl, awk, grep, sed, wc, tr and sleep only (no bash, no jq),
+# POSIX sh with kubectl, awk, grep, od, sed, wc, tr and sleep only (no bash, no jq),
 # so it runs in the same alpine/kubectl image as the mongodb-store helpers.
 
 set -ef
@@ -23,15 +23,15 @@ if [ -z "$DEPRECATED_CONDITIONS" ]; then
   exit 0
 fi
 
-# Types are matched in the Go-quoted form kubectl prints (see below), which this
-# script reproduces for printable characters and tabs only. A type with another
-# control character (a line break, a carriage return, ...) could never match, so
-# it fails the hook before anything is patched instead of being skipped silently.
-if [ "$(printf '%s' "$DEPRECATED_CONDITIONS" | wc -c)" != \
-  "$(printf '%s' "$DEPRECATED_CONDITIONS" | tr -d '\001-\010\012-\037\177' | wc -c)" ]; then
-  echo "Invalid deprecated conditions: a condition type contains a control character other than a tab"
-  exit 1
-fi
+# The list is comma-separated and handled one type per line below, so a line
+# break can only come from a configured value; fail before anything is patched.
+case "$DEPRECATED_CONDITIONS" in
+  *'
+'*)
+    echo "Invalid deprecated conditions: a condition type contains a line break"
+    exit 1
+    ;;
+esac
 
 # One condition type per line, kept exactly as configured.
 conditions=$(printf '%s\n' "$DEPRECATED_CONDITIONS" | tr ',' '\n' | sed '/^$/d')
@@ -39,11 +39,18 @@ if [ -z "$conditions" ]; then
   echo "No deprecated conditions configured"
   exit 0
 fi
-# The same types Go-quoted, the way kubectl's printf "%q" prints a node's types
-# below: backslash, double quote and tab escaped, then wrapped in quotes.
-tab=$(printf '\t')
-quoted_conditions=$(printf '%s\n' "$conditions" |
-  sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e "s/$tab/\\\\t/g" -e 's/^/"/' -e 's/$/"/')
+# The same types as hex bytes, "x" + lowercase hex per line, which is what
+# kubectl's printf "x%x" prints for a node's types below. Comparing bytes needs
+# no escaping, so every type matches exactly as configured.
+hex_conditions=""
+old_ifs=$IFS
+IFS='
+'
+for condition in $conditions; do
+  hex_conditions="${hex_conditions}x$(printf '%s' "$condition" | od -An -v -tx1 | tr -d ' \n')
+"
+done
+IFS=$old_ifs
 
 # printf, not echo: some shells' echo expands backslashes in the configured types.
 printf 'Node Condition Cleanup: Removing %s\n' "$(printf '%s\n' "$conditions" | tr '\n' ' ' | sed 's/ $//')"
@@ -60,10 +67,11 @@ process_node() {
 
   while true; do
     # The resourceVersion, then each condition type in the order of
-    # .status.conditions, Go-quoted (printf "%q"), so every type is exactly one
-    # line even if it contains a line break (refetched on each retry). Only
-    # stdout is read; warnings and errors on stderr go straight to the job log.
-    if ! node_info=$(kubectl get node "$node" --ignore-not-found -o go-template='{{.metadata.resourceVersion}}{{"\n"}}{{range .status.conditions}}{{printf "%q" .type}}{{"\n"}}{{end}}'); then
+    # .status.conditions as "x" + hex bytes, so every type is exactly one
+    # non-empty line, even an empty one or one with a line break (refetched on
+    # each retry). Only stdout is read; warnings and errors on stderr go
+    # straight to the job log.
+    if ! node_info=$(kubectl get node "$node" --ignore-not-found -o go-template='{{.metadata.resourceVersion}}{{"\n"}}{{range .status.conditions}}{{printf "x%x" .type}}{{"\n"}}{{end}}'); then
       echo "⚠ $node: get failed"
       return 1
     fi
@@ -84,17 +92,17 @@ process_node() {
 
     # "I <index>" for each deprecated condition, highest index first, so removing
     # one entry doesn't shift the ones still to remove, then "F <type>" for each
-    # configured type that was found. Types are compared in their quoted form.
-    result=$(printf '%s\n' "$types" | WANT="$conditions" WANT_QUOTED="$quoted_conditions" awk '
+    # configured type that was found. Types are compared as hex bytes.
+    result=$(printf '%s\n' "$types" | WANT="$conditions" WANT_HEX="$hex_conditions" awk '
       BEGIN {
-        n_want = split(ENVIRON["WANT_QUOTED"], quoted, "\n")
+        n_want = split(ENVIRON["WANT_HEX"], hex, "\n")
         split(ENVIRON["WANT"], plain, "\n")
-        for (i = 1; i <= n_want; i++) wanted[quoted[i]] = 1
+        for (i = 1; i <= n_want; i++) if (hex[i] != "") wanted[hex[i]] = 1
       }
       ($0 in wanted) { m[++n] = NR - 1; present[$0] = 1 }
       END {
         while (n > 0) print "I " m[n--]
-        for (i = 1; i <= n_want; i++) if (quoted[i] in present) print "F " plain[i]
+        for (i = 1; i <= n_want; i++) if (hex[i] in present) print "F " plain[i]
       }')
     matches=$(printf '%s\n' "$result" | sed -n 's/^I //p')
     if [ -z "$matches" ]; then

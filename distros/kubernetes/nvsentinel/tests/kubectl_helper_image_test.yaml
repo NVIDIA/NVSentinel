@@ -21,8 +21,8 @@
 #     and sed, writing to /tmp
 #   - create-mongodb-database Job (Bitnami and Percona): sh -c with kubectl,
 #     head, base64, tr, sed, grep, cut and sleep, read-only root filesystem
-#   - node-condition-cleanup hook: /bin/sh with kubectl, awk, grep, sed, wc, tr
-#     and sleep, as UID 65534 with a read-only root filesystem and no
+#   - node-condition-cleanup hook: /bin/sh with kubectl, awk, grep, od, sed, wc,
+#     tr and sleep, as UID 65534 with a read-only root filesystem and no
 #     capabilities
 # alpine/kubectl sets no user, so the mongodb-store helpers set runAsUser 1001
 # themselves, the user the Bitnami kubectl image used to run them as. On
