@@ -120,6 +120,7 @@ The same release removes the GPU-specific code: the moved-index rule (#2377), th
 - Each monitor that publishes device-scoped faults must implement the [Decision](#decision), and gpu-health-monitor gains state on the node.
 - A monitor that does not follow the [Decision](#decision) leaves faults behind, because the core no longer works around it.
 - A GPU replaced or moved while the inventory file was lost, or before the monitor first stored an inventory, keeps its fault until an operator clears it.
+- A fault that a monitor published without an entity it could not read yet, such as the GPU UUID, keeps its fault until an operator clears it if the monitor restarts before the fault recovers, because the recovery after the restart names that entity.
 
 ### Mitigations
 
