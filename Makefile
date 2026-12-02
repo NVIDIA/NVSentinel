@@ -47,6 +47,7 @@ GO_MODULES := \
 	health-monitors/kubernetes-object-monitor \
 	health-monitors/nvcre-certification-monitor \
 	health-monitors/nic-health-monitor \
+	health-monitors/nvhv-health-monitor \
 	platform-connectors \
 	health-events-analyzer \
 	fault-quarantine \
@@ -745,10 +746,6 @@ ko-publish: ## Build and publish all ko-based container images
 	@./scripts/buildko.sh
 
 # GPU health monitor Docker targets (special cases with DCGM versions)
-.PHONY: docker-gpu-health-monitor-dcgm3
-docker-gpu-health-monitor-dcgm3:
-	$(MAKE) -C docker build-gpu-health-monitor-dcgm3
-
 .PHONY: docker-gpu-health-monitor-dcgm4
 docker-gpu-health-monitor-dcgm4:
 	$(MAKE) -C docker build-gpu-health-monitor-dcgm4

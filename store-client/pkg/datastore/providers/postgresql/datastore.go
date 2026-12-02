@@ -158,6 +158,11 @@ func (p *PostgreSQLDataStore) HealthEventStore() datastore.HealthEventStore {
 	return p.healthEventStore
 }
 
+// NodeStore returns ErrNodeStoreUnsupported from each method until PostgreSQL implements NodeStore.
+func (p *PostgreSQLDataStore) NodeStore() datastore.NodeStore {
+	return datastore.UnsupportedNodeStore{}
+}
+
 // Ping tests the database connection
 func (p *PostgreSQLDataStore) Ping(ctx context.Context) error {
 	return p.db.PingContext(ctx)

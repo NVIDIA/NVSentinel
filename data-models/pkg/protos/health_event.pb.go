@@ -637,6 +637,35 @@ func (x *Entity) GetEntityValue() string {
 	return ""
 }
 
+// HealthEvent is one report of a health monitor. In Kubernetes mode (ADR-067), the platform connector keeps
+// the open faults of each node, and it follows the rules below. They use no rule of a consumer.
+//
+// The faults of an event. An unhealthy event reports one fault for each of its error codes, or one fault when
+// it has no error code. Two events report the same fault when all of these are the same:
+//   - The check entry: agent, checkName, componentClass and version.
+//   - The error code, or no error code.
+//   - The identity entities: the entitiesImpacted of the event, except the entity types that its
+//     detailEntities metadata key lists. Their order does not matter when an event has at most 8 of them.
+//     The platform connector keeps the first 8 in the order of the event. So two events that differ only
+//     after the eighth report the same fault.
+//
+// The clear rule. A healthy event clears an open fault when all of these are true:
+//   - The event and the fault have the same check entry.
+//   - The event has the error code of the fault, or no error code.
+//   - The event has no entities, or it names each identity entity of the fault. For this condition, the
+//     entities of the types that the event lists in detailEntities do not count. When the event has
+//     entities, at least one entity of a type that detailEntities does not list must match.
+//
+// So only a healthy event with no entities clears a fault with no entities.
+//
+// Metadata keys. A monitor sets these optional keys on an event that needs other treatment. A key that lists
+// items separates them with commas. In database mode, no component acts on these keys. The datastore keeps
+// them with the other metadata.
+//   - forcePublish: "true" makes the platform connector write this repeat of an open fault, once for each
+//     fault on each connection of the monitor.
+//   - detailEntities: the entity types that are not part of the identity of the fault.
+//   - keepMetadata: the metadata keys that the platform connector stores with the fault. A change of only
+//     these values is not a change of the fault.
 type HealthEvent struct {
 	state               protoimpl.MessageState `protogen:"open.v1"`
 	Version             uint32                 `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`

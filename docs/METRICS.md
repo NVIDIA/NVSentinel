@@ -392,6 +392,15 @@ The `pod-device-mapper` pods serve these metrics on `global.metricsPort`, and th
 | `nvsentinel_feature_flag_enabled` | Gauge | `service`, `flag` | Reports whether a feature flag is enabled (1) or disabled (0) |
 | `nvsentinel_state_transition_unexpected_total` | Counter | `from_state`, `to_state`, `node` | Total number of unexpected state transitions detected (race conditions or bugs) |
 
+### Rule Set Metrics
+
+These counters report the wins and the evaluation errors of each rule set. A decision that no rule set matches changes neither counter. The `service` label names the component. The `rule_set` label names the rule set. The number of configured rule sets limits the number of series.
+
+| Metric Name | Type | Labels | Description |
+|------------|------|--------|-------------|
+| `nvsentinel_rule_set_matches_total` | Counter | `service`, `rule_set` | Total number of decisions that a rule set won |
+| `nvsentinel_rule_set_errors_total` | Counter | `service`, `rule_set` | Total number of rule set evaluations that returned an error. Each failed attempt adds one, and each retry is an attempt |
+
 ---
 
 ## Health Monitors
