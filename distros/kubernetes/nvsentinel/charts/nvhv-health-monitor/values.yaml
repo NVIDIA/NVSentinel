@@ -1,0 +1,94 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# nvhv-health-monitor: one pod per GPU node with the monitor and NVHV
+# (`health-validation serve`, loopback only). Turned on with
+# global.nvhvHealthMonitor.enabled.
+
+# Monitor image.
+image:
+  repository: ghcr.io/nvidia/nvsentinel/nvhv-health-monitor
+  pullPolicy: IfNotPresent
+  tag: ""
+
+nvhv:
+  image:
+    repository: ""
+    tag: ""
+    pullPolicy: IfNotPresent
+  command: ["/health-validation"]
+  # Loopback port of NVHV's gRPC verdict API; only the monitor in the same pod
+  # calls it.
+  port: 8080
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+  resources:
+    limits:
+      cpu: "1"
+      memory: 1Gi
+    requests:
+      cpu: 100m
+      memory: 256Mi
+
+pollInterval: 15s
+
+# How long NVHV may stay unreachable before the monitor sends NVHVUnreachable.
+unreachableThreshold: 5m
+
+# How long a kind of check (Xid, GPU, node, ...) may keep failing to collect its
+# data while NVHV answers, before the monitor sends NVHV<kind>CollectionFailure.
+collectionFailureThreshold: 5m
+
+# Processing strategy of every event: STORE_ONLY (the default) records the events
+# and never acts on them; EXECUTE_REMEDIATION lets NVSentinel act on them. Faults
+# get no recovery event (only NVHVUnreachable and NVHV<kind>CollectionFailure
+# do), so use EXECUTE_REMEDIATION only if something else clears them, or nodes
+# stay cordoned.
+processingStrategy: STORE_ONLY
+
+# "socket" sends events to the node-local platform connector; "deployment"
+# to the central platform connector (HEALTH_PUBLISH_*).
+publishTo: socket
+
+# Host directory for the monitor's state file: the Xid window position and the
+# raised outage events (NVHVUnreachable, NVHV<kind>CollectionFailure), so a
+# restarted monitor continues the window and still sends their healthy events.
+stateHostPath: /var/lib/nvsentinel/nvhv-health-monitor
+
+logLevel: info
+
+resources:
+  limits:
+    cpu: 500m
+    memory: 512Mi
+  requests:
+    cpu: 50m
+    memory: 128Mi
+
+# NVHV reads GPUs through NVML; the NVIDIA runtime class gives the container the
+# driver libraries. Set "" to omit the field.
+runtimeClassName: nvidia
+
+podAnnotations: {}
+nodeSelector: {}
+affinity: {}
+tolerations: []
+priorityClassName: ""
+
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 5%

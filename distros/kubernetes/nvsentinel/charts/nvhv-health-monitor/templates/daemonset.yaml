@@ -1,0 +1,210 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "nvhv-health-monitor.fullname" . }}
+  labels:
+    {{- include "nvhv-health-monitor.labels" . | nindent 4 }}
+spec:
+  updateStrategy:
+    type: {{ .Values.updateStrategy.type }}
+    {{- if eq .Values.updateStrategy.type "RollingUpdate" }}
+    rollingUpdate:
+      maxUnavailable: {{ .Values.updateStrategy.rollingUpdate.maxUnavailable }}
+    {{- end }}
+  selector:
+    matchLabels:
+      {{- include "nvhv-health-monitor.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "nvhv-health-monitor.selectorLabels" . | nindent 8 }}
+    spec:
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.runtimeClassName }}
+      runtimeClassName: {{ .Values.runtimeClassName }}
+      {{- end }}
+      initContainers:
+        # The state hostPath is created root-owned by the kubelet
+        # (DirectoryOrCreate), and Kubernetes does not apply fsGroup to hostPath
+        # volumes, so ownership is handed to the monitor's non-root UID here.
+        # Root with every capability dropped except the CHOWN this container
+        # exists to perform.
+        - name: fix-state-permissions
+          image: "{{ .Values.global.initContainerImage.repository }}:{{ .Values.global.initContainerImage.tag }}"
+          imagePullPolicy: {{ .Values.global.initContainerImage.pullPolicy }}
+          command:
+            - sh
+            - -c
+            - chown -R 65532:65532 /var/lib/nvhv-health-monitor
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN"]
+          volumeMounts:
+            - name: nvhv-state-vol
+              mountPath: /var/lib/nvhv-health-monitor
+        # NVHV as a native sidecar: an init container with restartPolicy: Always,
+        # so the monitor starts only after NVHV listens on loopback.
+        - name: nvhv
+          restartPolicy: Always
+          image: {{ include "nvhv-health-monitor.nvhvImage" . | quote }}
+          imagePullPolicy: {{ .Values.nvhv.image.pullPolicy }}
+          command:
+            {{- toYaml .Values.nvhv.command | nindent 12 }}
+          args:
+            - serve
+            - --address=127.0.0.1:{{ .Values.nvhv.port }}
+            - --node-id=$(NODE_NAME)
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: spec.nodeName
+            - name: NVIDIA_VISIBLE_DEVICES
+              value: all
+            - name: NVIDIA_DRIVER_CAPABILITIES
+              value: utility
+          startupProbe:
+            exec:
+              command:
+                - bash
+                - -c
+                - exec 3<>/dev/tcp/127.0.0.1/{{ .Values.nvhv.port }}
+            periodSeconds: 2
+            failureThreshold: 30
+          securityContext:
+            {{- toYaml .Values.nvhv.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.nvhv.resources | nindent 12 }}
+      containers:
+        - name: nvhv-health-monitor
+          # Reads no host files, dials NVHV on loopback and the platform
+          # connector socket (chmod 0666 by platform-connectors); 65532 is the
+          # ko/chainguard-static "nonroot" user.
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
+            capabilities:
+              drop: ["ALL"]
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default ((.Values.global).image).tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "--nvhv-address=127.0.0.1:{{ .Values.nvhv.port }}"
+            - "--poll-interval={{ .Values.pollInterval }}"
+            - "--unreachable-threshold={{ .Values.unreachableThreshold }}"
+            - "--collection-failure-threshold={{ .Values.collectionFailureThreshold }}"
+            - "--processing-strategy={{ .Values.processingStrategy }}"
+            - "--state-file=/var/lib/nvhv-health-monitor/state.json"
+            - "--metrics-port={{ .Values.global.metricsPort }}"
+            {{- if include "nvhv-health-monitor.pcAuth.enabled" . }}
+            - "--platform-connector-token-path={{ include "nvhv-health-monitor.pcAuth.tokenPath" . }}"
+            {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.global.metricsPort }}
+          # Liveness fails only if the poll loop stops completing polls. NVHV
+          # being down does not fail it: the NVHVUnreachable event and the
+          # nvhv_health_monitor_unreachable metric report that.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ .Values.global.metricsPort }}
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: {{ .Values.global.metricsPort }}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: spec.nodeName
+            - name: LOG_LEVEL
+              value: "{{ .Values.logLevel }}"
+            {{- with include "nvhv-health-monitor.publish.envVars" . }}
+            {{- . | nindent 12 }}
+            {{- end }}
+          volumeMounts:
+            - name: var-run-vol
+              mountPath: /var/run/
+            - name: nvhv-state-vol
+              mountPath: /var/lib/nvhv-health-monitor
+            {{- if include "nvhv-health-monitor.pcAuth.enabled" . }}
+            {{- include "nvhv-health-monitor.pcAuth.volumeMount" . | nindent 12 }}
+            {{- end }}
+            {{- with include "nvhv-health-monitor.publish.volumeMounts" . }}
+            {{- . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: var-run-vol
+          hostPath:
+            path: /var/run/nvsentinel
+            type: DirectoryOrCreate
+        - name: nvhv-state-vol
+          hostPath:
+            path: {{ .Values.stateHostPath }}
+            type: DirectoryOrCreate
+        {{- if include "nvhv-health-monitor.pcAuth.enabled" . }}
+        {{- include "nvhv-health-monitor.pcAuth.volume" . | nindent 8 }}
+        {{- end }}
+        {{- with include "nvhv-health-monitor.publish.volumes" . }}
+        {{- . | nindent 8 }}
+        {{- end }}
+      nodeSelector:
+        nvidia.com/gpu.present: "true"
+        nvsentinel.dgxc.nvidia.com/driver.installed: "true"
+        {{- with (.Values.global.nodeSelector | default .Values.nodeSelector) }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with (.Values.global.affinity | default .Values.affinity) }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (.Values.global.tolerations | default .Values.tolerations) }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (.Values.global.priorityClassName | default .Values.priorityClassName) }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}

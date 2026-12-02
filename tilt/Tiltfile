@@ -216,6 +216,7 @@ include('../health-monitors/nvcre-certification-monitor/Tiltfile')
 include('../health-monitors/syslog-health-monitor/Tiltfile')
 include('../health-monitors/slurm-drain-monitor/Tiltfile')
 include('../health-monitors/nic-health-monitor/Tiltfile')
+include('../health-monitors/nvhv-health-monitor/Tiltfile')
 include('../labeler/Tiltfile')
 include('../nvidia-labeler/Tiltfile')
 include('../log-collector/Tiltfile')
@@ -498,6 +499,13 @@ k8s_resource(
 k8s_resource(
     'nic-health-monitor',
     resource_deps=['platform-connectors', 'nic-metadata-stub']
+)
+
+# Its pods land only on the KWOK GPU nodes, which fake them, so NVHV never runs
+# here: this covers the image build, the chart and scheduling.
+k8s_resource(
+    'nvhv-health-monitor',
+    resource_deps=['platform-connectors']
 )
 
 local_resource(

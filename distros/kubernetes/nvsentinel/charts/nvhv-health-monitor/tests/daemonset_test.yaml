@@ -1,0 +1,117 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+suite: daemonset
+templates:
+  - templates/daemonset.yaml
+set:
+  global.platformConnectorAuth.enabled: false
+  nvhv.image.repository: registry.example/nvhv
+  nvhv.image.tag: v1
+  global.metricsPort: 2112
+  global.initContainerImage.repository: registry.example/shell
+  global.initContainerImage.tag: "1"
+  global.initContainerImage.pullPolicy: IfNotPresent
+tests:
+  - it: runs NVHV as a native sidecar
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[1].name
+          value: nvhv
+      - equal:
+          path: spec.template.spec.initContainers[1].restartPolicy
+          value: Always
+      - exists:
+          path: spec.template.spec.initContainers[1].startupProbe.exec
+      - lengthEqual:
+          path: spec.template.spec.containers
+          count: 1
+
+  - it: passes the poll interval to the monitor
+    set:
+      pollInterval: 30s
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --poll-interval=30s
+
+  - it: passes both thresholds to the monitor
+    set:
+      unreachableThreshold: 7m
+      collectionFailureThreshold: 3m
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --unreachable-threshold=7m
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --collection-failure-threshold=3m
+
+  - it: refuses to render without an NVHV image
+    set:
+      nvhv.image.repository: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: nvhv.image.repository is required
+
+  - it: passes the processing strategy, STORE_ONLY by default
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --processing-strategy=STORE_ONLY
+
+  - it: runs the monitor as non-root without capabilities
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.runAsNonRoot
+          value: true
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.capabilities.drop
+          value: ["ALL"]
+
+  - it: exposes metrics and probes the monitor, not NVHV
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --metrics-port=2112
+      - equal:
+          path: spec.template.spec.containers[0].ports[0].containerPort
+          value: 2112
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet.path
+          value: /healthz
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet.path
+          value: /metrics
+
+  - it: keeps the state file on a host path the monitor can write
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --state-file=/var/lib/nvhv-health-monitor/state.json
+      - equal:
+          path: spec.template.spec.initContainers[0].name
+          value: fix-state-permissions
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: nvhv-state-vol
+            hostPath:
+              path: /var/lib/nvsentinel/nvhv-health-monitor
+              type: DirectoryOrCreate
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: nvhv-state-vol
+            mountPath: /var/lib/nvhv-health-monitor
