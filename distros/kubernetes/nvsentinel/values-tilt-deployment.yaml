@@ -34,9 +34,6 @@ syslog-health-monitor:
 nic-health-monitor:
   publishTo: deployment
 
-nvhv-health-monitor:
-  publishTo: deployment
-
 csp-health-monitor:
   publishTo: deployment
 

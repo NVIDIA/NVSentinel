@@ -114,9 +114,6 @@ global:
   nicHealthMonitor:
     enabled: true
 
-  nvhvHealthMonitor:
-    enabled: true
-
   eventExporter:
     enabled: true
 
@@ -343,20 +340,6 @@ fault-quarantine:
         all:
           - kind: "HealthEvent"
             expression: "event.agent == 'nic-health-monitor' && event.isFatal == true"
-          - kind: "Node"
-            expression: >-
-              !('k8saas.nvidia.com/ManagedByNVSentinel' in node.metadata.labels && node.metadata.labels['k8saas.nvidia.com/ManagedByNVSentinel'] == "false") &&
-              !('nvsentinel.dgxc.nvidia.com/managed' in node.metadata.labels && node.metadata.labels['nvsentinel.dgxc.nvidia.com/managed'] == "false")
-      cordon:
-        shouldCordon: true
-
-    - enabled: true
-      version: "1"
-      name: "NVHV health monitor fatal error ruleset"
-      match:
-        all:
-          - kind: "HealthEvent"
-            expression: "event.agent == 'nvhv-health-monitor' && event.isFatal == true"
           - kind: "Node"
             expression: >-
               !('k8saas.nvidia.com/ManagedByNVSentinel' in node.metadata.labels && node.metadata.labels['k8saas.nvidia.com/ManagedByNVSentinel'] == "false") &&
@@ -4626,16 +4609,6 @@ nvcre-certification-monitor:
   # (tilt/nvcre-certification-crd.yaml), not the NVCRE controller; the e2e test
   # writes Certification status itself.
   resyncInterval: 30s
-
-nvhv-health-monitor:
-  logLevel: debug
-  # The pods land only on the KWOK GPU nodes, which fake them and pull no image,
-  # so NVHV needs no real image or NVIDIA runtime here.
-  nvhv:
-    image:
-      repository: nvhv-placeholder
-      tag: tilt
-  runtimeClassName: ""
 
 event-exporter:
   replicaCount: 1
