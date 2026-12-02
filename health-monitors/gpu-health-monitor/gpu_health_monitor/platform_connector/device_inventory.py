@@ -55,10 +55,32 @@ class GpuRecord:
         return self.index == other.index
 
 
+@dataclasses.dataclass(frozen=True)
+class Recovery:
+    # The stored entities of a GPU that moved or was replaced.
+    entities: EntityIdentity
+    # The index of the GPU that is now there: the moved GPU, or the new GPU in the slot.
+    gpu: str
+
+
+@dataclasses.dataclass(frozen=True)
+class HeldRecovery:
+    """A recovery for one check that waits until the check reports the GPU that is now there.
+
+    A check reports a GPU only once it has a sample for it. Until then, a healthy
+    event for the old entities could clear an old fault before the current state
+    of the GPU is known.
+    """
+
+    watch: str
+    gpu: str
+    entities: EntityIdentity
+
+
 @dataclasses.dataclass
 class Comparison:
-    # The stored entities of each GPU that moved or was replaced, in a fixed order.
-    recoveries: list[EntityIdentity]
+    # The recoveries for the GPUs that moved or were replaced, in a fixed order.
+    recoveries: list[Recovery]
     # The inventory to store once the recoveries are delivered.
     inventory: dict[str, GpuRecord]
 
@@ -73,7 +95,7 @@ def compare(stored: dict[str, GpuRecord], current: dict[str, GpuRecord]) -> Comp
     | A at slot S   | new GPU B at S, A absent  | recovery with A's stored entities   |
     | A at slot S   | A absent, no new GPU at S | nothing; A stays in the inventory   |
     """
-    recoveries: list[EntityIdentity] = []
+    recoveries: list[Recovery] = []
     inventory = dict(current)
     new_gpus = [record for uuid, record in current.items() if uuid not in stored]
 
@@ -82,10 +104,11 @@ def compare(stored: dict[str, GpuRecord], current: dict[str, GpuRecord]) -> Comp
         now = current.get(uuid)
         if now is not None:
             if now != before:
-                recoveries.append(before.entities())
+                recoveries.append(Recovery(entities=before.entities(), gpu=now.index))
             continue
-        if any(before.same_slot(new) for new in new_gpus):
-            recoveries.append(before.entities())
+        replacement = next((new for new in new_gpus if before.same_slot(new)), None)
+        if replacement is not None:
+            recoveries.append(Recovery(entities=before.entities(), gpu=replacement.index))
             continue
         inventory[uuid] = before
 
@@ -144,12 +167,34 @@ def load(path: str) -> dict[str, GpuRecord] | None:
     return inventory
 
 
-def save(path: str, inventory: dict[str, GpuRecord]) -> bool:
-    """Write the inventory atomically. Returns False when it could not be written."""
+def load_held(path: str) -> list[HeldRecovery]:
+    """The held recoveries stored with the inventory, or none when there are none or they cannot be read."""
+    try:
+        with open(path, "r") as inventory_file:
+            loaded = json.load(inventory_file)
+    except (OSError, ValueError):
+        return []
+    held: list[HeldRecovery] = []
+    entries = loaded.get("held", []) if isinstance(loaded, dict) else []
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        watch, gpu, entities = entry.get("watch"), entry.get("gpu"), entry.get("entities")
+        if not (isinstance(watch, str) and watch and isinstance(gpu, str) and gpu and isinstance(entities, list)):
+            continue
+        pairs = [tuple(pair) for pair in entities if isinstance(pair, list) and len(pair) == 2]
+        if pairs and all(isinstance(t, str) and isinstance(v, str) for t, v in pairs):
+            held.append(HeldRecovery(watch=watch, gpu=gpu, entities=tuple(pairs)))
+    return held
+
+
+def save(path: str, inventory: dict[str, GpuRecord], held: list[HeldRecovery] | None = None) -> bool:
+    """Write the inventory and the held recoveries atomically. Returns False when it could not be written."""
     tmp_path = f"{path}.tmp"
     content = {
         "version": INVENTORY_VERSION,
         "gpus": [dataclasses.asdict(inventory[uuid]) for uuid in sorted(inventory)],
+        "held": [{"watch": h.watch, "gpu": h.gpu, "entities": [list(pair) for pair in h.entities]} for h in held or []],
     }
     try:
         with open(tmp_path, "w") as inventory_file:

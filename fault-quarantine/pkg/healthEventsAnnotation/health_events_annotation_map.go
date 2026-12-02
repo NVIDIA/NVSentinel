@@ -188,17 +188,21 @@ func (he *HealthEventsAnnotationMap) AddOrUpdateEventFiltered(
 	return updated
 }
 
-// addEventKeys stores event under keys that are missing or carry a different
-// RecommendedAction; matching ignores RecommendedAction, so an escalated
-// remediation must overwrite the stored event or consumers keep the stale
-// action. replaced reports whether an existing entry was overwritten.
+// addEventKeys stores event under keys that are missing, that carry a different
+// RecommendedAction, or that belong to a fault with other entities. Matching
+// ignores RecommendedAction, so an escalated remediation must overwrite the
+// stored event or consumers keep the stale action. A key that a new fault shares
+// with an older fault, such as the PCI address of a GPU that moved to another
+// index, moves to the new fault, so that a recovery for the older fault's
+// entities cannot remove it. replaced reports whether an existing entry was
+// overwritten.
 func (he *HealthEventsAnnotationMap) addEventKeys(
 	event *protos.HealthEvent,
 	keys []HealthEventKey,
 ) (updated, replaced bool) {
 	for _, key := range keys {
 		existing, exists := he.Events[key]
-		if !exists || existing.RecommendedAction != event.RecommendedAction {
+		if !exists || existing.RecommendedAction != event.RecommendedAction || !sameFaultEntities(existing, event) {
 			he.Events[key] = event
 			updated = true
 			replaced = replaced || exists
@@ -441,6 +445,24 @@ func entitiesBelongToFault(event, storedEvent *protos.HealthEvent) bool {
 
 	for _, e := range event.EntitiesImpacted {
 		if !slices.ContainsFunc(faultEntities, func(f *protos.Entity) bool {
+			return f.EntityType == e.EntityType && f.EntityValue == e.EntityValue
+		}) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// sameFaultEntities reports whether two stored faults name the same entities, in any order.
+func sameFaultEntities(a, b *protos.HealthEvent) bool {
+	aEntities, bEntities := faultEntitiesOf(a), faultEntitiesOf(b)
+	if len(aEntities) != len(bEntities) {
+		return false
+	}
+
+	for _, e := range aEntities {
+		if !slices.ContainsFunc(bEntities, func(f *protos.Entity) bool {
 			return f.EntityType == e.EntityType && f.EntityValue == e.EntityValue
 		}) {
 			return false

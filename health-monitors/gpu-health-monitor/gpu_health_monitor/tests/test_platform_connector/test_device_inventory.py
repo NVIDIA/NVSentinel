@@ -83,7 +83,7 @@ class TestCompare(unittest.TestCase):
                 result = device_inventory.compare(
                     {gpu.uuid: gpu for gpu in case["stored"]}, {gpu.uuid: gpu for gpu in case["current"]}
                 )
-                self.assertEqual(result.recoveries, case["recoveries"])
+                self.assertEqual([r.entities for r in result.recoveries], case["recoveries"])
                 self.assertEqual(result.inventory, {gpu.uuid: gpu for gpu in case["inventory"]})
 
     def test_entities_are_in_reported_order(self) -> None:
@@ -265,21 +265,38 @@ class TestProcessorInventory(unittest.TestCase):
         self.assertGreater(events.index(old[0]), 0)
         self.assertEqual(device_inventory.load(self.inventory_path), {new_gpu.uuid: new_gpu})
 
-    def test_replaced_gpu_recovers_field_checks_absent_from_the_poll(self) -> None:
+    def test_recovery_waits_until_its_check_reports_the_gpu(self) -> None:
         device_inventory.save(self.inventory_path, {A0.uuid: A0})
         new_gpu = GpuRecord(uuid="GPU-cccc", index="0", pci="0000:17:00.0")
         processor = self._processor([new_gpu])
+        thermal = "DCGM_HEALTH_WATCH_THERMAL_MARGIN"
+        thermal_check = processor._convert_dcgm_watch_name_to_check_name(thermal)
 
+        def old_gpu_recoveries(batch: list[platformconnector_pb2.HealthEvent]) -> list[str]:
+            return [e.checkName for e in batch if e.isHealthy and self._entities(e) == A0.entities()]
+
+        def poll_with_thermal(**details: Any) -> dict[str, dcgmtypes.HealthDetails]:
+            poll = self._poll()
+            poll[thermal] = dcgmtypes.HealthDetails(status=dcgmtypes.HealthStatus.PASS, entity_failures={}, **details)
+            return poll
+
+        # The thermal check has no sample yet: its recovery is held and stored with the inventory.
         processor.health_event_occurred(self._poll(), [0])
+        self.assertNotIn(thermal_check, old_gpu_recoveries(self.sent[-1]))
+        self.assertEqual(device_inventory.load(self.inventory_path), {new_gpu.uuid: new_gpu})
+        self.assertIn(thermal, {h.watch for h in device_inventory.load_held(self.inventory_path)})
 
-        recovered_checks = {
-            event.checkName
-            for batch in self.sent
-            for event in batch
-            if event.isHealthy and self._entities(event) == A0.entities()
-        }
-        for watch_name in platform_connector.GPU_ONLY_FIELD_HEALTH_WATCHES:
-            self.assertIn(processor._convert_dcgm_watch_name_to_check_name(watch_name), recovered_checks)
+        # The check reports, but not for GPU 0, or its result is incomplete: still held.
+        for details in ({"evaluated_gpu_ids": {1}}, {"evaluated_gpu_ids": {0}, "is_complete": False}):
+            with self.subTest(**{k: str(v) for k, v in details.items()}):
+                processor.health_event_occurred(poll_with_thermal(**details), [0])
+                self.assertNotIn(thermal_check, old_gpu_recoveries(self.sent[-1]))
+
+        # A restart keeps the held recovery.
+        processor = self._processor([new_gpu])
+        processor.health_event_occurred(poll_with_thermal(evaluated_gpu_ids={0}), [0])
+        self.assertIn(thermal_check, old_gpu_recoveries(self.sent[-1]))
+        self.assertNotIn(thermal, {h.watch for h in device_inventory.load_held(self.inventory_path)})
 
     def test_moved_gpu_clears_its_stored_entities(self) -> None:
         device_inventory.save(self.inventory_path, {A0.uuid: A0, B1.uuid: B1})

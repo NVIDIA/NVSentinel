@@ -1329,6 +1329,39 @@ func TestRemoveEvent_StaleEventsAfterIndexShift_KeepFaultyGPUQuarantined(t *test
 	}
 }
 
+// TestAddOrUpdateEvent_SharedKeysMoveToTheNewFault: GPUs 1 and 2 move to indices 0 and 1 and stay
+// faulty with the same action. Their current faults reuse keys of the old faults (index 1, and each
+// GPU's PCI address and UUID). The keys must move to the current faults, so the recoveries for the
+// old entities do not remove them.
+func TestAddOrUpdateEvent_SharedKeysMoveToTheNewFault(t *testing.T) {
+	hem := NewHealthEventsAnnotationMap()
+
+	for _, entities := range [][]*protos.Entity{
+		gpuSlot("1", "0000:05:00", "GPU-1"),
+		gpuSlot("2", "0000:06:00", "GPU-2"),
+		gpuSlot("0", "0000:05:00", "GPU-1"),
+		gpuSlot("1", "0000:06:00", "GPU-2"),
+	} {
+		fault := gpuEvent(false, "NVLINK_DOWN", entities...)
+		fault.RecommendedAction = protos.RecommendedAction_COMPONENT_RESET
+		hem.AddOrUpdateEvent(fault)
+	}
+
+	hem.RemoveEvent(gpuEvent(true, "", gpuSlot("1", "0000:05:00", "GPU-1")...))
+	hem.RemoveEvent(gpuEvent(true, "", gpuSlot("2", "0000:06:00", "GPU-2")...))
+
+	for _, entity := range append(gpuSlot("0", "0000:05:00", "GPU-1"), gpuSlot("1", "0000:06:00", "GPU-2")...) {
+		_, found := hem.GetEvent(gpuEvent(false, "", entity))
+		assert.True(t, found, "key %s:%s of a current fault was removed", entity.EntityType, entity.EntityValue)
+	}
+
+	hem.RemoveEvent(gpuEvent(true, "", gpuSlot("0", "0000:05:00", "GPU-1")...))
+	require.False(t, hem.IsEmpty(), "GPU 2 is still faulty, node must stay quarantined")
+
+	hem.RemoveEvent(gpuEvent(true, "", gpuSlot("1", "0000:06:00", "GPU-2")...))
+	assert.True(t, hem.IsEmpty(), "stale keys left: %d", hem.Count())
+}
+
 // TestRemoveEvent_CompoundFault_ClearsOneDeviceAtATime: a fault that names two GPUs clears one GPU at a
 // time and empties only after both recover.
 func TestRemoveEvent_CompoundFault_ClearsOneDeviceAtATime(t *testing.T) {
