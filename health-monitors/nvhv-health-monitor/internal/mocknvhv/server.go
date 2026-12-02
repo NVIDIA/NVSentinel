@@ -78,7 +78,7 @@ func Start(t testing.TB, opts Options) (*Server, string) {
 
 	s := &Server{response: method.Output(), v: &verdict.Verdict{}}
 
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
