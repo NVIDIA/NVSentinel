@@ -134,6 +134,19 @@ func (r *TerminateNodeReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	return ctrl.Result{}, nil
 }
 
+// terminateNotSentCondition returns the NodeTerminated condition, False, for a TerminateNode whose terminate signal was
+// not sent. fault-remediation reads NodeTerminated, so a request completed with SignalSent alone stays in progress for
+// it, and it never retries the remediation.
+func terminateNotSentCondition(reason, message string) metav1.Condition {
+	return metav1.Condition{
+		Type:               janitordgxcnvidiacomv1alpha1.TerminateNodeConditionNodeTerminated,
+		Status:             metav1.ConditionFalse,
+		Reason:             reason,
+		Message:            message,
+		LastTransitionTime: metav1.Now(),
+	}
+}
+
 func (r *TerminateNodeReconciler) completeDuplicateTermination(
 	ctx context.Context, terminateNode *janitordgxcnvidiacomv1alpha1.TerminateNode, holderName string,
 ) (ctrl.Result, error) {
@@ -401,6 +414,8 @@ func (r *TerminateNodeReconciler) reconcileHelper(
 					Message:            "Node is neither cordoned nor quarantined, refusing to terminate it",
 					LastTransitionTime: metav1.Now(),
 				})
+				terminateNode.SetCondition(terminateNotSentCondition(conditionReasonNodeInService,
+					"Node is neither cordoned nor quarantined, refusing to terminate it"))
 
 				result = ctrl.Result{}
 			default:
@@ -433,6 +448,7 @@ func (r *TerminateNodeReconciler) reconcileHelper(
 					}
 
 					terminateNode.SetCompletionTime()
+					terminateNode.SetCondition(terminateNotSentCondition("Failed", terminateErr.Error()))
 
 					// Don't requeue on failure
 					result = ctrl.Result{}
