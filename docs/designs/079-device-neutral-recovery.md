@@ -43,7 +43,7 @@ The change ships in one release: the monitors send these events, fault-quarantin
 
 ### Device inventory
 
-A monitor that must detect moved and replaced devices keeps an inventory of the devices it saw: the identity of each device and the other entities it reports for it. It stores the inventory in a file on a hostPath that survives a reboot, such as a directory under `/var/lib`, so that the inventory survives a restart and a reboot. On start, the monitor compares the stored inventory with the devices it sees now:
+A monitor that must detect moved and replaced devices keeps an inventory of the devices it saw: the identity of each device and the other entities it reports for it. It stores the inventory in a file on a hostPath that survives a reboot, such as a directory under `/var/lib`, so that the inventory survives a restart and a reboot. The monitor reads the identity and slot of each device from the current boot, for its events and for the comparison. A file of device data that an earlier boot wrote, such as a metadata file on the node, can still name the devices of the previous boot. On start, the monitor compares the stored inventory with the devices it sees now:
 
 | Stored device | Now | Monitor sends |
 |---|---|---|
@@ -83,7 +83,7 @@ The monitor sends the healthy events for each of its checks, because it does not
 
 ### gpu-health-monitor
 
-gpu-health-monitor adds the inventory above, next to the boot ID and DCGM state that its state file holds today, with `GPU_UUID` as the identity and the GPU index and PCI address as the slot. On its first poll after a start, it reports the current state of each GPU and then sends the healthy events for moved and replaced GPUs. This replaces the fault-quarantine and platform-connectors rules for replaced GPUs (#2016, #1587) and for moved GPU indices (#2377), and it fixes the fault-quarantine case that #2377 did not cover.
+gpu-health-monitor keeps the inventory above in its own file under `/var/lib`, with `GPU_UUID` as the identity and the GPU index and PCI address as the slot, and reads them from DCGM. On its first poll after a start, it reports the current state of each GPU and then sends the healthy events for moved and replaced GPUs. This replaces the fault-quarantine and platform-connectors rules for replaced GPUs (#2016, #1587) and for moved GPU indices (#2377), and it fixes the fault-quarantine case that #2377 did not cover.
 
 ### syslog-health-monitor
 
