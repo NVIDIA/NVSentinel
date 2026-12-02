@@ -59,8 +59,8 @@ class GpuRecord:
 class Recovery:
     # The stored entities of a GPU that moved or was replaced.
     entities: EntityIdentity
-    # The index of the GPU that is now there: the moved GPU, or the new GPU in the slot.
-    gpu: str
+    # The UUID of the GPU that is now there: the moved GPU, or the new GPU in the slot.
+    gpu_uuid: str
 
 
 @dataclasses.dataclass(frozen=True)
@@ -73,7 +73,8 @@ class HeldRecovery:
     """
 
     watch: str
-    gpu: str
+    # The UUID of the GPU whose sample the recovery waits for. Its index can change across a reboot.
+    gpu_uuid: str
     entities: EntityIdentity
 
 
@@ -104,11 +105,11 @@ def compare(stored: dict[str, GpuRecord], current: dict[str, GpuRecord]) -> Comp
         now = current.get(uuid)
         if now is not None:
             if now != before:
-                recoveries.append(Recovery(entities=before.entities(), gpu=now.index))
+                recoveries.append(Recovery(entities=before.entities(), gpu_uuid=now.uuid))
             continue
         replacement = next((new for new in new_gpus if before.same_slot(new)), None)
         if replacement is not None:
-            recoveries.append(Recovery(entities=before.entities(), gpu=replacement.index))
+            recoveries.append(Recovery(entities=before.entities(), gpu_uuid=replacement.uuid))
             continue
         inventory[uuid] = before
 
@@ -179,12 +180,14 @@ def load_held(path: str) -> list[HeldRecovery]:
     for entry in entries if isinstance(entries, list) else []:
         if not isinstance(entry, dict):
             continue
-        watch, gpu, entities = entry.get("watch"), entry.get("gpu"), entry.get("entities")
-        if not (isinstance(watch, str) and watch and isinstance(gpu, str) and gpu and isinstance(entities, list)):
+        watch, gpu_uuid, entities = entry.get("watch"), entry.get("gpu_uuid"), entry.get("entities")
+        if not (
+            isinstance(watch, str) and watch and isinstance(gpu_uuid, str) and gpu_uuid and isinstance(entities, list)
+        ):
             continue
         pairs = [tuple(pair) for pair in entities if isinstance(pair, list) and len(pair) == 2]
         if pairs and all(isinstance(t, str) and isinstance(v, str) for t, v in pairs):
-            held.append(HeldRecovery(watch=watch, gpu=gpu, entities=tuple(pairs)))
+            held.append(HeldRecovery(watch=watch, gpu_uuid=gpu_uuid, entities=tuple(pairs)))
     return held
 
 
@@ -194,7 +197,10 @@ def save(path: str, inventory: dict[str, GpuRecord], held: list[HeldRecovery] | 
     content = {
         "version": INVENTORY_VERSION,
         "gpus": [dataclasses.asdict(inventory[uuid]) for uuid in sorted(inventory)],
-        "held": [{"watch": h.watch, "gpu": h.gpu, "entities": [list(pair) for pair in h.entities]} for h in held or []],
+        "held": [
+            {"watch": h.watch, "gpu_uuid": h.gpu_uuid, "entities": [list(pair) for pair in h.entities]}
+            for h in held or []
+        ],
     }
     try:
         with open(tmp_path, "w") as inventory_file:

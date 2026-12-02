@@ -1329,6 +1329,27 @@ func TestRemoveEvent_StaleEventsAfterIndexShift_KeepFaultyGPUQuarantined(t *test
 	}
 }
 
+func TestSameFaultEntities(t *testing.T) {
+	gpu := func(value string) *protos.Entity { return &protos.Entity{EntityType: "GPU", EntityValue: value} }
+	tests := []struct {
+		name string
+		a, b []*protos.Entity
+		want bool
+	}{
+		{name: "same entities in another order", a: []*protos.Entity{gpu("0"), gpu("1")}, b: []*protos.Entity{gpu("1"), gpu("0")}, want: true},
+		{name: "different entities", a: []*protos.Entity{gpu("0")}, b: []*protos.Entity{gpu("1")}, want: false},
+		{name: "repeated entity", a: []*protos.Entity{gpu("0"), gpu("0")}, b: []*protos.Entity{gpu("0"), gpu("1")}, want: false},
+		{name: "subset", a: []*protos.Entity{gpu("0")}, b: []*protos.Entity{gpu("0"), gpu("1")}, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, sameFaultEntities(gpuEvent(false, "", tt.a...), gpuEvent(false, "", tt.b...)))
+			assert.Equal(t, tt.want, sameFaultEntities(gpuEvent(false, "", tt.b...), gpuEvent(false, "", tt.a...)))
+		})
+	}
+}
+
 // TestAddOrUpdateEvent_SharedKeysMoveToTheNewFault: GPUs 1 and 2 move to indices 0 and 1 and stay
 // faulty with the same action. Their current faults reuse keys of the old faults (index 1, and each
 // GPU's PCI address and UUID). The keys must move to the current faults, so the recoveries for the

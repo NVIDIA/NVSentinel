@@ -292,9 +292,15 @@ class TestProcessorInventory(unittest.TestCase):
                 processor.health_event_occurred(poll_with_thermal(**details), [0])
                 self.assertNotIn(thermal_check, old_gpu_recoveries(self.sent[-1]))
 
-        # A restart keeps the held recovery.
-        processor = self._processor([new_gpu])
-        processor.health_event_occurred(poll_with_thermal(evaluated_gpu_ids={0}), [0])
+        # Another reboot moves the new GPU to index 1. The held recovery follows the GPU, not the index:
+        # a sample of the GPU now at index 0 does not release it.
+        other_gpu = GpuRecord(uuid="GPU-dddd", index="0", pci="0000:05:00.0")
+        moved_new_gpu = GpuRecord(uuid=new_gpu.uuid, index="1", pci="0000:17:00.0")
+        processor = self._processor([other_gpu, moved_new_gpu])
+        processor.health_event_occurred(poll_with_thermal(evaluated_gpu_ids={0}), [0, 1])
+        self.assertNotIn(thermal_check, old_gpu_recoveries(self.sent[-1]))
+
+        processor.health_event_occurred(poll_with_thermal(evaluated_gpu_ids={1}), [0, 1])
         self.assertIn(thermal_check, old_gpu_recoveries(self.sent[-1]))
         self.assertNotIn(thermal, {h.watch for h in device_inventory.load_held(self.inventory_path)})
 

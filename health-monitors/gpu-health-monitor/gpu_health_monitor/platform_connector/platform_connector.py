@@ -1159,12 +1159,16 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
         if chassis_serial:
             event_metadata["chassis_serial"] = chassis_serial
         still_held: list[device_inventory.HeldRecovery] = []
+        # A held recovery waits for the GPU by UUID, because its index can change across a reboot. The
+        # metadata of the previous boot can map the UUID to another index, so it waits for fresh metadata.
+        fresh = device_inventory.written_since_boot(self._metadata_reader.metadata_mtime, self._boot_time)
+        index_of = {self._metadata_reader.get_gpu_uuid(gpu_id): gpu_id for gpu_id in gpu_ids} if fresh else {}
         for held in candidates:
             details = health_details.get(held.watch)
-            gpu = int(held.gpu)
+            gpu = index_of.get(held.gpu_uuid)
             reported = (
                 details is not None
-                and gpu in gpu_ids
+                and gpu is not None
                 and details.is_complete
                 and (details.evaluated_gpu_ids is None or gpu in details.evaluated_gpu_ids)
             )
@@ -1224,7 +1228,7 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
         for recovery in comparison.recoveries:
             log.info("GPU %s moved or was replaced; sending healthy events for its old entities", recovery.entities)
             new_held.extend(
-                device_inventory.HeldRecovery(watch=watch, gpu=recovery.gpu, entities=recovery.entities)
+                device_inventory.HeldRecovery(watch=watch, gpu_uuid=recovery.gpu_uuid, entities=recovery.entities)
                 for watch in watches
             )
         return comparison.inventory

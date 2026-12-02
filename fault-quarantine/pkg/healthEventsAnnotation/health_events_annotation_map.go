@@ -457,13 +457,15 @@ func entitiesBelongToFault(event, storedEvent *protos.HealthEvent) bool {
 // sameFaultEntities reports whether two stored faults name the same entities, in any order.
 func sameFaultEntities(a, b *protos.HealthEvent) bool {
 	aEntities, bEntities := faultEntitiesOf(a), faultEntitiesOf(b)
-	if len(aEntities) != len(bEntities) {
-		return false
-	}
 
-	for _, e := range aEntities {
-		if !slices.ContainsFunc(bEntities, func(f *protos.Entity) bool {
-			return f.EntityType == e.EntityType && f.EntityValue == e.EntityValue
+	return containsAllEntities(aEntities, bEntities) && containsAllEntities(bEntities, aEntities)
+}
+
+// containsAllEntities reports whether entities names every entity of others.
+func containsAllEntities(entities, others []*protos.Entity) bool {
+	for _, o := range others {
+		if !slices.ContainsFunc(entities, func(e *protos.Entity) bool {
+			return e.EntityType == o.EntityType && e.EntityValue == o.EntityValue
 		}) {
 			return false
 		}
