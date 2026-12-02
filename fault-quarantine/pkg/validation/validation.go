@@ -19,6 +19,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -257,10 +258,9 @@ func (c *ValidationClient) FetchValidationTestsFromQuarantineSession(ctx context
 		}
 	}
 
-	isDrained, err := drain.IsNodeDrained(ctx, c.healthEventStore, nodeName, events, "", nil,
-		c.partialDrainEnabled)
+	isDrained, err := c.isSessionDrained(ctx, nodeName, events)
 	if err != nil {
-		return nil, "", fmt.Errorf("failed to look up drain status for node %s: %w", nodeName, err)
+		return nil, "", err
 	}
 
 	if !isDrained {
@@ -273,6 +273,28 @@ func (c *ValidationClient) FetchValidationTestsFromQuarantineSession(ctx context
 	sort.Strings(eventIDs)
 
 	return tests, sessionID(eventIDs), nil
+}
+
+// isSessionDrained reports whether an event of the quarantine session completed a full drain. An
+// event of the session that is gone, as after the datastore's retention deleted it, cannot show
+// whether the node was drained. The validation then still runs: its tests gate the uncordon, so the
+// node is returned to service only after they pass.
+func (c *ValidationClient) isSessionDrained(ctx context.Context, nodeName string,
+	events []*protos.HealthEvent) (bool, error) {
+	isDrained, err := drain.IsNodeDrained(ctx, c.healthEventStore, nodeName, events, "", nil,
+		c.partialDrainEnabled)
+	if errors.Is(err, drain.ErrHealthEventNotFound) {
+		slog.WarnContext(ctx, "An event of the quarantine session is no longer in the datastore; validating anyway",
+			"node", nodeName, "error", err)
+
+		return true, nil
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("failed to look up drain status for node %s: %w", nodeName, err)
+	}
+
+	return isDrained, nil
 }
 
 func (c *ValidationClient) CreateValidationRequest(ctx context.Context, node *corev1.Node, tests []string, sessionID,

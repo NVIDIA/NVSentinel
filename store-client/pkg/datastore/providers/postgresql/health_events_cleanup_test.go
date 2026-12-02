@@ -126,35 +126,52 @@ func expectEventsCleanupUnlock(mock sqlmock.Sqlmock) {
 		WillReturnRows(sqlmock.NewRows([]string{"released"}).AddRow(true))
 }
 
-// expectEventsBatch expects one batch that starts after the given position and deletes the events
-// at the given seconds after eventsCleanupTestNow-60d, with ids e<seconds>, and then their changelog
-// rows. It returns the position of the last event, where the next batch starts.
-func expectEventsBatch(t *testing.T, mock sqlmock.Sqlmock, after healthEventsPosition, seconds ...int) healthEventsPosition {
+// eventsCleanupTestPosition is the position of the test event at the given seconds after
+// eventsCleanupTestNow-60d, whose id is e<seconds>.
+func eventsCleanupTestPosition(second int) healthEventsPosition {
+	return healthEventsPosition{
+		createdAt: eventsCleanupTestNow.Add(-60*24*time.Hour + time.Duration(second)*time.Second),
+		id:        fmt.Sprintf("e%03d", second),
+	}
+}
+
+// expectEventsBatch expects one batch of the test cleaner, whose batches hold 2 events. Its window
+// starts after the given position and ends at the test event of windowEnd seconds, a full window,
+// or at the cutoff when windowEnd is negative. The batch deletes the given test events, and then
+// their changelog rows. It returns the end of the window, where the next batch starts.
+func expectEventsBatch(t *testing.T, mock sqlmock.Sqlmock, after healthEventsPosition, windowEnd int,
+	deleted ...int) healthEventsPosition {
 	t.Helper()
 	mock.ExpectBegin()
 	expectEventsBatchSettings(mock)
 
-	base := eventsCleanupTestNow.Add(-60 * 24 * time.Hour)
-	rows := sqlmock.NewRows([]string{"id", "created_at"})
-	ids := make([]string, 0, len(seconds))
-	reached := after
+	cutoff := eventsCleanupTestNow.Add(-720 * time.Hour)
+	end := healthEventsCutoffEnd(cutoff)
+	window := sqlmock.NewRows([]string{"created_at", "id"})
 
-	for _, second := range seconds {
-		event := healthEventsPosition{createdAt: base.Add(time.Duration(second) * time.Second), id: fmt.Sprintf("e%03d", second)}
-		rows.AddRow(event.id, event.createdAt)
-		ids = append(ids, event.id)
+	if windowEnd >= 0 {
+		end = eventsCleanupTestPosition(windowEnd)
+		window.AddRow(end.createdAt, end.id)
+	}
 
-		if reached.before(event) {
-			reached = event
-		}
+	mock.ExpectQuery(regexp.QuoteMeta(healthEventsWindowEndQuery)).
+		WithArgs(cutoff, after.createdAt, after.id, 1).WillReturnRows(window)
+
+	rows := sqlmock.NewRows([]string{"id"})
+	ids := make([]string, 0, len(deleted))
+
+	for _, second := range deleted {
+		id := eventsCleanupTestPosition(second).id
+		rows.AddRow(id)
+		ids = append(ids, id)
 	}
 
 	mock.ExpectQuery(regexp.QuoteMeta(healthEventsDeleteQuery)).
-		WithArgs(eventsCleanupTestNow.Add(-720*time.Hour), 2, after.createdAt, after.id).WillReturnRows(rows)
+		WithArgs(cutoff, after.createdAt, after.id, end.createdAt, end.id).WillReturnRows(rows)
 
 	if len(ids) == 0 {
 		mock.ExpectRollback()
-		return after
+		return end
 	}
 
 	encoded, err := pq.Array(ids).Value()
@@ -163,7 +180,7 @@ func expectEventsBatch(t *testing.T, mock sqlmock.Sqlmock, after healthEventsPos
 		WillReturnResult(sqlmock.NewResult(0, int64(len(ids))))
 	mock.ExpectCommit()
 
-	return reached
+	return end
 }
 
 func TestHealthEventsCleaner_Prerequisites_NoDelete(t *testing.T) {
@@ -208,60 +225,150 @@ func TestHealthEventsCleaner_Prerequisites_NoDelete(t *testing.T) {
 	}
 }
 
-// The batches of a run continue from the last event the previous batch deleted, so a run passes
-// each kept event once. A batch's rows come back in no particular order.
-func TestHealthEventsCleaner_Batches_ContinueAfterTheLastEventAndStopOnShortBatchOrLimit(t *testing.T) {
-	for name, batches := range map[string][][]int{
-		"nothing expired":    {{}},
-		"one short batch":    {{1}},
-		"full then short":    {{2, 1}, {5}},
-		"stops at the limit": {{1, 2}, {4, 3}, {9, 6}},
+// eventsCleanupTestBatch is one batch of expectEventsBatch: the end of its window, or -1 for a
+// window that reaches the cutoff, and the test events it deletes.
+type eventsCleanupTestBatch struct {
+	windowEnd int
+	deleted   []int
+}
+
+// Each batch examines a window of 2 expired events, kept or not, and the next one continues after
+// it. A window that is not full reached the cutoff and ends the run; a run that uses up its 3
+// batches stops after its last window.
+func TestHealthEventsCleaner_Batches_ExamineAWindowEachAndStopAtTheCutoffOrLimit(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		batches []eventsCleanupTestBatch
+		want    int64
+	}{
+		{name: "nothing expired", batches: []eventsCleanupTestBatch{{windowEnd: -1}}},
+		{name: "one short window", batches: []eventsCleanupTestBatch{{-1, []int{1}}}, want: 1},
+		{name: "full then short", batches: []eventsCleanupTestBatch{{2, []int{1, 2}}, {-1, []int{5}}}, want: 3},
+		{
+			name:    "a window of kept events deletes nothing and the next continues after it",
+			batches: []eventsCleanupTestBatch{{2, nil}, {-1, []int{3}}},
+			want:    1,
+		},
+		{
+			name:    "stops at the limit",
+			batches: []eventsCleanupTestBatch{{2, []int{1}}, {4, []int{3, 4}}, {6, nil}},
+			want:    3,
+		},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
 			c, mock := newEventsCleanupTest(t)
 			expectEventsCleanupStart(mock, true)
 
-			var want int64
-
 			after := healthEventsStart
-			for _, seconds := range batches {
-				after = expectEventsBatch(t, mock, after, seconds...)
-				want += int64(len(seconds))
+			for _, batch := range tt.batches {
+				after = expectEventsBatch(t, mock, after, batch.windowEnd, batch.deleted...)
 			}
 
 			expectEventsCleanupUnlock(mock)
 
 			n, err := c.run(t.Context())
 			require.NoError(t, err)
-			require.Equal(t, want, n)
+			require.Equal(t, tt.want, n)
 		})
 	}
 }
 
+// A run that uses up its batches leaves the next run to continue after its last window, so the
+// events kept at the head of the table are not examined again run after run. A run that reaches
+// the cutoff starts the next one at the oldest event again.
+func TestHealthEventsCleaner_Batches_NextRunContinuesWhereTheLimitStoppedOne(t *testing.T) {
+	c, mock := newEventsCleanupTest(t)
+
+	expectEventsCleanupStart(mock, true)
+	after := expectEventsBatch(t, mock, healthEventsStart, 2)
+	after = expectEventsBatch(t, mock, after, 4)
+	after = expectEventsBatch(t, mock, after, 6)
+	expectEventsCleanupUnlock(mock)
+
+	n, err := c.run(t.Context())
+	require.NoError(t, err)
+	require.Zero(t, n)
+	require.Equal(t, eventsCleanupTestPosition(6), c.next)
+
+	expectEventsCleanupStart(mock, true)
+	expectEventsBatch(t, mock, after, -1, 7)
+	expectEventsCleanupUnlock(mock)
+
+	n, err = c.run(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, int64(1), n)
+	require.Equal(t, healthEventsStart, c.next)
+
+	expectEventsCleanupStart(mock, true)
+	expectEventsBatch(t, mock, healthEventsStart, -1, 1)
+	expectEventsCleanupUnlock(mock)
+
+	n, err = c.run(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, int64(1), n)
+}
+
+// A batch that fails keeps the position of the last batch that ended, so the next run examines the
+// failed window again.
+func TestHealthEventsCleaner_Batches_FailedBatchIsExaminedAgain(t *testing.T) {
+	c, mock := newEventsCleanupTest(t)
+
+	expectEventsCleanupStart(mock, true)
+	after := expectEventsBatch(t, mock, healthEventsStart, 2, 1, 2)
+	mock.ExpectBegin().WillReturnError(sql.ErrConnDone)
+	expectEventsCleanupUnlock(mock)
+
+	n, err := c.run(t.Context())
+	require.Error(t, err)
+	require.Equal(t, int64(2), n)
+	require.Equal(t, after, c.next)
+
+	expectEventsCleanupStart(mock, true)
+	expectEventsBatch(t, mock, after, -1, 3)
+	expectEventsCleanupUnlock(mock)
+
+	n, err = c.run(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, int64(1), n)
+}
+
 func TestHealthEventsCleaner_TransactionErrors_RollbackAndEndRun(t *testing.T) {
-	for _, phase := range []string{"begin", "settings", "event delete", "rows", "changelog delete", "commit"} {
+	for _, phase := range []string{"begin", "settings", "window", "event delete", "rows", "changelog delete", "commit"} {
 		t.Run(phase, func(t *testing.T) {
 			c, mock := newEventsCleanupTest(t)
 			expectEventsCleanupStart(mock, true)
 
 			begin := mock.ExpectBegin()
-			if phase == "begin" {
+
+			switch phase {
+			case "begin":
 				begin.WillReturnError(sql.ErrConnDone)
-			} else if phase == "settings" {
+			case "settings":
 				expectEventsBatchSettings(mock).WillReturnError(sql.ErrConnDone)
 				mock.ExpectRollback()
-			} else {
+			default:
 				expectEventsBatchSettings(mock)
+
+				window := mock.ExpectQuery(regexp.QuoteMeta(healthEventsWindowEndQuery))
+				if phase == "window" {
+					window.WillReturnError(sql.ErrConnDone)
+					mock.ExpectRollback()
+
+					break
+				}
+
+				window.WillReturnRows(sqlmock.NewRows([]string{"created_at", "id"}))
+
 				del := mock.ExpectQuery(regexp.QuoteMeta(healthEventsDeleteQuery))
+
 				switch phase {
 				case "event delete":
 					del.WillReturnError(sql.ErrConnDone)
 				case "rows":
-					del.WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).
-						AddRow("a", eventsCleanupTestNow).RowError(0, sql.ErrConnDone))
+					del.WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("a").RowError(0, sql.ErrConnDone))
 				default:
-					del.WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).
-						AddRow("a", eventsCleanupTestNow).AddRow("b", eventsCleanupTestNow))
+					del.WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("a").AddRow("b"))
+
 					changes := mock.ExpectExec(regexp.QuoteMeta(healthEventsDeleteChangesQuery))
 					if phase == "changelog delete" {
 						changes.WillReturnError(sql.ErrConnDone)
@@ -282,6 +389,7 @@ func TestHealthEventsCleaner_TransactionErrors_RollbackAndEndRun(t *testing.T) {
 			n, err := c.run(t.Context())
 			require.Error(t, err)
 			require.Zero(t, n)
+			require.Equal(t, healthEventsStart, c.resume(), "a failed first batch is examined again")
 		})
 	}
 }
@@ -296,18 +404,6 @@ func TestHealthEventsCleaner_Cancellation_StopsBeforeBatch(t *testing.T) {
 	require.Zero(t, n)
 }
 
-func TestHealthEventsPosition_OrdersByInsertTimeThenID(t *testing.T) {
-	earlier := healthEventsPosition{createdAt: eventsCleanupTestNow, id: "ffffffff-0000-0000-0000-000000000000"}
-	later := healthEventsPosition{createdAt: eventsCleanupTestNow.Add(time.Microsecond), id: "00000000-0000-0000-0000-000000000001"}
-	sameTime := healthEventsPosition{createdAt: eventsCleanupTestNow, id: "ffffffff-0000-0000-0000-000000000001"}
-
-	require.True(t, healthEventsStart.before(earlier))
-	require.True(t, earlier.before(later))
-	require.True(t, earlier.before(sameTime))
-	require.False(t, sameTime.before(earlier))
-	require.False(t, earlier.before(earlier))
-}
-
 func mustConn(t *testing.T, db *sql.DB) *sql.Conn {
 	t.Helper()
 	conn, err := db.Conn(t.Context())
@@ -319,8 +415,11 @@ func mustConn(t *testing.T, db *sql.DB) *sql.Conn {
 
 func TestHealthEventsCleaner_DeleteSQL_ExpiresByInsertTimeAndDropsOwnChanges(t *testing.T) {
 	require.Contains(t, healthEventsDeleteQuery, "WHERE id = ANY (ARRAY(")
-	require.Contains(t, healthEventsDeleteQuery, "WHERE created_at < $1 AND (created_at, id) > ($3, $4::uuid)")
-	require.Contains(t, healthEventsDeleteQuery, "ORDER BY created_at, id LIMIT $2")
+	require.Contains(t, healthEventsDeleteQuery,
+		"WHERE created_at < $1 AND (created_at, id) > ($2, $3::uuid) AND (created_at, id) <= ($4, $5::uuid)")
+	require.NotContains(t, healthEventsDeleteQuery, "LIMIT", "the window bounds the batch, not a count of deletes")
+	require.Contains(t, healthEventsWindowEndQuery, "WHERE created_at < $1 AND (created_at, id) > ($2, $3::uuid)")
+	require.Contains(t, healthEventsWindowEndQuery, "ORDER BY created_at, id OFFSET $4 LIMIT 1")
 	// Inside the candidates and again on the row deleted, as a concurrent writer may update it.
 	require.Equal(t, 2, strings.Count(healthEventsDeleteQuery, "AND NOT "+healthEventsDrainInProgress))
 	require.Equal(t, 2, strings.Count(healthEventsDeleteQuery, "AND NOT "+healthEventsEndsKeptDrain))
@@ -390,30 +489,79 @@ func TestHealthEventsCleaner_StoreCloseTimeout_StillClosesPool(t *testing.T) {
 	close(stuck.done)
 }
 
-// The cleaner builds a missing index, rebuilds an INVALID leftover of a failed build, and deletes
-// nothing when a check or a build fails.
-func TestHealthEventsCleaner_Indexes_BuildOrRebuildOrNoDelete(t *testing.T) {
+// expectSetupUnlock expects the release of the setup lock the index builds took.
+func expectSetupUnlock(mock sqlmock.Sqlmock) {
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT pg_advisory_unlock($1)")).WithArgs(setupLockKey).
+		WillReturnRows(sqlmock.NewRows([]string{"released"}).AddRow(true))
+}
+
+// The cleaner builds a missing index, and rebuilds an INVALID leftover of a failed build, under the
+// setup lock. While a component's setup holds that lock, it builds nothing and deletes nothing. A
+// failed check, lock or build deletes nothing either.
+func TestHealthEventsCleaner_Indexes_BuildUnderTheSetupLockOrNoDelete(t *testing.T) {
 	ends, nodeCreated := healthEventsCleanupIndexes[0], healthEventsCleanupIndexes[1]
 
-	for _, mode := range []string{"missing", "invalid", "state error", "drop error", "build error"} {
+	for _, mode := range []string{
+		"missing", "invalid", "state error", "setup lock held", "setup lock error", "drop error", "build error",
+	} {
 		t.Run(mode, func(t *testing.T) {
 			c, mock := newEventsCleanupTest(t)
-			mock.ExpectQuery(regexp.QuoteMeta("SELECT pg_try_advisory_lock($1)")).
+			mock.ExpectQuery(regexp.QuoteMeta("SELECT pg_try_advisory_lock($1)")).WithArgs(healthEventsCleanupLockKey).
 				WillReturnRows(sqlmock.NewRows([]string{"locked"}).AddRow(true))
 			mock.ExpectQuery(regexp.QuoteMeta(healthEventsCleanupPrerequisitesQuery)).
 				WillReturnRows(sqlmock.NewRows([]string{"ready"}).AddRow(true))
 
 			state := mock.ExpectQuery(regexp.QuoteMeta(healthEventsCleanupIndexStateQuery)).WithArgs(ends.name)
 
-			switch mode {
-			case "missing", "build error":
-				state.WillReturnRows(sqlmock.NewRows([]string{"valid"}))
-			case "state error":
+			if mode == "state error" {
 				state.WillReturnError(sql.ErrConnDone)
-			default:
-				state.WillReturnRows(sqlmock.NewRows([]string{"valid"}).AddRow(false))
-				drop := mock.ExpectExec(regexp.QuoteMeta("DROP INDEX CONCURRENTLY IF EXISTS " + ends.name))
+				expectEventsCleanupUnlock(mock)
 
+				n, err := c.run(t.Context())
+				require.Error(t, err)
+				require.Zero(t, n)
+
+				return
+			}
+
+			invalid := mode == "invalid" || mode == "drop error"
+			if invalid {
+				state.WillReturnRows(sqlmock.NewRows([]string{"valid"}).AddRow(false))
+			} else {
+				state.WillReturnRows(sqlmock.NewRows([]string{"valid"}))
+			}
+
+			mock.ExpectQuery(regexp.QuoteMeta(healthEventsCleanupIndexStateQuery)).WithArgs(nodeCreated.name).
+				WillReturnRows(sqlmock.NewRows([]string{"valid"}).AddRow(true))
+
+			lock := mock.ExpectQuery(regexp.QuoteMeta("SELECT pg_try_advisory_lock($1)")).WithArgs(setupLockKey)
+
+			switch mode {
+			case "setup lock held":
+				lock.WillReturnRows(sqlmock.NewRows([]string{"locked"}).AddRow(false))
+				expectEventsCleanupUnlock(mock)
+
+				n, err := c.run(t.Context())
+				require.NoError(t, err)
+				require.Zero(t, n)
+
+				return
+			case "setup lock error":
+				// The session may hold the setup lock, so it is discarded rather than reused.
+				lock.WillReturnError(sql.ErrConnDone)
+				mock.ExpectClose()
+
+				n, err := c.run(t.Context())
+				require.Error(t, err)
+				require.Zero(t, n)
+
+				return
+			}
+
+			lock.WillReturnRows(sqlmock.NewRows([]string{"locked"}).AddRow(true))
+
+			if invalid {
+				drop := mock.ExpectExec(regexp.QuoteMeta("DROP INDEX CONCURRENTLY IF EXISTS " + ends.name))
 				if mode == "drop error" {
 					drop.WillReturnError(sql.ErrConnDone)
 				} else {
@@ -421,7 +569,7 @@ func TestHealthEventsCleaner_Indexes_BuildOrRebuildOrNoDelete(t *testing.T) {
 				}
 			}
 
-			if mode == "missing" || mode == "invalid" || mode == "build error" {
+			if mode != "drop error" {
 				build := mock.ExpectExec(regexp.QuoteMeta(ends.create))
 				if mode == "build error" {
 					build.WillReturnError(sql.ErrConnDone)
@@ -430,13 +578,13 @@ func TestHealthEventsCleaner_Indexes_BuildOrRebuildOrNoDelete(t *testing.T) {
 				}
 			}
 
+			expectSetupUnlock(mock)
+
 			if mode == "missing" || mode == "invalid" {
-				mock.ExpectQuery(regexp.QuoteMeta(healthEventsCleanupIndexStateQuery)).WithArgs(nodeCreated.name).
-					WillReturnRows(sqlmock.NewRows([]string{"valid"}).AddRow(true))
 				mock.ExpectQuery("SELECT clock_timestamp").
 					WillReturnRows(sqlmock.NewRows([]string{"now"}).AddRow(eventsCleanupTestNow))
 				c.config.maxBatches = 1
-				expectEventsBatch(t, mock, healthEventsStart)
+				expectEventsBatch(t, mock, healthEventsStart, -1)
 			}
 
 			expectEventsCleanupUnlock(mock)

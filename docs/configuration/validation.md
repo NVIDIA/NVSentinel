@@ -140,7 +140,7 @@ fault-quarantine:
 
 The default ruleset creates a ValidationRequest that runs dcgm-diag-test against an unquarantined node. It does this if the node had an unhealthy health event that required a VM or BM restart remediation during its quarantine session.
 
-fault-quarantine creates a ValidationRequest only if at least one health event of the quarantine session completed a full drain. As a result, validation tests do not run while the node still has workloads that node-drainer evicts.
+fault-quarantine creates a ValidationRequest only if at least one health event of the quarantine session completed a full drain. As a result, validation tests do not run while the node still has workloads that node-drainer evicts. When an event of the session is no longer in the datastore, as after the PostgreSQL store's retention deleted it, and no other event shows a full drain, fault-quarantine still creates the ValidationRequest: the tests gate the uncordon.
 
 `fault-quarantine.validation.partialDrainEnabled` tells fault-quarantine whether node-drainer drains COMPONENT_RESET events partially (only the pods that use the impacted GPU). It defaults to `false`, the same as `node-drainer.partialDrainEnabled`. As a result, a completed drain of a COMPONENT_RESET event counts as a full drain and can trigger validation. A validation ruleset must also match the event, and the default ruleset does not match COMPONENT_RESET.
 

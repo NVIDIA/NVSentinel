@@ -630,8 +630,11 @@ func TestHealthEventsCleaner_Integration_KeepsOpenQuarantinesOfActiveNodes(t *te
 	_, err = conn.ExecContext(ctx, "SET enable_seqscan = off")
 	require.NoError(t, err)
 
+	cutoff := time.Now().Add(-720 * time.Hour)
+	end := healthEventsCutoffEnd(cutoff)
+
 	planRows, err := conn.QueryContext(ctx, "EXPLAIN "+healthEventsDeleteQuery,
-		time.Now().Add(-720*time.Hour), 2, healthEventsStart.createdAt, healthEventsStart.id)
+		cutoff, healthEventsStart.createdAt, healthEventsStart.id, end.createdAt, end.id)
 	require.NoError(t, err)
 
 	var plan strings.Builder
@@ -692,4 +695,118 @@ func TestHealthEventsCleaner_Integration_RebuildsAnInvalidIndex(t *testing.T) {
 	require.NoError(t, db.QueryRowContext(ctx,
 		`SELECT pg_get_indexdef(to_regclass('idx_health_events_node_created'))`).Scan(&definition))
 	require.Contains(t, definition, "(node_name, created_at)")
+}
+
+// A run examines at most maxBatches windows of batchSize expired events. Events kept at the head of
+// the table that fill a whole run do not stall the cleanup: the next run continues after them. A
+// run that reaches the cutoff starts the next one at the oldest event again, so a kept event that
+// is no longer kept goes then.
+func TestHealthEventsCleaner_Integration_KeptEventsAtTheHeadDoNotStallTheCleanup(t *testing.T) {
+	db, _ := openEventsCleanupIntegrationDB(t, "events_head")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	const inProgress = `{"healtheventstatus":{"nodequarantined":"Quarantined","userpodsevictionstatus":{"status":"InProgress"}}}`
+
+	// Oldest first: six drains in progress, then one expired event that can go.
+	for i := range 7 {
+		document := inProgress
+		if i >= 6 {
+			document = `{}`
+		}
+
+		_, err := db.ExecContext(ctx, `INSERT INTO health_events (node_name, event_type, document, created_at)
+ VALUES ($1, $2, $3::jsonb, clock_timestamp() - interval '40 days' + make_interval(secs => $4))`,
+			fmt.Sprintf("node-%d", i), fmt.Sprintf("event-%d", i), document, i)
+		require.NoError(t, err)
+	}
+
+	remaining := func(t *testing.T) int {
+		t.Helper()
+
+		var n int
+		require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM health_events`).Scan(&n))
+
+		return n
+	}
+
+	// Each run examines two windows of two events.
+	cleaner := &healthEventsCleaner{db: db, config: healthEventsCleanupConfig{720 * time.Hour, time.Hour, 2, 2}}
+
+	n, err := cleaner.run(ctx)
+	require.NoError(t, err)
+	require.Zero(t, n, "the first run examines four drains in progress")
+
+	n, err = cleaner.run(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), n, "the second run continues after them, and reaches the cutoff")
+	require.Equal(t, 6, remaining(t))
+
+	// The oldest drain ends. The previous run reached the cutoff, so the next one starts over.
+	_, err = db.ExecContext(ctx, `UPDATE health_events SET document = '{}'::jsonb WHERE event_type = 'event-0'`)
+	require.NoError(t, err)
+
+	n, err = cleaner.run(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), n)
+	require.Equal(t, 5, remaining(t))
+}
+
+// While a component's setup holds the setup lock, the cleaner does not build its indexes, so the
+// setup's DDL cannot queue behind a build. It deletes nothing until a later run builds them.
+func TestHealthEventsCleaner_Integration_IndexBuildsWaitForTheSetupLock(t *testing.T) {
+	db, _ := openEventsCleanupIntegrationDB(t, "events_setup")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	insertExpiredHealthEvents(t, db, "expired")
+
+	exists := func(t *testing.T, index string) bool {
+		t.Helper()
+
+		var found bool
+		require.NoError(t, db.QueryRowContext(ctx, `SELECT to_regclass($1::text) IS NOT NULL`, index).Scan(&found))
+
+		return found
+	}
+
+	for _, index := range healthEventsCleanupIndexes {
+		require.False(t, exists(t, index.name))
+	}
+
+	setup, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer setup.Close()
+
+	var locked bool
+	require.NoError(t, setup.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1)", setupLockKey).Scan(&locked))
+	require.True(t, locked)
+
+	cleaner := &healthEventsCleaner{db: db, config: healthEventsCleanupConfig{720 * time.Hour, time.Hour, 2, 10}}
+
+	n, err := cleaner.run(ctx)
+	require.NoError(t, err)
+	require.Zero(t, n)
+
+	for _, index := range healthEventsCleanupIndexes {
+		require.False(t, exists(t, index.name), "no build while the setup lock is held")
+	}
+
+	require.NoError(t, setup.QueryRowContext(ctx, "SELECT pg_advisory_unlock($1)", setupLockKey).Scan(&locked))
+	require.True(t, locked)
+
+	n, err = cleaner.run(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), n)
+
+	for _, index := range healthEventsCleanupIndexes {
+		require.True(t, exists(t, index.name))
+	}
+
+	// The cleaner released the setup lock after its builds.
+	require.NoError(t, setup.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1)", setupLockKey).Scan(&locked))
+	require.True(t, locked)
+	require.NoError(t, setup.QueryRowContext(ctx, "SELECT pg_advisory_unlock($1)", setupLockKey).Scan(&locked))
 }
