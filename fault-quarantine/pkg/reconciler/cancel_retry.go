@@ -76,6 +76,9 @@ type pendingSessionEnd struct {
 	// cancelled is the quarantine annotation whose events are already Cancelled, so a retry
 	// after a failed node cleanup doesn't cancel them again.
 	cancelled string
+	// added is the number of the last add for the node. A pass of Kubernetes mode removes the entry only while
+	// added is the number that the pass read.
+	added uint64
 }
 
 // pendingCancellations tracks the nodes whose cancel isn't finished yet. Its size is the
@@ -83,6 +86,8 @@ type pendingSessionEnd struct {
 type pendingCancellations struct {
 	mu    sync.Mutex
 	nodes map[string]pendingSessionEnd
+	// adds counts the calls of add. Each add gives the new count to the entry of its node.
+	adds uint64
 }
 
 func (p *pendingCancellations) add(nodeName string, seen informer.ManualChange) {
@@ -96,6 +101,8 @@ func (p *pendingCancellations) add(nodeName string, seen informer.ManualChange) 
 	pending := p.nodes[nodeName]
 	pending.seen.Uncordoned = pending.seen.Uncordoned || seen.Uncordoned
 	pending.seen.Untainted = pending.seen.Untainted || seen.Untainted
+	p.adds++
+	pending.added = p.adds
 	p.nodes[nodeName] = pending
 
 	metrics.NodesPendingCancellation.Set(float64(len(p.nodes)))
@@ -127,6 +134,18 @@ func (p *pendingCancellations) remove(nodeName string) {
 
 	delete(p.nodes, nodeName)
 	metrics.NodesPendingCancellation.Set(float64(len(p.nodes)))
+}
+
+// removeIfUnchanged removes the entry of a node, but only when no add changed the entry after get returned read. So an
+// informer callback after that get keeps its entry. A read with no entry removes nothing.
+func (p *pendingCancellations) removeIfUnchanged(nodeName string, read pendingSessionEnd) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if pending, ok := p.nodes[nodeName]; ok && pending.added == read.added {
+		delete(p.nodes, nodeName)
+		metrics.NodesPendingCancellation.Set(float64(len(p.nodes)))
+	}
 }
 
 // queueManualUncordon is the informer callback for a manual uncordon, and for a stale cordon or

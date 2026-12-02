@@ -212,6 +212,20 @@ func (he *HealthEventsAnnotationMap) addEventKeys(
 	return updated, replaced
 }
 
+// Holds reports whether the map holds each key of event (ADR-067). A key is held when its entry has the recommended
+// action of event, as in addEventKeys. The key is also held when newer reports that its entry is at least as new as
+// event. An older entry with another action does not hold its key, so that a changed action replaces the entry.
+func (he *HealthEventsAnnotationMap) Holds(event *protos.HealthEvent, newer func(entry *protos.HealthEvent) bool) bool {
+	for _, key := range createEventKeys(event) {
+		entry, ok := he.Events[key]
+		if !ok || (entry.RecommendedAction != event.RecommendedAction && !newer(entry)) {
+			return false
+		}
+	}
+
+	return true
+}
+
 type annotationRectangle struct {
 	keys       []HealthEventKey
 	entities   []HealthEventKey
@@ -673,6 +687,29 @@ func (he *HealthEventsAnnotationMap) RemoveEventFiltered(
 	}
 
 	return len(keysToRemove)
+}
+
+// RemoveIf removes each key for which remove returns true (ADR-067). It compacts the stored events as
+// RemoveEventFiltered does, so that a JSON round trip does not restore a removed key. It returns the number of
+// keys that it removed.
+func (he *HealthEventsAnnotationMap) RemoveIf(remove func(HealthEventKey, *protos.HealthEvent) bool) int {
+	var keys []HealthEventKey
+
+	for key, event := range he.Events {
+		if remove(key, event) {
+			keys = append(keys, key)
+		}
+	}
+
+	for _, key := range keys {
+		delete(he.Events, key)
+	}
+
+	if len(keys) > 0 && len(he.Events) > 0 {
+		he.compactStoredValues()
+	}
+
+	return len(keys)
 }
 
 // removeAllEntitiesForCheck removes all entities for a specific check

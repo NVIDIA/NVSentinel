@@ -63,9 +63,14 @@ func InitializeAll(ctx context.Context, params InitializationParams) (*Component
 		return nil, fmt.Errorf("failed to load datastore configuration: %w", err)
 	}
 
-	tokenConfig, err := storeconfig.TokenConfigFromEnv("fault-quarantine")
-	if err != nil {
-		return nil, fmt.Errorf("failed to load token configuration: %w", err)
+	// Kubernetes mode keeps no resume token, so it needs no MongoDB settings (ADR-067).
+	var tokenConfig storeconfig.TokenConfig
+
+	if datastoreConfig.Provider != datastore.ProviderKubernetes {
+		tokenConfig, err = storeconfig.TokenConfigFromEnv("fault-quarantine")
+		if err != nil {
+			return nil, fmt.Errorf("failed to load token configuration: %w", err)
+		}
 	}
 
 	builder := client.GetPipelineBuilder()
@@ -98,6 +103,11 @@ func InitializeAll(ctx context.Context, params InitializationParams) (*Component
 	}
 
 	slog.InfoContext(ctx, "Successfully initialized kubernetes client with embedded node informer")
+
+	if datastoreConfig.Provider == datastore.ProviderKubernetes {
+		// The kubernetes provider builds its NodeHealth client from the client configuration of the module (ADR-067).
+		datastoreConfig.RESTConfig = k8sClient.RESTConfig()
+	}
 
 	circuitBreaker, err := setupCircuitBreaker(ctx, params, tomlCfg, k8sClient)
 	if err != nil {

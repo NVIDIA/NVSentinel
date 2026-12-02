@@ -65,6 +65,14 @@ type FaultQuarantineClient struct {
 	uncordonedReasonLabelKey string
 	nodeLocks                sync.Map // map[string]*semaphore.Weighted, one permit per node
 	nodePatcher              kubeclient.NodePatcher
+	// restConfig is the configuration of the clients, after the rate limits and the audit wrapper.
+	restConfig *rest.Config
+}
+
+// RESTConfig returns the Kubernetes client configuration of the module: its kubeconfig, rate limits and audit wrapper.
+// The kubernetes datastore provider builds its NodeHealth client from it (ADR-067). Do not change the returned value.
+func (c *FaultQuarantineClient) RESTConfig() *rest.Config {
+	return c.restConfig
 }
 
 // NewFaultQuarantineClient constructs a FaultQuarantineClient using the
@@ -113,6 +121,7 @@ func newFaultQuarantineClient(config *rest.Config, dryRun bool,
 		DynamicClient: dynamicClient,
 		DryRunMode:    dryRun,
 		NodeInformer:  nodeInformer,
+		restConfig:    config,
 	}
 
 	return client, nil
