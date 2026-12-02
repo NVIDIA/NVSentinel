@@ -95,6 +95,11 @@ class MetadataReader:
         self._file_version: Optional[tuple[int, int, int, int]] = None
         self._pinned = 0
 
+    @property
+    def path(self) -> str:
+        """The path of the GPU metadata JSON file."""
+        return self._path
+
     @contextlib.contextmanager
     def pinned(self) -> Iterator[None]:
         """Check the file once, then serve that copy to every lookup in the block.

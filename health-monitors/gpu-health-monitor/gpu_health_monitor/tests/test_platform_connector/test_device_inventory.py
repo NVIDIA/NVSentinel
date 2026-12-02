@@ -122,6 +122,46 @@ class TestLoadSave(unittest.TestCase):
         self.assertFalse(device_inventory.save(os.path.join(self.dir.name, "missing", "inventory.json"), {}))
 
 
+class TestBootTime(unittest.TestCase):
+    def setUp(self) -> None:
+        self.dir = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.dir.name, "file")
+
+    def tearDown(self) -> None:
+        self.dir.cleanup()
+
+    def test_boot_time(self) -> None:
+        cases = {
+            "btime line": ("cpu  1 2 3\nbtime 1700000000\nprocesses 5\n", 1700000000.0),
+            "no btime line": ("cpu  1 2 3\n", None),
+            "bad btime value": ("btime x\n", None),
+            "missing file": (None, None),
+        }
+        for name, (content, want) in cases.items():
+            with self.subTest(name):
+                if content is not None:
+                    with open(self.path, "w") as f:
+                        f.write(content)
+                elif os.path.exists(self.path):
+                    os.remove(self.path)
+                self.assertEqual(device_inventory.boot_time(self.path), want)
+
+    def test_written_since_boot(self) -> None:
+        with open(self.path, "w") as f:
+            f.write("{}")
+        os.utime(self.path, (1000, 1000))
+        cases = {
+            "written after boot": (999.0, True),
+            "written at boot": (1000.0, True),
+            "written before boot": (1001.0, False),
+            "unknown boot time": (None, False),
+        }
+        for name, (booted_at, want) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(device_inventory.written_since_boot(self.path, booted_at), want)
+        self.assertFalse(device_inventory.written_since_boot(os.path.join(self.dir.name, "missing"), 0.0))
+
+
 def _metadata(gpus: list[GpuRecord]) -> dict[str, Any]:
     return {
         "version": "1.0",
@@ -281,6 +321,24 @@ class TestProcessorInventory(unittest.TestCase):
 
         self.assertNotIn(A0.entities(), [self._entities(event) for event in self._gpu_sends()[0]])
         self.assertEqual(device_inventory.load(self.inventory_path), {A0.uuid: A0})
+
+    def test_metadata_from_before_the_boot_defers_the_comparison(self) -> None:
+        device_inventory.save(self.inventory_path, {A0.uuid: A0})
+        new_gpu = GpuRecord(uuid="GPU-cccc", index="0", pci="0000:17:00.0")
+        processor = self._processor([A0])
+        # The previous boot's file still names A; metadata-collector has not written it since the boot.
+        os.utime(self.metadata_path, (0, 0))
+
+        processor.health_event_occurred(self._poll(), [0])
+
+        self.assertEqual(device_inventory.load(self.inventory_path), {A0.uuid: A0})
+
+        with open(self.metadata_path, "w") as f:
+            json.dump(_metadata([new_gpu]), f)
+        processor.health_event_occurred(self._poll(), [0])
+
+        self.assertIn(A0.entities(), [self._entities(event) for event in self._gpu_sends()[-1] if event.isHealthy])
+        self.assertEqual(device_inventory.load(self.inventory_path), {new_gpu.uuid: new_gpu})
 
     def test_disabled_without_a_path(self) -> None:
         with open(self.metadata_path, "w") as f:

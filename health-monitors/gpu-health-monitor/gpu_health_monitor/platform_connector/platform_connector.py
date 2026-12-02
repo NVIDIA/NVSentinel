@@ -241,6 +241,7 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
         # UUID and PCI address of every GPU, and written after its events are sent.
         self._stored_inventory = device_inventory.load(self._inventory_path) if self._inventory_path else None
         self._inventory_pending = bool(self._inventory_path)
+        self._boot_time = device_inventory.boot_time() if self._inventory_path else None
         # Direct mode: when HEALTH_PUBLISH_TARGET is set, publishes go over
         # the network to the deployment platform connector, one batch at a
         # time, instead of the node-local socket. When the variable is unset
@@ -1133,6 +1134,9 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
         current = self._current_gpus(gpu_ids)
         if current is None:
             log.warning("GPU metadata lacks a UUID or PCI address; comparing the GPU inventory on a later poll")
+            return None
+        if not device_inventory.written_since_boot(self._metadata_reader.path, self._boot_time):
+            log.warning("GPU metadata is from before the last boot; comparing the GPU inventory on a later poll")
             return None
         if self._stored_inventory is None:
             # Without a stored inventory, a GPU replaced before this start cannot be detected.

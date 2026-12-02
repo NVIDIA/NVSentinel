@@ -92,6 +92,32 @@ def compare(stored: dict[str, GpuRecord], current: dict[str, GpuRecord]) -> Comp
     return Comparison(recoveries=recoveries, inventory=inventory)
 
 
+def boot_time(proc_stat: str = "/proc/stat") -> float | None:
+    """The time the host booted, in seconds since the epoch, or None when it cannot be read."""
+    try:
+        with open(proc_stat) as stat_file:
+            for line in stat_file:
+                if line.startswith("btime "):
+                    return float(line.split()[1])
+    except (OSError, ValueError, IndexError) as e:
+        log.warning("Failed to read the boot time from %s: %s", proc_stat, e)
+    return None
+
+
+def written_since_boot(path: str, booted_at: float | None) -> bool:
+    """True when the file at path was written after the host booted.
+
+    The GPU metadata file stays on the node across a reboot, so until it is
+    written again it can still name the GPUs of the previous boot.
+    """
+    if booted_at is None:
+        return False
+    try:
+        return os.stat(path).st_mtime >= booted_at
+    except OSError:
+        return False
+
+
 def load(path: str) -> dict[str, GpuRecord] | None:
     """The stored inventory, or None when there is none or it cannot be read."""
     try:
