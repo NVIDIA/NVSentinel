@@ -155,6 +155,16 @@ def _init_event_processor(
 )
 @click.option("--verbose", type=bool, default=False, help="Enable debug logging", required=False)
 @click.option("--state-file", type=click.Path(), help="gpu health monitor state file path", required=True)
+@click.option(
+    "--inventory-file",
+    type=click.Path(),
+    default="",
+    help=(
+        "File that keeps the GPUs the monitor saw across restarts and reboots, so that the faults of a GPU "
+        "that moved or was replaced clear. It must be on storage that survives a reboot. Empty disables it."
+    ),
+    required=False,
+)
 @click.option("--dcgm-k8s-service-enabled", type=bool, help="Is DCGM K8s service Enabled", required=True)
 @click.option(
     "--metadata-path",
@@ -206,6 +216,7 @@ def cli(
     metrics_addr: str,
     verbose: bool,
     state_file: str,
+    inventory_file: str,
     dcgm_k8s_service_enabled: bool,
     metadata_path: str,
     processing_strategy: str,
@@ -391,6 +402,7 @@ def cli(
         node_name=node_name,
         dcgm_errors_info_dict=dcgm_errors_info_dict,
         state_file_path=state_file_path,
+        inventory_file_path=inventory_file,
         metadata_path=metadata_path,
         processing_strategy=processing_strategy_value,
         store_only_checks=store_only_checks,

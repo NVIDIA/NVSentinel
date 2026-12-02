@@ -70,6 +70,8 @@ spec:
             - {{ .Values.verbose | quote }}
             - --state-file
             - "/var/run/statefile"
+            - --inventory-file
+            - "/var/lib/gpu-health-monitor/gpu-inventory.json"
             - --dcgm-k8s-service-enabled
             - {{ include "gpu-health-monitor.dcgmEnabled" . | quote }}
             - --metadata-path
@@ -113,6 +115,10 @@ spec:
             - name: gpu-metadata
               mountPath: /var/lib/nvsentinel
               readOnly: true
+            # /var/run does not survive a reboot, so the GPU inventory, which must
+            # outlive the reboot that replaces a GPU, is kept under /var/lib.
+            - name: gpu-inventory
+              mountPath: /var/lib/gpu-health-monitor
             {{- if include "gpu-health-monitor.pcAuth.enabled" . }}
             {{- include "gpu-health-monitor.pcAuth.volumeMount" . | nindent 12 }}
             {{- end }}
@@ -146,6 +152,10 @@ spec:
         - name: gpu-metadata
           hostPath:
             path: /var/lib/nvsentinel
+            type: DirectoryOrCreate
+        - name: gpu-inventory
+          hostPath:
+            path: /var/lib/nvsentinel/gpu-health-monitor
             type: DirectoryOrCreate
         {{- if include "gpu-health-monitor.pcAuth.enabled" . }}
         {{- include "gpu-health-monitor.pcAuth.volume" . | nindent 8 }}

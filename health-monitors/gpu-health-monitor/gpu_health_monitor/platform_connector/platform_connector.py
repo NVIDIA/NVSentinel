@@ -29,6 +29,7 @@ from gpu_health_monitor.protos import (
 )
 from google.protobuf.timestamp_pb2 import Timestamp
 import grpc
+from . import device_inventory
 from . import direct_publisher as direct_publisher_mod
 from . import metrics
 import time
@@ -178,6 +179,9 @@ class PlatformConnectorConfig:
     # NVSwitch events are STORE_ONLY unless a fleet opts in. When false they
     # follow the same per-check strategy as GPU events.
     nvswitch_store_only: bool = True
+    # File that keeps the GPUs the monitor saw across restarts and reboots, so
+    # that the faults of a GPU that moved or was replaced clear. Empty disables it.
+    inventory_file_path: str = ""
 
 
 class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
@@ -232,6 +236,11 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
         self._dcgm_state_records: dict[str, dict[str, str | list[str] | dict[str, str] | dict[str, float]]] = {}
         self._dcgm_state_strategies: dict[str, platformconnector_pb2.ProcessingStrategy] = {}
         self._restore_dcgm_unresponsive_state()
+        self._inventory_path = config.inventory_file_path
+        # The stored inventory is compared once, on the first poll that has the
+        # UUID and PCI address of every GPU, and written after its events are sent.
+        self._stored_inventory = device_inventory.load(self._inventory_path) if self._inventory_path else None
+        self._inventory_pending = bool(self._inventory_path)
         # Direct mode: when HEALTH_PUBLISH_TARGET is set, publishes go over
         # the network to the deployment platform connector, one batch at a
         # time, instead of the node-local socket. When the variable is unset
@@ -1075,6 +1084,8 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                             processingStrategy=switch_strategy,
                         )
                     )
+            inventory = self._inventory_recoveries(health_details, gpu_ids, timestamp, health_events)
+
             # Consumers process events individually. Publish replacement faults before
             # recoveries, including when they belong to different entities or watches.
             health_events.sort(key=lambda event: event.isHealthy)
@@ -1082,6 +1093,7 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
             if len(health_events):
                 try:
                     if self.send_health_event_with_retries(health_events):
+                        self._store_inventory(inventory)
                         # Only update cache and metrics after successful send
                         for key, state in pending_cache_updates.items():
                             self.entity_cache[key] = state
@@ -1104,6 +1116,82 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                             ).set(value)
                 except Exception as e:
                     log.error(f"Exception while sending health events: {e}")
+            else:
+                self._store_inventory(inventory)
+
+    def _current_gpus(self, gpu_ids: list[int]) -> dict[str, device_inventory.GpuRecord] | None:
+        """The GPUs seen now, keyed by UUID, or None when the metadata lacks the UUID or PCI address of one."""
+        current: dict[str, device_inventory.GpuRecord] = {}
+        for gpu_id in gpu_ids:
+            uuid = self._metadata_reader.get_gpu_uuid(gpu_id)
+            pci = self._metadata_reader.get_pci_address(gpu_id)
+            if not uuid or not pci:
+                return None
+            current[uuid] = device_inventory.GpuRecord(uuid=uuid, index=str(gpu_id), pci=pci)
+        return current
+
+    def _inventory_recoveries(
+        self,
+        health_details: dict[str, dcgmtypes.HealthDetails],
+        gpu_ids: list[int],
+        timestamp: Timestamp,
+        health_events: list[platformconnector_pb2.HealthEvent],
+    ) -> dict[str, device_inventory.GpuRecord] | None:
+        """Append the healthy events for GPUs that moved or were replaced since the stored inventory.
+
+        Returns the inventory to store after the events are sent, or None when
+        there is nothing to store on this poll. The events name the entities
+        that the monitor reported for the old GPU, for every check of the poll,
+        because the monitor does not know which checks have a stored fault. They
+        are sent after the current state of every GPU, so a GPU that is still
+        faulty keeps the node quarantined while its old fault clears.
+        """
+        if not self._inventory_pending or not gpu_ids:
+            return None
+        current = self._current_gpus(gpu_ids)
+        if current is None:
+            log.warning("GPU metadata lacks a UUID or PCI address; comparing the GPU inventory on a later poll")
+            return None
+        if self._stored_inventory is None:
+            # Without a stored inventory, a GPU replaced before this start cannot be detected.
+            return current
+
+        comparison = device_inventory.compare(self._stored_inventory, current)
+        event_metadata = {}
+        chassis_serial = self._metadata_reader.get_chassis_serial()
+        if chassis_serial:
+            event_metadata["chassis_serial"] = chassis_serial
+        for identity in comparison.recoveries:
+            log.info("GPU %s moved or was replaced; sending healthy events for its old entities", identity)
+            for watch_name in health_details:
+                check_name = self._convert_dcgm_watch_name_to_check_name(watch_name)
+                health_events.append(
+                    platformconnector_pb2.HealthEvent(
+                        version=self._version,
+                        agent=self._agent,
+                        componentClass=self._component_class,
+                        checkName=check_name,
+                        generatedTimestamp=timestamp,
+                        isFatal=False,
+                        isHealthy=True,
+                        errorCode=[],
+                        entitiesImpacted=_entities(identity),
+                        message=f"GPU moved or was replaced; {self._get_dcgm_watch(watch_name)} watch fault cleared",
+                        recommendedAction=platformconnector_pb2.NONE,
+                        nodeName=self._node_name,
+                        metadata=event_metadata,
+                        processingStrategy=self._effective_strategy(check_name),
+                    )
+                )
+        return comparison.inventory
+
+    def _store_inventory(self, inventory: dict[str, device_inventory.GpuRecord] | None) -> None:
+        """Store the inventory after its events were sent. A failed write leaves the comparison pending."""
+        if inventory is None:
+            return
+        if device_inventory.save(self._inventory_path, inventory):
+            self._stored_inventory = inventory
+            self._inventory_pending = False
 
     def get_recommended_action_from_dcgm_error_map(self, error_code):
         if error_code in self.dcgm_errors_info_dict:
