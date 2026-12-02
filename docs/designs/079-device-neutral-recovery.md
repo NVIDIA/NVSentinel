@@ -43,7 +43,7 @@ The monitors and the matching by fault change in one release. The core keeps its
 
 ### Device inventory
 
-A monitor that must detect moved and replaced devices keeps an inventory of the devices it saw: the identity of each device and the other entities it reports for it. It stores the inventory in a file on a hostPath, as nic-health-monitor does for its NICs, so that the inventory survives a restart and a reboot. On start, the monitor compares the stored inventory with the devices it sees now:
+A monitor that must detect moved and replaced devices keeps an inventory of the devices it saw: the identity of each device and the other entities it reports for it. It stores the inventory in a file on a hostPath that survives a reboot, such as a directory under `/var/lib`, so that the inventory survives a restart and a reboot. On start, the monitor compares the stored inventory with the devices it sees now:
 
 | Stored device | Now | Monitor sends |
 |---|---|---|
@@ -89,8 +89,6 @@ gpu-health-monitor adds the inventory above, next to the boot ID and DCGM state 
 
 syslog-health-monitor already sends one healthy event with no entities for each check after a reboot, which clears every XID fault of the node. A replacement needs a reboot, so it needs no inventory.
 
-It gets the GPU UUID from the metadata that metadata-collector writes, which also holds the driver version that some XIDs need to pick the recommended action. When the lookup fails, it retries for a bounded time, because the metadata can be missing for a short time after a boot. If the lookup still fails, it publishes the fault without device entities, as a fatal event with `RESTART_VM`, and it increments a metric for the failed lookup. A missing UUID then costs a reboot of the node instead of a fault that the core cannot clear.
-
 ### Core
 
 platform-connectors already clears a condition message only when the message names every entity of the healthy event. fault-quarantine stores one key for each entity and removes every key that a healthy event names, so a healthy event for one device can remove a key that another device's current fault also uses. For example, after a GPU falls off the bus and the other GPUs move to lower indices, the healthy events for their old entities can remove all keys of a GPU that is still faulty, and the node is released. fault-quarantine changes to match by fault: a healthy event removes the keys it names only when every entity of the event belongs to the fault that the keys belong to. A fault that names several devices still clears one device at a time. fault-quarantine keeps the entities of each fault when it compacts the annotation, so that the match uses the entities that the monitor reported.
@@ -128,7 +126,7 @@ The GPU-specific code goes away in two steps:
 
 ### Mitigations
 
-- The guide for writing a health monitor states these rules, and nic-health-monitor's state file is the reference implementation of an inventory.
+- The guide for writing a health monitor states these rules, and gpu-health-monitor's inventory is the reference implementation.
 - The core keeps its rules for replaced GPUs in the release that adds the inventory, which covers replacements before a monitor's first inventory.
 
 ## Alternatives Considered
