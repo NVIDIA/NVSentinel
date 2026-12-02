@@ -115,3 +115,60 @@ tests:
           content:
             name: nvhv-state-vol
             mountPath: /var/lib/nvhv-health-monitor
+
+  - it: uses the nvidia runtime class and no GPU claim by default
+    asserts:
+      - equal:
+          path: spec.template.spec.runtimeClassName
+          value: nvidia
+      - notExists:
+          path: spec.template.spec.resourceClaims
+
+  - it: gives only NVHV an admin claim on the GPUs in DRA mode
+    set:
+      global.gpuDraEnabled: true
+    asserts:
+      - notExists:
+          path: spec.template.spec.runtimeClassName
+      - equal:
+          path: spec.template.spec.resourceClaims
+          value:
+            - name: gpus
+              resourceClaimTemplateName: nvhv-health-monitor-admin-gpus
+      - equal:
+          path: spec.template.spec.initContainers[1].resources.claims
+          value:
+            - name: gpus
+      - notExists:
+          path: spec.template.spec.containers[0].resources.claims
+
+  - it: reads the host journal through a read-only host root, as root with only SYS_CHROOT
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[1].env[3].name
+          value: PATH
+      - equal:
+          path: spec.template.spec.initContainers[1].volumeMounts
+          value:
+            - name: journalctl-shim
+              mountPath: /opt/nvhv/bin
+              readOnly: true
+            - name: host-root
+              mountPath: /host
+              readOnly: true
+              recursiveReadOnly: Enabled
+      - equal:
+          path: spec.template.spec.initContainers[1].securityContext
+          value:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["SYS_CHROOT"]
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: host-root
+            mountPath: /host
+            readOnly: true
+            recursiveReadOnly: Enabled
