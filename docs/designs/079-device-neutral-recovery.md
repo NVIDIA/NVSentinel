@@ -95,6 +95,8 @@ platform-connectors already clears a condition message only when the message nam
 
 The same release removes the GPU-specific code: the moved-index rule (#2377), the replaced-GPU matching, the rule for condition messages written before they carried the PCI address, and the `nvsentinel.dgxc.nvidia.com/gpu-recovery-slot` metadata in the node annotation. The moved-index rule matches the GPU UUID alone, so it would also clear the fault that a moved GPU reported at its new index. The replaced-GPU rules match the slot alone, so they would also clear the fault of a new GPU in that slot.
 
+This also changes a default of [ADR-067](067-nodehealth-remediation-without-a-database.md). In Kubernetes mode, `detailEntities` must not remove `GPU_UUID` from the healthy events of gpu-health-monitor, because a recovery for a replaced GPU without its UUID would also clear the fault of the new GPU in that slot.
+
 ### Backwards compatibility
 
 - **Entities and formats.** The monitors keep the entities they send today, so the condition message format, the analyzer metrics that use the PCI address and GPU index, and the protobuf do not change.
@@ -161,6 +163,7 @@ gpu-health-monitor would send a healthy event with no entities for each check af
 
 ## References
 
+- [ADR-067: Kubernetes-Native Remediation Without a Database](067-nodehealth-remediation-without-a-database.md)
 - [ADR-070: Vendor-neutral core and vendor plugins](070-vendor-neutral-core.md)
 - [#1585](https://github.com/NVIDIA/NVSentinel/issues/1585) and [#1587](https://github.com/NVIDIA/NVSentinel/pull/1587): condition recovery after a GPU replacement
 - [#2018](https://github.com/NVIDIA/NVSentinel/issues/2018) and [#2016](https://github.com/NVIDIA/NVSentinel/pull/2016): fault-quarantine recovery after a GPU replacement
