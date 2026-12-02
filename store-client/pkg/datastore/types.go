@@ -27,6 +27,8 @@ type DataStoreProvider string
 const (
 	ProviderMongoDB    DataStoreProvider = "mongodb"
 	ProviderPostgreSQL DataStoreProvider = "postgresql"
+	// ProviderKubernetes keeps the open faults of each node in a NodeHealth object (ADR-067).
+	ProviderKubernetes DataStoreProvider = "kubernetes"
 )
 
 // Event represents a database-agnostic document or event as a map.
