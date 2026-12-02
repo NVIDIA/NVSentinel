@@ -32,10 +32,20 @@ export STUB_DIR
 trap 'rm -rf "$STUB_DIR"' EXIT
 
 # Stub kubectl: three nodes at resourceVersion 7, each with the condition types in TYPES
-# (default "Ready Old"). Every patch is appended to $STUB_DIR/patches as "<node> <patch>".
-# A patch fails for the nodes listed in FAIL_NODES (space separated); with PATCH_ERR=notfound
-# the failure is a NotFound (node deleted mid-run), with PATCH_ERR=conflict it is a Conflict
-# on the first patch of that node only. A get fails for the nodes in GET_FAIL_NODES, with
+# (default "Ready Old"), printed Go-quoted one per line like kubectl's printf "%q" does.
+# TYPES_RAW replaces them with lines copied from a real kubectl (e.g. "X\nOldA" for a type
+# that contains a line break, "" for an empty type). Every patch is
+# appended to $STUB_DIR/patches as "<node> <patch>". A patch fails for the nodes listed in
+# FAIL_NODES (space separated); with PATCH_ERR=notfound the failure is a NotFound (node
+# deleted mid-run), with PATCH_ERR=conflict it is a Conflict on the first patch of that node
+# only, with PATCH_ERR=invalid it is the API server's validation error for a stale index on
+# the first patch only, after which the node is at resourceVersion 8 (another writer removed
+# a condition), with PATCH_ERR=invalid-same it is that error every time while the node
+# stays at 7, with PATCH_ERR=invalid-moving it is that error every time and the node moves
+# to a new resourceVersion each time, with PATCH_ERR=invalid-gone it is that error and
+# the node is deleted right after it, and with PATCH_ERR=forbidden-moving it is a Forbidden
+# while the node moves to a new resourceVersion each time, and with PATCH_ERR=internal it is
+# a server error that names the node. A get fails for the nodes in GET_FAIL_NODES, with
 # GET_ERR=notfound for a NotFound (silent success under --ignore-not-found, as in kubectl)
 # and a Forbidden error otherwise. With GET_WARN set, a successful get also writes a server
 # warning to stderr. NODES overrides the node list.
@@ -60,10 +70,27 @@ get)
     if [ -n "$GET_WARN" ]; then
       echo "Warning: v1 Node is deprecated" >&2
     fi
-    echo 7
-    for t in ${TYPES:-Ready Old}; do
-      printf '%s\n' "$t"
-    done
+    if [ -e "$STUB_DIR/gone-$3" ]; then
+      case " $* " in *" --ignore-not-found "*) exit 0 ;; esac
+      echo "Error from server (NotFound): nodes \"$3\" not found" >&2
+      exit 1
+    fi
+    rv=7
+    [ -e "$STUB_DIR/changed-$3" ] && rv=8
+    [ -e "$STUB_DIR/moves-$3" ] && rv=$((10 + $(wc -l < "$STUB_DIR/moves-$3")))
+    case " $* " in
+      *" -o go-template="*)
+        echo "$rv"
+        if [ -n "$TYPES_RAW" ]; then
+          printf '%s\n' "$TYPES_RAW"
+        else
+          for t in ${TYPES:-Ready Old}; do
+            printf '%s\n' "$t" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/"/' -e 's/$/"/'
+          done
+        fi
+        ;;
+      *) echo "$rv" ;;
+    esac
   fi
   ;;
 patch)
@@ -74,6 +101,23 @@ patch)
       if [ "$PATCH_ERR" = "notfound" ]; then
         echo "Error from server (NotFound): nodes \"$n\" not found" >&2
         exit 1
+      elif [ "$PATCH_ERR" = "internal" ]; then
+        echo "Error from server (InternalError): Internal error occurred: nodes \"$n\" could not be patched" >&2
+        exit 1
+      elif [ "$PATCH_ERR" = "forbidden-moving" ]; then
+        echo x >> "$STUB_DIR/moves-$n"
+        echo "Error from server (Forbidden): nodes/status \"$n\" is forbidden" >&2
+        exit 1
+      elif [ "$PATCH_ERR" = "invalid-moving" ] || [ "$PATCH_ERR" = "invalid-gone" ]; then
+        echo x >> "$STUB_DIR/moves-$n"
+        [ "$PATCH_ERR" = "invalid-gone" ] && : > "$STUB_DIR/gone-$n"
+        echo "The request is invalid: the server rejected our request due to an error in our request" >&2
+        exit 1
+      elif [ "$PATCH_ERR" = "invalid" ] || [ "$PATCH_ERR" = "invalid-same" ]; then
+        if [ "$PATCH_ERR" = "invalid-same" ] || mkdir "$STUB_DIR/changed-$n" 2>/dev/null; then
+          echo "The request is invalid: the server rejected our request due to an error in our request" >&2
+          exit 1
+        fi
       elif [ "$PATCH_ERR" = "conflict" ]; then
         if mkdir "$STUB_DIR/conflicted-$n" 2>/dev/null; then
           echo "Error from server (Conflict): Operation cannot be fulfilled on nodes \"$n\": the object has been modified; please apply your changes to the latest version and try again" >&2
@@ -91,10 +135,12 @@ STUB
 chmod +x "$STUB_DIR/kubectl"
 
 run_cleanup() {
-  rm -rf "$STUB_DIR/patches" "$STUB_DIR"/conflicted-*
+  rm -rf "$STUB_DIR/patches" "$STUB_DIR"/conflicted-* "$STUB_DIR"/changed-* "$STUB_DIR"/moves-* \
+    "$STUB_DIR"/gone-*
   PATH="$STUB_DIR:$PATH" DEPRECATED_CONDITIONS="${DEPRECATED:-Old}" FAIL_NODES="$1" \
     GET_FAIL_NODES="${2:-}" GET_ERR="${GET_ERR:-}" GET_WARN="${GET_WARN:-}" \
-    NODES="${NODES:-}" PATCH_ERR="${PATCH_ERR:-}" TYPES="${TYPES:-}" $SH "$SCRIPT"
+    NODES="${NODES:-}" PATCH_ERR="${PATCH_ERR:-}" TYPES="${TYPES:-}" \
+    TYPES_RAW="${TYPES_RAW:-}" $SH "$SCRIPT"
 }
 
 fail() {
@@ -156,6 +202,103 @@ if [ "$status" -ne 0 ] || [ "$(grep -c '^node-b ' "$STUB_DIR/patches")" -ne 2 ];
   fail "expected exit 0 and two patches for node-b after one conflict (status $status)"
 fi
 
+# Another writer removed a condition after the get, so the stale index fails validation
+# (not a Conflict); the resourceVersion moved, so the node is retried from a fresh get.
+status=0
+output=$(PATCH_ERR=invalid run_cleanup "node-b") || status=$?
+if [ "$status" -ne 0 ] || [ "$(grep -c '^node-b ' "$STUB_DIR/patches")" -ne 2 ] ||
+  ! grep -qF 'node-b [{"op":"replace","path":"/metadata/resourceVersion","value":"8"}' "$STUB_DIR/patches"; then
+  fail "expected exit 0 and a second patch for node-b at resourceVersion 8 (status $status)"
+fi
+
+# The same error while the node did not change is final.
+status=0
+output=$(PATCH_ERR=invalid-same run_cleanup "node-b") || status=$?
+if [ "$status" -eq 0 ] || [ "$(grep -c '^node-b ' "$STUB_DIR/patches")" -ne 1 ] ||
+  ! grep -q "1 of 3 nodes failed" <<< "$output"; then
+  fail "expected exit 1 after one patch for node-b when the node did not change (status $status)"
+fi
+
+# Types are compared whole, as kubectl prints them Go-quoted: a type with a line break
+# ("X\nOldA"), an empty type and a type that contains a quote are not split or matched by
+# accident, and the indexes after them stay right. These lines are what kubectl printed for
+# such a node.
+status=0
+output=$(DEPRECATED='OldA,Back\tick' TYPES_RAW='"Ready"
+"X\nOldA"
+"Q\"OldA"
+""
+"OldA"
+"Back\\tick"
+"Keep"' NODES="node-a" run_cleanup "") || status=$?
+expected='node-a [{"op":"replace","path":"/metadata/resourceVersion","value":"7"},{"op":"remove","path":"/status/conditions/5"},{"op":"remove","path":"/status/conditions/4"}]'
+if [ "$status" -ne 0 ] || ! grep -qxF "$expected" "$STUB_DIR/patches" ||
+  ! grep -qF 'node-a: removed 2 condition(s): OldA Back\tick' <<< "$output"; then
+  fail "expected only indexes 5 and 4 removed (status $status), got $(cat "$STUB_DIR/patches" 2>/dev/null)"
+fi
+
+# A real tab and a real double quote in a configured type are quoted the way kubectl prints
+# them ("Tab\there", "Q\"x"), so those types match and nothing else does.
+tab=$(printf '\t')
+status=0
+output=$(DEPRECATED="Tab${tab}here,Q\"x" TYPES_RAW='"Ready"
+"Tab here"
+"Tab\there"
+"Qx"
+"Q\"x"' NODES="node-a" run_cleanup "") || status=$?
+expected='node-a [{"op":"replace","path":"/metadata/resourceVersion","value":"7"},{"op":"remove","path":"/status/conditions/4"},{"op":"remove","path":"/status/conditions/2"}]'
+if [ "$status" -ne 0 ] || ! grep -qxF "$expected" "$STUB_DIR/patches"; then
+  fail "expected indexes 4 and 2 removed for a tab and a quote (status $status), got $(cat "$STUB_DIR/patches" 2>/dev/null)"
+fi
+
+# Another control character in a configured type (here a carriage return) could never match
+# kubectl's quoted output, so it fails the hook before anything is patched.
+status=0
+output=$(DEPRECATED="Old$(printf '\r')" run_cleanup "") || status=$?
+if [ "$status" -eq 0 ] || [ -e "$STUB_DIR/patches" ] || ! grep -q "control character" <<< "$output"; then
+  fail "expected exit 1 and no patch for a configured type with a carriage return (status $status)"
+fi
+
+# A configured condition type with a line break fails the hook before anything is patched.
+status=0
+output=$(DEPRECATED="Old
+Ready" run_cleanup "") || status=$?
+if [ "$status" -eq 0 ] || [ -e "$STUB_DIR/patches" ]; then
+  fail "expected exit 1 and no patch for a configured type with a line break (status $status)"
+fi
+
+# A node deleted between a failed patch and the refetch of its resourceVersion is skipped.
+status=0
+output=$(PATCH_ERR=invalid-gone run_cleanup "node-b") || status=$?
+if [ "$status" -ne 0 ] || ! grep -q "node-b: deleted before patch, skipping" <<< "$output"; then
+  fail "expected exit 0 and a skip when node-b is deleted after its failed patch (status $status)"
+fi
+
+# A non-conflict error while the node keeps changing gives up after 3 attempts and says so,
+# without calling it a conflict.
+status=0
+output=$(PATCH_ERR=invalid-moving run_cleanup "node-b") || status=$?
+if [ "$status" -eq 0 ] || [ "$(grep -c '^node-b ' "$STUB_DIR/patches")" -ne 3 ] ||
+  ! grep -q "node-b: patch failed after 3 attempts while the node kept changing" <<< "$output"; then
+  fail "expected exit 1 after 3 patches for node-b and the 'kept changing' message (status $status)"
+fi
+
+# A missing permission is final even when the node keeps changing: one patch, no retry.
+status=0
+output=$(PATCH_ERR=forbidden-moving run_cleanup "node-b") || status=$?
+if [ "$status" -eq 0 ] || [ "$(grep -c '^node-b ' "$STUB_DIR/patches")" -ne 1 ] ||
+  ! grep -q "node-b: patch failed - Error from server (Forbidden)" <<< "$output"; then
+  fail "expected exit 1 after one patch for node-b when it is forbidden on a busy node (status $status)"
+fi
+
+# A node whose name contains "conflict" must not turn another error into a conflict retry.
+status=0
+output=$(PATCH_ERR=internal NODES="gpu-conflict-7" run_cleanup "gpu-conflict-7") || status=$?
+if [ "$status" -eq 0 ] || [ "$(grep -c '^gpu-conflict-7 ' "$STUB_DIR/patches")" -ne 1 ] ||
+  grep -q "conflict persists" <<< "$output"; then
+  fail "expected exit 1 after one patch for 'gpu-conflict-7' without a conflict retry (status $status)"
+fi
+
 # A node deleted between the get and the patch must not fail the hook.
 status=0
 output=$(PATCH_ERR=notfound run_cleanup "node-b") || status=$?
@@ -195,7 +338,7 @@ output=$(
   rm -rf "$STUB_DIR/patches"
   # shellcheck disable=SC2016 # expanded by the inner shell
   PATH="$STUB_DIR:$PATH" DEPRECATED_CONDITIONS="Old" FAIL_NODES="" GET_FAIL_NODES="" GET_ERR="" \
-    GET_WARN="" NODES="" PATCH_ERR="" TYPES="" $SH -c '
+    GET_WARN="" NODES="" PATCH_ERR="" TYPES="" TYPES_RAW="" $SH -c '
     wait() {
       if [ -z "${WAIT_DELAYED:-}" ]; then
         WAIT_DELAYED=1

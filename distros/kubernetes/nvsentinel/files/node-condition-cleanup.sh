@@ -23,12 +23,28 @@ if [ -z "$DEPRECATED_CONDITIONS" ]; then
   exit 0
 fi
 
-# One condition type per line, kept exactly as configured (the list is comma-separated).
+# Types are matched in the Go-quoted form kubectl prints (see below), which this
+# script reproduces for printable characters and tabs only. A type with another
+# control character (a line break, a carriage return, ...) could never match, so
+# it fails the hook before anything is patched instead of being skipped silently.
+if [ "$(printf '%s' "$DEPRECATED_CONDITIONS" | wc -c)" != \
+  "$(printf '%s' "$DEPRECATED_CONDITIONS" | tr -d '\001-\010\012-\037\177' | wc -c)" ]; then
+  echo "Invalid deprecated conditions: a condition type contains a control character other than a tab"
+  exit 1
+fi
+
+# One condition type per line, kept exactly as configured.
 conditions=$(printf '%s\n' "$DEPRECATED_CONDITIONS" | tr ',' '\n' | sed '/^$/d')
 if [ -z "$conditions" ]; then
   echo "No deprecated conditions configured"
   exit 0
 fi
+# The same types Go-quoted, the way kubectl's printf "%q" prints a node's types
+# below: backslash, double quote and tab escaped, then wrapped in quotes.
+tab=$(printf '\t')
+quoted_conditions=$(printf '%s\n' "$conditions" |
+  sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e "s/$tab/\\\\t/g" -e 's/^/"/' -e 's/$/"/')
+
 # printf, not echo: some shells' echo expands backslashes in the configured types.
 printf 'Node Condition Cleanup: Removing %s\n' "$(printf '%s\n' "$conditions" | tr '\n' ' ' | sed 's/ $//')"
 
@@ -40,15 +56,14 @@ echo "Processing $node_count nodes (up to 5 in parallel)..."
 process_node() {
   node=$1
   MAX_RETRIES=3
-  BASE_DELAY=0.1
   retry=0
 
   while true; do
-    # The resourceVersion, then one line per condition type in the order of
-    # .status.conditions (refetched on each retry to resolve conflicts). Only
+    # The resourceVersion, then each condition type in the order of
+    # .status.conditions, Go-quoted (printf "%q"), so every type is exactly one
+    # line even if it contains a line break (refetched on each retry). Only
     # stdout is read; warnings and errors on stderr go straight to the job log.
-    if ! node_info=$(kubectl get node "$node" --ignore-not-found \
-      -o jsonpath='{.metadata.resourceVersion}{"\n"}{range .status.conditions[*]}{.type}{"\n"}{end}'); then
+    if ! node_info=$(kubectl get node "$node" --ignore-not-found -o go-template='{{.metadata.resourceVersion}}{{"\n"}}{{range .status.conditions}}{{printf "%q" .type}}{{"\n"}}{{end}}'); then
       echo "⚠ $node: get failed"
       return 1
     fi
@@ -67,33 +82,30 @@ process_node() {
       return 0
     fi
 
-    # The index of each deprecated condition, highest first, so removing one
-    # entry doesn't shift the ones still to remove. The configured types reach
-    # awk through the environment, so they are compared exactly as configured.
-    matches=$(printf '%s\n' "$types" | WANT="$conditions" awk '
-      BEGIN { want = "\n" ENVIRON["WANT"] "\n" }
-      index(want, "\n" $0 "\n") { m[++n] = NR - 1 }
-      END { while (n > 0) print m[n--] }')
+    # "I <index>" for each deprecated condition, highest index first, so removing
+    # one entry doesn't shift the ones still to remove, then "F <type>" for each
+    # configured type that was found. Types are compared in their quoted form.
+    result=$(printf '%s\n' "$types" | WANT="$conditions" WANT_QUOTED="$quoted_conditions" awk '
+      BEGIN {
+        n_want = split(ENVIRON["WANT_QUOTED"], quoted, "\n")
+        split(ENVIRON["WANT"], plain, "\n")
+        for (i = 1; i <= n_want; i++) wanted[quoted[i]] = 1
+      }
+      ($0 in wanted) { m[++n] = NR - 1; present[$0] = 1 }
+      END {
+        while (n > 0) print "I " m[n--]
+        for (i = 1; i <= n_want; i++) if (quoted[i] in present) print "F " plain[i]
+      }')
+    matches=$(printf '%s\n' "$result" | sed -n 's/^I //p')
     if [ -z "$matches" ]; then
       return 0
     fi
-
-    found=""
-    found_count=0
-    old_ifs=$IFS
-    IFS='
-'
-    for condition in $conditions; do
-      if printf '%s\n' "$types" | grep -qxF -e "$condition"; then
-        found="$found $condition"
-        found_count=$((found_count + 1))
-      fi
-    done
-    IFS=$old_ifs
+    found_count=$(printf '%s\n' "$result" | awk '/^F / { n++ } END { print n + 0 }')
+    found=$(printf '%s\n' "$result" | sed -n 's/^F / /p' | tr -d '\n')
 
     # Remove only those entries. The resourceVersion makes the API server
-    # reject the patch with a conflict if the node changed since the get, so
-    # the indexes can't point at other entries; the retry starts from a fresh get.
+    # reject the patch if the node changed since the get, so the indexes can't
+    # point at other entries; the retry below starts from a fresh get.
     patch=$(echo "$matches" | awk -v rv="$resource_version" '
       BEGIN { printf "[{\"op\":\"replace\",\"path\":\"/metadata/resourceVersion\",\"value\":\"%s\"}", rv }
       { printf ",{\"op\":\"remove\",\"path\":\"/status/conditions/%d\"}", $1 }
@@ -105,24 +117,53 @@ process_node() {
       return 0
     fi
 
-    # Check if this is a conflict error that warrants retry
-    if printf '%s\n' "$patch_output" | grep -qi "conflict"; then
-      retry=$((retry + 1))
-
-      if [ "$retry" -lt "$MAX_RETRIES" ]; then
-        delay=$(awk "BEGIN {print $BASE_DELAY * (2 ^ ($retry - 1))}")
-        sleep "$delay"
-        continue
-      fi
-
-      printf '⚠ %s: conflict persists after %s attempts - %s\n' "$node" "$MAX_RETRIES" "$patch_output"
-      return 1
-    fi
-
     # The node was deleted between the get and the patch: nothing left to clean up.
     if printf '%s\n' "$patch_output" | grep -q "^Error from server (NotFound):"; then
       echo "- $node: deleted before patch, skipping"
       return 0
+    fi
+
+    # A missing permission is final, however busy the node is.
+    if printf '%s\n' "$patch_output" | grep -q "^Error from server (Forbidden):"; then
+      printf '⚠ %s: patch failed - %s\n' "$node" "$patch_output"
+      return 1
+    fi
+
+    # A conflict means the node changed since the get. A patch built from a stale
+    # get can also fail validation first (e.g. an index past the end after
+    # another writer removed a condition), so any other failure is retried too
+    # when the node's resourceVersion moved; otherwise it is final.
+    changed=false
+    conflict=false
+    if printf '%s\n' "$patch_output" | grep -q "^Error from server (Conflict):"; then
+      changed=true
+      conflict=true
+    elif current_version=$(kubectl get node "$node" --ignore-not-found \
+      -o jsonpath='{.metadata.resourceVersion}' 2>/dev/null); then
+      if [ -z "$current_version" ]; then
+        echo "- $node: deleted before patch, skipping"
+        return 0
+      fi
+      if [ "$current_version" != "$resource_version" ]; then
+        changed=true
+      fi
+    fi
+
+    if [ "$changed" = true ]; then
+      retry=$((retry + 1))
+
+      if [ "$retry" -lt "$MAX_RETRIES" ]; then
+        # 0.1s, then 0.2s, as before
+        if [ "$retry" -eq 1 ]; then sleep 0.1; else sleep 0.2; fi
+        continue
+      fi
+
+      if [ "$conflict" = true ]; then
+        printf '⚠ %s: conflict persists after %s attempts - %s\n' "$node" "$MAX_RETRIES" "$patch_output"
+      else
+        printf '⚠ %s: patch failed after %s attempts while the node kept changing - %s\n' "$node" "$MAX_RETRIES" "$patch_output"
+      fi
+      return 1
     fi
 
     # Non-retriable error

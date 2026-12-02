@@ -703,9 +703,9 @@ nodeConditionCleanup:
   # - "OldConditionType2"
   # The hook runs files/node-condition-cleanup.sh with /bin/sh as UID 65534,
   # with a read-only root filesystem and no capabilities. The script needs a
-  # POSIX sh, kubectl, awk, grep, sed, wc, tr and sleep. alpine/kubectl is Alpine
-  # with kubectl and busybox, published for amd64 and arm64, the same image the
-  # mongodb-store helpers use.
+  # POSIX sh, kubectl, awk, grep, sed, wc, tr and sleep (with fractional
+  # seconds). alpine/kubectl is Alpine with kubectl and busybox, published for
+  # amd64 and arm64, the same image the mongodb-store helpers use.
   image:
     repository: docker.io/alpine/kubectl
     tag: "1.37.2"

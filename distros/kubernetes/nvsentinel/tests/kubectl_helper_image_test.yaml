@@ -443,7 +443,7 @@ tests:
           value: /bin/sh
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
-          pattern: jsonpath='\{\.metadata\.resourceVersion\}
+          pattern: go-template='\{\{\.metadata\.resourceVersion\}\}
       - notMatchRegex:
           path: spec.template.spec.containers[0].command[2]
           pattern: \|\s*jq\b
