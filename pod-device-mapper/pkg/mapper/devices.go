@@ -34,6 +34,8 @@ import (
 type deviceFilter struct {
 	resourceNames     map[string]bool
 	attributeByDriver map[string]string
+	// separatorByResource holds the replicaSeparator of a resource name that has one.
+	separatorByResource map[string]string
 }
 
 // ErrNodeNameMissing means the configuration has a DRA entry but the node name is not set. The mapper needs the
@@ -53,11 +55,19 @@ func CheckNodeName(entityTypes model.PartialRemediationEntityTypes, nodeName str
 // newDeviceFilter collects the devices of every entity type. PartialRemediationEntityTypes.Validate allows one
 // attribute for each driver, because the annotation lists the devices of a driver under the driver name only.
 func newDeviceFilter(entityTypes model.PartialRemediationEntityTypes) deviceFilter {
-	filter := deviceFilter{resourceNames: map[string]bool{}, attributeByDriver: map[string]string{}}
+	filter := deviceFilter{
+		resourceNames:       map[string]bool{},
+		attributeByDriver:   map[string]string{},
+		separatorByResource: map[string]string{},
+	}
 
 	for _, device := range entityTypes.AllDevices().Devices {
 		for _, name := range device.ResourceNames {
 			filter.resourceNames[name] = true
+
+			if device.ReplicaSeparator != "" {
+				filter.separatorByResource[name] = device.ReplicaSeparator
+			}
 		}
 
 		if device.Driver != "" {
@@ -66,6 +76,20 @@ func newDeviceFilter(entityTypes model.PartialRemediationEntityTypes) deviceFilt
 	}
 
 	return filter
+}
+
+// deviceID returns the ID to record for a device-plugin ID of the resource. With a replicaSeparator, a shared
+// device is reported once for each replica, such as GPU-aaaa::0 and GPU-aaaa::1, and health events name the
+// device without the replica, so only the part before the separator is recorded.
+func (filter deviceFilter) deviceID(resourceName, id string) string {
+	separator := filter.separatorByResource[resourceName]
+	if separator == "" {
+		return id
+	}
+
+	device, _, _ := strings.Cut(id, separator)
+
+	return device
 }
 
 // draDevice identifies a device that the kubelet reports for a DRA allocation.

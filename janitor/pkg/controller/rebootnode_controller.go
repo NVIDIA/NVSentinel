@@ -491,19 +491,28 @@ func (r *RebootNodeReconciler) handleRebootNotStarted(
 
 	if refuseNodeInService(r.Config.RequireNodeOutOfService, node) {
 		slog.WarnContext(ctx, "Node is neither cordoned nor quarantined, janitor will not reboot it", "node", node.Name)
-		rebootNode.SetCompletionTime()
-		rebootNode.SetCondition(metav1.Condition{
-			Type:               janitordgxcnvidiacomv1alpha1.RebootNodeConditionSignalSent,
-			Status:             metav1.ConditionFalse,
-			Reason:             conditionReasonNodeInService,
-			Message:            "Node is neither cordoned nor quarantined, refusing to reboot it",
-			LastTransitionTime: metav1.Now(),
-		})
+		completeRebootWithoutSignal(rebootNode, conditionReasonNodeInService,
+			"Node is neither cordoned nor quarantined, refusing to reboot it")
 
 		return ctrl.Result{}
 	}
 
 	return r.sendRebootSignalAndSetCondition(ctx, cspClient, rebootNode, node)
+}
+
+// completeRebootWithoutSignal completes a RebootNode whose reboot signal was not sent. It sets SignalSent and the
+// completion conditions (NodeReady and RebootCompleted) to False. fault-remediation reads the completion condition,
+// so a request completed with SignalSent alone stays in progress for it, and it never retries the remediation.
+func completeRebootWithoutSignal(rebootNode *janitordgxcnvidiacomv1alpha1.RebootNode, reason, message string) {
+	rebootNode.SetCompletionTime()
+	rebootNode.SetCondition(metav1.Condition{
+		Type:               janitordgxcnvidiacomv1alpha1.RebootNodeConditionSignalSent,
+		Status:             metav1.ConditionFalse,
+		Reason:             reason,
+		Message:            message,
+		LastTransitionTime: metav1.Now(),
+	})
+	rebootNode.SetRebootCompletionCondition(metav1.ConditionFalse, reason, message)
 }
 
 func hasConditionTrue(conditions []metav1.Condition, condType string) bool {
@@ -577,14 +586,7 @@ func (r *RebootNodeReconciler) sendRebootSignalAndSetCondition(
 		return ctrl.Result{RequeueAfter: 30 * time.Second}
 	}
 
-	rebootNode.SetCompletionTime()
-	rebootNode.SetCondition(metav1.Condition{
-		Type:               janitordgxcnvidiacomv1alpha1.RebootNodeConditionSignalSent,
-		Status:             metav1.ConditionFalse,
-		Reason:             "Failed",
-		Message:            rebootErr.Error(),
-		LastTransitionTime: metav1.Now(),
-	})
+	completeRebootWithoutSignal(rebootNode, "Failed", rebootErr.Error())
 	metrics.GlobalMetrics.IncActionCount(metrics.ActionTypeReboot, metrics.StatusFailed, node.Name)
 
 	span.SetAttributes(
