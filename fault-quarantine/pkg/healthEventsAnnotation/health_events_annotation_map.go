@@ -177,7 +177,7 @@ func (he *HealthEventsAnnotationMap) AddOrUpdateEventFiltered(
 		keys = kept
 	}
 
-	updated, replaced := he.addEventKeys(withGPUSlotMetadata(event), keys)
+	updated, replaced := he.addEventKeys(withFaultEntitiesMetadata(withGPUSlotMetadata(event)), keys)
 	if updated && (partial || replaced) && len(he.Events) > 0 {
 		// The keys that still point at an older compound event must no longer
 		// serialize effects now owned by the replacement, or the last event
@@ -390,8 +390,10 @@ func (he *HealthEventsAnnotationMap) GetEvent(
 }
 
 func (he *HealthEventsAnnotationMap) findFirstMatch(event *protos.HealthEvent) (*protos.HealthEvent, bool) {
+	slotRule := he.allowsReplacedGPURule(event)
+
 	for storedKey, storedEvent := range he.Events {
-		if keyMatchesEvent(storedKey, storedEvent, event) {
+		if keyMatchesEvent(storedKey, storedEvent, event, slotRule) {
 			return storedEvent, true
 		}
 	}
@@ -400,9 +402,9 @@ func (he *HealthEventsAnnotationMap) findFirstMatch(event *protos.HealthEvent) (
 }
 
 // keyMatchesEvent: identifying fields must equal; entity matches if listed
-// (or any when none listed, or via replacedGPUMatches); ErrorCode uses the
-// asymmetric rule on GetEvent.
-func keyMatchesEvent(storedKey HealthEventKey, storedEvent, event *protos.HealthEvent) bool {
+// (or any when none listed, or via the replaced-GPU rule when slotRule is set);
+// ErrorCode uses the asymmetric rule on GetEvent.
+func keyMatchesEvent(storedKey HealthEventKey, storedEvent, event *protos.HealthEvent, slotRule bool) bool {
 	if storedKey.Agent != event.Agent ||
 		storedKey.ComponentClass != event.ComponentClass ||
 		storedKey.CheckName != event.CheckName ||
@@ -411,7 +413,7 @@ func keyMatchesEvent(storedKey HealthEventKey, storedEvent, event *protos.Health
 		return false
 	}
 
-	if !entityMatches(storedKey, storedEvent, event) {
+	if !entityMatches(storedKey, storedEvent, event, slotRule) {
 		return false
 	}
 
@@ -422,11 +424,86 @@ func keyMatchesEvent(storedKey HealthEventKey, storedEvent, event *protos.Health
 	return true
 }
 
-// entityMatches: any entity matches when the event lists none.
-func entityMatches(storedKey HealthEventKey, storedEvent, event *protos.HealthEvent) bool {
-	return len(event.EntitiesImpacted) == 0 ||
-		entityInEvent(storedKey, event) ||
-		replacedGPUMatches(storedKey, storedEvent, event)
+// entityMatches: any entity matches when the event lists none. A healthy
+// event matches a listed key only when its entities belong to the fault that
+// owns the key, so a healthy event for one device cannot clear a key that
+// another device's current fault uses.
+func entityMatches(storedKey HealthEventKey, storedEvent, event *protos.HealthEvent, slotRule bool) bool {
+	if len(event.EntitiesImpacted) == 0 {
+		return true
+	}
+
+	if entityInEvent(storedKey, event) && (!event.IsHealthy || entitiesBelongToFault(event, storedEvent, slotRule)) {
+		return true
+	}
+
+	return slotRule && replacedGPUMatches(storedKey, storedEvent, event)
+}
+
+// allowsReplacedGPURule reports whether the replaced-GPU rule may apply to a healthy event: only when
+// no fault of the same check is stored for a GPU UUID that the event names. A healthy event for a GPU
+// with its own stored fault is that GPU's recovery, so it must not clear the fault of the GPU that now
+// holds the same slot.
+func (he *HealthEventsAnnotationMap) allowsReplacedGPURule(event *protos.HealthEvent) bool {
+	if !event.IsHealthy || event.ComponentClass != gpuEntityType {
+		return false
+	}
+
+	for key := range he.Events {
+		if key.EntityType == gpuUUIDEntityType && entityInEvent(key, event) && sameCheck(key, event) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func sameCheck(key HealthEventKey, event *protos.HealthEvent) bool {
+	return key.Agent == event.Agent && key.ComponentClass == event.ComponentClass &&
+		key.CheckName == event.CheckName && key.NodeName == event.NodeName && key.Version == event.Version
+}
+
+// entitiesBelongToFault reports whether every entity of the healthy event
+// belongs to the stored fault. With slotRule, a different GPU UUID in the same
+// GPU slot still belongs, for a GPU replaced before its monitor stored an
+// inventory. An entity belongs when the fault names the same
+// value for its type. An entity whose type the fault does not name also
+// belongs: monitors add some entities, such as the PCI address or the GPU
+// UUID, only when they can read them, so a fault can name fewer types than its
+// recovery.
+func entitiesBelongToFault(event, storedEvent *protos.HealthEvent, slotRule bool) bool {
+	faultEntities := faultEntitiesOf(storedEvent)
+	sameGPUSlot := slotRule && coversGPUSlot(event, faultEntities)
+
+	for _, e := range event.EntitiesImpacted {
+		if sameGPUSlot && e.EntityType == gpuUUIDEntityType {
+			// A replaced GPU keeps its slot but gets a new UUID.
+			continue
+		}
+
+		sameType := false
+		sameValue := false
+
+		for _, f := range faultEntities {
+			if f.EntityType != e.EntityType {
+				continue
+			}
+
+			sameType = true
+
+			if f.EntityValue == e.EntityValue {
+				sameValue = true
+
+				break
+			}
+		}
+
+		if sameType && !sameValue {
+			return false
+		}
+	}
+
+	return true
 }
 
 func entityInEvent(key HealthEventKey, event *protos.HealthEvent) bool {
@@ -443,7 +520,7 @@ func entityInEvent(key HealthEventKey, event *protos.HealthEvent) bool {
 // covers every GPU and PCI entity of the stored fault, since a replaced GPU
 // keeps its slot but gets a new UUID.
 func replacedGPUMatches(storedKey HealthEventKey, storedEvent, event *protos.HealthEvent) bool {
-	if !event.IsHealthy || event.ComponentClass != "GPU" || storedKey.EntityType != "GPU_UUID" {
+	if !event.IsHealthy || event.ComponentClass != gpuEntityType || storedKey.EntityType != gpuUUIDEntityType {
 		return false
 	}
 
@@ -480,7 +557,7 @@ type recoverySlotEntity struct {
 func withGPUSlotMetadata(event *protos.HealthEvent) *protos.HealthEvent {
 	// Only a single-GPU_UUID fault has an unambiguous slot to preserve. A compound event with several
 	// GPU_UUIDs keeps relying on EntitiesImpacted, which compaction shrinks to the slot still unrecovered.
-	if countEntityType(event, "GPU_UUID") != 1 {
+	if countEntityType(event, gpuUUIDEntityType) != 1 {
 		return event
 	}
 
@@ -513,6 +590,108 @@ func withGPUSlotMetadata(event *protos.HealthEvent) *protos.HealthEvent {
 	return clone
 }
 
+// coversGPUSlot reports whether a healthy GPU event names a GPU index and a PCI address, and the
+// fault names both. This is the replaced-GPU rule: a new GPU in the same slot clears the fault of the
+// old GPU although its UUID differs.
+func coversGPUSlot(event *protos.HealthEvent, faultEntities []*protos.Entity) bool {
+	if event.ComponentClass != gpuEntityType {
+		return false
+	}
+
+	hasGPU, hasPCI := false, false
+
+	for _, e := range event.EntitiesImpacted {
+		if e.EntityType != gpuEntityType && e.EntityType != pciEntityType {
+			continue
+		}
+
+		if !slices.ContainsFunc(faultEntities, func(f *protos.Entity) bool {
+			return f.EntityType == e.EntityType && f.EntityValue == e.EntityValue
+		}) {
+			return false
+		}
+
+		hasGPU = hasGPU || e.EntityType == gpuEntityType
+		hasPCI = hasPCI || e.EntityType == pciEntityType
+	}
+
+	return hasGPU && hasPCI
+}
+
+const (
+	gpuEntityType     = "GPU"
+	pciEntityType     = "PCI"
+	gpuUUIDEntityType = "GPU_UUID"
+)
+
+// faultEntitiesKey stores the entities of a fault that names more than one entity in the event
+// metadata. Compaction projects EntitiesImpacted down to the keys an event still owns, so the stored
+// entities are the ones the monitor reported. createEventKeys ignores metadata, so a fault-quarantine
+// that does not know this key reads the annotation as before.
+const faultEntitiesKey = "nvsentinel.dgxc.nvidia.com/fault-entities"
+
+// withFaultEntitiesMetadata returns the event to store: for a fault with more than one entity, a clone
+// with its entities recorded in metadata so that matching still uses them after compaction. Other
+// events, and events that already carry the entities, are returned unchanged.
+func withFaultEntitiesMetadata(event *protos.HealthEvent) *protos.HealthEvent {
+	if event.IsHealthy || len(event.EntitiesImpacted) < 2 {
+		return event
+	}
+
+	if _, ok := event.GetMetadata()[faultEntitiesKey]; ok {
+		return event
+	}
+
+	entities := make([]recoverySlotEntity, 0, len(event.EntitiesImpacted))
+	for _, e := range event.EntitiesImpacted {
+		entities = append(entities, recoverySlotEntity{EntityType: e.EntityType, EntityValue: e.EntityValue})
+	}
+
+	encoded, err := json.Marshal(entities)
+	if err != nil {
+		return event
+	}
+
+	clone := proto.Clone(event).(*protos.HealthEvent)
+	if clone.Metadata == nil {
+		clone.Metadata = make(map[string]string, 1)
+	}
+
+	clone.Metadata[faultEntitiesKey] = string(encoded)
+
+	return clone
+}
+
+// faultEntitiesOf returns the entities that the monitor reported for a stored fault. It reads the
+// entities recorded in metadata first, and falls back to EntitiesImpacted for faults stored without
+// them.
+func faultEntitiesOf(event *protos.HealthEvent) []*protos.Entity {
+	if entities, ok := entitiesFromMetadata(event, faultEntitiesKey); ok {
+		return entities
+	}
+
+	return event.EntitiesImpacted
+}
+
+func entitiesFromMetadata(event *protos.HealthEvent, key string) ([]*protos.Entity, bool) {
+	raw, ok := event.GetMetadata()[key]
+	if !ok || raw == "" {
+		return nil, false
+	}
+
+	var stored []recoverySlotEntity
+	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
+		return nil, false
+	}
+
+	entities := make([]*protos.Entity, 0, len(stored))
+	for _, s := range stored {
+		entities = append(entities, &protos.Entity{EntityType: s.EntityType, EntityValue: s.EntityValue})
+	}
+
+	return entities, true
+}
+
 func countEntityType(event *protos.HealthEvent, entityType string) int {
 	count := 0
 
@@ -530,16 +709,8 @@ func countEntityType(event *protos.HealthEvent, entityType string) int {
 // slot entities out of EntitiesImpacted, and falls back to EntitiesImpacted for events stored before
 // the slot was recorded.
 func gpuSlotEntities(event *protos.HealthEvent) []*protos.Entity {
-	if raw, ok := event.GetMetadata()[gpuRecoverySlotKey]; ok && raw != "" {
-		var slot []recoverySlotEntity
-		if err := json.Unmarshal([]byte(raw), &slot); err == nil {
-			entities := make([]*protos.Entity, 0, len(slot))
-			for _, s := range slot {
-				entities = append(entities, &protos.Entity{EntityType: s.EntityType, EntityValue: s.EntityValue})
-			}
-
-			return entities
-		}
+	if entities, ok := entitiesFromMetadata(event, gpuRecoverySlotKey); ok {
+		return entities
 	}
 
 	return slotEntitiesFromImpacted(event)
@@ -549,7 +720,7 @@ func slotEntitiesFromImpacted(event *protos.HealthEvent) []*protos.Entity {
 	var slot []*protos.Entity
 
 	for _, e := range event.EntitiesImpacted {
-		if e.EntityType == "GPU" || e.EntityType == "PCI" {
+		if e.EntityType == gpuEntityType || e.EntityType == pciEntityType {
 			slot = append(slot, e)
 		}
 	}
@@ -582,8 +753,10 @@ func (he *HealthEventsAnnotationMap) getEventByCheck(
 // HasMatchingEntities checks if the event has any entities that match stored events
 // (using the same matching rules as GetEvent).
 func (he *HealthEventsAnnotationMap) HasMatchingEntities(event *protos.HealthEvent) bool {
+	slotRule := he.allowsReplacedGPURule(event)
+
 	for storedKey, storedEvent := range he.Events {
-		if keyMatchesEvent(storedKey, storedEvent, event) {
+		if keyMatchesEvent(storedKey, storedEvent, event, slotRule) {
 			return true
 		}
 	}
@@ -624,9 +797,10 @@ func (he *HealthEventsAnnotationMap) RemoveEventFiltered(
 	}
 
 	keysToRemove := make([]HealthEventKey, 0)
+	slotRule := he.allowsReplacedGPURule(event)
 
 	for storedKey, storedEvent := range he.Events {
-		if keyMatchesEvent(storedKey, storedEvent, event) && (keep == nil || keep(storedKey)) {
+		if keyMatchesEvent(storedKey, storedEvent, event, slotRule) && (keep == nil || keep(storedKey)) {
 			keysToRemove = append(keysToRemove, storedKey)
 		}
 	}

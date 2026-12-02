@@ -278,7 +278,8 @@ func TestK8sConnector_WithEnvtest_LegacyGPUConditionClears(t *testing.T) {
 }
 
 // TestK8sConnector_WithEnvtest_GPUIndexChangeClearsCondition checks that a GPU
-// whose index changed across a reboot clears its own fault through its UUID,
+// whose index changed across a reboot keeps its old fault for a healthy event
+// at its new index, clears it with a healthy event that names its old entities,
 // and that the fault of another GPU stays.
 func TestK8sConnector_WithEnvtest_GPUIndexChangeClearsCondition(t *testing.T) {
 	ctx := context.Background()
@@ -350,11 +351,21 @@ func TestK8sConnector_WithEnvtest_GPUIndexChangeClearsCondition(t *testing.T) {
 
 	condition := conditionOf()
 	assert.Equal(t, corev1.ConditionTrue, condition.Status)
+	assert.Contains(t, condition.Message, "GPU_UUID:"+uuid2+" ")
+
+	// The monitor sends a healthy event with the entities it reported before.
+	err = k8sConn.ProcessBatch(ctx, &protos.HealthEvents{Version: 1, Events: []*protos.HealthEvent{
+		gpuEvent(true, "2", "0000:45:00.0", uuid2),
+	}})
+	require.NoError(t, err, "failed to process healthy event")
+
+	condition = conditionOf()
+	assert.Equal(t, corev1.ConditionTrue, condition.Status)
 	assert.NotContains(t, condition.Message, "GPU_UUID:"+uuid2+" ")
 	assert.Contains(t, condition.Message, "GPU_UUID:"+uuid5+" ")
 
 	err = k8sConn.ProcessBatch(ctx, &protos.HealthEvents{Version: 1, Events: []*protos.HealthEvent{
-		gpuEvent(true, "4", "0000:8b:00.0", uuid5),
+		gpuEvent(true, "5", "0000:8b:00.0", uuid5),
 	}})
 	require.NoError(t, err, "failed to process healthy event")
 
