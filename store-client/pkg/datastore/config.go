@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -223,6 +224,33 @@ func MaxConnections(options map[string]string) int {
 	return 0
 }
 
+// ConnMaxIdleTime resolves how long a pooled connection can stay idle before
+// the PostgreSQL provider closes it. It takes the connMaxIdleTime option when
+// it is set (LoadDatastoreConfig fills it from DATASTORE_CONN_MAX_IDLE_TIME),
+// otherwise DATASTORE_CONN_MAX_IDLE_TIME read directly, for the paths that
+// build a client without a DataStoreConfig. The value is a Go duration, and
+// zero keeps idle connections open. It reports false when neither is set, so
+// the provider keeps its own default. A value that is not a duration, or is
+// negative, is ignored with a warning.
+func ConnMaxIdleTime(options map[string]string) (time.Duration, bool) {
+	for _, raw := range []string{options["connMaxIdleTime"], os.Getenv("DATASTORE_CONN_MAX_IDLE_TIME")} {
+		if raw == "" {
+			continue
+		}
+
+		idle, err := time.ParseDuration(raw)
+		if err != nil || idle < 0 {
+			slog.Warn("Ignoring invalid connection max idle time", "value", raw)
+
+			continue
+		}
+
+		return idle, true
+	}
+
+	return 0, false
+}
+
 // loadOptionsFromEnv loads options from environment variables
 func loadOptionsFromEnv(config *DataStoreConfig) {
 	config.Options = make(map[string]string)
@@ -249,6 +277,10 @@ func loadOptionsFromEnv(config *DataStoreConfig) {
 
 	if maxIdle := os.Getenv("DATASTORE_MAX_IDLE_CONNECTIONS"); maxIdle != "" {
 		config.Options["maxIdleConnections"] = maxIdle
+	}
+
+	if idleTime := os.Getenv("DATASTORE_CONN_MAX_IDLE_TIME"); idleTime != "" {
+		config.Options["connMaxIdleTime"] = idleTime
 	}
 }
 
