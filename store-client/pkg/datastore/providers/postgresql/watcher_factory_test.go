@@ -91,6 +91,7 @@ func TestPostgreSQLWatcherFactory_CreateChangeStreamWatcher_PipelineWarning(t *t
 type mockDataStore struct{}
 
 func (m *mockDataStore) HealthEventStore() datastore.HealthEventStore { return nil }
+func (m *mockDataStore) NodeStore() datastore.NodeStore               { return nil }
 func (m *mockDataStore) Ping(ctx context.Context) error               { return nil }
 func (m *mockDataStore) Close(ctx context.Context) error              { return nil }
 func (m *mockDataStore) Provider() datastore.DataStoreProvider {

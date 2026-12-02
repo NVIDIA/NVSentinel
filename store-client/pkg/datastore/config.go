@@ -80,6 +80,8 @@ func setDefaultPorts(config *DataStoreConfig) {
 		setMongoDBDefaults(config)
 	case ProviderPostgreSQL:
 		config.Connection.Port = getEnvIntWithDefault("DATASTORE_PORT", 5432)
+	case ProviderKubernetes:
+		// The kubernetes provider uses the Kubernetes client configuration, not a port.
 	default:
 		setGenericPort(config)
 	}

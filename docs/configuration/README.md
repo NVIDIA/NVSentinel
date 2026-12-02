@@ -342,7 +342,7 @@ global:
 
 ### Kubernetes Datastore CRDs
 
-This value installs the `HealthEvent` custom resource definition that the Kubernetes datastore backend uses. If you run that backend instead of MongoDB or PostgreSQL, enable it. Do not enable it in other cases.
+This value installs the `HealthEvent` custom resource definition that the Kubernetes datastore backend uses. The value also installs the `NodeHealth` custom resource definition, `nodehealths.healthevents.dgxc.nvidia.com`. If you run that backend instead of MongoDB or PostgreSQL, enable it. Do not enable it in other cases.
 
 ```yaml
 global:
