@@ -209,6 +209,7 @@ The provider recognizes these environment variables:
 - `DATASTORE_SSLCERT` - Client certificate path
 - `DATASTORE_SSLKEY` - Client key path
 - `DATASTORE_SSLROOTCERT` - CA certificate path
+- `DATASTORE_CONN_MAX_IDLE_TIME` - How long a pooled connection stays open with no use (default: `10s`). The chart sets it from `global.datastore.connMaxIdleTime`
 - `POSTGRESQL_CLIENT_CERT_MOUNT_PATH` - Certificate directory path
 
 The provider also accepts `MONGODB_CLIENT_CERT_MOUNT_PATH` as the certificate directory path.
@@ -288,11 +289,14 @@ For the complete schema definition, refer to [postgresql-schema.sql](./postgresq
 The provider uses a connection pool with these defaults:
 
 ```go
-// Defaults. Only MaxOpenConns can be tuned, with DATASTORE_MAX_CONNECTIONS.
+// Defaults. DATASTORE_MAX_CONNECTIONS tunes MaxOpenConns, and DATASTORE_CONN_MAX_IDLE_TIME tunes ConnMaxIdleTime.
 MaxOpenConns: 25
 MaxIdleConns: 10
 ConnMaxLifetime: 1 hour
+ConnMaxIdleTime: 10 seconds
 ```
+
+A component closes a pooled connection that it did not use for `ConnMaxIdleTime`. Thus a platform-connectors pod holds a connection only while its node writes health events, and for `ConnMaxIdleTime` after the last write. For the sizing of `max_connections`, refer to [Connections](configuration/postgresql-store.md#connections).
 
 ### Indexing Strategy
 
@@ -330,6 +334,13 @@ The provider extracts frequently-queried fields from JSONB. This has these effec
 - Verify that the PostgreSQL service runs: `kubectl get svc nvsentinel-postgresql -n nvsentinel`
 - Check that no network policy blocks access
 - Verify DNS resolution: `nslookup nvsentinel-postgresql.nvsentinel.svc.cluster.local`
+
+**Problem**: "sorry, too many clients already"
+
+**Solutions**:
+
+- Count the open connections by client: `SELECT client_addr, state, count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' GROUP BY 1, 2 ORDER BY 3 DESC;`
+- Size `max_connections` as [Connections](configuration/postgresql-store.md#connections) describes
 
 ### Certificate Issues
 

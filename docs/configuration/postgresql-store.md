@@ -272,3 +272,37 @@ kubectl get pods -n {namespace} -l app.kubernetes.io/name=postgresql
 ```
 
 The in-cluster service hostname is usually `{RELEASE_NAME}-postgresql`. For example, it is `nvsentinel-postgresql` when the release name is `nvsentinel`.
+
+## Connections
+
+PostgreSQL accepts a limited number of client connections. Its `max_connections` setting sets this limit. The in-cluster PostgreSQL keeps the PostgreSQL default of 100. If all connections are in use, PostgreSQL refuses a new connection with `sorry, too many clients already`.
+
+Each node runs its own platform-connectors pod. The pod uses one connection while it writes health events. It closes the connection when it did not use the connection for `global.datastore.connMaxIdleTime`, 10 seconds by default. Thus the nodes that write in the same 10 seconds set the number of these connections, not the number of nodes.
+
+The other components that use PostgreSQL also close a pooled connection after this idle time. Each of them uses up to 25 pooled connections while it works, and `DATASTORE_MAX_CONNECTIONS` sets this limit. fault-quarantine, node-drainer, fault-remediation and health-events-analyzer also keep one connection open for their change stream. Each replica of the deployment platform connector uses up to `platformConnector.deployment.datastore.maxPoolSize` connections.
+
+If PostgreSQL refuses the connection of a platform-connectors pod when the pod starts, the pod tries again. The first pause is 5 seconds, and each pause after it is twice as long, up to 30 seconds. After 5 minutes, the pod exits, and Kubernetes restarts it. event-exporter and csp-health-monitor do the same. fault-quarantine, node-drainer, fault-remediation and health-events-analyzer exit at the first refusal, and Kubernetes restarts them.
+
+Set `max_connections` above the sum of these numbers:
+
+- The pooled connections and change stream connections of the components that you enable.
+- The number of nodes that can write health events in the same 10 seconds.
+- 10 or more for administration and for pods that restart.
+
+For an external PostgreSQL, set `max_connections` on the server. PostgreSQL keeps `superuser_reserved_connections` for superusers. If NVSentinel connects as a user that is not a superuser, these connections are not available to it.
+
+To raise the limit of the in-cluster PostgreSQL, set `max_connections` in `postgresql.primary.extendedConfiguration`. Also raise the memory of the PostgreSQL pod. The upstream chart gives the pod the `nano` resource preset, which has 150m of CPU and a memory limit of 192 MiB. With 100 connections open, PostgreSQL uses about 175 MiB of this limit. If many pods connect at the same time, PostgreSQL can reach the limit, and the kernel then stops a PostgreSQL process. PostgreSQL then restarts and closes all connections.
+
+```yaml
+postgresql:
+  primary:
+    extendedConfiguration: |
+      max_connections = 300
+    resources:
+      requests:
+        memory: 512Mi
+      limits:
+        memory: 1Gi
+```
+
+To change the idle time, set `global.datastore.connMaxIdleTime`, for example to `30s`. A longer time keeps more connections open between writes. The value `0s` keeps idle connections open, so then each platform-connectors pod holds one connection.

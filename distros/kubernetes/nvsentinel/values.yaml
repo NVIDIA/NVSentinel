@@ -281,6 +281,14 @@ global:
   #     # A Job that exceeds it ends Failed; raising the value does not restart it,
   #     # so delete the failed Job and run helm upgrade again.
   #     activeDeadlineSeconds: 600
+  #
+  #   # --- PostgreSQL connection pool ---
+  #   # How long a component keeps a pooled PostgreSQL connection open with no use.
+  #   # Unset, the components use 10s. Every node runs its own platform connector, so a
+  #   # long idle time holds about one PostgreSQL connection per node, and a fleet larger
+  #   # than max_connections then locks itself out. "0s" keeps idle connections open.
+  #   # See docs/configuration/postgresql-store.md#connections.
+  #   connMaxIdleTime: "10s"
 
   # Certificate rotation (MongoDB only)
   # When enabled, client certificates can be rotated without restarting pods.
