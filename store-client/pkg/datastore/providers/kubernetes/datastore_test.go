@@ -132,6 +132,7 @@ func TestCheckCRD_InstalledCRD_ChecksTheSectionOfPath(t *testing.T) {
 func TestCheckCRD_CopyOfChartCRD_FailsOnlyForMissingFieldOrUnservedVersion(t *testing.T) {
 	tests := []struct {
 		name    string
+		path    []string // nil checks spec
 		edit    func(crd *apiextensionsv1.CustomResourceDefinition)
 		wantErr string
 	}{
@@ -143,6 +144,9 @@ func TestCheckCRD_CopyOfChartCRD_FailsOnlyForMissingFieldOrUnservedVersion(t *te
 			}},
 		{name: "version not served", wantErr: "does not serve version v1alpha1",
 			edit: func(crd *apiextensionsv1.CustomResourceDefinition) { crd.Spec.Versions[0].Served = false }},
+		// The node store of fault-quarantine checks its section when Watch starts.
+		{name: "fault-quarantine state missing", path: []string{"status", "faultQuarantine"},
+			wantErr: "no field status.faultQuarantine.state", edit: dropQuarantineState},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -150,7 +154,12 @@ func TestCheckCRD_CopyOfChartCRD_FailsOnlyForMissingFieldOrUnservedVersion(t *te
 			require.NoError(t, err)
 			tt.edit(crd)
 
-			err = checkCRD(crd, "spec")
+			path := tt.path
+			if path == nil {
+				path = []string{"spec"}
+			}
+
+			err = checkCRD(crd, path...)
 			if tt.wantErr == "" {
 				assert.NoError(t, err)
 			} else {
@@ -158,6 +167,13 @@ func TestCheckCRD_CopyOfChartCRD_FailsOnlyForMissingFieldOrUnservedVersion(t *te
 			}
 		})
 	}
+}
+
+// dropQuarantineState removes state from the section of fault-quarantine in crd, as in a CRD that has no field
+// for a value that fault-quarantine writes.
+func dropQuarantineState(crd *apiextensionsv1.CustomResourceDefinition) {
+	status := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["status"]
+	delete(status.Properties["faultQuarantine"].Properties, "state")
 }
 
 // itemSchemas returns the schemas of a device entry and of a fault in the first version of crd. A change to them
@@ -205,7 +221,8 @@ func TestMissingFields_SchemaOfSpec_ReturnsPathOfEachMissingField(t *testing.T) 
 	}
 }
 
-// Ping and Close succeed. The provider keeps no event history, and its NodeStore is not implemented yet.
+// Ping and Close succeed. The provider keeps no event history, and View of its NodeStore fails until Watch
+// returns.
 func TestDataStore_EachMethod_ReturnsItsDocumentedError(t *testing.T) {
 	ds := &DataStore{client: testClient}
 	store := ds.HealthEventStore()
@@ -238,8 +255,8 @@ func TestDataStore_EachMethod_ReturnsItsDocumentedError(t *testing.T) {
 				return nil
 			})
 		}},
-		{name: "NodeStore View", want: datastore.ErrNodeStoreUnsupported, call: func(ctx context.Context) error {
-			_, err := ds.NodeStore().View(ctx, "node")
+		{name: "NodeStore View", want: datastore.ErrNotSynced, call: func(ctx context.Context) error {
+			_, err := ds.NodeStore(datastore.ConsumerFaultQuarantine).View(ctx, "node")
 			return err
 		}},
 	}
@@ -251,6 +268,31 @@ func TestDataStore_EachMethod_ReturnsItsDocumentedError(t *testing.T) {
 			} else {
 				assert.ErrorIs(t, err, tt.want)
 			}
+		})
+	}
+}
+
+// The module passes its Kubernetes client configuration, with its QPS, burst and audit log. The provider never
+// loads another configuration.
+func TestNewKubernetesDataStore_NoRESTConfig_ReturnsError(t *testing.T) {
+	ds, err := NewKubernetesDataStore(t.Context(), datastore.DataStoreConfig{Provider: datastore.ProviderKubernetes})
+	require.ErrorContains(t, err, "needs DataStoreConfig.RESTConfig")
+	assert.Nil(t, ds)
+}
+
+// The provider implements the NodeStore of fault-quarantine only.
+func TestNodeStore_OtherConsumer_IsUnsupported(t *testing.T) {
+	ds := &DataStore{client: testClient, config: testConfig}
+
+	for _, consumer := range []datastore.Consumer{"node-drainer", "fault-remediation", "unknown"} {
+		t.Run(string(consumer), func(t *testing.T) {
+			store := ds.NodeStore(consumer)
+
+			_, err := store.Watch(t.Context())
+			require.ErrorIs(t, err, datastore.ErrNodeStoreUnsupported)
+
+			_, err = store.View(t.Context(), "node")
+			require.ErrorIs(t, err, datastore.ErrNodeStoreUnsupported)
 		})
 	}
 }

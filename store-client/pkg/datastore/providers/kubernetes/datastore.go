@@ -30,7 +30,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/nvidia/nvsentinel/store-client/api/v1alpha1"
@@ -49,21 +48,21 @@ func init() {
 	datastore.RegisterProvider(datastore.ProviderKubernetes, NewKubernetesDataStore)
 }
 
-// NewKubernetesDataStore returns the kubernetes datastore. It loads the Kubernetes client configuration as
-// kubectl does: from KUBECONFIG, or from the service account of the pod.
-func NewKubernetesDataStore(_ context.Context, _ datastore.DataStoreConfig) (datastore.DataStore, error) {
-	cfg, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
-		clientcmd.NewDefaultClientConfigLoadingRules(), &clientcmd.ConfigOverrides{}).ClientConfig()
-	if err != nil {
-		return nil, fmt.Errorf("load the Kubernetes client configuration: %w", err)
+// NewKubernetesDataStore returns the kubernetes datastore. It uses cfg.RESTConfig, the Kubernetes client
+// configuration of the module. So the module sets the kubeconfig, the QPS, the burst and the audit log in one
+// place. It fails when cfg.RESTConfig is nil.
+func NewKubernetesDataStore(_ context.Context, cfg datastore.DataStoreConfig) (datastore.DataStore, error) {
+	if cfg.RESTConfig == nil {
+		return nil, errors.New("the kubernetes datastore needs DataStoreConfig.RESTConfig, " +
+			"the Kubernetes client configuration of the module")
 	}
 
-	c, err := NewClient(cfg)
+	c, err := NewClient(cfg.RESTConfig)
 	if err != nil {
 		return nil, err
 	}
 
-	return &DataStore{client: c}, nil
+	return &DataStore{client: c, config: cfg.RESTConfig}, nil
 }
 
 // NewClient returns a Kubernetes client for NodeHealth objects, Nodes and the NodeHealth CRD. It has no
@@ -90,6 +89,7 @@ func NewClient(cfg *rest.Config) (client.Client, error) {
 // DataStore is the kubernetes datastore.
 type DataStore struct {
 	client client.Client
+	config *rest.Config
 }
 
 var _ datastore.DataStore = (*DataStore)(nil)
@@ -100,10 +100,14 @@ func (d *DataStore) HealthEventStore() datastore.HealthEventStore {
 	return healthEventStore{}
 }
 
-// NodeStore returns ErrNodeStoreUnsupported from each method: Watch, View and the write methods of this
-// provider are not implemented yet.
-func (d *DataStore) NodeStore() datastore.NodeStore {
-	return datastore.UnsupportedNodeStore{}
+// NodeStore returns a new NodeStore of fault-quarantine. For another consumer, it returns a store whose methods
+// return ErrNodeStoreUnsupported.
+func (d *DataStore) NodeStore(consumer datastore.Consumer) datastore.NodeStore {
+	if consumer != datastore.ConsumerFaultQuarantine {
+		return datastore.UnsupportedNodeStore{}
+	}
+
+	return &nodeStore{client: d.client, config: d.config}
 }
 
 // Ping checks that the API server serves NodeHealth objects.
@@ -115,7 +119,8 @@ func (d *DataStore) Ping(ctx context.Context) error {
 	return nil
 }
 
-// Close does nothing: the client keeps no connection that needs closing.
+// Close does nothing. The client keeps no connection that needs closing, and the context of Watch stops the cache
+// of each NodeStore.
 func (d *DataStore) Close(context.Context) error {
 	return nil
 }
