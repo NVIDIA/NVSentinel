@@ -30,6 +30,10 @@ SH="${SH:-sh}"
 STUB_DIR="$(mktemp -d)"
 export STUB_DIR
 trap 'rm -rf "$STUB_DIR"' EXIT
+# The stub encodes types with this od, so a test that breaks od for the script doesn't
+# break the stub too (a real kubectl doesn't use od).
+STUB_OD="$(command -v od)"
+export STUB_OD
 
 # Stub kubectl: three nodes at resourceVersion 7, each with the condition types in TYPES
 # (default "Ready Old"), printed one per line as "x" + hex bytes like kubectl's
@@ -45,18 +49,36 @@ trap 'rm -rf "$STUB_DIR"' EXIT
 # stays at 7, with PATCH_ERR=invalid-moving it is that error every time and the node moves
 # to a new resourceVersion each time, with PATCH_ERR=invalid-gone it is that error and
 # the node is deleted right after it, and with PATCH_ERR=forbidden-moving it is a Forbidden
-# while the node moves to a new resourceVersion each time, and with PATCH_ERR=internal it is
-# a server error that names the node. A get fails for the nodes in GET_FAIL_NODES, with
+# while the node moves to a new resourceVersion each time, with PATCH_ERR=internal it is a
+# server error that names the node, and with PATCH_ERR=conflict-always it is a Conflict on
+# every patch. A get fails for the nodes in GET_FAIL_NODES, with
 # GET_ERR=notfound for a NotFound (silent success under --ignore-not-found, as in kubectl)
 # and a Forbidden error otherwise. With GET_WARN set, a successful get also writes a server
 # warning to stderr. NODES overrides the node list.
 cat > "$STUB_DIR/kubectl" <<'STUB'
 #!/bin/sh
+# The stub only answers the exact output formats it imitates (checked against a real
+# kubectl and API server); any other -o fails, so a changed template can't pass unnoticed.
+NODE_TEMPLATE='go-template={{.metadata.resourceVersion}}{{"\n"}}{{range .status.conditions}}{{printf "x%x" .type}}{{"\n"}}{{end}}'
+output=""
+prev=""
+for a in "$@"; do
+  [ "$prev" = "-o" ] && output=$a
+  prev=$a
+done
 case "$1" in
 get)
   if [ "$2" = "nodes" ]; then
+    if [ "$output" != 'jsonpath={.items[*].metadata.name}' ]; then
+      echo "stub: unexpected output format for get nodes: $output" >&2
+      exit 2
+    fi
     echo "${NODES:-node-a node-b node-c}"
   else
+    if [ "$output" != "$NODE_TEMPLATE" ] && [ "$output" != 'jsonpath={.metadata.resourceVersion}' ]; then
+      echo "stub: unexpected output format for get node: $output" >&2
+      exit 2
+    fi
     for n in $GET_FAIL_NODES; do
       if [ "$3" = "$n" ]; then
         if [ "$GET_ERR" = "notfound" ]; then
@@ -79,8 +101,8 @@ get)
     rv=7
     [ -e "$STUB_DIR/changed-$3" ] && rv=8
     [ -e "$STUB_DIR/moves-$3" ] && rv=$((10 + $(wc -l < "$STUB_DIR/moves-$3")))
-    case " $* " in
-      *" -o go-template="*)
+    case "$output" in
+      go-template=*)
         echo "$rv"
         if [ -n "$TYPES_RAW" ]; then
           printf '%s\n' "$TYPES_RAW"
@@ -91,7 +113,7 @@ get)
         fi | {
           [ -e "$STUB_DIR/changed-$3" ] && read -r _
           while IFS= read -r t; do
-            printf 'x%s\n' "$(printf '%b' "$t" | od -An -v -tx1 | tr -d ' \n')"
+            printf 'x%s\n' "$(printf '%b' "$t" | "$STUB_OD" -An -v -tx1 | tr -d ' \n')"
           done
         }
         ;;
@@ -124,6 +146,9 @@ patch)
           echo "The request is invalid: the server rejected our request due to an error in our request" >&2
           exit 1
         fi
+      elif [ "$PATCH_ERR" = "conflict-always" ]; then
+        echo "Error from server (Conflict): Operation cannot be fulfilled on nodes \"$n\": the object has been modified; please apply your changes to the latest version and try again" >&2
+        exit 1
       elif [ "$PATCH_ERR" = "conflict" ]; then
         if mkdir "$STUB_DIR/conflicted-$n" 2>/dev/null; then
           echo "Error from server (Conflict): Operation cannot be fulfilled on nodes \"$n\": the object has been modified; please apply your changes to the latest version and try again" >&2
@@ -262,6 +287,65 @@ if [ "$status" -ne 0 ] || ! grep -qxF "$expected" "$STUB_DIR/patches"; then
   fail "expected indexes 8, 6, 4 and 2 removed (status $status), got $(cat "$STUB_DIR/patches" 2>/dev/null)"
 fi
 
+# A missing tool fails the hook up front instead of, for tr, producing an empty list and
+# exiting 0. Each run's PATH has everything the script uses except one tool; a shell that
+# has that tool built in (some busybox builds) can't be made to miss it, so it's skipped.
+for missing in tr od; do
+  mkdir "$STUB_DIR/no-$missing"
+  for tool in awk grep od sed wc sleep tr; do
+    [ "$tool" = "$missing" ] || ln -s "$(command -v "$tool")" "$STUB_DIR/no-$missing/$tool"
+  done
+  ln -s "$STUB_DIR/kubectl" "$STUB_DIR/no-$missing/kubectl"
+  # shellcheck disable=SC2016 # expanded by the inner shell
+  if $SH -c 'PATH=$1; command -v "$2"' sh "$STUB_DIR/no-$missing" "$missing" >/dev/null 2>&1; then
+    echo "skip: $SH has a built-in $missing, so $missing can't be missing"
+    continue
+  fi
+  # resolve the shell before PATH is narrowed
+  read -r sh_cmd sh_args <<< "$SH"
+  sh_cmd=$(command -v "$sh_cmd")
+  rm -f "$STUB_DIR/patches"
+  status=0
+  # shellcheck disable=SC2086 # sh_args holds the shell's own arguments, e.g. "sh" for busybox
+  output=$(env PATH="$STUB_DIR/no-$missing" DEPRECATED_CONDITIONS="Old" "$sh_cmd" $sh_args "$SCRIPT" 2>&1) ||
+    status=$?
+  if [ "$status" -eq 0 ] || [ -e "$STUB_DIR/patches" ] || ! grep -q "Missing $missing" <<< "$output"; then
+    fail "expected exit 1 and no patch when $missing is missing (status $status)"
+  fi
+done
+
+# An od that is there but fails leaves an empty encoding, which is how an empty condition
+# type is encoded, so the hook must stop instead of removing the node's empty-type condition.
+# A shell that runs its own built-in od (some busybox builds) never uses this one, so the
+# case is skipped there.
+mkdir "$STUB_DIR/bad-od"
+printf '#!/bin/sh\necho "od: broken" >&2\nexit 1\n' > "$STUB_DIR/bad-od/od"
+chmod +x "$STUB_DIR/bad-od/od"
+# shellcheck disable=SC2016 # expanded by the inner shell
+if $SH -c 'PATH=$1; od </dev/null' sh "$STUB_DIR/bad-od" >/dev/null 2>&1; then
+  echo "skip: $SH runs its built-in od, so od can't fail"
+else
+  status=0
+  output=$(PATH="$STUB_DIR/bad-od:$PATH" TYPES_RAW='Ready
+Old
+' NODES="node-a" run_cleanup "" 2>&1) || status=$?
+  if [ "$status" -eq 0 ] || [ -e "$STUB_DIR/patches" ] || ! grep -q "Could not encode" <<< "$output"; then
+    fail "expected exit 1 and no patch when od fails (status $status), got $(cat "$STUB_DIR/patches" 2>/dev/null)"
+  fi
+fi
+
+# A configured type with a glob character is used as it is, not expanded against the files
+# in the working directory.
+mkdir "$STUB_DIR/glob" && : > "$STUB_DIR/glob/OldGlob"
+status=0
+output=$(cd "$STUB_DIR/glob" && DEPRECATED='Old*' TYPES_RAW='Ready
+Old*
+OldGlob' NODES="node-a" run_cleanup "") || status=$?
+expected='node-a [{"op":"replace","path":"/metadata/resourceVersion","value":"7"},{"op":"remove","path":"/status/conditions/1"}]'
+if [ "$status" -ne 0 ] || ! grep -qxF "$expected" "$STUB_DIR/patches"; then
+  fail "expected only index 1 (Old*) removed next to a file named OldGlob (status $status), got $(cat "$STUB_DIR/patches" 2>/dev/null)"
+fi
+
 # A configured condition type with a line break fails the hook before anything is patched.
 status=0
 output=$(DEPRECATED="Old
@@ -300,6 +384,25 @@ output=$(PATCH_ERR=internal NODES="gpu-conflict-7" run_cleanup "gpu-conflict-7")
 if [ "$status" -eq 0 ] || [ "$(grep -c '^gpu-conflict-7 ' "$STUB_DIR/patches")" -ne 1 ] ||
   grep -q "conflict persists" <<< "$output"; then
   fail "expected exit 1 after one patch for 'gpu-conflict-7' without a conflict retry (status $status)"
+fi
+
+# A Conflict on every attempt gives up after 3 patches and says so.
+status=0
+output=$(PATCH_ERR=conflict-always run_cleanup "node-b") || status=$?
+if [ "$status" -eq 0 ] || [ "$(grep -c '^node-b ' "$STUB_DIR/patches")" -ne 3 ] ||
+  ! grep -q "node-b: conflict persists after 3 attempts" <<< "$output"; then
+  fail "expected exit 1 after 3 patches for node-b and 'conflict persists' (status $status)"
+fi
+
+# A long type with a repeated 16-byte block is encoded in full (od -v), not with od's "*"
+# for repeated lines.
+long='ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOPABCDEFGHIJKLMNOP'
+status=0
+output=$(DEPRECATED="$long" TYPES_RAW="Ready
+$long" NODES="node-a" run_cleanup "") || status=$?
+expected='node-a [{"op":"replace","path":"/metadata/resourceVersion","value":"7"},{"op":"remove","path":"/status/conditions/1"}]'
+if [ "$status" -ne 0 ] || ! grep -qxF "$expected" "$STUB_DIR/patches"; then
+  fail "expected index 1 removed for a 48-byte type (status $status), got $(cat "$STUB_DIR/patches" 2>/dev/null)"
 fi
 
 # A node deleted between the get and the patch must not fail the hook.

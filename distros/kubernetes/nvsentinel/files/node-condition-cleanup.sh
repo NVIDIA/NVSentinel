@@ -23,6 +23,15 @@ if [ -z "$DEPRECATED_CONDITIONS" ]; then
   exit 0
 fi
 
+# Check every tool up front so a missing one fails before any node is touched;
+# a missing tr, for example, would leave an empty list and exit 0.
+for tool in kubectl awk grep od sed wc tr sleep; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "Missing $tool, which this hook needs"
+    exit 1
+  fi
+done
+
 # The list is comma-separated and handled one type per line below, so a line
 # break can only come from a configured value; fail before anything is patched.
 case "$DEPRECATED_CONDITIONS" in
@@ -47,7 +56,15 @@ old_ifs=$IFS
 IFS='
 '
 for condition in $conditions; do
-  hex_conditions="${hex_conditions}x$(printf '%s' "$condition" | od -An -v -tx1 | tr -d ' \n')
+  hex=$(printf '%s' "$condition" | od -An -v -tx1 | tr -d ' \n')
+  # The pipeline's status is tr's, so a failing od only shows as an empty result.
+  # It must stop here: a bare "x" is how an empty condition type is encoded, so
+  # it would match (and remove) empty-type conditions instead of these types.
+  if [ -z "$hex" ]; then
+    echo "Could not encode the condition types (does the image have od?)"
+    exit 1
+  fi
+  hex_conditions="${hex_conditions}x${hex}
 "
 done
 IFS=$old_ifs
