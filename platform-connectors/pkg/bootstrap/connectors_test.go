@@ -40,9 +40,12 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/platform-connectors/pkg/connectors"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/connectors/kubernetes"
+	"github.com/nvidia/nvsentinel/platform-connectors/pkg/connectors/nodehealth"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/ringbuffer"
 )
 
@@ -146,6 +149,98 @@ func TestBuildConnectors_SinkSettings(t *testing.T) {
 	require.Len(t, direct.Set, 1)
 
 	direct.Shutdown(ctx)
+}
+
+// TestBuildConnectors_InvalidKubernetesStoreSettings_ReturnsError: Kubernetes
+// mode runs without a database, so the Kubernetes store connector next to a
+// database store connector is refused before either connects. The connector
+// needs its retry count and copy idle time.
+func TestBuildConnectors_InvalidKubernetesStoreSettings_ReturnsError(t *testing.T) {
+	const kubernetesStore = "enableKubernetesStorePlatformConnector"
+
+	tests := []struct {
+		name    string
+		raw     map[string]any
+		wantErr string
+	}{
+		{
+			name:    "with the MongoDB store connector",
+			raw:     map[string]any{kubernetesStore: "true", "enableMongoDBStorePlatformConnector": "true"},
+			wantErr: "Kubernetes mode runs without a database",
+		},
+		{
+			name:    "with the PostgreSQL store connector",
+			raw:     map[string]any{kubernetesStore: "true", "enablePostgresDBStorePlatformConnector": "true"},
+			wantErr: "Kubernetes mode runs without a database",
+		},
+		{
+			name:    "no retry count",
+			raw:     map[string]any{kubernetesStore: "true"},
+			wantErr: "StoreConnectorMaxRetries",
+		},
+		{
+			name:    "no copy idle time",
+			raw:     map[string]any{kubernetesStore: "true", "StoreConnectorMaxRetries": json.Number("3")},
+			wantErr: "KubernetesStoreCopyIdleTime",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := BuildConnectors(context.Background(), tt.raw, k8sSettings, Options{}, ConnectorOptions{})
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
+// TestBuildConnectors_KubernetesStore_QueuedAndDirect: the Kubernetes store
+// connector is BeforeDedup, not a member of the set, because it gets its own
+// batch from before the deduplication stage. Direct, BeforeDedup is the
+// connector itself, never wrapped as best effort, so a failed write fails the
+// batch. Queued, BeforeDedup is its ring buffer.
+func TestBuildConnectors_KubernetesStore_QueuedAndDirect(t *testing.T) {
+	testEnv := &envtest.Environment{
+		CRDDirectoryPaths: []string{filepath.Join("..", "..", "..", "distros", "kubernetes", "nvsentinel", "charts",
+			"k8s-datastore", "crds", "healthevents.dgxc.nvidia.com_nodehealths.yaml")},
+		ErrorIfCRDPathMissing: true,
+	}
+	_, err := testEnv.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, testEnv.Stop()) })
+
+	user, err := testEnv.AddUser(envtest.User{Name: "platform-connector", Groups: []string{"system:masters"}}, nil)
+	require.NoError(t, err)
+	kubeconfig, err := user.KubeConfig()
+	require.NoError(t, err)
+
+	path := filepath.Join(t.TempDir(), "kubeconfig")
+	require.NoError(t, os.WriteFile(path, kubeconfig, 0o600))
+
+	raw := map[string]any{
+		"enableKubernetesStorePlatformConnector": "true",
+		"StoreConnectorMaxRetries":               json.Number("3"),
+		"KubernetesStoreCopyIdleTime":            "10m",
+	}
+
+	tests := []struct {
+		name        string
+		mode        ConnectorOptions
+		beforeDedup connectors.Connector
+	}{
+		{name: "direct", mode: ConnectorOptions{BestEffortTimeout: time.Second}, beforeDedup: &nodehealth.Connector{}},
+		{name: "queued", mode: ConnectorOptions{Queued: true}, beforeDedup: &ringbuffer.RingBuffer{}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			built, err := BuildConnectors(t.Context(), raw, k8sSettings, Options{KubeconfigPath: path}, tt.mode)
+			require.NoError(t, err)
+			defer built.Shutdown(context.Background())
+
+			require.Empty(t, built.Set)
+			require.IsType(t, tt.beforeDedup, built.BeforeDedup)
+		})
+	}
 }
 
 // failing is a connector whose every batch fails.

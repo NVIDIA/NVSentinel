@@ -70,14 +70,27 @@ func (c *Client) Evaluate(ctx context.Context, r verdict.Request) (*verdict.Verd
 
 	if err := c.conn.Invoke(ctx, s.method, req, resp); err != nil {
 		// NVHV may have been replaced by a version with another schema.
-		c.mu.Lock()
-		c.schema = nil
-		c.mu.Unlock()
+		c.forgetSchema()
 
 		return nil, fmt.Errorf("failed to call NVHV %s: %w", s.method, err)
 	}
 
-	return s.decode(resp.ProtoReflect()), nil
+	v, err := s.decode(resp.ProtoReflect())
+	if err != nil {
+		// A value the schema does not have: NVHV may have changed, so the next
+		// poll reads the schema again.
+		c.forgetSchema()
+
+		return nil, fmt.Errorf("failed to read the verdict of NVHV: %w", err)
+	}
+
+	return v, nil
+}
+
+func (c *Client) forgetSchema() {
+	c.mu.Lock()
+	c.schema = nil
+	c.mu.Unlock()
 }
 
 func (c *Client) loadSchema(ctx context.Context) (*schema, error) {
