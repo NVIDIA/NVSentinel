@@ -236,6 +236,9 @@ func (s *nodeStore) View(ctx context.Context, node string) (*datastore.NodeView,
 		return nil, datastore.ErrNotSynced
 	}
 
+	// View loads the reply before the cache read. A delete report during the read drops the entry, but the read can
+	// still return the older version of the object.
+	entry, kept := s.written.Load(node)
 	obj := &v1alpha1.NodeHealth{}
 
 	err := c.Get(ctx, client.ObjectKey{Name: node}, obj)
@@ -249,7 +252,7 @@ func (s *nodeStore) View(ctx context.Context, node string) (*datastore.NodeView,
 		return nil, fmt.Errorf("read the NodeHealth object of node %s from the cache: %w", node, err)
 	}
 
-	if entry, ok := s.written.Load(node); ok {
+	if kept {
 		if w := entry.(*v1alpha1.NodeHealth); w.UID == obj.UID && newer(w.ResourceVersion, obj.ResourceVersion) {
 			obj = w // the cache lags a write of this store; viewOf copies each value, so the view never changes w
 		} else {

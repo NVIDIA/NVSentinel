@@ -294,6 +294,48 @@ func TestRun_WatchCloses_ReturnsErrorOnlyWithLiveContext(t *testing.T) {
 	}
 }
 
+// When the watch stops while ctx is live, Run cancels the running pass and returns the error. A node in the queue
+// then gets no pass, because no change reaches the consumer after that.
+func TestRun_WatchCloses_CancelsTheRunningPass(t *testing.T) {
+	t.Parallel()
+
+	started := make(chan struct{})
+	passes := make(chan string, 2)
+	l := testLoop(func(ctx context.Context, node string) (time.Duration, error) {
+		passes <- node
+
+		if node == nodeA {
+			close(started)
+			<-ctx.Done() // waits until Run cancels the pass
+		}
+
+		return 0, nil
+	})
+	l.Add(nodeA)
+
+	nodes := make(chan string)
+	done := make(chan error, 1)
+
+	go func() { done <- l.Run(t.Context(), nodes) }()
+
+	require.Eventually(t, isClosed(started), eventuallyTimeout, pollInterval)
+	l.Add(nodeB) // waits in the queue when the watch stops
+	close(nodes)
+
+	require.Eventually(t, func() bool { return len(done) > 0 }, eventuallyTimeout, pollInterval,
+		"Run did not cancel the running pass")
+	require.EqualError(t, <-done, fmt.Sprintf("%s: the node watch stopped", testService))
+
+	close(passes)
+
+	var got []string
+	for node := range passes {
+		got = append(got, node)
+	}
+
+	require.Equal(t, []string{nodeA}, got, "a node in the queue got a pass after the watch stopped")
+}
+
 // The test does not run in parallel, because it replaces the default registry. Fault-quarantine passes a nil
 // registerer, which means the default registry.
 func TestMetrics_QueueLengthAndOldestWait_CountOnlyReadyNodes(t *testing.T) {

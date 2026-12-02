@@ -332,13 +332,19 @@ func TestHandler_ObjectDeleted_DropsOnlyTheEntryOfThatObject(t *testing.T) {
 	}
 }
 
-// staleCache is a cache that lags the API server: each Get returns a copy of stale.
+// staleCache is a cache that lags the API server: each Get returns a copy of stale. Each Get first calls during, if
+// it is set.
 type staleCache struct {
 	crcache.Cache
-	stale *v1alpha1.NodeHealth
+	stale  *v1alpha1.NodeHealth
+	during func()
 }
 
 func (c staleCache) Get(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+	if c.during != nil {
+		c.during()
+	}
+
 	c.stale.DeepCopyInto(obj.(*v1alpha1.NodeHealth))
 
 	return nil
@@ -384,6 +390,18 @@ func TestView_CacheLagsOwnWrite_ShowsTheWrite(t *testing.T) {
 
 		return err == nil && current.Version == got.Version && !kept
 	}, 10*time.Second, 20*time.Millisecond, "View drops the reply of the write when the cache has the write")
+
+	// The informer can report a delete while View reads the cache. The report drops the reply, but the read still
+	// returns the older version. View loads the reply before the read, so it still returns the write.
+	current, err := store.View(t.Context(), node)
+	require.NoError(t, err)
+
+	store.cache = staleCache{Cache: live, stale: get(t, node), during: func() { store.forget(get(t, node)) }}
+	require.NoError(t, store.RequestReportAgain(t.Context(), current, current.Latest))
+
+	read, err := store.View(t.Context(), node)
+	require.NoError(t, err)
+	assert.Equal(t, current, read, "View keeps the write when a delete report comes during the cache read")
 }
 
 // A cache that stops while the context of the consumer is live cancels the context of forward. The channel then

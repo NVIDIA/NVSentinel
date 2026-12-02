@@ -105,15 +105,18 @@ func (l *Loop) Add(node string) {
 }
 
 // Run adds each node name from nodes to the queue. It runs the passes until ctx ends. Then it stops the queue and
-// returns after the running pass. If nodes closes while ctx is live, Run returns an error, because no change reaches
-// the consumer after that. Call Run once.
+// returns after the running pass. If nodes closes while ctx is live, Run cancels the running pass and returns an
+// error, because no change reaches the consumer after that. The nodes in the queue then get no pass. Call Run once.
 func (l *Loop) Run(ctx context.Context, nodes <-chan string) error {
 	var worker sync.WaitGroup
 	defer worker.Wait()
-	defer l.queue.ShutDown() // runs first, so that the worker leaves Get
+	defer l.queue.ShutDown() // runs second, so that the worker leaves Get
+
+	passCtx, cancel := context.WithCancel(ctx)
+	defer cancel() // runs first, so that the running pass ends and the worker starts no other pass
 
 	worker.Go(func() {
-		for l.processNext(ctx) {
+		for l.processNext(passCtx) {
 		}
 	})
 
