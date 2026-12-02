@@ -91,6 +91,8 @@ kubectl -n nvsentinel rollout status deployment/fault-quarantine --timeout=180s
 
 On a normal `RESUME` startup, fault-quarantine queries the datastore for processable health events that do not have a quarantine status. It replays these health events before it consumes live health events. Fault-quarantine suppresses a health event only when later health events together cover every check, entity, and error-code scope that the health event can change. Thus, only a later check-wide health event can suppress a check-wide health event. This conservative rule prevents old failures or recoveries from temporarily overwriting a newer node state.
 
+A health event gets no quarantine status if fault-quarantine cannot update the node for it, for example after an API server error. This includes a healthy health event when the node update that removes its check or ends the quarantine fails. The node stays quarantined until the next startup replays the health event.
+
 For each replayed health event, recovery uses one current snapshot of the node from the API server. It does not use the informer cache. The live watcher opens first, so health events inserted during recovery stay queued for normal processing.
 
 Skipped, invalid, and superseded documents receive a terminal fault-quarantine recovery marker in their status. The detailed result stays available through the recovery metric. Successful quarantine updates already carry a terminal quarantine status. Later scans exclude both forms. Normal recovery does not advance a wall-clock checkpoint, because event creation time and datastore insertion order can differ.
