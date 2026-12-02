@@ -16,6 +16,7 @@ package nvhvclient
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -76,32 +77,53 @@ func newSchema(files *protoregistry.Files) (*schema, error) {
 	return s, nil
 }
 
-// bind looks the fields up, stopping at the first problem.
-func (s *schema) bind() error {
-	var err error
+// fieldFinder looks fields up and keeps the first problem; after one, it finds
+// nothing more.
+type fieldFinder struct {
+	err error
+}
 
-	requireField := func(md protoreflect.MessageDescriptor, name string, kind protoreflect.Kind, list bool) protoreflect.FieldDescriptor {
-		if err != nil {
-			return nil
-		}
-
-		fd := md.Fields().ByName(protoreflect.Name(name))
-		if fd == nil || fd.Kind() != kind || fd.IsList() != list || fd.IsMap() {
-			err = fmt.Errorf("%w: %s.%s must be a %s field, repeated: %t", ErrIncompatibleSchema, md.FullName(), name, kind, list)
-
-			return nil
-		}
-
-		return fd
+// require returns the named field if it has the given kind and is repeated
+// exactly when list is true.
+func (f *fieldFinder) require(
+	md protoreflect.MessageDescriptor, name string, kind protoreflect.Kind, list bool,
+) protoreflect.FieldDescriptor {
+	if f.err != nil {
+		return nil
 	}
 
-	s.xidFrom = requireField(s.request, "xid_from", protoreflect.Int64Kind, false)
-	s.xidTo = requireField(s.request, "xid_to", protoreflect.Int64Kind, false)
-	s.version = requireField(s.response, "schema_version", protoreflect.StringKind, false)
-	s.results = requireField(s.response, "check_results", protoreflect.MessageKind, true)
+	fd := md.Fields().ByName(protoreflect.Name(name))
+	if fd == nil || fd.Kind() != kind || fd.IsList() != list || fd.IsMap() {
+		f.err = fmt.Errorf("%w: %s.%s must be a %s field, repeated: %t",
+			ErrIncompatibleSchema, md.FullName(), name, kind, list)
 
-	if err != nil {
-		return err
+		return nil
+	}
+
+	return fd
+}
+
+// bind looks the fields up, stopping at the first problem.
+func (s *schema) bind() error {
+	for _, step := range []func() error{s.bindVerdict, s.bindCheck, s.bindAction, s.checkSeverities, s.bindValue} {
+		if err := step(); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// bindVerdict finds the request's Xid window and the reply's top-level fields.
+func (s *schema) bindVerdict() error {
+	f := &fieldFinder{}
+	s.xidFrom = f.require(s.request, "xid_from", protoreflect.Int64Kind, false)
+	s.xidTo = f.require(s.request, "xid_to", protoreflect.Int64Kind, false)
+	s.version = f.require(s.response, "schema_version", protoreflect.StringKind, false)
+	s.results = f.require(s.response, "check_results", protoreflect.MessageKind, true)
+
+	if f.err != nil {
+		return f.err
 	}
 
 	// The two bounds are set independently. In a real oneof, setting one would
@@ -113,42 +135,93 @@ func (s *schema) bind() error {
 		}
 	}
 
+	return nil
+}
+
+// bindCheck finds the fields of one check result.
+func (s *schema) bindCheck() error {
+	f := &fieldFinder{}
 	cm := s.results.Message()
 	s.check = checkFields{
-		id:       requireField(cm, "check_id", protoreflect.StringKind, false),
-		severity: requireField(cm, "severity", protoreflect.EnumKind, false),
-		category: requireField(cm, "category", protoreflect.EnumKind, false),
-		skipped:  requireField(cm, "skipped", protoreflect.BoolKind, false),
-		messages: requireField(cm, "messages", protoreflect.StringKind, true),
-		action:   requireField(cm, "recommended_action", protoreflect.MessageKind, false),
-		entities: requireField(cm, "affected_entities", protoreflect.StringKind, true),
+		id:       f.require(cm, "check_id", protoreflect.StringKind, false),
+		severity: f.require(cm, "severity", protoreflect.EnumKind, false),
+		category: f.require(cm, "category", protoreflect.EnumKind, false),
+		skipped:  f.require(cm, "skipped", protoreflect.BoolKind, false),
+		messages: f.require(cm, "messages", protoreflect.StringKind, true),
+		action:   f.require(cm, "recommended_action", protoreflect.MessageKind, false),
+		entities: f.require(cm, "affected_entities", protoreflect.StringKind, true),
 	}
 
-	if err != nil {
+	if f.err != nil {
+		return f.err
+	}
+
+	if err := requireEnumValue(s.check.category, verdict.CategoryXid); err != nil {
 		return err
 	}
 
-	s.check.observed = cm.Fields().ByName("observed_values")
-	if s.check.observed == nil || !s.check.observed.IsMap() || s.check.observed.MapValue().Kind() != protoreflect.MessageKind {
+	observed := cm.Fields().ByName("observed_values")
+	if observed == nil || !observed.IsMap() || observed.MapValue().Kind() != protoreflect.MessageKind {
 		return fmt.Errorf("%w: %s.observed_values must be a map of messages", ErrIncompatibleSchema, cm.FullName())
 	}
 
+	s.check.observed = observed
+
+	return nil
+}
+
+// bindAction finds the fields of a check's recommended action.
+func (s *schema) bindAction() error {
+	f := &fieldFinder{}
 	am := s.check.action.Message()
 	s.action = actionFields{
-		state: requireField(am, "operational_state", protoreflect.EnumKind, false),
-		steps: requireField(am, "remediation_actions", protoreflect.StringKind, true),
+		state: f.require(am, "operational_state", protoreflect.EnumKind, false),
+		steps: f.require(am, "remediation_actions", protoreflect.StringKind, true),
 	}
 
-	if err != nil {
-		return err
+	if f.err != nil {
+		return f.err
 	}
+
+	return requireEnumValue(s.action.state, verdict.StateMonitor)
+}
+
+// requireEnumValue checks that an enum the monitor's rules depend on still has
+// the named value, so a renamed one is reported at the first poll instead of
+// changing what the monitor does.
+func requireEnumValue(fd protoreflect.FieldDescriptor, name string) error {
+	if fd.Enum().Values().ByName(protoreflect.Name(name)) == nil {
+		return fmt.Errorf("%w: %s enum has no %s", ErrIncompatibleSchema, fd.Enum().FullName(), name)
+	}
+
+	return nil
+}
+
+// checkSeverities checks that the severity enum has exactly the severities the
+// monitor knows, besides its zero value. A severity NVHV adds is reported at
+// the first poll, not misread as a result that says nothing.
+func (s *schema) checkSeverities() error {
+	values := s.check.severity.Enum().Values()
 
 	for _, name := range verdict.Severities {
-		if s.check.severity.Enum().Values().ByName(protoreflect.Name(name)) == nil {
+		if values.ByName(protoreflect.Name(name)) == nil {
 			return fmt.Errorf("%w: severity enum has no %s", ErrIncompatibleSchema, name)
 		}
 	}
 
+	for i := range values.Len() {
+		v := values.Get(i)
+		if v.Number() != 0 && !slices.Contains(verdict.Severities, verdict.Severity(v.Name())) {
+			return fmt.Errorf("%w: severity enum has %s, which the monitor does not know",
+				ErrIncompatibleSchema, v.Name())
+		}
+	}
+
+	return nil
+}
+
+// bindValue finds string_value in the message of an observed value.
+func (s *schema) bindValue() error {
 	// A value without string_value just has no observed strings. If it has one,
 	// it must be a plain string: reading another type as a string would turn
 	// a number into text without any error.
@@ -161,23 +234,37 @@ func (s *schema) bind() error {
 }
 
 // decode reads a reply into plain verdict values.
-func (s *schema) decode(m protoreflect.Message) *verdict.Verdict {
+func (s *schema) decode(m protoreflect.Message) (*verdict.Verdict, error) {
 	v := &verdict.Verdict{SchemaVersion: m.Get(s.version).String()}
 
 	list := m.Get(s.results).List()
 	for i := range list.Len() {
-		v.Results = append(v.Results, s.decodeResult(list.Get(i).Message()))
+		r, err := s.decodeResult(list.Get(i).Message())
+		if err != nil {
+			return nil, err
+		}
+
+		v.Results = append(v.Results, r)
 	}
 
-	return v
+	return v, nil
 }
 
-func (s *schema) decodeResult(m protoreflect.Message) verdict.Result {
+// decodeResult reads one check result. A severity the monitor does not know,
+// such as an unset one or a number missing from the enum, fails the whole
+// reply: dropping the result could lose an Xid for good.
+func (s *schema) decodeResult(m protoreflect.Message) (verdict.Result, error) {
 	c := s.check
+
+	sev := verdict.Severity(enumName(m, c.severity))
+	if !slices.Contains(verdict.Severities, sev) {
+		return verdict.Result{}, fmt.Errorf("%w: check %s has severity %s, which the monitor does not know",
+			ErrIncompatibleSchema, m.Get(c.id).String(), sev)
+	}
 
 	r := verdict.Result{
 		CheckID:          m.Get(c.id).String(),
-		Severity:         verdict.Severity(enumName(m, c.severity)),
+		Severity:         sev,
 		Category:         enumName(m, c.category),
 		Skipped:          m.Get(c.skipped).Bool(),
 		Messages:         stringList(m.Get(c.messages).List()),
@@ -191,7 +278,7 @@ func (s *schema) decodeResult(m protoreflect.Message) verdict.Result {
 		r.RemediationActions = stringList(am.Get(s.action.steps).List())
 	}
 
-	return r
+	return r, nil
 }
 
 // observedStrings keeps the observed values that are strings.
