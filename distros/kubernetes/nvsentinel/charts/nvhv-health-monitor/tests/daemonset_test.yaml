@@ -32,8 +32,6 @@ tests:
       - equal:
           path: spec.template.spec.initContainers[1].restartPolicy
           value: Always
-      - exists:
-          path: spec.template.spec.initContainers[1].startupProbe.exec
       - lengthEqual:
           path: spec.template.spec.containers
           count: 1
@@ -156,7 +154,6 @@ tests:
             - name: host-root
               mountPath: /host
               readOnly: true
-              recursiveReadOnly: Enabled
       - equal:
           path: spec.template.spec.initContainers[1].securityContext
           value:
@@ -171,4 +168,13 @@ tests:
             name: host-root
             mountPath: /host
             readOnly: true
-            recursiveReadOnly: Enabled
+
+  - it: sets pod SELinux options from global.seLinuxOptions
+    set:
+      global.seLinuxOptions:
+        type: spc_t
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext.seLinuxOptions
+          value:
+            type: spc_t

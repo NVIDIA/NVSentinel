@@ -40,6 +40,11 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- with ((.Values.global).seLinuxOptions) }}
+      securityContext:
+        seLinuxOptions:
+          {{- toYaml . | nindent 10 }}
+      {{- end }}
       {{- if (.Values.global).gpuDraEnabled }}
       resourceClaims:
         - name: gpus
@@ -73,7 +78,8 @@ spec:
             - name: nvhv-state-vol
               mountPath: /var/lib/nvhv-health-monitor
         # NVHV as a native sidecar: an init container with restartPolicy: Always,
-        # so the monitor starts only after NVHV listens on loopback.
+        # which Kubernetes restarts on its own. No startup probe, so the monitor
+        # starts even if NVHV never listens, and sends NVHVUnreachable.
         - name: nvhv
           restartPolicy: Always
           image: {{ include "nvhv-health-monitor.nvhvImage" . | quote }}
@@ -101,19 +107,9 @@ spec:
             - name: journalctl-shim
               mountPath: /opt/nvhv/bin
               readOnly: true
-            # Recursive: the host's /proc, /sys and /run under /host are read-only too.
             - name: host-root
               mountPath: /host
               readOnly: true
-              recursiveReadOnly: Enabled
-          startupProbe:
-            exec:
-              command:
-                - bash
-                - -c
-                - exec 3<>/dev/tcp/127.0.0.1/{{ .Values.nvhv.port }}
-            periodSeconds: 2
-            failureThreshold: 30
           securityContext:
             {{- toYaml .Values.nvhv.securityContext | nindent 12 }}
           resources:
