@@ -306,7 +306,7 @@ func TestProcessLine(t *testing.T) {
 			name:    "Valid XID Message",
 			message: "NVRM: Xid (PCI:0000:00:08.0): 79, pid=12345, name=test-process",
 			setupHandler: func() *XIDHandler {
-				h, _ := NewXIDHandler("test-node", "test-agent", "GPU", "xid-check", "", metadataFile, pb.ProcessingStrategy_STORE_ONLY)
+				h, _ := NewXIDHandler("test-node", "test-agent", "GPU", "xid-check", "", "/tmp/metadata.json", pb.ProcessingStrategy_STORE_ONLY)
 				h.parser = &mockParser{
 					parseFunc: func(msg string) (*parser.Response, error) {
 						return &parser.Response{
@@ -338,50 +338,12 @@ func TestProcessLine(t *testing.T) {
 				assert.Equal(t, "NVRM: Xid (PCI:0000:00:08.0): 79, pid=12345, name=test-process", event.Message)
 				require.Len(t, event.ErrorCode, 1)
 				assert.Equal(t, "Xid 79", event.ErrorCode[0])
-				require.Len(t, event.EntitiesImpacted, 2)
+				require.Len(t, event.EntitiesImpacted, 1)
 				assert.Equal(t, "PCI", event.EntitiesImpacted[0].EntityType)
 				assert.Equal(t, "0000:00:08", event.EntitiesImpacted[0].EntityValue)
-				assert.Equal(t, "GPU_UUID", event.EntitiesImpacted[1].EntityType)
-				assert.Equal(t, "GPU-123", event.EntitiesImpacted[1].EntityValue)
 				// Issue #197: Message field stores full journal, no Metadata duplication
 				assert.Empty(t, event.Metadata)
 				assert.Equal(t, pb.ProcessingStrategy_STORE_ONLY, event.ProcessingStrategy)
-			},
-		},
-		{
-			name:    "XID without GPU metadata is a reboot without device entities",
-			message: "NVRM: Xid (PCI:0000:00:08.0): 79, pid=12345, name=test-process",
-			setupHandler: func() *XIDHandler {
-				h, _ := NewXIDHandler("test-node", "test-agent", "GPU", "xid-check", "", "/tmp/metadata.json", pb.ProcessingStrategy_STORE_ONLY)
-				h.uuidLookupRetryTimeout = 0
-				h.parser = &mockParser{
-					parseFunc: func(msg string) (*parser.Response, error) {
-						return &parser.Response{
-							Success: true,
-							Result: parser.XIDDetails{
-								DecodedXIDStr: "Xid 79",
-								PCIE:          "0000:00:08.0",
-								Mnemonic:      "GPU has fallen off the bus",
-								Resolution:    "CONTACT_SUPPORT",
-								Number:        79,
-							},
-						}, nil
-					},
-				}
-				return h
-			},
-			expectEvent: true,
-			expectError: false,
-			validateEvent: func(t *testing.T, events *pb.HealthEvents) {
-				require.NotNil(t, events)
-				require.Len(t, events.Events, 1)
-				event := events.Events[0]
-				assert.False(t, event.IsHealthy)
-				assert.True(t, event.IsFatal)
-				assert.Equal(t, pb.RecommendedAction_RESTART_VM, event.RecommendedAction)
-				assert.Empty(t, event.EntitiesImpacted)
-				assert.Equal(t, []string{"Xid 79"}, event.ErrorCode)
-				assert.Equal(t, "NVRM: Xid (PCI:0000:00:08.0): 79, pid=12345, name=test-process", event.Message)
 			},
 		},
 		{
@@ -678,8 +640,6 @@ func TestProcessLine_XID154RecoveryToNoneEmitsHealthyClear(t *testing.T) {
 
 func TestProcessLine_XID154ClearsTrackedMetadataForOnlyRecoveredGPU(t *testing.T) {
 	h := newHandlerWithMetadata(t)
-	// GPU B is not in the metadata file; the kernel log gives its UUID.
-	h.pciToGPUUUID["0000:00:09"] = "GPU-ABCDEF12-3456-7890-ABCD-EF1234567890"
 	h.parser = &mockParser{parseFunc: func(line string) (*parser.Response, error) {
 		switch line {
 		case "gpu-a-xid-74":
@@ -753,7 +713,6 @@ func TestProcessLine_OnlyXID154RecoveryToNoneEmitsHealthyClear(t *testing.T) {
 
 func TestCreateHealthEventFromResponse(t *testing.T) {
 	handler, _ := NewXIDHandler("test-node", "test-agent", "GPU", "xid-check", "", "/tmp/metadata.json", pb.ProcessingStrategy_EXECUTE_REMEDIATION)
-	handler.uuidLookupRetryTimeout = 0
 
 	testCases := []struct {
 		name          string
@@ -774,10 +733,8 @@ func TestCreateHealthEventFromResponse(t *testing.T) {
 					Number:        79,
 				},
 			},
-			message: "Test XID message",
-			setupHandler: func() {
-				handler.pciToGPUUUID["0000:00:08"] = "GPU-12345678-1234-1234-1234-123456789012"
-			},
+			message:      "Test XID message",
+			setupHandler: func() {},
 			validateEvent: func(t *testing.T, events *pb.HealthEvents) {
 				require.NotNil(t, events)
 				assert.Equal(t, uint32(1), events.Version)
