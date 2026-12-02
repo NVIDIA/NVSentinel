@@ -104,18 +104,15 @@ def boot_time(proc_stat: str = "/proc/stat") -> float | None:
     return None
 
 
-def written_since_boot(path: str, booted_at: float | None) -> bool:
-    """True when the file at path was written after the host booted.
+def written_since_boot(mtime: float | None, booted_at: float | None) -> bool:
+    """True when a file with modification time mtime was written after the host booted.
 
     The GPU metadata file stays on the node across a reboot, so until it is
     written again it can still name the GPUs of the previous boot.
     """
-    if booted_at is None:
+    if mtime is None or booted_at is None:
         return False
-    try:
-        return os.stat(path).st_mtime >= booted_at
-    except OSError:
-        return False
+    return mtime >= booted_at
 
 
 def load(path: str) -> dict[str, GpuRecord] | None:

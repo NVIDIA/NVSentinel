@@ -94,11 +94,14 @@ class MetadataReader:
         # _version_of() for the copy read last, whether it parsed or not.
         self._file_version: Optional[tuple[int, int, int, int]] = None
         self._pinned = 0
+        # st_mtime_ns of the copy in self._metadata, or None when no copy parsed.
+        self._metadata_mtime_ns: Optional[int] = None
 
     @property
-    def path(self) -> str:
-        """The path of the GPU metadata JSON file."""
-        return self._path
+    def metadata_mtime(self) -> Optional[float]:
+        """The modification time of the copy that lookups use, in seconds, or None when no copy parsed."""
+        with self._lock:
+            return None if self._metadata_mtime_ns is None else self._metadata_mtime_ns / 1e9
 
     @contextlib.contextmanager
     def pinned(self) -> Iterator[None]:
@@ -146,6 +149,7 @@ class MetadataReader:
                 chassis = metadata.get("chassis_serial")
                 reloaded = self._loaded
                 self._metadata = metadata
+                self._metadata_mtime_ns = version[3]
                 self._file_version = version
                 self._loaded = True
                 self._missing_warned = False
@@ -166,6 +170,7 @@ class MetadataReader:
                     # Keep the copy read before; metadata-collector never deletes the file.
                     return
                 self._metadata = {}
+                self._metadata_mtime_ns = None
                 # Intentionally do NOT set self._loaded = True, so the next access retries.
                 return
             except OSError as e:
@@ -178,6 +183,7 @@ class MetadataReader:
                     self._unreadable_warned = True
                 if not self._loaded:
                     self._metadata = {}
+                    self._metadata_mtime_ns = None
                 return
             except Exception as e:
                 # Handles JSON decode errors, a copy with the wrong shape, etc. The version
@@ -190,6 +196,7 @@ class MetadataReader:
                     return
                 log.error(f"Error loading metadata from {self._path}: {e}")
                 self._metadata = {}
+                self._metadata_mtime_ns = None
 
     def get_gpu_uuid(self, gpu_id: int) -> Optional[str]:
         """Get GPU UUID by DCGM GPU ID.

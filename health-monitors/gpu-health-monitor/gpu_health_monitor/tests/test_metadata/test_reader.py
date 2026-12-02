@@ -85,6 +85,22 @@ def test_lazy_loading(metadata_file):
     assert uuid == "GPU-00000000-0000-0000-0000-000000000000"
 
 
+def test_metadata_mtime_is_the_pinned_copy(metadata_file, sample_metadata):
+    """metadata_mtime is the time of the copy that lookups use, not of the file on disk."""
+    reader = MetadataReader(metadata_file)
+    assert reader.metadata_mtime is None
+
+    os.utime(metadata_file, (1000, 1000))
+    with reader.pinned():
+        with open(metadata_file + ".new", "w") as f:
+            json.dump(sample_metadata, f)
+        os.replace(metadata_file + ".new", metadata_file)
+        assert reader.metadata_mtime == 1000.0
+
+    reader.get_gpu_uuid(0)
+    assert reader.metadata_mtime != 1000.0
+
+
 def test_get_gpu_uuid_found(metadata_file):
     """Test successful GPU UUID lookup."""
     reader = MetadataReader(metadata_file)

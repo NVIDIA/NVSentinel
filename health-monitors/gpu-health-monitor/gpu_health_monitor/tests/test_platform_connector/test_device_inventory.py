@@ -147,19 +147,16 @@ class TestBootTime(unittest.TestCase):
                 self.assertEqual(device_inventory.boot_time(self.path), want)
 
     def test_written_since_boot(self) -> None:
-        with open(self.path, "w") as f:
-            f.write("{}")
-        os.utime(self.path, (1000, 1000))
         cases = {
-            "written after boot": (999.0, True),
-            "written at boot": (1000.0, True),
-            "written before boot": (1001.0, False),
-            "unknown boot time": (None, False),
+            "written after boot": (1000.0, 999.0, True),
+            "written at boot": (1000.0, 1000.0, True),
+            "written before boot": (1000.0, 1001.0, False),
+            "unknown boot time": (1000.0, None, False),
+            "no parsed copy": (None, 999.0, False),
         }
-        for name, (booted_at, want) in cases.items():
+        for name, (mtime, booted_at, want) in cases.items():
             with self.subTest(name):
-                self.assertEqual(device_inventory.written_since_boot(self.path, booted_at), want)
-        self.assertFalse(device_inventory.written_since_boot(os.path.join(self.dir.name, "missing"), 0.0))
+                self.assertEqual(device_inventory.written_since_boot(mtime, booted_at), want)
 
 
 def _metadata(gpus: list[GpuRecord]) -> dict[str, Any]:
@@ -267,6 +264,22 @@ class TestProcessorInventory(unittest.TestCase):
         self.assertEqual(old[0].checkName, "GpuPcieWatch")
         self.assertGreater(events.index(old[0]), 0)
         self.assertEqual(device_inventory.load(self.inventory_path), {new_gpu.uuid: new_gpu})
+
+    def test_replaced_gpu_recovers_field_checks_absent_from_the_poll(self) -> None:
+        device_inventory.save(self.inventory_path, {A0.uuid: A0})
+        new_gpu = GpuRecord(uuid="GPU-cccc", index="0", pci="0000:17:00.0")
+        processor = self._processor([new_gpu])
+
+        processor.health_event_occurred(self._poll(), [0])
+
+        recovered_checks = {
+            event.checkName
+            for batch in self.sent
+            for event in batch
+            if event.isHealthy and self._entities(event) == A0.entities()
+        }
+        for watch_name in platform_connector.GPU_ONLY_FIELD_HEALTH_WATCHES:
+            self.assertIn(processor._convert_dcgm_watch_name_to_check_name(watch_name), recovered_checks)
 
     def test_moved_gpu_clears_its_stored_entities(self) -> None:
         device_inventory.save(self.inventory_path, {A0.uuid: A0, B1.uuid: B1})

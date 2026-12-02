@@ -1135,7 +1135,7 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
         if current is None:
             log.warning("GPU metadata lacks a UUID or PCI address; comparing the GPU inventory on a later poll")
             return None
-        if not device_inventory.written_since_boot(self._metadata_reader.path, self._boot_time):
+        if not device_inventory.written_since_boot(self._metadata_reader.metadata_mtime, self._boot_time):
             log.warning("GPU metadata is from before the last boot; comparing the GPU inventory on a later poll")
             return None
         if self._stored_inventory is None:
@@ -1149,7 +1149,9 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
             event_metadata["chassis_serial"] = chassis_serial
         for identity in comparison.recoveries:
             log.info("GPU %s moved or was replaced; sending healthy events for its old entities", identity)
-            for watch_name in health_details:
+            # A field-based check reports only once it has a sample, so it can be absent from this
+            # poll while it still holds a fault of the old GPU.
+            for watch_name in sorted(set(health_details) | GPU_ONLY_FIELD_HEALTH_WATCHES):
                 check_name = self._convert_dcgm_watch_name_to_check_name(watch_name)
                 health_events.append(
                     platformconnector_pb2.HealthEvent(
