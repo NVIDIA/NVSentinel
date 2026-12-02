@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 )
@@ -140,4 +141,101 @@ func TestPipeline_ProcessBatch_EveryEventPassesEveryTransformer(t *testing.T) {
 
 	assert.Equal(t, 3, first.processed)
 	assert.Equal(t, 3, second.processed)
+}
+
+// TestPipeline_ProcessBatchAndKeepBeforeDedup_CopiesRightBeforeTheDeduplicationStage: the
+// kept events have the changes of every stage except the deduplication stage.
+// So a repeat mark of the deduplication stage does not hide a fault from the
+// Kubernetes store connector. A STORE_ONLY mark of another stage counts,
+// before or after the deduplication stage. With a deduplication stage, the
+// kept events are copies. Without one, they are the events of the batch.
+func TestPipeline_ProcessBatchAndKeepBeforeDedup_CopiesRightBeforeTheDeduplicationStage(t *testing.T) {
+	storeOnly := &mockTransformer{name: "MetadataAugmentor", mutate: func(e *pb.HealthEvent) {
+		if e.NodeName == "opted-out" {
+			e.ProcessingStrategy = pb.ProcessingStrategy_STORE_ONLY
+		}
+	}}
+	dedup := &mockTransformer{name: DeduplicatorStage, mutate: func(e *pb.HealthEvent) {
+		e.ProcessingStrategy = pb.ProcessingStrategy_STORE_AND_ANALYSE
+	}}
+
+	tests := []struct {
+		name   string
+		stages []Transformer
+		// wantStored is the strategy of each event after the pipeline, which the batch keeps.
+		wantStored []pb.ProcessingStrategy
+		// wantCopies is true when the kept events are copies.
+		wantCopies bool
+	}{
+		{
+			name:   "with the deduplication stage",
+			stages: []Transformer{storeOnly, dedup},
+			wantStored: []pb.ProcessingStrategy{
+				pb.ProcessingStrategy_STORE_AND_ANALYSE, pb.ProcessingStrategy_STORE_AND_ANALYSE,
+			},
+			wantCopies: true,
+		},
+		{
+			name:   "without the deduplication stage",
+			stages: []Transformer{storeOnly},
+			wantStored: []pb.ProcessingStrategy{
+				pb.ProcessingStrategy_EXECUTE_REMEDIATION, pb.ProcessingStrategy_STORE_ONLY,
+			},
+		},
+		{
+			name:   "with a stage after the deduplication stage",
+			stages: []Transformer{dedup, storeOnly},
+			wantStored: []pb.ProcessingStrategy{
+				pb.ProcessingStrategy_STORE_AND_ANALYSE, pb.ProcessingStrategy_STORE_ONLY,
+			},
+			wantCopies: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			batch := []*pb.HealthEvent{
+				{NodeName: "repeat", ProcessingStrategy: pb.ProcessingStrategy_EXECUTE_REMEDIATION},
+				{NodeName: "opted-out", ProcessingStrategy: pb.ProcessingStrategy_EXECUTE_REMEDIATION},
+			}
+
+			kept := New(tt.stages...).ProcessBatchAndKeepBeforeDedup(context.Background(), batch)
+
+			require.Len(t, kept, len(batch))
+			assert.Equal(t, []pb.ProcessingStrategy{
+				pb.ProcessingStrategy_EXECUTE_REMEDIATION, pb.ProcessingStrategy_STORE_ONLY,
+			}, []pb.ProcessingStrategy{kept[0].ProcessingStrategy, kept[1].ProcessingStrategy})
+			assert.Equal(t, tt.wantStored, []pb.ProcessingStrategy{
+				batch[0].ProcessingStrategy, batch[1].ProcessingStrategy,
+			}, "the batch keeps the strategies after the pipeline")
+
+			for i := range batch {
+				assert.Equal(t, batch[i].NodeName, kept[i].NodeName, "in the order of the batch")
+
+				if tt.wantCopies {
+					assert.NotSame(t, batch[i], kept[i])
+				} else {
+					assert.Same(t, batch[i], kept[i])
+				}
+			}
+		})
+	}
+}
+
+// TestPipeline_ProcessBatch_CopiesNoEvent: ProcessBatch makes no copy. Each
+// stage, also a stage after the deduplication stage, runs once for each event,
+// on the event of the batch.
+func TestPipeline_ProcessBatch_CopiesNoEvent(t *testing.T) {
+	var seen []*pb.HealthEvent
+
+	after := &mockTransformer{name: "after", mutate: func(e *pb.HealthEvent) { seen = append(seen, e) }}
+	batch := []*pb.HealthEvent{{NodeName: "n1"}, {NodeName: "n2"}}
+
+	New(&mockTransformer{name: DeduplicatorStage}, after).ProcessBatch(context.Background(), batch)
+
+	require.Len(t, seen, len(batch))
+
+	for i := range batch {
+		assert.Same(t, batch[i], seen[i])
+	}
 }

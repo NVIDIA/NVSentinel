@@ -47,6 +47,7 @@ GO_MODULES := \
 	health-monitors/kubernetes-object-monitor \
 	health-monitors/nvcre-certification-monitor \
 	health-monitors/nic-health-monitor \
+	health-monitors/nvhv-health-monitor \
 	platform-connectors \
 	health-events-analyzer \
 	fault-quarantine \

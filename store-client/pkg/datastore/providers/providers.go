@@ -16,6 +16,7 @@ package providers
 
 // Import all providers to ensure they are registered
 import (
+	_ "github.com/nvidia/nvsentinel/store-client/pkg/datastore/providers/kubernetes"
 	_ "github.com/nvidia/nvsentinel/store-client/pkg/datastore/providers/mongodb"
 	_ "github.com/nvidia/nvsentinel/store-client/pkg/datastore/providers/postgresql"
 )
