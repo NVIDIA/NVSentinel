@@ -20,8 +20,7 @@ package verdict
 // Severity is the name of a value of NVHV's severity enum.
 type Severity string
 
-// The severities the monitor acts on. NVHV may add others; the monitor treats an
-// unknown one as no fault.
+// The severities the monitor acts on.
 const (
 	Pass     Severity = "PASS"
 	Info     Severity = "INFO"
@@ -31,9 +30,19 @@ const (
 )
 
 // Severities lists the severities the monitor's rules are written for. The
-// client checks that NVHV's enum still has each of them, so a renamed value is
-// reported at the first poll and does not silently drop faults.
+// client checks that NVHV's enum has exactly these, so an added or renamed value
+// is reported at the first poll and does not silently drop faults.
 var Severities = []Severity{Pass, Info, Warning, Unknown, Critical}
+
+// Enum values the monitor's rules depend on; the client checks that NVHV's
+// enums still have them.
+const (
+	// CategoryXid is the category of the Xid checks, whose failed reads hold
+	// the Xid window.
+	CategoryXid = "xid"
+	// StateMonitor is the operational state of a result that needs no action.
+	StateMonitor = "monitor"
+)
 
 // Request is what the monitor asks of NVHV for one poll.
 type Request struct {

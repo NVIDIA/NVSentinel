@@ -439,6 +439,7 @@ health-events-analyzer/health-events-analyzer
 health-monitors/syslog-health-monitor/syslog-health-monitor
 health-monitors/kubernetes-object-monitor/kubernetes-object-monitor
 health-monitors/nvcre-certification-monitor/nvcre-certification-monitor
+health-monitors/nvhv-health-monitor/nvhv-health-monitor
 labeler/labeler
 metadata-collector/metadata-collector
 node-drainer/node-drainer
