@@ -1,0 +1,28 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# NVHV reads Xid and link-flap events by running journalctl from PATH, and its
+# image has none. This shim, first in the nvhv container's PATH, runs the host's
+# journalctl against the host journal through the read-only /host mount: the
+# chroot arrangement of NVHV's integration guide.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "nvhv-health-monitor.fullname" . }}-journalctl
+  labels:
+    {{- include "nvhv-health-monitor.labels" . | nindent 4 }}
+data:
+  journalctl: |
+    #!/bin/sh
+    exec /usr/sbin/chroot /host /usr/bin/journalctl "$@"

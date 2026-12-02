@@ -40,7 +40,11 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if .Values.runtimeClassName }}
+      {{- if (.Values.global).gpuDraEnabled }}
+      resourceClaims:
+        - name: gpus
+          resourceClaimTemplateName: {{ include "nvhv-health-monitor.fullname" . }}-admin-gpus
+      {{- else if .Values.runtimeClassName }}
       runtimeClassName: {{ .Values.runtimeClassName }}
       {{- end }}
       initContainers:
@@ -90,6 +94,18 @@ spec:
               value: all
             - name: NVIDIA_DRIVER_CAPABILITIES
               value: utility
+            # The journalctl shim comes first.
+            - name: PATH
+              value: /opt/nvhv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          volumeMounts:
+            - name: journalctl-shim
+              mountPath: /opt/nvhv/bin
+              readOnly: true
+            # Recursive: the host's /proc, /sys and /run under /host are read-only too.
+            - name: host-root
+              mountPath: /host
+              readOnly: true
+              recursiveReadOnly: Enabled
           startupProbe:
             exec:
               command:
@@ -102,6 +118,10 @@ spec:
             {{- toYaml .Values.nvhv.securityContext | nindent 12 }}
           resources:
             {{- toYaml .Values.nvhv.resources | nindent 12 }}
+            {{- if (.Values.global).gpuDraEnabled }}
+            claims:
+              - name: gpus
+            {{- end }}
       containers:
         - name: nvhv-health-monitor
           # Reads no host files, dials NVHV on loopback and the platform
@@ -185,6 +205,14 @@ spec:
           hostPath:
             path: {{ .Values.stateHostPath }}
             type: DirectoryOrCreate
+        - name: journalctl-shim
+          configMap:
+            name: {{ include "nvhv-health-monitor.fullname" . }}-journalctl
+            defaultMode: 0555
+        - name: host-root
+          hostPath:
+            path: /
+            type: Directory
         {{- if include "nvhv-health-monitor.pcAuth.enabled" . }}
         {{- include "nvhv-health-monitor.pcAuth.volume" . | nindent 8 }}
         {{- end }}

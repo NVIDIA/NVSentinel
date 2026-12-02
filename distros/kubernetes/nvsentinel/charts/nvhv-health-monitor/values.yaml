@@ -31,10 +31,14 @@ nvhv:
   # Loopback port of NVHV's gRPC verdict API; only the monitor in the same pod
   # calls it.
   port: 8080
+  # Root with only SYS_CHROOT: the journalctl shim chroots into the read-only
+  # host root to read the host journal.
   securityContext:
+    runAsUser: 0
     allowPrivilegeEscalation: false
     capabilities:
       drop: ["ALL"]
+      add: ["SYS_CHROOT"]
   resources:
     limits:
       cpu: "1"
@@ -79,7 +83,8 @@ resources:
     memory: 128Mi
 
 # NVHV reads GPUs through NVML; the NVIDIA runtime class gives the container the
-# driver libraries. Set "" to omit the field.
+# driver libraries. Set "" to omit the field. Ignored when global.gpuDraEnabled
+# is true: NVHV then holds a DRA admin-access claim on the node's GPUs instead.
 runtimeClassName: nvidia
 
 podAnnotations: {}

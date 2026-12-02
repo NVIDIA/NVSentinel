@@ -1,0 +1,77 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+suite: gpu access
+templates:
+  - templates/daemonset.yaml
+  - templates/resourceclaimtemplate.yaml
+set:
+  global.platformConnectorAuth.enabled: false
+  nvhv.image.repository: registry.example/nvhv
+  nvhv.image.tag: v1
+  global.metricsPort: 2112
+  global.initContainerImage.repository: registry.example/shell
+  global.initContainerImage.tag: "1"
+  global.initContainerImage.pullPolicy: IfNotPresent
+tests:
+  - it: uses the nvidia runtime class by default
+    template: templates/daemonset.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.runtimeClassName
+          value: nvidia
+      - notExists:
+          path: spec.template.spec.resourceClaims
+
+  - it: creates no claim template by default
+    template: templates/resourceclaimtemplate.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: gives only NVHV an admin claim on the GPUs in DRA mode
+    template: templates/daemonset.yaml
+    set:
+      global.gpuDraEnabled: true
+    asserts:
+      - notExists:
+          path: spec.template.spec.runtimeClassName
+      - equal:
+          path: spec.template.spec.resourceClaims
+          value:
+            - name: gpus
+              resourceClaimTemplateName: nvhv-health-monitor-admin-gpus
+      - equal:
+          path: spec.template.spec.initContainers[1].resources.claims
+          value:
+            - name: gpus
+      - notExists:
+          path: spec.template.spec.containers[0].resources.claims
+
+  - it: requests admin access to every GPU in DRA mode
+    template: templates/resourceclaimtemplate.yaml
+    set:
+      global.gpuDraEnabled: true
+    asserts:
+      - isKind:
+          of: ResourceClaimTemplate
+      - equal:
+          path: metadata.name
+          value: nvhv-health-monitor-admin-gpus
+      - equal:
+          path: spec.spec.devices.requests[0].exactly
+          value:
+            deviceClassName: gpu.nvidia.com
+            allocationMode: All
+            adminAccess: true
