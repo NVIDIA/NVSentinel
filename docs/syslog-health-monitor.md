@@ -96,12 +96,6 @@ The monitor also sends a healthy health event when XID 154 reports the recovery 
 
 Without Janitor, the reset message is not available. Thus, the conditions and the related cordons can stay until the node reboots. After a reboot, the monitor sends a healthy health event for each check. These health events clear the conditions from the previous boot.
 
-### GPU UUID lookup
-
-The monitor names the GPU of an XID by its PCI address and its GPU UUID. It gets the UUID from the GPU metadata that the metadata collector writes, or from the kernel log. When neither has the UUID, the monitor tries the metadata again for up to 10 seconds, because the metadata can be missing for a short time after a boot.
-
-If the lookup still fails, the monitor sends the XID as a fatal health event with the recommended action `RESTART_VM` and no device entities, and it increments `syslog_health_monitor_gpu_uuid_lookup_failures_total`. The XIDs that follow do not wait again until a lookup succeeds. Without the UUID, a later recovery could not clear the fault, and the metadata also gives the driver version that some XIDs need to pick their recommended action. The healthy events that the monitor sends after the reboot clear the fault.
-
 ## Key Features
 
 ### Log Parsing with State Persistence

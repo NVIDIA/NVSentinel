@@ -68,16 +68,6 @@ var (
 		},
 		[]string{labelNode},
 	)
-
-	// GPUUUIDLookupFailures counts XIDs published without device entities because
-	// the GPU metadata had no GPU for the PCI address of the XID, after the retries.
-	GPUUUIDLookupFailures = promauto.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "syslog_health_monitor_gpu_uuid_lookup_failures_total",
-			Help: "Total number of XIDs published without device entities because the GPU UUID lookup failed",
-		},
-		[]string{labelNode},
-	)
 )
 
 // PreInitialize materializes XidCounterMetric at zero for the local node and
@@ -103,6 +93,4 @@ func PreInitialize(nodeName string, xidCodes []int) {
 	for _, code := range xidCodes {
 		XidCounterMetric.WithLabelValues(nodeName, strconv.Itoa(code)).Add(0)
 	}
-
-	GPUUUIDLookupFailures.WithLabelValues(nodeName).Add(0)
 }

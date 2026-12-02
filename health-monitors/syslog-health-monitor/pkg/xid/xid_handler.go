@@ -39,12 +39,6 @@ const (
 	// cancelSourceErrorCodeMetadataKey records the error code that triggered
 	// a synthetic cancellation event, for correlation downstream.
 	cancelSourceErrorCodeMetadataKey = "nvsentinel.nvidia.com/cancel-source-error-code"
-
-	// The GPU metadata can be missing for a short time after a boot, so a failed
-	// GPU UUID lookup is retried for this long before the XID is published
-	// without device entities.
-	defaultUUIDLookupRetryTimeout  = 10 * time.Second
-	defaultUUIDLookupRetryInterval = time.Second
 )
 
 func NewXIDHandler(nodeName, defaultAgentName,
@@ -76,17 +70,15 @@ func NewXIDHandler(nodeName, defaultAgentName,
 	}
 
 	return &XIDHandler{
-		nodeName:                nodeName,
-		defaultAgentName:        defaultAgentName,
-		defaultComponentClass:   defaultComponentClass,
-		checkName:               checkName,
-		processingStrategy:      processingStrategy,
-		pciToGPUUUID:            make(map[string]string),
-		entitiesByPCI:           make(map[string]*trackedEntities),
-		parser:                  xidParser,
-		metadataReader:          metadataReader,
-		uuidLookupRetryTimeout:  defaultUUIDLookupRetryTimeout,
-		uuidLookupRetryInterval: defaultUUIDLookupRetryInterval,
+		nodeName:              nodeName,
+		defaultAgentName:      defaultAgentName,
+		defaultComponentClass: defaultComponentClass,
+		checkName:             checkName,
+		processingStrategy:    processingStrategy,
+		pciToGPUUUID:          make(map[string]string),
+		entitiesByPCI:         make(map[string]*trackedEntities),
+		parser:                xidParser,
+		metadataReader:        metadataReader,
 	}, nil
 }
 
@@ -168,52 +160,21 @@ func (xidHandler *XIDHandler) determineFatality(recommendedAction pb.Recommended
 	}, recommendedAction)
 }
 
-// getGPUUUID returns the GPU UUID for normPCI from the GPU metadata, or from the
-// kernel log when the metadata does not have it. When neither has it, it retries
-// the metadata for a bounded time, because the metadata can be missing for a
-// short time after a boot. An empty uuid means the lookup failed.
 func (xidHandler *XIDHandler) getGPUUUID(normPCI string) (uuid string, fromMetadata bool) {
-	if uuid := xidHandler.lookupGPUUUIDInMetadata(normPCI); uuid != "" {
-		xidHandler.uuidLookupFailing = false
-		return uuid, true
+	gpuInfo, err := xidHandler.metadataReader.GetGPUByPCI(normPCI)
+	if err == nil && gpuInfo != nil {
+		return gpuInfo.UUID, true
+	}
+
+	if err != nil {
+		slog.Error("Error getting GPU UUID from metadata", "pci", normPCI, "error", err)
 	}
 
 	if uuid, ok := xidHandler.pciToGPUUUID[normPCI]; ok {
 		return uuid, false
 	}
 
-	// A lookup that already failed after its retries means the metadata is
-	// unavailable; the XIDs that follow do not wait again until one succeeds.
-	if normPCI == "" || xidHandler.uuidLookupFailing {
-		return "", false
-	}
-
-	deadline := time.Now().Add(xidHandler.uuidLookupRetryTimeout)
-	for time.Now().Before(deadline) {
-		time.Sleep(xidHandler.uuidLookupRetryInterval)
-
-		if uuid := xidHandler.lookupGPUUUIDInMetadata(normPCI); uuid != "" {
-			return uuid, true
-		}
-	}
-
-	xidHandler.uuidLookupFailing = true
-
 	return "", false
-}
-
-func (xidHandler *XIDHandler) lookupGPUUUIDInMetadata(normPCI string) string {
-	gpuInfo, err := xidHandler.metadataReader.GetGPUByPCI(normPCI)
-	if err != nil {
-		slog.Error("Error getting GPU UUID from metadata", "pci", normPCI, "error", err)
-		return ""
-	}
-
-	if gpuInfo == nil {
-		return ""
-	}
-
-	return gpuInfo.UUID
 }
 
 /*
@@ -265,10 +226,6 @@ func (xidHandler *XIDHandler) createHealthEventFromResponse(
 ) *pb.HealthEvents {
 	normPCI := xidHandler.normalizePCI(xidResp.Result.PCIE)
 	uuid, fromMetadata := xidHandler.getGPUUUID(normPCI)
-
-	if uuid == "" {
-		return xidHandler.createUUIDLookupFailureEvent(xidResp, message, normPCI)
-	}
 
 	entities := getDefaultImpactedEntities(normPCI, uuid)
 
@@ -335,48 +292,6 @@ func (xidHandler *XIDHandler) createHealthEventFromResponse(
 	return &pb.HealthEvents{
 		Version: 1,
 		Events:  events,
-	}
-}
-
-// createUUIDLookupFailureEvent publishes an XID whose GPU UUID lookup failed as
-// a fatal event with RESTART_VM and no device entities. Without the UUID, the
-// fault could not be matched by a later recovery, and the GPU metadata that the
-// lookup needs also gives the driver version that some XIDs need to pick their
-// recommended action. A reboot restores the metadata, and the healthy events
-// with no entities that the monitor sends after a reboot clear the fault.
-func (xidHandler *XIDHandler) createUUIDLookupFailureEvent(
-	xidResp *parser.Response,
-	message string,
-	normPCI string,
-) *pb.HealthEvents {
-	slog.Error("GPU UUID lookup failed; publishing the XID without device entities as a reboot",
-		"pci", normPCI, "xid", xidResp.Result.DecodedXIDStr)
-
-	metrics.XidCounterMetric.WithLabelValues(xidHandler.nodeName, xidResp.Result.DecodedXIDStr).Inc()
-	metrics.GPUUUIDLookupFailures.WithLabelValues(xidHandler.nodeName).Inc()
-
-	metadata := make(map[string]string)
-	if chassisSerial := xidHandler.metadataReader.GetChassisSerial(); chassisSerial != nil {
-		metadata["chassis_serial"] = *chassisSerial
-	}
-
-	return &pb.HealthEvents{
-		Version: 1,
-		Events: []*pb.HealthEvent{{
-			Version:            1,
-			Agent:              xidHandler.defaultAgentName,
-			CheckName:          xidHandler.checkName,
-			ComponentClass:     xidHandler.defaultComponentClass,
-			GeneratedTimestamp: timestamppb.New(time.Now()),
-			Message:            message,
-			IsFatal:            true,
-			IsHealthy:          false,
-			NodeName:           xidHandler.nodeName,
-			RecommendedAction:  pb.RecommendedAction_RESTART_VM,
-			ErrorCode:          []string{xidResp.Result.DecodedXIDStr},
-			Metadata:           metadata,
-			ProcessingStrategy: xidHandler.processingStrategy,
-		}},
 	}
 }
 
