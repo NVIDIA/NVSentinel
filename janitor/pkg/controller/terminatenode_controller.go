@@ -561,13 +561,20 @@ func (r *TerminateNodeReconciler) reserveTerminateSignal(
 		return 0, true, nil
 	}
 
-	recorded, err := r.recentTerminateSignals(ctx, time.Now().Add(-limit.window))
-	if err != nil {
-		// The limit is a safety guard: without the recent signals, send nothing and retry.
-		return 0, false, fmt.Errorf("list TerminateNodes for the terminate rate limit: %w", err)
+	// The first reserve seeds the limit with the signals the statuses record. The controllers start
+	// after the cache has synced, and with leader election only after this process leads, so the
+	// cache shows the signals that earlier processes sent. After that the limit counts in memory.
+	if limit.needsSeed() {
+		recorded, err := r.recentTerminateSignals(ctx, time.Now().Add(-limit.window))
+		if err != nil {
+			// The limit is a safety guard: without the recent signals, send nothing and retry.
+			return 0, false, fmt.Errorf("list TerminateNodes for the terminate rate limit: %w", err)
+		}
+
+		limit.seed(recorded)
 	}
 
-	wait, allowed := limit.reserve(string(terminateNode.UID), time.Now(), recorded)
+	wait, allowed := limit.reserve(string(terminateNode.UID), time.Now())
 
 	return wait, allowed, nil
 }

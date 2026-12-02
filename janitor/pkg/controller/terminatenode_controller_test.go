@@ -17,6 +17,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -28,12 +29,27 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	cspv1alpha1 "github.com/nvidia/nvsentinel/api/gen/go/csp/v1alpha1"
 	janitordgxcnvidiacomv1alpha1 "github.com/nvidia/nvsentinel/janitor/api/v1alpha1"
 	"github.com/nvidia/nvsentinel/janitor/pkg/config"
 	"github.com/nvidia/nvsentinel/commons/pkg/distributedlock"
 )
+
+// terminateNodeListCounter counts the TerminateNode lists that go through it.
+type terminateNodeListCounter struct {
+	client.Client
+	lists *atomic.Int32
+}
+
+func (c terminateNodeListCounter) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*janitordgxcnvidiacomv1alpha1.TerminateNodeList); ok {
+		c.lists.Add(1)
+	}
+
+	return c.Client.List(ctx, list, opts...)
+}
 
 var _ = Describe("TerminateNodeReconciler", func() {
 	const (
@@ -340,6 +356,26 @@ var _ = Describe("TerminateNodeReconciler", func() {
 			Expect(condition.Reason).To(Equal(conditionReasonRateLimited))
 			Expect(held.Status.CompletionTime).To(BeNil(), "a held request has not failed")
 			checkStatusConditions(held.Status.Conditions)
+		})
+
+		It("Should list the TerminateNodes once, when the limit is first used", func() {
+			recorded, err := reconciler.recentTerminateSignals(ctx, time.Now().Add(-time.Hour))
+			Expect(err).NotTo(HaveOccurred())
+			reconciler.Config.RateLimit = config.TerminateRateLimitConfig{MaxTerminations: len(recorded) + 1, Window: time.Hour}
+
+			var lists atomic.Int32
+
+			reconciler.Client = terminateNodeListCounter{Client: k8sClient, lists: &lists}
+
+			reconcileToSignal(crName)
+
+			for range 3 {
+				_, err := reconciler.Reconcile(ctx, ctrl.Request{Name: secondCRName})
+				Expect(err).NotTo(HaveOccurred())
+			}
+
+			Expect(signalSent(secondCRName).Reason).To(Equal(conditionReasonRateLimited))
+			Expect(lists.Load()).To(Equal(int32(1)), "the limit is seeded once, then counts in memory")
 		})
 
 		It("Should count a TerminateNode recreated under the same name as a new request", func() {
