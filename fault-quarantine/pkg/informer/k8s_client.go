@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/semaphore"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -62,7 +63,7 @@ type FaultQuarantineClient struct {
 	NodeInformer             *NodeInformer
 	cordonedReasonLabelKey   string
 	uncordonedReasonLabelKey string
-	operationMutex           sync.Map // map[string]*sync.Mutex for per-node locking
+	nodeLocks                sync.Map // map[string]*semaphore.Weighted, one permit per node
 	nodePatcher              kubeclient.NodePatcher
 }
 
@@ -214,10 +215,13 @@ func (c *FaultQuarantineClient) SetLabelKeys(cordonedReasonKey, uncordonedReason
 }
 
 func (c *FaultQuarantineClient) UpdateNode(ctx context.Context, nodeName string, updateFn func(*v1.Node) error) error {
-	mu, _ := c.operationMutex.LoadOrStore(nodeName, &sync.Mutex{})
-	mu.(*sync.Mutex).Lock()
+	value, _ := c.nodeLocks.LoadOrStore(nodeName, semaphore.NewWeighted(1))
+	lock := value.(*semaphore.Weighted)
 
-	defer mu.(*sync.Mutex).Unlock()
+	if err := lock.Acquire(ctx, 1); err != nil {
+		return fmt.Errorf("wait to update node %q: %w", nodeName, err)
+	}
+	defer lock.Release(1)
 
 	changed, err := c.nodePatcher.Patch(
 		ctx,
@@ -237,13 +241,23 @@ func (c *FaultQuarantineClient) UpdateNode(ctx context.Context, nodeName string,
 	return nil
 }
 
-// GetNode returns the node to decide from. It reads the informer cache, unless a write that this client made to the
-// node is not in the cache yet. Then it reads the node from the API server, so the decision does not use a state that
-// fault-quarantine already changed. For example, an event that arrives just after a recovery uncordoned the node must
-// see the node as not quarantined, or it adds a fault to the node without cordoning it.
-//
-// The status is stripped from a node read from the API server, as it is from the cached view.
+// GetNode returns the informer node for quarantine decisions. While the patcher cannot confirm
+// that the cache has caught up, it reads the live node and strips its status as the informer does.
 func (c *FaultQuarantineClient) GetNode(ctx context.Context, nodeName string) (*v1.Node, error) {
+	value, found := c.nodeLocks.Load(nodeName)
+	if !found {
+		// UpdateNode installs the lock before its first write to this node.
+		return c.NodeInformer.GetNode(nodeName)
+	}
+
+	// Another caller with a newer cache snapshot could acknowledge the pending
+	// version between this cache read and Current. Serialize both with UpdateNode.
+	lock := value.(*semaphore.Weighted)
+	if err := lock.Acquire(ctx, 1); err != nil {
+		return nil, fmt.Errorf("wait to read node %q: %w", nodeName, err)
+	}
+	defer lock.Release(1)
+
 	cached, err := c.NodeInformer.GetNode(nodeName)
 	if err != nil {
 		return nil, err
