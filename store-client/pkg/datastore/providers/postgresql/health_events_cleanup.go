@@ -126,8 +126,10 @@ ORDER BY created_at, id OFFSET $4 LIMIT 1`
 // healthEventsDeleteQuery deletes the expired events of one window, after ($2, $3) and up to
 // ($4, $5), except the kept ones, and deletes them by primary key. A batch examines at most a
 // window of events, kept or not, so the events kept at the head of the table cannot make a batch
-// read more than its window. A join on the candidates lets the planner hash every expired row for
-// each batch. The outer conditions are checked again against a row a concurrent writer updates.
+// read more than its window. The window holds at most batchSize ($6) events, so the LIMIT never
+// cuts it; with the ORDER BY it keeps the planner on idx_health_events_created_id. A join on the
+// candidates lets the planner hash every expired row for each batch. The outer conditions are
+// checked again against a row a concurrent writer updates.
 //
 //nolint:gosec // G202: the fragments are constants of this file; every value is a bound parameter.
 var healthEventsDeleteQuery = `DELETE FROM health_events
@@ -137,6 +139,7 @@ WHERE id = ANY (ARRAY(
  AND NOT ` + healthEventsDrainInProgress + `
  AND NOT ` + healthEventsEndsKeptDrain + `
  AND NOT ` + healthEventsQuarantineOpen + `
+ ORDER BY created_at, id LIMIT $6
 )) AND NOT ` + healthEventsDrainInProgress + `
 AND NOT ` + healthEventsEndsKeptDrain + `
 AND NOT ` + healthEventsQuarantineOpen + `
@@ -500,7 +503,7 @@ func (c *healthEventsCleaner) deleteBatch(
 		return 0, after, false, err
 	}
 
-	ids, err := deleteExpiredHealthEvents(ctx, tx, cutoff, after, end)
+	ids, err := deleteExpiredHealthEvents(ctx, tx, cutoff, after, end, c.config.batchSize)
 	if err != nil {
 		return 0, after, false, err
 	}
@@ -550,9 +553,10 @@ func commitHealthEventsBatch(ctx context.Context, tx *sql.Tx, ids []string) erro
 }
 
 func deleteExpiredHealthEvents(
-	ctx context.Context, tx *sql.Tx, cutoff time.Time, after, end healthEventsPosition,
+	ctx context.Context, tx *sql.Tx, cutoff time.Time, after, end healthEventsPosition, batchSize int,
 ) ([]string, error) {
-	rows, err := tx.QueryContext(ctx, healthEventsDeleteQuery, cutoff, after.createdAt, after.id, end.createdAt, end.id)
+	rows, err := tx.QueryContext(ctx, healthEventsDeleteQuery,
+		cutoff, after.createdAt, after.id, end.createdAt, end.id, batchSize)
 	if err != nil {
 		return nil, fmt.Errorf("delete expired health events: %w", err)
 	}

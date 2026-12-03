@@ -167,7 +167,7 @@ func expectEventsBatch(t *testing.T, mock sqlmock.Sqlmock, after healthEventsPos
 	}
 
 	mock.ExpectQuery(regexp.QuoteMeta(healthEventsDeleteQuery)).
-		WithArgs(cutoff, after.createdAt, after.id, end.createdAt, end.id).WillReturnRows(rows)
+		WithArgs(cutoff, after.createdAt, after.id, end.createdAt, end.id, 2).WillReturnRows(rows)
 
 	if len(ids) == 0 {
 		mock.ExpectRollback()
@@ -417,7 +417,8 @@ func TestHealthEventsCleaner_DeleteSQL_ExpiresByInsertTimeAndDropsOwnChanges(t *
 	require.Contains(t, healthEventsDeleteQuery, "WHERE id = ANY (ARRAY(")
 	require.Contains(t, healthEventsDeleteQuery,
 		"WHERE created_at < $1 AND (created_at, id) > ($2, $3::uuid) AND (created_at, id) <= ($4, $5::uuid)")
-	require.NotContains(t, healthEventsDeleteQuery, "LIMIT", "the window bounds the batch, not a count of deletes")
+	require.Contains(t, healthEventsDeleteQuery, "ORDER BY created_at, id LIMIT $6",
+		"the window bounds the batch; the LIMIT keeps the planner on the index")
 	require.Contains(t, healthEventsWindowEndQuery, "WHERE created_at < $1 AND (created_at, id) > ($2, $3::uuid)")
 	require.Contains(t, healthEventsWindowEndQuery, "ORDER BY created_at, id OFFSET $4 LIMIT 1")
 	// Inside the candidates and again on the row deleted, as a concurrent writer may update it.

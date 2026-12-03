@@ -634,7 +634,7 @@ func TestHealthEventsCleaner_Integration_KeepsOpenQuarantinesOfActiveNodes(t *te
 	end := healthEventsCutoffEnd(cutoff)
 
 	planRows, err := conn.QueryContext(ctx, "EXPLAIN "+healthEventsDeleteQuery,
-		cutoff, healthEventsStart.createdAt, healthEventsStart.id, end.createdAt, end.id)
+		cutoff, healthEventsStart.createdAt, healthEventsStart.id, end.createdAt, end.id, 2)
 	require.NoError(t, err)
 
 	var plan strings.Builder
