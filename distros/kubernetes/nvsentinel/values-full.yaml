@@ -205,8 +205,8 @@ global:
   ################################################################################
   
   # Set true when GPUs are managed through DRA (GPU Operator GPUCluster mode).
-  # metadata-collector then holds a DRA admin-access GPU claim instead of using
-  # the nvidia RuntimeClass.
+  # metadata-collector, and gpu-health-monitor in embedded-mode, then hold a DRA
+  # admin-access GPU claim instead of using the nvidia RuntimeClass.
   gpuDraEnabled: false
 
   # SELinux options for the pods that share host directories without running

@@ -36,8 +36,8 @@ The GPU Health Monitor starts an in-process DCGM hostengine and exposes it to po
 **Characteristics:**
 
 - No separate DCGM DaemonSet or service is necessary.
-- `gpu-health-monitor.runtimeClassName` must name the NVIDIA RuntimeClass of the cluster.
-- The chart automatically sets `privileged: true` on the GPU Health Monitor container.
+- `gpu-health-monitor.runtimeClassName` must name the NVIDIA RuntimeClass of the cluster, unless `global.gpuDraEnabled` is true (see [GPUCluster (DRA) mode](#gpucluster-dra-mode)).
+- The chart automatically sets `privileged: true` on the GPU Health Monitor container, unless `global.gpuDraEnabled` is true.
 - The endpoint must be `localhost`, `127.0.0.1` or `::1`.
 - You must label each GPU node with its [DCGM version](#dcgm-version-node-label) before you install.
 
@@ -149,6 +149,21 @@ gpu-health-monitor:
 ```
 
 `runtimeClassName` is required. It must match an NVIDIA RuntimeClass that is installed in the cluster. In embedded mode, the chart automatically sets the GPU Health Monitor container to privileged. Thus, the NVIDIA Container Toolkit can provide GPU and driver access. You do not need a separate security-context value.
+
+#### GPUCluster (DRA) mode
+
+If GPUs are managed through DRA (GPU Operator `GPUCluster` mode, or the NVIDIA DRA driver without an `nvidia` RuntimeClass), set `global.gpuDraEnabled: true`, as for the [metadata collector](metadata-collector.md):
+
+```yaml
+global:
+  gpuDraEnabled: true
+  dcgm:
+    mode: embedded-mode
+```
+
+In embedded mode, the DaemonSet then holds a DRA admin-access claim on every GPU of the node (`allocationMode: All`). The chart drops `runtimeClassName` and does not set `privileged: true`. The DRA driver injects the device nodes and driver libraries through CDI. Kubelet prepares the claim before it creates the container, so the hostengine never starts without the GPUs. Admin access does not consume the GPUs.
+
+Label the NVSentinel namespace with `resource.kubernetes.io/admin-access=true` before you install or upgrade, as for the metadata collector. The other DCGM modes ignore `global.gpuDraEnabled`, because they need no local GPU access.
 
 This mode does not set the [DCGM version node label](#dcgm-version-node-label) for you. Label every GPU node before you install. Otherwise, Kubernetes schedules no GPU Health Monitor pod.
 

@@ -151,6 +151,21 @@ external-hostengine connect remotely ("remote").
 {{- end }}
 
 {{/*
+Embedded-mode GPU access through DRA, from global.gpuDraEnabled (GPU Operator
+GPUCluster mode), as in metadata-collector. Then the pod holds a DRA
+admin-access claim on every GPU of the node instead of running privileged
+with the nvidia RuntimeClass. Only embedded-mode needs local GPU access, so the
+other modes ignore the value.
+*/}}
+{{- define "gpu-health-monitor.embeddedDra" -}}
+{{- $enabled := (.Values.global | default dict).gpuDraEnabled | default false -}}
+{{- if not (kindIs "bool" $enabled) -}}
+{{- fail (printf "global.gpuDraEnabled must be a boolean (true or false), got %s %#v" (kindOf $enabled) $enabled) -}}
+{{- end -}}
+{{- if and $enabled (eq (include "gpu-health-monitor.dcgmMode" .) "embedded-mode") -}}true{{- end -}}
+{{- end }}
+
+{{/*
 Whether the GPU health monitor pod should use host networking. External
 hostengine mode defaults to localhost, so it must resolve in the host network
 namespace. An endpoint override does not change this networking contract.
