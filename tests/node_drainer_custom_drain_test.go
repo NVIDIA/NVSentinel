@@ -57,10 +57,6 @@ func TestNodeDrainerCustomDrain(t *testing.T) {
 		client, err := c.NewClient()
 		require.NoError(t, err)
 
-		// Keep the context from before SetupNodeDrainerTest adds its own values.
-		// Teardown uses this one, so it does not restore the config a second time.
-		state.baseCtx = ctx
-
 		// t.Cleanup runs even when setup stops the test. The feature teardown calls the same
 		// function, and the done flag makes the second call a no-op.
 		t.Cleanup(func() { state.teardown(ctx, t, c) })
@@ -76,20 +72,18 @@ func TestNodeDrainerCustomDrain(t *testing.T) {
 		require.NoError(t, err)
 		helpers.WaitForDeploymentRollout(ctx, t, client, faultRemediationDeploymentName, helpers.NVSentinelNamespace)
 
-		helpers.SetupCustomDrain(ctx, t, client, &state.backup)
+		state.nodeName = helpers.SelectTestNodeFromUnusedPool(ctx, t, client)
 
-		state.configBackup, err = helpers.BackupConfigMap(ctx, client, "node-drainer", helpers.NVSentinelNamespace)
-		require.NoError(t, err)
+		t.Logf("Creating test namespace: %s", customDrainNamespace)
+		require.NoError(t, helpers.CreateNamespace(ctx, client, customDrainNamespace))
 
-		newCtx, nodeDrainerCtx := helpers.SetupNodeDrainerTest(
-			ctx, t, c, "data/nd-custom-drain.yaml", customDrainNamespace)
-		state.testCtx = nodeDrainerCtx
+		helpers.EnableCustomDrainForNode(ctx, t, client, state.nodeName)
 
 		state.podNames = helpers.CreatePodsFromTemplate(
-			newCtx, t, client, "data/busybox-pods.yaml", state.testCtx.NodeName, customDrainNamespace)
-		helpers.WaitForPodsRunning(newCtx, t, client, customDrainNamespace, state.podNames)
+			ctx, t, client, "data/busybox-pods.yaml", state.nodeName, customDrainNamespace)
+		helpers.WaitForPodsRunning(ctx, t, client, customDrainNamespace, state.podNames)
 
-		return newCtx
+		return ctx
 	})
 
 	feature.Assess("custom drain completes when the DrainRequest is marked done", func(
@@ -98,13 +92,13 @@ func TestNodeDrainerCustomDrain(t *testing.T) {
 		client, err := c.NewClient()
 		require.NoError(t, err)
 
-		event := helpers.NewHealthEvent(state.testCtx.NodeName).
+		event := helpers.NewHealthEvent(state.nodeName).
 			WithErrorCode("79").
 			WithMessage(customDrainMessage)
 		helpers.SendHealthEvent(ctx, t, event)
 
-		drainRequest := helpers.WaitForDrainRequest(ctx, t, client, state.testCtx.NodeName)
-		requireDrainRequest(t, drainRequest, state.testCtx.NodeName, customDrainNamespace, state.podNames[0])
+		drainRequest := helpers.WaitForDrainRequest(ctx, t, client, state.nodeName)
+		requireDrainRequest(t, drainRequest, state.nodeName, customDrainNamespace, state.podNames[0])
 
 		t.Log("Checking that the test pod stays while the DrainRequest is unfinished")
 		require.Never(t, func() bool {
@@ -115,13 +109,13 @@ func TestNodeDrainerCustomDrain(t *testing.T) {
 
 		require.Eventually(t, func() bool {
 			_, _, method, ok := helpers.HealthEventDrainScope(
-				ctx, t, client.RESTConfig(), client, state.testCtx.NodeName, customDrainMessage)
+				ctx, t, client.RESTConfig(), client, state.nodeName, customDrainMessage)
 
 			return ok && method == "Custom"
 		}, helpers.EventuallyWaitTimeout, helpers.WaitInterval,
 			"health event should reach AlreadyDrained with method Custom")
 
-		helpers.WaitForNoDrainRequest(ctx, t, client, state.testCtx.NodeName)
+		helpers.WaitForNoDrainRequest(ctx, t, client, state.nodeName)
 
 		pod := &v1.Pod{}
 		require.NoError(t, client.Resources().Get(ctx, state.podNames[0], customDrainNamespace, pod))
@@ -142,10 +136,7 @@ func TestNodeDrainerCustomDrain(t *testing.T) {
 // customDrainTestState is the cluster state this test changes.
 // teardown puts it back, including when setup stops the test.
 type customDrainTestState struct {
-	testCtx                  *helpers.NodeDrainerTestContext
-	backup                   helpers.CustomDrainBackup
-	configBackup             []byte
-	baseCtx                  context.Context
+	nodeName                 string
 	podNames                 []string
 	restoreFaultRemediation  bool
 	faultRemediationReplicas int32
@@ -159,45 +150,28 @@ func (s *customDrainTestState) teardown(ctx context.Context, t *testing.T, c *en
 		return
 	}
 
-	if s.baseCtx != nil {
-		ctx = s.baseCtx
-	}
-
 	client, err := c.NewClient()
 	require.NoError(t, err)
 
 	s.done = true
 
 	// Deferred calls run last one first, and each still runs when an earlier step stops the test, so the steps are
-	// registered in reverse. On success they run in this order: cancel the quarantine, restore the node-drainer config
-	// while the template volume is still mounted, clean the node, undo the custom drain setup, and restore
-	// fault-remediation after the quarantine is cancelled.
+	// registered in reverse. On success they run in this order: cancel the quarantine, clean the node, remove the
+	// custom drain label, and restore fault-remediation after the quarantine is cancelled.
 	defer restoreFaultRemediationDeployment(ctx, t, client, s.restoreFaultRemediation, s.faultRemediationReplicas)
-	defer func() {
-		nodeName := ""
-		if s.testCtx != nil {
-			nodeName = s.testCtx.NodeName
-		}
 
-		helpers.TeardownCustomDrain(ctx, t, client, &s.backup, nodeName)
-	}()
-
-	if s.testCtx != nil {
-		nodeCtx := context.WithValue(ctx, helpers.NDKeyNodeName, s.testCtx.NodeName)
-		nodeCtx = context.WithValue(nodeCtx, helpers.NDKeyTestNamespace, s.testCtx.TestNamespace)
-
-		defer helpers.TeardownNodeDrainer(nodeCtx, t, c)
+	if s.nodeName == "" {
+		return
 	}
 
-	if len(s.configBackup) > 0 {
-		configCtx := context.WithValue(ctx, helpers.FRKeyNodeDrainerConfigMapBackup, s.configBackup)
+	defer helpers.TeardownCustomDrain(ctx, t, client, s.nodeName)
 
-		defer helpers.RestoreNodeDrainerConfig(configCtx, t, c)
-	}
+	nodeCtx := context.WithValue(ctx, helpers.NDKeyNodeName, s.nodeName)
+	nodeCtx = context.WithValue(nodeCtx, helpers.NDKeyTestNamespace, customDrainNamespace)
 
-	if s.testCtx != nil {
-		s.cancelQuarantine(ctx, t, client)
-	}
+	defer helpers.TeardownNodeDrainer(nodeCtx, t, c)
+
+	s.cancelQuarantine(ctx, t, client)
 }
 
 // cancelQuarantine closes the health event of the test before fault-remediation is restored. The event is drained
@@ -206,12 +180,12 @@ func (s *customDrainTestState) teardown(ctx context.Context, t *testing.T, c *en
 func (s *customDrainTestState) cancelQuarantine(ctx context.Context, t *testing.T, client klient.Client) {
 	t.Helper()
 
-	if !helpers.CancelQuarantineByManualUncordon(ctx, t, client, s.testCtx.NodeName) {
+	if !helpers.CancelQuarantineByManualUncordon(ctx, t, client, s.nodeName) {
 		return
 	}
 
 	status, _ := helpers.HealthEventQuarantineStatus(
-		ctx, t, client.RESTConfig(), client, s.testCtx.NodeName, customDrainMessage)
+		ctx, t, client.RESTConfig(), client, s.nodeName, customDrainMessage)
 	assert.Equal(t, cancelledQuarantineStatus, status, "the health event of the test should be Cancelled")
 }
 
