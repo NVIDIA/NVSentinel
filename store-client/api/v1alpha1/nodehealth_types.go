@@ -209,7 +209,8 @@ const (
 	QuarantineStateWouldQuarantine QuarantineState = "WouldQuarantine"
 	// QuarantineStateReleased means that fault-quarantine released the node at the end of the session.
 	QuarantineStateReleased QuarantineState = "Released"
-	// QuarantineStateCancelled means that someone else uncordoned or untainted the node during the session.
+	// QuarantineStateCancelled means that the session ended with no release by fault-quarantine. Someone else
+	// uncordoned or untainted the node, or fault-quarantine left dry run.
 	QuarantineStateCancelled QuarantineState = "Cancelled"
 )
 
