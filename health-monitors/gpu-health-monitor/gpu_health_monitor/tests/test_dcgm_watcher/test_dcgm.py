@@ -2877,3 +2877,20 @@ def test_remote_handle_raises_when_no_address_connects(mock_handle):
     )
     with pytest.raises(RuntimeError, match="Unable to connect to any DCGM address: a:5555.*b:5555"):
         watcher._create_dcgm_handle()
+
+
+@pytest.mark.parametrize(
+    "defined, expected",
+    [
+        pytest.param({"DCGM_FI_DEV_UUID": 54, "DCGM_FI_DEV_PCI_BUSID": 57}, (54, 57), id="old-names-only"),
+        pytest.param({"DCGM_FI_DEV_GPU_UUID": 54, "DCGM_FI_DEV_PCI_BUS_ID": 57}, (54, 57), id="new-names-only"),
+        pytest.param({"DCGM_FI_DEV_UUID": 54}, None, id="pci-field-missing"),
+        pytest.param({}, None, id="no-names"),
+    ],
+)
+def test_gpu_identity_field_ids_accepts_old_and_new_field_names(
+    monkeypatch: pytest.MonkeyPatch, defined: dict[str, int], expected: tuple[int, int] | None
+) -> None:
+    monkeypatch.setattr(dcgm, "dcgm_fields", SimpleNamespace(**defined))
+
+    assert dcgm._gpu_identity_field_ids() == expected

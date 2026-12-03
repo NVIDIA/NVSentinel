@@ -108,10 +108,23 @@ def _identifier_text(value: object) -> str:
     return text
 
 
+def _field_id(*names: str) -> int | None:
+    """Return the ID of the first of the given DCGM field names that the bindings define.
+
+    DCGM 4.7 renamed many fields and kept the old names only as deprecated aliases,
+    while DCGM 4.5 and older have only the old names. Pass the new name first.
+    """
+    for name in names:
+        field_id = getattr(dcgm_fields, name, None)
+        if field_id is not None:
+            return field_id
+    return None
+
+
 def _gpu_identity_field_ids() -> tuple[int, int] | None:
     """The DCGM field IDs of the GPU UUID and PCI bus ID, or None when the bindings lack them."""
-    uuid_field = getattr(dcgm_fields, "DCGM_FI_DEV_UUID", None)
-    pci_field = getattr(dcgm_fields, "DCGM_FI_DEV_PCI_BUSID", None)
+    uuid_field = _field_id("DCGM_FI_DEV_GPU_UUID", "DCGM_FI_DEV_UUID")
+    pci_field = _field_id("DCGM_FI_DEV_PCI_BUS_ID", "DCGM_FI_DEV_PCI_BUSID")
     if uuid_field is None or pci_field is None:
         return None
     return uuid_field, pci_field
@@ -1561,6 +1574,11 @@ class DCGMWatcher:
             if identity_fields:
                 watched_fields.extend(identity_fields)
                 watched_descriptions.append(f"{', '.join(map(str, identity_fields))} (GPU UUID, PCI bus ID)")
+            else:
+                log.warning(
+                    "The DCGM bindings define no GPU UUID or PCI bus ID field; "
+                    "health events use the identities in the GPU metadata file"
+                )
 
             if watched_fields:
                 # Field-group names must be unique across all clients of the hostengine.
