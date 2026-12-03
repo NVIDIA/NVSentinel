@@ -86,4 +86,5 @@ Each record states one decision: the context that forced it, what was decided, w
 | 073 | [Fault Quarantine — Circuit Breaker Limits for Node Groups and Failure Domains (proposed)](073-fault-quarantine-breaker-node-groups.md) |
 | 076 | [Health Monitors — Integration with NVHV (proposed)](076-integration-with-nvhv.md) |
 | 077 | [Architecture — Move NVIDIA Detection out of the Labeler (proposed)](077-nvidia-labeler.md) |
+| 078 | [DCGM — Unified Version-Lane Client Selection for DCGM 4.x and Later (proposed)](078-dcgm-runtime-client-selection.md) |
 | 079 | [Health Monitors — Health Monitors Own Device Recovery (proposed)](079-device-neutral-recovery.md) |
