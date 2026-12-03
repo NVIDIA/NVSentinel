@@ -1501,7 +1501,7 @@ func setupConfiguredTest(t *testing.T, tomlConfig config.TomlConfig, dryRun bool
 		tomlConfig.PartialRemediationEntityTypes,
 		dryRun,
 		tomlConfig.SystemNamespaces,
-		informers.NodeFields(nil),
+		informers.NodeFieldsWithRules(nil, config.NodeRuleExpressions(tomlConfig.RuleSets)),
 		policies.LabelKeys()...,
 	)
 	require.NoError(t, err)
@@ -1779,8 +1779,9 @@ func assertNodeLabel(t *testing.T, client kubernetes.Interface, ctx context.Cont
 	}, 30*time.Second, 1*time.Second)
 }
 
-// nodeStateLabel reads the node state label from the API server, where the state manager reads it: the node cache
-// does not keep the label. An empty value means the node has no state label or one with an empty value.
+// nodeStateLabel reads the node state label from the API server, where the state manager reads it.
+// The node cache also keeps the label for the drain-stopped gauge. An empty value means the node
+// has no state label or one with an empty value.
 func nodeStateLabel(t *testing.T, setup *testSetup, nodeName string) statemanager.NVSentinelStateLabelValue {
 	t.Helper()
 
@@ -1989,6 +1990,32 @@ func TestReconciler_CoveredAlreadyDrainedRecordsScope(t *testing.T) {
 	require.GreaterOrEqual(t, partialSkipped, 1.0)
 }
 
+func TestReconciler_CoveredAlreadyDrained_MovesDrainStoppedToDrainSucceeded(t *testing.T) {
+	const nodeName = "covered-drain-stopped-node"
+
+	setup := setupDirectTest(t, []config.UserNamespace{
+		{Name: "test-*", Mode: config.ModeImmediateEvict},
+	}, false)
+	prepareCoveredNode(t, setup, nodeName)
+
+	node, err := setup.client.CoreV1().Nodes().Get(setup.ctx, nodeName, metav1.GetOptions{})
+	require.NoError(t, err)
+	node.Labels[statemanager.NVSentinelStateLabelKey] = string(statemanager.DrainStoppedLabelValue)
+	_, err = setup.client.CoreV1().Nodes().Update(setup.ctx, node, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	waitForCachedNodeLabel(t, setup.informersInstance, nodeName,
+		statemanager.NVSentinelStateLabelKey, string(statemanager.DrainStoppedLabelValue))
+
+	event := partialQuarantinedEvent(nodeName, model.AlreadyQuarantined)
+	event["healtheventstatus"].(*protos.HealthEventStatus).DrainDecision = &protos.DrainDecision{
+		Method: model.DrainMethodBuiltIn,
+		Scope:  &protos.Entity{EntityType: "GPU_UUID", EntityValue: "GPU-0"},
+	}
+	require.NoError(t, setup.reconciler.ProcessEventGeneric(
+		setup.ctx, event, setup.mockCollection, setup.healthEventStore, nodeName))
+	require.Equal(t, statemanager.DrainSucceededLabelValue, nodeStateLabel(t, setup, nodeName))
+}
+
 // TestReconciler_CoveredAlreadyDrainedKeepsExistingRecord does not replace a decision that is
 // already stored on the event.
 func TestReconciler_CoveredAlreadyDrainedKeepsExistingRecord(t *testing.T) {
@@ -2121,6 +2148,12 @@ func TestReconciler_HealthyAndSkipRecordNoScope(t *testing.T) {
 			name:      "skip moves quarantined to drain-succeeded",
 			mutate:    skip,
 			label:     statemanager.QuarantinedLabelValue,
+			wantLabel: statemanager.DrainSucceededLabelValue,
+		},
+		{
+			name:      "skip moves drain-stopped to drain-succeeded",
+			mutate:    skip,
+			label:     statemanager.DrainStoppedLabelValue,
 			wantLabel: statemanager.DrainSucceededLabelValue,
 		},
 		{
@@ -2750,6 +2783,11 @@ func TestReconciler_CustomDrainHappyPath(t *testing.T) {
 		{
 			name:              "moves quarantined to drain-succeeded",
 			labelAtCompletion: statemanager.QuarantinedLabelValue,
+			wantLabel:         statemanager.DrainSucceededLabelValue,
+		},
+		{
+			name:              "moves drain-stopped to drain-succeeded",
+			labelAtCompletion: statemanager.DrainStoppedLabelValue,
 			wantLabel:         statemanager.DrainSucceededLabelValue,
 		},
 		{
@@ -3731,6 +3769,22 @@ func applyRecordedDrainDecision(t *testing.T, event map[string]any, updates []ma
 func latestDrainDecision(t *testing.T, updates []map[string]any) map[string]any {
 	t.Helper()
 
+	decision := latestDecisionMap(t, updates)
+	_, hasRuleset := decision["ruleset"]
+	_, hasCamelRuleSet := decision["ruleSet"]
+	assert.True(t, hasRuleset, "stored rule set key is ruleset")
+	assert.False(t, hasCamelRuleSet)
+	_, hasMethod := decision["method"]
+	assert.True(t, hasMethod)
+
+	return decision
+}
+
+// latestDecisionMap returns the last decision write as the store encodes it.
+// A stop decision has no method, so this does not check the method key.
+func latestDecisionMap(t *testing.T, updates []map[string]any) map[string]any {
+	t.Helper()
+
 	var decision map[string]any
 
 	for _, update := range updates {
@@ -3751,13 +3805,7 @@ func latestDrainDecision(t *testing.T, updates []map[string]any) map[string]any 
 		require.NoError(t, json.Unmarshal(raw, &decision))
 	}
 
-	require.NotNil(t, decision, "drain decision should be written before the drain action")
-	_, hasRuleset := decision["ruleset"]
-	_, hasCamelRuleSet := decision["ruleSet"]
-	assert.True(t, hasRuleset, "stored rule set key is ruleset")
-	assert.False(t, hasCamelRuleSet)
-	_, hasMethod := decision["method"]
-	assert.True(t, hasMethod)
+	require.NotNil(t, decision, "a drain decision should be stored")
 
 	return decision
 }
@@ -3807,6 +3855,7 @@ func drainDecisionUpdateCount(updates []map[string]any) int {
 type recordingDataStore struct {
 	*mockDataStore
 	mu      sync.Mutex
+	filters []map[string]any
 	updates []map[string]any
 }
 
@@ -3814,6 +3863,10 @@ type recordingDataStore struct {
 func (s *recordingDataStore) UpdateDocument(ctx context.Context, filter, update any) (*sdkclient.UpdateResult, error) {
 	if updateMap, ok := update.(map[string]any); ok {
 		s.mu.Lock()
+		if filterMap, filterOK := filter.(map[string]any); filterOK {
+			s.filters = append(s.filters, filterMap)
+		}
+
 		s.updates = append(s.updates, updateMap)
 		s.mu.Unlock()
 	}

@@ -28,6 +28,9 @@ const (
 	StatusFailed     Status = "Failed"
 	StatusSucceeded  Status = "Succeeded"
 	AlreadyDrained   Status = "AlreadyDrained"
+	// Stopped means a stop rule set matched. node-drainer did not drain, and
+	// fault-remediation does not start. It is different from AlreadyDrained.
+	Stopped Status = "Stopped"
 )
 
 const (

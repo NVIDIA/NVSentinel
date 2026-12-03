@@ -73,7 +73,7 @@ protobuf:
   # renovate: datasource=go depName=google.golang.org/grpc/cmd/protoc-gen-go-grpc depType=protobuf
   protoc_gen_go_grpc: 'v1.6.2'
   # renovate: datasource=pypi depName=grpcio-tools depType=protobuf
-  grpcio_tools: '1.85.3'
+  grpcio_tools: '1.85.4'
   # CRD/Protoc-gen-crd
   # renovate: datasource=github-tags depName=yandex/protoc-gen-crd depType=protobuf
   protoc_gen_crd: 'v1.1.0'
@@ -108,7 +108,7 @@ testing_tools:
   # renovate: datasource=github-releases depName=helm/helm depType=testing_tools
   helm: 'v4.3.2'
   # renovate: datasource=github-releases depName=helm-unittest/helm-unittest depType=testing_tools
-  helm_unittest: 'v1.2.1'
+  helm_unittest: 'v1.3.0'
   # renovate: datasource=github-releases depName=kubernetes-sigs/kwok depType=testing_tools
   kwok: 'v0.8.0'
   # renovate: datasource=helm depName=kwok depType=testing_tools
