@@ -1384,7 +1384,7 @@ func (i *Informers) GetNode(nodeName string) (*v1.Node, error) {
 
 		// Wrapping a NotFound lets callers tell a node missing from the cache from a failed lookup.
 		return nil, fmt.Errorf("node %s not found in cache: %w", nodeName,
-			errors.NewNotFound(v1.Resource("nodes"), nodeName))
+			apierrors.NewNotFound(v1.Resource("nodes"), nodeName))
 	}
 
 	node, ok := nodeObj.(*v1.Node)
@@ -1403,7 +1403,7 @@ func (i *Informers) NodeDeleted(ctx context.Context, nodeName string) (bool, err
 	switch {
 	case err == nil:
 		return false, nil
-	case errors.IsNotFound(err):
+	case apierrors.IsNotFound(err):
 		return true, nil
 	default:
 		return false, fmt.Errorf("error getting node %s from the API server: %w", nodeName, err)

@@ -645,6 +645,42 @@ func isTerminalAction(action evaluator.DrainAction) bool {
 	return false
 }
 
+// executeCancel marks the event Cancelled. A deleted node's DrainRequest can no longer complete.
+// It is deleted before the event turns terminal, so a failed or timed-out deletion is retried with
+// the event, and the retry finishes this cancellation whatever node of the name exists by then.
+func (r *Reconciler) executeCancel(ctx context.Context, action *evaluator.DrainActionResult,
+	healthEvent model.HealthEventWithStatus, event datastore.Event, database queue.DataStore, eventID string) error {
+	nodeName := healthEvent.HealthEvent.NodeName
+
+	if action.NodeDeleted {
+		r.deletedNodeCancels.Store(eventID, struct{}{})
+
+		cleanupCtx, cancel := context.WithTimeout(ctx, deletedNodeCleanupTimeout)
+		err := r.deleteCustomDrainCR(cleanupCtx, nodeName, event)
+
+		cancel()
+
+		if err != nil {
+			return err
+		}
+	}
+
+	if err := r.executeCancelStatus(ctx, healthEvent, event, database, action.Status); err != nil {
+		return err
+	}
+
+	if action.NodeDeleted {
+		r.deletedNodeCancels.Delete(eventID)
+
+		// A newer event of the same node name, as for a replacement, keeps the node's drain.
+		if !r.newerDrainInProgress(nodeName, healthEvent.CreatedAt) {
+			r.queueManager.ClearNodeDraining(nodeName)
+		}
+	}
+
+	return nil
+}
+
 func (r *Reconciler) executeTerminalAction(ctx context.Context, action *evaluator.DrainActionResult,
 	healthEvent model.HealthEventWithStatus, event datastore.Event, database queue.DataStore, eventID string) error {
 	nodeName := healthEvent.HealthEvent.NodeName
@@ -663,37 +699,7 @@ func (r *Reconciler) executeTerminalAction(ctx context.Context, action *evaluato
 
 	case evaluator.ActionCancel:
 		r.clearEventStatus(eventID, nodeName)
-
-		// A deleted node's DrainRequest can no longer complete. It is deleted before the event
-		// turns terminal, so a failed or timed-out deletion is retried with the event, and the
-		// retry finishes this cancellation whatever node of the name exists by then.
-		if action.NodeDeleted {
-			r.deletedNodeCancels.Store(eventID, struct{}{})
-
-			cleanupCtx, cancel := context.WithTimeout(ctx, deletedNodeCleanupTimeout)
-			err := r.deleteCustomDrainCR(cleanupCtx, nodeName, event)
-
-			cancel()
-
-			if err != nil {
-				return err
-			}
-		}
-
-		if err := r.executeCancelStatus(ctx, healthEvent, event, database, action.Status); err != nil {
-			return err
-		}
-
-		if action.NodeDeleted {
-			r.deletedNodeCancels.Delete(eventID)
-
-			// A newer event of the same node name, as for a replacement, keeps the node's drain.
-			if !r.newerDrainInProgress(nodeName, healthEvent.CreatedAt) {
-				r.queueManager.ClearNodeDraining(nodeName)
-			}
-		}
-
-		return nil
+		return r.executeCancel(ctx, action, healthEvent, event, database, eventID)
 
 	case evaluator.ActionStop:
 		return r.executeStop(ctx, action, healthEvent, event, database, eventID)
