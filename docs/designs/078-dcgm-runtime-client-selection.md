@@ -147,7 +147,7 @@ Returning raw `system` and `error_code` values alongside their names preserves `
 #### Proxy runtime behavior
 
 - **Shared health/field session:** Health checks and field reads share one DCGM session and entity group at the shortest requested sampling interval. Any DCGM error drops the session to reconnect; on connect, the proxy cleans only stale proxy groups so older direct-DCGM monitors keep working during upgrades.
-- **Dedicated, serialized diagnostics:** Diagnostics use a separate DCGM connection and a per-node lock so long runs never delay health checks or collide with `DCGM_ST_IN_USE`. Tenant GPU ownership is resolved after acquiring the lock so the GPU list is current when the run starts.
+- **Dedicated, serialized diagnostics:** Diagnostics use a separate DCGM connection and a per-node lock so long runs never delay health checks or collide with `DCGM_ST_IN_USE`. Tenant pod verification (including the active `preflight-dcgm-diag` window) and GPU ownership resolution run after acquiring the lock so both are current when the run starts (rejecting with `PERMISSION_DENIED` if `preflight-dcgm-diag` has already terminated).
 - **Concurrency caps:** The gRPC server runs 16 worker threads and caps diagnostics at 8 (matching an 8-GPU node) with at most 1 in-flight call per tenant pod (excess calls return retryable `UNAVAILABLE`). Half the threads stay reserved so tenant bursts cannot starve `gpu-health-monitor`.
 - **Cancellation:** Queued callers that cancel exit immediately and free their slot. Active cancellations repeat `dcgmStopDiagnostic` every second until the run stops (because DCGM ignores a stop call sent before startup finishes) and wait for the stop worker before closing the handle.
 - **Diagnostic retries and hostengine failover:** Because `dcgmStopDiagnostic` is node-wide (not GPU-scoped), the proxy never stops an external diagnostic. On `DCGM_ST_DIAG_ALREADY_RUNNING`, it returns `dcgm_status` so callers retry after 60s; other `DCGM_ST_*` errors also return in `dcgm_status` for caller-controlled retries. If the diagnostic connection fails, the proxy drops the shared session so the next call retries configured hostengine addresses.
@@ -222,8 +222,9 @@ sequenceDiagram
     PF-->>Pod: Inject preflight-dcgm-diag + proxy env, token & CA mount
     Note over Pod,DCGM: Pod scheduled to Node X and GPUs allocated by kubelet
     Check->>Proxy: RunDiagnostic(level) (Bearer SA token over TLS)
-    Proxy->>API: TokenReview + read Pod (verify UID, node & init container)
+    Proxy->>API: TokenReview (verify token & pod claims)
     Proxy->>Proxy: Acquire per-node diagnostic lock
+    Proxy->>API: Read Pod (verify UID, node & active preflight-dcgm-diag window)
     Proxy->>Kubelet: PodResources List (device-plugin GPUs)
     Proxy->>API: Read ResourceClaims & ResourceSlices (DRA GPUs)
     Proxy->>DCGM: Map UUIDs -> GPU IDs, RunDiagnostic(pod GPUs only)
