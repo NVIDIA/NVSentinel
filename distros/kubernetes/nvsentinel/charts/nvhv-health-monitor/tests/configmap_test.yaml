@@ -38,6 +38,4 @@ tests:
             disabled_checks:
               - gpu_average_power_draw
               - gpu_performance_state
-              - gpu_power_limit
-              - gpu_sensor_throttle
               - nvlink_fabric
