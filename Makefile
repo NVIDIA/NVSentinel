@@ -564,6 +564,10 @@ UMBRELLA_ONLY_CHARTS := csp-health-monitor event-exporter fault-quarantine \
                        fault-remediation health-events-analyzer mongodb-store \
                        node-drainer
 
+# nvhv-health-monitor requires an NVHV image and none is published, so lint
+# renders it with a placeholder; example.invalid never resolves.
+HELM_LINT_NVHV_IMAGE := nvhv.image.repository=example.invalid/nvhv,nvhv.image.tag=lint
+
 .PHONY: helm-lint
 helm-lint:
 	@echo "🎯 Validating Helm charts..."
@@ -594,10 +598,12 @@ helm-lint:
 					echo "Skipping $$chart_name (needs umbrella context)"; \
 					continue;; \
 			esac; \
+			extra=""; \
+			if [ "$$chart_name" = "nvhv-health-monitor" ]; then extra="--set $(HELM_LINT_NVHV_IMAGE)"; fi; \
 			echo "Validating chart: $$chart_name"; \
-			helm lint "$$chart_dir" -f distros/kubernetes/nvsentinel/values.yaml || exit 1; \
+			helm lint "$$chart_dir" -f distros/kubernetes/nvsentinel/values.yaml $$extra || exit 1; \
 			echo "Testing template rendering for: $$chart_name"; \
-			helm template "$$chart_name" "$$chart_dir" -f distros/kubernetes/nvsentinel/values.yaml >/dev/null || exit 1; \
+			helm template "$$chart_name" "$$chart_dir" -f distros/kubernetes/nvsentinel/values.yaml $$extra >/dev/null || exit 1; \
 			echo ""; \
 		fi; \
 	done
@@ -609,7 +615,8 @@ helm-lint:
 	@echo "Validating disabled-by-default charts with full context..."
 	helm template nvsentinel distros/kubernetes/nvsentinel \
 		$$(grep -oE 'condition: *[a-zA-Z0-9_.]+' distros/kubernetes/nvsentinel/Chart.yaml \
-			| awk '{print "--set "$$2"=true"}' | tr '\n' ' ') >/dev/null
+			| awk '{print "--set "$$2"=true"}' | tr '\n' ' ') \
+		--set $(subst nvhv.image,nvhv-health-monitor.nvhv.image,$(HELM_LINT_NVHV_IMAGE)) >/dev/null
 	@echo ""
 	@echo "✅ Parent chart, standalone-renderable component charts, and all charts with every dependency enabled validated"
 
