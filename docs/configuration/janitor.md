@@ -125,6 +125,19 @@ janitor:
 
 When `true`, the RebootNode and TerminateNode controllers do not call the Janitor Provider. Thus, the Janitor does not trigger real node reboots or terminations. Use this setting to test the creation of janitor CRs by fault-remediation, without real node reboots or terminations.
 
+Each controller can also set its own `manualMode`, which overrides the global value for that controller alone:
+
+```yaml
+janitor:
+  config:
+    manualMode: true
+    controllers:
+      gpuReset:
+        manualMode: false
+```
+
+A controller that does not set `manualMode` inherits `config.manualMode`, in the same way as `timeout`. Use a per-controller value to stage one kind of remediation at a time, for example to let GPU resets run while reboots and terminations still wait for an operator.
+
 A GPUReset waits before it stops any service, with a `ManualMode` condition whose reason is `OutsideActorRequired`. It changes no node label and creates no reset Job. When manual mode is turned off and janitor restarts, the GPUReset continues with a new start time, so the time it waited does not count against the timeout. A GPUReset that had already started stopping services when manual mode was turned on finishes normally.
 
 A request that waits in manual mode is not deleted when its node is uncordoned. Delete the waiting `RebootNode`, `TerminateNode` and `GPUReset` resources before you turn manual mode off or disable a controller. The webhook rejects the delete while the controller of the kind is disabled, and with manual mode off the controller runs every request that is still waiting, unless the check in [Require Node Out of Service](#require-node-out-of-service) refuses it.
