@@ -187,7 +187,8 @@ class TestDCGMHealthChecks:
 
         assert watcher._thermal_margin_enabled is False
         dcgm_group.health.Set.assert_called_once_with(dcgm_structs.DCGM_HEALTH_WATCH_ALL & ~0x2000 & ~0x1000)
-        dcgm_group.samples.WatchFields.assert_not_called()
+        # Only the GPU identity fields are watched, not the thermal margin field.
+        assert watcher._field_group.fieldIds == [dcgm_fields.DCGM_FI_DEV_UUID, dcgm_fields.DCGM_FI_DEV_PCI_BUSID]
 
     def test_unsupported_power_brake_field_is_disabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """No clocks-event-reasons field in this DCGM build → monitor disables itself."""
