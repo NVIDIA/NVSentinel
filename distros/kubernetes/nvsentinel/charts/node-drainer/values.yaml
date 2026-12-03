@@ -122,6 +122,27 @@ partialDrainEnabled: false
 # node_drainer_events_processed_total already separates partial from full without it.
 partialDrainEntityMetricEnabled: false
 
+# ruleSets stops the drain for the nodes that match. The node stays cordoned.
+# node-drainer does not evict its pods, and fault-remediation does not create a
+# maintenance CR for that health event.
+# This release accepts only drain.stop: true. A stop rule set can use only Node rules.
+# Test for a label key before you read it. A missing key makes the rule fail.
+# The highest priority wins. Equal priorities keep the order of this list.
+# enabled defaults to true. Set enabled: false to keep the rule set without using it.
+# Add ruleSets in a separate Helm upgrade after upgrading node-drainer.
+# If an in-progress drain has no stored decision, a new stop rule can stop it.
+ruleSets: []
+#  - name: quarantine-only
+#    priority: 100
+#    match:
+#      all:
+#        - kind: Node
+#          expression: >-
+#            "example.com/pool" in node.metadata.labels &&
+#            node.metadata.labels["example.com/pool"] == "quarantine-only"
+#    drain:
+#      stop: true
+
 # Custom drain configuration for extensible drain handling
 # When enabled, node-drainer creates a customer-defined CR from a template instead of evicting pods directly
 # The customer controller is responsible for draining pods and updating the CR status

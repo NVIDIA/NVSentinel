@@ -401,6 +401,17 @@ func HealthEventDrainScope(
 	return decision.entityType, decision.entityValue, decision.method, ok
 }
 
+// HealthEventDrainStopped reports whether the event has a saved decision and Stopped status.
+func HealthEventDrainStopped(
+	ctx context.Context, t *testing.T, restConfig *rest.Config, client klient.Client, nodeName, message string,
+) bool {
+	t.Helper()
+
+	_, ok := healthEventDrainDecision(ctx, t, restConfig, client, nodeName, message, "Stopped")
+
+	return ok
+}
+
 // storedDrainDecision is the drain decision saved in a health event document.
 type storedDrainDecision struct {
 	entityType, entityValue, method string

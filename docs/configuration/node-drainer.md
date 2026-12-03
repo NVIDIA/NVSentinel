@@ -2,7 +2,7 @@
 
 ## Overview
 
-The node-drainer module safely evacuates workloads from quarantined nodes. Kubernetes then reschedules the pods on healthy nodes. This document describes all the Helm configuration options for system administrators.
+The node-drainer module safely evacuates workloads from quarantined nodes. Kubernetes then reschedules the pods on healthy nodes. This document describes the Helm configuration options for system administrators. To stop the drain for a group of nodes, see [Stop a Drain with Rule Sets](node-drainer-rule-sets.md).
 
 ## Configuration Reference
 

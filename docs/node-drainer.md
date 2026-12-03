@@ -94,6 +94,7 @@ Node Drainer supports three eviction modes for different workload types:
 - **User Namespaces**: Define eviction mode per namespace pattern (supports `*` wildcard)
 - **Pod Drain Policies**: Select eviction modes by pod labels or owner kind. Mutually exclusive with `userNamespaces`
 - **Partial Drain**: Enable or disable partial drain functionality
+- **Stop rule sets**: Stop the drain for selected nodes. The pods stay on the node. See [Stop a Drain with Rule Sets](configuration/node-drainer-rule-sets.md)
 
 ## Key Features
 

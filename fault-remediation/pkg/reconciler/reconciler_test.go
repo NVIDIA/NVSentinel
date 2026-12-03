@@ -47,6 +47,15 @@ import (
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
 
+func TestUnresolvedRemediationReadyEventsQuery_OnlyCompletedDrains(t *testing.T) {
+	t.Parallel()
+
+	filter := unresolvedRemediationReadyEventsQuery("").ToMongo()
+	assert.Equal(t, map[string]any{
+		"$in": []any{string(model.StatusSucceeded), string(model.AlreadyDrained)},
+	}, filter["healtheventstatus.userpodsevictionstatus.status"])
+}
+
 // MockK8sClient is a mock implementation of K8sClient interface
 type MockK8sClient struct {
 	createMaintenanceResourceFn func(ctx context.Context, healthEventData *events.HealthEventData,
