@@ -152,15 +152,24 @@ var _ = Describe("TerminateNodeReconciler", func() {
 			Expect(signalSent.Status).To(Equal(metav1.ConditionFalse))
 			Expect(signalSent.Reason).To(Equal("NodeInService"))
 			Expect(completionTime).NotTo(BeNil())
+
+			// fault-remediation reads NodeTerminated, so it must report the refusal too
+			nodeTerminated := fetchNodeTerminatedCondition(crName)
+			Expect(nodeTerminated.Status).To(Equal(metav1.ConditionFalse))
+			Expect(nodeTerminated.Reason).To(Equal("NodeInService"))
 		})
 
 		It("Should terminate a cordoned node", func() {
 			node.Spec.Unschedulable = true
 			Expect(k8sClient.Update(ctx, node)).To(Succeed())
 
-			signalSent, _ := reconcileOnce()
+			signalSent, completionTime := reconcileOnce()
 			Expect(signalSent).NotTo(BeNil())
 			Expect(signalSent.Status).To(Equal(metav1.ConditionTrue))
+
+			// The termination is in progress: the request is not complete and not failed
+			Expect(completionTime).To(BeNil())
+			Expect(fetchNodeTerminatedCondition(crName).Status).To(Equal(metav1.ConditionUnknown))
 		})
 
 		It("Should terminate a node that NVSentinel quarantined without a cordon", func() {
@@ -281,6 +290,10 @@ var _ = Describe("TerminateNodeReconciler", func() {
 				return false
 			}, timeout, interval).Should(BeTrue())
 
+			// fault-remediation reads NodeTerminated, so it must report the failure too
+			nodeTerminated := fetchNodeTerminatedCondition(crName)
+			Expect(nodeTerminated.Status).To(Equal(metav1.ConditionFalse))
+			Expect(nodeTerminated.Reason).To(Equal("Failed"))
 		})
 	})
 
@@ -591,4 +604,19 @@ func findTerminateCondition(conditions []metav1.Condition, conditionType string)
 		}
 	}
 	return nil
+}
+
+// fetchNodeTerminatedCondition reads the TerminateNode from the API server and returns its NodeTerminated condition,
+// which fault-remediation reads to tell whether the request finished.
+func fetchNodeTerminatedCondition(name string) *metav1.Condition {
+	GinkgoHelper()
+
+	var terminateNode janitordgxcnvidiacomv1alpha1.TerminateNode
+	Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name}, &terminateNode)).To(Succeed())
+
+	condition := findTerminateCondition(terminateNode.Status.Conditions,
+		janitordgxcnvidiacomv1alpha1.TerminateNodeConditionNodeTerminated)
+	Expect(condition).NotTo(BeNil())
+
+	return condition
 }

@@ -112,7 +112,8 @@ global:
   partialRemediationEntityTypes:
     GPU_UUID:
       devices:
-        - resourceNames: ["nvidia.com/gpu", "nvidia.com/pgpu"]
+        - resourceNames: ["nvidia.com/gpu", "nvidia.com/pgpu", "nvidia.com/gpu.shared"]
+          replicaSeparator: "::"
         - driver: gpu.nvidia.com
           deviceClasses: ["gpu.nvidia.com"]
           entityValueAttribute: uuid
@@ -120,7 +121,7 @@ global:
 ```
 
 - Each key is an entity type of health events, such as `GPU_UUID`.
-- `devices` lists how pods get a device of that type. A device-plugin entry sets `resourceNames`, the exact resource names that pods request. A DRA entry sets `driver`, the name that the kubelet reports for an allocated device, `deviceClasses`, the DeviceClass names that pods use in their claims, and `entityValueAttribute`, the ResourceSlice attribute whose value health events report for the device. One entry cannot set both kinds of fields.
+- `devices` lists how pods get a device of that type. A device-plugin entry sets `resourceNames`, the exact resource names that pods request. A DRA entry sets `driver`, the name that the kubelet reports for an allocated device, `deviceClasses`, the DeviceClass names that pods use in their claims, and `entityValueAttribute`, the ResourceSlice attribute whose value health events report for the device. One entry cannot set both kinds of fields. A device-plugin entry can also set `replicaSeparator`; see [GPU sharing](#gpu-sharing).
 - `scopedActions` lists the actions, built-in or custom, that repair one device of the type. An action can be listed under only one entity type. Any other action drains the full node.
 
 The chart fails the install if an entry breaks these rules, and the node-drainer checks them again when it starts.
@@ -142,9 +143,9 @@ To stop partial drains for GPUs but keep another type, set `GPU_UUID.scopedActio
 
 A health event with a scoped action must include an entity of that type with a value. Otherwise the drain fails and retries.
 
-A partial drain waits if a pod requests a device of the entity type and its `dgxc.nvidia.com/devices` annotation has no entry for that resource name or DRA driver. This happens when the metadata-collector is not working, when its pod device mapper is disabled (`metadata-collector.podMapper.enabled: false`), or when the mapper wrote the annotation before you added the name. Rather than drain the wrong pods, the node-drainer returns an error and retries the event until the annotation has the entry or the pod is removed. A pod requests a device through a container limit for one of the `resourceNames`, or through a DRA ResourceClaim for one of the `deviceClasses`. The node-drainer reads the ResourceClaims of a pod only when its annotation has no entry for one of the drivers of the entity type.
+A partial drain waits if a pod requests a device of the entity type and its `dgxc.nvidia.com/devices` annotation has no entry for that resource name or DRA driver. This happens when the pod device mapper is not working, when it is disabled (`metadata-collector.podMapper.enabled: false`), or when the mapper wrote the annotation before you added the name. Rather than drain the wrong pods, the node-drainer returns an error and retries the event until the annotation has the entry or the pod is removed. A pod requests a device through a container limit for one of the `resourceNames`, or through a DRA ResourceClaim for one of the `deviceClasses`. The node-drainer reads the ResourceClaims of a pod only when its annotation has no entry for one of the drivers of the entity type.
 
-The pod device mapper of the metadata-collector records the devices of every entity type in this map. For a device-plugin entry, it records the device IDs that the plugin reports, so those IDs must be the entity values that health events report. For a DRA entry, it records the value of the `entityValueAttribute` attribute of the device in its ResourceSlice. The attribute must have a string value. The mapper runs only on the nodes where the metadata-collector runs, which are NVIDIA GPU nodes. See [Recorded devices](metadata-collector.md#recorded-devices).
+The pod device mapper records the devices of every entity type in this map. For a device-plugin entry, it records the device IDs that the plugin reports, so those IDs must be the entity values that health events report. For a DRA entry, it records the value of the `entityValueAttribute` attribute of the device in its ResourceSlice. The attribute must have a string value. The mapper runs on the nodes that `metadata-collector.podMapper.nodeSelector` selects, by default the NVIDIA GPU nodes. See [Recorded devices](pod-device-mapper.md#recorded-devices).
 
 IMPORTANT: If partial drain is enabled, each action in `scopedActions` must map to a custom resource in fault-remediation that acts only on the device that the event names, with the same entity type in `impactedEntityScope`. Otherwise the chart fails the install or upgrade. If fault-remediation still gets an action that the partial drain does not cover, it creates no CR and retries the event. See [partial drains in fault-remediation](fault-remediation.md#partial-drains).
 
@@ -162,23 +163,46 @@ global:
   partialDrainEnabled: true
 ```
 
+#### GPU sharing
+
+With GPU sharing in the NVIDIA device plugin, time-slicing or MPS, the plugin reports each replica of a GPU as `<uuid>::<replica>`, such as `GPU-aaaa::0` and `GPU-aaaa::1`. Health events name the GPU by its UUID, `GPU-aaaa`. The default entry sets `replicaSeparator: "::"`, so the pod device mapper records only the part before the first `::`. A partial drain for `GPU-aaaa` then evicts every pod that uses a replica of that GPU.
+
+With `renameByDefault: true`, the NVIDIA device plugin advertises shared GPUs as `nvidia.com/gpu.shared`. The default device-plugin entry includes this resource.
+
+The NVIDIA device plugin uses only this name for renamed shared GPUs; it does not accept other names. If another device plugin advertises shared GPUs under a different resource name with the same `<uuid>::<replica>` IDs, add that name to the same device-plugin entry, so that it uses the same `replicaSeparator`. Helm replaces the `devices` list when you override it. Include the DRA entry in the override to keep it.
+
+```yaml
+global:
+  partialRemediationEntityTypes:
+    GPU_UUID:
+      devices:
+        - resourceNames: ["nvidia.com/gpu", "nvidia.com/pgpu", "nvidia.com/gpu.shared", "example.com/gpu.shared"]
+          replicaSeparator: "::"
+        - driver: gpu.nvidia.com
+          deviceClasses: ["gpu.nvidia.com"]
+          entityValueAttribute: uuid
+      scopedActions: ["COMPONENT_RESET"]
+```
+
+A resource name can have only one `replicaSeparator`. Set it only for a device plugin that adds such a suffix. For a plugin whose IDs contain the separator as part of the device ID, leave it empty, which records the IDs as they are. DRA entries cannot set it.
+
 #### Changing entityValueAttribute
 
 Change the `entityValueAttribute` of a driver only while partial drains for its entity type are off. After the change, each pod keeps the values of the old attribute in its annotation, under the same driver name, until the pod device mapper on its node writes the new values. The node-drainer cannot tell old values from new ones. During that time, a partial drain finds no pod that uses the failed device and evicts no pod, and the repair then acts on a device that pods still use. Use this order:
 
 1. Set `scopedActions` of the entity type to `[]`, and upgrade. Wait until the node-drainer rollout completes. Events with those actions then drain the full node.
-2. Change `entityValueAttribute`, and upgrade. The metadata-collector pods restart, and each pod writes the new values on its node.
-3. Wait until every node runs a new metadata-collector pod that has finished a successful poll:
+2. Change `entityValueAttribute`, and upgrade. The pod-device-mapper pods restart, and each pod writes the new values on its node.
+3. Wait until every node runs a new pod-device-mapper pod that has finished a successful poll:
    - The DaemonSet runs the new revision on every node: `updatedNumberScheduled` and `numberAvailable` in its status equal `desiredNumberScheduled`. With `updateStrategy.type: OnDelete`, an old pod keeps the old configuration until you delete it, so delete the old pods first.
 
      ```bash
-     kubectl -n nvsentinel get daemonset metadata-collector \
+     kubectl -n nvsentinel get daemonset pod-device-mapper \
        -o jsonpath='{.status.desiredNumberScheduled} {.status.updatedNumberScheduled} {.status.numberAvailable}'
      ```
 
    - Each pod has finished a successful poll: its `metadata_collector_pod_mapper_last_success_timestamp_seconds` is not 0. A new pod starts it at 0, and sets it after a successful poll. A failed poll does not set it. If the metrics endpoint is disabled (`metadata-collector.metrics.enabled: false`), look for the log line `Device mapper pod annotation updates` in the pod log instead. The mapper logs it only after a successful poll, at the info level, so it needs `metadata-collector.logLevel: info`, the default.
 
-   After a successful poll, no annotation on the node holds values of the old attribute: each one has the new values or is removed. A node without a running metadata-collector pod keeps the old values.
+   After a successful poll, no annotation on the node holds values of the old attribute: each one has the new values or is removed. A node without a running pod-device-mapper pod keeps the old values.
 4. Restore `scopedActions`, and upgrade.
 
 If a pod has no annotation after this, the new attribute is missing on one of its DRA devices. The mapper logs `DRA device has no entity value yet` for that pod. Partial drains on its node wait and retry until the attribute is fixed, and they never evict the wrong pods.
@@ -281,9 +305,9 @@ node-drainer:
   drainGPUPods: false
 ```
 
-The node-drainer detects GPU resource requests through device annotations added to pods by the metadata-collector. Pods with device annotations are identified as GPU workloads and eligible for eviction. A pod without the annotation is also a GPU workload if it requests a device of any entity type in [`global.partialRemediationEntityTypes`](#partial-drain), through a container limit for one of its `resourceNames` or a DRA ResourceClaim for one of its `deviceClasses`. By default, these are `nvidia.com/gpu` and `nvidia.com/pgpu` container limits, and the `gpu.nvidia.com` DeviceClass. If the node-drainer cannot read a ResourceClaim, the drain stops and retries.
+The node-drainer detects GPU resource requests through device annotations added to pods by the pod device mapper. Pods with device annotations are identified as GPU workloads and eligible for eviction. A pod without the annotation is also a GPU workload if it requests a device of any entity type in [`global.partialRemediationEntityTypes`](#partial-drain), through a container limit for one of its `resourceNames` or a DRA ResourceClaim for one of its `deviceClasses`. The default container limits are `nvidia.com/gpu`, `nvidia.com/pgpu` and `nvidia.com/gpu.shared`. The default DeviceClass is `gpu.nvidia.com`. If the node-drainer cannot read a ResourceClaim, the drain stops and retries.
 
-The metadata-collector adds device annotations to pods that request GPU resources. The annotations have this format:
+The pod device mapper adds device annotations to pods that request GPU resources. The annotations have this format:
 
 ```yaml
 annotations:
@@ -375,7 +399,7 @@ If the cache cannot resolve a node, node-drainer retries the node, and does not 
 
 Node-drainer keeps a recorded method when the current configuration cannot apply it. In these cases, node-drainer logs an error, increments `node_drainer_processing_errors_total`, and retries:
 
-- The record says `Custom`, but custom drain is off. While custom drain is off, node-drainer does not delete the DrainRequest CR of the health event. Thus, the plugin can continue to drain the node. The name of the CR is `drain-<node name>-<event ID>`, and the CR is in the custom drain namespace. Do one of these steps:
+- The record says `Custom`, but custom drain is off. While custom drain is off, node-drainer does not delete the DrainRequest CR of the health event. Thus, the plugin can continue to drain the node. The name of the CR is `drain-<node name>-<record ID>`, and the CR is in the custom drain namespace. The record ID is the ID of the health event in the datastore (the MongoDB `_id` or the PostgreSQL `id`). Do one of these steps:
   - Enable custom drain again.
   - End the quarantine. Then delete the DrainRequest CR of the health event.
 - The record says `BuiltIn`, custom drain is on with no `nodeSelector`, and both `userNamespaces` and `podDrainPolicies` are empty. Node-drainer does not use the empty lists. With empty lists, node-drainer can mark the node drained while its pods continue to run. While custom drain is off, empty lists act as they do for a health event with no record. Do one of these steps:
