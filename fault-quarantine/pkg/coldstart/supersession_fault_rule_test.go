@@ -74,6 +74,9 @@ func TestColdStartReplay_MatchesLiveReplay(t *testing.T) {
 	tests := []struct {
 		name   string
 		events []event
+		// appliedBeforeRestart: how many of the first events fault-quarantine applied live
+		// before it restarted. Cold start begins from their annotation and replays the rest.
+		appliedBeforeRestart int
 		// wantKeys: the annotation keys left on the node, as entityType:entityValue:errorCode.
 		wantKeys []string
 	}{
@@ -146,6 +149,15 @@ func TestColdStartReplay_MatchesLiveReplay(t *testing.T) {
 			},
 		},
 		{
+			name: "recovery after a restart still clears when a later recovery names the same slot",
+			events: []event{
+				{entities: gpuEntities("0", "P0", "A")},
+				{healthy: true, entities: gpuEntities("0", "P0", "A")},
+				{healthy: true, entities: gpuEntities("0", "P0", "B")},
+			},
+			appliedBeforeRestart: 1,
+		},
+		{
 			name: "recovery without entities clears the whole check",
 			events: []event{
 				{entities: gpuEntities("0", "P0", "A")},
@@ -181,10 +193,21 @@ func TestColdStartReplay_MatchesLiveReplay(t *testing.T) {
 			}
 
 			cold := healthEventsAnnotation.NewHealthEventsAnnotationMap()
+			for _, record := range records[:tt.appliedBeforeRestart] {
+				parsed, err := parseStoredRecord(record)
+				require.NoError(t, err)
+
+				if parsed.HealthEvent.GetIsHealthy() {
+					cold.RemoveEvent(parsed.HealthEvent)
+				} else {
+					cold.AddOrUpdateEvent(parsed.HealthEvent)
+				}
+			}
+
 			resolver := newSupersessionResolver(&latestEventStoreStub{events: records}, records[len(records)-1].CreatedAt)
 
 			for _, healthyPass := range []bool{false, true} {
-				for _, record := range records {
+				for _, record := range records[tt.appliedBeforeRestart:] {
 					parsed, err := parseStoredRecord(record)
 					require.NoError(t, err)
 
