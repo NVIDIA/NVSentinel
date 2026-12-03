@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -117,9 +118,16 @@ type liveWatcherFixture struct {
 	stopped chan error
 }
 
+// shortRetryWindow makes the event watcher stop soon after a failure that does not go away.
+func shortRetryWindow(watcher *eventwatcher.EventWatcher) {
+	watcher.SetLiveEventRetryWindow(2 * time.Second)
+}
+
 // startLiveWatcher runs the real event watcher and the real reconciler against the envtest API server.
 // The API calls of fault-quarantine go through a transport that can fail the PATCH of the node.
-func startLiveWatcher(t *testing.T, ctx context.Context, tomlConfig config.TomlConfig) *liveWatcherFixture {
+func startLiveWatcher(
+	t *testing.T, ctx context.Context, tomlConfig config.TomlConfig, options ...func(*eventwatcher.EventWatcher),
+) *liveWatcherFixture {
 	t.Helper()
 
 	nodeName := "e2e-live-failure-" + generateShortTestID()
@@ -163,6 +171,10 @@ func startLiveWatcher(t *testing.T, ctx context.Context, tomlConfig config.TomlC
 		},
 	)
 
+	for _, option := range options {
+		option(fixture.watcher)
+	}
+
 	go func() {
 		fixture.stopped <- fixture.watcher.Start(ctx)
 	}()
@@ -192,6 +204,20 @@ func (f *liveWatcherFixture) waitForStop(t *testing.T) error {
 	}, 15*time.Second, 50*time.Millisecond, "the event watcher went on past an event that it left with no status")
 
 	return stopErr
+}
+
+// requireStillRunning fails if the event watcher stops.
+func (f *liveWatcherFixture) requireStillRunning(t *testing.T) {
+	t.Helper()
+
+	require.Never(t, func() bool {
+		select {
+		case <-f.stopped:
+			return true
+		default:
+			return false
+		}
+	}, 2*time.Second, 50*time.Millisecond, "the event watcher stopped after an event that it finished")
 }
 
 // restart runs cold start the way the next start of fault-quarantine does. The datastore still has
@@ -234,9 +260,9 @@ func (f *liveWatcherFixture) node(t *testing.T, ctx context.Context) *corev1.Nod
 	return node
 }
 
-// One HTTP 500 on the cordon of a fatal event must not leave the node schedulable while
-// fault-quarantine goes on. The event gets no status, and only cold start replays such an event.
-func TestE2E_QuarantineFailsOnOneInternalError_WatcherStopsAndColdStartQuarantinesTheNode(t *testing.T) {
+// One HTTP 500 on the cordon of a fatal event must not leave the node schedulable. The event watcher
+// tries the event again, quarantines the node and goes on, with no restart.
+func TestE2E_QuarantineFailsOnOneInternalError_WatcherTriesAgainAndQuarantinesTheNode(t *testing.T) {
 	ctx, cancel := context.WithTimeout(e2eTestContext, 60*time.Second)
 	defer cancel()
 
@@ -246,13 +272,40 @@ func TestE2E_QuarantineFailsOnOneInternalError_WatcherStopsAndColdStartQuarantin
 	eventID := generateTestID()
 	f.sendLiveEvent(eventID, "GpuNvlinkWatch")
 
+	require.Eventually(t, func() bool {
+		return f.dbClient.status(eventID) == string(model.Quarantined) && f.changeStream.checkpoints.Load() == 1
+	}, eventuallyTimeout, statusCheckPollInterval)
+	assert.Equal(t, int32(1), f.transport.failed.Load())
+
+	node := f.node(t, ctx)
+	assert.True(t, node.Spec.Unschedulable)
+	assert.Contains(t, node.Spec.Taints, corev1.Taint{
+		Key: "nvidia.com/nvlink-failure", Value: "true", Effect: corev1.TaintEffectNoSchedule,
+	})
+
+	f.requireStillRunning(t)
+}
+
+// If the cordon still fails when the retry window ends, the event watcher stops and leaves the event
+// with no status. Only cold start replays such an event, and it quarantines the node at the next start.
+func TestE2E_QuarantineKeepsFailing_WatcherStopsAndColdStartQuarantinesTheNode(t *testing.T) {
+	ctx, cancel := context.WithTimeout(e2eTestContext, 60*time.Second)
+	defer cancel()
+
+	f := startLiveWatcher(t, ctx, failedQuarantineTestConfig(), shortRetryWindow)
+	f.transport.remaining.Store(math.MaxInt32)
+
+	eventID := generateTestID()
+	f.sendLiveEvent(eventID, "GpuNvlinkWatch")
+
 	stopErr := f.waitForStop(t)
 	require.ErrorContains(t, stopErr, "live event requires replay")
-	assert.Equal(t, int32(1), f.transport.failed.Load())
+	assert.Greater(t, f.transport.failed.Load(), int32(1), "the cordon must be tried again before the watcher stops")
 	assert.Zero(t, f.changeStream.checkpoints.Load(), "the failed event must not be checkpointed")
 	assert.Empty(t, f.dbClient.status(eventID))
 	assert.False(t, f.node(t, ctx).Spec.Unschedulable)
 
+	f.transport.remaining.Store(0)
 	f.restart(t, ctx, map[string]string{eventID: "GpuNvlinkWatch"})
 
 	node := f.node(t, ctx)
@@ -263,11 +316,8 @@ func TestE2E_QuarantineFailsOnOneInternalError_WatcherStopsAndColdStartQuarantin
 	assert.Equal(t, string(model.Quarantined), f.dbClient.status(eventID))
 }
 
-// The same failure on a node that is already quarantined loses the taint of the later event.
-func TestE2E_LaterEventFailsOnOneInternalError_WatcherStopsAndColdStartAppliesItsTaint(t *testing.T) {
-	ctx, cancel := context.WithTimeout(e2eTestContext, 60*time.Second)
-	defer cancel()
-
+// laterEventTestConfig adds a second rule, so that a later event adds a taint to a quarantined node.
+func laterEventTestConfig() config.TomlConfig {
 	tomlConfig := failedQuarantineTestConfig()
 	tomlConfig.RuleSets = append(tomlConfig.RuleSets, config.QuarantineRuleSet{
 		Enabled: true, Name: "xid-failure", Version: "1", Priority: 20,
@@ -277,30 +327,70 @@ func TestE2E_LaterEventFailsOnOneInternalError_WatcherStopsAndColdStartAppliesIt
 		Taint: config.Taint{Key: "nvidia.com/xid-failure", Value: "true", Effect: "NoExecute"},
 	})
 
-	f := startLiveWatcher(t, ctx, tomlConfig)
+	return tomlConfig
+}
+
+var xidFailureTaint = corev1.Taint{Key: "nvidia.com/xid-failure", Value: "true", Effect: corev1.TaintEffectNoExecute}
+
+// quarantineWithFirstEvent quarantines the node with a first event that does not fail.
+func (f *liveWatcherFixture) quarantineWithFirstEvent(t *testing.T) {
+	t.Helper()
 
 	firstEventID := generateTestID()
 	f.sendLiveEvent(firstEventID, "GpuNvlinkWatch")
 	require.Eventually(t, func() bool {
 		return f.dbClient.status(firstEventID) == string(model.Quarantined) && f.changeStream.checkpoints.Load() == 1
 	}, eventuallyTimeout, statusCheckPollInterval)
+}
+
+// The same failure on a node that is already quarantined must not lose the taint of the later event.
+func TestE2E_LaterEventFailsOnOneInternalError_WatcherTriesAgainAndAppliesItsTaint(t *testing.T) {
+	ctx, cancel := context.WithTimeout(e2eTestContext, 60*time.Second)
+	defer cancel()
+
+	f := startLiveWatcher(t, ctx, laterEventTestConfig())
+	f.quarantineWithFirstEvent(t)
 
 	f.transport.remaining.Store(1)
 
 	laterEventID := generateTestID()
 	f.sendLiveEvent(laterEventID, "GpuXidError")
 
+	require.Eventually(t, func() bool {
+		return f.dbClient.status(laterEventID) == string(model.AlreadyQuarantined) &&
+			f.changeStream.checkpoints.Load() == 2
+	}, eventuallyTimeout, statusCheckPollInterval)
+	assert.Equal(t, int32(1), f.transport.failed.Load())
+	assert.Contains(t, f.node(t, ctx).Spec.Taints, xidFailureTaint)
+
+	f.requireStillRunning(t)
+}
+
+// If the update for the later event still fails when the retry window ends, the event watcher stops,
+// and cold start applies the taint at the next start.
+func TestE2E_LaterEventKeepsFailing_WatcherStopsAndColdStartAppliesItsTaint(t *testing.T) {
+	ctx, cancel := context.WithTimeout(e2eTestContext, 60*time.Second)
+	defer cancel()
+
+	f := startLiveWatcher(t, ctx, laterEventTestConfig(), shortRetryWindow)
+	f.quarantineWithFirstEvent(t)
+
+	f.transport.remaining.Store(math.MaxInt32)
+
+	laterEventID := generateTestID()
+	f.sendLiveEvent(laterEventID, "GpuXidError")
+
 	stopErr := f.waitForStop(t)
 	require.ErrorContains(t, stopErr, "live event requires replay")
+	assert.Greater(t, f.transport.failed.Load(), int32(1), "the update must be tried again before the watcher stops")
 	assert.Equal(t, int32(1), f.changeStream.checkpoints.Load(), "only the first event is checkpointed")
 	assert.Empty(t, f.dbClient.status(laterEventID))
+	assert.NotContains(t, f.node(t, ctx).Spec.Taints, xidFailureTaint)
 
-	xidTaint := corev1.Taint{Key: "nvidia.com/xid-failure", Value: "true", Effect: corev1.TaintEffectNoExecute}
-	assert.NotContains(t, f.node(t, ctx).Spec.Taints, xidTaint)
-
+	f.transport.remaining.Store(0)
 	f.restart(t, ctx, map[string]string{laterEventID: "GpuXidError"})
 
-	assert.Contains(t, f.node(t, ctx).Spec.Taints, xidTaint)
+	assert.Contains(t, f.node(t, ctx).Spec.Taints, xidFailureTaint)
 	assert.Equal(t, string(model.AlreadyQuarantined), f.dbClient.status(laterEventID))
 }
 
@@ -319,12 +409,5 @@ func TestE2E_QuarantineSucceeds_WatcherCheckpointsAndGoesOn(t *testing.T) {
 	}, eventuallyTimeout, statusCheckPollInterval)
 	assert.True(t, f.node(t, ctx).Spec.Unschedulable)
 
-	require.Never(t, func() bool {
-		select {
-		case <-f.stopped:
-			return true
-		default:
-			return false
-		}
-	}, 2*time.Second, 50*time.Millisecond, "the event watcher stopped after an event that it processed")
+	f.requireStillRunning(t)
 }
