@@ -53,9 +53,11 @@ class FakeEventProcessorInTest(dcgm.types.CallbackInterface):
         health_details: dict[str, dcgm.types.HealthDetails],
         gpu_ids: list[int],
         switch_ids: list[int] | None = None,
+        gpu_identities: dict[int, dcgm.types.GpuIdentity] | None = None,
     ) -> None:
         self.health_details = health_details
         self.switch_ids = switch_ids
+        self.gpu_identities = gpu_identities
 
     def dcgm_connectivity_failed(self) -> bool:
         self.connectivity_failed_called = True
@@ -765,7 +767,7 @@ class TestDCGMHealthChecks:
         observed: list[str] = []
 
         class OrderedProcessor(FakeEventProcessorInTest):
-            def health_event_occurred(self, health_details, gpu_ids, switch_ids=None):
+            def health_event_occurred(self, health_details, gpu_ids, switch_ids=None, gpu_identities=None):
                 name = health_details["name"]
                 if name == "first":
                     first_started.set()

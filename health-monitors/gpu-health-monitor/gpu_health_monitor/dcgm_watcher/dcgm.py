@@ -77,6 +77,21 @@ GPU_ATTRIBUTES_UNSUPPORTED_MESSAGE = (
 )
 
 
+def _normalize_pci_address(pci: str) -> str:
+    """Return a PCI address in the format of the GPU metadata file.
+
+    DCGM reports the bus ID with an 8-digit domain, such as 00000000:1A:00.0.
+    metadata-collector writes a 4-digit domain in lowercase, such as 0000:1a:00.0,
+    and the health events have always used that form, so a GPU keeps the same PCI
+    entity. This is the rule of normalizePCIAddress in metadata-collector.
+    """
+    parts = pci.split(":")
+    if len(parts) != 3:
+        return pci.lower()
+    domain, bus, device_function = parts
+    return f"{domain[-4:].lower()}:{bus.lower()}:{device_function.lower()}"
+
+
 def _identifier_text(value: object) -> str:
     """Return a DCGM identifier as text, or an empty string when DCGM has no value.
 
@@ -438,6 +453,9 @@ class DCGMWatcher:
         self._uptime_limit_max_uptime_seconds = limit_hours * 3600
         # The vBIOS version of each GPU, or "" when DCGM did not return it.
         self._gpu_vbios: dict[int, str] = {}
+        # The identity of each GPU from DCGM, read once per connection. None when the
+        # DCGM server cannot report GPU attributes.
+        self._gpu_identities: dict[int, types.GpuIdentity] | None = None
         self._gpu_vbios_retry_at = 0.0
         self._uptime_limit_unevaluated: tuple[int, ...] = ()
         if self._uptime_limit_enabled:
@@ -800,6 +818,7 @@ class DCGMWatcher:
                 raise
             if read_serials:
                 log.warning(GPU_ATTRIBUTES_UNSUPPORTED_MESSAGE)
+                self._gpu_identities = None
             if read_versions:
                 log.warning("Cannot list GPUs to read their vBIOS versions; GpuUptimeLimitWatch skips all GPUs: %s", e)
                 metrics.dcgm_api_failures.labels("get_gpu_versions").inc()
@@ -807,6 +826,7 @@ class DCGMWatcher:
 
         gpu_serials: dict[int, str] = {}
         gpu_vbios: dict[int, str] = {}
+        gpu_identities: dict[int, types.GpuIdentity] = {}
         serials_unsupported = False
         for gpu in supported_gpus:
             try:
@@ -824,6 +844,10 @@ class DCGMWatcher:
                 continue
             if read_serials and not serials_unsupported:
                 gpu_serials[gpu] = identifiers.serial
+                gpu_identities[gpu] = types.GpuIdentity(
+                    uuid=_identifier_text(getattr(identifiers, "uuid", "")),
+                    pci=_normalize_pci_address(_identifier_text(getattr(identifiers, "pciBusId", ""))),
+                )
             if not read_versions:
                 continue
             try:
@@ -835,6 +859,9 @@ class DCGMWatcher:
         if serials_unsupported:
             log.warning(GPU_ATTRIBUTES_UNSUPPORTED_MESSAGE)
             gpu_serials = {}
+        if read_serials:
+            self._gpu_identities = None if serials_unsupported else gpu_identities
+            log.info("GPU identities from DCGM: %s", self._gpu_identities)
         if read_versions:
             log.info("GPU vBIOS versions for GpuUptimeLimitWatch: %s", dict(sorted(gpu_vbios.items())))
         return gpu_serials, gpu_vbios
@@ -1637,7 +1664,12 @@ class DCGMWatcher:
                             log.debug("Publish DCGM health checks")
                             self._fire_callback_funcs(
                                 types.CallbackInterface.health_event_occurred.__name__,
-                                [health_status, gpu_ids, switch_ids],
+                                [
+                                    health_status,
+                                    gpu_ids,
+                                    switch_ids,
+                                    None if self._gpu_identities is None else dict(self._gpu_identities),
+                                ],
                             )
         finally:
             # Stop the watchdog before teardown cleanup. A slow Shutdown() during

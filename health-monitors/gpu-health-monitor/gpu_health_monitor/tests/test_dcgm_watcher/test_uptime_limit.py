@@ -504,6 +504,40 @@ def test_connect_reads_the_attributes_of_each_gpu_once(watchers) -> None:
     assert [c.args for c in discovery.GetGpuAttributes.call_args_list] == [(0,), (1,)]
 
 
+def test_connect_reads_the_gpu_identities_in_the_metadata_format(watchers) -> None:
+    """DCGM reports an 8-digit PCI domain in uppercase; the identities use the metadata file's format."""
+    watcher = _make_watcher()
+    watchers.append(watcher)
+    gpu0 = SimpleNamespace(serial="SERIAL0", vbios=AFFECTED_VBIOS, uuid="GPU-aaaa", pciBusId="00000000:1A:00.0")
+    gpu1 = SimpleNamespace(serial="SERIAL1", vbios=AFFECTED_VBIOS, uuid="<<<NOT_SUPPORTED>>>", pciBusId="")
+    handle = _dcgm_handle({0: gpu0, 1: gpu1})
+
+    watcher._get_gpu_identifiers(handle)
+
+    assert watcher._gpu_identities == {
+        0: dcgm.types.GpuIdentity(uuid="GPU-aaaa", pci="0000:1a:00.0"),
+        1: dcgm.types.GpuIdentity(uuid="", pci=""),
+    }
+
+    # Reading only the vBIOS versions again keeps the identities of the connection.
+    watcher._get_gpu_identifiers(handle, read_serials=False)
+    assert watcher._gpu_identities[0].uuid == "GPU-aaaa"
+
+
+@pytest.mark.parametrize(
+    "bus_id, want",
+    [
+        ("00000000:1A:00.0", "0000:1a:00.0"),
+        ("00000001:2B:00.1", "0001:2b:00.1"),
+        ("0000:17:00.0", "0000:17:00.0"),
+        ("", ""),
+        ("not-a-bus-id", "not-a-bus-id"),
+    ],
+)
+def test_normalize_pci_address(bus_id: str, want: str) -> None:
+    assert dcgm._normalize_pci_address(bus_id) == want
+
+
 def test_connect_with_the_check_disabled_reads_only_serials(watchers) -> None:
     """Without the check, identifiers that lack the vBIOS field are not an error."""
     watcher = _make_watcher(enabled=False)
@@ -526,6 +560,9 @@ def test_connect_without_attribute_support_continues_without_serials_and_version
 
     with caplog.at_level("WARNING"):
         assert watcher._get_gpu_identifiers(handle) == ({}, {})
+
+    # Without attribute support, the monitor has no GPU identities from DCGM.
+    assert watcher._gpu_identities is None
 
     assert dcgm.GPU_ATTRIBUTES_UNSUPPORTED_MESSAGE in caplog.text
     assert dcgm.metrics.dcgm_api_failures.labels("get_gpu_versions")._value.get() == before + 2
@@ -603,7 +640,7 @@ def test_poll_loop_publishes_uptime_limit_watch(watchers, uptime) -> None:
 
     watcher.start([], exit)
 
-    func_name, (health_status, gpu_ids, _switch_ids) = watcher._fire_callback_funcs.call_args.args
+    func_name, (health_status, gpu_ids, _switch_ids, _gpu_identities) = watcher._fire_callback_funcs.call_args.args
     assert func_name == "health_event_occurred"
     assert gpu_ids == [0]
     details = health_status[dcgm.types.UPTIME_LIMIT_WATCH_NAME]

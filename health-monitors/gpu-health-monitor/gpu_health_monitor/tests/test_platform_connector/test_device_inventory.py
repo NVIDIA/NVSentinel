@@ -122,43 +122,6 @@ class TestLoadSave(unittest.TestCase):
         self.assertFalse(device_inventory.save(os.path.join(self.dir.name, "missing", "inventory.json"), {}))
 
 
-class TestBootTime(unittest.TestCase):
-    def setUp(self) -> None:
-        self.dir = tempfile.TemporaryDirectory()
-        self.path = os.path.join(self.dir.name, "file")
-
-    def tearDown(self) -> None:
-        self.dir.cleanup()
-
-    def test_boot_time(self) -> None:
-        cases = {
-            "btime line": ("cpu  1 2 3\nbtime 1700000000\nprocesses 5\n", 1700000000.0),
-            "no btime line": ("cpu  1 2 3\n", None),
-            "bad btime value": ("btime x\n", None),
-            "missing file": (None, None),
-        }
-        for name, (content, want) in cases.items():
-            with self.subTest(name):
-                if content is not None:
-                    with open(self.path, "w") as f:
-                        f.write(content)
-                elif os.path.exists(self.path):
-                    os.remove(self.path)
-                self.assertEqual(device_inventory.boot_time(self.path), want)
-
-    def test_written_since_boot(self) -> None:
-        cases = {
-            "written after boot": (1000.0, 999.0, True),
-            "written at boot": (1000.0, 1000.0, True),
-            "written before boot": (1000.0, 1001.0, False),
-            "unknown boot time": (1000.0, None, False),
-            "no parsed copy": (None, 999.0, False),
-        }
-        for name, (mtime, booted_at, want) in cases.items():
-            with self.subTest(name):
-                self.assertEqual(device_inventory.written_since_boot(mtime, booted_at), want)
-
-
 def _metadata(gpus: list[GpuRecord]) -> dict[str, Any]:
     return {
         "version": "1.0",
@@ -219,6 +182,20 @@ class TestProcessorInventory(unittest.TestCase):
             return self.send_result
 
         processor.send_health_event_with_retries = send
+
+        # The watcher passes the GPU identities that DCGM reports for the current boot.
+        identities = {int(gpu.index): dcgmtypes.GpuIdentity(uuid=gpu.uuid, pci=gpu.pci) for gpu in gpus}
+        occurred = processor.health_event_occurred
+
+        def health_event_occurred(
+            health_details: dict[str, dcgmtypes.HealthDetails],
+            gpu_ids: list[int],
+            switch_ids: list[int] | None = None,
+            gpu_identities: dict[int, dcgmtypes.GpuIdentity] | None = identities,
+        ) -> None:
+            occurred(health_details, gpu_ids, switch_ids, gpu_identities)
+
+        processor.health_event_occurred = health_event_occurred
         return processor
 
     @staticmethod
@@ -349,7 +326,7 @@ class TestProcessorInventory(unittest.TestCase):
 
         self.assertNotIn(A0.entities(), [self._entities(event) for event in self._gpu_sends()[1]])
 
-    def test_metadata_without_pci_defers_the_comparison(self) -> None:
+    def test_dcgm_without_pci_defers_the_comparison(self) -> None:
         device_inventory.save(self.inventory_path, {A0.uuid: A0})
         processor = self._processor([GpuRecord(uuid="GPU-cccc", index="0", pci="")])
 
@@ -358,23 +335,69 @@ class TestProcessorInventory(unittest.TestCase):
         self.assertNotIn(A0.entities(), [self._entities(event) for event in self._gpu_sends()[0]])
         self.assertEqual(device_inventory.load(self.inventory_path), {A0.uuid: A0})
 
-    def test_metadata_from_before_the_boot_defers_the_comparison(self) -> None:
+    def test_events_and_comparison_use_dcgm_not_the_previous_boots_metadata(self) -> None:
         device_inventory.save(self.inventory_path, {A0.uuid: A0})
         new_gpu = GpuRecord(uuid="GPU-cccc", index="0", pci="0000:17:00.0")
-        processor = self._processor([A0])
-        # The previous boot's file still names A; metadata-collector has not written it since the boot.
-        os.utime(self.metadata_path, (0, 0))
+        processor = self._processor([new_gpu])
+        # metadata-collector has not written the file since the reboot: it still names A.
+        with open(self.metadata_path, "w") as f:
+            json.dump(_metadata([A0]), f)
 
-        processor.health_event_occurred(self._poll(), [0])
+        processor.health_event_occurred(self._poll(failing_gpu=0), [0])
 
+        events = self._gpu_sends()[0]
+        self.assertEqual(self._entities(events[0]), new_gpu.entities())
+        self.assertIn(A0.entities(), [self._entities(event) for event in events if event.isHealthy])
+        self.assertEqual(device_inventory.load(self.inventory_path), {new_gpu.uuid: new_gpu})
+
+    def test_without_dcgm_identities_events_use_metadata_and_the_comparison_waits(self) -> None:
+        device_inventory.save(self.inventory_path, {A0.uuid: A0})
+        new_gpu = GpuRecord(uuid="GPU-cccc", index="0", pci="0000:17:00.0")
+        processor = self._processor([new_gpu])
+
+        processor.health_event_occurred(self._poll(failing_gpu=0), [0], gpu_identities=None)
+
+        events = self._gpu_sends()[0]
+        self.assertEqual(self._entities(events[0]), new_gpu.entities())
+        self.assertNotIn(A0.entities(), [self._entities(event) for event in events])
         self.assertEqual(device_inventory.load(self.inventory_path), {A0.uuid: A0})
 
-        with open(self.metadata_path, "w") as f:
-            json.dump(_metadata([new_gpu]), f)
-        processor.health_event_occurred(self._poll(), [0])
+    def test_held_recovery_for_a_gpu_back_at_its_stored_entities(self) -> None:
+        """A moves to index 1, then a reboot returns it to its stored slot before the thermal check samples it.
+        The held recovery now names A's current entities: it must not clear A's current thermal fault."""
+        thermal = "DCGM_HEALTH_WATCH_THERMAL_MARGIN"
+        moved = GpuRecord(uuid=A0.uuid, index="1", pci="0000:2a:00.0")
 
-        self.assertIn(A0.entities(), [self._entities(event) for event in self._gpu_sends()[-1] if event.isHealthy])
-        self.assertEqual(device_inventory.load(self.inventory_path), {new_gpu.uuid: new_gpu})
+        for name, failing, want_recovery in (("still failing", True, False), ("clean", False, True)):
+            with self.subTest(name):
+                self.sent.clear()
+                device_inventory.save(self.inventory_path, {A0.uuid: A0})
+                processor = self._processor([moved])
+                processor.health_event_occurred(self._poll(), [1])
+                self.assertIn(thermal, {h.watch for h in device_inventory.load_held(self.inventory_path)})
+
+                processor = self._processor([A0])
+                thermal_check = processor._convert_dcgm_watch_name_to_check_name(thermal)
+                failures = {0: [dcgmtypes.ErrorDetails(code="GPU_ERROR", message="GPU too hot")]} if failing else {}
+                poll = self._poll()
+                poll[thermal] = dcgmtypes.HealthDetails(
+                    status=dcgmtypes.HealthStatus.FAIL if failing else dcgmtypes.HealthStatus.PASS,
+                    entity_failures=failures,
+                    evaluated_gpu_ids={0},
+                )
+                processor.health_event_occurred(poll, [0])
+
+                batch = self.sent[-1]
+                recovered = [
+                    e
+                    for e in batch
+                    if e.isHealthy and e.checkName == thermal_check and self._entities(e) == A0.entities()
+                ]
+                self.assertEqual(bool(recovered), want_recovery)
+                if failing:
+                    faults = [e for e in batch if not e.isHealthy and e.checkName == thermal_check]
+                    self.assertEqual([self._entities(e) for e in faults], [A0.entities()])
+                self.assertNotIn(thermal, {h.watch for h in device_inventory.load_held(self.inventory_path)})
 
     def test_disabled_without_a_path(self) -> None:
         with open(self.metadata_path, "w") as f:
