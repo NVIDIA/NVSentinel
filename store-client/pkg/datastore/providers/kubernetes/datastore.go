@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
@@ -57,7 +58,7 @@ func NewKubernetesDataStore(_ context.Context, cfg datastore.DataStoreConfig) (d
 			"the Kubernetes client configuration of the module")
 	}
 
-	c, err := NewClient(cfg.RESTConfig)
+	c, err := newClient(cfg.RESTConfig, nodeHealthMapper())
 	if err != nil {
 		return nil, err
 	}
@@ -68,6 +69,21 @@ func NewKubernetesDataStore(_ context.Context, cfg datastore.DataStoreConfig) (d
 // NewClient returns a Kubernetes client for NodeHealth objects, Nodes and the NodeHealth CRD. It has no
 // cache, so each read goes to the API server.
 func NewClient(cfg *rest.Config) (client.Client, error) {
+	return newClient(cfg, nil)
+}
+
+// nodeHealthMapper maps NodeHealth and its CRD, the only kinds of the datastore and its NodeStore. So their calls
+// need no API discovery, which ignores the context of the call.
+func nodeHealthMapper() meta.RESTMapper {
+	m := meta.NewDefaultRESTMapper(nil)
+	m.Add(v1alpha1.GroupVersion.WithKind("NodeHealth"), meta.RESTScopeRoot)
+	m.Add(apiextensionsv1.SchemeGroupVersion.WithKind("CustomResourceDefinition"), meta.RESTScopeRoot)
+
+	return m
+}
+
+// newClient returns the client of NewClient. A nil mapper finds each kind through API discovery at its first use.
+func newClient(cfg *rest.Config, mapper meta.RESTMapper) (client.Client, error) {
 	scheme := runtime.NewScheme()
 
 	for _, add := range []func(*runtime.Scheme) error{
@@ -78,7 +94,7 @@ func NewClient(cfg *rest.Config) (client.Client, error) {
 		}
 	}
 
-	c, err := client.New(cfg, client.Options{Scheme: scheme})
+	c, err := client.New(cfg, client.Options{Scheme: scheme, Mapper: mapper})
 	if err != nil {
 		return nil, fmt.Errorf("create the Kubernetes client: %w", err)
 	}

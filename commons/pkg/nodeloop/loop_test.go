@@ -206,6 +206,29 @@ func TestLoop_RequeueAfter_RunsAgainWithoutBackoff(t *testing.T) {
 	require.Never(t, func() bool { return len(s.failureCounts(nodeA)) > 4 }, neverTimeout, pollInterval)
 }
 
+// A retry that waits keeps its time when a later pass of the node asks for a longer requeue. The node runs at the
+// earliest time, which is safe, because each pass reads the current state.
+func TestLoop_RetryWaits_LaterRequeueDoesNotDelayIt(t *testing.T) {
+	t.Parallel()
+
+	// The first pass fails. The second pass asks for a requeue after a minute.
+	s := newScript(map[string][]result{nodeA: {{err: errPass}, {requeueAfter: time.Minute}}})
+	addDuringFirstPass := func(ctx context.Context, node string) (time.Duration, error) {
+		if len(s.failureCounts(node)) == 0 {
+			s.loop.Add(node) // the second pass then runs at once, while the retry of the first pass waits
+		}
+
+		return s.reconcile(ctx, node)
+	}
+	s.loop = newLoop(testService, prometheus.NewRegistry(), addDuringFirstPass, 100*time.Millisecond, time.Second,
+		time.Now)
+	s.loop.Add(nodeA)
+	start(t, s.loop)
+
+	require.Eventually(t, func() bool { return len(s.failureCounts(nodeA)) == 3 }, eventuallyTimeout, pollInterval,
+		"the retry waited for the later requeue")
+}
+
 func TestRun_ContextEnds_ReturnsAfterTheRunningPass(t *testing.T) {
 	t.Parallel()
 
@@ -295,7 +318,8 @@ func TestRun_WatchCloses_ReturnsErrorOnlyWithLiveContext(t *testing.T) {
 }
 
 // When the watch stops while ctx is live, Run cancels the running pass and returns the error. A node in the queue
-// then gets no pass, because no change reaches the consumer after that.
+// then gets no pass, because no change reaches the consumer after that. The watch sends the first node, so the test
+// also checks that Run queues each name that the watch sends.
 func TestRun_WatchCloses_CancelsTheRunningPass(t *testing.T) {
 	t.Parallel()
 
@@ -311,12 +335,13 @@ func TestRun_WatchCloses_CancelsTheRunningPass(t *testing.T) {
 
 		return 0, nil
 	})
-	l.Add(nodeA)
 
 	nodes := make(chan string)
 	done := make(chan error, 1)
 
 	go func() { done <- l.Run(t.Context(), nodes) }()
+
+	nodes <- nodeA
 
 	require.Eventually(t, isClosed(started), eventuallyTimeout, pollInterval)
 	l.Add(nodeB) // waits in the queue when the watch stops

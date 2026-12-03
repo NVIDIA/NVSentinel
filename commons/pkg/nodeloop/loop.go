@@ -37,7 +37,8 @@ const (
 
 // Reconcile runs one pass for a node. An error queues the node again with a backoff. A positive requeueAfter with
 // no error queues the node again after that delay, with no backoff. A pass with no error resets the backoff of the
-// node.
+// node. A retry or a requeue that already waits keeps its earlier time, so the node runs at the earliest of them.
+// That is safe, because each pass reads the current state.
 type Reconcile func(ctx context.Context, node string) (requeueAfter time.Duration, err error)
 
 // Loop is the queue and the worker of one consumer.

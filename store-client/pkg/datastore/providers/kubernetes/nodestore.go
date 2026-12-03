@@ -79,6 +79,10 @@ type nodeStore struct {
 
 // Watch checks the section of fault-quarantine in the installed CRD. Then it starts the cache and returns after
 // the first list is in the cache.
+//
+// Known limit: Watch checks only that the first list works. With list but without watch in the RBAC rules,
+// client-go logs each failed watch and lists all objects again after a backoff of up to a minute. So the store
+// sees changes late, and each new list queues every node.
 func (s *nodeStore) Watch(ctx context.Context) (<-chan string, error) {
 	if !s.watched.CompareAndSwap(false, true) {
 		return nil, errors.New("watch the node state once for each NodeStore")
@@ -125,7 +129,8 @@ func (s *nodeStore) newCache(ctx context.Context) (crcache.Cache, workqueue.Type
 	resync := resyncPeriod
 
 	c, err := crcache.New(s.config, crcache.Options{
-		Scheme: s.client.Scheme(), SyncPeriod: &resync, DefaultTransform: crcache.TransformStripManagedFields(),
+		Scheme: s.client.Scheme(), Mapper: s.client.RESTMapper(), SyncPeriod: &resync,
+		DefaultTransform: crcache.TransformStripManagedFields(),
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("create the NodeHealth cache: %w", err)

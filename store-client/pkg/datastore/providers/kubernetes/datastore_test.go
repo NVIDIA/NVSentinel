@@ -16,13 +16,18 @@ package kubernetes
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/client-go/rest"
 
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/store-client/api/v1alpha1"
@@ -278,6 +283,47 @@ func TestNewKubernetesDataStore_NoRESTConfig_ReturnsError(t *testing.T) {
 	ds, err := NewKubernetesDataStore(t.Context(), datastore.DataStoreConfig{Provider: datastore.ProviderKubernetes})
 	require.ErrorContains(t, err, "needs DataStoreConfig.RESTConfig")
 	assert.Nil(t, ds)
+}
+
+// API discovery ignores ctx. The datastore maps NodeHealth and its CRD without discovery, so Watch returns when ctx
+// ends, also while the API server answers nothing but the CRD.
+func TestWatch_APIServerStalls_ReturnsWhenCtxEnds(t *testing.T) {
+	crd, err := chartCRDWithFutureFields()
+	require.NoError(t, err)
+
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/"+CRDName {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(crd)
+
+			return
+		}
+
+		select { // discovery, the list and the watch get no answer
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer server.Close()
+	defer close(release) // runs first, so that Close does not wait for a request that hangs
+
+	ds, err := NewKubernetesDataStore(t.Context(), datastore.DataStoreConfig{RESTConfig: &rest.Config{Host: server.URL}})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := ds.NodeStore(datastore.ConsumerFaultQuarantine).Watch(ctx)
+		done <- err
+	}()
+
+	require.Eventually(t, func() bool { return len(done) > 0 }, 10*time.Second, 10*time.Millisecond,
+		"Watch waited for the API server after ctx ended")
+	require.ErrorIs(t, <-done, context.DeadlineExceeded)
 }
 
 // The provider implements the NodeStore of fault-quarantine only.
