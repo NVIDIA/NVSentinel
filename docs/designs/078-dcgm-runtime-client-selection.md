@@ -114,7 +114,7 @@ labeler:
 
 ### 2. Node-local DCGM proxy (`nvsentinel-dcgm-proxy`)
 
-The `nvsentinel-dcgm-proxy/` Python module builds one image per lane (`<tag>-dcgm-<lane>`) directly on the lane's official NVIDIA DCGM base image. 
+The `nvsentinel-dcgm-proxy/` Python module builds one image per lane (`<tag>-dcgm-<lane>`) directly on the lane's official NVIDIA DCGM base image. For `< 4.7.0` hostengines in the `4.x` lane (such as `4.5.2`), `GetFieldValues` reads fields with `dcgmGetValuesSince_v2` (never `dcgmEntitiesGetLatestValues`), and GPU identifier reads (`DCGM_FI_DEV_GPU_UUID`, `DCGM_FI_DEV_PCI_BUSID`, `DCGM_FI_DEV_SERIAL`, `DCGM_FI_DEV_VBIOS_VERSION`) fall back from `GetGpuAttributes` to `dcgmGetValuesSince_v2` on `DCGM_ST_FUNCTION_NOT_FOUND`.
 
 ```yaml
 global:
@@ -185,7 +185,9 @@ ClusterRole permissions: `tokenreviews: create`, `pods: get`, `resourceclaims: g
 |---|---|
 | `operator-service` (default) | Tries `nvidia-dcgm-dra.gpu-operator.svc:5555`, then `nvidia-dcgm.gpu-operator.svc:5555` in order on every connect. |
 | `external-hostengine` | Sets `hostNetwork: true` (`dnsPolicy: ClusterFirstWithHostNet`) and connects to `global.dcgm.externalHostengine` (`localhost:5555`). |
-| `embedded-mode` | Runs the single embedded hostengine in the proxy pod (`privileged: true`, `nvsentinel-dcgm-proxy.runtimeClassName` defaulting to `"nvidia"`, `nvidia.com/gpu.deploy.client` affinity); diagnostics connect over loopback (`127.0.0.1:5555`). |
+| `embedded-mode` | Runs the single embedded hostengine in the proxy pod (`privileged: true`, `nvsentinel-dcgm-proxy.runtimeClassName` defaulting to `"nvidia"`, `nvidia.com/gpu.deploy.client` required `nodeAffinity`); diagnostics connect over loopback (`127.0.0.1:5555`). |
+
+- **GPU reset and driver teardown (`nvidia.com/gpu.deploy.client`):** Only `embedded-mode` opens `/dev/nvidia*` device handles inside `nvsentinel-dcgm-proxy`, so the `nvidia.com/gpu.deploy.client` required `nodeAffinity` (`In ["true"]` or `DoesNotExist`) moves from `gpu-health-monitor` to `nvsentinel-dcgm-proxy` in `embedded-mode` (kept alongside the first-upgrade `podAntiAffinity` under `spec.affinity`). Janitor `GPUReset` and GPU Operator driver/MIG pauses therefore evict `nvsentinel-dcgm-proxy` automatically before resetting or unloading GPUs; `operator-service` and `external-hostengine` connect over TCP and hold no GPU device handles, so they need no GPU-client teardown.
 
 ### 3. GPU health monitor (`gpu-health-monitor`) ([#2446](https://github.com/NVIDIA/NVSentinel/issues/2446))
 
@@ -249,7 +251,7 @@ No changes are needed in `gpu-health-monitor`, `preflight`, or `lifecycle-manage
 |---|---|
 | **Protobuf** | Adds `dcgm_proxy.proto`; no existing message changes. |
 | **Rolling upgrade** | Old `gpu-health-monitor` pods keep their direct DCGM connections until replaced; old `preflight`-admitted pods keep running directly (chart retains `DCGM_HOSTENGINE_ADDR` for pinned older check images; the new check ignores it). |
-| **Embedded-mode first upgrade** | Because `gpu-health-monitor` and `nvsentinel-dcgm-proxy` roll out as separate DaemonSets, delete old `gpu-health-monitor` DaemonSets before upgrading in `embedded-mode` so two hostengines do not briefly overlap. |
+| **Embedded-mode first upgrade** | New `gpu-health-monitor` pods add template label `nvsentinel.nvidia.com/dcgm-client: proxy` (keeping the immutable DaemonSet selector unchanged). In `embedded-mode`, `nvsentinel-dcgm-proxy` sets a required `podAntiAffinity` (`topologyKey: kubernetes.io/hostname`) against legacy `gpu-health-monitor` pods (`app.kubernetes.io/name=gpu-health-monitor`, `app.kubernetes.io/instance=<release>`, `nvsentinel.nvidia.com/dcgm-client` `DoesNotExist`). As `gpu-health-monitor` rolls out (`maxUnavailable: 5%`), `nvsentinel-dcgm-proxy` waits on each node until the old pod and its embedded hostengine terminate, then starts immediately — preventing dual hostengines while preserving monitoring on the rest of the cluster. |
 | **DaemonSet names** | `gpu-health-monitor-dcgm-4.x` keeps its name and selector; `nvsentinel-dcgm-proxy-dcgm-<lane>` is additive. |
 | **Metrics** | Adds `dcgm_proxy_requests_total` and `dcgm_proxy_request_duration_seconds`; `gpu-health-monitor` updates `dcgm_api_latency` / `dcgm_probe_hangs` labels for proxy calls and reports `dcgm_local_managed=false` in `embedded-mode`. |
 
