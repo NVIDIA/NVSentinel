@@ -399,6 +399,40 @@ class TestProcessorInventory(unittest.TestCase):
                     self.assertEqual([self._entities(e) for e in faults], [A0.entities()])
                 self.assertNotIn(thermal, {h.watch for h in device_inventory.load_held(self.inventory_path)})
 
+    def test_held_recovery_for_a_replaced_gpu_that_is_put_back(self) -> None:
+        """B replaces A, so A's thermal recovery waits for B. Then A is put back in its old slot and B moves
+        to index 1. The held recovery names A's current entities, so A's result decides, not B's."""
+        thermal = "DCGM_HEALTH_WATCH_THERMAL_MARGIN"
+        replacement = GpuRecord(uuid="GPU-cccc", index="0", pci="0000:17:00.0")
+        replacement_moved = GpuRecord(uuid=replacement.uuid, index="1", pci="0000:2a:00.0")
+
+        for name, a_failing, want_recovery in (("A still failing", True, False), ("A clean", False, True)):
+            with self.subTest(name):
+                self.sent.clear()
+                device_inventory.save(self.inventory_path, {A0.uuid: A0})
+                processor = self._processor([replacement])
+                processor.health_event_occurred(self._poll(), [0])
+                self.assertIn(thermal, {h.watch for h in device_inventory.load_held(self.inventory_path)})
+
+                processor = self._processor([A0, replacement_moved])
+                thermal_check = processor._convert_dcgm_watch_name_to_check_name(thermal)
+                failures = {0: [dcgmtypes.ErrorDetails(code="GPU_ERROR", message="GPU too hot")]} if a_failing else {}
+                poll = self._poll()
+                poll[thermal] = dcgmtypes.HealthDetails(
+                    status=dcgmtypes.HealthStatus.FAIL if a_failing else dcgmtypes.HealthStatus.PASS,
+                    entity_failures=failures,
+                    evaluated_gpu_ids={0, 1},
+                )
+                processor.health_event_occurred(poll, [0, 1])
+
+                recovered = [
+                    e
+                    for e in self.sent[-1]
+                    if e.isHealthy and e.checkName == thermal_check and self._entities(e) == A0.entities()
+                ]
+                self.assertEqual(bool(recovered), want_recovery)
+                self.assertNotIn(thermal, {h.watch for h in device_inventory.load_held(self.inventory_path)})
+
     def test_disabled_without_a_path(self) -> None:
         with open(self.metadata_path, "w") as f:
             json.dump(_metadata([A0]), f)

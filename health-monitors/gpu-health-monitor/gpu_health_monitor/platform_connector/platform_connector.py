@@ -1190,7 +1190,10 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
         current = self._current_gpus(gpu_ids) or {}
         for held in candidates:
             details = health_details.get(held.watch)
-            record = current.get(held.gpu_uuid)
+            # A GPU that now has exactly the held entities, such as the old GPU put back in its
+            # slot, decides instead of the waited-for GPU: the recovery would name its current fault.
+            holder = next((r for r in current.values() if r.entities() == held.entities), None)
+            record = holder or current.get(held.gpu_uuid)
             gpu = int(record.index) if record else None
             reported = (
                 details is not None
@@ -1201,11 +1204,11 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
             if not reported:
                 still_held.append(held)
                 continue
-            if record is not None and record.entities() == held.entities and details.entity_failures.get(gpu):
-                # The GPU is back at the entities of the held recovery and its fault on this check is
-                # the current one, which this poll reports. Its own recovery clears it later.
+            if holder is not None and details.entity_failures.get(gpu):
+                # The fault of these entities is the current one, which this poll reports. The
+                # GPU's own recovery clears it later.
                 log.info(
-                    "GPU %s is back at %s and still failing %s; dropping its held recovery",
+                    "GPU %s has the entities %s and still fails %s; dropping the held recovery",
                     gpu,
                     held.entities,
                     held.watch,
