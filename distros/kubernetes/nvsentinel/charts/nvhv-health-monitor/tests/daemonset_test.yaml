@@ -276,6 +276,20 @@ tests:
           path: spec.template.spec.dnsPolicy
           value: ClusterFirstWithHostNet
 
+  - it: refuses the GPU health monitor alongside it in external-hostengine mode
+    set:
+      global.dcgm.mode: external-hostengine
+      global.gpuHealthMonitor.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: global.gpuHealthMonitor.enabled is also true with global.dcgm.mode external-hostengine
+
+  - it: allows the GPU health monitor alongside it in operator-service mode
+    set:
+      global.gpuHealthMonitor.enabled: true
+    asserts:
+      - notFailedTemplate: {}
+
   - it: uses the pod network outside external-hostengine mode
     asserts:
       - notExists:

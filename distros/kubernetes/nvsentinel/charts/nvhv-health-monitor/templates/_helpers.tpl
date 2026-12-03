@@ -206,8 +206,9 @@ then gets its DCGM checks disabled, so a node without a hostengine does not
 raise collection failures for good.
 In external-hostengine mode the hostengine runs on the node, and the default
 endpoint is localhost, so the pod uses host networking ("hostNetwork"). NVHV's
-port (nvhv.port) and the metrics
-port then bind on the node and must be free there.
+port (nvhv.port) and the metrics port then bind on the node and must be free
+there, so the render fails while global.gpuHealthMonitor.enabled is also set:
+that monitor binds the same metrics port on the host network in this mode.
 Returns YAML: {addresses: "...", disabled: bool, hostNetwork: bool}.
 */}}
 {{- define "nvhv-health-monitor.dcgm" -}}
@@ -223,6 +224,9 @@ Returns YAML: {addresses: "...", disabled: bool, hostNetwork: bool}.
 {{- end -}}
 {{- end -}}
 {{- else if eq $mode "external-hostengine" -}}
+{{- if ((.Values.global).gpuHealthMonitor | default dict).enabled -}}
+{{- fail (printf "nvhv-health-monitor: global.gpuHealthMonitor.enabled is also true with global.dcgm.mode external-hostengine. Both monitors then run on the host network and bind metrics port %v on every node, so one of them cannot start. Disable one of them." (.Values.global).metricsPort) -}}
+{{- end -}}
 {{- $external := $dcgm.externalHostengine | default dict -}}
 {{- $addresses = append $addresses (printf "%s:%v" ($external.endpoint | default "localhost") ($external.port | default 5555)) -}}
 {{- else if ne $mode "embedded-mode" -}}
