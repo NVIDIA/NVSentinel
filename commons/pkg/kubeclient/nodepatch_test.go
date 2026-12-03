@@ -367,6 +367,143 @@ func TestNodePatcher_ConnectionReset_RetriesAndSucceeds(t *testing.T) {
 	}
 }
 
+// A cordon can land and lose its response. The retry carries the old
+// resourceVersion, gets a conflict, and then finds nothing left to write. The
+// next Current call with the cache from before the cordon must still return
+// the cordoned node.
+func TestNodePatcher_LostCordonResponse_NextCurrentReadsLiveNode(t *testing.T) {
+	cached := node(nil, nil)
+	clientset := fake.NewSimpleClientset(cached.DeepCopy())
+	nodesResource := v1.SchemeGroupVersion.WithResource("nodes")
+
+	patchAttempts := 0
+	clientset.PrependReactor("patch", "nodes", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		patchAttempts++
+
+		patchAction, ok := action.(k8stesting.PatchAction)
+		require.True(t, ok)
+		assert.Contains(t, string(patchAction.GetPatch()), `"resourceVersion":"1"`,
+			"a cordon must carry the resourceVersion it was computed from")
+
+		switch patchAttempts {
+		case 1:
+			landed := cached.DeepCopy()
+			landed.ResourceVersion = "2"
+			landed.Spec.Unschedulable = true
+			require.NoError(t, clientset.Tracker().Update(nodesResource, landed, ""))
+
+			return true, nil, errConnectionReset
+		case 2:
+			return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "nodes"}, cached.Name, assert.AnError)
+		default:
+			t.Errorf("unexpected patch attempt %d: the cordon is already on the node", patchAttempts)
+
+			return true, nil, assert.AnError
+		}
+	})
+
+	var patcher NodePatcher
+	changed, err := patcher.Patch(t.Context(), clientset.CoreV1().Nodes(), cached.Name, cached,
+		func(node *v1.Node) error {
+			node.Spec.Unschedulable = true
+			return nil
+		})
+	require.NoError(t, err)
+	assert.False(t, changed, "the retry found the cordon already applied")
+	require.Equal(t, 2, patchAttempts)
+
+	clientset.ClearActions()
+	current, err := patcher.Current(t.Context(), clientset.CoreV1().Nodes(), cached.Name, cached)
+	require.NoError(t, err)
+	assert.True(t, current.Spec.Unschedulable, "the decision after a lost response must see the cordon")
+	require.Len(t, clientset.Actions(), 1)
+	assert.Equal(t, "get", clientset.Actions()[0].GetVerb())
+}
+
+// After a live read, a cache at the live resourceVersion has caught up with the
+// pending write, even if another writer moved the node past the written version.
+func TestNodePatcher_Current_LiveReadAtCachedVersionClearsPendingWrite(t *testing.T) {
+	testCases := []struct {
+		name      string
+		cachedRV  string
+		liveRV    string
+		newerMark bool
+		// secondGets is the number of GETs that a second Current call with the same cache makes.
+		secondGets int
+	}{
+		{
+			name:       "a cache at the live version clears the pending write",
+			cachedRV:   "3",
+			liveRV:     "3",
+			secondGets: 0,
+		},
+		{
+			name:       "a cache behind the live version keeps the pending write",
+			cachedRV:   "2",
+			liveRV:     "3",
+			secondGets: 1,
+		},
+		{
+			name:       "a write recorded during the live read is kept",
+			cachedRV:   "3",
+			liveRV:     "3",
+			newerMark:  true,
+			secondGets: 1,
+		},
+		{
+			name:       "an empty resourceVersion confirms nothing",
+			cachedRV:   "",
+			liveRV:     "",
+			secondGets: 1,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			live := node(map[string]string{"state": "live"}, nil)
+			live.ResourceVersion = tc.liveRV
+			clientset := fake.NewSimpleClientset(live)
+
+			cached := node(map[string]string{"state": "cached"}, nil)
+			cached.ResourceVersion = tc.cachedRV
+
+			var patcher NodePatcher
+			patcher.pendingVersions.Store(cached.Name, "written")
+
+			if tc.newerMark {
+				recorded := false
+				clientset.PrependReactor("get", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+					if !recorded {
+						// Another Patch records a newer write while this read is in flight.
+						patcher.pendingVersions.Store(cached.Name, "newer")
+						recorded = true
+					}
+
+					return false, nil, nil
+				})
+			}
+
+			current, err := patcher.Current(t.Context(), clientset.CoreV1().Nodes(), cached.Name, cached)
+			require.NoError(t, err)
+			assert.Equal(t, "live", current.Labels["state"], "a pending write must be confirmed with a live read")
+
+			if tc.newerMark {
+				written, _ := patcher.pendingVersions.Load(cached.Name)
+				assert.Equal(t, "newer", written, "the live read confirms only the write it was made for")
+			}
+
+			clientset.ClearActions()
+			current, err = patcher.Current(t.Context(), clientset.CoreV1().Nodes(), cached.Name, cached)
+			require.NoError(t, err)
+			require.Len(t, clientset.Actions(), tc.secondGets)
+
+			if tc.secondGets == 0 {
+				assert.Same(t, cached, current, "a cleared pending write must leave reads on the cache")
+			}
+		})
+	}
+}
+
 func TestNodeMergePatch_ReturnsExpectedPatch(t *testing.T) {
 	resourceVersionOriginal := node(nil, nil)
 	resourceVersionOriginal.ResourceVersion = "42"
