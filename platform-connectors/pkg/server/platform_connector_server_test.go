@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -374,4 +375,173 @@ func TestDispatch_ConnectorStatusIsPassedThrough(t *testing.T) {
 	_, err := newServer(refusing, nil).HealthEventOccurredV1(context.Background(), keyedBatch("batch-1", "node-a", "node-a"))
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	require.Contains(t, status.Convert(err).Message(), "event 1")
+}
+
+// markRepeat stands in for the deduplication stage: it marks every event as a repeat.
+type markRepeat struct{}
+
+func (markRepeat) Transform(_ context.Context, e *pb.HealthEvent) error {
+	e.ProcessingStrategy = pb.ProcessingStrategy_STORE_AND_ANALYSE
+
+	return nil
+}
+
+func (markRepeat) Name() string { return pipeline.DeduplicatorStage }
+
+// eventRecorder is a pipeline stage that records each event it runs on.
+type eventRecorder struct {
+	events []*pb.HealthEvent
+}
+
+func (r *eventRecorder) Transform(_ context.Context, e *pb.HealthEvent) error {
+	r.events = append(r.events, e)
+
+	return nil
+}
+
+func (*eventRecorder) Name() string { return "recorder" }
+
+func strategies(he *pb.HealthEvents) []pb.ProcessingStrategy {
+	var got []pb.ProcessingStrategy
+
+	for _, e := range he.GetEvents() {
+		got = append(got, e.GetProcessingStrategy())
+	}
+
+	return got
+}
+
+// TestDispatch_BeforeDedup_GetsItsOwnBatchBeforeTheDeduplicationStage: the Kubernetes store connector gets its
+// own batch, with the changes of every pipeline stage except the deduplication stage. So it gets
+// EXECUTE_REMEDIATION where the connector set gets the repeat mark STORE_AND_ANALYSE. A stage after the
+// deduplication stage changes both batches. Without the Kubernetes store connector, the pipeline copies no
+// event: the stage after the deduplication stage runs only on the events of the request.
+func TestDispatch_BeforeDedup_GetsItsOwnBatchBeforeTheDeduplicationStage(t *testing.T) {
+	for _, kubernetesStore := range []bool{true, false} {
+		t.Run(fmt.Sprintf("kubernetesStore=%t", kubernetesStore), func(t *testing.T) {
+			var toSet, toKubernetesStore *pb.HealthEvents
+
+			after := &eventRecorder{}
+			srv := &PlatformConnectorServer{
+				// storeOnlyTransformer stands in for an override stage after the deduplication stage.
+				Pipeline: pipeline.New(markRepeat{}, &storeOnlyTransformer{checkName: "opted-out"}, after),
+				Connector: connectorFunc(func(_ context.Context, he *pb.HealthEvents) error {
+					toSet = he
+
+					return nil
+				}),
+			}
+
+			if kubernetesStore {
+				srv.BeforeDedup = connectorFunc(func(_ context.Context, he *pb.HealthEvents) error {
+					toKubernetesStore = he
+
+					return nil
+				})
+			}
+
+			he := keyedBatch("batch-1", "node-a", "node-a")
+			he.Version = 1
+			he.Events[1].CheckName = "opted-out"
+			request := slices.Clone(he.Events)
+
+			_, err := srv.HealthEventOccurredV1(context.Background(), he)
+			require.NoError(t, err)
+
+			require.Same(t, he, toSet, "the connector set gets the batch of the request")
+			assert.Equal(t, []pb.ProcessingStrategy{
+				pb.ProcessingStrategy_STORE_AND_ANALYSE, pb.ProcessingStrategy_STORE_ONLY,
+			}, strategies(toSet))
+
+			wantRuns := request
+			if kubernetesStore {
+				require.NotNil(t, toKubernetesStore)
+				require.Len(t, toKubernetesStore.Events, len(request))
+				assert.Equal(t, he.Version, toKubernetesStore.Version)
+				assert.Equal(t, []pb.ProcessingStrategy{
+					pb.ProcessingStrategy_EXECUTE_REMEDIATION, pb.ProcessingStrategy_STORE_ONLY,
+				}, strategies(toKubernetesStore), "the mark of the deduplication stage never reaches the copy")
+
+				wantRuns = []*pb.HealthEvent{request[0], toKubernetesStore.Events[0], request[1], toKubernetesStore.Events[1]}
+
+				for i, e := range toKubernetesStore.Events {
+					assert.NotSame(t, request[i], e, "a copy of the event")
+					assert.Equal(t, request[i].GetMetadata(), e.GetMetadata(), "a copy of the event")
+				}
+			}
+
+			require.Len(t, after.events, len(wantRuns), "the runs of the stage after the deduplication stage")
+
+			for i := range wantRuns {
+				assert.Same(t, wantRuns[i], after.events[i])
+			}
+		})
+	}
+}
+
+// TestDispatch_BeforeDedup_RunsBesideTheSetAndBothDecideTheReply: the server hands the batch to the connector
+// set and to the Kubernetes store connector at the same time. The reply waits for both, and a failure of
+// either fails the batch. The reply carries the status that the Kubernetes store connector chose, also when
+// the set fails too.
+func TestDispatch_BeforeDedup_RunsBesideTheSetAndBothDecideTheReply(t *testing.T) {
+	tests := []struct {
+		name                       string
+		kubernetesStoreErr, setErr error
+		wantCode                   codes.Code
+	}{
+		{name: "both accept", wantCode: codes.OK},
+		{
+			name:               "a new fault waits for room",
+			kubernetesStoreErr: status.Error(codes.ResourceExhausted, "no room"),
+			wantCode:           codes.ResourceExhausted,
+		},
+		{
+			name:               "a write to a NodeHealth object fails",
+			kubernetesStoreErr: status.Error(codes.Unavailable, "write failed"),
+			wantCode:           codes.Unavailable,
+		},
+		{name: "the set fails", setErr: errors.New("primary stepped down"), wantCode: codes.Unavailable},
+		{
+			name:               "both fail",
+			kubernetesStoreErr: status.Error(codes.ResourceExhausted, "no room"),
+			setErr:             status.Error(codes.InvalidArgument, "event 1 was rejected"),
+			wantCode:           codes.ResourceExhausted,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Each connector waits for the other to start, so the batch fails unless both run at the same time.
+			var started sync.WaitGroup
+
+			started.Add(2)
+
+			both := make(chan struct{})
+
+			go func() {
+				started.Wait()
+				close(both)
+			}()
+
+			meet := func(err error) connectors.Connector {
+				return connectorFunc(func(context.Context, *pb.HealthEvents) error {
+					started.Done()
+
+					select {
+					case <-both:
+						return err
+					case <-time.After(10 * time.Second):
+						return errors.New("the other connector did not start")
+					}
+				})
+			}
+
+			srv := &PlatformConnectorServer{
+				Pipeline: pipeline.New(), Connector: meet(tt.setErr), BeforeDedup: meet(tt.kubernetesStoreErr),
+			}
+
+			_, err := srv.HealthEventOccurredV1(context.Background(), keyedBatch("batch-1", "node-a"))
+			assert.Equal(t, tt.wantCode, status.Code(err), "got %v", err)
+		})
+	}
 }
