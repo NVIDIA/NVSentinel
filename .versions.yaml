@@ -96,7 +96,7 @@ container_tools:
   # renovate: datasource=github-releases depName=ko-build/ko depType=container_tools
   ko: 'v0.19.1'
   # renovate: datasource=github-releases depName=sigstore/cosign depType=container_tools
-  cosign: 'v3.1.4'
+  cosign: 'v3.1.6'
   # Used by .github/actions/security-scan and scripts/openvex/scan.sh, so both report the same findings.
   # renovate: datasource=github-releases depName=anchore/grype depType=container_tools
   grype: 'v0.122.1'
@@ -108,7 +108,7 @@ testing_tools:
   # renovate: datasource=github-releases depName=helm/helm depType=testing_tools
   helm: 'v4.3.2'
   # renovate: datasource=github-releases depName=helm-unittest/helm-unittest depType=testing_tools
-  helm_unittest: 'v1.2.1'
+  helm_unittest: 'v1.3.0'
   # renovate: datasource=github-releases depName=kubernetes-sigs/kwok depType=testing_tools
   kwok: 'v0.8.0'
   # renovate: datasource=helm depName=kwok depType=testing_tools
@@ -121,7 +121,7 @@ testing_tools:
 # Cluster Dependencies
 cluster:
   # renovate: datasource=helm depName=kube-prometheus-stack depType=cluster
-  prometheus_operator: '92.22.0'
+  prometheus_operator: '94.2.2'
   # renovate: datasource=helm depName=gpu-operator depType=cluster
   gpu_operator: 'v26.7.3'
   # renovate: datasource=helm depName=cert-manager depType=cluster
