@@ -52,15 +52,7 @@ func (p *NodePatcher) Patch(
 	cached *v1.Node,
 	mutate func(*v1.Node) error,
 ) (bool, error) {
-	var current *v1.Node
-
-	err := RetryNodePatch(func() error {
-		var err error
-
-		current, err = p.currentNode(ctx, nodes, nodeName, cached)
-
-		return err
-	})
+	current, err := p.Current(ctx, nodes, nodeName, cached)
 	if err != nil {
 		return false, err
 	}
@@ -101,6 +93,9 @@ func (p *NodePatcher) Patch(
 			}
 
 			current = refreshed
+			// A previous attempt can land and lose its response. If the retry is a
+			// no-op, this GET is the only confirmation of the resulting node version.
+			p.pendingVersions.Store(nodeName, refreshed.ResourceVersion)
 
 			return fmt.Errorf("patch node %q: %w", nodeName, patchErr)
 		}
@@ -112,6 +107,38 @@ func (p *NodePatcher) Patch(
 	}
 
 	return changed, nil
+}
+
+// Current returns cached unless the patcher needs to confirm that the cache
+// has observed its last patch or conflict refresh. It reads the API server if
+// the versions differ or cached is nil.
+//
+// Use it to decide from a Node that this patcher may have just written. An
+// informer delivers that write only some time after the write returns, and a
+// decision from the older copy acts on a state that the write already changed.
+// Callers that share a patcher must serialize taking the cache snapshot and
+// calling Current or Patch for the same node. A newer snapshot can acknowledge
+// the pending version and make an earlier snapshot stale.
+func (p *NodePatcher) Current(
+	ctx context.Context,
+	nodes typedcorev1.NodeInterface,
+	nodeName string,
+	cached *v1.Node,
+) (*v1.Node, error) {
+	var current *v1.Node
+
+	err := RetryNodePatch(func() error {
+		var err error
+
+		current, err = p.currentNode(ctx, nodes, nodeName, cached)
+
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return current, nil
 }
 
 func (p *NodePatcher) currentNode(
@@ -135,7 +162,7 @@ func (p *NodePatcher) currentNode(
 	}
 
 	writtenVersion, _ := writtenVersionValue.(string)
-	if cached != nil && writtenVersion != "" && cached.ResourceVersion == writtenVersion {
+	if cacheAtVersion(cached, writtenVersion) {
 		p.pendingVersions.CompareAndDelete(nodeName, writtenVersionValue)
 
 		return cached, nil
@@ -146,7 +173,17 @@ func (p *NodePatcher) currentNode(
 		return nil, fmt.Errorf("refresh node %q while pending write is not in cache: %w", nodeName, err)
 	}
 
+	// Another writer can advance the node past the recorded version before
+	// the next cache read. Matching the live version also confirms catch-up.
+	if cacheAtVersion(cached, current.ResourceVersion) {
+		p.pendingVersions.CompareAndDelete(nodeName, writtenVersionValue)
+	}
+
 	return current, nil
+}
+
+func cacheAtVersion(cached *v1.Node, version string) bool {
+	return cached != nil && version != "" && cached.ResourceVersion == version
 }
 
 // RetryNodePatch retries fn until it succeeds, exhausts the backoff, or fails

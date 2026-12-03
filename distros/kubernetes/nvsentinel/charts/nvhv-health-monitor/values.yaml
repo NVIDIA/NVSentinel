@@ -1,0 +1,121 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# nvhv-health-monitor: one pod per GPU node with the monitor and NVHV
+# (`health-validation serve`, loopback only). Turned on with
+# global.nvhvHealthMonitor.enabled.
+
+# Monitor image.
+image:
+  repository: ghcr.io/nvidia/nvsentinel/nvhv-health-monitor
+  pullPolicy: IfNotPresent
+  tag: ""
+
+nvhv:
+  # NVHV image, required. Neither NVSentinel nor NVHV publishes one; the
+  # image that NVHV's own build produces has neither of these, so the image
+  # you build must add them:
+  # - journalctl (systemd 236 or later), which NVHV runs to read Xid and
+  #   link-flap events from the host journal mounted below.
+  # - the DCGM 4 client library (libdcgm.so.4), matching the cluster's
+  #   hostengine; without it, NVHV's DCGM checks fail to collect. The
+  #   hostengine address comes from global.dcgm.
+  image:
+    repository: ""
+    tag: ""
+    pullPolicy: IfNotPresent
+  command: ["/health-validation"]
+  # Loopback port of NVHV's gRPC verdict API; only the monitor in the same pod
+  # calls it.
+  # With global.dcgm.mode external-hostengine the pod uses host networking, so
+  # this port binds on the node's loopback and must be free there.
+  port: 8080
+  # Root without capabilities: the host journal files are owned by root.
+  securityContext:
+    runAsUser: 0
+    allowPrivilegeEscalation: false
+    seccompProfile:
+      type: RuntimeDefault
+    capabilities:
+      drop: ["ALL"]
+  # Host directories that hold the systemd journal, each mounted read-only at
+  # the same path in the nvhv container, where journalctl looks: the persistent
+  # journal (/var/log/journal) and the volatile one (/run/log/journal). The
+  # parent directories are mounted, so that a host without one of the journals
+  # is left unchanged: the volumes are type Directory, never created.
+  # /etc/machine-id is mounted too.
+  journalHostPaths:
+    - /var/log
+    - /run/log
+  resources:
+    limits:
+      cpu: "1"
+      memory: 1Gi
+    requests:
+      cpu: 100m
+      memory: 256Mi
+
+pollInterval: 15s
+
+# How long NVHV may stay unreachable before the monitor sends NVHVUnreachable.
+unreachableThreshold: 5m
+
+# How long a kind of check (Xid, GPU, node, ...) may keep failing to collect its
+# data while NVHV answers, before the monitor sends NVHV<kind>CollectionFailure.
+collectionFailureThreshold: 5m
+
+# Processing strategy of every event: STORE_ONLY (the default) records the events
+# and never acts on them; EXECUTE_REMEDIATION lets NVSentinel act on them. Faults
+# get no recovery event (only NVHVUnreachable and NVHV<kind>CollectionFailure
+# do), so use EXECUTE_REMEDIATION only if something else clears them, or nodes
+# stay cordoned.
+processingStrategy: STORE_ONLY
+
+# "socket" sends events to the node-local platform connector; "deployment"
+# to the central platform connector (HEALTH_PUBLISH_*).
+publishTo: socket
+
+# Host directory for the monitor's state file: the Xid window position and the
+# raised outage events (NVHVUnreachable, NVHV<kind>CollectionFailure), so a
+# restarted monitor continues the window and still sends their healthy events.
+stateHostPath: /var/lib/nvsentinel/nvhv-health-monitor
+
+logLevel: info
+
+resources:
+  limits:
+    cpu: 500m
+    memory: 512Mi
+  requests:
+    cpu: 50m
+    memory: 128Mi
+
+# NVHV reads GPUs through NVML; the NVIDIA runtime class gives the container the
+# driver libraries. Set "" to omit the field. Ignored when global.gpuDraEnabled
+# is true: NVHV then holds a DRA admin-access claim on the node's GPUs instead.
+runtimeClassName: nvidia
+
+podAnnotations: {}
+nodeSelector: {}
+# {} uses the default: a required rule on nvidia.com/gpu.deploy.client, so the
+# pod leaves the node while the GPU Operator pauses GPU clients. A set value
+# replaces the default.
+affinity: {}
+tolerations: []
+priorityClassName: ""
+
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 5%

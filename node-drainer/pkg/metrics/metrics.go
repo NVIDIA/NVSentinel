@@ -20,6 +20,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	dto "github.com/prometheus/client_model/go"
+
+	"github.com/nvidia/nvsentinel/commons/pkg/ruleset"
 )
 
 // Drain Status constants for event processing metrics
@@ -30,6 +32,7 @@ const (
 	DrainStatusDrained   = "drained"
 	DrainStatusCancelled = "cancelled"
 	DrainStatusSkipped   = "skipped"
+	DrainStatusStopped   = "stopped"
 
 	// ProcessingErrors error_type values for a recorded drain method that cannot be carried out.
 	// The method stays as recorded. node-drainer waits and tries again.
@@ -172,6 +175,21 @@ var (
 		},
 		[]string{"priority", "reason"},
 	)
+
+	// CurrentDrainStoppedNodes is 1 while a node's state label is drain-stopped.
+	// The node informer sets it from the live label and deletes the series when the
+	// label changes or the node is deleted, so a restart rebuilds it from the cache.
+	CurrentDrainStoppedNodes = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "node_drainer_current_drain_stopped_nodes",
+			Help: "Nodes whose state label is drain-stopped. The series is absent for every other state.",
+		},
+		[]string{labelNode},
+	)
+
+	// RuleSets counts the wins and the evaluation errors of each stop rule set.
+	// node-drainer uses the default Prometheus registry.
+	RuleSets = ruleset.NewMetrics("node-drainer")
 
 	// CustomDrainCRDNotFound tracks failures when custom drain CRD is not found
 	CustomDrainCRDNotFound = promauto.NewCounterVec(
