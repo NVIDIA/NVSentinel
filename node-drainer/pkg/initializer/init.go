@@ -190,7 +190,8 @@ func initializeKubeComponents(
 		return nil, fmt.Errorf("failed to compile custom drain node selector: %w", err)
 	}
 
-	nodeFields := informers.NodeFields(customDrainNodes.LabelKeys())
+	nodeFields := informers.NodeFieldsWithRules(customDrainNodes.LabelKeys(),
+		config.NodeRuleExpressions(tomlCfg.RuleSets))
 	logNodeCacheFields(ctx, nodeFields)
 
 	informersInstance, err := initializeInformers(
@@ -218,8 +219,8 @@ func initializeKubeComponents(
 // logNodeCacheFields reports which node fields the cache will keep, and warns
 // when a Node rule forces every label or reads status. Status is never cached,
 // so a rule that reads it sees an empty status. There are no Node rules until
-// rule sets are configured, so today this logs the custom-drain label keys and
-// the annotations node-drainer reads for its own use.
+// rule sets are configured, so today this logs the custom-drain label keys,
+// the state label, and the annotations node-drainer reads for its own use.
 func logNodeCacheFields(ctx context.Context, fields nodecache.Keys) {
 	for _, effect := range fields.Effects() {
 		logNodeRuleEffect(ctx, effect)
@@ -228,6 +229,7 @@ func logNodeCacheFields(ctx context.Context, fields nodecache.Keys) {
 	slog.InfoContext(ctx, "Node cache keeps the fields rules read",
 		"labels", fields.RetainedLabelNames(),
 		"annotations", fields.RetainedAnnotationNames(),
+		"ownLabels", informers.NodeLabelKeys(),
 		"ownAnnotations", informers.NodeAnnotationKeys(),
 		"spec", fields.HasNodeRule(),
 		"managedFields", fields.HasNodeRule() && !fields.PruneManagedFields(),

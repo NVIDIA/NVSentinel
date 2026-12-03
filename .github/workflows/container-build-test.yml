@@ -57,7 +57,6 @@ jobs:
       matrix:
         arch: [amd64, arm64]
         component:
-          - gpu-health-monitor-dcgm3
           - gpu-health-monitor-dcgm4
           - syslog-health-monitor
           - log-collector
@@ -70,8 +69,6 @@ jobs:
         # Each entry adds the make command to both architectures of its component.
         include:
           # Health Monitors (Docker-based)
-          - component: gpu-health-monitor-dcgm3
-            make_command: 'make -C health-monitors/gpu-health-monitor docker-build-dcgm3'
           - component: gpu-health-monitor-dcgm4
             make_command: 'make -C health-monitors/gpu-health-monitor docker-build-dcgm4'
           - component: syslog-health-monitor
@@ -160,6 +157,8 @@ jobs:
           - module: health-monitors/nvcre-certification-monitor
             path: .
           - module: health-monitors/nic-health-monitor
+            path: .
+          - module: health-monitors/nvhv-health-monitor
             path: .
           - module: health-monitors/slurm-drain-monitor
             path: .

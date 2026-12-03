@@ -83,16 +83,7 @@ func buildFiles(byPath map[string]*descriptorpb.FileDescriptorProto) (*protoregi
 
 		fdp, ok := byPath[path]
 		if !ok {
-			known, err := protoregistry.GlobalFiles.FindFileByPath(path)
-			if err != nil {
-				return fmt.Errorf("failed to find %s, an import that NVHV did not send: %w", path, err)
-			}
-
-			if err := files.RegisterFile(known); err != nil {
-				return fmt.Errorf("failed to register %s in the schema registry: %w", path, err)
-			}
-
-			return nil
+			return registerKnownFile(files, path)
 		}
 
 		for _, dep := range fdp.GetDependency() {
@@ -120,4 +111,19 @@ func buildFiles(byPath map[string]*descriptorpb.FileDescriptorProto) (*protoregi
 	}
 
 	return files, nil
+}
+
+// registerKnownFile registers an import NVHV did not send, which must be one
+// this binary knows, such as a well-known protobuf file.
+func registerKnownFile(files *protoregistry.Files, path string) error {
+	known, err := protoregistry.GlobalFiles.FindFileByPath(path)
+	if err != nil {
+		return fmt.Errorf("failed to find %s, an import that NVHV did not send: %w", path, err)
+	}
+
+	if err := files.RegisterFile(known); err != nil {
+		return fmt.Errorf("failed to register %s in the schema registry: %w", path, err)
+	}
+
+	return nil
 }
