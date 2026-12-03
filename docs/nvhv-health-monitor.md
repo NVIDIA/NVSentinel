@@ -90,17 +90,24 @@ Before you enable the module, read [Known Limitations](#known-limitations).
 
 ## Prerequisites
 
-- An NVHV image that runs `health-validation serve`, and that carries the native libraries its checks load.
+- An NVHV image that you build from NVHV v0.4.1 or later, and that runs `health-validation serve`. Neither NVSentinel nor NVHV publishes one. The image that NVHV's own build produces lacks two things, so your image must add them:
+  - `journalctl` from systemd 236 or later. NVHV runs it to read Xid lines from the host journal, so it must read the journal files of the nodes' systemd: build the image on a base that is not older than the operating system of the nodes.
+  - the DCGM 4 client library (`libdcgm.so.4`), matching the version of the DCGM hostengine. NVHV's DCGM checks need it.
 - GPU access for NVHV, so that it can read GPUs through NVML. Either:
   - the NVIDIA container runtime on the GPU nodes. The chart sets `runtimeClassName: nvidia` by default, or
   - the NVIDIA DRA driver, with `global.gpuDraEnabled: true`. NVHV then holds an admin-access claim on every GPU of its node, which does not take the GPUs from workloads. The namespace of NVSentinel needs the label `resource.kubernetes.io/admin-access=true`.
-- `journalctl` at `/usr/bin/journalctl` on the host. NVHV reads the host journal for Xid lines through it.
-- Permission to run the NVHV container as root with the `SYS_CHROOT` capability, and to mount the host root (`/`) read-only into it. NVHV reads the journal by running the host's `journalctl` in a `chroot` of that mount. Admission policies that forbid root containers or `hostPath` volumes block the pod.
-- The pod runs only on nodes with the labels `nvidia.com/gpu.present=true` and `nvsentinel.dgxc.nvidia.com/driver.installed=true`. If the GPU nodes have taints, set tolerations for them, for example in `global.tolerations`.
+- A DCGM hostengine that NVHV can reach, for its DCGM checks. See the DCGM limitation in [Known Limitations](#known-limitations).
+- Permission to run the NVHV container as root without capabilities, and to mount the host journal directories and `/etc/machine-id` read-only into it. The journal files are owned by root. Admission policies that forbid root containers or `hostPath` volumes block the pod.
 
 ## Known Limitations
 
-- **DCGM checks support only the GPU Operator's DCGM.** NVHV connects to a running `nv-hostengine`, and never starts DCGM itself. The chart points NVHV at the GPU Operator's DCGM Service through `nvhv.dcgmAddress`, passed as `HV_DCGM_ADDRESS`, which needs NVHV v0.4.1 or later. A DCGM hostengine outside the GPU Operator (`external-hostengine`) and embedded DCGM (`embedded-mode`) are not supported yet. Where NVHV reaches no hostengine, its DCGM checks report `UNKNOWN`. After `collectionFailureThreshold`, the monitor raises `NVHVGPUCollectionFailure` and `NVHVNVLINKCollectionFailure` on every such node, and keeps them raised. Other checks, such as Xid detection, are not affected.
+- **DCGM checks need a running DCGM hostengine.** NVHV connects to a running `nv-hostengine`, and never starts DCGM itself. The chart takes the hostengine address from `global.dcgm`, the DCGM settings of NVSentinel, and passes it to NVHV in `HV_DCGM_ADDRESS`. By `global.dcgm.mode`:
+  - `operator-service`: supported. NVHV connects to the DCGM Service of the GPU Operator. `global.dcgm.enabled` switches this Service integration: with it `false`, the chart disables NVHV's DCGM checks.
+  - `external-hostengine`: supported. NVHV connects to the hostengine on the node, so the pod uses the host network. The GPU health monitor cannot run in the same cluster in this mode: both would bind the same metrics port on every node, so the chart fails to render.
+  - `embedded-mode`: not supported. NVHV has no hostengine to reach, so the chart disables its DCGM checks.
+
+  Where NVHV reaches no hostengine, for example with a wrong address or a missing `libdcgm.so.4`, its DCGM checks fail to collect. After `collectionFailureThreshold`, the monitor raises `NVHVGPUCollectionFailure` and `NVHVNVLINKCollectionFailure` on every such node, and keeps them raised. Other checks, such as Xid detection, are not affected.
+- **Only continuous checks run.** The chart starts NVHV with `--cadence=CONTINUOUS`, so NVHV runs only the checks meant for normal operation. Its checks meant for the start of a job (`gpu_compute_apps`, `gpu_power_limit` and `gpu_sensor_throttle`) do not run: they expect an idle node, and `gpu_compute_apps` fails `CRITICAL` whenever a workload uses a GPU.
 - **Faults get no healthy event.** The monitor sends an unhealthy event when a fault is new or changes, but never a healthy event for it. When the check passes again, the monitor only drops the fault from its record, so that it publishes the fault again if it comes back. See [Faults](#faults). With the default `STORE_ONLY`, this has no effect on the node. With `EXECUTE_REMEDIATION`:
   - A fatal fault (`CRITICAL`) sets a node condition, and the bundled Fault Quarantine ruleset cordons the node.
   - Fault Quarantine uncordons a node only after the checks that quarantined it report healthy again. This monitor never reports that, so the node stays cordoned even after the fault is fixed and the check passes again. The node condition also stays as last reported.
@@ -130,6 +137,10 @@ When checks cannot read their data, the monitor reports it separately for each k
 - `NVHVGPUCollectionFailure` and `NVHVNVLINKCollectionFailure`: the GPU and NVLink checks cannot read their data, for example because NVHV reaches no DCGM hostengine.
 
 The other kinds of check keep running and reporting faults meanwhile. Each collection failure gets a healthy event when its checks read their data again.
+
+## Fault Quarantine Ruleset
+
+The Fault Quarantine chart includes the `NVHV health monitor fatal error ruleset`. It matches `event.agent == 'nvhv-health-monitor' && event.isFatal == true`, skips the nodes that opted out of NVSentinel management, and cordons the node. The ruleset acts only on health events with `EXECUTE_REMEDIATION`. With the default `STORE_ONLY`, it never matches.
 
 ## Further Reading
 
