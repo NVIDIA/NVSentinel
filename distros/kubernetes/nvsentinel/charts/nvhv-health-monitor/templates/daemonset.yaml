@@ -120,6 +120,7 @@ spec:
             - name: host-journal-{{ $i }}
               mountPath: {{ $path }}
               readOnly: true
+              recursiveReadOnly: IfPossible
             {{- end }}
             - name: host-machine-id
               mountPath: /etc/machine-id

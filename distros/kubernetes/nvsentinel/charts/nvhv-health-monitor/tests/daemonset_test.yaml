@@ -198,9 +198,11 @@ tests:
             - name: host-journal-0
               mountPath: /var/log
               readOnly: true
+              recursiveReadOnly: IfPossible
             - name: host-journal-1
               mountPath: /run/log
               readOnly: true
+              recursiveReadOnly: IfPossible
             - name: host-machine-id
               mountPath: /etc/machine-id
               readOnly: true
