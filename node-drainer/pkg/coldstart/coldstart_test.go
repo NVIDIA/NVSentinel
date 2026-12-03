@@ -15,10 +15,12 @@
 package coldstart
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 )
@@ -30,6 +32,14 @@ func TestIsActiveQuarantineStatus(t *testing.T) {
 	assert.False(t, isActiveQuarantineStatus(string(model.Cancelled)))
 	assert.False(t, isActiveQuarantineStatus(string(model.StatusNotStarted)))
 	assert.False(t, isActiveQuarantineStatus(""))
+}
+
+func TestColdStartQuery_StoppedIsNotReplayed(t *testing.T) {
+	encoded, err := json.Marshal(coldStartQuery(time.Time{}).ToMongo())
+	require.NoError(t, err)
+
+	assert.NotContains(t, string(encoded), string(model.Stopped))
+	assert.Contains(t, string(encoded), string(model.StatusInProgress))
 }
 
 func TestColdStartQuery_WithCutoff(t *testing.T) {
