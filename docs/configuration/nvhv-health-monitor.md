@@ -51,7 +51,7 @@ Neither NVSentinel nor NVHV publishes an NVHV image. Build one from a pinned NVH
 - `journalctl` from systemd 236 or later. See [Journal Host Paths](#journal-host-paths).
 - the DCGM 4 client library (`libdcgm.so.4`), matching the version of the DCGM hostengine. See [DCGM Configuration](#dcgm-configuration).
 
-The chart fails to render without `nvhv.image.repository` and `nvhv.image.tag`. The chart runs NVHV as `health-validation serve` on `127.0.0.1:<port>`. NVHV listens only on loopback, so only the monitor in the same pod can call it. The default `securityContext` runs NVHV as root, because the journal files are owned by root, with every capability dropped and the `RuntimeDefault` seccomp profile. See [Journal Host Paths](#journal-host-paths).
+The chart fails to render without `nvhv.image.repository` and `nvhv.image.tag`. The chart runs NVHV as `health-validation serve` on `127.0.0.1:<port>`. NVHV listens only on loopback, so only the monitor in the same pod can call it, except in the `external-hostengine` DCGM mode: the pod then uses the host network, so processes on the node and other pods on the host network can also reach the port. The default `securityContext` runs NVHV as root, because the journal files are owned by root, with every capability dropped and the `RuntimeDefault` seccomp profile. See [Journal Host Paths](#journal-host-paths).
 
 The chart starts NVHV with `--cadence=CONTINUOUS`, so NVHV runs only the checks meant for normal operation. Its prolog checks, meant for the start of a job, do not run: `gpu_compute_apps`, `gpu_power_limit` and `gpu_sensor_throttle`. They expect an idle node, and `gpu_compute_apps` fails `CRITICAL` whenever a workload uses a GPU.
 

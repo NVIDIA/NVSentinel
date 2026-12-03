@@ -4,7 +4,7 @@
 
 The NVHV Health Monitor publishes the results of [NVHV (Health Validation)](https://github.com/dsx-ai-factory/health-validation) as NVSentinel health events. NVHV runs node health checks, such as Xid detection and GPU checks, and returns one verdict for the node. Each result in the verdict has a severity and remediation actions.
 
-The monitor runs NVHV as a sidecar in its own pod, one pod on each GPU node. Every poll interval, the monitor asks NVHV for a verdict. It turns each fault in the verdict into a health event, and publishes the health event to Platform Connectors. For the design and the reasons behind it, see [ADR-076](./designs/076-integration-with-nvhv.md).
+The monitor runs NVHV as a sidecar in its own pod, one pod on each GPU node. Every poll interval, the monitor asks NVHV for a verdict. It turns each fault in the verdict into a health event, and publishes the health event to Platform Connectors.
 
 The module is disabled by default. When you enable it, its health events use the `STORE_ONLY` processing strategy by default. Thus, NVSentinel records and exports the faults that NVHV finds, but does not act on them.
 
@@ -29,7 +29,7 @@ flowchart LR
 ```
 
 1. **Poll.** Every poll interval (default 15 seconds), the monitor calls the `Evaluate` API of NVHV on loopback and gets one verdict for the node.
-2. **Read the Xid window.** Each request asks NVHV to read the Xid lines of the host journal since the end of the last window that the monitor read. The window moves forward only after the Xid checks ran and the health events of the poll were delivered. Thus, each Xid line is in exactly one verdict, and a window that failed is read again as part of the next one. The position is saved in the state file, so a restarted monitor continues from it.
+2. **Read the Xid window.** Each request asks NVHV to read the Xid lines of the host journal since the end of the last window that the monitor read. The window moves forward only after the Xid checks ran and the health events of the poll were delivered. Thus, no Xid line is skipped: a window whose Xid checks did not run, or whose health events were not delivered, is read again as part of the next one. The monitor publishes a fault only once, even when its Xid line is read again. The position is saved in the state file, so a restarted monitor continues from it.
 3. **Turn results into faults.** A result whose check ran and whose severity is `CRITICAL`, `WARNING` or `INFO` is a fault. A skipped result, an `UNKNOWN` result and a result whose data could not be collected are not faults.
 4. **Publish what is new.** The monitor publishes a fault when it is new, or when its severity or recommended action changed. It does not publish the same fault again at every poll. A `PASS` of the same check and entity ends the record of a fault. Thus, if the fault comes back later, the monitor publishes it again.
 5. **Report outages.** If NVHV does not answer for longer than `unreachableThreshold`, or a kind of check keeps failing to collect its data for longer than `collectionFailureThreshold`, the monitor sends an outage event, and a healthy event when it ends. Both thresholds are 5 minutes by default; set them in the chart values (see [Outage Thresholds](./configuration/nvhv-health-monitor.md#outage-thresholds)).
@@ -144,6 +144,5 @@ The Fault Quarantine chart includes the `NVHV health monitor fatal error ruleset
 
 ## Further Reading
 
-- [ADR-076: Integration with NVHV](./designs/076-integration-with-nvhv.md) for the design.
 - [Fault Quarantine](./fault-quarantine.md) for how rulesets act on fatal health events.
 - [Metrics](./METRICS.md#nvhv-health-monitor) for the Prometheus metrics of the monitor.
