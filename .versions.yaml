@@ -108,7 +108,7 @@ testing_tools:
   # renovate: datasource=github-releases depName=helm/helm depType=testing_tools
   helm: 'v4.3.2'
   # renovate: datasource=github-releases depName=helm-unittest/helm-unittest depType=testing_tools
-  helm_unittest: 'v1.2.1'
+  helm_unittest: 'v1.3.0'
   # renovate: datasource=github-releases depName=kubernetes-sigs/kwok depType=testing_tools
   kwok: 'v0.8.0'
   # renovate: datasource=helm depName=kwok depType=testing_tools
