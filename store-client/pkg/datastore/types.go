@@ -75,11 +75,13 @@ type TLSConfig struct {
 type Status string
 
 const (
-	StatusNotStarted   Status = "NotStarted"
-	StatusInProgress   Status = "InProgress"
-	StatusFailed       Status = "Failed"
-	StatusSucceeded    Status = "Succeeded"
-	AlreadyDrained     Status = "AlreadyDrained"
+	StatusNotStarted Status = "NotStarted"
+	StatusInProgress Status = "InProgress"
+	StatusFailed     Status = "Failed"
+	StatusSucceeded  Status = "Succeeded"
+	AlreadyDrained   Status = "AlreadyDrained"
+	// Stopped means a stop rule set matched. The node was not drained.
+	Stopped            Status = "Stopped"
 	UnQuarantined      Status = "UnQuarantined"
 	Quarantined        Status = "Quarantined"
 	AlreadyQuarantined Status = "AlreadyQuarantined"
