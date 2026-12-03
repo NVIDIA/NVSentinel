@@ -26,6 +26,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
+	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/clock"
 	testingclock "k8s.io/utils/clock/testing"
 )
@@ -208,9 +209,21 @@ func TestLoop_RequeueAfter_RunsAgainWithoutBackoff(t *testing.T) {
 	require.Never(t, func() bool { return len(s.failureCounts(nodeA)) > 4 }, neverTimeout, pollInterval)
 }
 
+// requeueReport is the queue of a test loop. It reports each requeue that a pass asks for, after the queue has it.
+type requeueReport struct {
+	workqueue.TypedRateLimitingInterface[string]
+
+	requeued chan time.Duration
+}
+
+func (q requeueReport) AddAfter(node string, delay time.Duration) {
+	q.TypedRateLimitingInterface.AddAfter(node, delay)
+	q.requeued <- delay
+}
+
 // A retry that waits keeps its time when a later pass of the node asks for a longer requeue. The node runs at the
-// earliest time, which is safe, because each pass reads the current state. A fake clock times the delays, so the
-// retry comes due only when the test moves the clock, after the later pass asked for its requeue.
+// earliest time, which is safe, because each pass reads the current state. A fake clock times the delays, so no
+// delay ends before the test moves the clock.
 func TestLoop_RetryWaits_LaterRequeueDoesNotDelayIt(t *testing.T) {
 	t.Parallel()
 
@@ -225,17 +238,29 @@ func TestLoop_RetryWaits_LaterRequeueDoesNotDelayIt(t *testing.T) {
 	}
 	fake := testingclock.NewFakeClock(time.Now())
 	s.loop = newLoop(testService, prometheus.NewRegistry(), addDuringFirstPass, time.Second, time.Minute, fake)
+	queue := requeueReport{TypedRateLimitingInterface: s.loop.queue, requeued: make(chan time.Duration, 1)}
+	s.loop.queue = queue
 	s.loop.Add(nodeA)
 	start(t, s.loop)
 
-	require.Eventually(t, func() bool { return len(s.failureCounts(nodeA)) == 2 }, eventuallyTimeout, pollInterval)
-	require.Never(t, func() bool { return len(s.failureCounts(nodeA)) > 2 }, neverTimeout, pollInterval,
-		"a pass ran before the retry came due")
+	// The queue has the requeue of the second pass while the retry of the first pass waits.
+	require.Eventually(t, func() bool { return len(queue.requeued) == 1 }, eventuallyTimeout, pollInterval)
+	require.Equal(t, time.Minute, <-queue.requeued)
 
-	fake.Step(time.Second) // the retry of the first pass comes due, long before the requeue of the second pass
+	// Move the clock a second at a time, but stay well below the requeue delay. The retry comes due on the way, also
+	// when the queue arms its timer after a step, and the requeue of the second pass does not.
+	begin := fake.Now()
+	require.Eventually(t, func() bool {
+		if len(s.failureCounts(nodeA)) == 3 {
+			return true
+		}
 
-	require.Eventually(t, func() bool { return len(s.failureCounts(nodeA)) == 3 }, eventuallyTimeout, pollInterval,
-		"the retry waited for the later requeue")
+		if fake.Since(begin) < 30*time.Second {
+			fake.Step(time.Second)
+		}
+
+		return false
+	}, eventuallyTimeout, 10*time.Millisecond, "the retry waited for the later requeue")
 }
 
 func TestRun_ContextEnds_ReturnsAfterTheRunningPass(t *testing.T) {
