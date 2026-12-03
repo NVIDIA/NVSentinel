@@ -12,17 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# NVHV reads Xid and link-flap events by running journalctl from PATH, and its
-# image has none. This shim, first in the nvhv container's PATH, runs the host's
-# journalctl against the host journal through the read-only /host mount: the
-# chroot arrangement of NVHV's integration guide.
+{{- if (include "nvhv-health-monitor.dcgm" . | fromYaml).disabled }}
+# NVHV configuration when it has no DCGM hostengine to reach (global.dcgm off,
+# or embedded-mode): its DCGM-backed checks are disabled, so they are skipped
+# instead of failing to collect on every node.
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ include "nvhv-health-monitor.fullname" . }}-journalctl
+  name: {{ include "nvhv-health-monitor.fullname" . }}-config
   labels:
     {{- include "nvhv-health-monitor.labels" . | nindent 4 }}
 data:
-  journalctl: |
-    #!/bin/sh
-    exec /usr/sbin/chroot /host /usr/bin/journalctl "$@"
+  config.yaml: |
+    disabled_checks:
+      - gpu_average_power_draw
+      - gpu_performance_state
+      - gpu_power_limit
+      - gpu_sensor_throttle
+      - nvlink_fabric
+{{- end }}

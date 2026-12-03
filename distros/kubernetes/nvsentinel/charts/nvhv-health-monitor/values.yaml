@@ -23,6 +23,13 @@ image:
   tag: ""
 
 nvhv:
+  # NVHV image, required. NVHV's stock image has neither of these, so the
+  # image you build must provide them:
+  # - journalctl (systemd 236 or later), which NVHV runs to read Xid and
+  #   link-flap events from the host journal mounted below.
+  # - the DCGM 4 client library (libdcgm.so.4), matching the cluster's
+  #   hostengine; without it, NVHV's DCGM checks fail to collect. The
+  #   hostengine address comes from global.dcgm.
   image:
     repository: ""
     tag: ""
@@ -30,18 +37,26 @@ nvhv:
   command: ["/health-validation"]
   # Loopback port of NVHV's gRPC verdict API; only the monitor in the same pod
   # calls it.
+  # With global.dcgm.mode external-hostengine the pod uses host networking, so
+  # this port binds on the node's loopback and must be free there.
   port: 8080
-  # DCGM hostengine addresses for NVHV (HV_DCGM_ADDRESS): an ordered,
-  # comma-separated list of host:port; NVHV uses the first that answers.
-  dcgmAddress: "nvidia-dcgm.gpu-operator.svc:5555,nvidia-dcgm-dra.gpu-operator.svc:5555"
-  # Root with only SYS_CHROOT: the journalctl shim chroots into the read-only
-  # host root to read the host journal.
+  # Root without capabilities: the host journal files are owned by root.
   securityContext:
     runAsUser: 0
     allowPrivilegeEscalation: false
+    seccompProfile:
+      type: RuntimeDefault
     capabilities:
       drop: ["ALL"]
-      add: ["SYS_CHROOT"]
+  # Host directories that hold the systemd journal, each mounted read-only at
+  # the same path in the nvhv container, where journalctl looks: the persistent
+  # journal (/var/log/journal) and the volatile one (/run/log/journal). The
+  # parent directories are mounted, so that a host without one of the journals
+  # is left unchanged: the volumes are type Directory, never created.
+  # /etc/machine-id is mounted too.
+  journalHostPaths:
+    - /var/log
+    - /run/log
   resources:
     limits:
       cpu: "1"
@@ -92,6 +107,9 @@ runtimeClassName: nvidia
 
 podAnnotations: {}
 nodeSelector: {}
+# {} uses the default: a required rule on nvidia.com/gpu.deploy.client, so the
+# pod leaves the node while the GPU Operator pauses GPU clients. A set value
+# replaces the default.
 affinity: {}
 tolerations: []
 priorityClassName: ""

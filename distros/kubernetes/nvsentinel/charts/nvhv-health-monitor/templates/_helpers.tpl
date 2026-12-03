@@ -174,3 +174,76 @@ Usage: include "nvhv-health-monitor.nvhvImage" .
 {{- $tag := required "nvhv.image.tag is required" .Values.nvhv.image.tag -}}
 {{- printf "%s:%s" $repo $tag -}}
 {{- end -}}
+
+{{/*
+Pod affinity: by default, a required rule on the GPU Operator's
+nvidia.com/gpu.deploy.client label. NVHV opens NVML on every poll, so the pod
+must leave the node while the driver is unloaded, the MIG layout changes or a
+GPU is reset, and must count as a GPU client for those.
+
+The two terms are ORed: the pod runs when the label is "true" or absent (older
+GPU Operator releases never set it), and the DaemonSet controller removes it
+for any other value, such as "paused-for-driver-upgrade".
+
+A user-set affinity overrides the default and renders unchanged.
+*/}}
+{{- define "nvhv-health-monitor.affinity" -}}
+{{- $affinity := (.Values.global).affinity | default .Values.affinity -}}
+{{- if not $affinity -}}
+{{- $affinity = dict "nodeAffinity" (dict "requiredDuringSchedulingIgnoredDuringExecution" (dict "nodeSelectorTerms" (list
+  (dict "matchExpressions" (list (dict "key" "nvidia.com/gpu.deploy.client" "operator" "In" "values" (list "true"))))
+  (dict "matchExpressions" (list (dict "key" "nvidia.com/gpu.deploy.client" "operator" "DoesNotExist")))))) -}}
+{{- end -}}
+{{- toYaml $affinity -}}
+{{- end -}}
+
+{{/*
+DCGM for NVHV, from global.dcgm. "addresses" is HV_DCGM_ADDRESS: an ordered
+list, of which NVHV uses the first that answers. It is empty with
+global.dcgm.enabled false, and in embedded-mode, which NVHV does not support:
+NVHV only connects to a running hostengine and never starts DCGM itself. NVHV
+then gets its DCGM checks disabled, so a node without a hostengine does not
+raise collection failures for good.
+In external-hostengine mode the hostengine runs on the node, and the default
+endpoint is localhost, so the pod uses host networking ("hostNetwork"). NVHV's
+port (nvhv.port) and the metrics
+port then bind on the node and must be free there.
+Returns YAML: {addresses: "...", disabled: bool, hostNetwork: bool}.
+*/}}
+{{- define "nvhv-health-monitor.dcgm" -}}
+{{- $dcgm := (.Values.global).dcgm | default dict -}}
+{{- $mode := $dcgm.mode | default "operator-service" -}}
+{{- $addresses := list -}}
+{{- if $dcgm.enabled -}}
+{{- if eq $mode "operator-service" -}}
+{{- $service := $dcgm.service | default dict -}}
+{{- range splitList "," ($service.endpoint | default "") -}}
+{{- if trim . -}}
+{{- $addresses = append $addresses (printf "%s:%v" (trim .) $service.port) -}}
+{{- end -}}
+{{- end -}}
+{{- else if eq $mode "external-hostengine" -}}
+{{- $external := $dcgm.externalHostengine | default dict -}}
+{{- $addresses = append $addresses (printf "%s:%v" ($external.endpoint | default "localhost") ($external.port | default 5555)) -}}
+{{- else if ne $mode "embedded-mode" -}}
+{{- fail (printf "nvhv-health-monitor: unsupported global.dcgm.mode %q; expected operator-service, external-hostengine or embedded-mode" $mode) -}}
+{{- end -}}
+{{- end -}}
+addresses: {{ join "," $addresses | quote }}
+disabled: {{ empty $addresses }}
+hostNetwork: {{ and $dcgm.enabled (eq $mode "external-hostengine") }}
+{{- end -}}
+
+{{/*
+Whether GPUs are managed through DRA, from global.gpuDraEnabled. It must be a
+real YAML boolean:
+Go-template truthiness would take the string "false" as true and render an
+admin-access GPU claim. Fails the render otherwise.
+*/}}
+{{- define "nvhv-health-monitor.gpuDraEnabled" -}}
+{{- $enabled := (.Values.global | default dict).gpuDraEnabled | default false -}}
+{{- if not (kindIs "bool" $enabled) -}}
+{{- fail (printf "global.gpuDraEnabled must be a boolean (true or false), got %s %#v" (kindOf $enabled) $enabled) -}}
+{{- end -}}
+{{- if $enabled -}}true{{- end -}}
+{{- end -}}

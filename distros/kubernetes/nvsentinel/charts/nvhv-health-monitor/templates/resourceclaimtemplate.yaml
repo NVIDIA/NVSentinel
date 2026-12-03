@@ -11,9 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-{{- if (.Values.global).gpuDraEnabled }}
-# Admin-access claim on every GPU of the node for the nvhv container, as
-# metadata-collector does: the DRA driver injects the driver libraries (NVML)
+{{- if include "nvhv-health-monitor.gpuDraEnabled" . }}
+# Admin-access claim on every GPU of the node for the nvhv container: the DRA
+# driver injects the driver libraries (NVML)
 # and device nodes through CDI, and admin access does not consume the GPUs.
 # The namespace needs the label resource.kubernetes.io/admin-access: "true".
 apiVersion: resource.k8s.io/v1

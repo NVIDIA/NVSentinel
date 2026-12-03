@@ -45,12 +45,16 @@ spec:
         seLinuxOptions:
           {{- toYaml . | nindent 10 }}
       {{- end }}
-      {{- if (.Values.global).gpuDraEnabled }}
+      {{- if include "nvhv-health-monitor.gpuDraEnabled" . }}
       resourceClaims:
         - name: gpus
           resourceClaimTemplateName: {{ include "nvhv-health-monitor.fullname" . }}-admin-gpus
       {{- else if .Values.runtimeClassName }}
       runtimeClassName: {{ .Values.runtimeClassName }}
+      {{- end }}
+      {{- if (include "nvhv-health-monitor.dcgm" . | fromYaml).hostNetwork }}
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
       {{- end }}
       initContainers:
         # The state hostPath is created root-owned by the kubelet
@@ -86,10 +90,17 @@ spec:
           imagePullPolicy: {{ .Values.nvhv.image.pullPolicy }}
           command:
             {{- toYaml .Values.nvhv.command | nindent 12 }}
+          # Only checks meant for normal operation. Without a cadence NVHV also
+          # runs its prolog checks, which expect an idle node: gpu_compute_apps
+          # fails CRITICAL whenever a workload uses a GPU.
           args:
             - serve
             - --address=127.0.0.1:{{ .Values.nvhv.port }}
             - --node-id=$(NODE_NAME)
+            - --cadence=CONTINUOUS
+            {{- if (include "nvhv-health-monitor.dcgm" . | fromYaml).disabled }}
+            - --config=/etc/nvhv/config.yaml
+            {{- end }}
           env:
             - name: NODE_NAME
               valueFrom:
@@ -100,33 +111,36 @@ spec:
               value: all
             - name: NVIDIA_DRIVER_CAPABILITIES
               value: utility
-            # The journalctl shim comes first.
-            - name: PATH
-              value: /opt/nvhv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-            {{- with .Values.nvhv.dcgmAddress }}
+            {{- with (include "nvhv-health-monitor.dcgm" . | fromYaml).addresses }}
             - name: HV_DCGM_ADDRESS
               value: {{ . | quote }}
             {{- end }}
           volumeMounts:
-            - name: journalctl-shim
-              mountPath: /opt/nvhv/bin
+            {{- range $i, $path := .Values.nvhv.journalHostPaths }}
+            - name: host-journal-{{ $i }}
+              mountPath: {{ $path }}
               readOnly: true
-            - name: host-root
-              mountPath: /host
+            {{- end }}
+            - name: host-machine-id
+              mountPath: /etc/machine-id
               readOnly: true
+            {{- if (include "nvhv-health-monitor.dcgm" . | fromYaml).disabled }}
+            - name: nvhv-config
+              mountPath: /etc/nvhv
+              readOnly: true
+            {{- end }}
           securityContext:
             {{- toYaml .Values.nvhv.securityContext | nindent 12 }}
           resources:
             {{- toYaml .Values.nvhv.resources | nindent 12 }}
-            {{- if (.Values.global).gpuDraEnabled }}
+            {{- if include "nvhv-health-monitor.gpuDraEnabled" . }}
             claims:
               - name: gpus
             {{- end }}
       containers:
         - name: nvhv-health-monitor
-          # Reads no host files, dials NVHV on loopback and the platform
-          # connector socket (chmod 0666 by platform-connectors); 65532 is the
-          # ko/chainguard-static "nonroot" user.
+          # Reads no host files, dials NVHV on loopback and the world-writable
+          # health-event socket; 65532 is the ko/chainguard-static "nonroot" user.
           securityContext:
             runAsUser: 65532
             runAsGroup: 65532
@@ -205,14 +219,23 @@ spec:
           hostPath:
             path: {{ .Values.stateHostPath }}
             type: DirectoryOrCreate
-        - name: journalctl-shim
-          configMap:
-            name: {{ include "nvhv-health-monitor.fullname" . }}-journalctl
-            defaultMode: 0555
-        - name: host-root
+        # The host journal, read-only, for NVHV's journalctl. Type Directory and
+        # File: never created on the host.
+        {{- range $i, $path := .Values.nvhv.journalHostPaths }}
+        - name: host-journal-{{ $i }}
           hostPath:
-            path: /
+            path: {{ $path }}
             type: Directory
+        {{- end }}
+        - name: host-machine-id
+          hostPath:
+            path: /etc/machine-id
+            type: File
+        {{- if (include "nvhv-health-monitor.dcgm" . | fromYaml).disabled }}
+        - name: nvhv-config
+          configMap:
+            name: {{ include "nvhv-health-monitor.fullname" . }}-config
+        {{- end }}
         {{- if include "nvhv-health-monitor.pcAuth.enabled" . }}
         {{- include "nvhv-health-monitor.pcAuth.volume" . | nindent 8 }}
         {{- end }}
@@ -225,10 +248,8 @@ spec:
         {{- with (.Values.global.nodeSelector | default .Values.nodeSelector) }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-      {{- with (.Values.global.affinity | default .Values.affinity) }}
       affinity:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- include "nvhv-health-monitor.affinity" . | nindent 8 }}
       {{- with (.Values.global.tolerations | default .Values.tolerations) }}
       tolerations:
         {{- toYaml . | nindent 8 }}
