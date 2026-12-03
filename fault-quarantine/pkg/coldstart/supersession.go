@@ -540,15 +540,7 @@ func (c *eventCoverage) add(event *protos.HealthEvent) bool {
 	return len(c.remaining) == 0
 }
 
-// newerCanShadowCandidate reports whether a newer event keeps an older recovery from
-// clearing some of its effects. A newer recovery that names entities does not: it is
-// replayed itself and clears only what its own match allows, so the older recovery must
-// still clear what it cleared live.
 func (c *eventCoverage) newerCanShadowCandidate(newer *protos.HealthEvent) bool {
-	if newer.GetIsHealthy() && len(newer.GetEntitiesImpacted()) > 0 {
-		return false
-	}
-
 	for candidate := range c.remaining {
 		if !c.newerIdentityCanShadow(candidate, newer) {
 			continue

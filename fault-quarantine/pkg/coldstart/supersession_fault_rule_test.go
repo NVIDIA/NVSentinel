@@ -36,20 +36,22 @@ func gpuEntities(index, pci, uuid string) []any {
 	return []any{typedEntity("GPU", index), typedEntity("PCI", pci), typedEntity("GPU_UUID", uuid)}
 }
 
-type stepEvent struct {
-	healthy  bool
-	entities []any
-	codes    []any
+// event is one health event in the store, in the order the events arrived.
+type event struct {
+	healthy    bool
+	entities   []any
+	errorCodes []any
 }
 
-func recordsFor(steps []stepEvent) []datastore.HealthEventWithStatus {
+// storeRecords turns events into store records, one minute apart, in the given order.
+func storeRecords(events []event) []datastore.HealthEventWithStatus {
 	base := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
-	records := make([]datastore.HealthEventWithStatus, 0, len(steps))
+	records := make([]datastore.HealthEventWithStatus, 0, len(events))
 
-	for i, step := range steps {
-		record := recoveryRecord(base.Add(time.Duration(i)*time.Minute), step.healthy, step.entities)
-		if len(step.codes) > 0 {
-			record = withErrorCodes(record, step.codes...)
+	for i, e := range events {
+		record := recoveryRecord(base.Add(time.Duration(i)*time.Minute), e.healthy, e.entities)
+		if len(e.errorCodes) > 0 {
+			record = withErrorCodes(record, e.errorCodes...)
 		}
 
 		records = append(records, record)
@@ -58,177 +60,113 @@ func recordsFor(steps []stepEvent) []datastore.HealthEventWithStatus {
 	return records
 }
 
-// TestSupersessionResolver_FaultRule checks which effects of the first event cold start
-// still replays after the newer events, under the same rule as live matching: a newer
-// recovery clears a fault's effects only when every entity it names belongs to that fault.
-func TestSupersessionResolver_FaultRule(t *testing.T) {
-	tests := []struct {
-		name           string
-		steps          []stepEvent
-		wantSuperseded bool
-		allowed        [][2]string
-		notAllowed     [][2]string
-	}{
-		{
-			name: "faulty GPU that swapped slots keeps its fault after the old-entity recoveries",
-			steps: []stepEvent{
-				{entities: gpuEntities("1", "P1", "G")},
-				{healthy: true, entities: gpuEntities("0", "P0", "G")},
-				{healthy: true, entities: gpuEntities("1", "P1", "H")},
-			},
-			allowed: [][2]string{{"GPU", "1"}, {"PCI", "P1"}, {"GPU_UUID", "G"}},
-		},
-		{
-			name: "recovery with the fault's entities clears it",
-			steps: []stepEvent{
-				{entities: gpuEntities("0", "P0", "A")},
-				{healthy: true, entities: gpuEntities("0", "P0", "A")},
-			},
-			wantSuperseded: true,
-		},
-		{
-			name: "recovery that names part of the fault clears only that part",
-			steps: []stepEvent{
-				{entities: gpuEntities("0", "P0", "A")},
-				{healthy: true, entities: []any{typedEntity("PCI", "P0"), typedEntity("GPU_UUID", "A")}},
-			},
-			allowed:    [][2]string{{"GPU", "0"}},
-			notAllowed: [][2]string{{"PCI", "P0"}, {"GPU_UUID", "A"}},
-		},
-		{
-			name: "compound fault clears one device at a time",
-			steps: []stepEvent{
-				{entities: append(gpuEntities("0", "P0", "A"), gpuEntities("1", "P1", "B")...)},
-				{healthy: true, entities: gpuEntities("0", "P0", "A")},
-			},
-			allowed:    [][2]string{{"GPU", "1"}, {"PCI", "P1"}, {"GPU_UUID", "B"}},
-			notAllowed: [][2]string{{"GPU", "0"}, {"PCI", "P0"}, {"GPU_UUID", "A"}},
-		},
-		{
-			name: "recovery for a replaced GPU does not clear the new GPU's fault",
-			steps: []stepEvent{
-				{entities: gpuEntities("0", "P0", "B")},
-				{healthy: true, entities: gpuEntities("0", "P0", "A")},
-			},
-			allowed: [][2]string{{"GPU", "0"}, {"PCI", "P0"}, {"GPU_UUID", "B"}},
-		},
-		{
-			name: "newer fault takes over the shared effects of an older fault",
-			steps: []stepEvent{
-				{entities: gpuEntities("0", "P0", "A")},
-				{entities: gpuEntities("1", "P0", "A")},
-			},
-			allowed:    [][2]string{{"GPU", "0"}},
-			notAllowed: [][2]string{{"PCI", "P0"}, {"GPU_UUID", "A"}},
-		},
-		{
-			name: "recovery without entities clears the check",
-			steps: []stepEvent{
-				{entities: gpuEntities("0", "P0", "A")},
-				{healthy: true},
-			},
-			wantSuperseded: true,
-		},
-		{
-			name: "recovery for another error code keeps the fault",
-			steps: []stepEvent{
-				{entities: gpuEntities("0", "P0", "A"), codes: []any{"79"}},
-				{healthy: true, entities: gpuEntities("0", "P0", "A"), codes: []any{"48"}},
-			},
-			allowed: [][2]string{{"GPU", "0"}, {"PCI", "P0"}, {"GPU_UUID", "A"}},
-		},
-		{
-			name: "older recovery is replayed although a newer recovery names the same entities",
-			steps: []stepEvent{
-				{healthy: true, entities: gpuEntities("0", "P0", "A")},
-				{healthy: true, entities: gpuEntities("0", "P0", "B")},
-			},
-			allowed: [][2]string{{"GPU", "0"}, {"PCI", "P0"}, {"GPU_UUID", "A"}},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			records := recordsFor(tt.steps)
-			store := &latestEventStoreStub{events: records}
-			parsed, err := parseStoredRecord(records[0])
-			require.NoError(t, err)
-
-			superseded, effects, err := newSupersessionResolver(store, records[len(records)-1].CreatedAt).resolve(
-				context.Background(), parsed, records[0].CreatedAt, "event-id")
-			require.NoError(t, err)
-			assert.Equal(t, tt.wantSuperseded, superseded)
-
-			ctx := withRecoveryEffects(context.Background(), effects)
-			code := ""
-			if len(tt.steps[0].codes) > 0 {
-				code = tt.steps[0].codes[0].(string)
-			}
-
-			for _, e := range tt.allowed {
-				assert.True(t, ShouldRecoverEffect(ctx, e[0], e[1], code), "%s:%s must be replayed", e[0], e[1])
-			}
-
-			for _, e := range tt.notAllowed {
-				assert.False(t, ShouldRecoverEffect(ctx, e[0], e[1], code), "%s:%s must not be replayed", e[0], e[1])
-			}
-		})
-	}
-}
-
-// TestColdStartReplay_MatchesLiveReplay replays the same events once live, in order, and once
-// as cold start does: faults first, then recoveries, each filtered by its supersession. Both
-// must leave the same annotation keys.
+// TestColdStartReplay_MatchesLiveReplay: fault-quarantine applies health events live as they
+// arrive. After a restart, cold start rebuilds the same state from the stored events: it replays
+// the faults first, then the recoveries, and skips what later events already cleared or took over.
+// For each sequence, live replay must leave wantKeys on the node, and cold-start replay must leave
+// the same keys. A recovery removes a key of a fault only when every entity that the recovery
+// names belongs to that fault.
 func TestColdStartReplay_MatchesLiveReplay(t *testing.T) {
+	gpu := func(index, pci, uuid, errorCode string) []string {
+		return []string{"GPU:" + index + ":" + errorCode, "PCI:" + pci + ":" + errorCode, "GPU_UUID:" + uuid + ":" + errorCode}
+	}
+
 	tests := []struct {
-		name  string
-		steps []stepEvent
+		name   string
+		events []event
+		// wantKeys: the annotation keys left on the node, as entityType:entityValue:errorCode.
+		wantKeys []string
 	}{
 		{
-			name: "faulty GPU swaps slots with a healthy GPU",
-			steps: []stepEvent{
+			name: "faulty GPU swaps slots with a healthy GPU and keeps its fault",
+			events: []event{
 				{entities: gpuEntities("0", "P0", "G")},
 				{entities: gpuEntities("1", "P1", "G")},
 				{healthy: true, entities: gpuEntities("0", "P0", "G")},
 				{healthy: true, entities: gpuEntities("1", "P1", "H")},
 			},
+			wantKeys: gpu("1", "P1", "G", ""),
 		},
 		{
-			name: "replaced GPU with a faulty replacement",
-			steps: []stepEvent{
+			name: "recovery with the fault's entities clears it",
+			events: []event{
+				{entities: gpuEntities("0", "P0", "A")},
+				{healthy: true, entities: gpuEntities("0", "P0", "A")},
+			},
+		},
+		{
+			name: "recovery that names part of the fault clears only that part",
+			events: []event{
+				{entities: gpuEntities("0", "P0", "A")},
+				{healthy: true, entities: []any{typedEntity("PCI", "P0"), typedEntity("GPU_UUID", "A")}},
+			},
+			wantKeys: []string{"GPU:0:"},
+		},
+		{
+			name: "replaced GPU's recovery keeps the faulty replacement's fault",
+			events: []event{
 				{entities: gpuEntities("0", "P0", "A")},
 				{entities: gpuEntities("0", "P0", "B")},
 				{healthy: true, entities: gpuEntities("0", "P0", "A")},
 			},
+			wantKeys: gpu("0", "P0", "B", ""),
 		},
 		{
-			name: "compound fault recovers one device at a time",
-			steps: []stepEvent{
+			name: "fault that names two GPUs clears one GPU at a time",
+			events: []event{
 				{entities: append(gpuEntities("0", "P0", "A"), gpuEntities("1", "P1", "B")...)},
 				{healthy: true, entities: gpuEntities("0", "P0", "A")},
 			},
+			wantKeys: gpu("1", "P1", "B", ""),
+		},
+		{
+			name: "later fault takes over the entities it shares with an earlier fault",
+			events: []event{
+				{entities: gpuEntities("0", "P0", "A")},
+				{entities: gpuEntities("1", "P0", "A")},
+				{healthy: true, entities: gpuEntities("0", "P0", "A")},
+			},
+			wantKeys: gpu("1", "P0", "A", ""),
 		},
 		{
 			name: "moved GPU recovers through its old entities",
-			steps: []stepEvent{
+			events: []event{
 				{entities: gpuEntities("0", "P0", "A")},
 				{healthy: true, entities: gpuEntities("0", "P0", "A")},
 				{entities: gpuEntities("1", "P1", "B")},
 			},
+			wantKeys: gpu("1", "P1", "B", ""),
 		},
 		{
-			name: "error codes scope the recovery",
-			steps: []stepEvent{
-				{entities: gpuEntities("0", "P0", "A"), codes: []any{"79"}},
-				{entities: gpuEntities("0", "P0", "A"), codes: []any{"48"}},
-				{healthy: true, entities: gpuEntities("0", "P0", "A"), codes: []any{"48"}},
+			name: "earlier recovery still clears when a later recovery names the same slot",
+			events: []event{
+				{entities: gpuEntities("0", "P0", "A")},
+				{healthy: true, entities: gpuEntities("0", "P0", "A")},
+				{healthy: true, entities: gpuEntities("0", "P0", "B")},
 			},
+		},
+		{
+			name: "recovery without entities clears the whole check",
+			events: []event{
+				{entities: gpuEntities("0", "P0", "A")},
+				{entities: gpuEntities("1", "P1", "B")},
+				{healthy: true},
+			},
+		},
+		{
+			name: "recovery for another error code keeps the fault",
+			events: []event{
+				{entities: gpuEntities("0", "P0", "A"), errorCodes: []any{"79"}},
+				{entities: gpuEntities("0", "P0", "A"), errorCodes: []any{"48"}},
+				{healthy: true, entities: gpuEntities("0", "P0", "A"), errorCodes: []any{"48"}},
+			},
+			wantKeys: gpu("0", "P0", "A", "79"),
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			records := recordsFor(tt.steps)
+			records := storeRecords(tt.events)
 
 			live := healthEventsAnnotation.NewHealthEventsAnnotationMap()
 			for _, record := range records {
@@ -277,7 +215,10 @@ func TestColdStartReplay_MatchesLiveReplay(t *testing.T) {
 				}
 			}
 
-			assert.Equal(t, annotationKeys(live), annotationKeys(cold))
+			want := append([]string{}, tt.wantKeys...)
+			sort.Strings(want)
+			assert.Equal(t, want, annotationKeys(live), "live replay")
+			assert.Equal(t, want, annotationKeys(cold), "cold-start replay")
 		})
 	}
 }

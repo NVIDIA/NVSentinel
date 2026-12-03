@@ -183,7 +183,7 @@ Fault Quarantine tracks health issues at the entity level (for example, individu
 - Track multiple issues on the same node
 - Partial recovery scenarios, where some GPUs recover while others stay faulty
 
-A healthy event that names entities clears a fault only when the fault names every entity of the healthy event, with the same type and value. For example, a healthy event for `GPU:0 PCI:0000:18:00.0 GPU_UUID:GPU-A` does not clear a fault of another GPU at the same index. A fault that names several GPUs clears one GPU at a time. A healthy event with no entities clears every fault of its check.
+A healthy event that names entities clears a fault only when the fault's entities are a superset of the event's entities. For example, a healthy event for `GPU:0 PCI:0000:18:00.0 GPU_UUID:GPU-A` does not clear a fault of another GPU at the same index. A fault that names several GPUs clears one GPU at a time. A healthy event with no entities clears every fault of its check.
 
 When a GPU moves to another index after a reboot, or is replaced in the same slot, the health monitor sends a healthy event with the entities that it reported for the old GPU. If a GPU was replaced before the health monitor recorded its GPUs, the old GPU's fault stays and the node stays cordoned. To return the node to service, uncordon it as described in [Cancelling Break-Fix Workflows](cancelling-breakfix.md).
 
