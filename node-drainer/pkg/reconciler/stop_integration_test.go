@@ -15,7 +15,9 @@
 package reconciler_test
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -32,6 +34,7 @@ import (
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
 	"github.com/nvidia/nvsentinel/node-drainer/pkg/config"
 	"github.com/nvidia/nvsentinel/node-drainer/pkg/metrics"
+	sdkclient "github.com/nvidia/nvsentinel/store-client/pkg/client"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
 
@@ -40,6 +43,9 @@ const (
 	stopPoolExpression = `"pool" in node.metadata.labels && node.metadata.labels["pool"] == "quarantine-only"`
 	// stopBrokenExpression fails on every node that has no pool label.
 	stopBrokenExpression = `node.metadata.labels["pool"] == "quarantine-only"`
+	// stopQuarantinedStateExpression matches only while the state label is quarantined.
+	stopQuarantinedStateExpression = `"dgxc.nvidia.com/nvsentinel-state" in node.metadata.labels && ` +
+		`node.metadata.labels["dgxc.nvidia.com/nvsentinel-state"] == "quarantined"`
 )
 
 // The rule sets below are placed on TomlConfig directly. LoadTomlConfig still rejects
@@ -66,7 +72,7 @@ func TestReconciler_StopRule_MatchDoesNotDrain(t *testing.T) {
 		require.Equal(t, statemanager.DrainStoppedLabelValue, nodeStateLabel(t, setup, nodeName))
 		require.Equal(t, datastore.Stopped, latestEvictionStatus(t, store.updates))
 		requireStopDecision(t, store.updates, "stop-match")
-		requireAtomicStopWrite(t, store)
+		requireStopStoredBeforeStatus(t, store)
 		require.Equal(t, matchesBefore+1, ruleSetCounter(t, "nvsentinel_rule_set_matches_total", "stop-match"))
 		requirePodNotEvicted(t, setup, "stop-pod-"+nodeName)
 
@@ -149,7 +155,7 @@ func TestReconciler_StopRule_MatchDoesNotDrain(t *testing.T) {
 		requirePodNotEvicted(t, setup, "stop-pod-"+nodeName)
 	})
 
-	t.Run("retries a failed stop write", func(t *testing.T) {
+	t.Run("failed stop store keeps the label and retries", func(t *testing.T) {
 		nodeName := "stop-write-retry-node"
 		prepareStopNode(t, setup, nodeName, map[string]string{
 			"pool":                               "quarantine-only",
@@ -162,7 +168,8 @@ func TestReconciler_StopRule_MatchDoesNotDrain(t *testing.T) {
 
 		err := setup.reconciler.ProcessEventGeneric(setup.ctx, event, failingStore, setup.healthEventStore, nodeName)
 		require.ErrorContains(t, err, "injected drain decision write failure")
-		require.Equal(t, statemanager.DrainStoppedLabelValue, nodeStateLabel(t, setup, nodeName))
+		require.Equal(t, statemanager.QuarantinedLabelValue, nodeStateLabel(t, setup, nodeName),
+			"the label moves only after the stop is stored")
 		requirePodNotEvicted(t, setup, "stop-pod-"+nodeName)
 
 		retryStore := newRecordingStore()
@@ -172,10 +179,11 @@ func TestReconciler_StopRule_MatchDoesNotDrain(t *testing.T) {
 		require.NoError(t, setup.reconciler.ProcessEventGeneric(
 			setup.ctx, retryEvent, retryStore, setup.healthEventStore, nodeName))
 		require.Equal(t, datastore.Stopped, latestEvictionStatus(t, retryStore.updates))
-		requireAtomicStopWrite(t, retryStore)
+		require.Equal(t, statemanager.DrainStoppedLabelValue, nodeStateLabel(t, setup, nodeName))
+		requireStopStoredBeforeStatus(t, retryStore)
 	})
 
-	t.Run("does not drain after losing the stop decision race", func(t *testing.T) {
+	t.Run("losing the stop decision race keeps the label", func(t *testing.T) {
 		nodeName := "stop-lost-race-node"
 		prepareStopNode(t, setup, nodeName, map[string]string{
 			"pool":                               "quarantine-only",
@@ -190,11 +198,12 @@ func TestReconciler_StopRule_MatchDoesNotDrain(t *testing.T) {
 		require.ErrorContains(t, err, "already recorded")
 		require.Len(t, store.decisionFilters, 1)
 		require.Nil(t, store.decisionFilters[0]["healtheventstatus.draindecision"])
-		require.Equal(t, statemanager.DrainStoppedLabelValue, nodeStateLabel(t, setup, nodeName))
+		require.Equal(t, statemanager.QuarantinedLabelValue, nodeStateLabel(t, setup, nodeName),
+			"a lost race leaves no drain-stopped label behind")
 		requirePodNotEvicted(t, setup, "stop-pod-"+nodeName)
 	})
 
-	t.Run("covered decision winner advances the transient stop label", func(t *testing.T) {
+	t.Run("covered event moves drain-stopped to drain-succeeded", func(t *testing.T) {
 		nodeName := "stop-covered-race-node"
 		earlierID := nodeName + "-earlier"
 		earlierEvent := &protos.HealthEvent{
@@ -234,7 +243,7 @@ func TestReconciler_StopRule_MatchDoesNotDrain(t *testing.T) {
 		requirePodNotEvicted(t, setup, "stop-pod-"+nodeName)
 	})
 
-	t.Run("unrelated terminal covered event keeps a later stop label", func(t *testing.T) {
+	t.Run("terminal scope-only event does not change the state label", func(t *testing.T) {
 		nodeName := "stop-covered-retry-node"
 		prepareStopNode(t, setup, nodeName, map[string]string{
 			statemanager.NVSentinelStateLabelKey: string(statemanager.DrainStoppedLabelValue),
@@ -426,6 +435,48 @@ func TestReconciler_StopRule_EvaluationErrorDoesNotDrain(t *testing.T) {
 	requirePodNotEvicted(t, setup, "stop-pod-"+nodeName)
 }
 
+// The rule reads the state label that the stop itself changes. After the label moves to
+// drain-stopped the rule no longer matches, so only the stored stop keeps the retry from draining.
+func TestReconciler_StopRule_StatusWriteFailureKeepsStop(t *testing.T) {
+	const ruleName = "stop-quarantined-state"
+
+	setup := setupStopTest(t, ruleName, stopQuarantinedStateExpression)
+	createNamespace(setup.ctx, t, setup.client, "app-ns")
+
+	nodeName := "stop-status-failure-node"
+	prepareStopNode(t, setup, nodeName, map[string]string{
+		statemanager.NVSentinelStateLabelKey: string(statemanager.QuarantinedLabelValue),
+	}, nil)
+	waitForCachedNodeLabel(t, setup.informersInstance, nodeName,
+		statemanager.NVSentinelStateLabelKey, string(statemanager.QuarantinedLabelValue))
+
+	failingStore := &failEvictionStatusStore{recordingDataStore: newRecordingStore()}
+	event := createHealthEvent(healthEventOptions{nodeName: nodeName, nodeQuarantined: model.Quarantined})
+
+	err := setup.reconciler.ProcessEventGeneric(setup.ctx, event, failingStore, setup.healthEventStore, nodeName)
+	require.ErrorContains(t, err, "injected eviction status write failure")
+	require.Equal(t, statemanager.DrainStoppedLabelValue, nodeStateLabel(t, setup, nodeName))
+	requireStopDecision(t, failingStore.updates, ruleName)
+
+	waitForCachedNodeLabel(t, setup.informersInstance, nodeName,
+		statemanager.NVSentinelStateLabelKey, string(statemanager.DrainStoppedLabelValue))
+
+	stored := decodeLatestDecision(t, failingStore.updates)
+	retryEvent := createHealthEvent(healthEventOptions{nodeName: nodeName, nodeQuarantined: model.Quarantined})
+	retryEvent["healtheventstatus"].(*protos.HealthEventStatus).DrainDecision = &protos.DrainDecision{
+		RuleSet: stored.RuleSet,
+		Stopped: stored.Stopped,
+	}
+	retryStore := newRecordingStore()
+
+	require.NoError(t, setup.reconciler.ProcessEventGeneric(
+		setup.ctx, retryEvent, retryStore, setup.healthEventStore, nodeName))
+	require.Equal(t, datastore.Stopped, latestEvictionStatus(t, retryStore.updates))
+	require.Zero(t, drainDecisionUpdateCount(retryStore.updates), "the retry restores the stored stop")
+	require.Equal(t, statemanager.DrainStoppedLabelValue, nodeStateLabel(t, setup, nodeName))
+	requirePodNotEvicted(t, setup, "stop-pod-"+nodeName)
+}
+
 func setupStopTest(t *testing.T, ruleName, expression string) *testSetup {
 	t.Helper()
 
@@ -498,18 +549,28 @@ func requireStopDecision(t *testing.T, updates []map[string]any, ruleSet string)
 	require.Nil(t, decision.Scope)
 }
 
-func requireAtomicStopWrite(t *testing.T, store *recordingDataStore) {
+// requireStopStoredBeforeStatus checks that the stop is stored with a compare-and-set first,
+// and that the Stopped status is a later write that does not touch the decision.
+func requireStopStoredBeforeStatus(t *testing.T, store *recordingDataStore) {
 	t.Helper()
 
-	require.Len(t, store.updates, 1)
-	require.Len(t, store.filters, 1)
+	require.Len(t, store.updates, 2)
+	require.Len(t, store.filters, 2)
+
 	require.Contains(t, store.filters[0], "healtheventstatus.draindecision")
 	require.Nil(t, store.filters[0]["healtheventstatus.draindecision"])
 
-	setMap, ok := store.updates[0]["$set"].(map[string]any)
+	decisionSet, ok := store.updates[0]["$set"].(map[string]any)
 	require.True(t, ok)
-	require.Contains(t, setMap, "healtheventstatus.userpodsevictionstatus")
-	require.Contains(t, setMap, "healtheventstatus.draindecision")
+	require.Contains(t, decisionSet, "healtheventstatus.draindecision")
+	require.NotContains(t, decisionSet, "healtheventstatus.userpodsevictionstatus")
+
+	require.NotContains(t, store.filters[1], "healtheventstatus.draindecision")
+
+	statusSet, ok := store.updates[1]["$set"].(map[string]any)
+	require.True(t, ok)
+	require.Contains(t, statusSet, "healtheventstatus.userpodsevictionstatus")
+	require.NotContains(t, statusSet, "healtheventstatus.draindecision")
 }
 
 // decodeLatestDecision decodes the last decision write into the store type.
@@ -523,6 +584,25 @@ func decodeLatestDecision(t *testing.T, updates []map[string]any) datastore.Drai
 	require.NoError(t, json.Unmarshal(raw, &decision))
 
 	return decision
+}
+
+// failEvictionStatusStore rejects a write of the eviction status and records every other update.
+type failEvictionStatusStore struct {
+	*recordingDataStore
+}
+
+// UpdateDocument fails an eviction status write and records every other update.
+func (s *failEvictionStatusStore) UpdateDocument(ctx context.Context, filter, update any) (*sdkclient.UpdateResult,
+	error) {
+	if updateMap, ok := update.(map[string]any); ok {
+		if setMap, setOK := updateMap["$set"].(map[string]any); setOK {
+			if _, hasStatus := setMap["healtheventstatus.userpodsevictionstatus"]; hasStatus {
+				return nil, errors.New("injected eviction status write failure")
+			}
+		}
+	}
+
+	return s.recordingDataStore.UpdateDocument(ctx, filter, update)
 }
 
 func ptrStatus(status datastore.Status) *datastore.Status {

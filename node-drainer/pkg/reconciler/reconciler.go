@@ -505,19 +505,19 @@ func (r *Reconciler) evaluateEvent(ctx context.Context, healthEvent model.Health
 	return nil, fmt.Errorf("failed to evaluate event: %w", err)
 }
 
-// recordNewDrainDecision stores the method, the rule set, and the scope of a partial drain.
+// recordNewDrainDecision stores the method or the stop, the rule set, and the scope of a partial drain.
 // A drain of the full node stores no scope.
-// A failed write returns an error so the queue retries and nothing is drained yet.
+// A failed write returns an error so the queue retries and nothing is drained or stopped yet.
 // The update names only draindecision, so a remediation decision on the same event stays.
 // The write matches only while draindecision is unset. During a rolling update two node-drainer
 // pods can decide the same event with different config; the one that loses requeues and follows
 // the stored decision on its next pass instead of overwriting it.
 func (r *Reconciler) recordNewDrainDecision(ctx context.Context, decision *protos.DrainDecision,
 	event datastore.Event, database queue.DataStore, nodeName string) error {
-	if decision.GetMethod() == "" {
+	if decision.GetMethod() == "" && !decision.GetStopped() {
 		metrics.ProcessingErrors.WithLabelValues(metrics.ErrorTypeRecordDrainDecision, nodeName).Inc()
 
-		return fmt.Errorf("drain decision for node %s has no method to record", nodeName)
+		return fmt.Errorf("drain decision for node %s has no method or stop to record", nodeName)
 	}
 
 	ctx, span := tracing.StartSpan(ctx, "node_drainer.record_drain_decision")
@@ -561,6 +561,7 @@ func (r *Reconciler) recordNewDrainDecision(ctx context.Context, decision *proto
 		slog.WarnContext(ctx, "Drain decision already recorded by another writer, requeueing to follow it",
 			"node", nodeName,
 			"method", decision.GetMethod(),
+			"stopped", decision.GetStopped(),
 			"ruleSet", decision.GetRuleSet())
 		span.SetAttributes(attribute.Bool("node_drainer.drain.decision_already_recorded", true))
 
@@ -570,6 +571,7 @@ func (r *Reconciler) recordNewDrainDecision(ctx context.Context, decision *proto
 	slog.InfoContext(ctx, "Recorded drain decision",
 		"node", nodeName,
 		"method", decision.GetMethod(),
+		"stopped", decision.GetStopped(),
 		"ruleSet", decision.GetRuleSet(),
 		"scopeEntityType", decision.GetScope().GetEntityType(),
 		"scopeEntityValue", decision.GetScope().GetEntityValue())
@@ -653,12 +655,10 @@ func (r *Reconciler) executeTerminalAction(ctx context.Context, action *evaluato
 	return fmt.Errorf("unknown action: %s", action.Action.String())
 }
 
-// executeStop records a stop and does not drain. The label moves to drain-stopped only when it
-// still says quarantined or drain-stopped. A new status and decision are one write, so an event
-// cannot keep one without the other. A recorded decision is preserved when this restores a
-// terminal status. The label is written first: a failed label write leaves the event unfinished,
-// and the queue retries it. A lost decision CAS can leave drain-stopped after another writer
-// stores a terminal decision. The stale label is kept because it has no event owner to repair safely.
+// executeStop carries out a stored stop and does not drain. The evaluator stores the stop before
+// it returns ActionStop, so a lost decision race or a failed store never reaches the label. The
+// label moves to drain-stopped only when it still says quarantined or drain-stopped. A failed
+// label or status write leaves the event unfinished, and the retry restores the stored stop.
 func (r *Reconciler) executeStop(ctx context.Context, action *evaluator.DrainActionResult,
 	healthEvent model.HealthEventWithStatus, event datastore.Event, database queue.DataStore, eventID string) error {
 	ctx, span := tracing.StartSpan(ctx, "node_drainer.execute_stop")
@@ -673,6 +673,13 @@ func (r *Reconciler) executeStop(ctx context.Context, action *evaluator.DrainAct
 		return fmt.Errorf("missing UserPodsEvictionStatus for node %s", nodeName)
 	}
 
+	if !healthEvent.HealthEventStatus.GetDrainDecision().GetStopped() {
+		slog.ErrorContext(ctx, "Stop has no stored stop decision, not changing the node label",
+			"node", nodeName)
+
+		return fmt.Errorf("stop for node %s has no stored stop decision", nodeName)
+	}
+
 	if err := r.markDrainStopped(ctx, nodeName); err != nil {
 		return err
 	}
@@ -680,13 +687,8 @@ func (r *Reconciler) executeStop(ctx context.Context, action *evaluator.DrainAct
 	podsEvictionStatus := healthEvent.HealthEventStatus.UserPodsEvictionStatus
 	podsEvictionStatus.Status = string(model.Stopped)
 
-	record := action.DrainDecision
-	if healthEvent.HealthEventStatus.GetDrainDecision() != nil {
-		record = nil
-	}
-
 	if err := r.updateNodeUserPodsEvictedStatus(ctx, database, event, healthEvent, podsEvictionStatus,
-		nodeName, metrics.DrainStatusStopped, record); err != nil {
+		nodeName, metrics.DrainStatusStopped, nil); err != nil {
 		return err
 	}
 

@@ -15,6 +15,7 @@
 package evaluator
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -53,7 +54,7 @@ func TestEvaluateEventWithDatabase_StopRule(t *testing.T) {
 		wantErr    bool
 	}{
 		{
-			name:       "match stops and does not record from the evaluator",
+			name:       "match stores the stop before it returns",
 			expression: stopPoolExpression,
 			nodeName:   "match-node",
 			nodes:      map[string]*v1.Node{"match-node": matchNode},
@@ -149,16 +150,17 @@ func TestEvaluateEventWithDatabase_StopRule(t *testing.T) {
 			evaluator := newStopEvaluator(t, ruleName, tt.expression, tt.nodes)
 			recorder := &decisionRecorder{}
 
-			matchesBefore := ruleSetCounter("nvsentinel_rule_set_matches_total", ruleName)
-			errorsBefore := ruleSetCounter("nvsentinel_rule_set_errors_total", ruleName)
+			matchesBefore := ruleSetCounter(t, "nvsentinel_rule_set_matches_total", ruleName)
+			errorsBefore := ruleSetCounter(t, "nvsentinel_rule_set_errors_total", ruleName)
 
 			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), tt.event, nil, nil, recorder.record)
 			if tt.wantErr {
 				require.Error(t, err)
 				require.Nil(t, result)
 				require.Empty(t, recorder.decisions)
-				require.Equal(t, errorsBefore+tt.wantError, ruleSetCounter("nvsentinel_rule_set_errors_total", ruleName))
-				require.Equal(t, matchesBefore, ruleSetCounter("nvsentinel_rule_set_matches_total", ruleName))
+				require.Equal(t, errorsBefore+tt.wantError,
+					ruleSetCounter(t, "nvsentinel_rule_set_errors_total", ruleName))
+				require.Equal(t, matchesBefore, ruleSetCounter(t, "nvsentinel_rule_set_matches_total", ruleName))
 
 				return
 			}
@@ -166,16 +168,19 @@ func TestEvaluateEventWithDatabase_StopRule(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tt.wantAction, result.Action)
 			require.Equal(t, tt.wantStatus, result.Status)
-			require.Equal(t, matchesBefore+tt.wantMatch, ruleSetCounter("nvsentinel_rule_set_matches_total", ruleName))
-			require.Equal(t, errorsBefore, ruleSetCounter("nvsentinel_rule_set_errors_total", ruleName))
+			require.Equal(t, matchesBefore+tt.wantMatch, ruleSetCounter(t, "nvsentinel_rule_set_matches_total", ruleName))
+			require.Equal(t, errorsBefore, ruleSetCounter(t, "nvsentinel_rule_set_errors_total", ruleName))
 
 			if tt.wantAction == ActionStop {
 				require.True(t, result.DrainDecision.GetStopped())
 				require.Empty(t, result.DrainDecision.GetMethod())
-				require.Empty(t, recorder.decisions, "the reconciler records the stop after the label write")
 
 				if tt.wantMatch > 0 {
 					require.Equal(t, ruleName, result.DrainDecision.GetRuleSet())
+					require.Equal(t, []*protos.DrainDecision{result.DrainDecision}, recorder.decisions,
+						"a new stop is stored before the evaluator returns it")
+				} else {
+					require.Empty(t, recorder.decisions, "a restored stop is not stored again")
 				}
 			}
 
@@ -201,11 +206,41 @@ func TestEvaluateEventWithDatabase_StopRule_KeepsPartialScope(t *testing.T) {
 		EntityValue: "GPU-0",
 	}}
 
-	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), event, nil, nil, nil)
+	recorder := &decisionRecorder{}
+
+	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), event, nil, nil, recorder.record)
 	require.NoError(t, err)
 	require.Equal(t, ActionStop, result.Action)
 	require.Equal(t, event.HealthEvent.EntitiesImpacted[0], result.PartialDrainEntity)
 	require.Equal(t, event.HealthEvent.EntitiesImpacted[0], result.DrainDecision.GetScope())
+	require.Len(t, recorder.decisions, 1)
+	require.Equal(t, event.HealthEvent.EntitiesImpacted[0], recorder.decisions[0].GetScope())
+}
+
+// A stop that cannot be stored returns no action, so the reconciler does not change the node
+// label for a decision that is not in the store.
+func TestEvaluateEventWithDatabase_StopRule_StoreFailureReturnsNoAction(t *testing.T) {
+	const nodeName = "store-failure-node"
+
+	node := labelledNode(nodeName, map[string]string{"pool": "quarantine-only"})
+	evaluator := newStopEvaluator(t, "store-failure", stopPoolExpression, map[string]*v1.Node{nodeName: node})
+
+	tests := []struct {
+		name     string
+		recorder RecordDrainDecisionFunc
+	}{
+		{name: "failed store", recorder: (&decisionRecorder{err: errors.New("injected store failure")}).record},
+		{name: "no recorder", recorder: nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), quarantinedEvent(nodeName), nil, nil,
+				tt.recorder)
+			require.ErrorIs(t, err, ErrDrainDecisionNotRecorded)
+			require.Nil(t, result)
+		})
+	}
 }
 
 func newStopEvaluator(t *testing.T, ruleName, expression string, nodes map[string]*v1.Node) *NodeDrainEvaluator {
@@ -274,11 +309,11 @@ func sanitizeRuleName(name string) string {
 	return string(out)
 }
 
-func ruleSetCounter(metricName, ruleSet string) float64 {
+func ruleSetCounter(t *testing.T, metricName, ruleSet string) float64 {
+	t.Helper()
+
 	families, err := prometheus.DefaultGatherer.Gather()
-	if err != nil {
-		return 0
-	}
+	require.NoError(t, err)
 
 	for _, family := range families {
 		if family.GetName() != metricName {

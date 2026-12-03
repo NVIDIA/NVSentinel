@@ -177,7 +177,7 @@ func (e *NodeDrainEvaluator) EvaluateEventWithDatabase(ctx context.Context, heal
 		return result, nil
 	}
 
-	result, stopErr := e.evaluateOrRestoreStop(ctx, healthEvent, partialDrainEntity)
+	result, stopErr := e.evaluateOrRestoreStop(ctx, healthEvent, partialDrainEntity, recordDecision)
 	if stopErr != nil || result != nil {
 		return result, stopErr
 	}
@@ -203,7 +203,7 @@ func (e *NodeDrainEvaluator) EvaluateEventWithDatabase(ctx context.Context, heal
 // with AlreadyDrained. A decision for a drain method is kept and cannot be replaced by a rule
 // that matches later. Only an event with no recorded decision evaluates the current stop rules.
 func (e *NodeDrainEvaluator) evaluateOrRestoreStop(ctx context.Context, healthEvent model.HealthEventWithStatus,
-	partialDrainEntity *protos.Entity) (*DrainActionResult, error) {
+	partialDrainEntity *protos.Entity, recordDecision RecordDrainDecisionFunc) (*DrainActionResult, error) {
 	recordedDecision := healthEvent.HealthEventStatus.GetDrainDecision()
 	if recordedDecision.GetStopped() {
 		return stopResult(partialDrainEntity, recordedDecision), nil
@@ -213,7 +213,7 @@ func (e *NodeDrainEvaluator) evaluateOrRestoreStop(ctx context.Context, healthEv
 		return nil, nil
 	}
 
-	return e.evaluateStop(ctx, healthEvent, partialDrainEntity)
+	return e.evaluateStop(ctx, healthEvent, partialDrainEntity, recordDecision)
 }
 
 // cancelStaleAlreadyQuarantined cancels an AlreadyQuarantined event whose quarantine annotation
@@ -251,8 +251,11 @@ func (e *NodeDrainEvaluator) cancelStaleAlreadyQuarantined(ctx context.Context, 
 // No configured rule set means there is nothing to stop. A missing node waits and is not
 // counted as a rule error, because the rule did not run. A rule that cannot be evaluated
 // returns an error, so the queue retries and nothing is recorded. A match does not drain.
+// A match stores the stop before it returns, as a new drain method is stored before the drain.
+// The reconciler then changes the state label, and a rule can read that label. A retry after a
+// later failure restores the stored stop and does not evaluate the rule sets again.
 func (e *NodeDrainEvaluator) evaluateStop(ctx context.Context, healthEvent model.HealthEventWithStatus,
-	partialDrainEntity *protos.Entity) (*DrainActionResult, error) {
+	partialDrainEntity *protos.Entity, recordDecision RecordDrainDecisionFunc) (*DrainActionResult, error) {
 	if e.stopRules == nil || len(e.stopRules.Names()) == 0 {
 		return nil, nil
 	}
@@ -290,11 +293,17 @@ func (e *NodeDrainEvaluator) evaluateStop(ctx context.Context, healthEvent model
 		"node", nodeName,
 		"ruleSet", winner.Common().Name)
 
-	return stopResult(partialDrainEntity, &protos.DrainDecision{
+	decision := &protos.DrainDecision{
 		RuleSet: winner.Common().Name,
 		Stopped: true,
 		Scope:   partialDrainEntity,
-	}), nil
+	}
+
+	if err := storeDrainDecision(ctx, recordDecision, decision, nodeName); err != nil {
+		return nil, err
+	}
+
+	return stopResult(partialDrainEntity, decision), nil
 }
 
 // eventDrainScope returns the partial drain entity of the event, or nil for a drain of the full
