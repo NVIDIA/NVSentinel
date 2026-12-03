@@ -137,7 +137,9 @@ janitor:
     requireNodeOutOfService: true
 ```
 
-When `true`, the default, the Janitor refuses a reboot, a terminate or a GPU reset on a node that is neither cordoned nor quarantined by NVSentinel. A node is quarantined while it has the `quarantineHealthEvent` annotation, which fault-quarantine sets also for a ruleset that taints without a cordon. The check runs before the Janitor sends the reboot or terminate signal, and before the GPU reset stops any service. A refused `RebootNode` or `TerminateNode` gets the `SignalSent` condition `False` with the reason `NodeInService`. A refused `GPUReset` fails with the reason `NodeInService`. A refused request is complete, so delete it and create a new one after you cordon the node.
+When `true`, the default, the Janitor refuses a reboot, a terminate or a GPU reset on a node that is neither cordoned nor quarantined by NVSentinel. A node is quarantined while it has the `quarantineHealthEvent` annotation, which fault-quarantine sets also for a ruleset that taints without a cordon. The check runs before the Janitor sends the reboot or terminate signal, and before the GPU reset stops any service.
+
+A refused `RebootNode` or `TerminateNode` gets the `SignalSent` condition `False` with the reason `NodeInService`. Its completion condition (`NodeReady` and `RebootCompleted`, or `NodeTerminated`) is also `False` with that reason, so fault-remediation reads the request as failed. A refused `GPUReset` fails with the reason `NodeInService`. A refused request is complete, so delete it and create a new one after you cordon the node.
 
 This protects a node that went back into service while a request for it waited, for example in manual mode. Set it to `false` if you create requests for nodes that stay schedulable.
 

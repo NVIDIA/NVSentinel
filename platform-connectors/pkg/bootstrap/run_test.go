@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,6 +33,7 @@ import (
 
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/bootstrap"
+	"github.com/nvidia/nvsentinel/platform-connectors/pkg/connectors"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/nodelocal"
 )
 
@@ -213,6 +215,90 @@ func TestRun_ReadyzFollowsTheRole(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Fatal("Run did not return after its context ended")
 	}
+}
+
+// connectionRecorder is a role that makes itself the Kubernetes store connector (BeforeDedup) of the role it
+// wraps. As a connector, it records the connection id of each batch.
+type connectionRecorder struct {
+	bootstrap.Role
+
+	mu  sync.Mutex
+	ids []uint64
+}
+
+func (r *connectionRecorder) Server(
+	ctx context.Context, raw map[string]any, opts bootstrap.Options, conns *bootstrap.Connectors,
+) (*bootstrap.Spec, error) {
+	conns.BeforeDedup = r
+
+	return r.Role.Server(ctx, raw, opts, conns)
+}
+
+func (r *connectionRecorder) ProcessBatch(ctx context.Context, _ *pb.HealthEvents) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.ids = append(r.ids, connectors.Connection(ctx))
+
+	return nil
+}
+
+// TestRun_TwoClients_EachConnectionHasItsOwnID: Run gives each client connection its own id, and every batch
+// of the connection carries it. Run hands the batches to the Kubernetes store connector, which keeps the state
+// of each monitor connection by this id.
+func TestRun_TwoClients_EachConnectionHasItsOwnID(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "pc.sock")
+	opts := bootstrap.Options{ConfigPath: writeTestConfig(t), MetricsPort: freePort(t)}
+
+	role, err := nodelocal.New(nodelocal.Options{Socket: socket})
+	require.NoError(t, err)
+
+	recorder := &connectionRecorder{Role: role}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+
+	go func() { done <- bootstrap.Run(ctx, recorder, opts) }()
+
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(socket)
+
+		return err == nil
+	}, 10*time.Second, 20*time.Millisecond, "the socket appears")
+
+	dial := func() pb.PlatformConnectorClient {
+		conn, err := grpc.NewClient("unix://"+socket, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+
+		return pb.NewPlatformConnectorClient(conn)
+	}
+
+	first, second := dial(), dial()
+
+	for _, client := range []pb.PlatformConnectorClient{first, first, second} {
+		_, err := client.HealthEventOccurredV1(t.Context(), &pb.HealthEvents{Version: 1})
+		require.NoError(t, err)
+	}
+
+	cancel()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(15 * time.Second):
+		t.Fatal("Run did not return after its context ended")
+	}
+
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+
+	require.Len(t, recorder.ids, 3)
+	require.NotZero(t, recorder.ids[0], "the connection has an id")
+	require.Equal(t, recorder.ids[0], recorder.ids[1], "one id for each connection")
+	require.NotZero(t, recorder.ids[2], "the connection has an id")
+	require.NotEqual(t, recorder.ids[0], recorder.ids[2], "another connection, another id")
 }
 
 func httpStatus(url string) int {

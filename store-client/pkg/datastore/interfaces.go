@@ -23,6 +23,10 @@ type DataStore interface {
 	// Health Events (Platform Connectors, Fault Quarantine, etc.)
 	HealthEventStore() HealthEventStore
 
+	// NodeStore returns the NodeStore of consumer (ADR-067). Each call returns a new store with its own watch,
+	// so a consumer calls it once.
+	NodeStore(consumer Consumer) NodeStore
+
 	// Connection management
 	Ping(ctx context.Context) error
 	Close(ctx context.Context) error

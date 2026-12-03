@@ -398,10 +398,13 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 		"plain-node": labelledNode("plain-node", nil),
 	}
 
-	fromQuarantinedOrDraining := []statemanager.NVSentinelStateLabelValue{
+	fromDrainCompletion := []statemanager.NVSentinelStateLabelValue{
 		statemanager.QuarantinedLabelValue, statemanager.DrainingLabelValue,
+		statemanager.DrainStoppedLabelValue,
 	}
-	fromQuarantined := []statemanager.NVSentinelStateLabelValue{statemanager.QuarantinedLabelValue}
+	fromDrainSkip := []statemanager.NVSentinelStateLabelValue{
+		statemanager.QuarantinedLabelValue, statemanager.DrainStoppedLabelValue,
+	}
 
 	tests := []struct {
 		name           string
@@ -419,7 +422,10 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 		wantRuleSet    string
 		wantRecord     bool
 		wantScopeOnly  bool
+		wantStopped    bool
 		wantErrorType  string
+		// noErrorType must not increase. Restoring a recorded stop is not a method error.
+		noErrorType string
 		// wantDrainSucceededFrom is empty for a result that leaves the node state label as it is.
 		wantDrainSucceededFrom []statemanager.NVSentinelStateLabelValue
 	}{
@@ -469,7 +475,7 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 			event:                  quarantinedEvent("any-node"),
 			wantAction:             ActionMarkAlreadyDrained,
 			wantScopeOnly:          true,
-			wantDrainSucceededFrom: fromQuarantinedOrDraining,
+			wantDrainSucceededFrom: fromDrainCompletion,
 		},
 		{
 			name:                   "recorded custom drained by another custom drain CR keeps the record",
@@ -478,7 +484,7 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 			event:                  eventWithDrainDecision("any-node", model.DrainMethodCustom, ""),
 			wantAction:             ActionMarkAlreadyDrained,
 			wantMethod:             model.DrainMethodCustom,
-			wantDrainSucceededFrom: fromQuarantinedOrDraining,
+			wantDrainSucceededFrom: fromDrainCompletion,
 		},
 		{
 			name:                   "completed CR of this event with no record records custom",
@@ -488,7 +494,7 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 			wantAction:             ActionMarkAlreadyDrained,
 			wantMethod:             model.DrainMethodCustom,
 			wantRecord:             true,
-			wantDrainSucceededFrom: fromQuarantinedOrDraining,
+			wantDrainSucceededFrom: fromDrainCompletion,
 		},
 		{
 			name:                   "recorded custom whose CR completed is already drained and keeps the record",
@@ -497,7 +503,7 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 			event:                  eventWithDrainDecision("any-node", model.DrainMethodCustom, ""),
 			wantAction:             ActionMarkAlreadyDrained,
 			wantMethod:             model.DrainMethodCustom,
-			wantDrainSucceededFrom: fromQuarantinedOrDraining,
+			wantDrainSucceededFrom: fromDrainCompletion,
 		},
 		{
 			name:           "running CR of another event waits and records custom",
@@ -573,14 +579,15 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 			wantErrorType: metrics.ErrorTypeRecordedDrainMethodUnknown,
 		},
 		{
-			name:          "recorded decision with no method waits instead of choosing one",
+			name:          "recorded stop is restored and is not an unknown method",
 			customEnabled: true,
 			namespaces:    []config.UserNamespace{{Name: "*", Mode: config.ModeImmediateEvict}},
 			nodeSelector:  "scheduler=slurm",
 			nodes:         slurmNodes,
 			event:         eventWithStoppedDrainDecision("slurm-node"),
-			wantAction:    ActionWait,
-			wantErrorType: metrics.ErrorTypeRecordedDrainMethodUnknown,
+			wantAction:    ActionStop,
+			wantStopped:   true,
+			noErrorType:   metrics.ErrorTypeRecordedDrainMethodUnknown,
 		},
 		{
 			name:       "healthy event records nothing",
@@ -593,7 +600,7 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 			namespaces:             []config.UserNamespace{{Name: "*", Mode: config.ModeImmediateEvict}},
 			event:                  skippedEvent("plain-node"),
 			wantAction:             ActionMarkAlreadyDrained,
-			wantDrainSucceededFrom: fromQuarantined,
+			wantDrainSucceededFrom: fromDrainSkip,
 		},
 		{
 			name:       "healthy event with drain skip records nothing",
@@ -608,7 +615,7 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 			wantAction: ActionSkip,
 		},
 		{
-			name:       "already drained event with a scope-only record is skipped",
+			name:       "already drained event with a scope-only record is skipped without a repair session",
 			namespaces: []config.UserNamespace{{Name: "*", Mode: config.ModeImmediateEvict}},
 			event:      alreadyDrainedWithScope("plain-node"),
 			wantAction: ActionSkip,
@@ -642,6 +649,11 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 				before = counterValue(t, metrics.ProcessingErrors, tt.wantErrorType, tt.event.HealthEvent.NodeName)
 			}
 
+			unchanged := 0.0
+			if tt.noErrorType != "" {
+				unchanged = counterValue(t, metrics.ProcessingErrors, tt.noErrorType, tt.event.HealthEvent.NodeName)
+			}
+
 			recorder := &decisionRecorder{}
 
 			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), tt.event, nil, nil, recorder.record)
@@ -658,6 +670,9 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 			}
 
 			switch {
+			case tt.wantStopped:
+				require.True(t, result.DrainDecision.GetStopped())
+				require.Empty(t, result.DrainDecision.GetMethod())
 			case tt.wantScopeOnly:
 				require.NotNil(t, result.DrainDecision)
 				require.Empty(t, result.DrainDecision.GetMethod())
@@ -673,13 +688,19 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 				after := counterValue(t, metrics.ProcessingErrors, tt.wantErrorType, tt.event.HealthEvent.NodeName)
 				require.Greater(t, after, before)
 			}
+
+			if tt.noErrorType != "" {
+				after := counterValue(t, metrics.ProcessingErrors, tt.noErrorType, tt.event.HealthEvent.NodeName)
+				require.Equal(t, unchanged, after)
+			}
 		})
 	}
 }
 
 // TestEvaluateEventWithDatabase_AlreadyDrained_RecordsScopeOnly
 // checks the annotation path that marks an event AlreadyDrained before a method is chosen.
-// The event records the scope it was covered for, and no method, and leaves the node state label as it is.
+// The event records the covered scope without a method. It moves only a drain-stopped label,
+// which can remain when this write wins a race with a stop.
 func TestEvaluateEventWithDatabase_AlreadyDrained_RecordsScopeOnly(t *testing.T) {
 	const nodeName = "already-drained-node"
 
@@ -727,7 +748,7 @@ func TestEvaluateEventWithDatabase_AlreadyDrained_RecordsScopeOnly(t *testing.T)
 	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), event, nil, store, recorder.record)
 	require.NoError(t, err)
 	require.Equal(t, ActionMarkAlreadyDrained, result.Action)
-	require.Empty(t, result.DrainSucceededFrom, "a covered event leaves the node state label as it is")
+	require.Equal(t, coveredDrainWithoutDecisionFrom, result.DrainSucceededFrom)
 	require.Empty(t, recorder.decisions)
 	require.NotNil(t, result.DrainDecision)
 	require.Empty(t, result.DrainDecision.GetMethod())

@@ -195,7 +195,7 @@ type HealthEvent struct {
 
 | Path | Purpose |
 |---|---|
-| `health-monitors/` | Fault detection. `gpu-health-monitor` (Python, DCGM), `syslog-health-monitor`, `csp-health-monitor`, `kubernetes-object-monitor` (CEL policies), `nic-health-monitor`, `slurm-drain-monitor`, `nvcre-certification-monitor` |
+| `health-monitors/` | Fault detection. `gpu-health-monitor` (Python, DCGM), `syslog-health-monitor`, `csp-health-monitor`, `kubernetes-object-monitor` (CEL policies), `nic-health-monitor`, `slurm-drain-monitor`, `nvcre-certification-monitor`, `nvhv-health-monitor` (NVHV verdicts) |
 | `health-events-analyzer/` | Another health monitor — detects patterns across events instead of reading a device. Same gRPC publish path as the rest |
 | `fault-quarantine/` | Cordons faulty nodes |
 | `node-drainer/` | Evicts workloads from quarantined nodes |

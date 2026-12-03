@@ -71,7 +71,9 @@ func FileDescriptorProto() *descriptorpb.FileDescriptorProto {
 	enumOf := func(name string, values ...string) *descriptorpb.EnumDescriptorProto {
 		e := &descriptorpb.EnumDescriptorProto{Name: proto.String(name)}
 		for i, v := range values {
-			e.Value = append(e.Value, &descriptorpb.EnumValueDescriptorProto{Name: proto.String(v), Number: proto.Int32(int32(i))})
+			e.Value = append(e.Value, &descriptorpb.EnumValueDescriptorProto{
+				Name: proto.String(v), Number: proto.Int32(int32(i)),
+			})
 		}
 
 		return e

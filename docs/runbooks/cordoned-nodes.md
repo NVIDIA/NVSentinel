@@ -274,6 +274,8 @@ status:
 
 If the SignalSent or NodeReady step fails for a RebootNode, examine the Janitor controller-manager logs to find the cause.
 
+If the Janitor cannot send the reboot signal, it completes the RebootNode with both SignalSent and NodeReady set to `False`.
+
 ### 5. Manual remediations
 
 Sometimes you must retry a remediation action, or do it manually. An example is a health event with a CONTACT_SUPPORT recommended action. In this case, it can be necessary to create a RebootNode or GPUReset CR manually, outside of NVSentinel.
