@@ -25,7 +25,7 @@ option go_package = "github.com/nvidia/nvsentinel/data-models/pkg/protos";
 
 
 // Common status string constants (for documentation/reference):
-// NotStarted, InProgress, Failed, Succeeded, AlreadyDrained, UnQuarantined, Quarantined, AlreadyQuarantined, Cancelled
+// NotStarted, InProgress, Failed, Succeeded, AlreadyDrained, Stopped, UnQuarantined, Quarantined, AlreadyQuarantined, Cancelled
 
 // OperationStatus represents the status and message for an operation.
 message OperationStatus {
