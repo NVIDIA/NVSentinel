@@ -19,6 +19,7 @@ package tests
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -37,8 +38,9 @@ import (
 
 const (
 	customDrainNamespace = "custom-drain-test"
-	// customDrainMessage is stored on the health event. The datastore check matches it.
-	customDrainMessage             = "GPU fallen off the bus during custom drain test"
+	// customDrainMessagePrefix starts the health event message. Each run adds a unique suffix, because the
+	// datastore keeps the events of earlier runs and the datastore checks match on the message.
+	customDrainMessagePrefix       = "GPU fallen off the bus during custom drain test"
 	faultRemediationDeploymentName = "fault-remediation"
 	// customDrainIdleWait covers one read of an unfinished DrainRequest.
 	// node-drainer reads that object about every 30 seconds, and the test pod must still be there.
@@ -60,6 +62,8 @@ func TestNodeDrainerCustomDrain(t *testing.T) {
 		// t.Cleanup runs even when setup stops the test. The feature teardown calls the same
 		// function, and the done flag makes the second call a no-op.
 		t.Cleanup(func() { state.teardown(ctx, t, c) })
+
+		state.message = fmt.Sprintf("%s %d", customDrainMessagePrefix, time.Now().UnixNano())
 
 		// fault-remediation treats AlreadyDrained as ready for a reboot. A reboot can delete the
 		// test pod, so this test cannot tell that deletion apart from node-drainer deleting it.
@@ -94,7 +98,7 @@ func TestNodeDrainerCustomDrain(t *testing.T) {
 
 		event := helpers.NewHealthEvent(state.nodeName).
 			WithErrorCode("79").
-			WithMessage(customDrainMessage)
+			WithMessage(state.message)
 		helpers.SendHealthEvent(ctx, t, event)
 
 		drainRequest := helpers.WaitForDrainRequest(ctx, t, client, state.nodeName)
@@ -109,7 +113,7 @@ func TestNodeDrainerCustomDrain(t *testing.T) {
 
 		require.Eventually(t, func() bool {
 			_, _, method, ok := helpers.HealthEventDrainScope(
-				ctx, t, client.RESTConfig(), client, state.nodeName, customDrainMessage)
+				ctx, t, client.RESTConfig(), client, state.nodeName, state.message)
 
 			return ok && method == "Custom"
 		}, helpers.EventuallyWaitTimeout, helpers.WaitInterval,
@@ -137,6 +141,7 @@ func TestNodeDrainerCustomDrain(t *testing.T) {
 // teardown puts it back, including when setup stops the test.
 type customDrainTestState struct {
 	nodeName                 string
+	message                  string
 	podNames                 []string
 	restoreFaultRemediation  bool
 	faultRemediationReplicas int32
@@ -185,7 +190,7 @@ func (s *customDrainTestState) cancelQuarantine(ctx context.Context, t *testing.
 	}
 
 	status, _ := helpers.HealthEventQuarantineStatus(
-		ctx, t, client.RESTConfig(), client, s.nodeName, customDrainMessage)
+		ctx, t, client.RESTConfig(), client, s.nodeName, s.message)
 	assert.Equal(t, cancelledQuarantineStatus, status, "the health event of the test should be Cancelled")
 }
 
