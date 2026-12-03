@@ -61,6 +61,12 @@ type TerminateNodeReconciler struct {
 	// Started on the first reconcile, ended on completion/failure.
 	terminateSessionSpans sync.Map
 
+	// APIReader reads from the API server, not from the cache. The terminate rate limit is seeded
+	// through it: at a leader handoff, the cache may not show yet a status that the previous
+	// leader wrote just before it stopped. SetupWithManager sets it; without it the seed reads
+	// through Client.
+	APIReader client.Reader
+
 	// rateLimit paces terminate signals when Config.RateLimit sets a limit. Built on first use.
 	rateLimitOnce sync.Once
 	rateLimit     *terminateRateLimit
@@ -561,9 +567,10 @@ func (r *TerminateNodeReconciler) reserveTerminateSignal(
 		return 0, true, nil
 	}
 
-	// The first reserve seeds the limit with the signals the statuses record. The controllers start
-	// after the cache has synced, and with leader election only after this process leads, so the
-	// cache shows the signals that earlier processes sent. After that the limit counts in memory.
+	// The first reserve seeds the limit with the signals the statuses record, read from the API
+	// server (APIReader). With leader election the controllers start only after this process leads,
+	// so the statuses show the signals that earlier processes sent. After that the limit counts in
+	// memory.
 	if limit.needsSeed() {
 		recorded, err := r.recentTerminateSignals(ctx, time.Now().Add(-limit.window))
 		if err != nil {
@@ -610,9 +617,15 @@ func (r *TerminateNodeReconciler) terminateRateLimit() *terminateRateLimit {
 
 // recentTerminateSignals returns the time of every terminate signal sent after since, by
 // TerminateNode UID, as the statuses record it. A name can be reused by a new object; a UID cannot.
+// It reads through APIReader when one is set.
 func (r *TerminateNodeReconciler) recentTerminateSignals(ctx context.Context, since time.Time) (map[string]time.Time, error) {
+	reader := client.Reader(r.Client)
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+
 	var terminateNodes janitordgxcnvidiacomv1alpha1.TerminateNodeList
-	if err := r.List(ctx, &terminateNodes); err != nil {
+	if err := reader.List(ctx, &terminateNodes); err != nil {
 		return nil, err
 	}
 
@@ -705,6 +718,10 @@ func (r *TerminateNodeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.NodeLock = distributedlock.NewNodeLock(
 		mgr.GetClient(), mgr.GetScheme(), r.LockNamespace, metrics.JanitorLockMetrics{},
 	)
+
+	if r.APIReader == nil {
+		r.APIReader = mgr.GetAPIReader()
+	}
 
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&janitordgxcnvidiacomv1alpha1.TerminateNode{}).

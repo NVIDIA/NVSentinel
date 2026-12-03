@@ -358,14 +358,15 @@ var _ = Describe("TerminateNodeReconciler", func() {
 			checkStatusConditions(held.Status.Conditions)
 		})
 
-		It("Should list the TerminateNodes once, when the limit is first used", func() {
+		It("Should list the TerminateNodes once, from the API server, when the limit is first used", func() {
 			recorded, err := reconciler.recentTerminateSignals(ctx, time.Now().Add(-time.Hour))
 			Expect(err).NotTo(HaveOccurred())
 			reconciler.Config.RateLimit = config.TerminateRateLimitConfig{MaxTerminations: len(recorded) + 1, Window: time.Hour}
 
-			var lists atomic.Int32
+			var apiReaderLists, cachedLists atomic.Int32
 
-			reconciler.Client = terminateNodeListCounter{Client: k8sClient, lists: &lists}
+			reconciler.APIReader = terminateNodeListCounter{Client: k8sClient, lists: &apiReaderLists}
+			reconciler.Client = terminateNodeListCounter{Client: k8sClient, lists: &cachedLists}
 
 			reconcileToSignal(crName)
 
@@ -375,7 +376,8 @@ var _ = Describe("TerminateNodeReconciler", func() {
 			}
 
 			Expect(signalSent(secondCRName).Reason).To(Equal(conditionReasonRateLimited))
-			Expect(lists.Load()).To(Equal(int32(1)), "the limit is seeded once, then counts in memory")
+			Expect(apiReaderLists.Load()).To(Equal(int32(1)), "the limit is seeded once, then counts in memory")
+			Expect(cachedLists.Load()).To(BeZero(), "the seed reads the API server, not the cache")
 		})
 
 		It("Should count a TerminateNode recreated under the same name as a new request", func() {
