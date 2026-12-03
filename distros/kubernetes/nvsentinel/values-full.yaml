@@ -1253,8 +1253,9 @@ nvhv-health-monitor:
     tag: ""
 
   nvhv:
-    # NVHV image, required. NVHV's stock image has neither of these, so the
-    # image you build must provide them:
+    # NVHV image, required. Neither NVSentinel nor NVHV publishes one; the
+    # image that NVHV's own build produces has neither of these, so the image
+    # you build must add them:
     # - journalctl (systemd 236 or later), to read Xid and link-flap events from
     #   the host journal
     # - the DCGM 4 client library (libdcgm.so.4), matching the cluster's

@@ -199,28 +199,35 @@ A user-set affinity overrides the default and renders unchanged.
 
 {{/*
 DCGM for NVHV, from global.dcgm. "addresses" is HV_DCGM_ADDRESS: an ordered
-list, of which NVHV uses the first that answers. It is empty with
-global.dcgm.enabled false, and in embedded-mode, which NVHV does not support:
-NVHV only connects to a running hostengine and never starts DCGM itself. NVHV
-then gets its DCGM checks disabled, so a node without a hostengine does not
-raise collection failures for good.
-In external-hostengine mode the hostengine runs on the node, and the default
-endpoint is localhost, so the pod uses host networking ("hostNetwork"). NVHV's
-port (nvhv.port) and the metrics port then bind on the node and must be free
-there, so the render fails while global.gpuHealthMonitor.enabled is also set:
-that monitor binds the same metrics port on the host network in this mode.
+list, of which NVHV uses the first that answers. NVHV only connects to a
+running hostengine and never starts DCGM itself. By global.dcgm.mode:
+- operator-service: every global.dcgm.service endpoint with its port.
+  global.dcgm.enabled is the switch for this Service integration: with it
+  false, there is no address.
+- external-hostengine: the hostengine runs on the node, at
+  global.dcgm.externalHostengine (default localhost:5555), so the pod uses
+  host networking ("hostNetwork"). NVHV's port (nvhv.port) and the metrics port
+  then bind on the node and must be free there, so the render fails while
+  global.gpuHealthMonitor.enabled is also set: that monitor binds the same
+  metrics port on the host network in this mode.
+- embedded-mode: not supported, no address.
+Any other mode fails the render. Without an address NVHV gets its DCGM checks
+disabled ("disabled"), so a node without a hostengine does not raise
+collection failures for good.
 Returns YAML: {addresses: "...", disabled: bool, hostNetwork: bool}.
 */}}
 {{- define "nvhv-health-monitor.dcgm" -}}
 {{- $dcgm := (.Values.global).dcgm | default dict -}}
 {{- $mode := $dcgm.mode | default "operator-service" -}}
+{{- if not (has $mode (list "operator-service" "external-hostengine" "embedded-mode")) -}}
+{{- fail (printf "nvhv-health-monitor: unsupported global.dcgm.mode %q; expected operator-service, external-hostengine or embedded-mode" $mode) -}}
+{{- end -}}
 {{- $addresses := list -}}
-{{- if $dcgm.enabled -}}
-{{- if eq $mode "operator-service" -}}
+{{- if and (eq $mode "operator-service") $dcgm.enabled -}}
 {{- $service := $dcgm.service | default dict -}}
 {{- range splitList "," ($service.endpoint | default "") -}}
 {{- if trim . -}}
-{{- $addresses = append $addresses (printf "%s:%v" (trim .) $service.port) -}}
+{{- $addresses = append $addresses (printf "%s:%v" (trim .) ($service.port | default 5555)) -}}
 {{- end -}}
 {{- end -}}
 {{- else if eq $mode "external-hostengine" -}}
@@ -229,13 +236,10 @@ Returns YAML: {addresses: "...", disabled: bool, hostNetwork: bool}.
 {{- end -}}
 {{- $external := $dcgm.externalHostengine | default dict -}}
 {{- $addresses = append $addresses (printf "%s:%v" ($external.endpoint | default "localhost") ($external.port | default 5555)) -}}
-{{- else if ne $mode "embedded-mode" -}}
-{{- fail (printf "nvhv-health-monitor: unsupported global.dcgm.mode %q; expected operator-service, external-hostengine or embedded-mode" $mode) -}}
-{{- end -}}
 {{- end -}}
 addresses: {{ join "," $addresses | quote }}
-disabled: {{ empty $addresses }}
-hostNetwork: {{ and $dcgm.enabled (eq $mode "external-hostengine") }}
+disabled: {{ if $addresses }}false{{ else }}true{{ end }}
+hostNetwork: {{ if eq $mode "external-hostengine" }}true{{ else }}false{{ end }}
 {{- end -}}
 
 {{/*

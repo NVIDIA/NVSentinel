@@ -227,12 +227,8 @@ tests:
               type: RuntimeDefault
             capabilities:
               drop: ["ALL"]
-      - notContains:
-          path: spec.template.spec.volumes
-          content:
-            hostPath:
-              path: /
-              type: Directory
+      - notExists:
+          path: spec.template.spec.volumes[?(@.hostPath.path == "/")]
       - notContains:
           path: spec.template.spec.initContainers[1].env
           content:
@@ -329,6 +325,52 @@ tests:
       - contains:
           path: spec.template.spec.initContainers[1].args
           content: --config=/etc/nvhv/config.yaml
+
+  - it: keeps the external hostengine when global.dcgm.enabled is false, which covers only the Service
+    set:
+      global.dcgm.mode: external-hostengine
+      global.dcgm.enabled: false
+    asserts:
+      - contains:
+          path: spec.template.spec.initContainers[1].env
+          content:
+            name: HV_DCGM_ADDRESS
+            value: localhost:5555
+      - equal:
+          path: spec.template.spec.hostNetwork
+          value: true
+      - notContains:
+          path: spec.template.spec.initContainers[1].args
+          content: --config=/etc/nvhv/config.yaml
+
+  - it: refuses an unknown DCGM mode even when global.dcgm.enabled is false
+    set:
+      global.dcgm.mode: bogus
+      global.dcgm.enabled: false
+    asserts:
+      - failedTemplate:
+          errorPattern: unsupported global.dcgm.mode "bogus"
+
+  - it: uses the pod network and disables the DCGM checks without global.dcgm.enabled
+    set:
+      global.dcgm.enabled: null
+    asserts:
+      - notExists:
+          path: spec.template.spec.hostNetwork
+      - contains:
+          path: spec.template.spec.initContainers[1].args
+          content: --config=/etc/nvhv/config.yaml
+
+  - it: defaults the DCGM Service port to 5555
+    set:
+      global.dcgm.service.port: null
+      global.dcgm.service.endpoint: nvidia-dcgm.gpu-operator.svc
+    asserts:
+      - contains:
+          path: spec.template.spec.initContainers[1].env
+          content:
+            name: HV_DCGM_ADDRESS
+            value: nvidia-dcgm.gpu-operator.svc:5555
 
   - it: refuses an unknown DCGM mode
     set:
