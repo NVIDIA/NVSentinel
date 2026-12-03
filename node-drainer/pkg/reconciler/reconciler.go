@@ -65,6 +65,7 @@ var errDrainDecisionAlreadyRecorded = errors.New("drain decision already recorde
 // the built-in drain is covered by the completed drain of another event.
 var builtInDrainCoveredFrom = []statemanager.NVSentinelStateLabelValue{
 	statemanager.QuarantinedLabelValue, statemanager.DrainingLabelValue,
+	statemanager.DrainStoppedLabelValue,
 }
 
 type eventStatus struct {
@@ -355,7 +356,8 @@ func isTerminalStatus(status model.Status) bool {
 	return status == model.StatusSucceeded ||
 		status == model.StatusFailed ||
 		status == model.Cancelled ||
-		status == model.AlreadyDrained
+		status == model.AlreadyDrained ||
+		status == model.Stopped
 }
 
 func isRequeueSignal(err error) bool {
@@ -609,7 +611,8 @@ func (r *Reconciler) executeAction(ctx context.Context, action *evaluator.DrainA
 
 func isTerminalAction(action evaluator.DrainAction) bool {
 	switch action {
-	case evaluator.ActionSkip, evaluator.ActionMarkAlreadyDrained, evaluator.ActionUpdateStatus, evaluator.ActionCancel:
+	case evaluator.ActionSkip, evaluator.ActionMarkAlreadyDrained, evaluator.ActionUpdateStatus, evaluator.ActionCancel,
+		evaluator.ActionStop:
 		return true
 	case evaluator.ActionWait, evaluator.ActionCreateCR, evaluator.ActionEvictImmediate, evaluator.ActionEvictWithTimeout,
 		evaluator.ActionCheckCompletion:
@@ -639,12 +642,76 @@ func (r *Reconciler) executeTerminalAction(ctx context.Context, action *evaluato
 		r.clearEventStatus(eventID, nodeName)
 		return r.executeCancelStatus(ctx, healthEvent, event, database, action.Status)
 
+	case evaluator.ActionStop:
+		return r.executeStop(ctx, action, healthEvent, event, database, eventID)
+
 	case evaluator.ActionWait, evaluator.ActionCreateCR, evaluator.ActionEvictImmediate, evaluator.ActionEvictWithTimeout,
 		evaluator.ActionCheckCompletion:
 		return fmt.Errorf("unknown action: %s", action.Action.String())
 	}
 
 	return fmt.Errorf("unknown action: %s", action.Action.String())
+}
+
+// executeStop records a stop and does not drain. The label moves to drain-stopped only when it
+// still says quarantined or drain-stopped. A new status and decision are one write, so an event
+// cannot keep one without the other. A recorded decision is preserved when this restores a
+// terminal status. The label is written first: a failed label write leaves the event unfinished,
+// and the queue retries it. A lost decision CAS can leave drain-stopped after another writer
+// stores a terminal decision. The stale label is kept because it has no event owner to repair safely.
+func (r *Reconciler) executeStop(ctx context.Context, action *evaluator.DrainActionResult,
+	healthEvent model.HealthEventWithStatus, event datastore.Event, database queue.DataStore, eventID string) error {
+	ctx, span := tracing.StartSpan(ctx, "node_drainer.execute_stop")
+	defer span.End()
+
+	nodeName := healthEvent.HealthEvent.NodeName
+
+	if healthEvent.HealthEventStatus.UserPodsEvictionStatus == nil {
+		slog.ErrorContext(ctx, "HealthEventStatus is missing UserPodsEvictionStatus",
+			"node", nodeName)
+
+		return fmt.Errorf("missing UserPodsEvictionStatus for node %s", nodeName)
+	}
+
+	if err := r.markDrainStopped(ctx, nodeName); err != nil {
+		return err
+	}
+
+	podsEvictionStatus := healthEvent.HealthEventStatus.UserPodsEvictionStatus
+	podsEvictionStatus.Status = string(model.Stopped)
+
+	record := action.DrainDecision
+	if healthEvent.HealthEventStatus.GetDrainDecision() != nil {
+		record = nil
+	}
+
+	if err := r.updateNodeUserPodsEvictedStatus(ctx, database, event, healthEvent, podsEvictionStatus,
+		nodeName, metrics.DrainStatusStopped, record); err != nil {
+		return err
+	}
+
+	r.clearEventStatus(eventID, nodeName)
+
+	span.SetAttributes(
+		attribute.String("node_drainer.drain.ruleset", action.DrainDecision.GetRuleSet()),
+		attribute.Bool("node_drainer.drain.stopped", true),
+	)
+
+	return nil
+}
+
+// markDrainStopped sets the state label to drain-stopped when it is quarantined or already
+// drain-stopped. Any other value stays as it is, so a drain that another event already started
+// keeps its label. A deleted node has no label to move, and the event is still recorded Stopped.
+func (r *Reconciler) markDrainStopped(ctx context.Context, nodeName string) error {
+	nodeModified, err := r.Config.StateManager.UpdateNVSentinelStateNodeLabelIfMatch(ctx, nodeName,
+		statemanager.DrainStoppedLabelValue,
+		statemanager.QuarantinedLabelValue, statemanager.DrainStoppedLabelValue)
+	if err == nil || apierrors.IsNotFound(err) {
+		return nil
+	}
+
+	return reportLabelUpdateError(ctx, nodeName, statemanager.DrainStoppedLabelValue, nodeModified, err)
 }
 
 func (r *Reconciler) executeDrainAction(ctx context.Context, action *evaluator.DrainActionResult,
@@ -682,7 +749,8 @@ func (r *Reconciler) executeDrainAction(ctx context.Context, action *evaluator.D
 
 		return r.executeCheckCompletion(ctx, action, healthEvent, action.PartialDrainEntity)
 
-	case evaluator.ActionSkip, evaluator.ActionMarkAlreadyDrained, evaluator.ActionUpdateStatus, evaluator.ActionCancel:
+	case evaluator.ActionSkip, evaluator.ActionMarkAlreadyDrained, evaluator.ActionUpdateStatus, evaluator.ActionCancel,
+		evaluator.ActionStop:
 		return fmt.Errorf("unknown action: %s", action.Action.String())
 	}
 
@@ -1002,25 +1070,9 @@ func (r *Reconciler) markDrainSucceeded(ctx context.Context, nodeName string,
 	nodeModified, err := r.Config.StateManager.UpdateNVSentinelStateNodeLabelIfMatch(ctx, nodeName,
 		statemanager.DrainSucceededLabelValue, from...)
 	if err != nil && !apierrors.IsNotFound(err) {
-		slog.ErrorContext(ctx, "Failed to update node label",
-			"label", statemanager.DrainSucceededLabelValue,
-			"node", nodeName,
-			"nodeModified", nodeModified,
-			"error", err)
-		metrics.ProcessingErrors.WithLabelValues("label_update_error", nodeName).Inc()
-
-		span := tracing.SpanFromContext(ctx)
-		tracing.RecordError(span, err)
-		span.SetAttributes(
-			attribute.String("node_drainer.error.type", "label_update_error"),
-			attribute.String("node_drainer.error.message", err.Error()),
-		)
-
-		// An error after the label was written reports an unexpected transition, as in executeUpdateStatus, so the
-		// event goes on. Only a write that did not land is retried.
-		if !nodeModified {
-			return fmt.Errorf("failed to update node %s label to %s: %w", nodeName,
-				statemanager.DrainSucceededLabelValue, err)
+		if reportErr := reportLabelUpdateError(ctx, nodeName, statemanager.DrainSucceededLabelValue,
+			nodeModified, err); reportErr != nil {
+			return reportErr
 		}
 	}
 
@@ -1031,6 +1083,32 @@ func (r *Reconciler) markDrainSucceeded(ctx context.Context, nodeName string,
 	}
 
 	return nil
+}
+
+// reportLabelUpdateError logs, counts and traces a failed write of the node state label.
+// An error after the label was written reports an unexpected transition, as in executeUpdateStatus,
+// so it returns nil and the event goes on. Only a write that did not land returns an error to retry.
+func reportLabelUpdateError(ctx context.Context, nodeName string, label statemanager.NVSentinelStateLabelValue,
+	nodeModified bool, err error) error {
+	slog.ErrorContext(ctx, "Failed to update node label",
+		"label", label,
+		"node", nodeName,
+		"nodeModified", nodeModified,
+		"error", err)
+	metrics.ProcessingErrors.WithLabelValues("label_update_error", nodeName).Inc()
+
+	span := tracing.SpanFromContext(ctx)
+	tracing.RecordError(span, err)
+	span.SetAttributes(
+		attribute.String("node_drainer.error.type", "label_update_error"),
+		attribute.String("node_drainer.error.message", err.Error()),
+	)
+
+	if nodeModified {
+		return nil
+	}
+
+	return fmt.Errorf("failed to update node %s label to %s: %w", nodeName, label, err)
 }
 
 func (r *Reconciler) executeCancelStatus(ctx context.Context,
@@ -1241,7 +1319,7 @@ func (r *Reconciler) updateNodeUserPodsEvictedStatus(ctx context.Context, databa
 		"drainScope", drainScope)
 	metrics.EventsProcessed.WithLabelValues(drainStatus, nodeName, string(drainScope)).Inc()
 
-	if partialEntity != nil {
+	if partialEntity != nil && drainStatus != metrics.DrainStatusStopped {
 		metrics.RecordPartialDrain(nodeName, partialEntity.GetEntityType(), partialEntity.GetEntityValue())
 	}
 
@@ -1361,7 +1439,7 @@ func (r *Reconciler) HandleCancellation(
 	case model.UnQuarantined:
 		r.handleUnQuarantinedCancellationLocked(ctx, eventID, nodeName, eventCreatedAt...)
 	case model.StatusNotStarted, model.StatusInProgress, model.StatusFailed,
-		model.StatusSucceeded, model.AlreadyDrained, model.Quarantined,
+		model.StatusSucceeded, model.AlreadyDrained, model.Stopped, model.Quarantined,
 		model.AlreadyQuarantined:
 		slog.DebugContext(ctx, "No cancellation action required for status", "node", nodeName, "status", status)
 	default:
