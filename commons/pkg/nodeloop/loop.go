@@ -26,6 +26,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"k8s.io/client-go/util/workqueue"
+	"k8s.io/utils/clock"
 )
 
 // The backoff after a failed pass starts at baseDelay and doubles up to maxDelay, as in the cancel queue of
@@ -57,24 +58,27 @@ type Loop struct {
 // registry. The package registers nothing by itself, so only a process that calls New exports the gauges. A second
 // call with the same service and registry panics.
 func New(service string, reg prometheus.Registerer, reconcile Reconcile) *Loop {
-	return newLoop(service, reg, reconcile, baseDelay, maxDelay, time.Now)
+	return newLoop(service, reg, reconcile, baseDelay, maxDelay, clock.RealClock{})
 }
 
-// newLoop is New with the backoff limits and the clock of the wait gauge as arguments, so that tests can set them.
+// newLoop is New with the backoff limits and the clock as arguments, so that tests can set them. The clock times
+// the delays of the queue and the wait gauge.
 func newLoop(
-	service string, reg prometheus.Registerer, reconcile Reconcile, base, maxBackoff time.Duration, now func() time.Time,
+	service string, reg prometheus.Registerer, reconcile Reconcile, base, maxBackoff time.Duration,
+	clk clock.WithTicker,
 ) *Loop {
 	if reg == nil {
 		reg = prometheus.DefaultRegisterer
 	}
 
 	// The queue has no name, so neither client-go nor controller-runtime exports metrics for it.
-	ready := &readyQueue{now: now}
+	ready := &readyQueue{now: clk.Now}
 	queue := workqueue.NewTypedRateLimitingQueueWithConfig(
 		workqueue.NewTypedItemExponentialFailureRateLimiter[string](base, maxBackoff),
 		workqueue.TypedRateLimitingQueueConfig[string]{
 			DelayingQueue: workqueue.NewTypedDelayingQueueWithConfig(workqueue.TypedDelayingQueueConfig[string]{
 				Queue: workqueue.NewTypedWithConfig(workqueue.TypedQueueConfig[string]{Queue: ready}),
+				Clock: clk,
 			}),
 		},
 	)

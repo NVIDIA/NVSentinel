@@ -26,6 +26,8 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
+	"k8s.io/utils/clock"
+	testingclock "k8s.io/utils/clock/testing"
 )
 
 const (
@@ -46,7 +48,7 @@ var errPass = errors.New("the pass failed")
 
 // testLoop returns a loop with millisecond backoffs and a registry of its own, so that no two loops share gauges.
 func testLoop(reconcile Reconcile) *Loop {
-	return newLoop(testService, prometheus.NewRegistry(), reconcile, testBase, testMaxBackoff, time.Now)
+	return newLoop(testService, prometheus.NewRegistry(), reconcile, testBase, testMaxBackoff, clock.RealClock{})
 }
 
 // start runs l until the test ends. Then it checks that Run returns with no error. Run gets a nil channel, which
@@ -207,7 +209,8 @@ func TestLoop_RequeueAfter_RunsAgainWithoutBackoff(t *testing.T) {
 }
 
 // A retry that waits keeps its time when a later pass of the node asks for a longer requeue. The node runs at the
-// earliest time, which is safe, because each pass reads the current state.
+// earliest time, which is safe, because each pass reads the current state. A fake clock times the delays, so the
+// retry comes due only when the test moves the clock, after the later pass asked for its requeue.
 func TestLoop_RetryWaits_LaterRequeueDoesNotDelayIt(t *testing.T) {
 	t.Parallel()
 
@@ -220,10 +223,16 @@ func TestLoop_RetryWaits_LaterRequeueDoesNotDelayIt(t *testing.T) {
 
 		return s.reconcile(ctx, node)
 	}
-	s.loop = newLoop(testService, prometheus.NewRegistry(), addDuringFirstPass, 100*time.Millisecond, time.Second,
-		time.Now)
+	fake := testingclock.NewFakeClock(time.Now())
+	s.loop = newLoop(testService, prometheus.NewRegistry(), addDuringFirstPass, time.Second, time.Minute, fake)
 	s.loop.Add(nodeA)
 	start(t, s.loop)
+
+	require.Eventually(t, func() bool { return len(s.failureCounts(nodeA)) == 2 }, eventuallyTimeout, pollInterval)
+	require.Never(t, func() bool { return len(s.failureCounts(nodeA)) > 2 }, neverTimeout, pollInterval,
+		"a pass ran before the retry came due")
+
+	fake.Step(time.Second) // the retry of the first pass comes due, long before the requeue of the second pass
 
 	require.Eventually(t, func() bool { return len(s.failureCounts(nodeA)) == 3 }, eventuallyTimeout, pollInterval,
 		"the retry waited for the later requeue")
@@ -370,16 +379,13 @@ func TestMetrics_QueueLengthAndOldestWait_CountOnlyReadyNodes(t *testing.T) {
 
 	t.Cleanup(func() { prometheus.DefaultRegisterer = defaultRegisterer })
 
-	var elapsed atomic.Int64
-
-	epoch := time.Now()
-	now := func() time.Time { return epoch.Add(time.Duration(elapsed.Load())) }
-	advance := func(d time.Duration) { elapsed.Add(int64(d)) }
+	fake := testingclock.NewFakeClock(time.Now())
+	advance := fake.Step
 
 	// A pass of node A fails, and a pass of node B asks for a requeue. Both then wait an hour, so neither is ready
 	// again during the test.
 	s := newScript(map[string][]result{nodeA: {{err: errPass}}, nodeB: {{requeueAfter: time.Hour}}})
-	s.loop = newLoop(testService, nil, s.reconcile, time.Hour, time.Hour, now)
+	s.loop = newLoop(testService, nil, s.reconcile, time.Hour, time.Hour, fake)
 
 	gauges := func() map[string]float64 {
 		families, err := reg.Gather()
