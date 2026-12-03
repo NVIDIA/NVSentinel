@@ -178,3 +178,21 @@ tests:
           path: spec.template.spec.securityContext.seLinuxOptions
           value:
             type: spc_t
+
+  - it: points NVHV at the GPU Operator DCGM Services by default
+    asserts:
+      - contains:
+          path: spec.template.spec.initContainers[1].env
+          content:
+            name: HV_DCGM_ADDRESS
+            value: nvidia-dcgm.gpu-operator.svc:5555,nvidia-dcgm-dra.gpu-operator.svc:5555
+
+  - it: omits HV_DCGM_ADDRESS when nvhv.dcgmAddress is empty
+    set:
+      nvhv.dcgmAddress: ""
+    asserts:
+      - notContains:
+          path: spec.template.spec.initContainers[1].env
+          content:
+            name: HV_DCGM_ADDRESS
+          any: true

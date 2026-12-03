@@ -103,6 +103,10 @@ spec:
             # The journalctl shim comes first.
             - name: PATH
               value: /opt/nvhv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+            {{- with .Values.nvhv.dcgmAddress }}
+            - name: HV_DCGM_ADDRESS
+              value: {{ . | quote }}
+            {{- end }}
           volumeMounts:
             - name: journalctl-shim
               mountPath: /opt/nvhv/bin

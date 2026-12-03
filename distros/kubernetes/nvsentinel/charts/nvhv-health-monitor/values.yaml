@@ -31,6 +31,9 @@ nvhv:
   # Loopback port of NVHV's gRPC verdict API; only the monitor in the same pod
   # calls it.
   port: 8080
+  # DCGM hostengine addresses for NVHV (HV_DCGM_ADDRESS): an ordered,
+  # comma-separated list of host:port; NVHV uses the first that answers.
+  dcgmAddress: "nvidia-dcgm.gpu-operator.svc:5555,nvidia-dcgm-dra.gpu-operator.svc:5555"
   # Root with only SYS_CHROOT: the journalctl shim chroots into the read-only
   # host root to read the host journal.
   securityContext:
