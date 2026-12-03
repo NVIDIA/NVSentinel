@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -392,6 +393,33 @@ func TestE2E_LaterEventKeepsFailing_WatcherStopsAndColdStartAppliesItsTaint(t *t
 
 	assert.Contains(t, f.node(t, ctx).Spec.Taints, xidFailureTaint)
 	assert.Equal(t, string(model.AlreadyQuarantined), f.dbClient.status(laterEventID))
+}
+
+// A health event for a deleted node fails the same way on every try and on every replay. The event
+// watcher must not stop on it. It checkpoints the event and goes on.
+func TestE2E_EventForADeletedNode_WatcherCheckpointsAndGoesOn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(e2eTestContext, 60*time.Second)
+	defer cancel()
+
+	f := startLiveWatcher(t, ctx, failedQuarantineTestConfig())
+
+	require.NoError(t, e2eTestClient.CoreV1().Nodes().Delete(ctx, f.nodeName, metav1.DeleteOptions{}))
+	require.Eventually(t, func() bool {
+		_, err := f.reconciler.k8sClient.NodeInformer.GetNode(f.nodeName)
+
+		return apierrors.IsNotFound(err)
+	}, eventuallyTimeout, statusCheckPollInterval, "the informer still has the deleted node")
+
+	eventID := generateTestID()
+	f.sendLiveEvent(eventID, "GpuNvlinkWatch")
+
+	require.Eventually(t, func() bool {
+		return f.changeStream.checkpoints.Load() == 1
+	}, eventuallyTimeout, statusCheckPollInterval, "the event watcher did not go on past the event of a deleted node")
+	assert.Empty(t, f.dbClient.status(eventID))
+	assert.Zero(t, f.transport.failed.Load())
+
+	f.requireStillRunning(t)
 }
 
 // With no failure the event watcher quarantines the node, checkpoints the event and goes on.

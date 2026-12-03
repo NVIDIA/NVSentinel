@@ -97,6 +97,8 @@ A live health event can also end with no quarantine status. This occurs when fau
 
 If the health event still has no quarantine status after 3 minutes, fault-quarantine stops, and Kubernetes restarts the pod. The startup replays the health event. While the failure continues, each startup stops on the same health event. To find these stops, examine the restart count of the fault-quarantine pod. The log of the stopped container contains the message `live event requires replay before checkpointing`.
 
+If the node of a live health event is not in the cluster, fault-quarantine does not retry the health event. It continues with the next health event.
+
 Skipped, invalid, and superseded documents receive a terminal fault-quarantine recovery marker in their status. The detailed result stays available through the recovery metric. Successful quarantine updates already carry a terminal quarantine status. Later scans exclude both forms. Normal recovery does not advance a wall-clock checkpoint, because event creation time and datastore insertion order can differ.
 
 If an installation has no persisted cutoff, fault-quarantine initializes and persists the lower bound at the current startup boundary. It does not scan the full history of the cluster.
