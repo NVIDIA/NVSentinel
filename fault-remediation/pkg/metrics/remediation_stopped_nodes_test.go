@@ -19,6 +19,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/cache"
 )
@@ -47,4 +48,26 @@ func TestRemediationStoppedNodeHandlers(t *testing.T) {
 	setRemediationStoppedNode("not-a-node")
 	deleteRemediationStoppedNode(cache.DeletedFinalStateUnknown{Key: "node-c", Obj: nil})
 	assert.Zero(t, testutil.CollectAndCount(CurrentRemediationStoppedNodes))
+}
+
+func TestRemediationStoppedNodeTransform(t *testing.T) {
+	node := &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{
+		Name:            "node-a",
+		ResourceVersion: "42",
+		Labels:          map[string]string{"example.com/label": "value"},
+		Annotations:     map[string]string{"example.com/annotation": "value"},
+		ManagedFields:   []metav1.ManagedFieldsEntry{{Manager: "kubelet"}},
+	}}
+
+	got, err := remediationStoppedNodeTransform(node)
+	require.NoError(t, err)
+	assert.Equal(t, &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{
+		Name:            "node-a",
+		ResourceVersion: "42",
+	}}, got)
+
+	tombstone := cache.DeletedFinalStateUnknown{Key: "node-b", Obj: stoppedNode("node-b")}
+	got, err = remediationStoppedNodeTransform(tombstone)
+	require.NoError(t, err)
+	assert.Equal(t, tombstone, got)
 }

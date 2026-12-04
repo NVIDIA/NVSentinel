@@ -51,6 +51,10 @@ func runRemediationStoppedNodesGauge(ctx context.Context, client metadata.Interf
 		})
 	informer := factory.ForResource(corev1.SchemeGroupVersion.WithResource("nodes")).Informer()
 
+	if err := informer.SetTransform(remediationStoppedNodeTransform); err != nil {
+		return fmt.Errorf("set remediation-stopped node transform: %w", err)
+	}
+
 	if _, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    setRemediationStoppedNode,
 		DeleteFunc: deleteRemediationStoppedNode,
@@ -66,6 +70,21 @@ func runRemediationStoppedNodesGauge(ctx context.Context, client metadata.Interf
 	CurrentRemediationStoppedNodes.Reset()
 
 	return nil
+}
+
+// remediationStoppedNodeTransform keeps only the name and resource version of a node in the cache.
+// The handlers read only the name, and the labels, annotations and managed fields of a Node are
+// most of its metadata. A delete tombstone is not node metadata, so it passes through unchanged.
+func remediationStoppedNodeTransform(obj any) (any, error) {
+	node, ok := obj.(*metav1.PartialObjectMetadata)
+	if !ok {
+		return obj, nil
+	}
+
+	return &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{
+		Name:            node.Name,
+		ResourceVersion: node.ResourceVersion,
+	}}, nil
 }
 
 func setRemediationStoppedNode(obj any) {
