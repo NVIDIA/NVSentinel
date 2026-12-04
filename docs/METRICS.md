@@ -94,7 +94,7 @@ This document lists all Prometheus metrics that NVSentinel components expose.
 |------------|------|--------|-------------|
 | `node_drainer_events_received_total` | Counter | - | Total number of health events received from the watcher |
 | `node_drainer_events_replayed_total` | Counter | - | Total number of in-progress health events replayed at startup |
-| `node_drainer_events_processed_total` | Counter | `drain_status`, `node`, `drain_scope` | Total number of health events processed, by drain status outcome and drain scope. Drain status values: `drained`, `cancelled`, `skipped` |
+| `node_drainer_events_processed_total` | Counter | `drain_status`, `node`, `drain_scope` | Total number of health events processed, by drain status outcome and drain scope. Drain status values: `drained`, `cancelled`, `skipped`, `stopped` |
 | `node_drainer_cancelled_event_total` | Counter | `node`, `check_name` | Total number of cancelled drain events (because of a manual uncordon or a healthy recovery) |
 | `node_drainer_processing_errors_total` | Counter | `error_type`, `node` | Total number of errors during event processing and node draining |
 | `node_drainer_queue_items_assigned_total` | Counter | `priority`, `reason` | Total number of ready queue items assigned, by priority and reason |
@@ -111,6 +111,7 @@ This document lists all Prometheus metrics that NVSentinel components expose.
 | `node_drainer_awaiting_completion_event_timestamp_seconds` | Gauge | `node` | Unix time of the health event behind an `allowCompletion` drain that still waits for pods. This mode has no deadline, so alert on `time() -` this value. For its caveats, see [AllowCompletion Drain Metric](configuration/node-drainer.md#allowcompletion-drain-metric). |
 | `node_drainer_force_delete_pods_after_timeout` | Counter | `node`, `namespace` | Total number of node-drainer operations that reached the timeout and force deleted pods |
 | `node_drainer_partial_drains_total` | Counter | `node`, `entity_type`, `entity_value` | Total number of partial drains, by the entity that they targeted. Disabled by default. To enable it, set [`node-drainer.partialDrainEntityMetricEnabled`](configuration/node-drainer.md#partial-drain-entity-metric) to `true` |
+| `node_drainer_current_drain_stopped_nodes` | Gauge | `node` | Nodes whose state label is `drain-stopped`. The value is 1. The series is absent when the label has another value or when the node is deleted. The node informer sets the series from the live label, so a restart rebuilds it |
 
 ---
 
@@ -391,6 +392,15 @@ The `pod-device-mapper` pods serve these metrics on `global.metricsPort`, and th
 |------------|------|--------|-------------|
 | `nvsentinel_feature_flag_enabled` | Gauge | `service`, `flag` | Reports whether a feature flag is enabled (1) or disabled (0) |
 | `nvsentinel_state_transition_unexpected_total` | Counter | `from_state`, `to_state`, `node` | Total number of unexpected state transitions detected (race conditions or bugs) |
+
+### Rule Set Metrics
+
+These counters report the wins and the evaluation errors of each rule set. A decision that no rule set matches changes neither counter. The `service` label names the component. The `rule_set` label names the rule set. The number of configured rule sets limits the number of series.
+
+| Metric Name | Type | Labels | Description |
+|------------|------|--------|-------------|
+| `nvsentinel_rule_set_matches_total` | Counter | `service`, `rule_set` | Total number of decisions that a rule set won |
+| `nvsentinel_rule_set_errors_total` | Counter | `service`, `rule_set` | Total number of rule set evaluations that returned an error. Each failed attempt adds one, and each retry is an attempt |
 
 ---
 

@@ -28,6 +28,9 @@ const (
 	StatusFailed     Status = "Failed"
 	StatusSucceeded  Status = "Succeeded"
 	AlreadyDrained   Status = "AlreadyDrained"
+	// Stopped means a stop rule set matched. node-drainer did not drain, and
+	// fault-remediation does not start. It is different from AlreadyDrained.
+	Stopped Status = "Stopped"
 )
 
 const (
@@ -42,6 +45,19 @@ const (
 const (
 	DrainMethodBuiltIn = "BuiltIn"
 	DrainMethodCustom  = "Custom"
+)
+
+// Metadata keys that a health monitor sets on an event that the platform connector must treat in another
+// way in Kubernetes mode (ADR-067). In database mode, no component acts on these keys. The datastore keeps
+// them with the other metadata. A key that lists items separates them with commas.
+const (
+	// MetadataForcePublish set to "true" makes the platform connector write this repeat of an open fault,
+	// once for each fault on each monitor connection.
+	MetadataForcePublish = "forcePublish"
+	// MetadataDetailEntities lists the entity types that are not part of the identity of the fault.
+	MetadataDetailEntities = "detailEntities"
+	// MetadataKeepMetadata lists the metadata keys that the platform connector stores with the fault.
+	MetadataKeepMetadata = "keepMetadata"
 )
 
 // CustomDrainNodeSelectorRuleSet is the rule set name ADR-064 gives to a drain

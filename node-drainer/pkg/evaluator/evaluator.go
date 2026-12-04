@@ -16,6 +16,7 @@ package evaluator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/drain"
+	"github.com/nvidia/nvsentinel/commons/pkg/ruleset"
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
@@ -41,13 +43,20 @@ const (
 )
 
 // The node state label values an AlreadyDrained result moves to drain-succeeded. A drain CR that completed
-// replaces draining, or quarantined when the draining write did not land. DrainOverrides.Skip drains nothing,
-// so it replaces only quarantined: a draining label there belongs to the drain of another event.
+// replaces draining, quarantined when the draining write did not land, or drain-stopped from an earlier event.
+// DrainOverrides.Skip drains nothing, so it replaces quarantined or drain-stopped. A draining label there
+// belongs to the drain of another event.
 var (
 	customDrainCompletedFrom = []statemanager.NVSentinelStateLabelValue{
 		statemanager.QuarantinedLabelValue, statemanager.DrainingLabelValue,
+		statemanager.DrainStoppedLabelValue,
 	}
-	drainSkippedFrom = []statemanager.NVSentinelStateLabelValue{statemanager.QuarantinedLabelValue}
+	drainSkippedFrom = []statemanager.NVSentinelStateLabelValue{
+		statemanager.QuarantinedLabelValue, statemanager.DrainStoppedLabelValue,
+	}
+	coveredDrainWithoutDecisionFrom = []statemanager.NVSentinelStateLabelValue{
+		statemanager.DrainStoppedLabelValue,
+	}
 )
 
 // DrainScope distinguishes a whole-node drain from one scoped to a single entity. It is used
@@ -76,12 +85,20 @@ func NewNodeDrainEvaluator(
 		return nil, fmt.Errorf("compile custom drain node selector: %w", err)
 	}
 
+	stopRules, err := ruleset.Compile(cfg.RuleSets)
+	if err != nil {
+		return nil, fmt.Errorf("compile stop rule sets: %w", err)
+	}
+
+	metrics.RuleSets.Init(stopRules.Names()...)
+
 	return &NodeDrainEvaluator{
 		config:            cfg,
 		informers:         informers,
 		customDrainClient: customDrainClient,
 		podPolicies:       policies,
 		customDrainNodes:  customDrainNodes,
+		stopRules:         stopRules,
 	}, nil
 }
 
@@ -153,7 +170,19 @@ func (e *NodeDrainEvaluator) EvaluateEventWithDatabase(ctx context.Context, heal
 		return nil, fmt.Errorf("failed to find the partial drain entity for node %s: %w", nodeName, err)
 	}
 
-	result := e.handleAlreadyQuarantined(ctx, statusStr, healthEvent, partialDrainEntity, healthEventStore)
+	// A leftover AlreadyQuarantined event belongs to a quarantine that already ended.
+	// Cancel it before the stop check, so a matching stop rule does not record Stopped
+	// for a node that is no longer quarantined.
+	if result := e.cancelStaleAlreadyQuarantined(ctx, statusStr, healthEvent); result != nil {
+		return result, nil
+	}
+
+	result, stopErr := e.evaluateOrRestoreStop(ctx, healthEvent, partialDrainEntity, recordDecision)
+	if stopErr != nil || result != nil {
+		return result, stopErr
+	}
+
+	result = e.handleAlreadyQuarantined(ctx, statusStr, healthEvent, partialDrainEntity, healthEventStore)
 	if result != nil {
 		return result, nil
 	}
@@ -168,6 +197,113 @@ func (e *NodeDrainEvaluator) EvaluateEventWithDatabase(ctx context.Context, heal
 	}
 
 	return e.evaluateRecordedDrainMethod(ctx, decision, healthEvent, partialDrainEntity)
+}
+
+// evaluateOrRestoreStop restores a recorded stop before the covered-drain check can replace it
+// with AlreadyDrained. A decision for a drain method is kept and cannot be replaced by a rule
+// that matches later. Only an event with no recorded decision evaluates the current stop rules.
+func (e *NodeDrainEvaluator) evaluateOrRestoreStop(ctx context.Context, healthEvent model.HealthEventWithStatus,
+	partialDrainEntity *protos.Entity, recordDecision RecordDrainDecisionFunc) (*DrainActionResult, error) {
+	recordedDecision := healthEvent.HealthEventStatus.GetDrainDecision()
+	if recordedDecision.GetStopped() {
+		return stopResult(partialDrainEntity, recordedDecision), nil
+	}
+
+	if recordedDecision != nil {
+		return nil, nil
+	}
+
+	return e.evaluateStop(ctx, healthEvent, partialDrainEntity, recordDecision)
+}
+
+// cancelStaleAlreadyQuarantined cancels an AlreadyQuarantined event whose quarantine annotation
+// is gone. fault-quarantine removes that annotation when the last fault recovers. The check runs
+// before the stop rule sets, so a matching stop does not record Stopped for a quarantine that
+// has already ended. A missing node waits, as it does for customDrain.nodeSelector.
+func (e *NodeDrainEvaluator) cancelStaleAlreadyQuarantined(ctx context.Context, statusStr string,
+	healthEvent model.HealthEventWithStatus) *DrainActionResult {
+	if statusStr != string(model.AlreadyQuarantined) {
+		return nil
+	}
+
+	nodeName := healthEvent.HealthEvent.NodeName
+
+	node, err := e.informers.GetNode(nodeName)
+	if err != nil {
+		slog.ErrorContext(ctx, "Failed to get node to check the quarantine annotation, retrying",
+			"node", nodeName,
+			"error", err)
+
+		return &DrainActionResult{Action: ActionWait, WaitDelay: time.Minute}
+	}
+
+	if _, ok := node.Annotations[common.QuarantineHealthEventAnnotationKey]; ok {
+		return nil
+	}
+
+	slog.InfoContext(ctx, "Cancelling stale AlreadyQuarantined event with no active quarantine annotation",
+		"node", nodeName)
+
+	return &DrainActionResult{Action: ActionCancel, Status: model.Cancelled}
+}
+
+// evaluateStop runs the stop rule sets for an event that has no recorded decision.
+// No configured rule set means there is nothing to stop. A missing node waits and is not
+// counted as a rule error, because the rule did not run. A rule that cannot be evaluated
+// returns an error, so the queue retries and nothing is recorded. A match does not drain.
+// A match stores the stop before it returns, as a new drain method is stored before the drain.
+// The reconciler then changes the state label, and a rule can read that label. A retry after a
+// later failure restores the stored stop and does not evaluate the rule sets again.
+func (e *NodeDrainEvaluator) evaluateStop(ctx context.Context, healthEvent model.HealthEventWithStatus,
+	partialDrainEntity *protos.Entity, recordDecision RecordDrainDecisionFunc) (*DrainActionResult, error) {
+	if e.stopRules == nil || len(e.stopRules.Names()) == 0 {
+		return nil, nil
+	}
+
+	nodeName := healthEvent.HealthEvent.NodeName
+
+	node, err := e.informers.GetNode(nodeName)
+	if err != nil {
+		slog.ErrorContext(ctx, "Failed to get node to evaluate stop rule sets, retrying",
+			"node", nodeName,
+			"error", err)
+
+		return &DrainActionResult{Action: ActionWait, WaitDelay: time.Minute}, nil
+	}
+
+	winner, matched, evalErr := e.stopRules.Evaluate(ruleset.Input{
+		Event: healthEvent.HealthEvent,
+		Node:  node,
+	})
+	ruleset.Observe(metrics.RuleSets, winner, matched, evalErr)
+
+	if evalErr != nil {
+		slog.ErrorContext(ctx, "Stop rule set evaluation failed",
+			"node", nodeName,
+			"error", evalErr)
+
+		return nil, fmt.Errorf("evaluate stop rule sets for node %s: %w", nodeName, evalErr)
+	}
+
+	if !matched {
+		return nil, nil
+	}
+
+	slog.InfoContext(ctx, "Stop rule set matched, drain will not run",
+		"node", nodeName,
+		"ruleSet", winner.Common().Name)
+
+	decision := &protos.DrainDecision{
+		RuleSet: winner.Common().Name,
+		Stopped: true,
+		Scope:   partialDrainEntity,
+	}
+
+	if err := storeDrainDecision(ctx, recordDecision, decision, nodeName); err != nil {
+		return nil, err
+	}
+
+	return stopResult(partialDrainEntity, decision), nil
 }
 
 // eventDrainScope returns the partial drain entity of the event, or nil for a drain of the full
@@ -186,8 +322,8 @@ func (e *NodeDrainEvaluator) eventDrainScope(healthEvent model.HealthEventWithSt
 // partial drain entity as its scope, and no scope for a drain of the full node.
 // A method already stored on the event is kept, so a label change during the drain
 // cannot switch it. The bool is true when this pass chose the method and it still
-// needs to be stored. The wait result means "not yet": the node is missing, or a
-// stored method cannot be carried out with the current configuration.
+// needs to be stored. The early result is a wait when the node or configured
+// drain method is unavailable, or a fail-closed stop when a stored stop reaches this guard.
 func (e *NodeDrainEvaluator) selectDrainMethod(ctx context.Context, healthEvent model.HealthEventWithStatus,
 	partialDrainEntity *protos.Entity) (*protos.DrainDecision, bool, *DrainActionResult) {
 	nodeName := healthEvent.HealthEvent.NodeName
@@ -195,8 +331,8 @@ func (e *NodeDrainEvaluator) selectDrainMethod(ctx context.Context, healthEvent 
 	// Any stored decision counts, including one with no method, such as a stop (stopped: true).
 	// Treating it as absent would drain an event that must not drain.
 	if recorded := healthEvent.HealthEventStatus.GetDrainDecision(); recorded != nil {
-		if wait := e.guardRecordedDrainMethod(ctx, nodeName, recorded); wait != nil {
-			return nil, false, wait
+		if early := e.guardRecordedDrainMethod(ctx, nodeName, recorded); early != nil {
+			return nil, false, early
 		}
 
 		return recorded, false, nil
@@ -222,6 +358,16 @@ func (e *NodeDrainEvaluator) selectDrainMethod(ctx context.Context, healthEvent 
 // the current configuration cannot perform. It does not choose a different method.
 func (e *NodeDrainEvaluator) guardRecordedDrainMethod(ctx context.Context, nodeName string,
 	recorded *protos.DrainDecision) *DrainActionResult {
+	// evaluateOrRestoreStop handles this before selectDrainMethod. Keep this defensive check
+	// fail-closed if another caller reaches this helper with a recorded stop.
+	if recorded.GetStopped() {
+		slog.InfoContext(ctx, "Recorded stop is kept, drain will not run",
+			"node", nodeName,
+			"ruleSet", recorded.GetRuleSet())
+
+		return stopResult(recorded.GetScope(), recorded)
+	}
+
 	switch recorded.GetMethod() {
 	case model.DrainMethodCustom:
 		if e.config.CustomDrain.Enabled && e.customDrainClient != nil {
@@ -258,6 +404,16 @@ func (e *NodeDrainEvaluator) countRecordedDrainGuard(ctx context.Context, nodeNa
 		"stopped", recorded.GetStopped())
 
 	metrics.ProcessingErrors.WithLabelValues(errorType, nodeName).Inc()
+}
+
+// stopResult is the result for an event that a stop rule set matched. It does not drain.
+func stopResult(scope *protos.Entity, decision *protos.DrainDecision) *DrainActionResult {
+	return &DrainActionResult{
+		Action:             ActionStop,
+		Status:             model.Stopped,
+		PartialDrainEntity: scope,
+		DrainDecision:      decision,
+	}
 }
 
 // recordAndEvaluateNewDecision stores a new decision, then returns the drain action for it.
@@ -416,6 +572,7 @@ func coveredDrainResult(healthEvent model.HealthEventWithStatus, partialDrainEnt
 
 	if healthEvent.HealthEventStatus.GetDrainDecision() == nil {
 		result.DrainDecision = &protos.DrainDecision{Scope: partialDrainEntity}
+		result.DrainSucceededFrom = coveredDrainWithoutDecisionFrom
 	}
 
 	return result
@@ -614,7 +771,8 @@ func isTerminalStatus(status model.Status) bool {
 	return status == model.StatusSucceeded ||
 		status == model.StatusFailed ||
 		status == model.Cancelled ||
-		status == model.AlreadyDrained
+		status == model.AlreadyDrained ||
+		status == model.Stopped
 }
 
 func (e *NodeDrainEvaluator) evaluateCustomDrain(ctx context.Context, healthEvent model.HealthEventWithStatus,
@@ -848,6 +1006,14 @@ func (e *NodeDrainEvaluator) isNodeAlreadyDrained(ctx context.Context, currentEv
 
 	alreadyDrained, err := drain.IsNodeDrained(ctx, healthEventStore, nodeName, events, currentEventId,
 		currentPartialDrainEntity, e.config.PartialDrainEnabled)
+	if errors.Is(err, drain.ErrHealthEventNotFound) {
+		// The earlier events that are gone cannot show a drain, so the current event drains the node.
+		slog.WarnContext(ctx, "Earlier health event of the quarantine is no longer in the datastore, draining for "+
+			"the current event", "node", nodeName, "error", err)
+
+		return false, true, nil
+	}
+
 	if err != nil {
 		return false, true, err
 	}

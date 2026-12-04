@@ -90,9 +90,10 @@ func TestPostgreSQLWatcherFactory_CreateChangeStreamWatcher_PipelineWarning(t *t
 // mockDataStore is a mock implementation for testing wrong datastore type
 type mockDataStore struct{}
 
-func (m *mockDataStore) HealthEventStore() datastore.HealthEventStore { return nil }
-func (m *mockDataStore) Ping(ctx context.Context) error               { return nil }
-func (m *mockDataStore) Close(ctx context.Context) error              { return nil }
+func (m *mockDataStore) HealthEventStore() datastore.HealthEventStore     { return nil }
+func (m *mockDataStore) NodeStore(datastore.Consumer) datastore.NodeStore { return nil }
+func (m *mockDataStore) Ping(ctx context.Context) error                   { return nil }
+func (m *mockDataStore) Close(ctx context.Context) error                  { return nil }
 func (m *mockDataStore) Provider() datastore.DataStoreProvider {
 	return datastore.DataStoreProvider("mock")
 }

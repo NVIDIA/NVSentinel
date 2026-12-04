@@ -37,7 +37,7 @@ For a GPUReset CR, the Janitor does these steps:
 
 The Janitor automatically deletes each CR 14 days after it first reconciles the CR (configurable).
 
-In `manualMode`, the Janitor skips steps 2–3 for RebootNode and TerminateNode CRs. The Janitor monitors the CR, but it does not call the Janitor Provider. A human operator can then approve and do the action. After that, the Janitor resumes monitoring. Manual mode does not apply to GPUReset CRs: the Janitor still runs GPU resets.
+In `manualMode`, the Janitor skips steps 2–3 for RebootNode and TerminateNode CRs. The Janitor monitors the CR, but it does not call the Janitor Provider. A human operator can then approve and do the action. After that, the Janitor resumes monitoring. A GPUReset is also held, before it stops any service, with a `ManualMode` condition whose reason is `OutsideActorRequired`. Each controller can set its own `manualMode` to override the global value for that controller alone.
 
 ## Supported Operations
 
