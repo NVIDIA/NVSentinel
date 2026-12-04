@@ -1345,25 +1345,32 @@ func TestRemoveEvent_ReplacedGPU_ClearsOnlyTheOldGPU(t *testing.T) {
 
 // TestRemoveEvent_AnnotationFromOlderVersion_StillMatches: an annotation written by an older
 // fault-quarantine, without the recorded entities or with the GPU slot metadata it used to write,
-// still loads, and its faults clear only through their own entities.
+// still loads, and its faults clear only through their own entities. A fault that the older
+// version compacted down to its GPU UUID gets its GPU index and PCI address back from the slot
+// metadata, so the GPU's full healthy event clears it.
 func TestRemoveEvent_AnnotationFromOlderVersion_StillMatches(t *testing.T) {
+	slotMetadata := map[string]string{
+		"nvsentinel.dgxc.nvidia.com/gpu-recovery-slot": `[{"entityType":"GPU","entityValue":"0"},` +
+			`{"entityType":"PCI","entityValue":"0000:04:00"}]`,
+	}
+
 	tests := []struct {
 		name     string
+		entities []*protos.Entity
 		metadata map[string]string
 	}{
-		{name: "no metadata"},
+		{name: "no metadata", entities: gpuSlot("0", "0000:04:00", "GPU-0")},
+		{name: "GPU slot metadata", entities: gpuSlot("0", "0000:04:00", "GPU-0"), metadata: slotMetadata},
 		{
-			name: "GPU slot metadata",
-			metadata: map[string]string{
-				"nvsentinel.dgxc.nvidia.com/gpu-recovery-slot": `[{"entityType":"GPU","entityValue":"0"},` +
-					`{"entityType":"PCI","entityValue":"0000:04:00"}]`,
-			},
+			name:     "compacted to the GPU UUID, with GPU slot metadata",
+			entities: []*protos.Entity{{EntityType: "GPU_UUID", EntityValue: "GPU-0"}},
+			metadata: slotMetadata,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			fault := gpuEvent(false, "NVLINK_DOWN", gpuSlot("0", "0000:04:00", "GPU-0")...)
+			fault := gpuEvent(false, "NVLINK_DOWN", tt.entities...)
 			fault.Metadata = tt.metadata
 
 			data, err := json.Marshal([]*protos.HealthEvent{fault})
@@ -1371,12 +1378,12 @@ func TestRemoveEvent_AnnotationFromOlderVersion_StillMatches(t *testing.T) {
 
 			hem := NewHealthEventsAnnotationMap()
 			require.NoError(t, json.Unmarshal(data, hem))
-			require.Equal(t, 3, hem.Count())
+			require.Equal(t, len(tt.entities), hem.Count())
 
 			assert.Zero(t, hem.RemoveEvent(gpuEvent(true, "", gpuSlot("0", "0000:05:00", "GPU-9")...)))
 			assert.Zero(t, hem.RemoveEvent(gpuEvent(true, "", gpuSlot("0", "0000:04:00", "GPU-9")...)),
 				"a new GPU in the same slot does not clear the old fault")
-			assert.Equal(t, 3, hem.RemoveEvent(gpuEvent(true, "", gpuSlot("0", "0000:04:00", "GPU-0")...)))
+			assert.Equal(t, len(tt.entities), hem.RemoveEvent(gpuEvent(true, "", gpuSlot("0", "0000:04:00", "GPU-0")...)))
 			assert.True(t, hem.IsEmpty())
 		})
 	}
