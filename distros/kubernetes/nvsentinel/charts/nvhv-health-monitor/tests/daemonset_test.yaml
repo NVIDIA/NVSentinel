@@ -1,0 +1,414 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+suite: daemonset
+templates:
+  - templates/daemonset.yaml
+set:
+  global.platformConnectorAuth.enabled: false
+  nvhv.image.repository: registry.example/nvhv
+  nvhv.image.tag: v1
+  global.metricsPort: 2112
+  global.initContainerImage.repository: registry.example/shell
+  global.initContainerImage.tag: "1"
+  global.initContainerImage.pullPolicy: IfNotPresent
+  global.dcgm.enabled: true
+  global.dcgm.mode: operator-service
+  global.dcgm.service.endpoint: "nvidia-dcgm-dra.gpu-operator.svc,nvidia-dcgm.gpu-operator.svc"
+  global.dcgm.service.port: 5555
+  global.dcgm.externalHostengine.endpoint: localhost
+  global.dcgm.externalHostengine.port: 5555
+tests:
+  - it: runs NVHV as a native sidecar that the monitor does not wait for
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[1].name
+          value: nvhv
+      - equal:
+          path: spec.template.spec.initContainers[1].restartPolicy
+          value: Always
+      - notExists:
+          path: spec.template.spec.initContainers[1].startupProbe
+      - lengthEqual:
+          path: spec.template.spec.containers
+          count: 1
+
+  - it: runs only NVHV's continuous checks, not its prolog checks
+    asserts:
+      - contains:
+          path: spec.template.spec.initContainers[1].args
+          content: --cadence=CONTINUOUS
+
+  - it: passes the poll interval to the monitor
+    set:
+      pollInterval: 30s
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --poll-interval=30s
+
+  - it: passes both thresholds to the monitor
+    set:
+      unreachableThreshold: 7m
+      collectionFailureThreshold: 3m
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --unreachable-threshold=7m
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --collection-failure-threshold=3m
+
+  - it: refuses to render without an NVHV image
+    set:
+      nvhv.image.repository: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: nvhv.image.repository is required
+
+  - it: refuses to render without an NVHV image tag
+    set:
+      nvhv.image.tag: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: nvhv.image.tag is required
+
+  - it: passes the processing strategy, STORE_ONLY by default
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --processing-strategy=STORE_ONLY
+
+  - it: runs the monitor as non-root without capabilities
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.runAsNonRoot
+          value: true
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.capabilities.drop
+          value: ["ALL"]
+
+  - it: exposes metrics and probes the monitor, not NVHV
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --metrics-port=2112
+      - equal:
+          path: spec.template.spec.containers[0].ports[0].containerPort
+          value: 2112
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet.path
+          value: /healthz
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet.path
+          value: /metrics
+
+  - it: keeps the state file on a host path the monitor can write
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --state-file=/var/lib/nvhv-health-monitor/state.json
+      - equal:
+          path: spec.template.spec.initContainers[0].name
+          value: fix-state-permissions
+      - equal:
+          path: spec.template.spec.initContainers[0].command
+          value:
+            - sh
+            - -c
+            - chown -R 65532:65532 /var/lib/nvhv-health-monitor
+      - equal:
+          path: spec.template.spec.initContainers[0].volumeMounts
+          value:
+            - name: nvhv-state-vol
+              mountPath: /var/lib/nvhv-health-monitor
+      - equal:
+          path: spec.template.spec.initContainers[0].securityContext
+          value:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN"]
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: nvhv-state-vol
+            hostPath:
+              path: /var/lib/nvsentinel/nvhv-health-monitor
+              type: DirectoryOrCreate
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: nvhv-state-vol
+            mountPath: /var/lib/nvhv-health-monitor
+
+  - it: uses the nvidia runtime class and no GPU claim by default
+    asserts:
+      - equal:
+          path: spec.template.spec.runtimeClassName
+          value: nvidia
+      - notExists:
+          path: spec.template.spec.resourceClaims
+
+  - it: gives only NVHV an admin claim on the GPUs in DRA mode
+    set:
+      global.gpuDraEnabled: true
+    asserts:
+      - notExists:
+          path: spec.template.spec.runtimeClassName
+      - equal:
+          path: spec.template.spec.resourceClaims
+          value:
+            - name: gpus
+              resourceClaimTemplateName: nvhv-health-monitor-admin-gpus
+      - equal:
+          path: spec.template.spec.initContainers[1].resources.claims
+          value:
+            - name: gpus
+      - notExists:
+          path: spec.template.spec.containers[0].resources.claims
+
+  - it: refuses a global.gpuDraEnabled that is not a boolean
+    set:
+      global.gpuDraEnabled: "false"
+    asserts:
+      - failedTemplate:
+          errorPattern: global.gpuDraEnabled must be a boolean
+
+  - it: mounts only the host journal and machine-id read-only, as root without capabilities
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[1].volumeMounts
+          value:
+            - name: host-journal-0
+              mountPath: /var/log
+              readOnly: true
+              recursiveReadOnly: IfPossible
+            - name: host-journal-1
+              mountPath: /run/log
+              readOnly: true
+              recursiveReadOnly: IfPossible
+            - name: host-machine-id
+              mountPath: /etc/machine-id
+              readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: host-journal-0
+            hostPath:
+              path: /var/log
+              type: Directory
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: host-machine-id
+            hostPath:
+              path: /etc/machine-id
+              type: File
+      - equal:
+          path: spec.template.spec.initContainers[1].securityContext
+          value:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            seccompProfile:
+              type: RuntimeDefault
+            capabilities:
+              drop: ["ALL"]
+      - notExists:
+          path: spec.template.spec.volumes[?(@.hostPath.path == "/")]
+      - notContains:
+          path: spec.template.spec.initContainers[1].env
+          content:
+            name: PATH
+          any: true
+
+  - it: sets pod SELinux options from global.seLinuxOptions
+    set:
+      global.seLinuxOptions:
+        type: spc_t
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext.seLinuxOptions
+          value:
+            type: spc_t
+
+  - it: points NVHV at the GPU Operator DCGM Services in operator-service mode
+    asserts:
+      - contains:
+          path: spec.template.spec.initContainers[1].env
+          content:
+            name: HV_DCGM_ADDRESS
+            value: nvidia-dcgm-dra.gpu-operator.svc:5555,nvidia-dcgm.gpu-operator.svc:5555
+      - notContains:
+          path: spec.template.spec.initContainers[1].args
+          content: --config=/etc/nvhv/config.yaml
+
+  - it: uses host networking to reach an external hostengine on the node
+    set:
+      global.dcgm.mode: external-hostengine
+    asserts:
+      - contains:
+          path: spec.template.spec.initContainers[1].env
+          content:
+            name: HV_DCGM_ADDRESS
+            value: localhost:5555
+      - equal:
+          path: spec.template.spec.hostNetwork
+          value: true
+      - equal:
+          path: spec.template.spec.dnsPolicy
+          value: ClusterFirstWithHostNet
+
+  - it: refuses the GPU health monitor alongside it in external-hostengine mode
+    set:
+      global.dcgm.mode: external-hostengine
+      global.gpuHealthMonitor.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: global.gpuHealthMonitor.enabled is also true with global.dcgm.mode external-hostengine
+
+  - it: allows the GPU health monitor alongside it in operator-service mode
+    set:
+      global.gpuHealthMonitor.enabled: true
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: uses the pod network outside external-hostengine mode
+    asserts:
+      - notExists:
+          path: spec.template.spec.hostNetwork
+      - notExists:
+          path: spec.template.spec.dnsPolicy
+
+  - it: disables NVHV's DCGM checks in embedded-mode
+    set:
+      global.dcgm.mode: embedded-mode
+    asserts:
+      - notContains:
+          path: spec.template.spec.initContainers[1].env
+          content:
+            name: HV_DCGM_ADDRESS
+          any: true
+      - contains:
+          path: spec.template.spec.initContainers[1].args
+          content: --config=/etc/nvhv/config.yaml
+      - contains:
+          path: spec.template.spec.initContainers[1].volumeMounts
+          content:
+            name: nvhv-config
+            mountPath: /etc/nvhv
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: nvhv-config
+            configMap:
+              name: nvhv-health-monitor-config
+
+  - it: disables NVHV's DCGM checks when global.dcgm is off
+    set:
+      global.dcgm.enabled: false
+    asserts:
+      - contains:
+          path: spec.template.spec.initContainers[1].args
+          content: --config=/etc/nvhv/config.yaml
+
+  - it: keeps the external hostengine when global.dcgm.enabled is false, which covers only the Service
+    set:
+      global.dcgm.mode: external-hostengine
+      global.dcgm.enabled: false
+    asserts:
+      - contains:
+          path: spec.template.spec.initContainers[1].env
+          content:
+            name: HV_DCGM_ADDRESS
+            value: localhost:5555
+      - equal:
+          path: spec.template.spec.hostNetwork
+          value: true
+      - notContains:
+          path: spec.template.spec.initContainers[1].args
+          content: --config=/etc/nvhv/config.yaml
+
+  - it: refuses an unknown DCGM mode even when global.dcgm.enabled is false
+    set:
+      global.dcgm.mode: bogus
+      global.dcgm.enabled: false
+    asserts:
+      - failedTemplate:
+          errorPattern: unsupported global.dcgm.mode "bogus"
+
+  - it: uses the pod network and disables the DCGM checks without global.dcgm.enabled
+    set:
+      global.dcgm.enabled: null
+    asserts:
+      - notExists:
+          path: spec.template.spec.hostNetwork
+      - contains:
+          path: spec.template.spec.initContainers[1].args
+          content: --config=/etc/nvhv/config.yaml
+
+  - it: defaults the DCGM Service port to 5555
+    set:
+      global.dcgm.service.port: null
+      global.dcgm.service.endpoint: nvidia-dcgm.gpu-operator.svc
+    asserts:
+      - contains:
+          path: spec.template.spec.initContainers[1].env
+          content:
+            name: HV_DCGM_ADDRESS
+            value: nvidia-dcgm.gpu-operator.svc:5555
+
+  - it: refuses an unknown DCGM mode
+    set:
+      global.dcgm.mode: bogus
+    asserts:
+      - failedTemplate:
+          errorPattern: unsupported global.dcgm.mode "bogus"
+
+  - it: leaves the node when the GPU Operator pauses GPU clients
+    asserts:
+      - equal:
+          path: spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms
+          value:
+            - matchExpressions:
+                - key: nvidia.com/gpu.deploy.client
+                  operator: In
+                  values: ["true"]
+            - matchExpressions:
+                - key: nvidia.com/gpu.deploy.client
+                  operator: DoesNotExist
+
+  - it: uses a user-set affinity in place of the default
+    set:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: example.com/pool
+                    operator: In
+                    values: ["gpu"]
+    asserts:
+      - equal:
+          path: spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms
+          value:
+            - matchExpressions:
+                - key: example.com/pool
+                  operator: In
+                  values: ["gpu"]
