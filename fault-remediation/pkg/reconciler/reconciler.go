@@ -596,6 +596,7 @@ func (r *FaultRemediationReconciler) clearFaultRemediationNodeLabel(
 		statemanager.RemediatingLabelValue,
 		statemanager.RemediationSucceededLabelValue,
 		statemanager.RemediationFailedLabelValue,
+		statemanager.RemediationStoppedLabelValue,
 	)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to clear fault-remediation node label",
@@ -635,10 +636,10 @@ func (r *FaultRemediationReconciler) handlePartialRecoveryEvent(
 		return ctrl.Result{}, fmt.Errorf("failed to get remediation state for partial recovery: %w", err)
 	}
 
-	// Only terminal remediation labels can be left stale by a partial recovery, so recompute
+	// Only remediation outcome labels can be left stale by a partial recovery, so recompute
 	// those from the remaining active failures. Non-terminal (remediating) and pre-remediation
 	// states are owned by the in-progress flow, so we just finalize the event.
-	if isTerminalRemediationLabel(currentNodeStateLabel(node)) {
+	if isRemediationOutcomeLabel(currentNodeStateLabel(node)) {
 		if err := r.reconcilePartialRecoveryLabel(ctx, nodeName, node, remediationState, healthEventStore); err != nil {
 			tracing.RecordError(span, err)
 
@@ -668,16 +669,18 @@ func currentNodeStateLabel(node *corev1.Node) string {
 	return node.Labels[statemanager.NVSentinelStateLabelKey]
 }
 
-// isTerminalRemediationLabel reports whether the label is one fault-remediation writes as a
-// terminal outcome. Either can be invalidated by a partial recovery and must be recomputed.
-func isTerminalRemediationLabel(label string) bool {
+// isRemediationOutcomeLabel reports whether the label is one fault-remediation writes as the
+// outcome of an event: failed, succeeded, or stopped. Each can be invalidated by a partial
+// recovery and must be recomputed.
+func isRemediationOutcomeLabel(label string) bool {
 	return label == string(statemanager.RemediationFailedLabelValue) ||
-		label == string(statemanager.RemediationSucceededLabelValue)
+		label == string(statemanager.RemediationSucceededLabelValue) ||
+		label == string(statemanager.RemediationStoppedLabelValue)
 }
 
 // reconcilePartialRecoveryLabel recomputes the node state label from the remaining active
-// quarantine events and applies it. It is only invoked when the node currently carries the
-// stale remediation-failed label.
+// quarantine events and applies it. It is only invoked when the node currently carries a
+// remediation outcome label that the recovery can leave stale.
 func (r *FaultRemediationReconciler) reconcilePartialRecoveryLabel(
 	ctx context.Context,
 	nodeName string,
@@ -745,10 +748,11 @@ func (r *FaultRemediationReconciler) recomputePartialRecoveryNodeLabel(
 	}
 
 	sawRemediationSuccess := false
+	stoppedEvents := 0
 
 	for _, activeEvent := range activeEvents {
 		failed, err := r.activeEventForcesRemediationFailed(
-			ctx, nodeName, activeEvent, remediationState, healthEventStore, &sawRemediationSuccess)
+			ctx, nodeName, activeEvent, remediationState, healthEventStore, &sawRemediationSuccess, &stoppedEvents)
 		if err != nil {
 			return "", false, err
 		}
@@ -762,6 +766,10 @@ func (r *FaultRemediationReconciler) recomputePartialRecoveryNodeLabel(
 		return statemanager.RemediationSucceededLabelValue, true, nil
 	}
 
+	if stoppedEvents == len(activeEvents) {
+		return statemanager.RemediationStoppedLabelValue, true, nil
+	}
+
 	// A remaining failure is supported but has no remediation outcome yet and no maintenance CR
 	// covering it, so it has not been skipped and the normal remediation flow will create a CR and
 	// set the correct label. Leave the current label untouched.
@@ -771,7 +779,10 @@ func (r *FaultRemediationReconciler) recomputePartialRecoveryNodeLabel(
 // activeEventForcesRemediationFailed reports whether a still-active quarantine event requires the
 // terminal remediation-failed label: either its action is unsupported, or its remediation was
 // recorded as failed. Otherwise it records, via sawRemediationSuccess, whether the event has been
-// remediated.
+// remediated, and via stoppedEvents, whether a rule set stopped it.
+//
+// A stopped event is neither failed nor remediated. It is checked first, because a stop closes
+// the event with FaultRemediated=false, and a stop can apply to an unsupported action.
 //
 // Success is taken from the event's own FaultRemediated=true status when present. When it is nil,
 // the event may still be waiting behind an equivalent maintenance CR (handleExistingCRInProgress
@@ -786,10 +797,17 @@ func (r *FaultRemediationReconciler) activeEventForcesRemediationFailed(
 	remediationState *annotation.RemediationStateAnnotation,
 	healthEventStore datastore.HealthEventStore,
 	sawRemediationSuccess *bool,
+	stoppedEvents *int,
 ) (bool, error) {
 	status, err := findHealthEventStatusByID(ctx, healthEventStore, nodeName, activeEvent.Id)
 	if err != nil {
 		return false, fmt.Errorf("failed to evaluate active event %s: %w", activeEvent.Id, err)
+	}
+
+	if stoppedByRuleSet(status) {
+		*stoppedEvents++
+
+		return false, nil
 	}
 
 	groupConfig, supported := r.partialRecoveryGroupConfig(activeEvent)
@@ -817,6 +835,11 @@ func (r *FaultRemediationReconciler) activeEventForcesRemediationFailed(
 	}
 
 	return false, nil
+}
+
+// stoppedByRuleSet reports whether the recorded remediation decision of the event is a stop.
+func stoppedByRuleSet(status *datastore.HealthEventStatus) bool {
+	return status != nil && status.RemediationDecision != nil && status.RemediationDecision.Stopped
 }
 
 // partialRecoveryGroupConfig returns the event's remediation group config and whether the action
