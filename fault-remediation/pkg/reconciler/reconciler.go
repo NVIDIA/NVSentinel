@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
+	"github.com/nvidia/nvsentinel/commons/pkg/ruleset"
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
@@ -46,6 +47,7 @@ import (
 	fqannotation "github.com/nvidia/nvsentinel/fault-quarantine/pkg/healthEventsAnnotation"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/annotation"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/common"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/config"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/crstatus"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/events"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/metrics"
@@ -80,6 +82,8 @@ type ReconcilerConfig struct {
 	// InProgressRequeueDelay overrides how often events held behind an in-progress
 	// maintenance CR are re-evaluated. Zero uses defaultInProgressRequeueDelay.
 	InProgressRequeueDelay time.Duration
+	// RuleSets are the compiled ruleSets of the configuration. nil or empty stops nothing.
+	RuleSets *ruleset.Evaluator[config.RemediationRuleSet]
 }
 
 // FaultRemediationReconciler reconciles health events from a datastore change stream
@@ -1104,6 +1108,12 @@ func (r *FaultRemediationReconciler) handleRemediationEvent(
 		return res, err
 	}
 
+	res, err, done = r.trySkipResolvedOrStop(ctx, healthEventWithStatus, eventWithToken, watcherInstance,
+		healthEventStore)
+	if done {
+		return res, err
+	}
+
 	// The checks above do not read the event's action. Everything below does, starting with
 	// the equivalence group.
 	groupConfig := r.groupConfigForEvent(ctx, healthEventWithStatus)
@@ -1115,18 +1125,6 @@ func (r *FaultRemediationReconciler) handleRemediationEvent(
 			attribute.String("fault_remediation.status", "skipped"),
 		)
 
-		return res, err
-	}
-
-	// The event carries the status snapshot captured by the change stream (or cold start).
-	// By the time it is acted on — especially after waiting in the workqueue behind an
-	// in-progress CR — another actor may have closed it: a cancellation closes covered
-	// events via closeStaleEquivalentEvents, or the quarantine session may have ended.
-	// Re-read the current status so a stale snapshot cannot start a remediation for a
-	// session that is already over.
-	res, err, done = r.trySkipResolvedEvent(ctx, healthEventStore, eventWithToken, watcherInstance,
-		healthEvent, healthEventWithStatus.ID)
-	if done {
 		return res, err
 	}
 
@@ -1168,6 +1166,32 @@ func (r *FaultRemediationReconciler) handleRemediationEvent(
 	metrics.EventsProcessed.WithLabelValues(metrics.CRStatusCreated, nodeName).Inc()
 
 	return r.markProcessedOrError(ctx, watcherInstance, eventWithToken, nodeName)
+}
+
+// trySkipResolvedOrStop returns (result, err, true) when the datastore already resolved the event,
+// or when a stop rule set decides it. Neither check reads the event's action.
+//
+// The event carries the status snapshot captured by the change stream (or cold start). By the time
+// it is acted on — especially after waiting in the workqueue behind an in-progress CR — another
+// actor may have closed it: a cancellation closes covered events via closeStaleEquivalentEvents, or
+// the quarantine session may have ended. The current status is read again first, so a stale
+// snapshot cannot start a remediation, or record a stop, for a session that is already over.
+//
+// The rule sets then decide before anything reads the action, so a stop also applies to an action
+// that has no remediation configuration.
+func (r *FaultRemediationReconciler) trySkipResolvedOrStop(
+	ctx context.Context,
+	healthEventWithStatus *events.HealthEventDoc,
+	eventWithToken datastore.EventWithToken,
+	watcherInstance datastore.ChangeStreamWatcher,
+	healthEventStore datastore.HealthEventStore,
+) (ctrl.Result, error, bool) {
+	if res, err, done := r.trySkipResolvedEvent(ctx, healthEventStore, eventWithToken, watcherInstance,
+		healthEventWithStatus.HealthEvent, healthEventWithStatus.ID); done {
+		return res, err, true
+	}
+
+	return r.tryStopRemediation(ctx, healthEventWithStatus, eventWithToken, watcherInstance, healthEventStore)
 }
 
 // tryHandleExistingCR checks the current CR status and returns (nil, result, err, true) when the
@@ -1986,24 +2010,34 @@ func (r *FaultRemediationReconciler) updateNodeRemediatedStatus(
 }
 
 // recordRemediationDecision records the entry of maintenance.actions that fault-remediation
-// uses for the event, before the existing CR check, the log collector and the CR. Without rule
-// sets, the entry is the recommended action of the event.
-//
-// The record is written once. A later pass for the same event, for example while the log
-// collector runs, finds the record in its status and keeps it, even if the action would now be
-// different. The record is also set on the in-memory status, so that a pass that reuses the
-// event without a new read finds it too.
+// uses for the event, before the existing CR check, the log collector and the CR. With no stop,
+// the entry is the recommended action of the event.
 func (r *FaultRemediationReconciler) recordRemediationDecision(
 	ctx context.Context,
 	healthEventStore datastore.HealthEventStore,
 	eventWithToken datastore.EventWithToken,
 	healthEventWithStatus *events.HealthEventDoc,
 ) error {
+	return r.storeRemediationDecision(ctx, healthEventStore, eventWithToken, healthEventWithStatus,
+		&protos.RemediationDecision{Action: model.GetEffectiveActionName(healthEventWithStatus.HealthEvent)})
+}
+
+// storeRemediationDecision writes decision to the status of the event: an action, or a stop.
+//
+// The record is written once. A later pass for the same event, for example while the log
+// collector runs, finds the record in its status and keeps it, even if the decision would now be
+// different. The record is also set on the in-memory status, so that a pass that reuses the
+// event without a new read finds it too.
+func (r *FaultRemediationReconciler) storeRemediationDecision(
+	ctx context.Context,
+	healthEventStore datastore.HealthEventStore,
+	eventWithToken datastore.EventWithToken,
+	healthEventWithStatus *events.HealthEventDoc,
+	decision *protos.RemediationDecision,
+) error {
 	if healthEventWithStatus.HealthEventStatus.GetRemediationDecision() != nil {
 		return nil
 	}
-
-	action := model.GetEffectiveActionName(healthEventWithStatus.HealthEvent)
 
 	documentID, err := utils.ExtractDocumentID(eventWithToken.Event)
 	if err != nil {
@@ -2011,7 +2045,11 @@ func (r *FaultRemediationReconciler) recordRemediationDecision(
 	}
 
 	status := datastore.HealthEventStatus{
-		RemediationDecision: &datastore.RemediationDecision{Action: action},
+		RemediationDecision: &datastore.RemediationDecision{
+			RuleSet: decision.GetRuleSet(),
+			Action:  decision.GetAction(),
+			Stopped: decision.GetStopped(),
+		},
 	}
 
 	if err := healthEventStore.UpdateHealthEventStatus(ctx, documentID, status); err != nil {
@@ -2019,10 +2057,14 @@ func (r *FaultRemediationReconciler) recordRemediationDecision(
 	}
 
 	if healthEventWithStatus.HealthEventStatus != nil {
-		healthEventWithStatus.HealthEventStatus.RemediationDecision = &protos.RemediationDecision{Action: action}
+		healthEventWithStatus.HealthEventStatus.RemediationDecision = decision
 	}
 
-	slog.InfoContext(ctx, "Recorded remediation decision", "id", documentID, "action", action)
+	slog.InfoContext(ctx, "Recorded remediation decision",
+		"id", documentID,
+		"action", decision.GetAction(),
+		"stopped", decision.GetStopped(),
+		"ruleSet", decision.GetRuleSet())
 
 	return nil
 }
