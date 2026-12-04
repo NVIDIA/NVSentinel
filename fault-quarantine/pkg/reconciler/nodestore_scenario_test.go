@@ -71,6 +71,9 @@ type nodeStoreScenario struct {
 	nh     crclient.Client  // k8sstore.NewClient(e2eTestEnv.Config): reads objects and seeds sections
 	conn   atomic.Uint64    // a new connection for each apply, so the writer reads the object again
 	stop   func()           // ends Start and waits for it
+	// readErr is the last failed read of section. A condition function calls section, so it cannot report the error.
+	// The cleanup of the test logs it when the test fails.
+	readErr atomic.Pointer[error]
 }
 
 // nodeStoreOptions configures one start of fault-quarantine in a scenario.
@@ -92,6 +95,12 @@ func startNodeStore(t *testing.T, opts nodeStoreOptions) *nodeStoreScenario {
 	require.NoError(t, err)
 
 	s := &nodeStoreScenario{writer: k8sstore.NewWriter(nh, 0), nh: nh, stop: func() {}}
+
+	t.Cleanup(func() {
+		if err := s.readErr.Load(); err != nil && t.Failed() {
+			t.Logf("the last failed read of a NodeHealth object: %v", *err)
+		}
+	})
 
 	// The cleanups run in reverse order, so the breaker state goes after fault-quarantine stops. A run of the test
 	// with -count then starts with a closed breaker.
@@ -128,15 +137,21 @@ func (s *nodeStoreScenario) apply(t *testing.T, events ...*protos.HealthEvent) {
 }
 
 // section returns the section of fault-quarantine in the NodeHealth object of node. It is nil when the object or
-// the section is not there. A condition function of require.Eventually or require.Never can call it.
-func (s *nodeStoreScenario) section(t *testing.T, node string) *v1alpha1.FaultQuarantineStatus {
-	t.Helper()
+// the section is not there, or when the read fails. It uses no testing.T, so a condition function of
+// require.Eventually or require.Never can call it, also after a timeout ended its test.
+func (s *nodeStoreScenario) section(node string) *v1alpha1.FaultQuarantineStatus {
+	object, err := scenarioGetObject(s, node)
+	if err != nil {
+		s.readErr.Store(&err)
 
-	if object := scenarioObject(t, s, node); object != nil {
-		return object.Status.FaultQuarantine
+		return nil
 	}
 
-	return nil
+	if object == nil {
+		return nil
+	}
+
+	return object.Status.FaultQuarantine
 }
 
 // seedDrain writes the section of node-drainer in the NodeHealth object of node, as node-drainer does. node-drainer
@@ -419,10 +434,9 @@ func scenarioCancelled(session, upTo int64) v1alpha1.FaultQuarantineStatus {
 }
 
 // scenarioSectionIs returns a condition that is true when the section of fault-quarantine of node is want.
-func scenarioSectionIs(t *testing.T, s *nodeStoreScenario, node string, want v1alpha1.FaultQuarantineStatus,
-) func() bool {
+func scenarioSectionIs(s *nodeStoreScenario, node string, want v1alpha1.FaultQuarantineStatus) func() bool {
 	return func() bool {
-		got := s.section(t, node)
+		got := s.section(node)
 
 		return got != nil && *got == want
 	}
@@ -607,26 +621,30 @@ func scenarioRequested(node string) bool {
 	return false
 }
 
-// scenarioObject reads the NodeHealth object of node from the API server. It returns nil when the object is not
-// there. It reports another error with t.Errorf, so that a condition function can call it. A condition function can
-// still run after its require.Eventually timed out and the test returned. The end of the test cancels t.Context()
-// first, so a read that fails after that reports nothing.
+// scenarioGetObject reads the NodeHealth object of node from the API server. It returns nil and no error when the
+// object is not there.
+func scenarioGetObject(s *nodeStoreScenario, node string) (*v1alpha1.NodeHealth, error) {
+	object := &v1alpha1.NodeHealth{}
+
+	err := s.nh.Get(e2eTestContext, crclient.ObjectKey{Name: node}, object)
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("read the NodeHealth object of node %s: %w", node, err)
+	}
+
+	return object, nil
+}
+
+// scenarioObject is scenarioGetObject for the goroutine of the test, because it fails the test on a read error. A
+// condition function calls section in its place.
 func scenarioObject(t *testing.T, s *nodeStoreScenario, node string) *v1alpha1.NodeHealth {
 	t.Helper()
 
-	object := &v1alpha1.NodeHealth{}
-
-	err := s.nh.Get(t.Context(), crclient.ObjectKey{Name: node}, object)
-	switch {
-	case apierrors.IsNotFound(err):
-		return nil
-	case err != nil:
-		if t.Context().Err() == nil {
-			t.Errorf("read the NodeHealth object of node %s: %v", node, err)
-		}
-
-		return nil
-	}
+	object, err := scenarioGetObject(s, node)
+	require.NoError(t, err)
 
 	return object
 }
@@ -694,7 +712,7 @@ func scenarioWaitQuarantined(t *testing.T, s *nodeStoreScenario, node string) {
 	t.Helper()
 
 	require.Eventually(t, func() bool {
-		n, section := scenarioLiveNode(node), s.section(t, node)
+		n, section := scenarioLiveNode(node), s.section(node)
 
 		return n != nil && n.Spec.Unschedulable && scenarioIsAnnotated(n) &&
 			section != nil && section.State == v1alpha1.QuarantineStateQuarantined
@@ -707,7 +725,7 @@ func scenarioWaitReleased(t *testing.T, s *nodeStoreScenario, node string) {
 	t.Helper()
 
 	require.Eventually(t, func() bool {
-		n, section := scenarioLiveNode(node), s.section(t, node)
+		n, section := scenarioLiveNode(node), s.section(node)
 
 		return n != nil && !n.Spec.Unschedulable && !scenarioIsAnnotated(n) &&
 			section != nil && section.State == v1alpha1.QuarantineStateReleased
@@ -738,7 +756,7 @@ func scenarioFootprint(t *testing.T, s *nodeStoreScenario, node string) string {
 		return "no Node"
 	}
 
-	section, err := json.Marshal(s.section(t, node))
+	section, err := json.Marshal(s.section(node))
 	if err != nil {
 		return "the section cannot be encoded: " + err.Error()
 	}

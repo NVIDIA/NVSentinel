@@ -228,6 +228,8 @@ func TestNewPlan_NodesAndViews_ChooseTheFirstStep1Rule(t *testing.T) {
 	olderOwn := unitGPUEvent(3, "2")
 	otherObject := unitEvent(unitID(unitOtherUID, 9), protos.RecommendedAction_RESTART_VM, "")
 	database := unitEvent(unitDatabaseID, protos.RecommendedAction_RESTART_VM, "")
+	// heldByDatabase is an open fault of the object with the key and the action of the entry of database mode.
+	heldByDatabase := unitFault(7, unitEvent("", protos.RecommendedAction_RESTART_VM, ""))
 
 	missingTaint := appliedTaintsAnnotation(t, config.Taint{Key: sessionEndTaintKey, Value: "true", Effect: "NoSchedule"})
 	untaint := func(node *corev1.Node) {
@@ -326,10 +328,31 @@ func TestNewPlan_NodesAndViews_ChooseTheFirstStep1Rule(t *testing.T) {
 			want:   step1Decision{},
 		},
 		{
-			name:   "an uncordon of an annotation of database mode only cleans",
+			name:   "an uncordon of an annotation of database mode that holds no open fault only cleans",
 			events: []*protos.HealthEvent{database},
 			change: uncordonTestNode,
 			view:   unitView(9, nil),
+			want:   step1Decision{rule: ruleCancel, change: uncordoned},
+		},
+		{
+			// With no record, the next pass finds the open fault as a candidate and quarantines the node again.
+			name:   "an uncordon of an annotation of database mode that holds an open fault records the cancel",
+			events: []*protos.HealthEvent{database},
+			change: uncordonTestNode,
+			view:   unitView(9, nil, heldByDatabase),
+			want:   step1Decision{rule: ruleCancel, record: true, change: uncordoned},
+		},
+		{
+			name:   "a recorded cancel of an annotation of database mode is not recorded again",
+			events: []*protos.HealthEvent{database},
+			change: uncordonTestNode,
+			view:   unitView(9, unitSession(datastore.QuarantineStateCancelled, 9), heldByDatabase),
+			want:   step1Decision{rule: ruleCancel, change: uncordoned},
+		},
+		{
+			name:   "a recorded cancel of an annotation of database mode only cleans, also after a new cordon",
+			events: []*protos.HealthEvent{database},
+			view:   unitView(9, unitSession(datastore.QuarantineStateCancelled, 9), heldByDatabase),
 			want:   step1Decision{rule: ruleCancel, change: uncordoned},
 		},
 		{

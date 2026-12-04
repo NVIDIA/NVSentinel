@@ -438,7 +438,8 @@ type step1Decision struct {
 
 // decideStep1 returns the first rule of step 1 that applies (ADR-067 step 1). ended is what ended the quarantine: the
 // dry-run marker, the cordon and the taints of the annotations, and what the informer saw. With no object of this
-// Node, or with no entry and no session of the object, a cancel only cleans. The other rules then do nothing.
+// Node, a cancel only cleans. It also only cleans when the object has no session, the annotation has no entry of the
+// object and holds no open fault of it. The other rules then do nothing.
 func decideStep1(
 	n *corev1.Node, v *datastore.NodeView, held *healthEventsAnnotation.HealthEventsAnnotationMap,
 	annotated bool, ended informer.ManualChange,
@@ -457,12 +458,13 @@ func decideStep1(
 	}
 
 	newest := newestOwnSeq(held, v)
-	cancelled := cancelRecorded(s, newest)
+	covered := coveredSeq(newest, held, v)
+	cancelled := cancelRecorded(s, covered)
 	_, marker := n.Annotations[common.QuarantineHealthEventDryRunAnnotationKey]
 
 	switch {
 	case ended != (informer.ManualChange{}):
-		return step1Decision{rule: ruleCancel, record: (newest > 0 || s.Holds()) && !cancelled, change: ended}
+		return step1Decision{rule: ruleCancel, record: (covered > 0 || s.Holds()) && !cancelled, change: ended}
 	case cancelled:
 		// The cancel is recorded, but a crash stopped its cleanup. The operator can have cordoned the node again.
 		return step1Decision{rule: ruleCancel, change: informer.ManualChange{DryRun: marker, Uncordoned: !marker}}
@@ -473,9 +475,33 @@ func decideStep1(
 	return step1Decision{}
 }
 
+// coveredSeq returns the seq that a cancel of the annotation covers: newest, the largest seq of the entries of this
+// object, when there is one. An annotation with no entry of this object, as after a switch from database mode, can
+// still hold open faults of the object. Then it is the largest seq of these faults, so that a cancel records Cancelled
+// and the faults count only from their next report (ADR-067 safety rule "Uncordons and untaints by someone else").
+// Without the record, the next pass quarantines the node again.
+func coveredSeq(
+	newest datastore.OrderKey, held *healthEventsAnnotation.HealthEventsAnnotationMap, v *datastore.NodeView,
+) datastore.OrderKey {
+	if newest > 0 || held == nil || v == nil {
+		return newest
+	}
+
+	var covered datastore.OrderKey
+
+	for _, fault := range v.Faults {
+		if held.Holds(fault.Event, atLeastAsNew(v, fault.Order)) {
+			covered = max(covered, fault.Order)
+		}
+	}
+
+	return covered
+}
+
 // cancelRecorded reports whether the section records a cancel of the annotation (ADR-067 step 1). newest is the
-// largest seq of the entries of this object in the annotation. The cancel set reportAgainUpTo to the Latest of its
-// view, and a later session starts only from faults above it.
+// largest seq of the entries of this object in the annotation. With no such entry, it is the largest seq of the open
+// faults that the annotation holds. The cancel set reportAgainUpTo to the Latest of its view, and a later session
+// starts only from faults above it.
 func cancelRecorded(s *datastore.QuarantineStatus, newest datastore.OrderKey) bool {
 	return newest > 0 && s != nil && s.State == datastore.QuarantineStateCancelled && s.ReportAgainUpTo >= newest
 }

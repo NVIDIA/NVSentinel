@@ -56,11 +56,11 @@ func TestNodeStoreLoop_CrashAfterStartNodeUpdate_RecordsTheSessionOnce(t *testin
 	n := getTestNode(ctx, t, node)
 	require.True(t, n.Spec.Unschedulable, "the Node update of the start comes before its record")
 	require.True(t, scenarioIsAnnotated(n))
-	require.Nil(t, s.section(t, node), "no session holds the node")
+	require.Nil(t, s.section(node), "no session holds the node")
 
 	s.restart(t, nodeStoreOptions{TomlConfig: rules})
 
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioQuarantined(1, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "the restart records the start")
 
 	assert.True(t, getTestNode(ctx, t, node).Spec.Unschedulable)
@@ -82,13 +82,13 @@ func TestNodeStoreLoop_CrashAfterStartThenUncordon_CancelsAndNeverCordons(t *tes
 	s := startNodeStore(t, nodeStoreOptions{TomlConfig: rules, Wrap: writes.wrap})
 
 	s.apply(t, scenarioUnhealthy(node, scenarioCheck("GpuXidError"), scenarioGPU("0")))
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioQuarantined(1, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "the first fault starts session 1")
 
 	updateTestNode(ctx, t, node, uncordonTestNode)
 
 	first := scenarioSeq(t, s, node)
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioCancelled(1, first)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioCancelled(1, first)),
 		eventuallyTimeout, eventuallyPollInterval, "the uncordon cancels session 1")
 	require.Eventually(t, scenarioNodeIs(node, func(n *corev1.Node) bool { return !scenarioIsAnnotated(n) }),
 		eventuallyTimeout, eventuallyPollInterval, "the cancel removes the annotations")
@@ -109,7 +109,7 @@ func TestNodeStoreLoop_CrashAfterStartThenUncordon_CancelsAndNeverCordons(t *tes
 
 	latest := scenarioSeq(t, s, node)
 	require.Greater(t, latest, first)
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioCancelled(2, latest)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioCancelled(2, latest)),
 		eventuallyTimeout, eventuallyPollInterval, "the restart records the cancel with the next session number")
 	require.Eventually(t, scenarioNodeIs(node, func(n *corev1.Node) bool { return !scenarioIsAnnotated(n) }),
 		eventuallyTimeout, eventuallyPollInterval, "the cancel removes the annotations")
@@ -122,7 +122,7 @@ func TestNodeStoreLoop_CrashAfterStartThenUncordon_CancelsAndNeverCordons(t *tes
 	require.Never(t, scenarioNodeIs(node, func(n *corev1.Node) bool {
 		return n.Spec.Unschedulable || scenarioIsAnnotated(n)
 	}), neverTimeout, neverPollInterval, "the cancelled faults count only from their next report")
-	assert.Equal(t, new(scenarioCancelled(2, latest)), s.section(t, node))
+	assert.Equal(t, new(scenarioCancelled(2, latest)), s.section(node))
 }
 
 // fault-quarantine stops after it creates the ValidationRequest and before the release update, so the annotations
@@ -143,7 +143,7 @@ func TestNodeStoreLoop_CrashAfterValidationRequest_CreatesOneRequest(t *testing.
 	gpu0 := []scenarioEventOpt{scenarioCheck("GpuXidError"), scenarioGPU("0")}
 
 	s.apply(t, scenarioUnhealthy(node, gpu0...))
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioQuarantined(1, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "the fault quarantines the node")
 	s.seedDrain(t, node, scenarioDrained(1))
 
@@ -155,11 +155,11 @@ func TestNodeStoreLoop_CrashAfterValidationRequest_CreatesOneRequest(t *testing.
 	}, eventuallyTimeout, eventuallyPollInterval, "the release creates the request, and then its Node update fails")
 	require.Len(t, listValidationRequestTests(ctx, t, node), 1, "the release creates one request")
 	require.True(t, scenarioIsAnnotated(getTestNode(ctx, t, node)), "the annotations stay")
-	require.Equal(t, new(scenarioQuarantined(1, 0)), s.section(t, node))
+	require.Equal(t, new(scenarioQuarantined(1, 0)), s.section(node))
 
 	s.restart(t, nodeStoreOptions{TomlConfig: rules})
 
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioReleased(1, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioReleased(1, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "the restart releases the node")
 
 	assert.Equal(t, [][]string{{"dcgm-diag-test"}}, listValidationRequestTests(ctx, t, node),
@@ -183,7 +183,7 @@ func TestNodeStoreLoop_CrashAfterReleaseNodeUpdate_RecordsReleased(t *testing.T)
 	gpu0 := []scenarioEventOpt{scenarioCheck("GpuXidError"), scenarioGPU("0")}
 
 	s.apply(t, scenarioUnhealthy(node, gpu0...))
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioQuarantined(1, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "the fault quarantines the node")
 
 	writes.fail.Store(math.MaxInt32)
@@ -195,11 +195,11 @@ func TestNodeStoreLoop_CrashAfterReleaseNodeUpdate_RecordsReleased(t *testing.T)
 	n := getTestNode(ctx, t, node)
 	require.False(t, n.Spec.Unschedulable, "the release update comes before its record")
 	require.False(t, scenarioIsAnnotated(n))
-	require.Equal(t, new(scenarioQuarantined(1, 0)), s.section(t, node))
+	require.Equal(t, new(scenarioQuarantined(1, 0)), s.section(node))
 
 	s.restart(t, nodeStoreOptions{TomlConfig: rules})
 
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioReleased(1, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioReleased(1, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "the restart records Released")
 
 	n = getTestNode(ctx, t, node)
@@ -221,7 +221,7 @@ func TestNodeStoreLoop_CrashAfterCancelRecord_CleansWithoutASecondRecord(t *test
 	s := startNodeStore(t, nodeStoreOptions{TomlConfig: rules, Wrap: patches.wrap})
 
 	s.apply(t, scenarioUnhealthy(node, scenarioCheck("GpuXidError"), scenarioGPU("0")))
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioQuarantined(1, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "the fault quarantines the node")
 
 	patches.fail.Store(math.MaxInt32)
@@ -231,7 +231,7 @@ func TestNodeStoreLoop_CrashAfterCancelRecord_CleansWithoutASecondRecord(t *test
 	cancelled := scenarioCancelled(1, scenarioSeq(t, s, node))
 	require.Eventually(t, func() bool { return patches.count(http.MethodPatch) > tries },
 		eventuallyTimeout, eventuallyPollInterval, "the cleanup after the record fails")
-	require.Equal(t, &cancelled, s.section(t, node), "the record of the cancel comes before the cleanup")
+	require.Equal(t, &cancelled, s.section(node), "the record of the cancel comes before the cleanup")
 	require.True(t, scenarioIsAnnotated(getTestNode(ctx, t, node)))
 
 	s.stop()
@@ -240,7 +240,7 @@ func TestNodeStoreLoop_CrashAfterCancelRecord_CleansWithoutASecondRecord(t *test
 
 	require.Eventually(t, scenarioNodeIs(node, func(n *corev1.Node) bool { return !scenarioIsAnnotated(n) }),
 		eventuallyTimeout, eventuallyPollInterval, "the restart removes the annotations")
-	assert.Equal(t, &cancelled, s.section(t, node), "the restart records no second cancel")
+	assert.Equal(t, &cancelled, s.section(node), "the restart records no second cancel")
 
 	n := getTestNode(ctx, t, node)
 	assert.True(t, n.Spec.Unschedulable, "fault-quarantine keeps the cordon of the operator")
@@ -275,14 +275,14 @@ func TestNodeStoreLoop_LostNodePatchReply_AppliesOnce(t *testing.T) {
 
 			if tt.before != "" {
 				s.apply(t, scenarioUnhealthy(node, scenarioCheck(tt.before), scenarioGPU("0")))
-				require.Eventually(t, scenarioSectionIs(t, s, node, scenarioQuarantined(1, 0)),
+				require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
 					eventuallyTimeout, eventuallyPollInterval, "the first fault starts the session")
 			}
 
 			patches.drop.Store(1)
 			s.apply(t, scenarioUnhealthy(node, scenarioCheck("NicFault"), scenarioGPU("1")))
 
-			require.Eventually(t, scenarioSectionIs(t, s, node, scenarioQuarantined(1, 0)),
+			require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
 				eventuallyTimeout, eventuallyPollInterval, "session 1 holds the node")
 			require.Eventually(t, scenarioNodeIs(node, func(n *corev1.Node) bool {
 				return n.Spec.Unschedulable && nodeHasTaint(n, scenarioNICTaint.Key)
@@ -296,7 +296,7 @@ func TestNodeStoreLoop_LostNodePatchReply_AppliesOnce(t *testing.T) {
 			scenarioControl(t, s)
 
 			n := getTestNode(ctx, t, node)
-			assert.Equal(t, new(scenarioQuarantined(1, 0)), s.section(t, node), "one session holds the node")
+			assert.Equal(t, new(scenarioQuarantined(1, 0)), s.section(node), "one session holds the node")
 			assert.Len(t, scenarioEntries(node), len(tt.taints), "one key for each fault")
 			assert.ElementsMatch(t, tt.taints, sessionAppliedTaints(t, n), "the annotation lists each taint once")
 
