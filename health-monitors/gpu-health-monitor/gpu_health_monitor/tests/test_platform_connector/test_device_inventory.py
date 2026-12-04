@@ -119,8 +119,8 @@ class TestLoadSave(unittest.TestCase):
                     os.remove(self.path)
                 stored = device_inventory.load(self.path)
                 self.assertIsNone(stored.gpus)
-                # Only a file that exists can still hold recoveries.
-                self.assertEqual(stored.unreadable, content is not None)
+                # Only a file in JSON can still hold recoveries.
+                self.assertEqual(stored.unreadable, name in ("unknown version", "gpus not a list"))
 
     def test_round_trip_with_held_recoveries(self) -> None:
         held = [HeldRecovery(watch="DCGM_HEALTH_WATCH_PCIE", gpu_uuid="GPU-cccc", entities=A0.entities())]
@@ -145,6 +145,11 @@ class TestLoadSave(unittest.TestCase):
         with open(self.path, "w") as f:
             json.dump({"version": 99, "gpus": [], "held": [held]}, f)
         self.assertEqual(device_inventory.load(self.path), device_inventory.Stored(gpus=None, held=[], unreadable=True))
+
+    def test_save_syncs_the_file_before_replacing_it(self) -> None:
+        with unittest.mock.patch.object(device_inventory.os, "fsync", wraps=os.fsync) as fsync:
+            self.assertTrue(device_inventory.save(self.path, {A0.uuid: A0}))
+        fsync.assert_called_once()
 
     def test_save_to_missing_directory_fails(self) -> None:
         self.assertFalse(device_inventory.save(os.path.join(self.dir.name, "missing", "inventory.json"), {}))
@@ -350,6 +355,15 @@ class TestProcessorInventory(unittest.TestCase):
         self.assertFalse(any("moved or was replaced" in event.message for event in sent))
         with open(self.inventory_path) as f:
             self.assertEqual(f.read(), content)
+
+    def test_inventory_that_is_not_json_is_replaced(self) -> None:
+        with open(self.inventory_path, "w") as f:
+            f.write("")
+        processor = self._processor([A0])
+
+        processor.health_event_occurred(self._poll(), [0])
+
+        self.assertEqual(device_inventory.load(self.inventory_path).gpus, {A0.uuid: A0})
 
     def test_moved_gpu_clears_its_stored_entities(self) -> None:
         device_inventory.save(self.inventory_path, {A0.uuid: A0, B1.uuid: B1})

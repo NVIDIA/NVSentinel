@@ -123,7 +123,8 @@ class Stored:
     # The held recoveries stored with the inventory.
     held: list[HeldRecovery]
     # True when the file exists but cannot be read or has an unknown format. It can
-    # still hold recoveries, for example ones that a later release wrote.
+    # still hold recoveries, for example ones that a later release wrote. A file that
+    # is not valid JSON holds nothing that can be read, so it counts as no inventory.
     unreadable: bool = False
 
 
@@ -134,7 +135,10 @@ def load(path: str) -> Stored:
             loaded = json.load(inventory_file)
     except FileNotFoundError:
         return Stored(gpus=None, held=[])
-    except (OSError, ValueError) as e:
+    except ValueError as e:
+        log.error("The GPU inventory at %s is not valid JSON; it is replaced: %s", path, e)
+        return Stored(gpus=None, held=[])
+    except OSError as e:
         log.error("Failed to read the GPU inventory at %s: %s", path, e)
         return Stored(gpus=None, held=[], unreadable=True)
 
@@ -192,6 +196,9 @@ def save(path: str, inventory: dict[str, GpuRecord], held: list[HeldRecovery] | 
         with open(tmp_path, "w") as inventory_file:
             json.dump(content, inventory_file, sort_keys=True)
             inventory_file.write("\n")
+            # A hard reboot after the rename must not leave an empty or partial file.
+            inventory_file.flush()
+            os.fsync(inventory_file.fileno())
         os.replace(tmp_path, path)
     except OSError as e:
         log.error("Failed to write the GPU inventory at %s: %s", path, e)
