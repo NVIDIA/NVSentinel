@@ -17,10 +17,12 @@ package informer
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"log/slog"
 	"maps"
 	"net/http"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -120,17 +122,50 @@ func newFaultQuarantineClient(config *rest.Config, dryRun bool,
 
 func (c *FaultQuarantineClient) CreateValidationRequestResource(ctx context.Context, gvr schema.GroupVersionResource,
 	obj *unstructured.Unstructured) error {
+	_, err := c.CreateValidationRequestHandoff(ctx, gvr, obj)
+
+	return err
+}
+
+// NodeCleanupGuard rechecks a handoff against the live Node of each optimistic update attempt.
+type NodeCleanupGuard func(context.Context, *v1.Node) error
+
+func (c *FaultQuarantineClient) CreateValidationRequestHandoff(ctx context.Context, gvr schema.GroupVersionResource,
+	obj *unstructured.Unstructured) (NodeCleanupGuard, error) {
 	if c.DryRunMode {
 		slog.InfoContext(ctx, "DryRun mode enabled, skipping ValidationRequest creation", "name", obj.GetName())
-		return nil
+		return nil, nil
 	}
 
-	_, err := c.DynamicClient.Resource(gvr).Create(ctx, obj, metav1.CreateOptions{})
-	if err != nil && !errors.IsAlreadyExists(err) {
-		return fmt.Errorf("failed to create ValidationRequest %s: %w", obj.GetName(), err)
+	resource := c.DynamicClient.Resource(gvr)
+	nativeRequest := gvr.Group == "nvsentinel.nvidia.com" && gvr.Resource == "validationrequests"
+	created, err := resource.Create(ctx, obj, metav1.CreateOptions{})
+
+	if errors.IsAlreadyExists(err) && !nativeRequest {
+		return nil, nil
 	}
 
-	return nil
+	if errors.IsAlreadyExists(err) {
+		created, err = resource.Get(ctx, obj.GetName(), metav1.GetOptions{})
+	}
+
+	if err != nil {
+		if nativeRequest {
+			err = stderrors.Join(common.ErrValidationHandoffPending, common.ErrValidationRequestNotPersisted, err)
+		}
+
+		return nil, fmt.Errorf("failed to create ValidationRequest %s: %w", obj.GetName(), err)
+	}
+
+	if !nativeRequest {
+		return nil, nil
+	}
+
+	if err := c.checkValidationRequestHandoff(ctx, obj, created); err != nil {
+		return nil, stderrors.Join(common.ErrValidationHandoffPending, err)
+	}
+
+	return c.validationCleanupGuard(created), nil
 }
 
 func (c *FaultQuarantineClient) EnsureCircuitBreakerConfigMap(ctx context.Context,
@@ -215,6 +250,11 @@ func (c *FaultQuarantineClient) SetLabelKeys(cordonedReasonKey, uncordonedReason
 }
 
 func (c *FaultQuarantineClient) UpdateNode(ctx context.Context, nodeName string, updateFn func(*v1.Node) error) error {
+	return c.updateNodeWithOptions(ctx, nodeName, updateFn)
+}
+
+func (c *FaultQuarantineClient) updateNodeWithOptions(ctx context.Context, nodeName string,
+	updateFn func(*v1.Node) error, options ...kubeclient.NodePatchOption) error {
 	value, _ := c.nodeLocks.LoadOrStore(nodeName, semaphore.NewWeighted(1))
 	lock := value.(*semaphore.Weighted)
 
@@ -223,12 +263,19 @@ func (c *FaultQuarantineClient) UpdateNode(ctx context.Context, nodeName string,
 	}
 	defer lock.Release(1)
 
-	changed, err := c.nodePatcher.Patch(
+	cached := c.cachedNodeForPatch(nodeName)
+	if slices.Contains(options, kubeclient.OptimisticLock) {
+		// Validate the handoff against the latest Node rather than a cached observation.
+		cached = nil
+	}
+
+	changed, err := c.nodePatcher.PatchWithOptions(
 		ctx,
 		c.Clientset.CoreV1().Nodes(),
 		nodeName,
-		c.cachedNodeForPatch(nodeName),
+		cached,
 		updateFn,
+		options...,
 	)
 	if err != nil {
 		return err
@@ -776,8 +823,17 @@ func (c *FaultQuarantineClient) UnQuarantineNodeAndRemoveAnnotations(
 	annotationKeys []string,
 	labelsToRemove []string,
 	labels map[string]string,
+	guards ...NodeCleanupGuard,
 ) error {
 	updateFn := func(node *v1.Node) error {
+		for _, guard := range guards {
+			if guard != nil {
+				if err := guard(ctx, node); err != nil {
+					return err
+				}
+			}
+		}
+
 		if len(taints) > 0 {
 			c.removeTaints(ctx, node, taints, nodename)
 		}
@@ -800,7 +856,17 @@ func (c *FaultQuarantineClient) UnQuarantineNodeAndRemoveAnnotations(
 		return nil
 	}
 
-	return c.UpdateNode(ctx, nodename, updateFn)
+	return c.updateNodeWithOptions(ctx, nodename, updateFn, cleanupPatchOptions(guards)...)
+}
+
+func cleanupPatchOptions(guards []NodeCleanupGuard) []kubeclient.NodePatchOption {
+	for _, guard := range guards {
+		if guard != nil {
+			return []kubeclient.NodePatchOption{kubeclient.OptimisticLock}
+		}
+	}
+
+	return nil
 }
 
 func (c *FaultQuarantineClient) removeLabels(

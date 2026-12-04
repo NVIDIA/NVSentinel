@@ -65,7 +65,10 @@ var (
 func TestMain(m *testing.M) {
 	var err error
 
-	testEnv = &envtest.Environment{}
+	testEnv = &envtest.Environment{
+		CRDDirectoryPaths:     []string{"../../../distros/kubernetes/nvsentinel/charts/lifecycle-manager/crds"},
+		ErrorIfCRDPathMissing: true,
+	}
 
 	testConfig, err = testEnv.Start()
 	if err != nil {

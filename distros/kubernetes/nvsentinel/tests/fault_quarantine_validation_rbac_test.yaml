@@ -1,0 +1,62 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+suite: fault-quarantine validation resource permissions
+templates:
+  - charts/fault-quarantine/templates/clusterrole.yaml
+set:
+  global.faultQuarantine.enabled: true
+tests:
+  - it: grants native validation requests create and get
+    set:
+      fault-quarantine.validation.enabled: true
+    asserts:
+      - equal:
+          path: rules[2]
+          value:
+            apiGroups: [nvsentinel.nvidia.com]
+            resources: [validationrequests]
+            verbs: [create, get]
+
+  - it: keeps custom groups create-only
+    set:
+      fault-quarantine.validation.enabled: true
+      fault-quarantine.validation.apiGroup: validation.example.com
+    asserts:
+      - equal:
+          path: rules[2]
+          value:
+            apiGroups: [validation.example.com]
+            resources: [validationrequests]
+            verbs: [create]
+
+  - it: keeps custom kinds in the native group create-only
+    set:
+      fault-quarantine.validation.enabled: true
+      fault-quarantine.validation.kind: CustomValidation
+    asserts:
+      - equal:
+          path: rules[2]
+          value:
+            apiGroups: [nvsentinel.nvidia.com]
+            resources: [customvalidations]
+            verbs: [create]
+
+  - it: grants no validation resource permissions when disabled
+    set:
+      fault-quarantine.validation.enabled: false
+    asserts:
+      - lengthEqual:
+          path: rules
+          count: 2

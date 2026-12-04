@@ -345,6 +345,72 @@ func expectAttemptFailedReadiness(vr v1alpha1.ValidationRequest, nodeNames ...st
 }
 
 var _ = Describe("Validation release readiness check", func() {
+	It("fills default tests for a preregistered hold", func() {
+		fixture := newReleaseFixture("validation-default-hold", releaseFixtureOptions{}, "validation-default-node")
+		node := getNode(ctx, fixture.nodeNames[0])
+		value, err := annotationutil.MarshalValidationSession([]annotationutil.ValidationSessionEntry{{Name: fixture.request.Name}})
+		Expect(err).NotTo(HaveOccurred())
+		if node.Annotations == nil {
+			node.Annotations = map[string]string{}
+		}
+		node.Annotations[annotationutil.ValidationSessionKey] = value
+		Expect(k8sClient.Update(ctx, &node)).To(Succeed())
+		fixture.running()
+		node = getNode(ctx, fixture.nodeNames[0])
+		entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
+		Expect(err).NotTo(HaveOccurred())
+		Expect(entries).To(Equal([]annotationutil.ValidationSessionEntry{{Name: fixture.request.Name, Tests: []string{"basic"}}}))
+		expectGateRetained(node.Name)
+	})
+
+	It("preserves a concurrent hold during metadata-only registration and release", func() {
+		fixture := newReleaseFixture("validation-hold-old", releaseFixtureOptions{}, "validation-hold-node")
+		vr := fixture.running()
+		fixture.config.Validation.Spec.SchedulingGate = nil
+		fired := false
+		fixture.client.beforePatch = func(ctx context.Context, obj client.Object) error {
+			desired, ok := obj.(*corev1.Node)
+			if fired || !ok || desired.Name != fixture.nodeNames[0] {
+				return nil
+			}
+			if _, exists := desired.Annotations[annotationutil.ValidationSessionKey]; exists {
+				return nil
+			}
+			fired = true
+			newRequest := &v1alpha1.ValidationRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "validation-hold-new"},
+				Spec: v1alpha1.ValidationRequestSpec{
+					Nodes: []v1alpha1.NodeSpec{{Name: desired.Name}}, Tests: []string{"basic"},
+				},
+			}
+			if err := k8sClient.Create(ctx, newRequest); err != nil {
+				return err
+			}
+			latest := getNode(ctx, desired.Name)
+			entries, err := annotationutil.ParseValidationSession(latest.Annotations[annotationutil.ValidationSessionKey])
+			if err != nil {
+				return err
+			}
+			entries = append(entries, annotationutil.ValidationSessionEntry{Name: newRequest.Name, Tests: []string{"basic"}})
+			value, err := annotationutil.MarshalValidationSession(entries)
+			if err != nil {
+				return err
+			}
+			latest.Annotations[annotationutil.ValidationSessionKey] = value
+			return k8sClient.Update(ctx, &latest)
+		}
+		Expect(updateObjectStatusForAllTestGroups(ctx, &vr, testSuccessCondType)).To(Succeed())
+		vr = fixture.reconcile()
+		Expect(fired).To(BeTrue())
+		Expect(vr.Status.Phase).To(Equal(v1alpha1.PhaseSucceeded))
+		node := getNode(ctx, fixture.nodeNames[0])
+		entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
+		Expect(err).NotTo(HaveOccurred())
+		Expect(entries).To(Equal([]annotationutil.ValidationSessionEntry{{Name: "validation-hold-new", Tests: []string{"basic"}}}))
+		Expect(fixture.client.conflicts).To(BeNumerically(">", 0))
+		expectGateRetained(node.Name)
+	})
+
 	DescribeTable("retains the gate and fails the request when a quarantine starts before release",
 		func(timing, annotation string) {
 			nodeName := "release-" + timing

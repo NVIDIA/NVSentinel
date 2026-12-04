@@ -44,4 +44,7 @@ rules:
   - {{ printf "%ss" (.Values.validation.kind | lower) }}
   verbs:
   - create
+{{- if and (eq .Values.validation.apiGroup "nvsentinel.nvidia.com") (eq (.Values.validation.kind | lower) "validationrequest") }}
+  - get
+{{- end }}
 {{- end }}

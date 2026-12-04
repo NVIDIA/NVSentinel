@@ -28,6 +28,7 @@ import (
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/coldstart"
+	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/metrics"
 	"github.com/nvidia/nvsentinel/store-client/pkg/client"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
@@ -234,7 +235,7 @@ func (w *EventWatcher) watchEvents(ctx context.Context) error {
 
 		if processErr := w.processEvent(ctx, event); processErr != nil {
 			var withholdErr checkpointWithholdingError
-			if errors.As(processErr, &withholdErr) {
+			if errors.As(processErr, &withholdErr) || errors.Is(processErr, common.ErrValidationRequestNotPersisted) {
 				return fmt.Errorf("live event requires replay before checkpointing: %w", processErr)
 			}
 
