@@ -86,7 +86,7 @@ Events without `node-uid` keep their current behavior.
 
 ### Safety rules
 
-1. **Only the owner's checks.** The connector accepts a clear event only for a check in the publishing agent's catalog.
+1. **Only the owner's checks.** The connector accepts a clear event only for a full identity in the publishing agent's catalog.
 2. **Only the right Node.** The node UID comes from the publisher's token, and every write tests it, so a Node replaced under the same name is never changed.
 3. **A condition is never removed while its fault is tracked,** and a condition another writer owns is never changed.
 4. **Overrides cannot quietly cancel a clear event.**
@@ -98,7 +98,7 @@ A rename retires `OldCheck`. To avoid uncordoning a broken node before `NewCheck
 
 ## Rollout
 
-1. **Consumers first.** Release the condition writer, fault-quarantine and connector changes in both connector topologies ([ADR-052](052-deployment-platform-connector.md)) Monitors publish clear events only once every consumer in both topologies enforces the UID fence: the chart turns them on one release after the consumer changes, and, on a skipped-release upgrade, only after the consumers' rollout completes.
+1. **Consumers first.** Release the condition writer, fault-quarantine and connector changes in both connector topologies ([ADR-052](052-deployment-platform-connector.md)). Monitors publish clear events only once every consumer in both topologies enforces the UID fence: the chart turns them on one release after the consumer changes, and, on a skipped-release upgrade, only after the consumers' rollout completes.
 2. **Known limitation.** A fault that the old monitor sent just before it stopped can reach storage after the clear event. The node then stays cordoned until the monitor's next start. This errs toward isolation, as today. Syslog and NIC monitors do not start with an empty check list, so removing every check of one does not clear them.
 3. **Hook deprecation.** The hook stays for one release, disabled by default and warned about when enabled, then is removed; its value keys stay as ignored aliases. It cannot conflict with clear events, because a deleted condition is never recreated.
 4. **Requirement.** Tokens must carry a node name and node UID (Kubernetes 1.30 or later; see [Platform Connectors](../platform-connectors.md)); otherwise clear events are rejected.
