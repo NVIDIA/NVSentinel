@@ -36,6 +36,7 @@ import (
 	"github.com/nvidia/nvsentinel/commons/pkg/kubeclient"
 	"github.com/nvidia/nvsentinel/commons/pkg/nodecache"
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/node-drainer/pkg/config"
 	"github.com/nvidia/nvsentinel/node-drainer/pkg/informers"
 	"github.com/nvidia/nvsentinel/node-drainer/pkg/metrics"
@@ -189,13 +190,15 @@ func initializeKubeComponents(
 		return nil, fmt.Errorf("failed to compile custom drain node selector: %w", err)
 	}
 
-	nodeFields := informers.NodeFields(customDrainNodes.LabelKeys())
+	nodeFields := informers.NodeFieldsWithRules(customDrainNodes.LabelKeys(),
+		config.NodeRuleExpressions(tomlCfg.RuleSets))
 	logNodeCacheFields(ctx, nodeFields)
 
 	informersInstance, err := initializeInformers(
 		clientSet,
 		&tomlCfg.NotReadyTimeoutMinutes,
 		tomlCfg.DrainGPUPods,
+		tomlCfg.PartialRemediationEntityTypes,
 		params.DryRun,
 		tomlCfg.SystemNamespaces,
 		nodeFields,
@@ -216,8 +219,8 @@ func initializeKubeComponents(
 // logNodeCacheFields reports which node fields the cache will keep, and warns
 // when a Node rule forces every label or reads status. Status is never cached,
 // so a rule that reads it sees an empty status. There are no Node rules until
-// rule sets are configured, so today this logs the custom-drain label keys and
-// the annotations node-drainer reads for its own use.
+// rule sets are configured, so today this logs the custom-drain label keys,
+// the state label, and the annotations node-drainer reads for its own use.
 func logNodeCacheFields(ctx context.Context, fields nodecache.Keys) {
 	for _, effect := range fields.Effects() {
 		logNodeRuleEffect(ctx, effect)
@@ -226,6 +229,7 @@ func logNodeCacheFields(ctx context.Context, fields nodecache.Keys) {
 	slog.InfoContext(ctx, "Node cache keeps the fields rules read",
 		"labels", fields.RetainedLabelNames(),
 		"annotations", fields.RetainedAnnotationNames(),
+		"ownLabels", informers.NodeLabelKeys(),
 		"ownAnnotations", informers.NodeAnnotationKeys(),
 		"spec", fields.HasNodeRule(),
 		"managedFields", fields.HasNodeRule() && !fields.PruneManagedFields(),
@@ -395,13 +399,15 @@ func initializeKubernetesClient(params InitializationParams) (kubernetes.Interfa
 
 // initializeInformers creates drain informers with an hourly resync and the configured policy label keys.
 func initializeInformers(clientset kubernetes.Interface,
-	notReadyTimeoutMinutes *int, drainGPUPods bool, dryRun bool, systemNamespaces string,
-	nodeFields nodecache.Keys, podLabelKeys ...string) (*informers.Informers, error) {
+	notReadyTimeoutMinutes *int, drainGPUPods bool, entityTypes model.PartialRemediationEntityTypes,
+	dryRun bool, systemNamespaces string, nodeFields nodecache.Keys,
+	podLabelKeys ...string) (*informers.Informers, error) {
 	return informers.NewInformers(
 		clientset,
 		time.Hour,
 		notReadyTimeoutMinutes,
 		drainGPUPods,
+		entityTypes,
 		dryRun,
 		systemNamespaces,
 		nodeFields,

@@ -47,15 +47,18 @@ GO_MODULES := \
 	health-monitors/kubernetes-object-monitor \
 	health-monitors/nvcre-certification-monitor \
 	health-monitors/nic-health-monitor \
+	health-monitors/nvhv-health-monitor \
 	platform-connectors \
 	health-events-analyzer \
 	fault-quarantine \
 	labeler \
+	nvidia-labeler \
 	node-drainer \
 	fault-remediation \
 	janitor \
 	lifecycle-manager \
 	metadata-collector \
+	pod-device-mapper \
 	event-exporter \
 	store-client \
 	commons
@@ -171,18 +174,18 @@ install-lint-tools: install-golangci-lint install-gotestsum install-gocover-cobe
 install-golangci-lint:
 	@echo "Installing golangci-lint $(GOLANGCI_LINT_VERSION)..."
 	@if command -v golangci-lint >/dev/null 2>&1; then \
-		current_version=$$(golangci-lint version 2>/dev/null | grep -o 'v[0-9]\+\.[0-9]\+\.[0-9]\+' || echo "unknown"); \
-		if [ "$$current_version" = "$(GOLANGCI_LINT_VERSION)" ]; then \
+		current_version=$$(golangci-lint version --short 2>/dev/null || echo "unknown"); \
+		if [ "v$$current_version" = "$(GOLANGCI_LINT_VERSION)" ]; then \
 			echo "golangci-lint $(GOLANGCI_LINT_VERSION) is already installed at $$(which golangci-lint)"; \
 		else \
 			existing_path=$$(which golangci-lint); \
 			install_dir=$$(dirname "$$existing_path"); \
 			echo "Current version: $$current_version at $$existing_path, installing $(GOLANGCI_LINT_VERSION) to $$install_dir..."; \
-			curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b "$$install_dir" $(GOLANGCI_LINT_VERSION); \
+			curl -sSfL https://golangci-lint.run/install.sh | sh -s -- -b "$$install_dir" $(GOLANGCI_LINT_VERSION); \
 		fi; \
 	else \
 		echo "golangci-lint not found, installing $(GOLANGCI_LINT_VERSION) to $(GOPATH)/bin..."; \
-		curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $(GOPATH)/bin $(GOLANGCI_LINT_VERSION); \
+		curl -sSfL https://golangci-lint.run/install.sh | sh -s -- -b $(GOPATH)/bin $(GOLANGCI_LINT_VERSION); \
 	fi
 	@echo "golangci-lint installation complete"
 
@@ -530,6 +533,16 @@ lint-test-metadata-collector:
 	@echo "Linting and testing metadata-collector..."
 	$(MAKE) -C metadata-collector lint-test
 
+.PHONY: lint-test-nvidia-labeler
+lint-test-nvidia-labeler:
+	@echo "Linting and testing nvidia-labeler..."
+	$(MAKE) -C nvidia-labeler lint-test
+
+.PHONY: lint-test-pod-device-mapper
+lint-test-pod-device-mapper:
+	@echo "Linting and testing pod-device-mapper..."
+	$(MAKE) -C pod-device-mapper lint-test
+
 .PHONY: lint-test-event-exporter
 lint-test-event-exporter:
 	@echo "Linting and testing event-exporter..."
@@ -550,6 +563,10 @@ kubernetes-distro-lint:
 UMBRELLA_ONLY_CHARTS := csp-health-monitor event-exporter fault-quarantine \
                        fault-remediation health-events-analyzer mongodb-store \
                        node-drainer
+
+# nvhv-health-monitor requires an NVHV image and none is published, so lint
+# renders it with a placeholder; example.invalid never resolves.
+HELM_LINT_NVHV_IMAGE := nvhv.image.repository=example.invalid/nvhv,nvhv.image.tag=lint
 
 .PHONY: helm-lint
 helm-lint:
@@ -581,10 +598,12 @@ helm-lint:
 					echo "Skipping $$chart_name (needs umbrella context)"; \
 					continue;; \
 			esac; \
+			extra=""; \
+			if [ "$$chart_name" = "nvhv-health-monitor" ]; then extra="--set $(HELM_LINT_NVHV_IMAGE)"; fi; \
 			echo "Validating chart: $$chart_name"; \
-			helm lint "$$chart_dir" -f distros/kubernetes/nvsentinel/values.yaml || exit 1; \
+			helm lint "$$chart_dir" -f distros/kubernetes/nvsentinel/values.yaml $$extra || exit 1; \
 			echo "Testing template rendering for: $$chart_name"; \
-			helm template "$$chart_name" "$$chart_dir" -f distros/kubernetes/nvsentinel/values.yaml >/dev/null || exit 1; \
+			helm template "$$chart_name" "$$chart_dir" -f distros/kubernetes/nvsentinel/values.yaml $$extra >/dev/null || exit 1; \
 			echo ""; \
 		fi; \
 	done
@@ -596,7 +615,8 @@ helm-lint:
 	@echo "Validating disabled-by-default charts with full context..."
 	helm template nvsentinel distros/kubernetes/nvsentinel \
 		$$(grep -oE 'condition: *[a-zA-Z0-9_.]+' distros/kubernetes/nvsentinel/Chart.yaml \
-			| awk '{print "--set "$$2"=true"}' | tr '\n' ' ') >/dev/null
+			| awk '{print "--set "$$2"=true"}' | tr '\n' ' ') \
+		--set $(subst nvhv.image,nvhv-health-monitor.nvhv.image,$(HELM_LINT_NVHV_IMAGE)) >/dev/null
 	@echo ""
 	@echo "✅ Parent chart, standalone-renderable component charts, and all charts with every dependency enabled validated"
 
@@ -624,6 +644,12 @@ helm-test:
 			helm unittest "$$chart_dir" || exit 1; \
 			echo ""; \
 		fi; \
+	done
+	@# Shell tests for scripts shipped in the umbrella chart (need bash and jq).
+	@for t in distros/kubernetes/nvsentinel/tests/*_test.sh; do \
+		[ -e "$$t" ] || continue; \
+		echo "Running shell test: $$t"; \
+		bash "$$t" || exit 1; \
 	done
 	@echo "✅ All Helm chart unit tests passed"
 
@@ -727,10 +753,6 @@ ko-publish: ## Build and publish all ko-based container images
 	@./scripts/buildko.sh
 
 # GPU health monitor Docker targets (special cases with DCGM versions)
-.PHONY: docker-gpu-health-monitor-dcgm3
-docker-gpu-health-monitor-dcgm3:
-	$(MAKE) -C docker build-gpu-health-monitor-dcgm3
-
 .PHONY: docker-gpu-health-monitor-dcgm4
 docker-gpu-health-monitor-dcgm4:
 	$(MAKE) -C docker build-gpu-health-monitor-dcgm4

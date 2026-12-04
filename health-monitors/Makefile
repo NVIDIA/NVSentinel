@@ -13,7 +13,8 @@ GO_HEALTH_MONITORS := \
 	csp-health-monitor \
 	kubernetes-object-monitor \
 	nvcre-certification-monitor \
-	slurm-drain-monitor
+	slurm-drain-monitor \
+	nvhv-health-monitor
 
 PYTHON_HEALTH_MONITORS := \
 	gpu-health-monitor
@@ -69,6 +70,10 @@ lint-test-nvcre-certification-monitor:
 lint-test-slurm-drain-monitor:
 	$(MAKE) -C slurm-drain-monitor lint-test
 
+.PHONY: lint-test-nvhv-health-monitor
+lint-test-nvhv-health-monitor:
+	$(MAKE) -C nvhv-health-monitor lint-test
+
 # Build targets for health monitors (delegate to module Makefiles)
 .PHONY: build-all
 build-all:
@@ -105,6 +110,10 @@ build-nvcre-certification-monitor:
 build-slurm-drain-monitor:
 	$(MAKE) -C slurm-drain-monitor build
 
+.PHONY: build-nvhv-health-monitor
+build-nvhv-health-monitor:
+	$(MAKE) -C nvhv-health-monitor build
+
 # Clean targets (delegate to module Makefiles)
 .PHONY: clean-all
 clean-all:
@@ -140,6 +149,10 @@ clean-nvcre-certification-monitor:
 .PHONY: clean-slurm-drain-monitor
 clean-slurm-drain-monitor:
 	$(MAKE) -C slurm-drain-monitor clean
+
+.PHONY: clean-nvhv-health-monitor
+clean-nvhv-health-monitor:
+	$(MAKE) -C nvhv-health-monitor clean
 
 # Help target
 .PHONY: help

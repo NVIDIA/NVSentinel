@@ -23,6 +23,7 @@ import (
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -124,6 +125,60 @@ var _ = Describe("TerminateNodeReconciler", func() {
 				}
 				return updatedTerminateNode.Status.StartTime != nil
 			}, timeout, interval).Should(BeTrue())
+		})
+	})
+
+	Context("When the node must be out of service", func() {
+		BeforeEach(func() {
+			reconciler.Config.RequireNodeOutOfService = new(true)
+		})
+
+		reconcileOnce := func() (*metav1.Condition, *metav1.Time) {
+			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: crName}})
+			Expect(err).NotTo(HaveOccurred())
+
+			var updated janitordgxcnvidiacomv1alpha1.TerminateNode
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: crName}, &updated)).To(Succeed())
+
+			return meta.FindStatusCondition(updated.Status.Conditions,
+				janitordgxcnvidiacomv1alpha1.TerminateNodeConditionSignalSent), updated.Status.CompletionTime
+		}
+
+		It("Should refuse to terminate a node that is neither cordoned nor quarantined", func() {
+			mockCSP.Server.SetTerminateFailure(fmt.Errorf("the terminate signal must not be sent"))
+
+			signalSent, completionTime := reconcileOnce()
+			Expect(signalSent).NotTo(BeNil())
+			Expect(signalSent.Status).To(Equal(metav1.ConditionFalse))
+			Expect(signalSent.Reason).To(Equal("NodeInService"))
+			Expect(completionTime).NotTo(BeNil())
+
+			// fault-remediation reads NodeTerminated, so it must report the refusal too
+			nodeTerminated := fetchNodeTerminatedCondition(crName)
+			Expect(nodeTerminated.Status).To(Equal(metav1.ConditionFalse))
+			Expect(nodeTerminated.Reason).To(Equal("NodeInService"))
+		})
+
+		It("Should terminate a cordoned node", func() {
+			node.Spec.Unschedulable = true
+			Expect(k8sClient.Update(ctx, node)).To(Succeed())
+
+			signalSent, completionTime := reconcileOnce()
+			Expect(signalSent).NotTo(BeNil())
+			Expect(signalSent.Status).To(Equal(metav1.ConditionTrue))
+
+			// The termination is in progress: the request is not complete and not failed
+			Expect(completionTime).To(BeNil())
+			Expect(fetchNodeTerminatedCondition(crName).Status).To(Equal(metav1.ConditionUnknown))
+		})
+
+		It("Should terminate a node that NVSentinel quarantined without a cordon", func() {
+			node.Annotations = map[string]string{"quarantineHealthEvent": `[{"nodeName":"n"}]`}
+			Expect(k8sClient.Update(ctx, node)).To(Succeed())
+
+			signalSent, _ := reconcileOnce()
+			Expect(signalSent).NotTo(BeNil())
+			Expect(signalSent.Status).To(Equal(metav1.ConditionTrue))
 		})
 	})
 
@@ -235,6 +290,10 @@ var _ = Describe("TerminateNodeReconciler", func() {
 				return false
 			}, timeout, interval).Should(BeTrue())
 
+			// fault-remediation reads NodeTerminated, so it must report the failure too
+			nodeTerminated := fetchNodeTerminatedCondition(crName)
+			Expect(nodeTerminated.Status).To(Equal(metav1.ConditionFalse))
+			Expect(nodeTerminated.Reason).To(Equal("Failed"))
 		})
 	})
 
@@ -545,4 +604,19 @@ func findTerminateCondition(conditions []metav1.Condition, conditionType string)
 		}
 	}
 	return nil
+}
+
+// fetchNodeTerminatedCondition reads the TerminateNode from the API server and returns its NodeTerminated condition,
+// which fault-remediation reads to tell whether the request finished.
+func fetchNodeTerminatedCondition(name string) *metav1.Condition {
+	GinkgoHelper()
+
+	var terminateNode janitordgxcnvidiacomv1alpha1.TerminateNode
+	Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name}, &terminateNode)).To(Succeed())
+
+	condition := findTerminateCondition(terminateNode.Status.Conditions,
+		janitordgxcnvidiacomv1alpha1.TerminateNodeConditionNodeTerminated)
+	Expect(condition).NotTo(BeNil())
+
+	return condition
 }

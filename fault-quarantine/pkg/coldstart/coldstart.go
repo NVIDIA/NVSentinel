@@ -24,7 +24,6 @@ import (
 	"sync"
 	"time"
 
-	multierror "github.com/hashicorp/go-multierror"
 	"github.com/nvidia/nvsentinel/commons/pkg/healthstatus"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/metrics"
@@ -86,10 +85,6 @@ func IsPermanentError(err error) bool {
 		return true
 	}
 
-	if aggregate, ok := err.(*multierror.Error); ok { //nolint:errorlint // Multierror's chain hides the current child.
-		return allPermanentErrors(aggregate.Errors)
-	}
-
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {
 		return allPermanentErrors(joined.Unwrap())
 	}
@@ -130,7 +125,8 @@ func logBreakerStoppedRecovery(ctx context.Context, progress *recoveryProgress) 
 	}
 
 	slog.ErrorContext(ctx, "Circuit breaker TRIPPED during cold-start recovery; stopping the scan. "+
-		"Unrecovered events stay unresolved and retry on the next startup", attrs...)
+		"Unrecovered events stay unresolved until the breaker is reset - "+
+		"reset procedure: docs/runbooks/circuit-breaker.md", attrs...)
 }
 
 // WithRecoveryContext marks event processing as cold-start replay. Consumers

@@ -84,7 +84,7 @@ If you build a custom health monitor, use the table below. It shows what happens
 | 14 | `quarantineOverrides` | `BehaviourOverrides` | Per-event override for quarantine behavior. See [BehaviourOverrides](#behaviouroverrides). | No override — CEL rules evaluate normally. |
 | 15 | `drainOverrides` | `BehaviourOverrides` | Per-event override for drain behavior. See [BehaviourOverrides](#behaviouroverrides). | No override — per-namespace eviction strategies apply normally. |
 | 16 | `processingStrategy` | `ProcessingStrategy` | Controls whether downstream modules are allowed to modify cluster state. See [ProcessingStrategy Enum](#processingstrategy-enum). | The platform connector normalizes `UNSPECIFIED` to `EXECUTE_REMEDIATION` at ingestion. The full remediation pipeline runs. |
-| 17 | `id` | `string` | Unique event identifier. If the monitor does not set it, the platform connector assigns it at ingestion. | The platform connector generates a UUID. No action needed from the monitor. |
+| 17 | `id` | `string` | ID that the producer of the event can set. Health monitors leave it empty, and the platform connector stores it as received. lifecycle-manager sets a UUID when the MaintenanceRequest gives none, and sets `clear-<MaintenanceRequest UID>` on the healthy event that it sends when the MaintenanceRequest is deleted. health-events-analyzer copies the `id` into the events that it derives, so it is not unique. It is not the record ID of the stored event (the MongoDB `_id` or the PostgreSQL `id`). fault-quarantine and node-drainer replace it in memory with the record ID. The quarantine annotation entries and the custom drain CR names use the record ID. | The platform connector stores the event with an empty `id`. No action needed from the monitor. |
 | 18 | `customRecommendedAction` | `string` | Free-form action name when `recommendedAction == CUSTOM`. It must not be empty, and the platform connector validates it at ingestion. It maps to a Helm-configured remediation action. | If `recommendedAction == CUSTOM` and this field is empty, the platform connector **rejects the event at ingestion**. |
 
 ---
@@ -165,7 +165,7 @@ Per-event overrides that let a health monitor bypass default pipeline behavior.
 | Field | Effect |
 |-------|--------|
 | `force = true` | With the built-in eviction, node-drainer uses `Immediate` for every pod that it drains, and ignores the configured eviction modes. It does not add pods that no `userNamespaces` entry or `podDrainPolicies` policy selects. With custom drain, node-drainer does not use this field. The drain template can pass it to the [drain plugin](./tutorials/writing-a-drain-plugin.md), which decides how to evict the pods. |
-| `skip = true` | node-drainer skips the drain entirely. It marks the `UserPodsEvictionStatus` of the event as `AlreadyDrained`, so fault-remediation proceeds immediately. |
+| `skip = true` | node-drainer skips the drain entirely. It marks the `UserPodsEvictionStatus` of the event as `AlreadyDrained`, so fault-remediation proceeds immediately. If the [state label](./state-manager.md) of the node is `quarantined`, node-drainer sets it to `drain-succeeded`. |
 
 > **Use case**: Debug and test events, for example fault-injection demos, set `drainOverrides.skip = true`. This lets them exercise the remediation pipeline without waiting for pod eviction.
 

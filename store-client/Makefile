@@ -29,12 +29,31 @@ HAS_DOCKER := 0
 include ../make/common.mk
 include ../make/go.mk
 
+# Paths for generated files (must be after common.mk to get REPO_ROOT)
+API_DIR := api/v1alpha1
+CRD_OUTPUT_DIR := $(REPO_ROOT)/distros/kubernetes/nvsentinel/charts/k8s-datastore/crds
+
+# Test setup commands for kubebuilder envtest
+# Version is centrally managed in .versions.yaml
+TEST_SETUP_COMMANDS := \
+	go install sigs.k8s.io/controller-runtime/tools/setup-envtest@$(SETUP_ENVTEST_VERSION) && \
+	eval $$(setup-envtest use --use-env -p env) &&
+
 # =============================================================================
 # DEFAULT TARGET
 # =============================================================================
 
 .PHONY: all
 all: lint-test
+
+# =============================================================================
+# CODE GENERATION TARGETS
+# =============================================================================
+
+.PHONY: generate
+generate: ## Generate the NodeHealth CRD into the Helm chart, and the DeepCopy code
+	@$(CONTROLLER_GEN) +crd:headerFile="../.github/headers/LICENSE_YAML" paths=./$(API_DIR) output:crd:dir=$(CRD_OUTPUT_DIR)
+	@$(CONTROLLER_GEN) +object:headerFile="../.github/headers/LICENSE_GO" paths=./$(API_DIR)
 
 # =============================================================================
 # MODULE HELP
