@@ -2348,6 +2348,11 @@ func TestHandleCancellationEvent_StateLabelOwnership_ClearsOnlyFaultRemediationL
 			expectRemoval: true,
 		},
 		{
+			name:          "remediation stopped",
+			label:         string(statemanager.RemediationStoppedLabelValue),
+			expectRemoval: true,
+		},
+		{
 			name:          "drain succeeded belongs to node drainer",
 			label:         string(statemanager.DrainSucceededLabelValue),
 			expectRemoval: false,
@@ -2387,6 +2392,7 @@ func TestHandleCancellationEvent_StateLabelOwnership_ClearsOnlyFaultRemediationL
 							statemanager.RemediatingLabelValue,
 							statemanager.RemediationSucceededLabelValue,
 							statemanager.RemediationFailedLabelValue,
+							statemanager.RemediationStoppedLabelValue,
 						}, expectedValues)
 
 						labelRemoved = tt.expectRemoval
