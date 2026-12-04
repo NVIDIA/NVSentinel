@@ -1334,8 +1334,9 @@ func splitIdentityAndDiagnostic(beforeRA string) (string, string) {
 
 // shortIdentityUUIDLen is how many characters of a GPU_UUID value an entry keeps
 // when it is shrunk to make room. A healthy event with the complete UUID still
-// matches the shortened token by its prefix, and the entry's other entities must
-// match too; the shortened UUID preserves the token used by deduplication.
+// matches the shortened token by its prefix, and every other entity of the event
+// must also be in the entry; the shortened UUID preserves the token used by
+// deduplication.
 const shortIdentityUUIDLen = 8
 
 // shortenIdentityForSpace rewrites a complete entry to the shortest form that a
