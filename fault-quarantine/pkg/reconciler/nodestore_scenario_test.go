@@ -37,6 +37,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
@@ -580,8 +581,36 @@ func scenarioLiveNode(node string) *corev1.Node {
 	return n
 }
 
+// scenarioRequested reports whether a ValidationRequest names node. A failed list counts as no request, so a condition
+// function can call it. A check on the goroutine of the test lists again with listValidationRequestTests.
+func scenarioRequested(node string) bool {
+	list, err := e2eTestDynamicClient.Resource(validationRequestGVR).List(e2eTestContext, metav1.ListOptions{})
+	if err != nil {
+		return false
+	}
+
+	for _, item := range list.Items {
+		nodes, found, err := unstructured.NestedSlice(item.Object, "spec", "nodes")
+		if err != nil || !found {
+			continue
+		}
+
+		if slices.ContainsFunc(nodes, func(n any) bool {
+			named, ok := n.(map[string]any)
+
+			return ok && named["name"] == node
+		}) {
+			return true
+		}
+	}
+
+	return false
+}
+
 // scenarioObject reads the NodeHealth object of node from the API server. It returns nil when the object is not
-// there. It reports another error with t.Errorf, so that a condition function can call it.
+// there. It reports another error with t.Errorf, so that a condition function can call it. A condition function can
+// still run after its require.Eventually timed out and the test returned. The end of the test cancels t.Context()
+// first, so a read that fails after that reports nothing.
 func scenarioObject(t *testing.T, s *nodeStoreScenario, node string) *v1alpha1.NodeHealth {
 	t.Helper()
 
@@ -592,7 +621,9 @@ func scenarioObject(t *testing.T, s *nodeStoreScenario, node string) *v1alpha1.N
 	case apierrors.IsNotFound(err):
 		return nil
 	case err != nil:
-		t.Errorf("read the NodeHealth object of node %s: %v", node, err)
+		if t.Context().Err() == nil {
+			t.Errorf("read the NodeHealth object of node %s: %v", node, err)
+		}
 
 		return nil
 	}
@@ -832,8 +863,9 @@ func (f *scenarioFaults) wrap(next http.RoundTripper) http.RoundTripper {
 			return scenarioErrorResponse(req, http.StatusInternalServerError)
 		}
 
+		// Only an update that the API server applied can lose its reply, so a refused update keeps its answer.
 		resp, err := next.RoundTrip(req)
-		if err != nil || !scenarioTake(&f.drop) {
+		if err != nil || resp.StatusCode/100 != 2 || !scenarioTake(&f.drop) {
 			return resp, err
 		}
 

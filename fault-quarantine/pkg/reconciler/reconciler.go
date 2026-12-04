@@ -2049,18 +2049,19 @@ func (r *Reconciler) addEventToAnnotation(
 	event *protos.HealthEvent,
 ) error {
 	updateFn := func(node *corev1.Node) error {
-		return r.addEventToNodeAnnotation(ctx, node, event)
+		return r.addEventToNodeAnnotation(ctx, node, event, nil)
 	}
 
 	return r.k8sClient.UpdateNode(ctx, event.NodeName, updateFn)
 }
 
 // addEventToNodeAnnotation adds or updates a health event in the quarantine annotation of node, which an UpdateNode
-// mutator holds.
+// mutator holds. newer is nil in database mode. See joinFilter.
 func (r *Reconciler) addEventToNodeAnnotation(
 	ctx context.Context,
 	node *corev1.Node,
 	event *protos.HealthEvent,
+	newer func(entry *protos.HealthEvent) bool,
 ) error {
 	if node.Annotations == nil {
 		node.Annotations = make(map[string]string)
@@ -2085,7 +2086,7 @@ func (r *Reconciler) addEventToNodeAnnotation(
 		}
 	}
 
-	added := healthEventsMap.AddOrUpdateEventFiltered(event, recoveryEffectFilter(ctx))
+	added := healthEventsMap.AddOrUpdateEventFiltered(event, joinFilter(ctx, healthEventsMap, event, newer))
 	if !added {
 		slog.DebugContext(ctx, "Event already exists for node, no annotation update needed", "node", event.NodeName)
 
@@ -2106,6 +2107,28 @@ func (r *Reconciler) addEventToNodeAnnotation(
 	// annotation, we evaluate if we need to also update the quarantineValidationHealthEvent annotation if this
 	// subsequent unhealthy event requires post-remediation validation tests.
 	return r.updateValidationAnnotation(ctx, node.Annotations, event)
+}
+
+// joinFilter returns the filter of the keys of event that a join adds to held. In Kubernetes mode, an entry with
+// another action keeps its key when newer accepts it, so an older fault does not take the key from a newer one
+// (ADR-067 step 2). newer is nil in database mode, which keeps only the filter of a cold start.
+func joinFilter(
+	ctx context.Context,
+	held *healthEventsAnnotation.HealthEventsAnnotationMap,
+	event *protos.HealthEvent,
+	newer func(entry *protos.HealthEvent) bool,
+) func(healthEventsAnnotation.HealthEventKey) bool {
+	recovered := recoveryEffectFilter(ctx)
+	if newer == nil {
+		return recovered
+	}
+
+	return func(key healthEventsAnnotation.HealthEventKey) bool {
+		entry, ok := held.Events[key]
+		kept := ok && entry.GetRecommendedAction() != event.GetRecommendedAction() && newer(entry)
+
+		return recovered(key) && !kept
+	}
 }
 
 // updateValidationAnnotation adds or updates a HealthEvent to the node's quarantineValidationHealthEvent if

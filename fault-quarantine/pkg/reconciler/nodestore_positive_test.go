@@ -34,6 +34,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -672,12 +674,45 @@ func TestNodeStoreLoop_OperatorRemovesTheAnnotation_RecordsReleasedThenQuarantin
 	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioQuarantined(1, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "the fault quarantines the node")
 
+	// The watch starts before the change, so it gets each write of the section in order.
+	object := scenarioObject(t, s, node)
+	require.NotNil(t, object)
+
+	w, err := e2eTestDynamicClient.Resource(scenarioNodeHealths).Watch(ctx, metav1.ListOptions{
+		FieldSelector: "metadata.name=" + node, ResourceVersion: object.ResourceVersion,
+	})
+	require.NoError(t, err)
+
+	defer w.Stop()
+
 	updateTestNode(ctx, t, node, func(n *corev1.Node) {
 		delete(n.Annotations, common.QuarantineHealthEventAnnotationKey)
 	})
 
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioQuarantined(2, 0)),
-		eventuallyTimeout, eventuallyPollInterval, "fault-quarantine records Released and then starts session 2")
+	want := []v1alpha1.FaultQuarantineStatus{scenarioReleased(1, 0), scenarioQuarantined(2, 0)}
+
+	var sections []v1alpha1.FaultQuarantineStatus
+
+	for event := range w.ResultChan() { // the end of ctx closes the channel
+		u, ok := event.Object.(*unstructured.Unstructured)
+		if !ok {
+			continue
+		}
+
+		var nh v1alpha1.NodeHealth
+		require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(u.UnstructuredContent(), &nh))
+
+		section := nh.Status.FaultQuarantine
+		if section != nil && (len(sections) == 0 || sections[len(sections)-1] != *section) {
+			sections = append(sections, *section)
+		}
+
+		if len(sections) > 0 && sections[len(sections)-1] == want[1] {
+			break
+		}
+	}
+
+	require.Equal(t, want, sections, "fault-quarantine records Released and then starts session 2")
 
 	n := getTestNode(ctx, t, node)
 	assert.True(t, n.Spec.Unschedulable)

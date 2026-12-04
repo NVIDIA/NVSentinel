@@ -554,6 +554,62 @@ func TestCandidatesOf_Faults_AboveReportAgainUpToAndNotHeld(t *testing.T) {
 	})
 }
 
+// An older fault that joins does not take a key from a newer entry of the object with another action, as in
+// candidatesOf (ADR-067 step 2). It still adds its other keys. An older entry, and each entry in database mode, gets
+// the action of the fault.
+func TestAddEventToNodeAnnotation_NewerEntryWithAnotherAction_KeepsItsKey(t *testing.T) {
+	// The fault at seq 6 is the XID 48 with the GPU_UUID, so it has the key of GPU 0 and the key of its GPU_UUID.
+	fault := unitFault(6, unitEvent("", protos.RecommendedAction_RESTART_VM, "GPU-1234")).Event
+	// reset returns an entry of the key of GPU 0 at seq, with another action than the fault.
+	reset := func(seq datastore.OrderKey) *protos.HealthEvent {
+		return unitFault(seq, unitEvent("", protos.RecommendedAction_COMPONENT_RESET, "")).Event
+	}
+	view := unitView(9, nil)
+
+	tests := []struct {
+		name    string
+		stored  *protos.HealthEvent
+		newer   func(*protos.HealthEvent) bool
+		wantGPU string // the event ID of the key of GPU 0 after the join
+	}{
+		{
+			name:    "a newer entry of the object keeps its key",
+			stored:  reset(8),
+			newer:   atLeastAsNew(view, 6),
+			wantGPU: unitID(unitObjectUID, 8),
+		},
+		{
+			name:    "an older entry of the object gets the fault",
+			stored:  reset(4),
+			newer:   atLeastAsNew(view, 6),
+			wantGPU: unitID(unitObjectUID, 6),
+		},
+		{
+			name:    "database mode replaces a newer entry",
+			stored:  reset(8),
+			wantGPU: unitID(unitObjectUID, 6),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			n := unitNode(t, []*protos.HealthEvent{tt.stored}, nil)
+
+			require.NoError(t, (&Reconciler{}).addEventToNodeAnnotation(t.Context(), n, fault, tt.newer))
+
+			held, err := informer.ParseHealthEventsAnnotation(n.Annotations[common.QuarantineHealthEventAnnotationKey])
+			require.NoError(t, err)
+
+			ids := map[string]string{}
+			for key, entry := range held.Events {
+				ids[key.EntityType] = entry.GetId()
+			}
+
+			assert.Equal(t, map[string]string{"GPU": tt.wantGPU, "GPU_UUID": fault.GetId()}, ids)
+		})
+	}
+}
+
 func TestReleasable_AnnotationAndView_NeedEvidence(t *testing.T) {
 	tests := []struct {
 		name    string

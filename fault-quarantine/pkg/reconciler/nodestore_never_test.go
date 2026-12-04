@@ -26,7 +26,6 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
@@ -779,32 +778,6 @@ func TestNodeStoreLoop_PartialOrForeignDrain_NeverCreatesValidationRequest(t *te
 		},
 	}
 
-	// requested reports whether a ValidationRequest names node. A failed list counts as no request, and the check
-	// after the release lists again with require.
-	requested := func(node string) bool {
-		list, err := e2eTestDynamicClient.Resource(validationRequestGVR).List(e2eTestContext, metav1.ListOptions{})
-		if err != nil {
-			return false
-		}
-
-		for _, item := range list.Items {
-			nodes, found, err := unstructured.NestedSlice(item.Object, "spec", "nodes")
-			if err != nil || !found {
-				continue
-			}
-
-			if slices.ContainsFunc(nodes, func(n any) bool {
-				named, ok := n.(map[string]any)
-
-				return ok && named["name"] == node
-			}) {
-				return true
-			}
-		}
-
-		return false
-	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			node := scenarioNode(t, "drain")
@@ -827,12 +800,12 @@ func TestNodeStoreLoop_PartialOrForeignDrain_NeverCreatesValidationRequest(t *te
 
 			// A new API server answers the first list after about one second. This check sends that list, so each
 			// check of the require.Never below ends in time.
-			require.False(t, requested(node), "no ValidationRequest must exist before the clear")
+			require.False(t, scenarioRequested(node), "no ValidationRequest must exist before the clear")
 
 			s.apply(t, scenarioHealthy(node))
 			scenarioWaitReleased(t, s, node)
 
-			require.Never(t, func() bool { return requested(node) },
+			require.Never(t, func() bool { return scenarioRequested(node) },
 				neverTimeout, neverPollInterval, "the release must not create a ValidationRequest")
 			require.Empty(t, listValidationRequestTests(t.Context(), t, node))
 		})
