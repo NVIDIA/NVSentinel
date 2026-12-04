@@ -49,6 +49,7 @@ if [ ! -f go.work ]; then
     ./health-monitors/kubernetes-object-monitor \
     ./health-monitors/nvcre-certification-monitor \
     ./health-monitors/nic-health-monitor \
+    ./health-monitors/nvhv-health-monitor \
     ./janitor \
     ./janitor-provider \
     ./labeler \
@@ -72,6 +73,7 @@ ko build "${KO_FLAGS[@]}" \
   ./health-monitors/kubernetes-object-monitor \
   ./health-monitors/nvcre-certification-monitor \
   ./health-monitors/nic-health-monitor \
+  ./health-monitors/nvhv-health-monitor \
   ./janitor \
   ./janitor-provider \
   ./labeler \

@@ -31,6 +31,18 @@ tests:
       - failedTemplate:
           errorPattern: "labeler.nvidiaLabeler.enabled is false, but these components are enabled: global.nicHealthMonitor.enabled\\."
 
+  - it: refuses to turn off nvidia-labeler while the NVHV health monitor is enabled
+    set:
+      labeler.nvidiaLabeler.enabled: false
+      global.gpuHealthMonitor.enabled: false
+      global.syslogHealthMonitor.enabled: false
+      global.nicHealthMonitor.enabled: false
+      global.metadataCollector.enabled: false
+      global.nvhvHealthMonitor.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "labeler.nvidiaLabeler.enabled is false, but these components are enabled: global.nvhvHealthMonitor.enabled\\."
+
   - it: lists every enabled reader
     set:
       labeler.nvidiaLabeler.enabled: false
@@ -44,6 +56,7 @@ tests:
       global.gpuHealthMonitor.enabled: false
       global.syslogHealthMonitor.enabled: false
       global.nicHealthMonitor.enabled: false
+      global.nvhvHealthMonitor.enabled: false
       global.metadataCollector.enabled: false
     asserts:
       - notFailedTemplate: {}

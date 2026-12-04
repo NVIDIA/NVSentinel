@@ -330,6 +330,12 @@ global:
   nvcreCertificationMonitor:
     enabled: false
 
+  # NVHV Health Monitor - runs NVHV (Health Validation) as a sidecar on each GPU
+  # node and publishes the faults in its verdicts as health events
+  # Requires: an NVHV image that you build (see nvhv-health-monitor.nvhv.image)
+  nvhvHealthMonitor:
+    enabled: false
+
 ################################################################################
 # PLATFORM CONNECTOR CONFIGURATION
 #
@@ -813,6 +819,21 @@ fault-quarantine:
       cordon:
         shouldCordon: true
 
+    # Example rule 8: Quarantine nodes with fatal NVHV health monitor events.
+    - enabled: true
+      version: "1"
+      name: "NVHV health monitor fatal error ruleset"
+      match:
+        all:
+          - kind: "HealthEvent"
+            expression: "event.agent == 'nvhv-health-monitor' && event.isFatal == true"
+          - kind: "Node"
+            expression: |
+              !('k8saas.nvidia.com/ManagedByNVSentinel' in node.metadata.labels && node.metadata.labels['k8saas.nvidia.com/ManagedByNVSentinel'] == "false") &&
+              !('nvsentinel.dgxc.nvidia.com/managed' in node.metadata.labels && node.metadata.labels['nvsentinel.dgxc.nvidia.com/managed'] == "false")
+      cordon:
+        shouldCordon: true
+
 ################################################################################
 # NODE-DRAINER MODULE CONFIGURATION
 #
@@ -1215,6 +1236,108 @@ nvcre-certification-monitor:
 
   # Where health events go: socket or deployment. See docs/configuration/platform-connectors.md.
   publishTo: socket
+
+################################################################################
+# NVHV-HEALTH-MONITOR CONFIGURATION
+#
+# Runs NVHV (`health-validation serve`, loopback only) as a sidecar on each GPU
+# node, polls its verdict and publishes each fault as a health event. Enabled
+# with global.nvhvHealthMonitor.enabled. The DCGM hostengine address comes from
+# global.dcgm.
+################################################################################
+nvhv-health-monitor:
+  # Monitor image
+  image:
+    repository: ghcr.io/nvidia/nvsentinel/nvhv-health-monitor
+    pullPolicy: IfNotPresent
+    tag: ""
+
+  nvhv:
+    # NVHV image, required. Neither NVSentinel nor NVHV publishes one; the
+    # image that NVHV's own build produces has neither of these, so the image
+    # you build must add them:
+    # - journalctl (systemd 236 or later), to read Xid and link-flap events from
+    #   the host journal
+    # - the DCGM 4 client library (libdcgm.so.4), matching the cluster's
+    #   hostengine
+    image:
+      repository: ""
+      tag: ""
+      pullPolicy: IfNotPresent
+    command: ["/health-validation"]
+    # Loopback port of NVHV's verdict API. With global.dcgm.mode
+    # external-hostengine the pod uses host networking, so this port must be
+    # free on the node.
+    port: 8080
+    # Root without capabilities: the host journal files are owned by root
+    securityContext:
+      runAsUser: 0
+      allowPrivilegeEscalation: false
+      seccompProfile:
+        type: RuntimeDefault
+      capabilities:
+        drop: ["ALL"]
+    # Host directories that hold the journal, mounted read-only at the same path
+    # (type Directory, never created). /etc/machine-id is mounted too.
+    journalHostPaths:
+      - /var/log
+      - /run/log
+    resources:
+      limits:
+        cpu: "1"
+        memory: 1Gi
+      requests:
+        cpu: 100m
+        memory: 256Mi
+
+  # How often the monitor asks NVHV for a verdict
+  pollInterval: 15s
+
+  # How long NVHV may stay unreachable before NVHVUnreachable is sent
+  unreachableThreshold: 5m
+
+  # How long a kind of check may keep failing to collect its data, while NVHV
+  # answers, before NVHV<KIND>CollectionFailure is sent
+  collectionFailureThreshold: 5m
+
+  # STORE_ONLY (default) records the events; EXECUTE_REMEDIATION lets NVSentinel
+  # act on them. Faults get no healthy event, so with EXECUTE_REMEDIATION a
+  # cordoned node stays cordoned until something else uncordons it.
+  processingStrategy: STORE_ONLY
+
+  # Where health events go: socket or deployment. See docs/configuration/platform-connectors.md.
+  publishTo: socket
+
+  # Host directory of the state file: the Xid window position and the raised
+  # outage events, so a restarted monitor continues from them
+  stateHostPath: /var/lib/nvsentinel/nvhv-health-monitor
+
+  logLevel: info
+
+  resources:
+    limits:
+      cpu: 500m
+      memory: 512Mi
+    requests:
+      cpu: 50m
+      memory: 128Mi
+
+  # NVIDIA runtime class for NVML. Ignored when global.gpuDraEnabled is true:
+  # NVHV then holds a DRA admin-access claim on the node's GPUs.
+  runtimeClassName: nvidia
+
+  podAnnotations: {}
+  nodeSelector: {}
+  # {} uses the default: a required rule on nvidia.com/gpu.deploy.client, so the
+  # pod leaves the node while the GPU Operator pauses GPU clients
+  affinity: {}
+  tolerations: []
+  priorityClassName: ""
+
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 5%
 
 ################################################################################
 # GPU-HEALTH-MONITOR CONFIGURATION
@@ -1660,6 +1783,8 @@ janitor:
     # Manual mode - when true, controllers don't send actual reboot/terminate signals
     # Useful for testing without affecting infrastructure
     # Controllers will create/update resources but won't call cloud provider APIs
+    # A controller inherits this unless it sets its own manualMode under
+    # controllers.<name>.manualMode, which overrides it for that controller alone
     manualMode: false
     
     # HTTP port for runtime configuration endpoint

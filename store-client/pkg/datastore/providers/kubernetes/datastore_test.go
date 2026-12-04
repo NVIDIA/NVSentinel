@@ -16,13 +16,18 @@ package kubernetes
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/client-go/rest"
 
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/store-client/api/v1alpha1"
@@ -132,6 +137,7 @@ func TestCheckCRD_InstalledCRD_ChecksTheSectionOfPath(t *testing.T) {
 func TestCheckCRD_CopyOfChartCRD_FailsOnlyForMissingFieldOrUnservedVersion(t *testing.T) {
 	tests := []struct {
 		name    string
+		path    []string // nil checks spec
 		edit    func(crd *apiextensionsv1.CustomResourceDefinition)
 		wantErr string
 	}{
@@ -143,6 +149,9 @@ func TestCheckCRD_CopyOfChartCRD_FailsOnlyForMissingFieldOrUnservedVersion(t *te
 			}},
 		{name: "version not served", wantErr: "does not serve version v1alpha1",
 			edit: func(crd *apiextensionsv1.CustomResourceDefinition) { crd.Spec.Versions[0].Served = false }},
+		// The node store of fault-quarantine checks its section when Watch starts.
+		{name: "fault-quarantine state missing", path: []string{"status", "faultQuarantine"},
+			wantErr: "no field status.faultQuarantine.state", edit: dropQuarantineState},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -150,7 +159,12 @@ func TestCheckCRD_CopyOfChartCRD_FailsOnlyForMissingFieldOrUnservedVersion(t *te
 			require.NoError(t, err)
 			tt.edit(crd)
 
-			err = checkCRD(crd, "spec")
+			path := tt.path
+			if path == nil {
+				path = []string{"spec"}
+			}
+
+			err = checkCRD(crd, path...)
 			if tt.wantErr == "" {
 				assert.NoError(t, err)
 			} else {
@@ -158,6 +172,13 @@ func TestCheckCRD_CopyOfChartCRD_FailsOnlyForMissingFieldOrUnservedVersion(t *te
 			}
 		})
 	}
+}
+
+// dropQuarantineState removes state from the section of fault-quarantine in crd, as in a CRD that has no field
+// for a value that fault-quarantine writes.
+func dropQuarantineState(crd *apiextensionsv1.CustomResourceDefinition) {
+	status := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["status"]
+	delete(status.Properties["faultQuarantine"].Properties, "state")
 }
 
 // itemSchemas returns the schemas of a device entry and of a fault in the first version of crd. A change to them
@@ -205,7 +226,8 @@ func TestMissingFields_SchemaOfSpec_ReturnsPathOfEachMissingField(t *testing.T) 
 	}
 }
 
-// Ping and Close succeed. The provider keeps no event history, and its NodeStore is not implemented yet.
+// Ping and Close succeed. The provider keeps no event history, and View of its NodeStore fails until Watch
+// returns.
 func TestDataStore_EachMethod_ReturnsItsDocumentedError(t *testing.T) {
 	ds := &DataStore{client: testClient}
 	store := ds.HealthEventStore()
@@ -238,8 +260,8 @@ func TestDataStore_EachMethod_ReturnsItsDocumentedError(t *testing.T) {
 				return nil
 			})
 		}},
-		{name: "NodeStore View", want: datastore.ErrNodeStoreUnsupported, call: func(ctx context.Context) error {
-			_, err := ds.NodeStore().View(ctx, "node")
+		{name: "NodeStore View", want: datastore.ErrNotSynced, call: func(ctx context.Context) error {
+			_, err := ds.NodeStore(datastore.ConsumerFaultQuarantine).View(ctx, "node")
 			return err
 		}},
 	}
@@ -251,6 +273,72 @@ func TestDataStore_EachMethod_ReturnsItsDocumentedError(t *testing.T) {
 			} else {
 				assert.ErrorIs(t, err, tt.want)
 			}
+		})
+	}
+}
+
+// The module passes its Kubernetes client configuration, with its QPS, burst and audit log. The provider never
+// loads another configuration.
+func TestNewKubernetesDataStore_NoRESTConfig_ReturnsError(t *testing.T) {
+	ds, err := NewKubernetesDataStore(t.Context(), datastore.DataStoreConfig{Provider: datastore.ProviderKubernetes})
+	require.ErrorContains(t, err, "needs DataStoreConfig.RESTConfig")
+	assert.Nil(t, ds)
+}
+
+// API discovery ignores ctx. The datastore maps NodeHealth and its CRD without discovery, so Watch returns when ctx
+// ends, also while the API server answers nothing but the CRD.
+func TestWatch_APIServerStalls_ReturnsWhenCtxEnds(t *testing.T) {
+	crd, err := chartCRDWithFutureFields()
+	require.NoError(t, err)
+
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/"+CRDName {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(crd)
+
+			return
+		}
+
+		select { // discovery, the list and the watch get no answer
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer server.Close()
+	defer close(release) // runs first, so that Close does not wait for a request that hangs
+
+	ds, err := NewKubernetesDataStore(t.Context(), datastore.DataStoreConfig{RESTConfig: &rest.Config{Host: server.URL}})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := ds.NodeStore(datastore.ConsumerFaultQuarantine).Watch(ctx)
+		done <- err
+	}()
+
+	require.Eventually(t, func() bool { return len(done) > 0 }, 10*time.Second, 10*time.Millisecond,
+		"Watch waited for the API server after ctx ended")
+	require.ErrorIs(t, <-done, context.DeadlineExceeded)
+}
+
+// The provider implements the NodeStore of fault-quarantine only.
+func TestNodeStore_OtherConsumer_IsUnsupported(t *testing.T) {
+	ds := &DataStore{client: testClient, config: testConfig}
+
+	for _, consumer := range []datastore.Consumer{"node-drainer", "fault-remediation", "unknown"} {
+		t.Run(string(consumer), func(t *testing.T) {
+			store := ds.NodeStore(consumer)
+
+			_, err := store.Watch(t.Context())
+			require.ErrorIs(t, err, datastore.ErrNodeStoreUnsupported)
+
+			_, err = store.View(t.Context(), "node")
+			require.ErrorIs(t, err, datastore.ErrNodeStoreUnsupported)
 		})
 	}
 }
