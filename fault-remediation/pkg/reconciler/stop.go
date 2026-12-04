@@ -175,9 +175,10 @@ func (r *FaultRemediationReconciler) readNodeForRuleSets(
 }
 
 // executeStop carries out a recorded stop. As for an event that gets a CR, the quarantine must
-// still hold the event, and the log collector runs first. The label moves to remediation-stopped,
-// and the event is closed as not remediated. The stop records no remediation attempt. A failed
-// write leaves the event open, and the retry restores the stop.
+// still hold the event, and the log collector runs first, unless an earlier stop of the session
+// already ran it. The label moves for the stop (see markRemediationStopped), and the event is
+// closed as not remediated. The stop records no remediation attempt. A failed write leaves the
+// event open, and the retry restores the stop.
 func (r *FaultRemediationReconciler) executeStop(
 	ctx context.Context,
 	healthEventWithStatus *events.HealthEventDoc,
@@ -201,7 +202,7 @@ func (r *FaultRemediationReconciler) executeStop(
 		return res, err
 	}
 
-	result, err := r.runLogCollector(ctx, healthEventWithStatus.HealthEvent, healthEventWithStatus.ID)
+	result, err := r.runLogCollectorForStop(ctx, healthEventWithStatus)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("error running log collector: %w", err)
 	}
@@ -210,7 +211,7 @@ func (r *FaultRemediationReconciler) executeStop(
 		return result, nil
 	}
 
-	if err := r.markRemediationStopped(ctx, nodeName); err != nil {
+	if err := r.markRemediationStopped(ctx, nodeName, healthEventStore); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -228,12 +229,77 @@ func (r *FaultRemediationReconciler) executeStop(
 	return r.markProcessedOrError(ctx, watcherInstance, eventWithToken, nodeName)
 }
 
-// markRemediationStopped sets the state label to remediation-stopped when it is drain-succeeded or
-// already remediation-stopped. Any other value stays, so a remediation that another event of the
-// session started keeps its label. A deleted node has no label to move. An error after the label
-// was written reports an unexpected transition, so the event goes on. Only a write that did not
-// land is retried.
-func (r *FaultRemediationReconciler) markRemediationStopped(ctx context.Context, nodeName string) error {
+// runLogCollectorForStop runs the log collector for a stop, unless the node already reads
+// remediation-stopped. An earlier stop of the session ran the collector before it set that label.
+// Nothing remediates a stopped node, so its fault can keep firing, and a collector for each new
+// event only adds one Job per event, as tryStopIfAlreadyCapped describes for a capped group. A
+// failed read runs the collector.
+func (r *FaultRemediationReconciler) runLogCollectorForStop(
+	ctx context.Context,
+	healthEventWithStatus *events.HealthEventDoc,
+) (ctrl.Result, error) {
+	healthEvent := healthEventWithStatus.HealthEvent
+
+	if r.Config.EnableLogCollector {
+		node, err := r.readLiveNode(ctx, healthEvent.NodeName)
+		if err != nil {
+			slog.WarnContext(ctx, "Failed to read the node state label before log collection, running the collector",
+				"node", healthEvent.NodeName,
+				"error", err)
+		} else if currentNodeStateLabel(node) == string(statemanager.RemediationStoppedLabelValue) {
+			slog.InfoContext(ctx, "Node already reads remediation-stopped, skipping the log collector",
+				"node", healthEvent.NodeName)
+
+			return ctrl.Result{}, nil
+		}
+	}
+
+	return r.runLogCollector(ctx, healthEvent, healthEventWithStatus.ID)
+}
+
+// markRemediationStopped moves the state label for a stop. From drain-succeeded or
+// remediation-stopped, it moves to remediation-stopped. remediation-succeeded and
+// remediation-failed are the outcome of another event of the session. That event may have
+// recovered before this stop, and the label computed at its recovery did not count this stop, so
+// the label is computed again from the active failures, as for a partial recovery. Any other value
+// stays, so a remediation that another event started keeps its label. A deleted node has no label
+// to move.
+func (r *FaultRemediationReconciler) markRemediationStopped(
+	ctx context.Context,
+	nodeName string,
+	healthEventStore datastore.HealthEventStore,
+) error {
+	remediationState, node, err := r.annotationManager.GetRemediationState(ctx, nodeName)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+
+		recordStopError(ctx, nodeName, "get_remediation_state_error", err)
+
+		return fmt.Errorf("failed to read node %s for the stop label: %w", nodeName, err)
+	}
+
+	switch currentNodeStateLabel(node) {
+	case string(statemanager.RemediationSucceededLabelValue), string(statemanager.RemediationFailedLabelValue):
+		if err := r.reconcilePartialRecoveryLabel(ctx, nodeName, node, remediationState,
+			healthEventStore); err != nil {
+			recordStopError(ctx, nodeName, "label_recompute_error", err)
+
+			return err
+		}
+
+		return nil
+	default:
+		return r.moveLabelToStopped(ctx, nodeName)
+	}
+}
+
+// moveLabelToStopped sets the state label to remediation-stopped when it is drain-succeeded or
+// already remediation-stopped. Any other value stays. A deleted node has no label to move. An error
+// after the label was written reports an unexpected transition, so the event goes on. Only a write
+// that did not land is retried.
+func (r *FaultRemediationReconciler) moveLabelToStopped(ctx context.Context, nodeName string) error {
 	nodeModified, err := r.Config.StateManager.UpdateNVSentinelStateNodeLabelIfMatch(ctx, nodeName,
 		statemanager.RemediationStoppedLabelValue,
 		statemanager.DrainSucceededLabelValue, statemanager.RemediationStoppedLabelValue)

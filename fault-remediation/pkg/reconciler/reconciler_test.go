@@ -2419,7 +2419,7 @@ func TestHandleCancellationEvent_StateLabelOwnership_ClearsOnlyFaultRemediationL
 			}
 
 			result, err := r.handleCancellationEvent(
-				ctx, nodeName, model.UnQuarantined, mockWatcher, eventWithToken, mockStore)
+				ctx, nodeName, model.UnQuarantined, mockWatcher, eventWithToken, mockStore, false)
 
 			assert.NoError(t, err)
 			assert.True(t, result.IsZero())
@@ -3487,7 +3487,7 @@ func TestDeletedNodeCancellationEventMarkedTerminal(t *testing.T) {
 	}
 
 	result, err := r.handleCancellationEvent(
-		ctx, nodeName, model.Cancelled, mockWatcher, eventWithToken, mockStore)
+		ctx, nodeName, model.Cancelled, mockWatcher, eventWithToken, mockStore, false)
 	assert.NoError(t, err)
 	assert.True(t, result.IsZero())
 	assert.True(t, updated, "expected faultRemediated=true to be written")

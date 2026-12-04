@@ -23,6 +23,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -88,6 +90,36 @@ func newStopTestStore() *stopTestStore {
 	return store
 }
 
+// serveStatuses answers the reads of an event status by ID. others holds the status of the other
+// events of the session. An event that the reconciler wrote to reads back what it wrote.
+func (s *stopTestStore) serveStatuses(others map[string]datastore.HealthEventStatus) {
+	s.FindHealthEventsByQueryFn = func(_ context.Context,
+		builder datastore.QueryBuilder) ([]datastore.HealthEventWithStatus, error) {
+		id, isIDQuery := documentIDFromQuery(builder)
+		if !isIDQuery {
+			return nil, nil
+		}
+
+		status, found := others[id]
+
+		if decision, written := s.decisions[id]; written {
+			status.RemediationDecision = &decision
+			found = true
+		}
+
+		if remediated, written := s.remediated[id]; written {
+			status.FaultRemediated = &remediated
+			found = true
+		}
+
+		if !found {
+			return nil, nil
+		}
+
+		return []datastore.HealthEventWithStatus{{HealthEventStatus: status}}, nil
+	}
+}
+
 // newStopReconciler builds a reconciler with the given rule sets compiled, as the initializer does.
 func newStopReconciler(t *testing.T, maxAttempts int, enableLogCollector bool,
 	ruleSets ...config.RemediationRuleSet) (*FaultRemediationReconciler, *MockChangeStreamWatcher, *stopTestStore) {
@@ -130,6 +162,59 @@ func prepareStopNode(ctx context.Context, t *testing.T, r *FaultRemediationRecon
 		require.NoError(t, testClient.CoreV1().Nodes().Delete(context.Background(), nodeName, metav1.DeleteOptions{}))
 	})
 	applyQuarantineLabels(ctx, t, r, nodeName)
+}
+
+// prepareStopNodeHolding is prepareStopNode with a quarantine that holds the events with the given
+// IDs, so the label computed from the active failures reads the status of each event.
+func prepareStopNodeHolding(ctx context.Context, t *testing.T, r *FaultRemediationReconciler, nodeName string,
+	nodeLabels map[string]string, eventIDs ...string) {
+	t.Helper()
+
+	activeEvents := make([]*protos.HealthEvent, 0, len(eventIDs))
+	for _, id := range eventIDs {
+		activeEvents = append(activeEvents,
+			testAnnotationHealthEvent(id, nodeName, protos.RecommendedAction_RESTART_BM, "GPU-"+id))
+	}
+
+	createTestNode(ctx, nodeName, quarantineAnnotationForTest(t, activeEvents...), nodeLabels)
+	t.Cleanup(func() {
+		require.NoError(t, testClient.CoreV1().Nodes().Delete(context.Background(), nodeName, metav1.DeleteOptions{}))
+	})
+	applyQuarantineLabels(ctx, t, r, nodeName)
+}
+
+// moveNodeLabel moves the state label through the given values, as the other event of a session
+// does.
+func moveNodeLabel(ctx context.Context, t *testing.T, r *FaultRemediationReconciler, nodeName string,
+	steps ...statemanager.NVSentinelStateLabelValue) {
+	t.Helper()
+
+	for _, step := range steps {
+		_, err := r.Config.StateManager.UpdateNVSentinelStateNodeLabel(ctx, nodeName, step, false)
+		require.NoError(t, err)
+	}
+}
+
+// completeLogCollectorJob marks the only log collector Job of the namespace complete.
+func completeLogCollectorJob(ctx context.Context, t *testing.T, namespace string) {
+	t.Helper()
+
+	jobs, err := testClient.BatchV1().Jobs(namespace).List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, jobs.Items, 1)
+
+	job := jobs.Items[0]
+	now := metav1.Now()
+	job.Status.StartTime = &now
+	job.Status.CompletionTime = &now
+	job.Status.Succeeded = 1
+	job.Status.Conditions = []batchv1.JobCondition{
+		{Type: batchv1.JobSuccessCriteriaMet, Status: corev1.ConditionTrue, LastTransitionTime: now},
+		{Type: batchv1.JobComplete, Status: corev1.ConditionTrue, LastTransitionTime: now},
+	}
+
+	_, err = testClient.BatchV1().Jobs(namespace).UpdateStatus(ctx, &job, metav1.UpdateOptions{})
+	require.NoError(t, err)
 }
 
 func reconcileStopEvent(ctx context.Context, r *FaultRemediationReconciler, event datastore.Event,
@@ -241,36 +326,103 @@ func TestStopRule_EvaluationErrorRetries(t *testing.T) {
 }
 
 // TestStopRule_KeepsLaterLabelOfAnotherEvent covers a stop for an event after another event of the
-// session has already moved the node past drain-succeeded. The stop is recorded on the event, and
-// the label of the other event stays.
+// session, which the quarantine still holds, has already moved the node past drain-succeeded. The
+// stop is recorded on the event, and the label of the other event stays.
 func TestStopRule_KeepsLaterLabelOfAnotherEvent(t *testing.T) {
-	for _, label := range []statemanager.NVSentinelStateLabelValue{
-		statemanager.RemediatingLabelValue,
-		statemanager.RemediationSucceededLabelValue,
-		statemanager.RemediationFailedLabelValue,
-	} {
-		t.Run(string(label), func(t *testing.T) {
+	tests := []struct {
+		label           statemanager.NVSentinelStateLabelValue
+		otherRemediated bool
+	}{
+		{label: statemanager.RemediatingLabelValue, otherRemediated: true},
+		{label: statemanager.RemediationSucceededLabelValue, otherRemediated: true},
+		{label: statemanager.RemediationFailedLabelValue, otherRemediated: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(string(tt.label), func(t *testing.T) {
 			ctx := t.Context()
-			nodeName := "stop-rule-later-" + string(label)
+			nodeName := "stop-rule-later-" + string(tt.label)
 			eventID := nodeName + "-event"
+			otherEventID := nodeName + "-other"
 			r, _, store := newStopReconciler(t, 0, false, remediationOffRuleSet())
-			prepareStopNode(ctx, t, r, nodeName, remediationOffLabels)
+			prepareStopNodeHolding(ctx, t, r, nodeName, remediationOffLabels, otherEventID, eventID)
+			store.serveStatuses(map[string]datastore.HealthEventStatus{
+				otherEventID: {FaultRemediated: &tt.otherRemediated},
+			})
 
 			// The other event moves the label as performRemediation does: remediating first.
-			for _, step := range []statemanager.NVSentinelStateLabelValue{statemanager.RemediatingLabelValue, label} {
-				_, err := r.Config.StateManager.UpdateNVSentinelStateNodeLabel(ctx, nodeName, step, false)
-				require.NoError(t, err)
-			}
+			moveNodeLabel(ctx, t, r, nodeName, statemanager.RemediatingLabelValue, tt.label)
 
 			_, err := reconcileStopEvent(ctx, r,
 				createQuarantineEvent(eventID, nodeName, protos.RecommendedAction_RESTART_BM), eventID)
 			require.NoError(t, err)
 
-			assert.Equal(t, string(label), nodeStateLabel(ctx, t, nodeName))
+			assert.Equal(t, string(tt.label), nodeStateLabel(ctx, t, nodeName))
 			assert.Empty(t, currentCR(ctx, t, r, nodeName))
 			assert.Equal(t, datastore.RemediationDecision{RuleSet: "remediation-off", Stopped: true},
 				store.decisions[eventID])
 			assert.Equal(t, map[string]bool{eventID: false}, store.remediated)
+		})
+	}
+}
+
+// TestStopRule_RecomputesLabelAfterRecovery covers a stop after the event that set
+// remediation-succeeded or remediation-failed recovered. The label computed at that recovery did
+// not count the stop, so the stop computes it again from the active failures, which are all stopped.
+func TestStopRule_RecomputesLabelAfterRecovery(t *testing.T) {
+	for _, label := range []statemanager.NVSentinelStateLabelValue{
+		statemanager.RemediationSucceededLabelValue,
+		statemanager.RemediationFailedLabelValue,
+	} {
+		t.Run(string(label), func(t *testing.T) {
+			ctx := t.Context()
+			nodeName := "stop-rule-recovered-" + string(label)
+			eventID := nodeName + "-event"
+			r, _, store := newStopReconciler(t, 0, false, remediationOffRuleSet())
+			prepareStopNodeHolding(ctx, t, r, nodeName, remediationOffLabels, eventID)
+			store.serveStatuses(nil)
+
+			// The recovered event left its outcome. The quarantine holds only the event to stop.
+			moveNodeLabel(ctx, t, r, nodeName, statemanager.RemediatingLabelValue, label)
+
+			_, err := reconcileStopEvent(ctx, r,
+				createQuarantineEvent(eventID, nodeName, protos.RecommendedAction_RESTART_BM), eventID)
+			require.NoError(t, err)
+
+			assert.Equal(t, string(statemanager.RemediationStoppedLabelValue), nodeStateLabel(ctx, t, nodeName))
+			assert.Empty(t, currentCR(ctx, t, r, nodeName))
+			assert.Equal(t, map[string]bool{eventID: false}, store.remediated)
+		})
+	}
+}
+
+// TestStopRule_CancellationKeepsStopNotRemediated covers the end of a session for an event that a
+// rule set stopped. The event stays not remediated, so a stop does not count as a remediation. An
+// event without a stop is marked remediated, as before.
+func TestStopRule_CancellationKeepsStopNotRemediated(t *testing.T) {
+	tests := []struct {
+		name           string
+		decision       map[string]any
+		wantRemediated bool
+	}{
+		{name: "stopped", decision: map[string]any{"ruleset": "remediation-off", "stopped": true}},
+		{name: "action", decision: map[string]any{"action": "RESTART_BM"}, wantRemediated: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			nodeName := "stop-rule-cancel-" + tt.name
+			eventID := nodeName + "-event"
+			r, _, store := newStopReconciler(t, 0, false, remediationOffRuleSet())
+			prepareStopNode(ctx, t, r, nodeName, remediationOffLabels)
+
+			event := withRecordedDecision(
+				createCancelledEvent(eventID, nodeName, protos.RecommendedAction_RESTART_BM), tt.decision)
+			_, err := reconcileStopEvent(ctx, r, event, eventID)
+			require.NoError(t, err)
+
+			assert.Equal(t, map[string]bool{eventID: tt.wantRemediated}, store.remediated)
 		})
 	}
 }
@@ -416,8 +568,8 @@ func TestStopRule_ResolvedEventIsNotStopped(t *testing.T) {
 }
 
 // TestStopRule_LogCollectorRunsBeforeStop covers a stop with the log collector enabled. The stop is
-// recorded on the first pass, and the label waits for the collector. A later pass restores the
-// recorded stop even after the node no longer matches the rule set.
+// recorded on the first pass, and the label waits for the collector. The pass after the collector
+// completes restores the recorded stop even after the node no longer matches the rule set.
 func TestStopRule_LogCollectorRunsBeforeStop(t *testing.T) {
 	ctx := t.Context()
 	namespace := "stop-rule-log-collector"
@@ -442,13 +594,43 @@ func TestStopRule_LogCollectorRunsBeforeStop(t *testing.T) {
 	assert.Len(t, jobs.Items, 1)
 
 	removeNodeLabel(ctx, t, nodeName, remediationOffLabelKey)
+	completeLogCollectorJob(ctx, t, namespace)
 
 	event := withRecordedDecision(createQuarantineEvent(eventID, nodeName, protos.RecommendedAction_RESTART_BM),
 		map[string]any{"ruleset": "remediation-off", "stopped": true})
 	result, err = reconcileStopEvent(ctx, r, event, eventID)
 	require.NoError(t, err)
-	assert.Positive(t, result.RequeueAfter)
+	assert.True(t, result.IsZero())
 
+	assert.Equal(t, string(statemanager.RemediationStoppedLabelValue), nodeStateLabel(ctx, t, nodeName))
 	assert.Empty(t, currentCR(ctx, t, r, nodeName), "a restored stop creates no CR")
 	assert.Zero(t, attemptCount(ctx, t, r, nodeName))
+	assert.Equal(t, map[string]bool{eventID: false}, store.remediated)
+}
+
+// TestStopRule_SkipsLogCollectorOnStoppedNode covers a stop on a node that already reads
+// remediation-stopped. An earlier stop of the session ran the collector, so this stop does not
+// start another Job.
+func TestStopRule_SkipsLogCollectorOnStoppedNode(t *testing.T) {
+	ctx := t.Context()
+	namespace := "stop-rule-stopped-node"
+	useLogCollectorNamespace(ctx, t, namespace)
+
+	nodeName := "stop-rule-stopped-node"
+	eventID := nodeName + "-event"
+	r, _, store := newStopReconciler(t, 0, true, remediationOffRuleSet())
+	prepareStopNode(ctx, t, r, nodeName, remediationOffLabels)
+	moveNodeLabel(ctx, t, r, nodeName, statemanager.RemediationStoppedLabelValue)
+
+	result, err := reconcileStopEvent(ctx, r,
+		createQuarantineEvent(eventID, nodeName, protos.RecommendedAction_RESTART_BM), eventID)
+	require.NoError(t, err)
+	assert.True(t, result.IsZero())
+
+	jobs, err := testClient.BatchV1().Jobs(namespace).List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, jobs.Items)
+
+	assert.Equal(t, string(statemanager.RemediationStoppedLabelValue), nodeStateLabel(ctx, t, nodeName))
+	assert.Equal(t, map[string]bool{eventID: false}, store.remediated)
 }

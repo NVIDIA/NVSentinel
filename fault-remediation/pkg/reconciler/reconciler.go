@@ -175,7 +175,8 @@ func (r *FaultRemediationReconciler) reconcileEvent(
 
 	if nodeQuarantined == string(model.UnQuarantined) || nodeQuarantined == string(model.Cancelled) {
 		return r.handleCancellationEvent(
-			ctx, nodeName, model.Status(nodeQuarantined), r.Watcher, *event, r.healthEventStore)
+			ctx, nodeName, model.Status(nodeQuarantined), r.Watcher, *event, r.healthEventStore,
+			healthEventWithStatus.HealthEventStatus.GetRemediationDecision().GetStopped())
 	}
 
 	return r.handleRemediationEvent(ctx, &healthEventWithStatus, *event, r.Watcher, r.healthEventStore)
@@ -497,7 +498,7 @@ func (r *FaultRemediationReconciler) writeRemediatingLabel(ctx context.Context, 
 
 // handleCancellationEvent handles node unquarantine and cancellation events by clearing
 // annotations and writing a completion marker so the event is excluded from cold start
-// queries on future restarts.
+// queries on future restarts. stopped reports whether a rule set stopped the event.
 func (r *FaultRemediationReconciler) handleCancellationEvent(
 	ctx context.Context,
 	nodeName string,
@@ -505,6 +506,7 @@ func (r *FaultRemediationReconciler) handleCancellationEvent(
 	watcherInstance datastore.ChangeStreamWatcher,
 	eventWithToken datastore.EventWithToken,
 	healthEventStore datastore.HealthEventStore,
+	stopped bool,
 ) (ctrl.Result, error) {
 	ctx, span := tracing.StartSpan(ctx, "fault_remediation.cancellation_event")
 	defer span.End()
@@ -567,7 +569,9 @@ func (r *FaultRemediationReconciler) handleCancellationEvent(
 		return ctrl.Result{}, err
 	}
 
-	if err := r.updateNodeRemediatedStatus(ctx, healthEventStore, eventWithToken, true); err != nil {
+	// A stop closed the event as not remediated, and the end of the session does not change that.
+	// Otherwise the MultipleRemediations rule of health-events-analyzer counts the stop.
+	if err := r.updateNodeRemediatedStatus(ctx, healthEventStore, eventWithToken, !stopped); err != nil {
 		slog.ErrorContext(ctx, "Failed to write completion marker for cancellation event",
 			"node", nodeName,
 			"error", err)
@@ -680,7 +684,7 @@ func isRemediationOutcomeLabel(label string) bool {
 
 // reconcilePartialRecoveryLabel recomputes the node state label from the remaining active
 // quarantine events and applies it. It is only invoked when the node currently carries a
-// remediation outcome label that the recovery can leave stale.
+// remediation outcome label that a recovery, or a stop after a recovery, can leave stale.
 func (r *FaultRemediationReconciler) reconcilePartialRecoveryLabel(
 	ctx context.Context,
 	nodeName string,
