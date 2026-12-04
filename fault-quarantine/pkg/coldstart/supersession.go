@@ -187,8 +187,25 @@ type eventCoverage struct {
 	// requires.
 	candidateEntities []*protos.Entity
 	remaining         map[eventEffect]struct{}
-	shadowing         []*protos.HealthEvent
+	shadowing         []shadow
 	projected         bool
+}
+
+// shadow is a newer event that keeps an older recovery from clearing some of its effects.
+// For a newer fault, held tracks the effects that the fault still holds after the events
+// that follow it. A later event that clears the fault ends its shadow, as live matching
+// applies the older recovery before the fault exists.
+type shadow struct {
+	event *protos.HealthEvent
+	held  *eventCoverage
+}
+
+func newShadow(event *protos.HealthEvent) shadow {
+	if event.GetIsHealthy() {
+		return shadow{event: event}
+	}
+
+	return shadow{event: event, held: newEventCoverage(event)}
 }
 
 type recoveryEffectsContextKey struct{}
@@ -525,8 +542,14 @@ func newEventCoverage(event *protos.HealthEvent) *eventCoverage {
 }
 
 func (c *eventCoverage) add(event *protos.HealthEvent) bool {
+	for _, s := range c.shadowing {
+		if s.held != nil {
+			s.held.add(event)
+		}
+	}
+
 	if c.candidateHealthy && c.newerCanShadowCandidate(event) {
-		c.shadowing = append(c.shadowing, event)
+		c.shadowing = append(c.shadowing, newShadow(event))
 		c.projected = true
 	}
 
@@ -586,8 +609,12 @@ func (c *eventCoverage) hasRemainingEffect(effect eventEffect) bool {
 }
 
 func (c *eventCoverage) isShadowed(effect eventEffect) bool {
-	for _, newer := range c.shadowing {
-		if newerShadowsStoredEffect(effect, newer) {
+	for _, s := range c.shadowing {
+		if !newerShadowsStoredEffect(effect, s.event) {
+			continue
+		}
+
+		if s.held == nil || s.held.hasRemainingEffect(effect) {
 			return true
 		}
 	}
@@ -613,9 +640,10 @@ func (c *eventCoverage) identityFullyCoveredBy(candidate eventEffect, newer *pro
 	}
 
 	// A newer fault that names the entity takes the effect over, as live matching
-	// moves a shared key to the newest fault.
+	// moves a shared key to the newest fault. An older recovery keeps the effect: it
+	// is shadowed only while the newer fault still holds it (see shadow).
 	if !newer.GetIsHealthy() {
-		return true
+		return !c.candidateHealthy
 	}
 
 	// A newer recovery that names entities is replayed itself. Live matching applies

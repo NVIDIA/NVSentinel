@@ -158,6 +158,57 @@ func TestColdStartReplay_MatchesLiveReplay(t *testing.T) {
 			appliedBeforeRestart: 1,
 		},
 		{
+			name: "recovery after a restart clears when a replacement faults and recovers later",
+			events: []event{
+				{entities: gpuEntities("0", "P0", "A"), errorCodes: []any{"48"}},
+				{healthy: true, entities: gpuEntities("0", "P0", "A"), errorCodes: []any{"48"}},
+				{entities: gpuEntities("0", "P0", "B"), errorCodes: []any{"48"}},
+				{healthy: true, entities: gpuEntities("0", "P0", "B"), errorCodes: []any{"48"}},
+			},
+			appliedBeforeRestart: 1,
+		},
+		{
+			name: "recovery after a restart keeps a later replacement's fault",
+			events: []event{
+				{entities: gpuEntities("0", "P0", "A"), errorCodes: []any{"48"}},
+				{healthy: true, entities: gpuEntities("0", "P0", "A"), errorCodes: []any{"48"}},
+				{entities: gpuEntities("0", "P0", "B"), errorCodes: []any{"48"}},
+			},
+			appliedBeforeRestart: 1,
+			wantKeys:             gpu("0", "P0", "B", "48"),
+		},
+		{
+			name: "recovery after a restart keeps what a later partial recovery left of a replacement's fault",
+			events: []event{
+				{entities: gpuEntities("0", "P0", "A"), errorCodes: []any{"48"}},
+				{healthy: true, entities: gpuEntities("0", "P0", "A"), errorCodes: []any{"48"}},
+				{entities: gpuEntities("0", "P0", "B"), errorCodes: []any{"48"}},
+				{healthy: true, entities: []any{typedEntity("GPU_UUID", "B")}, errorCodes: []any{"48"}},
+			},
+			appliedBeforeRestart: 1,
+			wantKeys:             []string{"GPU:0:48", "PCI:P0:48"},
+		},
+		{
+			name: "recovery after a restart clears when a moved GPU faults and recovers later",
+			events: []event{
+				{entities: gpuEntities("0", "P0", "A")},
+				{healthy: true, entities: gpuEntities("0", "P0", "A")},
+				{entities: gpuEntities("1", "P1", "A")},
+				{healthy: true, entities: gpuEntities("1", "P1", "A")},
+			},
+			appliedBeforeRestart: 1,
+		},
+		{
+			name: "check-wide recovery after a restart clears when a later fault recovers",
+			events: []event{
+				{entities: gpuEntities("0", "P0", "A")},
+				{healthy: true},
+				{entities: gpuEntities("0", "P0", "B")},
+				{healthy: true, entities: gpuEntities("0", "P0", "B")},
+			},
+			appliedBeforeRestart: 1,
+		},
+		{
 			name: "recovery without entities clears the whole check",
 			events: []event{
 				{entities: gpuEntities("0", "P0", "A")},
