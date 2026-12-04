@@ -1406,7 +1406,8 @@ func TestRemoveEvent_FaultWithoutUUID_ClearsOnlyThroughItsOwnEntities(t *testing
 // TestFaultEntitiesSurviveCompactionAndRoundTrip: compaction can cut a stored fault down to the
 // keys it still owns. After that, and after a JSON round trip, matching still uses the entities
 // that the monitor reported: a healthy event for another GPU in the same slot does not clear the
-// remaining key, and the GPU's own healthy event does.
+// remaining key, and the GPU's own healthy event does. This holds also for a fault that the previous
+// release stored without its entities in the metadata.
 func TestFaultEntitiesSurviveCompactionAndRoundTrip(t *testing.T) {
 	oldGPU := gpuSlot("0", "0000:03:00", "GPU-old")
 	uuidKey := HealthEventKey{
@@ -1435,34 +1436,68 @@ func TestFaultEntitiesSurviveCompactionAndRoundTrip(t *testing.T) {
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			fault := gpuEvent(false, "", oldGPU...)
-			fault.RecommendedAction = protos.RecommendedAction_COMPONENT_RESET
-			hem := NewHealthEventsAnnotationMap()
-			require.True(t, hem.AddOrUpdateEvent(fault))
-			_, changed := fault.GetMetadata()[faultEntitiesKey]
-			require.False(t, changed, "the caller's event must not be changed")
+	for _, previousRelease := range []bool{false, true} {
+		for _, tt := range tests {
+			name := tt.name
+			if previousRelease {
+				name = "stored by the previous release: " + name
+			}
 
-			tt.cutDown(t, hem)
+			t.Run(name, func(t *testing.T) {
+				fault := gpuEvent(false, "", oldGPU...)
+				fault.RecommendedAction = protos.RecommendedAction_COMPONENT_RESET
+				hem := NewHealthEventsAnnotationMap()
+				require.True(t, hem.AddOrUpdateEvent(fault))
+				_, changed := fault.GetMetadata()[faultEntitiesKey]
+				require.False(t, changed, "the caller's event must not be changed")
 
-			encoded, err := json.Marshal(hem)
-			require.NoError(t, err)
-			restored := NewHealthEventsAnnotationMap()
-			require.NoError(t, json.Unmarshal(encoded, restored))
+				if previousRelease {
+					hem = storedByPreviousRelease(t, hem)
+				}
 
-			stored, ok := restored.Events[uuidKey]
-			require.True(t, ok, "the GPU_UUID key of the fault must still be stored")
-			require.Len(t, stored.EntitiesImpacted, 1, "compaction cuts the stored fault down to its GPU_UUID key")
-			require.Len(t, faultEntitiesOf(stored), 3, "the fault's entities must survive compaction")
+				tt.cutDown(t, hem)
 
-			restored.RemoveEvent(gpuEvent(true, "", gpuSlot("0", "0000:03:00", "GPU-new")...))
-			_, ok = restored.Events[uuidKey]
-			assert.True(t, ok, "a healthy event for another GPU must not clear the fault")
+				encoded, err := json.Marshal(hem)
+				require.NoError(t, err)
+				restored := NewHealthEventsAnnotationMap()
+				require.NoError(t, json.Unmarshal(encoded, restored))
 
-			restored.RemoveEvent(gpuEvent(true, "", oldGPU...))
-			_, ok = restored.Events[uuidKey]
-			assert.False(t, ok, "the GPU's own healthy event must clear the fault")
-		})
+				stored, ok := restored.Events[uuidKey]
+				require.True(t, ok, "the GPU_UUID key of the fault must still be stored")
+				require.Len(t, stored.EntitiesImpacted, 1, "compaction cuts the stored fault down to its GPU_UUID key")
+				require.Len(t, faultEntitiesOf(stored), 3, "the fault's entities must survive compaction")
+
+				restored.RemoveEvent(gpuEvent(true, "", gpuSlot("0", "0000:03:00", "GPU-new")...))
+				_, ok = restored.Events[uuidKey]
+				assert.True(t, ok, "a healthy event for another GPU must not clear the fault")
+
+				restored.RemoveEvent(gpuEvent(true, "", oldGPU...))
+				_, ok = restored.Events[uuidKey]
+				assert.False(t, ok, "the GPU's own healthy event must clear the fault")
+			})
+		}
 	}
+}
+
+// storedByPreviousRelease returns the annotation as the previous release stored it: without the
+// fault entities in the metadata, and loaded from JSON.
+func storedByPreviousRelease(t *testing.T, hem *HealthEventsAnnotationMap) *HealthEventsAnnotationMap {
+	t.Helper()
+
+	for _, event := range hem.Events {
+		delete(event.Metadata, faultEntitiesKey)
+	}
+
+	encoded, err := json.Marshal(hem)
+	require.NoError(t, err)
+
+	loaded := NewHealthEventsAnnotationMap()
+	require.NoError(t, json.Unmarshal(encoded, loaded))
+
+	for _, event := range loaded.Events {
+		_, ok := event.GetMetadata()[faultEntitiesKey]
+		require.False(t, ok)
+	}
+
+	return loaded
 }

@@ -252,6 +252,10 @@ func (he *HealthEventsAnnotationMap) compactStoredValues() {
 	}
 
 	for event, keys := range keysByEvent {
+		// A fault stored by the previous release has no fault entities in its metadata.
+		// Record them before the projection cuts the fault down to its keys.
+		event = withFaultEntitiesMetadata(event)
+
 		for _, rectangle := range compactAnnotationRectangles(keys) {
 			projected := projectEventForRectangle(event, rectangle)
 			for _, key := range rectangle.keys {
