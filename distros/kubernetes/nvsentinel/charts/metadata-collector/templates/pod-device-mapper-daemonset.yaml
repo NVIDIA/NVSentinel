@@ -44,6 +44,7 @@ spec:
         {{- toYaml $podAnnotations | nindent 8 }}
       labels:
         {{- include "metadata-collector.mapperSelectorLabels" . | nindent 8 }}
+        app.kubernetes.io/part-of: nvsentinel
     spec:
       serviceAccountName: {{ include "metadata-collector.fullname" . }}
       {{- with .Values.global.imagePullSecrets }}

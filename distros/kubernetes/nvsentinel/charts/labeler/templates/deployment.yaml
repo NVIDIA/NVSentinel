@@ -38,7 +38,9 @@ spec:
       {{- end }}
       labels:
         {{- include "labeler.labels" . | nindent 8 }}
-        {{- with .Values.podLabels }}
+        {{- /* Fixed: the metrics-access NetworkPolicy selects on it. A podLabels entry for the same key is dropped so the key renders once. */}}
+        app.kubernetes.io/part-of: nvsentinel
+        {{- with omit (default (dict) .Values.podLabels) "app.kubernetes.io/part-of" }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:

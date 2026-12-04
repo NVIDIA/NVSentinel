@@ -34,6 +34,7 @@ spec:
         {{- end }}
       labels:
         {{- include "slurm-drain-monitor.labels" . | nindent 8 }}
+        app.kubernetes.io/part-of: nvsentinel
     spec:
       {{- if .Values.global }}
       {{- with .Values.global.imagePullSecrets }}
