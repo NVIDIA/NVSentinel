@@ -27,17 +27,11 @@ inputs:
     required: false
     default: ''
   # This only sets the alert level: findings at or above the cutoff are errors and the others are
-  # warnings. min-security-severity decides which findings are uploaded.
+  # warnings. The filter step below decides which findings are uploaded.
   severity-cutoff:
     description: 'Lowest severity reported as an error: negligible, low, medium, high or critical'
     required: false
     default: 'medium'
-  # The Security tab shows only the findings with this security-severity score or higher. 7.0 is
-  # the lowest high score, so medium, low and unscored findings appear only in the run summary.
-  min-security-severity:
-    description: 'Lowest security-severity score uploaded to the Security tab'
-    required: false
-    default: '7.0'
   category:
     description: 'Code scanning category, which keeps these alerts apart from other scans'
     required: true
@@ -103,23 +97,21 @@ runs:
         config: ${{ steps.govulncheck.outputs.config }}
         vex: ${{ inputs.vex }}
 
-    # Keeps the rules, so that the rule index of each kept result stays valid. An alert whose finding
-    # is left out closes as fixed on this upload.
-    - name: Leave out the findings below the minimum severity
+    # The Security tab shows high and critical findings only: a security-severity score of 7.0 or
+    # more. The run summary below still counts every finding. The rules stay, so that the rule index
+    # of each kept result stays valid. An alert whose finding is left out closes as fixed.
+    - name: Leave out medium, low and unscored findings
       id: filter
       shell: bash
       env:
         SARIF: ${{ steps.scan.outputs.sarif }}
-        MIN_SEVERITY: ${{ inputs.min-security-severity }}
       run: |
         set -euo pipefail
         filtered="${RUNNER_TEMP}/grype-filtered.sarif"
-        jq --argjson min "${MIN_SEVERITY}" '
-          .runs |= map(
-            (reduce (.tool.driver.rules // [])[] as $rule ({};
-              .[$rule.id] = ($rule.properties["security-severity"] // "0" | tonumber))) as $score
-            | .results = [(.results // [])[] | select(($score[.ruleId] // 0) >= $min)])
-        ' "${SARIF}" > "${filtered}"
+        jq '.runs |= map(
+              (INDEX(.tool.driver.rules[]; .id)
+               | map_values(.properties["security-severity"] // "0" | tonumber)) as $score
+              | .results |= map(select($score[.ruleId] >= 7)))' "${SARIF}" > "${filtered}"
         echo "sarif=${filtered}" >> "${GITHUB_OUTPUT}"
 
     - name: Upload findings to the Security tab
