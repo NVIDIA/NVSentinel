@@ -22,6 +22,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -29,6 +30,7 @@ import (
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/e2e-framework/klient"
 	"sigs.k8s.io/e2e-framework/klient/k8s/resources"
+	"sigs.k8s.io/e2e-framework/pkg/envconf"
 )
 
 const (
@@ -37,11 +39,14 @@ const (
 	CustomDrainNodeLabelKey   = "e2e.nvsentinel.nvidia.com/custom-drain"
 	CustomDrainNodeLabelValue = "true"
 
-	nodeDrainerName      = "node-drainer"
-	nodeDrainerConfigKey = "config.toml"
-	drainRequestAPIGroup = "nvsentinel.nvidia.com"
-	drainRequestVersion  = "v1alpha1"
-	drainRequestKind     = "DrainRequest"
+	nodeDrainerName                = "node-drainer"
+	nodeDrainerConfigKey           = "config.toml"
+	faultRemediationDeploymentName = "fault-remediation"
+	// cancelledQuarantineStatus is the nodequarantined status that fault-quarantine writes after a manual uncordon.
+	cancelledQuarantineStatus = "Cancelled"
+	drainRequestAPIGroup      = "nvsentinel.nvidia.com"
+	drainRequestVersion       = "v1alpha1"
+	drainRequestKind          = "DrainRequest"
 	// drainRequestNodeLabel matches node-drainer's customdrain.NodeNameLabelKey.
 	drainRequestNodeLabel        = "nvsentinel.nvidia.com/node-name"
 	drainCompleteConditionType   = "Complete"
@@ -59,6 +64,136 @@ var drainRequestGVK = schema.GroupVersionKind{
 	Group:   drainRequestAPIGroup,
 	Version: drainRequestVersion,
 	Kind:    drainRequestKind,
+}
+
+// CustomDrainTestContext is the cluster state that a custom drain test changes. TeardownCustomDrainTest puts it
+// back.
+type CustomDrainTestContext struct {
+	NodeName      string
+	TestNamespace string
+	// Message is unique for each run, because the datastore keeps the events of earlier runs and the datastore
+	// checks match on the message.
+	Message  string
+	PodNames []string
+
+	faultRemediationScaled   bool
+	faultRemediationReplicas int32
+	done                     bool
+}
+
+// SetupCustomDrainTest scales fault-remediation to 0, labels a clean node for custom drain, and runs the test pods
+// on it in namespace. It registers TeardownCustomDrainTest with t.Cleanup, so the cluster is restored also when
+// setup stops the test. The e2e framework skips the feature teardown in that case.
+func SetupCustomDrainTest(
+	ctx context.Context, t *testing.T, c *envconf.Config, namespace, messagePrefix string,
+) *CustomDrainTestContext {
+	t.Helper()
+
+	client, err := c.NewClient()
+	require.NoError(t, err)
+
+	testCtx := &CustomDrainTestContext{
+		TestNamespace: namespace,
+		Message:       fmt.Sprintf("%s %d", messagePrefix, time.Now().UnixNano()),
+	}
+
+	t.Cleanup(func() { TeardownCustomDrainTest(ctx, t, c, testCtx) })
+
+	// fault-remediation treats AlreadyDrained as ready for a reboot. A reboot can delete the test pod, so the test
+	// cannot tell that deletion apart from node-drainer deleting it.
+	testCtx.faultRemediationReplicas = deploymentReplicas(
+		ctx, t, client, faultRemediationDeploymentName, NVSentinelNamespace)
+	testCtx.faultRemediationScaled = true
+
+	t.Log("Scaling fault-remediation to 0")
+	require.NoError(t, ScaleDeployment(ctx, t, client, faultRemediationDeploymentName, NVSentinelNamespace, 0))
+	WaitForDeploymentRollout(ctx, t, client, faultRemediationDeploymentName, NVSentinelNamespace)
+
+	testCtx.NodeName = SelectTestNodeFromUnusedPool(ctx, t, client)
+
+	t.Logf("Creating test namespace: %s", namespace)
+	require.NoError(t, CreateNamespace(ctx, client, namespace))
+
+	EnableCustomDrainForNode(ctx, t, client, testCtx.NodeName)
+
+	testCtx.PodNames = CreatePodsFromTemplate(ctx, t, client, "data/busybox-pods.yaml", testCtx.NodeName, namespace)
+	WaitForPodsRunning(ctx, t, client, namespace, testCtx.PodNames)
+
+	return testCtx
+}
+
+// TeardownCustomDrainTest puts back what SetupCustomDrainTest and the test changed. A second call does nothing, so
+// both t.Cleanup and the feature teardown can call it.
+func TeardownCustomDrainTest(ctx context.Context, t *testing.T, c *envconf.Config, testCtx *CustomDrainTestContext) {
+	t.Helper()
+
+	if testCtx == nil || testCtx.done {
+		return
+	}
+
+	client, err := c.NewClient()
+	require.NoError(t, err)
+
+	testCtx.done = true
+
+	// Deferred calls run last one first, and each still runs when an earlier step stops the test, so the steps are
+	// registered in reverse. On success they run in this order: cancel the quarantine, clean the node, remove the
+	// custom drain label, and restore fault-remediation after the quarantine is cancelled.
+	defer restoreFaultRemediation(ctx, t, client, testCtx.faultRemediationScaled, testCtx.faultRemediationReplicas)
+
+	if testCtx.NodeName == "" {
+		return
+	}
+
+	defer TeardownCustomDrain(ctx, t, client, testCtx.NodeName)
+
+	nodeCtx := context.WithValue(ctx, NDKeyNodeName, testCtx.NodeName)
+	nodeCtx = context.WithValue(nodeCtx, NDKeyTestNamespace, testCtx.TestNamespace)
+
+	defer TeardownNodeDrainer(nodeCtx, t, c)
+
+	cancelCustomDrainQuarantine(ctx, t, client, testCtx)
+}
+
+// cancelCustomDrainQuarantine closes the health event of the test before fault-remediation is restored. The event
+// is drained but not remediated, and a healthy event leaves it Quarantined. fault-remediation would then remediate
+// the node at its next start, after the node is back in service.
+func cancelCustomDrainQuarantine(
+	ctx context.Context, t *testing.T, client klient.Client, testCtx *CustomDrainTestContext,
+) {
+	t.Helper()
+
+	if !CancelQuarantineByManualUncordon(ctx, t, client, testCtx.NodeName) {
+		return
+	}
+
+	status, _ := HealthEventQuarantineStatus(ctx, t, client.RESTConfig(), client, testCtx.NodeName, testCtx.Message)
+	assert.Equal(t, cancelledQuarantineStatus, status, "the health event of the test should be Cancelled")
+}
+
+func restoreFaultRemediation(ctx context.Context, t *testing.T, client klient.Client, scaled bool, replicas int32) {
+	t.Helper()
+
+	if !scaled {
+		return
+	}
+
+	t.Logf("Restoring fault-remediation to %d replicas", replicas)
+	require.NoError(t, ScaleDeployment(ctx, t, client, faultRemediationDeploymentName, NVSentinelNamespace, replicas))
+	WaitForDeploymentRollout(ctx, t, client, faultRemediationDeploymentName, NVSentinelNamespace)
+}
+
+func deploymentReplicas(ctx context.Context, t *testing.T, client klient.Client, name, namespace string) int32 {
+	t.Helper()
+
+	deployment := &appsv1.Deployment{}
+	require.NoError(t, client.Resources().Get(ctx, name, namespace, deployment))
+
+	if deployment.Spec.Replicas == nil {
+		return 1
+	}
+
+	return *deployment.Spec.Replicas
 }
 
 // EnableCustomDrainForNode labels nodeName so that node-drainer drains it with custom drain. It first checks that
@@ -117,6 +252,36 @@ func WaitForDrainRequest(
 	}, EventuallyWaitTimeout, WaitInterval, "DrainRequest should exist for node %s", nodeName)
 
 	return found
+}
+
+// RequireDrainRequestForPod checks that drainRequest is for nodeName and lists podName in namespace.
+func RequireDrainRequestForPod(
+	t *testing.T, drainRequest *unstructured.Unstructured, nodeName, namespace, podName string,
+) {
+	t.Helper()
+
+	gotNode, found, err := unstructured.NestedString(drainRequest.Object, "spec", "nodeName")
+	require.NoError(t, err)
+	require.True(t, found, "DrainRequest spec.nodeName is missing")
+	require.Equal(t, nodeName, gotNode)
+
+	pods, found, err := unstructured.NestedStringSlice(drainRequest.Object, "spec", "podsToDrain", namespace)
+	require.NoError(t, err)
+	require.True(t, found, "DrainRequest spec.podsToDrain is missing namespace %s", namespace)
+	require.Contains(t, pods, podName)
+}
+
+// IsPodDeletedOrTerminating reports a pod that is gone or terminating. Other GET errors return false, so
+// require.Never does not report a short API server error as a deletion.
+func IsPodDeletedOrTerminating(ctx context.Context, client klient.Client, namespace, name string) bool {
+	pod := &v1.Pod{}
+
+	err := client.Resources().Get(ctx, name, namespace, pod)
+	if err != nil {
+		return apierrors.IsNotFound(err)
+	}
+
+	return pod.DeletionTimestamp != nil
 }
 
 // CompleteDrainRequest sets the Complete condition, the same way a drain plugin does when it finishes.
