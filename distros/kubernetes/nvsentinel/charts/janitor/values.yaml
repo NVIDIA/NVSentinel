@@ -64,6 +64,8 @@ resources: {}
   #   cpu: 100m
   #   memory: 128Mi
 
+# No template reads livenessProbe or readinessProbe. The janitor pod has a fixed
+# readiness probe on /readyz at port 8081 and no liveness probe.
 livenessProbe:
   httpGet:
     path: /
