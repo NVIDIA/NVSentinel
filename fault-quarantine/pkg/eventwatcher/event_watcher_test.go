@@ -29,6 +29,7 @@ import (
 	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/coldstart"
+	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/metrics"
 	"github.com/nvidia/nvsentinel/store-client/pkg/client"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
@@ -452,6 +453,51 @@ func TestProcessEvent_CanceledSkipIsNotMarkedComplete(t *testing.T) {
 	})
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Zero(t, dbClient.completionCalls)
+}
+
+// Before the request exists, the stream checkpoint is the only replay anchor.
+func TestWatchEvents_RequestNotPersisted_DoesNotAcknowledgeRecovery(t *testing.T) {
+	doc := storedHealthEvent("event-uuid")
+	doc["healthevent"].(datastore.Event)["isHealthy"] = true
+	events := make(chan client.Event, 1)
+	events <- &clientEventStub{document: doc, eventID: "47", recordUUID: "event-uuid", token: []byte("recovery")}
+	close(events)
+
+	changeStream := &changeStreamWatcherStub{events: events}
+	db := &databaseClientStub{}
+	watcher := NewEventWatcher(changeStream, db, time.Minute, &objectIDStoreStub{})
+	watcher.SetProcessEventCallback(func(context.Context, *model.HealthEventWithStatus) (*model.Status, error) {
+		return nil, errors.Join(common.ErrValidationHandoffPending, common.ErrValidationRequestNotPersisted)
+	})
+
+	require.ErrorIs(t, watcher.watchEvents(context.Background()), common.ErrValidationRequestNotPersisted)
+	assert.Zero(t, db.updateCalls)
+	assert.Zero(t, db.completionCalls)
+	assert.Zero(t, changeStream.markCalls, "an unfinished handoff must not be acknowledged")
+}
+
+func TestWatchEvents_RegisteredLater_DeliversNextNode(t *testing.T) {
+	doc := storedHealthEvent("recovery")
+	doc["healthevent"].(datastore.Event)["isHealthy"] = true
+	other := storedHealthEvent("fault")
+	other["healthevent"].(datastore.Event)["nodeName"] = "node-b"
+	events := make(chan client.Event, 2)
+	events <- &clientEventStub{document: doc, eventID: "47", recordUUID: "recovery", token: []byte("first")}
+	events <- &clientEventStub{document: other, eventID: "48", recordUUID: "fault", token: []byte("second")}
+	close(events)
+	stream := &changeStreamWatcherStub{events: events}
+	w := NewEventWatcher(stream, &databaseClientStub{}, time.Minute, &objectIDStoreStub{})
+	var seen []string
+	w.SetProcessEventCallback(func(_ context.Context, e *model.HealthEventWithStatus) (*model.Status, error) {
+		seen = append(seen, e.HealthEvent.GetNodeName())
+		if e.HealthEvent.GetIsHealthy() {
+			return nil, common.ErrValidationHandoffPending
+		}
+		return nil, nil
+	})
+	require.NoError(t, w.watchEvents(context.Background()))
+	require.Equal(t, []string{"node-a", "node-b"}, seen)
+	require.EqualValues(t, 2, stream.markCalls)
 }
 
 func TestWatchEvents_SkippedCompletionPrecedesCheckpoint(t *testing.T) {

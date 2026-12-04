@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"sync"
 	"time"
 
@@ -41,16 +42,31 @@ type NodePatcher struct {
 	pendingVersions sync.Map // map[string]string
 }
 
+// NodePatchOption controls concurrency protection without changing default metadata patch behavior.
+type NodePatchOption uint8
+
+// OptimisticLock also protects metadata-only changes with the original resourceVersion.
+const OptimisticLock NodePatchOption = iota
+
 // Patch applies mutate to a copy of cached and writes only the resulting diff.
 // cached may be nil when an informer is unavailable; in that case Patch reads the
 // current Node from the API server. A write not yet observed at cached's
 // ResourceVersion is also refreshed before the next mutation.
 func (p *NodePatcher) Patch(
+	ctx context.Context, nodes typedcorev1.NodeInterface, nodeName string,
+	cached *v1.Node, mutate func(*v1.Node) error,
+) (bool, error) {
+	return p.PatchWithOptions(ctx, nodes, nodeName, cached, mutate)
+}
+
+// PatchWithOptions adds explicit concurrency protection while preserving Patch's default behavior.
+func (p *NodePatcher) PatchWithOptions(
 	ctx context.Context,
 	nodes typedcorev1.NodeInterface,
 	nodeName string,
 	cached *v1.Node,
 	mutate func(*v1.Node) error,
+	options ...NodePatchOption,
 ) (bool, error) {
 	current, err := p.Current(ctx, nodes, nodeName, cached)
 	if err != nil {
@@ -66,7 +82,7 @@ func (p *NodePatcher) Patch(
 			return fmt.Errorf("mutate node %q: %w", nodeName, err)
 		}
 
-		patch, err := NodeMergePatch(current, desired)
+		patch, err := NodeMergePatchWithOptions(current, desired, options...)
 		if err != nil {
 			return fmt.Errorf("build merge patch for node %q: %w", nodeName, err)
 		}
@@ -251,16 +267,13 @@ func IsRetryableNodePatchError(err error) bool {
 // Taints are emitted only when the caller changed them. A projected Node whose Spec
 // is empty on both sides therefore cannot erase taints from the real object.
 func NodeMergePatch(original, modified *v1.Node) ([]byte, error) {
+	return NodeMergePatchWithOptions(original, modified)
+}
+
+// NodeMergePatchWithOptions can protect metadata-only changes without changing NodeMergePatch callers.
+func NodeMergePatchWithOptions(original, modified *v1.Node, options ...NodePatchOption) ([]byte, error) {
 	originalProjection := projectNodePatchableFields(original)
 	modifiedProjection := projectNodePatchableFields(modified)
-
-	specChanged := !reflect.DeepEqual(original.Spec.Taints, modified.Spec.Taints) ||
-		original.Spec.Unschedulable != modified.Spec.Unschedulable
-	if specChanged {
-		// Lists in spec, such as taints, are replaced wholesale. ResourceVersion
-		// prevents a stale list from overwriting a concurrent update.
-		modifiedProjection.ResourceVersion = original.ResourceVersion
-	}
 
 	// A map either side carries is kept on both, so that emptying it diffs entry
 	// by entry. A map neither side carries stays absent from both.
@@ -288,7 +301,30 @@ func NodeMergePatch(original, modified *v1.Node) ([]byte, error) {
 		return nil, nil
 	}
 
+	if requiresNodeVersion(originalProjection, modifiedProjection, options) {
+		// Add the precondition only after the serialized fields have a real diff.
+		modifiedProjection.ResourceVersion = original.ResourceVersion
+
+		modifiedJSON, err = patchProjectionJSON(modifiedProjection, keepMaps)
+		if err != nil {
+			return nil, fmt.Errorf("marshal versioned patch projection for node %q: %w", original.Name, err)
+		}
+
+		patch, err = strategicpatch.CreateTwoWayMergePatch(originalJSON, modifiedJSON, v1.Node{})
+		if err != nil {
+			return nil, fmt.Errorf("build versioned merge patch for node %q: %w", original.Name, err)
+		}
+	}
+
 	return patch, nil
+}
+
+func requiresNodeVersion(original, modified *v1.Node, options []NodePatchOption) bool {
+	specChanged := !reflect.DeepEqual(original.Spec.Taints, modified.Spec.Taints) ||
+		original.Spec.Unschedulable != modified.Spec.Unschedulable
+	lockMetadata := slices.Contains(options, OptimisticLock) && !reflect.DeepEqual(original, modified)
+
+	return specChanged || lockMetadata
 }
 
 // patchProjectionJSON marshals a projection, keeping the named metadata maps in

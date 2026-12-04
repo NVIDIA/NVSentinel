@@ -285,6 +285,10 @@ func (r *Reconciler) Start(ctx context.Context) error {
 
 	r.eventWatcher.SetFetchDocIDsFn(r.sourceDocIDsFromAnnotation)
 
+	if err := r.watchValidationRegistration(ctx, ds.HealthEventStore(), databaseClient); err != nil {
+		return fmt.Errorf("watch validation registration: %w", err)
+	}
+
 	r.configureColdStart(
 		ctx,
 		startFreshFromBreaker,
@@ -426,7 +430,6 @@ func (r *Reconciler) setupChangeStreamWatcher(
 	return unwrapable.Unwrap(), resumeControlDecision, nil
 }
 
-// setupNodeInformerCallbacks configures callbacks on the already-created node informer
 func (r *Reconciler) SetupNodeInformerCallbacks() {
 	r.k8sClient.NodeInformer.SetOnQuarantinedNodeDeletedCallback(func(nodeName string) {
 		metrics.CurrentQuarantinedNodes.WithLabelValues(nodeName).Set(0)
@@ -880,7 +883,8 @@ func (r *Reconciler) handleAlreadyQuarantinedNode(
 
 	// As when the first quarantine fails, write no status, so that cold start replays the event and applies it
 	// again. A replay is safe: the event is skipped where it is already tracked or its actions already applied.
-	if errors.Is(processingErr, errQuarantinedNodeNotUpdated) {
+	if errors.Is(processingErr, errQuarantinedNodeNotUpdated) ||
+		errors.Is(processingErr, common.ErrValidationHandoffPending) {
 		return nil, errors.Join(eligibilityErr, processingErr)
 	}
 
@@ -2199,7 +2203,7 @@ func (r *Reconciler) performUncordon(
 		return false, nil
 	}
 
-	annotationsToBeRemoved, taintsToBeRemoved, isUnCordon, validationRequestCreated, err :=
+	annotationsToBeRemoved, taintsToBeRemoved, isUnCordon, validationRequestCreated, cleanupGuard, err :=
 		r.triggerValidationOnUnquarantine(ctx, span, event, annotations, annotationsToBeRemoved, taintsToBeRemoved,
 			isUnCordon)
 	if err != nil {
@@ -2221,7 +2225,12 @@ func (r *Reconciler) performUncordon(
 		annotationsToBeRemoved,
 		labelsToRemove,
 		labelsMap,
+		cleanupGuard,
 	); err != nil {
+		if cleanupGuard != nil {
+			err = errors.Join(common.ErrValidationHandoffPending, err)
+		}
+
 		slog.ErrorContext(ctx, "Failed to untaint and uncordon node", "node", event.NodeName, "error", err)
 		metrics.ProcessingErrors.WithLabelValues("untaint_and_uncordon_error").Inc()
 		tracing.RecordError(span, err)
@@ -2268,12 +2277,12 @@ func (r *Reconciler) buildUncordonLabelsToRemove(ruleLabelsToRemove []config.Lab
 // and annotations will be preserved.
 func (r *Reconciler) triggerValidationOnUnquarantine(ctx context.Context, span trace.Span, event *protos.HealthEvent,
 	annotations map[string]string, annotationsToBeRemoved []string, taintsToBeRemoved []config.Taint,
-	isUnCordon bool) ([]string, []config.Taint, bool, bool, error) {
+	isUnCordon bool) ([]string, []config.Taint, bool, bool, informer.NodeCleanupGuard, error) {
 	if _, exists := annotations[common.QuarantineValidationHealthEventAnnotationKey]; !exists {
-		return annotationsToBeRemoved, taintsToBeRemoved, isUnCordon, false, nil
+		return annotationsToBeRemoved, taintsToBeRemoved, isUnCordon, false, nil, nil
 	}
 
-	validationRequestCreated, err := r.createValidationRequestIfRequested(ctx, event, annotations)
+	validationRequestCreated, guard, err := r.createValidationRequestIfRequested(ctx, event, annotations)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to create ValidationRequest for node, keeping node quarantined",
 			"node", event.NodeName, "error", err)
@@ -2284,7 +2293,7 @@ func (r *Reconciler) triggerValidationOnUnquarantine(ctx context.Context, span t
 			attribute.String("fault_quarantine.error.message", err.Error()),
 		)
 
-		return annotationsToBeRemoved, taintsToBeRemoved, isUnCordon, false, err
+		return annotationsToBeRemoved, taintsToBeRemoved, isUnCordon, false, nil, err
 	}
 
 	annotationsToBeRemoved = append(annotationsToBeRemoved, common.QuarantineValidationHealthEventAnnotationKey)
@@ -2296,15 +2305,15 @@ func (r *Reconciler) triggerValidationOnUnquarantine(ctx context.Context, span t
 		span.SetAttributes(attribute.Bool("fault_quarantine.validation_request.created", true))
 	}
 
-	return annotationsToBeRemoved, taintsToBeRemoved, isUnCordon, validationRequestCreated, nil
+	return annotationsToBeRemoved, taintsToBeRemoved, isUnCordon, validationRequestCreated, guard, nil
 }
 
 func (r *Reconciler) createValidationRequestIfRequested(ctx context.Context, event *protos.HealthEvent,
-	annotations map[string]string) (created bool, err error) {
+	annotations map[string]string) (bool, informer.NodeCleanupGuard, error) {
 	// This check is present if a stale validationHealthEvent annotation exists on a node before the feature was
 	// disabled (validation.enabled is false or validation.ruleSets is empty)
 	if r.validationClient == nil {
-		return false, nil
+		return false, nil, nil
 	}
 
 	nodeName := event.NodeName
@@ -2312,28 +2321,47 @@ func (r *Reconciler) createValidationRequestIfRequested(ctx context.Context, eve
 	tests, sessionID, err := r.validationClient.FetchValidationTestsFromQuarantineSession(
 		ctx, nodeName, annotations[common.QuarantineValidationHealthEventAnnotationKey])
 	if err != nil {
-		return false, fmt.Errorf("failed to aggregate validation session for node %s: %w", nodeName, err)
+		return false, nil, fmt.Errorf("failed to aggregate validation session for node %s: %w", nodeName, err)
 	}
 
 	if len(tests) == 0 {
-		return false, nil
+		return false, nil, nil
 	}
 
 	node, err := r.k8sClient.NodeInformer.GetNode(nodeName)
 	if err != nil {
-		return false, fmt.Errorf("failed to get node %s: %w", nodeName, err)
+		return false, nil, fmt.Errorf("failed to get node %s: %w", nodeName, err)
 	}
 
 	traceID := tracing.TraceIDFromMetadata(event.GetMetadata())
 	spanID := tracing.SpanIDFromSpan(tracing.SpanFromContext(ctx))
 
-	if err := r.validationClient.CreateValidationRequest(ctx, node, tests, sessionID, traceID, spanID); err != nil {
-		return false, err
+	guard, err := r.validationClient.CreateValidationRequest(ctx, node, tests, sessionID, traceID, spanID, event.GetId())
+	if err != nil {
+		return false, nil, err
 	}
 
 	slog.InfoContext(ctx, "Created ValidationRequest", "node", nodeName, "tests", tests)
 
-	return true, nil
+	return true, quarantineHandoffGuard(guard, annotations[common.QuarantineHealthEventAnnotationKey]), nil
+}
+
+func quarantineHandoffGuard(guard informer.NodeCleanupGuard, expected string) informer.NodeCleanupGuard {
+	if guard == nil {
+		return nil
+	}
+
+	return func(ctx context.Context, node *corev1.Node) error {
+		if node.Annotations[common.QuarantineHealthEventAnnotationKey] != expected {
+			return fmt.Errorf("%w: quarantine changed during handoff", common.ErrValidationHandoffPending)
+		}
+
+		if err := guard(ctx, node); err != nil {
+			return err
+		}
+
+		return nil
+	}
 }
 
 // prepareUncordonParams prepares parameters for uncordoning a node

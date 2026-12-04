@@ -276,7 +276,7 @@ func (c *ValidationClient) FetchValidationTestsFromQuarantineSession(ctx context
 }
 
 func (c *ValidationClient) CreateValidationRequest(ctx context.Context, node *corev1.Node, tests []string, sessionID,
-	traceID, spanID string) error {
+	traceID, spanID, recoveryID string) (informer.NodeCleanupGuard, error) {
 	data := templateData{
 		NodeName:  node.Name,
 		SessionID: sessionID,
@@ -287,12 +287,51 @@ func (c *ValidationClient) CreateValidationRequest(ctx context.Context, node *co
 
 	validationObject, _, err := templates.Render(c.resourceTemplate, data)
 	if err != nil {
-		return fmt.Errorf("failed to render ValidationRequest for node %s: %w", node.Name, err)
+		return nil, fmt.Errorf("failed to render ValidationRequest for node %s: %w", node.Name, err)
 	}
 
 	templates.SetNodeOwnerRef(validationObject, node)
 
-	return c.k8sClient.CreateValidationRequestResource(ctx, c.resourceGVR, validationObject)
+	if c.resourceGVR.Group == "nvsentinel.nvidia.com" && c.resourceGVR.Resource == "validationrequests" {
+		if recoveryID == "" {
+			return nil, fmt.Errorf("%w: %w: missing recovery event ID", common.ErrValidationHandoffPending,
+				common.ErrValidationRequestNotPersisted)
+		}
+
+		annotations := validationObject.GetAnnotations()
+		if annotations == nil {
+			annotations = map[string]string{}
+		}
+
+		annotations[common.ValidationRecoveryEventID] = recoveryID
+		validationObject.SetAnnotations(annotations)
+	}
+
+	return c.k8sClient.CreateValidationRequestHandoff(ctx, c.resourceGVR, validationObject)
+}
+
+// ObserveRegisteredHandoff derives the request for this quarantine without creating a replacement.
+func (c *ValidationClient) ObserveRegisteredHandoff(ctx context.Context,
+	node *corev1.Node) (string, informer.NodeCleanupGuard, error) {
+	if c.resourceGVR.Group != "nvsentinel.nvidia.com" || c.resourceGVR.Resource != "validationrequests" {
+		return "", nil, nil
+	}
+
+	tests, session, err := c.FetchValidationTestsFromQuarantineSession(ctx, node.Name,
+		node.Annotations[common.QuarantineValidationHealthEventAnnotationKey])
+	if err != nil || len(tests) == 0 {
+		return "", nil, err
+	}
+
+	expected, _, err := templates.Render(c.resourceTemplate,
+		templateData{NodeName: node.Name, SessionID: session, Tests: tests})
+	if err != nil {
+		return "", nil, err
+	}
+
+	templates.SetNodeOwnerRef(expected, node)
+
+	return c.k8sClient.ObserveValidationHandoff(ctx, expected)
 }
 
 func (c *ValidationClient) getTestsForHealthEvent(ctx context.Context, event *protos.HealthEvent) []string {
