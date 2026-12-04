@@ -115,6 +115,7 @@ The `RecommendedAction` values come from `data-models/protobufs/health_event.pro
 2. **Prefer to send health events on state transitions, not on every poll.** When a fault appears, send an unhealthy event. When the fault clears, send a healthy event. This rule is a best-effort optimization that decreases noise. It is not a correctness requirement. NVSentinel deduplicates repeated health events, so it is safe to send the same state again.
 3. **A healthy event clears the node condition.** When the component recovers, send `isHealthy=true` and `recommendedAction=NONE`.
 4. **`isFatal=true` is what triggers action.** A fatal health event shows as a Kubernetes node condition. A non-fatal health event becomes a Kubernetes Event instead.
+5. **Your monitor owns the recovery of its devices.** A healthy event clears a fault when it names the entities of that fault, so send the same entities in both. After a reboot, a device can move to another slot, or a new device can replace it in the same slot. Its new events then name other entities, and the old fault stays. If your faults name devices, keep a record of the devices on the node, keyed by a value that stays with the physical device, on storage that survives a reboot. On start, report the current state first. Then, for each device that moved or that a new device replaced, send a healthy event for each of your checks with the entities you reported for it before. Send nothing for a device that is missing with no new device in its slot, so that its fault stays.
 
 ---
 
