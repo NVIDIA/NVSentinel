@@ -17,8 +17,8 @@
 # default. These cases pin that default to a maintained multi-arch image (not
 # the frozen bitnamilegacy/os-shell) and pin the commands and users that image
 # has to support:
-#   - fix-state-permissions (nic-health-monitor): chown -R as root, read-only
-#     root filesystem, only CHOWN
+#   - fix-state-permissions (nic-health-monitor, nvhv-health-monitor): chown -R
+#     as root, read-only root filesystem, only CHOWN
 #   - fix-audit-log-permissions: chown and chmod as root
 #   - fix-cert-permissions: sh, cp, chmod, ls as the reading container's user
 suite: init container image
@@ -42,6 +42,35 @@ tests:
             - sh
             - -c
             - chown -R 65532:65532 /var/run/nic_health_monitor
+      - equal:
+          path: spec.template.spec.initContainers[0].securityContext.capabilities.add
+          value: ["CHOWN"]
+      - equal:
+          path: spec.template.spec.initContainers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.runAsUser
+          value: 65532
+
+  - it: uses the maintained default image for the NVHV state ownership fix
+    template: charts/nvhv-health-monitor/templates/daemonset.yaml
+    set:
+      global.nvhvHealthMonitor.enabled: true
+      nvhv-health-monitor.nvhv.image.repository: registry.example/nvhv
+      nvhv-health-monitor.nvhv.image.tag: v1
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[0].name
+          value: fix-state-permissions
+      - equal:
+          path: spec.template.spec.initContainers[0].image
+          value: public.ecr.aws/docker/library/alpine:3.24.4
+      - equal:
+          path: spec.template.spec.initContainers[0].command
+          value:
+            - sh
+            - -c
+            - chown -R 65532:65532 /var/lib/nvhv-health-monitor
       - equal:
           path: spec.template.spec.initContainers[0].securityContext.capabilities.add
           value: ["CHOWN"]
