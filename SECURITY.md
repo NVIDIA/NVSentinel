@@ -27,7 +27,7 @@ NVSentinel does not currently maintain long-term-support branches. Security and 
 
 ## Vulnerability Scanning
 
-Three scans check NVSentinel with [Grype](https://github.com/anchore/grype) and report each vulnerability that has a fix as a code scanning alert in the Security tab of the repository:
+Three scans check NVSentinel with [Grype](https://github.com/anchore/grype) and report each high or critical vulnerability that has a fix as a code scanning alert in the Security tab of the repository. Medium, low and unscored findings appear only in the summary of the scan run:
 
 - The daily scan checks the dependencies in the repository: the `go.mod` and `poetry.lock` file of each module.
 - The weekly scan checks the container images of the latest publish from `main`, such as `ghcr.io/nvidia/nvsentinel/janitor:main-<sha>`, including the packages of their base images.
