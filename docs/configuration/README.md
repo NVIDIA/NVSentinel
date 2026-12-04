@@ -22,9 +22,9 @@ This value sets the shell image for the helper init containers that NVSentinel m
 
 - `fix-audit-log-permissions` sets the ownership of the audit log directory.
 - `fix-cert-permissions` copies the PostgreSQL client certificates with the permissions that the client needs.
-- `fix-state-permissions` hands the NIC health monitor's state directory to UID 65532.
+- `fix-state-permissions` hands the state directory of the NIC health monitor and of the NVHV health monitor to UID 65532.
 
-A module runs the first two init containers only when [audit logging](../audit-logging.md) is enabled or when a client certificate is mounted. The NIC health monitor always runs `fix-state-permissions`.
+A module runs the first two init containers only when [audit logging](../audit-logging.md) is enabled or when a client certificate is mounted. The NIC and NVHV health monitors always run `fix-state-permissions`.
 
 ```yaml
 global:
@@ -189,7 +189,7 @@ A pod can preempt another pod only when its own priority is higher. Thus, on a s
 
 Assign a priority class to prevent this. The two values use the same split as the node-scheduling values above:
 
-- `priorityClassName` covers the node-level agents: the health monitor, metadata collector and nic-health-monitor DaemonSets, the preflight image cache, and platform-connectors.
+- `priorityClassName` covers the node-level agents: the health monitor, metadata collector, nic-health-monitor and nvhv-health-monitor DaemonSets, the preflight image cache, and platform-connectors.
 - `systemPriorityClassName` covers the control-plane components, for example labeler, nvidia-labeler, health-events-analyzer, fault-quarantine and node-drainer.
 
 Both values apply only to the components that NVSentinel's own charts render. The datastore needs its own key. See [Scope](#scope-nvsentinel-components-only) below.
@@ -253,7 +253,7 @@ global:
 
 This value sets the SELinux options for the pods that share host directories and do not run privileged:
 
-- platform-connectors, gpu-health-monitor, syslog-health-monitor, nic-health-monitor and pod-device-mapper. In `embedded-mode`, gpu-health-monitor runs privileged and does not need this value.
+- platform-connectors, gpu-health-monitor, syslog-health-monitor, nic-health-monitor, nvhv-health-monitor and pod-device-mapper. In `embedded-mode`, gpu-health-monitor runs privileged and does not need this value.
 - The modules that publish through the platform-connector socket: csp-health-monitor, health-events-analyzer, kubernetes-object-monitor, lifecycle-manager, nvcre-certification-monitor and slurm-drain-monitor.
 - When `global.auditLogging.enabled` is `true`, the modules that write audit logs to `/var/log/nvsentinel` on the node: fault-quarantine, fault-remediation, janitor, janitor-provider, labeler, nvidia-labeler, node-drainer and the platform-connector Deployment.
 
@@ -409,7 +409,7 @@ Several modules expose the same Kubernetes settings. These settings behave the s
 | `logLevel` | All | `debug`, `info`, `warn`, or `error` |
 | `nodeSelector`, `tolerations`, `affinity` | All | Pod placement. `global.nodeSelector` and `global.systemNodeSelector` set the defaults. See [Node Scheduling](#node-scheduling) |
 | `livenessProbe`, `readinessProbe` | `gpu-health-monitor`, `janitor-provider`, `preflight` | Standard Kubernetes probe fields. If a component starts slowly on a loaded node, increase `initialDelaySeconds`. The janitor chart has these keys but does not apply them. See [Inactive Values](./janitor.md#inactive-values) |
-| `updateStrategy` | The DaemonSets: `gpu-health-monitor`, `metadata-collector`, `nic-health-monitor`, `syslog-health-monitor` | Rolling update behavior, same shape as [Platform Connectors Update Strategy](#platform-connectors-update-strategy) |
+| `updateStrategy` | The DaemonSets: `gpu-health-monitor`, `metadata-collector`, `nic-health-monitor`, `nvhv-health-monitor`, `syslog-health-monitor` | Rolling update behavior, same shape as [Platform Connectors Update Strategy](#platform-connectors-update-strategy) |
 | `extraEnv` | `janitor`, `janitor-provider`, `lifecycle-manager`, `metadata-collector` | Extra environment variables on the module container, as a standard `env` list |
 | `podSecurityContext`, `containerSecurityContext`, `securityContext` | `incluster-file-server`, `preflight` | Pod-level and container-level security context. The defaults run as non-root with a read-only root filesystem. Make them less strict only for a documented need. The `janitor` and `lifecycle-manager` charts have these keys but do not apply them |
 | `clientCertMountPath` | `csp-health-monitor`, `fault-quarantine`, `fault-remediation`, `health-events-analyzer`, `node-drainer` | Mount path of the datastore client certificate. It must match the path for which the datastore chart issues certificates |
@@ -424,6 +424,7 @@ The dedicated guide of each module documents its additional configuration option
 - [CSP Health Monitor](./csp-health-monitor.md)
 - [Kubernetes Object Monitor](./kubernetes-object-monitor.md)
 - [NVCRE Certification Monitor](./nvcre-certification-monitor.md)
+- [NVHV Health Monitor](./nvhv-health-monitor.md)
 - [Platform Connectors](./platform-connectors.md)
 - [Metadata Collector](./metadata-collector.md)
 - [Labeler](./labeler.md)
