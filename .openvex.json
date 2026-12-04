@@ -3,7 +3,7 @@
   "@id": "https://github.com/NVIDIA/NVSentinel/.openvex.json",
   "author": "NVIDIA NVSentinel maintainers",
   "role": "Document Creator",
-  "timestamp": "2026-12-03T19:30:12Z",
+  "timestamp": "2026-12-04T04:28:44Z",
   "version": 3,
   "statements": [
     {
@@ -21,14 +21,14 @@
     },
     {
       "vulnerability": {"name": "CVE-2026-102633"},
-      "timestamp": "2026-12-03T19:30:12Z",
+      "timestamp": "2026-12-04T04:28:44Z",
       "products": [
-        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}, {"@id": "pkg:deb/ubuntu/libexpat1@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]},
         {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}, {"@id": "pkg:deb/ubuntu/libexpat1@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]}
       ],
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
-      "impact_statement": "libexpat1-dev holds only the headers and the static library for building against libexpat, and the NCCL check builds nothing. libexpat is in the PyTorch base image. Only Python, vim, git and cuda-gdb link it, and nccl-loopback runs none of them."
+      "impact_statement": "libexpat1-dev holds only the headers and the static library for building against libexpat, and the NCCL check builds nothing. libexpat is in the PyTorch base image. Only Python, vim, git and cuda-gdb link it, and nccl-loopback runs none of them. libexpat is loaded because python3.12 links it, but the NCCL check parses no XML: none of its Python processes imports xml, pyexpat, plistlib or xmlrpc."
     },
     {
       "vulnerability": {"name": "CVE-2026-103111"},
@@ -123,47 +123,47 @@
     },
     {
       "vulnerability": {"name": "CVE-2026-113351"},
-      "timestamp": "2026-12-03T19:30:12Z",
+      "timestamp": "2026-12-04T04:28:44Z",
       "products": [
-        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}, {"@id": "pkg:deb/ubuntu/libexpat1@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]},
         {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}, {"@id": "pkg:deb/ubuntu/libexpat1@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]}
       ],
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
-      "impact_statement": "libexpat1-dev holds only the headers and the static library for building against libexpat, and the NCCL check builds nothing. libexpat is in the PyTorch base image. Only Python, vim, git and cuda-gdb link it, and nccl-loopback runs none of them."
+      "impact_statement": "libexpat1-dev holds only the headers and the static library for building against libexpat, and the NCCL check builds nothing. libexpat is in the PyTorch base image. Only Python, vim, git and cuda-gdb link it, and nccl-loopback runs none of them. libexpat is loaded because python3.12 links it, but the NCCL check parses no XML: none of its Python processes imports xml, pyexpat, plistlib or xmlrpc."
     },
     {
       "vulnerability": {"name": "CVE-2026-115506"},
-      "timestamp": "2026-12-03T19:30:12Z",
+      "timestamp": "2026-12-04T04:28:44Z",
       "products": [
-        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}, {"@id": "pkg:deb/ubuntu/libexpat1@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]},
         {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}, {"@id": "pkg:deb/ubuntu/libexpat1@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]}
       ],
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
-      "impact_statement": "libexpat1-dev holds only the headers and the static library for building against libexpat, and the NCCL check builds nothing. libexpat is in the PyTorch base image. Only Python, vim, git and cuda-gdb link it, and nccl-loopback runs none of them."
+      "impact_statement": "libexpat1-dev holds only the headers and the static library for building against libexpat, and the NCCL check builds nothing. libexpat is in the PyTorch base image. Only Python, vim, git and cuda-gdb link it, and nccl-loopback runs none of them. libexpat is loaded because python3.12 links it, but the NCCL check parses no XML: none of its Python processes imports xml, pyexpat, plistlib or xmlrpc."
     },
     {
       "vulnerability": {"name": "CVE-2026-117610"},
-      "timestamp": "2026-12-03T19:30:12Z",
+      "timestamp": "2026-12-04T04:28:44Z",
       "products": [
-        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}, {"@id": "pkg:deb/ubuntu/libexpat1@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]},
         {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}, {"@id": "pkg:deb/ubuntu/libexpat1@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]}
       ],
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
-      "impact_statement": "libexpat1-dev holds only the headers and the static library for building against libexpat, and the NCCL check builds nothing. libexpat is in the PyTorch base image. Only Python, vim, git and cuda-gdb link it, and nccl-loopback runs none of them."
+      "impact_statement": "libexpat1-dev holds only the headers and the static library for building against libexpat, and the NCCL check builds nothing. libexpat is in the PyTorch base image. Only Python, vim, git and cuda-gdb link it, and nccl-loopback runs none of them. libexpat is loaded because python3.12 links it, but the NCCL check parses no XML: none of its Python processes imports xml, pyexpat, plistlib or xmlrpc."
     },
     {
       "vulnerability": {"name": "CVE-2026-118370"},
-      "timestamp": "2026-12-03T19:30:12Z",
+      "timestamp": "2026-12-04T04:28:44Z",
       "products": [
-        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}, {"@id": "pkg:deb/ubuntu/libexpat1@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]},
         {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}, {"@id": "pkg:deb/ubuntu/libexpat1@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]}
       ],
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
-      "impact_statement": "libexpat1-dev holds only the headers and the static library for building against libexpat, and the NCCL check builds nothing. libexpat is in the PyTorch base image. Only Python, vim, git and cuda-gdb link it, and nccl-loopback runs none of them."
+      "impact_statement": "libexpat1-dev holds only the headers and the static library for building against libexpat, and the NCCL check builds nothing. libexpat is in the PyTorch base image. Only Python, vim, git and cuda-gdb link it, and nccl-loopback runs none of them. libexpat is loaded because python3.12 links it, but the NCCL check parses no XML: none of its Python processes imports xml, pyexpat, plistlib or xmlrpc."
     },
     {
       "vulnerability": {"name": "CVE-2026-119079"},
@@ -175,6 +175,17 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The krb5 libraries are in the PyTorch base image. Only curl, ssh, git and LLVM tools link them, and the NCCL check runs none of them."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-137992"},
+      "timestamp": "2026-12-04T04:28:44Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}, {"@id": "pkg:deb/ubuntu/libexpat1@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}, {"@id": "pkg:deb/ubuntu/libexpat1@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "libexpat is loaded because python3.12 links it, but the NCCL check parses no XML: none of its Python processes imports xml, pyexpat, plistlib or xmlrpc. libexpat1-dev holds only the headers and the static library for building against libexpat, and the NCCL check builds nothing. libexpat is in the PyTorch base image. Only Python, vim, git and cuda-gdb link it, and nccl-loopback runs none of them."
     },
     {
       "vulnerability": {"name": "CVE-2026-3441"},
@@ -244,14 +255,14 @@
     },
     {
       "vulnerability": {"name": "CVE-2026-77214"},
-      "timestamp": "2026-12-03T19:30:12Z",
+      "timestamp": "2026-12-04T04:28:44Z",
       "products": [
-        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}, {"@id": "pkg:deb/ubuntu/libexpat1@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]},
         {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}, {"@id": "pkg:deb/ubuntu/libexpat1@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]}
       ],
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
-      "impact_statement": "libexpat1-dev holds only the headers and the static library for building against libexpat, and the NCCL check builds nothing. libexpat is in the PyTorch base image. Only Python, vim, git and cuda-gdb link it, and nccl-loopback runs none of them."
+      "impact_statement": "libexpat1-dev holds only the headers and the static library for building against libexpat, and the NCCL check builds nothing. libexpat is in the PyTorch base image. Only Python, vim, git and cuda-gdb link it, and nccl-loopback runs none of them. libexpat is loaded because python3.12 links it, but the NCCL check parses no XML: none of its Python processes imports xml, pyexpat, plistlib or xmlrpc."
     },
     {
       "vulnerability": {"name": "CVE-2026-82560"},
@@ -403,14 +414,14 @@
     },
     {
       "vulnerability": {"name": "CVE-2026-93990"},
-      "timestamp": "2026-12-03T19:30:12Z",
+      "timestamp": "2026-12-04T04:28:44Z",
       "products": [
-        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}, {"@id": "pkg:deb/ubuntu/libexpat1@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]},
         {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}, {"@id": "pkg:deb/ubuntu/libexpat1@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]}
       ],
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
-      "impact_statement": "libexpat1-dev holds only the headers and the static library for building against libexpat, and the NCCL check builds nothing. libexpat is in the PyTorch base image. Only Python, vim, git and cuda-gdb link it, and nccl-loopback runs none of them."
+      "impact_statement": "libexpat1-dev holds only the headers and the static library for building against libexpat, and the NCCL check builds nothing. libexpat is in the PyTorch base image. Only Python, vim, git and cuda-gdb link it, and nccl-loopback runs none of them. libexpat is loaded because python3.12 links it, but the NCCL check parses no XML: none of its Python processes imports xml, pyexpat, plistlib or xmlrpc."
     },
     {
       "vulnerability": {"name": "GHSA-27vj-qcqg-25rc"},
