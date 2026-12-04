@@ -3,9 +3,33 @@
   "@id": "https://github.com/NVIDIA/NVSentinel/.openvex.json",
   "author": "NVIDIA NVSentinel maintainers",
   "role": "Document Creator",
-  "timestamp": "2026-12-02T09:14:11Z",
+  "timestamp": "2026-12-03T19:30:12Z",
   "version": 3,
   "statements": [
+    {
+      "vulnerability": {"name": "CVE-2025-1352"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/libelf1t64@0.190-1.1ubuntu0.1?arch=amd64&distro=ubuntu-24.04&upstream=elfutils"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/libelf1t64@0.190-1.1ubuntu0.1?arch=amd64&distro=ubuntu-24.04&upstream=elfutils"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libelf1t64@0.190-1.1ubuntu0.1?arch=amd64&distro=ubuntu-24.04&upstream=elfutils"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libelf1t64@0.190-1.1ubuntu0.1?arch=amd64&distro=ubuntu-24.04&upstream=elfutils"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The vulnerable code is in libdw of elfutils, which the image does not install. libelf1t64 holds only libelf."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-102633"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}, {"@id": "pkg:deb/ubuntu/libexpat1@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "libexpat1-dev holds only the headers and the static library for building against libexpat, and the NCCL check builds nothing. libexpat is in the PyTorch base image. Only Python, vim, git and cuda-gdb link it, and nccl-loopback runs none of them."
+    },
     {
       "vulnerability": {"name": "CVE-2026-103111"},
       "timestamp": "2026-11-16T00:00:00Z",
@@ -20,6 +44,17 @@
       "impact_statement": "libpcre2-8 is a library of the base image that no NVSentinel process loads."
     },
     {
+      "vulnerability": {"name": "CVE-2026-107778"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libgssapi-krb5-2@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libk5crypto3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5-3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5support0@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libgssapi-krb5-2@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libk5crypto3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5-3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5support0@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The krb5 libraries are in the PyTorch base image. Only curl, ssh, git and LLVM tools link them, and the NCCL check runs none of them."
+    },
+    {
       "vulnerability": {"name": "CVE-2026-109518"},
       "timestamp": "2026-11-16T00:00:00Z",
       "products": [
@@ -30,6 +65,138 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "apt is in the base image. No NVSentinel process runs apt or installs packages at run time."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-112314"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libgssapi-krb5-2@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libk5crypto3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5-3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5support0@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libgssapi-krb5-2@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libk5crypto3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5-3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5support0@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The krb5 libraries are in the PyTorch base image. Only curl, ssh, git and LLVM tools link them, and the NCCL check runs none of them."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-112320"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libgssapi-krb5-2@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libk5crypto3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5-3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5support0@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libgssapi-krb5-2@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libk5crypto3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5-3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5support0@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The krb5 libraries are in the PyTorch base image. Only curl, ssh, git and LLVM tools link them, and the NCCL check runs none of them."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-112321"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libgssapi-krb5-2@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libk5crypto3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5-3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5support0@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libgssapi-krb5-2@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libk5crypto3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5-3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5support0@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The krb5 libraries are in the PyTorch base image. Only curl, ssh, git and LLVM tools link them, and the NCCL check runs none of them."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-112322"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libgssapi-krb5-2@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libk5crypto3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5-3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5support0@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libgssapi-krb5-2@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libk5crypto3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5-3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5support0@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The krb5 libraries are in the PyTorch base image. Only curl, ssh, git and LLVM tools link them, and the NCCL check runs none of them."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-112323"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libgssapi-krb5-2@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libk5crypto3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5-3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5support0@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libgssapi-krb5-2@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libk5crypto3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5-3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5support0@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The krb5 libraries are in the PyTorch base image. Only curl, ssh, git and LLVM tools link them, and the NCCL check runs none of them."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-113351"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}, {"@id": "pkg:deb/ubuntu/libexpat1@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "libexpat1-dev holds only the headers and the static library for building against libexpat, and the NCCL check builds nothing. libexpat is in the PyTorch base image. Only Python, vim, git and cuda-gdb link it, and nccl-loopback runs none of them."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-115506"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}, {"@id": "pkg:deb/ubuntu/libexpat1@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "libexpat1-dev holds only the headers and the static library for building against libexpat, and the NCCL check builds nothing. libexpat is in the PyTorch base image. Only Python, vim, git and cuda-gdb link it, and nccl-loopback runs none of them."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-117610"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}, {"@id": "pkg:deb/ubuntu/libexpat1@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "libexpat1-dev holds only the headers and the static library for building against libexpat, and the NCCL check builds nothing. libexpat is in the PyTorch base image. Only Python, vim, git and cuda-gdb link it, and nccl-loopback runs none of them."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-118370"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}, {"@id": "pkg:deb/ubuntu/libexpat1@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "libexpat1-dev holds only the headers and the static library for building against libexpat, and the NCCL check builds nothing. libexpat is in the PyTorch base image. Only Python, vim, git and cuda-gdb link it, and nccl-loopback runs none of them."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-119079"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libgssapi-krb5-2@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libk5crypto3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5-3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5support0@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libgssapi-krb5-2@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libk5crypto3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5-3@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5support0@1.20.1-6ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=krb5"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The krb5 libraries are in the PyTorch base image. Only curl, ssh, git and LLVM tools link them, and the NCCL check runs none of them."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-3441"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/binutils-common@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/binutils-x86-64-linux-gnu@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/binutils@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04"}, {"@id": "pkg:deb/ubuntu/libbinutils@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/libctf-nobfd0@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/libctf0@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/libgprofng0@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/libsframe1@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/binutils-common@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/binutils-x86-64-linux-gnu@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/binutils@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04"}, {"@id": "pkg:deb/ubuntu/libbinutils@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/libctf-nobfd0@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/libctf0@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/libgprofng0@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/libsframe1@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "binutils is in the PyTorch base image for building code. Only the binutils tools link its libraries, and the NCCL check runs none of them."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-3442"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/binutils-common@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/binutils-x86-64-linux-gnu@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/binutils@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04"}, {"@id": "pkg:deb/ubuntu/libbinutils@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/libctf-nobfd0@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/libctf0@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/libgprofng0@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/libsframe1@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/binutils-common@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/binutils-x86-64-linux-gnu@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/binutils@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04"}, {"@id": "pkg:deb/ubuntu/libbinutils@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/libctf-nobfd0@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/libctf0@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/libgprofng0@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/libsframe1@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "binutils is in the PyTorch base image for building code. Only the binutils tools link its libraries, and the NCCL check runs none of them."
     },
     {
       "vulnerability": {"name": "CVE-2026-63388"},
@@ -43,6 +210,28 @@
       "impact_statement": "libevent is a library of the base image that no NVSentinel process loads."
     },
     {
+      "vulnerability": {"name": "CVE-2026-6554"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libpcap0.8t64@1.10.4-4.1ubuntu3.1?arch=amd64&distro=ubuntu-24.04&upstream=libpcap"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libpcap0.8t64@1.10.4-4.1ubuntu3.1?arch=amd64&distro=ubuntu-24.04&upstream=libpcap"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "libpcap is in the PyTorch base image. Only the DPDK tools and libraries link it, and the NCCL check does not run DPDK."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-6846"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/binutils-common@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/binutils-x86-64-linux-gnu@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/binutils@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04"}, {"@id": "pkg:deb/ubuntu/libbinutils@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/libctf-nobfd0@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/libctf0@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/libgprofng0@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/libsframe1@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/binutils-common@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/binutils-x86-64-linux-gnu@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/binutils@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04"}, {"@id": "pkg:deb/ubuntu/libbinutils@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/libctf-nobfd0@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/libctf0@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/libgprofng0@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}, {"@id": "pkg:deb/ubuntu/libsframe1@2.42-4ubuntu2.10?arch=amd64&distro=ubuntu-24.04&upstream=binutils"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "binutils is in the PyTorch base image for building code. Only the binutils tools link its libraries, and the NCCL check runs none of them."
+    },
+    {
       "vulnerability": {"name": "CVE-2026-74860"},
       "timestamp": "2026-11-16T00:00:00Z",
       "products": [
@@ -52,6 +241,17 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "libxml2 is a library of the base image that no NVSentinel process loads."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-77214"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}, {"@id": "pkg:deb/ubuntu/libexpat1@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "libexpat1-dev holds only the headers and the static library for building against libexpat, and the NCCL check builds nothing. libexpat is in the PyTorch base image. Only Python, vim, git and cuda-gdb link it, and nccl-loopback runs none of them."
     },
     {
       "vulnerability": {"name": "CVE-2026-82560"},
@@ -202,6 +402,17 @@
       "impact_statement": "libpcre2-8 is a library of the base image that no NVSentinel process loads."
     },
     {
+      "vulnerability": {"name": "CVE-2026-93990"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}, {"@id": "pkg:deb/ubuntu/libexpat1@2.6.1-2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=expat"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "libexpat1-dev holds only the headers and the static library for building against libexpat, and the NCCL check builds nothing. libexpat is in the PyTorch base image. Only Python, vim, git and cuda-gdb link it, and nccl-loopback runs none of them."
+    },
+    {
       "vulnerability": {"name": "GHSA-27vj-qcqg-25rc"},
       "timestamp": "2026-11-13T00:00:00Z",
       "products": [
@@ -213,37 +424,195 @@
       "impact_statement": "fsspec is a Python package of the PyTorch base image that no NVSentinel process imports."
     },
     {
-      "vulnerability": {"name": "GHSA-wf93-45jw-7689"},
-      "timestamp": "2026-11-16T00:00:00Z",
+      "vulnerability": {"name": "GHSA-5rjg-fvgr-3xxf"},
+      "timestamp": "2026-12-03T19:30:12Z",
       "products": [
-        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:pypi/pip@26.0.1"}]},
-        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:pypi/pip@26.0.1"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:pypi/setuptools@68.1.2"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:pypi/setuptools@68.1.2"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The Ubuntu pip, setuptools and wheel packages are in /usr/lib/python3/dist-packages of the PyTorch base image. Newer copies in /usr/local/lib/python3.12/dist-packages come first on the Python path, and the NCCL check does not run pip or install packages."
+    },
+    {
+      "vulnerability": {"name": "GHSA-8rrh-rw8j-w5fx"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:pypi/wheel@0.42.0"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:pypi/wheel@0.42.0"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The Ubuntu pip, setuptools and wheel packages are in /usr/lib/python3/dist-packages of the PyTorch base image. Newer copies in /usr/local/lib/python3.12/dist-packages come first on the Python path, and the NCCL check does not run pip or install packages."
+    },
+    {
+      "vulnerability": {"name": "GHSA-cx63-2mw6-8hw5"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:pypi/setuptools@68.1.2"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:pypi/setuptools@68.1.2"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The Ubuntu pip, setuptools and wheel packages are in /usr/lib/python3/dist-packages of the PyTorch base image. Newer copies in /usr/local/lib/python3.12/dist-packages come first on the Python path, and the NCCL check does not run pip or install packages."
+    },
+    {
+      "vulnerability": {"name": "GHSA-wf93-45jw-7689"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:pypi/pip@24.0"}, {"@id": "pkg:pypi/pip@26.0.1"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:pypi/pip@24.0"}, {"@id": "pkg:pypi/pip@26.0.1"}]},
         {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:pypi/pip@24.0"}]},
         {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:pypi/pip@24.0"}]}
       ],
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
-      "impact_statement": "pip is in the base image, inside Nsight Systems and in /opt/venv, where python3 -m venv installs it. No NVSentinel process runs or imports it."
+      "impact_statement": "pip is in the base image, inside Nsight Systems and in /opt/venv, where python3 -m venv installs it. No NVSentinel process runs or imports it. The Ubuntu pip, setuptools and wheel packages are in /usr/lib/python3/dist-packages of the PyTorch base image. Newer copies in /usr/local/lib/python3.12/dist-packages come first on the Python path, and the NCCL check does not run pip or install packages."
+    },
+    {
+      "vulnerability": {"name": "GO-2026-5026"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Go 1.26.5 is in nic_sampler, an Nsight Systems plugin in the PyTorch base image. The NCCL check does not run Nsight Systems."
+    },
+    {
+      "vulnerability": {"name": "GO-2026-5942"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Go 1.26.5 is in nic_sampler, an Nsight Systems plugin in the PyTorch base image. The NCCL check does not run Nsight Systems."
+    },
+    {
+      "vulnerability": {"name": "GO-2026-5972"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Go 1.26.5 is in nic_sampler, an Nsight Systems plugin in the PyTorch base image. The NCCL check does not run Nsight Systems."
+    },
+    {
+      "vulnerability": {"name": "GO-2026-6088"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Go 1.26.5 is in nic_sampler, an Nsight Systems plugin in the PyTorch base image. The NCCL check does not run Nsight Systems."
+    },
+    {
+      "vulnerability": {"name": "GO-2026-6089"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Go 1.26.5 is in nic_sampler, an Nsight Systems plugin in the PyTorch base image. The NCCL check does not run Nsight Systems."
+    },
+    {
+      "vulnerability": {"name": "GO-2026-6090"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Go 1.26.5 is in nic_sampler, an Nsight Systems plugin in the PyTorch base image. The NCCL check does not run Nsight Systems."
     },
     {
       "vulnerability": {"name": "GO-2026-6603"},
-      "timestamp": "2026-11-16T00:00:00Z",
+      "timestamp": "2026-12-03T19:30:12Z",
       "products": [
-        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:golang/golang.org/x/net@v0.56.0"}]}
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:golang/golang.org/x/net@v0.56.0"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]}
       ],
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
-      "impact_statement": "The vulnerable code is in wandb-core, a Go binary of the PyTorch base image that no NVSentinel process runs. In log-collector, the vulnerable code is the HTTP/2 server code in kubectl, which log-collector runs only as a client."
+      "impact_statement": "The vulnerable code is in wandb-core, a Go binary of the PyTorch base image that no NVSentinel process runs. In log-collector, the vulnerable code is the HTTP/2 server code in kubectl, which log-collector runs only as a client. Go 1.26.5 is in nic_sampler, an Nsight Systems plugin in the PyTorch base image. The NCCL check does not run Nsight Systems."
+    },
+    {
+      "vulnerability": {"name": "GO-2026-6604"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Go 1.26.5 is in nic_sampler, an Nsight Systems plugin in the PyTorch base image. The NCCL check does not run Nsight Systems."
+    },
+    {
+      "vulnerability": {"name": "GO-2026-6605"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Go 1.26.5 is in nic_sampler, an Nsight Systems plugin in the PyTorch base image. The NCCL check does not run Nsight Systems."
+    },
+    {
+      "vulnerability": {"name": "GO-2026-6607"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Go 1.26.5 is in nic_sampler, an Nsight Systems plugin in the PyTorch base image. The NCCL check does not run Nsight Systems."
+    },
+    {
+      "vulnerability": {"name": "GO-2026-6608"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Go 1.26.5 is in nic_sampler, an Nsight Systems plugin in the PyTorch base image. The NCCL check does not run Nsight Systems."
+    },
+    {
+      "vulnerability": {"name": "GO-2026-6609"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Go 1.26.5 is in nic_sampler, an Nsight Systems plugin in the PyTorch base image. The NCCL check does not run Nsight Systems."
     },
     {
       "vulnerability": {"name": "GO-2026-6610"},
-      "timestamp": "2026-11-16T00:00:00Z",
+      "timestamp": "2026-12-03T19:30:12Z",
       "products": [
-        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:golang/golang.org/x/net@v0.56.0"}]}
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:golang/golang.org/x/net@v0.56.0"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]}
       ],
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
-      "impact_statement": "The vulnerable code is in wandb-core, a Go binary of the PyTorch base image that no NVSentinel process runs. In log-collector, the problem affects kubectl only as a reverse proxy, and log-collector never runs kubectl proxy or port-forward."
+      "impact_statement": "The vulnerable code is in wandb-core, a Go binary of the PyTorch base image that no NVSentinel process runs. In log-collector, the problem affects kubectl only as a reverse proxy, and log-collector never runs kubectl proxy or port-forward. Go 1.26.5 is in nic_sampler, an Nsight Systems plugin in the PyTorch base image. The NCCL check does not run Nsight Systems."
     },
     {
       "vulnerability": {"name": "GO-2026-6611"},
@@ -256,24 +625,61 @@
       "impact_statement": "The vulnerable code in kubectl needs a malicious HTTP/2 peer. In log-collector, the only peer is the Kubernetes API server, which kubectl authenticates with TLS."
     },
     {
-      "vulnerability": {"name": "GO-2026-6612"},
-      "timestamp": "2026-11-16T00:00:00Z",
+      "vulnerability": {"name": "GO-2026-6611"},
+      "timestamp": "2026-12-03T19:30:12Z",
       "products": [
-        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:golang/golang.org/x/net@v0.56.0"}]}
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]}
       ],
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
-      "impact_statement": "The vulnerable code is in wandb-core, a Go binary of the PyTorch base image that no NVSentinel process runs. In log-collector, the vulnerable code is the HTTP/2 server code in kubectl, which log-collector runs only as a client."
+      "impact_statement": "Go 1.26.5 is in nic_sampler, an Nsight Systems plugin in the PyTorch base image. The NCCL check does not run Nsight Systems."
+    },
+    {
+      "vulnerability": {"name": "GO-2026-6612"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:golang/golang.org/x/net@v0.56.0"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The vulnerable code is in wandb-core, a Go binary of the PyTorch base image that no NVSentinel process runs. In log-collector, the vulnerable code is the HTTP/2 server code in kubectl, which log-collector runs only as a client. Go 1.26.5 is in nic_sampler, an Nsight Systems plugin in the PyTorch base image. The NCCL check does not run Nsight Systems."
+    },
+    {
+      "vulnerability": {"name": "GO-2026-6613"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Go 1.26.5 is in nic_sampler, an Nsight Systems plugin in the PyTorch base image. The NCCL check does not run Nsight Systems."
     },
     {
       "vulnerability": {"name": "GO-2026-6617"},
-      "timestamp": "2026-11-16T00:00:00Z",
+      "timestamp": "2026-12-03T19:30:12Z",
       "products": [
-        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:golang/golang.org/x/net@v0.56.0"}]}
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:golang/golang.org/x/net@v0.56.0"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.5"}]}
       ],
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
-      "impact_statement": "The vulnerable code is in wandb-core, a Go binary of the PyTorch base image that no NVSentinel process runs. In log-collector, the vulnerable code is the HTTP/2 server code in kubectl, which log-collector runs only as a client."
+      "impact_statement": "The vulnerable code is in wandb-core, a Go binary of the PyTorch base image that no NVSentinel process runs. In log-collector, the vulnerable code is the HTTP/2 server code in kubectl, which log-collector runs only as a client. Go 1.26.5 is in nic_sampler, an Nsight Systems plugin in the PyTorch base image. The NCCL check does not run Nsight Systems."
+    },
+    {
+      "vulnerability": {"name": "GO-2026-6860"},
+      "timestamp": "2026-12-03T19:30:12Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:golang/golang.org/x/net@v0.61.0"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:golang/golang.org/x/net@v0.61.0"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "golang.org/x/net v0.61.0 is in wandb-core of the PyTorch base image. Only the wandb Python package starts wandb-core, and the NCCL check does not use wandb."
     }
   ]
 }
