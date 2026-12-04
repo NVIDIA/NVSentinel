@@ -26,7 +26,7 @@
 # pod never starts, or drops the report.
 {{- $deploymentEnabled := include "nvsentinel.pcDeployment.enabled" . }}
 {{- $daemonsetEnabled := include "nvsentinel.pcDaemonset.enabled" . }}
-{{- range $chart, $toggle := dict "gpu-health-monitor" "gpuHealthMonitor" "syslog-health-monitor" "syslogHealthMonitor" "nic-health-monitor" "nicHealthMonitor" "kubernetes-object-monitor" "kubernetesObjectMonitor" "slurm-drain-monitor" "slurmDrainMonitor" "csp-health-monitor" "cspHealthMonitor" "nvcre-certification-monitor" "nvcreCertificationMonitor" "health-events-analyzer" "healthEventsAnalyzer" "preflight" "preflight" }}
+{{- range $chart, $toggle := dict "gpu-health-monitor" "gpuHealthMonitor" "syslog-health-monitor" "syslogHealthMonitor" "nic-health-monitor" "nicHealthMonitor" "nvhv-health-monitor" "nvhvHealthMonitor" "kubernetes-object-monitor" "kubernetesObjectMonitor" "slurm-drain-monitor" "slurmDrainMonitor" "csp-health-monitor" "cspHealthMonitor" "nvcre-certification-monitor" "nvcreCertificationMonitor" "health-events-analyzer" "healthEventsAnalyzer" "preflight" "preflight" }}
 {{- $enabled := (index (($.Values.global) | default dict) $toggle | default dict).enabled }}
 {{- $publishTo := (index $.Values $chart | default dict).publishTo | default "socket" }}
 {{- if and $enabled (eq $publishTo "deployment") (not $deploymentEnabled) }}

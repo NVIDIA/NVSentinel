@@ -1,0 +1,79 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# The assertions match whole controller blocks rather than a lone "manualMode:" line, because
+# the key is absent from a block when it is not set and Go's regexp has no negative lookahead,
+# so a pattern for one block would otherwise match the key in a later one.
+suite: janitor per-controller manual mode
+release:
+  name: nvsentinel
+  namespace: nvsentinel
+templates:
+  - charts/janitor/templates/configmap.yaml
+set:
+  global.janitor.enabled: true
+tests:
+  - it: emits manualMode only in the global block by default
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'global:\n  timeout: 25m\n  manualMode: false\n'
+      # No controller emits the key, so janitor applies config.manualMode to each of them.
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'rebootNodeController:\n  enabled: true\n  timeout: 25m\n\nterminateNodeController:\n  enabled: true\n  timeout: 25m\n\ngpuResetController:\n  enabled: true\n  timeout: 25m\n  resetJob:'
+
+  - it: leaves every controller inheriting when only the global value is set
+    set:
+      janitor.config.manualMode: true
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'global:\n  timeout: 25m\n  manualMode: true\n'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'rebootNodeController:\n  enabled: true\n  timeout: 25m\n\nterminateNodeController:\n  enabled: true\n  timeout: 25m\n\ngpuResetController:\n  enabled: true\n  timeout: 25m\n  resetJob:'
+
+  - it: lets one controller opt out of a global manual mode
+    set:
+      janitor.config.manualMode: true
+      janitor.config.controllers.gpuReset.manualMode: false
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'global:\n  timeout: 25m\n  manualMode: true\n'
+      # Reboot and terminate still inherit the global true.
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'rebootNodeController:\n  enabled: true\n  timeout: 25m\n\nterminateNodeController:\n  enabled: true\n  timeout: 25m\n\ngpuResetController:'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'gpuResetController:\n  enabled: true\n  timeout: 25m\n  manualMode: false\n'
+
+  - it: sets each controller independently
+    set:
+      janitor.config.manualMode: false
+      janitor.config.controllers.rebootNode.manualMode: true
+      janitor.config.controllers.terminateNode.manualMode: true
+      janitor.config.controllers.gpuReset.manualMode: false
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'rebootNodeController:\n  enabled: true\n  timeout: 25m\n  manualMode: true\n'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'terminateNodeController:\n  enabled: true\n  timeout: 25m\n  manualMode: true\n'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'gpuResetController:\n  enabled: true\n  timeout: 25m\n  manualMode: false\n'
