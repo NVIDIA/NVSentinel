@@ -122,6 +122,9 @@ class Stored:
     gpus: dict[str, GpuRecord] | None
     # The held recoveries stored with the inventory.
     held: list[HeldRecovery]
+    # True when the file exists but cannot be read or has an unknown format. It can
+    # still hold recoveries, for example ones that a later release wrote.
+    unreadable: bool = False
 
 
 def load(path: str) -> Stored:
@@ -133,15 +136,15 @@ def load(path: str) -> Stored:
         return Stored(gpus=None, held=[])
     except (OSError, ValueError) as e:
         log.error("Failed to read the GPU inventory at %s: %s", path, e)
-        return Stored(gpus=None, held=[])
+        return Stored(gpus=None, held=[], unreadable=True)
 
     if not isinstance(loaded, dict) or loaded.get("version") != INVENTORY_VERSION:
         log.error("Ignoring the GPU inventory at %s: unknown format", path)
-        return Stored(gpus=None, held=[])
+        return Stored(gpus=None, held=[], unreadable=True)
     gpus = loaded.get("gpus")
     if not isinstance(gpus, list):
         log.error("Ignoring the GPU inventory at %s: unknown format", path)
-        return Stored(gpus=None, held=[])
+        return Stored(gpus=None, held=[], unreadable=True)
 
     inventory: dict[str, GpuRecord] = {}
     for gpu in gpus:

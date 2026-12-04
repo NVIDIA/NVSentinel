@@ -117,7 +117,10 @@ class TestLoadSave(unittest.TestCase):
                         f.write(content)
                 elif os.path.exists(self.path):
                     os.remove(self.path)
-                self.assertIsNone(device_inventory.load(self.path).gpus)
+                stored = device_inventory.load(self.path)
+                self.assertIsNone(stored.gpus)
+                # Only a file that exists can still hold recoveries.
+                self.assertEqual(stored.unreadable, content is not None)
 
     def test_round_trip_with_held_recoveries(self) -> None:
         held = [HeldRecovery(watch="DCGM_HEALTH_WATCH_PCIE", gpu_uuid="GPU-cccc", entities=A0.entities())]
@@ -141,7 +144,7 @@ class TestLoadSave(unittest.TestCase):
         held = {"watch": "DCGM_HEALTH_WATCH_PCIE", "gpu_uuid": "GPU-cccc", "entities": [["GPU", "0"]]}
         with open(self.path, "w") as f:
             json.dump({"version": 99, "gpus": [], "held": [held]}, f)
-        self.assertEqual(device_inventory.load(self.path), device_inventory.Stored(gpus=None, held=[]))
+        self.assertEqual(device_inventory.load(self.path), device_inventory.Stored(gpus=None, held=[], unreadable=True))
 
     def test_save_to_missing_directory_fails(self) -> None:
         self.assertFalse(device_inventory.save(os.path.join(self.dir.name, "missing", "inventory.json"), {}))
@@ -332,6 +335,21 @@ class TestProcessorInventory(unittest.TestCase):
 
         self.assertEqual(self._processor([new_gpu], enabled_field_watches=frozenset())._held_recoveries, [])
         self.assertEqual(self._processor([new_gpu])._held_recoveries, held)
+
+    def test_unreadable_inventory_is_not_overwritten(self) -> None:
+        held = {"watch": "DCGM_HEALTH_WATCH_PCIE", "gpu_uuid": "GPU-cccc", "entities": [["GPU", "0"]]}
+        content = json.dumps({"version": 99, "gpus": [], "held": [held]})
+        with open(self.inventory_path, "w") as f:
+            f.write(content)
+        new_gpu = GpuRecord(uuid="GPU-cccc", index="0", pci="0000:17:00.0")
+        processor = self._processor([new_gpu])
+
+        processor.health_event_occurred(self._poll(), [0])
+
+        sent = [event for batch in self.sent for event in batch]
+        self.assertFalse(any("moved or was replaced" in event.message for event in sent))
+        with open(self.inventory_path) as f:
+            self.assertEqual(f.read(), content)
 
     def test_moved_gpu_clears_its_stored_entities(self) -> None:
         device_inventory.save(self.inventory_path, {A0.uuid: A0, B1.uuid: B1})

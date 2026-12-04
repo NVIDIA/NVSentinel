@@ -251,6 +251,11 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
         # The stored inventory is compared once, on the first poll that has the
         # UUID and PCI address of every GPU, and written after its events are sent.
         stored = device_inventory.load(self._inventory_path) if self._inventory_path else None
+        if stored is not None and stored.unreadable:
+            # The file can still hold recoveries that wait for a GPU. Writing a new inventory
+            # would lose them, so the monitor neither compares nor writes it until a restart.
+            log.error("The GPU inventory cannot be read; GPUs that moved or were replaced are not detected")
+            self._inventory_path = ""
         self._stored_inventory = stored.gpus if stored else None
         self._inventory_pending = bool(self._inventory_path)
         # Recoveries that wait until their check reports the GPU that is now in the slot.
