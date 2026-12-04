@@ -101,6 +101,22 @@ func TestExtractInfoFromNVSwitchErrorMsg(t *testing.T) {
 			},
 		},
 		{
+			name: "Switch-scope fatal error (no Link segment)",
+			line: "nvidia-nvswitch0: SXid (PCI:0000:05:00.0): 10009, Fatal, Firmware recovery mode (0x3/0x219, 0x10e528, 0x0, 0x0/0x0, 0x0, 0x5630033, 0x0, 0x0",
+			expectedEvent: &sxidErrorEvent{
+				NVSwitch: 0,
+				ErrorNum: 10009,
+				PCI:      "0000:05:00.0",
+				Link:     -1,
+				IsFatal:  true,
+				Message:  "Firmware recovery mode (0x3/0x219, 0x10e528, 0x0, 0x0/0x0, 0x0, 0x5630033, 0x0, 0x0",
+			},
+		},
+		{
+			// Switch-scope lines that also lack the severity segment (the
+			// SOE watchdog family) still do not match: the severity comes
+			// from the line, and no SXid severity catalog exists to supply
+			// one for a missing segment.
 			name: "Invalid message 1: Link absent",
 			line: "nvidia-nvswitch0: SXid (PCI:0004:00:00.0): 26008, SOE Watchdog error",
 		},
@@ -117,16 +133,36 @@ func TestExtractInfoFromNVSwitchErrorMsg(t *testing.T) {
 			line: "nvidia-nvswitch0: SXid (PCI:0004:00:00.0): 26006, SOE HALT data[0] = 0x               0",
 		},
 		{
-			name: "Invalid message 5: Truncated",
+			// The severity segment is present, so whatever follows it parses
+			// as the message of a switch-scope event.
+			name: "Truncated after severity parses as switch-scope",
 			line: "[38889.018130] nvidia-nvswitch1: SXid (PCI:0000:06:00.0): 20009, Non-fatal, Li",
+			expectedEvent: &sxidErrorEvent{
+				NVSwitch: 1,
+				ErrorNum: 20009,
+				PCI:      "0000:06:00.0",
+				Link:     -1,
+				IsFatal:  false,
+				Message:  "Li",
+			},
 		},
 		{
 			name: "Invalid message 6: Link absent",
 			line: "[38889.018130] nvidia-nvswitch0: SXid (PCI:0000:c3:00.0): 12033, Severity 1 Engine instance 00 Sub-engine instance 00",
 		},
 		{
-			name: "Invalid message 7: Link keyword but no link number",
+			// "Link" without a number cannot satisfy the optional Link group,
+			// so the keyword itself becomes the message of a switch-scope event.
+			name: "Link keyword but no link number parses as switch-scope",
 			line: "[38889.018130] nvidia-nvswitch1: SXid (PCI:0000:06:00.0): 20009, Non-fatal, Link",
+			expectedEvent: &sxidErrorEvent{
+				NVSwitch: 1,
+				ErrorNum: 20009,
+				PCI:      "0000:06:00.0",
+				Link:     -1,
+				IsFatal:  false,
+				Message:  "Link",
+			},
 		},
 	}
 
@@ -193,6 +229,35 @@ func TestProcessLineWithValidTopologyFatalSXID(t *testing.T) {
 	assert.Equal(t, "1", event.EntitiesImpacted[3].EntityValue)
 	assert.Equal(t, "GPU_UUID", event.EntitiesImpacted[4].EntityType)
 	assert.Equal(t, "GPU-aaaabbbb-cccc-dddd-eeee-ffffffffffff", event.EntitiesImpacted[4].EntityValue)
+}
+
+// A switch-scope SXid has no Link segment, so no GPU lookup happens: the
+// event publishes with only the NVSWITCH and PCI entities and does not need
+// the topology metadata file at all. The metadata path below does not exist.
+func TestProcessLineSwitchScopeFatalSXID(t *testing.T) {
+	handler, err := NewSXIDHandler("test-node", "test-agent", "NVSWITCH", "sxid-check", "/tmp/metadata.json", pb.ProcessingStrategy_EXECUTE_REMEDIATION)
+	require.NoError(t, err)
+
+	message := "nvidia-nvswitch0: SXid (PCI:0000:05:00.0): 10009, Fatal, Firmware recovery mode (0x3/0x219, 0x10e528, 0x0, 0x0/0x0, 0x0, 0x5630033, 0x0, 0x0"
+	events, err := handler.ProcessLine(message)
+
+	require.NoError(t, err)
+	require.NotNil(t, events)
+	require.Len(t, events.Events, 1)
+
+	event := events.Events[0]
+	assert.Equal(t, message, event.Message)
+	assert.Equal(t, []string{"10009"}, event.ErrorCode)
+	assert.True(t, event.IsFatal)
+	assert.False(t, event.IsHealthy)
+	assert.Equal(t, pb.RecommendedAction_CONTACT_SUPPORT, event.RecommendedAction)
+	assert.Equal(t, pb.ProcessingStrategy_EXECUTE_REMEDIATION, event.ProcessingStrategy)
+
+	require.Len(t, event.EntitiesImpacted, 2)
+	assert.Equal(t, "NVSWITCH", event.EntitiesImpacted[0].EntityType)
+	assert.Equal(t, "0", event.EntitiesImpacted[0].EntityValue)
+	assert.Equal(t, "PCI", event.EntitiesImpacted[1].EntityType)
+	assert.Equal(t, "0000:05:00.0", event.EntitiesImpacted[1].EntityValue)
 }
 
 func TestProcessLine(t *testing.T) {
