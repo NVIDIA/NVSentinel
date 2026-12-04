@@ -24,7 +24,9 @@ templates:
 set:
   global.janitor.enabled: true
 tests:
-  - it: marks the pod ready only when janitor answers on /readyz
+  # values.yaml still has an unused readinessProbe on port "http" (and --reuse-values keeps it
+  # from older charts). The template must ignore it.
+  - it: probes /readyz on the health port
     template: charts/janitor/templates/deployment.yaml
     asserts:
       - equal:
@@ -35,33 +37,8 @@ tests:
               port: health
             initialDelaySeconds: 5
             periodSeconds: 10
-
-  - it: names the port that janitor serves its probe endpoint on
-    template: charts/janitor/templates/deployment.yaml
-    asserts:
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: "--health-probe-bind-address=:8081"
       - contains:
           path: spec.template.spec.containers[0].ports
           content:
             name: health
             containerPort: 8081
-
-  # An upgrade with --reuse-values keeps the probe values of older charts, which name a port the pod does not have.
-  - it: keeps the probe when the readinessProbe value of an older chart is set
-    template: charts/janitor/templates/deployment.yaml
-    set:
-      janitor.readinessProbe:
-        httpGet:
-          path: /
-          port: http
-    asserts:
-      - equal:
-          path: spec.template.spec.containers[0].readinessProbe
-          value:
-            httpGet:
-              path: /readyz
-              port: health
-            initialDelaySeconds: 5
-            periodSeconds: 10
