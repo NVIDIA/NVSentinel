@@ -1822,9 +1822,8 @@ class TestPlatformConnectors(unittest.TestCase):
     def test_health_event_fault_is_published_again_for_the_gpu_in_rewritten_metadata(self) -> None:
         """A fault that lasts across the rewrite is published again for the board now in slot 0, so a GPU
         reset goes to that board. A copy without a UUID or PCI address for slot 0 names no other board.
-        The event for the old board is not recovered while the fault lasts: fault-quarantine and the node
-        condition clear a GPU fault by index and PCI address, so that recovery would also clear the new
-        event. When the fault clears, both events are recovered."""
+        The event for the old board stays active while the fault lasts. When the fault clears, both events
+        are recovered."""
         rewrite, poll = self._processor_on_metadata(
             self._metadata_with_gpus(
                 (0, "GPU-aaaaaaaa-0000-0000-0000-000000000000", "0000:17:00.0"),

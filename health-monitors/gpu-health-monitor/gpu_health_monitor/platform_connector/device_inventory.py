@@ -116,24 +116,32 @@ def compare(stored: dict[str, GpuRecord], current: dict[str, GpuRecord]) -> Comp
     return Comparison(recoveries=recoveries, inventory=inventory)
 
 
-def load(path: str) -> dict[str, GpuRecord] | None:
-    """The stored inventory, or None when there is none or it cannot be read."""
+@dataclasses.dataclass
+class Stored:
+    # The stored inventory, or None when there is none or it cannot be read.
+    gpus: dict[str, GpuRecord] | None
+    # The held recoveries stored with the inventory.
+    held: list[HeldRecovery]
+
+
+def load(path: str) -> Stored:
+    """The inventory and the held recoveries stored at path."""
     try:
         with open(path, "r") as inventory_file:
             loaded = json.load(inventory_file)
     except FileNotFoundError:
-        return None
+        return Stored(gpus=None, held=[])
     except (OSError, ValueError) as e:
         log.error("Failed to read the GPU inventory at %s: %s", path, e)
-        return None
+        return Stored(gpus=None, held=[])
 
     if not isinstance(loaded, dict) or loaded.get("version") != INVENTORY_VERSION:
         log.error("Ignoring the GPU inventory at %s: unknown format", path)
-        return None
+        return Stored(gpus=None, held=[])
     gpus = loaded.get("gpus")
     if not isinstance(gpus, list):
         log.error("Ignoring the GPU inventory at %s: unknown format", path)
-        return None
+        return Stored(gpus=None, held=[])
 
     inventory: dict[str, GpuRecord] = {}
     for gpu in gpus:
@@ -142,18 +150,12 @@ def load(path: str) -> dict[str, GpuRecord] | None:
         uuid, index, pci = gpu.get("uuid"), gpu.get("index"), gpu.get("pci", "")
         if isinstance(uuid, str) and uuid and isinstance(index, str) and index and isinstance(pci, str):
             inventory[uuid] = GpuRecord(uuid=uuid, index=index, pci=pci)
-    return inventory
+    return Stored(gpus=inventory, held=_load_held(loaded.get("held", [])))
 
 
-def load_held(path: str) -> list[HeldRecovery]:
-    """The held recoveries stored with the inventory, or none when there are none or they cannot be read."""
-    try:
-        with open(path, "r") as inventory_file:
-            loaded = json.load(inventory_file)
-    except (OSError, ValueError):
-        return []
+def _load_held(entries: object) -> list[HeldRecovery]:
+    """The held recoveries in entries. An entry with any malformed part is dropped whole."""
     held: list[HeldRecovery] = []
-    entries = loaded.get("held", []) if isinstance(loaded, dict) else []
     for entry in entries if isinstance(entries, list) else []:
         if not isinstance(entry, dict):
             continue
@@ -162,8 +164,12 @@ def load_held(path: str) -> list[HeldRecovery]:
             isinstance(watch, str) and watch and isinstance(gpu_uuid, str) and gpu_uuid and isinstance(entities, list)
         ):
             continue
-        pairs = [tuple(pair) for pair in entities if isinstance(pair, list) and len(pair) == 2]
-        if pairs and all(isinstance(t, str) and isinstance(v, str) for t, v in pairs):
+        pairs = [
+            (pair[0], pair[1])
+            for pair in entities
+            if isinstance(pair, list) and len(pair) == 2 and all(isinstance(part, str) for part in pair)
+        ]
+        if pairs and len(pairs) == len(entities):
             held.append(HeldRecovery(watch=watch, gpu_uuid=gpu_uuid, entities=tuple(pairs)))
     return held
 

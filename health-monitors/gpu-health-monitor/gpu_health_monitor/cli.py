@@ -22,7 +22,7 @@ from threading import Event, Thread
 from gpu_health_monitor.healthz import start_server as start_health_server
 import csv
 from .dcgm_watcher import dcgm
-from .dcgm_watcher.types import DCGMWatcherConfig
+from .dcgm_watcher.types import DCGMWatcherConfig, UPTIME_LIMIT_WATCH_NAME
 from .platform_connector import platform_connector
 from . import metrics
 from gpu_health_monitor.metadata import MetadataReader
@@ -71,6 +71,16 @@ class UptimeLimitConfig:
     affected_vbios_versions: frozenset[str] = frozenset()
     max_uptime_hours: float = 0.0
     stagger_hours: float = 0.0
+
+
+def _enabled_field_watches(thermal_margin: bool, power_brake: bool, uptime_limit: bool) -> frozenset[str]:
+    """The field-based watches that report health, from their enabled settings."""
+    enabled = {
+        "DCGM_HEALTH_WATCH_THERMAL_MARGIN": thermal_margin,
+        "DCGM_HEALTH_WATCH_POWER_BRAKE": power_brake,
+        UPTIME_LIMIT_WATCH_NAME: uptime_limit,
+    }
+    return frozenset(watch for watch, on in enabled.items() if on)
 
 
 def _parse_uptime_limit(config: configparser.ConfigParser) -> UptimeLimitConfig:
@@ -412,6 +422,7 @@ def cli(
         connectivity_success_threshold=connectivity_success_threshold,
         connectivity_failure_window_seconds=connectivity_failure_window_seconds,
         token_path=platform_connector_token_path or None,
+        enabled_field_watches=_enabled_field_watches(thermal_margin_enabled, power_brake_enabled, uptime_limit.enabled),
     )
     enabled_event_processor_names = cli_config["EnabledEventProcessors"].split(",")
     enabled_event_processors = []

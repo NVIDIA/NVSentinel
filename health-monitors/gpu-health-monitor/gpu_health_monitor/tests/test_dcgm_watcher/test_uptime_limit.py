@@ -637,7 +637,7 @@ def test_connect_without_attribute_support_continues_without_serials_and_version
     with caplog.at_level("WARNING"):
         assert watcher._get_gpu_identifiers(handle) == ({}, {})
 
-    # Without attribute support, the monitor has no GPU identities from DCGM.
+    # The GPU identities come from the DCGM fields, not the GPU attributes, so this call does not set them.
     assert watcher._gpu_identities is None
 
     assert dcgm.GPU_ATTRIBUTES_UNSUPPORTED_MESSAGE in caplog.text

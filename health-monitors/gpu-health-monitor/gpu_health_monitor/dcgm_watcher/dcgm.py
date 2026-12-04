@@ -108,23 +108,14 @@ def _identifier_text(value: object) -> str:
     return text
 
 
-def _field_id(*names: str) -> int | None:
-    """Return the ID of the first of the given DCGM field names that the bindings define.
-
-    DCGM 4.7 renamed many fields and kept the old names only as deprecated aliases,
-    while DCGM 4.5 and older have only the old names. Pass the new name first.
-    """
-    for name in names:
-        field_id = getattr(dcgm_fields, name, None)
-        if field_id is not None:
-            return field_id
-    return None
-
-
 def _gpu_identity_field_ids() -> tuple[int, int] | None:
-    """The DCGM field IDs of the GPU UUID and PCI bus ID, or None when the bindings lack them."""
-    uuid_field = _field_id("DCGM_FI_DEV_GPU_UUID", "DCGM_FI_DEV_UUID")
-    pci_field = _field_id("DCGM_FI_DEV_PCI_BUS_ID", "DCGM_FI_DEV_PCI_BUSID")
+    """The DCGM field IDs of the GPU UUID and PCI bus ID, or None when the bindings lack them.
+
+    DCGM 4.7 renamed both fields and kept the old names only as deprecated aliases,
+    while DCGM 4.5 and older have only the old names, so the new name is looked up first.
+    """
+    uuid_field = _first_defined(dcgm_fields, "DCGM_FI_DEV_GPU_UUID", "DCGM_FI_DEV_UUID")
+    pci_field = _first_defined(dcgm_fields, "DCGM_FI_DEV_PCI_BUS_ID", "DCGM_FI_DEV_PCI_BUSID")
     if uuid_field is None or pci_field is None:
         return None
     return uuid_field, pci_field
@@ -475,8 +466,8 @@ class DCGMWatcher:
         self._uptime_limit_max_uptime_seconds = limit_hours * 3600
         # The vBIOS version of each GPU, or "" when DCGM did not return it.
         self._gpu_vbios: dict[int, str] = {}
-        # The identity of each GPU from DCGM, read once per connection. None when the
-        # DCGM server cannot report GPU attributes.
+        # The UUID and PCI bus ID of each GPU from the DCGM fields, kept for the connection.
+        # None until DCGM reports both for every GPU.
         self._gpu_identities: dict[int, types.GpuIdentity] | None = None
         self._gpu_vbios_retry_at = 0.0
         self._uptime_limit_unevaluated: tuple[int, ...] = ()

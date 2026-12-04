@@ -190,6 +190,9 @@ class PlatformConnectorConfig:
     # File that keeps the GPUs the monitor saw across restarts and reboots, so
     # that the faults of a GPU that moved or was replaced clear. Empty disables it.
     inventory_file_path: str = ""
+    # The field-based watches that are enabled. The monitor holds a recovery only for a
+    # watch that can report, because a disabled watch never releases it.
+    enabled_field_watches: frozenset[str] = GPU_ONLY_FIELD_HEALTH_WATCHES
 
 
 class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
@@ -247,10 +250,14 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
         self._inventory_path = config.inventory_file_path
         # The stored inventory is compared once, on the first poll that has the
         # UUID and PCI address of every GPU, and written after its events are sent.
-        self._stored_inventory = device_inventory.load(self._inventory_path) if self._inventory_path else None
+        stored = device_inventory.load(self._inventory_path) if self._inventory_path else None
+        self._stored_inventory = stored.gpus if stored else None
         self._inventory_pending = bool(self._inventory_path)
         # Recoveries that wait until their check reports the GPU that is now in the slot.
-        self._held_recoveries = device_inventory.load_held(self._inventory_path) if self._inventory_path else []
+        # A recovery held for a watch that is now disabled is dropped, because that watch never reports.
+        self._enabled_field_watches = config.enabled_field_watches
+        disabled_watches = GPU_ONLY_FIELD_HEALTH_WATCHES - self._enabled_field_watches
+        self._held_recoveries = [h for h in (stored.held if stored else []) if h.watch not in disabled_watches]
         # The identity of each GPU from DCGM for the poll in progress; None when DCGM cannot report it.
         self._gpu_identities: dict[int, dcgmtypes.GpuIdentity] | None = None
         # Direct mode: when HEALTH_PUBLISH_TARGET is set, publishes go over
@@ -812,11 +819,9 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                             entry = pending_cache_updates.get(key, self.entity_cache.get(key))
                             active = entry is not None and failure_details.code in entry.active_errors
                             published = entry.error_entities.get(failure_details.code, []) if active else []
-                            # An active fault is published again when the metadata file now names another
-                            # GPU at this index, so remediation acts on the GPU that is there. The events
-                            # published before stay active until the fault clears: fault-quarantine and the
-                            # node condition clear a GPU fault by index and PCI address, so a recovery for
-                            # the old GPU could also clear the new event.
+                            # An active fault is published again when another GPU is now at this index,
+                            # so remediation acts on the GPU that is there. The events published before
+                            # stay active until the fault clears, and then all of them recover.
                             if not active or (
                                 published and not any(_names_same_gpu(identity, before) for before in published)
                             ):
@@ -832,16 +837,13 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                                 # unhealthy HealthEvent. Sending an event with COMPONENT_RESET that is missing the GPU_UUID
                                 # impacted entity will result in a failed partial drain in node-drainer (as well as a
                                 # failed remediation in fault-remediation). As a result, we are checking that the GPU_UUID
-                                # can be read from the MetadataReader and are falling back to the RESTART_VM action if it
-                                # is not present on the event.
+                                # is known, from DCGM or the GPU metadata file, and are falling back to the RESTART_VM
+                                # action if it is not present on the event.
 
-                                # Note that entity-specific HealthEvents require an exact match for the set of impacted
-                                # entities between the initial unhealthy event and the eventual healthy event which clears
-                                # it in fault-quarantine. To ensure that there's a consistent view of impacted
-                                # entities between healthy and unhealthy events, we will only send unhealthy HealthEvents
-                                # for COMPONENT_RESET which include the GPU index, PCI, and GPU_UUID (and the corresponding
-                                # HealthyEvent will include all of these as long as there's no failure extracting the PCI
-                                # or GPU_UUID from the MetadataReader).
+                                # A healthy event clears a fault in fault-quarantine only when every entity that it
+                                # names belongs to the fault. To keep the entities of healthy and unhealthy events the
+                                # same, we only send unhealthy HealthEvents for COMPONENT_RESET which include the GPU
+                                # index, PCI, and GPU_UUID, and the healthy event names the same entities.
                                 if (
                                     recommended_action == platformconnector_pb2.COMPONENT_RESET
                                     and not entities_impacted_supports_component_reset
@@ -1177,7 +1179,7 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
             if compared_inventory is not None:
                 inventory, compared = compared_inventory, True
 
-        candidates = self._held_recoveries + new_held
+        candidates = list(dict.fromkeys(self._held_recoveries + new_held))
         if not candidates and not compared:
             return None
 
@@ -1243,7 +1245,7 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
         gpu_ids: list[int],
         new_held: list[device_inventory.HeldRecovery],
     ) -> dict[str, device_inventory.GpuRecord] | None:
-        """Compare the stored inventory with the GPUs seen now, once the metadata allows it.
+        """Compare the stored inventory with the GPUs seen now, once DCGM reports their identities.
 
         Returns the inventory to store, and adds a held recovery for every check
         of every GPU that moved or was replaced, or returns None to compare on a
@@ -1260,7 +1262,7 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
         comparison = device_inventory.compare(self._stored_inventory, current)
         # A field-based check reports only once it has a sample, so it can be absent from this
         # poll while it still holds a fault of the old GPU.
-        watches = sorted(set(health_details) | GPU_ONLY_FIELD_HEALTH_WATCHES)
+        watches = sorted(set(health_details) | self._enabled_field_watches)
         for recovery in comparison.recoveries:
             log.info("GPU %s moved or was replaced; sending healthy events for its old entities", recovery.entities)
             new_held.extend(
