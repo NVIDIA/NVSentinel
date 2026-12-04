@@ -85,20 +85,27 @@ spec:
             - {{ .Values.suppressNvlinkDownOnUnbridgedPcie | quote }}
           securityContext:
             runAsUser: 0
-            {{- if and (eq (include "gpu-health-monitor.dcgmMode" .) "embedded-mode") (not (include "gpu-health-monitor.embeddedDra" .)) }}
+            {{- if eq (include "gpu-health-monitor.dcgmMode" .) "embedded-mode" }}
             # Required for NVIDIA container toolkit GPU/driver injection when the
             # toolkit ignores NVIDIA_VISIBLE_DEVICES for unprivileged containers.
-            # With global.gpuDraEnabled the DRA claim injects them instead.
+            # Kept with global.gpuDraEnabled too: the DRA claim injects only the
+            # GPU and control device nodes, while embedded DCGM also needs MIG
+            # capabilities (CAP_SYS_ADMIN), /dev/nvidia-nvswitch* and /dev/kmsg.
             privileged: true
             {{- end }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default ((.Values.global).image).tag | default .Chart.AppVersion }}-dcgm-4.x"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- $embeddedDra := include "gpu-health-monitor.embeddedDra" . }}
+          {{- if or .Values.resources $embeddedDra }}
           resources:
-            {{- toYaml .Values.resources | nindent 12 }}
-            {{- if include "gpu-health-monitor.embeddedDra" . }}
+            {{- with .Values.resources }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- if $embeddedDra }}
             claims:
               - name: gpus
             {{- end }}
+          {{- end }}
           ports:
             - name: metrics
               containerPort: {{ .Values.global.metricsPort }}
@@ -169,7 +176,7 @@ spec:
       {{- if include "gpu-health-monitor.embeddedDra" . }}
       {{- /* GPUCluster (DRA) mode has no nvidia RuntimeClass; the claim gives the GPU. */}}
       {{- else if eq (include "gpu-health-monitor.dcgmMode" .) "embedded-mode" }}
-      runtimeClassName: {{ required "gpu-health-monitor.runtimeClassName is required in embedded-mode" .Values.runtimeClassName }}
+      runtimeClassName: {{ required "gpu-health-monitor.runtimeClassName is required in embedded-mode unless global.gpuDraEnabled is true" .Values.runtimeClassName }}
       {{- else if .Values.runtimeClassName }}
       runtimeClassName: {{ .Values.runtimeClassName }}
       {{- end }}

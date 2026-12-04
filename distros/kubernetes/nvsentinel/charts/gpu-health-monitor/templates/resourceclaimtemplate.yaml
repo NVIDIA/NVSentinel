@@ -16,8 +16,9 @@
 # Admin-access claim on every GPU of the node for the embedded DCGM hostengine,
 # as metadata-collector holds in GPUCluster mode. The DRA driver injects the
 # driver libraries and device nodes through CDI before the container starts, so
-# no RuntimeClass or privileged mode is needed. Admin access does not consume
-# the devices. The API server accepts this template only in a namespace
+# no RuntimeClass is needed; the container stays privileged for the devices the
+# claim does not inject (see the DaemonSet). Admin access does not consume the
+# devices. The API server accepts this template only in a namespace
 # labelled resource.kubernetes.io/admin-access: "true"; that label is an
 # installation prerequisite (see docs).
 apiVersion: resource.k8s.io/v1

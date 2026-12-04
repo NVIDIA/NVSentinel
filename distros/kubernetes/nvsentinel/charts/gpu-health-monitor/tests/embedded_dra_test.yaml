@@ -14,8 +14,8 @@
 
 # With global.gpuDraEnabled (GPU Operator GPUCluster mode), embedded-mode gets
 # its GPUs through a DRA admin-access claim, as metadata-collector does, instead
-# of privileged mode and the nvidia RuntimeClass. The other modes need no local
-# GPU access and ignore the value.
+# of the nvidia RuntimeClass, and stays privileged. The other modes need no
+# local GPU access and ignore the value.
 suite: embedded-mode GPU access through DRA
 templates:
   - templates/daemonset-dcgm-4.x.yaml
@@ -62,7 +62,7 @@ tests:
       - hasDocuments:
           count: 0
 
-  - it: claims the GPUs and drops privileged mode and the RuntimeClass in embedded-mode with DRA
+  - it: claims the GPUs, stays privileged and drops the RuntimeClass in embedded-mode with DRA
     template: templates/daemonset-dcgm-4.x.yaml
     set:
       dcgm.mode: embedded-mode
@@ -78,10 +78,52 @@ tests:
           path: spec.template.spec.containers[0].resources.claims
           value:
             - name: gpus
-      - notExists:
+      - exists:
+          path: spec.template.spec.containers[0].resources.limits
+      - equal:
           path: spec.template.spec.containers[0].securityContext.privileged
+          value: true
       - notExists:
           path: spec.template.spec.runtimeClassName
+
+  - it: renders the claim when resources are cleared in embedded-mode with DRA
+    template: templates/daemonset-dcgm-4.x.yaml
+    set:
+      dcgm.mode: embedded-mode
+      global.gpuDraEnabled: true
+      resources: null
+    asserts:
+      - notFailedTemplate: {}
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            claims:
+              - name: gpus
+
+  - it: renders the claim when requests and limits are cleared in embedded-mode with DRA
+    template: templates/daemonset-dcgm-4.x.yaml
+    set:
+      dcgm.mode: embedded-mode
+      global.gpuDraEnabled: true
+      resources:
+        limits: null
+        requests: null
+    asserts:
+      - notFailedTemplate: {}
+      - equal:
+          path: spec.template.spec.containers[0].resources.claims
+          value:
+            - name: gpus
+
+  - it: renders no resources when they are cleared without DRA
+    template: templates/daemonset-dcgm-4.x.yaml
+    set:
+      dcgm.mode: operator-service
+      resources: null
+    asserts:
+      - notFailedTemplate: {}
+      - notExists:
+          path: spec.template.spec.containers[0].resources
 
   - it: reads embedded-mode from global.dcgm.mode
     template: templates/daemonset-dcgm-4.x.yaml
@@ -101,6 +143,8 @@ tests:
     asserts:
       - notExists:
           path: spec.template.spec.resourceClaims
+      - notExists:
+          path: spec.template.spec.containers[0].resources.claims
       - equal:
           path: spec.template.spec.containers[0].securityContext.privileged
           value: true
@@ -114,9 +158,9 @@ tests:
       dcgm.mode: embedded-mode
     asserts:
       - failedTemplate:
-          errorPattern: gpu-health-monitor.runtimeClassName is required in embedded-mode
+          errorPattern: gpu-health-monitor.runtimeClassName is required in embedded-mode unless global.gpuDraEnabled is true
 
-  - it: adds no claim with DRA outside embedded-mode
+  - it: adds no claim with DRA in operator-service mode
     template: templates/daemonset-dcgm-4.x.yaml
     set:
       dcgm.mode: operator-service
@@ -126,12 +170,82 @@ tests:
           path: spec.template.spec.resourceClaims
       - notExists:
           path: spec.template.spec.containers[0].resources.claims
+      - notExists:
+          path: spec.template.spec.containers[0].securityContext.privileged
+
+  - it: adds no claim with DRA in external-hostengine mode
+    template: templates/daemonset-dcgm-4.x.yaml
+    set:
+      dcgm.mode: external-hostengine
+      global.gpuDraEnabled: true
+    asserts:
+      - notExists:
+          path: spec.template.spec.resourceClaims
+      - notExists:
+          path: spec.template.spec.containers[0].resources.claims
+      - notExists:
+          path: spec.template.spec.containers[0].securityContext.privileged
+      - notExists:
+          path: spec.template.spec.runtimeClassName
+
+  - it: renders no ResourceClaimTemplate with DRA in external-hostengine mode
+    template: templates/resourceclaimtemplate.yaml
+    set:
+      dcgm.mode: external-hostengine
+      global.gpuDraEnabled: true
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: reads a null global.gpuDraEnabled as false
+    template: templates/daemonset-dcgm-4.x.yaml
+    set:
+      dcgm.mode: embedded-mode
+      runtimeClassName: nvidia
+      global.gpuDraEnabled: null
+    asserts:
+      - notExists:
+          path: spec.template.spec.resourceClaims
+      - equal:
+          path: spec.template.spec.runtimeClassName
+          value: nvidia
 
   - it: fails on a quoted global.gpuDraEnabled
     template: templates/resourceclaimtemplate.yaml
     set:
       dcgm.mode: embedded-mode
       global.gpuDraEnabled: "true"
+    asserts:
+      - failedTemplate:
+          errorPattern: global.gpuDraEnabled must be a boolean
+
+  # `default false` would turn these into false and take the RuntimeClass path.
+  - it: fails on an empty-string global.gpuDraEnabled
+    template: templates/resourceclaimtemplate.yaml
+    set:
+      dcgm.mode: embedded-mode
+      runtimeClassName: nvidia
+      global.gpuDraEnabled: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: global.gpuDraEnabled must be a boolean
+
+  - it: fails on a zero global.gpuDraEnabled
+    template: templates/resourceclaimtemplate.yaml
+    set:
+      dcgm.mode: embedded-mode
+      runtimeClassName: nvidia
+      global.gpuDraEnabled: 0
+    asserts:
+      - failedTemplate:
+          errorPattern: global.gpuDraEnabled must be a boolean
+
+  - it: fails on an empty-map global.gpuDraEnabled
+    template: templates/resourceclaimtemplate.yaml
+    set:
+      dcgm.mode: embedded-mode
+      runtimeClassName: nvidia
+      global.gpuDraEnabled: {}
     asserts:
       - failedTemplate:
           errorPattern: global.gpuDraEnabled must be a boolean
