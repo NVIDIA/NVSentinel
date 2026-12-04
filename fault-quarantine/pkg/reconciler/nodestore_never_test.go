@@ -15,6 +15,7 @@
 package reconciler
 
 import (
+	"encoding/json"
 	"math"
 	"net/http"
 	"reflect"
@@ -174,7 +175,7 @@ func TestNodeStoreLoop_FaultAtOrBelowReportAgainUpTo_NeverQuarantinesUntilARepea
 	require.Greater(t, scenarioSeq(t, s, node), seq, "the writer must write the repeat with a higher seq")
 
 	scenarioWaitQuarantined(t, s, node)
-	require.EqualValues(t, 2, s.section(t, node).Session, "the repeat must start the next session")
+	require.EqualValues(t, 2, s.section(node).Session, "the repeat must start the next session")
 }
 
 // While its fault is open, fault-quarantine does not release a quarantined node (ADR-067 step 3). A forced repeat
@@ -195,6 +196,49 @@ func TestNodeStoreLoop_MatchingFaultOpen_NeverReleases(t *testing.T) {
 
 	scenarioControl(t, s)
 	scenarioNeverWrites(t, s, before)
+}
+
+// Database mode quarantined a node, so the IDs of its annotation are MongoDB ObjectIDs. Its new NodeHealth object has an
+// open fault with the key and the action of the entry, so the fault is no candidate. An operator uncordons the node.
+// fault-quarantine records Cancelled, so the open fault counts only from its next report, and no later pass cordons
+// the node again (ADR-067 safety rule "Uncordons and untaints by someone else").
+func TestNodeStoreLoop_UncordonOfDatabaseEraQuarantine_NeverCordonsAgain(t *testing.T) {
+	node := scenarioNode(t, "database-era")
+	gpu0 := []scenarioEventOpt{scenarioCheck("GpuXidError"), scenarioGPU("0")}
+
+	entry := scenarioUnhealthy(node, gpu0...)
+	entry.Id = unitDatabaseID
+	annotation, err := json.Marshal(unitHeld(entry))
+	require.NoError(t, err)
+
+	updateTestNode(t.Context(), t, node, func(n *corev1.Node) {
+		n.Annotations = map[string]string{
+			common.QuarantineHealthEventAnnotationKey:           string(annotation),
+			common.QuarantineHealthEventIsCordonedAnnotationKey: common.QuarantineHealthEventIsCordonedAnnotationValueTrue,
+		}
+		n.Spec.Unschedulable = true
+	})
+
+	s := startNodeStore(t, nodeStoreOptions{TomlConfig: sessionEndRules()})
+	s.apply(t, scenarioUnhealthy(node, gpu0...))
+	scenarioControl(t, s)
+
+	require.Equal(t, []string{unitDatabaseID}, scenarioEntryIDs(node), "the entry of database mode holds the fault")
+	require.Nil(t, s.section(node), "no session holds the node")
+
+	updateTestNode(t.Context(), t, node, uncordonTestNode)
+
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioCancelled(1, scenarioSeq(t, s, node))),
+		eventuallyTimeout, eventuallyPollInterval, "the uncordon records Cancelled")
+	require.Eventually(t, scenarioNodeIs(node, func(n *corev1.Node) bool { return !scenarioIsAnnotated(n) }),
+		eventuallyTimeout, eventuallyPollInterval, "the uncordon removes the annotations")
+
+	scenarioControl(t, s)
+	scenarioNever(t, func() bool {
+		n := scenarioLiveNode(node)
+
+		return n != nil && (n.Spec.Unschedulable || scenarioIsAnnotated(n))
+	}, "the open fault counts only from its next report")
 }
 
 // A failed Node update of step 2 ends the pass before step 3 (ADR-067 safety rules). One batch opens a second fault
@@ -219,7 +263,7 @@ func TestNodeStoreLoop_FailedJoin_NeverReleasesWhileTheFaultIsOpen(t *testing.T)
 
 	scenarioControl(t, s)
 	scenarioNever(t, func() bool {
-		n, section := scenarioLiveNode(node), s.section(t, node)
+		n, section := scenarioLiveNode(node), s.section(node)
 		released := section == nil || section.Session != 1 || section.State != v1alpha1.QuarantineStateQuarantined
 
 		return n != nil && (!n.Spec.Unschedulable || released)
@@ -232,7 +276,7 @@ func TestNodeStoreLoop_FailedJoin_NeverReleasesWhileTheFaultIsOpen(t *testing.T)
 		return n != nil && n.Spec.Unschedulable && scenarioAnnotated(n, second) && !scenarioAnnotated(n, held)
 	}, eventuallyTimeout, eventuallyPollInterval, "a later pass must join the second fault")
 	require.Equal(t, &v1alpha1.FaultQuarantineStatus{Session: 1, State: v1alpha1.QuarantineStateQuarantined},
-		s.section(t, node), "the session must go on")
+		s.section(node), "the session must go on")
 }
 
 // Each Node update fails, as when etcd is full (ADR-067 safety rule "A full etcd and rollouts"). While the updates
@@ -255,7 +299,7 @@ func TestNodeStoreLoop_FailedStartNodeUpdate_NeverRecordsOrCordons(t *testing.T)
 
 	patches.fail.Store(0)
 	scenarioWaitQuarantined(t, s, node)
-	require.EqualValues(t, 1, s.section(t, node).Session)
+	require.EqualValues(t, 1, s.section(node).Session)
 }
 
 // Two open faults share the PCI key and ask for two actions. An XID 48 whose GPU_UUID lookup failed names only the PCI
@@ -386,7 +430,7 @@ func TestNodeStoreLoop_NoEvidence_NeverReleases(t *testing.T) {
 			scenarioNever(t, func() bool {
 				n := scenarioLiveNode(node)
 
-				return n != nil && (n.ResourceVersion != version || !reflect.DeepEqual(s.section(t, node), tt.section))
+				return n != nil && (n.ResourceVersion != version || !reflect.DeepEqual(s.section(node), tt.section))
 			}, "fault-quarantine must not change the node or record without evidence")
 		})
 	}
@@ -451,13 +495,13 @@ func TestNodeStoreLoop_EndedBySomeoneElse_CancelsAndNeverQuarantinesUntilARepeat
 			updateTestNode(t.Context(), t, node, tt.end)
 
 			require.Eventually(t, func() bool {
-				n, section := scenarioLiveNode(node), s.section(t, node)
+				n, section := scenarioLiveNode(node), s.section(node)
 
 				return n != nil && !scenarioIsAnnotated(n) &&
 					section != nil && section.State == v1alpha1.QuarantineStateCancelled
 			}, eventuallyTimeout, eventuallyPollInterval, "fault-quarantine must cancel the session")
 
-			section := s.section(t, node)
+			section := s.section(node)
 			require.EqualValues(t, 1, section.Session, "the cancel must keep the number of the session")
 			require.Equal(t, scenarioSeq(t, s, node), section.ReportAgainUpTo,
 				"the cancel must ask for a report of each open fault")
@@ -474,7 +518,7 @@ func TestNodeStoreLoop_EndedBySomeoneElse_CancelsAndNeverQuarantinesUntilARepeat
 			// The repeat goes on a new connection, so the writer reads the request and writes the fault again.
 			s.apply(t, fault)
 			require.Eventually(t, func() bool {
-				n, section := scenarioLiveNode(node), s.section(t, node)
+				n, section := scenarioLiveNode(node), s.section(node)
 
 				return n != nil && n.Spec.Unschedulable && nodeHasTaint(n, scenarioXidTaint.Key) &&
 					scenarioAnnotated(n, fault) && section != nil && section.Session == 2 &&
@@ -506,7 +550,7 @@ func TestNodeStoreLoop_ReCordonBeforeTheRecord_StillCancels(t *testing.T) {
 	writes.fail.Store(0)
 
 	require.Eventually(t, func() bool {
-		n, section := scenarioLiveNode(node), s.section(t, node)
+		n, section := scenarioLiveNode(node), s.section(node)
 
 		return n != nil && !scenarioIsAnnotated(n) &&
 			section != nil && section.State == v1alpha1.QuarantineStateCancelled
@@ -550,7 +594,7 @@ func TestNodeStoreLoop_TrippedBreaker_RunsOnlyStep1UntilReset(t *testing.T) {
 
 	updateTestNode(t.Context(), t, uncordoned, uncordonTestNode)
 	require.Eventually(t, func() bool {
-		n, section := scenarioLiveNode(uncordoned), s.section(t, uncordoned)
+		n, section := scenarioLiveNode(uncordoned), s.section(uncordoned)
 
 		return n != nil && !scenarioIsAnnotated(n) &&
 			section != nil && section.State == v1alpha1.QuarantineStateCancelled
@@ -662,7 +706,7 @@ func TestNodeStoreLoop_StandingBoundReached_TripsOnlyOnAPassWithWork(t *testing.
 	}})
 	s.apply(t, scenarioUnhealthy(probe, unmatched, scenarioCodes("79")))
 	require.Eventually(t, func() bool {
-		section := s.section(t, probe)
+		section := s.section(probe)
 
 		return section != nil && section.State == v1alpha1.QuarantineStateReleased
 	}, eventuallyTimeout, eventuallyPollInterval, "step 1 must record Released for the probe")
@@ -693,7 +737,7 @@ func TestNodeStoreLoop_DryRun_NeverCordonsTaintsOrLabels(t *testing.T) {
 	require.Eventually(t, func() bool { return writes.fail.Load() == 0 },
 		statusCheckTimeout, statusCheckPollInterval, "the first record of the start must fail")
 	require.Eventually(t, func() bool {
-		n, section := scenarioLiveNode(node), s.section(t, node)
+		n, section := scenarioLiveNode(node), s.section(node)
 
 		return n != nil && scenarioIsAnnotated(n) &&
 			n.Annotations[common.QuarantineHealthEventDryRunAnnotationKey] ==
@@ -796,7 +840,7 @@ func TestNodeStoreLoop_PartialOrForeignDrain_NeverCreatesValidationRequest(t *te
 			annotations := getTestNode(t.Context(), t, node).Annotations
 			require.NotEmpty(t, annotations[common.QuarantineValidationHealthEventAnnotationKey],
 				"the fault must ask for validation")
-			s.seedDrain(t, node, tt.drain(s.section(t, node).Session, scenarioSeq(t, s, node)))
+			s.seedDrain(t, node, tt.drain(s.section(node).Session, scenarioSeq(t, s, node)))
 
 			// A new API server answers the first list after about one second. This check sends that list, so each
 			// check of the require.Never below ends in time.
@@ -834,10 +878,10 @@ func TestNodeStoreLoop_CreateCursor_NeverQuarantinesOldFaultsUntilTheirNextRepor
 		Breaker:    &breaker.Config{Window: 5 * time.Minute, TripMaxCordonedNodes: 100},
 	})
 
-	require.Equal(t, new(scenarioQuarantined(1, 0)), s.section(t, held), "the reset must keep the quarantined session")
+	require.Equal(t, new(scenarioQuarantined(1, 0)), s.section(held), "the reset must keep the quarantined session")
 
 	for _, node := range []string{opens, repeats} {
-		section := s.section(t, node)
+		section := s.section(node)
 		require.NotNil(t, section, "the reset must write a report-again request for %s", node)
 		require.Equal(t, scenarioSeq(t, s, node), section.ReportAgainUpTo, "the request of %s", node)
 	}
@@ -899,7 +943,7 @@ func TestNodeStoreLoop_CreateCursor_ConflictDuringTheSweep_KeepsTheResetCut(t *t
 	require.Greater(t, scenarioSeq(t, s, node), cut, "the fault must open during the reset")
 	require.GreaterOrEqual(t, writes.count(http.MethodPatch), 2, "the reset must write again after the conflict")
 
-	section := s.section(t, node)
+	section := s.section(node)
 	require.NotNil(t, section, "the reset must write a report-again request")
 	require.Equal(t, cut, section.ReportAgainUpTo, "the request must be the Latest of the first view of the reset")
 	require.Equal(t, string(breaker.CursorModeResume), scenarioBreakerData(scenarioBreakerName(t))["cursor"])

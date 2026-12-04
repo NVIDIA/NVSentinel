@@ -95,7 +95,7 @@ func TestNodeStoreLoop_MatchingFaults_QuarantineInOneNodeUpdate(t *testing.T) {
 
 			s.apply(t, tt.faults(node)...)
 
-			require.Eventually(t, scenarioSectionIs(t, s, node, scenarioQuarantined(1, 0)),
+			require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
 				eventuallyTimeout, eventuallyPollInterval, "fault-quarantine records session 1")
 
 			n := getTestNode(ctx, t, node)
@@ -125,7 +125,7 @@ func TestNodeStoreLoop_SecondFault_JoinsInOneNodeUpdate(t *testing.T) {
 	s := startNodeStore(t, nodeStoreOptions{TomlConfig: rules})
 
 	s.apply(t, scenarioUnhealthy(node, scenarioCheck("GpuFault"), scenarioGPU("0")))
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioQuarantined(1, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "the GPU fault starts session 1")
 	require.False(t, getTestNode(ctx, t, node).Spec.Unschedulable, "the rule of the GPU fault does not cordon")
 
@@ -141,7 +141,7 @@ func TestNodeStoreLoop_SecondFault_JoinsInOneNodeUpdate(t *testing.T) {
 
 	assert.Equal(t, 1, patches.count(http.MethodPatch), "the key, the taint and the cordon of the join are one update")
 	assert.Len(t, scenarioEntries(node), 2)
-	assert.Equal(t, new(scenarioQuarantined(1, 0)), s.section(t, node), "a join records no new session")
+	assert.Equal(t, new(scenarioQuarantined(1, 0)), s.section(node), "a join records no new session")
 
 	// The pass of the control node has work, so it reads the breaker. The join counted the node, which is the bound.
 	s.apply(t, scenarioUnhealthy(control, scenarioCheck("GpuFault"), scenarioGPU("0")))
@@ -238,7 +238,7 @@ func TestNodeStoreLoop_RefusedFault_DoesNotHoldBackOtherFaults(t *testing.T) {
 			other := scenarioUnhealthy(node, scenarioCheck("GpuXidError"), scenarioGPU("0"))
 			s.apply(t, tt.refused(node), other)
 
-			require.Eventually(t, scenarioSectionIs(t, s, node, scenarioQuarantined(1, 0)),
+			require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
 				eventuallyTimeout, eventuallyPollInterval, "the other fault quarantines the node")
 			require.Eventually(t, func() bool {
 				return getCounterVecValue(t, metrics.ProcessingErrors, "taint_and_cordon_error") > refusals
@@ -266,7 +266,7 @@ func TestNodeStoreLoop_TwoFaultsClearOneByOne_KeepsTheCordonThenReleases(t *test
 	gpu1 := []scenarioEventOpt{scenarioCheck("GpuXidError"), scenarioGPU("1")}
 
 	s.apply(t, scenarioUnhealthy(node, gpu0...), scenarioUnhealthy(node, gpu1...))
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioQuarantined(1, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "both faults quarantine the node")
 	require.Len(t, scenarioEntries(node), 2)
 
@@ -278,10 +278,10 @@ func TestNodeStoreLoop_TwoFaultsClearOneByOne_KeepsTheCordonThenReleases(t *test
 	assert.True(t, n.Spec.Unschedulable, "the open fault on GPU 1 keeps the cordon")
 	assert.True(t, nodeHasTaint(n, sessionEndTaintKey))
 	assert.True(t, scenarioAnnotated(n, scenarioUnhealthy(node, gpu1...)))
-	assert.Equal(t, new(scenarioQuarantined(1, 0)), s.section(t, node))
+	assert.Equal(t, new(scenarioQuarantined(1, 0)), s.section(node))
 
 	s.apply(t, scenarioHealthy(node, gpu1...))
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioReleased(1, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioReleased(1, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "the last clear releases the node")
 
 	n = getTestNode(ctx, t, node)
@@ -302,17 +302,17 @@ func TestNodeStoreLoop_OpenClearOpen_QuarantinesTwiceWithTwoSessions(t *testing.
 	gpu0 := []scenarioEventOpt{scenarioCheck("GpuXidError"), scenarioGPU("0")}
 
 	s.apply(t, scenarioUnhealthy(node, gpu0...))
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioQuarantined(1, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "the fault starts session 1")
 	require.True(t, getTestNode(ctx, t, node).Spec.Unschedulable)
 
 	s.apply(t, scenarioHealthy(node, gpu0...))
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioReleased(1, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioReleased(1, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "the clear ends session 1")
 	require.False(t, getTestNode(ctx, t, node).Spec.Unschedulable)
 
 	s.apply(t, scenarioUnhealthy(node, gpu0...))
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioQuarantined(2, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(2, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "the fault starts session 2")
 	assert.True(t, getTestNode(ctx, t, node).Spec.Unschedulable)
 	assert.ElementsMatch(t, scenarioFaultIDs(t, s, node), scenarioEntryIDs(node),
@@ -330,7 +330,7 @@ func TestNodeStoreLoop_StaleFaultRemovedFromSpec_Releases(t *testing.T) {
 	s := startNodeStore(t, nodeStoreOptions{TomlConfig: sessionEndRules()})
 
 	s.apply(t, scenarioUnhealthy(node, scenarioCheck("GpuXidError"), scenarioGPU("0")))
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioQuarantined(1, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "the fault quarantines the node")
 
 	object := scenarioObject(t, s, node)
@@ -340,7 +340,7 @@ func TestNodeStoreLoop_StaleFaultRemovedFromSpec_Releases(t *testing.T) {
 	patch := fmt.Sprintf(`[{"op":"test","path":"/spec/seq","value":%d},{"op":"remove","path":"/spec/checks"}]`, seq)
 	require.NoError(t, s.nh.Patch(ctx, object, crclient.RawPatch(types.JSONPatchType, []byte(patch))))
 
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioReleased(1, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioReleased(1, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "the removal from spec releases the node")
 
 	n := getTestNode(ctx, t, node)
@@ -401,7 +401,7 @@ func TestNodeStoreLoop_EscalatedAction_UpdatesTheAnnotationEntry(t *testing.T) {
 	gpu0 := []scenarioEventOpt{scenarioCheck("GpuXidError"), scenarioGPU("0")}
 
 	s.apply(t, scenarioUnhealthy(node, append(gpu0, scenarioAction(protos.RecommendedAction_COMPONENT_RESET))...))
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioQuarantined(1, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "the fault quarantines the node")
 
 	s.apply(t, scenarioUnhealthy(node, append(gpu0, scenarioAction(protos.RecommendedAction_RESTART_BM))...))
@@ -417,7 +417,7 @@ func TestNodeStoreLoop_EscalatedAction_UpdatesTheAnnotationEntry(t *testing.T) {
 
 	assert.ElementsMatch(t, scenarioFaultIDs(t, s, node), scenarioEntryIDs(node),
 		"the entry has the ID of the escalated fault")
-	assert.Equal(t, new(scenarioQuarantined(1, 0)), s.section(t, node), "a join records no new session")
+	assert.Equal(t, new(scenarioQuarantined(1, 0)), s.section(node), "a join records no new session")
 }
 
 // A view has no event message, so the cordon-reason label of a forced quarantine gets the check name. The cordon-by
@@ -438,7 +438,7 @@ func TestNodeStoreLoop_ForcedFault_UsesCheckNameAsCordonReason(t *testing.T) {
 	forced.Agent = "scenario-tool"
 	s.apply(t, forced)
 
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioQuarantined(1, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "the forced fault quarantines the node")
 
 	n := getTestNode(ctx, t, node)
@@ -460,7 +460,7 @@ func TestNodeStoreLoop_DryRunTurnedOff_CancelsTheDryRunSession(t *testing.T) {
 	s := startNodeStore(t, nodeStoreOptions{TomlConfig: sessionEndRules(), DryRun: true})
 
 	s.apply(t, scenarioUnhealthy(node, scenarioCheck("GpuXidError"), scenarioGPU("0")))
-	require.Eventually(t, scenarioSectionIs(t, s, node, v1alpha1.FaultQuarantineStatus{
+	require.Eventually(t, scenarioSectionIs(s, node, v1alpha1.FaultQuarantineStatus{
 		Session: 1, State: v1alpha1.QuarantineStateWouldQuarantine,
 	}), eventuallyTimeout, eventuallyPollInterval, "dry run records WouldQuarantine")
 
@@ -471,7 +471,7 @@ func TestNodeStoreLoop_DryRunTurnedOff_CancelsTheDryRunSession(t *testing.T) {
 
 	s.restart(t, nodeStoreOptions{TomlConfig: sessionEndRules()})
 
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioCancelled(1, scenarioSeq(t, s, node))),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioCancelled(1, scenarioSeq(t, s, node))),
 		eventuallyTimeout, eventuallyPollInterval, "the live start cancels the dry-run session")
 	require.Eventually(t, scenarioNodeIs(node, func(n *corev1.Node) bool { return !scenarioIsAnnotated(n) }),
 		eventuallyTimeout, eventuallyPollInterval, "the cancel removes the annotations")
@@ -500,7 +500,7 @@ func TestNodeStoreLoop_FullDrainRecord_CreatesValidationRequestAndKeepsCordon(t 
 	fault.GeneratedTimestamp = timestamppb.New(time.Now().Add(-10 * time.Minute))
 	s.apply(t, fault)
 
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioQuarantined(1, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "the fault quarantines the node")
 	require.NotEmpty(t, getTestNode(ctx, t, node).Annotations[common.QuarantineValidationHealthEventAnnotationKey])
 
@@ -510,7 +510,7 @@ func TestNodeStoreLoop_FullDrainRecord_CreatesValidationRequestAndKeepsCordon(t 
 		protos.RecommendedAction_RUN_DCGMEUD.String())
 
 	s.apply(t, scenarioHealthy(node, gpu0...))
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioReleased(1, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioReleased(1, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "the clear releases the session")
 
 	assert.Equal(t, [][]string{{"dcgm-diag-test"}}, listValidationRequestTests(ctx, t, node))
@@ -584,7 +584,7 @@ func TestNodeStoreLoop_TransientRuleError_AppliesNothingThenAll(t *testing.T) {
 
 	gate.resume()
 
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioQuarantined(1, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "the retry quarantines the node")
 
 	n := getTestNode(ctx, t, node)
@@ -606,7 +606,7 @@ func TestNodeStoreLoop_NodeMissingFromCache_ReadsLiveAndQuarantines(t *testing.T
 	node := scenarioNode(t, "uncached")
 
 	s.apply(t, scenarioUnhealthy(node, scenarioCheck("GpuXidError"), scenarioGPU("0")))
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioQuarantined(1, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "fault-quarantine quarantines the Node that the cache lacks")
 
 	assert.True(t, getTestNode(t.Context(), t, node).Spec.Unschedulable)
@@ -654,7 +654,7 @@ func TestNodeStoreLoop_NodeCreatedAgainBehindTheCache_QuarantinesWhenTheCacheCat
 
 	gate.resume()
 
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioQuarantined(1, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "the new Node in the cache queues a pass that quarantines it")
 	assert.True(t, getTestNode(ctx, t, node).Spec.Unschedulable)
 }
@@ -671,7 +671,7 @@ func TestNodeStoreLoop_OperatorRemovesTheAnnotation_RecordsReleasedThenQuarantin
 
 	fault := scenarioUnhealthy(node, scenarioCheck("GpuXidError"), scenarioGPU("0"))
 	s.apply(t, fault)
-	require.Eventually(t, scenarioSectionIs(t, s, node, scenarioQuarantined(1, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "the fault quarantines the node")
 
 	// The watch starts before the change, so it gets each write of the section in order.
@@ -764,7 +764,7 @@ func TestStart_KubernetesProvider_ReadyAfterSyncAndCreateSweep(t *testing.T) {
 	require.Eventually(t, func() bool { return run.ready.Ready(t.Context()) == nil },
 		eventuallyTimeout, eventuallyPollInterval, "fault-quarantine is ready after the sweep")
 
-	section := s.section(t, node)
+	section := s.section(node)
 	require.NotNil(t, section)
 	assert.Equal(t, scenarioSeq(t, s, node), section.ReportAgainUpTo)
 	assert.Equal(t, string(breaker.CursorModeResume), scenarioBreakerData(scenarioBreakerName(t))["cursor"])
