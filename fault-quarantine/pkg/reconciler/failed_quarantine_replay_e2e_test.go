@@ -45,30 +45,51 @@ import (
 
 // internalErrorTransport answers the next PATCH requests to one node with the HTTP 500 that an API
 // server returns when an admission webhook of the node times out. The client does not retry it.
+//
+// While unavailableReads is set, it also answers each GET of the node with the HTTP 503 of an API
+// server that cannot serve the request. The client tries such a read again before it gives up.
 type internalErrorTransport struct {
-	next      http.RoundTripper
-	path      string
-	remaining atomic.Int32
-	failed    atomic.Int32
+	next             http.RoundTripper
+	path             string
+	remaining        atomic.Int32
+	failed           atomic.Int32
+	unavailableReads atomic.Bool
+	failedReads      atomic.Int32
 }
 
 func (f *internalErrorTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.Method != http.MethodPatch || !strings.HasSuffix(req.URL.Path, f.path) || f.remaining.Add(-1) < 0 {
+	if !strings.HasSuffix(req.URL.Path, f.path) {
+		return f.next.RoundTrip(req)
+	}
+
+	if req.Method == http.MethodGet && f.unavailableReads.Load() {
+		f.failedReads.Add(1)
+
+		return statusResponse(req, http.StatusServiceUnavailable,
+			`{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure",`+
+				`"message":"the server is currently unable to handle the request",`+
+				`"reason":"ServiceUnavailable","code":503}`), nil
+	}
+
+	if req.Method != http.MethodPatch || f.remaining.Add(-1) < 0 {
 		return f.next.RoundTrip(req)
 	}
 
 	f.failed.Add(1)
 
-	body := `{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure",` +
-		`"message":"Internal error occurred: failed calling webhook \"nodes.policy.example.com\": ` +
-		`context deadline exceeded","reason":"InternalError","code":500}`
+	return statusResponse(req, http.StatusInternalServerError,
+		`{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure",`+
+			`"message":"Internal error occurred: failed calling webhook \"nodes.policy.example.com\": `+
+			`context deadline exceeded","reason":"InternalError","code":500}`), nil
+}
 
+func statusResponse(req *http.Request, code int, body string) *http.Response {
 	return &http.Response{
-		StatusCode: http.StatusInternalServerError,
+		StatusCode: code,
 		Header:     http.Header{"Content-Type": []string{"application/json"}},
 		Body:       io.NopCloser(bytes.NewBufferString(body)),
 		Request:    req,
-	}, nil
+	}
 }
 
 // checkpointCountingWatcher counts the events that the event watcher marks as processed.
@@ -393,6 +414,66 @@ func TestE2E_LaterEventKeepsFailing_WatcherStopsAndColdStartAppliesItsTaint(t *t
 
 	assert.Contains(t, f.node(t, ctx).Spec.Taints, xidFailureTaint)
 	assert.Equal(t, string(model.AlreadyQuarantined), f.dbClient.status(laterEventID))
+}
+
+// The read of the node can fail before fault-quarantine tries the cordon. After fault-quarantine wrote
+// a node and another writer changed it, the next decision reads the node from the API server. If that
+// read fails until the client gives up, the fatal event has no status, as after a failed cordon. The
+// event watcher tries the event again and quarantines the node.
+func TestE2E_NodeReadFailsBeforeTheCordon_WatcherTriesAgainAndQuarantinesTheNode(t *testing.T) {
+	ctx, cancel := context.WithTimeout(e2eTestContext, 90*time.Second)
+	defer cancel()
+
+	f := startLiveWatcher(t, ctx, failedQuarantineTestConfig())
+	f.quarantineWithFirstEvent(t)
+
+	recoveryID := generateTestID()
+	f.changeStream.EventsChan <- &TestEvent{
+		Data: createHealthEventBSON(recoveryID, f.nodeName, "GpuNvlinkWatch", true, false, nil, model.StatusInProgress),
+	}
+
+	require.Eventually(t, func() bool {
+		return f.dbClient.status(recoveryID) == string(model.UnQuarantined) && f.changeStream.checkpoints.Load() == 2
+	}, eventuallyTimeout, statusCheckPollInterval)
+
+	// The kubelet writes the node status again and again. After such a write the cache has a version
+	// that fault-quarantine did not write, so the next decision must read the node from the API server.
+	node := f.node(t, ctx)
+	require.False(t, node.Spec.Unschedulable)
+
+	node.Status.Conditions = []corev1.NodeCondition{{
+		Type: corev1.NodeReady, Status: corev1.ConditionTrue, Reason: "KubeletReady",
+	}}
+	updated, err := e2eTestClient.CoreV1().Nodes().UpdateStatus(ctx, node, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		cached, err := f.reconciler.k8sClient.NodeInformer.GetNode(f.nodeName)
+
+		return err == nil && cached.ResourceVersion == updated.ResourceVersion
+	}, eventuallyTimeout, statusCheckPollInterval, "the informer does not have the status update")
+
+	f.transport.unavailableReads.Store(true)
+
+	eventID := generateTestID()
+	f.sendLiveEvent(eventID, "GpuNvlinkWatch")
+
+	// The client tries the read 10 times in about 10 seconds and then gives up.
+	require.Eventually(t, func() bool {
+		return f.transport.failedReads.Load() >= 10
+	}, 30*time.Second, statusCheckPollInterval, "the decision did not read the node from the API server")
+	assert.Equal(t, int32(2), f.changeStream.checkpoints.Load(), "an event with no status must not be checkpointed")
+	assert.False(t, f.node(t, ctx).Spec.Unschedulable)
+
+	f.transport.unavailableReads.Store(false)
+
+	require.Eventually(t, func() bool {
+		return f.dbClient.status(eventID) == string(model.Quarantined) && f.changeStream.checkpoints.Load() == 3
+	}, 30*time.Second, statusCheckPollInterval)
+	assert.True(t, f.node(t, ctx).Spec.Unschedulable)
+	assert.Zero(t, f.transport.failed.Load(), "no update of the node failed in this test")
+
+	f.requireStillRunning(t)
 }
 
 // A health event for a deleted node fails the same way on every try and on every replay. The event
