@@ -22,8 +22,11 @@ import (
 )
 
 var (
+	// The Link segment is optional: switch-scope SXids (errors about the
+	// NVSwitch itself, e.g. 10009 "Firmware recovery mode") carry no Link
+	// field, while link-scoped ones look like "Link 28 sourcetrack timeout".
 	reSXIDPattern = regexp.MustCompile(
-		`nvidia-nvswitch(\d+): SXid \(PCI:([0-9a-fA-F:.]+)\): (\d+), (Fatal|Non-fatal), Link (\d+) (.+)`)
+		`nvidia-nvswitch(\d+): SXid \(PCI:([0-9a-fA-F:.]+)\): (\d+), (Fatal|Non-fatal), (?:Link (\d+) )?(.+)`)
 )
 
 type SXIDHandler struct {
@@ -41,6 +44,6 @@ type sxidErrorEvent struct {
 	IsHealthy bool
 	NVSwitch  int
 	PCI       string
-	Link      int
+	Link      int // -1 when the line carries no Link segment (switch-scope SXid)
 	Message   string
 }
