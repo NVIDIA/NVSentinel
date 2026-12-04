@@ -42,17 +42,19 @@ import (
 // hold. When exceeded, the oldest entries are dropped.
 const maxQuarantineValidationHealthEvents = 10
 
+// FullyDrained reports whether the drains of a node let a ValidationRequest run for the events of its quarantine
+// session.
+type FullyDrained func(ctx context.Context, nodeName string, events []*protos.HealthEvent) (bool, error)
+
 type ValidationClient struct {
-	k8sClient        *informer.FaultQuarantineClient
-	healthEventStore datastore.HealthEventStore
+	k8sClient    *informer.FaultQuarantineClient
+	fullyDrained FullyDrained
 
 	validationRuleSets        []evaluator.RuleSetEvaluatorIface
 	validationRuleSetTestsMap map[string][]string
 
 	resourceTemplate *template.Template
 	resourceGVR      schema.GroupVersionResource
-
-	partialDrainEnabled bool
 }
 
 type templateData struct {
@@ -63,8 +65,20 @@ type templateData struct {
 	SpanID    string
 }
 
+// NewValidationClient returns a client that reads the drain history of the events from the datastore.
 func NewValidationClient(cfg config.TomlConfig, k8sClient *informer.FaultQuarantineClient,
 	healthEventStore datastore.HealthEventStore) (*ValidationClient, error) {
+	return NewValidationClientWithDrainCheck(cfg, k8sClient,
+		func(ctx context.Context, nodeName string, events []*protos.HealthEvent) (bool, error) {
+			return drain.IsNodeDrained(ctx, healthEventStore, nodeName, events, "", nil,
+				cfg.Validation.PartialDrainEnabled)
+		})
+}
+
+// NewValidationClientWithDrainCheck returns a client that asks fullyDrained whether a ValidationRequest can run. It
+// returns nil when validation is disabled or has no rule sets.
+func NewValidationClientWithDrainCheck(cfg config.TomlConfig, k8sClient *informer.FaultQuarantineClient,
+	fullyDrained FullyDrained) (*ValidationClient, error) {
 	if !cfg.Validation.Enabled || len(cfg.Validation.RuleSets) == 0 {
 		return nil, nil
 	}
@@ -100,10 +114,9 @@ func NewValidationClient(cfg config.TomlConfig, k8sClient *informer.FaultQuarant
 		validationRuleSets:        validationRuleSets,
 		validationRuleSetTestsMap: validationRuleSetTestsMap,
 		k8sClient:                 k8sClient,
-		healthEventStore:          healthEventStore,
+		fullyDrained:              fullyDrained,
 		resourceTemplate:          validationTemplate,
 		resourceGVR:               gvr,
-		partialDrainEnabled:       cfg.Validation.PartialDrainEnabled,
 	}, nil
 }
 
@@ -257,8 +270,7 @@ func (c *ValidationClient) FetchValidationTestsFromQuarantineSession(ctx context
 		}
 	}
 
-	isDrained, err := drain.IsNodeDrained(ctx, c.healthEventStore, nodeName, events, "", nil,
-		c.partialDrainEnabled)
+	isDrained, err := c.fullyDrained(ctx, nodeName, events)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to look up drain status for node %s: %w", nodeName, err)
 	}

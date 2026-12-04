@@ -1335,3 +1335,119 @@ func TestRemoveEvent_ReplacedGPUInCompoundEvent(t *testing.T) {
 	hem.RemoveEvent(gpuEvent(true, "NVLINK_DOWN", gpuSlot("1", "0000:05:00", "GPU-new1")...))
 	assert.True(t, hem.IsEmpty(), "stale keys left: %d", hem.Count())
 }
+
+// TestHolds_Entries_NeedEachKeyWithTheActionOrANewerEntry: a fault is held only when each of its keys has an entry
+// with its action, or an entry that newer accepts (ADR-067).
+func TestHolds_Entries_NeedEachKeyWithTheActionOrANewerEntry(t *testing.T) {
+	gpu := func(index string) *protos.Entity { return &protos.Entity{EntityType: "GPU", EntityValue: index} }
+	fault := func(id string, action protos.RecommendedAction, entities ...*protos.Entity) *protos.HealthEvent {
+		event := gpuEvent(false, "NVLINK_DOWN", entities...)
+		event.Id, event.RecommendedAction = id, action
+
+		return event
+	}
+	reset, restart := protos.RecommendedAction_COMPONENT_RESET, protos.RecommendedAction_RESTART_VM
+
+	tests := []struct {
+		name   string
+		stored []*protos.HealthEvent
+		event  *protos.HealthEvent
+		want   bool
+	}{
+		{
+			name:   "each key with the action",
+			stored: []*protos.HealthEvent{fault("older", reset, gpu("0"), gpu("1"))},
+			event:  fault("fault", reset, gpu("0"), gpu("1")),
+			want:   true,
+		},
+		{
+			name:   "a key missing",
+			stored: []*protos.HealthEvent{fault("older", reset, gpu("0"))},
+			event:  fault("fault", reset, gpu("0"), gpu("1")),
+		},
+		{
+			name:   "another action with an older entry",
+			stored: []*protos.HealthEvent{fault("older", restart, gpu("0"))},
+			event:  fault("fault", reset, gpu("0")),
+		},
+		{
+			name:   "another action with a newer entry",
+			stored: []*protos.HealthEvent{fault("newer", restart, gpu("0"))},
+			event:  fault("fault", reset, gpu("0")),
+			want:   true,
+		},
+		{
+			name:   "one key of two with another action",
+			stored: []*protos.HealthEvent{fault("older", reset, gpu("0")), fault("older", restart, gpu("1"))},
+			event:  fault("fault", reset, gpu("0"), gpu("1")),
+		},
+		{
+			name:   "a check-level event whose key is in the map",
+			stored: []*protos.HealthEvent{fault("older", reset)},
+			event:  fault("fault", reset),
+			want:   true,
+		},
+		{
+			name:   "a check-level event with only an entity key of the check in the map",
+			stored: []*protos.HealthEvent{fault("older", reset, gpu("0"))},
+			event:  fault("fault", reset),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			hem := NewHealthEventsAnnotationMap()
+			for _, stored := range tt.stored {
+				require.True(t, hem.AddOrUpdateEvent(stored))
+			}
+
+			// The test of the caller: the entry is at least as new as the fault.
+			newer := func(entry *protos.HealthEvent) bool { return entry.GetId() == "newer" }
+
+			assert.Equal(t, tt.want, hem.Holds(tt.event, newer))
+		})
+	}
+}
+
+// TestRemoveIf_Predicate_RemovesAndCompacts: RemoveIf removes only the keys that remove accepts. A JSON round trip
+// then keeps the other keys and their IDs. It does not restore the removed key of the compound event.
+func TestRemoveIf_Predicate_RemovesAndCompacts(t *testing.T) {
+	compound := gpuEvent(false, "NVLINK_DOWN",
+		&protos.Entity{EntityType: "GPU", EntityValue: "0"}, &protos.Entity{EntityType: "GPU", EntityValue: "1"})
+	compound.Id = "uid-1"
+	other := unhealthyXIDEventOnGPU("SysLogsXIDError", "79", "2")
+	other.Id = "uid-2"
+
+	annotation := NewHealthEventsAnnotationMap()
+	require.True(t, annotation.AddOrUpdateEvent(compound))
+	require.True(t, annotation.AddOrUpdateEvent(other))
+
+	removed := annotation.RemoveIf(func(key HealthEventKey, entry *protos.HealthEvent) bool {
+		return key.EntityValue == "0" && entry.GetId() == "uid-1"
+	})
+	require.Equal(t, 1, removed)
+
+	encoded, err := json.Marshal(annotation)
+	require.NoError(t, err)
+
+	roundTripped := NewHealthEventsAnnotationMap()
+	require.NoError(t, json.Unmarshal(encoded, roundTripped))
+
+	ids := make(map[string]string)
+	for key, entry := range roundTripped.Events {
+		ids[key.CheckName+"/"+key.EntityValue] = entry.GetId()
+	}
+
+	assert.Equal(t, map[string]string{"GpuNvlinkWatch/1": "uid-1", "SysLogsXIDError/2": "uid-2"}, ids)
+
+	// The full keys, with their error codes, are the keys that RemoveIf kept.
+	idsOf := func(m *HealthEventsAnnotationMap) map[HealthEventKey]string {
+		byKey := make(map[HealthEventKey]string, len(m.Events))
+		for key, entry := range m.Events {
+			byKey[key] = entry.GetId()
+		}
+
+		return byKey
+	}
+	assert.Equal(t, idsOf(annotation), idsOf(roundTripped))
+}
