@@ -19,6 +19,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"k8s.io/client-go/rest"
 )
 
 // DataStoreProvider defines the supported datastore types
@@ -27,6 +28,8 @@ type DataStoreProvider string
 const (
 	ProviderMongoDB    DataStoreProvider = "mongodb"
 	ProviderPostgreSQL DataStoreProvider = "postgresql"
+	// ProviderKubernetes keeps the open faults of each node in a NodeHealth object (ADR-067).
+	ProviderKubernetes DataStoreProvider = "kubernetes"
 )
 
 // Event represents a database-agnostic document or event as a map.
@@ -45,6 +48,10 @@ type DataStoreConfig struct {
 	// controller-runtime's, must set this or those metrics never reach its endpoint.
 	// Not part of the serialized configuration.
 	MetricsRegisterer prometheus.Registerer `json:"-" yaml:"-"`
+
+	// RESTConfig is the Kubernetes client configuration of the module, with its QPS, burst and audit
+	// settings. The kubernetes provider needs it. Not part of the serialized configuration.
+	RESTConfig *rest.Config `json:"-" yaml:"-"`
 }
 
 // ConnectionConfig holds generic connection parameters
@@ -73,11 +80,13 @@ type TLSConfig struct {
 type Status string
 
 const (
-	StatusNotStarted   Status = "NotStarted"
-	StatusInProgress   Status = "InProgress"
-	StatusFailed       Status = "Failed"
-	StatusSucceeded    Status = "Succeeded"
-	AlreadyDrained     Status = "AlreadyDrained"
+	StatusNotStarted Status = "NotStarted"
+	StatusInProgress Status = "InProgress"
+	StatusFailed     Status = "Failed"
+	StatusSucceeded  Status = "Succeeded"
+	AlreadyDrained   Status = "AlreadyDrained"
+	// Stopped means a stop rule set matched. The node was not drained.
+	Stopped            Status = "Stopped"
 	UnQuarantined      Status = "UnQuarantined"
 	Quarantined        Status = "Quarantined"
 	AlreadyQuarantined Status = "AlreadyQuarantined"

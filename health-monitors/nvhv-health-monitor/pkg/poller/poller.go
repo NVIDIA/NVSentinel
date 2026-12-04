@@ -52,6 +52,10 @@ func (p *Poller) Run(ctx context.Context) {
 	defer ticker.Stop()
 
 	for {
+		if ctx.Err() != nil {
+			return
+		}
+
 		p.pollOnce(ctx)
 
 		select {

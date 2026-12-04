@@ -26,7 +26,8 @@
 // Set hands one batch to several connectors and reports every failure.
 // BestEffort wraps a connector whose failure must not fail the batch. Which
 // connector decides the reply is therefore visible where the set is built:
-// the member that is not wrapped.
+// the member that is not wrapped. The Kubernetes store connector also decides
+// the reply, from outside the set (see server.PlatformConnectorServer).
 package connectors
 
 import (
