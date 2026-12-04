@@ -25,7 +25,7 @@ Today, only `gpu-health-monitor` uses per-lane images selected by `nvidia-labele
 
 We evaluated four architectures:
 
-- **Architecture A (chosen):** Single node-local DCGM gRPC proxy DaemonSet (`nvsentinel-dcgm-proxy`), per DCGM version lane.
+- **Architecture A (chosen):** Single node-local DCGM gRPC proxy DaemonSet (`nvsentinel-dcgm-proxy`) over a Unix Domain Socket (UDS), per DCGM version lane.
 - **Architecture B:** Per-component version-lane images with a `preflight` gate and post-scheduling Job.
 - **Architecture C:** Single clean image per component with a cluster-wide Helm version pin.
 - **Architecture D:** Multi-client bundling inside one image (`dcgm-select`).
@@ -34,8 +34,8 @@ We evaluated four architectures:
 
 Adopt **Architecture A (Node-Local DCGM Proxy DaemonSet)**: add `nvsentinel-dcgm-proxy`, a per-lane DaemonSet selected by `nvidia-labeler`'s `nvsentinel.dgxc.nvidia.com/dcgm.version` node label (driven by configurable CEL rules).
 
-- **Single DCGM client per node:** `nvsentinel-dcgm-proxy` builds on the lane's official NVIDIA DCGM base image (`4.7.0-ubuntu24.04` for `4.x` covering `< 4.8.0`, and `4.8.0-ubuntu24.04` for `48.x` covering `>= 4.8.0`) and serves `DCGMProxy` (gRPC + TLS) behind an `internalTrafficPolicy: Local` Service on port `5556`.
-- **DCGM-free consumers:** `gpu-health-monitor`, `preflight-dcgm-diag`, and `lifecycle-manager`'s `dcgm-diag-test` call `nvsentinel-dcgm-proxy` instead of linking DCGM or NVML directly.
+- **Single DCGM client per node:** `nvsentinel-dcgm-proxy` builds on the lane's official NVIDIA DCGM base image (`4.7.0-ubuntu24.04` for `4.x` covering `< 4.8.0`, and `4.8.0-ubuntu24.04` for `48.x` covering `>= 4.8.0`) and serves a minimal gRPC API (`DCGMProxy`) over a node-local Unix Domain Socket (`/var/run/nvsentinel-dcgm-proxy.sock`, backed by `hostPath: /var/run/nvsentinel`, matching `platform-connectors`).
+- **DCGM-free consumers:** `gpu-health-monitor`, `preflight-dcgm-diag`, and `lifecycle-manager`'s `dcgm-diag-test` call `nvsentinel-dcgm-proxy` over the UDS instead of linking DCGM directly (`preflight-dcgm-diag` retains lightweight `pynvml` only to discover its container's allocated GPU UUIDs).
 - **Embedded mode:** `nvsentinel-dcgm-proxy` hosts the single embedded hostengine on the node ([ADR-044](044-dcgm-source-modes.md)).
 
 ## Implementation
@@ -51,23 +51,18 @@ flowchart LR
         Check["preflight-dcgm-diag<br/>(Pod initContainer)"]
         LCM["dcgm-diag-test<br/>(Validation Job)"]
 
-        Proxy["nvsentinel-dcgm-proxy<br/>(per-lane DaemonSet · :5556)"]
+        Proxy["nvsentinel-dcgm-proxy<br/>(per-lane DaemonSet · DCGMProxy gRPC/UDS)"]
 
         HE["DCGM hostengine<br/>(:5555)"]
-        Kubelet["kubelet<br/>(PodResources socket)"]
     end
 
-    API["Kubernetes API<br/>(TokenReview & DRA)"]
-
-    GHM -- "health & fields" --> Proxy
-    Check -- "diag (pod GPUs)" --> Proxy
-    LCM -- "diag (all GPUs)" --> Proxy
+    GHM -- "GetInventory, CheckHealth, GetFieldValues<br/>(gRPC over UDS)" --> Proxy
+    Check -- "RunDiagnostic(gpu_uuids)<br/>(gRPC over UDS)" --> Proxy
+    LCM -- "RunDiagnostic(all_gpus=true)<br/>(gRPC over UDS)" --> Proxy
 
     L -. "dcgm.version" .-> Proxy
 
     Proxy -- "DCGM bindings" --> HE
-    Proxy -- "GPU ownership" --> Kubelet
-    Proxy -- "auth & DRA" --> API
 
     classDef existing fill:#F1F5F9,stroke:#64748B,stroke-dasharray:4 3,color:#0F172A,stroke-width:1px
     classDef modified fill:#FFFBEB,stroke:#D97706,color:#451A03,stroke-width:1.5px
@@ -75,7 +70,7 @@ flowchart LR
 
     style Node fill:#F8FAFC,stroke:#CBD5E1,color:#334155,stroke-width:1px
 
-    class API,HE,Kubelet existing
+    class HE existing
     class L,GHM,Check,LCM modified
     class Proxy added
 ```
@@ -86,15 +81,15 @@ Because DCGM enforces version compatibility in the wire protocol between `libdcg
 
 ### What exists today vs what changes
 
-Cluster and node infrastructure (Kubernetes API Server, `kubelet`, and DCGM `nv-hostengine`) stays unchanged. The table below covers only the NVSentinel components that are added or modified:
+Node DCGM infrastructure (`nv-hostengine`) stays unchanged. The table below covers only the NVSentinel components that are added or modified:
 
-| Component                                      | Today                                                                                                                                              | What changes                                                                                                                                                                                                                          | Why                                                                                                                                             |
-| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `nvsentinel-dcgm-proxy` *(new)*                | Does not exist.                                                                                                                                    | Added as one per-lane DaemonSet (`-dcgm-<lane>`) behind a local Service (`:5556`). Owns DCGM bindings, hostengine connections (including `embedded-mode`), caller auth, GPU ownership checks, and diagnostic serialization.           | Isolates DCGM version coupling into a single component on each GPU node.                                                                        |
-| `nvidia-labeler`                               | Sets `dcgm.version` using hardcoded `4.x` image regexes.                                                                                           | Uses configurable CEL semver rules (`labeler.dcgmVersionLanes`) and preserves any configured lane in non-operator modes.                                                                                                              | Supports new DCGM lanes (such as `48.x`) through config with zero Go changes.                                                                   |
-| `gpu-health-monitor`                           | Links DCGM bindings directly, hosts the embedded engine (`privileged`) in `embedded-mode`, and uses `hostNetwork` in `external-hostengine`.        | Drops DCGM bindings, GPU access, `hostNetwork`, and privileges in all modes. Calls `nvsentinel-dcgm-proxy` using one shared image across lanes.                                                                                       | Decouples continuous monitoring from DCGM versions and removes duplicate hostengines.                                                           |
-| `preflight` **(**`preflight-dcgm-diag`**)**    | Webhook injects `preflight-dcgm-diag` (which links DCGM `4.7.0` and `pynvml`) with `DCGM_HOSTENGINE_ADDR` and tests GPUs by container-local index. | `preflight` injects the proxy address, a scoped token, and the proxy CA (syncing the CA ConfigMap into enabled namespaces); `preflight-dcgm-diag` drops DCGM and `pynvml` and calls `nvsentinel-dcgm-proxy` `RunDiagnostic` over TLS. | Automatically uses the node's matching DCGM lane after scheduling, tests only the pod's real GPU UUIDs, and needs no hostengine network access. |
-| `lifecycle-manager` **(**`dcgm-diag-test`**)** | Runs a hardcoded stock `dcgm:4.7.0` Job (`dcgmi diag`) directly against `nv-hostengine`.                                                           | Runs `nvsentinel-dcgm-proxy-diag` against the node-local proxy with a projected token and optional proxy CA.                                                                                                                          | Works across all DCGM lanes and all three [ADR-044](044-dcgm-source-modes.md) modes without per-lane Job image maps or `hostNetwork`.           |
+| Component                                      | Today                                                                                                                                                                       | What changes                                                                                                                                                                                                                      | Why                                                                                                                                             |
+| ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `nvsentinel-dcgm-proxy` *(new)*                | Does not exist.                                                                                                                                                             | Added as one per-lane DaemonSet (`-dcgm-<lane>`) serving gRPC on `/var/run/nvsentinel/nvsentinel-dcgm-proxy.sock`. Owns DCGM bindings, hostengine connections (including `embedded-mode`), and per-node diagnostic serialization. | Isolates DCGM version coupling into a single simple component on each GPU node.                                                                 |
+| `nvidia-labeler`                               | Sets `dcgm.version` using hardcoded `4.x` image regexes.                                                                                                                    | Uses configurable CEL semver rules (`labeler.dcgmVersionLanes`) and preserves any configured lane in non-operator modes.                                                                                                          | Supports new DCGM lanes (such as `48.x`) through config with zero Go changes.                                                                   |
+| `gpu-health-monitor`                           | Links DCGM bindings directly, hosts the embedded engine (`privileged`) in `embedded-mode`, and uses `hostNetwork` in `external-hostengine`.                                 | Drops DCGM bindings, GPU access, `hostNetwork`, and privileges in all modes. Calls `nvsentinel-dcgm-proxy` over its existing `/var/run/nvsentinel` mount using one shared image across lanes.                                     | Decouples continuous monitoring from DCGM versions and removes duplicate hostengines.                                                           |
+| `preflight` **(**`preflight-dcgm-diag`**)**    | Webhook injects `preflight-dcgm-diag` (which links DCGM `4.7.0` and `pynvml`) with `DCGM_HOSTENGINE_ADDR` and `/var/run/nvsentinel`, testing GPUs by container-local index. | `preflight` refuses pods whose user containers reference the injected `nvsentinel-socket` volume; `preflight-dcgm-diag` drops DCGM bindings, reads its container's real GPU UUIDs with `pynvml`, and calls `RunDiagnostic(level, gpu_uuids, all_gpus=false)` over `/var/run/nvsentinel-dcgm-proxy.sock`. | Automatically uses the node's matching DCGM lane after scheduling, tests only the pod's real GPU UUIDs, and needs no hostengine network access. |
+| `lifecycle-manager` **(**`dcgm-diag-test`**)** | Runs a hardcoded stock `dcgm:4.7.0` Job (`dcgmi diag`) directly against `nv-hostengine`.                                                                                    | Mounts `/var/run/nvsentinel` and runs `nvsentinel-dcgm-proxy-diag` over the UDS.                                                                                                                                                  | Works across all DCGM lanes and all three [ADR-044](044-dcgm-source-modes.md) modes without per-lane Job image maps or `hostNetwork`.           |
 
 ### 1. NVIDIA labeler: configurable CEL version lanes ([#2508](https://github.com/NVIDIA/NVSentinel/pull/2508))
 
@@ -114,7 +109,7 @@ labeler:
 
 ### 2. Node-local DCGM proxy (`nvsentinel-dcgm-proxy`)
 
-The `nvsentinel-dcgm-proxy/` Python module builds one image per lane (`<tag>-dcgm-<lane>`) directly on the lane's official NVIDIA DCGM base image. For `< 4.7.0` hostengines in the `4.x` lane (such as `4.5.2`), `GetFieldValues` reads fields with `dcgmGetValuesSince_v2` (never `dcgmEntitiesGetLatestValues`), and GPU identifier reads (`DCGM_FI_DEV_GPU_UUID`, `DCGM_FI_DEV_PCI_BUSID`, `DCGM_FI_DEV_SERIAL`, `DCGM_FI_DEV_VBIOS_VERSION`) fall back from `GetGpuAttributes` to `dcgmGetValuesSince_v2` on `DCGM_ST_FUNCTION_NOT_FOUND`.
+The `nvsentinel-dcgm-proxy/` Python module builds one image per lane (`<tag>-dcgm-<lane>`) — two images for DCGM 4.x: `4.7.0-ubuntu24.04` for `-dcgm-4.x` (`< 4.8.0`) and `4.8.0-ubuntu24.04` for `-dcgm-48.x` (`>= 4.8.0`). Inside the `4.7.0` image, when talking to `< 4.7.0` hostengines (such as `4.5.2`), `GetFieldValues` reads fields with `dcgmGetValuesSince_v2` (never `dcgmEntitiesGetLatestValues`), and GPU identifier reads (`DCGM_FI_DEV_GPU_UUID`, `DCGM_FI_DEV_PCI_BUSID`, `DCGM_FI_DEV_SERIAL`, `DCGM_FI_DEV_VBIOS_VERSION`) fall back from `GetGpuAttributes` to `dcgmGetValuesSince_v2` on `DCGM_ST_FUNCTION_NOT_FOUND`.
 
 ```yaml
 global:
@@ -123,59 +118,69 @@ global:
     lanes:
       - "4.x"
       # Add "48.x" before enabling the 48.x CEL rule in labeler.dcgmVersionLanes.
-    # Distinct from DCGM's 5555 so hostNetwork (external-hostengine) and loopback (embedded-mode) do not collide.
-    port: 5556
 ```
 
-- **DaemonSets and Service:** Renders one `nvsentinel-dcgm-proxy-dcgm-<lane>` DaemonSet per lane (validating lane names as `^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`, max 63 chars), with the lane label taking precedence over any user `nodeSelector` for the same key. Exposes `nvsentinel-dcgm-proxy` with `internalTrafficPolicy: Local`.
-- **Graceful shutdown:** Sets `terminationGracePeriodSeconds: 45` (above the proxy's 30s gRPC stop grace) so active diagnostics stop and DCGM closes before `SIGKILL`.
-- **TLS and NetworkPolicy:** Mirrors `platform-connector-deployment` using cert-manager: a 10-year CA signs a 90-day serving cert (`nvsentinel-dcgm-proxy-grpc-cert`, including `ca.crt`), so routine leaf rotations never break clients holding the copied CA while the proxy reloads rotated certs live. When `networkPolicy.enabled` is true, `nvsentinel-dcgm-proxy-grpc-access` opens `global.dcgmProxy.port` to all sources (host-network monitors and tenant namespaces); auth and GPU ownership enforce access control.
+- **DaemonSets and UDS:** Renders one `nvsentinel-dcgm-proxy-dcgm-<lane>` DaemonSet per lane (validating lane names as `^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`, max 63 chars), with the lane label taking precedence over any user `nodeSelector` for the same key. Each pod mounts `hostPath: /var/run/nvsentinel` (`DirectoryOrCreate`) at `/var/run`, removes any stale socket file on startup, creates the fixed socket `unix:///var/run/nvsentinel-dcgm-proxy.sock` (`chmod 0666`, matching `platform-connectors`), and lets gRPC shutdown unlink it on exit. Using a fixed socket path inside `/var/run/nvsentinel` guarantees the proxy and all three callers never drift.
+- **One proxy per node during lane transitions:** Every `nvsentinel-dcgm-proxy` DaemonSet sets a required node-local `podAntiAffinity` (`topologyKey: kubernetes.io/hostname`) matching `app.kubernetes.io/name=nvsentinel-dcgm-proxy` and `app.kubernetes.io/instance=<release>`. When `nvidia-labeler` switches a node's `dcgm.version` label between lanes (for example `4.x` to `48.x`), `kube-scheduler` keeps the new lane's pod `Pending` until the old lane's pod terminates and releases `/var/run/nvsentinel-dcgm-proxy.sock` (and its embedded hostengine in `embedded-mode`).
+- **Graceful shutdown:** Sets `terminationGracePeriodSeconds: 45` (above the proxy's 30s gRPC stop grace) so active diagnostics stop, DCGM closes, and gRPC unlinks the socket before `SIGKILL`.
 
 #### gRPC API (`data-models/protobufs/dcgm_proxy.proto`)
 
-Defines `service DCGMProxy` (Python stubs only; excluded from `data-models` Go generation):
+Defines `service DCGMProxy` (Python stubs generated by `make protos-generate` into `nvsentinel-dcgm-proxy`, `gpu-health-monitor`, and `preflight-checks/dcgm-diag`; excluded from Go generation):
 
-| RPC | Callers | Result |
+| RPC | Callers | Semantics |
 |---|---|---|
-| `GetInventory` | NVSentinel components | GPUs (DCGM ID, UUID, PCI bus ID, serial, vBIOS), NVSwitch IDs, health watch names, DCGM field count |
-| `CheckHealth` | NVSentinel components | Health incidents with raw `system` / `error_code` values and names, plus `complete` (`false` if DCGM's fixed-size incident array filled and truncated results, preventing false recovery events) |
-| `GetFieldValues` | NVSentinel components | Newest sample per GPU since `since_timestamp` and `next_timestamp` |
-| `RunDiagnostic` | NVSentinel components and tenant pods | One result per test, GPU, and error (plus node-level `DCGM_FE_NONE` errors with empty `gpu_uuid`), or `dcgm_status` if incomplete |
+| `GetInventory` | `gpu-health-monitor` | Read-only node GPU/NVSwitch inventory, known watches, and field count |
+| `CheckHealth` | `gpu-health-monitor` | Read-only health incidents (`complete=false` if DCGM's fixed-size incident array truncated results, preventing false recoveries) |
+| `GetFieldValues` | `gpu-health-monitor` | Read-only newest field sample per GPU since `since_timestamp` |
+| `RunDiagnostic` | `preflight-dcgm-diag`, `dcgm-diag-test` | Runs diagnostic on `gpu_uuids` (`all_gpus=false`) or all node GPUs (`all_gpus=true`); rejects invalid combinations with `INVALID_ARGUMENT` |
 
-Returning raw `system` and `error_code` values alongside their names preserves `gpu-health-monitor`'s existing IMEX filter, error suppression, debounce, and field evaluators unchanged.
+```protobuf
+syntax = "proto3";
+package datamodels;
+
+service DCGMProxy {
+  rpc GetInventory(GetInventoryRequest) returns (GetInventoryResponse);
+  rpc CheckHealth(CheckHealthRequest) returns (CheckHealthResponse);
+  rpc GetFieldValues(GetFieldValuesRequest) returns (GetFieldValuesResponse);
+  rpc RunDiagnostic(RunDiagnosticRequest) returns (RunDiagnosticResponse);
+}
+
+// Inventory
+message GetInventoryRequest {}
+message GPU { int32 id = 1; string uuid = 2; string pci_bus_id = 3; string serial = 4; string vbios = 5; }
+message GetInventoryResponse { repeated GPU gpus = 1; repeated int32 switch_ids = 2; repeated string health_watches = 3; int32 field_count = 4; }
+
+// Health watches (raw DCGM system/error_code values + names preserve monitor filters and debounce)
+message CheckHealthRequest { bool include_imex = 1; }
+message HealthIncident { string watch = 1; uint32 system = 2; int32 health = 3; int32 error_code = 4; string error_code_name = 5; string message = 6; int32 entity_group_id = 7; int32 entity_id = 8; }
+message CheckHealthResponse { repeated HealthIncident incidents = 1; bool complete = 2; }
+
+// Field reads (thermal margin, power brake)
+message GetFieldValuesRequest { int32 field_id = 1; int64 since_timestamp = 2; int32 update_interval_seconds = 3; }
+message FieldSample { int32 gpu_id = 1; int64 timestamp = 2; int32 status = 3; bool is_int64 = 4; bool is_blank = 5; int64 value = 6; int32 sample_count = 7; }
+message GetFieldValuesResponse { repeated FieldSample samples = 1; int64 next_timestamp = 2; }
+
+// Diagnostics (exactly one of gpu_uuids or all_gpus=true must be set; empty dcgm_status means completed)
+message RunDiagnosticRequest { int32 level = 1; repeated string gpu_uuids = 2; bool all_gpus = 3; }
+enum DiagnosticStatus { DIAGNOSTIC_STATUS_UNSPECIFIED = 0; DIAGNOSTIC_STATUS_PASS = 1; DIAGNOSTIC_STATUS_SKIP = 2; DIAGNOSTIC_STATUS_WARN = 3; DIAGNOSTIC_STATUS_FAIL = 4; DIAGNOSTIC_STATUS_NOT_RUN = 5; }
+message DiagnosticResult { string test_name = 1; DiagnosticStatus status = 2; string gpu_uuid = 3; int32 error_code = 4; string error_code_name = 5; string error_message = 6; }
+message RunDiagnosticResponse { repeated DiagnosticResult results = 1; string dcgm_status = 2; }
+```
 
 #### Proxy runtime behavior
 
 - **Shared health/field session:** Health checks and field reads share one DCGM session and entity group at the shortest requested sampling interval. Any DCGM error drops the session to reconnect; on connect, the proxy cleans only stale proxy groups so older direct-DCGM monitors keep working during upgrades.
-- **Dedicated, serialized diagnostics:** Diagnostics use a separate DCGM connection and a per-node lock so long runs never delay health checks or collide with `DCGM_ST_IN_USE`. Tenant pod verification (including the active `preflight-dcgm-diag` window) and GPU ownership resolution run after acquiring the lock so both are current when the run starts (rejecting with `PERMISSION_DENIED` if `preflight-dcgm-diag` has already terminated).
-- **Concurrency caps:** The gRPC server runs 16 worker threads and caps diagnostics at 8 (matching an 8-GPU node) with at most 1 in-flight call per tenant pod (excess calls return retryable `UNAVAILABLE`). Half the threads stay reserved so tenant bursts cannot starve `gpu-health-monitor`.
+- **Dedicated, serialized diagnostics:** Diagnostics use a separate DCGM connection and a per-node lock so long runs never delay health checks or collide with `DCGM_ST_IN_USE`. Requests must set either `all_gpus=true` with empty `gpu_uuids` or `all_gpus=false` with non-empty `gpu_uuids` (failing closed with `INVALID_ARGUMENT` otherwise), so an empty discovery list can never accidentally diagnose every GPU on the node. For `gpu_uuids`, the proxy maps each UUID to its DCGM integer GPU ID directly from `nv-hostengine` (`INVALID_ARGUMENT` on unknown UUIDs).
+- **Concurrency caps:** The gRPC server runs 16 worker threads and caps diagnostics at 8 (matching an 8-GPU node; excess calls return retryable `UNAVAILABLE`). Half the threads stay reserved so diagnostic bursts cannot starve `gpu-health-monitor`.
 - **Cancellation:** Queued callers that cancel exit immediately and free their slot. Active cancellations repeat `dcgmStopDiagnostic` every second until the run stops (because DCGM ignores a stop call sent before startup finishes) and wait for the stop worker before closing the handle.
-- **Diagnostic retries and hostengine failover:** Because `dcgmStopDiagnostic` is node-wide (not GPU-scoped), the proxy never stops an external diagnostic. On `DCGM_ST_DIAG_ALREADY_RUNNING`, it returns `dcgm_status` so callers retry after 60s; other `DCGM_ST_*` errors also return in `dcgm_status` for caller-controlled retries. If the diagnostic connection fails, the proxy drops the shared session so the next call retries configured hostengine addresses.
+- **Diagnostic retries and hostengine failover:** Because `dcgmStopDiagnostic` is node-wide (not GPU-scoped), the proxy never stops an external diagnostic. On `DCGM_ST_DIAG_ALREADY_RUNNING`, it returns `dcgm_status` so callers retry after 60s; other `DCGM_ST_`* errors also return in `dcgm_status` for caller-controlled retries. If the diagnostic connection fails, the proxy drops the shared session so the next call retries configured hostengine addresses.
 - **Partial and node-level failures:** An unreadable GPU UUID fails only a diagnostic targeting that GPU. Node-level `DCGM_FE_NONE` errors return as `FAIL` (or `WARN` when DCGM rates the test a warning) with empty `gpu_uuid`.
-- **Timeouts and safe logging:** Every Kubernetes API call uses a 10s timeout so API stalls cannot pin workers or the diagnostic lock. Failed API calls return a fixed message to callers (details logged server-side), and `kubernetes.client.rest` stays at `INFO+` so `TokenReview` bearer tokens are never logged.
 
-#### Authentication, authorization, and GPU ownership
+#### Security boundary
 
-- **Token validation:** Every RPC carries a pod-bound projected ServiceAccount token (`Authorization: Bearer <token>`, `audience: nvsentinel-dcgm-proxy`) verified with Kubernetes `TokenReview` (requiring `pod-name` and `pod-uid` claims).
-- **Review caching:** Valid reviews cache for up to 5 minutes (`300s`, capped at the token's own `exp`, max 4,096 entries) so 15-second monitor polls do not overload the API server. Invalid tokens are never cached. Deleted `nvsentinel` pods or ServiceAccounts stay cached until expiry (at most 5 minutes), while tenant calls always read the live Pod so deleted or finished tenant pods are rejected immediately.
-
-| Caller | Allowed RPCs | Diagnostic GPU scope |
-|---|---|---|
-| Pod in the proxy namespace (`nvsentinel`) | All four RPCs | Every GPU on the node |
-| Any other pod (tenant) | `RunDiagnostic` only | Exclusively owned GPUs of that pod only |
-
-Tenant `RunDiagnostic` calls accept **no GPU UUIDs from the caller**. The proxy reads the live Pod and requires all three checks before mapping exclusively owned GPU UUIDs to DCGM GPU IDs:
-
-1. **Pod identity:** `metadata.uid == claims.pod_uid` and `spec.nodeName == NODE_NAME`.
-2. **Non-sidecar init container:** `spec.initContainers` contains `preflight-dcgm-diag` with `restartPolicy != Always` (prevents sidecar spoofing).
-3. **Active preflight window:** `preflight-dcgm-diag` is not `terminated` (`PERMISSION_DENIED`) and is `running`, or `waiting` once every earlier regular init container has `terminated` (covers kubelet's ~1s status sync lag; calls during earlier init containers get retryable `UNAVAILABLE`).
-
-| Allocation mode | GPU ownership lookup |
-|---|---|
-| **Device plugin** (`nvidia.com/gpu`) | Reads node-local `kubelet` `PodResourcesLister.List` (`<kubeletRootDir>/pod-resources`, read-only, `runAsUser: 0`, `capabilities.drop: [ALL]`), subtracts sidecar GPUs (`restartPolicy: Always`), and rejects shared replicas (`<uuid>::<n>`) with `PERMISSION_DENIED`. |
-| **DRA** (`gpu.nvidia.com`, `resource.k8s.io/v1`) | Resolves `(claim, request)` pairs for `spec.containers` minus sidecar requests (including subrequest prefixes and whole-claim empty `request`). Requires exclusive `reservedFor`, rejects `adminAccess`/`shareID` (`PERMISSION_DENIED`), reads UUIDs from the newest `ResourceSlice` generation, and fails closed (`FAILED_PRECONDITION`) on missing UUIDs. |
-
-ClusterRole permissions: `tokenreviews: create`, `pods: get`, `resourceclaims: get`, and `resourceslices: list`.
+- **Socket isolation:** Only processes on the node with `/var/run/nvsentinel` mounted can connect. `preflight` injects that mount (`nvsentinel-socket`) only into `preflight-dcgm-diag` (initContainer) and refuses pods where any user container or user init container already references `nvsentinel-socket` — matching and hardening `platform-connectors`'s `/var/run/nvsentinel/nvsentinel.sock` boundary.
+- **Scope of** `RunDiagnostic`**:** While `GetInventory`, `CheckHealth`, and `GetFieldValues` are strictly read-only, `RunDiagnostic` (levels 2–4) runs active CUDA/memory/PCIe stress tests on target GPUs. Multi-tenant clusters rely on standard admission policies (blocking untrusted tenant pods from manually mounting `/var/run/nvsentinel`) rather than duplicating authN/authZ inside the proxy. Tenants with `pods/exec` permission into the running `preflight-dcgm-diag` init container share the same accepted trust boundary as `nvsentinel.sock` and raw `nvidia-dcgm:5555` today.
 
 #### DCGM source modes ([ADR-044](044-dcgm-source-modes.md))
 
@@ -187,22 +192,60 @@ ClusterRole permissions: `tokenreviews: create`, `pods: get`, `resourceclaims: g
 | `external-hostengine` | Sets `hostNetwork: true` (`dnsPolicy: ClusterFirstWithHostNet`) and connects to `global.dcgm.externalHostengine` (`localhost:5555`). |
 | `embedded-mode` | Runs the single embedded hostengine in the proxy pod (`privileged: true`, `nvsentinel-dcgm-proxy.runtimeClassName` defaulting to `"nvidia"`, `nvidia.com/gpu.deploy.client` required `nodeAffinity`); diagnostics connect over loopback (`127.0.0.1:5555`). |
 
-- **GPU reset and driver teardown (`nvidia.com/gpu.deploy.client`):** Only `embedded-mode` opens `/dev/nvidia*` device handles inside `nvsentinel-dcgm-proxy`, so the `nvidia.com/gpu.deploy.client` required `nodeAffinity` (`In ["true"]` or `DoesNotExist`) moves from `gpu-health-monitor` to `nvsentinel-dcgm-proxy` in `embedded-mode` (kept alongside the first-upgrade `podAntiAffinity` under `spec.affinity`). Janitor `GPUReset` and GPU Operator driver/MIG pauses therefore evict `nvsentinel-dcgm-proxy` automatically before resetting or unloading GPUs; `operator-service` and `external-hostengine` connect over TCP and hold no GPU device handles, so they need no GPU-client teardown.
+- **GPU reset and driver teardown (**`nvidia.com/gpu.deploy.client`**):** Only `embedded-mode` opens `/dev/nvidia`* device handles inside `nvsentinel-dcgm-proxy`, so the `nvidia.com/gpu.deploy.client` required `nodeAffinity` (`In ["true"]` or `DoesNotExist`) moves from `gpu-health-monitor` to `nvsentinel-dcgm-proxy` in `embedded-mode` (merged with the proxy `podAntiAffinity` rules under `spec.affinity`). Janitor `GPUReset` and GPU Operator driver/MIG pauses therefore evict `nvsentinel-dcgm-proxy` automatically before resetting or unloading GPUs; `operator-service` and `external-hostengine` connect over TCP and hold no GPU device handles, so they need no GPU-client teardown.
 
 ### 3. GPU health monitor (`gpu-health-monitor`) ([#2446](https://github.com/NVIDIA/NVSentinel/issues/2446))
 
-Renders one `gpu-health-monitor-dcgm-<lane>` DaemonSet per entry in `global.dcgmProxy.lanes` using one shared image and the existing immutable selector so `gpu-health-monitor-dcgm-4.x` keeps its name and selector.
+```mermaid
+sequenceDiagram
+    autonumber
+    participant GHM as gpu-health-monitor (Node X)
+    participant Proxy as nvsentinel-dcgm-proxy (Node X)
+    participant DCGM as DCGM Hostengine (Node X)
+    participant PC as platform-connectors
+
+    GHM->>Proxy: gRPC GetInventoryRequest over /var/run/nvsentinel-dcgm-proxy.sock (wait_for_ready=True)
+    Proxy->>DCGM: Discover GPUs, NVSwitches, watches, vBIOS
+    DCGM-->>Proxy: Inventory
+    Proxy-->>GHM: GetInventoryResponse (gpus, switch_ids, health_watches)
+    loop Every PollIntervalSeconds (15s default)
+        GHM->>Proxy: gRPC CheckHealthRequest(include_imex) and GetFieldValuesRequest(field_id, since_timestamp)
+        Proxy->>DCGM: dcgmHealthCheck and dcgmGetValuesSince_v2
+        DCGM-->>Proxy: Incidents + field samples
+        Proxy-->>GHM: CheckHealthResponse (incidents, complete) + GetFieldValuesResponse
+        GHM->>PC: Publish HealthEvents over /var/run/nvsentinel.sock
+    end
+```
+
+Renders one `gpu-health-monitor-dcgm-<lane>` DaemonSet per entry in `global.dcgmProxy.lanes` using one shared image and the existing immutable selector so `gpu-health-monitor-dcgm-4.x` keeps its name and selector. Connects to `unix:///var/run/nvsentinel-dcgm-proxy.sock` through its existing `var-run-vol` (`/var/run/nvsentinel`) mount.
 
 - **Polling and startup gate:** Polls `CheckHealth` and `GetFieldValues`, re-reads `GetInventory` after connectivity failures (preserving field cursors so reconnects never double-count a sample), and points `wait-for-dcgm` at `GetInventory`.
 - **Proxy restarts:** Because one failed poll emits a fatal `GpuDcgmConnectivityFailure` by default, `DCGMProxyClient` sets `wait_for_ready=True` (timeout `max(60s, 2 * ProbeDeadlineSeconds)`). Normal rolling proxy restarts shorter than `ProbeDeadlineSeconds` (45s default) wait and succeed with zero false faults; a down proxy triggers after the deadline, while a running proxy that cannot reach DCGM returns `UNAVAILABLE` immediately.
 - **Hung-call safety:** The chart passes `--dcgm-mode remote` in every mode so a slow proxy restart reports `GpuDcgmConnectivityFailure` (`CONTACT_SUPPORT`) instead of rebooting healthy nodes (`RESTART_BM`).
-- **Non-DCGM errors:** Credential errors (`UNAUTHENTICATED` / `PERMISSION_DENIED`) stop the monitor instead of emitting a node fault; unknown watch or GPU incidents trigger an inventory refresh; `SIGTERM` stops further calls without emitting failures.
+- **Inventory refresh and shutdown:** Unknown watch or GPU incidents trigger an inventory refresh; `SIGTERM` stops further calls without emitting failures.
 
 ### 4. Lifecycle manager (`lifecycle-manager`) ([#2448](https://github.com/NVIDIA/NVSentinel/issues/2448))
 
+```mermaid
+sequenceDiagram
+    autonumber
+    participant LM as lifecycle-manager
+    participant Job as dcgm-diag-test Job (Node X)
+    participant Proxy as nvsentinel-dcgm-proxy (Node X)
+    participant DCGM as DCGM Hostengine (Node X)
+
+    LM->>Job: Create node-pinned Job (nvsentinel-dcgm-proxy-diag --level 2, mounts /var/run/nvsentinel)
+    Job->>Proxy: gRPC RunDiagnosticRequest(level=2, all_gpus=true) over /var/run/nvsentinel-dcgm-proxy.sock
+    Proxy->>Proxy: Acquire per-node diagnostic lock
+    Proxy->>DCGM: RunDiagnostic on all GPUs of Node X
+    DCGM-->>Proxy: Diagnostic results
+    Proxy-->>Job: RunDiagnosticResponse (results, dcgm_status)
+    Job-->>LM: Exit 0 (pass), 1 (GPU failure), or 2 (incomplete)
+```
+
 - Default `dcgm-diag-test` runs `nvsentinel-dcgm-proxy-diag --level 2` from `lifecycle-manager.dcgmProxyImage` (first lane's proxy image; only `test.image` in `configmap.yaml` is Helm-templated so commands and env remain literal).
-- The Job template mounts a projected `nvsentinel-dcgm-proxy` token and `nvsentinel-dcgm-proxy-grpc-cert` `ca.crt` (`optional: true`, so non-DCGM tests run even if the proxy is disabled).
-- Running in the `nvsentinel` namespace tests all GPUs on the node; the CLI retries incomplete diagnostics 10 times (30s apart by default, or 60s on `DCGM_ST_DIAG_ALREADY_RUNNING`, with a 1500s per-call timeout), exiting `0` (pass), `1` (GPU failure), or `2` (did not complete).
+- The Job template mounts `hostPath: /var/run/nvsentinel` at `/var/run` (`DirectoryOrCreate`, so non-DCGM tests start even if the proxy is disabled) and dials `unix:///var/run/nvsentinel-dcgm-proxy.sock`.
+- Passing `all_gpus=true` tests all GPUs on the node; the CLI retries incomplete diagnostics 10 times (30s apart by default, or 60s on `DCGM_ST_DIAG_ALREADY_RUNNING`, with a 1500s per-call timeout), exiting `0` (pass), `1` (GPU failure), or `2` (did not complete).
 
 ### 5. Preflight (`preflight` + `preflight-dcgm-diag`) ([#2447](https://github.com/NVIDIA/NVSentinel/issues/2447))
 
@@ -213,35 +256,32 @@ sequenceDiagram
     participant PF as preflight Deployment
     participant Check as preflight-dcgm-diag
     participant Proxy as nvsentinel-dcgm-proxy (Node X)
-    participant API as Kubernetes API Server
-    participant Kubelet as kubelet (Node X)
     participant DCGM as DCGM Hostengine (Node X)
 
-    PF-->>Pod: Sync nvsentinel-dcgm-proxy-ca ConfigMap into namespace
     Pod->>PF: Pod CREATE (mutating webhook, before scheduling)
-    PF-->>Pod: Inject preflight-dcgm-diag + proxy env, token & CA mount
-    Note over Pod,DCGM: Pod scheduled to Node X and GPUs allocated by kubelet
-    Check->>Proxy: RunDiagnostic(level) (Bearer SA token over TLS)
-    Proxy->>API: TokenReview (verify token & pod claims)
-    Proxy->>Proxy: Acquire per-node diagnostic lock
-    Proxy->>API: Read Pod (verify UID, node & active preflight-dcgm-diag window)
-    Proxy->>Kubelet: PodResources List (device-plugin GPUs)
-    Proxy->>API: Read ResourceClaims & ResourceSlices (DRA GPUs)
-    Proxy->>DCGM: Map UUIDs -> GPU IDs, RunDiagnostic(pod GPUs only)
-    DCGM-->>Proxy: Diagnostic results
-    Proxy-->>Check: One result per test, GPU, and error
-    Check->>Check: Publish HealthEvents to platform-connectors, exit 0 or 1
+    PF-->>Pod: Inject preflight-dcgm-diag + existing /var/run/nvsentinel mount
+    Note over Pod,DCGM: Pod scheduled to Node X and GPUs allocated by kubelet (device plugin or DRA)
+    Check->>Check: Discover container GPU UUIDs with pynvml
+    alt No GPU UUIDs discovered
+        Check->>Check: Skip proxy, publish fatal unhealthy HealthEvent, exit 1 (0 in STORE_ONLY)
+    else One or more GPU UUIDs discovered
+        Check->>Proxy: gRPC RunDiagnosticRequest(level, gpu_uuids, all_gpus=false) over /var/run/nvsentinel-dcgm-proxy.sock
+        Proxy->>Proxy: Acquire per-node diagnostic lock
+        Proxy->>DCGM: Map gpu_uuids to DCGM GPU IDs, RunDiagnostic(pod GPUs only)
+        DCGM-->>Proxy: Diagnostic results
+        Proxy-->>Check: RunDiagnosticResponse (results, dcgm_status)
+        Check->>Check: Publish HealthEvents to platform-connectors, exit 0 or 1
+    end
 ```
 
-- **Injection and volume safety:** The `preflight` Deployment injects `DCGM_PROXY_ADDR`, `DCGM_PROXY_CA_FILE`, `DCGM_PROXY_TOKEN_FILE`, `nvsentinel-dcgm-proxy-token`, and `nvsentinel-dcgm-proxy-ca` **only** into `preflight-dcgm-diag` (never workload containers). It rejects pods declaring conflicting volumes with either name so a workload cannot redirect the check's token to a rogue server.
-- **CA sync and RBAC:** Reuses `CABundleSync` to copy the proxy CA into preflight-enabled namespaces; the `preflight` ClusterRole (`namespaces`, `configmaps`) renders whenever gang coordination, platform-connector CA copy, or the DCGM proxy is enabled.
-- **Check client:** Retries `UNAVAILABLE` and `dcgm_status` using `DCGM_DIAG_STATUS_RETRY_*` (waiting 60s on `DCGM_ST_DIAG_ALREADY_RUNNING` so external runs can finish). Applies per-level RPC deadlines (10m / 30m / 2h / 4h for levels 1–4, accounting for per-node queueing); `DEADLINE_EXCEEDED` fails without retrying and cancels the diagnostic. Helm fails to render if `preflight-dcgm-diag` is enabled while `global.dcgmProxy.enabled` is `false`.
+- **Webhook socket guard:** `preflight-dcgm-diag` reuses the existing `nvsentinel-socket` (`hostPath: /var/run/nvsentinel` → `/var/run`) mount injected only on `preflight-dcgm-diag`, and `preflight`'s `values.yaml` sets `DCGM_PROXY_SOCKET=/var/run/nvsentinel-dcgm-proxy.sock`. Before injecting `nvsentinel-socket`, `preflight`'s webhook refuses any pod where a user container or user init container declares a `volumeMount` referencing `nvsentinel-socket`, preventing workload containers from hijacking the injected socket volume.
+- **Check client:** Drops DCGM bindings while keeping lightweight `pynvml` (`nvmlDeviceGetUUID`) to read the container's real physical GPU UUIDs (works for both device-plugin and DRA allocations on any Kubernetes version, and fixes `main`'s bug of passing container-local NVML indices as DCGM GPU IDs). If `pynvml` discovers zero GPUs, the check does **not** call `nvsentinel-dcgm-proxy`; it publishes a fatal unhealthy `HealthEvent` (`is_healthy=false`, `is_fatal=true`) and exits `1` (`0` in `STORE_ONLY`), matching existing behavior. Otherwise it calls `RunDiagnostic` with `all_gpus=false`, retries `UNAVAILABLE` and `dcgm_status` using `DCGM_DIAG_STATUS_RETRY_`* (waiting 60s on `DCGM_ST_DIAG_ALREADY_RUNNING`), and applies per-level RPC deadlines (10m / 30m / 2h / 4h for levels 1–4; `DEADLINE_EXCEEDED` fails without retrying and cancels the diagnostic). Helm fails to render if `preflight-dcgm-diag` is enabled while `global.dcgmProxy.enabled` is `false`.
 
 ### Adding a future DCGM release
 
 1. Build and publish the new `nvsentinel-dcgm-proxy` lane image on the official NVIDIA DCGM base release of the lane (for example `-dcgm-5.x`, pinning the lowest DCGM release of that lane).
 2. Add the lane to `global.dcgmProxy.lanes` and deploy the new DaemonSet definitions first so pods schedule immediately when `nvidia-labeler` applies the label in Step 3.
-3. Add the CEL rule to `labeler.dcgmVersionLanes` (narrower rules before broader catch-all rules).
+3. Add the CEL rule to `labeler.dcgmVersionLanes` (narrower rules before broader catch-all rules). As `nvidia-labeler` relabels nodes, the proxy's node-local `podAntiAffinity` ensures each old lane pod exits and unlinks `/var/run/nvsentinel-dcgm-proxy.sock` before the new lane pod schedules and binds it.
 4. Remove retired lanes from `global.dcgmProxy.lanes` and `labeler.dcgmVersionLanes` once clusters move past them.
 
 No changes are needed in `gpu-health-monitor`, `preflight`, or `lifecycle-manager`.
@@ -258,37 +298,31 @@ No changes are needed in `gpu-health-monitor`, `preflight`, or `lifecycle-manage
 
 **Fail-fast migration for legacy settings:** Standard umbrella-chart installs (using defaults or `global.dcgm.`*) upgrade with no changes. Three legacy edge cases fail fast with explicit migration messages instead of silently taking no effect:
 
-1. **Chart-local DCGM endpoints (**`gpu-health-monitor.dcgm.`***):** Previously used as a fallback when `global.dcgm.`* was unset (for example, standalone subchart installs). Because `nvsentinel-dcgm-proxy` cannot read `gpu-health-monitor` subchart values, customizing a `gpu-health-monitor.dcgm.{service,externalHostengine,embedded}` endpoint or port without setting the matching `global.dcgm.*` key fails `helm upgrade` with instructions to move it to `global.dcgm.*` (once `global.dcgm.*` is set, the old key can stay).
+1. **Chart-local DCGM endpoints (**`gpu-health-monitor.dcgm.`***):** Previously used as a fallback when* `global.dcgm.` was unset (for example, standalone subchart installs). Because `nvsentinel-dcgm-proxy` cannot read `gpu-health-monitor` subchart values, customizing a `gpu-health-monitor.dcgm.{service,externalHostengine,embedded}` endpoint or port without setting the matching `global.dcgm.`* key fails `helm upgrade` with instructions to move it to `global.dcgm.`* (once `global.dcgm.`* is set, the old key can stay).
 2. **Custom** `embedded-mode` **RuntimeClass:** `nvsentinel-dcgm-proxy` defaults to `runtimeClassName: nvidia` in `embedded-mode`, so standard `nvidia` installs work unchanged. A custom `gpu-health-monitor.runtimeClassName` (anything other than `nvidia`) fails `helm upgrade` with instructions to set `nvsentinel-dcgm-proxy.runtimeClassName`.
-3. **Direct-DCGM CLI invocation (**`--dcgm-addr` **only):** Because `gpu-health-monitor` removes DCGM bindings, running the new image against an old manifest that passes only `--dcgm-addr` (without proxy env/flags) exits with an error; chart and image upgrade together. When proxy options are present, `--dcgm-addr` is accepted and ignored with a warning.
+3. **Direct-DCGM CLI invocation (**`--dcgm-addr` **only):** Because `gpu-health-monitor` removes DCGM bindings, running the new image against an old manifest that passes only `--dcgm-addr` (without `--dcgm-proxy-socket`) exits with an error; chart and image upgrade together. When `--dcgm-proxy-socket` is present, `--dcgm-addr` is accepted and ignored with a warning.
 
 ## Rationale
 
 - **One version-coupled component instead of three:** Only `nvsentinel-dcgm-proxy` links `libdcgm` and ships per-lane images.
-- **No post-scheduling** `preflight` **Job machinery:** Keeping `preflight-dcgm-diag` as a direct init container avoids a gate binary, controller HTTPS API, Job hop, and pod-deletion cleanup edge cases.
-- **Node-local hardware access boundary (explicit ADR exception):** NVSentinel pipeline stages (`fault-quarantine`, `node-drainer`, `fault-remediation`, `janitor`) continue to coordinate exclusively through the event store and Kubernetes API. Like `platform-connectors` for event ingest, `nvsentinel-dcgm-proxy` is a node-local infrastructure boundary whose gRPC interface (`data-models/protobufs/dcgm_proxy.proto`) is owned by NVSentinel under the same additive protobuf compatibility rules.
-- **Unified security, serialization, and ADR-044 parity:** Auth, GPU ownership (device plugin + DRA), cancellation, per-node diagnostic serialization ([#1363](https://github.com/NVIDIA/NVSentinel/issues/1363)), and single-hostengine `embedded-mode` ([NVIDIA/DCGM#108](https://github.com/NVIDIA/DCGM/issues/108#issuecomment-1726524254)) live in one place.
+- **Diagnostic serialization and ADR-044 parity:** Per-node diagnostic serialization ([#1363](https://github.com/NVIDIA/NVSentinel/issues/1363)), UUID-accurate GPU targeting, and single-hostengine `embedded-mode` ([NVIDIA/DCGM#108](https://github.com/NVIDIA/DCGM/issues/108#issuecomment-1726524254)) live in one small component.
 
 ## Consequences
 
 ### Positive
 
 - New DCGM lanes update one image instead of three, and follow-up Dockerfile cleanups can drop multi-GB DCGM bases from `gpu-health-monitor` and `preflight-dcgm-diag`.
-- Concurrent tenant diagnostics serialize per node instead of failing with `DCGM_ST_IN_USE`, targeting only the pod's real GPU UUIDs with no tenant network access to `nv-hostengine`.
-- All three consumers work identically across `operator-service`, `external-hostengine`, and `embedded-mode` without `hostNetwork` on tenant pods or validation Jobs.
+- Concurrent diagnostics serialize per node instead of failing with `DCGM_ST_IN_USE`, and all three consumers work identically across `operator-service`, `external-hostengine`, and `embedded-mode` without `hostNetwork` on tenant pods or validation Jobs.
 
 ### Negative
 
 - `nvsentinel-dcgm-proxy` sits on the data path of all three components; a proxy outage past `ProbeDeadlineSeconds` triggers `GpuDcgmConnectivityFailure`, and `maxUnavailable: 5%` creates a brief rolling-upgrade gap per node.
-- Requires read-only `<kubeletRootDir>/pod-resources` (`runAsUser: 0`, `capabilities.drop: [ALL]`), cluster-wide RBAC (`tokenreviews`, `pods`, `resourceclaims`, `resourceslices`), and projected proxy tokens on `preflight-dcgm-diag`.
-- `TokenReview` places the API server on the auth path (outages past the 300s cache TTL cause `GpuDcgmConnectivityFailure`), and DRA ownership requires Kubernetes 1.34+ (`resource.k8s.io/v1`).
-- `embedded-mode` no longer recommends `RESTART_BM` on a hung DCGM call because `gpu-health-monitor` runs with `--dcgm-mode remote`.
+- Without per-caller authentication, any process permitted to mount `/var/run/nvsentinel` on a node can invoke `RunDiagnostic` on that node (still strictly narrower than unauthenticated `nvidia-dcgm:5555` today).
 
 ### Mitigations
 
 - `wait_for_ready=True` absorbs normal rolling proxy restarts within `ProbeDeadlineSeconds`; `wait-for-dcgm` gates pod startup.
-- The 300s `TokenReview` cache shields short API server blips; follow-ups can permit stale cache fallback for `nvsentinel`-namespace callers during API outages and report `embedded-mode` hostengine hangs directly from `nvsentinel-dcgm-proxy`.
-- Tenant tokens are scoped strictly to `RunDiagnostic` on the pod's own GPUs while `preflight-dcgm-diag` runs.
+- `preflight` mounts `/var/run/nvsentinel` only into `preflight-dcgm-diag`, never into workload containers, and standard cluster admission policies prevent untrusted pods from mounting host paths.
 
 ## Alternatives Considered
 
@@ -296,7 +330,7 @@ No changes are needed in `gpu-health-monitor`, `preflight`, or `lifecycle-manage
 
 Run clean per-lane images independently in `gpu-health-monitor` (per-lane DaemonSets), `lifecycle-manager` (`imageByNodeLabel` on stock DCGM images), and `preflight` (a ~2–3 MB static Go `preflight-dcgm-gate` init container calling a new `preflight` controller HTTPS API that launches a node-pinned, lane-matched `preflight-dcgm-diag` Job).
 
-**Pros:** Keeps `gpu-health-monitor` talking directly to `nv-hostengine` without a proxy or `TokenReview` on the health-monitoring path.
+**Pros:** Keeps `gpu-health-monitor` talking directly to `nv-hostengine` without a proxy on the health-monitoring path, and avoids `hostPath` on tenant pods.
 
 **Not chosen** because it duplicates lane images and selection across three components, adds a gate binary, controller HTTPS API, Job startup hop, and pod-deletion edge cases, leaves concurrent diagnostics unserialized (`DCGM_ST_IN_USE`), and cannot support `embedded-mode` in `preflight` or `lifecycle-manager`.
 
@@ -318,20 +352,15 @@ Bundle `dcgmi`, `libdcgm.so*`, and Python bindings from multiple DCGM images und
 
 ### Other alternatives raised during review
 
-- **Raw TCP pass-through proxy on port 5555:** Rejected because DCGM's version checks live in the wire protocol between `libdcgm` and `nv-hostengine`; TCP pass-through keeps the caller's client library and cannot fix mismatches or isolate tenant GPUs.
+- **Raw TCP pass-through proxy on port 5555:** Rejected because DCGM's version checks live in the wire protocol between `libdcgm` and `nv-hostengine`; TCP pass-through keeps the caller's client library and cannot fix mismatches.
 - **Embedded mode as default:** Rejected because GPU Operator (`nvidia-dcgm`) and host-managed clusters already run `nv-hostengine`, and NVIDIA does not support two hostengines on one host ([NVIDIA/DCGM#108](https://github.com/NVIDIA/DCGM/issues/108#issuecomment-1726524254)). `embedded-mode` stays opt-in under `nvsentinel-dcgm-proxy`.
 
 ### Proxy design alternatives
 
+- **TCP Service + TLS +** `TokenReview` **+ kubelet/DRA ownership verification:** Not chosen for the initial design because UDS on `/var/run/nvsentinel` already narrows the surface compared to unauthenticated `nvidia-dcgm:5555` and matches `platform-connectors`'s existing socket model without adding cert-manager certs, CA ConfigMap sync, cluster-wide RBAC, root kubelet socket mounts, or an API-server dependency on the monitoring path. Can be added later as an opt-in mode if zero-`hostPath` namespaces require it.
 - **Proxy only for** `preflight`**:** Leaves `gpu-health-monitor` and `lifecycle-manager` on per-lane images (two mechanisms for one problem).
 - **Proxy in Go:** Requires cgo against `libdcgm` per lane instead of using the Python bindings already in each lane's DCGM image.
-- **Node-local Unix socket instead of a Service:** Requires `hostPath` mounts into untrusted tenant pods.
 - **Surge rollout (**`maxSurge`**):** Old and new proxy pods share the hostengine and delete each other's entity groups on connect, and `maxSurge` cannot work with `hostNetwork` or `embedded-mode`.
-
-## Notes
-
-- **Non-goals:** MIG ([#2320](https://github.com/NVIDIA/NVSentinel/pull/2320)) and shared/time-sliced GPUs ([#2451](https://github.com/NVIDIA/NVSentinel/pull/2451)); `pods/exec` into privileged `nvidia-dcgm` pods (root-equivalent node access; does not work in `external-hostengine` or `embedded-mode`).
-- **Follow-up work after acceptance:** Publish workflow and release image lists for `nvsentinel-dcgm-proxy`, removing the DCGM base from `gpu-health-monitor` and `preflight-dcgm-diag` Dockerfiles, and user documentation.
 
 ## References
 
@@ -339,7 +368,7 @@ Bundle `dcgmi`, `libdcgm.so*`, and Python bindings from multiple DCGM images und
 - [#1363](https://github.com/NVIDIA/NVSentinel/issues/1363) — Serializing concurrent per-node DCGM diagnostics (`DCGM_ST_IN_USE`).
 - [#2187](https://github.com/NVIDIA/NVSentinel/pull/2187), [#2508](https://github.com/NVIDIA/NVSentinel/pull/2508), [#2566](https://github.com/NVIDIA/NVSentinel/pull/2566) — `gpu-health-monitor` 4.8+ lane, configurable CEL version lanes, and `nvidia-labeler` split.
 - [ADR-044](044-dcgm-source-modes.md), superseded in part: `embedded-mode` hostengine ownership moves from `gpu-health-monitor` to `nvsentinel-dcgm-proxy`.
-- [ADR-026](026-preflight-checks.md), [ADR-040](040-external-remediation-request.md), [ADR-049](049-node-validation.md), [ADR-070](070-vendor-neutral-core.md), [ADR-077](077-nvidia-labeler.md).
+- [ADR-001](001-health-event-detection-interface.md), [ADR-026](026-preflight-checks.md), [ADR-040](040-external-remediation-request.md), [ADR-049](049-node-validation.md), [ADR-052](052-deployment-platform-connector.md), [ADR-070](070-vendor-neutral-core.md), [ADR-077](077-nvidia-labeler.md).
 - [NVIDIA/DCGM#108](https://github.com/NVIDIA/DCGM/issues/108#issuecomment-1726524254) — Running more than one `nv-hostengine` instance on a host.
 - [DCGM product lifecycle](https://github.com/NVIDIA/DCGM/blob/master/docs/support_EOL.md), [DCGM changelog](https://docs.nvidia.com/datacenter/dcgm/latest/release-notes/changelog.html), [DCGM module version check](https://github.com/NVIDIA/DCGM/blob/master/modules/DcgmModule.cpp).
 - [go-dcgm #144](https://github.com/NVIDIA/go-dcgm/pull/144) and [go-dcgm v1.4801.1](https://github.com/NVIDIA/go-dcgm/releases/tag/v1.4801.1).
