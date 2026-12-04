@@ -151,8 +151,9 @@ func TestNodeStoreLoop_CrashAfterValidationRequest_CreatesOneRequest(t *testing.
 	tries := patches.count(http.MethodPatch)
 	s.apply(t, scenarioHealthy(node, gpu0...))
 	require.Eventually(t, func() bool {
-		return patches.count(http.MethodPatch) > tries && len(listValidationRequestTests(ctx, t, node)) == 1
+		return patches.count(http.MethodPatch) > tries && scenarioRequested(node)
 	}, eventuallyTimeout, eventuallyPollInterval, "the release creates the request, and then its Node update fails")
+	require.Len(t, listValidationRequestTests(ctx, t, node), 1, "the release creates one request")
 	require.True(t, scenarioIsAnnotated(getTestNode(ctx, t, node)), "the annotations stay")
 	require.Equal(t, new(scenarioQuarantined(1, 0)), s.section(t, node))
 

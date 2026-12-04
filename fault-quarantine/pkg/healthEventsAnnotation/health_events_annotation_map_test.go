@@ -1612,4 +1612,15 @@ func TestRemoveIf_Predicate_RemovesAndCompacts(t *testing.T) {
 	}
 
 	assert.Equal(t, map[string]string{"GpuNvlinkWatch/1": "uid-1", "SysLogsXIDError/2": "uid-2"}, ids)
+
+	// The full keys, with their error codes, are the keys that RemoveIf kept.
+	idsOf := func(m *HealthEventsAnnotationMap) map[HealthEventKey]string {
+		byKey := make(map[HealthEventKey]string, len(m.Events))
+		for key, entry := range m.Events {
+			byKey[key] = entry.GetId()
+		}
+
+		return byKey
+	}
+	assert.Equal(t, idsOf(annotation), idsOf(roundTripped))
 }

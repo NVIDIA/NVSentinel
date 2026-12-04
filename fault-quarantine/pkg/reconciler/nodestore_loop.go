@@ -571,6 +571,9 @@ func (r *Reconciler) matchingFaults(
 type match struct {
 	event   *protos.HealthEvent
 	actions sessionActionUpdate
+	// newer reports whether an entry of the annotation is an entry of the object that is at least as new as the fault.
+	// The join keeps the key of such an entry, as candidatesOf does. It is nil when the event ID is not of the object.
+	newer func(entry *protos.HealthEvent) bool
 }
 
 // stepTwo is what the Node updates of step 2 applied: the fault that started a session, if any, and each join.
@@ -586,7 +589,7 @@ type stepTwo struct {
 func (r *Reconciler) quarantineFaults(
 	ctx context.Context, v *datastore.NodeView, name string, faults []*protos.HealthEvent,
 ) error {
-	matches, err := r.matchActions(ctx, faults)
+	matches, err := r.matchActions(ctx, v, faults)
 	if err != nil {
 		return err
 	}
@@ -612,9 +615,11 @@ func (r *Reconciler) quarantineFaults(
 		name, "the quarantine")
 }
 
-// matchActions evaluates the rule sets for each matching fault and returns the actions of each. It returns an error
-// that a retry can fix before any Node update, so a later pass applies every action of the fault together.
-func (r *Reconciler) matchActions(ctx context.Context, faults []*protos.HealthEvent) ([]match, error) {
+// matchActions evaluates the rule sets for each matching fault of v and returns the actions of each. It returns an
+// error that a retry can fix before any Node update, so a later pass applies every action of the fault together.
+func (r *Reconciler) matchActions(
+	ctx context.Context, v *datastore.NodeView, faults []*protos.HealthEvent,
+) ([]match, error) {
 	matches := make([]match, 0, len(faults))
 
 	for _, event := range faults {
@@ -623,7 +628,12 @@ func (r *Reconciler) matchActions(ctx context.Context, faults []*protos.HealthEv
 			return nil, fmt.Errorf("failed to evaluate the rule sets for node %s: %w", event.GetNodeName(), err)
 		}
 
-		matches = append(matches, match{event: event, actions: actions})
+		m := match{event: event, actions: actions}
+		if seq, ok := ownSeq(event.GetId(), v.ID); ok {
+			m.newer = atLeastAsNew(v, seq)
+		}
+
+		matches = append(matches, m)
 	}
 
 	return matches, nil
@@ -740,7 +750,7 @@ func (r *Reconciler) startOnNode(ctx context.Context, n *corev1.Node, m match) (
 // joinOnNode adds the fault to the quarantine on n and applies the actions that its rules add (ADR-067 step 2).
 // Database mode does the same in two patches, with handleUnhealthyEventOnQuarantinedNode.
 func (r *Reconciler) joinOnNode(ctx context.Context, n *corev1.Node, m match) (sessionActionUpdate, error) {
-	if err := r.addEventToNodeAnnotation(ctx, n, m.event); err != nil {
+	if err := r.addEventToNodeAnnotation(ctx, n, m.event, m.newer); err != nil {
 		return sessionActionUpdate{}, err
 	}
 
@@ -1059,18 +1069,21 @@ func candidatesOf(v *datastore.NodeView, held *healthEventsAnnotation.HealthEven
 			continue
 		}
 
-		newer := func(entry *protos.HealthEvent) bool {
-			seq, ok := ownSeq(entry.GetId(), v.ID)
-
-			return ok && seq >= fault.Order
-		}
-
-		if held == nil || !held.Holds(fault.Event, newer) {
+		if held == nil || !held.Holds(fault.Event, atLeastAsNew(v, fault.Order)) {
 			found = append(found, fault.Event)
 		}
 	}
 
 	return found
+}
+
+// atLeastAsNew returns whether an entry of the annotation is an entry of the object of v with a seq at or above seq.
+func atLeastAsNew(v *datastore.NodeView, seq datastore.OrderKey) func(entry *protos.HealthEvent) bool {
+	return func(entry *protos.HealthEvent) bool {
+		entrySeq, ok := ownSeq(entry.GetId(), v.ID)
+
+		return ok && entrySeq >= seq
+	}
 }
 
 // releasable reports whether a key of held has evidence that its fault cleared (ADR-067 step 3).
