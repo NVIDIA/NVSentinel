@@ -662,7 +662,7 @@ Organization name in the certificate subject.
 The janitor chart has `autoscaling`, `livenessProbe`, `readinessProbe`, `podSecurityContext` and `securityContext` in `values.yaml`, but no template reads them:
 
 - `autoscaling` renders no HorizontalPodAutoscaler. The Deployment always uses `replicaCount`.
-- `livenessProbe` and `readinessProbe` add no probes to the pod.
+- `livenessProbe` and `readinessProbe` do not change the probes of the pod. The pod has a fixed readiness probe that sends requests to `/readyz` on port 8081, and no liveness probe. Janitor answers on `/readyz` after it loads its configuration and starts. A janitor pod that stops during startup does not become ready. A rolling update then keeps the old pod, and `helm upgrade --wait` fails at its timeout.
 - The chart does not apply `podSecurityContext` and `securityContext`. The only pod security context that the chart sets is `fsGroup: 65532`. The chart adds it automatically when `global.auditLogging.enabled` is true.
 
 A change to any of these values has no effect. Do not rely on them.
