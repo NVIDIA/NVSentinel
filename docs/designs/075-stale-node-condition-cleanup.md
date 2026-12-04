@@ -13,7 +13,7 @@ NVSentinel health monitors report each check as a node condition, such as `Infin
 
 No healthy event ever arrives for an inactive check, so its condition stays forever. If it had a tracked fault, the node also stays quarantined and cordoned.
 
-Today the only tool is the [cleanup hook](../../distros/kubernetes/nvsentinel/templates/node-condition-cleanup-hook.yaml), which deletes the conditions listed in `nodeConditionCleanup.deprecatedConditions`. It does not touch the quarantine annotation or the cordon, so a node can lose the condition but stay cordoned, with nothing left that explains why.
+Today the only tool is the [cleanup hook](../../distros/kubernetes/nvsentinel/templates/node-condition-cleanup-hook.yaml). It deletes listed conditions but not the fault or the cordon, so a node can stay cordoned with nothing left that explains why.
 
 ## Decision
 
@@ -23,13 +23,11 @@ Retired and disabled checks are treated the same. An operator who disables a che
 
 Why this design:
 
-- **Clear ownership.** The component that created the condition and the fault also removes them.
+- **Clear ownership.** The component that created the state removes it.
 - **No new authority.** Monitors already publish healthy events for their own node. No Job, cross-node rights or new Kubernetes permission is needed.
-- **Normal recovery path.** Fault-quarantine already clears all tracked entities of a check on a healthy event without entities, and releases the quarantine under its usual rules. Audit records and metrics come for free.
+- **Normal recovery path.** Fault-quarantine already clears all tracked entities of a check on a healthy event without entities, and releases the quarantine under its usual rules.
 - **No operator steps.** Upgrading, or changing `enabledChecks`, is enough.
-- **Fails safe.** An event that cannot be verified is rejected, and the stale state stays visible, as today.
-
-The cleanup hook is deprecated and later removed (see [Rollout](#rollout)).
+- **Fails safe.** An unverified event is rejected, and the stale state stays visible, as today.
 
 ## Design
 
@@ -37,7 +35,7 @@ The cleanup hook is deprecated and later removed (see [Rollout](#rollout)).
 
 ```mermaid
 flowchart TD
-    A[Monitor starts on a node] --> B{Inactive checks?<br/>retired, or not in enabledChecks}
+    A[Monitor starts on a node] --> B{Inactive checks?<br/>retired, or produced by<br/>no enabled check}
     B -- no --> Z[Normal operation]
     B -- yes --> C[Publish one clear event<br/>per inactive check identity]
     C --> D[Platform connector]
@@ -60,7 +58,7 @@ flowchart TD
     end
 ```
 
-Fault-quarantine and the condition writer process the event independently. If the condition writer runs first and still sees the fault tracked, it sets the condition to `False`, and the next monitor start removes it. Repeating the event is harmless: fault-quarantine skips a healthy event with no tracked fault, and a missing condition is never recreated.
+The two consumers run independently. If the condition writer still sees the fault tracked, it sets the condition to `False`, and the next start removes it. Repeating the event is harmless.
 
 ### Clear event
 
@@ -70,19 +68,21 @@ Fault-quarantine matches a fault by agent, component class, check name, node and
 - no entities and no error codes, so it matches every tracked fault of that identity;
 - the metadata key `nvsentinel.nvidia.com/inactive-check: "true"`.
 
+Fault-quarantine applies its normal recovery filter to the event.
+
 ### Code changes
 
 | Component | Where | Change |
 |---|---|---|
 | Check catalog | new package under `commons/pkg` | Per agent: every check identity it publishes today, plus retired ones with the release that retired them. Go monitors and the connector import it; the Python GPU monitor gets a generated copy. Retired entries stay for the supported skipped-release window. |
-| Monitors | GPU, syslog and NIC monitors; `commons/pkg/healthpub` and the GPU monitor's Python publisher | At start, compute inactive checks (retired, or in the catalog but not enabled) and publish a clear event for each. |
-| Connector auth | `platform-connectors/pkg/auth/nodebinding.go`, `commons/pkg/grpcauth` | For a clear event, require a bound pod token with a node name and a non-empty `NodeUID`, the node name equal to the event's node, the service account the chart deploys for that agent, and the check in that agent's catalog. Overwrite `nvsentinel.nvidia.com/node-uid` with the token's `NodeUID`. Otherwise reject. |
+| Monitors | GPU, syslog and NIC monitors; `commons/pkg/healthpub` and the GPU monitor's Python publisher | At start, compute inactive identities from what actually runs (the check list plus its filters, feature flags and watch masks), and publish a clear event for an identity only if no enabled check produces it. A re-enabled check reports faults that are still present, including ones suppressed by persisted state such as the NIC counter latches. |
+| Connector auth | `platform-connectors/pkg/auth/nodebinding.go`, `commons/pkg/grpcauth` | For a clear event, require a bound pod token with a node name and a non-empty `NodeUID`, the node name equal to the event's node, the service account the chart deploys for that agent, and the full identity in that agent's catalog. Overwrite `nvsentinel.nvidia.com/node-uid` with the token's `NodeUID`. Otherwise reject, even where ordinary events are admitted without verification. |
 | Connector overrides | `platform-connectors/pkg/transformers/overrides` | If a rule changes the health, fatality, action or processing strategy of a clear event, drop it before fan-out and count it. |
-| Condition writer | `platform-connectors/pkg/connectors/kubernetes/process_node_events.go` (`processNodeCondition`) | For a clear event: never create a condition; leave a condition with another Reason unchanged. Read the quarantine annotation fresh (legacy format included); on a read or parse error, change nothing. Remove the condition if no fault is tracked, otherwise set it to `False`. One JSON patch tests `metadata.uid`, the annotation and the conditions; on conflict, recompute. |
+| Condition writer | `platform-connectors/pkg/connectors/kubernetes/process_node_events.go` (`processNodeCondition`) | For a clear event: never create a condition; leave a condition whose Reason is not exactly `<Check>IsHealthy` or `<Check>IsNotHealthy` unchanged. Read the quarantine annotation fresh (legacy format included); on a read or parse error, change nothing. Remove the condition if no fault is tracked, otherwise set it to `False`. One JSON patch tests `metadata.uid`, the annotation and the conditions; on conflict, recompute. |
 | Fault-quarantine | `fault-quarantine/pkg/reconciler/reconciler.go` | For an event with `node-uid`, the annotation update and release are one JSON patch whose first operation tests `/metadata/uid`. On a mismatch, change nothing, count it, and acknowledge the event. |
 | Chart | `distros/kubernetes/nvsentinel` | Render the service-account-to-agent mapping. Deprecate the cleanup hook. |
 
-Events without the `node-uid` key, which is every event today, keep their current behavior.
+Events without `node-uid` keep their current behavior.
 
 ### Safety rules
 
@@ -98,35 +98,33 @@ A rename retires `OldCheck`. To avoid uncordoning a broken node before `NewCheck
 
 ## Rollout
 
-1. **Consumers first.** Release the condition writer, fault-quarantine and connector changes in both connector topologies ([ADR-052](052-deployment-platform-connector.md)) before any monitor publishes clear events. An older connector treats a clear event as an ordinary healthy event: it clears the fault and leaves the condition at `False`.
-2. **Known limitation.** A fault that the old monitor sent just before it stopped can reach storage after the clear event. The node then stays cordoned until the monitor's next start. This errs toward isolation, as today.
-3. **Hook deprecation.** For one release the hook stays, disabled by default, with a chart warning when enabled; the release after removes it, keeping its value keys as ignored aliases. The two cannot conflict, because the condition writer never recreates a deleted condition.
-4. **Requirement.** Tokens must carry a node name and node UID (Kubernetes 1.30 or later; see [Platform Connectors](../platform-connectors.md)). Without them, clear events are rejected and the state stays as today.
+1. **Consumers first.** Release the condition writer, fault-quarantine and connector changes in both connector topologies ([ADR-052](052-deployment-platform-connector.md)) Monitors publish clear events only once every consumer in both topologies enforces the UID fence: the chart turns them on one release after the consumer changes, and, on a skipped-release upgrade, only after the consumers' rollout completes.
+2. **Known limitation.** A fault that the old monitor sent just before it stopped can reach storage after the clear event. The node then stays cordoned until the monitor's next start. This errs toward isolation, as today. Syslog and NIC monitors do not start with an empty check list, so removing every check of one does not clear them.
+3. **Hook deprecation.** The hook stays for one release, disabled by default and warned about when enabled, then is removed; its value keys stay as ignored aliases. It cannot conflict with clear events, because a deleted condition is never recreated.
+4. **Requirement.** Tokens must carry a node name and node UID (Kubernetes 1.30 or later; see [Platform Connectors](../platform-connectors.md)); otherwise clear events are rejected.
 
 ## Tests
 
 - End to end on MongoDB and PostgreSQL, in both connector topologies: for a retired check and for a disabled check, the fault, cordon and condition are cleared, and other faults keep the node cordoned.
-- Re-enabling a disabled check: it reports normally again.
+- Re-enabling a disabled check reports a fault that is still present, including one held by persisted state.
+- A shared identity, such as NVLink faults reported by two watches, is not cleared while one producer is enabled.
 - The condition writer runs first: the condition goes to `False`, and the next start removes it.
 - Rejections: no node claim, empty node UID, node name mismatch, wrong service account, a check outside the agent's catalog, and an override that changes the event.
 - The condition writer leaves another Reason unchanged, changes nothing on a malformed annotation, and recomputes after a concurrent write.
-- Node replacement, renames after a skipped-release upgrade, late faults from the old monitor, and idempotence.
+- Renames after a skipped-release upgrade: when `NewCheck` finds the fault, the node stays cordoned.
+- Node replacement, late faults from the old monitor, and idempotence.
 
 ## Alternatives considered
 
 - **Cleanup Job run by the chart.** Rejected for now: it needs cross-node publishing rights the connector cannot yet restrict, and operator steps for each run. A follow-up can add it for removed monitors and cluster-scoped publishers.
 - **Keep the cleanup hook.** Rejected: it deletes conditions without clearing the fault or the cordon.
 - **Clear only retired checks, and keep disabled faults.** Rejected after review: disabling a check means the operator does not want to act on it, and keeping its faults leaves nodes cordoned with no way to clear them short of manual edits.
-- **Connector cleanup at start, or deletion by age.** Rejected: they repeat fleet-wide work on each restart, or infer recovery from silence.
+- **Connector cleanup at start, or deletion by age.** Rejected: fleet-wide work on every restart, or recovery inferred from silence.
 
 ## Follow-up work
 
-- **Faults reclassified by an override rule** ([#2520](https://github.com/NVIDIA/NVSentinel/issues/2520)). The check is still active, but a new rule treats its recorded fault as healthy. This needs the stored events, so it belongs in the platform connector and needs its own design. It can reuse this ADR's clear event, identity checks and UID precondition.
+- **Faults reclassified by an override rule** ([#2520](https://github.com/NVIDIA/NVSentinel/issues/2520)). A new rule treats a recorded fault of an active check as healthy. This needs the stored events, so it needs its own design; it can reuse this ADR's clear event and UID precondition.
 - **Removed monitors and cluster-scoped publishers,** through the deferred Job, if needed.
-
-## Notes
-
-This proposed record changes no implementation or default. Maintainers must accept it before implementation.
 
 ## References
 
