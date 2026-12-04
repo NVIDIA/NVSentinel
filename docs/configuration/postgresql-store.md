@@ -281,7 +281,7 @@ Each node runs its own platform-connectors pod. The pod uses one connection whil
 
 The other components that use PostgreSQL also close a pooled connection after this idle time. Each of them uses up to 25 pooled connections while it works, and `DATASTORE_MAX_CONNECTIONS` sets this limit. fault-quarantine, node-drainer, fault-remediation and health-events-analyzer also keep one connection open for their change stream. Each replica of the deployment platform connector uses up to `platformConnector.deployment.datastore.maxPoolSize` connections.
 
-If PostgreSQL refuses the connection of a platform-connectors pod when the pod starts, the pod tries again. The first pause is 5 seconds, and each pause after it is twice as long, up to 30 seconds. After 5 minutes, the pod exits, and Kubernetes restarts it. event-exporter and csp-health-monitor do the same. fault-quarantine, node-drainer, fault-remediation and health-events-analyzer exit at the first refusal, and Kubernetes restarts them.
+If PostgreSQL refuses the connection of a platform-connectors pod when the pod starts, the pod tries again. The first pause is between 5 and 8 seconds. Each pause after it is about twice as long, and no pause is longer than 45 seconds. After 5 minutes, the pod exits, and Kubernetes restarts it. event-exporter and csp-health-monitor do the same. fault-quarantine, node-drainer, fault-remediation and health-events-analyzer exit at the first refusal, and Kubernetes restarts them.
 
 Set `max_connections` above the sum of these numbers:
 
