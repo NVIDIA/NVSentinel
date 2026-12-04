@@ -18,11 +18,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"text/template"
 	"time"
@@ -32,6 +35,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -197,7 +202,8 @@ func (c *FaultRemediationClient) CreateMaintenanceResource(ctx context.Context, 
 	templateData := templateDataFromEvent(healthEvent, healthEventID, traceID, tracing.SpanIDFromSpan(span),
 		recommendedActionName, groupConfig.ImpactedEntityScopeValue, maintenanceResource)
 
-	actualCRName, err := c.createMaintenanceCR(ctx, selectedTemplate, templateData, actionKey, node, healthEventData)
+	actualCRName, err := c.createMaintenanceCR(ctx, selectedTemplate, templateData, actionKey,
+		groupConfig.EffectiveEquivalenceGroup, node, healthEventData)
 	if err != nil {
 		tracing.RecordError(span, err)
 		span.SetAttributes(
@@ -249,7 +255,8 @@ func templateDataFromEvent(healthEvent *protos.HealthEvent, healthEventID, trace
 
 // createMaintenanceCR renders the template, sets owner ref, and creates the maintenance CR.
 func (c *FaultRemediationClient) createMaintenanceCR(ctx context.Context, selectedTemplate *template.Template,
-	templateData TemplateData, actionKey string, node *corev1.Node, healthEventData *events.HealthEventData,
+	templateData TemplateData, actionKey string, group string, node *corev1.Node,
+	healthEventData *events.HealthEventData,
 ) (string, error) {
 	ctx, span := tracing.StartSpan(ctx, "fault_remediation.create_maintenance_cr")
 	defer span.End()
@@ -273,30 +280,24 @@ func (c *FaultRemediationClient) createMaintenanceCR(ctx context.Context, select
 
 	slog.DebugContext(ctx, "Generated YAML from template", "template", actionKey, "yaml", yamlStr)
 	crdtemplates.SetNodeOwnerRef(maintenance, node)
+	setEquivalenceGroupMarker(maintenance, group)
 
-	err = c.client.Create(ctx, maintenance)
+	created, err := c.createOrReuseMaintenanceCR(ctx, maintenance)
 	if err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			tracing.RecordError(span, err)
-			span.SetAttributes(
-				attribute.String("fault_remediation.error.type", "maintenance_cr_already_exists_error"),
-				attribute.String("fault_remediation.error.message", err.Error()),
-			)
-
-			slog.InfoContext(ctx, "Maintenance CR already exists for node, treating as success",
-				"CR", maintenance.GetName(), "node", healthEventData.HealthEvent.NodeName)
-
-			return maintenance.GetName(), nil
-		}
-
 		tracing.RecordError(span, err)
 		span.SetAttributes(
 			attribute.String("fault_remediation.error.type", "create_maintenance_cr_error"),
 			attribute.String("fault_remediation.error.message", err.Error()),
 		)
 
-		return "", fmt.Errorf("failed to create maintenance CR: %w", err)
-	} else if healthEventData.HealthEventStatus != nil && healthEventData.HealthEventStatus.DrainFinishTimestamp != nil {
+		return "", err
+	}
+
+	if !created {
+		return maintenance.GetName(), nil
+	}
+
+	if healthEventData.HealthEventStatus != nil && healthEventData.HealthEventStatus.DrainFinishTimestamp != nil {
 		duration := time.Since(healthEventData.HealthEventStatus.DrainFinishTimestamp.AsTime()).Seconds()
 		if duration > 0 {
 			slog.InfoContext(ctx, "Fault remediation CR generation duration",
@@ -310,6 +311,273 @@ func (c *FaultRemediationClient) createMaintenanceCR(ctx context.Context, select
 		"crName", maintenance.GetName(), "node", healthEventData.HealthEvent.NodeName, "template", actionKey)
 
 	return maintenance.GetName(), nil
+}
+
+// setEquivalenceGroupMarker records on the CR the equivalence group that it remediates. The CR name comes from the
+// node and the event ID only, so a later CR can take the name of a deleted CR for another group. The marker lets the
+// CR status checks reject a group reference that the new CR does not serve.
+func setEquivalenceGroupMarker(maintenance *unstructured.Unstructured, group string) {
+	if group == "" {
+		return
+	}
+
+	annotations := maintenance.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+
+	annotations[crstatus.EquivalenceGroupAnnotationKey] = group
+	maintenance.SetAnnotations(annotations)
+}
+
+// ErrMaintenanceCRTargetMismatch reports that a CR for another target holds the generated name, which comes from the
+// node and the event ID only. Callers keep that CR and leave the event unresolved.
+var ErrMaintenanceCRTargetMismatch = errors.New("existing maintenance CR targets another node or device")
+
+// ErrMaintenanceCRUnverified reports that a maintenance CR with the generated name exists, or existed, but
+// could not be read to check its target. Callers handle it like ErrMaintenanceCRTargetMismatch.
+var ErrMaintenanceCRUnverified = errors.New("existing maintenance CR could not be verified")
+
+// IsMaintenanceCRCollision reports whether another CR holds, or may hold, the generated name. Nothing was created
+// and nothing failed, so the event is retried.
+func IsMaintenanceCRCollision(err error) bool {
+	return errors.Is(err, ErrMaintenanceCRTargetMismatch) || errors.Is(err, ErrMaintenanceCRUnverified)
+}
+
+// maxMaintenanceCRCreates bounds the create calls of one attempt. The CR that holds the name can be deleted between
+// the create that reports AlreadyExists and the read that verifies it, so the create runs once more.
+const maxMaintenanceCRCreates = 2
+
+// createOrReuseMaintenanceCR creates the maintenance CR, or reuses an existing CR with the same name and target. It
+// reports whether it created the CR.
+func (c *FaultRemediationClient) createOrReuseMaintenanceCR(ctx context.Context,
+	maintenance *unstructured.Unstructured,
+) (bool, error) {
+	for range maxMaintenanceCRCreates {
+		err := c.client.Create(ctx, maintenance)
+		if err == nil {
+			return true, nil
+		}
+
+		if !apierrors.IsAlreadyExists(err) {
+			return false, fmt.Errorf("failed to create maintenance CR: %w", err)
+		}
+
+		existing := &unstructured.Unstructured{}
+		existing.SetGroupVersionKind(maintenance.GroupVersionKind())
+
+		key := types.NamespacedName{Namespace: maintenance.GetNamespace(), Name: maintenance.GetName()}
+
+		err = c.client.Get(ctx, key, existing)
+		if apierrors.IsNotFound(err) {
+			slog.InfoContext(ctx, "Maintenance CR was deleted after the create found it, creating it again",
+				"CR", maintenance.GetName())
+
+			continue
+		}
+
+		if err != nil {
+			return false, fmt.Errorf("%w: reading maintenance CR %s: %w", ErrMaintenanceCRUnverified,
+				maintenance.GetName(), err)
+		}
+
+		return false, checkExistingMaintenanceCR(ctx, maintenance, existing)
+	}
+
+	return false, fmt.Errorf("%w: maintenance CR %s was deleted again before it could be read",
+		ErrMaintenanceCRUnverified, maintenance.GetName())
+}
+
+// checkExistingMaintenanceCR accepts an existing CR with the generated name only when it has the rendered target and,
+// if it carries an equivalence group marker, the same group. Otherwise it keeps the CR and returns
+// ErrMaintenanceCRTargetMismatch.
+func checkExistingMaintenanceCR(ctx context.Context, desired, existing *unstructured.Unstructured) error {
+	desiredGroup := desired.GetAnnotations()[crstatus.EquivalenceGroupAnnotationKey]
+	existingGroup := existing.GetAnnotations()[crstatus.EquivalenceGroupAnnotationKey]
+	sameGroup := existingGroup == "" || existingGroup == desiredGroup
+
+	if !sameGroup || !targetMatches(desired, existing) {
+		slog.WarnContext(ctx, "Maintenance CR already exists for another target; keeping it and leaving the event unresolved",
+			"CR", desired.GetName(), "group", desiredGroup, "existingGroup", existingGroup)
+
+		return fmt.Errorf("%w: CR %s does not have the rendered spec of group %s", ErrMaintenanceCRTargetMismatch,
+			desired.GetName(), desiredGroup)
+	}
+
+	slog.InfoContext(ctx, "Maintenance CR with the generated name has the same target",
+		"CR", desired.GetName(), "group", desiredGroup)
+
+	return nil
+}
+
+// janitorGPUReset is the Janitor GPUReset, whose target is its node and its complete GPU selector.
+var janitorGPUReset = schema.GroupKind{Group: "janitor.dgxc.nvidia.com", Kind: "GPUReset"}
+
+// targetMatches compares the target of the rendered CR with the existing CR. For a kind other than the Janitor
+// GPUReset, the rendered spec is the target.
+func targetMatches(desired, existing *unstructured.Unstructured) bool {
+	if desired.GroupVersionKind().GroupKind() == janitorGPUReset {
+		return gpuResetTargetMatches(desired.Object["spec"], existing.Object["spec"])
+	}
+
+	return specMatches(desired.Object["spec"], existing.Object["spec"])
+}
+
+// gpuResetTargetMatches requires the same node and the same sets of UUIDs and PCI bus IDs. Janitor resets every
+// device in the selector, and an omitted or empty selector means all GPUs.
+func gpuResetTargetMatches(desired, existing any) bool {
+	desiredSpec, _ := desired.(map[string]any)
+	existingSpec, _ := existing.(map[string]any)
+
+	nodeName, ok := desiredSpec["nodeName"].(string)
+	if !ok || nodeName == "" || nodeName != existingSpec["nodeName"] {
+		return false
+	}
+
+	desiredUUIDs, desiredPCIBusIDs, ok := gpuResetSelector(desiredSpec["selector"])
+	if !ok {
+		return false
+	}
+
+	existingUUIDs, existingPCIBusIDs, ok := gpuResetSelector(existingSpec["selector"])
+
+	return ok && slices.Equal(desiredUUIDs, existingUUIDs) && slices.Equal(desiredPCIBusIDs, existingPCIBusIDs)
+}
+
+// gpuResetSelector returns the sorted UUIDs and PCI bus IDs of a selector, and false for a selector with other fields.
+func gpuResetSelector(selector any) ([]string, []string, bool) {
+	if selector == nil {
+		return nil, nil, true
+	}
+
+	fields, ok := selector.(map[string]any)
+	if !ok {
+		return nil, nil, false
+	}
+
+	for key := range fields {
+		if key != "uuids" && key != "pciBusIDs" {
+			return nil, nil, false
+		}
+	}
+
+	uuids, uuidsOK := stringSet(fields["uuids"])
+	pciBusIDs, pciBusIDsOK := stringSet(fields["pciBusIDs"])
+
+	return uuids, pciBusIDs, uuidsOK && pciBusIDsOK
+}
+
+// stringSet returns the sorted, unique strings of a list. An omitted list is empty.
+func stringSet(value any) ([]string, bool) {
+	if value == nil {
+		return nil, true
+	}
+
+	items, ok := value.([]any)
+	if !ok {
+		return nil, false
+	}
+
+	set := make([]string, 0, len(items))
+
+	for _, item := range items {
+		text, ok := item.(string)
+		if !ok {
+			return nil, false
+		}
+
+		set = append(set, text)
+	}
+
+	slices.Sort(set)
+
+	return slices.Compact(set), true
+}
+
+// specMatches reports whether every leaf of the desired spec equals the value at the same path in the existing spec.
+// Fields that only the existing spec has, such as CRD defaults, are ignored. A list matches only a list of the same
+// length whose items match in order.
+func specMatches(desired, existing any) bool {
+	switch typed := desired.(type) {
+	case map[string]any:
+		return specMapMatches(typed, existing)
+	case []any:
+		return specListMatches(typed, existing)
+	default:
+		return scalarsEqual(typed, existing)
+	}
+}
+
+func specMapMatches(desired map[string]any, existing any) bool {
+	existingMap, ok := existing.(map[string]any)
+	if !ok {
+		return false
+	}
+
+	for key, value := range desired {
+		if !specMatches(value, existingMap[key]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func specListMatches(desired []any, existing any) bool {
+	existingList, ok := existing.([]any)
+	if !ok || len(existingList) != len(desired) {
+		return false
+	}
+
+	for i := range desired {
+		if !specMatches(desired[i], existingList[i]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// maxExactNumber is the largest magnitude at which a float64 holds every integer exactly.
+const maxExactNumber = 1 << 53
+
+// scalarsEqual compares two leaf values. The rendered template decodes numbers as float64 and the API server returns
+// integers as int64, so numbers compare by value, and a number above 2^53 in magnitude never matches.
+func scalarsEqual(desired, existing any) bool {
+	desiredNumber, desiredIsNumber := numberValue(desired)
+	existingNumber, existingIsNumber := numberValue(existing)
+
+	if desiredIsNumber || existingIsNumber {
+		return desiredIsNumber && existingIsNumber && math.Abs(desiredNumber) <= maxExactNumber &&
+			math.Abs(existingNumber) <= maxExactNumber && desiredNumber == existingNumber
+	}
+
+	return desired == existing
+}
+
+// numberValue returns a number as float64. An integer above 2^53 in magnitude becomes +Inf, so that rounding cannot
+// bring it into the exact range.
+func numberValue(value any) (float64, bool) {
+	switch typed := value.(type) {
+	case int:
+		return integerValue(int64(typed)), true
+	case int32:
+		return float64(typed), true
+	case int64:
+		return integerValue(typed), true
+	case float64:
+		return typed, true
+	default:
+		return 0, false
+	}
+}
+
+func integerValue(value int64) float64 {
+	if value > maxExactNumber || value < -maxExactNumber {
+		return math.Inf(1)
+	}
+
+	return float64(value)
 }
 
 // updateRemediationAnnotationIfNeeded updates node remediation state when equivalence group
