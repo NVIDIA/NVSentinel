@@ -109,7 +109,7 @@ runs:
         set -euo pipefail
         filtered="${RUNNER_TEMP}/grype-filtered.sarif"
         jq '.runs |= map(
-              (INDEX(.tool.driver.rules[]; .id)
+              (INDEX((.tool.driver.rules // [])[]; .id)
                | map_values(.properties["security-severity"] // "0" | tonumber)) as $score
               | .results |= map(select($score[.ruleId] >= 7)))' "${SARIF}" > "${filtered}"
         echo "sarif=${filtered}" >> "${GITHUB_OUTPUT}"
