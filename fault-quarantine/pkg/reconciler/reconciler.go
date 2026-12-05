@@ -2466,7 +2466,8 @@ func quarantineAnnotationsOf(node *corev1.Node) map[string]string {
 
 // getNode bypasses the informer during recovery so reconciliation uses current node state.
 // A node deleted before replay is a permanent event error. Outside recovery the
-// client checks whether the informer has caught up with its writes.
+// client checks whether the informer has caught up with its writes, and a node
+// that neither the informer nor the API server has is a permanent event error too.
 func (r *Reconciler) getNode(ctx context.Context, nodeName string) (*corev1.Node, error) {
 	if coldstart.IsRecoveryContext(ctx) {
 		node, err := coldstart.GetRecoveryNode(ctx, nodeName, func() (*corev1.Node, error) {

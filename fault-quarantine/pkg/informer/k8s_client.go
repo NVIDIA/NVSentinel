@@ -43,6 +43,7 @@ import (
 	"github.com/nvidia/nvsentinel/commons/pkg/kubeclient"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/breaker"
+	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/coldstart"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/config"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/healthEventsAnnotation"
@@ -243,11 +244,12 @@ func (c *FaultQuarantineClient) UpdateNode(ctx context.Context, nodeName string,
 
 // GetNode returns the informer node for quarantine decisions. While the patcher cannot confirm
 // that the cache has caught up, it reads the live node and strips its status as the informer does.
+// A node that neither the informer nor the API server has is a permanent event error.
 func (c *FaultQuarantineClient) GetNode(ctx context.Context, nodeName string) (*v1.Node, error) {
 	value, found := c.nodeLocks.Load(nodeName)
 	if !found {
 		// UpdateNode installs the lock before its first write to this node.
-		return c.NodeInformer.GetNode(nodeName)
+		return c.NodeInformer.GetLiveNode(ctx, nodeName)
 	}
 
 	// Another caller with a newer cache snapshot could acknowledge the pending
@@ -258,13 +260,18 @@ func (c *FaultQuarantineClient) GetNode(ctx context.Context, nodeName string) (*
 	}
 	defer lock.Release(1)
 
-	cached, err := c.NodeInformer.GetNode(nodeName)
+	cached, err := c.NodeInformer.GetLiveNode(ctx, nodeName)
 	if err != nil {
 		return nil, err
 	}
 
 	node, err := c.nodePatcher.Current(ctx, c.Clientset.CoreV1().Nodes(), nodeName, cached)
 	if err != nil {
+		if errors.IsNotFound(err) {
+			// The API server answered, and the node is gone. The cache has not seen the delete yet.
+			return nil, coldstart.PermanentError(err)
+		}
+
 		return nil, err
 	}
 
