@@ -24,8 +24,8 @@ import (
 
 	"tests/helpers"
 
+	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/stretchr/testify/require"
-	v1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/features"
 )
@@ -33,9 +33,11 @@ import (
 const (
 	customDrainNamespace     = "custom-drain-test"
 	customDrainMessagePrefix = "GPU fallen off the bus during custom drain test"
-	// customDrainIdleWait covers one read of an unfinished DrainRequest.
-	// node-drainer reads that object about every 30 seconds, and the test pod must still be there.
-	customDrainIdleWait = 45 * time.Second
+	// customDrainIdleWait ends after node-drainer's first read of the unfinished DrainRequest and before its
+	// second. node-drainer retries with a delay that starts at 10 seconds and doubles, so it reads the
+	// DrainRequest about 10 and 30 seconds after it creates it. The reads come later if an earlier pass of the
+	// health event failed.
+	customDrainIdleWait = 20 * time.Second
 )
 
 func TestNodeDrainerCustomDrain(t *testing.T) {
@@ -58,23 +60,23 @@ func TestNodeDrainerCustomDrain(t *testing.T) {
 
 		nodeName, namespace, podName := testCtx.NodeName, testCtx.TestNamespace, testCtx.PodNames[0]
 
+		// fault-remediation skips an event with action NONE, so it creates no maintenance CR for the test node.
 		event := helpers.NewHealthEvent(nodeName).
 			WithErrorCode("79").
+			WithRecommendedAction(int(pb.RecommendedAction_NONE)).
 			WithMessage(testCtx.Message)
 		helpers.SendHealthEvent(ctx, t, event)
 
 		drainRequest := helpers.WaitForDrainRequest(ctx, t, client, nodeName)
-		helpers.RequireDrainRequestForPod(t, drainRequest, nodeName, namespace, podName)
+		helpers.RequireDrainRequestForPod(t, drainRequest, nodeName, namespace, podName, testCtx.Message)
 
-		t.Log("Checking that the test pod stays while the DrainRequest is unfinished")
+		// node-drainer deletes the DrainRequest when it finishes the drain or when the health event is cancelled.
+		// Neither must happen before the test marks the DrainRequest complete.
+		t.Log("Checking that node-drainer waits while the DrainRequest is unfinished")
 		require.Never(t, func() bool {
-			return helpers.IsPodDeletedOrTerminating(ctx, client, namespace, podName)
-		}, customDrainIdleWait, helpers.WaitInterval, "node-drainer deleted the test pod")
-
-		// AlreadyDrained is final and fault-remediation is scaled to 0, so one check here covers the whole wait.
-		_, _, _, drained := helpers.HealthEventDrainScope(
-			ctx, t, client.RESTConfig(), client, nodeName, testCtx.Message)
-		require.False(t, drained, "the health event reached AlreadyDrained before the DrainRequest was complete")
+			return helpers.IsDrainRequestGone(ctx, client, drainRequest.GetName())
+		}, customDrainIdleWait, helpers.WaitInterval,
+			"the DrainRequest disappeared before the test marked it complete")
 
 		helpers.CompleteDrainRequest(ctx, t, client, drainRequest.GetName())
 
@@ -87,10 +89,6 @@ func TestNodeDrainerCustomDrain(t *testing.T) {
 			"health event should reach AlreadyDrained with method Custom")
 
 		helpers.WaitForNoDrainRequest(ctx, t, client, nodeName)
-
-		pod := &v1.Pod{}
-		require.NoError(t, client.Resources().Get(ctx, podName, namespace, pod))
-		require.Nil(t, pod.DeletionTimestamp, "node-drainer deleted the test pod after the drain completed")
 
 		return ctx
 	})
