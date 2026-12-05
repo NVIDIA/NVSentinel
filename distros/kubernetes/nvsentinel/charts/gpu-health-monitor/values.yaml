@@ -189,7 +189,9 @@ useHostNetworking: false
 # and external-hostengine modes (the monitor connects to a remote hostengine and
 # needs no local GPU access). In embedded-mode the monitor runs an in-process
 # embedded DCGM hostengine, which requires NVML/driver access. This value is
-# required in embedded-mode and is commonly "nvidia".
+# required in embedded-mode and is commonly "nvidia". Ignored in embedded-mode
+# when global.gpuDraEnabled is true: GPUCluster (DRA) mode has no RuntimeClass,
+# and the DaemonSet instead holds a DRA admin-access claim on the node's GPUs.
 runtimeClassName: ""
 
 # Additional volume mounts for GPU health monitor (optional)

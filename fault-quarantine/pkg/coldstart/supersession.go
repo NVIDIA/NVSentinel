@@ -182,9 +182,30 @@ type eventCoverage struct {
 	checkWide             bool
 	candidateHealthy      bool
 	candidateCodeWildcard bool
-	remaining             map[eventEffect]struct{}
-	shadowing             []*protos.HealthEvent
-	projected             bool
+	// candidateEntities are the entities of the candidate event. A newer healthy event
+	// covers a fault only when every entity it names is one of these, as live matching
+	// requires.
+	candidateEntities []*protos.Entity
+	remaining         map[eventEffect]struct{}
+	shadowing         []shadow
+	projected         bool
+}
+
+// shadow is a newer event that keeps an older recovery from clearing some of its effects.
+// For a newer fault, held tracks the effects that the fault still holds after the events
+// that follow it. A later event that clears the fault ends its shadow, as live matching
+// applies the older recovery before the fault exists.
+type shadow struct {
+	event *protos.HealthEvent
+	held  *eventCoverage
+}
+
+func newShadow(event *protos.HealthEvent) shadow {
+	if event.GetIsHealthy() {
+		return shadow{event: event}
+	}
+
+	return shadow{event: event, held: newEventCoverage(event)}
 }
 
 type recoveryEffectsContextKey struct{}
@@ -496,6 +517,7 @@ func newEventCoverage(event *protos.HealthEvent) *eventCoverage {
 		checkWide:             len(event.GetEntitiesImpacted()) == 0,
 		candidateHealthy:      event.GetIsHealthy(),
 		candidateCodeWildcard: event.GetIsHealthy() && len(event.GetErrorCode()) == 0,
+		candidateEntities:     event.GetEntitiesImpacted(),
 		remaining:             make(map[eventEffect]struct{}),
 	}
 	errorCodes := normalizedErrorCodes(event.GetErrorCode())
@@ -520,8 +542,14 @@ func newEventCoverage(event *protos.HealthEvent) *eventCoverage {
 }
 
 func (c *eventCoverage) add(event *protos.HealthEvent) bool {
+	for _, s := range c.shadowing {
+		if s.held != nil {
+			s.held.add(event)
+		}
+	}
+
 	if c.candidateHealthy && c.newerCanShadowCandidate(event) {
-		c.shadowing = append(c.shadowing, event)
+		c.shadowing = append(c.shadowing, newShadow(event))
 		c.projected = true
 	}
 
@@ -535,7 +563,15 @@ func (c *eventCoverage) add(event *protos.HealthEvent) bool {
 	return len(c.remaining) == 0
 }
 
+// newerCanShadowCandidate reports whether a newer event keeps an older recovery from
+// clearing some of its effects. A newer recovery that names entities does not: it is
+// replayed itself and clears only the faults that it matches, so the older recovery
+// must still clear what it cleared live.
 func (c *eventCoverage) newerCanShadowCandidate(newer *protos.HealthEvent) bool {
+	if newer.GetIsHealthy() && len(newer.GetEntitiesImpacted()) > 0 {
+		return false
+	}
+
 	for candidate := range c.remaining {
 		if !c.newerIdentityCanShadow(candidate, newer) {
 			continue
@@ -573,8 +609,12 @@ func (c *eventCoverage) hasRemainingEffect(effect eventEffect) bool {
 }
 
 func (c *eventCoverage) isShadowed(effect eventEffect) bool {
-	for _, newer := range c.shadowing {
-		if newerShadowsStoredEffect(effect, newer) {
+	for _, s := range c.shadowing {
+		if !newerShadowsStoredEffect(effect, s.event) {
+			continue
+		}
+
+		if s.held == nil || s.held.hasRemainingEffect(effect) {
 			return true
 		}
 	}
@@ -595,14 +635,50 @@ func (c *eventCoverage) identityFullyCoveredBy(candidate eventEffect, newer *pro
 		return newer.GetIsHealthy()
 	}
 
-	for _, entity := range newer.GetEntitiesImpacted() {
-		if candidate.entityType == entity.GetEntityType() &&
-			candidate.entityValue == entity.GetEntityValue() {
+	if !namesEffectEntity(newer, candidate) {
+		return false
+	}
+
+	// A newer fault that names the entity takes the effect over, as live matching
+	// moves a shared key to the newest fault. An older recovery keeps the effect: it
+	// is shadowed only while the newer fault still holds it (see shadow).
+	if !newer.GetIsHealthy() {
+		return !c.candidateHealthy
+	}
+
+	// A newer recovery that names entities is replayed itself. Live matching applies
+	// the older recovery first, so the older recovery must still be replayed.
+	if c.candidateHealthy {
+		return false
+	}
+
+	// Live matching clears a fault's effect only when every entity of the recovery
+	// belongs to that fault.
+	return entitiesBelongTo(newer.GetEntitiesImpacted(), c.candidateEntities)
+}
+
+func namesEffectEntity(event *protos.HealthEvent, effect eventEffect) bool {
+	for _, entity := range event.GetEntitiesImpacted() {
+		if effect.entityType == entity.GetEntityType() && effect.entityValue == entity.GetEntityValue() {
 			return true
 		}
 	}
 
 	return false
+}
+
+// entitiesBelongTo reports whether every entity of entities has the same type and value
+// as an entity of fault.
+func entitiesBelongTo(entities, fault []*protos.Entity) bool {
+	for _, entity := range entities {
+		if !slices.ContainsFunc(fault, func(f *protos.Entity) bool {
+			return f.GetEntityType() == entity.GetEntityType() && f.GetEntityValue() == entity.GetEntityValue()
+		}) {
+			return false
+		}
+	}
+
+	return true
 }
 
 func (c *eventCoverage) newerIdentityCanShadow(candidate eventEffect, newer *protos.HealthEvent) bool {
