@@ -94,7 +94,7 @@ This document lists all Prometheus metrics that NVSentinel components expose.
 |------------|------|--------|-------------|
 | `node_drainer_events_received_total` | Counter | - | Total number of health events received from the watcher |
 | `node_drainer_events_replayed_total` | Counter | - | Total number of in-progress health events replayed at startup |
-| `node_drainer_events_processed_total` | Counter | `drain_status`, `node`, `drain_scope` | Total number of health events processed, by drain status outcome and drain scope. Drain status values: `drained`, `cancelled`, `skipped` |
+| `node_drainer_events_processed_total` | Counter | `drain_status`, `node`, `drain_scope` | Total number of health events processed, by drain status outcome and drain scope. Drain status values: `drained`, `cancelled`, `skipped`, `stopped` |
 | `node_drainer_cancelled_event_total` | Counter | `node`, `check_name` | Total number of cancelled drain events (because of a manual uncordon or a healthy recovery) |
 | `node_drainer_processing_errors_total` | Counter | `error_type`, `node` | Total number of errors during event processing and node draining |
 | `node_drainer_queue_items_assigned_total` | Counter | `priority`, `reason` | Total number of ready queue items assigned, by priority and reason |
@@ -111,6 +111,7 @@ This document lists all Prometheus metrics that NVSentinel components expose.
 | `node_drainer_awaiting_completion_event_timestamp_seconds` | Gauge | `node` | Unix time of the health event behind an `allowCompletion` drain that still waits for pods. This mode has no deadline, so alert on `time() -` this value. For its caveats, see [AllowCompletion Drain Metric](configuration/node-drainer.md#allowcompletion-drain-metric). |
 | `node_drainer_force_delete_pods_after_timeout` | Counter | `node`, `namespace` | Total number of node-drainer operations that reached the timeout and force deleted pods |
 | `node_drainer_partial_drains_total` | Counter | `node`, `entity_type`, `entity_value` | Total number of partial drains, by the entity that they targeted. Disabled by default. To enable it, set [`node-drainer.partialDrainEntityMetricEnabled`](configuration/node-drainer.md#partial-drain-entity-metric) to `true` |
+| `node_drainer_current_drain_stopped_nodes` | Gauge | `node` | Nodes whose state label is `drain-stopped`. The value is 1. The series is absent when the label has another value or when the node is deleted. The node informer sets the series from the live label, so a restart rebuilds it |
 
 ---
 
@@ -155,6 +156,8 @@ This document lists all Prometheus metrics that NVSentinel components expose.
 ---
 
 ## Labeler Module
+
+The labeler chart runs two Deployments, `labeler` and `nvidia-labeler`. Only `nvidia-labeler` watches pods, so only it reports `labeler_events_processed_total` and `labeler_event_handling_duration_seconds`. Only `labeler` reports the device-count metrics. Both report `labeler_node_update_failures_total` and `labeler_node_labels_skipped_managed_total`.
 
 ### Event Processing Metrics
 
@@ -371,10 +374,13 @@ These metrics track the performance of the internal ring buffer workqueue:
 
 ### Pod Mapper Metrics
 
+The `pod-device-mapper` pods serve these metrics on `global.metricsPort`, and the `nvidia-metadata-collector` pods serve the collection metric above on `metadata-collector.metrics.port`.
+
 | Metric Name | Type | Labels | Description |
 |------------|------|--------|-------------|
 | `metadata_collector_pod_mapper_failures_total` | Counter | - | Pod device mapper poll cycles that failed |
 | `metadata_collector_pod_mapper_consecutive_failures` | Gauge | - | Consecutive failed poll cycles of the pod device mapper. Any success resets this value to 0. The container exits when this value reaches `--pod-mapper-max-consecutive-failures` |
+| `metadata_collector_pod_mapper_last_success_timestamp_seconds` | Gauge | - | Unix time of the last successful poll of the pod device mapper, or 0 before the first one. After a successful poll, each device annotation on the node is current or removed |
 
 ---
 
@@ -386,6 +392,15 @@ These metrics track the performance of the internal ring buffer workqueue:
 |------------|------|--------|-------------|
 | `nvsentinel_feature_flag_enabled` | Gauge | `service`, `flag` | Reports whether a feature flag is enabled (1) or disabled (0) |
 | `nvsentinel_state_transition_unexpected_total` | Counter | `from_state`, `to_state`, `node` | Total number of unexpected state transitions detected (race conditions or bugs) |
+
+### Rule Set Metrics
+
+These counters report the wins and the evaluation errors of each rule set. A decision that no rule set matches changes neither counter. The `service` label names the component. The `rule_set` label names the rule set. The number of configured rule sets limits the number of series.
+
+| Metric Name | Type | Labels | Description |
+|------------|------|--------|-------------|
+| `nvsentinel_rule_set_matches_total` | Counter | `service`, `rule_set` | Total number of decisions that a rule set won |
+| `nvsentinel_rule_set_errors_total` | Counter | `service`, `rule_set` | Total number of rule set evaluations that returned an error. Each failed attempt adds one, and each retry is an attempt |
 
 ---
 
@@ -419,7 +434,7 @@ These metrics track the GPU health events that the monitor detects through DCGM 
 | `health_events_direct_publish_dropped_total`            | Counter   | `reason`                           | Direct-mode batches that the monitor dropped. The reasons are the same as for `dropped_total` of the Go publisher |
 | `health_events_direct_publish_retries_total`            | Counter   | -                                  | Direct-mode send attempts that failed, and that the monitor retried                                       |
 | `dcgm_connectivity_consecutive_observations`           | Gauge     | `result`                           | Consecutive DCGM connectivity observations by result                                                      |
-| `dcgm_health_active_events`                             | Gauge     | `event_type`, `gpu_id`, `error_code`, `is_fatal`, `processing_strategy` | Total number of active GPU health events at any given time. `is_fatal` is `true` or `false`, the same as the `isFatal` that gpu-health-monitor sends (`recommendedAction` is not `NONE`). Use it to exclude informational events from alerts. The value comes from the gpu-health-monitor error-code mapping. `processing_strategy` is the processing strategy that gpu-health-monitor sends with the event, for example `EXECUTE_REMEDIATION` or `STORE_ONLY`. The global `processingStrategy` sets it, and a per-check setting can change it to `STORE_ONLY`, for example for `GpuThermalMarginWatch`, `GpuPowerBrakeWatch` and `GpuDcgmUnresponsive`. When the value is `STORE_ONLY`, no NVSentinel module acts on the event. When the value is `EXECUTE_REMEDIATION`, gpu-health-monitor requests action, but the platform connector can still change the strategy. For example, it sets `STORE_ONLY` for a node with the `nvsentinel.dgxc.nvidia.com/managed=false` label. Like `is_fatal`, this label shows what gpu-health-monitor sends, not the final decision. |
+| `dcgm_health_active_events`                             | Gauge     | `event_type`, `gpu_id`, `error_code`, `is_fatal`, `processing_strategy` | Total number of active GPU health events at any given time. `is_fatal` is `true` or `false`, the same as the `isFatal` that gpu-health-monitor sends (`recommendedAction` is not `NONE`). Use it to exclude informational events from alerts. The value comes from the gpu-health-monitor error-code mapping. `processing_strategy` is the processing strategy that gpu-health-monitor sends with the event, for example `EXECUTE_REMEDIATION` or `STORE_ONLY`. The global `processingStrategy` sets it, and a per-check setting can change it to `STORE_ONLY`, for example for `GpuThermalMarginWatch`, `GpuPowerBrakeWatch`, `GpuUptimeLimitWatch` and `GpuDcgmUnresponsive`. When the value is `STORE_ONLY`, no NVSentinel module acts on the event. When the value is `EXECUTE_REMEDIATION`, gpu-health-monitor requests action, but the platform connector can still change the strategy. For example, it sets `STORE_ONLY` for a node with the `nvsentinel.dgxc.nvidia.com/managed=false` label. Like `is_fatal`, this label shows what gpu-health-monitor sends, not the final decision. |
 | `dcgm_health_active_switch_events`                      | Gauge     | `event_type`, `switch_id`, `error_code` | Total number of active NVSwitch health events at any given time. It is separate from `dcgm_health_active_events`, because switch IDs and GPU IDs are distinct sequences that both start at 0 |
 | `dcgm_health_check_suppressed_incidents_total`          | Counter   | `error_code`                       | Number of DCGM health check incidents suppressed because of a non-actionable error code                   |
 | `dcgm_health_check_debounced_incidents_total`           | Counter   | `error_code`, `gpu_id`             | Number of DCGM health check polls where the monitor withheld an error code for a GPU. The error code had not persisted for its configured minimum number of consecutive polls |

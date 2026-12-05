@@ -280,3 +280,68 @@ staged upgrade Percona requires.
 {{- end -}}
 {{- end -}}
 {{- end }}
+
+{{/*
+Whether to leave runAsUser and runAsGroup unset so that OpenShift assigns them
+from the namespace's range, as a template-truthy string. Follows the same
+setting as the vendored Bitnami chart: global.compatibility.openshift.adaptSecurityContext
+is force, or auto (the default) on a cluster with the OpenShift security API.
+*/}}
+{{- define "mongodb-store.adaptSecurityContextForOpenShift" -}}
+{{- $mode := (((.Values.global).compatibility).openshift).adaptSecurityContext | default "auto" -}}
+{{- if or (eq $mode "force") (and (eq $mode "auto") (.Capabilities.APIVersions.Has "security.openshift.io/v1")) -}}true{{- end -}}
+{{- end }}
+
+{{/*
+securityContext for the Bitnami MongoDB init containers (mongodb.initContainers),
+rendered with the Bitnami subchart as the context. The kubectl helper image sets
+no user. The containers take runAsUser and runAsGroup from podSecurityContext
+when it is enabled and sets them, so a cluster that requires a specific UID
+range keeps working, and fall back to 1001, the user the earlier Bitnami kubectl
+image ran them as. A runAsGroup of 0 is kept, only an unset or null one falls
+back. A runAsUser of 0 falls back too, since the containers set runAsNonRoot.
+A seccompProfile set there is kept as well, otherwise RuntimeDefault: a
+container-level field overrides the pod's, so without this the containers would
+drop a Localhost profile they used to inherit.
+The subchart's renderSecurityContext then removes both on OpenShift, so the
+platform assigns them from the namespace's range.
+*/}}
+{{- define "mongodb-store.bitnamiInitSecurityContext" -}}
+{{- $pod := .Values.podSecurityContext | default dict -}}
+{{- $user := 1001 -}}
+{{- $group := 1001 -}}
+{{- $seccomp := dict "type" "RuntimeDefault" -}}
+{{- if $pod.enabled -}}
+{{- $user = $pod.runAsUser | default 1001 -}}
+{{- if and (hasKey $pod "runAsGroup") (not (kindIs "invalid" $pod.runAsGroup)) -}}
+{{- $group = $pod.runAsGroup -}}
+{{- end -}}
+{{- with $pod.seccompProfile -}}
+{{- $seccomp = . -}}
+{{- end -}}
+{{- end -}}
+{{- include "common.compatibility.renderSecurityContext" (dict "secContext" (dict "runAsUser" $user "runAsGroup" $group "runAsNonRoot" true "allowPrivilegeEscalation" false "capabilities" (dict "drop" (list "ALL")) "seccompProfile" $seccomp) "context" .) -}}
+{{- end }}
+
+{{/*
+securityContext for the kubectl helper containers of the create-mongodb-database
+Job. The helper image sets no user, so without this they would run as root.
+1001 is the user the earlier Bitnami kubectl image ran as. On OpenShift the
+user and group are left unset, so the platform assigns them from the
+namespace's range. The scripts write no files, so the root filesystem stays
+read-only.
+*/}}
+{{- define "mongodb-store.kubectlSecurityContext" -}}
+{{- if not (include "mongodb-store.adaptSecurityContextForOpenShift" .) -}}
+runAsUser: 1001
+runAsGroup: 1001
+{{ end -}}
+runAsNonRoot: true
+readOnlyRootFilesystem: true
+allowPrivilegeEscalation: false
+capabilities:
+  drop:
+    - ALL
+seccompProfile:
+  type: RuntimeDefault
+{{- end }}

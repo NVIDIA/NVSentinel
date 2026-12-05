@@ -36,19 +36,16 @@ The GPU Health Monitor starts an in-process DCGM hostengine and exposes it to po
 **Characteristics:**
 
 - No separate DCGM DaemonSet or service is necessary.
-- `gpu-health-monitor.runtimeClassName` must name the NVIDIA RuntimeClass of the cluster.
+- `gpu-health-monitor.runtimeClassName` must name the NVIDIA RuntimeClass of the cluster, unless `global.gpuDraEnabled` is true (see [GPUCluster (DRA) mode](#gpucluster-dra-mode)).
 - The chart automatically sets `privileged: true` on the GPU Health Monitor container.
 - The endpoint must be `localhost`, `127.0.0.1` or `::1`.
 - You must label each GPU node with its [DCGM version](#dcgm-version-node-label) before you install.
 
 ## DCGM Version Selection
 
-> [!WARNING]
-> **Deprecated:** DCGM 3.x support is deprecated and will be removed on 30 November 2026. DCGM 3.x is end-of-life and gets no more patches. After the removal, NVSentinel will not detect faults on nodes that run DCGM 3.x. To find these nodes, run `kubectl get nodes -l nvsentinel.dgxc.nvidia.com/dcgm.version=3.x`. Upgrade DCGM on these nodes to 4.x. For the details, refer to [GPU Health Monitor: DCGM 3.x Support Removal](../deprecations/gpu-health-monitor-dcgm-3-support-removal.md).
+The GPU Health Monitor supports DCGM 4.x only. It runs only on nodes that have the `nvsentinel.dgxc.nvidia.com/dcgm.version=4.x` label. For nodes that run DCGM 3.x or carry the `3.x` label, see [GPU Health Monitor: DCGM 3.x Support Removal](../deprecations/gpu-health-monitor-dcgm-3-support-removal.md).
 
-Use a GPU Health Monitor image that has the same DCGM major version as its hostengine. The `nvsentinel.dgxc.nvidia.com/dcgm.version` node label selects the 3.x or 4.x image of the GPU Health Monitor.
-
-In `operator-service` mode, labeler sets this label from the version in the DCGM pod image. In `external-hostengine` and `embedded-mode`, you must supply the label.
+In `operator-service` mode, `nvidia-labeler` sets this label from the version in the DCGM pod image. In `external-hostengine` and `embedded-mode`, you must supply the label.
 
 ## Configuration Reference
 
@@ -151,7 +148,9 @@ gpu-health-monitor:
   runtimeClassName: nvidia
 ```
 
-`runtimeClassName` is required. It must match an NVIDIA RuntimeClass that is installed in the cluster. In embedded mode, the chart automatically sets the GPU Health Monitor container to privileged. Thus, the NVIDIA Container Toolkit can provide GPU and driver access. You do not need a separate security-context value.
+If `global.gpuDraEnabled` is false, `runtimeClassName` is required. It must match an NVIDIA RuntimeClass that is installed in the cluster. If GPUs are managed through DRA, see [GPUCluster (DRA) mode](#gpucluster-dra-mode).
+
+In embedded mode, the chart automatically sets the GPU Health Monitor container to privileged. Thus, the NVIDIA Container Toolkit can provide GPU and driver access. You do not need a separate security-context value.
 
 This mode does not set the [DCGM version node label](#dcgm-version-node-label) for you. Label every GPU node before you install. Otherwise, Kubernetes schedules no GPU Health Monitor pod.
 
@@ -164,37 +163,59 @@ If you set `affinity` or `global.affinity`, the chart uses your value unchanged 
 
 The GPU Operator sets the label to `true` again before the new driver loads. Thus, the GPU Health Monitor can start again before the driver is ready. Until the driver is ready, the GPU Health Monitor pod can fail to start, or it can report `GpuDcgmConnectivityFailure`.
 
+#### GPUCluster (DRA) mode
+
+This configuration applies when DRA manages GPUs, such as GPU Operator `GPUCluster` mode or the NVIDIA DRA driver without an `nvidia` RuntimeClass. Set `global.gpuDraEnabled: true`, as for the [metadata collector](metadata-collector.md#gpucluster-dra-mode):
+
+```yaml
+global:
+  gpuDraEnabled: true
+  dcgm:
+    mode: embedded-mode
+```
+
+In embedded mode, the DaemonSet then holds a DRA admin-access claim on every GPU of the node (`allocationMode: All`). The chart does not set `runtimeClassName`. The DRA driver injects the GPU device nodes and the driver libraries through CDI. Kubelet prepares the claim before it creates the container, so the hostengine never starts without the GPUs. Admin access does not consume the GPUs.
+
+The container stays privileged. The claim does not give the other devices and capabilities that DCGM uses, such as MIG access, `/dev/nvidia-nvswitch*` and `/dev/kmsg`.
+
+Label the NVSentinel namespace with `resource.kubernetes.io/admin-access=true` before you install or upgrade. The label is necessary in this mode also when the metadata collector is disabled. The other DCGM modes ignore `global.gpuDraEnabled`, because they need no local GPU access.
+
+Know these limits of this mode:
+
+- GPU Operator `GPUCluster` mode does not set the `nvidia.com/gpu.deploy.client` label. Thus, the GPU Health Monitor does not leave the node automatically before a driver upgrade or a `GPUReset`. The open GPUs can block the driver unload.
+- The claim requests all `gpu.nvidia.com` devices of the node. If a node has no such device, for example a node with static MIG or a node with no GPUs, the claim cannot be allocated. The GPU Health Monitor pod then stays `Pending`.
+
 ### DCGM Version Node Label
 
-The GPU Health Monitor has one DaemonSet for each DCGM major version. Each DaemonSet selects nodes by the `nvsentinel.dgxc.nvidia.com/dcgm.version` label. Thus, every node gets the GPU Health Monitor image that matches its DCGM. The chart renders this `nodeSelector` in all three modes, but only `operator-service` supplies the label for you.
+The GPU Health Monitor DaemonSet selects nodes by the `nvsentinel.dgxc.nvidia.com/dcgm.version=4.x` label. Thus, the GPU Health Monitor runs only on nodes whose DCGM matches its image. The chart renders this `nodeSelector` in all three modes, but only `operator-service` supplies the label for you.
 
 | Mode | Who sets the label |
 |---|---|
-| `operator-service` | Labeler, from the GPU Operator DCGM pod image |
+| `operator-service` | `nvidia-labeler`, from the GPU Operator DCGM pod image |
 | `external-hostengine` | You, before you install NVSentinel |
 | `embedded-mode` | You, before you install NVSentinel |
 
-In `external-hostengine` and `embedded-mode`, there is no DCGM pod for labeler to read. Thus, labeler cannot get the version. If you select one of these modes, the chart automatically configures labeler to keep a valid label that already exists. Labeler never creates the label.
+In `external-hostengine` and `embedded-mode`, there is no DCGM pod for `nvidia-labeler` to read. Thus, `nvidia-labeler` cannot get the version. If you select one of these modes, the chart automatically configures `nvidia-labeler` to keep a valid label that already exists. `nvidia-labeler` never creates the label.
 
-One case still removes the label. NVSentinel does not manage a node that has the opt-out label `nvsentinel.dgxc.nvidia.com/managed=false`. Labeler removes all its detection labels from that node, including `dcgm.version`. This applies in every source mode. Clear the opt-out before you label the node.
+One case still removes the label. NVSentinel does not manage a node that has the opt-out label `nvsentinel.dgxc.nvidia.com/managed=false`. `nvidia-labeler` removes its detection labels from that node, including `dcgm.version`. This applies in every source mode. Clear the opt-out before you label the node.
 
 An unlabeled node runs no GPU Health Monitor pod, and nothing reports an error. The DaemonSet stays healthy, because Kubernetes never schedules a pod that it can reject. GPU health monitoring is silently absent on that node.
 
-Label every GPU node with its DCGM major version. The only accepted values are `3.x` and `4.x`. Labeler treats any other value as absent.
+Label every GPU node with its DCGM major version. The only accepted values are `3.x` and `4.x`. `nvidia-labeler` treats any other value as absent. The GPU Health Monitor runs only on nodes with the label `4.x`.
 
 ```bash
 # One node
-kubectl label node <node-name> nvsentinel.dgxc.nvidia.com/dcgm.version=4.x
+kubectl label node <node-name> nvsentinel.dgxc.nvidia.com/dcgm.version=4.x --overwrite
 
-# Many nodes at once. Label each DCGM version separately, using a selector that
-# matches only the nodes running that version.
-kubectl label node -l <your-4.x-selector> nvsentinel.dgxc.nvidia.com/dcgm.version=4.x
-kubectl label node -l <your-3.x-selector> nvsentinel.dgxc.nvidia.com/dcgm.version=3.x
+# Many nodes at once. In external-hostengine mode, match only the nodes whose hostengine runs DCGM 4.x.
+kubectl label node -l <your-selector> nvsentinel.dgxc.nvidia.com/dcgm.version=4.x --overwrite
 ```
 
-Do not label every GPU node with one version. If a node runs DCGM 3.x and has the label `4.x`, it gets the 4.x image of the GPU Health Monitor. That image then fails against the hostengine that it finds.
+The `--overwrite` flag replaces an existing value, for example `3.x`. Without the flag, `kubectl` rejects the change on a node that already has the label.
 
-If your fleet is truly uniform, `nvidia.com/gpu.present=true` is a usable selector. This label comes from Node Feature Discovery, which the GPU Operator installs. If you run neither Node Feature Discovery nor the GPU Operator, use your own selector. This is common in `embedded-mode`.
+In `external-hostengine` mode, label a node `4.x` only when its hostengine runs DCGM 4.x. If the hostengine runs DCGM 3.x and the node has the label `4.x`, the node gets the 4.x image of the GPU Health Monitor. That image then fails against the hostengine. To upgrade a node from DCGM 3.x without quarantining it, see [External Hostengine Mode](../deprecations/gpu-health-monitor-dcgm-3-support-removal.md#external-hostengine-mode).
+
+In `embedded-mode`, the GPU Health Monitor image contains DCGM. Label each GPU node `4.x`. A DCGM upgrade on the host is not necessary.
 
 Make sure that a GPU Health Monitor pod runs on each labeled node:
 
@@ -349,6 +370,65 @@ This value is the number of consecutive polls with the bit set before the GPU He
 The GPU Health Monitor skips a GPU that has no usable sample, and that GPU keeps its counter. Thus, a gap in DCGM data neither raises nor clears a finding. This includes the int64 "no data" sentinels of DCGM. The low byte of these sentinels has the brake bit set. The GPU Health Monitor skips them, so they do not read as an assertion.
 
 While the counter is below the threshold, the GPU Health Monitor reports the GPU neither as healthy nor as unhealthy. Thus, a restart cannot publish a healthy event for a GPU whose brake is still asserted.
+
+## Uptime Limit for Known Defects
+
+`GpuUptimeLimitWatch` reboots a node before a known uptime-limited defect occurs. Some GPU firmware defects fail at a fixed node uptime. For example, a vBIOS defect makes NVLink communication fail after more than 60 days of uptime, in some cases after 61 to 63 days. Until you install a fixed vBIOS, the mitigation is to reboot each affected node before it reaches that uptime.
+
+When the check is enabled, the GPU Health Monitor reads the vBIOS version of each GPU from DCGM. It reads the versions each time that it connects to DCGM. On each poll, it reads the time since the node booted from `CLOCK_BOOTTIME`, the kernel clock behind `/proc/uptime`. A per-container view of `/proc/uptime`, for example from LXCFS, does not change this clock. A GPU fails when it runs a listed vBIOS version and the node uptime is more than the limit of the node. This limit is `maxUptimeHours`, or less if you set `staggerHours`.
+
+`GPU_UPTIME_LIMIT_EXCEEDED` maps to `RESTART_BM` in `dcgmerrorsmapping.csv`. Thus, NVSentinel quarantines, drains and reboots the node in the same way as for other faults that need a reboot. After the reboot, the node uptime is low again, and the GPU Health Monitor reports the GPUs as healthy.
+
+The check uses the node uptime for every GPU. A driver reload or a GPU reset does not change the node uptime. Thus, the check does not fire later than the limit.
+
+The DCGM hostengine must support GPU attribute requests. Otherwise, the check cannot read the versions, and it does not evaluate any GPU past the limit.
+
+```yaml
+gpu-health-monitor:
+  uptimeLimit:
+    enabled: true
+    storeOnly: true
+    affectedVbiosVersions:
+      - "97.00.82.00.4B"
+    maxUptimeHours: 1440
+    staggerHours: 72
+```
+
+If many affected nodes started at the same time, they pass `maxUptimeHours` at the same time. Then the [circuit breaker](../runbooks/circuit-breaker.md) can trip and stop all remediation. To spread the reboots of these nodes over time, set `staggerHours`. Keep `storeOnly` true first, and examine which nodes fail and when. If you prefer to tune the breaker, use the `circuitBreaker` settings of [fault-quarantine](fault-quarantine.md#circuit-breaker): `percentage`, `maxNodes`, `maxCordonedNodes` and `maxCordonedPercentage`.
+
+### enabled
+
+This value enables the check. By default, the check is off. If you enable the check, list at least one vBIOS version and set `maxUptimeHours` to more than 0. Otherwise, Helm does not render the chart. If you write `config.ini` yourself, the GPU Health Monitor does not start.
+
+If you disable the check, the GPU Health Monitor stops sending its health events. Thus, a node with an active `GpuUptimeLimitWatch` fault stays quarantined. Reboot such nodes before you disable the check.
+
+### storeOnly
+
+This value enables a dry run for this check. When it is true, the GPU Health Monitor emits the health events of this check with `processingStrategy=STORE_ONLY`. NVSentinel persists these health events and exports them as metrics, but it excludes them from the remediation pipeline. Thus, there is no node condition, no quarantine and no reboot. The default is true, so after you enable the check, you can observe it before it can act.
+
+### affectedVbiosVersions
+
+This value lists the affected vBIOS versions. Write each version exactly as `nvidia-smi` reports it, in quotes. YAML can read an unquoted version, such as `97.00`, as a number, so the chart refuses a version that is not a string. If you set the list on the command line, use `--set-json` or `--set-string`. A GPU is affected when its vBIOS version is in the list. The driver version does not change the result.
+
+The match is exact, but it ignores case and surrounding spaces. For example, `97.00.82` does not match `97.00.82.00.4B`.
+
+Within the limit, the GPU Health Monitor reports every GPU as healthy, also a GPU whose vBIOS version it cannot read. Thus, a fault clears after the reboot. Past the limit, it does not evaluate a GPU whose vBIOS version is unknown. A version is unknown when DCGM does not return it, or returns a marker such as `<<<NOT_SUPPORTED>>>`. The GPU Health Monitor reports such a GPU neither as healthy nor as unhealthy. It logs a warning that names the GPU, and it reads the version again every 10 minutes.
+
+### maxUptimeHours
+
+This value is the maximum node uptime in hours for a node with an affected GPU. Set it below the uptime at which the defect occurs. Leave enough time to drain and reboot every affected node. For example, for a defect that can occur after 61 days (1464 hours), a value of `1440` leaves one day.
+
+### staggerHours
+
+This value spreads the reboots of nodes that started at the same time. The default is `0`, which gives every node the limit `maxUptimeHours`.
+
+If you set a value, each node gets its own limit between `maxUptimeHours` minus `staggerHours` and `maxUptimeHours`. The GPU Health Monitor calculates the limit from a hash of the node name. Thus, the limit of a node does not change when the GPU Health Monitor restarts. No node gets a limit that is more than `maxUptimeHours`. When the check starts, the GPU Health Monitor logs the limit of its node.
+
+For example, with `maxUptimeHours: 1440` and `staggerHours: 72`, each affected node fails the check at an uptime between 1368 and 1440 hours. Thus, the reboots of nodes that started together spread over three days.
+
+`staggerHours` moves the limits, not the time when the check acts. A node whose uptime is already more than its limit fails on the next poll. Thus, affected nodes that are already past their limits fail together when you enable the check, or when you set `storeOnly` to false after a long observation. Reboot these nodes in small batches before the check can act on them. Then `staggerHours` spreads the nodes that reach their limits later.
+
+If you enable the check, set `staggerHours` to at least 0 and to less than `maxUptimeHours`. Otherwise, Helm does not render the chart. If you write `config.ini` yourself, the GPU Health Monitor does not start.
 
 ## DCGM Startup Gate
 

@@ -43,6 +43,11 @@ type PartialRemediationEntityType struct {
 type PartialRemediationDevice struct {
 	// ResourceNames are the exact resource names that pods request, such as nvidia.com/gpu.
 	ResourceNames []string `toml:"resourceNames"`
+	// ReplicaSeparator, for a device-plugin entry, separates the device ID from a replica suffix that the
+	// plugin adds when it shares one device, such as "::" in GPU-aaaa::0 from the NVIDIA device plugin with
+	// time-slicing or MPS. The pod device mapper records only the part before its first occurrence. Empty records
+	// IDs as they are.
+	ReplicaSeparator string `toml:"replicaSeparator"`
 	// Driver is the name that the kubelet reports for an allocated DRA device.
 	Driver string `toml:"driver"`
 	// DeviceClasses are the DeviceClass names that pods use in their claims.
@@ -78,6 +83,8 @@ func (t PartialRemediationEntityTypes) Validate() error {
 			}
 		}
 
+		errs = append(errs, entityType.validateDriverAttributes(name)...)
+
 		for _, action := range entityType.ScopedActions {
 			if action == "" {
 				errs = append(errs, fmt.Errorf("entity type %s has an empty scoped action", name))
@@ -96,6 +103,7 @@ func (t PartialRemediationEntityTypes) Validate() error {
 	}
 
 	errs = append(errs, t.validateUniqueDeviceNames()...)
+	errs = append(errs, t.validateReplicaSeparators()...)
 
 	return errors.Join(errs...)
 }
@@ -113,6 +121,57 @@ func (t PartialRemediationEntityTypes) validateUniqueDeviceNames() []error {
 		entityType := t[name]
 		errs = append(errs, claimNames(nameOwner, name, entityType.AnnotationKeys(), "device name")...)
 		errs = append(errs, claimNames(deviceClassOwner, name, entityType.DeviceClasses(), "DeviceClass")...)
+	}
+
+	return errs
+}
+
+// validateReplicaSeparators reports a resource name that two entries list with different replicaSeparator
+// values. The pod device mapper strips the suffix by resource name, so a resource name can have only one.
+func (t PartialRemediationEntityTypes) validateReplicaSeparators() []error {
+	var errs []error
+
+	separatorByName := map[string]string{}
+
+	for _, device := range t.AllDevices().Devices {
+		for _, name := range device.ResourceNames {
+			separator, ok := separatorByName[name]
+			if ok && separator != device.ReplicaSeparator {
+				errs = append(errs, fmt.Errorf("resource name %s is listed with replicaSeparator %q and %q; "+
+					"a resource name can have only one", name, separator, device.ReplicaSeparator))
+
+				continue
+			}
+
+			separatorByName[name] = device.ReplicaSeparator
+		}
+	}
+
+	return errs
+}
+
+// validateDriverAttributes reports a driver that two entries list with different entityValueAttribute values. The
+// pod device annotation lists the devices of a driver under the driver name only, so the pod device mapper can
+// record one attribute for each driver.
+func (e PartialRemediationEntityType) validateDriverAttributes(entityType string) []error {
+	var errs []error
+
+	attributeByDriver := map[string]string{}
+
+	for _, device := range e.Devices {
+		if device.Driver == "" || device.EntityValueAttribute == "" {
+			continue
+		}
+
+		attribute, ok := attributeByDriver[device.Driver]
+		if ok && attribute != device.EntityValueAttribute {
+			errs = append(errs, fmt.Errorf("entity type %s lists driver %s with entityValueAttribute %s and %s; "+
+				"a driver can have only one", entityType, device.Driver, attribute, device.EntityValueAttribute))
+
+			continue
+		}
+
+		attributeByDriver[device.Driver] = device.EntityValueAttribute
 	}
 
 	return errs
@@ -151,6 +210,8 @@ func (d PartialRemediationDevice) validate() error {
 			"entityValueAttribute, not both")
 	case isDevicePlugin:
 		return validateNames("resourceNames", d.ResourceNames)
+	case isDRA && d.ReplicaSeparator != "":
+		return errors.New("replicaSeparator applies only to an entry with resourceNames")
 	case isDRA:
 		return d.validateDRA()
 	default:

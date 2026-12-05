@@ -375,6 +375,63 @@ class TestPlatformConnectors(unittest.TestCase):
         finally:
             os.unlink(temp_file_path)
 
+    def test_uptime_limit_failure_recommends_reboot_on_gpu_only(self) -> None:
+        """GpuUptimeLimitWatch publishes a GPU event with the mapped reboot and never an NVSwitch event."""
+        temp_file_path = metadata_file()
+        processor = platform_connector.PlatformConnectorEventProcessor(
+            config=platform_connector.PlatformConnectorConfig(
+                socket_path=socket_path,
+                node_name=node_name,
+                dcgm_errors_info_dict={"GPU_UPTIME_LIMIT_EXCEEDED": "RESTART_BM"},
+                state_file_path="statefile",
+                metadata_path=temp_file_path,
+                processing_strategy=platformconnector_pb2.EXECUTE_REMEDIATION,
+                store_only_checks=frozenset({"GpuUptimeLimitWatch"}),
+            ),
+            exit=Event(),
+        )
+        processor.entity_cache[processor._build_cache_key("GpuDcgmConnectivityFailure", "DCGM", "ALL")] = (
+            platform_connector.EntityCacheEntry()
+        )
+
+        try:
+            with unittest.mock.patch.object(processor, "send_health_event_with_retries", return_value=True) as send:
+                processor.health_event_occurred(
+                    {
+                        dcgmtypes.UPTIME_LIMIT_WATCH_NAME: dcgmtypes.HealthDetails(
+                            status=dcgmtypes.HealthStatus.FAIL,
+                            entity_failures={
+                                0: [
+                                    dcgmtypes.ErrorDetails(
+                                        code="GPU_UPTIME_LIMIT_EXCEEDED", message="GPU 0 is past the uptime limit"
+                                    )
+                                ]
+                            },
+                            evaluated_gpu_ids={0, 1},
+                        )
+                    },
+                    [0, 1],
+                    [0],
+                )
+
+            events = send.call_args.args[0]
+            assert all(event.componentClass != "NVSWITCH" for event in events)
+            uptime_events = {
+                event.entitiesImpacted[0].entityValue: event
+                for event in events
+                if event.checkName == "GpuUptimeLimitWatch"
+            }
+            failed = uptime_events["0"]
+            assert not failed.isHealthy
+            assert failed.isFatal
+            assert failed.errorCode == ["GPU_UPTIME_LIMIT_EXCEEDED"]
+            assert failed.recommendedAction == platformconnector_pb2.RESTART_BM
+            assert failed.processingStrategy == platformconnector_pb2.STORE_ONLY
+            assert uptime_events["1"].isHealthy
+            assert uptime_events["1"].recommendedAction == platformconnector_pb2.NONE
+        finally:
+            os.unlink(temp_file_path)
+
     def test_health_event_preserves_nvswitch_identity_and_recovery(self) -> None:
         temp_file_path = metadata_file()
         processor = platform_connector.PlatformConnectorEventProcessor(
@@ -1765,9 +1822,8 @@ class TestPlatformConnectors(unittest.TestCase):
     def test_health_event_fault_is_published_again_for_the_gpu_in_rewritten_metadata(self) -> None:
         """A fault that lasts across the rewrite is published again for the board now in slot 0, so a GPU
         reset goes to that board. A copy without a UUID or PCI address for slot 0 names no other board.
-        The event for the old board is not recovered while the fault lasts: fault-quarantine and the node
-        condition clear a GPU fault by index and PCI address, so that recovery would also clear the new
-        event. When the fault clears, both events are recovered."""
+        The event for the old board stays active while the fault lasts. When the fault clears, both events
+        are recovered."""
         rewrite, poll = self._processor_on_metadata(
             self._metadata_with_gpus(
                 (0, "GPU-aaaaaaaa-0000-0000-0000-000000000000", "0000:17:00.0"),
@@ -1802,11 +1858,11 @@ class TestPlatformConnectors(unittest.TestCase):
             "GPU-cccccccc-0000-0000-0000-000000000000",
         ]
 
-    def test_health_event_recovery_leaves_out_a_uuid_that_rewritten_metadata_gives_to_another_gpu(self) -> None:
+    def test_health_event_recovery_keeps_the_published_uuid_after_metadata_is_rewritten(self) -> None:
         """When the board at 17:00 does not come up after the reboot, the board at 2a:00 becomes DCGM id 0.
         The faults of id 1 published from the previous boot's file name the UUID of that board. Their
-        recoveries leave that UUID out and clear them by index and PCI address: the node condition also
-        clears a GPU fault by UUID alone, so they would also clear the fault of id 0."""
+        recoveries name the same entities, with that UUID, so they do not match the fault of id 0, which
+        names another GPU index."""
         dbe, pages = "DCGM_FR_VOLATILE_DBE_DETECTED", "DCGM_FR_PENDING_PAGE_RETIREMENTS"
         uuid_a, uuid_b = "GPU-aaaaaaaa-0000-0000-0000-000000000000", "GPU-bbbbbbbb-0000-0000-0000-000000000000"
         rewrite, poll = self._processor_on_metadata(
@@ -1839,7 +1895,7 @@ class TestPlatformConnectors(unittest.TestCase):
             (False, [pages], board_b),
         ]
 
-        old_slot = {"GPU": "1", "PCI": "0000:2a:00.0"}
+        old_slot = {"GPU": "1", "PCI": "0000:2a:00.0", "GPU_UUID": uuid_a}
         # The double-bit error of id 1 clears while its page retirements stay pending.
         assert events({0: (dbe,), 1: (pages,)}) == [(True, [dbe], old_slot), (True, [dbe], board_b)]
         # Then id 1 recovers while board a still fails.
