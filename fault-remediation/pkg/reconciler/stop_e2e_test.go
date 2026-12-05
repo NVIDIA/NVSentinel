@@ -32,6 +32,7 @@ import (
 	"github.com/nvidia/nvsentinel/commons/pkg/ruleset"
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/annotation"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/config"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/metrics"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/remediation"
@@ -239,8 +240,16 @@ func withRecordedDecision(event datastore.Event, decision map[string]any) datast
 func removeNodeLabel(ctx context.Context, t *testing.T, nodeName, key string) {
 	t.Helper()
 
+	patchNodeLabel(ctx, t, nodeName, key, nil)
+}
+
+// patchNodeLabel sets a node label directly, as another component would, without the state
+// manager. A nil value removes the label.
+func patchNodeLabel(ctx context.Context, t *testing.T, nodeName, key string, value any) {
+	t.Helper()
+
 	patch, err := json.Marshal(map[string]any{
-		"metadata": map[string]any{"labels": map[string]any{key: nil}},
+		"metadata": map[string]any{"labels": map[string]any{key: value}},
 	})
 	require.NoError(t, err)
 
@@ -396,17 +405,81 @@ func TestStopRule_RecomputesLabelAfterRecovery(t *testing.T) {
 	}
 }
 
+// TestStopRule_RecomputeKeepsLabelChangedSinceRead computes the label from a node read that another
+// component made out of date. The recompute writes only over the label it read, so a label moved or
+// removed since then stays. With the label unchanged, the recompute moves it to remediation-stopped.
+func TestStopRule_RecomputeKeepsLabelChangedSinceRead(t *testing.T) {
+	tests := []struct {
+		name      string
+		liveLabel any
+		want      string
+	}{
+		{
+			name:      "unchanged",
+			liveLabel: string(statemanager.RemediationSucceededLabelValue),
+			want:      string(statemanager.RemediationStoppedLabelValue),
+		},
+		{
+			name:      "moved",
+			liveLabel: string(statemanager.DrainingLabelValue),
+			want:      string(statemanager.DrainingLabelValue),
+		},
+		{name: "removed", liveLabel: nil, want: ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			nodeName := "stop-rule-changed-" + tt.name
+			eventID := nodeName + "-event"
+			r, _, store := newStopReconciler(t, 0, false, remediationOffRuleSet())
+			prepareStopNodeHolding(ctx, t, r, nodeName, remediationOffLabels, eventID)
+			store.serveStatuses(map[string]datastore.HealthEventStatus{
+				eventID: {RemediationDecision: &datastore.RemediationDecision{RuleSet: "remediation-off", Stopped: true}},
+			})
+			moveNodeLabel(ctx, t, r, nodeName, statemanager.RemediatingLabelValue,
+				statemanager.RemediationSucceededLabelValue)
+
+			var (
+				remediationState *annotation.RemediationStateAnnotation
+				node             *corev1.Node
+			)
+
+			// The test manager caches nodes, unlike fault-remediation, so wait until the read sees
+			// the label.
+			require.Eventually(t, func() bool {
+				var err error
+				remediationState, node, err = r.annotationManager.GetRemediationState(ctx, nodeName)
+
+				return err == nil &&
+					currentNodeStateLabel(node) == string(statemanager.RemediationSucceededLabelValue)
+			}, 5*time.Second, 20*time.Millisecond)
+
+			patchNodeLabel(ctx, t, nodeName, statemanager.NVSentinelStateLabelKey, tt.liveLabel)
+
+			require.NoError(t, r.reconcilePartialRecoveryLabel(ctx, nodeName, node, remediationState, store))
+			assert.Equal(t, tt.want, nodeStateLabel(ctx, t, nodeName))
+		})
+	}
+}
+
 // TestStopRule_CancellationKeepsStopNotRemediated covers the end of a session for an event that a
 // rule set stopped. The event stays not remediated, so a stop does not count as a remediation. An
-// event without a stop is marked remediated, as before.
+// event without a stop is marked remediated, as before. Both hold when the node no longer exists.
 func TestStopRule_CancellationKeepsStopNotRemediated(t *testing.T) {
+	stopped := map[string]any{"ruleset": "remediation-off", "stopped": true}
+	action := map[string]any{"action": "RESTART_BM"}
+
 	tests := []struct {
 		name           string
 		decision       map[string]any
+		nodeDeleted    bool
 		wantRemediated bool
 	}{
-		{name: "stopped", decision: map[string]any{"ruleset": "remediation-off", "stopped": true}},
-		{name: "action", decision: map[string]any{"action": "RESTART_BM"}, wantRemediated: true},
+		{name: "stopped", decision: stopped},
+		{name: "action", decision: action, wantRemediated: true},
+		{name: "stopped-node-deleted", decision: stopped, nodeDeleted: true},
+		{name: "action-node-deleted", decision: action, nodeDeleted: true, wantRemediated: true},
 	}
 
 	for _, tt := range tests {
@@ -415,7 +488,10 @@ func TestStopRule_CancellationKeepsStopNotRemediated(t *testing.T) {
 			nodeName := "stop-rule-cancel-" + tt.name
 			eventID := nodeName + "-event"
 			r, _, store := newStopReconciler(t, 0, false, remediationOffRuleSet())
-			prepareStopNode(ctx, t, r, nodeName, remediationOffLabels)
+
+			if !tt.nodeDeleted {
+				prepareStopNode(ctx, t, r, nodeName, remediationOffLabels)
+			}
 
 			event := withRecordedDecision(
 				createCancelledEvent(eventID, nodeName, protos.RecommendedAction_RESTART_BM), tt.decision)

@@ -520,7 +520,8 @@ func (r *FaultRemediationReconciler) handleCancellationEvent(
 		if apierrors.IsNotFound(err) {
 			slog.WarnContext(ctx, "Node no longer exists, marking cancellation event as terminal", "node", nodeName)
 
-			return r.markEventTerminalAndProcessed(ctx, healthEventStore, eventWithToken, watcherInstance, nodeName, true)
+			return r.markEventTerminalAndProcessed(ctx, healthEventStore, eventWithToken, watcherInstance, nodeName,
+				!stopped)
 		}
 
 		slog.ErrorContext(ctx, "Failed to get remediation state for node",
@@ -684,7 +685,9 @@ func isRemediationOutcomeLabel(label string) bool {
 
 // reconcilePartialRecoveryLabel recomputes the node state label from the remaining active
 // quarantine events and applies it. It is only invoked when the node currently carries a
-// remediation outcome label that a recovery, or a stop after a recovery, can leave stale.
+// remediation outcome label that a recovery, or a stop after a recovery, can leave stale. The
+// label is written only if it still has the value read with node, so a label that another
+// component wrote or removed since then stays.
 func (r *FaultRemediationReconciler) reconcilePartialRecoveryLabel(
 	ctx context.Context,
 	nodeName string,
@@ -714,7 +717,8 @@ func (r *FaultRemediationReconciler) reconcilePartialRecoveryLabel(
 		return nil
 	}
 
-	nodeModified, err := r.Config.StateManager.UpdateNVSentinelStateNodeLabel(ctx, nodeName, targetLabel, false)
+	nodeModified, err := r.Config.StateManager.UpdateNVSentinelStateNodeLabelIfMatch(ctx, nodeName, targetLabel,
+		statemanager.NVSentinelStateLabelValue(currentNodeStateLabel(node)))
 	if err != nil {
 		slog.WarnContext(ctx, "Partial recovery label recompute reported an error",
 			"node", nodeName,
@@ -1699,12 +1703,7 @@ func (r *FaultRemediationReconciler) closeStaleEquivalentEventBatch(
 			continue
 		}
 
-		statusUpdate := datastore.HealthEventStatus{
-			FaultRemediated: &remediated,
-		}
-		if remediated {
-			statusUpdate.LastRemediationTimestamp = timestamppb.New(now)
-		}
+		statusUpdate := staleEquivalentEventStatus(parsedEvent, remediated, now)
 
 		if err := healthEventStore.UpdateHealthEventStatus(ctx, documentID, statusUpdate); err != nil {
 			return fmt.Errorf("failed to close stale equivalent event %s for node %s: %w",
@@ -1714,10 +1713,28 @@ func (r *FaultRemediationReconciler) closeStaleEquivalentEventBatch(
 		slog.InfoContext(ctx, "Closed stale equivalent remediation event",
 			"node", nodeName,
 			"eventID", documentID,
-			"remediated", remediated)
+			"remediated", *statusUpdate.FaultRemediated)
 	}
 
 	return nil
+}
+
+// staleEquivalentEventStatus returns the terminal status that the session cleanup writes for an
+// event. An event with a recorded stop stays not remediated, as in handleCancellationEvent, even
+// when the session ends with a recovery.
+func staleEquivalentEventStatus(
+	event model.HealthEventWithStatus,
+	remediated bool,
+	now time.Time,
+) datastore.HealthEventStatus {
+	remediated = remediated && !event.HealthEventStatus.GetRemediationDecision().GetStopped()
+
+	status := datastore.HealthEventStatus{FaultRemediated: &remediated}
+	if remediated {
+		status.LastRemediationTimestamp = timestamppb.New(now)
+	}
+
+	return status
 }
 
 // groupConfigMatchesAny reports whether the event's effective remediation group

@@ -175,10 +175,10 @@ func (r *FaultRemediationReconciler) readNodeForRuleSets(
 }
 
 // executeStop carries out a recorded stop. As for an event that gets a CR, the quarantine must
-// still hold the event, and the log collector runs first, unless an earlier stop of the session
-// already ran it. The label moves for the stop (see markRemediationStopped), and the event is
-// closed as not remediated. The stop records no remediation attempt. A failed write leaves the
-// event open, and the retry restores the stop.
+// still hold the event, and the log collector runs first, unless the node already reads
+// remediation-stopped (see runLogCollectorForStop). The label moves for the stop (see
+// markRemediationStopped), and the event is closed as not remediated. The stop records no
+// remediation attempt. A failed write leaves the event open, and the retry restores the stop.
 func (r *FaultRemediationReconciler) executeStop(
 	ctx context.Context,
 	healthEventWithStatus *events.HealthEventDoc,
@@ -230,10 +230,11 @@ func (r *FaultRemediationReconciler) executeStop(
 }
 
 // runLogCollectorForStop runs the log collector for a stop, unless the node already reads
-// remediation-stopped. An earlier stop of the session ran the collector before it set that label.
-// Nothing remediates a stopped node, so its fault can keep firing, and a collector for each new
-// event only adds one Job per event, as tryStopIfAlreadyCapped describes for a capped group. A
-// failed read runs the collector.
+// remediation-stopped. Nothing remediates a stopped node, so its fault can keep firing, and a
+// collector for each new event only adds one Job per event, as tryStopIfAlreadyCapped describes
+// for a capped group. A partial recovery can set the label while the Job of this event still
+// runs. That Job finishes on its own, but its result is not counted in the log collector metrics.
+// A failed read runs the collector.
 func (r *FaultRemediationReconciler) runLogCollectorForStop(
 	ctx context.Context,
 	healthEventWithStatus *events.HealthEventDoc,

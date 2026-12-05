@@ -115,8 +115,10 @@ func TestPartialRecoveryRecomputesWithStoppedEvents(t *testing.T) {
 			cfg := ReconcilerConfig{
 				RemediationClient: &MockK8sClient{annotationManagerOverride: mockAnnotationManager},
 				StateManager: &statemanager.MockStateManager{
-					UpdateNVSentinelStateNodeLabelFn: func(_ context.Context, _ string,
-						newStateLabelValue statemanager.NVSentinelStateLabelValue, _ bool) (bool, error) {
+					UpdateNVSentinelStateNodeLabelIfMatchFn: func(_ context.Context, _ string,
+						newStateLabelValue statemanager.NVSentinelStateLabelValue,
+						expectedValues ...statemanager.NVSentinelStateLabelValue) (bool, error) {
+						assert.Equal(t, []statemanager.NVSentinelStateLabelValue{tt.currentLabel}, expectedValues)
 						targetLabels = append(targetLabels, newStateLabelValue)
 
 						return true, nil
