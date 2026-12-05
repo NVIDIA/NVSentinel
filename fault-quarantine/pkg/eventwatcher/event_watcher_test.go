@@ -661,6 +661,53 @@ func TestWatchEvents_StatusWriteFailsOnce_WritesTheStatusOfTheFirstCallback(t *t
 	assert.Equal(t, string(model.Quarantined), dbClient.updatedFields["healtheventstatus.nodequarantined"])
 }
 
+// A status write can be stored although its answer was lost. If a manual uncordon cancels the event
+// before the write is repeated, the repeat must leave the event cancelled.
+func TestWatchEvents_EventCancelledBeforeTheStatusWriteIsRepeated_IsNotWrittenAgain(t *testing.T) {
+	tests := []struct {
+		name        string
+		cancelled   int64
+		countErrs   []error
+		wantUpdates int
+		wantCounts  int
+	}{
+		{name: "the event was cancelled", cancelled: 1, wantUpdates: 1, wantCounts: 1},
+		{name: "the event was not cancelled", cancelled: 0, wantUpdates: 2, wantCounts: 1},
+		{name: "the first read of the event fails", cancelled: 1,
+			countErrs: []error{errors.New("database unavailable")}, wantUpdates: 1, wantCounts: 2},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			events := make(chan client.Event, 1)
+			events <- &clientEventStub{
+				document: storedHealthEvent("event-uuid"), eventID: "55", recordUUID: "event-uuid",
+				token: []byte("resume-token"),
+			}
+			close(events)
+
+			dbClient := &databaseClientStub{
+				updateErrs:  []error{errors.New("connection reset by peer")},
+				countResult: tt.cancelled,
+				countErrs:   tt.countErrs,
+			}
+			watcher := NewEventWatcher(&changeStreamWatcherStub{events: events}, dbClient, time.Minute,
+				&objectIDStoreStub{})
+			watcher.liveEventRetry = testLiveEventRetry
+
+			watcher.SetProcessEventCallback(func(context.Context, *model.HealthEventWithStatus) (*model.Status, error) {
+				status := model.Quarantined
+
+				return &status, nil
+			})
+
+			require.NoError(t, watcher.watchEvents(context.Background()))
+			assert.Equal(t, tt.wantUpdates, dbClient.updateCalls)
+			assert.Equal(t, tt.wantCounts, dbClient.countCalls)
+		})
+	}
+}
+
 // With a retry window of zero the watcher stops on the first failure.
 func TestWatchEvents_RetryWindowOfZero_StopsOnTheFirstFailure(t *testing.T) {
 	events := make(chan client.Event, 1)

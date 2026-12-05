@@ -778,18 +778,44 @@ func (w *EventWatcher) updateStatusWithLiveRetry(
 	recordUUID string,
 	status *model.Status,
 ) error {
-	for {
-		err := w.updateNodeQuarantineStatus(ctx, recordUUID, status)
-		if err == nil {
-			return nil
-		}
+	err := w.updateNodeQuarantineStatus(ctx, recordUUID, status)
 
+	for err != nil {
 		metrics.ProcessingErrors.WithLabelValues("update_quarantine_status_error").Inc()
 
 		if !retry.next(ctx, err) {
 			return err
 		}
+
+		err = w.repeatStatusWrite(ctx, recordUUID, status)
 	}
+
+	return nil
+}
+
+// repeatStatusWrite writes the status again unless the event was cancelled in the meantime. The
+// datastore can store a write and lose its answer, and a manual uncordon can then cancel the event
+// while the watcher waits. A second write would bring the cancelled event back as quarantined.
+func (w *EventWatcher) repeatStatusWrite(ctx context.Context, recordUUID string, status *model.Status) error {
+	filter := query.New().Build(query.And(
+		query.Eq("_id", recordUUID),
+		query.Eq("healtheventstatus.nodequarantined", string(model.Cancelled)),
+	))
+	limit := int64(1)
+
+	cancelled, err := w.databaseClient.CountDocuments(ctx, filter, &client.CountOptions{Limit: &limit})
+	if err != nil {
+		return fmt.Errorf("error reading the event before the status write is repeated: %w", err)
+	}
+
+	if cancelled > 0 {
+		slog.InfoContext(ctx, "Health event was cancelled while its status write was retried, leaving it cancelled",
+			"id", recordUUID)
+
+		return nil
+	}
+
+	return w.updateNodeQuarantineStatus(ctx, recordUUID, status)
 }
 
 func EmitNodeQuarantineDuration(status *model.Status, healthEventWithStatus *model.HealthEventWithStatus) {
