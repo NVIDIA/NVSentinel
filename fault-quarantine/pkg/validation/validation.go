@@ -287,14 +287,22 @@ var drainFinishedStates = map[statemanager.NVSentinelStateLabelValue]bool{
 
 // isSessionDrained reports whether an event of the quarantine session completed a full drain. An
 // event of the session that is gone, as after the MongoDB TTL or the PostgreSQL retention deleted
-// it, cannot show whether the node was drained. The node's state label then decides: a node whose
-// drain finished is validated, so it is not uncordoned without its tests; a node still draining is
-// not, so the tests do not run next to its pods.
+// it, cannot show whether the node was drained. The node's state label then decides, when it can
+// show a full drain (labelShowsFullDrain): a node whose drain finished is validated, so it is not
+// uncordoned without its tests; a node still draining is not, so the tests do not run next to its
+// pods.
 func (c *ValidationClient) isSessionDrained(ctx context.Context, nodeName string,
 	events []*protos.HealthEvent) (bool, error) {
 	isDrained, err := drain.IsNodeDrained(ctx, c.healthEventStore, nodeName, events, "", nil,
 		c.partialDrainEnabled)
 	if errors.Is(err, drain.ErrHealthEventNotFound) {
+		if reason := labelCannotShowFullDrain(c.partialDrainEnabled, events); reason != "" {
+			slog.InfoContext(ctx, "An event of the quarantine session is no longer in the datastore, and the node "+
+				"state cannot show a full drain; skipping validation", "node", nodeName, "reason", reason, "error", err)
+
+			return false, nil
+		}
+
 		return c.nodeStateShowsDrainFinished(ctx, nodeName, err)
 	}
 
@@ -303,6 +311,23 @@ func (c *ValidationClient) isSessionDrained(ctx context.Context, nodeName string
 	}
 
 	return isDrained, nil
+}
+
+// labelCannotShowFullDrain returns why the node's state label cannot show a full drain of the
+// session, or "" when it can. node-drainer also sets drain-succeeded after a partial drain, and
+// after a drain that DrainOverrides.Skip skipped, and neither drains the rest of the node.
+func labelCannotShowFullDrain(partialDrainEnabled bool, events []*protos.HealthEvent) string {
+	if partialDrainEnabled {
+		return "partial drain is enabled"
+	}
+
+	for _, event := range events {
+		if event.GetDrainOverrides().GetSkip() {
+			return "an event of the session skipped its drain"
+		}
+	}
+
+	return ""
 }
 
 // nodeStateShowsDrainFinished reports whether the node's state label shows a finished drain. It

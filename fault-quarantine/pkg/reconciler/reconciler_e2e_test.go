@@ -2112,16 +2112,22 @@ func TestE2E_ValidationRequestCreatedWhenEarlierEventNoLongerInStore(t *testing.
 // PostgreSQL retention deleted them, nothing in the store shows whether the node was drained. The
 // node's state label decides: a node whose drain finished is validated, and stays unschedulable
 // until the tests pass; a node still draining is not, so the tests do not run next to its pods.
+// The label counts only when it can show a full drain: not with partial drain enabled, and not
+// when an event of the session skipped its drain, as node-drainer sets drain-succeeded then too.
 func TestE2E_ValidationWhenNoEventIsLeftInStoreFollowsTheNodeState(t *testing.T) {
 	for _, tt := range []struct {
-		name      string
-		state     statemanager.NVSentinelStateLabelValue
-		validated bool
+		name                string
+		state               statemanager.NVSentinelStateLabelValue
+		partialDrainEnabled bool
+		skipDrain           bool
+		validated           bool
 	}{
 		{name: "drain finished", state: statemanager.DrainSucceededLabelValue, validated: true},
 		{name: "remediation failed after the drain", state: statemanager.RemediationFailedLabelValue, validated: true},
 		{name: "still draining", state: statemanager.DrainingLabelValue},
 		{name: "drain failed", state: statemanager.DrainFailedLabelValue},
+		{name: "partial drain enabled", state: statemanager.DrainSucceededLabelValue, partialDrainEnabled: true},
+		{name: "an event skipped its drain", state: statemanager.DrainSucceededLabelValue, skipDrain: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(e2eTestContext, 20*time.Second)
@@ -2161,6 +2167,8 @@ func TestE2E_ValidationWhenNoEventIsLeftInStoreFollowsTheNodeState(t *testing.T)
 				}),
 			}
 
+			tomlConfig.Validation.PartialDrainEnabled = tt.partialDrainEnabled
+
 			r, mockWatcher, getStatus, _ := setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{
 				TomlConfig: tomlConfig,
 				HealthEventStore: &mockHealthEventStore{
@@ -2174,15 +2182,28 @@ func TestE2E_ValidationWhenNoEventIsLeftInStoreFollowsTheNodeState(t *testing.T)
 				},
 			})
 
-			mockWatcher.EventsChan <- &TestEvent{Data: createHealthEventBSON(
+			unhealthyBSON := createHealthEventBSON(
 				generateTestID(), nodeName, "GpuXidError", false, true,
 				[]*protos.Entity{{EntityType: "GPU", EntityValue: "0"}}, model.StatusInProgress,
-			)}
+			)
+			if tt.skipDrain {
+				unhealthyBSON["fullDocument"].(datastore.Event)["healthevent"].(datastore.Event)["drainoverrides"] =
+					datastore.Event{"skip": true}
+			}
+
+			mockWatcher.EventsChan <- &TestEvent{Data: unhealthyBSON}
 			require.Eventually(t, func() bool {
 				node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 				return err == nil && node.Spec.Unschedulable &&
 					node.Annotations[common.QuarantineValidationHealthEventAnnotationKey] != ""
 			}, eventuallyTimeout, eventuallyPollInterval, "Node should be quarantined with a validation annotation")
+
+			if tt.skipDrain {
+				node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+				require.NoError(t, err)
+				require.Contains(t, node.Annotations[common.QuarantineValidationHealthEventAnnotationKey],
+					`"drainOverrides":{"skip":true}`, "the session records that the event skipped its drain")
+			}
 
 			t.Logf("node-drainer and fault-remediation move the node to %s", tt.state)
 			require.Eventually(t, func() bool {
