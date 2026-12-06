@@ -236,7 +236,7 @@ sum(rate(platform_connector_auth_violations_total{reason=~"node_mismatch|token_i
 
 ### Prometheus Connector Metrics
 
-Every health monitor publishes through the platform connector, so this one metric covers `gpu-health-monitor`, `syslog-health-monitor`, `nic-health-monitor`, `csp-health-monitor`, `kubernetes-object-monitor` and `health-events-analyzer` without per-monitor instrumentation. Enable it with `platformConnector.promConnector.enabled` (default `false`, like the other optional connectors).
+Every health monitor publishes through the platform connector, so this one metric covers `gpu-health-monitor`, `syslog-health-monitor`, `nic-health-monitor`, `nvhv-health-monitor`, `csp-health-monitor`, `kubernetes-object-monitor` and `health-events-analyzer` without per-monitor instrumentation. Enable it with `platformConnector.promConnector.enabled` (default `false`, like the other optional connectors).
 
 | Metric Name | Type | Labels | Description |
 |------------|------|--------|-------------|

@@ -46,14 +46,14 @@ nvhv-health-monitor:
         memory: 1Gi
 ```
 
-Neither NVSentinel nor NVHV publishes an NVHV image. Build one from a pinned NVHV release, v0.4.1 or later, push it to a registry that your nodes can pull from, and set it in `nvhv.image`. The image must run `health-validation serve` and carry the native libraries that its checks load. The image that NVHV's own build produces (see NVHV's [integration guide](https://github.com/dsx-ai-factory/health-validation/blob/main/docs/integration.md)) lacks two of them, so your image must add:
+Neither NVSentinel nor NVHV publishes an NVHV image. Build one from a pinned NVHV commit, [`ed4bab1`](https://github.com/dsx-ai-factory/health-validation/commit/ed4bab1) or later, push it to a registry that your nodes can pull from, and set it in `nvhv.image`. The image must run `health-validation serve` and carry the native libraries that its checks load. The image that NVHV's own build produces (see NVHV's [integration guide](https://github.com/dsx-ai-factory/health-validation/blob/main/docs/integration.md)) lacks two of them, so your image must add:
 
 - `journalctl` from systemd 236 or later. See [Journal Host Paths](#journal-host-paths).
 - the DCGM 4 client library (`libdcgm.so.4`), matching the version of the DCGM hostengine. See [DCGM Configuration](#dcgm-configuration).
 
 The chart fails to render without `nvhv.image.repository` and `nvhv.image.tag`. The chart runs NVHV as `health-validation serve` on `127.0.0.1:<port>`. NVHV listens only on loopback, so only the monitor in the same pod can call it, except in the `external-hostengine` DCGM mode: the pod then uses the host network, so processes on the node and other pods on the host network can also reach the port. The default `securityContext` runs NVHV as root, because the journal files are owned by root, with every capability dropped and the `RuntimeDefault` seccomp profile. See [Journal Host Paths](#journal-host-paths).
 
-The chart starts NVHV with `--cadence=CONTINUOUS`, so NVHV runs only the checks meant for normal operation. Its prolog checks, meant for the start of a job, do not run: `gpu_compute_apps`, `gpu_power_limit` and `gpu_sensor_throttle`. They expect an idle node, and `gpu_compute_apps` fails `CRITICAL` whenever a workload uses a GPU.
+The chart starts NVHV with `--cadence=CONTINUOUS`, so NVHV runs only its continuous checks.
 
 NVHV is a native sidecar: an init container with `restartPolicy: Always`, so Kubernetes restarts it on its own. It has no startup probe, so the monitor starts at once, and its first polls fail until NVHV listens. This raises no health event unless it lasts longer than `unreachableThreshold`.
 
@@ -85,7 +85,7 @@ nvhv-health-monitor:
 ```
 
 - `unreachableThreshold` is how long calls to NVHV can keep failing before the monitor sends `NVHVUnreachable`. A short failure, such as an NVHV restart, sends no health event.
-- `collectionFailureThreshold` is how long the checks of one category, such as Xid or GPU, can keep failing to collect their data, while NVHV answers, before the monitor sends `NVHV<KIND>CollectionFailure`. While `NVHVUnreachable` is raised, the monitor raises no collection failure.
+- `collectionFailureThreshold` is how long a check of one category, such as Xid or GPU, can keep failing to collect its data, while NVHV answers, before the monitor sends `NVHV<KIND>CollectionFailure`. While `NVHVUnreachable` is raised, the monitor raises no collection failure.
 
 ### Processing Strategy
 
@@ -178,7 +178,7 @@ The host directories that hold the systemd journal. NVHV reads Xid lines from th
 
 ## DCGM Configuration
 
-The GPU power, power-limit, pstate, throttle and NVLink fabric checks of NVHV read DCGM. NVHV connects to a running DCGM hostengine (`nv-hostengine`), and never starts DCGM itself.
+The GPU power-draw, performance-state and NVLink fabric checks of NVHV read DCGM. NVHV connects to a running DCGM hostengine (`nv-hostengine`), and never starts DCGM itself.
 
 The chart takes the hostengine address from `global.dcgm`, the DCGM settings of NVSentinel, and sets it in the `HV_DCGM_ADDRESS` environment variable of the `nvhv` container. The value is an ordered, comma-separated list of `host:port` entries, and NVHV uses the first that answers. Each address that does not answer adds about 5 seconds to each new DCGM connection of NVHV.
 
@@ -189,7 +189,7 @@ The chart takes the hostengine address from `global.dcgm`, the DCGM settings of 
 | `embedded-mode` | Not set | No. NVHV has no hostengine to reach |
 | Any other value | | No. The chart fails to render |
 
-In `embedded-mode`, and in `operator-service` mode with `global.dcgm.enabled: false`, the chart passes NVHV a configuration file (`--config`) that disables its continuous DCGM checks: `gpu_average_power_draw`, `gpu_performance_state` and `nvlink_fabric`. Its other two DCGM checks, `gpu_power_limit` and `gpu_sensor_throttle`, are prolog checks that never run (see [NVHV Sidecar](#nvhv-sidecar)). NVHV reports them as skipped, and the monitor sends no collection failure for them.
+In `embedded-mode`, and in `operator-service` mode with `global.dcgm.enabled: false`, the chart passes NVHV a configuration file (`--config`) that disables its continuous DCGM checks: `gpu_average_power_draw`, `gpu_performance_state` and `nvlink_fabric`.
 
 In `external-hostengine` mode, the pod uses the host network (`hostNetwork: true`, `dnsPolicy: ClusterFirstWithHostNet`). Thus:
 
@@ -197,4 +197,4 @@ In `external-hostengine` mode, the pod uses the host network (`hostNetwork: true
 - the GPU health monitor cannot run in the same cluster: it also runs on the host network in this mode and binds the same metrics port. The chart fails to render while both `global.gpuHealthMonitor.enabled` and `global.nvhvHealthMonitor.enabled` are `true`.
 - with `publishTo: deployment`, the network policy of the deployment platform connector admits every source on its gRPC port. See [Platform Connectors](./platform-connectors.md).
 
-`HV_DCGM_ADDRESS` needs NVHV v0.4.1 or later. An older release ignores it and connects only to `localhost`. The image also needs `libdcgm.so.4`, matching the version of the hostengine. Without it, the DCGM checks fail to collect.
+`HV_DCGM_ADDRESS` needs NVHV commit [`ed4bab1`](https://github.com/dsx-ai-factory/health-validation/commit/ed4bab1) or later. The image also needs `libdcgm.so.4`, matching the version of the hostengine. Without it, the DCGM checks fail to collect.

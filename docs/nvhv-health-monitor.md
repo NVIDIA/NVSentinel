@@ -8,20 +8,12 @@ The monitor runs NVHV as a sidecar in its own pod, one pod on each GPU node. Eve
 
 The module is disabled by default. When you enable it, its health events use the `STORE_ONLY` processing strategy by default. Thus, NVSentinel records and exports the faults that NVHV finds, but does not act on them.
 
-The NVHV integration is in its initial phase: checks and fault detection through NVHV are still being added. So its health events start in `STORE_ONLY` mode, which lets you review what NVHV reports before NVSentinel acts on it.
-
-### Why Do You Need This?
-
-- **One place for the checks.** NVHV owns the checks and their thresholds. NVSentinel reports what NVHV finds.
-- **New checks need no monitor change.** When a new NVHV release adds a check, this monitor reports it without a code change.
-- **Visible outages.** If NVHV stops answering, or a kind of check cannot read its data, the monitor reports it as a health event. Thus, a node where no check runs does not look healthy.
-
 ## How It Works
 
 ```mermaid
 flowchart LR
   subgraph POD["GPU node: one pod, two containers"]
-    MON["nvhv-health-monitor"]
+    MON["NVHV Health Monitor"]
     NVHV["NVHV sidecar<br/>(loopback only)"]
     MON -- "gRPC Evaluate, every poll" --> NVHV
   end
@@ -29,12 +21,12 @@ flowchart LR
 ```
 
 1. **Poll.** Every poll interval (default 15 seconds), the monitor calls the `Evaluate` API of NVHV on loopback and gets one verdict for the node.
-2. **Read the Xid window.** Each request asks NVHV to read the Xid lines of the host journal since the end of the last window that the monitor read. The window moves forward only after the Xid checks ran and the health events of the poll were delivered. Thus, no Xid line is skipped: a window whose Xid checks did not run, or whose health events were not delivered, is read again as part of the next one. The monitor publishes a fault only once, even when its Xid line is read again. The position is saved in the state file, so a restarted monitor continues from it.
+2. **Read the Xid window.** Each request asks NVHV to read the Xid lines of the host journal since the end of the last window that the monitor read. The window moves forward only after the Xid checks ran and the health events of the poll were delivered or rejected for good. Thus, no Xid line is skipped: a window whose Xid checks did not run, or whose health events were not delivered, is read again as part of the next one. The monitor publishes a fault only once, even when its Xid line is read again. The position is saved in the state file, so a restarted monitor continues from it.
 3. **Turn results into faults.** A result whose check ran and whose severity is `CRITICAL`, `WARNING` or `INFO` is a fault. A skipped result, an `UNKNOWN` result and a result whose data could not be collected are not faults.
 4. **Publish what is new.** The monitor publishes a fault when it is new, or when its severity or recommended action changed. It does not publish the same fault again at every poll. A `PASS` of the same check and entity ends the record of a fault. Thus, if the fault comes back later, the monitor publishes it again.
-5. **Report outages.** If NVHV does not answer for longer than `unreachableThreshold`, or a kind of check keeps failing to collect its data for longer than `collectionFailureThreshold`, the monitor sends an outage event, and a healthy event when it ends. Both thresholds are 5 minutes by default; set them in the chart values (see [Outage Thresholds](./configuration/nvhv-health-monitor.md#outage-thresholds)).
+5. **Report outages.** If NVHV does not answer for longer than `unreachableThreshold`, or a kind of check keeps failing to collect its data for longer than `collectionFailureThreshold`, the monitor sends an outage event, and a healthy event when it ends. Both thresholds are 5 minutes by default; set them in the Helm values (see [Outage Thresholds](./configuration/nvhv-health-monitor.md#outage-thresholds)).
 
-The monitor publishes the faults of one poll as one batch. It updates its record of reported faults only after the platform connector accepted the batch. If publishing fails, the next poll computes the faults again against the same record.
+The monitor publishes the faults of one poll as one batch. It updates its record of reported faults only after Platform Connectors accepted the batch. If publishing fails, the next poll computes the faults again against the same record. A batch that Platform Connectors rejects for good, for example an invalid batch, is not sent again: the monitor records its faults as reported and moves the Xid window on.
 
 ## Health Events
 
@@ -51,7 +43,7 @@ The monitor publishes the faults of one poll as one batch. It updates its record
 | `message` | The messages of the result, joined with `; ` |
 | `recommendedAction` | From the first remediation action of the result: `reset_gpu` → `COMPONENT_RESET`, `restart_os` → `RESTART_VM`, any other action → `CONTACT_SUPPORT`. `NONE` when the operational state is `monitor` or the result has no action |
 | `entitiesImpacted` | The GPU UUIDs in the affected entities of the result (`GPU_UUID`), and every PCI address among its observed values (`PCI`) |
-| `processingStrategy` | The chart value `processingStrategy` (default `STORE_ONLY`) |
+| `processingStrategy` | The Helm value `processingStrategy` (default `STORE_ONLY`) |
 
 Faults get no healthy event. When a check passes again, the monitor only forgets the fault. Thus, use `EXECUTE_REMEDIATION` only if something else clears the node conditions and cordons that these health events cause.
 
@@ -60,7 +52,7 @@ Faults get no healthy event. When a check passes again, the monitor only forgets
 | Check name | Raised when | Cleared when |
 |------------|-------------|--------------|
 | `NVHVUnreachable` | Calls to NVHV fail for longer than `unreachableThreshold` (default 5 minutes). A verdict schema that does not match the monitor also counts | NVHV answers again |
-| `NVHV<KIND>CollectionFailure`, for example `NVHVXIDCollectionFailure` | The checks of one category keep failing to collect their data for longer than `collectionFailureThreshold` (default 5 minutes), while NVHV answers | A check of that category runs again |
+| `NVHV<KIND>CollectionFailure`, for example `NVHVXIDCollectionFailure` | At least one check of a category keeps failing to collect its data for longer than `collectionFailureThreshold` (default 5 minutes), while NVHV answers | No check of that category fails to collect, and at least one check of that category is evaluated (not skipped or `UNKNOWN`) |
 
 Outage events are node-level: `componentClass` is `Node`, `isFatal` is `true`, `recommendedAction` is `CONTACT_SUPPORT`, and `entitiesImpacted` is empty. The healthy event has the same check name, with `isHealthy: true`, `isFatal: false` and `recommendedAction: NONE`.
 
@@ -90,7 +82,7 @@ Before you enable the module, read [Known Limitations](#known-limitations).
 
 ## Prerequisites
 
-- An NVHV image that you build from NVHV v0.4.1 or later, and that runs `health-validation serve`. Neither NVSentinel nor NVHV publishes one. The image that NVHV's own build produces lacks two things, so your image must add them:
+- An NVHV image that you build from NVHV commit [`ed4bab1`](https://github.com/dsx-ai-factory/health-validation/commit/ed4bab1) or later, and that runs `health-validation serve`. Neither NVSentinel nor NVHV publishes one. The image that NVHV's own build produces lacks two things, so your image must add them:
   - `journalctl` from systemd 236 or later. NVHV runs it to read Xid lines from the host journal, so it must read the journal files of the nodes' systemd: build the image on a base that is not older than the operating system of the nodes.
   - the DCGM 4 client library (`libdcgm.so.4`), matching the version of the DCGM hostengine. NVHV's DCGM checks need it.
 - GPU access for NVHV, so that it can read GPUs through NVML. Either:
@@ -107,7 +99,7 @@ Before you enable the module, read [Known Limitations](#known-limitations).
   - `embedded-mode`: not supported. NVHV has no hostengine to reach, so the chart disables its DCGM checks.
 
   Where NVHV reaches no hostengine, for example with a wrong address or a missing `libdcgm.so.4`, its DCGM checks fail to collect. After `collectionFailureThreshold`, the monitor raises `NVHVGPUCollectionFailure` and `NVHVNVLINKCollectionFailure` on every such node, and keeps them raised. Other checks, such as Xid detection, are not affected.
-- **Only continuous checks run.** The chart starts NVHV with `--cadence=CONTINUOUS`, so NVHV runs only the checks meant for normal operation. Its checks meant for the start of a job (`gpu_compute_apps`, `gpu_power_limit` and `gpu_sensor_throttle`) do not run: they expect an idle node, and `gpu_compute_apps` fails `CRITICAL` whenever a workload uses a GPU.
+- **Only continuous checks run.** The chart starts NVHV with `--cadence=CONTINUOUS`, so NVHV runs only its continuous checks.
 - **Faults get no healthy event.** The monitor sends an unhealthy event when a fault is new or changes, but never a healthy event for it. When the check passes again, the monitor only drops the fault from its record, so that it publishes the fault again if it comes back. See [Faults](#faults). With the default `STORE_ONLY`, this has no effect on the node. With `EXECUTE_REMEDIATION`:
   - A fatal fault (`CRITICAL`) sets a node condition, and the bundled Fault Quarantine ruleset cordons the node.
   - Fault Quarantine uncordons a node only after the checks that quarantined it report healthy again. This monitor never reports that, so the node stays cordoned even after the fault is fixed and the check passes again. The node condition also stays as last reported.
@@ -136,7 +128,7 @@ When checks cannot read their data, the monitor reports it separately for each k
 - `NVHVXIDCollectionFailure`: the Xid checks cannot read the host journal.
 - `NVHVGPUCollectionFailure` and `NVHVNVLINKCollectionFailure`: the GPU and NVLink checks cannot read their data, for example because NVHV reaches no DCGM hostengine.
 
-The other kinds of check keep running and reporting faults meanwhile. Each collection failure gets a healthy event when its checks read their data again.
+The other kinds of check keep running and reporting faults meanwhile. Each collection failure gets a healthy event once no check of its category fails to collect and one of its checks runs. Thus, one failing check keeps it raised, even while the other checks of its category pass. For example, `nvlink_fabric` reads DCGM, so without a hostengine `NVHVNVLINKCollectionFailure` stays raised although the other NVLink checks pass.
 
 ## Fault Quarantine Ruleset
 
