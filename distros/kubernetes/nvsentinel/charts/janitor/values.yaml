@@ -166,6 +166,8 @@ config:
       # Manual mode for this controller alone. Inherits config.manualMode when not set,
       # so set it only to differ from the global value.
       # manualMode: true
+      # Inherits config.requireNodeOutOfService when not set.
+      # requireNodeOutOfService: false
     
     # Terminate node controller configuration
     terminateNode:
@@ -177,6 +179,8 @@ config:
       # Manual mode for this controller alone. Inherits config.manualMode when not set,
       # so set it only to differ from the global value.
       # manualMode: true
+      # Inherits config.requireNodeOutOfService when not set.
+      # requireNodeOutOfService: false
 
     # GPU reset controller configuration
     gpuReset:
@@ -186,6 +190,8 @@ config:
       # Manual mode for this controller alone. Inherits config.manualMode when not set,
       # so set it only to differ from the global value.
       # manualMode: true
+      # Inherits config.requireNodeOutOfService when not set.
+      # requireNodeOutOfService: false
       serviceManager:
         name: "gpu-operator"
         # Namespace of the GPU Operator operands. Empty uses the built-in
