@@ -57,7 +57,7 @@ Then diagnose the DCGM source that the mode uses:
 
 - **`operator-service`** — continue to step 3. The DCGM pod and the DCGM service are the dependency.
 - **`external-hostengine`** — skip step 3. No DCGM pod exists. Instead, examine the externally managed `nv-hostengine` on the node. Confirm that the GPU Health Monitor pod has `hostNetwork: true`, so that `localhost` resolves in the host network namespace.
-- **`embedded-mode`** — skip step 3. The hostengine runs in the GPU Health Monitor container. Thus, a connectivity failure shows a problem with the GPU and driver access of the container itself. Confirm that `runtimeClassName` names the NVIDIA RuntimeClass of the cluster. Also confirm that the container is privileged.
+- **`embedded-mode`** — skip step 3. The hostengine runs in the GPU Health Monitor container. Thus, a connectivity failure shows a problem with the GPU and driver access of the container itself. Confirm that the container is privileged. If `global.gpuDraEnabled` is false, confirm that `runtimeClassName` names the NVIDIA RuntimeClass of the cluster. If `global.gpuDraEnabled` is true, confirm that the DRA claim of the pod is allocated, as in [Test DCGM Connectivity](#4-test-dcgm-connectivity).
 
 ### 3. Verify DCGM Pod Running (operator-service only)
 
@@ -91,7 +91,7 @@ dcgmi discovery -l --host localhost:5555                      # external-hosteng
 In `embedded-mode`, the GPU Health Monitor starts the hostengine in-process and exposes it on the pod-local loopback. Thus, `dcgmi` in this pod reaches that same engine. A failure here is node-local and not a broken network hop. But the failure alone does not show which part failed. There are two possible causes:
 
 - The hostengine did not start.
-- The hostengine started, but it cannot reach the GPUs, because the driver, the RuntimeClass or the container runtime does not give the pod device access.
+- The hostengine started, but it cannot reach the GPUs, because the driver, the RuntimeClass, the DRA claim or the container runtime does not give the pod device access.
 
 The checks that follow separate the two causes.
 
@@ -111,7 +111,9 @@ If DCGM commands fail, check the items for your mode:
   ```
 
 - **`external-hostengine`** — `nv-hostengine` runs on the node and listens on the configured port. The GPU Health Monitor pod has `hostNetwork: true`. A host firewall does not block the port.
-- **`embedded-mode`** — `runtimeClassName` names the NVIDIA RuntimeClass of the cluster. The container is privileged. `nvidia-smi -L` in the pod lists the GPUs. Without GPU and driver injection, the embedded engine cannot start.
+- **`embedded-mode`** — the container is privileged. `nvidia-smi -L` in the pod lists the GPUs. Without GPU and driver injection, the embedded engine cannot start. Then check the GPU access path:
+  - If `global.gpuDraEnabled` is false, `runtimeClassName` names the NVIDIA RuntimeClass of the cluster.
+  - If `global.gpuDraEnabled` is true, `kubectl get resourceclaims -n nvsentinel` shows the GPU Health Monitor claim of the node as `allocated,reserved`. The namespace has the label `resource.kubernetes.io/admin-access=true`. If the pod stays `Pending`, examine its events. A node without `gpu.nvidia.com` devices, for example a node with static MIG, cannot allocate the claim.
 
 If `dcgmi` works but the GPU Health Monitor still logs `Duplicate key passed to function` or `Max limit reached for the object`, go to [Stale DCGM Field Groups](#stale-dcgm-field-groups).
 
@@ -136,15 +138,15 @@ Compare the GPU Health Monitor pods with the GPU nodes:
 # Nodes running a monitor pod
 kubectl get pods -n nvsentinel -l app.kubernetes.io/name=gpu-health-monitor -o wide
 
-# Nodes carrying the version label the monitor DaemonSets select on
+# Nodes carrying the version label the monitor DaemonSet selects on
 kubectl get nodes -L nvsentinel.dgxc.nvidia.com/dcgm.version
 ```
 
-Every GPU node needs `nvsentinel.dgxc.nvidia.com/dcgm.version` set to `3.x` or `4.x`. The GPU Health Monitor DaemonSets select nodes by this label in all three source modes. Thus, an unlabeled node is never a scheduling target. The DaemonSet stays healthy and reports no error, because Kubernetes never places a pod there that can fail.
+Every GPU node needs `nvsentinel.dgxc.nvidia.com/dcgm.version` set to `4.x`. The GPU Health Monitor DaemonSet selects nodes by this label in all three source modes. Thus, an unlabeled node or a node labeled `3.x` is never a scheduling target. The DaemonSet stays healthy and reports no error, because Kubernetes never places a pod there that can fail. If a node has the `3.x` label, see [GPU Health Monitor: DCGM 3.x Support Removal](../deprecations/gpu-health-monitor-dcgm-3-support-removal.md).
 
 The mode that you run decides whether a missing label is a bug or an expected setup step:
 
-- **`operator-service`** — labeler sets the label from the version in the GPU Operator DCGM pod image. A missing label means that labeler was not able to read a usable DCGM pod for that node. This is not the same as an absent pod. Do the checks in this order:
+- **`operator-service`** — `nvidia-labeler` sets the label from the version in the GPU Operator DCGM pod image. A missing label means that `nvidia-labeler` was not able to read a usable DCGM pod for that node. This is not the same as an absent pod. Do the checks in this order:
 
   ```bash
   # Is a DCGM pod scheduled on the node, and is it Ready?
@@ -153,13 +155,13 @@ The mode that you run decides whether a missing label is a bug or an expected se
   # Has the node completed DCGM bootstrap?
   kubectl get node {NODE_NAME} -o jsonpath='{.metadata.annotations.nvsentinel\.dgxc\.nvidia\.com/dcgm-bootstrap-completed}{"\n"}'
 
-  kubectl logs -n nvsentinel deployment/labeler | grep -i dcgm
+  kubectl logs -n nvsentinel deployment/nvidia-labeler | grep -i dcgm
   ```
 
-  `requireDCGMReadyForBootstrap` defaults to `true`. Thus, on a node that bootstraps for the first time, labeler does not set the label until the DCGM pod reports Ready. A pod that is stuck in `Running` but is not Ready causes exactly this symptom. After labeler writes the bootstrap annotation, it sets the label regardless of later readiness. See [labeler](../labeler.md).
-- **`external-hostengine` and `embedded-mode`** — there is no DCGM pod. Thus, labeler cannot get the version, and it never creates the label. You must supply the label. See [DCGM Version Node Label](../configuration/gpu-health-monitor.md#dcgm-version-node-label).
+  `requireDCGMReadyForBootstrap` defaults to `true`. Thus, on a node that bootstraps for the first time, `nvidia-labeler` does not set the label until the DCGM pod reports Ready. A pod that is stuck in `Running` but is not Ready causes exactly this symptom. After `nvidia-labeler` writes the bootstrap annotation, it sets the label regardless of later readiness. See [labeler](../labeler.md).
+- **`external-hostengine` and `embedded-mode`** — there is no DCGM pod. Thus, `nvidia-labeler` cannot get the version, and it never creates the label. You must supply the label. See [DCGM Version Node Label](../configuration/gpu-health-monitor.md#dcgm-version-node-label).
 
-Also make sure that the node does not have the opt-out label. Labeler removes its detection labels from a node that has the label `nvsentinel.dgxc.nvidia.com/managed=false`:
+Also make sure that the node does not have the opt-out label. `nvidia-labeler` removes its detection labels from a node that has the label `nvsentinel.dgxc.nvidia.com/managed=false`:
 
 ```bash
 kubectl get node {NODE_NAME} -o jsonpath='{.metadata.labels}' | tr ',' '\n' | grep -E "managed|dcgm.version"

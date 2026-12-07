@@ -19,7 +19,9 @@ package tests
 
 import (
 	"context"
+	"fmt"
 	"testing"
+	"time"
 
 	"tests/helpers"
 
@@ -298,10 +300,24 @@ func TestCircuitBreakerCursorCreateSkipsAccumulatedEvents(t *testing.T) {
 
 		// Send event while CB is TRIPPED - this will accumulate in datastore
 		t.Logf("Sending event for node %s while CB is TRIPPED (should accumulate)", testCtx.NodeName)
+		// The message is unique per run, so an event stored by an earlier run on the same node
+		// cannot satisfy the wait below.
+		accumulatedMessage := fmt.Sprintf("Accumulated event while CB tripped %d", time.Now().UnixNano())
 		event := helpers.NewHealthEvent(testCtx.NodeName).
 			WithErrorCode("79").
-			WithMessage("Accumulated event while CB tripped")
+			WithMessage(accumulatedMessage)
 		helpers.SendHealthEvent(newCtx, t, event)
+
+		// The node-local platform connector replies before it stores the event. If the CREATE
+		// restart below opened its change stream first, the event would arrive as a new event.
+		client, err := c.NewClient()
+		require.NoError(t, err)
+
+		t.Log("Waiting for the accumulated event to be stored before the CREATE reset")
+		require.Eventually(t, func() bool {
+			return helpers.HealthEventStored(newCtx, t, client.RESTConfig(), client, testCtx.NodeName,
+				accumulatedMessage)
+		}, helpers.EventuallyWaitTimeout, helpers.WaitInterval, "the accumulated event was never stored")
 
 		return newCtx
 	})

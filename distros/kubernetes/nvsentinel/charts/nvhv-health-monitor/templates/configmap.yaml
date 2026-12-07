@@ -1,0 +1,32 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+{{- if (include "nvhv-health-monitor.dcgm" . | fromYaml).disabled }}
+# NVHV configuration when it has no DCGM hostengine to reach (embedded-mode, or
+# operator-service with global.dcgm.enabled false): its continuous DCGM checks
+# are disabled, so they are skipped instead of failing to collect on every
+# node.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "nvhv-health-monitor.fullname" . }}-config
+  labels:
+    {{- include "nvhv-health-monitor.labels" . | nindent 4 }}
+data:
+  config.yaml: |
+    disabled_checks:
+      - gpu_average_power_draw
+      - gpu_performance_state
+      - nvlink_fabric
+{{- end }}

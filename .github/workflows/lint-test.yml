@@ -139,6 +139,7 @@ jobs:
           - component: kubernetes-object-monitor
           - component: nvcre-certification-monitor
           - component: nic-health-monitor
+          - component: nvhv-health-monitor
           - component: slurm-drain-monitor
           - component: gpu-health-monitor
             install_dcgm: 'true'
@@ -206,6 +207,7 @@ jobs:
           - health-events-analyzer
           - fault-quarantine
           - labeler
+          - nvidia-labeler
           - metadata-collector
           - pod-device-mapper
           - node-drainer

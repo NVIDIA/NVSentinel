@@ -53,9 +53,11 @@ class FakeEventProcessorInTest(dcgm.types.CallbackInterface):
         health_details: dict[str, dcgm.types.HealthDetails],
         gpu_ids: list[int],
         switch_ids: list[int] | None = None,
+        gpu_identities: dict[int, dcgm.types.GpuIdentity] | None = None,
     ) -> None:
         self.health_details = health_details
         self.switch_ids = switch_ids
+        self.gpu_identities = gpu_identities
 
     def dcgm_connectivity_failed(self) -> bool:
         self.connectivity_failed_called = True
@@ -185,7 +187,8 @@ class TestDCGMHealthChecks:
 
         assert watcher._thermal_margin_enabled is False
         dcgm_group.health.Set.assert_called_once_with(dcgm_structs.DCGM_HEALTH_WATCH_ALL & ~0x2000 & ~0x1000)
-        dcgm_group.samples.WatchFields.assert_not_called()
+        # Only the GPU identity fields are watched, not the thermal margin field.
+        assert watcher._field_group.fieldIds == [dcgm_fields.DCGM_FI_DEV_UUID, dcgm_fields.DCGM_FI_DEV_PCI_BUSID]
 
     def test_unsupported_power_brake_field_is_disabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """No clocks-event-reasons field in this DCGM build → monitor disables itself."""
@@ -765,7 +768,7 @@ class TestDCGMHealthChecks:
         observed: list[str] = []
 
         class OrderedProcessor(FakeEventProcessorInTest):
-            def health_event_occurred(self, health_details, gpu_ids, switch_ids=None):
+            def health_event_occurred(self, health_details, gpu_ids, switch_ids=None, gpu_identities=None):
                 name = health_details["name"]
                 if name == "first":
                     first_started.set()
@@ -1606,19 +1609,13 @@ class TestDCGMHealthChecks:
         mock_handle.assert_not_called()
         mock_run_server.assert_not_called()
 
-    def test_dcgm_3_server_run_compatibility_fallback(self, monkeypatch):
-        engine_run = MagicMock(return_value=0)
-        check_return = MagicMock()
-        agent = MagicMock(spec=["dcgmFP"])
-        agent.dcgmFP.return_value = engine_run
+    def test_run_dcgm_server_listens_on_tcp(self, monkeypatch):
+        agent = MagicMock(spec=["dcgmServerRun"])
         monkeypatch.setattr(dcgm, "dcgm_agent", agent)
-        monkeypatch.setattr(dcgm.dcgm_structs, "_dcgmCheckReturn", check_return, raising=False)
 
         dcgm._run_dcgm_server(5555, "127.0.0.1")
 
-        agent.dcgmFP.assert_called_once_with("dcgmEngineRun")
-        engine_run.assert_called_once_with(5555, b"127.0.0.1", dcgm.DCGM_CONNECTION_TYPE_TCP)
-        check_return.assert_called_once_with(0)
+        agent.dcgmServerRun.assert_called_once_with(5555, "127.0.0.1", dcgm.DCGM_CONNECTION_TYPE_TCP)
 
     @patch("gpu_health_monitor.dcgm_watcher.dcgm.pydcgm.DcgmHandle")
     def test_remote_mode_connects_to_addr(self, mock_handle):
@@ -2880,3 +2877,20 @@ def test_remote_handle_raises_when_no_address_connects(mock_handle):
     )
     with pytest.raises(RuntimeError, match="Unable to connect to any DCGM address: a:5555.*b:5555"):
         watcher._create_dcgm_handle()
+
+
+@pytest.mark.parametrize(
+    "defined, expected",
+    [
+        pytest.param({"DCGM_FI_DEV_UUID": 54, "DCGM_FI_DEV_PCI_BUSID": 57}, (54, 57), id="old-names-only"),
+        pytest.param({"DCGM_FI_DEV_GPU_UUID": 54, "DCGM_FI_DEV_PCI_BUS_ID": 57}, (54, 57), id="new-names-only"),
+        pytest.param({"DCGM_FI_DEV_UUID": 54}, None, id="pci-field-missing"),
+        pytest.param({}, None, id="no-names"),
+    ],
+)
+def test_gpu_identity_field_ids_accepts_old_and_new_field_names(
+    monkeypatch: pytest.MonkeyPatch, defined: dict[str, int], expected: tuple[int, int] | None
+) -> None:
+    monkeypatch.setattr(dcgm, "dcgm_fields", SimpleNamespace(**defined))
+
+    assert dcgm._gpu_identity_field_ids() == expected

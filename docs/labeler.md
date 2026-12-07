@@ -17,7 +17,7 @@ Different clusters have different GPU software configurations:
 The Labeler lets NVSentinel adapt automatically:
 
 - **No per-cluster configuration**: Deploy the same Helm chart everywhere.
-- **Automatic component selection**: Health monitors automatically use the correct DCGM API version.
+- **Automatic component selection**: Health monitors run only on nodes where their DCGM version matches.
 - **Runtime adaptation**: Components use different behavior for Kata Containers and for the standard runtime.
 - **Self-healing**: The Labeler updates labels automatically when the infrastructure changes.
 
@@ -25,19 +25,22 @@ Without the Labeler, you must configure NVSentinel components manually and diffe
 
 ## How It Works
 
-The Labeler runs as a deployment in the cluster:
+The Labeler runs as two Deployments in the cluster. `nvidia-labeler` writes the DCGM and driver labels:
 
 1. Watches DCGM and NVIDIA driver pods with Kubernetes informers.
 2. When pods start on a node, examines the container images to get the versions.
 3. Updates node labels with the detected versions.
-4. Watches node labels to detect the Kata Container runtime.
-5. Optionally evaluates the configured device-count classes, and labels the current and expected GPU or NIC counts.
-6. NVSentinel components read these labels and configure themselves accordingly.
-7. Keeps the labels synchronized continuously as the infrastructure changes.
+
+`labeler` writes the vendor-neutral labels. It does not read pods:
+
+1. Watches node labels to detect the Kata Container runtime.
+2. Optionally evaluates the configured device-count classes, and labels the current and expected GPU or NIC counts.
+
+NVSentinel components read these labels and configure themselves accordingly. Both Deployments keep the labels synchronized continuously as the infrastructure changes.
 
 For example:
 
-- GPU Health Monitor uses the DCGM version label to select the correct DCGM API version
+- GPU Health Monitor runs only on nodes where the DCGM version label is `4.x`
 - Syslog Health Monitor uses the Kata label to adjust log collection methods
 - Components automatically adapt without manual reconfiguration
 
@@ -79,13 +82,15 @@ The Labeler applies these labels to nodes:
 
 This label shows the major version of DCGM that runs on the node.
 
+GPU Health Monitor runs only on nodes labelled `4.x`. DCGM 3.x is end-of-life, so a node labelled `3.x` runs no GPU Health Monitor pod.
+
 ### Driver Installed
 
 **Label**: `nvsentinel.dgxc.nvidia.com/driver.installed`
 
 **Values**: `true` or `false`
 
-This label shows whether the NVIDIA driver is installed on the node. To detect drivers, the Labeler watches for these pods:
+This label shows whether the NVIDIA driver is installed on the node. To detect drivers, `nvidia-labeler` watches for these pods:
 
 - `nvidia-driver-daemonset` pods (GPU Operator managed)
 - `nvidia-driver-installer` pods in `kube-system` (GKE managed)
