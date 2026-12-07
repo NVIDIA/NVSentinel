@@ -729,7 +729,8 @@ With `certProvider: user-supplied`, you supply the webhook certificate and the C
 3. Give the chart the Secret name and the PEM certificate of the CA:
 
    ```bash
-   helm upgrade --install nvsentinel <chart> -n nvsentinel \
+   helm upgrade --install nvsentinel <chart> -n nvsentinel --reuse-values \
+     --set global.preflight.enabled=true \
      --set preflight.webhook.certProvider=user-supplied \
      --set preflight.webhook.userSuppliedCert.secretName=preflight-webhook-user-tls \
      --set-file preflight.webhook.userSuppliedCert.caCert=ca.crt
@@ -748,10 +749,12 @@ If the new certificate has a different CA, keep both CAs trusted during the chan
 1. Run `helm upgrade` with both the old and the new CA in `caCert`:
 
    ```bash
-   cat old-ca.crt new-ca.crt > both-ca.crt
+   { cat old-ca.crt; echo; cat new-ca.crt; } > both-ca.crt
    helm upgrade nvsentinel <chart> -n nvsentinel --reuse-values \
      --set-file preflight.webhook.userSuppliedCert.caCert=both-ca.crt
    ```
+
+   Wait at least one minute before the next step. Each API server takes a few seconds to load the new webhook configuration.
 
 2. Replace the certificate and key in the Secret with the ones that the new CA signed:
 
@@ -760,7 +763,15 @@ If the new certificate has a different CA, keep both CAs trusted during the chan
      --dry-run=client -o yaml | kubectl apply -f -
    ```
 
-3. Check that every preflight pod logged `Updated current TLS certificate` after the change.
+3. Restart preflight, so that every pod loads the new certificate, and wait for the rollout:
+
+   ```bash
+   kubectl rollout restart deployment/preflight -n nvsentinel
+   kubectl rollout status deployment/preflight -n nvsentinel
+   ```
+
+   Preflight also reloads the certificate without a restart, but a log line is not proof that a pod serves the new certificate. A container that restarted before the Secret change reached its files logs `Updated current TLS certificate` for the old certificate too.
+
 4. Run `helm upgrade` with only the new CA in `caCert`:
 
    ```bash
@@ -790,7 +801,7 @@ To switch from `cert-manager` or `openshift-service-ca` without rejected pods, f
 3. Switch to `user-supplied` with that Secret. Put the old CA and your new CA in `caCert`:
 
    ```bash
-   cat old-ca.crt new-ca.crt > both-ca.crt
+   { cat old-ca.crt; echo; cat new-ca.crt; } > both-ca.crt
    helm upgrade nvsentinel <chart> -n nvsentinel --reuse-values \
      --set preflight.webhook.certProvider=user-supplied \
      --set preflight.webhook.userSuppliedCert.secretName=preflight-webhook-user-tls \
@@ -802,7 +813,7 @@ To switch from `cert-manager` or `openshift-service-ca` without rejected pods, f
 
    On a release that uses server-side apply, such as one first installed with Helm 4, this upgrade fails with a conflict on the `caBundle` field. cert-manager or the OpenShift service CA still owns that field. Run the upgrade again with `--force-conflicts` to let Helm take ownership. The flag applies to every object in the upgrade, so use it only for this upgrade. Do not use it on a release that uses client-side apply, such as one first installed with Helm 3. Helm 4 rejects the flag there, and the upgrade succeeds without it.
 
-4. Replace the certificate in the Secret with yours, check that every pod loaded it, and remove the old CA from `caCert`. These are steps 2 to 4 of [Renew the certificate](#renew-the-certificate).
+4. Wait at least one minute, so that every API server trusts both CAs. Then replace the certificate in the Secret with yours, restart preflight, and remove the old CA from `caCert`. These are steps 2 to 4 of [Renew the certificate](#renew-the-certificate).
 
 cert-manager and the OpenShift service CA stop renewing the copied certificate after step 3, so finish the switch before it expires. After the switch, you can delete the old `preflight-webhook-tls` Secret.
 
