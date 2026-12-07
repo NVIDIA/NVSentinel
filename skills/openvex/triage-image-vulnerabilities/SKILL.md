@@ -39,13 +39,14 @@ A statement records that the vulnerability does not affect the image. Write one 
    ```bash
    docker run --rm -v "$PWD:/w" "anchore/grype:$(yq '.container_tools.grype' .versions.yaml)" \
      sbom:/w/IMAGE.cdx.json --only-fixed -o json=/w/IMAGE.json -o sarif=/w/IMAGE.sarif
-   jq -r '(.runs[0].tool.driver.rules // [])[] | select((.properties["security-severity"] | tonumber) >= 7) | .id' IMAGE.sarif > IMAGE.ids
-   jq -r --rawfile ids IMAGE.ids '($ids | split("\n")) as $k | (.matches // [])[]
-     | (.vulnerability.id + "-" + .artifact.name) as $id | select($k | index($id))
-     | [.vulnerability.id, .artifact.purl] | @tsv' IMAGE.json | sort -u
+   jq -r '(.runs[0].tool.driver.rules // [])[] | (.properties["security-severity"] | tonumber) as $s | select($s >= 7)
+     | [.id, (if $s >= 9 then "critical" else "high" end)] | @tsv' IMAGE.sarif > IMAGE.ids
+   jq -r --rawfile ids IMAGE.ids '($ids | split("\n") | map(select(length > 0) | split("\t") | {key: .[0], value: .[1]}) | from_entries) as $k
+     | (.matches // [])[] | $k[.vulnerability.id + "-" + .artifact.name] as $sev | select($sev)
+     | [.vulnerability.id, .artifact.purl, $sev] | @tsv' IMAGE.json | sort -u > IMAGE.findings
    ```
 
-   The commands list the vulnerability ID and the PURL of each critical and high finding, by its CVSS score, as `scan.sh` counts them. A package can match at more than one version, so check each PURL. The PURLs are the same as in an image scan. Grype does not apply `.openvex.json` to an SBOM, so leave out each finding that a statement already covers by vulnerability, image and PURL.
+   `IMAGE.findings` has one line for each critical and high finding: the vulnerability ID, the PURL and the severity from the CVSS score, as `scan.sh` counts them. A package can match at more than one version, so check each PURL. The PURLs are the same as in an image scan. Grype does not apply `.openvex.json` to an SBOM, so leave out each finding that a statement already covers by vulnerability, image and PURL. For the counts of steps 7 and 8, count the lines of `IMAGE.findings` by severity: all of them for the count without the document, and those that no statement covers for the count with it.
 
    The SBOM gives the findings, not the evidence. Step 4 still needs the image. If you cannot get the image, keep its findings that need a new statement open, and list them in the output.
 
