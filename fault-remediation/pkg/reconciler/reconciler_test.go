@@ -1969,6 +1969,27 @@ func TestCloseStaleEquivalentEvents(t *testing.T) {
 			unexpectedUpdates: []string{"event-contact-support"},
 		},
 		{
+			name:   "UnQuarantined keeps a stopped equivalent event not remediated",
+			status: model.UnQuarantined,
+			// A rule set stopped event-stopped, and the stop has not closed it yet, for example
+			// while its log collector runs. The end of the session must not mark it remediated,
+			// as handleCancellationEvent does not for the event it handles.
+			state: &annotation.RemediationStateAnnotation{
+				EquivalenceGroups: map[string]annotation.EquivalenceGroupState{
+					"restart": {MaintenanceCR: "maintenance-test-node-event-a", ActionName: "RESTART_BM"},
+				},
+			},
+			rawEvents: []datastore.Event{
+				testRawHealthEvent("event-a", nodeName, protos.RecommendedAction_RESTART_BM),
+				testRawStoppedHealthEvent("event-stopped", nodeName, protos.RecommendedAction_RESTART_BM),
+			},
+			expectedUpdates: map[string]bool{
+				"event-a":       true,
+				"event-stopped": false,
+			},
+			expectTimestamp: true,
+		},
+		{
 			name:   "Cancelled closes equivalent restart events as not remediated",
 			status: model.Cancelled,
 			// Cancelled is the external/manual cancellation path, for example someone
@@ -2036,7 +2057,7 @@ func TestCloseStaleEquivalentEvents(t *testing.T) {
 				assert.True(t, ok, "expected update for %s", id)
 				assert.NotNil(t, status.FaultRemediated)
 				assert.Equal(t, expectedRemediated, *status.FaultRemediated)
-				if tt.expectTimestamp {
+				if tt.expectTimestamp && expectedRemediated {
 					assert.NotNil(t, status.LastRemediationTimestamp)
 				} else {
 					assert.Nil(t, status.LastRemediationTimestamp)
@@ -2419,7 +2440,7 @@ func TestHandleCancellationEvent_StateLabelOwnership_ClearsOnlyFaultRemediationL
 			}
 
 			result, err := r.handleCancellationEvent(
-				ctx, nodeName, model.UnQuarantined, mockWatcher, eventWithToken, mockStore)
+				ctx, nodeName, model.UnQuarantined, mockWatcher, eventWithToken, mockStore, false)
 
 			assert.NoError(t, err)
 			assert.True(t, result.IsZero())
@@ -2453,10 +2474,13 @@ func TestPartialRecoveryRecomputesLabelToRemediationSucceeded(t *testing.T) {
 	cfg := ReconcilerConfig{
 		RemediationClient: &MockK8sClient{annotationManagerOverride: mockAnnotationManager},
 		StateManager: &statemanager.MockStateManager{
-			UpdateNVSentinelStateNodeLabelFn: func(_ context.Context, nodeName string,
-				newStateLabelValue statemanager.NVSentinelStateLabelValue, removeStateLabel bool) (bool, error) {
+			UpdateNVSentinelStateNodeLabelIfMatchFn: func(_ context.Context, nodeName string,
+				newStateLabelValue statemanager.NVSentinelStateLabelValue,
+				expectedValues ...statemanager.NVSentinelStateLabelValue) (bool, error) {
 				assert.Equal(t, "test-node", nodeName)
-				assert.False(t, removeStateLabel)
+				assert.Equal(t, []statemanager.NVSentinelStateLabelValue{
+					statemanager.RemediationFailedLabelValue,
+				}, expectedValues)
 				targetLabels = append(targetLabels, newStateLabelValue)
 
 				// Moving away from remediation-failed is an intentional recompute and
@@ -2528,10 +2552,13 @@ func TestPartialRecoveryKeepsRemediationFailedWhenUnsupportedEventRemains(t *tes
 	cfg := ReconcilerConfig{
 		RemediationClient: &MockK8sClient{annotationManagerOverride: mockAnnotationManager},
 		StateManager: &statemanager.MockStateManager{
-			UpdateNVSentinelStateNodeLabelFn: func(_ context.Context, nodeName string,
-				newStateLabelValue statemanager.NVSentinelStateLabelValue, removeStateLabel bool) (bool, error) {
+			UpdateNVSentinelStateNodeLabelIfMatchFn: func(_ context.Context, nodeName string,
+				newStateLabelValue statemanager.NVSentinelStateLabelValue,
+				expectedValues ...statemanager.NVSentinelStateLabelValue) (bool, error) {
 				assert.Equal(t, "test-node", nodeName)
-				assert.False(t, removeStateLabel)
+				assert.Equal(t, []statemanager.NVSentinelStateLabelValue{
+					statemanager.RemediationFailedLabelValue,
+				}, expectedValues)
 				targetLabels = append(targetLabels, newStateLabelValue)
 
 				return false, nil
@@ -2610,8 +2637,8 @@ func TestPartialRecoveryLeavesLabelWhenNoActiveCoveringCR(t *testing.T) {
 			},
 		},
 		StateManager: &statemanager.MockStateManager{
-			UpdateNVSentinelStateNodeLabelFn: func(context.Context, string,
-				statemanager.NVSentinelStateLabelValue, bool) (bool, error) {
+			UpdateNVSentinelStateNodeLabelIfMatchFn: func(context.Context, string,
+				statemanager.NVSentinelStateLabelValue, ...statemanager.NVSentinelStateLabelValue) (bool, error) {
 				labelUpdateCalled = true
 
 				return true, nil
@@ -2692,10 +2719,13 @@ func TestPartialRecoveryRecomputesSucceededWhenCoveringCRInProgress(t *testing.T
 			},
 		},
 		StateManager: &statemanager.MockStateManager{
-			UpdateNVSentinelStateNodeLabelFn: func(_ context.Context, nodeName string,
-				newStateLabelValue statemanager.NVSentinelStateLabelValue, removeStateLabel bool) (bool, error) {
+			UpdateNVSentinelStateNodeLabelIfMatchFn: func(_ context.Context, nodeName string,
+				newStateLabelValue statemanager.NVSentinelStateLabelValue,
+				expectedValues ...statemanager.NVSentinelStateLabelValue) (bool, error) {
 				assert.Equal(t, "test-node", nodeName)
-				assert.False(t, removeStateLabel)
+				assert.Equal(t, []statemanager.NVSentinelStateLabelValue{
+					statemanager.RemediationFailedLabelValue,
+				}, expectedValues)
 				targetLabels = append(targetLabels, newStateLabelValue)
 
 				return true, nil
@@ -2769,8 +2799,8 @@ func TestPartialRecoveryLeavesLabelWhenCoveringCRCannotBeRead(t *testing.T) {
 			},
 		},
 		StateManager: &statemanager.MockStateManager{
-			UpdateNVSentinelStateNodeLabelFn: func(context.Context, string, statemanager.NVSentinelStateLabelValue,
-				bool) (bool, error) {
+			UpdateNVSentinelStateNodeLabelIfMatchFn: func(context.Context, string, statemanager.NVSentinelStateLabelValue,
+				...statemanager.NVSentinelStateLabelValue) (bool, error) {
 				t.Fatal("the node label must not change when the covering CR cannot be read")
 				return false, nil
 			},
@@ -2896,10 +2926,13 @@ func TestPartialRecoveryDowngradesStaleRemediationSucceeded(t *testing.T) {
 	cfg := ReconcilerConfig{
 		RemediationClient: &MockK8sClient{annotationManagerOverride: mockAnnotationManager},
 		StateManager: &statemanager.MockStateManager{
-			UpdateNVSentinelStateNodeLabelFn: func(_ context.Context, nodeName string,
-				newStateLabelValue statemanager.NVSentinelStateLabelValue, removeStateLabel bool) (bool, error) {
+			UpdateNVSentinelStateNodeLabelIfMatchFn: func(_ context.Context, nodeName string,
+				newStateLabelValue statemanager.NVSentinelStateLabelValue,
+				expectedValues ...statemanager.NVSentinelStateLabelValue) (bool, error) {
 				assert.Equal(t, "test-node", nodeName)
-				assert.False(t, removeStateLabel)
+				assert.Equal(t, []statemanager.NVSentinelStateLabelValue{
+					statemanager.RemediationSucceededLabelValue,
+				}, expectedValues)
 				targetLabels = append(targetLabels, newStateLabelValue)
 
 				return true, nil
@@ -2967,8 +3000,8 @@ func TestPartialRecoverySkipsRecomputeWhenLabelNotTerminal(t *testing.T) {
 	cfg := ReconcilerConfig{
 		RemediationClient: &MockK8sClient{annotationManagerOverride: mockAnnotationManager},
 		StateManager: &statemanager.MockStateManager{
-			UpdateNVSentinelStateNodeLabelFn: func(context.Context, string,
-				statemanager.NVSentinelStateLabelValue, bool) (bool, error) {
+			UpdateNVSentinelStateNodeLabelIfMatchFn: func(context.Context, string,
+				statemanager.NVSentinelStateLabelValue, ...statemanager.NVSentinelStateLabelValue) (bool, error) {
 				labelUpdateCalled = true
 
 				return true, nil
@@ -3107,6 +3140,17 @@ func testRawHealthEvent(id, nodeName string, action protos.RecommendedAction) da
 			},
 		},
 	}
+}
+
+// testRawStoppedHealthEvent returns testRawHealthEvent with a stop that a rule set recorded.
+func testRawStoppedHealthEvent(id, nodeName string, action protos.RecommendedAction) datastore.Event {
+	event := testRawHealthEvent(id, nodeName, action)
+	event["healtheventstatus"].(map[string]any)["remediationdecision"] = map[string]any{
+		"ruleset": "remediation-off",
+		"stopped": true,
+	}
+
+	return event
 }
 
 // TestLogCollectorOnlyCalledWhenShouldCreateCR verifies that log collector is only called
@@ -3487,7 +3531,7 @@ func TestDeletedNodeCancellationEventMarkedTerminal(t *testing.T) {
 	}
 
 	result, err := r.handleCancellationEvent(
-		ctx, nodeName, model.Cancelled, mockWatcher, eventWithToken, mockStore)
+		ctx, nodeName, model.Cancelled, mockWatcher, eventWithToken, mockStore, false)
 	assert.NoError(t, err)
 	assert.True(t, result.IsZero())
 	assert.True(t, updated, "expected faultRemediated=true to be written")
