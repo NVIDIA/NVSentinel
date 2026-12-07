@@ -102,7 +102,9 @@ A statement records that the vulnerability does not affect the image. Write one 
    gh workflow run "Weekly Image Scan" -R NVIDIA/NVSentinel --ref pull-request/<number>
    ```
 
-   The branch exists after the pull request is copied: at once for a trusted author, otherwise after a maintainer comments `/ok to test`. The run scans the images of the latest publish from `main` on the CI runners, so it also covers the images that are too large to scan locally. It does not scan other images, for example those of a release tag: check those with step 7. It files its results under that branch, so the alerts of `main` do not change. Each image shows 0 results in the run summary, except the findings that step 5 stopped on. Add the link of the run to the description of the pull request.
+   The branch exists after the pull request is copied: at once for a trusted author, otherwise after a maintainer comments `/ok to test`. The run scans the images of the latest publish from `main` on the CI runners, so it also covers the images that are too large to scan locally. It does not scan other images, for example those of a release tag: check those with step 7. It files its results under that branch, so the alerts of `main` do not change. In the run summary, the Critical and High columns of each image show 0, except the findings that step 5 stopped on. The summary also counts medium, low and unknown findings, so the total can be more than 0. Add the link of the run to the description of the pull request.
+
+   Running a workflow needs write access to `NVIDIA/NVSentinel`. Without it, ask a maintainer to run the command and to share the link of the run.
 
 ## Output
 
