@@ -15,7 +15,7 @@
         "userSuppliedCert": {
           "type": "object",
           "title": "User-supplied webhook certificate",
-          "description": "Used only when certProvider is \"secret\"",
+          "description": "Used only when certProvider is \"user-supplied\"",
           "properties": {
             "secretName": {
               "type": "string",
