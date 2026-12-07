@@ -148,6 +148,9 @@ PEM CA from webhook.userSuppliedCert.caCert, base64 encoded.
 {{- if not (contains "-----BEGIN CERTIFICATE-----" $ca) -}}
 {{- fail "webhook.userSuppliedCert.caCert must be the PEM certificate of the CA, not base64 encoded" -}}
 {{- end -}}
+{{- if contains "PRIVATE KEY-----" $ca -}}
+{{- fail "webhook.userSuppliedCert.caCert must hold only CA certificates, not a private key" -}}
+{{- end -}}
 {{- $ca | b64enc -}}
 {{- end }}
 

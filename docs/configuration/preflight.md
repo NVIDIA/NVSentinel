@@ -735,9 +735,58 @@ With `certProvider: user-supplied`, you supply the webhook certificate and the C
      --set-file preflight.webhook.userSuppliedCert.caCert=ca.crt
    ```
 
-The API server uses `caCert` to verify the webhook, so it must be the CA that signed the certificate in the Secret. The chart fails to render if the Secret name or the CA is missing.
+The API server uses `caCert` to verify the webhook, so it must hold the CA that signed the certificate in the Secret. It can hold more than one CA certificate, but never a private key. The chart fails to render if the Secret name or the CA is missing, or if `caCert` contains a private key.
 
-You renew the certificate yourself. When you replace the certificate and key in the Secret, preflight loads them without a restart. If the new certificate has a different CA, run `helm upgrade` with the new `caCert` first. Until the webhook configuration has the new CA, the API server cannot verify the webhook, and with `failurePolicy: Fail` it rejects the pods in the selected namespaces. To change the CA without downtime, put both the old and the new CA in `caCert`, then replace the certificate. Before you remove the old CA, check that every preflight pod serves the new certificate. Each pod logs `Updated current TLS certificate` when it loads it, which can take a minute or two after the Secret changes.
+#### Renew the certificate
+
+You renew the certificate yourself. Preflight loads a new certificate and key from the Secret without a restart. Each pod logs `Updated current TLS certificate` when it loads them, which can take a minute or two after the Secret changes.
+
+If the new certificate has the same CA, replace the certificate and key in the Secret. Nothing else changes.
+
+If the new certificate has a different CA, keep both CAs trusted during the change. The API server rejects the pods in the selected namespaces while preflight serves a certificate that `caCert` does not trust, because `failurePolicy` is `Fail` by default.
+
+1. Run `helm upgrade` with both the old and the new CA in `caCert`:
+
+   ```bash
+   cat old-ca.crt new-ca.crt > both-ca.crt
+   helm upgrade nvsentinel ... --set-file preflight.webhook.userSuppliedCert.caCert=both-ca.crt
+   ```
+
+2. Replace the certificate and key in the Secret with the ones that the new CA signed.
+3. Check that every preflight pod logged `Updated current TLS certificate` after the change.
+4. Run `helm upgrade` with only the new CA in `caCert`.
+
+#### Switch an existing install to user-supplied
+
+Switching from `cert-manager` or `openshift-service-ca` to `user-supplied` follows the same rule: trust both the old and the new CA until every preflight pod serves the new certificate. The preflight pods restart on the switch, because they mount a different Secret.
+
+1. Save the CA that the webhook trusts now:
+
+   ```bash
+   kubectl get mutatingwebhookconfiguration preflight \
+     -o jsonpath='{.webhooks[0].clientConfig.caBundle}' | base64 -d > old-ca.crt
+   ```
+
+2. Create the Secret with your certificate, as described above.
+3. Run `helm upgrade` with `certProvider: user-supplied` and both CAs in `caCert`:
+
+   ```bash
+   cat old-ca.crt ca.crt > both-ca.crt
+   helm upgrade nvsentinel ... \
+     --set preflight.webhook.certProvider=user-supplied \
+     --set preflight.webhook.userSuppliedCert.secretName=preflight-webhook-tls \
+     --set-file preflight.webhook.userSuppliedCert.caCert=both-ca.crt
+   ```
+
+   With Helm 4, add `--force-conflicts` to this one upgrade. Helm 4 uses server-side apply, and cert-manager or the OpenShift service CA still owns the `caBundle` field of the webhook configuration. Without the flag, the upgrade fails with a conflict on that field. The flag lets Helm take ownership. It applies to every object in the upgrade, so use it only for this switch. Later upgrades do not need it.
+
+4. Wait until the preflight rollout completes and every pod serves the new certificate:
+
+   ```bash
+   kubectl rollout status deployment/preflight -n nvsentinel
+   ```
+
+5. Run `helm upgrade` with only your CA in `caCert`.
 
 ## Object selector (pod-level filtering)
 

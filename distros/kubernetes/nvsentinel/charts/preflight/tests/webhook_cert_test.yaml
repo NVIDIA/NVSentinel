@@ -177,3 +177,35 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: webhook.userSuppliedCert.caCert must be the PEM certificate of the CA
+
+  - it: fails when the CA value includes a private key
+    set:
+      webhook.certProvider: user-supplied
+      webhook.userSuppliedCert.secretName: my-preflight-tls
+      webhook.userSuppliedCert.caCert: |
+        -----BEGIN CERTIFICATE-----
+        MIIBfakeCA
+        -----END CERTIFICATE-----
+        -----BEGIN EC PRIVATE KEY-----
+        MHcfakeKEY
+        -----END EC PRIVATE KEY-----
+    template: templates/mutatingwebhook.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: webhook.userSuppliedCert.caCert must hold only CA certificates, not a private key
+
+  - it: accepts a bundle of two CA certificates
+    set:
+      webhook.certProvider: user-supplied
+      webhook.userSuppliedCert.secretName: my-preflight-tls
+      webhook.userSuppliedCert.caCert: |
+        -----BEGIN CERTIFICATE-----
+        MIIBoldCA
+        -----END CERTIFICATE-----
+        -----BEGIN CERTIFICATE-----
+        MIIBnewCA
+        -----END CERTIFICATE-----
+    template: templates/mutatingwebhook.yaml
+    asserts:
+      - exists:
+          path: webhooks[0].clientConfig.caBundle
