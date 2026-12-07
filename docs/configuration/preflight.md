@@ -717,10 +717,9 @@ To use a certificate that you create, set it to `user-supplied`. The chart then 
 
 With `certProvider: user-supplied`, you supply the webhook certificate and the CA that signed it.
 
-1. Create a certificate for the webhook service. It must be valid for these DNS names, where `<fullname>` is the preflight service name (`preflight` by default) and `<namespace>` is the release namespace:
-   - `<fullname>`
-   - `<fullname>.<namespace>`
-   - `<fullname>.<namespace>.svc`
+1. Create a certificate for the webhook service. The API server connects to preflight at `<service>.<namespace>.svc`, so the certificate must list that name in its subject alternative names. With the default service name `preflight` and the release namespace `nvsentinel`, use these names:
+   - `preflight.nvsentinel.svc` (required)
+   - `preflight` and `preflight.nvsentinel` (optional, the short forms that the cert-manager certificate also contains)
 2. Put the certificate and its key in a Secret in the release namespace:
 
    ```bash

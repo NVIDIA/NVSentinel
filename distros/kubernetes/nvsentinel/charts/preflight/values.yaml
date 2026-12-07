@@ -107,8 +107,8 @@ webhook:
   # Used only when certProvider is "user-supplied".
   userSuppliedCert:
     # Name of a Secret in the release namespace with the keys tls.crt and
-    # tls.key. The certificate must be valid for the webhook service names:
-    # <fullname>, <fullname>.<namespace> and <fullname>.<namespace>.svc.
+    # tls.key. The API server connects to <service>.<namespace>.svc, so the
+    # certificate must list that name, for example preflight.nvsentinel.svc.
     secretName: ""
     # PEM certificate of the CA that signed tls.crt. The API server uses it to
     # verify the webhook.
