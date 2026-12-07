@@ -717,6 +717,8 @@ To use a certificate that you create, set it to `user-supplied`. The chart then 
 
 With `certProvider: user-supplied`, you supply the webhook certificate and the CA that signed it.
 
+The steps below are for a new install, or for a release where preflight is off. If preflight already runs with another provider, follow [Switch an existing install to user-supplied](#switch-an-existing-install-to-user-supplied) instead. That procedure keeps pods from being rejected during the change, and it fills the Secret with the current certificate first.
+
 1. Create a certificate for the webhook service. The API server connects to preflight at `<service>.<namespace>.svc`, so the certificate must list that name in its subject alternative names. With the default service name `preflight` and the release namespace `nvsentinel`, use these names:
    - `preflight.nvsentinel.svc` (required)
    - `preflight` and `preflight.nvsentinel` (optional, the short forms that the cert-manager certificate also contains)
@@ -726,10 +728,10 @@ With `certProvider: user-supplied`, you supply the webhook certificate and the C
    kubectl create secret tls preflight-webhook-user-tls -n nvsentinel --cert=tls.crt --key=tls.key
    ```
 
-3. Give the chart the Secret name and the PEM certificate of the CA. Use this command only when preflight does not run yet: on a new install, or on a release where preflight is off. If preflight already runs with another provider, follow [Switch an existing install to user-supplied](#switch-an-existing-install-to-user-supplied) instead, so that pods are not rejected during the change.
+3. Give the chart the Secret name and the PEM certificate of the CA:
 
    ```bash
-   helm upgrade --install nvsentinel <chart> -n nvsentinel --reuse-values \
+   helm upgrade --install nvsentinel <chart> -n nvsentinel --reset-then-reuse-values \
      --set global.preflight.enabled=true \
      --set preflight.webhook.certProvider=user-supplied \
      --set preflight.webhook.userSuppliedCert.secretName=preflight-webhook-user-tls \
@@ -744,13 +746,13 @@ You renew the certificate yourself. Preflight loads a new certificate and key fr
 
 If the new certificate has the same CA, replace the certificate and key in the Secret. Nothing else changes.
 
-If the new certificate has a different CA, keep both CAs trusted during the change. Each `helm upgrade` below changes only `caCert`. Keep the other values of the release, either with `--reuse-values` as shown, or by passing the same values file as before. Without them, the upgrade resets `certProvider` to `cert-manager`. The API server rejects the pods in the selected namespaces while preflight serves a certificate that `caCert` does not trust, because `failurePolicy` is `Fail` by default.
+If the new certificate has a different CA, keep both CAs trusted during the change. Each `helm upgrade` below changes only `caCert`. Keep the other values of the release, either with `--reset-then-reuse-values` as shown, or by passing the same values file as before. Without them, the upgrade resets `certProvider` to `cert-manager`. `--reset-then-reuse-values` also takes the defaults of a newer chart, which `--reuse-values` does not. The API server rejects the pods in the selected namespaces while preflight serves a certificate that `caCert` does not trust, because `failurePolicy` is `Fail` by default.
 
 1. Run `helm upgrade` with both the old and the new CA in `caCert`:
 
    ```bash
    { cat old-ca.crt; echo; cat new-ca.crt; } > both-ca.crt
-   helm upgrade nvsentinel <chart> -n nvsentinel --reuse-values \
+   helm upgrade nvsentinel <chart> -n nvsentinel --reset-then-reuse-values \
      --set-file preflight.webhook.userSuppliedCert.caCert=both-ca.crt
    ```
 
@@ -775,7 +777,7 @@ If the new certificate has a different CA, keep both CAs trusted during the chan
 4. Run `helm upgrade` with only the new CA in `caCert`:
 
    ```bash
-   helm upgrade nvsentinel <chart> -n nvsentinel --reuse-values \
+   helm upgrade nvsentinel <chart> -n nvsentinel --reset-then-reuse-values \
      --set-file preflight.webhook.userSuppliedCert.caCert=new-ca.crt
    ```
 
@@ -802,7 +804,7 @@ To switch from `cert-manager` or `openshift-service-ca` without rejected pods, f
 
    ```bash
    { cat old-ca.crt; echo; cat new-ca.crt; } > both-ca.crt
-   helm upgrade nvsentinel <chart> -n nvsentinel --reuse-values \
+   helm upgrade nvsentinel <chart> -n nvsentinel --reset-then-reuse-values \
      --set preflight.webhook.certProvider=user-supplied \
      --set preflight.webhook.userSuppliedCert.secretName=preflight-webhook-user-tls \
      --set-file preflight.webhook.userSuppliedCert.caCert=both-ca.crt
