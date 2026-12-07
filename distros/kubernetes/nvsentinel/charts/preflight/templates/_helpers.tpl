@@ -132,10 +132,11 @@ Secret and names it in webhook.secret.name.
 {{- end }}
 
 {{/*
-Returns "true" when cert-manager issues the webhook certificate.
+Returns "true" when cert-manager issues the webhook certificate. A missing
+certProvider (for example, set to null) means cert-manager, as before.
 */}}
 {{- define "preflight.certManager" -}}
-{{- if eq .Values.webhook.certProvider "cert-manager" }}true{{ end -}}
+{{- if eq (.Values.webhook.certProvider | default "cert-manager") "cert-manager" }}true{{ end -}}
 {{- end }}
 
 {{/*

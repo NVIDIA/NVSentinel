@@ -739,7 +739,7 @@ With `certProvider: secret`, you supply the webhook certificate and the CA that 
 
 The API server uses `caCert` to verify the webhook, so it must be the CA that signed the certificate in the Secret. The chart fails to render if the Secret name or the CA is missing.
 
-You renew the certificate yourself. When you replace the certificate and key in the Secret, preflight loads them without a restart. If the new certificate has a different CA, run `helm upgrade` with the new `caCert` first. Until the webhook configuration has the new CA, the API server cannot verify the webhook, and with `failurePolicy: Fail` it rejects the pods in the selected namespaces. To change the CA without downtime, put both the old and the new CA in `caCert`, replace the certificate, and then remove the old CA.
+You renew the certificate yourself. When you replace the certificate and key in the Secret, preflight loads them without a restart. If the new certificate has a different CA, run `helm upgrade` with the new `caCert` first. Until the webhook configuration has the new CA, the API server cannot verify the webhook, and with `failurePolicy: Fail` it rejects the pods in the selected namespaces. To change the CA without downtime, put both the old and the new CA in `caCert`, then replace the certificate. Before you remove the old CA, check that every preflight pod serves the new certificate. Each pod logs `Updated current TLS certificate` when it loads it, which can take a minute or two after the Secret changes.
 
 ## Object selector (pod-level filtering)
 

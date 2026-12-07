@@ -57,6 +57,38 @@ tests:
               secretName: preflight-webhook-tls
         template: templates/deployment.yaml
 
+  - it: uses cert-manager when certProvider is null
+    set:
+      webhook.certProvider: null
+    asserts:
+      - hasDocuments:
+          count: 1
+        template: templates/certificate.yaml
+      - hasDocuments:
+          count: 1
+        template: templates/ca-issuer.yaml
+      - equal:
+          path: metadata.annotations["cert-manager.io/inject-ca-from"]
+          value: nvsentinel/preflight-ca
+        template: templates/mutatingwebhook.yaml
+
+  - it: keeps a Secret name of only digits a string
+    set:
+      webhook.certProvider: secret
+      webhook.secret.name: "123"
+      webhook.secret.caCert: |
+        -----BEGIN CERTIFICATE-----
+        MIIBfakeCA
+        -----END CERTIFICATE-----
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: tls-certs
+            secret:
+              secretName: "123"
+        template: templates/deployment.yaml
+
   - it: uses the OpenShift service CA without cert-manager objects
     set:
       webhook.certProvider: openshift-service-ca
