@@ -66,6 +66,17 @@ var (
 		[]string{"action", labelNodeName},
 	)
 
+	// CurrentRemediationStoppedNodes is 1 while a node's state label is remediation-stopped.
+	// RemediationStoppedNodesGauge sets it from the live label and deletes the series when the
+	// label changes or the node is deleted, so a restart rebuilds it.
+	CurrentRemediationStoppedNodes = promauto.With(crmetrics.Registry).NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "fault_remediation_current_remediation_stopped_nodes",
+			Help: "Nodes whose state label is remediation-stopped. The series is absent for every other state.",
+		},
+		[]string{labelNodeName},
+	)
+
 	// Performance Metrics
 	EventHandlingDuration = promauto.With(crmetrics.Registry).NewHistogram(
 		prometheus.HistogramOpts{
