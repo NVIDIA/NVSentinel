@@ -380,17 +380,22 @@ platformConnector:
     maxRetries: 3
   postgresqlStore:
     clientCertMountPath: "/etc/ssl/client-certs"
+    retryWindow: 5m
 ```
 
 If a PostgreSQL client certificate is mounted, platform-connectors first runs a `fix-cert-permissions` init container. The reason is that the PostgreSQL client rejects a key file that is group-readable or world-readable. `mongodbStore.maxRetries` limits the retries of a failed store write before the store connector drops the health event.
 
-The store connector holds a failed batch and retries it before it takes the next batch. As a result, a newer batch cannot overtake a pending fault or recovery.
+On PostgreSQL, the store connector also retries until `postgresqlStore.retryWindow` has passed since the first attempt of the write. The default is `5m`. A write to a PostgreSQL that is down fails at once, so the 3 default retries end after about 3.5 seconds. The window keeps the write through a restart or a failover of PostgreSQL. A MongoDB write waits up to 5 minutes for a reachable server, so the window does not apply to MongoDB.
+
+If you omit `retryWindow` or set a zero duration, the default applies. Negative and invalid durations are rejected. Retry delays start at 500 milliseconds and double after each failure, up to a maximum of 3 seconds. If a write still fails when the connector has used its retries, the connector drops the batch and logs `Max retries exceeded, dropping health events permanently` at Error. `platform_connector_workqueue_retries_total_databaseStore` counts each retry.
+
+The store connector holds a failed batch and retries it before it takes the next batch. As a result, a newer batch cannot overtake a pending fault or recovery. Newer batches wait in memory while the connector retries. There is no persistent queue and no ingress memory limit.
 
 The datastore can reject a health event for its content, for example a check name that is longer than its PostgreSQL column. Such a health event gets the same answer on every attempt. The store connector does not retry it. It drops that health event, logs it at Error, and stores the health events after it in the batch.
 
-At shutdown, the loops get up to 10 seconds to finish before the datastore client closes. The store connector logs at Error each batch that it drops during a write. It logs the batches that are still in the queue when its loop stops as one Error line with their count. Shutdown does not wait for a connector that does not stop within 5 seconds after that. Shutdown then closes the connections and logs at Error the number of batches that the connector still holds.
+At shutdown, the loops get up to 10 seconds to finish before the datastore client closes, and `retryWindow` does not extend this time. The store connector logs at Error each batch that it drops during a write. It logs the batches that are still in the queue when its loop stops as one Error line with their count. Shutdown does not wait for a connector that does not stop within 5 seconds after that. Shutdown then closes the connections and logs at Error the number of batches that the connector still holds.
 
-The deployment platform connector does not use this queue. It writes each batch one time per request, so the retries above and `mongodbStore.maxRetries` do not apply there.
+The deployment platform connector does not use this queue. It writes each batch one time per request, so the retries above, `mongodbStore.maxRetries` and `postgresqlStore.retryWindow` do not apply there.
 
 To rotate certificates without a restart of the pods, see [Client Certificate Rotation](./README.md#client-certificate-rotation).
 

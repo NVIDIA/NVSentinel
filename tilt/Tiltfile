@@ -480,6 +480,17 @@ k8s_resource(
     objects=['certifications.nvcre.nvidia.com:customresourcedefinition']
 )
 
+# values-tilt.yaml enables custom drain in node-drainer for labelled nodes. Only the DrainRequest
+# CRD and the drain template are installed (no slinky-drainer controller). The custom drain
+# end-to-end test marks DrainRequest status complete itself.
+k8s_yaml('../plugins/slinky-drainer/config/crd/nvsentinel.nvidia.com_drainrequests.yaml')
+k8s_resource(
+    new_name='drain-request-crd',
+    objects=['drainrequests.nvsentinel.nvidia.com:customresourcedefinition']
+)
+
+k8s_yaml('./drain-template-configmap.yaml')
+
 k8s_resource(
     'nvcre-certification-monitor',
     resource_deps=['platform-connectors', 'nvcre-certification-crd']
@@ -545,9 +556,12 @@ k8s_resource(
     resource_deps=[datastore_resource, 'platform-connector-deployment' if use_pc_deployment else 'platform-connectors']
 )
 
+# The node-drainer pod mounts the drain template, so the ConfigMap is applied with the node-drainer
+# Deployment. node-drainer also checks at startup that the DrainRequest CRD exists.
 k8s_resource(
     'node-drainer',
-    resource_deps=[datastore_resource]
+    objects=['drain-template:configmap:nvsentinel'],
+    resource_deps=[datastore_resource, 'drain-request-crd']
 )
 
 k8s_resource(
