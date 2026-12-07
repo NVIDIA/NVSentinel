@@ -719,6 +719,15 @@ func scenarioWaitQuarantined(t *testing.T, s *nodeStoreScenario, node string) {
 	}, eventuallyTimeout, eventuallyPollInterval, "fault-quarantine must quarantine node %s", node)
 }
 
+// scenarioInSession reports whether session holds node: the Node has the cordon and the annotation, and the section
+// records the session as Quarantined. It uses no testing.T, so a condition function can call it.
+func scenarioInSession(s *nodeStoreScenario, node string, session int64) bool {
+	n, section := scenarioLiveNode(node), s.section(node)
+
+	return n != nil && n.Spec.Unschedulable && scenarioIsAnnotated(n) &&
+		section != nil && section.Session == session && section.State == v1alpha1.QuarantineStateQuarantined
+}
+
 // scenarioWaitReleased waits until fault-quarantine releases node: the Node has no cordon and no annotation, and
 // the section records Released.
 func scenarioWaitReleased(t *testing.T, s *nodeStoreScenario, node string) {

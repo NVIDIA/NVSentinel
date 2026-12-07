@@ -281,8 +281,10 @@ func TestNodeStoreLoop_TwoFaultsClearOneByOne_KeepsTheCordonThenReleases(t *test
 	assert.True(t, scenarioAnnotated(n, scenarioUnhealthy(node, gpu1...)))
 	assert.Equal(t, new(scenarioQuarantined(1, 0)), s.section(node))
 
+	// A release raises the report-again request to the Latest of its view.
 	s.apply(t, scenarioHealthy(node, gpu1...))
-	require.Eventually(t, scenarioSectionIs(s, node, scenarioReleased(1, 0)),
+	latest := scenarioSeq(t, s, node)
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioReleased(1, latest)),
 		eventuallyTimeout, eventuallyPollInterval, "the last clear releases the node")
 
 	n = getTestNode(ctx, t, node)
@@ -292,7 +294,7 @@ func TestNodeStoreLoop_TwoFaultsClearOneByOne_KeepsTheCordonThenReleases(t *test
 	verifyUnquarantineLabels(t, n)
 
 	s.apply(t, scenarioUnhealthy(node, gpu0...))
-	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(2, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(2, latest)),
 		eventuallyTimeout, eventuallyPollInterval, "the fault that opens again starts session 2")
 	assert.True(t, getTestNode(ctx, t, node).Spec.Unschedulable)
 	assert.ElementsMatch(t, scenarioFaultIDs(t, s, node), scenarioEntryIDs(node),
@@ -502,7 +504,7 @@ func TestNodeStoreLoop_FullDrainRecord_CreatesValidationRequestAndKeepsCordon(t 
 		protos.RecommendedAction_RUN_DCGMEUD.String())
 
 	s.apply(t, scenarioHealthy(node, gpu0...))
-	require.Eventually(t, scenarioSectionIs(s, node, scenarioReleased(1, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioReleased(1, scenarioSeq(t, s, node))),
 		eventuallyTimeout, eventuallyPollInterval, "the clear releases the session")
 
 	assert.Equal(t, [][]string{{"dcgm-diag-test"}}, listValidationRequestTests(ctx, t, node))

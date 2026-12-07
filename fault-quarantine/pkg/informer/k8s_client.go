@@ -252,8 +252,12 @@ func (c *FaultQuarantineClient) UpdateNode(ctx context.Context, nodeName string,
 	}
 	defer lock.Release(1)
 
-	mutate := updateFn
+	cached, mutate := c.cachedNodeForPatch(nodeName), updateFn
 	if uid, ok := ctx.Value(nodeUIDKey{}).(types.UID); ok {
+		if cached != nil && cached.UID != uid {
+			cached = nil // the cache can still hold an earlier Node, so the patcher reads the Node from the API server
+		}
+
 		mutate = func(node *v1.Node) error {
 			if node.UID != uid {
 				return fmt.Errorf("node %s has the UID %s, not %s: %w", nodeName, node.UID, uid, ErrNodeReplaced)
@@ -267,7 +271,7 @@ func (c *FaultQuarantineClient) UpdateNode(ctx context.Context, nodeName string,
 		ctx,
 		c.Clientset.CoreV1().Nodes(),
 		nodeName,
-		c.cachedNodeForPatch(nodeName),
+		cached,
 		mutate,
 	)
 	if err != nil {

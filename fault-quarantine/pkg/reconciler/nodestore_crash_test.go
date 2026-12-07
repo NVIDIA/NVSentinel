@@ -159,7 +159,7 @@ func TestNodeStoreLoop_CrashAfterValidationRequest_CreatesOneRequest(t *testing.
 
 	s.restart(t, nodeStoreOptions{TomlConfig: rules})
 
-	require.Eventually(t, scenarioSectionIs(s, node, scenarioReleased(1, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioReleased(1, scenarioSeq(t, s, node))),
 		eventuallyTimeout, eventuallyPollInterval, "the restart releases the node")
 
 	assert.Equal(t, [][]string{{"dcgm-diag-test"}}, listValidationRequestTests(ctx, t, node),

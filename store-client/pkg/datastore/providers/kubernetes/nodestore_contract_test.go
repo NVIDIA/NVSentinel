@@ -221,6 +221,11 @@ func contractRelease(cancelled bool) contractWriteFunc {
 	}
 }
 
+// contractReleaseReportAgain records a release with a report-again request.
+func contractReleaseReportAgain(ctx context.Context, store datastore.NodeStore, v *datastore.NodeView) error {
+	return store.RecordRelease(ctx, v, datastore.Release{ReportAgain: true})
+}
+
 func contractRequest(upTo datastore.OrderKey) contractWriteFunc {
 	return func(ctx context.Context, store datastore.NodeStore, v *datastore.NodeView) error {
 		return store.RequestReportAgain(ctx, v, upTo)
@@ -770,6 +775,9 @@ func TestRecordRelease_Sections_EndOrCancelTheSession(t *testing.T) {
 	contractRunWrites(t, []contractWrite{
 		{name: "holding session ends", seed: contractSection(2, v1alpha1.QuarantineStateQuarantined, 1),
 			write: contractRelease(false), want: contractSection(2, v1alpha1.QuarantineStateReleased, 1)},
+		{name: "holding session ends with a report-again request",
+			seed:  contractSection(2, v1alpha1.QuarantineStateQuarantined, 1),
+			write: contractReleaseReportAgain, want: contractSection(2, v1alpha1.QuarantineStateReleased, 3)},
 		{name: "holding session is cancelled", seed: contractSection(2, v1alpha1.QuarantineStateQuarantined, 1),
 			write: contractRelease(true), want: contractSection(2, v1alpha1.QuarantineStateCancelled, 3)},
 		{name: "dry-run session is cancelled", seed: contractSection(2, v1alpha1.QuarantineStateWouldQuarantine, 1),
@@ -880,8 +888,8 @@ func TestWrites_StaleView_ReturnErrViewChanged(t *testing.T) {
 }
 
 // Recheck reads the object from the API server. It accepts a view that only a write to a status section made older.
-// It returns ErrViewChanged after a write of the connector, a clear included, and for an object that is gone or that
-// the connector created again.
+// It returns ErrViewChanged after a write of the connector, a clear included, after a hand edit of spec that keeps
+// spec.seq, and for an object that is gone or that the connector created again.
 func TestRecheck_ConnectorWrites_ReturnErrViewChanged(t *testing.T) {
 	store := contractStore(t, testConfig)
 	contractWatch(t, store)
@@ -904,6 +912,11 @@ func TestRecheck_ConnectorWrites_ReturnErrViewChanged(t *testing.T) {
 		{name: "connector write of a clear", changed: true, change: func(t *testing.T, node string) {
 			w, _ := newTestWriter()
 			apply(t, w, 1, healthy(node, codes("a", "b", "c")))
+		}},
+		{name: "a hand edit of spec that keeps spec.seq", changed: true, change: func(t *testing.T, node string) {
+			object := get(t, node)
+			object.Spec.Checks = nil
+			require.NoError(t, testClient.Update(t.Context(), object))
 		}},
 		{name: "delete", changed: true, change: func(t *testing.T, node string) {
 			require.NoError(t, testClient.Delete(t.Context(), get(t, node)))

@@ -36,6 +36,7 @@ import (
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/config"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/informer"
+	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/metrics"
 	"github.com/nvidia/nvsentinel/store-client/api/v1alpha1"
 )
 
@@ -344,6 +345,17 @@ func TestNodeStoreLoop_NodeCreatedAgainDuringAnUpdate_NeverChangesTheNewNode(t *
 			}
 			before := section()
 
+			errorTypes := []string{"taint_and_cordon_error", "uncordon_error", "untaint_and_uncordon_error"}
+			errorCounts := func() []float64 {
+				counts := make([]float64, 0, len(errorTypes))
+				for _, errorType := range errorTypes {
+					counts = append(counts, getCounterVecValue(t, metrics.ProcessingErrors, errorType))
+				}
+
+				return counts
+			}
+			errorsBefore := errorCounts()
+
 			armed.Store(true)
 			s.apply(t, tt.update(node))
 			require.Eventually(t, createdAgain.Load, eventuallyTimeout, eventuallyPollInterval,
@@ -358,6 +370,7 @@ func TestNodeStoreLoop_NodeCreatedAgainDuringAnUpdate_NeverChangesTheNewNode(t *
 					section() != before
 			}, "fault-quarantine must not change the new Node with the faults of the earlier Node")
 			assert.Zero(t, retries.Load(), "the retry on the new Node sends no Node update")
+			assert.Equal(t, errorsBefore, errorCounts(), "a new Node with the same name counts no processing error")
 		})
 	}
 }
@@ -384,9 +397,9 @@ func scenarioCreateNodeAgain(t *testing.T, node string, cordoned bool) bool {
 	return true
 }
 
-// The cache of the NodeHealth objects lags. The fault of the node clears, and it opens again right before the release,
-// while the cache still shows it as cleared. The release reads the object from the API server first, so the node
-// stays cordoned, and session 1 goes on when the cache shows the fault again.
+// The cache of the NodeHealth objects lags. The fault of the node clears, and it opens again while the release pass
+// reads the Node, before the cache shows it. The release reads the object from the API server first, so the node stays
+// cordoned, and session 1 goes on when the cache shows the fault again.
 func TestNodeStoreLoop_FaultOpensAgainWhileTheCacheLags_KeepsTheNodeCordoned(t *testing.T) {
 	node := scenarioNode(t, "opens-again")
 	fault := scenarioUnhealthy(node)
@@ -401,10 +414,10 @@ func TestNodeStoreLoop_FaultOpensAgainWhileTheCacheLags_KeepsTheNodeCordoned(t *
 		gated := gate.wrap(next)
 
 		return scenarioRoundTripper(func(req *http.Request) (*http.Response, error) {
-			if req.Method == http.MethodGet && req.URL.Path == scenarioObjectPath(node) &&
-				armed.CompareAndSwap(true, false) {
-				// This runs in fault-quarantine, so it reports an error with t.Errorf. The new connection makes the
-				// writer write the fault again.
+			if req.Method == http.MethodGet && req.URL.Path == scenarioNodePath(node) &&
+				req.URL.Query().Get("watch") != "true" && armed.CompareAndSwap(true, false) {
+				// The release pass reads the Node from the API server. This runs in fault-quarantine, so it reports an
+				// error with t.Errorf. The new connection makes the writer write the fault again.
 				gate.pause()
 
 				_, err := s.writer.ApplyHealthEvents(e2eTestContext, s.conn.Add(1), []*protos.HealthEvent{fault})
@@ -427,20 +440,60 @@ func TestNodeStoreLoop_FaultOpensAgainWhileTheCacheLags_KeepsTheNodeCordoned(t *
 	armed.Store(true)
 	s.apply(t, scenarioHealthy(node))
 	require.Eventually(t, openedAgain.Load, eventuallyTimeout, eventuallyPollInterval,
-		"the fault opens again when the release reads the NodeHealth object")
+		"the fault opens again when the release pass reads the Node")
 
-	quarantined := func() bool {
-		n, section := scenarioLiveNode(node), s.section(node)
+	v, err := s.r.nodeStore.View(t.Context(), node)
+	require.NoError(t, err)
+	require.NotNil(t, v)
+	require.Empty(t, v.Faults, "the cache still shows the fault as cleared")
 
-		return n != nil && n.Spec.Unschedulable && scenarioIsAnnotated(n) &&
-			section != nil && section.Session == 1 && section.State == v1alpha1.QuarantineStateQuarantined
-	}
-	scenarioNever(t, func() bool { return !quarantined() },
+	scenarioNever(t, func() bool { return !scenarioInSession(s, node, 1) },
 		"the node must stay quarantined while the cache shows the fault as cleared")
 
 	gate.resume()
 	scenarioControl(t, s)
-	require.True(t, quarantined(), "session 1 must go on")
+	require.True(t, scenarioInSession(s, node, 1), "session 1 must go on")
+}
+
+// The release reads the NodeHealth object from the API server first. While that read fails, the node stays cordoned,
+// and each failure counts as a failed read of the object. The release goes on when the read works again.
+func TestNodeStoreLoop_ReleaseReadFails_KeepsTheNodeCordoned(t *testing.T) {
+	node := scenarioNode(t, "read-fails")
+
+	var (
+		failing atomic.Bool
+		failed  atomic.Int32
+	)
+
+	wrap := func(next http.RoundTripper) http.RoundTripper {
+		return scenarioRoundTripper(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodGet && req.URL.Path == scenarioObjectPath(node) && failing.Load() {
+				failed.Add(1)
+
+				return scenarioErrorResponse(req, http.StatusInternalServerError)
+			}
+
+			return next.RoundTrip(req)
+		})
+	}
+	s := startNodeStore(t, nodeStoreOptions{TomlConfig: scenarioRules(), Wrap: wrap})
+
+	s.apply(t, scenarioUnhealthy(node))
+	scenarioWaitQuarantined(t, s, node)
+
+	before := getCounterVecValue(t, metrics.ProcessingErrors, "unmarshal_error")
+
+	failing.Store(true)
+	s.apply(t, scenarioHealthy(node))
+	require.Eventually(t, func() bool { return failed.Load() > 0 }, eventuallyTimeout, eventuallyPollInterval,
+		"the release reads the NodeHealth object")
+	scenarioNever(t, func() bool { return !scenarioInSession(s, node, 1) },
+		"the node must stay quarantined while the read fails")
+	assert.Greater(t, getCounterVecValue(t, metrics.ProcessingErrors, "unmarshal_error"), before,
+		"a failed read of the object counts")
+
+	failing.Store(false)
+	scenarioWaitReleased(t, s, node)
 }
 
 // Two open faults share the PCI key and ask for two actions. An XID 48 whose GPU_UUID lookup failed names only the PCI
@@ -786,6 +839,82 @@ func TestNodeStoreLoop_LateCallbackOfAnEndedSession_NeverCancelsTheNextSession(t
 			scenarioNeverWrites(t, s, before)
 		})
 	}
+}
+
+// Two fault-quarantine pods run at once, as in a rollout. The operator takes session 1 over: an uncordon, then a cordon
+// again. Both Node watches lag, so pod A releases session 1 when the fault clears, and a repeat starts session 2. The
+// watch of the NodeHealth objects of pod B lags too. Pod B then gets the late uncordon of session 1 while its view
+// still shows session 1, so its cancel write fails on the old version. When its view catches up, the release has
+// raised the report-again request over session 1 in the object. So neither pod cancels session 2.
+func TestNodeStoreLoop_LateCallbackInAnotherPod_NeverCancelsTheNextSession(t *testing.T) {
+	node := scenarioNode(t, "two-pods")
+	nodesA, nodesB := &scenarioWatchGate{}, &scenarioWatchGate{}
+	objectsB := &scenarioWatchGate{path: scenarioObjectsPath()}
+	writesB := &scenarioFaults{path: scenarioStatusPath(node)} // the writes of pod B to the NodeHealth object
+
+	a := startNodeStore(t, nodeStoreOptions{TomlConfig: scenarioRules(), NodeWatch: nodesA.wrap})
+	b := startNodeStore(t, nodeStoreOptions{
+		TomlConfig: scenarioRules(), NodeWatch: nodesB.wrap,
+		Wrap: func(next http.RoundTripper) http.RoundTripper { return writesB.wrap(objectsB.wrap(next)) },
+	})
+	// The cleanups run in reverse order, so the gates open before the pods stop.
+	t.Cleanup(nodesA.resume)
+	t.Cleanup(nodesB.resume)
+	t.Cleanup(objectsB.resume)
+
+	// caught reports whether the Node cache and the view of s have the versions that the API server has.
+	caught := func(s *nodeStoreScenario) bool {
+		n, err := s.r.k8sClient.NodeInformer.GetNode(node)
+		live := scenarioLiveNode(node)
+		v, viewErr := s.r.nodeStore.View(e2eTestContext, node)
+		object, objectErr := scenarioGetObject(s, node)
+
+		return err == nil && live != nil && n.ResourceVersion == live.ResourceVersion &&
+			viewErr == nil && v != nil && objectErr == nil && object != nil && v.Version == object.ResourceVersion
+	}
+
+	fault := scenarioUnhealthy(node)
+	a.apply(t, fault)
+	scenarioWaitQuarantined(t, a, node)
+	require.Eventually(t, func() bool { return caught(a) && caught(b) }, eventuallyTimeout, eventuallyPollInterval,
+		"both pods have session 1")
+
+	nodesA.pause()
+	nodesB.pause()
+	objectsB.pause()
+	updateTestNode(t.Context(), t, node, uncordonTestNode)
+	updateTestNode(t.Context(), t, node, func(n *corev1.Node) { n.Spec.Unschedulable = true })
+
+	a.apply(t, scenarioHealthy(node))
+	require.Eventually(t, func() bool {
+		n, section := scenarioLiveNode(node), a.section(node)
+
+		return n != nil && !scenarioIsAnnotated(n) &&
+			section != nil && section.Session == 1 && section.State == v1alpha1.QuarantineStateReleased
+	}, eventuallyTimeout, eventuallyPollInterval, "pod A must release session 1")
+
+	// The repeat goes on a new connection, so the writer writes the fault again above the report-again request.
+	a.apply(t, fault)
+	require.Eventually(t, func() bool { return scenarioInSession(a, node, 2) }, eventuallyTimeout,
+		eventuallyPollInterval, "pod A must start session 2")
+
+	before := scenarioFootprints(t, a, node)
+	writes := writesB.count(http.MethodPatch)
+
+	// Pod B gets the uncordon of session 1 with a view of session 1. Its cancel write fails on the old version.
+	nodesB.resume()
+	require.Eventually(t, func() bool { return writesB.count(http.MethodPatch) > writes }, eventuallyTimeout,
+		eventuallyPollInterval, "pod B must try to cancel with its view of session 1")
+	scenarioNeverWrites(t, a, before)
+
+	// The view of pod B catches up, and pod A gets its own late callback.
+	objectsB.resume()
+	nodesA.resume()
+	require.Eventually(t, func() bool { return caught(a) && caught(b) }, eventuallyTimeout, eventuallyPollInterval,
+		"both pods have session 2")
+
+	scenarioControl(t, a)
+	scenarioNeverWrites(t, a, before)
 }
 
 // The Node cache lags. The operator uncordons the node and cordons it again, to take it over from fault-quarantine. A

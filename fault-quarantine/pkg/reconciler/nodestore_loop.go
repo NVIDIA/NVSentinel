@@ -117,8 +117,8 @@ func (r *Reconciler) runNodeStoreLoop(ctx context.Context, ds datastore.DataStor
 }
 
 // setupNodeTriggers sets the Node triggers of a pass (ADR-067: the cordon, the taints or the annotations of
-// fault-quarantine change). It keeps the metric and breaker callbacks of database mode. It also drops the last release
-// of a deleted Node. Call it before the Node informer runs, so that no callback is nil.
+// fault-quarantine change). It keeps the metric and breaker callbacks of database mode. Call it before the Node
+// informer runs, so that no callback is nil.
 func (r *Reconciler) setupNodeTriggers() error {
 	r.SetupNodeInformerCallbacks()
 
@@ -138,11 +138,6 @@ func (r *Reconciler) setupNodeTriggers() error {
 
 			if okOld && okNew && nodeChangeQueuesPass(oldNode, newNode) {
 				r.loop.Add(newNode.Name)
-			}
-		},
-		DeleteFunc: func(obj any) {
-			if name, err := toolscache.DeletionHandlingMetaNamespaceKeyFunc(obj); err == nil {
-				r.pendingCancels.forgetRelease(name)
 			}
 		},
 	})
@@ -165,8 +160,8 @@ func nodeChangeQueuesPass(oldNode, newNode *corev1.Node) bool {
 // the informer saw, with the quarantine annotation of the Node of the informer event. So a node that the operator
 // cordons again before the pass still ends its session, also after a join. A callback can come after a pass already
 // ended that session from a live read of the Node, and after a later session started. It does not end the later
-// session, because each entry that the callback saw is at or below the report-again request of a cancel or the Latest
-// of a release (seenOnNode).
+// session, because the cancel or the release raised the report-again request over each entry that the callback saw
+// (seenOnNode).
 func (r *Reconciler) queueEndedSession(seen informer.ManualChange) func(*corev1.Node) error {
 	return func(node *corev1.Node) error {
 		slog.Info("Queued the node for quarantine cancellation", "node", node.Name)
@@ -302,9 +297,8 @@ func (p *plan) idle() bool {
 
 // planPass reads the Node and the view, and plans the pass. It returns nil when the pass has no work, so a pass for an
 // open fault that no rule matches reads only caches. A pass with work plans again on the Node from the API server, as
-// ADR-067 step 1 asks. So every decision outside a Node update uses one snapshot of the Node. The cache can lag the
-// callback of a pending entry, so a pass also plans again before it drops an entry seen on an annotation that shares
-// no event ID with the cached Node.
+// ADR-067 step 1 asks. So every decision outside a Node update uses one snapshot of the Node. A pass also plans again
+// before it drops an entry seen on an annotation that shares no event ID with the cached Node (seenOnOtherSession).
 func (r *Reconciler) planPass(ctx context.Context, name string) (*plan, error) {
 	node, live, err := r.nodeForPass(ctx, name)
 	if node == nil {
@@ -550,8 +544,6 @@ func (r *Reconciler) runStep1(ctx context.Context, name string, p *plan) (done b
 	case ruleRecordRelease:
 		slog.InfoContext(ctx, "The quarantine annotation is gone, recording the release", "node", name)
 
-		r.pendingCancels.recordRelease(name, p.v)
-
 		return false, recorded(r.nodeStore.RecordRelease(ctx, p.v, datastore.Release{}), name, "the release")
 	case ruleNone:
 	}
@@ -650,9 +642,7 @@ func (r *Reconciler) quarantineFaults(
 	r.countStepTwo(name, res)
 
 	if err != nil {
-		if !errors.Is(err, informer.ErrNodeReplaced) { // a new Node with the same name: the next pass decides again
-			metrics.ProcessingErrors.WithLabelValues("taint_and_cordon_error").Inc()
-		}
+		countProcessingError(err, "taint_and_cordon_error") // not for a new Node with the same name
 
 		return fmt.Errorf("failed to quarantine the open faults of node %s: %w", name, err)
 	}
@@ -834,15 +824,20 @@ func (r *Reconciler) countStepTwo(name string, res stepTwo) {
 }
 
 // releaseClearedFaults runs step 3 (ADR-067 step 3 and "How faults clear"). It removes each key that removable accepts.
-// When no key is left, it releases the node as database mode does, and then records Released. The last key stays until
-// the release succeeds, as removeEventFromAnnotation does. Before the release, it reads the NodeHealth object from the
-// API server, because the cache can lag a write of the platform connector that opened a fault again. Such a write
-// keeps the node cordoned, and the next pass decides again.
+// When no key is left, it releases the node as database mode does. The last key stays until the release succeeds, as
+// removeEventFromAnnotation does. Before the release, it reads the NodeHealth object from the API server, because the
+// cache can lag a write of the platform connector that opened a fault again. Such a write keeps the node cordoned, and
+// the next pass decides again. After the release, it records Released with a report-again request for the Latest of v.
+// Every fault of v that held the node cleared, and no rule matches the other open faults of v. So these faults count
+// only from their next report, as each event counts once in database mode. A late uncordon of the session then finds
+// each entry of the session at or below the request, also in another fault-quarantine pod (seenOnNode).
 //
 // Known limit: a fault that opens again after that read and before the uncordon still gets the uncordon. The next pass
 // cordons the node again, and the drain of the new session evicts what landed on the node. The release update also
-// removes the annotation by its key. During a rollout, its retry after a conflict then removes a key that a second
-// fault-quarantine pod joined, and the next pass quarantines the node again. Database mode has both races.
+// removes the annotation by its key, and does not compare the value with the annotation on which the removal found no
+// key left. During a rollout, it can then remove a key that a second fault-quarantine pod joined after that read, and
+// the next pass quarantines the node again. Database mode has both races. The upgrade is a check of the annotation
+// value in the release update.
 func (r *Reconciler) releaseClearedFaults(ctx context.Context, v *datastore.NodeView, name string) error {
 	remove := removable(v)
 
@@ -870,21 +865,30 @@ func (r *Reconciler) releaseClearedFaults(ctx context.Context, v *datastore.Node
 	}
 
 	if err := r.nodeStore.Recheck(ctx, v); err != nil {
+		if !errors.Is(err, datastore.ErrViewChanged) {
+			metrics.ProcessingErrors.WithLabelValues("unmarshal_error").Inc() // as a failed View
+		}
+
 		return fmt.Errorf("failed to read the NodeHealth object of node %s before the release: %w", name, err)
 	}
 
 	if _, err := r.performUncordon(ctx, &protos.HealthEvent{NodeName: name}, annotations); err != nil {
-		if !errors.Is(err, informer.ErrNodeReplaced) {
-			metrics.ProcessingErrors.WithLabelValues("uncordon_error").Inc()
-		}
+		countProcessingError(err, "uncordon_error")
 
 		return fmt.Errorf("failed to release node %s: %w", name, err)
 	}
 
-	r.pendingCancels.recordRelease(name, v)
 	emitRemediationDurations(name, annotations, v)
 
-	return recorded(r.nodeStore.RecordRelease(ctx, v, datastore.Release{}), name, "the release")
+	return recorded(r.nodeStore.RecordRelease(ctx, v, datastore.Release{ReportAgain: true}), name, "the release")
+}
+
+// countProcessingError counts errType for err, but not for a Node that someone created again with the same name. A pass
+// of Kubernetes mode then only stops and runs again (informer.ErrNodeReplaced). Database mode never gets that error.
+func countProcessingError(err error, errType string) {
+	if !errors.Is(err, informer.ErrNodeReplaced) {
+		metrics.ProcessingErrors.WithLabelValues(errType).Inc()
+	}
 }
 
 // removeClearedKeys removes from the quarantine annotation of n each key that remove accepts (ADR-067 step 3). It

@@ -2299,7 +2299,7 @@ func (r *Reconciler) performUncordon(
 		labelsMap,
 	); err != nil {
 		slog.ErrorContext(ctx, "Failed to untaint and uncordon node", "node", event.NodeName, "error", err)
-		metrics.ProcessingErrors.WithLabelValues("untaint_and_uncordon_error").Inc()
+		countProcessingError(err, "untaint_and_uncordon_error")
 		tracing.RecordError(span, err)
 		span.SetAttributes(
 			attribute.String("fault_quarantine.error.type", "untaint_and_uncordon_error"),
@@ -2650,7 +2650,7 @@ func (r *Reconciler) handleManualUncordon(
 		cordonLabels,
 	); err != nil {
 		slog.ErrorContext(ctx, "Failed to clean up manually uncordoned node", "node", nodeName, "error", err)
-		metrics.ProcessingErrors.WithLabelValues("manual_uncordon_cleanup_error").Inc()
+		countProcessingError(err, "manual_uncordon_cleanup_error")
 
 		tracing.RecordError(span, err)
 		span.SetAttributes(
@@ -2698,7 +2698,7 @@ func (r *Reconciler) handleDryRunQuarantineOnNodeChange(
 	annotationsToRemove = append(annotationsToRemove, labelAnnotationsToRemove...)
 
 	if err := r.k8sClient.HandleManualUntaintCleanup(ctx, nodeName, annotationsToRemove, nil, nil); err != nil {
-		metrics.ProcessingErrors.WithLabelValues("dry_run_quarantine_cleanup_error").Inc()
+		countProcessingError(err, "dry_run_quarantine_cleanup_error")
 		return nil, fmt.Errorf("failed to discard dry-run quarantine on node %s: %w", nodeName, err)
 	}
 
@@ -2755,7 +2755,7 @@ func (r *Reconciler) handleManualUntaint(
 		labelsToRemove,
 	); err != nil {
 		slog.ErrorContext(ctx, "Failed to clean up manually untainted node", "node", nodeName, "error", err)
-		metrics.ProcessingErrors.WithLabelValues("manual_untaint_cleanup_error").Inc()
+		countProcessingError(err, "manual_untaint_cleanup_error")
 		tracing.RecordError(span, err)
 		span.SetAttributes(
 			attribute.String("fault_quarantine.error.type", "manual_untaint_cleanup_error"),
