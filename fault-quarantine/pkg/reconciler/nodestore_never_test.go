@@ -685,48 +685,71 @@ func TestNodeStoreLoop_LateCallbackOfAnEndedSession_NeverCancelsTheNextSession(t
 }
 
 // The Node cache lags. The operator uncordons the node and cordons it again, to take it over from fault-quarantine. A
-// fault on another GPU then joins session 1 from a live read, which changes the annotation. Only then does the Node
-// informer deliver the uncordon. It was on session 1, so fault-quarantine still cancels session 1 and keeps the cordon
-// of the operator.
+// fault then joins session 1 from a live read, which changes the annotation. An escalated report of the only fault
+// replaces every entry. Only then does the Node informer deliver the uncordon. It was on session 1, so fault-quarantine
+// still cancels session 1 and keeps the cordon of the operator.
 func TestNodeStoreLoop_LateCallbackAfterAJoin_StillCancelsTheSession(t *testing.T) {
-	node := scenarioNode(t, "late-take-over")
-	gate := &scenarioWatchGate{}
-	s := startNodeStore(t, nodeStoreOptions{TomlConfig: scenarioRules(), NodeWatch: gate.wrap})
-	t.Cleanup(gate.resume) // the cleanups run in reverse order, so the gate opens before fault-quarantine stops
-
-	// cached reports whether the Node cache has the version of the Node that the API server has.
-	cached := func() bool {
-		n, err := s.r.k8sClient.NodeInformer.GetNode(node)
-		live := scenarioLiveNode(node)
-
-		return err == nil && live != nil && n.ResourceVersion == live.ResourceVersion
+	tests := []struct {
+		name string
+		join []scenarioEventOpt // the report that joins session 1 while the Node cache lags
+		// replaces is true when the join replaces every entry, so the annotation shares no event ID with the one that
+		// the informer saw the uncordon on.
+		replaces bool
+	}{
+		{name: "a fault on another GPU", join: []scenarioEventOpt{scenarioGPU("5")}},
+		{
+			name:     "an escalated report of the same fault",
+			join:     []scenarioEventOpt{scenarioAction(protos.RecommendedAction_RESTART_BM)},
+			replaces: true,
+		},
 	}
 
-	s.apply(t, scenarioUnhealthy(node))
-	scenarioWaitQuarantined(t, s, node)
-	require.Eventually(t, cached, eventuallyTimeout, eventuallyPollInterval, "the Node cache has session 1")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node := scenarioNode(t, "late-take-over")
+			gate := &scenarioWatchGate{}
+			s := startNodeStore(t, nodeStoreOptions{TomlConfig: scenarioRules(), NodeWatch: gate.wrap})
+			t.Cleanup(gate.resume) // the cleanups run in reverse order, so the gate opens before fault-quarantine stops
 
-	gate.pause()
-	updateTestNode(t.Context(), t, node, uncordonTestNode)
-	updateTestNode(t.Context(), t, node, func(n *corev1.Node) { n.Spec.Unschedulable = true })
+			// cached reports whether the Node cache has the version of the Node that the API server has.
+			cached := func() bool {
+				n, err := s.r.k8sClient.NodeInformer.GetNode(node)
+				live := scenarioLiveNode(node)
 
-	gpu5 := scenarioUnhealthy(node, scenarioGPU("5"))
-	s.apply(t, gpu5)
-	require.Eventually(t, func() bool {
-		n, section := scenarioLiveNode(node), s.section(node)
+				return err == nil && live != nil && n.ResourceVersion == live.ResourceVersion
+			}
 
-		return n != nil && scenarioAnnotated(n, gpu5) &&
-			section != nil && section.Session == 1 && section.State == v1alpha1.QuarantineStateQuarantined
-	}, eventuallyTimeout, eventuallyPollInterval, "the fault on GPU 5 must join session 1")
+			s.apply(t, scenarioUnhealthy(node))
+			scenarioWaitQuarantined(t, s, node)
+			require.Eventually(t, cached, eventuallyTimeout, eventuallyPollInterval, "the Node cache has session 1")
 
-	gate.resume() // the informer delivers the uncordon only now
-	require.Eventually(t, func() bool {
-		n, section := scenarioLiveNode(node), s.section(node)
+			before := scenarioEntryIDs(node)
 
-		return n != nil && !scenarioIsAnnotated(n) &&
-			section != nil && section.Session == 1 && section.State == v1alpha1.QuarantineStateCancelled
-	}, eventuallyTimeout, eventuallyPollInterval, "fault-quarantine must cancel session 1")
-	require.True(t, getTestNode(t.Context(), t, node).Spec.Unschedulable, "the cordon of the operator must stay")
+			gate.pause()
+			updateTestNode(t.Context(), t, node, uncordonTestNode)
+			updateTestNode(t.Context(), t, node, func(n *corev1.Node) { n.Spec.Unschedulable = true })
+
+			s.apply(t, scenarioUnhealthy(node, tt.join...))
+			require.Eventually(t, func() bool {
+				section := s.section(node)
+
+				return !slices.Equal(scenarioEntryIDs(node), before) &&
+					section != nil && section.Session == 1 && section.State == v1alpha1.QuarantineStateQuarantined
+			}, eventuallyTimeout, eventuallyPollInterval, "the report must join session 1")
+			require.Equal(t, !tt.replaces, slices.ContainsFunc(scenarioEntryIDs(node), func(id string) bool {
+				return slices.Contains(before, id)
+			}), "the join keeps an event ID only when it adds a key")
+
+			gate.resume() // the informer delivers the uncordon only now
+			require.Eventually(t, func() bool {
+				n, section := scenarioLiveNode(node), s.section(node)
+
+				return n != nil && !scenarioIsAnnotated(n) &&
+					section != nil && section.Session == 1 && section.State == v1alpha1.QuarantineStateCancelled
+			}, eventuallyTimeout, eventuallyPollInterval, "fault-quarantine must cancel session 1")
+			require.True(t, getTestNode(t.Context(), t, node).Spec.Unschedulable, "the cordon of the operator must stay")
+		})
+	}
 }
 
 // While the circuit breaker is tripped, fault-quarantine runs only step 1 (ADR-067 safety rule "Circuit breaker"). A

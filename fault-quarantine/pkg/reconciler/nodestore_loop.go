@@ -153,8 +153,8 @@ func nodeChangeQueuesPass(oldNode, newNode *corev1.Node) bool {
 // queueEndedSession returns the informer callback of a manual uncordon or untaint. It queues the node and keeps what
 // the informer saw, with the quarantine annotation of the Node of the informer event. So a node that the operator
 // cordons again before the pass still ends its session, also after a join. A callback can come after a pass already
-// ended that session from a live read of the Node, and after a later session started. It does not end a later
-// session whose annotation shares no event ID with it.
+// ended that session from a live read of the Node, and after a later session started. It does not end the later
+// session, because the cancel raised the report-again request over each entry that the callback saw.
 func (r *Reconciler) queueEndedSession(seen informer.ManualChange) func(*corev1.Node) error {
 	return func(node *corev1.Node) error {
 		slog.Info("Queued the node for quarantine cancellation", "node", node.Name)
@@ -308,7 +308,7 @@ func (r *Reconciler) planPass(ctx context.Context, name string) (*plan, error) {
 
 	p.matches, p.ruleErr = r.matchingFaults(ctx, p.candidates)
 
-	if p.idle() && !p.pending.seenOnOtherSession(node) {
+	if p.idle() && !p.pending.seenOnOtherSession(node, p.v) {
 		r.pendingCancels.removeIfUnchanged(name, p.pending)
 
 		return nil, nil
@@ -396,7 +396,7 @@ func (r *Reconciler) newPlan(node *corev1.Node, view *datastore.NodeView) (plan,
 		p.held, err = informer.ParseHealthEventsAnnotation(value)
 	}
 
-	p.step1 = decideStep1(node, p.v, p.held, annotated, r.endedSession(node))
+	p.step1 = decideStep1(node, p.v, p.held, annotated, r.endedSession(node, p.v))
 	p.candidates = candidatesOf(p.v, p.held, r.forceAddsCordon(node))
 	p.release = releasable(p.v, p.held)
 

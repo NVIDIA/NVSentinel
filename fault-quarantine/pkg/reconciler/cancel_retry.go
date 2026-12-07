@@ -38,6 +38,7 @@ import (
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/healthEventsAnnotation"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/informer"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/metrics"
+	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
 
 // A manual uncordon, a manual untaint or switching dry run off ends a node's quarantine. FQ then
@@ -81,14 +82,22 @@ type pendingSessionEnd struct {
 	// added is the number that the pass read.
 	added uint64
 	// seenOn is the quarantine annotation of the Node on which the informer saw seen. Only Kubernetes mode sets it,
-	// and then seen counts only on a Node of the same session. So a late callback does not end a later session whose
-	// annotation shares no event ID with seenOn.
+	// and then seen counts only on a Node of the same session (seenOnNode). So a late callback of a cancelled session
+	// does not end a later session.
 	seenOn *string
 }
 
-// seenOnNode returns seen, or nothing when the entry saw it on the annotation of another session than that of node.
-func (p pendingSessionEnd) seenOnNode(node *corev1.Node) informer.ManualChange {
-	if p.seenOn == nil || sameSession(*p.seenOn, node.Annotations[common.QuarantineHealthEventAnnotationKey]) {
+// seenOnNode returns seen, or nothing when the informer saw it on another session than that of node. seenOn is of the
+// same session when it equals the annotation of node or shares an event ID with it, or when it holds an entry of the
+// object of v above the report-again request of v. Each entry of the active session is above that request, and a
+// cancel raises the request over each entry of its session. So a join that replaces every entry keeps the session,
+// and a late callback of a cancelled session does not count. Database mode passes no v.
+//
+// Known limit: a release raises no request. So a late callback from just before a release can count on the next
+// session when the entries of both are above the request.
+func (p pendingSessionEnd) seenOnNode(node *corev1.Node, v *datastore.NodeView) informer.ManualChange {
+	if p.seenOn == nil || sameSession(*p.seenOn, node.Annotations[common.QuarantineHealthEventAnnotationKey]) ||
+		aboveReportAgain(*p.seenOn, v) {
 		return p.seen
 	}
 
@@ -96,16 +105,32 @@ func (p pendingSessionEnd) seenOnNode(node *corev1.Node) informer.ManualChange {
 }
 
 // seenOnOtherSession reports whether the entry saw a change on another session than that of node.
-func (p pendingSessionEnd) seenOnOtherSession(node *corev1.Node) bool {
-	return p.seen != (informer.ManualChange{}) && p.seenOnNode(node) == (informer.ManualChange{})
+func (p pendingSessionEnd) seenOnOtherSession(node *corev1.Node, v *datastore.NodeView) bool {
+	return p.seen != (informer.ManualChange{}) && p.seenOnNode(node, v) == (informer.ManualChange{})
 }
 
-// sameSession reports whether two quarantine annotations are equal or hold an event with the same ID. A join or the
-// release of some keys keeps an ID. A later session holds only faults above the report-again request of the cancel,
-// so it shares no ID with the annotation of the cancelled session.
-//
-// Known limit: a join that replaces every entry keeps no ID. A late uncordon from before such a join then does not
-// end the session.
+// aboveReportAgain reports whether annotation holds an entry of the object of v above the report-again request of v.
+func aboveReportAgain(annotation string, v *datastore.NodeView) bool {
+	if v == nil {
+		return false
+	}
+
+	held, err := informer.ParseHealthEventsAnnotation(annotation)
+	if err != nil {
+		return false
+	}
+
+	var upTo datastore.OrderKey
+	if v.Quarantine != nil {
+		upTo = v.Quarantine.ReportAgainUpTo
+	}
+
+	return newestOwnSeq(held, v) > upTo
+}
+
+// sameSession reports whether two quarantine annotations are equal or hold an event with the same ID. A join that adds
+// a key or the release of some keys keeps an ID. A later session holds only faults above the report-again request of
+// the cancel, so it shares no ID with the annotation of the cancelled session.
 func sameSession(a, b string) bool {
 	if a == b {
 		return true
@@ -319,7 +344,7 @@ func (r *Reconciler) endSession(
 
 	result := sessionEndResult{found: true, annotations: quarantineAnnotationsOf(node)}
 
-	change := r.endedSession(node)
+	change := r.endedSession(node, nil)
 	if change == (informer.ManualChange{}) {
 		r.pendingCancels.remove(nodeName)
 		return result, nil
@@ -346,9 +371,9 @@ func (r *Reconciler) endSession(
 
 // endedSession returns what ended the node's quarantine, or the zero value if nothing did. It
 // also counts what the informer saw earlier, so a node that the operator cordoned or tainted
-// again is still handled. Kubernetes mode counts that only on an annotation of the session
-// that the informer saw it on.
-func (r *Reconciler) endedSession(node *corev1.Node) informer.ManualChange {
+// again is still handled. Kubernetes mode counts that only on the session that the informer
+// saw it on, with v, the view of the pass. Database mode passes no v.
+func (r *Reconciler) endedSession(node *corev1.Node, v *datastore.NodeView) informer.ManualChange {
 	change := r.k8sClient.NodeInformer.DetectManualChange(node)
 
 	if change.DryRun {
@@ -362,7 +387,7 @@ func (r *Reconciler) endedSession(node *corev1.Node) informer.ManualChange {
 	}
 
 	if pending, ok := r.pendingCancels.get(node.Name); ok {
-		seen := pending.seenOnNode(node)
+		seen := pending.seenOnNode(node, v)
 		_, cordonRecorded := node.Annotations[common.QuarantineHealthEventIsCordonedAnnotationKey]
 		_, taintsRecorded := node.Annotations[common.QuarantineHealthEventAppliedTaintsAnnotationKey]
 

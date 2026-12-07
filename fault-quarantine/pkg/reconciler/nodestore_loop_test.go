@@ -942,7 +942,7 @@ func TestReconcile_PendingCancels_RemovesOnlyTheEntryThatThePlanRead(t *testing.
 
 			var during func()
 			if tc.during != (informer.ManualChange{}) {
-				during = func() { r.pendingCancels.add(node.Name, tc.during) } // as queueEndedSession does
+				during = func() { r.pendingCancels.add(node.Name, tc.during) } // an entry with no seenOn
 			}
 
 			if tc.view != nil {
@@ -963,6 +963,86 @@ func TestReconcile_PendingCancels_RemovesOnlyTheEntryThatThePlanRead(t *testing.
 			assert.Equal(t, tc.want, got.seen)
 		})
 	}
+}
+
+// An entry counts only on the session that the informer saw its change on: the same annotation, an annotation that
+// shares an event ID, or a view whose report-again request is below an entry of the annotation. A cancel raises the
+// request over each entry of its session, so a late callback of a cancelled session does not count.
+func TestSeenOnNode_Annotations_CountOnlyOnTheirSession(t *testing.T) {
+	gpu0 := unitGPUEvent(5, "0")
+	gpu1 := unitGPUEvent(6, "1")
+	escalated := unitEvent(unitID(unitObjectUID, 7), protos.RecommendedAction_RESTART_BM, "") // gpu0, replaced
+	database := unitEvent(unitDatabaseID, protos.RecommendedAction_RESTART_VM, "")
+	annotation := func(events ...*protos.HealthEvent) *string {
+		value, err := json.Marshal(unitHeld(events...))
+		require.NoError(t, err)
+
+		return new(string(value))
+	}
+	view := func(upTo datastore.OrderKey) *datastore.NodeView {
+		return unitView(9, unitSession(datastore.QuarantineStateQuarantined, upTo))
+	}
+
+	tests := []struct {
+		name   string
+		seenOn *string               // the annotation that the informer saw the change on
+		node   []*protos.HealthEvent // the entries of the annotation of the Node of the pass
+		v      *datastore.NodeView
+		counts bool
+	}{
+		{name: "an entry of database mode", node: []*protos.HealthEvent{escalated}, v: view(0), counts: true},
+		{name: "the same annotation", seenOn: annotation(gpu0), node: []*protos.HealthEvent{gpu0}, v: view(0),
+			counts: true},
+		{name: "a join that adds a key", seenOn: annotation(gpu0), node: []*protos.HealthEvent{gpu0, gpu1}, v: view(0),
+			counts: true},
+		{name: "a join that replaces every entry", seenOn: annotation(gpu0), node: []*protos.HealthEvent{escalated},
+			v: view(3), counts: true},
+		{name: "a session that a cancel ended", seenOn: annotation(gpu0), node: []*protos.HealthEvent{escalated},
+			v: view(6)},
+		{name: "an entry at the request", seenOn: annotation(gpu0), node: []*protos.HealthEvent{escalated},
+			v: view(5)},
+		{name: "a pass with no view", seenOn: annotation(gpu0), node: []*protos.HealthEvent{escalated}},
+		{name: "an annotation of database mode", seenOn: annotation(database),
+			node: []*protos.HealthEvent{escalated}, v: view(0)},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := pendingSessionEnd{seen: informer.ManualChange{Uncordoned: true}, seenOn: tc.seenOn}
+
+			got := p.seenOnNode(unitNode(t, tc.node, nil), tc.v)
+			assert.Equal(t, tc.counts, got == p.seen)
+			assert.Equal(t, !tc.counts, p.seenOnOtherSession(unitNode(t, tc.node, nil), tc.v))
+		})
+	}
+}
+
+// An add keeps the flags of earlier adds of the same session, and drops the flags that the informer saw on another
+// session, so an entry never mixes the flags of two sessions.
+func TestPendingCancellations_AddSeenOn_KeepsTheFlagsOfOneSession(t *testing.T) {
+	marshal := func(events ...*protos.HealthEvent) *string {
+		value, err := json.Marshal(unitHeld(events...))
+		require.NoError(t, err)
+
+		return new(string(value))
+	}
+	session1 := marshal(unitGPUEvent(5, "0"))
+	joined := marshal(unitGPUEvent(5, "0"), unitGPUEvent(6, "1"))
+	session2 := marshal(unitGPUEvent(9, "0"))
+
+	var p pendingCancellations
+
+	p.addSeenOn(unitNodeName, informer.ManualChange{Uncordoned: true}, session1)
+	p.addSeenOn(unitNodeName, informer.ManualChange{Untainted: true}, joined)
+
+	got, _ := p.get(unitNodeName)
+	assert.Equal(t, informer.ManualChange{Uncordoned: true, Untainted: true}, got.seen, "one session keeps both flags")
+
+	p.addSeenOn(unitNodeName, informer.ManualChange{Untainted: true}, session2)
+
+	got, _ = p.get(unitNodeName)
+	assert.Equal(t, informer.ManualChange{Untainted: true}, got.seen, "another session drops the earlier flags")
+	assert.Equal(t, session2, got.seenOn)
 }
 
 // The Node cache lags the callback of an uncordon on session 2, and still shows session 1 with the same fault. So the
