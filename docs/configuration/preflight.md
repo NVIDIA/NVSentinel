@@ -682,6 +682,10 @@ preflight:
     certIssuer: ""
     caCertificateName: ""
     # certProvider: openshift-service-ca
+    certProvider: cert-manager
+    secret:
+      name: ""
+      caCert: ""
 ```
 
 ### failurePolicy
@@ -707,6 +711,35 @@ The name of the existing CA certificate. cert-manager injects the bundle of this
 ### certProvider
 
 The default is `cert-manager`. On OpenShift, set it to `openshift-service-ca`. The built-in service-ca-operator then issues the webhook certificate instead of cert-manager.
+
+To use a certificate that you create, set it to `secret`. The chart then creates no cert-manager objects, so the cluster does not need cert-manager. See [Use your own webhook certificate](#use-your-own-webhook-certificate).
+
+### Use your own webhook certificate
+
+With `certProvider: secret`, you supply the webhook certificate and the CA that signed it.
+
+1. Create a certificate for the webhook service. It must be valid for these DNS names, where `<fullname>` is the preflight service name (`preflight` by default) and `<namespace>` is the release namespace:
+   - `<fullname>`
+   - `<fullname>.<namespace>`
+   - `<fullname>.<namespace>.svc`
+2. Put the certificate and its key in a Secret in the release namespace:
+
+   ```bash
+   kubectl create secret tls preflight-webhook-tls -n nvsentinel --cert=tls.crt --key=tls.key
+   ```
+
+3. Give the chart the Secret name and the PEM certificate of the CA:
+
+   ```bash
+   helm upgrade --install nvsentinel ... \
+     --set preflight.webhook.certProvider=secret \
+     --set preflight.webhook.secret.name=preflight-webhook-tls \
+     --set-file preflight.webhook.secret.caCert=ca.crt
+   ```
+
+The API server uses `caCert` to verify the webhook, so it must be the CA that signed the certificate in the Secret. The chart fails to render if the Secret name or the CA is missing.
+
+You renew the certificate yourself. When you replace the certificate and key in the Secret, preflight loads them without a restart. If the new certificate has a different CA, run `helm upgrade` with the new `caCert` first. Until the webhook configuration has the new CA, the API server cannot verify the webhook, and with `failurePolicy: Fail` it rejects the pods in the selected namespaces. To change the CA without downtime, put both the old and the new CA in `caCert`, replace the certificate, and then remove the old CA.
 
 ## Object selector (pod-level filtering)
 

@@ -120,10 +120,34 @@ Webhook name for MutatingWebhookConfiguration
 {{- end }}
 
 {{/*
-Certificate secret name
+Certificate secret name. With certProvider "secret", the user creates this
+Secret and names it in webhook.secret.name.
 */}}
 {{- define "preflight.certSecretName" -}}
+{{- if eq .Values.webhook.certProvider "secret" -}}
+{{ required "webhook.secret.name is required when webhook.certProvider is secret" .Values.webhook.secret.name }}
+{{- else -}}
 {{ include "preflight.fullname" . }}-webhook-tls
+{{- end -}}
+{{- end }}
+
+{{/*
+Returns "true" when cert-manager issues the webhook certificate.
+*/}}
+{{- define "preflight.certManager" -}}
+{{- if eq .Values.webhook.certProvider "cert-manager" }}true{{ end -}}
+{{- end }}
+
+{{/*
+CA bundle for the webhook configuration when certProvider is "secret": the
+PEM CA from webhook.secret.caCert, base64 encoded.
+*/}}
+{{- define "preflight.caBundle" -}}
+{{- $ca := required "webhook.secret.caCert is required when webhook.certProvider is secret" .Values.webhook.secret.caCert -}}
+{{- if not (contains "-----BEGIN CERTIFICATE-----" $ca) -}}
+{{- fail "webhook.secret.caCert must be the PEM certificate of the CA, not base64 encoded" -}}
+{{- end -}}
+{{- $ca | b64enc -}}
 {{- end }}
 
 {{/*

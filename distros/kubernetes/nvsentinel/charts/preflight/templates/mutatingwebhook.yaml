@@ -17,10 +17,11 @@ metadata:
   name: {{ include "preflight.fullname" . }}
   labels:
     {{- include "preflight.labels" . | nindent 4 }}
-  annotations:
 {{- if eq .Values.webhook.certProvider "openshift-service-ca" }}
+  annotations:
     service.beta.openshift.io/inject-cabundle: "true"
-{{- else }}
+{{- else if include "preflight.certManager" . }}
+  annotations:
     # cert-manager injects the CA bundle from the CA certificate (not the leaf cert)
     # This ensures stable CA across leaf certificate rotations
     {{- if .Values.webhook.createIssuer }}
@@ -37,6 +38,9 @@ webhooks:
         namespace: {{ .Release.Namespace }}
         path: /mutate
         port: {{ .Values.service.port }}
+      {{- if eq .Values.webhook.certProvider "secret" }}
+      caBundle: {{ include "preflight.caBundle" . }}
+      {{- end }}
     admissionReviewVersions: ["v1"]
     sideEffects: None
     failurePolicy: {{ .Values.webhook.failurePolicy }}

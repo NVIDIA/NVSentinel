@@ -97,12 +97,22 @@ webhook:
   # Only used when createIssuer=false
   certIssuer: ""
   caCertificateName: ""
-  # Certificate provider: "cert-manager" or "openshift-service-ca"
+  # Certificate provider: "cert-manager", "openshift-service-ca" or "secret"
   # Use "openshift-service-ca" on OpenShift to use the built-in service-ca-operator
   # instead of cert-manager for webhook TLS certificate management.
+  # Use "secret" to use a certificate that you create, without cert-manager.
   # Example:
   # certProvider: openshift-service-ca
   certProvider: cert-manager
+  # Used only when certProvider is "secret".
+  secret:
+    # Name of a Secret in the release namespace with the keys tls.crt and
+    # tls.key. The certificate must be valid for the webhook service names:
+    # <fullname>, <fullname>.<namespace> and <fullname>.<namespace>.svc.
+    name: ""
+    # PEM certificate of the CA that signed tls.crt. The API server uses it to
+    # verify the webhook.
+    caCert: ""
 
 # Event processing strategy: EXECUTE_REMEDIATION or STORE_ONLY
 processingStrategy: "EXECUTE_REMEDIATION"
