@@ -205,8 +205,9 @@ global:
   ################################################################################
   
   # Set true when GPUs are managed through DRA (GPU Operator GPUCluster mode).
-  # metadata-collector then holds a DRA admin-access GPU claim instead of using
-  # the nvidia RuntimeClass.
+  # metadata-collector, nvhv-health-monitor, and gpu-health-monitor in
+  # embedded-mode then hold a DRA admin-access GPU claim instead of using the
+  # nvidia RuntimeClass. Must be a YAML boolean.
   gpuDraEnabled: false
 
   # SELinux options for the pods that share host directories without running
@@ -1783,6 +1784,8 @@ janitor:
     # Manual mode - when true, controllers don't send actual reboot/terminate signals
     # Useful for testing without affecting infrastructure
     # Controllers will create/update resources but won't call cloud provider APIs
+    # A controller inherits this unless it sets its own manualMode under
+    # controllers.<name>.manualMode, which overrides it for that controller alone
     manualMode: false
     
     # HTTP port for runtime configuration endpoint
