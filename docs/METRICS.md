@@ -494,7 +494,7 @@ SXID errors are NVSwitch-related errors:
 
 | Metric Name | Type | Labels | Description |
 |------------|------|--------|-------------|
-| `syslog_health_monitor_sxid_errors` | Counter | `node`, `err_code`, `link`, `nvswitch` | Total number of SXID errors found |
+| `syslog_health_monitor_sxid_errors` | Counter | `node`, `err_code`, `link`, `nvswitch` | Total number of SXID errors found. Switch-scope SXid lines (no `Link` segment in the kernel line) carry `link="-1"` |
 
 #### GPU Fallen Off Bus Metrics
 
