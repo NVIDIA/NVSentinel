@@ -711,7 +711,7 @@ The name of the existing CA certificate. cert-manager injects the bundle of this
 
 The default is `cert-manager`. On OpenShift, set it to `openshift-service-ca`. The built-in service-ca-operator then issues the webhook certificate instead of cert-manager.
 
-To use a certificate that you create, set it to `user-supplied`. The chart then creates no cert-manager objects, so the cluster does not need cert-manager. See [Use your own webhook certificate](#use-your-own-webhook-certificate).
+To use a certificate that you create, set it to `user-supplied`. The chart then creates no cert-manager objects for preflight, so preflight does not need cert-manager. Other NVSentinel components can still need it. See [Use your own webhook certificate](#use-your-own-webhook-certificate).
 
 ### Use your own webhook certificate
 
