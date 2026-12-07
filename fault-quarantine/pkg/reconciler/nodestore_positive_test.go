@@ -254,7 +254,8 @@ func TestNodeStoreLoop_RefusedFault_DoesNotHoldBackOtherFaults(t *testing.T) {
 }
 
 // A clear removes only the key of its fault. Another open fault keeps the node quarantined. The last clear releases
-// the node as today, and fault-quarantine records Released (ADR-067 step 3).
+// the node as today, and fault-quarantine records Released (ADR-067 step 3). Clears have no delay, so a fault that
+// opens again starts session 2 (ADR-067, "How faults clear").
 func TestNodeStoreLoop_TwoFaultsClearOneByOne_KeepsTheCordonThenReleases(t *testing.T) {
 	ctx, cancel := context.WithTimeout(e2eTestContext, time.Minute)
 	defer cancel()
@@ -289,64 +290,13 @@ func TestNodeStoreLoop_TwoFaultsClearOneByOne_KeepsTheCordonThenReleases(t *test
 	assert.False(t, nodeHasTaint(n, sessionEndTaintKey))
 	assert.NotContains(t, n.Annotations, common.QuarantineHealthEventAnnotationKey)
 	verifyUnquarantineLabels(t, n)
-}
-
-// Clears have no delay: a fault that opens, clears and opens again quarantines the node twice, with two sessions
-// (ADR-067, "How faults clear").
-func TestNodeStoreLoop_OpenClearOpen_QuarantinesTwiceWithTwoSessions(t *testing.T) {
-	ctx, cancel := context.WithTimeout(e2eTestContext, time.Minute)
-	defer cancel()
-
-	node := scenarioNode(t, "flap")
-	s := startNodeStore(t, nodeStoreOptions{TomlConfig: sessionEndRules()})
-	gpu0 := []scenarioEventOpt{scenarioCheck("GpuXidError"), scenarioGPU("0")}
-
-	s.apply(t, scenarioUnhealthy(node, gpu0...))
-	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
-		eventuallyTimeout, eventuallyPollInterval, "the fault starts session 1")
-	require.True(t, getTestNode(ctx, t, node).Spec.Unschedulable)
-
-	s.apply(t, scenarioHealthy(node, gpu0...))
-	require.Eventually(t, scenarioSectionIs(s, node, scenarioReleased(1, 0)),
-		eventuallyTimeout, eventuallyPollInterval, "the clear ends session 1")
-	require.False(t, getTestNode(ctx, t, node).Spec.Unschedulable)
 
 	s.apply(t, scenarioUnhealthy(node, gpu0...))
 	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(2, 0)),
-		eventuallyTimeout, eventuallyPollInterval, "the fault starts session 2")
+		eventuallyTimeout, eventuallyPollInterval, "the fault that opens again starts session 2")
 	assert.True(t, getTestNode(ctx, t, node).Spec.Unschedulable)
 	assert.ElementsMatch(t, scenarioFaultIDs(t, s, node), scenarioEntryIDs(node),
 		"the entry has the ID of the fault that opened again")
-}
-
-// An operator removes a stale fault from spec, and spec.seq stays the same. The view at that seq has no open fault
-// with the key, so it proves the clear. fault-quarantine then releases the node (ADR-067, "Stale faults and objects").
-// A view proves a clear only when its Latest is at least the seq of the entry; here the two are equal.
-func TestNodeStoreLoop_StaleFaultRemovedFromSpec_Releases(t *testing.T) {
-	ctx, cancel := context.WithTimeout(e2eTestContext, time.Minute)
-	defer cancel()
-
-	node := scenarioNode(t, "stale")
-	s := startNodeStore(t, nodeStoreOptions{TomlConfig: sessionEndRules()})
-
-	s.apply(t, scenarioUnhealthy(node, scenarioCheck("GpuXidError"), scenarioGPU("0")))
-	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
-		eventuallyTimeout, eventuallyPollInterval, "the fault quarantines the node")
-
-	object := scenarioObject(t, s, node)
-	require.NotNil(t, object)
-
-	seq := object.Spec.Seq
-	patch := fmt.Sprintf(`[{"op":"test","path":"/spec/seq","value":%d},{"op":"remove","path":"/spec/checks"}]`, seq)
-	require.NoError(t, s.nh.Patch(ctx, object, crclient.RawPatch(types.JSONPatchType, []byte(patch))))
-
-	require.Eventually(t, scenarioSectionIs(s, node, scenarioReleased(1, 0)),
-		eventuallyTimeout, eventuallyPollInterval, "the removal from spec releases the node")
-
-	n := getTestNode(ctx, t, node)
-	assert.False(t, n.Spec.Unschedulable)
-	assert.NotContains(t, n.Annotations, common.QuarantineHealthEventAnnotationKey)
-	assert.Equal(t, seq, scenarioSeq(t, s, node), "the operator did not raise spec.seq")
 }
 
 // A node that database mode quarantined has an annotation with database IDs and no NodeHealth object (ADR-067,

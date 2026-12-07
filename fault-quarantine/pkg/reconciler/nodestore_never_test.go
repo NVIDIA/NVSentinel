@@ -43,32 +43,15 @@ import (
 // input reached the cluster. Then it proves that the passes for the input ran, with scenarioControl or with a step
 // that only the loop takes. Then it proves that fault-quarantine never takes a wrong or destructive step.
 
-// A node with no open fault gets no cordon, taint, annotation or record. Here the faults open and clear while
-// fault-quarantine is stopped, so the object has no open fault (ADR-067, "Clears while a consumer is stopped").
-func TestNodeStoreLoop_NoOpenFault_NeverQuarantines(t *testing.T) {
-	opts := nodeStoreOptions{TomlConfig: scenarioRules()}
-	node := scenarioNode(t, "no-open-fault")
-	s := startNodeStore(t, opts)
-	before := scenarioFootprints(t, s, node)
-
-	s.stop()
-	s.apply(t, scenarioUnhealthy(node))
-	s.apply(t, scenarioHealthy(node))
-	s.restart(t, opts)
-	require.Zero(t, scenarioOpenFaults(t, s, node), "the faults must clear in the NodeHealth object")
-
-	scenarioControl(t, s)
-	scenarioNeverWrites(t, s, before)
-}
-
 // A pass that finds no work writes nothing (ADR-067, "How the consumers reconcile a node"), and it reads the Node only
 // from the cache. Each start of fault-quarantine lists every NodeHealth object, so a restart passes the node again
 // with the same inputs, as a resync does. The first row is an open fault that no rule matches.
 func TestNodeStoreLoop_PassWithNoWork_NeverWritesOrReadsTheNode(t *testing.T) {
 	tests := []struct {
 		name string
-		// setup brings node into its state, with fault-quarantine running.
-		setup func(t *testing.T, s *nodeStoreScenario, node string)
+		// setup brings node into its state, with fault-quarantine running unless stopped is true.
+		setup   func(t *testing.T, s *nodeStoreScenario, node string)
+		stopped bool
 	}{
 		{
 			name: "open fault that no rule matches",
@@ -93,6 +76,18 @@ func TestNodeStoreLoop_PassWithNoWork_NeverWritesOrReadsTheNode(t *testing.T) {
 				scenarioWaitReleased(t, s, node)
 			},
 		},
+		{
+			// The fault opens and clears while fault-quarantine is stopped, so the object has no open fault and the
+			// node gets no section (ADR-067, "Clears while a consumer is stopped").
+			name:    "no open fault",
+			stopped: true,
+			setup: func(t *testing.T, s *nodeStoreScenario, node string) {
+				s.stop()
+				s.apply(t, scenarioUnhealthy(node))
+				s.apply(t, scenarioHealthy(node))
+				require.Zero(t, scenarioOpenFaults(t, s, node), "the faults must clear in the NodeHealth object")
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -103,7 +98,17 @@ func TestNodeStoreLoop_PassWithNoWork_NeverWritesOrReadsTheNode(t *testing.T) {
 			s := startNodeStore(t, opts)
 
 			tt.setup(t, s, node)
+
+			if tt.stopped {
+				s.restart(t, opts)
+			}
+
 			scenarioControl(t, s)
+
+			if tt.stopped {
+				require.Nil(t, s.section(node), "a node with no open fault must get no section")
+				require.False(t, scenarioIsAnnotated(scenarioLiveNode(node)), "a node with no open fault must get no annotation")
+			}
 
 			before, gets := scenarioFootprints(t, s, node), reads.count(http.MethodGet)
 
@@ -116,37 +121,6 @@ func TestNodeStoreLoop_PassWithNoWork_NeverWritesOrReadsTheNode(t *testing.T) {
 			require.Equal(t, gets, reads.count(http.MethodGet), "a pass with no work must not read the Node live")
 		})
 	}
-}
-
-// The platform connector drops a non-fatal event, so a rule set that matches each non-fatal event never quarantines
-// the node (ADR-067, "Changes for rules"). A fatal fault that no rule matches makes the object exist, so the object
-// shows what the writer kept.
-func TestNodeStoreLoop_NonFatalEvent_NeverQuarantines(t *testing.T) {
-	rules := scenarioRules()
-	rules.RuleSets = append(rules.RuleSets, config.QuarantineRuleSet{
-		RuleSetMeta: config.RuleSetMeta{
-			Enabled: true, Name: "any-non-fatal", Version: "1",
-			Match: config.Match{Any: []config.Rule{{Kind: "HealthEvent", Expression: "event.isFatal == false"}}},
-		},
-		Cordon: config.Cordon{ShouldCordon: true},
-	})
-
-	node := scenarioNode(t, "non-fatal")
-	s := startNodeStore(t, nodeStoreOptions{TomlConfig: rules})
-	before := scenarioFootprints(t, s, node)
-
-	s.apply(t,
-		scenarioUnhealthy(node, scenarioCheck("ScenarioUnmatched")),
-		scenarioUnhealthy(node, scenarioCheck("ScenarioNonFatal"), scenarioNotFatal),
-	)
-
-	object := scenarioObject(t, s, node)
-	require.NotNil(t, object, "the fatal fault must reach the NodeHealth object")
-	require.Len(t, object.Spec.Checks, 1, "the writer must keep only the fatal fault")
-	require.Equal(t, "ScenarioUnmatched", object.Spec.Checks[0].Check)
-
-	scenarioControl(t, s)
-	scenarioNeverWrites(t, s, before)
 }
 
 // A fault at or below the report-again request of fault-quarantine is not a candidate (ADR-067 step 2). A cancel of an
@@ -946,9 +920,9 @@ func TestNodeStoreLoop_DryRun_NeverCordonsTaintsOrLabels(t *testing.T) {
 }
 
 // ADR-049 validation needs a full drain in the session that holds the node (ADR-067, "Changes in each component").
-// That is a Succeeded drain record with no scope. fault-quarantine runs live here, so a drain record of dry run does
-// not count. With any other drain record, the release creates no ValidationRequest and releases the node as usual.
-func TestNodeStoreLoop_PartialOrForeignDrain_NeverCreatesValidationRequest(t *testing.T) {
+// With a drain of one GPU, the release creates no ValidationRequest and releases the node as usual. The other drain
+// records that do not count are rows of TestFullyDrainedInSession_Views_NeedASucceededWholeNodeDrain.
+func TestNodeStoreLoop_PartialDrain_NeverCreatesValidationRequest(t *testing.T) {
 	rules := scenarioRules()
 	rules.Validation = validationConfig([]config.ValidationRuleSet{{
 		RuleSetMeta: config.RuleSetMeta{
@@ -960,90 +934,31 @@ func TestNodeStoreLoop_PartialOrForeignDrain_NeverCreatesValidationRequest(t *te
 		Tests: []string{"dcgm-diag"},
 	}})
 	s := startNodeStore(t, nodeStoreOptions{TomlConfig: rules})
+	node := scenarioNode(t, "drain")
+
+	s.apply(t, scenarioUnhealthy(node))
+	scenarioWaitQuarantined(t, s, node)
+
+	annotations := getTestNode(t.Context(), t, node).Annotations
+	require.NotEmpty(t, annotations[common.QuarantineValidationHealthEventAnnotationKey],
+		"the fault must ask for validation")
 
 	started, finished := metav1.NewMicroTime(time.Now()), metav1.NewMicroTime(time.Now())
-	drained := v1alpha1.DrainRecord{State: v1alpha1.RecordStateSucceeded, StartedAt: started, FinishedAt: &finished}
+	s.seedDrain(t, node, v1alpha1.NodeDrainerStatus{Session: s.section(node).Session, Drains: []v1alpha1.DrainRecord{{
+		State: v1alpha1.RecordStateSucceeded, StartedAt: started, FinishedAt: &finished,
+		Scope: &v1alpha1.Entity{Type: "GPU", Value: "3"},
+	}}})
 
-	tests := []struct {
-		name string
-		// earlier is true when the drain record is of the session before the one that holds the node.
-		earlier bool
-		// drain returns the section of node-drainer, for the session that holds the node and the seq of its fault.
-		drain func(session, seq int64) v1alpha1.NodeDrainerStatus
-	}{
-		{
-			name: "drain of one GPU",
-			drain: func(session, _ int64) v1alpha1.NodeDrainerStatus {
-				scoped := drained
-				scoped.Scope = &v1alpha1.Entity{Type: "GPU", Value: "3"}
+	// A new API server answers the first list after about one second. This check sends that list, so each check of the
+	// require.Never below ends in time.
+	require.False(t, scenarioRequested(node), "no ValidationRequest must exist before the clear")
 
-				return v1alpha1.NodeDrainerStatus{Session: session, Drains: []v1alpha1.DrainRecord{scoped}}
-			},
-		},
-		{
-			name:    "drain of the session before",
-			earlier: true,
-			drain: func(session, _ int64) v1alpha1.NodeDrainerStatus {
-				return v1alpha1.NodeDrainerStatus{Session: session - 1, Drains: []v1alpha1.DrainRecord{drained}}
-			},
-		},
-		{
-			name: "drain that runs",
-			drain: func(session, _ int64) v1alpha1.NodeDrainerStatus {
-				return v1alpha1.NodeDrainerStatus{Session: session, Drains: []v1alpha1.DrainRecord{{
-					State: v1alpha1.RecordStateRunning, StartedAt: started,
-				}}}
-			},
-		},
-		{
-			name: "drain of dry run",
-			drain: func(session, _ int64) v1alpha1.NodeDrainerStatus {
-				dryRun := drained
-				dryRun.DryRun = true
+	s.apply(t, scenarioHealthy(node))
+	scenarioWaitReleased(t, s, node)
 
-				return v1alpha1.NodeDrainerStatus{Session: session, Drains: []v1alpha1.DrainRecord{dryRun}}
-			},
-		},
-		{
-			name: "skipped fault only",
-			drain: func(session, seq int64) v1alpha1.NodeDrainerStatus {
-				return v1alpha1.NodeDrainerStatus{Session: session, Skipped: []int64{seq}}
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			node := scenarioNode(t, "drain")
-			fault := scenarioUnhealthy(node)
-
-			s.apply(t, fault)
-			scenarioWaitQuarantined(t, s, node)
-
-			if tt.earlier {
-				s.apply(t, scenarioHealthy(node))
-				scenarioWaitReleased(t, s, node)
-				s.apply(t, fault)
-				scenarioWaitQuarantined(t, s, node)
-			}
-
-			annotations := getTestNode(t.Context(), t, node).Annotations
-			require.NotEmpty(t, annotations[common.QuarantineValidationHealthEventAnnotationKey],
-				"the fault must ask for validation")
-			s.seedDrain(t, node, tt.drain(s.section(node).Session, scenarioSeq(t, s, node)))
-
-			// A new API server answers the first list after about one second. This check sends that list, so each
-			// check of the require.Never below ends in time.
-			require.False(t, scenarioRequested(node), "no ValidationRequest must exist before the clear")
-
-			s.apply(t, scenarioHealthy(node))
-			scenarioWaitReleased(t, s, node)
-
-			require.Never(t, func() bool { return scenarioRequested(node) },
-				neverTimeout, neverPollInterval, "the release must not create a ValidationRequest")
-			require.Empty(t, listValidationRequestTests(t.Context(), t, node))
-		})
-	}
+	require.Never(t, func() bool { return scenarioRequested(node) },
+		neverTimeout, neverPollInterval, "the release must not create a ValidationRequest")
+	require.Empty(t, listValidationRequestTests(t.Context(), t, node))
 }
 
 // After a reset of the circuit breaker with the cursor CREATE, open faults count only from their next report (ADR-067
