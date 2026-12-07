@@ -474,6 +474,27 @@ func (e *HealthEventsExporter) processEvent(ctx context.Context, rawEvent client
 	return e.publishWithRetry(ctx, healthEventWithStatus.HealthEvent)
 }
 
+// cappedBackoff returns exponentially growing delays that stay at maxDelay once they reach it.
+// wait.Backoff.Cap is not used because reaching it also ends the retries.
+// A maxDelay of zero means no limit.
+func cappedBackoff(initial, maxDelay time.Duration, factor float64) wait.DelayFunc {
+	next := initial
+
+	return func() time.Duration {
+		if maxDelay > 0 {
+			next = min(next, maxDelay)
+		}
+
+		current := next
+
+		if factor != 0 {
+			next = time.Duration(float64(next) * factor)
+		}
+
+		return wait.Jitter(current, 0.1)
+	}
+}
+
 func (e *HealthEventsExporter) publishWithRetry(ctx context.Context, event *pb.HealthEvent) error {
 	ctx, span := tracing.StartSpan(ctx, "event_exporter.publish_with_retry")
 	defer span.End()
@@ -494,15 +515,11 @@ func (e *HealthEventsExporter) publishWithRetry(ctx context.Context, event *pb.H
 	startTime := time.Now()
 	attempt := 0
 
-	backoffConfig := wait.Backoff{
-		Steps:    e.cfg.Exporter.FailureHandling.MaxRetries + 1,
-		Duration: e.cfg.Exporter.FailureHandling.GetInitialBackoff(),
-		Factor:   e.cfg.Exporter.FailureHandling.BackoffMultiplier,
-		Jitter:   0.1,
-		Cap:      e.cfg.Exporter.FailureHandling.GetMaxBackoff(),
-	}
+	failureHandling := e.cfg.Exporter.FailureHandling
+	delay := cappedBackoff(failureHandling.GetInitialBackoff(), failureHandling.GetMaxBackoff(),
+		failureHandling.BackoffMultiplier)
 
-	err := wait.ExponentialBackoffWithContext(ctx, backoffConfig, func(ctx context.Context) (bool, error) {
+	err := delay.Until(ctx, true, true, func(ctx context.Context) (bool, error) {
 		if attempt > 0 {
 			slog.InfoContext(ctx, "Publish failed, retrying", "attempt", attempt)
 		}
@@ -521,6 +538,10 @@ func (e *HealthEventsExporter) publishWithRetry(ctx context.Context, event *pb.H
 			"attempt", attempt,
 			"maxRetries", e.cfg.Exporter.FailureHandling.MaxRetries,
 			"error", publishErr)
+
+		if attempt > e.cfg.Exporter.FailureHandling.MaxRetries {
+			return false, wait.ErrorInterrupted(nil)
+		}
 
 		return false, nil
 	})
