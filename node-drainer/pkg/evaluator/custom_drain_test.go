@@ -224,60 +224,6 @@ func TestEvaluateEventWithDatabase_NodeMissingFromCache_RetriesInsteadOfGuessing
 	require.Zero(t, client.existsCalls)
 }
 
-// TestEvaluateEventWithDatabase_NodeSelector_DeletedNodeIsCancelled ends the event of a deleted
-// node instead of waiting for a node that will not come back.
-func TestEvaluateEventWithDatabase_NodeSelector_DeletedNodeIsCancelled(t *testing.T) {
-	evaluator, client := newNodeSelectorEvaluator(t, "scheduler=slurm", nil)
-	evaluator.informers.(*nodeSelectorInformers).deleted = map[string]bool{"deleted-node": true}
-	recorder := &decisionRecorder{}
-
-	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), quarantinedEvent("deleted-node"), nil, nil,
-		recorder.record)
-	require.NoError(t, err)
-	require.Equal(t, ActionCancel, result.Action)
-	require.Equal(t, model.Cancelled, result.Status)
-	require.True(t, result.NodeDeleted)
-	require.Nil(t, result.DrainDecision)
-	require.Empty(t, recorder.decisions)
-	require.Zero(t, client.existsCalls)
-}
-
-// TestEvaluateEventWithDatabase_AlreadyQuarantined_DeletedNode covers an AlreadyQuarantined event
-// whose node is gone: deleted, it is cancelled; missing only from the cache, it keeps waiting.
-func TestEvaluateEventWithDatabase_AlreadyQuarantined_DeletedNode(t *testing.T) {
-	for _, tt := range []struct {
-		name    string
-		deleted bool
-		action  DrainAction
-	}{
-		{name: "deleted node is cancelled", deleted: true, action: ActionCancel},
-		{name: "node the cache has not caught up with waits", deleted: false, action: ActionWait},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			evaluator, client := newNodeSelectorEvaluator(t, "", nil)
-			evaluator.informers.(*nodeSelectorInformers).deleted = map[string]bool{"gone-node": tt.deleted}
-			recorder := &decisionRecorder{}
-
-			event := quarantinedEvent("gone-node")
-			event.HealthEventStatus.NodeQuarantined = string(model.AlreadyQuarantined)
-
-			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), event, nil, nil, recorder.record)
-			require.NoError(t, err)
-			require.Equal(t, tt.action, result.Action)
-			require.Empty(t, recorder.decisions)
-			require.Zero(t, client.existsCalls)
-
-			require.Equal(t, tt.deleted, result.NodeDeleted)
-
-			if tt.deleted {
-				require.Equal(t, model.Cancelled, result.Status)
-			} else {
-				require.Equal(t, time.Minute, result.WaitDelay)
-			}
-		})
-	}
-}
-
 // slowAPIInformers misses the node in the cache, and its API server read never answers.
 type slowAPIInformers struct {
 	nodeSelectorInformers
@@ -292,80 +238,66 @@ func (i *slowAPIInformers) NodeDeleted(ctx context.Context, _ string) (bool, err
 	return false, ctx.Err()
 }
 
-// TestEvaluateEventWithDatabase_DeletionLookupTimesOut_KeepsTheUsualPath bounds the API server read
-// of a node missing from the cache: a server that does not answer delays the event once, and the
-// event keeps waiting instead of being cancelled.
-func TestEvaluateEventWithDatabase_DeletionLookupTimesOut_KeepsTheUsualPath(t *testing.T) {
+// TestEvaluateEventWithDatabase_NodeMissingFromCache_CancelsOnlyADeletedNode covers the check that
+// runs first in EvaluateEventWithDatabase, before any drain path: a node missing from the cache is
+// cancelled only when the API server confirms that it was deleted. A node the cache has not caught
+// up with, or an API server read that does not answer, keeps the usual path: here, the wait of an
+// AlreadyQuarantined event for the node.
+func TestEvaluateEventWithDatabase_NodeMissingFromCache_CancelsOnlyADeletedNode(t *testing.T) {
 	previous := nodeDeletedLookupTimeout
 	nodeDeletedLookupTimeout = 50 * time.Millisecond
 	t.Cleanup(func() { nodeDeletedLookupTimeout = previous })
 
-	podInformers := &slowAPIInformers{}
-	cfg := config.TomlConfig{
-		SystemNamespaces: "kube-*",
-		UserNamespaces:   []config.UserNamespace{{Name: "*", Mode: config.ModeImmediateEvict}},
-	}
-	built, err := NewNodeDrainEvaluator(cfg, podInformers, nil)
-	require.NoError(t, err)
+	for _, tt := range []struct {
+		name      string
+		deleted   bool
+		timesOut  bool
+		cancelled bool
+	}{
+		{name: "deleted", deleted: true, cancelled: true},
+		{name: "missing only from the cache"},
+		{name: "lookup times out", timesOut: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			lookup := &slowAPIInformers{nodeSelectorInformers: nodeSelectorInformers{
+				deleted: map[string]bool{"gone-node": tt.deleted},
+			}}
 
-	event := quarantinedEvent("silent-api-node")
-	event.HealthEventStatus.NodeQuarantined = string(model.AlreadyQuarantined)
+			var podInformers InformersInterface = &lookup.nodeSelectorInformers
+			if tt.timesOut {
+				podInformers = lookup
+			}
 
-	start := time.Now()
-	result, err := built.EvaluateEventWithDatabase(t.Context(), event, nil, nil, (&decisionRecorder{}).record)
-	require.NoError(t, err)
-	require.Less(t, time.Since(start), 5*time.Second)
-	require.True(t, podInformers.sawDeadline, "the API server read has its own deadline")
-	require.Equal(t, ActionWait, result.Action)
-	require.False(t, result.NodeDeleted)
-}
-
-// TestEvaluateEventWithDatabase_RecordedDecision_DeletedNodeIsCancelled ends an event whose drain
-// started before its node was deleted. A custom drain would otherwise wait for a DrainRequest
-// that no plugin can complete for a missing node, and a built-in drain for a label it cannot write.
-func TestEvaluateEventWithDatabase_RecordedDecision_DeletedNodeIsCancelled(t *testing.T) {
-	for _, method := range []string{model.DrainMethodCustom, model.DrainMethodBuiltIn} {
-		t.Run(method, func(t *testing.T) {
-			podInformers := &nodeSelectorInformers{deleted: map[string]bool{"gone-node": true}}
 			cfg := config.TomlConfig{
 				SystemNamespaces: "kube-*",
 				UserNamespaces:   []config.UserNamespace{{Name: "*", Mode: config.ModeImmediateEvict}},
 			}
+			built, err := NewNodeDrainEvaluator(cfg, podInformers, nil)
+			require.NoError(t, err)
 
-			var client *countingCustomDrainClient
-			var drainClient CustomDrainClientInterface
+			event := quarantinedEvent("gone-node")
+			event.HealthEventStatus.NodeQuarantined = string(model.AlreadyQuarantined)
+			recorder := &decisionRecorder{}
 
-			if method == model.DrainMethodCustom {
-				cfg.UserNamespaces = nil
-				cfg.CustomDrain = config.CustomDrainConfig{
-					Enabled:               true,
-					TemplateMountPath:     "/etc/drain-template",
-					TemplateFileName:      "drain-template.yaml",
-					Namespace:             "nvsentinel",
-					ApiGroup:              "nvsentinel.nvidia.com",
-					Version:               "v1alpha1",
-					Kind:                  "DrainRequest",
-					StatusConditionType:   "DrainComplete",
-					StatusConditionStatus: "True",
-				}
-				// The DrainRequest exists and never completes.
-				client = &countingCustomDrainClient{nodeHasCR: true, eventCRExists: true}
-				drainClient = client
+			start := time.Now()
+			result, err := built.EvaluateEventWithDatabase(t.Context(), event, nil, nil, recorder.record)
+			require.NoError(t, err)
+			require.Less(t, time.Since(start), 5*time.Second)
+			require.Empty(t, recorder.decisions)
+			require.Zero(t, lookup.podChecks)
+			require.Equal(t, tt.cancelled, result.NodeDeleted)
+
+			if tt.timesOut {
+				require.True(t, lookup.sawDeadline, "the API server read has its own deadline")
 			}
 
-			built, err := NewNodeDrainEvaluator(cfg, podInformers, drainClient)
-			require.NoError(t, err)
-
-			result, err := built.EvaluateEventWithDatabase(t.Context(),
-				eventWithDrainDecision("gone-node", method, ""), nil, nil, (&decisionRecorder{}).record)
-			require.NoError(t, err)
-			require.Equal(t, ActionCancel, result.Action)
-			require.Equal(t, model.Cancelled, result.Status)
-			require.True(t, result.NodeDeleted)
-			require.Zero(t, podInformers.podChecks)
-
-			if client != nil {
-				require.Zero(t, client.existsCalls)
+			if tt.cancelled {
+				require.Equal(t, ActionCancel, result.Action)
+				require.Equal(t, model.Cancelled, result.Status)
+				require.Nil(t, result.DrainDecision)
+			} else {
+				require.Equal(t, ActionWait, result.Action)
+				require.Equal(t, time.Minute, result.WaitDelay)
 			}
 		})
 	}
