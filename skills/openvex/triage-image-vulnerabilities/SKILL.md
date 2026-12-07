@@ -5,7 +5,7 @@ description: >-
 maturity: experimental
 lifecycle: evergreen
 api-version: nvsentinel.skills/v1
-allowed-tools: Bash(scripts/openvex/*), Bash(python3 scripts/openvex/statements.py *), Bash(docker run *), Bash(docker image inspect *), Bash(jq *), Bash(make openvex-lint), Read, Grep
+allowed-tools: Bash(scripts/openvex/*), Bash(python3 scripts/openvex/statements.py *), Bash(docker run *), Bash(docker image inspect *), Bash(jq *), Bash(make openvex-lint), Bash(gh workflow run *), Read, Grep
 ---
 
 # Triage Image Vulnerabilities
@@ -22,6 +22,7 @@ A statement records that the vulnerability does not affect the image. Write one 
 
 - The images to triage, for example `ghcr.io/nvidia/nvsentinel/gpu-reset:main-6e388be`. The weekly scan scans the latest publish from `main`, tagged `main-<short commit>`.
 - Docker, `jq` and `yq`. The images can be several GB. On a slow connection, run the scan on a CI runner instead.
+- A checkout where `origin/main` is `NVIDIA/NVSentinel` `main`. In a clone of a fork, `origin` is the fork, so pass the remote of `NVIDIA/NVSentinel` to `statements.py` in step 6, for example `--base-ref upstream/main`.
 
 ## Steps
 
@@ -32,6 +33,15 @@ A statement records that the vulnerability does not affect the image. Write one 
    ```
 
    For each image, the script prints the critical and high counts without and with `.openvex.json`, and one line for each finding left: vulnerability ID, package type, name, version, PURL and location. It counts like the weekly scan: the Grype version of `.versions.yaml`, only findings with a fix, and the severity from the CVSS score. Grype's own severity label can differ, so do not use it.
+
+   An image that is too large to pull, for example the 25 GB NCCL images, can be scanned from its SBOM attestation. Get the SBOM as [SECURITY.md](../../../SECURITY.md#cyclonedx-sbom-software-bill-of-materials) shows, then scan it:
+
+   ```bash
+   docker run --rm -v "$PWD:/w" "anchore/grype:$(yq '.container_tools.grype' .versions.yaml)" \
+     sbom:/w/IMAGE.cdx.json --only-fixed -o json > IMAGE.grype.json
+   ```
+
+   The PURLs are the same as in an image scan. Grype does not apply `.openvex.json` to an SBOM, so this lists every finding with a fix, and it uses Grype's severity label. Take the critical and high findings from the Security tab, and leave out each finding that a statement in `.openvex.json` already covers by vulnerability, image and PURL. Step 9 checks the result with the scan of the weekly workflow.
 
 2. Read each advisory. Find what the vulnerable code is (a function, a module, a program) and what an attacker needs to reach it. Use the source of the advisory: the Ubuntu or Debian security tracker for `deb` packages, the Go vulnerability database (`https://vuln.go.dev/ID/<ID>.json`) for Go modules, GitHub advisories for `GHSA-` IDs.
 
@@ -44,8 +54,8 @@ A statement records that the vulnerability does not affect the image. Write one 
    | Package | Evidence |
    |---|---|
    | Python package, or a library that a Python program can load | `scripts/openvex/trace.sh IMAGE [DOCKER-RUN-OPTION...] -- [COMMAND...]` runs the program and lists the Python distributions and OS packages its processes load. Run each mode of the program, as far as it gets without a GPU or a cluster. |
-   | Library of a native binary | `ldd BINARY` in the image. Add the paths to a file and pass it to `trace.sh -l` to map them to packages. `ldd` lists only the libraries that the binary links. It does not list the libraries that a program opens at run time with `dlopen`, for example `libibverbs`, which NCCL opens. Find those in the source or the documentation of the program. |
-   | A loaded library, where only some functions are vulnerable | From the advisory or the source of the library, find how the vulnerable code is reached. Then run `readelf -W --dyn-syms` on each binary and library that the processes load, in an image that has binutils, to list the functions each one imports from the vulnerable library. Imports show only direct calls, so they support the decision but do not prove it. Conclude that the vulnerable code does not run only when the advisory or the source shows that it is reached only through functions that nothing in the image imports, looks up by name, or calls internally, for example from an initializer of a loaded library. |
+   | Library of a native binary | `ldd BINARY` in the image. Add the paths to a file and pass it to `trace.sh -l` to map them to packages. To find every program that links a library, run `ldd` on each ELF file of the image. `ldd` lists only the libraries that the binary links. It does not list the libraries that a program opens at run time with `dlopen`, for example `libibverbs`, which NCCL opens. Find those in the source or the documentation of the program. Some libraries also list them in an ELF note, which `readelf -n` prints: for example, the `.note.dlopen` of libsystemd lists the libraries that it can open. |
+   | A loaded library, where only some functions are vulnerable | From the advisory or the source of the library, find how the vulnerable code is reached. Then run `readelf -W --dyn-syms` on each binary and library that the processes load, in an image that has binutils or on files copied out of the image with `docker cp`, to list the functions each one imports from the vulnerable library. Imports show only direct calls, so they support the decision but do not prove it. Conclude that the vulnerable code does not run only when the advisory or the source shows that it is reached only through functions that nothing in the image imports, looks up by name, or calls internally, for example from an initializer of a loaded library. |
    | Go module in a binary that NVSentinel does not build, for example kubectl | `govulncheck -mode=binary -show traces BINARY`, with the govulncheck version of `.versions.yaml`, lists potential matches: vulnerable functions that it finds in the binary, or, when it cannot read the symbols, those of the module. A listed function may run. A missing result does not show that the code cannot run, for example when the database does not have the advisory yet, or govulncheck cannot assess the module. Decide from the advisory and from how the image uses the binary. |
    | Program, for example perl, apt or curl | The programs that step 3 found, and the scripts they run. |
 
@@ -72,11 +82,19 @@ A statement records that the vulnerability does not affect the image. Write one 
    make openvex-lint
    ```
 
-   The script merges the rows into `.openvex.json`: one statement for each vulnerability and justification, with one product for each image. It formats the document and sets its version to one more than on `origin/main`.
+   The script merges the rows into `.openvex.json`: one statement for each vulnerability and justification, with one product for each image. It formats the document and sets its version to one more than on `origin/main`, or on the ref of `--base-ref`.
 
-7. Run step 1 again on the same images. Each image shows 0 critical and 0 high with the document, except the findings that step 5 stopped on.
+7. Run step 1 again on the same images. Each image shows 0 critical and 0 high with the document, except the findings that step 5 stopped on. For an image that you scanned from its SBOM, check that a statement covers each finding, as in step 1.
 
 8. Open a pull request with `.openvex.json`. A maintainer reviews each statement, so its description holds the evidence: for each reason, the findings it covers and how step 4 showed it, and the code paths that the evidence did not cover. Include the counts of step 1 and step 7 for each image.
+
+9. Run the scan of the weekly workflow with the document of the pull request. The copy of the pull request in `NVIDIA/NVSentinel`, the branch `pull-request/<number>`, has the workflow and the document:
+
+   ```bash
+   gh workflow run "Weekly Image Scan" -R NVIDIA/NVSentinel --ref pull-request/<number>
+   ```
+
+   The branch exists after the pull request is copied: at once for a trusted author, otherwise after a maintainer comments `/ok to test`. The run scans the images of the latest publish from `main` on the CI runners, so it also covers the images that are too large to scan locally. It files its results under that branch, so the alerts of `main` do not change. Each image shows 0 results in the run summary, except the findings that step 5 stopped on. Add the link of the run to the description of the pull request.
 
 ## Output
 
