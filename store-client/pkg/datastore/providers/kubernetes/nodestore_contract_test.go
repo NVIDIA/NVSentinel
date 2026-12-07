@@ -194,6 +194,13 @@ func contractSection(session int64, state v1alpha1.QuarantineState, upTo int64) 
 	return &v1alpha1.FaultQuarantineStatus{Session: session, State: state, ReportAgainUpTo: upTo}
 }
 
+// contractEnded returns s with endedUpTo, the spec.seq of the latest record of a session end.
+func contractEnded(s *v1alpha1.FaultQuarantineStatus, endedUpTo int64) *v1alpha1.FaultQuarantineStatus {
+	s.EndedUpTo = endedUpTo
+
+	return s
+}
+
 // contractQuarantine returns a stored section of fault-quarantine as a view shows it. It returns nil for nil.
 func contractQuarantine(s *v1alpha1.FaultQuarantineStatus) *datastore.QuarantineStatus {
 	if s == nil {
@@ -202,7 +209,7 @@ func contractQuarantine(s *v1alpha1.FaultQuarantineStatus) *datastore.Quarantine
 
 	return &datastore.QuarantineStatus{
 		Session: s.Session, State: datastore.QuarantineState(s.State),
-		ReportAgainUpTo: datastore.OrderKey(s.ReportAgainUpTo),
+		ReportAgainUpTo: datastore.OrderKey(s.ReportAgainUpTo), EndedUpTo: datastore.OrderKey(s.EndedUpTo),
 	}
 }
 
@@ -219,11 +226,6 @@ func contractRelease(cancelled bool) contractWriteFunc {
 	return func(ctx context.Context, store datastore.NodeStore, v *datastore.NodeView) error {
 		return store.RecordRelease(ctx, v, datastore.Release{Cancelled: cancelled})
 	}
-}
-
-// contractReleaseReportAgain records a release with a report-again request.
-func contractReleaseReportAgain(ctx context.Context, store datastore.NodeStore, v *datastore.NodeView) error {
-	return store.RecordRelease(ctx, v, datastore.Release{ReportAgain: true})
 }
 
 func contractRequest(upTo datastore.OrderKey) contractWriteFunc {
@@ -752,15 +754,15 @@ func TestWatch_OlderCRD_FailsOnlyForAFieldThatTheConsumerWrites(t *testing.T) {
 }
 
 // RecordQuarantine starts the next session: Quarantined, or WouldQuarantine in dry run. The report-again request
-// stays.
+// and endedUpTo stay.
 func TestRecordQuarantine_Sections_WriteTheNextSession(t *testing.T) {
 	contractRunWrites(t, []contractWrite{
 		{name: "no section", write: contractStart(false),
 			want: contractSection(1, v1alpha1.QuarantineStateQuarantined, 0)},
 		{name: "no section, dry run", write: contractStart(true),
 			want: contractSection(1, v1alpha1.QuarantineStateWouldQuarantine, 0)},
-		{name: "after a release", seed: contractSection(2, v1alpha1.QuarantineStateReleased, 2),
-			write: contractStart(false), want: contractSection(3, v1alpha1.QuarantineStateQuarantined, 2)},
+		{name: "after a release", seed: contractEnded(contractSection(2, v1alpha1.QuarantineStateReleased, 2), 3),
+			write: contractStart(false), want: contractEnded(contractSection(3, v1alpha1.QuarantineStateQuarantined, 2), 3)},
 		{name: "after a cancel, dry run", seed: contractSection(2, v1alpha1.QuarantineStateCancelled, 3),
 			write: contractStart(true), want: contractSection(3, v1alpha1.QuarantineStateWouldQuarantine, 3)},
 		{name: "after a report-again request alone", seed: contractSection(0, "", 3),
@@ -770,26 +772,23 @@ func TestRecordQuarantine_Sections_WriteTheNextSession(t *testing.T) {
 
 // RecordRelease ends the session that holds the node, with the same request. A cancel also sets the request to
 // Latest. A cancel when no session holds the node takes the next session number. So the end state of the earlier
-// session stays.
+// session stays. Each record of a session end sets endedUpTo to Latest.
 func TestRecordRelease_Sections_EndOrCancelTheSession(t *testing.T) {
 	contractRunWrites(t, []contractWrite{
 		{name: "holding session ends", seed: contractSection(2, v1alpha1.QuarantineStateQuarantined, 1),
-			write: contractRelease(false), want: contractSection(2, v1alpha1.QuarantineStateReleased, 1)},
-		{name: "holding session ends with a report-again request",
-			seed:  contractSection(2, v1alpha1.QuarantineStateQuarantined, 1),
-			write: contractReleaseReportAgain, want: contractSection(2, v1alpha1.QuarantineStateReleased, 3)},
+			write: contractRelease(false), want: contractEnded(contractSection(2, v1alpha1.QuarantineStateReleased, 1), 3)},
 		{name: "holding session is cancelled", seed: contractSection(2, v1alpha1.QuarantineStateQuarantined, 1),
-			write: contractRelease(true), want: contractSection(2, v1alpha1.QuarantineStateCancelled, 3)},
+			write: contractRelease(true), want: contractEnded(contractSection(2, v1alpha1.QuarantineStateCancelled, 3), 3)},
 		{name: "dry-run session is cancelled", seed: contractSection(2, v1alpha1.QuarantineStateWouldQuarantine, 1),
-			write: contractRelease(true), want: contractSection(2, v1alpha1.QuarantineStateCancelled, 3)},
+			write: contractRelease(true), want: contractEnded(contractSection(2, v1alpha1.QuarantineStateCancelled, 3), 3)},
 		{name: "cancel after a release takes the next session",
-			seed:  contractSection(2, v1alpha1.QuarantineStateReleased, 1),
-			write: contractRelease(true), want: contractSection(3, v1alpha1.QuarantineStateCancelled, 3)},
+			seed:  contractEnded(contractSection(2, v1alpha1.QuarantineStateReleased, 1), 2),
+			write: contractRelease(true), want: contractEnded(contractSection(3, v1alpha1.QuarantineStateCancelled, 3), 3)},
 		{name: "cancel after a cancel takes the next session",
-			seed:  contractSection(2, v1alpha1.QuarantineStateCancelled, 2),
-			write: contractRelease(true), want: contractSection(3, v1alpha1.QuarantineStateCancelled, 3)},
+			seed:  contractEnded(contractSection(2, v1alpha1.QuarantineStateCancelled, 2), 2),
+			write: contractRelease(true), want: contractEnded(contractSection(3, v1alpha1.QuarantineStateCancelled, 3), 3)},
 		{name: "cancel with no section takes session 1", write: contractRelease(true),
-			want: contractSection(1, v1alpha1.QuarantineStateCancelled, 3)},
+			want: contractEnded(contractSection(1, v1alpha1.QuarantineStateCancelled, 3), 3)},
 	})
 }
 
@@ -987,7 +986,8 @@ func TestWrites_FieldsOfANewerRelease_StayAndGenerationDoesNotChange(t *testing.
 		}
 	}
 
-	assert.Equal(t, contractSection(3, v1alpha1.QuarantineStateReleased, 3), get(t, node).Status.FaultQuarantine)
+	assert.Equal(t, contractEnded(contractSection(3, v1alpha1.QuarantineStateReleased, 3), 3),
+		get(t, node).Status.FaultQuarantine)
 }
 
 // The node store works with only these rules: get, list and watch on NodeHealth objects, patch on their status, and
@@ -1039,7 +1039,8 @@ func TestNodeStore_OnlyTheNeededRules_WatchesViewsAndWrites(t *testing.T) {
 		require.NoError(t, write.write(t.Context(), store, v), write.name)
 	}
 
-	assert.Equal(t, contractSection(2, v1alpha1.QuarantineStateReleased, 3), get(t, node).Status.FaultQuarantine)
+	assert.Equal(t, contractEnded(contractSection(2, v1alpha1.QuarantineStateReleased, 3), 3),
+		get(t, node).Status.FaultQuarantine)
 
 	w, _ := newTestWriter()
 	mark := log.mark()

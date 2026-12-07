@@ -65,10 +65,10 @@ type NodeStore interface {
 	// the section of v that it wrote. So the consumer can write again in the same pass.
 	RecordQuarantine(ctx context.Context, v *NodeView, q Quarantine) error
 
-	// RecordRelease records the end of the session: Released, or Cancelled for r.Cancelled. A cancel, and a
-	// release with r.ReportAgain, also raise the report-again request of fault-quarantine to v.Latest in the same
-	// write. A cancel when no session holds
-	// the node is for a session that started with no record, so it takes the next session number.
+	// RecordRelease records the end of the session: Released, or Cancelled for r.Cancelled. A cancel also sets
+	// the report-again request of fault-quarantine to v.Latest in the same write. A cancel when no session holds
+	// the node is for a session that started with no record, so it takes the next session number. The write
+	// also raises EndedUpTo to v.Latest.
 	RecordRelease(ctx context.Context, v *NodeView, r Release) error
 
 	// RecordDrain writes the section of node-drainer. Each write of node-drainer can change its records,
@@ -192,6 +192,10 @@ type QuarantineStatus struct {
 	// these faults. In Kubernetes mode, it sees the request when it reads or writes the NodeHealth object. At
 	// a repeat, it reads the object again if it last read or wrote the object at least one minute before.
 	ReportAgainUpTo OrderKey
+
+	// EndedUpTo is the Latest of the view on which fault-quarantine recorded the end of a session. Each entry of
+	// the quarantine annotation of an ended session has an order key at or below it.
+	EndedUpTo OrderKey
 }
 
 // Holds reports whether the latest session holds the node: its state is Quarantined or WouldQuarantine. It is
@@ -320,11 +324,6 @@ type Quarantine struct {
 type Release struct {
 	// Cancelled records Cancelled in place of Released. The same write makes a report-again request.
 	Cancelled bool
-
-	// ReportAgain makes a report-again request in the same write, also for Released. fault-quarantine asks for
-	// one when the last fault of the session cleared in the view. So each entry of the session is at or below the
-	// request, also for another fault-quarantine pod, and the open faults of the view count from their next report.
-	ReportAgain bool
 }
 
 // UnsupportedNodeStore is the NodeStore of a provider that does not implement NodeStore yet. Each of its

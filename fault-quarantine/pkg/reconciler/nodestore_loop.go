@@ -160,8 +160,8 @@ func nodeChangeQueuesPass(oldNode, newNode *corev1.Node) bool {
 // the informer saw, with the quarantine annotation of the Node of the informer event. So a node that the operator
 // cordons again before the pass still ends its session, also after a join. A callback can come after a pass already
 // ended that session from a live read of the Node, and after a later session started. It does not end the later
-// session, because the cancel or the release raised the report-again request over each entry that the callback saw
-// (seenOnNode).
+// session, because the record of the cancel or the release raised endedUpTo over each entry that the callback saw.
+// seenOnNode gives the exceptions.
 func (r *Reconciler) queueEndedSession(seen informer.ManualChange) func(*corev1.Node) error {
 	return func(node *corev1.Node) error {
 		slog.Info("Queued the node for quarantine cancellation", "node", node.Name)
@@ -827,10 +827,11 @@ func (r *Reconciler) countStepTwo(name string, res stepTwo) {
 // When no key is left, it releases the node as database mode does. The last key stays until the release succeeds, as
 // removeEventFromAnnotation does. Before the release, it reads the NodeHealth object from the API server, because the
 // cache can lag a write of the platform connector that opened a fault again. Such a write keeps the node cordoned, and
-// the next pass decides again. After the release, it records Released with a report-again request for the Latest of v.
-// Every fault of v that held the node cleared, and no rule matches the other open faults of v. So these faults count
-// only from their next report, as each event counts once in database mode. A late uncordon of the session then finds
-// each entry of the session at or below the request, also in another fault-quarantine pod (seenOnNode).
+// the next pass decides again. After the release, it records Released, which raises endedUpTo to the Latest of v. A
+// late uncordon of the session then finds each entry of the session at or below endedUpTo, also in another
+// fault-quarantine pod (seenOnNode). The record keeps reportAgainUpTo, so each later pass evaluates the open faults
+// that no rule matches again. When the record fails, for example on a conflict with a write of node-drainer, step 1 of
+// the next pass records Released, which raises endedUpTo too.
 //
 // Known limit: a fault that opens again after that read and before the uncordon still gets the uncordon. The next pass
 // cordons the node again, and the drain of the new session evicts what landed on the node. The release update also
@@ -880,7 +881,7 @@ func (r *Reconciler) releaseClearedFaults(ctx context.Context, v *datastore.Node
 
 	emitRemediationDurations(name, annotations, v)
 
-	return recorded(r.nodeStore.RecordRelease(ctx, v, datastore.Release{ReportAgain: true}), name, "the release")
+	return recorded(r.nodeStore.RecordRelease(ctx, v, datastore.Release{}), name, "the release")
 }
 
 // countProcessingError counts errType for err, but not for a Node that someone created again with the same name. A pass

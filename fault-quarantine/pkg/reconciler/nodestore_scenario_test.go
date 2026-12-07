@@ -419,17 +419,19 @@ func scenarioQuarantined(session, upTo int64) v1alpha1.FaultQuarantineStatus {
 	}
 }
 
-// scenarioReleased returns the section of fault-quarantine of a session that fault-quarantine released.
-func scenarioReleased(session, upTo int64) v1alpha1.FaultQuarantineStatus {
+// scenarioReleased returns the section of fault-quarantine of a session that fault-quarantine released, with no
+// report-again request. endedUpTo is the spec.seq that the record of the release read.
+func scenarioReleased(session, endedUpTo int64) v1alpha1.FaultQuarantineStatus {
 	return v1alpha1.FaultQuarantineStatus{
-		Session: session, State: v1alpha1.QuarantineStateReleased, ReportAgainUpTo: upTo,
+		Session: session, State: v1alpha1.QuarantineStateReleased, EndedUpTo: endedUpTo,
 	}
 }
 
-// scenarioCancelled returns the section of fault-quarantine of a session that someone else ended.
+// scenarioCancelled returns the section of fault-quarantine of a session that someone else ended. The record of the
+// cancel raises the report-again request and endedUpTo to the spec.seq that it read.
 func scenarioCancelled(session, upTo int64) v1alpha1.FaultQuarantineStatus {
 	return v1alpha1.FaultQuarantineStatus{
-		Session: session, State: v1alpha1.QuarantineStateCancelled, ReportAgainUpTo: upTo,
+		Session: session, State: v1alpha1.QuarantineStateCancelled, ReportAgainUpTo: upTo, EndedUpTo: upTo,
 	}
 }
 
@@ -919,6 +921,43 @@ func (f *scenarioFaults) count(method string) int {
 	defer f.mu.Unlock()
 
 	return f.requests[method]
+}
+
+// scenarioConflictOnce gives the first PATCH request to path after arm a conflict. Right before that request, it writes
+// the section of node-drainer in the NodeHealth object of node, as node-drainer can do after the uncordon of a release.
+// So the request carries an old resourceVersion. conflicts counts the replies with 409.
+type scenarioConflictOnce struct {
+	path, node string
+
+	armed     atomic.Bool
+	once      sync.Once
+	writeErr  atomic.Pointer[error]
+	conflicts atomic.Int32
+}
+
+func (c *scenarioConflictOnce) wrap(next http.RoundTripper) http.RoundTripper {
+	return scenarioRoundTripper(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodPatch || req.URL.Path != c.path || !c.armed.Load() {
+			return next.RoundTrip(req)
+		}
+
+		c.once.Do(func() {
+			patch := []byte(`{"status":{"nodeDrainer":{"session":1,"reportAgainUpTo":0}}}`)
+
+			_, err := e2eTestDynamicClient.Resource(scenarioNodeHealths).Patch(e2eTestContext, c.node,
+				types.MergePatchType, patch, metav1.PatchOptions{}, "status")
+			if err != nil {
+				c.writeErr.Store(&err)
+			}
+		})
+
+		resp, err := next.RoundTrip(req)
+		if err == nil && resp.StatusCode == http.StatusConflict {
+			c.conflicts.Add(1)
+		}
+
+		return resp, err
+	})
 }
 
 // scenarioTake takes one from n when n is above zero, and reports whether it did.

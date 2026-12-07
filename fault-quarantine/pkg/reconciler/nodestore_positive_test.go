@@ -281,7 +281,7 @@ func TestNodeStoreLoop_TwoFaultsClearOneByOne_KeepsTheCordonThenReleases(t *test
 	assert.True(t, scenarioAnnotated(n, scenarioUnhealthy(node, gpu1...)))
 	assert.Equal(t, new(scenarioQuarantined(1, 0)), s.section(node))
 
-	// A release raises the report-again request to the Latest of its view.
+	// A release keeps the report-again request and raises endedUpTo to the Latest of its view.
 	s.apply(t, scenarioHealthy(node, gpu1...))
 	latest := scenarioSeq(t, s, node)
 	require.Eventually(t, scenarioSectionIs(s, node, scenarioReleased(1, latest)),
@@ -293,8 +293,11 @@ func TestNodeStoreLoop_TwoFaultsClearOneByOne_KeepsTheCordonThenReleases(t *test
 	assert.NotContains(t, n.Annotations, common.QuarantineHealthEventAnnotationKey)
 	verifyUnquarantineLabels(t, n)
 
+	session2 := scenarioQuarantined(2, 0)
+	session2.EndedUpTo = latest
+
 	s.apply(t, scenarioUnhealthy(node, gpu0...))
-	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(2, latest)),
+	require.Eventually(t, scenarioSectionIs(s, node, session2),
 		eventuallyTimeout, eventuallyPollInterval, "the fault that opens again starts session 2")
 	assert.True(t, getTestNode(ctx, t, node).Spec.Unschedulable)
 	assert.ElementsMatch(t, scenarioFaultIDs(t, s, node), scenarioEntryIDs(node),
@@ -587,6 +590,58 @@ func TestNodeStoreLoop_TransientRuleError_AppliesNothingThenAll(t *testing.T) {
 	assert.Equal(t, 1, patches.count(http.MethodPatch), "one Node update applies every action of the fault")
 }
 
+// A fault that no rule matches is open when session 1 ends. The record of the release keeps reportAgainUpTo, so each
+// later pass evaluates the fault again (ADR-067, "The difference that a consumer can see"). A Node label then makes a
+// rule match the fault. The next pass quarantines the node with the same event of the fault, with no new report.
+func TestNodeStoreLoop_OpenFaultAtARelease_QuarantinesWhenALabelMatchesIt(t *testing.T) {
+	const poolLabel = "scenario.nvsentinel.example.com/pool"
+
+	ctx, cancel := context.WithTimeout(e2eTestContext, time.Minute)
+	defer cancel()
+
+	rules := sessionEndRules()
+	rules.RuleSets = append(rules.RuleSets, config.QuarantineRuleSet{
+		RuleSetMeta: config.RuleSetMeta{
+			Enabled: true, Name: "scenario-pool", Version: "1", Priority: 10,
+			Match: config.Match{All: []config.Rule{
+				{Kind: "HealthEvent", Expression: "event.checkName == 'GpuMemWatch'"},
+				{Kind: "Node", Expression: "'" + poolLabel + "' in node.metadata.labels"},
+			}},
+		},
+		Cordon: config.Cordon{ShouldCordon: true},
+	})
+
+	node := scenarioNode(t, "label-later")
+	s := startNodeStore(t, nodeStoreOptions{TomlConfig: rules})
+
+	xid := []scenarioEventOpt{scenarioCheck("GpuXidError"), scenarioGPU("0")}
+
+	s.apply(t, scenarioUnhealthy(node, xid...), scenarioUnhealthy(node, scenarioCheck("GpuMemWatch"), scenarioGPU("1")))
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
+		eventuallyTimeout, eventuallyPollInterval, "the XID quarantines the node")
+	require.Len(t, scenarioEntries(node), 1, "no rule matches the memory fault yet")
+
+	s.apply(t, scenarioHealthy(node, xid...))
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioReleased(1, scenarioSeq(t, s, node))),
+		eventuallyTimeout, eventuallyPollInterval, "the clear of the XID releases the node")
+
+	memory := scenarioFaultIDs(t, s, node)
+	require.Len(t, memory, 1, "the memory fault stays open")
+
+	updateTestNode(ctx, t, node, func(n *corev1.Node) { n.Labels[poolLabel] = "a" })
+	require.Eventually(t, func() bool {
+		n, err := s.r.k8sClient.NodeInformer.GetNode(node)
+
+		return err == nil && n.Labels[poolLabel] == "a"
+	}, eventuallyTimeout, eventuallyPollInterval, "the Node cache has the label")
+
+	// A label change queues no pass, so a fault that no rule matches writes the object and queues one.
+	s.apply(t, scenarioUnhealthy(node, scenarioCheck("GpuNvlinkWatch"), scenarioGPU("2")))
+	require.Eventually(t, func() bool { return scenarioInSession(s, node, 2) },
+		eventuallyTimeout, eventuallyPollInterval, "the label makes the rule match the memory fault")
+	assert.Equal(t, memory, scenarioEntryIDs(node), "session 2 holds the memory fault with its first event")
+}
+
 // A pass for a Node that the cache does not have yet reads the Node from the API server and quarantines it. It does
 // not wait for the resync.
 func TestNodeStoreLoop_NodeMissingFromCache_ReadsLiveAndQuarantines(t *testing.T) {
@@ -683,7 +738,11 @@ func TestNodeStoreLoop_OperatorRemovesTheAnnotation_RecordsReleasedThenQuarantin
 		delete(n.Annotations, common.QuarantineHealthEventAnnotationKey)
 	})
 
-	want := []v1alpha1.FaultQuarantineStatus{scenarioReleased(1, 0), scenarioQuarantined(2, 0)}
+	// The record of the release raises endedUpTo to the spec.seq that it read, and session 2 keeps it.
+	seq := scenarioSeq(t, s, node)
+	session2 := scenarioQuarantined(2, 0)
+	session2.EndedUpTo = seq
+	want := []v1alpha1.FaultQuarantineStatus{scenarioReleased(1, seq), session2}
 
 	var sections []v1alpha1.FaultQuarantineStatus
 

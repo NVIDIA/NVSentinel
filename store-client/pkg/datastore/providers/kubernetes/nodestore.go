@@ -404,6 +404,7 @@ func quarantineOf(s *v1alpha1.FaultQuarantineStatus) *datastore.QuarantineStatus
 		Session:         s.Session,
 		State:           datastore.QuarantineState(s.State),
 		ReportAgainUpTo: datastore.OrderKey(s.ReportAgainUpTo),
+		EndedUpTo:       datastore.OrderKey(s.EndedUpTo),
 	}
 }
 
@@ -534,9 +535,9 @@ func (s *nodeStore) RecordQuarantine(ctx context.Context, v *datastore.NodeView,
 	return s.writeQuarantine(ctx, v, next)
 }
 
-// RecordRelease writes Released for the session. A cancel writes Cancelled. A cancel, and a release with
-// r.ReportAgain, raise the report-again request to v.Latest. A cancel when no session holds the node takes the next
-// session number. So the end state of the earlier session stays for the other consumers.
+// RecordRelease writes Released for the session. A cancel writes Cancelled and raises the report-again request to
+// v.Latest. A cancel when no session holds the node takes the next session number. So the end state of the earlier
+// session stays for the other consumers. Both raise endedUpTo to v.Latest.
 func (s *nodeStore) RecordRelease(ctx context.Context, v *datastore.NodeView, r datastore.Release) error {
 	if v == nil {
 		return errNoView
@@ -544,6 +545,7 @@ func (s *nodeStore) RecordRelease(ctx context.Context, v *datastore.NodeView, r 
 
 	next := sectionOf(v.Quarantine)
 	next.State = v1alpha1.QuarantineStateReleased
+	next.EndedUpTo = max(next.EndedUpTo, int64(v.Latest))
 
 	if r.Cancelled {
 		if !v.Quarantine.Holds() {
@@ -551,9 +553,6 @@ func (s *nodeStore) RecordRelease(ctx context.Context, v *datastore.NodeView, r 
 		}
 
 		next.State = v1alpha1.QuarantineStateCancelled
-	}
-
-	if r.Cancelled || r.ReportAgain {
 		next.ReportAgainUpTo = max(next.ReportAgainUpTo, int64(v.Latest))
 	}
 
@@ -590,6 +589,7 @@ func sectionOf(q *datastore.QuarantineStatus) v1alpha1.FaultQuarantineStatus {
 
 	return v1alpha1.FaultQuarantineStatus{
 		Session: q.Session, State: v1alpha1.QuarantineState(q.State), ReportAgainUpTo: int64(q.ReportAgainUpTo),
+		EndedUpTo: int64(q.EndedUpTo),
 	}
 }
 

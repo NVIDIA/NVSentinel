@@ -758,14 +758,16 @@ func TestNodeStoreLoop_ReCordonBeforeTheRecord_StillCancels(t *testing.T) {
 
 // The Node cache lags, so a pass reads the uncordon or the untaint of the operator from the API server. It cancels
 // session 1, and a repeat of the fault starts session 2. Only then does the Node informer deliver the change, so its
-// callback is late. The change was on session 1, so fault-quarantine never cancels session 2 for it. In the last case,
-// the operator cordons the node again after the uncordon. So the live Node looks quarantined, and session 1 ends by
-// the release of its fault, which raises no report-again request.
+// callback is late. The change was on session 1, so fault-quarantine never cancels session 2 for it. In the last two
+// cases, the operator cordons the node again after the uncordon. So the live Node looks quarantined, and session 1
+// ends by the release of its fault. The record of the release raises endedUpTo over the entry of session 1. In the
+// last case, a write of node-drainer gives that record a conflict, and step 1 of the next pass records the release.
 func TestNodeStoreLoop_LateCallbackOfAnEndedSession_NeverCancelsTheNextSession(t *testing.T) {
 	tests := []struct {
-		name    string
-		end     func(*corev1.Node) // the change of the operator to the Node
-		release bool               // the operator cordons the node again, and the fault clears
+		name     string
+		end      func(*corev1.Node) // the change of the operator to the Node
+		release  bool               // the operator cordons the node again, and the fault clears
+		conflict bool               // the record of the release gets a conflict
 	}{
 		{name: "uncordon", end: uncordonTestNode},
 		{
@@ -777,13 +779,20 @@ func TestNodeStoreLoop_LateCallbackOfAnEndedSession_NeverCancelsTheNextSession(t
 			},
 		},
 		{name: "uncordon and cordon again, then a release", end: uncordonTestNode, release: true},
+		{
+			name: "uncordon and cordon again, then a release whose record conflicts",
+			end:  uncordonTestNode, release: true, conflict: true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			node := scenarioNode(t, "late-callback")
 			gate := &scenarioWatchGate{}
-			s := startNodeStore(t, nodeStoreOptions{TomlConfig: scenarioRules(), NodeWatch: gate.wrap})
+			conflict := &scenarioConflictOnce{path: scenarioStatusPath(node), node: node}
+			s := startNodeStore(t, nodeStoreOptions{
+				TomlConfig: scenarioRules(), NodeWatch: gate.wrap, Wrap: conflict.wrap,
+			})
 			t.Cleanup(gate.resume) // the cleanups run in reverse order, so the gate opens before fault-quarantine stops
 
 			// cached reports whether the Node cache has the version of the Node that the API server has.
@@ -806,6 +815,7 @@ func TestNodeStoreLoop_LateCallbackOfAnEndedSession_NeverCancelsTheNextSession(t
 			ended := v1alpha1.QuarantineStateCancelled
 			if tt.release {
 				updateTestNode(t.Context(), t, node, func(n *corev1.Node) { n.Spec.Unschedulable = true })
+				conflict.armed.Store(tt.conflict)
 				s.apply(t, scenarioHealthy(node))
 
 				ended = v1alpha1.QuarantineStateReleased
@@ -819,6 +829,11 @@ func TestNodeStoreLoop_LateCallbackOfAnEndedSession_NeverCancelsTheNextSession(t
 				return n != nil && !scenarioIsAnnotated(n) &&
 					section != nil && section.Session == 1 && section.State == ended
 			}, eventuallyTimeout, eventuallyPollInterval, "session 1 must end")
+
+			if tt.conflict {
+				require.Nil(t, conflict.writeErr.Load(), "the write of node-drainer must succeed")
+				require.Positive(t, conflict.conflicts.Load(), "the record of the release must get a conflict")
+			}
 
 			// The repeat goes on a new connection, so the writer writes the fault again above the report-again request.
 			s.apply(t, fault)
@@ -844,8 +859,8 @@ func TestNodeStoreLoop_LateCallbackOfAnEndedSession_NeverCancelsTheNextSession(t
 // Two fault-quarantine pods run at once, as in a rollout. The operator takes session 1 over: an uncordon, then a cordon
 // again. Both Node watches lag, so pod A releases session 1 when the fault clears, and a repeat starts session 2. The
 // watch of the NodeHealth objects of pod B lags too. Pod B then gets the late uncordon of session 1 while its view
-// still shows session 1, so its cancel write fails on the old version. When its view catches up, the release has
-// raised the report-again request over session 1 in the object. So neither pod cancels session 2.
+// still shows session 1, so its cancel write fails on the old version. When its view catches up, the record of the
+// release has raised endedUpTo over session 1 in the object. So neither pod cancels session 2.
 func TestNodeStoreLoop_LateCallbackInAnotherPod_NeverCancelsTheNextSession(t *testing.T) {
 	node := scenarioNode(t, "two-pods")
 	nodesA, nodesB := &scenarioWatchGate{}, &scenarioWatchGate{}

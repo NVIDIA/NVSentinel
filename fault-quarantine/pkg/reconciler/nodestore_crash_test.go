@@ -171,7 +171,7 @@ func TestNodeStoreLoop_CrashAfterValidationRequest_CreatesOneRequest(t *testing.
 }
 
 // fault-quarantine stops after the release update and before its record. The annotation is gone, and the session is
-// still Quarantined. After the restart, step 1 records Released (ADR-067, "The passes").
+// still Quarantined. After the restart, step 1 records Released (ADR-067, "The passes"), which raises endedUpTo.
 func TestNodeStoreLoop_CrashAfterReleaseNodeUpdate_RecordsReleased(t *testing.T) {
 	ctx, cancel := context.WithTimeout(e2eTestContext, 2*time.Minute)
 	defer cancel()
@@ -199,7 +199,7 @@ func TestNodeStoreLoop_CrashAfterReleaseNodeUpdate_RecordsReleased(t *testing.T)
 
 	s.restart(t, nodeStoreOptions{TomlConfig: rules})
 
-	require.Eventually(t, scenarioSectionIs(s, node, scenarioReleased(1, 0)),
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioReleased(1, scenarioSeq(t, s, node))),
 		eventuallyTimeout, eventuallyPollInterval, "the restart records Released")
 
 	n = getTestNode(ctx, t, node)

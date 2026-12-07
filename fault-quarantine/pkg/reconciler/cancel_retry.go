@@ -89,19 +89,22 @@ type pendingSessionEnd struct {
 
 // seenOnNode returns seen, or nothing when the informer saw it on another session than that of node. seenOn is of the
 // same session when it equals the annotation of node or shares an event ID with it, or when it holds an entry of the
-// object of v above the report-again request of v. A session starts only from faults above the request. A cancel, and
-// a release after the last fault of the session cleared, raise the request over each entry of the session in the
-// object, so every fault-quarantine pod sees it. So a join that replaces every entry keeps the session, and a late
-// callback of a session that ended does not count. Database mode passes no v.
+// object of v above endedUpTo of v. Each record of a session end raises endedUpTo over each entry of the session in the
+// object, so every fault-quarantine pod sees it. This includes the release that step 1 records after a lost record. So
+// a join that replaces every entry keeps the session, and a late callback of a session that ended does not count,
+// except in the cases below. Database mode passes no v.
 //
-// Known limit: a release that step 1 records, after a lost release record or after someone removed the annotation,
-// raises no request, because the view can hold faults that opened after the release. A late callback of such a
-// session can still end the next session. An annotation with no entry of the object of v, as after a switch from
-// database mode, has no seq to compare. A late uncordon on it, from before a join that replaces each entry, does not
-// end the session.
+// Known limit: someone can remove the annotation while a fault of the session is open. Step 1 then records the
+// release, and step 2 starts the next session from the same fault, with the same event ID. A late callback of the
+// earlier session shares that ID, so it cancels the next session, and the cleanup leaves the cordon of that session.
+// A session can also start from another fault at or below endedUpTo, such as a fault that was open at the end of the
+// earlier session and that a rule matches only later. Such a session counts only on a shared event ID, so a late
+// uncordon on it, from before a join that replaces every entry, does not end the session. An annotation with no entry
+// of the object of v, as after a switch from database mode, has no seq to compare, with the same result. Each case
+// needs a lagging Node watch.
 func (p pendingSessionEnd) seenOnNode(node *corev1.Node, v *datastore.NodeView) informer.ManualChange {
 	if p.seenOn == nil || sameSession(*p.seenOn, node.Annotations[common.QuarantineHealthEventAnnotationKey]) ||
-		aboveReportAgain(*p.seenOn, v) {
+		aboveEnded(*p.seenOn, v) {
 		return p.seen
 	}
 
@@ -115,8 +118,8 @@ func (p pendingSessionEnd) seenOnOtherSession(node *corev1.Node) bool {
 	return p.seen != (informer.ManualChange{}) && p.seenOnNode(node, nil) == (informer.ManualChange{})
 }
 
-// aboveReportAgain reports whether annotation holds an entry of the object of v above the report-again request of v.
-func aboveReportAgain(annotation string, v *datastore.NodeView) bool {
+// aboveEnded reports whether annotation holds an entry of the object of v above endedUpTo of v.
+func aboveEnded(annotation string, v *datastore.NodeView) bool {
 	if v == nil {
 		return false
 	}
@@ -128,15 +131,17 @@ func aboveReportAgain(annotation string, v *datastore.NodeView) bool {
 
 	var upTo datastore.OrderKey
 	if v.Quarantine != nil {
-		upTo = v.Quarantine.ReportAgainUpTo
+		upTo = v.Quarantine.EndedUpTo
 	}
 
 	return newestOwnSeq(held, v) > upTo
 }
 
 // sameSession reports whether two quarantine annotations are equal or hold an event with the same ID. A join that adds
-// a key or the release of some keys keeps an ID. A later session holds only faults above the report-again request of
-// the cancel, so it shares no ID with the annotation of the cancelled session.
+// a key or the release of some keys keeps an ID. A later session shares no ID with an annotation of a session that a
+// cancel or step 3 ended. After a cancel, a session starts only from faults above the report-again request of the
+// cancel. Step 3 releases only after the fault of each key cleared, and a fault that opens again gets a new seq. The
+// Known limit of seenOnNode gives the exception.
 func sameSession(a, b string) bool {
 	if a == b {
 		return true

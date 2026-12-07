@@ -968,9 +968,9 @@ func TestReconcile_PendingCancels_RemovesOnlyTheEntryThatThePlanRead(t *testing.
 }
 
 // An entry counts only on the session that the informer saw its change on: the same annotation, an annotation that
-// shares an event ID, or an entry of the annotation above the report-again request of the view. A cancel and a release
-// raise the request over each entry of their session, so a late callback of a session that ended does not count. The
-// live read before a pass drops an entry compares only the event IDs (seenOnOtherSession).
+// shares an event ID, or an entry of the annotation above endedUpTo of the view. Each record of a session end raises
+// endedUpTo over each entry of its session, so a late callback of a session that ended does not count. The live read
+// before a pass drops an entry compares only the event IDs (seenOnOtherSession).
 func TestSeenOnNode_Annotations_CountOnlyOnTheirSession(t *testing.T) {
 	gpu0 := unitGPUEvent(5, "0")
 	gpu1 := unitGPUEvent(6, "1")
@@ -982,8 +982,10 @@ func TestSeenOnNode_Annotations_CountOnlyOnTheirSession(t *testing.T) {
 
 		return new(string(value))
 	}
-	view := func(upTo datastore.OrderKey) *datastore.NodeView {
-		return unitView(9, unitSession(datastore.QuarantineStateQuarantined, upTo))
+	view := func(endedUpTo datastore.OrderKey) *datastore.NodeView {
+		return unitView(9, &datastore.QuarantineStatus{
+			Session: 2, State: datastore.QuarantineStateQuarantined, EndedUpTo: endedUpTo,
+		})
 	}
 
 	tests := []struct {
@@ -1004,7 +1006,7 @@ func TestSeenOnNode_Annotations_CountOnlyOnTheirSession(t *testing.T) {
 			v: view(3), counts: true},
 		{name: "a session that a cancel or a release ended", seenOn: annotation(gpu0),
 			node: []*protos.HealthEvent{gpu1}, v: view(6)},
-		{name: "an entry at the request", seenOn: annotation(gpu0), node: []*protos.HealthEvent{escalated},
+		{name: "an entry at endedUpTo", seenOn: annotation(gpu0), node: []*protos.HealthEvent{escalated},
 			v: view(5)},
 		{name: "a pass with no view", seenOn: annotation(gpu0), node: []*protos.HealthEvent{escalated}},
 		{name: "an annotation of database mode", seenOn: annotation(database),
