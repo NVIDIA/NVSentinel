@@ -395,7 +395,7 @@ Sometimes the method is `Custom`, and the CR of another health event already dra
 
 Node-drainer can mark a health event `AlreadyDrained` because an earlier drain covered it. If that health event has no decision yet, node-drainer records the scope of that health event in the same update as the status. A full drain records a decision with no scope and no method. A health event that already has a decision keeps it.
 
-If the cache cannot resolve a node, node-drainer retries the node, and does not assign a path to it. The node cache keeps only the label keys that the selector references.
+If the cache cannot resolve a node, node-drainer retries the node, and does not assign a path to it. The node cache keeps the label keys that the selector references.
 
 Node-drainer keeps a recorded method when the current configuration cannot apply it. In these cases, node-drainer logs an error, increments `node_drainer_processing_errors_total`, and retries:
 
@@ -405,7 +405,9 @@ Node-drainer keeps a recorded method when the current configuration cannot apply
 - The record says `BuiltIn`, custom drain is on with no `nodeSelector`, and both `userNamespaces` and `podDrainPolicies` are empty. Node-drainer does not use the empty lists. With empty lists, node-drainer can mark the node drained while its pods continue to run. While custom drain is off, empty lists act as they do for a health event with no record. Do one of these steps:
   - Set the `nodeSelector` and one of those lists again.
   - End the quarantine.
-- The record has no method, or a method other than `BuiltIn` or `Custom`. A stop (`stopped: true`) is one example of a record with no method. Node-drainer does not choose a method in its place.
+- The record is not a stop, and it has no method or a method other than `BuiltIn` or `Custom`. Node-drainer does not choose a method in its place.
+
+A stop (`stopped: true`) records no method, and it is not an error. Node-drainer keeps the stop and does not drain. See [Stop a Drain with Rule Sets](node-drainer-rule-sets.md).
 
 ## User Namespaces
 

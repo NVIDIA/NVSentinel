@@ -36,10 +36,14 @@ import (
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 )
 
-const drainStopLabelKey = "e2e.nvsentinel.nvidia.com/drain-stop"
+const (
+	drainStopLabelKey = "e2e.nvsentinel.nvidia.com/drain-stop"
+	drainStopRuleSet  = "e2e-drain-stop"
+)
 
-// TestNodeDrainerStopRuleSet checks that a node which matches a stop rule set
-// stays cordoned, keeps its pods, and gets no maintenance CR.
+// TestNodeDrainerStopRuleSet checks the stop that a fault triggers. fault-quarantine adds the label
+// when it quarantines the node, and node-drainer stops the drain on that label. The node stays
+// cordoned, keeps its pods, and gets no maintenance CR.
 func TestNodeDrainerStopRuleSet(t *testing.T) {
 	feature := features.New("TestNodeDrainerStopRuleSet").WithLabel("suite", "node-drainer")
 
@@ -53,29 +57,52 @@ func TestNodeDrainerStopRuleSet(t *testing.T) {
 		client, err := c.NewClient()
 		require.NoError(setupT, err)
 
-		ctx, testCtx = helpers.SetupNodeDrainerTestWithCleanup(ctx, setupT, t, c, "data/nd-stop-rule-set.yaml", namespace)
-
+		// Register before the node-drainer teardown so that this runs after it. fault-quarantine leaves
+		// its label on a node that is uncordoned by hand, as the teardown does.
+		labelCtx := context.WithoutCancel(ctx)
 		t.Cleanup(func() {
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), helpers.EventuallyWaitTimeout)
+			if testCtx == nil || testCtx.NodeName == "" {
+				return
+			}
+
+			cleanupCtx, cancel := context.WithTimeout(labelCtx, helpers.EventuallyWaitTimeout)
 			defer cancel()
 
 			assert.NoError(t, helpers.SetNodeLabel(cleanupCtx, client, testCtx.NodeName, drainStopLabelKey, ""))
 		})
-		require.NoError(setupT, helpers.SetNodeLabel(ctx, client, testCtx.NodeName, drainStopLabelKey, "true"))
+
+		ctx, testCtx = helpers.SetupNodeDrainerTestWithCleanup(ctx, setupT, t, c, "data/nd-stop-rule-set.yaml", namespace)
+		require.NoError(setupT, helpers.SetNodeLabel(ctx, client, testCtx.NodeName, drainStopLabelKey, ""))
+
+		// Register the restore before the swap: a failed fault-quarantine restart must not leave this
+		// config for later tests.
+		quarantineBackup, err := helpers.BackupConfigMap(ctx, client, "fault-quarantine", helpers.NVSentinelNamespace)
+		require.NoError(setupT, err)
+
+		restoreCtx := context.WithValue(context.WithoutCancel(ctx), helpers.CELKeyConfigMapBackup, quarantineBackup)
+		t.Cleanup(func() {
+			cleanupCtx, cancel := context.WithTimeout(restoreCtx, helpers.EventuallyWaitTimeout)
+			defer cancel()
+
+			helpers.RestoreQuarantineConfig(cleanupCtx, t, c)
+		})
+
+		ctx = helpers.ApplyQuarantineConfig(ctx, setupT, c, "data/fq-drain-stop-label.yaml")
 
 		podNames = helpers.CreatePodsFromTemplate(
 			ctx, setupT, client, "data/busybox-pods.yaml", testCtx.NodeName, namespace)
 		helpers.WaitForPodsRunning(ctx, setupT, client, namespace, podNames)
 
-		// Restart so the node cache has the stop label before the health event.
-		require.NoError(setupT, helpers.RestartDeployment(ctx, setupT, client, "node-drainer", helpers.NVSentinelNamespace))
-
 		return ctx
 	})
 
-	feature.Assess("a matched node is drain-stopped and keeps its pods", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+	feature.Assess("a node that fault-quarantine labels is drain-stopped and keeps its pods", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client, err := c.NewClient()
 		require.NoError(t, err)
+
+		node, err := helpers.GetNodeByName(ctx, client, testCtx.NodeName)
+		require.NoError(t, err)
+		require.NotContains(t, node.Labels, drainStopLabelKey, "fault-quarantine must add the label, not the test")
 
 		existingCRs, err := helpers.ListRebootNodeCRsForNode(ctx, client, testCtx.NodeName)
 		require.NoError(t, err)
@@ -86,14 +113,16 @@ func TestNodeDrainerStopRuleSet(t *testing.T) {
 			WithRecommendedAction(int(protos.RecommendedAction_RESTART_VM)).
 			WithMessage(message))
 		helpers.WaitForNodesCordonState(ctx, t, client, []string{testCtx.NodeName}, true)
+		helpers.WaitForNodeLabel(ctx, t, client, testCtx.NodeName, drainStopLabelKey, "true")
 		helpers.WaitForNodeLabel(ctx, t, client, testCtx.NodeName,
 			statemanager.NVSentinelStateLabelKey, string(statemanager.DrainStoppedLabelValue))
 
 		err = wait.PollUntilContextTimeout(ctx, helpers.WaitInterval, helpers.EventuallyWaitTimeout, true,
 			func(ctx context.Context) (bool, error) {
-				return helpers.HealthEventDrainStopped(ctx, t, client.RESTConfig(), client, testCtx.NodeName, message), nil
+				return helpers.HealthEventDrainStopped(ctx, t, client.RESTConfig(), client, testCtx.NodeName, message,
+					drainStopRuleSet), nil
 			})
-		require.NoError(t, err, "the health event must record a stop")
+		require.NoError(t, err, "the health event must record a stop by "+drainStopRuleSet)
 
 		require.Never(t, func() bool {
 			for _, name := range podNames {

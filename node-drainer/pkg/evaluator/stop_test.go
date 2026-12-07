@@ -192,6 +192,83 @@ func TestEvaluateEventWithDatabase_StopRule(t *testing.T) {
 	}
 }
 
+// The stop rule sets read the API server, not the cache. fault-quarantine adds the label a rule
+// reads in the same update that quarantines the node, and the cache can lag that update. A stale
+// read stores a drain decision, and a stored decision is never replaced.
+func TestEvaluateEventWithDatabase_StopRule_ReadsLiveNode(t *testing.T) {
+	const nodeName = "lagging-cache-node"
+
+	labelled := labelledNode(nodeName, map[string]string{"pool": "quarantine-only"})
+	plain := labelledNode(nodeName, map[string]string{"other": "value"})
+
+	tests := []struct {
+		name       string
+		cached     *v1.Node
+		live       *v1.Node
+		liveErr    error
+		wantAction DrainAction
+		wantStatus model.Status
+		wantMatch  float64
+	}{
+		{
+			name:       "label that the cache has not seen yet stops the drain",
+			cached:     plain,
+			live:       labelled,
+			wantAction: ActionStop,
+			wantStatus: model.Stopped,
+			wantMatch:  1,
+		},
+		{
+			name:       "label that is gone from the node does not stop the drain",
+			cached:     labelled,
+			live:       plain,
+			wantAction: ActionUpdateStatus,
+			wantStatus: model.StatusSucceeded,
+		},
+		{
+			name:       "failed read waits and decides nothing",
+			cached:     labelled,
+			liveErr:    errors.New("injected API server failure"),
+			wantAction: ActionWait,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ruleName := "live-" + sanitizeRuleName(tt.name)
+			nodeInformers := &nodeSelectorInformers{
+				nodes:     map[string]*v1.Node{nodeName: tt.cached},
+				liveNodes: map[string]*v1.Node{nodeName: tt.live},
+				liveErr:   tt.liveErr,
+			}
+			evaluator := newStopEvaluatorWithInformers(t, ruleName, stopPoolExpression, nodeInformers)
+			recorder := &decisionRecorder{}
+
+			matchesBefore := ruleSetCounter(t, "nvsentinel_rule_set_matches_total", ruleName)
+			errorsBefore := ruleSetCounter(t, "nvsentinel_rule_set_errors_total", ruleName)
+
+			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), quarantinedEvent(nodeName), nil, nil,
+				recorder.record)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantAction, result.Action)
+			require.Equal(t, tt.wantStatus, result.Status)
+			require.Equal(t, matchesBefore+tt.wantMatch, ruleSetCounter(t, "nvsentinel_rule_set_matches_total", ruleName))
+			require.Equal(t, errorsBefore, ruleSetCounter(t, "nvsentinel_rule_set_errors_total", ruleName))
+
+			switch tt.wantAction {
+			case ActionStop:
+				require.Equal(t, []*protos.DrainDecision{result.DrainDecision}, recorder.decisions)
+			case ActionWait:
+				require.Equal(t, time.Minute, result.WaitDelay)
+				require.Empty(t, recorder.decisions)
+			default:
+				require.Len(t, recorder.decisions, 1)
+				require.False(t, recorder.decisions[0].GetStopped())
+			}
+		})
+	}
+}
+
 func TestEvaluateEventWithDatabase_StopRule_KeepsPartialScope(t *testing.T) {
 	const nodeName = "partial-stop-node"
 
@@ -246,6 +323,13 @@ func TestEvaluateEventWithDatabase_StopRule_StoreFailureReturnsNoAction(t *testi
 func newStopEvaluator(t *testing.T, ruleName, expression string, nodes map[string]*v1.Node) *NodeDrainEvaluator {
 	t.Helper()
 
+	return newStopEvaluatorWithInformers(t, ruleName, expression, &nodeSelectorInformers{nodes: nodes})
+}
+
+func newStopEvaluatorWithInformers(t *testing.T, ruleName, expression string,
+	nodeInformers *nodeSelectorInformers) *NodeDrainEvaluator {
+	t.Helper()
+
 	cfg := config.TomlConfig{
 		SystemNamespaces:              "kube-*",
 		UserNamespaces:                []config.UserNamespace{{Name: "*", Mode: config.ModeImmediateEvict}},
@@ -253,7 +337,7 @@ func newStopEvaluator(t *testing.T, ruleName, expression string, nodes map[strin
 		PartialRemediationEntityTypes: modeltest.GPUEntityTypes(),
 	}
 
-	built, err := NewNodeDrainEvaluator(cfg, &nodeSelectorInformers{nodes: nodes}, &countingCustomDrainClient{})
+	built, err := NewNodeDrainEvaluator(cfg, nodeInformers, &countingCustomDrainClient{})
 	require.NoError(t, err)
 
 	return built.(*NodeDrainEvaluator)

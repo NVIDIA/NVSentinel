@@ -40,7 +40,10 @@ import (
 
 type nodeSelectorInformers struct {
 	InformersInterface
-	nodes     map[string]*v1.Node
+	nodes map[string]*v1.Node
+	// liveNodes is the API server view. A nil map serves nodes, so the cache and the API server agree.
+	liveNodes map[string]*v1.Node
+	liveErr   error
 	podChecks int
 }
 
@@ -49,6 +52,25 @@ func (i *nodeSelectorInformers) GetNode(nodeName string) (*v1.Node, error) {
 	node, exists := i.nodes[nodeName]
 	if !exists {
 		return nil, errors.New("node not found in cache")
+	}
+
+	return node, nil
+}
+
+// GetLiveNode serves the API server view that the stop rule sets read.
+func (i *nodeSelectorInformers) GetLiveNode(_ context.Context, nodeName string) (*v1.Node, error) {
+	if i.liveErr != nil {
+		return nil, i.liveErr
+	}
+
+	nodes := i.liveNodes
+	if nodes == nil {
+		nodes = i.nodes
+	}
+
+	node, exists := nodes[nodeName]
+	if !exists {
+		return nil, errors.New("node not found")
 	}
 
 	return node, nil

@@ -29,6 +29,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -401,20 +402,23 @@ func HealthEventDrainScope(
 	return decision.entityType, decision.entityValue, decision.method, ok
 }
 
-// HealthEventDrainStopped reports whether the event has a saved decision and Stopped status.
+// HealthEventDrainStopped reports whether the event has Stopped status and a saved stop decision
+// from ruleSet. A stop decision has no method.
 func HealthEventDrainStopped(
-	ctx context.Context, t *testing.T, restConfig *rest.Config, client klient.Client, nodeName, message string,
+	ctx context.Context, t *testing.T, restConfig *rest.Config, client klient.Client,
+	nodeName, message, ruleSet string,
 ) bool {
 	t.Helper()
 
-	_, ok := healthEventDrainDecision(ctx, t, restConfig, client, nodeName, message, "Stopped")
+	decision, ok := healthEventDrainDecision(ctx, t, restConfig, client, nodeName, message, "Stopped")
 
-	return ok
+	return ok && decision.stopped && decision.ruleSet == ruleSet && decision.method == ""
 }
 
 // storedDrainDecision is the drain decision saved in a health event document.
 type storedDrainDecision struct {
-	entityType, entityValue, method string
+	entityType, entityValue, method, ruleSet string
+	stopped                                  bool
 }
 
 // healthEventDrainDecision reads the drain decision of the newest event that matches the node, the
@@ -458,7 +462,8 @@ func mongoDrainDecision(
 		} else {
 			const decision = doc.healtheventstatus.draindecision;
 			const scope = decision.scope || {};
-			print((scope.entitytype || "") + "\t" + (scope.entityvalue || "") + "\t" + (decision.method || ""));
+			print((scope.entitytype || "") + "\t" + (scope.entityvalue || "") + "\t" + (decision.method || "") +
+				"\t" + (decision.ruleset || "") + "\t" + (decision.stopped === true ? "true" : "false"));
 		}
 	`, MongoDBDatabase, nodeName, message, evictionStatus)
 
@@ -479,6 +484,8 @@ func postgresDrainDecision(
 			ELSE COALESCE(document #>> '{healtheventstatus,draindecision,scope,entitytype}', '')
 				|| E'\t' || COALESCE(document #>> '{healtheventstatus,draindecision,scope,entityvalue}', '')
 				|| E'\t' || COALESCE(document #>> '{healtheventstatus,draindecision,method}', '')
+				|| E'\t' || COALESCE(document #>> '{healtheventstatus,draindecision,ruleset}', '')
+				|| E'\t' || COALESCE(document #>> '{healtheventstatus,draindecision,stopped}', 'false')
 			END
 		FROM health_events
 		WHERE node_name = '%s'
@@ -498,21 +505,33 @@ func postgresDrainDecision(
 	return parseDrainDecision(stdout)
 }
 
-// parseDrainDecision splits the entity type, entity value, and method returned by a decision lookup.
+// parseDrainDecision splits the entity type, entity value, method, rule set, and stopped flag returned
+// by a decision lookup.
 func parseDrainDecision(stdout string) (storedDrainDecision, bool) {
-	// Keep tabs. A full-node decision with no method is three empty fields separated by tabs,
-	// and TrimSpace would delete that line.
+	// Keep tabs. A full-node decision with no method starts with empty fields separated by tabs,
+	// and TrimSpace would delete them.
 	text := strings.Trim(stdout, "\r\n ")
 	if text == "" || strings.Contains(text, "NOT_READY") {
 		return storedDrainDecision{}, false
 	}
 
 	parts := strings.Split(text, "\t")
-	if len(parts) != 3 {
+	if len(parts) != 5 {
 		return storedDrainDecision{}, false
 	}
 
-	return storedDrainDecision{entityType: parts[0], entityValue: parts[1], method: parts[2]}, true
+	stopped, err := strconv.ParseBool(parts[4])
+	if err != nil {
+		return storedDrainDecision{}, false
+	}
+
+	return storedDrainDecision{
+		entityType:  parts[0],
+		entityValue: parts[1],
+		method:      parts[2],
+		ruleSet:     parts[3],
+		stopped:     stopped,
+	}, true
 }
 
 // HealthEventQuarantineStatus reads healtheventstatus.nodequarantined of the node's newest health

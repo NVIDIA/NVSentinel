@@ -59,6 +59,7 @@ const (
 type Informers struct {
 	podInformer            cache.SharedIndexInformer
 	nodeInformer           cache.SharedIndexInformer
+	nodeTransform          cache.TransformFunc
 	claimInformer          cache.SharedIndexInformer
 	claimLister            resourcev1listers.ResourceClaimLister
 	eventBroadcaster       record.EventBroadcaster
@@ -107,7 +108,9 @@ func NewInformers(clientset kubernetes.Interface, resyncPeriod time.Duration,
 	}
 
 	nodeInformer := informerFactory.Core().V1().Nodes().Informer()
-	if err := nodeInformer.SetTransform(nodeTransform(nodeFields)); err != nil {
+
+	trimNode := nodeTransform(nodeFields)
+	if err := nodeInformer.SetTransform(trimNode); err != nil {
 		return nil, fmt.Errorf("failed to set node informer transform: %w", err)
 	}
 
@@ -133,6 +136,7 @@ func NewInformers(clientset kubernetes.Interface, resyncPeriod time.Duration,
 		clientset:        clientset,
 		podInformer:      podInformer,
 		nodeInformer:     nodeInformer,
+		nodeTransform:    trimNode,
 		claimInformer:    claims.Informer(),
 		claimLister:      claims.Lister(),
 		eventBroadcaster: eventBroadcaster,
@@ -1391,6 +1395,28 @@ func (i *Informers) GetNode(nodeName string) (*v1.Node, error) {
 	}
 
 	return node, nil
+}
+
+// GetLiveNode reads the node from the API server and keeps the same fields as the node cache.
+// Use it for a decision that must see a write the cache can still miss, such as a label that
+// fault-quarantine adds in the same update that quarantines the node.
+func (i *Informers) GetLiveNode(ctx context.Context, nodeName string) (*v1.Node, error) {
+	node, err := i.clientset.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("get node %s: %w", nodeName, err)
+	}
+
+	trimmed, err := i.nodeTransform(node)
+	if err != nil {
+		return nil, fmt.Errorf("trim node %s: %w", nodeName, err)
+	}
+
+	trimmedNode, ok := trimmed.(*v1.Node)
+	if !ok {
+		return nil, fmt.Errorf("trim node %s: got %T, want *v1.Node", nodeName, trimmed)
+	}
+
+	return trimmedNode, nil
 }
 
 // DeletePodsAfterTimeout waits for selected pods until timeout minutes after event creation,

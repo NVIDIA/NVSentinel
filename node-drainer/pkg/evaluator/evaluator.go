@@ -248,8 +248,11 @@ func (e *NodeDrainEvaluator) cancelStaleAlreadyQuarantined(ctx context.Context, 
 }
 
 // evaluateStop runs the stop rule sets for an event that has no recorded decision.
-// No configured rule set means there is nothing to stop. A missing node waits and is not
-// counted as a rule error, because the rule did not run. A rule that cannot be evaluated
+// No configured rule set means there is nothing to stop. The rules read the live node, not the
+// cache: fault-quarantine can add the label a rule reads in the same update that quarantines the
+// node, and the cache can still miss that update when the event arrives. A decision is stored
+// once, so a stale read would drain the node for good. A node that cannot be read waits and is
+// not counted as a rule error, because the rule did not run. A rule that cannot be evaluated
 // returns an error, so the queue retries and nothing is recorded. A match does not drain.
 // A match stores the stop before it returns, as a new drain method is stored before the drain.
 // The reconciler then changes the state label, and a rule can read that label. A retry after a
@@ -262,7 +265,7 @@ func (e *NodeDrainEvaluator) evaluateStop(ctx context.Context, healthEvent model
 
 	nodeName := healthEvent.HealthEvent.NodeName
 
-	node, err := e.informers.GetNode(nodeName)
+	node, err := e.informers.GetLiveNode(ctx, nodeName)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to get node to evaluate stop rule sets, retrying",
 			"node", nodeName,

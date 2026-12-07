@@ -199,9 +199,16 @@ func restoreNodeDrainerTestConfig(ctx context.Context, t *testing.T, client klie
 	t.Helper()
 
 	backupDataVal := ctx.Value(NDKeyConfigMapBackup)
-	if backupDataVal != nil {
-		assert.NoError(t, restoreNodeDrainerConfigMap(ctx, t, client, backupDataVal.([]byte)))
+	if backupDataVal == nil {
+		return
 	}
+
+	// Node cleanup can use the whole deadline of ctx. Later tests share the node-drainer config, so the
+	// restore must not start with no time left.
+	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), EventuallyWaitTimeout)
+	defer cancel()
+
+	assert.NoError(t, restoreNodeDrainerConfigMap(restoreCtx, t, client, backupDataVal.([]byte)))
 }
 
 func CreatePodsFromTemplate(

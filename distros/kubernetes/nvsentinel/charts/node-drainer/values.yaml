@@ -122,9 +122,9 @@ partialDrainEnabled: false
 # node_drainer_events_processed_total already separates partial from full without it.
 partialDrainEntityMetricEnabled: false
 
-# ruleSets stops the drain for the nodes that match. The node stays cordoned.
-# node-drainer does not evict its pods, and fault-remediation does not create a
-# maintenance CR for that health event.
+# ruleSets stops the drain for the nodes that match. node-drainer does not evict
+# pods for that health event, and fault-remediation does not create a maintenance
+# CR for it. node-drainer does not change the cordon or taints of fault-quarantine.
 # This release accepts only drain.stop: true. A stop rule set can use only Node rules.
 # Test for a label key before you read it. A missing key makes the rule fail.
 # The highest priority wins. Equal priorities keep the order of this list.
