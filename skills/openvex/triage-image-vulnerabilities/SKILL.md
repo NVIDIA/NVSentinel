@@ -39,10 +39,13 @@ A statement records that the vulnerability does not affect the image. Write one 
    ```bash
    docker run --rm -v "$PWD:/w" "anchore/grype:$(yq '.container_tools.grype' .versions.yaml)" \
      sbom:/w/IMAGE.cdx.json --only-fixed -o json=/w/IMAGE.json -o sarif=/w/IMAGE.sarif
-   jq -r '.runs[0].tool.driver.rules[] | select((.properties["security-severity"] | tonumber) >= 7) | .id' IMAGE.sarif
+   jq -r '(.runs[0].tool.driver.rules // [])[] | select((.properties["security-severity"] | tonumber) >= 7) | .id' IMAGE.sarif > IMAGE.ids
+   jq -r --rawfile ids IMAGE.ids '($ids | split("\n")) as $k | (.matches // [])[]
+     | (.vulnerability.id + "-" + .artifact.name) as $id | select($k | index($id))
+     | [.vulnerability.id, .artifact.purl] | @tsv' IMAGE.json | sort -u
    ```
 
-   The `jq` command lists the critical and high findings by their CVSS score, as `scan.sh` counts them. Each ID is `<vulnerability>-<package>`. Take the PURL of each one from `IMAGE.json`; it is the same as in an image scan. Grype does not apply `.openvex.json` to an SBOM, so leave out each finding that a statement already covers by vulnerability, image and PURL.
+   The commands list the vulnerability ID and the PURL of each critical and high finding, by its CVSS score, as `scan.sh` counts them. A package can match at more than one version, so check each PURL. The PURLs are the same as in an image scan. Grype does not apply `.openvex.json` to an SBOM, so leave out each finding that a statement already covers by vulnerability, image and PURL.
 
    The SBOM gives the findings, not the evidence. Step 4 still needs the image. If you cannot get the image, keep its findings that need a new statement open, and list them in the output.
 
@@ -85,9 +88,10 @@ A statement records that the vulnerability does not affect the image. Write one 
    make openvex-lint
    ```
 
-   The script merges the rows into `.openvex.json`: one statement for each vulnerability and justification, with one product for each image. It formats the document and sets its version to one more than on `origin/main`. In a clone of a fork, fetch `main` of `NVIDIA/NVSentinel` first, and put `--base-ref` before `add`:
+   The script merges the rows into `.openvex.json`: one statement for each vulnerability and justification, with one product for each image. It formats the document and sets its version to one more than on `origin/main`. In a clone of a fork, fetch `main` of `NVIDIA/NVSentinel` first, and put `--base-ref` before `add`. Add the `upstream` remote if the clone does not have it:
 
    ```bash
+   git remote add upstream https://github.com/NVIDIA/NVSentinel.git
    git fetch upstream main
    python3 scripts/openvex/statements.py --base-ref upstream/main add rows.tsv
    ```
@@ -96,11 +100,13 @@ A statement records that the vulnerability does not affect the image. Write one 
 
 8. Open a pull request with `.openvex.json`. A maintainer reviews each statement, so its description holds the evidence: for each reason, the findings it covers and how step 4 showed it, and the code paths that the evidence did not cover. Include the counts of step 1 and step 7 for each image.
 
-9. Run the scan of the weekly workflow with the document of the pull request. The copy of the pull request in `NVIDIA/NVSentinel`, the branch `pull-request/<number>`, has the workflow and the document:
+9. Run the scan of the weekly workflow with the document of the pull request. The copy of the pull request in `NVIDIA/NVSentinel`, the branch `pull-request/` followed by the number of the pull request, has the workflow and the document. For pull request 2662:
 
    ```bash
-   gh workflow run "Weekly Image Scan" -R NVIDIA/NVSentinel --ref pull-request/<number>
+   gh workflow run "Weekly Image Scan" -R NVIDIA/NVSentinel --ref pull-request/2662
    ```
+
+   The run uses the workflow, the `security-scan` action and the scripts of that branch, with a token that can write code scanning alerts. Before you run it, compare `.github/workflows/image-scan.yml`, `.github/actions/security-scan/` and `scripts/` on the branch with `main`, and do not run it if the pull request changes them in a way that you have not reviewed.
 
    The branch exists after the pull request is copied: at once for a trusted author, otherwise after a maintainer comments `/ok to test`. The run scans the images of the latest publish from `main` on the CI runners, so it also covers the images that are too large to scan locally. It does not scan other images, for example those of a release tag: check those with step 7. It files its results under that branch, so the alerts of `main` do not change. In the run summary, the Critical and High columns of each image show 0, except the findings that step 5 stopped on. The summary also counts medium, low and unknown findings, so the total can be more than 0. Add the link of the run to the description of the pull request.
 
