@@ -604,7 +604,7 @@ The CSP health monitor tracks cloud provider maintenance events and node health 
 | `nvhv_health_monitor_unreachable` | Gauge | `node` | `1` while the calls of the monitor to NVHV fail, and `0` while NVHV answers. A call also fails when the verdict schema of NVHV does not match the monitor |
 | `nvhv_health_monitor_evaluate_failures_total` | Counter | `node`, `code` | Failed calls to NVHV. `code` is the gRPC status code, such as `Unavailable` or `DeadlineExceeded`, or `IncompatibleSchema` when the verdict schema of NVHV lacks something that the monitor needs |
 | `nvhv_health_monitor_events_published_total` | Counter | `node`, `check_name`, `is_fatal`, `is_healthy` | Health events that the platform connector accepted. |
-| `nvhv_health_monitor_publish_failures_total` | Counter | `node` | Batches that the platform connector did not accept. This includes batches that it rejected permanently. The monitor does not retry those batches; it retries the others at the next poll |
+| `nvhv_health_monitor_publish_failures_total` | Counter | `node` | Batches that the platform connector did not accept. This includes batches that it rejected permanently. The monitor does not send a batch again: the next poll computes the events again from its own verdict. So a rejected batch is dropped, and a fault that passes before the next poll is not sent |
 
 ---
 

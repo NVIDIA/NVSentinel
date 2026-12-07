@@ -97,7 +97,7 @@ nvhv-health-monitor:
   image:
     repository: ghcr.io/nvidia/nvsentinel/nvhv-health-monitor
     pullPolicy: IfNotPresent
-    tag: ""  # defaults to the chart appVersion
+    tag: ""  # defaults to global.image.tag
 ```
 
 ### Logging
