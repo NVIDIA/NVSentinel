@@ -726,7 +726,7 @@ With `certProvider: user-supplied`, you supply the webhook certificate and the C
    kubectl create secret tls preflight-webhook-user-tls -n nvsentinel --cert=tls.crt --key=tls.key
    ```
 
-3. Give the chart the Secret name and the PEM certificate of the CA:
+3. Give the chart the Secret name and the PEM certificate of the CA. Use this command only when preflight does not run yet: on a new install, or on a release where preflight is off. If preflight already runs with another provider, follow [Switch an existing install to user-supplied](#switch-an-existing-install-to-user-supplied) instead, so that pods are not rejected during the change.
 
    ```bash
    helm upgrade --install nvsentinel <chart> -n nvsentinel --reuse-values \
