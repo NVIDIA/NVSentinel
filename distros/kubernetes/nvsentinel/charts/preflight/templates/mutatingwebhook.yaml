@@ -38,7 +38,7 @@ webhooks:
         namespace: {{ .Release.Namespace }}
         path: /mutate
         port: {{ .Values.service.port }}
-      {{- if eq .Values.webhook.certProvider "secret" }}
+      {{- if eq .Values.webhook.certProvider "user-supplied" }}
       caBundle: {{ include "preflight.caBundle" . }}
       {{- end }}
     admissionReviewVersions: ["v1"]

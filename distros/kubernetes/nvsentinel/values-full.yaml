@@ -2460,14 +2460,14 @@ preflight:
     # Only used when createIssuer=false - name of existing cert-manager Issuer
     certIssuer: ""
     caCertificateName: ""
-    # Certificate provider: "cert-manager", "openshift-service-ca" or "secret"
+    # Certificate provider: "cert-manager", "openshift-service-ca" or "user-supplied"
     # Use "openshift-service-ca" on OpenShift to avoid requiring cert-manager
-    # Use "secret" to use a certificate that you create, without cert-manager
+    # Use "user-supplied" to use a certificate that you create, without cert-manager
     certProvider: cert-manager
-    # Used only when certProvider is "secret"
-    secret:
+    # Used only when certProvider is "user-supplied"
+    userSuppliedCert:
       # Secret in the release namespace with the keys tls.crt and tls.key
-      name: ""
+      secretName: ""
       # PEM certificate of the CA that signed tls.crt
       caCert: ""
 

@@ -74,9 +74,9 @@ tests:
 
   - it: keeps a Secret name of only digits a string
     set:
-      webhook.certProvider: secret
-      webhook.secret.name: "123"
-      webhook.secret.caCert: |
+      webhook.certProvider: user-supplied
+      webhook.userSuppliedCert.secretName: "123"
+      webhook.userSuppliedCert.caCert: |
         -----BEGIN CERTIFICATE-----
         MIIBfakeCA
         -----END CERTIFICATE-----
@@ -110,9 +110,9 @@ tests:
 
   - it: uses the user's Secret and CA without cert-manager objects
     set:
-      webhook.certProvider: secret
-      webhook.secret.name: my-preflight-tls
-      webhook.secret.caCert: |
+      webhook.certProvider: user-supplied
+      webhook.userSuppliedCert.secretName: my-preflight-tls
+      webhook.userSuppliedCert.caCert: |
         -----BEGIN CERTIFICATE-----
         MIIBfakeCA
         -----END CERTIFICATE-----
@@ -149,31 +149,31 @@ tests:
 
   - it: fails without the Secret name
     set:
-      webhook.certProvider: secret
-      webhook.secret.caCert: |
+      webhook.certProvider: user-supplied
+      webhook.userSuppliedCert.caCert: |
         -----BEGIN CERTIFICATE-----
         MIIBfakeCA
         -----END CERTIFICATE-----
     template: templates/deployment.yaml
     asserts:
       - failedTemplate:
-          errorPattern: webhook.secret.name is required when webhook.certProvider is secret
+          errorPattern: webhook.userSuppliedCert.secretName is required when webhook.certProvider is user-supplied
 
   - it: fails without the CA
     set:
-      webhook.certProvider: secret
-      webhook.secret.name: my-preflight-tls
+      webhook.certProvider: user-supplied
+      webhook.userSuppliedCert.secretName: my-preflight-tls
     template: templates/mutatingwebhook.yaml
     asserts:
       - failedTemplate:
-          errorPattern: webhook.secret.caCert is required when webhook.certProvider is secret
+          errorPattern: webhook.userSuppliedCert.caCert is required when webhook.certProvider is user-supplied
 
   - it: fails when the CA is base64 encoded instead of PEM
     set:
-      webhook.certProvider: secret
-      webhook.secret.name: my-preflight-tls
-      webhook.secret.caCert: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUJmYWtlQ0EKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=
+      webhook.certProvider: user-supplied
+      webhook.userSuppliedCert.secretName: my-preflight-tls
+      webhook.userSuppliedCert.caCert: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUJmYWtlQ0EKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=
     template: templates/mutatingwebhook.yaml
     asserts:
       - failedTemplate:
-          errorPattern: webhook.secret.caCert must be the PEM certificate of the CA
+          errorPattern: webhook.userSuppliedCert.caCert must be the PEM certificate of the CA

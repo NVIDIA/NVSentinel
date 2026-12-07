@@ -683,8 +683,8 @@ preflight:
     caCertificateName: ""
     # certProvider: openshift-service-ca
     certProvider: cert-manager
-    secret:
-      name: ""
+    userSuppliedCert:
+      secretName: ""
       caCert: ""
 ```
 
@@ -716,7 +716,7 @@ To use a certificate that you create, set it to `secret`. The chart then creates
 
 ### Use your own webhook certificate
 
-With `certProvider: secret`, you supply the webhook certificate and the CA that signed it.
+With `certProvider: user-supplied`, you supply the webhook certificate and the CA that signed it.
 
 1. Create a certificate for the webhook service. It must be valid for these DNS names, where `<fullname>` is the preflight service name (`preflight` by default) and `<namespace>` is the release namespace:
    - `<fullname>`
@@ -732,9 +732,9 @@ With `certProvider: secret`, you supply the webhook certificate and the CA that 
 
    ```bash
    helm upgrade --install nvsentinel ... \
-     --set preflight.webhook.certProvider=secret \
-     --set preflight.webhook.secret.name=preflight-webhook-tls \
-     --set-file preflight.webhook.secret.caCert=ca.crt
+     --set preflight.webhook.certProvider=user-supplied \
+     --set preflight.webhook.userSuppliedCert.secretName=preflight-webhook-tls \
+     --set-file preflight.webhook.userSuppliedCert.caCert=ca.crt
    ```
 
 The API server uses `caCert` to verify the webhook, so it must be the CA that signed the certificate in the Secret. The chart fails to render if the Secret name or the CA is missing.
