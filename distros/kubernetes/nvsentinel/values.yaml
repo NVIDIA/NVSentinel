@@ -266,8 +266,9 @@ global:
   kubeletRootDir: /var/lib/kubelet
 
   # Set true when GPUs are managed through DRA (GPU Operator GPUCluster mode).
-  # metadata-collector and nvhv-health-monitor then hold a DRA admin-access GPU
-  # claim instead of using the nvidia RuntimeClass. Must be a YAML boolean.
+  # metadata-collector, nvhv-health-monitor, and gpu-health-monitor in
+  # embedded-mode then hold a DRA admin-access GPU claim instead of using the
+  # nvidia RuntimeClass. Must be a YAML boolean.
   gpuDraEnabled: false
 
   # Entity types that get partial drains when node-drainer.partialDrainEnabled is
@@ -557,6 +558,12 @@ platformConnector:
 
   postgresqlStore:
     clientCertMountPath: "/etc/ssl/client-certs"
+    # How long the node-local store connector keeps retrying a failed PostgreSQL write,
+    # counted from its first attempt. It retries at least mongodbStore.maxRetries times too.
+    # A write to a PostgreSQL that is down fails at once, so without this window the
+    # retries end after about 3.5s, before a restart or failover is over. Zero or omission
+    # selects 5m. Newer health events of the node wait in memory meanwhile, in order.
+    retryWindow: 5m
 
   # gRPC sink connector - forwards health events to an external gRPC server
   # using the PlatformConnector HealthEventOccurredV1 RPC.
