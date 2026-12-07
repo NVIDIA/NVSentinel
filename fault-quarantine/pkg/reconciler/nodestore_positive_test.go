@@ -449,6 +449,48 @@ func TestNodeStoreLoop_ForcedFault_UsesCheckNameAsCordonReason(t *testing.T) {
 	scenarioControl(t, s)
 }
 
+// The connector writes a fault again with a new seq when only its override flags change. A held fault that becomes
+// forced adds the cordon to a quarantine that has none, as its health event does in database mode. The join records
+// the cordon, so the passes after it have no work: they write nothing and do not read the Node live.
+func TestNodeStoreLoop_HeldFaultBecomesForced_AddsTheCordonOnce(t *testing.T) {
+	ctx, cancel := context.WithTimeout(e2eTestContext, 2*time.Minute)
+	defer cancel()
+
+	node := scenarioNode(t, "forced-held")
+	reads := &scenarioFaults{path: scenarioNodePath(node)}
+	opts := nodeStoreOptions{TomlConfig: scenarioRules(), Wrap: reads.wrap}
+	s := startNodeStore(t, opts)
+	gpu0 := []scenarioEventOpt{scenarioCheck("GpuFault"), scenarioGPU("0"),
+		scenarioMetadata("creator_id", "alice", model.MetadataKeepMetadata, "creator_id")}
+
+	s.apply(t, scenarioUnhealthy(node, gpu0...))
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
+		eventuallyTimeout, eventuallyPollInterval, "the GPU fault starts session 1")
+	require.False(t, getTestNode(ctx, t, node).Spec.Unschedulable, "the rule of the GPU fault does not cordon")
+
+	s.apply(t, scenarioUnhealthy(node, append(gpu0, scenarioForced)...))
+	require.Eventually(t, scenarioNodeIs(node, func(n *corev1.Node) bool { return n.Spec.Unschedulable }),
+		eventuallyTimeout, eventuallyPollInterval, "the forced fault adds the cordon")
+
+	n := getTestNode(ctx, t, node)
+	assert.Equal(t, common.QuarantineHealthEventIsCordonedAnnotationValueTrue,
+		n.Annotations[common.QuarantineHealthEventIsCordonedAnnotationKey])
+	assert.Equal(t, "syslog-health-monitor-alice", n.Labels["k8s.nvidia.com/cordon-by"])
+	assert.Equal(t, "GpuFault", n.Labels["k8s.nvidia.com/cordon-reason"])
+	assert.Equal(t, new(scenarioQuarantined(1, 0)), s.section(node), "a join records no new session")
+
+	// The control node proves that the pass after the join ran. A restart then passes the node again.
+	scenarioControl(t, s)
+
+	before, gets := scenarioFootprints(t, s, node), reads.count(http.MethodGet)
+
+	s.restart(t, opts)
+	scenarioControl(t, s)
+
+	scenarioNeverWrites(t, s, before)
+	require.Equal(t, gets, reads.count(http.MethodGet), "a pass with no work must not read the Node live")
+}
+
 // When an operator turns off dry run, fault-quarantine cancels each session of dry run (ADR-067 safety rule
 // "Dry run"). The WouldQuarantine session holds the node, so the cancel keeps its number. The cancel removes only the
 // annotations.

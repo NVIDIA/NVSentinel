@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -79,6 +80,35 @@ type pendingSessionEnd struct {
 	// added is the number of the last add for the node. A pass of Kubernetes mode removes the entry only while
 	// added is the number that the pass read.
 	added uint64
+	// seenOn is the quarantine annotation of the Node on which the informer saw seen. Only Kubernetes mode sets it,
+	// and then seen counts only on a Node of the same session. So a late callback does not end a later session whose
+	// annotation shares no event ID with seenOn.
+	seenOn *string
+}
+
+// seenOnNode returns seen, or nothing when the entry saw it on the annotation of another session than that of node.
+func (p pendingSessionEnd) seenOnNode(node *corev1.Node) informer.ManualChange {
+	if p.seenOn == nil || sameSession(*p.seenOn, node.Annotations[common.QuarantineHealthEventAnnotationKey]) {
+		return p.seen
+	}
+
+	return informer.ManualChange{}
+}
+
+// sameSession reports whether two quarantine annotations are equal or hold an event with the same ID. A join or the
+// release of some keys keeps an ID. A later session holds only faults above the report-again request of the cancel,
+// so it shares no ID with the annotation of the cancelled session.
+//
+// Known limit: a join that replaces every entry keeps no ID. A late uncordon from before such a join then does not
+// end the session.
+func sameSession(a, b string) bool {
+	if a == b {
+		return true
+	}
+
+	ids := quarantineEventIDs(b)
+
+	return slices.ContainsFunc(quarantineEventIDs(a), func(id string) bool { return slices.Contains(ids, id) })
 }
 
 // pendingCancellations tracks the nodes whose cancel isn't finished yet. Its size is the
@@ -91,6 +121,12 @@ type pendingCancellations struct {
 }
 
 func (p *pendingCancellations) add(nodeName string, seen informer.ManualChange) {
+	p.addSeenOn(nodeName, seen, nil)
+}
+
+// addSeenOn adds seen as add does, with seenOn, the quarantine annotation of the Node on which the informer saw it.
+// What the entry saw on the annotation of another session is of that session, so the entry then keeps only seen.
+func (p *pendingCancellations) addSeenOn(nodeName string, seen informer.ManualChange, seenOn *string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -99,8 +135,13 @@ func (p *pendingCancellations) add(nodeName string, seen informer.ManualChange) 
 	}
 
 	pending := p.nodes[nodeName]
+	if seenOn != nil && (pending.seenOn == nil || !sameSession(*pending.seenOn, *seenOn)) {
+		pending.seen = informer.ManualChange{}
+	}
+
 	pending.seen.Uncordoned = pending.seen.Uncordoned || seen.Uncordoned
 	pending.seen.Untainted = pending.seen.Untainted || seen.Untainted
+	pending.seenOn = seenOn
 	p.adds++
 	pending.added = p.adds
 	p.nodes[nodeName] = pending
@@ -150,16 +191,16 @@ func (p *pendingCancellations) removeIfUnchanged(nodeName string, read pendingSe
 
 // queueManualUncordon is the informer callback for a manual uncordon, and for a stale cordon or
 // dry-run record found at startup.
-func (r *Reconciler) queueManualUncordon(nodeName string) error {
-	r.queueSessionEnd(nodeName, informer.ManualChange{Uncordoned: true})
+func (r *Reconciler) queueManualUncordon(node *corev1.Node) error {
+	r.queueSessionEnd(node.Name, informer.ManualChange{Uncordoned: true})
 
 	return nil
 }
 
 // queueManualUntaint is the informer callback for a manual untaint, and for stale taints found
 // at startup.
-func (r *Reconciler) queueManualUntaint(nodeName string) error {
-	r.queueSessionEnd(nodeName, informer.ManualChange{Untainted: true})
+func (r *Reconciler) queueManualUntaint(node *corev1.Node) error {
+	r.queueSessionEnd(node.Name, informer.ManualChange{Untainted: true})
 
 	return nil
 }
@@ -300,7 +341,8 @@ func (r *Reconciler) endSession(
 
 // endedSession returns what ended the node's quarantine, or the zero value if nothing did. It
 // also counts what the informer saw earlier, so a node that the operator cordoned or tainted
-// again is still handled.
+// again is still handled. Kubernetes mode counts that only on an annotation of the session
+// that the informer saw it on.
 func (r *Reconciler) endedSession(node *corev1.Node) informer.ManualChange {
 	change := r.k8sClient.NodeInformer.DetectManualChange(node)
 
@@ -315,11 +357,12 @@ func (r *Reconciler) endedSession(node *corev1.Node) informer.ManualChange {
 	}
 
 	if pending, ok := r.pendingCancels.get(node.Name); ok {
+		seen := pending.seenOnNode(node)
 		_, cordonRecorded := node.Annotations[common.QuarantineHealthEventIsCordonedAnnotationKey]
 		_, taintsRecorded := node.Annotations[common.QuarantineHealthEventAppliedTaintsAnnotationKey]
 
-		change.Uncordoned = change.Uncordoned || (pending.seen.Uncordoned && cordonRecorded)
-		change.Untainted = change.Untainted || (pending.seen.Untainted && taintsRecorded)
+		change.Uncordoned = change.Uncordoned || (seen.Uncordoned && cordonRecorded)
+		change.Untainted = change.Untainted || (seen.Untainted && taintsRecorded)
 	}
 
 	return change

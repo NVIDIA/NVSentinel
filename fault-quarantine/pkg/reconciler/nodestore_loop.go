@@ -151,13 +151,17 @@ func nodeChangeQueuesPass(oldNode, newNode *corev1.Node) bool {
 }
 
 // queueEndedSession returns the informer callback of a manual uncordon or untaint. It queues the node and keeps what
-// the informer saw. So a node that the operator cordons again before the pass still ends its session.
-func (r *Reconciler) queueEndedSession(seen informer.ManualChange) func(string) error {
-	return func(node string) error {
-		slog.Info("Queued the node for quarantine cancellation", "node", node)
+// the informer saw, with the quarantine annotation of the Node of the informer event. So a node that the operator
+// cordons again before the pass still ends its session, also after a join. A callback can come after a pass already
+// ended that session from a live read of the Node, and after a later session started. It does not end a later
+// session whose annotation shares no event ID with it.
+func (r *Reconciler) queueEndedSession(seen informer.ManualChange) func(*corev1.Node) error {
+	return func(node *corev1.Node) error {
+		slog.Info("Queued the node for quarantine cancellation", "node", node.Name)
 
-		r.pendingCancels.add(node, seen)
-		r.loop.Add(node)
+		seenOn := node.Annotations[common.QuarantineHealthEventAnnotationKey]
+		r.pendingCancels.addSeenOn(node.Name, seen, &seenOn)
+		r.loop.Add(node.Name)
 
 		return nil
 	}
@@ -267,12 +271,9 @@ type plan struct {
 	ruleErr error
 	// pending is the entry of pendingCancels that the plan read. The pass removes the entry only while no informer
 	// callback changed it after this read. So an uncordon or an untaint during the pass stays for the next pass. A
-	// pass that records a release removes the entry in any case.
-	//
-	// Known limit: a late callback can report a change that a pass already handled, and its entry stays too. If a
-	// pass then starts a new session, the next pass cancels it. The node then keeps the cordon, the taints and the
-	// rule labels of that session, with no quarantine annotation. The upgrade is to keep the resourceVersion of the
-	// Node update in the entry.
+	// pass that records a release removes the entry in any case. A late callback can report a change that a pass
+	// already handled, and its entry stays too. The entry counts only on an annotation of the session that the
+	// informer saw the change on, so it does not end a later session.
 	pending pendingSessionEnd
 }
 
@@ -395,7 +396,7 @@ func (r *Reconciler) newPlan(node *corev1.Node, view *datastore.NodeView) (plan,
 	}
 
 	p.step1 = decideStep1(node, p.v, p.held, annotated, r.endedSession(node))
-	p.candidates = candidatesOf(p.v, p.held)
+	p.candidates = candidatesOf(p.v, p.held, r.forceAddsCordon(node))
 	p.release = releasable(p.v, p.held)
 
 	return p, err
@@ -620,15 +621,17 @@ func (r *Reconciler) quarantineFaults(
 		return err
 	}
 
-	res, err := r.applyMatches(ctx, name, matches)
+	res, err := r.applyMatches(ctx, name, v.NodeUID, matches)
 	if isRefusedContent(err) && len(matches) > 1 {
-		res, err = r.applyEachMatch(ctx, name, matches)
+		res, err = r.applyEachMatch(ctx, name, v.NodeUID, matches)
 	}
 
 	r.countStepTwo(name, res)
 
 	if err != nil {
-		metrics.ProcessingErrors.WithLabelValues("taint_and_cordon_error").Inc()
+		if !errors.Is(err, datastore.ErrViewChanged) { // a new Node with the same name: the next pass decides again
+			metrics.ProcessingErrors.WithLabelValues("taint_and_cordon_error").Inc()
+		}
 
 		return fmt.Errorf("failed to quarantine the open faults of node %s: %w", name, err)
 	}
@@ -668,16 +671,30 @@ func (r *Reconciler) matchActions(
 // applyMatches applies the matching faults to the Node in one update, in the order of the object (ADR-067 step 2). On
 // the Node that the patcher holds, the first fault starts a session when the Node has no quarantine, and each other
 // fault joins it. One update holds every change, so a crash cannot leave a fault in the annotation without its
-// actions. It returns what it applied, and nothing when the update failed.
+// actions. It returns what it applied, and nothing when the update failed. It changes only the Node with uid, the
+// Node of the view.
 //
 // Known limit: each join parses and writes the whole annotation. So a pass with n matching faults does JSON work in the
 // order of n squared. A conflict runs the mutator again. A full failure of an HGX node is 235 faults and a 121 KB
 // annotation. If this shows in CPU profiles, parse the annotation once for each run of the mutator.
-func (r *Reconciler) applyMatches(ctx context.Context, name string, matches []match) (stepTwo, error) {
+func (r *Reconciler) applyMatches(ctx context.Context, name, uid string, matches []match) (stepTwo, error) {
 	var res stepTwo
 
 	err := r.k8sClient.UpdateNode(ctx, name, func(n *corev1.Node) error {
 		res = stepTwo{} // the patcher runs the mutator again after a conflict
+
+		// After a conflict or a new read, the patcher can hold a Node that someone created again with the same name.
+		// The faults are of the earlier Node (ADR-067, "The NodeHealth object"), so the next pass decides again.
+		//
+		// Known limit: an update that adds no taint and no cordon has no resourceVersion, so it gets no conflict. It
+		// can land on a Node that someone created again after the copy that the patcher holds. That Node then keeps
+		// the entries of the earlier object, and no pass removes them. They hold each unforced fault of the new object
+		// with the same keys and action, so that fault never quarantines it. A fault with other keys joins them, and
+		// that session never ends. Database mode applies the actions of such a fault and removes the entries at the
+		// next healthy event. The upgrade is a resourceVersion precondition on the Node patch.
+		if string(n.UID) != uid {
+			return fmt.Errorf("node %s has the new UID %s: %w", name, n.UID, datastore.ErrViewChanged)
+		}
 
 		for _, m := range matches {
 			if isEmptyHealthEventAnnotation(n.Annotations[common.QuarantineHealthEventAnnotationKey]) {
@@ -695,7 +712,8 @@ func (r *Reconciler) applyMatches(ctx context.Context, name string, matches []ma
 
 			// Known limit: the mutator decides a join on the Node that the patcher holds, which can lag the API
 			// server. During a rollout, a join can then land on a node that the other pod released, with no cordon.
-			// Database mode has the same race. The upgrade is a resourceVersion precondition on the Node patch.
+			// It can also drop a key that the other pod joined, and the next pass adds the key again. Database mode
+			// has both races. The upgrade is a resourceVersion precondition on the Node patch.
 			join, err := r.joinOnNode(ctx, n, m)
 			if err != nil {
 				return err
@@ -716,14 +734,14 @@ func (r *Reconciler) applyMatches(ctx context.Context, name string, matches []ma
 // applyEachMatch applies each match in its own Node update. quarantineFaults calls it after the API server or an
 // admission webhook refused the content of the update with all matches. So a fault whose labels the API server refuses
 // does not hold back the other faults of the node. It returns what the updates that succeeded applied.
-func (r *Reconciler) applyEachMatch(ctx context.Context, name string, matches []match) (stepTwo, error) {
+func (r *Reconciler) applyEachMatch(ctx context.Context, name, uid string, matches []match) (stepTwo, error) {
 	var (
 		res  stepTwo
 		errs []error
 	)
 
 	for _, m := range matches {
-		one, err := r.applyMatches(ctx, name, []match{m})
+		one, err := r.applyMatches(ctx, name, uid, []match{m})
 		if err != nil {
 			errs = append(errs, err)
 
@@ -813,9 +831,13 @@ func (r *Reconciler) countStepTwo(name string, res stepTwo) {
 // When no key is left, it releases the node as database mode does, and then records Released. The last key stays until
 // the release succeeds, as removeEventFromAnnotation does.
 //
-// Known limit: during a rollout, a second fault-quarantine pod can join a fault between the release decision and the
-// release update. The release then removes that key too, and the next pass quarantines the node again. Guard the
-// release update with the annotation value if this shows up.
+// Known limit: a removal that leaves keys changes only the annotation, so its Node patch has no resourceVersion
+// precondition. During a rollout, the Node of the patcher can lack a write of a second fault-quarantine pod. The
+// removal can then drop a key that the other pod joined, or put the annotation back on a node that the other pod
+// released. The next pass adds the key again, or records the start and the release of a new session. The release
+// update removes a joined key with the annotation, and the next pass quarantines the node again. Database mode has
+// these races. The upgrade is a resourceVersion precondition on the removal, and a check of the annotation value in
+// the release update.
 func (r *Reconciler) releaseClearedFaults(ctx context.Context, v *datastore.NodeView, name string) error {
 	remove := removable(v)
 
@@ -1077,8 +1099,11 @@ func newestOwnSeq(held *healthEventsAnnotation.HealthEventsAnnotationMap, v *dat
 // the faults above reportAgainUpTo that held does not hold. An entry of this object that is at least as new as the
 // fault holds its key, also with another action. So two open faults that share a key never take the entry from each
 // other in each pass. An older entry with another action does not hold the key, so a changed action replaces the
-// entry.
-func candidatesOf(v *datastore.NodeView, held *healthEventsAnnotation.HealthEventsAnnotationMap) []*protos.HealthEvent {
+// entry. When forceCordons is true, a fault that sets quarantineOverrides.force is a candidate also when held holds
+// it (see forceAddsCordon).
+func candidatesOf(
+	v *datastore.NodeView, held *healthEventsAnnotation.HealthEventsAnnotationMap, forceCordons bool,
+) []*protos.HealthEvent {
 	if v == nil {
 		return nil
 	}
@@ -1095,12 +1120,26 @@ func candidatesOf(v *datastore.NodeView, held *healthEventsAnnotation.HealthEven
 			continue
 		}
 
-		if held == nil || !held.Holds(fault.Event, atLeastAsNew(v, fault.Order)) {
+		forced := forceCordons && fault.Event.GetQuarantineOverrides().GetForce()
+		if forced || held == nil || !held.Holds(fault.Event, atLeastAsNew(v, fault.Order)) {
 			found = append(found, fault.Event)
 		}
 	}
 
 	return found
+}
+
+// forceAddsCordon reports whether a forced fault that the quarantine annotation of node holds still has work. The
+// connector writes a fault again when only its force flag changes. In database mode, the health event of such a fault
+// adds the cordon to a quarantine that has none, and so does a join here. The fault has work while the quarantine has
+// no cordon and a join can record one. In dry run, a join records actions only on a quarantine from dry run, as in
+// buildSessionActionUpdate. So the fault stops being a candidate when a join records the cordon.
+func (r *Reconciler) forceAddsCordon(node *corev1.Node) bool {
+	_, dryRunSession := node.Annotations[common.QuarantineHealthEventDryRunAnnotationKey]
+	cordoned := node.Annotations[common.QuarantineHealthEventIsCordonedAnnotationKey] ==
+		common.QuarantineHealthEventIsCordonedAnnotationValueTrue
+
+	return !cordoned && (!r.config.DryRun || dryRunSession)
 }
 
 // atLeastAsNew returns whether an entry of the annotation is an entry of the object of v with a seq at or above seq.

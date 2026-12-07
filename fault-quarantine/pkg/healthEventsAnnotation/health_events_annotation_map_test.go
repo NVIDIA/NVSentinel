@@ -1624,3 +1624,67 @@ func TestRemoveIf_Predicate_RemovesAndCompacts(t *testing.T) {
 	}
 	assert.Equal(t, idsOf(annotation), idsOf(roundTripped))
 }
+
+// TestUnmarshalJSON_NullEntry_ReturnsError: an annotation with a null entry is a parse error, not a panic.
+// Fault-quarantine never writes such an entry, but an edit of the annotation can add one.
+func TestUnmarshalJSON_NullEntry_ReturnsError(t *testing.T) {
+	event, err := json.Marshal(unhealthyXIDEventOnGPU("SysLogsXIDError", "79", "0"))
+	require.NoError(t, err)
+
+	tests := []struct {
+		name  string
+		value string
+	}{
+		{name: "only a null entry", value: "[null]"},
+		{name: "a null entry after an event", value: "[" + string(event) + ",null]"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.ErrorContains(t, json.Unmarshal([]byte(tt.value), NewHealthEventsAnnotationMap()), "is null")
+		})
+	}
+}
+
+// TestNullEntity_AfterAnEdit_DoesNotPanic: an edit of the annotation can add a null entity. The map reads it as an
+// entity with no type and no value, as createEventKeys does, so a join, a release and a recovery do not panic.
+func TestNullEntity_AfterAnEdit_DoesNotPanic(t *testing.T) {
+	const fault = `{"version":1,"agent":"a","componentClass":"GPU","checkName":"c","nodeName":"n",` +
+		`"recommendedAction":15,"entitiesImpacted":[null,{"entityType":"GPU","entityValue":"0"}]}`
+
+	gpus := func(healthy bool, values ...string) *protos.HealthEvent {
+		event := &protos.HealthEvent{Version: 1, Agent: "a", ComponentClass: "GPU", CheckName: "c", NodeName: "n",
+			IsHealthy: healthy, RecommendedAction: protos.RecommendedAction_RESTART_VM}
+		for _, v := range values {
+			event.EntitiesImpacted = append(event.EntitiesImpacted, &protos.Entity{EntityType: "GPU", EntityValue: v})
+		}
+
+		return event
+	}
+
+	tests := []struct {
+		name string
+		run  func(m *HealthEventsAnnotationMap)
+	}{
+		{name: "a join of a fault that shares a key", run: func(m *HealthEventsAnnotationMap) {
+			m.AddOrUpdateEvent(gpus(false, "0", "1"))
+		}},
+		{name: "a release of one key", run: func(m *HealthEventsAnnotationMap) {
+			m.RemoveIf(func(key HealthEventKey, _ *protos.HealthEvent) bool { return key.EntityValue == "" })
+		}},
+		{name: "a recovery of one entity", run: func(m *HealthEventsAnnotationMap) { m.RemoveEvent(gpus(true, "0")) }},
+		{name: "a fault in the old format", run: func(*HealthEventsAnnotationMap) {
+			var event protos.HealthEvent
+			require.NoError(t, json.Unmarshal([]byte(fault), &event))
+			NewHealthEventsAnnotationMap().AddOrUpdateEvent(&event)
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := NewHealthEventsAnnotationMap()
+			require.NoError(t, json.Unmarshal([]byte("["+fault+"]"), m))
+			assert.NotPanics(t, func() { tt.run(m) })
+		})
+	}
+}

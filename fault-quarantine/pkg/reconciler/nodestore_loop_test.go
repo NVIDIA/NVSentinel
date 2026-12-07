@@ -502,13 +502,23 @@ func TestCandidatesOf_Faults_AboveReportAgainUpToAndNotHeld(t *testing.T) {
 	// is the XID 48 with the GPU_UUID, which has another action. The annotation holds the newer one under both keys.
 	shared := unitFault(6, unitEvent("", protos.RecommendedAction_RESTART_VM, ""))
 	sharing := unitFault(8, unitEvent("", protos.RecommendedAction_COMPONENT_RESET, "GPU-1234"))
+	// forced is the fault of restart at seq 6 that the connector wrote again because only its force flag changed.
+	forced := func(seq datastore.OrderKey) datastore.NodeFault {
+		fault := restart(seq)
+		fault.Event.QuarantineOverrides = &protos.BehaviourOverrides{Force: true}
+
+		return fault
+	}
+	restartEntry := unitEvent(unitID(unitObjectUID, 3), protos.RecommendedAction_RESTART_VM, "")
 
 	tests := []struct {
 		name    string
 		session *datastore.QuarantineStatus
 		faults  []datastore.NodeFault
 		held    []*protos.HealthEvent
-		want    []int // indexes into faults
+		// forceCordons is true when the quarantine has no cordon and a join can record one (forceAddsCordon).
+		forceCordons bool
+		want         []int // indexes into faults
 	}{
 		{
 			name:    "a fault at reportAgainUpTo waits for its next report",
@@ -554,6 +564,30 @@ func TestCandidatesOf_Faults_AboveReportAgainUpToAndNotHeld(t *testing.T) {
 			held:   []*protos.HealthEvent{resetEntry(unitDatabaseID)},
 			want:   []int{0},
 		},
+		{
+			name:         "a held fault that became forced is a candidate while the quarantine has no cordon",
+			faults:       []datastore.NodeFault{forced(6)},
+			held:         []*protos.HealthEvent{restartEntry},
+			forceCordons: true,
+			want:         []int{0},
+		},
+		{
+			name:   "a held forced fault is not a candidate when the quarantine has the cordon",
+			faults: []datastore.NodeFault{forced(6)},
+			held:   []*protos.HealthEvent{restartEntry},
+		},
+		{
+			name:         "a held fault with no force is not a candidate while the quarantine has no cordon",
+			faults:       []datastore.NodeFault{restart(6)},
+			held:         []*protos.HealthEvent{restartEntry},
+			forceCordons: true,
+		},
+		{
+			name:         "a forced fault at reportAgainUpTo waits for its next report",
+			session:      unitSession(datastore.QuarantineStateCancelled, 6),
+			faults:       []datastore.NodeFault{forced(6)},
+			forceCordons: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -568,13 +602,52 @@ func TestCandidatesOf_Faults_AboveReportAgainUpToAndNotHeld(t *testing.T) {
 				want = append(want, tc.faults[i].Event)
 			}
 
-			assert.Equal(t, want, candidatesOf(unitView(9, tc.session, tc.faults...), held))
+			assert.Equal(t, want, candidatesOf(unitView(9, tc.session, tc.faults...), held, tc.forceCordons))
 		})
 	}
 
 	t.Run("no object has no candidate", func(t *testing.T) {
-		assert.Empty(t, candidatesOf(nil, nil))
+		assert.Empty(t, candidatesOf(nil, nil, true))
 	})
+}
+
+// A forced fault that the annotation holds has work only while the quarantine has no cordon and a join can record one.
+// So it stops being a candidate after the join that cordons. In dry run, a join records the cordon only on a quarantine
+// from dry run.
+func TestForceAddsCordon_Nodes_OnlyWhileAJoinCanRecordTheCordon(t *testing.T) {
+	noCordon := func(node *corev1.Node) {
+		uncordonTestNode(node)
+		delete(node.Annotations, common.QuarantineHealthEventIsCordonedAnnotationKey)
+	}
+	dryRunNoCordon := func(node *corev1.Node) {
+		noCordon(node)
+		node.Annotations[common.QuarantineHealthEventDryRunAnnotationKey] = common.QuarantineHealthEventDryRunAnnotationValue
+	}
+	preExisting := func(node *corev1.Node) {
+		node.Annotations[common.QuarantineHealthEventCordonPreExistingAnnotationKey] =
+			common.QuarantineHealthEventCordonPreExistingAnnotationValue
+	}
+
+	tests := []struct {
+		name   string
+		change func(*corev1.Node)
+		dryRun bool
+		want   bool
+	}{
+		{name: "a quarantine with no cordon", change: noCordon, want: true},
+		{name: "a quarantine with the cordon"},
+		{name: "a quarantine with a pre-existing cordon", change: preExisting},
+		{name: "dry run and a quarantine from dry run with no cordon", change: dryRunNoCordon, dryRun: true, want: true},
+		{name: "dry run and a live quarantine with no cordon", change: noCordon, dryRun: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &Reconciler{config: ReconcilerConfig{DryRun: tc.dryRun}}
+
+			assert.Equal(t, tc.want, r.forceAddsCordon(unitNode(t, []*protos.HealthEvent{unitGPUEvent(5, "0")}, tc.change)))
+		})
+	}
 }
 
 // An older fault that joins does not take a key from a newer entry of the object with another action, as in
@@ -893,25 +966,35 @@ func TestReconcile_PendingCancels_RemovesOnlyTheEntryThatThePlanRead(t *testing.
 }
 
 // A quarantine annotation that cannot be parsed counts get_node_annotations_error once in each pass. A pass with work
-// plans on the cached Node and again on the live Node, and both plans read the same value.
+// plans on the cached Node and again on the live Node, and both plans read the same value. The join of step 2 fails
+// on the value, so the node stays quarantined. A null entry is such a value: it fails the pass and does not panic.
 func TestReconcile_UnparsableAnnotation_CountsTheErrorOncePerPass(t *testing.T) {
-	node := unitCreateNode(t, unitNode(t, nil, func(n *corev1.Node) {
-		n.Name = "unit-unparsable-" + generateShortTestID()
-		n.Annotations[common.QuarantineHealthEventAnnotationKey] = "not JSON"
-	}))
-	r := unitReconciler(t, node)
+	for _, value := range []string{"not JSON", "[null]"} {
+		t.Run(value, func(t *testing.T) {
+			node := unitCreateNode(t, unitNode(t, nil, func(n *corev1.Node) {
+				n.Name = "unit-unparsable-" + generateShortTestID()
+				n.Annotations[common.QuarantineHealthEventAnnotationKey] = value
+			}))
+			r := unitReconciler(t, node)
 
-	forced := unitGPUEvent(0, "1")
-	forced.QuarantineOverrides = &protos.BehaviourOverrides{Force: true} // a match with no rule, so the pass has work
-	view := unitView(9, unitSession(datastore.QuarantineStateQuarantined, 0), unitFault(7, forced))
-	view.Node, view.NodeUID = node.Name, string(node.UID)
-	r.nodeStore = unitNodeStore{view: view}
+			forced := unitGPUEvent(0, "1")
+			forced.QuarantineOverrides = &protos.BehaviourOverrides{Force: true} // a match with no rule, so the pass has work
+			view := unitView(9, unitSession(datastore.QuarantineStateQuarantined, 0), unitFault(7, forced))
+			view.Node, view.NodeUID = node.Name, string(node.UID)
+			r.nodeStore = unitNodeStore{view: view}
 
-	before := getCounterVecValue(t, metrics.ProcessingErrors, "get_node_annotations_error")
+			before := getCounterVecValue(t, metrics.ProcessingErrors, "get_node_annotations_error")
 
-	require.Error(t, r.reconcile(t.Context(), node.Name), "the join of step 2 fails on the same value")
-	assert.Equal(t, before+1, getCounterVecValue(t, metrics.ProcessingErrors, "get_node_annotations_error"),
-		"a pass counts one parse error once")
+			require.Error(t, r.reconcile(t.Context(), node.Name), "the join of step 2 fails on the same value")
+			assert.Equal(t, before+1, getCounterVecValue(t, metrics.ProcessingErrors, "get_node_annotations_error"),
+				"a pass counts one parse error once")
+
+			got, err := e2eTestClient.CoreV1().Nodes().Get(t.Context(), node.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.True(t, got.Spec.Unschedulable, "the node stays cordoned")
+			assert.Equal(t, value, got.Annotations[common.QuarantineHealthEventAnnotationKey])
+		})
+	}
 }
 
 // unitBreaker is a circuit breaker whose IsTripped returns tripped and err. Its other methods are not used.

@@ -463,7 +463,7 @@ func entitiesBelongToFault(event, storedEvent *protos.HealthEvent) bool {
 
 	for _, e := range event.EntitiesImpacted {
 		if !slices.ContainsFunc(faultEntities, func(f *protos.Entity) bool {
-			return f.EntityType == e.EntityType && f.EntityValue == e.EntityValue
+			return f.GetEntityType() == e.GetEntityType() && f.GetEntityValue() == e.GetEntityValue()
 		}) {
 			return false
 		}
@@ -483,7 +483,7 @@ func sameFaultEntities(a, b *protos.HealthEvent) bool {
 func containsAllEntities(entities, others []*protos.Entity) bool {
 	for _, o := range others {
 		if !slices.ContainsFunc(entities, func(e *protos.Entity) bool {
-			return e.EntityType == o.EntityType && e.EntityValue == o.EntityValue
+			return e.GetEntityType() == o.GetEntityType() && e.GetEntityValue() == o.GetEntityValue()
 		}) {
 			return false
 		}
@@ -494,7 +494,7 @@ func containsAllEntities(entities, others []*protos.Entity) bool {
 
 func entityInEvent(key HealthEventKey, event *protos.HealthEvent) bool {
 	for _, e := range event.EntitiesImpacted {
-		if e.EntityType == key.EntityType && e.EntityValue == key.EntityValue {
+		if e.GetEntityType() == key.EntityType && e.GetEntityValue() == key.EntityValue {
 			return true
 		}
 	}
@@ -532,7 +532,7 @@ func withFaultEntitiesMetadata(event *protos.HealthEvent) *protos.HealthEvent {
 
 	entities := make([]storedEntity, 0, len(impacted))
 	for _, e := range impacted {
-		entities = append(entities, storedEntity{EntityType: e.EntityType, EntityValue: e.EntityValue})
+		entities = append(entities, storedEntity{EntityType: e.GetEntityType(), EntityValue: e.GetEntityValue()})
 	}
 
 	encoded, err := json.Marshal(entities)
@@ -594,7 +594,7 @@ func withLegacySlotEntities(event *protos.HealthEvent) []*protos.Entity {
 
 	for _, s := range slot {
 		named := slices.ContainsFunc(entities, func(e *protos.Entity) bool {
-			return e.EntityType == s.EntityType && e.EntityValue == s.EntityValue
+			return e.GetEntityType() == s.EntityType && e.GetEntityValue() == s.EntityValue
 		})
 		if !named {
 			entities = append(entities, &protos.Entity{EntityType: s.EntityType, EntityValue: s.EntityValue})
@@ -813,6 +813,11 @@ func (he *HealthEventsAnnotationMap) UnmarshalJSON(data []byte) error {
 	var events []*protos.HealthEvent
 	if err := json.Unmarshal(data, &events); err != nil {
 		return fmt.Errorf("failed to unmarshal health events: %w", err)
+	}
+
+	// An edit of the annotation can add a null entry, which has no keys. Return an error, as for any other bad value.
+	if i := slices.Index(events, nil); i >= 0 {
+		return fmt.Errorf("failed to unmarshal health events: entry %d is null", i)
 	}
 
 	if he.Events == nil {
