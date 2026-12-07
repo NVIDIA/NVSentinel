@@ -965,6 +965,33 @@ func TestReconcile_PendingCancels_RemovesOnlyTheEntryThatThePlanRead(t *testing.
 	}
 }
 
+// The Node cache lags the callback of an uncordon on session 2, and still shows session 1 with the same fault. So the
+// pass has no work on the cached Node, and the entry does not match it. The pass reads the Node from the API server
+// before it drops the entry, so the uncordon of an operator who cordoned the node again still ends session 2.
+func TestReconcile_EntryOfALaterSessionThanTheCache_ReadsTheLiveNode(t *testing.T) {
+	live := unitCreateNode(t, unitNode(t, []*protos.HealthEvent{unitGPUEvent(6, "0")}, func(n *corev1.Node) {
+		n.Name = "unit-lagging-" + generateShortTestID()
+	}))
+	cached := unitNode(t, []*protos.HealthEvent{unitGPUEvent(3, "0")}, func(n *corev1.Node) {
+		n.Name, n.UID = live.Name, live.UID
+	})
+	r := unitReconciler(t, cached)
+
+	view := unitView(9, unitSession(datastore.QuarantineStateQuarantined, 3), unitFault(6, unitGPUEvent(0, "0")))
+	view.Node, view.NodeUID = live.Name, string(live.UID)
+	r.nodeStore = unitNodeStore{view: view}
+
+	seenOn := live.Annotations[common.QuarantineHealthEventAnnotationKey]
+	r.pendingCancels.addSeenOn(live.Name, informer.ManualChange{Uncordoned: true}, &seenOn)
+
+	require.NoError(t, r.reconcile(t.Context(), live.Name))
+
+	got, err := e2eTestClient.CoreV1().Nodes().Get(t.Context(), live.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.NotContains(t, got.Annotations, common.QuarantineHealthEventAnnotationKey, "the pass cancels session 2")
+	assert.True(t, got.Spec.Unschedulable, "the cordon of the operator stays")
+}
+
 // A quarantine annotation that cannot be parsed counts get_node_annotations_error once in each pass. A pass with work
 // plans on the cached Node and again on the live Node, and both plans read the same value. The join of step 2 fails
 // on the value, so the node stays quarantined. A null entry is such a value: it fails the pass and does not panic.

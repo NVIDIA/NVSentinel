@@ -285,7 +285,8 @@ func (p *plan) idle() bool {
 
 // planPass reads the Node and the view, and plans the pass. It returns nil when the pass has no work, so a pass for an
 // open fault that no rule matches reads only caches. A pass with work plans again on the Node from the API server, as
-// ADR-067 step 1 asks. So every decision outside a Node update uses one snapshot of the Node.
+// ADR-067 step 1 asks. So every decision outside a Node update uses one snapshot of the Node. The cache can lag the
+// callback of a pending entry, so a pass also plans again before it drops an entry seen on another session.
 func (r *Reconciler) planPass(ctx context.Context, name string) (*plan, error) {
 	node, live, err := r.nodeForPass(ctx, name)
 	if node == nil {
@@ -307,7 +308,7 @@ func (r *Reconciler) planPass(ctx context.Context, name string) (*plan, error) {
 
 	p.matches, p.ruleErr = r.matchingFaults(ctx, p.candidates)
 
-	if p.idle() {
+	if p.idle() && !p.pending.seenOnOtherSession(node) {
 		r.pendingCancels.removeIfUnchanged(name, p.pending)
 
 		return nil, nil

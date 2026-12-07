@@ -95,6 +95,11 @@ func (p pendingSessionEnd) seenOnNode(node *corev1.Node) informer.ManualChange {
 	return informer.ManualChange{}
 }
 
+// seenOnOtherSession reports whether the entry saw a change on another session than that of node.
+func (p pendingSessionEnd) seenOnOtherSession(node *corev1.Node) bool {
+	return p.seen != (informer.ManualChange{}) && p.seenOnNode(node) == (informer.ManualChange{})
+}
+
 // sameSession reports whether two quarantine annotations are equal or hold an event with the same ID. A join or the
 // release of some keys keeps an ID. A later session holds only faults above the report-again request of the cancel,
 // so it shares no ID with the annotation of the cancelled session.
