@@ -20,7 +20,7 @@ flowchart LR
   MON -- "health events" --> PC["Platform Connectors"]
 ```
 
-1. **Poll.** Every poll interval (default 15 seconds), the monitor calls the `Evaluate` API of NVHV on loopback and gets one verdict for the node.
+1. **Poll.** Every poll interval (default 15 seconds), the monitor calls the `Evaluate` API of NVHV on loopback and gets one verdict for the node. The chart starts NVHV with `--cadence=CONTINUOUS`, so the verdict holds only NVHV's continuous checks, the checks meant for a node in normal operation.
 2. **Read the Xid window.** Each request asks NVHV to read the Xid lines of the host journal since the end of the last window that the monitor read. The window moves forward only after the Xid checks ran and the health events of the poll were delivered or rejected for good. Thus, no Xid line is skipped: a window whose Xid checks did not run, or whose health events were not delivered, is read again as part of the next one. The monitor publishes a fault only once, even when its Xid line is read again. The position is saved in the state file, so a restarted monitor continues from it.
 3. **Turn results into faults.** A result whose check ran and whose severity is `CRITICAL`, `WARNING` or `INFO` is a fault. A skipped result, an `UNKNOWN` result and a result whose data could not be collected are not faults.
 4. **Publish what is new.** The monitor publishes a fault when it is new, or when its severity or recommended action changed. It does not publish the same fault again at every poll. A `PASS` of the same check and entity ends the record of a fault. Thus, if the fault comes back later, the monitor publishes it again.
@@ -32,18 +32,18 @@ The monitor publishes the faults of one poll as one batch. It updates its record
 
 ### Faults
 
-| Field | Value |
-|-------|-------|
-| `agent` | `nvhv-health-monitor` |
-| `checkName` | `NVHV` followed by the check ID of NVHV in PascalCase, for example `gpu_xid_48` → `NVHVGpuXid48` |
-| `componentClass` | The category of the check in upper case, for example `XID` or `GPU` |
-| `isFatal` | `true` for `CRITICAL`; `false` for `WARNING` and `INFO` |
-| `isHealthy` | `false` |
-| `errorCode` | `["<check ID>"]` |
-| `message` | The messages of the result, joined with `; ` |
-| `recommendedAction` | From the first remediation action of the result: `reset_gpu` → `COMPONENT_RESET`, `restart_os` → `RESTART_VM`, any other action → `CONTACT_SUPPORT`. `NONE` when the operational state is `monitor` or the result has no action |
-| `entitiesImpacted` | The GPU UUIDs in the affected entities of the result (`GPU_UUID`), and every PCI address among its observed values (`PCI`) |
-| `processingStrategy` | The Helm value `processingStrategy` (default `STORE_ONLY`) |
+| Field                | Value                                                                                                                                                                                                                           |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `agent`              | `nvhv-health-monitor`                                                                                                                                                                                                           |
+| `checkName`          | `NVHV` followed by the check ID of NVHV in PascalCase, for example `gpu_xid_48` → `NVHVGpuXid48`                                                                                                                                |
+| `componentClass`     | The category of the check in upper case, for example `XID` or `GPU`                                                                                                                                                             |
+| `isFatal`            | `true` for `CRITICAL`; `false` for `WARNING` and `INFO`                                                                                                                                                                         |
+| `isHealthy`          | `false`                                                                                                                                                                                                                         |
+| `errorCode`          | `["<check ID>"]`                                                                                                                                                                                                                |
+| `message`            | The messages of the result, joined with `;`                                                                                                                                                                                     |
+| `recommendedAction`  | From the first remediation action of the result: `reset_gpu` → `COMPONENT_RESET`, `restart_os` → `RESTART_VM`, any other action → `CONTACT_SUPPORT`. `NONE` when the operational state is `monitor` or the result has no action |
+| `entitiesImpacted`   | The GPU UUIDs in the affected entities of the result (`GPU_UUID`), and every PCI address among its observed values (`PCI`)                                                                                                      |
+| `processingStrategy` | The Helm value `processingStrategy` (default `STORE_ONLY`)                                                                                                                                                                      |
 
 Faults get no healthy event. When a check passes again, the monitor only forgets the fault. Thus, use `EXECUTE_REMEDIATION` only if something else clears the node conditions and cordons that these health events cause.
 
@@ -55,8 +55,6 @@ Faults get no healthy event. When a check passes again, the monitor only forgets
 | `NVHV<KIND>CollectionFailure`, for example `NVHVXIDCollectionFailure` | At least one check of a category keeps failing to collect its data for longer than `collectionFailureThreshold` (default 5 minutes), while NVHV answers | No check of that category fails to collect, and at least one check of that category is evaluated (not skipped or `UNKNOWN`) |
 
 Outage events are node-level: `componentClass` is `Node`, `isFatal` is `true`, `recommendedAction` is `CONTACT_SUPPORT`, and `entitiesImpacted` is empty. The healthy event has the same check name, with `isHealthy: true`, `isFatal: false` and `recommendedAction: NONE`.
-
-The `message` of `NVHVUnreachable` is `NVHV is unreachable; check its logs and the GPU driver state`, or a schema message when the verdict schema does not match. The `message` of a collection failure holds the messages of the first check that failed to collect. The healthy events say `NVHV is reachable again` and `NVHV collects the data again`.
 
 The monitor saves which outage events are raised in a state file on the host. Thus, a restarted monitor still sends their healthy events, and does not raise them again.
 
@@ -99,7 +97,6 @@ Before you enable the module, read [Known Limitations](#known-limitations).
   - `embedded-mode`: not supported. NVHV has no hostengine to reach, so the chart disables its DCGM checks.
 
   Where NVHV reaches no hostengine, for example with a wrong address or a missing `libdcgm.so.4`, its DCGM checks fail to collect. After `collectionFailureThreshold`, the monitor raises `NVHVGPUCollectionFailure` and `NVHVNVLINKCollectionFailure` on every such node, and keeps them raised. Other checks, such as Xid detection, are not affected.
-- **Only continuous checks run.** The chart starts NVHV with `--cadence=CONTINUOUS`, so NVHV runs only its continuous checks.
 - **Faults get no healthy event.** The monitor sends an unhealthy event when a fault is new or changes, but never a healthy event for it. When the check passes again, the monitor only drops the fault from its record, so that it publishes the fault again if it comes back. See [Faults](#faults). With the default `STORE_ONLY`, this has no effect on the node. With `EXECUTE_REMEDIATION`:
   - A fatal fault (`CRITICAL`) sets a node condition, and the bundled Fault Quarantine ruleset cordons the node.
   - Fault Quarantine uncordons a node only after the checks that quarantined it report healthy again. This monitor never reports that, so the node stays cordoned even after the fault is fixed and the check passes again. The node condition also stays as last reported.

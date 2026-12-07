@@ -2,13 +2,13 @@
 
 ## Overview
 
-The NVHV Health Monitor runs [NVHV (Health Validation)](https://github.com/dsx-ai-factory/health-validation) as a sidecar on each GPU node, polls its verdict, and publishes the faults in it as health events. This document covers its Helm configuration. For how the monitor works, its health events and known limitations, see [NVHV Health Monitor](../nvhv-health-monitor.md).
+The NVHV Health Monitor runs [NVHV (Health Validation)](https://github.com/dsx-ai-factory/health-validation) as a sidecar on each GPU node, and publishes the faults that NVHV finds as health events. This document covers all Helm configuration options for system administrators. For how the monitor works, its health events and known limitations, see [NVHV Health Monitor](../nvhv-health-monitor.md).
 
 ## Configuration Reference
 
 ### Module Enable/Disable
 
-Controls whether Helm deploys the NVHV Health Monitor module. By default, the module is disabled.
+Controls whether Helm deploys the NVHV Health Monitor module in the cluster. By default, the module is disabled.
 
 ```yaml
 global:
@@ -16,17 +16,46 @@ global:
     enabled: true
 ```
 
-### NVHV Sidecar
+### NVHV Image
+
+The image of the NVHV sidecar. Required: the chart fails to render without `repository` and `tag`.
 
 ```yaml
 nvhv-health-monitor:
   nvhv:
     image:
-      repository: <registry>/health-validation   # required
-      tag: <tag>                                 # required
+      repository: <registry>/health-validation
+      tag: <tag>
       pullPolicy: IfNotPresent
     command: ["/health-validation"]
+```
+
+Neither NVSentinel nor NVHV publishes an NVHV image. Build one from NVHV commit [`ed4bab1`](https://github.com/dsx-ai-factory/health-validation/commit/ed4bab1) or later, and push it to a registry that your nodes can pull from. The image must run `health-validation serve`. On top of the image that NVHV's own build produces (see NVHV's [integration guide](https://github.com/dsx-ai-factory/health-validation/blob/main/docs/integration.md)), add:
+
+- `journalctl` from systemd 236 or later, to read the host journal. Build on a base that is not older than the operating system of the nodes.
+- the DCGM 4 client library (`libdcgm.so.4`), matching the version of the DCGM hostengine. See [DCGM Configuration](#dcgm-configuration).
+
+Set `command` only if your image puts the binary elsewhere.
+
+### NVHV Port
+
+The loopback port on which the monitor calls NVHV.
+
+```yaml
+nvhv-health-monitor:
+  nvhv:
     port: 8080
+```
+
+Change it only if the port is taken. In the `external-hostengine` DCGM mode, the pod uses the host network, so the port must be free on the node. See [DCGM Configuration](#dcgm-configuration).
+
+### NVHV Security Context
+
+The security context of the NVHV container.
+
+```yaml
+nvhv-health-monitor:
+  nvhv:
     securityContext:
       runAsUser: 0
       allowPrivilegeEscalation: false
@@ -34,95 +63,13 @@ nvhv-health-monitor:
         type: RuntimeDefault
       capabilities:
         drop: ["ALL"]
-    journalHostPaths:
-      - /var/log
-      - /run/log
-    resources:
-      requests:
-        cpu: 100m
-        memory: 256Mi
-      limits:
-        cpu: "1"
-        memory: 1Gi
 ```
 
-Neither NVSentinel nor NVHV publishes an NVHV image. Build one from a pinned NVHV commit, [`ed4bab1`](https://github.com/dsx-ai-factory/health-validation/commit/ed4bab1) or later, push it to a registry that your nodes can pull from, and set it in `nvhv.image`. The image must run `health-validation serve` and carry the native libraries that its checks load. The image that NVHV's own build produces (see NVHV's [integration guide](https://github.com/dsx-ai-factory/health-validation/blob/main/docs/integration.md)) lacks two of them, so your image must add:
+NVHV runs as root to read the journal files, which root owns, with every capability dropped. Admission policies that forbid root containers block the pod.
 
-- `journalctl` from systemd 236 or later. See [Journal Host Paths](#journal-host-paths).
-- the DCGM 4 client library (`libdcgm.so.4`), matching the version of the DCGM hostengine. See [DCGM Configuration](#dcgm-configuration).
+### Resources
 
-The chart fails to render without `nvhv.image.repository` and `nvhv.image.tag`. The chart runs NVHV as `health-validation serve` on `127.0.0.1:<port>`. NVHV listens only on loopback, so only the monitor in the same pod can call it, except in the `external-hostengine` DCGM mode: the pod then uses the host network, so processes on the node and other pods on the host network can also reach the port. The default `securityContext` runs NVHV as root, because the journal files are owned by root, with every capability dropped and the `RuntimeDefault` seccomp profile. See [Journal Host Paths](#journal-host-paths).
-
-The chart starts NVHV with `--cadence=CONTINUOUS`, so NVHV runs only its continuous checks.
-
-NVHV is a native sidecar: an init container with `restartPolicy: Always`, so Kubernetes restarts it on its own. It has no startup probe, so the monitor starts at once, and its first polls fail until NVHV listens. This raises no health event unless it lasts longer than `unreachableThreshold`.
-
-### Monitor Image
-
-```yaml
-nvhv-health-monitor:
-  image:
-    repository: ghcr.io/nvidia/nvsentinel/nvhv-health-monitor
-    pullPolicy: IfNotPresent
-    tag: ""            # defaults to the chart appVersion
-```
-
-### Poll Interval
-
-```yaml
-nvhv-health-monitor:
-  pollInterval: 15s
-```
-
-How often the monitor calls NVHV. Polls never overlap. If a call takes longer than the interval, the next poll starts when the call returns.
-
-### Outage Thresholds
-
-```yaml
-nvhv-health-monitor:
-  unreachableThreshold: 5m
-  collectionFailureThreshold: 5m
-```
-
-- `unreachableThreshold` is how long calls to NVHV can keep failing before the monitor sends `NVHVUnreachable`. A short failure, such as an NVHV restart, sends no health event.
-- `collectionFailureThreshold` is how long a check of one category, such as Xid or GPU, can keep failing to collect its data, while NVHV answers, before the monitor sends `NVHV<KIND>CollectionFailure`. While `NVHVUnreachable` is raised, the monitor raises no collection failure.
-
-### Processing Strategy
-
-```yaml
-nvhv-health-monitor:
-  processingStrategy: STORE_ONLY  # or EXECUTE_REMEDIATION
-```
-
-The processing strategy of every health event of the monitor. Use `STORE_ONLY` or `EXECUTE_REMEDIATION`. The chart does not check the value; the monitor fails to start if the value is not a processing strategy.
-
-- `STORE_ONLY` (default) records and exports the health events, but keeps them out of the remediation pipeline: no node condition and no cordon.
-- `EXECUTE_REMEDIATION` lets NVSentinel act on the health events. The bundled Fault Quarantine ruleset then cordons a node on every fatal health event of the monitor.
-
-Faults get no healthy event. Only `NVHVUnreachable` and `NVHV<KIND>CollectionFailure` do. Thus, with `EXECUTE_REMEDIATION`, a node that a fault cordoned stays cordoned until something else clears it. Use `EXECUTE_REMEDIATION` only if you have that process.
-
-### Publishing Target
-
-```yaml
-nvhv-health-monitor:
-  publishTo: socket   # or deployment
-```
-
-- `socket` (default) sends the health events to the node-local Platform Connectors socket.
-- `deployment` sends them to the deployment platform connector through the `HEALTH_PUBLISH_*` environment variables. This needs `platformConnector.deployment.enabled: true`, which in turn needs `global.platformConnectorAuth.enabled: true`. The chart fails to render otherwise. In the `external-hostengine` DCGM mode the pod publishes from the host network, so the network policy of the deployment platform connector admits every source on its gRPC port.
-
-### State File
-
-```yaml
-nvhv-health-monitor:
-  stateHostPath: /var/lib/nvsentinel/nvhv-health-monitor
-```
-
-The host directory of the state file of the monitor. The file keeps the position of the Xid window and the outage events that are raised. Thus, a restarted monitor reads the Xid lines that were logged while it was down, and sends the healthy events of the outages that it raised. An init container gives the directory to the non-root user of the monitor.
-
-If you delete the file, the next monitor starts its Xid window at its start time, and forgets which outage events it raised.
-
-### Resources, Logging and Scheduling
+CPU and memory requests and limits of the monitor container (`resources`) and of the NVHV container (`nvhv.resources`).
 
 ```yaml
 nvhv-health-monitor:
@@ -133,7 +80,100 @@ nvhv-health-monitor:
     limits:
       cpu: 500m
       memory: 512Mi
-  logLevel: info          # debug, info, warn or error
+  nvhv:
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: "1"
+        memory: 1Gi
+```
+
+### Monitor Image
+
+```yaml
+nvhv-health-monitor:
+  image:
+    repository: ghcr.io/nvidia/nvsentinel/nvhv-health-monitor
+    pullPolicy: IfNotPresent
+    tag: ""  # defaults to the chart appVersion
+```
+
+### Logging
+
+Sets the verbosity level of the monitor logs.
+
+```yaml
+nvhv-health-monitor:
+  logLevel: info  # Options: debug, info, warn, error
+```
+
+### Poll Interval
+
+How often the monitor asks NVHV for a verdict.
+
+```yaml
+nvhv-health-monitor:
+  pollInterval: 15s
+```
+
+### Outage Thresholds
+
+How long an outage must last before the monitor sends an outage event.
+
+```yaml
+nvhv-health-monitor:
+  unreachableThreshold: 5m
+  collectionFailureThreshold: 5m
+```
+
+- `unreachableThreshold`: how long calls to NVHV can keep failing before the monitor sends `NVHVUnreachable`.
+- `collectionFailureThreshold`: how long a check of one category, such as Xid or GPU, can keep failing to collect its data before the monitor sends `NVHV<KIND>CollectionFailure`.
+
+Shorter outages, such as an NVHV restart, send no health event. See [Outage Events](../nvhv-health-monitor.md#outage-events).
+
+### Processing Strategy
+
+The processing strategy of every health event of the monitor.
+
+```yaml
+nvhv-health-monitor:
+  processingStrategy: STORE_ONLY  # or EXECUTE_REMEDIATION
+```
+
+- `STORE_ONLY` (default) records and exports the health events, but NVSentinel does not act on them: no node condition and no cordon.
+- `EXECUTE_REMEDIATION` lets NVSentinel act on them. The bundled Fault Quarantine ruleset cordons the node on every fatal health event of the monitor.
+
+The monitor fails to start if the value is not a processing strategy. Before you use `EXECUTE_REMEDIATION`, read [Known Limitations](../nvhv-health-monitor.md#known-limitations): faults get no healthy event, so a cordoned node stays cordoned until you uncordon it.
+
+### Publishing Target
+
+Where the monitor sends its health events.
+
+```yaml
+nvhv-health-monitor:
+  publishTo: socket  # or deployment
+```
+
+- `socket` (default) sends them to the node-local Platform Connectors socket.
+- `deployment` sends them to the deployment platform connector. This needs `platformConnector.deployment.enabled: true` and `global.platformConnectorAuth.enabled: true`; the chart fails to render otherwise.
+
+### State File
+
+The host directory of the state file of the monitor.
+
+```yaml
+nvhv-health-monitor:
+  stateHostPath: /var/lib/nvsentinel/nvhv-health-monitor
+```
+
+The file keeps the position of the Xid window and the outage events that are raised, so a restarted monitor misses no Xid and still clears its outage events. Keep the default unless `/var/lib` is not persistent on your nodes.
+
+### Scheduling
+
+```yaml
+nvhv-health-monitor:
   runtimeClassName: nvidia  # "" omits the field
   podAnnotations: {}
   nodeSelector: {}
@@ -146,11 +186,13 @@ nvhv-health-monitor:
       maxUnavailable: 5%
 ```
 
-The global `nodeSelector`, `affinity`, `tolerations` and `priorityClassName` override these values when they are set. The chart always adds the labels `nvidia.com/gpu.present=true` and `nvsentinel.dgxc.nvidia.com/driver.installed=true` to the node selector.
+The global `nodeSelector`, `affinity`, `tolerations` and `priorityClassName` override these values when they are set. The chart always adds `nvidia.com/gpu.present=true` and `nvsentinel.dgxc.nvidia.com/driver.installed=true` to the node selector.
 
-With `affinity` and `global.affinity` empty, the pod gets a required node affinity on the GPU Operator's `nvidia.com/gpu.deploy.client` label. The pod runs when the label is `true` or absent, and leaves the node for any other value, such as `paused-for-driver-upgrade` or `paused-for-mig-change`. NVHV opens NVML on every poll, so it must not hold the GPUs while the driver is unloaded, the MIG layout changes, or a GPU is reset. A set `affinity` replaces this rule.
+With `affinity` and `global.affinity` empty, the pod runs only on nodes whose `nvidia.com/gpu.deploy.client` label is `true` or absent. So it leaves a node while the GPU Operator pauses GPU clients, for example for a driver upgrade or a MIG change. A set `affinity` replaces this rule.
 
 ## GPU Access
+
+How NVHV gets access to the GPUs of its node.
 
 ```yaml
 global:
@@ -159,12 +201,12 @@ nvhv-health-monitor:
   runtimeClassName: nvidia
 ```
 
-NVHV reads GPUs through NVML, so its container needs the driver libraries:
-
-- **Runtime class** (default). The pod sets `runtimeClassName`, by default `nvidia`. Set another name, or `""` to omit the field.
-- **DRA.** With `global.gpuDraEnabled: true`, the chart creates a ResourceClaimTemplate with an admin-access claim on every GPU of the node (`deviceClassName: gpu.nvidia.com`, `allocationMode: All`, `adminAccess: true`), which does not take the GPUs from workloads. Only the `nvhv` container uses the claim, and the pod sets no runtime class. The namespace of NVSentinel needs the label `resource.kubernetes.io/admin-access=true`. `global.gpuDraEnabled` must be a YAML boolean: the chart fails to render on a string such as `"false"`.
+- **Runtime class** (default). The pod uses the `runtimeClassName` runtime class, by default `nvidia`.
+- **DRA.** With `global.gpuDraEnabled: true`, NVHV gets an admin-access claim on every GPU of its node instead, which does not take the GPUs from workloads. The namespace of NVSentinel needs the label `resource.kubernetes.io/admin-access=true`. Set `global.gpuDraEnabled` as a boolean: the chart fails to render on a string such as `"false"`.
 
 ## Journal Host Paths
+
+The host directories that hold the systemd journal that NVHV reads.
 
 ```yaml
 nvhv-health-monitor:
@@ -174,27 +216,25 @@ nvhv-health-monitor:
       - /run/log
 ```
 
-The host directories that hold the systemd journal. NVHV reads Xid lines from the host journal with the `journalctl` of its image. Each path is mounted read-only at the same path in the `nvhv` container, where `journalctl` looks: `/var/log` holds the persistent journal (`/var/log/journal`), and `/run/log` the volatile one (`/run/log/journal`). The volumes have type `Directory`, so the chart never creates a directory on the host. The chart also mounts `/etc/machine-id` read-only. Change the list only if the journal of your nodes is stored elsewhere.
+`/var/log` holds the persistent journal and `/run/log` the volatile one. The chart mounts each path read-only at the same path in the NVHV container, and also mounts `/etc/machine-id`. Each path must exist on every node, or the pod does not start. Change the list only if your nodes store the journal elsewhere.
 
 ## DCGM Configuration
 
-The GPU power-draw, performance-state and NVLink fabric checks of NVHV read DCGM. NVHV connects to a running DCGM hostengine (`nv-hostengine`), and never starts DCGM itself.
+NVHV's GPU power-draw, performance-state and NVLink fabric checks read a running DCGM hostengine. The chart takes the hostengine address from `global.dcgm`, the DCGM settings of NVSentinel:
 
-The chart takes the hostengine address from `global.dcgm`, the DCGM settings of NVSentinel, and sets it in the `HV_DCGM_ADDRESS` environment variable of the `nvhv` container. The value is an ordered, comma-separated list of `host:port` entries, and NVHV uses the first that answers. Each address that does not answer adds about 5 seconds to each new DCGM connection of NVHV.
+| `global.dcgm.mode` | NVHV connects to | Supported |
+|--------------------|------------------|-----------|
+| `operator-service` (default) | each `global.dcgm.service.endpoint` on `global.dcgm.service.port` (default 5555), in order | Yes |
+| `external-hostengine` | `global.dcgm.externalHostengine.endpoint` and `port` (default `localhost:5555`) | Yes |
+| `embedded-mode` | nothing | No |
+| any other value | | No. The chart fails to render |
 
-| `global.dcgm.mode` | `HV_DCGM_ADDRESS` | Supported |
-|--------------------|-------------------|-----------|
-| `operator-service` (default) | Every `global.dcgm.service.endpoint` entry with `global.dcgm.service.port` (default 5555). By default `nvidia-dcgm-dra.gpu-operator.svc:5555,nvidia-dcgm.gpu-operator.svc:5555`. Not set when `global.dcgm.enabled` is `false` | Yes |
-| `external-hostengine` | `global.dcgm.externalHostengine.endpoint` and `port`. By default `localhost:5555`. `global.dcgm.enabled` does not apply | Yes. The pod uses the host network, so that `localhost` is the node. See below |
-| `embedded-mode` | Not set | No. NVHV has no hostengine to reach |
-| Any other value | | No. The chart fails to render |
+In `embedded-mode`, and in `operator-service` mode with `global.dcgm.enabled: false`, the chart turns off those three DCGM checks.
 
-In `embedded-mode`, and in `operator-service` mode with `global.dcgm.enabled: false`, the chart passes NVHV a configuration file (`--config`) that disables its continuous DCGM checks: `gpu_average_power_draw`, `gpu_performance_state` and `nvlink_fabric`.
+In `external-hostengine` mode, the pod uses the host network, so that `localhost` is the node. Thus:
 
-In `external-hostengine` mode, the pod uses the host network (`hostNetwork: true`, `dnsPolicy: ClusterFirstWithHostNet`). Thus:
-
-- the NVHV port (`nvhv.port`, default 8080, on the node's loopback) and the metrics port (`global.metricsPort`, default 2112) must be free on the node.
-- the GPU health monitor cannot run in the same cluster: it also runs on the host network in this mode and binds the same metrics port. The chart fails to render while both `global.gpuHealthMonitor.enabled` and `global.nvhvHealthMonitor.enabled` are `true`.
+- `nvhv.port` (default 8080) and `global.metricsPort` (default 2112) must be free on the node.
+- the GPU health monitor cannot run in the same cluster, because it binds the same metrics port. The chart fails to render while both monitors are enabled.
 - with `publishTo: deployment`, the network policy of the deployment platform connector admits every source on its gRPC port. See [Platform Connectors](./platform-connectors.md).
 
-`HV_DCGM_ADDRESS` needs NVHV commit [`ed4bab1`](https://github.com/dsx-ai-factory/health-validation/commit/ed4bab1) or later. The image also needs `libdcgm.so.4`, matching the version of the hostengine. Without it, the DCGM checks fail to collect.
+The NVHV image needs `libdcgm.so.4`, matching the version of the hostengine. Without it, the DCGM checks fail to collect.
