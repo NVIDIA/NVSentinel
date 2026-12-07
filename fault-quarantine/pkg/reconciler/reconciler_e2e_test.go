@@ -2108,6 +2108,154 @@ func TestE2E_ValidationRequestCreatedWhenEarlierEventNoLongerInStore(t *testing.
 	assert.True(t, node.Spec.Unschedulable, "Node should stay unschedulable pending validation")
 }
 
+// When no event of the quarantine session is left in the store, as after the MongoDB TTL or the
+// PostgreSQL retention deleted them, nothing in the store shows whether the node was drained. The
+// node's state label decides: a node whose drain finished is validated, and stays unschedulable
+// until the tests pass; a node still draining is not, so the tests do not run next to its pods.
+// The label counts only when it can show a full drain: not with partial drain enabled, and not
+// when an event of the session skipped its drain, as node-drainer sets drain-succeeded then too.
+func TestE2E_ValidationWhenNoEventIsLeftInStoreFollowsTheNodeState(t *testing.T) {
+	for _, tt := range []struct {
+		name                string
+		state               statemanager.NVSentinelStateLabelValue
+		partialDrainEnabled bool
+		skipDrain           bool
+		validated           bool
+	}{
+		{name: "drain finished", state: statemanager.DrainSucceededLabelValue, validated: true},
+		{name: "remediation failed after the drain", state: statemanager.RemediationFailedLabelValue, validated: true},
+		{name: "still draining", state: statemanager.DrainingLabelValue},
+		{name: "drain failed", state: statemanager.DrainFailedLabelValue},
+		{name: "partial drain enabled", state: statemanager.DrainSucceededLabelValue, partialDrainEnabled: true},
+		{name: "an event skipped its drain", state: statemanager.DrainSucceededLabelValue, skipDrain: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(e2eTestContext, 20*time.Second)
+			defer cancel()
+
+			nodeName := "e2e-validation-all-expired-" + generateShortTestID()
+			createE2ETestNode(ctx, t, nodeName, nil, nil, nil, false)
+			defer func() {
+				_ = e2eTestClient.CoreV1().Nodes().Delete(ctx, nodeName, metav1.DeleteOptions{})
+			}()
+
+			t.Cleanup(func() {
+				_ = e2eTestDynamicClient.Resource(validationRequestGVR).DeleteCollection(
+					context.Background(), metav1.DeleteOptions{}, metav1.ListOptions{})
+			})
+
+			tomlConfig := config.TomlConfig{
+				LabelPrefix: "k8s.nvidia.com/",
+				RuleSets: []config.QuarantineRuleSet{
+					{
+						Enabled: true, Name: "gpu-xid-critical", Version: "1",
+						Match: config.Match{Any: []config.Rule{
+							{Kind: "HealthEvent", Expression: "event.checkName == 'GpuXidError' && event.isFatal == true"},
+						}},
+						Taint:  config.Taint{Key: "nvidia.com/gpu-xid-error", Value: "true", Effect: "NoSchedule"},
+						Cordon: config.Cordon{ShouldCordon: true},
+					},
+				},
+				Validation: validationConfig([]config.ValidationRuleSet{
+					{
+						Enabled: true, Name: "dcgm-diag", Version: "1",
+						Match: config.Match{Any: []config.Rule{
+							{Kind: "HealthEvent", Expression: "event.checkName == 'GpuXidError'"},
+						}},
+						Tests: []string{"dcgm-diag-test"},
+					},
+				}),
+			}
+
+			tomlConfig.Validation.PartialDrainEnabled = tt.partialDrainEnabled
+
+			r, mockWatcher, getStatus, _ := setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{
+				TomlConfig: tomlConfig,
+				HealthEventStore: &mockHealthEventStore{
+					findHealthEventsByQueryFn: func(_ context.Context,
+						builder datastore.QueryBuilder) ([]datastore.HealthEventWithStatus, error) {
+						_, args := builder.ToSQL()
+						require.Len(t, args, 1, "expected a single-argument _id query")
+
+						return nil, nil
+					},
+				},
+			})
+
+			unhealthyBSON := createHealthEventBSON(
+				generateTestID(), nodeName, "GpuXidError", false, true,
+				[]*protos.Entity{{EntityType: "GPU", EntityValue: "0"}}, model.StatusInProgress,
+			)
+			if tt.skipDrain {
+				unhealthyBSON["fullDocument"].(datastore.Event)["healthevent"].(datastore.Event)["drainoverrides"] =
+					datastore.Event{"skip": true}
+			}
+
+			mockWatcher.EventsChan <- &TestEvent{Data: unhealthyBSON}
+			require.Eventually(t, func() bool {
+				node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+				return err == nil && node.Spec.Unschedulable &&
+					node.Annotations[common.QuarantineValidationHealthEventAnnotationKey] != ""
+			}, eventuallyTimeout, eventuallyPollInterval, "Node should be quarantined with a validation annotation")
+
+			if tt.skipDrain {
+				node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+				require.NoError(t, err)
+				require.Contains(t, node.Annotations[common.QuarantineValidationHealthEventAnnotationKey],
+					`"drainOverrides":{"skip":true}`, "the session records that the event skipped its drain")
+			}
+
+			t.Logf("node-drainer and fault-remediation move the node to %s", tt.state)
+			require.Eventually(t, func() bool {
+				node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+				if err != nil {
+					return false
+				}
+
+				node.Labels[statemanager.NVSentinelStateLabelKey] = string(tt.state)
+				_, err = e2eTestClient.CoreV1().Nodes().Update(ctx, node, metav1.UpdateOptions{})
+
+				return err == nil
+			}, eventuallyTimeout, eventuallyPollInterval, "The node state label should be set")
+			require.Eventually(t, func() bool {
+				node, err := r.k8sClient.NodeInformer.GetNode(nodeName)
+				return err == nil && node.Labels[statemanager.NVSentinelStateLabelKey] == string(tt.state)
+			}, eventuallyTimeout, eventuallyPollInterval, "fault-quarantine's node cache should show the state")
+
+			healthyEventID := generateTestID()
+			mockWatcher.EventsChan <- &TestEvent{Data: createHealthEventBSON(
+				healthyEventID, nodeName, "GpuXidError", true, false,
+				[]*protos.Entity{{EntityType: "GPU", EntityValue: "0"}}, model.StatusInProgress,
+			)}
+
+			if tt.validated {
+				t.Log("Verify the healthy event starts the validation")
+				require.Eventually(t, func() bool {
+					return len(listValidationRequestTests(ctx, t, nodeName)) == 1
+				}, eventuallyTimeout, eventuallyPollInterval, "A ValidationRequest should be created")
+				assert.ElementsMatch(t, []string{"dcgm-diag-test"}, listValidationRequestTests(ctx, t, nodeName)[0])
+
+				require.Eventually(t, func() bool {
+					return getStatus(healthyEventID) != nil
+				}, statusCheckTimeout, statusCheckPollInterval, "The healthy event should be processed")
+
+				node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+				require.NoError(t, err)
+				assert.True(t, node.Spec.Unschedulable, "Node should stay unschedulable pending validation")
+
+				return
+			}
+
+			t.Log("Verify the node is uncordoned without a validation")
+			require.Eventually(t, func() bool {
+				node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+				return err == nil && !node.Spec.Unschedulable
+			}, eventuallyTimeout, eventuallyPollInterval, "Node should be uncordoned")
+			assert.Empty(t, listValidationRequestTests(ctx, t, nodeName))
+		})
+	}
+}
+
 func TestE2E_ValidationRequestCreationKeepsTaints(t *testing.T) {
 	tests := []struct {
 		name    string

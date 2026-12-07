@@ -154,6 +154,19 @@ When `true`, the default, the Janitor refuses a reboot, a terminate or a GPU res
 
 A refused `RebootNode` or `TerminateNode` gets the `SignalSent` condition `False` with the reason `NodeInService`. Its completion condition (`NodeReady` and `RebootCompleted`, or `NodeTerminated`) is also `False` with that reason, so fault-remediation reads the request as failed. A refused `GPUReset` fails with the reason `NodeInService`. A refused request is complete, so delete it and create a new one after you cordon the node.
 
+Each controller can also set its own `requireNodeOutOfService`, which overrides the global value for that controller alone:
+
+```yaml
+janitor:
+  config:
+    requireNodeOutOfService: true
+    controllers:
+      rebootNode:
+        requireNodeOutOfService: false
+```
+
+A controller that does not set `requireNodeOutOfService` inherits `config.requireNodeOutOfService`.
+
 This protects a node that went back into service while a request for it waited, for example in manual mode. Set it to `false` if you create requests for nodes that stay schedulable.
 
 ## HTTP Port
