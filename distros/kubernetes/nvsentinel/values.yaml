@@ -266,8 +266,9 @@ global:
   kubeletRootDir: /var/lib/kubelet
 
   # Set true when GPUs are managed through DRA (GPU Operator GPUCluster mode).
-  # metadata-collector and nvhv-health-monitor then hold a DRA admin-access GPU
-  # claim instead of using the nvidia RuntimeClass. Must be a YAML boolean.
+  # metadata-collector, nvhv-health-monitor, and gpu-health-monitor in
+  # embedded-mode then hold a DRA admin-access GPU claim instead of using the
+  # nvidia RuntimeClass. Must be a YAML boolean.
   gpuDraEnabled: false
 
   # Entity types that get partial drains when node-drainer.partialDrainEnabled is
