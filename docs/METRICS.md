@@ -24,6 +24,7 @@ This document lists all Prometheus metrics that NVSentinel components expose.
   - [NVCRE Certification Monitor](#nvcre-certification-monitor)
   - [Kubernetes Object Monitor](#kubernetes-object-monitor)
   - [Slurm Drain Monitor](#slurm-drain-monitor)
+  - [NVHV Health Monitor](#nvhv-health-monitor)
 - [Change Stream Metrics](#change-stream-metrics)
 
 ---
@@ -94,7 +95,7 @@ This document lists all Prometheus metrics that NVSentinel components expose.
 |------------|------|--------|-------------|
 | `node_drainer_events_received_total` | Counter | - | Total number of health events received from the watcher |
 | `node_drainer_events_replayed_total` | Counter | - | Total number of in-progress health events replayed at startup |
-| `node_drainer_events_processed_total` | Counter | `drain_status`, `node`, `drain_scope` | Total number of health events processed, by drain status outcome and drain scope. Drain status values: `drained`, `cancelled`, `skipped` |
+| `node_drainer_events_processed_total` | Counter | `drain_status`, `node`, `drain_scope` | Total number of health events processed, by drain status outcome and drain scope. Drain status values: `drained`, `cancelled`, `skipped`, `stopped` |
 | `node_drainer_cancelled_event_total` | Counter | `node`, `check_name` | Total number of cancelled drain events (because of a manual uncordon or a healthy recovery) |
 | `node_drainer_processing_errors_total` | Counter | `error_type`, `node` | Total number of errors during event processing and node draining |
 | `node_drainer_queue_items_assigned_total` | Counter | `priority`, `reason` | Total number of ready queue items assigned, by priority and reason |
@@ -111,6 +112,7 @@ This document lists all Prometheus metrics that NVSentinel components expose.
 | `node_drainer_awaiting_completion_event_timestamp_seconds` | Gauge | `node` | Unix time of the health event behind an `allowCompletion` drain that still waits for pods. This mode has no deadline, so alert on `time() -` this value. For its caveats, see [AllowCompletion Drain Metric](configuration/node-drainer.md#allowcompletion-drain-metric). |
 | `node_drainer_force_delete_pods_after_timeout` | Counter | `node`, `namespace` | Total number of node-drainer operations that reached the timeout and force deleted pods |
 | `node_drainer_partial_drains_total` | Counter | `node`, `entity_type`, `entity_value` | Total number of partial drains, by the entity that they targeted. Disabled by default. To enable it, set [`node-drainer.partialDrainEntityMetricEnabled`](configuration/node-drainer.md#partial-drain-entity-metric) to `true` |
+| `node_drainer_current_drain_stopped_nodes` | Gauge | `node` | Nodes whose state label is `drain-stopped`. The value is 1. The series is absent when the label has another value or when the node is deleted. The node informer sets the series from the live label, so a restart rebuilds it |
 
 ---
 
@@ -234,7 +236,7 @@ sum(rate(platform_connector_auth_violations_total{reason=~"node_mismatch|token_i
 
 ### Prometheus Connector Metrics
 
-Every health monitor publishes through the platform connector, so this one metric covers `gpu-health-monitor`, `syslog-health-monitor`, `nic-health-monitor`, `csp-health-monitor`, `kubernetes-object-monitor` and `health-events-analyzer` without per-monitor instrumentation. Enable it with `platformConnector.promConnector.enabled` (default `false`, like the other optional connectors).
+Every health monitor publishes through the platform connector, so this one metric covers `gpu-health-monitor`, `syslog-health-monitor`, `nic-health-monitor`, `nvhv-health-monitor`, `csp-health-monitor`, `kubernetes-object-monitor` and `health-events-analyzer` without per-monitor instrumentation. Enable it with `platformConnector.promConnector.enabled` (default `false`, like the other optional connectors).
 
 | Metric Name | Type | Labels | Description |
 |------------|------|--------|-------------|
@@ -592,6 +594,17 @@ The CSP health monitor tracks cloud provider maintenance events and node health 
 | `slurm_drain_monitor_parse_matches_total` | Counter | `pattern_name` | Total number of parse matches by pattern name |
 | `slurm_drain_monitor_reconciliation_errors_total` | Counter | `error_type` | Controller reconciliation errors |
 | `slurm_drain_monitor_health_events_publish_errors_total` | Counter | `error_type` | Errors when publishing health events to the platform connector through gRPC |
+
+---
+
+### NVHV Health Monitor
+
+| Metric Name | Type | Labels | Description |
+|------------|------|--------|-------------|
+| `nvhv_health_monitor_unreachable` | Gauge | `node` | `1` while the calls of the monitor to NVHV fail, and `0` while NVHV answers. A call also fails when the verdict schema of NVHV does not match the monitor |
+| `nvhv_health_monitor_evaluate_failures_total` | Counter | `node`, `code` | Failed calls to NVHV. `code` is the gRPC status code, such as `Unavailable` or `DeadlineExceeded`, or `IncompatibleSchema` when the verdict schema of NVHV lacks something that the monitor needs |
+| `nvhv_health_monitor_events_published_total` | Counter | `node`, `check_name`, `is_fatal`, `is_healthy` | Health events that the platform connector accepted. |
+| `nvhv_health_monitor_publish_failures_total` | Counter | `node` | Batches that the platform connector did not accept. This includes batches that it rejected permanently. The monitor does not send a batch again: the next poll computes the events again from its own verdict. So a rejected batch is dropped, and a fault that passes before the next poll is not sent |
 
 ---
 

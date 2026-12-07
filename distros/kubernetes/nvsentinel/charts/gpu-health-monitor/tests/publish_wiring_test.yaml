@@ -114,3 +114,24 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: publishTo must be "socket" or "deployment"
+
+  # The GPU inventory must outlive the reboot that replaces a GPU, so it is
+  # kept on a hostPath under /var/lib, not /var/run.
+  - it: keeps the GPU inventory on a hostPath that survives a reboot
+    template: templates/daemonset-dcgm-4.x.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "/var/lib/gpu-health-monitor/gpu-inventory.json"
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: gpu-inventory
+            mountPath: /var/lib/gpu-health-monitor
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: gpu-inventory
+            hostPath:
+              path: /var/lib/nvsentinel/gpu-health-monitor
+              type: DirectoryOrCreate

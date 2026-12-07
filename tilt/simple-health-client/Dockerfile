@@ -15,7 +15,7 @@
 # syntax=docker/dockerfile:1.6
 
 
-FROM public.ecr.aws/docker/library/golang:1.27.4-trixie@sha256:430985542100b871e108ccc00e8dcc5eef08ca14ee5825e98ebf563d8ffec4ee AS builder
+FROM public.ecr.aws/docker/library/golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS builder
 
 # TODO: remove when pushing to GitHub
 ENV CGO_ENABLED=0
@@ -49,7 +49,7 @@ COPY commons/ ../../commons/
 RUN --mount=type=cache,target=/go/pkg/mod \
     go build -trimpath -o simple-health-client main.go
 
-FROM nvcr.io/nvidia/distroless/go:v4.2.3@sha256:537925be7885b4681ac627aaa7adfa9fe722e694be98b6e6abd94984b9c0c49e
+FROM nvcr.io/nvidia/distroless/go:v4.2.5@sha256:ac671abf62b809027a55338d70f93306c270f08840595165dcaf1a4255cda150
 
 WORKDIR /app
 

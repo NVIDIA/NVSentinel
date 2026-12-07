@@ -72,7 +72,12 @@ data:
     rebootNodeController:
       enabled: {{ if (hasKey .Values.config.controllers.rebootNode "enabled") }}{{ .Values.config.controllers.rebootNode.enabled }}{{ else }}true{{ end }}
       timeout: {{ .Values.config.controllers.rebootNode.timeout | default .Values.config.timeout | default "25m" }}
-      manualMode: {{ .Values.config.manualMode | default false }}
+      {{- if hasKey .Values.config.controllers.rebootNode "manualMode" }}
+      manualMode: {{ .Values.config.controllers.rebootNode.manualMode }}
+      {{- end }}
+      {{- if hasKey .Values.config.controllers.rebootNode "requireNodeOutOfService" }}
+      requireNodeOutOfService: {{ .Values.config.controllers.rebootNode.requireNodeOutOfService }}
+      {{- end }}
       {{- if .Values.config.controllers.rebootNode.cspProviderHost }}
       cspProviderHost: {{ .Values.config.controllers.rebootNode.cspProviderHost }}
       {{- end }}
@@ -80,7 +85,12 @@ data:
     terminateNodeController:
       enabled: {{ if (hasKey .Values.config.controllers.terminateNode "enabled") }}{{ .Values.config.controllers.terminateNode.enabled }}{{ else }}true{{ end }}
       timeout: {{ .Values.config.controllers.terminateNode.timeout | default .Values.config.timeout | default "25m" }}
-      manualMode: {{ .Values.config.manualMode | default false }}
+      {{- if hasKey .Values.config.controllers.terminateNode "manualMode" }}
+      manualMode: {{ .Values.config.controllers.terminateNode.manualMode }}
+      {{- end }}
+      {{- if hasKey .Values.config.controllers.terminateNode "requireNodeOutOfService" }}
+      requireNodeOutOfService: {{ .Values.config.controllers.terminateNode.requireNodeOutOfService }}
+      {{- end }}
       {{- if .Values.config.controllers.terminateNode.cspProviderHost }}
       cspProviderHost: {{ .Values.config.controllers.terminateNode.cspProviderHost }}
       {{- end }}
@@ -88,7 +98,12 @@ data:
     gpuResetController:
       enabled: {{ if (hasKey .Values.config.controllers.gpuReset "enabled") }}{{ .Values.config.controllers.gpuReset.enabled }}{{ else }}true{{ end }}
       timeout: {{ .Values.config.controllers.gpuReset.timeout | default .Values.config.timeout | default "25m" }}
-      manualMode: {{ .Values.config.manualMode | default false }}
+      {{- if hasKey .Values.config.controllers.gpuReset "manualMode" }}
+      manualMode: {{ .Values.config.controllers.gpuReset.manualMode }}
+      {{- end }}
+      {{- if hasKey .Values.config.controllers.gpuReset "requireNodeOutOfService" }}
+      requireNodeOutOfService: {{ .Values.config.controllers.gpuReset.requireNodeOutOfService }}
+      {{- end }}
       {{- if .Values.config.controllers.gpuReset.cspProviderHost }}
       cspProviderHost: {{ .Values.config.controllers.gpuReset.cspProviderHost }}
       {{- end }}
@@ -129,7 +144,15 @@ data:
         resources:
           {{- toYaml .Values.config.controllers.gpuReset.resetJob.resources | nindent 10 }}
       {{- end }}
-      {{- if .Values.config.controllers.gpuReset.serviceManager }}
+      {{- /* The namespace is written only when it is set. An empty namespace selects the built-in one, and a
+           janitor image older than this key exits at startup on a key that it does not know. */}}
+      {{- with .Values.config.controllers.gpuReset.serviceManager }}
+      {{- $serviceManager := omit . "namespace" }}
+      {{- with .namespace }}
+      {{- $_ := set $serviceManager "namespace" . }}
+      {{- end }}
+      {{- with $serviceManager }}
       serviceManager:
-        {{- toYaml .Values.config.controllers.gpuReset.serviceManager | nindent 8 }}
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- end }}

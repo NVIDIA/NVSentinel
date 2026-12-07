@@ -22,7 +22,7 @@ from threading import Event, Thread
 from gpu_health_monitor.healthz import start_server as start_health_server
 import csv
 from .dcgm_watcher import dcgm
-from .dcgm_watcher.types import DCGMWatcherConfig
+from .dcgm_watcher.types import DCGMWatcherConfig, UPTIME_LIMIT_WATCH_NAME
 from .platform_connector import platform_connector
 from . import metrics
 from gpu_health_monitor.metadata import MetadataReader
@@ -71,6 +71,16 @@ class UptimeLimitConfig:
     affected_vbios_versions: frozenset[str] = frozenset()
     max_uptime_hours: float = 0.0
     stagger_hours: float = 0.0
+
+
+def _enabled_field_watches(thermal_margin: bool, power_brake: bool, uptime_limit: bool) -> frozenset[str]:
+    """The field-based watches that report health, from their enabled settings."""
+    enabled = {
+        "DCGM_HEALTH_WATCH_THERMAL_MARGIN": thermal_margin,
+        "DCGM_HEALTH_WATCH_POWER_BRAKE": power_brake,
+        UPTIME_LIMIT_WATCH_NAME: uptime_limit,
+    }
+    return frozenset(watch for watch, on in enabled.items() if on)
 
 
 def _parse_uptime_limit(config: configparser.ConfigParser) -> UptimeLimitConfig:
@@ -155,6 +165,16 @@ def _init_event_processor(
 )
 @click.option("--verbose", type=bool, default=False, help="Enable debug logging", required=False)
 @click.option("--state-file", type=click.Path(), help="gpu health monitor state file path", required=True)
+@click.option(
+    "--inventory-file",
+    type=click.Path(),
+    default="",
+    help=(
+        "File that keeps the GPUs the monitor saw across restarts and reboots, so that the faults of a GPU "
+        "that moved or was replaced clear. It must be on storage that survives a reboot. Empty disables it."
+    ),
+    required=False,
+)
 @click.option("--dcgm-k8s-service-enabled", type=bool, help="Is DCGM K8s service Enabled", required=True)
 @click.option(
     "--metadata-path",
@@ -206,6 +226,7 @@ def cli(
     metrics_addr: str,
     verbose: bool,
     state_file: str,
+    inventory_file: str,
     dcgm_k8s_service_enabled: bool,
     metadata_path: str,
     processing_strategy: str,
@@ -391,6 +412,7 @@ def cli(
         node_name=node_name,
         dcgm_errors_info_dict=dcgm_errors_info_dict,
         state_file_path=state_file_path,
+        inventory_file_path=inventory_file,
         metadata_path=metadata_path,
         processing_strategy=processing_strategy_value,
         store_only_checks=store_only_checks,
@@ -400,6 +422,7 @@ def cli(
         connectivity_success_threshold=connectivity_success_threshold,
         connectivity_failure_window_seconds=connectivity_failure_window_seconds,
         token_path=platform_connector_token_path or None,
+        enabled_field_watches=_enabled_field_watches(thermal_margin_enabled, power_brake_enabled, uptime_limit.enabled),
     )
     enabled_event_processor_names = cli_config["EnabledEventProcessors"].split(",")
     enabled_event_processors = []

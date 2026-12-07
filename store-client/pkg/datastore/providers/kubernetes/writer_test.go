@@ -41,6 +41,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
@@ -48,14 +49,21 @@ import (
 	"github.com/nvidia/nvsentinel/store-client/api/v1alpha1"
 )
 
-var testClient client.Client
+var (
+	testClient client.Client
+
+	// testEnv is the API server of the package tests, and testConfig is its client configuration.
+	testEnv    *envtest.Environment
+	testConfig *rest.Config
+)
 
 func TestMain(m *testing.M) {
 	os.Exit(runWithEnvtest(m))
 }
 
 // runWithEnvtest installs the CRD of the Helm chart, with one more field at each level of spec, as a newer
-// release can add. The writer must keep these fields.
+// release can add. It adds the same field to the section of fault-quarantine. The writer and the node store must
+// keep these fields.
 func runWithEnvtest(m *testing.M) int {
 	crd, err := chartCRDWithFutureFields()
 	if err != nil {
@@ -78,6 +86,8 @@ func runWithEnvtest(m *testing.M) int {
 			fmt.Fprintf(os.Stderr, "stop envtest: %v\n", err)
 		}
 	}()
+
+	testEnv, testConfig = env, cfg
 
 	if testClient, err = NewClient(cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "new client: %v\n", err)
@@ -127,6 +137,12 @@ func chartCRDWithFutureFields() (*apiextensionsv1.CustomResourceDefinition, erro
 		spec.Properties["checks"] = checks
 		addFuture(&spec)
 		crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"] = spec
+
+		status := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["status"]
+		quarantine := status.Properties["faultQuarantine"]
+		addFuture(&quarantine)
+		status.Properties["faultQuarantine"] = quarantine
+		crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["status"] = status
 
 		return crd, nil
 	}

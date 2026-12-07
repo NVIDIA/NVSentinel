@@ -159,7 +159,7 @@ func (p *PostgreSQLDataStore) HealthEventStore() datastore.HealthEventStore {
 }
 
 // NodeStore returns ErrNodeStoreUnsupported from each method until PostgreSQL implements NodeStore.
-func (p *PostgreSQLDataStore) NodeStore() datastore.NodeStore {
+func (p *PostgreSQLDataStore) NodeStore(datastore.Consumer) datastore.NodeStore {
 	return datastore.UnsupportedNodeStore{}
 }
 
