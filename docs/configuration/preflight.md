@@ -6,7 +6,7 @@ Preflight is a mutating admission webhook. It injects GPU diagnostic init contai
 ## Prerequisites
 
 - The Helm subchart is off by default. To enable it, set `global.preflight.enabled` (see below).
-- cert-manager (or OpenShift service CA) for the webhook TLS. The rest of the NVSentinel chart has the same requirement.
+- A TLS certificate for the webhook. By default, cert-manager issues it. On OpenShift, the service CA can issue it instead. You can also supply your own certificate. See [certProvider](#certprovider).
 - A DCGM endpoint that the injected init containers can reach. This is usually the DCGM / hostengine service of the NVIDIA GPU Operator. To configure the endpoint, set `DCGM_HOSTENGINE_ADDR` on the `preflight-dcgm-diag` init container. If the check cannot reach this endpoint, it reports a fatal health event. If Fault Quarantine is enabled and `processingStrategy` is `EXECUTE_REMEDIATION` (the default), a default Fault Quarantine ruleset then cordons the node. If `processingStrategy` is `STORE_ONLY`, NVSentinel only stores the health event.
 - Multi-node / gang checks (for example, `preflight-nccl-allreduce`) need gang coordination and gang discovery for your scheduler (see below). The default gang discovery uses the native Kubernetes gang APIs, which need Kubernetes 1.35 or later. On an earlier cluster, configure a PodGroup-based scheduler or disable gang coordination. See [Single-node and single-GPU clusters](#single-node-and-single-gpu-clusters).
 
@@ -681,8 +681,7 @@ preflight:
     createIssuer: true
     certIssuer: ""
     caCertificateName: ""
-    # certProvider: openshift-service-ca
-    certProvider: cert-manager
+    certProvider: cert-manager # or openshift-service-ca, user-supplied
     userSuppliedCert:
       secretName: ""
       caCert: ""
@@ -712,7 +711,7 @@ The name of the existing CA certificate. cert-manager injects the bundle of this
 
 The default is `cert-manager`. On OpenShift, set it to `openshift-service-ca`. The built-in service-ca-operator then issues the webhook certificate instead of cert-manager.
 
-To use a certificate that you create, set it to `secret`. The chart then creates no cert-manager objects, so the cluster does not need cert-manager. See [Use your own webhook certificate](#use-your-own-webhook-certificate).
+To use a certificate that you create, set it to `user-supplied`. The chart then creates no cert-manager objects, so the cluster does not need cert-manager. See [Use your own webhook certificate](#use-your-own-webhook-certificate).
 
 ### Use your own webhook certificate
 
