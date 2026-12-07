@@ -34,6 +34,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	toolscache "k8s.io/client-go/tools/cache"
 
@@ -52,7 +53,8 @@ import (
 )
 
 const (
-	// viewChangedRequeue is the delay before the next pass of a node whose NodeHealth object changed during a pass.
+	// viewChangedRequeue is the delay before the next pass of a node whose NodeHealth object changed during a pass, or
+	// whose Node someone created again.
 	viewChangedRequeue = time.Second
 
 	// reportAgainPollInterval is how often the CREATE reset reads the view again after a conflict.
@@ -65,6 +67,10 @@ const (
 func (r *Reconciler) runNodeStoreLoop(ctx context.Context, ds datastore.DataStore) error {
 	// Kubernetes mode does not use the cancel queue of database mode. ShutDown stops the goroutine of the queue.
 	r.cancelQueue.ShutDown()
+
+	// A Node update then never lands on a Node that changed after the copy that its mutator saw. The mutator runs
+	// again on the Node from the API server, and a pass changes only the Node of its plan (WithNodeUID).
+	r.k8sClient.VersionEachPatch()
 
 	r.nodeStore = ds.NodeStore(datastore.ConsumerFaultQuarantine)
 	r.loop = nodeloop.New("fault-quarantine", r.config.DataStoreConfig.MetricsRegisterer, r.reconcileNode)
@@ -111,8 +117,8 @@ func (r *Reconciler) runNodeStoreLoop(ctx context.Context, ds datastore.DataStor
 }
 
 // setupNodeTriggers sets the Node triggers of a pass (ADR-067: the cordon, the taints or the annotations of
-// fault-quarantine change). It keeps the metric and breaker callbacks of database mode. Call it before the Node
-// informer runs, so that no callback is nil.
+// fault-quarantine change). It keeps the metric and breaker callbacks of database mode. It also drops the last release
+// of a deleted Node. Call it before the Node informer runs, so that no callback is nil.
 func (r *Reconciler) setupNodeTriggers() error {
 	r.SetupNodeInformerCallbacks()
 
@@ -132,6 +138,11 @@ func (r *Reconciler) setupNodeTriggers() error {
 
 			if okOld && okNew && nodeChangeQueuesPass(oldNode, newNode) {
 				r.loop.Add(newNode.Name)
+			}
+		},
+		DeleteFunc: func(obj any) {
+			if name, err := toolscache.DeletionHandlingMetaNamespaceKeyFunc(obj); err == nil {
+				r.pendingCancels.forgetRelease(name)
 			}
 		},
 	})
@@ -154,7 +165,8 @@ func nodeChangeQueuesPass(oldNode, newNode *corev1.Node) bool {
 // the informer saw, with the quarantine annotation of the Node of the informer event. So a node that the operator
 // cordons again before the pass still ends its session, also after a join. A callback can come after a pass already
 // ended that session from a live read of the Node, and after a later session started. It does not end the later
-// session, because the cancel raised the report-again request over each entry that the callback saw.
+// session, because each entry that the callback saw is at or below the report-again request of a cancel or the Latest
+// of a release (seenOnNode).
 func (r *Reconciler) queueEndedSession(seen informer.ManualChange) func(*corev1.Node) error {
 	return func(node *corev1.Node) error {
 		slog.Info("Queued the node for quarantine cancellation", "node", node.Name)
@@ -189,8 +201,8 @@ func (r *Reconciler) reconcileNode(ctx context.Context, name string) (time.Durat
 	span.SetAttributes(attribute.String("fault_quarantine.node_name", name))
 
 	err := r.reconcile(ctx, name)
-	if errors.Is(err, datastore.ErrViewChanged) {
-		slog.DebugContext(ctx, "The NodeHealth object changed during the pass", "node", name, "error", err)
+	if errors.Is(err, datastore.ErrViewChanged) || errors.Is(err, informer.ErrNodeReplaced) {
+		slog.DebugContext(ctx, "The NodeHealth object or the Node changed during the pass", "node", name, "error", err)
 
 		return viewChangedRequeue, nil
 	}
@@ -209,6 +221,9 @@ func (r *Reconciler) reconcile(ctx context.Context, name string) error {
 	if p == nil {
 		return err
 	}
+
+	// Each Node update of the pass changes only the Node of the plan, also on a retry after a conflict.
+	ctx = informer.WithNodeUID(ctx, p.uid)
 
 	if done, err := r.runStep1(ctx, name, p); done || err != nil {
 		return err
@@ -255,6 +270,8 @@ func (r *Reconciler) runSteps2And3(ctx context.Context, name string, p *plan) er
 
 // plan is what one pass decides from one Node and one view (ADR-067, "The passes").
 type plan struct {
+	// uid is the UID of the Node of the plan.
+	uid types.UID
 	// v is the view of the NodeHealth object of this Node. It is nil when the node has no such object.
 	v *datastore.NodeView
 	// annotations are the quarantine annotations of the Node.
@@ -272,8 +289,8 @@ type plan struct {
 	// pending is the entry of pendingCancels that the plan read. The pass removes the entry only while no informer
 	// callback changed it after this read. So an uncordon or an untaint during the pass stays for the next pass. A
 	// pass that records a release removes the entry in any case. A late callback can report a change that a pass
-	// already handled, and its entry stays too. The entry counts only on an annotation of the session that the
-	// informer saw the change on, so it does not end a later session.
+	// already handled, and its entry stays too. The entry counts only on the session that the informer saw the change
+	// on (seenOnNode), so a late callback of a session that ended does not end a later session.
 	pending pendingSessionEnd
 }
 
@@ -286,7 +303,8 @@ func (p *plan) idle() bool {
 // planPass reads the Node and the view, and plans the pass. It returns nil when the pass has no work, so a pass for an
 // open fault that no rule matches reads only caches. A pass with work plans again on the Node from the API server, as
 // ADR-067 step 1 asks. So every decision outside a Node update uses one snapshot of the Node. The cache can lag the
-// callback of a pending entry, so a pass also plans again before it drops an entry seen on another session.
+// callback of a pending entry, so a pass also plans again before it drops an entry seen on an annotation that shares
+// no event ID with the cached Node.
 func (r *Reconciler) planPass(ctx context.Context, name string) (*plan, error) {
 	node, live, err := r.nodeForPass(ctx, name)
 	if node == nil {
@@ -308,7 +326,7 @@ func (r *Reconciler) planPass(ctx context.Context, name string) (*plan, error) {
 
 	p.matches, p.ruleErr = r.matchingFaults(ctx, p.candidates)
 
-	if p.idle() && !p.pending.seenOnOtherSession(node, p.v) {
+	if p.idle() && !p.pending.seenOnOtherSession(node) {
 		r.pendingCancels.removeIfUnchanged(name, p.pending)
 
 		return nil, nil
@@ -385,7 +403,7 @@ func (r *Reconciler) replanOnLiveNode(
 // annotation, and then the plan holds no key. Step 1 can still cancel. A Node update of step 2 fails on the same
 // annotation, so the node stays quarantined.
 func (r *Reconciler) newPlan(node *corev1.Node, view *datastore.NodeView) (plan, error) {
-	p := plan{v: ownView(view, node), annotations: quarantineAnnotationsOf(node)}
+	p := plan{uid: node.UID, v: ownView(view, node), annotations: quarantineAnnotationsOf(node)}
 	p.pending, _ = r.pendingCancels.get(node.Name) // before endedSession reads the entry
 
 	value := p.annotations[common.QuarantineHealthEventAnnotationKey]
@@ -532,6 +550,8 @@ func (r *Reconciler) runStep1(ctx context.Context, name string, p *plan) (done b
 	case ruleRecordRelease:
 		slog.InfoContext(ctx, "The quarantine annotation is gone, recording the release", "node", name)
 
+		r.pendingCancels.recordRelease(name, p.v)
+
 		return false, recorded(r.nodeStore.RecordRelease(ctx, p.v, datastore.Release{}), name, "the release")
 	case ruleNone:
 	}
@@ -622,15 +642,15 @@ func (r *Reconciler) quarantineFaults(
 		return err
 	}
 
-	res, err := r.applyMatches(ctx, name, v.NodeUID, matches)
+	res, err := r.applyMatches(ctx, name, matches)
 	if isRefusedContent(err) && len(matches) > 1 {
-		res, err = r.applyEachMatch(ctx, name, v.NodeUID, matches)
+		res, err = r.applyEachMatch(ctx, name, matches)
 	}
 
 	r.countStepTwo(name, res)
 
 	if err != nil {
-		if !errors.Is(err, datastore.ErrViewChanged) { // a new Node with the same name: the next pass decides again
+		if !errors.Is(err, informer.ErrNodeReplaced) { // a new Node with the same name: the next pass decides again
 			metrics.ProcessingErrors.WithLabelValues("taint_and_cordon_error").Inc()
 		}
 
@@ -672,30 +692,19 @@ func (r *Reconciler) matchActions(
 // applyMatches applies the matching faults to the Node in one update, in the order of the object (ADR-067 step 2). On
 // the Node that the patcher holds, the first fault starts a session when the Node has no quarantine, and each other
 // fault joins it. One update holds every change, so a crash cannot leave a fault in the annotation without its
-// actions. It returns what it applied, and nothing when the update failed. It changes only the Node with uid, the
-// Node of the view.
+// actions. It returns what it applied, and nothing when the update failed. The patch carries the resourceVersion of
+// the Node that the mutator saw (VersionEachPatch), so the mutator decides each start and join again on a Node that
+// changed after that copy. The faults are of the Node of the plan (ADR-067, "The NodeHealth object"), so the update
+// stops with ErrNodeReplaced on a Node that someone created again with the same name (WithNodeUID).
 //
 // Known limit: each join parses and writes the whole annotation. So a pass with n matching faults does JSON work in the
 // order of n squared. A conflict runs the mutator again. A full failure of an HGX node is 235 faults and a 121 KB
 // annotation. If this shows in CPU profiles, parse the annotation once for each run of the mutator.
-func (r *Reconciler) applyMatches(ctx context.Context, name, uid string, matches []match) (stepTwo, error) {
+func (r *Reconciler) applyMatches(ctx context.Context, name string, matches []match) (stepTwo, error) {
 	var res stepTwo
 
 	err := r.k8sClient.UpdateNode(ctx, name, func(n *corev1.Node) error {
 		res = stepTwo{} // the patcher runs the mutator again after a conflict
-
-		// After a conflict or a new read, the patcher can hold a Node that someone created again with the same name.
-		// The faults are of the earlier Node (ADR-067, "The NodeHealth object"), so the next pass decides again.
-		//
-		// Known limit: an update that adds no taint and no cordon has no resourceVersion, so it gets no conflict. It
-		// can land on a Node that someone created again after the copy that the patcher holds. That Node then keeps
-		// the entries of the earlier object, and no pass removes them. They hold each unforced fault of the new object
-		// with the same keys and action, so that fault never quarantines it. A fault with other keys joins them, and
-		// that session never ends. Database mode applies the actions of such a fault and removes the entries at the
-		// next healthy event. The upgrade is a resourceVersion precondition on the Node patch.
-		if string(n.UID) != uid {
-			return fmt.Errorf("node %s has the new UID %s: %w", name, n.UID, datastore.ErrViewChanged)
-		}
 
 		for _, m := range matches {
 			if isEmptyHealthEventAnnotation(n.Annotations[common.QuarantineHealthEventAnnotationKey]) {
@@ -711,10 +720,6 @@ func (r *Reconciler) applyMatches(ctx context.Context, name, uid string, matches
 				continue
 			}
 
-			// Known limit: the mutator decides a join on the Node that the patcher holds, which can lag the API
-			// server. During a rollout, a join can then land on a node that the other pod released, with no cordon.
-			// It can also drop a key that the other pod joined, and the next pass adds the key again. Database mode
-			// has both races. The upgrade is a resourceVersion precondition on the Node patch.
 			join, err := r.joinOnNode(ctx, n, m)
 			if err != nil {
 				return err
@@ -735,14 +740,14 @@ func (r *Reconciler) applyMatches(ctx context.Context, name, uid string, matches
 // applyEachMatch applies each match in its own Node update. quarantineFaults calls it after the API server or an
 // admission webhook refused the content of the update with all matches. So a fault whose labels the API server refuses
 // does not hold back the other faults of the node. It returns what the updates that succeeded applied.
-func (r *Reconciler) applyEachMatch(ctx context.Context, name, uid string, matches []match) (stepTwo, error) {
+func (r *Reconciler) applyEachMatch(ctx context.Context, name string, matches []match) (stepTwo, error) {
 	var (
 		res  stepTwo
 		errs []error
 	)
 
 	for _, m := range matches {
-		one, err := r.applyMatches(ctx, name, uid, []match{m})
+		one, err := r.applyMatches(ctx, name, []match{m})
 		if err != nil {
 			errs = append(errs, err)
 
@@ -830,15 +835,14 @@ func (r *Reconciler) countStepTwo(name string, res stepTwo) {
 
 // releaseClearedFaults runs step 3 (ADR-067 step 3 and "How faults clear"). It removes each key that removable accepts.
 // When no key is left, it releases the node as database mode does, and then records Released. The last key stays until
-// the release succeeds, as removeEventFromAnnotation does.
+// the release succeeds, as removeEventFromAnnotation does. Before the release, it reads the NodeHealth object from the
+// API server, because the cache can lag a write of the platform connector that opened a fault again. Such a write
+// keeps the node cordoned, and the next pass decides again.
 //
-// Known limit: a removal that leaves keys changes only the annotation, so its Node patch has no resourceVersion
-// precondition. During a rollout, the Node of the patcher can lack a write of a second fault-quarantine pod. The
-// removal can then drop a key that the other pod joined, or put the annotation back on a node that the other pod
-// released. The next pass adds the key again, or records the start and the release of a new session. The release
-// update removes a joined key with the annotation, and the next pass quarantines the node again. Database mode has
-// these races. The upgrade is a resourceVersion precondition on the removal, and a check of the annotation value in
-// the release update.
+// Known limit: a fault that opens again after that read and before the uncordon still gets the uncordon. The next pass
+// cordons the node again, and the drain of the new session evicts what landed on the node. The release update also
+// removes the annotation by its key. During a rollout, its retry after a conflict then removes a key that a second
+// fault-quarantine pod joined, and the next pass quarantines the node again. Database mode has both races.
 func (r *Reconciler) releaseClearedFaults(ctx context.Context, v *datastore.NodeView, name string) error {
 	remove := removable(v)
 
@@ -865,12 +869,19 @@ func (r *Reconciler) releaseClearedFaults(ctx context.Context, v *datastore.Node
 		return nil
 	}
 
+	if err := r.nodeStore.Recheck(ctx, v); err != nil {
+		return fmt.Errorf("failed to read the NodeHealth object of node %s before the release: %w", name, err)
+	}
+
 	if _, err := r.performUncordon(ctx, &protos.HealthEvent{NodeName: name}, annotations); err != nil {
-		metrics.ProcessingErrors.WithLabelValues("uncordon_error").Inc()
+		if !errors.Is(err, informer.ErrNodeReplaced) {
+			metrics.ProcessingErrors.WithLabelValues("uncordon_error").Inc()
+		}
 
 		return fmt.Errorf("failed to release node %s: %w", name, err)
 	}
 
+	r.pendingCancels.recordRelease(name, v)
 	emitRemediationDurations(name, annotations, v)
 
 	return recorded(r.nodeStore.RecordRelease(ctx, v, datastore.Release{}), name, "the release")

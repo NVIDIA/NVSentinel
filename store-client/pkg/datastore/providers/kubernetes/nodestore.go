@@ -489,6 +489,32 @@ func orderKeys(seqs []int64) []datastore.OrderKey {
 	return keys
 }
 
+// Recheck reads the object of v.Node from the API server. It returns ErrViewChanged when the object is gone, or has
+// another UID or another spec.seq than v.
+func (s *nodeStore) Recheck(ctx context.Context, v *datastore.NodeView) error {
+	if v == nil {
+		return errNoView
+	}
+
+	obj := &v1alpha1.NodeHealth{}
+
+	err := s.client.Get(ctx, client.ObjectKey{Name: v.Node}, obj)
+	if apierrors.IsNotFound(err) {
+		return fmt.Errorf("%w: NodeHealth %s is gone", datastore.ErrViewChanged, v.Node)
+	}
+
+	if err != nil {
+		return fmt.Errorf("read NodeHealth %s from the API server: %w", v.Node, err)
+	}
+
+	if string(obj.UID) != v.ID || datastore.OrderKey(obj.Spec.Seq) != v.Latest {
+		return fmt.Errorf("%w: NodeHealth %s has UID %s and spec.seq %d, and the view has %s and %d",
+			datastore.ErrViewChanged, v.Node, obj.UID, obj.Spec.Seq, v.ID, v.Latest)
+	}
+
+	return nil
+}
+
 // RecordQuarantine writes the next session number and Quarantined, or WouldQuarantine for q.DryRun. It keeps the
 // report-again request.
 func (s *nodeStore) RecordQuarantine(ctx context.Context, v *datastore.NodeView, q datastore.Quarantine) error {

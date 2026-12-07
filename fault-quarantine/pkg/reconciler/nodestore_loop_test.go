@@ -153,6 +153,8 @@ func (s unitNodeStore) View(context.Context, string) (*datastore.NodeView, error
 	return s.view, s.err
 }
 
+func (s unitNodeStore) Recheck(context.Context, *datastore.NodeView) error { return nil }
+
 func (s unitNodeStore) RecordQuarantine(context.Context, *datastore.NodeView, datastore.Quarantine) error {
 	return s.write()
 }
@@ -966,8 +968,10 @@ func TestReconcile_PendingCancels_RemovesOnlyTheEntryThatThePlanRead(t *testing.
 }
 
 // An entry counts only on the session that the informer saw its change on: the same annotation, an annotation that
-// shares an event ID, or a view whose report-again request is below an entry of the annotation. A cancel raises the
-// request over each entry of its session, so a late callback of a cancelled session does not count.
+// shares an event ID, or an entry of the annotation above the report-again request of the view and above the Latest of
+// the last release. A cancel raises the request over each entry of its session, and a release keeps its Latest. So a
+// late callback of a session that ended does not count. The live read before a pass drops an entry compares only the
+// event IDs (seenOnOtherSession).
 func TestSeenOnNode_Annotations_CountOnlyOnTheirSession(t *testing.T) {
 	gpu0 := unitGPUEvent(5, "0")
 	gpu1 := unitGPUEvent(6, "1")
@@ -984,23 +988,30 @@ func TestSeenOnNode_Annotations_CountOnlyOnTheirSession(t *testing.T) {
 	}
 
 	tests := []struct {
-		name   string
-		seenOn *string               // the annotation that the informer saw the change on
-		node   []*protos.HealthEvent // the entries of the annotation of the Node of the pass
-		v      *datastore.NodeView
-		counts bool
+		name     string
+		seenOn   *string               // the annotation that the informer saw the change on
+		node     []*protos.HealthEvent // the entries of the annotation of the Node of the pass
+		v        *datastore.NodeView
+		released datastore.OrderKey // the Latest of the last release of the node
+		counts   bool
+		sameIDs  bool // the annotations share an event ID, so the cached Node can drop the entry
 	}{
-		{name: "an entry of database mode", node: []*protos.HealthEvent{escalated}, v: view(0), counts: true},
-		{name: "the same annotation", seenOn: annotation(gpu0), node: []*protos.HealthEvent{gpu0}, v: view(0),
-			counts: true},
-		{name: "a join that adds a key", seenOn: annotation(gpu0), node: []*protos.HealthEvent{gpu0, gpu1}, v: view(0),
-			counts: true},
+		{name: "an entry of database mode", node: []*protos.HealthEvent{escalated}, v: view(0), counts: true,
+			sameIDs: true},
+		{name: "the same annotation", seenOn: annotation(gpu0), node: []*protos.HealthEvent{gpu0}, counts: true,
+			sameIDs: true},
+		{name: "a join that adds a key", seenOn: annotation(gpu0), node: []*protos.HealthEvent{gpu0, gpu1},
+			counts: true, sameIDs: true},
 		{name: "a join that replaces every entry", seenOn: annotation(gpu0), node: []*protos.HealthEvent{escalated},
 			v: view(3), counts: true},
 		{name: "a session that a cancel ended", seenOn: annotation(gpu0), node: []*protos.HealthEvent{escalated},
 			v: view(6)},
 		{name: "an entry at the request", seenOn: annotation(gpu0), node: []*protos.HealthEvent{escalated},
 			v: view(5)},
+		{name: "a session that a release ended", seenOn: annotation(gpu0), node: []*protos.HealthEvent{gpu1},
+			v: view(0), released: 5},
+		{name: "an entry above the last release", seenOn: annotation(gpu0), node: []*protos.HealthEvent{escalated},
+			v: view(0), released: 4, counts: true},
 		{name: "a pass with no view", seenOn: annotation(gpu0), node: []*protos.HealthEvent{escalated}},
 		{name: "an annotation of database mode", seenOn: annotation(database),
 			node: []*protos.HealthEvent{escalated}, v: view(0)},
@@ -1010,15 +1021,35 @@ func TestSeenOnNode_Annotations_CountOnlyOnTheirSession(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p := pendingSessionEnd{seen: informer.ManualChange{Uncordoned: true}, seenOn: tc.seenOn}
 
-			got := p.seenOnNode(unitNode(t, tc.node, nil), tc.v)
+			got := p.seenOnNode(unitNode(t, tc.node, nil), tc.v, tc.released)
 			assert.Equal(t, tc.counts, got == p.seen)
-			assert.Equal(t, !tc.counts, p.seenOnOtherSession(unitNode(t, tc.node, nil), tc.v))
+			assert.Equal(t, !tc.sameIDs, p.seenOnOtherSession(unitNode(t, tc.node, nil)))
 		})
 	}
 }
 
-// An add keeps the flags of earlier adds of the same session, and drops the flags that the informer saw on another
-// session, so an entry never mixes the flags of two sessions.
+// The last release of a node counts only for the object of its view, and a delete of the Node drops it.
+func TestPendingCancellations_RecordRelease_CountsForItsObject(t *testing.T) {
+	released := unitView(6, unitSession(datastore.QuarantineStateReleased, 0))
+	other := unitView(9, unitSession(datastore.QuarantineStateQuarantined, 0))
+	other.ID = "another-object"
+
+	var p pendingCancellations
+
+	assert.Zero(t, p.releasedUpTo(unitNodeName, released), "no release yet")
+
+	p.recordRelease(unitNodeName, released)
+	assert.Equal(t, datastore.OrderKey(6), p.releasedUpTo(unitNodeName, released))
+	assert.Zero(t, p.releasedUpTo(unitNodeName, other), "another object of the node")
+	assert.Zero(t, p.releasedUpTo("another-node", released), "another node")
+	assert.Zero(t, p.releasedUpTo(unitNodeName, nil), "no view")
+
+	p.forgetRelease(unitNodeName)
+	assert.Zero(t, p.releasedUpTo(unitNodeName, released), "a deleted Node")
+}
+
+// An add keeps the flags of earlier adds of the same session, and drops the flags that the informer saw on an
+// annotation that shares no event ID, so an entry never mixes the flags of two sessions.
 func TestPendingCancellations_AddSeenOn_KeepsTheFlagsOfOneSession(t *testing.T) {
 	marshal := func(events ...*protos.HealthEvent) *string {
 		value, err := json.Marshal(unitHeld(events...))
@@ -1041,13 +1072,15 @@ func TestPendingCancellations_AddSeenOn_KeepsTheFlagsOfOneSession(t *testing.T) 
 	p.addSeenOn(unitNodeName, informer.ManualChange{Untainted: true}, session2)
 
 	got, _ = p.get(unitNodeName)
-	assert.Equal(t, informer.ManualChange{Untainted: true}, got.seen, "another session drops the earlier flags")
+	assert.Equal(t, informer.ManualChange{Untainted: true}, got.seen,
+		"an annotation that shares no event ID drops the earlier flags")
 	assert.Equal(t, session2, got.seenOn)
 }
 
-// The Node cache lags the callback of an uncordon on session 2, and still shows session 1 with the same fault. So the
-// pass has no work on the cached Node, and the entry does not match it. The pass reads the Node from the API server
-// before it drops the entry, so the uncordon of an operator who cordoned the node again still ends session 2.
+// The Node cache lags the callback of an uncordon on session 2, and still shows session 1 with the same fault. The
+// view is of an earlier Node with the same name, so only the event IDs tie the entry to a session. So the pass has no
+// work on the cached Node, and the entry does not match it. The pass reads the Node from the API server before it
+// drops the entry, so the uncordon of an operator who cordoned the node again still ends session 2.
 func TestReconcile_EntryOfALaterSessionThanTheCache_ReadsTheLiveNode(t *testing.T) {
 	live := unitCreateNode(t, unitNode(t, []*protos.HealthEvent{unitGPUEvent(6, "0")}, func(n *corev1.Node) {
 		n.Name = "unit-lagging-" + generateShortTestID()
@@ -1058,7 +1091,7 @@ func TestReconcile_EntryOfALaterSessionThanTheCache_ReadsTheLiveNode(t *testing.
 	r := unitReconciler(t, cached)
 
 	view := unitView(9, unitSession(datastore.QuarantineStateQuarantined, 3), unitFault(6, unitGPUEvent(0, "0")))
-	view.Node, view.NodeUID = live.Name, string(live.UID)
+	view.Node, view.NodeUID = live.Name, "an-earlier-node"
 	r.nodeStore = unitNodeStore{view: view}
 
 	seenOn := live.Annotations[common.QuarantineHealthEventAnnotationKey]

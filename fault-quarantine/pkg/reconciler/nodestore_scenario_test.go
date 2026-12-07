@@ -831,9 +831,19 @@ func scenarioNodePath(node string) string {
 	return "/api/v1/nodes/" + node
 }
 
+// scenarioObjectsPath is the API path of the NodeHealth objects.
+func scenarioObjectsPath() string {
+	return "/apis/" + v1alpha1.GroupVersion.String() + "/" + scenarioNodeHealths.Resource
+}
+
+// scenarioObjectPath is the API path of the NodeHealth object of node.
+func scenarioObjectPath(node string) string {
+	return scenarioObjectsPath() + "/" + node
+}
+
 // scenarioStatusPath is the API path of the status of the NodeHealth object of node.
 func scenarioStatusPath(node string) string {
-	return "/apis/" + v1alpha1.GroupVersion.String() + "/" + scenarioNodeHealths.Resource + "/" + node + "/status"
+	return scenarioObjectPath(node) + "/status"
 }
 
 // scenarioFaults injects faults into the requests of fault-quarantine to one API path, and counts them by method.
@@ -938,9 +948,11 @@ func scenarioErrorResponse(req *http.Request, code int) (*http.Response, error) 
 }
 
 // scenarioWatchGate holds back the Node watch of fault-quarantine while it is paused. So the Node cache lags the API
-// server for as long as a scenario needs. Its wrap method goes in nodeStoreOptions.NodeWatch. A watch event that
-// arrives while the gate is paused reaches the cache after resume. Call resume before fault-quarantine stops.
+// server for as long as a scenario needs. Its wrap method goes in nodeStoreOptions.NodeWatch. With path, it holds back
+// only the watch of that API path, and its wrap method can go in nodeStoreOptions.Wrap. A watch event that arrives
+// while the gate is paused reaches the cache after resume. Call resume before fault-quarantine stops.
 type scenarioWatchGate struct {
+	path   string // the API path of the watch to hold back, or "" for each watch
 	mu     sync.Mutex
 	paused chan struct{} // nil while the gate is open; resume closes it
 }
@@ -983,7 +995,7 @@ func (g *scenarioWatchGate) wait(done <-chan struct{}) {
 func (g *scenarioWatchGate) wrap(next http.RoundTripper) http.RoundTripper {
 	return scenarioRoundTripper(func(req *http.Request) (*http.Response, error) {
 		resp, err := next.RoundTrip(req)
-		if err != nil || req.URL.Query().Get("watch") != "true" {
+		if err != nil || req.URL.Query().Get("watch") != "true" || (g.path != "" && req.URL.Path != g.path) {
 			return resp, err
 		}
 

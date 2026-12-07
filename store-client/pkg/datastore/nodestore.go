@@ -49,6 +49,13 @@ type NodeStore interface {
 	// fault. It returns only the faults that hold the node and the faults that the consumer has not decided yet.
 	View(ctx context.Context, node string) (*NodeView, error)
 
+	// Recheck reads the stored state of v.Node again from its source, not from the cache of View. It returns
+	// ErrViewChanged when the state is gone, or when another object or a later write of the faults holds it: in
+	// Kubernetes mode, another UID or another spec.seq. Each write of the platform connector changes spec.seq, a
+	// clear included, and a write of a consumer to its section does not. fault-quarantine calls it right before it
+	// uncordons a node, so a fault that opened again while the cache lagged keeps the node cordoned.
+	Recheck(ctx context.Context, v *NodeView) error
+
 	// RecordQuarantine records the start of a quarantine session in the section of fault-quarantine: the next
 	// session number, and Quarantined, or WouldQuarantine for q.DryRun.
 	//
@@ -320,6 +327,10 @@ func (UnsupportedNodeStore) Watch(context.Context) (<-chan string, error) {
 
 func (UnsupportedNodeStore) View(context.Context, string) (*NodeView, error) {
 	return nil, ErrNodeStoreUnsupported
+}
+
+func (UnsupportedNodeStore) Recheck(context.Context, *NodeView) error {
+	return ErrNodeStoreUnsupported
 }
 
 func (UnsupportedNodeStore) RecordQuarantine(context.Context, *NodeView, Quarantine) error {

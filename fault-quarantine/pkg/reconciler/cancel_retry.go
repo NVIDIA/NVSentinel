@@ -88,29 +88,36 @@ type pendingSessionEnd struct {
 }
 
 // seenOnNode returns seen, or nothing when the informer saw it on another session than that of node. seenOn is of the
-// same session when it equals the annotation of node or shares an event ID with it, or when it holds an entry of the
-// object of v above the report-again request of v. Each entry of the active session is above that request, and a
-// cancel raises the request over each entry of its session. So a join that replaces every entry keeps the session,
-// and a late callback of a cancelled session does not count. Database mode passes no v.
+// same session when it equals the annotation of node or shares an event ID with it. It is also of the same session when
+// it holds an entry of the object of v above the report-again request of v and above releasedUpTo, the Latest of the
+// last release of the node (pendingCancellations.recordRelease). A cancel raises the request over each entry of its
+// session, and each entry of a released session is at or below the Latest of its release. A session starts from faults
+// above the request, and a fault written after a release is above its Latest. So a join that replaces every entry keeps
+// the session, and a late callback of a session that ended does not count. Database mode passes no v.
 //
-// Known limit: a release raises no request. So a late callback from just before a release can count on the next
-// session when the entries of both are above the request.
-func (p pendingSessionEnd) seenOnNode(node *corev1.Node, v *datastore.NodeView) informer.ManualChange {
+// Known limit: an annotation with no entry of the object of v has no seq to compare, as after a switch from database
+// mode. A session can also start from a fault that was open at the last release, when a rule matches it later. A late
+// uncordon on such an annotation or session, from before a join that replaces each entry, does not end the session.
+func (p pendingSessionEnd) seenOnNode(
+	node *corev1.Node, v *datastore.NodeView, releasedUpTo datastore.OrderKey,
+) informer.ManualChange {
 	if p.seenOn == nil || sameSession(*p.seenOn, node.Annotations[common.QuarantineHealthEventAnnotationKey]) ||
-		aboveReportAgain(*p.seenOn, v) {
+		aboveEndedSessions(*p.seenOn, v, releasedUpTo) {
 		return p.seen
 	}
 
 	return informer.ManualChange{}
 }
 
-// seenOnOtherSession reports whether the entry saw a change on another session than that of node.
-func (p pendingSessionEnd) seenOnOtherSession(node *corev1.Node, v *datastore.NodeView) bool {
-	return p.seen != (informer.ManualChange{}) && p.seenOnNode(node, v) == (informer.ManualChange{})
+// seenOnOtherSession reports whether the entry saw a change on an annotation that shares no event ID with that of
+// node. It compares only the event IDs, because the cached Node can lag the session of seenOn.
+func (p pendingSessionEnd) seenOnOtherSession(node *corev1.Node) bool {
+	return p.seen != (informer.ManualChange{}) && p.seenOnNode(node, nil, 0) == (informer.ManualChange{})
 }
 
-// aboveReportAgain reports whether annotation holds an entry of the object of v above the report-again request of v.
-func aboveReportAgain(annotation string, v *datastore.NodeView) bool {
+// aboveEndedSessions reports whether annotation holds an entry of the object of v above the report-again request of v
+// and above releasedUpTo.
+func aboveEndedSessions(annotation string, v *datastore.NodeView, releasedUpTo datastore.OrderKey) bool {
 	if v == nil {
 		return false
 	}
@@ -120,9 +127,9 @@ func aboveReportAgain(annotation string, v *datastore.NodeView) bool {
 		return false
 	}
 
-	var upTo datastore.OrderKey
+	upTo := releasedUpTo
 	if v.Quarantine != nil {
-		upTo = v.Quarantine.ReportAgainUpTo
+		upTo = max(upTo, v.Quarantine.ReportAgainUpTo)
 	}
 
 	return newestOwnSeq(held, v) > upTo
@@ -148,6 +155,56 @@ type pendingCancellations struct {
 	nodes map[string]pendingSessionEnd
 	// adds counts the calls of add. Each add gives the new count to the entry of its node.
 	adds uint64
+	// released holds, by node name, the object and the Latest of the view of the last release of a session of the
+	// node in Kubernetes mode. A release raises no report-again request, so seenOnNode compares with this Latest. The
+	// Node informer drops the value of a deleted Node.
+	released map[string]releasedAt
+}
+
+// releasedAt is the object ID and the Latest of the view of a release.
+type releasedAt struct {
+	id     string
+	latest datastore.OrderKey
+}
+
+// recordRelease keeps the object and the Latest of v as the last release of the node.
+func (p *pendingCancellations) recordRelease(nodeName string, v *datastore.NodeView) {
+	if v == nil {
+		return
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.released == nil {
+		p.released = map[string]releasedAt{}
+	}
+
+	p.released[nodeName] = releasedAt{id: v.ID, latest: v.Latest}
+}
+
+// releasedUpTo returns the Latest of the last release of the node on the object of v, or 0.
+func (p *pendingCancellations) releasedUpTo(nodeName string, v *datastore.NodeView) datastore.OrderKey {
+	if v == nil {
+		return 0
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if released, ok := p.released[nodeName]; ok && released.id == v.ID {
+		return released.latest
+	}
+
+	return 0
+}
+
+// forgetRelease drops the last release of a Node that someone deleted.
+func (p *pendingCancellations) forgetRelease(nodeName string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	delete(p.released, nodeName)
 }
 
 func (p *pendingCancellations) add(nodeName string, seen informer.ManualChange) {
@@ -156,6 +213,9 @@ func (p *pendingCancellations) add(nodeName string, seen informer.ManualChange) 
 
 // addSeenOn adds seen as add does, with seenOn, the quarantine annotation of the Node on which the informer saw it.
 // What the entry saw on the annotation of another session is of that session, so the entry then keeps only seen.
+//
+// Known limit: addSeenOn compares the two annotations by event ID only. After a join that replaces every entry, a
+// second add keeps only its own flag. The session still ends, but only the cleanup of that flag runs.
 func (p *pendingCancellations) addSeenOn(nodeName string, seen informer.ManualChange, seenOn *string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -387,7 +447,7 @@ func (r *Reconciler) endedSession(node *corev1.Node, v *datastore.NodeView) info
 	}
 
 	if pending, ok := r.pendingCancels.get(node.Name); ok {
-		seen := pending.seenOnNode(node, v)
+		seen := pending.seenOnNode(node, v, r.pendingCancels.releasedUpTo(node.Name, v))
 		_, cordonRecorded := node.Annotations[common.QuarantineHealthEventIsCordonedAnnotationKey]
 		_, taintsRecorded := node.Annotations[common.QuarantineHealthEventAppliedTaintsAnnotationKey]
 

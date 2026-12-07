@@ -17,6 +17,7 @@ package informer
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -31,6 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
@@ -223,6 +225,24 @@ func (c *FaultQuarantineClient) SetLabelKeys(cordonedReasonKey, uncordonedReason
 	c.uncordonedReasonLabelKey = uncordonedReasonKey
 }
 
+// ErrNodeReplaced is the error of UpdateNode for a Node that has another UID than the one of WithNodeUID: someone
+// deleted the Node and created it again with the same name.
+var ErrNodeReplaced = stderrors.New("the node was created again with the same name")
+
+type nodeUIDKey struct{}
+
+// WithNodeUID returns ctx for the updates of the Node with uid. UpdateNode then checks the UID of the Node that it
+// changes on each attempt, also on a retry after a conflict, and returns ErrNodeReplaced for another UID.
+func WithNodeUID(ctx context.Context, uid types.UID) context.Context {
+	return context.WithValue(ctx, nodeUIDKey{}, uid)
+}
+
+// VersionEachPatch puts the resourceVersion in each Node patch of UpdateNode, also in a patch that changes only
+// labels or annotations (kubeclient.NodePatcher.Versioned). Call it before the first update.
+func (c *FaultQuarantineClient) VersionEachPatch() {
+	c.nodePatcher.Versioned = true
+}
+
 func (c *FaultQuarantineClient) UpdateNode(ctx context.Context, nodeName string, updateFn func(*v1.Node) error) error {
 	value, _ := c.nodeLocks.LoadOrStore(nodeName, semaphore.NewWeighted(1))
 	lock := value.(*semaphore.Weighted)
@@ -232,12 +252,23 @@ func (c *FaultQuarantineClient) UpdateNode(ctx context.Context, nodeName string,
 	}
 	defer lock.Release(1)
 
+	mutate := updateFn
+	if uid, ok := ctx.Value(nodeUIDKey{}).(types.UID); ok {
+		mutate = func(node *v1.Node) error {
+			if node.UID != uid {
+				return fmt.Errorf("node %s has the UID %s, not %s: %w", nodeName, node.UID, uid, ErrNodeReplaced)
+			}
+
+			return updateFn(node)
+		}
+	}
+
 	changed, err := c.nodePatcher.Patch(
 		ctx,
 		c.Clientset.CoreV1().Nodes(),
 		nodeName,
 		c.cachedNodeForPatch(nodeName),
-		updateFn,
+		mutate,
 	)
 	if err != nil {
 		return err

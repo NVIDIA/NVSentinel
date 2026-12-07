@@ -278,52 +278,169 @@ func TestNodeStoreLoop_FailedStartNodeUpdate_NeverRecordsOrCordons(t *testing.T)
 	require.EqualValues(t, 1, s.section(node).Session)
 }
 
-// Someone deletes the Node and creates it again with the same name while the start sends its Node update. The update
-// carries the resourceVersion of the earlier Node, so it gets a conflict, and the retry reads the new Node. The view
-// is of the earlier Node (ADR-067, "The NodeHealth object"). So the new Node never gets the faults of the earlier
-// Node, and the pass records no session.
-func TestNodeStoreLoop_NodeCreatedAgainDuringTheStart_NeverQuarantinesTheNewNode(t *testing.T) {
-	ctx, cancel := context.WithTimeout(e2eTestContext, 2*time.Minute)
-	defer cancel()
+// Someone deletes the Node and creates it again with the same name while a Node update of fault-quarantine is on its
+// way. Each update carries the resourceVersion of the earlier Node, also an update that changes only the annotation,
+// so it gets a conflict, and the retry reads the new Node. A pass changes only the Node of its plan, so the retry stops
+// there. The view is of the earlier Node (ADR-067, "The NodeHealth object"). So the new Node never gets the faults of
+// the earlier Node, it keeps its own cordon, and the section of the earlier object does not change.
+func TestNodeStoreLoop_NodeCreatedAgainDuringAnUpdate_NeverChangesTheNewNode(t *testing.T) {
+	tests := []struct {
+		name     string
+		session  bool                                  // the node is quarantined before the update
+		update   func(node string) *protos.HealthEvent // the report whose pass sends the update
+		cordoned bool                                  // the new Node has a cordon of its own
+	}{
+		{name: "the start", update: func(node string) *protos.HealthEvent { return scenarioUnhealthy(node) }},
+		{
+			name: "a join that changes only the annotation", session: true,
+			update: func(node string) *protos.HealthEvent { return scenarioUnhealthy(node, scenarioGPU("5")) },
+		},
+		{
+			name: "the release", session: true, cordoned: true,
+			update: func(node string) *protos.HealthEvent { return scenarioHealthy(node) },
+		},
+	}
 
-	node := scenarioNode(t, "created-again")
-	earlier := getTestNode(ctx, t, node).UID
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(e2eTestContext, 2*time.Minute)
+			defer cancel()
 
-	var createdAgain atomic.Bool
+			node := scenarioNode(t, "created-again")
+			earlier := getTestNode(ctx, t, node).UID
 
-	patches := &scenarioFaults{path: scenarioNodePath(node), before: func() {
-		// This runs in fault-quarantine, so it reports an error with t.Errorf.
-		nodes := e2eTestClient.CoreV1().Nodes()
-		if err := nodes.Delete(e2eTestContext, node, metav1.DeleteOptions{}); err != nil {
-			t.Errorf("delete node %s: %v", node, err)
+			var (
+				armed, createdAgain atomic.Bool
+				retries             atomic.Int32 // the Node updates after the one that the new Node gets
+			)
 
-			return
-		}
+			wrap := func(next http.RoundTripper) http.RoundTripper {
+				return scenarioRoundTripper(func(req *http.Request) (*http.Response, error) {
+					if req.Method == http.MethodPatch && req.URL.Path == scenarioNodePath(node) {
+						if armed.CompareAndSwap(true, false) {
+							createdAgain.Store(scenarioCreateNodeAgain(t, node, tt.cordoned))
+						} else if createdAgain.Load() {
+							retries.Add(1)
+						}
+					}
 
-		gpu := map[string]string{informer.GPUNodeLabel: "true"}
-		_, err := nodes.Create(e2eTestContext, &corev1.Node{Name: node, Labels: gpu}, metav1.CreateOptions{})
-		if err != nil {
-			t.Errorf("create node %s again: %v", node, err)
+					return next.RoundTrip(req)
+				})
+			}
+			s := startNodeStore(t, nodeStoreOptions{TomlConfig: scenarioRules(), Wrap: wrap})
 
-			return
-		}
+			if tt.session {
+				s.apply(t, scenarioUnhealthy(node))
+				scenarioWaitQuarantined(t, s, node)
+			}
 
-		createdAgain.Store(true)
-	}}
-	s := startNodeStore(t, nodeStoreOptions{TomlConfig: scenarioRules(), Wrap: patches.wrap})
+			section := func() string {
+				value, err := json.Marshal(s.section(node))
+				if err != nil {
+					return err.Error()
+				}
 
-	s.apply(t, scenarioUnhealthy(node))
-	require.Eventually(t, createdAgain.Load, eventuallyTimeout, eventuallyPollInterval,
-		"the Node is created again during the Node update of the start")
-	require.NotEqual(t, earlier, getTestNode(ctx, t, node).UID)
+				return string(value)
+			}
+			before := section()
 
+			armed.Store(true)
+			s.apply(t, tt.update(node))
+			require.Eventually(t, createdAgain.Load, eventuallyTimeout, eventuallyPollInterval,
+				"the Node is created again during the Node update")
+			require.NotEqual(t, earlier, getTestNode(ctx, t, node).UID)
+
+			scenarioControl(t, s)
+			scenarioNever(t, func() bool {
+				n := scenarioLiveNode(node)
+
+				return (n != nil && (scenarioIsAnnotated(n) || n.Spec.Unschedulable != tt.cordoned)) ||
+					section() != before
+			}, "fault-quarantine must not change the new Node with the faults of the earlier Node")
+			assert.Zero(t, retries.Load(), "the retry on the new Node sends no Node update")
+		})
+	}
+}
+
+// scenarioCreateNodeAgain deletes the Node and creates a new Node with the same name, with a cordon of its own when
+// cordoned is true. It runs in fault-quarantine, so it reports an error with t.Errorf, and returns whether it worked.
+func scenarioCreateNodeAgain(t *testing.T, node string, cordoned bool) bool {
+	nodes := e2eTestClient.CoreV1().Nodes()
+	if err := nodes.Delete(e2eTestContext, node, metav1.DeleteOptions{}); err != nil {
+		t.Errorf("delete node %s: %v", node, err)
+
+		return false
+	}
+
+	again := &corev1.Node{Name: node, Labels: map[string]string{informer.GPUNodeLabel: "true"}}
+	again.Spec.Unschedulable = cordoned
+
+	if _, err := nodes.Create(e2eTestContext, again, metav1.CreateOptions{}); err != nil {
+		t.Errorf("create node %s again: %v", node, err)
+
+		return false
+	}
+
+	return true
+}
+
+// The cache of the NodeHealth objects lags. The fault of the node clears, and it opens again right before the release,
+// while the cache still shows it as cleared. The release reads the object from the API server first, so the node
+// stays cordoned, and session 1 goes on when the cache shows the fault again.
+func TestNodeStoreLoop_FaultOpensAgainWhileTheCacheLags_KeepsTheNodeCordoned(t *testing.T) {
+	node := scenarioNode(t, "opens-again")
+	fault := scenarioUnhealthy(node)
+	gate := &scenarioWatchGate{path: scenarioObjectsPath()}
+
+	var (
+		s                  *nodeStoreScenario
+		armed, openedAgain atomic.Bool
+	)
+
+	wrap := func(next http.RoundTripper) http.RoundTripper {
+		gated := gate.wrap(next)
+
+		return scenarioRoundTripper(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodGet && req.URL.Path == scenarioObjectPath(node) &&
+				armed.CompareAndSwap(true, false) {
+				// This runs in fault-quarantine, so it reports an error with t.Errorf. The new connection makes the
+				// writer write the fault again.
+				gate.pause()
+
+				_, err := s.writer.ApplyHealthEvents(e2eTestContext, s.conn.Add(1), []*protos.HealthEvent{fault})
+				if err != nil {
+					t.Errorf("open the fault of node %s again: %v", node, err)
+				}
+
+				openedAgain.Store(err == nil)
+			}
+
+			return gated.RoundTrip(req)
+		})
+	}
+	s = startNodeStore(t, nodeStoreOptions{TomlConfig: scenarioRules(), Wrap: wrap})
+	t.Cleanup(gate.resume) // the cleanups run in reverse order, so the gate opens before fault-quarantine stops
+
+	s.apply(t, fault)
+	scenarioWaitQuarantined(t, s, node)
+
+	armed.Store(true)
+	s.apply(t, scenarioHealthy(node))
+	require.Eventually(t, openedAgain.Load, eventuallyTimeout, eventuallyPollInterval,
+		"the fault opens again when the release reads the NodeHealth object")
+
+	quarantined := func() bool {
+		n, section := scenarioLiveNode(node), s.section(node)
+
+		return n != nil && n.Spec.Unschedulable && scenarioIsAnnotated(n) &&
+			section != nil && section.Session == 1 && section.State == v1alpha1.QuarantineStateQuarantined
+	}
+	scenarioNever(t, func() bool { return !quarantined() },
+		"the node must stay quarantined while the cache shows the fault as cleared")
+
+	gate.resume()
 	scenarioControl(t, s)
-	scenarioNever(t, func() bool {
-		n := scenarioLiveNode(node)
-
-		return (n != nil && (n.Spec.Unschedulable || scenarioIsAnnotated(n))) || s.section(node) != nil
-	}, "fault-quarantine must not quarantine the new Node with the faults of the earlier Node")
-	assert.Equal(t, 1, patches.count(http.MethodPatch), "the retry on the new Node sends no Node update")
+	require.True(t, quarantined(), "session 1 must go on")
 }
 
 // Two open faults share the PCI key and ask for two actions. An XID 48 whose GPU_UUID lookup failed names only the PCI
@@ -588,11 +705,14 @@ func TestNodeStoreLoop_ReCordonBeforeTheRecord_StillCancels(t *testing.T) {
 
 // The Node cache lags, so a pass reads the uncordon or the untaint of the operator from the API server. It cancels
 // session 1, and a repeat of the fault starts session 2. Only then does the Node informer deliver the change, so its
-// callback is late. The change was on session 1, so fault-quarantine never cancels session 2 for it.
+// callback is late. The change was on session 1, so fault-quarantine never cancels session 2 for it. In the last case,
+// the operator cordons the node again after the uncordon. So the live Node looks quarantined, and session 1 ends by
+// the release of its fault, which raises no report-again request.
 func TestNodeStoreLoop_LateCallbackOfAnEndedSession_NeverCancelsTheNextSession(t *testing.T) {
 	tests := []struct {
-		name string
-		end  func(*corev1.Node) // the change of the operator to the Node
+		name    string
+		end     func(*corev1.Node) // the change of the operator to the Node
+		release bool               // the operator cordons the node again, and the fault clears
 	}{
 		{name: "uncordon", end: uncordonTestNode},
 		{
@@ -603,6 +723,7 @@ func TestNodeStoreLoop_LateCallbackOfAnEndedSession_NeverCancelsTheNextSession(t
 				})
 			},
 		},
+		{name: "uncordon and cordon again, then a release", end: uncordonTestNode, release: true},
 	}
 
 	for _, tt := range tests {
@@ -628,14 +749,23 @@ func TestNodeStoreLoop_LateCallbackOfAnEndedSession_NeverCancelsTheNextSession(t
 			gate.pause()
 			updateTestNode(t.Context(), t, node, tt.end)
 
-			// A fault on another GPU passes the node. The pass reads the change from the API server.
-			s.apply(t, scenarioUnhealthy(node, scenarioGPU("5")))
+			// A fault on another GPU passes the node, or the fault clears. The pass reads the Node from the API server.
+			ended := v1alpha1.QuarantineStateCancelled
+			if tt.release {
+				updateTestNode(t.Context(), t, node, func(n *corev1.Node) { n.Spec.Unschedulable = true })
+				s.apply(t, scenarioHealthy(node))
+
+				ended = v1alpha1.QuarantineStateReleased
+			} else {
+				s.apply(t, scenarioUnhealthy(node, scenarioGPU("5")))
+			}
+
 			require.Eventually(t, func() bool {
 				n, section := scenarioLiveNode(node), s.section(node)
 
 				return n != nil && !scenarioIsAnnotated(n) &&
-					section != nil && section.State == v1alpha1.QuarantineStateCancelled
-			}, eventuallyTimeout, eventuallyPollInterval, "fault-quarantine must cancel session 1")
+					section != nil && section.Session == 1 && section.State == ended
+			}, eventuallyTimeout, eventuallyPollInterval, "session 1 must end")
 
 			// The repeat goes on a new connection, so the writer writes the fault again above the report-again request.
 			s.apply(t, fault)
