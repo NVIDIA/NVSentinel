@@ -3,8 +3,8 @@
   "@id": "https://github.com/NVIDIA/NVSentinel/.openvex.json",
   "author": "NVIDIA NVSentinel maintainers",
   "role": "Document Creator",
-  "timestamp": "2026-12-04T09:23:22Z",
-  "version": 4,
+  "timestamp": "2026-12-07T04:50:25Z",
+  "version": 5,
   "statements": [
     {
       "vulnerability": {"name": "CVE-2025-1352"},
@@ -58,7 +58,6 @@
       "vulnerability": {"name": "CVE-2026-109518"},
       "timestamp": "2026-11-16T00:00:00Z",
       "products": [
-        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/apt-transport-https@2.8.3?arch=all&distro=ubuntu-24.04&upstream=apt"}, {"@id": "pkg:deb/ubuntu/apt@2.8.3?arch=amd64&distro=ubuntu-24.04"}, {"@id": "pkg:deb/ubuntu/libapt-pkg6.0t64@2.8.3?arch=amd64&distro=ubuntu-24.04&upstream=apt"}]},
         {"@id": "pkg:oci/gpu-reset", "subcomponents": [{"@id": "pkg:deb/ubuntu/apt@2.8.3?arch=amd64&distro=ubuntu-24.04"}, {"@id": "pkg:deb/ubuntu/libapt-pkg6.0t64@2.8.3?arch=amd64&distro=ubuntu-24.04&upstream=apt"}]},
         {"@id": "pkg:oci/metadata-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/apt@2.4.14?arch=amd64&distro=ubuntu-22.04"}, {"@id": "pkg:deb/ubuntu/libapt-pkg6.0@2.4.14?arch=amd64&distro=ubuntu-22.04&upstream=apt"}]}
       ],
@@ -210,17 +209,6 @@
       "impact_statement": "binutils is in the PyTorch base image for building code. Only the binutils tools link its libraries, and the NCCL check runs none of them."
     },
     {
-      "vulnerability": {"name": "CVE-2026-63388"},
-      "timestamp": "2026-11-16T00:00:00Z",
-      "products": [
-        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/libevent-core-2.1-7t64@2.1.12-stable-9ubuntu2.1?arch=amd64&distro=ubuntu-24.04&upstream=libevent"}, {"@id": "pkg:deb/ubuntu/libevent-pthreads-2.1-7t64@2.1.12-stable-9ubuntu2.1?arch=amd64&distro=ubuntu-24.04&upstream=libevent"}]},
-        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/libevent-core-2.1-7t64@2.1.12-stable-9ubuntu2.1?arch=amd64&distro=ubuntu-24.04&upstream=libevent"}, {"@id": "pkg:deb/ubuntu/libevent-pthreads-2.1-7t64@2.1.12-stable-9ubuntu2.1?arch=amd64&distro=ubuntu-24.04&upstream=libevent"}]}
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_in_execute_path",
-      "impact_statement": "libevent is a library of the base image that no NVSentinel process loads."
-    },
-    {
       "vulnerability": {"name": "CVE-2026-6554"},
       "timestamp": "2026-12-04T09:23:22Z",
       "products": [
@@ -243,17 +231,6 @@
       "impact_statement": "binutils is in the PyTorch base image for building code. Only the binutils tools link its libraries, and the NCCL check runs none of them."
     },
     {
-      "vulnerability": {"name": "CVE-2026-74860"},
-      "timestamp": "2026-11-16T00:00:00Z",
-      "products": [
-        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/libxml2@2.9.14%2Bdfsg-1.3ubuntu3.8?arch=amd64&distro=ubuntu-24.04"}]},
-        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/libxml2@2.9.14%2Bdfsg-1.3ubuntu3.8?arch=amd64&distro=ubuntu-24.04"}]}
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_in_execute_path",
-      "impact_statement": "libxml2 is a library of the base image that no NVSentinel process loads."
-    },
-    {
       "vulnerability": {"name": "CVE-2026-77214"},
       "timestamp": "2026-12-04T09:23:22Z",
       "products": [
@@ -266,12 +243,12 @@
     },
     {
       "vulnerability": {"name": "CVE-2026-82560"},
-      "timestamp": "2026-11-16T00:00:00Z",
+      "timestamp": "2026-12-07T04:50:33Z",
       "products": [
         {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libperl5.38t64@5.38.2-3.2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=perl"}, {"@id": "pkg:deb/ubuntu/perl-base@5.38.2-3.2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=perl"}, {"@id": "pkg:deb/ubuntu/perl-modules-5.38@5.38.2-3.2ubuntu0.6?arch=all&distro=ubuntu-24.04&upstream=perl"}, {"@id": "pkg:deb/ubuntu/perl@5.38.2-3.2ubuntu0.6?arch=amd64&distro=ubuntu-24.04"}]},
         {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libperl5.38t64@5.38.2-3.2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=perl"}, {"@id": "pkg:deb/ubuntu/perl-base@5.38.2-3.2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=perl"}, {"@id": "pkg:deb/ubuntu/perl-modules-5.38@5.38.2-3.2ubuntu0.6?arch=all&distro=ubuntu-24.04&upstream=perl"}, {"@id": "pkg:deb/ubuntu/perl@5.38.2-3.2ubuntu0.6?arch=amd64&distro=ubuntu-24.04"}]},
-        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.38.2-3.2ubuntu0.4?arch=amd64&distro=ubuntu-24.04&upstream=perl"}]},
-        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.38.2-3.2ubuntu0.4?arch=amd64&distro=ubuntu-24.04&upstream=perl"}]},
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.38.2-3.2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=perl"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.38.2-3.2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=perl"}]},
         {"@id": "pkg:oci/gpu-reset", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.38.2-3.2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=perl"}]},
         {"@id": "pkg:oci/metadata-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.34.0-3ubuntu1.9?arch=amd64&distro=ubuntu-22.04&upstream=perl"}]},
         {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.40.1-7ubuntu0.3?arch=amd64&distro=ubuntu-26.04&upstream=perl"}]}
@@ -308,61 +285,6 @@
       "impact_statement": "The vulnerable code is in the gz* file functions of zlib, which no NVSentinel process calls. zlib1g-dev holds only headers and a static library."
     },
     {
-      "vulnerability": {"name": "CVE-2026-86138"},
-      "timestamp": "2026-11-16T00:00:00Z",
-      "products": [
-        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/libxml2@2.9.14%2Bdfsg-1.3ubuntu3.8?arch=amd64&distro=ubuntu-24.04"}]},
-        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/libxml2@2.9.14%2Bdfsg-1.3ubuntu3.8?arch=amd64&distro=ubuntu-24.04"}]}
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_in_execute_path",
-      "impact_statement": "libxml2 is a library of the base image that no NVSentinel process loads."
-    },
-    {
-      "vulnerability": {"name": "CVE-2026-86140"},
-      "timestamp": "2026-11-16T00:00:00Z",
-      "products": [
-        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/libxml2@2.9.14%2Bdfsg-1.3ubuntu3.8?arch=amd64&distro=ubuntu-24.04"}]},
-        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/libxml2@2.9.14%2Bdfsg-1.3ubuntu3.8?arch=amd64&distro=ubuntu-24.04"}]}
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_in_execute_path",
-      "impact_statement": "libxml2 is a library of the base image that no NVSentinel process loads."
-    },
-    {
-      "vulnerability": {"name": "CVE-2026-86142"},
-      "timestamp": "2026-11-16T00:00:00Z",
-      "products": [
-        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/libxml2@2.9.14%2Bdfsg-1.3ubuntu3.8?arch=amd64&distro=ubuntu-24.04"}]},
-        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/libxml2@2.9.14%2Bdfsg-1.3ubuntu3.8?arch=amd64&distro=ubuntu-24.04"}]}
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_in_execute_path",
-      "impact_statement": "libxml2 is a library of the base image that no NVSentinel process loads."
-    },
-    {
-      "vulnerability": {"name": "CVE-2026-86143"},
-      "timestamp": "2026-11-16T00:00:00Z",
-      "products": [
-        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/libxml2@2.9.14%2Bdfsg-1.3ubuntu3.8?arch=amd64&distro=ubuntu-24.04"}]},
-        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/libxml2@2.9.14%2Bdfsg-1.3ubuntu3.8?arch=amd64&distro=ubuntu-24.04"}]}
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_in_execute_path",
-      "impact_statement": "libxml2 is a library of the base image that no NVSentinel process loads."
-    },
-    {
-      "vulnerability": {"name": "CVE-2026-86144"},
-      "timestamp": "2026-11-16T00:00:00Z",
-      "products": [
-        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/libxml2@2.9.14%2Bdfsg-1.3ubuntu3.8?arch=amd64&distro=ubuntu-24.04"}]},
-        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/libxml2@2.9.14%2Bdfsg-1.3ubuntu3.8?arch=amd64&distro=ubuntu-24.04"}]}
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_in_execute_path",
-      "impact_statement": "libxml2 is a library of the base image that no NVSentinel process loads."
-    },
-    {
       "vulnerability": {"name": "CVE-2026-86145"},
       "timestamp": "2026-11-16T00:00:00Z",
       "products": [
@@ -374,17 +296,6 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "libpcre2-8 is a library of the base image that no NVSentinel process loads."
-    },
-    {
-      "vulnerability": {"name": "CVE-2026-88806"},
-      "timestamp": "2026-11-16T00:00:00Z",
-      "products": [
-        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/libx11-6@2%3A1.8.7-1build1?arch=amd64&distro=ubuntu-24.04&upstream=libx11"}, {"@id": "pkg:deb/ubuntu/libx11-data@2%3A1.8.7-1build1?arch=all&distro=ubuntu-24.04&upstream=libx11"}]},
-        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/libx11-6@2%3A1.8.7-1build1?arch=amd64&distro=ubuntu-24.04&upstream=libx11"}, {"@id": "pkg:deb/ubuntu/libx11-data@2%3A1.8.7-1build1?arch=all&distro=ubuntu-24.04&upstream=libx11"}]}
-      ],
-      "status": "not_affected",
-      "justification": "vulnerable_code_not_in_execute_path",
-      "impact_statement": "libX11 is a library of the base image that no NVSentinel process loads."
     },
     {
       "vulnerability": {"name": "CVE-2026-89157"},

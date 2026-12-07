@@ -31,6 +31,7 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/metadata"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
@@ -44,6 +45,7 @@ import (
 	"github.com/nvidia/nvsentinel/commons/pkg/server"
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/initializer"
+	frmetrics "github.com/nvidia/nvsentinel/fault-remediation/pkg/metrics"
 	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
@@ -226,6 +228,17 @@ func createManager(readinessChecker *server.DatastoreReadinessChecker) (ctrl.Man
 
 	if err := mgr.AddReadyzCheck("readyz", readinessChecker.Check); err != nil {
 		slog.Error("Unable to set up ready check", "error", err)
+		return nil, err
+	}
+
+	metadataClient, err := metadata.NewForConfig(mgr.GetConfig())
+	if err != nil {
+		slog.Error("Unable to create metadata client", "error", err)
+		return nil, err
+	}
+
+	if err := mgr.Add(frmetrics.RemediationStoppedNodesGauge(metadataClient)); err != nil {
+		slog.Error("Unable to add the remediation-stopped nodes gauge", "error", err)
 		return nil, err
 	}
 
