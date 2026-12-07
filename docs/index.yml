@@ -66,6 +66,8 @@ navigation:
         path: kubernetes-object-monitor.md
       - page: NVCRE Certification Monitor
         path: nvcre-certification-monitor.md
+      - page: NVHV Health Monitor
+        path: nvhv-health-monitor.md
       - page: Event Exporter
         path: event-exporter.md
       - page: Metadata Collector
@@ -132,6 +134,8 @@ navigation:
         path: configuration/kubernetes-object-monitor.md
       - page: NVCRE Certification Monitor
         path: configuration/nvcre-certification-monitor.md
+      - page: NVHV Health Monitor
+        path: configuration/nvhv-health-monitor.md
       - page: Fault Quarantine
         path: configuration/fault-quarantine.md
       - page: Lifecycle Manager
