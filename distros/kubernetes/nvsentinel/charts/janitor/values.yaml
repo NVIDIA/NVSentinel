@@ -64,6 +64,8 @@ resources: {}
   #   cpu: 100m
   #   memory: 128Mi
 
+# No template reads livenessProbe or readinessProbe. The janitor pod has a fixed
+# readiness probe on /readyz at port 8081 and no liveness probe.
 livenessProbe:
   httpGet:
     path: /
@@ -126,6 +128,8 @@ config:
       # Token expiration in seconds (default: 1 hour, K8s auto-rotates before expiry)
       expirationSeconds: 3600
   # Manual mode - if true, controllers won't send actual reboot/terminate signals
+  # and the GPU reset controller waits instead of stopping services.
+  # A controller inherits this unless it sets its own manualMode below.
   manualMode: false
   # Refuse a reboot, terminate or GPU reset on a node that is neither cordoned
   # nor quarantined by NVSentinel, for example a request that outlived the
@@ -159,6 +163,11 @@ config:
       # Akamai (LKE): About 3m for a GPU node in testing
       # kind/kwok: Can be much shorter for testing (5m)
       timeout: "25m"
+      # Manual mode for this controller alone. Inherits config.manualMode when not set,
+      # so set it only to differ from the global value.
+      # manualMode: true
+      # Inherits config.requireNodeOutOfService when not set.
+      # requireNodeOutOfService: false
     
     # Terminate node controller configuration
     terminateNode:
@@ -167,12 +176,22 @@ config:
       # Timeout for terminate operations
       # If not set or set to empty, defaults to config.timeout (25m)
       timeout: "25m"
+      # Manual mode for this controller alone. Inherits config.manualMode when not set,
+      # so set it only to differ from the global value.
+      # manualMode: true
+      # Inherits config.requireNodeOutOfService when not set.
+      # requireNodeOutOfService: false
 
     # GPU reset controller configuration
     gpuReset:
       # Enable/disable the GPU reset controller (default: true)
       enabled: true
       timeout: "25m"
+      # Manual mode for this controller alone. Inherits config.manualMode when not set,
+      # so set it only to differ from the global value.
+      # manualMode: true
+      # Inherits config.requireNodeOutOfService when not set.
+      # requireNodeOutOfService: false
       serviceManager:
         name: "gpu-operator"
         # Namespace of the GPU Operator operands. Empty uses the built-in

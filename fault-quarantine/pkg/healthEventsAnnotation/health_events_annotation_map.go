@@ -177,7 +177,7 @@ func (he *HealthEventsAnnotationMap) AddOrUpdateEventFiltered(
 		keys = kept
 	}
 
-	updated, replaced := he.addEventKeys(withGPUSlotMetadata(event), keys)
+	updated, replaced := he.addEventKeys(withFaultEntitiesMetadata(event), keys)
 	if updated && (partial || replaced) && len(he.Events) > 0 {
 		// The keys that still point at an older compound event must no longer
 		// serialize effects now owned by the replacement, or the last event
@@ -188,17 +188,21 @@ func (he *HealthEventsAnnotationMap) AddOrUpdateEventFiltered(
 	return updated
 }
 
-// addEventKeys stores event under keys that are missing or carry a different
-// RecommendedAction; matching ignores RecommendedAction, so an escalated
-// remediation must overwrite the stored event or consumers keep the stale
-// action. replaced reports whether an existing entry was overwritten.
+// addEventKeys stores event under keys that are missing, that carry a different
+// RecommendedAction, or that belong to a fault with other entities. Matching
+// ignores RecommendedAction, so an escalated remediation must overwrite the
+// stored event or consumers keep the stale action. A key that a new fault shares
+// with an older fault, such as the PCI address of a GPU that moved to another
+// index, moves to the new fault, so that a recovery for the older fault's
+// entities cannot remove it. replaced reports whether an existing entry was
+// overwritten.
 func (he *HealthEventsAnnotationMap) addEventKeys(
 	event *protos.HealthEvent,
 	keys []HealthEventKey,
 ) (updated, replaced bool) {
 	for _, key := range keys {
 		existing, exists := he.Events[key]
-		if !exists || existing.RecommendedAction != event.RecommendedAction {
+		if !exists || existing.RecommendedAction != event.RecommendedAction || !sameFaultEntities(existing, event) {
 			he.Events[key] = event
 			updated = true
 			replaced = replaced || exists
@@ -248,6 +252,10 @@ func (he *HealthEventsAnnotationMap) compactStoredValues() {
 	}
 
 	for event, keys := range keysByEvent {
+		// A fault stored by the previous release has no fault entities in its metadata.
+		// Record them before the projection cuts the fault down to its keys.
+		event = withFaultEntitiesMetadata(event)
+
 		for _, rectangle := range compactAnnotationRectangles(keys) {
 			projected := projectEventForRectangle(event, rectangle)
 			for _, key := range rectangle.keys {
@@ -400,8 +408,7 @@ func (he *HealthEventsAnnotationMap) findFirstMatch(event *protos.HealthEvent) (
 }
 
 // keyMatchesEvent: identifying fields must equal; entity matches if listed
-// (or any when none listed, or via replacedGPUMatches); ErrorCode uses the
-// asymmetric rule on GetEvent.
+// (or any when none listed); ErrorCode uses the asymmetric rule on GetEvent.
 func keyMatchesEvent(storedKey HealthEventKey, storedEvent, event *protos.HealthEvent) bool {
 	if storedKey.Agent != event.Agent ||
 		storedKey.ComponentClass != event.ComponentClass ||
@@ -422,11 +429,53 @@ func keyMatchesEvent(storedKey HealthEventKey, storedEvent, event *protos.Health
 	return true
 }
 
-// entityMatches: any entity matches when the event lists none.
+// entityMatches: any entity matches when the event lists none. A healthy
+// event matches a listed key only when its entities belong to the fault that
+// owns the key, so a healthy event for one device cannot clear a key that
+// another device's current fault uses.
 func entityMatches(storedKey HealthEventKey, storedEvent, event *protos.HealthEvent) bool {
-	return len(event.EntitiesImpacted) == 0 ||
-		entityInEvent(storedKey, event) ||
-		replacedGPUMatches(storedKey, storedEvent, event)
+	if len(event.EntitiesImpacted) == 0 {
+		return true
+	}
+
+	return entityInEvent(storedKey, event) && (!event.IsHealthy || entitiesBelongToFault(event, storedEvent))
+}
+
+// entitiesBelongToFault reports whether every entity of the healthy event
+// belongs to the stored fault, that is, the fault names the same entity type
+// with the same value.
+func entitiesBelongToFault(event, storedEvent *protos.HealthEvent) bool {
+	faultEntities := faultEntitiesOf(storedEvent)
+
+	for _, e := range event.EntitiesImpacted {
+		if !slices.ContainsFunc(faultEntities, func(f *protos.Entity) bool {
+			return f.EntityType == e.EntityType && f.EntityValue == e.EntityValue
+		}) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// sameFaultEntities reports whether two stored faults name the same entities, in any order.
+func sameFaultEntities(a, b *protos.HealthEvent) bool {
+	aEntities, bEntities := faultEntitiesOf(a), faultEntitiesOf(b)
+
+	return containsAllEntities(aEntities, bEntities) && containsAllEntities(bEntities, aEntities)
+}
+
+// containsAllEntities reports whether entities names every entity of others.
+func containsAllEntities(entities, others []*protos.Entity) bool {
+	for _, o := range others {
+		if !slices.ContainsFunc(entities, func(e *protos.Entity) bool {
+			return e.EntityType == o.EntityType && e.EntityValue == o.EntityValue
+		}) {
+			return false
+		}
+	}
+
+	return true
 }
 
 func entityInEvent(key HealthEventKey, event *protos.HealthEvent) bool {
@@ -439,66 +488,40 @@ func entityInEvent(key HealthEventKey, event *protos.HealthEvent) bool {
 	return false
 }
 
-// replacedGPUMatches: a healthy GPU event also clears a GPU_UUID key when it
-// covers every GPU and PCI entity of the stored fault, since a replaced GPU
-// keeps its slot but gets a new UUID.
-func replacedGPUMatches(storedKey HealthEventKey, storedEvent, event *protos.HealthEvent) bool {
-	if !event.IsHealthy || event.ComponentClass != "GPU" || storedKey.EntityType != "GPU_UUID" {
-		return false
-	}
+// faultEntitiesKey stores the entities of a fault that names more than one entity in the event
+// metadata. Compaction projects EntitiesImpacted down to the keys an event still owns, so the stored
+// entities are the ones the monitor reported. createEventKeys ignores metadata, so a fault-quarantine
+// that does not know this key reads the annotation as before.
+const faultEntitiesKey = "nvsentinel.dgxc.nvidia.com/fault-entities"
 
-	slot := gpuSlotEntities(storedEvent)
-	if len(slot) == 0 {
-		return false
-	}
-
-	for _, stored := range slot {
-		if !slices.ContainsFunc(event.EntitiesImpacted, func(e *protos.Entity) bool {
-			return e.EntityType == stored.EntityType && e.EntityValue == stored.EntityValue
-		}) {
-			return false
-		}
-	}
-
-	return true
-}
-
-// gpuRecoverySlotKey stores a GPU_UUID fault's slot (its GPU index and PCI entities) in the event
-// metadata. Compaction projects EntitiesImpacted down to the keys an event still owns, which can drop
-// the slot entities from a GPU_UUID entry; keeping the slot in metadata preserves it for replaced-GPU
-// recovery. createEventKeys ignores metadata, so this never recreates an effect on a JSON round trip.
-const gpuRecoverySlotKey = "nvsentinel.dgxc.nvidia.com/gpu-recovery-slot"
-
-type recoverySlotEntity struct {
+type storedEntity struct {
 	EntityType  string `json:"entityType"`
 	EntityValue string `json:"entityValue"`
 }
 
-// withGPUSlotMetadata returns the event to store: for a GPU_UUID fault that carries its GPU/PCI slot
-// in EntitiesImpacted, a clone with the slot recorded in metadata so it survives compaction. Other
-// events, and events that already carry the slot, are returned unchanged.
-func withGPUSlotMetadata(event *protos.HealthEvent) *protos.HealthEvent {
-	// Only a single-GPU_UUID fault has an unambiguous slot to preserve. A compound event with several
-	// GPU_UUIDs keeps relying on EntitiesImpacted, which compaction shrinks to the slot still unrecovered.
-	if countEntityType(event, "GPU_UUID") != 1 {
+// withFaultEntitiesMetadata returns the event to store: for a fault with more than one entity, a clone
+// with its entities recorded in metadata so that matching still uses them after compaction. Other
+// events, and events that already carry the entities, are returned unchanged.
+func withFaultEntitiesMetadata(event *protos.HealthEvent) *protos.HealthEvent {
+	if event.IsHealthy {
 		return event
 	}
 
-	if _, ok := event.GetMetadata()[gpuRecoverySlotKey]; ok {
+	if _, ok := event.GetMetadata()[faultEntitiesKey]; ok {
 		return event
 	}
 
-	impacted := slotEntitiesFromImpacted(event)
-	if len(impacted) == 0 {
+	impacted := withLegacySlotEntities(event)
+	if len(impacted) < 2 {
 		return event
 	}
 
-	slot := make([]recoverySlotEntity, 0, len(impacted))
+	entities := make([]storedEntity, 0, len(impacted))
 	for _, e := range impacted {
-		slot = append(slot, recoverySlotEntity{EntityType: e.EntityType, EntityValue: e.EntityValue})
+		entities = append(entities, storedEntity{EntityType: e.EntityType, EntityValue: e.EntityValue})
 	}
 
-	encoded, err := json.Marshal(slot)
+	encoded, err := json.Marshal(entities)
 	if err != nil {
 		return event
 	}
@@ -508,53 +531,63 @@ func withGPUSlotMetadata(event *protos.HealthEvent) *protos.HealthEvent {
 		clone.Metadata = make(map[string]string, 1)
 	}
 
-	clone.Metadata[gpuRecoverySlotKey] = string(encoded)
+	clone.Metadata[faultEntitiesKey] = string(encoded)
 
 	return clone
 }
 
-func countEntityType(event *protos.HealthEvent, entityType string) int {
-	count := 0
-
-	for _, e := range event.EntitiesImpacted {
-		if e.EntityType == entityType {
-			count++
-		}
+// faultEntitiesOf returns the entities that the monitor reported for a stored fault. It reads the
+// entities recorded in metadata first, and falls back to EntitiesImpacted, with the GPU slot that the
+// previous release recorded, for faults stored without them.
+func faultEntitiesOf(event *protos.HealthEvent) []*protos.Entity {
+	raw, ok := event.GetMetadata()[faultEntitiesKey]
+	if !ok || raw == "" {
+		return withLegacySlotEntities(event)
 	}
 
-	return count
+	var stored []storedEntity
+	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
+		return withLegacySlotEntities(event)
+	}
+
+	entities := make([]*protos.Entity, 0, len(stored))
+	for _, s := range stored {
+		entities = append(entities, &protos.Entity{EntityType: s.EntityType, EntityValue: s.EntityValue})
+	}
+
+	return entities
 }
 
-// gpuSlotEntities returns the GPU index and PCI entities, which stay the same when a GPU is replaced.
-// It reads the slot recorded in metadata first, so it still works after compaction has projected the
-// slot entities out of EntitiesImpacted, and falls back to EntitiesImpacted for events stored before
-// the slot was recorded.
-func gpuSlotEntities(event *protos.HealthEvent) []*protos.Entity {
-	if raw, ok := event.GetMetadata()[gpuRecoverySlotKey]; ok && raw != "" {
-		var slot []recoverySlotEntity
-		if err := json.Unmarshal([]byte(raw), &slot); err == nil {
-			entities := make([]*protos.Entity, 0, len(slot))
-			for _, s := range slot {
-				entities = append(entities, &protos.Entity{EntityType: s.EntityType, EntityValue: s.EntityValue})
-			}
+// legacyGPUSlotKey is where the previous release recorded the GPU index and PCI entities of a fault
+// that names one GPU UUID, because its compaction could cut them from EntitiesImpacted. It is read
+// only to rebuild the entities of such a fault, and never written.
+const legacyGPUSlotKey = "nvsentinel.dgxc.nvidia.com/gpu-recovery-slot"
 
-			return entities
+// withLegacySlotEntities returns EntitiesImpacted with the entities of the legacy GPU slot metadata
+// that EntitiesImpacted does not already name.
+func withLegacySlotEntities(event *protos.HealthEvent) []*protos.Entity {
+	raw, ok := event.GetMetadata()[legacyGPUSlotKey]
+	if !ok || raw == "" {
+		return event.EntitiesImpacted
+	}
+
+	var slot []storedEntity
+	if err := json.Unmarshal([]byte(raw), &slot); err != nil {
+		return event.EntitiesImpacted
+	}
+
+	entities := slices.Clone(event.EntitiesImpacted)
+
+	for _, s := range slot {
+		named := slices.ContainsFunc(entities, func(e *protos.Entity) bool {
+			return e.EntityType == s.EntityType && e.EntityValue == s.EntityValue
+		})
+		if !named {
+			entities = append(entities, &protos.Entity{EntityType: s.EntityType, EntityValue: s.EntityValue})
 		}
 	}
 
-	return slotEntitiesFromImpacted(event)
-}
-
-func slotEntitiesFromImpacted(event *protos.HealthEvent) []*protos.Entity {
-	var slot []*protos.Entity
-
-	for _, e := range event.EntitiesImpacted {
-		if e.EntityType == "GPU" || e.EntityType == "PCI" {
-			slot = append(slot, e)
-		}
-	}
-
-	return slot
+	return entities
 }
 
 func errorCodeMatches(stored string, incoming []string) bool {

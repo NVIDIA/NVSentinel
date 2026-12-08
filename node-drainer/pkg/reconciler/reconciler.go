@@ -65,6 +65,7 @@ var errDrainDecisionAlreadyRecorded = errors.New("drain decision already recorde
 // the built-in drain is covered by the completed drain of another event.
 var builtInDrainCoveredFrom = []statemanager.NVSentinelStateLabelValue{
 	statemanager.QuarantinedLabelValue, statemanager.DrainingLabelValue,
+	statemanager.DrainStoppedLabelValue,
 }
 
 type eventStatus struct {
@@ -94,6 +95,12 @@ type Reconciler struct {
 	nodeEventsMap       map[string]eventStatusMap
 	cancelledNodes      map[string]cancellationCutoff
 	nodeEventsMapMu     sync.Mutex
+	// deletedNodeCancels holds the IDs of events whose node was found deleted and whose
+	// cancellation has not finished, as when their DrainRequest could not be deleted. Their retry
+	// finishes the cancellation without looking at the node again: a node of the same name may
+	// have registered meanwhile, and the old node's DrainRequest must not drain it. A restart
+	// forgets them, and the event is then evaluated again.
+	deletedNodeCancels sync.Map
 }
 
 // NewReconciler creates the drain evaluator and registers the reconciler with its event queue.
@@ -355,7 +362,8 @@ func isTerminalStatus(status model.Status) bool {
 	return status == model.StatusSucceeded ||
 		status == model.StatusFailed ||
 		status == model.Cancelled ||
-		status == model.AlreadyDrained
+		status == model.AlreadyDrained ||
+		status == model.Stopped
 }
 
 func isRequeueSignal(err error) bool {
@@ -420,7 +428,12 @@ func (r *Reconciler) ProcessEventGeneric(ctx context.Context,
 
 	nodeQuarantinedStatus := healthEventWithStatus.HealthEventStatus.NodeQuarantined
 
-	if r.isEventCancelled(eventID, nodeName, (*model.Status)(&nodeQuarantinedStatus),
+	// An event whose node was found deleted finishes that cancellation, which deletes its
+	// DrainRequest before the event turns terminal. The ordinary cancellation below would write
+	// Cancelled even if that delete failed, and leave the DrainRequest behind.
+	_, deletedNodeCancelPending := r.deletedNodeCancels.Load(eventID)
+
+	if !deletedNodeCancelPending && r.isEventCancelled(eventID, nodeName, (*model.Status)(&nodeQuarantinedStatus),
 		healthEventWithStatus.CreatedAt) {
 		slog.InfoContext(ctx, "Event was cancelled, performing cleanup", "node", nodeName, "eventID", eventID)
 
@@ -471,6 +484,16 @@ func (r *Reconciler) ProcessEventGeneric(ctx context.Context,
 func (r *Reconciler) evaluateEvent(ctx context.Context, healthEvent model.HealthEventWithStatus,
 	event datastore.Event, database queue.DataStore, healthEventStore datastore.HealthEventStore, nodeName string,
 ) (*evaluator.DrainActionResult, error) {
+	if _, pending := r.deletedNodeCancels.Load(utils.ExtractEventID(event)); pending {
+		slog.InfoContext(ctx, "Finishing the cancellation of an event whose node was deleted", "node", nodeName)
+
+		return &evaluator.DrainActionResult{
+			Action:      evaluator.ActionCancel,
+			Status:      model.Cancelled,
+			NodeDeleted: true,
+		}, nil
+	}
+
 	recordDecision := func(ctx context.Context, decision *protos.DrainDecision) error {
 		if err := r.recordNewDrainDecision(ctx, decision, event, database, nodeName); err != nil {
 			return err
@@ -508,19 +531,19 @@ func (r *Reconciler) evaluateEvent(ctx context.Context, healthEvent model.Health
 	return nil, fmt.Errorf("failed to evaluate event: %w", err)
 }
 
-// recordNewDrainDecision stores the method, the rule set, and the scope of a partial drain.
+// recordNewDrainDecision stores the method or the stop, the rule set, and the scope of a partial drain.
 // A drain of the full node stores no scope.
-// A failed write returns an error so the queue retries and nothing is drained yet.
+// A failed write returns an error so the queue retries and nothing is drained or stopped yet.
 // The update names only draindecision, so a remediation decision on the same event stays.
 // The write matches only while draindecision is unset. During a rolling update two node-drainer
 // pods can decide the same event with different config; the one that loses requeues and follows
 // the stored decision on its next pass instead of overwriting it.
 func (r *Reconciler) recordNewDrainDecision(ctx context.Context, decision *protos.DrainDecision,
 	event datastore.Event, database queue.DataStore, nodeName string) error {
-	if decision.GetMethod() == "" {
+	if decision.GetMethod() == "" && !decision.GetStopped() {
 		metrics.ProcessingErrors.WithLabelValues(metrics.ErrorTypeRecordDrainDecision, nodeName).Inc()
 
-		return fmt.Errorf("drain decision for node %s has no method to record", nodeName)
+		return fmt.Errorf("drain decision for node %s has no method or stop to record", nodeName)
 	}
 
 	ctx, span := tracing.StartSpan(ctx, "node_drainer.record_drain_decision")
@@ -564,6 +587,7 @@ func (r *Reconciler) recordNewDrainDecision(ctx context.Context, decision *proto
 		slog.WarnContext(ctx, "Drain decision already recorded by another writer, requeueing to follow it",
 			"node", nodeName,
 			"method", decision.GetMethod(),
+			"stopped", decision.GetStopped(),
 			"ruleSet", decision.GetRuleSet())
 		span.SetAttributes(attribute.Bool("node_drainer.drain.decision_already_recorded", true))
 
@@ -573,6 +597,7 @@ func (r *Reconciler) recordNewDrainDecision(ctx context.Context, decision *proto
 	slog.InfoContext(ctx, "Recorded drain decision",
 		"node", nodeName,
 		"method", decision.GetMethod(),
+		"stopped", decision.GetStopped(),
 		"ruleSet", decision.GetRuleSet(),
 		"scopeEntityType", decision.GetScope().GetEntityType(),
 		"scopeEntityValue", decision.GetScope().GetEntityValue())
@@ -614,7 +639,8 @@ func (r *Reconciler) executeAction(ctx context.Context, action *evaluator.DrainA
 
 func isTerminalAction(action evaluator.DrainAction) bool {
 	switch action {
-	case evaluator.ActionSkip, evaluator.ActionMarkAlreadyDrained, evaluator.ActionUpdateStatus, evaluator.ActionCancel:
+	case evaluator.ActionSkip, evaluator.ActionMarkAlreadyDrained, evaluator.ActionUpdateStatus, evaluator.ActionCancel,
+		evaluator.ActionStop:
 		return true
 	case evaluator.ActionWait, evaluator.ActionCreateCR, evaluator.ActionEvictImmediate, evaluator.ActionEvictWithTimeout,
 		evaluator.ActionCheckCompletion:
@@ -622,6 +648,42 @@ func isTerminalAction(action evaluator.DrainAction) bool {
 	}
 
 	return false
+}
+
+// executeCancel marks the event Cancelled. A deleted node's DrainRequest can no longer complete.
+// It is deleted before the event turns terminal, so a failed or timed-out deletion is retried with
+// the event, and the retry finishes this cancellation whatever node of the name exists by then.
+func (r *Reconciler) executeCancel(ctx context.Context, action *evaluator.DrainActionResult,
+	healthEvent model.HealthEventWithStatus, event datastore.Event, database queue.DataStore, eventID string) error {
+	nodeName := healthEvent.HealthEvent.NodeName
+
+	if action.NodeDeleted {
+		r.deletedNodeCancels.Store(eventID, struct{}{})
+
+		cleanupCtx, cancel := context.WithTimeout(ctx, deletedNodeCleanupTimeout)
+		err := r.deleteCustomDrainCR(cleanupCtx, nodeName, event)
+
+		cancel()
+
+		if err != nil {
+			return err
+		}
+	}
+
+	if err := r.executeCancelStatus(ctx, healthEvent, event, database, action.Status); err != nil {
+		return err
+	}
+
+	if action.NodeDeleted {
+		r.deletedNodeCancels.Delete(eventID)
+
+		// A newer event of the same node name, as for a replacement, keeps the node's drain.
+		if !r.newerDrainInProgress(nodeName, healthEvent.CreatedAt) {
+			r.queueManager.ClearNodeDraining(nodeName)
+		}
+	}
+
+	return nil
 }
 
 func (r *Reconciler) executeTerminalAction(ctx context.Context, action *evaluator.DrainActionResult,
@@ -642,7 +704,10 @@ func (r *Reconciler) executeTerminalAction(ctx context.Context, action *evaluato
 
 	case evaluator.ActionCancel:
 		r.clearEventStatus(eventID, nodeName)
-		return r.executeCancelStatus(ctx, healthEvent, event, database, action.Status)
+		return r.executeCancel(ctx, action, healthEvent, event, database, eventID)
+
+	case evaluator.ActionStop:
+		return r.executeStop(ctx, action, healthEvent, event, database, eventID)
 
 	case evaluator.ActionWait, evaluator.ActionCreateCR, evaluator.ActionEvictImmediate, evaluator.ActionEvictWithTimeout,
 		evaluator.ActionCheckCompletion:
@@ -650,6 +715,67 @@ func (r *Reconciler) executeTerminalAction(ctx context.Context, action *evaluato
 	}
 
 	return fmt.Errorf("unknown action: %s", action.Action.String())
+}
+
+// executeStop carries out a stored stop and does not drain. The evaluator stores the stop before
+// it returns ActionStop, so a lost decision race or a failed store never reaches the label. The
+// label moves to drain-stopped only when it still says quarantined or drain-stopped. A failed
+// label or status write leaves the event unfinished, and the retry restores the stored stop.
+func (r *Reconciler) executeStop(ctx context.Context, action *evaluator.DrainActionResult,
+	healthEvent model.HealthEventWithStatus, event datastore.Event, database queue.DataStore, eventID string) error {
+	ctx, span := tracing.StartSpan(ctx, "node_drainer.execute_stop")
+	defer span.End()
+
+	nodeName := healthEvent.HealthEvent.NodeName
+
+	if healthEvent.HealthEventStatus.UserPodsEvictionStatus == nil {
+		slog.ErrorContext(ctx, "HealthEventStatus is missing UserPodsEvictionStatus",
+			"node", nodeName)
+
+		return fmt.Errorf("missing UserPodsEvictionStatus for node %s", nodeName)
+	}
+
+	if !healthEvent.HealthEventStatus.GetDrainDecision().GetStopped() {
+		slog.ErrorContext(ctx, "Stop has no stored stop decision, not changing the node label",
+			"node", nodeName)
+
+		return fmt.Errorf("stop for node %s has no stored stop decision", nodeName)
+	}
+
+	if err := r.markDrainStopped(ctx, nodeName); err != nil {
+		return err
+	}
+
+	podsEvictionStatus := healthEvent.HealthEventStatus.UserPodsEvictionStatus
+	podsEvictionStatus.Status = string(model.Stopped)
+
+	if err := r.updateNodeUserPodsEvictedStatus(ctx, database, event, healthEvent, podsEvictionStatus,
+		nodeName, metrics.DrainStatusStopped, nil); err != nil {
+		return err
+	}
+
+	r.clearEventStatus(eventID, nodeName)
+
+	span.SetAttributes(
+		attribute.String("node_drainer.drain.ruleset", action.DrainDecision.GetRuleSet()),
+		attribute.Bool("node_drainer.drain.stopped", true),
+	)
+
+	return nil
+}
+
+// markDrainStopped sets the state label to drain-stopped when it is quarantined or already
+// drain-stopped. Any other value stays as it is, so a drain that another event already started
+// keeps its label. A deleted node has no label to move, and the event is still recorded Stopped.
+func (r *Reconciler) markDrainStopped(ctx context.Context, nodeName string) error {
+	nodeModified, err := r.Config.StateManager.UpdateNVSentinelStateNodeLabelIfMatch(ctx, nodeName,
+		statemanager.DrainStoppedLabelValue,
+		statemanager.QuarantinedLabelValue, statemanager.DrainStoppedLabelValue)
+	if err == nil || apierrors.IsNotFound(err) {
+		return nil
+	}
+
+	return reportLabelUpdateError(ctx, nodeName, statemanager.DrainStoppedLabelValue, nodeModified, err)
 }
 
 func (r *Reconciler) executeDrainAction(ctx context.Context, action *evaluator.DrainActionResult,
@@ -687,7 +813,8 @@ func (r *Reconciler) executeDrainAction(ctx context.Context, action *evaluator.D
 
 		return r.executeCheckCompletion(ctx, action, healthEvent, action.PartialDrainEntity)
 
-	case evaluator.ActionSkip, evaluator.ActionMarkAlreadyDrained, evaluator.ActionUpdateStatus, evaluator.ActionCancel:
+	case evaluator.ActionSkip, evaluator.ActionMarkAlreadyDrained, evaluator.ActionUpdateStatus, evaluator.ActionCancel,
+		evaluator.ActionStop:
 		return fmt.Errorf("unknown action: %s", action.Action.String())
 	}
 
@@ -1007,25 +1134,9 @@ func (r *Reconciler) markDrainSucceeded(ctx context.Context, nodeName string,
 	nodeModified, err := r.Config.StateManager.UpdateNVSentinelStateNodeLabelIfMatch(ctx, nodeName,
 		statemanager.DrainSucceededLabelValue, from...)
 	if err != nil && !apierrors.IsNotFound(err) {
-		slog.ErrorContext(ctx, "Failed to update node label",
-			"label", statemanager.DrainSucceededLabelValue,
-			"node", nodeName,
-			"nodeModified", nodeModified,
-			"error", err)
-		metrics.ProcessingErrors.WithLabelValues("label_update_error", nodeName).Inc()
-
-		span := tracing.SpanFromContext(ctx)
-		tracing.RecordError(span, err)
-		span.SetAttributes(
-			attribute.String("node_drainer.error.type", "label_update_error"),
-			attribute.String("node_drainer.error.message", err.Error()),
-		)
-
-		// An error after the label was written reports an unexpected transition, as in executeUpdateStatus, so the
-		// event goes on. Only a write that did not land is retried.
-		if !nodeModified {
-			return fmt.Errorf("failed to update node %s label to %s: %w", nodeName,
-				statemanager.DrainSucceededLabelValue, err)
+		if reportErr := reportLabelUpdateError(ctx, nodeName, statemanager.DrainSucceededLabelValue,
+			nodeModified, err); reportErr != nil {
+			return reportErr
 		}
 	}
 
@@ -1036,6 +1147,32 @@ func (r *Reconciler) markDrainSucceeded(ctx context.Context, nodeName string,
 	}
 
 	return nil
+}
+
+// reportLabelUpdateError logs, counts and traces a failed write of the node state label.
+// An error after the label was written reports an unexpected transition, as in executeUpdateStatus,
+// so it returns nil and the event goes on. Only a write that did not land returns an error to retry.
+func reportLabelUpdateError(ctx context.Context, nodeName string, label statemanager.NVSentinelStateLabelValue,
+	nodeModified bool, err error) error {
+	slog.ErrorContext(ctx, "Failed to update node label",
+		"label", label,
+		"node", nodeName,
+		"nodeModified", nodeModified,
+		"error", err)
+	metrics.ProcessingErrors.WithLabelValues("label_update_error", nodeName).Inc()
+
+	span := tracing.SpanFromContext(ctx)
+	tracing.RecordError(span, err)
+	span.SetAttributes(
+		attribute.String("node_drainer.error.type", "label_update_error"),
+		attribute.String("node_drainer.error.message", err.Error()),
+	)
+
+	if nodeModified {
+		return nil
+	}
+
+	return fmt.Errorf("failed to update node %s label to %s: %w", nodeName, label, err)
 }
 
 func (r *Reconciler) executeCancelStatus(ctx context.Context,
@@ -1246,7 +1383,7 @@ func (r *Reconciler) updateNodeUserPodsEvictedStatus(ctx context.Context, databa
 		"drainScope", drainScope)
 	metrics.EventsProcessed.WithLabelValues(drainStatus, nodeName, string(drainScope)).Inc()
 
-	if partialEntity != nil {
+	if partialEntity != nil && drainStatus != metrics.DrainStatusStopped {
 		metrics.RecordPartialDrain(nodeName, partialEntity.GetEntityType(), partialEntity.GetEntityValue())
 	}
 
@@ -1366,7 +1503,7 @@ func (r *Reconciler) HandleCancellation(
 	case model.UnQuarantined:
 		r.handleUnQuarantinedCancellationLocked(ctx, eventID, nodeName, eventCreatedAt...)
 	case model.StatusNotStarted, model.StatusInProgress, model.StatusFailed,
-		model.StatusSucceeded, model.AlreadyDrained, model.Quarantined,
+		model.StatusSucceeded, model.AlreadyDrained, model.Stopped, model.Quarantined,
 		model.AlreadyQuarantined:
 		slog.DebugContext(ctx, "No cancellation action required for status", "node", nodeName, "status", status)
 	default:
@@ -1690,9 +1827,19 @@ func (r *Reconciler) executeCustomDrain(ctx context.Context, action *evaluator.D
 	return fmt.Errorf("waiting for custom drain CR to complete: %s", crName)
 }
 
+// deletedNodeCleanupTimeout bounds the DrainRequest cleanup of a deleted node's event, so an API
+// server that does not answer fails the cleanup instead of holding the worker.
+const deletedNodeCleanupTimeout = 10 * time.Second
+
 func (r *Reconciler) deleteCustomDrainCRIfEnabled(ctx context.Context, nodeName string, event datastore.Event) {
+	_ = r.deleteCustomDrainCR(ctx, nodeName, event)
+}
+
+// deleteCustomDrainCR deletes the event's DrainRequest when custom drain is enabled. A missing
+// DrainRequest is not an error, so a failed deletion can be retried.
+func (r *Reconciler) deleteCustomDrainCR(ctx context.Context, nodeName string, event datastore.Event) error {
 	if !r.Config.TomlConfig.CustomDrain.Enabled {
-		return
+		return nil
 	}
 
 	ctx, span := tracing.StartSpan(ctx, "node_drainer.delete_custom_drain_cr")
@@ -1705,7 +1852,7 @@ func (r *Reconciler) deleteCustomDrainCRIfEnabled(ctx context.Context, nodeName 
 			"error", err)
 		tracing.RecordError(span, err)
 
-		return
+		return fmt.Errorf("extract document ID for custom drain CR deletion on node %s: %w", nodeName, err)
 	}
 
 	crName := customdrain.GenerateCRName(nodeName, eventID)
@@ -1720,11 +1867,15 @@ func (r *Reconciler) deleteCustomDrainCRIfEnabled(ctx context.Context, nodeName 
 			attribute.String("node_drainer.error.type", "custom_drain_cr_deletion_error"),
 			attribute.String("node_drainer.error.message", err.Error()),
 		)
-	} else {
-		slog.InfoContext(ctx, "Deleted custom drain CR",
-			"node", nodeName,
-			"crName", crName)
+
+		return fmt.Errorf("delete custom drain CR %s: %w", crName, err)
 	}
+
+	slog.InfoContext(ctx, "Deleted custom drain CR",
+		"node", nodeName,
+		"crName", crName)
+
+	return nil
 }
 
 func (r *Reconciler) handleCustomDrainCRCreationError(

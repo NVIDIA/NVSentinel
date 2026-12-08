@@ -77,7 +77,7 @@ spec:
       volumes:
         - name: tls-certs
           secret:
-            secretName: {{ include "preflight.certSecretName" . }}
+            secretName: {{ include "preflight.certSecretName" . | quote }}
         - name: config
           configMap:
             name: {{ include "preflight.fullname" . }}

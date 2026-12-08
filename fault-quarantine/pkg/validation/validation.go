@@ -19,6 +19,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -29,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/drain"
+	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/commons/pkg/templates"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
@@ -257,10 +259,9 @@ func (c *ValidationClient) FetchValidationTestsFromQuarantineSession(ctx context
 		}
 	}
 
-	isDrained, err := drain.IsNodeDrained(ctx, c.healthEventStore, nodeName, events, "", nil,
-		c.partialDrainEnabled)
+	isDrained, err := c.isSessionDrained(ctx, nodeName, events)
 	if err != nil {
-		return nil, "", fmt.Errorf("failed to look up drain status for node %s: %w", nodeName, err)
+		return nil, "", err
 	}
 
 	if !isDrained {
@@ -273,6 +274,83 @@ func (c *ValidationClient) FetchValidationTestsFromQuarantineSession(ctx context
 	sort.Strings(eventIDs)
 
 	return tests, sessionID(eventIDs), nil
+}
+
+// drainFinishedStates are the node states that follow a completed drain.
+var drainFinishedStates = map[statemanager.NVSentinelStateLabelValue]bool{
+	statemanager.DrainSucceededLabelValue:       true,
+	statemanager.RemediatingLabelValue:          true,
+	statemanager.RemediationSucceededLabelValue: true,
+	statemanager.RemediationFailedLabelValue:    true,
+	statemanager.RemediationStoppedLabelValue:   true,
+}
+
+// isSessionDrained reports whether an event of the quarantine session completed a full drain. An
+// event of the session that is gone, as after the MongoDB TTL or the PostgreSQL retention deleted
+// it, cannot show whether the node was drained. The node's state label then decides, when it can
+// show a full drain (labelShowsFullDrain): a node whose drain finished is validated, so it is not
+// uncordoned without its tests; a node still draining is not, so the tests do not run next to its
+// pods.
+func (c *ValidationClient) isSessionDrained(ctx context.Context, nodeName string,
+	events []*protos.HealthEvent) (bool, error) {
+	isDrained, err := drain.IsNodeDrained(ctx, c.healthEventStore, nodeName, events, "", nil,
+		c.partialDrainEnabled)
+	if errors.Is(err, drain.ErrHealthEventNotFound) {
+		if reason := labelCannotShowFullDrain(c.partialDrainEnabled, events); reason != "" {
+			slog.InfoContext(ctx, "An event of the quarantine session is no longer in the datastore, and the node "+
+				"state cannot show a full drain; skipping validation", "node", nodeName, "reason", reason, "error", err)
+
+			return false, nil
+		}
+
+		return c.nodeStateShowsDrainFinished(ctx, nodeName, err)
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("failed to look up drain status for node %s: %w", nodeName, err)
+	}
+
+	return isDrained, nil
+}
+
+// labelCannotShowFullDrain returns why the node's state label cannot show a full drain of the
+// session, or "" when it can. node-drainer also sets drain-succeeded after a partial drain, and
+// after a drain that DrainOverrides.Skip skipped, and neither drains the rest of the node.
+func labelCannotShowFullDrain(partialDrainEnabled bool, events []*protos.HealthEvent) string {
+	if partialDrainEnabled {
+		return "partial drain is enabled"
+	}
+
+	for _, event := range events {
+		if event.GetDrainOverrides().GetSkip() {
+			return "an event of the session skipped its drain"
+		}
+	}
+
+	return ""
+}
+
+// nodeStateShowsDrainFinished reports whether the node's state label shows a finished drain. It
+// decides for a quarantine session whose events are gone (notFound).
+func (c *ValidationClient) nodeStateShowsDrainFinished(ctx context.Context, nodeName string,
+	notFound error) (bool, error) {
+	node, err := c.k8sClient.NodeInformer.GetNode(nodeName)
+	if err != nil {
+		return false, fmt.Errorf("failed to get node %s for its drain state: %w", nodeName, err)
+	}
+
+	state := statemanager.NVSentinelStateLabelValue(node.Labels[statemanager.NVSentinelStateLabelKey])
+	if !drainFinishedStates[state] {
+		slog.InfoContext(ctx, "An event of the quarantine session is no longer in the datastore, and the node "+
+			"state shows no finished drain; skipping validation", "node", nodeName, "state", state, "error", notFound)
+
+		return false, nil
+	}
+
+	slog.WarnContext(ctx, "An event of the quarantine session is no longer in the datastore; validating, as "+
+		"the node state shows a finished drain", "node", nodeName, "state", state, "error", notFound)
+
+	return true, nil
 }
 
 func (c *ValidationClient) CreateValidationRequest(ctx context.Context, node *corev1.Node, tests []string, sessionID,

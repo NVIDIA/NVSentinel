@@ -44,6 +44,7 @@ import (
 	"k8s.io/client-go/tools/record"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/nodecache"
+	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
@@ -108,6 +109,10 @@ func NewInformers(clientset kubernetes.Interface, resyncPeriod time.Duration,
 	nodeInformer := informerFactory.Core().V1().Nodes().Informer()
 	if err := nodeInformer.SetTransform(nodeTransform(nodeFields)); err != nil {
 		return nil, fmt.Errorf("failed to set node informer transform: %w", err)
+	}
+
+	if err := registerDrainStoppedGauge(nodeInformer); err != nil {
+		return nil, fmt.Errorf("failed to register the drain-stopped gauge: %w", err)
 	}
 
 	// Partial drains read the DRA claims of pods to find their devices, so they read them from a cache instead of
@@ -335,7 +340,7 @@ func trimPodReadyConditions(conditions []v1.PodCondition) []v1.PodCondition {
 // NodeFields is the starting pruning set for the node cache. labelKeys are the
 // keys customDrain.nodeSelector reads. A caller adds each Node rule to the
 // result with AddNodeExpression. With no keys and no rules, the cache keeps
-// only the annotations in NodeAnnotationKeys.
+// the annotations in NodeAnnotationKeys and the labels in NodeLabelKeys.
 func NodeFields(labelKeys []string) nodecache.Keys {
 	fields := nodecache.NewPruningKeys()
 
@@ -346,16 +351,115 @@ func NodeFields(labelKeys []string) nodecache.Keys {
 	return fields
 }
 
+// NodeFieldsWithRules starts from labelKeys and records each Node rule expression,
+// so the cache keeps the fields those rules read.
+func NodeFieldsWithRules(labelKeys []string, expressions []string) nodecache.Keys {
+	fields := NodeFields(labelKeys)
+
+	for _, expression := range expressions {
+		fields.AddNodeExpression(expression)
+	}
+
+	return fields
+}
+
+// NodeLabelKeys are the labels node-drainer reads for its own use.
+// The node cache keeps them whatever nodeFields holds. The drain-stopped gauge
+// reads the state label from this cache.
+func NodeLabelKeys() []string {
+	return []string{statemanager.NVSentinelStateLabelKey}
+}
+
 // NodeAnnotationKeys are the annotations node-drainer reads for its own use.
 // The node cache keeps them whatever nodeFields holds.
 func NodeAnnotationKeys() []string {
 	return []string{common.QuarantineHealthEventAnnotationKey}
 }
 
-// nodeTransform keeps the identity of the node, NodeAnnotationKeys, and
-// the fields in nodeFields. Status is always dropped. Spec and the rest of
+// registerDrainStoppedGauge keeps node_drainer_current_drain_stopped_nodes equal to
+// the live state label. Handlers added before the informer runs also see the nodes
+// loaded at startup, so a restart rebuilds the gauge.
+func registerDrainStoppedGauge(nodeInformer cache.SharedIndexInformer) error {
+	_, err := nodeInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    addDrainStoppedGauge,
+		UpdateFunc: updateDrainStoppedGauge,
+		DeleteFunc: deleteDrainStoppedGauge,
+	})
+	if err != nil {
+		return fmt.Errorf("add node event handler: %w", err)
+	}
+
+	return nil
+}
+
+// addDrainStoppedGauge creates a series only for a stopped node. Most node add
+// events do not touch the metric.
+func addDrainStoppedGauge(obj any) {
+	node, ok := nodeFromCacheObject(obj)
+	if !ok || !isDrainStoppedNode(node) {
+		return
+	}
+
+	syncDrainStoppedGauge(node)
+}
+
+// updateDrainStoppedGauge changes the metric only when the stopped state changes.
+// Node heartbeats update the resource version but do not take the metric lock.
+func updateDrainStoppedGauge(oldObj, newObj any) {
+	oldNode, oldOK := nodeFromCacheObject(oldObj)
+	newNode, newOK := nodeFromCacheObject(newObj)
+
+	if !oldOK || !newOK || isDrainStoppedNode(oldNode) == isDrainStoppedNode(newNode) {
+		return
+	}
+
+	syncDrainStoppedGauge(newNode)
+}
+
+// syncDrainStoppedGauge sets the gauge when the state label is drain-stopped and
+// removes the series for every other label value.
+func syncDrainStoppedGauge(node *v1.Node) {
+	if isDrainStoppedNode(node) {
+		metrics.CurrentDrainStoppedNodes.WithLabelValues(node.Name).Set(1)
+
+		return
+	}
+
+	metrics.CurrentDrainStoppedNodes.DeleteLabelValues(node.Name)
+}
+
+func isDrainStoppedNode(node *v1.Node) bool {
+	return node.Labels[statemanager.NVSentinelStateLabelKey] == string(statemanager.DrainStoppedLabelValue)
+}
+
+// deleteDrainStoppedGauge removes the series for a deleted node. A tombstone still
+// carries the last node object, and that object can still say drain-stopped.
+func deleteDrainStoppedGauge(obj any) {
+	node, ok := nodeFromCacheObject(obj)
+	if !ok {
+		return
+	}
+
+	metrics.CurrentDrainStoppedNodes.DeleteLabelValues(node.Name)
+}
+
+// nodeFromCacheObject returns the node from an informer event. A delete can arrive
+// as DeletedFinalStateUnknown when the last object is only in the tombstone.
+func nodeFromCacheObject(obj any) (*v1.Node, bool) {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
+
+	node, ok := obj.(*v1.Node)
+
+	return node, ok
+}
+
+// nodeTransform keeps the identity of the node, NodeAnnotationKeys,
+// NodeLabelKeys, and the fields in nodeFields. Status is always dropped. Spec and the rest of
 // metadata are kept only when a Node rule was added, because that is when a
-// rule can read them. With no rules the cache stays as small as it is today.
+// rule can read them. With no rules the cache keeps only the identity, NodeLabelKeys, and
+// NodeAnnotationKeys.
 func nodeTransform(nodeFields nodecache.Keys) cache.TransformFunc {
 	annotationKeys := NodeAnnotationKeys()
 
@@ -413,7 +517,7 @@ func cachedNodeLabels(in map[string]string, nodeFields nodecache.Keys) map[strin
 		return maps.Clone(in)
 	}
 
-	return withoutEmpty(nodeFields.RetainLabels(in, nil), nodeFields)
+	return withoutEmpty(nodeFields.RetainLabels(in, NodeLabelKeys()), nodeFields)
 }
 
 // cachedNodeAnnotations keeps the named annotations and the annotations
@@ -1278,7 +1382,9 @@ func (i *Informers) GetNode(nodeName string) (*v1.Node, error) {
 	if !exists {
 		slog.Error("Node not found in cache", "node", nodeName)
 
-		return nil, fmt.Errorf("node %s not found in cache", nodeName)
+		// Wrapping a NotFound lets callers tell a node missing from the cache from a failed lookup.
+		return nil, fmt.Errorf("node %s not found in cache: %w", nodeName,
+			apierrors.NewNotFound(v1.Resource("nodes"), nodeName))
 	}
 
 	node, ok := nodeObj.(*v1.Node)
@@ -1287,6 +1393,21 @@ func (i *Informers) GetNode(nodeName string) (*v1.Node, error) {
 	}
 
 	return node, nil
+}
+
+// NodeDeleted reports whether the API server no longer has the node. It reads the API server,
+// not the informer cache, so a node the cache has not caught up with is not reported deleted.
+func (i *Informers) NodeDeleted(ctx context.Context, nodeName string) (bool, error) {
+	_, err := i.clientset.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+
+	switch {
+	case err == nil:
+		return false, nil
+	case apierrors.IsNotFound(err):
+		return true, nil
+	default:
+		return false, fmt.Errorf("error getting node %s from the API server: %w", nodeName, err)
+	}
 }
 
 // DeletePodsAfterTimeout waits for selected pods until timeout minutes after event creation,
