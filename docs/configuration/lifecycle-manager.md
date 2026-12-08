@@ -76,10 +76,10 @@ The API server uses `caCert` to verify the webhooks, so it must hold the CA that
 
 You renew the certificate yourself. lifecycle-manager loads a new certificate and key from the Secret without a restart. Each pod logs `Updated current TLS certificate` when it loads them, which can take a minute or two after the Secret changes.
 
-Before you put a new certificate in the Secret, check it against the CA that signed it (`ca.crt` below) and check its names:
+Before you put a new certificate in the Secret, check it against the CA certificates that `caCert` holds when the change is done (`ca.crt` below), and check its names. `-untrusted tls.crt` uses the intermediate CAs in `tls.crt`, as the API server does:
 
 ```bash
-openssl verify -partial_chain -purpose sslserver -CAfile ca.crt tls.crt
+openssl verify -partial_chain -purpose sslserver -CAfile ca.crt -untrusted tls.crt tls.crt
 openssl x509 -in tls.crt -noout -ext subjectAltName
 ```
 
@@ -172,7 +172,7 @@ To switch from `cert-manager` or `openshift-service-ca` without rejected request
 
    On a release that uses server-side apply, such as one first installed with Helm 4, this upgrade fails with a conflict on the `caBundle` field. cert-manager or the OpenShift service CA still owns that field. Run the upgrade again with `--force-conflicts` to let Helm take ownership. The flag applies to every object in the upgrade, so use it only for this upgrade. Do not use it on a release that uses client-side apply, such as one first installed with Helm 3. Helm 4 rejects the flag there, and the upgrade succeeds without it.
 
-4. Wait at least one minute, so that every API server trusts both CAs. Then replace the certificate in the Secret with yours, restart lifecycle-manager, check that every pod serves it, and remove the old CA from `caCert`. These are steps 2 to 5 of [Renew the certificate](#renew-the-certificate).
+4. Wait at least one minute, so that every API server trusts both CAs. Then check your certificate, replace the certificate in the Secret with yours, restart lifecycle-manager, check that every pod serves it, and remove the old CA from `caCert`. These are the certificate check and steps 2 to 5 of [Renew the certificate](#renew-the-certificate).
 
 cert-manager and the OpenShift service CA stop renewing the copied certificate after step 3, so finish the switch before it expires. After the switch, you can delete the old `lifecycle-manager-webhook-cert` Secret.
 
