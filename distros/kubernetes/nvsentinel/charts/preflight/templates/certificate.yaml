@@ -13,7 +13,7 @@
 # limitations under the License.
 
 # TLS Certificate for webhook, issued by CA Issuer for proper rotation support
-{{- if ne .Values.webhook.certProvider "openshift-service-ca" }}
+{{- if include "preflight.certManager" . }}
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
