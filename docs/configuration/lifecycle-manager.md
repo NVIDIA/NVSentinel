@@ -79,7 +79,7 @@ You renew the certificate yourself. lifecycle-manager loads a new certificate an
 Before you put a new certificate in the Secret, check it against the CA that signed it (`ca.crt` below) and check its names:
 
 ```bash
-openssl verify -CAfile ca.crt tls.crt
+openssl verify -partial_chain -purpose sslserver -CAfile ca.crt tls.crt
 openssl x509 -in tls.crt -noout -ext subjectAltName
 ```
 
