@@ -36,6 +36,11 @@ import (
 // approach is to drop the link/nvswitch labels on this counter (keeping them
 // on the emitted health event / logs) so the remaining {node, err_code} space
 // becomes enumerable.
+//
+// Switch-scope SXid lines (no Link segment in the kernel line, e.g. 10009
+// "Firmware recovery mode") increment the counter with link="-1": the error
+// is about the NVSwitch itself, and -1 cannot collide with a real link id
+// (>= 0).
 var (
 	sxidCounterMetric = promauto.NewCounterVec(
 		prometheus.CounterOpts{

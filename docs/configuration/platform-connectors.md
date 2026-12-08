@@ -44,7 +44,7 @@ platformConnector:
 
 `platformConnector.k8sConnector.enabled` controls the Kubernetes sink in both platform-connectors roles. When it is disabled, their ClusterRoles omit the `nodes/status` and `events` permissions. When it is enabled, the sink can update node conditions and create or update Kubernetes Events. Neither role needs `pods/eviction`, because node-drainer owns workload eviction.
 
-Authentication still needs `create` on `tokenreviews`. The Metadata Augmentor needs `get` on `nodes`. The node-local role keeps its read permissions for node and pod discovery. Other components, including labeler, metadata-collector and the enabled action controllers, have separate permissions. A disabled Kubernetes sink does not make the whole installation read-only. It also does not remove host access.
+Authentication still needs `create` on `tokenreviews`. The Metadata Augmentor needs `get` on `nodes`. The node-local role keeps its read permissions for node and pod discovery. Other components, including labeler, nvidia-labeler, metadata-collector and the enabled action controllers, have separate permissions. A disabled Kubernetes sink does not make the whole installation read-only. It also does not remove host access.
 
 ## Event Processing Pipeline
 
@@ -144,7 +144,7 @@ platformConnector:
       skipNodeLabel: "nvsentinel.dgxc.nvidia.com/managed=false"
 ```
 
-To disable the behavior, leave it empty. Do not set a different value, because janitor and labeler also use this label with a fixed key and value. Only the exact value excludes a node. With any other value, including an absent label or a typo, NVSentinel manages the node normally.
+To disable the behavior, leave it empty. Do not set a different value, because janitor, labeler and nvidia-labeler also use this label with a fixed key and value. Only the exact value excludes a node. With any other value, including an absent label or a typo, NVSentinel manages the node normally.
 
 To give a node to another owner, label the node. The owner can be a hardware team that works on the node, or an external remediation system. NVSentinel stays enabled for the rest of the fleet.
 
@@ -380,17 +380,22 @@ platformConnector:
     maxRetries: 3
   postgresqlStore:
     clientCertMountPath: "/etc/ssl/client-certs"
+    retryWindow: 5m
 ```
 
 If a PostgreSQL client certificate is mounted, platform-connectors first runs a `fix-cert-permissions` init container. The reason is that the PostgreSQL client rejects a key file that is group-readable or world-readable. `mongodbStore.maxRetries` limits the retries of a failed store write before the store connector drops the health event.
 
-The store connector holds a failed batch and retries it before it takes the next batch. As a result, a newer batch cannot overtake a pending fault or recovery.
+On PostgreSQL, the store connector also retries until `postgresqlStore.retryWindow` has passed since the first attempt of the write. The default is `5m`. A write to a PostgreSQL that is down fails at once, so the 3 default retries end after about 3.5 seconds. The window keeps the write through a restart or a failover of PostgreSQL. A MongoDB write waits up to 5 minutes for a reachable server, so the window does not apply to MongoDB.
+
+If you omit `retryWindow` or set a zero duration, the default applies. Negative and invalid durations are rejected. Retry delays start at 500 milliseconds and double after each failure, up to a maximum of 3 seconds. If a write still fails when the connector has used its retries, the connector drops the batch and logs `Max retries exceeded, dropping health events permanently` at Error. `platform_connector_workqueue_retries_total_databaseStore` counts each retry.
+
+The store connector holds a failed batch and retries it before it takes the next batch. As a result, a newer batch cannot overtake a pending fault or recovery. Newer batches wait in memory while the connector retries. There is no persistent queue and no ingress memory limit.
 
 The datastore can reject a health event for its content, for example a check name that is longer than its PostgreSQL column. Such a health event gets the same answer on every attempt. The store connector does not retry it. It drops that health event, logs it at Error, and stores the health events after it in the batch.
 
-At shutdown, the loops get up to 10 seconds to finish before the datastore client closes. The store connector logs at Error each batch that it drops during a write. It logs the batches that are still in the queue when its loop stops as one Error line with their count. Shutdown does not wait for a connector that does not stop within 5 seconds after that. Shutdown then closes the connections and logs at Error the number of batches that the connector still holds.
+At shutdown, the loops get up to 10 seconds to finish before the datastore client closes, and `retryWindow` does not extend this time. The store connector logs at Error each batch that it drops during a write. It logs the batches that are still in the queue when its loop stops as one Error line with their count. Shutdown does not wait for a connector that does not stop within 5 seconds after that. Shutdown then closes the connections and logs at Error the number of batches that the connector still holds.
 
-The deployment platform connector does not use this queue. It writes each batch one time per request, so the retries above and `mongodbStore.maxRetries` do not apply there.
+The deployment platform connector does not use this queue. It writes each batch one time per request, so the retries above, `mongodbStore.maxRetries` and `postgresqlStore.retryWindow` do not apply there.
 
 To rotate certificates without a restart of the pods, see [Client Certificate Rotation](./README.md#client-certificate-rotation).
 
@@ -477,7 +482,7 @@ One node condition message can carry several health events. The connector compac
 
 If the result still does not fit, the connector removes diagnostic text. It also shortens GPU UUID values to 8 characters plus `...` when the same entry also has a GPU or PCI identifier. This form keeps the error code, entity tokens and recommended action. The connector uses this form only when it saves bytes.
 
-A healthy GPU event clears an entry that names its GPU index and PCI address, or its complete GPU UUID. A shortened UUID does not match, so a shortened entry clears only through its GPU index and PCI address.
+A healthy event with entities clears an entry when the entry's entities are a superset of the event's entities. If the event has error codes, the entry must also have one of them. A healthy event with no entities clears every entry, whatever its error codes. A shortened UUID in an entry matches the full UUID of the event by its prefix, and every other entity of the event must also be in the entry.
 
 If the list still exceeds the limit, a byte-level cut is the final fallback. Lower this value to fit more health events into one condition. Raise it to keep more of the original text of each health event.
 
@@ -508,7 +513,7 @@ The deployment platform connector is disabled by default. To move to it, do thes
 
 1. Set `platformConnector.deployment.enabled: true` on the umbrella chart. Keep every publisher on `publishTo: socket`. The chart then renders the Deployment, its Service, its certificate and its network policy. The replicas need the idempotency index. The datastore setup creates it, like every other index. On MongoDB, the setup Job creates it. On PostgreSQL, the components that create the tables also create the index when they start: fault-quarantine, fault-remediation, health-events-analyzer and node-drainer. Unlike these components, platform-connectors does not create it. A replica exits after it waits five minutes for the index. Thus a missing index shows as CrashLoopBackOff, not as a pod that is quietly not ready. The replica tries again after each restart until the index exists. Wait until the replicas are ready.
 2. Move the publishers to the deployment platform connector. Then disable the DaemonSet:
-   1. Set `publishTo: deployment` on each enabled monitor subchart: `gpu-health-monitor`, `syslog-health-monitor`, `nic-health-monitor`, `kubernetes-object-monitor`, `slurm-drain-monitor`, `csp-health-monitor`, `nvcre-certification-monitor` and `health-events-analyzer`.
+   1. Set `publishTo: deployment` on each enabled monitor subchart: `gpu-health-monitor`, `syslog-health-monitor`, `nic-health-monitor`, `nvhv-health-monitor`, `kubernetes-object-monitor`, `slurm-drain-monitor`, `csp-health-monitor`, `nvcre-certification-monitor` and `health-events-analyzer`.
    2. If the MaintenanceRequest controller of lifecycle-manager is enabled, set `lifecycle-manager.publishTo: deployment`. See [Lifecycle Manager](lifecycle-manager.md#maintenancerequest-controller).
    3. If preflight is enabled, set `preflight.publishTo: deployment`. The webhook then gives each injected check the target, the token path and the CA bundle. It also puts the publisher label on the tenant pod. The preflight controller keeps a copy of the CA bundle in a ConfigMap named `nvsentinel-platform-connector-ca`, in each namespace that it injects into. It updates the copies when cert-manager rotates the CA. See [Preflight](preflight.md#publishing-to-the-deployment-platform-connector).
    4. Set `platformConnector.daemonset.enabled: false` last. This removes the DaemonSet and its RBAC. The chart refuses this value while an enabled publisher still uses `publishTo: socket`. Also, gpu-health-monitor still mounts the socket directory `/var/run/nvsentinel` of the node, and this directory must exist. The DaemonSet creates it. After a node restart, the directory is gone, because `/var/run` is not persistent. Thus, while gpu-health-monitor runs, keep the DaemonSet or create the directory on each node in another way.
@@ -522,7 +527,7 @@ A publisher on `publishTo: deployment` gets its connection settings from the cha
 - The pause between two attempts is at most 30 seconds. The client retries the connection at most 10 seconds apart. Thus the client delivers a batch within about 30 seconds after the deployment platform connector is available again.
 - A monitor can stop waiting earlier, because its context ended or its own timeout expired. The client then withdraws the batch at once, even when the batch is already on the wire.
 - An attempt can be cut or can time out after the deployment platform connector stores the batch. This can leave a duplicate next to the health event that the monitor sends again. The deployment platform connector tolerates this duplicate.
-- The deployment platform connector can refuse a batch permanently. It does this if the batch is invalid, or if the datastore rejects the batch for its content. It also does this if the batch names a node that the monitor has no permission to report on. The client then reports the batch as rejected at once and does not retry. If the datastore rejects a health event for its content, the health events before it in the batch can already be in the datastore. The deployment platform connector does not store the health events after it. For each permanent rejection, syslog-health-monitor skips the journal entry. Both nic-health-monitor and health-events-analyzer drop the health event and count it.
+- The deployment platform connector can refuse a batch permanently. It does this if the batch is invalid, or if the datastore rejects the batch for its content. It also does this if the batch names a node that the monitor has no permission to report on. The client then reports the batch as rejected at once and does not retry. If the datastore rejects a health event for its content, the health events before it in the batch can already be in the datastore. The deployment platform connector does not store the health events after it. For each permanent rejection, syslog-health-monitor skips the journal entry. Both nic-health-monitor and health-events-analyzer drop the health event and count it. nvhv-health-monitor records the faults of the batch as reported, moves its Xid window on, and counts the batch in `nvhv_health_monitor_publish_failures_total`.
 - `nvsentinel_health_events_publisher_dropped_total` counts the drops by reason. See [METRICS.md](../METRICS.md#health-event-publisher).
 
 The deployment platform connector has its own network policy for the gRPC port. The metrics port is open through the `metrics-access` policy of the chart, as for the other components. The gRPC port admits these pods:
@@ -531,9 +536,10 @@ The deployment platform connector has its own network policy for the gRPC port. 
 - Pods with the label `nvsentinel.nvidia.com/health-publisher: "true"` in the namespace of each entry in `global.platformConnectorAuth.crossNodeServiceAccounts`. A publisher that this chart does not ship must put the label on its pods itself.
 - Pods with the same label in the namespaces that the preflight webhook injects into, while `preflight.publishTo` is `deployment`. The policy uses `preflight.namespaceSelector`, so the webhook and the policy select the same namespaces. The webhook puts the label on the tenant pods.
 
-Two publishers can run on the host network:
+Three publishers can run on the host network:
 
 - gpu-health-monitor, when `useHostNetworking` is set or the DCGM mode (`global.dcgm.mode`) is `external-hostengine`.
+- nvhv-health-monitor, when the DCGM mode is `external-hostengine`.
 - The preflight checks, when their workload pods use the host network (`preflight.hostNetworkWorkloads: true`).
 
 A CNI that enforces network policies identifies such a pod by its node, not by its labels. Thus, while such a publisher uses the deployment platform connector, the chart opens the gRPC rule to every source. The chart annotates the policy to say so. It also prints the same note at install and upgrade time. In all cases, the token of the caller decides who can publish. On a CNI that does not enforce network policies, the policy has no effect.

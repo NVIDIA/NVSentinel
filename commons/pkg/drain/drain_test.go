@@ -156,6 +156,19 @@ func TestIsNodeDrained_UsesRecordedScope(t *testing.T) {
 			want:                false,
 		},
 		{
+			name:                "an event that is no longer in the store is reported as not found",
+			events:              []*protos.HealthEvent{{Id: "event-a"}},
+			partialDrainEnabled: false,
+			wantErr:             "health event not found",
+		},
+		{
+			name:                "a drained event still counts when an earlier event is no longer in the store",
+			events:              []*protos.HealthEvent{{Id: "event-a"}, {Id: "event-b"}},
+			stored:              map[string]datastore.HealthEventWithStatus{"event-b": storedDrain("event-b", restartVM(), datastore.StatusSucceeded, recordedFull())},
+			partialDrainEnabled: false,
+			want:                true,
+		},
+		{
 			name:                "a store error is returned",
 			events:              []*protos.HealthEvent{{Id: "event-a"}},
 			storeErr:            errors.New("store down"),

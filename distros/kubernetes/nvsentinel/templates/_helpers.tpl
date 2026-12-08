@@ -755,11 +755,12 @@ clients get their trust bundle (janitor-provider / janitor pattern).
 {{/*
 Why the gRPC rule admits every source, as a sentence for the policy annotation
 and the release notes; empty when no host-network publisher targets the
-Deployment. Two publishers can run on the host network: the gpu monitor
-(useHostNetworking or the external-hostengine DCGM mode) and the preflight
-checks, when the workload pods they are injected into run on the host network
-(preflight.hostNetworkWorkloads). The gpu subchart is only loaded while it is
-enabled, so its helper is called behind the same toggle.
+Deployment. Three publishers can run on the host network: the gpu monitor
+(useHostNetworking or the external-hostengine DCGM mode), the nvhv monitor
+(the external-hostengine DCGM mode) and the preflight checks, when the
+workload pods they are injected into run on the host network
+(preflight.hostNetworkWorkloads). The gpu and nvhv subcharts are only loaded
+while they are enabled, so their helpers are called behind the same toggles.
 */}}
 {{- define "nvsentinel.pcDeployment.hostNetworkPublisherReason" -}}
 {{- $reasons := list -}}
@@ -769,6 +770,14 @@ enabled, so its helper is called behind the same toggle.
 {{- $ctx := dict "Values" (merge (deepCopy $gpu) (dict "global" ((.Values.global) | default dict))) -}}
 {{- if eq (include "gpu-health-monitor.useHostNetworking" $ctx) "true" -}}
 {{- $reasons = append $reasons "gpu-health-monitor publishes from the host network (useHostNetworking or the external-hostengine DCGM mode)" -}}
+{{- end -}}
+{{- end -}}
+{{- $nvhv := index .Values "nvhv-health-monitor" | default dict -}}
+{{- $nvhvEnabled := ((((.Values.global) | default dict).nvhvHealthMonitor) | default dict).enabled -}}
+{{- if and $nvhvEnabled (eq ($nvhv.publishTo | default "socket") "deployment") -}}
+{{- $ctx := dict "Values" (merge (deepCopy $nvhv) (dict "global" ((.Values.global) | default dict))) -}}
+{{- if (include "nvhv-health-monitor.dcgm" $ctx | fromYaml).hostNetwork -}}
+{{- $reasons = append $reasons "nvhv-health-monitor publishes from the host network (the external-hostengine DCGM mode)" -}}
 {{- end -}}
 {{- end -}}
 {{- $hostNetworkWorkloads := (index .Values "preflight" | default dict).hostNetworkWorkloads -}}

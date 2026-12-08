@@ -463,3 +463,26 @@ func TestApplyJobTemplatePatch_InvalidPatch_ReturnsError(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyConfigDefaults_InheritedBooleans_AreCopiesOfGlobal(t *testing.T) {
+	config := &Config{}
+	config.Global.ManualMode = new(true)
+	config.Global.RequireNodeOutOfService = new(true)
+
+	applyConfigDefaults(config)
+
+	*config.RebootNode.ManualMode = false
+	*config.RebootNode.RequireNodeOutOfService = false
+
+	for name, value := range map[string]*bool{
+		"global.manualMode":                     config.Global.ManualMode,
+		"terminateNode.manualMode":              config.TerminateNode.ManualMode,
+		"gpuReset.manualMode":                   config.GPUReset.ManualMode,
+		"global.requireNodeOutOfService":        config.Global.RequireNodeOutOfService,
+		"terminateNode.requireNodeOutOfService": config.TerminateNode.RequireNodeOutOfService,
+		"gpuReset.requireNodeOutOfService":      config.GPUReset.RequireNodeOutOfService,
+	} {
+		require.NotNil(t, value, name)
+		assert.True(t, *value, name)
+	}
+}

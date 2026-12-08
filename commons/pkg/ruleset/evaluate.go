@@ -154,13 +154,26 @@ func compileRules(list string, rules []Rule) ([]compiledRule, error) {
 	return compiled, nil
 }
 
+// Names returns the enabled rule set names in evaluation order.
+// Compile leaves a disabled rule set out, so Names leaves it out too.
+// The caller passes these names to Metrics.Init, so each rule set has a zero series.
+func (e *Evaluator[T]) Names() []string {
+	names := make([]string, len(e.ruleSets))
+
+	for i, ruleSet := range e.ruleSets {
+		names[i] = ruleSet.name
+	}
+
+	return names
+}
+
 // Evaluate returns the first rule set that matches the input, in the order of Compile.
 // The rule sets after the winner are not evaluated. matched is false when no rule set
 // matches, and the caller then uses its default.
 //
 // A rule set that cannot be evaluated before the winner stops the decision: Evaluate returns
 // an *EvaluationError that names it, and no winner. The caller does not use the default,
-// logs the error, and tries again.
+// logs the error, and tries again. The caller records the result with Observe.
 func (e *Evaluator[T]) Evaluate(input Input) (winner T, matched bool, err error) {
 	for _, ruleSet := range e.ruleSets {
 		isMatch, matchErr := ruleSet.matches(input)

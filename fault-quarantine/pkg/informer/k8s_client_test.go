@@ -168,6 +168,18 @@ func cachedNodeInformer(t *testing.T, node *v1.Node) *NodeInformer {
 	}
 }
 
+type nodeListerWithSnapshotHook struct {
+	corelisters.NodeLister
+	afterSnapshot func()
+}
+
+func (l nodeListerWithSnapshotHook) Get(name string) (*v1.Node, error) {
+	node, err := l.NodeLister.Get(name)
+	l.afterSnapshot()
+
+	return node, err
+}
+
 // measureCordonThroughput creates nodes with an unrestricted setup client, then
 // measures only requests made by the rate-limited FaultQuarantineClient.
 func measureCordonThroughput(t *testing.T, prefix string, nodeCount int, qps float64, burst int) time.Duration {
@@ -1040,6 +1052,133 @@ func TestUpdateNode_ConcurrentTaintUpdate_RetriesFromLiveNode(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, updated.Spec.Taints, fqTaint)
 	assert.Contains(t, updated.Spec.Taints, concurrentTaint)
+}
+
+// TestGetNode_OwnWriteNotInCache_ReadsLiveNode verifies that GetNode returns the cached node until the client writes
+// the node, and then the node from the API server while the cache does not have the write. The status is stripped
+// from the node read from the API server, as it is from the cache.
+func TestGetNode_OwnWriteNotInCache_ReadsLiveNode(t *testing.T) {
+	ctx := t.Context()
+	nodeName := testutils.GenerateTestNodeName("get-node-own-write")
+	createTestNode(ctx, t, nodeName, map[string]string{
+		common.QuarantineHealthEventAnnotationKey:           `[{"checkName":"GpuNvlinkWatch"}]`,
+		common.QuarantineHealthEventIsCordonedAnnotationKey: common.QuarantineHealthEventIsCordonedAnnotationValueTrue,
+	}, nil, nil, true)
+	t.Cleanup(func() {
+		_ = testClient.CoreV1().Nodes().Delete(context.Background(), nodeName, metav1.DeleteOptions{})
+	})
+
+	live, err := testClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	require.NoError(t, err)
+	live.Status.Conditions = []v1.NodeCondition{{Type: v1.NodeReady, Status: v1.ConditionTrue}}
+	_, err = testClient.CoreV1().Nodes().UpdateStatus(ctx, live, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	cached, err := testClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	require.NoError(t, err)
+	cached.Status = v1.NodeStatus{}
+
+	gets := 0
+	config := rest.CopyConfig(testConfig)
+	config.Wrap(func(delegate http.RoundTripper) http.RoundTripper {
+		return roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+			if request.Method == http.MethodGet {
+				gets++
+			}
+			return delegate.RoundTrip(request)
+		})
+	})
+	clientset, err := kubernetes.NewForConfig(config)
+	require.NoError(t, err)
+	client := &FaultQuarantineClient{Clientset: clientset, NodeInformer: cachedNodeInformer(t, cached)}
+
+	node, err := client.GetNode(ctx, nodeName)
+	require.NoError(t, err)
+	assert.Same(t, cached, node, "without a write by the client, GetNode must return the cached node")
+	_, seen := client.nodeLocks.Load(nodeName)
+	assert.False(t, seen, "a read alone must not allocate a per-node lock")
+
+	require.NoError(t, client.UnQuarantineNodeAndRemoveAnnotations(ctx, nodeName, nil, true,
+		[]string{common.QuarantineHealthEventAnnotationKey, common.QuarantineHealthEventIsCordonedAnnotationKey},
+		nil, nil))
+
+	node, err = client.GetNode(ctx, nodeName)
+	require.NoError(t, err)
+	assert.False(t, node.Spec.Unschedulable, "GetNode must return the uncordon that the cache does not have")
+	assert.NotContains(t, node.Annotations, common.QuarantineHealthEventAnnotationKey)
+	assert.Empty(t, node.Status.Conditions, "the status must be stripped, as it is from the cache")
+	assert.True(t, cached.Spec.Unschedulable, "the cache must be left as it was")
+	require.Equal(t, 1, gets)
+
+	// A status update advances the node beyond the uncordon version before the
+	// informer delivers either update.
+	live, err = testClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	require.NoError(t, err)
+	live.Status.Conditions[0].Reason = "UpdatedByKubelet"
+	updated, err := testClient.CoreV1().Nodes().UpdateStatus(ctx, live, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	require.NotEqual(t, live.ResourceVersion, updated.ResourceVersion)
+
+	node, err = client.GetNode(ctx, nodeName)
+	require.NoError(t, err)
+	require.Equal(t, updated.ResourceVersion, node.ResourceVersion)
+	require.Equal(t, 2, gets, "a stale cache still requires a live read")
+
+	updated.Status = v1.NodeStatus{}
+	client.NodeInformer = cachedNodeInformer(t, updated)
+	_, err = client.GetNode(ctx, nodeName)
+	require.NoError(t, err)
+	require.Equal(t, 3, gets, "verify the cache matches the live node at the later version")
+
+	node, err = client.GetNode(ctx, nodeName)
+	require.NoError(t, err)
+	assert.Same(t, updated, node)
+	assert.Equal(t, 3, gets, "ordinary reads should use the cache again")
+}
+
+func TestGetNode_ConcurrentUpdateCannotAcknowledgeAfterStaleSnapshot(t *testing.T) {
+	ctx := t.Context()
+	nodeName := testutils.GenerateTestNodeName("concurrent-cache-read")
+	createTestNode(ctx, t, nodeName, nil, nil, nil, false)
+	defer func() {
+		require.NoError(t, testClient.CoreV1().Nodes().Delete(ctx, nodeName, metav1.DeleteOptions{}))
+	}()
+
+	nodes := testClient.CoreV1().Nodes()
+	cached, err := nodes.Get(ctx, nodeName, metav1.GetOptions{})
+	require.NoError(t, err)
+	client := &FaultQuarantineClient{Clientset: testClient, NodeInformer: cachedNodeInformer(t, cached)}
+	require.NoError(t, client.UpdateNode(ctx, nodeName, func(node *v1.Node) error {
+		node.Spec.Unschedulable = true
+		return nil
+	}))
+	cordoned, err := nodes.Get(ctx, nodeName, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.True(t, cordoned.Spec.Unschedulable)
+
+	client.NodeInformer.lister = nodeListerWithSnapshotHook{
+		NodeLister: client.NodeInformer.lister,
+		afterSnapshot: func() {
+			// The watch delivers the cordon after GetNode captured the old node.
+			client.NodeInformer.lister = cachedNodeInformer(t, cordoned).lister
+
+			// The no-op update can acknowledge the cordon from the new cache
+			// snapshot unless the decision still owns the node lock.
+			updateCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+			defer cancel()
+			err := client.UpdateNode(updateCtx, nodeName, func(*v1.Node) error { return nil })
+			assert.ErrorIs(t, err, context.DeadlineExceeded, "a contending update must honor its deadline")
+
+			readCtx, cancelRead := context.WithCancel(ctx)
+			cancelRead()
+			_, err = client.GetNode(readCtx, nodeName)
+			assert.ErrorIs(t, err, context.Canceled, "a contending read must honor cancellation")
+		},
+	}
+
+	node, err := client.GetNode(ctx, nodeName)
+	require.NoError(t, err)
+	assert.True(t, node.Spec.Unschedulable, "a decision after the cordon must see it")
 }
 
 // TestApplyTaints_DeduplicatesByKeyAndEffect verifies that taints with the same

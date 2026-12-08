@@ -217,6 +217,7 @@ include('../health-monitors/syslog-health-monitor/Tiltfile')
 include('../health-monitors/slurm-drain-monitor/Tiltfile')
 include('../health-monitors/nic-health-monitor/Tiltfile')
 include('../labeler/Tiltfile')
+include('../nvidia-labeler/Tiltfile')
 include('../log-collector/Tiltfile')
 include('../preflight/Tiltfile')
 include('../gpu-reset/Tiltfile')
@@ -327,12 +328,20 @@ cert_manager_objects = [
     'lifecycle-manager-selfsigned-issuer:issuer',
 ]
 if preflight_enabled:
-    cert_manager_objects.extend([
+    # Only the cert-manager provider renders these; other webhook.certProvider
+    # values render none of them, and Tilt fails on a missing object.
+    rendered_cert_manager = {}
+    for obj in decode_yaml_stream(yaml):
+        if obj and obj.get('kind') in ('Certificate', 'Issuer'):
+            rendered_cert_manager['%s:%s' % (obj['metadata']['name'], obj['kind'].lower())] = True
+    for name in [
         'preflight-webhook-cert:certificate',
         'preflight-ca:certificate',
         'preflight-selfsigned:issuer',
         'preflight-ca-issuer:issuer',
-    ])
+    ]:
+        if name in rendered_cert_manager:
+            cert_manager_objects.append(name)
 if use_pc_deployment:
     cert_manager_objects.extend([
         'platform-connector-deployment-selfsigned-issuer:issuer',
@@ -457,7 +466,7 @@ if not skip_kwok_nodes:
         new_name='kwok-fake-nodes',
         objects=kwok_all_node_names,
         resource_deps=['kwok', 'platform-connectors', 'fault-quarantine', 'fault-remediation',
-            'labeler', 'node-drainer', datastore_resource, 'simple-health-client'
+            'labeler', 'nvidia-labeler', 'node-drainer', datastore_resource, 'simple-health-client'
         ],
     )
 
@@ -478,6 +487,17 @@ k8s_resource(
     new_name='nvcre-certification-crd',
     objects=['certifications.nvcre.nvidia.com:customresourcedefinition']
 )
+
+# values-tilt.yaml enables custom drain in node-drainer for labelled nodes. Only the DrainRequest
+# CRD and the drain template are installed (no slinky-drainer controller). The custom drain
+# end-to-end test marks DrainRequest status complete itself.
+k8s_yaml('../plugins/slinky-drainer/config/crd/nvsentinel.nvidia.com_drainrequests.yaml')
+k8s_resource(
+    new_name='drain-request-crd',
+    objects=['drainrequests.nvsentinel.nvidia.com:customresourcedefinition']
+)
+
+k8s_yaml('./drain-template-configmap.yaml')
 
 k8s_resource(
     'nvcre-certification-monitor',
@@ -502,7 +522,7 @@ k8s_resource(
 local_resource(
     'nic-metadata-stub',
     cmd='./inject-nic-metadata-stub.sh',
-    resource_deps=['platform-connectors', 'labeler'],
+    resource_deps=['platform-connectors', 'nvidia-labeler'],
     allow_parallel=True,
 )
 
@@ -544,9 +564,12 @@ k8s_resource(
     resource_deps=[datastore_resource, 'platform-connector-deployment' if use_pc_deployment else 'platform-connectors']
 )
 
+# The node-drainer pod mounts the drain template, so the ConfigMap is applied with the node-drainer
+# Deployment. node-drainer also checks at startup that the DrainRequest CRD exists.
 k8s_resource(
     'node-drainer',
-    resource_deps=[datastore_resource]
+    objects=['drain-template:configmap:nvsentinel'],
+    resource_deps=[datastore_resource, 'drain-request-crd']
 )
 
 k8s_resource(
@@ -568,10 +591,6 @@ k8s_resource(
         'pod-ready:stage',
     ],
     resource_deps=['kwok']
-)
-k8s_resource(
-    workload='gpu-health-monitor-dcgm-3.x',
-    pod_readiness='ignore'
 )
 k8s_resource(
     workload='syslog-health-monitor-kata',

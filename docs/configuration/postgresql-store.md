@@ -101,6 +101,35 @@ The example values file ships `postgresPassword: "changeme"`, so that a first in
 
 For the connection of the modules, set `global.datastore.credentialsFromSecret.name` to a Secret that defines `DATASTORE_PASSWORD`. Do not put the password in values. For the full credential model, refer to [External Datastore](../external-datastore.md).
 
+## Health event retention
+
+MongoDB deletes health events after `collectionExpirySeconds`, 30 days by default. PostgreSQL has no TTL, so by default the `health_events` table keeps every event for the life of the cluster. To delete events older than a retention, set `global.datastore.healthEventsCleanup.retention`:
+
+```yaml
+global:
+  datastore:
+    healthEventsCleanup:
+      retention: "720h"     # 30 days, the MongoDB default
+      # interval: "1h"      # how often a cleanup runs
+      # batchSize: 10000    # expired events examined per transaction
+      # maxBatches: 100     # batches per run
+```
+
+The chart passes these to the components as `DATASTORE_HEALTH_EVENTS_RETENTION`, `DATASTORE_HEALTH_EVENTS_CLEANUP_INTERVAL`, `DATASTORE_HEALTH_EVENTS_CLEANUP_BATCH_SIZE` and `DATASTORE_HEALTH_EVENTS_CLEANUP_MAX_BATCHES`. A component reads them when it starts.
+
+- Retention is off by default. The value is a Go duration: `720h` is valid, `30d` is not. The minimum is `168h` (7 days), the window of health-events-analyzer's default `MultipleRemediations` rule, and the interval must be at least `1m`. An invalid value logs a warning and leaves retention off; it never stops a component.
+- As with the MongoDB TTL, an event expires by the time it was stored. The cleanup keeps three kinds of expired events:
+  - the event of a drain in progress (`healtheventstatus.userpodsevictionstatus.status` is `InProgress`). It stays until the drain ends, so a node-drainer restart can resume it;
+  - the `UnQuarantined` and `Cancelled` events of a node whose kept drain started before them. node-drainer's cold start needs them to cancel that drain;
+  - the `Quarantined` and `AlreadyQuarantined` events of a node whose quarantine has not ended (no later `UnQuarantined` or `Cancelled` event), while that node has any event newer than the retention. fault-remediation's pending remediations are such events. A quarantined node that is deleted gets no end event, so its events expire one retention after its last event.
+
+  When the events of a quarantine session are gone, fault-quarantine reads the node's state label to tell whether the node was drained before it runs the post-remediation validation (see [Validation](validation.md)). Choose a retention longer than the longest window of your health-events-analyzer rules.
+- The components that open the store run the cleanup: fault-quarantine, node-drainer, fault-remediation and health-events-analyzer. An advisory lock keeps it to one run at a time. Each batch examines the next `batchSize` expired events in insert order, kept or not, and deletes those that are not kept. A run examines at most `batchSize` × `maxBatches` events, and the next run continues where it stopped, so a large backlog, or many kept events, drains over several runs. A run that reaches the newest expired event starts the next one at the oldest again.
+- The deletes are not kept in `datastore_changelog`, and they send no `NOTIFY`, so a batch does not flood the change stream watchers. No component acts on a delete, and the changelog has no cleanup yet ([#2170](https://github.com/NVIDIA/NVSentinel/issues/2170)).
+- Each batch runs with a `lock_timeout` of 5 seconds and a `statement_timeout` of 60 seconds. A batch that waits on a row lock ends the run, and the next run tries again.
+- The first run builds two indexes with `CREATE INDEX CONCURRENTLY`, so they do not block writes: `idx_health_events_quarantine_ends` and `idx_health_events_node_created`. They keep the check for open quarantines fast on a node with many events. The builds hold the setup lock, so a component that starts meanwhile waits for them before it sets the tables up; while a component is setting up, the builds wait for the next run. If a build fails, the next run drops the invalid index and builds it again.
+- New events reuse the space of deleted ones, but the table file does not shrink. To return the space of a large backlog to the operating system, use `pg_repack`, or `VACUUM FULL health_events` in a maintenance window (it locks the table).
+
 ## Verify after install
 
 ```bash

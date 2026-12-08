@@ -100,6 +100,10 @@ type TomlConfig struct {
 	// from global.partialRemediationEntityTypes, which holds the default. An ImpactedEntityScope must name
 	// one of its entity types. Validation fails without the key; an empty table configures no entity type.
 	PartialRemediationEntityTypes model.PartialRemediationEntityTypes `toml:"partialRemediationEntityTypes"`
+
+	// RuleSets selects events whose remediation stops. Startup validates the list and
+	// then rejects it while the remediation decision does not use it yet.
+	RuleSets []RemediationRuleSet `toml:"ruleSets"`
 }
 
 // ErrPartialRemediationEntityTypesMissing means the configuration has no partialRemediationEntityTypes key.

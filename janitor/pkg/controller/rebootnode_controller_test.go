@@ -491,6 +491,9 @@ var _ = Describe("RebootNode Controller", func() {
 
 			// Verify completion
 			Expect(updatedRebootNode.Status.CompletionTime).NotTo(BeNil())
+
+			// fault-remediation reads the completion condition, so it must report the failure too
+			expectRebootCompletionCondition(updatedRebootNode, metav1.ConditionFalse, "Failed")
 		})
 	})
 
@@ -686,6 +689,7 @@ var _ = Describe("RebootNode Controller", func() {
 			var updated janitordgxcnvidiacomv1alpha1.RebootNode
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: testRebootNode.Name}, &updated)).To(Succeed())
 			Expect(updated.Status.CompletionTime).NotTo(BeNil())
+			expectRebootCompletionCondition(updated, metav1.ConditionFalse, "NodeInService")
 		})
 
 		It("should reboot a cordoned node", func() {
@@ -695,6 +699,12 @@ var _ = Describe("RebootNode Controller", func() {
 			signalSent := reconcileOnce()
 			Expect(signalSent).NotTo(BeNil())
 			Expect(signalSent.Status).To(Equal(metav1.ConditionTrue))
+
+			// The reboot is in progress: the request is not complete and not failed
+			var updated janitordgxcnvidiacomv1alpha1.RebootNode
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: testRebootNode.Name}, &updated)).To(Succeed())
+			Expect(updated.Status.CompletionTime).To(BeNil())
+			expectRebootCompletionCondition(updated, metav1.ConditionUnknown, janitordgxcnvidiacomv1alpha1.ConditionReasonInitializing)
 		})
 
 		It("should reboot a node that NVSentinel quarantined without a cordon", func() {
@@ -844,4 +854,22 @@ func findCondition(conditions []metav1.Condition, conditionType string) *metav1.
 		}
 	}
 	return nil
+}
+
+// expectRebootCompletionCondition checks both spellings of the completion condition: NodeReady, which
+// fault-remediation reads by default, and RebootCompleted.
+func expectRebootCompletionCondition(
+	rebootNode janitordgxcnvidiacomv1alpha1.RebootNode, status metav1.ConditionStatus, reason string,
+) {
+	GinkgoHelper()
+
+	for _, conditionType := range []string{
+		janitordgxcnvidiacomv1alpha1.RebootNodeConditionNodeReady,
+		janitordgxcnvidiacomv1alpha1.RebootNodeConditionRebootCompleted,
+	} {
+		condition := findCondition(rebootNode.Status.Conditions, conditionType)
+		Expect(condition).NotTo(BeNil(), conditionType)
+		Expect(condition.Status).To(Equal(status), conditionType)
+		Expect(condition.Reason).To(Equal(reason), conditionType)
+	}
 }

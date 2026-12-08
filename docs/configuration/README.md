@@ -22,9 +22,9 @@ This value sets the shell image for the helper init containers that NVSentinel m
 
 - `fix-audit-log-permissions` sets the ownership of the audit log directory.
 - `fix-cert-permissions` copies the PostgreSQL client certificates with the permissions that the client needs.
-- `fix-state-permissions` hands the NIC health monitor's state directory to UID 65532.
+- `fix-state-permissions` hands the state directory of the NIC health monitor and of the NVHV health monitor to UID 65532.
 
-A module runs the first two init containers only when [audit logging](../audit-logging.md) is enabled or when a client certificate is mounted. The NIC health monitor always runs `fix-state-permissions`.
+A module runs the first two init containers only when [audit logging](../audit-logging.md) is enabled or when a client certificate is mounted. The NIC and NVHV health monitors always run `fix-state-permissions`.
 
 ```yaml
 global:
@@ -107,7 +107,7 @@ When you enable the flag, the chart makes these changes:
 
 Every node must boot with IPv6 enabled. On a node with `ipv6.disable=1`, the GPU health monitor cannot bind `::`, and it crash-loops.
 
-The flag does not change the charts that NVSentinel does not ship. On an IPv6 cluster, the DCGM host engine of the GPU Operator binds `0.0.0.0` by default. Then the labeler sets no DCGM version label, and the GPU health monitor schedules no pods. Set the bind address in the GPU Operator chart:
+The flag does not change the charts that NVSentinel does not ship. On an IPv6 cluster, the DCGM host engine of the GPU Operator binds `0.0.0.0` by default. Then `nvidia-labeler` sets no DCGM version label, and the GPU health monitor schedules no pods. Set the bind address in the GPU Operator chart:
 
 ```yaml
 dcgm:
@@ -189,8 +189,8 @@ A pod can preempt another pod only when its own priority is higher. Thus, on a s
 
 Assign a priority class to prevent this. The two values use the same split as the node-scheduling values above:
 
-- `priorityClassName` covers the node-level agents: the health monitor, metadata collector and nic-health-monitor DaemonSets, the preflight image cache, and platform-connectors.
-- `systemPriorityClassName` covers the control-plane components, for example labeler, health-events-analyzer, fault-quarantine and node-drainer.
+- `priorityClassName` covers the node-level agents: the health monitor, metadata collector, nic-health-monitor and nvhv-health-monitor DaemonSets, the preflight image cache, and platform-connectors.
+- `systemPriorityClassName` covers the control-plane components, for example labeler, nvidia-labeler, health-events-analyzer, fault-quarantine and node-drainer.
 
 Both values apply only to the components that NVSentinel's own charts render. The datastore needs its own key. See [Scope](#scope-nvsentinel-components-only) below.
 
@@ -253,9 +253,9 @@ global:
 
 This value sets the SELinux options for the pods that share host directories and do not run privileged:
 
-- platform-connectors, syslog-health-monitor and nic-health-monitor.
+- platform-connectors, gpu-health-monitor, syslog-health-monitor, nic-health-monitor, nvhv-health-monitor and pod-device-mapper. In `embedded-mode`, gpu-health-monitor runs privileged and does not need this value.
 - The modules that publish through the platform-connector socket: csp-health-monitor, health-events-analyzer, kubernetes-object-monitor, lifecycle-manager, nvcre-certification-monitor and slurm-drain-monitor.
-- When `global.auditLogging.enabled` is `true`, the modules that write audit logs to `/var/log/nvsentinel` on the node: fault-quarantine, fault-remediation, janitor, janitor-provider, labeler, node-drainer and the platform-connector Deployment.
+- When `global.auditLogging.enabled` is `true`, the modules that write audit logs to `/var/log/nvsentinel` on the node: fault-quarantine, fault-remediation, janitor, janitor-provider, labeler, nvidia-labeler, node-drainer and the platform-connector Deployment.
 
 Privileged pods already run as `spc_t`.
 
@@ -264,7 +264,9 @@ global:
   seLinuxOptions: {}   # default: nothing rendered
 ```
 
-On some SELinux-enforcing nodes, the container runtime applies SELinux labels. On those nodes, these pods run as `container_t`, and SELinux denies them access to the shared host paths. Then platform-connectors cannot create `/var/run/nvsentinel.sock`, the modules cannot reach it, and the audit log directory cannot be prepared, so no monitor can publish health events. The denial for the socket clients is a `dontaudit` rule, so it does not appear in the audit log. This applies to RKE2 with SELinux support. The RPM install of RKE2 enables this support by default on SUSE Linux Enterprise Server 16 and RHEL. On those nodes, set:
+On some SELinux-enforcing nodes, the container runtime applies SELinux labels. On those nodes, these pods run as `container_t`, and SELinux denies them access to the shared host paths. Then platform-connectors cannot create `/var/run/nvsentinel.sock`, the modules cannot reach it, and the audit log directory cannot be prepared, so no monitor can publish health events. Also, the pod-device-mapper pods cannot reach the kubelet PodResources socket, and they exit. They then do not write the `dgxc.nvidia.com/devices` annotation that partial drains need. The denials for the socket clients and for the pod-device-mapper pods are `dontaudit` rules, so they do not appear in the audit log.
+
+RKE2 with SELinux support applies SELinux labels to containers. The RPM install of RKE2 enables this support by default on SUSE Linux Enterprise Server 16 and RHEL. On those nodes, set:
 
 ```yaml
 global:
@@ -340,7 +342,7 @@ global:
 
 ### Kubernetes Datastore CRDs
 
-This value installs the `HealthEvent` custom resource definition that the Kubernetes datastore backend uses. If you run that backend instead of MongoDB or PostgreSQL, enable it. Do not enable it in other cases.
+This value installs the `HealthEvent` custom resource definition that the Kubernetes datastore backend uses. The value also installs the `NodeHealth` custom resource definition, `nodehealths.healthevents.dgxc.nvidia.com`. If you run that backend instead of MongoDB or PostgreSQL, enable it. Do not enable it in other cases.
 
 ```yaml
 global:
@@ -358,9 +360,15 @@ nodeConditionCleanup:
   deprecatedConditions: []
   # - "OldConditionType1"
   # - "OldConditionType2"
+  image:
+    repository: docker.io/alpine/k8s
+    tag: "1.37.2"
+    pullPolicy: IfNotPresent
 ```
 
 The hook runs as a Helm `post-upgrade` job. Thus, with Helm, it acts on an upgrade, not on a new installation. With Argo CD, the hook runs after every sync (`argocd.argoproj.io/hook: PostSync`), including the first sync. While `deprecatedConditions` is empty, the hook does nothing. List only the conditions that you are sure are retired. If you delete a live condition, the node loses its current health state until the monitor writes the condition again.
+
+If you mirror images into a private registry, change `image`. The hook runs its script with `/bin/bash`, so a replacement image needs `bash`, `kubectl`, `jq`, `awk`, `grep`, `wc`, `tr` and `sleep`, and images for every node architecture you run. The hook runs as UID 65534 with a read-only root filesystem and all capabilities dropped.
 
 ### PodMonitor
 
@@ -401,7 +409,7 @@ Several modules expose the same Kubernetes settings. These settings behave the s
 | `logLevel` | All | `debug`, `info`, `warn`, or `error` |
 | `nodeSelector`, `tolerations`, `affinity` | All | Pod placement. `global.nodeSelector` and `global.systemNodeSelector` set the defaults. See [Node Scheduling](#node-scheduling) |
 | `livenessProbe`, `readinessProbe` | `gpu-health-monitor`, `janitor-provider`, `preflight` | Standard Kubernetes probe fields. If a component starts slowly on a loaded node, increase `initialDelaySeconds`. The janitor chart has these keys but does not apply them. See [Inactive Values](./janitor.md#inactive-values) |
-| `updateStrategy` | The DaemonSets: `gpu-health-monitor`, `metadata-collector`, `nic-health-monitor`, `syslog-health-monitor` | Rolling update behavior, same shape as [Platform Connectors Update Strategy](#platform-connectors-update-strategy) |
+| `updateStrategy` | The DaemonSets: `gpu-health-monitor`, `metadata-collector`, `nic-health-monitor`, `nvhv-health-monitor`, `syslog-health-monitor` | Rolling update behavior, same shape as [Platform Connectors Update Strategy](#platform-connectors-update-strategy) |
 | `extraEnv` | `janitor`, `janitor-provider`, `lifecycle-manager`, `metadata-collector` | Extra environment variables on the module container, as a standard `env` list |
 | `podSecurityContext`, `containerSecurityContext`, `securityContext` | `incluster-file-server`, `preflight` | Pod-level and container-level security context. The defaults run as non-root with a read-only root filesystem. Make them less strict only for a documented need. The `janitor` and `lifecycle-manager` charts have these keys but do not apply them |
 | `clientCertMountPath` | `csp-health-monitor`, `fault-quarantine`, `fault-remediation`, `health-events-analyzer`, `node-drainer` | Mount path of the datastore client certificate. It must match the path for which the datastore chart issues certificates |
@@ -416,6 +424,7 @@ The dedicated guide of each module documents its additional configuration option
 - [CSP Health Monitor](./csp-health-monitor.md)
 - [Kubernetes Object Monitor](./kubernetes-object-monitor.md)
 - [NVCRE Certification Monitor](./nvcre-certification-monitor.md)
+- [NVHV Health Monitor](./nvhv-health-monitor.md)
 - [Platform Connectors](./platform-connectors.md)
 - [Metadata Collector](./metadata-collector.md)
 - [Labeler](./labeler.md)

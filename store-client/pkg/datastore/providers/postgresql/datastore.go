@@ -39,6 +39,7 @@ import (
 type PostgreSQLDataStore struct {
 	db               *sql.DB
 	cleaner          *changelogCleaner
+	eventsCleaner    *healthEventsCleaner
 	connString       string // Connection string for creating LISTEN connections
 	healthEventStore datastore.HealthEventStore
 	// metricsRegisterer is where change stream metrics are registered; nil means the default
@@ -113,6 +114,7 @@ func newPostgreSQLStore(
 	}
 	store.healthEventStore = NewPostgreSQLHealthEventStore(db)
 	store.cleaner = startChangelogCleaner(ctx, db, config.Options)
+	store.eventsCleaner = startHealthEventsCleaner(ctx, db, config.Options)
 
 	slog.Info("Successfully connected to PostgreSQL database", "host", config.Connection.Host)
 
@@ -156,14 +158,22 @@ func (p *PostgreSQLDataStore) HealthEventStore() datastore.HealthEventStore {
 	return p.healthEventStore
 }
 
+// NodeStore returns ErrNodeStoreUnsupported from each method until PostgreSQL implements NodeStore.
+func (p *PostgreSQLDataStore) NodeStore(datastore.Consumer) datastore.NodeStore {
+	return datastore.UnsupportedNodeStore{}
+}
+
 // Ping tests the database connection
 func (p *PostgreSQLDataStore) Ping(ctx context.Context) error {
 	return p.db.PingContext(ctx)
 }
 
-// Close closes the database connection
+// Close closes the database connection. The pool is closed even when the health events
+// cleaner does not stop in time: closing the pool waits for its query in progress.
 func (p *PostgreSQLDataStore) Close(ctx context.Context) error {
-	return p.cleaner.closePool(ctx, p.db)
+	stopErr := p.eventsCleaner.stop(ctx)
+
+	return errors.Join(stopErr, p.cleaner.closePool(ctx, p.db))
 }
 
 // Provider returns the provider type
@@ -548,6 +558,12 @@ func createChangeTriggers(ctx context.Context, db *sql.DB) error {
 		DECLARE
 			changelog_id BIGINT;
 		BEGIN
+			-- The health events retention deletes in batches of up to 10,000 rows. No consumer
+			-- acts on a delete, and a NOTIFY for each would overflow the watchers.
+			IF TG_OP = 'DELETE' AND TG_TABLE_NAME = 'health_events'
+				AND current_setting('nvsentinel.health_events_cleanup', true) = 'on' THEN
+				RETURN OLD;
+			END IF;
 			IF TG_OP = 'DELETE' THEN
 				INSERT INTO datastore_changelog (table_name, record_id, operation, old_values)
 				VALUES (TG_TABLE_NAME, OLD.id, TG_OP, to_jsonb(OLD))

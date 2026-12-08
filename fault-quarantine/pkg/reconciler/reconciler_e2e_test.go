@@ -1980,6 +1980,282 @@ func TestE2E_ValidationRequestCreatedWhenEventDrained(t *testing.T) {
 		"nvsentinel-state label should be removed")
 }
 
+func TestE2E_ValidationRequestCreatedWhenEarlierEventNoLongerInStore(t *testing.T) {
+	ctx, cancel := context.WithTimeout(e2eTestContext, 20*time.Second)
+	defer cancel()
+
+	nodeName := "e2e-validation-expired-" + generateShortTestID()
+	createE2ETestNode(ctx, t, nodeName, nil, nil, nil, false)
+	defer func() {
+		_ = e2eTestClient.CoreV1().Nodes().Delete(ctx, nodeName, metav1.DeleteOptions{})
+	}()
+
+	t.Cleanup(func() {
+		_ = e2eTestDynamicClient.Resource(validationRequestGVR).DeleteCollection(
+			context.Background(), metav1.DeleteOptions{}, metav1.ListOptions{})
+	})
+
+	tomlConfig := config.TomlConfig{
+		LabelPrefix: "k8s.nvidia.com/",
+		RuleSets: []config.QuarantineRuleSet{
+			{
+				Enabled: true, Name: "gpu-xid-critical", Version: "1",
+				Match: config.Match{Any: []config.Rule{
+					{Kind: "HealthEvent", Expression: "event.checkName == 'GpuXidError' && event.isFatal == true"},
+				}},
+				Taint:  config.Taint{Key: "nvidia.com/gpu-xid-error", Value: "true", Effect: "NoSchedule"},
+				Cordon: config.Cordon{ShouldCordon: true},
+			},
+			{
+				Enabled: true, Name: "gpu-memory-critical", Version: "1",
+				Match: config.Match{Any: []config.Rule{
+					{Kind: "HealthEvent", Expression: "event.checkName == 'GpuMemoryError' && event.isFatal == true"},
+				}},
+				Taint:  config.Taint{Key: "nvidia.com/gpu-memory-error", Value: "true", Effect: "NoSchedule"},
+				Cordon: config.Cordon{ShouldCordon: true},
+			},
+		},
+		Validation: validationConfig([]config.ValidationRuleSet{
+			{
+				Enabled: true, Name: "dcgm-diag", Version: "1",
+				Match: config.Match{Any: []config.Rule{
+					{Kind: "HealthEvent", Expression: "event.checkName == 'GpuXidError'"},
+				}},
+				Tests: []string{"dcgm-diag-test"},
+			},
+			{
+				Enabled: true, Name: "dcgm-diag-memory", Version: "1",
+				Match: config.Match{Any: []config.Rule{
+					{Kind: "HealthEvent", Expression: "event.checkName == 'GpuMemoryError'"},
+				}},
+				Tests: []string{"dcgm-diag-test"},
+			},
+		}),
+	}
+
+	expiredEventID := generateTestID()
+	drainedEventID := generateTestID()
+
+	// The first event of the quarantine is no longer in the store. The second one completed a full drain.
+	_, mockWatcher, _, _ := setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{
+		TomlConfig: tomlConfig,
+		HealthEventStore: &mockHealthEventStore{
+			findHealthEventsByQueryFn: func(_ context.Context,
+				builder datastore.QueryBuilder) ([]datastore.HealthEventWithStatus, error) {
+				_, args := builder.ToSQL()
+				require.Len(t, args, 1, "expected a single-argument _id query")
+
+				if id, _ := args[0].(string); id != drainedEventID {
+					return nil, nil
+				}
+
+				return []datastore.HealthEventWithStatus{{
+					HealthEvent: &protos.HealthEvent{Id: drainedEventID},
+					HealthEventStatus: datastore.HealthEventStatus{
+						UserPodsEvictionStatus: datastore.OperationStatus{Status: datastore.StatusSucceeded},
+					},
+				}}, nil
+			},
+		},
+	})
+
+	mockWatcher.EventsChan <- &TestEvent{Data: createHealthEventBSON(
+		expiredEventID, nodeName, "GpuXidError", false, true,
+		[]*protos.Entity{{EntityType: "GPU", EntityValue: "0"}}, model.StatusInProgress,
+	)}
+	require.Eventually(t, func() bool {
+		node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+		return err == nil && node.Spec.Unschedulable
+	}, eventuallyTimeout, eventuallyPollInterval, "Node should be quarantined")
+
+	mockWatcher.EventsChan <- &TestEvent{Data: createHealthEventBSON(
+		drainedEventID, nodeName, "GpuMemoryError", false, true,
+		[]*protos.Entity{{EntityType: "GPU", EntityValue: "1"}}, model.StatusInProgress,
+	)}
+	require.Eventually(t, func() bool {
+		node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+		if err != nil {
+			return false
+		}
+
+		var validationEvents []json.RawMessage
+		if err := json.Unmarshal([]byte(node.Annotations[common.QuarantineValidationHealthEventAnnotationKey]),
+			&validationEvents); err != nil {
+			return false
+		}
+
+		return len(validationEvents) == 2
+	}, eventuallyTimeout, eventuallyPollInterval, "Both events should be in the validation session")
+
+	t.Log("Recover both GPUs")
+	mockWatcher.EventsChan <- &TestEvent{Data: createHealthEventBSON(
+		generateTestID(), nodeName, "GpuXidError", true, false,
+		[]*protos.Entity{{EntityType: "GPU", EntityValue: "0"}}, model.StatusInProgress,
+	)}
+	mockWatcher.EventsChan <- &TestEvent{Data: createHealthEventBSON(
+		generateTestID(), nodeName, "GpuMemoryError", true, false,
+		[]*protos.Entity{{EntityType: "GPU", EntityValue: "1"}}, model.StatusInProgress,
+	)}
+
+	t.Log("Verify the drained event still starts the validation")
+	require.Eventually(t, func() bool {
+		return len(listValidationRequestTests(ctx, t, nodeName)) == 1
+	}, eventuallyTimeout, eventuallyPollInterval, "A ValidationRequest should be created")
+	assert.ElementsMatch(t, []string{"dcgm-diag-test"}, listValidationRequestTests(ctx, t, nodeName)[0])
+
+	node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.True(t, node.Spec.Unschedulable, "Node should stay unschedulable pending validation")
+}
+
+// When no event of the quarantine session is left in the store, as after the MongoDB TTL or the
+// PostgreSQL retention deleted them, nothing in the store shows whether the node was drained. The
+// node's state label decides: a node whose drain finished is validated, and stays unschedulable
+// until the tests pass; a node still draining is not, so the tests do not run next to its pods.
+// The label counts only when it can show a full drain: not with partial drain enabled, and not
+// when an event of the session skipped its drain, as node-drainer sets drain-succeeded then too.
+func TestE2E_ValidationWhenNoEventIsLeftInStoreFollowsTheNodeState(t *testing.T) {
+	for _, tt := range []struct {
+		name                string
+		state               statemanager.NVSentinelStateLabelValue
+		partialDrainEnabled bool
+		skipDrain           bool
+		validated           bool
+	}{
+		{name: "drain finished", state: statemanager.DrainSucceededLabelValue, validated: true},
+		{name: "remediation failed after the drain", state: statemanager.RemediationFailedLabelValue, validated: true},
+		{name: "still draining", state: statemanager.DrainingLabelValue},
+		{name: "drain failed", state: statemanager.DrainFailedLabelValue},
+		{name: "partial drain enabled", state: statemanager.DrainSucceededLabelValue, partialDrainEnabled: true},
+		{name: "an event skipped its drain", state: statemanager.DrainSucceededLabelValue, skipDrain: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(e2eTestContext, 20*time.Second)
+			defer cancel()
+
+			nodeName := "e2e-validation-all-expired-" + generateShortTestID()
+			createE2ETestNode(ctx, t, nodeName, nil, nil, nil, false)
+			defer func() {
+				_ = e2eTestClient.CoreV1().Nodes().Delete(ctx, nodeName, metav1.DeleteOptions{})
+			}()
+
+			t.Cleanup(func() {
+				_ = e2eTestDynamicClient.Resource(validationRequestGVR).DeleteCollection(
+					context.Background(), metav1.DeleteOptions{}, metav1.ListOptions{})
+			})
+
+			tomlConfig := config.TomlConfig{
+				LabelPrefix: "k8s.nvidia.com/",
+				RuleSets: []config.QuarantineRuleSet{
+					{
+						Enabled: true, Name: "gpu-xid-critical", Version: "1",
+						Match: config.Match{Any: []config.Rule{
+							{Kind: "HealthEvent", Expression: "event.checkName == 'GpuXidError' && event.isFatal == true"},
+						}},
+						Taint:  config.Taint{Key: "nvidia.com/gpu-xid-error", Value: "true", Effect: "NoSchedule"},
+						Cordon: config.Cordon{ShouldCordon: true},
+					},
+				},
+				Validation: validationConfig([]config.ValidationRuleSet{
+					{
+						Enabled: true, Name: "dcgm-diag", Version: "1",
+						Match: config.Match{Any: []config.Rule{
+							{Kind: "HealthEvent", Expression: "event.checkName == 'GpuXidError'"},
+						}},
+						Tests: []string{"dcgm-diag-test"},
+					},
+				}),
+			}
+
+			tomlConfig.Validation.PartialDrainEnabled = tt.partialDrainEnabled
+
+			r, mockWatcher, getStatus, _ := setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{
+				TomlConfig: tomlConfig,
+				HealthEventStore: &mockHealthEventStore{
+					findHealthEventsByQueryFn: func(_ context.Context,
+						builder datastore.QueryBuilder) ([]datastore.HealthEventWithStatus, error) {
+						_, args := builder.ToSQL()
+						require.Len(t, args, 1, "expected a single-argument _id query")
+
+						return nil, nil
+					},
+				},
+			})
+
+			unhealthyBSON := createHealthEventBSON(
+				generateTestID(), nodeName, "GpuXidError", false, true,
+				[]*protos.Entity{{EntityType: "GPU", EntityValue: "0"}}, model.StatusInProgress,
+			)
+			if tt.skipDrain {
+				unhealthyBSON["fullDocument"].(datastore.Event)["healthevent"].(datastore.Event)["drainoverrides"] =
+					datastore.Event{"skip": true}
+			}
+
+			mockWatcher.EventsChan <- &TestEvent{Data: unhealthyBSON}
+			require.Eventually(t, func() bool {
+				node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+				return err == nil && node.Spec.Unschedulable &&
+					node.Annotations[common.QuarantineValidationHealthEventAnnotationKey] != ""
+			}, eventuallyTimeout, eventuallyPollInterval, "Node should be quarantined with a validation annotation")
+
+			if tt.skipDrain {
+				node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+				require.NoError(t, err)
+				require.Contains(t, node.Annotations[common.QuarantineValidationHealthEventAnnotationKey],
+					`"drainOverrides":{"skip":true}`, "the session records that the event skipped its drain")
+			}
+
+			t.Logf("node-drainer and fault-remediation move the node to %s", tt.state)
+			require.Eventually(t, func() bool {
+				node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+				if err != nil {
+					return false
+				}
+
+				node.Labels[statemanager.NVSentinelStateLabelKey] = string(tt.state)
+				_, err = e2eTestClient.CoreV1().Nodes().Update(ctx, node, metav1.UpdateOptions{})
+
+				return err == nil
+			}, eventuallyTimeout, eventuallyPollInterval, "The node state label should be set")
+			require.Eventually(t, func() bool {
+				node, err := r.k8sClient.NodeInformer.GetNode(nodeName)
+				return err == nil && node.Labels[statemanager.NVSentinelStateLabelKey] == string(tt.state)
+			}, eventuallyTimeout, eventuallyPollInterval, "fault-quarantine's node cache should show the state")
+
+			healthyEventID := generateTestID()
+			mockWatcher.EventsChan <- &TestEvent{Data: createHealthEventBSON(
+				healthyEventID, nodeName, "GpuXidError", true, false,
+				[]*protos.Entity{{EntityType: "GPU", EntityValue: "0"}}, model.StatusInProgress,
+			)}
+
+			if tt.validated {
+				t.Log("Verify the healthy event starts the validation")
+				require.Eventually(t, func() bool {
+					return len(listValidationRequestTests(ctx, t, nodeName)) == 1
+				}, eventuallyTimeout, eventuallyPollInterval, "A ValidationRequest should be created")
+				assert.ElementsMatch(t, []string{"dcgm-diag-test"}, listValidationRequestTests(ctx, t, nodeName)[0])
+
+				require.Eventually(t, func() bool {
+					return getStatus(healthyEventID) != nil
+				}, statusCheckTimeout, statusCheckPollInterval, "The healthy event should be processed")
+
+				node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+				require.NoError(t, err)
+				assert.True(t, node.Spec.Unschedulable, "Node should stay unschedulable pending validation")
+
+				return
+			}
+
+			t.Log("Verify the node is uncordoned without a validation")
+			require.Eventually(t, func() bool {
+				node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+				return err == nil && !node.Spec.Unschedulable
+			}, eventuallyTimeout, eventuallyPollInterval, "Node should be uncordoned")
+			assert.Empty(t, listValidationRequestTests(ctx, t, nodeName))
+		})
+	}
+}
+
 func TestE2E_ValidationRequestCreationKeepsTaints(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -8805,7 +9081,9 @@ func TestE2E_ManualUntaintAnnotationCleanup(t *testing.T) {
 	}, eventuallyTimeout, eventuallyPollInterval, "Manual untaint annotation should be removed, FQ annotations added with taint applied")
 }
 
-// TestE2E_ReplacedGPUsUncordonNode: a node whose GPUs were replaced (same slots, new UUIDs) is uncordoned.
+// TestE2E_ReplacedGPUsUncordonNode: a node whose GPUs were replaced (same slots, new UUIDs) stays
+// cordoned for healthy events of the new GPUs, and is uncordoned by healthy events that name the
+// entities of the replaced GPUs.
 func TestE2E_ReplacedGPUsUncordonNode(t *testing.T) {
 	ctx, cancel := context.WithTimeout(e2eTestContext, 30*time.Second)
 	defer cancel()
@@ -8864,11 +9142,24 @@ func TestE2E_ReplacedGPUsUncordonNode(t *testing.T) {
 		}, eventuallyTimeout, eventuallyPollInterval, "GPU %d should be tracked", i)
 	}
 
-	t.Log("Replace the GPUs: same index and PCI address, new UUIDs")
+	t.Log("Replace the GPUs: the new GPUs report healthy in the same slots")
 	for i := 0; i < 4; i++ {
 		mockWatcher.EventsChan <- &TestEvent{Data: createHealthEventBSON(
 			generateTestID(), nodeName, "GpuNvlinkWatch", true, false,
 			slot(i, fmt.Sprintf("GPU-new%d", i)), model.StatusInProgress,
+		)}
+	}
+
+	require.Never(t, func() bool {
+		node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+		return err == nil && !node.Spec.Unschedulable
+	}, neverTimeout, eventuallyPollInterval, "healthy events of the new GPUs must not uncordon the node")
+
+	t.Log("The monitor sends healthy events with the entities of the replaced GPUs")
+	for i := 0; i < 4; i++ {
+		mockWatcher.EventsChan <- &TestEvent{Data: createHealthEventBSON(
+			generateTestID(), nodeName, "GpuNvlinkWatch", true, false,
+			slot(i, fmt.Sprintf("GPU-old%d", i)), model.StatusInProgress,
 		)}
 
 		remaining := 12 - 3*(i+1)
@@ -8886,4 +9177,99 @@ func TestE2E_ReplacedGPUsUncordonNode(t *testing.T) {
 			return m.Count() == remaining
 		}, eventuallyTimeout, eventuallyPollInterval, "GPU %d: old UUID keys should be cleared", i)
 	}
+}
+
+// TestE2E_StaleRecoveryAfterIndexShift_KeepsNodeCordoned: GPU 0 falls off the bus, and GPU 1 and GPU 2,
+// still faulty, move to indices 0 and 1. The healthy events for their old entities do not remove the
+// current fault, so the node stays cordoned until GPU 2 recovers.
+func TestE2E_StaleRecoveryAfterIndexShift_KeepsNodeCordoned(t *testing.T) {
+	ctx, cancel := context.WithTimeout(e2eTestContext, 30*time.Second)
+	defer cancel()
+
+	nodeName := "e2e-index-shift-" + generateShortTestID()
+	createE2ETestNode(ctx, t, nodeName, nil, nil, nil, false)
+	defer func() {
+		_ = e2eTestClient.CoreV1().Nodes().Delete(ctx, nodeName, metav1.DeleteOptions{})
+	}()
+
+	tomlConfig := config.TomlConfig{
+		LabelPrefix: "k8s.nvidia.com/",
+		RuleSets: []config.QuarantineRuleSet{
+			{
+				Enabled:  true,
+				Name:     "gpu-nvlink",
+				Version:  "1",
+				Priority: 10,
+				Match: config.Match{
+					Any: []config.Rule{
+						{Kind: "HealthEvent", Expression: "event.checkName == 'GpuNvlinkWatch' && event.isFatal == true"},
+					},
+				},
+				Taint:  config.Taint{Key: "nvidia.com/gpu-nvlink", Value: "true", Effect: "NoSchedule"},
+				Cordon: config.Cordon{ShouldCordon: true},
+			},
+		},
+	}
+
+	_, mockWatcher, _, _ := setupE2EReconciler(t, ctx, tomlConfig, nil)
+
+	gpu := func(idx, pci, uuid string) []*protos.Entity {
+		return []*protos.Entity{
+			{EntityType: "GPU", EntityValue: idx},
+			{EntityType: "PCI", EntityValue: pci},
+			{EntityType: "GPU_UUID", EntityValue: uuid},
+		}
+	}
+
+	send := func(healthy bool, entities []*protos.Entity) {
+		mockWatcher.EventsChan <- &TestEvent{Data: createHealthEventBSON(
+			generateTestID(), nodeName, "GpuNvlinkWatch", healthy, !healthy, entities, model.StatusInProgress,
+		)}
+	}
+
+	trackedKeys := func() int {
+		node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+		if err != nil {
+			return -1
+		}
+
+		var m healthEventsAnnotation.HealthEventsAnnotationMap
+		if err := json.Unmarshal([]byte(node.Annotations[common.QuarantineHealthEventAnnotationKey]), &m); err != nil {
+			return -1
+		}
+
+		return m.Count()
+	}
+
+	t.Log("GPU 2 faults at index 2")
+	send(false, gpu("2", "0000:06:00", "GPU-2"))
+	require.Eventually(t, func() bool { return trackedKeys() == 3 }, eventuallyTimeout, eventuallyPollInterval)
+
+	t.Log("After the reboot GPU 2 is at index 1 and still faulty")
+	send(false, gpu("1", "0000:06:00", "GPU-2"))
+	require.Eventually(t, func() bool { return trackedKeys() == 4 }, eventuallyTimeout, eventuallyPollInterval)
+
+	t.Log("Healthy events for the old entities of GPU 1 and GPU 2")
+	send(true, gpu("1", "0000:05:00", "GPU-1"))
+	send(true, gpu("2", "0000:06:00", "GPU-2"))
+
+	// The old and the current fault share the PCI and UUID keys. Which fault owns them after the
+	// annotation round trip depends on the order of the stored events, so the old fault's healthy
+	// event removes either only GPU:2 (3 keys left) or GPU:2, PCI and UUID (1 key left). In both
+	// cases the current fault keeps at least its GPU:1 key.
+	require.Eventually(t, func() bool {
+		n := trackedKeys()
+		return n == 1 || n == 3
+	}, eventuallyTimeout, eventuallyPollInterval, "the old fault's healthy event should be processed")
+	require.Never(t, func() bool {
+		node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+		return err == nil && !node.Spec.Unschedulable
+	}, neverTimeout, eventuallyPollInterval, "node must stay cordoned while GPU 2 is faulty")
+
+	t.Log("GPU 2 recovers at its current index")
+	send(true, gpu("1", "0000:06:00", "GPU-2"))
+	require.Eventually(t, func() bool {
+		node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+		return err == nil && !node.Spec.Unschedulable && node.Annotations[common.QuarantineHealthEventAnnotationKey] == ""
+	}, eventuallyTimeout, eventuallyPollInterval, "node should be uncordoned after GPU 2 recovers")
 }

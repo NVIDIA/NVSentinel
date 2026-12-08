@@ -77,6 +77,21 @@ GPU_ATTRIBUTES_UNSUPPORTED_MESSAGE = (
 )
 
 
+def _normalize_pci_address(pci: str) -> str:
+    """Return a PCI address in the format of the GPU metadata file.
+
+    DCGM reports the bus ID with an 8-digit domain, such as 00000000:1A:00.0.
+    metadata-collector writes a 4-digit domain in lowercase, such as 0000:1a:00.0,
+    and the health events have always used that form, so a GPU keeps the same PCI
+    entity. This is the rule of normalizePCIAddress in metadata-collector.
+    """
+    parts = pci.split(":")
+    if len(parts) != 3:
+        return pci.lower()
+    domain, bus, device_function = parts
+    return f"{domain[-4:].lower()}:{bus.lower()}:{device_function.lower()}"
+
+
 def _identifier_text(value: object) -> str:
     """Return a DCGM identifier as text, or an empty string when DCGM has no value.
 
@@ -91,6 +106,19 @@ def _identifier_text(value: object) -> str:
     if text.startswith("<<<") and ">>>" in text:
         return ""
     return text
+
+
+def _gpu_identity_field_ids() -> tuple[int, int] | None:
+    """The DCGM field IDs of the GPU UUID and PCI bus ID, or None when the bindings lack them.
+
+    DCGM 4.7 renamed both fields and kept the old names only as deprecated aliases,
+    while DCGM 4.5 and older have only the old names, so the new name is looked up first.
+    """
+    uuid_field = _first_defined(dcgm_fields, "DCGM_FI_DEV_GPU_UUID", "DCGM_FI_DEV_UUID")
+    pci_field = _first_defined(dcgm_fields, "DCGM_FI_DEV_PCI_BUS_ID", "DCGM_FI_DEV_PCI_BUSID")
+    if uuid_field is None or pci_field is None:
+        return None
+    return uuid_field, pci_field
 
 
 def _normalize_version(version: str) -> str:
@@ -124,17 +152,9 @@ def _read_node_uptime_seconds() -> float:
 def _run_dcgm_server(port: int, bind_address: str) -> None:
     """Expose the embedded hostengine over TCP for local DCGM clients.
 
-    DCGM 4.x ships dcgmServerRun in its Python bindings. DCGM 3.3.7 exports
-    the same dcgmEngineRun API but does not include that Python wrapper.
+    DCGM 4.x ships dcgmServerRun in its Python bindings.
     """
-    server_run = getattr(dcgm_agent, "dcgmServerRun", None)
-    if server_run is not None:
-        server_run(port, bind_address, DCGM_CONNECTION_TYPE_TCP)
-        return
-
-    fn = dcgm_agent.dcgmFP("dcgmEngineRun")
-    ret = fn(port, bind_address.encode("utf-8"), DCGM_CONNECTION_TYPE_TCP)
-    dcgm_structs._dcgmCheckReturn(ret)
+    dcgm_agent.dcgmServerRun(port, bind_address, DCGM_CONNECTION_TYPE_TCP)
 
 
 # Registry of DCGM field monitors, keyed by config key.
@@ -446,6 +466,9 @@ class DCGMWatcher:
         self._uptime_limit_max_uptime_seconds = limit_hours * 3600
         # The vBIOS version of each GPU, or "" when DCGM did not return it.
         self._gpu_vbios: dict[int, str] = {}
+        # The UUID and PCI bus ID of each GPU from the DCGM fields, kept for the connection.
+        # None until DCGM reports both for every GPU.
+        self._gpu_identities: dict[int, types.GpuIdentity] | None = None
         self._gpu_vbios_retry_at = 0.0
         self._uptime_limit_unevaluated: tuple[int, ...] = ()
         if self._uptime_limit_enabled:
@@ -1062,6 +1085,70 @@ class DCGMWatcher:
             next_timestamp,
         )
 
+    def _read_gpu_identities(
+        self,
+        dcgm_handle: pydcgm.DcgmHandle,
+        dcgm_group: pydcgm.DcgmGroup,
+        gpu_ids: list[int],
+    ) -> None:
+        """Read the UUID and PCI bus ID of each GPU from the watched DCGM fields.
+
+        The identities are set once every GPU has both values, and kept for the
+        connection; until then they stay None, so the processor uses the GPU
+        metadata file for its events and compares the inventory later.
+        """
+        identity_fields = _gpu_identity_field_ids()
+        if not identity_fields or self._field_group is None or not gpu_ids:
+            return
+        if self._gpu_identities is not None and all(gpu in self._gpu_identities for gpu in gpu_ids):
+            return
+        uuid_field, pci_field = identity_fields
+        values: dict[int, dict[int, str]] = {}
+
+        # Match DCGM's field-value enumeration callback signature.
+        def collect(
+            entity_group: int,
+            entity_id: int,
+            raw_values: "ctypes._Pointer[dcgm_structs.c_dcgmFieldValue_v1]",
+            count: int,
+            _: int | None,
+        ) -> int:
+            if entity_group != dcgm_fields.DCGM_FE_GPU:
+                return 0
+            for index in range(count):
+                raw = raw_values[index]
+                if raw.fieldId in identity_fields and raw.status == 0:
+                    text = _identifier_text(raw.value.str)
+                    if text:
+                        values.setdefault(entity_id, {})[raw.fieldId] = text
+            return 0
+
+        try:
+            with metrics.dcgm_api_latency.labels("get_gpu_identities").time():
+                dcgm_agent.dcgmGetValuesSince_v2(
+                    dcgm_handle.handle,
+                    dcgm_group.GetId(),
+                    self._field_group.fieldGroupId,
+                    0,
+                    dcgm_agent.dcgmFieldValueEntityEnumeration_f(collect),
+                    None,
+                )
+        except Exception as e:
+            log.warning("Cannot read the GPU identities from DCGM; trying again on the next poll: %s", e)
+            metrics.dcgm_api_failures.labels("get_gpu_identities").inc()
+            return
+
+        identities = {
+            gpu: types.GpuIdentity(
+                uuid=values.get(gpu, {}).get(uuid_field, ""),
+                pci=_normalize_pci_address(values.get(gpu, {}).get(pci_field, "")),
+            )
+            for gpu in gpu_ids
+        }
+        if all(identity.uuid and identity.pci for identity in identities.values()):
+            self._gpu_identities = identities
+            log.info("GPU identities from DCGM: %s", identities)
+
     def _read_thermal_margin_samples(
         self, dcgm_handle: pydcgm.DcgmHandle, dcgm_group: pydcgm.DcgmGroup
     ) -> dict[int, ThermalMarginSample]:
@@ -1439,6 +1526,7 @@ class DCGMWatcher:
         self._field_group = None
         self._thermal_since_timestamp = 0
         self._power_brake_since_timestamp = 0
+        self._gpu_identities = None
         try:
             with metrics.dcgm_api_latency.labels("group_health_set").time():
                 health_mask = dcgm_structs.DCGM_HEALTH_WATCH_ALL & ~DCGM_CONNECTX_HEALTH_WATCH_BIT
@@ -1471,6 +1559,18 @@ class DCGMWatcher:
                     f"{brake_monitor.field_id} (clocks event reasons) for {brake_monitor.watch_name}"
                 )
 
+            # The UUID and PCI bus ID of each GPU, read as fields: the device attribute
+            # request fails when the hostengine is older than the DCGM client.
+            identity_fields = _gpu_identity_field_ids()
+            if identity_fields:
+                watched_fields.extend(identity_fields)
+                watched_descriptions.append(f"{', '.join(map(str, identity_fields))} (GPU UUID, PCI bus ID)")
+            else:
+                log.warning(
+                    "The DCGM bindings define no GPU UUID or PCI bus ID field; "
+                    "health events use the identities in the GPU metadata file"
+                )
+
             if watched_fields:
                 # Field-group names must be unique across all clients of the hostengine.
                 # _delete_stale_groups deleted the field group of a stale connection.
@@ -1492,6 +1592,12 @@ class DCGMWatcher:
                     "; ".join(watched_descriptions),
                     self._poll_interval_seconds,
                 )
+                if identity_fields:
+                    # Sample the fields now, so the first poll has the GPU identities.
+                    try:
+                        dcgm_agent.dcgmUpdateAllFields(dcgm_handle.handle, 1)
+                    except Exception as e:
+                        log.warning("Cannot update the DCGM fields now; GPU identities follow on a later poll: %s", e)
 
             return dcgm_group, gpu_ids, switch_ids, gpu_serials
         except Exception as e:
@@ -1642,10 +1748,17 @@ class DCGMWatcher:
                             if uptime_details is not None:
                                 health_status[types.UPTIME_LIMIT_WATCH_NAME] = uptime_details
                             self._suppress_configured_error_codes(health_status)
+                            with self._probe("dcgm_gpu_identities"):
+                                self._read_gpu_identities(dcgm_handle, dcgm_group, gpu_ids)
                             log.debug("Publish DCGM health checks")
                             self._fire_callback_funcs(
                                 types.CallbackInterface.health_event_occurred.__name__,
-                                [health_status, gpu_ids, switch_ids],
+                                [
+                                    health_status,
+                                    gpu_ids,
+                                    switch_ids,
+                                    None if self._gpu_identities is None else dict(self._gpu_identities),
+                                ],
                             )
         finally:
             # Stop the watchdog before teardown cleanup. A slow Shutdown() during

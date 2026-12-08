@@ -139,6 +139,7 @@ jobs:
           - component: kubernetes-object-monitor
           - component: nvcre-certification-monitor
           - component: nic-health-monitor
+          - component: nvhv-health-monitor
           - component: slurm-drain-monitor
           - component: gpu-health-monitor
             install_dcgm: 'true'
@@ -206,6 +207,7 @@ jobs:
           - health-events-analyzer
           - fault-quarantine
           - labeler
+          - nvidia-labeler
           - metadata-collector
           - pod-device-mapper
           - node-drainer
@@ -235,6 +237,41 @@ jobs:
             ${{ matrix.component }}/coverage.xml
             ${{ matrix.component }}/coverage.txt
             ${{ matrix.component }}/report.xml
+
+  # The PostgreSQL cleaners' integration tests are the only tests that run their delete SQL against
+  # PostgreSQL. They need a disposable database and the integration build tag.
+  store-client-postgres-integration-test:
+    if: github.repository == 'nvidia/nvsentinel'
+    runs-on: linux-amd64-cpu16
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: nvsentinel-test
+          POSTGRES_DB: nvsentinel_test
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Setup build environment
+        uses: ./.github/actions/setup-ci-env
+
+      - name: Download Go modules
+        working-directory: store-client
+        run: ${{ github.workspace }}/scripts/retry.sh go mod download
+
+      - name: Run PostgreSQL integration tests
+        working-directory: store-client
+        env:
+          NVSENTINEL_TEST_POSTGRES_DSN: host=127.0.0.1 port=5432 user=postgres password=nvsentinel-test dbname=nvsentinel_test sslmode=disable
+        run: go test -race -count=1 -tags integration -run '_Integration_' -v ./pkg/datastore/providers/postgresql/
 
   plugins-lint-test:
     if: github.repository == 'nvidia/nvsentinel'
