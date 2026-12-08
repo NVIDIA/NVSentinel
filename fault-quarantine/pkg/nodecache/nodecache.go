@@ -117,6 +117,7 @@ func (k *Keys) addOperational(cfg config.TomlConfig, operational Operational) {
 	if cfg.Validation.Enabled {
 		k.inner.AddAnnotation(annotationutil.ValidationSessionKey)
 	}
+
 	for _, key := range common.QuarantineAnnotationKeys {
 		k.inner.AddAnnotation(key)
 	}

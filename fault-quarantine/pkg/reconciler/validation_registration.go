@@ -60,11 +60,11 @@ func (r *Reconciler) watchValidationRegistration(ctx context.Context,
 
 		queue.Add(node.Name)
 	}
+
 	_, err := r.k8sClient.NodeInformer.GetInformer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    observe,
 		UpdateFunc: func(_, next any) { observe(next) },
 	})
-
 	if err != nil {
 		queue.ShutDown()
 		return err
@@ -124,6 +124,7 @@ func (r *Reconciler) finishObservedSession(ctx context.Context, node *corev1.Nod
 	store datastore.HealthEventStore, db client.DatabaseClient) error {
 	quarantine := node.Annotations[common.QuarantineHealthEventAnnotationKey]
 	validationSources := node.Annotations[common.QuarantineValidationHealthEventAnnotationKey]
+
 	recoveryID, hold, err := r.validationClient.ObserveRegisteredHandoff(ctx, node)
 	if err != nil || hold == nil {
 		return err
@@ -311,6 +312,7 @@ func (r *Reconciler) authorizeFinalRecovery(ctx context.Context, node *corev1.No
 	sources := annotations[common.QuarantineValidationHealthEventAnnotationKey]
 
 	id := event.GetId()
+
 	matches, err := resolvesCurrentQuarantine(q, sources, event, true)
 	if err != nil || !matches {
 		return pendingHandoff{}, errors.Join(common.ErrValidationHandoffPending, err)

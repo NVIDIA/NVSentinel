@@ -204,6 +204,27 @@ func (r *Reconciler) SetReadinessChecker(checker *server.DatastoreReadinessCheck
 	r.readinessChecker = checker
 }
 
+func (r *Reconciler) startNodeInformer(ctx context.Context) error {
+	r.SetupNodeInformerCallbacks()
+
+	slog.InfoContext(ctx, "Starting node informer")
+
+	go func() {
+		if err := r.k8sClient.NodeInformer.Run(ctx.Done()); err != nil {
+			slog.ErrorContext(ctx, "Node informer failed", "error", err)
+		}
+	}()
+
+	// Wait for the informer cache to sync before proceeding
+	if !r.k8sClient.NodeInformer.WaitForSync(ctx) {
+		return fmt.Errorf("failed to sync NodeInformer cache")
+	}
+
+	slog.InfoContext(ctx, "Node informer started and synced")
+
+	return nil
+}
+
 func (r *Reconciler) Start(ctx context.Context) error {
 	ds, err := datastore.NewDataStore(ctx, *r.config.DataStoreConfig)
 	if err != nil {
@@ -251,22 +272,9 @@ func (r *Reconciler) Start(ctx context.Context) error {
 	eventWatcher.SetHealthEventStore(ds.HealthEventStore(), ds.Provider())
 	r.eventWatcher = eventWatcher
 
-	r.SetupNodeInformerCallbacks()
-
-	slog.InfoContext(ctx, "Starting node informer")
-
-	go func() {
-		if err := r.k8sClient.NodeInformer.Run(ctx.Done()); err != nil {
-			slog.ErrorContext(ctx, "Node informer failed", "error", err)
-		}
-	}()
-
-	// Wait for the informer cache to sync before proceeding
-	if !r.k8sClient.NodeInformer.WaitForSync(ctx) {
-		return fmt.Errorf("failed to sync NodeInformer cache")
+	if err := r.startNodeInformer(ctx); err != nil {
+		return err
 	}
-
-	slog.InfoContext(ctx, "Node informer started and synced")
 
 	ruleSetEvals, rulesetsConfig, err := r.prepareEventProcessing(ctx, ds)
 	if err != nil {
@@ -2329,29 +2337,9 @@ func (r *Reconciler) createValidationRequestIfRequested(ctx context.Context, eve
 		return false, nil, nil
 	}
 
-	raw := annotations[common.ValidationHandoffKey]
-
-	var admitted string
-
-	if raw != "" && r.validationClient.UsesNativeRequest() {
-		state, err := readHandoff(raw)
-		if err != nil {
-			return false, nil, err
-		}
-
-		admitted = state.Session // The drain check preceded the durable authorization.
-	}
-
-	tests, session, err := r.validationClient.FetchValidationTestsFromQuarantineSession(
-		ctx, event.NodeName, annotations[common.QuarantineValidationHealthEventAnnotationKey], admitted)
-	if err != nil {
-		return false, nil, fmt.Errorf("failed to aggregate validation session for node %s: %w", event.NodeName, err)
-	}
-	if len(tests) == 0 {
-		if raw != "" {
-			return false, nil, common.ErrValidationHandoffPending
-		}
-		return false, nil, nil
+	tests, session, err := r.validationTestsForRecovery(ctx, event.NodeName, annotations)
+	if err != nil || len(tests) == 0 {
+		return false, nil, err
 	}
 
 	node, err := r.getNode(ctx, event.NodeName)
@@ -2359,46 +2347,78 @@ func (r *Reconciler) createValidationRequestIfRequested(ctx context.Context, eve
 		return false, nil, err
 	}
 
-	anchor, expected := event.GetId(), ""
-
 	var state pendingHandoff
 	if r.validationClient.UsesNativeRequest() && !r.config.DryRun {
 		state, err = r.authorizeFinalRecovery(ctx, node, annotations, session, event)
 		if err != nil {
 			return false, nil, err
 		}
-
-		anchor, expected = state.IDs[0], state.encode()
 	}
 
-	var guard informer.NodeCleanupGuard
-
-	if expected != "" && !state.Creating {
-		var id string
-
-		id, guard, err = r.validationClient.ObserveRegisteredHandoff(ctx, node)
-		if err != nil || guard == nil || id != anchor {
-			return false, nil, errors.Join(common.ErrValidationHandoffPending, err)
-		}
-	} else {
-		traceID := tracing.TraceIDFromMetadata(event.GetMetadata())
-		spanID := tracing.SpanIDFromSpan(tracing.SpanFromContext(ctx))
-
-		var persisted bool
-
-		guard, persisted, err = r.validationClient.CreateValidationRequest(ctx, node, tests, session, traceID, spanID, anchor)
-		if persisted && state.Creating {
-			var confirmErr error
-
-			expected, confirmErr = r.recordPersistedRequest(ctx, node, state)
-			err = errors.Join(err, confirmErr)
-		}
-		if err != nil {
-			return false, nil, err
-		}
+	guard, expected, err := r.createOrObserveValidation(ctx, node, event, tests, session, state)
+	if err != nil {
+		return false, nil, err
 	}
 
 	return true, quarantineHandoffGuard(guard, annotations[common.QuarantineHealthEventAnnotationKey], expected), nil
+}
+
+func (r *Reconciler) validationTestsForRecovery(ctx context.Context, nodeName string,
+	annotations map[string]string) ([]string, string, error) {
+	raw := annotations[common.ValidationHandoffKey]
+
+	var admitted string
+
+	if raw != "" && r.validationClient.UsesNativeRequest() {
+		state, err := readHandoff(raw)
+		if err != nil {
+			return nil, "", err
+		}
+
+		admitted = state.Session // The drain check preceded the durable authorization.
+	}
+
+	tests, session, err := r.validationClient.FetchValidationTestsFromQuarantineSession(
+		ctx, nodeName, annotations[common.QuarantineValidationHealthEventAnnotationKey], admitted)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to aggregate validation session for node %s: %w", nodeName, err)
+	}
+
+	if len(tests) == 0 && raw != "" {
+		return nil, "", common.ErrValidationHandoffPending
+	}
+
+	return tests, session, nil
+}
+
+func (r *Reconciler) createOrObserveValidation(ctx context.Context, node *corev1.Node, event *protos.HealthEvent,
+	tests []string, session string, state pendingHandoff) (informer.NodeCleanupGuard, string, error) {
+	anchor, expected := event.GetId(), ""
+	if len(state.IDs) != 0 {
+		anchor, expected = state.IDs[0], state.encode()
+	}
+
+	if expected != "" && !state.Creating {
+		id, guard, err := r.validationClient.ObserveRegisteredHandoff(ctx, node)
+		if err != nil || guard == nil || id != anchor {
+			return nil, "", errors.Join(common.ErrValidationHandoffPending, err)
+		}
+
+		return guard, expected, nil
+	}
+
+	traceID := tracing.TraceIDFromMetadata(event.GetMetadata())
+	spanID := tracing.SpanIDFromSpan(tracing.SpanFromContext(ctx))
+
+	guard, persisted, err := r.validationClient.CreateValidationRequest(ctx, node, tests, session, traceID, spanID, anchor)
+	if persisted && state.Creating {
+		var confirmErr error
+
+		expected, confirmErr = r.recordPersistedRequest(ctx, node, state)
+		err = errors.Join(err, confirmErr)
+	}
+
+	return guard, expected, err
 }
 
 func quarantineHandoffGuard(guard informer.NodeCleanupGuard, expected, handoff string) informer.NodeCleanupGuard {
