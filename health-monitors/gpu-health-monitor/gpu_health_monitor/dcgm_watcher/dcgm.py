@@ -77,6 +77,17 @@ GPU_ATTRIBUTES_UNSUPPORTED_MESSAGE = (
 )
 
 
+def _incident_severity(health: int) -> types.HealthStatus | None:
+    """Map the DCGM health result of an incident to a HealthStatus, or None if unknown.
+
+    An unknown result then matches only plain SuppressedErrorCodes entries.
+    """
+    try:
+        return types.HealthStatus(int(health))
+    except (TypeError, ValueError):
+        return None
+
+
 def _normalize_pci_address(pci: str) -> str:
     """Return a PCI address in the format of the GPU metadata file.
 
@@ -398,6 +409,12 @@ class DCGMWatcher:
         self._suppressed_error_codes = frozenset(config.suppressed_error_codes or ())
         if self._suppressed_error_codes:
             log.info(f"Suppressing DCGM incidents for error codes: {sorted(self._suppressed_error_codes)}")
+        self._suppressed_error_code_severities = frozenset(config.suppressed_error_code_severities or ())
+        if self._suppressed_error_code_severities:
+            log.info(
+                "Suppressing DCGM health check incidents for error codes at one severity: "
+                f"{sorted(f'{code}:{severity.name}' for code, severity in self._suppressed_error_code_severities)}"
+            )
         thermal_margin_supported = "gputemplimitmonitoringenabled" in DCGM_FIELDS_MONITORING
         self._thermal_margin_enabled = config.thermal_margin_enabled and thermal_margin_supported
         if config.thermal_margin_enabled and not thermal_margin_supported:
@@ -573,13 +590,28 @@ class DCGMWatcher:
             health_status[system_name] = types.HealthDetails(status=types.HealthStatus.PASS, entity_failures={})
         return health_status
 
-    def _is_suppressed_error_code(self, watch_name: str, gpu_id: int, error_code: str) -> bool:
-        if error_code not in self._suppressed_error_codes:
+    def _is_suppressed_error_code(
+        self,
+        watch_name: str,
+        gpu_id: int,
+        error_code: str,
+        severity: types.HealthStatus | None = None,
+    ) -> bool:
+        """Report whether an incident matches SuppressedErrorCodes.
+
+        A plain entry matches every severity. A CODE:SEVERITY entry matches only an
+        incident reported at that severity, so callers without a DCGM severity (the
+        field watches) pass None and match plain entries only.
+        """
+        if error_code not in self._suppressed_error_codes and (
+            severity is None or (error_code, severity) not in self._suppressed_error_code_severities
+        ):
             return False
 
         log.debug(
             f"Suppressing incident for watch={watch_name} entity={gpu_id} "
-            f"error_code={error_code}: high-frequency non-actionable event"
+            f"error_code={error_code} severity={severity.name if severity else 'any'}: "
+            "high-frequency non-actionable event"
         )
         metrics.dcgm_health_check_suppressed_incidents.labels(error_code).inc()
         return True
@@ -983,7 +1015,9 @@ class DCGMWatcher:
                 ):
                     continue
 
-                if self._is_suppressed_error_code(watch_name, entity_id, error_code):
+                if self._is_suppressed_error_code(
+                    watch_name, entity_id, error_code, _incident_severity(incident.health)
+                ):
                     continue
 
                 # Evaluated after suppression: a suppressed incident is not an

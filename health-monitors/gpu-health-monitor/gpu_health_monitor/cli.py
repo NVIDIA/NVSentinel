@@ -22,7 +22,7 @@ from threading import Event, Thread
 from gpu_health_monitor.healthz import start_server as start_health_server
 import csv
 from .dcgm_watcher import dcgm
-from .dcgm_watcher.types import DCGMWatcherConfig, UPTIME_LIMIT_WATCH_NAME
+from .dcgm_watcher.types import DCGMWatcherConfig, HealthStatus, UPTIME_LIMIT_WATCH_NAME
 from .platform_connector import platform_connector
 from . import metrics
 from gpu_health_monitor.metadata import MetadataReader
@@ -57,6 +57,48 @@ def _parse_min_consecutive_polls(raw: str) -> dict[str, int]:
         thresholds[code] = int(polls)
 
     return thresholds
+
+
+SUPPRESSED_ERROR_CODE_SEVERITIES = {
+    "WARN": HealthStatus.WARN,
+    "FAIL": HealthStatus.FAIL,
+}
+
+
+def _parse_suppressed_error_codes(raw: str) -> tuple[frozenset[str], frozenset[tuple[str, HealthStatus]]]:
+    """Parse SuppressedErrorCodes into plain codes and (code, severity) pairs.
+
+    A plain entry such as ``DCGM_FR_CLOCKS_EVENT_POWER`` drops every incident with
+    that code. An entry with a severity suffix such as
+    ``DCGM_FR_NVLINK_ERROR_CRITICAL:WARN`` drops only the incidents that DCGM
+    reports at that severity. An unknown suffix refuses to start: skipping the
+    entry would report incidents the operator asked to drop, and treating it as a
+    plain code would drop incidents the operator asked to keep.
+    """
+    codes: set[str] = set()
+    severities: set[tuple[str, HealthStatus]] = set()
+
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+
+        code, separator, severity_name = entry.partition(":")
+        code = code.strip()
+        if not separator:
+            codes.add(code)
+            continue
+
+        severity = SUPPRESSED_ERROR_CODE_SEVERITIES.get(severity_name.strip().upper())
+        if not code or severity is None:
+            raise click.BadParameter(
+                f"invalid entry {entry!r}; expected CODE or CODE:SEVERITY with SEVERITY one of "
+                f"{', '.join(SUPPRESSED_ERROR_CODE_SEVERITIES)}",
+                param_hint="dcgmhealthcheck.SuppressedErrorCodes",
+            )
+        severities.add((code, severity))
+
+    return frozenset(codes), frozenset(severities)
 
 
 def _parse_version_list(raw: str) -> frozenset[str]:
@@ -350,6 +392,7 @@ def cli(
     store_only_checks = frozenset(store_only_checks)
 
     suppressed_error_codes = frozenset()
+    suppressed_error_code_severities: frozenset[tuple[str, HealthStatus]] = frozenset()
     connectivity_failure_escalation_threshold = 0
     health_check_min_consecutive_polls: dict[str, int] = {}
     connectivity_failure_threshold = 1
@@ -358,11 +401,16 @@ def cli(
     if config.has_section("dcgmhealthcheck"):
         health_check_config = config["dcgmhealthcheck"]
         suppressed_error_codes_raw = health_check_config.get("SuppressedErrorCodes", fallback="")
-        suppressed_error_codes = frozenset(
-            code.strip() for code in suppressed_error_codes_raw.split(",") if code.strip()
+        suppressed_error_codes, suppressed_error_code_severities = _parse_suppressed_error_codes(
+            suppressed_error_codes_raw
         )
         if suppressed_error_codes:
             log.info(f"DCGM error codes suppressed via config: {sorted(suppressed_error_codes)}")
+        if suppressed_error_code_severities:
+            log.info(
+                "DCGM error codes suppressed at one severity via config: "
+                f"{sorted(f'{code}:{severity.name}' for code, severity in suppressed_error_code_severities)}"
+            )
 
         connectivity_failure_escalation_threshold = health_check_config.getint(
             "ConnectivityFailureEscalationThreshold", fallback=0
@@ -474,6 +522,7 @@ def cli(
         thermal_margin_min_consecutive_polls=thermal_margin_min_consecutive_polls,
         dcgm_mode=dcgm_mode,
         suppressed_error_codes=suppressed_error_codes,
+        suppressed_error_code_severities=suppressed_error_code_severities,
         suppress_unbridged_pcie_nvlink_down=suppress_nvlink_down_unbridged_pcie,
         probe_deadline_seconds=probe_deadline_seconds,
         power_brake_enabled=power_brake_enabled,

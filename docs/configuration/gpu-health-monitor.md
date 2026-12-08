@@ -267,6 +267,8 @@ If you do not expect the IMEX daemon to be continuously available, keep this val
 
 This value is the list of DCGM error code names to suppress, as DCGM reports them (for example, `DCGM_FR_CLOCK_THROTTLE_POWER`). Suppression applies only to the listed error codes. The GPU Health Monitor still reports other incidents on the same health watch, for example other `GpuPowerWatch` error codes.
 
+An entry can also name a DCGM severity, as `CODE:WARN` or `CODE:FAIL`. Such an entry drops only the health check incidents that DCGM reports at that severity, and the GPU Health Monitor still reports the code at the other severity. An entry without a severity drops the code at every severity, as before. The severity is case-insensitive. Any other suffix stops the GPU Health Monitor at startup with a configuration error. The field watches of the GPU Health Monitor, for example `GpuThermalMarginWatch` and `GpuPowerBrakeWatch`, have no DCGM severity, so entries with a severity do not apply to them.
+
 The defaults include throttling. Of the errors that these two watches raise, throttling is the only one that tracks load and not a fault. It maps to `NONE`, so it produces only node events.
 
 | Watch | Suppressed | Still reported |
@@ -283,6 +285,23 @@ The cost is the same as in DCGM 4.7: a link with a truly high BER also produces 
 `DCGM_FR_NVLINK_ERROR_CRITICAL` (71) maps to `NONE`, because DCGM does not define a supported recovery and counter-clearing procedure for it. Both WARN and FAIL incidents produce health events that are unhealthy and non-fatal. The default quarantine policy does not cordon nodes for these health events. This applies to every incident with code 71, including other NVLink errors that share this code. Other error codes keep their configured actions.
 
 The suppression does not affect real power and cooling faults. Power faults arrive as `GPU_HW_POWER_BRAKE_VIOLATION` through [`GpuPowerBrakeWatch`](#hardware-power-brake-detection). Cooling faults arrive as `GPU_TEMP_HW_SLOWDOWN_VIOLATION` through `GpuThermalMarginWatch`. Both map to `CONTACT_SUPPORT`. The suppression also does not affect `DCGM_FR_THROTTLING_VIOLATION`, because this code comes only from `dcgmi diag` and not from these watches.
+
+### Example: Suppress one severity of a code
+
+On Blackwell, DCGM reports `DCGM_FR_NVLINK_ERROR_CRITICAL` (71) at WARN for a successful NVLink recovery, and at FAIL for a failed recovery and for NVLink error counters ([NVIDIA/DCGM#318](https://github.com/NVIDIA/DCGM/issues/318)). Use this configuration to drop the successful recoveries and keep the failures.
+
+```yaml
+gpu-health-monitor:
+  dcgmHealthCheck:
+    suppressedErrorCodes:
+      - DCGM_FR_CLOCK_THROTTLE_POWER
+      - DCGM_FR_CLOCKS_EVENT_POWER
+      - DCGM_FR_CLOCK_THROTTLE_THERMAL
+      - DCGM_FR_CLOCKS_EVENT_THERMAL
+      - DCGM_FR_NVLINK_EFFECTIVE_BER_THRESHOLD
+      - DCGM_FR_NVLINK_SYMBOL_BER_THRESHOLD
+      - DCGM_FR_NVLINK_ERROR_CRITICAL:WARN
+```
 
 ### Example: Disable suppression
 

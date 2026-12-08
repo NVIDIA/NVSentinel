@@ -77,15 +77,17 @@ class Incident:
     entityInfo: IncidentEntityInfo
 
 
-def incident(code: str, message: str, gpu_id: int = 0) -> Incident:
+def incident(code: str, message: str, gpu_id: int = 0, health: int | None = None) -> Incident:
     """Construct the DCGM incident shape without a GPU or DCGM host engine."""
-    return Incident(
-        system=dcgm_structs.DCGM_HEALTH_WATCH_NVLINK,
-        health=(
+    if health is None:
+        health = (
             dcgm_structs.DCGM_HEALTH_RESULT_WARN
             if code == "DCGM_FR_IMEX_UNHEALTHY"
             else dcgm_structs.DCGM_HEALTH_RESULT_FAIL
-        ),
+        )
+    return Incident(
+        system=dcgm_structs.DCGM_HEALTH_WATCH_NVLINK,
+        health=health,
         error=IncidentError(code=getattr(dcgm_errors, code), msg=message),
         entityInfo=IncidentEntityInfo(entityId=gpu_id, entityGroupId=dcgm_structs.DCGM_FE_GPU),
     )
@@ -327,6 +329,127 @@ def test_suppression_preserves_the_other_code(
     assert len(events) == 1 and list(events[0].errorCode) == [expected]
     assert events[0].message == expected
     assert events[0].recommendedAction == pb.RecommendedAction.Value(CODES[expected])
+
+
+SEVERITY_CODE = "DCGM_FR_FABRIC_PROBE_STATE"
+WARN = dcgm_structs.DCGM_HEALTH_RESULT_WARN
+FAIL = dcgm_structs.DCGM_HEALTH_RESULT_FAIL
+
+
+def severity_watcher(
+    codes: frozenset[str] = frozenset(),
+    severities: frozenset[tuple[str, dcgm.types.HealthStatus]] = frozenset(),
+) -> dcgm.DCGMWatcher:
+    return dcgm.DCGMWatcher(
+        config=dcgm.types.DCGMWatcherConfig(
+            addr="localhost:5555",
+            poll_interval_seconds=10,
+            dcgm_k8s_service_enabled=False,
+            suppressed_error_codes=codes,
+            suppressed_error_code_severities=severities,
+        ),
+        callbacks=[],
+    )
+
+
+@pytest.mark.parametrize("health", [WARN, FAIL], ids=["warn", "fail"])
+def test_plain_entry_suppresses_every_severity(health: int) -> None:
+    """An entry without a severity keeps today's meaning and drops the code at any severity."""
+    watcher = severity_watcher(codes=frozenset({SEVERITY_CODE}))
+
+    result = poll(watcher, [incident(SEVERITY_CODE, "fabric", health=health)])
+
+    assert result[WATCH].status == dcgm.types.HealthStatus.PASS
+    assert result[WATCH].entity_failures == {}
+
+
+@pytest.mark.parametrize(
+    ("suppressed", "dropped", "kept", "kept_status"),
+    [
+        (dcgm.types.HealthStatus.WARN, WARN, FAIL, dcgm.types.HealthStatus.FAIL),
+        (dcgm.types.HealthStatus.FAIL, FAIL, WARN, dcgm.types.HealthStatus.WARN),
+    ],
+    ids=["warn-entry", "fail-entry"],
+)
+def test_severity_entry_suppresses_only_that_severity(
+    suppressed: dcgm.types.HealthStatus, dropped: int, kept: int, kept_status: dcgm.types.HealthStatus
+) -> None:
+    """CODE:SEVERITY drops the incident at that severity and reports it at the other one."""
+    watcher = severity_watcher(severities=frozenset({(SEVERITY_CODE, suppressed)}))
+
+    dropped_result = poll(watcher, [incident(SEVERITY_CODE, "dropped", health=dropped)])
+    assert dropped_result[WATCH].status == dcgm.types.HealthStatus.PASS
+    assert dropped_result[WATCH].entity_failures == {}
+
+    kept_result = poll(watcher, [incident(SEVERITY_CODE, "kept", health=kept)])
+    assert kept_result[WATCH].status == kept_status
+    assert kept_result[WATCH].entity_failures == {0: [dcgm.types.ErrorDetails(code=SEVERITY_CODE, message="kept")]}
+
+
+def test_severity_entry_keeps_the_other_severity_in_the_same_poll() -> None:
+    """Within one poll, the WARN incident is dropped and the FAIL incident on the same GPU is kept."""
+    watcher = severity_watcher(severities=frozenset({(SEVERITY_CODE, dcgm.types.HealthStatus.WARN)}))
+
+    result = poll(
+        watcher,
+        [incident(SEVERITY_CODE, "recovered", health=WARN), incident(SEVERITY_CODE, "failed", health=FAIL)],
+    )
+
+    assert result[WATCH].status == dcgm.types.HealthStatus.FAIL
+    assert result[WATCH].entity_failures == {0: [dcgm.types.ErrorDetails(code=SEVERITY_CODE, message="failed")]}
+
+
+def test_unknown_incident_severity_matches_only_plain_entries() -> None:
+    """A health result outside WARN and FAIL cannot match a CODE:SEVERITY entry."""
+    assert dcgm._incident_severity(12345) is None
+    assert dcgm._incident_severity(WARN) == dcgm.types.HealthStatus.WARN
+
+    severity_only = severity_watcher(severities=frozenset({(SEVERITY_CODE, dcgm.types.HealthStatus.WARN)}))
+    assert not severity_only._is_suppressed_error_code(WATCH, 0, SEVERITY_CODE, None)
+
+    plain = severity_watcher(codes=frozenset({SEVERITY_CODE}))
+    assert plain._is_suppressed_error_code(WATCH, 0, SEVERITY_CODE, None)
+
+
+@pytest.mark.parametrize(
+    ("codes", "severities", "suppressed"),
+    [
+        (frozenset({"GPU_TEMP_HW_SLOWDOWN_VIOLATION"}), frozenset(), True),
+        (
+            frozenset(),
+            frozenset(
+                {
+                    ("GPU_TEMP_HW_SLOWDOWN_VIOLATION", dcgm.types.HealthStatus.WARN),
+                    ("GPU_TEMP_HW_SLOWDOWN_VIOLATION", dcgm.types.HealthStatus.FAIL),
+                }
+            ),
+            False,
+        ),
+    ],
+    ids=["plain-entry", "severity-entries"],
+)
+def test_field_watch_failures_ignore_severity_entries(
+    codes: frozenset[str],
+    severities: frozenset[tuple[str, dcgm.types.HealthStatus]],
+    suppressed: bool,
+) -> None:
+    """Field watch failures carry no DCGM severity, so only plain entries drop them."""
+    watcher = severity_watcher(codes=codes, severities=severities)
+    failure = dcgm.types.ErrorDetails(code="GPU_TEMP_HW_SLOWDOWN_VIOLATION", message="slowdown")
+    health = {
+        "GpuThermalMarginWatch": dcgm.types.HealthDetails(
+            status=dcgm.types.HealthStatus.FAIL, entity_failures={0: [failure]}
+        )
+    }
+
+    watcher._suppress_configured_error_codes(health)
+
+    if suppressed:
+        assert health["GpuThermalMarginWatch"].status == dcgm.types.HealthStatus.PASS
+        assert health["GpuThermalMarginWatch"].entity_failures == {}
+    else:
+        assert health["GpuThermalMarginWatch"].status == dcgm.types.HealthStatus.FAIL
+        assert health["GpuThermalMarginWatch"].entity_failures == {0: [failure]}
 
 
 def test_debounced_second_code_is_published_after_its_threshold(

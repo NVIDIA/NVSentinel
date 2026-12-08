@@ -26,7 +26,14 @@ from gpu_health_monitor import cli as cli_module
 import click
 import configparser
 
-from gpu_health_monitor.cli import UptimeLimitConfig, _parse_min_consecutive_polls, _parse_uptime_limit, cli
+from gpu_health_monitor.cli import (
+    UptimeLimitConfig,
+    _parse_min_consecutive_polls,
+    _parse_suppressed_error_codes,
+    _parse_uptime_limit,
+    cli,
+)
+from gpu_health_monitor.dcgm_watcher.types import HealthStatus
 
 # int.from_bytes(sha256(b"test-node").digest()[:8], "big") / 2**64, the share of
 # StaggerHours by which the node "test-node" reboots early.
@@ -75,6 +82,52 @@ class TestParseMinConsecutivePolls:
         assert _parse_min_consecutive_polls("DCGM_FR_NVLINK_DOWN=2,DCGM_FR_NVLINK_DOWN=5") == {"DCGM_FR_NVLINK_DOWN": 5}
 
 
+class TestParseSuppressedErrorCodes:
+    @pytest.mark.parametrize("raw", ["", "   ", ",", " , "])
+    def test_empty_value_suppresses_nothing(self, raw: str) -> None:
+        assert _parse_suppressed_error_codes(raw) == (frozenset(), frozenset())
+
+    def test_plain_entries_keep_their_meaning(self) -> None:
+        assert _parse_suppressed_error_codes(" DCGM_FR_CLOCKS_EVENT_POWER , DCGM_FR_CLOCKS_EVENT_THERMAL ") == (
+            frozenset({"DCGM_FR_CLOCKS_EVENT_POWER", "DCGM_FR_CLOCKS_EVENT_THERMAL"}),
+            frozenset(),
+        )
+
+    @pytest.mark.parametrize(
+        ("raw", "severity"),
+        [
+            ("DCGM_FR_NVLINK_ERROR_CRITICAL:WARN", HealthStatus.WARN),
+            ("DCGM_FR_NVLINK_ERROR_CRITICAL:FAIL", HealthStatus.FAIL),
+            (" DCGM_FR_NVLINK_ERROR_CRITICAL : warn ", HealthStatus.WARN),
+        ],
+    )
+    def test_severity_suffix_yields_a_pair(self, raw: str, severity: HealthStatus) -> None:
+        assert _parse_suppressed_error_codes(raw) == (
+            frozenset(),
+            frozenset({("DCGM_FR_NVLINK_ERROR_CRITICAL", severity)}),
+        )
+
+    def test_plain_and_suffixed_entries_mix(self) -> None:
+        assert _parse_suppressed_error_codes("DCGM_FR_CLOCKS_EVENT_POWER,DCGM_FR_NVLINK_ERROR_CRITICAL:WARN") == (
+            frozenset({"DCGM_FR_CLOCKS_EVENT_POWER"}),
+            frozenset({("DCGM_FR_NVLINK_ERROR_CRITICAL", HealthStatus.WARN)}),
+        )
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "DCGM_FR_NVLINK_ERROR_CRITICAL:PASS",  # not a suppressible severity
+            "DCGM_FR_NVLINK_ERROR_CRITICAL:CRITICAL",  # unknown severity
+            "DCGM_FR_NVLINK_ERROR_CRITICAL:",  # empty severity
+            ":WARN",  # no code
+            "DCGM_FR_CLOCKS_EVENT_POWER,DCGM_FR_NVLINK_ERROR_CRITICAL:WRN",  # one bad entry among good ones
+        ],
+    )
+    def test_bad_suffix_refuses_to_start(self, raw: str) -> None:
+        with pytest.raises(click.BadParameter, match="SuppressedErrorCodes|CODE:SEVERITY"):
+            _parse_suppressed_error_codes(raw)
+
+
 @pytest.mark.parametrize("custom_settings", [False, True], ids=["defaults", "configured"])
 def test_cli_passes_configuration_to_watcher_and_processor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, custom_settings: bool
@@ -100,7 +153,7 @@ def test_cli_passes_configuration_to_watcher_and_processor(
             "gputemplimitmonitoringenabled=true\ngputemplimitstoreonly=true\ngputemplimitminconsecutivepolls=5\n"
             "gpupowerbrakemonitoringenabled=true\ngpupowerbrakeminconsecutivepolls=4\n"
             "[dcgmhealthcheck]\nImexMonitoringEnabled=true\n"
-            "SuppressedErrorCodes=DCGM_FR_CONTAINED_ERROR\n"
+            "SuppressedErrorCodes=DCGM_FR_CONTAINED_ERROR,DCGM_FR_NVLINK_ERROR_CRITICAL:WARN\n"
             "MinConsecutivePolls=DCGM_FR_NVLINK_DOWN=3\n"
             "ConnectivityFailureEscalationThreshold=9\n"
             "[dcgmconnectivity]\nFailureThreshold=4\nSuccessThreshold=2\n"
@@ -172,6 +225,9 @@ def test_cli_passes_configuration_to_watcher_and_processor(
     assert watcher._suppress_unbridged_pcie_nvlink_down is custom_settings
     assert watcher._suppressed_error_codes == (
         frozenset({"DCGM_FR_CONTAINED_ERROR"}) if custom_settings else frozenset()
+    )
+    assert watcher._suppressed_error_code_severities == (
+        frozenset({("DCGM_FR_NVLINK_ERROR_CRITICAL", HealthStatus.WARN)}) if custom_settings else frozenset()
     )
     assert watcher._health_check_min_consecutive_polls == ({"DCGM_FR_NVLINK_DOWN": 3} if custom_settings else {})
     assert watcher._probe_watchdog._deadline_seconds == (23 if custom_settings else 51)

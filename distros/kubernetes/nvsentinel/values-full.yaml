@@ -1445,7 +1445,9 @@ gpu-health-monitor:
     # GPU_TEMP_HW_SLOWDOWN_VIOLATION). Defaults include POWER/THERMAL watch
     # throttling, under both its canonical and deprecated alias names, and the
     # NVLink BER codes that DCGM 4.7.0 removed because they failed healthy GPUs.
-    # Set to [] to report all codes.
+    # Set to [] to report all codes. A native DCGM code can add a severity, as
+    # CODE:WARN or CODE:FAIL, to drop only the health check incidents at that
+    # severity. An entry without a severity drops the code at every severity.
     suppressedErrorCodes:
       - DCGM_FR_CLOCK_THROTTLE_POWER
       - DCGM_FR_CLOCKS_EVENT_POWER
