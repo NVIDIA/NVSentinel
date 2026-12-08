@@ -349,3 +349,11 @@ class TestParseUptimeLimit:
         uptime_limit = _parse_uptime_limit(_uptime_config("[uptimelimit]\nEnabled=false\nStaggerHours=-1\n"))
 
         assert uptime_limit.enabled is False
+
+
+def test_enabled_field_watches_name_the_watches_the_platform_connector_holds() -> None:
+    from gpu_health_monitor.platform_connector.platform_connector import GPU_ONLY_FIELD_HEALTH_WATCHES
+
+    assert cli_module._enabled_field_watches(True, True, True) == GPU_ONLY_FIELD_HEALTH_WATCHES
+    assert cli_module._enabled_field_watches(True, False, False) == {"DCGM_HEALTH_WATCH_THERMAL_MARGIN"}
+    assert cli_module._enabled_field_watches(False, False, False) == frozenset()

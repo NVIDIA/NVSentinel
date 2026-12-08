@@ -190,7 +190,7 @@ func TestNodeHealth_StaleResourceVersion_Conflicts(t *testing.T) {
 	assert.True(t, apierrors.IsConflict(err), "delete with a stale resourceVersion, got %v", err)
 }
 
-// The CRD rejects a write that lowers or removes spec.seq, a session or a reportAgainUpTo. So a restore
+// The CRD rejects a write that lowers or removes spec.seq, a session, a reportAgainUpTo or endedUpTo. So a restore
 // through the API server cannot write older numbers over newer ones.
 func TestNodeHealth_CELRules_RejectLowerOrRemovedNumbers(t *testing.T) {
 	// withSections creates an object with each section of status. Its spec.seq is at or above each
@@ -203,7 +203,7 @@ func TestNodeHealth_CELRules_RejectLowerOrRemovedNumbers(t *testing.T) {
 		require.NoError(t, k8sClient.Update(t.Context(), nh))
 
 		nh.Status = v1alpha1.NodeHealthStatus{
-			FaultQuarantine:  &v1alpha1.FaultQuarantineStatus{Session: 5, ReportAgainUpTo: 5},
+			FaultQuarantine:  &v1alpha1.FaultQuarantineStatus{Session: 5, ReportAgainUpTo: 5, EndedUpTo: 5},
 			NodeDrainer:      &v1alpha1.NodeDrainerStatus{Session: 5, ReportAgainUpTo: 5},
 			FaultRemediation: &v1alpha1.FaultRemediationStatus{Session: 5, ReportAgainUpTo: 5},
 		}
@@ -219,12 +219,19 @@ func TestNodeHealth_CELRules_RejectLowerOrRemovedNumbers(t *testing.T) {
 	}{
 		{name: "raise every number", valid: true, change: func(s *v1alpha1.NodeHealthStatus) {
 			s.FaultQuarantine.Session, s.NodeDrainer.ReportAgainUpTo, s.FaultRemediation.Session = 6, 6, 6
+			s.FaultQuarantine.EndedUpTo = 6
 		}},
 		{name: "lower faultQuarantine.session", change: func(s *v1alpha1.NodeHealthStatus) {
 			s.FaultQuarantine.Session = 4
 		}},
 		{name: "lower faultQuarantine.reportAgainUpTo", change: func(s *v1alpha1.NodeHealthStatus) {
 			s.FaultQuarantine.ReportAgainUpTo = 4
+		}},
+		{name: "lower faultQuarantine.endedUpTo", change: func(s *v1alpha1.NodeHealthStatus) {
+			s.FaultQuarantine.EndedUpTo = 4
+		}},
+		{name: "remove faultQuarantine.endedUpTo", change: func(s *v1alpha1.NodeHealthStatus) {
+			s.FaultQuarantine.EndedUpTo = 0 // omitempty drops the key
 		}},
 		{name: "lower nodeDrainer.session", change: func(s *v1alpha1.NodeHealthStatus) {
 			s.NodeDrainer.Session = 4

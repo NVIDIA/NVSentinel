@@ -119,7 +119,7 @@ func (a *AdaptedMongoStore) HealthEventStore() datastore.HealthEventStore {
 }
 
 // NodeStore returns ErrNodeStoreUnsupported from each method until MongoDB implements NodeStore.
-func (a *AdaptedMongoStore) NodeStore() datastore.NodeStore {
+func (a *AdaptedMongoStore) NodeStore(datastore.Consumer) datastore.NodeStore {
 	return datastore.UnsupportedNodeStore{}
 }
 

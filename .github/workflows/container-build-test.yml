@@ -158,6 +158,8 @@ jobs:
             path: .
           - module: health-monitors/nic-health-monitor
             path: .
+          - module: health-monitors/nvhv-health-monitor
+            path: .
           - module: health-monitors/slurm-drain-monitor
             path: .
           - module: event-exporter

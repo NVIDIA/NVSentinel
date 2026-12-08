@@ -39,6 +39,14 @@ import (
 // The zero value is ready to use.
 type NodePatcher struct {
 	pendingVersions sync.Map // map[string]string
+
+	// Versioned puts the resourceVersion of the Node that mutate saw in each
+	// patch, also in a patch that changes only labels or annotations. Such a
+	// patch then gets a conflict when the Node changed after that copy, also
+	// when someone deleted the Node and created it again with the same name,
+	// and mutate runs again on the Node from the API server. Set it before the
+	// first Patch.
+	Versioned bool
 }
 
 // Patch applies mutate to a copy of cached and writes only the resulting diff.
@@ -52,15 +60,7 @@ func (p *NodePatcher) Patch(
 	cached *v1.Node,
 	mutate func(*v1.Node) error,
 ) (bool, error) {
-	var current *v1.Node
-
-	err := RetryNodePatch(func() error {
-		var err error
-
-		current, err = p.currentNode(ctx, nodes, nodeName, cached)
-
-		return err
-	})
+	current, err := p.Current(ctx, nodes, nodeName, cached)
 	if err != nil {
 		return false, err
 	}
@@ -74,7 +74,7 @@ func (p *NodePatcher) Patch(
 			return fmt.Errorf("mutate node %q: %w", nodeName, err)
 		}
 
-		patch, err := NodeMergePatch(current, desired)
+		patch, err := p.mergePatch(current, desired)
 		if err != nil {
 			return fmt.Errorf("build merge patch for node %q: %w", nodeName, err)
 		}
@@ -101,6 +101,9 @@ func (p *NodePatcher) Patch(
 			}
 
 			current = refreshed
+			// A previous attempt can land and lose its response. If the retry is a
+			// no-op, this GET is the only confirmation of the resulting node version.
+			p.pendingVersions.Store(nodeName, refreshed.ResourceVersion)
 
 			return fmt.Errorf("patch node %q: %w", nodeName, patchErr)
 		}
@@ -112,6 +115,38 @@ func (p *NodePatcher) Patch(
 	}
 
 	return changed, nil
+}
+
+// Current returns cached unless the patcher needs to confirm that the cache
+// has observed its last patch or conflict refresh. It reads the API server if
+// the versions differ or cached is nil.
+//
+// Use it to decide from a Node that this patcher may have just written. An
+// informer delivers that write only some time after the write returns, and a
+// decision from the older copy acts on a state that the write already changed.
+// Callers that share a patcher must serialize taking the cache snapshot and
+// calling Current or Patch for the same node. A newer snapshot can acknowledge
+// the pending version and make an earlier snapshot stale.
+func (p *NodePatcher) Current(
+	ctx context.Context,
+	nodes typedcorev1.NodeInterface,
+	nodeName string,
+	cached *v1.Node,
+) (*v1.Node, error) {
+	var current *v1.Node
+
+	err := RetryNodePatch(func() error {
+		var err error
+
+		current, err = p.currentNode(ctx, nodes, nodeName, cached)
+
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return current, nil
 }
 
 func (p *NodePatcher) currentNode(
@@ -135,7 +170,7 @@ func (p *NodePatcher) currentNode(
 	}
 
 	writtenVersion, _ := writtenVersionValue.(string)
-	if cached != nil && writtenVersion != "" && cached.ResourceVersion == writtenVersion {
+	if cacheAtVersion(cached, writtenVersion) {
 		p.pendingVersions.CompareAndDelete(nodeName, writtenVersionValue)
 
 		return cached, nil
@@ -146,7 +181,44 @@ func (p *NodePatcher) currentNode(
 		return nil, fmt.Errorf("refresh node %q while pending write is not in cache: %w", nodeName, err)
 	}
 
+	// Another writer can advance the node past the recorded version before
+	// the next cache read. Matching the live version also confirms catch-up.
+	if cacheAtVersion(cached, current.ResourceVersion) {
+		p.pendingVersions.CompareAndDelete(nodeName, writtenVersionValue)
+	}
+
 	return current, nil
+}
+
+// mergePatch returns NodeMergePatch of original and modified. With Versioned,
+// a patch that is not nil also carries the resourceVersion of original.
+func (p *NodePatcher) mergePatch(original, modified *v1.Node) ([]byte, error) {
+	patch, err := NodeMergePatch(original, modified)
+	if err != nil || patch == nil || !p.Versioned {
+		return patch, err
+	}
+
+	decoder := json.NewDecoder(bytes.NewReader(patch))
+	decoder.UseNumber()
+
+	var document map[string]any
+	if err := decoder.Decode(&document); err != nil {
+		return nil, fmt.Errorf("decode merge patch for node %q: %w", original.Name, err)
+	}
+
+	metadata, _ := document["metadata"].(map[string]any)
+	if metadata == nil {
+		metadata = map[string]any{}
+		document["metadata"] = metadata
+	}
+
+	metadata["resourceVersion"] = original.ResourceVersion
+
+	return json.Marshal(document)
+}
+
+func cacheAtVersion(cached *v1.Node, version string) bool {
+	return cached != nil && version != "" && cached.ResourceVersion == version
 }
 
 // RetryNodePatch retries fn until it succeeds, exhausts the backoff, or fails

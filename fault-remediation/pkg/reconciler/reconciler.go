@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
+	"github.com/nvidia/nvsentinel/commons/pkg/ruleset"
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
@@ -46,6 +47,7 @@ import (
 	fqannotation "github.com/nvidia/nvsentinel/fault-quarantine/pkg/healthEventsAnnotation"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/annotation"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/common"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/config"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/crstatus"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/events"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/metrics"
@@ -80,6 +82,8 @@ type ReconcilerConfig struct {
 	// InProgressRequeueDelay overrides how often events held behind an in-progress
 	// maintenance CR are re-evaluated. Zero uses defaultInProgressRequeueDelay.
 	InProgressRequeueDelay time.Duration
+	// RuleSets are the compiled ruleSets of the configuration. nil or empty stops nothing.
+	RuleSets *ruleset.Evaluator[config.RemediationRuleSet]
 }
 
 // FaultRemediationReconciler reconciles health events from a datastore change stream
@@ -171,7 +175,8 @@ func (r *FaultRemediationReconciler) reconcileEvent(
 
 	if nodeQuarantined == string(model.UnQuarantined) || nodeQuarantined == string(model.Cancelled) {
 		return r.handleCancellationEvent(
-			ctx, nodeName, model.Status(nodeQuarantined), r.Watcher, *event, r.healthEventStore)
+			ctx, nodeName, model.Status(nodeQuarantined), r.Watcher, *event, r.healthEventStore,
+			healthEventWithStatus.HealthEventStatus.GetRemediationDecision().GetStopped())
 	}
 
 	return r.handleRemediationEvent(ctx, &healthEventWithStatus, *event, r.Watcher, r.healthEventStore)
@@ -493,7 +498,7 @@ func (r *FaultRemediationReconciler) writeRemediatingLabel(ctx context.Context, 
 
 // handleCancellationEvent handles node unquarantine and cancellation events by clearing
 // annotations and writing a completion marker so the event is excluded from cold start
-// queries on future restarts.
+// queries on future restarts. stopped reports whether a rule set stopped the event.
 func (r *FaultRemediationReconciler) handleCancellationEvent(
 	ctx context.Context,
 	nodeName string,
@@ -501,6 +506,7 @@ func (r *FaultRemediationReconciler) handleCancellationEvent(
 	watcherInstance datastore.ChangeStreamWatcher,
 	eventWithToken datastore.EventWithToken,
 	healthEventStore datastore.HealthEventStore,
+	stopped bool,
 ) (ctrl.Result, error) {
 	ctx, span := tracing.StartSpan(ctx, "fault_remediation.cancellation_event")
 	defer span.End()
@@ -514,7 +520,8 @@ func (r *FaultRemediationReconciler) handleCancellationEvent(
 		if apierrors.IsNotFound(err) {
 			slog.WarnContext(ctx, "Node no longer exists, marking cancellation event as terminal", "node", nodeName)
 
-			return r.markEventTerminalAndProcessed(ctx, healthEventStore, eventWithToken, watcherInstance, nodeName, true)
+			return r.markEventTerminalAndProcessed(ctx, healthEventStore, eventWithToken, watcherInstance, nodeName,
+				!stopped)
 		}
 
 		slog.ErrorContext(ctx, "Failed to get remediation state for node",
@@ -563,7 +570,9 @@ func (r *FaultRemediationReconciler) handleCancellationEvent(
 		return ctrl.Result{}, err
 	}
 
-	if err := r.updateNodeRemediatedStatus(ctx, healthEventStore, eventWithToken, true); err != nil {
+	// A stop closed the event as not remediated, and the end of the session does not change that.
+	// Otherwise the MultipleRemediations rule of health-events-analyzer counts the stop.
+	if err := r.updateNodeRemediatedStatus(ctx, healthEventStore, eventWithToken, !stopped); err != nil {
 		slog.ErrorContext(ctx, "Failed to write completion marker for cancellation event",
 			"node", nodeName,
 			"error", err)
@@ -592,6 +601,7 @@ func (r *FaultRemediationReconciler) clearFaultRemediationNodeLabel(
 		statemanager.RemediatingLabelValue,
 		statemanager.RemediationSucceededLabelValue,
 		statemanager.RemediationFailedLabelValue,
+		statemanager.RemediationStoppedLabelValue,
 	)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to clear fault-remediation node label",
@@ -631,10 +641,10 @@ func (r *FaultRemediationReconciler) handlePartialRecoveryEvent(
 		return ctrl.Result{}, fmt.Errorf("failed to get remediation state for partial recovery: %w", err)
 	}
 
-	// Only terminal remediation labels can be left stale by a partial recovery, so recompute
+	// Only remediation outcome labels can be left stale by a partial recovery, so recompute
 	// those from the remaining active failures. Non-terminal (remediating) and pre-remediation
 	// states are owned by the in-progress flow, so we just finalize the event.
-	if isTerminalRemediationLabel(currentNodeStateLabel(node)) {
+	if isRemediationOutcomeLabel(currentNodeStateLabel(node)) {
 		if err := r.reconcilePartialRecoveryLabel(ctx, nodeName, node, remediationState, healthEventStore); err != nil {
 			tracing.RecordError(span, err)
 
@@ -664,16 +674,20 @@ func currentNodeStateLabel(node *corev1.Node) string {
 	return node.Labels[statemanager.NVSentinelStateLabelKey]
 }
 
-// isTerminalRemediationLabel reports whether the label is one fault-remediation writes as a
-// terminal outcome. Either can be invalidated by a partial recovery and must be recomputed.
-func isTerminalRemediationLabel(label string) bool {
+// isRemediationOutcomeLabel reports whether the label is one fault-remediation writes as the
+// outcome of an event: failed, succeeded, or stopped. Each can be invalidated by a partial
+// recovery and must be recomputed.
+func isRemediationOutcomeLabel(label string) bool {
 	return label == string(statemanager.RemediationFailedLabelValue) ||
-		label == string(statemanager.RemediationSucceededLabelValue)
+		label == string(statemanager.RemediationSucceededLabelValue) ||
+		label == string(statemanager.RemediationStoppedLabelValue)
 }
 
 // reconcilePartialRecoveryLabel recomputes the node state label from the remaining active
-// quarantine events and applies it. It is only invoked when the node currently carries the
-// stale remediation-failed label.
+// quarantine events and applies it. It is only invoked when the node currently carries a
+// remediation outcome label that a recovery, or a stop after a recovery, can leave stale. The
+// label is written only if it still has the value read with node, so a label that another
+// component wrote or removed since then stays.
 func (r *FaultRemediationReconciler) reconcilePartialRecoveryLabel(
 	ctx context.Context,
 	nodeName string,
@@ -703,7 +717,8 @@ func (r *FaultRemediationReconciler) reconcilePartialRecoveryLabel(
 		return nil
 	}
 
-	nodeModified, err := r.Config.StateManager.UpdateNVSentinelStateNodeLabel(ctx, nodeName, targetLabel, false)
+	nodeModified, err := r.Config.StateManager.UpdateNVSentinelStateNodeLabelIfMatch(ctx, nodeName, targetLabel,
+		statemanager.NVSentinelStateLabelValue(currentNodeStateLabel(node)))
 	if err != nil {
 		slog.WarnContext(ctx, "Partial recovery label recompute reported an error",
 			"node", nodeName,
@@ -741,10 +756,11 @@ func (r *FaultRemediationReconciler) recomputePartialRecoveryNodeLabel(
 	}
 
 	sawRemediationSuccess := false
+	stoppedEvents := 0
 
 	for _, activeEvent := range activeEvents {
 		failed, err := r.activeEventForcesRemediationFailed(
-			ctx, nodeName, activeEvent, remediationState, healthEventStore, &sawRemediationSuccess)
+			ctx, nodeName, activeEvent, remediationState, healthEventStore, &sawRemediationSuccess, &stoppedEvents)
 		if err != nil {
 			return "", false, err
 		}
@@ -758,6 +774,10 @@ func (r *FaultRemediationReconciler) recomputePartialRecoveryNodeLabel(
 		return statemanager.RemediationSucceededLabelValue, true, nil
 	}
 
+	if stoppedEvents == len(activeEvents) {
+		return statemanager.RemediationStoppedLabelValue, true, nil
+	}
+
 	// A remaining failure is supported but has no remediation outcome yet and no maintenance CR
 	// covering it, so it has not been skipped and the normal remediation flow will create a CR and
 	// set the correct label. Leave the current label untouched.
@@ -767,7 +787,10 @@ func (r *FaultRemediationReconciler) recomputePartialRecoveryNodeLabel(
 // activeEventForcesRemediationFailed reports whether a still-active quarantine event requires the
 // terminal remediation-failed label: either its action is unsupported, or its remediation was
 // recorded as failed. Otherwise it records, via sawRemediationSuccess, whether the event has been
-// remediated.
+// remediated, and via stoppedEvents, whether a rule set stopped it.
+//
+// A stopped event is neither failed nor remediated. It is checked first, because a stop closes
+// the event with FaultRemediated=false, and a stop can apply to an unsupported action.
 //
 // Success is taken from the event's own FaultRemediated=true status when present. When it is nil,
 // the event may still be waiting behind an equivalent maintenance CR (handleExistingCRInProgress
@@ -782,10 +805,17 @@ func (r *FaultRemediationReconciler) activeEventForcesRemediationFailed(
 	remediationState *annotation.RemediationStateAnnotation,
 	healthEventStore datastore.HealthEventStore,
 	sawRemediationSuccess *bool,
+	stoppedEvents *int,
 ) (bool, error) {
 	status, err := findHealthEventStatusByID(ctx, healthEventStore, nodeName, activeEvent.Id)
 	if err != nil {
 		return false, fmt.Errorf("failed to evaluate active event %s: %w", activeEvent.Id, err)
+	}
+
+	if stoppedByRuleSet(status) {
+		*stoppedEvents++
+
+		return false, nil
 	}
 
 	groupConfig, supported := r.partialRecoveryGroupConfig(activeEvent)
@@ -813,6 +843,11 @@ func (r *FaultRemediationReconciler) activeEventForcesRemediationFailed(
 	}
 
 	return false, nil
+}
+
+// stoppedByRuleSet reports whether the recorded remediation decision of the event is a stop.
+func stoppedByRuleSet(status *datastore.HealthEventStatus) bool {
+	return status != nil && status.RemediationDecision != nil && status.RemediationDecision.Stopped
 }
 
 // partialRecoveryGroupConfig returns the event's remediation group config and whether the action
@@ -1104,6 +1139,12 @@ func (r *FaultRemediationReconciler) handleRemediationEvent(
 		return res, err
 	}
 
+	res, err, done = r.trySkipResolvedOrStop(ctx, healthEventWithStatus, eventWithToken, watcherInstance,
+		healthEventStore)
+	if done {
+		return res, err
+	}
+
 	// The checks above do not read the event's action. Everything below does, starting with
 	// the equivalence group.
 	groupConfig := r.groupConfigForEvent(ctx, healthEventWithStatus)
@@ -1115,18 +1156,6 @@ func (r *FaultRemediationReconciler) handleRemediationEvent(
 			attribute.String("fault_remediation.status", "skipped"),
 		)
 
-		return res, err
-	}
-
-	// The event carries the status snapshot captured by the change stream (or cold start).
-	// By the time it is acted on — especially after waiting in the workqueue behind an
-	// in-progress CR — another actor may have closed it: a cancellation closes covered
-	// events via closeStaleEquivalentEvents, or the quarantine session may have ended.
-	// Re-read the current status so a stale snapshot cannot start a remediation for a
-	// session that is already over.
-	res, err, done = r.trySkipResolvedEvent(ctx, healthEventStore, eventWithToken, watcherInstance,
-		healthEvent, healthEventWithStatus.ID)
-	if done {
 		return res, err
 	}
 
@@ -1168,6 +1197,32 @@ func (r *FaultRemediationReconciler) handleRemediationEvent(
 	metrics.EventsProcessed.WithLabelValues(metrics.CRStatusCreated, nodeName).Inc()
 
 	return r.markProcessedOrError(ctx, watcherInstance, eventWithToken, nodeName)
+}
+
+// trySkipResolvedOrStop returns (result, err, true) when the datastore already resolved the event,
+// or when a stop rule set decides it. Neither check reads the event's action.
+//
+// The event carries the status snapshot captured by the change stream (or cold start). By the time
+// it is acted on — especially after waiting in the workqueue behind an in-progress CR — another
+// actor may have closed it: a cancellation closes covered events via closeStaleEquivalentEvents, or
+// the quarantine session may have ended. The current status is read again first, so a stale
+// snapshot cannot start a remediation, or record a stop, for a session that is already over.
+//
+// The rule sets then decide before anything reads the action, so a stop also applies to an action
+// that has no remediation configuration.
+func (r *FaultRemediationReconciler) trySkipResolvedOrStop(
+	ctx context.Context,
+	healthEventWithStatus *events.HealthEventDoc,
+	eventWithToken datastore.EventWithToken,
+	watcherInstance datastore.ChangeStreamWatcher,
+	healthEventStore datastore.HealthEventStore,
+) (ctrl.Result, error, bool) {
+	if res, err, done := r.trySkipResolvedEvent(ctx, healthEventStore, eventWithToken, watcherInstance,
+		healthEventWithStatus.HealthEvent, healthEventWithStatus.ID); done {
+		return res, err, true
+	}
+
+	return r.tryStopRemediation(ctx, healthEventWithStatus, eventWithToken, watcherInstance, healthEventStore)
 }
 
 // tryHandleExistingCR checks the current CR status and returns (nil, result, err, true) when the
@@ -1648,12 +1703,7 @@ func (r *FaultRemediationReconciler) closeStaleEquivalentEventBatch(
 			continue
 		}
 
-		statusUpdate := datastore.HealthEventStatus{
-			FaultRemediated: &remediated,
-		}
-		if remediated {
-			statusUpdate.LastRemediationTimestamp = timestamppb.New(now)
-		}
+		statusUpdate := staleEquivalentEventStatus(parsedEvent, remediated, now)
 
 		if err := healthEventStore.UpdateHealthEventStatus(ctx, documentID, statusUpdate); err != nil {
 			return fmt.Errorf("failed to close stale equivalent event %s for node %s: %w",
@@ -1663,10 +1713,28 @@ func (r *FaultRemediationReconciler) closeStaleEquivalentEventBatch(
 		slog.InfoContext(ctx, "Closed stale equivalent remediation event",
 			"node", nodeName,
 			"eventID", documentID,
-			"remediated", remediated)
+			"remediated", *statusUpdate.FaultRemediated)
 	}
 
 	return nil
+}
+
+// staleEquivalentEventStatus returns the terminal status that the session cleanup writes for an
+// event. An event with a recorded stop stays not remediated, as in handleCancellationEvent, even
+// when the session ends with a recovery.
+func staleEquivalentEventStatus(
+	event model.HealthEventWithStatus,
+	remediated bool,
+	now time.Time,
+) datastore.HealthEventStatus {
+	remediated = remediated && !event.HealthEventStatus.GetRemediationDecision().GetStopped()
+
+	status := datastore.HealthEventStatus{FaultRemediated: &remediated}
+	if remediated {
+		status.LastRemediationTimestamp = timestamppb.New(now)
+	}
+
+	return status
 }
 
 // groupConfigMatchesAny reports whether the event's effective remediation group
@@ -1986,24 +2054,34 @@ func (r *FaultRemediationReconciler) updateNodeRemediatedStatus(
 }
 
 // recordRemediationDecision records the entry of maintenance.actions that fault-remediation
-// uses for the event, before the existing CR check, the log collector and the CR. Without rule
-// sets, the entry is the recommended action of the event.
-//
-// The record is written once. A later pass for the same event, for example while the log
-// collector runs, finds the record in its status and keeps it, even if the action would now be
-// different. The record is also set on the in-memory status, so that a pass that reuses the
-// event without a new read finds it too.
+// uses for the event, before the existing CR check, the log collector and the CR. With no stop,
+// the entry is the recommended action of the event.
 func (r *FaultRemediationReconciler) recordRemediationDecision(
 	ctx context.Context,
 	healthEventStore datastore.HealthEventStore,
 	eventWithToken datastore.EventWithToken,
 	healthEventWithStatus *events.HealthEventDoc,
 ) error {
+	return r.storeRemediationDecision(ctx, healthEventStore, eventWithToken, healthEventWithStatus,
+		&protos.RemediationDecision{Action: model.GetEffectiveActionName(healthEventWithStatus.HealthEvent)})
+}
+
+// storeRemediationDecision writes decision to the status of the event: an action, or a stop.
+//
+// The record is written once. A later pass for the same event, for example while the log
+// collector runs, finds the record in its status and keeps it, even if the decision would now be
+// different. The record is also set on the in-memory status, so that a pass that reuses the
+// event without a new read finds it too.
+func (r *FaultRemediationReconciler) storeRemediationDecision(
+	ctx context.Context,
+	healthEventStore datastore.HealthEventStore,
+	eventWithToken datastore.EventWithToken,
+	healthEventWithStatus *events.HealthEventDoc,
+	decision *protos.RemediationDecision,
+) error {
 	if healthEventWithStatus.HealthEventStatus.GetRemediationDecision() != nil {
 		return nil
 	}
-
-	action := model.GetEffectiveActionName(healthEventWithStatus.HealthEvent)
 
 	documentID, err := utils.ExtractDocumentID(eventWithToken.Event)
 	if err != nil {
@@ -2011,7 +2089,11 @@ func (r *FaultRemediationReconciler) recordRemediationDecision(
 	}
 
 	status := datastore.HealthEventStatus{
-		RemediationDecision: &datastore.RemediationDecision{Action: action},
+		RemediationDecision: &datastore.RemediationDecision{
+			RuleSet: decision.GetRuleSet(),
+			Action:  decision.GetAction(),
+			Stopped: decision.GetStopped(),
+		},
 	}
 
 	if err := healthEventStore.UpdateHealthEventStatus(ctx, documentID, status); err != nil {
@@ -2019,10 +2101,14 @@ func (r *FaultRemediationReconciler) recordRemediationDecision(
 	}
 
 	if healthEventWithStatus.HealthEventStatus != nil {
-		healthEventWithStatus.HealthEventStatus.RemediationDecision = &protos.RemediationDecision{Action: action}
+		healthEventWithStatus.HealthEventStatus.RemediationDecision = decision
 	}
 
-	slog.InfoContext(ctx, "Recorded remediation decision", "id", documentID, "action", action)
+	slog.InfoContext(ctx, "Recorded remediation decision",
+		"id", documentID,
+		"action", decision.GetAction(),
+		"stopped", decision.GetStopped(),
+		"ruleSet", decision.GetRuleSet())
 
 	return nil
 }
@@ -2074,7 +2160,8 @@ func (r *FaultRemediationReconciler) evaluateExistingCRStatus(ctx context.Contex
 
 	groupStates := sortedEquivalenceGroupStates(common.FilterEquivalenceGroupStates(groupConfig, state))
 
-	decision, groupsToRemove, err := r.evaluateExistingCRs(ctx, statusChecker, groupStates, eventCreatedAt, nodeName)
+	decision, groupsToRemove, err := r.evaluateExistingCRs(
+		ctx, statusChecker, groupStates, groupConfig.EffectiveEquivalenceGroup, eventCreatedAt, nodeName)
 	if err != nil {
 		return existingCRDecision{}, nil, err
 	}
@@ -2092,6 +2179,7 @@ func (r *FaultRemediationReconciler) evaluateExistingCRs(
 	ctx context.Context,
 	statusChecker crstatus.CRStatusCheckerInterface,
 	groupStates []namedEquivalenceGroupState,
+	effectiveGroup string,
 	eventCreatedAt time.Time,
 	nodeName string,
 ) (existingCRDecision, []string, error) {
@@ -2104,7 +2192,7 @@ func (r *FaultRemediationReconciler) evaluateExistingCRs(
 			continue
 		}
 
-		decision, err := r.evaluateExistingCR(ctx, statusChecker, groupState, eventCreatedAt, nodeName)
+		decision, err := r.evaluateExistingCR(ctx, statusChecker, groupState, effectiveGroup, eventCreatedAt, nodeName)
 		if err != nil {
 			return existingCRDecision{}, nil, err
 		}
@@ -2135,6 +2223,7 @@ func (r *FaultRemediationReconciler) evaluateExistingCR(
 	ctx context.Context,
 	statusChecker crstatus.CRStatusCheckerInterface,
 	groupState namedEquivalenceGroupState,
+	effectiveGroup string,
 	eventCreatedAt time.Time,
 	nodeName string,
 ) (existingCRDecision, error) {
@@ -2152,7 +2241,7 @@ func (r *FaultRemediationReconciler) evaluateExistingCR(
 
 		return existingCRDecision{shouldCreate: false, crName: crName, inProgress: true}, nil
 	case crstatus.CRStateSucceeded:
-		return r.evaluateSucceededCR(ctx, groupState, eventCreatedAt, nodeName), nil
+		return r.evaluateSucceededCR(ctx, groupState, effectiveGroup, eventCreatedAt, nodeName), nil
 	case crstatus.CRStateNotFound, crstatus.CRStateFailed:
 		slog.InfoContext(ctx, "CR completed or failed, allowing retry", "node", nodeName, "crName", crName)
 
@@ -2167,6 +2256,7 @@ func (r *FaultRemediationReconciler) evaluateExistingCR(
 func (r *FaultRemediationReconciler) evaluateSucceededCR(
 	ctx context.Context,
 	groupState namedEquivalenceGroupState,
+	effectiveGroup string,
 	eventCreatedAt time.Time,
 	nodeName string,
 ) existingCRDecision {
@@ -2181,7 +2271,10 @@ func (r *FaultRemediationReconciler) evaluateSucceededCR(
 	slog.InfoContext(ctx, "CR completed successfully but event is outside remediation session, allowing new CR",
 		"node", nodeName, "crName", crName)
 
-	return existingCRDecision{shouldCreate: true, removeGroup: true}
+	// Only an event of the same effective group replaces a succeeded session; a superseded
+	// group event must leave the superseding group's record intact so pending events of the
+	// superseding session are still covered.
+	return existingCRDecision{shouldCreate: true, removeGroup: groupState.name == effectiveGroup}
 }
 
 func eventCoveredByRemediationSession(eventCreatedAt, remediationCreatedAt time.Time) bool {

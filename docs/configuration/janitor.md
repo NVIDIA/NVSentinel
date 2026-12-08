@@ -125,6 +125,19 @@ janitor:
 
 When `true`, the RebootNode and TerminateNode controllers do not call the Janitor Provider. Thus, the Janitor does not trigger real node reboots or terminations. Use this setting to test the creation of janitor CRs by fault-remediation, without real node reboots or terminations.
 
+Each controller can also set its own `manualMode`, which overrides the global value for that controller alone:
+
+```yaml
+janitor:
+  config:
+    manualMode: true
+    controllers:
+      gpuReset:
+        manualMode: false
+```
+
+A controller that does not set `manualMode` inherits `config.manualMode`, in the same way as `timeout`. Use a per-controller value to stage one kind of remediation at a time, for example to let GPU resets run while reboots and terminations still wait for an operator.
+
 A GPUReset waits before it stops any service, with a `ManualMode` condition whose reason is `OutsideActorRequired`. It changes no node label and creates no reset Job. When manual mode is turned off and janitor restarts, the GPUReset continues with a new start time, so the time it waited does not count against the timeout. A GPUReset that had already started stopping services when manual mode was turned on finishes normally.
 
 A request that waits in manual mode is not deleted when its node is uncordoned. Delete the waiting `RebootNode`, `TerminateNode` and `GPUReset` resources before you turn manual mode off or disable a controller. The webhook rejects the delete while the controller of the kind is disabled, and with manual mode off the controller runs every request that is still waiting, unless the check in [Require Node Out of Service](#require-node-out-of-service) refuses it.
@@ -140,6 +153,19 @@ janitor:
 When `true`, the default, the Janitor refuses a reboot, a terminate or a GPU reset on a node that is neither cordoned nor quarantined by NVSentinel. A node is quarantined while it has the `quarantineHealthEvent` annotation, which fault-quarantine sets also for a ruleset that taints without a cordon. The check runs before the Janitor sends the reboot or terminate signal, and before the GPU reset stops any service.
 
 A refused `RebootNode` or `TerminateNode` gets the `SignalSent` condition `False` with the reason `NodeInService`. Its completion condition (`NodeReady` and `RebootCompleted`, or `NodeTerminated`) is also `False` with that reason, so fault-remediation reads the request as failed. A refused `GPUReset` fails with the reason `NodeInService`. A refused request is complete, so delete it and create a new one after you cordon the node.
+
+Each controller can also set its own `requireNodeOutOfService`, which overrides the global value for that controller alone:
+
+```yaml
+janitor:
+  config:
+    requireNodeOutOfService: true
+    controllers:
+      rebootNode:
+        requireNodeOutOfService: false
+```
+
+A controller that does not set `requireNodeOutOfService` inherits `config.requireNodeOutOfService`.
 
 This protects a node that went back into service while a request for it waited, for example in manual mode. Set it to `false` if you create requests for nodes that stay schedulable.
 
@@ -240,9 +266,23 @@ janitor:
       terminateNode:
         enabled: true
         timeout: "25m"
+        rateLimit:
+          maxTerminations: 0
+          window: "1m"
 ```
 
-Handles `TerminateNode` CRs. `timeout` overrides `config.timeout` for terminate operations.
+Handles `TerminateNode` CRs. `timeout` overrides `config.timeout` for terminate operations. It counts from the terminate signal, so it covers the wait for the instance to go away.
+
+#### Terminate rate limit
+
+`rateLimit` paces the terminate signals the Janitor sends across the cluster: at most `maxTerminations` in any `window`. `maxTerminations: 0`, the default, is no limit. `window` defaults to `1m`.
+
+- A request over the limit waits; it does not fail. Its `SignalSent` condition is `Unknown` with the reason `RateLimited`, and the Janitor sends the signal when an earlier one leaves the window. fault-remediation sees a terminate in progress, so the wait does not use up a remediation attempt, as a rejection by an admission webhook would.
+- The Janitor counts the signals in memory. When it starts, it reads from the API server the signals that the `TerminateNode` statuses record, so the limit holds when the Janitor restarts. A signal the provider accepted just before a restart, whose status was not written yet, is not counted after the restart. A signal still counts when its `TerminateNode` is deleted, until the Janitor restarts.
+- The limit holds for one active Janitor. The chart runs the Janitor with leader election, so only the leader sends signals, also while the old and the new pods overlap in a rolling update. A pod that becomes the leader reads the statuses again.
+- The upgrade from a chart version that ran the Janitor without leader election is the exception. During that rollout, the old pod takes no part in leader election, so it can send signals beside the new leader, and the limit does not count them. To avoid it, scale the Janitor Deployment to zero replicas before that upgrade: the upgrade then starts the new pod alone. Later upgrades need no such step.
+- The limit covers every CSP provider, because it applies before the Janitor calls the provider.
+- In manual mode the Janitor sends no signals, so the limit does not apply.
 
 ### GPUReset Controller
 
@@ -649,7 +689,7 @@ Organization name in the certificate subject.
 The janitor chart has `autoscaling`, `livenessProbe`, `readinessProbe`, `podSecurityContext` and `securityContext` in `values.yaml`, but no template reads them:
 
 - `autoscaling` renders no HorizontalPodAutoscaler. The Deployment always uses `replicaCount`.
-- `livenessProbe` and `readinessProbe` add no probes to the pod.
+- `livenessProbe` and `readinessProbe` do not change the probes of the pod. The pod has a fixed readiness probe that sends requests to `/readyz` on port 8081, and no liveness probe. Janitor answers on `/readyz` after it loads its configuration and starts. A janitor pod that stops during startup does not become ready. A rolling update then keeps the old pod, and `helm upgrade --wait` fails at its timeout.
 - The chart does not apply `podSecurityContext` and `securityContext`. The only pod security context that the chart sets is `fsGroup: 65532`. The chart adds it automatically when `global.auditLogging.enabled` is true.
 
 A change to any of these values has no effect. Do not rely on them.

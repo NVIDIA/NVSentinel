@@ -17,6 +17,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/ruleset"
 )
@@ -85,23 +86,36 @@ func validateRuleSets(ruleSets []DrainRuleSet) error {
 // checkDrainRuleSet rejects a HealthEvent rule. This release has no other drain
 // outcome, so the check runs even when stop is false and both problems are reported.
 func checkDrainRuleSet(ruleSet DrainRuleSet) error {
-	if matchHasKind(ruleSet.Match, ruleset.KindHealthEvent) {
+	if len(rulesOfKind(ruleSet.Match, ruleset.KindHealthEvent)) > 0 {
 		return ErrStopWithHealthEventRule
 	}
 
 	return nil
 }
 
-func matchHasKind(match ruleset.Match, kind string) bool {
-	return rulesHaveKind(match.All, kind) || rulesHaveKind(match.Any, kind)
-}
+// NodeRuleExpressions lists the Node rule expressions in configuration order.
+// The node cache keeps the fields these rules read.
+func NodeRuleExpressions(ruleSets []DrainRuleSet) []string {
+	expressions := make([]string, 0)
 
-func rulesHaveKind(rules []ruleset.Rule, kind string) bool {
-	for _, rule := range rules {
-		if rule.Kind == kind {
-			return true
+	for _, ruleSet := range ruleSets {
+		for _, rule := range rulesOfKind(ruleSet.Match, ruleset.KindNode) {
+			expressions = append(expressions, rule.Expression)
 		}
 	}
 
-	return false
+	return expressions
+}
+
+// rulesOfKind returns the rules of one kind, all before any, in configuration order.
+func rulesOfKind(match ruleset.Match, kind string) []ruleset.Rule {
+	var rules []ruleset.Rule
+
+	for _, rule := range slices.Concat(match.All, match.Any) {
+		if rule.Kind == kind {
+			rules = append(rules, rule)
+		}
+	}
+
+	return rules
 }

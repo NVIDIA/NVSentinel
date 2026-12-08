@@ -36,7 +36,7 @@ The GPU Health Monitor starts an in-process DCGM hostengine and exposes it to po
 **Characteristics:**
 
 - No separate DCGM DaemonSet or service is necessary.
-- `gpu-health-monitor.runtimeClassName` must name the NVIDIA RuntimeClass of the cluster.
+- `gpu-health-monitor.runtimeClassName` must name the NVIDIA RuntimeClass of the cluster, unless `global.gpuDraEnabled` is true (see [GPUCluster (DRA) mode](#gpucluster-dra-mode)).
 - The chart automatically sets `privileged: true` on the GPU Health Monitor container.
 - The endpoint must be `localhost`, `127.0.0.1` or `::1`.
 - You must label each GPU node with its [DCGM version](#dcgm-version-node-label) before you install.
@@ -148,7 +148,9 @@ gpu-health-monitor:
   runtimeClassName: nvidia
 ```
 
-`runtimeClassName` is required. It must match an NVIDIA RuntimeClass that is installed in the cluster. In embedded mode, the chart automatically sets the GPU Health Monitor container to privileged. Thus, the NVIDIA Container Toolkit can provide GPU and driver access. You do not need a separate security-context value.
+If `global.gpuDraEnabled` is false, `runtimeClassName` is required. It must match an NVIDIA RuntimeClass that is installed in the cluster. If GPUs are managed through DRA, see [GPUCluster (DRA) mode](#gpucluster-dra-mode).
+
+In embedded mode, the chart automatically sets the GPU Health Monitor container to privileged. Thus, the NVIDIA Container Toolkit can provide GPU and driver access. You do not need a separate security-context value.
 
 This mode does not set the [DCGM version node label](#dcgm-version-node-label) for you. Label every GPU node before you install. Otherwise, Kubernetes schedules no GPU Health Monitor pod.
 
@@ -160,6 +162,28 @@ In embedded mode, the GPU Health Monitor holds the GPUs open. As a result, it ca
 If you set `affinity` or `global.affinity`, the chart uses your value unchanged instead of this rule. For the full rules and limits, see [GPU Operator driver upgrades and MIG changes](metadata-collector.md#gpu-operator-driver-upgrades-and-mig-changes). In the other modes, the GPU Health Monitor connects to DCGM over the network, and the chart renders your `affinity` unchanged.
 
 The GPU Operator sets the label to `true` again before the new driver loads. Thus, the GPU Health Monitor can start again before the driver is ready. Until the driver is ready, the GPU Health Monitor pod can fail to start, or it can report `GpuDcgmConnectivityFailure`.
+
+#### GPUCluster (DRA) mode
+
+This configuration applies when DRA manages GPUs, such as GPU Operator `GPUCluster` mode or the NVIDIA DRA driver without an `nvidia` RuntimeClass. Set `global.gpuDraEnabled: true`, as for the [metadata collector](metadata-collector.md#gpucluster-dra-mode):
+
+```yaml
+global:
+  gpuDraEnabled: true
+  dcgm:
+    mode: embedded-mode
+```
+
+In embedded mode, the DaemonSet then holds a DRA admin-access claim on every GPU of the node (`allocationMode: All`). The chart does not set `runtimeClassName`. The DRA driver injects the GPU device nodes and the driver libraries through CDI. Kubelet prepares the claim before it creates the container, so the hostengine never starts without the GPUs. Admin access does not consume the GPUs.
+
+The container stays privileged. The claim does not give the other devices and capabilities that DCGM uses, such as MIG access, `/dev/nvidia-nvswitch*` and `/dev/kmsg`.
+
+Label the NVSentinel namespace with `resource.kubernetes.io/admin-access=true` before you install or upgrade. The label is necessary in this mode also when the metadata collector is disabled. The other DCGM modes ignore `global.gpuDraEnabled`, because they need no local GPU access.
+
+Know these limits of this mode:
+
+- GPU Operator `GPUCluster` mode does not set the `nvidia.com/gpu.deploy.client` label. Thus, the GPU Health Monitor does not leave the node automatically before a driver upgrade or a `GPUReset`. The open GPUs can block the driver unload.
+- The claim requests all `gpu.nvidia.com` devices of the node. If a node has no such device, for example a node with static MIG or a node with no GPUs, the claim cannot be allocated. The GPU Health Monitor pod then stays `Pending`.
 
 ### DCGM Version Node Label
 
