@@ -49,6 +49,13 @@ type NodeStore interface {
 	// fault. It returns only the faults that hold the node and the faults that the consumer has not decided yet.
 	View(ctx context.Context, node string) (*NodeView, error)
 
+	// Recheck reads the stored state of v.Node again from its source, not from the cache of View. It returns
+	// ErrViewChanged when the state is gone, or when another object or a later change of the faults holds it: in
+	// Kubernetes mode, another UID or another metadata.generation. A change of spec, by the platform connector or
+	// by hand, changes the generation, and a write of a consumer to its section does not. fault-quarantine calls it
+	// right before it uncordons a node, so a fault that opened again while the cache lagged keeps the node cordoned.
+	Recheck(ctx context.Context, v *NodeView) error
+
 	// RecordQuarantine records the start of a quarantine session in the section of fault-quarantine: the next
 	// session number, and Quarantined, or WouldQuarantine for q.DryRun.
 	//
@@ -60,7 +67,8 @@ type NodeStore interface {
 
 	// RecordRelease records the end of the session: Released, or Cancelled for r.Cancelled. A cancel also sets
 	// the report-again request of fault-quarantine to v.Latest in the same write. A cancel when no session holds
-	// the node is for a session that started with no record, so it takes the next session number.
+	// the node is for a session that started with no record, so it takes the next session number. The write
+	// also raises EndedUpTo to v.Latest.
 	RecordRelease(ctx context.Context, v *NodeView, r Release) error
 
 	// RecordDrain writes the section of node-drainer. Each write of node-drainer can change its records,
@@ -124,6 +132,10 @@ type NodeView struct {
 	// Version is the version of the stored state that View read: its resourceVersion in Kubernetes mode.
 	Version string
 
+	// Generation is the version of the faults of the stored state: metadata.generation in Kubernetes mode. A
+	// change of spec changes it, and a write of a consumer to its section does not.
+	Generation int64
+
 	// Latest is the newest order key of the state: spec.seq in Kubernetes mode. A report-again request and
 	// a remediation record store it.
 	Latest OrderKey
@@ -180,6 +192,10 @@ type QuarantineStatus struct {
 	// these faults. In Kubernetes mode, it sees the request when it reads or writes the NodeHealth object. At
 	// a repeat, it reads the object again if it last read or wrote the object at least one minute before.
 	ReportAgainUpTo OrderKey
+
+	// EndedUpTo is the Latest of the view on which fault-quarantine recorded the end of a session. Each entry of
+	// the quarantine annotation of an ended session has an order key at or below it.
+	EndedUpTo OrderKey
 }
 
 // Holds reports whether the latest session holds the node: its state is Quarantined or WouldQuarantine. It is
@@ -320,6 +336,10 @@ func (UnsupportedNodeStore) Watch(context.Context) (<-chan string, error) {
 
 func (UnsupportedNodeStore) View(context.Context, string) (*NodeView, error) {
 	return nil, ErrNodeStoreUnsupported
+}
+
+func (UnsupportedNodeStore) Recheck(context.Context, *NodeView) error {
+	return ErrNodeStoreUnsupported
 }
 
 func (UnsupportedNodeStore) RecordQuarantine(context.Context, *NodeView, Quarantine) error {
