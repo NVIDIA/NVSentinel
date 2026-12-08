@@ -325,11 +325,12 @@ func (c *FaultRemediationClient) createMaintenanceCR(ctx context.Context, select
 	return maintenance.GetName(), nil
 }
 
-// setEquivalenceGroupMarker records on the CR the equivalence group that it remediates. The CR name comes from the
-// node and the event ID only, so a later CR can take the name of a deleted CR for another group. The marker lets the
-// CR status checks reject a group reference that the new CR does not serve.
+// setEquivalenceGroupMarker records on a Janitor GPUReset the equivalence group that it remediates. The CR name comes
+// from the node and the event ID only, so a later GPUReset can take the name of a deleted one for another device. The
+// marker lets the CR status checks reject a group reference that the new CR does not serve. Other kinds get no marker,
+// so a CR that is reused for them always counts for the event's group.
 func setEquivalenceGroupMarker(maintenance *unstructured.Unstructured, group string) {
-	if group == "" {
+	if group == "" || maintenance.GroupVersionKind().GroupKind() != janitorGPUReset {
 		return
 	}
 

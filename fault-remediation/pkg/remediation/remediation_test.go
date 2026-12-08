@@ -20,6 +20,7 @@ import (
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/common"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/config"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/crstatus"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/events"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -989,4 +990,60 @@ spec:
 			assert.Equal(t, existing.Object["spec"], kept.Object["spec"], "the existing CR must stay intact")
 		})
 	}
+}
+
+// A RebootNode gets no equivalence group marker. If its group changes while its CR exists, the reused CR still counts
+// for the event's new group, so the event does not create and reuse the CR forever.
+func TestCreateMaintenanceResource_RebootNodeReusedForAnotherGroup_CountsForEventGroup(t *testing.T) {
+	gvk := schema.GroupVersionKind{Group: "janitor.dgxc.nvidia.com", Version: "v1alpha1", Kind: "RebootNode"}
+	action := protos.RecommendedAction_RESTART_BM.String()
+	fakeClient := fake.NewClientBuilder().
+		WithObjects(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: collisionNode}}).
+		Build()
+
+	tmpl, err := template.New("rebootnode").Parse(`apiVersion: {{.ApiGroup}}/{{.Version}}
+kind: RebootNode
+metadata:
+  name: maintenance-{{.NodeName}}-{{.HealthEventID}}
+spec:
+  nodeName: {{.NodeName}}`)
+	require.NoError(t, err)
+
+	eventData := &events.HealthEventData{
+		ID:          collisionEventID,
+		HealthEvent: &protos.HealthEvent{NodeName: collisionNode, RecommendedAction: protos.RecommendedAction_RESTART_BM},
+	}
+
+	var actions map[string]config.MaintenanceResource
+
+	for _, group := range []string{"restart", "reboot"} {
+		actions = map[string]config.MaintenanceResource{
+			action: {
+				Version: gvk.Version, ApiGroup: gvk.Group, Kind: gvk.Kind, TemplateFileName: "rebootnode.yaml",
+				EquivalenceGroup: group,
+			},
+		}
+		remediationClient := &FaultRemediationClient{
+			client:            fakeClient,
+			remediationConfig: config.TomlConfig{RemediationActions: actions},
+			templates:         map[string]*template.Template{action: tmpl},
+		}
+		groupConfig, err := common.GetGroupConfigForEvent(actions, eventData.HealthEvent)
+		require.NoError(t, err)
+		require.Equal(t, group, groupConfig.EffectiveEquivalenceGroup)
+
+		crName, err := remediationClient.CreateMaintenanceResource(context.Background(), eventData, groupConfig)
+		require.NoError(t, err)
+		require.Equal(t, collisionCRName, crName)
+	}
+
+	cr := &unstructured.Unstructured{}
+	cr.SetGroupVersionKind(gvk)
+	require.NoError(t, fakeClient.Get(context.Background(), types.NamespacedName{Name: collisionCRName}, cr))
+	assert.NotContains(t, cr.GetAnnotations(), crstatus.EquivalenceGroupAnnotationKey)
+
+	state, err := crstatus.NewCRStatusChecker(fakeClient, actions, false).
+		GetCRState(context.Background(), action, collisionCRName, "reboot")
+	require.NoError(t, err)
+	assert.Equal(t, crstatus.CRStateInProgress, state, "the reused CR must count for the event's group")
 }
