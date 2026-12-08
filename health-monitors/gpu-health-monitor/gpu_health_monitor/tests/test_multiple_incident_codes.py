@@ -452,6 +452,23 @@ def test_field_watch_failures_ignore_severity_entries(
         assert health["GpuThermalMarginWatch"].entity_failures == {0: [failure]}
 
 
+def test_severity_entry_for_a_code_outside_health_checks_is_reported(caplog: pytest.LogCaptureFixture) -> None:
+    """A CODE:SEVERITY entry that no health check incident can carry is a warning at startup, not a failure."""
+    with caplog.at_level("WARNING"):
+        severity_watcher(
+            severities=frozenset(
+                {
+                    ("GPU_TEMP_HW_SLOWDOWN_VIOLATION", dcgm.types.HealthStatus.FAIL),
+                    (SEVERITY_CODE, dcgm.types.HealthStatus.WARN),
+                }
+            )
+        )
+
+    warnings = [r.getMessage() for r in caplog.records if "suppresses nothing" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "GPU_TEMP_HW_SLOWDOWN_VIOLATION:FAIL" in warnings[0]
+
+
 def test_debounced_second_code_is_published_after_its_threshold(
     processor: platform_connector.PlatformConnectorEventProcessor,
 ) -> None:

@@ -98,6 +98,15 @@ def _parse_suppressed_error_codes(raw: str) -> tuple[frozenset[str], frozenset[t
             )
         severities.add((code, severity))
 
+    # A plain entry already drops the code at every severity, so a suffixed entry
+    # for the same code has no effect. Say so instead of accepting it silently.
+    for code, severity in sorted(severities, key=lambda pair: (pair[0], pair[1].name)):
+        if code in codes:
+            log.warning(
+                f"SuppressedErrorCodes entry {code}:{severity.name} has no effect because the plain entry "
+                f"{code} already suppresses {code} at every severity"
+            )
+
     return frozenset(codes), frozenset(severities)
 
 

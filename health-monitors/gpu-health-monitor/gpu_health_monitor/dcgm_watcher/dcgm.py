@@ -78,9 +78,11 @@ GPU_ATTRIBUTES_UNSUPPORTED_MESSAGE = (
 
 
 def _incident_severity(health: int) -> types.HealthStatus | None:
-    """Map the DCGM health result of an incident to a HealthStatus, or None if unknown.
+    """Map the DCGM health result of an incident to a HealthStatus.
 
-    An unknown result then matches only plain SuppressedErrorCodes entries.
+    Returns None for a value that HealthStatus does not define. A result that is
+    neither WARN nor FAIL, including None and HealthStatus.UNKNOWN, matches only
+    plain SuppressedErrorCodes entries.
     """
     try:
         return types.HealthStatus(int(health))
@@ -517,6 +519,7 @@ class DCGMWatcher:
 
         self._error_codes = self._get_available_error_codes()
         log.debug(f"Got available error codes {self._error_codes}")
+        self._warn_on_severity_entries_outside_health_checks()
 
         # Health snapshots change state and must reach callbacks in poll order.
         # Critical connectivity and watchdog callbacks bypass this executor.
@@ -543,6 +546,23 @@ class DCGMWatcher:
                 health_watches[getattr(dcgm_structs, var)] = var
         log.info(f"dcgm_health_watches {health_watches}")
         return health_watches
+
+    def _warn_on_severity_entries_outside_health_checks(self) -> None:
+        """Warn about CODE:SEVERITY entries that can never match a health check incident.
+
+        Only health check incidents carry a DCGM severity, so an entry for a code that
+        this DCGM build does not define (for example a field watch code such as
+        GPU_TEMP_HW_SLOWDOWN_VIOLATION) suppresses nothing. This is a warning and not a
+        startup failure, because the set of codes differs between DCGM versions.
+        """
+        known_codes = set(self._error_codes.values())
+        for code, severity in sorted(self._suppressed_error_code_severities, key=lambda pair: pair[0]):
+            if code not in known_codes:
+                log.warning(
+                    f"SuppressedErrorCodes entry {code}:{severity.name} suppresses nothing: {code} is not a "
+                    "DCGM health check error code in this DCGM build, and only health check incidents carry a "
+                    f"severity. Use the plain entry {code} to suppress a field watch code."
+                )
 
     def _get_available_error_codes(self) -> dict[int, str]:
         error_codes = {}
@@ -610,7 +630,7 @@ class DCGMWatcher:
 
         log.debug(
             f"Suppressing incident for watch={watch_name} entity={gpu_id} "
-            f"error_code={error_code} severity={severity.name if severity else 'any'}: "
+            f"error_code={error_code} severity={severity.name if severity is not None else 'any'}: "
             "high-frequency non-actionable event"
         )
         metrics.dcgm_health_check_suppressed_incidents.labels(error_code).inc()

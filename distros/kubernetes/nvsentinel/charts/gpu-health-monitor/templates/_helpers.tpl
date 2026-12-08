@@ -484,3 +484,23 @@ IPv6 section in docs/configuration/README.md.
 {{- end -}}
 {{- $stagger -}}
 {{- end }}
+
+{{/*
+SuppressedErrorCodes, joined for the INI config. An entry with a severity suffix
+must be CODE:WARN or CODE:FAIL (any case), the only form the monitor accepts.
+Without this check a typo such as CODE:WRN renders fine and then stops every
+gpu-health-monitor pod at startup.
+*/}}
+{{- define "gpu-health-monitor.suppressedErrorCodes" -}}
+{{- $codes := .Values.dcgmHealthCheck.suppressedErrorCodes | default list -}}
+{{- if not (kindIs "slice" $codes) -}}
+{{- fail (printf "gpu-health-monitor.dcgmHealthCheck.suppressedErrorCodes must be a list, got %s %v" (kindOf $codes) $codes) -}}
+{{- end -}}
+{{- range $entry := $codes -}}
+{{- $text := toString $entry -}}
+{{- if and (contains ":" $text) (not (regexMatch "(?i)^\\s*[A-Za-z0-9_]+\\s*:\\s*(WARN|FAIL)\\s*$" $text)) -}}
+{{- fail (printf "gpu-health-monitor.dcgmHealthCheck.suppressedErrorCodes entry %q is invalid; a severity suffix must be :WARN or :FAIL (any case), as in DCGM_FR_NVLINK_ERROR_CRITICAL:WARN" $text) -}}
+{{- end -}}
+{{- end -}}
+{{- join "," $codes -}}
+{{- end }}
