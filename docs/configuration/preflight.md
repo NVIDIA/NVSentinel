@@ -747,7 +747,7 @@ You renew the certificate yourself. Preflight loads a new certificate and key fr
 Before you put a new certificate in the Secret, check it against the CA certificates that `caCert` holds when the change is done (`ca.crt` below), and check its names. `-untrusted tls.crt` uses the intermediate CAs in `tls.crt`, as the API server does:
 
 ```bash
-openssl verify -partial_chain -purpose sslserver -CAfile ca.crt -untrusted tls.crt tls.crt
+openssl verify -partial_chain -purpose sslserver -trusted ca.crt -untrusted tls.crt tls.crt
 openssl x509 -in tls.crt -noout -ext subjectAltName
 ```
 
