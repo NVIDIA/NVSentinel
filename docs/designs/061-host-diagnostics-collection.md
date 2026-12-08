@@ -1,97 +1,173 @@
-# ADR-061: Fault Management — Cloud-Independent Host Diagnostics in Log Collector
+# ADR-061: Fault Management — Host Diagnostics as an Independent Log Collector
 
 Status: Proposed for upstream review (tracking issue #1955). Maintainer acceptance is pending; no implementation lands before it.
 
 ## Context
 
-When fault-remediation takes a supported action on a node, it starts a log-collector Job on that node, in parallel with the drain, so diagnostics are captured before the node is rebooted or replaced (`docs/log-collection.md`). The Job collects:
+When fault-remediation handles an event with a supported action, it drains the node and then starts a log-collector Job on it (`docs/log-collection.md`). The remediation waits for that Job: `runLogCollectorAndRemediate` requeues the event until the Job completes, fails, or reaches `logCollector.timeout` (default 10 minutes), and only then creates the remediation CR (`fault-remediation/pkg/reconciler/reconciler.go`, `fault-remediation/pkg/remediation/remediation.go`). Every second the Job runs therefore delays the remediation.
 
-- `nvidia-bug-report`;
-- optionally, GPU Operator must-gather (cluster-scoped, off by default);
-- a host report (`sos report`), but **only** inside the GCP and AWS detection branches of `log-collector/entrypoint.sh`.
+`log-collector/entrypoint.sh` runs a fixed sequence under `set -e`:
 
-On-prem and other-cloud nodes therefore get no host report. This is true even on distributions that install host diagnostic tools by default: SUSE Linux Enterprise Server 16 ships both `sos` and `supportconfig` (supportutils). SUSE support works from `supportconfig` archives for the OS, which are not in the current artifact set.
+1. `nvidia-bug-report`, from the GCP COS path or from the GPU Operator driver pod;
+2. a SOS report, only inside the GCP and AWS detection branches;
+3. optionally, GPU Operator must-gather (cluster-scoped, off by default);
+4. one upload step for everything at the end.
 
-Measured on an idle SLES 16 node (arm64, 80 cores, btrfs root):
+This has four consequences:
 
-| `supportconfig` invocation | Time |
-|---|---|
-| default | 598 s |
-| `-k -c` (traced) | 687 s: btrfs ≈5 min, sysfs/memory ≈5 min, networking ≈2 min, zypper update checks ≈1.5 min |
-| default minus `BTRFS,UP,SYSFS,SAR,SMART` | 470 s |
-| `-m -k -c -q` (minimum set) | 17 s |
+- **The steps depend on each other.** If step 1 fails, for example on a node without a GPU Operator driver pod, the script exits and nothing else is collected.
+- **On-prem nodes get no host report.** The host report is the first artifact OS support teams ask for. SUSE support works from `supportconfig` archives, which are not in the current artifact set.
+- **A timeout loses everything.** Artifacts are uploaded only at the end, so a slow step loses the artifacts that already finished.
+- **The Job can outlive the wait.** After `logCollector.timeout`, fault-remediation proceeds to remediation. The Job has no `activeDeadlineSeconds` and is not deleted, so it keeps running while the node is rebooted or replaced.
 
-The log-collector's default timeout is 10 minutes.
+Log collection is also listed in [ADR-070](070-vendor-neutral-core.md) as vendor code inside a core component. The fault-remediation row of its component classification moves the log-collector Job template and its GPU Operator settings to a plugin ([#2421](https://github.com/NVIDIA/NVSentinel/issues/2421)). A host report is not vendor-specific, so it should not depend on the NVIDIA step that runs before it.
 
 Options considered:
 
 1. Distro-specific branches (`if SUSE then supportconfig`), next to the cloud branches.
-2. A generic, cloud-independent host-diagnostics step with tool auto-detection and a runtime profile.
-3. A free-form "run this command and collect this glob" hook.
+2. One more fixed step after `nvidia-bug-report`, with tool auto-detection and a runtime profile. This was the first revision of this ADR.
+3. An ordered list of independent collectors. The host report is one collector in the core, and vendors contribute their own collectors.
+4. A free-form "run this command and collect this glob" hook.
 
 ## Decision
 
-Add an opt-in, cloud-independent host-diagnostics step to log-collector. It runs the diagnostic tool already installed on the host, auto-detects `supportconfig` or `sos`, and has a `minimal` (default) and a `full` profile. It defaults off; the GCP/AWS SOS behaviour is unchanged.
+The log collector runs an ordered list of **independent collectors**, each with its own deadline. A collector failing, timing out, or being skipped never stops the others. Each collector's artifacts are uploaded as soon as it finishes. Host diagnostics is a **vendor-neutral core collector** (`host-report`). It runs the host's own `supportconfig` or `sos`, has a `minimal` (default) and a `full` profile, and is off by default. `nvidia-bug-report` and GPU Operator must-gather become NVIDIA collectors that move to the NVIDIA plugin under ADR-070. The GCP and AWS SOS collection keep their flags and behaviour as collectors of their own.
 
 ## Implementation
 
-- Helm (`charts/fault-remediation`), passed to the Job as environment variables like the existing log-collector settings:
-  ```yaml
-  logCollector:
-    hostDiagnostics:
-      enabled: false
-      tool: auto        # auto | supportconfig | sos
-      profile: minimal  # minimal | full
-      scrub: false      # remove sensitive data before upload
-      extraArgs: []
-  ```
-- `log-collector/entrypoint.sh`: a new step after `nvidia-bug-report`, outside the cloud branches, running via the existing `chroot /host`:
-  - The step runs the host's own binaries. NVSentinel ships no diagnostic tool, image, or sidecar container. Auto-detection checks for the tools inside `/host`. If neither tool is installed, the step logs a warning and is skipped, and the Job continues.
+### Collector runner (`log-collector/entrypoint.sh`)
+
+- **Collector contract.** A collector is a function or script that writes only to its own artifact directory. It ends in one of four ways:
+  - `ok`: exit 0.
+  - `skipped`: exit 0 with a `SKIP:<reason>` line, for example "disabled" or "neither supportconfig nor sos is installed on the host".
+  - `failed`: any other exit code.
+  - `timeout`: killed at its deadline.
+- **Isolation.** Each collector runs in its own process under `timeout --kill-after`. `timeout` signals the collector's whole process group, so children such as `supportconfig` workers do not outlive the deadline. `set -e` applies inside a collector, never across collectors.
+- **Deadlines and budget.**
+  - Each collector has its own deadline (`logCollector.collectorTimeout` by default, or one set per collector).
+  - The runner also receives `logCollector.timeout`, the time fault-remediation waits. It caps each collector's deadline at the time that remains minus an upload margin (30 s by default). If no time remains, it skips the remaining collectors with that reason.
+  - The Job therefore finishes, uploads included, before fault-remediation stops waiting, whatever the per-collector values add up to.
+- **Incremental upload.** After each collector, the runner uploads that collector's artifacts.
+- **Manifest.** After each collector, the runner updates a `collectors.json` manifest in the same file-server directory: name, status, seconds, reason, and artifact names. Someone who opens the directory sees what is missing and why.
+- **Exit status.** The Job exits non-zero if any enabled collector failed or timed out, after all collectors ran. Skipped collectors do not count. The existing `success`/`failure` metrics keep their meaning; a failure no longer means "nothing was collected".
+- **Order.** The list order is the run order; it does not create a dependency. The default is `nvidia-bug-report, gpu-operator-must-gather, gcp-sos, aws-sos, host-report`, so the short vendor reports are on the file server before the longer host report starts.
+
+### Host-report collector (core)
+
+- **Tool.** It runs the host's own binaries through the existing privileged `/host` mount. NVSentinel ships no diagnostic tool, image, or sidecar.
+  - `tool: auto` picks `supportconfig`, then `sos`. If neither is installed, the collector is skipped with that reason.
   - `supportconfig`
-    - minimal: `-Q -m -k -c -q -R <dir>`
+    - minimal: `-m -Q -k -c -q -R <dir>`
     - full: `-Q -k -c -q -R <dir>`
-    - artifact: `scc_*.txz` plus its `.md5`
-  - `sos`: `sos report --batch --tmp-dir=<dir>` (the existing invocation without `--all-logs` for minimal), artifact `sosreport-*.tar.*`
-  - It writes to a unique per-run directory, not a shared `/var/tmp`, and removes it after upload. That avoids the time-window glob the cloud branches use.
-  - `scrub: true` maps to `supportconfig -j` or `sos report --clean`. `supportconfig -j` requires the `supportutils-scrub` package, version 1.2 or later, on the host. The step checks for the scrubber before it starts. If scrubbing is requested and the scrubber is missing or fails, the step fails and uploads nothing, so an unscrubbed archive is never presented as scrubbed.
+    - artifacts: `scc_*.txz` and `.md5`
+  - `sos`: `sos report --batch --tmp-dir=<dir>`, plus `--all-logs` for `full`. Artifact: `sosreport-*.tar.*`.
   - `extraArgs` are appended verbatim.
-- If the GCP or AWS branch already produced a SOS report in the same run, host diagnostics are skipped, so a node never gets two host reports.
-- Timeout: `profile: full` documents that `logCollector.timeout` must be raised (≥ 20m suggested), and the chart warns in NOTES when `full` is used with the default 10m. *Open question for maintainers:* auto-raise instead?
-- Tests: entrypoint mock mode gains mock `supportconfig`/`sos`; helm-unittest covers env wiring and the defaults-off render; the defaults render byte-identically.
+- **Per-run directory.** It writes to `/var/tmp/nvsentinel-host-report-<run id>` on the host and removes it however the collector ends. This avoids the time-window glob the cloud branches use.
+- **Hostname.** The Job has its own UTS namespace, so a tool run through `chroot /host` records the **pod name** as the hostname: in the archive name, in `uname -a`, and in `summary.xml`. Support teams index reports by hostname. The collector runs the tool in a private UTS namespace whose hostname is the node's (`unshare --uts`, hostname from `/host/etc/hostname`, falling back to `NODE_NAME`). Only that command's namespace changes; the host and the rest of the pod do not. The cloud SOS collectors use the same wrapper.
+- **Stale `supportconfig` lock.** `supportconfig` refuses to start while `/run/supportconfig/supportconfig.pid` names a live PID. A run killed at its deadline leaves that file behind. The PID in it comes from the Job's PID namespace, so on the host it can name an unrelated live process: we saw `kswapd0`. Every later run on that node then fails until a reboot clears `/run`. After the collector ends, the runner removes the file only if this run wrote it (modified after the collector started). A file it did not write is left alone, and the collector reports `failed` with the tool's own message, `Error: A supportconfig instance is already running, PID <n>`.
+- **Scrub.** `scrub: true` adds `supportconfig -j` or `sos report --clean`.
+  - The collector first checks that the scrubber is installed (`supportutils-scrub` for `-j`). If scrubbing is requested and the scrubber is missing, the collector fails and uploads nothing, so an unscrubbed archive is never presented as scrubbed.
+  - Scrubbing is best effort, done by the host tool with its own defaults, and the docs say so. Scrubbed archives must still be treated as sensitive. See the measured results below.
+- **No duplicate host reports.** If a cloud SOS collector produced a report in the same run, `host-report` is skipped.
+
+### Helm (`charts/fault-remediation`)
+
+The values are passed to the Job as environment variables, like the existing log-collector settings. Existing keys keep their names and defaults.
+
+```yaml
+logCollector:
+  timeout: "10m"            # existing: how long remediation waits; also the Job's budget
+  collectorTimeout: "8m"    # new: default deadline of one collector
+  collectors: [nvidia-bug-report, gpu-operator-must-gather, gcp-sos, aws-sos, host-report]
+  hostDiagnostics:
+    enabled: false
+    tool: auto              # auto | supportconfig | sos
+    profile: minimal        # minimal | full
+    scrub: false
+    timeout: "5m"           # this collector's deadline, capped by the budget
+    extraArgs: []
+```
+
+With ADR-070, the core chart's default list is `[host-report]`, and the NVIDIA plugin chart adds its collectors. How a plugin ships collector scripts is part of [#2421](https://github.com/NVIDIA/NVSentinel/issues/2421), for example a ConfigMap mounted into the Job. Until then, all collectors ship in the log-collector image and the default list reproduces today's artifacts.
+
+### Tests
+
+- Entrypoint mock mode gets mock `supportconfig`/`sos` and cases for:
+  - a failing first collector;
+  - a collector killed at its deadline (process tree gone, per-run directory and PID file removed);
+  - the budget cap;
+  - the manifest contents.
+- helm-unittest covers the env wiring and the defaults-off render. The default render stays byte-identical apart from the new env variables.
 
 ## Rationale
 
-- Keeps distribution knowledge in one detection function rather than per-vendor branches (option 1), and stays meaningful on any distribution that ships `sos`.
-- The `minimal` profile fits the existing 10-minute budget, measured at 17 s. A full report is still one setting away when support asks for it.
-- `-k` stops `supportconfig` from loading kernel modules on the node being diagnosed. `-c` skips update-server checks that stall on air-gapped nodes.
-- Using the host's own tool keeps the report identical to what the distribution's support team expects, and adds no image to build, scan, or keep in step with the host.
+- **Independent collectors** address both review points: a missing driver pod no longer stops the host report, and no collector sits behind a vendor step. This is the ADR-070 split: the runner and `host-report` are core, and vendor collectors plug in.
+- **Bounded time.** A per-collector deadline plus the budget cap bounds the remediation delay by configuration rather than by tool behaviour. Incremental upload means a timeout costs only the collector that timed out.
+- **The `minimal` profile fits the existing budget.** It took 11–15 s on SLES 16 nodes, measured below. A full report is one setting away when support asks for it, with its cost stated in the docs.
+- **Host tools.** Using the host's own tool keeps the report identical to what the distribution's support team expects, and adds no image to build, scan, or keep in step with the host. `-k` stops `supportconfig` from loading kernel modules on the node being diagnosed, and `-c` skips update-server checks that stall on air-gapped nodes.
 
 ## Consequences
 
 ### Positive
 - On-prem clusters get the host report support teams ask for first, captured before remediation destroys the evidence.
-- SUSE users get the exact artifacts SUSE support consumes.
+- A failure in one collector no longer discards the others.
+- Each run says what was collected and why something is missing.
+- Vendors add collectors without editing a shared fixed sequence.
 
 ### Negative
-- Host reports can contain sensitive data (configuration, logs).
-- The report depends on the tool version installed on each host.
-- `full` profiles exceed the default timeout.
+- **Remediation delay.** Every enabled collector adds its runtime to the delay before remediation, because the Job runs between the drain and the remediation. `full` host reports took 160 s and 283 s on the test VMs and 598 s on a bare-metal node.
+- **Sensitive data.** Host reports can contain configuration and logs. Scrubbing reduces this but does not remove it.
+- **Tool versions.** The report depends on the tool version installed on each host.
+- **More moving parts.** The runner is more code than a straight script.
 
 ### Mitigations
-- Everything is off by default. Artifacts go to the existing in-cluster file server with its existing access controls.
-- `scrub: true` removes sensitive data before upload and fails closed when the scrubber is unavailable.
-- The chart warns about timeouts for `full`.
+- Everything new is off by default, and `minimal` is the default profile.
+- The budget cap keeps the Job inside `logCollector.timeout`, and the docs state the delay of `full`.
+- Artifacts go to the existing in-cluster file server with its existing access controls. Scrubbing fails closed when the scrubber is missing.
+- The runner is covered by mock-mode tests, including timeouts.
+
+## Prototype validation
+
+We ran a prototype of the runner and the `host-report` collector (about 380 lines of bash) on two single-node RKE2 clusters on SLES 16.0 arm64 VMs. Both had 32 vCPUs, SELinux enforcing (RKE2 `selinux: true`), and GPU Operator v26.7 with the SUSE precompiled driver; one ran RKE2 1.34, the other 1.36. The Job used the released `log-collector:v1.35.0` image with the prototype entrypoint mounted, the same spec as `charts/fault-remediation/files/log-collector-job.yaml`, and the chart's `incluster-file-server`. NVSentinel remediation was not installed, so no node was cordoned or rebooted.
+
+| Scenario | Result |
+|---|---|
+| Current entrypoint, both clusters | Job failed and uploaded nothing. `kubectl cp` needs `tar` in the driver container, and the SUSE precompiled driver image does not ship it. This will be filed as a separate issue; the prototype streams the report with `kubectl exec … cat` instead. |
+| Current entrypoint, no driver pod on the node | Job exits at step 1 and collects nothing. |
+| `minimal` profile | Bug report in 5 s, host report in 11–15 s, both uploaded; Job complete in about 25 s. |
+| No driver pod, `minimal` profile | `nvidia-bug-report` failed, the host report was still collected and uploaded, and the Job reported failure. |
+| `full` profile | Host report in 160 s and 283 s on the two VMs. An earlier measurement on an 80-core bare-metal node with a btrfs root took 598 s. |
+| `full` with a 45–60 s deadline | Killed on time. The bug report was already uploaded, and no `supportconfig` process, per-run directory, or PID file was left on the host. The next run succeeded. |
+| `full` with `logCollector.timeout: 90s` | The host-report deadline was capped to 54 s. The Job ended after 65 s, uploads included. |
+| Host without `supportconfig` or `sos` (SLES 16 minimal image) | `host-report` skipped with that reason. |
+| `scrub: true` without `supportutils-scrub` | Failed closed; nothing uploaded from that collector. |
+| `scrub: true` with `supportutils-scrub` 1.5 defaults | IPv4 occurrences went from 77 to 6. The remaining 6 were embedded in tokens such as `cn-<ip>`. Hostname, MAC addresses, and domain names remained. |
+| Without the UTS wrapper | Archive name, `uname -a`, and `summary.xml` showed the pod name. With it, they showed the node's hostname. |
+
+The SLES 16 repositories on the test nodes provide `supportconfig` (`supportutils`) and `supportutils-scrub`, but not `sos`. `sos` remains the tool on distributions that ship it.
 
 ## Alternatives Considered
 
 ### SUSE-specific branch next to the GCP/AWS branches
 **Rejected** because it multiplies vendor branches in the entrypoint, and on-prem `sos` users would still get nothing.
 
+### One more fixed step after `nvidia-bug-report` (first revision of this ADR)
+**Rejected** because it keeps a vendor-neutral collector behind an NVIDIA step under `set -e`, so a node without a driver pod never reaches it. It also keeps the single upload at the end, so a slow host report can lose the bug report.
+
+### Run collectors in parallel
+**Deferred.** It would shorten the delay to the slowest collector. But on a node that was just drained after a fault, two heavy tools at once compete for the same resources, and the order of artifacts on the file server is less predictable. The runner can add bounded concurrency later without changing the collector contract.
+
 ### Free-form command + glob hook
-**Rejected** as the primary interface because a raw `chroot /host <command>` setting is an unbounded privileged surface, and every user would have to know each tool's flags and output names. `extraArgs` keeps the useful flexibility.
+**Rejected** as the primary interface because a raw `chroot /host <command>` setting is an unbounded privileged surface, and every user would have to know each tool's flags and output names. `extraArgs` keeps the useful flexibility, and plugin collectors cover vendor-specific needs.
 
 ### Running `supportconfig` with default options
-**Rejected** as the default because it took 598 s on an idle node (687 s traced), which exceeds the 10-minute Job timeout under realistic load.
+**Rejected** as the default because it took 598 s on an idle bare-metal node, which exceeds the 10-minute budget under realistic load.
+
+## Open Questions
+
+1. **Bound the Job by `logCollector.timeout`?** Should the Job get `activeDeadlineSeconds` from `logCollector.timeout`, so it can never keep running after fault-remediation has moved on? This changes current behaviour for every collector, so it could be a separate change. The budget cap above already bounds the runner itself.
+2. **Collector packaging.** How do plugin collectors ship (#2421): scripts in a ConfigMap mounted into the Job, or a plugin-provided image per collector?
+3. **`hostPID` for `host-report`.** Should the collector also join the host PID namespace? `supportconfig`'s PID-file check would then compare PIDs from the same namespace. The cleanup above handles our own runs without it.
 
 ## Notes
 
@@ -102,7 +178,7 @@ Add an opt-in, cloud-independent host-diagnostics step to log-collector. It runs
 ## References
 
 - Tracking issue: #1955
-
-- `docs/log-collection.md`, `log-collector/entrypoint.sh`
-- supportutils `supportconfig -h` (3.2.14): `-m`, `-k`, `-c`, `-q`, `-x`, `-R`, `-j`
+- [ADR-070](070-vendor-neutral-core.md) (vendor-neutral core) and [#2421](https://github.com/NVIDIA/NVSentinel/issues/2421) (vendor plugin charts)
+- `docs/log-collection.md`, `log-collector/entrypoint.sh`, `fault-remediation/pkg/reconciler/reconciler.go` (`runLogCollectorAndRemediate`), `fault-remediation/pkg/remediation/remediation.go` (`checkLogCollectorTimedOut`)
+- supportutils `supportconfig -h` (3.2.14): `-m`, `-Q`, `-k`, `-c`, `-q`, `-R`, `-j`, `-x`; run lock in `/run/supportconfig/supportconfig.pid` (exit code 10)
 - `supportconfig(8)`: `-j` requires `supportutils-scrub` 1.2 or later
