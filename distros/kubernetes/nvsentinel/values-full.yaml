@@ -2319,7 +2319,7 @@ event-exporter:
     failureHandling:
       # Maximum retry attempts for failed event publishing
       # After this many failures, the event is logged and skipped
-      # Recommended: 17 retries = ~30 minutes with exponential backoff
+      # Recommended: 17 retries = ~48 minutes with exponential backoff
       maxRetries: 17
       
       # Initial backoff duration before first retry
