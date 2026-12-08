@@ -839,34 +839,6 @@ func TestCreateMaintenanceResource_UnverifiedCollision(t *testing.T) {
 	}
 }
 
-func TestSpecMatches(t *testing.T) {
-	tests := []struct {
-		name     string
-		desired  any
-		existing any
-		want     bool
-	}{
-		{name: "rendered float matches stored integer", desired: map[string]any{"id": float64(3)}, existing: map[string]any{"id": int64(3)}, want: true},
-		{name: "different numbers", desired: map[string]any{"id": float64(3)}, existing: map[string]any{"id": int64(4)}},
-		{name: "number does not match its string form", desired: map[string]any{"id": float64(3)}, existing: map[string]any{"id": "3"}},
-		{name: "rendered null matches a pruned field", desired: map[string]any{"x": nil}, existing: map[string]any{}, want: true},
-		{name: "missing desired field", desired: map[string]any{"x": "a"}, existing: map[string]any{}},
-		{name: "list against a scalar", desired: []any{"a"}, existing: "a"},
-		{name: "map against a list", desired: map[string]any{"a": "b"}, existing: []any{"b"}},
-		{name: "same list in another order", desired: []any{"a", "b"}, existing: []any{"b", "a"}},
-		{name: "integer at 2^53", desired: float64(1 << 53), existing: int64(1 << 53), want: true},
-		{name: "integer above 2^53 never matches", desired: float64(1<<53 + 2), existing: int64(1<<53 + 2)},
-		{name: "floats above 2^53 never match", desired: float64(1<<53 + 2), existing: float64(1<<53 + 2)},
-		{name: "integers that differ above 2^53", desired: float64(1 << 53), existing: int64(1<<53 + 1)},
-		{name: "list items with extra defaulted fields", desired: []any{map[string]any{"a": "b"}}, existing: []any{map[string]any{"a": "b", "c": "d"}}, want: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, specMatches(tt.desired, tt.existing))
-		})
-	}
-}
-
 // A GPUReset targets its node and its complete selector. Janitor resets every UUID and PCI bus ID in the selector,
 // and an omitted or empty selector resets all GPUs.
 func TestGPUResetTargetMatches(t *testing.T) {
@@ -948,21 +920,73 @@ func TestGPUResetTargetMatches(t *testing.T) {
 	}
 }
 
-// Only the Janitor GPUReset gets the selector comparison. A GPUReset of another API group, such as one that targets a
-// slot, uses the rendered-path comparison, so two different slots on the same node do not match.
-func TestTargetMatches_GPUResetComparisonOnlyForJanitorGroup(t *testing.T) {
-	gpuReset := func(group string, slot int64) *unstructured.Unstructured {
-		cr := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"nodeName": "node-a", "slot": slot}}}
-		cr.SetGroupVersionKind(schema.GroupVersionKind{Group: group, Version: "v1", Kind: "GPUReset"})
-
-		return cr
+// Only the Janitor GPUReset is checked before reuse. For any other kind, an existing CR with the generated name is
+// reused as success without reading it, even if its spec differs, so a template change cannot hold the event.
+func TestCreateMaintenanceResource_ExistingCROfOtherKind_ReusedWithoutCheck(t *testing.T) {
+	tests := []struct {
+		name string
+		gvk  schema.GroupVersionKind
+	}{
+		{name: "RebootNode", gvk: schema.GroupVersionKind{Group: "janitor.dgxc.nvidia.com", Version: "v1alpha1", Kind: "RebootNode"}},
+		{name: "GPUReset of another API group", gvk: schema.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "GPUReset"}},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			existing := &unstructured.Unstructured{}
+			existing.SetGroupVersionKind(tt.gvk)
+			existing.SetName(collisionCRName)
+			existing.Object["spec"] = map[string]any{"nodeName": collisionNode, "force": true}
 
-	desired := gpuReset("example.com", 1)
-	desired.Object["spec"].(map[string]any)["slot"] = float64(1) // as the rendered template decodes it
+			crGets := 0
+			fakeClient := fake.NewClientBuilder().
+				WithObjects(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: collisionNode}}, existing.DeepCopy()).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
+						opts ...client.GetOption) error {
+						if key.Name == collisionCRName {
+							crGets++
+						}
 
-	assert.True(t, targetMatches(desired, gpuReset("example.com", 1)))
-	assert.False(t, targetMatches(desired, gpuReset("example.com", 2)), "another slot is another target")
-	assert.True(t, targetMatches(gpuReset("janitor.dgxc.nvidia.com", 1), gpuReset("janitor.dgxc.nvidia.com", 2)),
-		"the Janitor GPUReset compares only the node and the selector")
+						return c.Get(ctx, key, obj, opts...)
+					},
+				}).
+				Build()
+
+			tmpl, err := template.New("cr").Parse(`apiVersion: {{.ApiGroup}}/{{.Version}}
+kind: ` + tt.gvk.Kind + `
+metadata:
+  name: maintenance-{{.NodeName}}-{{.HealthEventID}}
+spec:
+  nodeName: {{.NodeName}}
+  force: false`)
+			require.NoError(t, err)
+
+			actions := map[string]config.MaintenanceResource{
+				protos.RecommendedAction_RESTART_BM.String(): {
+					Version: tt.gvk.Version, ApiGroup: tt.gvk.Group, Kind: tt.gvk.Kind, TemplateFileName: "cr.yaml",
+				},
+			}
+			remediationClient := &FaultRemediationClient{
+				client:            fakeClient,
+				remediationConfig: config.TomlConfig{RemediationActions: actions},
+				templates:         map[string]*template.Template{protos.RecommendedAction_RESTART_BM.String(): tmpl},
+			}
+			eventData := &events.HealthEventData{
+				ID:          collisionEventID,
+				HealthEvent: &protos.HealthEvent{NodeName: collisionNode, RecommendedAction: protos.RecommendedAction_RESTART_BM},
+			}
+			groupConfig, err := common.GetGroupConfigForEvent(actions, eventData.HealthEvent)
+			require.NoError(t, err)
+
+			crName, err := remediationClient.CreateMaintenanceResource(context.Background(), eventData, groupConfig)
+			require.NoError(t, err)
+			assert.Equal(t, collisionCRName, crName)
+			assert.Zero(t, crGets, "the existing CR must not be read")
+
+			kept := &unstructured.Unstructured{}
+			kept.SetGroupVersionKind(tt.gvk)
+			require.NoError(t, fakeClient.Get(context.Background(), types.NamespacedName{Name: collisionCRName}, kept))
+			assert.Equal(t, existing.Object["spec"], kept.Object["spec"], "the existing CR must stay intact")
+		})
+	}
 }

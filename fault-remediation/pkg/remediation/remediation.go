@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
-	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -283,6 +282,19 @@ func (c *FaultRemediationClient) createMaintenanceCR(ctx context.Context, select
 	setEquivalenceGroupMarker(maintenance, group)
 
 	created, err := c.createOrReuseMaintenanceCR(ctx, maintenance)
+	if apierrors.IsAlreadyExists(err) {
+		tracing.RecordError(span, err)
+		span.SetAttributes(
+			attribute.String("fault_remediation.error.type", "maintenance_cr_already_exists_error"),
+			attribute.String("fault_remediation.error.message", err.Error()),
+		)
+
+		slog.InfoContext(ctx, "Maintenance CR already exists for node, treating as success",
+			"CR", maintenance.GetName(), "node", healthEventData.HealthEvent.NodeName)
+
+		return maintenance.GetName(), nil
+	}
+
 	if err != nil {
 		tracing.RecordError(span, err)
 		span.SetAttributes(
@@ -330,11 +342,11 @@ func setEquivalenceGroupMarker(maintenance *unstructured.Unstructured, group str
 	maintenance.SetAnnotations(annotations)
 }
 
-// ErrMaintenanceCRTargetMismatch reports that a CR for another target holds the generated name, which comes from the
-// node and the event ID only. Callers keep that CR and leave the event unresolved.
+// ErrMaintenanceCRTargetMismatch reports that a Janitor GPUReset for another target holds the generated name, which
+// comes from the node and the event ID only. Callers keep that CR and leave the event unresolved.
 var ErrMaintenanceCRTargetMismatch = errors.New("existing maintenance CR targets another node or device")
 
-// ErrMaintenanceCRUnverified reports that a maintenance CR with the generated name exists, or existed, but
+// ErrMaintenanceCRUnverified reports that a Janitor GPUReset with the generated name exists, or existed, but
 // could not be read to check its target. Callers handle it like ErrMaintenanceCRTargetMismatch.
 var ErrMaintenanceCRUnverified = errors.New("existing maintenance CR could not be verified")
 
@@ -348,8 +360,9 @@ func IsMaintenanceCRCollision(err error) bool {
 // the create that reports AlreadyExists and the read that verifies it, so the create runs once more.
 const maxMaintenanceCRCreates = 2
 
-// createOrReuseMaintenanceCR creates the maintenance CR, or reuses an existing CR with the same name and target. It
-// reports whether it created the CR.
+// createOrReuseMaintenanceCR creates the maintenance CR, or reuses an existing Janitor GPUReset with the same name
+// and target. It reports whether it created the CR. Only a GPUReset is checked, because it targets one device of the
+// node. For any other kind it returns the AlreadyExists error, which the caller treats as success.
 func (c *FaultRemediationClient) createOrReuseMaintenanceCR(ctx context.Context,
 	maintenance *unstructured.Unstructured,
 ) (bool, error) {
@@ -361,6 +374,10 @@ func (c *FaultRemediationClient) createOrReuseMaintenanceCR(ctx context.Context,
 
 		if !apierrors.IsAlreadyExists(err) {
 			return false, fmt.Errorf("failed to create maintenance CR: %w", err)
+		}
+
+		if maintenance.GroupVersionKind().GroupKind() != janitorGPUReset {
+			return false, err
 		}
 
 		existing := &unstructured.Unstructured{}
@@ -388,19 +405,19 @@ func (c *FaultRemediationClient) createOrReuseMaintenanceCR(ctx context.Context,
 		ErrMaintenanceCRUnverified, maintenance.GetName())
 }
 
-// checkExistingMaintenanceCR accepts an existing CR with the generated name only when it has the rendered target and,
-// if it carries an equivalence group marker, the same group. Otherwise it keeps the CR and returns
+// checkExistingMaintenanceCR accepts an existing GPUReset with the generated name only when it has the rendered target
+// and, if it carries an equivalence group marker, the same group. Otherwise it keeps the CR and returns
 // ErrMaintenanceCRTargetMismatch.
 func checkExistingMaintenanceCR(ctx context.Context, desired, existing *unstructured.Unstructured) error {
 	desiredGroup := desired.GetAnnotations()[crstatus.EquivalenceGroupAnnotationKey]
 	existingGroup := existing.GetAnnotations()[crstatus.EquivalenceGroupAnnotationKey]
 	sameGroup := existingGroup == "" || existingGroup == desiredGroup
 
-	if !sameGroup || !targetMatches(desired, existing) {
+	if !sameGroup || !gpuResetTargetMatches(desired.Object["spec"], existing.Object["spec"]) {
 		slog.WarnContext(ctx, "Maintenance CR already exists for another target; keeping it and leaving the event unresolved",
 			"CR", desired.GetName(), "group", desiredGroup, "existingGroup", existingGroup)
 
-		return fmt.Errorf("%w: CR %s does not have the rendered spec of group %s", ErrMaintenanceCRTargetMismatch,
+		return fmt.Errorf("%w: CR %s does not have the rendered target of group %s", ErrMaintenanceCRTargetMismatch,
 			desired.GetName(), desiredGroup)
 	}
 
@@ -412,16 +429,6 @@ func checkExistingMaintenanceCR(ctx context.Context, desired, existing *unstruct
 
 // janitorGPUReset is the Janitor GPUReset, whose target is its node and its complete GPU selector.
 var janitorGPUReset = schema.GroupKind{Group: "janitor.dgxc.nvidia.com", Kind: "GPUReset"}
-
-// targetMatches compares the target of the rendered CR with the existing CR. For a kind other than the Janitor
-// GPUReset, the rendered spec is the target.
-func targetMatches(desired, existing *unstructured.Unstructured) bool {
-	if desired.GroupVersionKind().GroupKind() == janitorGPUReset {
-		return gpuResetTargetMatches(desired.Object["spec"], existing.Object["spec"])
-	}
-
-	return specMatches(desired.Object["spec"], existing.Object["spec"])
-}
 
 // gpuResetTargetMatches requires the same node and the same sets of UUIDs and PCI bus IDs. Janitor resets every
 // device in the selector, and an omitted or empty selector means all GPUs.
@@ -492,92 +499,6 @@ func stringSet(value any) ([]string, bool) {
 	slices.Sort(set)
 
 	return slices.Compact(set), true
-}
-
-// specMatches reports whether every leaf of the desired spec equals the value at the same path in the existing spec.
-// Fields that only the existing spec has, such as CRD defaults, are ignored. A list matches only a list of the same
-// length whose items match in order.
-func specMatches(desired, existing any) bool {
-	switch typed := desired.(type) {
-	case map[string]any:
-		return specMapMatches(typed, existing)
-	case []any:
-		return specListMatches(typed, existing)
-	default:
-		return scalarsEqual(typed, existing)
-	}
-}
-
-func specMapMatches(desired map[string]any, existing any) bool {
-	existingMap, ok := existing.(map[string]any)
-	if !ok {
-		return false
-	}
-
-	for key, value := range desired {
-		if !specMatches(value, existingMap[key]) {
-			return false
-		}
-	}
-
-	return true
-}
-
-func specListMatches(desired []any, existing any) bool {
-	existingList, ok := existing.([]any)
-	if !ok || len(existingList) != len(desired) {
-		return false
-	}
-
-	for i := range desired {
-		if !specMatches(desired[i], existingList[i]) {
-			return false
-		}
-	}
-
-	return true
-}
-
-// maxExactNumber is the largest magnitude at which a float64 holds every integer exactly.
-const maxExactNumber = 1 << 53
-
-// scalarsEqual compares two leaf values. The rendered template decodes numbers as float64 and the API server returns
-// integers as int64, so numbers compare by value, and a number above 2^53 in magnitude never matches.
-func scalarsEqual(desired, existing any) bool {
-	desiredNumber, desiredIsNumber := numberValue(desired)
-	existingNumber, existingIsNumber := numberValue(existing)
-
-	if desiredIsNumber || existingIsNumber {
-		return desiredIsNumber && existingIsNumber && math.Abs(desiredNumber) <= maxExactNumber &&
-			math.Abs(existingNumber) <= maxExactNumber && desiredNumber == existingNumber
-	}
-
-	return desired == existing
-}
-
-// numberValue returns a number as float64. An integer above 2^53 in magnitude becomes +Inf, so that rounding cannot
-// bring it into the exact range.
-func numberValue(value any) (float64, bool) {
-	switch typed := value.(type) {
-	case int:
-		return integerValue(int64(typed)), true
-	case int32:
-		return float64(typed), true
-	case int64:
-		return integerValue(typed), true
-	case float64:
-		return typed, true
-	default:
-		return 0, false
-	}
-}
-
-func integerValue(value int64) float64 {
-	if value > maxExactNumber || value < -maxExactNumber {
-		return math.Inf(1)
-	}
-
-	return float64(value)
 }
 
 // updateRemediationAnnotationIfNeeded updates node remediation state when equivalence group
