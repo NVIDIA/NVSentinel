@@ -58,7 +58,7 @@ type nodeStore struct {
 	// This store is for fault-quarantine, so RecordDrain and RecordRemediation return ErrNodeStoreUnsupported.
 	datastore.UnsupportedNodeStore
 
-	client client.Client // no cache: the CRD check and the writes
+	client client.Client // no cache: the CRD check, the live read of Recheck and the writes
 	config *rest.Config  // the client configuration of the module, for the cache
 
 	watched atomic.Bool
@@ -285,6 +285,7 @@ func viewOf(obj *v1alpha1.NodeHealth) (*datastore.NodeView, error) {
 		NodeUID:     nodeUIDOf(obj),
 		ID:          string(obj.UID),
 		Version:     obj.ResourceVersion,
+		Generation:  obj.Generation,
 		Latest:      datastore.OrderKey(obj.Spec.Seq),
 		Quarantine:  quarantineOf(obj.Status.FaultQuarantine),
 		Drain:       drainOf(obj.Status.NodeDrainer),
@@ -403,6 +404,7 @@ func quarantineOf(s *v1alpha1.FaultQuarantineStatus) *datastore.QuarantineStatus
 		Session:         s.Session,
 		State:           datastore.QuarantineState(s.State),
 		ReportAgainUpTo: datastore.OrderKey(s.ReportAgainUpTo),
+		EndedUpTo:       datastore.OrderKey(s.EndedUpTo),
 	}
 }
 
@@ -489,6 +491,32 @@ func orderKeys(seqs []int64) []datastore.OrderKey {
 	return keys
 }
 
+// Recheck reads the object of v.Node from the API server. It returns ErrViewChanged when the object is gone, or has
+// another UID or another metadata.generation than v.
+func (s *nodeStore) Recheck(ctx context.Context, v *datastore.NodeView) error {
+	if v == nil {
+		return errNoView
+	}
+
+	obj := &v1alpha1.NodeHealth{}
+
+	err := s.client.Get(ctx, client.ObjectKey{Name: v.Node}, obj)
+	if apierrors.IsNotFound(err) {
+		return fmt.Errorf("%w: NodeHealth %s is gone", datastore.ErrViewChanged, v.Node)
+	}
+
+	if err != nil {
+		return fmt.Errorf("read NodeHealth %s from the API server: %w", v.Node, err)
+	}
+
+	if string(obj.UID) != v.ID || obj.Generation != v.Generation {
+		return fmt.Errorf("%w: NodeHealth %s has UID %s and generation %d, and the view has %s and %d",
+			datastore.ErrViewChanged, v.Node, obj.UID, obj.Generation, v.ID, v.Generation)
+	}
+
+	return nil
+}
+
 // RecordQuarantine writes the next session number and Quarantined, or WouldQuarantine for q.DryRun. It keeps the
 // report-again request.
 func (s *nodeStore) RecordQuarantine(ctx context.Context, v *datastore.NodeView, q datastore.Quarantine) error {
@@ -509,7 +537,7 @@ func (s *nodeStore) RecordQuarantine(ctx context.Context, v *datastore.NodeView,
 
 // RecordRelease writes Released for the session. A cancel writes Cancelled and raises the report-again request to
 // v.Latest. A cancel when no session holds the node takes the next session number. So the end state of the earlier
-// session stays for the other consumers.
+// session stays for the other consumers. Both raise endedUpTo to v.Latest.
 func (s *nodeStore) RecordRelease(ctx context.Context, v *datastore.NodeView, r datastore.Release) error {
 	if v == nil {
 		return errNoView
@@ -517,6 +545,7 @@ func (s *nodeStore) RecordRelease(ctx context.Context, v *datastore.NodeView, r 
 
 	next := sectionOf(v.Quarantine)
 	next.State = v1alpha1.QuarantineStateReleased
+	next.EndedUpTo = max(next.EndedUpTo, int64(v.Latest))
 
 	if r.Cancelled {
 		if !v.Quarantine.Holds() {
@@ -560,6 +589,7 @@ func sectionOf(q *datastore.QuarantineStatus) v1alpha1.FaultQuarantineStatus {
 
 	return v1alpha1.FaultQuarantineStatus{
 		Session: q.Session, State: v1alpha1.QuarantineState(q.State), ReportAgainUpTo: int64(q.ReportAgainUpTo),
+		EndedUpTo: int64(q.EndedUpTo),
 	}
 }
 

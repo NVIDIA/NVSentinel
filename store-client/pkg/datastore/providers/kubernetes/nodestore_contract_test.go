@@ -194,6 +194,13 @@ func contractSection(session int64, state v1alpha1.QuarantineState, upTo int64) 
 	return &v1alpha1.FaultQuarantineStatus{Session: session, State: state, ReportAgainUpTo: upTo}
 }
 
+// contractEnded returns s with endedUpTo, the spec.seq of the latest record of a session end.
+func contractEnded(s *v1alpha1.FaultQuarantineStatus, endedUpTo int64) *v1alpha1.FaultQuarantineStatus {
+	s.EndedUpTo = endedUpTo
+
+	return s
+}
+
 // contractQuarantine returns a stored section of fault-quarantine as a view shows it. It returns nil for nil.
 func contractQuarantine(s *v1alpha1.FaultQuarantineStatus) *datastore.QuarantineStatus {
 	if s == nil {
@@ -202,7 +209,7 @@ func contractQuarantine(s *v1alpha1.FaultQuarantineStatus) *datastore.Quarantine
 
 	return &datastore.QuarantineStatus{
 		Session: s.Session, State: datastore.QuarantineState(s.State),
-		ReportAgainUpTo: datastore.OrderKey(s.ReportAgainUpTo),
+		ReportAgainUpTo: datastore.OrderKey(s.ReportAgainUpTo), EndedUpTo: datastore.OrderKey(s.EndedUpTo),
 	}
 }
 
@@ -747,15 +754,15 @@ func TestWatch_OlderCRD_FailsOnlyForAFieldThatTheConsumerWrites(t *testing.T) {
 }
 
 // RecordQuarantine starts the next session: Quarantined, or WouldQuarantine in dry run. The report-again request
-// stays.
+// and endedUpTo stay.
 func TestRecordQuarantine_Sections_WriteTheNextSession(t *testing.T) {
 	contractRunWrites(t, []contractWrite{
 		{name: "no section", write: contractStart(false),
 			want: contractSection(1, v1alpha1.QuarantineStateQuarantined, 0)},
 		{name: "no section, dry run", write: contractStart(true),
 			want: contractSection(1, v1alpha1.QuarantineStateWouldQuarantine, 0)},
-		{name: "after a release", seed: contractSection(2, v1alpha1.QuarantineStateReleased, 2),
-			write: contractStart(false), want: contractSection(3, v1alpha1.QuarantineStateQuarantined, 2)},
+		{name: "after a release", seed: contractEnded(contractSection(2, v1alpha1.QuarantineStateReleased, 2), 3),
+			write: contractStart(false), want: contractEnded(contractSection(3, v1alpha1.QuarantineStateQuarantined, 2), 3)},
 		{name: "after a cancel, dry run", seed: contractSection(2, v1alpha1.QuarantineStateCancelled, 3),
 			write: contractStart(true), want: contractSection(3, v1alpha1.QuarantineStateWouldQuarantine, 3)},
 		{name: "after a report-again request alone", seed: contractSection(0, "", 3),
@@ -765,23 +772,23 @@ func TestRecordQuarantine_Sections_WriteTheNextSession(t *testing.T) {
 
 // RecordRelease ends the session that holds the node, with the same request. A cancel also sets the request to
 // Latest. A cancel when no session holds the node takes the next session number. So the end state of the earlier
-// session stays.
+// session stays. Each record of a session end sets endedUpTo to Latest.
 func TestRecordRelease_Sections_EndOrCancelTheSession(t *testing.T) {
 	contractRunWrites(t, []contractWrite{
 		{name: "holding session ends", seed: contractSection(2, v1alpha1.QuarantineStateQuarantined, 1),
-			write: contractRelease(false), want: contractSection(2, v1alpha1.QuarantineStateReleased, 1)},
+			write: contractRelease(false), want: contractEnded(contractSection(2, v1alpha1.QuarantineStateReleased, 1), 3)},
 		{name: "holding session is cancelled", seed: contractSection(2, v1alpha1.QuarantineStateQuarantined, 1),
-			write: contractRelease(true), want: contractSection(2, v1alpha1.QuarantineStateCancelled, 3)},
+			write: contractRelease(true), want: contractEnded(contractSection(2, v1alpha1.QuarantineStateCancelled, 3), 3)},
 		{name: "dry-run session is cancelled", seed: contractSection(2, v1alpha1.QuarantineStateWouldQuarantine, 1),
-			write: contractRelease(true), want: contractSection(2, v1alpha1.QuarantineStateCancelled, 3)},
+			write: contractRelease(true), want: contractEnded(contractSection(2, v1alpha1.QuarantineStateCancelled, 3), 3)},
 		{name: "cancel after a release takes the next session",
-			seed:  contractSection(2, v1alpha1.QuarantineStateReleased, 1),
-			write: contractRelease(true), want: contractSection(3, v1alpha1.QuarantineStateCancelled, 3)},
+			seed:  contractEnded(contractSection(2, v1alpha1.QuarantineStateReleased, 1), 2),
+			write: contractRelease(true), want: contractEnded(contractSection(3, v1alpha1.QuarantineStateCancelled, 3), 3)},
 		{name: "cancel after a cancel takes the next session",
-			seed:  contractSection(2, v1alpha1.QuarantineStateCancelled, 2),
-			write: contractRelease(true), want: contractSection(3, v1alpha1.QuarantineStateCancelled, 3)},
+			seed:  contractEnded(contractSection(2, v1alpha1.QuarantineStateCancelled, 2), 2),
+			write: contractRelease(true), want: contractEnded(contractSection(3, v1alpha1.QuarantineStateCancelled, 3), 3)},
 		{name: "cancel with no section takes session 1", write: contractRelease(true),
-			want: contractSection(1, v1alpha1.QuarantineStateCancelled, 3)},
+			want: contractEnded(contractSection(1, v1alpha1.QuarantineStateCancelled, 3), 3)},
 	})
 }
 
@@ -879,6 +886,70 @@ func TestWrites_StaleView_ReturnErrViewChanged(t *testing.T) {
 	})
 }
 
+// Recheck reads the object from the API server. It accepts a view that only a write to a status section made older.
+// It returns ErrViewChanged after a write of the connector, a clear included, after a hand edit of spec that keeps
+// spec.seq, and for an object that is gone or that the connector created again.
+func TestRecheck_ConnectorWrites_ReturnErrViewChanged(t *testing.T) {
+	store := contractStore(t, testConfig)
+	contractWatch(t, store)
+
+	tests := []struct {
+		name    string
+		change  func(t *testing.T, node string) // writes or deletes the object of node after the view
+		changed bool
+	}{
+		{name: "no write", change: func(*testing.T, string) {}},
+		{name: "node-drainer write", change: func(t *testing.T, node string) {
+			contractPatchStatus(t, node, map[string]any{
+				"nodeDrainer": v1alpha1.NodeDrainerStatus{Session: 1, ReportAgainUpTo: 1},
+			})
+		}},
+		{name: "connector write of a fault", changed: true, change: func(t *testing.T, node string) {
+			w, _ := newTestWriter()
+			apply(t, w, 1, unhealthy(node, codes("d")))
+		}},
+		{name: "connector write of a clear", changed: true, change: func(t *testing.T, node string) {
+			w, _ := newTestWriter()
+			apply(t, w, 1, healthy(node, codes("a", "b", "c")))
+		}},
+		{name: "a hand edit of spec that keeps spec.seq", changed: true, change: func(t *testing.T, node string) {
+			object := get(t, node)
+			object.Spec.Checks = nil
+			require.NoError(t, testClient.Update(t.Context(), object))
+		}},
+		{name: "delete", changed: true, change: func(t *testing.T, node string) {
+			require.NoError(t, testClient.Delete(t.Context(), get(t, node)))
+		}},
+		{name: "a new object", changed: true, change: func(t *testing.T, node string) {
+			require.NoError(t, testClient.Delete(t.Context(), get(t, node)))
+
+			w, _ := newTestWriter()
+			apply(t, w, 1, unhealthy(node, codes("a", "b", "c")))
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node := contractNode(t, nil)
+			v := contractView(t, store, node)
+			tt.change(t, node)
+
+			err := store.Recheck(t.Context(), v)
+			if tt.changed {
+				require.ErrorIs(t, err, datastore.ErrViewChanged)
+
+				return
+			}
+
+			require.NoError(t, err)
+		})
+	}
+
+	t.Run("no view", func(t *testing.T) {
+		assert.Error(t, store.Recheck(t.Context(), nil))
+	})
+}
+
 // A write of fault-quarantine changes only the known fields of its own section. A field of a newer release in
 // the section, spec, the generation and the sections of the other consumers stay as they are.
 func TestWrites_FieldsOfANewerRelease_StayAndGenerationDoesNotChange(t *testing.T) {
@@ -915,10 +986,11 @@ func TestWrites_FieldsOfANewerRelease_StayAndGenerationDoesNotChange(t *testing.
 		}
 	}
 
-	assert.Equal(t, contractSection(3, v1alpha1.QuarantineStateReleased, 3), get(t, node).Status.FaultQuarantine)
+	assert.Equal(t, contractEnded(contractSection(3, v1alpha1.QuarantineStateReleased, 3), 3),
+		get(t, node).Status.FaultQuarantine)
 }
 
-// The node store works with only these rules: list and watch on NodeHealth objects, patch on their status, and
+// The node store works with only these rules: get, list and watch on NodeHealth objects, patch on their status, and
 // get on the NodeHealth CRD. The RBAC rules of fault-quarantine in Kubernetes mode come from this test.
 func TestNodeStore_OnlyTheNeededRules_WatchesViewsAndWrites(t *testing.T) {
 	const user = "contract-fault-quarantine"
@@ -927,7 +999,7 @@ func TestNodeStore_OnlyTheNeededRules_WatchesViewsAndWrites(t *testing.T) {
 	role := &rbacv1.ClusterRole{
 		ObjectMeta: metav1.ObjectMeta{Name: user},
 		Rules: []rbacv1.PolicyRule{
-			{APIGroups: []string{group}, Resources: []string{"nodehealths"}, Verbs: []string{"list", "watch"}},
+			{APIGroups: []string{group}, Resources: []string{"nodehealths"}, Verbs: []string{"get", "list", "watch"}},
 			{APIGroups: []string{group}, Resources: []string{"nodehealths/status"}, Verbs: []string{"patch"}},
 			{APIGroups: []string{apiextensionsv1.GroupName}, Resources: []string{"customresourcedefinitions"},
 				ResourceNames: []string{CRDName}, Verbs: []string{"get"}},
@@ -961,12 +1033,14 @@ func TestNodeStore_OnlyTheNeededRules_WatchesViewsAndWrites(t *testing.T) {
 	store := contractStore(t, authenticated.Config())
 	log := contractWatch(t, store)
 	v := contractView(t, store, node)
+	require.NoError(t, store.Recheck(t.Context(), v))
 
 	for _, write := range contractEveryWrite {
 		require.NoError(t, write.write(t.Context(), store, v), write.name)
 	}
 
-	assert.Equal(t, contractSection(2, v1alpha1.QuarantineStateReleased, 3), get(t, node).Status.FaultQuarantine)
+	assert.Equal(t, contractEnded(contractSection(2, v1alpha1.QuarantineStateReleased, 3), 3),
+		get(t, node).Status.FaultQuarantine)
 
 	w, _ := newTestWriter()
 	mark := log.mark()

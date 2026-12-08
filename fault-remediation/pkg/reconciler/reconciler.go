@@ -2160,7 +2160,8 @@ func (r *FaultRemediationReconciler) evaluateExistingCRStatus(ctx context.Contex
 
 	groupStates := sortedEquivalenceGroupStates(common.FilterEquivalenceGroupStates(groupConfig, state))
 
-	decision, groupsToRemove, err := r.evaluateExistingCRs(ctx, statusChecker, groupStates, eventCreatedAt, nodeName)
+	decision, groupsToRemove, err := r.evaluateExistingCRs(
+		ctx, statusChecker, groupStates, groupConfig.EffectiveEquivalenceGroup, eventCreatedAt, nodeName)
 	if err != nil {
 		return existingCRDecision{}, nil, err
 	}
@@ -2178,6 +2179,7 @@ func (r *FaultRemediationReconciler) evaluateExistingCRs(
 	ctx context.Context,
 	statusChecker crstatus.CRStatusCheckerInterface,
 	groupStates []namedEquivalenceGroupState,
+	effectiveGroup string,
 	eventCreatedAt time.Time,
 	nodeName string,
 ) (existingCRDecision, []string, error) {
@@ -2190,7 +2192,7 @@ func (r *FaultRemediationReconciler) evaluateExistingCRs(
 			continue
 		}
 
-		decision, err := r.evaluateExistingCR(ctx, statusChecker, groupState, eventCreatedAt, nodeName)
+		decision, err := r.evaluateExistingCR(ctx, statusChecker, groupState, effectiveGroup, eventCreatedAt, nodeName)
 		if err != nil {
 			return existingCRDecision{}, nil, err
 		}
@@ -2221,6 +2223,7 @@ func (r *FaultRemediationReconciler) evaluateExistingCR(
 	ctx context.Context,
 	statusChecker crstatus.CRStatusCheckerInterface,
 	groupState namedEquivalenceGroupState,
+	effectiveGroup string,
 	eventCreatedAt time.Time,
 	nodeName string,
 ) (existingCRDecision, error) {
@@ -2238,7 +2241,7 @@ func (r *FaultRemediationReconciler) evaluateExistingCR(
 
 		return existingCRDecision{shouldCreate: false, crName: crName, inProgress: true}, nil
 	case crstatus.CRStateSucceeded:
-		return r.evaluateSucceededCR(ctx, groupState, eventCreatedAt, nodeName), nil
+		return r.evaluateSucceededCR(ctx, groupState, effectiveGroup, eventCreatedAt, nodeName), nil
 	case crstatus.CRStateNotFound, crstatus.CRStateFailed:
 		slog.InfoContext(ctx, "CR completed or failed, allowing retry", "node", nodeName, "crName", crName)
 
@@ -2253,6 +2256,7 @@ func (r *FaultRemediationReconciler) evaluateExistingCR(
 func (r *FaultRemediationReconciler) evaluateSucceededCR(
 	ctx context.Context,
 	groupState namedEquivalenceGroupState,
+	effectiveGroup string,
 	eventCreatedAt time.Time,
 	nodeName string,
 ) existingCRDecision {
@@ -2267,7 +2271,10 @@ func (r *FaultRemediationReconciler) evaluateSucceededCR(
 	slog.InfoContext(ctx, "CR completed successfully but event is outside remediation session, allowing new CR",
 		"node", nodeName, "crName", crName)
 
-	return existingCRDecision{shouldCreate: true, removeGroup: true}
+	// Only an event of the same effective group replaces a succeeded session; a superseded
+	// group event must leave the superseding group's record intact so pending events of the
+	// superseding session are still covered.
+	return existingCRDecision{shouldCreate: true, removeGroup: groupState.name == effectiveGroup}
 }
 
 func eventCoveredByRemediationSession(eventCreatedAt, remediationCreatedAt time.Time) bool {

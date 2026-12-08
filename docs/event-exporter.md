@@ -77,7 +77,7 @@ event-exporter:
     
     # Failure handling
     failureHandling:
-      maxRetries: 17      # ~30 minutes
+      maxRetries: 17      # ~48 minutes
       initialBackoff: "1s"
       maxBackoff: "5m"
       backoffMultiplier: 2.0
@@ -152,7 +152,7 @@ Supports the OAuth2 client credentials flow with automatic token refresh for sec
 
 ### Exponential Backoff
 
-Retries failed publishes with configurable exponential backoff (up to ~30 minutes by default).
+Retries failed publishes with configurable exponential backoff (about 48 minutes of backoff by default).
 
 ### Custom Metadata
 
