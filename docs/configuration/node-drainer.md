@@ -296,18 +296,20 @@ node-drainer:
 
 In a full drain, node-drainer skips a pod that is in NotReady state for longer than this timeout. It does not evict the pod, and it does not wait for the pod in any eviction mode. Thus, the drain can complete while the pod stays on the node. Node-drainer skips these pods because they are already unhealthy and unlikely to respond to eviction requests.
 
-### GPU-Only Draining
+### Drain Only Pods That Use Configured Devices
 
-If enabled, the node-drainer limits pod eviction to the workloads that request GPU resources.
+If enabled, a full drain evicts only the pods that use a device listed in [`global.partialRemediationEntityTypes`](#partial-drain). By default, these devices are NVIDIA GPUs.
 
 ```yaml
 node-drainer:
-  drainGPUPods: false
+  drainOnlyConfiguredDevicePods: false
 ```
 
-The node-drainer detects GPU resource requests through device annotations added to pods by the pod device mapper. Pods with device annotations are identified as GPU workloads and eligible for eviction. A pod without the annotation is also a GPU workload if it requests a device of any entity type in [`global.partialRemediationEntityTypes`](#partial-drain), through a container limit for one of its `resourceNames` or a DRA ResourceClaim for one of its `deviceClasses`. The default container limits are `nvidia.com/gpu`, `nvidia.com/pgpu` and `nvidia.com/gpu.shared`. The default DeviceClass is `gpu.nvidia.com`. If the node-drainer cannot read a ResourceClaim, the drain stops and retries.
+`drainGPUPods` is the old name of this value. It still works, but it is deprecated. If either value is `true`, the option is on.
 
-The pod device mapper adds device annotations to pods that request GPU resources. The annotations have this format:
+A pod uses a device if the pod device mapper added the device annotation to it. A pod without the annotation also uses a device if it requests a device of any entity type in `global.partialRemediationEntityTypes`, through a container limit for one of its `resourceNames` or a DRA ResourceClaim for one of its `deviceClasses`. The default container limits are `nvidia.com/gpu`, `nvidia.com/pgpu` and `nvidia.com/gpu.shared`. The default DeviceClass is `gpu.nvidia.com`. If the node-drainer cannot read a ResourceClaim, the drain stops and retries.
+
+The device annotation has this format:
 
 ```yaml
 annotations:
@@ -316,7 +318,7 @@ annotations:
 
 #### Behavior
 
-- **When enabled (`true`)**: During drain operations, node-drainer evicts only pods that have GPU device annotations, or that request GPUs through container limits or DRA claims. It keeps pods without GPU requests, to maintain critical infrastructure services
+- **When enabled (`true`)**: During a full drain, node-drainer evicts only the pods that use a configured device. It keeps the other pods, such as infrastructure services, on the node. A partial drain already selects only the pods that use the failed device
 - **When disabled (`false`)**: Node-drainer evicts all eligible pods in the configured namespaces (default behavior)
 
 ## Pod Drain Policies

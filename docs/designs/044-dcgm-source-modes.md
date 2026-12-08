@@ -1,5 +1,7 @@
 # ADR-044: GPU Health Monitor - DCGM Source Modes
 
+Status: Proposed to be superseded in part by [ADR-078](078-dcgm-runtime-client-selection.md): `embedded-mode` hostengine ownership moves from `gpu-health-monitor` to `nvsentinel-dcgm-proxy`.
+
 ## Context
 
 NVSentinel currently treats the GPU Operator DCGM pod and service as the normal DCGM source. The labeler derives `nvsentinel.dgxc.nvidia.com/dcgm.version` from DCGM pod images, and the GPU health monitor DaemonSets use that label to select the matching DCGM-major image.

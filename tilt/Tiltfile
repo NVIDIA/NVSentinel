@@ -324,9 +324,20 @@ cert_manager_objects = [
     'janitor-webhook-cert:certificate',
     'janitor-selfsigned-issuer:issuer',
     'janitor-provider-grpc-cert:certificate',
+]
+# lifecycle-manager renders these only with webhook.certProvider cert-manager,
+# and Tilt fails on a missing object.
+rendered_cert_manager = {}
+for obj in decode_yaml_stream(yaml):
+    if obj and obj.get('kind') in ('Certificate', 'Issuer'):
+        rendered_cert_manager['%s:%s' % (obj['metadata']['name'], obj['kind'].lower())] = True
+lifecycle_manager_cert = 'lifecycle-manager-webhook-cert:certificate' in rendered_cert_manager
+for name in [
     'lifecycle-manager-webhook-cert:certificate',
     'lifecycle-manager-selfsigned-issuer:issuer',
-]
+]:
+    if name in rendered_cert_manager:
+        cert_manager_objects.append(name)
 if preflight_enabled:
     # Only the cert-manager provider renders these; other webhook.certProvider
     # values render none of them, and Tilt fails on a missing object.
@@ -400,16 +411,19 @@ k8s_resource(
     resource_deps=['janitor', 'wait-for-janitor-provider-cert'],
 )
 
-local_resource(
-    'wait-for-lifecycle-manager-cert',
-    cmd='kubectl wait --for=condition=Ready --timeout=300s certificate/lifecycle-manager-webhook-cert -n nvsentinel',
-    resource_deps=['cert-manager-resources'],
-    allow_parallel=True,
-)
+lifecycle_manager_deps = ['nvcre-certification-crd']
+if lifecycle_manager_cert:
+    local_resource(
+        'wait-for-lifecycle-manager-cert',
+        cmd='kubectl wait --for=condition=Ready --timeout=300s certificate/lifecycle-manager-webhook-cert -n nvsentinel',
+        resource_deps=['cert-manager-resources'],
+        allow_parallel=True,
+    )
+    lifecycle_manager_deps.insert(0, 'wait-for-lifecycle-manager-cert')
 
 k8s_resource(
     'lifecycle-manager',
-    resource_deps=['wait-for-lifecycle-manager-cert', 'nvcre-certification-crd'],
+    resource_deps=lifecycle_manager_deps,
 )
 
 if use_percona:

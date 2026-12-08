@@ -62,12 +62,15 @@ deleteAfterTimeoutMinutes: 60
 # Default: 5 minutes if not specified (validated in config.go)
 notReadyTimeoutMinutes: 5
 
-# Flag to restrict draining to GPU workloads
-# If enabled, only pods with the metadata-collector device annotation
-# (indicating assigned GPU devices) are eligible for draining. Pods without
-# the annotation are also eligible if they request GPUs through container
-# limits or a DRA ResourceClaim for the gpu.nvidia.com DeviceClass
-# Default: false if not specified
+# Restrict full drains to the pods that use a device listed in
+# global.partialRemediationEntityTypes (NVIDIA GPUs by default).
+# A pod is eligible if it has the dgxc.nvidia.com/devices annotation from the
+# pod device mapper, or requests one of the devices through a container limit
+# or a DRA ResourceClaim. Other pods stay on the node.
+drainOnlyConfiguredDevicePods: false
+
+# Deprecated: use drainOnlyConfiguredDevicePods. The chart turns the option on when either
+# value is true.
 drainGPUPods: false
 
 # User namespace configuration with eviction modes
