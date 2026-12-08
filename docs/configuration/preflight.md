@@ -744,9 +744,18 @@ The API server uses `caCert` to verify the webhook, so it must hold the CA that 
 
 You renew the certificate yourself. Preflight loads a new certificate and key from the Secret without a restart. Each pod logs `Updated current TLS certificate` when it loads them, which can take a minute or two after the Secret changes.
 
+Before you put a new certificate in the Secret, check it against the CA certificates that `caCert` holds when the change is done (`ca.crt` below), and check its names. `-untrusted tls.crt` uses the intermediate CAs in `tls.crt`, as the API server does:
+
+```bash
+openssl verify -partial_chain -purpose sslserver -trusted ca.crt -untrusted tls.crt tls.crt
+openssl x509 -in tls.crt -noout -ext subjectAltName
+```
+
+The first command must print `tls.crt: OK`. The second must list `preflight.nvsentinel.svc`. Once the pods load a certificate that fails these checks, the API server rejects the pods in the selected namespaces.
+
 If the new certificate has the same CA, replace the certificate and key in the Secret. Nothing else changes.
 
-If the new certificate has a different CA, keep both CAs trusted during the change. Each `helm upgrade` below changes only `caCert`. Keep the other values of the release, either with `--reset-then-reuse-values` as shown, or by passing the same values file as before. Without them, the upgrade resets `certProvider` to `cert-manager`. `--reset-then-reuse-values` also takes the defaults of a newer chart, which `--reuse-values` does not. The API server rejects the pods in the selected namespaces while preflight serves a certificate that `caCert` does not trust, because `failurePolicy` is `Fail` by default.
+If the new certificate has a different CA, keep both CAs trusted during the change. Each `helm upgrade` below changes only `caCert`. Keep the other values of the release, either with `--reset-then-reuse-values` as shown, or by passing the same values files and `--set` flags as before. Without them, the upgrade resets `certProvider` to `cert-manager`. `--reset-then-reuse-values` also takes the defaults of a newer chart, which `--reuse-values` does not. The API server rejects the pods in the selected namespaces while preflight serves a certificate that `caCert` does not trust, because `failurePolicy` is `Fail` by default.
 
 1. Run `helm upgrade` with both the old and the new CA in `caCert`:
 
@@ -772,14 +781,30 @@ If the new certificate has a different CA, keep both CAs trusted during the chan
    kubectl rollout status deployment/preflight -n nvsentinel
    ```
 
-   Preflight also reloads the certificate without a restart, but a log line is not proof that a pod serves the new certificate. A container that restarted before the Secret change reached its files logs `Updated current TLS certificate` for the old certificate too.
+4. Check that every pod serves the new certificate. A finished rollout does not show this: a new pod can start with an old copy of the Secret. The loop below prints the fingerprint that each pod serves, and then the fingerprint of the new certificate:
 
-4. Run `helm upgrade` with only the new CA in `caCert`:
+   ```bash
+   for pod in $(kubectl get pods -n nvsentinel -l app.kubernetes.io/name=preflight --field-selector=status.phase=Running -o name); do
+     kubectl port-forward -n nvsentinel --address 127.0.0.1 "$pod" :8443 > pf.log 2>&1 & pf=$!
+     sleep 3
+     port=$(sed -n 's/^Forwarding from 127.0.0.1:\([0-9]*\) .*/\1/p' pf.log)
+     if [ -z "$port" ]; then echo "$pod: port-forward failed"; cat pf.log; kill "$pf" 2>/dev/null; break; fi
+     echo "$pod $(openssl s_client -connect "127.0.0.1:$port" </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256)"
+     kill "$pf"; wait "$pf" 2>/dev/null
+   done
+   openssl x509 -in tls.crt -noout -fingerprint -sha256
+   ```
+
+   Continue only when every pod shows the fingerprint of `tls.crt`. If a pod still shows the old fingerprint after a few minutes, run the `kubectl rollout restart` from step 3 again and check again. The restart starts a new pod before it stops the old one, so the webhook stays available. Right after a restart, the list can still contain an old pod that is stopping. If the loop fails for a pod that no longer exists, run it again.
+
+5. Run `helm upgrade` with only the new CA in `caCert`:
 
    ```bash
    helm upgrade nvsentinel <chart> -n nvsentinel --reset-then-reuse-values \
      --set-file preflight.webhook.userSuppliedCert.caCert=new-ca.crt
    ```
+
+From step 2 on, do not roll back the release to a revision whose `caCert` does not hold the new CA. A rollback does not change the Secret, so preflight keeps serving the new certificate, and the API server rejects the pods in the selected namespaces.
 
 #### Switch an existing install to user-supplied
 
@@ -815,7 +840,7 @@ To switch from `cert-manager` or `openshift-service-ca` without rejected pods, f
 
    On a release that uses server-side apply, such as one first installed with Helm 4, this upgrade fails with a conflict on the `caBundle` field. cert-manager or the OpenShift service CA still owns that field. Run the upgrade again with `--force-conflicts` to let Helm take ownership. The flag applies to every object in the upgrade, so use it only for this upgrade. Do not use it on a release that uses client-side apply, such as one first installed with Helm 3. Helm 4 rejects the flag there, and the upgrade succeeds without it.
 
-4. Wait at least one minute, so that every API server trusts both CAs. Then replace the certificate in the Secret with yours, restart preflight, and remove the old CA from `caCert`. These are steps 2 to 4 of [Renew the certificate](#renew-the-certificate).
+4. Wait at least one minute, so that every API server trusts both CAs. Then check your certificate, replace the certificate in the Secret with yours, restart preflight, check that every pod serves it, and remove the old CA from `caCert`. These are the certificate check and steps 2 to 5 of [Renew the certificate](#renew-the-certificate).
 
 cert-manager and the OpenShift service CA stop renewing the copied certificate after step 3, so finish the switch before it expires. After the switch, you can delete the old `preflight-webhook-tls` Secret.
 

@@ -267,7 +267,7 @@ global:
     enabled: false
 
   # Lifecycle Manager - manages node validation and maintenance requests
-  # Requires: cert-manager or OpenShift service CA
+  # Requires: cert-manager, OpenShift service CA, or a certificate that you supply
   lifecycleManager:
     enabled: false
 
@@ -569,6 +569,17 @@ lifecycle-manager:
   # Where the MaintenanceRequest controller's health events go: socket or
   # deployment. See docs/configuration/platform-connectors.md.
   publishTo: socket
+
+  webhook:
+    # Certificate provider: "cert-manager", "openshift-service-ca" or "user-supplied"
+    # Use "user-supplied" to use a certificate that you create, without cert-manager
+    certProvider: cert-manager
+    # Used only when certProvider is "user-supplied"
+    userSuppliedCert:
+      # Secret in the release namespace with the keys tls.crt and tls.key
+      secretName: ""
+      # PEM certificate of the CA that signed tls.crt
+      caCert: ""
 
 ################################################################################
 # FAULT-QUARANTINE MODULE CONFIGURATION

@@ -183,13 +183,14 @@ spec:
         {{- end }}
         - name: webhook-certs
           secret:
-            secretName: {{ include "lifecycle-manager.fullname" . }}-webhook-cert
+            secretName: {{ include "lifecycle-manager.webhookCertSecretName" . | quote }}
             defaultMode: 420
         {{- if .Values.metrics.tls.enabled }}
         - name: metrics-certs
           secret:
-            {{- if eq .Values.webhook.certProvider "openshift-service-ca" }}
-            secretName: {{ include "lifecycle-manager.fullname" . }}-webhook-cert
+            {{- if not (include "lifecycle-manager.certManager" .) }}
+            # Without cert-manager, the metrics server uses the webhook certificate.
+            secretName: {{ include "lifecycle-manager.webhookCertSecretName" . | quote }}
             {{- else }}
             secretName: {{ include "lifecycle-manager.fullname" . }}-metrics-cert
             items:
