@@ -28,7 +28,7 @@ data:
     systemNamespaces = {{ .Values.systemNamespaces | quote }}
     deleteAfterTimeoutMinutes = {{ .Values.deleteAfterTimeoutMinutes }}
     notReadyTimeoutMinutes = {{ .Values.notReadyTimeoutMinutes }}
-    drainGPUPods = {{ .Values.drainGPUPods }}
+    drainGPUPods = {{ or .Values.drainOnlyConfiguredDevicePods .Values.drainGPUPods false }}
     {{- $global := .Values.global | default dict }}
     partialDrainEnabled = {{ if and (hasKey $global "partialDrainEnabled") (not (kindIs "invalid" (index $global "partialDrainEnabled"))) }}{{ $global.partialDrainEnabled }}{{ else }}{{ .Values.partialDrainEnabled }}{{ end }}
     partialDrainEntityMetricEnabled = {{ .Values.partialDrainEntityMetricEnabled | default false }}
