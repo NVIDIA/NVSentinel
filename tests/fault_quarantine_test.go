@@ -19,7 +19,9 @@ package tests
 
 import (
 	"context"
+	"fmt"
 	"testing"
+	"time"
 
 	"tests/helpers"
 
@@ -41,6 +43,11 @@ func TestDontCordonIfEventDoesntMatchCELExpression(t *testing.T) {
 
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		var newCtx context.Context
+		// Deliberately no node labels here: the node must stay eligible
+		// for the rule so this assessment actually exercises event
+		// filtering. A ManagedByNVSentinel=false label would make the
+		// node clause false regardless of the event, letting the test
+		// pass even if filtering were broken.
 		newCtx, testCtx = helpers.SetupQuarantineTest(ctx, t, c, "data/managed-by-nvsentinel-configmap.yaml")
 		return newCtx
 	})
@@ -64,11 +71,29 @@ func TestDontCordonIfEventDoesntMatchCELExpression(t *testing.T) {
 		return ctx
 	})
 
+	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		return helpers.TeardownQuarantineTest(ctx, t, c)
+	})
+
+	testEnv.Test(t, feature.Feature())
+}
+
+func TestDontCordonNodeWithManagedByNVSentinelFalse(t *testing.T) {
+	feature := features.New("TestCELLabelExclusion").
+		WithLabel("suite", "fault-quarantine-cel")
+
+	var testCtx *helpers.QuarantineTestContext
+
+	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		var newCtx context.Context
+		newCtx, testCtx, _ = helpers.SetupQuarantineTestWithOptions(ctx, t, c, "data/managed-by-nvsentinel-configmap.yaml", &helpers.QuarantineSetupOptions{
+			NodeLabels: map[string]string{"k8saas.nvidia.com/ManagedByNVSentinel": "false"},
+		})
+		return newCtx
+	})
+
 	feature.Assess("node with ManagedByNVSentinel=false label ignored by CEL", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client, err := c.NewClient()
-		require.NoError(t, err)
-
-		err = helpers.SetNodeManagedByNVSentinel(ctx, client, testCtx.NodeName, false)
 		require.NoError(t, err)
 
 		event := helpers.NewHealthEvent(testCtx.NodeName).
@@ -108,17 +133,21 @@ func TestPreCordonedNodeHandling(t *testing.T) {
 		require.NoError(t, err)
 
 		t.Logf("Manually cordoning and tainting node %s", testCtx.NodeName)
-		node, err := helpers.GetNodeByName(ctx, client, testCtx.NodeName)
-		require.NoError(t, err)
+		err = retry.RetryOnConflict(helpers.ConflictBackoff, func() error {
+			node, err := helpers.GetNodeByName(ctx, client, testCtx.NodeName)
+			if err != nil {
+				return err
+			}
 
-		node.Spec.Unschedulable = true
-		node.Spec.Taints = append(node.Spec.Taints, v1.Taint{
-			Key:    "manual-taint",
-			Value:  "true",
-			Effect: v1.TaintEffectNoSchedule,
+			node.Spec.Unschedulable = true
+			node.Spec.Taints = append(node.Spec.Taints, v1.Taint{
+				Key:    "manual-taint",
+				Value:  "true",
+				Effect: v1.TaintEffectNoSchedule,
+			})
+
+			return client.Resources().Update(ctx, node)
 		})
-
-		err = client.Resources().Update(ctx, node)
 		require.NoError(t, err)
 		t.Logf("Node %s pre-cordoned with manual taint", testCtx.NodeName)
 
@@ -228,7 +257,7 @@ func TestPreCordonedNodeHandling(t *testing.T) {
 
 		// Retried on conflict: other components write the node right after the
 		// test, and a lost update would leave manual-taint on it for later tests.
-		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		err = retry.RetryOnConflict(helpers.ConflictBackoff, func() error {
 			node, err := helpers.GetNodeByName(ctx, client, testCtx.NodeName)
 			if err != nil {
 				return err
@@ -271,10 +300,24 @@ func TestCircuitBreakerCursorCreateSkipsAccumulatedEvents(t *testing.T) {
 
 		// Send event while CB is TRIPPED - this will accumulate in datastore
 		t.Logf("Sending event for node %s while CB is TRIPPED (should accumulate)", testCtx.NodeName)
+		// The message is unique per run, so an event stored by an earlier run on the same node
+		// cannot satisfy the wait below.
+		accumulatedMessage := fmt.Sprintf("Accumulated event while CB tripped %d", time.Now().UnixNano())
 		event := helpers.NewHealthEvent(testCtx.NodeName).
 			WithErrorCode("79").
-			WithMessage("Accumulated event while CB tripped")
+			WithMessage(accumulatedMessage)
 		helpers.SendHealthEvent(newCtx, t, event)
+
+		// The node-local platform connector replies before it stores the event. If the CREATE
+		// restart below opened its change stream first, the event would arrive as a new event.
+		client, err := c.NewClient()
+		require.NoError(t, err)
+
+		t.Log("Waiting for the accumulated event to be stored before the CREATE reset")
+		require.Eventually(t, func() bool {
+			return helpers.HealthEventStored(newCtx, t, client.RESTConfig(), client, testCtx.NodeName,
+				accumulatedMessage)
+		}, helpers.EventuallyWaitTimeout, helpers.WaitInterval, "the accumulated event was never stored")
 
 		return newCtx
 	})

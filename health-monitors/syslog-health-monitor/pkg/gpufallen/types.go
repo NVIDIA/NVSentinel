@@ -15,10 +15,7 @@
 package gpufallen
 
 import (
-	"context"
 	"regexp"
-	"sync"
-	"time"
 
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 )
@@ -37,12 +34,6 @@ var (
 	rePCIIDPattern = regexp.MustCompile(`PCI ID: ([0-9a-fA-F:]+)`)
 )
 
-// xidRecord tracks when an XID error was seen for a PCI address
-type xidRecord struct {
-	timestamp time.Time
-	xidCode   int
-}
-
 // GPUFallenHandler processes syslog lines related to GPU fallen off bus errors.
 type GPUFallenHandler struct {
 	nodeName              string
@@ -50,10 +41,6 @@ type GPUFallenHandler struct {
 	defaultComponentClass string
 	checkName             string
 	processingStrategy    pb.ProcessingStrategy
-	mu                    sync.RWMutex
-	recentXIDs            map[string]xidRecord // pciAddr -> XID record
-	xidWindow             time.Duration        // how long to remember XID errors
-	cancelCleanup         context.CancelFunc   // stops the cleanup goroutine
 }
 
 // gpuFallenErrorEvent represents a parsed GPU fallen off bus error event

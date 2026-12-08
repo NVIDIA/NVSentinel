@@ -24,12 +24,12 @@ import (
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/drain"
+	"github.com/nvidia/nvsentinel/data-models/pkg/model/modeltest"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
 	annotation "github.com/nvidia/nvsentinel/fault-quarantine/pkg/healthEventsAnnotation"
@@ -81,7 +81,6 @@ func (mockStore *mockHealthEventStore) FindHealthEventsByQueryBatched(_ context.
 type testSetup struct {
 	ctx               context.Context
 	client            kubernetes.Interface
-	dynamicClient     dynamic.Interface
 	mockDB            *mockDataStore
 	healthEventStore  *mockHealthEventStore
 	evaluator         *NodeDrainEvaluator
@@ -101,13 +100,14 @@ func setupDirectTest(t *testing.T, userNamespaces []config.UserNamespace, dryRun
 	require.NoError(t, err)
 
 	tomlConfig := config.TomlConfig{
-		EvictionTimeoutInSeconds:  config.Duration{Duration: 30 * time.Second},
-		SystemNamespaces:          "kube-*",
-		DeleteAfterTimeoutMinutes: 5,
-		NotReadyTimeoutMinutes:    2,
-		DrainGPUPods:              false,
-		UserNamespaces:            userNamespaces,
-		PartialDrainEnabled:       partialDrainEnabled,
+		EvictionTimeoutInSeconds:      config.Duration{Duration: 30 * time.Second},
+		SystemNamespaces:              "kube-*",
+		DeleteAfterTimeoutMinutes:     5,
+		NotReadyTimeoutMinutes:        2,
+		DrainGPUPods:                  false,
+		UserNamespaces:                userNamespaces,
+		PartialDrainEnabled:           partialDrainEnabled,
+		PartialRemediationEntityTypes: modeltest.GPUEntityTypes(),
 	}
 
 	informersInstance, err := informers.NewInformers(
@@ -115,9 +115,10 @@ func setupDirectTest(t *testing.T, userNamespaces []config.UserNamespace, dryRun
 		1*time.Minute,
 		new(2),
 		false,
+		tomlConfig.PartialRemediationEntityTypes,
 		dryRun,
 		tomlConfig.SystemNamespaces,
-		nil,
+		informers.NodeFields(nil),
 	)
 	require.NoError(t, err)
 	go func() { _ = informersInstance.Run(ctx) }()
@@ -211,6 +212,20 @@ func TestEvaluator_IsNodeAlreadyDrained(t *testing.T) {
 			partialDrainEnabled:      true,
 			expectError:              true,
 			expectedErrMessage:       "failed to query health events for node",
+			expectedIsAlreadyDrained: false,
+		},
+		{
+			name:     "Node not drained: the earlier event is no longer in the store",
+			nodeName: "test-node",
+			annotationHealthEvents: []*protos.HealthEvent{
+				{
+					Id: "68ba1f82edf24b925c99cce8",
+				},
+			},
+			healthEventsFromStore:    [][]datastore.HealthEventWithStatus{{}},
+			partialDrainEnabled:      true,
+			expectError:              false,
+			expectedErrMessage:       "",
 			expectedIsAlreadyDrained: false,
 		},
 		{
@@ -601,6 +616,34 @@ func TestEvaluator_IsNodeAlreadyDrained(t *testing.T) {
 			expectedErrMessage:       "no supported entities for a partial drain found",
 			expectedIsAlreadyDrained: false,
 		},
+		{
+			name:     "recorded partial drain stays partial when partial drain is turned off",
+			nodeName: "test-node",
+			annotationHealthEvents: []*protos.HealthEvent{
+				{Id: "68ba1f82edf24b925c99cce8"},
+			},
+			healthEventsFromStore: [][]datastore.HealthEventWithStatus{
+				{recordedPartialDrain("GPU-0")},
+			},
+			partialDrainEnabled:      false,
+			expectedIsAlreadyDrained: false,
+		},
+		{
+			name:     "recorded partial drain still covers the same entity when partial drain is turned off",
+			nodeName: "test-node",
+			annotationHealthEvents: []*protos.HealthEvent{
+				{Id: "68ba1f82edf24b925c99cce8"},
+			},
+			partialDrainEntity: &protos.Entity{
+				EntityType:  "GPU_UUID",
+				EntityValue: "GPU-0",
+			},
+			healthEventsFromStore: [][]datastore.HealthEventWithStatus{
+				{recordedPartialDrain("GPU-0")},
+			},
+			partialDrainEnabled:      false,
+			expectedIsAlreadyDrained: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -751,14 +794,14 @@ func TestDrainScopeFor_VaryingEventShapes_ReturnsEntityAndMatchingScope(t *testi
 			}
 
 			if tc.enabled {
-				entity, _ := drain.PartialDrainEntity(tc.event, true)
+				entity, _ := drain.PartialDrainEntity(tc.event, true, modeltest.GPUEntityTypes())
 				assertEntity(t, entity)
 			}
 
 			// Assert both return values of the exported wrapper. Checking only the scope
 			// would let a regression in the entity it returns pass, since that is the
 			// value callers outside the package act on.
-			gotScope, gotEntity := DrainScopeFor(tc.event, tc.enabled)
+			gotScope, gotEntity := DrainScopeFor(tc.event, tc.enabled, modeltest.GPUEntityTypes())
 			assert.Equal(t, tc.wantScope, gotScope)
 			assertEntity(t, gotEntity)
 		})
@@ -770,7 +813,7 @@ func TestDrainScopeFor_VaryingEventShapes_ReturnsEntityAndMatchingScope(t *testi
 func TestPartialDrainEntity_NoUsableEntity_ReturnsError(t *testing.T) {
 	entity, err := drain.PartialDrainEntity(
 		healthEvent(protos.RecommendedAction_COMPONENT_RESET,
-			&protos.Entity{EntityType: "NIC", EntityValue: "eth0"}), true)
+			&protos.Entity{EntityType: "NIC", EntityValue: "eth0"}), true, modeltest.GPUEntityTypes())
 
 	require.Error(t, err)
 	assert.Nil(t, entity)
@@ -778,7 +821,7 @@ func TestPartialDrainEntity_NoUsableEntity_ReturnsError(t *testing.T) {
 
 func TestPartialDrainEntity_UsableGPUEntity_ReturnsEntity(t *testing.T) {
 	entity, err := drain.PartialDrainEntity(
-		healthEvent(protos.RecommendedAction_COMPONENT_RESET, gpuEntity("GPU-abc")), true)
+		healthEvent(protos.RecommendedAction_COMPONENT_RESET, gpuEntity("GPU-abc")), true, modeltest.GPUEntityTypes())
 
 	require.NoError(t, err)
 	require.NotNil(t, entity)
@@ -788,8 +831,29 @@ func TestPartialDrainEntity_UsableGPUEntity_ReturnsEntity(t *testing.T) {
 // A non-candidate event returns no entity and no error, so full drain proceeds normally.
 func TestPartialDrainEntity_PartialDrainDisabled_ReturnsNilWithoutError(t *testing.T) {
 	entity, err := drain.PartialDrainEntity(
-		healthEvent(protos.RecommendedAction_COMPONENT_RESET, gpuEntity("GPU-abc")), false)
+		healthEvent(protos.RecommendedAction_COMPONENT_RESET, gpuEntity("GPU-abc")), false, modeltest.GPUEntityTypes())
 
 	require.NoError(t, err)
 	assert.Nil(t, entity)
+}
+
+func recordedPartialDrain(entityValue string) datastore.HealthEventWithStatus {
+	return datastore.HealthEventWithStatus{
+		HealthEventStatus: datastore.HealthEventStatus{
+			NodeQuarantined: ptr.To(datastore.Quarantined),
+			UserPodsEvictionStatus: datastore.OperationStatus{
+				Status: datastore.StatusSucceeded,
+			},
+			DrainDecision: &datastore.DrainDecision{
+				Scope: &datastore.Entity{EntityType: "GPU_UUID", EntityValue: entityValue},
+			},
+		},
+		HealthEvent: &protos.HealthEvent{
+			RecommendedAction: protos.RecommendedAction_COMPONENT_RESET,
+			EntitiesImpacted: []*protos.Entity{{
+				EntityType:  "GPU_UUID",
+				EntityValue: entityValue,
+			}},
+		},
+	}
 }

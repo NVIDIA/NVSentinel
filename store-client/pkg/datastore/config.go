@@ -80,6 +80,8 @@ func setDefaultPorts(config *DataStoreConfig) {
 		setMongoDBDefaults(config)
 	case ProviderPostgreSQL:
 		config.Connection.Port = getEnvIntWithDefault("DATASTORE_PORT", 5432)
+	case ProviderKubernetes:
+		// The kubernetes provider uses the Kubernetes client configuration, not a port.
 	default:
 		setGenericPort(config)
 	}
@@ -227,6 +229,22 @@ func loadOptionsFromEnv(config *DataStoreConfig) {
 
 	if maxConns := os.Getenv("DATASTORE_MAX_CONNECTIONS"); maxConns != "" {
 		config.Options["maxConnections"] = maxConns
+	}
+
+	for option, env := range map[string]string{
+		"changelogRetention":         "DATASTORE_CHANGELOG_RETENTION",
+		"changelogCleanupInterval":   "DATASTORE_CHANGELOG_CLEANUP_INTERVAL",
+		"changelogCleanupBatchSize":  "DATASTORE_CHANGELOG_CLEANUP_BATCH_SIZE",
+		"changelogCleanupMaxBatches": "DATASTORE_CHANGELOG_CLEANUP_MAX_BATCHES",
+
+		"healthEventsRetention":         "DATASTORE_HEALTH_EVENTS_RETENTION",
+		"healthEventsCleanupInterval":   "DATASTORE_HEALTH_EVENTS_CLEANUP_INTERVAL",
+		"healthEventsCleanupBatchSize":  "DATASTORE_HEALTH_EVENTS_CLEANUP_BATCH_SIZE",
+		"healthEventsCleanupMaxBatches": "DATASTORE_HEALTH_EVENTS_CLEANUP_MAX_BATCHES",
+	} {
+		if raw := os.Getenv(env); raw != "" {
+			config.Options[option] = raw
+		}
 	}
 
 	if maxIdle := os.Getenv("DATASTORE_MAX_IDLE_CONNECTIONS"); maxIdle != "" {

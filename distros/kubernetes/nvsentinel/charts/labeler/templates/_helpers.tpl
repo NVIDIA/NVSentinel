@@ -12,8 +12,15 @@ Whether expected device-count configuration needs ResourceSlice access.
 {{- $requires := false -}}
 {{- if .Values.expectedDeviceCounts.enabled -}}
 {{- range .Values.expectedDeviceCounts.classes }}
-{{- if and .enabled (contains "resourceSlices" (default "" .currentExpression)) -}}
+{{- if .enabled -}}
+{{- if contains "resourceSlices" (default "" .currentExpression) -}}
 {{- $requires = true -}}
+{{- end -}}
+{{- range .sources }}
+{{- if or .resourceSliceDriver (contains "resourceSlices" (default "" .currentExpression)) (contains "resourceSlices" (default "" .groupingExpression)) -}}
+{{- $requires = true -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -62,7 +69,28 @@ ConfigMap name.
 {{- end }}
 
 {{/*
-Whether labeler should assume DCGM is available from an existing dcgm.version
+Name, and labels, of the nvidia-labeler Deployment and its RBAC objects.
+*/}}
+{{- define "labeler.nvidiaLabeler.fullname" -}}
+nvidia-labeler
+{{- end }}
+
+{{- define "labeler.nvidiaLabeler.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "labeler.nvidiaLabeler.fullname" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{- define "labeler.nvidiaLabeler.labels" -}}
+helm.sh/chart: {{ include "labeler.chart" . }}
+{{ include "labeler.nvidiaLabeler.selectorLabels" . }}
+{{- if .Chart.AppVersion }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+{{- end }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end }}
+
+{{/*
+Whether nvidia-labeler should assume DCGM is available from an existing dcgm.version
 label when no DCGM pod source is present. This is used by external-hostengine
 and embedded-mode, where operators provide the same node label used by GPU
 health monitor scheduling.
@@ -90,9 +118,15 @@ enabled = {{ .enabled }}
 {{- with .groupingLabels }}
 groupingLabels = [{{- range $i, $label := . }}{{ if $i }}, {{ end }}{{ $label | quote }}{{- end }}]
 {{- end }}
+{{- if not .sources }}
 currentExpression = '''
 {{ trimSuffix "\n" (default "" .currentExpression) }}
 '''
+{{- else if .currentExpression }}
+currentExpression = '''
+{{ trimSuffix "\n" .currentExpression }}
+'''
+{{- end }}
 
 [classes.labels]
 current = {{ .labels.current | quote }}
@@ -107,6 +141,25 @@ count = {{ .count }}
 {{- range $key, $value := . }}
 {{ $key | quote }} = {{ $value | quote }}
 {{- end }}
+{{- end }}
+{{- end }}
+{{- range .sources }}
+
+[[classes.sources]]
+name = {{ .name | quote }}
+{{- with .resourceSliceDriver }}
+resourceSliceDriver = {{ . | quote }}
+{{- end }}
+{{- with .groupingLabels }}
+groupingLabels = [{{- range $i, $label := . }}{{ if $i }}, {{ end }}{{ $label | quote }}{{- end }}]
+{{- end }}
+currentExpression = '''
+{{ trimSuffix "\n" (default "" .currentExpression) }}
+'''
+{{- with .groupingExpression }}
+groupingExpression = '''
+{{ trimSuffix "\n" . }}
+'''
 {{- end }}
 {{- end }}
 {{- end }}

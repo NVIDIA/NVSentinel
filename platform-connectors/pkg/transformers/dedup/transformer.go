@@ -20,10 +20,11 @@ import (
 	"time"
 
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/platform-connectors/pkg/pipeline"
 )
 
 // Name is the pipeline registry name for the deduplication transformer.
-const Name = "Deduplicator"
+const Name = pipeline.DeduplicatorStage
 
 // Deduplicator marks repeated unhealthy events as STORE_AND_ANALYSE within a tracker suppression window.
 type Deduplicator struct {

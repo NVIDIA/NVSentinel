@@ -22,12 +22,14 @@ import (
 	"testing"
 	"time"
 
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/coldstart"
+	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/metrics"
 	"github.com/nvidia/nvsentinel/store-client/pkg/client"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 	"github.com/nvidia/nvsentinel/store-client/pkg/query"
@@ -295,6 +297,61 @@ func TestProcessStoredEvent_LivePath_DeduplicatesReplay(t *testing.T) {
 	assert.Equal(t, "42", objectIDs.last)
 	assert.Equal(t, 1, callbackCalls, "the buffered live copy must not apply quarantine twice")
 	assert.Equal(t, 1, dbClient.updateCalls)
+}
+
+// TestProcessEvent_ProducerIDReplacedByRecordID gives the stored event an id that its producer set, as
+// lifecycle-manager does. On the live path and on the stored path, quarantine gets the event with its record ID as
+// the id, so the quarantine annotation lists the event under its record ID.
+func TestProcessEvent_ProducerIDReplacedByRecordID(t *testing.T) {
+	documentWithProducerID := func() datastore.Event {
+		document := storedHealthEvent("event-uuid")
+		document["healthevent"].(datastore.Event)["id"] = "producer-uuid"
+
+		return document
+	}
+
+	tests := []struct {
+		name    string
+		process func(t *testing.T, watcher *EventWatcher)
+	}{
+		{
+			name: "live event",
+			process: func(t *testing.T, watcher *EventWatcher) {
+				require.NoError(t, watcher.processEvent(context.Background(), &clientEventStub{
+					document: documentWithProducerID(), eventID: "47", recordUUID: "event-uuid",
+				}))
+			},
+		},
+		{
+			name: "stored event",
+			process: func(t *testing.T, watcher *EventWatcher) {
+				parsed, err := eventutil.ParseHealthEventFromEvent(documentWithProducerID())
+				require.NoError(t, err)
+				require.Equal(t, "producer-uuid", parsed.HealthEvent.Id)
+
+				_, err = watcher.ProcessStoredEvent(context.Background(), parsed, "event-uuid")
+				require.NoError(t, err)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			watcher := NewEventWatcher(nil, &databaseClientStub{}, time.Minute, &objectIDStoreStub{})
+
+			var ids []string
+
+			watcher.SetProcessEventCallback(func(_ context.Context, event *model.HealthEventWithStatus) (*model.Status, error) {
+				ids = append(ids, event.HealthEvent.Id)
+				status := model.Quarantined
+
+				return &status, nil
+			})
+
+			tt.process(t, watcher)
+			assert.Equal(t, []string{"event-uuid"}, ids)
+		})
+	}
 }
 
 func TestProcessStoredEvent_SkippedEvent_DeduplicatesAfterCompletion(t *testing.T) {
@@ -603,12 +660,14 @@ func TestLiveSkippedEventIsExcludedFromLaterColdStart(t *testing.T) {
 			CreatedAt: now,
 		},
 	}
-	require.NoError(t, coldstart.Handle(context.Background(), coldstart.Dependencies{
+	completed, err := coldstart.Handle(context.Background(), coldstart.Dependencies{
 		HealthEventStore:   store,
 		EventProcessor:     watcher,
 		ColdStartAfterTime: now.Add(-time.Minute),
 		ColdStartUntilTime: now.Add(time.Minute),
-	}))
+	})
+	require.NoError(t, err)
+	require.True(t, completed)
 	assert.Equal(t, 2, store.scanned, "cold start scans bounded fault and healthy phases")
 	require.NotNil(t, store.query)
 	assert.Contains(t, fmt.Sprint(store.query.ToMongo()), coldstart.RecoveryCompletionStatusPath)
@@ -948,4 +1007,41 @@ func TestStart_ColdStartCancellation_DoesNotEnterWatchLoop(t *testing.T) {
 		require.NoError(t, watcher.Start(ctx))
 		assert.True(t, changeStream.closed)
 	}
+}
+
+func TestUpdateUnprocessedEventsMetric_ReportsUnknownWithoutCheckpoint(t *testing.T) {
+	watcher := NewEventWatcher(&changeStreamWatcherStub{}, nil, time.Millisecond, &objectIDStoreStub{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go watcher.updateUnprocessedEventsMetric(ctx)
+
+	require.Eventually(t, func() bool {
+		var metric dto.Metric
+		if err := metrics.EventBacklogSize.Write(&metric); err != nil {
+			return false
+		}
+
+		return metric.GetGauge().GetValue() == -1
+	}, 5*time.Second, 5*time.Millisecond)
+}
+
+func TestUpdateUnprocessedEventsMetric_ReportsCountAfterCheckpoint(t *testing.T) {
+	ids := &objectIDStoreStub{}
+	ids.StoreLastProcessedObjectID("checkpoint")
+
+	watcher := NewEventWatcher(&changeStreamWatcherStub{}, nil, time.Millisecond, ids)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go watcher.updateUnprocessedEventsMetric(ctx)
+
+	require.Eventually(t, func() bool {
+		var metric dto.Metric
+		if err := metrics.EventBacklogSize.Write(&metric); err != nil {
+			return false
+		}
+
+		return metric.GetGauge().GetValue() == 7
+	}, 5*time.Second, 5*time.Millisecond)
 }

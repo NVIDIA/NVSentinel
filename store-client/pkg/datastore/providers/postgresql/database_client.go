@@ -43,6 +43,8 @@ const (
 // This provides backward compatibility with services using the legacy DatabaseClient interface
 type PostgreSQLDatabaseClient struct {
 	db         *sql.DB
+	cleaner    *changelogCleaner
+	borrowed   bool
 	tableName  string
 	connString string // For creating LISTEN connections
 }
@@ -111,6 +113,15 @@ func NewPostgreSQLDatabaseClient(db *sql.DB, tableName string) client.DatabaseCl
 	}
 }
 
+// NewOwnedPostgreSQLDatabaseClient owns the pool and its optional cleaner.
+// It runs no setup DDL. Missing cleanup prerequisites defer runs until provisioned.
+func NewOwnedPostgreSQLDatabaseClient(ctx context.Context, db *sql.DB, tableName string) client.DatabaseClient {
+	c := NewPostgreSQLDatabaseClient(db, tableName).(*PostgreSQLDatabaseClient)
+	c.cleaner = startChangelogCleaner(ctx, db, nil)
+
+	return c
+}
+
 // NewPostgreSQLDatabaseClientWithConnString creates a client with connection string for LISTEN/NOTIFY
 func NewPostgreSQLDatabaseClientWithConnString(db *sql.DB, tableName string, connString string) client.DatabaseClient {
 	// Convert PascalCase to snake_case for PostgreSQL compatibility
@@ -125,87 +136,6 @@ func NewPostgreSQLDatabaseClientWithConnString(db *sql.DB, tableName string, con
 		tableName:  snakeCaseTableName,
 		connString: connString, // Store for LISTEN connections
 	}
-}
-
-// InsertMany inserts multiple documents into the database
-func (c *PostgreSQLDatabaseClient) InsertMany(
-	ctx context.Context, documents []any,
-) (*client.InsertManyResult, error) {
-	if len(documents) == 0 {
-		return &client.InsertManyResult{InsertedIDs: []any{}}, nil
-	}
-
-	slog.Debug("InsertMany called", "documentCount", len(documents), "tableName", c.tableName)
-
-	// Check if we're inserting health events - they need special handling for PostgreSQL
-	if len(documents) > 0 {
-		if _, ok := documents[0].(model.HealthEventWithStatus); ok {
-			return c.insertHealthEvents(ctx, documents)
-		}
-	}
-
-	// Generic document insertion for non-health-event documents
-	tx, err := c.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to begin transaction: %w", err)
-	}
-
-	defer func() { _ = tx.Rollback() }()
-
-	stmt, err := tx.PrepareContext(ctx, fmt.Sprintf(
-		"INSERT INTO %s (data) VALUES ($1) RETURNING id", c.tableName))
-	if err != nil {
-		return nil, fmt.Errorf("failed to prepare statement: %w", err)
-	}
-	defer stmt.Close()
-
-	insertedIDs := make([]any, 0, len(documents))
-	for _, doc := range documents {
-		jsonData, err := json.Marshal(doc)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal document: %w", err)
-		}
-
-		var id string
-
-		err = stmt.QueryRowContext(ctx, jsonData).Scan(&id)
-		if err != nil {
-			return nil, fmt.Errorf("failed to insert document: %w", err)
-		}
-
-		insertedIDs = append(insertedIDs, id)
-	}
-
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("failed to commit transaction: %w", err)
-	}
-
-	return &client.InsertManyResult{
-		InsertedIDs: insertedIDs,
-	}, nil
-}
-
-// insertHealthEvents handles batch insertion of health events using PostgreSQL-specific schema
-func (c *PostgreSQLDatabaseClient) insertHealthEvents(
-	ctx context.Context, documents []any,
-) (*client.InsertManyResult, error) {
-	healthStore := NewPostgreSQLHealthEventStore(c.db)
-	insertedIDs := make([]any, 0, len(documents))
-
-	for _, doc := range documents {
-		id, err := c.insertSingleHealthEvent(ctx, healthStore, doc)
-		if err != nil {
-			return nil, err
-		}
-
-		insertedIDs = append(insertedIDs, id)
-	}
-
-	slog.Debug("insertHealthEvents complete", "insertedCount", len(insertedIDs))
-
-	return &client.InsertManyResult{
-		InsertedIDs: insertedIDs,
-	}, nil
 }
 
 // insertSingleHealthEvent inserts one health event using the PostgreSQL-specific schema
@@ -1099,6 +1029,10 @@ func (c *PostgreSQLDatabaseClient) NewChangeStreamWatcher(
 	// c.connString is populated via NewPostgreSQLDatabaseClientWithConnString()
 	watcher := NewPostgreSQLChangeStreamWatcher(c.db, tokenConfig.ClientName, c.tableName, c.connString, ModeHybrid)
 
+	if err := watcher.initializeResumePosition(ctx); err != nil {
+		return nil, fmt.Errorf("initialize PostgreSQL watcher position: %w", err)
+	}
+
 	// Apply pipeline filter if provided
 	// Two-layer filtering:
 	// 1. Server-side: SQL WHERE clause (built from w.pipeline in fetchNewChanges)
@@ -1122,7 +1056,29 @@ func (c *PostgreSQLDatabaseClient) NewChangeStreamWatcher(
 
 // Close closes the database connection
 func (c *PostgreSQLDatabaseClient) Close(ctx context.Context) error {
-	return c.db.Close()
+	if c.borrowed {
+		return nil
+	}
+
+	return c.cleaner.closePool(ctx, c.db)
+}
+
+// resetToHeadPositionQuery saves a start pair at the database clock with no margin. A new
+// watcher with no row starts slightly before the clock to cover writers in flight, but a
+// reset explicitly asks to skip accumulated events, so it starts exactly at the head.
+const resetToHeadPositionQuery = `INSERT INTO resume_tokens (client_name, resume_token, last_updated)
+	VALUES ($1, jsonb_build_object('timestamp', clock_timestamp(), 'eventID', 0), statement_timestamp())
+	ON CONFLICT (client_name) DO UPDATE
+	SET resume_token = EXCLUDED.resume_token, last_updated = EXCLUDED.last_updated`
+
+// ResetResumeTokenToHead replaces the client's resume token with the current database head.
+// Resume control uses it for reset-on-start and CREATE transitions instead of deleting the row.
+func (c *PostgreSQLDatabaseClient) ResetResumeTokenToHead(ctx context.Context, tokenConfig client.TokenConfig) error {
+	if _, err := c.db.ExecContext(ctx, resetToHeadPositionQuery, tokenConfig.ClientName); err != nil {
+		return fmt.Errorf("failed to reset resume token to head: %w", err)
+	}
+
+	return nil
 }
 
 func (c *PostgreSQLDatabaseClient) DeleteResumeToken(ctx context.Context, tokenConfig client.TokenConfig) error {

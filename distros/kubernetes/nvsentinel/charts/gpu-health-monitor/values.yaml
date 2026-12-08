@@ -59,6 +59,11 @@ dcgm:
   # GpuDcgmConnectivityFailure with CONTACT_SUPPORT regardless of this setting.
   # Set to false only after validating embedded-mode detections on your fleet.
   probeStoreOnly: true
+  # Dry-run for NVSwitch health events. While true every event whose entity is
+  # an NVSwitch is persisted/exported but kept out of remediation, whichever
+  # DCGM watch reported it. Set to false to give NVSwitch events the same
+  # processing strategy as GPU events from the same check.
+  nvswitchStoreOnly: true
 
 # DCGM connection lifecycle configuration
 dcgmConnectivity:
@@ -111,6 +116,36 @@ dcgmFieldsMonitoring:
   # actionable case. 1 fails on first observation.
   gpuPowerBrakeMinConsecutivePolls: 3
 
+# GpuUptimeLimitWatch: reboot a node before a known uptime-limited defect.
+# Some GPU firmware defects fail at a fixed node uptime. For example, a vBIOS
+# defect makes NVLink fail after more than 60 days of uptime.
+# When this check is enabled, each GPU that runs a listed vBIOS version
+# fails after the node uptime is more than maxUptimeHours. The failure recommends
+# RESTART_BM, so NVSentinel quarantines, drains and reboots the node before the defect.
+# Off by default so existing deployments see no change in behaviour.
+uptimeLimit:
+  # Enables the check. If true, list at least one vBIOS version and set
+  # maxUptimeHours, otherwise the chart does not render.
+  enabled: false
+  # Dry-run for GpuUptimeLimitWatch. When true, this check's
+  # events are emitted with processingStrategy=STORE_ONLY
+  storeOnly: true
+  # vBIOS versions, exactly as nvidia-smi reports them, quoted. YAML can read an
+  # unquoted version as a number, so the chart refuses non-string entries.
+  # The match ignores case. Example: ["97.00.82.00.4B"]
+  affectedVbiosVersions: []
+  # Maximum node uptime in hours for a node with an affected GPU. Set it below
+  # the uptime at which the defect occurs, with time for a drain. Example: 1440
+  # With --set, use --set-json for a value with a fraction.
+  maxUptimeHours: 0
+  # Spreads the reboots of nodes that booted at the same time, so that they do not
+  # trip the fault-quarantine circuit breaker together. Each node gets a fixed limit
+  # between maxUptimeHours - staggerHours and maxUptimeHours, from a hash of the
+  # node name. 0 gives every node maxUptimeHours. If the check is enabled, it must
+  # be at least 0 and less than maxUptimeHours. Example: 72
+  # With --set, use --set-json for a value with a fraction.
+  staggerHours: 0
+
 # DCGM health check incident suppression
 dcgmHealthCheck:
   # Enable DCGM IMEX health monitoring. Off by default because DRA can remove
@@ -154,7 +189,9 @@ useHostNetworking: false
 # and external-hostengine modes (the monitor connects to a remote hostengine and
 # needs no local GPU access). In embedded-mode the monitor runs an in-process
 # embedded DCGM hostengine, which requires NVML/driver access. This value is
-# required in embedded-mode and is commonly "nvidia".
+# required in embedded-mode and is commonly "nvidia". Ignored in embedded-mode
+# when global.gpuDraEnabled is true: GPUCluster (DRA) mode has no RuntimeClass,
+# and the DaemonSet instead holds a DRA admin-access claim on the node's GPUs.
 runtimeClassName: ""
 
 # Additional volume mounts for GPU health monitor (optional)
@@ -204,19 +241,19 @@ verbose: "False"
 # STORE_ONLY: observability-only behavior; event should be persisted/exported but should not modify cluster resources (i.e., no node conditions, no quarantine, no drain, no remediation).
 processingStrategy: EXECUTE_REMEDIATION
 
-# Operator assertion that bridge-capable PCIe GPUs (A100/H100 PCIe) in this
+# Operator assertion that bridge-capable PCIe GPUs (A100/H100 PCIe,
+# GeForce RTX 3090/RTX 2080 Ti) in this
 # fleet run without NVLink bridges by design. When true, DCGM_FR_NVLINK_DOWN
-# is suppressed on PCIe-named GPUs whose metadata shows zero active NVLink
+# is suppressed on such GPUs whose metadata shows zero active NVLink
 # links (DCGM otherwise reports the permanently-inactive bridge links as a
 # FATAL fault with RESTART_VM). Leave false if any pool uses NVLink bridges:
 # an unbridged card and a card whose bridge was dead at metadata-collection
 # time are indistinguishable, so enabling this could mask a bridge failure
-# present at boot. GPUs with no NVLink silicon (L40, A40) are always
-# suppressed regardless of this value.
+# present at boot. GPUs with no NVLink silicon (L40, A40) always suppress
+# DCGM_FR_NVLINK_DOWN and DCGM_FR_FABRIC_PROBE_STATE regardless of this value.
 suppressNvlinkDownOnUnbridgedPcie: "False"
 
-# DaemonSet rolling update strategy. Shared by the dcgm-3.x and dcgm-4.x DaemonSets;
-# both are generated from this chart and only one is scheduled per node's DCGM major.
+# DaemonSet rolling update strategy for the dcgm-4.x DaemonSet.
 # type: RollingUpdate or OnDelete. rollingUpdate is only rendered for RollingUpdate.
 # maxUnavailable counts pods stranded on unreachable nodes as well, so a cluster with
 # many nodes down for service may need it raised or the rollout cannot start.

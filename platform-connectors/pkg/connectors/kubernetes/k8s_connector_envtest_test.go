@@ -189,7 +189,11 @@ func TestK8sConnector_WithEnvtest_NodeConditionClear(t *testing.T) {
 	assert.True(t, conditionFound, "node condition was not cleared")
 }
 
-func TestK8sConnector_WithEnvtest_LegacyGPUConditionClears(t *testing.T) {
+// TestK8sConnector_WithEnvtest_ReplacedGPUConditionClears checks that GPU A,
+// replaced by GPU B in the same slot, keeps its condition message for a healthy
+// event of B, and that the healthy event with A's entities clears A's message
+// and keeps B's.
+func TestK8sConnector_WithEnvtest_ReplacedGPUConditionClears(t *testing.T) {
 	ctx := context.Background()
 	testEnv, cli := setupEnvtest(t)
 	defer testEnv.Stop()
@@ -198,82 +202,161 @@ func TestK8sConnector_WithEnvtest_LegacyGPUConditionClears(t *testing.T) {
 	_, err := cli.CoreV1().Nodes().Create(ctx, node, metav1.CreateOptions{})
 	require.NoError(t, err, "failed to create node")
 
-	node.Status.Conditions = []corev1.NodeCondition{
-		{
-			Type:               "GpuNvlinkWatch",
-			Status:             corev1.ConditionTrue,
-			LastHeartbeatTime:  metav1.Now(),
-			LastTransitionTime: metav1.Now(),
-			Reason:             "GpuNvlinkWatchIsNotHealthy",
-			Message: "ErrorCode:48 GPU:0 fault Recommended Action=RESTART_VM;" +
-				"ErrorCode:48 GPU:1 fault Recommended Action=RESTART_VM;",
-		},
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+
+	k8sConn := NewK8sConnector(cli, nil, stopCh, ctx, defaultConnectorConfig)
+
+	gpuEvent := func(healthy bool, uuid string) *protos.HealthEvent {
+		event := &protos.HealthEvent{
+			CheckName:      "GpuNvlinkWatch",
+			ComponentClass: "GPU",
+			IsHealthy:      healthy,
+			IsFatal:        !healthy,
+			Message:        "No errors",
+			EntitiesImpacted: []*protos.Entity{
+				{EntityType: "GPU", EntityValue: "0"},
+				{EntityType: "PCI", EntityValue: "0000:0f:00.0"},
+				{EntityType: "GPU_UUID", EntityValue: uuid},
+			},
+			GeneratedTimestamp: timestamppb.New(time.Now()),
+			RecommendedAction:  protos.RecommendedAction_NONE,
+			NodeName:           "test-node",
+		}
+
+		if !healthy {
+			event.ErrorCode = []string{"48"}
+			event.Message = "fault"
+			event.RecommendedAction = protos.RecommendedAction_RESTART_VM
+		}
+
+		return event
 	}
-	_, err = cli.CoreV1().Nodes().UpdateStatus(ctx, node, metav1.UpdateOptions{})
-	require.NoError(t, err, "failed to update node status")
+
+	process := func(event *protos.HealthEvent) corev1.NodeCondition {
+		require.NoError(t, k8sConn.ProcessBatch(ctx, &protos.HealthEvents{Version: 1, Events: []*protos.HealthEvent{event}}))
+
+		updated, getErr := cli.CoreV1().Nodes().Get(ctx, "test-node", metav1.GetOptions{})
+		require.NoError(t, getErr, "failed to get node")
+
+		condition, _, found := findNodeCondition(updated, "GpuNvlinkWatch")
+		require.True(t, found)
+
+		return condition
+	}
+
+	process(gpuEvent(false, "GPU-A"))
+
+	condition := process(gpuEvent(true, "GPU-B"))
+	assert.Equal(t, corev1.ConditionTrue, condition.Status)
+	assert.Contains(t, condition.Message, "GPU_UUID:GPU-A ", "a healthy event of the new GPU keeps A's message")
+
+	process(gpuEvent(false, "GPU-B"))
+
+	condition = process(gpuEvent(true, "GPU-A"))
+	assert.Equal(t, corev1.ConditionTrue, condition.Status)
+	assert.NotContains(t, condition.Message, "GPU_UUID:GPU-A ")
+	assert.Contains(t, condition.Message, "GPU_UUID:GPU-B ", "A's healthy event keeps B's message")
+
+	condition = process(gpuEvent(true, "GPU-B"))
+	assert.Equal(t, corev1.ConditionFalse, condition.Status)
+	assert.Equal(t, "No Health Failures", condition.Message)
+}
+
+// TestK8sConnector_WithEnvtest_GPUIndexChangeClearsCondition checks that a GPU
+// whose index changed across a reboot keeps its old fault for a healthy event
+// at its new index, clears it with a healthy event that names its old entities,
+// and that the fault of another GPU stays.
+func TestK8sConnector_WithEnvtest_GPUIndexChangeClearsCondition(t *testing.T) {
+	ctx := context.Background()
+	testEnv, cli := setupEnvtest(t)
+	defer testEnv.Stop()
+
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "test-node"}}
+	_, err := cli.CoreV1().Nodes().Create(ctx, node, metav1.CreateOptions{})
+	require.NoError(t, err, "failed to create node")
 
 	stopCh := make(chan struct{})
 	defer close(stopCh)
 
 	k8sConn := NewK8sConnector(cli, nil, stopCh, ctx, defaultConnectorConfig)
 
-	err = k8sConn.ProcessBatch(ctx, &protos.HealthEvents{
-		Version: 1,
-		Events: []*protos.HealthEvent{
-			{
-				CheckName: "GpuNvlinkWatch",
-				IsHealthy: true,
-				Message:   "No errors",
-				EntitiesImpacted: []*protos.Entity{
-					{EntityType: "GPU", EntityValue: "0"},
-					{EntityType: "PCI", EntityValue: "0000:0f:00.0"},
-					{EntityType: "GPU_UUID", EntityValue: "GPU-abc"},
-				},
-				GeneratedTimestamp: timestamppb.New(time.Now()),
-				ComponentClass:     "GPU",
-				RecommendedAction:  protos.RecommendedAction_NONE,
-				NodeName:           "test-node",
+	gpuEvent := func(healthy bool, index, pci, uuid string) *protos.HealthEvent {
+		event := &protos.HealthEvent{
+			CheckName:      "GpuNvlinkWatch",
+			ComponentClass: "GPU",
+			IsHealthy:      healthy,
+			IsFatal:        !healthy,
+			Message:        "GPU Nvlink watch reported no errors",
+			EntitiesImpacted: []*protos.Entity{
+				{EntityType: "GPU", EntityValue: index},
+				{EntityType: "PCI", EntityValue: pci},
+				{EntityType: "GPU_UUID", EntityValue: uuid},
 			},
-		},
-	})
-	require.NoError(t, err, "failed to process health events")
+			GeneratedTimestamp: timestamppb.New(time.Now()),
+			RecommendedAction:  protos.RecommendedAction_NONE,
+			NodeName:           "test-node",
+		}
 
-	updatedNode, err := cli.CoreV1().Nodes().Get(ctx, "test-node", metav1.GetOptions{})
-	require.NoError(t, err, "failed to get node")
+		if !healthy {
+			event.ErrorCode = []string{"DCGM_FR_NVLINK_DOWN"}
+			event.Message = fmt.Sprintf("GPU %s's NVLink link 8 is down", index)
+			event.RecommendedAction = protos.RecommendedAction_COMPONENT_RESET
+		}
 
-	condition, _, found := findNodeCondition(updatedNode, "GpuNvlinkWatch")
-	require.True(t, found)
+		return event
+	}
+
+	const (
+		uuid2 = "GPU-8614c5d9-371d-1d8a-9bab-78d0434427ec"
+		uuid5 = "GPU-5555aaaa-371d-1d8a-9bab-78d0434427ec"
+	)
+
+	conditionOf := func() corev1.NodeCondition {
+		updated, getErr := cli.CoreV1().Nodes().Get(ctx, "test-node", metav1.GetOptions{})
+		require.NoError(t, getErr, "failed to get node")
+
+		condition, _, found := findNodeCondition(updated, "GpuNvlinkWatch")
+		require.True(t, found, "GpuNvlinkWatch condition not found")
+
+		return condition
+	}
+
+	err = k8sConn.ProcessBatch(ctx, &protos.HealthEvents{Version: 1, Events: []*protos.HealthEvent{
+		gpuEvent(false, "2", "0000:45:00.0", uuid2),
+		gpuEvent(false, "5", "0000:8b:00.0", uuid5),
+	}})
+	require.NoError(t, err, "failed to process fault events")
+	require.Equal(t, corev1.ConditionTrue, conditionOf().Status)
+
+	// After the reboot the same GPU (same PCI address and UUID) reports as GPU 1.
+	err = k8sConn.ProcessBatch(ctx, &protos.HealthEvents{Version: 1, Events: []*protos.HealthEvent{
+		gpuEvent(true, "1", "0000:45:00.0", uuid2),
+	}})
+	require.NoError(t, err, "failed to process healthy event")
+
+	condition := conditionOf()
 	assert.Equal(t, corev1.ConditionTrue, condition.Status)
-	assert.NotContains(t, condition.Message, "GPU:0 ")
-	assert.Contains(t, condition.Message, "GPU:1 ")
+	assert.Contains(t, condition.Message, "GPU_UUID:"+uuid2+" ")
 
-	err = k8sConn.ProcessBatch(ctx, &protos.HealthEvents{
-		Version: 1,
-		Events: []*protos.HealthEvent{
-			{
-				CheckName: "GpuNvlinkWatch",
-				IsHealthy: true,
-				Message:   "No errors",
-				EntitiesImpacted: []*protos.Entity{
-					{EntityType: "GPU", EntityValue: "1"},
-					{EntityType: "PCI", EntityValue: "0000:1a:00.0"},
-				},
-				GeneratedTimestamp: timestamppb.New(time.Now()),
-				ComponentClass:     "GPU",
-				RecommendedAction:  protos.RecommendedAction_NONE,
-				NodeName:           "test-node",
-			},
-		},
-	})
-	require.NoError(t, err, "failed to process health events")
+	// The monitor sends a healthy event with the entities it reported before.
+	err = k8sConn.ProcessBatch(ctx, &protos.HealthEvents{Version: 1, Events: []*protos.HealthEvent{
+		gpuEvent(true, "2", "0000:45:00.0", uuid2),
+	}})
+	require.NoError(t, err, "failed to process healthy event")
 
-	updatedNode, err = cli.CoreV1().Nodes().Get(ctx, "test-node", metav1.GetOptions{})
-	require.NoError(t, err, "failed to get node")
+	condition = conditionOf()
+	assert.Equal(t, corev1.ConditionTrue, condition.Status)
+	assert.NotContains(t, condition.Message, "GPU_UUID:"+uuid2+" ")
+	assert.Contains(t, condition.Message, "GPU_UUID:"+uuid5+" ")
 
-	condition, _, found = findNodeCondition(updatedNode, "GpuNvlinkWatch")
-	require.True(t, found)
+	err = k8sConn.ProcessBatch(ctx, &protos.HealthEvents{Version: 1, Events: []*protos.HealthEvent{
+		gpuEvent(true, "5", "0000:8b:00.0", uuid5),
+	}})
+	require.NoError(t, err, "failed to process healthy event")
+
+	condition = conditionOf()
 	assert.Equal(t, corev1.ConditionFalse, condition.Status)
-	assert.Equal(t, "GpuNvlinkWatchIsHealthy", condition.Reason)
 	assert.Equal(t, "No Health Failures", condition.Message)
 }
 

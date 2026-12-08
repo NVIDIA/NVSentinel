@@ -33,7 +33,7 @@ usePerconaOperator: false
 
 # TTL expireAfterSeconds. Default 2592000 (30d); production often 604800 (7d).
 # Also used for external Mongo. Unset/null → 2592000 (int(nil) is 0, immediate expiry).
-# Job name is create-mongodb-database-<seconds>-<scriptHash> (-l app.kubernetes.io/name=create-mongodb-database).
+# Job name is create-mongodb-database-<seconds>-<hash> (-l app.kubernetes.io/name=create-mongodb-database).
 collectionExpirySeconds: 2592000
 
 # PVC size. Default 8Gi is for development.
@@ -73,6 +73,14 @@ scramAppUser:
 job:
   nodeSelector: {}
   tolerations: []
+  # Deadline for the create-mongodb-database Job. A Job that exceeds it ends
+  # Failed and is not re-created by Helm, so keep it long enough for cold nodes
+  # where image pulls queue up before MongoDB can start.
+  # Set to 0 to omit the deadline.
+  # Raising the value does not restart a Job that already failed: delete the
+  # Job (kubectl delete job -l app.kubernetes.io/name=create-mongodb-database)
+  # and run helm upgrade again.
+  activeDeadlineSeconds: 1800
 
 # NetworkPolicy configuration
 networkPolicy:
@@ -98,10 +106,14 @@ networkPolicy:
 mongodb:
   # Helper images for MongoDB operations
   helperImages:
-    # kubectl image for Kubernetes operations in init containers
+    # kubectl image for the init containers below and the create-mongodb-database
+    # Job. Their scripts run under `sh -c` and use kubectl, head, base64, tr, cut,
+    # sed, grep and sleep, and write to /tmp. alpine/kubectl is Alpine with
+    # kubectl and busybox, published for amd64 and arm64. The image sets no
+    # user, so the containers set runAsUser themselves.
     kubectl:
-      repository: docker.io/bitnamilegacy/kubectl
-      tag: "1.30.6"
+      repository: docker.io/alpine/kubectl
+      tag: "1.37.2"
       pullPolicy: IfNotPresent
     # mongosh image for MongoDB shell operations
     mongosh:
@@ -155,12 +167,57 @@ mongodb:
   automountServiceAccountToken: true
   
   pdb:
-    minAvailable: 2  # At least 2 replicas must be available (ensures quorum)
+    # BOTH EMPTY ON PURPOSE. The subchart template then renders
+    # `maxUnavailable: 1`, which is Bitnami's documented behaviour for this
+    # case: "Defaults to 1 if both pdb.minAvailable and pdb.maxUnavailable are
+    # empty" (charts/mongodb/values.yaml, pdb.maxUnavailable).
+    #
+    # That default bounds VOLUNTARY DISRUPTIONS to one member at a time. It is
+    # not a quorum guarantee, and it is worth being exact about that:
+    #
+    #   replicaCount >= 3  evicting one leaves a majority, so quorum survives
+    #   replicaCount == 2  the majority of 2 is 2, so evicting one leaves no
+    #                      majority and the set loses its primary - one member
+    #                      away is already too many at this size
+    #   replicaCount == 1  the eviction IS the outage; there is no quorum to
+    #                      preserve, and permitting it is the deliberate trade -
+    #                      a drain that completes, against a budget that can
+    #                      never be satisfied
+    #
+    # It is still the right default because it is the tightest bound that
+    # permits any voluntary disruption at all, which is what a drain needs.
+    # Sizes where one eviction is unacceptable want their own value, not a
+    # budget that forbids every eviction.
+    #
+    # This block previously set `minAvailable: 2`, which is correct only at
+    # exactly replicaCount 3. Below 3 it can never be met, so disruptionsAllowed
+    # is 0 and any drain of the node hosting a member blocks indefinitely.
+    # Above 3 it is too permissive: at 5 members it allows 3 to go away, leaving
+    # 2, which loses quorum and makes the replica set read-only.
+    #
+    # DO NOT set maxUnavailable to a literal here. The template emits
+    # minAvailable whenever it is truthy AND maxUnavailable whenever that is
+    # truthy, so a literal here combines with an operator's own
+    # `pdb.minAvailable` into a PodDisruptionBudget carrying both fields, which
+    # the API server rejects as mutually exclusive. Leaving it empty keeps an
+    # explicit operator override working and still yields 1 by default.
+    minAvailable: ""
+    maxUnavailable: ""
 
-  initContainers:
+  # A string, not a list, so that each securityContext can be rendered by
+  # mongodb-store.bitnamiInitSecurityContext: the subchart renders this value
+  # as a template. The kubectl helper image sets no user, so the containers set
+  # runAsUser and runAsGroup themselves: the ones in podSecurityContext when it
+  # is enabled and sets them, otherwise 1001, the user the earlier Bitnami
+  # kubectl image ran them as. On OpenShift
+  # (global.compatibility.openshift.adaptSecurityContext) both are removed and
+  # the platform assigns them from the namespace's range. A list still works to
+  # replace these containers.
+  initContainers: |
     - name: create-mongodb-credentials
       image: "{{ .Values.helperImages.kubectl.repository }}:{{ .Values.helperImages.kubectl.tag }}"
       imagePullPolicy: "{{ .Values.helperImages.kubectl.pullPolicy }}"
+      securityContext: {{- include "mongodb-store.bitnamiInitSecurityContext" $ | nindent 4 }}
       command:
         - sh
         - -c
@@ -200,6 +257,7 @@ mongodb:
     - name: create-certmanager-resources
       image: "{{ .Values.helperImages.kubectl.repository }}:{{ .Values.helperImages.kubectl.tag }}"
       imagePullPolicy: "{{ .Values.helperImages.kubectl.pullPolicy }}"
+      securityContext: {{- include "mongodb-store.bitnamiInitSecurityContext" $ | nindent 4 }}
       command:
         - sh
         - -c
@@ -343,12 +401,18 @@ psmdb-db:
       name: rs0
       size: 3
       # Must match mongodb-store.oplogSizeMB. The operator merges this into
-      # mongod.conf. Overriding this block replaces the whole string.
+      # mongod.conf. Overriding this block replaces the whole string; on an
+      # IPv6 cluster, a custom string must also set net.ipv6: true.
+      # global.ipv6.enabled adds net.ipv6 here.
       configuration: |
         replication:
           oplogSizeMB: 990
         setParameter:
           authenticationMechanisms: "MONGODB-X509,SCRAM-SHA-256,SCRAM-SHA-1"
+        {{- if eq (toString (dig "ipv6" "enabled" false (.Values.global | default dict))) "true" }}
+        net:
+          ipv6: true
+        {{- end }}
       replsetOverrides:
         mongodb-rs0-0:
           priority: 3  # Preferred primary
@@ -399,8 +463,15 @@ psmdb-db:
                 secretKeyRef:
                   name: internal-mongodb-users
                   key: MONGODB_CLUSTER_MONITOR_PASSWORD
+            # mongod has a CA file and doesn't allow connections without a
+            # certificate, so present the member's own certificate from the
+            # operator's "ssl" volume (secret <cluster>-ssl), mounted below.
             - name: MONGODB_URI
-              value: "mongodb://localhost:27017/admin?directConnection=true&tls=true&tlsInsecure=true&authMechanism=SCRAM-SHA-256"
+              value: "mongodb://localhost:27017/admin?directConnection=true&tls=true&tlsInsecure=true&tlsCertificateFile=/etc/mongodb-ssl/tls.crt&tlsPrivateKeyFile=/etc/mongodb-ssl/tls.key&authMechanism=SCRAM-SHA-256"
+          volumeMounts:
+            - name: ssl
+              mountPath: /etc/mongodb-ssl
+              readOnly: true
           ports:
             - name: metrics
               containerPort: 9216
@@ -429,9 +500,10 @@ psmdb-db:
 
 psmdb:
   helperImages:
+    # Same image and requirements as mongodb.helperImages.kubectl.
     kubectl:
-      repository: docker.io/lachlanevenson/k8s-kubectl
-      tag: "v1.25.4"
+      repository: docker.io/alpine/kubectl
+      tag: "1.37.2"
       pullPolicy: IfNotPresent
     mongosh:
       repository: ghcr.io/rtsp/docker-mongosh

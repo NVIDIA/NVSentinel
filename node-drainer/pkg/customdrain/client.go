@@ -38,14 +38,21 @@ import (
 type Client struct {
 	dynamicClient dynamic.Interface
 	restMapper    *restmapper.DeferredDiscoveryRESTMapper
-	template      *template.Template
-	config        config.CustomDrainConfig
+	// resource is the DrainRequest resource resolved when the client was built. Deletion falls
+	// back to it when discovery does not find the kind.
+	resource   schema.GroupVersionResource
+	template   *template.Template
+	config     config.CustomDrainConfig
+	dryRunMode []string
 }
 
+// NewClient returns a client that renders drain CRs from the configured template. With dryRun
+// set, CRs are created and deleted with DryRunAll and are never stored.
 func NewClient(
 	cfg config.CustomDrainConfig,
 	dynamicClient dynamic.Interface,
 	restMapper *restmapper.DeferredDiscoveryRESTMapper,
+	dryRun bool,
 ) (*Client, error) {
 	templatePath := filepath.Join(cfg.TemplateMountPath, cfg.TemplateFileName)
 
@@ -65,7 +72,7 @@ func NewClient(
 		Kind:    cfg.Kind,
 	}
 
-	_, err = restMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	mapping, err := restMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
 	if err != nil {
 		slog.Error("Failed to validate custom drain CRD",
 			"apiGroup", cfg.ApiGroup,
@@ -81,14 +88,24 @@ func NewClient(
 			"kind", cfg.Kind)
 	}
 
+	// In dry run the API server validates the CR but does not persist or delete it,
+	// the same way evictions are sent with DryRunAll.
+	dryRunMode := []string{}
+	if dryRun {
+		dryRunMode = []string{metav1.DryRunAll}
+	}
+
 	return &Client{
 		dynamicClient: dynamicClient,
 		restMapper:    restMapper,
+		resource:      mapping.Resource,
 		template:      tmpl,
 		config:        cfg,
+		dryRunMode:    dryRunMode,
 	}, nil
 }
 
+// CreateDrainCR renders the drain CR for the event and creates it, returning its name.
 func (c *Client) CreateDrainCR(ctx context.Context, data TemplateData) (string, error) {
 	var buf bytes.Buffer
 	if err := c.template.Execute(&buf, data); err != nil {
@@ -132,7 +149,7 @@ func (c *Client) CreateDrainCR(ctx context.Context, data TemplateData) (string, 
 	_, err = c.dynamicClient.
 		Resource(mapping.Resource).
 		Namespace(c.config.Namespace).
-		Create(ctx, cr, metav1.CreateOptions{})
+		Create(ctx, cr, metav1.CreateOptions{DryRun: c.dryRunMode})
 	if err != nil {
 		return "", fmt.Errorf("failed to create CR: %w", err)
 	}
@@ -231,22 +248,15 @@ func (c *Client) GetCRStatus(ctx context.Context, crName string) (bool, bool, er
 	return true, c.isCRComplete(*cr), nil
 }
 
+// DeleteDrainCR deletes the named drain CR. A CR that is already gone is not an error. It uses
+// the resource resolved at startup: the configured group, version and kind always map to it, and
+// a discovery lookup can miss a kind it still serves when part of discovery fails. The API server
+// answers NotFound if the kind is no longer served.
 func (c *Client) DeleteDrainCR(ctx context.Context, crName string) error {
-	gvk := schema.GroupVersionKind{
-		Group:   c.config.ApiGroup,
-		Version: c.config.Version,
-		Kind:    c.config.Kind,
-	}
-
-	mapping, err := c.restMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
-	if err != nil {
-		return fmt.Errorf("failed to get REST mapping for %s: %w", gvk, err)
-	}
-
-	err = c.dynamicClient.
-		Resource(mapping.Resource).
+	err := c.dynamicClient.
+		Resource(c.resource).
 		Namespace(c.config.Namespace).
-		Delete(ctx, crName, metav1.DeleteOptions{})
+		Delete(ctx, crName, metav1.DeleteOptions{DryRun: c.dryRunMode})
 
 	if err != nil && !errors.IsNotFound(err) {
 		return fmt.Errorf("failed to delete CR: %w", err)

@@ -24,6 +24,7 @@ from gpu_health_monitor.healthz import mark_alive as _mark_alive
 from collections.abc import Callable, Iterator
 import contextlib
 import ctypes
+import hashlib
 from contextlib import AbstractContextManager
 import os
 import time
@@ -41,6 +42,22 @@ DCGM_IMEX_UNHEALTHY_ERROR_CODE = 122
 # severity and recovery handling before this watch can be enabled safely.
 DCGM_CONNECTX_HEALTH_WATCH_BIT = 0x1000
 
+NVLINK_ABSENCE_SUPPRESSIBLE_ERROR_CODES = frozenset(
+    {
+        "DCGM_FR_NVLINK_DOWN",
+        "DCGM_FR_FABRIC_PROBE_STATE",
+    }
+)
+# Names of the groups that the monitor creates on the hostengine. Only one monitor
+# connects to each hostengine, so a group with one of these names that is already
+# there belongs to an earlier connection of the monitor.
+ENTITY_GROUP_NAME = "dcgm_health"
+FIELD_GROUP_NAME = "nvsentinel_field_monitors"
+# Name of the field group of releases v1.10.0 to v1.20.0. After an upgrade, no monitor
+# uses a group with this name, so a group that one of these releases left stays until
+# the monitor deletes it.
+LEGACY_FIELD_GROUP_NAME = "gpu_temp_limit"
+
 # How often the watchdog thread checks for an overdue probe.
 PROBE_WATCHDOG_INTERVAL_SECONDS = 1.0
 
@@ -49,21 +66,95 @@ PROBE_WATCHDOG_INTERVAL_SECONDS = 1.0
 # Stay well below that limit so a retained prefix is never treated as latest.
 THERMAL_HISTORY_SAMPLE_LIMIT = 1024
 
+# Error code of the uptime limit check. dcgmerrorsmapping.csv maps it to a reboot.
+UPTIME_LIMIT_ERROR_CODE = "GPU_UPTIME_LIMIT_EXCEEDED"
+# How long GpuUptimeLimitWatch waits before it reads the vBIOS version of a GPU
+# again when DCGM did not return it.
+GPU_VERSIONS_RETRY_SECONDS = 600.0
+# Older 4.x DCGM servers cannot handle newer GPU attribute requests.
+GPU_ATTRIBUTES_UNSUPPORTED_MESSAGE = (
+    "DCGM server does not support GPU attribute requests; continuing without GPU serials"
+)
+
+
+def _normalize_pci_address(pci: str) -> str:
+    """Return a PCI address in the format of the GPU metadata file.
+
+    DCGM reports the bus ID with an 8-digit domain, such as 00000000:1A:00.0.
+    metadata-collector writes a 4-digit domain in lowercase, such as 0000:1a:00.0,
+    and the health events have always used that form, so a GPU keeps the same PCI
+    entity. This is the rule of normalizePCIAddress in metadata-collector.
+    """
+    parts = pci.split(":")
+    if len(parts) != 3:
+        return pci.lower()
+    domain, bus, device_function = parts
+    return f"{domain[-4:].lower()}:{bus.lower()}:{device_function.lower()}"
+
+
+def _identifier_text(value: object) -> str:
+    """Return a DCGM identifier as text, or an empty string when DCGM has no value.
+
+    The DCGM bindings decode the identifier char arrays to str. Bytes are accepted as
+    well, in case a binding returns the raw array. DCGM reports a value that is blank,
+    not found, not supported or not permitted as a marker such as "<<<NOT_SUPPORTED>>>".
+    The rule is the one of DCGM_STR_IS_BLANK in dcgmvalue.
+    """
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="replace")
+    text = str(value or "").strip().strip("\x00").strip()
+    if text.startswith("<<<") and ">>>" in text:
+        return ""
+    return text
+
+
+def _gpu_identity_field_ids() -> tuple[int, int] | None:
+    """The DCGM field IDs of the GPU UUID and PCI bus ID, or None when the bindings lack them.
+
+    DCGM 4.7 renamed both fields and kept the old names only as deprecated aliases,
+    while DCGM 4.5 and older have only the old names, so the new name is looked up first.
+    """
+    uuid_field = _first_defined(dcgm_fields, "DCGM_FI_DEV_GPU_UUID", "DCGM_FI_DEV_UUID")
+    pci_field = _first_defined(dcgm_fields, "DCGM_FI_DEV_PCI_BUS_ID", "DCGM_FI_DEV_PCI_BUSID")
+    if uuid_field is None or pci_field is None:
+        return None
+    return uuid_field, pci_field
+
+
+def _normalize_version(version: str) -> str:
+    """Compare versions without regard to case or surrounding space."""
+    return version.strip().casefold()
+
+
+def _uptime_limit_offset_hours(node_name: str, stagger_hours: float) -> float:
+    """Return the share of staggerHours by which this node reboots early.
+
+    The first 8 bytes of the SHA-256 of the node name give a fraction in [0, 1], so
+    the offset is in [0, stagger_hours]. The same node name always gives the same
+    offset, so the limit of a node does not move when the monitor restarts, while
+    nodes that booted at the same time reach their limits at different times.
+    """
+    digest = hashlib.sha256(node_name.encode()).digest()
+    return stagger_hours * (int.from_bytes(digest[:8], "big") / 2**64)
+
+
+def _read_node_uptime_seconds() -> float:
+    """Return the time since the node booted, in seconds.
+
+    CLOCK_BOOTTIME is the clock behind /proc/uptime. It is read from the kernel, so a
+    per-container view of /proc/uptime, for example from LXCFS, does not change it.
+    The monitor runs on the node that it checks, and Kubernetes does not put pods in
+    a time namespace.
+    """
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
 
 def _run_dcgm_server(port: int, bind_address: str) -> None:
     """Expose the embedded hostengine over TCP for local DCGM clients.
 
-    DCGM 4.x ships dcgmServerRun in its Python bindings. DCGM 3.3.7 exports
-    the same dcgmEngineRun API but does not include that Python wrapper.
+    DCGM 4.x ships dcgmServerRun in its Python bindings.
     """
-    server_run = getattr(dcgm_agent, "dcgmServerRun", None)
-    if server_run is not None:
-        server_run(port, bind_address, DCGM_CONNECTION_TYPE_TCP)
-        return
-
-    fn = dcgm_agent.dcgmFP("dcgmEngineRun")
-    ret = fn(port, bind_address.encode("utf-8"), DCGM_CONNECTION_TYPE_TCP)
-    dcgm_structs._dcgmCheckReturn(ret)
+    dcgm_agent.dcgmServerRun(port, bind_address, DCGM_CONNECTION_TYPE_TCP)
 
 
 # Registry of DCGM field monitors, keyed by config key.
@@ -227,6 +318,68 @@ class ProbeWatchdog:
                 log.exception(f"Probe watchdog iteration failed: {e}")
 
 
+def _decode_group_name(name: bytes | str) -> str:
+    """Return the group name as text. DCGM returns group names as bytes."""
+    return name.decode("utf-8", errors="replace") if isinstance(name, bytes) else name
+
+
+def _entity_group_ids(handle: ctypes.c_void_p, name: str) -> list[int | None]:
+    """Return the IDs of the entity groups with this name. Entity-group names can repeat."""
+    group_ids = []
+    for group_id in dcgm_agent.dcgmGroupGetAllIds(handle):
+        info = dcgm_agent.dcgmGroupGetInfo(handle, ctypes.c_void_p(group_id))
+        if _decode_group_name(info.groupName) == name:
+            group_ids.append(group_id)
+    return group_ids
+
+
+def _field_group_ids(handle: ctypes.c_void_p, name: str) -> list[int | None]:
+    """Return the IDs of the field groups with this name."""
+    all_groups = dcgm_agent.dcgmFieldGroupGetAll(handle)
+    return [
+        info.fieldGroupId
+        for info in all_groups.fieldGroups[: all_groups.numFieldGroups]
+        if _decode_group_name(info.fieldGroupName) == name
+    ]
+
+
+def _delete_groups(
+    handle: ctypes.c_void_p,
+    name: str,
+    list_group_ids: Callable[[ctypes.c_void_p, str], list[int | None]],
+    destroy_group: Callable[[ctypes.c_void_p, ctypes.c_void_p], object],
+) -> None:
+    """Delete every group with this name. A failure is logged and counted."""
+    try:
+        group_ids = list_group_ids(handle, name)
+    except Exception as e:
+        log.warning("Failed to list DCGM groups named %s; stale groups stay until the next setup: %s", name, e)
+        metrics.dcgm_api_failures.labels("stale_group_cleanup").inc()
+        return
+    for group_id in group_ids:
+        try:
+            destroy_group(handle, ctypes.c_void_p(group_id))
+        except Exception as e:
+            log.warning("Failed to delete stale DCGM group %s (ID %s): %s", name, group_id, e)
+            metrics.dcgm_api_failures.labels("stale_group_cleanup").inc()
+            continue
+        log.info("Deleted stale DCGM group %s (ID %s)", name, group_id)
+
+
+def _delete_stale_groups(dcgm_handle: pydcgm.DcgmHandle) -> None:
+    """Delete the groups that earlier connections of the monitor left on the hostengine.
+
+    The hostengine keeps the groups of a connection that closed uncleanly. They count
+    against its limit of 64 groups of each kind, and the stale field group blocks a new
+    field group with the same name. The field group of an older release is also deleted.
+    A failure is logged and counted, and setup continues.
+    """
+    with metrics.dcgm_api_latency.labels("stale_group_cleanup").time():
+        _delete_groups(dcgm_handle.handle, ENTITY_GROUP_NAME, _entity_group_ids, dcgm_agent.dcgmGroupDestroy)
+        for name in (FIELD_GROUP_NAME, LEGACY_FIELD_GROUP_NAME):
+            _delete_groups(dcgm_handle.handle, name, _field_group_ids, dcgm_agent.dcgmFieldGroupDestroy)
+
+
 class DCGMWatcher:
     def __init__(
         self,
@@ -299,6 +452,35 @@ class DCGMWatcher:
                     for code, polls in sorted(self._health_check_min_consecutive_polls.items())
                 ),
             )
+        # Some vBIOS defects fail at a fixed node uptime. A node whose GPUs run a
+        # listed vBIOS version must reboot before it reaches the limit.
+        self._uptime_limit_enabled = config.uptime_limit_enabled
+        self._uptime_limit_vbios_versions = frozenset(
+            _normalize_version(v) for v in config.uptime_limit_affected_vbios_versions if v.strip()
+        )
+        # The limit of this node is maxUptimeHours less a fixed offset of up to
+        # staggerHours. It is never later than maxUptimeHours.
+        limit_hours = config.uptime_limit_max_uptime_hours - _uptime_limit_offset_hours(
+            config.node_name, config.uptime_limit_stagger_hours
+        )
+        self._uptime_limit_max_uptime_seconds = limit_hours * 3600
+        # The vBIOS version of each GPU, or "" when DCGM did not return it.
+        self._gpu_vbios: dict[int, str] = {}
+        # The UUID and PCI bus ID of each GPU from the DCGM fields, kept for the connection.
+        # None until DCGM reports both for every GPU.
+        self._gpu_identities: dict[int, types.GpuIdentity] | None = None
+        self._gpu_vbios_retry_at = 0.0
+        self._uptime_limit_unevaluated: tuple[int, ...] = ()
+        if self._uptime_limit_enabled:
+            log.info(
+                "GpuUptimeLimitWatch enabled: limit %g hour(s) for node %s (maxUptimeHours %g, staggerHours %g), "
+                "affected vBIOS versions %s",
+                limit_hours,
+                config.node_name,
+                config.uptime_limit_max_uptime_hours,
+                config.uptime_limit_stagger_hours,
+                sorted(self._uptime_limit_vbios_versions),
+            )
         self._metadata_reader = metadata_reader
         self._suppress_unbridged_pcie_nvlink_down = config.suppress_unbridged_pcie_nvlink_down
         if config.suppress_unbridged_pcie_nvlink_down:
@@ -314,6 +496,7 @@ class DCGMWatcher:
         self._health_watches = self._get_available_health_watches()
         log.debug(f"Got available health watches {self._health_watches}")
         metrics.num_health_watches.set(len(self._health_watches))
+        metrics.num_fields.set(len(self._get_available_fields()))
 
         self._error_codes = self._get_available_error_codes()
         log.debug(f"Got available error codes {self._error_codes}")
@@ -422,34 +605,52 @@ class DCGMWatcher:
             if had_failures and not details.entity_failures:
                 details.status = types.HealthStatus.PASS
 
-    def _is_nvlink_down_false_positive(self, watch_name: str, gpu_id: int, error_code: str) -> bool:
-        """Return True when a DCGM_FR_NVLINK_DOWN incident is a false positive
-        because all NVLink links down is expected steady state for this GPU.
+    def _is_nvlink_absence_false_positive(self, watch_name: str, gpu_id: int, error_code: str) -> bool:
+        """Return True when an NVLink-watch incident is a false positive because
+        this GPU has no NVLink hardware.
 
-        Two expected-down cases exist (see MetadataReader.classify_nvlink_down):
+        DCGM_FR_NVLINK_DOWN has two expected-down cases (see
+        MetadataReader.classify_nvlink_down):
           - NO_NVLINK_HARDWARE (L40, A40): unambiguous, always suppressed.
-          - UNBRIDGED_PCIE (A100/H100 PCIe with zero active links): from
+          - UNBRIDGED_PCIE (A100/H100 PCIe and supported GeForce RTX models
+            with zero active links): from
             metadata alone this is indistinguishable from a card whose NVLink
             bridge was already dead at collection time, so it is suppressed
             ONLY when the operator has explicitly asserted the fleet runs
             unbridged PCIe cards (--suppress-nvlink-down-unbridged-pcie).
 
+        DCGM_FR_FABRIC_PROBE_STATE is also meaningless on GPUs with no NVLink
+        silicon (for example, DCGM cannot query fabric state on an L40). It
+        is suppressed only for the unambiguous NO_NVLINK_HARDWARE case.
+
         The check runs per incident (not on the aggregated entity failure) so
-        a genuine non-NVLINK_DOWN incident on the same GPU and watch is never
-        dropped alongside the false positive.
+        a genuine incident under another error code on the same GPU and watch
+        is never dropped alongside the false positive.
 
         Fails closed: when the expectation cannot be established (no metadata
         reader, metadata unavailable, GPU not found, malformed counts, or an
         SXM system whose links may simply not have trained yet) the incident
         is never suppressed.
         """
-        if watch_name != "DCGM_HEALTH_WATCH_NVLINK" or error_code != "DCGM_FR_NVLINK_DOWN":
+        if watch_name != "DCGM_HEALTH_WATCH_NVLINK" or error_code not in NVLINK_ABSENCE_SUPPRESSIBLE_ERROR_CODES:
             return False
 
         if self._metadata_reader is None:
             return False
 
         expectation = self._metadata_reader.classify_nvlink_down(gpu_id)
+
+        if error_code == "DCGM_FR_FABRIC_PROBE_STATE":
+            if (
+                expectation is NVLinkDownExpectation.NO_NVLINK_HARDWARE
+                and self._metadata_reader.has_verified_no_nvlink_hardware(gpu_id)
+            ):
+                log.info(f"Suppressing DCGM_FR_FABRIC_PROBE_STATE for GPU {gpu_id}: {expectation.value}")
+                metrics.dcgm_health_check_suppressed_incidents.labels(
+                    f"DCGM_FR_FABRIC_PROBE_STATE_{expectation.value.upper()}"
+                ).inc()
+                return True
+            return False
 
         if expectation is NVLinkDownExpectation.NVLINK_IN_USE:
             return False
@@ -593,7 +794,7 @@ class DCGMWatcher:
             supported_switches = dcgm_system.discovery.GetEntityGroupEntities(dcgm_fields.DCGM_FE_SWITCH, True)
         log.info(f"supported switches are {supported_switches}")
 
-        dcgm_group = pydcgm.DcgmGroup(dcgm_handle, groupName="dcgm_health", groupType=dcgm_structs.DCGM_GROUP_EMPTY)
+        dcgm_group = pydcgm.DcgmGroup(dcgm_handle, groupName=ENTITY_GROUP_NAME, groupType=dcgm_structs.DCGM_GROUP_EMPTY)
         for gpu in supported_gpus:
             with metrics.dcgm_api_latency.labels("discovery_group_add_entity").time():
                 dcgm_group.AddEntity(dcgm_fields.DCGM_FE_GPU, gpu)
@@ -603,20 +804,92 @@ class DCGMWatcher:
 
         return dcgm_group, supported_switches
 
-    def _get_gpu_serial_numbers(self, dcgm_handle: pydcgm.DcgmHandle) -> dict[int, str]:
-        dcgm_system = dcgm_handle.GetSystem()
-        gpu_serials = {}
+    def _get_gpu_identifiers(
+        self, dcgm_handle: pydcgm.DcgmHandle, read_serials: bool = True
+    ) -> tuple[dict[int, str], dict[int, str]]:
+        """List the GPUs and read the identifiers of each GPU once.
 
-        with metrics.dcgm_api_latency.labels("discovery_get_entity_group_entities").time():
-            supported_gpus = dcgm_system.discovery.GetEntityGroupEntities(dcgm_fields.DCGM_FE_GPU, True)
+        Returns the serial of each GPU and, when GpuUptimeLimitWatch is enabled, its
+        vBIOS version. With read_serials False, only the vBIOS versions are read. The
+        two results handle a failure in different ways:
 
-        # Get serial numbers for each GPU
+        - Serials: a DCGM server that does not support GPU attribute requests raises
+          DCGMError_FunctionNotFound, and the result is empty. Any other failure
+          propagates, so the caller sets up the connection again.
+        - vBIOS versions: a failure is logged and counted, and the GPUs it affects are
+          left out of the result. A failure for one GPU does not affect the others,
+          and a failure does not stop other checks. _refresh_gpu_vbios reads missing
+          versions again.
+        """
+        read_versions = self._uptime_limit_enabled
+        try:
+            dcgm_system = dcgm_handle.GetSystem()
+            with metrics.dcgm_api_latency.labels("discovery_get_entity_group_entities").time():
+                supported_gpus = dcgm_system.discovery.GetEntityGroupEntities(dcgm_fields.DCGM_FE_GPU, True)
+        except Exception as e:
+            if read_serials and not isinstance(e, dcgm_structs.DCGMError_FunctionNotFound):
+                raise
+            if read_serials:
+                log.warning(GPU_ATTRIBUTES_UNSUPPORTED_MESSAGE)
+            if read_versions:
+                log.warning("Cannot list GPUs to read their vBIOS versions; GpuUptimeLimitWatch skips all GPUs: %s", e)
+                metrics.dcgm_api_failures.labels("get_gpu_versions").inc()
+            return {}, {}
+
+        gpu_serials: dict[int, str] = {}
+        gpu_vbios: dict[int, str] = {}
+        serials_unsupported = False
         for gpu in supported_gpus:
-            with metrics.dcgm_api_latency.labels("get_latest_values").time():
-                serial = dcgm_system.discovery.GetGpuAttributes(gpu).identifiers.serial
-                gpu_serials[gpu] = serial
+            try:
+                with metrics.dcgm_api_latency.labels("get_latest_values").time():
+                    identifiers = dcgm_system.discovery.GetGpuAttributes(gpu).identifiers
+            except Exception as e:
+                if read_serials and not serials_unsupported:
+                    if not isinstance(e, dcgm_structs.DCGMError_FunctionNotFound):
+                        raise
+                    serials_unsupported = True
+                if not read_versions:
+                    break
+                log.warning("Cannot read the vBIOS version of GPU %s; GpuUptimeLimitWatch skips it: %s", gpu, e)
+                metrics.dcgm_api_failures.labels("get_gpu_versions").inc()
+                continue
+            if read_serials and not serials_unsupported:
+                gpu_serials[gpu] = identifiers.serial
+            if not read_versions:
+                continue
+            try:
+                gpu_vbios[gpu] = _identifier_text(identifiers.vbios)
+            except Exception as e:
+                log.warning("Cannot read the vBIOS version of GPU %s; GpuUptimeLimitWatch skips it: %s", gpu, e)
+                metrics.dcgm_api_failures.labels("get_gpu_versions").inc()
 
-        return gpu_serials
+        if serials_unsupported:
+            log.warning(GPU_ATTRIBUTES_UNSUPPORTED_MESSAGE)
+            gpu_serials = {}
+        if read_versions:
+            log.info("GPU vBIOS versions for GpuUptimeLimitWatch: %s", dict(sorted(gpu_vbios.items())))
+        return gpu_serials, gpu_vbios
+
+    def _refresh_gpu_vbios(self, dcgm_handle: pydcgm.DcgmHandle, gpu_ids: list[int]) -> None:
+        """Read the vBIOS version again for GPUs whose vBIOS version is not known.
+
+        DCGM can fail to return the vBIOS version at connect time. Without this, the check
+        would skip those GPUs for the whole connection, which can last longer than the
+        limit. The read is repeated at most every GPU_VERSIONS_RETRY_SECONDS.
+        """
+        if not self._uptime_limit_enabled:
+            return
+        incomplete = [gpu for gpu in gpu_ids if not self._gpu_vbios.get(gpu)]
+        if not incomplete:
+            return
+        now = time.monotonic()
+        if now < self._gpu_vbios_retry_at:
+            return
+        self._gpu_vbios_retry_at = now + GPU_VERSIONS_RETRY_SECONDS
+        _, fresh = self._get_gpu_identifiers(dcgm_handle, read_serials=False)
+        for gpu in incomplete:
+            if gpu in fresh:
+                self._gpu_vbios[gpu] = fresh[gpu]
 
     def _perform_health_check(self, dcgm_group: pydcgm.DcgmGroup) -> tuple[dict[str, types.HealthDetails], bool]:
         """
@@ -705,7 +978,7 @@ class DCGMWatcher:
                 # Per-incident suppression: a suppressed incident must neither
                 # degrade the watch status nor land in the accumulator, while
                 # other incidents on the same GPU and watch are kept.
-                if entity_group_id == dcgm_fields.DCGM_FE_GPU and self._is_nvlink_down_false_positive(
+                if entity_group_id == dcgm_fields.DCGM_FE_GPU and self._is_nvlink_absence_false_positive(
                     watch_name, entity_id, error_code
                 ):
                     continue
@@ -811,6 +1084,70 @@ class DCGMWatcher:
             {gpu_id: replace(sample, history_size=sample_counts[gpu_id]) for gpu_id, sample in samples.items()},
             next_timestamp,
         )
+
+    def _read_gpu_identities(
+        self,
+        dcgm_handle: pydcgm.DcgmHandle,
+        dcgm_group: pydcgm.DcgmGroup,
+        gpu_ids: list[int],
+    ) -> None:
+        """Read the UUID and PCI bus ID of each GPU from the watched DCGM fields.
+
+        The identities are set once every GPU has both values, and kept for the
+        connection; until then they stay None, so the processor uses the GPU
+        metadata file for its events and compares the inventory later.
+        """
+        identity_fields = _gpu_identity_field_ids()
+        if not identity_fields or self._field_group is None or not gpu_ids:
+            return
+        if self._gpu_identities is not None and all(gpu in self._gpu_identities for gpu in gpu_ids):
+            return
+        uuid_field, pci_field = identity_fields
+        values: dict[int, dict[int, str]] = {}
+
+        # Match DCGM's field-value enumeration callback signature.
+        def collect(
+            entity_group: int,
+            entity_id: int,
+            raw_values: "ctypes._Pointer[dcgm_structs.c_dcgmFieldValue_v1]",
+            count: int,
+            _: int | None,
+        ) -> int:
+            if entity_group != dcgm_fields.DCGM_FE_GPU:
+                return 0
+            for index in range(count):
+                raw = raw_values[index]
+                if raw.fieldId in identity_fields and raw.status == 0:
+                    text = _identifier_text(raw.value.str)
+                    if text:
+                        values.setdefault(entity_id, {})[raw.fieldId] = text
+            return 0
+
+        try:
+            with metrics.dcgm_api_latency.labels("get_gpu_identities").time():
+                dcgm_agent.dcgmGetValuesSince_v2(
+                    dcgm_handle.handle,
+                    dcgm_group.GetId(),
+                    self._field_group.fieldGroupId,
+                    0,
+                    dcgm_agent.dcgmFieldValueEntityEnumeration_f(collect),
+                    None,
+                )
+        except Exception as e:
+            log.warning("Cannot read the GPU identities from DCGM; trying again on the next poll: %s", e)
+            metrics.dcgm_api_failures.labels("get_gpu_identities").inc()
+            return
+
+        identities = {
+            gpu: types.GpuIdentity(
+                uuid=values.get(gpu, {}).get(uuid_field, ""),
+                pci=_normalize_pci_address(values.get(gpu, {}).get(pci_field, "")),
+            )
+            for gpu in gpu_ids
+        }
+        if all(identity.uuid and identity.pci for identity in identities.values()):
+            self._gpu_identities = identities
+            log.info("GPU identities from DCGM: %s", identities)
 
     def _read_thermal_margin_samples(
         self, dcgm_handle: pydcgm.DcgmHandle, dcgm_group: pydcgm.DcgmGroup
@@ -1044,6 +1381,74 @@ class DCGMWatcher:
 
         return brake_details
 
+    def _evaluate_uptime_limit(self, gpu_ids: list[int]) -> types.HealthDetails | None:
+        """Fail each GPU that runs a listed vBIOS version on a node past the uptime limit.
+
+        Some firmware defects are deterministic in uptime. For example, a vBIOS defect
+        makes NVLink stop working after more than 60 days of uptime.
+        Until a fixed vBIOS is installed, the mitigation is to reboot each affected
+        node before the limit. A failure recommends a reboot through
+        dcgmerrorsmapping.csv, so NVSentinel quarantines, drains and reboots the node in
+        the same way as for other faults.
+
+        The node uptime is used for every GPU. A driver reload or GPU reset does not
+        change it, so the check does not fire later than the limit.
+
+        Within the limit, every GPU is healthy whatever its vBIOS version, so a GPU
+        whose vBIOS version is not known is also cleared, for example after a reboot.
+        Past the limit, a GPU whose vBIOS version is not known is not evaluated. Such a
+        GPU is neither failed nor reported healthy, and a warning names it. Returns ``None`` when the check is
+        disabled, the uptime cannot be read, or no GPU can be evaluated.
+        """
+        if not self._uptime_limit_enabled:
+            return None
+
+        try:
+            uptime_seconds = _read_node_uptime_seconds()
+        except (OSError, AttributeError) as e:
+            log.error("Cannot read the node uptime; skipping GpuUptimeLimitWatch: %s", e)
+            return None
+
+        past_limit = uptime_seconds > self._uptime_limit_max_uptime_seconds
+        details = types.HealthDetails(status=types.HealthStatus.PASS, entity_failures={}, evaluated_gpu_ids=set())
+        unevaluated: list[int] = []
+        for gpu_id in gpu_ids:
+            if not past_limit:
+                details.evaluated_gpu_ids.add(gpu_id)
+                continue
+            vbios = self._gpu_vbios.get(gpu_id, "")
+            if not vbios:
+                unevaluated.append(gpu_id)
+                continue
+            details.evaluated_gpu_ids.add(gpu_id)
+            if _normalize_version(vbios) not in self._uptime_limit_vbios_versions:
+                continue
+            details.status = types.HealthStatus.FAIL
+            details.entity_failures[gpu_id] = [
+                types.ErrorDetails(
+                    code=UPTIME_LIMIT_ERROR_CODE,
+                    message=(
+                        f"GPU {gpu_id} runs vBIOS {vbios}, which is listed as affected by an uptime-limited defect, "
+                        f"and the node uptime is {uptime_seconds / 3600:.1f} hours, which is more than the limit "
+                        f"of {self._uptime_limit_max_uptime_seconds / 3600:g} hours. Reboot the node."
+                    ),
+                )
+            ]
+
+        if tuple(unevaluated) != self._uptime_limit_unevaluated:
+            self._uptime_limit_unevaluated = tuple(unevaluated)
+            if unevaluated:
+                log.warning(
+                    "The node uptime is past the GpuUptimeLimitWatch limit, but the vBIOS versions of GPU(s) %s are "
+                    "not known; these GPUs are not evaluated",
+                    unevaluated,
+                )
+
+        if not details.evaluated_gpu_ids:
+            return None
+
+        return details
+
     def _create_dcgm_handle(self) -> pydcgm.DcgmHandle:
         if self._dcgm_mode == "local-managed":
             host, port = self._parse_local_dcgm_addr()
@@ -1116,10 +1521,12 @@ class DCGMWatcher:
         If any step after group creation fails the group is deleted before the
         exception propagates so that it does not leak on the DCGM server.
         """
+        _delete_stale_groups(dcgm_handle)
         dcgm_group, switch_ids = self._create_dcgm_group_with_all_entities(dcgm_handle)
         self._field_group = None
         self._thermal_since_timestamp = 0
         self._power_brake_since_timestamp = 0
+        self._gpu_identities = None
         try:
             with metrics.dcgm_api_latency.labels("group_health_set").time():
                 health_mask = dcgm_structs.DCGM_HEALTH_WATCH_ALL & ~DCGM_CONNECTX_HEALTH_WATCH_BIT
@@ -1128,13 +1535,9 @@ class DCGMWatcher:
                 dcgm_group.health.Set(health_mask)
 
             gpu_ids = dcgm_group.GetGpuIds()
-            try:
-                gpu_serials = self._get_gpu_serial_numbers(dcgm_handle)
-            except dcgm_structs.DCGMError_FunctionNotFound:
-                # Older 4.x servers cannot handle newer GPU attribute requests.
-                log.warning("DCGM server does not support GPU attribute requests; continuing without GPU serials")
-                gpu_serials = {}
+            gpu_serials, self._gpu_vbios = self._get_gpu_identifiers(dcgm_handle)
             log.info(f"dcgm gpu_id are {gpu_ids}")
+            self._gpu_vbios_retry_at = time.monotonic() + GPU_VERSIONS_RETRY_SECONDS
 
             # One field group covers every enabled field monitor; each evaluator
             # reads back only its own field id from the samples.
@@ -1156,8 +1559,22 @@ class DCGMWatcher:
                     f"{brake_monitor.field_id} (clocks event reasons) for {brake_monitor.watch_name}"
                 )
 
+            # The UUID and PCI bus ID of each GPU, read as fields: the device attribute
+            # request fails when the hostengine is older than the DCGM client.
+            identity_fields = _gpu_identity_field_ids()
+            if identity_fields:
+                watched_fields.extend(identity_fields)
+                watched_descriptions.append(f"{', '.join(map(str, identity_fields))} (GPU UUID, PCI bus ID)")
+            else:
+                log.warning(
+                    "The DCGM bindings define no GPU UUID or PCI bus ID field; "
+                    "health events use the identities in the GPU metadata file"
+                )
+
             if watched_fields:
-                self._field_group = pydcgm.DcgmFieldGroup(dcgm_handle, "nvsentinel_field_monitors", watched_fields)
+                # Field-group names must be unique across all clients of the hostengine.
+                # _delete_stale_groups deleted the field group of a stale connection.
+                self._field_group = pydcgm.DcgmFieldGroup(dcgm_handle, FIELD_GROUP_NAME, watched_fields)
                 update_freq_usec = self._poll_interval_seconds * 1_000_000
                 # Field monitors need only the newest sample. Other clients may
                 # retain more history; the thermal reader discards older samples.
@@ -1175,6 +1592,12 @@ class DCGMWatcher:
                     "; ".join(watched_descriptions),
                     self._poll_interval_seconds,
                 )
+                if identity_fields:
+                    # Sample the fields now, so the first poll has the GPU identities.
+                    try:
+                        dcgm_agent.dcgmUpdateAllFields(dcgm_handle.handle, 1)
+                    except Exception as e:
+                        log.warning("Cannot update the DCGM fields now; GPU identities follow on a later poll: %s", e)
 
             return dcgm_group, gpu_ids, switch_ids, gpu_serials
         except Exception as e:
@@ -1283,6 +1706,7 @@ class DCGMWatcher:
                                 )
                         except Exception as e:
                             log.error(f"Error getting DCGM handle: {e}")
+                            metrics.dcgm_api_failures.labels("dcgm_initialize_monitoring").inc()
                             self._report_connectivity_failed()
                             self._cleanup_dcgm_resources(dcgm_group, dcgm_handle)
                             dcgm_handle = None
@@ -1318,11 +1742,23 @@ class DCGMWatcher:
                                 health_status[DCGM_FIELDS_MONITORING["gpupowerbrakemonitoringenabled"].watch_name] = (
                                     brake_details
                                 )
+                            with self._probe("dcgm_gpu_versions"):
+                                self._refresh_gpu_vbios(dcgm_handle, gpu_ids)
+                            uptime_details = self._evaluate_uptime_limit(gpu_ids)
+                            if uptime_details is not None:
+                                health_status[types.UPTIME_LIMIT_WATCH_NAME] = uptime_details
                             self._suppress_configured_error_codes(health_status)
+                            with self._probe("dcgm_gpu_identities"):
+                                self._read_gpu_identities(dcgm_handle, dcgm_group, gpu_ids)
                             log.debug("Publish DCGM health checks")
                             self._fire_callback_funcs(
                                 types.CallbackInterface.health_event_occurred.__name__,
-                                [health_status, gpu_ids, switch_ids],
+                                [
+                                    health_status,
+                                    gpu_ids,
+                                    switch_ids,
+                                    None if self._gpu_identities is None else dict(self._gpu_identities),
+                                ],
                             )
         finally:
             # Stop the watchdog before teardown cleanup. A slow Shutdown() during

@@ -712,253 +712,128 @@ func TestRemoveImpactedEntitiesMessagesScoped(t *testing.T) {
 	}
 }
 
-func TestRecoveryEntities(t *testing.T) {
+// TestAggregateEventMessages_ReplacedGPU: GPU A was replaced by GPU B in the
+// same slot. A healthy event for B does not clear A's message, and the healthy
+// event with A's entities clears A's message and keeps B's.
+func TestAggregateEventMessages_ReplacedGPU(t *testing.T) {
+	const (
+		faultA = "ErrorCode:DCGM_FR_POWER_UN GPU:0 PCI:0000:18:00.0 GPU_UUID:GPU-A Recommended Action=CONTACT_SUPPORT"
+		faultB = "ErrorCode:DCGM_FR_POWER_UN GPU:0 PCI:0000:18:00.0 GPU_UUID:GPU-B Recommended Action=CONTACT_SUPPORT"
+	)
+
+	gpu := func(uuid string) []*protos.Entity {
+		return []*protos.Entity{
+			{EntityType: "GPU", EntityValue: "0"},
+			{EntityType: "PCI", EntityValue: "0000:18:00.0"},
+			{EntityType: "GPU_UUID", EntityValue: uuid},
+		}
+	}
+
 	tests := []struct {
 		name     string
-		event    *protos.HealthEvent
+		entities []*protos.Entity
+		messages []string
 		expected []string
 	}{
 		{
-			name: "GPU replacement uses stable slot identity",
-			event: &protos.HealthEvent{
-				ComponentClass: "GPU",
-				EntitiesImpacted: []*protos.Entity{
-					{EntityType: "GPU", EntityValue: "0"},
-					{EntityType: "PCI", EntityValue: "0000:18:00.0"},
-					{EntityType: "GPU_UUID", EntityValue: "GPU-new"},
-				},
-			},
-			expected: []string{"GPU:0", "PCI:0000:18:00.0"},
+			name:     "healthy event for the new GPU keeps the old GPU's message",
+			entities: gpu("GPU-B"),
+			messages: []string{faultA},
+			expected: []string{faultA},
 		},
 		{
-			name: "UUID remains when no stable GPU identity exists",
-			event: &protos.HealthEvent{
-				ComponentClass: "GPU",
-				EntitiesImpacted: []*protos.Entity{
-					{EntityType: "GPU_UUID", EntityValue: "GPU-new"},
-				},
-			},
-			expected: []string{"GPU_UUID:GPU-new"},
+			name:     "healthy event with the old GPU's entities clears its message",
+			entities: gpu("GPU-A"),
+			messages: []string{faultA},
 		},
 		{
-			name: "non-GPU entities are unchanged",
-			event: &protos.HealthEvent{
-				ComponentClass: "NIC",
-				EntitiesImpacted: []*protos.Entity{
-					{EntityType: "PCI", EntityValue: "0000:18:00.0"},
-					{EntityType: "GPU_UUID", EntityValue: "GPU-new"},
-				},
-			},
-			expected: []string{"PCI:0000:18:00.0", "GPU_UUID:GPU-new"},
+			name:     "healthy event with the old GPU's entities keeps the new GPU's message",
+			entities: gpu("GPU-A"),
+			messages: []string{faultA, faultB},
+			expected: []string{faultB},
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			entities := recoveryEntities(tc.event)
-			actual := make([]string, 0, len(entities))
-			for _, entity := range entities {
-				actual = append(actual, entity.EntityType+":"+entity.EntityValue)
-			}
-			assert.Equal(t, tc.expected, actual)
-		})
-	}
-}
-
-func TestGPUReplacementRecoveryClearsOldUUIDCondition(t *testing.T) {
-	messages := []string{
-		"ErrorCode:DCGM_FR_POWER_UN GPU:0 PCI:0000:18:00.0 GPU_UUID:GPU-old Recommended Action=CONTACT_SUPPORT",
-	}
-	events := []*protos.HealthEvent{
-		{
-			ComponentClass: "GPU",
-			IsHealthy:      true,
-			ErrorCode:      []string{"DCGM_FR_POWER_UN"},
-			EntitiesImpacted: []*protos.Entity{
-				{EntityType: "GPU", EntityValue: "0"},
-				{EntityType: "PCI", EntityValue: "0000:18:00.0"},
-				{EntityType: "GPU_UUID", EntityValue: "GPU-new"},
-			},
-		},
-	}
-
-	assert.Empty(t, k8sConnector.aggregateEventMessages(messages, events))
-}
-
-func TestLegacyGPURecovery(t *testing.T) {
-	gpu0 := []*protos.Entity{
-		{EntityType: "GPU", EntityValue: "0"},
-		{EntityType: "PCI", EntityValue: "0000:0f:00.0"},
-		{EntityType: "GPU_UUID", EntityValue: "GPU-abc"},
-	}
-
-	tests := []struct {
-		name       string
-		class      string
-		entities   []*protos.Entity
-		errorCodes []string
-		messages   []string
-		expected   []string
-	}{
-		{
-			name: "legacy GPU-only message clears, other GPU kept",
-			messages: []string{
-				"ErrorCode:48 GPU:0 fault Recommended Action=RESTART_VM;",
-				"ErrorCode:48 GPU:1 fault Recommended Action=RESTART_VM;",
-			},
-			expected: []string{"ErrorCode:48 GPU:1 fault Recommended Action=RESTART_VM;"},
-		},
-		{
-			name:     "conflicting PCI kept",
-			messages: []string{"ErrorCode:48 GPU:0 PCI:0000:1a:00.0 fault Recommended Action=RESTART_VM;"},
-			expected: []string{"ErrorCode:48 GPU:0 PCI:0000:1a:00.0 fault Recommended Action=RESTART_VM;"},
-		},
-		{
-			name: "legacy entry clears, conflicting modern entry kept",
-			messages: []string{
-				"ErrorCode:48 GPU:0 fault Recommended Action=RESTART_VM;",
-				"ErrorCode:49 GPU:0 PCI:0000:1a:00.0 fault Recommended Action=RESTART_VM;",
-			},
-			expected: []string{"ErrorCode:49 GPU:0 PCI:0000:1a:00.0 fault Recommended Action=RESTART_VM;"},
-		},
-		{
-			name:     "PCI in diagnostic text does not block recovery",
-			messages: []string{"ErrorCode:48 GPU:0 cannot read PCI: configuration Recommended Action=RESTART_VM;"},
-			expected: nil,
-		},
-		{
-			name:     "cut PCI token kept",
-			messages: []string{"ErrorCode:48 GPU:0 PCI:"},
-			expected: []string{"ErrorCode:48 GPU:0 PCI:"},
-		},
-		{
-			name:     "GPU token inside another type kept",
-			messages: []string{"ErrorCode:48 OTHERGPU:0 fault Recommended Action=RESTART_VM;"},
-			expected: []string{"ErrorCode:48 OTHERGPU:0 fault Recommended Action=RESTART_VM;"},
-		},
-		{
-			name:     "GPU only in diagnostic text kept",
-			messages: []string{"ErrorCode:48 GPU:1 comparison with GPU:0 failed Recommended Action=RESTART_VM;"},
-			expected: []string{"ErrorCode:48 GPU:1 comparison with GPU:0 failed Recommended Action=RESTART_VM;"},
-		},
-		{
-			name:     "GPU index prefix kept",
-			messages: []string{"ErrorCode:48 GPU:01 fault Recommended Action=RESTART_VM;"},
-			expected: []string{"ErrorCode:48 GPU:01 fault Recommended Action=RESTART_VM;"},
-		},
-		{
-			name:       "error code scoping kept",
-			errorCodes: []string{"48"},
-			messages: []string{
-				"ErrorCode:48 GPU:0 fault Recommended Action=RESTART_VM;",
-				"ErrorCode:98 GPU:0 other Recommended Action=RESTART_VM;",
-			},
-			expected: []string{"ErrorCode:98 GPU:0 other Recommended Action=RESTART_VM;"},
-		},
-		{
-			name:     "legacy entry without diagnostic text clears",
-			messages: []string{"ErrorCode:48 GPU:0 Recommended Action=RESTART_VM;"},
-			expected: nil,
-		},
-		{
-			name:     "later GPU mention does not override leading GPU",
-			messages: []string{"ErrorCode:48 GPU:1 details:comparison GPU:0 failed Recommended Action=RESTART_VM;"},
-			expected: []string{"ErrorCode:48 GPU:1 details:comparison GPU:0 failed Recommended Action=RESTART_VM;"},
-		},
-		{
-			name:     "entry cut before the PCI colon kept",
-			messages: []string{"ErrorCode:48 GPU:0 PC"},
-			expected: []string{"ErrorCode:48 GPU:0 PC"},
-		},
-		{
-			name: "entry cut inside the GPU index kept",
-			entities: []*protos.Entity{
-				{EntityType: "GPU", EntityValue: "1"},
-				{EntityType: "PCI", EntityValue: "0000:01:00.0"},
-			},
-			messages: []string{"ErrorCode:48 GPU:1"},
-			expected: []string{"ErrorCode:48 GPU:1"},
-		},
-		{
-			name:     "PCI-only recovery kept",
-			entities: []*protos.Entity{{EntityType: "PCI", EntityValue: "0000:0f:00.0"}},
-			messages: []string{"ErrorCode:48 GPU:0 fault Recommended Action=RESTART_VM;"},
-			expected: []string{"ErrorCode:48 GPU:0 fault Recommended Action=RESTART_VM;"},
-		},
-		{
-			name:  "non-GPU recovery missing PCI kept",
-			class: "NIC",
-			entities: []*protos.Entity{
-				{EntityType: "NIC", EntityValue: "mlx5_0"},
-				{EntityType: "PCI", EntityValue: "0000:0f:00.0"},
-			},
-			messages: []string{"ErrorCode:48 NIC:mlx5_0 fault Recommended Action=RESTART_VM;"},
-			expected: []string{"ErrorCode:48 NIC:mlx5_0 fault Recommended Action=RESTART_VM;"},
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			event := &protos.HealthEvent{
+			events := []*protos.HealthEvent{{
 				ComponentClass:   "GPU",
 				IsHealthy:        true,
-				EntitiesImpacted: gpu0,
-				ErrorCode:        tc.errorCodes,
-			}
-			if tc.class != "" {
-				event.ComponentClass = tc.class
-			}
+				ErrorCode:        []string{"DCGM_FR_POWER_UN"},
+				EntitiesImpacted: tc.entities,
+			}}
 
-			if tc.entities != nil {
-				event.EntitiesImpacted = tc.entities
-			}
-
-			actual := k8sConnector.aggregateEventMessages(tc.messages, []*protos.HealthEvent{event})
-			assert.Equal(t, tc.expected, actual)
+			assert.Equal(t, tc.expected, k8sConnector.aggregateEventMessages(slices.Clone(tc.messages), events))
 		})
 	}
 }
 
-func TestLegacyGPURecoveryKeepsTruncatedModernEntries(t *testing.T) {
+// TestAggregateEventMessages_MovedGPU: a GPU whose index changed after a reboot
+// clears its old fault only through a healthy event that names the old
+// entities. A healthy event for its current entities does not clear it, and the
+// healthy event for the old entities keeps the fault it reports now.
+func TestAggregateEventMessages_MovedGPU(t *testing.T) {
+	const (
+		uuid2     = "GPU-8614c5d9-371d-1d8a-9bab-78d0434427ec"
+		gpu2Fault = "ErrorCode:DCGM_FR_NVLINK_DOWN GPU:2 PCI:0000:45:00.0 GPU_UUID:" + uuid2 +
+			" GPU 2's NVLink link 8 is down Recommended Action=COMPONENT_RESET"
+		gpu1Fault = "ErrorCode:DCGM_FR_NVLINK_DOWN GPU:1 PCI:0000:45:00.0 GPU_UUID:" + uuid2 +
+			" GPU 1's NVLink link 8 is down Recommended Action=COMPONENT_RESET"
+		gpu5Fault = "ErrorCode:DCGM_FR_NVLINK_DOWN GPU:5 PCI:0000:8b:00.0 " +
+			"GPU_UUID:GPU-5555aaaa-371d-1d8a-9bab-78d0434427ec GPU 5's NVLink link 8 is down " +
+			"Recommended Action=COMPONENT_RESET"
+		shortenedGPU2Fault = "ErrorCode:DCGM_FR_NVLINK_DOWN GPU:2 PCI:0000:45:00.0 GPU_UUID:GPU-8614... ... " +
+			"Recommended Action=COMPONENT_RESET"
+	)
+
+	gpu := func(index, pci, uuid string) []*protos.Entity {
+		return []*protos.Entity{
+			{EntityType: "GPU", EntityValue: index},
+			{EntityType: "PCI", EntityValue: pci},
+			{EntityType: "GPU_UUID", EntityValue: uuid},
+		}
+	}
+
 	tests := []struct {
-		name    string
-		padding [2]int
-		last    string
-		gpu     string
+		name     string
+		entities []*protos.Entity
+		messages []string
+		expected []string
 	}{
-		{name: "cut inside the GPU index", padding: [2]int{25, 25}, last: "GPU:10", gpu: "1"},
-		{name: "cut before the PCI colon", padding: [2]int{23, 24}, last: "GPU:0", gpu: "0"},
+		{
+			name:     "healthy event for the current index keeps the old fault",
+			entities: gpu("1", "0000:45:00.0", uuid2),
+			messages: []string{gpu2Fault},
+			expected: []string{gpu2Fault},
+		},
+		{
+			name:     "healthy event for the old entities clears the old fault",
+			entities: gpu("2", "0000:45:00.0", uuid2),
+			messages: []string{gpu2Fault, gpu5Fault},
+			expected: []string{gpu5Fault},
+		},
+		{
+			name:     "healthy event for the old entities keeps the fault at the new index",
+			entities: gpu("2", "0000:45:00.0", uuid2),
+			messages: []string{gpu2Fault, gpu1Fault},
+			expected: []string{gpu1Fault},
+		},
+		{
+			name:     "shortened UUID entry clears with the complete UUID of the old entities",
+			entities: gpu("2", "0000:45:00.0", uuid2),
+			messages: []string{shortenedGPU2Fault},
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			var messages []string
+			events := []*protos.HealthEvent{{
+				ComponentClass:   "GPU",
+				IsHealthy:        true,
+				EntitiesImpacted: tc.entities,
+			}}
 
-			for i := range 17 {
-				padding := ""
-				if i < len(tc.padding) {
-					padding = strings.Repeat("x", tc.padding[i])
-				}
-
-				messages = append(messages,
-					fmt.Sprintf("ErrorCode:%d GPU:7 fault%s Recommended Action=RESTART_VM", 100+i, padding))
-			}
-
-			messages = append(messages,
-				"ErrorCode:48 "+tc.last+" PCI:0000:10:00.0 fault Recommended Action=RESTART_VM")
-			stored := parseMessages(k8sConnector.truncateNodeConditionMessage(messages))
-			require.Len(t, stored, 18)
-
-			event := &protos.HealthEvent{
-				ComponentClass: "GPU",
-				IsHealthy:      true,
-				EntitiesImpacted: []*protos.Entity{
-					{EntityType: "GPU", EntityValue: tc.gpu},
-					{EntityType: "PCI", EntityValue: "0000:01:00.0"},
-				},
-			}
-
-			assert.Equal(t, stored, k8sConnector.aggregateEventMessages(slices.Clone(stored), []*protos.HealthEvent{event}))
+			assert.Equal(t, tc.expected, k8sConnector.aggregateEventMessages(slices.Clone(tc.messages), events))
 		})
 	}
 }

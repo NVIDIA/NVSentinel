@@ -121,6 +121,7 @@ spec:
                   x-kubernetes-int-or-string: true
                 id:
                   type: string
+                  description: ID that the producer of the event may set. Health monitors leave it empty, and the platform connector stores it as received. lifecycle-manager sets a UUID when the MaintenanceRequest gives none, and sets clear-<MaintenanceRequest UID> on the healthy event that it sends when the MaintenanceRequest is deleted. health-events-analyzer copies the id into the events it derives, so it is not unique. It is not the record ID of the stored event (the MongoDB _id or the PostgreSQL id). fault-quarantine and node-drainer replace it in memory with the record ID, which the quarantine annotation entries and the custom drain CR names use.
                 customRecommendedAction:
                   type: string
             status:
@@ -153,4 +154,40 @@ spec:
                   type: object
                   additionalProperties:
                     type: string
+                drainDecision:
+                  nullable: true
+                  type: object
+                  properties:
+                    ruleSet:
+                      type: string
+                      description: 'Rule set that applies: the winner, or the rule set of the reusedFrom event. Empty for the default.'
+                    method:
+                      type: string
+                      description: BuiltIn or Custom. Empty when stopped.
+                    stopped:
+                      type: boolean
+                    scope:
+                      nullable: true
+                      type: object
+                      properties:
+                        entityType:
+                          type: string
+                        entityValue:
+                          type: string
+                      description: Entity type and value of a partial drain. Empty for a drain of the full node.
+                    reusedFrom:
+                      type: string
+                      description: Event of the quarantine session whose method this event uses. Empty when this event selected it.
+                remediationDecision:
+                  nullable: true
+                  type: object
+                  properties:
+                    ruleSet:
+                      type: string
+                      description: Rule set that won. Empty when no rule set matched.
+                    action:
+                      type: string
+                      description: Entry of maintenance.actions. Empty when stopped.
+                    stopped:
+                      type: boolean
           description: HealthEventResource is the root type for CRD generation. This will map to Kubernetes .spec and .status fields.

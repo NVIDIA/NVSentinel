@@ -22,6 +22,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
@@ -31,6 +32,12 @@ type Transformer interface {
 	Transform(ctx context.Context, event *pb.HealthEvent) error
 	Name() string
 }
+
+// DeduplicatorStage is the name of the deduplication stage. This stage never drops an event. It marks a
+// repeated event STORE_AND_ANALYSE, and it can also mark a new event by mistake, for example when a
+// connector replica missed the clear. So the Kubernetes store connector gets each event as it is before
+// this stage (see ProcessBatchAndKeepBeforeDedup).
+const DeduplicatorStage = "Deduplicator"
 
 // Pipeline runs configured transformers for each event.
 type Pipeline struct {
@@ -62,20 +69,43 @@ func (p *Pipeline) ProcessBatch(ctx context.Context, events []*pb.HealthEvent) {
 	}
 }
 
+// ProcessBatchAndKeepBeforeDedup runs the batch as ProcessBatch does. It also returns each event with the
+// changes of every stage except the deduplication stage, in the order of the batch. If the pipeline has a
+// deduplication stage, these events are copies. Otherwise they are the events of the batch.
+func (p *Pipeline) ProcessBatchAndKeepBeforeDedup(ctx context.Context, events []*pb.HealthEvent) []*pb.HealthEvent {
+	beforeDedup := make([]*pb.HealthEvent, len(events))
+
+	for i, event := range events {
+		beforeDedup[i] = p.process(ctx, event, true)
+	}
+
+	return beforeDedup
+}
+
 // Process applies the pipeline to the event.
 func (p *Pipeline) Process(ctx context.Context, event *pb.HealthEvent) {
+	p.process(ctx, event, false)
+}
+
+// process applies the pipeline to event. If keep is true, it copies event right before the deduplication
+// stage. That stage changes only event, and each later stage changes event and the copy. process returns the
+// copy, or event when it made no copy.
+//
+// Known limit: with a copy, each stage after the deduplication stage runs twice for the event, so its metrics
+// count the event twice. The chart puts the deduplication stage last.
+func (p *Pipeline) process(ctx context.Context, event *pb.HealthEvent, keep bool) *pb.HealthEvent {
 	ctx, span := tracing.StartSpan(ctx, "platform_connector.pipeline.process")
 	defer span.End()
 
 	var failedCount int
 
-	for _, t := range p.transformers {
-		if err := t.Transform(ctx, event); err != nil {
+	run := func(t Transformer, e *pb.HealthEvent) {
+		if err := t.Transform(ctx, e); err != nil {
 			failedCount++
 
 			slog.WarnContext(ctx, "Transformer failed",
 				"transformer", t.Name(),
-				"node", event.NodeName,
+				"node", e.NodeName,
 				"error", err)
 			tracing.RecordError(span, err)
 			span.AddEvent("platform_connector.pipeline.transformer_failed", trace.WithAttributes(
@@ -86,5 +116,21 @@ func (p *Pipeline) Process(ctx context.Context, event *pb.HealthEvent) {
 		}
 	}
 
+	kept := event
+
+	for _, t := range p.transformers {
+		if keep && kept == event && t.Name() == DeduplicatorStage {
+			kept = proto.Clone(event).(*pb.HealthEvent)
+		}
+
+		run(t, event)
+
+		if kept != event && t.Name() != DeduplicatorStage {
+			run(t, kept)
+		}
+	}
+
 	span.SetAttributes(attribute.Int("platform_connector.pipeline.failed_stage_count", failedCount))
+
+	return kept
 }

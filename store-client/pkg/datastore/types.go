@@ -19,6 +19,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"k8s.io/client-go/rest"
 )
 
 // DataStoreProvider defines the supported datastore types
@@ -27,6 +28,8 @@ type DataStoreProvider string
 const (
 	ProviderMongoDB    DataStoreProvider = "mongodb"
 	ProviderPostgreSQL DataStoreProvider = "postgresql"
+	// ProviderKubernetes keeps the open faults of each node in a NodeHealth object (ADR-067).
+	ProviderKubernetes DataStoreProvider = "kubernetes"
 )
 
 // Event represents a database-agnostic document or event as a map.
@@ -45,6 +48,10 @@ type DataStoreConfig struct {
 	// controller-runtime's, must set this or those metrics never reach its endpoint.
 	// Not part of the serialized configuration.
 	MetricsRegisterer prometheus.Registerer `json:"-" yaml:"-"`
+
+	// RESTConfig is the Kubernetes client configuration of the module, with its QPS, burst and audit
+	// settings. The kubernetes provider needs it. Not part of the serialized configuration.
+	RESTConfig *rest.Config `json:"-" yaml:"-"`
 }
 
 // ConnectionConfig holds generic connection parameters
@@ -73,11 +80,13 @@ type TLSConfig struct {
 type Status string
 
 const (
-	StatusNotStarted   Status = "NotStarted"
-	StatusInProgress   Status = "InProgress"
-	StatusFailed       Status = "Failed"
-	StatusSucceeded    Status = "Succeeded"
-	AlreadyDrained     Status = "AlreadyDrained"
+	StatusNotStarted Status = "NotStarted"
+	StatusInProgress Status = "InProgress"
+	StatusFailed     Status = "Failed"
+	StatusSucceeded  Status = "Succeeded"
+	AlreadyDrained   Status = "AlreadyDrained"
+	// Stopped means a stop rule set matched. The node was not drained.
+	Stopped            Status = "Stopped"
 	UnQuarantined      Status = "UnQuarantined"
 	Quarantined        Status = "Quarantined"
 	AlreadyQuarantined Status = "AlreadyQuarantined"
@@ -99,6 +108,31 @@ type HealthEventStatus struct {
 	FaultRemediated           *bool                  `json:"faultremediated"`
 	LastRemediationTimestamp  *timestamppb.Timestamp `json:"lastremediationtimestamp,omitempty"`
 	SpanIds                   map[string]string      `json:"spanids,omitempty"`
+	// A nil decision leaves the stored decision unchanged in UpdateHealthEventStatus.
+	DrainDecision       *DrainDecision       `json:"draindecision,omitempty"`
+	RemediationDecision *RemediationDecision `json:"remediationdecision,omitempty"`
+}
+
+// DrainDecision is the drain decision that node-drainer records for an event before it acts.
+type DrainDecision struct {
+	RuleSet    string  `json:"ruleset,omitempty" bson:"ruleset,omitempty"`
+	Method     string  `json:"method,omitempty" bson:"method,omitempty"`
+	Stopped    bool    `json:"stopped,omitempty" bson:"stopped,omitempty"`
+	Scope      *Entity `json:"scope,omitempty" bson:"scope,omitempty"`
+	ReusedFrom string  `json:"reusedfrom,omitempty" bson:"reusedfrom,omitempty"`
+}
+
+// RemediationDecision is the remediation decision that fault-remediation records for an event before it acts.
+type RemediationDecision struct {
+	RuleSet string `json:"ruleset,omitempty" bson:"ruleset,omitempty"`
+	Action  string `json:"action,omitempty" bson:"action,omitempty"`
+	Stopped bool   `json:"stopped,omitempty" bson:"stopped,omitempty"`
+}
+
+// Entity identifies an impacted hardware entity, such as a GPU.
+type Entity struct {
+	EntityType  string `json:"entitytype" bson:"entitytype"`
+	EntityValue string `json:"entityvalue" bson:"entityvalue"`
 }
 
 // HealthEventWithStatus wraps a health event with status information
@@ -157,16 +191,6 @@ func (d Document) ToMap() map[string]any {
 	}
 
 	return result
-}
-
-// FromMap creates a Document from a map[string]interface{}
-func FromMap(m map[string]any) Document {
-	doc := make(Document, 0, len(m))
-	for k, v := range m {
-		doc = append(doc, Element{Key: k, Value: v})
-	}
-
-	return doc
 }
 
 // ToPipeline converts a slice of Document operations into a Pipeline

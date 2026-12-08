@@ -40,7 +40,7 @@ jobs:
       GITHUB_ACTIONS_ROLE_NAME: "github-actions-role"
       CLUSTER_NAME: "nvs-d${{ github.run_id }}"
       K8S_VERSION: "1.34"
-      EKSCTL_VERSION: "0.216.0"
+      EKSCTL_VERSION: "0.231.0"
       GPU_AVAILABILITY_ZONE: "e"
       GPU_NODE_COUNT: "1"
       CAPACITY_RESERVATION_ID: "cr-0cbe491320188dfa6"
@@ -57,7 +57,7 @@ jobs:
       # Auth
       - name: Configure AWS credentials
         id: auth
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6.3.0
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e  # v6.3.2
         with:
           role-to-assume: "arn:aws:iam::${{ env.AWS_ACCOUNT_ID }}:role/${{ env.GITHUB_ACTIONS_ROLE_NAME }}"
           aws-region: ${{ env.AWS_REGION }}

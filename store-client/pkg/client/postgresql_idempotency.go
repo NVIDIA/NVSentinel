@@ -17,7 +17,6 @@ package client
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -81,34 +80,6 @@ func (c *PostgreSQLClient) IdempotencyIndexBuildInProgress(ctx context.Context) 
 	return building, nil
 }
 
-// InsertManyIdempotent inserts documents one at a time, in order, through
-// InsertManyIdempotentWith. The idempotency index lives on the health events
-// table, so a client configured for any other table is refused: there a
-// resend would be stored again and reported as new.
-func (c *PostgreSQLClient) InsertManyIdempotent(ctx context.Context, documents []any) (*InsertManyResult, error) {
-	if c.table != healthEventsTableName {
-		return nil, fmt.Errorf("idempotent inserts are defined for the %s table only, which carries the idempotency index; "+
-			"this client writes to %s", healthEventsTableName, c.table)
-	}
-
-	//nolint:gosec // G201: table name from config, values are parameterized
-	query := fmt.Sprintf("INSERT INTO %s (document) VALUES ($1) RETURNING id", c.table)
-
-	return InsertManyIdempotentWith(ctx, documents, func(ctx context.Context, doc any) (string, error) {
-		docJSON, err := json.Marshal(doc)
-		if err != nil {
-			return "", fmt.Errorf("failed to marshal document: %w", err)
-		}
-
-		var id string
-		if err := c.db.QueryRowContext(ctx, query, docJSON).Scan(&id); err != nil {
-			return "", err
-		}
-
-		return id, nil
-	})
-}
-
 // InsertManyIdempotentWith inserts documents one at a time, in order, with
 // insertOne. A duplicate on the idempotency index is a resend of an event
 // already stored: it is counted in the result and the insert goes on, so the
@@ -170,9 +141,22 @@ func InsertManyIdempotentWith(
 // failure, so the caller retries it.
 var pqDocumentErrorClasses = map[pqerror.Class]bool{"22": true, "23": true}
 
+// pqPermanentClass is SQLSTATE class 22, data exception: a value the column or
+// its type cannot take, such as a string longer than its VARCHAR column
+// (22001) or a NUL character, which JSONB cannot store (22P05). Every resend
+// of the same document gets the same answer.
+const pqPermanentClass pqerror.Class = "22"
+
+// pqPermanentCodes are the integrity constraint violations that depend on the
+// document alone: a NOT NULL column it leaves empty, or a CHECK constraint it
+// fails. A foreign key or exclusion violation depends on other rows and can
+// pass later, and a unique violation is reported as a duplicate.
+var pqPermanentCodes = map[pqerror.Code]bool{pqerror.NotNullViolation: true, pqerror.CheckViolation: true}
+
 // ClassifyPostgresDocumentError converts the server's answer about one
 // document into a BulkDocumentError, marking a unique violation as a duplicate
-// on the named constraint. It reports false for anything that is not such an
+// on the named constraint and an answer every resend of the document would get
+// again as permanent. It reports false for anything that is not such an
 // answer: not a PostgreSQL error at all, or a PostgreSQL error whose SQLSTATE
 // class concerns the connection or the server rather than the document.
 func ClassifyPostgresDocumentError(documentIndex int, err error) (datastore.BulkDocumentError, bool) {
@@ -181,7 +165,11 @@ func ClassifyPostgresDocumentError(documentIndex int, err error) (datastore.Bulk
 		return datastore.BulkDocumentError{}, false
 	}
 
-	docErr := datastore.BulkDocumentError{DocumentIndex: documentIndex, Message: pqErr.Message}
+	docErr := datastore.BulkDocumentError{
+		DocumentIndex: documentIndex,
+		Message:       pqErr.Message,
+		Permanent:     pqErr.Code.Class() == pqPermanentClass || pqPermanentCodes[pqErr.Code],
+	}
 
 	if pqErr.Code == pqerror.UniqueViolation {
 		docErr.IndexName = pqErr.Constraint

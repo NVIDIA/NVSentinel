@@ -163,6 +163,10 @@ CREATE TABLE IF NOT EXISTS datastore_changelog (
 -- Index for change tracking
 CREATE INDEX IF NOT EXISTS idx_changelog_unprocessed ON datastore_changelog(changed_at) WHERE processed = FALSE;
 CREATE INDEX IF NOT EXISTS idx_changelog_table_record ON datastore_changelog(table_name, record_id);
+-- Index behind the change stream poll, which reads the rows of one table after its
+-- resume position in (changed_at, id) order. It is not partial, because the poll does
+-- not filter on processed. The components build it CONCURRENTLY on existing databases.
+CREATE INDEX IF NOT EXISTS idx_changelog_resume_all ON datastore_changelog(table_name, changed_at, id);
 
 -- ====================================================================
 -- RESUME TOKENS (For change stream compatibility)
@@ -182,6 +186,11 @@ CREATE TABLE IF NOT EXISTS resume_tokens (
 CREATE OR REPLACE FUNCTION log_table_changes()
 RETURNS TRIGGER AS $$
 BEGIN
+    -- The health events retention deletes in batches. No consumer acts on a delete.
+    IF TG_OP = 'DELETE' AND TG_TABLE_NAME = 'health_events'
+        AND current_setting('nvsentinel.health_events_cleanup', true) = 'on' THEN
+        RETURN OLD;
+    END IF;
     IF TG_OP = 'DELETE' THEN
         INSERT INTO datastore_changelog (table_name, record_id, operation, old_values)
         VALUES (TG_TABLE_NAME, OLD.id, TG_OP, to_jsonb(OLD));

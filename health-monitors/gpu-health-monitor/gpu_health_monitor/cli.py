@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
+import math
 import os
 import click, configparser, signal, sys
 import logging as log
@@ -20,7 +22,7 @@ from threading import Event, Thread
 from gpu_health_monitor.healthz import start_server as start_health_server
 import csv
 from .dcgm_watcher import dcgm
-from .dcgm_watcher.types import DCGMWatcherConfig
+from .dcgm_watcher.types import DCGMWatcherConfig, UPTIME_LIMIT_WATCH_NAME
 from .platform_connector import platform_connector
 from . import metrics
 from gpu_health_monitor.metadata import MetadataReader
@@ -55,6 +57,72 @@ def _parse_min_consecutive_polls(raw: str) -> dict[str, int]:
         thresholds[code] = int(polls)
 
     return thresholds
+
+
+def _parse_version_list(raw: str) -> frozenset[str]:
+    """Parse a comma separated list of versions, dropping blanks."""
+    return frozenset(version.strip() for version in raw.split(",") if version.strip())
+
+
+@dataclasses.dataclass(frozen=True)
+class UptimeLimitConfig:
+    enabled: bool = False
+    store_only: bool = True
+    affected_vbios_versions: frozenset[str] = frozenset()
+    max_uptime_hours: float = 0.0
+    stagger_hours: float = 0.0
+
+
+def _enabled_field_watches(thermal_margin: bool, power_brake: bool, uptime_limit: bool) -> frozenset[str]:
+    """The field-based watches that report health, from their enabled settings."""
+    enabled = {
+        "DCGM_HEALTH_WATCH_THERMAL_MARGIN": thermal_margin,
+        "DCGM_HEALTH_WATCH_POWER_BRAKE": power_brake,
+        UPTIME_LIMIT_WATCH_NAME: uptime_limit,
+    }
+    return frozenset(watch for watch, on in enabled.items() if on)
+
+
+def _parse_uptime_limit(config: configparser.ConfigParser) -> UptimeLimitConfig:
+    """Read the [uptimelimit] section. A missing section disables the check.
+
+    An enabled check without a vBIOS version or a positive limit cannot fire, so the
+    monitor refuses to start rather than run without the protection the operator
+    asked for.
+    """
+    if not config.has_section("uptimelimit"):
+        return UptimeLimitConfig()
+
+    section = config["uptimelimit"]
+    uptime_limit = UptimeLimitConfig(
+        enabled=section.getboolean("Enabled", fallback=False),
+        store_only=section.getboolean("StoreOnly", fallback=True),
+        affected_vbios_versions=_parse_version_list(section.get("AffectedVbiosVersions", fallback="")),
+        max_uptime_hours=section.getfloat("MaxUptimeHours", fallback=0.0),
+        stagger_hours=section.getfloat("StaggerHours", fallback=0.0),
+    )
+    if not uptime_limit.enabled:
+        return uptime_limit
+
+    if not uptime_limit.affected_vbios_versions:
+        raise click.BadParameter(
+            "must list at least one vBIOS version when the check is enabled",
+            param_hint="uptimelimit.AffectedVbiosVersions",
+        )
+    # NaN passes a "<= 0" test and never compares greater, so the check would never fire.
+    if not math.isfinite(uptime_limit.max_uptime_hours) or uptime_limit.max_uptime_hours <= 0:
+        raise click.BadParameter(
+            "must be a finite number greater than 0 when the check is enabled",
+            param_hint="uptimelimit.MaxUptimeHours",
+        )
+    # A stagger of maxUptimeHours or more could give a node a limit of 0 or less. NaN
+    # fails every comparison, and infinity is not less than the finite limit.
+    if not 0 <= uptime_limit.stagger_hours < uptime_limit.max_uptime_hours:
+        raise click.BadParameter(
+            "must be a finite number of at least 0 and less than MaxUptimeHours when the check is enabled",
+            param_hint="uptimelimit.StaggerHours",
+        )
+    return uptime_limit
 
 
 def _init_event_processor(
@@ -97,6 +165,16 @@ def _init_event_processor(
 )
 @click.option("--verbose", type=bool, default=False, help="Enable debug logging", required=False)
 @click.option("--state-file", type=click.Path(), help="gpu health monitor state file path", required=True)
+@click.option(
+    "--inventory-file",
+    type=click.Path(),
+    default="",
+    help=(
+        "File that keeps the GPUs the monitor saw across restarts and reboots, so that the faults of a GPU "
+        "that moved or was replaced clear. It must be on storage that survives a reboot. Empty disables it."
+    ),
+    required=False,
+)
 @click.option("--dcgm-k8s-service-enabled", type=bool, help="Is DCGM K8s service Enabled", required=True)
 @click.option(
     "--metadata-path",
@@ -130,13 +208,13 @@ def _init_event_processor(
     default=False,
     required=False,
     help=(
-        "Operator assertion that bridge-capable PCIe GPUs (A100/H100 PCIe) in this fleet "
-        "run without NVLink bridges by design. When true, DCGM_FR_NVLINK_DOWN is suppressed "
-        "on PCIe-named GPUs whose metadata shows zero active NVLink links. Leave false if "
-        "any pool uses NVLink bridges: an unbridged card and a card whose bridge was dead at "
-        "metadata-collection time are indistinguishable, so enabling this could mask a "
-        "bridge failure present at boot. GPUs with no NVLink silicon (L40, A40) are always "
-        "suppressed regardless of this flag."
+        "Operator assertion that bridge-capable PCIe GPUs (A100/H100 PCIe, RTX 3090, RTX 2080 Ti) "
+        "in this fleet run without NVLink bridges by design. When true, DCGM_FR_NVLINK_DOWN "
+        "is suppressed on such GPUs whose metadata shows zero active NVLink links. Leave false "
+        "if any pool uses NVLink bridges: an unbridged card and a card whose bridge was dead "
+        "at metadata-collection time are indistinguishable, so enabling this could mask a "
+        "bridge failure present at boot. GPUs with no NVLink silicon (L40, A40) always "
+        "suppress DCGM_FR_NVLINK_DOWN and DCGM_FR_FABRIC_PROBE_STATE regardless of this flag."
     ),
 )
 def cli(
@@ -148,6 +226,7 @@ def cli(
     metrics_addr: str,
     verbose: bool,
     state_file: str,
+    inventory_file: str,
     dcgm_k8s_service_enabled: bool,
     metadata_path: str,
     processing_strategy: str,
@@ -247,12 +326,26 @@ def cli(
     if power_brake_store_only:
         store_only_checks.add("GpuPowerBrakeWatch")
 
+    uptime_limit = _parse_uptime_limit(config)
+    log.info(
+        "GpuUptimeLimitWatch check: enabled=%s store_only=%s",
+        uptime_limit.enabled,
+        uptime_limit.store_only,
+    )
+    if uptime_limit.enabled and uptime_limit.store_only:
+        store_only_checks.add("GpuUptimeLimitWatch")
+
     # GpuDcgmUnresponsive recommends a node reboot, so it ships observe-only
     # and has to be turned on deliberately per fleet.
     probe_store_only = dcgm_config.getboolean("ProbeStoreOnly", fallback=True)
     if probe_store_only:
         store_only_checks.add("GpuDcgmUnresponsive")
     log.info("GpuDcgmUnresponsive check: store_only=%s", probe_store_only)
+
+    # NVSwitch events ship observe-only. They are gated by component, not by
+    # check name, because any DCGM watch can report an NVSwitch entity.
+    nvswitch_store_only = dcgm_config.getboolean("NvswitchStoreOnly", fallback=True)
+    log.info("NVSwitch health events: store_only=%s", nvswitch_store_only)
 
     store_only_checks = frozenset(store_only_checks)
 
@@ -319,14 +412,17 @@ def cli(
         node_name=node_name,
         dcgm_errors_info_dict=dcgm_errors_info_dict,
         state_file_path=state_file_path,
+        inventory_file_path=inventory_file,
         metadata_path=metadata_path,
         processing_strategy=processing_strategy_value,
         store_only_checks=store_only_checks,
+        nvswitch_store_only=nvswitch_store_only,
         connectivity_failure_escalation_threshold=connectivity_failure_escalation_threshold,
         connectivity_failure_threshold=connectivity_failure_threshold,
         connectivity_success_threshold=connectivity_success_threshold,
         connectivity_failure_window_seconds=connectivity_failure_window_seconds,
         token_path=platform_connector_token_path or None,
+        enabled_field_watches=_enabled_field_watches(thermal_margin_enabled, power_brake_enabled, uptime_limit.enabled),
     )
     enabled_event_processor_names = cli_config["EnabledEventProcessors"].split(",")
     enabled_event_processors = []
@@ -384,6 +480,11 @@ def cli(
         power_brake_min_consecutive_polls=power_brake_min_consecutive_polls,
         health_check_min_consecutive_polls=health_check_min_consecutive_polls,
         imex_monitoring_enabled=imex_monitoring_enabled,
+        uptime_limit_enabled=uptime_limit.enabled,
+        uptime_limit_affected_vbios_versions=uptime_limit.affected_vbios_versions,
+        uptime_limit_max_uptime_hours=uptime_limit.max_uptime_hours,
+        uptime_limit_stagger_hours=uptime_limit.stagger_hours,
+        node_name=node_name or "",
     )
     dcgm_watcher = dcgm.DCGMWatcher(
         config=watcher_config,

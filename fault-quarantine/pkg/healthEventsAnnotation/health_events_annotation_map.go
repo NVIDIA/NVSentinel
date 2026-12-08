@@ -154,14 +154,17 @@ func (he *HealthEventsAnnotationMap) AddOrUpdateEvent(event *protos.HealthEvent)
 }
 
 // AddOrUpdateEventFiltered applies only effect keys accepted by keep. When a
-// compound event is partially accepted, retained keys are compacted into exact
-// rectangular projections so JSON round trips cannot recreate filtered-out
-// effects without expanding one annotation payload per key.
+// compound event is partially accepted, or a key that another stored event
+// still covers is overwritten, the stored events are compacted into exact
+// rectangular projections so JSON round trips cannot recreate effects now
+// owned by a different event, without expanding one annotation payload per key.
 func (he *HealthEventsAnnotationMap) AddOrUpdateEventFiltered(
 	event *protos.HealthEvent,
 	keep func(HealthEventKey) bool,
 ) bool {
 	keys := createEventKeys(event)
+	partial := false
+
 	if keep != nil {
 		kept := keys[:0]
 		for _, key := range keys {
@@ -170,54 +173,57 @@ func (he *HealthEventsAnnotationMap) AddOrUpdateEventFiltered(
 			}
 		}
 
-		if len(kept) != len(keys) {
-			keys = kept
-
-			updated := he.addEventKeys(event, keys)
-			if updated && len(he.Events) > 0 {
-				// Compact after replacing accepted keys. The remaining keys that
-				// still point at an older compound event must no longer serialize
-				// effects now owned by the replacement.
-				he.compactStoredValues()
-			}
-
-			return updated
-		}
+		partial = len(kept) != len(keys)
+		keys = kept
 	}
 
-	updated := false
-
-	for _, key := range keys {
-		existing, exists := he.Events[key]
-		if !exists {
-			he.Events[key] = event
-			updated = true
-		} else if existing.RecommendedAction != event.RecommendedAction {
-			// Matching ignores RecommendedAction, so an escalated remediation must
-			// overwrite the stored event or consumers keep the stale action.
-			he.Events[key] = event
-			updated = true
-		}
+	updated, replaced := he.addEventKeys(withFaultEntitiesMetadata(event), keys)
+	if updated && (partial || replaced) && len(he.Events) > 0 {
+		// The keys that still point at an older compound event must no longer
+		// serialize effects now owned by the replacement, or the last event
+		// written by UnmarshalJSON would decide which action survives.
+		he.compactStoredValues()
 	}
 
 	return updated
 }
 
+// addEventKeys stores event under keys that are missing, that carry a different
+// RecommendedAction, or that belong to a fault with other entities. Matching
+// ignores RecommendedAction, so an escalated remediation must overwrite the
+// stored event or consumers keep the stale action. A key that a new fault shares
+// with an older fault, such as the PCI address of a GPU that moved to another
+// index, moves to the new fault, so that a recovery for the older fault's
+// entities cannot remove it. replaced reports whether an existing entry was
+// overwritten.
 func (he *HealthEventsAnnotationMap) addEventKeys(
 	event *protos.HealthEvent,
 	keys []HealthEventKey,
-) bool {
-	updated := false
-
+) (updated, replaced bool) {
 	for _, key := range keys {
 		existing, exists := he.Events[key]
-		if !exists || existing.RecommendedAction != event.RecommendedAction {
+		if !exists || existing.RecommendedAction != event.RecommendedAction || !sameFaultEntities(existing, event) {
 			he.Events[key] = event
 			updated = true
+			replaced = replaced || exists
 		}
 	}
 
-	return updated
+	return updated, replaced
+}
+
+// Holds reports whether the map holds each key of event (ADR-067). A key is held when its entry has the recommended
+// action of event, as in addEventKeys. The key is also held when newer reports that its entry is at least as new as
+// event. An older entry with another action does not hold its key, so that a changed action replaces the entry.
+func (he *HealthEventsAnnotationMap) Holds(event *protos.HealthEvent, newer func(entry *protos.HealthEvent) bool) bool {
+	for _, key := range createEventKeys(event) {
+		entry, ok := he.Events[key]
+		if !ok || (entry.RecommendedAction != event.RecommendedAction && !newer(entry)) {
+			return false
+		}
+	}
+
+	return true
 }
 
 type annotationRectangle struct {
@@ -260,6 +266,10 @@ func (he *HealthEventsAnnotationMap) compactStoredValues() {
 	}
 
 	for event, keys := range keysByEvent {
+		// A fault stored by the previous release has no fault entities in its metadata.
+		// Record them before the projection cuts the fault down to its keys.
+		event = withFaultEntitiesMetadata(event)
+
 		for _, rectangle := range compactAnnotationRectangles(keys) {
 			projected := projectEventForRectangle(event, rectangle)
 			for _, key := range rectangle.keys {
@@ -412,8 +422,7 @@ func (he *HealthEventsAnnotationMap) findFirstMatch(event *protos.HealthEvent) (
 }
 
 // keyMatchesEvent: identifying fields must equal; entity matches if listed
-// (or any when none listed, or via replacedGPUMatches); ErrorCode uses the
-// asymmetric rule on GetEvent.
+// (or any when none listed); ErrorCode uses the asymmetric rule on GetEvent.
 func keyMatchesEvent(storedKey HealthEventKey, storedEvent, event *protos.HealthEvent) bool {
 	if storedKey.Agent != event.Agent ||
 		storedKey.ComponentClass != event.ComponentClass ||
@@ -434,39 +443,27 @@ func keyMatchesEvent(storedKey HealthEventKey, storedEvent, event *protos.Health
 	return true
 }
 
-// entityMatches: any entity matches when the event lists none.
+// entityMatches: any entity matches when the event lists none. A healthy
+// event matches a listed key only when its entities belong to the fault that
+// owns the key, so a healthy event for one device cannot clear a key that
+// another device's current fault uses.
 func entityMatches(storedKey HealthEventKey, storedEvent, event *protos.HealthEvent) bool {
-	return len(event.EntitiesImpacted) == 0 ||
-		entityInEvent(storedKey, event) ||
-		replacedGPUMatches(storedKey, storedEvent, event)
+	if len(event.EntitiesImpacted) == 0 {
+		return true
+	}
+
+	return entityInEvent(storedKey, event) && (!event.IsHealthy || entitiesBelongToFault(event, storedEvent))
 }
 
-func entityInEvent(key HealthEventKey, event *protos.HealthEvent) bool {
+// entitiesBelongToFault reports whether every entity of the healthy event
+// belongs to the stored fault, that is, the fault names the same entity type
+// with the same value.
+func entitiesBelongToFault(event, storedEvent *protos.HealthEvent) bool {
+	faultEntities := faultEntitiesOf(storedEvent)
+
 	for _, e := range event.EntitiesImpacted {
-		if e.EntityType == key.EntityType && e.EntityValue == key.EntityValue {
-			return true
-		}
-	}
-
-	return false
-}
-
-// replacedGPUMatches: a healthy GPU event also clears a GPU_UUID key when it
-// covers every GPU and PCI entity of the stored fault, since a replaced GPU
-// keeps its slot but gets a new UUID.
-func replacedGPUMatches(storedKey HealthEventKey, storedEvent, event *protos.HealthEvent) bool {
-	if !event.IsHealthy || event.ComponentClass != "GPU" || storedKey.EntityType != "GPU_UUID" {
-		return false
-	}
-
-	slot := gpuSlotEntities(storedEvent)
-	if len(slot) == 0 {
-		return false
-	}
-
-	for _, stored := range slot {
-		if !slices.ContainsFunc(event.EntitiesImpacted, func(e *protos.Entity) bool {
-			return e.EntityType == stored.EntityType && e.EntityValue == stored.EntityValue
+		if !slices.ContainsFunc(faultEntities, func(f *protos.Entity) bool {
+			return f.GetEntityType() == e.GetEntityType() && f.GetEntityValue() == e.GetEntityValue()
 		}) {
 			return false
 		}
@@ -475,18 +472,136 @@ func replacedGPUMatches(storedKey HealthEventKey, storedEvent, event *protos.Hea
 	return true
 }
 
-// gpuSlotEntities returns the GPU index and PCI entities, which stay the same
-// when a GPU is replaced.
-func gpuSlotEntities(event *protos.HealthEvent) []*protos.Entity {
-	var slot []*protos.Entity
+// sameFaultEntities reports whether two stored faults name the same entities, in any order.
+func sameFaultEntities(a, b *protos.HealthEvent) bool {
+	aEntities, bEntities := faultEntitiesOf(a), faultEntitiesOf(b)
 
-	for _, e := range event.EntitiesImpacted {
-		if e.EntityType == "GPU" || e.EntityType == "PCI" {
-			slot = append(slot, e)
+	return containsAllEntities(aEntities, bEntities) && containsAllEntities(bEntities, aEntities)
+}
+
+// containsAllEntities reports whether entities names every entity of others.
+func containsAllEntities(entities, others []*protos.Entity) bool {
+	for _, o := range others {
+		if !slices.ContainsFunc(entities, func(e *protos.Entity) bool {
+			return e.GetEntityType() == o.GetEntityType() && e.GetEntityValue() == o.GetEntityValue()
+		}) {
+			return false
 		}
 	}
 
-	return slot
+	return true
+}
+
+func entityInEvent(key HealthEventKey, event *protos.HealthEvent) bool {
+	for _, e := range event.EntitiesImpacted {
+		if e.GetEntityType() == key.EntityType && e.GetEntityValue() == key.EntityValue {
+			return true
+		}
+	}
+
+	return false
+}
+
+// faultEntitiesKey stores the entities of a fault that names more than one entity in the event
+// metadata. Compaction projects EntitiesImpacted down to the keys an event still owns, so the stored
+// entities are the ones the monitor reported. createEventKeys ignores metadata, so a fault-quarantine
+// that does not know this key reads the annotation as before.
+const faultEntitiesKey = "nvsentinel.dgxc.nvidia.com/fault-entities"
+
+type storedEntity struct {
+	EntityType  string `json:"entityType"`
+	EntityValue string `json:"entityValue"`
+}
+
+// withFaultEntitiesMetadata returns the event to store: for a fault with more than one entity, a clone
+// with its entities recorded in metadata so that matching still uses them after compaction. Other
+// events, and events that already carry the entities, are returned unchanged.
+func withFaultEntitiesMetadata(event *protos.HealthEvent) *protos.HealthEvent {
+	if event.IsHealthy {
+		return event
+	}
+
+	if _, ok := event.GetMetadata()[faultEntitiesKey]; ok {
+		return event
+	}
+
+	impacted := withLegacySlotEntities(event)
+	if len(impacted) < 2 {
+		return event
+	}
+
+	entities := make([]storedEntity, 0, len(impacted))
+	for _, e := range impacted {
+		entities = append(entities, storedEntity{EntityType: e.GetEntityType(), EntityValue: e.GetEntityValue()})
+	}
+
+	encoded, err := json.Marshal(entities)
+	if err != nil {
+		return event
+	}
+
+	clone := proto.Clone(event).(*protos.HealthEvent)
+	if clone.Metadata == nil {
+		clone.Metadata = make(map[string]string, 1)
+	}
+
+	clone.Metadata[faultEntitiesKey] = string(encoded)
+
+	return clone
+}
+
+// faultEntitiesOf returns the entities that the monitor reported for a stored fault. It reads the
+// entities recorded in metadata first, and falls back to EntitiesImpacted, with the GPU slot that the
+// previous release recorded, for faults stored without them.
+func faultEntitiesOf(event *protos.HealthEvent) []*protos.Entity {
+	raw, ok := event.GetMetadata()[faultEntitiesKey]
+	if !ok || raw == "" {
+		return withLegacySlotEntities(event)
+	}
+
+	var stored []storedEntity
+	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
+		return withLegacySlotEntities(event)
+	}
+
+	entities := make([]*protos.Entity, 0, len(stored))
+	for _, s := range stored {
+		entities = append(entities, &protos.Entity{EntityType: s.EntityType, EntityValue: s.EntityValue})
+	}
+
+	return entities
+}
+
+// legacyGPUSlotKey is where the previous release recorded the GPU index and PCI entities of a fault
+// that names one GPU UUID, because its compaction could cut them from EntitiesImpacted. It is read
+// only to rebuild the entities of such a fault, and never written.
+const legacyGPUSlotKey = "nvsentinel.dgxc.nvidia.com/gpu-recovery-slot"
+
+// withLegacySlotEntities returns EntitiesImpacted with the entities of the legacy GPU slot metadata
+// that EntitiesImpacted does not already name.
+func withLegacySlotEntities(event *protos.HealthEvent) []*protos.Entity {
+	raw, ok := event.GetMetadata()[legacyGPUSlotKey]
+	if !ok || raw == "" {
+		return event.EntitiesImpacted
+	}
+
+	var slot []storedEntity
+	if err := json.Unmarshal([]byte(raw), &slot); err != nil {
+		return event.EntitiesImpacted
+	}
+
+	entities := slices.Clone(event.EntitiesImpacted)
+
+	for _, s := range slot {
+		named := slices.ContainsFunc(entities, func(e *protos.Entity) bool {
+			return e.GetEntityType() == s.EntityType && e.GetEntityValue() == s.EntityValue
+		})
+		if !named {
+			entities = append(entities, &protos.Entity{EntityType: s.EntityType, EntityValue: s.EntityValue})
+		}
+	}
+
+	return entities
 }
 
 func errorCodeMatches(stored string, incoming []string) bool {
@@ -572,6 +687,29 @@ func (he *HealthEventsAnnotationMap) RemoveEventFiltered(
 	}
 
 	return len(keysToRemove)
+}
+
+// RemoveIf removes each key for which remove returns true (ADR-067). It compacts the stored events as
+// RemoveEventFiltered does, so that a JSON round trip does not restore a removed key. It returns the number of
+// keys that it removed.
+func (he *HealthEventsAnnotationMap) RemoveIf(remove func(HealthEventKey, *protos.HealthEvent) bool) int {
+	var keys []HealthEventKey
+
+	for key, event := range he.Events {
+		if remove(key, event) {
+			keys = append(keys, key)
+		}
+	}
+
+	for _, key := range keys {
+		delete(he.Events, key)
+	}
+
+	if len(keys) > 0 && len(he.Events) > 0 {
+		he.compactStoredValues()
+	}
+
+	return len(keys)
 }
 
 // removeAllEntitiesForCheck removes all entities for a specific check
@@ -675,6 +813,11 @@ func (he *HealthEventsAnnotationMap) UnmarshalJSON(data []byte) error {
 	var events []*protos.HealthEvent
 	if err := json.Unmarshal(data, &events); err != nil {
 		return fmt.Errorf("failed to unmarshal health events: %w", err)
+	}
+
+	// An edit of the annotation can add a null entry, which has no keys. Return an error, as for any other bad value.
+	if i := slices.Index(events, nil); i >= 0 {
+		return fmt.Errorf("failed to unmarshal health events: entry %d is null", i)
 	}
 
 	if he.Events == nil {

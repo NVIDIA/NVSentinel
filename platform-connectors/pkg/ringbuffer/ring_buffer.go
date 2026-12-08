@@ -20,10 +20,12 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/client-go/util/workqueue"
 
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/platform-connectors/pkg/connectors"
 )
 
 const (
@@ -39,9 +41,13 @@ type QueuedHealthEvents struct {
 	Events            *protos.HealthEvents
 	ParentSpanContext trace.SpanContext
 	// BatchKey is the idempotency key prefix the store connector gives the
-	// batch on its first write attempt. A requeued batch keeps it, so a retried
+	// batch on its first write attempt. It stays on the batch, so a retried
 	// insert stores each event once.
 	BatchKey string
+	// Connection is the connection that sent the batch, from the context of
+	// the request (see connectors.Connection), for the Kubernetes store
+	// connector.
+	Connection uint64
 }
 
 func NewQueuedHealthEvents(events *protos.HealthEvents) *QueuedHealthEvents {
@@ -52,6 +58,9 @@ type RingBuffer struct {
 	ringBufferIdentifier string
 	healthMetricQueue    workqueue.TypedRateLimitingInterface[*QueuedHealthEvents]
 	ctx                  context.Context
+	baseDelay            time.Duration
+	maxDelay             time.Duration
+	retries              prometheus.Counter
 }
 
 type Option func(*config)
@@ -95,7 +104,23 @@ func NewRingBuffer(ringBufferName string, ctx context.Context, opts ...Option) *
 		ringBufferIdentifier: ringBufferName,
 		healthMetricQueue:    queue,
 		ctx:                  ctx,
+		baseDelay:            cfg.baseDelay,
+		maxDelay:             cfg.maxDelay,
+		retries:              retriesCounter(ringBufferName),
 	}
+}
+
+// RetryDelays returns the first and the longest delay of the backoff the
+// buffer was configured with, for a connector that holds a failed batch and
+// retries it in place instead of requeueing it.
+func (rb *RingBuffer) RetryDelays() (time.Duration, time.Duration) {
+	return rb.baseDelay, rb.maxDelay
+}
+
+// CountRetry counts one in-place retry in the buffer's retries metric, the
+// series AddRateLimited counts a requeue in.
+func (rb *RingBuffer) CountRetry() {
+	rb.retries.Inc()
 }
 
 func (rb *RingBuffer) Enqueue(item *QueuedHealthEvents) {
@@ -105,9 +130,13 @@ func (rb *RingBuffer) Enqueue(item *QueuedHealthEvents) {
 // ProcessBatch queues the batch and returns at once. The connector draining
 // this buffer processes it later, with its own retries; the caller's span
 // travels with the batch so that processing joins the same trace. It lets a
-// buffer stand in for its connector in the server's connector set.
+// buffer stand in for its connector in the server.
 func (rb *RingBuffer) ProcessBatch(ctx context.Context, he *protos.HealthEvents) error {
-	rb.Enqueue(&QueuedHealthEvents{Events: he, ParentSpanContext: trace.SpanContextFromContext(ctx)})
+	rb.Enqueue(&QueuedHealthEvents{
+		Events:            he,
+		ParentSpanContext: trace.SpanContextFromContext(ctx),
+		Connection:        connectors.Connection(ctx),
+	})
 
 	return nil
 }
@@ -152,8 +181,14 @@ func (rb *RingBuffer) NumRequeues(data *QueuedHealthEvents) int {
 	return rb.healthMetricQueue.NumRequeues(data)
 }
 
+// ShutDownHealthMetricQueue stops the buffer taking new batches. Dequeue
+// keeps returning the batches already queued and reports the shutdown once
+// the queue is empty, so the loop draining the buffer returns only after it
+// has processed them; a caller that needs them processed waits for that loop.
+// It does not wait itself, because a batch the loop holds while it retries a
+// write would keep ShutDownWithDrain waiting with no bound.
 func (rb *RingBuffer) ShutDownHealthMetricQueue() {
-	rb.healthMetricQueue.ShutDownWithDrain()
+	rb.healthMetricQueue.ShutDown()
 }
 
 func (rb *RingBuffer) CurrentLength() int {

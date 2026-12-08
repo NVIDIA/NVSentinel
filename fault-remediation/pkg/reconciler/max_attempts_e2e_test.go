@@ -78,7 +78,7 @@ func newCappedReconciler(t *testing.T, maxAttempts int, enableLogCollector ...bo
 func prepareQuarantinedNode(ctx context.Context, t *testing.T, r *FaultRemediationReconciler, nodeName string) {
 	t.Helper()
 
-	createTestNode(ctx, nodeName, nil, map[string]string{"test": "label"})
+	createTestNode(ctx, nodeName, quarantinedNodeAnnotations(nodeName), map[string]string{"test": "label"})
 	cleanupNodeAnnotations(ctx, t, nodeName)
 	applyQuarantineLabels(ctx, t, r, nodeName)
 }
@@ -230,6 +230,18 @@ func TestRunLogCollectorAndRemediate_GroupAtCap_SkipsLogCollector(t *testing.T) 
 				_, err := r.annotationManager.RecordRemediationAttempt(ctx, nodeName, "restart")
 				require.NoError(t, err)
 			}
+
+			// The cap check reads the node from the informer cache. Wait until the cache has the
+			// recorded attempts, or the check sees a lower count than the test recorded.
+			require.Eventually(t, func() bool {
+				state, _, err := r.annotationManager.GetRemediationState(ctx, nodeName)
+				if err != nil {
+					return false
+				}
+
+				return state.EquivalenceGroups["restart"].AttemptCount == tt.priorAttempts
+			}, 10*time.Second, 50*time.Millisecond, "the informer cache never showed %d recorded attempts",
+				tt.priorAttempts)
 
 			require.NoError(t, reconcileQuarantineEvent(ctx, t, r, nodeName, "capped-log-collector-event"))
 

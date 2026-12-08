@@ -16,7 +16,11 @@ package server
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang/protobuf/ptypes/empty"
@@ -26,6 +30,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -44,10 +49,21 @@ const (
 )
 
 var (
-	healthEventsReceived = promauto.NewCounter(prometheus.CounterOpts{
+	healthEventsReceived = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "platform_connector_health_events_received_total",
-		Help: "The total number of health events that the platform connector has received",
-	})
+		Help: "The total number of health events that the platform connector has received, " +
+			"by processing strategy and event health. The labels let consumers separate " +
+			"analyzer-relevant traffic (unhealthy, EXECUTE_REMEDIATION or STORE_AND_ANALYSE) " +
+			"from STORE_ONLY and recovery events, e.g. for analyzer-stall alerting.",
+	}, []string{"processing_strategy", "is_healthy"})
+
+	// The strategies a stored event can carry: UNSPECIFIED is defaulted away before
+	// counting, so it never appears as a label value.
+	countableStrategies = []pb.ProcessingStrategy{
+		pb.ProcessingStrategy_EXECUTE_REMEDIATION,
+		pb.ProcessingStrategy_STORE_ONLY,
+		pb.ProcessingStrategy_STORE_AND_ANALYSE,
+	}
 
 	requestDuration = promauto.NewHistogramVec(prometheus.HistogramOpts{
 		Name: "platform_connector_request_duration_seconds",
@@ -57,9 +73,35 @@ var (
 	}, []string{"outcome"})
 )
 
+// strategyLabel bounds the processing_strategy label to the known enum names plus a
+// single "UNKNOWN" bucket. A client on a newer proto can send a value this build does
+// not know; String() would turn each distinct unknown number into its own series, so
+// fold them all into one label value. The event is still stored unchanged; only the
+// metric label is normalised.
+func strategyLabel(s pb.ProcessingStrategy) string {
+	if _, ok := pb.ProcessingStrategy_name[int32(s)]; ok {
+		return s.String()
+	}
+
+	return "UNKNOWN"
+}
+
+// init exposes every countable {processing_strategy, is_healthy} series at zero so a
+// quiet cluster is distinguishable from a dead exporter: a rate() over a series
+// that starts at 1 cannot see its first 0->1 transition, which is the one an
+// analyzer-stall alert depends on. Mirrors initMetrics() in the kubernetes connector.
+// UNKNOWN is left out: it only appears on a bad input and should not read as expected.
+func init() {
+	for _, strategy := range countableStrategies {
+		for _, isHealthy := range []string{"true", "false"} {
+			healthEventsReceived.WithLabelValues(strategy.String(), isHealthy)
+		}
+	}
+}
+
 // PlatformConnectorServer serves the PlatformConnector gRPC service for both
 // roles of the binary. A batch is validated, run through the pipeline and
-// handed to Connector, whose result is the reply. The node-local DaemonSet
+// handed to the connectors, whose result is the reply. The node-local DaemonSet
 // wires a set of ring buffers, so the reply is immediate and the connectors
 // process the batch later with their own retries; the deployment platform
 // connector wires the connectors themselves, so the reply waits for the
@@ -68,6 +110,11 @@ type PlatformConnectorServer struct {
 	pb.UnimplementedPlatformConnectorServer
 	Pipeline  *pipeline.Pipeline
 	Connector connectors.Connector
+	// BeforeDedup, if set, gets its own batch: each event with the changes of
+	// every pipeline stage except the deduplication stage. It is the
+	// Kubernetes store connector, or its ring buffer. The reply waits for it
+	// and for Connector. Without it, the pipeline copies no event.
+	BeforeDedup connectors.Connector
 }
 
 // ApplyEventDefaultsAndValidate fills per-event defaults in place and rejects
@@ -136,31 +183,94 @@ func (p *PlatformConnectorServer) handle(ctx context.Context, he *pb.HealthEvent
 	)
 
 	slog.DebugContext(ctx, "Health events received", "events", he)
-	healthEventsReceived.Add(float64(eventCount))
 
 	if err := ApplyEventDefaultsAndValidate(he.GetEvents()); err != nil {
 		return outcomeRejected, err
 	}
 
-	if p.Pipeline != nil {
-		p.Pipeline.ProcessBatch(ctx, he.GetEvents())
+	beforeDedup := p.runPipeline(ctx, he)
+
+	// Counted after the pipeline so processing_strategy reflects the final stored
+	// value: a transformer can move an event to STORE_ONLY, and the label should name
+	// what the analyzer will see. strategyLabel folds unknown values into one bucket
+	// so the series stay bounded. Rejected batches are not counted; they are visible
+	// via requestDuration's rejected outcome.
+	for _, event := range he.GetEvents() {
+		healthEventsReceived.WithLabelValues(
+			strategyLabel(event.GetProcessingStrategy()),
+			strconv.FormatBool(event.GetIsHealthy()),
+		).Inc()
 	}
 
-	if p.Connector != nil {
-		if err := p.Connector.ProcessBatch(ctx, he); err != nil {
-			tracing.RecordError(span, err)
+	if err := p.dispatch(ctx, he, beforeDedup); err != nil {
+		tracing.RecordError(span, err)
 
-			return outcomeFailed, batchFailure(ctx, err, eventCount)
-		}
+		return outcomeFailed, batchFailure(ctx, err, eventCount)
 	}
 
 	return outcomeOK, nil
 }
 
-// batchFailure turns a connector's failure into the reply: the caller's own
-// cancellation when it gave up (it resends with the same key); a status the
-// connector chose itself (a batch the datastore refuses as sent, which a
-// resend would not change); Unavailable otherwise, so that the caller retries.
+// runPipeline runs the batch through the pipeline and returns the batch for
+// BeforeDedup. Without a pipeline, that batch is he. Without BeforeDedup, the
+// pipeline copies no event and runPipeline returns nil.
+func (p *PlatformConnectorServer) runPipeline(ctx context.Context, he *pb.HealthEvents) *pb.HealthEvents {
+	if p.Pipeline == nil {
+		return he
+	}
+
+	if p.BeforeDedup == nil {
+		p.Pipeline.ProcessBatch(ctx, he.GetEvents())
+
+		return nil
+	}
+
+	return &pb.HealthEvents{
+		Version: he.GetVersion(),
+		Events:  p.Pipeline.ProcessBatchAndKeepBeforeDedup(ctx, he.GetEvents()),
+	}
+}
+
+// dispatch hands he to Connector and beforeDedup to BeforeDedup at the same
+// time, and waits for both. It joins their errors, the error of BeforeDedup
+// first, so that the reply carries the status that BeforeDedup chose (see
+// batchFailure).
+func (p *PlatformConnectorServer) dispatch(ctx context.Context, he, beforeDedup *pb.HealthEvents) error {
+	if p.BeforeDedup == nil {
+		return processBatch(ctx, p.Connector, he)
+	}
+
+	var (
+		wg             sync.WaitGroup
+		beforeDedupErr error
+	)
+
+	wg.Go(func() { beforeDedupErr = p.BeforeDedup.ProcessBatch(ctx, beforeDedup) })
+
+	err := processBatch(ctx, p.Connector, he)
+
+	wg.Wait()
+
+	return errors.Join(beforeDedupErr, err)
+}
+
+// processBatch hands he to c, if c is set.
+func processBatch(ctx context.Context, c connectors.Connector, he *pb.HealthEvents) error {
+	if c == nil {
+		return nil
+	}
+
+	return c.ProcessBatch(ctx, he)
+}
+
+// batchFailure turns a connector's failure into the reply. If the caller gave
+// up, the reply is the caller's own cancellation. The caller then resends the
+// batch with the same key. If the connector chose a status itself, the reply is
+// that status, which tells the caller whether to resend. The caller does not resend
+// after InvalidArgument, for a batch that the datastore refuses as sent. It
+// resends after Unavailable or ResourceExhausted from the Kubernetes store
+// connector. If the connector chose no status, the reply is Unavailable, so
+// that the caller retries.
 func batchFailure(ctx context.Context, err error, eventCount int) error {
 	if ctx.Err() != nil {
 		return status.FromContextError(ctx.Err()).Err()
@@ -174,3 +284,22 @@ func batchFailure(ctx context.Context, err error, eventCount int) error {
 
 	return status.Errorf(codes.Unavailable, "batch not processed: %v", err)
 }
+
+// ConnectionTagger is the gRPC stats handler that gives each client connection an id, unique in this
+// process. Every request of the connection carries the id in its context (see connectors.Connection). The
+// Kubernetes store connector keeps state for each monitor connection.
+type ConnectionTagger struct {
+	last atomic.Uint64
+}
+
+func (t *ConnectionTagger) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return connectors.WithConnection(ctx, t.last.Add(1))
+}
+
+func (*ConnectionTagger) HandleConn(context.Context, stats.ConnStats) {}
+
+func (*ConnectionTagger) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+	return ctx
+}
+
+func (*ConnectionTagger) HandleRPC(context.Context, stats.RPCStats) {}

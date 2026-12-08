@@ -32,9 +32,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/workqueue"
 
 	annotationutil "github.com/nvidia/nvsentinel/commons/pkg/annotation"
 	cordonlabels "github.com/nvidia/nvsentinel/commons/pkg/labels"
+	"github.com/nvidia/nvsentinel/commons/pkg/nodeloop"
 	"github.com/nvidia/nvsentinel/commons/pkg/server"
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
@@ -121,6 +123,21 @@ type Reconciler struct {
 	uncordonedReasonLabelKey    string
 	uncordonedTimestampLabelKey string
 	readinessChecker            *server.DatastoreReadinessChecker
+
+	// cancelQueue holds the nodes whose quarantine was ended by hand and still has to be
+	// cancelled in the datastore and cleaned (cancel_retry.go).
+	cancelQueue workqueue.TypedRateLimitingInterface[string]
+	// sessionEndLocks has one lock per node, because the worker of cancelQueue and the event
+	// path can both handle the same node.
+	sessionEndLocks sync.Map
+	// pendingCancels tracks the queued nodes that aren't finished yet.
+	pendingCancels pendingCancellations
+
+	// Kubernetes mode (ADR-067, nodestore_loop.go). All four are zero with a database.
+	nodeStore    datastore.NodeStore
+	loop         *nodeloop.Loop
+	ruleSetEvals []evaluator.RuleSetEvaluatorIface
+	rulesets     rulesetsConfig
 }
 
 var (
@@ -153,6 +170,7 @@ func NewReconciler(
 		cb:                        circuitBreaker,
 		resetResumeTokenForCreate: client.ResetResumeTokenForCreate,
 		setColdStartCutoff:        client.SetColdStartCutoff,
+		cancelQueue:               newCancelQueue(),
 	}
 
 	return r
@@ -199,6 +217,15 @@ func (r *Reconciler) Start(ctx context.Context) error {
 	}
 	defer ds.Close(ctx)
 
+	if ds.Provider() == datastore.ProviderKubernetes {
+		return r.runNodeStoreLoop(ctx, ds)
+	}
+
+	return r.runDatabaseLoop(ctx, ds)
+}
+
+// runDatabaseLoop runs fault-quarantine with a database: it handles each health event of the change stream.
+func (r *Reconciler) runDatabaseLoop(ctx context.Context, ds datastore.DataStore) error {
 	// Get database client and change stream watcher from datastore
 	datastoreAdapter, ok := ds.(interface {
 		GetDatabaseClient() client.DatabaseClient
@@ -230,12 +257,14 @@ func (r *Reconciler) Start(ctx context.Context) error {
 	}
 
 	// Create event watcher with the new signature
-	r.eventWatcher = eventwatcher.NewEventWatcher(
+	eventWatcher := eventwatcher.NewEventWatcher(
 		oldWatcher,
 		databaseClient,
 		time.Second*30, // 30 second metric update interval
 		r,              // Reconciler implements LastProcessedObjectIDStore interface
 	)
+	eventWatcher.SetHealthEventStore(ds.HealthEventStore(), ds.Provider())
+	r.eventWatcher = eventWatcher
 
 	r.SetupNodeInformerCallbacks()
 
@@ -258,6 +287,11 @@ func (r *Reconciler) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+
+	// The informer's stale-state check has already queued the nodes that were uncordoned while
+	// FQ was down, or whose cancel wasn't written before the restart. The worker starts here
+	// because the node cleanup needs the label keys set above.
+	go r.runCancelQueue(ctx)
 
 	r.eventWatcher.SetProcessEventCallback(
 		func(ctx context.Context, event *model.HealthEventWithStatus) (*model.Status, error) {
@@ -286,17 +320,12 @@ func (r *Reconciler) Start(ctx context.Context) error {
 
 func (r *Reconciler) prepareEventProcessing(ctx context.Context,
 	ds datastore.DataStore) ([]evaluator.RuleSetEvaluatorIface, rulesetsConfig, error) {
-	// Check circuit breaker state AFTER informer is synced (IsTripped needs node counts from informer)
-	if err := r.checkCircuitBreakerAtStartup(ctx); err != nil {
-		return nil, rulesetsConfig{}, fmt.Errorf("failed to check circuit breaker at startup: %w", err)
-	}
-
 	ruleSetEvals, err := r.initializeRuleSetEvaluators()
 	if err != nil {
 		return nil, rulesetsConfig{}, fmt.Errorf("failed to initialize rule set evaluators: %w", err)
 	}
 
-	validationClient, err := validation.NewValidationClient(r.config.TomlConfig, r.k8sClient, ds.HealthEventStore())
+	validationClient, err := r.newValidationClient(ds)
 	if err != nil {
 		return nil, rulesetsConfig{}, fmt.Errorf("failed to initialize validation client: %w", err)
 	}
@@ -312,6 +341,16 @@ func (r *Reconciler) prepareEventProcessing(ctx context.Context,
 	r.initializeQuarantineMetrics(ctx)
 
 	return ruleSetEvals, cfg, nil
+}
+
+// newValidationClient returns the ADR-049 validation client. In Kubernetes mode, a full drain is a Succeeded drain
+// record of the session with no scope (ADR-067). With a database, it is the drain history of the events, as today.
+func (r *Reconciler) newValidationClient(ds datastore.DataStore) (*validation.ValidationClient, error) {
+	if ds.Provider() == datastore.ProviderKubernetes {
+		return validation.NewValidationClientWithDrainCheck(r.config.TomlConfig, r.k8sClient, r.fullyDrainedInSession)
+	}
+
+	return validation.NewValidationClient(r.config.TomlConfig, r.k8sClient, ds.HealthEventStore())
 }
 
 func (r *Reconciler) configureColdStart(
@@ -339,12 +378,13 @@ func (r *Reconciler) configureColdStart(
 	r.eventWatcher.SetColdStartCallback(func(ctx context.Context) error {
 		coldStartUntil := time.Now().UTC()
 
-		if err := coldstart.Handle(ctx, coldstart.Dependencies{
+		completed, err := coldstart.Handle(ctx, coldstart.Dependencies{
 			HealthEventStore:   healthEventStore,
 			EventProcessor:     r.eventWatcher,
 			ColdStartAfterTime: effectiveColdStartAfter,
 			ColdStartUntilTime: coldStartUntil,
-		}); err != nil {
+		})
+		if err != nil {
 			return err
 		}
 
@@ -352,7 +392,21 @@ func (r *Reconciler) configureColdStart(
 			return nil
 		}
 
-		if err := r.setColdStartCutoff(ctx, r.config.TokenConfig.ClientName, coldStartUntil); err != nil {
+		cutoff := coldStartUntil
+		if !completed {
+			// The breaker refused an event, so the scan stopped before its
+			// upper bound: persist the window's lower bound instead, or the
+			// next startup starts above events this scan never finished.
+			// Skipping the save would not fix it - the next startup would
+			// seed a new lower bound at its own startup time. Events that
+			// did complete re-scan cheaply: they carry terminal decisions
+			// the scan skips.
+			cutoff = effectiveColdStartAfter
+
+			slog.InfoContext(ctx, "Cold-start seed scan stopped early; persisting the window's lower bound as the cutoff")
+		}
+
+		if err := r.setColdStartCutoff(ctx, r.config.TokenConfig.ClientName, cutoff); err != nil {
 			return fmt.Errorf("failed to persist initial fault-quarantine cold-start cutoff: %w", err)
 		}
 
@@ -405,8 +459,28 @@ func (r *Reconciler) SetupNodeInformerCallbacks() {
 		slog.Info("Set currentQuarantinedNodes to 0 for deleted quarantined node", "node", nodeName)
 	})
 
-	r.k8sClient.NodeInformer.SetOnManualUncordonCallback(r.handleManualUncordon)
-	r.k8sClient.NodeInformer.SetOnManualUntaintCallback(r.handleManualUntaint)
+	r.k8sClient.NodeInformer.SetOnLastGPUNodeDeletedCallback(func() {
+		if r.breakerActive() {
+			r.forgetDeletedNodes()
+		}
+	})
+
+	r.k8sClient.NodeInformer.SetOnManualUncordonCallback(r.queueManualUncordon)
+	r.k8sClient.NodeInformer.SetOnManualUntaintCallback(r.queueManualUntaint)
+}
+
+// forgetDeletedNodes removes the cordons of deleted nodes from the circuit breaker window once
+// no GPU nodes remain, so the GPU nodes that come back start with a full budget. While any GPU
+// node remains, deleted nodes keep counting, so nodes that are replaced after quarantine still
+// count toward the breaker.
+func (r *Reconciler) forgetDeletedNodes() {
+	if err := r.cb.ForgetDeletedNodes(context.Background()); err != nil {
+		slog.Warn("Keeping deleted nodes' cordons in the circuit breaker window", "error", err)
+
+		return
+	}
+
+	slog.Info("Removed deleted nodes' cordons from the circuit breaker window: no GPU nodes remain")
 }
 
 // initializeRuleSetEvaluators initializes all rule set evaluators from config
@@ -502,38 +576,6 @@ func (r *Reconciler) initializeQuarantineMetrics(ctx context.Context) {
 
 	slog.InfoContext(ctx, "Initial state", "totalNodes", totalNodes, "quarantinedNodes", len(quarantinedNodesMap),
 		"quarantinedNodesMap", quarantinedNodesMap)
-}
-
-// checkCircuitBreakerAtStartup checks if circuit breaker is tripped at startup
-// Returns error if retry exhaustion occurs (should restart pod)
-// Blocks indefinitely if circuit breaker is tripped (wait for manual intervention)
-func (r *Reconciler) checkCircuitBreakerAtStartup(ctx context.Context) error {
-	if !r.breakerActive() {
-		return nil
-	}
-
-	tripped, err := r.cb.IsTripped(ctx)
-	if err != nil {
-		if errors.Is(err, breaker.ErrRetryExhausted) {
-			return err
-		}
-
-		slog.ErrorContext(ctx, "Error checking if circuit breaker is tripped", "error", err)
-		<-ctx.Done()
-
-		return fmt.Errorf("circuit breaker check failed: %w", err)
-	}
-
-	if tripped {
-		slog.ErrorContext(ctx, "Fault Quarantine circuit breaker is TRIPPED. Halting event dequeuing indefinitely.")
-		<-ctx.Done()
-
-		return fmt.Errorf("circuit breaker is TRIPPED at startup")
-	}
-
-	slog.InfoContext(ctx, "Listening for events on the channel...")
-
-	return nil
 }
 
 func (r *Reconciler) handleCircuitBreakerCursorMode(
@@ -643,7 +685,8 @@ func (r *Reconciler) checkCircuitBreakerAndHalt(ctx context.Context) (bool, erro
 	}
 
 	if tripped {
-		slog.ErrorContext(ctx, "Circuit breaker TRIPPED. Halting event processing until restart and breaker reset.")
+		slog.ErrorContext(ctx, "Circuit breaker TRIPPED. Halting event processing until the breaker is reset; "+
+			"restarting alone has no effect - reset procedure: docs/runbooks/circuit-breaker.md.")
 
 		span.SetAttributes(
 			attribute.String("fault_quarantine.circuit_breaker.state", "tripped"),
@@ -651,7 +694,7 @@ func (r *Reconciler) checkCircuitBreakerAndHalt(ctx context.Context) (bool, erro
 		)
 
 		if coldstart.IsRecoveryContext(ctx) {
-			return true, fmt.Errorf("circuit breaker is tripped")
+			return true, coldstart.ErrBreakerRefused
 		}
 
 		<-ctx.Done()
@@ -662,7 +705,6 @@ func (r *Reconciler) checkCircuitBreakerAndHalt(ctx context.Context) (bool, erro
 	return false, nil
 }
 
-//nolint:cyclop // Coordinates distinct quarantine branches; helpers own the detailed operations.
 func (r *Reconciler) handleEvent(
 	ctx context.Context,
 	event *model.HealthEventWithStatus,
@@ -671,6 +713,15 @@ func (r *Reconciler) handleEvent(
 ) (*model.Status, error) {
 	ctx, span := tracing.StartSpan(ctx, "fault_quarantine.handle_event")
 	defer span.End()
+
+	// Finish a cancel that's still owed on this node first. Otherwise the event would join the
+	// old quarantine and be cancelled with it.
+	if err := r.endSessionBeforeEvent(ctx, event.HealthEvent, ruleSetEvals); err != nil {
+		slog.ErrorContext(ctx, "Failed to finish the pending cancellation of the node",
+			"node", event.HealthEvent.NodeName, "error", err)
+
+		return nil, err
+	}
 
 	annotations, quarantineAnnotationExists, err := r.hasExistingQuarantine(ctx, event.HealthEvent.NodeName)
 	if err != nil {
@@ -691,7 +742,7 @@ func (r *Reconciler) handleEvent(
 	// For healthy events, if there's no existing quarantine annotation,
 	// skip processing as there's no transition from unhealthy to healthy
 	if event.HealthEvent.IsHealthy {
-		slog.InfoContext(ctx, "Skipping healthy event for node as there's no existing quarantine annotation",
+		slog.DebugContext(ctx, "Skipping healthy event for node as there's no existing quarantine annotation",
 			"node", event.HealthEvent.NodeName, "event", event.HealthEvent)
 		span.SetAttributes(
 			attribute.String("fault_quarantine.event.processing_status", EventProcessingStatusSkipped),
@@ -701,26 +752,7 @@ func (r *Reconciler) handleEvent(
 		return nil, nil
 	}
 
-	taintAppliedMap := make(map[keyValTaint]string, len(r.taintInitKeys))
-	taintEffectPriorityMap := make(map[keyValTaint]int, len(r.taintInitKeys))
-
-	for _, keyVal := range r.taintInitKeys {
-		taintAppliedMap[keyVal] = ""
-		taintEffectPriorityMap[keyVal] = -1
-	}
-
-	var (
-		labelsMap        sync.Map
-		appliedLabelsMap sync.Map
-		isCordoned       atomic.Bool
-	)
-
-	selectedLabels := make(map[string]selectedLabel)
-
-	evaluationErr := r.evaluateRulesets(
-		ctx, event, ruleSetEvals, rulesetsConfig,
-		taintAppliedMap, &labelsMap, &appliedLabelsMap, selectedLabels, &isCordoned, taintEffectPriorityMap,
-	)
+	actions, evaluationErr := r.evaluateSessionActions(ctx, event.HealthEvent, ruleSetEvals, rulesetsConfig)
 	if shouldDeferRecoveryActions(ctx, evaluationErr) {
 		// Rule evaluation has no Kubernetes side effects. During recovery, wait
 		// until every transient evaluation succeeds before applying any collected
@@ -728,9 +760,6 @@ func (r *Reconciler) handleEvent(
 		// action after a partial quarantine.
 		return nil, evaluationErr
 	}
-
-	taintsToBeApplied := r.collectTaintsToApply(taintAppliedMap)
-	labelsToBeApplied := collectLabelsToApply(&appliedLabelsMap)
 
 	node, err := r.getNode(ctx, event.HealthEvent.NodeName)
 	if err != nil {
@@ -745,9 +774,7 @@ func (r *Reconciler) handleEvent(
 		return nil, errors.Join(evaluationErr, err)
 	}
 
-	annotationsMap := r.prepareAnnotations(ctx, node, taintsToBeApplied, labelsToBeApplied, &labelsMap, &isCordoned)
-
-	isNodeQuarantined := len(taintsToBeApplied) > 0 || len(labelsToBeApplied) > 0 || isCordoned.Load()
+	start, isNodeQuarantined := r.buildQuarantineStart(ctx, node, actions)
 
 	// Dry run skips the same events as a live run, so it records only quarantines that would happen.
 	if !isNodeQuarantined {
@@ -759,12 +786,37 @@ func (r *Reconciler) handleEvent(
 		return nil, evaluationErr
 	}
 
-	status, quarantineErr := r.applyQuarantine(
-		ctx, event, annotations, taintsToBeApplied, labelsToBeApplied,
-		annotationsMap, &labelsMap, &isCordoned,
-	)
+	status, quarantineErr := r.applyQuarantine(ctx, event, annotations, start)
 
 	return status, errors.Join(evaluationErr, quarantineErr)
+}
+
+// buildQuarantineStart returns the update that starts a quarantine on node for the actions of an event, and whether
+// the actions quarantine the node. It does not change node or actions.
+func (r *Reconciler) buildQuarantineStart(
+	ctx context.Context,
+	node *corev1.Node,
+	actions sessionActionUpdate,
+) (sessionActionUpdate, bool) {
+	// Decide whether the rules quarantine the node before reconciling taints with the node's own taints, so
+	// a fault whose only action is a taint the node already carries still starts a session and gets the
+	// quarantined status. reconcileTaintsWithNode then drops such a taint so applyTaints does not overwrite
+	// the operator's own taint and removeTaints does not delete it at unquarantine.
+	isNodeQuarantined := len(actions.taints) > 0 || len(actions.appliedLabels) > 0 || actions.cordon
+
+	start := sessionActionUpdate{
+		taints:        reconcileTaintsWithNode(ctx, node, actions.taints),
+		cordon:        actions.cordon,
+		labels:        make(map[string]string, len(actions.labels)),
+		appliedLabels: actions.appliedLabels,
+	}
+	maps.Copy(start.labels, actions.labels)
+
+	start.annotations = r.prepareAnnotations(
+		ctx, node, start.taints, start.appliedLabels, start.labels, start.cordon, isNodeQuarantined,
+	)
+
+	return start, isNodeQuarantined
 }
 
 func shouldDeferRecoveryActions(ctx context.Context, err error) bool {
@@ -947,7 +999,7 @@ func (r *Reconciler) resolveAlreadyQuarantinedStatus(
 // evaluateRulesets evaluates all rulesets against the health event in parallel.
 func (r *Reconciler) evaluateRulesets(
 	ctx context.Context,
-	event *model.HealthEventWithStatus,
+	event *protos.HealthEvent,
 	ruleSetEvals []evaluator.RuleSetEvaluatorIface,
 	rulesetsConfig rulesetsConfig,
 	taintAppliedMap map[keyValTaint]string,
@@ -961,13 +1013,20 @@ func (r *Reconciler) evaluateRulesets(
 	defer span.End()
 
 	// Handle quarantine override (force quarantine without rule evaluation)
-	if event.HealthEvent.QuarantineOverrides != nil && event.HealthEvent.QuarantineOverrides.Force {
+	if event.QuarantineOverrides != nil && event.QuarantineOverrides.Force {
 		isCordoned.Store(true)
 
-		creatorID := event.HealthEvent.Metadata["creator_id"]
-		labelsMap.LoadOrStore(r.cordonedByLabelKey, event.HealthEvent.Agent+"-"+creatorID)
+		creatorID := event.Metadata["creator_id"]
+		labelsMap.LoadOrStore(r.cordonedByLabelKey, event.Agent+"-"+creatorID)
+
+		// A view of Kubernetes mode has no message, so the reason there is the check name (ADR-067).
+		reason := event.Message
+		if r.nodeStore != nil {
+			reason = event.CheckName
+		}
+
 		labelsMap.Store(r.cordonedReasonLabelKey,
-			formatCordonOrUncordonReasonValue(event.HealthEvent.Message, 63))
+			formatCordonOrUncordonReasonValue(reason, 63))
 
 		span.SetAttributes(attribute.String("fault_quarantine.ruleset.override", "force_quarantine"))
 	}
@@ -985,7 +1044,7 @@ func (r *Reconciler) evaluateRulesets(
 
 			slog.InfoContext(ctx, "Handling event for ruleset", "event", event, "ruleset", eval.GetName())
 
-			matched, err := evaluateRuleAgainstRecoveryEffects(ctx, event.HealthEvent, eval)
+			matched, err := evaluateRuleAgainstRecoveryEffects(ctx, event, eval)
 
 			if matched {
 				r.handleSuccessfulRuleEvaluation(
@@ -995,7 +1054,7 @@ func (r *Reconciler) evaluateRulesets(
 			}
 
 			if err != nil {
-				r.handleRuleEvaluationError(ctx, event.HealthEvent, eval.GetName(), err)
+				r.handleRuleEvaluationError(ctx, event, eval.GetName(), err)
 
 				errCh <- err
 			}
@@ -1194,14 +1253,13 @@ func (r *Reconciler) prepareAnnotations(
 	node *corev1.Node,
 	taintsToBeApplied []config.Taint,
 	labelsToBeApplied []config.AppliedLabel,
-	labelsMap *sync.Map,
-	isCordoned *atomic.Bool,
+	labels map[string]string,
+	cordon bool,
+	quarantined bool,
 ) map[string]string {
 	annotationsMap := map[string]string{}
 
 	if len(taintsToBeApplied) > 0 {
-		markPreExistingTaints(node, taintsToBeApplied)
-
 		taintsJsonStr, err := json.Marshal(taintsToBeApplied)
 		if err != nil {
 			slog.ErrorContext(ctx, "Failed to marshal taints for annotation", "error", err)
@@ -1219,7 +1277,7 @@ func (r *Reconciler) prepareAnnotations(
 		}
 	}
 
-	if isCordoned.Load() {
+	if cordon {
 		annotationsMap[common.QuarantineHealthEventIsCordonedAnnotationKey] =
 			common.QuarantineHealthEventIsCordonedAnnotationValueTrue
 
@@ -1229,33 +1287,59 @@ func (r *Reconciler) prepareAnnotations(
 			annotationsMap[common.QuarantineHealthEventCordonPreExistingAnnotationKey] =
 				common.QuarantineHealthEventCordonPreExistingAnnotationValue
 
-			labelsMap.Delete(r.cordonedByLabelKey)
-			labelsMap.Delete(r.cordonedReasonLabelKey)
+			delete(labels, r.cordonedByLabelKey)
+			delete(labels, r.cordonedReasonLabelKey)
 		} else {
-			labelsMap.LoadOrStore(r.cordonedByLabelKey, cordonlabels.ServiceName)
-			labelsMap.Store(r.cordonedTimestampLabelKey, time.Now().UTC().Format(cordonlabels.TimestampFormat))
+			if _, exists := labels[r.cordonedByLabelKey]; !exists {
+				labels[r.cordonedByLabelKey] = cordonlabels.ServiceName
+			}
+
+			labels[r.cordonedTimestampLabelKey] = time.Now().UTC().Format(cordonlabels.TimestampFormat)
 		}
 	}
 
-	if len(taintsToBeApplied) > 0 || len(labelsToBeApplied) > 0 || isCordoned.Load() {
-		labelsMap.Store(string(statemanager.NVSentinelStateLabelKey), string(statemanager.QuarantinedLabelValue))
+	// Use the pre-filter quarantine decision so a fault whose only action is a taint the node already
+	// carries (dropped by reconcileTaintsWithNode) still gets the quarantined state label.
+	if quarantined {
+		labels[string(statemanager.NVSentinelStateLabelKey)] = string(statemanager.QuarantinedLabelValue)
 	}
 
 	return annotationsMap
 }
 
 // markPreExistingTaints sets PreExisting on any taint that already exists with the same key, value, and effect.
-func markPreExistingTaints(node *corev1.Node, taintsToBeApplied []config.Taint) {
-	existingTaints := make(map[config.Taint]bool, len(node.Spec.Taints))
+// reconcileTaintsWithNode reconciles the taints to apply with the node's current taints and returns the
+// set to apply. Both the fresh-quarantine path (handleEvent) and the already-quarantined path
+// (sessionTaintsToAdd) use it so they stay in sync:
+//   - A taint already on the node with the same key, value and effect is kept and marked PreExisting, so
+//     the session-end release leaves it in place.
+//   - A taint whose key and effect are already on the node with a different value is dropped with a
+//     warning, so applyTaints does not overwrite an operator's own taint and removeTaints does not
+//     delete it at unquarantine.
+func reconcileTaintsWithNode(ctx context.Context, node *corev1.Node, desired []config.Taint) []config.Taint {
+	onNodeValue := make(map[keyEffectTaint]string, len(node.Spec.Taints))
 	for _, t := range node.Spec.Taints {
-		existingTaints[config.Taint{Key: t.Key, Value: t.Value, Effect: string(t.Effect)}] = true
+		onNodeValue[keyEffectTaint{Key: t.Key, Effect: string(t.Effect)}] = t.Value
 	}
 
-	for i, t := range taintsToBeApplied {
-		if existingTaints[config.Taint{Key: t.Key, Value: t.Value, Effect: t.Effect}] {
-			taintsToBeApplied[i].PreExisting = true
+	taints := make([]config.Taint, 0, len(desired))
+
+	for _, t := range desired {
+		if value, exists := onNodeValue[keyEffectTaint{Key: t.Key, Effect: t.Effect}]; exists {
+			if value != t.Value {
+				slog.WarnContext(ctx, "Skipping rule taint because the node has the same taint key with another value",
+					"node", node.Name, "taint", t, "nodeTaintValue", value)
+
+				continue
+			}
+
+			t.PreExisting = true
 		}
+
+		taints = append(taints, t)
 	}
+
+	return taints
 }
 
 // applyQuarantine applies quarantine actions to a node (taints, cordon, annotations)
@@ -1263,57 +1347,15 @@ func (r *Reconciler) applyQuarantine(
 	ctx context.Context,
 	event *model.HealthEventWithStatus,
 	annotations map[string]string,
-	taintsToBeApplied []config.Taint,
-	labelsToBeApplied []config.AppliedLabel,
-	annotationsMap map[string]string,
-	labelsMap *sync.Map,
-	isCordoned *atomic.Bool,
+	start sessionActionUpdate,
 ) (*model.Status, error) {
 	ctx, span := tracing.StartSpan(ctx, "fault_quarantine.apply_quarantine")
 	defer span.End()
 
 	r.recordCordonEventInCircuitBreaker(event)
 
-	healthEvents := healthEventsAnnotation.NewHealthEventsAnnotationMap()
-	updated := healthEvents.AddOrUpdateEventFiltered(event.HealthEvent, recoveryEffectFilter(ctx))
-
-	if !updated {
-		slog.InfoContext(ctx, "Health event already exists for node, skipping quarantine", "node", event.HealthEvent.NodeName)
-		span.SetAttributes(
-			attribute.String("fault_quarantine.event.processing_status", EventProcessingStatusSkipped),
-			attribute.String("fault_quarantine.skip.reason", "Health event already exists for node"),
-		)
-
-		return nil, nil
-	}
-
-	if r.config.DryRun {
-		annotationsMap[common.QuarantineHealthEventDryRunAnnotationKey] = common.QuarantineHealthEventDryRunAnnotationValue
-	}
-
-	if err := r.addHealthEventAnnotation(healthEvents, annotationsMap); err != nil {
-		slog.ErrorContext(ctx, "Failed to add health event annotation", "error", err, "node", event.HealthEvent.NodeName)
-		tracing.RecordError(span, err)
-		span.SetAttributes(
-			attribute.String("fault_quarantine.error.type", "add_health_event_annotation_error"),
-			attribute.String("fault_quarantine.error.message", err.Error()),
-		)
-
-		return nil, err
-	}
-
-	slog.DebugContext(ctx, "Added health event annotation successfully", "node", event.HealthEvent.NodeName)
-
-	// Case 1: on Quarantine events, we evaluate if we need to update the quarantineValidationHealthEvent annotation
-	// if the initial unhealthy event requires post-remediation validation tests.
-	if err := r.updateValidationAnnotation(ctx, annotationsMap, event.HealthEvent); err != nil {
-		slog.ErrorContext(ctx, "Failed to add validation annotation", "error", err, "node", event.HealthEvent.NodeName)
-		tracing.RecordError(span, err)
-		span.SetAttributes(
-			attribute.String("fault_quarantine.error.type", "add_validation_annotation_error"),
-			attribute.String("fault_quarantine.error.message", err.Error()),
-		)
-
+	added, err := r.addQuarantineAnnotations(ctx, start.annotations, event.HealthEvent)
+	if err != nil || !added {
 		return nil, err
 	}
 
@@ -1341,15 +1383,13 @@ func (r *Reconciler) applyQuarantine(
 			"node", event.HealthEvent.NodeName)
 	}
 
-	labels := syncMapToStringMap(labelsMap)
-
 	alreadyQuarantined, err := r.k8sClient.QuarantineNodeAndSetAnnotations(
 		ctx,
 		event.HealthEvent.NodeName,
-		taintsToBeApplied,
-		isCordoned.Load(),
-		annotationsMap,
-		labels,
+		start.taints,
+		start.cordon,
+		start.annotations,
+		start.labels,
 	)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to taint and cordon node", "node", event.HealthEvent.NodeName, "error", err)
@@ -1365,7 +1405,7 @@ func (r *Reconciler) applyQuarantine(
 
 	slog.DebugContext(ctx, "QuarantineNodeAndSetAnnotations completed successfully", "node", event.HealthEvent.NodeName)
 
-	r.updateQuarantineMetrics(event.HealthEvent.NodeName, taintsToBeApplied, labelsToBeApplied, isCordoned)
+	r.updateQuarantineMetrics(event.HealthEvent.NodeName, start.taints, start.appliedLabels, start.cordon)
 
 	status := model.Quarantined
 	if alreadyQuarantined {
@@ -1373,6 +1413,61 @@ func (r *Reconciler) applyQuarantine(
 	}
 
 	return &status, nil
+}
+
+// addQuarantineAnnotations adds the event, the dry-run marker and the validation tests of the event to the annotations
+// that start a quarantine. It reports false when the recovery filter keeps no key of the event.
+func (r *Reconciler) addQuarantineAnnotations(
+	ctx context.Context,
+	annotationsMap map[string]string,
+	event *protos.HealthEvent,
+) (bool, error) {
+	span := tracing.SpanFromContext(ctx)
+
+	healthEvents := healthEventsAnnotation.NewHealthEventsAnnotationMap()
+	updated := healthEvents.AddOrUpdateEventFiltered(event, recoveryEffectFilter(ctx))
+
+	if !updated {
+		slog.InfoContext(ctx, "Health event already exists for node, skipping quarantine", "node", event.NodeName)
+		span.SetAttributes(
+			attribute.String("fault_quarantine.event.processing_status", EventProcessingStatusSkipped),
+			attribute.String("fault_quarantine.skip.reason", "Health event already exists for node"),
+		)
+
+		return false, nil
+	}
+
+	if r.config.DryRun {
+		annotationsMap[common.QuarantineHealthEventDryRunAnnotationKey] = common.QuarantineHealthEventDryRunAnnotationValue
+	}
+
+	if err := r.addHealthEventAnnotation(healthEvents, annotationsMap); err != nil {
+		slog.ErrorContext(ctx, "Failed to add health event annotation", "error", err, "node", event.NodeName)
+		tracing.RecordError(span, err)
+		span.SetAttributes(
+			attribute.String("fault_quarantine.error.type", "add_health_event_annotation_error"),
+			attribute.String("fault_quarantine.error.message", err.Error()),
+		)
+
+		return false, err
+	}
+
+	slog.DebugContext(ctx, "Added health event annotation successfully", "node", event.NodeName)
+
+	// Case 1: on Quarantine events, we evaluate if we need to update the quarantineValidationHealthEvent annotation
+	// if the initial unhealthy event requires post-remediation validation tests.
+	if err := r.updateValidationAnnotation(ctx, annotationsMap, event); err != nil {
+		slog.ErrorContext(ctx, "Failed to add validation annotation", "error", err, "node", event.NodeName)
+		tracing.RecordError(span, err)
+		span.SetAttributes(
+			attribute.String("fault_quarantine.error.type", "add_validation_annotation_error"),
+			attribute.String("fault_quarantine.error.message", err.Error()),
+		)
+
+		return false, err
+	}
+
+	return true, nil
 }
 
 func syncMapToStringMap(m *sync.Map) map[string]string {
@@ -1426,7 +1521,7 @@ func (r *Reconciler) updateQuarantineMetrics(
 	nodeName string,
 	taintsToBeApplied []config.Taint,
 	labelsToBeApplied []config.AppliedLabel,
-	isCordoned *atomic.Bool,
+	cordon bool,
 ) {
 	if r.config.DryRun {
 		metrics.DryRunActions.WithLabelValues(metrics.DryRunActionQuarantine).Inc()
@@ -1444,7 +1539,7 @@ func (r *Reconciler) updateQuarantineMetrics(
 		metrics.LabelsApplied.WithLabelValues(label.Key).Inc()
 	}
 
-	if isCordoned.Load() {
+	if cordon {
 		metrics.CordonsApplied.Inc()
 	}
 }
@@ -1527,14 +1622,17 @@ func (r *Reconciler) handleUnhealthyEventOnQuarantinedNode(
 	return true, evaluationErr
 }
 
-// sessionActionUpdate holds taints, a cordon, annotations, and labels for a node that is already quarantined.
-// evaluateSessionActions returns what an event's rule sets require, and buildSessionActionUpdate narrows that to what
-// the node does not have yet.
+// sessionActionUpdate holds taints, a cordon, annotations, and labels for a node.
+// evaluateSessionActions returns what an event's rule sets require. buildQuarantineStart makes that the start of a
+// quarantine, and buildSessionActionUpdate narrows it to what an already quarantined node does not have yet.
 type sessionActionUpdate struct {
 	taints      []config.Taint
 	cordon      bool
 	annotations map[string]string
 	labels      map[string]string
+	// appliedLabels holds the rule labels that the rule sets select. Only evaluateSessionActions and
+	// buildQuarantineStart set it.
+	appliedLabels []config.AppliedLabel
 }
 
 func (u sessionActionUpdate) isEmpty() bool {
@@ -1610,20 +1708,21 @@ func (r *Reconciler) evaluateSessionActions(
 	)
 
 	evaluationErr := r.evaluateRulesets(
-		ctx, &model.HealthEventWithStatus{HealthEvent: event}, ruleSetEvals, rulesetsConfig,
+		ctx, event, ruleSetEvals, rulesetsConfig,
 		taintAppliedMap, &labelsMap, &appliedLabelsMap, make(map[string]selectedLabel), &isCordoned,
 		taintEffectPriorityMap,
 	)
 
 	required := sessionActionUpdate{
-		taints:      r.collectTaintsToApply(taintAppliedMap),
-		cordon:      isCordoned.Load(),
-		annotations: map[string]string{},
-		labels:      syncMapToStringMap(&labelsMap),
+		taints:        r.collectTaintsToApply(taintAppliedMap),
+		cordon:        isCordoned.Load(),
+		annotations:   map[string]string{},
+		labels:        syncMapToStringMap(&labelsMap),
+		appliedLabels: collectLabelsToApply(&appliedLabelsMap),
 	}
 
-	if appliedLabels := collectLabelsToApply(&appliedLabelsMap); len(appliedLabels) > 0 {
-		appliedLabelsJSON, err := json.Marshal(appliedLabels)
+	if len(required.appliedLabels) > 0 {
+		appliedLabelsJSON, err := json.Marshal(required.appliedLabels)
 		if err != nil {
 			return sessionActionUpdate{}, errors.Join(evaluationErr, fmt.Errorf("marshal session applied labels: %w", err))
 		}
@@ -1705,34 +1804,18 @@ func (r *Reconciler) sessionTaintsToAdd(
 		}
 	}
 
-	onNode := make(map[keyEffectTaint]string, len(node.Spec.Taints))
-	for _, t := range node.Spec.Taints {
-		onNode[keyEffectTaint{Key: t.Key, Effect: string(t.Effect)}] = t.Value
-	}
-
-	taints := make([]config.Taint, 0, len(desired))
+	notRecorded := make([]config.Taint, 0, len(desired))
 
 	for _, t := range desired {
-		identity := keyEffectTaint{Key: t.Key, Effect: t.Effect}
-		if recorded[identity] {
+		if recorded[keyEffectTaint{Key: t.Key, Effect: t.Effect}] {
 			continue
 		}
 
-		if value, exists := onNode[identity]; exists {
-			if value != t.Value {
-				slog.WarnContext(ctx, "Skipping rule taint because the node has the same taint key with another value",
-					"node", node.Name, "taint", t, "nodeTaintValue", value)
-
-				continue
-			}
-
-			t.PreExisting = true
-		}
-
-		taints = append(taints, t)
+		notRecorded = append(notRecorded, t)
 	}
 
-	return taints, nil
+	// Reconcile the not-yet-recorded taints with the node the same way the fresh-quarantine path does.
+	return reconcileTaintsWithNode(ctx, node, notRecorded), nil
 }
 
 // addSessionCordon adds a cordon to update when the event's rule sets require one and the
@@ -1926,7 +2009,7 @@ func (r *Reconciler) getHealthEventsFromAnnotation(
 
 	quarantineAnnotationStr, exists := annotations[common.QuarantineHealthEventAnnotationKey]
 	if !exists || quarantineAnnotationStr == "" {
-		slog.InfoContext(ctx, "No quarantine annotation found for node", "node", event.NodeName)
+		slog.DebugContext(ctx, "No quarantine annotation found for node", "node", event.NodeName)
 		span.SetAttributes(attribute.String("fault_quarantine.event.processing_status", EventProcessingStatusSkipped),
 			attribute.String("fault_quarantine.skip.reason", "No existing quarantine annotation found for node"),
 		)
@@ -1966,53 +2049,86 @@ func (r *Reconciler) addEventToAnnotation(
 	event *protos.HealthEvent,
 ) error {
 	updateFn := func(node *corev1.Node) error {
-		if node.Annotations == nil {
-			node.Annotations = make(map[string]string)
-		}
-
-		// See QuarantineNodeAndSetAnnotations: a live event makes the quarantine real.
-		if !r.config.DryRun {
-			delete(node.Annotations, common.QuarantineHealthEventDryRunAnnotationKey)
-		}
-
-		healthEventsMap := healthEventsAnnotation.NewHealthEventsAnnotationMap()
-		existingAnnotation := node.Annotations[common.QuarantineHealthEventAnnotationKey]
-
-		if existingAnnotation != "" {
-			if err := json.Unmarshal([]byte(existingAnnotation), healthEventsMap); err != nil {
-				var singleEvent protos.HealthEvent
-				if err2 := json.Unmarshal([]byte(existingAnnotation), &singleEvent); err2 == nil {
-					healthEventsMap.AddOrUpdateEvent(&singleEvent)
-				} else {
-					return fmt.Errorf("failed to parse existing annotation (tried both formats): %w", err)
-				}
-			}
-		}
-
-		added := healthEventsMap.AddOrUpdateEventFiltered(event, recoveryEffectFilter(ctx))
-		if !added {
-			slog.DebugContext(ctx, "Event already exists for node, no annotation update needed", "node", event.NodeName)
-
-			return nil
-		}
-
-		annotationBytes, err := json.Marshal(healthEventsMap)
-		if err != nil {
-			return fmt.Errorf("failed to marshal health events: %w", err)
-		}
-
-		node.Annotations[common.QuarantineHealthEventAnnotationKey] = string(annotationBytes)
-
-		slog.DebugContext(ctx, "Added/updated event for node",
-			"node", event.NodeName, "totalEntityLevelEvents", healthEventsMap.Count())
-
-		// Case 2: on AlreadyQuarantined events that result in a new event being added to the quarantineHealthEvent
-		// annotation, we evaluate if we need to also update the quarantineValidationHealthEvent annotation if this
-		// subsequent unhealthy event requires post-remediation validation tests.
-		return r.updateValidationAnnotation(ctx, node.Annotations, event)
+		return r.addEventToNodeAnnotation(ctx, node, event, nil)
 	}
 
 	return r.k8sClient.UpdateNode(ctx, event.NodeName, updateFn)
+}
+
+// addEventToNodeAnnotation adds or updates a health event in the quarantine annotation of node, which an UpdateNode
+// mutator holds. newer is nil in database mode. See joinFilter.
+func (r *Reconciler) addEventToNodeAnnotation(
+	ctx context.Context,
+	node *corev1.Node,
+	event *protos.HealthEvent,
+	newer func(entry *protos.HealthEvent) bool,
+) error {
+	if node.Annotations == nil {
+		node.Annotations = make(map[string]string)
+	}
+
+	// See QuarantineNode: a live event makes the quarantine real.
+	if !r.config.DryRun {
+		delete(node.Annotations, common.QuarantineHealthEventDryRunAnnotationKey)
+	}
+
+	healthEventsMap := healthEventsAnnotation.NewHealthEventsAnnotationMap()
+	existingAnnotation := node.Annotations[common.QuarantineHealthEventAnnotationKey]
+
+	if existingAnnotation != "" {
+		if err := json.Unmarshal([]byte(existingAnnotation), healthEventsMap); err != nil {
+			var singleEvent protos.HealthEvent
+			if err2 := json.Unmarshal([]byte(existingAnnotation), &singleEvent); err2 == nil {
+				healthEventsMap.AddOrUpdateEvent(&singleEvent)
+			} else {
+				return fmt.Errorf("failed to parse existing annotation (tried both formats): %w", err)
+			}
+		}
+	}
+
+	added := healthEventsMap.AddOrUpdateEventFiltered(event, joinFilter(ctx, healthEventsMap, event, newer))
+	if !added {
+		slog.DebugContext(ctx, "Event already exists for node, no annotation update needed", "node", event.NodeName)
+
+		return nil
+	}
+
+	annotationBytes, err := json.Marshal(healthEventsMap)
+	if err != nil {
+		return fmt.Errorf("failed to marshal health events: %w", err)
+	}
+
+	node.Annotations[common.QuarantineHealthEventAnnotationKey] = string(annotationBytes)
+
+	slog.DebugContext(ctx, "Added/updated event for node",
+		"node", event.NodeName, "totalEntityLevelEvents", healthEventsMap.Count())
+
+	// Case 2: on AlreadyQuarantined events that result in a new event being added to the quarantineHealthEvent
+	// annotation, we evaluate if we need to also update the quarantineValidationHealthEvent annotation if this
+	// subsequent unhealthy event requires post-remediation validation tests.
+	return r.updateValidationAnnotation(ctx, node.Annotations, event)
+}
+
+// joinFilter returns the filter of the keys of event that a join adds to held. In Kubernetes mode, an entry with
+// another action keeps its key when newer accepts it, so an older fault does not take the key from a newer one
+// (ADR-067 step 2). newer is nil in database mode, which keeps only the filter of a cold start.
+func joinFilter(
+	ctx context.Context,
+	held *healthEventsAnnotation.HealthEventsAnnotationMap,
+	event *protos.HealthEvent,
+	newer func(entry *protos.HealthEvent) bool,
+) func(healthEventsAnnotation.HealthEventKey) bool {
+	recovered := recoveryEffectFilter(ctx)
+	if newer == nil {
+		return recovered
+	}
+
+	return func(key healthEventsAnnotation.HealthEventKey) bool {
+		entry, ok := held.Events[key]
+		kept := ok && entry.GetRecommendedAction() != event.GetRecommendedAction() && newer(entry)
+
+		return recovered(key) && !kept
+	}
 }
 
 // updateValidationAnnotation adds or updates a HealthEvent to the node's quarantineValidationHealthEvent if
@@ -2183,7 +2299,7 @@ func (r *Reconciler) performUncordon(
 		labelsMap,
 	); err != nil {
 		slog.ErrorContext(ctx, "Failed to untaint and uncordon node", "node", event.NodeName, "error", err)
-		metrics.ProcessingErrors.WithLabelValues("untaint_and_uncordon_error").Inc()
+		countProcessingError(err, "untaint_and_uncordon_error")
 		tracing.RecordError(span, err)
 		span.SetAttributes(
 			attribute.String("fault_quarantine.error.type", "untaint_and_uncordon_error"),
@@ -2406,24 +2522,27 @@ func (r *Reconciler) getNodeQuarantineAnnotations(ctx context.Context, nodeName 
 		return nil, fmt.Errorf("failed to get node: %w", err)
 	}
 
-	// Extract only quarantine annotations
+	slog.DebugContext(ctx, "Retrieved quarantine annotations for node", "node", nodeName)
+
+	return quarantineAnnotationsOf(node), nil
+}
+
+// quarantineAnnotationsOf returns only the quarantine annotations of a node.
+func quarantineAnnotationsOf(node *corev1.Node) map[string]string {
 	quarantineAnnotations := make(map[string]string)
 
-	if node.Annotations != nil {
-		for _, key := range common.QuarantineAnnotationKeys {
-			if value, exists := node.Annotations[key]; exists {
-				quarantineAnnotations[key] = value
-			}
+	for _, key := range common.QuarantineAnnotationKeys {
+		if value, exists := node.Annotations[key]; exists {
+			quarantineAnnotations[key] = value
 		}
 	}
 
-	slog.DebugContext(ctx, "Retrieved quarantine annotations for node", "node", nodeName)
-
-	return quarantineAnnotations, nil
+	return quarantineAnnotations
 }
 
 // getNode bypasses the informer during recovery so reconciliation uses current node state.
-// A node deleted before replay is a permanent event error.
+// A node deleted before replay is a permanent event error. Outside recovery the
+// client checks whether the informer has caught up with its writes.
 func (r *Reconciler) getNode(ctx context.Context, nodeName string) (*corev1.Node, error) {
 	if coldstart.IsRecoveryContext(ctx) {
 		node, err := coldstart.GetRecoveryNode(ctx, nodeName, func() (*corev1.Node, error) {
@@ -2441,7 +2560,7 @@ func (r *Reconciler) getNode(ctx context.Context, nodeName string) (*corev1.Node
 		return node, nil
 	}
 
-	return r.k8sClient.NodeInformer.GetNode(nodeName)
+	return r.k8sClient.GetNode(ctx, nodeName)
 }
 
 func (r *Reconciler) cleanupManualAnnotation(ctx context.Context, nodeName string,
@@ -2470,31 +2589,19 @@ func (r *Reconciler) cleanupManualAnnotation(ctx context.Context, nodeName strin
 	return nil
 }
 
-// handleManualUncordon handles the case when a node is manually uncordoned while having FQ annotations
-func (r *Reconciler) handleManualUncordon(nodeName string) error {
-	ctx, span := tracing.StartSpan(context.Background(), "fault_quarantine.manual_uncordon")
+// handleManualUncordon cleans a node that was manually uncordoned while having FQ annotations.
+// annotations are the node's quarantine annotations as read from the API server. The caller
+// cancels the events in the datastore before this (cancel_retry.go). It returns the annotation
+// keys it removed.
+func (r *Reconciler) handleManualUncordon(
+	ctx context.Context,
+	nodeName string,
+	annotations map[string]string,
+) ([]string, error) {
+	ctx, span := tracing.StartSpan(ctx, "fault_quarantine.manual_uncordon")
 	defer span.End()
 
 	span.SetAttributes(attribute.String("fault_quarantine.node_name", nodeName))
-
-	annotations, err := r.getNodeQuarantineAnnotations(ctx, nodeName)
-	if err != nil {
-		slog.ErrorContext(ctx, "Failed to get node annotations", "node", nodeName, "error", err)
-		tracing.RecordError(span, err)
-		span.SetAttributes(
-			attribute.String("fault_quarantine.error.type", "get_node_annotations_error"),
-			attribute.String("fault_quarantine.error.message", err.Error()),
-		)
-
-		return fmt.Errorf("failed to get annotations for manually uncordoned node %s: %w", nodeName, err)
-	}
-
-	slog.DebugContext(ctx, "Retrieved node annotations for manual uncordon",
-		"node", nodeName, "annotationCount", len(annotations))
-
-	if _, dryRun := annotations[common.QuarantineHealthEventDryRunAnnotationKey]; dryRun {
-		return r.handleDryRunQuarantineOnNodeChange(ctx, nodeName, annotations)
-	}
 
 	// Remove the applied taints annotation (but keep the taints themselves on the node).
 	annotationsToRemove := appendIfPresent(annotations, nil, manualUnquarantineAnnotationKeys...)
@@ -2523,7 +2630,7 @@ func (r *Reconciler) handleManualUncordon(nodeName string) error {
 
 	labelAnnotationsToRemove, _, err := appliedLabelCleanupParams(annotations)
 	if err != nil {
-		return fmt.Errorf("failed to read applied labels for manually uncordoned node %s: %w", nodeName, err)
+		return nil, fmt.Errorf("failed to read applied labels for manually uncordoned node %s: %w", nodeName, err)
 	}
 
 	annotationsToRemove = append(annotationsToRemove, labelAnnotationsToRemove...)
@@ -2543,7 +2650,7 @@ func (r *Reconciler) handleManualUncordon(nodeName string) error {
 		cordonLabels,
 	); err != nil {
 		slog.ErrorContext(ctx, "Failed to clean up manually uncordoned node", "node", nodeName, "error", err)
-		metrics.ProcessingErrors.WithLabelValues("manual_uncordon_cleanup_error").Inc()
+		countProcessingError(err, "manual_uncordon_cleanup_error")
 
 		tracing.RecordError(span, err)
 		span.SetAttributes(
@@ -2551,7 +2658,7 @@ func (r *Reconciler) handleManualUncordon(nodeName string) error {
 			attribute.String("fault_quarantine.error.message", err.Error()),
 		)
 
-		return fmt.Errorf("failed to clean up manually uncordoned node %s: %w", nodeName, err)
+		return nil, fmt.Errorf("failed to clean up manually uncordoned node %s: %w", nodeName, err)
 	}
 
 	slog.DebugContext(ctx, "Successfully completed K8s cleanup for manual uncordon", "node", nodeName)
@@ -2560,73 +2667,44 @@ func (r *Reconciler) handleManualUncordon(nodeName string) error {
 	metrics.CurrentQuarantinedNodes.WithLabelValues(nodeName).Set(0)
 	metrics.TotalNodesManuallyUncordoned.WithLabelValues(nodeName).Inc()
 
-	// Cancel latest quarantining events (if eventWatcher is available)
-	if r.eventWatcher != nil {
-		slog.DebugContext(ctx, "Calling CancelLatestQuarantiningEvents for manual uncordon", "node", nodeName)
-
-		if err := r.eventWatcher.CancelLatestQuarantiningEvents(ctx, nodeName, "Manual uncordoning detected"); err != nil {
-			slog.ErrorContext(ctx, "Failed to cancel latest quarantining events for manually uncordoned node",
-				"node", nodeName, "error", err)
-			metrics.ProcessingErrors.WithLabelValues("mongodb_cancel_quarantine_error").Inc()
-			tracing.RecordError(span, err)
-			span.SetAttributes(
-				attribute.String("fault_quarantine.error.type", "mongodb_cancel_quarantine_error"),
-				attribute.String("fault_quarantine.error.message", err.Error()),
-			)
-		} else {
-			slog.DebugContext(ctx, "Successfully cancelled latest quarantining events", "node", nodeName)
-		}
-	} else {
-		slog.WarnContext(ctx, "eventWatcher is NIL - cannot cancel quarantining events in database", "node", nodeName)
-	}
-
 	slog.InfoContext(ctx, "Successfully completed manual uncordon handling", "node", nodeName)
 
-	return nil
+	return annotationsToRemove, nil
 }
 
 // handleDryRunQuarantineOnNodeChange handles a cordon or taint change on a node whose
 // quarantine was recorded in dry run. Nothing was cordoned or tainted, so it is not a
 // manual uncordon or untaint. In dry run the record is kept. Otherwise dry run has been
-// switched off: the record is discarded and its events cancelled, so node-drainer does
-// not act on a quarantine that was never applied.
+// switched off. The caller cancels its events first (cancel_retry.go) and the record is
+// discarded here, so node-drainer does not act on a quarantine that was never applied. It
+// returns the annotation keys it removed.
 func (r *Reconciler) handleDryRunQuarantineOnNodeChange(
 	ctx context.Context,
 	nodeName string,
 	annotations map[string]string,
-) error {
+) ([]string, error) {
 	if r.config.DryRun {
 		slog.DebugContext(ctx, "Ignoring node change for a dry-run quarantine", "node", nodeName)
-		return nil
+		return nil, nil
 	}
 
 	annotationsToRemove := appendIfPresent(annotations, nil, manualUnquarantineAnnotationKeys...)
 
 	labelAnnotationsToRemove, _, err := appliedLabelCleanupParams(annotations)
 	if err != nil {
-		return fmt.Errorf("failed to read applied labels for dry-run quarantine on node %s: %w", nodeName, err)
+		return nil, fmt.Errorf("failed to read applied labels for dry-run quarantine on node %s: %w", nodeName, err)
 	}
 
 	annotationsToRemove = append(annotationsToRemove, labelAnnotationsToRemove...)
 
 	if err := r.k8sClient.HandleManualUntaintCleanup(ctx, nodeName, annotationsToRemove, nil, nil); err != nil {
-		metrics.ProcessingErrors.WithLabelValues("dry_run_quarantine_cleanup_error").Inc()
-		return fmt.Errorf("failed to discard dry-run quarantine on node %s: %w", nodeName, err)
+		countProcessingError(err, "dry_run_quarantine_cleanup_error")
+		return nil, fmt.Errorf("failed to discard dry-run quarantine on node %s: %w", nodeName, err)
 	}
 
 	slog.InfoContext(ctx, "Discarded quarantine recorded in dry run", "node", nodeName)
 
-	if r.eventWatcher == nil {
-		slog.WarnContext(ctx, "eventWatcher is NIL - cannot cancel dry-run quarantining events", "node", nodeName)
-		return nil
-	}
-
-	if err := r.eventWatcher.CancelLatestQuarantiningEvents(ctx, nodeName, "Dry-run quarantine discarded"); err != nil {
-		slog.ErrorContext(ctx, "Failed to cancel dry-run quarantining events", "node", nodeName, "error", err)
-		metrics.ProcessingErrors.WithLabelValues("mongodb_cancel_quarantine_error").Inc()
-	}
-
-	return nil
+	return annotationsToRemove, nil
 }
 
 func appendIfPresent(annotations map[string]string, toRemove []string, keys ...string) []string {
@@ -2639,31 +2717,17 @@ func appendIfPresent(annotations map[string]string, toRemove []string, keys ...s
 	return toRemove
 }
 
-// handleManualUntaint handles the case when a node is manually untainted while having FQ annotations
-func (r *Reconciler) handleManualUntaint(nodeName string) error {
-	ctx, span := tracing.StartSpan(context.Background(), "fault_quarantine.manual_untaint")
+// handleManualUntaint cleans a node that was manually untainted while having FQ annotations, as
+// handleManualUncordon does for an uncordon.
+func (r *Reconciler) handleManualUntaint(
+	ctx context.Context,
+	nodeName string,
+	annotations map[string]string,
+) ([]string, error) {
+	ctx, span := tracing.StartSpan(ctx, "fault_quarantine.manual_untaint")
 	defer span.End()
 
 	span.SetAttributes(attribute.String("fault_quarantine.node_name", nodeName))
-
-	annotations, err := r.getNodeQuarantineAnnotations(ctx, nodeName)
-	if err != nil {
-		slog.ErrorContext(ctx, "Failed to get node annotations", "node", nodeName, "error", err)
-		tracing.RecordError(span, err)
-		span.SetAttributes(
-			attribute.String("fault_quarantine.error.type", "get_node_annotations_error"),
-			attribute.String("fault_quarantine.error.message", err.Error()),
-		)
-
-		return fmt.Errorf("failed to get annotations for manually untainted node %s: %w", nodeName, err)
-	}
-
-	slog.DebugContext(ctx, "Retrieved node annotations for manual untaint",
-		"node", nodeName, "annotationCount", len(annotations))
-
-	if _, dryRun := annotations[common.QuarantineHealthEventDryRunAnnotationKey]; dryRun {
-		return r.handleDryRunQuarantineOnNodeChange(ctx, nodeName, annotations)
-	}
 
 	labelsToRemove := []string{statemanager.NVSentinelStateLabelKey}
 
@@ -2672,7 +2736,7 @@ func (r *Reconciler) handleManualUntaint(nodeName string) error {
 	// As on manual uncordon, the rule labels stay on the node by design.
 	labelAnnotationsToRemove, _, err := appliedLabelCleanupParams(annotations)
 	if err != nil {
-		return fmt.Errorf("failed to read applied labels for manually untainted node %s: %w", nodeName, err)
+		return nil, fmt.Errorf("failed to read applied labels for manually untainted node %s: %w", nodeName, err)
 	}
 
 	annotationsToRemove = append(annotationsToRemove, labelAnnotationsToRemove...)
@@ -2691,14 +2755,14 @@ func (r *Reconciler) handleManualUntaint(nodeName string) error {
 		labelsToRemove,
 	); err != nil {
 		slog.ErrorContext(ctx, "Failed to clean up manually untainted node", "node", nodeName, "error", err)
-		metrics.ProcessingErrors.WithLabelValues("manual_untaint_cleanup_error").Inc()
+		countProcessingError(err, "manual_untaint_cleanup_error")
 		tracing.RecordError(span, err)
 		span.SetAttributes(
 			attribute.String("fault_quarantine.error.type", "manual_untaint_cleanup_error"),
 			attribute.String("fault_quarantine.error.message", err.Error()),
 		)
 
-		return fmt.Errorf("failed to clean up manually untainted node %s: %w", nodeName, err)
+		return nil, fmt.Errorf("failed to clean up manually untainted node %s: %w", nodeName, err)
 	}
 
 	slog.DebugContext(ctx, "Successfully completed K8s cleanup for manual untaint", "node", nodeName)
@@ -2708,27 +2772,9 @@ func (r *Reconciler) handleManualUntaint(nodeName string) error {
 	metrics.TotalNodesManuallyUntainted.WithLabelValues(nodeName).Inc()
 	slog.InfoContext(ctx, "Set currentQuarantinedNodes to 0 after manual untaint", "node", nodeName)
 
-	// Cancel latest quarantining events (if eventWatcher is available)
-	if r.eventWatcher != nil {
-		slog.DebugContext(ctx, "Calling CancelLatestQuarantiningEvents for manual untaint", "node", nodeName)
-
-		if err := r.eventWatcher.CancelLatestQuarantiningEvents(ctx, nodeName, "Manual untainting detected"); err != nil {
-			slog.ErrorContext(ctx, "Failed to cancel latest quarantining events for manually untainted node",
-				"node", nodeName, "error", err)
-			metrics.ProcessingErrors.WithLabelValues("mongodb_cancel_quarantine_error").Inc()
-			tracing.RecordError(span, err)
-			span.SetAttributes(
-				attribute.String("fault_quarantine.error.type", "mongodb_cancel_quarantine_error"),
-				attribute.String("fault_quarantine.error.message", err.Error()),
-			)
-		} else {
-			slog.DebugContext(ctx, "Successfully cancelled latest quarantining events", "node", nodeName)
-		}
-	}
-
 	slog.InfoContext(ctx, "Successfully completed manual untaint handling", "node", nodeName)
 
-	return nil
+	return annotationsToRemove, nil
 }
 
 func appliedLabelsRemovalParams(annotations map[string]string) ([]config.Label, []string, error) {

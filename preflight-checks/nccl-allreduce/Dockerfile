@@ -20,21 +20,17 @@
 # Build from repository root:
 #   docker build -t preflight-nccl-allreduce -f preflight-checks/nccl-allreduce/Dockerfile .
 
-# PyTorch version determines CUDA runtime version - must match cluster's GPU driver
-# See: https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html#id4
-#   26.04-py3 = CUDA 13.2.1 (Ubuntu 24.04, Python 3.12)
-ARG PYTORCH_VERSION=26.04-py3
 ARG VERSION="0.1.0"
 
 # =============================================================================
 # Build stage: Install Python dependencies
 # =============================================================================
-FROM public.ecr.aws/docker/library/python:3.13-trixie@sha256:4a0820d8b1b1a1e012a23ff9a1296a3e28b48896a4d27a328a91ee197ce619d9 AS build
+FROM public.ecr.aws/docker/library/python:3.15-trixie@sha256:b856c51ddffa0dfb3a25c7351abd0218857495922cf37352959b17ee03c0c938 AS build
 
 ARG VERSION
 
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install poetry==2.3.3 poetry-plugin-export==1.10.0
+    pip install poetry==2.5.1 poetry-plugin-export==1.10.1
 
 ENV POETRY_NO_INTERACTION=1 \
     POETRY_VIRTUALENVS_IN_PROJECT=1 \
@@ -62,9 +58,11 @@ RUN poetry export --format requirements.txt --output constraints.txt --without-h
 # - NCCL library optimized for data center GPUs
 # - CUDA toolkit and drivers
 # - PyTorch distributed with NCCL backend
+#
+# The PyTorch version sets the CUDA version, which the GPU driver of the cluster must support.
+# See: https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html#id4
 # =============================================================================
-# Not digest-pinned: the tag is a build-matrix parameter (see Makefile) used to produce multiple image variants.
-FROM nvcr.io/nvidia/pytorch:${PYTORCH_VERSION} AS runtime
+FROM nvcr.io/nvidia/pytorch:26.11-py3@sha256:0d31ce7e80cda1b1f07357004530a2f41d6754a6ddae28af508134c63c59fe0b AS runtime
 
 ARG VERSION
 

@@ -14,13 +14,13 @@
 
 # PyTorch version determines CUDA runtime version - must match cluster's GPU driver
 # See: https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html#id4
-#   26.04-py3 = CUDA 13.2.1 (Ubuntu 24.04, Python 3.12)
-ARG NCCL_TESTS_VERSION=v2.13.11
+#   26.09-py3 = CUDA 13.4.1, NCCL 2.31.2 (Ubuntu 24.04, Python 3.12)
+ARG NCCL_TESTS_VERSION=v2.21.1
 
 # =============================================================================
 # Build stage: Compile Go binary
 # =============================================================================
-FROM public.ecr.aws/docker/library/golang:1.27.2-trixie@sha256:47667934874913a449b96faa7ef4777fa285d9ec29126ee80ed61c45b7cccf0e AS go-builder
+FROM public.ecr.aws/docker/library/golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS go-builder
 
 ARG VERSION="dev"
 ARG GIT_COMMIT="none"
@@ -37,8 +37,13 @@ COPY preflight-checks/nccl-loopback/go.mod preflight-checks/nccl-loopback/go.sum
 
 WORKDIR /go/src/preflight-checks/nccl-loopback
 
+# Retry go mod download, because proxy.golang.org can close the connection.
 RUN --mount=type=cache,target=/go/pkg/mod \
-    go mod download
+    for attempt in 1 2 3; do \
+      go mod download && break; \
+      [ "$attempt" -lt 3 ] || exit 1; \
+      sleep $((attempt * 10)); \
+    done
 
 # Copy source code after go mod download
 COPY preflight-checks/nccl-loopback/ .
@@ -62,7 +67,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 # We compile nccl-tests from source to get deterministic binary paths and
 # ensure version compatibility with the bundled NCCL.
 # =============================================================================
-FROM nvcr.io/nvidia/pytorch:26.09-py3@sha256:6e8ccc607fc2a51e3741667b86316a0889418ba8b78ed0ba96e8d282b648a7a6 AS runtime
+FROM nvcr.io/nvidia/pytorch:26.11-py3@sha256:0d31ce7e80cda1b1f07357004530a2f41d6754a6ddae28af508134c63c59fe0b AS runtime
 
 ARG NCCL_TESTS_VERSION
 
@@ -75,6 +80,7 @@ RUN rm -f /usr/local/bin/uv /usr/local/bin/uvx
 #   - compute_89: L4, L40, L40S (Ada Lovelace)
 #   - compute_90: H100, H200 (Hopper)
 #   - compute_100: GB200, B100, B200 (Blackwell) - requires CUDA 12.8+
+#   - compute_120: RTX Pro 6000 (Blackwell) - requires CUDA 12.8+
 RUN git clone -b ${NCCL_TESTS_VERSION} https://github.com/NVIDIA/nccl-tests.git /opt/nccl-tests \
     && cd /opt/nccl-tests \
     && make -j$(nproc) \
@@ -82,7 +88,8 @@ RUN git clone -b ${NCCL_TESTS_VERSION} https://github.com/NVIDIA/nccl-tests.git 
         NVCC_GENCODE="-gencode=arch=compute_80,code=sm_80 \
                       -gencode=arch=compute_89,code=sm_89 \
                       -gencode=arch=compute_90,code=sm_90 \
-                      -gencode=arch=compute_100,code=sm_100"
+                      -gencode=arch=compute_100,code=sm_100 \
+                      -gencode=arch=compute_120,code=sm_120"
 
 WORKDIR /app
 

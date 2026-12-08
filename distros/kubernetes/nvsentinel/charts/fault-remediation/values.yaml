@@ -51,6 +51,10 @@ tolerations:
 maintenance:
   # Per-action remediation definitions
   # Key is the RecommendedAction string (e.g., "COMPONENT_RESET", "RESTART_BM")
+  # With partial drains on, each action in global.partialRemediationEntityTypes.*.scopedActions
+  # must set impactedEntityScope to the entity type that lists it, for example a GPUReset with
+  # impactedEntityScope: GPU_UUID for COMPONENT_RESET. The chart fails otherwise, because an
+  # action on the full node, such as the RebootNode below, stops pods that were not drained.
   actions:
     COMPONENT_RESET:
       apiGroup: "janitor.dgxc.nvidia.com"
@@ -148,7 +152,9 @@ maintenance:
 # one attempt and no retry, 3 allows two retries after the first attempt.
 # Once the cap is reached the node is labelled remediation-failed and left for an operator,
 # which stops the remediation loops described in issue #1543.
-# The counter is reset when the node leaves quarantine.
+# The counter is reset when the node returns to service. With post-remediation validation,
+# that is when validation releases the node: a fault found during validation continues the
+# count. Cancelling the quarantine resets it.
 # 0 (default) disables the cap and preserves the previous unlimited behavior.
 maxRemediationAttempts: 0
 

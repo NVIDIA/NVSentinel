@@ -51,6 +51,7 @@ make show-versions
 - [golangci-lint](https://golangci-lint.run/usage/install/)
 - [gotestsum](https://github.com/gotestyourself/gotestsum)
 - [gocover-cobertura](https://github.com/boumenot/gocover-cobertura)
+- [deadcode](https://pkg.go.dev/golang.org/x/tools/cmd/deadcode)
 - [addlicense](https://github.com/google/addlicense)
 - [Poetry](https://python-poetry.org/)
 - [shellcheck](https://github.com/koalaman/shellcheck)
@@ -203,6 +204,7 @@ export GO_CACHE_DIR=$(go env GOCACHE)
 go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest
 go install gotest.tools/gotestsum@latest
 go install github.com/boumenot/gocover-cobertura@latest
+go install golang.org/x/tools/cmd/deadcode@latest
 
 # For controller modules
 go install sigs.k8s.io/controller-runtime/tools/setup-envtest@latest
@@ -341,7 +343,7 @@ make docker-platform-connectors          # Build platform connectors locally
 make docker-publish-platform-connectors  # Build and push to registry
 
 # Special cases
-make docker-gpu-health-monitor            # Both DCGM 3.x and 4.x versions locally
+make docker-gpu-health-monitor            # DCGM 4.x image locally
 make docker-log-collector                 # Container-only module (shell + Python)
 ```
 
@@ -380,7 +382,7 @@ make -C health-events-analyzer docker-build-local               # Local build, n
 make -C health-events-analyzer docker-publish                   # CI build
 
 # Python module (specialized patterns)
-make -C health-monitors/gpu-health-monitor docker-build-dcgm3  # DCGM 3.x local
+make -C health-monitors/gpu-health-monitor docker-build-dcgm4   # DCGM 4.x local
 make -C health-monitors/gpu-health-monitor docker-publish-dcgm4 # DCGM 4.x CI
 
 # Container-only module (shell + Python)
@@ -402,9 +404,8 @@ make -C platform-connectors docker-build-local                  # Local, no remo
 make -C platform-connectors docker-publish                      # CI/production
 
 # Python module (specialized patterns)
-make -C health-monitors/gpu-health-monitor docker-build-dcgm3  # DCGM 3.x local
 make -C health-monitors/gpu-health-monitor docker-build-dcgm4  # DCGM 4.x local
-make -C health-monitors/gpu-health-monitor docker-publish     # Push both versions
+make -C health-monitors/gpu-health-monitor docker-publish     # Push the DCGM 4.x image
 
 # Container-only module (shell + Python)
 make -C log-collector docker-build                 # Both log-collector and file-server-cleanup
@@ -456,7 +457,6 @@ make docker-all
 
 # Images will be tagged like:
 # ghcr.io/your-github-username/syslog-health-monitor:main
-# ghcr.io/nvidia/nvsentinel/gpu-health-monitor:main-dcgm-3.x
 # ghcr.io/nvidia/nvsentinel/gpu-health-monitor:main-dcgm-4.x
 ```
 
@@ -1262,7 +1262,6 @@ make -C docker build-main-modules     # Build all non-health-monitor images
 # Individual module targets (delegates to module Makefiles)
 make -C docker build-syslog-health-monitor          # Calls module's docker-build
 make -C docker build-csp-health-monitor             # Calls module's docker-build
-make -C docker build-gpu-health-monitor-dcgm3       # Calls module's docker-build-dcgm3
 make -C docker build-gpu-health-monitor-dcgm4       # Calls module's docker-build-dcgm4
 make -C docker build-platform-connectors            # Calls module's docker-build
 make -C docker build-health-events-analyzer         # Calls module's docker-build
@@ -1352,6 +1351,8 @@ All Go modules use consistent patterns via `common.mk`:
    go mod tidy
    ```
 
+   In a core module, also run `make dependency-licenses-lint` from the repository root. It fails when the new dependency has a license outside the allowed list in `.dependency-licenses.yaml`. If the dependency is still acceptable, add it to `exceptions` in that file with a reason; otherwise replace it.
+
 2. **For Python modules:**
    ```bash
    cd health-monitors/gpu-health-monitor/
@@ -1424,7 +1425,7 @@ go tool pprof http://localhost:6060/debug/pprof/heap
 # Build for local testing (loads into local Docker daemon)
 make -C docker build-syslog-health-monitor           # Individual module
 make -C docker build-all                          # All modules
-make -C health-monitors/gpu-health-monitor docker-build-dcgm3  # Specific variant
+make -C health-monitors/gpu-health-monitor docker-build-dcgm4  # Specific variant
 
 # Test the built images locally
 # Test the built images locally
@@ -1442,7 +1443,7 @@ export CI_COMMIT_REF_NAME="main"
 # Build and push directly to registry (standardized patterns)
 make -C docker publish-syslog-health-monitor         # Individual module
 make -C docker publish-all                        # All modules
-make -C health-monitors/gpu-health-monitor docker-publish  # Both DCGM variants
+make -C health-monitors/gpu-health-monitor docker-publish  # DCGM 4.x image
 ```
 
 **Development vs CI Behavior:**

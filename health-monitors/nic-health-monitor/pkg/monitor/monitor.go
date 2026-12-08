@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/healthpub"
@@ -53,6 +54,14 @@ type NICHealthMonitor struct {
 
 	stateInterval time.Duration
 
+	// publishDrain is the size of the one window shutdown publishes
+	// share; see defaultPublishDrain.
+	publishDrain time.Duration
+
+	// shutdownDeadline is the unix-nano deadline armed at SIGTERM that
+	// every post-cancellation publish draws on; zero until then.
+	shutdownDeadline atomic.Int64
+
 	// stall is nil unless EnablePollStallDetection turned it on.
 	stall *pollStall
 }
@@ -80,6 +89,7 @@ func NewNICHealthMonitor(
 		nodeName:      nodeName,
 		pub:           healthpub.New(pcClient, target, agentName, pubOpts...),
 		stateInterval: stateInterval,
+		publishDrain:  defaultPublishDrain,
 	}
 
 	names := make([]string, 0, len(allChecks))
@@ -129,9 +139,6 @@ func (m *NICHealthMonitor) RunStateChecks(ctx context.Context) error {
 func (m *NICHealthMonitor) RunCounterChecks(ctx context.Context) error {
 	return m.runChecks(ctx, m.counterChecks, "counter")
 }
-
-// StateInterval returns the configurable state polling interval.
-func (m *NICHealthMonitor) StateInterval() time.Duration { return m.stateInterval }
 
 // Close shuts down the publisher and the connection it owns.
 func (m *NICHealthMonitor) Close() {
@@ -193,7 +200,12 @@ func (m *NICHealthMonitor) runOneCheck(ctx context.Context, chk checks.Transacti
 
 	batch := &pb.HealthEvents{Version: 1, Events: events}
 
-	if err := m.pub.Publish(ctx, batch); err != nil {
+	// The poll may be completing after SIGTERM; its events still go out on
+	// the drain window.
+	pubCtx, cancel := m.publishDrainContext(ctx)
+	defer cancel()
+
+	if err := m.pub.Publish(pubCtx, batch); err != nil {
 		if errors.Is(err, healthpub.ErrPublishRejected) {
 			chk.Commit()
 			slog.Error("Platform connector rejected health events for good; dropping them",

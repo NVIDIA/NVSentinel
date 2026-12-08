@@ -28,6 +28,11 @@ class ErrorDetails:
     message: str
 
 
+# Watch name of the uptime limit check. The platform connector derives the check
+# name GpuUptimeLimitWatch from it.
+UPTIME_LIMIT_WATCH_NAME = "DCGM_HEALTH_WATCH_UPTIME_LIMIT"
+
+
 # GPU keys remain integer IDs for compatibility. NVSwitch keys are
 # (entityGroupId, entityId) tuples because DCGM IDs are group-local.
 EntityKey = int | tuple[int, int]
@@ -48,6 +53,13 @@ class DCGMWatcherConfig:
     power_brake_min_consecutive_polls: int = 1
     health_check_min_consecutive_polls: dict[str, int] | None = None
     imex_monitoring_enabled: bool = False
+    uptime_limit_enabled: bool = False
+    uptime_limit_affected_vbios_versions: frozenset[str] = frozenset()
+    uptime_limit_max_uptime_hours: float = 0.0
+    uptime_limit_stagger_hours: float = 0.0
+    # Name of the node that the monitor runs on. GpuUptimeLimitWatch derives the
+    # stagger offset of the node from it.
+    node_name: str = ""
 
 
 @dataclasses.dataclass
@@ -80,6 +92,18 @@ class FieldDetails:
     value: str
 
 
+@dataclasses.dataclass(frozen=True)
+class GpuIdentity:
+    """The identity and slot of a GPU in the current boot, as DCGM reports them.
+
+    An empty value means DCGM did not report it.
+    """
+
+    uuid: str
+    # PCI address in the format of the GPU metadata file: a 4-digit domain, lowercase.
+    pci: str
+
+
 class CallbackInterface(abc.ABC):
     def close(self) -> None:
         """Releases what the processor holds; called once at shutdown. A no-op by default."""
@@ -90,7 +114,13 @@ class CallbackInterface(abc.ABC):
         health_details: dict[str, HealthDetails],
         gpu_ids: list[int],
         switch_ids: list[int] | None = None,
+        gpu_identities: dict[int, GpuIdentity] | None = None,
     ) -> None:
+        """Called after each DCGM health poll.
+
+        gpu_identities maps each GPU id to its identity from DCGM. None means
+        DCGM cannot report GPU identities, for example an older hostengine.
+        """
         pass
 
     @abc.abstractmethod

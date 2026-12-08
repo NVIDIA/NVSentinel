@@ -22,7 +22,7 @@ include ../../make/common.mk
 include ../../make/python.mk
 include ../../make/docker.mk
 
-DCGM_VERSION ?= 4.7.0-ubuntu24.04
+DCGM_VERSION ?= 4.7.0-ubuntu24.04@sha256:42bdc58249e05e963ac16d4c1437de4e00a9b258ae55bfc478a2e0de216f42cd
 IMAGE_NAME := preflight-dcgm-diag
 
 .PHONY: all

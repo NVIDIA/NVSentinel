@@ -23,8 +23,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
+	"github.com/nvidia/nvsentinel/store-client/pkg/datastore/providers/kubernetes"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore/providers/mongodb"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore/providers/postgresql"
+	"github.com/nvidia/nvsentinel/store-client/pkg/watcher"
 )
 
 // TestDataStoreInterfaceCompliance verifies that all provider implementations
@@ -35,6 +37,7 @@ func TestDataStoreInterfaceCompliance(t *testing.T) {
 	// These will fail to compile if the interfaces are not properly implemented
 	var _ datastore.DataStore = (*mongodb.AdaptedMongoStore)(nil)
 	var _ datastore.DataStore = (*postgresql.PostgreSQLDataStore)(nil)
+	var _ datastore.DataStore = (*kubernetes.DataStore)(nil)
 
 	t.Run("MongoDB implements DataStore", func(t *testing.T) {
 		// Verify MongoDB Store implements all DataStore methods
@@ -53,60 +56,36 @@ func TestDataStoreInterfaceCompliance(t *testing.T) {
 	})
 }
 
-// TestMaintenanceEventStoreInterfaceCompliance verifies that all provider
-// maintenance event store implementations properly implement the interface.
-func TestMaintenanceEventStoreInterfaceCompliance(t *testing.T) {
-	// Compile-time interface compliance checks
-	var _ datastore.MaintenanceEventStore = (*mongodb.MongoMaintenanceEventStore)(nil)
-	var _ datastore.MaintenanceEventStore = (*postgresql.PostgreSQLMaintenanceEventStore)(nil)
+// TestNodeStore_MongoDBAndPostgreSQL_ReturnErrNodeStoreUnsupported verifies that
+// each NodeStore method of MongoDB and PostgreSQL returns ErrNodeStoreUnsupported.
+func TestNodeStore_MongoDBAndPostgreSQL_ReturnErrNodeStoreUnsupported(t *testing.T) {
+	for name, store := range map[string]datastore.DataStore{
+		"MongoDB":    &mongodb.AdaptedMongoStore{},
+		"PostgreSQL": &postgresql.PostgreSQLDataStore{},
+	} {
+		t.Run(name+" returns ErrNodeStoreUnsupported", func(t *testing.T) {
+			nodeStore := store.NodeStore(datastore.ConsumerFaultQuarantine)
+			require.NotNil(t, nodeStore)
 
-	t.Run("MongoDB implements MaintenanceEventStore", func(t *testing.T) {
-		storeType := reflect.TypeFor[*mongodb.MongoMaintenanceEventStore]()
-		interfaceType := reflect.TypeFor[datastore.MaintenanceEventStore]()
+			_, err := nodeStore.Watch(t.Context())
+			require.ErrorIs(t, err, datastore.ErrNodeStoreUnsupported)
 
-		assertImplementsInterface(t, storeType, interfaceType, "MongoDB MaintenanceEventStore")
-	})
+			_, err = nodeStore.View(t.Context(), "node")
+			require.ErrorIs(t, err, datastore.ErrNodeStoreUnsupported)
 
-	t.Run("PostgreSQL implements MaintenanceEventStore", func(t *testing.T) {
-		storeType := reflect.TypeFor[*postgresql.PostgreSQLMaintenanceEventStore]()
-		interfaceType := reflect.TypeFor[datastore.MaintenanceEventStore]()
-
-		assertImplementsInterface(t, storeType, interfaceType, "PostgreSQL MaintenanceEventStore")
-	})
-
-	t.Run("MaintenanceEventStore methods exist", func(t *testing.T) {
-		// Verify all expected methods exist on the interface
-		interfaceType := reflect.TypeFor[datastore.MaintenanceEventStore]()
-
-		expectedMethods := []string{
-			"UpsertMaintenanceEvent",
-			"FindEventsToTriggerQuarantine",
-			"FindEventsToTriggerHealthy",
-			"UpdateEventStatus",
-			"GetLastProcessedEventTimestampByCSP",
-			"FindLatestActiveEventByNodeAndType",
-			"FindLatestOngoingEventByNode",
-			"FindActiveEventsByStatuses",
-		}
-
-		for _, methodName := range expectedMethods {
-			method, found := interfaceType.MethodByName(methodName)
-			assert.True(t, found, "MaintenanceEventStore should have method: %s", methodName)
-			if found {
-				// Verify method has correct signature (takes context.Context as first param)
-				numIn := method.Type.NumIn()
-				assert.GreaterOrEqual(t, numIn, 1, "Method %s should have at least 1 input parameter", methodName)
-				if numIn >= 1 {
-					// For interface methods, there's no receiver, so first param is at index 0
-					firstParam := method.Type.In(0)
-					ctxType := reflect.TypeFor[context.Context]()
-					assert.True(t, firstParam.Implements(ctxType) || firstParam == ctxType,
-						"Method %s first parameter should be context.Context, got %s",
-						methodName, firstParam)
-				}
-			}
-		}
-	})
+			view := &datastore.NodeView{}
+			require.ErrorIs(t, nodeStore.RecordQuarantine(t.Context(), view, datastore.Quarantine{}),
+				datastore.ErrNodeStoreUnsupported)
+			require.ErrorIs(t, nodeStore.RecordRelease(t.Context(), view, datastore.Release{}),
+				datastore.ErrNodeStoreUnsupported)
+			require.ErrorIs(t, nodeStore.RecordDrain(t.Context(), view, datastore.DrainStatus{}),
+				datastore.ErrNodeStoreUnsupported)
+			require.ErrorIs(t, nodeStore.RecordRemediation(t.Context(), view, datastore.RemediationStatus{}),
+				datastore.ErrNodeStoreUnsupported)
+			require.ErrorIs(t, nodeStore.RequestReportAgain(t.Context(), view, 0), datastore.ErrNodeStoreUnsupported)
+			require.ErrorIs(t, nodeStore.Recheck(t.Context(), view), datastore.ErrNodeStoreUnsupported)
+		})
+	}
 }
 
 // TestHealthEventStoreInterfaceCompliance verifies that all provider
@@ -136,18 +115,8 @@ func TestHealthEventStoreInterfaceCompliance(t *testing.T) {
 
 		expectedMethods := []string{
 			"UpdateHealthEventStatus",
-			"UpdateHealthEventStatusByNode",
-			"FindHealthEventsByNode",
-			"FindHealthEventsByFilter",
-			"FindHealthEventsByStatus",
 			"FindHealthEventsByQuery",
-			"UpdateHealthEventsByQuery",
-			"UpdateNodeQuarantineStatus",
-			"UpdatePodEvictionStatus",
-			"UpdateRemediationStatus",
 			"UpdateSpanID",
-			"CheckIfNodeAlreadyDrained",
-			"FindLatestEventForNode",
 			"FindHealthEventsByQueryBatched",
 		}
 
@@ -212,7 +181,7 @@ func TestChangeStreamWatcherInterfaceCompliance(t *testing.T) {
 	})
 }
 
-// TestProviderFactoryRegistration verifies that both providers are properly
+// TestProviderFactoryRegistration verifies that all providers are properly
 // registered with the factory and can be instantiated.
 func TestProviderFactoryRegistration(t *testing.T) {
 	t.Run("MongoDB provider is registered", func(t *testing.T) {
@@ -232,32 +201,43 @@ func TestProviderFactoryRegistration(t *testing.T) {
 		factory := datastore.GetProvider(datastore.ProviderPostgreSQL)
 		assert.NotNil(t, factory, "PostgreSQL provider factory should be available")
 	})
+
+	t.Run("Kubernetes provider is registered", func(t *testing.T) {
+		providers := datastore.SupportedProviders()
+		assert.Contains(t, providers, datastore.ProviderKubernetes,
+			"Kubernetes provider should be registered")
+
+		factory := datastore.GetProvider(datastore.ProviderKubernetes)
+		assert.NotNil(t, factory, "Kubernetes provider factory should be available")
+	})
 }
 
-// TestDataStoreReturnsCorrectInterfaces verifies that DataStore.MaintenanceEventStore()
-// and DataStore.HealthEventStore() return implementations that satisfy their interfaces.
+// TestCreateChangeStreamWatcher_KubernetesProvider_ReturnsNoFactoryError verifies
+// that the kubernetes provider has no change stream watcher, because it keeps no
+// event history.
+func TestCreateChangeStreamWatcher_KubernetesProvider_ReturnsNoFactoryError(t *testing.T) {
+	_, err := watcher.CreateChangeStreamWatcher(t.Context(), &kubernetes.DataStore{},
+		watcher.WatcherConfig{ClientName: "test"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no watcher factory registered for provider: kubernetes")
+}
+
+// TestDataStoreReturnsCorrectInterfaces verifies that DataStore.HealthEventStore()
+// returns an implementation that satisfies its interface.
 func TestDataStoreReturnsCorrectInterfaces(t *testing.T) {
 	t.Run("MongoDB DataStore method return types", func(t *testing.T) {
 		// Use reflection to check return types without calling methods on nil pointers
 		storeType := reflect.TypeFor[*mongodb.AdaptedMongoStore]()
-
-		maintenanceMethod, found := storeType.MethodByName("MaintenanceEventStore")
-		require.True(t, found, "MongoDB should have MaintenanceEventStore method")
-		require.Equal(t, 1, maintenanceMethod.Type.NumOut(), "MaintenanceEventStore should return 1 value")
 
 		healthMethod, found := storeType.MethodByName("HealthEventStore")
 		require.True(t, found, "MongoDB should have HealthEventStore method")
 		require.Equal(t, 1, healthMethod.Type.NumOut(), "HealthEventStore should return 1 value")
 
 		// Verify return types implement the interfaces
-		maintenanceReturnType := maintenanceMethod.Type.Out(0)
 		healthReturnType := healthMethod.Type.Out(0)
 
-		interfaceMaintenanceType := reflect.TypeFor[datastore.MaintenanceEventStore]()
 		interfaceHealthType := reflect.TypeFor[datastore.HealthEventStore]()
 
-		assert.True(t, maintenanceReturnType.Implements(interfaceMaintenanceType),
-			"MongoDB MaintenanceEventStore return type should implement MaintenanceEventStore interface")
 		assert.True(t, healthReturnType.Implements(interfaceHealthType),
 			"MongoDB HealthEventStore return type should implement HealthEventStore interface")
 	})
@@ -266,23 +246,15 @@ func TestDataStoreReturnsCorrectInterfaces(t *testing.T) {
 		// Use reflection to check return types without calling methods on nil pointers
 		storeType := reflect.TypeFor[*postgresql.PostgreSQLDataStore]()
 
-		maintenanceMethod, found := storeType.MethodByName("MaintenanceEventStore")
-		require.True(t, found, "PostgreSQL should have MaintenanceEventStore method")
-		require.Equal(t, 1, maintenanceMethod.Type.NumOut(), "MaintenanceEventStore should return 1 value")
-
 		healthMethod, found := storeType.MethodByName("HealthEventStore")
 		require.True(t, found, "PostgreSQL should have HealthEventStore method")
 		require.Equal(t, 1, healthMethod.Type.NumOut(), "HealthEventStore should return 1 value")
 
 		// Verify return types implement the interfaces
-		maintenanceReturnType := maintenanceMethod.Type.Out(0)
 		healthReturnType := healthMethod.Type.Out(0)
 
-		interfaceMaintenanceType := reflect.TypeFor[datastore.MaintenanceEventStore]()
 		interfaceHealthType := reflect.TypeFor[datastore.HealthEventStore]()
 
-		assert.True(t, maintenanceReturnType.Implements(interfaceMaintenanceType),
-			"PostgreSQL MaintenanceEventStore return type should implement MaintenanceEventStore interface")
 		assert.True(t, healthReturnType.Implements(interfaceHealthType),
 			"PostgreSQL HealthEventStore return type should implement HealthEventStore interface")
 	})

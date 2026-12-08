@@ -16,18 +16,16 @@ package datastore
 
 import (
 	"context"
-	"time"
-
-	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 )
 
 // DataStore is the main interface that all providers must implement
 type DataStore interface {
-	// Maintenance Events (CSP Health Monitor)
-	MaintenanceEventStore() MaintenanceEventStore
-
 	// Health Events (Platform Connectors, Fault Quarantine, etc.)
 	HealthEventStore() HealthEventStore
+
+	// NodeStore returns the NodeStore of consumer (ADR-067). Each call returns a new store with its own watch,
+	// so a consumer calls it once.
+	NodeStore(consumer Consumer) NodeStore
 
 	// Connection management
 	Ping(ctx context.Context) error
@@ -37,56 +35,18 @@ type DataStore interface {
 	Provider() DataStoreProvider
 }
 
-// MaintenanceEventStore handles CSP maintenance events
-type MaintenanceEventStore interface {
-	UpsertMaintenanceEvent(ctx context.Context, event *model.MaintenanceEvent) error
-	FindEventsToTriggerQuarantine(ctx context.Context, triggerTimeLimit time.Duration) ([]model.MaintenanceEvent, error)
-	FindEventsToTriggerHealthy(ctx context.Context, healthyDelay time.Duration) ([]model.MaintenanceEvent, error)
-	UpdateEventStatus(ctx context.Context, eventID string, newStatus model.InternalStatus) error
-	GetLastProcessedEventTimestampByCSP(
-		ctx context.Context,
-		clusterName string,
-		cspType model.CSP,
-		cspNameForLog string,
-	) (timestamp time.Time, found bool, err error)
-	FindLatestActiveEventByNodeAndType(
-		ctx context.Context,
-		nodeName string,
-		maintenanceType model.MaintenanceType,
-		statuses []model.InternalStatus,
-	) (*model.MaintenanceEvent, bool, error)
-	FindLatestOngoingEventByNode(ctx context.Context, nodeName string) (*model.MaintenanceEvent, bool, error)
-	FindActiveEventsByStatuses(ctx context.Context, csp model.CSP, statuses []string) ([]model.MaintenanceEvent, error)
-}
-
 // HealthEventStore handles platform health events
 type HealthEventStore interface {
 	// Core event operations
 	UpdateHealthEventStatus(ctx context.Context, id string, status HealthEventStatus) error
-	UpdateHealthEventStatusByNode(ctx context.Context, nodeName string, status HealthEventStatus) error
-
-	// Query operations
-	FindHealthEventsByNode(ctx context.Context, nodeName string) ([]HealthEventWithStatus, error)
-	FindHealthEventsByFilter(ctx context.Context, filter map[string]any) ([]HealthEventWithStatus, error)
-	FindHealthEventsByStatus(ctx context.Context, status Status) ([]HealthEventWithStatus, error)
 
 	// Query builder operations (database-agnostic)
 	// MongoDB: converts builder to map and uses existing code
 	// PostgreSQL: converts builder to SQL and uses native queries
 	FindHealthEventsByQuery(ctx context.Context, builder QueryBuilder) ([]HealthEventWithStatus, error)
-	UpdateHealthEventsByQuery(ctx context.Context, queryBuilder QueryBuilder, updateBuilder UpdateBuilder) error
-
-	// Convenience methods for common operations
-	UpdateNodeQuarantineStatus(ctx context.Context, eventID string, status Status, spanID string) error
-	UpdatePodEvictionStatus(ctx context.Context, eventID string, status OperationStatus) error
-	UpdateRemediationStatus(ctx context.Context, eventID string, status any) error
 
 	// Writes a service's span ID into the span_ids map for trace context propagation.
 	UpdateSpanID(ctx context.Context, id string, serviceName string, spanID string) error
-
-	// Node drain specific operations
-	CheckIfNodeAlreadyDrained(ctx context.Context, nodeName string) (bool, error)
-	FindLatestEventForNode(ctx context.Context, nodeName string) (*HealthEventWithStatus, error)
 
 	// FindLatestHealthEventByQuery returns the single most recent (by createdAt) event
 	// matching the query, or nil if none match. It pushes the sort+limit to the
@@ -121,6 +81,12 @@ type UpdateBuilder interface {
 type ChangeStreamWatcher interface {
 	Events() <-chan EventWithToken
 	Start(ctx context.Context)
+	// MarkProcessed cumulatively acknowledges the earliest tracked pending delivery matching token
+	// and every delivery before it, including entries summarized after pending-state eviction.
+	// Callers must resolve that whole delivery prefix first.
+	// Concurrent processors must acknowledge a contiguous completion watermark, not each
+	// out-of-order completion. PostgreSQL empty or unknown tokens certify no deliveries;
+	// empty-token fallback is provider-specific and must not be used to acknowledge work.
 	MarkProcessed(ctx context.Context, token []byte) error
 	Close(ctx context.Context) error
 }
@@ -128,5 +94,4 @@ type ChangeStreamWatcher interface {
 // DataStoreFactory creates datastore instances
 type DataStoreFactory interface {
 	NewDataStore(ctx context.Context, config DataStoreConfig) (DataStore, error)
-	SupportedProviders() []DataStoreProvider
 }

@@ -15,6 +15,9 @@
 package benchmark
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -54,6 +57,28 @@ NCCL INFO Destroying communicator
 #  Rank  1 Group  0 Pid 12 on test device  1 NVIDIA A100
 		268435456		67108864		float		sum		-1		2374.1		113.07		197.87		0
 `
+	// sampleNCCLTests221 follows the format strings of nccl-tests v2.21.1 (src/util.cu): the
+	// device field of the rank line has a full PCI bus ID, and each result row has the
+	// out-of-place and the in-place columns.
+	sampleNCCLTests221 = `# nccl-tests version 2.21.1 nccl-headers=23102 nccl-library=23102
+#  Rank  0 Group  0 Pid     12 on       test device  0 [0000:1b:00] NVIDIA B200
+#  Rank  1 Group  0 Pid     12 on       test device  1 [0000:43:00] NVIDIA B200
+#
+#                                                              out-of-place                       in-place
+#       size         count      type   redop    root     time   algbw   busbw  #wrong     time   algbw   busbw  #wrong
+#        (B)    (elements)                               (us)  (GB/s)  (GB/s)             (us)  (GB/s)  (GB/s)
+   268435456      67108864     float     sum      -1   2374.1  113.07  197.87       0   2370.4  113.25  198.18       0
+`
+	// sampleInterleavedNCCLLog is real all_reduce_perf stdout with NCCL_DEBUG=INFO logging to
+	// stdout: nccl-tests prints the row up to the root column, NCCL logs during the
+	// collective, and the timing columns follow on a later line.
+	sampleInterleavedNCCLLog = `#  Rank  0 Group  0 Pid      1 on       test device  0 [0001:00:01] NVIDIA H100 80GB HBM3
+#  Rank  1 Group  0 Pid      1 on       test device  1 [0001:00:04] NVIDIA H100 80GB HBM3
+   268435456      67108864     float     sum      -1test:1:1 [1] NCCL INFO Symmetric VA size=80GB
+test:1:1 [0] NCCL INFO Symmetric VA size=80GB
+test:1:78 [0] NCCL INFO Channel 00/0 : 0[0] -> 1[1] via P2P/direct pointer
+   893.64  300.38  300.38       0   893.68  300.37  300.37       0
+`
 )
 
 func TestParseOutput(t *testing.T) {
@@ -73,6 +98,7 @@ func TestParseOutput(t *testing.T) {
 		{"with NCCL_DEBUG", sampleWithNCCLDebug, 256, 2, 113.07, 197.87, false, ""},
 		{"single GPU", sample1GPU, 256, 1, 268.44, 0.00, false, ""},
 		{"whitespace/tabs", sampleWithTabs, 256, 2, 113.07, 197.87, false, ""},
+		{"nccl-tests v2.21.1 format", sampleNCCLTests221, 256, 2, 113.07, 197.87, false, ""},
 		// Error cases
 		{"empty output", "", 256, 0, 0, 0, true, "could not determine number of GPUs"},
 		{"wrong size", sample8GPU, 128, 0, 0, 0, true, "could not find results for size"},
@@ -81,6 +107,7 @@ func TestParseOutput(t *testing.T) {
 		{"too few fields", "#  Rank  0 Group  0 Pid 12 on test\n268435456 67108864 float\n", 256, 0, 0, 0, true, "could not find results"},
 		{"invalid algbw", "#  Rank  0 Group  0 Pid 12 on test\n268435456 67108864 float sum -1 2374.1 xxx 197.87 0\n", 256, 0, 0, 0, true, "failed to parse algbw"},
 		{"invalid busbw", "#  Rank  0 Group  0 Pid 12 on test\n268435456 67108864 float sum -1 2374.1 113.07 BAD 0\n", 256, 0, 0, 0, true, "failed to parse busbw"},
+		{"NCCL log interleaved into the row", sampleInterleavedNCCLLog, 256, 0, 0, 0, true, "failed to parse algbw"},
 	}
 
 	for _, tt := range tests {
@@ -178,5 +205,43 @@ func TestExtractBandwidth(t *testing.T) {
 				t.Errorf("busbw = %v, want %v", busbw, tt.wantBusbw)
 			}
 		})
+	}
+}
+
+// fakeAllReducePerf mimics all_reduce_perf with NCCL_DEBUG=INFO: it prints the result row up to
+// the root column, NCCL logs during the collective to NCCL_DEBUG_FILE (stdout when unset), and
+// then it prints the timing columns.
+const fakeAllReducePerf = `#!/bin/sh
+nccl_log() {
+	if [ "$NCCL_DEBUG_FILE" = /dev/stderr ]; then echo "$1" >&2; else echo "$1"; fi
+}
+echo "#  Rank  0 Group  0 Pid      1 on       test device  0 [0001:00:01] NVIDIA H100 80GB HBM3"
+echo "#  Rank  1 Group  0 Pid      1 on       test device  1 [0001:00:04] NVIDIA H100 80GB HBM3"
+printf '   268435456      67108864     float     sum      -1'
+nccl_log "test:1:1 [1] NCCL INFO Symmetric VA size=80GB"
+echo "   893.64  300.38  300.38       0   893.68  300.37  300.37       0"
+`
+
+func TestRunKeepsNCCLLogOutOfResults(t *testing.T) {
+	// An inherited NCCL_DEBUG_FILE must not send NCCL's log back into stdout.
+	t.Setenv("NCCL_DEBUG_FILE", "/dev/stdout")
+
+	binary := filepath.Join(t.TempDir(), "all_reduce_perf")
+	if err := os.WriteFile(binary, []byte(fakeAllReducePerf), 0o755); err != nil {
+		t.Fatalf("failed to write fake binary: %v", err)
+	}
+
+	result, err := NewRunner(binary).Run(context.Background(), 2, 256)
+	if err != nil {
+		t.Fatalf("Run() error: %v", err)
+	}
+	if result.NumGPUs != 2 {
+		t.Errorf("NumGPUs = %d, want 2", result.NumGPUs)
+	}
+	if result.BusBandwidthGbps != 300.38 {
+		t.Errorf("BusBW = %v, want 300.38", result.BusBandwidthGbps)
+	}
+	if strings.Contains(result.RawOutput, "NCCL INFO") {
+		t.Errorf("NCCL log reached stdout:\n%s", result.RawOutput)
 	}
 }

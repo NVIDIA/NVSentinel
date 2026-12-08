@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	sigsyaml "sigs.k8s.io/yaml"
 
+	annotationutil "github.com/nvidia/nvsentinel/commons/pkg/annotation"
 	"github.com/nvidia/nvsentinel/lifecycle-manager/api/v1alpha1"
 	"github.com/nvidia/nvsentinel/lifecycle-manager/pkg/config"
 	"github.com/nvidia/nvsentinel/lifecycle-manager/pkg/metrics"
@@ -411,9 +412,9 @@ func checkNodeValidationState(ctx context.Context, vrName string, nodeNames []st
 			continue
 		}
 
-		entries, err := parseSessionAnnotation(node.Annotations[annotationValidationSession])
+		entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
 		Expect(err).NotTo(HaveOccurred())
-		var found *sessionEntry
+		var found *annotationutil.ValidationSessionEntry
 		for i := range entries {
 			if entries[i].Name == vrName {
 				found = &entries[i]
@@ -937,7 +938,7 @@ var _ = Describe("ValidationRequest Controller", func() {
 			reconcileForIterations(ctx, r, req, 2)
 
 			node := getNode(ctx, nodeName)
-			entries, err := parseSessionAnnotation(node.Annotations[annotationValidationSession])
+			entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
 			Expect(err).NotTo(HaveOccurred())
 			Expect(entries).To(HaveLen(1))
 			Expect(entries[0].Name).To(Equal(vrName))
@@ -962,7 +963,7 @@ var _ = Describe("ValidationRequest Controller", func() {
 
 			for _, nodeName := range []string{node1, node2} {
 				node := getNode(ctx, nodeName)
-				entries, err := parseSessionAnnotation(node.Annotations[annotationValidationSession])
+				entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
 				Expect(err).NotTo(HaveOccurred())
 				Expect(entries).To(HaveLen(1))
 				Expect(entries[0].Name).To(Equal(vrName))
@@ -1608,13 +1609,19 @@ var _ = Describe("ValidationRequest Controller", func() {
 			firstObjectName := vr.Status.TestGroups[0].Attempts[0].ObjectName
 
 			Expect(updateObjectStatusForAllTestGroups(ctx, &vr, testFailedCondType)).To(Succeed())
-			vr = reconcileUntilPhase(ctx, r, req, v1alpha1.PhaseRunning, 5)
-			Expect(vr.Status.TestGroups[0].Attempts).To(HaveLen(2))
+			vr = reconcileForIterations(ctx, r, req, 1)
+			Expect(vr.Status.TestGroups[0].Phase).To(Equal(v1alpha1.PhasePending))
+			Expect(vr.Status.TestGroups[0].Attempts).To(HaveLen(1))
+			Expect(vr.Status.TestGroups[0].Attempts[0].Phase).To(Equal(v1alpha1.PhaseFailed))
 
 			u := &unstructured.Unstructured{}
 			u.SetGroupVersionKind(testJobGVK)
 			err := k8sClient.Get(ctx, types.NamespacedName{Name: firstObjectName, Namespace: testNamespace}, u)
 			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+			vr = reconcileForIterations(ctx, r, req, 1)
+			Expect(vr.Status.TestGroups[0].Phase).To(Equal(v1alpha1.PhaseRunning))
+			Expect(vr.Status.TestGroups[0].Attempts).To(HaveLen(2))
 		})
 
 		It("fails the attempt with TestTimeout", func() {
@@ -1987,7 +1994,7 @@ var _ = Describe("ValidationRequest Controller", func() {
 			reconcileUntilPhase(ctx, rB, reqB, v1alpha1.PhaseSucceeded, 10)
 
 			node := getNode(ctx, nodeName)
-			Expect(node.Annotations[annotationValidationSession]).To(BeEmpty())
+			Expect(node.Annotations[annotationutil.ValidationSessionKey]).To(BeEmpty())
 		})
 
 		It("leaves the failed request session entry when the succeeding request targets different tests", func() {
@@ -2015,9 +2022,9 @@ var _ = Describe("ValidationRequest Controller", func() {
 			reconcileUntilPhase(ctx, rB, reqB, v1alpha1.PhaseSucceeded, 10)
 
 			node := getNode(ctx, nodeName)
-			entries, err := parseSessionAnnotation(node.Annotations[annotationValidationSession])
+			entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
 			Expect(err).NotTo(HaveOccurred())
-			var vrAEntry *sessionEntry
+			var vrAEntry *annotationutil.ValidationSessionEntry
 			for i := range entries {
 				if entries[i].Name == vrA {
 					vrAEntry = &entries[i]
@@ -2058,9 +2065,9 @@ var _ = Describe("ValidationRequest Controller", func() {
 			reconcileUntilPhase(ctx, rB, reqB, v1alpha1.PhaseSucceeded, 10)
 
 			node := getNode(ctx, nodeName)
-			entries, err := parseSessionAnnotation(node.Annotations[annotationValidationSession])
+			entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
 			Expect(err).NotTo(HaveOccurred())
-			var vrAEntry *sessionEntry
+			var vrAEntry *annotationutil.ValidationSessionEntry
 			for i := range entries {
 				if entries[i].Name == vrA {
 					vrAEntry = &entries[i]
@@ -2084,7 +2091,7 @@ var _ = Describe("ValidationRequest Controller", func() {
 			reconcileForIterations(ctx, rB, reqB, 2)
 
 			node := getNode(ctx, nodeName)
-			entries, err := parseSessionAnnotation(node.Annotations[annotationValidationSession])
+			entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
 			Expect(err).NotTo(HaveOccurred())
 			names := make([]string, len(entries))
 			for i, e := range entries {
@@ -2122,7 +2129,7 @@ var _ = Describe("ValidationRequest Controller", func() {
 			reconcileUntilPhase(ctx, r, req, v1alpha1.PhaseFailed, 10)
 
 			node := getNode(ctx, nodeName)
-			entries, err := parseSessionAnnotation(node.Annotations[annotationValidationSession])
+			entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
 			Expect(err).NotTo(HaveOccurred())
 			Expect(entries).To(HaveLen(1))
 			Expect(entries[0].Failed).To(BeTrue())
@@ -2132,7 +2139,7 @@ var _ = Describe("ValidationRequest Controller", func() {
 			reconcileForIterations(ctx, r, req, 1)
 
 			node = getNode(ctx, nodeName)
-			Expect(node.Annotations[annotationValidationSession]).To(BeEmpty())
+			Expect(node.Annotations[annotationutil.ValidationSessionKey]).To(BeEmpty())
 		})
 	})
 
@@ -2268,8 +2275,12 @@ var _ = Describe("ValidationRequest Controller", func() {
 				Taints: []v1alpha1.TaintConfig{taintCfg},
 			}
 
-			// The node has no validation-session annotation at all but it's cordoned and tainted for an external reason
-			Expect(k8sClient.Create(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}})).To(Succeed())
+			// The node satisfies the readiness criteria and has no validation-session annotation at all, but it's
+			// cordoned and tainted for an external reason
+			Expect(k8sClient.Create(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+				Name:   nodeName,
+				Labels: map[string]string{"ready": "true"},
+			}})).To(Succeed())
 			DeferCleanup(func() {
 				Expect(client.IgnoreNotFound(
 					k8sClient.Delete(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}))).To(Succeed())
@@ -2284,7 +2295,9 @@ var _ = Describe("ValidationRequest Controller", func() {
 				ObjectMeta: metav1.ObjectMeta{Name: "vr-" + suffix},
 				Spec:       v1alpha1.ValidationRequestSpec{Nodes: []v1alpha1.NodeSpec{{Name: nodeName}}},
 			}
-			Expect(reconciler.releaseNodesFromSuccessfulRequest(ctx, vr, nil)).To(Succeed())
+			violations, err := reconciler.releaseNodesFromSuccessfulRequest(ctx, vr, nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(violations).To(BeEmpty())
 
 			node := getNode(ctx, nodeName)
 			Expect(node.Spec.Unschedulable).To(BeTrue())

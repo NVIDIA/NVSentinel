@@ -16,6 +16,8 @@
 
 import sys
 import os
+from ctypes import c_void_p
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 import pytest
 
@@ -194,6 +196,10 @@ class MockDCGMFields:
     # which test_get_available_fields asserts.
     DCGM_FI_DEV_CLOCKS_EVENT_REASONS = 112
     del DCGM_FI_DEV_FIELD_112
+    DCGM_FI_DEV_UUID = 54
+    del DCGM_FI_DEV_FIELD_54
+    DCGM_FI_DEV_PCI_BUSID = 57
+    del DCGM_FI_DEV_FIELD_57
 
     # Clocks-event reason bits. Not DCGM_FI_DEV_*, so they do not affect that count.
     DCGM_CLOCKS_EVENT_REASON_SW_POWER_CAP = 0x0000000000000004
@@ -224,6 +230,23 @@ class MockDCGMAgent:
     def dcgmServerRun(port, bind_address, connection_type):
         return None
 
+    # The hostengine has no groups other than the ones a test creates.
+    @staticmethod
+    def dcgmGroupGetAllIds(dcgm_handle: object) -> list[int]:
+        return []
+
+    @staticmethod
+    def dcgmFieldGroupGetAll(dcgm_handle: object) -> SimpleNamespace:
+        return SimpleNamespace(numFieldGroups=0, fieldGroups=[])
+
+    @staticmethod
+    def dcgmGroupDestroy(dcgm_handle: object, group_id: c_void_p) -> None:
+        return None
+
+    @staticmethod
+    def dcgmFieldGroupDestroy(dcgm_handle: object, field_group_id: c_void_p) -> None:
+        return None
+
 
 class MockPyDCGM:
     """Mock PyDCGM module for testing."""
@@ -240,6 +263,16 @@ class MockPyDCGM:
         def GetSystem(self):
             return MagicMock()
 
+    class DcgmFieldGroup:
+        def __init__(self, handle=None, name=None, fieldIds=None):
+            self.handle = handle
+            self.name = name
+            self.fieldIds = list(fieldIds or [])
+            self.fieldGroupId = 1
+
+        def Delete(self):
+            pass
+
     class DcgmGroup:
         def __new__(cls, handle=None, groupName=None, groupType=None):
             instance = super().__new__(cls)
@@ -250,6 +283,7 @@ class MockPyDCGM:
             self.groupName = groupName
             self.groupType = groupType
             self.health = MagicMock()
+            self.samples = MagicMock()
 
         def AddEntity(self, entityType, entityId):
             pass

@@ -17,6 +17,7 @@ package drain
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -25,6 +26,10 @@ import (
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 	"github.com/nvidia/nvsentinel/store-client/pkg/query"
 )
+
+// ErrHealthEventNotFound means that a health event is no longer in the datastore, for example because the
+// quarantine of its node outlasted the event retention.
+var ErrHealthEventNotFound = errors.New("health event not found")
 
 /*
 IsNodeDrained returns if the given node is drained based on the current status of HealthEvents. The HealthEvent ID
@@ -49,12 +54,19 @@ the related quarantineHealthEvent annotation.
 - We will always pass no currentPartialEntity, so an event only counts as proof of a full drain if it was not itself
 partially drained — a partially drained event never proves the rest of the node was evicted.
 
-In both contexts, partialDrainEnabled must be the caller's partialDrainEnabled setting. When it is false, no event is
-treated as partially drained.
+In both contexts, the scope of an earlier event comes from its recorded drain decision when it has one. A record
+with no scope is a full drain. A record with a scope is a partial drain of that entity. partialDrainEnabled is used
+only for an event that has no record, such as an event written before node-drainer recorded decisions. When it is
+false, an event with no record is treated as fully drained.
+
+An event that is no longer in the datastore proves nothing. If no other event proves the drain, the returned error
+wraps ErrHealthEventNotFound, so that each caller decides how to treat a drain it cannot check.
 */
 func IsNodeDrained(ctx context.Context, healthEventStore datastore.HealthEventStore, nodeName string,
 	events []*protos.HealthEvent, excludeEventID string, currentPartialEntity *protos.Entity,
 	partialDrainEnabled bool) (bool, error) {
+	var notFoundErr error
+
 	for _, event := range events {
 		if event == nil || len(event.Id) == 0 || event.Id == excludeEventID {
 			continue
@@ -62,6 +74,12 @@ func IsNodeDrained(ctx context.Context, healthEventStore datastore.HealthEventSt
 
 		provesDrained, err := didDrainCompleteForEvent(ctx, healthEventStore, nodeName, event.Id, currentPartialEntity,
 			partialDrainEnabled)
+		if errors.Is(err, ErrHealthEventNotFound) {
+			notFoundErr = err
+
+			continue
+		}
+
 		if err != nil {
 			return false, err
 		}
@@ -71,7 +89,7 @@ func IsNodeDrained(ctx context.Context, healthEventStore datastore.HealthEventSt
 		}
 	}
 
-	return false, nil
+	return false, notFoundErr
 }
 
 func didDrainCompleteForEvent(ctx context.Context, healthEventStore datastore.HealthEventStore, nodeName,
@@ -81,7 +99,7 @@ func didDrainCompleteForEvent(ctx context.Context, healthEventStore datastore.He
 		return false, fmt.Errorf("looking up health event %s for node %s: %w", eventID, nodeName, err)
 	}
 
-	entity, err := PartialDrainEntity(healthEvent, partialDrainEnabled)
+	entity, err := earlierDrainScope(status, healthEvent, partialDrainEnabled)
 	if err != nil {
 		return false, fmt.Errorf("evaluating partial drain entity for health event %s on node %s: %w",
 			eventID, nodeName, err)
@@ -95,6 +113,38 @@ func didDrainCompleteForEvent(ctx context.Context, healthEventStore datastore.He
 	return doesDrainCoverPartialEntity(ctx, drainCompletedForEvent, entity, currentPartialEntity, eventID, nodeName), nil
 }
 
+// preUpgradeEntityTypes is the partial drain rule of the versions that did not record the drain scope: only
+// COMPONENT_RESET got a partial drain, scoped to GPU_UUID. It works out the scope of the events that those
+// versions drained, so it does not follow the configuration. It has no devices, because working out the
+// scope reads only the scoped actions.
+var preUpgradeEntityTypes = model.PartialRemediationEntityTypes{
+	model.GPUUUIDEntityType: {ScopedActions: []string{protos.RecommendedAction_COMPONENT_RESET.String()}},
+}
+
+// earlierDrainScope returns the entity an earlier drain covered, or nil for a drain of the full node.
+// node-drainer records the scope on each event before it drains, so a later change to partialDrainEnabled or
+// to partialRemediationEntityTypes does not rewrite it. An event without a record was drained by a version
+// that did not record the scope and gave partial drains only to COMPONENT_RESET on GPU_UUID, so its scope is
+// derived from preUpgradeEntityTypes.
+func earlierDrainScope(status *datastore.HealthEventWithStatus, healthEvent *protos.HealthEvent,
+	partialDrainEnabled bool) (*protos.Entity, error) {
+	if decision := status.HealthEventStatus.DrainDecision; decision != nil {
+		return scopeEntity(decision.Scope), nil
+	}
+
+	return PartialDrainEntity(healthEvent, partialDrainEnabled, preUpgradeEntityTypes)
+}
+
+// scopeEntity copies a stored scope into the proto entity the coverage check compares.
+// A nil scope is a drain of the full node.
+func scopeEntity(scope *datastore.Entity) *protos.Entity {
+	if scope == nil {
+		return nil
+	}
+
+	return &protos.Entity{EntityType: scope.EntityType, EntityValue: scope.EntityValue}
+}
+
 func getHealthEventFromId(ctx context.Context, healthEventStore datastore.HealthEventStore, nodeName,
 	id string) (*datastore.HealthEventWithStatus, *protos.HealthEvent, error) {
 	q := query.New().Build(query.Eq("_id", id))
@@ -102,6 +152,10 @@ func getHealthEventFromId(ctx context.Context, healthEventStore datastore.Health
 	events, err := healthEventStore.FindHealthEventsByQuery(ctx, q)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to query health events for node %s and event ID %s: %w", nodeName, id, err)
+	}
+
+	if len(events) == 0 {
+		return nil, nil, fmt.Errorf("%w: node %s, event ID %s", ErrHealthEventNotFound, nodeName, id)
 	}
 
 	if len(events) != 1 {
@@ -130,29 +184,34 @@ func getHealthEventFromId(ctx context.Context, healthEventStore datastore.Health
 
 /*
 PartialDrainEntity returns the entity the given HealthEvent's drain is scoped to (a partial
-drain) or nil if it requires a full drain. Recall that a given HealthEvent qualifies
-for a partial drain only if partial drain is enabled (the partialDrainEnabled value in the
-node-drainer Helm chart), its RecommendedAction is COMPONENT_RESET, and it has a supported
-impacted entity, which is configured in pod_device_annotation.go.
+drain) or nil if it requires a full drain. A HealthEvent qualifies for a partial drain only if
+partial drain is enabled (the partialDrainEnabled value in the node-drainer Helm chart) and its
+effective action, including a custom action name, is listed in the scopedActions of an entity type.
+The drain is then scoped to the first entity of the event with that type and a non-empty value.
 
-If partial drain is enabled and the recommended action is COMPONENT_RESET but the given HealthEvent
-does not include a supported entity for partial drain, we will return an error. In all other cases,
-we will proceed with a full drain.
+If the action is scoped but the given HealthEvent has no such entity, we will return an error and the
+drain is retried. In all other cases, we will proceed with a full drain.
 */
-func PartialDrainEntity(healthEvent *protos.HealthEvent, partialDrainEnabled bool) (*protos.Entity, error) {
-	if !partialDrainEnabled || healthEvent.RecommendedAction != protos.RecommendedAction_COMPONENT_RESET {
+func PartialDrainEntity(healthEvent *protos.HealthEvent, partialDrainEnabled bool,
+	entityTypes model.PartialRemediationEntityTypes) (*protos.Entity, error) {
+	if !partialDrainEnabled {
+		return nil, nil
+	}
+
+	entityType, scoped := entityTypes.EntityTypeForAction(model.GetEffectiveActionName(healthEvent))
+	if !scoped {
 		return nil, nil
 	}
 
 	for _, entity := range healthEvent.GetEntitiesImpacted() {
-		_, supportedEntity := model.EntityTypeToResourceNames[entity.EntityType]
-		if supportedEntity && len(entity.EntityValue) != 0 {
+		if entity.EntityType == entityType && len(entity.EntityValue) != 0 {
 			return entity, nil
 		}
 	}
 
-	return nil, fmt.Errorf("no supported entities for a partial drain found in health event for node: %s",
-		healthEvent.NodeName)
+	return nil, fmt.Errorf("no supported entities for a partial drain found in health event for node: %s; "+
+		"action %s is scoped to entity type %s", healthEvent.NodeName, model.GetEffectiveActionName(healthEvent),
+		entityType)
 }
 
 func doesDrainCoverPartialEntity(ctx context.Context, drainCompleted bool, partialEntity,

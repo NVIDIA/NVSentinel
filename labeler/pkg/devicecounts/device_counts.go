@@ -16,6 +16,7 @@ package devicecounts
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -26,6 +27,7 @@ import (
 	"cel.dev/cel-go/common/types"
 	"cel.dev/cel-go/common/types/ref"
 	"cel.dev/cel-go/common/types/traits"
+	"cel.dev/cel-go/ext"
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -34,6 +36,10 @@ import (
 	"github.com/nvidia/nvsentinel/labeler/pkg/metrics"
 )
 
+// errNoCount reports a negative currentExpression result. A source without a
+// ResourceSliceDriver returns it, for example -1, to say that it does not apply.
+var errNoCount = errors.New("currentExpression returned a negative count")
+
 // Config controls expected device-count label reconciliation.
 type Config struct {
 	Enabled bool          `toml:"enabled"`
@@ -41,6 +47,9 @@ type Config struct {
 }
 
 // ClassConfig describes one device-count class, such as GPU or NIC counts.
+//
+// A class either sets CurrentExpression and GroupingLabels directly, or lists
+// Sources. With Sources, each node uses the first source that is available on it.
 type ClassConfig struct {
 	Name                   string                  `toml:"name"`
 	Enabled                bool                    `toml:"enabled"`
@@ -48,6 +57,20 @@ type ClassConfig struct {
 	GroupingLabels         []string                `toml:"groupingLabels"`
 	ExpectedCountOverrides []ExpectedCountOverride `toml:"expectedCountOverrides"`
 	CurrentExpression      string                  `toml:"currentExpression"`
+	Sources                []SourceConfig          `toml:"sources"`
+}
+
+// SourceConfig describes one way to count a class's devices on a node.
+type SourceConfig struct {
+	Name string `toml:"name"`
+	// ResourceSliceDriver makes the source available only on nodes that have
+	// ResourceSlices from this driver, and limits resourceSlices to them.
+	ResourceSliceDriver string   `toml:"resourceSliceDriver"`
+	GroupingLabels      []string `toml:"groupingLabels"`
+	CurrentExpression   string   `toml:"currentExpression"`
+	// GroupingExpression returns a list of strings, such as device models, that
+	// further partitions nodes for expected-count learning.
+	GroupingExpression string `toml:"groupingExpression"`
 }
 
 // Labels contains the current and expected node labels managed for a class.
@@ -66,23 +89,34 @@ type ExpectedCountOverride struct {
 type Manager struct {
 	classes          []compiledClass
 	managedLabelKeys map[string]struct{}
+
+	// learned remembers each partition's expected count between
+	// reconciliations, so that a node event does not have to read every node
+	// in the partition again. See learnedCounts.
+	learned *learnedCounts
 }
 
 type compiledClass struct {
 	ClassConfig
 	program cel.Program
+	sources []compiledSource
 }
 
-// ReconcileCache caches peer observations while one or more target nodes are reconciled.
-// Create a new cache whenever the peer-node or ResourceSlice snapshot may have changed.
-// A cache is used sequentially and discarded after its target nodes are reconciled;
-// it is not safe for concurrent use.
+type compiledSource struct {
+	SourceConfig
+	className       string
+	currentProgram  cel.Program
+	groupingProgram cel.Program
+}
+
+// ReconcileCache holds what one or more reconciliations need to work out device
+// counts: how to find the other nodes and how to look up a node's
+// ResourceSlices. It keeps no results between reconciliations, so the startup
+// sweep never counts a node from data read earlier in the sweep.
 //
-// During a fleet reconciliation, the cache ensures each node's ResourceSlices
-// are loaded once, each class/peer CEL expression is evaluated once, and each
-// class/partition maximum is learned once. Combined with the node-name informer
-// index, ResourceSlice processing scales with the N nodes and their K slices
-// (O(N*K)) instead of repeating peer-wide store scans for every target node.
+// Partition expected counts are not kept here. The manager remembers them
+// across reconciliations in learnedCounts, which always has the latest value,
+// so every target in a fleet sweep shares one full read of each partition.
 type ReconcileCache struct {
 	manager *Manager
 
@@ -90,27 +124,17 @@ type ReconcileCache struct {
 	// expected count for each class and hardware partition.
 	peerNodes []*corev1.Node
 
-	// loadResourceSlicesForNode performs the indexed informer lookup when a node is
-	// first observed by this cache.
+	// listPeerNodes, when set, is used instead of peerNodes and is called each
+	// time a partition has to be read in full. Most node events find the
+	// partition's expected count already learned, so they never list the nodes.
+	listPeerNodes func() []*corev1.Node
+
+	// loadResourceSlicesForNode performs the indexed informer lookup of a node's
+	// ResourceSlices.
 	loadResourceSlicesForNode func(*corev1.Node) []*resourcev1.ResourceSlice
-
-	// resourceSlices memoizes loadResourceSlicesForNode results by node name. A
-	// nil result is cached as well, preventing repeated lookups for a missing source.
-	resourceSlices map[string][]*resourcev1.ResourceSlice
-
-	// peerCurrentCounts maps a class-and-node key to the current device count
-	// obtained by evaluating that class's CEL program for that peer. The value
-	// also records whether evaluation was impossible because its ResourceSlices
-	// were missing or because CEL returned an error. expectedDeviceCountForPartition
-	// uses this map to avoid reevaluating the same class/peer pair while the cache lives.
-	peerCurrentCounts map[peerCurrentCountKey]cachedCurrentCount
-
-	// partitionExpected memoizes the maximum count learned from all peers in a
-	// class/partition pair, allowing every target in that partition to reuse it.
-	partitionExpected map[partitionExpectedKey]int
 }
 
-// peerCurrentCountKey identifies one peer observation within a ReconcileCache.
+// peerCurrentCountKey identifies one node of one class in learnedCounts.
 //
 // classIndex is the position in Manager.classes (the compiled, enabled classes),
 // not the position in the original configuration. Including it prevents two
@@ -123,30 +147,37 @@ type peerCurrentCountKey struct {
 }
 
 // partitionExpectedKey identifies the learned expected count shared by one
-// class and one hardware partition within a ReconcileCache.
+// class and one hardware partition in learnedCounts.
 //
-// partitionKey is produced by compiledClass.partitionKey. It is "default" when
-// no grouping labels are configured, or a value such as
+// partitionKey is countObservation.partitionKey. For a class without sources it
+// is "default" when no grouping labels are configured, or a value such as
 // "node.kubernetes.io/instance-type=p5|nvidia.com/gpu.product=H100" otherwise.
+// For a class with sources it starts with the source name, for example
+// "source=dra|node.kubernetes.io/instance-type=p5|hardware=NVIDIA H100 80GB HBM3".
 // The class index keeps equal partition strings from different classes separate.
 type partitionExpectedKey struct {
 	classIndex   int
 	partitionKey string
 }
 
-// cachedCurrentCount records the result of evaluating one class for one peer.
+// countObservation records the result of evaluating one class for one node.
 //
 // Exactly one result state is meaningful:
-//   - missingSource is true when a ResourceSlice-backed class has no slices;
+//   - missingSource is true when no count source is available on the node;
 //   - err is non-nil when CEL evaluation failed; or
 //   - count is valid when missingSource is false and err is nil.
 //
-// Failed and missing-source observations are cached too, so every peer is
-// inspected at most once per class during a ReconcileCache's lifetime.
-type cachedCurrentCount struct {
+// partitionKey is meaningful only when hasPartition is true. A node without a
+// partition learns its expected count only from itself and is never a peer.
+// For a class without sources, the partition comes from node labels alone and
+// is known even when the count is not.
+type countObservation struct {
 	count         int
 	missingSource bool
 	err           error
+	source        *compiledSource
+	partitionKey  string
+	hasPartition  bool
 }
 
 // LoadConfig loads expected device-count TOML configuration from a file.
@@ -173,6 +204,7 @@ func NewManager(config Config) (*Manager, error) {
 
 	manager := &Manager{
 		managedLabelKeys: map[string]struct{}{},
+		learned:          newLearnedCounts(),
 	}
 
 	for i, classConfig := range config.Classes {
@@ -207,7 +239,7 @@ func (m *Manager) RequiresResourceSlices() bool {
 	}
 
 	for _, class := range m.classes {
-		if class.referencesResourceSlices() {
+		if class.requiresResourceSlices() {
 			return true
 		}
 	}
@@ -218,6 +250,18 @@ func (m *Manager) RequiresResourceSlices() bool {
 // ClassCount returns the number of compiled device-count classes.
 func (m *Manager) ClassCount() int {
 	return len(m.classes)
+}
+
+// ForgetNode forgets a deleted node, so that its count no longer raises the
+// expected count of the partition it was in.
+func (m *Manager) ForgetNode(nodeName string) {
+	if !m.Enabled() {
+		return
+	}
+
+	for classIndex := range m.classes {
+		m.learned.removeNode(classIndex, nodeName)
+	}
 }
 
 // CalculateAndSetDeviceCountLabels evaluates all enabled classes and writes
@@ -241,10 +285,19 @@ func (m *Manager) NewReconcileCache(
 		manager:                   m,
 		peerNodes:                 peerNodes,
 		loadResourceSlicesForNode: loadResourceSlicesForNode,
-		resourceSlices:            make(map[string][]*resourcev1.ResourceSlice),
-		peerCurrentCounts:         make(map[peerCurrentCountKey]cachedCurrentCount),
-		partitionExpected:         make(map[partitionExpectedKey]int),
 	}
+}
+
+// NewLazyReconcileCache creates a scoped cache that calls listPeerNodes only if a
+// partition has to be read in full.
+func (m *Manager) NewLazyReconcileCache(
+	listPeerNodes func() []*corev1.Node,
+	loadResourceSlicesForNode func(*corev1.Node) []*resourcev1.ResourceSlice,
+) *ReconcileCache {
+	cache := m.NewReconcileCache(nil, loadResourceSlicesForNode)
+	cache.listPeerNodes = listPeerNodes
+
+	return cache
 }
 
 // CalculateAndSetDeviceCountLabels evaluates all enabled classes using cached
@@ -259,35 +312,35 @@ func (p *ReconcileCache) CalculateAndSetDeviceCountLabels(ctx context.Context, n
 	}
 
 	needsUpdate := false
-	resourceSlices := p.cachedResourceSlicesForNode(node)
+	resourceSlices := p.resourceSlicesForNode(node)
 
 	for classIndex, class := range p.manager.classes {
-		// Do not turn a missing DRA source into current=0. A ResourceSlice-based
-		// expression should wait until at least one associated slice exists.
-		if class.referencesResourceSlices() && len(resourceSlices) == 0 {
-			metrics.DeviceCountSkippedUpdates.WithLabelValues(class.Name, metrics.SkipReasonMissingSource).Inc()
-			slog.Warn("Skipping device count label update because no ResourceSlices are associated with the node",
-				"node", node.Name, "class", class.Name)
+		observation := p.manager.observe(ctx, class, node, resourceSlices)
+		recordDeviceCountSource(class, node.Name, observation)
 
+		if p.manager.skipUncountedNode(classIndex, class, node, observation) {
 			continue
 		}
 
-		current, err := p.manager.evaluateCurrent(ctx, class, node, resourceSlices)
-		if err != nil {
-			metrics.DeviceCountSkippedUpdates.WithLabelValues(class.Name, metrics.SkipReasonEvaluationError).Inc()
-			slog.Warn("Skipping device count label update after current count evaluation failed",
-				"node", node.Name, "class", class.Name, "error", err)
+		current := observation.count
 
-			continue
-		}
+		// Remember the node's own latest count before looking up its partition.
+		// If the node used to have the partition's highest count and now reports
+		// less, the partition becomes unknown and is read again, so the node does
+		// not get its own old count back.
+		p.manager.rememberNodeCount(classIndex, node.Name, observation,
+			maxCountLabel(current, node.Labels[class.Labels.Expected]))
 
-		expected := p.expectedDeviceCount(ctx, classIndex, class, node, current)
+		expected := p.expectedDeviceCount(ctx, classIndex, class, node, observation)
+		p.manager.rememberNodeCount(classIndex, node.Name, observation, max(expected, current))
 		currentValue := strconv.Itoa(current)
 		expectedValue := strconv.Itoa(expected)
-		partitionKey := class.partitionKey(node)
 
 		metrics.CurrentDeviceCount.WithLabelValues(node.Name, class.Name).Set(float64(current))
-		metrics.ExpectedDeviceCount.WithLabelValues(class.Name, partitionKey).Set(float64(expected))
+
+		if observation.hasPartition {
+			metrics.ExpectedDeviceCount.WithLabelValues(class.Name, observation.partitionKey).Set(float64(expected))
+		}
 
 		if node.Labels[class.Labels.Current] != currentValue {
 			node.Labels[class.Labels.Current] = currentValue
@@ -370,10 +423,12 @@ func resourceListToStringMap(rl corev1.ResourceList) map[string]string {
 
 func newDeviceCountCELEnv() (*cel.Env, error) {
 	// Keep the CEL surface intentionally small: expressions can only inspect
-	// the reconciled node, that node's associated ResourceSlices, and sum lists.
+	// the reconciled node and that node's associated ResourceSlices, sum lists,
+	// and use the cel-go list helpers such as flatten.
 	return cel.NewEnv(
 		cel.Variable("node", cel.DynType),
 		cel.Variable("resourceSlices", cel.ListType(cel.DynType)),
+		ext.Lists(),
 		cel.Function("sum",
 			cel.Overload("sum_list_int",
 				[]*cel.Type{cel.ListType(cel.IntType)},
@@ -397,30 +452,127 @@ func compileDeviceCountClass(
 		return compiledClass{}, false, fmt.Errorf("validate device-count class: %w", err)
 	}
 
-	ast, issues := env.Compile(classConfig.CurrentExpression)
-	if issues != nil && issues.Err() != nil {
-		return compiledClass{}, false, fmt.Errorf(
-			"expectedDeviceCounts.classes[%d] (%s): compile currentExpression: %w",
-			index, classConfig.Name, issues.Err())
+	prefix := fmt.Sprintf("expectedDeviceCounts.classes[%d] (%s)", index, classConfig.Name)
+
+	if len(classConfig.Sources) > 0 {
+		sources, err := compileDeviceCountSources(env, prefix, classConfig)
+		if err != nil {
+			return compiledClass{}, false, fmt.Errorf("compile sources: %w", err)
+		}
+
+		return compiledClass{
+			ClassConfig: classConfig,
+			sources:     sources,
+		}, true, nil
 	}
 
-	if ast.OutputType() != cel.IntType && ast.OutputType() != cel.DynType {
-		return compiledClass{}, false, fmt.Errorf(
-			"expectedDeviceCounts.classes[%d] (%s): currentExpression must return int, got %s",
-			index, classConfig.Name, ast.OutputType())
-	}
-
-	program, err := env.Program(ast)
+	program, err := compileExpression(env, prefix, "currentExpression", classConfig.CurrentExpression,
+		isCountType, "int")
 	if err != nil {
-		return compiledClass{}, false, fmt.Errorf(
-			"expectedDeviceCounts.classes[%d] (%s): create CEL program: %w",
-			index, classConfig.Name, err)
+		return compiledClass{}, false, fmt.Errorf("compile class expression: %w", err)
 	}
 
 	return compiledClass{
 		ClassConfig: classConfig,
 		program:     program,
 	}, true, nil
+}
+
+func compileDeviceCountSources(env *cel.Env, classPrefix string, classConfig ClassConfig) ([]compiledSource, error) {
+	sources := make([]compiledSource, 0, len(classConfig.Sources))
+	names := map[string]struct{}{}
+
+	for j, sourceConfig := range classConfig.Sources {
+		prefix := fmt.Sprintf("%s.sources[%d] (%s)", classPrefix, j, sourceConfig.Name)
+
+		if err := validateDeviceCountSourceConfig(prefix, sourceConfig, names); err != nil {
+			return nil, fmt.Errorf("validate source: %w", err)
+		}
+
+		names[sourceConfig.Name] = struct{}{}
+
+		currentProgram, err := compileExpression(env, prefix, "currentExpression",
+			sourceConfig.CurrentExpression, isCountType, "int")
+		if err != nil {
+			return nil, fmt.Errorf("compile source current expression: %w", err)
+		}
+
+		source := compiledSource{
+			SourceConfig:   sourceConfig,
+			className:      classConfig.Name,
+			currentProgram: currentProgram,
+		}
+
+		if strings.TrimSpace(sourceConfig.GroupingExpression) != "" {
+			source.groupingProgram, err = compileExpression(env, prefix, "groupingExpression",
+				sourceConfig.GroupingExpression, isGroupingType, "list<string>")
+			if err != nil {
+				return nil, fmt.Errorf("compile source grouping expression: %w", err)
+			}
+		}
+
+		sources = append(sources, source)
+	}
+
+	return sources, nil
+}
+
+func validateDeviceCountSourceConfig(prefix string, sourceConfig SourceConfig, names map[string]struct{}) error {
+	if sourceConfig.Name == "" {
+		return fmt.Errorf("%s: name is required", prefix)
+	}
+
+	if _, ok := names[sourceConfig.Name]; ok {
+		return fmt.Errorf("%s: source names must be unique within a class", prefix)
+	}
+
+	if strings.TrimSpace(sourceConfig.CurrentExpression) == "" {
+		return fmt.Errorf("%s: currentExpression is required", prefix)
+	}
+
+	return nil
+}
+
+func compileExpression(
+	env *cel.Env,
+	prefix, field, expression string,
+	allowed func(*cel.Type) bool,
+	want string,
+) (cel.Program, error) {
+	ast, issues := env.Compile(expression)
+	if issues != nil && issues.Err() != nil {
+		return nil, fmt.Errorf("%s: compile %s: %w", prefix, field, issues.Err())
+	}
+
+	if !allowed(ast.OutputType()) {
+		return nil, fmt.Errorf("%s: %s must return %s, got %s", prefix, field, want, ast.OutputType())
+	}
+
+	program, err := env.Program(ast)
+	if err != nil {
+		return nil, fmt.Errorf("%s: create CEL program: %w", prefix, err)
+	}
+
+	return program, nil
+}
+
+func isCountType(outputType *cel.Type) bool {
+	return outputType == cel.IntType || outputType == cel.DynType
+}
+
+func isGroupingType(outputType *cel.Type) bool {
+	if outputType.Kind() == types.DynKind {
+		return true
+	}
+
+	if outputType.Kind() != types.ListKind || len(outputType.Parameters()) != 1 {
+		return false
+	}
+
+	// Element types that CEL cannot infer, such as values read from ResourceSlices, are dyn.
+	element := outputType.Parameters()[0].Kind()
+
+	return element == types.StringKind || element == types.DynKind
 }
 
 func validateDeviceCountClassConfig(index int, classConfig ClassConfig) error {
@@ -434,10 +586,8 @@ func validateDeviceCountClassConfig(index int, classConfig ClassConfig) error {
 			index, classConfig.Name)
 	}
 
-	if strings.TrimSpace(classConfig.CurrentExpression) == "" {
-		return fmt.Errorf(
-			"expectedDeviceCounts.classes[%d] (%s): currentExpression is required",
-			index, classConfig.Name)
+	if err := validateDeviceCountClassForm(index, classConfig); err != nil {
+		return fmt.Errorf("validate class form: %w", err)
 	}
 
 	for j, override := range classConfig.ExpectedCountOverrides {
@@ -446,6 +596,31 @@ func validateDeviceCountClassConfig(index int, classConfig ClassConfig) error {
 				"expectedDeviceCounts.classes[%d] (%s).expectedCountOverrides[%d]: count must be non-negative",
 				index, classConfig.Name, j)
 		}
+	}
+
+	return nil
+}
+
+// validateDeviceCountClassForm requires either a class-level currentExpression
+// or sources. With sources, counting and grouping are defined only per source.
+func validateDeviceCountClassForm(index int, classConfig ClassConfig) error {
+	hasClassExpression := strings.TrimSpace(classConfig.CurrentExpression) != ""
+
+	if len(classConfig.Sources) == 0 {
+		if !hasClassExpression {
+			return fmt.Errorf(
+				"expectedDeviceCounts.classes[%d] (%s): currentExpression is required",
+				index, classConfig.Name)
+		}
+
+		return nil
+	}
+
+	if hasClassExpression || len(classConfig.GroupingLabels) > 0 {
+		return fmt.Errorf(
+			"expectedDeviceCounts.classes[%d] (%s): currentExpression and groupingLabels must be set on each "+
+				"source, not on the class, when sources are used",
+			index, classConfig.Name)
 	}
 
 	return nil
@@ -493,13 +668,37 @@ func sumIntList(args ...ref.Val) ref.Val {
 
 func (m *Manager) evaluateCurrent(
 	ctx context.Context,
-	class compiledClass,
+	program cel.Program,
 	node *corev1.Node,
 	resourceSlices []*resourcev1.ResourceSlice,
 ) (int, error) {
+	result, err := evaluateExpression(ctx, program, "currentExpression", node, resourceSlices)
+	if err != nil {
+		return 0, fmt.Errorf("evaluate current count: %w", err)
+	}
+
+	count, ok := celResultToInt(result)
+	if !ok {
+		return 0, fmt.Errorf("currentExpression returned non-integer: %T", result.Value())
+	}
+
+	if count < 0 {
+		return 0, fmt.Errorf("%w: %d", errNoCount, count)
+	}
+
+	return count, nil
+}
+
+func evaluateExpression(
+	ctx context.Context,
+	program cel.Program,
+	field string,
+	node *corev1.Node,
+	resourceSlices []*resourcev1.ResourceSlice,
+) (ref.Val, error) {
 	nodeMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(node)
 	if err != nil {
-		return 0, fmt.Errorf("convert node to CEL input: %w", err)
+		return nil, fmt.Errorf("convert node to CEL input: %w", err)
 	}
 
 	// Kubernetes labels are strings, but the documented GPU expression uses
@@ -513,34 +712,25 @@ func (m *Manager) evaluateCurrent(
 	for _, resourceSlice := range resourceSlices {
 		resourceSliceMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(resourceSlice)
 		if err != nil {
-			return 0, fmt.Errorf("convert ResourceSlice %s to CEL input: %w", resourceSlice.Name, err)
+			return nil, fmt.Errorf("convert ResourceSlice %s to CEL input: %w", resourceSlice.Name, err)
 		}
 
 		resourceSliceMaps = append(resourceSliceMaps, resourceSliceMap)
 	}
 
-	result, _, err := class.program.ContextEval(ctx, map[string]any{
+	result, _, err := program.ContextEval(ctx, map[string]any{
 		"node":           nodeMap,
 		"resourceSlices": resourceSliceMaps,
 	})
 	if err != nil {
-		return 0, fmt.Errorf("evaluate currentExpression: %w", err)
+		return nil, fmt.Errorf("evaluate %s: %w", field, err)
 	}
 
 	if types.IsUnknownOrError(result) {
-		return 0, fmt.Errorf("currentExpression returned unknown/error: %v", result)
+		return nil, fmt.Errorf("%s returned unknown/error: %v", field, result)
 	}
 
-	count, ok := celResultToInt(result)
-	if !ok {
-		return 0, fmt.Errorf("currentExpression returned non-integer: %T", result.Value())
-	}
-
-	if count < 0 {
-		return 0, fmt.Errorf("currentExpression returned negative count: %d", count)
-	}
-
-	return count, nil
+	return result, nil
 }
 
 func celResultToInt(result ref.Val) (int, bool) {
@@ -596,26 +786,18 @@ func normalizeNumericMapValues(values map[string]any) {
 	}
 }
 
-// cachedResourceSlicesForNode loads a node's indexed ResourceSlices at most
-// once. Reusing the result across target and peer evaluations prevents multiple
-// classes from repeating the same O(K) informer lookup.
-func (p *ReconcileCache) cachedResourceSlicesForNode(node *corev1.Node) []*resourcev1.ResourceSlice {
-	if node == nil {
+// resourceSlicesForNode looks up a node's ResourceSlices in the informer.
+//
+// The result is not kept between calls. A fleet sweep can run for minutes, and
+// a slice that changes during it must not be counted from an earlier lookup.
+// The lookup is an indexed read, and a node is looked up once per
+// reconciliation and once per full read of its partition.
+func (p *ReconcileCache) resourceSlicesForNode(node *corev1.Node) []*resourcev1.ResourceSlice {
+	if node == nil || p.loadResourceSlicesForNode == nil {
 		return nil
 	}
 
-	if resourceSlices, ok := p.resourceSlices[node.Name]; ok {
-		return resourceSlices
-	}
-
-	var resourceSlices []*resourcev1.ResourceSlice
-	if p.loadResourceSlicesForNode != nil {
-		resourceSlices = p.loadResourceSlicesForNode(node)
-	}
-
-	p.resourceSlices[node.Name] = resourceSlices
-
-	return resourceSlices
+	return p.loadResourceSlicesForNode(node)
 }
 
 func (p *ReconcileCache) expectedDeviceCount(
@@ -623,7 +805,7 @@ func (p *ReconcileCache) expectedDeviceCount(
 	classIndex int,
 	class compiledClass,
 	node *corev1.Node,
-	current int,
+	observation countObservation,
 ) int {
 	if override, ok := class.expectedOverride(node); ok {
 		return override
@@ -631,17 +813,15 @@ func (p *ReconcileCache) expectedDeviceCount(
 
 	// Learned expected counts can rise from current observations or previously
 	// written labels, but they must not fall automatically when devices vanish.
-	expected := maxCountLabel(current, node.Labels[class.Labels.Expected])
+	expected := maxCountLabel(observation.count, node.Labels[class.Labels.Expected])
 
-	partitionKey := class.partitionKey(node)
+	// Without a partition the node cannot tell which peers have the same
+	// hardware, so it learns only from itself rather than risk a higher count.
+	if !observation.hasPartition {
+		return expected
+	}
 
-	partitionExpectedCount := p.expectedDeviceCountForPartition(
-		ctx,
-		classIndex,
-		class,
-		node.Name,
-		partitionKey,
-	)
+	partitionExpectedCount := p.expectedDeviceCountForPartition(ctx, classIndex, class, node, observation)
 	if partitionExpectedCount > expected {
 		expected = partitionExpectedCount
 	}
@@ -649,34 +829,155 @@ func (p *ReconcileCache) expectedDeviceCount(
 	return expected
 }
 
-// expectedDeviceCountForPartition computes a class/partition maximum once and caches it.
-// Without this cache, each target in a partition of P peers would repeat the
-// same P peer evaluations.
+// expectedDeviceCountForPartition returns the expected count of the node's
+// partition: the highest count of any node in it. The manager reads the whole
+// partition only when it does not know the answer yet. See learnedCounts.
 func (p *ReconcileCache) expectedDeviceCountForPartition(
 	ctx context.Context,
 	classIndex int,
 	class compiledClass,
-	reconciledNodeName string,
-	partitionKey string,
+	node *corev1.Node,
+	observation countObservation,
 ) int {
-	key := partitionExpectedKey{classIndex: classIndex, partitionKey: partitionKey}
-	if expected, ok := p.partitionExpected[key]; ok {
-		return expected
+	key := partitionExpectedKey{classIndex: classIndex, partitionKey: observation.partitionKey}
+
+	return p.manager.learned.getOrLearn(key, func() map[string]int {
+		return p.readPeerCounts(ctx, class, node, observation)
+	})
+}
+
+// readPeerCounts reads every node in the partition of node and returns each
+// one's count by node name: the larger of its expected count label and its
+// current count.
+func (p *ReconcileCache) readPeerCounts(
+	ctx context.Context,
+	class compiledClass,
+	node *corev1.Node,
+	observation countObservation,
+) map[string]int {
+	groupingLabels := class.GroupingLabels
+	if observation.source != nil {
+		groupingLabels = observation.source.GroupingLabels
 	}
 
-	expected := 0
-	for _, peer := range peerNodesForPartition(class, partitionKey, p.peerNodes) {
-		expected = maxCountLabel(expected, peer.Labels[class.Labels.Expected])
+	// List the nodes for every full read rather than once per cache. The startup
+	// sweep reads one partition after another, and a list taken for an earlier
+	// partition could still hold a node that has been deleted since.
+	peerNodes := p.peerNodes
+	if p.listPeerNodes != nil {
+		peerNodes = p.listPeerNodes()
+	}
 
-		peerCurrent, ok := p.currentDeviceCountForPeer(ctx, classIndex, class, reconciledNodeName, peer)
-		if ok && peerCurrent > expected {
-			expected = peerCurrent
+	peerCounts := make(map[string]int)
+
+	for _, peer := range peerNodes {
+		// Peers with different grouping-label values cannot share the
+		// partition, so skip them before evaluating any CEL for them.
+		if !groupingLabelsMatch(groupingLabels, node, peer) {
+			continue
+		}
+
+		// Evaluate the peer as it is now, rather than reusing a result from
+		// earlier in a fleet sweep, which could overwrite a newer count that the
+		// peer's own reconciliation has remembered since.
+		peerObservation := p.manager.observe(ctx, class, peer, p.resourceSlicesForNode(peer))
+		if !peerObservation.hasPartition || peerObservation.partitionKey != observation.partitionKey {
+			continue
+		}
+
+		peerCount := maxCountLabel(0, peer.Labels[class.Labels.Expected])
+
+		peerCurrent, ok := usablePeerCount(class, node.Name, peer.Name, peerObservation)
+		if ok && peerCurrent > peerCount {
+			peerCount = peerCurrent
+		}
+
+		peerCounts[peer.Name] = peerCount
+	}
+
+	return peerCounts
+}
+
+// RememberPeerCounts remembers a node's counts without changing its labels.
+//
+// Labeler does not write labels on a node opted out of NVSentinel management,
+// but the node still has the same hardware as the other nodes in its
+// partition, so its count still raises their expected count, as it always did
+// when labeler read every node.
+func (p *ReconcileCache) RememberPeerCounts(ctx context.Context, node *corev1.Node) {
+	if !p.manager.Enabled() {
+		return
+	}
+
+	resourceSlices := p.resourceSlicesForNode(node)
+
+	for classIndex, class := range p.manager.classes {
+		observation := p.manager.observe(ctx, class, node, resourceSlices)
+		value := maxCountLabel(0, node.Labels[class.Labels.Expected])
+
+		if observation.missingSource || observation.err != nil {
+			p.manager.rememberNodeCount(classIndex, node.Name, observation, value)
+			continue
+		}
+
+		p.manager.rememberNodeCount(classIndex, node.Name, observation, max(value, observation.count))
+	}
+}
+
+// skipUncountedNode reports whether labeler could not count a node's devices for
+// a class, because no source is available or the expression failed.
+//
+// Labeler does not turn that into current=0: the labels keep their last values
+// until the node can be counted again. The node's expected count label still
+// counts toward its partition, as it did when labeler read every node.
+func (m *Manager) skipUncountedNode(
+	classIndex int,
+	class compiledClass,
+	node *corev1.Node,
+	observation countObservation,
+) bool {
+	if !observation.missingSource && observation.err == nil {
+		return false
+	}
+
+	m.rememberNodeCount(classIndex, node.Name, observation, maxCountLabel(0, node.Labels[class.Labels.Expected]))
+
+	if observation.missingSource {
+		metrics.DeviceCountSkippedUpdates.WithLabelValues(class.Name, metrics.SkipReasonMissingSource).Inc()
+		slog.Warn("Skipping device count label update because no device count source is available on the node",
+			"node", node.Name, "class", class.Name)
+
+		return true
+	}
+
+	metrics.DeviceCountSkippedUpdates.WithLabelValues(class.Name, metrics.SkipReasonEvaluationError).Inc()
+	slog.Warn("Skipping device count label update after current count evaluation failed",
+		"node", node.Name, "class", class.Name, "error", observation.err)
+
+	return true
+}
+
+// rememberNodeCount remembers a node's count in its partition. A node that no
+// longer has a partition, for example because a grouping label was removed, is
+// forgotten instead.
+func (m *Manager) rememberNodeCount(classIndex int, nodeName string, observation countObservation, count int) {
+	if !observation.hasPartition {
+		m.learned.removeNode(classIndex, nodeName)
+		return
+	}
+
+	key := partitionExpectedKey{classIndex: classIndex, partitionKey: observation.partitionKey}
+	m.learned.setNode(key, nodeName, count)
+}
+
+func groupingLabelsMatch(groupingLabels []string, node, peer *corev1.Node) bool {
+	for _, label := range groupingLabels {
+		if node.Labels[label] != peer.Labels[label] {
+			return false
 		}
 	}
 
-	p.partitionExpected[key] = expected
-
-	return expected
+	return true
 }
 
 func maxCountLabel(current int, raw string) int {
@@ -688,63 +989,28 @@ func maxCountLabel(current int, raw string) int {
 	return current
 }
 
-func peerNodesForPartition(
+// usablePeerCount returns a peer's current count when it may raise the
+// partition baseline.
+func usablePeerCount(
 	class compiledClass,
-	partitionKey string,
-	peerNodes []*corev1.Node,
-) []*corev1.Node {
-	nodes := []*corev1.Node{}
-
-	for _, peer := range peerNodes {
-		if class.partitionKey(peer) != partitionKey {
-			continue
-		}
-
-		nodes = append(nodes, peer)
-	}
-
-	return nodes
-}
-
-// currentDeviceCountForPeer evaluates each class/peer pair at most once per
-// cache lifetime, including failed and missing-source results.
-func (p *ReconcileCache) currentDeviceCountForPeer(
-	ctx context.Context,
-	classIndex int,
-	class compiledClass,
-	reconciledNodeName string,
-	peer *corev1.Node,
+	reconciledNodeName, peerName string,
+	observation countObservation,
 ) (int, bool) {
-	key := peerCurrentCountKey{classIndex: classIndex, nodeName: peer.Name}
-
-	cached, ok := p.peerCurrentCounts[key]
-	if !ok {
-		peerResourceSlices := p.cachedResourceSlicesForNode(peer)
-
-		cached.missingSource = class.referencesResourceSlices() && len(peerResourceSlices) == 0
-		if !cached.missingSource {
-			cached.count, cached.err = p.manager.evaluateCurrent(ctx, class, peer, peerResourceSlices)
-		}
-
-		p.peerCurrentCounts[key] = cached
-	}
-
-	// A peer with no DRA source should not lower or initialize the baseline
-	// for ResourceSlice-backed classes.
-	if cached.missingSource {
+	// A peer with no source should not lower or initialize the baseline.
+	if observation.missingSource {
 		metrics.DeviceCountSkippedUpdates.WithLabelValues(class.Name, metrics.SkipReasonMissingSource).Inc()
 		return 0, false
 	}
 
-	if cached.err != nil {
+	if observation.err != nil {
 		metrics.DeviceCountSkippedUpdates.WithLabelValues(class.Name, metrics.SkipReasonEvaluationError).Inc()
 		slog.Warn("Skipping peer device count during expected count learning",
-			"node", reconciledNodeName, "peer", peer.Name, "class", class.Name, "error", cached.err)
+			"node", reconciledNodeName, "peer", peerName, "class", class.Name, "error", observation.err)
 
 		return 0, false
 	}
 
-	return cached.count, true
+	return observation.count, true
 }
 
 func parseCountLabel(raw string) (int, bool) {
@@ -777,14 +1043,48 @@ func (class compiledClass) referencesResourceSlices() bool {
 	return strings.Contains(class.CurrentExpression, "resourceSlices")
 }
 
+// requiresResourceSlices reports whether any expression or source of the class
+// reads ResourceSlices, so the labeler must watch them.
+func (class compiledClass) requiresResourceSlices() bool {
+	for _, source := range class.Sources {
+		if source.ResourceSliceDriver != "" {
+			return true
+		}
+	}
+
+	for _, expression := range class.expressions() {
+		if strings.Contains(expression, "resourceSlices") {
+			return true
+		}
+	}
+
+	return false
+}
+
 // referencesNodeResources is a cheap heuristic mirroring referencesResourceSlices.
 // It checks specifically for node.status.allocatable or node.status.capacity
 // rather than the broader node.status, so expressions that only reference
 // node.status.conditions (noisy with heartbeats) do not trigger unnecessary
 // allocatable/capacity comparisons on every node update.
 func (class compiledClass) referencesNodeResources() bool {
-	return strings.Contains(class.CurrentExpression, "node.status.allocatable") ||
-		strings.Contains(class.CurrentExpression, "node.status.capacity")
+	for _, expression := range class.expressions() {
+		if strings.Contains(expression, "node.status.allocatable") ||
+			strings.Contains(expression, "node.status.capacity") {
+			return true
+		}
+	}
+
+	return false
+}
+
+// expressions returns the class-level expression and every source expression.
+func (class compiledClass) expressions() []string {
+	expressions := []string{class.CurrentExpression}
+	for _, source := range class.Sources {
+		expressions = append(expressions, source.CurrentExpression, source.GroupingExpression)
+	}
+
+	return expressions
 }
 
 func matchLabels(actual, expected map[string]string) bool {

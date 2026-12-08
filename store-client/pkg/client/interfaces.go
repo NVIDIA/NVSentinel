@@ -21,8 +21,6 @@ import (
 // DatabaseClient provides database-agnostic operations
 // This interface abstracts common database operations to allow for different database implementations
 type DatabaseClient interface {
-	// Document operations
-	InsertMany(ctx context.Context, documents []any) (*InsertManyResult, error)
 	// InsertManyIdempotent inserts documents in order and continues past a
 	// document that already exists under the idempotency index, so a resent
 	// batch stores only its missing events and a monitor's events land in the
@@ -109,6 +107,12 @@ func EventUpdatesOnly(event Event, field string) bool {
 type ChangeStreamWatcher interface {
 	Start(ctx context.Context)
 	Events() <-chan Event
+	// MarkProcessed cumulatively acknowledges the earliest tracked pending delivery matching token
+	// and every delivery before it, including entries summarized after pending-state eviction.
+	// Callers must resolve that whole delivery prefix first.
+	// Concurrent processors must acknowledge a contiguous completion watermark, not each
+	// out-of-order completion. PostgreSQL empty or unknown tokens certify no deliveries;
+	// empty-token fallback is provider-specific and must not be used to acknowledge work.
 	MarkProcessed(ctx context.Context, token []byte) error
 	Close(ctx context.Context) error
 }
@@ -199,14 +203,11 @@ type FilterBuilder interface {
 	Eq(field string, value any) FilterBuilder
 	Ne(field string, value any) FilterBuilder
 	Gt(field string, value any) FilterBuilder
-	Gte(field string, value any) FilterBuilder
-	Lt(field string, value any) FilterBuilder
 	Lte(field string, value any) FilterBuilder
 	In(field string, values any) FilterBuilder
 
 	// Logical operations
 	And(filters ...any) FilterBuilder
-	Or(filters ...any) FilterBuilder
 
 	// Build the final filter
 	Build() any

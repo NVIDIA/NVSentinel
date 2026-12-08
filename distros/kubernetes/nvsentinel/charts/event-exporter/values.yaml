@@ -90,7 +90,7 @@ exporter:
 
   # Failure handling and retry configuration
   failureHandling:
-    maxRetries: 17           # ~30 minutes of retries
+    maxRetries: 17           # ~48 minutes of retries
     initialBackoff: "1s"
     maxBackoff: "5m"
     backoffMultiplier: 2.0
@@ -102,6 +102,16 @@ exporter:
   # Example: 'event.recommendedAction != \'NONE\' && !(\'45\' in event.errorCode)'
   filter:
     expression: ""
+
+# Extra environment variables to add to the event-exporter container.
+# Use this to route sink and OIDC token requests through an HTTP proxy.
+# Example:
+# extraEnv:
+#   - name: HTTPS_PROXY
+#     value: "http://proxy.example.com:3128"
+#   - name: NO_PROXY
+#     value: ".svc,.cluster.local"
+extraEnv: []
 
 # Pod priority for this component. Overridden by the matching global when that is set.
 priorityClassName: ""

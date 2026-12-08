@@ -38,8 +38,7 @@ type AdaptedMongoStore struct {
 	config           datastore.DataStoreConfig
 
 	// Store implementations
-	maintenanceStore datastore.MaintenanceEventStore
-	healthStore      datastore.HealthEventStore
+	healthStore datastore.HealthEventStore
 }
 
 // NewAdaptedMongoStore creates a new adapted MongoDB store
@@ -107,7 +106,6 @@ func NewAdaptedMongoStore(ctx context.Context, certMountPath *string,
 	}
 
 	// Initialize store implementations
-	store.maintenanceStore = NewMongoMaintenanceEventStore(databaseClient, collectionClient)
 	store.healthStore = NewMongoHealthEventStore(databaseClient, collectionClient)
 
 	slog.Info("Successfully created adapted MongoDB store")
@@ -115,14 +113,14 @@ func NewAdaptedMongoStore(ctx context.Context, certMountPath *string,
 	return store, nil
 }
 
-// MaintenanceEventStore returns the maintenance event store
-func (a *AdaptedMongoStore) MaintenanceEventStore() datastore.MaintenanceEventStore {
-	return a.maintenanceStore
-}
-
 // HealthEventStore returns the health event store
 func (a *AdaptedMongoStore) HealthEventStore() datastore.HealthEventStore {
 	return a.healthStore
+}
+
+// NodeStore returns ErrNodeStoreUnsupported from each method until MongoDB implements NodeStore.
+func (a *AdaptedMongoStore) NodeStore(datastore.Consumer) datastore.NodeStore {
+	return datastore.UnsupportedNodeStore{}
 }
 
 // Ping tests the connection

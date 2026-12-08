@@ -15,11 +15,13 @@
 package evaluator
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 
-	multierror "github.com/hashicorp/go-multierror"
-
+	"github.com/nvidia/nvsentinel/commons/pkg/celrule"
+	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/config"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/informer"
 )
@@ -30,7 +32,7 @@ func InitializeRuleSetEvaluators(
 ) ([]RuleSetEvaluatorIface, error) {
 	var (
 		ruleSetEvals []RuleSetEvaluatorIface
-		errs         *multierror.Error
+		errs         []error
 	)
 
 	for _, ruleSet := range ruleSets {
@@ -42,7 +44,7 @@ func InitializeRuleSetEvaluators(
 		if len(ruleSet.Match.Any) > 0 {
 			evaluators, err := createEvaluators(ruleSet.Match.Any, nodeInformer)
 			if err != nil {
-				errs = multierror.Append(errs, err)
+				errs = append(errs, err)
 			} else {
 				eval := NewAnyRuleSetEvaluator(evaluators, ruleSet)
 				ruleSetEvals = append(ruleSetEvals, eval)
@@ -54,7 +56,7 @@ func InitializeRuleSetEvaluators(
 		if len(ruleSet.Match.All) > 0 {
 			evaluators, err := createEvaluators(ruleSet.Match.All, nodeInformer)
 			if err != nil {
-				errs = multierror.Append(errs, err)
+				errs = append(errs, err)
 			} else {
 				eval := NewAllRuleSetEvaluator(evaluators, ruleSet)
 				ruleSetEvals = append(ruleSetEvals, eval)
@@ -64,13 +66,13 @@ func InitializeRuleSetEvaluators(
 		}
 	}
 
-	return ruleSetEvals, errs.ErrorOrNil()
+	return ruleSetEvals, errors.Join(errs...)
 }
 
 func createEvaluators(rules []config.Rule, nodeInformer *informer.NodeInformer) ([]RuleEvaluator, error) {
 	evaluators := []RuleEvaluator{}
 
-	var errs *multierror.Error
+	var errs []error
 
 	for _, rule := range rules {
 		var eval RuleEvaluator
@@ -80,13 +82,13 @@ func createEvaluators(rules []config.Rule, nodeInformer *informer.NodeInformer) 
 		switch rule.Kind {
 		// Add cases for other kinds of evaluators as needed
 		case "HealthEvent":
-			eval, err = NewHealthEventRuleEvaluator(rule.Expression)
+			eval, err = newHealthEventRule(rule.Expression)
 
 		case "Node":
 			if nodeInformer == nil {
 				err = fmt.Errorf("NodeInformer must be provided for Node rule kind")
 			} else {
-				eval, err = newNodeRuleEvaluator(rule.Expression, nodeInformer.Lister(), nodeInformer)
+				eval, err = newNodeRule(rule.Expression, nodeInformer)
 			}
 
 		default:
@@ -94,12 +96,54 @@ func createEvaluators(rules []config.Rule, nodeInformer *informer.NodeInformer) 
 		}
 
 		if err != nil {
-			errs = multierror.Append(errs, err)
+			errs = append(errs, err)
 			continue
 		}
 
 		evaluators = append(evaluators, eval)
 	}
 
-	return evaluators, errs.ErrorOrNil()
+	return evaluators, errors.Join(errs...)
+}
+
+type healthEventRule struct {
+	rule *celrule.HealthEventRule
+}
+
+func newHealthEventRule(expression string) (RuleEvaluator, error) {
+	rule, err := celrule.NewHealthEventRule(expression)
+	if err != nil {
+		return nil, err
+	}
+
+	return &healthEventRule{rule: rule}, nil
+}
+
+func (r *healthEventRule) Evaluate(_ context.Context, event *protos.HealthEvent) (bool, error) {
+	return r.rule.Evaluate(event)
+}
+
+// nodeRule evaluates a Node rule against the node of the event. It reads the
+// node through GetRuleNode, so cold start evaluates against the live node.
+type nodeRule struct {
+	rule         *celrule.NodeRule
+	nodeInformer *informer.NodeInformer
+}
+
+func newNodeRule(expression string, nodeInformer *informer.NodeInformer) (RuleEvaluator, error) {
+	rule, err := celrule.NewNodeRule(expression)
+	if err != nil {
+		return nil, err
+	}
+
+	return &nodeRule{rule: rule, nodeInformer: nodeInformer}, nil
+}
+
+func (r *nodeRule) Evaluate(ctx context.Context, event *protos.HealthEvent) (bool, error) {
+	node, err := r.nodeInformer.GetRuleNode(ctx, event.NodeName)
+	if err != nil {
+		return false, fmt.Errorf("failed to get node metadata: %w", err)
+	}
+
+	return r.rule.Evaluate(node)
 }

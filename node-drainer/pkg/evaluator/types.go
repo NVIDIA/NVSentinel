@@ -16,10 +16,13 @@ package evaluator
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
 
+	"github.com/nvidia/nvsentinel/commons/pkg/ruleset"
+	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/node-drainer/pkg/config"
@@ -31,8 +34,15 @@ import (
 type DrainEvaluator interface {
 	// Database-agnostic method
 	EvaluateEventWithDatabase(context.Context, model.HealthEventWithStatus, queue.DataStore,
-		datastore.HealthEventStore) (*DrainActionResult, error)
+		datastore.HealthEventStore, RecordDrainDecisionFunc) (*DrainActionResult, error)
 }
+
+// RecordDrainDecisionFunc stores the drain decision that a pass chooses for an event with no
+// record. The evaluator calls it before any drain action and returns no action when it fails.
+type RecordDrainDecisionFunc func(context.Context, *protos.DrainDecision) error
+
+// ErrDrainDecisionNotRecorded wraps every failure to store a new drain decision.
+var ErrDrainDecisionNotRecorded = errors.New("drain decision not recorded")
 
 type NodeDrainEvaluator struct {
 	config            config.TomlConfig
@@ -40,6 +50,7 @@ type NodeDrainEvaluator struct {
 	customDrainClient CustomDrainClientInterface
 	podPolicies       *config.PodPolicyMatcher
 	customDrainNodes  *config.CustomDrainNodeMatcher
+	stopRules         *ruleset.Evaluator[config.DrainRuleSet]
 }
 
 type InformersInterface interface {
@@ -51,6 +62,7 @@ type InformersInterface interface {
 	FindEvictablePodsInNamespaceAndNode(context.Context, string, string, *protos.Entity,
 		...informers.PodFilter) ([]*v1.Pod, error)
 	GetNode(string) (*v1.Node, error)
+	NodeDeleted(context.Context, string) (bool, error)
 }
 
 type CustomDrainClientInterface interface {
@@ -70,6 +82,7 @@ const (
 	ActionMarkAlreadyDrained
 	ActionUpdateStatus
 	ActionCancel
+	ActionStop
 )
 
 type DrainActionResult struct {
@@ -80,6 +93,23 @@ type DrainActionResult struct {
 	Status             model.Status  // For ActionUpdateStatus and ActionCancel
 	PartialDrainEntity *protos.Entity
 	PodFilter          informers.PodFilter
+	// DrainDecision is the decision this action records or follows. It is nil when no decision
+	// applies, as for a skip, a healthy event, or a wait for the node cache. A covered
+	// AlreadyDrained result carries a decision with only Scope set. A nil Scope is a drain of
+	// the full node.
+	DrainDecision *protos.DrainDecision
+	// NodeDeleted marks the cancellation of an event whose node was deleted. A DrainRequest the
+	// event created can no longer complete, so the cancellation also deletes it and ends the
+	// node's drain.
+	NodeDeleted bool
+	// DrainSucceededFrom lists the node state label values that move to drain-succeeded.
+	// It is set for completed drains and DrainOverrides.Skip.
+	// Other AlreadyDrained results, such as a healthy event, leave the label as it is.
+	DrainSucceededFrom []statemanager.NVSentinelStateLabelValue
+	// drainedByOtherCR marks an AlreadyDrained result that comes from the CR of another event.
+	// This event records only the drain scope, not a method. A result from the CR of this
+	// event still records the method.
+	drainedByOtherCR bool
 }
 
 var drainActionNames = map[DrainAction]string{
@@ -92,6 +122,7 @@ var drainActionNames = map[DrainAction]string{
 	ActionMarkAlreadyDrained: "MarkAlreadyDrained",
 	ActionUpdateStatus:       "UpdateStatus",
 	ActionCancel:             "Cancel",
+	ActionStop:               "Stop",
 }
 
 func (a DrainAction) String() string {

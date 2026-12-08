@@ -37,10 +37,11 @@ import (
 
 // PostgreSQLDataStore implements the DataStore interface for PostgreSQL
 type PostgreSQLDataStore struct {
-	db                    *sql.DB
-	connString            string // Connection string for creating LISTEN connections
-	maintenanceEventStore datastore.MaintenanceEventStore
-	healthEventStore      datastore.HealthEventStore
+	db               *sql.DB
+	cleaner          *changelogCleaner
+	eventsCleaner    *healthEventsCleaner
+	connString       string // Connection string for creating LISTEN connections
+	healthEventStore datastore.HealthEventStore
 	// metricsRegisterer is where change stream metrics are registered; nil means the default
 	// Prometheus registry.
 	metricsRegisterer prometheus.Registerer
@@ -48,6 +49,16 @@ type PostgreSQLDataStore struct {
 
 // NewPostgreSQLStore creates a new PostgreSQL datastore
 func NewPostgreSQLStore(ctx context.Context, config datastore.DataStoreConfig) (datastore.DataStore, error) {
+	return newPostgreSQLStore(ctx, config, func(connectionString string) (*sql.DB, error) {
+		return otelsql.Open("postgres", connectionString,
+			otelsql.WithAttributes(semconv.DBSystemPostgreSQL),
+			otelsql.WithTracerProvider(tracing.GetChildOnlyTracerProvider()))
+	})
+}
+
+func newPostgreSQLStore(
+	ctx context.Context, config datastore.DataStoreConfig, open func(string) (*sql.DB, error),
+) (datastore.DataStore, error) {
 	// Validate configuration
 	if config.Connection.Host == "" {
 		return nil, fmt.Errorf("host is required")
@@ -67,10 +78,7 @@ func NewPostgreSQLStore(ctx context.Context, config datastore.DataStoreConfig) (
 
 	connectionString := buildConnectionString(config.Connection)
 
-	db, err := otelsql.Open("postgres", connectionString,
-		otelsql.WithAttributes(semconv.DBSystemPostgreSQL),
-		otelsql.WithTracerProvider(tracing.GetChildOnlyTracerProvider()),
-	)
+	db, err := open(connectionString)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open PostgreSQL connection: %w", err)
 	}
@@ -104,8 +112,9 @@ func NewPostgreSQLStore(ctx context.Context, config datastore.DataStoreConfig) (
 		connString:        connectionString, // Store for LISTEN connections
 		metricsRegisterer: config.MetricsRegisterer,
 	}
-	store.maintenanceEventStore = NewPostgreSQLMaintenanceEventStore(db)
 	store.healthEventStore = NewPostgreSQLHealthEventStore(db)
+	store.cleaner = startChangelogCleaner(ctx, db, config.Options)
+	store.eventsCleaner = startHealthEventsCleaner(ctx, db, config.Options)
 
 	slog.Info("Successfully connected to PostgreSQL database", "host", config.Connection.Host)
 
@@ -144,14 +153,14 @@ func resolveMaxOpenConns(options map[string]string) int {
 	return defaultMaxOpenConns
 }
 
-// MaintenanceEventStore returns the maintenance event store
-func (p *PostgreSQLDataStore) MaintenanceEventStore() datastore.MaintenanceEventStore {
-	return p.maintenanceEventStore
-}
-
 // HealthEventStore returns the health event store
 func (p *PostgreSQLDataStore) HealthEventStore() datastore.HealthEventStore {
 	return p.healthEventStore
+}
+
+// NodeStore returns ErrNodeStoreUnsupported from each method until PostgreSQL implements NodeStore.
+func (p *PostgreSQLDataStore) NodeStore(datastore.Consumer) datastore.NodeStore {
+	return datastore.UnsupportedNodeStore{}
 }
 
 // Ping tests the database connection
@@ -159,9 +168,12 @@ func (p *PostgreSQLDataStore) Ping(ctx context.Context) error {
 	return p.db.PingContext(ctx)
 }
 
-// Close closes the database connection
+// Close closes the database connection. The pool is closed even when the health events
+// cleaner does not stop in time: closing the pool waits for its query in progress.
 func (p *PostgreSQLDataStore) Close(ctx context.Context) error {
-	return p.db.Close()
+	stopErr := p.eventsCleaner.stop(ctx)
+
+	return errors.Join(stopErr, p.cleaner.closePool(ctx, p.db))
 }
 
 // Provider returns the provider type
@@ -179,12 +191,18 @@ func (p *PostgreSQLDataStore) GetDB() *sql.DB {
 func (p *PostgreSQLDataStore) NewChangeStreamWatcher(
 	ctx context.Context, config any,
 ) (datastore.ChangeStreamWatcher, error) {
+	return p.newChangeStreamWatcher(ctx, config, client.ResetResumeTokenOnStartIfConfigured)
+}
+
+func (p *PostgreSQLDataStore) newChangeStreamWatcher(
+	ctx context.Context, config any, reset resetResumeTokenFunc,
+) (datastore.ChangeStreamWatcher, error) {
 	clientName, tableName, pipeline, err := parseWatcherConfig(config)
 	if err != nil {
 		return nil, err
 	}
 
-	resumeControlDecision, err := client.ResetResumeTokenOnStartIfConfigured(
+	resumeControlDecision, err := reset(
 		ctx,
 		p.GetDatabaseClient(),
 		client.TokenConfig{ClientName: clientName},
@@ -206,6 +224,10 @@ func (p *PostgreSQLDataStore) NewChangeStreamWatcher(
 	// Create and return PostgreSQL change stream watcher
 	// Default to hybrid mode for best performance and reliability
 	watcher := NewPostgreSQLChangeStreamWatcher(p.db, clientName, snakeCaseTableName, p.connString, ModeHybrid)
+	if err := watcher.initializeResumePosition(ctx); err != nil {
+		return nil, fmt.Errorf("initialize PostgreSQL watcher position: %w", err)
+	}
+
 	watcher.pipeline = pipeline
 	watcher.pipelineFilter = pipelineFilter
 
@@ -281,7 +303,7 @@ func buildPipelineFilter(pipeline any, tableName, clientName string) *PipelineFi
 // GetDatabaseClient returns a PostgreSQL implementation of client.DatabaseClient
 // This method exists for compatibility with services that type-assert for MongoDB-style operations
 func (p *PostgreSQLDataStore) GetDatabaseClient() client.DatabaseClient {
-	return NewPostgreSQLDatabaseClientWithConnString(p.db, "health_events", p.connString)
+	return &PostgreSQLDatabaseClient{db: p.db, tableName: "health_events", connString: p.connString, borrowed: true}
 }
 
 // CreateChangeStreamWatcher creates a change stream watcher for PostgreSQL
@@ -469,8 +491,12 @@ func createTables(ctx context.Context, db *sql.DB) error {
 		// Changelog Indexes
 		`CREATE INDEX IF NOT EXISTS idx_changelog_unprocessed ON datastore_changelog(changed_at) WHERE processed = FALSE`,
 		`CREATE INDEX IF NOT EXISTS idx_changelog_table_record ON datastore_changelog(table_name, record_id)`,
-		// Composite index for timestamp-based resume (like MongoDB)
-		// Supports: WHERE changed_at > $1 OR (changed_at = $1 AND id > $2)
+		// The change stream poll cannot use this partial index, because it
+		// does not filter on processed; ensureChangelogResumeIndex builds the
+		// index it does use. This one stays: MarkProcessed and
+		// GetUnprocessedEventCount filter on processed = FALSE, and a component
+		// that still runs an older version would build it again without
+		// CONCURRENTLY, which blocks the changelog writes.
 		`CREATE INDEX IF NOT EXISTS idx_changelog_resume
 			ON datastore_changelog(table_name, changed_at, id)
 			WHERE processed = FALSE`,
@@ -483,6 +509,8 @@ func createTables(ctx context.Context, db *sql.DB) error {
 			return fmt.Errorf("failed to create schema: %w", err)
 		}
 	}
+
+	provisionCleanupState(ctx, db)
 
 	for _, timestampColumn := range timestampColumns {
 		if _, err := db.ExecContext(ctx, timestampColumn); err != nil {
@@ -505,6 +533,13 @@ func createTables(ctx context.Context, db *sql.DB) error {
 			"stays unready until it exists", "index", datastore.HealthEventIdempotencyIndexName, "error", err)
 	}
 
+	// Not fatal: without the index the change stream still works, but each
+	// poll scans and sorts the changelog rows of its table.
+	if err := ensureChangelogResumeIndex(ctx, db); err != nil {
+		slog.Error("Failed to ensure the changelog resume index; change stream polls stay slow until it exists",
+			"index", changelogResumeIndexName, "error", err)
+	}
+
 	// Create change tracking triggers
 	if err := createChangeTriggers(ctx, db); err != nil {
 		return fmt.Errorf("failed to create change triggers: %w", err)
@@ -523,6 +558,12 @@ func createChangeTriggers(ctx context.Context, db *sql.DB) error {
 		DECLARE
 			changelog_id BIGINT;
 		BEGIN
+			-- The health events retention deletes in batches of up to 10,000 rows. No consumer
+			-- acts on a delete, and a NOTIFY for each would overflow the watchers.
+			IF TG_OP = 'DELETE' AND TG_TABLE_NAME = 'health_events'
+				AND current_setting('nvsentinel.health_events_cleanup', true) = 'on' THEN
+				RETURN OLD;
+			END IF;
 			IF TG_OP = 'DELETE' THEN
 				INSERT INTO datastore_changelog (table_name, record_id, operation, old_values)
 				VALUES (TG_TABLE_NAME, OLD.id, TG_OP, to_jsonb(OLD))
@@ -790,4 +831,140 @@ func ensureIdempotencyIndexOnce(ctx context.Context, db *sql.DB) error {
 	}
 
 	return c.VerifyHealthEventIdempotencyIndex(ctx)
+}
+
+// changelogResumeIndexName is the index that the change stream poll in
+// fetchNewChanges uses: WHERE table_name = $1 AND (changed_at, id) after the
+// resume position, ORDER BY changed_at, id. It is not partial, because the
+// poll does not filter on processed: one consumer marks rows processed for
+// every consumer of the table, so the poll cannot skip them.
+const (
+	changelogResumeIndexName = "idx_changelog_resume_all"
+	changelogTable           = "datastore_changelog"
+)
+
+const (
+	// createChangelogResumeIndexStatement builds the index without blocking
+	// the changelog writes of the health event triggers, as the changelog of
+	// a running cluster can hold millions of rows. CONCURRENTLY must run
+	// outside a transaction block.
+	createChangelogResumeIndexStatement = "CREATE INDEX CONCURRENTLY IF NOT EXISTS " + changelogResumeIndexName +
+		" ON " + changelogTable + " (table_name, changed_at, id)"
+	dropChangelogResumeIndexStatement = "DROP INDEX CONCURRENTLY IF EXISTS " + changelogResumeIndexName
+)
+
+// changelogResumeIndexBuildAttempts and changelogResumeIndexRetryDelay bound
+// how often a build of the changelog resume index is tried again after
+// PostgreSQL aborted it as a deadlock victim.
+const changelogResumeIndexBuildAttempts = 3
+
+var changelogResumeIndexRetryDelay = 2 * time.Second
+
+// ensureChangelogResumeIndex creates the changelog resume index, or repairs
+// it, in the same way as ensureIdempotencyIndex: CONCURRENTLY, a build in
+// progress is left alone, an INVALID leftover of a failed build is dropped
+// and built again, and a build that PostgreSQL aborted as a deadlock victim
+// is tried again.
+func ensureChangelogResumeIndex(ctx context.Context, db *sql.DB) error {
+	for attempt := 1; ; attempt++ {
+		err := ensureChangelogResumeIndexOnce(ctx, db)
+		if err == nil || attempt == changelogResumeIndexBuildAttempts || !isDeadlockVictim(err) {
+			return err
+		}
+
+		slog.Warn("Building the changelog resume index was chosen as a deadlock victim; trying again",
+			"index", changelogResumeIndexName, "attempt", attempt, "error", err)
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(changelogResumeIndexRetryDelay):
+		}
+	}
+}
+
+// ensureChangelogResumeIndexOnce is one pass of ensureChangelogResumeIndex.
+func ensureChangelogResumeIndexOnce(ctx context.Context, db *sql.DB) error {
+	exists, valid, err := changelogResumeIndexState(ctx, db)
+	if err != nil {
+		return err
+	}
+
+	if valid {
+		return nil
+	}
+
+	if exists {
+		building, err := changelogResumeIndexBuildInProgress(ctx, db)
+		if err != nil {
+			return err
+		}
+
+		if building {
+			slog.Info("Changelog resume index is being built by another session; leaving it alone",
+				"index", changelogResumeIndexName)
+
+			return nil
+		}
+
+		if _, err := db.ExecContext(ctx, dropChangelogResumeIndexStatement); err != nil {
+			return fmt.Errorf("dropping the invalid changelog resume index: %w", err)
+		}
+	}
+
+	if _, err := db.ExecContext(ctx, createChangelogResumeIndexStatement); err != nil {
+		return fmt.Errorf("building the changelog resume index: %w", err)
+	}
+
+	if _, valid, err = changelogResumeIndexState(ctx, db); err != nil {
+		return err
+	}
+
+	if !valid {
+		return fmt.Errorf("changelog resume index %s is not valid after the build", changelogResumeIndexName)
+	}
+
+	return nil
+}
+
+// changelogResumeIndexState reports whether the changelog resume index exists
+// and whether it is valid. A failed CONCURRENTLY build leaves an INVALID index
+// behind, which CREATE INDEX IF NOT EXISTS would then skip. Only the name is
+// checked, not the definition: no other code creates an index of this name.
+func changelogResumeIndexState(ctx context.Context, db *sql.DB) (exists bool, valid bool, err error) {
+	query := `
+		SELECT i.indisvalid
+		FROM pg_index i
+		JOIN pg_class idx ON idx.oid = i.indexrelid
+		WHERE idx.relname = $1 AND i.indrelid = to_regclass($2)`
+
+	err = db.QueryRowContext(ctx, query, changelogResumeIndexName, changelogTable).Scan(&valid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, nil
+	}
+
+	if err != nil {
+		return false, false, fmt.Errorf("checking the changelog resume index: %w", err)
+	}
+
+	return true, valid, nil
+}
+
+// changelogResumeIndexBuildInProgress reports whether a session is building
+// the changelog resume index now.
+func changelogResumeIndexBuildInProgress(ctx context.Context, db *sql.DB) (bool, error) {
+	query := `
+		SELECT EXISTS (
+		    SELECT 1
+		    FROM pg_stat_progress_create_index p
+		    JOIN pg_class idx ON idx.oid = p.index_relid
+		    WHERE idx.relname = $1 AND p.relid = to_regclass($2))`
+
+	var building bool
+
+	if err := db.QueryRowContext(ctx, query, changelogResumeIndexName, changelogTable).Scan(&building); err != nil {
+		return false, fmt.Errorf("checking whether the changelog resume index is being built: %w", err)
+	}
+
+	return building, nil
 }

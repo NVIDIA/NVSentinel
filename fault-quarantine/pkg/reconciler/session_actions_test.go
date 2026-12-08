@@ -16,8 +16,8 @@ package reconciler
 
 import (
 	"context"
-	"errors"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -26,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -61,7 +62,7 @@ func TestUpdateSessionActionMetrics_CountsOnlyCordonsThatFaultQuarantineApplied(
 		{
 			name: "pre-existing cordon is recorded but not applied",
 			update: sessionActionUpdate{annotations: map[string]string{
-				common.QuarantineHealthEventIsCordonedAnnotationKey: common.QuarantineHealthEventIsCordonedAnnotationValueTrue,
+				common.QuarantineHealthEventIsCordonedAnnotationKey:        common.QuarantineHealthEventIsCordonedAnnotationValueTrue,
 				common.QuarantineHealthEventCordonPreExistingAnnotationKey: common.QuarantineHealthEventCordonPreExistingAnnotationValue,
 			}},
 			expectedDelta: 0,
@@ -88,6 +89,61 @@ func appliedTaintsAnnotation(t *testing.T, taints ...config.Taint) string {
 	require.NoError(t, err)
 
 	return string(taintsJSON)
+}
+
+func TestReconcileTaintsWithNode(t *testing.T) {
+	taint := config.Taint{Key: "nvidia.com/gpu-xid-error", Value: "true", Effect: "NoSchedule"}
+
+	testCases := []struct {
+		name       string
+		nodeTaints []corev1.Taint
+		desired    []config.Taint
+		expected   []config.Taint
+	}{
+		{
+			name:     "a taint the node does not have is applied as is",
+			desired:  []config.Taint{taint},
+			expected: []config.Taint{taint},
+		},
+		{
+			name: "a taint already on the node with the same value is marked pre-existing",
+			nodeTaints: []corev1.Taint{
+				{Key: taint.Key, Value: taint.Value, Effect: corev1.TaintEffectNoSchedule},
+			},
+			desired: []config.Taint{taint},
+			expected: []config.Taint{
+				{Key: taint.Key, Value: taint.Value, Effect: taint.Effect, PreExisting: true},
+			},
+		},
+		{
+			name: "a taint already on the node with another value is dropped, not overwritten",
+			nodeTaints: []corev1.Taint{
+				{Key: taint.Key, Value: "owned-by-operator", Effect: corev1.TaintEffectNoSchedule},
+			},
+			desired:  []config.Taint{taint},
+			expected: []config.Taint{},
+		},
+		{
+			name: "the same key with another effect is a different taint and is applied",
+			nodeTaints: []corev1.Taint{
+				{Key: taint.Key, Value: taint.Value, Effect: corev1.TaintEffectNoExecute},
+			},
+			desired:  []config.Taint{taint},
+			expected: []config.Taint{taint},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			node := &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: "node"},
+				Spec:       corev1.NodeSpec{Taints: tc.nodeTaints},
+			}
+
+			got := reconcileTaintsWithNode(context.Background(), node, tc.desired)
+			assert.Equal(t, tc.expected, got)
+		})
+	}
 }
 
 func TestSessionTaintsToAdd(t *testing.T) {
@@ -522,6 +578,37 @@ func TestE2E_LaterEventOnQuarantinedNode_PreExistingTaintAndCordon_SurviveRecove
 	assert.True(t, nodeHasTaint(node, userTaint.Key), "The taint that existed before the session should remain")
 }
 
+// newSessionTestReconciler starts a synced informer. The returned function stops its watch
+// and waits until the cache can no longer change.
+func newSessionTestReconciler(t *testing.T, clientset kubernetes.Interface) (*Reconciler, func()) {
+	t.Helper()
+
+	nodeInformer, err := informer.NewNodeInformer(clientset, 0, informer.GPUNodeLabel, informer.GPUNodeLabelValue,
+		nodecache.Derive(config.TomlConfig{}, nodecache.Operational{GPUNodeLabelKey: informer.GPUNodeLabel}))
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		nodeInformer.GetInformer().RunWithContext(ctx)
+	}()
+	stopInformer := func() {
+		cancel()
+		<-done
+	}
+	t.Cleanup(stopInformer)
+	require.True(t, nodeInformer.WaitForSync(ctx))
+
+	r := NewReconciler(ReconcilerConfig{}, &informer.FaultQuarantineClient{
+		Clientset: clientset, NodeInformer: nodeInformer,
+	}, nil)
+	r.SetLabelKeys(sessionTestLabelPrefix)
+	r.k8sClient.SetLabelKeys(r.cordonedReasonLabelKey, r.uncordonedReasonLabelKey)
+
+	return r, stopInformer
+}
+
 // A later event whose node update fails must keep no status, as the first quarantine does, so that cold start
 // replays it. With an AlreadyQuarantined status, the replay skips it and its actions are never applied.
 func TestHandleAlreadyQuarantinedNode_NodeUpdateFails_WritesNoStatus(t *testing.T) {
@@ -572,16 +659,11 @@ func TestHandleAlreadyQuarantinedNode_NodeUpdateFails_WritesNoStatus(t *testing.
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
-			annotation := healthEventsAnnotation.NewHealthEventsAnnotationMap()
-			require.True(t, annotation.AddOrUpdateEvent(trackedEvent))
-			annotationJSON, err := json.Marshal(annotation)
-			require.NoError(t, err)
-
 			clientset := fake.NewSimpleClientset(&corev1.Node{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:        "node",
 					Labels:      map[string]string{informer.GPUNodeLabel: informer.GPUNodeLabelValue},
-					Annotations: map[string]string{common.QuarantineHealthEventAnnotationKey: string(annotationJSON)},
+					Annotations: map[string]string{common.QuarantineHealthEventAnnotationKey: sessionFaultAnnotation(t, trackedEvent)},
 				},
 			})
 			if tc.failNodeWrites {
@@ -592,16 +674,7 @@ func TestHandleAlreadyQuarantinedNode_NodeUpdateFails_WritesNoStatus(t *testing.
 				clientset.PrependReactor("patch", "nodes", failWrite)
 			}
 
-			nodeInformer, err := informer.NewNodeInformer(clientset, 0, informer.GPUNodeLabel,
-				informer.GPUNodeLabelValue,
-				nodecache.Derive(config.TomlConfig{}, nodecache.Operational{GPUNodeLabelKey: informer.GPUNodeLabel}))
-			require.NoError(t, err)
-			go func() { _ = nodeInformer.Run(ctx.Done()) }()
-			require.True(t, nodeInformer.WaitForSync(ctx))
-
-			r := NewReconciler(ReconcilerConfig{},
-				&informer.FaultQuarantineClient{Clientset: clientset, NodeInformer: nodeInformer}, nil)
-			r.SetLabelKeys(sessionTestLabelPrefix)
+			r, _ := newSessionTestReconciler(t, clientset)
 
 			evaluators := []evaluator.RuleSetEvaluatorIface{
 				&stubRuleSetEvaluator{name: "all", result: common.RuleEvaluationSuccess},
@@ -626,6 +699,136 @@ func TestHandleAlreadyQuarantinedNode_NodeUpdateFails_WritesNoStatus(t *testing.
 			require.NoError(t, err)
 			require.NotNil(t, status)
 			assert.Equal(t, model.AlreadyQuarantined, *status)
+		})
+	}
+}
+
+func sessionFaultAnnotation(t *testing.T, event *protos.HealthEvent) string {
+	t.Helper()
+
+	tracked := healthEventsAnnotation.NewHealthEventsAnnotationMap()
+	require.True(t, tracked.AddOrUpdateEvent(event))
+	encoded, err := json.Marshal(tracked)
+	require.NoError(t, err)
+
+	return string(encoded)
+}
+
+func requireSessionNode(t *testing.T, nodeName string, cordoned bool, check string) {
+	t.Helper()
+	node, err := e2eTestClient.CoreV1().Nodes().Get(t.Context(), nodeName, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, cordoned, node.Spec.Unschedulable)
+	if cordoned {
+		require.Equal(t, common.QuarantineHealthEventIsCordonedAnnotationValueTrue,
+			node.Annotations[common.QuarantineHealthEventIsCordonedAnnotationKey])
+		require.Contains(t, node.Annotations[common.QuarantineHealthEventAnnotationKey], check)
+	} else {
+		require.NotContains(t, node.Annotations, common.QuarantineHealthEventIsCordonedAnnotationKey)
+		require.NotContains(t, node.Annotations, common.QuarantineHealthEventAnnotationKey)
+	}
+}
+
+func ownWriteTestEvent(nodeName, checkName, gpu string, isHealthy bool) *protos.HealthEvent {
+	return &protos.HealthEvent{
+		Version:          1,
+		Agent:            "gpu-health-monitor",
+		ComponentClass:   "GPU",
+		CheckName:        checkName,
+		NodeName:         nodeName,
+		IsHealthy:        isHealthy,
+		IsFatal:          !isHealthy,
+		EntitiesImpacted: []*protos.Entity{{EntityType: "GPU", EntityValue: gpu}},
+	}
+}
+
+func TestHandleEvent_OwnWriteNotInCache_DecidesFromLiveNode(t *testing.T) {
+	const recoveredCheck = "GpuDcgmConnectivityFailure"
+
+	testCases := []struct {
+		name               string
+		startsQuarantined  bool
+		nextCheck          string
+		nextGPU            string
+		nextHealthy        bool
+		loseCordonResponse bool
+	}{
+		{
+			name:              "a fault after recovery quarantines the node again",
+			startsQuarantined: true,
+			nextCheck:         "GpuNvlinkWatch",
+			nextGPU:           "2",
+		},
+		{
+			name:              "a repeated recovery leaves the node in service",
+			startsQuarantined: true,
+			nextCheck:         recoveredCheck,
+			nextGPU:           "0",
+			nextHealthy:       true,
+		},
+		{
+			name:        "recovery after a fault uncordons the node",
+			nextCheck:   recoveredCheck,
+			nextGPU:     "0",
+			nextHealthy: true,
+		},
+		{
+			name:               "recovery after a lost cordon response uncordons the node",
+			loseCordonResponse: true,
+			nextCheck:          recoveredCheck,
+			nextGPU:            "0",
+			nextHealthy:        true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			nodeName := "session-own-write-" + generateShortTestID()
+			var annotations map[string]string
+			if tc.startsQuarantined {
+				initialFault := ownWriteTestEvent(nodeName, recoveredCheck, "0", false)
+				annotations = map[string]string{
+					common.QuarantineHealthEventAnnotationKey:           sessionFaultAnnotation(t, initialFault),
+					common.QuarantineHealthEventIsCordonedAnnotationKey: common.QuarantineHealthEventIsCordonedAnnotationValueTrue,
+				}
+			}
+
+			createE2ETestNode(ctx, t, nodeName, annotations, nil, nil, tc.startsQuarantined)
+			defer func() {
+				require.NoError(t, e2eTestClient.CoreV1().Nodes().Delete(ctx, nodeName, metav1.DeleteOptions{}))
+			}()
+
+			r, stopInformer := newSessionTestReconciler(t, e2eTestClient)
+			stopInformer()
+
+			var proxy *connResetProxy
+			if tc.loseCordonResponse {
+				proxy = newConnResetProxy(t, nodeName, 1, true)
+				r.k8sClient.Clientset = proxy.clientset(t)
+			}
+
+			handle := func(event *protos.HealthEvent) {
+				t.Helper()
+				_, err := r.handleEvent(ctx, &model.HealthEventWithStatus{HealthEvent: event},
+					[]evaluator.RuleSetEvaluatorIface{&stubRuleSetEvaluator{name: "all", result: common.RuleEvaluationSuccess}},
+					rulesetsConfig{CordonConfigMap: map[string]bool{"all": true}})
+				require.NoError(t, err)
+			}
+
+			handle(ownWriteTestEvent(nodeName, recoveredCheck, "0", tc.startsQuarantined))
+			requireSessionNode(t, nodeName, !tc.startsQuarantined, recoveredCheck)
+			if proxy != nil {
+				require.EqualValues(t, 2, proxy.patches.Load(), "the lost response must trigger a second PATCH")
+			}
+			cached, err := r.k8sClient.NodeInformer.GetNode(nodeName)
+			require.NoError(t, err)
+			require.Equal(t, tc.startsQuarantined, cached.Spec.Unschedulable)
+			_, cachedQuarantine := cached.Annotations[common.QuarantineHealthEventAnnotationKey]
+			require.Equal(t, tc.startsQuarantined, cachedQuarantine)
+
+			handle(ownWriteTestEvent(nodeName, tc.nextCheck, tc.nextGPU, tc.nextHealthy))
+			requireSessionNode(t, nodeName, !tc.nextHealthy, tc.nextCheck)
 		})
 	}
 }

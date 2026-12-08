@@ -97,10 +97,6 @@ jobs:
     strategy:
       matrix:
         include:
-          - component: gpu-health-monitor-dcgm3
-            make_command: 'make -C health-monitors/gpu-health-monitor docker-publish-dcgm3'
-            container_name: 'nvsentinel/gpu-health-monitor'
-            tag_suffix: '-dcgm-3.x'
           - component: gpu-health-monitor-dcgm4
             make_command: 'make -C health-monitors/gpu-health-monitor docker-publish-dcgm4'
             container_name: 'nvsentinel/gpu-health-monitor'
@@ -237,6 +233,19 @@ jobs:
           image_name: ${{ matrix.image.name }}
           image_digest: ${{ matrix.image.digest }}
           registry_password: ${{ secrets.GITHUB_TOKEN }}
+
+  # Reports the vulnerabilities in the images of a release as code scanning alerts for its tag. No
+  # job depends on it, so its findings do not block the release.
+  scan-release-images:
+    if: github.repository == 'nvidia/nvsentinel' && github.event_name == 'push' && github.ref_type == 'tag'
+    needs:
+      - build-images-docker
+      - build-images-ko
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    uses: ./.github/workflows/image-scan.yml
 
   e2e-test:
     if: github.repository == 'nvidia/nvsentinel'

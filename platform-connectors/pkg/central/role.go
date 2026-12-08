@@ -27,7 +27,7 @@
 //     stored twice;
 //   - connections are closed after a set age or idle time, and shutdown waits
 //     a bounded time for open connections;
-//   - a replica with a store connector becomes ready only once the
+//   - a replica with a database store connector becomes ready only once the
 //     idempotency index is verified.
 package central
 
@@ -216,7 +216,7 @@ func (g *indexGate) Ready() error {
 	return nil
 }
 
-// indexVerifier is the one store connector call the gate needs.
+// indexVerifier is the one database store connector call the gate needs.
 type indexVerifier interface {
 	VerifyIdempotencyIndex(ctx context.Context) error
 }

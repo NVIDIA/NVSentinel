@@ -14,8 +14,20 @@ navigation:
       - page: Integrations
         path: INTEGRATIONS.md
 
+  - section: Requirements
+    contents:
+      - page: Scale Test
+        path: requirements/scale-test-report.md
+
+  - section: User Guides
+    contents:
+      - page: Deploying on SUSE Linux Enterprise and RKE2
+        path: user-guides/deploying-on-suse-rke2.md
+
   - section: Tutorials
     contents:
+      - page: Integrating an External Health Detector
+        path: tutorials/integrating-external-health-detectors.md
       - page: Integrating Node Problem Detector
         path: tutorials/integrating-node-problem-detector.md
       - page: Writing a Health Monitor
@@ -54,10 +66,14 @@ navigation:
         path: kubernetes-object-monitor.md
       - page: NVCRE Certification Monitor
         path: nvcre-certification-monitor.md
+      - page: NVHV Health Monitor
+        path: nvhv-health-monitor.md
       - page: Event Exporter
         path: event-exporter.md
       - page: Metadata Collector
         path: metadata-collector.md
+      - page: Pod Device Mapper
+        path: pod-device-mapper.md
       - page: Labeler
         path: labeler.md
       - page: Platform Connectors
@@ -74,8 +90,12 @@ navigation:
         path: fault-remediation.md
       - page: Health Events Analyzer
         path: health-events-analyzer.md
+      - page: Health Events Analyzer Recovery
+        path: health-events-analyzer-recovery.md
       - page: Janitor
         path: janitor.md
+      - page: Validation
+        path: validation.md
       - page: Circuit Breaker
         path: circuit-breaker.md
       - page: Cancelling Breakfix
@@ -114,10 +134,14 @@ navigation:
         path: configuration/kubernetes-object-monitor.md
       - page: NVCRE Certification Monitor
         path: configuration/nvcre-certification-monitor.md
+      - page: NVHV Health Monitor
+        path: configuration/nvhv-health-monitor.md
       - page: Fault Quarantine
         path: configuration/fault-quarantine.md
       - page: Lifecycle Manager
         path: configuration/lifecycle-manager.md
+      - page: Validation
+        path: configuration/validation.md
       - page: Node Drainer
         path: configuration/node-drainer.md
       - page: Fault Remediation
@@ -134,10 +158,14 @@ navigation:
         path: configuration/incluster-file-server.md
       - page: Metadata Collector
         path: configuration/metadata-collector.md
+      - page: Pod Device Mapper
+        path: configuration/pod-device-mapper.md
       - page: Labeler
         path: configuration/labeler.md
       - page: Platform Connectors
         path: configuration/platform-connectors.md
+      - page: Platform Connector Authentication
+        path: configuration/authentication.md
       - page: Preflight
         path: configuration/preflight.md
       - page: Slurm Drain Monitor
@@ -183,3 +211,8 @@ navigation:
         path: runbooks/gpu-thermal-margin.md
       - page: Stale Events
         path: runbooks/stale-events.md
+
+  - section: Deprecations
+    contents:
+      - page: "GPU Health Monitor: DCGM 3.x Support Removal"
+        path: deprecations/gpu-health-monitor-dcgm-3-support-removal.md
