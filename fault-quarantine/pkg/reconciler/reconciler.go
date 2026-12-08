@@ -2178,7 +2178,7 @@ func (r *Reconciler) performUncordon(
 		"node", event.NodeName)
 
 	// Prepare uncordon parameters
-	taintsToBeRemoved, annotationsToBeRemoved, ruleLabelsToRemove, isUnCordon, labelsMap, err := r.prepareUncordonParams(
+	params, err := r.prepareUncordonParams(
 		event, annotations)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to prepare uncordon params for node", "node", event.NodeName, "error", err)
@@ -2192,7 +2192,9 @@ func (r *Reconciler) performUncordon(
 		return true, fmt.Errorf("failed to prepare uncordon params for node %s: %w", event.NodeName, err)
 	}
 
-	annotationsToBeRemoved = appendIfPresent(annotations, annotationsToBeRemoved,
+	taintsToBeRemoved, ruleLabelsToRemove := params.taintsToRemove, params.labelsToRemove
+	isUnCordon, labelsMap := params.uncordon, params.labelsToSet
+	annotationsToBeRemoved := appendIfPresent(annotations, params.annotationsToRemove,
 		common.QuarantineHealthEventAnnotationKey, common.QuarantineHealthEventDryRunAnnotationKey)
 
 	if len(taintsToBeRemoved) == 0 && len(ruleLabelsToRemove) == 0 && !isUnCordon && len(annotationsToBeRemoved) == 0 {
@@ -2364,11 +2366,19 @@ func quarantineHandoffGuard(guard informer.NodeCleanupGuard, expected string) in
 	}
 }
 
-// prepareUncordonParams prepares parameters for uncordoning a node
+type uncordonParams struct {
+	taintsToRemove      []config.Taint
+	annotationsToRemove []string
+	labelsToRemove      []config.Label
+	uncordon            bool
+	labelsToSet         map[string]string
+}
+
+// prepareUncordonParams prepares parameters for uncordoning a node.
 func (r *Reconciler) prepareUncordonParams(
 	event *protos.HealthEvent,
 	annotations map[string]string,
-) ([]config.Taint, []string, []config.Label, bool, map[string]string, error) {
+) (uncordonParams, error) {
 	var (
 		annotationsToBeRemoved = []string{}
 		taintsToBeRemoved      []config.Taint
@@ -2384,7 +2394,7 @@ func (r *Reconciler) prepareUncordonParams(
 
 		var allTaints []config.Taint
 		if err := json.Unmarshal([]byte(quarantineAnnotationEventTaintsAppliedStr), &allTaints); err != nil {
-			return nil, nil, nil, false, nil, fmt.Errorf(
+			return uncordonParams{}, fmt.Errorf(
 				"failed to unmarshal taints annotation for node %s: %w", event.NodeName, err,
 			)
 		}
@@ -2398,7 +2408,7 @@ func (r *Reconciler) prepareUncordonParams(
 
 	labelsToBeRemoved, labelAnnotationsToRemove, err := appliedLabelsRemovalParams(annotations)
 	if err != nil {
-		return nil, nil, nil, false, nil, fmt.Errorf(
+		return uncordonParams{}, fmt.Errorf(
 			"failed to unmarshal labels annotation for node %s: %w", event.NodeName, err,
 		)
 	}
@@ -2422,7 +2432,10 @@ func (r *Reconciler) prepareUncordonParams(
 		}
 	}
 
-	return taintsToBeRemoved, annotationsToBeRemoved, labelsToBeRemoved, isUnCordon, labelsMap, nil
+	return uncordonParams{
+		taintsToRemove: taintsToBeRemoved, annotationsToRemove: annotationsToBeRemoved,
+		labelsToRemove: labelsToBeRemoved, uncordon: isUnCordon, labelsToSet: labelsMap,
+	}, nil
 }
 
 func (r *Reconciler) updateUncordonMetrics(

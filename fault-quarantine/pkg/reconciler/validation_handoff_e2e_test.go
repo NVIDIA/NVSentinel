@@ -16,6 +16,8 @@ package reconciler
 
 import (
 	"context"
+	"errors"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -34,7 +36,7 @@ import (
 
 // TestValidationHandoff_RegistrationCompletesRecovery exercises a delayed LM registration without replaying the event.
 func TestValidationHandoff_RegistrationCompletesRecovery(t *testing.T) {
-	for _, scenario := range []string{"automatic_without_replay", "registered_while_stopped", "transient_db_write"} {
+	for _, scenario := range []string{"automatic_without_replay", "registered_while_stopped", "transient_db_write", "ordinary_node_update"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			name := "handoff-identity-" + generateShortTestID()
@@ -58,9 +60,13 @@ func TestValidationHandoff_RegistrationCompletesRecovery(t *testing.T) {
 			dbAuto.failNextHandoffWrite = scenario == "transient_db_write"
 			store := options.HealthEventStore.(*mockHealthEventStore)
 			previous := store.findHealthEventsByQueryFn
+			var failedReads atomic.Int32
 			store.findHealthEventsByQueryFn = func(ctx context.Context, b datastore.QueryBuilder) ([]datastore.HealthEventWithStatus, error) {
 				_, args := b.ToSQL()
 				if len(args) == 1 && (args[0] == trigger || args[0] == otherID) {
+					if scenario == "ordinary_node_update" && failedReads.Add(1) <= 3 {
+						return nil, errors.New("temporary handoff lookup failure")
+					}
 					return []datastore.HealthEventWithStatus{{RawEvent: directStoredHealthEvent(args[0].(string), name, check, true, false)}}, nil
 				}
 				return previous(ctx, b)
@@ -104,6 +110,14 @@ func TestValidationHandoff_RegistrationCompletesRecovery(t *testing.T) {
 			entries, err := annotationutil.ParseValidationSession(n.Annotations[annotationutil.ValidationSessionKey])
 			require.NoError(t, err)
 			require.Len(t, entries, 1)
+			if scenario == "ordinary_node_update" {
+				// Exhaust one notification's retry budget, then trigger a new notification without changing the session.
+				require.Eventually(t, func() bool { return failedReads.Load() == 3 }, eventuallyTimeout, eventuallyPollInterval)
+				require.NotEmpty(t, n.Annotations[common.QuarantineHealthEventAnnotationKey])
+				n.Annotations["test.nvsentinel.nvidia.com/retry"] = "1"
+				_, err = e2eTestClient.CoreV1().Nodes().Update(ctx, n, metav1.UpdateOptions{})
+				require.NoError(t, err)
+			}
 			t.Cleanup(func() {
 				_ = e2eTestDynamicClient.Resource(validationRequestGVR).Delete(context.Background(), entries[0].Name, metav1.DeleteOptions{})
 			})

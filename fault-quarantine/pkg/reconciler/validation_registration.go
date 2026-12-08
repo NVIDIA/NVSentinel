@@ -27,7 +27,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/cache"
 
-	annotationutil "github.com/nvidia/nvsentinel/commons/pkg/annotation"
 	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
@@ -71,13 +70,8 @@ func (r *Reconciler) watchValidationRegistration(ctx context.Context,
 		}
 	}
 	_, err := r.k8sClient.NodeInformer.GetInformer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: observe,
-		UpdateFunc: func(old, next any) {
-			key := annotationutil.ValidationSessionKey
-			if old.(*corev1.Node).Annotations[key] != next.(*corev1.Node).Annotations[key] {
-				observe(next)
-			}
-		},
+		AddFunc:    observe,
+		UpdateFunc: func(_, next any) { observe(next) },
 	})
 
 	return err
@@ -94,40 +88,40 @@ func (r *Reconciler) finishRegisteredHandoff(ctx context.Context, notification *
 		return err
 	}
 
-	q := node.Annotations[common.QuarantineHealthEventAnnotationKey]
+	quarantine := node.Annotations[common.QuarantineHealthEventAnnotationKey]
+	validationSources := node.Annotations[common.QuarantineValidationHealthEventAnnotationKey]
 
-	v := node.Annotations[common.QuarantineValidationHealthEventAnnotationKey]
-	if node.UID != notification.UID || q != notification.Annotations[common.QuarantineHealthEventAnnotationKey] {
+	if node.UID != notification.UID || quarantine != notification.Annotations[common.QuarantineHealthEventAnnotationKey] {
 		return nil
 	}
 
-	id, hold, err := r.validationClient.ObserveRegisteredHandoff(ctx, node)
+	recoveryID, hold, err := r.validationClient.ObserveRegisteredHandoff(ctx, node)
 	if err != nil || hold == nil {
 		return err
 	}
 
-	event, err := findRecoveryEvent(ctx, store, id, node.Name)
+	event, err := findRecoveryEvent(ctx, store, recoveryID, node.Name)
 	if err != nil {
 		return err
 	}
 
-	final, err := resolvesCurrentQuarantine(q, v, event)
+	final, err := resolvesCurrentQuarantine(quarantine, validationSources, event)
 	if err != nil || !final {
 		return err
 	}
 
-	return r.completeRegisteredHandoff(ctx, node, id, event, hold, db)
+	return r.completeRegisteredHandoff(ctx, node, recoveryID, event, hold, db)
 }
 
 func findRecoveryEvent(ctx context.Context, store datastore.HealthEventStore,
-	id, nodeName string) (*protos.HealthEvent, error) {
-	rows, err := store.FindHealthEventsByQuery(ctx, query.New().Build(query.Eq("_id", id)))
+	recoveryID, nodeName string) (*protos.HealthEvent, error) {
+	rows, err := store.FindHealthEventsByQuery(ctx, query.New().Build(query.Eq("_id", recoveryID)))
 	if err != nil {
 		return nil, errors.Join(errRetryRegistrationIO, err)
 	}
 
 	if len(rows) != 1 {
-		return nil, fmt.Errorf("expected one recovery event %s, found %d", id, len(rows))
+		return nil, fmt.Errorf("expected one recovery event %s, found %d", recoveryID, len(rows))
 	}
 
 	doc := rows[0].RawEvent
@@ -148,14 +142,14 @@ func findRecoveryEvent(ctx context.Context, store datastore.HealthEventStore,
 	return event, nil
 }
 
-func resolvesCurrentQuarantine(q, v string, event *protos.HealthEvent) (bool, error) {
+func resolvesCurrentQuarantine(quarantine, validationSources string, event *protos.HealthEvent) (bool, error) {
 	active := healthEventsAnnotation.NewHealthEventsAnnotationMap()
-	if err := json.Unmarshal([]byte(q), active); err != nil {
+	if err := json.Unmarshal([]byte(quarantine), active); err != nil {
 		return false, err
 	}
 
 	var sources []common.HealthEventWithTests
-	if err := json.Unmarshal([]byte(v), &sources); err != nil {
+	if err := json.Unmarshal([]byte(validationSources), &sources); err != nil {
 		return false, err
 	}
 
@@ -176,15 +170,13 @@ func resolvesCurrentQuarantine(q, v string, event *protos.HealthEvent) (bool, er
 	return active.RemoveEvent(event) > 0 && active.IsEmpty(), nil
 }
 
-func (r *Reconciler) completeRegisteredHandoff(ctx context.Context, node *corev1.Node, id string,
+func (r *Reconciler) completeRegisteredHandoff(ctx context.Context, node *corev1.Node, recoveryID string,
 	event *protos.HealthEvent, hold informer.NodeCleanupGuard, db client.DatabaseClient) error {
 	// Ignore the normal cordon, taint and label additions during validation handoff.
-	_, remove, labels, _, _, err := r.prepareUncordonParams(event, node.Annotations) //nolint:dogsled
+	remove, labelKeys, err := r.validationHandoffCleanup(event, node.Annotations)
 	if err != nil {
 		return err
 	}
-
-	remove = append(remove, common.QuarantineHealthEventAnnotationKey, common.QuarantineValidationHealthEventAnnotationKey)
 
 	guard := func(ctx context.Context, live *corev1.Node) error {
 		if live.ResourceVersion != node.ResourceVersion {
@@ -198,15 +190,29 @@ func (r *Reconciler) completeRegisteredHandoff(ctx context.Context, node *corev1
 	}
 
 	spanID := tracing.SpanIDFromSpan(tracing.SpanFromContext(ctx))
-	if err := client.UpdateHealthEventNodeQuarantineStatus(ctx, db, id, string(model.UnQuarantined), spanID); err != nil {
+	if err := client.UpdateHealthEventNodeQuarantineStatus(
+		ctx, db, recoveryID, string(model.UnQuarantined), spanID); err != nil {
 		return errors.Join(errRetryRegistrationIO, err)
 	}
 
-	labelKeys := r.buildUncordonLabelsToRemove(labels, true)
 	if err := r.k8sClient.UnQuarantineNodeAndRemoveAnnotations(ctx, node.Name, nil, false, remove, labelKeys,
 		nil, guard); err != nil {
 		return errors.Join(errRetryRegistrationIO, err)
 	}
 
 	return nil
+}
+
+func (r *Reconciler) validationHandoffCleanup(
+	event *protos.HealthEvent, annotations map[string]string,
+) ([]string, []string, error) {
+	params, err := r.prepareUncordonParams(event, annotations)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	params.annotationsToRemove = append(params.annotationsToRemove,
+		common.QuarantineHealthEventAnnotationKey, common.QuarantineValidationHealthEventAnnotationKey)
+
+	return params.annotationsToRemove, r.buildUncordonLabelsToRemove(params.labelsToRemove, true), nil
 }
