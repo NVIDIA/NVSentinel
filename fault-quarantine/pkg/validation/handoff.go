@@ -36,8 +36,8 @@ import (
 
 const nativeRequestResource = "validationrequests"
 
-func isNativeRequest(gvr schema.GroupVersionResource) bool {
-	return gvr.Group == "nvsentinel.nvidia.com" && gvr.Resource == nativeRequestResource
+func (c *ValidationClient) usesEventHandoff(gvr schema.GroupVersionResource) bool {
+	return !c.nodeSessionMode && gvr.Group == "nvsentinel.nvidia.com" && gvr.Resource == nativeRequestResource
 }
 
 func (c *ValidationClient) createValidationRequestHandoff(ctx context.Context, gvr schema.GroupVersionResource,
@@ -48,10 +48,10 @@ func (c *ValidationClient) createValidationRequestHandoff(ctx context.Context, g
 	}
 
 	resource := c.k8sClient.DynamicClient.Resource(gvr)
-	nativeRequest := isNativeRequest(gvr)
+	eventHandoff := c.usesEventHandoff(gvr)
 	created, err := resource.Create(ctx, obj, metav1.CreateOptions{})
 
-	if apierrors.IsAlreadyExists(err) && !nativeRequest {
+	if apierrors.IsAlreadyExists(err) && !eventHandoff {
 		return nil, false, nil
 	}
 
@@ -60,14 +60,14 @@ func (c *ValidationClient) createValidationRequestHandoff(ctx context.Context, g
 	}
 
 	if err != nil {
-		if nativeRequest {
+		if eventHandoff {
 			err = errors.Join(common.ErrValidationHandoffPending, common.ErrValidationRequestNotPersisted, err)
 		}
 
 		return nil, false, fmt.Errorf("failed to create ValidationRequest %s: %w", obj.GetName(), err)
 	}
 
-	if !nativeRequest {
+	if !eventHandoff {
 		return nil, true, nil
 	}
 

@@ -360,7 +360,7 @@ func (r *Reconciler) prepareEventProcessing(ctx context.Context,
 // record of the session with no scope (ADR-067). With a database, it is the drain history of the events, as today.
 func (r *Reconciler) newValidationClient(ds datastore.DataStore) (*validation.ValidationClient, error) {
 	if ds.Provider() == datastore.ProviderKubernetes {
-		return validation.NewValidationClientWithDrainCheck(r.config.TomlConfig, r.k8sClient, r.fullyDrainedInSession)
+		return validation.NewNodeStoreValidationClient(r.config.TomlConfig, r.k8sClient, r.fullyDrainedInSession)
 	}
 
 	return validation.NewValidationClient(r.config.TomlConfig, r.k8sClient, ds.HealthEventStore())
@@ -2424,7 +2424,7 @@ func (r *Reconciler) createValidationRequestIfRequested(ctx context.Context, eve
 	}
 
 	var state pendingHandoff
-	if r.validationClient.UsesNativeRequest() && !r.config.DryRun {
+	if r.validationClient.UsesEventHandoff() && !r.config.DryRun {
 		state, err = r.authorizeFinalRecovery(ctx, node, annotations, session, event)
 		if err != nil {
 			return false, nil, err
@@ -2441,11 +2441,12 @@ func (r *Reconciler) createValidationRequestIfRequested(ctx context.Context, eve
 
 func (r *Reconciler) validationTestsForRecovery(ctx context.Context, nodeName string,
 	annotations map[string]string) ([]string, string, error) {
-	raw := annotations[common.ValidationHandoffKey]
+	var raw, admitted string
+	if r.validationClient.UsesEventHandoff() {
+		raw = annotations[common.ValidationHandoffKey]
+	}
 
-	var admitted string
-
-	if raw != "" && r.validationClient.UsesNativeRequest() {
+	if raw != "" {
 		state, err := readHandoff(raw)
 		if err != nil {
 			return nil, "", err

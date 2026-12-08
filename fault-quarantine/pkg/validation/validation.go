@@ -49,8 +49,9 @@ const maxQuarantineValidationHealthEvents = 10
 type FullyDrained func(ctx context.Context, nodeName string, events []*protos.HealthEvent) (bool, error)
 
 type ValidationClient struct {
-	k8sClient    *informer.FaultQuarantineClient
-	fullyDrained FullyDrained
+	k8sClient       *informer.FaultQuarantineClient
+	fullyDrained    FullyDrained
+	nodeSessionMode bool
 
 	validationRuleSets        []evaluator.RuleSetEvaluatorIface
 	validationRuleSetTestsMap map[string][]string
@@ -67,8 +68,19 @@ type templateData struct {
 	SpanID    string
 }
 
-func (c *ValidationClient) UsesNativeRequest() bool {
-	return isNativeRequest(c.resourceGVR)
+func (c *ValidationClient) UsesEventHandoff() bool {
+	return c.usesEventHandoff(c.resourceGVR)
+}
+
+// NewNodeStoreValidationClient releases a NodeHealth session without a database recovery event.
+func NewNodeStoreValidationClient(cfg config.TomlConfig, k8sClient *informer.FaultQuarantineClient,
+	fullyDrained FullyDrained) (*ValidationClient, error) {
+	c, err := NewValidationClientWithDrainCheck(cfg, k8sClient, fullyDrained)
+	if c != nil {
+		c.nodeSessionMode = true
+	}
+
+	return c, err
 }
 
 // NewValidationClient returns a client that reads the drain history of the events from the datastore.
@@ -418,7 +430,7 @@ func (c *ValidationClient) CreateValidationRequest(ctx context.Context, node *co
 
 	templates.SetNodeOwnerRef(validationObject, node)
 
-	if isNativeRequest(c.resourceGVR) {
+	if c.UsesEventHandoff() {
 		if recoveryID == "" {
 			return nil, false, fmt.Errorf("%w: %w: missing recovery event ID", common.ErrValidationHandoffPending,
 				common.ErrValidationRequestNotPersisted)
@@ -439,7 +451,7 @@ func (c *ValidationClient) CreateValidationRequest(ctx context.Context, node *co
 // ObserveRegisteredHandoff derives the request for this quarantine without creating a replacement.
 func (c *ValidationClient) ObserveRegisteredHandoff(ctx context.Context,
 	node *corev1.Node) (string, informer.NodeCleanupGuard, error) {
-	if !isNativeRequest(c.resourceGVR) {
+	if !c.UsesEventHandoff() {
 		return "", nil, nil
 	}
 
