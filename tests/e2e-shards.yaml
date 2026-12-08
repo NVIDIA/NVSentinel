@@ -112,6 +112,9 @@ amd64-mongodb:
   # fault_quarantine_test.go
   - TestPreCordonedNodeHandling
 
+  # fault_remediation_rule_sets_test.go
+  - TestFaultRemediationStopRuleSet
+
   # node_drainer_rule_sets_test.go
   - TestNodeDrainerStopRuleSet
 
@@ -196,6 +199,9 @@ amd64-postgresql:
 
   # fault_remediation_inprogress_test.go
   - TestEventDuringInProgressCRIsRetriedAfterCompletion
+
+  # fault_remediation_rule_sets_test.go
+  - TestFaultRemediationStopRuleSet
 
   # fault_remediation_test.go
   - TestNewCRsAreCreatedAfterFaultsAreRemediated

@@ -1102,6 +1102,34 @@ fault-remediation:
       #     nodeName: {{ .NodeName }}
       #     ttlSecondsAfterFinished: 60
 
+  # Stop rule sets
+  # A health event that matches a stop rule set gets no maintenance CR. The node stays
+  # cordoned, and its state label becomes remediation-stopped. The stop is recorded on the
+  # health event and does not count against maxRemediationAttempts.
+  # Rules are CEL expressions. kind Node reads the Node as node. kind HealthEvent reads the
+  # health event as event. Test for a label key before you read it.
+  # Only remediation.stop: true is accepted. The highest priority wins.
+  # Add ruleSets in a separate Helm upgrade after upgrading fault-remediation.
+  # See docs/configuration/fault-remediation.md.
+  ruleSets: []
+  #  - name: hold-for-investigation
+  #    priority: 100
+  #    match:
+  #      all:
+  #        - kind: Node
+  #          expression: >-
+  #            "example.com/hold" in node.metadata.labels &&
+  #            node.metadata.labels["example.com/hold"] == "investigate"
+  #    remediation:
+  #      stop: true
+  #  - name: no-reboot-for-xid-79
+  #    match:
+  #      any:
+  #        - kind: HealthEvent
+  #          expression: "'79' in event.errorCode"
+  #    remediation:
+  #      stop: true
+
   # Retry configuration for node annotation updates
   # After creating maintenance resource, module updates node annotations
   # These settings control retry behavior on failures (conflicts, network issues)

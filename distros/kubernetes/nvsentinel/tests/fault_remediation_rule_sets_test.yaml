@@ -1,0 +1,270 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# The shared checks live in the umbrella chart and node_drainer_rule_sets_test.yaml covers them.
+# This suite covers the fault-remediation rendering, the remediation outcome, and that the shared
+# checks report the fault-remediation path.
+suite: fault-remediation rule sets
+release:
+  name: nvsentinel
+  namespace: nvsentinel
+templates:
+  - charts/fault-remediation/templates/configmap.yaml
+set:
+  global.faultRemediation.enabled: true
+tests:
+  - it: omits ruleSets when the list is empty
+    asserts:
+      - notMatchRegex:
+          path: data["config.toml"]
+          pattern: '\[\[ruleSets\]\]'
+
+  - it: renders a Node stop rule set after the top-level keys
+    set:
+      fault-remediation.maxRemediationAttempts: 3
+      fault-remediation.ruleSets:
+        - name: hold
+          priority: 100
+          match:
+            all:
+              - kind: Node
+                expression: '"example.com/hold" in node.metadata.labels'
+          remediation:
+            stop: true
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '(?s)\[\[ruleSets\]\]\s+name = "hold"\s+priority = 100\s+\[\[ruleSets\.match\.all\]\]\s+kind = "Node"\s+expression = "\\"example.com/hold\\" in node.metadata.labels"\s+\[ruleSets\.remediation\]\s+stop = true'
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '(?s)maxRemediationAttempts = 3\n.*\[updateRetry\].*\[\[ruleSets\]\].*\[partialRemediationEntityTypes'
+      - notMatchRegex:
+          path: data["config.toml"]
+          pattern: 'enabled ='
+
+  - it: renders a HealthEvent rule with any, enabled false, and priority zero
+    set:
+      fault-remediation.ruleSets:
+        - name: xid-79
+          enabled: false
+          priority: 0
+          match:
+            any:
+              - kind: HealthEvent
+                expression: "'79' in event.errorCode"
+          remediation:
+            stop: true
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '(?s)\[\[ruleSets\]\]\s+name = "xid-79"\s+enabled = false\s+priority = 0\s+\[\[ruleSets\.match\.any\]\]\s+kind = "HealthEvent"\s+expression = "''79'' in event.errorCode"\s+\[ruleSets\.remediation\]\s+stop = true'
+
+  - it: keeps the order of the list and of the rules
+    set:
+      fault-remediation.ruleSets:
+        - name: first
+          match:
+            all:
+              - kind: Node
+                expression: '"a" in node.metadata.labels'
+              - kind: HealthEvent
+                expression: "event.isFatal"
+          remediation:
+            stop: true
+        - name: second
+          match:
+            any:
+              - kind: Node
+                expression: '"b" in node.metadata.labels'
+          remediation:
+            stop: true
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '(?s)name = "first".*kind = "Node".*kind = "HealthEvent".*name = "second".*\[\[ruleSets\.match\.any\]\]'
+
+  - it: keeps quotes and a newline inside a multi-line expression
+    set:
+      fault-remediation.ruleSets:
+        - name: hold
+          match:
+            all:
+              - kind: Node
+                expression: |-
+                  "example.com/hold" in node.metadata.labels &&
+                  node.metadata.labels["example.com/hold"] == "investigate"
+          remediation:
+            stop: true
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: 'expression = "\\"example.com/hold\\" in node.metadata.labels &&\\nnode.metadata.labels\[\\"example.com/hold\\"\] == \\"investigate\\""'
+
+  - it: rejects a ruleSets value that is not a list
+    set:
+      fault-remediation.ruleSets:
+        name: hold
+    asserts:
+      - failedTemplate:
+          errorPattern: 'fault-remediation.ruleSets must be a list, got map'
+
+  - it: reports the fault-remediation path for a duplicate name
+    set:
+      fault-remediation.ruleSets:
+        - name: hold
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+          remediation:
+            stop: true
+        - name: hold
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+          remediation:
+            stop: true
+    asserts:
+      - failedTemplate:
+          errorPattern: 'fault-remediation\.ruleSets\[1\]\.name "hold" is a duplicate of fault-remediation\.ruleSets\[0\]'
+
+  - it: rejects a match that sets both all and any
+    set:
+      fault-remediation.ruleSets:
+        - name: hold
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+            any:
+              - kind: Node
+                expression: "true"
+          remediation:
+            stop: true
+    asserts:
+      - failedTemplate:
+          errorPattern: 'fault-remediation\.ruleSets\[0\]\.match must set exactly one of all or any'
+
+  - it: rejects a rule kind that is not Node or HealthEvent
+    set:
+      fault-remediation.ruleSets:
+        - name: hold
+          match:
+            all:
+              - kind: Pod
+                expression: "true"
+          remediation:
+            stop: true
+    asserts:
+      - failedTemplate:
+          errorPattern: 'kind must be Node or HealthEvent'
+
+  - it: rejects a drain outcome copied from node-drainer
+    set:
+      fault-remediation.ruleSets:
+        - name: hold
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+          drain:
+            stop: true
+    asserts:
+      - failedTemplate:
+          errorPattern: 'unknown key "drain". Allowed keys are name, enabled, priority, match, and remediation'
+
+  - it: rejects a rule set that has no remediation outcome
+    set:
+      fault-remediation.ruleSets:
+        - name: hold
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'fault-remediation\.ruleSets\[0\] must set remediation'
+
+  - it: rejects stop false
+    set:
+      fault-remediation.ruleSets:
+        - name: hold
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+          remediation:
+            stop: false
+    asserts:
+      - failedTemplate:
+          errorPattern: 'remediation\.stop must be true'
+
+  - it: rejects a quoted stop value
+    set:
+      fault-remediation.ruleSets:
+        - name: hold
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+          remediation:
+            stop: "true"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'remediation\.stop must be true'
+
+  - it: rejects stop together with action
+    set:
+      fault-remediation.ruleSets:
+        - name: hold
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+          remediation:
+            stop: true
+            action: RESTART_VM
+    asserts:
+      - failedTemplate:
+          errorPattern: 'remediation must set exactly one of stop: true or action'
+
+  - it: rejects action until a later release adds it
+    set:
+      fault-remediation.ruleSets:
+        - name: hold
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+          remediation:
+            action: RESTART_VM
+    asserts:
+      - failedTemplate:
+          errorPattern: 'fault-remediation\.ruleSets\[0\]\.remediation\.action is not supported in this release'
+
+  - it: rejects an unknown key under remediation
+    set:
+      fault-remediation.ruleSets:
+        - name: hold
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+          remediation:
+            stop: true
+            maxAttempts: 3
+    asserts:
+      - failedTemplate:
+          errorPattern: 'remediation has unknown key "maxAttempts". This release accepts only stop'
