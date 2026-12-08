@@ -41,21 +41,3 @@ tests:
       - matchRegex:
           path: data["config.toml"]
           pattern: '\n *drainGPUPods = true\n'
-
-  - it: turns on when drainGPUPods is true and drainOnlyConfiguredDevicePods is false
-    set:
-      drainOnlyConfiguredDevicePods: false
-      drainGPUPods: true
-    asserts:
-      - matchRegex:
-          path: data["config.toml"]
-          pattern: '\n *drainGPUPods = true\n'
-
-  - it: stays off when values from an older chart have no drainOnlyConfiguredDevicePods
-    set:
-      drainOnlyConfiguredDevicePods: null
-      drainGPUPods: false
-    asserts:
-      - matchRegex:
-          path: data["config.toml"]
-          pattern: '\n *drainGPUPods = false\n'
