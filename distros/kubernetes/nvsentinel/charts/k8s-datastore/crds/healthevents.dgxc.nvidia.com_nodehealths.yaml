@@ -245,6 +245,14 @@ spec:
               faultQuarantine:
                 description: FaultQuarantine is the section of fault-quarantine.
                 properties:
+                  endedUpTo:
+                    description: |-
+                      EndedUpTo is the spec.seq that fault-quarantine read when it recorded the end of a session, Released or
+                      Cancelled. Each entry of the quarantine annotation of an ended session has a seq at or below it. So
+                      fault-quarantine can tell a late report of an uncordon on an ended session from one on a later session.
+                    format: int64
+                    minimum: 0
+                    type: integer
                   reportAgainUpTo:
                     description: |-
                       ReportAgainUpTo is a report-again request for each open fault whose seq is at or below it. After the
@@ -274,6 +282,9 @@ spec:
                   rule: self.session >= oldSelf.session
                 - message: reportAgainUpTo must not decrease
                   rule: self.reportAgainUpTo >= oldSelf.reportAgainUpTo
+                - message: endedUpTo must not decrease
+                  rule: '!has(oldSelf.endedUpTo) || (has(self.endedUpTo) && self.endedUpTo
+                    >= oldSelf.endedUpTo)'
               faultRemediation:
                 description: FaultRemediation is the section of fault-remediation.
                 properties:
