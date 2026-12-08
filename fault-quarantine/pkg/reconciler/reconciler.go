@@ -2338,10 +2338,8 @@ func (r *Reconciler) createValidationRequestIfRequested(ctx context.Context, eve
 		if err != nil {
 			return false, nil, err
 		}
-		// The first recovery may retry creation. Later recoveries may only observe its VR.
-		if !state.Active || len(state.IDs) > 1 || event.GetId() != state.IDs[0] {
-			admitted = state.Session
-		}
+
+		admitted = state.Session // The drain check preceded the durable authorization.
 	}
 
 	tests, session, err := r.validationClient.FetchValidationTestsFromQuarantineSession(
@@ -2363,17 +2361,19 @@ func (r *Reconciler) createValidationRequestIfRequested(ctx context.Context, eve
 
 	anchor, expected := event.GetId(), ""
 
-	resume := admitted != "" && session == admitted
-	if r.validationClient.UsesNativeRequest() && (!r.config.DryRun || resume) {
-		anchor, expected, err = r.authorizeFinalRecovery(ctx, node, annotations, session, event)
+	var state pendingHandoff
+	if r.validationClient.UsesNativeRequest() && !r.config.DryRun {
+		state, err = r.authorizeFinalRecovery(ctx, node, annotations, session, event)
 		if err != nil {
 			return false, nil, err
 		}
+
+		anchor, expected = state.IDs[0], state.encode()
 	}
 
 	var guard informer.NodeCleanupGuard
 
-	if resume {
+	if expected != "" && !state.Creating {
 		var id string
 
 		id, guard, err = r.validationClient.ObserveRegisteredHandoff(ctx, node)
@@ -2384,7 +2384,15 @@ func (r *Reconciler) createValidationRequestIfRequested(ctx context.Context, eve
 		traceID := tracing.TraceIDFromMetadata(event.GetMetadata())
 		spanID := tracing.SpanIDFromSpan(tracing.SpanFromContext(ctx))
 
-		guard, err = r.validationClient.CreateValidationRequest(ctx, node, tests, session, traceID, spanID, anchor)
+		var persisted bool
+
+		guard, persisted, err = r.validationClient.CreateValidationRequest(ctx, node, tests, session, traceID, spanID, anchor)
+		if persisted && state.Creating {
+			var confirmErr error
+
+			expected, confirmErr = r.recordPersistedRequest(ctx, node, state)
+			err = errors.Join(err, confirmErr)
+		}
 		if err != nil {
 			return false, nil, err
 		}

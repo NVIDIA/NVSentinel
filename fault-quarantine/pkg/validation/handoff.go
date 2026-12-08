@@ -41,10 +41,10 @@ func isNativeRequest(gvr schema.GroupVersionResource) bool {
 }
 
 func (c *ValidationClient) createValidationRequestHandoff(ctx context.Context, gvr schema.GroupVersionResource,
-	obj *unstructured.Unstructured) (informer.NodeCleanupGuard, error) {
+	obj *unstructured.Unstructured) (informer.NodeCleanupGuard, bool, error) {
 	if c.k8sClient.DryRunMode {
 		slog.InfoContext(ctx, "DryRun mode enabled, skipping ValidationRequest creation", "name", obj.GetName())
-		return nil, nil
+		return nil, false, nil
 	}
 
 	resource := c.k8sClient.DynamicClient.Resource(gvr)
@@ -52,7 +52,7 @@ func (c *ValidationClient) createValidationRequestHandoff(ctx context.Context, g
 	created, err := resource.Create(ctx, obj, metav1.CreateOptions{})
 
 	if apierrors.IsAlreadyExists(err) && !nativeRequest {
-		return nil, nil
+		return nil, false, nil
 	}
 
 	if apierrors.IsAlreadyExists(err) {
@@ -64,18 +64,18 @@ func (c *ValidationClient) createValidationRequestHandoff(ctx context.Context, g
 			err = errors.Join(common.ErrValidationHandoffPending, common.ErrValidationRequestNotPersisted, err)
 		}
 
-		return nil, fmt.Errorf("failed to create ValidationRequest %s: %w", obj.GetName(), err)
+		return nil, false, fmt.Errorf("failed to create ValidationRequest %s: %w", obj.GetName(), err)
 	}
 
 	if !nativeRequest {
-		return nil, nil
+		return nil, true, nil
 	}
 
 	if err := c.checkValidationRequestHandoff(ctx, obj, created); err != nil {
-		return nil, errors.Join(common.ErrValidationHandoffPending, err)
+		return nil, recoveryID(obj) == recoveryID(created), errors.Join(common.ErrValidationHandoffPending, err)
 	}
 
-	return c.validationCleanupGuard(created), nil
+	return c.validationCleanupGuard(created), true, nil
 }
 
 // observeValidationHandoff reads an existing native request without registering a hold.

@@ -267,12 +267,13 @@ func (r *Reconciler) validationHandoffCleanup(
 	return params.annotationsToRemove, r.buildUncordonLabelsToRemove(params.labelsToRemove, true), nil
 }
 
-// For mixed sessions, the first ID anchors the single VR. Only the latest final
+// The first ID anchors the single VR. Only the latest final
 // recovery may clean the Node. Keep superseded IDs until cleanup so replay cannot rearm them.
-type mixedHandoff struct {
-	Session string   `json:"session"`
-	IDs     []string `json:"recoveries"`
-	Active  bool     `json:"active"`
+type pendingHandoff struct {
+	Session  string   `json:"session"`
+	IDs      []string `json:"recoveries"`
+	Active   bool     `json:"active"`
+	Creating bool     `json:"creating,omitempty"`
 }
 
 func currentRecovery(raw, anchor string) (string, error) {
@@ -288,41 +289,34 @@ func currentRecovery(raw, anchor string) (string, error) {
 	return state.IDs[len(state.IDs)-1], nil
 }
 
-func readHandoff(raw string) (mixedHandoff, error) {
-	var state mixedHandoff
+func readHandoff(raw string) (pendingHandoff, error) {
+	var state pendingHandoff
 
 	err := json.Unmarshal([]byte(raw), &state)
 	if err == nil && (state.Session == "" || len(state.IDs) == 0 || state.IDs[0] == "") {
-		err = fmt.Errorf("invalid mixed validation handoff")
+		err = fmt.Errorf("invalid pending validation handoff")
 	}
 
 	return state, err
 }
 
-func (s mixedHandoff) encode() string {
+func (s pendingHandoff) encode() string {
 	raw, _ := json.Marshal(s) // only strings and a boolean
 	return string(raw)
 }
 
 func (r *Reconciler) authorizeFinalRecovery(ctx context.Context, node *corev1.Node, annotations map[string]string,
-	session string, event *protos.HealthEvent) (string, string, error) {
+	session string, event *protos.HealthEvent) (pendingHandoff, error) {
 	q := annotations[common.QuarantineHealthEventAnnotationKey]
 	sources := annotations[common.QuarantineValidationHealthEventAnnotationKey]
 
 	id := event.GetId()
-	if annotations[common.ValidationHandoffKey] == "" {
-		matches, err := resolvesCurrentQuarantine(q, sources, event, false)
-		if matches || err != nil {
-			return id, "", err
-		}
-	}
-
 	matches, err := resolvesCurrentQuarantine(q, sources, event, true)
 	if err != nil || !matches {
-		return "", "", errors.Join(common.ErrValidationHandoffPending, err)
+		return pendingHandoff{}, errors.Join(common.ErrValidationHandoffPending, err)
 	}
 
-	var anchor, expected string
+	var authorized pendingHandoff
 
 	err = r.k8sClient.UpdateHandoffNode(ctx, node.Name, func(live *corev1.Node) error {
 		if live.UID != node.UID || live.Annotations[common.QuarantineHealthEventAnnotationKey] != q ||
@@ -335,17 +329,47 @@ func (r *Reconciler) authorizeFinalRecovery(ctx context.Context, node *corev1.No
 			return err
 		}
 
-		anchor, expected = state.IDs[0], state.encode()
-		live.Annotations[common.ValidationHandoffKey] = expected
+		authorized = state
+		live.Annotations[common.ValidationHandoffKey] = state.encode()
 
 		return nil
 	})
 
-	return anchor, expected, err
+	return authorized, err
 }
 
-func nextHandoff(raw, session, id string) (mixedHandoff, error) {
-	state := mixedHandoff{Session: session}
+// Creation and the Node patch are separate writes. Only flip Creating once the
+// API has returned the request, and never overwrite a concurrent fault or recovery.
+func (r *Reconciler) recordPersistedRequest(ctx context.Context, node *corev1.Node,
+	state pendingHandoff) (string, error) {
+	state.Creating = false
+	err := r.k8sClient.UpdateHandoffNode(ctx, node.Name, func(live *corev1.Node) error {
+		raw := live.Annotations[common.ValidationHandoffKey]
+		if live.UID != node.UID || raw == "" {
+			return common.ErrValidationHandoffPending
+		}
+
+		current, err := readHandoff(raw)
+		if err != nil {
+			return err
+		}
+
+		if current.Session != state.Session || current.IDs[0] != state.IDs[0] {
+			return common.ErrValidationHandoffPending
+		}
+
+		current.Creating = false
+		live.Annotations[common.ValidationHandoffKey] = current.encode()
+
+		return nil
+	})
+
+	// Cleanup must still match the original authorization, not a concurrent recovery.
+	return state.encode(), err
+}
+
+func nextHandoff(raw, session, id string) (pendingHandoff, error) {
+	state := pendingHandoff{Session: session, Creating: true}
 	if id == "" {
 		return state, common.ErrValidationHandoffPending
 	}
@@ -366,7 +390,9 @@ func nextHandoff(raw, session, id string) (mixedHandoff, error) {
 			return state, nil
 		}
 
-		return state, common.ErrValidationHandoffPending
+		if !state.Creating {
+			return state, common.ErrValidationHandoffPending
+		}
 	}
 
 	if slices.Contains(state.IDs, id) {

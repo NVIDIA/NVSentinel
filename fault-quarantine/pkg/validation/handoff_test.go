@@ -90,7 +90,8 @@ func TestCreateValidationRequestHandoff_RejectedCreate(t *testing.T) {
 	request.SetUID("")
 	request.SetResourceVersion("")
 	request.SetName("NOT A VALID NAME")
-	guard, err := client.createValidationRequestHandoff(t.Context(), validationRequestTestGVR(), request)
+	guard, persisted, err := client.createValidationRequestHandoff(t.Context(), validationRequestTestGVR(), request)
+	require.False(t, persisted)
 	require.Nil(t, guard)
 	require.ErrorIs(t, err, common.ErrValidationRequestNotPersisted)
 }
@@ -327,7 +328,7 @@ func TestCreateValidationRequestResource_SucceededRetry_PreservesNode(t *testing
 	_, err = resource.UpdateStatus(t.Context(), actual, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	for range 2 {
-		_, err := client.createValidationRequestHandoff(t.Context(), gvr, requested)
+		_, _, err := client.createValidationRequestHandoff(t.Context(), gvr, requested)
 		require.NoError(t, err)
 	}
 	updated, err := testClient.CoreV1().Nodes().Get(t.Context(), node.Name, metav1.GetOptions{})
@@ -385,7 +386,7 @@ func TestValidationCleanupGuard_DeleteDuringNodeWrite_PreservesQuarantine(t *tes
 	gvr := schema.GroupVersionResource{
 		Group: "nvsentinel.nvidia.com", Version: "v1alpha1", Resource: "validationrequests",
 	}
-	guard, err := client.createValidationRequestHandoff(t.Context(), gvr, requested)
+	guard, _, err := client.createValidationRequestHandoff(t.Context(), gvr, requested)
 	require.NoError(t, err)
 	cfg := rest.CopyConfig(testConfig)
 	var once sync.Once

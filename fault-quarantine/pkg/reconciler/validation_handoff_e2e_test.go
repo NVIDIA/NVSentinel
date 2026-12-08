@@ -85,7 +85,10 @@ func TestValidationHandoff_RegistrationCompletesRecovery(t *testing.T) {
 				if expired.Load() && len(args) == 1 && args[0] == sourceID {
 					return nil, nil
 				}
-				if len(args) == 1 && (args[0] == trigger || args[0] == otherID) {
+				if len(args) == 1 && args[0] == otherID {
+					return []datastore.HealthEventWithStatus{{RawEvent: directStoredHealthEvent(otherID, other, check, false, true)}}, nil
+				}
+				if len(args) == 1 && args[0] == trigger {
 					if scenario == "retry_without_node_update" && failedReads.Add(1) <= 3 {
 						return nil, errors.New("temporary handoff lookup failure")
 					}
@@ -109,7 +112,7 @@ func TestValidationHandoff_RegistrationCompletesRecovery(t *testing.T) {
 			delete(msg["fullDocument"].(datastore.Event)["healtheventstatus"].(datastore.Event), "nodequarantined")
 			w.EventsChan <- &TestEvent{Data: msg}
 			require.Eventually(t, func() bool { return len(listValidationRequestTests(ctx, t, name)) == 1 }, eventuallyTimeout, eventuallyPollInterval)
-			w.EventsChan <- &TestEvent{Data: createHealthEventBSON(generateTestID(), other, check, false, true, nil, model.StatusInProgress)}
+			w.EventsChan <- &TestEvent{Data: createHealthEventBSON(otherID, other, check, false, true, nil, model.StatusInProgress)}
 			require.Eventually(t, func() bool {
 				n, err := e2eTestClient.CoreV1().Nodes().Get(ctx, other, metav1.GetOptions{})
 				return err == nil && n.Annotations[common.QuarantineHealthEventAnnotationKey] != ""

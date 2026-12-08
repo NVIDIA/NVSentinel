@@ -379,7 +379,7 @@ func (c *ValidationClient) nodeStateShowsDrainFinished(ctx context.Context, node
 }
 
 func (c *ValidationClient) CreateValidationRequest(ctx context.Context, node *corev1.Node, tests []string, sessionID,
-	traceID, spanID, recoveryID string) (informer.NodeCleanupGuard, error) {
+	traceID, spanID, recoveryID string) (informer.NodeCleanupGuard, bool, error) {
 	data := templateData{
 		NodeName:  node.Name,
 		SessionID: sessionID,
@@ -390,14 +390,14 @@ func (c *ValidationClient) CreateValidationRequest(ctx context.Context, node *co
 
 	validationObject, _, err := templates.Render(c.resourceTemplate, data)
 	if err != nil {
-		return nil, fmt.Errorf("failed to render ValidationRequest for node %s: %w", node.Name, err)
+		return nil, false, fmt.Errorf("failed to render ValidationRequest for node %s: %w", node.Name, err)
 	}
 
 	templates.SetNodeOwnerRef(validationObject, node)
 
 	if isNativeRequest(c.resourceGVR) {
 		if recoveryID == "" {
-			return nil, fmt.Errorf("%w: %w: missing recovery event ID", common.ErrValidationHandoffPending,
+			return nil, false, fmt.Errorf("%w: %w: missing recovery event ID", common.ErrValidationHandoffPending,
 				common.ErrValidationRequestNotPersisted)
 		}
 

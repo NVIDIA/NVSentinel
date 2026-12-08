@@ -31,12 +31,16 @@ import (
 )
 
 func TestMixedValidationHandoff(t *testing.T) {
-	for _, scenario := range []string{"mixed", "same_gpu_refault"} {
+	for _, scenario := range []string{"mixed", "same_gpu_refault", "ordinary_refault", "restart_before_create"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			name := "review-" + generateShortTestID()
 			const a = "GpuNvlinkWatch"
-			const b = "GpuOtherFault"
+			b := "GpuOtherFault"
+			if scenario == "ordinary_refault" {
+				b = a
+			}
+			refault := scenario == "same_gpu_refault" || scenario == "ordinary_refault"
 			createE2ETestNode(ctx, t, name, nil, nil, nil, false)
 			t.Cleanup(func() { _ = e2eTestClient.CoreV1().Nodes().Delete(context.Background(), name, metav1.DeleteOptions{}) })
 			cfg := coldStartTestConfig()
@@ -47,7 +51,7 @@ func TestMixedValidationHandoff(t *testing.T) {
 			db := &coldStartDatabaseClient{statuses: map[string]string{}}
 			id, h2 := generateTestID(), generateTestID()
 			var entities []*protos.Entity
-			if scenario == "same_gpu_refault" {
+			if refault {
 				entities = []*protos.Entity{{EntityType: "GPU", EntityValue: "0"}}
 			}
 			healthyDoc := func(key string) datastore.Event {
@@ -67,7 +71,10 @@ func TestMixedValidationHandoff(t *testing.T) {
 				}
 				return previous(ctx, q)
 			}
-			r, w, status, _ := setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{TomlConfig: cfg, HealthEventStore: store, HandoffDB: db})
+			options := E2EReconcilerConfig{TomlConfig: cfg, HealthEventStore: store, HandoffDB: db}
+			firstCtx, stop := context.WithCancel(ctx)
+			defer stop()
+			r, w, status, _ := setupE2EReconcilerWithOptions(t, firstCtx, options)
 			q := func() string {
 				n, e := e2eTestClient.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
 				require.NoError(t, e)
@@ -82,21 +89,58 @@ func TestMixedValidationHandoff(t *testing.T) {
 			}
 			send(generateTestID(), a, false)
 			require.Eventually(t, func() bool { return strings.Contains(q(), a) }, eventuallyTimeout, eventuallyPollInterval)
-			send(generateTestID(), b, false)
-			require.Eventually(t, func() bool { v := q(); return strings.Contains(v, a) && strings.Contains(v, b) }, eventuallyTimeout, eventuallyPollInterval)
-			send(generateTestID(), a, true)
-			require.Eventually(t, func() bool { v := q(); return !strings.Contains(v, a) && strings.Contains(v, b) }, eventuallyTimeout, eventuallyPollInterval)
+			if b != a {
+				send(generateTestID(), b, false)
+				require.Eventually(t, func() bool { v := q(); return strings.Contains(v, a) && strings.Contains(v, b) }, eventuallyTimeout, eventuallyPollInterval)
+				send(generateTestID(), a, true)
+				require.Eventually(t, func() bool { v := q(); return !strings.Contains(v, a) && strings.Contains(v, b) }, eventuallyTimeout, eventuallyPollInterval)
+			}
+			if scenario == "restart_before_create" {
+				// Stop at the durable boundary: H1 authorized, but no Create call yet.
+				n, err := e2eTestClient.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+				require.NoError(t, err)
+				_, session, err := r.validationClient.FetchValidationTestsFromQuarantineSession(ctx, name, n.Annotations[common.QuarantineValidationHealthEventAnnotationKey], "")
+				require.NoError(t, err)
+				record, err := eventutil.ParseHealthEventFromEvent(healthyDoc(id))
+				require.NoError(t, err)
+				_, err = r.authorizeFinalRecovery(ctx, n, n.Annotations, session, record.HealthEvent)
+				require.NoError(t, err)
+				require.Empty(t, listValidationRequestTests(ctx, t, name))
+				// Supersession leaves only H2 to process after restart.
+				stop()
+				r, _, _, _ = setupE2EReconcilerWithOptions(t, ctx, options)
+				record, err = eventutil.ParseHealthEventFromEvent(healthyDoc(h2))
+				require.NoError(t, err)
+				_, err = newColdStartEventProcessor(t, r, db).ProcessStoredEvent(ctx, record, h2)
+				require.ErrorIs(t, err, common.ErrValidationHandoffPending)
+				list, err := e2eTestDynamicClient.Resource(validationRequestGVR).List(ctx, metav1.ListOptions{})
+				require.NoError(t, err)
+				var anchors []string
+				for _, vr := range list.Items {
+					for _, owner := range vr.GetOwnerReferences() {
+						if owner.UID == n.UID {
+							anchors = append(anchors, vr.GetAnnotations()[common.ValidationRecoveryEventID])
+							break
+						}
+					}
+				}
+				require.Equal(t, []string{id}, anchors, "exactly one request, anchored to H1")
+				registerLMHoldForTest(ctx, t, name)
+				require.Eventually(t, func() bool { return q() == "" && db.status(h2) == string(model.UnQuarantined) }, eventuallyTimeout, eventuallyPollInterval)
+				require.Empty(t, db.status(id))
+				return
+			}
 			send(id, b, true)
 			require.Eventually(t, func() bool { return len(listValidationRequestTests(ctx, t, name)) == 1 }, eventuallyTimeout, eventuallyPollInterval)
 
-			if scenario == "same_gpu_refault" {
+			if refault {
 				c := generateTestID()
 				send(c, b, false)
 				require.Eventually(t, func() bool { return status(c) != nil }, eventuallyTimeout, eventuallyPollInterval)
 				sourcesExpired.Store(true)
 			}
 			registerLMHoldForTest(ctx, t, name)
-			if scenario == "same_gpu_refault" {
+			if refault {
 				n, err := e2eTestClient.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
 				require.NoError(t, err)
 				require.NoError(t, r.finishRegisteredHandoff(ctx, name, store, db))
