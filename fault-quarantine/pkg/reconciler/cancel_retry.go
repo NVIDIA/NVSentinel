@@ -111,13 +111,6 @@ func (p pendingSessionEnd) seenOnNode(node *corev1.Node, v *datastore.NodeView) 
 	return informer.ManualChange{}
 }
 
-// seenOnOtherSession reports whether the entry saw a change on an annotation that shares no event ID with that of
-// node. It compares only the event IDs, so it needs no view. The cached Node can be newer than seenOn, so a pass with
-// no work reads the Node from the API server before it drops such an entry.
-func (p pendingSessionEnd) seenOnOtherSession(node *corev1.Node) bool {
-	return p.seen != (informer.ManualChange{}) && p.seenOnNode(node, nil) == (informer.ManualChange{})
-}
-
 // aboveEnded reports whether annotation holds an entry of the object of v above endedUpTo of v.
 func aboveEnded(annotation string, v *datastore.NodeView) bool {
 	if v == nil {

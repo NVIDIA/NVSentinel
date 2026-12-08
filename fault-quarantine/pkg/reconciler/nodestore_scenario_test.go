@@ -72,7 +72,7 @@ type nodeStoreScenario struct {
 	conn   atomic.Uint64    // a new connection for each apply, so the writer reads the object again
 	stop   func()           // ends Start and waits for it
 	// readErr is the last failed read of section. A condition function calls section, so it cannot report the error.
-	// The cleanup of the test logs it when the test fails.
+	// The cleanup of the test fails the test with it, so a check cannot pass on a read that failed.
 	readErr atomic.Pointer[error]
 }
 
@@ -97,8 +97,8 @@ func startNodeStore(t *testing.T, opts nodeStoreOptions) *nodeStoreScenario {
 	s := &nodeStoreScenario{writer: k8sstore.NewWriter(nh, 0), nh: nh, stop: func() {}}
 
 	t.Cleanup(func() {
-		if err := s.readErr.Load(); err != nil && t.Failed() {
-			t.Logf("the last failed read of a NodeHealth object: %v", *err)
+		if err := s.readErr.Load(); err != nil {
+			t.Errorf("a read of a NodeHealth object failed, so a check can have passed with no read: %v", *err)
 		}
 	})
 
@@ -137,8 +137,8 @@ func (s *nodeStoreScenario) apply(t *testing.T, events ...*protos.HealthEvent) {
 }
 
 // section returns the section of fault-quarantine in the NodeHealth object of node. It is nil when the object or
-// the section is not there, or when the read fails. It uses no testing.T, so a condition function of
-// require.Eventually or require.Never can call it, also after a timeout ended its test.
+// the section is not there, or when the read fails. The cleanup of the test then fails the test. It uses no testing.T,
+// so a condition function of require.Eventually or require.Never can call it, also after a timeout ended its test.
 func (s *nodeStoreScenario) section(node string) *v1alpha1.FaultQuarantineStatus {
 	object, err := scenarioGetObject(s, node)
 	if err != nil {

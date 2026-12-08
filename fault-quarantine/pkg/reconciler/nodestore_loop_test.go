@@ -862,7 +862,7 @@ func TestFullyDrainedInSession_Views_NeedASucceededWholeNodeDrain(t *testing.T) 
 // A pass removes only the entry of pendingCancels that its plan read. An informer callback that lands later in the
 // pass, during the rules or a write of the section, keeps its entry. So the next pass, which the callback queues, still
 // sees the uncordon or the untaint. A pass that read an entry and owes no cancel removes it, so that the entry cannot
-// cancel a later session of the node. A pass that records a release removes the entry in any case.
+// cancel a later session of the node.
 func TestReconcile_PendingCancels_RemovesOnlyTheEntryThatThePlanRead(t *testing.T) {
 	uncordoned := informer.ManualChange{Uncordoned: true}
 	untainted := informer.ManualChange{Untainted: true}
@@ -871,7 +871,7 @@ func TestReconcile_PendingCancels_RemovesOnlyTheEntryThatThePlanRead(t *testing.
 	holding := func() *datastore.QuarantineStatus { return unitSession(datastore.QuarantineStateQuarantined, 0) }
 	notQuarantined := func(n *corev1.Node) { n.Annotations, n.Spec.Unschedulable = nil, false }
 	// edited is one edit that uncordons the node and removes the quarantine annotation. Step 1 then records the
-	// release, and step 2 can start a new session in the same pass. An entry that stays cancels that new session.
+	// release, and step 2 can start a new session in the same pass.
 	edited := func(n *corev1.Node) {
 		uncordonTestNode(n)
 		delete(n.Annotations, common.QuarantineHealthEventAnnotationKey)
@@ -912,9 +912,9 @@ func TestReconcile_PendingCancels_RemovesOnlyTheEntryThatThePlanRead(t *testing.
 			events: own, change: edited, view: unitView(9, holding()), before: uncordoned,
 		},
 		{
-			// The callback of the edit lands during the record of the release, after the plan read the entries.
-			name:   "a pass that records a release removes a callback during the record",
-			events: own, change: edited, view: unitView(9, holding()), during: uncordoned,
+			// Another fault-quarantine pod can start a session during the record, and the callback can be of it.
+			name:   "a callback during the record of a release keeps its entry",
+			events: own, change: edited, view: unitView(9, holding()), during: uncordoned, want: uncordoned,
 		},
 		{
 			name:     "a pass for a Node that is gone removes the entry that it read",
@@ -969,8 +969,7 @@ func TestReconcile_PendingCancels_RemovesOnlyTheEntryThatThePlanRead(t *testing.
 
 // An entry counts only on the session that the informer saw its change on: the same annotation, an annotation that
 // shares an event ID, or an entry of the annotation above endedUpTo of the view. Each record of a session end raises
-// endedUpTo over each entry of its session, so a late callback of a session that ended does not count. The live read
-// before a pass drops an entry compares only the event IDs (seenOnOtherSession).
+// endedUpTo over each entry of its session, so a late callback of a session that ended does not count.
 func TestSeenOnNode_Annotations_CountOnlyOnTheirSession(t *testing.T) {
 	gpu0 := unitGPUEvent(5, "0")
 	gpu1 := unitGPUEvent(6, "1")
@@ -989,19 +988,16 @@ func TestSeenOnNode_Annotations_CountOnlyOnTheirSession(t *testing.T) {
 	}
 
 	tests := []struct {
-		name    string
-		seenOn  *string               // the annotation that the informer saw the change on
-		node    []*protos.HealthEvent // the entries of the annotation of the Node of the pass
-		v       *datastore.NodeView
-		counts  bool
-		sameIDs bool // the annotations share an event ID, so the cached Node can drop the entry
+		name   string
+		seenOn *string               // the annotation that the informer saw the change on
+		node   []*protos.HealthEvent // the entries of the annotation of the Node of the pass
+		v      *datastore.NodeView
+		counts bool
 	}{
-		{name: "an entry of database mode", node: []*protos.HealthEvent{escalated}, v: view(0), counts: true,
-			sameIDs: true},
-		{name: "the same annotation", seenOn: annotation(gpu0), node: []*protos.HealthEvent{gpu0}, counts: true,
-			sameIDs: true},
+		{name: "an entry of database mode", node: []*protos.HealthEvent{escalated}, v: view(0), counts: true},
+		{name: "the same annotation", seenOn: annotation(gpu0), node: []*protos.HealthEvent{gpu0}, counts: true},
 		{name: "a join that adds a key", seenOn: annotation(gpu0), node: []*protos.HealthEvent{gpu0, gpu1},
-			counts: true, sameIDs: true},
+			counts: true},
 		{name: "a join that replaces every entry", seenOn: annotation(gpu0), node: []*protos.HealthEvent{escalated},
 			v: view(3), counts: true},
 		{name: "a session that a cancel or a release ended", seenOn: annotation(gpu0),
@@ -1019,7 +1015,6 @@ func TestSeenOnNode_Annotations_CountOnlyOnTheirSession(t *testing.T) {
 
 			got := p.seenOnNode(unitNode(t, tc.node, nil), tc.v)
 			assert.Equal(t, tc.counts, got == p.seen)
-			assert.Equal(t, !tc.sameIDs, p.seenOnOtherSession(unitNode(t, tc.node, nil)))
 		})
 	}
 }
@@ -1053,30 +1048,52 @@ func TestPendingCancellations_AddSeenOn_KeepsTheFlagsOfOneSession(t *testing.T) 
 	assert.Equal(t, session2, got.seenOn)
 }
 
-// The cached Node still shows session 1 with the same fault, and the entry of an uncordon was seen on session 2. The
-// node has no NodeHealth object, so only the event IDs tie the entry to a session. So the pass has no work on the
-// cached Node, and the entry does not match it. The pass reads the Node from the API server before it drops the
-// entry, so the uncordon of an operator who cordoned the node again still ends session 2.
-func TestReconcile_EntryOfALaterSessionThanTheCache_ReadsTheLiveNode(t *testing.T) {
-	live := unitCreateNode(t, unitNode(t, []*protos.HealthEvent{unitGPUEvent(6, "0")}, func(n *corev1.Node) {
-		n.Name = "unit-lagging-" + generateShortTestID()
-	}))
-	cached := unitNode(t, []*protos.HealthEvent{unitGPUEvent(3, "0")}, func(n *corev1.Node) {
-		n.Name, n.UID = live.Name, live.UID
-	})
-	r := unitReconciler(t, cached)
+// The entry of an uncordon was seen on the annotation of the live Node, and the operator cordoned the node again. The
+// node has no NodeHealth object, so only the event IDs tie the entry to a session. The cached Node is older than the
+// Node of the callback, so the pass has no work on it. The pass reads the Node from the API server before it drops
+// the entry, so the uncordon still ends the session.
+func TestReconcile_EntryNewerThanTheCache_ReadsTheLiveNode(t *testing.T) {
+	tests := []struct {
+		name   string
+		cached []*protos.HealthEvent // the entries of the annotation of the cached Node
+		cordon bool                  // the cached Node has the cordon of fault-quarantine
+	}{
+		// The cached Node still shows session 1 with the same fault, and the entry was seen on session 2.
+		{name: "a later session", cached: []*protos.HealthEvent{unitGPUEvent(3, "0")}, cordon: true},
+		// A forced repeat of the fault added the cordon to the session, with the same event ID. The cached Node is from
+		// before the cordon, so the uncordon does not show on it.
+		{name: "the same session before its cordon", cached: []*protos.HealthEvent{unitGPUEvent(6, "0")}},
+	}
 
-	r.nodeStore = unitNodeStore{} // no view
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			live := unitCreateNode(t, unitNode(t, []*protos.HealthEvent{unitGPUEvent(6, "0")}, func(n *corev1.Node) {
+				n.Name = "unit-lagging-" + generateShortTestID()
+			}))
+			cached := unitNode(t, tc.cached, func(n *corev1.Node) {
+				n.Name, n.UID = live.Name, live.UID
 
-	seenOn := live.Annotations[common.QuarantineHealthEventAnnotationKey]
-	r.pendingCancels.addSeenOn(live.Name, informer.ManualChange{Uncordoned: true}, &seenOn)
+				if !tc.cordon {
+					delete(n.Annotations, common.QuarantineHealthEventIsCordonedAnnotationKey)
+					n.Spec.Unschedulable = false
+				}
+			})
+			r := unitReconciler(t, cached)
 
-	require.NoError(t, r.reconcile(t.Context(), live.Name))
+			r.nodeStore = unitNodeStore{} // no view
 
-	got, err := e2eTestClient.CoreV1().Nodes().Get(t.Context(), live.Name, metav1.GetOptions{})
-	require.NoError(t, err)
-	assert.NotContains(t, got.Annotations, common.QuarantineHealthEventAnnotationKey, "the pass cancels session 2")
-	assert.True(t, got.Spec.Unschedulable, "the cordon of the operator stays")
+			seenOn := live.Annotations[common.QuarantineHealthEventAnnotationKey]
+			r.pendingCancels.addSeenOn(live.Name, informer.ManualChange{Uncordoned: true}, &seenOn)
+
+			require.NoError(t, r.reconcile(t.Context(), live.Name))
+
+			got, err := e2eTestClient.CoreV1().Nodes().Get(t.Context(), live.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.NotContains(t, got.Annotations, common.QuarantineHealthEventAnnotationKey,
+				"the pass cancels the session")
+			assert.True(t, got.Spec.Unschedulable, "the cordon of the operator stays")
+		})
+	}
 }
 
 // A quarantine annotation that cannot be parsed counts get_node_annotations_error once in each pass. A pass with work

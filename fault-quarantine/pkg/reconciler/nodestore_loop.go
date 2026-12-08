@@ -224,13 +224,7 @@ func (r *Reconciler) reconcile(ctx context.Context, name string) error {
 		return err
 	}
 
-	// A recorded release ends the session of each earlier uncordon or untaint, and step 2 starts no session before
-	// this point. So the entry goes, also when a callback changed it during the record.
-	if p.step1.rule == ruleRecordRelease {
-		r.pendingCancels.remove(name)
-	} else {
-		r.pendingCancels.removeIfUnchanged(name, p.pending) // no cancel is owed
-	}
+	r.pendingCancels.removeIfUnchanged(name, p.pending) // no cancel is owed
 
 	return r.runSteps2And3(ctx, name, p)
 }
@@ -282,10 +276,11 @@ type plan struct {
 	matches []*protos.HealthEvent
 	ruleErr error
 	// pending is the entry of pendingCancels that the plan read. The pass removes the entry only while no informer
-	// callback changed it after this read. So an uncordon or an untaint during the pass stays for the next pass. A
-	// pass that records a release removes the entry in any case. A late callback can report a change that a pass
-	// already handled, and its entry stays too. The entry counts only on the session that the informer saw the change
-	// on (seenOnNode), so a late callback of a session that ended does not end a later session.
+	// callback changed it after this read. So an uncordon or an untaint during the pass stays for the next pass. This
+	// includes a callback during the record of a release, because another fault-quarantine pod can start a session in
+	// that time. A late callback can report a change that a pass already handled, and its entry stays too. The entry
+	// counts only on the session that the informer saw the change on (seenOnNode), so a late callback of a session that
+	// ended does not end a later session.
 	pending pendingSessionEnd
 }
 
@@ -295,10 +290,11 @@ func (p *plan) idle() bool {
 	return p.step1.rule == ruleNone && len(p.matches) == 0 && p.ruleErr == nil && !p.release
 }
 
-// planPass reads the Node and the view, and plans the pass. It returns nil when the pass has no work, so a pass for an
-// open fault that no rule matches reads only caches. A pass with work plans again on the Node from the API server, as
-// ADR-067 step 1 asks. So every decision outside a Node update uses one snapshot of the Node. A pass also plans again
-// before it drops an entry seen on an annotation that shares no event ID with the cached Node (seenOnOtherSession).
+// planPass reads the Node and the view, and plans the pass. It returns nil when the pass has no work and read no entry
+// of pendingCancels, so a pass for an open fault that no rule matches reads only caches. Any other pass plans again on
+// the Node from the API server, as ADR-067 step 1 asks. So every decision outside a Node update uses one snapshot of
+// the Node. The cached Node can be older than the Node on which the informer saw an uncordon or an untaint, so a plan
+// on the cached Node never drops an entry.
 func (r *Reconciler) planPass(ctx context.Context, name string) (*plan, error) {
 	node, live, err := r.nodeForPass(ctx, name)
 	if node == nil {
@@ -320,9 +316,7 @@ func (r *Reconciler) planPass(ctx context.Context, name string) (*plan, error) {
 
 	p.matches, p.ruleErr = r.matchingFaults(ctx, p.candidates)
 
-	if p.idle() && !p.pending.seenOnOtherSession(node) {
-		r.pendingCancels.removeIfUnchanged(name, p.pending)
-
+	if p.idle() && p.pending == (pendingSessionEnd{}) {
 		return nil, nil
 	}
 
