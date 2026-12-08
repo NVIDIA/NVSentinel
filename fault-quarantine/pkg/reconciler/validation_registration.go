@@ -29,6 +29,7 @@ import (
 	"k8s.io/client-go/util/workqueue"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
+	"github.com/nvidia/nvsentinel/commons/pkg/kubeclient"
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
@@ -337,7 +338,17 @@ func (r *Reconciler) authorizeFinalRecovery(ctx context.Context, node *corev1.No
 		return nil
 	})
 
+	// Without a durable authorization or request, only replay can resume the handoff.
+	if isTransientAuthorizationError(err) {
+		return pendingHandoff{}, errors.Join(common.ErrValidationHandoffPending, common.ErrValidationRequestNotPersisted, err)
+	}
+
 	return authorized, err
+}
+
+func isTransientAuthorizationError(err error) bool {
+	return err != nil && (kubeclient.IsRetryableNodePatchError(err) ||
+		apierrors.IsInternalError(err) || errors.Is(err, context.DeadlineExceeded))
 }
 
 // Creation and the Node patch are separate writes. Only flip Creating once the

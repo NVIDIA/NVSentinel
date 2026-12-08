@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
+	"github.com/nvidia/nvsentinel/commons/pkg/kubeclient"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
@@ -31,7 +32,7 @@ import (
 )
 
 func TestMixedValidationHandoff(t *testing.T) {
-	for _, scenario := range []string{"mixed", "same_gpu_refault", "ordinary_refault", "restart_before_create"} {
+	for _, scenario := range []string{"mixed", "same_gpu_refault", "ordinary_refault", "restart_before_create", "authorization_write_failure"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			name := "review-" + generateShortTestID()
@@ -130,6 +131,19 @@ func TestMixedValidationHandoff(t *testing.T) {
 				require.Empty(t, db.status(id))
 				return
 			}
+			if scenario == "authorization_write_failure" {
+				stop()
+				options.Clientset = newConnResetProxy(t, name, int32(kubeclient.NodePatchBackoff().Steps), false).clientset(t)
+				r, w, _, _ = setupE2EReconcilerWithOptions(t, ctx, options)
+				record, err := eventutil.ParseHealthEventFromEvent(healthyDoc(id))
+				require.NoError(t, err)
+				_, err = newColdStartEventProcessor(t, r, db).ProcessStoredEvent(ctx, record, id)
+				require.ErrorIs(t, err, common.ErrValidationRequestNotPersisted)
+				require.ErrorIs(t, err, common.ErrValidationHandoffPending)
+				require.Empty(t, db.status(id))
+				require.NotEmpty(t, q())
+				require.Empty(t, listValidationRequestTests(ctx, t, name))
+			}
 			send(id, b, true)
 			require.Eventually(t, func() bool { return len(listValidationRequestTests(ctx, t, name)) == 1 }, eventuallyTimeout, eventuallyPollInterval)
 
@@ -150,6 +164,7 @@ func TestMixedValidationHandoff(t *testing.T) {
 				require.NoError(t, err)
 				_, err = newColdStartEventProcessor(t, r, db).ProcessStoredEvent(ctx, record, id)
 				require.ErrorIs(t, err, common.ErrValidationHandoffPending)
+				require.NotErrorIs(t, err, common.ErrValidationRequestNotPersisted)
 				require.NotEmpty(t, q())
 				send(h2, b, true)
 				require.Eventually(t, func() bool { return q() == "" }, eventuallyTimeout, eventuallyPollInterval)
