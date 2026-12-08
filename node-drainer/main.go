@@ -147,6 +147,12 @@ func run() error {
 		return fmt.Errorf("failed to initialize components: %w", err)
 	}
 
+	if components.NodeStore != nil {
+		ff.Set("custom_drain", components.CustomDrainEnabled)
+
+		return runNodeStore(g, gCtx, components, readinessChecker)
+	}
+
 	readinessChecker.SetWatcher(components.EventWatcher)
 
 	ff.Set("custom_drain", components.CustomDrainEnabled)
@@ -217,6 +223,19 @@ func handleColdStart(gCtx context.Context, components *initializer.Components) {
 	}); err != nil {
 		slog.ErrorContext(gCtx, "Cold start handling failed", "error", err)
 	}
+}
+
+// runNodeStore runs node-drainer in Kubernetes mode (ADR-067) until gCtx ends. There is no change stream and no cold
+// start: each pass reads the current state of a node. An error of the loop stops the process, so it exits with 1.
+func runNodeStore(g *errgroup.Group, gCtx context.Context, components *initializer.Components,
+	readinessChecker *server.DatastoreReadinessChecker) error {
+	g.Go(func() error {
+		defer components.QueueManager.Shutdown() // NewReconciler starts the queue of database mode
+
+		return components.Reconciler.RunNodeStore(gCtx, components.NodeStore, readinessChecker, nil)
+	})
+
+	return g.Wait()
 }
 
 func newInitializationParams(

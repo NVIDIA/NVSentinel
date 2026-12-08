@@ -71,6 +71,9 @@ type Components struct {
 	CustomDrainEnabled bool
 	StartFresh         bool
 	ColdStartAfterTime time.Time
+	// NodeStore is set only with the kubernetes datastore provider (ADR-067). main.go then runs the NodeStore loop,
+	// and EventWatcher and DatabaseClient are nil.
+	NodeStore datastore.NodeStore
 }
 
 // InitializeAll creates all node-drainer runtime dependencies from the given params and returns them as Components.
@@ -108,6 +111,10 @@ func InitializeAll(ctx context.Context, params InitializationParams) (*Component
 		*configs.tomlCfg, configs.databaseConfig, clientTokenConfig, stateManager,
 		params.RequeueBackoffBase,
 	)
+
+	if configs.dsConfig.Provider == datastore.ProviderKubernetes {
+		return initializeNodeStoreComponents(ctx, params, configs, kube, reconcilerCfg)
+	}
 
 	ds, err := datastore.NewDataStore(ctx, *configs.dsConfig)
 	if err != nil {
@@ -154,12 +161,43 @@ func InitializeAll(ctx context.Context, params InitializationParams) (*Component
 	}, nil
 }
 
+// initializeNodeStoreComponents builds the components of Kubernetes mode (ADR-067). The datastore reads the NodeHealth
+// objects with the Kubernetes client configuration of the module: its kubeconfig, QPS, burst and audit wrapper. There
+// is no database client and no change stream.
+func initializeNodeStoreComponents(ctx context.Context, params InitializationParams, configs *initConfigs,
+	kube *kubeComponents, reconcilerCfg config.ReconcilerConfig) (*Components, error) {
+	configs.dsConfig.RESTConfig = kube.restConfig
+
+	ds, err := datastore.NewDataStore(ctx, *configs.dsConfig)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create datastore: %w", err)
+	}
+
+	reconcilerInstance, err := reconciler.NewReconciler(reconcilerCfg, params.DryRun, kube.clientSet, kube.informers,
+		nil, ds.HealthEventStore(), kube.dynamicClient, kube.restMapper)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize reconciler: %w", err)
+	}
+
+	slog.InfoContext(ctx, "Initialization completed successfully", "provider", configs.dsConfig.Provider)
+
+	return &Components{
+		Informers:          kube.informers,
+		QueueManager:       reconcilerInstance.GetQueueManager(),
+		Reconciler:         reconcilerInstance,
+		DataStore:          ds,
+		CustomDrainEnabled: configs.tomlCfg.CustomDrain.Enabled,
+		NodeStore:          ds.NodeStore(datastore.ConsumerNodeDrainer),
+	}, nil
+}
+
 // kubeComponents holds the Kubernetes clients and the informers they feed.
 type kubeComponents struct {
 	clientSet     kubernetes.Interface
 	dynamicClient dynamic.Interface
 	restMapper    *restmapper.DeferredDiscoveryRESTMapper
 	informers     *informers.Informers
+	restConfig    *rest.Config // the client configuration of the module, for the kubernetes datastore
 }
 
 // initializeKubeComponents builds the Kubernetes clients and the informers. The pod drain
@@ -213,6 +251,7 @@ func initializeKubeComponents(
 		dynamicClient: dynamicClient,
 		restMapper:    restMapper,
 		informers:     informersInstance,
+		restConfig:    restConfig,
 	}, nil
 }
 
@@ -282,9 +321,14 @@ func loadConfigurations(params InitializationParams) (*initConfigs, error) {
 		return nil, fmt.Errorf("failed to load datastore config: %w", err)
 	}
 
-	tokenConfig, err := sdkconfig.TokenConfigFromEnv("node-drainer")
-	if err != nil {
-		return nil, fmt.Errorf("failed to load token configuration: %w", err)
+	// Kubernetes mode keeps no resume token, so it needs no database settings (ADR-067).
+	var tokenConfig sdkconfig.TokenConfig
+
+	if dsConfig.Provider != datastore.ProviderKubernetes {
+		tokenConfig, err = sdkconfig.TokenConfigFromEnv("node-drainer")
+		if err != nil {
+			return nil, fmt.Errorf("failed to load token configuration: %w", err)
+		}
 	}
 
 	// Convert to legacy DatabaseConfig interface for compatibility with existing factory.

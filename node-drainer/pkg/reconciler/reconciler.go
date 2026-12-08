@@ -34,6 +34,7 @@ import (
 	"k8s.io/client-go/restmapper"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
+	"github.com/nvidia/nvsentinel/commons/pkg/nodeloop"
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
@@ -101,6 +102,11 @@ type Reconciler struct {
 	// have registered meanwhile, and the old node's DrainRequest must not drain it. A restart
 	// forgets them, and the event is then evaluated again.
 	deletedNodeCancels sync.Map
+
+	// Kubernetes mode only (ADR-067). RunNodeStore sets them, so database mode keeps the zero values.
+	nodeStore datastore.NodeStore // the NodeHealth objects
+	loop      *nodeloop.Loop      // the queue of node names and its worker
+	draining  sync.Map            // the names of the nodes whose last pass left a Running drain record
 }
 
 // NewReconciler creates the drain evaluator and registers the reconciler with its event queue.
@@ -1295,10 +1301,13 @@ func (r *Reconciler) updateNodeDrainStatus(ctx context.Context,
 }
 
 // setNodeDraining sets the node state label to draining. When the write succeeds, it also marks the node as draining
-// in the queue. The queue then puts later events of the node in the low lane.
-func (r *Reconciler) setNodeDraining(ctx context.Context, nodeName string) {
-	if _, err := r.Config.StateManager.UpdateNVSentinelStateNodeLabel(ctx,
-		nodeName, statemanager.DrainingLabelValue, false); err != nil {
+// in the queue. The queue then puts later events of the node in the low lane. It reports whether the label holds
+// draining after the call. That is also true for a write that landed and then returned the error of an unexpected
+// state transition.
+func (r *Reconciler) setNodeDraining(ctx context.Context, nodeName string) bool {
+	modified, err := r.Config.StateManager.UpdateNVSentinelStateNodeLabel(ctx,
+		nodeName, statemanager.DrainingLabelValue, false)
+	if err != nil {
 		_, span := tracing.StartSpan(ctx, "node_drainer.update_node_drain_status")
 		slog.ErrorContext(ctx, "Failed to update node label to draining",
 			"node", nodeName,
@@ -1310,9 +1319,13 @@ func (r *Reconciler) setNodeDraining(ctx context.Context, nodeName string) {
 			attribute.String("node_drainer.error.message", err.Error()),
 		)
 		span.End()
-	} else {
-		r.queueManager.MarkNodeDraining(nodeName)
+
+		return modified
 	}
+
+	r.queueManager.MarkNodeDraining(nodeName)
+
+	return true
 }
 
 func (r *Reconciler) updateNodeUserPodsEvictedStatus(ctx context.Context, database queue.DataStore,
