@@ -93,11 +93,9 @@ func (p *TokenProvider) fetchNewToken(ctx context.Context) (string, error) {
 
 	attempt := 0
 
-	backoffConfig := p.backoff
-
 	// DelayFunc keeps returning the jittered Cap once it is reached, while ExponentialBackoff
 	// would stop retrying there. The condition below enforces Steps.
-	err := backoffConfig.DelayFunc().Until(ctx, true, true, func(ctx context.Context) (bool, error) {
+	err := p.backoff.DelayFunc().Until(ctx, true, true, func(ctx context.Context) (bool, error) {
 		req, reqErr := p.createTokenRequest(ctx)
 		if reqErr != nil {
 			return false, reqErr
@@ -112,7 +110,7 @@ func (p *TokenProvider) fetchNewToken(ctx context.Context) (string, error) {
 					"statusCode", statusCode,
 					"error", execErr)
 
-				if attempt >= backoffConfig.Steps {
+				if attempt >= p.backoff.Steps {
 					return false, wait.ErrorInterrupted(nil)
 				}
 
