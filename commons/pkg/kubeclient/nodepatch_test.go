@@ -210,6 +210,61 @@ func TestNodePatcher_Conflict_RefreshesLiveNodeBeforeRetry(t *testing.T) {
 	assert.Equal(t, "true", updated.Labels["desired"])
 }
 
+// A Versioned patcher puts the resourceVersion of the Node that mutate saw in a
+// patch that changes only an annotation, so the patch never lands on a Node that
+// changed after that copy. A change of nothing still sends no patch.
+func TestNodePatcher_Versioned_EachPatchCarriesTheVersion(t *testing.T) {
+	annotate := func(n *v1.Node) error {
+		n.Annotations = map[string]string{"a": "1"}
+
+		return nil
+	}
+
+	tests := []struct {
+		name      string
+		versioned bool
+		mutate    func(*v1.Node) error
+		want      string // the patch, or "" for no patch
+	}{
+		{
+			name:      "an annotation of a Versioned patcher",
+			versioned: true,
+			mutate:    annotate,
+			want:      `{"metadata":{"annotations":{"a":"1"},"resourceVersion":"1"}}`,
+		},
+		{name: "an annotation", mutate: annotate, want: `{"metadata":{"annotations":{"a":"1"}}}`},
+		{name: "no change of a Versioned patcher", versioned: true, mutate: func(*v1.Node) error { return nil }},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cached := node(nil, nil)
+			clientset := fake.NewSimpleClientset(cached.DeepCopy())
+
+			var patches []string
+
+			clientset.PrependReactor("patch", "nodes", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				patches = append(patches, string(action.(k8stesting.PatchAction).GetPatch()))
+
+				return false, nil, nil
+			})
+
+			patcher := NodePatcher{Versioned: tt.versioned}
+			_, err := patcher.Patch(t.Context(), clientset.CoreV1().Nodes(), cached.Name, cached, tt.mutate)
+			require.NoError(t, err)
+
+			if tt.want == "" {
+				assert.Empty(t, patches, "a change of nothing must not cost an API call")
+
+				return
+			}
+
+			require.Len(t, patches, 1)
+			assert.JSONEq(t, tt.want, patches[0])
+		})
+	}
+}
+
 // A shutting-down client fails requests with a wrapped context error. Such a
 // failure must surface as an error rather than letting Patch mutate a node it
 // never read.
