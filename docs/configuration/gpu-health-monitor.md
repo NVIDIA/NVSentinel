@@ -269,6 +269,8 @@ This value is the list of DCGM error code names to suppress, as DCGM reports the
 
 An entry can also name a DCGM severity, as `CODE:WARN` or `CODE:FAIL`. Such an entry drops only the health check incidents that DCGM reports at that severity, and the GPU Health Monitor still reports the code at the other severity. An entry without a severity drops the code at every severity, as before. The severity is case-insensitive. Any other suffix stops the GPU Health Monitor at startup with a configuration error. The field watches of the GPU Health Monitor, for example `GpuThermalMarginWatch` and `GpuPowerBrakeWatch`, have no DCGM severity, so entries with a severity do not apply to them.
 
+The severity suffix needs a GPU Health Monitor image that supports it, from the first release after v1.35.0. An older image reads `CODE:WARN` as the name of a code that DCGM never reports, so it suppresses nothing for that code. Upgrade the image together with the chart, and remove the suffix before you roll the image back.
+
 The defaults include throttling. Of the errors that these two watches raise, throttling is the only one that tracks load and not a fault. It maps to `NONE`, so it produces only node events.
 
 | Watch | Suppressed | Still reported |
@@ -649,6 +651,8 @@ Use this value for a code whose single-poll occurrences are transients and not f
 The [NVLink-down suppression](#nvlink-suppression-on-unbridged-pcie-cards) cannot cover this case. It is metadata-based, and it intentionally fails closed on SXM, where an untrained link looks the same as a dead link. A time-based threshold separates the two: an untrained link trains, but a dead link does not.
 
 The key of the streak is `(error code, GPU)`. The streak resets when the code is absent for that GPU in a poll. Thus, a code that appears on alternate polls for a GPU never accumulates, and the GPU Health Monitor never publishes it.
+
+An incident that [`suppressedErrorCodes`](#suppressederrorcodes) drops does not count as present. With an entry such as `CODE:WARN`, a poll in which the code appears only at WARN resets the streak for that code and GPU. A FAIL of that code that alternates with WARN therefore never reaches its threshold. This is intended: a WARN poll means that the condition cleared, so the FAILs are not consecutive. If you need every FAIL of such a code, do not set a threshold for it.
 
 The key is the code and the GPU, not the individual link. A GPU can report one down link on one poll and a different down link on the next poll. That GPU keeps its streak, because it has had a link down continuously. A streak also survives a failed poll, because a DCGM timeout observes nothing and must not clear the streak.
 
