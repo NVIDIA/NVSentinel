@@ -44,6 +44,7 @@ type nodeSelectorInformers struct {
 	// liveNodes is the API server view. A nil map serves nodes, so the cache and the API server agree.
 	liveNodes map[string]*v1.Node
 	liveErr   error
+	liveReads int
 	podChecks int
 }
 
@@ -59,6 +60,8 @@ func (i *nodeSelectorInformers) GetNode(nodeName string) (*v1.Node, error) {
 
 // GetLiveNode serves the API server view that the stop rule sets read.
 func (i *nodeSelectorInformers) GetLiveNode(_ context.Context, nodeName string) (*v1.Node, error) {
+	i.liveReads++
+
 	if i.liveErr != nil {
 		return nil, i.liveErr
 	}

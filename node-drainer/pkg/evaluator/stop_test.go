@@ -16,6 +16,7 @@ package evaluator
 
 import (
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model/modeltest"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
 	"github.com/nvidia/nvsentinel/node-drainer/pkg/config"
 )
 
@@ -269,6 +271,98 @@ func TestEvaluateEventWithDatabase_StopRule_ReadsLiveNode(t *testing.T) {
 	}
 }
 
+// The quarantine check and the stop rule sets read one copy of the node. After the node recovers,
+// a lagging cache can still have the quarantine annotation while the live node has lost the stop
+// label. Mixed reads see an active quarantine with no stop, and the node drains after it recovered.
+func TestEvaluateEventWithDatabase_StopRule_QuarantineCheckReadsTheSameNode(t *testing.T) {
+	const nodeName = "recovering-node"
+
+	held := quarantinedNode(nodeName, map[string]string{"pool": "quarantine-only"})
+	recovered := labelledNode(nodeName, map[string]string{"other": "value"})
+
+	tests := []struct {
+		name          string
+		withStopRules bool
+		cached        *v1.Node
+		live          *v1.Node
+		wantAction    DrainAction
+		wantStatus    model.Status
+		wantLiveReads int
+	}{
+		{
+			name:          "recovered node with a stale cache is cancelled, not drained",
+			withStopRules: true,
+			cached:        held,
+			live:          recovered,
+			wantAction:    ActionCancel,
+			wantStatus:    model.Cancelled,
+			wantLiveReads: 1,
+		},
+		{
+			name:          "quarantine that the cache has not seen yet is stopped, not cancelled",
+			withStopRules: true,
+			cached:        recovered,
+			live:          held,
+			wantAction:    ActionStop,
+			wantStatus:    model.Stopped,
+			wantLiveReads: 1,
+		},
+		{
+			name:          "without stop rule sets the quarantine check reads the cache",
+			cached:        recovered,
+			live:          held,
+			wantAction:    ActionCancel,
+			wantStatus:    model.Cancelled,
+			wantLiveReads: 0,
+		},
+	}
+
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			nodeInformers := &nodeSelectorInformers{
+				nodes:     map[string]*v1.Node{nodeName: tt.cached},
+				liveNodes: map[string]*v1.Node{nodeName: tt.live},
+			}
+			evaluator := newPassNodeEvaluator(t, "same-node-"+strconv.Itoa(i), tt.withStopRules, nodeInformers)
+			recorder := &decisionRecorder{}
+
+			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), alreadyQuarantinedEvent(nodeName), nil, nil,
+				recorder.record)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantAction, result.Action)
+			require.Equal(t, tt.wantStatus, result.Status)
+			require.Equal(t, tt.wantLiveReads, nodeInformers.liveReads, "a pass reads the live node at most once")
+
+			if tt.wantAction == ActionStop {
+				require.Len(t, recorder.decisions, 1)
+				require.True(t, recorder.decisions[0].GetStopped())
+
+				return
+			}
+
+			require.Empty(t, recorder.decisions, "a cancelled event records no decision")
+		})
+	}
+}
+
+func newPassNodeEvaluator(t *testing.T, ruleName string, withStopRules bool,
+	nodeInformers *nodeSelectorInformers) *NodeDrainEvaluator {
+	t.Helper()
+
+	if withStopRules {
+		return newStopEvaluatorWithInformers(t, ruleName, stopPoolExpression, nodeInformers)
+	}
+
+	return newEvaluatorWithRuleSets(t, nil, nodeInformers)
+}
+
+func quarantinedNode(name string, labels map[string]string) *v1.Node {
+	node := labelledNode(name, labels)
+	node.Annotations = map[string]string{common.QuarantineHealthEventAnnotationKey: "{}"}
+
+	return node
+}
+
 func TestEvaluateEventWithDatabase_StopRule_KeepsPartialScope(t *testing.T) {
 	const nodeName = "partial-stop-node"
 
@@ -330,10 +424,17 @@ func newStopEvaluatorWithInformers(t *testing.T, ruleName, expression string,
 	nodeInformers *nodeSelectorInformers) *NodeDrainEvaluator {
 	t.Helper()
 
+	return newEvaluatorWithRuleSets(t, []config.DrainRuleSet{stopRuleSet(ruleName, expression)}, nodeInformers)
+}
+
+func newEvaluatorWithRuleSets(t *testing.T, ruleSets []config.DrainRuleSet,
+	nodeInformers *nodeSelectorInformers) *NodeDrainEvaluator {
+	t.Helper()
+
 	cfg := config.TomlConfig{
 		SystemNamespaces:              "kube-*",
 		UserNamespaces:                []config.UserNamespace{{Name: "*", Mode: config.ModeImmediateEvict}},
-		RuleSets:                      []config.DrainRuleSet{stopRuleSet(ruleName, expression)},
+		RuleSets:                      ruleSets,
 		PartialRemediationEntityTypes: modeltest.GPUEntityTypes(),
 	}
 
