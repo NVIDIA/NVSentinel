@@ -39,6 +39,7 @@ type TokenProvider struct {
 	clientSecret string
 	scope        string
 	client       *http.Client
+	backoff      wait.Backoff
 
 	mu             sync.Mutex
 	cachedToken    string
@@ -66,6 +67,13 @@ func NewTokenProvider(tokenURL, clientID, clientSecret, scope string, insecureSk
 				},
 			},
 		},
+		backoff: wait.Backoff{
+			Steps:    8,
+			Duration: 1 * time.Second,
+			Factor:   2.0,
+			Jitter:   0.1,
+			Cap:      10 * time.Second,
+		},
 	}
 }
 
@@ -85,15 +93,11 @@ func (p *TokenProvider) fetchNewToken(ctx context.Context) (string, error) {
 
 	attempt := 0
 
-	backoffConfig := wait.Backoff{
-		Steps:    8,
-		Duration: 1 * time.Second,
-		Factor:   2.0,
-		Jitter:   0.1,
-		Cap:      10 * time.Second,
-	}
+	backoffConfig := p.backoff
 
-	err := wait.ExponentialBackoffWithContext(ctx, backoffConfig, func(ctx context.Context) (bool, error) {
+	// DelayFunc keeps returning the jittered Cap once it is reached, while ExponentialBackoff
+	// would stop retrying there. The condition below enforces Steps.
+	err := backoffConfig.DelayFunc().Until(ctx, true, true, func(ctx context.Context) (bool, error) {
 		req, reqErr := p.createTokenRequest(ctx)
 		if reqErr != nil {
 			return false, reqErr
@@ -107,6 +111,10 @@ func (p *TokenProvider) fetchNewToken(ctx context.Context) (string, error) {
 					"attempt", attempt,
 					"statusCode", statusCode,
 					"error", execErr)
+
+				if attempt >= backoffConfig.Steps {
+					return false, wait.ErrorInterrupted(nil)
+				}
 
 				return false, nil
 			}
