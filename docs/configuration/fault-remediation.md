@@ -183,7 +183,7 @@ fault-remediation adds the `nvsentinel.nvidia.com/equivalence-group` annotation 
 
 While the health event waits, fault-remediation writes no `FaultRemediated` status and no `remediation-failed` label, and the node keeps the `remediating` label. fault-remediation gives back the attempt that it counted, so the wait does not use an attempt of [`maxRemediationAttempts`](#maximum-remediation-attempts). In rare cases the node update that gives the attempt back fails, and the attempt stays counted.
 
-The retries continue while the quarantine holds the event and the existing CR stays. The Janitor can delete the existing CR when its TTL expires. [TTL-based CR cleanup](janitor.md#ttl-based-cr-cleanup) lists the CRs that it deletes, which include a completed `ExternalRemediationRequest`. The Janitor does not delete a CR with the `nvsentinel.nvidia.com/preserve: "true"` annotation. If the Janitor does not delete the CR, delete it yourself after it finishes.
+The retries continue while the quarantine holds the event and the existing CR stays. The Janitor can delete the existing `GPUReset` when its TTL expires (see [TTL-based CR cleanup](janitor.md#ttl-based-cr-cleanup)). The Janitor does not delete a CR with the `nvsentinel.nvidia.com/preserve: "true"` annotation. If the Janitor does not delete the CR, delete it yourself after it finishes.
 
 For a partial GPU drain, set `impactedEntityScope` to `GPU_UUID`. node-drainer uses the same selection rule for `GPU_UUID`, so the drain and the reset target the same GPU.
 
