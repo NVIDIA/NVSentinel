@@ -118,7 +118,7 @@ If the new certificate has a different CA, keep both CAs trusted during the chan
    openssl x509 -in tls.crt -noout -fingerprint -sha256
    ```
 
-   Continue only when every pod shows the fingerprint of `tls.crt`. If a pod still shows the old fingerprint after a few minutes, delete that pod and check again.
+   Continue only when every pod shows the fingerprint of `tls.crt`. If a pod still shows the old fingerprint after a few minutes, run the `kubectl rollout restart` from step 3 again and check again. The restart starts a new pod before it stops the old one, so the webhook stays available.
 
 5. Run `helm upgrade` with only the new CA in `caCert`:
 
