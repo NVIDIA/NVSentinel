@@ -18,6 +18,7 @@ release:
   namespace: nvsentinel
 templates:
   - charts/janitor/templates/deployment.yaml
+  - charts/janitor/templates/configmap.yaml
   - charts/janitor/templates/clusterrole.yaml
 set:
   global.janitor.enabled: true
