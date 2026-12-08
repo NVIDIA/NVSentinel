@@ -60,7 +60,7 @@ flowchart LR
     Check -- "RunDiagnostic(gpu_uuids)<br/>(gRPC over UDS)" --> Proxy
     LCM -- "RunDiagnostic(all_gpus=true)<br/>(gRPC over UDS)" --> Proxy
 
-    L -. "dcgm.version" .-> Proxy
+    L -. "dcgm.version" .-> Node
 
     Proxy -- "DCGM bindings" --> HE
 
@@ -188,7 +188,7 @@ sequenceDiagram
 
 Consolidates to a single lane-agnostic `gpu-health-monitor` DaemonSet and one shared image across all DCGM lanes, dropping DCGM bindings, GPU access, DCGM host-driver volume mounts, `hostNetwork`, and privileges in all modes. Schedules via required `nodeAffinity` (`nvsentinel.dgxc.nvidia.com/dcgm.version` `In` the `.label` values of `global.dcgm.versionLanes`), so it runs only on nodes backed by a configured proxy lane (and still evicts when `nvsentinel.dgxc.nvidia.com/managed=false` removes `dcgm.version`) without restarting when a node changes lanes.
 
-- **Startup, restarts, and reconnects:** Preserves field cursors across reconnects so samples are never double-counted, and waits up to 5 minutes (`300s`) at pod startup for `/var/run/nvsentinel-dcgm-proxy.sock` so cold proxy image pulls on upgrade or boot do not cordon healthy nodes. Drops local `ProbeWatchdog` (bounded gRPC timeouts replace unguarded C calls) and calls the proxy with `wait_for_ready=True` and timeout `ProbeDeadlineSeconds + 10s` (`55s` default), absorbing normal rolling proxy restarts while reporting `GpuDcgmConnectivityFailure` (`CONTACT_SUPPORT`) after the timeout (and surfacing `UNAVAILABLE` immediately when the proxy is up but DCGM is unreachable).
+- **Startup, restarts, and reconnects:** Preserves field cursors across reconnects so samples are never double-counted, and waits up to 5 minutes (`300s`) at pod startup for `/var/run/nvsentinel-dcgm-proxy.sock` so cold proxy image pulls on upgrade or boot do not cordon healthy nodes. Drops local `ProbeWatchdog` (bounded gRPC timeouts replace unguarded C calls), calls the proxy with `wait_for_ready=True`, and retries transport-interrupted read RPCs within a `ProbeDeadlineSeconds + 10s` (`55s` default) budget — absorbing both pre-connect and mid-RPC proxy restarts while reporting `GpuDcgmConnectivityFailure` (`CONTACT_SUPPORT`) after the budget expires (and surfacing `UNAVAILABLE` immediately when the proxy is up but DCGM is unreachable).
 - **Embedded-mode hang signal:** Passes `ProbeDeadlineSeconds` per RPC via gRPC metadata. When any RPC returns `dcgm-embedded-hang: true`, `gpu-health-monitor` emits only `GpuDcgmUnresponsive` (`DCGM_PROBE_HANG`, `RESTART_BM`, honoring `probeStoreOnly`) and aborts that poll cycle.
 
 ### 4. Lifecycle manager (`lifecycle-manager`) ([#2448](https://github.com/NVIDIA/NVSentinel/issues/2448))
