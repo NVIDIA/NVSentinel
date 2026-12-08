@@ -18,6 +18,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
+
+	"github.com/nvidia/nvsentinel/commons/pkg/ruleset"
 )
 
 // CR Status constants for event processing metrics
@@ -28,6 +30,8 @@ const (
 	CRStatusCreated = "created"
 	CRStatusSkipped = "skipped"
 	CRStatusWaiting = "waiting"
+	// CRStatusStopped counts events that a stop rule set matched. They get no CR.
+	CRStatusStopped = "stopped"
 )
 
 var (
@@ -114,4 +118,8 @@ var (
 		},
 		[]string{"error_type", labelNodeName},
 	)
+
+	// RuleSets counts the wins and the evaluation errors of each stop rule set.
+	// fault-remediation serves only the controller-runtime registry.
+	RuleSets = ruleset.NewMetrics("fault-remediation", ruleset.WithRegisterer(crmetrics.Registry))
 )

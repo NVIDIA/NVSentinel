@@ -123,7 +123,7 @@ This document lists all Prometheus metrics that NVSentinel components expose.
 | Metric Name | Type | Labels | Description |
 |------------|------|--------|-------------|
 | `fault_remediation_events_received_total` | Counter | - | Total number of health events received from the watcher |
-| `fault_remediation_events_processed_total` | Counter | `cr_status`, `node_name` | Total number of remediation events processed, by CR creation status. CR status values: `created`, `skipped` |
+| `fault_remediation_events_processed_total` | Counter | `cr_status`, `node_name` | Total number of remediation events processed, by CR creation status. CR status values: `created`, `skipped`, `stopped` |
 | `fault_remediation_processing_errors_total` | Counter | `error_type`, `node_name` | Total number of errors during event processing |
 | `fault_remediation_unsupported_actions_total` | Counter | `action`, `node_name` | Total number of health events with unsupported remediation actions |
 | `fault_remediation_event_handling_duration_seconds` | Histogram | - | Histogram of event handling durations |
@@ -494,7 +494,7 @@ SXID errors are NVSwitch-related errors:
 
 | Metric Name | Type | Labels | Description |
 |------------|------|--------|-------------|
-| `syslog_health_monitor_sxid_errors` | Counter | `node`, `err_code`, `link`, `nvswitch` | Total number of SXID errors found |
+| `syslog_health_monitor_sxid_errors` | Counter | `node`, `err_code`, `link`, `nvswitch` | Total number of SXID errors found. Switch-scope SXid lines (no `Link` segment in the kernel line) carry `link="-1"` |
 
 #### GPU Fallen Off Bus Metrics
 

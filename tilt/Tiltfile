@@ -339,12 +339,20 @@ for name in [
     if name in rendered_cert_manager:
         cert_manager_objects.append(name)
 if preflight_enabled:
-    cert_manager_objects.extend([
+    # Only the cert-manager provider renders these; other webhook.certProvider
+    # values render none of them, and Tilt fails on a missing object.
+    rendered_cert_manager = {}
+    for obj in decode_yaml_stream(yaml):
+        if obj and obj.get('kind') in ('Certificate', 'Issuer'):
+            rendered_cert_manager['%s:%s' % (obj['metadata']['name'], obj['kind'].lower())] = True
+    for name in [
         'preflight-webhook-cert:certificate',
         'preflight-ca:certificate',
         'preflight-selfsigned:issuer',
         'preflight-ca-issuer:issuer',
-    ])
+    ]:
+        if name in rendered_cert_manager:
+            cert_manager_objects.append(name)
 if use_pc_deployment:
     cert_manager_objects.extend([
         'platform-connector-deployment-selfsigned-issuer:issuer',
