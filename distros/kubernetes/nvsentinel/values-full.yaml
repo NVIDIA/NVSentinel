@@ -2319,7 +2319,7 @@ event-exporter:
     failureHandling:
       # Maximum retry attempts for failed event publishing
       # After this many failures, the event is logged and skipped
-      # Recommended: 17 retries = ~30 minutes with exponential backoff
+      # Recommended: 17 retries = ~48 minutes with exponential backoff
       maxRetries: 17
       
       # Initial backoff duration before first retry
@@ -2460,9 +2460,16 @@ preflight:
     # Only used when createIssuer=false - name of existing cert-manager Issuer
     certIssuer: ""
     caCertificateName: ""
-    # Certificate provider: "cert-manager" or "openshift-service-ca"
+    # Certificate provider: "cert-manager", "openshift-service-ca" or "user-supplied"
     # Use "openshift-service-ca" on OpenShift to avoid requiring cert-manager
+    # Use "user-supplied" to use a certificate that you create, without cert-manager
     certProvider: cert-manager
+    # Used only when certProvider is "user-supplied"
+    userSuppliedCert:
+      # Secret in the release namespace with the keys tls.crt and tls.key
+      secretName: ""
+      # PEM certificate of the CA that signed tls.crt
+      caCert: ""
 
   ##############################################################################
   # INIT CONTAINERS (PREFLIGHT CHECKS)

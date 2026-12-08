@@ -24,8 +24,10 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
+	"github.com/nvidia/nvsentinel/commons/pkg/ruleset"
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/config"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/metrics"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/reconciler"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/remediation"
 	"github.com/nvidia/nvsentinel/store-client/pkg/client"
@@ -78,6 +80,13 @@ func InitializeAll(
 		return nil, err
 	}
 
+	ruleSets, err := ruleset.Compile(tomlConfig.RuleSets)
+	if err != nil {
+		return nil, fmt.Errorf("failed to compile rule sets: %w", err)
+	}
+
+	metrics.RuleSets.Init(ruleSets.Names()...)
+
 	slog.Info("Successfully initialized client")
 
 	ds, watcherInstance, healthEventStore, datastoreConfig, resumeControlDecision, err := initDatastoreAndWatcher(
@@ -105,6 +114,7 @@ func InitializeAll(
 		UpdateRetryDelay:   time.Duration(tomlConfig.UpdateRetry.RetryDelaySeconds) * time.Second,
 		StartFresh:         resumeControlDecision.StartFresh,
 		ColdStartAfterTime: resumeControlDecision.ColdStartCutoff,
+		RuleSets:           ruleSets,
 	}
 
 	slog.Info("Initialization completed successfully")

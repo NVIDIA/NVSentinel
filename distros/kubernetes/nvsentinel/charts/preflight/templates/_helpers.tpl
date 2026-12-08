@@ -120,10 +120,38 @@ Webhook name for MutatingWebhookConfiguration
 {{- end }}
 
 {{/*
-Certificate secret name
+Certificate secret name. With certProvider "user-supplied", the user creates this
+Secret and names it in webhook.userSuppliedCert.secretName.
 */}}
 {{- define "preflight.certSecretName" -}}
+{{- if eq .Values.webhook.certProvider "user-supplied" -}}
+{{ required "webhook.userSuppliedCert.secretName is required when webhook.certProvider is user-supplied" .Values.webhook.userSuppliedCert.secretName }}
+{{- else -}}
 {{ include "preflight.fullname" . }}-webhook-tls
+{{- end -}}
+{{- end }}
+
+{{/*
+Returns "true" when cert-manager issues the webhook certificate. A missing
+certProvider (for example, set to null) means cert-manager, as before.
+*/}}
+{{- define "preflight.certManager" -}}
+{{- if eq (.Values.webhook.certProvider | default "cert-manager") "cert-manager" }}true{{ end -}}
+{{- end }}
+
+{{/*
+CA bundle for the webhook configuration when certProvider is "user-supplied": the
+PEM CA from webhook.userSuppliedCert.caCert, base64 encoded.
+*/}}
+{{- define "preflight.caBundle" -}}
+{{- $ca := required "webhook.userSuppliedCert.caCert is required when webhook.certProvider is user-supplied" .Values.webhook.userSuppliedCert.caCert -}}
+{{- if not (contains "-----BEGIN CERTIFICATE-----" $ca) -}}
+{{- fail "webhook.userSuppliedCert.caCert must be the PEM certificate of the CA, not base64 encoded" -}}
+{{- end -}}
+{{- if contains "PRIVATE KEY-----" $ca -}}
+{{- fail "webhook.userSuppliedCert.caCert must hold only CA certificates, not a private key" -}}
+{{- end -}}
+{{- $ca | b64enc -}}
 {{- end }}
 
 {{/*

@@ -24,6 +24,7 @@ This document lists all Prometheus metrics that NVSentinel components expose.
   - [NVCRE Certification Monitor](#nvcre-certification-monitor)
   - [Kubernetes Object Monitor](#kubernetes-object-monitor)
   - [Slurm Drain Monitor](#slurm-drain-monitor)
+  - [NVHV Health Monitor](#nvhv-health-monitor)
 - [Change Stream Metrics](#change-stream-metrics)
 
 ---
@@ -122,11 +123,12 @@ This document lists all Prometheus metrics that NVSentinel components expose.
 | Metric Name | Type | Labels | Description |
 |------------|------|--------|-------------|
 | `fault_remediation_events_received_total` | Counter | - | Total number of health events received from the watcher |
-| `fault_remediation_events_processed_total` | Counter | `cr_status`, `node_name` | Total number of remediation events processed, by CR creation status. CR status values: `created`, `skipped` |
+| `fault_remediation_events_processed_total` | Counter | `cr_status`, `node_name` | Total number of remediation events processed, by CR creation status. CR status values: `created`, `skipped`, `stopped` |
 | `fault_remediation_processing_errors_total` | Counter | `error_type`, `node_name` | Total number of errors during event processing |
 | `fault_remediation_unsupported_actions_total` | Counter | `action`, `node_name` | Total number of health events with unsupported remediation actions |
 | `fault_remediation_event_handling_duration_seconds` | Histogram | - | Histogram of event handling durations |
 | `fault_remediation_cr_generate_duration_seconds` | Histogram | - | Time from drain completion (or quarantine completion, if the drain timestamp is not available) to maintenance CR creation. Buckets: Prometheus DefBuckets |
+| `fault_remediation_current_remediation_stopped_nodes` | Gauge | `node_name` | Nodes whose state label is `remediation-stopped`. The value is 1. The series is absent when the label has another value or when the node is deleted. fault-remediation watches only the nodes with this label, so a restart rebuilds the gauge. With leader election, only the leader reports it |
 
 ### Log Collector Metrics
 
@@ -235,7 +237,7 @@ sum(rate(platform_connector_auth_violations_total{reason=~"node_mismatch|token_i
 
 ### Prometheus Connector Metrics
 
-Every health monitor publishes through the platform connector, so this one metric covers `gpu-health-monitor`, `syslog-health-monitor`, `nic-health-monitor`, `csp-health-monitor`, `kubernetes-object-monitor` and `health-events-analyzer` without per-monitor instrumentation. Enable it with `platformConnector.promConnector.enabled` (default `false`, like the other optional connectors).
+Every health monitor publishes through the platform connector, so this one metric covers `gpu-health-monitor`, `syslog-health-monitor`, `nic-health-monitor`, `nvhv-health-monitor`, `csp-health-monitor`, `kubernetes-object-monitor` and `health-events-analyzer` without per-monitor instrumentation. Enable it with `platformConnector.promConnector.enabled` (default `false`, like the other optional connectors).
 
 | Metric Name | Type | Labels | Description |
 |------------|------|--------|-------------|
@@ -493,7 +495,7 @@ SXID errors are NVSwitch-related errors:
 
 | Metric Name | Type | Labels | Description |
 |------------|------|--------|-------------|
-| `syslog_health_monitor_sxid_errors` | Counter | `node`, `err_code`, `link`, `nvswitch` | Total number of SXID errors found |
+| `syslog_health_monitor_sxid_errors` | Counter | `node`, `err_code`, `link`, `nvswitch` | Total number of SXID errors found. Switch-scope SXid lines (no `Link` segment in the kernel line) carry `link="-1"` |
 
 #### GPU Fallen Off Bus Metrics
 
@@ -594,6 +596,17 @@ The CSP health monitor tracks cloud provider maintenance events and node health 
 | `slurm_drain_monitor_parse_matches_total` | Counter | `pattern_name` | Total number of parse matches by pattern name |
 | `slurm_drain_monitor_reconciliation_errors_total` | Counter | `error_type` | Controller reconciliation errors |
 | `slurm_drain_monitor_health_events_publish_errors_total` | Counter | `error_type` | Errors when publishing health events to the platform connector through gRPC |
+
+---
+
+### NVHV Health Monitor
+
+| Metric Name | Type | Labels | Description |
+|------------|------|--------|-------------|
+| `nvhv_health_monitor_unreachable` | Gauge | `node` | `1` while the calls of the monitor to NVHV fail, and `0` while NVHV answers. A call also fails when the verdict schema of NVHV does not match the monitor |
+| `nvhv_health_monitor_evaluate_failures_total` | Counter | `node`, `code` | Failed calls to NVHV. `code` is the gRPC status code, such as `Unavailable` or `DeadlineExceeded`, or `IncompatibleSchema` when the verdict schema of NVHV lacks something that the monitor needs |
+| `nvhv_health_monitor_events_published_total` | Counter | `node`, `check_name`, `is_fatal`, `is_healthy` | Health events that the platform connector accepted. |
+| `nvhv_health_monitor_publish_failures_total` | Counter | `node` | Batches that the platform connector did not accept. This includes batches that it rejected permanently. The monitor does not send a batch again: the next poll computes the events again from its own verdict. So a rejected batch is dropped, and a fault that passes before the next poll is not sent |
 
 ---
 
