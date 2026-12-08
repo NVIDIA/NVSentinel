@@ -422,7 +422,7 @@ type HTTPPublisherConfig struct {
 **Retry Policy:**
 - Per-request timeout: 30s
 - Exponential backoff: 1s → 2s → 4s → 8s → ... → 5m (capped)
-- Max retries: 17 (~30 minutes total)
+- Max retries: 17 (~48 minutes of backoff)
 
 **Persistent Failures:**
 - After max retries exhausted → exporter exits
@@ -480,7 +480,7 @@ environment = "production"       # Required: Environment label (production, stag
 [exporter.sink]
 endpoint = "https://events.example.com/api/v1/events"
 timeout = "30s"
-max_retries = 17                 # Standard CDC pattern: ~30 minutes of retries
+max_retries = 17                 # Standard CDC pattern: ~48 minutes of retries
 retry_backoff = "1s"             # Exponential backoff base
 max_retry_backoff = "5m"         # Cap backoff at 5 minutes
 

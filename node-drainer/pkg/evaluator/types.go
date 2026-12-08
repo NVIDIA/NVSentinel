@@ -63,6 +63,7 @@ type InformersInterface interface {
 		...informers.PodFilter) ([]*v1.Pod, error)
 	GetNode(string) (*v1.Node, error)
 	GetLiveNode(context.Context, string) (*v1.Node, error)
+	NodeDeleted(context.Context, string) (bool, error)
 }
 
 type CustomDrainClientInterface interface {
@@ -98,6 +99,10 @@ type DrainActionResult struct {
 	// AlreadyDrained result carries a decision with only Scope set. A nil Scope is a drain of
 	// the full node.
 	DrainDecision *protos.DrainDecision
+	// NodeDeleted marks the cancellation of an event whose node was deleted. A DrainRequest the
+	// event created can no longer complete, so the cancellation also deletes it and ends the
+	// node's drain.
+	NodeDeleted bool
 	// DrainSucceededFrom lists the node state label values that move to drain-succeeded.
 	// It is set for completed drains and DrainOverrides.Skip.
 	// Other AlreadyDrained results, such as a healthy event, leave the label as it is.

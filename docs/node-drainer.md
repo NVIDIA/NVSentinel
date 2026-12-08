@@ -50,7 +50,7 @@ node-drainer:
   systemNamespaces: "^(nvsentinel|kube-system|gpu-operator)$"  # Namespaces to skip
   deleteAfterTimeoutMinutes: 60      # Force delete after this timeout
   notReadyTimeoutMinutes: 5          # Timeout for stuck pods
-  drainGPUPods: false                # Only drain pods requesting GPU
+  drainOnlyConfiguredDevicePods: false  # Only drain pods that use a configured device
   
   userNamespaces:
     - name: "*"                      # Pattern matching namespaces
@@ -158,6 +158,6 @@ Node Drainer automatically resumes drain operations after restarts. It queries t
 
 For faults whose action repairs one device, such as a GPU reset, Node Drainer drains only the pods that use the unhealthy device. `global.partialRemediationEntityTypes` lists these actions and the devices they cover. By default, it covers `COMPONENT_RESET` for NVIDIA GPUs. For faults that need a node reboot, it drains all eligible pods on the node. The configured namespace rules or pod policies select these pods. See [Partial Drain](configuration/node-drainer.md#partial-drain).
 
-### GPU-Only Draining
+### Drain Only Pods That Use Configured Devices
 
-If you set `drainGPUPods: true`, Node Drainer evicts only the workloads that request GPU resources. To detect GPU resources, it uses device annotations from the Metadata Collector. The Metadata Collector tracks GPU allocation across the cluster. Node Drainer also drains a pod without the annotation if it requests a device listed in `global.partialRemediationEntityTypes`, for example through a DRA ResourceClaim for the `gpu.nvidia.com` DeviceClass. Default is `false`.
+If you set `drainOnlyConfiguredDevicePods: true`, Node Drainer evicts only the pods that use a device listed in `global.partialRemediationEntityTypes`. By default, these devices are NVIDIA GPUs. A pod uses a device if it has the device annotation from the pod device mapper, or if it requests the device through a container limit or a DRA ResourceClaim. Default is `false`. `drainGPUPods` is the deprecated old name of this value, and it still works. See [Drain Only Pods That Use Configured Devices](configuration/node-drainer.md#drain-only-pods-that-use-configured-devices).

@@ -72,11 +72,11 @@ type TomlConfig struct {
 	SystemNamespaces          string   `toml:"systemNamespaces"`
 	DeleteAfterTimeoutMinutes int      `toml:"deleteAfterTimeoutMinutes"`
 	// NotReadyTimeoutMinutes is the time after which a pod in NotReady state is considered stuck
-	NotReadyTimeoutMinutes int               `toml:"notReadyTimeoutMinutes"`
-	DrainGPUPods           bool              `toml:"drainGPUPods"`
-	UserNamespaces         []UserNamespace   `toml:"userNamespaces"`
-	PodDrainPolicies       []PodDrainPolicy  `toml:"podDrainPolicies"`
-	CustomDrain            CustomDrainConfig `toml:"customDrain"`
+	NotReadyTimeoutMinutes        int               `toml:"notReadyTimeoutMinutes"`
+	DrainOnlyConfiguredDevicePods bool              `toml:"drainGPUPods"` // The key keeps its old name for compatibility.
+	UserNamespaces                []UserNamespace   `toml:"userNamespaces"`
+	PodDrainPolicies              []PodDrainPolicy  `toml:"podDrainPolicies"`
+	CustomDrain                   CustomDrainConfig `toml:"customDrain"`
 	// RuleSets stops the drain for nodes that match. An empty list keeps the
 	// current drain for every node.
 	RuleSets            []DrainRuleSet `toml:"ruleSets"`
