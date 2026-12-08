@@ -20,12 +20,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
@@ -39,7 +40,10 @@ import (
 	"github.com/nvidia/nvsentinel/store-client/pkg/query"
 )
 
-var errRetryRegistrationIO = errors.New("retry validation handoff I/O")
+func hasValidationQuarantine(node *corev1.Node) bool {
+	return node.Annotations[common.QuarantineHealthEventAnnotationKey] != "" &&
+		node.Annotations[common.QuarantineValidationHealthEventAnnotationKey] != ""
+}
 
 func (r *Reconciler) watchValidationRegistration(ctx context.Context,
 	store datastore.HealthEventStore, db client.DatabaseClient) error {
@@ -47,56 +51,88 @@ func (r *Reconciler) watchValidationRegistration(ctx context.Context,
 		return nil
 	}
 
+	queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]())
 	observe := func(obj any) {
 		node, ok := obj.(*corev1.Node)
-		if !ok || node.Annotations[common.QuarantineHealthEventAnnotationKey] == "" ||
-			node.Annotations[common.QuarantineValidationHealthEventAnnotationKey] == "" {
+		if !ok || !hasValidationQuarantine(node) {
 			return
 		}
 
-		opCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-
-		var err error
-
-		backoff := wait.Backoff{Steps: 3, Duration: 100 * time.Millisecond, Factor: 2}
-
-		_ = wait.ExponentialBackoffWithContext(opCtx, backoff, func(ctx context.Context) (bool, error) {
-			err = r.finishRegisteredHandoff(ctx, node, store, db)
-			return !errors.Is(err, errRetryRegistrationIO), nil
-		})
-		if err != nil && !apierrors.IsNotFound(err) {
-			slog.WarnContext(ctx, "Could not finish validation handoff", "node", node.Name, "error", err)
-		}
+		queue.Add(node.Name)
 	}
 	_, err := r.k8sClient.NodeInformer.GetInformer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    observe,
 		UpdateFunc: func(_, next any) { observe(next) },
 	})
 
-	return err
+	if err != nil {
+		queue.ShutDown()
+		return err
+	}
+
+	context.AfterFunc(ctx, queue.ShutDown)
+
+	go func() {
+		for {
+			name, shutdown := queue.Get()
+			if shutdown {
+				return
+			}
+
+			attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err := r.finishRegisteredHandoff(attempt, name, store, db)
+
+			cancel()
+
+			if err != nil && ctx.Err() == nil {
+				slog.WarnContext(ctx, "Retrying validation handoff", "node", name, "error", err)
+				queue.AddRateLimited(name)
+			} else {
+				queue.Forget(name)
+			}
+
+			queue.Done(name)
+		}
+	}()
+
+	return nil
 }
 
-func (r *Reconciler) finishRegisteredHandoff(ctx context.Context, notification *corev1.Node,
+func (r *Reconciler) finishRegisteredHandoff(ctx context.Context, name string,
 	store datastore.HealthEventStore, db client.DatabaseClient) error {
 	if halt, err := r.checkCircuitBreakerAndHalt(ctx); halt {
 		return err
 	}
 
-	node, err := r.k8sClient.NodeInformer.GetNodeDirect(ctx, notification.Name)
+	node, err := r.k8sClient.NodeInformer.GetNodeDirect(ctx, name)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+
 	if err != nil {
 		return err
 	}
 
-	quarantine := node.Annotations[common.QuarantineHealthEventAnnotationKey]
-	validationSources := node.Annotations[common.QuarantineValidationHealthEventAnnotationKey]
-
-	if node.UID != notification.UID || quarantine != notification.Annotations[common.QuarantineHealthEventAnnotationKey] {
+	if !hasValidationQuarantine(node) {
 		return nil
 	}
 
+	return r.finishObservedSession(ctx, node, store, db)
+}
+
+func (r *Reconciler) finishObservedSession(ctx context.Context, node *corev1.Node,
+	store datastore.HealthEventStore, db client.DatabaseClient) error {
+	quarantine := node.Annotations[common.QuarantineHealthEventAnnotationKey]
+	validationSources := node.Annotations[common.QuarantineValidationHealthEventAnnotationKey]
 	recoveryID, hold, err := r.validationClient.ObserveRegisteredHandoff(ctx, node)
 	if err != nil || hold == nil {
+		return err
+	}
+
+	raw := node.Annotations[common.ValidationHandoffKey]
+
+	recoveryID, err = currentRecovery(raw, recoveryID)
+	if err != nil || recoveryID == "" {
 		return err
 	}
 
@@ -105,7 +141,7 @@ func (r *Reconciler) finishRegisteredHandoff(ctx context.Context, notification *
 		return err
 	}
 
-	final, err := resolvesCurrentQuarantine(quarantine, validationSources, event)
+	final, err := resolvesCurrentQuarantine(quarantine, validationSources, event, raw != "")
 	if err != nil || !final {
 		return err
 	}
@@ -117,7 +153,7 @@ func findRecoveryEvent(ctx context.Context, store datastore.HealthEventStore,
 	recoveryID, nodeName string) (*protos.HealthEvent, error) {
 	rows, err := store.FindHealthEventsByQuery(ctx, query.New().Build(query.Eq("_id", recoveryID)))
 	if err != nil {
-		return nil, errors.Join(errRetryRegistrationIO, err)
+		return nil, err
 	}
 
 	if len(rows) != 1 {
@@ -142,12 +178,25 @@ func findRecoveryEvent(ctx context.Context, store datastore.HealthEventStore,
 	return event, nil
 }
 
-func resolvesCurrentQuarantine(quarantine, validationSources string, event *protos.HealthEvent) (bool, error) {
-	active := healthEventsAnnotation.NewHealthEventsAnnotationMap()
-	if err := json.Unmarshal([]byte(quarantine), active); err != nil {
+func resolvesCurrentQuarantine(quarantine, validationSources string,
+	event *protos.HealthEvent, authorized bool) (bool, error) {
+	active, err := decodeQuarantineAnnotation(quarantine)
+	if err != nil {
 		return false, err
 	}
 
+	if !authorized {
+		ok, err := allFaultsContributedTests(active, validationSources)
+		if err != nil || !ok {
+			return false, err
+		}
+	}
+
+	return active.RemoveEvent(event) > 0 && active.IsEmpty(), nil
+}
+
+func allFaultsContributedTests(active *healthEventsAnnotation.HealthEventsAnnotationMap,
+	validationSources string) (bool, error) {
 	var sources []common.HealthEventWithTests
 	if err := json.Unmarshal([]byte(validationSources), &sources); err != nil {
 		return false, err
@@ -167,7 +216,7 @@ func resolvesCurrentQuarantine(quarantine, validationSources string, event *prot
 		}
 	}
 
-	return active.RemoveEvent(event) > 0 && active.IsEmpty(), nil
+	return true, nil
 }
 
 func (r *Reconciler) completeRegisteredHandoff(ctx context.Context, node *corev1.Node, recoveryID string,
@@ -192,12 +241,12 @@ func (r *Reconciler) completeRegisteredHandoff(ctx context.Context, node *corev1
 	spanID := tracing.SpanIDFromSpan(tracing.SpanFromContext(ctx))
 	if err := client.UpdateHealthEventNodeQuarantineStatus(
 		ctx, db, recoveryID, string(model.UnQuarantined), spanID); err != nil {
-		return errors.Join(errRetryRegistrationIO, err)
+		return err
 	}
 
 	if err := r.k8sClient.UnQuarantineNodeAndRemoveAnnotations(ctx, node.Name, nil, false, remove, labelKeys,
 		nil, guard); err != nil {
-		return errors.Join(errRetryRegistrationIO, err)
+		return err
 	}
 
 	return nil
@@ -212,7 +261,120 @@ func (r *Reconciler) validationHandoffCleanup(
 	}
 
 	params.annotationsToRemove = append(params.annotationsToRemove,
-		common.QuarantineHealthEventAnnotationKey, common.QuarantineValidationHealthEventAnnotationKey)
+		common.QuarantineHealthEventAnnotationKey, common.QuarantineValidationHealthEventAnnotationKey,
+		common.ValidationHandoffKey)
 
 	return params.annotationsToRemove, r.buildUncordonLabelsToRemove(params.labelsToRemove, true), nil
+}
+
+// For mixed sessions, the first ID anchors the single VR. Only the latest final
+// recovery may clean the Node. Keep superseded IDs until cleanup so replay cannot rearm them.
+type mixedHandoff struct {
+	Session string   `json:"session"`
+	IDs     []string `json:"recoveries"`
+	Active  bool     `json:"active"`
+}
+
+func currentRecovery(raw, anchor string) (string, error) {
+	if raw == "" {
+		return anchor, nil
+	}
+
+	state, err := readHandoff(raw)
+	if err != nil || !state.Active || state.IDs[0] != anchor {
+		return "", err
+	}
+
+	return state.IDs[len(state.IDs)-1], nil
+}
+
+func readHandoff(raw string) (mixedHandoff, error) {
+	var state mixedHandoff
+
+	err := json.Unmarshal([]byte(raw), &state)
+	if err == nil && (state.Session == "" || len(state.IDs) == 0 || state.IDs[0] == "") {
+		err = fmt.Errorf("invalid mixed validation handoff")
+	}
+
+	return state, err
+}
+
+func (s mixedHandoff) encode() string {
+	raw, _ := json.Marshal(s) // only strings and a boolean
+	return string(raw)
+}
+
+func (r *Reconciler) authorizeFinalRecovery(ctx context.Context, node *corev1.Node, annotations map[string]string,
+	session string, event *protos.HealthEvent) (string, string, error) {
+	q := annotations[common.QuarantineHealthEventAnnotationKey]
+	sources := annotations[common.QuarantineValidationHealthEventAnnotationKey]
+
+	id := event.GetId()
+	if annotations[common.ValidationHandoffKey] == "" {
+		matches, err := resolvesCurrentQuarantine(q, sources, event, false)
+		if matches || err != nil {
+			return id, "", err
+		}
+	}
+
+	matches, err := resolvesCurrentQuarantine(q, sources, event, true)
+	if err != nil || !matches {
+		return "", "", errors.Join(common.ErrValidationHandoffPending, err)
+	}
+
+	var anchor, expected string
+
+	err = r.k8sClient.UpdateHandoffNode(ctx, node.Name, func(live *corev1.Node) error {
+		if live.UID != node.UID || live.Annotations[common.QuarantineHealthEventAnnotationKey] != q ||
+			live.Annotations[common.QuarantineValidationHealthEventAnnotationKey] != sources {
+			return common.ErrValidationHandoffPending
+		}
+
+		state, err := nextHandoff(live.Annotations[common.ValidationHandoffKey], session, id)
+		if err != nil {
+			return err
+		}
+
+		anchor, expected = state.IDs[0], state.encode()
+		live.Annotations[common.ValidationHandoffKey] = expected
+
+		return nil
+	})
+
+	return anchor, expected, err
+}
+
+func nextHandoff(raw, session, id string) (mixedHandoff, error) {
+	state := mixedHandoff{Session: session}
+	if id == "" {
+		return state, common.ErrValidationHandoffPending
+	}
+
+	if raw != "" {
+		old, err := readHandoff(raw)
+		if err != nil {
+			return state, err
+		}
+
+		if old.Session == session {
+			state = old
+		}
+	}
+
+	if state.Active {
+		if state.IDs[len(state.IDs)-1] == id {
+			return state, nil
+		}
+
+		return state, common.ErrValidationHandoffPending
+	}
+
+	if slices.Contains(state.IDs, id) {
+		return state, common.ErrValidationHandoffPending
+	}
+
+	state.Active = true
+	state.IDs = append(state.IDs, id)
+
+	return state, nil
 }

@@ -381,7 +381,9 @@ Before it clears the quarantine annotation, fault-quarantine waits for lifecycle
 
 The native request records the recovery event ID. A validation-session update, or the initial Node list after a restart, lets fault-quarantine finish that event without waiting for another healthy event. If the status write fails, fault-quarantine keeps its quarantine record.
 
-Custom validation resources keep their create-only handoff behavior. `UnQuarantined` ends fault-quarantine ownership; it does not report successful validation.
+Custom validation resources keep their create-only handoff behavior. For native requests, fault-quarantine records `UnQuarantined` before removing its Node annotations. If cleanup must retry, the annotations can still be present. The database status alone confirms neither Node cleanup nor successful validation.
+
+The fault that recovers last need not be the one that requested tests. In that case FQ records the pending recovery in the Node annotation `nvsentinel.nvidia.com/pending-validation-handoff`. A new matching fault revokes that recovery, even if it repeats an already tracked fault on the same GPU. Once the fault recovers again, FQ can finish the handoff using the existing request for that test session. FQ removes the annotation during cleanup; lifecycle-manager still owns the validation session and scheduling gates.
 
 For this reason, list every taint that a fault-quarantine rule-set applies in lifecycle-manager schedulingGate.taints. If a taint is not in the list, lifecycle-manager never removes it. Test pods also do not tolerate such a taint, unless the provider template tolerates it. For example, the default k8s-job-template.yaml tolerates NoExecute taints.
 

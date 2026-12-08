@@ -29,14 +29,30 @@ import (
 	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
 	"github.com/nvidia/nvsentinel/commons/pkg/kubeclient"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
+	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/config"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
 
+func TestHandoffQuarantineFormats(t *testing.T) {
+	const fault = `{"agent":"monitor","checkName":"gpu","nodeName":"node","id":"A"}`
+	const sources = `[{"id":"A","tests":["basic"]}]`
+	healthy := &protos.HealthEvent{Agent: "monitor", CheckName: "gpu", NodeName: "node", IsHealthy: true}
+	for _, raw := range []string{fault, "[" + fault + "]"} {
+		ok, err := resolvesCurrentQuarantine(raw, sources, healthy, false)
+		require.NoError(t, err)
+		require.True(t, ok)
+	}
+	ok, err := resolvesCurrentQuarantine("{", sources, healthy, false)
+	require.Error(t, err)
+	require.False(t, ok)
+}
+
 // TestValidationHandoff_RegistrationCompletesRecovery exercises a delayed LM registration without replaying the event.
 func TestValidationHandoff_RegistrationCompletesRecovery(t *testing.T) {
-	for _, scenario := range []string{"automatic_without_replay", "registered_while_stopped", "transient_db_write", "ordinary_node_update"} {
+	for _, scenario := range []string{"automatic_without_replay", "registered_while_stopped", "transient_db_write",
+		"retry_without_node_update", "source_expired_after_create"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			name := "handoff-identity-" + generateShortTestID()
@@ -52,7 +68,10 @@ func TestValidationHandoff_RegistrationCompletesRecovery(t *testing.T) {
 				Enabled: true, Name: "validate", Version: "1", Tests: []string{"basic"},
 				Match: config.Match{Any: []config.Rule{{Kind: "HealthEvent", Expression: "true"}}},
 			}})
+			cfg.Validation.PartialDrainEnabled = scenario == "source_expired_after_create"
 			options := E2EReconcilerConfig{TomlConfig: cfg, HealthEventStore: mockHealthEventStoreWithDrainStatus(t, true)}
+			sourceID := generateTestID()
+			var expired atomic.Bool
 			trigger := generateTestID()
 			otherID := generateTestID()
 			dbAuto := &coldStartDatabaseClient{statuses: map[string]string{}}
@@ -63,8 +82,11 @@ func TestValidationHandoff_RegistrationCompletesRecovery(t *testing.T) {
 			var failedReads atomic.Int32
 			store.findHealthEventsByQueryFn = func(ctx context.Context, b datastore.QueryBuilder) ([]datastore.HealthEventWithStatus, error) {
 				_, args := b.ToSQL()
+				if expired.Load() && len(args) == 1 && args[0] == sourceID {
+					return nil, nil
+				}
 				if len(args) == 1 && (args[0] == trigger || args[0] == otherID) {
-					if scenario == "ordinary_node_update" && failedReads.Add(1) <= 3 {
+					if scenario == "retry_without_node_update" && failedReads.Add(1) <= 3 {
 						return nil, errors.New("temporary handoff lookup failure")
 					}
 					return []datastore.HealthEventWithStatus{{RawEvent: directStoredHealthEvent(args[0].(string), name, check, true, false)}}, nil
@@ -78,7 +100,7 @@ func TestValidationHandoff_RegistrationCompletesRecovery(t *testing.T) {
 				firstOptions.HandoffDB = nil
 			}
 			_, w, _, _ := setupE2EReconcilerWithOptions(t, firstCtx, firstOptions)
-			w.EventsChan <- &TestEvent{Data: createHealthEventBSON(generateTestID(), name, check, false, true, nil, model.StatusInProgress)}
+			w.EventsChan <- &TestEvent{Data: createHealthEventBSON(sourceID, name, check, false, true, nil, model.StatusInProgress)}
 			require.Eventually(t, func() bool {
 				n, err := e2eTestClient.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
 				return err == nil && n.Annotations[common.QuarantineValidationHealthEventAnnotationKey] != ""
@@ -101,6 +123,7 @@ func TestValidationHandoff_RegistrationCompletesRecovery(t *testing.T) {
 			if scenario == "registered_while_stopped" {
 				stop()
 			}
+			expired.Store(scenario == "source_expired_after_create")
 			registerLMHoldForTest(ctx, t, name)
 			if scenario == "registered_while_stopped" {
 				setupE2EReconcilerWithOptions(t, ctx, options)
@@ -110,14 +133,6 @@ func TestValidationHandoff_RegistrationCompletesRecovery(t *testing.T) {
 			entries, err := annotationutil.ParseValidationSession(n.Annotations[annotationutil.ValidationSessionKey])
 			require.NoError(t, err)
 			require.Len(t, entries, 1)
-			if scenario == "ordinary_node_update" {
-				// Exhaust one notification's retry budget, then trigger a new notification without changing the session.
-				require.Eventually(t, func() bool { return failedReads.Load() == 3 }, eventuallyTimeout, eventuallyPollInterval)
-				require.NotEmpty(t, n.Annotations[common.QuarantineHealthEventAnnotationKey])
-				n.Annotations["test.nvsentinel.nvidia.com/retry"] = "1"
-				_, err = e2eTestClient.CoreV1().Nodes().Update(ctx, n, metav1.UpdateOptions{})
-				require.NoError(t, err)
-			}
 			t.Cleanup(func() {
 				_ = e2eTestDynamicClient.Resource(validationRequestGVR).Delete(context.Background(), entries[0].Name, metav1.DeleteOptions{})
 			})
@@ -131,6 +146,9 @@ func TestValidationHandoff_RegistrationCompletesRecovery(t *testing.T) {
 			}, eventuallyTimeout, eventuallyPollInterval)
 			require.Equal(t, string(model.UnQuarantined), dbAuto.status(trigger))
 			require.Empty(t, dbAuto.status(otherID))
+			if scenario == "retry_without_node_update" {
+				require.GreaterOrEqual(t, failedReads.Load(), int32(4))
+			}
 		})
 	}
 }

@@ -17,7 +17,6 @@ package informer
 import (
 	"context"
 	"encoding/json"
-	stderrors "errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -31,8 +30,6 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
@@ -120,53 +117,8 @@ func newFaultQuarantineClient(config *rest.Config, dryRun bool,
 	return client, nil
 }
 
-func (c *FaultQuarantineClient) CreateValidationRequestResource(ctx context.Context, gvr schema.GroupVersionResource,
-	obj *unstructured.Unstructured) error {
-	_, err := c.CreateValidationRequestHandoff(ctx, gvr, obj)
-
-	return err
-}
-
 // NodeCleanupGuard rechecks a handoff against the live Node of each optimistic update attempt.
 type NodeCleanupGuard func(context.Context, *v1.Node) error
-
-func (c *FaultQuarantineClient) CreateValidationRequestHandoff(ctx context.Context, gvr schema.GroupVersionResource,
-	obj *unstructured.Unstructured) (NodeCleanupGuard, error) {
-	if c.DryRunMode {
-		slog.InfoContext(ctx, "DryRun mode enabled, skipping ValidationRequest creation", "name", obj.GetName())
-		return nil, nil
-	}
-
-	resource := c.DynamicClient.Resource(gvr)
-	nativeRequest := gvr.Group == "nvsentinel.nvidia.com" && gvr.Resource == "validationrequests"
-	created, err := resource.Create(ctx, obj, metav1.CreateOptions{})
-
-	if errors.IsAlreadyExists(err) && !nativeRequest {
-		return nil, nil
-	}
-
-	if errors.IsAlreadyExists(err) {
-		created, err = resource.Get(ctx, obj.GetName(), metav1.GetOptions{})
-	}
-
-	if err != nil {
-		if nativeRequest {
-			err = stderrors.Join(common.ErrValidationHandoffPending, common.ErrValidationRequestNotPersisted, err)
-		}
-
-		return nil, fmt.Errorf("failed to create ValidationRequest %s: %w", obj.GetName(), err)
-	}
-
-	if !nativeRequest {
-		return nil, nil
-	}
-
-	if err := c.checkValidationRequestHandoff(ctx, obj, created); err != nil {
-		return nil, stderrors.Join(common.ErrValidationHandoffPending, err)
-	}
-
-	return c.validationCleanupGuard(created), nil
-}
 
 func (c *FaultQuarantineClient) EnsureCircuitBreakerConfigMap(ctx context.Context,
 	name, namespace string, initialStatus breaker.State) error {
@@ -251,6 +203,10 @@ func (c *FaultQuarantineClient) SetLabelKeys(cordonedReasonKey, uncordonedReason
 
 func (c *FaultQuarantineClient) UpdateNode(ctx context.Context, nodeName string, updateFn func(*v1.Node) error) error {
 	return c.updateNodeWithOptions(ctx, nodeName, updateFn)
+}
+
+func (c *FaultQuarantineClient) UpdateHandoffNode(ctx context.Context, name string, update func(*v1.Node) error) error {
+	return c.updateNodeWithOptions(ctx, name, update, kubeclient.OptimisticLock)
 }
 
 func (c *FaultQuarantineClient) updateNodeWithOptions(ctx context.Context, nodeName string,

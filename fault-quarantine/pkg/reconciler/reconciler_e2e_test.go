@@ -2189,7 +2189,7 @@ func TestE2E_ValidationWhenNoEventIsLeftInStoreFollowsTheNodeState(t *testing.T)
 
 			tomlConfig.Validation.PartialDrainEnabled = tt.partialDrainEnabled
 
-			r, mockWatcher, getStatus, _ := setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{
+			r, mockWatcher, _, _ := setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{
 				TomlConfig: tomlConfig,
 				HealthEventStore: &mockHealthEventStore{
 					findHealthEventsByQueryFn: func(_ context.Context,
@@ -2255,12 +2255,11 @@ func TestE2E_ValidationWhenNoEventIsLeftInStoreFollowsTheNodeState(t *testing.T)
 				}, eventuallyTimeout, eventuallyPollInterval, "A ValidationRequest should be created")
 				assert.ElementsMatch(t, []string{"dcgm-diag-test"}, listValidationRequestTests(ctx, t, nodeName)[0])
 
-				require.Eventually(t, func() bool {
-					return getStatus(healthyEventID) != nil
-				}, statusCheckTimeout, statusCheckPollInterval, "The healthy event should be processed")
-
 				node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 				require.NoError(t, err)
+				assert.Empty(t, node.Annotations[annotationutil.ValidationSessionKey], "LM has not registered the request")
+				assert.NotEmpty(t, node.Annotations[common.QuarantineHealthEventAnnotationKey],
+					"FQ must retain the quarantine until LM registers the request")
 				assert.True(t, node.Spec.Unschedulable, "Node should stay unschedulable pending validation")
 
 				return

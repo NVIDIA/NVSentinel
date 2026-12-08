@@ -65,6 +65,10 @@ type templateData struct {
 	SpanID    string
 }
 
+func (c *ValidationClient) UsesNativeRequest() bool {
+	return isNativeRequest(c.resourceGVR)
+}
+
 func NewValidationClient(cfg config.TomlConfig, k8sClient *informer.FaultQuarantineClient,
 	healthEventStore datastore.HealthEventStore) (*ValidationClient, error) {
 	if !cfg.Validation.Enabled || len(cfg.Validation.RuleSets) == 0 {
@@ -223,14 +227,46 @@ Resulting ValidationRequest:
 	}
 */
 func (c *ValidationClient) FetchValidationTestsFromQuarantineSession(ctx context.Context, nodeName,
-	quarantineValidationAnnotation string) ([]string, string, error) {
-	if len(quarantineValidationAnnotation) == 0 {
+	quarantineValidationAnnotation, admittedSession string) ([]string, string, error) {
+	session, err := parseValidationSession(nodeName, quarantineValidationAnnotation)
+	if err != nil || session == nil {
+		return nil, "", err
+	}
+
+	// The existing VR already passed the drain check; its source records may since have expired.
+	if admittedSession != "" && admittedSession == session.id {
+		return session.tests, session.id, nil
+	}
+
+	isDrained, err := c.isSessionDrained(ctx, nodeName, session.events)
+	if err != nil {
+		return nil, "", err
+	}
+
+	if !isDrained {
+		slog.InfoContext(ctx, "Skipping validation: no contributing event completed its drain", "node", nodeName)
+
 		return nil, "", nil
 	}
 
+	return session.tests, session.id, nil
+}
+
+type validationSession struct {
+	events []*protos.HealthEvent
+	tests  []string
+	id     string
+}
+
+// Both paths derive the same request from the Node. Only creation needs proof of a completed drain.
+func parseValidationSession(nodeName, raw string) (*validationSession, error) {
+	if raw == "" {
+		return nil, nil
+	}
+
 	var eventsWithTests []common.HealthEventWithTests
-	if err := json.Unmarshal([]byte(quarantineValidationAnnotation), &eventsWithTests); err != nil {
-		return nil, "", fmt.Errorf("failed to parse validation annotation for node %s: %w", nodeName, err)
+	if err := json.Unmarshal([]byte(raw), &eventsWithTests); err != nil {
+		return nil, fmt.Errorf("failed to parse validation annotation for node %s: %w", nodeName, err)
 	}
 
 	events := make([]*protos.HealthEvent, 0, len(eventsWithTests))
@@ -259,21 +295,10 @@ func (c *ValidationClient) FetchValidationTestsFromQuarantineSession(ctx context
 		}
 	}
 
-	isDrained, err := c.isSessionDrained(ctx, nodeName, events)
-	if err != nil {
-		return nil, "", err
-	}
-
-	if !isDrained {
-		slog.InfoContext(ctx, "Skipping validation: no contributing event completed its drain", "node", nodeName)
-
-		return nil, "", nil
-	}
-
 	sort.Strings(tests)
 	sort.Strings(eventIDs)
 
-	return tests, sessionID(eventIDs), nil
+	return &validationSession{events: events, tests: tests, id: sessionID(eventIDs)}, nil
 }
 
 // drainFinishedStates are the node states that follow a completed drain.
@@ -370,7 +395,7 @@ func (c *ValidationClient) CreateValidationRequest(ctx context.Context, node *co
 
 	templates.SetNodeOwnerRef(validationObject, node)
 
-	if c.resourceGVR.Group == "nvsentinel.nvidia.com" && c.resourceGVR.Resource == "validationrequests" {
+	if isNativeRequest(c.resourceGVR) {
 		if recoveryID == "" {
 			return nil, fmt.Errorf("%w: %w: missing recovery event ID", common.ErrValidationHandoffPending,
 				common.ErrValidationRequestNotPersisted)
@@ -385,31 +410,31 @@ func (c *ValidationClient) CreateValidationRequest(ctx context.Context, node *co
 		validationObject.SetAnnotations(annotations)
 	}
 
-	return c.k8sClient.CreateValidationRequestHandoff(ctx, c.resourceGVR, validationObject)
+	return c.createValidationRequestHandoff(ctx, c.resourceGVR, validationObject)
 }
 
 // ObserveRegisteredHandoff derives the request for this quarantine without creating a replacement.
 func (c *ValidationClient) ObserveRegisteredHandoff(ctx context.Context,
 	node *corev1.Node) (string, informer.NodeCleanupGuard, error) {
-	if c.resourceGVR.Group != "nvsentinel.nvidia.com" || c.resourceGVR.Resource != "validationrequests" {
+	if !isNativeRequest(c.resourceGVR) {
 		return "", nil, nil
 	}
 
-	tests, session, err := c.FetchValidationTestsFromQuarantineSession(ctx, node.Name,
+	session, err := parseValidationSession(node.Name,
 		node.Annotations[common.QuarantineValidationHealthEventAnnotationKey])
-	if err != nil || len(tests) == 0 {
+	if err != nil || session == nil || len(session.tests) == 0 {
 		return "", nil, err
 	}
 
 	expected, _, err := templates.Render(c.resourceTemplate,
-		templateData{NodeName: node.Name, SessionID: session, Tests: tests})
+		templateData{NodeName: node.Name, SessionID: session.id, Tests: session.tests})
 	if err != nil {
 		return "", nil, err
 	}
 
 	templates.SetNodeOwnerRef(expected, node)
 
-	return c.k8sClient.ObserveValidationHandoff(ctx, expected)
+	return c.observeValidationHandoff(ctx, expected)
 }
 
 func (c *ValidationClient) getTestsForHealthEvent(ctx context.Context, event *protos.HealthEvent) []string {

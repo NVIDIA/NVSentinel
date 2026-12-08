@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package informer
+package validation
 
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,16 +27,57 @@ import (
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	annotationutil "github.com/nvidia/nvsentinel/commons/pkg/annotation"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
+	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/informer"
 )
+
+var (
+	testClient *kubernetes.Clientset
+	testEnv    *envtest.Environment
+	testConfig *rest.Config
+)
+
+func TestMain(m *testing.M) {
+	var err error
+
+	testEnv = &envtest.Environment{
+		CRDDirectoryPaths:     []string{"../../../distros/kubernetes/nvsentinel/charts/lifecycle-manager/crds"},
+		ErrorIfCRDPathMissing: true,
+	}
+
+	testConfig, err = testEnv.Start()
+	if err != nil {
+		log.Fatalf("Failed to start test environment: %v", err)
+	}
+
+	testClient, err = kubernetes.NewForConfig(testConfig)
+	if err != nil {
+		log.Fatalf("Failed to create kubernetes client: %v", err)
+	}
+
+	exitCode := m.Run()
+
+	if err := testEnv.Stop(); err != nil {
+		log.Fatalf("Failed to stop test environment: %v", err)
+	}
+	os.Exit(exitCode)
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripperFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return fn(request)
+}
 
 func validationRequestTestGVR() schema.GroupVersionResource {
 	return schema.GroupVersionResource{
@@ -47,18 +90,19 @@ func TestCreateValidationRequestHandoff_RejectedCreate(t *testing.T) {
 	request.SetUID("")
 	request.SetResourceVersion("")
 	request.SetName("NOT A VALID NAME")
-	guard, err := client.CreateValidationRequestHandoff(t.Context(), validationRequestTestGVR(), request)
+	guard, err := client.createValidationRequestHandoff(t.Context(), validationRequestTestGVR(), request)
 	require.Nil(t, guard)
 	require.ErrorIs(t, err, common.ErrValidationRequestNotPersisted)
 }
 
-func newValidationHoldFixture(t *testing.T, name string) (*FaultQuarantineClient, *corev1.Node, *unstructured.Unstructured) {
+func newValidationHoldFixture(t *testing.T, name string) (*ValidationClient, *corev1.Node, *unstructured.Unstructured) {
 	t.Helper()
 	ctx := t.Context()
-	createTestNode(ctx, t, name, map[string]string{
+	_, err := testClient.CoreV1().Nodes().Create(ctx, &corev1.Node{Name: name, Annotations: map[string]string{
 		common.QuarantineHealthEventAnnotationKey: "active-fault",
 		annotationutil.ValidationSessionKey:       `[{"name":"older","tests":["basic"],"failed":true}]`,
-	}, nil, []corev1.Taint{{Key: "fault", Effect: corev1.TaintEffectNoSchedule}}, true)
+	}, Spec: corev1.NodeSpec{Unschedulable: true, Taints: []corev1.Taint{{Key: "fault", Effect: corev1.TaintEffectNoSchedule}}}}, metav1.CreateOptions{})
+	require.NoError(t, err)
 	t.Cleanup(func() {
 		_ = testClient.CoreV1().Nodes().Delete(context.Background(), name, metav1.DeleteOptions{})
 	})
@@ -79,10 +123,14 @@ func newValidationHoldFixture(t *testing.T, name string) (*FaultQuarantineClient
 	}
 	request, err = dynamicClient.Resource(gvr).Create(ctx, request, metav1.CreateOptions{})
 	require.NoError(t, err)
+	persistedName := request.GetName()
 	t.Cleanup(func() {
-		_ = dynamicClient.Resource(gvr).Delete(context.Background(), request.GetName(), metav1.DeleteOptions{})
+		err := dynamicClient.Resource(gvr).Delete(context.Background(), persistedName, metav1.DeleteOptions{})
+		if !apierrors.IsNotFound(err) {
+			require.NoError(t, err)
+		}
 	})
-	return &FaultQuarantineClient{Clientset: testClient, DynamicClient: dynamicClient}, node, request
+	return &ValidationClient{k8sClient: &informer.FaultQuarantineClient{Clientset: testClient, DynamicClient: dynamicClient}}, node, request
 }
 
 // TestCheckValidationRequestHandoff_Retry_PreservesQuarantineAndOtherHolds checks the handoff before quarantine cleanup.
@@ -145,22 +193,22 @@ func TestCheckValidationRequestHandoff_InvalidHandoff_PreservesQuarantine(t *tes
 				require.NoError(t, unstructured.SetNestedSlice(actual.Object, []interface{}{map[string]interface{}{"name": "other-node"}}, "spec", "nodes"))
 			case "Failed":
 				require.NoError(t, unstructured.SetNestedField(actual.Object, scenario, "status", "phase"))
-				actual, err = client.DynamicClient.Resource(validationRequestTestGVR()).UpdateStatus(
+				actual, err = client.k8sClient.DynamicClient.Resource(validationRequestTestGVR()).UpdateStatus(
 					t.Context(), actual, metav1.UpdateOptions{})
 				require.NoError(t, err)
 			case "deleting":
 				actual.SetFinalizers([]string{"test.nvsentinel.nvidia.com/hold"})
-				actual, err = client.DynamicClient.Resource(validationRequestTestGVR()).Update(
+				actual, err = client.k8sClient.DynamicClient.Resource(validationRequestTestGVR()).Update(
 					t.Context(), actual, metav1.UpdateOptions{})
 				require.NoError(t, err)
-				require.NoError(t, client.DynamicClient.Resource(validationRequestTestGVR()).Delete(
+				require.NoError(t, client.k8sClient.DynamicClient.Resource(validationRequestTestGVR()).Delete(
 					t.Context(), actual.GetName(), metav1.DeleteOptions{}))
-				actual, err = client.DynamicClient.Resource(validationRequestTestGVR()).Get(
+				actual, err = client.k8sClient.DynamicClient.Resource(validationRequestTestGVR()).Get(
 					t.Context(), actual.GetName(), metav1.GetOptions{})
 				require.NoError(t, err)
 				t.Cleanup(func() {
 					actual.SetFinalizers(nil)
-					_, updateErr := client.DynamicClient.Resource(validationRequestTestGVR()).Update(
+					_, updateErr := client.k8sClient.DynamicClient.Resource(validationRequestTestGVR()).Update(
 						context.Background(), actual, metav1.UpdateOptions{})
 					require.NoError(t, updateErr)
 				})
@@ -203,7 +251,7 @@ func TestCheckValidationRequestHandoff_DeletedOrReplaced_NeverWritesOrphan(t *te
 							gvr := schema.GroupVersionResource{
 								Group: "nvsentinel.nvidia.com", Version: "v1alpha1", Resource: "validationrequests",
 							}
-							resource := client.DynamicClient.Resource(gvr)
+							resource := client.k8sClient.DynamicClient.Resource(gvr)
 							if scenario == "failed" {
 								updated := request.DeepCopy()
 								require.NoError(t, unstructured.SetNestedField(updated.Object, "Failed", "status", "phase"))
@@ -227,9 +275,10 @@ func TestCheckValidationRequestHandoff_DeletedOrReplaced_NeverWritesOrphan(t *te
 					return response, err
 				})
 			})
-			client.Clientset, err = kubernetes.NewForConfig(cfg)
+			client.k8sClient.Clientset, err = kubernetes.NewForConfig(cfg)
 			require.NoError(t, err)
-			require.Error(t, client.checkValidationRequestHandoff(t.Context(), request, request))
+			require.NoError(t, client.checkValidationRequestHandoff(t.Context(), request, request))
+			require.Error(t, client.validationCleanupGuard(request)(t.Context(), node))
 			actual, err := testClient.CoreV1().Nodes().Get(t.Context(), node.Name, metav1.GetOptions{})
 			require.NoError(t, err)
 			require.Equal(t, node, actual, "FQ must not recreate a hold or alter quarantine")
@@ -251,7 +300,7 @@ func TestCheckValidationRequestHandoff_ReadFailure_PreservesQuarantine(t *testin
 		})
 	})
 	var err error
-	client.Clientset, err = kubernetes.NewForConfig(cfg)
+	client.k8sClient.Clientset, err = kubernetes.NewForConfig(cfg)
 	require.NoError(t, err)
 	require.ErrorIs(t, client.checkValidationRequestHandoff(t.Context(), request, request), injected)
 	updated, err := testClient.CoreV1().Nodes().Get(t.Context(), node.Name, metav1.GetOptions{})
@@ -265,7 +314,7 @@ func TestCreateValidationRequestResource_SucceededRetry_PreservesNode(t *testing
 	client, node, requested := newValidationHoldFixture(t, "handoff-succeeded")
 	dynamicClient, err := dynamic.NewForConfig(testConfig)
 	require.NoError(t, err)
-	client.DynamicClient = dynamicClient
+	client.k8sClient.DynamicClient = dynamicClient
 	gvr := schema.GroupVersionResource{
 		Group: "nvsentinel.nvidia.com", Version: "v1alpha1", Resource: "validationrequests",
 	}
@@ -278,7 +327,8 @@ func TestCreateValidationRequestResource_SucceededRetry_PreservesNode(t *testing
 	_, err = resource.UpdateStatus(t.Context(), actual, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	for range 2 {
-		require.NoError(t, client.CreateValidationRequestResource(t.Context(), gvr, requested))
+		_, err := client.createValidationRequestHandoff(t.Context(), gvr, requested)
+		require.NoError(t, err)
 	}
 	updated, err := testClient.CoreV1().Nodes().Get(t.Context(), node.Name, metav1.GetOptions{})
 	require.NoError(t, err)
@@ -335,7 +385,7 @@ func TestValidationCleanupGuard_DeleteDuringNodeWrite_PreservesQuarantine(t *tes
 	gvr := schema.GroupVersionResource{
 		Group: "nvsentinel.nvidia.com", Version: "v1alpha1", Resource: "validationrequests",
 	}
-	guard, err := client.CreateValidationRequestHandoff(t.Context(), gvr, requested)
+	guard, err := client.createValidationRequestHandoff(t.Context(), gvr, requested)
 	require.NoError(t, err)
 	cfg := rest.CopyConfig(testConfig)
 	var once sync.Once
@@ -350,7 +400,7 @@ func TestValidationCleanupGuard_DeleteDuringNodeWrite_PreservesQuarantine(t *tes
 						`[{"name":"older","tests":["basic"],"failed":true}]`
 					_, err = testClient.CoreV1().Nodes().Update(t.Context(), latest, metav1.UpdateOptions{})
 					require.NoError(t, err)
-					require.NoError(t, client.DynamicClient.Resource(gvr).Delete(
+					require.NoError(t, client.k8sClient.DynamicClient.Resource(gvr).Delete(
 						t.Context(), requested.GetName(), metav1.DeleteOptions{}))
 				})
 			}
@@ -361,9 +411,9 @@ func TestValidationCleanupGuard_DeleteDuringNodeWrite_PreservesQuarantine(t *tes
 			return response, err
 		})
 	})
-	client.Clientset, err = kubernetes.NewForConfig(cfg)
+	client.k8sClient.Clientset, err = kubernetes.NewForConfig(cfg)
 	require.NoError(t, err)
-	err = client.UnQuarantineNodeAndRemoveAnnotations(t.Context(), node.Name, nil, false,
+	err = client.k8sClient.UnQuarantineNodeAndRemoveAnnotations(t.Context(), node.Name, nil, false,
 		[]string{common.QuarantineHealthEventAnnotationKey}, nil, nil, guard)
 	require.ErrorIs(t, err, common.ErrValidationHandoffPending)
 	require.Positive(t, conflicts.Load())

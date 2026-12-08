@@ -14,7 +14,18 @@
 
 package common
 
-import "github.com/nvidia/nvsentinel/data-models/pkg/protos"
+import (
+	"errors"
+
+	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
+)
+
+const ValidationRecoveryEventID = "nvsentinel.nvidia.com/validation-recovery-event-id"
+
+var ErrValidationRequestNotPersisted = errors.New("validation request persistence not confirmed")
+
+// ErrValidationHandoffPending keeps the healthy event unresolved until LM accepts the handoff.
+var ErrValidationHandoffPending = errors.New("validation handoff is pending")
 
 // As part of the quarantineValidationHealthEvent annotation, we keep track of HealthEvents which contributed the
 // tests and the tests themselves. We will use the HealthEvent ID to check if the node was fully drained as part
@@ -46,6 +57,7 @@ const (
 	QuarantinedNodeIsUntaintedManuallyAnnotationKey       = "quarantinedNodeUntaintedManually"
 	QuarantinedNodeIsUntaintedManuallyAnnotationValue     = "True"
 	QuarantineValidationHealthEventAnnotationKey          = "quarantineValidationHealthEvent"
+	ValidationHandoffKey                                  = "nvsentinel.nvidia.com/pending-validation-handoff"
 	// Marks quarantine annotations written in dry run, where nothing was applied.
 	QuarantineHealthEventDryRunAnnotationKey   = "quarantineHealthEventDryRun"
 	QuarantineHealthEventDryRunAnnotationValue = "True"
@@ -62,6 +74,7 @@ const (
 // and fault-quarantine then concludes no quarantine is in progress and
 // re-cordons a node it has already handled.
 var QuarantineAnnotationKeys = []string{
+	ValidationHandoffKey,
 	QuarantineHealthEventAnnotationKey,
 	QuarantineHealthEventAppliedTaintsAnnotationKey,
 	QuarantineHealthEventAppliedLabelsAnnotationKey,

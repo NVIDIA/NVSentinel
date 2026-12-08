@@ -12,30 +12,83 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package informer
+package validation
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
 	annotationutil "github.com/nvidia/nvsentinel/commons/pkg/annotation"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
+	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/informer"
 )
 
-// ObserveValidationHandoff reads an existing native request without registering a hold.
-func (c *FaultQuarantineClient) ObserveValidationHandoff(ctx context.Context,
-	expected *unstructured.Unstructured) (string, NodeCleanupGuard, error) {
-	resource := expected.GroupVersionKind().GroupVersion().WithResource("validationrequests")
+const nativeRequestResource = "validationrequests"
 
-	actual, err := c.DynamicClient.Resource(resource).Get(ctx, expected.GetName(), metav1.GetOptions{})
+func isNativeRequest(gvr schema.GroupVersionResource) bool {
+	return gvr.Group == "nvsentinel.nvidia.com" && gvr.Resource == nativeRequestResource
+}
+
+func (c *ValidationClient) createValidationRequestHandoff(ctx context.Context, gvr schema.GroupVersionResource,
+	obj *unstructured.Unstructured) (informer.NodeCleanupGuard, error) {
+	if c.k8sClient.DryRunMode {
+		slog.InfoContext(ctx, "DryRun mode enabled, skipping ValidationRequest creation", "name", obj.GetName())
+		return nil, nil
+	}
+
+	resource := c.k8sClient.DynamicClient.Resource(gvr)
+	nativeRequest := isNativeRequest(gvr)
+	created, err := resource.Create(ctx, obj, metav1.CreateOptions{})
+
+	if apierrors.IsAlreadyExists(err) && !nativeRequest {
+		return nil, nil
+	}
+
+	if apierrors.IsAlreadyExists(err) {
+		created, err = resource.Get(ctx, obj.GetName(), metav1.GetOptions{})
+	}
+
+	if err != nil {
+		if nativeRequest {
+			err = errors.Join(common.ErrValidationHandoffPending, common.ErrValidationRequestNotPersisted, err)
+		}
+
+		return nil, fmt.Errorf("failed to create ValidationRequest %s: %w", obj.GetName(), err)
+	}
+
+	if !nativeRequest {
+		return nil, nil
+	}
+
+	if err := c.checkValidationRequestHandoff(ctx, obj, created); err != nil {
+		return nil, errors.Join(common.ErrValidationHandoffPending, err)
+	}
+
+	return c.validationCleanupGuard(created), nil
+}
+
+// observeValidationHandoff reads an existing native request without registering a hold.
+func (c *ValidationClient) observeValidationHandoff(ctx context.Context,
+	expected *unstructured.Unstructured) (string, informer.NodeCleanupGuard, error) {
+	resource := expected.GroupVersionKind().GroupVersion().WithResource(nativeRequestResource)
+
+	actual, err := c.k8sClient.DynamicClient.Resource(resource).Get(ctx, expected.GetName(), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		// Active faults can carry validation sources before recovery creates a request.
+		return "", nil, nil
+	}
+
 	if err != nil {
 		return "", nil, err
 	}
@@ -61,7 +114,7 @@ func (c *FaultQuarantineClient) ObserveValidationHandoff(ctx context.Context,
 }
 
 // checkValidationRequestHandoff observes LM's session without writing it.
-func (c *FaultQuarantineClient) checkValidationRequestHandoff(ctx context.Context,
+func (c *ValidationClient) checkValidationRequestHandoff(ctx context.Context,
 	requested, actual *unstructured.Unstructured) error {
 	if recoveryID(requested) != recoveryID(actual) {
 		return fmt.Errorf("ValidationRequest %s belongs to a different recovery event", actual.GetName())
@@ -99,12 +152,12 @@ func (c *FaultQuarantineClient) checkValidationRequestHandoff(ctx context.Contex
 		}
 	}
 
-	return c.confirmValidationRequest(ctx, actual)
+	return nil
 }
 
-func (c *FaultQuarantineClient) checkValidationNode(ctx context.Context, request *unstructured.Unstructured,
+func (c *ValidationClient) checkValidationNode(ctx context.Context, request *unstructured.Unstructured,
 	name string, entry annotationutil.ValidationSessionEntry, succeeded bool) error {
-	node, err := c.Clientset.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+	node, err := c.k8sClient.Clientset.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		return fmt.Errorf("get validation node %s: %w", name, err)
 	}
@@ -148,11 +201,11 @@ func checkValidationSession(value string, entry annotationutil.ValidationSession
 	return fmt.Errorf("ValidationRequest %s hold is not registered; keeping quarantine", entry.Name)
 }
 
-func (c *FaultQuarantineClient) confirmValidationRequest(ctx context.Context,
+func (c *ValidationClient) confirmValidationRequest(ctx context.Context,
 	actual *unstructured.Unstructured) error {
-	resource := actual.GroupVersionKind().GroupVersion().WithResource("validationrequests")
+	resource := actual.GroupVersionKind().GroupVersion().WithResource(nativeRequestResource)
 
-	latest, err := c.DynamicClient.Resource(resource).Get(ctx, actual.GetName(), metav1.GetOptions{})
+	latest, err := c.k8sClient.DynamicClient.Resource(resource).Get(ctx, actual.GetName(), metav1.GetOptions{})
 	if err != nil {
 		return fmt.Errorf("confirm ValidationRequest %s: %w", actual.GetName(), err)
 	}
@@ -175,7 +228,7 @@ func (c *FaultQuarantineClient) confirmValidationRequest(ctx context.Context,
 	return nil
 }
 
-func (c *FaultQuarantineClient) validationCleanupGuard(request *unstructured.Unstructured) NodeCleanupGuard {
+func (c *ValidationClient) validationCleanupGuard(request *unstructured.Unstructured) informer.NodeCleanupGuard {
 	snapshot := request.DeepCopy()
 
 	return func(ctx context.Context, node *corev1.Node) error {
@@ -188,7 +241,7 @@ func (c *FaultQuarantineClient) validationCleanupGuard(request *unstructured.Uns
 	}
 }
 
-func (c *FaultQuarantineClient) checkValidationCleanup(ctx context.Context,
+func (c *ValidationClient) checkValidationCleanup(ctx context.Context,
 	request *unstructured.Unstructured, node *corev1.Node) error {
 	if uid := validationNodeUID(request, node.Name); uid == "" || uid != node.UID {
 		return fmt.Errorf("validation node %s identity changed", node.Name)
