@@ -197,7 +197,7 @@ func initializeKubeComponents(
 	informersInstance, err := initializeInformers(
 		clientSet,
 		&tomlCfg.NotReadyTimeoutMinutes,
-		tomlCfg.DrainGPUPods,
+		tomlCfg.DrainOnlyConfiguredDevicePods,
 		tomlCfg.PartialRemediationEntityTypes,
 		params.DryRun,
 		tomlCfg.SystemNamespaces,
@@ -399,14 +399,14 @@ func initializeKubernetesClient(params InitializationParams) (kubernetes.Interfa
 
 // initializeInformers creates drain informers with an hourly resync and the configured policy label keys.
 func initializeInformers(clientset kubernetes.Interface,
-	notReadyTimeoutMinutes *int, drainGPUPods bool, entityTypes model.PartialRemediationEntityTypes,
+	notReadyTimeoutMinutes *int, drainOnlyConfiguredDevicePods bool, entityTypes model.PartialRemediationEntityTypes,
 	dryRun bool, systemNamespaces string, nodeFields nodecache.Keys,
 	podLabelKeys ...string) (*informers.Informers, error) {
 	return informers.NewInformers(
 		clientset,
 		time.Hour,
 		notReadyTimeoutMinutes,
-		drainGPUPods,
+		drainOnlyConfiguredDevicePods,
 		entityTypes,
 		dryRun,
 		systemNamespaces,

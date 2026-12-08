@@ -906,12 +906,15 @@ node-drainer:
   # Default: 5 minutes
   notReadyTimeoutMinutes: 5
 
-  # Flag to restrict draining to GPU workloads
-  # If enabled, only pods with the metadata-collector device annotation
-  # (indicating assigned GPU devices) are eligible for draining. Pods without
-  # the annotation are also eligible if a DRA ResourceClaim requests the
-  # gpu.nvidia.com DeviceClass for them
-  # Default: false if not specified
+  # Restrict full drains to the pods that use a device listed in
+  # global.partialRemediationEntityTypes (NVIDIA GPUs by default).
+  # A pod is eligible if it has the dgxc.nvidia.com/devices annotation from the
+  # pod device mapper, or requests one of the devices through a container limit
+  # or a DRA ResourceClaim. Other pods stay on the node.
+  drainOnlyConfiguredDevicePods: false
+
+  # Deprecated: use drainOnlyConfiguredDevicePods. The chart turns the option on when either
+  # value is true.
   drainGPUPods: false
 
   # Pod-label and owner-kind eviction strategies, evaluated in order; the first matching policy wins.

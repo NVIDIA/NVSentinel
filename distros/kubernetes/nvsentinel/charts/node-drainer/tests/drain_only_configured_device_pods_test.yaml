@@ -1,0 +1,61 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# drainOnlyConfiguredDevicePods is the new name of drainGPUPods. Both render the drainGPUPods key, which the
+# node-drainer of every release reads.
+suite: drain only configured device pods
+templates:
+  - templates/configmap.yaml
+set:
+  global.partialRemediationEntityTypes: {}
+tests:
+  - it: is off by default
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '\n *drainGPUPods = false\n'
+
+  - it: turns on with drainOnlyConfiguredDevicePods
+    set:
+      drainOnlyConfiguredDevicePods: true
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '\n *drainGPUPods = true\n'
+
+  - it: turns on with the deprecated drainGPUPods
+    set:
+      drainGPUPods: true
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '\n *drainGPUPods = true\n'
+
+  - it: turns on when drainGPUPods is true and drainOnlyConfiguredDevicePods is false
+    set:
+      drainOnlyConfiguredDevicePods: false
+      drainGPUPods: true
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '\n *drainGPUPods = true\n'
+
+  - it: stays off when values from an older chart have no drainOnlyConfiguredDevicePods
+    set:
+      drainOnlyConfiguredDevicePods: null
+      drainGPUPods: false
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '\n *drainGPUPods = false\n'
