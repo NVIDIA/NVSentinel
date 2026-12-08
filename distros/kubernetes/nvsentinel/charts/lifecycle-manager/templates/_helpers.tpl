@@ -212,11 +212,13 @@ the user creates the Secret and gives its name.
 {{- end }}
 
 {{/*
-Renders "true" when cert-manager issues the certificates. A certProvider that
-is not set means cert-manager, as before the option existed.
+Renders "true" when cert-manager issues the certificates. Every value other
+than openshift-service-ca and user-supplied means cert-manager, as before
+user-supplied existed, so a release with an unset or unknown value renders the
+same objects as before.
 */}}
 {{- define "lifecycle-manager.certManager" -}}
-{{- if eq (.Values.webhook.certProvider | default "cert-manager") "cert-manager" }}true{{ end -}}
+{{- if not (has .Values.webhook.certProvider (list "openshift-service-ca" "user-supplied")) }}true{{ end -}}
 {{- end }}
 
 {{/*

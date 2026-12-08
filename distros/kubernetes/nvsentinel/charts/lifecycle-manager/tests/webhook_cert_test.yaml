@@ -64,6 +64,30 @@ tests:
           any: true
         template: templates/webhook.yaml
 
+  - it: uses cert-manager for an unknown certProvider, as before user-supplied existed
+    set:
+      webhook.certProvider: certmanager
+    asserts:
+      - hasDocuments:
+          count: 1
+        template: templates/issuer.yaml
+      - hasDocuments:
+          count: 1
+        template: templates/certificate-metrics.yaml
+      - containsDocument:
+          kind: Certificate
+          apiVersion: cert-manager.io/v1
+          name: lifecycle-manager-webhook-cert
+          any: true
+        template: templates/webhook.yaml
+      - equal:
+          path: metadata.annotations["cert-manager.io/inject-ca-from"]
+          value: nvsentinel/lifecycle-manager-webhook-cert
+        documentSelector:
+          path: kind
+          value: MutatingWebhookConfiguration
+        template: templates/webhook.yaml
+
   - it: injects the cert-manager CA bundle into the validating webhooks
     documentSelector:
       path: kind
