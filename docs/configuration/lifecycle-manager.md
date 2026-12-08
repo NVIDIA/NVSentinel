@@ -28,6 +28,131 @@ lifecycle-manager:
 
 ---
 
+## Webhook Certificate
+
+lifecycle-manager runs admission webhooks for `ValidationRequest` and `MaintenanceRequest`. The API server calls them over HTTPS, so lifecycle-manager needs a TLS certificate. The API server verifies that certificate with the CA bundle in each webhook configuration. If it cannot verify the certificate, it rejects every create and update of a `ValidationRequest` or `MaintenanceRequest`.
+
+```yaml
+lifecycle-manager:
+  webhook:
+    certProvider: cert-manager # or openshift-service-ca, user-supplied
+    userSuppliedCert:
+      secretName: ""
+      caCert: ""
+```
+
+- `cert-manager` (default): cert-manager issues the certificate and injects the CA bundle.
+- `openshift-service-ca`: the OpenShift service CA issues the certificate and injects the CA bundle.
+- `user-supplied`: you create the certificate and give the chart its CA. The chart creates no cert-manager objects for lifecycle-manager, so lifecycle-manager does not need cert-manager. Other NVSentinel components can still need it.
+
+When `metrics.tls.enabled` is `true`, the metrics server also serves HTTPS. With `cert-manager`, it gets its own certificate. With the other providers, it uses the webhook certificate.
+
+### Use your own webhook certificate
+
+The steps below are for a new install, or for a release where lifecycle-manager is off. If lifecycle-manager already runs with another provider, follow [Switch an existing install to user-supplied](#switch-an-existing-install-to-user-supplied) instead. That procedure keeps requests from being rejected during the change, and it fills the Secret with the current certificate first.
+
+1. Create a certificate for the webhook service. The API server connects to lifecycle-manager at `<service>.<namespace>.svc`, so the certificate must list that name in its subject alternative names. With the default service name `lifecycle-manager` and the release namespace `nvsentinel`, use these names:
+   - `lifecycle-manager.nvsentinel.svc` (required)
+   - `lifecycle-manager` and `lifecycle-manager.nvsentinel` (optional, the short forms that the cert-manager certificate also contains)
+2. Put the certificate and its key in a Secret in the release namespace. Do not use the name `lifecycle-manager-webhook-cert`, because cert-manager and the OpenShift service CA use it:
+
+   ```bash
+   kubectl create secret tls lifecycle-manager-webhook-user-tls -n nvsentinel --cert=tls.crt --key=tls.key
+   ```
+
+3. Give the chart the Secret name and the PEM certificate of the CA:
+
+   ```bash
+   helm upgrade --install nvsentinel <chart> -n nvsentinel --reset-then-reuse-values \
+     --set global.lifecycleManager.enabled=true \
+     --set lifecycle-manager.webhook.certProvider=user-supplied \
+     --set lifecycle-manager.webhook.userSuppliedCert.secretName=lifecycle-manager-webhook-user-tls \
+     --set-file lifecycle-manager.webhook.userSuppliedCert.caCert=ca.crt
+   ```
+
+The API server uses `caCert` to verify the webhooks, so it must hold the CA that signed the certificate in the Secret. It can hold more than one CA certificate, but never a private key. The chart fails to render if the Secret name or the CA is missing, or if `caCert` contains a private key.
+
+#### Renew the certificate
+
+You renew the certificate yourself. lifecycle-manager loads a new certificate and key from the Secret without a restart. Each pod logs `Updated current TLS certificate` when it loads them, which can take a minute or two after the Secret changes.
+
+If the new certificate has the same CA, replace the certificate and key in the Secret. Nothing else changes.
+
+If the new certificate has a different CA, keep both CAs trusted during the change. Each `helm upgrade` below changes only `caCert`. Keep the other values of the release, either with `--reset-then-reuse-values` as shown, or by passing the same values file as before. Without them, the upgrade resets `certProvider` to `cert-manager`. `--reset-then-reuse-values` also takes the defaults of a newer chart, which `--reuse-values` does not.
+
+1. Run `helm upgrade` with both the old and the new CA in `caCert`:
+
+   ```bash
+   { cat old-ca.crt; echo; cat new-ca.crt; } > both-ca.crt
+   helm upgrade nvsentinel <chart> -n nvsentinel --reset-then-reuse-values \
+     --set-file lifecycle-manager.webhook.userSuppliedCert.caCert=both-ca.crt
+   ```
+
+   Wait at least one minute before the next step. Each API server takes a few seconds to load the new webhook configurations.
+
+2. Replace the certificate and key in the Secret with the ones that the new CA signed:
+
+   ```bash
+   kubectl create secret tls lifecycle-manager-webhook-user-tls -n nvsentinel --cert=tls.crt --key=tls.key \
+     --dry-run=client -o yaml | kubectl apply -f -
+   ```
+
+3. Restart lifecycle-manager, so that every pod loads the new certificate, and wait for the rollout:
+
+   ```bash
+   kubectl rollout restart deployment/lifecycle-manager -n nvsentinel
+   kubectl rollout status deployment/lifecycle-manager -n nvsentinel
+   ```
+
+   lifecycle-manager also reloads the certificate without a restart, but a log line is not proof that a pod serves the new certificate. A container that restarted before the Secret change reached its files logs `Updated current TLS certificate` for the old certificate too.
+
+4. Run `helm upgrade` with only the new CA in `caCert`:
+
+   ```bash
+   helm upgrade nvsentinel <chart> -n nvsentinel --reset-then-reuse-values \
+     --set-file lifecycle-manager.webhook.userSuppliedCert.caCert=new-ca.crt
+   ```
+
+#### Switch an existing install to user-supplied
+
+To switch from `cert-manager` or `openshift-service-ca` without rejected requests, first move lifecycle-manager to a Secret that you own, with the certificate that it serves now. Then change the certificate as in [Renew the certificate](#renew-the-certificate). This way, lifecycle-manager never serves a certificate that the webhooks do not trust yet, even if an upgrade fails halfway.
+
+1. Save the CA that the webhooks trust now:
+
+   ```bash
+   kubectl get validatingwebhookconfiguration lifecycle-manager-validating-webhook \
+     -o jsonpath='{.webhooks[0].clientConfig.caBundle}' | base64 -d > old-ca.crt
+   ```
+
+2. Copy the current certificate into a Secret that you own:
+
+   ```bash
+   kubectl create secret tls lifecycle-manager-webhook-user-tls -n nvsentinel \
+     --cert=<(kubectl get secret lifecycle-manager-webhook-cert -n nvsentinel -o jsonpath='{.data.tls\.crt}' | base64 -d) \
+     --key=<(kubectl get secret lifecycle-manager-webhook-cert -n nvsentinel -o jsonpath='{.data.tls\.key}' | base64 -d)
+   ```
+
+3. Switch to `user-supplied` with that Secret. Put the old CA and your new CA in `caCert`:
+
+   ```bash
+   { cat old-ca.crt; echo; cat new-ca.crt; } > both-ca.crt
+   helm upgrade nvsentinel <chart> -n nvsentinel --reset-then-reuse-values \
+     --set lifecycle-manager.webhook.certProvider=user-supplied \
+     --set lifecycle-manager.webhook.userSuppliedCert.secretName=lifecycle-manager-webhook-user-tls \
+     --set-file lifecycle-manager.webhook.userSuppliedCert.caCert=both-ca.crt
+   kubectl rollout status deployment/lifecycle-manager -n nvsentinel
+   ```
+
+   The lifecycle-manager pods restart, because they mount a different Secret. They still serve the old certificate, which the old CA trusts.
+
+   On a release that uses server-side apply, such as one first installed with Helm 4, this upgrade fails with a conflict on the `caBundle` field. cert-manager or the OpenShift service CA still owns that field. Run the upgrade again with `--force-conflicts` to let Helm take ownership. The flag applies to every object in the upgrade, so use it only for this upgrade. Do not use it on a release that uses client-side apply, such as one first installed with Helm 3. Helm 4 rejects the flag there, and the upgrade succeeds without it.
+
+4. Wait at least one minute, so that every API server trusts both CAs. Then replace the certificate in the Secret with yours, restart lifecycle-manager, and remove the old CA from `caCert`. These are steps 2 to 4 of [Renew the certificate](#renew-the-certificate).
+
+cert-manager and the OpenShift service CA stop renewing the copied certificate after step 3, so finish the switch before it expires. After the switch, you can delete the old `lifecycle-manager-webhook-cert` Secret.
+
+---
+
 ## MaintenanceRequest Controller
 
 A `MaintenanceRequest` is a cluster-scoped resource that carries a health event. When you create one, the controller publishes that health event into the NVSentinel pipeline, and NVSentinel prepares the node. When you delete one, the controller publishes the matching clearing event, and NVSentinel releases the node. **Presence means active, absence means cleared.** The deletion of the resource is the instruction, not only a cleanup.

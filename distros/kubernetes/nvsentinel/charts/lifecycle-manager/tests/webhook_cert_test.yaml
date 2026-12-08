@@ -1,0 +1,240 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+suite: webhook certificate providers
+templates:
+  - templates/webhook.yaml
+  - templates/issuer.yaml
+  - templates/certificate-metrics.yaml
+  - templates/deployment.yaml
+  - templates/configmap.yaml
+  - templates/configmap-templates.yaml
+release:
+  name: nvsentinel
+  namespace: nvsentinel
+set:
+  global.tracing.enabled: false
+  metrics.tls.enabled: true
+tests:
+  - it: uses cert-manager by default
+    asserts:
+      - hasDocuments:
+          count: 1
+        template: templates/issuer.yaml
+      - hasDocuments:
+          count: 1
+        template: templates/certificate-metrics.yaml
+      - containsDocument:
+          kind: Certificate
+          apiVersion: cert-manager.io/v1
+          name: lifecycle-manager-webhook-cert
+          any: true
+        template: templates/webhook.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: webhook-certs
+            secret:
+              secretName: lifecycle-manager-webhook-cert
+              defaultMode: 420
+        template: templates/deployment.yaml
+
+  - it: uses cert-manager when certProvider is null
+    set:
+      webhook.certProvider: null
+    asserts:
+      - hasDocuments:
+          count: 1
+        template: templates/issuer.yaml
+      - containsDocument:
+          kind: Certificate
+          apiVersion: cert-manager.io/v1
+          name: lifecycle-manager-webhook-cert
+          any: true
+        template: templates/webhook.yaml
+
+  - it: injects the cert-manager CA bundle into the validating webhooks
+    documentSelector:
+      path: kind
+      value: ValidatingWebhookConfiguration
+    template: templates/webhook.yaml
+    asserts:
+      - equal:
+          path: metadata.annotations["cert-manager.io/inject-ca-from"]
+          value: nvsentinel/lifecycle-manager-webhook-cert
+
+  - it: uses the OpenShift service CA without cert-manager objects
+    set:
+      webhook.certProvider: openshift-service-ca
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/issuer.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/certificate-metrics.yaml
+      - notExists:
+          path: metadata.annotations["cert-manager.io/inject-ca-from"]
+        documentSelector:
+          path: kind
+          value: ValidatingWebhookConfiguration
+        template: templates/webhook.yaml
+      - equal:
+          path: metadata.annotations["service.beta.openshift.io/inject-cabundle"]
+          value: "true"
+        documentSelector:
+          path: kind
+          value: ValidatingWebhookConfiguration
+        template: templates/webhook.yaml
+
+  - it: uses the user's Secret for the webhook and metrics servers without cert-manager objects
+    set:
+      webhook.certProvider: user-supplied
+      webhook.userSuppliedCert.secretName: my-lcm-tls
+      webhook.userSuppliedCert.caCert: |
+        -----BEGIN CERTIFICATE-----
+        MIIBfakeCA
+        -----END CERTIFICATE-----
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/issuer.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/certificate-metrics.yaml
+      - hasDocuments:
+          count: 2
+        template: templates/webhook.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: webhook-certs
+            secret:
+              secretName: my-lcm-tls
+              defaultMode: 420
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: metrics-certs
+            secret:
+              secretName: my-lcm-tls
+              defaultMode: 420
+        template: templates/deployment.yaml
+
+  - it: sets the user's CA on every validating webhook without annotations
+    set:
+      webhook.certProvider: user-supplied
+      webhook.userSuppliedCert.secretName: my-lcm-tls
+      webhook.userSuppliedCert.caCert: |
+        -----BEGIN CERTIFICATE-----
+        MIIBfakeCA
+        -----END CERTIFICATE-----
+    documentSelector:
+      path: kind
+      value: ValidatingWebhookConfiguration
+    template: templates/webhook.yaml
+    asserts:
+      - notExists:
+          path: metadata.annotations
+      - equal:
+          path: 'webhooks[?(@.name=="vvalidationrequest-v1alpha1.kb.io")].clientConfig.caBundle'
+          value: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUJmYWtlQ0EKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=
+      - equal:
+          path: 'webhooks[?(@.name=="vmaintenancerequest-v1.kb.io")].clientConfig.caBundle'
+          value: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUJmYWtlQ0EKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=
+
+  - it: sets the user's CA on the mutating webhook without annotations
+    set:
+      webhook.certProvider: user-supplied
+      webhook.userSuppliedCert.secretName: my-lcm-tls
+      webhook.userSuppliedCert.caCert: |
+        -----BEGIN CERTIFICATE-----
+        MIIBfakeCA
+        -----END CERTIFICATE-----
+    documentSelector:
+      path: kind
+      value: MutatingWebhookConfiguration
+    template: templates/webhook.yaml
+    asserts:
+      - notExists:
+          path: metadata.annotations
+      - equal:
+          path: 'webhooks[?(@.name=="mmaintenancerequest-v1.kb.io")].clientConfig.caBundle'
+          value: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUJmYWtlQ0EKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=
+
+  - it: keeps a Secret name of only digits a string
+    set:
+      webhook.certProvider: user-supplied
+      webhook.userSuppliedCert.secretName: "123"
+      webhook.userSuppliedCert.caCert: |
+        -----BEGIN CERTIFICATE-----
+        MIIBfakeCA
+        -----END CERTIFICATE-----
+    template: templates/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: webhook-certs
+            secret:
+              secretName: "123"
+              defaultMode: 420
+
+  - it: fails without the Secret name
+    set:
+      webhook.certProvider: user-supplied
+      webhook.userSuppliedCert.caCert: |
+        -----BEGIN CERTIFICATE-----
+        MIIBfakeCA
+        -----END CERTIFICATE-----
+    template: templates/deployment.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: webhook.userSuppliedCert.secretName is required when webhook.certProvider is user-supplied
+
+  - it: fails without the CA
+    set:
+      webhook.certProvider: user-supplied
+      webhook.userSuppliedCert.secretName: my-lcm-tls
+    template: templates/webhook.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: webhook.userSuppliedCert.caCert is required when webhook.certProvider is user-supplied
+
+  - it: fails when the CA is base64 encoded instead of PEM
+    set:
+      webhook.certProvider: user-supplied
+      webhook.userSuppliedCert.secretName: my-lcm-tls
+      webhook.userSuppliedCert.caCert: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUJmYWtlQ0EKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=
+    template: templates/webhook.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: webhook.userSuppliedCert.caCert must be the PEM certificate of the CA
+
+  - it: fails when the CA value includes a private key
+    set:
+      webhook.certProvider: user-supplied
+      webhook.userSuppliedCert.secretName: my-lcm-tls
+      webhook.userSuppliedCert.caCert: |
+        -----BEGIN CERTIFICATE-----
+        MIIBfakeCA
+        -----END CERTIFICATE-----
+        -----BEGIN EC PRIVATE KEY-----
+        MHcfakeKEY
+        -----END EC PRIVATE KEY-----
+    template: templates/webhook.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: webhook.userSuppliedCert.caCert must hold only CA certificates, not a private key
