@@ -44,17 +44,19 @@ import (
 // hold. When exceeded, the oldest entries are dropped.
 const maxQuarantineValidationHealthEvents = 10
 
+// FullyDrained reports whether the drains of a node let a ValidationRequest run for the events of its quarantine
+// session.
+type FullyDrained func(ctx context.Context, nodeName string, events []*protos.HealthEvent) (bool, error)
+
 type ValidationClient struct {
-	k8sClient        *informer.FaultQuarantineClient
-	healthEventStore datastore.HealthEventStore
+	k8sClient    *informer.FaultQuarantineClient
+	fullyDrained FullyDrained
 
 	validationRuleSets        []evaluator.RuleSetEvaluatorIface
 	validationRuleSetTestsMap map[string][]string
 
 	resourceTemplate *template.Template
 	resourceGVR      schema.GroupVersionResource
-
-	partialDrainEnabled bool
 }
 
 type templateData struct {
@@ -69,8 +71,30 @@ func (c *ValidationClient) UsesNativeRequest() bool {
 	return isNativeRequest(c.resourceGVR)
 }
 
+// NewValidationClient returns a client that reads the drain history of the events from the datastore.
 func NewValidationClient(cfg config.TomlConfig, k8sClient *informer.FaultQuarantineClient,
 	healthEventStore datastore.HealthEventStore) (*ValidationClient, error) {
+	check := datastoreDrainCheck{
+		k8sClient:           k8sClient,
+		healthEventStore:    healthEventStore,
+		partialDrainEnabled: cfg.Validation.PartialDrainEnabled,
+	}
+
+	return NewValidationClientWithDrainCheck(cfg, k8sClient, check.isSessionDrained)
+}
+
+// datastoreDrainCheck is the drain check of database mode. It reads the drain history of the events from the
+// datastore.
+type datastoreDrainCheck struct {
+	k8sClient           *informer.FaultQuarantineClient
+	healthEventStore    datastore.HealthEventStore
+	partialDrainEnabled bool
+}
+
+// NewValidationClientWithDrainCheck returns a client that asks fullyDrained whether a ValidationRequest can run. It
+// returns nil when validation is disabled or has no rule sets.
+func NewValidationClientWithDrainCheck(cfg config.TomlConfig, k8sClient *informer.FaultQuarantineClient,
+	fullyDrained FullyDrained) (*ValidationClient, error) {
 	if !cfg.Validation.Enabled || len(cfg.Validation.RuleSets) == 0 {
 		return nil, nil
 	}
@@ -106,10 +130,9 @@ func NewValidationClient(cfg config.TomlConfig, k8sClient *informer.FaultQuarant
 		validationRuleSets:        validationRuleSets,
 		validationRuleSetTestsMap: validationRuleSetTestsMap,
 		k8sClient:                 k8sClient,
-		healthEventStore:          healthEventStore,
+		fullyDrained:              fullyDrained,
 		resourceTemplate:          validationTemplate,
 		resourceGVR:               gvr,
-		partialDrainEnabled:       cfg.Validation.PartialDrainEnabled,
 	}, nil
 }
 
@@ -238,7 +261,7 @@ func (c *ValidationClient) FetchValidationTestsFromQuarantineSession(ctx context
 		return session.tests, session.id, nil
 	}
 
-	isDrained, err := c.isSessionDrained(ctx, nodeName, session.events)
+	isDrained, err := c.fullyDrained(ctx, nodeName, session.events)
 	if err != nil {
 		return nil, "", err
 	}
@@ -316,7 +339,7 @@ var drainFinishedStates = map[statemanager.NVSentinelStateLabelValue]bool{
 // show a full drain (labelShowsFullDrain): a node whose drain finished is validated, so it is not
 // uncordoned without its tests; a node still draining is not, so the tests do not run next to its
 // pods.
-func (c *ValidationClient) isSessionDrained(ctx context.Context, nodeName string,
+func (c datastoreDrainCheck) isSessionDrained(ctx context.Context, nodeName string,
 	events []*protos.HealthEvent) (bool, error) {
 	isDrained, err := drain.IsNodeDrained(ctx, c.healthEventStore, nodeName, events, "", nil,
 		c.partialDrainEnabled)
@@ -357,7 +380,7 @@ func labelCannotShowFullDrain(partialDrainEnabled bool, events []*protos.HealthE
 
 // nodeStateShowsDrainFinished reports whether the node's state label shows a finished drain. It
 // decides for a quarantine session whose events are gone (notFound).
-func (c *ValidationClient) nodeStateShowsDrainFinished(ctx context.Context, nodeName string,
+func (c datastoreDrainCheck) nodeStateShowsDrainFinished(ctx context.Context, nodeName string,
 	notFound error) (bool, error) {
 	node, err := c.k8sClient.NodeInformer.GetNode(nodeName)
 	if err != nil {

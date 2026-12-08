@@ -40,6 +40,14 @@ import (
 // The zero value is ready to use.
 type NodePatcher struct {
 	pendingVersions sync.Map // map[string]string
+
+	// Versioned puts the resourceVersion of the Node that mutate saw in each
+	// patch, also in a patch that changes only labels or annotations. Such a
+	// patch then gets a conflict when the Node changed after that copy, also
+	// when someone deleted the Node and created it again with the same name,
+	// and mutate runs again on the Node from the API server. Set it before the
+	// first Patch.
+	Versioned bool
 }
 
 // NodePatchOption controls concurrency protection without changing default metadata patch behavior.
@@ -82,7 +90,7 @@ func (p *NodePatcher) PatchWithOptions(
 			return fmt.Errorf("mutate node %q: %w", nodeName, err)
 		}
 
-		patch, err := NodeMergePatchWithOptions(current, desired, options...)
+		patch, err := p.mergePatch(current, desired, options...)
 		if err != nil {
 			return fmt.Errorf("build merge patch for node %q: %w", nodeName, err)
 		}
@@ -196,6 +204,33 @@ func (p *NodePatcher) currentNode(
 	}
 
 	return current, nil
+}
+
+// mergePatch returns NodeMergePatch of original and modified. With Versioned,
+// a patch that is not nil also carries the resourceVersion of original.
+func (p *NodePatcher) mergePatch(original, modified *v1.Node, options ...NodePatchOption) ([]byte, error) {
+	patch, err := NodeMergePatchWithOptions(original, modified, options...)
+	if err != nil || patch == nil || !p.Versioned {
+		return patch, err
+	}
+
+	decoder := json.NewDecoder(bytes.NewReader(patch))
+	decoder.UseNumber()
+
+	var document map[string]any
+	if err := decoder.Decode(&document); err != nil {
+		return nil, fmt.Errorf("decode merge patch for node %q: %w", original.Name, err)
+	}
+
+	metadata, _ := document["metadata"].(map[string]any)
+	if metadata == nil {
+		metadata = map[string]any{}
+		document["metadata"] = metadata
+	}
+
+	metadata["resourceVersion"] = original.ResourceVersion
+
+	return json.Marshal(document)
 }
 
 func cacheAtVersion(cached *v1.Node, version string) bool {
