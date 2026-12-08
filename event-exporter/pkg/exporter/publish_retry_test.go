@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"time"
 
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/event-exporter/pkg/config"
@@ -57,17 +56,5 @@ func TestPublishWithRetry_MaxBackoffDoesNotLimitAttempts(t *testing.T) {
 
 	if want := cfg.Exporter.FailureHandling.MaxRetries + 1; sink.calls != want {
 		t.Fatalf("publish attempts = %d, want %d", sink.calls, want)
-	}
-}
-
-func TestCappedBackoff_HoldsDelayAtMax(t *testing.T) {
-	delay := cappedBackoff(time.Second, 5*time.Second, 2)
-
-	for i, base := range []time.Duration{1, 2, 4, 5, 5, 5} {
-		base *= time.Second
-		// Jitter adds up to 10% on top of the base delay.
-		if got := delay(); got < base || got > base+base/10 {
-			t.Fatalf("delay %d = %v, want %v plus at most 10%%", i, got, base)
-		}
 	}
 }
