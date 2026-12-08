@@ -218,6 +218,7 @@ const (
 //
 // +kubebuilder:validation:XValidation:rule="self.session >= oldSelf.session",message="session must not decrease"
 // +kubebuilder:validation:XValidation:rule="self.reportAgainUpTo >= oldSelf.reportAgainUpTo",message="reportAgainUpTo must not decrease"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.endedUpTo) || (has(self.endedUpTo) && self.endedUpTo >= oldSelf.endedUpTo)",message="endedUpTo must not decrease"
 //
 //nolint:lll // kubebuilder markers must stay on one line
 type FaultQuarantineStatus struct {
@@ -236,6 +237,13 @@ type FaultQuarantineStatus struct {
 	// it last read or wrote the object at least one minute before.
 	// +kubebuilder:validation:Minimum=0
 	ReportAgainUpTo int64 `json:"reportAgainUpTo"`
+
+	// EndedUpTo is the spec.seq that fault-quarantine read when it recorded the end of a session, Released or
+	// Cancelled. Each entry of the quarantine annotation of an ended session has a seq at or below it. So
+	// fault-quarantine can tell a late report of an uncordon on an ended session from one on a later session.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	EndedUpTo int64 `json:"endedUpTo,omitempty"`
 }
 
 // RecordState is the state of a drain record or a remediation record.
