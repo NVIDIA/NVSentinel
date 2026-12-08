@@ -277,14 +277,14 @@ type initConfigs struct {
 }
 
 func loadConfigurations(params InitializationParams) (*initConfigs, error) {
-	tokenConfig, err := sdkconfig.TokenConfigFromEnv("node-drainer")
-	if err != nil {
-		return nil, fmt.Errorf("failed to load token configuration: %w", err)
-	}
-
 	dsConfig, err := datastore.LoadDatastoreConfig()
 	if err != nil {
 		return nil, fmt.Errorf("failed to load datastore config: %w", err)
+	}
+
+	tokenConfig, err := sdkconfig.TokenConfigFromEnv("node-drainer")
+	if err != nil {
+		return nil, fmt.Errorf("failed to load token configuration: %w", err)
 	}
 
 	// Convert to legacy DatabaseConfig interface for compatibility with existing factory.

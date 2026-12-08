@@ -164,20 +164,7 @@ func run() error {
 	components.QueueManager.Start(gCtx)
 
 	// Handle cold start - re-process any events that were in-progress during restart.
-	if components.StartFresh {
-		slog.InfoContext(gCtx, "Skipping cold start because resume-control CREATE was consumed")
-	} else {
-		slog.InfoContext(gCtx, "Handling cold start")
-
-		if err := coldstart.Handle(gCtx, coldstart.Dependencies{
-			QueueManager:       components.QueueManager,
-			DatabaseClient:     components.DatabaseClient,
-			HealthEventStore:   components.DataStore.HealthEventStore(),
-			ColdStartAfterTime: components.ColdStartAfterTime,
-		}); err != nil {
-			slog.ErrorContext(gCtx, "Cold start handling failed", "error", err)
-		}
-	}
+	handleColdStart(gCtx, components)
 
 	slog.InfoContext(gCtx, "Starting database event watcher")
 
@@ -209,6 +196,27 @@ func run() error {
 
 	// Wait for all goroutines to finish
 	return g.Wait()
+}
+
+// handleColdStart re-processes the events that were in progress during a restart, unless resume-control CREATE was
+// consumed.
+func handleColdStart(gCtx context.Context, components *initializer.Components) {
+	if components.StartFresh {
+		slog.InfoContext(gCtx, "Skipping cold start because resume-control CREATE was consumed")
+
+		return
+	}
+
+	slog.InfoContext(gCtx, "Handling cold start")
+
+	if err := coldstart.Handle(gCtx, coldstart.Dependencies{
+		QueueManager:       components.QueueManager,
+		DatabaseClient:     components.DatabaseClient,
+		HealthEventStore:   components.DataStore.HealthEventStore(),
+		ColdStartAfterTime: components.ColdStartAfterTime,
+	}); err != nil {
+		slog.ErrorContext(gCtx, "Cold start handling failed", "error", err)
+	}
 }
 
 func newInitializationParams(
