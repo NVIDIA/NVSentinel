@@ -144,6 +144,8 @@ navigation:
         path: configuration/validation.md
       - page: Node Drainer
         path: configuration/node-drainer.md
+      - page: Stop a Drain with Rule Sets
+        path: configuration/node-drainer-rule-sets.md
       - page: Fault Remediation
         path: configuration/fault-remediation.md
       - page: Health Events Analyzer

@@ -17,6 +17,7 @@ package evaluator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
@@ -40,15 +42,59 @@ import (
 
 type nodeSelectorInformers struct {
 	InformersInterface
-	nodes     map[string]*v1.Node
-	podChecks int
+	nodes   map[string]*v1.Node
+	deleted map[string]bool
+	// liveNodes is the API server view. A nil map serves nodes, so the cache and the API server agree.
+	liveNodes map[string]*v1.Node
+	liveErr   error
+	liveReads int
+	// liveHangs makes the live read wait for the caller's deadline, as a server that does not answer.
+	liveHangs    bool
+	liveDeadline time.Time
+	podChecks    int
 }
 
-// GetNode serves the node cache the drain path decision reads.
+// GetNode serves the node cache the drain path decision reads. A miss is a NotFound, as in
+// the real informer.
 func (i *nodeSelectorInformers) GetNode(nodeName string) (*v1.Node, error) {
 	node, exists := i.nodes[nodeName]
 	if !exists {
-		return nil, errors.New("node not found in cache")
+		return nil, fmt.Errorf("node %s not found in cache: %w", nodeName,
+			apierrors.NewNotFound(v1.Resource("nodes"), nodeName))
+	}
+
+	return node, nil
+}
+
+// NodeDeleted stands in for the API server read: a node missing from the cache is deleted only
+// when the test says so, and otherwise is one the cache has not caught up with.
+func (i *nodeSelectorInformers) NodeDeleted(_ context.Context, nodeName string) (bool, error) {
+	return i.deleted[nodeName], nil
+}
+
+// GetLiveNode serves the API server view that the stop rule sets read.
+func (i *nodeSelectorInformers) GetLiveNode(ctx context.Context, nodeName string) (*v1.Node, error) {
+	i.liveReads++
+	i.liveDeadline, _ = ctx.Deadline()
+
+	if i.liveHangs {
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
+
+	if i.liveErr != nil {
+		return nil, i.liveErr
+	}
+
+	nodes := i.liveNodes
+	if nodes == nil {
+		nodes = i.nodes
+	}
+
+	node, exists := nodes[nodeName]
+	if !exists {
+		return nil, errors.New("node not found")
 	}
 
 	return node, nil
@@ -116,18 +162,7 @@ func newNodeSelectorEvaluator(t *testing.T, nodeSelector string,
 	cfg := config.TomlConfig{
 		SystemNamespaces: "kube-*",
 		UserNamespaces:   []config.UserNamespace{{Name: "*", Mode: config.ModeImmediateEvict}},
-		CustomDrain: config.CustomDrainConfig{
-			Enabled:               true,
-			NodeSelector:          nodeSelector,
-			TemplateMountPath:     "/etc/drain-template",
-			TemplateFileName:      "drain-template.yaml",
-			Namespace:             "nvsentinel",
-			ApiGroup:              "nvsentinel.nvidia.com",
-			Version:               "v1alpha1",
-			Kind:                  "DrainRequest",
-			StatusConditionType:   "DrainComplete",
-			StatusConditionStatus: "True",
-		},
+		CustomDrain:      customDrainTestConfig(nodeSelector),
 	}
 
 	client := &countingCustomDrainClient{}
@@ -136,6 +171,21 @@ func newNodeSelectorEvaluator(t *testing.T, nodeSelector string,
 	require.NoError(t, err)
 
 	return evaluator.(*NodeDrainEvaluator), client
+}
+
+func customDrainTestConfig(nodeSelector string) config.CustomDrainConfig {
+	return config.CustomDrainConfig{
+		Enabled:               true,
+		NodeSelector:          nodeSelector,
+		TemplateMountPath:     "/etc/drain-template",
+		TemplateFileName:      "drain-template.yaml",
+		Namespace:             "nvsentinel",
+		ApiGroup:              "nvsentinel.nvidia.com",
+		Version:               "v1alpha1",
+		Kind:                  "DrainRequest",
+		StatusConditionType:   "DrainComplete",
+		StatusConditionStatus: "True",
+	}
 }
 
 // quarantinedEvent builds the minimal event that reaches the drain path decision.
@@ -213,8 +263,88 @@ func TestEvaluateEventWithDatabase_NodeMissingFromCache_RetriesInsteadOfGuessing
 	require.Zero(t, client.existsCalls)
 }
 
+// slowAPIInformers misses the node in the cache, and its API server read never answers.
+type slowAPIInformers struct {
+	nodeSelectorInformers
+	sawDeadline bool
+}
+
+// NodeDeleted waits for the caller's deadline, as a request to a server that does not answer does.
+func (i *slowAPIInformers) NodeDeleted(ctx context.Context, _ string) (bool, error) {
+	_, i.sawDeadline = ctx.Deadline()
+	<-ctx.Done()
+
+	return false, ctx.Err()
+}
+
+// TestEvaluateEventWithDatabase_NodeMissingFromCache_CancelsOnlyADeletedNode covers the check that
+// runs first in EvaluateEventWithDatabase, before any drain path: a node missing from the cache is
+// cancelled only when the API server confirms that it was deleted. A node the cache has not caught
+// up with, or an API server read that does not answer, keeps the usual path: here, the wait of an
+// AlreadyQuarantined event for the node.
+func TestEvaluateEventWithDatabase_NodeMissingFromCache_CancelsOnlyADeletedNode(t *testing.T) {
+	previous := nodeDeletedLookupTimeout
+	nodeDeletedLookupTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { nodeDeletedLookupTimeout = previous })
+
+	for _, tt := range []struct {
+		name      string
+		deleted   bool
+		timesOut  bool
+		cancelled bool
+	}{
+		{name: "deleted", deleted: true, cancelled: true},
+		{name: "missing only from the cache"},
+		{name: "lookup times out", timesOut: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			lookup := &slowAPIInformers{nodeSelectorInformers: nodeSelectorInformers{
+				deleted: map[string]bool{"gone-node": tt.deleted},
+			}}
+
+			var podInformers InformersInterface = &lookup.nodeSelectorInformers
+			if tt.timesOut {
+				podInformers = lookup
+			}
+
+			cfg := config.TomlConfig{
+				SystemNamespaces: "kube-*",
+				UserNamespaces:   []config.UserNamespace{{Name: "*", Mode: config.ModeImmediateEvict}},
+			}
+			built, err := NewNodeDrainEvaluator(cfg, podInformers, nil)
+			require.NoError(t, err)
+
+			event := quarantinedEvent("gone-node")
+			event.HealthEventStatus.NodeQuarantined = string(model.AlreadyQuarantined)
+			recorder := &decisionRecorder{}
+
+			start := time.Now()
+			result, err := built.EvaluateEventWithDatabase(t.Context(), event, nil, nil, recorder.record)
+			require.NoError(t, err)
+			require.Less(t, time.Since(start), 5*time.Second)
+			require.Empty(t, recorder.decisions)
+			require.Zero(t, lookup.podChecks)
+			require.Equal(t, tt.cancelled, result.NodeDeleted)
+
+			if tt.timesOut {
+				require.True(t, lookup.sawDeadline, "the API server read has its own deadline")
+			}
+
+			if tt.cancelled {
+				require.Equal(t, ActionCancel, result.Action)
+				require.Equal(t, model.Cancelled, result.Status)
+				require.Nil(t, result.DrainDecision)
+			} else {
+				require.Equal(t, ActionWait, result.Action)
+				require.Equal(t, time.Minute, result.WaitDelay)
+			}
+		})
+	}
+}
+
 // TestEvaluateEventWithDatabase_NoNodeSelector_SendsEveryNodeToCustomDrain
-// pins the pre-selector behaviour, including that the node cache is never read.
+// pins the pre-selector behaviour: the drain path never reads the node, so a node missing
+// from the cache but still on the API server goes to custom drain as before.
 func TestEvaluateEventWithDatabase_NoNodeSelector_SendsEveryNodeToCustomDrain(t *testing.T) {
 	evaluator, client := newNodeSelectorEvaluator(t, "", nil)
 	evaluator.config.UserNamespaces = nil
@@ -898,7 +1028,7 @@ func (s *completedDrainStore) FindHealthEventsByQuery(context.Context,
 func TestEvaluateEventWithDatabase_ScopedActionWithoutEntity_ReturnsErrorForRetry(t *testing.T) {
 	evaluator := &NodeDrainEvaluator{config: config.TomlConfig{
 		PartialDrainEnabled: true, PartialRemediationEntityTypes: modeltest.GPUEntityTypes(),
-	}}
+	}, informers: &nodeSelectorInformers{nodes: map[string]*v1.Node{"node-1": labelledNode("node-1", nil)}}}
 	event := quarantinedEvent("node-1")
 	event.HealthEvent.RecommendedAction = protos.RecommendedAction_COMPONENT_RESET
 	event.HealthEvent.EntitiesImpacted = []*protos.Entity{{EntityType: "NIC", EntityValue: "eth0"}}

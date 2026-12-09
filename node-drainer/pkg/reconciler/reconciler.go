@@ -95,6 +95,12 @@ type Reconciler struct {
 	nodeEventsMap       map[string]eventStatusMap
 	cancelledNodes      map[string]cancellationCutoff
 	nodeEventsMapMu     sync.Mutex
+	// deletedNodeCancels holds the IDs of events whose node was found deleted and whose
+	// cancellation has not finished, as when their DrainRequest could not be deleted. Their retry
+	// finishes the cancellation without looking at the node again: a node of the same name may
+	// have registered meanwhile, and the old node's DrainRequest must not drain it. A restart
+	// forgets them, and the event is then evaluated again.
+	deletedNodeCancels sync.Map
 }
 
 // NewReconciler creates the drain evaluator and registers the reconciler with its event queue.
@@ -422,7 +428,12 @@ func (r *Reconciler) ProcessEventGeneric(ctx context.Context,
 
 	nodeQuarantinedStatus := healthEventWithStatus.HealthEventStatus.NodeQuarantined
 
-	if r.isEventCancelled(eventID, nodeName, (*model.Status)(&nodeQuarantinedStatus),
+	// An event whose node was found deleted finishes that cancellation, which deletes its
+	// DrainRequest before the event turns terminal. The ordinary cancellation below would write
+	// Cancelled even if that delete failed, and leave the DrainRequest behind.
+	_, deletedNodeCancelPending := r.deletedNodeCancels.Load(eventID)
+
+	if !deletedNodeCancelPending && r.isEventCancelled(eventID, nodeName, (*model.Status)(&nodeQuarantinedStatus),
 		healthEventWithStatus.CreatedAt) {
 		slog.InfoContext(ctx, "Event was cancelled, performing cleanup", "node", nodeName, "eventID", eventID)
 
@@ -473,6 +484,16 @@ func (r *Reconciler) ProcessEventGeneric(ctx context.Context,
 func (r *Reconciler) evaluateEvent(ctx context.Context, healthEvent model.HealthEventWithStatus,
 	event datastore.Event, database queue.DataStore, healthEventStore datastore.HealthEventStore, nodeName string,
 ) (*evaluator.DrainActionResult, error) {
+	if _, pending := r.deletedNodeCancels.Load(utils.ExtractEventID(event)); pending {
+		slog.InfoContext(ctx, "Finishing the cancellation of an event whose node was deleted", "node", nodeName)
+
+		return &evaluator.DrainActionResult{
+			Action:      evaluator.ActionCancel,
+			Status:      model.Cancelled,
+			NodeDeleted: true,
+		}, nil
+	}
+
 	recordDecision := func(ctx context.Context, decision *protos.DrainDecision) error {
 		if err := r.recordNewDrainDecision(ctx, decision, event, database, nodeName); err != nil {
 			return err
@@ -624,6 +645,42 @@ func isTerminalAction(action evaluator.DrainAction) bool {
 	return false
 }
 
+// executeCancel marks the event Cancelled. A deleted node's DrainRequest can no longer complete.
+// It is deleted before the event turns terminal, so a failed or timed-out deletion is retried with
+// the event, and the retry finishes this cancellation whatever node of the name exists by then.
+func (r *Reconciler) executeCancel(ctx context.Context, action *evaluator.DrainActionResult,
+	healthEvent model.HealthEventWithStatus, event datastore.Event, database queue.DataStore, eventID string) error {
+	nodeName := healthEvent.HealthEvent.NodeName
+
+	if action.NodeDeleted {
+		r.deletedNodeCancels.Store(eventID, struct{}{})
+
+		cleanupCtx, cancel := context.WithTimeout(ctx, deletedNodeCleanupTimeout)
+		err := r.deleteCustomDrainCR(cleanupCtx, nodeName, event)
+
+		cancel()
+
+		if err != nil {
+			return err
+		}
+	}
+
+	if err := r.executeCancelStatus(ctx, healthEvent, event, database, action.Status); err != nil {
+		return err
+	}
+
+	if action.NodeDeleted {
+		r.deletedNodeCancels.Delete(eventID)
+
+		// A newer event of the same node name, as for a replacement, keeps the node's drain.
+		if !r.newerDrainInProgress(nodeName, healthEvent.CreatedAt) {
+			r.queueManager.ClearNodeDraining(nodeName)
+		}
+	}
+
+	return nil
+}
+
 func (r *Reconciler) executeTerminalAction(ctx context.Context, action *evaluator.DrainActionResult,
 	healthEvent model.HealthEventWithStatus, event datastore.Event, database queue.DataStore, eventID string) error {
 	nodeName := healthEvent.HealthEvent.NodeName
@@ -642,7 +699,7 @@ func (r *Reconciler) executeTerminalAction(ctx context.Context, action *evaluato
 
 	case evaluator.ActionCancel:
 		r.clearEventStatus(eventID, nodeName)
-		return r.executeCancelStatus(ctx, healthEvent, event, database, action.Status)
+		return r.executeCancel(ctx, action, healthEvent, event, database, eventID)
 
 	case evaluator.ActionStop:
 		return r.executeStop(ctx, action, healthEvent, event, database, eventID)
@@ -1765,9 +1822,19 @@ func (r *Reconciler) executeCustomDrain(ctx context.Context, action *evaluator.D
 	return fmt.Errorf("waiting for custom drain CR to complete: %s", crName)
 }
 
+// deletedNodeCleanupTimeout bounds the DrainRequest cleanup of a deleted node's event, so an API
+// server that does not answer fails the cleanup instead of holding the worker.
+const deletedNodeCleanupTimeout = 10 * time.Second
+
 func (r *Reconciler) deleteCustomDrainCRIfEnabled(ctx context.Context, nodeName string, event datastore.Event) {
+	_ = r.deleteCustomDrainCR(ctx, nodeName, event)
+}
+
+// deleteCustomDrainCR deletes the event's DrainRequest when custom drain is enabled. A missing
+// DrainRequest is not an error, so a failed deletion can be retried.
+func (r *Reconciler) deleteCustomDrainCR(ctx context.Context, nodeName string, event datastore.Event) error {
 	if !r.Config.TomlConfig.CustomDrain.Enabled {
-		return
+		return nil
 	}
 
 	ctx, span := tracing.StartSpan(ctx, "node_drainer.delete_custom_drain_cr")
@@ -1780,7 +1847,7 @@ func (r *Reconciler) deleteCustomDrainCRIfEnabled(ctx context.Context, nodeName 
 			"error", err)
 		tracing.RecordError(span, err)
 
-		return
+		return fmt.Errorf("extract document ID for custom drain CR deletion on node %s: %w", nodeName, err)
 	}
 
 	crName := customdrain.GenerateCRName(nodeName, eventID)
@@ -1795,11 +1862,15 @@ func (r *Reconciler) deleteCustomDrainCRIfEnabled(ctx context.Context, nodeName 
 			attribute.String("node_drainer.error.type", "custom_drain_cr_deletion_error"),
 			attribute.String("node_drainer.error.message", err.Error()),
 		)
-	} else {
-		slog.InfoContext(ctx, "Deleted custom drain CR",
-			"node", nodeName,
-			"crName", crName)
+
+		return fmt.Errorf("delete custom drain CR %s: %w", crName, err)
 	}
+
+	slog.InfoContext(ctx, "Deleted custom drain CR",
+		"node", nodeName,
+		"crName", crName)
+
+	return nil
 }
 
 func (r *Reconciler) handleCustomDrainCRCreationError(

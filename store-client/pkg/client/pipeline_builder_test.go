@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -125,6 +126,10 @@ func TestQuarantinedAndDrainedNodesPipeline(t *testing.T) {
 			require.NotNil(t, pipeline)
 			require.NotEmpty(t, pipeline)
 			assert.Len(t, pipeline, 1, "Pipeline should have 1 stage")
+			filter := fmt.Sprint(pipeline)
+			assert.Contains(t, filter, string(model.StatusSucceeded))
+			assert.Contains(t, filter, string(model.AlreadyDrained))
+			assert.NotContains(t, filter, string(model.Stopped), "a stopped event must not trigger fault-remediation")
 		})
 	}
 }

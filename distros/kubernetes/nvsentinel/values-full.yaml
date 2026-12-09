@@ -267,7 +267,7 @@ global:
     enabled: false
 
   # Lifecycle Manager - manages node validation and maintenance requests
-  # Requires: cert-manager or OpenShift service CA
+  # Requires: cert-manager, OpenShift service CA, or a certificate that you supply
   lifecycleManager:
     enabled: false
 
@@ -569,6 +569,17 @@ lifecycle-manager:
   # Where the MaintenanceRequest controller's health events go: socket or
   # deployment. See docs/configuration/platform-connectors.md.
   publishTo: socket
+
+  webhook:
+    # Certificate provider: "cert-manager", "openshift-service-ca" or "user-supplied"
+    # Use "user-supplied" to use a certificate that you create, without cert-manager
+    certProvider: cert-manager
+    # Used only when certProvider is "user-supplied"
+    userSuppliedCert:
+      # Secret in the release namespace with the keys tls.crt and tls.key
+      secretName: ""
+      # PEM certificate of the CA that signed tls.crt
+      caCert: ""
 
 ################################################################################
 # FAULT-QUARANTINE MODULE CONFIGURATION
@@ -906,12 +917,15 @@ node-drainer:
   # Default: 5 minutes
   notReadyTimeoutMinutes: 5
 
-  # Flag to restrict draining to GPU workloads
-  # If enabled, only pods with the metadata-collector device annotation
-  # (indicating assigned GPU devices) are eligible for draining. Pods without
-  # the annotation are also eligible if a DRA ResourceClaim requests the
-  # gpu.nvidia.com DeviceClass for them
-  # Default: false if not specified
+  # Restrict full drains to the pods that use a device listed in
+  # global.partialRemediationEntityTypes (NVIDIA GPUs by default).
+  # A pod is eligible if it has the dgxc.nvidia.com/devices annotation from the
+  # pod device mapper, or requests one of the devices through a container limit
+  # or a DRA ResourceClaim. Other pods stay on the node.
+  drainOnlyConfiguredDevicePods: false
+
+  # Deprecated: use drainOnlyConfiguredDevicePods. The chart turns the option on when either
+  # value is true.
   drainGPUPods: false
 
   # Pod-label and owner-kind eviction strategies, evaluated in order; the first matching policy wins.
@@ -2319,7 +2333,7 @@ event-exporter:
     failureHandling:
       # Maximum retry attempts for failed event publishing
       # After this many failures, the event is logged and skipped
-      # Recommended: 17 retries = ~30 minutes with exponential backoff
+      # Recommended: 17 retries = ~48 minutes with exponential backoff
       maxRetries: 17
       
       # Initial backoff duration before first retry
