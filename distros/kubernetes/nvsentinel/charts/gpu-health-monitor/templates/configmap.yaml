@@ -52,7 +52,7 @@ data:
 
     [dcgmhealthcheck]
     ImexMonitoringEnabled = {{ .Values.dcgmHealthCheck.imexMonitoringEnabled }}
-    SuppressedErrorCodes = {{ .Values.dcgmHealthCheck.suppressedErrorCodes | join "," }}
+    SuppressedErrorCodes = {{ include "gpu-health-monitor.suppressedErrorCodes" . }}
     ConnectivityFailureEscalationThreshold = {{ .Values.dcgmHealthCheck.connectivityFailureEscalationThreshold }}
 {{- $debounce := list }}
 {{- range $code, $polls := .Values.dcgmHealthCheck.minConsecutivePolls }}
