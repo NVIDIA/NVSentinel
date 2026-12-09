@@ -19,3 +19,14 @@
 {{- if eq ($datastore.provider | default "") "kubernetes" }}
 {{- fail "global.datastore.provider is \"kubernetes\", but this release of the chart cannot deploy Kubernetes mode. Set global.datastore.provider to \"mongodb\" or \"postgresql\"." }}
 {{- end }}
+
+{{- /*
+With a user-supplied PostgreSQL client Secret, the chart creates no
+postgresql-server-cert. The bundled PostgreSQL would then wait for that Secret
+forever, and every client with it, so refuse the render.
+*/}}
+{{- $pg := .Values.postgresql | default dict }}
+{{- $pgTLS := $pg.tls | default dict }}
+{{- if and $pg.enabled (eq ($datastore.provider | default "") "postgresql") (($datastore.auth | default dict).clientCertSecretName) (eq ($pgTLS.certificatesSecret | default "") "postgresql-server-cert") }}
+{{- fail "global.datastore.auth.clientCertSecretName is set, so the chart does not create the postgresql-server-cert Secret that postgresql.tls.certificatesSecret names. Set postgresql.tls.certificatesSecret to the Secret with the server certificate of the bundled PostgreSQL." }}
+{{- end }}

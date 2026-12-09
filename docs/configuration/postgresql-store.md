@@ -159,7 +159,7 @@ The steps below are for a new install. If PostgreSQL already uses the cert-manag
 
    For an external server, leave out the last `--set`.
 
-The chart cannot check the Secrets. If a Secret is missing, the pods that mount it do not start.
+The chart refuses to render if the in-cluster PostgreSQL still names `postgresql-server-cert`. It cannot check the Secrets themselves. If a Secret is missing, the pods that mount it do not start.
 
 ### Renew the certificates
 
