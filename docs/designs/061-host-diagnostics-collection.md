@@ -132,7 +132,7 @@ We ran a prototype of the runner and the `host-report` collector (about 380 line
 
 | Scenario | Result |
 |---|---|
-| Current entrypoint, both clusters | Job failed and uploaded nothing. `kubectl cp` needs `tar` in the driver container, and the SUSE precompiled driver image does not ship it. This will be filed as a separate issue; the prototype streams the report with `kubectl exec … cat` instead. |
+| Current entrypoint, both clusters | Job failed and uploaded nothing. `kubectl cp` needs `tar` in the driver container, and the SUSE precompiled driver image does not ship it. Tracked in [#2681](https://github.com/NVIDIA/NVSentinel/issues/2681); the prototype streams the report with `kubectl exec … cat` instead. |
 | Current entrypoint, no driver pod on the node | Job exits at step 1 and collects nothing. |
 | `minimal` profile | Bug report in 5 s, host report in 11–15 s, both uploaded; Job complete in about 25 s. |
 | No driver pod, `minimal` profile | `nvidia-bug-report` failed, the host report was still collected and uploaded, and the Job reported failure. |
