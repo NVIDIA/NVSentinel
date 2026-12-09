@@ -50,4 +50,4 @@ tests:
     asserts:
       - matchRegex:
           path: data["config.yaml"]
-          pattern: 'rebootNodeController:\n  enabled: true\n  timeout: 25m\n\nterminateNodeController:\n  enabled: true\n  timeout: 25m\n\ngpuResetController:\n  enabled: true\n  timeout: 25m\n  requireNodeOutOfService: false\n'
+          pattern: 'rebootNodeController:\n  enabled: true\n  timeout: 25m\n\nterminateNodeController:\n  enabled: true\n  timeout: 25m\n  rateLimit:\n    maxTerminations: 0\n    window: "1m"\n\ngpuResetController:\n  enabled: true\n  timeout: 25m\n  requireNodeOutOfService: false\n'
