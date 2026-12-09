@@ -57,12 +57,28 @@ tests:
       postgresql:
         enabled: true
         tls:
+          enabled: true
           certificatesSecret: my-pg-server-tls
     asserts:
       - hasDocuments:
           count: 0
 
-  - it: accepts the cert-manager server Secret name when server TLS is off or password authentication is on
+  - it: accepts the cert-manager server Secret name when server TLS is off
+    set:
+      global.datastore:
+        provider: postgresql
+        auth:
+          clientCertSecretName: my-pg-client-tls
+      postgresql:
+        enabled: true
+        tls:
+          enabled: false
+          certificatesSecret: postgresql-server-cert
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: accepts the cert-manager server Secret name with password authentication
     set:
       global.datastore:
         provider: postgresql
@@ -73,7 +89,7 @@ tests:
       postgresql:
         enabled: true
         tls:
-          enabled: false
+          enabled: true
           certificatesSecret: postgresql-server-cert
     asserts:
       - hasDocuments:
