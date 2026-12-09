@@ -191,7 +191,7 @@ template names are global; this chart also renders standalone. Keep them in step
 {{- if and (include "lifecycle-manager.publish.enabled" .) (eq (include "lifecycle-manager.publish.tlsMode" .) "required") -}}
 - name: platform-connector-deployment-ca
   secret:
-    secretName: platform-connector-deployment-grpc-cert
+    secretName: {{ include "lifecycle-manager.publish.caSecretName" . | quote }}
     items:
       - key: ca.crt
         path: ca.crt
@@ -249,3 +249,21 @@ annotations:
   cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "lifecycle-manager.fullname" . }}-webhook-cert
 {{- end }}
 {{- end }}
+
+{{/*
+Secret with the CA of the deployment platform connector in ca.crt: the Secret
+that cert-manager writes, or the user's Secret when
+global.platformConnectorDeployment.tls.certProvider is user-supplied. A copy of
+nvsentinel.pcDeployment.certSecretName in the umbrella chart; keep them in step.
+*/}}
+{{- define "lifecycle-manager.publish.caSecretName" -}}
+{{- $tls := (((.Values.global).platformConnectorDeployment).tls) | default dict -}}
+{{- $provider := $tls.certProvider | default "cert-manager" -}}
+{{- if eq $provider "user-supplied" -}}
+{{- required "global.platformConnectorDeployment.tls.userSuppliedCert.secretName is required when global.platformConnectorDeployment.tls.certProvider is user-supplied" (($tls.userSuppliedCert).secretName) -}}
+{{- else if eq $provider "cert-manager" -}}
+platform-connector-deployment-grpc-cert
+{{- else -}}
+{{- fail (printf "global.platformConnectorDeployment.tls.certProvider must be \"cert-manager\" or \"user-supplied\", got %q." $provider) -}}
+{{- end -}}
+{{- end -}}
