@@ -245,7 +245,7 @@ def cli(
     cli_config = config["cli"]
     state_file_path = state_file
     node_name = os.getenv("NODE_NAME")
-    if node_name == "":
+    if not node_name:
         log.fatal("Failed to fetch nodename from environment variable 'NODE_NAME'")
         sys.exit(1)
 
