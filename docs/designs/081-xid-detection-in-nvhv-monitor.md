@@ -17,11 +17,11 @@ An Xid is an event, not a state: the driver logs the line once, and nothing late
 | Xid 154 back to None | recovery for that GPU |
 | A monitor or NVHV restart | no Xid lost, except in the cases listed under [Negative](#negative) |
 
-**Out of scope**, staying with syslog-health-monitor: SXid, Xid on Kata nodes, and the GPU-fallen-off and NIC checks ([Limitations](#limitations)).
+**Out of scope**, staying with syslog-health-monitor: SXid and the GPU-fallen-off and NIC checks ([Limitations](#limitations)).
 
 ## Decision
 
-Add Xid detection to nvhv-health-monitor, turned on with one Helm value, `nvhv-health-monitor.xid.enabled` (default `false`, needs `global.nvhvHealthMonitor.enabled`). When it is on, the monitor publishes Xid events (`NVHVXIDError`). When it is off, the monitor drops every `category: "xid"` result, so it sends no Xid event and no `NVHVXIDCollectionFailure`. It still moves its Xid window every poll, so turning Xid detection on later starts from that moment and publishes no older Xid.
+Add Xid detection to nvhv-health-monitor, turned on with one Helm value, `nvhv-health-monitor.xid.enabled` (default `false`, needs `global.nvhvHealthMonitor.enabled`). When it is on, the monitor publishes Xid events (`NVHVXIDError`). When it is off, the monitor drops every `category: "xid"` result, so it sends no Xid event and no `NVHVXIDCollectionFailure`. It also reads no GPU reset lines, so it sends no reset event and no reboot clear. It still moves its Xid window every poll, so turning Xid detection on later starts from that moment and publishes no older Xid.
 
 Xid events get their own processing strategy, `nvhv-health-monitor.xid.processingStrategy` (`STORE_ONLY` or `EXECUTE_REMEDIATION`). When it is unset, they use the monitor's `nvhv-health-monitor.processingStrategy` (default `STORE_ONLY`). So Xid remediation can be turned on while NVHV's other checks stay `STORE_ONLY`. It applies to `NVHVXIDError` events only; `NVHVUnreachable` and `NVHVXIDCollectionFailure` keep the monitor's strategy. `EXECUTE_REMEDIATION` is safe for Xid events because they get recovery events ([Recovery](#recovery)).
 
@@ -58,7 +58,7 @@ flowchart LR
 | Part | Owns |
 |---|---|
 | **NVHV** | Parsing the Xid lines in the requested window, and the severity and recommended action for each Xid, taken from NVIDIA's Xid catalog for the node's GPU architecture, including the Xid 154 recovery action and NVLink5 decoding. Keeps no state between calls. |
-| **Monitor** | Everything that links one window to the next: the window, GPU reset and reboot detection, the action mapping, the events and the `boot_id` in its state file. |
+| **Monitor** | Everything that links one window to the next: the window, GPU reset and reboot detection, the action mapping, the events and the boot ID in its state file. |
 | **GPU metadata file** (NVSentinel's metadata collector) | What the verdict can't give: the GPU UUID when NVHV can't name the GPU, the PCI address of a reset GPU, and the chassis serial. |
 
 ### NVHV's Xid results
@@ -77,7 +77,7 @@ NVHV reads the current boot's kernel journal for the requested window and return
   },
   "observed_values": {
     "gpu_id": "GPU-<uuid>",
-    "pci_address": "0000:<bus>:00.0",
+    "pci_address": "0000:<bus>:00",
     "xid_counts": {"13": 2},
     "events": [
       {
@@ -85,7 +85,8 @@ NVHV reads the current boot's kernel journal for the requested window and return
         "message": "NVRM: Xid (PCI:0000:<bus>:00): 13, pid=12345, name=<process>, Graphics SM Warp Exception on (GPC 0, TPC 1, SM 0) ...",
         "count": 2,
         "sequence": 1,
-        "pci_address": "0000:<bus>:00.0",
+        "last_sequence": 3,
+        "pci_address": "0000:<bus>:00",
         "pid": 12345,
         "process_name": "<process>",
         "gpc": 0,
@@ -125,7 +126,7 @@ What shapes the design:
 
 Every poll (ADR-076's poll interval, default 15 s), the monitor calls `Evaluate(xid_from = last_to, xid_to = to)`, where `to` is the time of the poll:
 
-- **Microsecond bounds:** `xid_from` and `xid_to` are `google.protobuf.Timestamp` fields at microsecond precision. NVHV now rejects the `int64` Unix-second fields the monitor sends today, so the monitor moves to the new fields. The NVHV and monitor containers run in the same pod and are upgraded together by the chart. The monitor saves the window end at microsecond precision ([Saved state and startup](#saved-state-and-startup)).
+- **Microsecond bounds:** `xid_from` and `xid_to` are `google.protobuf.Timestamp` fields at microsecond precision. NVHV now rejects the `int64` Unix-second fields the monitor sends today, so the monitor moves to the new fields. The monitor saves the window end at microsecond precision ([Saved state and startup](#saved-state-and-startup)).
 - **`(last_to, to]`:** start exclusive, end inclusive, as `journalctl --until`. Windows touch without overlapping, so each line is read exactly once.
 - **The monitor reads the GPU reset lines over the same `(last_to, to]`** that it sends to NVHV, so both see the same lines and a reset can split the window ([GPU reset](#gpu-reset)).
 - **`last_to` moves to `to` only after the window's events are delivered,** so a late or failed poll only makes the next window longer.
@@ -177,13 +178,17 @@ For `category: "xid"` results, this mapping replaces the one nvhv-health-monitor
 | `errorCode` | `xid_code`, or `<xid_code>.<sub_component>` for Xid 144–150; **empty on HEALTHY events**, so they clear every Xid fault on their entities |
 | `message` | the `NVRM: Xid` line |
 | `entitiesImpacted` | `PCI` from `pci_address`; `GPU_UUID` from `gpu_id`, or from the metadata file by PCI address; `GPC`, `TPC`, `SM` for Xid 13 |
-| `isFatal` | from NVHV's severity: `true` for CRITICAL, `false` for WARNING and for HEALTHY events |
-| `recommendedAction` | [Action mapping](#action-mapping) |
+| `isFatal` | from NVHV's severity: `true` for CRITICAL, `false` for WARNING and for HEALTHY events. For Xid 154, from the line's "to" action ([Xid 154](#xid-154)) |
+| `recommendedAction` | [Action mapping](#action-mapping). For Xid 154, from the line's "to" action ([Xid 154](#xid-154)) |
 | `isHealthy` | true only on recovery (GPU reset, reboot, Xid 154 back to None) |
 | `processingStrategy` | `xid.processingStrategy`, or the monitor's `processingStrategy` when it is unset |
 | `metadata.chassis_serial` | GPU metadata file |
 
-**When NVHV can't name the GPU:** NVHV fills `gpu_id` from the NVML inventory it read earlier in the same call. When `gpu_id` is empty, the monitor looks up the UUID by PCI address in the metadata file. If that fails too, the event names only the PCI address, and `COMPONENT_RESET` becomes `RESTART_VM`.
+**PCI addresses:** NVHV gives `0000:<bus>:00` and the metadata file gives `0000:<bus>:00.0`. The monitor changes both to lowercase `domain:bus:device` (`0000:<bus>:00`) before it compares them or puts them in an event, so a fault and its recovery name the GPU the same way.
+
+**When NVHV can't name the GPU:** NVHV fills `gpu_id` from the NVML inventory it read earlier in the same call. When `gpu_id` is empty, the monitor looks up the UUID by PCI address in the metadata file. If that fails too, the event names only the PCI address.
+
+**`COMPONENT_RESET` only for a GPU in the metadata file:** after a GPU reset, the monitor clears the GPU's faults by the PCI address it finds in that file ([GPU reset](#gpu-reset)). If the GPU isn't in the file, a reset can't clear its faults, so the monitor sends `RESTART_VM` instead.
 
 ### Action mapping
 
@@ -191,9 +196,9 @@ A result acts only when it is CRITICAL. NVHV gives every CRITICAL Xid result the
 
 | NVHV's first step | NVSentinel action |
 |---|---|
-| `reset_gpu` | `COMPONENT_RESET` (`RESTART_VM` when the GPU UUID isn't known) |
+| `reset_gpu` | `COMPONENT_RESET` (`RESTART_VM` when the GPU isn't in the metadata file) |
 | `restart_os` | `RESTART_VM`, as the monitor already maps it for every NVHV check |
-| anything else (`stop_p2p_traffic`, `service_required`, `update_swfw`, `restart_app`, a newer step) | `CONTACT_SUPPORT` |
+| anything else (`stop_p2p_traffic`, `service_required`, a newer step) | `CONTACT_SUPPORT` |
 
 - **A CRITICAL result is always fatal:** a step NVSentinel has no action for falls back to `CONTACT_SUPPORT`.
 - **A WARNING stays `NONE`,** even when NVHV adds a step such as `restart_app` (Xid 13, Xid 45) or `update_swfw` (Xid 78): its `monitor` state asks nothing of the node.
@@ -202,31 +207,40 @@ A result acts only when it is CRITICAL. NVHV gives every CRITICAL Xid result the
 
 #### GPU reset
 
-NVHV doesn't report resets. NVSentinel's GPU reset job logs `GPU reset executed: <uuid>, success: <bool>`, so the monitor reads that line itself. Since NVHV's events have no timestamps, the monitor splits the window at the reset line's time `T` and evaluates each part separately:
+NVHV doesn't report resets. NVSentinel's GPU reset job logs `GPU reset executed: <uuid>, success: <bool>`, so the monitor reads that line itself. Since NVHV's events have no timestamps, the monitor splits the window at the time `T` of a successful reset line and evaluates each part separately:
 
 ```mermaid
 flowchart TD
-  W["reset line at T in (last_to, to]"] --> A["segment A: Evaluate(last_to, T)<br/>Xids up to the reset"]
-  A --> L{"GPU UUID in the<br/>metadata file?"}
-  L -- "no" --> N["no reset event, logged"]
-  L -- "yes, success: true" --> H["HEALTHY {PCI, GPU_UUID}"]
-  L -- "yes, success: false" --> F["UNHEALTHY GPU_RESET_FAILURE, RESTART_VM"]
-  N --> CP
+  W["reset line at T in (last_to, to]"] --> S{"success?"}
+  S -- "false" --> F["UNHEALTHY GPU_RESET_FAILURE, RESTART_VM<br/>sent at once, no split"]
+  S -- "true" --> A["segment A: Evaluate(last_to, T)<br/>Xids up to the reset"]
+  A --> L{"GPU in the<br/>metadata file?"}
+  L -- "no" --> N["no HEALTHY event, logged"]
+  L -- "yes" --> H["HEALTHY {PCI, GPU_UUID}"]
+  N --> CP["save last_to = T"]
   H --> CP
-  F --> CP["save last_to = T"]
   CP --> B["segment B: Evaluate(T, to)<br/>Xids after the reset<br/>save last_to = to"]
 ```
 
-- **Order:** Xids before the reset go out before the HEALTHY event, newer ones after it. Several resets split the window at each one.
+- **Order:** Xids before a successful reset go out before its HEALTHY event, newer ones after it. Several successful resets split the window at each one.
+- **A failed reset is sent at once:** when the monitor reads a failed reset line, it sends `GPU_RESET_FAILURE` (`RESTART_VM`) right away, before it calls NVHV.
+  - Why: a failed reset can break NVML or the driver. Then NVHV calls fail, and an event that waits for them never asks for the reboot.
+  - It doesn't split the window: the event only adds a fault, so it can go before or after the Xids.
+  - It names `PCI` and `GPU_UUID`, or only `GPU_UUID` if the GPU isn't in the metadata file.
+  - It is sent once: the monitor remembers the last one it sent, so reading the same window again doesn't repeat it. After a monitor restart, it can be sent once more.
+- **No empty window:** NVHV rejects a window whose start and end are the same time. The monitor never sends one:
+  - a reset is always later than `last_to`, so the part before it is never empty;
+  - two resets in the same microsecond split the window once, not twice;
+  - a reset exactly at `to` leaves nothing after it, so the monitor makes no call for that part.
 - **`T` is the reset line's journal time, to the microsecond,** the precision of NVHV's bounds, so each Xid lands on its side of the reset, even in the same second. Lines logged in the same microsecond as the reset count as before it. Thus the HEALTHY event of the reset also clears an Xid that is logged after the reset in that microsecond. The journal cursor removes this ([Upcoming improvements from NVHV](#upcoming-improvements-from-nvhv)).
 - **One HEALTHY event per GPU,** with `PCI` and `GPU_UUID`, as syslog-health-monitor sends. NVSentinel clears a fault only if the fault has every entity of the HEALTHY event. A fault that the monitor published while the UUID was unknown has only `PCI`, so it stays until the next reboot ([Node reboot](#node-reboot)). If the action of such a fault is `COMPONENT_RESET`, the monitor sends `RESTART_VM` instead ([Verdict to HealthEvent](#verdict-to-healthevent)), and remediation reboots the node. A fault with a different action stays until the node reboots for a different reason.
-- **A GPU missing from the metadata file** gets no reset event, and the line isn't retried: its faults stay until another reset or a reboot.
+- **GPU not in the metadata file:** a successful reset sends no HEALTHY event, because the monitor gets the GPU's PCI address only from that file. The GPU's faults stay until Xid 154 back to None or a reboot. This is why such a GPU's faults ask for `RESTART_VM`, not `COMPONENT_RESET` ([Verdict to HealthEvent](#verdict-to-healthevent)).
 - **A reset outside NVSentinel's GPU reset job** (for example one an operator runs by hand) logs no reset line, so the monitor doesn't see it. The GPU's faults stay until Xid 154 back to None or a reboot clears them. NVHV's reset detection covers it once it ships ([Upcoming improvements from NVHV](#upcoming-improvements-from-nvhv)).
 - **Publishing fails partway:** if segment B fails, the next poll starts at `T`, so nothing before the reset is sent again. If segment A or the reset event fails, the next poll repeats both, in the same order.
 
 #### Node reboot
 
-The monitor saves the boot ID. When it starts on a new boot, it sends one HEALTHY `NVHVXIDError` with no entities, which clears every Xid fault on the node, and then reads the new boot from its start ([Saved state and startup](#saved-state-and-startup)). NVHV reads only the current boot, so Xids from an earlier boot never come back.
+The monitor saves the boot ID. When it starts on a new boot, it sends one HEALTHY `NVHVXIDError` with no entities, which clears every Xid fault on the node, and then reads from 2 h back ([Saved state and startup](#saved-state-and-startup)). NVHV and the monitor's reset reader read only the current boot, so Xids from an earlier boot never come back.
 
 #### Xid 154
 
@@ -244,9 +258,10 @@ NVRM: Xid (PCI:0000:<bus>:00): 154, GPU recovery action changed from 0x3 (Drain 
   "check_id": "gpu_xid_154",
   "category": "xid",
   "severity": "INFO",
+  "affected_entities": ["GPU-<uuid>"],
   "observed_values": {
     "gpu_id": "GPU-<uuid>",
-    "pci_address": "0000:<bus>:00.0",
+    "pci_address": "0000:<bus>:00",
     "recovery_action_counts": {"0x0": 1},
     "events": [
       {"sequence": 1, "recovery_action": {"from_code": "0x0", "to_code": "0x3"}, ...},
@@ -295,21 +310,21 @@ v1.35.0 saved `xidLastTo` in Unix seconds. Before you upgrade from v1.35.0 or ro
 flowchart TD
   A["monitor starts"] --> B{"state file?"}
   B -- "no / unreadable" --> T["last_to = now: end of the journal"]
-  B -- yes --> C{"boot_id changed?"}
+  B -- yes --> C{"boot ID changed?"}
   C -- no --> R["resume from last_to: covers the downtime"]
   C -- yes --> HB["one HEALTHY for NVHVXIDError,<br/>no entities: clears all Xid faults"]
   HB --> D{"delivered?"}
-  D -- no --> W["retry next poll, no Xid polling yet<br/>old boot_id stays on disk"] --> HB
-  D -- yes --> SV["save new boot_id,<br/>last_to = max(boot start, now − 2h)"]
+  D -- no --> W["retry next poll, no Xid polling yet<br/>old boot ID stays on disk"] --> HB
+  D -- yes --> SV["save new boot ID,<br/>last_to = now − 2h"]
   T --> P["poll"]
   R --> P
   SV --> P
 ```
 
-- **A first start begins at the end of the journal,** as syslog-health-monitor does, so a switch doesn't publish again Xids it already reported.
-- **After a reboot,** the monitor reads the new boot from its start, at most 2 h back, so Xids logged while it was starting aren't missed. If it starts more than 2 h after the boot, Xids logged earlier in the boot are not reported: the cap keeps a monitor that starts late from acting on Xids that old.
+- **A first start begins at the end of the journal:** the monitor publishes only the Xids logged after it starts. So a switch doesn't publish again Xids that were already reported.
+- **After a reboot,** the monitor reads from 2 h back, so Xids logged while it was starting aren't missed. NVHV and the reset reader read only the current boot, so a window that starts before the boot gets only the new boot's lines. If it starts more than 2 h after the boot, Xids logged earlier in the boot are not reported: the cap keeps a monitor that starts late from acting on Xids that old.
 - **The state file is written crash-safely:** the monitor writes a temporary file in the same directory, flushes it, renames it over the state file and flushes the directory. After a crash or power loss the file holds the old state or the new one, never a partial write.
-- **An unreadable state file** (for example on a damaged disk) is taken as a first start. The monitor logs a warning and starts at the end of the journal, so it does not report Xids logged since the last delivered window. It does not read the boot from its start, because that publishes again Xids that it already reported and cleared. Without the saved boot ID, the monitor cannot tell a reboot from a restart, so it sends no reboot clear. The faults of the previous boot stay until a GPU reset, Xid 154 back to None or the next reboot. The monitor does not clear them on each unreadable file, because that also clears the active faults of a restart.
+- **An unreadable state file** (for example on a damaged disk) is taken as a first start. The monitor logs a warning and starts at the end of the journal, so it does not report Xids logged since the last delivered window. It does not read 2 h back, because that publishes again Xids that it already reported and cleared. Without the saved boot ID, the monitor cannot tell a reboot from a restart, so it sends no reboot clear. The faults of the previous boot stay until a GPU reset, Xid 154 back to None or the next reboot. The monitor does not clear them on each unreadable file, because that also clears the active faults of a restart.
 
 ### Restarts and failures
 
@@ -317,7 +332,8 @@ flowchart TD
 |---|---|
 | Monitor, NVHV or pod restart | resumes from `last_to`; the next window covers the downtime |
 | State file unreadable | as on a first start: reads from the end of the journal ([Saved state and startup](#saved-state-and-startup)) |
-| NVHV unreachable, stuck in a call, or Xid collection keeps failing | `last_to` stays, so the next window covers the gap. `NVHVUnreachable` and `NVHVXIDCollectionFailure` are raised and cleared as for every NVHV check ([ADR-076](076-integration-with-nvhv.md)) |
+| NVHV unreachable, stuck in a call, or Xid collection keeps failing | `last_to` stays, so the next window covers the gap. `NVHVUnreachable` ([ADR-076](076-integration-with-nvhv.md)) and `NVHVXIDCollectionFailure` ([nvhv-health-monitor](../nvhv-health-monitor.md)) are raised and cleared as for every NVHV check |
+| A poll split at several GPU resets | one NVHV call per segment. The monitor saves `last_to` after each segment it delivers. If the calls together outlast the liveness probe, the kubelet restarts the monitor, which resumes after the last delivered segment. NVHV calls usually take a few seconds, so this is rare |
 | Crash between publish and save, or platform connector down | the window is sent again: an event can be sent twice, never lost |
 | Clock steps backward | lines at or before `last_to` are skipped; if `now` is before `last_to`, the monitor waits |
 
@@ -335,7 +351,8 @@ The monitor's `nvhv_health_monitor_events_published_total` already counts Xid ev
 |---|---|
 | nvhv-health-monitor | `xid.enabled` (default `false`) and `xid.processingStrategy` (unset by default) |
 | nvhv-health-monitor | the monitor container mounts the `nvhv.journalHostPaths` and `/etc/machine-id` read-only, to read the GPU reset lines, and the GPU metadata file (`global.metadataPath`) read-only. Today only the `nvhv` container mounts the journal |
-| nvhv-health-monitor image | adds `journalctl`, for the GPU reset lines |
+| nvhv-health-monitor image | built with CGO and `libsystemd`, to read the GPU reset lines from the journal |
+| nvsentinel | `NVHVXIDError` in `platformConnector.dedup.includeChecks`, as `SysLogsXIDError` is, so with dedup on a repeated Xid doesn't start remediation again |
 
 ### Moving from syslog-health-monitor
 
@@ -344,10 +361,10 @@ The operator picks one monitor for Xids per cluster and makes both changes in th
 **Switch**, in one Helm release:
 
 1. `nvhv-health-monitor.xid.enabled: true`.
-2. Remove `SysLogsXIDError` from `syslog-health-monitor.enabledChecks`. This monitor can't read Kata nodes' Xids (L2), so on a cluster with Kata nodes the operator decides where each monitor runs.
+2. Remove `SysLogsXIDError` from `syslog-health-monitor.enabledChecks`.
 3. To keep remediating Xids as syslog-health-monitor does, set `nvhv-health-monitor.xid.processingStrategy: EXECUTE_REMEDIATION`; otherwise the monitor's default `STORE_ONLY` only records them.
 
-If step 2 is skipped, both monitors report every Xid on non-Kata nodes, under `SysLogsXIDError` and `NVHVXIDError`, and either one can start remediation.
+If step 2 is skipped, both monitors report every Xid, under `SysLogsXIDError` and `NVHVXIDError`, and either one can start remediation.
 
 - Nothing is published twice: the monitor's Xid window is already current, because it keeps moving while Xid detection is off.
 - syslog-health-monitor's `SysLogsXIDError` conditions and the nodes it quarantined for an Xid are left behind, since no recovery comes under that check name any more. NVSentinel's node-cleanup job handles them as a disabled check (ADR-075, proposed in [PR 2449](https://github.com/NVIDIA/NVSentinel/pull/2449)).
@@ -363,7 +380,7 @@ syslog-health-monitor keeps its saved position while its Xid check is off, and w
 - **One Xid parser.** Catalog and decoding updates land in NVHV only, and every NVHV consumer gets the same answer.
 - **NVHV stays stateless,** so it can restart or upgrade without touching fault state.
 - **An Xid is an event, not a state,** so only a GPU reset, a reboot or Xid 154 back to None clears it, never a PASS.
-- **syslog-health-monitor's behaviour where it matters** (start at the end of the journal, the same recovery triggers, one check name for every Xid), so a switch changes as little as possible. A different check name lets each monitor's leftovers be cleaned up by name.
+- **syslog-health-monitor's behaviour where it matters** (the same recovery triggers, one check name for every Xid), so a switch changes as little as possible. A different check name lets each monitor's leftovers be cleaned up by name.
 
 ## Consequences
 
@@ -375,7 +392,7 @@ syslog-health-monitor keeps its saved position while its Xid check is off, and w
 ### Negative
 
 - **Event counts differ from syslog-health-monitor:** identical lines in one window are one event, and an NVLink5 line gives two events (code-level and per-subcode).
-- **The switch is two settings the operator changes together.** If `SysLogsXIDError` stays on, both monitors report every Xid on non-Kata nodes, and either one can start remediation.
+- **The switch is two settings the operator changes together.** If `SysLogsXIDError` stays on, both monitors report every Xid, and either one can start remediation.
 - **A switch leaves the other monitor's conditions and quarantined nodes** until the node-cleanup job handles them, and doesn't carry over its open Xid faults.
 - **Some Xids can go unreported:**
   - during the switch rollout on a node, in either direction. When you go back, syslog-health-monitor starts at the end of the journal, because you drop its position.
@@ -393,7 +410,7 @@ syslog-health-monitor keeps its saved position while its Xid check is off, and w
 These stay with syslog-health-monitor. A cluster that needs them keeps syslog-health-monitor running for them, or moves Xid detection back ([Moving from syslog-health-monitor](#moving-from-syslog-health-monitor)).
 
 - **L1. SXid:** NVHV has no SXid checks, so SXid detection stays with syslog-health-monitor. Not planned.
-- **L2. Kata nodes:** their Xids reach the host through containerd logs, which NVHV doesn't read, so on a Kata node this monitor finds no Xids. Running it only on non-Kata nodes is up to the operator. Not planned.
+- **L2. Kata nodes:** not supported. The chart doesn't run the monitor on Kata nodes. Not planned.
 - **L3. health-events-analyzer's Xid rules:** they match only `checkName == 'SysLogsXIDError'`, so they don't see `NVHVXIDError`. And grouped lines mean rules that count occurrences within a burst (`XIDErrorSoloNoBurst`, the repeated-Xid rules) would see fewer. A cluster that relies on them keeps syslog-health-monitor's Xid check.
 - **L4. GPU fallen off the bus:** syslog-health-monitor's `SysLogsGPUFallenOff` check reports a GPU that is no longer reachable. NVHV's Xid checks don't cover it, so it stays with syslog-health-monitor.
 - **L5. NIC driver errors:** syslog-health-monitor's `SysLogsNICDriverError` check reports NIC driver errors, such as mlx5 TX/RX timeouts. NVHV has no NIC driver checks, so it stays with syslog-health-monitor.
