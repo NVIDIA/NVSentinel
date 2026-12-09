@@ -113,6 +113,62 @@ tests:
               secretName: platform-connector-deployment-grpc-cert
         template: templates/platform-connector-deployment-deployment.yaml
 
+  # With certProvider user-supplied, the user's Secret holds tls.crt, tls.key
+  # and ca.crt, and the chart creates no cert-manager objects for it.
+  - it: serves the user's Secret without cert-manager objects with certProvider user-supplied
+    templates:
+      - templates/platform-connector-deployment-certificate.yaml
+      - templates/platform-connector-deployment-deployment.yaml
+    set:
+      platformConnector.deployment.enabled: true
+      global.platformConnectorDeployment.tls.certProvider: user-supplied
+      global.platformConnectorDeployment.tls.userSuppliedCert.secretName: "123"
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/platform-connector-deployment-certificate.yaml
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--tls-cert-dir=/etc/nvsentinel/platform-connector-deployment/tls"
+        template: templates/platform-connector-deployment-deployment.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: grpc-tls
+            secret:
+              secretName: "123"
+        template: templates/platform-connector-deployment-deployment.yaml
+
+  - it: uses cert-manager when certProvider is null
+    template: templates/platform-connector-deployment-certificate.yaml
+    set:
+      platformConnector.deployment.enabled: true
+      global.platformConnectorDeployment.tls.certProvider: null
+    asserts:
+      - equal:
+          path: spec.secretName
+          value: platform-connector-deployment-grpc-cert
+        documentIndex: 3
+
+  - it: fails without the Secret name with certProvider user-supplied
+    template: templates/platform-connector-deployment-deployment.yaml
+    set:
+      platformConnector.deployment.enabled: true
+      global.platformConnectorDeployment.tls.certProvider: user-supplied
+    asserts:
+      - failedTemplate:
+          errorPattern: global.platformConnectorDeployment.tls.userSuppliedCert.secretName is required when global.platformConnectorDeployment.tls.certProvider is user-supplied
+
+  # A typo must not create cert-manager objects in a cluster without cert-manager.
+  - it: refuses an unknown certProvider
+    template: templates/platform-connector-deployment-deployment.yaml
+    set:
+      platformConnector.deployment.enabled: true
+      global.platformConnectorDeployment.tls.certProvider: certmanager
+    asserts:
+      - failedTemplate:
+          errorPattern: must be "cert-manager" or "user-supplied"
+
   # The central pod must stay off tainted nodes, so it never inherits the
   # global or DaemonSet tolerations or priority classes. Its name label must
   # differ from the DaemonSet's, whose selector would claim the pod.
