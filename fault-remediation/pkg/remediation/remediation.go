@@ -35,7 +35,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -330,7 +329,7 @@ func (c *FaultRemediationClient) createMaintenanceCR(ctx context.Context, select
 // marker lets the CR status checks reject a group reference that the new CR does not serve. Other kinds get no marker,
 // so a CR that is reused for them always counts for the event's group.
 func setEquivalenceGroupMarker(maintenance *unstructured.Unstructured, group string) {
-	if group == "" || maintenance.GroupVersionKind().GroupKind() != janitorGPUReset {
+	if group == "" || maintenance.GroupVersionKind().GroupKind() != crstatus.JanitorGPUReset {
 		return
 	}
 
@@ -377,7 +376,7 @@ func (c *FaultRemediationClient) createOrReuseMaintenanceCR(ctx context.Context,
 			return false, fmt.Errorf("failed to create maintenance CR: %w", err)
 		}
 
-		if maintenance.GroupVersionKind().GroupKind() != janitorGPUReset {
+		if maintenance.GroupVersionKind().GroupKind() != crstatus.JanitorGPUReset {
 			return false, err
 		}
 
@@ -427,9 +426,6 @@ func checkExistingMaintenanceCR(ctx context.Context, desired, existing *unstruct
 
 	return nil
 }
-
-// janitorGPUReset is the Janitor GPUReset, whose target is its node and its complete GPU selector.
-var janitorGPUReset = schema.GroupKind{Group: "janitor.dgxc.nvidia.com", Kind: "GPUReset"}
 
 // gpuResetTargetMatches requires the same node and the same sets of UUIDs and PCI bus IDs. Janitor resets every
 // device in the selector, and an omitted or empty selector means all GPUs.

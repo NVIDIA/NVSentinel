@@ -38,6 +38,10 @@ type CRState string
 // EquivalenceGroupAnnotationKey is the maintenance CR annotation that names the equivalence group the CR remediates.
 const EquivalenceGroupAnnotationKey = "nvsentinel.nvidia.com/equivalence-group"
 
+// JanitorGPUReset is the Janitor GPUReset, the only kind that carries the equivalence group marker. It targets one
+// device of the node, so a later GPUReset can take the name of a deleted one for another device.
+var JanitorGPUReset = schema.GroupKind{Group: "janitor.dgxc.nvidia.com", Kind: "GPUReset"}
+
 const (
 	CRStateNotFound   CRState = "NotFound"
 	CRStateInProgress CRState = "InProgress"
@@ -58,11 +62,11 @@ func NewCRStatusChecker(
 }
 
 // GetCRState returns the state of the maintenance CR that the node annotation records for group. A CR that does not
-// exist is CRStateNotFound. A CR whose equivalence group marker names another group is also CRStateNotFound: the CR
-// name comes from the node and the event ID only, so the recorded CR was deleted and a CR for another group took its
-// name. A CR without a marker is accepted for any group. Any other read error is returned, because it says nothing
-// about the CR: treating it as missing would let a second CR be created for the node, and treating it as in progress
-// would report the node as remediated.
+// exist is CRStateNotFound. A Janitor GPUReset whose equivalence group marker names another group is also
+// CRStateNotFound: the CR name comes from the node and the event ID only, so the recorded CR was deleted and a CR for
+// another group took its name. A GPUReset without a marker, and a CR of any other kind, is accepted for any group.
+// Any other read error is returned, because it says nothing about the CR: treating it as missing would let a second
+// CR be created for the node, and treating it as in progress would report the node as remediated.
 func (c *CRStatusChecker) GetCRState(ctx context.Context, actionName, crName, group string) (CRState, error) {
 	resource, exists := c.remediationActions[actionName]
 	if !exists {
@@ -95,7 +99,8 @@ func (c *CRStatusChecker) GetCRState(ctx context.Context, actionName, crName, gr
 		return "", fmt.Errorf("failed to get %s %s: %w", gvk.Kind, crName, err)
 	}
 
-	if markedGroup := obj.GetAnnotations()[EquivalenceGroupAnnotationKey]; markedGroup != "" && markedGroup != group {
+	markedGroup := obj.GetAnnotations()[EquivalenceGroupAnnotationKey]
+	if gvk.GroupKind() == JanitorGPUReset && markedGroup != "" && markedGroup != group {
 		slog.InfoContext(ctx, "CR now serves another equivalence group, ignoring the recorded reference",
 			"crName", crName, "group", group, "crGroup", markedGroup)
 

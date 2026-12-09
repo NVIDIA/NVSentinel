@@ -233,3 +233,27 @@ func TestGetCRState_EquivalenceGroupMarker(t *testing.T) {
 		})
 	}
 }
+
+// Only a Janitor GPUReset carries the marker. A CR of another kind is read by its conditions, as before the marker,
+// even if it has a marker for another group.
+func TestGetCRState_MarkerIgnoredForOtherKinds(t *testing.T) {
+	cfg := map[string]config.MaintenanceResource{
+		"reboot": {
+			ApiGroup:              "janitor.dgxc.nvidia.com",
+			Version:               "v1alpha1",
+			Kind:                  "RebootNode",
+			CompleteConditionType: "NodeReady",
+		},
+	}
+
+	cr := &unstructured.Unstructured{}
+	cr.SetGroupVersionKind(schema.GroupVersionKind{Group: "janitor.dgxc.nvidia.com", Version: "v1alpha1", Kind: "RebootNode"})
+	cr.SetName("maintenance-node-1-event-1")
+	cr.SetAnnotations(map[string]string{EquivalenceGroupAnnotationKey: "reset-GPU-a"})
+
+	checker := NewCRStatusChecker(fake.NewClientBuilder().WithObjects(cr).Build(), cfg, false)
+
+	state, err := checker.GetCRState(context.Background(), "reboot", "maintenance-node-1-event-1", "restart")
+	require.NoError(t, err)
+	assert.Equal(t, CRStateInProgress, state)
+}
