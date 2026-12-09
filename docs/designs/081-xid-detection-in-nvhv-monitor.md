@@ -171,8 +171,7 @@ Every poll (ADR-076's poll interval, default 15 s), the monitor calls
 poll:
 
 - **Microsecond bounds:** `xid_from` and `xid_to` are
-  `google.protobuf.Timestamp` fields at microsecond precision
-  ([NVHV PR 380](https://github.com/dsx-ai-factory/health-validation/pull/380)).
+  `google.protobuf.Timestamp` fields at microsecond precision.
   NVHV now rejects the `int64` Unix-second fields the monitor sends today, so
   the monitor moves to the new fields. The NVHV and monitor containers run in
   the same pod and are upgraded together by the chart. The window end is saved
@@ -629,7 +628,3 @@ The monitor adopts each once it is released in NVHV.
   [PR 2449](https://github.com/NVIDIA/NVSentinel/pull/2449)
 - [ADR-076: Health Monitors — Integration with NVHV](076-integration-with-nvhv.md)
 - [NVHV issue 133](https://github.com/dsx-ai-factory/health-validation/issues/133): GPU reset detection
-- [NVHV issue 208](https://github.com/dsx-ai-factory/health-validation/issues/208): Xid journal cursor
-- [NVHV issue 297](https://github.com/dsx-ai-factory/health-validation/issues/297): Xid time bounds for chained windows
-- [NVHV PR 380](https://github.com/dsx-ai-factory/health-validation/pull/380): microsecond Xid time bounds
-- [NVHV PR 311](https://github.com/dsx-ai-factory/health-validation/pull/311): Xid 74 NVLink error decoding
