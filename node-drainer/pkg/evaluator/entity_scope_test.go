@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	v1 "k8s.io/api/core/v1"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
@@ -38,10 +39,11 @@ func TestEvaluateEventWithDatabase_NoValidScopedEntity_RetriesWithoutDraining(t 
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			nodes := map[string]*v1.Node{"node-a": labelledNode("node-a", nil)}
 			evaluator, err := NewNodeDrainEvaluator(config.TomlConfig{
 				PartialDrainEnabled:           true,
 				PartialRemediationEntityTypes: modeltest.GPUEntityTypes(),
-			}, nil, nil)
+			}, &nodeSelectorInformers{nodes: nodes}, nil)
 			require.NoError(t, err)
 			event := model.HealthEventWithStatus{
 				HealthEvent: &protos.HealthEvent{
