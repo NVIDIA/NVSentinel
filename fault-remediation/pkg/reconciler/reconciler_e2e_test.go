@@ -41,6 +41,7 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -330,6 +331,7 @@ func (m *MockHealthEventStore) UpdateSpanID(ctx context.Context, id string, serv
 var (
 	ctrlRuntimeClient    client.Client
 	ctrlRuntimeAPIReader client.Reader
+	ctrlRuntimeCache     cache.Cache
 	testClient           *kubernetes.Clientset
 	testDynamic          dynamic.Interface
 	testContext          context.Context
@@ -380,6 +382,7 @@ func TestMain(m *testing.M) {
 	}
 	ctrlRuntimeClient = mgr.GetClient()
 	ctrlRuntimeAPIReader = mgr.GetAPIReader()
+	ctrlRuntimeCache = mgr.GetCache()
 
 	remediationClient, err := createTestRemediationClient(false, restartRemediationActions)
 	if err != nil {

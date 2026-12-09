@@ -27,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -111,14 +112,6 @@ func newGPUResetReplay(ctx context.Context, t *testing.T, prefix string, maxAtte
 		require.NoError(t, err)
 	}
 
-	require.Eventually(t, func() bool {
-		cached := &corev1.Node{}
-		err := ctrlRuntimeClient.Get(ctx, client.ObjectKey{Name: nodeName}, cached)
-
-		return err == nil &&
-			cached.Labels[statemanager.NVSentinelStateLabelKey] == string(statemanager.DrainingLabelValue)
-	}, 5*time.Second, 50*time.Millisecond, "the cache should show the state label")
-
 	store := &MockHealthEventStore{}
 	store.UpdateHealthEventStatusFn = func(_ context.Context, id string, status datastore.HealthEventStatus) error {
 		if id == eventID && status.FaultRemediated != nil {
@@ -150,7 +143,14 @@ func newGPUResetReplay(ctx context.Context, t *testing.T, prefix string, maxAtte
 		})
 	}
 
-	remediationClient, err := remediation.NewRemediationClient(ctrlRuntimeClient, false, config.TomlConfig{
+	// Like the manager client in main.go, read Nodes from the API server and everything else through the cache.
+	k8sClient, err := client.New(testRestConfig, client.Options{
+		Scheme: scheme.Scheme,
+		Cache:  &client.CacheOptions{Reader: ctrlRuntimeCache, DisableFor: []client.Object{&corev1.Node{}}},
+	})
+	require.NoError(t, err)
+
+	remediationClient, err := remediation.NewRemediationClient(k8sClient, false, config.TomlConfig{
 		Template:               config.Template{MountPath: "./templates"},
 		RemediationActions:     restartAndResetRemediationActions,
 		MaxRemediationAttempts: maxAttempts,
