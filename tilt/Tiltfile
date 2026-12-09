@@ -361,13 +361,18 @@ if use_pc_deployment:
         'platform-connector-deployment-grpc-cert:certificate',
     ])
 if use_postgresql:
-    cert_manager_objects.extend([
+    # The chart renders these only without
+    # global.datastore.auth.clientCertSecretName; with it, Tilt would fail on
+    # the missing objects.
+    for name in [
         'postgresql-root-ca:certificate',
         'postgresql-ca-issuer:issuer',
         'selfsigned-ca-issuer:issuer',
         'postgresql-server-cert:certificate',
-        'postgresql-client-cert:certificate'
-    ])
+        'postgresql-client-cert:certificate',
+    ]:
+        if name in rendered_cert_manager:
+            cert_manager_objects.append(name)
 elif not disable_tls:
     # MongoDB cert-manager resources only needed when TLS is enabled
     if use_percona:
