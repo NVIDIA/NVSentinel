@@ -28,7 +28,9 @@ A stop rule set accepts only `Node` rules. A `HealthEvent` rule fails the Helm i
 
 Helm checks the structure of the rule. node-drainer checks the syntax of the expression at startup. It also rejects an expression with a known type that is not a boolean. A field read, such as `node.metadata.name`, has no known type at startup. node-drainer checks the result of that read when the rule runs, and a result that is not a boolean is a rule error. Use `helm upgrade --wait` to wait for the new pod to become ready.
 
-Test for a label key before you read the value. A missing key makes the rule fail. node-drainer then retries the health event and does not drain the node. A rule without the key test prevents the drain on each node that does not have the label. This continues until you fix the rule. Refer to [Evaluation errors](#evaluation-errors).
+Test for a label key before you read the value. A missing key makes the rule fail. If the failure decides the result, node-drainer retries the health event and does not drain the node. This continues until you fix the rule, the node gets the label, or the quarantine ends. A rule without the key test can prevent the drain on each node that does not have the label.
+
+In an `all` list, a rule that returns `false` decides the result, even if another rule fails. In an `any` list, a rule that returns `true` decides the result. Refer to [Evaluation errors](#evaluation-errors).
 
 ```yaml
 node-drainer:

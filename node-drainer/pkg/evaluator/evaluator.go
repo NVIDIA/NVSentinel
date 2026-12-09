@@ -176,16 +176,7 @@ func (e *NodeDrainEvaluator) EvaluateEventWithDatabase(ctx context.Context, heal
 		return nil, fmt.Errorf("failed to find the partial drain entity for node %s: %w", nodeName, err)
 	}
 
-	snapshot := e.newPassNode(ctx, nodeName)
-
-	// A leftover AlreadyQuarantined event belongs to a quarantine that already ended.
-	// Cancel it before the stop check, so a matching stop rule does not record Stopped
-	// for a node that is no longer quarantined.
-	if result := e.cancelStaleAlreadyQuarantined(ctx, statusStr, healthEvent, snapshot); result != nil {
-		return result, nil
-	}
-
-	result, stopErr := e.evaluateOrRestoreStop(ctx, healthEvent, partialDrainEntity, recordDecision, snapshot)
+	result, stopErr := e.evaluateStopAndQuarantine(ctx, statusStr, healthEvent, partialDrainEntity, recordDecision)
 	if stopErr != nil || result != nil {
 		return result, stopErr
 	}
@@ -207,19 +198,65 @@ func (e *NodeDrainEvaluator) EvaluateEventWithDatabase(ctx context.Context, heal
 	return e.evaluateRecordedDrainMethod(ctx, decision, healthEvent, partialDrainEntity)
 }
 
+// evaluateStopAndQuarantine runs the checks that must happen in this order before a drain. A
+// recorded stop is restored first and reads no node. A leftover AlreadyQuarantined event belongs
+// to a quarantine that already ended, so it is cancelled before the stop check, and a matching
+// stop rule does not record Stopped for a node that is no longer quarantined.
+func (e *NodeDrainEvaluator) evaluateStopAndQuarantine(ctx context.Context, statusStr string,
+	healthEvent model.HealthEventWithStatus, partialDrainEntity *protos.Entity,
+	recordDecision RecordDrainDecisionFunc) (*DrainActionResult, error) {
+	if result := restoreStop(healthEvent, partialDrainEntity); result != nil {
+		return result, nil
+	}
+
+	snapshot := e.newPassNode(ctx, healthEvent)
+
+	if result := e.cancelStaleAlreadyQuarantined(ctx, statusStr, healthEvent, snapshot); result != nil {
+		return result, nil
+	}
+
+	return e.evaluateStop(ctx, healthEvent, partialDrainEntity, recordDecision, snapshot)
+}
+
+// restoreStop returns the recorded stop of the event. It runs before the quarantine check and the
+// covered-drain check, so a retry after a failed status write keeps the stop. A stopped event
+// stays stopped, even if its quarantine ended.
+func restoreStop(healthEvent model.HealthEventWithStatus, partialDrainEntity *protos.Entity) *DrainActionResult {
+	recordedDecision := healthEvent.HealthEventStatus.GetDrainDecision()
+	if !recordedDecision.GetStopped() {
+		return nil
+	}
+
+	return stopResult(partialDrainEntity, recordedDecision)
+}
+
 // newPassNode returns the node that the quarantine check and the stop rule sets of one pass read.
-// With stop rule sets, both read one live copy. A cached quarantine annotation with a live node
-// that lost its stop label looks like an active quarantine with no stop, and the node drains after
-// it recovered. Without stop rule sets, the quarantine check reads the cache.
-func (e *NodeDrainEvaluator) newPassNode(ctx context.Context, nodeName string) *passNode {
-	if e.hasStopRules() {
-		return &passNode{read: func() (*v1.Node, error) { return e.informers.GetLiveNode(ctx, nodeName) }}
+// When the stop rule sets run, both read one live copy. A cached quarantine annotation with a live
+// node that lost its stop label looks like an active quarantine with no stop, and the node drains
+// after it recovered. Otherwise the quarantine check reads the cache. An event with a stored
+// decision does not run the stop rule sets, and its drain must not wait for a live read.
+func (e *NodeDrainEvaluator) newPassNode(ctx context.Context, healthEvent model.HealthEventWithStatus) *passNode {
+	nodeName := healthEvent.HealthEvent.NodeName
+
+	if e.runsStopRules(healthEvent) {
+		return &passNode{read: func() (*v1.Node, error) {
+			readCtx, cancel := context.WithTimeout(ctx, liveNodeReadTimeout)
+			defer cancel()
+
+			return e.informers.GetLiveNode(readCtx, nodeName)
+		}}
 	}
 
 	return &passNode{read: func() (*v1.Node, error) { return e.informers.GetNode(nodeName) }}
 }
 
-// passNode reads the node at most once, so every check of a pass sees the same copy.
+// liveNodeReadTimeout bounds the API server read of the live node. One worker drains every node,
+// so a read that does not answer would hold the whole queue. A read that times out waits like any
+// failed read, and the queue retries the event.
+var liveNodeReadTimeout = 5 * time.Second
+
+// passNode reads the node at most once, so the quarantine check and the stop rule sets of a pass
+// see the same copy.
 type passNode struct {
 	read func() (*v1.Node, error)
 	node *v1.Node
@@ -236,26 +273,11 @@ func (n *passNode) get() (*v1.Node, error) {
 	return n.node, n.err
 }
 
-func (e *NodeDrainEvaluator) hasStopRules() bool {
-	return e.stopRules != nil && len(e.stopRules.Names()) > 0
-}
-
-// evaluateOrRestoreStop restores a recorded stop before the covered-drain check can replace it
-// with AlreadyDrained. A decision for a drain method is kept and cannot be replaced by a rule
-// that matches later. Only an event with no recorded decision evaluates the current stop rules.
-func (e *NodeDrainEvaluator) evaluateOrRestoreStop(ctx context.Context, healthEvent model.HealthEventWithStatus,
-	partialDrainEntity *protos.Entity, recordDecision RecordDrainDecisionFunc,
-	snapshot *passNode) (*DrainActionResult, error) {
-	recordedDecision := healthEvent.HealthEventStatus.GetDrainDecision()
-	if recordedDecision.GetStopped() {
-		return stopResult(partialDrainEntity, recordedDecision), nil
-	}
-
-	if recordedDecision != nil {
-		return nil, nil
-	}
-
-	return e.evaluateStop(ctx, healthEvent, partialDrainEntity, recordDecision, snapshot)
+// runsStopRules reports whether this pass evaluates the stop rule sets: they are configured, and
+// the event has no stored decision to keep.
+func (e *NodeDrainEvaluator) runsStopRules(healthEvent model.HealthEventWithStatus) bool {
+	return e.stopRules != nil && len(e.stopRules.Names()) > 0 &&
+		healthEvent.HealthEventStatus.GetDrainDecision() == nil
 }
 
 // cancelStaleAlreadyQuarantined cancels an AlreadyQuarantined event whose quarantine annotation
@@ -302,7 +324,7 @@ func (e *NodeDrainEvaluator) cancelStaleAlreadyQuarantined(ctx context.Context, 
 func (e *NodeDrainEvaluator) evaluateStop(ctx context.Context, healthEvent model.HealthEventWithStatus,
 	partialDrainEntity *protos.Entity, recordDecision RecordDrainDecisionFunc,
 	snapshot *passNode) (*DrainActionResult, error) {
-	if !e.hasStopRules() {
+	if !e.runsStopRules(healthEvent) {
 		return nil, nil
 	}
 
@@ -404,7 +426,7 @@ func (e *NodeDrainEvaluator) selectDrainMethod(ctx context.Context, healthEvent 
 // the current configuration cannot perform. It does not choose a different method.
 func (e *NodeDrainEvaluator) guardRecordedDrainMethod(ctx context.Context, nodeName string,
 	recorded *protos.DrainDecision) *DrainActionResult {
-	// evaluateOrRestoreStop handles this before selectDrainMethod. Keep this defensive check
+	// restoreStop handles this before selectDrainMethod. Keep this defensive check
 	// fail-closed if another caller reaches this helper with a recorded stop.
 	if recorded.GetStopped() {
 		slog.InfoContext(ctx, "Recorded stop is kept, drain will not run",

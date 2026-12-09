@@ -48,7 +48,10 @@ type nodeSelectorInformers struct {
 	liveNodes map[string]*v1.Node
 	liveErr   error
 	liveReads int
-	podChecks int
+	// liveHangs makes the live read wait for the caller's deadline, as a server that does not answer.
+	liveHangs    bool
+	liveDeadline time.Time
+	podChecks    int
 }
 
 // GetNode serves the node cache the drain path decision reads. A miss is a NotFound, as in
@@ -70,8 +73,15 @@ func (i *nodeSelectorInformers) NodeDeleted(_ context.Context, nodeName string) 
 }
 
 // GetLiveNode serves the API server view that the stop rule sets read.
-func (i *nodeSelectorInformers) GetLiveNode(_ context.Context, nodeName string) (*v1.Node, error) {
+func (i *nodeSelectorInformers) GetLiveNode(ctx context.Context, nodeName string) (*v1.Node, error) {
 	i.liveReads++
+	i.liveDeadline, _ = ctx.Deadline()
+
+	if i.liveHangs {
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
 
 	if i.liveErr != nil {
 		return nil, i.liveErr
@@ -152,18 +162,7 @@ func newNodeSelectorEvaluator(t *testing.T, nodeSelector string,
 	cfg := config.TomlConfig{
 		SystemNamespaces: "kube-*",
 		UserNamespaces:   []config.UserNamespace{{Name: "*", Mode: config.ModeImmediateEvict}},
-		CustomDrain: config.CustomDrainConfig{
-			Enabled:               true,
-			NodeSelector:          nodeSelector,
-			TemplateMountPath:     "/etc/drain-template",
-			TemplateFileName:      "drain-template.yaml",
-			Namespace:             "nvsentinel",
-			ApiGroup:              "nvsentinel.nvidia.com",
-			Version:               "v1alpha1",
-			Kind:                  "DrainRequest",
-			StatusConditionType:   "DrainComplete",
-			StatusConditionStatus: "True",
-		},
+		CustomDrain:      customDrainTestConfig(nodeSelector),
 	}
 
 	client := &countingCustomDrainClient{}
@@ -172,6 +171,21 @@ func newNodeSelectorEvaluator(t *testing.T, nodeSelector string,
 	require.NoError(t, err)
 
 	return evaluator.(*NodeDrainEvaluator), client
+}
+
+func customDrainTestConfig(nodeSelector string) config.CustomDrainConfig {
+	return config.CustomDrainConfig{
+		Enabled:               true,
+		NodeSelector:          nodeSelector,
+		TemplateMountPath:     "/etc/drain-template",
+		TemplateFileName:      "drain-template.yaml",
+		Namespace:             "nvsentinel",
+		ApiGroup:              "nvsentinel.nvidia.com",
+		Version:               "v1alpha1",
+		Kind:                  "DrainRequest",
+		StatusConditionType:   "DrainComplete",
+		StatusConditionStatus: "True",
+	}
 }
 
 // quarantinedEvent builds the minimal event that reaches the drain path decision.
