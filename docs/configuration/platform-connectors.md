@@ -641,12 +641,23 @@ If the new certificate has a different CA, change the Secret three times, so tha
 
    ```bash
    kubectl get secret platform-connector-deployment-user-tls -n nvsentinel -o jsonpath='{.data.ca\.crt}' | base64 -d > old-ca.crt
-   { cat old-ca.crt; echo; cat new-ca.crt; } > both-ca.crt
-   kubectl patch secret platform-connector-deployment-user-tls -n nvsentinel --type merge \
-     -p "{\"data\":{\"ca.crt\":\"$(base64 < both-ca.crt | tr -d '\n')\"}}"
+   if grep -q "BEGIN CERTIFICATE" old-ca.crt; then
+     { cat old-ca.crt; echo; cat new-ca.crt; } > both-ca.crt
+     kubectl patch secret platform-connector-deployment-user-tls -n nvsentinel --type merge \
+       -p "{\"data\":{\"ca.crt\":\"$(base64 < both-ca.crt | tr -d '\n')\"}}"
+   else
+     echo "Could not read the old CA. The Secret is unchanged."
+   fi
    ```
 
-2. Wait at least 4 minutes. With the default kubelet settings, a running pod sees a change to a mounted Secret or ConfigMap within about 90 seconds. Tenant pods of preflight take up to twice as long, because the preflight controller copies the CA into a ConfigMap in their namespace after its own pod sees the change. Then put the new `tls.crt` and `tls.key` in the Secret, and keep both CAs:
+2. Wait at least 4 minutes. With the default kubelet settings, a running pod sees a change to a mounted Secret or ConfigMap within about 90 seconds. Tenant pods of preflight take up to twice as long, because the preflight controller copies the CA into a ConfigMap in their namespace after its own pod sees the change. If preflight publishes to the deployment platform connector, list the namespaces whose copy does not have both CAs yet:
+
+   ```bash
+   kubectl get configmap -A -l nvsentinel.nvidia.com/platform-connector-ca=true -o json \
+     | jq -r --rawfile want both-ca.crt '.items[] | select(.data["ca.crt"] != $want) | .metadata.namespace'
+   ```
+
+   Continue only when the list is empty. Then put the new `tls.crt` and `tls.key` in the Secret, and keep both CAs:
 
    ```bash
    kubectl create secret generic platform-connector-deployment-user-tls -n nvsentinel \
@@ -704,7 +715,7 @@ To switch from cert-manager without failed connections, first move the deploymen
      | .metadata.name'
    ```
 
-   Continue only when the list is empty. A DaemonSet that is still rolling out, or one with the `OnDelete` update strategy, keeps pods on the old Secret, and they stop publishing after step 3 changes the CA. Delete such pods, so that their DaemonSet starts them again with the new Secret. A pod on a node that is not ready can stay in the list. You can ignore it: its DaemonSet starts it again with the new Secret when the node is back. Publishers that this chart does not ship keep their own copy of the CA. They need no change for this step.
+   Continue only when the list is empty. A DaemonSet that is still rolling out, or one with the `OnDelete` update strategy, keeps pods on the old Secret, and they stop publishing after step 3 changes the CA. Delete such pods, so that their DaemonSet starts them again with the new Secret. A pod on a node that is not ready can stay in the list. If its DaemonSet uses `RollingUpdate`, you can ignore it: the DaemonSet starts it again with the new Secret when the node is back. If its DaemonSet uses `OnDelete`, the pod keeps the old Secret when the node is back, so delete it then, before you change the CA. Publishers that this chart does not ship keep their own copy of the CA. They need no change for this step.
 3. Replace the certificate with yours. If your CA is different, use the steps for a different CA in [Renew the certificate](#renew-the-certificate).
 
 cert-manager stops renewing the copied certificate after step 2, so finish the switch before it expires. After the switch, you can delete the old `platform-connector-deployment-grpc-cert` and `platform-connector-deployment-ca` Secrets.
