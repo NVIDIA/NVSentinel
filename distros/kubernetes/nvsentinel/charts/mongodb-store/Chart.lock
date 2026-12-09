@@ -8,5 +8,5 @@ dependencies:
 - name: psmdb-db
   repository: ""
   version: 1.23.0
-digest: sha256:af2e8470595645bb968aa5cd04d3dc637452e316bae4d632a740f4e49b5ff14c
-generated: "2026-09-03T18:22:37.316596472+05:30"
+digest: sha256:81d545be505eb2557abc9d74570633343231c74bc18a265a28dd7c4b171b3dc5
+generated: "2026-12-09T16:11:57.292194+02:00"

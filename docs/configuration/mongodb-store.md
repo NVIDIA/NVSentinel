@@ -121,6 +121,21 @@ When Percona is enabled, you configure the replica set under `psmdb-db` instead 
 
 The chart-generated `MONGODB_URI` follows the selected backend automatically (`mongodb-headless` for Bitnami, `mongodb-rs0` for Percona). If you set `global.datastore.connection.host` explicitly in your values, it must match the backend you selected.
 
+### Using an operator from an external catalog
+
+Set `usePerconaOperator: true` and `bundlePerconaOperator: false` together to use the Percona backend without the vendored `psmdb-operator` chart. Use this when an operator from an external catalog, such as the OpenShift OperatorHub, already runs in the cluster and manages the `PerconaServerMongoDB` CRD and controller.
+
+```yaml
+mongodb-store:
+  useBitnami: false
+  usePerconaOperator: true
+  bundlePerconaOperator: false
+```
+
+The `psmdb-db` dependency still deploys. It creates the `PerconaServerMongoDB` custom resource that the external operator reconciles. Install and set up the external operator yourself, with a version that agrees with `crVersion` under the same rules as [Percona versions](#percona-versions).
+
+If you leave `bundlePerconaOperator` unset, `usePerconaOperator` alone controls the `psmdb-operator` dependency, so existing installations are unaffected.
+
 ### Percona versions
 
 Three values carry the Percona **operator** version and must agree, because the init container runs the operator image:

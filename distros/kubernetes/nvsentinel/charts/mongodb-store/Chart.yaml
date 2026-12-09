@@ -33,7 +33,7 @@ dependencies:
   - name: psmdb-operator
     version: "1.23.0"
     repository: ""
-    condition: usePerconaOperator
+    condition: bundlePerconaOperator,usePerconaOperator
   - name: psmdb-db
     version: "1.23.0"
     repository: ""
