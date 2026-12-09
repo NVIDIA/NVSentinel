@@ -81,6 +81,10 @@ func (p *NodePatcher) PatchWithOptions(
 		return false, err
 	}
 
+	if p.Versioned {
+		options = slices.Concat(options, []NodePatchOption{OptimisticLock})
+	}
+
 	changed := false
 
 	err = RetryNodePatch(func() error {
@@ -90,7 +94,7 @@ func (p *NodePatcher) PatchWithOptions(
 			return fmt.Errorf("mutate node %q: %w", nodeName, err)
 		}
 
-		patch, err := p.mergePatch(current, desired, options...)
+		patch, err := NodeMergePatchWithOptions(current, desired, options...)
 		if err != nil {
 			return fmt.Errorf("build merge patch for node %q: %w", nodeName, err)
 		}
@@ -204,33 +208,6 @@ func (p *NodePatcher) currentNode(
 	}
 
 	return current, nil
-}
-
-// mergePatch returns NodeMergePatch of original and modified. With Versioned,
-// a patch that is not nil also carries the resourceVersion of original.
-func (p *NodePatcher) mergePatch(original, modified *v1.Node, options ...NodePatchOption) ([]byte, error) {
-	patch, err := NodeMergePatchWithOptions(original, modified, options...)
-	if err != nil || patch == nil || !p.Versioned {
-		return patch, err
-	}
-
-	decoder := json.NewDecoder(bytes.NewReader(patch))
-	decoder.UseNumber()
-
-	var document map[string]any
-	if err := decoder.Decode(&document); err != nil {
-		return nil, fmt.Errorf("decode merge patch for node %q: %w", original.Name, err)
-	}
-
-	metadata, _ := document["metadata"].(map[string]any)
-	if metadata == nil {
-		metadata = map[string]any{}
-		document["metadata"] = metadata
-	}
-
-	metadata["resourceVersion"] = original.ResourceVersion
-
-	return json.Marshal(document)
 }
 
 func cacheAtVersion(cached *v1.Node, version string) bool {

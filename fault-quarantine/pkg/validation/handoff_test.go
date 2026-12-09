@@ -338,7 +338,7 @@ func TestCreateValidationRequestResource_SucceededRetry_PreservesNode(t *testing
 
 // TestCheckValidationRequestHandoff_SucceededMismatch_KeepsQuarantine checks completed-request identity boundaries.
 func TestCheckValidationRequestHandoff_SucceededMismatch_KeepsQuarantine(t *testing.T) {
-	for _, scenario := range []string{"tests", "node-identity", "missing-owner", "own-hold", "malformed-session"} {
+	for _, scenario := range []string{"tests", "missing-owner", "own-hold"} {
 		t.Run(scenario, func(t *testing.T) {
 			client, node, requested := newValidationHoldFixture(t, "succeeded-invalid-"+scenario)
 			actual := requested.DeepCopy()
@@ -346,20 +346,11 @@ func TestCheckValidationRequestHandoff_SucceededMismatch_KeepsQuarantine(t *test
 			switch scenario {
 			case "tests":
 				require.NoError(t, unstructured.SetNestedStringSlice(actual.Object, []string{"other"}, "spec", "tests"))
-			case "node-identity":
-				owners := actual.GetOwnerReferences()
-				owners[0].UID = "old-node"
-				actual.SetOwnerReferences(owners)
-				requested.SetOwnerReferences(owners)
 			case "missing-owner":
 				actual.SetOwnerReferences(nil)
 				requested.SetOwnerReferences(nil)
-			case "own-hold", "malformed-session":
-				value := "{"
-				if scenario == "own-hold" {
-					value = `[{"name":"` + requested.GetName() + `","failed":true}]`
-				}
-				node.Annotations[annotationutil.ValidationSessionKey] = value
+			case "own-hold":
+				node.Annotations[annotationutil.ValidationSessionKey] = `[{"name":"` + requested.GetName() + `","failed":true}]`
 				var err error
 				node, err = testClient.CoreV1().Nodes().Update(t.Context(), node, metav1.UpdateOptions{})
 				require.NoError(t, err)

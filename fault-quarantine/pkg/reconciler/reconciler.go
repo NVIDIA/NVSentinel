@@ -2476,12 +2476,8 @@ func (r *Reconciler) createOrObserveValidation(ctx context.Context, node *corev1
 	}
 
 	if expected != "" && !state.Creating {
-		id, guard, err := r.validationClient.ObserveRegisteredHandoff(ctx, node)
-		if err != nil || guard == nil || id != anchor {
-			return nil, "", errors.Join(common.ErrValidationHandoffPending, err)
-		}
-
-		return guard, expected, nil
+		guard, err := r.registeredValidationGuard(ctx, node, anchor)
+		return guard, expected, err
 	}
 
 	traceID := tracing.TraceIDFromMetadata(event.GetMetadata())
@@ -2492,10 +2488,26 @@ func (r *Reconciler) createOrObserveValidation(ctx context.Context, node *corev1
 		var confirmErr error
 
 		expected, confirmErr = r.recordPersistedRequest(ctx, node, state)
-		err = errors.Join(err, confirmErr)
+		if confirmErr != nil {
+			return nil, "", errors.Join(common.ErrValidationHandoffPending, confirmErr)
+		}
 	}
 
 	return guard, expected, err
+}
+
+func (r *Reconciler) registeredValidationGuard(ctx context.Context, node *corev1.Node,
+	anchor string) (informer.NodeCleanupGuard, error) {
+	id, guard, err := r.validationClient.ObserveRegisteredHandoff(ctx, node)
+	if id != "" && id != anchor {
+		return nil, common.ErrValidationHandoffPending
+	}
+
+	if err != nil || guard == nil || id != anchor {
+		return nil, errors.Join(common.ErrValidationHandoffPending, err)
+	}
+
+	return guard, nil
 }
 
 func quarantineHandoffGuard(guard informer.NodeCleanupGuard, expected, handoff string) informer.NodeCleanupGuard {

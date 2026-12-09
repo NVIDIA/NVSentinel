@@ -27,6 +27,9 @@ var ErrValidationRequestNotPersisted = errors.New("validation request persistenc
 // ErrValidationHandoffPending keeps the healthy event unresolved until LM accepts the handoff.
 var ErrValidationHandoffPending = errors.New("validation handoff is pending")
 
+// ErrAwaitingValidationRegistration means the request exists, but LM has not added its hold yet.
+var ErrAwaitingValidationRegistration = errors.New("validation hold is not registered")
+
 // As part of the quarantineValidationHealthEvent annotation, we keep track of HealthEvents which contributed the
 // tests and the tests themselves. We will use the HealthEvent ID to check if the node was fully drained as part
 // of the quarantine session prior to requesting validation for the given set of tests.

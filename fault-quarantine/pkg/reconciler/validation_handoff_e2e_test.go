@@ -30,6 +30,7 @@ import (
 	"github.com/nvidia/nvsentinel/commons/pkg/kubeclient"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/coldstart"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/config"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
@@ -51,7 +52,7 @@ func TestHandoffQuarantineFormats(t *testing.T) {
 
 // TestValidationHandoff_RegistrationCompletesRecovery exercises a delayed LM registration without replaying the event.
 func TestValidationHandoff_RegistrationCompletesRecovery(t *testing.T) {
-	for _, scenario := range []string{"automatic_without_replay", "registered_while_stopped", "transient_db_write",
+	for _, scenario := range []string{"automatic_without_replay", "restart_before_registration", "transient_db_write",
 		"retry_without_node_update", "source_expired_after_create"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
@@ -99,7 +100,7 @@ func TestValidationHandoff_RegistrationCompletesRecovery(t *testing.T) {
 			firstCtx, stop := context.WithCancel(ctx)
 			defer stop()
 			firstOptions := options
-			if scenario == "registered_while_stopped" {
+			if scenario == "restart_before_registration" {
 				firstOptions.HandoffDB = nil
 			}
 			_, w, _, _ := setupE2EReconcilerWithOptions(t, firstCtx, firstOptions)
@@ -112,6 +113,22 @@ func TestValidationHandoff_RegistrationCompletesRecovery(t *testing.T) {
 			delete(msg["fullDocument"].(datastore.Event)["healtheventstatus"].(datastore.Event), "nodequarantined")
 			w.EventsChan <- &TestEvent{Data: msg}
 			require.Eventually(t, func() bool { return len(listValidationRequestTests(ctx, t, name)) == 1 }, eventuallyTimeout, eventuallyPollInterval)
+			if scenario == "restart_before_registration" {
+				stop()
+				var restarted *Reconciler
+				restarted, w, _, _ = setupE2EReconcilerWithOptions(t, ctx, options)
+				replay := &coldStartHealthEventStore{findBatched: func(_ context.Context, _ datastore.QueryBuilder, _ int,
+					visit func([]datastore.HealthEventWithStatus) error) error {
+					return visit([]datastore.HealthEventWithStatus{{RawEvent: msg["fullDocument"].(datastore.Event)}})
+				}}
+				completed, err := coldstart.Handle(ctx, coldstart.Dependencies{
+					HealthEventStore: replay, EventProcessor: newColdStartEventProcessor(t, restarted, dbAuto),
+				})
+				require.NoError(t, err)
+				require.True(t, completed)
+				require.Empty(t, dbAuto.status(trigger))
+				require.Empty(t, dbAuto.completion(trigger))
+			}
 			w.EventsChan <- &TestEvent{Data: createHealthEventBSON(otherID, other, check, false, true, nil, model.StatusInProgress)}
 			require.Eventually(t, func() bool {
 				n, err := e2eTestClient.CoreV1().Nodes().Get(ctx, other, metav1.GetOptions{})
@@ -123,14 +140,8 @@ func TestValidationHandoff_RegistrationCompletesRecovery(t *testing.T) {
 			require.NotEmpty(t, n.Annotations[common.QuarantineHealthEventAnnotationKey])
 			require.True(t, n.Spec.Unschedulable)
 			require.NotEmpty(t, n.Spec.Taints)
-			if scenario == "registered_while_stopped" {
-				stop()
-			}
 			expired.Store(scenario == "source_expired_after_create")
 			registerLMHoldForTest(ctx, t, name)
-			if scenario == "registered_while_stopped" {
-				setupE2EReconcilerWithOptions(t, ctx, options)
-			}
 			n, err = e2eTestClient.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
 			require.NoError(t, err)
 			entries, err := annotationutil.ParseValidationSession(n.Annotations[annotationutil.ValidationSessionKey])

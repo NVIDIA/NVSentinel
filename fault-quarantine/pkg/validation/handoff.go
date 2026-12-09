@@ -107,7 +107,7 @@ func (c *ValidationClient) observeValidationHandoff(ctx context.Context,
 	expected.SetAnnotations(annotations)
 
 	if err := c.checkValidationRequestHandoff(ctx, expected, actual); err != nil {
-		return "", nil, err
+		return id, nil, err
 	}
 
 	return id, c.validationCleanupGuard(actual), nil
@@ -198,7 +198,7 @@ func checkValidationSession(value string, entry annotationutil.ValidationSession
 		return nil
 	}
 
-	return fmt.Errorf("ValidationRequest %s hold is not registered; keeping quarantine", entry.Name)
+	return fmt.Errorf("ValidationRequest %s: %w; keeping quarantine", entry.Name, common.ErrAwaitingValidationRegistration)
 }
 
 func (c *ValidationClient) confirmValidationRequest(ctx context.Context,
