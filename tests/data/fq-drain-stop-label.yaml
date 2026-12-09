@@ -1,0 +1,41 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Test-only quarantine policy that cordons on a GPU XID error and adds the label that the
+# node-drainer stop rule set in nd-stop-rule-set.yaml matches. It sets no taint: the node-drainer
+# teardown uncordons by hand, and fault-quarantine keeps a taint on a node uncordoned by hand.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fault-quarantine
+  namespace: nvsentinel
+data:
+  config.toml: |
+    label-prefix = "k8saas.nvidia.com/"
+
+    [circuitBreaker]
+      percentage = 50
+      duration = "5m"
+
+    [[rule-sets]]
+      enabled = true
+      name = "Drain-Stop-Label"
+      [[rule-sets.match.all]]
+        kind = "HealthEvent"
+        expression = "event.agent == 'gpu-health-monitor' && event.checkName == 'GpuXidError'"
+      [rule-sets.label]
+        key = "e2e.nvsentinel.nvidia.com/drain-stop"
+        value = "true"
+      [rule-sets.cordon]
+        shouldCordon = true
