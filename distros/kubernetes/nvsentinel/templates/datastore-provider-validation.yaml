@@ -27,6 +27,6 @@ forever, and every client with it, so refuse the render.
 */}}
 {{- $pg := .Values.postgresql | default dict }}
 {{- $pgTLS := $pg.tls | default dict }}
-{{- if and $pg.enabled (eq ($datastore.provider | default "") "postgresql") (($datastore.auth | default dict).clientCertSecretName) (eq ($pgTLS.certificatesSecret | default "") "postgresql-server-cert") }}
+{{- if and $pg.enabled $pgTLS.enabled (include "nvsentinel.datastore.postgresClientCertEnabled" . | eq "true") (($datastore.auth | default dict).clientCertSecretName) (eq ($pgTLS.certificatesSecret | default "") "postgresql-server-cert") }}
 {{- fail "global.datastore.auth.clientCertSecretName is set, so the chart does not create the postgresql-server-cert Secret that postgresql.tls.certificatesSecret names. Set postgresql.tls.certificatesSecret to the Secret with the server certificate of the bundled PostgreSQL." }}
 {{- end }}
