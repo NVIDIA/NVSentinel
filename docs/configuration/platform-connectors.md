@@ -637,16 +637,16 @@ kubectl create secret generic platform-connector-deployment-user-tls -n nvsentin
 
 If the new certificate has a different CA, change the Secret three times, so that the publishers trust the new CA before the server uses it:
 
-1. Put both the old and the new CA in `ca.crt`. Leave `tls.crt` and `tls.key` as they are:
+1. Put both the old and the new CA in `ca.crt`. Leave `tls.crt` and `tls.key` as they are. The commands below expect the new CA in `new-ca.crt`:
 
    ```bash
    kubectl get secret platform-connector-deployment-user-tls -n nvsentinel -o jsonpath='{.data.ca\.crt}' | base64 -d > old-ca.crt
-   if grep -q "BEGIN CERTIFICATE" old-ca.crt; then
+   if grep -q "BEGIN CERTIFICATE" old-ca.crt && grep -q "BEGIN CERTIFICATE" new-ca.crt; then
      { cat old-ca.crt; echo; cat new-ca.crt; } > both-ca.crt
      kubectl patch secret platform-connector-deployment-user-tls -n nvsentinel --type merge \
        -p "{\"data\":{\"ca.crt\":\"$(base64 < both-ca.crt | tr -d '\n')\"}}"
    else
-     echo "Could not read the old CA. The Secret is unchanged."
+     echo "Could not read old-ca.crt or new-ca.crt. The Secret is unchanged."
    fi
    ```
 
