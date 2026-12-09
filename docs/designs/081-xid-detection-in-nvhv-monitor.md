@@ -23,7 +23,7 @@ cases syslog-health-monitor handles today:
 | A GPU reset | recovery for that GPU |
 | A node reboot | recovery for the whole node |
 | Xid 154 back to None | recovery for that GPU |
-| A monitor or NVHV restart | no Xid lost |
+| A monitor or NVHV restart | no Xid lost, except in the cases listed under [Negative](#negative) |
 
 **Out of scope**, staying with syslog-health-monitor: SXid, Xid on Kata nodes,
 and the GPU-fallen-off and NIC checks ([Limitations](#limitations)).
@@ -175,8 +175,8 @@ poll:
   ([NVHV PR 380](https://github.com/dsx-ai-factory/health-validation/pull/380)).
   NVHV now rejects the `int64` Unix-second fields the monitor sends today, so
   the monitor moves to the new fields. The NVHV and monitor containers run in
-  the same pod and are upgraded together by the chart. `xidLastTo` is saved at
-  microsecond precision.
+  the same pod and are upgraded together by the chart. The window end is saved
+  at microsecond precision ([Saved state and startup](#saved-state-and-startup)).
 - **`(last_to, to]`:** start exclusive, end inclusive, as `journalctl --until`.
   Windows touch without overlapping, so each line is read exactly once.
 - **The monitor reads the GPU reset lines over the same `(last_to, to]`** that
@@ -302,13 +302,21 @@ flowchart TD
 - **`T` is the reset line's journal time, to the microsecond,** the precision
   of NVHV's bounds, so each Xid lands on its side of the reset, even in the
   same second. Lines logged in the same microsecond as the reset count as
-  before it. 
+  before it, so an Xid logged just after the reset in that microsecond is
+  cleared by the reset's HEALTHY event. The journal cursor removes this
+  ([Upcoming improvements from NVHV](#upcoming-improvements-from-nvhv)).
+- **One HEALTHY event per GPU,** with `PCI` and `GPU_UUID`, as
+  syslog-health-monitor sends. A fault is cleared only if it has every entity
+  of the HEALTHY event, so a fault published while the UUID was unknown, which
+  has only `PCI`, stays until the next reboot ([Node reboot](#node-reboot)).
+  If its action would be `COMPONENT_RESET`, it asks for `RESTART_VM` instead
+  ([Verdict to HealthEvent](#verdict-to-healthevent)), so remediation reboots
+  the node; with any other action, it waits for a reboot for another reason.
 - **A GPU missing from the metadata file** gets no reset event, and the line
   isn't retried: its faults stay until another reset or a reboot.
 - **A reset outside NVSentinel's GPU reset job** (for example one an operator
   runs by hand) logs no reset line, so the monitor doesn't see it. The GPU's
-  faults stay until Xid 154 back to None or a reboot clears them.
- NVHV's reset
+  faults stay until Xid 154 back to None or a reboot clears them. NVHV's reset
   detection covers it once it ships
   ([Upcoming improvements from NVHV](#upcoming-improvements-from-nvhv)).
 - **Publishing fails partway:** if segment B fails, the next poll starts at
@@ -378,8 +386,7 @@ has it.
 - **Fault event:** an unhealthy `NVHVXIDError` with `errorCode` `154`, `PCI`
   and `GPU_UUID`, and the line's action from the table.
 - **Back to None:** the driver no longer needs recovery for the GPU. Monitor sends the HEALTHY event,
-  `NVHVXIDError` with `PCI` and `GPU_UUID` and **no `errorCode`**, as
-  syslog-health-monitor does, so every Xid fault on that GPU logged before the
+  `NVHVXIDError` with `PCI` and `GPU_UUID` ([GPU reset](#gpu-reset)) and **no `errorCode`**, so every Xid fault on that GPU logged before the
   line clears, including a 154 fault. Other GPUs and other checks keep theirs.
 - **A request withdrawn within one poll is still published.** For the window
   above, the monitor sends the Drain P2P fault and then HEALTHY. With
@@ -410,13 +417,16 @@ has it.
 ### Saved state and startup
 
 The monitor already keeps one state file under `stateHostPath`, a host path
-that survives a reboot. It holds `last_to` (saved as `xidLastTo`) and the outage
-events that are raised. This ADR adds `boot_id`:
+that survives a reboot. Besides the outage events that are raised, it saves:
 
-| Value | Why |
-|---|---|
-| `boot_id` (new) | to know the node rebooted while the monitor was down |
-| `last_to` (existing) | end of the last delivered window, so a restart neither skips nor repeats a line |
+- **`xidLastTo`:** `last_to` in Unix microseconds, so a restart resumes exactly where reading stopped. A file
+  without it starts at the end of the journal.
+- **`bootID`:** the boot the file was saved in, so the monitor knows the node
+  rebooted while it was down. A file without it is taken as the current boot.
+
+v1.35.0 saved `xidLastTo` in Unix seconds. Before upgrading from it or rolling
+back to it, remove the state file on each node; the monitor then starts at the
+end of the journal.
 
 ```mermaid
 flowchart TD
@@ -445,10 +455,13 @@ flowchart TD
   flushes the directory. After a crash or power loss the file holds the old
   state or the new one, never a partial write.
 - **An unreadable state file** (for example on a damaged disk) is taken as a
-  first start: the monitor logs a warning and begins at the end of the journal.
-  Xids logged since the last delivered window are then not reported. Reading
-  the boot from its start instead would publish again Xids already reported and
-  cleared.
+  first start: the monitor logs a warning and begins at the end of the journal,
+  so Xids logged since the last delivered window are not reported. It doesn't
+  read the boot from its start, because that would publish again Xids it
+  already reported and cleared. Without the saved boot ID the monitor can't tell a reboot from a
+  restart, so it sends no reboot clear: the previous boot's faults stay until a
+  GPU reset, Xid 154 back to None or the next reboot. Clearing them on every
+  unreadable file would clear the active faults of a restart.
 
 ### Restarts and failures
 
@@ -553,7 +566,9 @@ each node, before the chart change, drop that position:
 - **A switch leaves the other monitor's conditions and quarantined nodes**
   until the node-cleanup job handles them, and doesn't carry over its open Xid
   faults.
-- **Some Xids can go unreported:** during the switch rollout on a node, after
+- **Some Xids can go unreported:** during the switch rollout on a node, in
+  either direction (going back, syslog-health-monitor starts at the end of the
+  journal once its position is dropped), after
   an unreadable state file, and after a reboot when the monitor starts more than
   2 h after the boot ([Saved state and startup](#saved-state-and-startup)).
 - **A reset outside NVSentinel's GPU reset job isn't seen,** so the GPU's
