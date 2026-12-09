@@ -126,7 +126,12 @@ What shapes the design:
 
 Every poll (ADR-076's poll interval, default 15 s), the monitor calls `Evaluate(xid_from = last_to, xid_to = to)`, where `to` is the time of the poll:
 
-- **Microsecond bounds:** `xid_from` and `xid_to` are `google.protobuf.Timestamp` fields at microsecond precision. NVHV now rejects the `int64` Unix-second fields the monitor sends today, so the monitor moves to the new fields. The monitor saves the window end at microsecond precision ([Saved state and startup](#saved-state-and-startup)).
+- **Microsecond bounds:** `xid_from` and `xid_to` are `google.protobuf.Timestamp` fields at microsecond precision. NVHV added them in commit [`93e111e`](https://github.com/dsx-ai-factory/health-validation/commit/93e111e21f78acbbff3d7df989ed70108c2550b6) ([#380](https://github.com/dsx-ai-factory/health-validation/pull/380)); no NVHV release has them yet. That commit also rejects the `int64` Unix-second fields, so the monitor moves to the new fields. The chart sets the NVHV image apart from the monitor's (`nvhv.image`), so the operator picks it:
+  - **Xid detection off (the default):** the monitor sends no window, so it works with an NVHV before or after that commit.
+  - **Xid detection on:** NVHV must be built from that commit or later. With an older NVHV, the monitor fails every call before it sends it, counts it as `IncompatibleSchema`, and raises `NVHVUnreachable` after the threshold, so no NVHV check runs on the node.
+  - **Upgrade order:** change the monitor and the NVHV image in the same Helm release; both are in one pod, so they restart together. Don't upgrade NVHV first: an NVHV from that commit rejects the Unix-second bounds that v1.35.0's monitor sends, so every call fails until the monitor is upgraded.
+
+  The monitor saves the window end at microsecond precision ([Saved state and startup](#saved-state-and-startup)).
 - **`(last_to, to]`:** start exclusive, end inclusive, as `journalctl --until`. Windows touch without overlapping, so each line is read exactly once.
 - **The monitor reads the GPU reset lines over the same `(last_to, to]`** that it sends to NVHV, so both see the same lines and a reset can split the window ([GPU reset](#gpu-reset)).
 - **`last_to` moves to `to` only after the window's events are delivered,** so a late or failed poll only makes the next window longer.
@@ -304,7 +309,7 @@ The monitor already keeps one state file under `stateHostPath`, a host path that
 - **`xidLastTo`:** `last_to` in Unix microseconds, so a restart resumes exactly where reading stopped. If the file has no `xidLastTo`, the monitor starts at the end of the journal.
 - **`bootID`:** the boot in which the monitor saved the file, so the monitor knows that the node rebooted while the monitor was down. If the file has no `bootID`, the monitor uses the current boot.
 
-v1.35.0 saved `xidLastTo` in Unix seconds. Before you upgrade from v1.35.0 or roll back to it, remove the state file on each node. The monitor then starts at the end of the journal.
+v1.35.0 saved `xidLastTo` in Unix seconds. Before you upgrade from v1.35.0 or roll back to it, remove only the `xidLastTo` key from `state.json` under `stateHostPath` on each node (`/var/lib/nvsentinel/nvhv-health-monitor/state.json` by default), with the monitor stopped. Keep the rest of the file: it holds the raised outage events, and without them the monitor never sends their healthy events, so a node cordoned for `NVHVUnreachable` stays cordoned. Without `xidLastTo`, the monitor starts at the end of the journal.
 
 ```mermaid
 flowchart TD
