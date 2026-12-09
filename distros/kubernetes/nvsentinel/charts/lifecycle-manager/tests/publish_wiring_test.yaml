@@ -68,6 +68,23 @@ tests:
                 - key: ca.crt
                   path: ca.crt
 
+  - it: mounts ca.crt from the user's Secret with certProvider user-supplied
+    template: templates/deployment.yaml
+    set:
+      publishTo: deployment
+      global.platformConnectorDeployment.tls.certProvider: user-supplied
+      global.platformConnectorDeployment.tls.userSuppliedCert.secretName: my-pc-tls
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: platform-connector-deployment-ca
+            secret:
+              secretName: my-pc-tls
+              items:
+                - key: ca.crt
+                  path: ca.crt
+
   - it: sends no CA and marks the connection insecure in the TLS development mode
     template: templates/deployment.yaml
     set:

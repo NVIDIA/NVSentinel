@@ -21,7 +21,6 @@ import (
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/e2e-framework/klient"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
@@ -157,17 +156,22 @@ func cleanNodeMetadata(node *v1.Node) bool {
 	return modified
 }
 
-// GetRebootNodeCRsForNode returns all RebootNode CR names for a specific node
-// Only returns CRs that have a completionTime (i.e., completed CRs)
+// GetRebootNodeCRsForNode returns RebootNode CR names for a node.
+// It returns only CRs that have a completionTime.
 func GetRebootNodeCRsForNode(ctx context.Context, client klient.Client, nodeName string) ([]string, error) {
-	crs := &unstructured.UnstructuredList{}
-	crs.SetGroupVersionKind(schema.GroupVersionKind{
-		Group:   RebootNodeCRDGroup,
-		Version: RebootNodeCRDVersion,
-		Kind:    "RebootNodeList",
-	})
+	return rebootNodeNamesForNode(ctx, client, nodeName, true)
+}
 
-	err := client.Resources().List(ctx, crs)
+// ListRebootNodeCRsForNode returns every RebootNode CR name for a node.
+// A CR that has not completed is included.
+func ListRebootNodeCRsForNode(ctx context.Context, client klient.Client, nodeName string) ([]string, error) {
+	return rebootNodeNamesForNode(ctx, client, nodeName, false)
+}
+
+func rebootNodeNamesForNode(
+	ctx context.Context, client klient.Client, nodeName string, completedOnly bool,
+) ([]string, error) {
+	crs, err := ListAllCRs(ctx, client, RebootNodeGVK)
 	if err != nil {
 		return nil, err
 	}
@@ -181,12 +185,19 @@ func GetRebootNodeCRsForNode(ctx context.Context, client klient.Client, nodeName
 		}
 
 		crNodeName, found, _ := unstructured.NestedString(spec, "nodeName")
-		if found && crNodeName == nodeName {
-			// Only include CRs that have completed
-			completionTime, found, _ := unstructured.NestedString(cr.Object, "status", "completionTime")
-			if found && completionTime != "" {
-				crList = append(crList, cr.GetName())
-			}
+		if !found || crNodeName != nodeName {
+			continue
+		}
+
+		if !completedOnly {
+			crList = append(crList, cr.GetName())
+
+			continue
+		}
+
+		completionTime, found, _ := unstructured.NestedString(cr.Object, "status", "completionTime")
+		if found && completionTime != "" {
+			crList = append(crList, cr.GetName())
 		}
 	}
 

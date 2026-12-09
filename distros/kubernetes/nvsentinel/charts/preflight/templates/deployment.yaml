@@ -84,7 +84,7 @@ spec:
         {{- if include "preflight.publish.caCopy" . }}
         - name: platform-connector-deployment-ca
           secret:
-            secretName: platform-connector-deployment-grpc-cert
+            secretName: {{ include "preflight.publish.caSecretName" . | quote }}
             items:
               - key: ca.crt
                 path: ca.crt

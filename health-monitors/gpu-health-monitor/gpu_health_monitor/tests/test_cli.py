@@ -347,6 +347,37 @@ def test_health_server_defaults_to_ipv4(tmp_path: Path) -> None:
     assert mock_start.call_args.kwargs["addr"] == "0.0.0.0"
 
 
+@pytest.mark.parametrize("node_name", [None, ""], ids=["unset", "empty"])
+def test_cli_exits_when_node_name_missing_or_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, node_name: str | None
+) -> None:
+    """CLI exits with code 1 when NODE_NAME is unset or empty."""
+    monkeypatch.delenv("NODE_NAME", raising=False)
+    config_file, mapping_file = _write_config(tmp_path)
+    args = [
+        "--dcgm-addr",
+        "localhost:5555",
+        "--dcgm-error-mapping-config-file",
+        str(mapping_file),
+        "--config-file",
+        str(config_file),
+        "--port",
+        "2112",
+        "--state-file",
+        str(tmp_path / "statefile"),
+        "--dcgm-k8s-service-enabled",
+        "false",
+    ]
+    env = {} if node_name is None else {"NODE_NAME": node_name}
+    with patch("gpu_health_monitor.cli.start_health_server") as mock_start, patch(
+        "gpu_health_monitor.cli._init_event_processor"
+    ), patch("gpu_health_monitor.cli.dcgm.DCGMWatcher") as mock_watcher:
+        result = CliRunner().invoke(cli, args, env=env)
+    assert result.exit_code == 1
+    mock_start.assert_not_called()
+    mock_watcher.assert_not_called()
+
+
 def _uptime_config(body: str) -> configparser.ConfigParser:
     config = configparser.ConfigParser()
     config.optionxform = str

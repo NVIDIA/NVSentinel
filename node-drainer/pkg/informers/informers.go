@@ -57,17 +57,18 @@ const (
 )
 
 type Informers struct {
-	podInformer            cache.SharedIndexInformer
-	nodeInformer           cache.SharedIndexInformer
-	claimInformer          cache.SharedIndexInformer
-	claimLister            resourcev1listers.ResourceClaimLister
-	eventBroadcaster       record.EventBroadcaster
-	eventRecorder          record.EventRecorder
-	clientset              kubernetes.Interface
-	notReadyTimeoutMinutes *int
-	drainGPUPods           bool
-	entityTypes            model.PartialRemediationEntityTypes
-	dryRunMode             []string
+	podInformer                   cache.SharedIndexInformer
+	nodeInformer                  cache.SharedIndexInformer
+	nodeTransform                 cache.TransformFunc
+	claimInformer                 cache.SharedIndexInformer
+	claimLister                   resourcev1listers.ResourceClaimLister
+	eventBroadcaster              record.EventBroadcaster
+	eventRecorder                 record.EventRecorder
+	clientset                     kubernetes.Interface
+	notReadyTimeoutMinutes        *int
+	drainOnlyConfiguredDevicePods bool
+	entityTypes                   model.PartialRemediationEntityTypes
+	dryRunMode                    []string
 }
 
 // PodFilter narrows an action to pods assigned to its drain mode.
@@ -76,10 +77,10 @@ type PodFilter func(*v1.Pod) bool
 // NewInformers creates the pod, node and ResourceClaim informers used to observe drainable workloads.
 // The pod cache retains only the labels named by podLabelKeys. The node cache retains
 // the fields in nodeFields. Build it with NodeFields, and add each Node rule with
-// AddNodeExpression. entityTypes names the devices that partial drains and drainGPUPods
+// AddNodeExpression. entityTypes names the devices that partial drains and drainOnlyConfiguredDevicePods
 // look for.
 func NewInformers(clientset kubernetes.Interface, resyncPeriod time.Duration,
-	notReadyTimeoutMinutes *int, drainGPUPods bool, entityTypes model.PartialRemediationEntityTypes,
+	notReadyTimeoutMinutes *int, drainOnlyConfiguredDevicePods bool, entityTypes model.PartialRemediationEntityTypes,
 	dryRun bool, systemNamespaces string, nodeFields nodecache.Keys, podLabelKeys ...string) (*Informers, error) {
 	informerFactory := informers.NewSharedInformerFactoryWithOptions(
 		clientset,
@@ -107,7 +108,9 @@ func NewInformers(clientset kubernetes.Interface, resyncPeriod time.Duration,
 	}
 
 	nodeInformer := informerFactory.Core().V1().Nodes().Informer()
-	if err := nodeInformer.SetTransform(nodeTransform(nodeFields)); err != nil {
+
+	trimNode := nodeTransform(nodeFields)
+	if err := nodeInformer.SetTransform(trimNode); err != nil {
 		return nil, fmt.Errorf("failed to set node informer transform: %w", err)
 	}
 
@@ -133,6 +136,7 @@ func NewInformers(clientset kubernetes.Interface, resyncPeriod time.Duration,
 		clientset:        clientset,
 		podInformer:      podInformer,
 		nodeInformer:     nodeInformer,
+		nodeTransform:    trimNode,
 		claimInformer:    claims.Informer(),
 		claimLister:      claims.Lister(),
 		eventBroadcaster: eventBroadcaster,
@@ -140,10 +144,10 @@ func NewInformers(clientset kubernetes.Interface, resyncPeriod time.Duration,
 			scheme.Scheme,
 			v1.EventSource{Component: "nvsentinel-node-drainer"},
 		),
-		notReadyTimeoutMinutes: notReadyTimeoutMinutes,
-		drainGPUPods:           drainGPUPods,
-		entityTypes:            entityTypes,
-		dryRunMode:             dryRunMode,
+		notReadyTimeoutMinutes:        notReadyTimeoutMinutes,
+		drainOnlyConfiguredDevicePods: drainOnlyConfiguredDevicePods,
+		entityTypes:                   entityTypes,
+		dryRunMode:                    dryRunMode,
 	}, nil
 }
 
@@ -644,10 +648,10 @@ func (i *Informers) FindEvictablePodsInNamespaceAndNode(ctx context.Context, nam
 
 	pods = i.filterEvictablePods(pods, partialDrainEntity)
 
-	if i.drainGPUPods && partialDrainEntity == nil {
-		pods, err = i.filterPodsWithGPURequests(ctx, pods)
+	if i.drainOnlyConfiguredDevicePods && partialDrainEntity == nil {
+		pods, err = i.filterPodsUsingDevices(ctx, pods)
 		if err != nil {
-			return nil, fmt.Errorf("failed to filter pods with GPU requests: %w", err)
+			return nil, fmt.Errorf("failed to filter pods that use devices: %w", err)
 		}
 	}
 
@@ -1153,25 +1157,25 @@ func (i *Informers) filterEvictablePods(pods []*v1.Pod, partialDrainEntity *prot
 	return filteredPods
 }
 
-// filterPodsWithGPURequests keeps pods with a device annotation, and unannotated pods that request a device of any
+// filterPodsUsingDevices keeps pods with a device annotation, and unannotated pods that request a device of any
 // entity type in partialRemediationEntityTypes through container limits or DRA claims, so a missed
-// metadata-collector update does not leave a device pod running.
-func (i *Informers) filterPodsWithGPURequests(ctx context.Context, pods []*v1.Pod) ([]*v1.Pod, error) {
+// pod device mapper update does not leave a device pod running.
+func (i *Informers) filterPodsUsingDevices(ctx context.Context, pods []*v1.Pod) ([]*v1.Pod, error) {
 	filteredPods := []*v1.Pod{}
 
 	for _, pod := range pods {
-		_, isPodRequestingGPU := pod.Annotations[model.PodDeviceAnnotationName]
-		if !isPodRequestingGPU {
+		_, usesDevice := pod.Annotations[model.PodDeviceAnnotationName]
+		if !usesDevice {
 			var err error
 
-			isPodRequestingGPU, err = i.isPodRequestingDevices(ctx, pod, i.entityTypes.AllDevices())
+			usesDevice, err = i.isPodRequestingDevices(ctx, pod, i.entityTypes.AllDevices())
 			if err != nil {
-				return nil, fmt.Errorf("failed to check GPU requests for pod %s: %w", pod.Name, err)
+				return nil, fmt.Errorf("failed to check device requests for pod %s: %w", pod.Name, err)
 			}
 		}
 
-		if isPodRequestingGPU {
-			slog.Info("Pod is eligible for draining as it is requesting GPU",
+		if usesDevice {
+			slog.Info("Pod is eligible for draining as it uses a configured device",
 				"pod", pod.Name,
 				"namespace", pod.Namespace,
 				"node", pod.Spec.NodeName,
@@ -1393,6 +1397,28 @@ func (i *Informers) GetNode(nodeName string) (*v1.Node, error) {
 	}
 
 	return node, nil
+}
+
+// GetLiveNode reads the node from the API server and keeps the same fields as the node cache.
+// Use it for a decision that must see a write the cache can still miss, such as a label that
+// fault-quarantine adds in the same update that quarantines the node.
+func (i *Informers) GetLiveNode(ctx context.Context, nodeName string) (*v1.Node, error) {
+	node, err := i.clientset.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("get node %s: %w", nodeName, err)
+	}
+
+	trimmed, err := i.nodeTransform(node)
+	if err != nil {
+		return nil, fmt.Errorf("trim node %s: %w", nodeName, err)
+	}
+
+	trimmedNode, ok := trimmed.(*v1.Node)
+	if !ok {
+		return nil, fmt.Errorf("trim node %s: got %T, want *v1.Node", nodeName, trimmed)
+	}
+
+	return trimmedNode, nil
 }
 
 // NodeDeleted reports whether the API server no longer has the node. It reads the API server,
