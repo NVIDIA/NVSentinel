@@ -267,9 +267,7 @@ If you do not expect the IMEX daemon to be continuously available, keep this val
 
 This value is the list of DCGM error code names to suppress, as DCGM reports them (for example, `DCGM_FR_CLOCK_THROTTLE_POWER`). Suppression applies only to the listed error codes. The GPU Health Monitor still reports other incidents on the same health watch, for example other `GpuPowerWatch` error codes.
 
-An entry can also name a DCGM severity, as `CODE:WARN` or `CODE:FAIL`. Such an entry drops only the health check incidents that DCGM reports at that severity, and the GPU Health Monitor still reports the code at the other severity. An entry without a severity drops the code at every severity, as before. The severity is case-insensitive. Any other suffix stops the GPU Health Monitor at startup with a configuration error. The field watches of the GPU Health Monitor, for example `GpuThermalMarginWatch` and `GpuPowerBrakeWatch`, have no DCGM severity, so entries with a severity do not apply to them.
-
-The severity suffix needs a GPU Health Monitor image that supports it, from the first release after v1.35.0. An older image reads `CODE:WARN` as the name of a code that DCGM never reports, so it suppresses nothing for that code. Upgrade the image together with the chart, and remove the suffix before you roll the image back.
+An entry can also name a DCGM severity, as `CODE:WARN` or `CODE:FAIL`. Such an entry drops only the health check incidents that DCGM reports at that severity, and the GPU Health Monitor still reports the code at the other severity. An entry without a severity drops the code at every severity. The severity is case-insensitive. Any other suffix stops the GPU Health Monitor at startup with a configuration error. The field watches of the GPU Health Monitor, for example `GpuThermalMarginWatch` and `GpuPowerBrakeWatch`, have no DCGM severity, so entries with a severity do not apply to them.
 
 The defaults include throttling. Of the errors that these two watches raise, throttling is the only one that tracks load and not a fault. It maps to `NONE`, so it produces only node events.
 
