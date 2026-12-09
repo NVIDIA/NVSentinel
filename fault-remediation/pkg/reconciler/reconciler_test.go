@@ -3923,6 +3923,8 @@ func TestPartialRecoveryDoesNotFailRemediationForEventWithoutScopedEntity(t *tes
 	recoveryEventID := "event-c"
 	labelUpdateCalled := false
 
+	var requestedLabels []statemanager.NVSentinelStateLabelValue
+
 	// The active event has no GPU_UUID value, so handleRemediationEvent retries it. The
 	// recomputed label must not treat it as an unsupported action and set remediation-failed.
 	activeEvent := testAnnotationHealthEvent("event-a", nodeName, protos.RecommendedAction_COMPONENT_RESET, "")
@@ -3939,6 +3941,13 @@ func TestPartialRecoveryDoesNotFailRemediationForEventWithoutScopedEntity(t *tes
 			UpdateNVSentinelStateNodeLabelFn: func(context.Context, string,
 				statemanager.NVSentinelStateLabelValue, bool) (bool, error) {
 				labelUpdateCalled = true
+
+				return true, nil
+			},
+			UpdateNVSentinelStateNodeLabelIfMatchFn: func(_ context.Context, _ string,
+				newStateLabelValue statemanager.NVSentinelStateLabelValue,
+				_ ...statemanager.NVSentinelStateLabelValue) (bool, error) {
+				requestedLabels = append(requestedLabels, newStateLabelValue)
 
 				return true, nil
 			},
@@ -3976,6 +3985,7 @@ func TestPartialRecoveryDoesNotFailRemediationForEventWithoutScopedEntity(t *tes
 	assert.NoError(t, err)
 	assert.True(t, result.IsZero())
 	assert.False(t, labelUpdateCalled, "an event that is retried must not force remediation-failed")
+	assert.Empty(t, requestedLabels, "an event that is retried leaves the label to the normal remediation flow")
 	_, markProcessedCount, _, _ := mockWatcher.GetCallCounts()
 	assert.Equal(t, 1, markProcessedCount)
 }
