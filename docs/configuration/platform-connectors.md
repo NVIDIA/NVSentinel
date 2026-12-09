@@ -596,14 +596,16 @@ The steps below are for a new install, or for a release where the deployment pla
 1. Create a certificate for the Service. Publishers connect to `platform-connector-deployment.<namespace>.svc.<cluster domain>` and check that name, so the certificate must list it in its subject alternative names. With the release namespace `nvsentinel` and the default cluster domain, use these names:
    - `platform-connector-deployment.nvsentinel.svc.cluster.local` (required)
    - `platform-connector-deployment` and `platform-connector-deployment.nvsentinel.svc` (optional, the short forms that the cert-manager certificate also contains)
-2. Check the certificate against the CA, and check its names:
+2. Check the certificate against the CA, check its names, and check that the key belongs to the certificate:
 
    ```bash
    openssl verify -partial_chain -purpose sslserver -trusted ca.crt -untrusted tls.crt tls.crt
    openssl x509 -in tls.crt -noout -ext subjectAltName
+   openssl x509 -in tls.crt -noout -pubkey | openssl sha256
+   openssl pkey -in tls.key -pubout | openssl sha256
    ```
 
-   The first command must print `tls.crt: OK`. The second must list the required name.
+   The first command must print `tls.crt: OK`. The second must list the required name. The last two must print the same hash. With a key that does not match, a replica that starts fails, and a running replica keeps the certificate it has.
 3. Put the certificate, its key and the CA in a Secret in the release namespace. Do not use the name `platform-connector-deployment-grpc-cert`, because the cert-manager provider uses it:
 
    ```bash
@@ -611,7 +613,7 @@ The steps below are for a new install, or for a release where the deployment pla
      --from-file=tls.crt --from-file=tls.key --from-file=ca.crt
    ```
 
-4. Give the chart the Secret name:
+4. Give the chart the Secret name. On a new install, also pass the values that you install with:
 
    ```bash
    helm upgrade --install nvsentinel <chart> -n nvsentinel --reset-then-reuse-values \
@@ -619,11 +621,11 @@ The steps below are for a new install, or for a release where the deployment pla
      --set global.platformConnectorDeployment.tls.userSuppliedCert.secretName=platform-connector-deployment-user-tls
    ```
 
-The chart fails to render if the Secret name is missing. It cannot check the Secret itself. If the Secret has no `ca.crt` key, the publisher pods do not start: they stay in `ContainerCreating`.
+The chart fails to render if the Secret name is missing. It cannot check the Secret itself. If the Secret has no `ca.crt` key, the publisher pods do not start: they stay in `ContainerCreating`. This includes the components that run admission webhooks with `failurePolicy: Fail`, when they publish to the deployment platform connector. Without a running preflight pod, the API server rejects new pods in the namespaces that preflight injects into. Without a running lifecycle-manager pod, it rejects new `MaintenanceRequest` and `ValidationRequest` objects. Both last until the Secret is fixed.
 
 #### Renew the certificate
 
-You renew the certificate yourself. The deployment platform connector loads a new certificate and key from the Secret without a restart. The publishers read `ca.crt` again for every new connection. Check each new certificate as in step 2 above before you put it in the Secret.
+You renew the certificate yourself. The deployment platform connector loads a new certificate and key from the Secret without a restart. The publishers read `ca.crt` again when they open a new connection. The Python client of gpu-health-monitor does so after its first failed connection, and then retries. Check each new certificate as in step 2 above before you put it in the Secret.
 
 If the new certificate has the same CA, replace `tls.crt` and `tls.key` in the Secret. Nothing else changes:
 
@@ -635,13 +637,13 @@ kubectl create secret generic platform-connector-deployment-user-tls -n nvsentin
 
 If the new certificate has a different CA, change the Secret three times, so that the publishers trust the new CA before the server uses it:
 
-1. Put both the old and the new CA in `ca.crt`. Keep the old `tls.crt` and `tls.key`:
+1. Put both the old and the new CA in `ca.crt`. Leave `tls.crt` and `tls.key` as they are:
 
    ```bash
+   kubectl get secret platform-connector-deployment-user-tls -n nvsentinel -o jsonpath='{.data.ca\.crt}' | base64 -d > old-ca.crt
    { cat old-ca.crt; echo; cat new-ca.crt; } > both-ca.crt
-   kubectl create secret generic platform-connector-deployment-user-tls -n nvsentinel \
-     --from-file=tls.crt=old-tls.crt --from-file=tls.key=old-tls.key --from-file=ca.crt=both-ca.crt \
-     --dry-run=client -o yaml | kubectl apply -f -
+   kubectl patch secret platform-connector-deployment-user-tls -n nvsentinel --type merge \
+     -p "{\"data\":{\"ca.crt\":\"$(base64 < both-ca.crt | tr -d '\n')\"}}"
    ```
 
 2. Wait at least 4 minutes. With the default kubelet settings, a running pod sees a change to a mounted Secret or ConfigMap within about 90 seconds. Tenant pods of preflight take up to twice as long, because the preflight controller copies the CA into a ConfigMap in their namespace after its own pod sees the change. Then put the new `tls.crt` and `tls.key` in the Secret, and keep both CAs:
@@ -666,7 +668,7 @@ If the new certificate has a different CA, change the Secret three times, so tha
    openssl x509 -in tls.crt -noout -fingerprint -sha256
    ```
 
-   Continue only when every replica shows the fingerprint of `tls.crt`. If a replica still shows the old fingerprint after a few minutes, run `kubectl rollout restart deployment/platform-connector-deployment -n nvsentinel`, wait for `kubectl rollout status`, and check again. If the loop fails for a pod that no longer exists, run it again.
+   If you set `global.platformConnectorDeployment.grpcPort`, use that port instead of `50051`. Continue only when every replica shows the fingerprint of `tls.crt`. If a replica still shows the old fingerprint after a few minutes, run `kubectl rollout restart deployment/platform-connector-deployment -n nvsentinel`, wait for `kubectl rollout status`, and check again. If the loop fails for a pod that no longer exists, run it again.
 4. Put only the new CA in `ca.crt`:
 
    ```bash
@@ -674,6 +676,8 @@ If the new certificate has a different CA, change the Secret three times, so tha
      --from-file=tls.crt --from-file=tls.key --from-file=ca.crt=new-ca.crt \
      --dry-run=client -o yaml | kubectl apply -f -
    ```
+
+Publishers that this chart does not ship, which you allow in `global.platformConnectorAuth.crossNodeServiceAccounts`, keep their own copy of the CA. Give them both CAs before step 2, and keep the old CA there until step 4.
 
 If a publisher does not trust the server certificate yet, its connection fails. The publisher retries for up to 5 minutes. Then it drops the batch, and the monitor sends the health event again on its next cycle.
 
@@ -691,8 +695,17 @@ To switch from cert-manager without failed connections, first move the deploymen
      --from-file=ca.crt=<(kubectl get secret $src -n nvsentinel -o jsonpath='{.data.ca\.crt}' | base64 -d)
    ```
 
-2. Switch to `user-supplied` with that Secret, as in step 4 of [Use your own certificate](#use-your-own-certificate). The server and the publishers restart, because they mount a different Secret. They still use the same certificate and CA.
-3. Replace the certificate with yours. If your CA is different, use the three steps for a different CA in [Renew the certificate](#renew-the-certificate), with the CA from the copied `ca.crt` as the old CA.
+2. Switch to `user-supplied` with that Secret, as in step 4 of [Use your own certificate](#use-your-own-certificate). The server and the publishers restart, because they mount a different Secret. They still use the same certificate and CA. Then list the pods that still mount the old Secret:
+
+   ```bash
+   kubectl get pods -n nvsentinel -o json | jq -r '.items[]
+     | select(.status.phase != "Failed" and .status.phase != "Succeeded")
+     | select(any(.spec.volumes[]?; .secret.secretName == "platform-connector-deployment-grpc-cert"))
+     | .metadata.name'
+   ```
+
+   Continue only when the list is empty. A DaemonSet that is still rolling out, or one with the `OnDelete` update strategy, keeps pods on the old Secret, and they stop publishing after step 3 changes the CA. Delete such pods, so that their DaemonSet starts them again with the new Secret. A pod on a node that is not ready can stay in the list. You can ignore it: its DaemonSet starts it again with the new Secret when the node is back. Publishers that this chart does not ship keep their own copy of the CA. They need no change for this step.
+3. Replace the certificate with yours. If your CA is different, use the steps for a different CA in [Renew the certificate](#renew-the-certificate).
 
 cert-manager stops renewing the copied certificate after step 2, so finish the switch before it expires. After the switch, you can delete the old `platform-connector-deployment-grpc-cert` and `platform-connector-deployment-ca` Secrets.
 
