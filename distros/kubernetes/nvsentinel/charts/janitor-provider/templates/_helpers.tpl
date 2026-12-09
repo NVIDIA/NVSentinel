@@ -60,3 +60,31 @@ Create the name of the service account to use
 {{- default "default" .Values.serviceAccount.name }}
 {{- end }}
 {{- end }}
+
+{{/*
+Comma-separated canonical usernames allowed to call the gRPC service: the janitor
+controller's ServiceAccount in the release namespace, then auth.allowedUsernames.
+
+The janitor is derived rather than listed because the namespace is a fact the chart
+already knows: a hardcoded namespace installs cleanly into any other namespace and
+then has every call rejected at runtime. The janitor must not be "default": that
+would allow every pod that runs as the namespace's default ServiceAccount.
+
+Entries in auth.allowedUsernames are passed through verbatim, never trimmed or
+given a namespace, because an entry that does not match exactly can never equal the
+username TokenReview reports.
+*/}}
+{{- define "provider.allowedUsernames" -}}
+{{- $sa := .Values.janitorServiceAccountName | default "" -}}
+{{- if or (eq $sa "") (eq $sa "default") -}}
+{{- fail "janitor-provider.janitorServiceAccountName must name the janitor controller's dedicated ServiceAccount, not \"default\": the provider only accepts calls from it. Set it to janitor.serviceAccount.name when janitor.serviceAccount.create is false" -}}
+{{- end -}}
+{{- $names := list (printf "system:serviceaccount:%s:%s" .Release.Namespace $sa) -}}
+{{- range (.Values.auth.allowedUsernames | default list) -}}
+{{- if not (regexMatch "^system:serviceaccount:[a-z0-9]([-a-z0-9]*[a-z0-9])?:[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" .) -}}
+{{- fail (printf "janitor-provider.auth.allowedUsernames entry %q is not a canonical Kubernetes username; want \"system:serviceaccount:<namespace>:<name>\". The namespace must be a DNS-1123 label and the name a DNS-1123 subdomain, so stray whitespace or capitals are refused rather than trimmed: an entry that does not match exactly can never equal the username TokenReview reports" .) -}}
+{{- end -}}
+{{- $names = append $names . -}}
+{{- end -}}
+{{- $names | uniq | join "," -}}
+{{- end }}

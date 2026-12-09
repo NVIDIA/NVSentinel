@@ -99,6 +99,29 @@ auth:
   # Must match the audience configured on the janitor's projected SA token volume.
   audiences:
     - "nvsentinel-csp-provider"
+  # Additional callers allowed to use the service, as canonical Kubernetes
+  # usernames: "system:serviceaccount:<namespace>:<name>". The janitor controller
+  # (janitorServiceAccountName, in this release's namespace) is always allowed,
+  # so list only a janitor that this chart does not ship. Entries are matched
+  # verbatim against the username TokenReview reports.
+  #
+  # A valid token for the audience above is not enough on its own: any pod can
+  # project a token for any audience. Only the identities named here, and the
+  # janitor, can reboot or terminate nodes.
+  allowedUsernames: []
+
+# Name of the ServiceAccount the janitor controller runs as, in this release's
+# namespace. It must match the janitor chart: janitor.serviceAccount.name when
+# that is set, otherwise the name the janitor chart generates ("janitor" unless
+# janitor.fullnameOverride changes it). The provider rejects every call from
+# any other identity, so a mismatch stops reboots and terminations.
+janitorServiceAccountName: "janitor"
+
+# Labels of the janitor controller's pods. Only these pods, in this namespace,
+# can reach the gRPC service port. The release name is added as the
+# app.kubernetes.io/instance label.
+janitorPodLabels:
+  app.kubernetes.io/name: janitor
 
 # Cloud Service Provider (CSP) Configuration
 # The janitor-provider module supports multiple cloud providers for node reboot operations

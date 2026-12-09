@@ -114,3 +114,44 @@ func TestSendRebootSignal_RejectsMalformedDeadline(t *testing.T) {
 	assert.Equal(t, codes.InvalidArgument, status.Code(err))
 	assert.Empty(t, client.Actions())
 }
+
+func TestSplitList(t *testing.T) {
+	assert.Equal(t, []string{"a", "b"}, splitList(" a, b ,,"))
+	assert.Empty(t, splitList(""))
+	assert.Empty(t, splitList(" , "))
+}
+
+func TestBuildAuthInterceptor(t *testing.T) {
+	const janitor = "system:serviceaccount:nvsentinel:janitor"
+
+	tests := []struct {
+		name      string
+		audiences string
+		allowed   string
+		wantErr   string
+	}{
+		{name: "one audience and one allowed caller", audiences: "csp", allowed: janitor},
+		{name: "several allowed callers", audiences: "csp", allowed: janitor + ", system:serviceaccount:ops:tool"},
+		{name: "no allowed callers", audiences: "csp", allowed: "", wantErr: "AUTH_ALLOWED_SERVICE_ACCOUNTS"},
+		{name: "blank allowed callers", audiences: "csp", allowed: " , ", wantErr: "AUTH_ALLOWED_SERVICE_ACCOUNTS"},
+		{name: "malformed allowed caller", audiences: "csp", allowed: "janitor", wantErr: "AUTH_ALLOWED_SERVICE_ACCOUNTS"},
+		{name: "several audiences", audiences: "a,b", allowed: janitor, wantErr: "exactly one audience"},
+		{name: "blank audience", audiences: " , ", allowed: janitor, wantErr: "exactly one audience"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			interceptor, err := buildAuthInterceptor(fake.NewSimpleClientset(), tt.audiences, tt.allowed)
+
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.Nil(t, interceptor)
+
+				return
+			}
+
+			require.NoError(t, err)
+			assert.NotNil(t, interceptor)
+		})
+	}
+}

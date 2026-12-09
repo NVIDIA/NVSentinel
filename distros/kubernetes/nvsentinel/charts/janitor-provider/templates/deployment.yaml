@@ -239,6 +239,8 @@ spec:
             {{- if .Values.auth.enabled }}
             - name: AUTH_AUDIENCES
               value: {{ .Values.auth.audiences | join "," | quote }}
+            - name: AUTH_ALLOWED_SERVICE_ACCOUNTS
+              value: {{ include "provider.allowedUsernames" . | quote }}
             {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
