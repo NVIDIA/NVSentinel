@@ -765,12 +765,31 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
 {{/*
-Secret written by the cert-manager Certificate. cert-manager copies the
-issuing CA into ca.crt of the same secret, which is how the publishing
-clients get their trust bundle (janitor-provider / janitor pattern).
+Who issues the server certificate: "cert-manager" (default) or
+"user-supplied". Anything else fails the render, so a typo cannot silently
+create cert-manager objects in a cluster without cert-manager.
+*/}}
+{{- define "nvsentinel.pcDeployment.certProvider" -}}
+{{- $provider := ((((.Values.global).platformConnectorDeployment).tls).certProvider) | default "cert-manager" -}}
+{{- if not (or (eq $provider "cert-manager") (eq $provider "user-supplied")) -}}
+{{- fail (printf "global.platformConnectorDeployment.tls.certProvider must be \"cert-manager\" or \"user-supplied\", got %q." $provider) -}}
+{{- end -}}
+{{- $provider -}}
+{{- end }}
+
+{{/*
+Secret with the server certificate in tls.crt and tls.key, and the CA in
+ca.crt, which is how the publishing clients get their trust bundle
+(janitor-provider / janitor pattern). With cert-manager, the Certificate writes
+it and copies the issuing CA into ca.crt. With user-supplied, the user creates
+it with the same keys. The publisher subcharts have copies of this helper.
 */}}
 {{- define "nvsentinel.pcDeployment.certSecretName" -}}
+{{- if eq (include "nvsentinel.pcDeployment.certProvider" .) "user-supplied" -}}
+{{- required "global.platformConnectorDeployment.tls.userSuppliedCert.secretName is required when global.platformConnectorDeployment.tls.certProvider is user-supplied" (((((.Values.global).platformConnectorDeployment).tls).userSuppliedCert).secretName) -}}
+{{- else -}}
 {{- printf "%s-grpc-cert" (include "nvsentinel.pcDeployment.name" .) -}}
+{{- end -}}
 {{- end }}
 
 {{/*
@@ -1056,7 +1075,7 @@ Matching volume.
 {{- if and (include "nvsentinel.publish.enabled" .) (eq (include "nvsentinel.pcDeployment.tlsMode" .) "required") -}}
 - name: platform-connector-deployment-ca
   secret:
-    secretName: {{ include "nvsentinel.pcDeployment.certSecretName" . }}
+    secretName: {{ include "nvsentinel.pcDeployment.certSecretName" . | quote }}
     items:
       - key: ca.crt
         path: ca.crt

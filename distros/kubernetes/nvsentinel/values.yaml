@@ -154,16 +154,27 @@ global:
   # connection cannot disagree. Every field is optional; the defaults below
   # apply when unset.
   #
-  # tls.mode "required" is a cert-manager issued server certificate, verified
-  # by the publishers against the mounted CA. The only alternative is the
-  # explicitly named "insecureDevelopmentMode" (plaintext listener); the
-  # caller token crosses the pod network in gRPC metadata, so never use it
-  # outside development.
+  # tls.mode "required" is a TLS listener whose server certificate the
+  # publishers verify against the CA in ca.crt of the same Secret. The only
+  # alternative is the explicitly named "insecureDevelopmentMode" (plaintext
+  # listener); the caller token crosses the pod network in gRPC metadata, so
+  # never use it outside development.
+  #
+  # tls.certProvider says who creates that Secret:
+  #   "cert-manager" (default): the chart creates a CA and the server
+  #     certificate with cert-manager.
+  #   "user-supplied": you create a Secret in the release namespace with
+  #     tls.crt, tls.key and ca.crt, and set userSuppliedCert.secretName.
+  #     The chart then creates no cert-manager objects for this connector.
+  # See docs/configuration/platform-connectors.md#server-certificate.
   #
   # platformConnectorDeployment:
   #   grpcPort: 50051
   #   tls:
   #     mode: required
+  #     certProvider: cert-manager
+  #     userSuppliedCert:
+  #       secretName: ""
   platformConnectorDeployment: {}
 
   # Datastore configuration

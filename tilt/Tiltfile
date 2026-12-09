@@ -354,12 +354,16 @@ if preflight_enabled:
         if name in rendered_cert_manager:
             cert_manager_objects.append(name)
 if use_pc_deployment:
-    cert_manager_objects.extend([
+    # Only the cert-manager provider renders these; with tls.certProvider
+    # user-supplied, Tilt would fail on the missing objects.
+    for name in [
         'platform-connector-deployment-selfsigned-issuer:issuer',
         'platform-connector-deployment-ca:certificate',
         'platform-connector-deployment-ca-issuer:issuer',
         'platform-connector-deployment-grpc-cert:certificate',
-    ])
+    ]:
+        if name in rendered_cert_manager:
+            cert_manager_objects.append(name)
 if use_postgresql:
     # The chart renders these only without
     # global.datastore.auth.clientCertSecretName; with it, Tilt would fail on
