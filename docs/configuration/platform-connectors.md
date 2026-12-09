@@ -574,7 +574,7 @@ The replicas verify the idempotency index one time, before they become ready. To
 
 ### Server Certificate
 
-With `global.platformConnectorDeployment.tls.mode: required`, the deployment platform connector serves TLS with the certificate in a Secret. The publishers verify it with the CA in the `ca.crt` key of the same Secret.
+With `global.platformConnectorDeployment.tls.mode: required`, the deployment platform connector serves TLS with a certificate from a Secret. Each component that sends health events to it checks this certificate against the CA in the `ca.crt` key of the same Secret.
 
 ```yaml
 global:
