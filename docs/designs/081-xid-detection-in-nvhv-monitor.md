@@ -21,7 +21,7 @@ An Xid is an event, not a state: the driver logs the line once, and nothing late
 
 ## Decision
 
-Add Xid detection to nvhv-health-monitor, turned on with one Helm value, `nvhv-health-monitor.xid.enabled` (default `false`, needs `global.nvhvHealthMonitor.enabled`). When it is on, the monitor publishes Xid events (`NVHVXIDError`). When it is off, the monitor drops every `category: "xid"` result, so it sends no Xid event and no `NVHVXIDCollectionFailure`. It also reads no GPU reset lines, so it sends no reset event and no reboot clear. It still moves its Xid window every poll, so turning Xid detection on later starts from that moment and publishes no older Xid.
+Add Xid detection to nvhv-health-monitor, turned on with one Helm value, `nvhv-health-monitor.xid.enabled` (default `false`, needs `global.nvhvHealthMonitor.enabled`). When it is on, the monitor publishes Xid events (`NVHVXIDError`). When it is off, the monitor drops every `category: "xid"` result, so it sends no Xid event and no `NVHVXIDCollectionFailure`. It also reads no GPU reset lines, so it sends no reset event and no reboot clear. It still sends its Xid window to NVHV and moves it every poll. So NVHV reads only the new journal lines, and turning Xid detection on later starts from that moment and publishes no older Xid.
 
 Xid events get their own processing strategy, `nvhv-health-monitor.xid.processingStrategy` (`STORE_ONLY` or `EXECUTE_REMEDIATION`). When it is unset, they use the monitor's `nvhv-health-monitor.processingStrategy` (default `STORE_ONLY`). So Xid remediation can be turned on while NVHV's other checks stay `STORE_ONLY`. It applies to `NVHVXIDError` events only; `NVHVUnreachable` and `NVHVXIDCollectionFailure` keep the monitor's strategy. `EXECUTE_REMEDIATION` is safe for Xid events because they get recovery events ([Recovery](#recovery)).
 
@@ -127,7 +127,7 @@ What shapes the design:
 Every poll (ADR-076's poll interval, default 15 s), the monitor calls `Evaluate(xid_from = last_to, xid_to = to)`, where `to` is the time of the poll:
 
 - **Microsecond bounds:** `xid_from` and `xid_to` are `google.protobuf.Timestamp` fields at microsecond precision. NVHV added them in commit [`93e111e`](https://github.com/dsx-ai-factory/health-validation/commit/93e111e21f78acbbff3d7df989ed70108c2550b6) ([#380](https://github.com/dsx-ai-factory/health-validation/pull/380)); no NVHV release has them yet. That commit also rejects the `int64` Unix-second fields, so the monitor moves to the new fields. The chart sets the NVHV image apart from the monitor's (`nvhv.image`), so the operator picks it:
-  - **Xid detection off (the default):** the monitor sends no window, so it works with an NVHV before or after that commit.
+  - **Xid detection off (the default):** the monitor sends the window only if NVHV has these fields, so it works with an NVHV before or after that commit. An older NVHV gets no window, so it reads the whole current boot's kernel journal on each poll. The monitor drops those results.
   - **Xid detection on:** NVHV must be built from that commit or later. With an older NVHV, the monitor fails every call before it sends it, counts it as `IncompatibleSchema`, and raises `NVHVUnreachable` after the threshold, so no NVHV check runs on the node.
   - **Upgrade order:** change the monitor and the NVHV image in the same Helm release; both are in one pod, so they restart together. Don't upgrade NVHV first: an NVHV from that commit rejects the Unix-second bounds that v1.35.0's monitor sends, so every call fails until the monitor is upgraded.
 
@@ -232,7 +232,7 @@ flowchart TD
   - Why: a failed reset can break NVML or the driver. Then NVHV calls fail, and an event that waits for them never asks for the reboot.
   - It doesn't split the window: the event only adds a fault, so it can go before or after the Xids.
   - It names `PCI` and `GPU_UUID`, or only `GPU_UUID` if the GPU isn't in the metadata file.
-  - It is sent once: the monitor remembers the last one it sent, so reading the same window again doesn't repeat it. After a monitor restart, it can be sent once more.
+  - It is sent once: the monitor keeps the time of the latest failed reset it sent and skips any at or before that time, so reading the same window again doesn't repeat them.
 - **No empty window:** NVHV rejects a window whose start and end are the same time. The monitor never sends one:
   - a reset is always later than `last_to`, so the part before it is never empty;
   - two resets in the same microsecond split the window once, not twice;
