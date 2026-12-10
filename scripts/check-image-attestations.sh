@@ -196,7 +196,7 @@ verify_cosign_attestation() {
     
     # Check if attestation tag exists in registry
     # Cosign v3.x stores attestations as sha256-DIGEST tags, not .att/.sig
-    if ! crane ls "$image_name" 2>/dev/null | grep -q "^${digest_tag}$"; then
+    if ! grep -q "^${digest_tag}$" < <(crane ls "$image_name" 2>/dev/null); then
         return 1
     fi
     
