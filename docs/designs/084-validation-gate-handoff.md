@@ -4,9 +4,11 @@ Status: Proposed.
 
 ## Context
 
-When a node develops a fault, fault-quarantine (FQ) records it in the Node's `quarantineHealthEvent` annotation. Depending on the rule, FQ may also cordon the node, apply a taint, or set a label. The annotation records **why** the node is quarantined. The cordon, taints, and rule labels are the signals that Kubernetes or external schedulers act on.
+When a fault requires quarantine, fault-quarantine (FQ) records it in the Node's `quarantineHealthEvent` annotation and applies the cordon, taints, or labels configured by the rule. These restrictions stay in place until the last fault recovers ([ADR-062](062-fault-quarantine-release-at-session-end.md)). If the node needs validation before it can take workloads again, FQ creates a `ValidationRequest`. Lifecycle-manager (LM) runs the checks and decides when to release the configured scheduling restrictions ([ADR-049](049-node-validation.md)). Two things can go wrong during this handoff.
 
-[ADR-062](062-fault-quarantine-release-at-session-end.md) keeps quarantine actions in place until the last fault recovers. If validation is required, recovery alone does not make the node ready for workloads. FQ creates a `ValidationRequest`; lifecycle-manager (LM) runs validation and decides when to release scheduling restrictions under [ADR-049](049-node-validation.md). Today FQ can remove a rule label at this handoff: an external scheduler sees the label disappear even though Kubernetes still has the node cordoned ([#2523](https://github.com/NVIDIA/NVSentinel/issues/2523)).
+**The rule label can disappear while the taint is still in place ([#2523](https://github.com/NVIDIA/NVSentinel/issues/2523)).** Suppose a rule applies both a `NoSchedule` taint and the label `example.com/quarantined=true`. At handoff, FQ leaves the taint for LM to remove after validation, but removes the label itself. An external controller that excludes nodes by this label can now consider the node eligible, even though validation has not passed. Kubernetes still honors the taint for Pods that do not tolerate it.
+
+**Creating a request does not mean LM has registered it ([#2593](https://github.com/NVIDIA/NVSentinel/pull/2593)).** Suppose request A is still running when a second fault on the same node recovers and requires validation. FQ creates request B and clears `quarantineHealthEvent`. B now exists in Kubernetes, but the Node's `validation-session` still lists only A. If A passes before LM registers B, LM sees no quarantine annotation and no other registered request. It may uncordon the node before B has run.
 
 ## Decision
 
@@ -35,12 +37,6 @@ sequenceDiagram
         LM->>N: Release configured cordon, taints and matching rule labels
     end
 ```
-
-### Why creating the request is not enough
-
-Suppose request A is still running when a second fault on the same node recovers. FQ creates request B for that recovery. B now exists in Kubernetes, but the Node's `validation-session` still lists only A. If FQ clears its annotation now and A passes before LM registers B, LM sees neither a quarantine record nor another registered request. It may uncordon the node before B has run.
-
-With the proposed order, if A finishes before B is registered, FQ's record is still on the Node. If A finishes after registration, LM sees B in the session.
 
 ## Implementation
 
