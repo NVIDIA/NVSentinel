@@ -25,7 +25,7 @@ flowchart LR
 Three facts about this flow shape the design:
 
 - **One event, one action, one drain.** node-drainer decides the drain from the event's action before fault-remediation runs. A GPU reset can drain only the pods of that GPU ([ADR-071](071-device-scope-from-configuration.md)).
-- **A CR reports whether the repair ran, not whether the fault is gone.** fault-remediation reads one condition of each CR, named by `completeConditionType`: `True` is success, `False` is failure. The CR controller retries transient errors inside the CR, so `False` means it gave up. A GPU reset can succeed and leave the GPU broken.
+- **A CR reports whether the repair ran, not whether the fault is gone.** fault-remediation reads one condition of each CR, named by `completeConditionType`: `True` is success, `False` is failure. The CR controller retries transient errors inside the CR, so `False` means it gave up. For example, a GPU reset can complete, and the fault that it was meant to fix can still be there.
 - **Two checks can show that the fault is gone.** The monitor sends a healthy event. Then, if the fault matches a validation rule set of fault-quarantine and the node was fully drained, fault-quarantine creates a ValidationRequest ([ADR-049](049-node-validation.md)) with the tests of that rule set. Today a failed ValidationRequest holds the node for an operator.
 
 So a step of an escalation can fail in three ways, and each is visible at a different time:
