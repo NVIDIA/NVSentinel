@@ -227,7 +227,7 @@ The mapper would keep an annotation with one value for each DRA device of the po
 ### Non-goals
 
 - Recovery matching after a reboot or a device replacement, in fault-quarantine and platform-connectors ([#2418](https://github.com/NVIDIA/NVSentinel/issues/2418)).
-- MIG devices and prefix matching of resource names ([ADR-072](https://github.com/NVIDIA/NVSentinel/pull/2320)).
+- MIG devices and prefix matching of resource names ([ADR-080](https://github.com/NVIDIA/NVSentinel/pull/2320)).
 - New names for the `dgxc.nvidia.com/devices` annotation ([#2423](https://github.com/NVIDIA/NVSentinel/issues/2423)).
 - A mapping from device-plugin IDs to entity values, or a conversion between formats of an attribute value, such as a CEL expression.
 - Partial drains on shared GPUs (time-slicing or MPS). The device IDs of shared GPUs do not match the GPU UUID in events, so a partial drain misses their pods ([#2451](https://github.com/NVIDIA/NVSentinel/issues/2451)).
@@ -238,5 +238,5 @@ The mapper would keep an annotation with one value for each DRA device of the po
 - [ADR-020: GPU Reset](020-nvsentinel-gpu-reset.md), origin of partial drains and the mapper
 - [ADR-036: Custom Remediation Actions](036-custom-remediation-actions.md)
 - [ADR-064: Node and Device Selection in Each Component](064-node-and-device-selection.md)
-- [ADR-072: MIG Data Model](https://github.com/NVIDIA/NVSentinel/pull/2320) (proposed)
+- [ADR-080: MIG Data Model](https://github.com/NVIDIA/NVSentinel/pull/2320) (proposed)
 - [Kubernetes Dynamic Resource Allocation](https://kubernetes.io/docs/concepts/scheduling-eviction/dynamic-resource-allocation/)
