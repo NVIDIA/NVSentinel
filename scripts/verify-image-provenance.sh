@@ -200,7 +200,7 @@ install_policy_controller() {
     log_info "Installing Sigstore Policy Controller..."
     
     # Check if Policy Controller is already installed
-    if helm list -n "${POLICY_CONTROLLER_NS}" 2>/dev/null | grep -q "policy-controller"; then
+    if grep -q "policy-controller" < <(helm list -n "${POLICY_CONTROLLER_NS}" 2>/dev/null); then
         log_info "Policy Controller already installed, checking version..."
         local installed_version
         # Extract chart version from the chart field (format: "policy-controller-0.10.5")
@@ -335,7 +335,7 @@ configure_namespace() {
     log_info "Configuring namespace ${NVSENTINEL_NS} for policy enforcement..."
     
     # Check if label already exists
-    if kubectl get namespace "${NVSENTINEL_NS}" -o jsonpath='{.metadata.labels.policy\.sigstore\.dev/include}' 2>/dev/null | grep -q "true"; then
+    if grep -q "true" < <(kubectl get namespace "${NVSENTINEL_NS}" -o jsonpath='{.metadata.labels.policy\.sigstore\.dev/include}' 2>/dev/null); then
         log_info "Namespace already labeled for policy enforcement"
     else
         # Label namespace for policy enforcement
@@ -555,7 +555,7 @@ EOF
         local potentially_passed=""
         if [ -n "$all_checked_modules" ]; then
             for module in $all_checked_modules; do
-                if ! echo "$all_failed_modules" | grep -q "^${module}$"; then
+                if ! grep -q "^${module}$" <<<"$all_failed_modules"; then
                     potentially_passed="${potentially_passed}${module}\n"
                 fi
             done
