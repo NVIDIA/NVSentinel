@@ -158,7 +158,7 @@ sequenceDiagram
     EC->>EC: next tier: publish a new event
 ```
 
-1. **The CR failed.** fault-remediation adds `result` and `completedAt` to each equivalence group in its `latestFaultRemediationState` annotation when the CR reaches a terminal condition. The controller matches the fault's effective equivalence group, which includes the entity for a device action. The CR controller has already retried inside the CR, so one failed CR fails the tier.
+1. **The CR failed.** fault-remediation adds `result` and `completedAt` to each equivalence group in its `latestFaultRemediationState` annotation when the CR reaches a terminal condition. The controller matches the fault's effective equivalence group, which includes the entity for a device action, and uses only a result whose `completedAt` is after the start of the tier. The CR controller has already retried inside the CR, so one failed CR fails the tier.
 2. **The fault persists.** The CR succeeded, and the monitor's entry is still in the fault-quarantine annotation `timeout` after `completedAt`.
 3. **Validation failed.** The monitor reported the fault healthy, fault-quarantine ended the session and created a ValidationRequest, and its phase is `Failed`. This signal exists only for a tier with a full drain, because fault-quarantine creates a ValidationRequest only after one. Device-level tiers rely on signals 1 and 2.
 
@@ -190,13 +190,13 @@ sequenceDiagram
 | `recommendedAction`, `customRecommendedAction` | The action of the next tier |
 | `id` | A new ID |
 | `generatedTimestamp` | The time of publishing |
-| `metadata` | Sets `escalationProfile`, adds `escalationTier` and `escalatedFrom`, and adds all three keys to `keepMetadata` |
+| `metadata` | Sets `escalationProfile`, adds `escalationTier` and `escalatedFrom` with the monitor's agent, and adds all three keys to `keepMetadata` |
 
 fault-quarantine keys each annotation entry by agent, check, entity and other fields, so the escalated event gets its own entry. With the monitor's agent, each new monitor event would write the original action back into the shared entry. When the controller is on, the fault-quarantine chart renders a rule set that matches `agent == "lifecycle-manager"` with a non-empty `escalationProfile`, like the bundled MaintenanceRequest rule set.
 
-**A lost publish.** A tier starts when an entry with its `escalationTier` is in the fault-quarantine annotation. fault-quarantine replaces the event ID with the ID of the store record, so the controller does not match by ID. If the entry is not there within 5 minutes, the controller publishes the event again.
+**A lost publish.** A tier starts when the fault-quarantine annotation has an entry with the fault's check and entities and the tier's `escalationTier`. fault-quarantine replaces the event ID with the ID of the store record, so the controller does not match by ID. If the entry is not there within 5 minutes, the controller publishes the event again. A late duplicate has the same quarantine key, so it updates that entry and does not start or advance the tier again.
 
-**After a failed validation**, the fault-quarantine annotation is gone, so the controller publishes from the copy of the event in its own record. fault-quarantine starts a new session. When the new entry is in the fault-quarantine annotation, the controller deletes the failed ValidationRequest, which ADR-049 defines as skipping it, so that it does not block the uncordon at the end. The escalation record keeps its name and failure reason.
+**After a failed validation**, the fault-quarantine annotation is gone, so the controller publishes from the copy of the event in its own record. fault-quarantine starts a new session. When the new entry is in the fault-quarantine annotation, the controller deletes the failed ValidationRequest, which ADR-049 defines as skipping it, so that it does not block the uncordon at the end. The escalation record keeps its name and failure reason. If the failed request also holds tests of a fault without a profile, the controller does not escalate, and the node stays with an operator.
 
 **Earlier tiers stop.** The monitor keeps sending events with the original action. fault-remediation skips an event whose fault the escalation annotation has moved past the event's action, so it does not run the old tier again.
 
@@ -222,7 +222,7 @@ When the monitor's entry leaves the fault-quarantine annotation, the controller 
 
 - **fault-remediation** records `result` and `completedAt` for each equivalence group, and skips events of a tier that the escalation has moved past.
 - **platform-connectors** adds `recommendedAction` and `customRecommendedAction` to the deduplication key, so the escalated event of a deduplicated check such as `SysLogsXIDError` is not stored without its action. An event or override that sets `escalationProfile` also gets it in `keepMetadata`, so Kubernetes mode keeps it.
-- **fault-quarantine** compares the effective action, not only `recommendedAction`, when it decides whether an event replaces an existing entry. Today an entry that moves between two custom actions keeps the old one.
+- **fault-quarantine** selects validation tests for an escalated event with the agent in `escalatedFrom`, so validation rule sets that match the monitor's agent still apply. It also compares the effective action, not only `recommendedAction`, when it decides whether an event replaces an existing entry. Today an entry that moves between two custom actions keeps the old one.
 - **data-models** documents the three metadata keys in the comments of `HealthEvent`. No field changes.
 - **commons** adds the `escalation` outcome and the `action` CEL variable.
 - **lifecycle-manager** adds the controller, its flag and its configuration. In the chart, the projected token, the allowlist entry and the socket mount follow "any controller that publishes is on".
