@@ -282,6 +282,21 @@ staged upgrade Percona requires.
 {{- end }}
 
 {{/*
+Refuse a non-boolean bundlePerconaOperator. Helm's dependency condition
+cannot parse a value such as the quoted string "false" as a boolean: it
+logs a warning and falls through to usePerconaOperator, which silently
+deploys the bundled operator next to an externally managed one instead of
+failing the render.
+*/}}
+{{- define "mongodb-store.validateBundlePerconaOperator" -}}
+{{- if hasKey .Values "bundlePerconaOperator" -}}
+{{- if not (kindIs "bool" .Values.bundlePerconaOperator) -}}
+{{- fail (printf "mongodb-store.bundlePerconaOperator must be a boolean (true or false), got %q. A quoted or non-boolean value is not recognized by the chart dependency condition and silently falls back to usePerconaOperator. See docs/configuration/mongodb-store.md#using-an-operator-from-an-external-catalog" (toString .Values.bundlePerconaOperator)) -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Whether to leave runAsUser and runAsGroup unset so that OpenShift assigns them
 from the namespace's range, as a template-truthy string. Follows the same
 setting as the vendored Bitnami chart: global.compatibility.openshift.adaptSecurityContext
