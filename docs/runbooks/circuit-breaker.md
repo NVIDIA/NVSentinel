@@ -104,24 +104,26 @@ kubectl uncordon {NODE_NAME}
 
 Choose the appropriate reset mode based on your situation:
 
-#### Option A: Skip accumulated events (recommended after long outages)
+#### Option A: Apply the current state of accumulated events (recommended)
 
-To discard the health events that accumulated while the circuit breaker was tripped, use `cursor: CREATE`. This prevents an immediate new trip from stale health events.
+Use `cursor: RESUME` (or omit cursor), also after a long trip. Fault quarantine applies the current state of the health events that accumulated while the breaker was tripped, not their history. Faults that recovered during the trip are not replayed, and faults that are still present are quarantined. See [Resetting the Circuit Breaker](../circuit-breaker.md#resetting-the-circuit-breaker).
 
-```bash
-kubectl patch cm circuit-breaker -n nvsentinel \
-  -p '{"data":{"status":"CLOSED","cursor":"CREATE"}}'
-kubectl rollout restart deploy fault-quarantine -n nvsentinel
-kubectl rollout status deploy fault-quarantine -n nvsentinel
-```
-
-#### Option B: Process accumulated events
-
-To process all health events that occurred while the breaker was tripped, use `cursor: RESUME` (or omit cursor). Use this option only if you are confident that the accumulated health events cannot cause an immediate new trip.
+Faults that are still present can trip the breaker again. Before you reset, check how many nodes still have a fault (for example, their node conditions). If they would reach the threshold, repair them first, or raise the threshold (see [Configuration](../circuit-breaker.md#configuration)).
 
 ```bash
 kubectl patch cm circuit-breaker -n nvsentinel \
   -p '{"data":{"status":"CLOSED","cursor":"RESUME"}}'
+kubectl rollout restart deploy fault-quarantine -n nvsentinel
+kubectl rollout status deploy fault-quarantine -n nvsentinel
+```
+
+#### Option B: Discard accumulated events
+
+Use `cursor: CREATE` only when you deliberately abandon the backlog, for example because its health events are wrong. Fault quarantine discards the health events that accumulated while the breaker was tripped, and starts from the latest. Faults that started during the trip, and are still present, are never quarantined, because health monitors do not report them again. Check those nodes yourself.
+
+```bash
+kubectl patch cm circuit-breaker -n nvsentinel \
+  -p '{"data":{"status":"CLOSED","cursor":"CREATE"}}'
 kubectl rollout restart deploy fault-quarantine -n nvsentinel
 kubectl rollout status deploy fault-quarantine -n nvsentinel
 ```

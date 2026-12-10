@@ -231,12 +231,16 @@ The reset asks you for one decision: the **cursor**. The cursor controls what oc
 
 | Cursor | Effect | Use when |
 |---|---|---|
-| `CREATE` | Discards the accumulated health events and starts from the latest | After a long outage, or when a replay of the backlog can trip the breaker again |
-| `RESUME` (default) | Processes every health event that accumulated while the breaker was tripped | You are confident that the backlog cannot trip the breaker again |
+| `RESUME` (default) | Applies the current state of the health events that accumulated while the breaker was tripped, not their history | After any trip, including a long one |
+| `CREATE` | Discards the accumulated health events and starts from the latest. Faults that started during the trip, and are still present, are never quarantined | Only when you deliberately abandon the backlog, for example because its health events are wrong |
 
-`CREATE` deletes the change stream resume token. After fault quarantine consumes the request, the cursor reverts to `RESUME` automatically. Thus, you never set it back manually.
+On a `RESUME` startup, fault quarantine runs its cold start before it consumes the change stream. The cold start reads the unresolved health events from the datastore, including the ones that accumulated during the trip. It reads the datastore, not the change stream history, so a long trip does not change this. It applies only the health events that no later health event superseded, and marks the superseded ones complete. The change stream replay then skips the health events that the cold start completed. So a fault that recovered during the trip is not replayed, and a fault that is still present is quarantined. For the details, see [cold start](./configuration/fault-quarantine.md#change-stream-resume-token).
 
-Deleting the ConfigMap also resets the breaker. When fault quarantine next starts, it recreates the ConfigMap as `CLOSED`, with the cursor at `RESUME`. Thus, deleting the ConfigMap is equivalent to choosing `RESUME`. It has the same risk of a new trip, but it does not make the choice visible. Prefer the patch.
+Faults that are still present are quarantined, so they count toward the breaker. If they reach its threshold, the breaker trips again during the cold start. Before you reset, check how many nodes still have a fault. If they would reach the threshold, repair them first, or raise the threshold.
+
+`CREATE` deletes the change stream resume token and skips the cold start. Health monitors report a fault once, so after a `CREATE` nothing reports again a fault that started during the trip and is still present. Its node stays schedulable until a monitor reports a new change. After fault quarantine consumes the request, the cursor reverts to `RESUME` automatically. Thus, you never set it back manually.
+
+Deleting the ConfigMap also resets the breaker. When fault quarantine next starts, it recreates the ConfigMap as `CLOSED`, with the cursor at `RESUME`. Thus, deleting the ConfigMap is equivalent to choosing `RESUME`, but it does not make the choice visible. Prefer the patch.
 
 Resetting the breaker does not uncordon anything. It only lets fault quarantine act again. Uncordon recovered nodes as part of the runbook procedure.
 
@@ -273,7 +277,7 @@ Resetting the breaker does not uncordon anything. It only lets fault quarantine 
 - Follow the [runbook](./runbooks/circuit-breaker.md) in this order:
   1. Uncordon the recovered nodes.
   2. Reset the breaker.
-- Do not reset the breaker first. A `RESUME` reset replays the health events that accumulated during the trip. If you reset first, fault quarantine can act on those nodes before you finish the manual cleanup.
+- Do not reset the breaker first. A `RESUME` reset applies the current state of the health events that accumulated during the trip. If you reset first, fault quarantine can act on those nodes before you finish the manual cleanup.
 
 **Q: My single-node test cluster tripped the breaker on the first fault**
 
