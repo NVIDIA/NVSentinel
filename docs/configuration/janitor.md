@@ -107,7 +107,7 @@ janitor:
 
 When `true`, the Janitor mounts a projected ServiceAccount token and sends it to the Janitor Provider for authentication.
 
-The Janitor Provider accepts calls only from the Janitor's ServiceAccount, which it derives from the release namespace and `janitor-provider.janitorServiceAccountName` (default `janitor`). If you set `janitor.serviceAccount.name` or change the generated name with `janitor.fullnameOverride`, set `janitor-provider.janitorServiceAccountName` to the same name. Otherwise the Janitor Provider rejects the Janitor's calls with `PermissionDenied`. See [Janitor Provider configuration](janitor-provider.md#authentication).
+The Janitor Provider accepts calls only from the Janitor's ServiceAccount, which it derives from the release namespace and `janitor-provider.janitorServiceAccountName` (default `janitor`). If you set `janitor.serviceAccount.name` or change the generated name with `janitor.fullnameOverride`, set `janitor-provider.janitorServiceAccountName` to the same name. The chart refuses to render until they agree, because the Janitor Provider would otherwise reject the Janitor's calls with `PermissionDenied`. See [Janitor Provider configuration](janitor-provider.md#authentication).
 
 ### audience
 

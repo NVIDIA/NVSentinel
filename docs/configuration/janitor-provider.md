@@ -81,7 +81,7 @@ janitor-provider:
     allowedUsernames: []
   janitorServiceAccountName: "janitor"
   janitorPodLabels:
-    app.kubernetes.io/name: janitor
+    app.kubernetes.io/component: janitor
 ```
 
 ### enabled
@@ -104,13 +104,13 @@ Each entry must match the username that TokenReview reports exactly. The chart r
 
 The name of the ServiceAccount the Janitor controller runs as, in the release namespace. The chart allows `system:serviceaccount:<release namespace>:<janitorServiceAccountName>`, so a release installed into any namespace allows the right identity. The default is `janitor`.
 
-This must match the Janitor chart: `janitor.serviceAccount.name` when you set it, otherwise the name that chart generates, which is `janitor` unless `janitor.fullnameOverride` changes it. The provider rejects every call from any other identity, so a mismatch stops reboots and terminations. The Janitor logs `PermissionDenied`.
+This must match the Janitor chart: `janitor.serviceAccount.name` when you set it, otherwise the name that chart generates, which is `janitor` unless `janitor.fullnameOverride` changes it. The provider rejects every call from any other identity. To keep a mismatch from stopping reboots and terminations, the chart refuses to render when the two disagree, and the error names the value to set. Listing the Janitor's username in [allowedUsernames](#allowedusernames) also satisfies the check.
 
 The chart refuses to render when this is `default`, which would allow every pod in the namespace that does not name a ServiceAccount.
 
 ### janitorPodLabels
 
-Labels of the Janitor controller's pods. The service-port NetworkPolicy admits only pods with these labels, plus the release's `app.kubernetes.io/instance` label, in the same namespace. A pod in another namespace cannot reach the port. Change this if you set `janitor.nameOverride`. NetworkPolicy is enforced only when your CNI supports it, so the ServiceAccount allowlist is the control that does not depend on the network.
+Labels of the Janitor controller's pods. The service-port NetworkPolicy admits only pods with these labels, plus the release's `app.kubernetes.io/instance` label, in the same namespace. A pod in another namespace cannot reach the port. The Janitor chart sets `app.kubernetes.io/component: janitor` on its pods whatever `janitor.nameOverride` is, so the default needs no change for the bundled Janitor. NetworkPolicy is enforced only when your CNI supports it, so the ServiceAccount allowlist is the control that does not depend on the network.
 
 If a Janitor that this chart does not ship calls the provider, list its ServiceAccount in `allowedUsernames` and admit its pods with your own NetworkPolicy, because `janitorPodLabels` only describes the bundled Janitor's pods.
 

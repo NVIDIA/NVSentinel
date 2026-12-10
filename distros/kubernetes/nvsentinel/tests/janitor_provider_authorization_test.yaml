@@ -170,7 +170,7 @@ tests:
           value:
             - podSelector:
                 matchLabels:
-                  app.kubernetes.io/name: janitor
+                  app.kubernetes.io/component: janitor
                   app.kubernetes.io/instance: nvsentinel
       - equal:
           path: spec.ingress[0].ports[0].port
@@ -192,13 +192,39 @@ tests:
     documentIndex: 0
     set:
       janitor-provider.janitorPodLabels:
-        app.kubernetes.io/name: custom-janitor
+        app.kubernetes.io/component: custom-janitor
     asserts:
       - equal:
           path: spec.ingress[0].from[0].podSelector.matchLabels
           value:
-            app.kubernetes.io/name: custom-janitor
+            app.kubernetes.io/component: custom-janitor
             app.kubernetes.io/instance: nvsentinel
+
+  # The policy selects the janitor by a label that does not depend on nameOverride,
+  # so an existing release that sets it keeps reaching the provider with no change.
+  # The label must be on the pods the janitor actually runs as, and absent from
+  # the Deployment selector, which is immutable.
+  - it: keeps the janitor reachable when janitor.nameOverride is set
+    set:
+      janitor.nameOverride: renamed
+    asserts:
+      - equal:
+          path: spec.ingress[0].from[0].podSelector.matchLabels
+          value:
+            app.kubernetes.io/component: janitor
+            app.kubernetes.io/instance: nvsentinel
+        template: charts/janitor-provider/templates/networkpolicy.yaml
+        documentIndex: 0
+      - equal:
+          path: spec.template.metadata.labels
+          value:
+            app.kubernetes.io/name: renamed
+            app.kubernetes.io/instance: nvsentinel
+            app.kubernetes.io/component: janitor
+        template: charts/janitor/templates/deployment.yaml
+      - notExists:
+          path: spec.selector.matchLabels["app.kubernetes.io/component"]
+        template: charts/janitor/templates/deployment.yaml
 
   - it: leaves the metrics policy open to the scraper
     template: charts/janitor-provider/templates/networkpolicy.yaml

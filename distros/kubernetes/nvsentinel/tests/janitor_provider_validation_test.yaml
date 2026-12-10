@@ -1,0 +1,129 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# janitor-provider allows only the janitor's ServiceAccount, and only the janitor
+# chart knows what that is. Disagreement renders cleanly and then rejects every
+# call at runtime, so the umbrella chart refuses to render instead.
+suite: janitor-provider ServiceAccount validation
+release:
+  name: nvsentinel
+  namespace: nvsentinel
+templates:
+  - templates/janitor-provider-validation.yaml
+  - charts/janitor/templates/serviceaccount.yaml
+  - charts/janitor/templates/deployment.yaml
+  - charts/janitor/templates/configmap.yaml
+set:
+  global.janitorProvider.enabled: true
+  global.janitor.enabled: true
+tests:
+  - it: renders with the defaults
+    template: templates/janitor-provider-validation.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: does not need janitorServiceAccountName when only janitor.nameOverride is set
+    template: templates/janitor-provider-validation.yaml
+    set:
+      janitor.nameOverride: renamed
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: refuses a custom janitor ServiceAccount the provider was not told about
+    template: templates/janitor-provider-validation.yaml
+    set:
+      janitor.serviceAccount.name: custom-janitor
+    asserts:
+      - failedTemplate:
+          errorPattern: 'janitor-provider.janitorServiceAccountName to "custom-janitor"'
+
+  - it: refuses a janitor.fullnameOverride the provider was not told about
+    template: templates/janitor-provider-validation.yaml
+    set:
+      janitor.fullnameOverride: other-name
+    asserts:
+      - failedTemplate:
+          errorPattern: 'The janitor runs as ServiceAccount "other-name"'
+
+  - it: accepts a custom janitor ServiceAccount when the provider is told
+    template: templates/janitor-provider-validation.yaml
+    set:
+      janitor.serviceAccount.name: custom-janitor
+      janitor-provider.janitorServiceAccountName: custom-janitor
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: accepts a custom janitor ServiceAccount listed in allowedUsernames
+    template: templates/janitor-provider-validation.yaml
+    set:
+      janitor.serviceAccount.name: custom-janitor
+      janitor-provider.auth.allowedUsernames:
+        - system:serviceaccount:nvsentinel:custom-janitor
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  # The check re-implements the janitor chart's naming. Pin it to what the janitor
+  # chart really renders, in the cases where the name is generated.
+  - it: matches the janitor chart when the generated name includes the release
+    set:
+      janitor.fullnameOverride: ""
+      janitor-provider.janitorServiceAccountName: nvsentinel-janitor
+    asserts:
+      - equal:
+          path: metadata.name
+          value: nvsentinel-janitor
+        template: charts/janitor/templates/serviceaccount.yaml
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: nvsentinel-janitor
+        template: charts/janitor/templates/deployment.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/janitor-provider-validation.yaml
+
+  - it: matches the janitor chart for an explicit ServiceAccount name
+    set:
+      janitor.serviceAccount.name: custom-janitor
+      janitor-provider.janitorServiceAccountName: custom-janitor
+    asserts:
+      - equal:
+          path: metadata.name
+          value: custom-janitor
+        template: charts/janitor/templates/serviceaccount.yaml
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: custom-janitor
+        template: charts/janitor/templates/deployment.yaml
+
+  - it: checks nothing when authentication is disabled
+    template: templates/janitor-provider-validation.yaml
+    set:
+      janitor.serviceAccount.name: custom-janitor
+      janitor-provider.auth.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: checks nothing when the janitor is not installed
+    template: templates/janitor-provider-validation.yaml
+    set:
+      global.janitor.enabled: false
+      janitor.serviceAccount.name: custom-janitor
+    asserts:
+      - hasDocuments:
+          count: 0

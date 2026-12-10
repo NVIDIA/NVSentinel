@@ -114,14 +114,15 @@ auth:
 # namespace. It must match the janitor chart: janitor.serviceAccount.name when
 # that is set, otherwise the name the janitor chart generates ("janitor" unless
 # janitor.fullnameOverride changes it). The provider rejects every call from
-# any other identity, so a mismatch stops reboots and terminations.
+# any other identity, so the umbrella chart refuses to render when they differ.
 janitorServiceAccountName: "janitor"
 
 # Labels of the janitor controller's pods. Only these pods, in this namespace,
 # can reach the gRPC service port. The release name is added as the
-# app.kubernetes.io/instance label.
+# app.kubernetes.io/instance label. The janitor chart sets this component label
+# on its pods whatever janitor.nameOverride is, so it rarely needs changing.
 janitorPodLabels:
-  app.kubernetes.io/name: janitor
+  app.kubernetes.io/component: janitor
 
 # Cloud Service Provider (CSP) Configuration
 # The janitor-provider module supports multiple cloud providers for node reboot operations
