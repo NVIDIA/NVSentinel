@@ -8,12 +8,14 @@ Status: Proposed.
 [ADR-062](062-fault-quarantine-release-at-session-end.md) keeps quarantine actions in place until the last fault in a session recovers.
 Two gaps remain when fault-quarantine (FQ) creates a native `ValidationRequest`:
 
-- An older request can finish after FQ clears `quarantineHealthEvent` but before LM registers the new request. The older request's release path may see neither hold and uncordon the node.
+- Suppose validation request A is still running when a second fault on the same node recovers and requires validation. FQ creates request B and immediately removes `quarantineHealthEvent` from the Node. B now exists in Kubernetes, but the Node's `validation-session` still lists only A. If A passes before LM registers B, LM sees no quarantine annotation and no other registered request. It may uncordon the node before B has run.
 - FQ can remove a rule label at handoff even though validation still holds the cordon and taints. An external scheduler that uses that label then sees a different state from Kubernetes ([#2523](https://github.com/NVIDIA/NVSentinel/issues/2523)).
 
 ## Decision
 
-Amend the handoff order in ADR-049: FQ clears its quarantine record only after LM registers the **current request** in the Node's `validation-session`. Registration acknowledges responsibility for the hold; it does not mean the node is ready or validation has passed. Keep rule labels through handoff and release configured labels at the same point as configured taints.
+Amend the handoff order in ADR-049: FQ keeps `quarantineHealthEvent` until it sees the current request (B in the example) in the Node's `validation-session`. At that point LM has taken responsibility for keeping the node gated. FQ can clear its quarantine record without waiting for B to pass.
+
+Keep rule labels through handoff and release configured labels at the same point as configured taints.
 
 ```mermaid
 sequenceDiagram
