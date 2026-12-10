@@ -38,6 +38,7 @@ import (
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/informer"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/metrics"
 	"github.com/nvidia/nvsentinel/store-client/api/v1alpha1"
+	"github.com/nvidia/nvsentinel/store-client/pkg/testutils"
 )
 
 // The require.Never scenarios of fault-quarantine in Kubernetes mode (ADR-067). Each scenario first proves that its
@@ -94,8 +95,8 @@ func TestNodeStoreLoop_PassWithNoWork_NeverWritesOrReadsTheNode(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			node := scenarioNode(t, "no-work")
-			reads := &scenarioFaults{path: scenarioNodePath(node)}
-			opts := nodeStoreOptions{TomlConfig: scenarioRules(), Wrap: reads.wrap}
+			reads := &testutils.Faults{Method: http.MethodGet, Path: scenarioNodePath(node)}
+			opts := nodeStoreOptions{TomlConfig: scenarioRules(), Faults: []*testutils.Faults{reads}}
 			s := startNodeStore(t, opts)
 
 			tt.setup(t, s, node)
@@ -111,7 +112,7 @@ func TestNodeStoreLoop_PassWithNoWork_NeverWritesOrReadsTheNode(t *testing.T) {
 				require.False(t, scenarioIsAnnotated(scenarioLiveNode(node)), "a node with no open fault must get no annotation")
 			}
 
-			before, gets := scenarioFootprints(t, s, node), reads.count(http.MethodGet)
+			before, gets := scenarioFootprints(t, s, node), reads.Count(http.MethodGet)
 
 			for range 2 {
 				s.restart(t, opts)
@@ -119,7 +120,7 @@ func TestNodeStoreLoop_PassWithNoWork_NeverWritesOrReadsTheNode(t *testing.T) {
 			}
 
 			scenarioNeverWrites(t, s, before)
-			require.Equal(t, gets, reads.count(http.MethodGet), "a pass with no work must not read the Node live")
+			require.Equal(t, gets, reads.Count(http.MethodGet), "a pass with no work must not read the Node live")
 		})
 	}
 }
@@ -223,8 +224,8 @@ func TestNodeStoreLoop_UncordonOfDatabaseEraQuarantine_NeverCordonsAgain(t *test
 // key and releases the node while the second fault is open.
 func TestNodeStoreLoop_FailedJoin_NeverReleasesWhileTheFaultIsOpen(t *testing.T) {
 	node := scenarioNode(t, "failed-join")
-	patches := &scenarioFaults{path: scenarioNodePath(node)}
-	s := startNodeStore(t, nodeStoreOptions{TomlConfig: scenarioRules(), Wrap: patches.wrap})
+	patches := &testutils.Faults{Method: http.MethodPatch, Path: scenarioNodePath(node)}
+	s := startNodeStore(t, nodeStoreOptions{TomlConfig: scenarioRules(), Faults: []*testutils.Faults{patches}})
 
 	held := scenarioUnhealthy(node)
 	s.apply(t, held)
@@ -232,10 +233,10 @@ func TestNodeStoreLoop_FailedJoin_NeverReleasesWhileTheFaultIsOpen(t *testing.T)
 
 	second := scenarioUnhealthy(node, scenarioEntities(scenarioEntity("GPU", "4"), scenarioEntity("PCI", "0002:00:04")))
 
-	patches.fail.Store(1)
+	patches.Fail.Store(1)
 	s.apply(t, second, scenarioHealthy(node))
 	require.Equal(t, 1, scenarioOpenFaults(t, s, node), "the batch must open the second fault and clear the first")
-	require.Eventually(t, func() bool { return patches.fail.Load() == 0 },
+	require.Eventually(t, func() bool { return patches.Fail.Load() == 0 },
 		statusCheckTimeout, statusCheckPollInterval, "the join must fail once")
 
 	scenarioControl(t, s)
@@ -261,20 +262,20 @@ func TestNodeStoreLoop_FailedJoin_NeverReleasesWhileTheFaultIsOpen(t *testing.T)
 // quarantines the node.
 func TestNodeStoreLoop_FailedStartNodeUpdate_NeverRecordsOrCordons(t *testing.T) {
 	node := scenarioNode(t, "failed-start")
-	patches := &scenarioFaults{path: scenarioNodePath(node)}
-	patches.fail.Store(math.MaxInt32)
+	patches := &testutils.Faults{Method: http.MethodPatch, Path: scenarioNodePath(node)}
+	patches.Fail.Store(math.MaxInt32)
 
-	s := startNodeStore(t, nodeStoreOptions{TomlConfig: scenarioRules(), Wrap: patches.wrap})
+	s := startNodeStore(t, nodeStoreOptions{TomlConfig: scenarioRules(), Faults: []*testutils.Faults{patches}})
 	before := scenarioFootprints(t, s, node)
 
 	s.apply(t, scenarioUnhealthy(node))
-	require.Eventually(t, func() bool { return patches.count(http.MethodPatch) > 0 },
+	require.Eventually(t, func() bool { return patches.Count(http.MethodPatch) > 0 },
 		statusCheckTimeout, statusCheckPollInterval, "the start must try the Node update")
 
 	scenarioControl(t, s)
 	scenarioNeverWrites(t, s, before)
 
-	patches.fail.Store(0)
+	patches.Fail.Store(0)
 	scenarioWaitQuarantined(t, s, node)
 	require.EqualValues(t, 1, s.section(node).Session)
 }
@@ -727,21 +728,21 @@ func TestNodeStoreLoop_EndedBySomeoneElse_CancelsAndNeverQuarantinesUntilARepeat
 // Cancelled and removes its annotations, so the session does not stay active. The cordon of the operator stays.
 func TestNodeStoreLoop_ReCordonBeforeTheRecord_StillCancels(t *testing.T) {
 	node := scenarioNode(t, "re-cordon")
-	writes := &scenarioFaults{path: scenarioStatusPath(node)}
-	s := startNodeStore(t, nodeStoreOptions{TomlConfig: scenarioRules(), Wrap: writes.wrap})
+	writes := &testutils.Faults{Method: http.MethodPatch, Path: scenarioStatusPath(node)}
+	s := startNodeStore(t, nodeStoreOptions{TomlConfig: scenarioRules(), Faults: []*testutils.Faults{writes}})
 
 	s.apply(t, scenarioUnhealthy(node))
 	scenarioWaitQuarantined(t, s, node)
 
-	writes.fail.Store(math.MaxInt32)
-	tries := writes.count(http.MethodPatch)
+	writes.Fail.Store(math.MaxInt32)
+	tries := writes.Count(http.MethodPatch)
 
 	updateTestNode(t.Context(), t, node, uncordonTestNode)
-	require.Eventually(t, func() bool { return writes.count(http.MethodPatch) > tries },
+	require.Eventually(t, func() bool { return writes.Count(http.MethodPatch) > tries },
 		statusCheckTimeout, statusCheckPollInterval, "fault-quarantine must try to record the cancel")
 
 	updateTestNode(t.Context(), t, node, func(n *corev1.Node) { n.Spec.Unschedulable = true })
-	writes.fail.Store(0)
+	writes.Fail.Store(0)
 
 	require.Eventually(t, func() bool {
 		n, section := scenarioLiveNode(node), s.section(node)
@@ -865,12 +866,12 @@ func TestNodeStoreLoop_LateCallbackInAnotherPod_NeverCancelsTheNextSession(t *te
 	node := scenarioNode(t, "two-pods")
 	nodesA, nodesB := &scenarioWatchGate{}, &scenarioWatchGate{}
 	objectsB := &scenarioWatchGate{path: scenarioObjectsPath()}
-	writesB := &scenarioFaults{path: scenarioStatusPath(node)} // the writes of pod B to the NodeHealth object
+	// writesB counts the writes of pod B to the NodeHealth object.
+	writesB := &testutils.Faults{Method: http.MethodPatch, Path: scenarioStatusPath(node)}
 
 	a := startNodeStore(t, nodeStoreOptions{TomlConfig: scenarioRules(), NodeWatch: nodesA.wrap})
 	b := startNodeStore(t, nodeStoreOptions{
-		TomlConfig: scenarioRules(), NodeWatch: nodesB.wrap,
-		Wrap: func(next http.RoundTripper) http.RoundTripper { return writesB.wrap(objectsB.wrap(next)) },
+		TomlConfig: scenarioRules(), NodeWatch: nodesB.wrap, Faults: []*testutils.Faults{writesB}, Wrap: objectsB.wrap,
 	})
 	// The cleanups run in reverse order, so the gates open before the pods stop.
 	t.Cleanup(nodesA.resume)
@@ -914,11 +915,11 @@ func TestNodeStoreLoop_LateCallbackInAnotherPod_NeverCancelsTheNextSession(t *te
 		eventuallyPollInterval, "pod A must start session 2")
 
 	before := scenarioFootprints(t, a, node)
-	writes := writesB.count(http.MethodPatch)
+	writes := writesB.Count(http.MethodPatch)
 
 	// Pod B gets the uncordon of session 1 with a view of session 1. Its cancel write fails on the old version.
 	nodesB.resume()
-	require.Eventually(t, func() bool { return writesB.count(http.MethodPatch) > writes }, eventuallyTimeout,
+	require.Eventually(t, func() bool { return writesB.Count(http.MethodPatch) > writes }, eventuallyTimeout,
 		eventuallyPollInterval, "pod B must try to cancel with its view of session 1")
 	scenarioNeverWrites(t, a, before)
 
@@ -1166,13 +1167,15 @@ func TestNodeStoreLoop_StandingBoundReached_TripsOnlyOnAPassWithWork(t *testing.
 // a later pass records the start from the annotation of dry run.
 func TestNodeStoreLoop_DryRun_NeverCordonsTaintsOrLabels(t *testing.T) {
 	node := scenarioNode(t, "dry-run")
-	writes := &scenarioFaults{path: scenarioStatusPath(node)}
-	writes.fail.Store(1)
+	writes := &testutils.Faults{Method: http.MethodPatch, Path: scenarioStatusPath(node)}
+	writes.Fail.Store(1)
 
-	s := startNodeStore(t, nodeStoreOptions{TomlConfig: scenarioRules(), DryRun: true, Wrap: writes.wrap})
+	s := startNodeStore(t, nodeStoreOptions{
+		TomlConfig: scenarioRules(), DryRun: true, Faults: []*testutils.Faults{writes},
+	})
 
 	s.apply(t, scenarioUnhealthy(node))
-	require.Eventually(t, func() bool { return writes.fail.Load() == 0 },
+	require.Eventually(t, func() bool { return writes.Fail.Load() == 0 },
 		statusCheckTimeout, statusCheckPollInterval, "the first record of the start must fail")
 	require.Eventually(t, func() bool {
 		n, section := scenarioLiveNode(node), s.section(node)
@@ -1307,7 +1310,7 @@ func TestNodeStoreLoop_CreateCursor_ConflictDuringTheSweep_KeepsTheResetCut(t *t
 	scenarioSetBreaker(t, scenarioBreakerName(t), breaker.StateClosed, breaker.CursorModeCreate)
 
 	opened := scenarioUnhealthy(node, scenarioEntities(scenarioEntity("GPU", "4"), scenarioEntity("PCI", "0002:00:04")))
-	writes := &scenarioFaults{path: scenarioStatusPath(node), before: func() {
+	writes := &testutils.Faults{Method: http.MethodPatch, Path: scenarioStatusPath(node), Before: func() {
 		// This runs in fault-quarantine, so it reports an error with t.Errorf.
 		if _, err := s.writer.ApplyHealthEvents(e2eTestContext, s.conn.Add(1), []*protos.HealthEvent{opened}); err != nil {
 			t.Errorf("write the fault that opens during the reset: %v", err)
@@ -1316,11 +1319,11 @@ func TestNodeStoreLoop_CreateCursor_ConflictDuringTheSweep_KeepsTheResetCut(t *t
 	s.restart(t, nodeStoreOptions{
 		TomlConfig: scenarioRules(),
 		Breaker:    &breaker.Config{Window: 5 * time.Minute, TripMaxCordonedNodes: 100},
-		Wrap:       writes.wrap,
+		Faults:     []*testutils.Faults{writes},
 	})
 
 	require.Greater(t, scenarioSeq(t, s, node), cut, "the fault must open during the reset")
-	require.GreaterOrEqual(t, writes.count(http.MethodPatch), 2, "the reset must write again after the conflict")
+	require.GreaterOrEqual(t, writes.Count(http.MethodPatch), 2, "the reset must write again after the conflict")
 
 	section := s.section(node)
 	require.NotNil(t, section, "the reset must write a report-again request")
