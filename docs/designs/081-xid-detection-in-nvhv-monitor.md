@@ -397,6 +397,7 @@ syslog-health-monitor keeps its saved position while its Xid check is off, and w
 ### Negative
 
 - **Event counts differ from syslog-health-monitor:** identical lines in one window are one event, and an NVLink5 line gives two events (code-level and per-subcode).
+- **Actions for Xid 144–150 can differ from syslog-health-monitor's:** syslog-health-monitor finds the exact row of NVIDIA's decode table, from `error_status` and the `intr_info` bit pattern of the node's driver (before R575 or R575 and later). NVHV doesn't match those rows yet. Its code-level check uses NVRM's `Fatal` or `Nonfatal` mark: `Fatal` asks for a GPU reset, `Nonfatal` asks for nothing. Its per-subcode check exists only when every row of that subcode has the same resolution.
 - **The switch is two settings the operator changes together.** If `SysLogsXIDError` stays on, both monitors report every Xid, and either one can start remediation.
 - **A switch leaves the other monitor's conditions and quarantined nodes** until the node-cleanup job handles them, and doesn't carry over its open Xid faults.
 - **Some Xids can go unreported:**
