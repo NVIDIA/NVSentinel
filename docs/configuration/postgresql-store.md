@@ -186,9 +186,12 @@ Then restart the pods that use the Secret:
   for w in $(kubectl get deployments,daemonsets -n nvsentinel -o json | jq -r '.items[]
       | select(any(.spec.template.spec.volumes[]?; .secret.secretName == "postgresql-client-user-tls"))
       | "\(.kind | ascii_downcase)/\(.metadata.name)"'); do
-    kubectl rollout restart "$w" -n nvsentinel && kubectl rollout status "$w" -n nvsentinel --timeout=10m
+    kubectl rollout restart "$w" -n nvsentinel && kubectl rollout status "$w" -n nvsentinel --timeout=10m \
+      || { echo "STOPPED: $w did not finish its rollout"; break; }
   done
   ```
+
+  If the loop prints `STOPPED`, fix that workload and run the loop again before you continue.
 
 If the new certificates have the same CA, the order does not matter.
 
@@ -207,12 +210,13 @@ To switch from cert-manager, first move PostgreSQL and the components to Secrets
    ```bash
    for pair in postgresql-client-cert:postgresql-client-user-tls postgresql-server-cert:postgresql-server-user-tls; do
      src=${pair%%:*}; dst=${pair##*:}
-     kubectl create secret generic $dst -n nvsentinel \
-       --from-file=tls.crt=<(kubectl get secret $src -n nvsentinel -o jsonpath='{.data.tls\.crt}' | base64 -d) \
-       --from-file=tls.key=<(kubectl get secret $src -n nvsentinel -o jsonpath='{.data.tls\.key}' | base64 -d) \
-       --from-file=ca.crt=<(kubectl get secret $src -n nvsentinel -o jsonpath='{.data.ca\.crt}' | base64 -d)
+     kubectl get secret $src -n nvsentinel -o json \
+       | jq --arg n $dst '{apiVersion, kind, type, metadata: {name: $n}, data: (.data | {"tls.crt", "tls.key", "ca.crt"})}' \
+       | kubectl create -n nvsentinel -f -
    done
    ```
+
+   If `kubectl get` fails, `kubectl create` gets no input and fails too, so no empty Secret is created.
 
 2. Give the chart these Secrets, as in step 5 of [Use your own certificates](#use-your-own-certificates). PostgreSQL and the components restart, because they mount different Secrets. They still use the same certificates. Then list the pods that still mount the old Secrets:
 
