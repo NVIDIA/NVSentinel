@@ -58,7 +58,7 @@ Any design must meet these constraints:
 
 ### Possible designs
 
-| Design | 1 Drain | 2 Policy | 3 Signals | 4 Core only | 5 K8s mode | 6 Coordination |
+| Design | Drain | Policy | Signals | Core only | K8s mode | Coordination |
 |---|---|---|---|---|---|---|
 | A. Ordered list of actions in each event (ADR-070) | ✗ | ✗ | ✓ | ✓ | ✓ | ✓ |
 | B. fault-remediation moves to the next action in the same event | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ |
@@ -67,6 +67,8 @@ Any design must meet these constraints:
 | E. Only an external orchestrator, through ExternalRemediationRequest | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ |
 | F. fault-remediation publishes the next step as a new event | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ |
 | G. A controller in lifecycle-manager publishes the next step as a new event | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+
+Every design can meet constraints 7 and 8, so the table leaves them out.
 
 - **A** repeats the policy in every event. **B** runs a full-node repair after the drain of a device repair.
 - **C** changes three modules and the event status schema. fault-quarantine would need the CR and validation results, which it does not track, and the event status is not kept in Kubernetes mode.
