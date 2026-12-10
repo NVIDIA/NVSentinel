@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -341,6 +342,71 @@ func TestNodeHealth_Schema_RejectsMoreThanEightEntities(t *testing.T) {
 
 	err := k8sClient.Update(ctx, nh)
 	assert.True(t, apierrors.IsInvalid(err), "want Invalid, got %v", err)
+}
+
+// The schema bounds each list of status to MaxFaults items. So a section stays far below the size limit of an
+// object, and a write over a bound fails with no change. The rows also prove that the chart CRD has the bounds of
+// the Go types.
+func TestNodeHealth_Schema_BoundsEachStatusList(t *testing.T) {
+	started := metav1.NewMicroTime(time.Now())
+	drain := v1alpha1.DrainRecord{State: v1alpha1.RecordStateRunning, StartedAt: started}
+	remediation := v1alpha1.RemediationRecord{
+		Action: "RESTART_BM", Fault: 1, StartedSeq: 1, State: v1alpha1.RecordStatePending,
+	}
+
+	tests := []struct {
+		name string
+		// status returns a status with n items in the list of the row.
+		status func(n int) v1alpha1.NodeHealthStatus
+	}{
+		{name: "nodeDrainer.drains", status: func(n int) v1alpha1.NodeHealthStatus {
+			return v1alpha1.NodeHealthStatus{NodeDrainer: &v1alpha1.NodeDrainerStatus{
+				Drains: slices.Repeat([]v1alpha1.DrainRecord{drain}, n),
+			}}
+		}},
+		{name: "nodeDrainer.drains.faults", status: func(n int) v1alpha1.NodeHealthStatus {
+			record := drain
+			record.Faults = slices.Repeat([]int64{1}, n)
+
+			return v1alpha1.NodeHealthStatus{NodeDrainer: &v1alpha1.NodeDrainerStatus{
+				Drains: []v1alpha1.DrainRecord{record},
+			}}
+		}},
+		{name: "nodeDrainer.skipped", status: func(n int) v1alpha1.NodeHealthStatus {
+			return v1alpha1.NodeHealthStatus{NodeDrainer: &v1alpha1.NodeDrainerStatus{
+				Skipped: slices.Repeat([]int64{1}, n),
+			}}
+		}},
+		{name: "nodeDrainer.stopped", status: func(n int) v1alpha1.NodeHealthStatus {
+			return v1alpha1.NodeHealthStatus{NodeDrainer: &v1alpha1.NodeDrainerStatus{
+				Stopped: slices.Repeat([]int64{1}, n),
+			}}
+		}},
+		{name: "faultRemediation.remediations", status: func(n int) v1alpha1.NodeHealthStatus {
+			return v1alpha1.NodeHealthStatus{FaultRemediation: &v1alpha1.FaultRemediationStatus{
+				Remediations: slices.Repeat([]v1alpha1.RemediationRecord{remediation}, n),
+			}}
+		}},
+		{name: "faultRemediation.stopped", status: func(n int) v1alpha1.NodeHealthStatus {
+			return v1alpha1.NodeHealthStatus{FaultRemediation: &v1alpha1.FaultRemediationStatus{
+				Stopped: slices.Repeat([]int64{1}, n),
+			}}
+		}},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			nh := newNodeHealth(t, fmt.Sprintf("probe-schema-status-list-%d", i))
+
+			err := k8sClient.Status().Patch(ctx, nh.DeepCopy(), jsonPatch(t,
+				patchOp{Op: "add", Path: "/status", Value: tt.status(v1alpha1.MaxFaults + 1)}))
+			assert.True(t, apierrors.IsInvalid(err), "%d items: want Invalid, got %v", v1alpha1.MaxFaults+1, err)
+
+			require.NoError(t, k8sClient.Status().Patch(ctx, nh.DeepCopy(), jsonPatch(t,
+				patchOp{Op: "add", Path: "/status", Value: tt.status(v1alpha1.MaxFaults)})),
+				"%d items are valid", v1alpha1.MaxFaults)
+		})
+	}
 }
 
 // The schema accepts a time only in the form that metav1.MicroTime parses: an uppercase T, six fraction

@@ -498,7 +498,7 @@ func coveredSeq(
 	var covered datastore.OrderKey
 
 	for _, fault := range v.Faults {
-		if held.Holds(fault.Event, atLeastAsNew(v, fault.Order)) {
+		if held.HoldsOpenFault(v.ID, int64(fault.Order), fault.Event) {
 			covered = max(covered, fault.Order)
 		}
 	}
@@ -664,7 +664,7 @@ func (r *Reconciler) matchActions(
 
 		m := match{event: event, actions: actions}
 		if seq, ok := ownSeq(event.GetId(), v.ID); ok {
-			m.newer = atLeastAsNew(v, seq)
+			m.newer = healthEventsAnnotation.AtLeastAsNew(v.ID, int64(seq))
 		}
 
 		matches = append(matches, m)
@@ -1132,7 +1132,7 @@ func candidatesOf(
 		}
 
 		forced := forceCordons && fault.Event.GetQuarantineOverrides().GetForce()
-		if forced || held == nil || !held.Holds(fault.Event, atLeastAsNew(v, fault.Order)) {
+		if forced || !held.HoldsOpenFault(v.ID, int64(fault.Order), fault.Event) {
 			found = append(found, fault.Event)
 		}
 	}
@@ -1151,15 +1151,6 @@ func (r *Reconciler) forceAddsCordon(node *corev1.Node) bool {
 		common.QuarantineHealthEventIsCordonedAnnotationValueTrue
 
 	return !cordoned && (!r.config.DryRun || dryRunSession)
-}
-
-// atLeastAsNew returns whether an entry of the annotation is an entry of the object of v with a seq at or above seq.
-func atLeastAsNew(v *datastore.NodeView, seq datastore.OrderKey) func(entry *protos.HealthEvent) bool {
-	return func(entry *protos.HealthEvent) bool {
-		entrySeq, ok := ownSeq(entry.GetId(), v.ID)
-
-		return ok && entrySeq >= seq
-	}
 }
 
 // releasable reports whether a key of held has evidence that its fault cleared (ADR-067 step 3).
