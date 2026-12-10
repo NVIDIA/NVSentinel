@@ -12,9 +12,9 @@ When a fault requires quarantine, fault-quarantine (FQ) records it in the Node's
 
 ## Decision
 
-This ADR changes the handoff order in [ADR-049](049-node-validation.md): FQ keeps `quarantineHealthEvent` until LM registers the current `ValidationRequest` in the Node's `validation-session`. FQ then clears its quarantine record but leaves rule labels in place; LM removes matching rule labels at the same release point as configured taints, according to its label removal policy.
+This ADR changes the handoff order in [ADR-049](049-node-validation.md): FQ keeps `quarantineHealthEvent` until LM registers the current `ValidationRequest` in the Node's `validation-session`. FQ then clears its quarantine record. Only rule labels explicitly configured for LM removal are handed off; all others follow existing FQ cleanup behavior.
 
-| Stage | FQ's `quarantineHealthEvent` | Cordon, taints, and rule labels |
+| Stage | FQ's `quarantineHealthEvent` | Cordon, taints, and opted-in rule labels |
 | --- | --- | --- |
 | FQ creates the request; LM has not registered it | FQ keeps the record. | Stay in place. |
 | LM adds this request to the Node's `validation-session` | FQ may clear the record for this recovery. | Stay in place throughout validation. |
@@ -42,13 +42,25 @@ sequenceDiagram
 
 - FQ evaluates validation requirements for the whole quarantine session. A test required by an earlier fault still belongs in the request even if the last fault to recover required no test of its own.
 - LM is the sole writer of the validation session. Register before evaluating readiness: readiness may itself require the quarantine annotation to be absent. FQ must recheck on registration or restart without a second healthy event. If a new fault arrives before cleanup, an acknowledgement for the old recovery must not clear it.
-- LM may remove a rule label only when a `schedulingGate.labels` entry has `remove: true` and the Node still has that exact key and value. Missing or changed labels are left alone. The default empty list authorizes no label removal. Operators using labels as gates must configure release or remove them themselves; use dedicated keys because an identical key/value does not identify its writer.
+- FQ and LM use the same opt-in list: a rule label is handed off only for an exact key/value entry in `schedulingGate.labels` with `remove: true`. With an absent or empty list, FQ cleans up its rule labels as before. At release, LM removes a handed-off label only if the current value still matches. Use dedicated keys: an identical key/value does not identify its writer.
+- Before releasing scheduling gates, LM must check the current Node for FQ quarantine even if the operator omitted `not-under-quarantine` from readiness criteria. Make the release conditional on the Node version checked; on conflict, read it again.
+- If A's tests passed and the only obstacle to release is the quarantine record retained for handoff, LM defers release rather than recording a terminal `Failed/ReleaseBlocked` for A. Reconcile A when the Node changes and recheck all release conditions. Once B is registered and FQ clears the record, A can finish without releasing B's gates. B need not repeat A's tests. This does not turn a failed test or an independent readiness failure into a success.
 - Keep existing release behavior for recoveries that do not request validation. The first implementation targets database-backed FQ with native validation. The [NodeHealth path](067-nodehealth-remediation-without-a-database.md) identifies a quarantine session rather than a database recovery event; how to acknowledge it is a separate implementation decision. Do not require a database event ID there.
+
+## Rationale and alternatives considered
+
+Request creation is too early: Kubernetes can store B before LM sees it. Waiting for B to pass is too late: validation readiness may require FQ's record to be absent. Registration is the point both components can observe without making FQ a second writer of the validation session.
 
 ## Consequences and verification
 
-A delayed or unavailable LM keeps the node gated longer rather than releasing it early. During rollout, use an LM that registers before checking readiness before enabling an FQ that waits for registration; otherwise each may wait for the other.
+A delayed or unavailable LM keeps the node gated longer rather than releasing it early. Upgrade LM before enabling an FQ that waits for registration; otherwise each may wait for the other. For each label being migrated, configure LM to remove it before FQ starts retaining it. Roll back in reverse order so a label is never left without a component responsible for cleanup.
 
 Verify overlapping requests, delayed registration with only one healthy event, restart on either side of registration, and recurrence during cleanup. Verify that a failed validation retains gates, a successful last request removes only configured gates, and changed labels survive. Cover no-validation recovery and existing NodeHealth behavior as regressions.
+
+In particular, let A's tests pass before B registers, with different tests for B. Run once with the default readiness criteria and once without the quarantine criterion: neither run may release early or require operator cleanup after both pass. Repeat with a real failed test to confirm the failure is preserved. On upgrade with no label opt-in, verify that FQ still removes its labels.
+
+## References
+
+- [ADR-049: Node Validation](049-node-validation.md) — only its quarantine handoff order is proposed for replacement.
 
 Implementation discussions: [handoff order (#2593)](https://github.com/NVIDIA/NVSentinel/pull/2593) and [rule labels (#2591)](https://github.com/NVIDIA/NVSentinel/pull/2591).
