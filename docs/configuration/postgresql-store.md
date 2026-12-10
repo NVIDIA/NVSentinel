@@ -180,11 +180,12 @@ Then restart the pods that use the Secret:
   kubectl rollout status statefulset/nvsentinel-postgresql -n nvsentinel
   ```
 
-- For the client Secret, restart every workload that mounts it. With the `OnDelete` update strategy, delete the pods of a DaemonSet instead:
+- For the client Secret, restart every workload that mounts it. The loop skips DaemonSets with the `OnDelete` update strategy, so delete their pods yourself:
 
   ```bash
   for w in $(kubectl get deployments,daemonsets -n nvsentinel -o json | jq -r '.items[]
       | select(any(.spec.template.spec.volumes[]?; .secret.secretName == "postgresql-client-user-tls"))
+      | select(.spec.updateStrategy.type != "OnDelete")
       | "\(.kind | ascii_downcase)/\(.metadata.name)"'); do
     kubectl rollout restart "$w" -n nvsentinel && kubectl rollout status "$w" -n nvsentinel --timeout=10m \
       || { echo "STOPPED: $w did not finish its rollout"; break; }
@@ -214,9 +215,10 @@ To switch from cert-manager, first move PostgreSQL and the components to Secrets
        | jq --arg n $dst '{apiVersion, kind, type, metadata: {name: $n}, data: (.data | {"tls.crt", "tls.key", "ca.crt"})}' \
        | kubectl create -n nvsentinel -f -
    done
+   kubectl get secret postgresql-client-user-tls postgresql-server-user-tls -n nvsentinel
    ```
 
-   If `kubectl get` fails, `kubectl create` gets no input and fails too, so no empty Secret is created.
+   Continue only when the last command lists both Secrets without an error.
 
 2. Give the chart these Secrets, as in step 5 of [Use your own certificates](#use-your-own-certificates). PostgreSQL and the components restart, because they mount different Secrets. They still use the same certificates. Then list the pods that still mount the old Secrets:
 
