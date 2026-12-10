@@ -106,7 +106,7 @@ Choose the appropriate reset mode based on your situation:
 
 #### Option A: Apply the current state of accumulated events (recommended)
 
-Use `cursor: RESUME`, also after a long trip. Set the cursor explicitly: if an earlier `CREATE` reset was interrupted, the cursor can still be `CREATE`, and a patch of the status alone leaves it there. Fault quarantine applies the current state of the health events that accumulated while the breaker was tripped, not their history. Faults that recovered during the trip are not replayed, and faults that are still present are quarantined. The one exception is a trip longer than the MongoDB oplog window when fault quarantine has no cold-start cutoff stored yet. See [Resetting the Circuit Breaker](../circuit-breaker.md#resetting-the-circuit-breaker).
+Use `cursor: RESUME`, also after a long trip. Set the cursor explicitly: if an earlier `CREATE` reset was interrupted, the cursor can still be `CREATE`, and a patch of the status alone leaves it there. Fault quarantine applies the current state of the health events that accumulated while the breaker was tripped, not their history. Faults that recovered during the trip are not replayed, and faults that are still present are quarantined. The one exception is a MongoDB resume token that expired or is invalid while fault quarantine has no cold-start cutoff stored yet. See [Resetting the Circuit Breaker](../circuit-breaker.md#resetting-the-circuit-breaker).
 
 Faults that are still present can trip the breaker again. Before you reset, check how many nodes still have a fault (for example, their node conditions). If they would reach the threshold, repair them first, or raise the threshold (see [Configuration](../circuit-breaker.md#configuration)).
 
@@ -120,6 +120,8 @@ kubectl rollout status deploy fault-quarantine -n nvsentinel
 #### Option B: Discard accumulated events
 
 Use `cursor: CREATE` only when you deliberately abandon the backlog, for example because its health events are wrong. Fault quarantine discards the health events that accumulated while the breaker was tripped, and starts from the latest. Faults that started during the trip, and are still present, are never quarantined, because health monitors do not report them again. Before the reset, find the nodes that still have a fault (for example, from their node conditions), and cordon them yourself. Otherwise workloads keep landing on them.
+
+A manual cordon only stops new scheduling. NVSentinel does not quarantine or remediate the node until its fault is reported again. For a fault from the Kubernetes object monitor, a restart of the monitor alone does not report it again: the monitor keeps the match in the `nvsentinel.nvidia.com/k8s-object-monitor-policy-matches` node annotation, and on startup it checks saved matches only for recovery. After the reset, remove that match's key from the annotation's JSON map (keep the other keys), then restart the monitor. It then reports the fault again.
 
 ```bash
 kubectl patch cm circuit-breaker -n nvsentinel \
