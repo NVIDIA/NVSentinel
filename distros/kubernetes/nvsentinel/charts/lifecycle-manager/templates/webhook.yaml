@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 ---
-{{- if ne .Values.webhook.certProvider "openshift-service-ca" }}
+{{- if include "lifecycle-manager.certManager" . }}
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
@@ -49,12 +49,9 @@ metadata:
   name: {{ include "lifecycle-manager.fullname" . }}-validating-webhook
   labels:
     {{- include "lifecycle-manager.labels" . | nindent 4 }}
-  annotations:
-{{- if eq .Values.webhook.certProvider "openshift-service-ca" }}
-    service.beta.openshift.io/inject-cabundle: "true"
-{{- else }}
-    cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "lifecycle-manager.fullname" . }}-webhook-cert
-{{- end }}
+  {{- with include "lifecycle-manager.webhookCAAnnotations" . | trim }}
+  {{- . | nindent 2 }}
+  {{- end }}
 webhooks:
   - name: vvalidationrequest-v1alpha1.kb.io
     clientConfig:
@@ -63,6 +60,9 @@ webhooks:
         namespace: {{ .Release.Namespace }}
         path: /validate-nvsentinel-nvidia-com-v1alpha1-validationrequest
         port: {{ .Values.webhook.port }}
+      {{- if eq .Values.webhook.certProvider "user-supplied" }}
+      caBundle: {{ include "lifecycle-manager.caBundle" . }}
+      {{- end }}
     rules:
       - apiGroups:
           - nvsentinel.nvidia.com
@@ -86,6 +86,9 @@ webhooks:
         namespace: {{ .Release.Namespace }}
         path: /validate-nvsentinel-dgxc-nvidia-com-v1-maintenancerequest
         port: {{ .Values.webhook.port }}
+      {{- if eq .Values.webhook.certProvider "user-supplied" }}
+      caBundle: {{ include "lifecycle-manager.caBundle" . }}
+      {{- end }}
     rules:
       - apiGroups:
           - nvsentinel.dgxc.nvidia.com
@@ -109,12 +112,9 @@ metadata:
   name: {{ include "lifecycle-manager.fullname" . }}-mutating-webhook
   labels:
     {{- include "lifecycle-manager.labels" . | nindent 4 }}
-  annotations:
-{{- if eq .Values.webhook.certProvider "openshift-service-ca" }}
-    service.beta.openshift.io/inject-cabundle: "true"
-{{- else }}
-    cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "lifecycle-manager.fullname" . }}-webhook-cert
-{{- end }}
+  {{- with include "lifecycle-manager.webhookCAAnnotations" . | trim }}
+  {{- . | nindent 2 }}
+  {{- end }}
 webhooks:
   - name: mmaintenancerequest-v1.kb.io
     clientConfig:
@@ -123,6 +123,9 @@ webhooks:
         namespace: {{ .Release.Namespace }}
         path: /mutate-nvsentinel-dgxc-nvidia-com-v1-maintenancerequest
         port: {{ .Values.webhook.port }}
+      {{- if eq .Values.webhook.certProvider "user-supplied" }}
+      caBundle: {{ include "lifecycle-manager.caBundle" . }}
+      {{- end }}
     rules:
       - apiGroups:
           - nvsentinel.dgxc.nvidia.com

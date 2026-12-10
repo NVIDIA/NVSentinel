@@ -1,0 +1,65 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+suite: SuppressedErrorCodes configuration
+templates:
+  - templates/configmap.yaml
+tests:
+  - it: renders the default list unchanged
+    set:
+      global.platformConnectorAuth.enabled: false
+    asserts:
+      - matchRegex:
+          path: data["config.ini"]
+          pattern: "(?m)^\\s*SuppressedErrorCodes = DCGM_FR_CLOCK_THROTTLE_POWER,DCGM_FR_CLOCKS_EVENT_POWER,DCGM_FR_CLOCK_THROTTLE_THERMAL,DCGM_FR_CLOCKS_EVENT_THERMAL,DCGM_FR_NVLINK_EFFECTIVE_BER_THRESHOLD,DCGM_FR_NVLINK_SYMBOL_BER_THRESHOLD$"
+
+  - it: renders plain entries and severity suffixes in any case
+    set:
+      global.platformConnectorAuth.enabled: false
+      dcgmHealthCheck.suppressedErrorCodes:
+        - DCGM_FR_CLOCKS_EVENT_POWER
+        - DCGM_FR_NVLINK_ERROR_CRITICAL:WARN
+        - DCGM_FR_PCI_REPLAY_RATE:fail
+    asserts:
+      - matchRegex:
+          path: data["config.ini"]
+          pattern: "(?m)^\\s*SuppressedErrorCodes = DCGM_FR_CLOCKS_EVENT_POWER,DCGM_FR_NVLINK_ERROR_CRITICAL:WARN,DCGM_FR_PCI_REPLAY_RATE:fail$"
+
+  - it: renders an empty list
+    set:
+      global.platformConnectorAuth.enabled: false
+      dcgmHealthCheck.suppressedErrorCodes: []
+    asserts:
+      - matchRegex:
+          path: data["config.ini"]
+          pattern: "(?m)^\\s*SuppressedErrorCodes = $"
+
+  - it: rejects an unknown severity
+    set:
+      global.platformConnectorAuth.enabled: false
+      dcgmHealthCheck.suppressedErrorCodes:
+        - DCGM_FR_CLOCKS_EVENT_POWER
+        - DCGM_FR_NVLINK_ERROR_CRITICAL:WRN
+    asserts:
+      - failedTemplate:
+          errorMessage: gpu-health-monitor.dcgmHealthCheck.suppressedErrorCodes entry "DCGM_FR_NVLINK_ERROR_CRITICAL:WRN" is invalid; a severity suffix must be :WARN or :FAIL (any case), as in DCGM_FR_NVLINK_ERROR_CRITICAL:WARN
+
+  - it: rejects a severity without a code
+    set:
+      global.platformConnectorAuth.enabled: false
+      dcgmHealthCheck.suppressedErrorCodes:
+        - ":WARN"
+    asserts:
+      - failedTemplate:
+          errorMessage: gpu-health-monitor.dcgmHealthCheck.suppressedErrorCodes entry ":WARN" is invalid; a severity suffix must be :WARN or :FAIL (any case), as in DCGM_FR_NVLINK_ERROR_CRITICAL:WARN

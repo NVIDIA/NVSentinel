@@ -80,6 +80,26 @@ tests:
             readOnly: true
         template: templates/deployment.yaml
 
+  - it: mounts ca.crt from the user's Secret with certProvider user-supplied
+    templates:
+      - templates/configmap.yaml
+      - templates/deployment.yaml
+    set:
+      publishTo: deployment
+      global.platformConnectorDeployment.tls.certProvider: user-supplied
+      global.platformConnectorDeployment.tls.userSuppliedCert.secretName: my-pc-tls
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: platform-connector-deployment-ca
+            secret:
+              secretName: my-pc-tls
+              items:
+                - key: ca.crt
+                  path: ca.crt
+        template: templates/deployment.yaml
+
   - it: follows a global grpcPort override in the target
     template: templates/configmap.yaml
     set:

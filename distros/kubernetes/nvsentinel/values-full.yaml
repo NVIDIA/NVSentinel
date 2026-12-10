@@ -76,6 +76,11 @@ global:
     tls:
       # "required" or "insecureDevelopmentMode" (development only).
       mode: required
+      # "cert-manager" or "user-supplied". With "user-supplied", create a Secret
+      # with tls.crt, tls.key and ca.crt, and set userSuppliedCert.secretName.
+      certProvider: cert-manager
+      userSuppliedCert:
+        secretName: ""
 
   # DNS domain of the cluster (kubeadm networking.dnsDomain), used wherever the
   # chart builds a service hostname or a certificate DNS name. Change it only on
@@ -267,7 +272,7 @@ global:
     enabled: false
 
   # Lifecycle Manager - manages node validation and maintenance requests
-  # Requires: cert-manager or OpenShift service CA
+  # Requires: cert-manager, OpenShift service CA, or a certificate that you supply
   lifecycleManager:
     enabled: false
 
@@ -569,6 +574,17 @@ lifecycle-manager:
   # Where the MaintenanceRequest controller's health events go: socket or
   # deployment. See docs/configuration/platform-connectors.md.
   publishTo: socket
+
+  webhook:
+    # Certificate provider: "cert-manager", "openshift-service-ca" or "user-supplied"
+    # Use "user-supplied" to use a certificate that you create, without cert-manager
+    certProvider: cert-manager
+    # Used only when certProvider is "user-supplied"
+    userSuppliedCert:
+      # Secret in the release namespace with the keys tls.crt and tls.key
+      secretName: ""
+      # PEM certificate of the CA that signed tls.crt
+      caCert: ""
 
 ################################################################################
 # FAULT-QUARANTINE MODULE CONFIGURATION
@@ -906,12 +922,15 @@ node-drainer:
   # Default: 5 minutes
   notReadyTimeoutMinutes: 5
 
-  # Flag to restrict draining to GPU workloads
-  # If enabled, only pods with the metadata-collector device annotation
-  # (indicating assigned GPU devices) are eligible for draining. Pods without
-  # the annotation are also eligible if a DRA ResourceClaim requests the
-  # gpu.nvidia.com DeviceClass for them
-  # Default: false if not specified
+  # Restrict full drains to the pods that use a device listed in
+  # global.partialRemediationEntityTypes (NVIDIA GPUs by default).
+  # A pod is eligible if it has the dgxc.nvidia.com/devices annotation from the
+  # pod device mapper, or requests one of the devices through a container limit
+  # or a DRA ResourceClaim. Other pods stay on the node.
+  drainOnlyConfiguredDevicePods: false
+
+  # Deprecated: use drainOnlyConfiguredDevicePods. The chart turns the option on when either
+  # value is true.
   drainGPUPods: false
 
   # Pod-label and owner-kind eviction strategies, evaluated in order; the first matching policy wins.
@@ -1445,7 +1464,9 @@ gpu-health-monitor:
     # GPU_TEMP_HW_SLOWDOWN_VIOLATION). Defaults include POWER/THERMAL watch
     # throttling, under both its canonical and deprecated alias names, and the
     # NVLink BER codes that DCGM 4.7.0 removed because they failed healthy GPUs.
-    # Set to [] to report all codes.
+    # Set to [] to report all codes. A native DCGM code can add a severity, as
+    # CODE:WARN or CODE:FAIL, to drop only the health check incidents at that
+    # severity. An entry without a severity drops the code at every severity.
     suppressedErrorCodes:
       - DCGM_FR_CLOCK_THROTTLE_POWER
       - DCGM_FR_CLOCKS_EVENT_POWER
@@ -2319,7 +2340,7 @@ event-exporter:
     failureHandling:
       # Maximum retry attempts for failed event publishing
       # After this many failures, the event is logged and skipped
-      # Recommended: 17 retries = ~30 minutes with exponential backoff
+      # Recommended: 17 retries = ~48 minutes with exponential backoff
       maxRetries: 17
       
       # Initial backoff duration before first retry
