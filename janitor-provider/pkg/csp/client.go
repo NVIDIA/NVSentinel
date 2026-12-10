@@ -31,6 +31,7 @@ import (
 	"github.com/nvidia/nvsentinel/janitor-provider/pkg/csp/lambda"
 	"github.com/nvidia/nvsentinel/janitor-provider/pkg/csp/nebius"
 	"github.com/nvidia/nvsentinel/janitor-provider/pkg/csp/oci"
+	"github.com/nvidia/nvsentinel/janitor-provider/pkg/csp/verda"
 	"github.com/nvidia/nvsentinel/janitor-provider/pkg/model"
 )
 
@@ -43,6 +44,7 @@ const (
 	ProviderNebius  Provider = "nebius"
 	ProviderLambda  Provider = "lambda"
 	ProviderAkamai  Provider = "akamai"
+	ProviderVerda   Provider = "verda"
 	ProviderGeneric Provider = "generic"
 	ProviderLabel   Provider = "label"
 )
@@ -95,6 +97,8 @@ func NewWithProvider(ctx context.Context, provider Provider) (model.CSPClient, e
 		return lambda.NewClientFromEnv(ctx)
 	case ProviderAkamai:
 		return akamai.NewClientFromEnv(ctx)
+	case ProviderVerda:
+		return verda.NewClientFromEnv(ctx)
 	case ProviderGeneric:
 		return generic.NewClient(ctx)
 	case ProviderLabel:
@@ -134,6 +138,8 @@ func GetProviderFromString(providerStr string) (Provider, error) {
 		return ProviderLambda, nil
 	case "akamai":
 		return ProviderAkamai, nil
+	case "verda":
+		return ProviderVerda, nil
 	case "generic":
 		return ProviderGeneric, nil
 	case "label":
