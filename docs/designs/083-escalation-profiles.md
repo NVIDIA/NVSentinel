@@ -117,9 +117,9 @@ lifecycle-manager:
 
 ```mermaid
 flowchart LR
-    R[COMPONENT_RESET<br/>GPU drained] -->|signal 1 or 2| B[RESTART_BM<br/>full drain]
-    B -->|signal 1, 2 or 3| C([CONTACT_SUPPORT<br/>operator])
-    B -.->|or a custom action| E([ExternalRemediationRequest<br/>external system])
+    R[COMPONENT_RESET<br/>GPU drained] -->|CR failed or fault persists| B[RESTART_BM<br/>full drain]
+    B -->|CR failed, fault persists<br/>or validation failed| C([CONTACT_SUPPORT<br/>operator])
+    B -.->|or a custom action| E([ExternalRemediation-<br/>Request<br/>external system])
 ```
 
 - Each tier names an action as `GetEffectiveActionName` returns it. The chart fails if a tier names an action with no `maintenance.actions` entry, except `CONTACT_SUPPORT`, or if two tiers of a profile use the same equivalence group, because they would share one attempt count.
