@@ -60,26 +60,25 @@ Any design must meet these constraints:
 
 | Design | Drain | Policy | Signals | Core only | K8s mode | Coordination |
 |---|---|---|---|---|---|---|
-| A. Ordered list of actions in each event (ADR-070) | ✗ | ✗ | ✓ | ✓ | ✓ | ✓ |
-| B. fault-remediation moves to the next action in the same event | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| C. fault-quarantine picks the step before the drain, in the event status | ✓ | ✓ | ✗ | ✓ | ✗ | ✓ |
-| D. health-events-analyzer rules | ✓ | ✓ | ✗ | ✓ | ✗ | ✓ |
-| E. Only an external orchestrator, through ExternalRemediationRequest | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ |
-| F. fault-remediation publishes the next step as a new event | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ |
-| G. A controller in lifecycle-manager publishes the next step as a new event | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| A. fault-remediation moves to the next action in the same event (ADR-070) | ✗ | ✗ | ✓ | ✓ | ✓ | ✓ |
+| B. fault-quarantine picks the step before the drain, in the event status | ✓ | ✓ | ✗ | ✓ | ✗ | ✓ |
+| C. health-events-analyzer rules | ✓ | ✓ | ✗ | ✓ | ✗ | ✓ |
+| D. Only an external orchestrator, through ExternalRemediationRequest | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ |
+| E. fault-remediation publishes the next step as a new event | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ |
+| F. A controller in lifecycle-manager publishes the next step as a new event | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 
 Every design can meet constraints 7 and 8, so the table leaves them out.
 
-- **A** repeats the policy in every event. **B** runs a full-node repair after the drain of a device repair.
-- **C** changes three modules and the event status schema. fault-quarantine would need the CR and validation results, which it does not track, and the event status is not kept in Kubernetes mode.
-- **D** reads the event store, which Kubernetes mode does not have, and the store does not hold CR or validation results.
-- **E** leaves installs without an external system with no escalation. It stays supported as the last step of a profile.
-- **F** makes fault-remediation feed its own input. It does not watch ValidationRequests or nodes over time, and it would need its own publisher, token and allowlist entry.
-- **G** puts escalation next to the MaintenanceRequest and ValidationRequest controllers. lifecycle-manager already publishes health events, owns ValidationRequests, and watches Nodes.
+- **A** runs a full-node repair after the drain of a device repair. With the list in each event, as ADR-070 planned, it also repeats the policy in every event. A list in configuration fixes the policy, but not the drain.
+- **B** changes three modules and the event status schema. fault-quarantine would need the CR and validation results, which it does not track, and the event status is not kept in Kubernetes mode.
+- **C** reads the event store, which Kubernetes mode does not have, and the store does not hold CR or validation results.
+- **D** leaves installs without an external system with no escalation. It stays supported as the last step of a profile.
+- **E** makes fault-remediation feed its own input. It does not watch ValidationRequests or nodes over time, and it would need its own publisher, token and allowlist entry.
+- **F** puts escalation next to the MaintenanceRequest and ValidationRequest controllers. lifecycle-manager already publishes health events, owns ValidationRequests, and watches Nodes.
 
 ## Decision
 
-Design G. lifecycle-manager gets an escalation controller, off by default.
+Design F. lifecycle-manager gets an escalation controller, off by default.
 
 1. **Profiles are named and live in configuration.** A profile is an ordered list of repairs.
 2. **Rule sets select the profile, and the event can name a default.** Rule sets in the format of [ADR-064](064-node-and-device-selection.md) select by the event and the node, and come first. If none matches, the profile in the event's metadata key `escalationProfile` applies. An override ([ADR-021](021-health-event-property-overrides.md)) can also set it. The event never carries the steps.
@@ -267,7 +266,7 @@ The controller is off by default. The event schema does not change, and the new 
 
 ## Alternatives Considered
 
-Designs A to F in [Possible designs](#possible-designs) are rejected for the reasons given there. One more choice inside design G:
+Designs A to E in [Possible designs](#possible-designs) are rejected for the reasons given there. One more choice inside design F:
 
 ### The profile name in a new `HealthEvent` field
 
