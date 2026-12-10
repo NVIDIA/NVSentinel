@@ -10,7 +10,7 @@ A health event names one action. When that action does not fix the fault, NVSent
 
 ```mermaid
 flowchart LR
-    HM[Health monitor] -->|event: action A| PC[platform-connectors]
+    HM[Health monitor] -->|unhealthy event: action A,<br/>later the healthy event| PC[platform-connectors]
     PC --> Store[(Event store)]
     Store --> FQ[fault-quarantine<br/>cordon]
     Store --> ND[node-drainer<br/>drain for action A]
@@ -18,8 +18,7 @@ flowchart LR
     FR --> CRC[CR controller<br/>for example janitor]
     CRC -->|condition True / False| FR
     FR -->|fault persists after<br/>maxRemediationAttempts| Stop([remediation-failed:<br/>operator takes over])
-    HM -.->|healthy event| FQ
-    FQ -.->|fault cleared, full drain| VR[ValidationRequest<br/>ADR-049]
+    FQ -.->|healthy event clears the fault,<br/>after a full drain| VR[ValidationRequest<br/>ADR-049]
     VR -.->|Failed| Hold([node held for operator])
 ```
 
@@ -170,15 +169,16 @@ If a step has no CR result, for example because a fault-remediation rule set sto
 sequenceDiagram
     participant EC as escalation controller
     participant PC as platform-connectors
+    participant S as Event store or NodeHealth
     participant FQ as fault-quarantine
     participant ND as node-drainer
     participant FR as fault-remediation
     EC->>EC: take the node claim lease, check maxConcurrentNodes
     EC->>PC: event: action of step k+1, agent lifecycle-manager
-    PC->>FQ: via the store or NodeHealth
-    FQ->>FQ: own annotation entry, AlreadyQuarantined or a new session
-    FQ->>ND: drain for the new action
-    ND->>FR: create the CR of step k+1
+    PC->>S: write the event
+    S-->>FQ: read: own annotation entry, AlreadyQuarantined or a new session
+    S-->>ND: read: drain for the new action
+    S-->>FR: read: after the drain, create the CR of step k+1
 ```
 
 **The escalated event** is a copy of the fault's event with these changes:
