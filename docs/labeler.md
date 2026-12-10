@@ -84,6 +84,8 @@ This label shows the major version of DCGM that runs on the node.
 
 GPU Health Monitor runs only on nodes labelled `4.x`. DCGM 3.x is end-of-life, so a node labelled `3.x` runs no GPU Health Monitor pod.
 
+`nvidia-labeler` sets this label only in `operator-service` mode, where it reads the version from the image of the GPU Operator DCGM pod. In `external-hostengine` and `embedded-mode`, there is no DCGM pod to read, so you must label each GPU node yourself. `nvidia-labeler` keeps a valid label that exists, but it never creates one. A node without the label runs no GPU Health Monitor pod, and nothing reports an error. See [DCGM Version Node Label](configuration/gpu-health-monitor.md#dcgm-version-node-label).
+
 ### Driver Installed
 
 **Label**: `nvsentinel.dgxc.nvidia.com/driver.installed`
@@ -145,7 +147,7 @@ The Labeler lets NVSentinel components adapt automatically to different cluster 
 
 ### Automatic Version Detection
 
-The Labeler examines the container images of DCGM and driver pods to get the version information. No manual configuration is necessary.
+The Labeler examines the container images of DCGM and driver pods to get the version information. No manual configuration is necessary, except for the DCGM version label in `external-hostengine` and `embedded-mode`.
 
 ### Informer-Based Architecture
 
