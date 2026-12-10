@@ -47,7 +47,7 @@ helm upgrade --install nvsentinel {chart-path} \
 | Datastore provider | `global.datastore.*` |
 | In-cluster PostgreSQL | `postgresql.*` |
 
-Server TLS and `pg_hba` are under `postgresql.primary.*` (see the example values file). The modules create the schema when they start, so the example sets no init script.
+Server TLS is under `postgresql.tls.*`, and `pg_hba` is under `postgresql.primary.*` (see the example values file). The modules create the schema when they start, so the example sets no init script.
 
 ### The `postgresql` subchart is upstream
 
@@ -60,7 +60,7 @@ The NVSentinel example values file sets these keys:
 | `postgresql.enabled` | Deploys the in-cluster instance. Set `false` for an external or cloud-managed server |
 | `postgresql.auth.database` | The database that the modules connect to. Must match `global.datastore.connection.database` |
 | `postgresql.auth.postgresPassword` | Password for the `postgres` user. Supply it through `auth.existingSecret`, not in values. Refer to [Secrets](#secrets) below |
-| `postgresql.primary.tls.*` | Server certificate, key and CA, and the Secret that holds them |
+| `postgresql.tls.*` | Server certificate, key and CA, and the Secret that holds them |
 | `postgresql.primary.pgHbaConfiguration` | Client authentication rules. These rules enforce certificate authentication |
 
 The upstream chart also offers other features, such as replication, backups, resource presets, `ldap`, `audit` and network policy. These features are available and unmodified. But NVSentinel does not test them, and the NVSentinel version does not pin your use of them.
@@ -115,7 +115,7 @@ global:
       clientCertSecretName: "" # your client Secret
 ```
 
-- Empty (default): the chart creates a CA, the server Secret `postgresql-server-cert` and the client Secret `postgresql-client-cert` with cert-manager.
+- Empty (default): the chart creates a CA, the server Secret `postgresql-server-cert` and the client Secret `postgresql-client-cert` with cert-manager. It creates them only when `global.clusterType` is `standalone` or `mgmt`.
 - Set: you create the Secrets. The chart creates no cert-manager objects for PostgreSQL. Other NVSentinel components can still need cert-manager. MongoDB x509 authentication uses the same value for its client Secret.
 
 The components and the in-cluster PostgreSQL copy the certificates when their pods start. A running pod does not see a change to a Secret. After you change a Secret, restart the pods that use it.
@@ -200,7 +200,7 @@ If they have a different CA, keep both CAs trusted during the change, so that th
 
 1. Put both the old and the new CA in `ca.crt` of the client Secret, and of the server Secret for the in-cluster PostgreSQL. For an external server, its owner makes it trust both CAs for client certificates. Keep the old certificates and keys. Restart PostgreSQL, then the components.
 2. Put the new certificates and keys in the Secrets, and keep both CAs. Restart PostgreSQL, then the components.
-3. Put only the new CA in `ca.crt`. Restart PostgreSQL, then the components.
+3. Put only the new CA in `ca.crt`. For an external server, also keep the CA that verifies its certificate in `ca.crt` of the client Secret. Restart PostgreSQL, then the components.
 
 ### Switch an existing install from cert-manager
 
@@ -225,6 +225,7 @@ To switch from cert-manager, first move PostgreSQL and the components to Secrets
    ```bash
    kubectl get pods -n nvsentinel -o json | jq -r '.items[]
      | select(.status.phase != "Failed" and .status.phase != "Succeeded")
+     | select(.metadata.deletionTimestamp == null)
      | select(any(.spec.volumes[]?; .secret.secretName == "postgresql-client-cert" or .secret.secretName == "postgresql-server-cert"))
      | .metadata.name'
    ```
