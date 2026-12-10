@@ -420,6 +420,7 @@ These stay with syslog-health-monitor. A cluster that needs them keeps syslog-he
 - **L3. health-events-analyzer's Xid rules:** they match only `checkName == 'SysLogsXIDError'`, so they don't see `NVHVXIDError`. And grouped lines mean rules that count occurrences within a burst (`XIDErrorSoloNoBurst`, the repeated-Xid rules) would see fewer. A cluster that relies on them keeps syslog-health-monitor's Xid check.
 - **L4. GPU fallen off the bus:** syslog-health-monitor's `SysLogsGPUFallenOff` check reports a GPU that is no longer reachable. NVHV's Xid checks don't cover it, so it stays with syslog-health-monitor.
 - **L5. NIC driver errors:** syslog-health-monitor's `SysLogsNICDriverError` check reports NIC driver errors, such as mlx5 TX/RX timeouts. NVHV has no NIC driver checks, so it stays with syslog-health-monitor.
+- **L6. GPUs that NVHV doesn't recognize:** NVHV's Xid checks cover only the A100, H100, H200, B200, B300, GB200, GB300 and VR GPUs. On any other GPU, for example L40, NVHV reports the GPU architecture as unknown and skips every Xid check, so the monitor publishes no Xid event for it. syslog-health-monitor reports Xids on every GPU. So a cluster that has such GPUs keeps Xid detection in syslog-health-monitor.
 
 ## Notes
 
