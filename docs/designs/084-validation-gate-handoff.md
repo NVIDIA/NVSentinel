@@ -53,7 +53,11 @@ Request creation is too early: Kubernetes can store B before LM sees it. Waiting
 
 ## Consequences and verification
 
-A delayed or unavailable LM keeps the node gated longer rather than releasing it early. Upgrade LM before enabling an FQ that waits for registration; otherwise each may wait for the other. For each label being migrated, configure LM to remove it before FQ starts retaining it. Roll back in reverse order so a label is never left without a component responsible for cleanup.
+**Open question: A is still running.** The default readiness check tests whether `quarantineHealthEvent` is present, not why it is present. With zero retries, LM fails A's running attempt both for an active fault and for a recovered fault whose record FQ retains while B awaits registration. Creating B does not change that check, and B's existence alone does not rule out a new fault. The release deferral above applies after tests pass; it does not resolve this earlier failure. Before changing running-attempt semantics, establish how LM can distinguish these cases without masking an active fault. Until then, keep the existing readiness check.
+
+A delayed or unavailable LM keeps the node gated longer rather than releasing it early. Upgrade LM before enabling an FQ that waits for registration; otherwise each may wait for the other. For each label being migrated, configure LM to remove it before FQ starts retaining it.
+
+To roll back, stop new label handoffs first. Keep the current LM and its removal configuration until outstanding validations have released their handed-off labels. Check the affected Nodes as well as the requests: a completed request alone is not proof that its label was removed. If a validation failed or another hold remains, keep the label and do not downgrade its cleanup owner until the hold is resolved.
 
 Verify overlapping requests, delayed registration with only one healthy event, restart on either side of registration, and recurrence during cleanup. Verify that a failed validation retains gates, a successful last request removes only configured gates, and changed labels survive. Cover no-validation recovery and existing NodeHealth behavior as regressions.
 
