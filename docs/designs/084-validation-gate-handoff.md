@@ -57,7 +57,10 @@ Request creation is too early: Kubernetes can store B before LM sees it. Waiting
 
 A delayed or unavailable LM keeps the node gated longer rather than releasing it early. Upgrade LM before enabling an FQ that waits for registration; otherwise each may wait for the other. For each label being migrated, configure LM to remove it before FQ starts retaining it.
 
-To roll back, stop new label handoffs first. Keep the current LM and its removal configuration until outstanding validations have released their handed-off labels. Check the affected Nodes as well as the requests: a completed request alone is not proof that its label was removed. If a validation failed or another hold remains, keep the label and do not downgrade its cleanup owner until the hold is resolved.
+Roll back in two stages. Stop starting new handoffs while leaving both controllers running to finish those already in progress.
+
+1. **Before downgrading FQ**, list Nodes with `quarantineHealthEvent`. For each recovered fault awaiting handoff, identify the request for that recovery and check the Node's `validation-session`. Let LM register the request and FQ reconcile it; verify on the Node that FQ cleared the record for that recovery. Do not rely on the older FQ replaying the healthy event. Leave active faults quarantined. If a record cannot be distinguished from an active fault or cannot be matched to its request, pause the downgrade rather than deleting the annotation.
+2. **Before downgrading LM**, keep its label-removal configuration in place and check the affected Nodes. A completed request alone does not prove that LM removed its handed-off labels. If validation failed or another hold remains, keep the labels and their cleanup owner until the hold is resolved.
 
 Verify overlapping requests, delayed registration with only one healthy event, restart on either side of registration, and recurrence during cleanup. Verify that a failed validation retains gates, a successful last request removes only configured gates, and changed labels survive. Cover no-validation recovery and existing NodeHealth behavior as regressions.
 
