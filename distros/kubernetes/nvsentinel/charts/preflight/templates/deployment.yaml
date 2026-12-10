@@ -77,14 +77,14 @@ spec:
       volumes:
         - name: tls-certs
           secret:
-            secretName: {{ include "preflight.certSecretName" . }}
+            secretName: {{ include "preflight.certSecretName" . | quote }}
         - name: config
           configMap:
             name: {{ include "preflight.fullname" . }}
         {{- if include "preflight.publish.caCopy" . }}
         - name: platform-connector-deployment-ca
           secret:
-            secretName: platform-connector-deployment-grpc-cert
+            secretName: {{ include "preflight.publish.caSecretName" . | quote }}
             items:
               - key: ca.crt
                 path: ca.crt

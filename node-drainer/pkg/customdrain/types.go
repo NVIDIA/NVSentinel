@@ -16,12 +16,15 @@ package customdrain
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 )
 
 const NodeNameLabelKey = "nvsentinel.nvidia.com/node-name"
 
+// TemplateData holds the values that the drain template renders. EventID is the record ID of the health event, and
+// HealthEvent.Id holds the same value.
 type TemplateData struct {
 	HealthEvent *protos.HealthEvent
 	EventID     string
@@ -30,4 +33,15 @@ type TemplateData struct {
 
 func GenerateCRName(nodeName, eventID string) string {
 	return fmt.Sprintf("drain-%s-%s", nodeName, eventID)
+}
+
+// EventIDOf returns the event ID that GenerateCRName put into crName, a custom drain of the node. It is false when
+// crName does not start with the prefix that GenerateCRName gives the node, or has no event ID.
+func EventIDOf(nodeName, crName string) (string, bool) {
+	eventID, ok := strings.CutPrefix(crName, GenerateCRName(nodeName, ""))
+	if !ok || eventID == "" {
+		return "", false
+	}
+
+	return eventID, true
 }

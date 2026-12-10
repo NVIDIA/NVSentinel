@@ -191,9 +191,79 @@ template names are global; this chart also renders standalone. Keep them in step
 {{- if and (include "lifecycle-manager.publish.enabled" .) (eq (include "lifecycle-manager.publish.tlsMode" .) "required") -}}
 - name: platform-connector-deployment-ca
   secret:
-    secretName: platform-connector-deployment-grpc-cert
+    secretName: {{ include "lifecycle-manager.publish.caSecretName" . | quote }}
     items:
       - key: ca.crt
         path: ca.crt
+{{- end -}}
+{{- end -}}
+
+{{/*
+Name of the Secret that holds the webhook certificate. cert-manager and the
+OpenShift service CA write it to <fullname>-webhook-cert. With user-supplied,
+the user creates the Secret and gives its name.
+*/}}
+{{- define "lifecycle-manager.webhookCertSecretName" -}}
+{{- if eq .Values.webhook.certProvider "user-supplied" -}}
+{{ required "webhook.userSuppliedCert.secretName is required when webhook.certProvider is user-supplied" .Values.webhook.userSuppliedCert.secretName }}
+{{- else -}}
+{{ include "lifecycle-manager.fullname" . }}-webhook-cert
+{{- end -}}
+{{- end }}
+
+{{/*
+Renders "true" when cert-manager issues the certificates. Every value other
+than openshift-service-ca and user-supplied means cert-manager, as before
+user-supplied existed, so a release with an unset or unknown value renders the
+same objects as before.
+*/}}
+{{- define "lifecycle-manager.certManager" -}}
+{{- if not (has .Values.webhook.certProvider (list "openshift-service-ca" "user-supplied")) }}true{{ end -}}
+{{- end }}
+
+{{/*
+Base64 CA bundle for the webhook configurations, from the user-supplied PEM CA.
+*/}}
+{{- define "lifecycle-manager.caBundle" -}}
+{{- $ca := required "webhook.userSuppliedCert.caCert is required when webhook.certProvider is user-supplied" .Values.webhook.userSuppliedCert.caCert -}}
+{{- if not (contains "-----BEGIN CERTIFICATE-----" $ca) -}}
+{{- fail "webhook.userSuppliedCert.caCert must be the PEM certificate of the CA, not base64 encoded" -}}
+{{- end -}}
+{{- if contains "PRIVATE KEY-----" $ca -}}
+{{- fail "webhook.userSuppliedCert.caCert must hold only CA certificates, not a private key" -}}
+{{- end -}}
+{{- $ca | b64enc -}}
+{{- end }}
+
+{{/*
+Annotations that make cert-manager or the OpenShift service CA inject the CA
+bundle into a webhook configuration. With user-supplied, the chart sets the
+CA bundle itself and renders no annotations.
+*/}}
+{{- define "lifecycle-manager.webhookCAAnnotations" -}}
+{{- if eq .Values.webhook.certProvider "openshift-service-ca" }}
+annotations:
+  service.beta.openshift.io/inject-cabundle: "true"
+{{- else if include "lifecycle-manager.certManager" . }}
+annotations:
+  cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "lifecycle-manager.fullname" . }}-webhook-cert
+{{- end }}
+{{- end }}
+
+{{/*
+Secret with the CA of the deployment platform connector in ca.crt: the Secret
+that cert-manager writes, or the user's Secret when
+global.platformConnectorDeployment.tls.certProvider is user-supplied. A copy of
+nvsentinel.pcDeployment.certSecretName in the umbrella chart; keep them in step.
+*/}}
+{{- define "lifecycle-manager.publish.caSecretName" -}}
+{{- $tls := (((.Values.global).platformConnectorDeployment).tls) | default dict -}}
+{{- $provider := $tls.certProvider | default "cert-manager" -}}
+{{- if eq $provider "user-supplied" -}}
+{{- required "global.platformConnectorDeployment.tls.userSuppliedCert.secretName is required when global.platformConnectorDeployment.tls.certProvider is user-supplied" (($tls.userSuppliedCert).secretName) -}}
+{{- else if eq $provider "cert-manager" -}}
+platform-connector-deployment-grpc-cert
+{{- else -}}
+{{- fail (printf "global.platformConnectorDeployment.tls.certProvider must be \"cert-manager\" or \"user-supplied\", got %q." $provider) -}}
 {{- end -}}
 {{- end -}}

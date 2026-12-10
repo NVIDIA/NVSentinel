@@ -46,6 +46,10 @@ class DCGMWatcherConfig:
     thermal_margin_enabled: bool = False
     dcgm_mode: str = "remote"
     suppressed_error_codes: frozenset[str] | None = None
+    # (error code, severity) pairs from SuppressedErrorCodes entries with a
+    # severity suffix, for example DCGM_FR_NVLINK_ERROR_CRITICAL:WARN. Only
+    # health check incidents carry a severity, so field watches ignore these.
+    suppressed_error_code_severities: frozenset[tuple[str, HealthStatus]] | None = None
     suppress_unbridged_pcie_nvlink_down: bool = False
     probe_deadline_seconds: float = 0.0
     thermal_margin_min_consecutive_polls: int = 1
@@ -92,6 +96,18 @@ class FieldDetails:
     value: str
 
 
+@dataclasses.dataclass(frozen=True)
+class GpuIdentity:
+    """The identity and slot of a GPU in the current boot, as DCGM reports them.
+
+    An empty value means DCGM did not report it.
+    """
+
+    uuid: str
+    # PCI address in the format of the GPU metadata file: a 4-digit domain, lowercase.
+    pci: str
+
+
 class CallbackInterface(abc.ABC):
     def close(self) -> None:
         """Releases what the processor holds; called once at shutdown. A no-op by default."""
@@ -102,7 +118,13 @@ class CallbackInterface(abc.ABC):
         health_details: dict[str, HealthDetails],
         gpu_ids: list[int],
         switch_ids: list[int] | None = None,
+        gpu_identities: dict[int, GpuIdentity] | None = None,
     ) -> None:
+        """Called after each DCGM health poll.
+
+        gpu_identities maps each GPU id to its identity from DCGM. None means
+        DCGM cannot report GPU identities, for example an older hostengine.
+        """
         pass
 
     @abc.abstractmethod

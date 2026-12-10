@@ -82,6 +82,14 @@ The GPU Health Monitor uses NVIDIA Data Center GPU Manager (DCGM) to monitor GPU
 
 The GPU Health Monitor keeps a cache for each entity, which tracks the issues that it reported. This cache prevents duplicate health events in one boot session.
 
+### Moved and Replaced GPUs
+
+The GPU Health Monitor keeps an inventory of the GPUs it saw, in `/var/lib/nvsentinel/gpu-health-monitor` on the node, so that the inventory survives a reboot. Each GPU is tracked by its UUID, with its GPU index and PCI address as its slot.
+
+After a reboot, a GPU can come back at another GPU index, or a new GPU can replace it in the same slot. The faults of the old GPU name entities that the monitor no longer reports, so its normal healthy events do not clear them. On its first poll after a start, the monitor reports the current state of each GPU. Then, for each GPU that moved or that a new GPU replaced, it sends a healthy event for each check with the entities it reported for that GPU before. A GPU that is missing, with no new GPU in its slot, gets nothing, so its fault stays until a new GPU takes its slot or an operator clears it.
+
+The monitor writes the new inventory only after the platform connector accepted these health events. On the first start, the monitor has no inventory, so it cannot detect a GPU that was replaced before that start.
+
 ### Categorized Health Events
 
 The GPU Health Monitor maps the result of each DCGM health check to a fatal or a non-fatal health event. A health event is fatal when the recommended action for its DCGM error code is not `NONE`. NVSentinel uses this classification to select the level of response.

@@ -17,6 +17,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -28,12 +29,27 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	cspv1alpha1 "github.com/nvidia/nvsentinel/api/gen/go/csp/v1alpha1"
 	janitordgxcnvidiacomv1alpha1 "github.com/nvidia/nvsentinel/janitor/api/v1alpha1"
 	"github.com/nvidia/nvsentinel/janitor/pkg/config"
 	"github.com/nvidia/nvsentinel/commons/pkg/distributedlock"
 )
+
+// terminateNodeListCounter counts the TerminateNode lists that go through it.
+type terminateNodeListCounter struct {
+	client.Client
+	lists *atomic.Int32
+}
+
+func (c terminateNodeListCounter) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*janitordgxcnvidiacomv1alpha1.TerminateNodeList); ok {
+		c.lists.Add(1)
+	}
+
+	return c.Client.List(ctx, list, opts...)
+}
 
 var _ = Describe("TerminateNodeReconciler", func() {
 	const (
@@ -152,15 +168,24 @@ var _ = Describe("TerminateNodeReconciler", func() {
 			Expect(signalSent.Status).To(Equal(metav1.ConditionFalse))
 			Expect(signalSent.Reason).To(Equal("NodeInService"))
 			Expect(completionTime).NotTo(BeNil())
+
+			// fault-remediation reads NodeTerminated, so it must report the refusal too
+			nodeTerminated := fetchNodeTerminatedCondition(crName)
+			Expect(nodeTerminated.Status).To(Equal(metav1.ConditionFalse))
+			Expect(nodeTerminated.Reason).To(Equal("NodeInService"))
 		})
 
 		It("Should terminate a cordoned node", func() {
 			node.Spec.Unschedulable = true
 			Expect(k8sClient.Update(ctx, node)).To(Succeed())
 
-			signalSent, _ := reconcileOnce()
+			signalSent, completionTime := reconcileOnce()
 			Expect(signalSent).NotTo(BeNil())
 			Expect(signalSent.Status).To(Equal(metav1.ConditionTrue))
+
+			// The termination is in progress: the request is not complete and not failed
+			Expect(completionTime).To(BeNil())
+			Expect(fetchNodeTerminatedCondition(crName).Status).To(Equal(metav1.ConditionUnknown))
 		})
 
 		It("Should terminate a node that NVSentinel quarantined without a cordon", func() {
@@ -281,6 +306,199 @@ var _ = Describe("TerminateNodeReconciler", func() {
 				return false
 			}, timeout, interval).Should(BeTrue())
 
+			// fault-remediation reads NodeTerminated, so it must report the failure too
+			nodeTerminated := fetchNodeTerminatedCondition(crName)
+			Expect(nodeTerminated.Status).To(Equal(metav1.ConditionFalse))
+			Expect(nodeTerminated.Reason).To(Equal("Failed"))
+		})
+	})
+
+	Context("When the terminate rate limit is reached", func() {
+		var secondCRName string
+
+		signalSent := func(name string) *metav1.Condition {
+			var tn janitordgxcnvidiacomv1alpha1.TerminateNode
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name}, &tn)).To(Succeed())
+
+			return meta.FindStatusCondition(tn.Status.Conditions, janitordgxcnvidiacomv1alpha1.TerminateNodeConditionSignalSent)
+		}
+
+		reconcileToSignal := func(name string) {
+			Eventually(func() metav1.ConditionStatus {
+				_, err := reconciler.Reconcile(ctx, ctrl.Request{Name: name})
+				Expect(err).NotTo(HaveOccurred())
+
+				if condition := signalSent(name); condition != nil {
+					return condition.Status
+				}
+
+				return metav1.ConditionUnknown
+			}, timeout, interval).Should(Equal(metav1.ConditionTrue))
+		}
+
+		BeforeEach(func() {
+			secondNodeName := nodeName + "-second"
+			secondCRName = crName + "-second"
+			Expect(k8sClient.Create(ctx, &corev1.Node{
+				Name:   secondNodeName,
+				Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
+			})).To(Succeed())
+			Expect(k8sClient.Create(ctx, &janitordgxcnvidiacomv1alpha1.TerminateNode{
+				Name: secondCRName,
+				Spec: janitordgxcnvidiacomv1alpha1.TerminateNodeSpec{NodeName: secondNodeName},
+			})).To(Succeed())
+		})
+
+		It("Should send the first terminate signal and hold the next one without failing it", func() {
+			// Other specs leave sent TerminateNodes behind: allow exactly one more signal.
+			recorded, err := reconciler.recentTerminateSignals(ctx, time.Now().Add(-time.Hour))
+			Expect(err).NotTo(HaveOccurred())
+			reconciler.Config.RateLimit = config.TerminateRateLimitConfig{MaxTerminations: len(recorded) + 1, Window: time.Hour}
+
+			reconcileToSignal(crName)
+
+			result, err := reconciler.Reconcile(ctx, ctrl.Request{Name: secondCRName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(BeNumerically(">", 50*time.Minute))
+
+			var held janitordgxcnvidiacomv1alpha1.TerminateNode
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: secondCRName}, &held)).To(Succeed())
+			condition := meta.FindStatusCondition(held.Status.Conditions, janitordgxcnvidiacomv1alpha1.TerminateNodeConditionSignalSent)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Status).To(Equal(metav1.ConditionUnknown))
+			Expect(condition.Reason).To(Equal(conditionReasonRateLimited))
+			Expect(held.Status.CompletionTime).To(BeNil(), "a held request has not failed")
+			checkStatusConditions(held.Status.Conditions)
+		})
+
+		It("Should list the TerminateNodes once, from the API server, when the limit is first used", func() {
+			recorded, err := reconciler.recentTerminateSignals(ctx, time.Now().Add(-time.Hour))
+			Expect(err).NotTo(HaveOccurred())
+			reconciler.Config.RateLimit = config.TerminateRateLimitConfig{MaxTerminations: len(recorded) + 1, Window: time.Hour}
+
+			var apiReaderLists, cachedLists atomic.Int32
+
+			reconciler.APIReader = terminateNodeListCounter{Client: k8sClient, lists: &apiReaderLists}
+			reconciler.Client = terminateNodeListCounter{Client: k8sClient, lists: &cachedLists}
+
+			reconcileToSignal(crName)
+
+			for range 3 {
+				_, err := reconciler.Reconcile(ctx, ctrl.Request{Name: secondCRName})
+				Expect(err).NotTo(HaveOccurred())
+			}
+
+			Expect(signalSent(secondCRName).Reason).To(Equal(conditionReasonRateLimited))
+			Expect(apiReaderLists.Load()).To(Equal(int32(1)), "the limit is seeded once, then counts in memory")
+			Expect(cachedLists.Load()).To(BeZero(), "the seed reads the API server, not the cache")
+		})
+
+		It("Should count a TerminateNode recreated under the same name as a new request", func() {
+			recorded, err := reconciler.recentTerminateSignals(ctx, time.Now().Add(-time.Hour))
+			Expect(err).NotTo(HaveOccurred())
+			reconciler.Config.RateLimit = config.TerminateRateLimitConfig{MaxTerminations: len(recorded) + 1, Window: time.Hour}
+
+			reconcileToSignal(crName)
+
+			// The request is deleted, and a new one under the same name asks to terminate another node.
+			var first janitordgxcnvidiacomv1alpha1.TerminateNode
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: crName}, &first)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, &first)).To(Succeed())
+			Eventually(func() bool {
+				err := k8sClient.Get(ctx, types.NamespacedName{Name: crName}, &janitordgxcnvidiacomv1alpha1.TerminateNode{})
+				return apierrors.IsNotFound(err)
+			}, timeout, interval).Should(BeTrue())
+			Expect(k8sClient.Create(ctx, &janitordgxcnvidiacomv1alpha1.TerminateNode{
+				Name: crName,
+				Spec: janitordgxcnvidiacomv1alpha1.TerminateNodeSpec{NodeName: nodeName + "-second"},
+			})).To(Succeed())
+
+			result, err := reconciler.Reconcile(ctx, ctrl.Request{Name: crName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(BeNumerically(">", 50*time.Minute))
+			Expect(signalSent(crName).Reason).To(Equal(conditionReasonRateLimited),
+				"the deleted request's signal still counts, and the new object takes its own slot")
+		})
+
+		It("Should send the held terminate signal once the first one leaves the window", func() {
+			const window = 3 * time.Second
+
+			// Start from a quiet window, so that only this spec's signals count.
+			Eventually(func() int {
+				recorded, err := reconciler.recentTerminateSignals(ctx, time.Now().Add(-window))
+				Expect(err).NotTo(HaveOccurred())
+
+				return len(recorded)
+			}, timeout, interval).Should(BeZero())
+			reconciler.Config.RateLimit = config.TerminateRateLimitConfig{MaxTerminations: 1, Window: window}
+
+			reconcileToSignal(crName)
+
+			result, err := reconciler.Reconcile(ctx, ctrl.Request{Name: secondCRName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+			Expect(signalSent(secondCRName).Reason).To(Equal(conditionReasonRateLimited))
+
+			time.Sleep(result.RequeueAfter)
+			reconcileToSignal(secondCRName)
+		})
+	})
+
+	Context("When a terminate signal was sent after the request waited", func() {
+		backdate := func(startedAgo, sentAgo time.Duration) {
+			var tn janitordgxcnvidiacomv1alpha1.TerminateNode
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: crName}, &tn)).To(Succeed())
+
+			tn.Status.StartTime = &metav1.Time{Time: time.Now().Add(-startedAgo)}
+			for i := range tn.Status.Conditions {
+				if tn.Status.Conditions[i].Type == janitordgxcnvidiacomv1alpha1.TerminateNodeConditionSignalSent {
+					tn.Status.Conditions[i].LastTransitionTime = metav1.Time{Time: time.Now().Add(-sentAgo)}
+				}
+			}
+
+			Expect(k8sClient.Status().Update(ctx, &tn)).To(Succeed())
+		}
+
+		sendSignal := func() {
+			Eventually(func() bool {
+				_, err := reconciler.Reconcile(ctx, ctrl.Request{Name: crName})
+				Expect(err).NotTo(HaveOccurred())
+
+				var tn janitordgxcnvidiacomv1alpha1.TerminateNode
+				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: crName}, &tn)).To(Succeed())
+
+				return tn.IsTerminateInProgress()
+			}, timeout, interval).Should(BeTrue())
+		}
+
+		It("Should time the terminate from the signal, not from the start of the request", func() {
+			reconciler.Config.Timeout = 30 * time.Minute
+			sendSignal()
+			backdate(2*time.Hour, time.Minute)
+
+			result, err := reconciler.Reconcile(ctx, ctrl.Request{Name: crName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(30 * time.Second))
+
+			var tn janitordgxcnvidiacomv1alpha1.TerminateNode
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: crName}, &tn)).To(Succeed())
+			Expect(tn.Status.CompletionTime).To(BeNil(), "the signal is a minute old, within the timeout")
+		})
+
+		It("Should time out a terminate whose signal is older than the timeout", func() {
+			reconciler.Config.Timeout = 30 * time.Minute
+			sendSignal()
+			backdate(2*time.Hour, time.Hour)
+
+			_, err := reconciler.Reconcile(ctx, ctrl.Request{Name: crName})
+			Expect(err).NotTo(HaveOccurred())
+
+			var tn janitordgxcnvidiacomv1alpha1.TerminateNode
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: crName}, &tn)).To(Succeed())
+			Expect(tn.Status.CompletionTime).NotTo(BeNil())
+			terminated := meta.FindStatusCondition(tn.Status.Conditions, janitordgxcnvidiacomv1alpha1.TerminateNodeConditionNodeTerminated)
+			Expect(terminated).NotTo(BeNil())
+			Expect(terminated.Reason).To(Equal("Timeout"))
 		})
 	})
 
@@ -591,4 +809,19 @@ func findTerminateCondition(conditions []metav1.Condition, conditionType string)
 		}
 	}
 	return nil
+}
+
+// fetchNodeTerminatedCondition reads the TerminateNode from the API server and returns its NodeTerminated condition,
+// which fault-remediation reads to tell whether the request finished.
+func fetchNodeTerminatedCondition(name string) *metav1.Condition {
+	GinkgoHelper()
+
+	var terminateNode janitordgxcnvidiacomv1alpha1.TerminateNode
+	Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name}, &terminateNode)).To(Succeed())
+
+	condition := findTerminateCondition(terminateNode.Status.Conditions,
+		janitordgxcnvidiacomv1alpha1.TerminateNodeConditionNodeTerminated)
+	Expect(condition).NotTo(BeNil())
+
+	return condition
 }

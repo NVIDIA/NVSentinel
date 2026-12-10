@@ -83,5 +83,9 @@ Each record states one decision: the context that forced it, what was decided, w
 | 070 | [Architecture — Vendor-Neutral Core and Vendor Plugins (proposed)](070-vendor-neutral-core.md) |
 | 071 | [Configuration — Device Scope for Partial Drains and Scoped Remediation (proposed)](071-device-scope-from-configuration.md) |
 | 072 | [Architecture — Run the Pod Device Mapper Apart from NVIDIA Discovery (proposed)](072-pod-device-mapper-daemonset.md) |
+| 073 | [Fault Quarantine — Circuit Breaker Limits for Node Groups and Failure Domains (proposed)](073-fault-quarantine-breaker-node-groups.md) |
 | 076 | [Health Monitors — Integration with NVHV (proposed)](076-integration-with-nvhv.md) |
 | 077 | [Architecture — Move NVIDIA Detection out of the Labeler (proposed)](077-nvidia-labeler.md) |
+| 078 | [DCGM — Unified Version-Lane Client Selection for DCGM 4.x and Later (proposed)](078-dcgm-runtime-client-selection.md) |
+| 079 | [Health Monitors — Health Monitors Own Device Recovery (proposed)](079-device-neutral-recovery.md) |
+| 081 | [Health Monitors — Xid Detection in nvhv-health-monitor (proposed)](081-xid-detection-in-nvhv-monitor.md) |

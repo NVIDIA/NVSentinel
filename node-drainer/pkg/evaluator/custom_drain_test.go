@@ -17,6 +17,7 @@ package evaluator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
@@ -40,15 +42,61 @@ import (
 
 type nodeSelectorInformers struct {
 	InformersInterface
-	nodes     map[string]*v1.Node
-	podChecks int
+	nodes   map[string]*v1.Node
+	deleted map[string]bool
+	// liveNodes is the API server view. A nil map serves nodes, so the cache and the API server agree.
+	liveNodes map[string]*v1.Node
+	liveErr   error
+	liveReads int
+	// liveHangs makes the live read wait for the caller's deadline, as a server that does not answer.
+	liveHangs    bool
+	liveDeadline time.Time
+	podChecks    int
+	// namespaceLists counts the lists of the namespaces of the pods of a node.
+	namespaceLists int
 }
 
-// GetNode serves the node cache the drain path decision reads.
+// GetNode serves the node cache the drain path decision reads. A miss is a NotFound, as in
+// the real informer.
 func (i *nodeSelectorInformers) GetNode(nodeName string) (*v1.Node, error) {
 	node, exists := i.nodes[nodeName]
 	if !exists {
-		return nil, errors.New("node not found in cache")
+		return nil, fmt.Errorf("node %s not found in cache: %w", nodeName,
+			apierrors.NewNotFound(v1.Resource("nodes"), nodeName))
+	}
+
+	return node, nil
+}
+
+// NodeDeleted stands in for the API server read: a node missing from the cache is deleted only
+// when the test says so, and otherwise is one the cache has not caught up with.
+func (i *nodeSelectorInformers) NodeDeleted(_ context.Context, nodeName string) (bool, error) {
+	return i.deleted[nodeName], nil
+}
+
+// GetLiveNode serves the API server view that the stop rule sets read.
+func (i *nodeSelectorInformers) GetLiveNode(ctx context.Context, nodeName string) (*v1.Node, error) {
+	i.liveReads++
+	i.liveDeadline, _ = ctx.Deadline()
+
+	if i.liveHangs {
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
+
+	if i.liveErr != nil {
+		return nil, i.liveErr
+	}
+
+	nodes := i.liveNodes
+	if nodes == nil {
+		nodes = i.nodes
+	}
+
+	node, exists := nodes[nodeName]
+	if !exists {
+		return nil, errors.New("node not found")
 	}
 
 	return node, nil
@@ -58,6 +106,8 @@ func (i *nodeSelectorInformers) GetNode(nodeName string) (*v1.Node, error) {
 // creating its CR.
 func (i *nodeSelectorInformers) GetNamespacesMatchingPattern(context.Context, string, string,
 	string) ([]string, error) {
+	i.namespaceLists++
+
 	return []string{"workloads"}, nil
 }
 
@@ -116,18 +166,7 @@ func newNodeSelectorEvaluator(t *testing.T, nodeSelector string,
 	cfg := config.TomlConfig{
 		SystemNamespaces: "kube-*",
 		UserNamespaces:   []config.UserNamespace{{Name: "*", Mode: config.ModeImmediateEvict}},
-		CustomDrain: config.CustomDrainConfig{
-			Enabled:               true,
-			NodeSelector:          nodeSelector,
-			TemplateMountPath:     "/etc/drain-template",
-			TemplateFileName:      "drain-template.yaml",
-			Namespace:             "nvsentinel",
-			ApiGroup:              "nvsentinel.nvidia.com",
-			Version:               "v1alpha1",
-			Kind:                  "DrainRequest",
-			StatusConditionType:   "DrainComplete",
-			StatusConditionStatus: "True",
-		},
+		CustomDrain:      customDrainTestConfig(nodeSelector),
 	}
 
 	client := &countingCustomDrainClient{}
@@ -136,6 +175,21 @@ func newNodeSelectorEvaluator(t *testing.T, nodeSelector string,
 	require.NoError(t, err)
 
 	return evaluator.(*NodeDrainEvaluator), client
+}
+
+func customDrainTestConfig(nodeSelector string) config.CustomDrainConfig {
+	return config.CustomDrainConfig{
+		Enabled:               true,
+		NodeSelector:          nodeSelector,
+		TemplateMountPath:     "/etc/drain-template",
+		TemplateFileName:      "drain-template.yaml",
+		Namespace:             "nvsentinel",
+		ApiGroup:              "nvsentinel.nvidia.com",
+		Version:               "v1alpha1",
+		Kind:                  "DrainRequest",
+		StatusConditionType:   "DrainComplete",
+		StatusConditionStatus: "True",
+	}
 }
 
 // quarantinedEvent builds the minimal event that reaches the drain path decision.
@@ -213,8 +267,88 @@ func TestEvaluateEventWithDatabase_NodeMissingFromCache_RetriesInsteadOfGuessing
 	require.Zero(t, client.existsCalls)
 }
 
+// slowAPIInformers misses the node in the cache, and its API server read never answers.
+type slowAPIInformers struct {
+	nodeSelectorInformers
+	sawDeadline bool
+}
+
+// NodeDeleted waits for the caller's deadline, as a request to a server that does not answer does.
+func (i *slowAPIInformers) NodeDeleted(ctx context.Context, _ string) (bool, error) {
+	_, i.sawDeadline = ctx.Deadline()
+	<-ctx.Done()
+
+	return false, ctx.Err()
+}
+
+// TestEvaluateEventWithDatabase_NodeMissingFromCache_CancelsOnlyADeletedNode covers the check that
+// runs first in EvaluateEventWithDatabase, before any drain path: a node missing from the cache is
+// cancelled only when the API server confirms that it was deleted. A node the cache has not caught
+// up with, or an API server read that does not answer, keeps the usual path: here, the wait of an
+// AlreadyQuarantined event for the node.
+func TestEvaluateEventWithDatabase_NodeMissingFromCache_CancelsOnlyADeletedNode(t *testing.T) {
+	previous := nodeDeletedLookupTimeout
+	nodeDeletedLookupTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { nodeDeletedLookupTimeout = previous })
+
+	for _, tt := range []struct {
+		name      string
+		deleted   bool
+		timesOut  bool
+		cancelled bool
+	}{
+		{name: "deleted", deleted: true, cancelled: true},
+		{name: "missing only from the cache"},
+		{name: "lookup times out", timesOut: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			lookup := &slowAPIInformers{nodeSelectorInformers: nodeSelectorInformers{
+				deleted: map[string]bool{"gone-node": tt.deleted},
+			}}
+
+			var podInformers InformersInterface = &lookup.nodeSelectorInformers
+			if tt.timesOut {
+				podInformers = lookup
+			}
+
+			cfg := config.TomlConfig{
+				SystemNamespaces: "kube-*",
+				UserNamespaces:   []config.UserNamespace{{Name: "*", Mode: config.ModeImmediateEvict}},
+			}
+			built, err := NewNodeDrainEvaluator(cfg, podInformers, nil)
+			require.NoError(t, err)
+
+			event := quarantinedEvent("gone-node")
+			event.HealthEventStatus.NodeQuarantined = string(model.AlreadyQuarantined)
+			recorder := &decisionRecorder{}
+
+			start := time.Now()
+			result, err := built.EvaluateEventWithDatabase(t.Context(), event, nil, nil, recorder.record)
+			require.NoError(t, err)
+			require.Less(t, time.Since(start), 5*time.Second)
+			require.Empty(t, recorder.decisions)
+			require.Zero(t, lookup.podChecks)
+			require.Equal(t, tt.cancelled, result.NodeDeleted)
+
+			if tt.timesOut {
+				require.True(t, lookup.sawDeadline, "the API server read has its own deadline")
+			}
+
+			if tt.cancelled {
+				require.Equal(t, ActionCancel, result.Action)
+				require.Equal(t, model.Cancelled, result.Status)
+				require.Nil(t, result.DrainDecision)
+			} else {
+				require.Equal(t, ActionWait, result.Action)
+				require.Equal(t, time.Minute, result.WaitDelay)
+			}
+		})
+	}
+}
+
 // TestEvaluateEventWithDatabase_NoNodeSelector_SendsEveryNodeToCustomDrain
-// pins the pre-selector behaviour, including that the node cache is never read.
+// pins the pre-selector behaviour: the drain path never reads the node, so a node missing
+// from the cache but still on the API server goes to custom drain as before.
 func TestEvaluateEventWithDatabase_NoNodeSelector_SendsEveryNodeToCustomDrain(t *testing.T) {
 	evaluator, client := newNodeSelectorEvaluator(t, "", nil)
 	evaluator.config.UserNamespaces = nil
@@ -239,10 +373,13 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 		"plain-node": labelledNode("plain-node", nil),
 	}
 
-	fromQuarantinedOrDraining := []statemanager.NVSentinelStateLabelValue{
+	fromDrainCompletion := []statemanager.NVSentinelStateLabelValue{
 		statemanager.QuarantinedLabelValue, statemanager.DrainingLabelValue,
+		statemanager.DrainStoppedLabelValue,
 	}
-	fromQuarantined := []statemanager.NVSentinelStateLabelValue{statemanager.QuarantinedLabelValue}
+	fromDrainSkip := []statemanager.NVSentinelStateLabelValue{
+		statemanager.QuarantinedLabelValue, statemanager.DrainStoppedLabelValue,
+	}
 
 	tests := []struct {
 		name           string
@@ -260,7 +397,10 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 		wantRuleSet    string
 		wantRecord     bool
 		wantScopeOnly  bool
+		wantStopped    bool
 		wantErrorType  string
+		// noErrorType must not increase. Restoring a recorded stop is not a method error.
+		noErrorType string
 		// wantDrainSucceededFrom is empty for a result that leaves the node state label as it is.
 		wantDrainSucceededFrom []statemanager.NVSentinelStateLabelValue
 	}{
@@ -310,7 +450,7 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 			event:                  quarantinedEvent("any-node"),
 			wantAction:             ActionMarkAlreadyDrained,
 			wantScopeOnly:          true,
-			wantDrainSucceededFrom: fromQuarantinedOrDraining,
+			wantDrainSucceededFrom: fromDrainCompletion,
 		},
 		{
 			name:                   "recorded custom drained by another custom drain CR keeps the record",
@@ -319,7 +459,7 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 			event:                  eventWithDrainDecision("any-node", model.DrainMethodCustom, ""),
 			wantAction:             ActionMarkAlreadyDrained,
 			wantMethod:             model.DrainMethodCustom,
-			wantDrainSucceededFrom: fromQuarantinedOrDraining,
+			wantDrainSucceededFrom: fromDrainCompletion,
 		},
 		{
 			name:                   "completed CR of this event with no record records custom",
@@ -329,7 +469,7 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 			wantAction:             ActionMarkAlreadyDrained,
 			wantMethod:             model.DrainMethodCustom,
 			wantRecord:             true,
-			wantDrainSucceededFrom: fromQuarantinedOrDraining,
+			wantDrainSucceededFrom: fromDrainCompletion,
 		},
 		{
 			name:                   "recorded custom whose CR completed is already drained and keeps the record",
@@ -338,7 +478,7 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 			event:                  eventWithDrainDecision("any-node", model.DrainMethodCustom, ""),
 			wantAction:             ActionMarkAlreadyDrained,
 			wantMethod:             model.DrainMethodCustom,
-			wantDrainSucceededFrom: fromQuarantinedOrDraining,
+			wantDrainSucceededFrom: fromDrainCompletion,
 		},
 		{
 			name:           "running CR of another event waits and records custom",
@@ -414,14 +554,15 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 			wantErrorType: metrics.ErrorTypeRecordedDrainMethodUnknown,
 		},
 		{
-			name:          "recorded decision with no method waits instead of choosing one",
+			name:          "recorded stop is restored and is not an unknown method",
 			customEnabled: true,
 			namespaces:    []config.UserNamespace{{Name: "*", Mode: config.ModeImmediateEvict}},
 			nodeSelector:  "scheduler=slurm",
 			nodes:         slurmNodes,
 			event:         eventWithStoppedDrainDecision("slurm-node"),
-			wantAction:    ActionWait,
-			wantErrorType: metrics.ErrorTypeRecordedDrainMethodUnknown,
+			wantAction:    ActionStop,
+			wantStopped:   true,
+			noErrorType:   metrics.ErrorTypeRecordedDrainMethodUnknown,
 		},
 		{
 			name:       "healthy event records nothing",
@@ -434,7 +575,7 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 			namespaces:             []config.UserNamespace{{Name: "*", Mode: config.ModeImmediateEvict}},
 			event:                  skippedEvent("plain-node"),
 			wantAction:             ActionMarkAlreadyDrained,
-			wantDrainSucceededFrom: fromQuarantined,
+			wantDrainSucceededFrom: fromDrainSkip,
 		},
 		{
 			name:       "healthy event with drain skip records nothing",
@@ -449,7 +590,7 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 			wantAction: ActionSkip,
 		},
 		{
-			name:       "already drained event with a scope-only record is skipped",
+			name:       "already drained event with a scope-only record is skipped without a repair session",
 			namespaces: []config.UserNamespace{{Name: "*", Mode: config.ModeImmediateEvict}},
 			event:      alreadyDrainedWithScope("plain-node"),
 			wantAction: ActionSkip,
@@ -483,6 +624,11 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 				before = counterValue(t, metrics.ProcessingErrors, tt.wantErrorType, tt.event.HealthEvent.NodeName)
 			}
 
+			unchanged := 0.0
+			if tt.noErrorType != "" {
+				unchanged = counterValue(t, metrics.ProcessingErrors, tt.noErrorType, tt.event.HealthEvent.NodeName)
+			}
+
 			recorder := &decisionRecorder{}
 
 			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), tt.event, nil, nil, recorder.record)
@@ -499,6 +645,9 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 			}
 
 			switch {
+			case tt.wantStopped:
+				require.True(t, result.DrainDecision.GetStopped())
+				require.Empty(t, result.DrainDecision.GetMethod())
 			case tt.wantScopeOnly:
 				require.NotNil(t, result.DrainDecision)
 				require.Empty(t, result.DrainDecision.GetMethod())
@@ -514,13 +663,19 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 				after := counterValue(t, metrics.ProcessingErrors, tt.wantErrorType, tt.event.HealthEvent.NodeName)
 				require.Greater(t, after, before)
 			}
+
+			if tt.noErrorType != "" {
+				after := counterValue(t, metrics.ProcessingErrors, tt.noErrorType, tt.event.HealthEvent.NodeName)
+				require.Equal(t, unchanged, after)
+			}
 		})
 	}
 }
 
 // TestEvaluateEventWithDatabase_AlreadyDrained_RecordsScopeOnly
 // checks the annotation path that marks an event AlreadyDrained before a method is chosen.
-// The event records the scope it was covered for, and no method, and leaves the node state label as it is.
+// The event records the covered scope without a method. It moves only a drain-stopped label,
+// which can remain when this write wins a race with a stop.
 func TestEvaluateEventWithDatabase_AlreadyDrained_RecordsScopeOnly(t *testing.T) {
 	const nodeName = "already-drained-node"
 
@@ -568,7 +723,7 @@ func TestEvaluateEventWithDatabase_AlreadyDrained_RecordsScopeOnly(t *testing.T)
 	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), event, nil, store, recorder.record)
 	require.NoError(t, err)
 	require.Equal(t, ActionMarkAlreadyDrained, result.Action)
-	require.Empty(t, result.DrainSucceededFrom, "a covered event leaves the node state label as it is")
+	require.Equal(t, coveredDrainWithoutDecisionFrom, result.DrainSucceededFrom)
 	require.Empty(t, recorder.decisions)
 	require.NotNil(t, result.DrainDecision)
 	require.Empty(t, result.DrainDecision.GetMethod())
@@ -877,7 +1032,7 @@ func (s *completedDrainStore) FindHealthEventsByQuery(context.Context,
 func TestEvaluateEventWithDatabase_ScopedActionWithoutEntity_ReturnsErrorForRetry(t *testing.T) {
 	evaluator := &NodeDrainEvaluator{config: config.TomlConfig{
 		PartialDrainEnabled: true, PartialRemediationEntityTypes: modeltest.GPUEntityTypes(),
-	}}
+	}, informers: &nodeSelectorInformers{nodes: map[string]*v1.Node{"node-1": labelledNode("node-1", nil)}}}
 	event := quarantinedEvent("node-1")
 	event.HealthEvent.RecommendedAction = protos.RecommendedAction_COMPONENT_RESET
 	event.HealthEvent.EntitiesImpacted = []*protos.Entity{{EntityType: "NIC", EntityValue: "eth0"}}

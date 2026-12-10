@@ -30,6 +30,10 @@ global:
       sslcert: "/etc/ssl/client-certs/tls.crt"
       sslkey: "/etc/ssl/client-certs/tls.key"
       sslrootcert: "/etc/ssl/client-certs/ca.crt"
+    # Delete health events older than the retention, as MongoDB's collectionExpirySeconds does.
+    # Off unless set. See docs/configuration/postgresql-store.md#health-event-retention.
+    # healthEventsCleanup:
+    #   retention: "720h"
 
 # PostgreSQL subchart configuration (from Bitnami)
 postgresql:
@@ -39,14 +43,14 @@ postgresql:
     # In production, use a secure password or enable existingSecret
     postgresPassword: "changeme"
     database: "nvsentinel"
+  # Enable TLS for PostgreSQL server
+  tls:
+    enabled: true
+    certificatesSecret: "postgresql-server-cert"
+    certFilename: "tls.crt"
+    certKeyFilename: "tls.key"
+    certCAFilename: "ca.crt"
   primary:
-    # Enable TLS for PostgreSQL server
-    tls:
-      enabled: true
-      certificatesSecret: "postgresql-server-cert"
-      certFilename: "tls.crt"
-      certKeyFilename: "tls.key"
-      certCAFilename: "ca.crt"
     # Require client certificates
     pgHbaConfiguration: |-
       # TYPE  DATABASE        USER            ADDRESS                 METHOD

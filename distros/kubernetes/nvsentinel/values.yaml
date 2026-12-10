@@ -17,8 +17,9 @@ global:
   image:
     tag: "main"
   # Shell image for the small init containers that fix file ownership and
-  # permissions: nic-health-monitor's state directory (chown -R as root with
-  # only CHOWN and a read-only root filesystem), the audit log directory
+  # permissions: the state directories of nic-health-monitor and
+  # nvhv-health-monitor (chown -R as root with only CHOWN and a read-only root
+  # filesystem), the audit log directory
   # (chown/chmod as root) and the PostgreSQL client certificate copy (sh, cp,
   # chmod, ls as a non-root user). Any multi-arch image with a POSIX shell and
   # those tools works; busybox applets are enough.
@@ -60,7 +61,7 @@ global:
   # Authentication for the platform-connector health-event socket.
   #
   # The socket is shared by two classes of publisher: node-local ones (syslog,
-  # nic, gpu, preflight checks) that only ever report the node they run on, and
+  # nic, gpu, nvhv, preflight checks) that only ever report the node they run on, and
   # cluster-scoped ones that legitimately report on other nodes. The node name
   # is a plain field on the event and is not re-derived downstream, so a
   # publisher that names the wrong node has that carried through to a cordon,
@@ -110,7 +111,7 @@ global:
     # Audience every publisher's projected token is minted for, and that
     # platform-connector requires TokenReview to echo back, so a token issued
     # for a different service is not accepted here. Node-local monitors (gpu,
-    # syslog, nic, preflight checks) present tokens too: on Kubernetes 1.30+
+    # syslog, nic, nvhv, preflight checks) present tokens too: on Kubernetes 1.30+
     # the token carries the node its pod runs on, written by the API server,
     # and platform-connector verifies that claim names its own node. On older
     # clusters the claim is absent and those callers are simply pinned to the
@@ -153,16 +154,27 @@ global:
   # connection cannot disagree. Every field is optional; the defaults below
   # apply when unset.
   #
-  # tls.mode "required" is a cert-manager issued server certificate, verified
-  # by the publishers against the mounted CA. The only alternative is the
-  # explicitly named "insecureDevelopmentMode" (plaintext listener); the
-  # caller token crosses the pod network in gRPC metadata, so never use it
-  # outside development.
+  # tls.mode "required" is a TLS listener whose server certificate the
+  # publishers verify against the CA in ca.crt of the same Secret. The only
+  # alternative is the explicitly named "insecureDevelopmentMode" (plaintext
+  # listener); the caller token crosses the pod network in gRPC metadata, so
+  # never use it outside development.
+  #
+  # tls.certProvider says who creates that Secret:
+  #   "cert-manager" (default): the chart creates a CA and the server
+  #     certificate with cert-manager.
+  #   "user-supplied": you create a Secret in the release namespace with
+  #     tls.crt, tls.key and ca.crt, and set userSuppliedCert.secretName.
+  #     The chart then creates no cert-manager objects for this connector.
+  # See docs/configuration/platform-connectors.md#server-certificate.
   #
   # platformConnectorDeployment:
   #   grpcPort: 50051
   #   tls:
   #     mode: required
+  #     certProvider: cert-manager
+  #     userSuppliedCert:
+  #       secretName: ""
   platformConnectorDeployment: {}
 
   # Datastore configuration
@@ -225,6 +237,9 @@ global:
   #     existingSecret: ""
   #     # For x509: name of a Kubernetes Secret containing the client certificate.
   #     # Secret must have keys: tls.crt, tls.key, ca.crt.
+  #     # PostgreSQL client certificate authentication uses this Secret too. Then
+  #     # the chart creates no cert-manager objects for PostgreSQL; see
+  #     # docs/configuration/postgresql-store.md#certificates.
   #     clientCertSecretName: ""
   #     # For x509: Subject DN of the application user certificate.
   #     # Defaults to the NVIDIA internal DN if not set.
@@ -265,15 +280,19 @@ global:
   kubeletRootDir: /var/lib/kubelet
 
   # Set true when GPUs are managed through DRA (GPU Operator GPUCluster mode).
-  # metadata-collector then holds a DRA admin-access GPU claim instead of using
-  # the nvidia RuntimeClass.
+  # metadata-collector, nvhv-health-monitor, and gpu-health-monitor in
+  # embedded-mode then hold a DRA admin-access GPU claim instead of using the
+  # nvidia RuntimeClass. Must be a YAML boolean.
   gpuDraEnabled: false
 
   # Entity types that get partial drains when node-drainer.partialDrainEnabled is
   # true. Each key is an entity type of health events. devices lists how pods get
   # a device of that type: a device-plugin entry with resourceNames, or a DRA
   # entry with driver, deviceClasses and entityValueAttribute (the ResourceSlice
-  # attribute whose value health events report). scopedActions lists the actions,
+  # attribute whose value health events report). A device-plugin entry can set
+  # replicaSeparator: with GPU sharing (time-slicing or MPS) the NVIDIA device
+  # plugin reports each replica as <uuid>::<n>, and the pod device mapper records
+  # only the part before "::". scopedActions lists the actions,
   # built-in or custom, that repair one device of the type; node-drainer drains
   # only the pods that use that device for them. An action can be scoped to only
   # one entity type. Add a device type under another key. To stop partial drains
@@ -282,7 +301,8 @@ global:
   partialRemediationEntityTypes:
     GPU_UUID:
       devices:
-        - resourceNames: ["nvidia.com/gpu", "nvidia.com/pgpu"]
+        - resourceNames: ["nvidia.com/gpu", "nvidia.com/pgpu", "nvidia.com/gpu.shared"]
+          replicaSeparator: "::"
         - driver: gpu.nvidia.com
           deviceClasses: ["gpu.nvidia.com"]
           entityValueAttribute: uuid
@@ -290,11 +310,12 @@ global:
 
   # SELinux options for the pods that share host directories without running
   # privileged: platform-connectors, gpu-health-monitor, syslog-health-monitor,
-  # nic-health-monitor and pod-device-mapper; the modules that publish through
-  # the platform-connector socket (csp-health-monitor, health-events-analyzer,
-  # kubernetes-object-monitor, lifecycle-manager, nvcre-certification-monitor,
-  # slurm-drain-monitor); and, when auditLogging is enabled, the modules that
-  # write audit logs to the node. Privileged pods already run as spc_t.
+  # nic-health-monitor, nvhv-health-monitor and pod-device-mapper; the modules
+  # that publish through the platform-connector socket (csp-health-monitor,
+  # health-events-analyzer, kubernetes-object-monitor, lifecycle-manager,
+  # nvcre-certification-monitor, slurm-drain-monitor); and, when auditLogging is
+  # enabled, the modules that write audit logs to the node. Privileged pods
+  # already run as spc_t.
   # On SELinux-enforcing nodes with RKE2 SELinux support (the default for RKE2
   # RPM installs on SLES 16 and RHEL), container_t is denied the shared host
   # paths (/var/run/nvsentinel, /var/log/nvsentinel, the NIC monitor state
@@ -402,6 +423,8 @@ global:
   slurmDrainMonitor:
     enabled: false
   nicHealthMonitor:
+    enabled: false
+  nvhvHealthMonitor:
     enabled: false
 
 # Network policy configuration
@@ -549,6 +572,12 @@ platformConnector:
 
   postgresqlStore:
     clientCertMountPath: "/etc/ssl/client-certs"
+    # How long the node-local store connector keeps retrying a failed PostgreSQL write,
+    # counted from its first attempt. It retries at least mongodbStore.maxRetries times too.
+    # A write to a PostgreSQL that is down fails at once, so without this window the
+    # retries end after about 3.5s, before a restart or failover is over. Zero or omission
+    # selects 5m. Newer health events of the node wait in memory meanwhile, in order.
+    retryWindow: 5m
 
   # gRPC sink connector - forwards health events to an external gRPC server
   # using the PlatformConnector HealthEventOccurredV1 RPC.
@@ -697,9 +726,14 @@ nodeConditionCleanup:
   deprecatedConditions: []
   # - "OldConditionType1"
   # - "OldConditionType2"
+  # The hook runs files/node-condition-cleanup.sh with /bin/bash as UID 65534,
+  # with a read-only root filesystem and no capabilities. The script needs bash,
+  # kubectl, jq, awk, grep, wc, tr and sleep. alpine/k8s is Alpine with kubectl,
+  # bash and jq, published for amd64 and arm64. The smaller alpine/kubectl that
+  # the mongodb-store helpers use has neither bash nor jq.
   image:
-    repository: docker.io/bitnamilegacy/kubectl
-    tag: "1.30.6"
+    repository: docker.io/alpine/k8s
+    tag: "1.37.2"
     pullPolicy: IfNotPresent
   resources:
     limits:

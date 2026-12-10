@@ -36,17 +36,14 @@ The GPU Health Monitor starts an in-process DCGM hostengine and exposes it to po
 **Characteristics:**
 
 - No separate DCGM DaemonSet or service is necessary.
-- `gpu-health-monitor.runtimeClassName` must name the NVIDIA RuntimeClass of the cluster.
+- `gpu-health-monitor.runtimeClassName` must name the NVIDIA RuntimeClass of the cluster, unless `global.gpuDraEnabled` is true (see [GPUCluster (DRA) mode](#gpucluster-dra-mode)).
 - The chart automatically sets `privileged: true` on the GPU Health Monitor container.
 - The endpoint must be `localhost`, `127.0.0.1` or `::1`.
 - You must label each GPU node with its [DCGM version](#dcgm-version-node-label) before you install.
 
 ## DCGM Version Selection
 
-> [!WARNING]
-> **Deprecated:** DCGM 3.x support is deprecated and will be removed on 30 November 2026. DCGM 3.x is end-of-life and gets no more patches. After the removal, NVSentinel will not detect faults on nodes that run DCGM 3.x. To find these nodes, run `kubectl get nodes -l nvsentinel.dgxc.nvidia.com/dcgm.version=3.x`. Upgrade DCGM on these nodes to 4.x. For the details, refer to [GPU Health Monitor: DCGM 3.x Support Removal](../deprecations/gpu-health-monitor-dcgm-3-support-removal.md).
-
-Use a GPU Health Monitor image that has the same DCGM major version as its hostengine. The `nvsentinel.dgxc.nvidia.com/dcgm.version` node label selects the 3.x or 4.x image of the GPU Health Monitor.
+The GPU Health Monitor supports DCGM 4.x only. It runs only on nodes that have the `nvsentinel.dgxc.nvidia.com/dcgm.version=4.x` label. For nodes that run DCGM 3.x or carry the `3.x` label, see [GPU Health Monitor: DCGM 3.x Support Removal](../deprecations/gpu-health-monitor-dcgm-3-support-removal.md).
 
 In `operator-service` mode, `nvidia-labeler` sets this label from the version in the DCGM pod image. In `external-hostengine` and `embedded-mode`, you must supply the label.
 
@@ -151,7 +148,9 @@ gpu-health-monitor:
   runtimeClassName: nvidia
 ```
 
-`runtimeClassName` is required. It must match an NVIDIA RuntimeClass that is installed in the cluster. In embedded mode, the chart automatically sets the GPU Health Monitor container to privileged. Thus, the NVIDIA Container Toolkit can provide GPU and driver access. You do not need a separate security-context value.
+If `global.gpuDraEnabled` is false, `runtimeClassName` is required. It must match an NVIDIA RuntimeClass that is installed in the cluster. If GPUs are managed through DRA, see [GPUCluster (DRA) mode](#gpucluster-dra-mode).
+
+In embedded mode, the chart automatically sets the GPU Health Monitor container to privileged. Thus, the NVIDIA Container Toolkit can provide GPU and driver access. You do not need a separate security-context value.
 
 This mode does not set the [DCGM version node label](#dcgm-version-node-label) for you. Label every GPU node before you install. Otherwise, Kubernetes schedules no GPU Health Monitor pod.
 
@@ -164,9 +163,31 @@ If you set `affinity` or `global.affinity`, the chart uses your value unchanged 
 
 The GPU Operator sets the label to `true` again before the new driver loads. Thus, the GPU Health Monitor can start again before the driver is ready. Until the driver is ready, the GPU Health Monitor pod can fail to start, or it can report `GpuDcgmConnectivityFailure`.
 
+#### GPUCluster (DRA) mode
+
+This configuration applies when DRA manages GPUs, such as GPU Operator `GPUCluster` mode or the NVIDIA DRA driver without an `nvidia` RuntimeClass. Set `global.gpuDraEnabled: true`, as for the [metadata collector](metadata-collector.md#gpucluster-dra-mode):
+
+```yaml
+global:
+  gpuDraEnabled: true
+  dcgm:
+    mode: embedded-mode
+```
+
+In embedded mode, the DaemonSet then holds a DRA admin-access claim on every GPU of the node (`allocationMode: All`). The chart does not set `runtimeClassName`. The DRA driver injects the GPU device nodes and the driver libraries through CDI. Kubelet prepares the claim before it creates the container, so the hostengine never starts without the GPUs. Admin access does not consume the GPUs.
+
+The container stays privileged. The claim does not give the other devices and capabilities that DCGM uses, such as MIG access, `/dev/nvidia-nvswitch*` and `/dev/kmsg`.
+
+Label the NVSentinel namespace with `resource.kubernetes.io/admin-access=true` before you install or upgrade. The label is necessary in this mode also when the metadata collector is disabled. The other DCGM modes ignore `global.gpuDraEnabled`, because they need no local GPU access.
+
+Know these limits of this mode:
+
+- GPU Operator `GPUCluster` mode does not set the `nvidia.com/gpu.deploy.client` label. Thus, the GPU Health Monitor does not leave the node automatically before a driver upgrade or a `GPUReset`. The open GPUs can block the driver unload.
+- The claim requests all `gpu.nvidia.com` devices of the node. If a node has no such device, for example a node with static MIG or a node with no GPUs, the claim cannot be allocated. The GPU Health Monitor pod then stays `Pending`.
+
 ### DCGM Version Node Label
 
-The GPU Health Monitor has one DaemonSet for each DCGM major version. Each DaemonSet selects nodes by the `nvsentinel.dgxc.nvidia.com/dcgm.version` label. Thus, every node gets the GPU Health Monitor image that matches its DCGM. The chart renders this `nodeSelector` in all three modes, but only `operator-service` supplies the label for you.
+The GPU Health Monitor DaemonSet selects nodes by the `nvsentinel.dgxc.nvidia.com/dcgm.version=4.x` label. Thus, the GPU Health Monitor runs only on nodes whose DCGM matches its image. The chart renders this `nodeSelector` in all three modes, but only `operator-service` supplies the label for you.
 
 | Mode | Who sets the label |
 |---|---|
@@ -176,25 +197,25 @@ The GPU Health Monitor has one DaemonSet for each DCGM major version. Each Daemo
 
 In `external-hostengine` and `embedded-mode`, there is no DCGM pod for `nvidia-labeler` to read. Thus, `nvidia-labeler` cannot get the version. If you select one of these modes, the chart automatically configures `nvidia-labeler` to keep a valid label that already exists. `nvidia-labeler` never creates the label.
 
-One case still removes the label. NVSentinel does not manage a node that has the opt-out label `nvsentinel.dgxc.nvidia.com/managed=false`. `nvidia-labeler` removes its detection labels from that node, including `dcgm.version`. This applies in every source mode. Clear the opt-out before you label the node.
+One case still removes the label. NVSentinel does not manage a node that has the opt-out label `nvsentinel.dgxc.nvidia.com/managed=false`. `nvidia-labeler` removes its detection labels from that node, including `dcgm.version`, so that the GPU Health Monitor pod leaves the node. This applies in every source mode. In `external-hostengine` and `embedded-mode`, `nvidia-labeler` keeps the version in the node annotation `nvsentinel.dgxc.nvidia.com/opted-out-dcgm-version`. When the opt-out is cleared, it sets the label again from that annotation and removes the annotation. A node that has no annotation when the opt-out is cleared does not get the label back, for example a node that was opted out before an upgrade to a version with this behavior. Label that node again. A label that you set on an opted-out node is also removed, and its version is kept in the annotation.
 
 An unlabeled node runs no GPU Health Monitor pod, and nothing reports an error. The DaemonSet stays healthy, because Kubernetes never schedules a pod that it can reject. GPU health monitoring is silently absent on that node.
 
-Label every GPU node with its DCGM major version. The only accepted values are `3.x` and `4.x`. `nvidia-labeler` treats any other value as absent.
+Label every GPU node with its DCGM major version. The only accepted values are `3.x` and `4.x`. `nvidia-labeler` treats any other value as absent. The GPU Health Monitor runs only on nodes with the label `4.x`.
 
 ```bash
 # One node
-kubectl label node <node-name> nvsentinel.dgxc.nvidia.com/dcgm.version=4.x
+kubectl label node <node-name> nvsentinel.dgxc.nvidia.com/dcgm.version=4.x --overwrite
 
-# Many nodes at once. Label each DCGM version separately, using a selector that
-# matches only the nodes running that version.
-kubectl label node -l <your-4.x-selector> nvsentinel.dgxc.nvidia.com/dcgm.version=4.x
-kubectl label node -l <your-3.x-selector> nvsentinel.dgxc.nvidia.com/dcgm.version=3.x
+# Many nodes at once. In external-hostengine mode, match only the nodes whose hostengine runs DCGM 4.x.
+kubectl label node -l <your-selector> nvsentinel.dgxc.nvidia.com/dcgm.version=4.x --overwrite
 ```
 
-Do not label every GPU node with one version. If a node runs DCGM 3.x and has the label `4.x`, it gets the 4.x image of the GPU Health Monitor. That image then fails against the hostengine that it finds.
+The `--overwrite` flag replaces an existing value, for example `3.x`. Without the flag, `kubectl` rejects the change on a node that already has the label.
 
-If your fleet is truly uniform, `nvidia.com/gpu.present=true` is a usable selector. This label comes from Node Feature Discovery, which the GPU Operator installs. If you run neither Node Feature Discovery nor the GPU Operator, use your own selector. This is common in `embedded-mode`.
+In `external-hostengine` mode, label a node `4.x` only when its hostengine runs DCGM 4.x. If the hostengine runs DCGM 3.x and the node has the label `4.x`, the node gets the 4.x image of the GPU Health Monitor. That image then fails against the hostengine. To upgrade a node from DCGM 3.x without quarantining it, see [External Hostengine Mode](../deprecations/gpu-health-monitor-dcgm-3-support-removal.md#external-hostengine-mode).
+
+In `embedded-mode`, the GPU Health Monitor image contains DCGM. Label each GPU node `4.x`. A DCGM upgrade on the host is not necessary.
 
 Make sure that a GPU Health Monitor pod runs on each labeled node:
 
@@ -246,6 +267,8 @@ If you do not expect the IMEX daemon to be continuously available, keep this val
 
 This value is the list of DCGM error code names to suppress, as DCGM reports them (for example, `DCGM_FR_CLOCK_THROTTLE_POWER`). Suppression applies only to the listed error codes. The GPU Health Monitor still reports other incidents on the same health watch, for example other `GpuPowerWatch` error codes.
 
+An entry can also name a DCGM severity, as `CODE:WARN` or `CODE:FAIL`. Such an entry drops only the health check incidents that DCGM reports at that severity, and the GPU Health Monitor still reports the code at the other severity. An entry without a severity drops the code at every severity. The severity is case-insensitive. Any other suffix stops the GPU Health Monitor at startup with a configuration error. The field watches of the GPU Health Monitor, for example `GpuThermalMarginWatch` and `GpuPowerBrakeWatch`, have no DCGM severity, so entries with a severity do not apply to them.
+
 The defaults include throttling. Of the errors that these two watches raise, throttling is the only one that tracks load and not a fault. It maps to `NONE`, so it produces only node events.
 
 | Watch | Suppressed | Still reported |
@@ -262,6 +285,23 @@ The cost is the same as in DCGM 4.7: a link with a truly high BER also produces 
 `DCGM_FR_NVLINK_ERROR_CRITICAL` (71) maps to `NONE`, because DCGM does not define a supported recovery and counter-clearing procedure for it. Both WARN and FAIL incidents produce health events that are unhealthy and non-fatal. The default quarantine policy does not cordon nodes for these health events. This applies to every incident with code 71, including other NVLink errors that share this code. Other error codes keep their configured actions.
 
 The suppression does not affect real power and cooling faults. Power faults arrive as `GPU_HW_POWER_BRAKE_VIOLATION` through [`GpuPowerBrakeWatch`](#hardware-power-brake-detection). Cooling faults arrive as `GPU_TEMP_HW_SLOWDOWN_VIOLATION` through `GpuThermalMarginWatch`. Both map to `CONTACT_SUPPORT`. The suppression also does not affect `DCGM_FR_THROTTLING_VIOLATION`, because this code comes only from `dcgmi diag` and not from these watches.
+
+### Example: Suppress one severity of a code
+
+On Blackwell, DCGM reports `DCGM_FR_NVLINK_ERROR_CRITICAL` (71) at WARN for a successful NVLink recovery, and at FAIL for a failed recovery and for NVLink error counters ([NVIDIA/DCGM#318](https://github.com/NVIDIA/DCGM/issues/318)). Use this configuration to drop the successful recoveries and keep the failures.
+
+```yaml
+gpu-health-monitor:
+  dcgmHealthCheck:
+    suppressedErrorCodes:
+      - DCGM_FR_CLOCK_THROTTLE_POWER
+      - DCGM_FR_CLOCKS_EVENT_POWER
+      - DCGM_FR_CLOCK_THROTTLE_THERMAL
+      - DCGM_FR_CLOCKS_EVENT_THERMAL
+      - DCGM_FR_NVLINK_EFFECTIVE_BER_THRESHOLD
+      - DCGM_FR_NVLINK_SYMBOL_BER_THRESHOLD
+      - DCGM_FR_NVLINK_ERROR_CRITICAL:WARN
+```
 
 ### Example: Disable suppression
 
@@ -609,6 +649,8 @@ Use this value for a code whose single-poll occurrences are transients and not f
 The [NVLink-down suppression](#nvlink-suppression-on-unbridged-pcie-cards) cannot cover this case. It is metadata-based, and it intentionally fails closed on SXM, where an untrained link looks the same as a dead link. A time-based threshold separates the two: an untrained link trains, but a dead link does not.
 
 The key of the streak is `(error code, GPU)`. The streak resets when the code is absent for that GPU in a poll. Thus, a code that appears on alternate polls for a GPU never accumulates, and the GPU Health Monitor never publishes it.
+
+An incident that [`suppressedErrorCodes`](#suppressederrorcodes) drops does not count as present. With an entry such as `CODE:WARN`, a poll in which the code appears only at WARN resets the streak for that code and GPU. A FAIL of that code that alternates with WARN therefore never reaches its threshold. This is intended: a WARN poll means that the condition cleared, so the FAILs are not consecutive. If you need every FAIL of such a code, do not set a threshold for it.
 
 The key is the code and the GPU, not the individual link. A GPU can report one down link on one poll and a different down link on the next poll. That GPU keeps its streak, because it has had a link down continuously. A streak also survives a failed poll, because a DCGM timeout observes nothing and must not clear the streak.
 

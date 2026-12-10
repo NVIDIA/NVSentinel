@@ -59,6 +59,7 @@ spec:
           args:
             - "--metrics-bind-address=:{{ ((.Values.global).metricsPort) | default 2112 }}"
             - "--health-probe-bind-address=:8081"
+            - "--leader-elect=true"
             - "--config=/etc/nvsentinel/janitor/config.yaml"
             - "--webhook-cert-path={{ .Values.webhook.certDir }}"
             - "--webhook-cert-name=tls.crt"
@@ -102,6 +103,18 @@ spec:
             - name: webhook
               containerPort: {{ .Values.webhook.port }}
               protocol: TCP
+            - name: health
+              containerPort: 8081
+          {{- /* Janitor answers on /readyz only after it has loaded its config and started its manager, so a pod
+               that exits at startup never becomes ready and a rolling update keeps the old pod. The probe does
+               not read the readinessProbe value, because an upgrade with --reuse-values keeps that value from
+               older charts, and there it names a port that the pod does not have. */}}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
           volumeMounts:
             - name: config
               mountPath: /etc/nvsentinel/janitor/config.yaml

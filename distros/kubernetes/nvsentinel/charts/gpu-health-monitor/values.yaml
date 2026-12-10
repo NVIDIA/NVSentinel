@@ -159,6 +159,11 @@ dcgmHealthCheck:
   # reported. DCGM 4.7.0 removed the NVLink BER checks
   # (DCGM_FR_NVLINK_*_BER_THRESHOLD) because they failed healthy GPUs; only
   # older hostengines still report them. Set to [] to report all codes.
+  # An entry can add a DCGM severity, as CODE:WARN or CODE:FAIL, to drop the
+  # health check incidents of that code at that severity only. An entry without
+  # a severity drops the code at every severity. For example,
+  # DCGM_FR_NVLINK_ERROR_CRITICAL:WARN drops successful NVLink recoveries and
+  # keeps failed ones.
   suppressedErrorCodes:
     - DCGM_FR_CLOCK_THROTTLE_POWER
     - DCGM_FR_CLOCKS_EVENT_POWER
@@ -189,7 +194,9 @@ useHostNetworking: false
 # and external-hostengine modes (the monitor connects to a remote hostengine and
 # needs no local GPU access). In embedded-mode the monitor runs an in-process
 # embedded DCGM hostengine, which requires NVML/driver access. This value is
-# required in embedded-mode and is commonly "nvidia".
+# required in embedded-mode and is commonly "nvidia". Ignored in embedded-mode
+# when global.gpuDraEnabled is true: GPUCluster (DRA) mode has no RuntimeClass,
+# and the DaemonSet instead holds a DRA admin-access claim on the node's GPUs.
 runtimeClassName: ""
 
 # Additional volume mounts for GPU health monitor (optional)
@@ -251,8 +258,7 @@ processingStrategy: EXECUTE_REMEDIATION
 # DCGM_FR_NVLINK_DOWN and DCGM_FR_FABRIC_PROBE_STATE regardless of this value.
 suppressNvlinkDownOnUnbridgedPcie: "False"
 
-# DaemonSet rolling update strategy. Shared by the dcgm-3.x and dcgm-4.x DaemonSets;
-# both are generated from this chart and only one is scheduled per node's DCGM major.
+# DaemonSet rolling update strategy for the dcgm-4.x DaemonSet.
 # type: RollingUpdate or OnDelete. rollingUpdate is only rendered for RollingUpdate.
 # maxUnavailable counts pods stranded on unreachable nodes as well, so a cluster with
 # many nodes down for service may need it raised or the rollout cannot start.

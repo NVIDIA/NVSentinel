@@ -17,6 +17,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/ruleset"
 )
@@ -33,7 +34,7 @@ type DrainRuleSet struct {
 	Drain *DrainOutcome `toml:"drain" json:"drain,omitempty"`
 }
 
-// DrainOutcome is the drain result of a rule set. This release accepts only stop.
+// DrainOutcome is the drain result of a rule set. The only accepted outcome is stop.
 // method is absent on purpose: a method key stays undecoded, and startup rejects it
 // until a later change adds the field.
 type DrainOutcome struct {
@@ -52,9 +53,6 @@ var (
 	// Every event of a quarantine session reads the same Node, so only a Node rule
 	// gives those events the same stop decision.
 	ErrStopWithHealthEventRule = errors.New("stop rule set must use only Node rules")
-	// ErrRuleSetsNotSupported means ruleSets is configured. This release validates
-	// the field and then refuses it, so a rule set cannot be ignored silently.
-	ErrRuleSetsNotSupported = errors.New("ruleSets is not supported in this release")
 )
 
 // Outcome returns the drain outcome. ok is false when the drain key is absent.
@@ -66,7 +64,7 @@ func (r DrainRuleSet) Outcome() (ruleset.Outcome, bool) {
 	return r.Drain, true
 }
 
-// Validate accepts only a stop. There is no other drain outcome in this release.
+// Validate accepts only a stop. There is no other drain outcome yet.
 func (o DrainOutcome) Validate() error {
 	if o.Stopped() {
 		return nil
@@ -82,26 +80,39 @@ func validateRuleSets(ruleSets []DrainRuleSet) error {
 	return ruleset.Validate(ruleSets, drainOutcomeKey, checkDrainRuleSet)
 }
 
-// checkDrainRuleSet rejects a HealthEvent rule. This release has no other drain
-// outcome, so the check runs even when stop is false and both problems are reported.
+// checkDrainRuleSet rejects a HealthEvent rule. A stop rule set can use only Node
+// rules. The check runs even when stop is false, so one startup reports both problems.
 func checkDrainRuleSet(ruleSet DrainRuleSet) error {
-	if matchHasKind(ruleSet.Match, ruleset.KindHealthEvent) {
+	if len(rulesOfKind(ruleSet.Match, ruleset.KindHealthEvent)) > 0 {
 		return ErrStopWithHealthEventRule
 	}
 
 	return nil
 }
 
-func matchHasKind(match ruleset.Match, kind string) bool {
-	return rulesHaveKind(match.All, kind) || rulesHaveKind(match.Any, kind)
-}
+// NodeRuleExpressions lists the Node rule expressions in configuration order.
+// The node cache keeps the fields these rules read.
+func NodeRuleExpressions(ruleSets []DrainRuleSet) []string {
+	expressions := make([]string, 0)
 
-func rulesHaveKind(rules []ruleset.Rule, kind string) bool {
-	for _, rule := range rules {
-		if rule.Kind == kind {
-			return true
+	for _, ruleSet := range ruleSets {
+		for _, rule := range rulesOfKind(ruleSet.Match, ruleset.KindNode) {
+			expressions = append(expressions, rule.Expression)
 		}
 	}
 
-	return false
+	return expressions
+}
+
+// rulesOfKind returns the rules of one kind, all before any, in configuration order.
+func rulesOfKind(match ruleset.Match, kind string) []ruleset.Rule {
+	var rules []ruleset.Rule
+
+	for _, rule := range slices.Concat(match.All, match.Any) {
+		if rule.Kind == kind {
+			rules = append(rules, rule)
+		}
+	}
+
+	return rules
 }

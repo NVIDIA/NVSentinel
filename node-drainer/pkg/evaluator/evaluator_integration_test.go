@@ -104,7 +104,7 @@ func setupDirectTest(t *testing.T, userNamespaces []config.UserNamespace, dryRun
 		SystemNamespaces:              "kube-*",
 		DeleteAfterTimeoutMinutes:     5,
 		NotReadyTimeoutMinutes:        2,
-		DrainGPUPods:                  false,
+		DrainOnlyConfiguredDevicePods: false,
 		UserNamespaces:                userNamespaces,
 		PartialDrainEnabled:           partialDrainEnabled,
 		PartialRemediationEntityTypes: modeltest.GPUEntityTypes(),
@@ -212,6 +212,20 @@ func TestEvaluator_IsNodeAlreadyDrained(t *testing.T) {
 			partialDrainEnabled:      true,
 			expectError:              true,
 			expectedErrMessage:       "failed to query health events for node",
+			expectedIsAlreadyDrained: false,
+		},
+		{
+			name:     "Node not drained: the earlier event is no longer in the store",
+			nodeName: "test-node",
+			annotationHealthEvents: []*protos.HealthEvent{
+				{
+					Id: "68ba1f82edf24b925c99cce8",
+				},
+			},
+			healthEventsFromStore:    [][]datastore.HealthEventWithStatus{{}},
+			partialDrainEnabled:      true,
+			expectError:              false,
+			expectedErrMessage:       "",
 			expectedIsAlreadyDrained: false,
 		},
 		{

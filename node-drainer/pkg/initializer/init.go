@@ -71,6 +71,9 @@ type Components struct {
 	CustomDrainEnabled bool
 	StartFresh         bool
 	ColdStartAfterTime time.Time
+	// NodeStore is set only with the kubernetes datastore provider (ADR-067). main.go then runs the NodeStore loop,
+	// and EventWatcher and DatabaseClient are nil.
+	NodeStore datastore.NodeStore
 }
 
 // InitializeAll creates all node-drainer runtime dependencies from the given params and returns them as Components.
@@ -108,6 +111,10 @@ func InitializeAll(ctx context.Context, params InitializationParams) (*Component
 		*configs.tomlCfg, configs.databaseConfig, clientTokenConfig, stateManager,
 		params.RequeueBackoffBase,
 	)
+
+	if configs.dsConfig.Provider == datastore.ProviderKubernetes {
+		return initializeNodeStoreComponents(ctx, params, configs, kube, reconcilerCfg)
+	}
 
 	ds, err := datastore.NewDataStore(ctx, *configs.dsConfig)
 	if err != nil {
@@ -154,12 +161,43 @@ func InitializeAll(ctx context.Context, params InitializationParams) (*Component
 	}, nil
 }
 
+// initializeNodeStoreComponents builds the components of Kubernetes mode (ADR-067). The datastore reads the NodeHealth
+// objects with the Kubernetes client configuration of the module: its kubeconfig, QPS, burst and audit wrapper. There
+// is no database client and no change stream.
+func initializeNodeStoreComponents(ctx context.Context, params InitializationParams, configs *initConfigs,
+	kube *kubeComponents, reconcilerCfg config.ReconcilerConfig) (*Components, error) {
+	configs.dsConfig.RESTConfig = kube.restConfig
+
+	ds, err := datastore.NewDataStore(ctx, *configs.dsConfig)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create datastore: %w", err)
+	}
+
+	reconcilerInstance, err := reconciler.NewReconciler(reconcilerCfg, params.DryRun, kube.clientSet, kube.informers,
+		nil, ds.HealthEventStore(), kube.dynamicClient, kube.restMapper)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize reconciler: %w", err)
+	}
+
+	slog.InfoContext(ctx, "Initialization completed successfully", "provider", configs.dsConfig.Provider)
+
+	return &Components{
+		Informers:          kube.informers,
+		QueueManager:       reconcilerInstance.GetQueueManager(),
+		Reconciler:         reconcilerInstance,
+		DataStore:          ds,
+		CustomDrainEnabled: configs.tomlCfg.CustomDrain.Enabled,
+		NodeStore:          ds.NodeStore(datastore.ConsumerNodeDrainer),
+	}, nil
+}
+
 // kubeComponents holds the Kubernetes clients and the informers they feed.
 type kubeComponents struct {
 	clientSet     kubernetes.Interface
 	dynamicClient dynamic.Interface
 	restMapper    *restmapper.DeferredDiscoveryRESTMapper
 	informers     *informers.Informers
+	restConfig    *rest.Config // the client configuration of the module, for the kubernetes datastore
 }
 
 // initializeKubeComponents builds the Kubernetes clients and the informers. The pod drain
@@ -190,13 +228,14 @@ func initializeKubeComponents(
 		return nil, fmt.Errorf("failed to compile custom drain node selector: %w", err)
 	}
 
-	nodeFields := informers.NodeFields(customDrainNodes.LabelKeys())
+	nodeFields := informers.NodeFieldsWithRules(customDrainNodes.LabelKeys(),
+		config.NodeRuleExpressions(tomlCfg.RuleSets))
 	logNodeCacheFields(ctx, nodeFields)
 
 	informersInstance, err := initializeInformers(
 		clientSet,
 		&tomlCfg.NotReadyTimeoutMinutes,
-		tomlCfg.DrainGPUPods,
+		tomlCfg.DrainOnlyConfiguredDevicePods,
 		tomlCfg.PartialRemediationEntityTypes,
 		params.DryRun,
 		tomlCfg.SystemNamespaces,
@@ -212,14 +251,15 @@ func initializeKubeComponents(
 		dynamicClient: dynamicClient,
 		restMapper:    restMapper,
 		informers:     informersInstance,
+		restConfig:    restConfig,
 	}, nil
 }
 
 // logNodeCacheFields reports which node fields the cache will keep, and warns
 // when a Node rule forces every label or reads status. Status is never cached,
 // so a rule that reads it sees an empty status. There are no Node rules until
-// rule sets are configured, so today this logs the custom-drain label keys and
-// the annotations node-drainer reads for its own use.
+// rule sets are configured, so today this logs the custom-drain label keys,
+// the state label, and the annotations node-drainer reads for its own use.
 func logNodeCacheFields(ctx context.Context, fields nodecache.Keys) {
 	for _, effect := range fields.Effects() {
 		logNodeRuleEffect(ctx, effect)
@@ -228,6 +268,7 @@ func logNodeCacheFields(ctx context.Context, fields nodecache.Keys) {
 	slog.InfoContext(ctx, "Node cache keeps the fields rules read",
 		"labels", fields.RetainedLabelNames(),
 		"annotations", fields.RetainedAnnotationNames(),
+		"ownLabels", informers.NodeLabelKeys(),
 		"ownAnnotations", informers.NodeAnnotationKeys(),
 		"spec", fields.HasNodeRule(),
 		"managedFields", fields.HasNodeRule() && !fields.PruneManagedFields(),
@@ -275,14 +316,19 @@ type initConfigs struct {
 }
 
 func loadConfigurations(params InitializationParams) (*initConfigs, error) {
-	tokenConfig, err := sdkconfig.TokenConfigFromEnv("node-drainer")
-	if err != nil {
-		return nil, fmt.Errorf("failed to load token configuration: %w", err)
-	}
-
 	dsConfig, err := datastore.LoadDatastoreConfig()
 	if err != nil {
 		return nil, fmt.Errorf("failed to load datastore config: %w", err)
+	}
+
+	// Kubernetes mode keeps no resume token, so it needs no database settings (ADR-067).
+	var tokenConfig sdkconfig.TokenConfig
+
+	if dsConfig.Provider != datastore.ProviderKubernetes {
+		tokenConfig, err = sdkconfig.TokenConfigFromEnv("node-drainer")
+		if err != nil {
+			return nil, fmt.Errorf("failed to load token configuration: %w", err)
+		}
 	}
 
 	// Convert to legacy DatabaseConfig interface for compatibility with existing factory.
@@ -397,14 +443,14 @@ func initializeKubernetesClient(params InitializationParams) (kubernetes.Interfa
 
 // initializeInformers creates drain informers with an hourly resync and the configured policy label keys.
 func initializeInformers(clientset kubernetes.Interface,
-	notReadyTimeoutMinutes *int, drainGPUPods bool, entityTypes model.PartialRemediationEntityTypes,
+	notReadyTimeoutMinutes *int, drainOnlyConfiguredDevicePods bool, entityTypes model.PartialRemediationEntityTypes,
 	dryRun bool, systemNamespaces string, nodeFields nodecache.Keys,
 	podLabelKeys ...string) (*informers.Informers, error) {
 	return informers.NewInformers(
 		clientset,
 		time.Hour,
 		notReadyTimeoutMinutes,
-		drainGPUPods,
+		drainOnlyConfiguredDevicePods,
 		entityTypes,
 		dryRun,
 		systemNamespaces,

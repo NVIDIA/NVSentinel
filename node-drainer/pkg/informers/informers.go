@@ -44,6 +44,7 @@ import (
 	"k8s.io/client-go/tools/record"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/nodecache"
+	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
@@ -56,17 +57,18 @@ const (
 )
 
 type Informers struct {
-	podInformer            cache.SharedIndexInformer
-	nodeInformer           cache.SharedIndexInformer
-	claimInformer          cache.SharedIndexInformer
-	claimLister            resourcev1listers.ResourceClaimLister
-	eventBroadcaster       record.EventBroadcaster
-	eventRecorder          record.EventRecorder
-	clientset              kubernetes.Interface
-	notReadyTimeoutMinutes *int
-	drainGPUPods           bool
-	entityTypes            model.PartialRemediationEntityTypes
-	dryRunMode             []string
+	podInformer                   cache.SharedIndexInformer
+	nodeInformer                  cache.SharedIndexInformer
+	nodeTransform                 cache.TransformFunc
+	claimInformer                 cache.SharedIndexInformer
+	claimLister                   resourcev1listers.ResourceClaimLister
+	eventBroadcaster              record.EventBroadcaster
+	eventRecorder                 record.EventRecorder
+	clientset                     kubernetes.Interface
+	notReadyTimeoutMinutes        *int
+	drainOnlyConfiguredDevicePods bool
+	entityTypes                   model.PartialRemediationEntityTypes
+	dryRunMode                    []string
 }
 
 // PodFilter narrows an action to pods assigned to its drain mode.
@@ -75,10 +77,10 @@ type PodFilter func(*v1.Pod) bool
 // NewInformers creates the pod, node and ResourceClaim informers used to observe drainable workloads.
 // The pod cache retains only the labels named by podLabelKeys. The node cache retains
 // the fields in nodeFields. Build it with NodeFields, and add each Node rule with
-// AddNodeExpression. entityTypes names the devices that partial drains and drainGPUPods
+// AddNodeExpression. entityTypes names the devices that partial drains and drainOnlyConfiguredDevicePods
 // look for.
 func NewInformers(clientset kubernetes.Interface, resyncPeriod time.Duration,
-	notReadyTimeoutMinutes *int, drainGPUPods bool, entityTypes model.PartialRemediationEntityTypes,
+	notReadyTimeoutMinutes *int, drainOnlyConfiguredDevicePods bool, entityTypes model.PartialRemediationEntityTypes,
 	dryRun bool, systemNamespaces string, nodeFields nodecache.Keys, podLabelKeys ...string) (*Informers, error) {
 	informerFactory := informers.NewSharedInformerFactoryWithOptions(
 		clientset,
@@ -106,8 +108,14 @@ func NewInformers(clientset kubernetes.Interface, resyncPeriod time.Duration,
 	}
 
 	nodeInformer := informerFactory.Core().V1().Nodes().Informer()
-	if err := nodeInformer.SetTransform(nodeTransform(nodeFields)); err != nil {
+
+	trimNode := nodeTransform(nodeFields)
+	if err := nodeInformer.SetTransform(trimNode); err != nil {
 		return nil, fmt.Errorf("failed to set node informer transform: %w", err)
+	}
+
+	if err := registerDrainStoppedGauge(nodeInformer); err != nil {
+		return nil, fmt.Errorf("failed to register the drain-stopped gauge: %w", err)
 	}
 
 	// Partial drains read the DRA claims of pods to find their devices, so they read them from a cache instead of
@@ -128,6 +136,7 @@ func NewInformers(clientset kubernetes.Interface, resyncPeriod time.Duration,
 		clientset:        clientset,
 		podInformer:      podInformer,
 		nodeInformer:     nodeInformer,
+		nodeTransform:    trimNode,
 		claimInformer:    claims.Informer(),
 		claimLister:      claims.Lister(),
 		eventBroadcaster: eventBroadcaster,
@@ -135,10 +144,10 @@ func NewInformers(clientset kubernetes.Interface, resyncPeriod time.Duration,
 			scheme.Scheme,
 			v1.EventSource{Component: "nvsentinel-node-drainer"},
 		),
-		notReadyTimeoutMinutes: notReadyTimeoutMinutes,
-		drainGPUPods:           drainGPUPods,
-		entityTypes:            entityTypes,
-		dryRunMode:             dryRunMode,
+		notReadyTimeoutMinutes:        notReadyTimeoutMinutes,
+		drainOnlyConfiguredDevicePods: drainOnlyConfiguredDevicePods,
+		entityTypes:                   entityTypes,
+		dryRunMode:                    dryRunMode,
 	}, nil
 }
 
@@ -335,7 +344,7 @@ func trimPodReadyConditions(conditions []v1.PodCondition) []v1.PodCondition {
 // NodeFields is the starting pruning set for the node cache. labelKeys are the
 // keys customDrain.nodeSelector reads. A caller adds each Node rule to the
 // result with AddNodeExpression. With no keys and no rules, the cache keeps
-// only the annotations in NodeAnnotationKeys.
+// the annotations in NodeAnnotationKeys and the labels in NodeLabelKeys.
 func NodeFields(labelKeys []string) nodecache.Keys {
 	fields := nodecache.NewPruningKeys()
 
@@ -346,16 +355,115 @@ func NodeFields(labelKeys []string) nodecache.Keys {
 	return fields
 }
 
+// NodeFieldsWithRules starts from labelKeys and records each Node rule expression,
+// so the cache keeps the fields those rules read.
+func NodeFieldsWithRules(labelKeys []string, expressions []string) nodecache.Keys {
+	fields := NodeFields(labelKeys)
+
+	for _, expression := range expressions {
+		fields.AddNodeExpression(expression)
+	}
+
+	return fields
+}
+
+// NodeLabelKeys are the labels node-drainer reads for its own use.
+// The node cache keeps them whatever nodeFields holds. The drain-stopped gauge
+// reads the state label from this cache.
+func NodeLabelKeys() []string {
+	return []string{statemanager.NVSentinelStateLabelKey}
+}
+
 // NodeAnnotationKeys are the annotations node-drainer reads for its own use.
 // The node cache keeps them whatever nodeFields holds.
 func NodeAnnotationKeys() []string {
 	return []string{common.QuarantineHealthEventAnnotationKey}
 }
 
-// nodeTransform keeps the identity of the node, NodeAnnotationKeys, and
-// the fields in nodeFields. Status is always dropped. Spec and the rest of
+// registerDrainStoppedGauge keeps node_drainer_current_drain_stopped_nodes equal to
+// the live state label. Handlers added before the informer runs also see the nodes
+// loaded at startup, so a restart rebuilds the gauge.
+func registerDrainStoppedGauge(nodeInformer cache.SharedIndexInformer) error {
+	_, err := nodeInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    addDrainStoppedGauge,
+		UpdateFunc: updateDrainStoppedGauge,
+		DeleteFunc: deleteDrainStoppedGauge,
+	})
+	if err != nil {
+		return fmt.Errorf("add node event handler: %w", err)
+	}
+
+	return nil
+}
+
+// addDrainStoppedGauge creates a series only for a stopped node. Most node add
+// events do not touch the metric.
+func addDrainStoppedGauge(obj any) {
+	node, ok := nodeFromCacheObject(obj)
+	if !ok || !isDrainStoppedNode(node) {
+		return
+	}
+
+	syncDrainStoppedGauge(node)
+}
+
+// updateDrainStoppedGauge changes the metric only when the stopped state changes.
+// Node heartbeats update the resource version but do not take the metric lock.
+func updateDrainStoppedGauge(oldObj, newObj any) {
+	oldNode, oldOK := nodeFromCacheObject(oldObj)
+	newNode, newOK := nodeFromCacheObject(newObj)
+
+	if !oldOK || !newOK || isDrainStoppedNode(oldNode) == isDrainStoppedNode(newNode) {
+		return
+	}
+
+	syncDrainStoppedGauge(newNode)
+}
+
+// syncDrainStoppedGauge sets the gauge when the state label is drain-stopped and
+// removes the series for every other label value.
+func syncDrainStoppedGauge(node *v1.Node) {
+	if isDrainStoppedNode(node) {
+		metrics.CurrentDrainStoppedNodes.WithLabelValues(node.Name).Set(1)
+
+		return
+	}
+
+	metrics.CurrentDrainStoppedNodes.DeleteLabelValues(node.Name)
+}
+
+func isDrainStoppedNode(node *v1.Node) bool {
+	return node.Labels[statemanager.NVSentinelStateLabelKey] == string(statemanager.DrainStoppedLabelValue)
+}
+
+// deleteDrainStoppedGauge removes the series for a deleted node. A tombstone still
+// carries the last node object, and that object can still say drain-stopped.
+func deleteDrainStoppedGauge(obj any) {
+	node, ok := nodeFromCacheObject(obj)
+	if !ok {
+		return
+	}
+
+	metrics.CurrentDrainStoppedNodes.DeleteLabelValues(node.Name)
+}
+
+// nodeFromCacheObject returns the node from an informer event. A delete can arrive
+// as DeletedFinalStateUnknown when the last object is only in the tombstone.
+func nodeFromCacheObject(obj any) (*v1.Node, bool) {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
+
+	node, ok := obj.(*v1.Node)
+
+	return node, ok
+}
+
+// nodeTransform keeps the identity of the node, NodeAnnotationKeys,
+// NodeLabelKeys, and the fields in nodeFields. Status is always dropped. Spec and the rest of
 // metadata are kept only when a Node rule was added, because that is when a
-// rule can read them. With no rules the cache stays as small as it is today.
+// rule can read them. With no rules the cache keeps only the identity, NodeLabelKeys, and
+// NodeAnnotationKeys.
 func nodeTransform(nodeFields nodecache.Keys) cache.TransformFunc {
 	annotationKeys := NodeAnnotationKeys()
 
@@ -413,7 +521,7 @@ func cachedNodeLabels(in map[string]string, nodeFields nodecache.Keys) map[strin
 		return maps.Clone(in)
 	}
 
-	return withoutEmpty(nodeFields.RetainLabels(in, nil), nodeFields)
+	return withoutEmpty(nodeFields.RetainLabels(in, NodeLabelKeys()), nodeFields)
 }
 
 // cachedNodeAnnotations keeps the named annotations and the annotations
@@ -461,6 +569,16 @@ func isDaemonSetOwned(ownerReferences []metav1.OwnerReference) bool {
 	}
 
 	return false
+}
+
+// AddNodeEventHandler adds a handler to the Node informer. Add it before Run. A handler that you add after Run gets
+// each cached Node as an add of the first list. That includes a Node that changed after the list.
+func (i *Informers) AddNodeEventHandler(handler cache.ResourceEventHandler) error {
+	if _, err := i.nodeInformer.AddEventHandler(handler); err != nil {
+		return fmt.Errorf("add node event handler: %w", err)
+	}
+
+	return nil
 }
 
 func (i *Informers) HasSynced() bool {
@@ -540,10 +658,10 @@ func (i *Informers) FindEvictablePodsInNamespaceAndNode(ctx context.Context, nam
 
 	pods = i.filterEvictablePods(pods, partialDrainEntity)
 
-	if i.drainGPUPods && partialDrainEntity == nil {
-		pods, err = i.filterPodsWithGPURequests(ctx, pods)
+	if i.drainOnlyConfiguredDevicePods && partialDrainEntity == nil {
+		pods, err = i.filterPodsUsingDevices(ctx, pods)
 		if err != nil {
-			return nil, fmt.Errorf("failed to filter pods with GPU requests: %w", err)
+			return nil, fmt.Errorf("failed to filter pods that use devices: %w", err)
 		}
 	}
 
@@ -1049,25 +1167,25 @@ func (i *Informers) filterEvictablePods(pods []*v1.Pod, partialDrainEntity *prot
 	return filteredPods
 }
 
-// filterPodsWithGPURequests keeps pods with a device annotation, and unannotated pods that request a device of any
+// filterPodsUsingDevices keeps pods with a device annotation, and unannotated pods that request a device of any
 // entity type in partialRemediationEntityTypes through container limits or DRA claims, so a missed
-// metadata-collector update does not leave a device pod running.
-func (i *Informers) filterPodsWithGPURequests(ctx context.Context, pods []*v1.Pod) ([]*v1.Pod, error) {
+// pod device mapper update does not leave a device pod running.
+func (i *Informers) filterPodsUsingDevices(ctx context.Context, pods []*v1.Pod) ([]*v1.Pod, error) {
 	filteredPods := []*v1.Pod{}
 
 	for _, pod := range pods {
-		_, isPodRequestingGPU := pod.Annotations[model.PodDeviceAnnotationName]
-		if !isPodRequestingGPU {
+		_, usesDevice := pod.Annotations[model.PodDeviceAnnotationName]
+		if !usesDevice {
 			var err error
 
-			isPodRequestingGPU, err = i.isPodRequestingDevices(ctx, pod, i.entityTypes.AllDevices())
+			usesDevice, err = i.isPodRequestingDevices(ctx, pod, i.entityTypes.AllDevices())
 			if err != nil {
-				return nil, fmt.Errorf("failed to check GPU requests for pod %s: %w", pod.Name, err)
+				return nil, fmt.Errorf("failed to check device requests for pod %s: %w", pod.Name, err)
 			}
 		}
 
-		if isPodRequestingGPU {
-			slog.Info("Pod is eligible for draining as it is requesting GPU",
+		if usesDevice {
+			slog.Info("Pod is eligible for draining as it uses a configured device",
 				"pod", pod.Name,
 				"namespace", pod.Namespace,
 				"node", pod.Spec.NodeName,
@@ -1278,7 +1396,9 @@ func (i *Informers) GetNode(nodeName string) (*v1.Node, error) {
 	if !exists {
 		slog.Error("Node not found in cache", "node", nodeName)
 
-		return nil, fmt.Errorf("node %s not found in cache", nodeName)
+		// Wrapping a NotFound lets callers tell a node missing from the cache from a failed lookup.
+		return nil, fmt.Errorf("node %s not found in cache: %w", nodeName,
+			apierrors.NewNotFound(v1.Resource("nodes"), nodeName))
 	}
 
 	node, ok := nodeObj.(*v1.Node)
@@ -1287,6 +1407,43 @@ func (i *Informers) GetNode(nodeName string) (*v1.Node, error) {
 	}
 
 	return node, nil
+}
+
+// GetLiveNode reads the node from the API server and keeps the same fields as the node cache.
+// Use it for a decision that must see a write the cache can still miss, such as a label that
+// fault-quarantine adds in the same update that quarantines the node.
+func (i *Informers) GetLiveNode(ctx context.Context, nodeName string) (*v1.Node, error) {
+	node, err := i.clientset.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("get node %s: %w", nodeName, err)
+	}
+
+	trimmed, err := i.nodeTransform(node)
+	if err != nil {
+		return nil, fmt.Errorf("trim node %s: %w", nodeName, err)
+	}
+
+	trimmedNode, ok := trimmed.(*v1.Node)
+	if !ok {
+		return nil, fmt.Errorf("trim node %s: got %T, want *v1.Node", nodeName, trimmed)
+	}
+
+	return trimmedNode, nil
+}
+
+// NodeDeleted reports whether the API server no longer has the node. It reads the API server,
+// not the informer cache, so a node the cache has not caught up with is not reported deleted.
+func (i *Informers) NodeDeleted(ctx context.Context, nodeName string) (bool, error) {
+	_, err := i.clientset.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+
+	switch {
+	case err == nil:
+		return false, nil
+	case apierrors.IsNotFound(err):
+		return true, nil
+	default:
+		return false, fmt.Errorf("error getting node %s from the API server: %w", nodeName, err)
+	}
 }
 
 // DeletePodsAfterTimeout waits for selected pods until timeout minutes after event creation,

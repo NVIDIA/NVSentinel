@@ -313,6 +313,27 @@ false
 {{- end -}}
 
 {{/*
+Secret with the PostgreSQL client certificate in tls.crt and tls.key, and the
+CA that verifies the server in ca.crt. Every datastore client mounts it.
+global.datastore.auth.clientCertSecretName names the user's Secret, the same
+value as for MongoDB x509 authentication. Without it, the chart creates
+postgresql-client-cert with cert-manager.
+*/}}
+{{- define "nvsentinel.datastore.postgresClientCertSecretName" -}}
+{{- (((.Values.global).datastore).auth).clientCertSecretName | default "postgresql-client-cert" -}}
+{{- end -}}
+
+{{/*
+"true" when the chart creates the PostgreSQL certificates with cert-manager:
+client certificate authentication without a user-supplied client Secret.
+*/}}
+{{- define "nvsentinel.datastore.postgresCertManager" -}}
+{{- if and (eq (include "nvsentinel.datastore.postgresClientCertEnabled" .) "true") (not (((.Values.global).datastore).auth).clientCertSecretName) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/*
 Returns the effective MongoDB cert mount path for a pod.
 - Returns .Values.clientCertMountPath if explicitly set (covers x509 client-cert and CA-only modes).
 - Returns /etc/ssl/mongo-ca only for external MongoDB SCRAM + custom CA (caSecretName set,
@@ -744,22 +765,42 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
 {{/*
-Secret written by the cert-manager Certificate. cert-manager copies the
-issuing CA into ca.crt of the same secret, which is how the publishing
-clients get their trust bundle (janitor-provider / janitor pattern).
+Who issues the server certificate: "cert-manager" (default) or
+"user-supplied". Anything else fails the render, so a typo cannot silently
+create cert-manager objects in a cluster without cert-manager.
+*/}}
+{{- define "nvsentinel.pcDeployment.certProvider" -}}
+{{- $provider := ((((.Values.global).platformConnectorDeployment).tls).certProvider) | default "cert-manager" -}}
+{{- if not (or (eq $provider "cert-manager") (eq $provider "user-supplied")) -}}
+{{- fail (printf "global.platformConnectorDeployment.tls.certProvider must be \"cert-manager\" or \"user-supplied\", got %q." $provider) -}}
+{{- end -}}
+{{- $provider -}}
+{{- end }}
+
+{{/*
+Secret with the server certificate in tls.crt and tls.key, and the CA in
+ca.crt, which is how the publishing clients get their trust bundle
+(janitor-provider / janitor pattern). With cert-manager, the Certificate writes
+it and copies the issuing CA into ca.crt. With user-supplied, the user creates
+it with the same keys. The publisher subcharts have copies of this helper.
 */}}
 {{- define "nvsentinel.pcDeployment.certSecretName" -}}
+{{- if eq (include "nvsentinel.pcDeployment.certProvider" .) "user-supplied" -}}
+{{- required "global.platformConnectorDeployment.tls.userSuppliedCert.secretName is required when global.platformConnectorDeployment.tls.certProvider is user-supplied" (((((.Values.global).platformConnectorDeployment).tls).userSuppliedCert).secretName) -}}
+{{- else -}}
 {{- printf "%s-grpc-cert" (include "nvsentinel.pcDeployment.name" .) -}}
+{{- end -}}
 {{- end }}
 
 {{/*
 Why the gRPC rule admits every source, as a sentence for the policy annotation
 and the release notes; empty when no host-network publisher targets the
-Deployment. Two publishers can run on the host network: the gpu monitor
-(useHostNetworking or the external-hostengine DCGM mode) and the preflight
-checks, when the workload pods they are injected into run on the host network
-(preflight.hostNetworkWorkloads). The gpu subchart is only loaded while it is
-enabled, so its helper is called behind the same toggle.
+Deployment. Three publishers can run on the host network: the gpu monitor
+(useHostNetworking or the external-hostengine DCGM mode), the nvhv monitor
+(the external-hostengine DCGM mode) and the preflight checks, when the
+workload pods they are injected into run on the host network
+(preflight.hostNetworkWorkloads). The gpu and nvhv subcharts are only loaded
+while they are enabled, so their helpers are called behind the same toggles.
 */}}
 {{- define "nvsentinel.pcDeployment.hostNetworkPublisherReason" -}}
 {{- $reasons := list -}}
@@ -769,6 +810,14 @@ enabled, so its helper is called behind the same toggle.
 {{- $ctx := dict "Values" (merge (deepCopy $gpu) (dict "global" ((.Values.global) | default dict))) -}}
 {{- if eq (include "gpu-health-monitor.useHostNetworking" $ctx) "true" -}}
 {{- $reasons = append $reasons "gpu-health-monitor publishes from the host network (useHostNetworking or the external-hostengine DCGM mode)" -}}
+{{- end -}}
+{{- end -}}
+{{- $nvhv := index .Values "nvhv-health-monitor" | default dict -}}
+{{- $nvhvEnabled := ((((.Values.global) | default dict).nvhvHealthMonitor) | default dict).enabled -}}
+{{- if and $nvhvEnabled (eq ($nvhv.publishTo | default "socket") "deployment") -}}
+{{- $ctx := dict "Values" (merge (deepCopy $nvhv) (dict "global" ((.Values.global) | default dict))) -}}
+{{- if (include "nvhv-health-monitor.dcgm" $ctx | fromYaml).hostNetwork -}}
+{{- $reasons = append $reasons "nvhv-health-monitor publishes from the host network (the external-hostengine DCGM mode)" -}}
 {{- end -}}
 {{- end -}}
 {{- $hostNetworkWorkloads := (index .Values "preflight" | default dict).hostNetworkWorkloads -}}
@@ -868,7 +917,7 @@ explicit value, else the chart's derived path (empty when there is none).
 {{- if eq (include "nvsentinel.platformConnector.pgClientCert" .) "true" -}}
 - name: postgresql-client-cert-original
   secret:
-    secretName: postgresql-client-cert
+    secretName: {{ include "nvsentinel.datastore.postgresClientCertSecretName" . | quote }}
     optional: false
 - name: client-certs-fixed
   emptyDir: {}
@@ -1026,9 +1075,180 @@ Matching volume.
 {{- if and (include "nvsentinel.publish.enabled" .) (eq (include "nvsentinel.pcDeployment.tlsMode" .) "required") -}}
 - name: platform-connector-deployment-ca
   secret:
-    secretName: {{ include "nvsentinel.pcDeployment.certSecretName" . }}
+    secretName: {{ include "nvsentinel.pcDeployment.certSecretName" . | quote }}
     items:
       - key: ca.crt
         path: ca.crt
+{{- end -}}
+{{- end -}}
+
+{{/*
+nvsentinel.ruleSets.validate checks the rule set fields that node-drainer and
+fault-remediation share. It prints nothing. Call it with a dict:
+
+  ruleSets        the list from values
+  path            values path used in errors, for example node-drainer.ruleSets
+  outcomeKey      the only outcome key this component accepts, drain or remediation
+  selectionField  the outcome field that selects behaviour, method or action
+
+A rule set must set exactly one of stop: true or the selection field. The
+component template checks its own outcome after this template.
+*/}}
+{{- define "nvsentinel.ruleSets.validate" -}}
+{{- $ruleSets := .ruleSets -}}
+{{- $path := .path -}}
+{{- $outcomeKey := .outcomeKey -}}
+{{- $selectionField := .selectionField -}}
+{{- if not (or (kindIs "slice" $ruleSets) (kindIs "array" $ruleSets)) -}}
+{{- fail (printf "%s must be a list, got %s." $path (kindOf $ruleSets)) -}}
+{{- end -}}
+{{- $seen := dict -}}
+{{- range $i, $ruleSet := $ruleSets -}}
+{{- include "nvsentinel.ruleSets.validateEntry" (dict "ruleSet" $ruleSet "index" $i "path" $path "outcomeKey" $outcomeKey "selectionField" $selectionField "seen" $seen) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "nvsentinel.ruleSets.validateEntry" -}}
+{{- $ruleSet := .ruleSet -}}
+{{- $i := .index -}}
+{{- $path := .path -}}
+{{- $outcomeKey := .outcomeKey -}}
+{{- $at := printf "%s[%d]" $path $i -}}
+{{- if not (kindIs "map" $ruleSet) -}}
+{{- fail (printf "%s must be a map, got %s." $at (kindOf $ruleSet)) -}}
+{{- end -}}
+{{- $allowed := list "name" "enabled" "priority" "match" $outcomeKey -}}
+{{- range $key, $_ := $ruleSet -}}
+{{- if not (has $key $allowed) -}}
+{{- fail (printf "%s has unknown key %q. Allowed keys are name, enabled, priority, match, and %s." $at $key $outcomeKey) -}}
+{{- end -}}
+{{- end -}}
+{{- include "nvsentinel.ruleSets.validateName" (dict "at" $at "name" (index $ruleSet "name") "seen" .seen "index" $i "path" $path) -}}
+{{- include "nvsentinel.ruleSets.validateEnabled" (dict "at" $at "ruleSet" $ruleSet) -}}
+{{- include "nvsentinel.ruleSets.validatePriority" (dict "at" $at "ruleSet" $ruleSet) -}}
+{{- include "nvsentinel.ruleSets.validateMatch" (dict "at" $at "match" (index $ruleSet "match")) -}}
+{{- include "nvsentinel.ruleSets.validateOutcome" (dict "at" $at "ruleSet" $ruleSet "outcomeKey" .outcomeKey "selectionField" .selectionField) -}}
+{{- end -}}
+
+{{- define "nvsentinel.ruleSets.validateName" -}}
+{{- $name := .name -}}
+{{- if not (kindIs "string" $name) -}}
+{{- fail (printf "%s.name must be a DNS-1123 label, got %s." .at (kindOf $name)) -}}
+{{- end -}}
+{{- if or (gt (len $name) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $name)) -}}
+{{- fail (printf "%s.name %q must be a DNS-1123 label of at most 63 characters." .at $name) -}}
+{{- end -}}
+{{- if hasKey .seen $name -}}
+{{- fail (printf "%s.name %q is a duplicate of %s[%d]." .at $name .path (index .seen $name)) -}}
+{{- end -}}
+{{- $_ := set .seen $name .index -}}
+{{- end -}}
+
+{{- define "nvsentinel.ruleSets.validateEnabled" -}}
+{{- if hasKey .ruleSet "enabled" -}}
+{{- $_ := include "nvsentinel.strictBool" (list (printf "%s.enabled" .at) (index .ruleSet "enabled") "change whether the rule set runs") -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "nvsentinel.ruleSets.validatePriority" -}}
+{{- if not (hasKey .ruleSet "priority") -}}
+{{- else -}}
+{{- $priority := index .ruleSet "priority" -}}
+{{- $whole := false -}}
+{{- if or (kindIs "int" $priority) (kindIs "int64" $priority) -}}
+{{- $whole = true -}}
+{{- else if kindIs "float64" $priority -}}
+{{- $whole = eq (toString ($priority | int64 | float64)) (toString ($priority | float64)) -}}
+{{- end -}}
+{{- if not $whole -}}
+{{- fail (printf "%s.priority must be an integer, got %s %#v." .at (kindOf $priority) $priority) -}}
+{{- end -}}
+{{- /* Helm values files can decode numbers as float64. Reject numbers whose
+       original integer cannot be distinguished from an adjacent integer. */ -}}
+{{- $number := int64 $priority -}}
+{{- if or (lt $number -9007199254740991) (gt $number 9007199254740991) -}}
+{{- fail (printf "%s.priority must be between -9007199254740991 and 9007199254740991." .at) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "nvsentinel.ruleSets.validateMatch" -}}
+{{- $match := .match -}}
+{{- $at := .at -}}
+{{- if not (kindIs "map" $match) -}}
+{{- fail (printf "%s.match must set exactly one of all or any, got %s." $at (kindOf $match)) -}}
+{{- end -}}
+{{- range $key, $_ := $match -}}
+{{- if and (ne $key "all") (ne $key "any") -}}
+{{- fail (printf "%s.match has unknown key %q. Set exactly one of all or any." $at $key) -}}
+{{- end -}}
+{{- end -}}
+{{- $hasAll := hasKey $match "all" -}}
+{{- $hasAny := hasKey $match "any" -}}
+{{- if or (and $hasAll $hasAny) (and (not $hasAll) (not $hasAny)) -}}
+{{- fail (printf "%s.match must set exactly one of all or any." $at) -}}
+{{- end -}}
+{{- $which := "all" -}}
+{{- if $hasAny -}}
+{{- $which = "any" -}}
+{{- end -}}
+{{- $rules := index $match $which -}}
+{{- if not (or (kindIs "slice" $rules) (kindIs "array" $rules)) -}}
+{{- fail (printf "%s.match.%s must be a list, got %s." $at $which (kindOf $rules)) -}}
+{{- end -}}
+{{- if eq (len $rules) 0 -}}
+{{- fail (printf "%s.match.%s must contain at least one rule." $at $which) -}}
+{{- end -}}
+{{- range $ruleIndex, $rule := $rules -}}
+{{- include "nvsentinel.ruleSets.validateRule" (dict "at" (printf "%s.match.%s[%d]" $at $which $ruleIndex) "rule" $rule) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "nvsentinel.ruleSets.validateRule" -}}
+{{- $at := .at -}}
+{{- $rule := .rule -}}
+{{- if not (kindIs "map" $rule) -}}
+{{- fail (printf "%s must be a map, got %s." $at (kindOf $rule)) -}}
+{{- end -}}
+{{- range $key, $_ := $rule -}}
+{{- if and (ne $key "kind") (ne $key "expression") -}}
+{{- fail (printf "%s has unknown key %q. Allowed keys are kind and expression." $at $key) -}}
+{{- end -}}
+{{- end -}}
+{{- $kind := index $rule "kind" -}}
+{{- if not (and (kindIs "string" $kind) (or (eq $kind "Node") (eq $kind "HealthEvent"))) -}}
+{{- fail (printf "%s.kind must be Node or HealthEvent, got %#v." $at $kind) -}}
+{{- end -}}
+{{- $expression := index $rule "expression" -}}
+{{- if not (kindIs "string" $expression) -}}
+{{- fail (printf "%s.expression must be a string, got %s." $at (kindOf $expression)) -}}
+{{- end -}}
+{{- if eq ($expression | trim) "" -}}
+{{- fail (printf "%s.expression must not be empty." $at) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "nvsentinel.ruleSets.validateOutcome" -}}
+{{- $at := .at -}}
+{{- $outcomeKey := .outcomeKey -}}
+{{- $selectionField := .selectionField -}}
+{{- $ruleSet := .ruleSet -}}
+{{- if not (hasKey $ruleSet $outcomeKey) -}}
+{{- fail (printf "%s must set %s." $at $outcomeKey) -}}
+{{- end -}}
+{{- $outcome := index $ruleSet $outcomeKey -}}
+{{- if not (kindIs "map" $outcome) -}}
+{{- fail (printf "%s.%s must be a map, got %s." $at $outcomeKey (kindOf $outcome)) -}}
+{{- end -}}
+{{- $hasStop := hasKey $outcome "stop" -}}
+{{- $hasSelection := hasKey $outcome $selectionField -}}
+{{- if or (and $hasStop $hasSelection) (and (not $hasStop) (not $hasSelection)) -}}
+{{- fail (printf "%s.%s must set exactly one of stop: true or %s." $at $outcomeKey $selectionField) -}}
+{{- end -}}
+{{- if $hasStop -}}
+{{- $stop := index $outcome "stop" -}}
+{{- if or (not (kindIs "bool" $stop)) (not $stop) -}}
+{{- fail (printf "%s.%s.stop must be true." $at $outcomeKey) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}

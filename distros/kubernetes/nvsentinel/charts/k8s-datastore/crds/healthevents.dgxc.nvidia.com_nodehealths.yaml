@@ -1,0 +1,507 @@
+# Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: nodehealths.healthevents.dgxc.nvidia.com
+spec:
+  group: healthevents.dgxc.nvidia.com
+  names:
+    categories:
+    - nvsentinel
+    kind: NodeHealth
+    listKind: NodeHealthList
+    plural: nodehealths
+    shortNames:
+    - nh
+    singular: nodehealth
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - description: The last write number
+      jsonPath: .spec.seq
+      name: Seq
+      type: integer
+    - description: The quarantine session
+      jsonPath: .status.faultQuarantine.session
+      name: Session
+      type: integer
+    - description: The state of the quarantine session
+      jsonPath: .status.faultQuarantine.state
+      name: Quarantine
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          NodeHealth holds the open faults of one node and the records of the consumers that act on them:
+          fault-quarantine, node-drainer and fault-remediation. The platform connector writes the open faults in
+          spec. Each consumer writes only its own section of status. The object has the name of its Node, and the
+          Node is its owner.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: Spec holds the open faults of the node. Only the platform
+              connector writes it.
+            properties:
+              checks:
+                description: Checks holds the open faults, in one entry for each check
+                  that reports them.
+                items:
+                  description: |-
+                    CheckEntry holds the open faults of one check. Its agent, check, componentClass and version are part of
+                    the identity of each of its faults.
+                  properties:
+                    agent:
+                      description: Agent is the agent of the health events.
+                      type: string
+                    check:
+                      description: Check is the checkName of the health events.
+                      type: string
+                    componentClass:
+                      description: ComponentClass is the componentClass of the health
+                        events.
+                      type: string
+                    devices:
+                      description: Devices holds the faults of the check, in one entry
+                        for each set of identity entities.
+                      items:
+                        description: |-
+                          DeviceEntry holds the faults of one check that have the same identity entities. The identity entities
+                          of a health event are its entities, except the entity types that its detailEntities metadata key lists.
+                        properties:
+                          entities:
+                            description: |-
+                              Entities are the identity entities of the faults, at most 8. A device entry with no entities is for
+                              the whole node.
+                            items:
+                              description: Entity is one entity of a health event,
+                                such as a GPU or a NIC port.
+                              properties:
+                                type:
+                                  description: Type is the entity type, such as GPU_UUID.
+                                  type: string
+                                value:
+                                  description: Value is the entity value.
+                                  type: string
+                              required:
+                              - type
+                              - value
+                              type: object
+                            maxItems: 8
+                            type: array
+                          faults:
+                            description: Faults holds one fault for each error code.
+                            items:
+                              description: |-
+                                Fault is one error code that one check reports for one device. Its fields come from the last health
+                                event that the platform connector wrote for it, except isFatal and seq. A fault stays fatal while it is
+                                open, and seq is its write number.
+                              properties:
+                                attributes:
+                                  additionalProperties:
+                                    type: string
+                                  description: |-
+                                    Attributes holds each metadata key that the keepMetadata metadata key of the health event lists, with
+                                    its value.
+                                  type: object
+                                customRecommendedAction:
+                                  description: CustomRecommendedAction is the custom
+                                    recommended action of the health event.
+                                  type: string
+                                drainOverrides:
+                                  description: DrainOverrides are the drain overrides
+                                    of the health event.
+                                  properties:
+                                    force:
+                                      description: Force makes the consumer act on
+                                        the fault.
+                                      type: boolean
+                                    skip:
+                                      description: Skip makes the consumer skip the
+                                        fault.
+                                      type: boolean
+                                  type: object
+                                errorCode:
+                                  description: ErrorCode is the error code of the
+                                    fault. It is empty when the health event has no
+                                    error code.
+                                  type: string
+                                generatedTimestamp:
+                                  description: |-
+                                    GeneratedTimestamp is the generatedTimestamp of the last health event that the platform connector
+                                    wrote for the fault. When that event has no valid time, the platform connector uses its own clock.
+                                  format: date-time
+                                  pattern: ^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}(Z|[+-]([01]\d|2[0-4]):([0-5]\d|60))$
+                                  type: string
+                                isFatal:
+                                  description: IsFatal is true when a health event
+                                    of the fault is fatal. A fatal fault stays fatal
+                                    while it is open.
+                                  type: boolean
+                                quarantineOverrides:
+                                  description: QuarantineOverrides are the quarantine
+                                    overrides of the health event.
+                                  properties:
+                                    force:
+                                      description: Force makes the consumer act on
+                                        the fault.
+                                      type: boolean
+                                    skip:
+                                      description: Skip makes the consumer skip the
+                                        fault.
+                                      type: boolean
+                                  type: object
+                                recommendedAction:
+                                  description: RecommendedAction is the name of the
+                                    recommended action, such as RESTART_BM.
+                                  type: string
+                                seq:
+                                  description: |-
+                                    Seq is the write number of the last write of the fault. The event ID of the fault is the UID of the
+                                    object, a dash and this number.
+                                  format: int64
+                                  minimum: 1
+                                  type: integer
+                              required:
+                              - generatedTimestamp
+                              - seq
+                              type: object
+                            maxItems: 256
+                            minItems: 1
+                            type: array
+                        required:
+                        - faults
+                        type: object
+                      maxItems: 128
+                      minItems: 1
+                      type: array
+                    version:
+                      description: Version is the version of the health events.
+                      format: int64
+                      maximum: 4294967295
+                      minimum: 0
+                      type: integer
+                  required:
+                  - agent
+                  - check
+                  - componentClass
+                  - devices
+                  - version
+                  type: object
+                maxItems: 128
+                type: array
+              seq:
+                description: |-
+                  Seq is the last write number. For each fault that it writes, the platform connector adds one to seq
+                  and gives the new value to the fault. A write with no fault, such as a clear, also adds one.
+                format: int64
+                minimum: 0
+                type: integer
+            required:
+            - seq
+            type: object
+            x-kubernetes-validations:
+            - message: spec.seq must not decrease
+              rule: self.seq >= oldSelf.seq
+          status:
+            description: |-
+              Status holds one section for each consumer that acts on the faults. Each consumer writes only its own
+              section.
+            properties:
+              faultQuarantine:
+                description: FaultQuarantine is the section of fault-quarantine.
+                properties:
+                  endedUpTo:
+                    description: |-
+                      EndedUpTo is the spec.seq that fault-quarantine read when it recorded the end of a session, Released or
+                      Cancelled. Each entry of the quarantine annotation of an ended session has a seq at or below it. So
+                      fault-quarantine can tell a late report of an uncordon on an ended session from one on a later session.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  reportAgainUpTo:
+                    description: |-
+                      ReportAgainUpTo is a report-again request for each open fault whose seq is at or below it. After the
+                      platform connector sees the request, it writes the next repeat of each of these faults. The platform
+                      connector sees the request when it reads or writes the object. At a repeat, it reads the object again if
+                      it last read or wrote the object at least one minute before.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  session:
+                    description: |-
+                      Session is the number of the latest quarantine session. It increases by one in the write that records
+                      the start of a quarantine.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  state:
+                    description: 'State is the state of the latest session: Quarantined,
+                      WouldQuarantine, Released or Cancelled.'
+                    type: string
+                required:
+                - reportAgainUpTo
+                - session
+                type: object
+                x-kubernetes-validations:
+                - message: session must not decrease
+                  rule: self.session >= oldSelf.session
+                - message: reportAgainUpTo must not decrease
+                  rule: self.reportAgainUpTo >= oldSelf.reportAgainUpTo
+                - message: endedUpTo must not decrease
+                  rule: '!has(oldSelf.endedUpTo) || (has(self.endedUpTo) && self.endedUpTo
+                    >= oldSelf.endedUpTo)'
+              faultRemediation:
+                description: FaultRemediation is the section of fault-remediation.
+                properties:
+                  remediations:
+                    description: Remediations are the remediation records of the session.
+                    items:
+                      description: RemediationRecord is one remediation attempt of
+                        a quarantine session.
+                      properties:
+                        action:
+                          description: Action is the remediation action, such as RESTART_BM.
+                          type: string
+                        dryRun:
+                          description: DryRun is true for a record that fault-remediation
+                            wrote in dry run.
+                          type: boolean
+                        fault:
+                          description: Fault is the seq number of the fault that the
+                            remediation is for.
+                          format: int64
+                          type: integer
+                        request:
+                          description: Request is the name of the maintenance CR.
+                          type: string
+                        ruleSet:
+                          description: RuleSet is the remediation rule set that selected
+                            the action. Empty is the default rule set.
+                          type: string
+                        startedSeq:
+                          description: |-
+                            StartedSeq is the spec.seq that fault-remediation read when it decided on the remediation. When
+                            fault-remediation records Running, it raises startedSeq to the spec.seq of its second read.
+                          format: int64
+                          type: integer
+                        state:
+                          description: State is Pending, Running, Succeeded or Failed.
+                          type: string
+                        target:
+                          description: Target is the entity that the remediation acts
+                            on. A record with no target acts on the whole node.
+                          properties:
+                            type:
+                              description: Type is the entity type, such as GPU_UUID.
+                              type: string
+                            value:
+                              description: Value is the entity value.
+                              type: string
+                          required:
+                          - type
+                          - value
+                          type: object
+                      required:
+                      - action
+                      - fault
+                      - startedSeq
+                      - state
+                      type: object
+                    maxItems: 256
+                    type: array
+                  reportAgainUpTo:
+                    description: |-
+                      ReportAgainUpTo is a report-again request, which fault-remediation makes when a remediation attempt
+                      finishes.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  session:
+                    description: Session is the quarantine session of the records
+                      in this section.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  stopped:
+                    description: Stopped are the seq numbers of the open faults that
+                      a remediation stop rule set stopped.
+                    items:
+                      format: int64
+                      type: integer
+                    maxItems: 256
+                    type: array
+                required:
+                - reportAgainUpTo
+                - session
+                type: object
+                x-kubernetes-validations:
+                - message: session must not decrease
+                  rule: self.session >= oldSelf.session
+                - message: reportAgainUpTo must not decrease
+                  rule: self.reportAgainUpTo >= oldSelf.reportAgainUpTo
+              nodeDrainer:
+                description: NodeDrainer is the section of node-drainer.
+                properties:
+                  drains:
+                    description: Drains are the drain records of the session.
+                    items:
+                      description: DrainRecord is one drain of a quarantine session.
+                      properties:
+                        dryRun:
+                          description: DryRun is true for a record that node-drainer
+                            wrote in dry run.
+                          type: boolean
+                        faults:
+                          description: Faults are the seq numbers of the open faults
+                            that the drain covers.
+                          items:
+                            format: int64
+                            type: integer
+                          maxItems: 256
+                          type: array
+                        finishedAt:
+                          description: FinishedAt is the end of the drain.
+                          format: date-time
+                          pattern: ^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}(Z|[+-]([01]\d|2[0-4]):([0-5]\d|60))$
+                          type: string
+                        force:
+                          description: |-
+                            Force is true when a fault that started or joined the record set drainOverrides.force in a built-in drain.
+                            The record keeps it after that fault clears. A custom drain reads no force, so its records never set it.
+                          type: boolean
+                        request:
+                          description: Request is the name of the custom drain of
+                            the record. It is empty for a built-in drain.
+                          type: string
+                        scope:
+                          description: Scope is the entity that a partial drain covers.
+                            A record with no scope drains the whole node.
+                          properties:
+                            type:
+                              description: Type is the entity type, such as GPU_UUID.
+                              type: string
+                            value:
+                              description: Value is the entity value.
+                              type: string
+                          required:
+                          - type
+                          - value
+                          type: object
+                        startedAt:
+                          description: StartedAt is the start of the drain, on the
+                            clock of node-drainer. The drain timeout counts from it.
+                          format: date-time
+                          pattern: ^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}(Z|[+-]([01]\d|2[0-4]):([0-5]\d|60))$
+                          type: string
+                        state:
+                          description: State is Running, Succeeded or Failed.
+                          type: string
+                      required:
+                      - startedAt
+                      - state
+                      type: object
+                    maxItems: 256
+                    type: array
+                  method:
+                    description: Method is the drain method of the session, BuiltIn
+                      or Custom. It is empty until node-drainer chooses it.
+                    type: string
+                  reportAgainUpTo:
+                    description: ReportAgainUpTo is a report-again request, which
+                      node-drainer makes when a drain fails.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  ruleSet:
+                    description: RuleSet is the drain rule set of the session. Empty
+                      is the default rule set.
+                    type: string
+                  session:
+                    description: Session is the quarantine session of the records
+                      in this section.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  skipped:
+                    description: Skipped are the seq numbers of the open faults that
+                      node-drainer skipped. They count as drained.
+                    items:
+                      format: int64
+                      type: integer
+                    maxItems: 256
+                    type: array
+                  stopped:
+                    description: Stopped are the seq numbers of the open faults that
+                      a drain stop rule set stopped.
+                    items:
+                      format: int64
+                      type: integer
+                    maxItems: 256
+                    type: array
+                required:
+                - reportAgainUpTo
+                - session
+                type: object
+                x-kubernetes-validations:
+                - message: session must not decrease
+                  rule: self.session >= oldSelf.session
+                - message: reportAgainUpTo must not decrease
+                  rule: self.reportAgainUpTo >= oldSelf.reportAgainUpTo
+            type: object
+            x-kubernetes-validations:
+            - message: status.faultQuarantine must not be removed
+              rule: '!has(oldSelf.faultQuarantine) || has(self.faultQuarantine)'
+            - message: status.nodeDrainer must not be removed
+              rule: '!has(oldSelf.nodeDrainer) || has(self.nodeDrainer)'
+            - message: status.faultRemediation must not be removed
+              rule: '!has(oldSelf.faultRemediation) || has(self.faultRemediation)'
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: status must not be removed
+          rule: '!has(oldSelf.status) || has(self.status)'
+        - message: reportAgainUpTo must not be above spec.seq
+          rule: '!has(self.status) || ((!has(self.status.faultQuarantine) || self.status.faultQuarantine.reportAgainUpTo
+            <= self.spec.seq) && (!has(self.status.nodeDrainer) || self.status.nodeDrainer.reportAgainUpTo
+            <= self.spec.seq) && (!has(self.status.faultRemediation) || self.status.faultRemediation.reportAgainUpTo
+            <= self.spec.seq))'
+    served: true
+    storage: true
+    subresources:
+      status: {}

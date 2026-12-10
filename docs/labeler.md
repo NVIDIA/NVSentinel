@@ -17,7 +17,7 @@ Different clusters have different GPU software configurations:
 The Labeler lets NVSentinel adapt automatically:
 
 - **No per-cluster configuration**: Deploy the same Helm chart everywhere.
-- **Automatic component selection**: Health monitors automatically use the correct DCGM API version.
+- **Automatic component selection**: Health monitors run only on nodes where their DCGM version matches.
 - **Runtime adaptation**: Components use different behavior for Kata Containers and for the standard runtime.
 - **Self-healing**: The Labeler updates labels automatically when the infrastructure changes.
 
@@ -40,7 +40,7 @@ NVSentinel components read these labels and configure themselves accordingly. Bo
 
 For example:
 
-- GPU Health Monitor uses the DCGM version label to select the correct DCGM API version
+- GPU Health Monitor runs only on nodes where the DCGM version label is `4.x`
 - Syslog Health Monitor uses the Kata label to adjust log collection methods
 - Components automatically adapt without manual reconfiguration
 
@@ -81,6 +81,10 @@ The Labeler applies these labels to nodes:
 **Values**: `3.x`, `4.x`, or empty if not detected
 
 This label shows the major version of DCGM that runs on the node.
+
+GPU Health Monitor runs only on nodes labelled `4.x`. DCGM 3.x is end-of-life, so a node labelled `3.x` runs no GPU Health Monitor pod.
+
+`nvidia-labeler` reads the version from the image of the DCGM pod that the GPU Operator runs on the node. In `operator-service` mode, it sets the label for you. In `external-hostengine` and `embedded-mode`, there is normally no DCGM pod to read, so you must label each GPU node yourself. When no DCGM pod gives a version, `nvidia-labeler` keeps a valid label that exists, but it never creates one. If a DCGM pod does run on the node, the version from its image replaces the label. A node without the label runs no GPU Health Monitor pod, and nothing reports an error. See [DCGM Version Node Label](configuration/gpu-health-monitor.md#dcgm-version-node-label).
 
 ### Driver Installed
 
@@ -143,7 +147,7 @@ The Labeler lets NVSentinel components adapt automatically to different cluster 
 
 ### Automatic Version Detection
 
-The Labeler examines the container images of DCGM and driver pods to get the version information. No manual configuration is necessary.
+The Labeler examines the container images of DCGM and driver pods to get the version information. No manual configuration is necessary, except for the DCGM version label in `external-hostengine` and `embedded-mode`.
 
 ### Informer-Based Architecture
 

@@ -21,6 +21,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,6 +62,7 @@ import (
 	sdkconfig "github.com/nvidia/nvsentinel/store-client/pkg/config"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 	"github.com/nvidia/nvsentinel/store-client/pkg/testutils"
+	"github.com/nvidia/nvsentinel/store-client/pkg/utils"
 )
 
 // mockDatabaseConfig is a simple mock implementation for testing
@@ -74,6 +76,37 @@ type mockDatabaseConfig struct {
 type mockDataStore struct {
 	documents map[string]map[string]any
 	mu        sync.RWMutex
+	updates   atomic.Int32
+	// evictionStatuses holds the user pods eviction status of each update that sets one.
+	evictionStatuses []string
+}
+
+// recordedEvictionStatuses returns the eviction statuses the updates set, oldest first.
+func (m *mockDataStore) recordedEvictionStatuses() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	return append([]string(nil), m.evictionStatuses...)
+}
+
+// updateEvictionStatus returns the user pods eviction status an update sets, if it sets one.
+func updateEvictionStatus(update any) (string, bool) {
+	updateMap, ok := update.(map[string]any)
+	if !ok {
+		return "", false
+	}
+
+	setMap, ok := updateMap["$set"].(map[string]any)
+	if !ok {
+		return "", false
+	}
+
+	statusMap, ok := setMap["healtheventstatus.userpodsevictionstatus"].(map[string]any)
+	if !ok {
+		return "", false
+	}
+
+	return fmt.Sprintf("%v", statusMap["status"]), true
 }
 
 func newMockDataStore() *mockDataStore {
@@ -89,6 +122,14 @@ func (m *mockDataStore) storeEvent(nodeName string, event map[string]any) {
 }
 
 func (m *mockDataStore) UpdateDocument(ctx context.Context, filter, update any) (*sdkclient.UpdateResult, error) {
+	m.updates.Add(1)
+
+	if status, ok := updateEvictionStatus(update); ok {
+		m.mu.Lock()
+		m.evictionStatuses = append(m.evictionStatuses, status)
+		m.mu.Unlock()
+	}
+
 	// Mock implementation - just return success
 	return &sdkclient.UpdateResult{
 		MatchedCount:  1,
@@ -1138,6 +1179,34 @@ func TestReconciler_AllowCompletionRequeue(t *testing.T) {
 	}, 10*time.Second, 500*time.Millisecond, "awaiting-completion series should be removed once the node stops draining")
 }
 
+// A node deleted while its drain waits for a pod to finish ends the wait: the event is cancelled,
+// and the awaiting-completion series goes with the drain rather than report a wait forever.
+func TestReconciler_AllowCompletionDeletedNode_CancelsAndEndsTheWait(t *testing.T) {
+	setup := setupRequeueTest(t, []config.UserNamespace{
+		{Name: "completion-*", Mode: config.ModeAllowCompletion},
+	})
+
+	nodeName := "completion-deleted-node"
+	createNode(setup.ctx, t, setup.client, nodeName)
+
+	ns := &v1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "completion-deleted"}}
+	_, err := setup.client.CoreV1().Namespaces().Create(setup.ctx, ns, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	createPod(setup.ctx, t, setup.client, "completion-deleted", "running-pod", nodeName, v1.PodRunning, nil, nil, nil)
+	enqueueHealthEvent(setup.ctx, t, setup.queueMgr, setup.mockCollection, setup.healthEventStore, nodeName)
+
+	require.Eventually(t, func() bool {
+		return gaugeVecHasSeries(metrics.NodeDrainAwaitingCompletionEventTimestamp, nodeName)
+	}, 15*time.Second, 500*time.Millisecond, "the drain should wait for the running pod")
+
+	require.NoError(t, setup.client.CoreV1().Nodes().Delete(setup.ctx, nodeName, metav1.DeleteOptions{}))
+
+	require.Eventually(t, func() bool {
+		return !gaugeVecHasSeries(metrics.NodeDrainAwaitingCompletionEventTimestamp, nodeName)
+	}, 30*time.Second, 500*time.Millisecond, "the wait should end once the node is deleted")
+}
+
 // TestReconciler_MultipleNodesRequeue validates concurrent draining of multiple nodes through the queue.
 // Ensures the queue handles multiple nodes independently without interference.
 func TestReconciler_MultipleNodesRequeue(t *testing.T) {
@@ -1452,7 +1521,7 @@ func setupDirectTest(t *testing.T, userNamespaces []config.UserNamespace, dryRun
 		SystemNamespaces:              "kube-*",
 		DeleteAfterTimeoutMinutes:     5,
 		NotReadyTimeoutMinutes:        2,
-		DrainGPUPods:                  enableDrainGPUPods,
+		DrainOnlyConfiguredDevicePods: enableDrainGPUPods,
 		UserNamespaces:                userNamespaces,
 		PartialDrainEnabled:           true,
 		PartialRemediationEntityTypes: modeltest.GPUEntityTypes(),
@@ -1496,11 +1565,11 @@ func setupConfiguredTest(t *testing.T, tomlConfig config.TomlConfig, dryRun bool
 		client,
 		1*time.Minute,
 		new(2),
-		tomlConfig.DrainGPUPods,
+		tomlConfig.DrainOnlyConfiguredDevicePods,
 		tomlConfig.PartialRemediationEntityTypes,
 		dryRun,
 		tomlConfig.SystemNamespaces,
-		informers.NodeFields(nil),
+		informers.NodeFieldsWithRules(nil, config.NodeRuleExpressions(tomlConfig.RuleSets)),
 		policies.LabelKeys()...,
 	)
 	require.NoError(t, err)
@@ -1586,7 +1655,7 @@ func setupCustomDrain(t *testing.T, customDrainConfig config.CustomDrainConfig,
 		SystemNamespaces:              "kube-*",
 		DeleteAfterTimeoutMinutes:     5,
 		NotReadyTimeoutMinutes:        2,
-		DrainGPUPods:                  false,
+		DrainOnlyConfiguredDevicePods: false,
 		UserNamespaces:                userNamespaces,
 		CustomDrain:                   customDrainConfig,
 		PartialDrainEnabled:           true,
@@ -1778,8 +1847,9 @@ func assertNodeLabel(t *testing.T, client kubernetes.Interface, ctx context.Cont
 	}, 30*time.Second, 1*time.Second)
 }
 
-// nodeStateLabel reads the node state label from the API server, where the state manager reads it: the node cache
-// does not keep the label. An empty value means the node has no state label or one with an empty value.
+// nodeStateLabel reads the node state label from the API server, where the state manager reads it.
+// The node cache also keeps the label for the drain-stopped gauge. An empty value means the node
+// has no state label or one with an empty value.
 func nodeStateLabel(t *testing.T, setup *testSetup, nodeName string) statemanager.NVSentinelStateLabelValue {
 	t.Helper()
 
@@ -1988,6 +2058,32 @@ func TestReconciler_CoveredAlreadyDrainedRecordsScope(t *testing.T) {
 	require.GreaterOrEqual(t, partialSkipped, 1.0)
 }
 
+func TestReconciler_CoveredAlreadyDrained_MovesDrainStoppedToDrainSucceeded(t *testing.T) {
+	const nodeName = "covered-drain-stopped-node"
+
+	setup := setupDirectTest(t, []config.UserNamespace{
+		{Name: "test-*", Mode: config.ModeImmediateEvict},
+	}, false)
+	prepareCoveredNode(t, setup, nodeName)
+
+	node, err := setup.client.CoreV1().Nodes().Get(setup.ctx, nodeName, metav1.GetOptions{})
+	require.NoError(t, err)
+	node.Labels[statemanager.NVSentinelStateLabelKey] = string(statemanager.DrainStoppedLabelValue)
+	_, err = setup.client.CoreV1().Nodes().Update(setup.ctx, node, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	waitForCachedNodeLabel(t, setup.informersInstance, nodeName,
+		statemanager.NVSentinelStateLabelKey, string(statemanager.DrainStoppedLabelValue))
+
+	event := partialQuarantinedEvent(nodeName, model.AlreadyQuarantined)
+	event["healtheventstatus"].(*protos.HealthEventStatus).DrainDecision = &protos.DrainDecision{
+		Method: model.DrainMethodBuiltIn,
+		Scope:  &protos.Entity{EntityType: "GPU_UUID", EntityValue: "GPU-0"},
+	}
+	require.NoError(t, setup.reconciler.ProcessEventGeneric(
+		setup.ctx, event, setup.mockCollection, setup.healthEventStore, nodeName))
+	require.Equal(t, statemanager.DrainSucceededLabelValue, nodeStateLabel(t, setup, nodeName))
+}
+
 // TestReconciler_CoveredAlreadyDrainedKeepsExistingRecord does not replace a decision that is
 // already stored on the event.
 func TestReconciler_CoveredAlreadyDrainedKeepsExistingRecord(t *testing.T) {
@@ -2015,6 +2111,76 @@ func TestReconciler_CoveredAlreadyDrainedRequeuesWhenRecordExists(t *testing.T) 
 	require.Contains(t, updates.filters[0], "healtheventstatus.draindecision",
 		"the update must match only while no decision is stored")
 	assert.Nil(t, updates.filters[0]["healtheventstatus.draindecision"])
+}
+
+// TestReconciler_AlreadyQuarantinedProducerIDSkipsOwnAnnotationEntry covers an AlreadyQuarantined event whose producer
+// set HealthEvent.Id to an id other than the record key. fault-quarantine lists the event in the quarantine annotation
+// under its record key, so the check for an earlier completed drain skips that entry and looks up only the other
+// events of the annotation.
+func TestReconciler_AlreadyQuarantinedProducerIDSkipsOwnAnnotationEntry(t *testing.T) {
+	setup := setupDirectTest(t, []config.UserNamespace{
+		{Name: "test-*", Mode: config.ModeImmediateEvict},
+	}, false)
+
+	// The ids are not 24 hex characters, which the store query would turn into ObjectIDs.
+	nodeName := "producer-id-quarantined-node"
+	recordKey := nodeName + "-event"
+
+	annotationValue, err := createHealthEventAnnotationsMap([]*protos.HealthEvent{
+		{Id: recordKey, NodeName: nodeName, CheckName: "test-check"},
+		{Id: "earlier-event", NodeName: nodeName, CheckName: "earlier-check"},
+	})
+	require.NoError(t, err)
+	createNodeWithLabelsAndAnnotations(setup.ctx, t, setup.client, nodeName,
+		map[string]string{statemanager.NVSentinelStateLabelKey: string(statemanager.QuarantinedLabelValue)},
+		map[string]string{common.QuarantineHealthEventAnnotationKey: annotationValue})
+	waitForNodeInInformer(t, setup.informersInstance, nodeName)
+
+	// Neither drain has completed, so the check looks up every entry that it does not skip, in any order.
+	inProgress := func(id string) datastore.HealthEventWithStatus {
+		return datastore.HealthEventWithStatus{
+			HealthEvent: &protos.HealthEvent{Id: id, NodeName: nodeName},
+			HealthEventStatus: datastore.HealthEventStatus{
+				NodeQuarantined:        ptr.To(datastore.Quarantined),
+				UserPodsEvictionStatus: datastore.OperationStatus{Status: datastore.StatusInProgress},
+			},
+		}
+	}
+	healthEventStore := &recordingHealthEventStore{byID: map[string]datastore.HealthEventWithStatus{
+		recordKey:       inProgress(recordKey),
+		"earlier-event": inProgress("earlier-event"),
+	}}
+
+	event := createHealthEvent(healthEventOptions{nodeName: nodeName, nodeQuarantined: model.AlreadyQuarantined})
+	event["healthevent"].(*protos.HealthEvent).Id = "producer-uuid"
+
+	require.NoError(t, setup.reconciler.ProcessEventGeneric(setup.ctx, event, setup.mockCollection, healthEventStore,
+		nodeName))
+
+	assert.Contains(t, healthEventStore.queried, "earlier-event", "the check looks up the other events")
+	assert.NotContains(t, healthEventStore.queried, recordKey, "the check skips the entry of the event itself")
+}
+
+// recordingHealthEventStore answers each lookup by _id from byID and keeps the ids it was asked for. The pass calls it
+// synchronously, so a test reads queried after the pass.
+type recordingHealthEventStore struct {
+	datastore.HealthEventStore
+	byID    map[string]datastore.HealthEventWithStatus
+	queried []string
+}
+
+// FindHealthEventsByQuery keeps the queried _id and returns the stored event with that id, if any. An id of 24 hex
+// characters is an ObjectID in the query, so it is kept as an empty id and not found.
+func (s *recordingHealthEventStore) FindHealthEventsByQuery(_ context.Context,
+	builder datastore.QueryBuilder) ([]datastore.HealthEventWithStatus, error) {
+	id, _ := builder.ToMongo()["_id"].(string)
+	s.queried = append(s.queried, id)
+
+	if event, ok := s.byID[id]; ok {
+		return []datastore.HealthEventWithStatus{event}, nil
+	}
+
+	return nil, nil
 }
 
 // TestReconciler_HealthyAndSkipRecordNoScope keeps a healthy event and a skipped event free of a
@@ -2050,6 +2216,12 @@ func TestReconciler_HealthyAndSkipRecordNoScope(t *testing.T) {
 			name:      "skip moves quarantined to drain-succeeded",
 			mutate:    skip,
 			label:     statemanager.QuarantinedLabelValue,
+			wantLabel: statemanager.DrainSucceededLabelValue,
+		},
+		{
+			name:      "skip moves drain-stopped to drain-succeeded",
+			mutate:    skip,
+			label:     statemanager.DrainStoppedLabelValue,
 			wantLabel: statemanager.DrainSucceededLabelValue,
 		},
 		{
@@ -2682,6 +2854,11 @@ func TestReconciler_CustomDrainHappyPath(t *testing.T) {
 			wantLabel:         statemanager.DrainSucceededLabelValue,
 		},
 		{
+			name:              "moves drain-stopped to drain-succeeded",
+			labelAtCompletion: statemanager.DrainStoppedLabelValue,
+			wantLabel:         statemanager.DrainSucceededLabelValue,
+		},
+		{
 			name:              "keeps remediating",
 			labelAtCompletion: statemanager.RemediatingLabelValue,
 			wantLabel:         statemanager.RemediatingLabelValue,
@@ -2767,6 +2944,255 @@ func TestReconciler_CustomDrainHappyPath(t *testing.T) {
 			}, 10*time.Second, 500*time.Millisecond, "CR should be deleted after drain completes")
 		})
 	}
+}
+
+// deletedNodeTest is a custom drain whose DrainRequest was created, and whose node was then deleted.
+type deletedNodeTest struct {
+	setup       *testSetup
+	customDrain config.CustomDrainConfig
+	nodeName    string
+	event       map[string]any
+	gvr         schema.GroupVersionResource
+	crName      string
+}
+
+// crExists reports whether the event's DrainRequest is still on the API server.
+func (d *deletedNodeTest) crExists() bool {
+	_, err := d.setup.dynamicClient.Resource(d.gvr).Namespace("default").Get(d.setup.ctx, d.crName, metav1.GetOptions{})
+	return err == nil
+}
+
+// newDeletedNodeTest creates a node with a running pod, makes its event create a DrainRequest, and
+// deletes the node. The node is then missing from the cache, and the API server reports it deleted.
+func newDeletedNodeTest(t *testing.T, nodeName string) *deletedNodeTest {
+	t.Helper()
+
+	customDrainCfg := config.CustomDrainConfig{
+		Enabled:               true,
+		TemplateMountPath:     "../customdrain/testdata",
+		TemplateFileName:      "drain-template.yaml",
+		Namespace:             "default",
+		ApiGroup:              "drain.example.com",
+		Version:               "v1alpha1",
+		Kind:                  "DrainRequest",
+		StatusConditionType:   "Complete",
+		StatusConditionStatus: "True",
+	}
+
+	setup := setupCustomDrainTest(t, customDrainCfg)
+	createNode(setup.ctx, t, setup.client, nodeName)
+	createNamespace(setup.ctx, t, setup.client, "default")
+	createPod(setup.ctx, t, setup.client, "default", "pod-1", nodeName, v1.PodRunning, nil, nil, nil)
+
+	d := &deletedNodeTest{
+		setup:       setup,
+		customDrain: customDrainCfg,
+		nodeName:    nodeName,
+		event:       createHealthEvent(healthEventOptions{nodeName: nodeName, nodeQuarantined: model.Quarantined}),
+		gvr:         schema.GroupVersionResource{Group: "drain.example.com", Version: "v1alpha1", Resource: "drainrequests"},
+		crName:      customdrain.GenerateCRName(nodeName, nodeName+"-event"),
+	}
+	setup.mockDB.storeEvent(nodeName, d.event)
+
+	err := setup.reconciler.ProcessEventGeneric(setup.ctx, d.event, setup.mockDB, setup.healthEventStore, nodeName)
+	require.ErrorContains(t, err, "waiting for custom drain CR to complete")
+	require.Eventually(t, d.crExists, 10*time.Second, 500*time.Millisecond, "DrainRequest CR should be created")
+
+	// The API server has the node, whatever the cache shows.
+	deleted, err := setup.informersInstance.NodeDeleted(setup.ctx, nodeName)
+	require.NoError(t, err)
+	require.False(t, deleted)
+
+	require.NoError(t, setup.client.CoreV1().Nodes().Delete(setup.ctx, nodeName, metav1.DeleteOptions{}))
+	require.Eventually(t, func() bool {
+		_, err := setup.informersInstance.GetNode(nodeName)
+		return errors.IsNotFound(err)
+	}, 10*time.Second, 100*time.Millisecond, "a node missing from the cache should be a NotFound")
+
+	deleted, err = setup.informersInstance.NodeDeleted(setup.ctx, nodeName)
+	require.NoError(t, err)
+	require.True(t, deleted, "the API server reports the node deleted")
+
+	return d
+}
+
+// A node deleted while its custom drain runs cannot complete the DrainRequest: no plugin can
+// drain a missing node. The event is cancelled and its DrainRequest deleted with it.
+func TestReconciler_CustomDrainDeletedNode_CancelsEventAndDeletesItsCR(t *testing.T) {
+	d := newDeletedNodeTest(t, "custom-drain-deleted-node")
+
+	err := d.setup.reconciler.ProcessEventGeneric(d.setup.ctx, d.event, d.setup.mockDB, d.setup.healthEventStore, d.nodeName)
+	require.NoError(t, err, "the event of a deleted node ends instead of waiting for its CR")
+	require.Eventually(t, func() bool { return !d.crExists() }, 10*time.Second, 500*time.Millisecond,
+		"the DrainRequest CR of the cancelled event should be deleted")
+}
+
+// deleteFailingDynamicClient fails every Delete while fail is set, as a transient API server error
+// would, and passes the rest through. It records whether the last Delete had a deadline.
+type deleteFailingDynamicClient struct {
+	dynamic.Interface
+	fail        *atomic.Bool
+	sawDeadline *atomic.Bool
+}
+
+func (c deleteFailingDynamicClient) Resource(gvr schema.GroupVersionResource) dynamic.NamespaceableResourceInterface {
+	return deleteFailingResource{c.Interface.Resource(gvr), c}
+}
+
+type deleteFailingResource struct {
+	dynamic.NamespaceableResourceInterface
+	client deleteFailingDynamicClient
+}
+
+func (r deleteFailingResource) Namespace(namespace string) dynamic.ResourceInterface {
+	return deleteFailingNamespacedResource{r.NamespaceableResourceInterface.Namespace(namespace), r.client}
+}
+
+type deleteFailingNamespacedResource struct {
+	dynamic.ResourceInterface
+	client deleteFailingDynamicClient
+}
+
+func (r deleteFailingNamespacedResource) Delete(ctx context.Context, name string, options metav1.DeleteOptions,
+	subresources ...string) error {
+	_, hasDeadline := ctx.Deadline()
+	r.client.sawDeadline.Store(hasDeadline)
+
+	if r.client.fail.Load() {
+		return fmt.Errorf("injected DrainRequest delete failure")
+	}
+
+	return r.ResourceInterface.Delete(ctx, name, options, subresources...)
+}
+
+// newCustomDrainReconciler builds a second reconciler on the cluster of setup, with its own dynamic
+// client, and returns its REST mapper too. The mapper reads discoveryClient, or the API server's
+// discovery when it is nil.
+func newCustomDrainReconciler(t *testing.T, setup *testSetup, customDrainConfig config.CustomDrainConfig,
+	dynamicClient dynamic.Interface, discoveryClient discovery.DiscoveryInterface,
+) (*reconciler.Reconciler, *restmapper.DeferredDiscoveryRESTMapper) {
+	t.Helper()
+
+	if discoveryClient == nil {
+		var err error
+
+		discoveryClient, err = discovery.NewDiscoveryClientForConfig(setup.restConfig)
+		require.NoError(t, err)
+	}
+
+	restMapper := restmapper.NewDeferredDiscoveryRESTMapper(memory.NewMemCacheClient(discoveryClient))
+	r, err := reconciler.NewReconciler(config.ReconcilerConfig{
+		TomlConfig: config.TomlConfig{
+			EvictionTimeoutInSeconds:      config.Duration{Duration: 30 * time.Second},
+			SystemNamespaces:              "kube-*",
+			DeleteAfterTimeoutMinutes:     5,
+			NotReadyTimeoutMinutes:        2,
+			CustomDrain:                   customDrainConfig,
+			PartialRemediationEntityTypes: modeltest.GPUEntityTypes(),
+		},
+		DatabaseConfig: &mockDatabaseConfig{
+			connectionURI: "mongodb://localhost:27017", databaseName: "test_db", collectionName: "test_collection",
+		},
+		TokenConfig:  sdkclient.TokenConfig{ClientName: "test-client", TokenDatabase: "test_db", TokenCollection: "tokens"},
+		StateManager: statemanager.NewStateManager(setup.client),
+	}, false, setup.client, setup.informersInstance, setup.mockDB, nil, dynamicClient, restMapper)
+	require.NoError(t, err)
+
+	return r, restMapper
+}
+
+// A DrainRequest that cannot be deleted keeps the event of the deleted node retryable: the event is
+// not marked Cancelled until its DrainRequest is gone, whatever happens before the retry. A node of
+// the same name that registers meanwhile does not take the event back to a drain, and a quarantine
+// end does not take it to the ordinary cancellation, which ignores a failed delete.
+func TestReconciler_CustomDrainDeletedNode_FailedCleanupIsRetried(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		between func(t *testing.T, d *deletedNodeTest, r *reconciler.Reconciler)
+	}{
+		{name: "retried as it is"},
+		{
+			name: "a node of the same name registers",
+			between: func(t *testing.T, d *deletedNodeTest, _ *reconciler.Reconciler) {
+				createNode(d.setup.ctx, t, d.setup.client, d.nodeName)
+				waitForNodeInInformer(t, d.setup.informersInstance, d.nodeName)
+			},
+		},
+		{
+			name: "the quarantine ends",
+			between: func(_ *testing.T, d *deletedNodeTest, r *reconciler.Reconciler) {
+				r.HandleCancellation(d.setup.ctx, "", d.nodeName, model.UnQuarantined)
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d := newDeletedNodeTest(t, "custom-drain-retried-node")
+
+			var failDeletes, sawDeadline atomic.Bool
+
+			failDeletes.Store(true)
+
+			r, _ := newCustomDrainReconciler(t, d.setup, d.customDrain,
+				deleteFailingDynamicClient{d.setup.dynamicClient, &failDeletes, &sawDeadline}, nil)
+			process := func() error {
+				return r.ProcessEventGeneric(d.setup.ctx, d.event, d.setup.mockDB, d.setup.healthEventStore, d.nodeName)
+			}
+
+			updatesBefore := d.setup.mockDB.updates.Load()
+			require.ErrorContains(t, process(), "injected DrainRequest delete failure", "a failed deletion keeps the event retryable")
+			require.True(t, sawDeadline.Load(), "the cleanup has its own deadline")
+
+			if tt.between != nil {
+				tt.between(t, d, r)
+			}
+
+			require.ErrorContains(t, process(), "injected DrainRequest delete failure", "the event stays retryable")
+			require.Equal(t, updatesBefore, d.setup.mockDB.updates.Load(), "no status is written while the cleanup fails")
+			require.True(t, d.crExists())
+
+			failDeletes.Store(false)
+			require.NoError(t, process())
+
+			statuses := d.setup.mockDB.recordedEvictionStatuses()
+			require.NotEmpty(t, statuses)
+			require.Equal(t, string(model.Cancelled), statuses[len(statuses)-1], "the retry marks the event Cancelled")
+			require.Eventually(t, func() bool { return !d.crExists() }, 10*time.Second, 500*time.Millisecond,
+				"the retry deletes the DrainRequest CR")
+
+			list, err := d.setup.dynamicClient.Resource(d.gvr).Namespace("default").List(d.setup.ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			require.Empty(t, list.Items, "no DrainRequest is created for a node of the same name")
+		})
+	}
+}
+
+// A DrainRequest kind the API server stopped serving, as after its CRD is removed, leaves nothing to
+// delete: the event of a deleted node ends although discovery no longer finds the kind.
+func TestReconciler_CustomDrainDeletedNode_KindNoLongerServed_EventEnds(t *testing.T) {
+	d := newDeletedNodeTest(t, "custom-drain-unserved-node")
+
+	// Built while the kind is served, as at startup.
+	r, restMapper := newCustomDrainReconciler(t, d.setup, d.customDrain, d.setup.dynamicClient, nil)
+
+	crdGVR := schema.GroupVersionResource{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"}
+	require.NoError(t, d.setup.dynamicClient.Resource(crdGVR).Delete(d.setup.ctx, "drainrequests.drain.example.com",
+		metav1.DeleteOptions{}))
+	require.Eventually(t, func() bool {
+		_, err := d.setup.dynamicClient.Resource(d.gvr).Namespace("default").List(d.setup.ctx, metav1.ListOptions{})
+		return errors.IsNotFound(err)
+	}, 30*time.Second, 500*time.Millisecond, "the API server should stop serving DrainRequest")
+
+	// Discovery now misses the kind.
+	restMapper.Reset()
+
+	updatesBefore := d.setup.mockDB.updates.Load()
+
+	err := r.ProcessEventGeneric(d.setup.ctx, d.event, d.setup.mockDB, d.setup.healthEventStore, d.nodeName)
+	require.NoError(t, err, "no DrainRequest is left, so the event of the deleted node ends")
+	require.Greater(t, d.setup.mockDB.updates.Load(), updatesBefore)
+
+	statuses := d.setup.mockDB.recordedEvictionStatuses()
+	require.Equal(t, string(model.Cancelled), statuses[len(statuses)-1], "the event is marked Cancelled")
 }
 
 // In dry run node-drainer must not hand the node to the external drain controller, so the
@@ -2921,6 +3347,79 @@ func TestReconciler_CustomDrainMultipleEventsOnSameNode(t *testing.T) {
 	}, 10*time.Second, 500*time.Millisecond, "Event A's CR should be cleaned up")
 }
 
+// TestReconciler_CustomDrainProducerIDFindsOwnCR covers an event whose producer set HealthEvent.Id to an id other than
+// the record key, as lifecycle-manager does. node-drainer creates the custom drain CR of the event under the record
+// key. The pass after that CR completes marks the event AlreadyDrained and deletes the CR, while the CR of another
+// event of the node that still runs stays. A producer id that is not a valid object name does not hold the event back.
+func TestReconciler_CustomDrainProducerIDFindsOwnCR(t *testing.T) {
+	setup := setupCustomDrain(t, testCustomDrainConfig("scheduler=slurm"), nil)
+	createNamespace(setup.ctx, t, setup.client, "default")
+
+	tests := []struct {
+		name       string
+		producerID string
+		// otherCR creates the CR of another event of the node after the first pass and leaves it running.
+		otherCR bool
+	}{
+		{name: "another CR of the node still runs", producerID: "producer-uuid", otherCR: true},
+		{name: "producer id is not a valid object name", producerID: "team/mr-1"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			nodeName := testutils.GenerateTestNodeName("producer-id")
+			createNodeWithLabelsAndAnnotations(setup.ctx, t, setup.client, nodeName, map[string]string{
+				"scheduler":                          "slurm",
+				statemanager.NVSentinelStateLabelKey: string(statemanager.QuarantinedLabelValue),
+			}, nil)
+			waitForCachedNodeLabel(t, setup.informersInstance, nodeName, "scheduler", "slurm")
+
+			// The record key stays the fixture _id, nodeName-event. Only the id that the producer set differs.
+			event := createHealthEvent(healthEventOptions{nodeName: nodeName, nodeQuarantined: model.Quarantined})
+			event["healthevent"].(*protos.HealthEvent).Id = tt.producerID
+			setup.mockDB.storeEvent(nodeName, event)
+			store := &recordingDataStore{mockDataStore: setup.mockDB}
+
+			err := setup.reconciler.ProcessEventGeneric(setup.ctx, event, store, setup.healthEventStore, nodeName)
+			require.ErrorContains(t, err, "waiting for custom drain CR to complete")
+			requireCustomDrainCR(t, setup, nodeName)
+			applyRecordedDrainDecision(t, event, store.updates)
+
+			// The other CR is created after the first pass: a pass creates a CR only on a node that has none.
+			otherCRName := customdrain.GenerateCRName(nodeName, nodeName+"-other")
+			if tt.otherCR {
+				createCustomDrainCRWithoutRecord(t, setup, createHealthEvent(healthEventOptions{
+					nodeName: nodeName, eventID: nodeName + "-other", nodeQuarantined: model.Quarantined,
+				}))
+			}
+
+			completeCustomDrainCR(t, setup, nodeName)
+			updatesBefore := len(store.updates)
+
+			require.NoError(t, setup.reconciler.ProcessEventGeneric(setup.ctx, event, store, setup.healthEventStore,
+				nodeName), "the pass after the CR of the event completes marks the event drained")
+			require.Equal(t, datastore.AlreadyDrained, latestEvictionStatus(t, store.updates[updatesBefore:]))
+			assert.Equal(t, model.DrainMethodCustom, latestDrainDecision(t, store.updates)["method"])
+			assert.Equal(t, 1, drainDecisionUpdateCount(store.updates), "the decision of the first pass stays")
+
+			crs := setup.dynamicClient.Resource(drainRequestGVR()).Namespace("default")
+			ownCRName := customdrain.GenerateCRName(nodeName, nodeName+"-event")
+			require.Eventually(t, func() bool {
+				_, getErr := crs.Get(setup.ctx, ownCRName, metav1.GetOptions{})
+				return errors.IsNotFound(getErr)
+			}, 10*time.Second, 200*time.Millisecond, "the completed CR of the event is deleted")
+
+			if tt.otherCR {
+				_, err = crs.Get(setup.ctx, otherCRName, metav1.GetOptions{})
+				require.NoError(t, err, "the CR of the other event stays")
+			} else {
+				require.Equal(t, statemanager.DrainSucceededLabelValue, nodeStateLabel(t, setup, nodeName),
+					"the completed CR of the event moves the label")
+			}
+		})
+	}
+}
+
 // transitionErrorStateManager writes the conditional label through the wrapped state manager and then reports an
 // unexpected transition, as a state manager that validates the transition after the write does.
 type transitionErrorStateManager struct {
@@ -2972,12 +3471,12 @@ func TestReconciler_CustomDrainCRDNotFound(t *testing.T) {
 	restMapper := restmapper.NewDeferredDiscoveryRESTMapper(cachedClient)
 
 	tomlConfig := config.TomlConfig{
-		EvictionTimeoutInSeconds:  config.Duration{Duration: 30 * time.Second},
-		SystemNamespaces:          "kube-*",
-		DeleteAfterTimeoutMinutes: 5,
-		NotReadyTimeoutMinutes:    2,
-		DrainGPUPods:              false,
-		CustomDrain:               customDrainCfg,
+		EvictionTimeoutInSeconds:      config.Duration{Duration: 30 * time.Second},
+		SystemNamespaces:              "kube-*",
+		DeleteAfterTimeoutMinutes:     5,
+		NotReadyTimeoutMinutes:        2,
+		DrainOnlyConfiguredDevicePods: false,
+		CustomDrain:                   customDrainCfg,
 		UserNamespaces: []config.UserNamespace{
 			{Name: "*", Mode: config.ModeImmediateEvict},
 		},
@@ -3371,31 +3870,49 @@ func TestReconciler_DrainDecision_LostRaceFollowsStoredDecision(t *testing.T) {
 
 // TestReconciler_DrainDecision_CompletedCRWithoutRecordRecordsCustom covers the custom drain CR
 // of an event that completed with no record, as a drain that started before node-drainer
-// recorded decisions leaves it. The pass records Custom, then marks the event drained.
+// recorded decisions leaves it. The pass records Custom, then marks the event drained, also for
+// an event whose producer set its own id.
 func TestReconciler_DrainDecision_CompletedCRWithoutRecordRecordsCustom(t *testing.T) {
-	nodeName := "completed-cr-node"
-	setup := startScopedCustomDrain(t, nodeName)
+	tests := []struct {
+		name       string
+		nodeName   string
+		producerID string
+	}{
+		{name: "event without a producer id", nodeName: "completed-cr-node"},
+		{name: "event with a producer id", nodeName: "completed-cr-producer-id-node", producerID: "producer-uuid"},
+	}
 
-	event := createHealthEvent(healthEventOptions{nodeName: nodeName, nodeQuarantined: model.Quarantined})
-	setup.mockDB.storeEvent(nodeName, event)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			nodeName := tt.nodeName
+			setup := startScopedCustomDrain(t, nodeName)
 
-	err := setup.reconciler.ProcessEventGeneric(setup.ctx, event, setup.mockDB, setup.healthEventStore, nodeName)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "waiting for custom drain CR to complete")
-	requireCustomDrainCR(t, setup, nodeName)
-	completeCustomDrainCR(t, setup, nodeName)
+			event := createHealthEvent(healthEventOptions{nodeName: nodeName, nodeQuarantined: model.Quarantined})
+			if tt.producerID != "" {
+				event["healthevent"].(*protos.HealthEvent).Id = tt.producerID
+			}
 
-	event["healtheventstatus"].(*protos.HealthEventStatus).DrainDecision = nil
-	store := &recordingDataStore{mockDataStore: setup.mockDB}
+			setup.mockDB.storeEvent(nodeName, event)
 
-	err = setup.reconciler.ProcessEventGeneric(setup.ctx, event, store, setup.healthEventStore, nodeName)
-	require.NoError(t, err)
-	assert.Equal(t, 1, drainDecisionUpdateCount(store.updates))
+			err := setup.reconciler.ProcessEventGeneric(setup.ctx, event, setup.mockDB, setup.healthEventStore, nodeName)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "waiting for custom drain CR to complete")
+			requireCustomDrainCR(t, setup, nodeName)
+			completeCustomDrainCR(t, setup, nodeName)
 
-	recorded := latestDrainDecision(t, store.updates)
-	assert.Equal(t, model.DrainMethodCustom, recorded["method"])
-	assert.Equal(t, model.CustomDrainNodeSelectorRuleSet, recorded["ruleset"])
-	assert.NotContains(t, recorded, "scope", "a drain of the full node stores no scope")
+			event["healtheventstatus"].(*protos.HealthEventStatus).DrainDecision = nil
+			store := &recordingDataStore{mockDataStore: setup.mockDB}
+
+			err = setup.reconciler.ProcessEventGeneric(setup.ctx, event, store, setup.healthEventStore, nodeName)
+			require.NoError(t, err)
+			assert.Equal(t, 1, drainDecisionUpdateCount(store.updates))
+
+			recorded := latestDrainDecision(t, store.updates)
+			assert.Equal(t, model.DrainMethodCustom, recorded["method"])
+			assert.Equal(t, model.CustomDrainNodeSelectorRuleSet, recorded["ruleset"])
+			assert.NotContains(t, recorded, "scope", "a drain of the full node stores no scope")
+		})
+	}
 }
 
 // TestReconciler_DrainDecision_PartialDrainRecordsScope stores the entity of a partial drain as
@@ -3478,6 +3995,7 @@ func requireCustomDrainCR(t *testing.T, setup *testSetup, nodeName string) {
 
 // createCustomDrainCRWithoutRecord creates the custom drain CR of the event through the custom
 // drain client and stores no drain decision, as node-drainer did before it recorded decisions.
+// The CR is named from the document ID of the event, as node-drainer names it.
 func createCustomDrainCRWithoutRecord(t *testing.T, setup *testSetup, event map[string]any) {
 	t.Helper()
 
@@ -3488,8 +4006,11 @@ func createCustomDrainCRWithoutRecord(t *testing.T, setup *testSetup, event map[
 	client, err := customdrain.NewClient(testCustomDrainConfig("scheduler=slurm"), setup.dynamicClient, restMapper, false)
 	require.NoError(t, err)
 
+	documentID, err := utils.ExtractDocumentID(event)
+	require.NoError(t, err)
+
 	healthEvent := event["healthevent"].(*protos.HealthEvent)
-	_, err = client.CreateDrainCR(setup.ctx, customdrain.TemplateData{HealthEvent: healthEvent, EventID: healthEvent.Id})
+	_, err = client.CreateDrainCR(setup.ctx, customdrain.TemplateData{HealthEvent: healthEvent, EventID: documentID})
 	require.NoError(t, err)
 }
 
@@ -3565,6 +4086,22 @@ func applyRecordedDrainDecision(t *testing.T, event map[string]any, updates []ma
 func latestDrainDecision(t *testing.T, updates []map[string]any) map[string]any {
 	t.Helper()
 
+	decision := latestDecisionMap(t, updates)
+	_, hasRuleset := decision["ruleset"]
+	_, hasCamelRuleSet := decision["ruleSet"]
+	assert.True(t, hasRuleset, "stored rule set key is ruleset")
+	assert.False(t, hasCamelRuleSet)
+	_, hasMethod := decision["method"]
+	assert.True(t, hasMethod)
+
+	return decision
+}
+
+// latestDecisionMap returns the last decision write as the store encodes it.
+// A stop decision has no method, so this does not check the method key.
+func latestDecisionMap(t *testing.T, updates []map[string]any) map[string]any {
+	t.Helper()
+
 	var decision map[string]any
 
 	for _, update := range updates {
@@ -3585,13 +4122,7 @@ func latestDrainDecision(t *testing.T, updates []map[string]any) map[string]any 
 		require.NoError(t, json.Unmarshal(raw, &decision))
 	}
 
-	require.NotNil(t, decision, "drain decision should be written before the drain action")
-	_, hasRuleset := decision["ruleset"]
-	_, hasCamelRuleSet := decision["ruleSet"]
-	assert.True(t, hasRuleset, "stored rule set key is ruleset")
-	assert.False(t, hasCamelRuleSet)
-	_, hasMethod := decision["method"]
-	assert.True(t, hasMethod)
+	require.NotNil(t, decision, "a drain decision should be stored")
 
 	return decision
 }
@@ -3641,6 +4172,7 @@ func drainDecisionUpdateCount(updates []map[string]any) int {
 type recordingDataStore struct {
 	*mockDataStore
 	mu      sync.Mutex
+	filters []map[string]any
 	updates []map[string]any
 }
 
@@ -3648,6 +4180,10 @@ type recordingDataStore struct {
 func (s *recordingDataStore) UpdateDocument(ctx context.Context, filter, update any) (*sdkclient.UpdateResult, error) {
 	if updateMap, ok := update.(map[string]any); ok {
 		s.mu.Lock()
+		if filterMap, filterOK := filter.(map[string]any); filterOK {
+			s.filters = append(s.filters, filterMap)
+		}
+
 		s.updates = append(s.updates, updateMap)
 		s.mu.Unlock()
 	}

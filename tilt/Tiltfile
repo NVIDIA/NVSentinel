@@ -324,31 +324,59 @@ cert_manager_objects = [
     'janitor-webhook-cert:certificate',
     'janitor-selfsigned-issuer:issuer',
     'janitor-provider-grpc-cert:certificate',
+]
+# lifecycle-manager renders these only with webhook.certProvider cert-manager,
+# and Tilt fails on a missing object.
+rendered_cert_manager = {}
+for obj in decode_yaml_stream(yaml):
+    if obj and obj.get('kind') in ('Certificate', 'Issuer'):
+        rendered_cert_manager['%s:%s' % (obj['metadata']['name'], obj['kind'].lower())] = True
+lifecycle_manager_cert = 'lifecycle-manager-webhook-cert:certificate' in rendered_cert_manager
+for name in [
     'lifecycle-manager-webhook-cert:certificate',
     'lifecycle-manager-selfsigned-issuer:issuer',
-]
+]:
+    if name in rendered_cert_manager:
+        cert_manager_objects.append(name)
 if preflight_enabled:
-    cert_manager_objects.extend([
+    # Only the cert-manager provider renders these; other webhook.certProvider
+    # values render none of them, and Tilt fails on a missing object.
+    rendered_cert_manager = {}
+    for obj in decode_yaml_stream(yaml):
+        if obj and obj.get('kind') in ('Certificate', 'Issuer'):
+            rendered_cert_manager['%s:%s' % (obj['metadata']['name'], obj['kind'].lower())] = True
+    for name in [
         'preflight-webhook-cert:certificate',
         'preflight-ca:certificate',
         'preflight-selfsigned:issuer',
         'preflight-ca-issuer:issuer',
-    ])
+    ]:
+        if name in rendered_cert_manager:
+            cert_manager_objects.append(name)
 if use_pc_deployment:
-    cert_manager_objects.extend([
+    # Only the cert-manager provider renders these; with tls.certProvider
+    # user-supplied, Tilt would fail on the missing objects.
+    for name in [
         'platform-connector-deployment-selfsigned-issuer:issuer',
         'platform-connector-deployment-ca:certificate',
         'platform-connector-deployment-ca-issuer:issuer',
         'platform-connector-deployment-grpc-cert:certificate',
-    ])
+    ]:
+        if name in rendered_cert_manager:
+            cert_manager_objects.append(name)
 if use_postgresql:
-    cert_manager_objects.extend([
+    # The chart renders these only without
+    # global.datastore.auth.clientCertSecretName; with it, Tilt would fail on
+    # the missing objects.
+    for name in [
         'postgresql-root-ca:certificate',
         'postgresql-ca-issuer:issuer',
         'selfsigned-ca-issuer:issuer',
         'postgresql-server-cert:certificate',
-        'postgresql-client-cert:certificate'
-    ])
+        'postgresql-client-cert:certificate',
+    ]:
+        if name in rendered_cert_manager:
+            cert_manager_objects.append(name)
 elif not disable_tls:
     # MongoDB cert-manager resources only needed when TLS is enabled
     if use_percona:
@@ -392,16 +420,19 @@ k8s_resource(
     resource_deps=['janitor', 'wait-for-janitor-provider-cert'],
 )
 
-local_resource(
-    'wait-for-lifecycle-manager-cert',
-    cmd='kubectl wait --for=condition=Ready --timeout=300s certificate/lifecycle-manager-webhook-cert -n nvsentinel',
-    resource_deps=['cert-manager-resources'],
-    allow_parallel=True,
-)
+lifecycle_manager_deps = ['nvcre-certification-crd']
+if lifecycle_manager_cert:
+    local_resource(
+        'wait-for-lifecycle-manager-cert',
+        cmd='kubectl wait --for=condition=Ready --timeout=300s certificate/lifecycle-manager-webhook-cert -n nvsentinel',
+        resource_deps=['cert-manager-resources'],
+        allow_parallel=True,
+    )
+    lifecycle_manager_deps.insert(0, 'wait-for-lifecycle-manager-cert')
 
 k8s_resource(
     'lifecycle-manager',
-    resource_deps=['wait-for-lifecycle-manager-cert', 'nvcre-certification-crd'],
+    resource_deps=lifecycle_manager_deps,
 )
 
 if use_percona:
@@ -480,6 +511,17 @@ k8s_resource(
     objects=['certifications.nvcre.nvidia.com:customresourcedefinition']
 )
 
+# values-tilt.yaml enables custom drain in node-drainer for labelled nodes. Only the DrainRequest
+# CRD and the drain template are installed (no slinky-drainer controller). The custom drain
+# end-to-end test marks DrainRequest status complete itself.
+k8s_yaml('../plugins/slinky-drainer/config/crd/nvsentinel.nvidia.com_drainrequests.yaml')
+k8s_resource(
+    new_name='drain-request-crd',
+    objects=['drainrequests.nvsentinel.nvidia.com:customresourcedefinition']
+)
+
+k8s_yaml('./drain-template-configmap.yaml')
+
 k8s_resource(
     'nvcre-certification-monitor',
     resource_deps=['platform-connectors', 'nvcre-certification-crd']
@@ -545,9 +587,12 @@ k8s_resource(
     resource_deps=[datastore_resource, 'platform-connector-deployment' if use_pc_deployment else 'platform-connectors']
 )
 
+# The node-drainer pod mounts the drain template, so the ConfigMap is applied with the node-drainer
+# Deployment. node-drainer also checks at startup that the DrainRequest CRD exists.
 k8s_resource(
     'node-drainer',
-    resource_deps=[datastore_resource]
+    objects=['drain-template:configmap:nvsentinel'],
+    resource_deps=[datastore_resource, 'drain-request-crd']
 )
 
 k8s_resource(
@@ -569,10 +614,6 @@ k8s_resource(
         'pod-ready:stage',
     ],
     resource_deps=['kwok']
-)
-k8s_resource(
-    workload='gpu-health-monitor-dcgm-3.x',
-    pod_readiness='ignore'
 )
 k8s_resource(
     workload='syslog-health-monitor-kata',

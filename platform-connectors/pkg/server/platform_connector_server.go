@@ -16,8 +16,11 @@ package server
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang/protobuf/ptypes/empty"
@@ -27,6 +30,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -97,7 +101,7 @@ func init() {
 
 // PlatformConnectorServer serves the PlatformConnector gRPC service for both
 // roles of the binary. A batch is validated, run through the pipeline and
-// handed to Connector, whose result is the reply. The node-local DaemonSet
+// handed to the connectors, whose result is the reply. The node-local DaemonSet
 // wires a set of ring buffers, so the reply is immediate and the connectors
 // process the batch later with their own retries; the deployment platform
 // connector wires the connectors themselves, so the reply waits for the
@@ -106,6 +110,11 @@ type PlatformConnectorServer struct {
 	pb.UnimplementedPlatformConnectorServer
 	Pipeline  *pipeline.Pipeline
 	Connector connectors.Connector
+	// BeforeDedup, if set, gets its own batch: each event with the changes of
+	// every pipeline stage except the deduplication stage. It is the
+	// Kubernetes store connector, or its ring buffer. The reply waits for it
+	// and for Connector. Without it, the pipeline copies no event.
+	BeforeDedup connectors.Connector
 }
 
 // ApplyEventDefaultsAndValidate fills per-event defaults in place and rejects
@@ -179,9 +188,7 @@ func (p *PlatformConnectorServer) handle(ctx context.Context, he *pb.HealthEvent
 		return outcomeRejected, err
 	}
 
-	if p.Pipeline != nil {
-		p.Pipeline.ProcessBatch(ctx, he.GetEvents())
-	}
+	beforeDedup := p.runPipeline(ctx, he)
 
 	// Counted after the pipeline so processing_strategy reflects the final stored
 	// value: a transformer can move an event to STORE_ONLY, and the label should name
@@ -195,21 +202,75 @@ func (p *PlatformConnectorServer) handle(ctx context.Context, he *pb.HealthEvent
 		).Inc()
 	}
 
-	if p.Connector != nil {
-		if err := p.Connector.ProcessBatch(ctx, he); err != nil {
-			tracing.RecordError(span, err)
+	if err := p.dispatch(ctx, he, beforeDedup); err != nil {
+		tracing.RecordError(span, err)
 
-			return outcomeFailed, batchFailure(ctx, err, eventCount)
-		}
+		return outcomeFailed, batchFailure(ctx, err, eventCount)
 	}
 
 	return outcomeOK, nil
 }
 
-// batchFailure turns a connector's failure into the reply: the caller's own
-// cancellation when it gave up (it resends with the same key); a status the
-// connector chose itself (a batch the datastore refuses as sent, which a
-// resend would not change); Unavailable otherwise, so that the caller retries.
+// runPipeline runs the batch through the pipeline and returns the batch for
+// BeforeDedup. Without a pipeline, that batch is he. Without BeforeDedup, the
+// pipeline copies no event and runPipeline returns nil.
+func (p *PlatformConnectorServer) runPipeline(ctx context.Context, he *pb.HealthEvents) *pb.HealthEvents {
+	if p.Pipeline == nil {
+		return he
+	}
+
+	if p.BeforeDedup == nil {
+		p.Pipeline.ProcessBatch(ctx, he.GetEvents())
+
+		return nil
+	}
+
+	return &pb.HealthEvents{
+		Version: he.GetVersion(),
+		Events:  p.Pipeline.ProcessBatchAndKeepBeforeDedup(ctx, he.GetEvents()),
+	}
+}
+
+// dispatch hands he to Connector and beforeDedup to BeforeDedup at the same
+// time, and waits for both. It joins their errors, the error of BeforeDedup
+// first, so that the reply carries the status that BeforeDedup chose (see
+// batchFailure).
+func (p *PlatformConnectorServer) dispatch(ctx context.Context, he, beforeDedup *pb.HealthEvents) error {
+	if p.BeforeDedup == nil {
+		return processBatch(ctx, p.Connector, he)
+	}
+
+	var (
+		wg             sync.WaitGroup
+		beforeDedupErr error
+	)
+
+	wg.Go(func() { beforeDedupErr = p.BeforeDedup.ProcessBatch(ctx, beforeDedup) })
+
+	err := processBatch(ctx, p.Connector, he)
+
+	wg.Wait()
+
+	return errors.Join(beforeDedupErr, err)
+}
+
+// processBatch hands he to c, if c is set.
+func processBatch(ctx context.Context, c connectors.Connector, he *pb.HealthEvents) error {
+	if c == nil {
+		return nil
+	}
+
+	return c.ProcessBatch(ctx, he)
+}
+
+// batchFailure turns a connector's failure into the reply. If the caller gave
+// up, the reply is the caller's own cancellation. The caller then resends the
+// batch with the same key. If the connector chose a status itself, the reply is
+// that status, which tells the caller whether to resend. The caller does not resend
+// after InvalidArgument, for a batch that the datastore refuses as sent. It
+// resends after Unavailable or ResourceExhausted from the Kubernetes store
+// connector. If the connector chose no status, the reply is Unavailable, so
+// that the caller retries.
 func batchFailure(ctx context.Context, err error, eventCount int) error {
 	if ctx.Err() != nil {
 		return status.FromContextError(ctx.Err()).Err()
@@ -223,3 +284,22 @@ func batchFailure(ctx context.Context, err error, eventCount int) error {
 
 	return status.Errorf(codes.Unavailable, "batch not processed: %v", err)
 }
+
+// ConnectionTagger is the gRPC stats handler that gives each client connection an id, unique in this
+// process. Every request of the connection carries the id in its context (see connectors.Connection). The
+// Kubernetes store connector keeps state for each monitor connection.
+type ConnectionTagger struct {
+	last atomic.Uint64
+}
+
+func (t *ConnectionTagger) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return connectors.WithConnection(ctx, t.last.Add(1))
+}
+
+func (*ConnectionTagger) HandleConn(context.Context, stats.ConnStats) {}
+
+func (*ConnectionTagger) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+	return ctx
+}
+
+func (*ConnectionTagger) HandleRPC(context.Context, stats.RPCStats) {}

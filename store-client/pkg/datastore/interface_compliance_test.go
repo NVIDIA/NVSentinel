@@ -23,8 +23,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
+	"github.com/nvidia/nvsentinel/store-client/pkg/datastore/providers/kubernetes"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore/providers/mongodb"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore/providers/postgresql"
+	"github.com/nvidia/nvsentinel/store-client/pkg/watcher"
 )
 
 // TestDataStoreInterfaceCompliance verifies that all provider implementations
@@ -35,6 +37,7 @@ func TestDataStoreInterfaceCompliance(t *testing.T) {
 	// These will fail to compile if the interfaces are not properly implemented
 	var _ datastore.DataStore = (*mongodb.AdaptedMongoStore)(nil)
 	var _ datastore.DataStore = (*postgresql.PostgreSQLDataStore)(nil)
+	var _ datastore.DataStore = (*kubernetes.DataStore)(nil)
 
 	t.Run("MongoDB implements DataStore", func(t *testing.T) {
 		// Verify MongoDB Store implements all DataStore methods
@@ -51,6 +54,38 @@ func TestDataStoreInterfaceCompliance(t *testing.T) {
 
 		assertImplementsInterface(t, storeType, interfaceType, "PostgreSQL DataStore")
 	})
+}
+
+// TestNodeStore_MongoDBAndPostgreSQL_ReturnErrNodeStoreUnsupported verifies that
+// each NodeStore method of MongoDB and PostgreSQL returns ErrNodeStoreUnsupported.
+func TestNodeStore_MongoDBAndPostgreSQL_ReturnErrNodeStoreUnsupported(t *testing.T) {
+	for name, store := range map[string]datastore.DataStore{
+		"MongoDB":    &mongodb.AdaptedMongoStore{},
+		"PostgreSQL": &postgresql.PostgreSQLDataStore{},
+	} {
+		t.Run(name+" returns ErrNodeStoreUnsupported", func(t *testing.T) {
+			nodeStore := store.NodeStore(datastore.ConsumerFaultQuarantine)
+			require.NotNil(t, nodeStore)
+
+			_, err := nodeStore.Watch(t.Context())
+			require.ErrorIs(t, err, datastore.ErrNodeStoreUnsupported)
+
+			_, err = nodeStore.View(t.Context(), "node")
+			require.ErrorIs(t, err, datastore.ErrNodeStoreUnsupported)
+
+			view := &datastore.NodeView{}
+			require.ErrorIs(t, nodeStore.RecordQuarantine(t.Context(), view, datastore.Quarantine{}),
+				datastore.ErrNodeStoreUnsupported)
+			require.ErrorIs(t, nodeStore.RecordRelease(t.Context(), view, datastore.Release{}),
+				datastore.ErrNodeStoreUnsupported)
+			require.ErrorIs(t, nodeStore.RecordDrain(t.Context(), view, datastore.DrainStatus{}),
+				datastore.ErrNodeStoreUnsupported)
+			require.ErrorIs(t, nodeStore.RecordRemediation(t.Context(), view, datastore.RemediationStatus{}),
+				datastore.ErrNodeStoreUnsupported)
+			require.ErrorIs(t, nodeStore.RequestReportAgain(t.Context(), view, 0), datastore.ErrNodeStoreUnsupported)
+			require.ErrorIs(t, nodeStore.Recheck(t.Context(), view), datastore.ErrNodeStoreUnsupported)
+		})
+	}
 }
 
 // TestHealthEventStoreInterfaceCompliance verifies that all provider
@@ -146,7 +181,7 @@ func TestChangeStreamWatcherInterfaceCompliance(t *testing.T) {
 	})
 }
 
-// TestProviderFactoryRegistration verifies that both providers are properly
+// TestProviderFactoryRegistration verifies that all providers are properly
 // registered with the factory and can be instantiated.
 func TestProviderFactoryRegistration(t *testing.T) {
 	t.Run("MongoDB provider is registered", func(t *testing.T) {
@@ -166,6 +201,25 @@ func TestProviderFactoryRegistration(t *testing.T) {
 		factory := datastore.GetProvider(datastore.ProviderPostgreSQL)
 		assert.NotNil(t, factory, "PostgreSQL provider factory should be available")
 	})
+
+	t.Run("Kubernetes provider is registered", func(t *testing.T) {
+		providers := datastore.SupportedProviders()
+		assert.Contains(t, providers, datastore.ProviderKubernetes,
+			"Kubernetes provider should be registered")
+
+		factory := datastore.GetProvider(datastore.ProviderKubernetes)
+		assert.NotNil(t, factory, "Kubernetes provider factory should be available")
+	})
+}
+
+// TestCreateChangeStreamWatcher_KubernetesProvider_ReturnsNoFactoryError verifies
+// that the kubernetes provider has no change stream watcher, because it keeps no
+// event history.
+func TestCreateChangeStreamWatcher_KubernetesProvider_ReturnsNoFactoryError(t *testing.T) {
+	_, err := watcher.CreateChangeStreamWatcher(t.Context(), &kubernetes.DataStore{},
+		watcher.WatcherConfig{ClientName: "test"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no watcher factory registered for provider: kubernetes")
 }
 
 // TestDataStoreReturnsCorrectInterfaces verifies that DataStore.HealthEventStore()

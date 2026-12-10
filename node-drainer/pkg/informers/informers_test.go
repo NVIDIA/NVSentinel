@@ -33,10 +33,14 @@ import (
 
 	"github.com/nvidia/nvsentinel/commons/pkg/celrule"
 	"github.com/nvidia/nvsentinel/commons/pkg/nodecache"
+	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model/modeltest"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
+	"github.com/nvidia/nvsentinel/node-drainer/pkg/metrics"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -281,6 +285,116 @@ func TestResourceClaimTransform_UnallocatedClaim_KeepsAllocationNil(t *testing.T
 	cached := transformed.(*resourcev1.ResourceClaim)
 	assert.Nil(t, cached.Status.Allocation, "an unallocated claim must stay unallocated in the cache")
 	assert.Equal(t, []string{"gpu.nvidia.com"}, claimDeviceClasses(&cached.Spec))
+}
+
+func TestNodeTransform_KeepsStateLabelWithoutRules(t *testing.T) {
+	t.Parallel()
+
+	node := &v1.Node{
+		Name: "node-a",
+		Labels: map[string]string{
+			statemanager.NVSentinelStateLabelKey: string(statemanager.DrainStoppedLabelValue),
+			"large":                              "metadata",
+		},
+	}
+
+	transformed, err := nodeTransform(NodeFields(nil))(node)
+	require.NoError(t, err)
+
+	assert.Equal(t, map[string]string{
+		statemanager.NVSentinelStateLabelKey: string(statemanager.DrainStoppedLabelValue),
+	}, transformed.(*v1.Node).Labels)
+}
+
+func TestSyncDrainStoppedGauge_FollowsTheLabel(t *testing.T) {
+	const nodeName = "gauge-stop-node"
+
+	metrics.CurrentDrainStoppedNodes.DeleteLabelValues(nodeName)
+	t.Cleanup(func() {
+		metrics.CurrentDrainStoppedNodes.DeleteLabelValues(nodeName)
+	})
+
+	stopped := &v1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name: nodeName,
+		Labels: map[string]string{
+			statemanager.NVSentinelStateLabelKey: string(statemanager.DrainStoppedLabelValue),
+		},
+	}}
+	draining := stopped.DeepCopy()
+	draining.Labels[statemanager.NVSentinelStateLabelKey] = string(statemanager.DrainingLabelValue)
+
+	addDrainStoppedGauge(draining)
+	_, found := drainStoppedGauge(t, nodeName)
+	require.False(t, found, "adding a non-stopped node does not create a series")
+
+	addDrainStoppedGauge(stopped)
+	value, found := drainStoppedGauge(t, nodeName)
+	require.True(t, found, "a drain-stopped label sets the series")
+	assert.Equal(t, float64(1), value)
+
+	updateDrainStoppedGauge(stopped, stopped.DeepCopy())
+	value, found = drainStoppedGauge(t, nodeName)
+	require.True(t, found, "an unchanged stopped state keeps the series")
+	assert.Equal(t, float64(1), value)
+
+	updateDrainStoppedGauge(stopped, draining)
+	_, found = drainStoppedGauge(t, nodeName)
+	assert.False(t, found, "another label removes the series")
+
+	updateDrainStoppedGauge(draining, draining.DeepCopy())
+	_, found = drainStoppedGauge(t, nodeName)
+	require.False(t, found, "an unchanged non-stopped state leaves the series absent")
+
+	updateDrainStoppedGauge(draining, stopped)
+	_, found = drainStoppedGauge(t, nodeName)
+	require.True(t, found)
+
+	removed := stopped.DeepCopy()
+	delete(removed.Labels, statemanager.NVSentinelStateLabelKey)
+	updateDrainStoppedGauge(stopped, removed)
+	_, found = drainStoppedGauge(t, nodeName)
+	assert.False(t, found, "removing the label removes the series")
+
+	addDrainStoppedGauge(stopped)
+	deleteDrainStoppedGauge(cache.DeletedFinalStateUnknown{Obj: stopped})
+	_, found = drainStoppedGauge(t, nodeName)
+	assert.False(t, found, "deleting the node removes the series")
+
+	require.NotPanics(t, func() {
+		deleteDrainStoppedGauge("not-a-node")
+		addDrainStoppedGauge(cache.DeletedFinalStateUnknown{Obj: "not-a-node"})
+		updateDrainStoppedGauge("not-a-node", stopped)
+	})
+}
+
+func drainStoppedGauge(t *testing.T, nodeName string) (float64, bool) {
+	t.Helper()
+
+	ch := make(chan prometheus.Metric)
+
+	go func() {
+		metrics.CurrentDrainStoppedNodes.Collect(ch)
+		close(ch)
+	}()
+
+	var (
+		value float64
+		found bool
+	)
+
+	for metric := range ch {
+		var dtoMetric dto.Metric
+		require.NoError(t, metric.Write(&dtoMetric))
+
+		for _, label := range dtoMetric.GetLabel() {
+			if label.GetName() == "node" && label.GetValue() == nodeName {
+				found = true
+				value = dtoMetric.GetGauge().GetValue()
+			}
+		}
+	}
+
+	return value, found
 }
 
 func TestNodeTransformRetainsEventAndEvaluatorFields(t *testing.T) {
@@ -607,6 +721,61 @@ func TestInformerTransformsIntegrateWithIndexes(t *testing.T) {
 	assert.Equal(t, node.UID, cachedNode.UID)
 	assert.Equal(t, node.ResourceVersion, cachedNode.ResourceVersion)
 	assert.Equal(t, node.Annotations, cachedNode.Annotations)
+}
+
+// A stop rule reads the live node. It must see the same fields as the cache, so a rule gives
+// the same result whichever copy it reads.
+func TestGetLiveNode_KeepsTheFieldsOfTheCache(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	testEnv := envtest.Environment{}
+	cfg, err := testEnv.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, testEnv.Stop()) })
+
+	client, err := kubernetes.NewForConfig(cfg)
+	require.NoError(t, err)
+
+	node, err := client.CoreV1().Nodes().Create(ctx, &v1.Node{
+		Name:   "node-a",
+		Labels: map[string]string{"pool": "quarantine-only", "unread": "value"},
+		Annotations: map[string]string{
+			common.QuarantineHealthEventAnnotationKey: `{"events":[]}`,
+			"unread": "value",
+		},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	node.Status.Conditions = []v1.NodeCondition{{Type: v1.NodeReady, Status: v1.ConditionTrue}}
+	_, err = client.CoreV1().Nodes().UpdateStatus(ctx, node, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	fields := pruningFields(nil, `"pool" in node.metadata.labels && node.metadata.labels["pool"] == "quarantine-only"`)
+	informers, err := NewInformers(client, 0, new(5), false, modeltest.GPUEntityTypes(), false, "", fields)
+	require.NoError(t, err)
+	require.NoError(t, informers.Run(ctx))
+
+	live, err := informers.GetLiveNode(ctx, node.Name)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"pool": "quarantine-only"}, live.Labels)
+	assert.Equal(t, map[string]string{common.QuarantineHealthEventAnnotationKey: `{"events":[]}`}, live.Annotations)
+	assert.Empty(t, live.Status.Conditions, "the cache drops status, so the live node drops it too")
+
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		cached, cacheErr := informers.GetNode(node.Name)
+		if !assert.NoError(collect, cacheErr) {
+			return
+		}
+
+		assert.Equal(collect, live.ResourceVersion, cached.ResourceVersion)
+		assert.Equal(collect, live.Labels, cached.Labels)
+		assert.Equal(collect, live.Annotations, cached.Annotations)
+		assert.Equal(collect, live.Status, cached.Status)
+	}, 10*time.Second, 100*time.Millisecond)
+
+	_, err = informers.GetLiveNode(ctx, "absent-node")
+	require.Error(t, err)
 }
 
 func TestEventRecorderAggregatesNodeEvents(t *testing.T) {
