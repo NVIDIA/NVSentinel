@@ -360,7 +360,7 @@ A health event that a [node-drainer stop rule set](./node-drainer-rule-sets.md) 
 
 ### When the stop ends
 
-The node stays `remediation-stopped` until the quarantine ends. Fault-quarantine removes the state label when the last failure of the node recovers, or when you cancel the quarantine.
+The node stays `remediation-stopped` until the quarantine ends, or until a later health event changes the node state. Fault-quarantine removes the state label when the last failure of the node recovers, or when you cancel the quarantine.
 
 A stopped health event stays stopped. If you remove the label that a rule matched, a later health event of the node can be remediated.
 
