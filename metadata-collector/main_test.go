@@ -15,6 +15,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"io"
 	"path/filepath"
@@ -27,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
+	"github.com/nvidia/nvsentinel/metadata-collector/pkg/collector"
 	"github.com/nvidia/nvsentinel/metadata-collector/pkg/writer"
 )
 
@@ -83,48 +85,91 @@ func TestCollectionCompletedGauge_StartsAtZero(t *testing.T) {
 	assert.InDelta(t, float64(time.Now().Unix()), testutil.ToFloat64(gauge), 5)
 }
 
-func TestPreviousIsComplete(t *testing.T) {
+// completeMetadata returns metadata with the data of both nvidia-smi steps.
+func completeMetadata() *model.GPUMetadata {
+	return &model.GPUMetadata{
+		CollectorVersion: "v1.2.0",
+		DriverVersion:    "580.95.05",
+		GPUs: []model.GPUInfo{
+			{UUID: "GPU-a", NVLinks: []model.NVLink{{LinkID: 0, RemoteLinkID: 34}}},
+			{UUID: "GPU-b"},
+		},
+		NICTopology: map[string][]string{"mlx5_0": {"PIX", "SYS"}},
+	}
+}
+
+// writePrevious writes completeMetadata, after edit changes it, as the previous file at path.
+func writePrevious(t *testing.T, path string, edit func(*model.GPUMetadata)) {
+	t.Helper()
+
+	previous := completeMetadata()
+	edit(previous)
+
+	metadataWriter, err := writer.NewWriter(path)
+	require.NoError(t, err)
+	require.NoError(t, metadataWriter.Write(previous))
+}
+
+func TestPreviousCoversRun(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "gpu_metadata.json")
-	fresh := &model.GPUMetadata{
-		DriverVersion: "580.95.05",
-		GPUs:          []model.GPUInfo{{UUID: "GPU-a"}, {UUID: "GPU-b"}},
-	}
 
-	assert.False(t, previousIsComplete(path, fresh), "no previous file")
+	// nvlinkFailed is this run with nvlink -R failed: its remote link IDs are -1.
+	nvlinkFailed := completeMetadata()
+	nvlinkFailed.GPUs[0].NVLinks[0].RemoteLinkID = -1
 
-	// writePrevious writes a complete previous file, after edit changes it.
-	writePrevious := func(edit func(*model.GPUMetadata)) {
-		t.Helper()
+	assert.False(t, previousCoversRun(path, nvlinkFailed), "no previous file")
 
-		previous := &model.GPUMetadata{
-			DriverVersion: "580.95.05",
-			GPUs: []model.GPUInfo{
-				{UUID: "GPU-a", NVLinks: []model.NVLink{{LinkID: 0, RemoteLinkID: 34}}},
-				{UUID: "GPU-b"},
-			},
-			NICTopology: map[string][]string{"mlx5_0": {"PIX", "SYS"}},
-		}
-		edit(previous)
+	writePrevious(t, path, func(*model.GPUMetadata) {})
+	assert.True(t, previousCoversRun(path, nvlinkFailed))
 
-		metadataWriter, err := writer.NewWriter(path)
-		require.NoError(t, err)
-		require.NoError(t, metadataWriter.Write(previous))
-	}
+	writePrevious(t, path, func(p *model.GPUMetadata) { p.GPUs[1].UUID = "GPU-c" })
+	assert.False(t, previousCoversRun(path, nvlinkFailed), "different GPU")
 
-	writePrevious(func(*model.GPUMetadata) {})
-	assert.True(t, previousIsComplete(path, fresh))
+	writePrevious(t, path, func(p *model.GPUMetadata) { p.DriverVersion = "570.172.08" })
+	assert.False(t, previousCoversRun(path, nvlinkFailed), "different driver version")
 
-	writePrevious(func(p *model.GPUMetadata) { p.GPUs[1].UUID = "GPU-c" })
-	assert.False(t, previousIsComplete(path, fresh), "different GPU")
+	// A file from another collector version, or from before collector_version existed, can lack
+	// newer fields such as nvlink_present_link_count.
+	writePrevious(t, path, func(p *model.GPUMetadata) { p.CollectorVersion = "v1.1.0" })
+	assert.False(t, previousCoversRun(path, nvlinkFailed), "different collector version")
 
-	writePrevious(func(p *model.GPUMetadata) { p.DriverVersion = "570.172.08" })
-	assert.False(t, previousIsComplete(path, fresh), "different driver version")
+	writePrevious(t, path, func(p *model.GPUMetadata) { p.CollectorVersion = "" })
+	assert.False(t, previousCoversRun(path, nvlinkFailed), "no collector version")
 
-	// Either step's data missing makes the file incomplete, whichever step failed now, so a
-	// file without nic_topology is not kept over a run that collected it but failed nvlink.
-	writePrevious(func(p *model.GPUMetadata) { p.NICTopology = nil })
-	assert.False(t, previousIsComplete(path, fresh), "topo data missing")
+	// On a node whose topo -m lists no NICs, neither run has nic_topology, so a failed nvlink -R
+	// keeps the previous remote link IDs.
+	writePrevious(t, path, func(p *model.GPUMetadata) { p.NICTopology = nil })
 
-	writePrevious(func(p *model.GPUMetadata) { p.GPUs[0].NVLinks[0].RemoteLinkID = -1 })
-	assert.False(t, previousIsComplete(path, fresh), "nvlink data missing")
+	noNICs := completeMetadata()
+	noNICs.NICTopology = nil
+	noNICs.GPUs[0].NVLinks[0].RemoteLinkID = -1
+	assert.True(t, previousCoversRun(path, noNICs), "no NICs on the node")
+
+	// The same previous file is not kept over a run that collected nic_topology.
+	assert.False(t, previousCoversRun(path, nvlinkFailed), "topo data missing")
+
+	topoFailed := completeMetadata()
+	topoFailed.NICTopology = nil
+
+	writePrevious(t, path, func(p *model.GPUMetadata) { p.GPUs[0].NVLinks[0].RemoteLinkID = -1 })
+	assert.False(t, previousCoversRun(path, topoFailed), "nvlink data missing")
+}
+
+func TestKeepPreviousReason(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gpu_metadata.json")
+	topoFailed := completeMetadata()
+	topoFailed.NICTopology = nil
+	failed := []string{collector.StepTopo}
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	assert.Empty(t, keepPreviousReason(cancelled, path, completeMetadata(), nil), "no failed steps")
+	assert.Equal(t, "shutting down", keepPreviousReason(cancelled, path, topoFailed, failed),
+		"steps failed during shutdown, with no previous file")
+	assert.Empty(t, keepPreviousReason(context.Background(), path, topoFailed, failed), "no previous file")
+
+	writePrevious(t, path, func(*model.GPUMetadata) {})
+	assert.NotEmpty(t, keepPreviousReason(context.Background(), path, topoFailed, failed),
+		"previous file covers the run")
 }

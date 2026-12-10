@@ -166,6 +166,8 @@ func runCollector(ctx context.Context, nvidiaSmiFailures *prometheus.CounterVec)
 		return nil, fmt.Errorf("failed to collect GPU metadata: %w", err)
 	}
 
+	metadata.CollectorVersion = version
+
 	slog.Info("GPU metadata collected",
 		"node", metadata.NodeName,
 		"gpu_count", len(metadata.GPUs),
@@ -177,18 +179,15 @@ func runCollector(ctx context.Context, nvidiaSmiFailures *prometheus.CounterVec)
 		nvidiaSmiFailures.WithLabelValues(step).Inc()
 	}
 
-	// A complete previous file is worth more than this one on a degraded run:
-	// consumers such as nic-health-monitor cannot start without nic_topology. The fresh metadata
-	// is still returned, so the pod mapper starts.
+	if reason := keepPreviousReason(ctx, *outputPath, metadata, failedSteps); reason != "" {
+		slog.Warn("nvidia-smi steps failed; not writing the metadata file",
+			"reason", reason, "steps", failedSteps, "output_path", *outputPath)
+
+		return metadata, nil
+	}
+
 	if len(failedSteps) > 0 {
-		if previousIsComplete(*outputPath, metadata) {
-			slog.Warn("nvidia-smi steps failed; keeping the previous metadata file, which is complete",
-				"steps", failedSteps, "output_path", *outputPath)
-
-			return metadata, nil
-		}
-
-		slog.Warn("nvidia-smi steps failed and no complete previous metadata matches; writing their fields empty",
+		slog.Warn("nvidia-smi steps failed and the previous metadata does not cover this run; writing their fields empty",
 			"steps", failedSteps, "output_path", *outputPath)
 	}
 
@@ -208,13 +207,35 @@ func runCollector(ctx context.Context, nvidiaSmiFailures *prometheus.CounterVec)
 	return metadata, nil
 }
 
-// previousIsComplete reports whether the metadata file at path, written by an earlier run, can
-// stand in for this one: same driver version, same GPUs by UUID in the same order, and the data
-// of every nvidia-smi step present. Without the driver check a node where a step fails on every
-// start would keep a file from before a driver upgrade. The data check covers every step, not
-// only the ones that failed now, so a file left incomplete by an earlier failure is never kept
-// over a run that collected what it is missing. Unreadable files count as no.
-func previousIsComplete(path string, metadata *model.GPUMetadata) bool {
+// keepPreviousReason returns why a run with failed nvidia-smi steps should not write its metadata,
+// or "" when it should. During shutdown the steps fail because ctx is cancelled, not because of
+// the node, so nothing is written and the next start collects again. Otherwise the previous file
+// is kept when it covers this run: consumers such as nic-health-monitor cannot start without
+// nic_topology, and syslog-health-monitor needs the remote link IDs.
+func keepPreviousReason(ctx context.Context, path string, metadata *model.GPUMetadata, failedSteps []string) string {
+	if len(failedSteps) == 0 {
+		return ""
+	}
+
+	if ctx.Err() != nil {
+		return "shutting down"
+	}
+
+	if previousCoversRun(path, metadata) {
+		return "the previous file has all the data this run collected"
+	}
+
+	return ""
+}
+
+// previousCoversRun reports whether the metadata file at path, written by an earlier run, can
+// stand in for this one: same collector version, same driver version, same GPUs by UUID in the
+// same order, and the data of every nvidia-smi step that this run has. The version checks keep a
+// file from before an upgrade, which can lack newer fields, from being kept. A step counts only
+// when this run has its data, so a node whose topo -m lists no NICs can still keep its remote
+// link IDs, and a file without data that this run collected is never kept. Unreadable files
+// count as no.
+func previousCoversRun(path string, metadata *model.GPUMetadata) bool {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return false
@@ -225,13 +246,14 @@ func previousIsComplete(path string, metadata *model.GPUMetadata) bool {
 		return false
 	}
 
-	if previous.DriverVersion != metadata.DriverVersion ||
+	if previous.CollectorVersion != metadata.CollectorVersion ||
+		previous.DriverVersion != metadata.DriverVersion ||
 		!slices.EqualFunc(previous.GPUs, metadata.GPUs, func(a, b model.GPUInfo) bool { return a.UUID == b.UUID }) {
 		return false
 	}
 
 	for _, step := range []string{collector.StepNVLink, collector.StepTopo} {
-		if !hasStepData(&previous, step) {
+		if hasStepData(metadata, step) && !hasStepData(&previous, step) {
 			return false
 		}
 	}
