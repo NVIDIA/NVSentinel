@@ -21,12 +21,12 @@ sequenceDiagram
     participant VR as ValidationRequest
     participant N as Node
     participant LM as Lifecycle-manager
-    FQ->>VR: Create request B; keep quarantine on Node
+    FQ->>VR: Create request B while keeping the Node quarantined
     VR-->>LM: Observe B
     LM->>N: Register B in validation-session before checking readiness
     N-->>FQ: Observe registration of B
     FQ->>N: Clear only the recovered quarantine record if still current
-    LM->>N: Check readiness; scheduling gates remain
+    LM->>N: Check readiness while scheduling gates remain in place
     LM->>VR: Run validation and report result
     opt Existing release policy permits release and no hold remains
         LM->>N: Release configured cordon, taints and matching rule labels
