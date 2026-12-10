@@ -117,16 +117,35 @@ func TestSessionQueries_RendersForMongoDB(t *testing.T) {
 	start := time.Date(2026, 12, 7, 15, 0, 0, 0, time.UTC)
 
 	require.Equal(t, map[string]any{
-		fieldNodeName: "node-a",
-		fieldNodeQuarantined: map[string]any{
-			"$in": sessionMarkerStatuses(),
+		"healthevent.nodename": "node-a",
+		"healtheventstatus.nodequarantined": map[string]any{
+			"$in": []any{"Quarantined", "UnQuarantined", "Cancelled"},
 		},
 	}, sessionBoundaryQuery("node-a").ToMongo())
 
 	require.Equal(t, map[string]any{
-		fieldNodeName:  "node-a",
-		fieldCreatedAt: map[string]any{"$gte": start},
+		"healthevent.nodename": "node-a",
+		"createdAt":            map[string]any{"$gte": start},
+		"healtheventstatus.nodequarantined": map[string]any{
+			"$in": []any{"Quarantined", "AlreadyQuarantined"},
+		},
 	}, sessionEventsQuery("node-a", start).ToMongo())
+
+	end := &datastore.HealthEventWithStatus{CreatedAt: start}
+	require.Equal(t, map[string]any{
+		"healthevent.nodename": "node-a",
+		"createdAt":            map[string]any{"$gt": start},
+		"healtheventstatus.nodequarantined": map[string]any{
+			"$in": []any{"Quarantined", "AlreadyQuarantined"},
+		},
+	}, eventsAfterEndQuery("node-a", end).ToMongo())
+
+	require.Equal(t, map[string]any{
+		"healthevent.nodename": "node-a",
+		"healtheventstatus.nodequarantined": map[string]any{
+			"$in": []any{"Quarantined", "AlreadyQuarantined"},
+		},
+	}, eventsAfterEndQuery("node-a", nil).ToMongo())
 }
 
 func TestSessionQueries_RendersForPostgreSQL(t *testing.T) {
@@ -145,7 +164,24 @@ func TestSessionQueries_RendersForPostgreSQL(t *testing.T) {
 	require.Contains(t, eventsSQL, "created_at >= $2")
 	require.Contains(t, eventsSQL,
 		"COALESCE(document->'healthevent'->>'nodename', document->'healthevent'->>'nodeName') = $1")
-	require.Equal(t, []any{"node-a", start}, eventsArgs)
+	require.Contains(t, eventsSQL,
+		"COALESCE(document->'healtheventstatus'->>'nodequarantined', "+
+			"document->'healtheventstatus'->>'nodeQuarantined') IN ($3, $4)")
+	require.Equal(t, []any{"node-a", start, string(model.Quarantined), string(model.AlreadyQuarantined)}, eventsArgs)
+
+	afterEndSQL, afterEndArgs := eventsAfterEndQuery("node-a", &datastore.HealthEventWithStatus{CreatedAt: start}).ToSQL()
+	require.Contains(t, afterEndSQL, "created_at > $2")
+	require.Contains(t, afterEndSQL,
+		"COALESCE(document->'healtheventstatus'->>'nodequarantined', "+
+			"document->'healtheventstatus'->>'nodeQuarantined') IN ($3, $4)")
+	require.Equal(t, []any{"node-a", start, string(model.Quarantined), string(model.AlreadyQuarantined)}, afterEndArgs)
+
+	noEndSQL, noEndArgs := eventsAfterEndQuery("node-a", nil).ToSQL()
+	require.NotContains(t, noEndSQL, "created_at")
+	require.Contains(t, noEndSQL,
+		"COALESCE(document->'healtheventstatus'->>'nodequarantined', "+
+			"document->'healtheventstatus'->>'nodeQuarantined') IN ($2, $3)")
+	require.Equal(t, []any{"node-a", string(model.Quarantined), string(model.AlreadyQuarantined)}, noEndArgs)
 }
 
 type findCase struct {
@@ -213,6 +249,19 @@ func findCases() []findCase {
 			wantIDs: []string{"fault-1", "fault-2", "fault-1-recovered"},
 		},
 		{
+			// fault-quarantine writes no status on an event that it skips, for example one
+			// that matches no rule, or on an event that it has not processed yet.
+			// node-drainer acts only on an event that has a status.
+			name: "an event without a quarantine status is left out",
+			node: "node-a",
+			events: []storedEvent{
+				ev("event-1", "node-a", model.Quarantined, time.Minute, false),
+				ev("skipped", "node-a", "", 2*time.Minute, false),
+				ev("event-3", "node-a", model.AlreadyQuarantined, 3*time.Minute, false),
+			},
+			wantIDs: []string{"event-1", "event-3"},
+		},
+		{
 			name: "an ended session returns no events",
 			node: "node-a",
 			events: []storedEvent{
@@ -244,6 +293,99 @@ func findCases() []findCase {
 		{
 			name: "a node with no events returns no session",
 			node: "node-a",
+		},
+		{
+			// fault-quarantine did not write Quarantined on the first event, and it wrote
+			// AlreadyQuarantined on the later events. The node has never had an end.
+			name: "a first event without a status starts the session at the next AlreadyQuarantined event",
+			node: "node-a",
+			events: []storedEvent{
+				ev("lost-first", "node-a", "", time.Minute, false),
+				ev("event-2", "node-a", model.AlreadyQuarantined, 2*time.Minute, false),
+				ev("event-3", "node-a", model.AlreadyQuarantined, 3*time.Minute, false),
+			},
+			wantIDs: []string{"event-2", "event-3"},
+		},
+		{
+			name: "a first event without a status after a healthy end starts the session after that end",
+			node: "node-a",
+			events: []storedEvent{
+				ev("old-1", "node-a", model.Quarantined, 0, false),
+				ev("old-2", "node-a", model.AlreadyQuarantined, time.Minute, false),
+				ev("old-end", "node-a", model.UnQuarantined, 2*time.Minute, true),
+				ev("lost-first", "node-a", "", 10*time.Minute, false),
+				ev("new-2", "node-a", model.AlreadyQuarantined, 11*time.Minute, false),
+				ev("new-3", "node-a", model.AlreadyQuarantined, 12*time.Minute, false),
+			},
+			wantIDs: []string{"new-2", "new-3"},
+		},
+		{
+			name: "an event stored at the time of the healthy end is left out",
+			node: "node-a",
+			events: []storedEvent{
+				ev("old-1", "node-a", model.Quarantined, 0, false),
+				ev("same-time", "node-a", model.AlreadyQuarantined, 2*time.Minute, false),
+				ev("old-end", "node-a", model.UnQuarantined, 2*time.Minute, true),
+			},
+		},
+		{
+			// A new session after a cancel, whose first event has no status, looks the same
+			// as a cancel in progress. Find does not guess.
+			name: "AlreadyQuarantined events after a cancelled session are an error",
+			node: "node-a",
+			events: []storedEvent{
+				ev("old-1", "node-a", model.Cancelled, 0, false),
+				ev("old-2", "node-a", model.Cancelled, time.Minute, false),
+				ev("lost-first", "node-a", "", 10*time.Minute, false),
+				ev("new-2", "node-a", model.AlreadyQuarantined, 11*time.Minute, false),
+			},
+			wantErr: errSessionAfterCancel.Error(),
+		},
+		{
+			// On MongoDB, the update that marks the AlreadyQuarantined events Cancelled can
+			// stop partway and leave a later event unmarked.
+			name: "an AlreadyQuarantined event after a partial cancel is an error",
+			node: "node-a",
+			events: []storedEvent{
+				ev("event-1", "node-a", model.Quarantined, time.Minute, false),
+				ev("event-2", "node-a", model.Cancelled, 2*time.Minute, false),
+				ev("event-3", "node-a", model.AlreadyQuarantined, 3*time.Minute, false),
+			},
+			wantErr: errSessionAfterCancel.Error(),
+		},
+		{
+			name: "an event stored at the time of the newest Cancelled event is left out",
+			node: "node-a",
+			events: []storedEvent{
+				ev("event-1", "node-a", model.Cancelled, 0, false),
+				ev("same-time", "node-a", model.AlreadyQuarantined, time.Minute, false),
+				ev("event-2", "node-a", model.Cancelled, time.Minute, false),
+			},
+		},
+		{
+			name: "a session end without createdAt is an error",
+			node: "node-a",
+			events: []storedEvent{
+				{id: "old-end", node: "node-a", status: model.UnQuarantined},
+			},
+			wantErr: errSessionEndTime.Error(),
+		},
+		{
+			name: "a first AlreadyQuarantined event without createdAt is an error",
+			node: "node-a",
+			events: []storedEvent{
+				{id: "event-1", node: "node-a", status: model.AlreadyQuarantined},
+			},
+			wantErr: errSessionStartTime.Error(),
+		},
+		{
+			name: "a failure of the query after the end is returned",
+			node: "node-a",
+			events: []storedEvent{
+				ev("old-end", "node-a", model.UnQuarantined, time.Minute, true),
+			},
+			eventsErr: errors.New("store down"),
+			wantErr:   "store down",
 		},
 		{
 			// An earlier session whose cancel was lost stays Quarantined. A later session
@@ -468,19 +610,21 @@ func compareEvents(a, b storedEvent) int {
 }
 
 func eventWithStatus(event storedEvent) datastore.HealthEventWithStatus {
-	status := datastore.Status(event.status)
-
-	return datastore.HealthEventWithStatus{
+	withStatus := datastore.HealthEventWithStatus{
 		CreatedAt: event.createdAt,
-		HealthEventStatus: datastore.HealthEventStatus{
-			NodeQuarantined: &status,
-		},
 		HealthEvent: map[string]any{
 			"nodename":  event.node,
 			"ishealthy": event.healthy,
 		},
 		RawEvent: datastore.Event{"_id": event.id},
 	}
+
+	if event.status != "" {
+		status := datastore.Status(event.status)
+		withStatus.HealthEventStatus.NodeQuarantined = &status
+	}
+
+	return withStatus
 }
 
 func (s *fakeStore) matching(builder datastore.QueryBuilder) ([]storedEvent, error) {
@@ -549,10 +693,10 @@ func valueMatchesMongo(value, condition any) (bool, error) {
 			}
 
 			matches = slices.Contains(values, value)
-		case "$gte":
+		case "$gte", "$gt":
 			bound, ok := operand.(time.Time)
 			if !ok {
-				return false, fmt.Errorf("unexpected $gte %T", operand)
+				return false, fmt.Errorf("unexpected %s %T", operator, operand)
 			}
 
 			createdAt, ok := value.(time.Time)
@@ -560,7 +704,7 @@ func valueMatchesMongo(value, condition any) (bool, error) {
 				return false, fmt.Errorf("unexpected createdAt %T", value)
 			}
 
-			matches = !createdAt.Before(bound)
+			matches = createdAt.After(bound) || (operator == "$gte" && createdAt.Equal(bound))
 		default:
 			return false, fmt.Errorf("unexpected operator %s", operator)
 		}
@@ -580,41 +724,44 @@ func (s *fakeStore) matchingPostgres(builder datastore.QueryBuilder) ([]storedEv
 	}
 
 	node, ok := args[0].(string)
-	if !ok || !strings.Contains(sql, "nodename") {
+	if !ok || !strings.Contains(sql, "nodename") ||
+		!strings.Contains(sql, "nodequarantined") || !strings.Contains(sql, " IN ") {
 		return nil, fmt.Errorf("unexpected session query SQL: %s", sql)
 	}
 
-	switch {
-	case strings.Contains(sql, "nodequarantined") && strings.Contains(sql, " IN "):
-		statuses := make([]string, 0, len(args)-1)
-		for _, arg := range args[1:] {
-			status, ok := arg.(string)
-			if !ok {
-				return nil, fmt.Errorf("unexpected status argument %T", arg)
-			}
+	statusArgs := args[1:]
 
-			statuses = append(statuses, status)
-		}
+	var (
+		bound     time.Time
+		inclusive = strings.Contains(sql, "created_at >= $2")
+		hasBound  = inclusive || strings.Contains(sql, "created_at > $2")
+	)
 
-		return filterEvents(s.events, func(event storedEvent) bool {
-			return event.node == node && slices.Contains(statuses, string(event.status))
-		}), nil
-	case strings.Contains(sql, "created_at >="):
-		if len(args) != 2 {
-			return nil, fmt.Errorf("unexpected session query SQL: %s", sql)
-		}
-
-		start, ok := args[1].(time.Time)
+	if hasBound {
+		bound, ok = args[1].(time.Time)
 		if !ok {
 			return nil, fmt.Errorf("unexpected createdAt argument %T", args[1])
 		}
 
-		return filterEvents(s.events, func(event storedEvent) bool {
-			return event.node == node && !event.createdAt.Before(start)
-		}), nil
-	default:
-		return nil, fmt.Errorf("unexpected session query SQL: %s", sql)
+		statusArgs = args[2:]
 	}
+
+	statuses := make([]string, 0, len(statusArgs))
+	for _, arg := range statusArgs {
+		status, ok := arg.(string)
+		if !ok {
+			return nil, fmt.Errorf("unexpected status argument %T", arg)
+		}
+
+		statuses = append(statuses, status)
+	}
+
+	return filterEvents(s.events, func(event storedEvent) bool {
+		afterBound := event.createdAt.After(bound) || (inclusive && event.createdAt.Equal(bound))
+
+		return event.node == node && (!hasBound || afterBound) &&
+			slices.Contains(statuses, string(event.status))
+	}), nil
 }
 
 func filterEvents(events []storedEvent, keep func(storedEvent) bool) []storedEvent {
