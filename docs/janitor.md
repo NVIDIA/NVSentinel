@@ -52,6 +52,7 @@ Issues a reboot API call to the cloud provider. The node restarts with the same 
 | Azure | Virtual Machine restart |
 | OCI | `InstanceAction RESET` |
 | Akamai | `POST /linode/instances/{id}/reboot` |
+| Verda | `POST /v1/clusters/{clusterId}/nodes/{nodeId}/actions`: `force_shutdown`, then `boot` |
 
 ### TerminateNode
 
@@ -126,7 +127,7 @@ janitor:
 
 janitor-provider:
   csp:
-    provider: aws         # Cloud provider: aws | gcp | azure | oci | nebius | lambda | akamai | generic | label | kind
+    provider: aws         # Cloud provider: aws | gcp | azure | oci | nebius | lambda | akamai | verda | generic | label | kind
 ```
 
 For the full Helm reference, see [Janitor configuration](configuration/janitor.md) and [Janitor Provider configuration](configuration/janitor-provider.md).
@@ -142,6 +143,7 @@ For the full Helm reference, see [Janitor configuration](configuration/janitor.m
 | `nebius` | Yes | Yes | Yes |
 | `akamai` | Yes | Yes | Yes |
 | `lambda` | Yes | Yes | Yes |
+| `verda` | Yes (VM restart) | — | Yes |
 | `label` | Yes (node label) | Yes (node label) | Yes |
 | `generic` | Yes (privileged Job) | — | Yes (privileged Job) |
 | `kind` | Simulated | Simulated | Simulated |
