@@ -43,14 +43,14 @@ postgresql:
     # In production, use a secure password or enable existingSecret
     postgresPassword: "changeme"
     database: "nvsentinel"
+  # Enable TLS for PostgreSQL server
+  tls:
+    enabled: true
+    certificatesSecret: "postgresql-server-cert"
+    certFilename: "tls.crt"
+    certKeyFilename: "tls.key"
+    certCAFilename: "ca.crt"
   primary:
-    # Enable TLS for PostgreSQL server
-    tls:
-      enabled: true
-      certificatesSecret: "postgresql-server-cert"
-      certFilename: "tls.crt"
-      certKeyFilename: "tls.key"
-      certCAFilename: "ca.crt"
     # Require client certificates
     pgHbaConfiguration: |-
       # TYPE  DATABASE        USER            ADDRESS                 METHOD

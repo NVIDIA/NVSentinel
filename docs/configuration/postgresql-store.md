@@ -200,7 +200,7 @@ If they have a different CA, keep both CAs trusted during the change, so that th
 
 1. Put both the old and the new CA in `ca.crt` of the client Secret, and of the server Secret for the in-cluster PostgreSQL. For an external server, its owner makes it trust both CAs for client certificates. Keep the old certificates and keys. Restart PostgreSQL, then the components.
 2. Put the new certificates and keys in the Secrets, and keep both CAs. Restart PostgreSQL, then the components.
-3. Put only the new CA in `ca.crt`. For an external server, also keep the CA that verifies its certificate in `ca.crt` of the client Secret. Restart PostgreSQL, then the components.
+3. Put only the new CA in `ca.crt`. If the new CA did not sign the server certificate, for example on an external server, also keep the CA that verifies the server certificate in `ca.crt` of the client Secret. Restart PostgreSQL, then the components.
 
 ### Switch an existing install from cert-manager
 
