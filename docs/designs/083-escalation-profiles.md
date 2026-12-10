@@ -216,6 +216,32 @@ The controller shares lifecycle-manager's Node informer. A predicate enqueues on
 
 ### Clearing
 
+```mermaid
+sequenceDiagram
+    participant HM as Health monitor
+    participant PC as platform-connectors
+    participant S as Event store or NodeHealth
+    participant FQ as fault-quarantine
+    participant N as Node annotations
+    participant EC as escalation controller
+    Note over N: two entries for the fault: the monitor's,<br/>and lifecycle-manager's with the current tier
+    alt the monitor reports the fault healthy
+        HM->>PC: healthy event
+        PC->>S: write the event
+        S-->>FQ: read
+        FQ->>N: remove the monitor's entry
+        N-->>EC: the monitor's entry is gone
+    else after a failed validation, the monitor's entry is already gone
+        N-->>EC: the CR of the new tier succeeded
+    end
+    EC->>PC: healthy event, agent lifecycle-manager
+    PC->>S: write the event
+    S-->>FQ: read
+    FQ->>N: remove the escalated entry, end the session
+    Note over FQ: creates a ValidationRequest<br/>if a validation rule set matches
+    EC->>N: delete the escalation record when the node<br/>returns to service or validation succeeds
+```
+
 When the monitor's entry leaves the fault-quarantine annotation, the controller publishes a healthy event for its own entry, with the same agent, check and entities. fault-quarantine can then end the session. After a failed validation, the monitor's entry is already gone, so the controller publishes the healthy event when the CR of the new tier succeeds, and the next ValidationRequest checks the repair. The controller deletes its record when the node returns to service, or when the post-remediation ValidationRequest succeeds. If an operator ends the quarantine, the controller deletes its record and publishes nothing.
 
 ### Changes in other components
