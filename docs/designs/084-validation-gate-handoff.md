@@ -12,7 +12,7 @@ When a fault requires quarantine, fault-quarantine (FQ) records it in the Node's
 
 ## Decision
 
-**At handoff, FQ clears its fault record, not the node's scheduling restrictions.** FQ waits for LM to register the current request, not for validation to pass. LM releases configured rule labels at the same point as configured taints.
+This ADR changes the handoff order in [ADR-049](049-node-validation.md): FQ keeps `quarantineHealthEvent` until LM registers the current `ValidationRequest` in the Node's `validation-session`. FQ then clears its quarantine record but leaves rule labels in place; LM removes matching rule labels at the same release point as configured taints, according to its label removal policy.
 
 | Stage | FQ's `quarantineHealthEvent` | Cordon, taints, and rule labels |
 | --- | --- | --- |
