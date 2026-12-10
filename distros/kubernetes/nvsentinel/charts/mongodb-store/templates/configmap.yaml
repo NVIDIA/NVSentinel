@@ -13,8 +13,8 @@
 # limitations under the License.
 
 {{- include "mongodb-store.validateOplogStartup" . }}
-{{- include "mongodb-store.validatePsmdbVersions" . }}
 {{- include "mongodb-store.validateBundlePerconaOperator" . }}
+{{- include "mongodb-store.validatePsmdbVersions" . }}
 apiVersion: v1
 kind: ConfigMap
 metadata:

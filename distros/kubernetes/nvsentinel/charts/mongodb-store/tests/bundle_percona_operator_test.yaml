@@ -54,3 +54,15 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "bundlePerconaOperator must be a boolean"
+
+  # bundlePerconaOperator: true overrides usePerconaOperator in the chart
+  # dependency condition, so this pairing would deploy the operator with no
+  # PerconaServerMongoDB resource for it to manage.
+  - it: refuses bundlePerconaOperator true when usePerconaOperator is false
+    set:
+      useBitnami: true
+      usePerconaOperator: false
+      bundlePerconaOperator: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "bundlePerconaOperator is true but usePerconaOperator is false"

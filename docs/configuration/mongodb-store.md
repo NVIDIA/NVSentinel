@@ -146,11 +146,13 @@ mongodb-store:
       tag: "1.23.0"
 ```
 
-Disabling the bundled chart removes its default values along with its templates, so `psmdb-operator.image.tag` is empty unless you set it. The [Percona versions](#percona-versions) consistency checks, and the `validateDeployedCrVersion` job, read this value to compare against the deployed custom resource. They skip silently when it is empty, so set it to keep those checks active with an external operator.
+Disabling the bundled chart removes its default values along with its templates, so `psmdb-operator.image.tag` is empty unless you set it. The [Percona versions](#percona-versions) consistency checks compare this value against the other declared versions, and skip silently when it is empty. The `validateDeployedCrVersion` init container is the only check that reads the deployed custom resource. Set `psmdb-operator.image.tag` to keep both checks active with an external operator.
 
 If you leave `bundlePerconaOperator` unset, `usePerconaOperator` alone controls the `psmdb-operator` dependency, so existing installations are unaffected.
 
 To move an existing release from the bundled operator to an external one, install and verify the external operator in the release namespace first, before you set `bundlePerconaOperator: false`. The upgrade that sets `bundlePerconaOperator: false` deletes the bundled operator Deployment. If no operator already reconciles the `PerconaServerMongoDB` resource at that point, the replica set runs unmanaged until one does.
+
+Under Argo CD with pruning enabled, this sync also deletes the bundled `psmdb-operator` chart's CRDs, which deletes the `PerconaServerMongoDB` resource itself. Disable pruning for this sync, or confirm the external operator already owns equivalent CRDs before you apply it.
 
 ### Percona versions
 
