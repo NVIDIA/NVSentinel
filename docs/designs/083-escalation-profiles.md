@@ -48,7 +48,7 @@ flowchart LR
 Any design must meet these constraints:
 
 1. **Each tier needs its own drain.** A full-node repair must not run after the partial drain of a device repair. ADR-071's [scope check](071-device-scope-from-configuration.md#scope-check) rejects such a CR.
-2. **The cluster administrator owns the policy.** The order of repairs depends on the fault and the node group, not on the monitor. The administrator must be able to change it in one place, without changing monitors. A protobuf field can never be removed, so policy must not go into the schema.
+2. **The operator owns the policy.** The order of repairs depends on the fault and the node group, not on the monitor. The operator must be able to change it in one place, without changing monitors. A protobuf field can never be removed, so policy must not go into the schema.
 3. **Escalate on the three definitive signals.** The CR result and the validation result are definitive. A timeout on the monitor is only the fallback, because a monitor can be slow to report a device healthy.
 4. **The core works without plugins and external systems.** janitor is a plugin, CR kinds are configurable, and an external orchestrator ([ADR-040](040-external-remediation-request.md)) is optional. The design can rely only on the CR condition that fault-remediation already reads.
 5. **It works in Kubernetes mode.** With the datastore of [ADR-067](067-nodehealth-remediation-without-a-database.md), there is no event store to query, and the health-events-analyzer does not run. State must live on the Node.
@@ -235,7 +235,7 @@ The controller is off by default. The event schema does not change, and the new 
 
 - **Safety.** Every tier goes through quarantine, drain and the scope check. The controller acts only on a definitive signal, and `maxConcurrentNodes` limits disruptive tiers across the fleet.
 - **Fast and correct escalation.** A failed CR or a failed validation starts the next tier at once. The timeout is only the fallback.
-- **The cluster administrator owns the policy.** Profiles and rule sets change in one place, and rule sets come before the profile that a monitor names. This answers the open question of ADR-070.
+- **The operator owns the policy.** Profiles and rule sets change in one place, and rule sets come before the profile that a monitor names. This answers the open question of ADR-070.
 - **Reuse.** The controller reuses the publisher and node claim of the MaintenanceRequest controller, the rule sets of ADR-064, and the validation rule sets and ValidationRequests of ADR-049.
 - **It works with external orchestrators.** A profile can try the cheap repairs in NVSentinel and then hand the node to an external system.
 
@@ -244,7 +244,7 @@ The controller is off by default. The event schema does not change, and the new 
 ### Positive
 
 - Monitors stay simple: they report a fault and one action, and can name a default profile.
-- A cluster administrator can use a different ladder for each group of nodes.
+- An operator can use a different ladder for each group of nodes.
 - Each tier has its own event, source and drain, so the event history shows each tier.
 - A node that fails validation after a repair goes to the next repair, not to an operator.
 
