@@ -47,6 +47,7 @@ import (
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/config"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/metrics"
 	"github.com/nvidia/nvsentinel/store-client/api/v1alpha1"
+	"github.com/nvidia/nvsentinel/store-client/pkg/testutils"
 )
 
 // A start of a quarantine is one Node update (ADR-067 step 2). The update applies the cordon, the taints, the labels
@@ -90,8 +91,10 @@ func TestNodeStoreLoop_MatchingFaults_QuarantineInOneNodeUpdate(t *testing.T) {
 			}, nil, nil, false)
 			scenarioDeleteAtEnd(t, node)
 
-			patches := &scenarioFaults{path: scenarioNodePath(node)}
-			s := startNodeStore(t, nodeStoreOptions{TomlConfig: sessionActionsTestConfig(true), Wrap: patches.wrap})
+			patches := &testutils.Faults{Method: http.MethodPatch, Path: scenarioNodePath(node)}
+			s := startNodeStore(t, nodeStoreOptions{
+				TomlConfig: sessionActionsTestConfig(true), Faults: []*testutils.Faults{patches},
+			})
 
 			s.apply(t, tt.faults(node)...)
 
@@ -99,7 +102,7 @@ func TestNodeStoreLoop_MatchingFaults_QuarantineInOneNodeUpdate(t *testing.T) {
 				eventuallyTimeout, eventuallyPollInterval, "fault-quarantine records session 1")
 
 			n := getTestNode(ctx, t, node)
-			assert.Equal(t, 1, patches.count(http.MethodPatch), "one Node update applies the faults of the pass")
+			assert.Equal(t, 1, patches.Count(http.MethodPatch), "one Node update applies the faults of the pass")
 			assert.True(t, n.Spec.Unschedulable)
 			verifyAppliedTaintsAnnotation(t, n, tt.taints)
 			verifyNodeTaintsMatch(t, n, tt.taints)
@@ -129,9 +132,10 @@ func TestNodeStoreLoop_SecondFault_JoinsInOneNodeUpdate(t *testing.T) {
 		eventuallyTimeout, eventuallyPollInterval, "the GPU fault starts session 1")
 	require.False(t, getTestNode(ctx, t, node).Spec.Unschedulable, "the rule of the GPU fault does not cordon")
 
-	patches := &scenarioFaults{path: scenarioNodePath(node)}
+	patches := &testutils.Faults{Method: http.MethodPatch, Path: scenarioNodePath(node)}
 	s.restart(t, nodeStoreOptions{
-		TomlConfig: rules, Breaker: &breaker.Config{Window: 5 * time.Minute, TripMaxNodes: 1}, Wrap: patches.wrap,
+		TomlConfig: rules, Breaker: &breaker.Config{Window: 5 * time.Minute, TripMaxNodes: 1},
+		Faults: []*testutils.Faults{patches},
 	})
 
 	s.apply(t, scenarioUnhealthy(node, scenarioCheck("NicFault"), scenarioGPU("1")))
@@ -139,7 +143,7 @@ func TestNodeStoreLoop_SecondFault_JoinsInOneNodeUpdate(t *testing.T) {
 		return n.Spec.Unschedulable && nodeHasTaint(n, scenarioNICTaint.Key)
 	}), eventuallyTimeout, eventuallyPollInterval, "the NIC fault joins the session")
 
-	assert.Equal(t, 1, patches.count(http.MethodPatch), "the key, the taint and the cordon of the join are one update")
+	assert.Equal(t, 1, patches.Count(http.MethodPatch), "the key, the taint and the cordon of the join are one update")
 	assert.Len(t, scenarioEntries(node), 2)
 	assert.Equal(t, new(scenarioQuarantined(1, 0)), s.section(node), "a join records no new session")
 
@@ -412,8 +416,8 @@ func TestNodeStoreLoop_HeldFaultBecomesForced_AddsTheCordonOnce(t *testing.T) {
 	defer cancel()
 
 	node := scenarioNode(t, "forced-held")
-	reads := &scenarioFaults{path: scenarioNodePath(node)}
-	opts := nodeStoreOptions{TomlConfig: scenarioRules(), Wrap: reads.wrap}
+	reads := &testutils.Faults{Method: http.MethodGet, Path: scenarioNodePath(node)}
+	opts := nodeStoreOptions{TomlConfig: scenarioRules(), Faults: []*testutils.Faults{reads}}
 	s := startNodeStore(t, opts)
 	gpu0 := []scenarioEventOpt{scenarioCheck("GpuFault"), scenarioGPU("0"),
 		scenarioMetadata("creator_id", "alice", model.MetadataKeepMetadata, "creator_id")}
@@ -437,13 +441,13 @@ func TestNodeStoreLoop_HeldFaultBecomesForced_AddsTheCordonOnce(t *testing.T) {
 	// The control node proves that the pass after the join ran. A restart then passes the node again.
 	scenarioControl(t, s)
 
-	before, gets := scenarioFootprints(t, s, node), reads.count(http.MethodGet)
+	before, gets := scenarioFootprints(t, s, node), reads.Count(http.MethodGet)
 
 	s.restart(t, opts)
 	scenarioControl(t, s)
 
 	scenarioNeverWrites(t, s, before)
-	require.Equal(t, gets, reads.count(http.MethodGet), "a pass with no work must not read the Node live")
+	require.Equal(t, gets, reads.Count(http.MethodGet), "a pass with no work must not read the Node live")
 }
 
 // When an operator turns off dry run, fault-quarantine cancels each session of dry run (ADR-067 safety rule
@@ -552,8 +556,8 @@ func TestNodeStoreLoop_TransientRuleError_AppliesNothingThenAll(t *testing.T) {
 
 	gate := &scenarioWatchGate{}
 	node := "rule-" + generateShortTestID()
-	patches := &scenarioFaults{path: scenarioNodePath(node)}
-	s := startNodeStore(t, nodeStoreOptions{TomlConfig: rules, NodeWatch: gate.wrap, Wrap: patches.wrap})
+	patches := &testutils.Faults{Method: http.MethodPatch, Path: scenarioNodePath(node)}
+	s := startNodeStore(t, nodeStoreOptions{TomlConfig: rules, NodeWatch: gate.wrap, Faults: []*testutils.Faults{patches}})
 	t.Cleanup(gate.resume) // the cleanups run in reverse order, so the gate opens before fault-quarantine stops
 
 	// The Node cache lags, so it does not get this Node.
@@ -577,7 +581,7 @@ func TestNodeStoreLoop_TransientRuleError_AppliesNothingThenAll(t *testing.T) {
 		return n.Spec.Unschedulable || nodeHasTaint(n, sessionEndTaintKey) || nodeHasTaint(n, poolTaint.Key) ||
 			scenarioIsAnnotated(n)
 	}), neverTimeout, neverPollInterval, "a rule error that a retry can fix applies no action")
-	require.Zero(t, patches.count(http.MethodPatch))
+	require.Zero(t, patches.Count(http.MethodPatch))
 
 	gate.resume()
 
@@ -587,7 +591,7 @@ func TestNodeStoreLoop_TransientRuleError_AppliesNothingThenAll(t *testing.T) {
 	n := getTestNode(ctx, t, node)
 	assert.True(t, n.Spec.Unschedulable)
 	verifyNodeTaintsMatch(t, n, []config.Taint{{Key: sessionEndTaintKey, Value: "true", Effect: "NoSchedule"}, poolTaint})
-	assert.Equal(t, 1, patches.count(http.MethodPatch), "one Node update applies every action of the fault")
+	assert.Equal(t, 1, patches.Count(http.MethodPatch), "one Node update applies every action of the fault")
 }
 
 // A fault that no rule matches is open when session 1 ends. The record of the release keeps reportAgainUpTo, so each
@@ -792,14 +796,14 @@ func TestStart_KubernetesProvider_ReadyAfterSyncAndCreateSweep(t *testing.T) {
 
 	release := make(chan struct{})
 	releaseOnce := sync.OnceFunc(func() { close(release) })
-	writes := &scenarioFaults{path: scenarioStatusPath(node), before: func() {
+	writes := &testutils.Faults{Method: http.MethodPatch, Path: scenarioStatusPath(node), Before: func() {
 		held.Store(true)
 		<-release
 	}}
 
 	run := scenarioLaunch(t, s, nodeStoreOptions{
 		TomlConfig: rules, Breaker: &breaker.Config{Window: 5 * time.Minute, TripMaxCordonedNodes: 100},
-		Wrap: writes.wrap,
+		Faults: []*testutils.Faults{writes},
 	})
 	t.Cleanup(releaseOnce) // the cleanups run in reverse order, so the write goes on before fault-quarantine stops
 

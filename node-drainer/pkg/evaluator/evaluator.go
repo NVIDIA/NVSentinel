@@ -186,7 +186,8 @@ func (e *NodeDrainEvaluator) EvaluateEventWithDatabase(ctx context.Context, heal
 		return result, nil
 	}
 
-	decision, isNewDecision, retry := e.selectDrainMethod(ctx, healthEvent, partialDrainEntity)
+	decision, isNewDecision, retry := e.selectDrainMethod(ctx, healthEvent, partialDrainEntity,
+		e.cachedNode(nodeName))
 	if retry != nil {
 		return retry, nil
 	}
@@ -247,6 +248,11 @@ func (e *NodeDrainEvaluator) newPassNode(ctx context.Context, healthEvent model.
 		}}
 	}
 
+	return e.cachedNode(nodeName)
+}
+
+// cachedNode returns a passNode that reads the node from the informer cache.
+func (e *NodeDrainEvaluator) cachedNode(nodeName string) *passNode {
 	return &passNode{read: func() (*v1.Node, error) { return e.informers.GetNode(nodeName) }}
 }
 
@@ -392,8 +398,9 @@ func (e *NodeDrainEvaluator) eventDrainScope(healthEvent model.HealthEventWithSt
 // cannot switch it. The bool is true when this pass chose the method and it still
 // needs to be stored. The early result is a wait when the node or configured
 // drain method is unavailable, or a fail-closed stop when a stored stop reaches this guard.
+// node gives the node that customDrain.nodeSelector reads.
 func (e *NodeDrainEvaluator) selectDrainMethod(ctx context.Context, healthEvent model.HealthEventWithStatus,
-	partialDrainEntity *protos.Entity) (*protos.DrainDecision, bool, *DrainActionResult) {
+	partialDrainEntity *protos.Entity, node *passNode) (*protos.DrainDecision, bool, *DrainActionResult) {
 	nodeName := healthEvent.HealthEvent.NodeName
 
 	// Any stored decision counts, including one with no method, such as a stop (stopped: true).
@@ -406,7 +413,7 @@ func (e *NodeDrainEvaluator) selectDrainMethod(ctx context.Context, healthEvent 
 		return recorded, false, nil
 	}
 
-	useCustomDrain, retry := e.shouldUseCustomDrain(ctx, nodeName)
+	useCustomDrain, retry := e.shouldUseCustomDrain(ctx, nodeName, node)
 	if retry != nil {
 		return nil, false, retry
 	}
@@ -561,9 +568,10 @@ func (e *NodeDrainEvaluator) evaluateRecordedDrainMethod(ctx context.Context, de
 
 // shouldUseCustomDrain reports whether the node is drained by the custom drain plugin
 // rather than the built-in eviction path. When customDrain.nodeSelector is set the answer
-// depends on the node's labels, and a node the informer cannot resolve yields a retry
-// result instead of a decision: guessing either path would drain the node the wrong way.
-func (e *NodeDrainEvaluator) shouldUseCustomDrain(ctx context.Context, nodeName string) (bool, *DrainActionResult) {
+// depends on the labels of the node that snapshot reads, and a node that cannot be read yields
+// a retry result instead of a decision: guessing either path would drain the node the wrong way.
+func (e *NodeDrainEvaluator) shouldUseCustomDrain(ctx context.Context, nodeName string,
+	snapshot *passNode) (bool, *DrainActionResult) {
 	if !e.config.CustomDrain.Enabled || e.customDrainClient == nil {
 		return false, nil
 	}
@@ -572,7 +580,7 @@ func (e *NodeDrainEvaluator) shouldUseCustomDrain(ctx context.Context, nodeName 
 		return true, nil
 	}
 
-	node, err := e.informers.GetNode(nodeName)
+	node, err := snapshot.get()
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to get node to evaluate customDrain.nodeSelector, retrying",
 			"node", nodeName,
