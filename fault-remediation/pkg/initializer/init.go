@@ -58,6 +58,11 @@ func InitializeAll(
 ) (*Components, error) {
 	slog.Info("Starting fault remediation module initialization")
 
+	datastoreConfig, err := datastore.LoadDatastoreConfig()
+	if err != nil {
+		return nil, fmt.Errorf("failed to load datastore configuration: %w", err)
+	}
+
 	tokenConfig, tomlConfig, err := loadTokenAndTomlConfig(params)
 	if err != nil {
 		return nil, err
@@ -89,8 +94,8 @@ func InitializeAll(
 
 	slog.Info("Successfully initialized client")
 
-	ds, watcherInstance, healthEventStore, datastoreConfig, resumeControlDecision, err := initDatastoreAndWatcher(
-		ctx, pipeline,
+	ds, watcherInstance, healthEventStore, resumeControlDecision, err := initDatastoreAndWatcher(
+		ctx, pipeline, datastoreConfig,
 	)
 	if err != nil {
 		return nil, err
@@ -163,27 +168,21 @@ func initRemediationAndStateManager(
 func initDatastoreAndWatcher(
 	ctx context.Context,
 	pipeline datastore.Pipeline,
+	datastoreConfig *datastore.DataStoreConfig,
 ) (
 	datastore.DataStore,
 	datastore.ChangeStreamWatcher,
 	datastore.HealthEventStore,
-	*datastore.DataStoreConfig,
 	client.ResumeControlDecision,
 	error,
 ) {
-	datastoreConfig, err := datastore.LoadDatastoreConfig()
-	if err != nil {
-		return nil, nil, nil, nil, client.ResumeControlDecision{},
-			fmt.Errorf("failed to load datastore configuration: %w", err)
-	}
-
 	// This service serves only controller-runtime's registry, so store-client's change stream
 	// metrics have to be registered there or they never reach /metrics.
 	datastoreConfig.MetricsRegisterer = crmetrics.Registry
 
 	ds, err := datastore.NewDataStore(ctx, *datastoreConfig)
 	if err != nil {
-		return nil, nil, nil, nil, client.ResumeControlDecision{}, fmt.Errorf("error initializing datastore: %w", err)
+		return nil, nil, nil, client.ResumeControlDecision{}, fmt.Errorf("error initializing datastore: %w", err)
 	}
 
 	watcherConfig := watcher.WatcherConfig{
@@ -194,7 +193,7 @@ func initDatastoreAndWatcher(
 
 	watcherInstance, err := watcher.CreateChangeStreamWatcher(ctx, ds, watcherConfig)
 	if err != nil {
-		return nil, nil, nil, nil, client.ResumeControlDecision{},
+		return nil, nil, nil, client.ResumeControlDecision{},
 			fmt.Errorf("error initializing change stream watcher: %w", err)
 	}
 
@@ -210,5 +209,5 @@ func initDatastoreAndWatcher(
 
 	healthEventStore := ds.HealthEventStore()
 
-	return ds, watcherInstance, healthEventStore, datastoreConfig, resumeControlDecision, nil
+	return ds, watcherInstance, healthEventStore, resumeControlDecision, nil
 }

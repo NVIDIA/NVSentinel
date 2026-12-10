@@ -544,33 +544,7 @@ func (r *FaultRemediationReconciler) handleCancellationEvent(
 		return ctrl.Result{}, err
 	}
 
-	if status == model.UnQuarantined && r.Config.RemediationClient.GetConfig().MaxRemediationAttempts > 0 {
-		// The node may stay out of service for post-remediation validation.
-		err = r.annotationManager.KeepAttemptsForValidation(ctx, nodeName)
-	} else {
-		err = r.annotationManager.ClearRemediationState(ctx, nodeName)
-	}
-
-	if err != nil {
-		slog.ErrorContext(ctx, "Failed to clear remediation state for node",
-			"node", nodeName,
-			"error", err)
-		tracing.RecordError(span, err)
-		span.SetAttributes(
-			attribute.String("fault_remediation.error.type", "clear_remediation_state_error"),
-			attribute.String("fault_remediation.error.message", err.Error()),
-		)
-
-		return ctrl.Result{}, fmt.Errorf("failed to clear remediation state for node: %w", err)
-	}
-
-	if err := r.clearFaultRemediationNodeLabel(ctx, nodeName); err != nil {
-		tracing.RecordError(span, err)
-		span.SetAttributes(
-			attribute.String("fault_remediation.error.type", "clear_remediation_label_error"),
-			attribute.String("fault_remediation.error.message", err.Error()),
-		)
-
+	if err := r.endRemediationSession(ctx, nodeName, status == model.UnQuarantined); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -613,6 +587,51 @@ func (r *FaultRemediationReconciler) clearFaultRemediationNodeLabel(
 			"error", err)
 
 		return fmt.Errorf("failed to clear fault-remediation label for node %s: %w", nodeName, err)
+	}
+
+	return nil
+}
+
+// endRemediationSession removes the remediation state of an ended quarantine session from the node, and the state
+// label values that fault-remediation owns. After a release (released is true) and with maxRemediationAttempts set,
+// the node keeps its attempt counts while post-remediation validation holds it.
+func (r *FaultRemediationReconciler) endRemediationSession(
+	ctx context.Context,
+	nodeName string,
+	released bool,
+) error {
+	span := tracing.SpanFromContext(ctx)
+
+	var err error
+
+	if released && r.Config.RemediationClient.GetConfig().MaxRemediationAttempts > 0 {
+		// The node may stay out of service for post-remediation validation.
+		err = r.annotationManager.KeepAttemptsForValidation(ctx, nodeName)
+	} else {
+		err = r.annotationManager.ClearRemediationState(ctx, nodeName)
+	}
+
+	if err != nil {
+		slog.ErrorContext(ctx, "Failed to clear remediation state for node",
+			"node", nodeName,
+			"error", err)
+		tracing.RecordError(span, err)
+		span.SetAttributes(
+			attribute.String("fault_remediation.error.type", "clear_remediation_state_error"),
+			attribute.String("fault_remediation.error.message", err.Error()),
+		)
+
+		return fmt.Errorf("failed to clear remediation state for node: %w", err)
+	}
+
+	if err := r.clearFaultRemediationNodeLabel(ctx, nodeName); err != nil {
+		tracing.RecordError(span, err)
+		span.SetAttributes(
+			attribute.String("fault_remediation.error.type", "clear_remediation_label_error"),
+			attribute.String("fault_remediation.error.message", err.Error()),
+		)
+
+		return err
 	}
 
 	return nil
