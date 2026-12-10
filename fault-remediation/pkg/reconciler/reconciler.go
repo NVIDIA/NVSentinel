@@ -99,6 +99,12 @@ type FaultRemediationReconciler struct {
 	dryRun            bool
 	coldStartCh       chan event.TypedGenericEvent[reconcileRequest]
 	eventSessions     sync.Map
+
+	// nodeStore and counted serve the NodeStore loop of Kubernetes mode (ADR-067). They stay zero with a database.
+	nodeStore datastore.NodeStore
+	// counted holds, by node name, the event IDs of the open faults whose unsupported action or spent attempts the
+	// loop counted. Only the one worker of the loop uses it.
+	counted map[string]map[string]bool
 }
 
 type eventTraceSession struct {
@@ -414,6 +420,7 @@ func (r *FaultRemediationReconciler) performRemediation(ctx context.Context,
 	healthEventData := &events.HealthEventData{
 		ID:                    healthEventWithStatus.ID,
 		HealthEventWithStatus: healthEventWithStatus.HealthEventWithStatus,
+		RequestName:           healthEventWithStatus.RequestName,
 	}
 
 	remediationLabelValue := statemanager.RemediationSucceededLabelValue
@@ -2393,9 +2400,12 @@ func (r *FaultRemediationReconciler) CloseAll(ctx context.Context) error {
 		errs = append(errs, err)
 	}
 
-	if err := r.Watcher.Close(ctx); err != nil {
-		slog.ErrorContext(ctx, "failed to close Watcher", "error", err)
-		errs = append(errs, err)
+	// Kubernetes mode has no change stream, so it has no watcher.
+	if r.Watcher != nil {
+		if err := r.Watcher.Close(ctx); err != nil {
+			slog.ErrorContext(ctx, "failed to close Watcher", "error", err)
+			errs = append(errs, err)
+		}
 	}
 
 	return errors.Join(errs...)

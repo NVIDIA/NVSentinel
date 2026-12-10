@@ -48,6 +48,9 @@ type InitializationParams struct {
 
 type Components struct {
 	FaultRemediationReconciler *reconciler.FaultRemediationReconciler
+	// NodeStore is the NodeStore of fault-remediation in Kubernetes mode (ADR-067), and nil with a database. main.go
+	// runs the NodeStore loop when it is set.
+	NodeStore datastore.NodeStore
 }
 
 func InitializeAll(
@@ -61,6 +64,10 @@ func InitializeAll(
 	datastoreConfig, err := datastore.LoadDatastoreConfig()
 	if err != nil {
 		return nil, fmt.Errorf("failed to load datastore configuration: %w", err)
+	}
+
+	if datastoreConfig.Provider == datastore.ProviderKubernetes {
+		return initializeNodeStore(ctx, params, ctrlruntimeClient, nodeReader, datastoreConfig)
 	}
 
 	tokenConfig, tomlConfig, err := loadTokenAndTomlConfig(params)
@@ -127,6 +134,68 @@ func InitializeAll(
 	return &Components{
 		FaultRemediationReconciler: reconciler.NewFaultRemediationReconciler(
 			ds, watcherInstance, healthEventStore, reconcilerCfg, params.DryRun),
+	}, nil
+}
+
+// initializeNodeStore builds the components of Kubernetes mode (ADR-067). This mode keeps no resume token, so it reads
+// no MongoDB setting and builds no change stream. The NodeStore uses the client configuration of the manager, with its
+// audit wrapper. The remediation client reads with no cache.
+func initializeNodeStore(
+	ctx context.Context,
+	params InitializationParams,
+	managerClient ctrlruntimeClient.Client,
+	nodeReader ctrlruntimeClient.Reader,
+	datastoreConfig *datastore.DataStoreConfig,
+) (*Components, error) {
+	slog.Info("Running in Kubernetes mode", "dryRun", params.DryRun, "logCollector", params.EnableLogCollector)
+
+	tomlConfig, err := config.Load(params.TomlConfigPath)
+	if err != nil {
+		return nil, err
+	}
+
+	// A pass can run right after the pass that created a log-collector Job. The manager client lists Jobs from its
+	// cache, which can miss that Job, and the pass then creates a second Job. So this client has no cache.
+	liveClient, err := ctrlruntimeClient.New(params.Config, ctrlruntimeClient.Options{
+		Scheme: managerClient.Scheme(), Mapper: managerClient.RESTMapper(),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("error creating the client of the remediation client: %w", err)
+	}
+
+	remediationClient, stateManager, err := initRemediationAndStateManager(params.Config, liveClient,
+		params.DryRun, tomlConfig)
+	if err != nil {
+		return nil, err
+	}
+
+	ruleSets, err := ruleset.Compile(tomlConfig.RuleSets)
+	if err != nil {
+		return nil, fmt.Errorf("failed to compile rule sets: %w", err)
+	}
+
+	metrics.RuleSets.Init(ruleSets.Names()...)
+
+	datastoreConfig.RESTConfig = params.Config
+	datastoreConfig.MetricsRegisterer = crmetrics.Registry
+
+	ds, err := datastore.NewDataStore(ctx, *datastoreConfig)
+	if err != nil {
+		return nil, fmt.Errorf("error initializing datastore: %w", err)
+	}
+
+	reconcilerCfg := reconciler.ReconcilerConfig{
+		RemediationClient:  remediationClient,
+		StateManager:       stateManager,
+		NodeReader:         nodeReader,
+		EnableLogCollector: params.EnableLogCollector,
+		RuleSets:           ruleSets,
+	}
+
+	return &Components{
+		FaultRemediationReconciler: reconciler.NewFaultRemediationReconciler(
+			ds, nil, ds.HealthEventStore(), reconcilerCfg, params.DryRun),
+		NodeStore: ds.NodeStore(datastore.ConsumerFaultRemediation),
 	}, nil
 }
 

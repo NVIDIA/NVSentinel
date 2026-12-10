@@ -22,10 +22,17 @@ import (
 type HealthEventDoc struct {
 	ID                          string `json:"_id"`
 	model.HealthEventWithStatus `json:",inline"`
+
+	// RequestName, when set, replaces the metadata.name that the maintenance template renders. Only Kubernetes mode
+	// sets it, to the name that the remediation record keeps (ADR-067).
+	RequestName string `json:"-"`
 }
 
 // HealthEventData represents health event data with string ID for compatibility
 type HealthEventData struct {
 	ID                          string `bson:"_id,omitempty"`
 	model.HealthEventWithStatus `bson:",inline"`
+
+	// RequestName is the RequestName of HealthEventDoc.
+	RequestName string `bson:"-"`
 }
