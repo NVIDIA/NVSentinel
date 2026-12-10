@@ -170,9 +170,27 @@ template names are global; this chart also renders standalone. Keep them in step
 {{- if and (include "slurm-drain-monitor.publish.enabled" .) (eq (include "slurm-drain-monitor.publish.tlsMode" .) "required") -}}
 - name: platform-connector-deployment-ca
   secret:
-    secretName: platform-connector-deployment-grpc-cert
+    secretName: {{ include "slurm-drain-monitor.publish.caSecretName" . | quote }}
     items:
       - key: ca.crt
         path: ca.crt
+{{- end -}}
+{{- end -}}
+
+{{/*
+Secret with the CA of the deployment platform connector in ca.crt: the Secret
+that cert-manager writes, or the user's Secret when
+global.platformConnectorDeployment.tls.certProvider is user-supplied. A copy of
+nvsentinel.pcDeployment.certSecretName in the umbrella chart; keep them in step.
+*/}}
+{{- define "slurm-drain-monitor.publish.caSecretName" -}}
+{{- $tls := (((.Values.global).platformConnectorDeployment).tls) | default dict -}}
+{{- $provider := $tls.certProvider | default "cert-manager" -}}
+{{- if eq $provider "user-supplied" -}}
+{{- required "global.platformConnectorDeployment.tls.userSuppliedCert.secretName is required when global.platformConnectorDeployment.tls.certProvider is user-supplied" (($tls.userSuppliedCert).secretName) -}}
+{{- else if eq $provider "cert-manager" -}}
+platform-connector-deployment-grpc-cert
+{{- else -}}
+{{- fail (printf "global.platformConnectorDeployment.tls.certProvider must be \"cert-manager\" or \"user-supplied\", got %q." $provider) -}}
 {{- end -}}
 {{- end -}}

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-{{- if ne .Values.webhook.certProvider "openshift-service-ca" }}
+{{- if include "lifecycle-manager.certManager" . }}
 apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata:

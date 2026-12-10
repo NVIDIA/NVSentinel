@@ -38,3 +38,29 @@ Selector labels
 app.kubernetes.io/name: {{ include "node-drainer.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
+
+{{/*
+node-drainer.ruleSets.validate checks the drain outcome. It prints nothing.
+Call it after nvsentinel.ruleSets.validate. This release accepts only stop: true,
+and a stop rule set can use only Node rules.
+*/}}
+{{- define "node-drainer.ruleSets.validate" -}}
+{{- $path := .path -}}
+{{- range $i, $ruleSet := .ruleSets -}}
+{{- $at := printf "%s[%d]" $path $i -}}
+{{- $drain := $ruleSet.drain -}}
+{{- if hasKey $drain "method" -}}
+{{- fail (printf "%s.drain.method is not supported in this release. Set drain.stop to true." $at) -}}
+{{- end -}}
+{{- range $key, $_ := $drain -}}
+{{- if ne $key "stop" -}}
+{{- fail (printf "%s.drain has unknown key %q. This release accepts only stop." $at $key) -}}
+{{- end -}}
+{{- end -}}
+{{- range ($ruleSet.match.all | default $ruleSet.match.any) -}}
+{{- if eq .kind "HealthEvent" -}}
+{{- fail (printf "%s stop rule set must use only Node rules." $at) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
