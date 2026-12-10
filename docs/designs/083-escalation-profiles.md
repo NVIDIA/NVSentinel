@@ -1,0 +1,290 @@
+# ADR-083: Fault Management — Escalation Profiles for Remediation
+
+Status: Proposed (tracking issue [#2359](https://github.com/NVIDIA/NVSentinel/issues/2359)). Supersedes the [Escalation ladder](070-vendor-neutral-core.md#escalation-ladder) section of ADR-070, and answers its open question [Who owns the escalation ladder?](070-vendor-neutral-core.md#who-owns-the-escalation-ladder).
+
+## Context
+
+A health event names one action. When that action does not fix the fault, NVSentinel has no next step. Operators want an ordered set of repairs instead, for example a GPU reset, then a power cycle, then a support ticket ([#2359](https://github.com/NVIDIA/NVSentinel/issues/2359)).
+
+### How a fault is repaired today
+
+```mermaid
+flowchart LR
+    HM[Health monitor] -->|event: action A| PC[platform-connectors]
+    PC --> Store[(Event store)]
+    Store --> FQ[fault-quarantine<br/>cordon]
+    Store --> ND[node-drainer<br/>drain for action A]
+    Store --> FR[fault-remediation<br/>CR for action A]
+    FR --> CRC[CR controller<br/>for example janitor]
+    CRC -->|condition True / False| FR
+    FR -->|fault persists after<br/>maxRemediationAttempts| Stop([remediation-failed:<br/>operator takes over])
+    HM -.->|healthy event| FQ
+    FQ -.->|fault cleared, full drain| VR[ValidationRequest<br/>ADR-049]
+    VR -.->|Failed| Hold([node held for operator])
+```
+
+Three facts about this flow shape the design:
+
+- **One event, one action, one drain.** node-drainer decides the drain from the event's action before fault-remediation runs. A GPU reset can drain only the pods of that GPU ([ADR-071](071-device-scope-from-configuration.md)).
+- **A CR reports whether the repair ran, not whether the fault is gone.** fault-remediation reads one condition of each CR, named by `completeConditionType`: `True` is success, `False` is failure. The CR controller retries transient errors inside the CR, so `False` means it gave up. A GPU reset can succeed and leave the GPU broken.
+- **Two checks can show that the fault is gone.** The monitor sends a healthy event. Then, if the fault matches a validation rule set of fault-quarantine and the node was fully drained, fault-quarantine creates a ValidationRequest ([ADR-049](049-node-validation.md)) with the tests of that rule set. Today a failed ValidationRequest holds the node for an operator.
+
+So a step of an escalation can fail in three ways, and each is visible at a different time:
+
+```mermaid
+flowchart LR
+    S([Step starts]) --> CR{CR result}
+    CR -->|False| F1[["Signal 1: repair failed"]]
+    CR -->|True| M{Monitor reports<br/>healthy within timeout?}
+    M -->|no| F2[["Signal 2: fault persists"]]
+    M -->|yes| V{Validation<br/>rule matches and<br/>full drain?}
+    V -->|no| OK([Fixed])
+    V -->|yes| VR{ValidationRequest}
+    VR -->|Succeeded| OK
+    VR -->|Failed| F3[["Signal 3: validation failed"]]
+```
+
+### Constraints
+
+Any design must meet these constraints:
+
+1. **Each step needs its own drain.** A step from a device repair to a full-node repair must not run after a partial drain. ADR-071's [scope check](071-device-scope-from-configuration.md#scope-check) rejects such a CR.
+2. **The platform owns the policy.** The order of repairs depends on the fault and the node group, not on the monitor. A platform must change it in one place, without changing monitors. A protobuf field can never be removed, so policy must not go into the schema.
+3. **Escalate on the three definitive signals.** The CR result and the validation result are definitive. A timeout on the monitor is only the fallback, because a monitor can be slow to report a device healthy.
+4. **The core works without plugins and external systems.** janitor is a plugin, CR kinds are configurable, and an external orchestrator ([ADR-040](040-external-remediation-request.md)) is optional. The design can rely only on the CR condition that fault-remediation already reads.
+5. **It works in Kubernetes mode.** With the datastore of [ADR-067](067-nodehealth-remediation-without-a-database.md), there is no event store to query, and the health-events-analyzer does not run. State must live on the Node.
+6. **Modules coordinate only through the event store and the Kubernetes API.**
+7. **It is safe at fleet scale.** The fault-quarantine circuit breaker counts nodes that it cordons. An escalation runs on a node that is already cordoned, so the breaker does not limit it. Watches must use informers, with no polling.
+8. **It is off by default**, and installs that do not use it do not change.
+
+### Possible designs
+
+| Design | 1 Drain | 2 Policy | 3 Signals | 4 Core only | 5 K8s mode | 6 Coordination |
+|---|---|---|---|---|---|---|
+| A. Ordered list of actions in each event (ADR-070) | ✗ | ✗ | ✓ | ✓ | ✓ | ✓ |
+| B. fault-remediation moves to the next action in the same event | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| C. fault-quarantine picks the step before the drain, in the event status | ✓ | ✓ | ✗ | ✓ | ✗ | ✓ |
+| D. health-events-analyzer rules | ✓ | ✓ | ✗ | ✓ | ✗ | ✓ |
+| E. Only an external orchestrator, through ExternalRemediationRequest | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ |
+| F. fault-remediation publishes the next step as a new event | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ |
+| G. A controller in lifecycle-manager publishes the next step as a new event | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+
+- **A** repeats the policy in every event. **B** runs a full-node repair after the drain of a device repair.
+- **C** changes three modules and the event status schema. fault-quarantine would need the CR and validation results, which it does not track, and the event status is not kept in Kubernetes mode.
+- **D** reads the event store, which Kubernetes mode does not have, and the store does not hold CR or validation results.
+- **E** leaves installs without an external system with no escalation. It stays supported as the last step of a profile.
+- **F** makes fault-remediation feed its own input. It does not watch ValidationRequests or nodes over time, and it would need its own publisher, token and allowlist entry.
+- **G** puts escalation next to the MaintenanceRequest and ValidationRequest controllers. lifecycle-manager already publishes health events, owns ValidationRequests, and watches Nodes.
+
+## Decision
+
+Design G. lifecycle-manager gets an escalation controller, off by default.
+
+1. **Profiles are named and live in configuration.** A profile is an ordered list of repairs.
+2. **Rule sets select the profile, and the event can name a default.** Rule sets in the format of [ADR-064](064-node-and-device-selection.md) select by the event and the node, and come first. If none matches, the profile in the event's metadata key `escalationProfile` applies. An override ([ADR-021](021-health-event-property-overrides.md)) can also set it. The event never carries the steps.
+3. **A step fails on the first of three signals:** its CR fails, the fault is still active `timeout` after the CR succeeded, or the post-remediation ValidationRequest fails.
+4. **Each next step is a new health event** from lifecycle-manager with the action of that step, so it gets its own quarantine, drain and CR.
+5. **A handoff ends the profile.** A step with `CONTACT_SUPPORT`, or with an action that creates an ExternalRemediationRequest, is the last step.
+6. **For a fault under a profile, a failed ValidationRequest starts the next step.** This changes the behaviour that ADR-049 recommends only for those faults. Other failed ValidationRequests still hold the node for an operator.
+
+## Implementation
+
+### Profiles
+
+```yaml
+lifecycle-manager:
+  controllers:
+    escalation:
+      enabled: false
+      maxConcurrentNodes: 10
+      profiles:
+        gpu-device:
+          steps:
+            - action: COMPONENT_RESET
+            - action: RESTART_BM
+              timeout: 45m
+            - action: CONTACT_SUPPORT
+      ruleSets:
+        - name: gpu-device-reset
+          priority: 0
+          match:
+            all:
+              - kind: HealthEvent
+                expression: 'action == "COMPONENT_RESET" && event.componentClass == "GPU"'
+          escalation:
+            profile: gpu-device
+```
+
+```mermaid
+flowchart LR
+    R[COMPONENT_RESET<br/>GPU drained] -->|signal 1 or 2| B[RESTART_BM<br/>full drain]
+    B -->|signal 1, 2 or 3| C([CONTACT_SUPPORT<br/>operator])
+    B -.->|or a custom action| E([ExternalRemediationRequest<br/>external system])
+```
+
+- Each step names an action as `GetEffectiveActionName` returns it. The chart fails if a step names an action with no `maintenance.actions` entry, except `CONTACT_SUPPORT`.
+- The fault enters the profile at the step with the event's own action. If the profile has no such step, the fault does not escalate, with a log line and a metric.
+- A step that repairs one device must use the same entity type as the step before it, or a full-node action, because the escalated event keeps the entities of the original fault.
+- `timeout` defaults to 45 minutes. It must cover the time a monitor needs to report the device healthy after the repair.
+- The profile does not list validation tests. The validation rule sets of fault-quarantine already say which tests confirm that a fault is gone, so both paths use one list.
+
+The chart ships the `gpu-device` profile and its rule set for the NVIDIA plugin of ADR-070.
+
+### Selecting a profile
+
+The escalation rule sets use the shared rule set schema of ADR-064, with a new outcome key, `escalation`: `profile: <name>` or `stop: true`. All other fields mean the same as in node-drainer and fault-remediation. Node rules let a platform choose the ladder for each group of nodes. For example, bare-metal nodes can go from a GPU reset to a power cycle, and VM nodes to a VM replacement.
+
+The controller selects a profile at the first failure signal of a fault. The first matching rule set, in order of `priority`, wins, and `stop: true` means no escalation. If none matches, the event's `escalationProfile` applies. An unknown profile name stops the escalation, with a log line and a metric. As in ADR-064, if a rule set before the winner cannot be evaluated, the controller tries again later.
+
+`HealthEvent` rules read the copy of the event in the quarantine annotation of the node. `Node` rules read the Node from the informer cache. The shared CEL environment gets an `action` variable with the effective action name, because CEL reads enum fields as numbers.
+
+### Detecting the three signals
+
+```mermaid
+sequenceDiagram
+    participant FR as fault-remediation
+    participant CRC as CR controller
+    participant N as Node annotations
+    participant FQ as fault-quarantine
+    participant VR as ValidationRequest
+    participant EC as escalation controller
+    FR->>CRC: create CR for the step
+    CRC-->>FR: condition False (gave up)
+    FR->>N: group result: Failed
+    N-->>EC: signal 1
+    Note over EC,N: or: result Succeeded, and the fault<br/>is still in the quarantine annotation<br/>after timeout (signal 2)
+    FQ->>VR: fault cleared: create ValidationRequest
+    VR-->>EC: phase Failed (signal 3)
+    EC->>EC: next step: publish a new event
+```
+
+1. **The CR failed.** fault-remediation adds `result` and `completedAt` to each equivalence group in its `latestFaultRemediationState` annotation when the CR reaches a terminal condition. The controller matches the group by `actionName`. The CR controller has already retried inside the CR, so one failed CR fails the step.
+2. **The fault persists.** The CR succeeded, and the monitor's entry is still in the fault-quarantine annotation `timeout` after `completedAt`.
+3. **Validation failed.** The monitor reported the fault healthy, fault-quarantine ended the session and created a ValidationRequest, and its phase is `Failed`. This signal exists only for a step with a full drain, because fault-quarantine creates a ValidationRequest only after one. Device-level steps rely on signals 1 and 2.
+
+If a step has no CR result, for example because a fault-remediation rule set stopped the action, the controller does not escalate. It logs the fault and increments a metric. Without a definitive signal, it does nothing.
+
+### Starting the next step
+
+```mermaid
+sequenceDiagram
+    participant EC as escalation controller
+    participant PC as platform-connectors
+    participant FQ as fault-quarantine
+    participant ND as node-drainer
+    participant FR as fault-remediation
+    EC->>EC: take the node claim lease, check maxConcurrentNodes
+    EC->>PC: event: action of step k+1, agent lifecycle-manager
+    PC->>FQ: via the store or NodeHealth
+    FQ->>FQ: own annotation entry, AlreadyQuarantined or a new session
+    FQ->>ND: drain for the new action
+    ND->>FR: create the CR of step k+1
+```
+
+**The escalated event** is a copy of the fault's event with these changes:
+
+| Field | Value |
+|---|---|
+| `agent` | `lifecycle-manager` |
+| `recommendedAction`, `customRecommendedAction` | The action of the next step |
+| `id` | Derived from the node, the fault key, the profile and the step, so a retried publish has the same ID |
+| `generatedTimestamp` | The time of publishing |
+| `metadata` | Sets `escalationProfile`, adds `escalationStep` and `escalatedFrom`, and adds all three keys to `keepMetadata` |
+
+fault-quarantine keys each annotation entry by agent, check, entity and other fields, so the escalated event gets its own entry. With the monitor's agent, each new monitor event would write the original action back into the shared entry. When the controller is on, the fault-quarantine chart renders a rule set that matches `agent == "lifecycle-manager"` with a non-empty `escalationProfile`, like the bundled MaintenanceRequest rule set.
+
+**A lost publish.** A step starts when its event is in the fault-quarantine annotation. If it is not there within 5 minutes, the controller publishes it again with the same ID.
+
+**After a failed validation**, the fault-quarantine annotation is gone, so the controller publishes from the copy of the event in its own record. fault-quarantine starts a new session. The controller then deletes the failed ValidationRequest, which ADR-049 defines as skipping it, so that it does not block the uncordon at the end. The escalation record keeps its name and failure reason.
+
+**Earlier steps stop.** The monitor keeps sending events with the original action. fault-remediation skips an event whose fault the escalation annotation has moved past the event's action, so it does not run the old step again.
+
+**Handoff steps** do not time out. After `CONTACT_SUPPORT`, the node stays with the operator. After an ExternalRemediationRequest step, the external system owns the node, and the controller does not publish for a node with the release taint of ADR-040.
+
+**Several faults on one node.** The controller tracks each fault on its own. If two faults reach a full-node step, fault-remediation holds the second event while a CR of the same equivalence group runs, and the result of that CR closes it. janitor also takes a per-node lock for each reboot, terminate and GPU reset. So two repairs never run at once.
+
+**A limit for the fleet.** `maxConcurrentNodes` limits how many nodes can be in a step after the first. At the limit, the controller waits and increments a metric. Handoff steps do not count.
+
+**Node claim.** Before it publishes, the controller takes the per-node claim lease that the MaintenanceRequest and ValidationRequest controllers share. Planned maintenance wins.
+
+### State and watches
+
+The controller records the profile, the current step, the step's start time and a copy of the fault's event in its node annotation, `nvsentinel.dgxc.nvidia.com/escalation`. The record survives restarts and leader changes, and it stays while a ValidationRequest of the node's validation session is pending or running.
+
+The controller shares lifecycle-manager's Node informer. A predicate enqueues only Nodes with the `dgxc.nvidia.com/nvsentinel-state` label, a validation session, or an escalation annotation. The controller reads the annotations from the cache and ValidationRequests from lifecycle-manager's own cache, with no API calls in a loop. The cache drops `managedFields` from Nodes to reduce memory.
+
+### Clearing
+
+When the monitor's entry leaves the fault-quarantine annotation, the controller publishes a healthy event for its own entry, with the same agent, check and entities. fault-quarantine can then end the session. The controller deletes its record when the node returns to service, or when the post-remediation ValidationRequest succeeds. If an operator ends the quarantine, the controller deletes its record and publishes nothing.
+
+### Changes in other components
+
+- **fault-remediation** records `result` and `completedAt` for each equivalence group, and skips events of a step that the escalation has moved past.
+- **platform-connectors** adds `recommendedAction` and `customRecommendedAction` to the deduplication key, so the escalated event of a deduplicated check such as `SysLogsXIDError` is not stored without its action. An override that sets `escalationProfile` also adds it to `keepMetadata`.
+- **fault-quarantine** compares the effective action, not only `recommendedAction`, when it decides whether an event replaces an existing entry. Today an entry that moves between two custom actions keeps the old one.
+- **data-models** documents the three metadata keys in the comments of `HealthEvent`. No field changes.
+- **commons** adds the `escalation` outcome and the `action` CEL variable.
+- **lifecycle-manager** adds the controller, its flag and its configuration. In the chart, the projected token, the allowlist entry and the socket mount follow "any controller that publishes is on".
+
+### Backwards compatibility
+
+The controller is off by default. The event schema does not change, and the new metadata keys, annotation fields and metrics are additive. Without `result` from an older fault-remediation, signal 1 is missing, and signals 2 and 3 still work. The chart releases all components together, so an operator turns the controller on after the upgrade.
+
+## Rationale
+
+- **Safety.** Every step goes through quarantine, drain and the scope check. The controller acts only on a definitive signal, and `maxConcurrentNodes` limits disruptive steps across the fleet.
+- **Fast and correct escalation.** A failed CR or a failed validation starts the next step at once. The timeout is only the fallback.
+- **The platform owns the policy.** Profiles and rule sets change in one place, and rule sets come before the profile that a monitor names. This answers the open question of ADR-070.
+- **Reuse.** The controller reuses the publisher and node claim of the MaintenanceRequest controller, the rule sets of ADR-064, and the validation rule sets and ValidationRequests of ADR-049.
+- **It works with external orchestrators.** A profile can try the cheap repairs in NVSentinel and then hand the node to an external system.
+
+## Consequences
+
+### Positive
+
+- Monitors stay simple: they report a fault and one action, and can name a default profile.
+- A platform can use a different ladder for each group of nodes.
+- Each step has its own event, source and drain, so the event history shows each step.
+- A node that fails validation after a repair goes to the next repair, not to an operator.
+
+### Negative
+
+- Escalation needs lifecycle-manager.
+- Escalation depends on the CR condition. A CR controller that reports success for a failed repair, as janitor once did for GPU resets (#2293), hides signal 1. Signals 2 and 3 still catch the fault, later.
+- Device-level steps have no validation signal, because validation needs a full drain.
+- During a later step, the node can show `remediation-failed` from the first step. Operators can mistake an escalation in progress for a node that needs them.
+- A fault that comes back in a later quarantine session, after a validation succeeded, starts the profile from the beginning.
+- If an operator turns the controller off while an escalation is open, nothing clears the escalated entry.
+
+### Mitigations
+
+- The documentation states the CR condition contract for each CR kind, and explains how to size the timeout.
+- The escalation annotation and metrics show the profile, rule set, step and signal of each node. The documentation tells operators to check the annotation before they act on `remediation-failed`.
+- In database mode, the `MultipleRemediations` analyzer rule covers faults that come back across sessions. An external orchestrator can track repeat failures by a stable hardware ID.
+- Before turning the controller off, wait until no node has an escalation annotation.
+
+## Alternatives Considered
+
+Designs A to F in [Possible designs](#possible-designs) are rejected for the reasons given there. One more choice inside design G:
+
+### The profile name in a new `HealthEvent` field
+
+**Rejected** because the NodeHealth object of ADR-067 keeps only some fields of each fault, so the field would not reach fault-quarantine or lifecycle-manager in Kubernetes mode. A metadata key in `keepMetadata` works in both modes.
+
+## Notes
+
+- **Non-goals:** escalation across quarantine sessions after a successful validation, and repairs that cover more than one node, such as a rack.
+- **A retry contract in the CR.** The CR condition says only success or failure. A later change can add a reason that says whether the failure is permanent, so a profile can skip steps that cannot help.
+- **Names.** The annotation and metadata keys use the existing `nvsentinel.dgxc.nvidia.com` prefix. [#2423](https://github.com/NVIDIA/NVSentinel/issues/2423) covers neutral names.
+
+## References
+
+- [ADR-070: Vendor-Neutral Core and Vendor Plugins](070-vendor-neutral-core.md), whose escalation ladder section this record supersedes
+- [ADR-049: Node Validation](049-node-validation.md), whose recommendation for failed validations this record changes for faults under a profile
+- [ADR-071: Device Scope for Partial Drains and Scoped Remediation](071-device-scope-from-configuration.md)
+- [ADR-064: Node and Device Selection in Each Component](064-node-and-device-selection.md)
+- [ADR-067: Kubernetes-Native Remediation Without a Database](067-nodehealth-remediation-without-a-database.md)
+- [ADR-051: MaintenanceRequest](051-maintenance-request.md)
+- [ADR-040: External Remediation Request](040-external-remediation-request.md)
+- [#2359: Escalation ladder support](https://github.com/NVIDIA/NVSentinel/issues/2359)
+- [#2247: Make NVSentinel vendor neutral](https://github.com/NVIDIA/NVSentinel/issues/2247)
