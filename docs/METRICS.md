@@ -112,7 +112,7 @@ This document lists all Prometheus metrics that NVSentinel components expose.
 | `node_drainer_awaiting_completion_event_timestamp_seconds` | Gauge | `node` | Unix time of the health event behind an `allowCompletion` drain that still waits for pods. This mode has no deadline, so alert on `time() -` this value. For its caveats, see [AllowCompletion Drain Metric](configuration/node-drainer.md#allowcompletion-drain-metric). |
 | `node_drainer_force_delete_pods_after_timeout` | Counter | `node`, `namespace` | Total number of node-drainer operations that reached the timeout and force deleted pods |
 | `node_drainer_partial_drains_total` | Counter | `node`, `entity_type`, `entity_value` | Total number of partial drains, by the entity that they targeted. Disabled by default. To enable it, set [`node-drainer.partialDrainEntityMetricEnabled`](configuration/node-drainer.md#partial-drain-entity-metric) to `true` |
-| `node_drainer_current_drain_stopped_nodes` | Gauge | `node` | Nodes whose state label is `drain-stopped`. The value is 1. The series is absent when the label has another value or when the node is deleted. The node informer sets the series from the live label, so a restart rebuilds it |
+| `node_drainer_current_drain_stopped_nodes` | Gauge | `node` | Nodes whose state label is `drain-stopped`. The value is 1. The series is absent when the label has another value or when the node is deleted. The node informer sets the series from the live label, so a restart rebuilds it. In dry run, node-drainer does not set the label, so the gauge does not report a node that dry run stops |
 
 ---
 
@@ -128,7 +128,7 @@ This document lists all Prometheus metrics that NVSentinel components expose.
 | `fault_remediation_unsupported_actions_total` | Counter | `action`, `node_name` | Total number of health events with unsupported remediation actions |
 | `fault_remediation_event_handling_duration_seconds` | Histogram | - | Histogram of event handling durations |
 | `fault_remediation_cr_generate_duration_seconds` | Histogram | - | Time from drain completion (or quarantine completion, if the drain timestamp is not available) to maintenance CR creation. Buckets: Prometheus DefBuckets |
-| `fault_remediation_current_remediation_stopped_nodes` | Gauge | `node_name` | Nodes whose state label is `remediation-stopped`. The value is 1. The series is absent when the label has another value or when the node is deleted. fault-remediation watches only the nodes with this label, so a restart rebuilds the gauge. With leader election, only the leader reports it |
+| `fault_remediation_current_remediation_stopped_nodes` | Gauge | `node_name` | Nodes whose state label is `remediation-stopped`. The value is 1. The series is absent when the label has another value or when the node is deleted. fault-remediation watches only the nodes with this label, so a restart rebuilds the gauge. With leader election, only the leader reports it. In dry run, fault-remediation does not set the label, so the gauge does not report a node that dry run stops |
 
 ### Log Collector Metrics
 

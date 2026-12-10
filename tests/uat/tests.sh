@@ -26,7 +26,7 @@ get_epoch_time() {
     date -d "$ts" +%s 2>/dev/null || date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "$ts" +%s 2>/dev/null
 }
 
-# Written by fault-remediation in dry-run as well as live.
+# No module sets it in dry-run. A label left by a run outside dry-run stays.
 NVSENTINEL_STATE_LABEL="dgxc.nvidia.com/nvsentinel-state"
 
 # Helm global.dryRun is one switch; fault-remediation's args are enough.
@@ -50,8 +50,8 @@ discover_dry_run() {
 }
 
 # Dry-run does not reboot. After Test 1 we restart the node-local DCGM
-# hostengine (clears the injected XID) and strip FQ/FR node metadata (FQ will
-# not remove the state label in dry-run). Same strip when each test exits.
+# hostengine (clears the injected XID) and strip FQ/FR node metadata, and a
+# state label left by a run outside dry-run. Same strip when each test exits.
 UAT_CLEANUP_NODE=""
 
 reset_dry_run_node_state() {
@@ -514,19 +514,29 @@ wait_for_node_unquarantine() {
     error "Timeout waiting for node $node to be uncordoned"
 }
 
-# Dry-run creates no CR. remediation-succeeded is set after that skipped
-# create, so it is the last remediation signal.
+# Dry-run creates no CR and sets no state label. fault-remediation logs the
+# label value that it does not set, and remediation-succeeded follows the
+# skipped create, so it is the last remediation signal. The match depends on
+# the log message of the dry-run state manager in commons/pkg/statemanager.
+# wait_for_dry_run_remediation_decision NODE TIMEOUT TEST_START_TS
 wait_for_dry_run_remediation_decision() {
     local node=$1
     local timeout=$2
+    local test_start_ts=$3
     local elapsed=0
 
-    log "fault-remediation is in dry-run, waiting for the remediation state on node $node..."
+    log "fault-remediation is in dry-run, waiting for its remediation decision on node $node..."
 
     while [[ $elapsed -lt $timeout ]]; do
+        # 60s of slack for clock skew between this host and the node.
+        local since=$(( $(date +%s) - test_start_ts + 60 ))
         local state
-        state=$(kubectl get node "$node" -o json \
-            | jq -r --arg label "$NVSENTINEL_STATE_LABEL" '.metadata.labels[$label] // ""')
+        state=$(kubectl logs -n nvsentinel -l app.kubernetes.io/name=fault-remediation -c fault-remediation \
+                --tail=-1 --since="${since}s" 2>/dev/null \
+            | jq -R -r --arg node "$node" '
+                fromjson? | select(.msg == "Not setting node state label in dry run" and .node == $node)
+                | .value | select(. == "remediation-succeeded" or . == "remediation-failed")' \
+            | tail -1) || state=""
 
         case "$state" in
             remediation-succeeded)
@@ -534,7 +544,7 @@ wait_for_dry_run_remediation_decision() {
                 return 0
                 ;;
             remediation-failed)
-                error "fault-remediation gave up on node $node: $NVSENTINEL_STATE_LABEL=$state"
+                error "fault-remediation gave up on node $node: it would set $NVSENTINEL_STATE_LABEL=$state"
                 ;;
         esac
 
@@ -542,7 +552,7 @@ wait_for_dry_run_remediation_decision() {
         elapsed=$((elapsed + 5))
     done
 
-    error "Timeout waiting for fault-remediation to record a remediation state on node $node: in dry-run it creates no custom resource, but must still label the node"
+    error "Timeout waiting for the remediation decision on node $node: in dry-run fault-remediation creates no custom resource and sets no label, but must still log the label value that it does not set"
 }
 
 REBOOTNODE_RESOURCE="rebootnodes.janitor.dgxc.nvidia.com"
@@ -597,7 +607,7 @@ log_node_rebootnodes() {
 # wait_for_boot_id_change NODE ORIGINAL_BOOT_ID [TEST_START_TS]
 # With TEST_START_TS, also watches the node's RebootNode and fails as soon as
 # its reboot signal fails, instead of waiting UAT_REBOOT_TIMEOUT for a reboot
-# that will not come.
+# that will not come. Dry-run needs TEST_START_TS.
 wait_for_boot_id_change() {
     local node=$1
     local original_boot_id=$2
@@ -608,7 +618,7 @@ wait_for_boot_id_change() {
     local watch_rebootnodes=false
 
     if [[ "${NVSENTINEL_DRY_RUN:-false}" == "true" ]]; then
-        wait_for_dry_run_remediation_decision "$node" "$timeout"
+        wait_for_dry_run_remediation_decision "$node" "$timeout" "$test_start_ts"
         return 0
     fi
 
@@ -673,7 +683,7 @@ wait_for_gpu_reset() {
     local matching_crd=""
 
     if [[ "${NVSENTINEL_DRY_RUN:-false}" == "true" ]]; then
-        wait_for_dry_run_remediation_decision "$node" "$timeout"
+        wait_for_dry_run_remediation_decision "$node" "$timeout" "$current_ts"
         return 0
     fi
 

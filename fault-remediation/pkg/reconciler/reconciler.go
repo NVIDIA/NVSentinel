@@ -113,6 +113,10 @@ func NewFaultRemediationReconciler(
 	config ReconcilerConfig,
 	dryRun bool,
 ) *FaultRemediationReconciler {
+	if dryRun && config.StateManager != nil {
+		config.StateManager = statemanager.NewDryRunStateManager(config.StateManager)
+	}
+
 	return &FaultRemediationReconciler{
 		ds:                ds,
 		Watcher:           watcher,
