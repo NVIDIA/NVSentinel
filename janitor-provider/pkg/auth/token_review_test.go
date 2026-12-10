@@ -24,43 +24,34 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	authv1 "k8s.io/api/authentication/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/kubernetes/fake"
-	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/grpcauth"
 )
 
 const (
-	testAudience = "nvsentinel-csp-provider"
-	allowedUser  = "system:serviceaccount:nvsentinel:janitor"
-	otherUser    = "system:serviceaccount:tenant:default"
+	allowedUser = "system:serviceaccount:nvsentinel:janitor"
+	otherUser   = "system:serviceaccount:tenant:default"
 )
 
-// validatorFor returns a real grpcauth.Validator whose TokenReview answers
-// with username and audiences, so the tests exercise the shared authentication
-// path and not a stub of it.
-func validatorFor(t *testing.T, username string, audiences []string) *grpcauth.Validator {
-	t.Helper()
+// stubValidator answers Authenticate with a fixed identity or error and records
+// the tokens it was asked about. The interceptor owns the allow and deny
+// decision; authenticating a token against the API server is grpcauth's job
+// and is tested there.
+type stubValidator struct {
+	identity *grpcauth.Identity
+	err      error
+	tokens   []string
+}
 
-	client := fake.NewSimpleClientset()
-	client.PrependReactor("create", "tokenreviews",
-		func(action k8stesting.Action) (bool, runtime.Object, error) {
-			tr := action.(k8stesting.CreateAction).GetObject().(*authv1.TokenReview)
-			tr.Status = authv1.TokenReviewStatus{
-				Authenticated: true,
-				User:          authv1.UserInfo{Username: username},
-				Audiences:     audiences,
-			}
+func (s *stubValidator) Authenticate(_ context.Context, token string) (*grpcauth.Identity, error) {
+	s.tokens = append(s.tokens, token)
 
-			return true, tr, nil
-		})
+	return s.identity, s.err
+}
 
-	validator, err := grpcauth.NewValidator(client, testAudience)
-	require.NoError(t, err)
-
-	return validator
+// authenticatedAs returns a validator that accepts any token as username.
+func authenticatedAs(username string) *stubValidator {
+	return &stubValidator{identity: &grpcauth.Identity{Username: username, PodName: "caller-pod"}}
 }
 
 func bearerContext(token string) context.Context {
@@ -95,19 +86,20 @@ func newTestInterceptor(t *testing.T, validator TokenValidator, allowed ...strin
 }
 
 func TestInterceptor_AllowedServiceAccount_CallsHandler(t *testing.T) {
-	interceptor := newTestInterceptor(t,
-		validatorFor(t, allowedUser, []string{testAudience}), allowedUser)
+	validator := authenticatedAs(allowedUser)
+	interceptor := newTestInterceptor(t, validator, allowedUser)
 
 	called, err := callInterceptor(t, interceptor, bearerContext("valid-token"))
 	require.NoError(t, err)
 	assert.True(t, called)
+	assert.Equal(t, []string{"valid-token"}, validator.tokens)
 }
 
 func TestInterceptor_UnlistedServiceAccount_PermissionDenied(t *testing.T) {
 	// The token is genuine and carries the right audience: any pod can obtain
 	// one. Only the identity decides.
 	interceptor := newTestInterceptor(t,
-		validatorFor(t, otherUser, []string{testAudience}), allowedUser)
+		authenticatedAs(otherUser), allowedUser)
 
 	called, err := callInterceptor(t, interceptor, bearerContext("valid-token"))
 	require.Error(t, err)
@@ -123,7 +115,7 @@ func TestInterceptor_UsernameMatchIsExact(t *testing.T) {
 	} {
 		t.Run(username, func(t *testing.T) {
 			interceptor := newTestInterceptor(t,
-				validatorFor(t, username, []string{testAudience}), allowedUser)
+				authenticatedAs(username), allowedUser)
 
 			called, err := callInterceptor(t, interceptor, bearerContext("valid-token"))
 			assert.Equal(t, codes.PermissionDenied, status.Code(err))
@@ -134,7 +126,7 @@ func TestInterceptor_UsernameMatchIsExact(t *testing.T) {
 
 func TestInterceptor_AnyAllowedEntryMatches(t *testing.T) {
 	interceptor := newTestInterceptor(t,
-		validatorFor(t, otherUser, []string{testAudience}), allowedUser, otherUser)
+		authenticatedAs(otherUser), allowedUser, otherUser)
 
 	called, err := callInterceptor(t, interceptor, bearerContext("valid-token"))
 	require.NoError(t, err)
@@ -142,8 +134,8 @@ func TestInterceptor_AnyAllowedEntryMatches(t *testing.T) {
 }
 
 func TestInterceptor_MissingCredential_Unauthenticated(t *testing.T) {
-	interceptor := newTestInterceptor(t,
-		validatorFor(t, allowedUser, []string{testAudience}), allowedUser)
+	validator := authenticatedAs(allowedUser)
+	interceptor := newTestInterceptor(t, validator, allowedUser)
 
 	withHeaders := func(pairs ...string) context.Context {
 		return metadata.NewIncomingContext(context.Background(), metadata.Pairs(pairs...))
@@ -160,48 +152,37 @@ func TestInterceptor_MissingCredential_Unauthenticated(t *testing.T) {
 			called, err := callInterceptor(t, interceptor, ctx)
 			assert.Equal(t, codes.Unauthenticated, status.Code(err))
 			assert.False(t, called)
+			assert.Empty(t, validator.tokens, "a request with no usable credential must not reach the validator")
 		})
 	}
 }
 
-func TestInterceptor_AudienceNotEchoed_Unauthenticated(t *testing.T) {
-	// An authenticator that ignores spec.audiences can report a token as
-	// authenticated and return no audiences. The allowed caller is refused
-	// anyway.
-	for name, audiences := range map[string][]string{
-		"none":  nil,
-		"other": {"https://kubernetes.default.svc"},
+func TestInterceptor_ValidatorError_ReturnedAndHandlerNotCalled(t *testing.T) {
+	// Authentication failures, including an unauthenticated token, an audience
+	// the API server did not confirm and an unreachable API server, are decided
+	// by the validator. The interceptor passes the error through and never
+	// reaches the handler, even for an allowed username.
+	for name, code := range map[string]codes.Code{
+		"unauthenticated": codes.Unauthenticated,
+		"unavailable":     codes.Unavailable,
+		"internal":        codes.Internal,
 	} {
 		t.Run(name, func(t *testing.T) {
-			interceptor := newTestInterceptor(t, validatorFor(t, allowedUser, audiences), allowedUser)
+			validator := &stubValidator{
+				identity: &grpcauth.Identity{Username: allowedUser},
+				err:      status.Error(code, "validator said no"),
+			}
+			interceptor := newTestInterceptor(t, validator, allowedUser)
 
-			called, err := callInterceptor(t, interceptor, bearerContext("valid-token"))
-			assert.Equal(t, codes.Unauthenticated, status.Code(err))
+			called, err := callInterceptor(t, interceptor, bearerContext("forged"))
+			assert.Equal(t, code, status.Code(err))
 			assert.False(t, called)
 		})
 	}
 }
 
-func TestInterceptor_UnauthenticatedToken_Unauthenticated(t *testing.T) {
-	client := fake.NewSimpleClientset()
-	client.PrependReactor("create", "tokenreviews",
-		func(action k8stesting.Action) (bool, runtime.Object, error) {
-			tr := action.(k8stesting.CreateAction).GetObject().(*authv1.TokenReview)
-			tr.Status = authv1.TokenReviewStatus{Authenticated: false, Error: "invalid"}
-
-			return true, tr, nil
-		})
-
-	validator, err := grpcauth.NewValidator(client, testAudience)
-	require.NoError(t, err)
-
-	called, err := callInterceptor(t, newTestInterceptor(t, validator, allowedUser), bearerContext("forged"))
-	assert.Equal(t, codes.Unauthenticated, status.Code(err))
-	assert.False(t, called)
-}
-
 func TestNewInterceptor_InvalidConfig(t *testing.T) {
-	validator := validatorFor(t, allowedUser, []string{testAudience})
+	validator := authenticatedAs(allowedUser)
 
 	tests := []struct {
 		name string
