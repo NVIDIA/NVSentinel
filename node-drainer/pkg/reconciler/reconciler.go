@@ -34,6 +34,7 @@ import (
 	"k8s.io/client-go/restmapper"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
+	"github.com/nvidia/nvsentinel/commons/pkg/nodeloop"
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
@@ -101,6 +102,11 @@ type Reconciler struct {
 	// have registered meanwhile, and the old node's DrainRequest must not drain it. A restart
 	// forgets them, and the event is then evaluated again.
 	deletedNodeCancels sync.Map
+
+	// Kubernetes mode only (ADR-067). RunNodeStore sets them, so database mode keeps the zero values.
+	nodeStore datastore.NodeStore // the NodeHealth objects
+	loop      *nodeloop.Loop      // the queue of node names and its worker
+	draining  sync.Map            // the names of the nodes whose last pass left a Running drain record
 }
 
 // NewReconciler creates the drain evaluator and registers the reconciler with its event queue.
@@ -793,20 +799,28 @@ func (r *Reconciler) executeDrainAction(ctx context.Context, action *evaluator.D
 		r.markBuiltInDrain(eventID, nodeName)
 		r.updateNodeDrainStatus(ctx, nodeName, &healthEvent, true)
 
-		return r.executeImmediateEviction(ctx, action, healthEvent, action.PartialDrainEntity)
+		return r.executeImmediateEviction(ctx, action, nodeName, action.PartialDrainEntity)
 
 	case evaluator.ActionEvictWithTimeout:
 		r.markBuiltInDrain(eventID, nodeName)
 		r.updateNodeDrainStatus(ctx, nodeName, &healthEvent, true)
 
-		return r.executeTimeoutEviction(ctx, action, healthEvent, eventID, action.PartialDrainEntity)
+		slog.DebugContext(ctx, "Checking cancellation status before timeout eviction",
+			"node", nodeName, "eventID", eventID)
+
+		cancelled := func() bool {
+			return r.isTimeoutEvictionCancelled(ctx, eventID, nodeName, healthEvent.CreatedAt)
+		}
+
+		return r.executeTimeoutEviction(ctx, action, nodeName, healthEvent.CreatedAt, cancelled,
+			action.PartialDrainEntity)
 
 	case evaluator.ActionCheckCompletion:
 		slog.DebugContext(ctx, "Executing ActionCheckCompletion", "node", nodeName)
 		r.markBuiltInDrain(eventID, nodeName)
 		r.updateNodeDrainStatus(ctx, nodeName, &healthEvent, true)
 
-		return r.executeCheckCompletion(ctx, action, healthEvent, action.PartialDrainEntity)
+		return r.executeCheckCompletion(ctx, action, nodeName, healthEvent.CreatedAt, action.PartialDrainEntity)
 
 	case evaluator.ActionSkip, evaluator.ActionMarkAlreadyDrained, evaluator.ActionUpdateStatus, evaluator.ActionCancel,
 		evaluator.ActionStop:
@@ -916,9 +930,7 @@ func (r *Reconciler) executeSkip(ctx context.Context,
 // executeImmediateEviction applies the action's pod filter in each namespace and
 // returns an error to requeue the event for eviction completion checks.
 func (r *Reconciler) executeImmediateEviction(ctx context.Context, action *evaluator.DrainActionResult,
-	healthEvent model.HealthEventWithStatus, partialDrainEntity *protos.Entity) error {
-	nodeName := healthEvent.HealthEvent.NodeName
-
+	nodeName string, partialDrainEntity *protos.Entity) error {
 	for _, namespace := range action.Namespaces {
 		if err := r.informers.EvictAllPodsInImmediateMode(ctx, namespace, nodeName, action.Timeout,
 			partialDrainEntity, action.PodFilter); err != nil {
@@ -938,28 +950,26 @@ func (r *Reconciler) executeImmediateEviction(ctx context.Context, action *evalu
 	return fmt.Errorf("immediate eviction completed, requeuing for status verification")
 }
 
-// executeTimeoutEviction runs the filtered deadline-based drain unless the event was cancelled.
-// Active events are requeued to verify completion; cancelled events return nil.
+// executeTimeoutEviction runs the filtered deadline-based drain, whose timeout starts at startedAt. It calls cancelled
+// before DeletePodsAfterTimeout, and again when DeletePodsAfterTimeout returns an error. It returns nil when cancelled
+// reports true. Otherwise, it returns an error that requeues the drain to verify completion.
 func (r *Reconciler) executeTimeoutEviction(ctx context.Context, action *evaluator.DrainActionResult,
-	healthEvent model.HealthEventWithStatus, eventID string, partialDrainEntity *protos.Entity) error {
+	nodeName string, startedAt time.Time, cancelled func() bool, partialDrainEntity *protos.Entity) error {
 	span := tracing.SpanFromContext(ctx)
-	nodeName := healthEvent.HealthEvent.NodeName
 	timeoutMinutes := int(action.Timeout.Minutes())
 
 	span.SetAttributes(
 		attribute.Int("node_drainer.timeout_minutes", timeoutMinutes),
 	)
 
-	slog.DebugContext(ctx, "Checking cancellation status before timeout eviction",
-		"node", nodeName, "eventID", eventID)
-
-	if r.isTimeoutEvictionCancelled(ctx, eventID, nodeName, healthEvent.CreatedAt) {
+	if cancelled() {
 		return nil
 	}
 
-	if err := r.informers.DeletePodsAfterTimeout(ctx,
-		nodeName, action.Namespaces, timeoutMinutes, &healthEvent, partialDrainEntity, action.PodFilter); err != nil {
-		if r.isTimeoutEvictionCancelled(ctx, eventID, nodeName, healthEvent.CreatedAt) {
+	// DeletePodsAfterTimeout reads only CreatedAt of the event.
+	if err := r.informers.DeletePodsAfterTimeout(ctx, nodeName, action.Namespaces, timeoutMinutes,
+		&model.HealthEventWithStatus{CreatedAt: startedAt}, partialDrainEntity, action.PodFilter); err != nil {
+		if cancelled() {
 			return nil
 		}
 
@@ -998,9 +1008,8 @@ func (r *Reconciler) isTimeoutEvictionCancelled(
 // executeCheckCompletion observes the action's selected pods without evicting them.
 // It requeues while pods remain and again after completion so the evaluator can update status.
 func (r *Reconciler) executeCheckCompletion(ctx context.Context, action *evaluator.DrainActionResult,
-	healthEvent model.HealthEventWithStatus, partialDrainEntity *protos.Entity) error {
+	nodeName string, startedAt time.Time, partialDrainEntity *protos.Entity) error {
 	span := tracing.SpanFromContext(ctx)
-	nodeName := healthEvent.HealthEvent.NodeName
 
 	allPodsComplete := true
 
@@ -1046,11 +1055,11 @@ func (r *Reconciler) executeCheckCompletion(ctx context.Context, action *evaluat
 			)
 		}
 
-		// Re-asserted every poll from the event itself, so this is the instant the wait began
+		// Re-asserted every poll from startedAt, so this is the instant the wait began
 		// no matter how many times the item has been requeued. Several events can be queued for
 		// one node while it drains; the helper keeps the earliest event's time so a newer event's
 		// polls cannot hide an older wait, and skips events that carry no creation time.
-		metrics.RecordNodeDrainAwaitingCompletionEventTimestamp(nodeName, healthEvent.CreatedAt)
+		metrics.RecordNodeDrainAwaitingCompletionEventTimestamp(nodeName, startedAt)
 
 		slog.InfoContext(ctx, "Pods still running on node, requeuing for later check",
 			"node", nodeName,
@@ -1287,23 +1296,36 @@ func (r *Reconciler) updateNodeDrainStatus(ctx context.Context,
 	}
 
 	if isDraining {
-		if _, err := r.Config.StateManager.UpdateNVSentinelStateNodeLabel(ctx,
-			nodeName, statemanager.DrainingLabelValue, false); err != nil {
-			_, span := tracing.StartSpan(ctx, "node_drainer.update_node_drain_status")
-			slog.ErrorContext(ctx, "Failed to update node label to draining",
-				"node", nodeName,
-				"error", err)
-			metrics.ProcessingErrors.WithLabelValues("label_update_error", nodeName).Inc()
-			tracing.RecordError(span, err)
-			span.SetAttributes(
-				attribute.String("node_drainer.error.type", "update_nvsentinel_state_label"),
-				attribute.String("node_drainer.error.message", err.Error()),
-			)
-			span.End()
-		} else {
-			r.queueManager.MarkNodeDraining(nodeName)
-		}
+		r.setNodeDraining(ctx, nodeName)
 	}
+}
+
+// setNodeDraining sets the node state label to draining. When the write succeeds, it also marks the node as draining
+// in the queue. The queue then puts later events of the node in the low lane. It reports whether the label holds
+// draining after the call. That is also true for a write that landed and then returned the error of an unexpected
+// state transition.
+func (r *Reconciler) setNodeDraining(ctx context.Context, nodeName string) bool {
+	modified, err := r.Config.StateManager.UpdateNVSentinelStateNodeLabel(ctx,
+		nodeName, statemanager.DrainingLabelValue, false)
+	if err != nil {
+		_, span := tracing.StartSpan(ctx, "node_drainer.update_node_drain_status")
+		slog.ErrorContext(ctx, "Failed to update node label to draining",
+			"node", nodeName,
+			"error", err)
+		metrics.ProcessingErrors.WithLabelValues("label_update_error", nodeName).Inc()
+		tracing.RecordError(span, err)
+		span.SetAttributes(
+			attribute.String("node_drainer.error.type", "update_nvsentinel_state_label"),
+			attribute.String("node_drainer.error.message", err.Error()),
+		)
+		span.End()
+
+		return modified
+	}
+
+	r.queueManager.MarkNodeDraining(nodeName)
+
+	return true
 }
 
 func (r *Reconciler) updateNodeUserPodsEvictedStatus(ctx context.Context, database queue.DataStore,
@@ -1773,23 +1795,9 @@ func (r *Reconciler) executeCustomDrain(ctx context.Context, action *evaluator.D
 		return fmt.Errorf("failed to extract document ID for custom drain: %w", err)
 	}
 
-	podsToDrain := make(map[string][]string)
-
-	for _, ns := range action.Namespaces {
-		pods, err := r.informers.FindEvictablePodsInNamespaceAndNode(ctx, ns, nodeName, partialDrainEntity)
-		if err != nil {
-			return fmt.Errorf("failed to find evictable pods in namespace %s on node %s: %w", ns, nodeName, err)
-		}
-
-		if len(pods) > 0 {
-			podNames := make([]string, 0, len(pods))
-
-			for _, pod := range pods {
-				podNames = append(podNames, pod.Name)
-			}
-
-			podsToDrain[ns] = podNames
-		}
+	podsToDrain, err := r.podsToDrain(ctx, action.Namespaces, nodeName, partialDrainEntity)
+	if err != nil {
+		return err
 	}
 
 	templateData := customdrain.TemplateData{
@@ -1933,6 +1941,32 @@ func (r *Reconciler) handleCustomDrainCRCreationError(
 	r.queueManager.ClearNodeDraining(nodeName)
 
 	return nil
+}
+
+// podsToDrain returns the names of the evictable pods on the node, by namespace, for the custom drain template. A
+// namespace with no such pod gets no entry.
+func (r *Reconciler) podsToDrain(ctx context.Context, namespaces []string, nodeName string,
+	partialDrainEntity *protos.Entity) (map[string][]string, error) {
+	podsToDrain := make(map[string][]string)
+
+	for _, ns := range namespaces {
+		pods, err := r.informers.FindEvictablePodsInNamespaceAndNode(ctx, ns, nodeName, partialDrainEntity)
+		if err != nil {
+			return nil, fmt.Errorf("failed to find evictable pods in namespace %s on node %s: %w", ns, nodeName, err)
+		}
+
+		if len(pods) > 0 {
+			podNames := make([]string, 0, len(pods))
+
+			for _, pod := range pods {
+				podNames = append(podNames, pod.Name)
+			}
+
+			podsToDrain[ns] = podNames
+		}
+	}
+
+	return podsToDrain, nil
 }
 
 func (r *Reconciler) setDrainFailedStatus(

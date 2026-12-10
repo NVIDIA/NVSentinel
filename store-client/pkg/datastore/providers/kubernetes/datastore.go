@@ -116,14 +116,14 @@ func (d *DataStore) HealthEventStore() datastore.HealthEventStore {
 	return healthEventStore{}
 }
 
-// NodeStore returns a new NodeStore of fault-quarantine. For another consumer, it returns a store whose methods
-// return ErrNodeStoreUnsupported.
+// NodeStore returns a new NodeStore of the consumer. For an unknown consumer, it returns a store whose methods return
+// ErrNodeStoreUnsupported.
 func (d *DataStore) NodeStore(consumer datastore.Consumer) datastore.NodeStore {
-	if consumer != datastore.ConsumerFaultQuarantine {
+	if _, ok := sections[consumer]; !ok {
 		return datastore.UnsupportedNodeStore{}
 	}
 
-	return &nodeStore{client: d.client, config: d.config}
+	return &nodeStore{consumer: consumer, client: d.client, config: d.config}
 }
 
 // Ping checks that the API server serves NodeHealth objects.
