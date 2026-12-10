@@ -2,6 +2,8 @@
 
 Status: Proposed (tracking issue [#2247](https://github.com/NVIDIA/NVSentinel/issues/2247)). Maintainer acceptance is pending. No implementation lands before it.
 
+The [escalation ladder](#escalation-ladder) is superseded by [ADR-083](083-escalation-profiles.md). The rest of this ADR is unchanged.
+
 ## Table of Contents
 
 1. [Context](#context)
