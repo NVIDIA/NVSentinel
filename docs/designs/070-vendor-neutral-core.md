@@ -207,6 +207,8 @@ An override can set `CUSTOM` and `customRecommendedAction`. A platform can then 
 
 #### Escalation ladder
 
+> Superseded by [ADR-081](081-escalation-profiles.md), which keeps escalation policy in named profiles in configuration instead of in the event.
+
 A follow-up ADR adds an optional, ordered list of actions to `HealthEvent`. `recommendedAction` stays the first step, so current consumers do not change. The follow-up ADR defines when fault-remediation moves to the next step. An override can replace the list, so the platform, not the monitor, owns the final policy.
 
 #### Raw check results
@@ -365,6 +367,8 @@ Add a vendor-neutral fault class to `HealthEvent`, and make each monitor map its
 
 ### Escalation ladder only in fault-remediation configuration
 
+> Superseded by [ADR-081](081-escalation-profiles.md), which keeps escalation policy in named profiles in configuration instead of in the event.
+
 **Rejected** because: the monitor knows the safe order of repairs for its faults. Without a ladder in the event, each platform must write the order for each fault again. With a ladder in the event and an override that can replace it, the monitor gives the default and the platform keeps control.
 
 ### A separate fork for each vendor
@@ -380,6 +384,8 @@ This ADR does not remove NVIDIA support, and does not select the repository layo
 ## Open Questions
 
 ### Who owns the escalation ladder?
+
+> Superseded by [ADR-081](081-escalation-profiles.md), which keeps escalation policy in named profiles in configuration instead of in the event.
 
 The [escalation ladder](#escalation-ladder) is a default in the event, and an override can replace it. The follow-up ADR must show that a platform can set its full escalation policy with an override, and does not need to change a monitor.
 
