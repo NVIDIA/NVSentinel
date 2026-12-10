@@ -37,7 +37,8 @@ type NodeStore interface {
 	//
 	// The channel closes after ctx ends. It closes earlier only when the provider can no longer watch, and the
 	// provider then logs the cause. A consumer that sees the channel close while ctx is live must stop, because
-	// no change reaches it after that. Call Watch once for each NodeStore.
+	// no change reaches it after that. Call Watch once for each NodeStore. The consumer watches its other inputs,
+	// such as Nodes, itself.
 	Watch(ctx context.Context) (<-chan string, error)
 
 	// View returns the current state of one node, whatever started the pass: the open faults, the quarantine
@@ -52,8 +53,10 @@ type NodeStore interface {
 	// Recheck reads the stored state of v.Node again from its source, not from the cache of View. It returns
 	// ErrViewChanged when the state is gone, or when another object or a later change of the faults holds it: in
 	// Kubernetes mode, another UID or another metadata.generation. A change of spec, by the platform connector or
-	// by hand, changes the generation, and a write of a consumer to its section does not. fault-quarantine calls it
-	// right before it uncordons a node, so a fault that opened again while the cache lagged keeps the node cordoned.
+	// by hand, changes the generation, and a write of a consumer to its section does not. A consumer calls it right
+	// before a one-shot action that a stale view must not start. fault-quarantine calls it right before it uncordons a
+	// node, so a fault that opened again while the cache lagged keeps the node cordoned. node-drainer calls it right
+	// before it creates a custom drain, so a fault that cleared while the cache lagged gets no custom drain.
 	Recheck(ctx context.Context, v *NodeView) error
 
 	// RecordQuarantine records the start of a quarantine session in the section of fault-quarantine: the next
@@ -63,6 +66,8 @@ type NodeStore interface {
 	// state changed after the view or is gone. Then the consumer reads a new view and decides again. It never
 	// writes the same values again with the old view. After a successful write, the method sets v.Version and
 	// the section of v that it wrote. So the consumer can write again in the same pass.
+	//
+	// Each write method fails with no write when the section is not the section of the consumer of the store.
 	RecordQuarantine(ctx context.Context, v *NodeView, q Quarantine) error
 
 	// RecordRelease records the end of the session: Released, or Cancelled for r.Cancelled. A cancel also sets
@@ -73,9 +78,16 @@ type NodeStore interface {
 
 	// RecordDrain writes the section of node-drainer. Each write of node-drainer can change its records,
 	// decisions and report-again request together, so node-drainer passes the whole section.
+	//
+	// RecordDrain fails with no write when d.ReportAgainUpTo is above v.Latest. In Kubernetes mode, the write
+	// removes each order key that is not an open fault of v. It removes such a key from the faults of each record,
+	// from skipped and from stopped. It keeps each record. The consumer reads its section from v after the write,
+	// because the stored section can differ.
 	RecordDrain(ctx context.Context, v *NodeView, d DrainStatus) error
 
-	// RecordRemediation writes the section of fault-remediation, as RecordDrain does for node-drainer.
+	// RecordRemediation writes the section of fault-remediation, as RecordDrain does for node-drainer. In
+	// Kubernetes mode, the write removes from stopped each order key that is not an open fault of v. It keeps
+	// each record whole, also its Fault.
 	RecordRemediation(ctx context.Context, v *NodeView, r RemediationStatus) error
 
 	// RequestReportAgain raises the report-again request of fault-quarantine to upTo, which must not be above
@@ -92,8 +104,15 @@ type NodeStore interface {
 // Consumer is a module that reads and writes a NodeStore.
 type Consumer string
 
-// ConsumerFaultQuarantine is the fault-quarantine module.
-const ConsumerFaultQuarantine Consumer = "fault-quarantine"
+// The consumers of a NodeStore. Each name is the name of the change-stream client of the module with a database.
+const (
+	// ConsumerFaultQuarantine is the fault-quarantine module.
+	ConsumerFaultQuarantine Consumer = "fault-quarantine"
+	// ConsumerNodeDrainer is the node-drainer module.
+	ConsumerNodeDrainer Consumer = "node-drainer"
+	// ConsumerFaultRemediation is the fault-remediation module.
+	ConsumerFaultRemediation Consumer = "fault-remediation"
+)
 
 // ErrNodeStoreUnsupported is the error of each NodeStore method of a provider that does not implement
 // NodeStore yet.
@@ -204,6 +223,13 @@ func (s *QuarantineStatus) Holds() bool {
 	return s != nil && (s.State == QuarantineStateQuarantined || s.State == QuarantineStateWouldQuarantine)
 }
 
+// ActiveFor reports whether the latest session holds the node for a consumer: Quarantined, or WouldQuarantine for
+// a consumer in dry run (ADR-067, "Quarantine sessions"). A consumer that is not in dry run treats WouldQuarantine
+// as no quarantine. It is false for a nil section.
+func (s *QuarantineStatus) ActiveFor(dryRun bool) bool {
+	return s != nil && (s.State == QuarantineStateQuarantined || (dryRun && s.State == QuarantineStateWouldQuarantine))
+}
+
 // RecordState is the state of a drain record or a remediation record.
 type RecordState string
 
@@ -264,6 +290,10 @@ type DrainRecord struct {
 
 	// Request is the name of the custom drain of the record, empty for a built-in drain.
 	Request string
+
+	// Force is true when a fault that started or joined the record set drainOverrides.force in a built-in drain.
+	// The record keeps it after that fault clears. A custom drain reads no force, so its records never set it.
+	Force bool
 
 	// DryRun is true for a record that node-drainer wrote in dry run.
 	DryRun bool

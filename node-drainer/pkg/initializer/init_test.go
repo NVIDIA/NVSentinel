@@ -17,6 +17,7 @@ package initializer
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -34,6 +35,7 @@ import (
 	"github.com/nvidia/nvsentinel/commons/pkg/kubeclient"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model/modeltest"
 	"github.com/nvidia/nvsentinel/node-drainer/pkg/informers"
+	sdkconfig "github.com/nvidia/nvsentinel/store-client/pkg/config"
 )
 
 func TestInitializeKubernetesClient_RateLimitScenarios_InitializedInformersUseConfiguredQPS(t *testing.T) {
@@ -143,4 +145,69 @@ func writeNodeDrainerKubeconfig(t *testing.T, config *rest.Config) string {
 	}, kubeconfigPath))
 
 	return kubeconfigPath
+}
+
+// With the kubernetes datastore provider, InitializeAll reads no database setting and builds no change stream
+// (ADR-067). Its NodeStore watches the NodeHealth objects with the Kubernetes client configuration of the module. A
+// database provider still needs its settings, as today.
+func TestInitializeAll_KubernetesProvider_NeedsNoDatabaseSettings(t *testing.T) {
+	testEnvironment := &envtest.Environment{
+		CRDDirectoryPaths: []string{
+			filepath.Join("..", "..", "..", "distros", "kubernetes", "nvsentinel", "charts", "k8s-datastore", "crds"),
+		},
+		ErrorIfCRDPathMissing: true,
+	}
+	testConfig, err := testEnvironment.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, testEnvironment.Stop()) })
+
+	tomlPath := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, os.WriteFile(tomlPath, []byte(`[[userNamespaces]]
+name = "*"
+mode = "AllowCompletion"
+
+[partialRemediationEntityTypes]
+`), 0o600))
+
+	params := InitializationParams{KubeconfigPath: writeNodeDrainerKubeconfig(t, testConfig), TomlConfigPath: tomlPath}
+
+	tests := []struct {
+		name     string
+		provider string
+		wantErr  string // a part of the error of InitializeAll; empty means success
+	}{
+		{name: "kubernetes with no database settings", provider: "kubernetes"},
+		{name: "mongodb with no database settings", provider: "mongodb", wantErr: sdkconfig.EnvMongoDBDatabaseName},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("DATASTORE_PROVIDER", tt.provider)
+
+			for _, key := range []string{sdkconfig.EnvMongoDBURI, sdkconfig.EnvMongoDBDatabaseName,
+				sdkconfig.EnvMongoDBCollectionName, sdkconfig.EnvMongoDBTokenCollectionName} {
+				t.Setenv(key, "") // an empty value reads as not set
+			}
+
+			components, err := InitializeAll(t.Context(), params)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+
+				return
+			}
+
+			require.NoError(t, err)
+			t.Cleanup(components.QueueManager.Shutdown)
+
+			require.NotNil(t, components.NodeStore, "main.go runs the NodeStore loop")
+			assert.Nil(t, components.EventWatcher, "Kubernetes mode has no change stream")
+			assert.Nil(t, components.DatabaseClient, "Kubernetes mode has no database client")
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			_, err = components.NodeStore.Watch(ctx)
+			require.NoError(t, err, "the NodeStore reads the NodeHealth objects with the client of the module")
+		})
+	}
 }
