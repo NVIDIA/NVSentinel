@@ -311,9 +311,7 @@ The controller is off by default. The event schema does not change, and the new 
 ### Positive
 
 - Monitors stay simple: they report a fault and one action, and can name a default profile.
-- An operator can use a different ladder for each group of nodes.
 - Each tier has its own event, source and drain, so the event history shows each tier.
-- A node that fails validation after a repair goes to the next repair, not to an operator.
 
 ### Negative
 
