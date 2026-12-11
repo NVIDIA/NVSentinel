@@ -149,7 +149,7 @@ kubectl get pod <pod-name> -n <your-namespace> -o jsonpath='{.spec.initContainer
 
 ## Architecture
 
-NVSentinel is a set of independent modules. Health monitors send events to Platform Connectors over gRPC, and Platform Connectors persist them in the MongoDB event store. Health Events Analyzer watches the store and publishes derived events back through Platform Connectors. Fault Quarantine, Node Drainer and Fault Remediation watch the store and write their status back to it. They coordinate through the store and the Kubernetes API, not by calling each other. Janitor acts on the maintenance CRs that Fault Remediation creates, and it calls Janitor Provider over gRPC for cloud reboot and terminate requests.
+NVSentinel is a set of independent modules coordinated through a shared MongoDB event store and the Kubernetes API; no module talks to another directly.
 
 ```mermaid
 graph LR
