@@ -1,0 +1,125 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+suite: nvhv-health-monitor DCGM dual-remediation validation
+templates:
+  - templates/nvhv-dcgm-validation.yaml
+tests:
+  - it: renders nothing with defaults (nvhv-health-monitor disabled)
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: allows both monitors when nvhv-health-monitor.dcgm.enabled is false
+    set:
+      global.gpuHealthMonitor.enabled: true
+      global.nvhvHealthMonitor.enabled: true
+      nvhv-health-monitor.dcgm.enabled: false
+      nvhv-health-monitor.processingStrategy: EXECUTE_REMEDIATION
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: allows both monitors in operator-service mode when nvhv dcgm runs STORE_ONLY
+    set:
+      global.gpuHealthMonitor.enabled: true
+      global.nvhvHealthMonitor.enabled: true
+      nvhv-health-monitor.dcgm.enabled: true
+      nvhv-health-monitor.dcgm.processingStrategy: STORE_ONLY
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: allows both monitors when gpu-health-monitor runs STORE_ONLY and nvhv dcgm runs EXECUTE_REMEDIATION
+    set:
+      global.gpuHealthMonitor.enabled: true
+      global.nvhvHealthMonitor.enabled: true
+      gpu-health-monitor.processingStrategy: STORE_ONLY
+      nvhv-health-monitor.dcgm.enabled: true
+      nvhv-health-monitor.dcgm.processingStrategy: EXECUTE_REMEDIATION
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: fails when both monitors resolve DCGM checks to EXECUTE_REMEDIATION via dcgm.processingStrategy
+    set:
+      global.gpuHealthMonitor.enabled: true
+      global.nvhvHealthMonitor.enabled: true
+      nvhv-health-monitor.dcgm.enabled: true
+      nvhv-health-monitor.dcgm.processingStrategy: EXECUTE_REMEDIATION
+    asserts:
+      - failedTemplate:
+          errorPattern: Both gpu-health-monitor and nvhv-health-monitor .* EXECUTE_REMEDIATION
+
+  - it: fails when nvhv dcgm inherits top-level EXECUTE_REMEDIATION alongside gpu-health-monitor
+    set:
+      global.gpuHealthMonitor.enabled: true
+      global.nvhvHealthMonitor.enabled: true
+      nvhv-health-monitor.dcgm.enabled: true
+      nvhv-health-monitor.processingStrategy: EXECUTE_REMEDIATION
+      nvhv-health-monitor.dcgm.processingStrategy: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: Both gpu-health-monitor and nvhv-health-monitor .* EXECUTE_REMEDIATION
+
+  - it: allows nvhv dcgm in EXECUTE_REMEDIATION when gpu-health-monitor is disabled
+    set:
+      global.gpuHealthMonitor.enabled: false
+      global.nvhvHealthMonitor.enabled: true
+      nvhv-health-monitor.dcgm.enabled: true
+      nvhv-health-monitor.dcgm.processingStrategy: EXECUTE_REMEDIATION
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: allows nvhv dcgm values when global.nvhvHealthMonitor.enabled is false
+    set:
+      global.gpuHealthMonitor.enabled: true
+      global.nvhvHealthMonitor.enabled: false
+      nvhv-health-monitor.dcgm.enabled: true
+      nvhv-health-monitor.dcgm.processingStrategy: EXECUTE_REMEDIATION
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: allows top-level EXECUTE_REMEDIATION when dcgm.processingStrategy explicitly overrides to STORE_ONLY
+    set:
+      global.gpuHealthMonitor.enabled: true
+      global.nvhvHealthMonitor.enabled: true
+      nvhv-health-monitor.dcgm.enabled: true
+      nvhv-health-monitor.processingStrategy: EXECUTE_REMEDIATION
+      nvhv-health-monitor.dcgm.processingStrategy: STORE_ONLY
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: fails when nvhv-health-monitor.dcgm.enabled is not a boolean
+    set:
+      global.gpuHealthMonitor.enabled: true
+      global.nvhvHealthMonitor.enabled: true
+      nvhv-health-monitor.dcgm.enabled: "true"
+    asserts:
+      - failedTemplate:
+          errorPattern: nvhv-health-monitor.dcgm.enabled must be a boolean
+
+  - it: fails when gpu-health-monitor uses UNSPECIFIED alongside nvhv dcgm EXECUTE_REMEDIATION
+    set:
+      global.gpuHealthMonitor.enabled: true
+      global.nvhvHealthMonitor.enabled: true
+      gpu-health-monitor.processingStrategy: UNSPECIFIED
+      nvhv-health-monitor.dcgm.enabled: true
+      nvhv-health-monitor.dcgm.processingStrategy: EXECUTE_REMEDIATION
+    asserts:
+      - failedTemplate:
+          errorPattern: Both gpu-health-monitor and nvhv-health-monitor .* EXECUTE_REMEDIATION

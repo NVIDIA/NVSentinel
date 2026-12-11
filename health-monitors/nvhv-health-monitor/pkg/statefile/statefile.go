@@ -25,6 +25,20 @@ import (
 	"path/filepath"
 )
 
+// OutageState records an active outage and the processing strategy it was
+// raised under, so recovery clears under the same strategy and cutover can
+// promote a continuing STORE_ONLY outage to EXECUTE_REMEDIATION.
+type OutageState struct {
+	Strategy string `json:"strategy,omitempty"`
+}
+
+// GPUOutageState records an active per-GPU collection outage together with the
+// normalized PCI address and strategy it was raised under.
+type GPUOutageState struct {
+	PCI      string `json:"pci,omitempty"`
+	Strategy string `json:"strategy,omitempty"`
+}
+
 // State is what is saved.
 type State struct {
 	// UnreachableRaised is true while an NVHVUnreachable event is raised.
@@ -35,6 +49,11 @@ type State struct {
 	// XidLastTo is the end, in Unix seconds, of the last Xid window that was
 	// read and delivered. The next window starts there. Zero means none yet.
 	XidLastTo int64 `json:"xidLastTo,omitempty"`
+	// DCGMConnectivity is non-nil while NVHVDcgmConnectivityFailure is raised.
+	DCGMConnectivity *OutageState `json:"dcgmConnectivity,omitempty"`
+	// DCGMGPUCollection maps GPU UUIDs with a raised NVHVGpuDcgmCollectionFailure
+	// to their raising PCI address and processing strategy.
+	DCGMGPUCollection map[string]GPUOutageState `json:"dcgmGpuCollection,omitempty"`
 }
 
 // File is a state file. An empty path disables it: ReadSavedState returns an empty

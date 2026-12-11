@@ -26,8 +26,10 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/dynamicpb"
 
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/internal/mocknvhv"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/verdict"
@@ -362,4 +364,254 @@ func TestErrorsCarryContextAndKeepTheirCause(t *testing.T) {
 	_, err = New(dial(t, addr)).Evaluate(ctx(t), verdict.Request{})
 	require.ErrorIs(t, err, ErrIncompatibleSchema, "the sentinel is still found through the wrapping")
 	assert.ErrorContains(t, err, "failed to read the verdict schema that NVHV serves: failed to bind the verdict fields the monitor reads:")
+}
+
+func TestEvaluateSendsTheXidWindowAsTimestamp(t *testing.T) {
+	srv, addr := mocknvhv.Start(t, mocknvhv.Options{Schema: mocknvhv.TimestampFileDescriptorProto()})
+	c := New(dial(t, addr))
+
+	from, to := int64(1700000000), int64(1700000015)
+
+	_, err := c.Evaluate(ctx(t), verdict.Request{XidFrom: &from, XidTo: &to})
+	require.NoError(t, err)
+
+	got := srv.LastRequest()
+	require.NotNil(t, got.XidFrom)
+	require.NotNil(t, got.XidTo)
+	assert.Equal(t, from, *got.XidFrom)
+	assert.Equal(t, to, *got.XidTo)
+}
+
+func TestEvaluateDecodesSkippedChecksAndObservedIntMaps(t *testing.T) {
+	srv, addr := mocknvhv.Start(t, mocknvhv.Options{Schema: mocknvhv.TimestampFileDescriptorProto()})
+	input := &verdict.Verdict{
+		SchemaVersion: "0.7",
+		Results: []verdict.Result{{
+			CheckID:          "dcgm_health_unknown_gpu",
+			Severity:         verdict.Warning,
+			Category:         "gpu",
+			AffectedEntities: []string{"GPU-1"},
+			OperationalState: "monitor",
+			ObservedStrings:  map[string]string{"dcgm_gpu_id": "GPU-1", "dcgm_pci_address": "00000000:1A:00.0"},
+			ObservedIntMaps:  map[string]map[int64]int64{"dcgm_unknown_codes": {123: 20, 999: 10}},
+		}},
+		Skipped: []verdict.Result{
+			{
+				CheckID:    "dcgm_health_pci_replay_rate",
+				Severity:   verdict.Pass,
+				Category:   "pcie",
+				Skipped:    true,
+				SkipReason: verdict.SkipReasonArchUnsupported,
+			},
+			{
+				CheckID:    "gpu_average_power_draw",
+				Severity:   "",
+				Category:   "gpu",
+				Skipped:    true,
+				SkipReason: verdict.SkipReasonCheckDisabled,
+			},
+		},
+	}
+	srv.Set(input, nil)
+
+	want := &verdict.Verdict{
+		SchemaVersion: input.SchemaVersion,
+		Results:       input.Results,
+		Skipped: []verdict.Result{
+			input.Skipped[0],
+			{
+				CheckID:    "gpu_average_power_draw",
+				Severity:   "SEVERITY_UNSPECIFIED",
+				Category:   "gpu",
+				Skipped:    true,
+				SkipReason: verdict.SkipReasonCheckDisabled,
+			},
+		},
+	}
+
+	got, err := New(dial(t, addr)).Evaluate(ctx(t), verdict.Request{})
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+
+	// Unspecified severity in check_results (non-skipped) is still rejected.
+	srv.Set(&verdict.Verdict{
+		SchemaVersion: "0.7",
+		Results: []verdict.Result{{
+			CheckID:  "dcgm_health_row_remap_failure",
+			Severity: "",
+			Category: "gpu",
+		}},
+	}, nil)
+
+	_, err = New(dial(t, addr)).Evaluate(ctx(t), verdict.Request{})
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "severity")
+}
+
+func TestNewSchemaRejectsMismatchedXidBoundTypes(t *testing.T) {
+	fdp := mocknvhv.TimestampFileDescriptorProto()
+	// Make xid_to an int64 while xid_from remains google.protobuf.Timestamp.
+	for _, fd := range message(fdp, "EvaluateRequest").Field {
+		if fd.GetName() == "xid_to" {
+			fd.Type = descriptorpb.FieldDescriptorProto_TYPE_INT64.Enum()
+			fd.TypeName = nil
+		}
+	}
+
+	files, err := buildFiles(map[string]*descriptorpb.FileDescriptorProto{fdp.GetName(): fdp})
+	require.NoError(t, err)
+
+	_, err = newSchema(files)
+	require.ErrorIs(t, err, ErrIncompatibleSchema)
+	assert.ErrorContains(t, err, "xid_from and xid_to")
+}
+
+func TestEvaluateWorksAgainstOlderSchemaWithoutSkippedChecksOrSkipReason(t *testing.T) {
+	fdp := mocknvhv.FileDescriptorProto()
+
+	// Remove optional skipped_checks from NodeVerdict and skip_reason from CheckVerdict.
+	resp := message(fdp, "NodeVerdict")
+	filteredResp := resp.Field[:0]
+
+	for _, fd := range resp.Field {
+		if fd.GetName() != "skipped_checks" {
+			filteredResp = append(filteredResp, fd)
+		}
+	}
+
+	resp.Field = filteredResp
+
+	cv := message(fdp, "CheckVerdict")
+	filteredCV := cv.Field[:0]
+
+	for _, fd := range cv.Field {
+		if fd.GetName() != "skip_reason" {
+			filteredCV = append(filteredCV, fd)
+		}
+	}
+
+	cv.Field = filteredCV
+
+	srv, addr := mocknvhv.Start(t, mocknvhv.Options{Schema: fdp})
+	want := &verdict.Verdict{
+		SchemaVersion: "0.6",
+		Results: []verdict.Result{{
+			CheckID:  "gpu_xid_48",
+			Severity: verdict.Critical,
+			Category: "xid",
+		}},
+	}
+	srv.Set(want, nil)
+
+	got, err := New(dial(t, addr)).Evaluate(ctx(t), verdict.Request{})
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+}
+
+func TestNewSchemaRejectsWrongTypedOptionalFields(t *testing.T) {
+	for name, tc := range map[string]struct {
+		edit func(*descriptorpb.FileDescriptorProto)
+		want string
+	}{
+		"skipped_checks wrong type": {
+			func(f *descriptorpb.FileDescriptorProto) {
+				for _, fd := range message(f, "NodeVerdict").Field {
+					if fd.GetName() == "skipped_checks" {
+						fd.Type = descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()
+						fd.TypeName = nil
+					}
+				}
+			},
+			"skipped_checks",
+		},
+		"skip_reason wrong type": {
+			func(f *descriptorpb.FileDescriptorProto) {
+				for _, fd := range message(f, "CheckVerdict").Field {
+					if fd.GetName() == "skip_reason" {
+						fd.Type = descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()
+						fd.TypeName = nil
+					}
+				}
+			},
+			"skip_reason",
+		},
+		"number_value wrong type": {
+			func(f *descriptorpb.FileDescriptorProto) {
+				num := descriptorpb.FieldDescriptorProto_TYPE_STRING
+				withCustomValueField(f, "number_value", &num)
+			},
+			"number_value must be a double",
+		},
+		"struct_value wrong type": {
+			func(f *descriptorpb.FileDescriptorProto) {
+				str := descriptorpb.FieldDescriptorProto_TYPE_STRING
+				withCustomValueField(f, "struct_value", &str)
+			},
+			"struct_value must be a message",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := newSchema(filesWith(t, tc.edit))
+			require.ErrorIs(t, err, ErrIncompatibleSchema)
+			assert.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
+func withCustomValueField(
+	f *descriptorpb.FileDescriptorProto, fieldName string, fieldType *descriptorpb.FieldDescriptorProto_Type,
+) {
+	vm := &descriptorpb.DescriptorProto{Name: proto.String("MyValue")}
+	if fieldType != nil {
+		vm.Field = []*descriptorpb.FieldDescriptorProto{{
+			Name:     proto.String(fieldName),
+			Number:   proto.Int32(1),
+			Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+			Type:     fieldType,
+			JsonName: proto.String(fieldName),
+		}}
+	}
+
+	f.MessageType = append(f.MessageType, vm)
+
+	for _, nested := range message(f, "CheckVerdict").NestedType {
+		if nested.GetName() == "ObservedValuesEntry" {
+			nested.Field[1].TypeName = proto.String(".health.verdict.v1.MyValue")
+		}
+	}
+}
+
+func TestDecodeIntMapIgnoresNonIntegerEntries(t *testing.T) {
+	files, err := buildFiles(map[string]*descriptorpb.FileDescriptorProto{
+		mocknvhv.FileDescriptorProto().GetName(): mocknvhv.FileDescriptorProto(),
+	})
+	require.NoError(t, err)
+
+	s, err := newSchema(files)
+	require.NoError(t, err)
+
+	makeStruct := func(entries map[string]any) protoreflect.Map {
+		sm := dynamicpb.NewMessage(s.valueStruct.Message())
+		m := sm.Mutable(s.structFields).Map()
+		valDesc := s.structFields.MapValue().Message()
+
+		for k, v := range entries {
+			vm := dynamicpb.NewMessage(valDesc)
+			switch typed := v.(type) {
+			case float64:
+				vm.Set(s.valueNumber, protoreflect.ValueOfFloat64(typed))
+			case string:
+				vm.Set(s.valueString, protoreflect.ValueOfString(typed))
+			}
+
+			m.Set(protoreflect.ValueOfString(k).MapKey(), protoreflect.ValueOfMessage(vm))
+		}
+
+		return m
+	}
+
+	assert.Equal(t, map[int64]int64{123: 20}, s.decodeIntMap(makeStruct(map[string]any{"123": float64(20)})))
+	assert.Nil(t, s.decodeIntMap(makeStruct(map[string]any{"not_an_int": float64(20)})))
+	assert.Nil(t, s.decodeIntMap(makeStruct(map[string]any{"123": float64(1.5)})))
+	assert.Nil(t, s.decodeIntMap(makeStruct(map[string]any{"123": "twenty"})))
 }

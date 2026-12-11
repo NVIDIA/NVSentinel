@@ -61,6 +61,9 @@ type Config struct {
 	Save func(statefile.State) error
 	// ProcessingStrategy is set on every event; STORE_ONLY when unset.
 	ProcessingStrategy pb.ProcessingStrategy
+	// DCGM configures opt-in DCGM passive health-watch handling, independent
+	// of Xid handling and top-level NVHVUnreachable handling.
+	DCGM DCGMConfig
 	// Now is time.Now unless a test sets it.
 	Now func() time.Time
 }
@@ -83,6 +86,15 @@ type Monitor struct {
 	// collection holds the running collection-failure episode of each kind of
 	// check; a kind is absent while none of its checks fails to collect.
 	collection map[string]*collectionEpisode
+
+	// dcgm handles dcgm_health_* watches and DCGM outages when cfg.DCGM.Enabled
+	// is true; nil when DCGM support is disabled.
+	dcgm *dcgmTracker
+
+	// savedDCGMConn and savedDCGMGPU preserve persisted DCGM outage state when
+	// DCGM support is disabled so saving Xid/unreachable state does not clobber it.
+	savedDCGMConn *statefile.OutageState
+	savedDCGMGPU  map[string]statefile.GPUOutageState
 }
 
 type collectionEpisode struct {
@@ -102,6 +114,15 @@ func New(cfg Config) *Monitor {
 
 	m := &Monitor{cfg: cfg, reported: map[string]fault{}, collection: map[string]*collectionEpisode{}}
 	m.applySavedState(cfg.SavedState)
+
+	if cfg.DCGM.Enabled {
+		tracker, err := newDCGMTracker(cfg)
+		if err != nil {
+			panic("invalid DCGM configuration passed to monitor.New: " + err.Error())
+		}
+
+		m.dcgm = tracker
+	}
 
 	return m
 }
@@ -207,15 +228,49 @@ func (m *Monitor) handleUnreachable(ctx context.Context, err error) {
 // handleVerdict publishes the faults that are new or changed since the last
 // delivered batch. A PASS result forgets its faults, so they are reported
 // again if they come back; nothing is sent for it. Faults missing from the
-// verdict are kept: only a PASS ends one.
+// verdict are kept: only a PASS ends one. When DCGM support is enabled,
+// dcgm_health_* checks are handled by dcgmTracker with stateful baselines,
+// recoveries, and outage tracking; otherwise dcgm_health_* results are ignored.
 func (m *Monitor) handleVerdict(ctx context.Context, v *verdict.Verdict) bool {
-	m.handleCollection(ctx, v)
+	failed, collecting, disabledOnly := m.collectionByCategory(v)
+	m.raiseCollectionFailures(ctx, failed)
 
+	next, events := m.collectGenericEvents(v)
+
+	var dp dcgmPlan
+	if m.dcgm != nil {
+		dp = m.dcgm.plan(v)
+		events = append(events, dp.events...)
+	}
+
+	sortUnhealthyFirst(events)
+
+	if len(events) > 0 {
+		if err := m.cfg.Publish(ctx, events); err != nil {
+			slog.Warn("Publish failed; the record is unchanged and events are recomputed next poll",
+				"events", len(events), "error", err)
+
+			return false
+		}
+	}
+
+	m.reported = next
+	m.commitDCGMPlan(dp)
+	m.endCollectionEpisodes(ctx, failed, collecting, disabledOnly)
+
+	return true
+}
+
+func (m *Monitor) collectGenericEvents(v *verdict.Verdict) (map[string]fault, []*pb.HealthEvent) {
 	next := maps.Clone(m.reported)
 
 	var events []*pb.HealthEvent
 
 	for _, r := range v.Results {
+		if m.handledByDCGM(r) {
+			continue
+		}
+
 		switch {
 		case isCollectionFailure(r):
 			// Reported by handleCollection, not as a fault of the node.
@@ -231,18 +286,39 @@ func (m *Monitor) handleVerdict(ctx context.Context, v *verdict.Verdict) bool {
 		}
 	}
 
-	if len(events) > 0 {
-		if err := m.cfg.Publish(ctx, events); err != nil {
-			slog.Warn("Publish failed; the record is unchanged and events are recomputed next poll",
-				"events", len(events), "error", err)
+	return next, events
+}
 
-			return false
-		}
+func (m *Monitor) handledByDCGM(r verdict.Result) bool {
+	return isDCGMHealthCheck(r.CheckID) || (m.dcgm != nil && isDCGMBusyResult(r))
+}
+
+func (m *Monitor) commitDCGMPlan(dp dcgmPlan) {
+	if m.dcgm == nil {
+		return
 	}
 
-	m.reported = next
+	m.dcgm.commit(dp)
 
-	return true
+	if dp.stateChanged {
+		m.saveState()
+	}
+}
+
+// sortUnhealthyFirst orders unhealthy events before healthy events so
+// replacement faults are recorded before recoveries clear conditions or
+// quarantine state.
+func sortUnhealthyFirst(events []*pb.HealthEvent) {
+	slices.SortStableFunc(events, func(a, b *pb.HealthEvent) int {
+		switch {
+		case !a.GetIsHealthy() && b.GetIsHealthy():
+			return -1
+		case a.GetIsHealthy() && !b.GetIsHealthy():
+			return 1
+		default:
+			return 0
+		}
+	})
 }
 
 // forget drops the reported faults a PASS result covers: those of its check
@@ -273,6 +349,8 @@ func forget(reported map[string]fault, r verdict.Result) {
 func (m *Monitor) applySavedState(s statefile.State) {
 	m.unreachableSent = s.UnreachableRaised
 	m.lastTo = s.XidLastTo
+	m.savedDCGMConn = s.DCGMConnectivity
+	m.savedDCGMGPU = maps.Clone(s.DCGMGPUCollection)
 
 	for _, category := range s.CollectionRaised {
 		m.collection[category] = &collectionEpisode{since: m.cfg.Now(), sent: true}
@@ -285,7 +363,13 @@ func (m *Monitor) saveState() {
 		return
 	}
 
-	s := statefile.State{UnreachableRaised: m.unreachableSent, CollectionRaised: []string{}, XidLastTo: m.lastTo}
+	s := statefile.State{
+		UnreachableRaised: m.unreachableSent,
+		CollectionRaised:  []string{},
+		XidLastTo:         m.lastTo,
+		DCGMConnectivity:  m.savedDCGMConn,
+		DCGMGPUCollection: maps.Clone(m.savedDCGMGPU),
+	}
 
 	for category, ep := range m.collection {
 		if ep.sent {
@@ -294,6 +378,10 @@ func (m *Monitor) saveState() {
 	}
 
 	slices.Sort(s.CollectionRaised)
+
+	if m.dcgm != nil {
+		m.dcgm.exportState(&s)
+	}
 
 	if err := m.cfg.Save(s); err != nil {
 		slog.Warn("Save state failed", "error", err)

@@ -539,7 +539,7 @@ The deployment platform connector has its own network policy for the gRPC port. 
 Three publishers can run on the host network:
 
 - gpu-health-monitor, when `useHostNetworking` is set or the DCGM mode (`global.dcgm.mode`) is `external-hostengine`.
-- nvhv-health-monitor, when the DCGM mode is `external-hostengine`.
+- nvhv-health-monitor, when `nvhv-health-monitor.dcgm.enabled` is `true` and the DCGM mode is `external-hostengine`.
 - The preflight checks, when their workload pods use the host network (`preflight.hostNetworkWorkloads: true`).
 
 A CNI that enforces network policies identifies such a pod by its node, not by its labels. Thus, while such a publisher uses the deployment platform connector, the chart opens the gRPC rule to every source. The chart annotates the policy to say so. It also prints the same note at install and upgrade time. In all cases, the token of the caller decides who can publish. On a CNI that does not enforce network policies, the policy has no effect.

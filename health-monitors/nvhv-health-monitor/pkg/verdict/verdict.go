@@ -42,6 +42,12 @@ const (
 	CategoryXid = "xid"
 	// StateMonitor is the operational state of a result that needs no action.
 	StateMonitor = "monitor"
+	// SkipReasonArchUnsupported is the SkipReason when a check or GPU
+	// architecture is outside NVHV's catalog.
+	SkipReasonArchUnsupported = "SIGNAL_UNAVAILABLE_ARCHITECTURE"
+	// SkipReasonCheckDisabled is the SkipReason when a check is explicitly
+	// disabled in NVHV's config.
+	SkipReasonCheckDisabled = "CHECK_DISABLED"
 )
 
 // Request is what the monitor asks of NVHV for one poll.
@@ -55,6 +61,7 @@ type Request struct {
 type Verdict struct {
 	SchemaVersion string
 	Results       []Result
+	Skipped       []Result
 }
 
 // Result is one check's result in a verdict.
@@ -64,6 +71,7 @@ type Result struct {
 	// Category is the name of NVHV's category enum value, such as "xid" or "gpu".
 	Category         string
 	Skipped          bool
+	SkipReason       string
 	Messages         []string
 	AffectedEntities []string
 	// OperationalState is "ready", "monitor" or "drain".
@@ -71,4 +79,7 @@ type Result struct {
 	RemediationActions []string
 	// ObservedStrings holds the observed values that are strings, by name.
 	ObservedStrings map[string]string
+	// ObservedIntMaps holds observed struct values whose keys and values are
+	// integers (such as dcgm_unknown_codes), by name.
+	ObservedIntMaps map[string]map[int64]int64
 }

@@ -1,0 +1,49 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Renders nothing; only validates cross-subchart DCGM remediation ownership.
+# Subcharts cannot read each other's values, so dual EXECUTE_REMEDIATION across
+# gpu-health-monitor and nvhv-health-monitor (with dcgm.enabled true) is
+# rejected here.
+{{- $global := .Values.global | default dict }}
+{{- $gpuEnabled := ($global.gpuHealthMonitor | default dict).enabled }}
+{{- $nvhvEnabled := ($global.nvhvHealthMonitor | default dict).enabled }}
+{{- $nvhv := index .Values "nvhv-health-monitor" | default dict }}
+{{- $nvhvDcgm := $nvhv.dcgm | default dict }}
+{{- $nvhvDcgmEnabledRaw := index $nvhvDcgm "enabled" }}
+{{- $nvhvDcgmEnabled := false }}
+{{- if not (kindIs "invalid" $nvhvDcgmEnabledRaw) }}
+{{- if not (kindIs "bool" $nvhvDcgmEnabledRaw) }}
+{{- fail (printf "nvhv-health-monitor.dcgm.enabled must be a boolean (true or false), got %s %#v" (kindOf $nvhvDcgmEnabledRaw) $nvhvDcgmEnabledRaw) }}
+{{- end }}
+{{- $nvhvDcgmEnabled = $nvhvDcgmEnabledRaw }}
+{{- end }}
+{{- if and $gpuEnabled $nvhvEnabled $nvhvDcgmEnabled }}
+{{- $gpu := index .Values "gpu-health-monitor" | default dict }}
+{{- $gpuStrategy := ($gpu.processingStrategy | default "EXECUTE_REMEDIATION") | toString | trim }}
+{{- if eq $gpuStrategy "UNSPECIFIED" }}
+{{- $gpuStrategy = "EXECUTE_REMEDIATION" }}
+{{- end }}
+{{- $nvhvTopStrategy := ($nvhv.processingStrategy | default "STORE_ONLY") | toString | trim }}
+{{- $nvhvDcgmStrategy := ($nvhvDcgm.processingStrategy | default "") | toString | trim }}
+{{- if not $nvhvDcgmStrategy }}
+{{- $nvhvDcgmStrategy = $nvhvTopStrategy }}
+{{- end }}
+{{- if eq $nvhvDcgmStrategy "UNSPECIFIED" }}
+{{- $nvhvDcgmStrategy = "EXECUTE_REMEDIATION" }}
+{{- end }}
+{{- if and (eq $gpuStrategy "EXECUTE_REMEDIATION") (eq $nvhvDcgmStrategy "EXECUTE_REMEDIATION") }}
+{{- fail "Both gpu-health-monitor and nvhv-health-monitor (with dcgm.enabled true) resolve DCGM health checks to EXECUTE_REMEDIATION. Running both in EXECUTE_REMEDIATION causes duplicate quarantine and remediation under separate check names. Set one monitor's DCGM processingStrategy to STORE_ONLY or disable one monitor." }}
+{{- end }}
+{{- end }}

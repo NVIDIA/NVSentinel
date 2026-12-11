@@ -26,12 +26,33 @@ import (
 func TestRoundTrip(t *testing.T) {
 	f := File{Path: filepath.Join(t.TempDir(), "sub", "state.json")}
 
-	want := State{UnreachableRaised: true, CollectionRaised: []string{"xid", "gpu"}, XidLastTo: 1700000000}
+	want := State{
+		UnreachableRaised: true,
+		CollectionRaised:  []string{"xid", "gpu"},
+		XidLastTo:         1700000000,
+		DCGMConnectivity:  &OutageState{Strategy: "EXECUTE_REMEDIATION"},
+		DCGMGPUCollection: map[string]GPUOutageState{
+			"GPU-1": {PCI: "0000:1a:00.0", Strategy: "STORE_ONLY"},
+		},
+	}
 	require.NoError(t, f.WriteState(want))
 
 	got, err := f.ReadSavedState()
 	require.NoError(t, err)
 	assert.Equal(t, want, got)
+}
+
+func TestReadsLegacyStateWithoutDCGMFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"unreachableRaised":true,"collectionRaised":["xid"],"xidLastTo":42}`), 0o600))
+
+	got, err := File{Path: path}.ReadSavedState()
+	require.NoError(t, err)
+	assert.True(t, got.UnreachableRaised)
+	assert.Equal(t, []string{"xid"}, got.CollectionRaised)
+	assert.Equal(t, int64(42), got.XidLastTo)
+	assert.Nil(t, got.DCGMConnectivity)
+	assert.Empty(t, got.DCGMGPUCollection)
 }
 
 func TestMissingFileIsEmptyState(t *testing.T) {

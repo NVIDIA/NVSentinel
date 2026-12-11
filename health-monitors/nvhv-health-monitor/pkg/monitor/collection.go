@@ -37,24 +37,29 @@ func isCollectionFailure(r verdict.Result) bool {
 	return len(actions) > 0 && (actions[0] == "retry_collection" || actions[0] == "check_collection")
 }
 
-// handleCollection raises and clears the NVHV<kind>CollectionFailure events of
-// one verdict.
-func (m *Monitor) handleCollection(ctx context.Context, v *verdict.Verdict) {
-	failed, collecting := collectionByCategory(v)
-
-	m.endCollectionEpisodes(ctx, failed, collecting)
-	m.raiseCollectionFailures(ctx, failed)
-}
-
 // collectionByCategory returns, per category, the first result that failed to
-// collect, and whether any result of the category was evaluated.
-func collectionByCategory(v *verdict.Verdict) (failed map[string]verdict.Result, collecting map[string]bool) {
+// collect, whether any result of the category was evaluated, and whether every
+// non-DCGM check of the category in the verdict was explicitly disabled
+// (CHECK_DISABLED) with no non-skipped result present. dcgm_health_* checks
+// (and DCGM collection_source_busy when DCGM handling is enabled) bypass
+// generic collection-failure tracking so DCGM outages raise only
+// NVHVDcgmConnectivityFailure or NVHVGpuDcgmCollectionFailure.
+func (m *Monitor) collectionByCategory(
+	v *verdict.Verdict,
+) (failed map[string]verdict.Result, collecting, disabledOnly map[string]bool) {
 	failed = map[string]verdict.Result{}
 	collecting = map[string]bool{}
+	present := map[string]bool{}
+	disabled := m.disabledCategories(v)
 
 	for _, r := range v.Results {
+		if m.handledByDCGM(r) || r.Skipped {
+			continue
+		}
+
+		present[r.Category] = true
+
 		switch {
-		case r.Skipped:
 		case isCollectionFailure(r):
 			if _, ok := failed[r.Category]; !ok {
 				failed[r.Category] = r
@@ -64,14 +69,42 @@ func collectionByCategory(v *verdict.Verdict) (failed map[string]verdict.Result,
 		}
 	}
 
-	return failed, collecting
+	disabledOnly = map[string]bool{}
+
+	for category := range disabled {
+		if !present[category] {
+			disabledOnly[category] = true
+		}
+	}
+
+	return failed, collecting, disabledOnly
+}
+
+func (m *Monitor) disabledCategories(v *verdict.Verdict) map[string]bool {
+	disabled := map[string]bool{}
+
+	for _, r := range v.Skipped {
+		if !m.handledByDCGM(r) && r.SkipReason == verdict.SkipReasonCheckDisabled {
+			disabled[r.Category] = true
+		}
+	}
+
+	for _, r := range v.Results {
+		if !m.handledByDCGM(r) && r.Skipped && r.SkipReason == verdict.SkipReasonCheckDisabled {
+			disabled[r.Category] = true
+		}
+	}
+
+	return disabled
 }
 
 // endCollectionEpisodes ends the episode of each kind that no longer fails: one
 // never sent is dropped, and a sent one gets its healthy event once the kind
-// collects again. A kind missing from the verdict, or only UNKNOWN, has not.
+// collects again or its remaining checks are explicitly disabled (for example
+// after upgrading from a release that ran continuous DCGM metric checks in the
+// "gpu" category). A kind missing from the verdict, or only UNKNOWN, has not.
 func (m *Monitor) endCollectionEpisodes(
-	ctx context.Context, failed map[string]verdict.Result, collecting map[string]bool,
+	ctx context.Context, failed map[string]verdict.Result, collecting, disabledOnly map[string]bool,
 ) {
 	for category, ep := range m.collection {
 		if _, ok := failed[category]; ok {
@@ -84,11 +117,16 @@ func (m *Monitor) endCollectionEpisodes(
 			continue
 		}
 
-		if !collecting[category] {
+		if !collecting[category] && !disabledOnly[category] {
 			continue
 		}
 
-		if m.publishOne(ctx, m.outageEvent(collectionFailureName(category), "NVHV collects the data again", true)) {
+		msg := "NVHV collects the data again"
+		if !collecting[category] && disabledOnly[category] {
+			msg = "Checks for this category are disabled in NVHV configuration"
+		}
+
+		if m.publishOne(ctx, m.outageEvent(collectionFailureName(category), msg, true)) {
 			delete(m.collection, category)
 			m.saveState()
 		}

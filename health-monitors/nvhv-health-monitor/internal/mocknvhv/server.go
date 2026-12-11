@@ -22,6 +22,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -162,16 +163,26 @@ func readRequest(m *dynamicpb.Message) verdict.Request {
 
 	fields := m.Descriptor().Fields()
 	if fd := fields.ByName("xid_from"); fd != nil && m.Has(fd) {
-		v := m.Get(fd).Int()
+		v := readBound(m, fd)
 		r.XidFrom = &v
 	}
 
 	if fd := fields.ByName("xid_to"); fd != nil && m.Has(fd) {
-		v := m.Get(fd).Int()
+		v := readBound(m, fd)
 		r.XidTo = &v
 	}
 
 	return r
+}
+
+func readBound(m *dynamicpb.Message, fd protoreflect.FieldDescriptor) int64 {
+	if fd.Kind() == protoreflect.MessageKind {
+		ts := m.Get(fd).Message()
+
+		return ts.Get(fd.Message().Fields().ByName("seconds")).Int()
+	}
+
+	return m.Get(fd).Int()
 }
 
 // encode writes a verdict into a dynamic message of the served schema.
@@ -186,6 +197,13 @@ func encode(md protoreflect.MessageDescriptor, v *verdict.Verdict) *dynamicpb.Me
 		results.Append(protoreflect.ValueOfMessage(encodeResult(fields.ByName("check_results").Message(), r)))
 	}
 
+	if fd := fields.ByName("skipped_checks"); fd != nil {
+		skipped := m.Mutable(fd).List()
+		for _, r := range v.Skipped {
+			skipped.Append(protoreflect.ValueOfMessage(encodeResult(fd.Message(), r)))
+		}
+	}
+
 	return m
 }
 
@@ -197,6 +215,11 @@ func encodeResult(md protoreflect.MessageDescriptor, r verdict.Result) protorefl
 	m.Set(f.ByName("severity"), enumValue(f.ByName("severity"), string(r.Severity)))
 	m.Set(f.ByName("category"), enumValue(f.ByName("category"), r.Category))
 	m.Set(f.ByName("skipped"), protoreflect.ValueOfBool(r.Skipped))
+
+	if fd := f.ByName("skip_reason"); fd != nil && r.SkipReason != "" {
+		m.Set(fd, enumValue(fd, r.SkipReason))
+	}
+
 	appendStrings(m, f.ByName("messages"), r.Messages)
 	appendStrings(m, f.ByName("affected_entities"), r.AffectedEntities)
 
@@ -215,6 +238,28 @@ func encodeResult(md protoreflect.MessageDescriptor, r verdict.Result) protorefl
 		vm := dynamicpb.NewMessage(valueDesc)
 		vm.Set(valueDesc.Fields().ByName("string_value"), protoreflect.ValueOfString(s))
 		observed.Set(protoreflect.ValueOfString(k).MapKey(), protoreflect.ValueOfMessage(vm))
+	}
+
+	if structFD := valueDesc.Fields().ByName("struct_value"); structFD != nil {
+		numFD := valueDesc.Fields().ByName("number_value")
+		structDesc := structFD.Message()
+		fieldsFD := structDesc.Fields().ByName("fields")
+
+		for k, intMap := range r.ObservedIntMaps {
+			sm := dynamicpb.NewMessage(structDesc)
+			sFields := sm.Mutable(fieldsFD).Map()
+
+			for code, val := range intMap {
+				entry := dynamicpb.NewMessage(valueDesc)
+				entry.Set(numFD, protoreflect.ValueOfFloat64(float64(val)))
+				sFields.Set(protoreflect.ValueOfString(strconv.FormatInt(code, 10)).MapKey(),
+					protoreflect.ValueOfMessage(entry))
+			}
+
+			vm := dynamicpb.NewMessage(valueDesc)
+			vm.Set(structFD, protoreflect.ValueOfMessage(sm))
+			observed.Set(protoreflect.ValueOfString(k).MapKey(), protoreflect.ValueOfMessage(vm))
+		}
 	}
 
 	return m

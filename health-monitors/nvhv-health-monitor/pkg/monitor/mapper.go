@@ -14,10 +14,12 @@
 
 // Package monitor turns NVHV verdicts into NVSentinel health events.
 //
-// Faults are reported as unhealthy events only, with no recovery event: only the
-// outage events (NVHVUnreachable, NVHV<kind>CollectionFailure) get a healthy
-// one. The processing strategy is the monitor's, STORE_ONLY by default, which
-// records faults for observability and never asks NVSentinel to act on them.
+// Non-DCGM faults are reported as unhealthy events only, with no recovery
+// event; outage events (NVHVUnreachable, NVHV<kind>CollectionFailure) and
+// opt-in DCGM passive health watches (NVHVGpu<Watch>Watch, NVHVGpuAllWatch,
+// NVHVDcgmConnectivityFailure, NVHVGpuDcgmCollectionFailure) emit healthy
+// recovery events when they clear. Top-level processingStrategy defaults to
+// STORE_ONLY; DCGM events use dcgm.processingStrategy when set.
 package monitor
 
 import (

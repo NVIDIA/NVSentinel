@@ -19,7 +19,8 @@ import (
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
-	_ "google.golang.org/protobuf/types/known/structpb" // registers google/protobuf/struct.proto, which the schema imports
+	_ "google.golang.org/protobuf/types/known/structpb"    // registers google/protobuf/struct.proto, which the schema imports
+	_ "google.golang.org/protobuf/types/known/timestamppb" // registers google/protobuf/timestamp.proto for newer NVHV schemas
 )
 
 // Package and service names of the schema the mock serves.
@@ -93,6 +94,9 @@ func FileDescriptorProto() *descriptorpb.FileDescriptorProto {
 			enumOf("Severity", "SEVERITY_UNSPECIFIED", "PASS", "INFO", "WARNING", "UNKNOWN", "CRITICAL"),
 			enumOf("Category", "gpu", "nvlink", "pcie", "infiniband", "storage", "node", "xid", "cpu"),
 			enumOf("OperationalState", "OPERATIONAL_STATE_UNSPECIFIED", "ready", "monitor", "drain"),
+			enumOf("SkipReason", "NOT_SKIPPED", "SIGNAL_UNAVAILABLE_ARCHITECTURE", "SIGNAL_UNAVAILABLE_DEPLOYMENT_MODEL",
+				"CHECK_DISABLED", "INSUFFICIENT_HISTORY", "THRESHOLD_UNCONFIGURED",
+				"NO_APPLICABLE_MEASUREMENT", "SENSOR_MISSING", "CADENCE_MISMATCH"),
 		},
 		MessageType: []*descriptorpb.DescriptorProto{
 			{
@@ -111,6 +115,7 @@ func FileDescriptorProto() *descriptorpb.FileDescriptorProto {
 				Field: []*descriptorpb.FieldDescriptorProto{
 					field("schema_version", 1, str, one, ""),
 					field("check_results", 10, msg, many, "CheckVerdict"),
+					field("skipped_checks", 11, msg, many, "CheckVerdict"),
 				},
 			},
 			{
@@ -120,6 +125,7 @@ func FileDescriptorProto() *descriptorpb.FileDescriptorProto {
 					field("severity", 5, enum, one, "Severity"),
 					field("category", 6, enum, one, "Category"),
 					field("skipped", 9, bl, one, ""),
+					field("skip_reason", 11, enum, one, "SkipReason"),
 					field("messages", 13, str, many, ""),
 					field("recommended_action", 14, msg, one, "RecommendedAction"),
 					field("affected_entities", 15, str, many, ""),
@@ -150,18 +156,59 @@ func FileDescriptorProto() *descriptorpb.FileDescriptorProto {
 	}
 }
 
-// files builds the registry of the served schema, with the well-known file it
+// TimestampFileDescriptorProto returns FileDescriptorProto with xid_from and
+// xid_to as google.protobuf.Timestamp (fields 6 and 7), matching NVHV releases
+// that include dcgm_health_* checks.
+func TimestampFileDescriptorProto() *descriptorpb.FileDescriptorProto {
+	fdp := FileDescriptorProto()
+	fdp.Dependency = append(fdp.Dependency, "google/protobuf/timestamp.proto")
+
+	for _, m := range fdp.MessageType {
+		if m.GetName() != "EvaluateRequest" {
+			continue
+		}
+
+		msg := descriptorpb.FieldDescriptorProto_TYPE_MESSAGE
+		one := descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL
+		m.Field = []*descriptorpb.FieldDescriptorProto{
+			{
+				Name:           proto.String("xid_from"),
+				Number:         proto.Int32(6),
+				Type:           msg.Enum(),
+				Label:          one.Enum(),
+				TypeName:       proto.String(".google.protobuf.Timestamp"),
+				Proto3Optional: proto.Bool(true),
+				OneofIndex:     proto.Int32(0),
+			},
+			{
+				Name:           proto.String("xid_to"),
+				Number:         proto.Int32(7),
+				Type:           msg.Enum(),
+				Label:          one.Enum(),
+				TypeName:       proto.String(".google.protobuf.Timestamp"),
+				Proto3Optional: proto.Bool(true),
+				OneofIndex:     proto.Int32(1),
+			},
+		}
+	}
+
+	return fdp
+}
+
+// files builds the registry of the served schema, with the well-known files it
 // imports.
 func files(fdp *descriptorpb.FileDescriptorProto) *protoregistry.Files {
 	f := &protoregistry.Files{}
 
-	structFile, err := protoregistry.GlobalFiles.FindFileByPath("google/protobuf/struct.proto")
-	if err != nil {
-		panic(err)
-	}
+	for _, dep := range fdp.GetDependency() {
+		known, err := protoregistry.GlobalFiles.FindFileByPath(dep)
+		if err != nil {
+			panic(err)
+		}
 
-	if err := f.RegisterFile(structFile); err != nil {
-		panic(err)
+		if err := f.RegisterFile(known); err != nil {
+			panic(err)
+		}
 	}
 
 	fd, err := protodesc.NewFile(fdp, f)
