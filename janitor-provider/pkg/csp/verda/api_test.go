@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -35,11 +36,12 @@ type fakeServer struct {
 
 	apiTransport   *pathRecorder
 	tokenTransport *pathRecorder
+	released       chan struct{}
 
 	mu             sync.Mutex
 	tokens         int
 	tokenStatus    int
-	tokenDelay     time.Duration
+	onRefresh      func()
 	rejectToken    string
 	expiresIn      int64
 	clusterStatus  int
@@ -71,9 +73,13 @@ func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { re
 func newFakeServer(t *testing.T) (*fakeServer, *APIClient) {
 	t.Helper()
 
-	f := &fakeServer{t: t, expiresIn: 600, clusterStatus: http.StatusOK, actionStatus: http.StatusAccepted}
+	f := &fakeServer{
+		t: t, expiresIn: 600, clusterStatus: http.StatusOK, actionStatus: http.StatusAccepted,
+		released: make(chan struct{}),
+	}
 	server := httptest.NewTLSServer(http.HandlerFunc(f.serve))
 	t.Cleanup(server.Close)
+	t.Cleanup(func() { close(f.released) })
 
 	f.apiTransport = &pathRecorder{next: server.Client().Transport}
 	f.tokenTransport = &pathRecorder{next: server.Client().Transport}
@@ -83,6 +89,20 @@ func newFakeServer(t *testing.T) (*fakeServer, *APIClient) {
 }
 
 func (f *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
+	if onRefresh := f.heldRefresh(r); onRefresh != nil {
+		_, _ = io.Copy(io.Discard, r.Body)
+		onRefresh()
+
+		select {
+		case <-r.Context().Done():
+		case <-f.released:
+		case <-time.After(10 * time.Second):
+			f.t.Error("the token refresh did not end with the caller's context")
+		}
+
+		return
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -98,10 +118,6 @@ func (f *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprint(w, `{"code":"invalid_client","message":"Invalid client credentials"}`)
 
 			return
-		}
-
-		if f.tokens > 0 {
-			time.Sleep(f.tokenDelay)
 		}
 
 		f.tokens++
@@ -139,6 +155,17 @@ func (f *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		fmt.Fprint(w, `{"code":"not_found","message":"no route"}`)
 	}
+}
+
+func (f *fakeServer) heldRefresh(r *http.Request) func() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.onRefresh == nil || f.tokens == 0 || r.Method != http.MethodPost || r.URL.Path != "/v1/oauth2/token" {
+		return nil
+	}
+
+	return f.onRefresh
 }
 
 func TestAPIClient_NodeStatus_ReadsTheClusterWithAToken(t *testing.T) {
@@ -242,23 +269,23 @@ func TestAPIClient_CredentialsRejected_ReturnsUnauthenticated(t *testing.T) {
 	}
 }
 
-func TestAPIClient_TokenRejectedNearDeadline_SendsNoSecondAction(t *testing.T) {
+func TestAPIClient_ContextEndsDuringTokenRefresh_SendsNoSecondAction(t *testing.T) {
 	server, client := newFakeServer(t)
 
 	_, _, err := client.NodeStatus(context.Background(), testClusterID, testVMID)
 	require.NoError(t, err)
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	server.mu.Lock()
 	server.rejectToken = "token-1"
-	server.tokenDelay = 600 * time.Millisecond
+	server.onRefresh = cancel
 	server.mu.Unlock()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
 
 	err = client.NodeAction(ctx, testClusterID, testVMID, actionForceShutdown)
 
-	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, codes.Unavailable, errorCode(err))
 
 	server.mu.Lock()
