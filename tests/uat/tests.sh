@@ -47,6 +47,31 @@ discover_dry_run() {
     fi
 
     log "NVSentinel dry-run mode: $NVSENTINEL_DRY_RUN"
+
+    if [[ "$NVSENTINEL_DRY_RUN" == "true" ]]; then
+        check_dry_run_log_level
+    fi
+}
+
+# In dry-run the remediation decision is read from an info log of
+# fault-remediation, which warn and error suppress. Fail before any fault is
+# injected rather than time out after it.
+check_dry_run_log_level() {
+    local level
+
+    if ! level=$(kubectl get deployment -n nvsentinel -l app.kubernetes.io/name=fault-remediation -o json \
+        | jq -r '[.items[].spec.template.spec.containers[] | select(.name == "fault-remediation")
+            | .env[]? | select(.name == "LOG_LEVEL") | .value // ""] | first // ""'); then
+        error "Failed to read the log level of fault-remediation"
+    fi
+
+    level=$(tr -d '[:space:]' <<<"$level" | tr '[:upper:]' '[:lower:]')
+
+    case "$level" in
+        warn|warning|error)
+            error "fault-remediation logs at $level, which suppresses the info log that the dry-run check reads: set its logLevel to info or debug"
+            ;;
+    esac
 }
 
 # Dry-run does not reboot. After Test 1 we restart the node-local DCGM
