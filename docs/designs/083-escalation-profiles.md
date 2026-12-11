@@ -283,12 +283,18 @@ sequenceDiagram
     EC->>N: delete the escalation record when the node<br/>returns to service or validation succeeds
 ```
 
-When the monitor's entry leaves the fault-quarantine annotation, the controller publishes a healthy event for its own entry, with the same agent, check and entities. If the CR of the tier is still in progress, the controller waits until the CR finishes, so the node is not released during a repair. If the tier has no CR yet, the controller does not wait, and node-drainer stops the drain as it does for any fault that recovers during its drain. fault-quarantine can then end the session. After a failed validation, the monitor's entry is already gone, so the controller publishes the healthy event when the CR of the new tier succeeds, and the next ValidationRequest checks the repair. The controller deletes its record when the node returns to service, or when the post-remediation ValidationRequest succeeds. If an operator ends the quarantine, the controller deletes its record and publishes nothing.
+The controller clears its entry with a healthy event for that entry, with the same agent, check and entities. When it does that depends on the case:
+
+- **The monitor reports the fault healthy.** The monitor's entry leaves the fault-quarantine annotation, and the controller clears its own entry. If the CR of the tier is still running, the controller waits until it finishes, so the node is not released during a repair. If the tier has no CR yet, the controller clears at once, and node-drainer stops the drain.
+- **After a failed validation.** The monitor's entry is already gone, because fault-quarantine creates a ValidationRequest only after every entry has cleared. The controller clears its entry when the CR of the new tier succeeds, and the next ValidationRequest checks the repair.
+- **An operator ends the quarantine.** The controller publishes nothing.
+
+When no entries are left, fault-quarantine ends the session. The controller deletes its record when the node returns to service or the post-remediation ValidationRequest succeeds, or at once if an operator ended the quarantine.
 
 ### Changes in other components
 
 - **fault-remediation** records `result` and `completedAt` for each equivalence group, and skips events of a tier that the escalation has moved past.
-- **platform-connectors** adds `recommendedAction` and `customRecommendedAction` to the deduplication key, so the escalated event of a deduplicated check such as `SysLogsXIDError` is not stored without its action. An event or override that sets `escalationProfile` also gets it in `keepMetadata`, so Kubernetes mode keeps it.
+- **platform-connectors**: deduplication must not treat an escalated event of a deduplicated check, such as `SysLogsXIDError`, as a repeat of the monitor's event. Otherwise fault-quarantine never sees it. [#2697](https://github.com/NVIDIA/NVSentinel/issues/2697) adds `recommendedAction` and `customRecommendedAction` to the key. An event or override that sets `escalationProfile` also gets it in `keepMetadata`, so Kubernetes mode keeps it.
 - **fault-quarantine** selects validation tests for an escalated event with the agent in `escalatedFrom`, so validation rule sets that match the monitor's agent still apply. It also compares the effective action, not only `recommendedAction`, when it decides whether an event replaces an existing entry. Today an entry that moves between two custom actions keeps the old one.
 - **data-models** documents the three metadata keys in the comments of `HealthEvent`. No field changes.
 - **commons** adds the `escalation` outcome and the `action` CEL variable.
