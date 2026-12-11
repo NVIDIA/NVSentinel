@@ -528,8 +528,11 @@ wait_for_dry_run_remediation_decision() {
     log "fault-remediation is in dry-run, waiting for its remediation decision on node $node..."
 
     while [[ $elapsed -lt $timeout ]]; do
-        # 60s of slack for clock skew between this host and the node.
-        local since=$(( $(date +%s) - test_start_ts + 60 ))
+        # The kubelet applies --since from its own clock, so the offset between
+        # this host and the node cancels out, and an earlier run is excluded.
+        # --since=0s would read the whole log.
+        local since=$(( $(date +%s) - test_start_ts ))
+        (( since > 0 )) || since=1
         local state
         state=$(kubectl logs -n nvsentinel -l app.kubernetes.io/name=fault-remediation -c fault-remediation \
                 --tail=-1 --since="${since}s" 2>/dev/null \
