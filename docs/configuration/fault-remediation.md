@@ -310,12 +310,12 @@ fault-remediation:
       match:
         any:
           - kind: HealthEvent
-            expression: "'79' in event.errorCode"
+            expression: "event.errorCode != null && '79' in event.errorCode"
       remediation:
         stop: true
 ```
 
-The first rule set stops remediation for a node with the label `example.com/hold=investigate`. The second stops remediation for every health event with XID 79. Other health events use the configured `maintenance.actions`.
+The first rule set stops remediation for a node with the label `example.com/hold=investigate`. The second stops remediation for every health event with XID 79. A health event without an error code has a null `errorCode`, so the rule tests for null first. Other health events use the configured `maintenance.actions`.
 
 `ruleSets: []` is the default.
 

@@ -1126,7 +1126,7 @@ fault-remediation:
   #    match:
   #      any:
   #        - kind: HealthEvent
-  #          expression: "'79' in event.errorCode"
+  #          expression: "event.errorCode != null && '79' in event.errorCode"
   #    remediation:
   #      stop: true
 
