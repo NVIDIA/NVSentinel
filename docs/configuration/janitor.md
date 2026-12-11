@@ -65,7 +65,7 @@ janitor:
     cspProviderHost: "janitor-provider.nvsentinel.svc.cluster.local:50051"
 ```
 
-`cspProviderHost` is the gRPC address of the Janitor Provider. If you deploy the Janitor Provider in a different namespace or under a custom service name, change this value. Otherwise, keep the default.
+`cspProviderHost` is the gRPC address of the Janitor Provider. If you deploy the Janitor Provider in a different namespace or under a custom service name, change this value. A Janitor in another namespace also has to be allowed to call the provider, as described in [Janitor Provider configuration](janitor-provider.md#a-janitor-outside-this-release). Otherwise, keep the default.
 
 ### TLS
 

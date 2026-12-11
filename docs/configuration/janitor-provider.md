@@ -112,7 +112,49 @@ The chart refuses to render when this is `default`, which would allow every pod 
 
 The service-port NetworkPolicy admits only the Janitor's pods, which carry the `app.kubernetes.io/component: janitor` label and the release's `app.kubernetes.io/instance` label, in the same namespace. A pod in another namespace cannot reach the port. The Janitor chart sets the component label whatever `janitor.nameOverride` is. NetworkPolicy is enforced only when your CNI supports it, so the ServiceAccount allowlist is the control that does not depend on the network.
 
-If a Janitor that this chart does not ship calls the provider, list its ServiceAccount in `allowedUsernames` and admit its pods with your own NetworkPolicy. NetworkPolicies add up, so yours widens access without changing this chart's.
+#### A Janitor outside this release
+
+The chart derives the allowed Janitor and the NetworkPolicy from its own release namespace. When the Janitor runs somewhere else, neither matches it and every call fails. This is the case when the Janitor Provider is in a different namespace from the Janitor, which is why you change `janitor.config.cspProviderHost`, or when a Janitor that this chart does not ship calls the provider. Two settings let it through:
+
+1. List the Janitor's real username in `allowedUsernames`. Use the namespace and ServiceAccount the Janitor runs as, not the provider's:
+
+   ```yaml
+   janitor-provider:
+     auth:
+       allowedUsernames:
+         - system:serviceaccount:<janitor namespace>:<janitor ServiceAccount>
+   ```
+
+   The derived entry stays on the list. It allows a ServiceAccount named `janitorServiceAccountName` in the provider's own namespace, which matters only if one exists there.
+
+2. Admit the Janitor's pods with your own NetworkPolicy in the provider's namespace. NetworkPolicies add up, so this widens access without changing the chart's policy:
+
+   ```yaml
+   apiVersion: networking.k8s.io/v1
+   kind: NetworkPolicy
+   metadata:
+     name: allow-janitor-to-janitor-provider
+     namespace: <provider namespace>
+   spec:
+     podSelector:
+       matchLabels:
+         app.kubernetes.io/name: janitor-provider
+     policyTypes:
+       - Ingress
+     ingress:
+       - from:
+           - namespaceSelector:
+               matchLabels:
+                 kubernetes.io/metadata.name: <janitor namespace>
+             podSelector:
+               matchLabels:
+                 app.kubernetes.io/component: janitor
+         ports:
+           - port: 50051
+             protocol: TCP
+   ```
+
+   Change the pod labels if that Janitor is not the one from the Janitor chart, and the port if you changed `service.port`.
 
 ## Cloud Provider Selection
 
