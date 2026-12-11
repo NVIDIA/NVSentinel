@@ -534,3 +534,108 @@ func TestXidBurstDetector_MixedAndDuplicateEntities_CountedOnce(t *testing.T) {
 	assert.Equal(t, 1, detector.GetBurstStats()[nodeName],
 		"aggregate count should reflect the single event")
 }
+
+// A sticky run counts once per sticky window from its first event (issue #2720): Xid 109 every
+// 90 minutes for 22.5 hours spans 8 sticky windows, so the GPU is flagged, while 6 hours of the
+// same spans only 3.
+func TestXidBurstDetector_StickyRun_CountsOncePerStickyWindow(t *testing.T) {
+	cases := []struct {
+		name       string
+		count      int
+		wantBursts int
+		wantFire   bool
+	}{
+		{name: "22.5 hours", count: 16, wantBursts: 8, wantFire: true},
+		{name: "12 hours", count: 9, wantBursts: 5, wantFire: true},
+		{name: "10.5 hours", count: 8, wantBursts: 4},
+		{name: "one event", count: 1, wantBursts: 1},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			detector := NewXidBurstDetector()
+			base := time.Now().Add(-23 * time.Hour)
+
+			var (
+				fired  bool
+				bursts int
+			)
+
+			for i := range tc.count {
+				fired, bursts = detector.ProcessEvent(
+					createXidEvent("node", "109", base.Add(time.Duration(i)*90*time.Minute)))
+			}
+
+			assert.Equal(t, tc.wantBursts, bursts)
+			assert.Equal(t, tc.wantFire, fired)
+		})
+	}
+}
+
+// A burst that no sticky XID joined across a gap is never split, however long it runs.
+func TestXidBurstDetector_BurstWithoutStickyJoin_IsNotSplit(t *testing.T) {
+	for _, xid := range []string{"48", "79"} {
+		t.Run(xid, func(t *testing.T) {
+			detector := NewXidBurstDetector()
+			base := time.Now().Add(-23 * time.Hour)
+
+			var bursts int
+			for i := range 391 { // every 2 minutes for 13 hours
+				_, bursts = detector.ProcessEvent(createXidEvent("node", xid, base.Add(time.Duration(i)*2*time.Minute)))
+			}
+
+			assert.Equal(t, 1, bursts)
+		})
+	}
+}
+
+// Only the slices that hold the target XID count: a non-sticky XID inside a long sticky run is
+// counted once.
+func TestXidBurstDetector_StickyRun_CountsOnlySlicesWithTheTarget(t *testing.T) {
+	detector := NewXidBurstDetector()
+	base := time.Now().Add(-23 * time.Hour)
+
+	detector.ProcessEvent(createXidEvent("node", "48", base))
+
+	for i := range 16 {
+		detector.ProcessEvent(createXidEvent("node", "109", base.Add(time.Minute+time.Duration(i)*90*time.Minute)))
+	}
+
+	fired, bursts := detector.ProcessEvent(createXidEvent("node", "48", base.Add(23*time.Hour)))
+
+	assert.False(t, fired)
+	assert.Equal(t, 2, bursts, "the run's first slice and the incoming event's own burst")
+}
+
+// A zero sticky window cannot divide a run, so it leaves the run whole instead of panicking.
+func TestXidBurstDetector_ZeroStickyWindow_DoesNotSplit(t *testing.T) {
+	detector := NewXidBurstDetectorWithConfig(XidBurstDetectorConfig{
+		BurstWindow:    time.Minute,
+		StickyWindow:   0,
+		LookbackWindow: 24 * time.Hour,
+		BurstThreshold: 5,
+	})
+	base := time.Now().Add(-time.Hour)
+
+	run := stickyRun{burst: Burst{startTime: base, xidCodes: map[string]bool{}}, stickyJoined: true}
+	run.burst.addEvent(XidEvent{timestamp: base, errorCode: "109"})
+	run.burst.addEvent(XidEvent{timestamp: base.Add(30 * time.Minute), errorCode: "109"})
+
+	assert.Len(t, detector.splitStickyRun(run), 1)
+}
+
+// The run stays split when its latest event continues it within the burst window: one sticky join
+// anywhere in the run is enough.
+func TestXidBurstDetector_StickyRun_EndingWithinTheBurstWindow_StaysSplit(t *testing.T) {
+	detector := NewXidBurstDetector()
+	base := time.Now().Add(-23 * time.Hour)
+
+	for i := range 16 {
+		detector.ProcessEvent(createXidEvent("node", "109", base.Add(time.Duration(i)*90*time.Minute)))
+	}
+
+	fired, bursts := detector.ProcessEvent(createXidEvent("node", "109", base.Add(22*time.Hour+31*time.Minute)))
+
+	assert.True(t, fired)
+	assert.Equal(t, 8, bursts)
+}
