@@ -59,7 +59,7 @@ Any design must answer these questions. Each answer is a constraint on the desig
 
 ### Possible designs
 
-| Design | Drain | Policy | Signals | Core only | K8s mode |
+| Design | Own drain per tier? | Operator owns policy? | Acts on all three signals? | Needs only the core? | Works in Kubernetes mode? |
 |---|---|---|---|---|---|
 | A. fault-remediation moves to the next action in the same event (ADR-070) | ✗ | ✗ | ✓ | ✓ | ✓ |
 | B. fault-quarantine picks the tier before the drain, in the event status | ✓ | ✓ | ✗ | ✓ | ✗ |
