@@ -99,6 +99,12 @@ type FaultRemediationReconciler struct {
 	dryRun            bool
 	coldStartCh       chan event.TypedGenericEvent[reconcileRequest]
 	eventSessions     sync.Map
+
+	// nodeStore and counted serve the NodeStore loop of Kubernetes mode (ADR-067). They stay zero with a database.
+	nodeStore datastore.NodeStore
+	// counted holds, by node name, the event IDs of the open faults whose unsupported action or spent attempts the
+	// loop counted. Only the one worker of the loop uses it.
+	counted map[string]map[string]bool
 }
 
 type eventTraceSession struct {
@@ -414,6 +420,7 @@ func (r *FaultRemediationReconciler) performRemediation(ctx context.Context,
 	healthEventData := &events.HealthEventData{
 		ID:                    healthEventWithStatus.ID,
 		HealthEventWithStatus: healthEventWithStatus.HealthEventWithStatus,
+		RequestName:           healthEventWithStatus.RequestName,
 	}
 
 	remediationLabelValue := statemanager.RemediationSucceededLabelValue
@@ -544,33 +551,7 @@ func (r *FaultRemediationReconciler) handleCancellationEvent(
 		return ctrl.Result{}, err
 	}
 
-	if status == model.UnQuarantined && r.Config.RemediationClient.GetConfig().MaxRemediationAttempts > 0 {
-		// The node may stay out of service for post-remediation validation.
-		err = r.annotationManager.KeepAttemptsForValidation(ctx, nodeName)
-	} else {
-		err = r.annotationManager.ClearRemediationState(ctx, nodeName)
-	}
-
-	if err != nil {
-		slog.ErrorContext(ctx, "Failed to clear remediation state for node",
-			"node", nodeName,
-			"error", err)
-		tracing.RecordError(span, err)
-		span.SetAttributes(
-			attribute.String("fault_remediation.error.type", "clear_remediation_state_error"),
-			attribute.String("fault_remediation.error.message", err.Error()),
-		)
-
-		return ctrl.Result{}, fmt.Errorf("failed to clear remediation state for node: %w", err)
-	}
-
-	if err := r.clearFaultRemediationNodeLabel(ctx, nodeName); err != nil {
-		tracing.RecordError(span, err)
-		span.SetAttributes(
-			attribute.String("fault_remediation.error.type", "clear_remediation_label_error"),
-			attribute.String("fault_remediation.error.message", err.Error()),
-		)
-
+	if err := r.endRemediationSession(ctx, nodeName, status == model.UnQuarantined); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -613,6 +594,51 @@ func (r *FaultRemediationReconciler) clearFaultRemediationNodeLabel(
 			"error", err)
 
 		return fmt.Errorf("failed to clear fault-remediation label for node %s: %w", nodeName, err)
+	}
+
+	return nil
+}
+
+// endRemediationSession removes the remediation state of an ended quarantine session from the node, and the state
+// label values that fault-remediation owns. After a release (released is true) and with maxRemediationAttempts set,
+// the node keeps its attempt counts while post-remediation validation holds it.
+func (r *FaultRemediationReconciler) endRemediationSession(
+	ctx context.Context,
+	nodeName string,
+	released bool,
+) error {
+	span := tracing.SpanFromContext(ctx)
+
+	var err error
+
+	if released && r.Config.RemediationClient.GetConfig().MaxRemediationAttempts > 0 {
+		// The node may stay out of service for post-remediation validation.
+		err = r.annotationManager.KeepAttemptsForValidation(ctx, nodeName)
+	} else {
+		err = r.annotationManager.ClearRemediationState(ctx, nodeName)
+	}
+
+	if err != nil {
+		slog.ErrorContext(ctx, "Failed to clear remediation state for node",
+			"node", nodeName,
+			"error", err)
+		tracing.RecordError(span, err)
+		span.SetAttributes(
+			attribute.String("fault_remediation.error.type", "clear_remediation_state_error"),
+			attribute.String("fault_remediation.error.message", err.Error()),
+		)
+
+		return fmt.Errorf("failed to clear remediation state for node: %w", err)
+	}
+
+	if err := r.clearFaultRemediationNodeLabel(ctx, nodeName); err != nil {
+		tracing.RecordError(span, err)
+		span.SetAttributes(
+			attribute.String("fault_remediation.error.type", "clear_remediation_label_error"),
+			attribute.String("fault_remediation.error.message", err.Error()),
+		)
+
+		return err
 	}
 
 	return nil
@@ -2374,9 +2400,12 @@ func (r *FaultRemediationReconciler) CloseAll(ctx context.Context) error {
 		errs = append(errs, err)
 	}
 
-	if err := r.Watcher.Close(ctx); err != nil {
-		slog.ErrorContext(ctx, "failed to close Watcher", "error", err)
-		errs = append(errs, err)
+	// Kubernetes mode has no change stream, so it has no watcher.
+	if r.Watcher != nil {
+		if err := r.Watcher.Close(ctx); err != nil {
+			slog.ErrorContext(ctx, "failed to close Watcher", "error", err)
+			errs = append(errs, err)
+		}
 	}
 
 	return errors.Join(errs...)
