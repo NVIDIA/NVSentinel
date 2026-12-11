@@ -92,3 +92,30 @@ username TokenReview reports.
 {{- end -}}
 {{- $names | uniq | join "," -}}
 {{- end }}
+
+{{/*
+The one audience the provider validates tokens against, for AUTH_AUDIENCES.
+
+The list is refused unless it has exactly one non-blank entry. The provider
+validates a single audience and does not start with several. An empty list is
+worse: it would render AUTH_AUDIENCES="", which the provider reads as "no
+authentication", so every caller would be accepted. Failing here turns both into
+a failed render instead of a crash-looping pod or an open service.
+*/}}
+{{- define "provider.audience" -}}
+{{- $auds := .Values.auth.audiences -}}
+{{- if not (kindIs "slice" $auds) -}}
+{{- fail (printf "janitor-provider.auth.audiences must be a list with exactly one audience, got %s %#v" (kindOf $auds) $auds) -}}
+{{- end -}}
+{{- if ne (len $auds) 1 -}}
+{{- fail (printf "janitor-provider.auth.audiences must list exactly one audience, got %d. The provider validates a single audience, and an empty list would turn authentication off" (len $auds)) -}}
+{{- end -}}
+{{- $aud := index $auds 0 -}}
+{{- if not (kindIs "string" $aud) -}}
+{{- fail (printf "janitor-provider.auth.audiences entry must be a string, got %s %#v" (kindOf $aud) $aud) -}}
+{{- end -}}
+{{- if eq (trim $aud) "" -}}
+{{- fail "janitor-provider.auth.audiences entry must not be blank: a blank audience would turn authentication off" -}}
+{{- end -}}
+{{- trim $aud -}}
+{{- end }}

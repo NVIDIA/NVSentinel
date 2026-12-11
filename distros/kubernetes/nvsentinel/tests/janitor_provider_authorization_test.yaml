@@ -163,6 +163,64 @@ tests:
       - failedTemplate:
           errorPattern: not a canonical Kubernetes username
 
+  # The provider validates one audience. An empty list would render
+  # AUTH_AUDIENCES="", which the provider reads as "no authentication".
+  - it: refuses an empty audiences list instead of turning authentication off
+    template: charts/janitor-provider/templates/deployment.yaml
+    set:
+      janitor-provider.auth.audiences: []
+    asserts:
+      - failedTemplate:
+          errorPattern: must list exactly one audience, got 0
+
+  - it: refuses more than one audience
+    template: charts/janitor-provider/templates/deployment.yaml
+    set:
+      janitor-provider.auth.audiences:
+        - first
+        - second
+    asserts:
+      - failedTemplate:
+          errorPattern: must list exactly one audience, got 2
+
+  - it: refuses a blank audience
+    template: charts/janitor-provider/templates/deployment.yaml
+    set:
+      janitor-provider.auth.audiences:
+        - "  "
+    asserts:
+      - failedTemplate:
+          errorPattern: must not be blank
+
+  - it: refuses audiences that is not a list
+    template: charts/janitor-provider/templates/deployment.yaml
+    set:
+      janitor-provider.auth.audiences: just-a-string
+    asserts:
+      - failedTemplate:
+          errorPattern: must be a list
+
+  - it: passes a single configured audience through
+    template: charts/janitor-provider/templates/deployment.yaml
+    set:
+      janitor-provider.auth.audiences:
+        - custom-audience
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AUTH_AUDIENCES
+            value: custom-audience
+
+  - it: does not check audiences when authentication is disabled
+    template: charts/janitor-provider/templates/deployment.yaml
+    set:
+      janitor-provider.auth.enabled: false
+      janitor-provider.auth.audiences: []
+    asserts:
+      - notExists:
+          path: spec.template.spec.containers[0].env[?(@.name == 'AUTH_AUDIENCES')]
+
   - it: sets neither auth variable when authentication is disabled
     template: charts/janitor-provider/templates/deployment.yaml
     set:

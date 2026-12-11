@@ -92,6 +92,8 @@ When `true`, the Janitor Provider validates the ServiceAccount token that the Ja
 
 The token audience. It must be exactly one value, and it must equal `janitor.config.cspProvider.auth.audience`. The provider requires the API server to confirm the audience in its TokenReview response.
 
+The chart refuses to render with no audience, more than one, or a blank one. An empty list would otherwise leave authentication off, and more than one audience stops the provider from starting.
+
 A valid token for this audience does not authorize a caller. Any pod can project a token for any audience through its own pod spec, so the audience says which service a token is for, not which workload holds it. The allowed ServiceAccounts decide who may call.
 
 ### allowedUsernames

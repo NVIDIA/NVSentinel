@@ -95,7 +95,8 @@ tls:
 auth:
   # Enable TokenReview-based authentication for incoming gRPC requests
   enabled: true
-  # Audiences to validate in the TokenReview.
+  # The audience to validate in the TokenReview. Exactly one entry: the chart
+  # refuses to render with none, because that would turn authentication off.
   # Must match the audience configured on the janitor's projected SA token volume.
   audiences:
     - "nvsentinel-csp-provider"

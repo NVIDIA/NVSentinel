@@ -238,7 +238,7 @@ spec:
             {{- end }}
             {{- if .Values.auth.enabled }}
             - name: AUTH_AUDIENCES
-              value: {{ .Values.auth.audiences | join "," | quote }}
+              value: {{ include "provider.audience" . | quote }}
             - name: AUTH_ALLOWED_SERVICE_ACCOUNTS
               value: {{ include "provider.allowedUsernames" . | quote }}
             {{- end }}
