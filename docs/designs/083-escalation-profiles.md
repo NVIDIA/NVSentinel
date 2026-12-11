@@ -26,7 +26,6 @@ Status: Proposed (tracking issue [#2359](https://github.com/NVIDIA/NVSentinel/is
    - [Negative](#negative)
    - [Mitigations](#mitigations)
 6. [Alternatives Considered](#alternatives-considered)
-   - [The profile name in a new `HealthEvent` field](#the-profile-name-in-a-new-healthevent-field)
 7. [Notes](#notes)
 8. [References](#references)
 
@@ -173,7 +172,7 @@ Escalation rule sets have the same format as the rule sets of node-drainer and f
 The controller selects a profile once, when a fault first fails:
 
 1. It evaluates the rule sets in order of `priority`, and the first one that matches wins. If a rule set before the winner cannot be evaluated, the controller tries again later, so a lower-priority rule set never wins because of an error.
-2. If no rule set matches, it uses the profile that the event names in `escalationProfile`.
+2. If no rule set matches, it uses the profile that the event names in `escalationProfile`. The default is a metadata key, not a new `HealthEvent` field, because the profile name is policy and a protobuf field can never be removed. A key also needs no matching NodeHealth field, and it can be retired later without breaking older monitors.
 3. If that gives no profile, or the name is unknown, the fault does not escalate. The controller logs it and increments a metric.
 
 Later tiers follow the profile and tier in the controller's record, without evaluating the rule sets again.
@@ -334,11 +333,7 @@ The controller is off by default. The event schema does not change, and the new 
 
 ## Alternatives Considered
 
-Designs A to E in [Possible designs](#possible-designs) are rejected for the reasons given there. One more choice inside design F:
-
-### The profile name in a new `HealthEvent` field
-
-**Rejected** because the NodeHealth object of Kubernetes mode keeps only some fields of each fault, so the field would not reach fault-quarantine or lifecycle-manager in Kubernetes mode. A metadata key in `keepMetadata` works in both modes.
+The designs that were considered and rejected, A to E, are compared in [Possible designs](#possible-designs).
 
 ## Notes
 
