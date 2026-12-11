@@ -81,12 +81,18 @@ Every design can meet constraints 6 to 9, so the table leaves them out.
 
 Design F. lifecycle-manager gets an escalation controller, off by default.
 
-1. **Profiles are named and live in configuration.** A profile is an ordered list of repairs.
-2. **Rule sets select the profile, and the event can name a default.** Rule sets in the format of [ADR-064](064-node-and-device-selection.md) select by the event and the node, and come first. If none matches, the profile in the event's metadata key `escalationProfile` applies. An override ([ADR-021](021-health-event-property-overrides.md)) can also set it. The event never carries the tiers.
-3. **A tier fails on the first of three signals:** its CR fails, the fault is still active `timeout` after the CR succeeded, or the post-remediation ValidationRequest fails.
-4. **Each next tier is a new health event** from lifecycle-manager with the action of that tier, so it gets its own quarantine, drain and CR.
-5. **A handoff ends the profile.** A tier with `CONTACT_SUPPORT`, or with an action that creates an ExternalRemediationRequest, is the last tier.
-6. **For a fault under a profile, a failed ValidationRequest starts the next tier.** This changes the behaviour that ADR-049 recommends only for those faults. Other failed ValidationRequests still hold the node for an operator.
+### What the operator configures
+
+- A **profile** is a named, ordered list of repairs in the controller's configuration, for example a GPU reset, then a power cycle, then a support ticket. Each repair in the list is a tier.
+- **Rule sets** pick the profile for a fault, by the event and the node, in the format of [ADR-064](064-node-and-device-selection.md). If no rule set matches, the controller uses the profile that the event names in its `escalationProfile` metadata key. A monitor or an override ([ADR-021](021-health-event-property-overrides.md)) can set that key. The event never carries the list of repairs.
+
+### What happens when a repair fails
+
+1. A tier fails on the first of three signals: its CR fails, the monitor still reports the fault `timeout` after the CR succeeded, or the post-remediation ValidationRequest fails.
+2. The controller publishes a new health event with the action of the next tier. The event goes through quarantine, drain and remediation like any other, so the next repair gets its own drain and CR.
+3. A tier with `CONTACT_SUPPORT`, or with an action that creates an ExternalRemediationRequest, is the last tier. The node then stays with the operator or the external system.
+
+For a fault under a profile, a failed ValidationRequest starts the next tier, instead of holding the node for an operator as ADR-049 recommends. Other failed ValidationRequests still hold the node.
 
 ## Implementation
 
