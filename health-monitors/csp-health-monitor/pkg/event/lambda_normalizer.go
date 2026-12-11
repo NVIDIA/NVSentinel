@@ -36,6 +36,7 @@ const (
 // avoiding an import cycle between the event and lambda packages.
 type LambdaEventMetadata struct {
 	ID                string
+	MaintenanceType   string
 	Detail            string
 	Urgency           string
 	Status            string
@@ -88,8 +89,9 @@ func (n *LambdaNormalizer) Normalize(
 	}
 
 	metadata := map[string]string{
-		"urgency": meta.Urgency,
-		"detail":  meta.Detail,
+		"urgency":         meta.Urgency,
+		"detail":          meta.Detail,
+		"maintenanceType": meta.MaintenanceType,
 	}
 
 	if meta.NotAfter != nil {

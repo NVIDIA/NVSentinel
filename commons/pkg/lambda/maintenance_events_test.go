@@ -71,6 +71,31 @@ func TestClient_ListMaintenanceEvents_PaginatedResponse_ReturnsAllEvents(t *test
 	assert.Equal(t, "event-2", events[1].ID)
 }
 
+func TestClient_ListMaintenanceEvents_RawJSON_DecodesMaintenanceType(t *testing.T) {
+	body := `{"data": [
+		{"id": "event-1", "maintenance_type": "retirement"},
+		{"id": "event-2", "maintenance_type": null}
+	]}`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		_, err := w.Write([]byte(body))
+		assert.NoError(t, err)
+	}))
+	defer srv.Close()
+
+	t.Setenv(APIKeyEnvVar, "test-key")
+
+	client := NewClient(srv.URL, WithHTTPClient(srv.Client()))
+
+	events, err := client.ListMaintenanceEvents(context.Background())
+	require.NoError(t, err)
+	require.Len(t, events, 2)
+	assert.Equal(t, "retirement", events[0].MaintenanceType)
+	assert.Empty(t, events[1].MaintenanceType)
+}
+
 // TestClient_ListMaintenanceEvents_WorkspaceID checks the workspace scope is
 // sent on every page, and left off entirely when none was configured so the API
 // keeps falling back to the key's own workspace.
