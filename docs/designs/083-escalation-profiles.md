@@ -52,28 +52,29 @@ Any design must answer these questions. Each answer is a constraint on the desig
 3. **What moves a fault to the next tier?** The three signals. The CR result and the validation result are definitive. The other signal, the monitor still reporting the fault a set time after the CR succeeded, is only a fallback, because a monitor can be slow to report a device healthy.
 4. **What can the design rely on?** Only the core. janitor is a plugin, CR kinds are configurable, and an external orchestrator ([ADR-040](040-external-remediation-request.md)) is optional. The design can rely only on the CR condition that fault-remediation already reads.
 5. **Does it work in Kubernetes mode?** Yes. With the datastore of [ADR-067](067-nodehealth-remediation-without-a-database.md), there is no event store to query, and the health-events-analyzer does not run. State must live on the Node.
-6. **How do modules coordinate?** Only through the event store and the Kubernetes API.
-7. **Is it safe at fleet scale?** It must be. The fault-quarantine circuit breaker counts nodes that it cordons. An escalation runs on a node that is already cordoned, so the breaker does not limit it. Watches must use informers, with no polling.
-8. **What changes for installs that do not use it?** Nothing. It is off by default.
+6. **How do modules coordinate?** Through shared state, never by calling each other. They read and write health events in the event store, or NodeHealth in Kubernetes mode, Node annotations and conditions, and custom resources such as maintenance CRs and ValidationRequests.
+7. **Does it scale to large fleets?** It must. Watches use informers, with no polling and no API calls in a loop.
+8. **How many nodes can it disrupt at once?** A bounded number. The fault-quarantine circuit breaker counts nodes that it cordons. An escalation runs on a node that is already cordoned, so the breaker does not limit it, and the design needs its own limit.
+9. **What changes for installs that do not use it?** Nothing. It is off by default.
 
 ### Possible designs
 
-| Design | Drain | Policy | Signals | Core only | K8s mode | Coordination |
-|---|---|---|---|---|---|---|
-| A. fault-remediation moves to the next action in the same event (ADR-070) | ✗ | ✗ | ✓ | ✓ | ✓ | ✓ |
-| B. fault-quarantine picks the tier before the drain, in the event status | ✓ | ✓ | ✗ | ✓ | ✗ | ✓ |
-| C. health-events-analyzer rules | ✓ | ✓ | ✗ | ✓ | ✗ | ✓ |
-| D. Only an external orchestrator, through ExternalRemediationRequest | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ |
-| E. fault-remediation publishes the next tier as a new event | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ |
-| F. A controller in lifecycle-manager publishes the next tier as a new event | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Design | Drain | Policy | Signals | Core only | K8s mode |
+|---|---|---|---|---|---|
+| A. fault-remediation moves to the next action in the same event (ADR-070) | ✗ | ✗ | ✓ | ✓ | ✓ |
+| B. fault-quarantine picks the tier before the drain, in the event status | ✓ | ✓ | ✗ | ✓ | ✗ |
+| C. health-events-analyzer rules | ✓ | ✓ | ✗ | ✓ | ✗ |
+| D. Only an external orchestrator, through ExternalRemediationRequest | ✓ | ✓ | ✓ | ✗ | ✓ |
+| E. fault-remediation publishes the next tier as a new event | ✓ | ✓ | ✓ | ✓ | ✓ |
+| F. A controller in lifecycle-manager publishes the next tier as a new event | ✓ | ✓ | ✓ | ✓ | ✓ |
 
-Every design can meet constraints 7 and 8, so the table leaves them out.
+Every design can meet constraints 6 to 9, so the table leaves them out.
 
 - **A** runs a full-node repair after the drain of a device repair. With the list in each event, as ADR-070 planned, it also repeats the policy in every event. A list in configuration fixes the policy, but not the drain.
 - **B** changes three modules and the event status schema. fault-quarantine would need the CR and validation results, which it does not track, and the event status is not kept in Kubernetes mode.
 - **C** reads the event store, which Kubernetes mode does not have, and the store does not hold CR or validation results.
 - **D** leaves installs without an external system with no escalation. It stays supported as the last tier of a profile.
-- **E** makes fault-remediation feed its own input. It does not watch ValidationRequests or nodes over time, and it would need its own publisher, token and allowlist entry.
+- **E** meets the constraints, but it makes fault-remediation feed its own input. fault-remediation does not watch ValidationRequests or Nodes over time, and it would need its own publisher, token and allowlist entry.
 - **F** puts escalation next to the MaintenanceRequest and ValidationRequest controllers. lifecycle-manager already publishes health events, owns ValidationRequests, and watches Nodes.
 
 ## Decision
