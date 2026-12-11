@@ -129,11 +129,12 @@ flowchart LR
     B -.->|or a custom action| E([ExternalRemediation-<br/>Request<br/>external system])
 ```
 
-- Each tier names an action as `GetEffectiveActionName` returns it. The chart fails if a tier names an action with no `maintenance.actions` entry, except `CONTACT_SUPPORT`, or if two tiers of a profile use the same equivalence group, because they would share one attempt count.
-- The fault enters the profile at the tier with the event's own action. If the profile has no such tier, the fault does not escalate, with a log line and a metric.
-- A tier that repairs one device must use the same entity type as the tier before it, or a full-node action, because the escalated event keeps the entities of the original fault.
-- `timeout` defaults to 45 minutes. It must cover the time a monitor needs to report the device healthy after the repair.
-- The profile does not list validation tests. The validation rule sets of fault-quarantine already say which tests confirm that a fault is gone, so both paths use one list.
+- **Actions.** Each tier names an action, either a standard action such as `COMPONENT_RESET` or the name of a custom action. The chart fails if the action has no `maintenance.actions` entry. `CONTACT_SUPPORT` needs no entry.
+- **One equivalence group per tier.** fault-remediation counts repair attempts per equivalence group, so two tiers in one group would share a count. The chart fails if two tiers of a profile use the same group.
+- **Where a fault starts.** A fault starts at the tier whose action matches the event's action. For example, a fault with `RESTART_BM` starts at the second tier of `gpu-device`. If no tier matches, the fault does not escalate, and the controller logs it and increments a metric.
+- **Device tiers.** The escalated event keeps the entities of the original fault, for example one GPU. So a tier that repairs one device must repair the same kind of device as the tier before it. A full-node tier can follow any tier.
+- **Timeout.** `timeout` defaults to 45 minutes. Set it longer than the monitor needs to report the device healthy after a repair. Otherwise a repair that worked still escalates.
+- **Validation tests.** A profile does not list tests. The validation rule sets of fault-quarantine already say which tests show that a fault is gone, and escalation uses the same rule sets.
 
 The chart ships the `gpu-device` profile and its rule set for the NVIDIA plugin of ADR-070.
 
