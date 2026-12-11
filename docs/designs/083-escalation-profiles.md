@@ -231,11 +231,11 @@ sequenceDiagram
 | `recommendedAction`, `customRecommendedAction` | The action of the next tier |
 | `id` | A new ID |
 | `generatedTimestamp` | The time of publishing |
-| `metadata` | Sets `escalationProfile`, adds `escalationTier` and `escalatedFrom` with the monitor's agent, and adds all three keys to `keepMetadata` |
+| `metadata` | Sets `escalationProfile`, adds `escalationTier` and `escalatedFrom` with the monitor's agent and action, and adds all three keys to `keepMetadata` |
 
 fault-quarantine keys each annotation entry by agent, check, entity and other fields, so the escalated event gets its own entry. With the monitor's agent, each new monitor event would write the original action back into the shared entry. When the controller is on, the fault-quarantine chart renders a rule set that matches `agent == "lifecycle-manager"` with a non-empty `escalationProfile`, like the bundled MaintenanceRequest rule set.
 
-**A lost publish.** A tier starts when the fault-quarantine annotation has an entry with the fault's check and entities and the tier's `escalationTier`. fault-quarantine replaces the event ID with the ID of the store record, so the controller does not match by ID. If the entry is not there within 5 minutes, the controller publishes the event again. A late duplicate has the same quarantine key, so it updates that entry and does not start or advance the tier again.
+**A lost publish.** A tier starts when the fault-quarantine annotation has an entry with the fault's key and the tier's `escalationTier`. The fault's key is the quarantine key of the monitor's entry without the agent: its component class, check, entities and error code. fault-quarantine replaces the event ID with the ID of the store record, so the controller does not match by ID. If the entry is not there within 5 minutes, the controller publishes the event again. A late duplicate has the same quarantine key, so it updates that entry and does not start or advance the tier again.
 
 **After a failed validation**, the fault-quarantine annotation is gone, so the controller publishes from the copy of the event in its own record. fault-quarantine starts a new session. When the new entry is in the fault-quarantine annotation, the controller deletes the failed ValidationRequest. Deleting a ValidationRequest skips it, so it does not block the uncordon at the end. The escalation record keeps its name and failure reason. The request does not say which fault's test failed, so the controller escalates only when the session had one fault, and that fault has a profile. Otherwise the node stays with an operator.
 
@@ -251,7 +251,7 @@ fault-quarantine keys each annotation entry by agent, check, entity and other fi
 
 ### State and watches
 
-The controller keeps one record for each fault in its node annotation, `nvsentinel.dgxc.nvidia.com/escalation`, keyed by the fault's check and entities. A record holds the profile, the current tier, the tier's start time and a copy of the fault's event. The record survives restarts and leader changes, and it stays while a ValidationRequest of the node's validation session is pending or running.
+The controller keeps one record for each fault in its node annotation, `nvsentinel.dgxc.nvidia.com/escalation`, keyed by the fault's key. A record holds the profile, the current tier, the tier's start time and a copy of the fault's event. The record survives restarts and leader changes, and it stays while a ValidationRequest of the node's validation session is pending or running.
 
 The controller shares lifecycle-manager's Node informer. A predicate enqueues only Nodes with the `dgxc.nvidia.com/nvsentinel-state` label, a validation session, or an escalation annotation. The controller reads the annotations from the cache and ValidationRequests from lifecycle-manager's own cache, with no API calls in a loop. The cache drops `managedFields` from Nodes to reduce memory.
 
@@ -283,7 +283,7 @@ sequenceDiagram
     EC->>N: delete the escalation record when the node<br/>returns to service or validation succeeds
 ```
 
-The controller clears its entry with a healthy event for that entry, with the same agent, check and entities. When it does that depends on the case:
+The controller clears its entry with a healthy event for that entry, with the same key. When it does that depends on the case:
 
 - **The monitor reports the fault healthy.** The monitor's entry leaves the fault-quarantine annotation, and the controller clears its own entry. If the CR of the tier is still running, the controller waits until it finishes, so the node is not released during a repair. If the tier has no CR yet, the controller clears at once, and node-drainer stops the drain.
 - **After a failed validation.** The monitor's entry is already gone, because fault-quarantine creates a ValidationRequest only after every entry has cleared. The controller clears its entry when the CR of the new tier succeeds, and the next ValidationRequest checks the repair.
@@ -295,7 +295,7 @@ When no entries are left, fault-quarantine ends the session. The controller dele
 
 - **fault-remediation** records `result` and `completedAt` for each equivalence group, and skips events of a tier that the escalation has moved past.
 - **platform-connectors**: deduplication must not treat an escalated event of a deduplicated check, such as `SysLogsXIDError`, as a repeat of the monitor's event. Otherwise fault-quarantine never sees it. [#2697](https://github.com/NVIDIA/NVSentinel/issues/2697) adds `recommendedAction` and `customRecommendedAction` to the key. An event or override that sets `escalationProfile` also gets it in `keepMetadata`, so Kubernetes mode keeps it.
-- **fault-quarantine** selects validation tests for an escalated event with the agent in `escalatedFrom`, so validation rule sets that match the monitor's agent still apply. It also compares the effective action, not only `recommendedAction`, when it decides whether an event replaces an existing entry. Today an entry that moves between two custom actions keeps the old one.
+- **fault-quarantine** selects validation tests for an escalated event with the agent and action in `escalatedFrom`. The validation rule sets then select the same tests as for the monitor's event, including the test that failed. It also compares the effective action, not only `recommendedAction`, when it decides whether an event replaces an existing entry. Today an entry that moves between two custom actions keeps the old one.
 - **data-models** documents the three metadata keys in the comments of `HealthEvent`. No field changes.
 - **commons** adds the `escalation` outcome and the `action` CEL variable.
 - **lifecycle-manager** adds the controller, its flag and its configuration. In the chart, the projected token, the allowlist entry and the socket mount follow "any controller that publishes is on".
