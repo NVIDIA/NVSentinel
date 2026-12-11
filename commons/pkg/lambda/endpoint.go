@@ -22,7 +22,7 @@ import (
 
 const (
 	// DefaultAPIHost is the host of the production Lambda Cloud API.
-	DefaultAPIHost = "cloud.lambda.ai"
+	DefaultAPIHost = "cloud.lambda.com"
 
 	// DefaultAPIEndpoint is the production Lambda Cloud API.
 	DefaultAPIEndpoint = "https://" + DefaultAPIHost
@@ -32,6 +32,7 @@ const (
 // at startup, bounding where the credential can be sent.
 var allowedAPIHosts = []string{
 	DefaultAPIHost,
+	"cloud.lambda.ai",
 	"cloud.lambdastaging.com",
 }
 

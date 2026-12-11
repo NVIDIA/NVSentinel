@@ -276,7 +276,7 @@ janitor-provider:
 
 ### apiEndpoint
 
-Optional. Overrides the base URL of the Lambda Cloud API. The chart passes it as `LAMBDA_API_ENDPOINT`. If it is not set, the default is `https://cloud.lambda.ai`.
+Optional. Overrides the base URL of the Lambda Cloud API. The chart passes it as `LAMBDA_API_ENDPOINT`. If it is not set, the default is `https://cloud.lambda.com`.
 
 The URL must use https, and must not carry userinfo, a query string, or a fragment. The provider checks the host against a fixed allowlist built into the provider. Thus, an unapproved host fails at startup, not on the first remediation.
 
