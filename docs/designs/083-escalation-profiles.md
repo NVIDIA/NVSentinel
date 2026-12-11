@@ -143,7 +143,7 @@ The escalation rule sets use the shared rule set schema of ADR-064, with a new o
 
 The controller selects a profile at the first failure signal of a fault. The first matching rule set, in order of `priority`, wins, and `stop: true` means no escalation. If none matches, the event's `escalationProfile` applies. An unknown profile name stops the escalation, with a log line and a metric. As in ADR-064, if a rule set before the winner cannot be evaluated, the controller tries again later.
 
-`HealthEvent` rules read the copy of the event in the controller's record. The controller copies each event from the quarantine annotation when its fault enters it, because fault-quarantine removes the annotation before a ValidationRequest can fail. `Node` rules read the Node from the informer cache. The shared CEL environment gets an `action` variable with the effective action name, because CEL reads enum fields as numbers.
+`HealthEvent` rules read the copy of the event in the controller's record. The controller copies each event from the quarantine annotation when its fault enters it, because fault-quarantine removes the annotation before a ValidationRequest can fail. When the controller starts, it copies the entries that are already there. If it has no copy of a fault, a failed ValidationRequest holds the node for an operator, as ADR-049 recommends. `Node` rules read the Node from the informer cache. The shared CEL environment gets an `action` variable with the effective action name, because CEL reads enum fields as numbers.
 
 ### Detecting the three signals
 
@@ -203,7 +203,7 @@ fault-quarantine keys each annotation entry by agent, check, entity and other fi
 
 **A lost publish.** A tier starts when the fault-quarantine annotation has an entry with the fault's check and entities and the tier's `escalationTier`. fault-quarantine replaces the event ID with the ID of the store record, so the controller does not match by ID. If the entry is not there within 5 minutes, the controller publishes the event again. A late duplicate has the same quarantine key, so it updates that entry and does not start or advance the tier again.
 
-**After a failed validation**, the fault-quarantine annotation is gone, so the controller publishes from the copy of the event in its own record. fault-quarantine starts a new session. When the new entry is in the fault-quarantine annotation, the controller deletes the failed ValidationRequest, which ADR-049 defines as skipping it, so that it does not block the uncordon at the end. The escalation record keeps its name and failure reason. The request does not say which faults its tests came from, so the controller also records which faults of the session have no profile. If the session had a fault without a profile, the controller does not escalate, and the node stays with an operator.
+**After a failed validation**, the fault-quarantine annotation is gone, so the controller publishes from the copy of the event in its own record. fault-quarantine starts a new session. When the new entry is in the fault-quarantine annotation, the controller deletes the failed ValidationRequest, which ADR-049 defines as skipping it, so that it does not block the uncordon at the end. The escalation record keeps its name and failure reason. The request does not say which fault's test failed, so the controller escalates only when the session had one fault, and that fault has a profile. Otherwise the node stays with an operator.
 
 **Earlier tiers stop.** The monitor keeps sending events with the original action. fault-remediation skips an event whose fault the escalation annotation has moved past the event's action, so it does not run the old tier again.
 
@@ -217,7 +217,7 @@ fault-quarantine keys each annotation entry by agent, check, entity and other fi
 
 ### State and watches
 
-The controller records the profile, the current tier, the tier's start time and a copy of the fault's event in its node annotation, `nvsentinel.dgxc.nvidia.com/escalation`. The record survives restarts and leader changes, and it stays while a ValidationRequest of the node's validation session is pending or running.
+The controller keeps one record for each fault in its node annotation, `nvsentinel.dgxc.nvidia.com/escalation`, keyed by the fault's check and entities. A record holds the profile, the current tier, the tier's start time and a copy of the fault's event. The record survives restarts and leader changes, and it stays while a ValidationRequest of the node's validation session is pending or running.
 
 The controller shares lifecycle-manager's Node informer. A predicate enqueues only Nodes with the `dgxc.nvidia.com/nvsentinel-state` label, a validation session, or an escalation annotation. The controller reads the annotations from the cache and ValidationRequests from lifecycle-manager's own cache, with no API calls in a loop. The cache drops `managedFields` from Nodes to reduce memory.
 
@@ -249,7 +249,7 @@ sequenceDiagram
     EC->>N: delete the escalation record when the node<br/>returns to service or validation succeeds
 ```
 
-When the monitor's entry leaves the fault-quarantine annotation, the controller publishes a healthy event for its own entry, with the same agent, check and entities. If the CR of the tier is still in progress, the controller waits until the CR finishes, so the node is not released during a repair. fault-quarantine can then end the session. After a failed validation, the monitor's entry is already gone, so the controller publishes the healthy event when the CR of the new tier succeeds, and the next ValidationRequest checks the repair. The controller deletes its record when the node returns to service, or when the post-remediation ValidationRequest succeeds. If an operator ends the quarantine, the controller deletes its record and publishes nothing.
+When the monitor's entry leaves the fault-quarantine annotation, the controller publishes a healthy event for its own entry, with the same agent, check and entities. If the CR of the tier is still in progress, the controller waits until the CR finishes, so the node is not released during a repair. If the tier has no CR yet, the controller does not wait, and node-drainer stops the drain as it does for any fault that recovers during its drain. fault-quarantine can then end the session. After a failed validation, the monitor's entry is already gone, so the controller publishes the healthy event when the CR of the new tier succeeds, and the next ValidationRequest checks the repair. The controller deletes its record when the node returns to service, or when the post-remediation ValidationRequest succeeds. If an operator ends the quarantine, the controller deletes its record and publishes nothing.
 
 ### Changes in other components
 
