@@ -32,6 +32,7 @@ import (
 	"github.com/nvidia/nvsentinel/health-monitors/syslog-health-monitor/pkg/cancellation"
 	"github.com/nvidia/nvsentinel/health-monitors/syslog-health-monitor/pkg/gpufallen"
 	"github.com/nvidia/nvsentinel/health-monitors/syslog-health-monitor/pkg/nicdriver"
+	"github.com/nvidia/nvsentinel/health-monitors/syslog-health-monitor/pkg/stopchannel"
 	"github.com/nvidia/nvsentinel/health-monitors/syslog-health-monitor/pkg/sxid"
 	"github.com/nvidia/nvsentinel/health-monitors/syslog-health-monitor/pkg/types"
 	"github.com/nvidia/nvsentinel/health-monitors/syslog-health-monitor/pkg/xid"
@@ -225,15 +226,6 @@ func initHandlerForCheck(
 		}
 
 		return h, nil
-	case GPUFallenOffCheck:
-		h, err := gpufallen.NewGPUFallenHandler(nodeName, defaultAgentName, defaultComponentClass, check.Name,
-			processingStrategy)
-		if err != nil {
-			slog.Error("Error initializing GPU Fallen Off handler", "error", err.Error())
-			return nil, fmt.Errorf("failed to initialize GPU Fallen Off handler: %w", err)
-		}
-
-		return h, nil
 	case NICDriverErrorCheck:
 		h, err := nicdriver.NewNICDriverHandler(nodeName, defaultAgentName, check.Name,
 			nicDriverConfigPath, sysfsRoot, processingStrategy)
@@ -243,6 +235,33 @@ func initHandlerForCheck(
 		}
 
 		return h, nil
+	default:
+		return initGPULineHandler(check, nodeName, defaultAgentName, defaultComponentClass, processingStrategy)
+	}
+}
+
+// initGPULineHandler creates the Handler of a check that reports one GPU driver line on its own,
+// without metadata or configuration. Returns (nil, nil) for other check names.
+func initGPULineHandler(
+	check CheckDefinition,
+	nodeName string,
+	defaultAgentName string,
+	defaultComponentClass string,
+	processingStrategy pb.ProcessingStrategy,
+) (types.Handler, error) {
+	switch check.Name {
+	case GPUFallenOffCheck:
+		h, err := gpufallen.NewGPUFallenHandler(nodeName, defaultAgentName, defaultComponentClass, check.Name,
+			processingStrategy)
+		if err != nil {
+			slog.Error("Error initializing GPU Fallen Off handler", "error", err.Error())
+			return nil, fmt.Errorf("failed to initialize GPU Fallen Off handler: %w", err)
+		}
+
+		return h, nil
+	case GPUStopChannelTimeoutCheck:
+		return stopchannel.NewHandler(nodeName, defaultAgentName, defaultComponentClass, check.Name,
+			processingStrategy), nil
 	default:
 		return nil, nil
 	}

@@ -108,7 +108,7 @@ Add a rule only for a pair of codes in which one code truly proves recovery from
 
 ## Enabled Checks
 
-Configures the health checks that are active. The module monitors journald logs for specific error patterns. The supported checks are `SysLogsXIDError`, `SysLogsSXIDError`, `SysLogsGPUFallenOff`, and `SysLogsNICDriverError`.
+Configures the health checks that are active. The module monitors journald logs for specific error patterns. The supported checks are `SysLogsXIDError`, `SysLogsSXIDError`, `SysLogsGPUFallenOff`, `SysLogsNICDriverError`, and `SysLogsGPUStopChannelTimeout`. The default list leaves out `SysLogsNICDriverError` and `SysLogsGPUStopChannelTimeout`.
 
 ```yaml
 syslog-health-monitor:
@@ -117,6 +117,7 @@ syslog-health-monitor:
     - SysLogsSXIDError
     - SysLogsGPUFallenOff
     - SysLogsNICDriverError
+    - SysLogsGPUStopChannelTimeout
 ```
 
 ### Check Types
@@ -136,6 +137,20 @@ Monitors for GPU fallen off events, in which the GPU stops responding or the sys
 #### SysLogsNICDriverError
 
 Monitors the system logs for NIC driver error patterns, for example mlx5 TX/RX timeouts and NAPI soft lockups. NVSentinel correlates the detected errors with the syslog-detection-correlation logic. The NIC Health Monitor documentation describes this logic. Enable this check together with the `nicDriverDetection` configuration.
+
+#### SysLogsGPUStopChannelTimeout
+
+Monitors the system logs for the driver's `NV_ERR_TIMEOUT` on `NVA06F_CTRL_CMD_STOP_CHANNEL`. A wedged GPU, for example one with repeated Xid 109 context-switch timeouts, can log this assertion during job teardown, and the driver logs no Xid with it:
+
+```
+NVRM: nvAssertOkFailedNoLog: Assertion failed: Call timed out [NV_ERR_TIMEOUT] (0x00000065) returned from pRmApi->Control(..., NVA06F_CTRL_CMD_STOP_CHANNEL, &stopChannelParams, ...)
+```
+
+Each line raises a non-fatal GPU event with the error code `GPU_STOP_CHANNEL_TIMEOUT` and the recommended action `NONE`. The default fault-quarantine rules cordon only on fatal events, so the event cordons nothing by itself. To act on it, add a fault-quarantine rule or a health-events-analyzer rule on `checkName == 'SysLogsGPUStopChannelTimeout'`.
+
+The driver's line names no GPU. The event lists the GPU only when the same journal entry carries its PCI address or UUID. Otherwise, it lists no entity, and it applies to the node's GPUs as a whole. The monitor clears the check after a reboot, as it clears the other checks. The metric `syslog_health_monitor_gpu_stop_channel_timeout_errors` counts the lines per node.
+
+The check is off by default. Add it to `enabledChecks` to enable it.
 
 ## XID Analyzer Sidecar
 
