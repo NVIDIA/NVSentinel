@@ -26,11 +26,12 @@ spec:
   ingress:
     # Only the janitor controller calls this service. Without a source selector any
     # pod in the cluster can reach the port, and the service reboots and terminates
-    # nodes. A podSelector alone selects pods in this policy's own namespace.
+    # nodes. A podSelector alone selects pods in this policy's own namespace. The
+    # janitor chart puts the component label on its pods whatever nameOverride is.
     - from:
         - podSelector:
             matchLabels:
-              {{- toYaml .Values.janitorPodLabels | nindent 14 }}
+              app.kubernetes.io/component: janitor
               app.kubernetes.io/instance: {{ .Release.Name }}
       ports:
         - port: {{ .Values.service.port | default 50051 }}

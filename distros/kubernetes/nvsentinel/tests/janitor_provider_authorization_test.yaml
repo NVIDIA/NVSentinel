@@ -266,19 +266,6 @@ tests:
       - notExists:
           path: spec.ingress[0].from[1]
 
-  - it: selects the janitor pods by the labels in janitorPodLabels
-    template: charts/janitor-provider/templates/networkpolicy.yaml
-    documentIndex: 0
-    set:
-      janitor-provider.janitorPodLabels:
-        app.kubernetes.io/component: custom-janitor
-    asserts:
-      - equal:
-          path: spec.ingress[0].from[0].podSelector.matchLabels
-          value:
-            app.kubernetes.io/component: custom-janitor
-            app.kubernetes.io/instance: nvsentinel
-
   # The policy selects the janitor by a label that does not depend on nameOverride,
   # so an existing release that sets it keeps reaching the provider with no change.
   # The label must be on the pods the janitor actually runs as, and absent from

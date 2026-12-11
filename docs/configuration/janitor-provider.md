@@ -80,8 +80,6 @@ janitor-provider:
       - "nvsentinel-csp-provider"
     allowedUsernames: []
   janitorServiceAccountName: "janitor"
-  janitorPodLabels:
-    app.kubernetes.io/component: janitor
 ```
 
 ### enabled
@@ -110,11 +108,11 @@ This must match the Janitor chart: `janitor.serviceAccount.name` when you set it
 
 The chart refuses to render when this is `default`, which would allow every pod in the namespace that does not name a ServiceAccount.
 
-### janitorPodLabels
+### Network access
 
-Labels of the Janitor controller's pods. The service-port NetworkPolicy admits only pods with these labels, plus the release's `app.kubernetes.io/instance` label, in the same namespace. A pod in another namespace cannot reach the port. The Janitor chart sets `app.kubernetes.io/component: janitor` on its pods whatever `janitor.nameOverride` is, so the default needs no change for the bundled Janitor. NetworkPolicy is enforced only when your CNI supports it, so the ServiceAccount allowlist is the control that does not depend on the network.
+The service-port NetworkPolicy admits only the Janitor's pods, which carry the `app.kubernetes.io/component: janitor` label and the release's `app.kubernetes.io/instance` label, in the same namespace. A pod in another namespace cannot reach the port. The Janitor chart sets the component label whatever `janitor.nameOverride` is. NetworkPolicy is enforced only when your CNI supports it, so the ServiceAccount allowlist is the control that does not depend on the network.
 
-If a Janitor that this chart does not ship calls the provider, list its ServiceAccount in `allowedUsernames` and admit its pods with your own NetworkPolicy, because `janitorPodLabels` only describes the bundled Janitor's pods.
+If a Janitor that this chart does not ship calls the provider, list its ServiceAccount in `allowedUsernames` and admit its pods with your own NetworkPolicy. NetworkPolicies add up, so yours widens access without changing this chart's.
 
 ## Cloud Provider Selection
 
