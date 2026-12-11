@@ -90,7 +90,7 @@ fault-remediation:
 
 ### Configuration Options
 
-- **Dry Run**: Tests the creation of maintenance CRs, but does not create them
+- **Dry Run**: Tests the creation of maintenance CRs, but does not create them. Fault Remediation does not set the `dgxc.nvidia.com/nvsentinel-state` label. It logs `Not setting node state label in dry run` with the value that it would set. A label written outside dry run stays on the node when a dry-run remediation ends. Fault Remediation still removes its values of the label when the quarantine is cancelled or ends
 - **Maintenance CRD**: Defines the custom resource to create (apiGroup, version, kind, namespace)
 - **Template**: Go template that generates the maintenance CRs
 - **Log Collection**: Optional collection of diagnostic logs before remediation (syslog, GPU logs, driver information)

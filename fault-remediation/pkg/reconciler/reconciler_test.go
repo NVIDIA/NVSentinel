@@ -104,6 +104,12 @@ func (m *MockK8sClient) CreateMaintenanceResource(ctx context.Context, healthEve
 	return m.createMaintenanceResourceFn(ctx, healthEventData, groupConfig)
 }
 
+// RequestName returns the name that the shipped templates render.
+func (m *MockK8sClient) RequestName(_ context.Context, healthEvent *protos.HealthEvent, healthEventID string,
+	_ *common.EquivalenceGroupConfig) (string, error) {
+	return "maintenance-" + healthEvent.GetNodeName() + "-" + healthEventID, nil
+}
+
 func (m *MockK8sClient) RunLogCollectorJob(ctx context.Context, nodeName string, eventId string) (ctrl.Result, error) {
 	return m.runLogCollectorJobFn(ctx, nodeName)
 }

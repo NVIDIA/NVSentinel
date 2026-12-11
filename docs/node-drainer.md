@@ -85,7 +85,7 @@ Node Drainer supports three eviction modes for different workload types:
 
 ### Configuration Options
 
-- **Dry Run**: Test drain behavior without evicting pods
+- **Dry Run**: Test drain behavior without evicting pods. Node Drainer sends evictions, deletions and custom drain CRs as dry-run requests, and does not set the `dgxc.nvidia.com/nvsentinel-state` label. It logs `Not setting node state label in dry run` with the value that it would set. A label written outside dry run stays on the node when a dry-run drain succeeds, fails or stops. Node Drainer still removes the label when the quarantine is cancelled or ends
 - **Eviction Timeout**: How long to wait for individual pod eviction (in seconds)
 - **System Namespaces**: Regex pattern for namespaces to skip (system pods)
 - **Delete Timeout**: Minutes to wait before force deleting pods
