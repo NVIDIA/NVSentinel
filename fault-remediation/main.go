@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/go-logr/logr"
@@ -277,6 +278,11 @@ func initializeAndWatch(
 		}
 	}
 
+	// Kubernetes mode has no watcher, so SetWatcher above changed nothing.
+	if components.NodeStore != nil {
+		return cleanup, runNodeStore(ctx, mgr, components, readinessChecker)
+	}
+
 	watcherDone, setupErr := reconciler.SetupWithManager(ctx, mgr)
 	if setupErr != nil {
 		return cleanup, fmt.Errorf("SetupWithManager failed: %w", setupErr)
@@ -296,6 +302,43 @@ func initializeAndWatch(
 
 		return cleanup, nil
 	}
+}
+
+// runNodeStore runs fault-remediation in Kubernetes mode (ADR-067) until ctx ends. Every replica watches the NodeHealth
+// objects and reports ready, so a rollout does not wait for the lease. The manager runs the loop only on the leader,
+// and a loop error stops the manager, so the process exits.
+func runNodeStore(
+	ctx context.Context,
+	mgr ctrl.Manager,
+	components *initializer.Components,
+	readinessChecker *server.DatastoreReadinessChecker,
+) error {
+	run, err := components.FaultRemediationReconciler.WatchNodeStore(ctx, components.NodeStore, crmetrics.Registry)
+	if err != nil {
+		return err
+	}
+
+	if readinessChecker != nil {
+		readinessChecker.SetLagProvider(nodeStoreReady{})
+	}
+
+	if err := mgr.Add(manager.RunnableFunc(run)); err != nil {
+		return fmt.Errorf("failed to add the NodeStore loop to the manager: %w", err)
+	}
+
+	slog.InfoContext(ctx, "Kubernetes mode keeps no resume token, so it does not read resume-control")
+
+	<-ctx.Done()
+
+	return nil
+}
+
+// nodeStoreReady is the readiness of Kubernetes mode. runNodeStore sets it after the NodeHealth cache syncs.
+type nodeStoreReady struct{}
+
+// LagState returns zero times, because a watch of NodeHealth objects has no lag to report.
+func (nodeStoreReady) LagState() (lastEmptyBatch, lastEventRead time.Time) {
+	return time.Time{}, time.Time{}
 }
 
 func parseFlags() {
