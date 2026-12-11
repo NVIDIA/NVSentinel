@@ -2,6 +2,34 @@
 
 Status: Proposed (tracking issue [#2359](https://github.com/NVIDIA/NVSentinel/issues/2359)). Supersedes the [Escalation ladder](070-vendor-neutral-core.md#escalation-ladder) section of ADR-070, and answers its open question [Who owns the escalation ladder?](070-vendor-neutral-core.md#who-owns-the-escalation-ladder).
 
+## Table of Contents
+
+1. [Context](#context)
+   - [How a fault is repaired today](#how-a-fault-is-repaired-today)
+   - [Constraints](#constraints)
+   - [Possible designs](#possible-designs)
+2. [Decision](#decision)
+   - [What the operator configures](#what-the-operator-configures)
+   - [What happens when a repair fails](#what-happens-when-a-repair-fails)
+3. [Implementation](#implementation)
+   - [Profiles](#profiles)
+   - [Selecting a profile](#selecting-a-profile)
+   - [Detecting the three signals](#detecting-the-three-signals)
+   - [Starting the next tier](#starting-the-next-tier)
+   - [State and watches](#state-and-watches)
+   - [Clearing](#clearing)
+   - [Changes in other components](#changes-in-other-components)
+   - [Backwards compatibility](#backwards-compatibility)
+4. [Rationale](#rationale)
+5. [Consequences](#consequences)
+   - [Positive](#positive)
+   - [Negative](#negative)
+   - [Mitigations](#mitigations)
+6. [Alternatives Considered](#alternatives-considered)
+   - [The profile name in a new `HealthEvent` field](#the-profile-name-in-a-new-healthevent-field)
+7. [Notes](#notes)
+8. [References](#references)
+
 ## Context
 
 A health event names one action. When that action does not fix the fault, NVSentinel has no next repair to try. Operators want an ordered set of repairs instead, for example a GPU reset, then a power cycle, then a support ticket ([#2359](https://github.com/NVIDIA/NVSentinel/issues/2359)). This ADR calls each repair in that order a tier.
