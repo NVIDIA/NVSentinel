@@ -71,11 +71,11 @@ Any design must answer these questions. Each answer is a constraint on the desig
 Every design can meet constraints 6 to 9, so the table leaves them out.
 
 - **A**: the health event carries the list of repairs, and fault-remediation moves to the next repair when one fails. The next repair runs without its own drain, so a power cycle can run when only one GPU was drained. The monitor also sets the list, so the operator cannot change the policy in one place.
-- **B** changes three modules and the event status schema. fault-quarantine would need the CR and validation results, which it does not track, and the event status is not kept in Kubernetes mode.
-- **C** reads the event store, which Kubernetes mode does not have, and the store does not hold CR or validation results.
-- **D** leaves installs without an external system with no escalation. It stays supported as the last tier of a profile.
-- **E** meets the constraints, but it makes fault-remediation feed its own input. fault-remediation does not watch ValidationRequests or Nodes over time, and it would need its own publisher, token and allowlist entry.
-- **F** puts escalation next to the MaintenanceRequest and ValidationRequest controllers. lifecycle-manager already publishes health events, owns ValidationRequests, and watches Nodes.
+- **B**: fault-quarantine picks the next repair when it quarantines the node, before the drain, and writes it in the event status. fault-quarantine does not see CR or validation results, so it cannot tell that a repair failed. In Kubernetes mode, NodeHealth keeps no status for each event, only one section for each module, with no field for the next repair.
+- **C**: a health-events-analyzer rule sees the repeated fault in the event store and publishes an event with the next repair. The store does not hold CR or validation results, so the rule can only count repeats. Kubernetes mode has no event store, and the analyzer does not run there.
+- **D**: NVSentinel hands the node to an external system through an ExternalRemediationRequest, and that system decides the next repair. Installs without such a system get no escalation. A profile can still use it as its last tier.
+- **E**: when a repair fails, fault-remediation publishes a new health event with the next repair. It meets the constraints, but fault-remediation would then feed its own input. It would also need new watches on ValidationRequests and Nodes, and its own publisher, token and allowlist entry.
+- **F**: a controller in lifecycle-manager watches for the three signals and publishes a new health event with the next repair. lifecycle-manager already publishes health events, owns ValidationRequests and watches Nodes, so the controller reuses what is already there.
 
 ## Decision
 
