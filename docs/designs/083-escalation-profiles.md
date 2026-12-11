@@ -72,17 +72,13 @@ flowchart LR
 
 ### Constraints
 
-Any design must answer these questions. Each answer is a constraint on the design.
+Any design must answer these questions:
 
 1. **Does each tier go through quarantine, drain and remediation again?** Yes. A full-node repair must not run after the partial drain of a device repair. fault-remediation already rejects a CR whose repair reaches beyond the drain.
 2. **Who owns the policy?** The operator. The monitor reports the fault, and the operator decides how to repair it. The order of repairs can differ by node group, for example a power cycle on bare metal and a VM replacement on a VM, and the monitor does not know the node group. The operator must be able to change the order in one place, without changing monitors. A protobuf field can never be removed, so policy must not go into the schema.
 3. **What moves a fault to the next tier?** The three signals. The CR result and the validation result are definitive. The other signal, the monitor still reporting the fault a set time after the CR succeeded, is only a fallback, because a monitor can be slow to report a device healthy.
 4. **What can the design rely on?** Only the core. janitor is a plugin, CR kinds are configurable, and an external orchestrator ([ADR-040](040-external-remediation-request.md)) is optional. The design can rely only on the CR condition that fault-remediation already reads.
 5. **Does it work in Kubernetes mode?** Yes. With the datastore of [ADR-067](067-nodehealth-remediation-without-a-database.md), there is no event store to query, and the health-events-analyzer does not run. State must live on the Node.
-6. **How do modules coordinate?** Through shared state, never by calling each other. They read and write health events in the event store, or NodeHealth in Kubernetes mode, Node annotations and conditions, and custom resources such as maintenance CRs and ValidationRequests.
-7. **Does it scale to large fleets?** It must. Watches use informers, with no polling and no API calls in a loop.
-8. **How many nodes can it disrupt at once?** A bounded number. The fault-quarantine circuit breaker counts nodes that it cordons. An escalation runs on a node that is already cordoned, so the breaker does not limit it, and the design needs its own limit.
-9. **What changes for installs that do not use it?** Nothing. It is off by default.
 
 ### Possible designs
 
@@ -94,8 +90,6 @@ Any design must answer these questions. Each answer is a constraint on the desig
 | D. Only an external orchestrator, through ExternalRemediationRequest | ✓ | ✓ | ✓ | ✗ | ✓ |
 | E. fault-remediation publishes the next tier as a new event | ✓ | ✓ | ✓ | ✓ | ✓ |
 | F. A controller in lifecycle-manager publishes the next tier as a new event | ✓ | ✓ | ✓ | ✓ | ✓ |
-
-Every design can meet constraints 6 to 9, so the table leaves them out.
 
 - **A**: the health event carries the list of repairs, and fault-remediation moves to the next repair when one fails. The next repair runs without its own drain, so a power cycle can run when only one GPU was drained. The monitor also sets the list, so the operator cannot change the policy in one place.
 - **B**: fault-quarantine picks the next repair when it quarantines the node, and writes it in the event status. node-drainer and fault-remediation then read the action from that status instead of from the event. fault-quarantine does not see CR or validation results, so it cannot tell that a repair failed.
@@ -245,7 +239,7 @@ fault-quarantine keys each annotation entry by agent, check, entity and other fi
 
 **Several faults on one node.** The controller tracks each fault on its own. If two faults reach a full-node tier, fault-remediation holds the second event while a CR of the same equivalence group runs, and the result of that CR closes it. janitor also takes a per-node lock for each reboot, terminate and GPU reset. CRs of different equivalence groups that a CR controller other than janitor handles can still run at once, as they can today.
 
-**A limit for the fleet.** `maxConcurrentNodes` limits how many nodes can be in a tier after the first. At the limit, the controller waits and increments a metric. Handoff tiers do not count.
+**A limit for the fleet.** The fault-quarantine circuit breaker counts only nodes that it cordons, and an escalation runs on a node that is already cordoned. So `maxConcurrentNodes` limits how many nodes can be in a tier after the first. At the limit, the controller waits and increments a metric. Handoff tiers do not count.
 
 **Node claim.** Before it publishes, the controller takes the per-node claim lease that the MaintenanceRequest and ValidationRequest controllers share. Planned maintenance wins.
 
