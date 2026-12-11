@@ -244,18 +244,28 @@ func TestAPIClient_CredentialsRejected_ReturnsUnauthenticated(t *testing.T) {
 
 func TestAPIClient_TokenRejectedNearDeadline_SendsNoSecondAction(t *testing.T) {
 	server, client := newFakeServer(t)
-	server.rejectToken = "token-1"
-	server.tokenDelay = 500 * time.Millisecond
 
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	_, _, err := client.NodeStatus(context.Background(), testClusterID, testVMID)
+	require.NoError(t, err)
+
+	server.mu.Lock()
+	server.rejectToken = "token-1"
+	server.tokenDelay = 600 * time.Millisecond
+	server.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 
-	err := client.NodeAction(ctx, testClusterID, testVMID, actionForceShutdown)
+	err = client.NodeAction(ctx, testClusterID, testVMID, actionForceShutdown)
 
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Equal(t, codes.Unavailable, errorCode(err))
+
+	server.mu.Lock()
+	defer server.mu.Unlock()
+
 	assert.Empty(t, server.actions)
-	assert.Equal(t, []string{"Bearer token-1"}, server.authorizations)
+	assert.Equal(t, []string{"Bearer token-1", "Bearer token-1"}, server.authorizations)
 }
 
 func TestAPIClient_Unreachable_ReturnsUnavailable(t *testing.T) {
