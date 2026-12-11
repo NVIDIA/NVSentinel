@@ -84,6 +84,10 @@ username TokenReview reports.
 {{- if not (regexMatch "^system:serviceaccount:[a-z0-9]([-a-z0-9]*[a-z0-9])?:[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" .) -}}
 {{- fail (printf "janitor-provider.auth.allowedUsernames entry %q is not a canonical Kubernetes username; want \"system:serviceaccount:<namespace>:<name>\". The namespace must be a DNS-1123 label and the name a DNS-1123 subdomain, so stray whitespace or capitals are refused rather than trimmed: an entry that does not match exactly can never equal the username TokenReview reports" .) -}}
 {{- end -}}
+{{- /* Same reason as janitorServiceAccountName above: "default" is every pod that names no ServiceAccount. */ -}}
+{{- if eq (splitList ":" . | last) "default" -}}
+{{- fail (printf "janitor-provider.auth.allowedUsernames entry %q names a \"default\" ServiceAccount, which every pod in that namespace that does not name a ServiceAccount runs as. Allow a dedicated ServiceAccount instead" .) -}}
+{{- end -}}
 {{- $names = append $names . -}}
 {{- end -}}
 {{- $names | uniq | join "," -}}

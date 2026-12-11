@@ -98,7 +98,7 @@ A valid token for this audience does not authorize a caller. Any pod can project
 
 Additional callers allowed to use the service, as canonical Kubernetes usernames: `system:serviceaccount:<namespace>:<name>`. The Janitor controller is always allowed, so list only a Janitor that this chart does not ship. The default is an empty list.
 
-Each entry must match the username that TokenReview reports exactly. The chart refuses an entry that is not canonical, such as one with a capital letter or stray whitespace, because an entry that does not match exactly can never equal a real username. Every entry lets that ServiceAccount reboot and terminate any node, so add as few as possible.
+Each entry must match the username that TokenReview reports exactly. The chart refuses an entry that is not canonical, such as one with a capital letter or stray whitespace, because an entry that does not match exactly can never equal a real username. It also refuses an entry that names a `default` ServiceAccount, because every pod in that namespace that does not name a ServiceAccount runs as it. Every entry lets that ServiceAccount reboot and terminate any node, so add as few as possible.
 
 ### janitorServiceAccountName
 

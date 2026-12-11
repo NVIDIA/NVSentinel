@@ -133,6 +133,27 @@ tests:
       - failedTemplate:
           errorPattern: not a canonical Kubernetes username
 
+  - it: refuses a caller that names a default ServiceAccount
+    template: charts/janitor-provider/templates/deployment.yaml
+    set:
+      janitor-provider.auth.allowedUsernames:
+        - system:serviceaccount:tenant:default
+    asserts:
+      - failedTemplate:
+          errorPattern: names a "default" ServiceAccount
+
+  - it: allows a ServiceAccount whose name only contains default
+    template: charts/janitor-provider/templates/deployment.yaml
+    set:
+      janitor-provider.auth.allowedUsernames:
+        - system:serviceaccount:tenant:default-tool
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AUTH_ALLOWED_SERVICE_ACCOUNTS
+            value: system:serviceaccount:nvsentinel:janitor,system:serviceaccount:tenant:default-tool
+
   - it: refuses a caller with a capital letter
     template: charts/janitor-provider/templates/deployment.yaml
     set:
