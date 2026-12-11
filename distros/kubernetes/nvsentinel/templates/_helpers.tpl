@@ -313,6 +313,27 @@ false
 {{- end -}}
 
 {{/*
+Secret with the PostgreSQL client certificate in tls.crt and tls.key, and the
+CA that verifies the server in ca.crt. Every datastore client mounts it.
+global.datastore.auth.clientCertSecretName names the user's Secret, the same
+value as for MongoDB x509 authentication. Without it, the chart creates
+postgresql-client-cert with cert-manager.
+*/}}
+{{- define "nvsentinel.datastore.postgresClientCertSecretName" -}}
+{{- (((.Values.global).datastore).auth).clientCertSecretName | default "postgresql-client-cert" -}}
+{{- end -}}
+
+{{/*
+"true" when the chart creates the PostgreSQL certificates with cert-manager:
+client certificate authentication without a user-supplied client Secret.
+*/}}
+{{- define "nvsentinel.datastore.postgresCertManager" -}}
+{{- if and (eq (include "nvsentinel.datastore.postgresClientCertEnabled" .) "true") (not (((.Values.global).datastore).auth).clientCertSecretName) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/*
 Returns the effective MongoDB cert mount path for a pod.
 - Returns .Values.clientCertMountPath if explicitly set (covers x509 client-cert and CA-only modes).
 - Returns /etc/ssl/mongo-ca only for external MongoDB SCRAM + custom CA (caSecretName set,
@@ -896,7 +917,7 @@ explicit value, else the chart's derived path (empty when there is none).
 {{- if eq (include "nvsentinel.platformConnector.pgClientCert" .) "true" -}}
 - name: postgresql-client-cert-original
   secret:
-    secretName: postgresql-client-cert
+    secretName: {{ include "nvsentinel.datastore.postgresClientCertSecretName" . | quote }}
     optional: false
 - name: client-certs-fixed
   emptyDir: {}
