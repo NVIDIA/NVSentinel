@@ -77,7 +77,7 @@ tests:
       - hasDocuments:
           count: 0
 
-  # The check re-implements the janitor chart's naming. Pin it to what the janitor
+  # The check calls the janitor chart's own helper. Pin it to what the janitor
   # chart really renders, in the cases where the name is generated.
   - it: matches the janitor chart when the generated name includes the release
     set:
@@ -109,6 +109,17 @@ tests:
           path: spec.template.spec.serviceAccountName
           value: custom-janitor
         template: charts/janitor/templates/deployment.yaml
+
+  # A null create is falsy in the janitor chart, so the janitor runs as the
+  # namespace's default ServiceAccount. The check follows the chart's own helper
+  # and refuses it instead of assuming the generated name.
+  - it: follows the janitor chart when serviceAccount.create is null
+    template: templates/janitor-provider-validation.yaml
+    set:
+      janitor.serviceAccount.create: null
+    asserts:
+      - failedTemplate:
+          errorPattern: 'janitor runs as ServiceAccount "default"'
 
   - it: checks nothing when authentication is disabled
     template: templates/janitor-provider-validation.yaml

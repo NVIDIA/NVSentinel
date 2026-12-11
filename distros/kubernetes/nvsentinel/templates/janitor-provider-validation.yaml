@@ -18,32 +18,13 @@
 # the janitor actually runs as, and subcharts cannot read each other's values, so
 # a mismatch would render cleanly and then have every call rejected with
 # PermissionDenied. It is checked here instead, using the janitor chart's own
-# naming rules. The janitor is also accepted when its username is listed in
+# janitor.serviceAccountName helper. The janitor is also accepted when its username is listed in
 # janitor-provider.auth.allowedUsernames.
 {{- $global := .Values.global | default dict }}
-{{- $janitor := .Values.janitor | default dict }}
 {{- $provider := index .Values "janitor-provider" | default dict }}
 {{- if and ($global.janitor | default dict).enabled ($global.janitorProvider | default dict).enabled ($provider.auth | default dict).enabled }}
-{{- $sa := $janitor.serviceAccount | default dict }}
-{{- /* The janitor chart's "janitor.fullname". */}}
-{{- $fullname := "" }}
-{{- if $janitor.fullnameOverride }}
-{{- $fullname = $janitor.fullnameOverride | trunc 63 | trimSuffix "-" }}
-{{- else }}
-{{- $name := $janitor.nameOverride | default "janitor" }}
-{{- if contains $name .Release.Name }}
-{{- $fullname = .Release.Name | trunc 63 | trimSuffix "-" }}
-{{- else }}
-{{- $fullname = printf "%s-%s" .Release.Name $name | trunc 63 | trimSuffix "-" }}
-{{- end }}
-{{- end }}
-{{- /* The janitor chart's "janitor.serviceAccountName". */}}
-{{- $janitorSA := "" }}
-{{- if (hasKey $sa "create" | ternary $sa.create true) }}
-{{- $janitorSA = $sa.name | default $fullname }}
-{{- else }}
-{{- $janitorSA = $sa.name | default "default" }}
-{{- end }}
+{{- /* The janitor chart's own helper, so the two cannot drift apart. */}}
+{{- $janitorSA := include "janitor.serviceAccountName" (index .Subcharts "janitor") }}
 {{- $janitorUser := printf "system:serviceaccount:%s:%s" .Release.Namespace $janitorSA }}
 {{- $configured := $provider.janitorServiceAccountName | default "" }}
 {{- if and (ne $janitorSA $configured) (not (has $janitorUser ($provider.auth.allowedUsernames | default list))) }}
