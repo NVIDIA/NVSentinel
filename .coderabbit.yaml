@@ -36,6 +36,8 @@ reviews:
 
   auto_review:
     enabled: true
+    # Review draft PRs too, so feedback comes before the PR is marked ready.
+    drafts: true
 
 # Review against the conventions this repo actually documents, so guidance
 # comes from AGENTS.md rather than generic best practice.

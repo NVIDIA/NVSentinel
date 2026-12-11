@@ -237,6 +237,9 @@ global:
   #     existingSecret: ""
   #     # For x509: name of a Kubernetes Secret containing the client certificate.
   #     # Secret must have keys: tls.crt, tls.key, ca.crt.
+  #     # PostgreSQL client certificate authentication uses this Secret too. Then
+  #     # the chart creates no cert-manager objects for PostgreSQL; see
+  #     # docs/configuration/postgresql-store.md#certificates.
   #     clientCertSecretName: ""
   #     # For x509: Subject DN of the application user certificate.
   #     # Defaults to the NVIDIA internal DN if not set.

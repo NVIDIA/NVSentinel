@@ -105,8 +105,10 @@ func NewClient(
 	}, nil
 }
 
-// CreateDrainCR renders the drain CR for the event and creates it, returning its name.
-func (c *Client) CreateDrainCR(ctx context.Context, data TemplateData) (string, error) {
+// CreateDrainCR renders the drain CR for the event and creates it, returning its name. The CR gets owners as its owner
+// references; database mode passes none.
+func (c *Client) CreateDrainCR(ctx context.Context, data TemplateData,
+	owners ...metav1.OwnerReference) (string, error) {
 	var buf bytes.Buffer
 	if err := c.template.Execute(&buf, data); err != nil {
 		return "", fmt.Errorf("failed to execute template: %w", err)
@@ -133,6 +135,10 @@ func (c *Client) CreateDrainCR(ctx context.Context, data TemplateData) (string, 
 
 	labels[NodeNameLabelKey] = data.HealthEvent.NodeName
 	cr.SetLabels(labels)
+
+	if len(owners) > 0 {
+		cr.SetOwnerReferences(owners)
+	}
 
 	gvk := schema.GroupVersionKind{
 		Group:   c.config.ApiGroup,
