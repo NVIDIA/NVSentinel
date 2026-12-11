@@ -37,7 +37,8 @@
 // starts a session. So if the second read returns a Quarantined event newer than the start,
 // a new session started between the two reads, and Find returns the events from the newest
 // Quarantined event on. If a session ends between the two reads and no new one starts, Find
-// can return the session that just ended.
+// can return the session that just ended. If the new session also has no Quarantined status,
+// Find can return the events of both sessions as one session.
 //
 // A cancel of a session without a Quarantined status can mark no event Cancelled. The
 // AlreadyQuarantined events of that session then stay in the datastore, and Find returns
