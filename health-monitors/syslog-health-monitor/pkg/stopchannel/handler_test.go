@@ -56,6 +56,15 @@ func counterValue(t *testing.T, node string) float64 {
 	return 0
 }
 
+// freshCounter removes the node's series before and after the test, so the test also passes when
+// it repeats in one process (go test -count=N): the counter lives in the default registry.
+func freshCounter(t *testing.T, node string) {
+	t.Helper()
+
+	stopChannelTimeoutCounterMetric.DeleteLabelValues(node)
+	t.Cleanup(func() { stopChannelTimeoutCounterMetric.DeleteLabelValues(node) })
+}
+
 func newTestHandler(nodeName string) *Handler {
 	return NewHandler(nodeName, "syslog-health-monitor", "GPU", "SysLogsGPUStopChannelTimeout",
 		pb.ProcessingStrategy_EXECUTE_REMEDIATION)
@@ -147,6 +156,8 @@ func TestProcessLine_IgnoresOtherLines(t *testing.T) {
 		"NVRM: Xid (PCI:0000:b3:00): 109, pid=1234, name=python, Ch 00000008, errorString CTX SWITCH TIMEOUT",
 	}
 
+	freshCounter(t, "node-c")
+
 	h := newTestHandler("node-c")
 
 	for _, line := range lines {
@@ -160,6 +171,8 @@ func TestProcessLine_IgnoresOtherLines(t *testing.T) {
 }
 
 func TestProcessLine_ReportsEveryOccurrence(t *testing.T) {
+	freshCounter(t, "node-d")
+
 	h := newTestHandler("node-d")
 
 	for range 3 {
@@ -172,6 +185,8 @@ func TestProcessLine_ReportsEveryOccurrence(t *testing.T) {
 }
 
 func TestPreInitialize(t *testing.T) {
+	freshCounter(t, "node-e")
+
 	PreInitialize("node-e")
 	PreInitialize("node-e")
 
