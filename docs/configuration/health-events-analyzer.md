@@ -226,6 +226,8 @@ This table summarises each flag, the XID or event type that it covers, and the r
 | `enableRepeatedNICDriverErrorRule` | RepeatedNICDriverError | `CONTACT_SUPPORT` | Non-fatal NIC driver kernel-log pattern (for example, TX/RX timeout or NAPI lockup) three or more times on the same node within 1 hour |
 | `enableRepeatedNICDegradationRule` | RepeatedNICDegradation | `CONTACT_SUPPORT` | Non-fatal NIC counter degradation three or more times on the same NIC port within 1 hour |
 
+With PostgreSQL, the analyzer cannot run the rules' pipelines, so a built-in XID burst detector takes the place of `RepeatedXIDErrorOnSameGPU`. It follows that rule's configuration: `enableRepeatedXIDErrorOnSameGPURule: false` turns it off, it reads its burst, sticky, and lookback windows and its burst threshold from the rule's stages, and it counts only the events that the rule's `when` expression selects. Without a rule of that name (or of its earlier name, `RepeatedXidError`), the detector is off. It publishes its events with the check name `RepeatedXidError`.
+
 ## Rule Configuration
 
 ### Rule Structure

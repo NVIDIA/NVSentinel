@@ -135,3 +135,46 @@ func TestParseXidConfigFromPipeline_LastStickyTimestampLeavesBurstWindowAlone(t 
 	reordered := ParseXidConfigFromPipeline([]string{burstIDStage, lastStickyTimestampStage, stickyStageBound30})
 	assert.Equal(t, cfg, reordered)
 }
+
+// The lookback and the threshold have two shapes each: the shipped rule nests the lookback bound
+// in $expr.$and and compares $count under $expr, while older configs put the bound directly under
+// $expr and the threshold under count. Both must parse. None of the values below is a default.
+func TestParseXidConfigFromPipeline_LookbackAndThresholdShapes(t *testing.T) {
+	cases := []struct {
+		name      string
+		lookback  string
+		threshold string
+	}{
+		{
+			name: "shipped rule shapes",
+			lookback: `{"$match": {"$expr": {"$and": [
+				{"$gte": ["$healthevent.generatedtimestamp.seconds",
+					{"$subtract": ["this.healthevent.generatedtimestamp.seconds", 120]}]},
+				{"$lte": ["$healthevent.generatedtimestamp.seconds", "this.healthevent.generatedtimestamp.seconds"]}
+			]}}}`,
+			threshold: `{"$match": {"$expr": {"$gte": ["$count", 2]}}}`,
+		},
+		{
+			name: "older shapes",
+			lookback: `{"$match": {"$expr": {"$gte": ["$healthevent.generatedtimestamp.seconds",
+				{"$subtract": ["this.healthevent.generatedtimestamp.seconds", 120]}]}}}`,
+			threshold: `{"$match": {"count": {"$gte": 2}}}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := ParseXidConfigFromPipeline([]string{tc.lookback, tc.threshold})
+
+			assert.Equal(t, 120*time.Second, cfg.LookbackWindow)
+			assert.Equal(t, 2, cfg.BurstThreshold)
+		})
+	}
+}
+
+// A $gte on another field under $expr is not the threshold.
+func TestParseXidConfigFromPipeline_ExprGteOnAnotherFieldIsNotTheThreshold(t *testing.T) {
+	cfg := ParseXidConfigFromPipeline([]string{`{"$match": {"$expr": {"$gte": ["$targetXidCount", 2]}}}`})
+
+	assert.Equal(t, DefaultXidBurstDetectorConfig().BurstThreshold, cfg.BurstThreshold)
+}

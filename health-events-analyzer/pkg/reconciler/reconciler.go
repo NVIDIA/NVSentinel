@@ -81,8 +81,19 @@ type Reconciler struct {
 	databaseClient    client.DatabaseClient // MongoDB-specific client for aggregation
 	eventProcessor    client.EventProcessor
 	xidDetector       *analyzer.XidBurstDetector // PostgreSQL-specific XID burst detection
-	useXidDetector    bool                       // True if using PostgreSQL
+	useXidDetector    bool                       // True on PostgreSQL while the detector's rule is enabled
+	// xidRule is the rule the detector stands in for. Its when expression selects the events
+	// the detector counts, as it selects the events the rule's pipeline counts on MongoDB.
+	xidRule config.HealthEventsAnalyzerRule
 }
+
+// xidDetectorRuleName is the shipped rule that the XID burst detector runs in place of on
+// PostgreSQL, where the rule's pipeline cannot run.
+const xidDetectorRuleName = "RepeatedXIDErrorOnSameGPU"
+
+// legacyXidDetectorRuleName is the rule's name before the chart renamed it. A custom config may
+// still use it, so the detector falls back to it.
+const legacyXidDetectorRuleName = "RepeatedXidError"
 
 func NewReconciler(cfg HealthEventsAnalyzerReconcilerConfig) *Reconciler {
 	return &Reconciler{
@@ -131,14 +142,8 @@ func (r *Reconciler) Start(ctx context.Context) error {
 
 	r.datastore = ds
 
-	// Check if using PostgreSQL and enable XID burst detector
 	if ds.Provider() == datastore.ProviderPostgreSQL {
-		slog.DebugContext(ctx, "PostgreSQL detected - enabling Go-based XID burst detection")
-
-		// Extract XID burst detector config from the RepeatedXidError rule's pipeline
-		xidConfig := r.extractXidDetectorConfig()
-		r.xidDetector = analyzer.NewXidBurstDetectorWithConfig(xidConfig)
-		r.useXidDetector = true
+		r.configureXidDetector(ctx)
 	} else {
 		slog.DebugContext(ctx, "MongoDB detected - using pipeline-based XID detection")
 
@@ -363,8 +368,9 @@ func (r *Reconciler) handleXidDetector(ctx context.Context, event *datamodels.He
 			"node", event.HealthEvent.NodeName)
 	}
 
-	// Check for GPU XID errors and detect burst patterns
-	if r.shouldProcessXidEvent(event.HealthEvent) {
+	// Check for GPU XID errors and detect burst patterns. The rule's when expression excludes
+	// the XIDs that the rule's pipeline excludes, so the detector counts the same events.
+	if r.shouldProcessXidEvent(event.HealthEvent) && r.xidRuleApplies(ctx, event.HealthEvent) {
 		published, err := r.processXidBurstDetection(ctx, event.HealthEvent)
 		if err != nil {
 			slog.ErrorContext(ctx, "Error processing XID burst detection", "error", err)
@@ -740,6 +746,21 @@ func (r *Reconciler) shouldProcessXidEvent(event *protos.HealthEvent) bool {
 		event.Agent != agentName // Don't process our own events
 }
 
+// xidRuleApplies reports whether the detector's rule selects event. A when expression that fails
+// counts the event, as ruleApplies runs the rule's query, so a broken expression cannot hide a
+// burst. It does not update the rule metrics: processRules already reports this rule.
+func (r *Reconciler) xidRuleApplies(ctx context.Context, event *protos.HealthEvent) bool {
+	applies, err := r.xidRule.Applies(event)
+	if err != nil {
+		slog.WarnContext(ctx, "XID burst detector rule's when expression failed, counting the event anyway",
+			"rule_name", r.xidRule.Name, "error", err)
+
+		return true
+	}
+
+	return applies
+}
+
 // shouldClearXidHistory checks if a healthy GPU event should clear the XID burst history
 // This ensures that when a GPU is healthy again, we don't keep triggering RepeatedXidError
 // based on stale XID history from before the recovery
@@ -826,21 +847,46 @@ func (r *Reconciler) processXidBurstDetection(ctx context.Context, event *protos
 	return true, nil
 }
 
-// extractXidDetectorConfig extracts the XID burst detector configuration from the
-// RepeatedXidError rule's MongoDB aggregation pipeline stages.
-// This ensures the Go-based detector uses the same parameters as configured in the ConfigMap.
-func (r *Reconciler) extractXidDetectorConfig() analyzer.XidBurstDetectorConfig {
-	// Find the RepeatedXidError rule
-	for _, rule := range r.config.HealthEventsAnalyzerRules.Rules {
-		if rule.Name == "RepeatedXidError" {
-			slog.Info("Found RepeatedXidError rule, parsing pipeline for XID detector config")
+// configureXidDetector enables the XID burst detector on PostgreSQL only while the rule it stands
+// in for is configured and enabled, and takes the detector's windows from that rule's pipeline.
+// Turning the rule off with its enable flag therefore turns the detector off too.
+func (r *Reconciler) configureXidDetector(ctx context.Context) {
+	r.useXidDetector = false
 
-			return analyzer.ParseXidConfigFromPipeline(rule.Stage)
+	rule, ok := findXidDetectorRule(r.config.HealthEventsAnalyzerRules.Rules)
+	if !ok {
+		slog.WarnContext(ctx, "XID burst detector disabled: the config has no rule for it",
+			"rule_name", xidDetectorRuleName)
+
+		return
+	}
+
+	if !rule.EvaluateRule {
+		slog.InfoContext(ctx, "XID burst detector disabled: its rule is disabled", "rule_name", rule.Name)
+
+		return
+	}
+
+	xidConfig := analyzer.ParseXidConfigFromPipeline(rule.Stage)
+
+	slog.InfoContext(ctx, "PostgreSQL detected - enabling Go-based XID burst detection",
+		"rule_name", rule.Name)
+
+	r.xidRule = rule
+	r.xidDetector = analyzer.NewXidBurstDetectorWithConfig(xidConfig)
+	r.useXidDetector = true
+}
+
+// findXidDetectorRule returns the rule the XID burst detector stands in for: the shipped rule, or
+// a rule with the legacy name when the config has no rule with the shipped name.
+func findXidDetectorRule(rules []config.HealthEventsAnalyzerRule) (config.HealthEventsAnalyzerRule, bool) {
+	for _, name := range []string{xidDetectorRuleName, legacyXidDetectorRuleName} {
+		for _, rule := range rules {
+			if rule.Name == name {
+				return rule, true
+			}
 		}
 	}
 
-	// If no RepeatedXidError rule found, use defaults
-	slog.Warn("RepeatedXidError rule not found in config, using default XID detector settings")
-
-	return analyzer.DefaultXidBurstDetectorConfig()
+	return config.HealthEventsAnalyzerRule{}, false
 }

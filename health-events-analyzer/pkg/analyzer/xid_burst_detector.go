@@ -25,7 +25,7 @@ import (
 )
 
 // XidBurstDetectorConfig holds the configurable parameters for the XID burst detector.
-// These values should match the MongoDB RepeatedXidError aggregation pipeline configuration.
+// ParseXidConfigFromPipeline reads them from the RepeatedXIDErrorOnSameGPU rule's pipeline.
 type XidBurstDetectorConfig struct {
 	BurstWindow    time.Duration // Max gap within a burst (default: 10s for tests, 180s for prod)
 	StickyWindow   time.Duration // Sticky XID continuation window (default: 20s for tests, 3h for prod)
@@ -34,7 +34,7 @@ type XidBurstDetectorConfig struct {
 }
 
 // XidBurstDetector tracks GPU XID errors per (node, GPU) and detects burst patterns.
-// This implements the same logic as the MongoDB RepeatedXidError aggregation pipeline
+// This implements the same logic as the MongoDB RepeatedXIDErrorOnSameGPU aggregation pipeline
 // but in Go code, making it compatible with PostgreSQL.
 //
 // The detector identifies when the same GPU XID error code appears in multiple
@@ -90,7 +90,7 @@ type Burst struct {
 }
 
 // DefaultXidBurstDetectorConfig returns the default configuration matching production values.
-// These match the MongoDB RepeatedXidError pipeline in values.yaml.
+// These match the RepeatedXIDErrorOnSameGPU rule in the chart values.yaml.
 func DefaultXidBurstDetectorConfig() XidBurstDetectorConfig {
 	return XidBurstDetectorConfig{
 		BurstWindow:    3 * time.Minute, // 180 seconds
@@ -171,43 +171,81 @@ func parseMatchStage(stage map[string]any, cfg *XidBurstDetectorConfig) {
 	extractBurstThreshold(match, cfg)
 }
 
-// extractLookbackWindow extracts the lookback window from a $match.$expr.$gte stage
+// extractLookbackWindow extracts the lookback window from a $match.$expr stage. The bound is a
+// $gte whose second operand subtracts N seconds from the trigger's timestamp, either directly
+// under $expr or as one of the conditions of $expr.$and, which is how the shipped rule writes it.
 func extractLookbackWindow(match map[string]any, cfg *XidBurstDetectorConfig) {
 	expr, ok := match["$expr"].(map[string]any)
 	if !ok {
 		return
 	}
 
-	gte, ok := expr["$gte"].([]any)
+	conditions := []any{expr}
+	if and, ok := expr["$and"].([]any); ok {
+		conditions = append(conditions, and...)
+	}
+
+	for _, condition := range conditions {
+		if seconds, ok := lookbackSeconds(condition); ok {
+			cfg.LookbackWindow = time.Duration(seconds) * time.Second
+			slog.Debug("Parsed lookback window from pipeline", "seconds", seconds)
+
+			return
+		}
+	}
+}
+
+// lookbackSeconds returns N from {"$gte": [<field>, {"$subtract": [<trigger timestamp>, N]}]}.
+func lookbackSeconds(condition any) (float64, bool) {
+	cond, ok := condition.(map[string]any)
+	if !ok {
+		return 0, false
+	}
+
+	gte, ok := cond["$gte"].([]any)
 	if !ok || len(gte) != 2 {
-		return
+		return 0, false
 	}
 
 	subtract, ok := gte[1].(map[string]any)
 	if !ok {
-		return
+		return 0, false
 	}
 
 	sub, ok := subtract["$subtract"].([]any)
 	if !ok || len(sub) != 2 {
+		return 0, false
+	}
+
+	seconds, ok := sub[1].(float64)
+
+	return seconds, ok
+}
+
+// extractBurstThreshold extracts the burst threshold from the final $match stage, written either
+// as {"count": {"$gte": N}} or, as the shipped rule writes it, {"$expr": {"$gte": ["$count", N]}}.
+func extractBurstThreshold(match map[string]any, cfg *XidBurstDetectorConfig) {
+	if count, ok := match["count"].(map[string]any); ok {
+		if gte, ok := count["$gte"].(float64); ok {
+			cfg.BurstThreshold = int(gte)
+			slog.Debug("Parsed burst threshold from pipeline", "threshold", cfg.BurstThreshold)
+		}
+
 		return
 	}
 
-	if seconds, ok := sub[1].(float64); ok {
-		cfg.LookbackWindow = time.Duration(seconds) * time.Second
-		slog.Debug("Parsed lookback window from pipeline", "seconds", seconds)
-	}
-}
-
-// extractBurstThreshold extracts the burst threshold from a $match.count.$gte stage
-func extractBurstThreshold(match map[string]any, cfg *XidBurstDetectorConfig) {
-	count, ok := match["count"].(map[string]any)
+	expr, ok := match["$expr"].(map[string]any)
 	if !ok {
 		return
 	}
 
-	if gte, ok := count["$gte"].(float64); ok {
-		cfg.BurstThreshold = int(gte)
+	gte, ok := expr["$gte"].([]any)
+	if !ok || len(gte) != 2 || gte[0] != "$count" {
+		return
+	}
+
+	if threshold, ok := gte[1].(float64); ok {
+		cfg.BurstThreshold = int(threshold)
 		slog.Debug("Parsed burst threshold from pipeline", "threshold", cfg.BurstThreshold)
 	}
 }
