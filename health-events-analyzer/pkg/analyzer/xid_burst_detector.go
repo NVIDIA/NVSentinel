@@ -584,8 +584,9 @@ func (d *XidBurstDetector) cleanupOldEvents(history *NodeXidHistory, currentTime
 	cutoff := currentTime.Add(-d.lookbackWindow)
 	validEvents := make([]XidEvent, 0, len(history.events))
 
+	// Inclusive, like the rule's {"$gte": [<timestamp>, {"$subtract": [<trigger>, N]}]} bound.
 	for _, event := range history.events {
-		if event.timestamp.After(cutoff) {
+		if !event.timestamp.Before(cutoff) {
 			validEvents = append(validEvents, event)
 		}
 	}

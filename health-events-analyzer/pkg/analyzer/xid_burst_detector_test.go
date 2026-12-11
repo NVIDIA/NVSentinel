@@ -534,3 +534,33 @@ func TestXidBurstDetector_MixedAndDuplicateEntities_CountedOnce(t *testing.T) {
 	assert.Equal(t, 1, detector.GetBurstStats()[nodeName],
 		"aggregate count should reflect the single event")
 }
+
+// The lookback bound is inclusive, as the rule's $gte is: an event exactly lookbackWindow before
+// the incoming one still counts.
+func TestXidBurstDetector_LookbackBoundIsInclusive(t *testing.T) {
+	detector := NewXidBurstDetectorWithConfig(XidBurstDetectorConfig{
+		BurstWindow:    3 * time.Minute,
+		StickyWindow:   3 * time.Hour,
+		LookbackWindow: time.Hour,
+		BurstThreshold: 5,
+	})
+	base := time.Now().Add(-2 * time.Hour)
+
+	var (
+		fired  bool
+		bursts int
+	)
+
+	for _, offset := range []time.Duration{0, 10 * time.Minute, 20 * time.Minute, 30 * time.Minute, time.Hour} {
+		fired, bursts = detector.ProcessEvent(createXidEvent("node", "48", base.Add(offset)))
+	}
+
+	assert.Equal(t, 5, bursts)
+	assert.True(t, fired)
+
+	// One second further, the oldest event is outside the window.
+	fired, bursts = detector.ProcessEvent(createXidEvent("node", "48", base.Add(time.Hour+time.Second)))
+
+	assert.Equal(t, 4, bursts, "the event at offset 0 is past the window, and the last two share a burst")
+	assert.False(t, fired)
+}
