@@ -18,7 +18,7 @@ flowchart LR
     FR --> CRC[CR controller<br/>for example janitor]
     CRC -->|condition True / False| FR
     FR -->|fault persists after<br/>maxRemediationAttempts| Stop([remediation-failed:<br/>operator takes over])
-    FQ -.->|healthy event clears the fault,<br/>after a full drain| VR[ValidationRequest<br/>ADR-049]
+    FQ -.->|healthy event clears the fault,<br/>after a full drain| VR[ValidationRequest]
     VR -.->|Failed| Hold([node held for operator])
 ```
 
@@ -47,7 +47,7 @@ flowchart LR
 
 Any design must answer these questions. Each answer is a constraint on the design.
 
-1. **Does each tier go through quarantine, drain and remediation again?** Yes. A full-node repair must not run after the partial drain of a device repair. ADR-071's [scope check](071-device-scope-from-configuration.md#scope-check) rejects such a CR.
+1. **Does each tier go through quarantine, drain and remediation again?** Yes. A full-node repair must not run after the partial drain of a device repair. fault-remediation already rejects a CR whose repair reaches beyond the drain.
 2. **Who owns the policy?** The operator. The monitor reports the fault, and the operator decides how to repair it. The order of repairs can differ by node group, for example a power cycle on bare metal and a VM replacement on a VM, and the monitor does not know the node group. The operator must be able to change the order in one place, without changing monitors. A protobuf field can never be removed, so policy must not go into the schema.
 3. **What moves a fault to the next tier?** The three signals. The CR result and the validation result are definitive. The other signal, the monitor still reporting the fault a set time after the CR succeeded, is only a fallback, because a monitor can be slow to report a device healthy.
 4. **What can the design rely on?** Only the core. janitor is a plugin, CR kinds are configurable, and an external orchestrator ([ADR-040](040-external-remediation-request.md)) is optional. The design can rely only on the CR condition that fault-remediation already reads.
@@ -92,7 +92,7 @@ Design F. lifecycle-manager gets an escalation controller, off by default.
 2. The controller publishes a new health event with the action of the next tier. The event goes through quarantine, drain and remediation like any other, so the next repair gets its own drain and CR.
 3. A tier with `CONTACT_SUPPORT`, or with an action that creates an ExternalRemediationRequest, is the last tier. The node then stays with the operator or the external system.
 
-For a fault under a profile, a failed ValidationRequest starts the next tier, instead of holding the node for an operator as ADR-049 recommends. Other failed ValidationRequests still hold the node.
+For a fault under a profile, a failed ValidationRequest starts the next tier, instead of holding the node for an operator. This changes ADR-049 only for those faults. Other failed ValidationRequests still hold the node.
 
 ## Implementation
 
@@ -136,15 +136,21 @@ flowchart LR
 - **Timeout.** `timeout` defaults to 45 minutes. Set it longer than the monitor needs to report the device healthy after a repair. Otherwise a repair that worked still escalates.
 - **Validation tests.** A profile does not list tests. The validation rule sets of fault-quarantine already say which tests show that a fault is gone, and escalation uses the same rule sets.
 
-The chart ships the `gpu-device` profile and its rule set for the NVIDIA plugin of ADR-070.
+The chart ships the `gpu-device` profile and its rule set with the NVIDIA plugin.
 
 ### Selecting a profile
 
-The escalation rule sets use the shared rule set schema of ADR-064, with a new outcome key, `escalation`: `profile: <name>` or `stop: true`. All other fields mean the same as in node-drainer and fault-remediation. Node rules let a platform choose the ladder for each group of nodes. For example, bare-metal nodes can go from a GPU reset to a power cycle, and VM nodes to a VM replacement.
+Escalation rule sets have the same format as the rule sets of node-drainer and fault-remediation. Each one either names a profile, `escalation: {profile: gpu-device}`, or turns escalation off for the faults it matches, `escalation: {stop: true}`. A rule can match on the event, for example its action and component class, and on the node, for example bare metal or VM. So an operator can give bare-metal nodes a power cycle after a GPU reset, and VM nodes a VM replacement.
 
-The controller selects a profile at the first failure signal of a fault. It selects the profile only once. Later tiers follow the profile and tier in the controller's record, without evaluating the rule sets again. The first matching rule set, in order of `priority`, wins, and `stop: true` means no escalation. If none matches, the event's `escalationProfile` applies. An unknown profile name stops the escalation, with a log line and a metric. As in ADR-064, if a rule set before the winner cannot be evaluated, the controller tries again later.
+The controller selects a profile once, when a fault first fails:
 
-`HealthEvent` rules read the copy of the event in the controller's record. The controller copies each event from the quarantine annotation when its fault enters it, because fault-quarantine removes the annotation before a ValidationRequest can fail. When the controller starts, it copies the entries that are already there. If it has no copy of a fault, a failed ValidationRequest holds the node for an operator, as ADR-049 recommends. `Node` rules read the Node from the informer cache. The shared CEL environment gets an `action` variable with the effective action name, because CEL reads enum fields as numbers.
+1. It evaluates the rule sets in order of `priority`, and the first one that matches wins. If a rule set before the winner cannot be evaluated, the controller tries again later, so a lower-priority rule set never wins because of an error.
+2. If no rule set matches, it uses the profile that the event names in `escalationProfile`.
+3. If that gives no profile, or the name is unknown, the fault does not escalate. The controller logs it and increments a metric.
+
+Later tiers follow the profile and tier in the controller's record, without evaluating the rule sets again.
+
+Rules read the event from the controller's own copy, because fault-quarantine removes its annotation before a ValidationRequest can fail. The controller copies each event when its fault enters the quarantine annotation. When it starts, it copies the entries that are already there. If it has no copy of a fault, a failed ValidationRequest holds the node for an operator. Rules read the Node from the informer cache. CEL reads enum fields as numbers, so rules get an `action` variable with the action's name.
 
 ### Detecting the three signals
 
@@ -204,11 +210,11 @@ fault-quarantine keys each annotation entry by agent, check, entity and other fi
 
 **A lost publish.** A tier starts when the fault-quarantine annotation has an entry with the fault's check and entities and the tier's `escalationTier`. fault-quarantine replaces the event ID with the ID of the store record, so the controller does not match by ID. If the entry is not there within 5 minutes, the controller publishes the event again. A late duplicate has the same quarantine key, so it updates that entry and does not start or advance the tier again.
 
-**After a failed validation**, the fault-quarantine annotation is gone, so the controller publishes from the copy of the event in its own record. fault-quarantine starts a new session. When the new entry is in the fault-quarantine annotation, the controller deletes the failed ValidationRequest, which ADR-049 defines as skipping it, so that it does not block the uncordon at the end. The escalation record keeps its name and failure reason. The request does not say which fault's test failed, so the controller escalates only when the session had one fault, and that fault has a profile. Otherwise the node stays with an operator.
+**After a failed validation**, the fault-quarantine annotation is gone, so the controller publishes from the copy of the event in its own record. fault-quarantine starts a new session. When the new entry is in the fault-quarantine annotation, the controller deletes the failed ValidationRequest. Deleting a ValidationRequest skips it, so it does not block the uncordon at the end. The escalation record keeps its name and failure reason. The request does not say which fault's test failed, so the controller escalates only when the session had one fault, and that fault has a profile. Otherwise the node stays with an operator.
 
 **Earlier tiers stop.** The monitor keeps sending events with the original action. fault-remediation skips an event whose fault the escalation annotation has moved past the event's action, so it does not run the old tier again.
 
-**Handoff tiers** do not time out. After `CONTACT_SUPPORT`, the node stays with the operator. After an ExternalRemediationRequest tier, the external system owns the node, and the controller does not publish for a node with the release taint of ADR-040.
+**Handoff tiers** do not time out. After `CONTACT_SUPPORT`, the node stays with the operator. After an ExternalRemediationRequest tier, the external system owns the node, and the controller does not publish for a node with the release taint `nvsentinel.nvidia.com/external-remediation`.
 
 **Several faults on one node.** The controller tracks each fault on its own. If two faults reach a full-node tier, fault-remediation holds the second event while a CR of the same equivalence group runs, and the result of that CR closes it. janitor also takes a per-node lock for each reboot, terminate and GPU reset. CRs of different equivalence groups that a CR controller other than janitor handles can still run at once, as they can today.
 
@@ -269,8 +275,8 @@ The controller is off by default. The event schema does not change, and the new 
 
 - **Safety.** Every tier goes through quarantine, drain and the scope check. The controller acts only on a definitive signal, and `maxConcurrentNodes` limits disruptive tiers across the fleet.
 - **Fast and correct escalation.** A failed CR or a failed validation starts the next tier at once. The timeout is only the fallback.
-- **The operator owns the policy.** Profiles and rule sets change in one place, and rule sets come before the profile that a monitor names. This answers the open question of ADR-070.
-- **Reuse.** The controller reuses the publisher and node claim of the MaintenanceRequest controller, the rule sets of ADR-064, and the validation rule sets and ValidationRequests of ADR-049.
+- **The operator owns the policy.** Profiles and rule sets change in one place, and rule sets come before the profile that a monitor names.
+- **Reuse.** The controller reuses the publisher and node claim of the MaintenanceRequest controller, the rule set format of node-drainer and fault-remediation, and the validation rule sets and ValidationRequests of fault-quarantine.
 - **It works with external orchestrators.** A profile can try the cheap repairs in NVSentinel and then hand the node to an external system.
 
 ## Consequences
@@ -304,7 +310,7 @@ Designs A to E in [Possible designs](#possible-designs) are rejected for the rea
 
 ### The profile name in a new `HealthEvent` field
 
-**Rejected** because the NodeHealth object of ADR-067 keeps only some fields of each fault, so the field would not reach fault-quarantine or lifecycle-manager in Kubernetes mode. A metadata key in `keepMetadata` works in both modes.
+**Rejected** because the NodeHealth object of Kubernetes mode keeps only some fields of each fault, so the field would not reach fault-quarantine or lifecycle-manager in Kubernetes mode. A metadata key in `keepMetadata` works in both modes.
 
 ## Notes
 
