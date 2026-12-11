@@ -70,7 +70,7 @@ Any design must answer these questions. Each answer is a constraint on the desig
 
 Every design can meet constraints 6 to 9, so the table leaves them out.
 
-- **A** runs a full-node repair after the drain of a device repair. With the list in each event, as ADR-070 planned, it also repeats the policy in every event. A list in configuration fixes the policy, but not the drain.
+- **A**: the health event carries the list of repairs, and fault-remediation moves to the next repair when one fails. The next repair runs without its own drain, so a power cycle can run when only one GPU was drained. The monitor also sets the list, so the operator cannot change the policy in one place.
 - **B** changes three modules and the event status schema. fault-quarantine would need the CR and validation results, which it does not track, and the event status is not kept in Kubernetes mode.
 - **C** reads the event store, which Kubernetes mode does not have, and the store does not hold CR or validation results.
 - **D** leaves installs without an external system with no escalation. It stays supported as the last tier of a profile.
