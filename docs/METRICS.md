@@ -508,6 +508,15 @@ SXID errors are NVSwitch-related errors:
 |------------|------|--------|-------------|
 | `syslog_health_monitor_nic_driver_errors` | Counter | `node`, `event`, `severity` | Total number of NIC driver or firmware errors detected in kernel logs |
 
+#### Check Freshness Metrics
+
+The liveness probe tracks the polling loop, and it counts failed runs as activity. These gauges show, for each configured check, when it last ran and when it last succeeded. Both are set at startup. To measure how long a check has had no completed run, use `time() - metric`; this includes a stall in the first run. A check whose completed gauge advances while its success gauge stays behind is running but failing, for example because its journal cannot be read. While a post-reboot flush is pending, the monitor skips all checks, so neither gauge advances.
+
+| Metric Name | Type | Labels | Description |
+|------------|------|--------|-------------|
+| `syslog_health_monitor_check_last_completed_timestamp_seconds` | Gauge | `node`, `check` | Unix timestamp of monitor startup or the last run of the check, successful or not |
+| `syslog_health_monitor_check_last_success_timestamp_seconds` | Gauge | `node`, `check` | Unix timestamp of monitor startup or the last successful run of the check |
+
 ---
 
 ### CSP Health Monitor
