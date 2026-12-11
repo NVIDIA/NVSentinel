@@ -251,6 +251,11 @@ tests:
                 matchLabels:
                   app.kubernetes.io/component: janitor
                   app.kubernetes.io/instance: nvsentinel
+            # Pods from before the component label existed, until they roll.
+            - podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: janitor
+                  app.kubernetes.io/instance: nvsentinel
       - equal:
           path: spec.ingress[0].ports[0].port
           value: 50051
@@ -264,7 +269,9 @@ tests:
       - notExists:
           path: spec.ingress[0].from[0].namespaceSelector
       - notExists:
-          path: spec.ingress[0].from[1]
+          path: spec.ingress[0].from[1].namespaceSelector
+      - notExists:
+          path: spec.ingress[0].from[2]
 
   # The policy selects the janitor by a label that does not depend on nameOverride,
   # so an existing release that sets it keeps reaching the provider with no change.

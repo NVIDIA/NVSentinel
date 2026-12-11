@@ -33,6 +33,13 @@ spec:
             matchLabels:
               app.kubernetes.io/component: janitor
               app.kubernetes.io/instance: {{ .Release.Name }}
+        # Janitor pods created before the component label existed carry only the name
+        # label. Keep admitting them so calls do not fail while the janitor rolls out
+        # after an upgrade. Remove once every release has migrated.
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: janitor
+              app.kubernetes.io/instance: {{ .Release.Name }}
       ports:
         - port: {{ .Values.service.port | default 50051 }}
           protocol: TCP
