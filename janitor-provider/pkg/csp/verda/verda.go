@@ -157,8 +157,7 @@ func (c *Client) sendRebootSignal(
 	}
 
 	if !deadline.IsZero() && !c.now().Before(deadline) {
-		return "", status.Errorf(codes.FailedPrecondition, "reboot node %s: the reboot deadline %s has passed",
-			node.Name, deadline.UTC().Format(time.RFC3339))
+		return "", deadlineError(node.Name, vmID, vmStatus, deadline)
 	}
 
 	ref := model.ResetSignalRequestRef(strings.Join([]string{
@@ -179,11 +178,34 @@ func (c *Client) sendRebootSignal(
 	slog.InfoContext(ctx, "Stopping Verda VM",
 		"node", node.Name, "vmID", vmID, "status", vmStatus, "bootID", bootID)
 
-	if err := c.api.NodeAction(ctx, c.clusterID, vmID, actionForceShutdown); err != nil {
+	actionCtx, cancel := withDeadline(ctx, deadline)
+	defer cancel()
+
+	if err := c.api.NodeAction(actionCtx, c.clusterID, vmID, actionForceShutdown); err != nil {
 		return "", grpcError(fmt.Errorf("reboot node %s: %w", node.Name, err))
 	}
 
 	return ref, nil
+}
+
+// A token refresh and its retry must not stop the VM after the attempt deadline.
+func withDeadline(ctx context.Context, deadline time.Time) (context.Context, context.CancelFunc) {
+	if deadline.IsZero() {
+		return ctx, func() {}
+	}
+
+	return context.WithDeadline(ctx, deadline)
+}
+
+func deadlineError(nodeName, vmID, vmStatus string, deadline time.Time) error {
+	passed := fmt.Sprintf("reboot node %s: the reboot deadline %s has passed",
+		nodeName, deadline.UTC().Format(time.RFC3339))
+	if vmStatus != statusRunning {
+		return status.Errorf(codes.FailedPrecondition, "%s and VM %s is %s; start the VM if it stays offline",
+			passed, vmID, vmStatus)
+	}
+
+	return status.Error(codes.FailedPrecondition, passed)
 }
 
 func (c *Client) IsNodeReady(ctx context.Context, node corev1.Node, requestID string) (bool, error) {

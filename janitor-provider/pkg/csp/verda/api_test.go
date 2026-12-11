@@ -39,6 +39,7 @@ type fakeServer struct {
 	mu             sync.Mutex
 	tokens         int
 	tokenStatus    int
+	tokenDelay     time.Duration
 	rejectToken    string
 	expiresIn      int64
 	clusterStatus  int
@@ -97,6 +98,10 @@ func (f *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprint(w, `{"code":"invalid_client","message":"Invalid client credentials"}`)
 
 			return
+		}
+
+		if f.tokens > 0 {
+			time.Sleep(f.tokenDelay)
 		}
 
 		f.tokens++
@@ -235,6 +240,22 @@ func TestAPIClient_CredentialsRejected_ReturnsUnauthenticated(t *testing.T) {
 			assert.Empty(t, server.authorizations)
 		})
 	}
+}
+
+func TestAPIClient_TokenRejectedNearDeadline_SendsNoSecondAction(t *testing.T) {
+	server, client := newFakeServer(t)
+	server.rejectToken = "token-1"
+	server.tokenDelay = 500 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	err := client.NodeAction(ctx, testClusterID, testVMID, actionForceShutdown)
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Equal(t, codes.Unavailable, errorCode(err))
+	assert.Empty(t, server.actions)
+	assert.Equal(t, []string{"Bearer token-1"}, server.authorizations)
 }
 
 func TestAPIClient_Unreachable_ReturnsUnavailable(t *testing.T) {

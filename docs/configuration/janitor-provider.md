@@ -491,7 +491,9 @@ The provider returns `Unavailable` for these Cloud API errors, and the Janitor t
 - The Cloud API answers with a server error (HTTP 5xx).
 - The state of the VM does not allow the action (HTTP 409).
 
-The provider does not stop a VM after the deadline of the reboot attempt.
+The provider does not send `force_shutdown` to a running VM after the deadline of the reboot attempt.
+
+If a reboot attempt fails after the stop, the VM can stay `offline`. To bring the node back, start the VM in the Verda Cloud console. A new RebootNode for the node also boots an `offline` VM.
 
 The provider finds the VM of a node through `status.nodeInfo.systemUUID`. On Verda Cloud, this field is the VM ID. The kubelet reports this field, so the provider trusts the kubelets of the cluster. Before the provider stops a VM, it checks that the VM is a node of the configured cluster.
 

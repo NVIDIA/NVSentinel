@@ -46,7 +46,8 @@ type fakeAPI struct {
 	statusErr error
 	actionErr error
 
-	actions []string
+	actions         []string
+	actionDeadlines []time.Time
 }
 
 func (f *fakeAPI) NodeStatus(_ context.Context, clusterID, nodeID string) (string, bool, error) {
@@ -57,7 +58,14 @@ func (f *fakeAPI) NodeStatus(_ context.Context, clusterID, nodeID string) (strin
 	return f.status, f.found, f.statusErr
 }
 
-func (f *fakeAPI) NodeAction(_ context.Context, _, _, action string) error {
+func (f *fakeAPI) NodeAction(ctx context.Context, _, _, action string) error {
+	deadline, _ := ctx.Deadline()
+	f.actionDeadlines = append(f.actionDeadlines, deadline)
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	if f.actionErr != nil {
 		return f.actionErr
 	}
@@ -186,16 +194,40 @@ func TestSendRebootSignalWithDeadline_DeadlinePassed_DoesNotStopVM(t *testing.T)
 	assert.Empty(t, api.actions)
 }
 
-func TestSendRebootSignalWithDeadline_BeforeDeadline_StopsVM(t *testing.T) {
+func TestSendRebootSignalWithDeadline_BeforeDeadline_StopsVMWithinDeadline(t *testing.T) {
 	api := &fakeAPI{status: "running", found: true}
 	client, clock := newTestClient(api)
+	clock.now = time.Now()
+	deadline := clock.now.Add(time.Minute)
 
 	ref, err := client.SendRebootSignalWithDeadline(
-		context.Background(), testNode(testVMID, testBootID), "cr", clock.now.Add(time.Minute))
+		context.Background(), testNode(testVMID, testBootID), "cr", deadline)
 
 	require.NoError(t, err)
-	assert.Equal(t, testVMID+"|"+testBootID+"|2026-12-01T12:00:00Z", string(ref))
+	assert.True(t, strings.HasPrefix(string(ref), testVMID+"|"+testBootID+"|"))
 	assert.Equal(t, []string{actionForceShutdown}, api.actions)
+	assert.Equal(t, []time.Time{deadline}, api.actionDeadlines)
+}
+
+func TestSendRebootSignal_NoDeadline_StopsVMWithCallerContext(t *testing.T) {
+	api := &fakeAPI{status: "running", found: true}
+	client, _ := newTestClient(api)
+
+	sendReboot(t, client)
+
+	assert.Equal(t, []time.Time{{}}, api.actionDeadlines)
+}
+
+func TestSendRebootSignalWithDeadline_DeadlinePassedVMOffline_NamesTheOfflineVM(t *testing.T) {
+	api := &fakeAPI{status: statusOffline, found: true}
+	client, clock := newTestClient(api)
+
+	_, err := client.SendRebootSignalWithDeadline(
+		context.Background(), testNode(testVMID, testBootID), "cr", clock.now)
+
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+	assert.ErrorContains(t, err, "VM "+testVMID+" is offline")
+	assert.Empty(t, api.actions)
 }
 
 func TestIsNodeReady_RunningVMOnSameBoot_NotReadyAndSendsNothing(t *testing.T) {
