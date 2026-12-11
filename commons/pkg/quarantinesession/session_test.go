@@ -48,8 +48,13 @@ func TestFind_Scenarios_MatchesTheOpenSession(t *testing.T) {
 					store.latestErr = tt.latestErr
 					store.eventsErr = tt.eventsErr
 					store.dropEvents = tt.dropEvents
+					store.writtenAfterBoundary = tt.writtenAfterBoundary
 
 					got, err := Find(context.Background(), store, tt.node)
+
+					if tt.wantErrIs != nil {
+						require.ErrorIs(t, err, tt.wantErrIs)
+					}
 
 					if tt.wantErr != "" {
 						require.ErrorContains(t, err, tt.wantErr)
@@ -69,7 +74,8 @@ func TestFind_Scenarios_MatchesTheOpenSession(t *testing.T) {
 
 					require.NotNil(t, got)
 					require.Equal(t, tt.wantIDs, eventIDs(got.Events))
-					require.Equal(t, eventTime(tt.events, tt.wantIDs[0]), got.Start)
+					allEvents := append(slices.Clone(tt.events), tt.writtenAfterBoundary...)
+					require.Equal(t, eventTime(allEvents, tt.wantIDs[0]), got.Start)
 					require.Equal(t, got.Start, got.Events[0].CreatedAt)
 
 					if tt.wantBatches > 0 {
@@ -192,8 +198,12 @@ type findCase struct {
 	latestErr   error
 	eventsErr   error
 	dropEvents  bool
-	wantIDs     []string
-	wantErr     string
+	// writtenAfterBoundary are events that fault-quarantine stores between the two reads of
+	// Find. Only the second read returns them.
+	writtenAfterBoundary []storedEvent
+	wantIDs              []string
+	wantErr              string
+	wantErrIs            error
 }
 
 func findCases() []findCase {
@@ -339,7 +349,8 @@ func findCases() []findCase {
 				ev("lost-first", "node-a", "", 10*time.Minute, false),
 				ev("new-2", "node-a", model.AlreadyQuarantined, 11*time.Minute, false),
 			},
-			wantErr: errSessionAfterCancel.Error(),
+			wantErr:   ErrSessionAfterCancel.Error(),
+			wantErrIs: ErrSessionAfterCancel,
 		},
 		{
 			// On MongoDB, the update that marks the AlreadyQuarantined events Cancelled can
@@ -351,7 +362,38 @@ func findCases() []findCase {
 				ev("event-2", "node-a", model.Cancelled, 2*time.Minute, false),
 				ev("event-3", "node-a", model.AlreadyQuarantined, 3*time.Minute, false),
 			},
-			wantErr: errSessionAfterCancel.Error(),
+			wantErr:   ErrSessionAfterCancel.Error(),
+			wantErrIs: ErrSessionAfterCancel,
+		},
+		{
+			// The boundary read sees the old session open. Before the second read, it ends
+			// and a new session starts, so the second read returns events of both.
+			name: "a session that ends and reopens between the two reads returns only the new one",
+			node: "node-a",
+			events: []storedEvent{
+				ev("old-1", "node-a", model.Quarantined, 0, false),
+				ev("old-2", "node-a", model.AlreadyQuarantined, time.Minute, false),
+			},
+			writtenAfterBoundary: []storedEvent{
+				ev("old-end", "node-a", model.UnQuarantined, 2*time.Minute, true),
+				ev("new-1", "node-a", model.Quarantined, 10*time.Minute, false),
+				ev("new-2", "node-a", model.AlreadyQuarantined, 11*time.Minute, false),
+			},
+			wantIDs: []string{"new-1", "new-2"},
+		},
+		{
+			// A Quarantined event after the newest Cancelled event is a new start, not a
+			// cancel in progress.
+			name: "a session that starts after a cancel between the two reads is returned",
+			node: "node-a",
+			events: []storedEvent{
+				ev("old-1", "node-a", model.Cancelled, 0, false),
+			},
+			writtenAfterBoundary: []storedEvent{
+				ev("new-1", "node-a", model.Quarantined, 10*time.Minute, false),
+				ev("new-2", "node-a", model.AlreadyQuarantined, 11*time.Minute, false),
+			},
+			wantIDs: []string{"new-1", "new-2"},
 		},
 		{
 			name: "an event stored at the time of the newest Cancelled event is left out",
@@ -520,6 +562,8 @@ type fakeStore struct {
 	eventsErr  error
 	dropEvents bool
 	batches    int
+	// writtenAfterBoundary are events that only FindHealthEventsByQueryBatched returns.
+	writtenAfterBoundary []storedEvent
 }
 
 func newFakeStore(mode queryMode, events []storedEvent) *fakeStore {
@@ -544,7 +588,7 @@ func (s *fakeStore) FindLatestHealthEventByQuery(
 		return nil, s.latestErr
 	}
 
-	matched, err := s.matching(builder)
+	matched, err := s.matching(builder, s.events)
 	if err != nil || len(matched) == 0 {
 		return nil, err
 	}
@@ -577,7 +621,7 @@ func (s *fakeStore) FindHealthEventsByQueryBatched(
 		return nil
 	}
 
-	matched, err := s.matching(builder)
+	matched, err := s.matching(builder, append(slices.Clone(s.events), s.writtenAfterBoundary...))
 	if err != nil {
 		return err
 	}
@@ -627,12 +671,12 @@ func eventWithStatus(event storedEvent) datastore.HealthEventWithStatus {
 	return withStatus
 }
 
-func (s *fakeStore) matching(builder datastore.QueryBuilder) ([]storedEvent, error) {
+func (s *fakeStore) matching(builder datastore.QueryBuilder, events []storedEvent) ([]storedEvent, error) {
 	if s.mode == queryModePostgres {
-		return s.matchingPostgres(builder)
+		return matchingPostgres(events, builder)
 	}
 
-	return matchingMongo(s.events, builder.ToMongo())
+	return matchingMongo(events, builder.ToMongo())
 }
 
 func matchingMongo(events []storedEvent, filter map[string]any) ([]storedEvent, error) {
@@ -717,7 +761,7 @@ func valueMatchesMongo(value, condition any) (bool, error) {
 	return true, nil
 }
 
-func (s *fakeStore) matchingPostgres(builder datastore.QueryBuilder) ([]storedEvent, error) {
+func matchingPostgres(events []storedEvent, builder datastore.QueryBuilder) ([]storedEvent, error) {
 	sql, args := builder.ToSQL()
 	if len(args) == 0 {
 		return nil, fmt.Errorf("unexpected session query SQL: %s", sql)
@@ -756,7 +800,7 @@ func (s *fakeStore) matchingPostgres(builder datastore.QueryBuilder) ([]storedEv
 		statuses = append(statuses, status)
 	}
 
-	return filterEvents(s.events, func(event storedEvent) bool {
+	return filterEvents(events, func(event storedEvent) bool {
 		afterBound := event.createdAt.After(bound) || (inclusive && event.createdAt.Equal(bound))
 
 		return event.node == node && (!hasBound || afterBound) &&

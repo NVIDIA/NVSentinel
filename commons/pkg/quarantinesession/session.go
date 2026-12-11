@@ -27,10 +27,17 @@
 // Quarantined, Find reads the Quarantined and AlreadyQuarantined events stored after that
 // newest event, or all of them if the node has none of the three. If there are none, Find
 // returns nil. If the newest event is UnQuarantined, or the node has none of the three, the
-// session starts at the first of them. If the newest event is Cancelled, Find returns an
-// error, because Find cannot tell the causes apart. For example, a cancel that stopped partway
-// on MongoDB, a cancel that did not reach every event of a session without a Quarantined
-// status, and a new session that lost its first status look the same.
+// session starts at the first of them. If the newest event is Cancelled, Find returns
+// ErrSessionAfterCancel, because Find cannot tell the causes apart. For example, a cancel that
+// stopped partway on MongoDB, a cancel that did not reach every event of a session without a
+// Quarantined status, and a new session that lost its first status look the same.
+//
+// Find reads the datastore twice: first the newest Quarantined, UnQuarantined or Cancelled
+// event, then the events of the session. fault-quarantine writes Quarantined only when it
+// starts a session. So if the second read returns a Quarantined event newer than the start,
+// a new session started between the two reads, and Find returns the events from the newest
+// Quarantined event on. If a session ends between the two reads and no new one starts, Find
+// can return the session that just ended.
 //
 // A cancel of a session without a Quarantined status can mark no event Cancelled. The
 // AlreadyQuarantined events of that session then stay in the datastore, and Find returns
@@ -62,6 +69,15 @@ const (
 // each batch oldest first, and Find keeps that order.
 const sessionBatchSize = 100
 
+// ErrSessionAfterCancel means that AlreadyQuarantined events follow the newest Cancelled
+// event of the node. Find cannot tell an incomplete cancel from a new session that lost its
+// first status. The datastore can stay in this state until a newer Quarantined, UnQuarantined
+// or Cancelled event is stored, so a caller that only retries can wait for the whole session.
+// Use errors.Is to tell it from a datastore failure.
+var ErrSessionAfterCancel = errors.New(
+	"AlreadyQuarantined events follow the newest Cancelled event: for example, a cancel can be " +
+		"in progress or incomplete, or a new session has no Quarantined event")
+
 var (
 	errNilEventFinder       = errors.New("event finder is nil")
 	errEmptyNodeName        = errors.New("node name is empty")
@@ -69,9 +85,6 @@ var (
 	errSessionEndTime       = errors.New("quarantine session end has no createdAt")
 	errSessionStatusMissing = errors.New("quarantine session boundary has no quarantine status")
 	errSessionEventsMissing = errors.New("quarantine session events were not returned")
-	errSessionAfterCancel   = errors.New(
-		"quarantine events follow the newest Cancelled event: for example, a cancel can be in " +
-			"progress or incomplete, or a new session has no Quarantined event")
 )
 
 // EventFinder is the part of datastore.HealthEventStore that Find reads.
@@ -106,8 +119,8 @@ type Session struct {
 // when the node has no Quarantined or AlreadyQuarantined event.
 // A healthy end writes a newer UnQuarantined event. A cancel marks the events of the
 // session Cancelled, except in the cases that the package doc describes. An older event
-// marked Cancelled does not close the session. Find returns an error when the newest of
-// the three is Cancelled and a Quarantined or AlreadyQuarantined event follows it.
+// marked Cancelled does not close the session. Find returns ErrSessionAfterCancel when the
+// newest of the three is Cancelled and only AlreadyQuarantined events follow it.
 //
 // Find does not add event IDs from the node's quarantineHealthEvent annotation.
 // An event stored just before the first event of the session, which the annotation
@@ -182,13 +195,18 @@ func findOpenSession(
 		return nil, sessionError(nodeName, errSessionEventsMissing)
 	}
 
+	if opener, session, ok := fromNewestOpener(events); ok {
+		return &Session{Start: opener, Events: session}, nil
+	}
+
 	return &Session{Start: start.CreatedAt, Events: events}, nil
 }
 
 // findSessionWithoutStart reads the Quarantined and AlreadyQuarantined events stored after
 // lastEnd, the newest UnQuarantined or Cancelled event of the node. lastEnd is nil when the
 // node has none. These events show a session whose first event has no Quarantined status.
-// A Quarantined event among them was written after the boundary read.
+// A Quarantined event among them was written after the boundary read, and the session
+// starts at the newest one.
 func findSessionWithoutStart(
 	ctx context.Context, store EventFinder, nodeName string, lastEnd *datastore.HealthEventWithStatus,
 ) (*Session, error) {
@@ -205,16 +223,46 @@ func findSessionWithoutStart(
 		return nil, nil
 	}
 
-	if isStatus(lastEnd, model.Cancelled) {
-		return nil, sessionError(nodeName, errSessionAfterCancel)
+	start, session, opened := fromNewestOpener(events)
+	if !opened {
+		if isStatus(lastEnd, model.Cancelled) {
+			return nil, sessionError(nodeName, ErrSessionAfterCancel)
+		}
+
+		start = events[0].CreatedAt
 	}
 
-	start := events[0].CreatedAt
 	if start.IsZero() {
 		return nil, sessionError(nodeName, errSessionStartTime)
 	}
 
-	return &Session{Start: start, Events: events}, nil
+	return &Session{Start: start, Events: session}, nil
+}
+
+// fromNewestOpener returns the createdAt of the newest Quarantined event and the events
+// stored at or after it. fault-quarantine writes Quarantined only when it starts a session,
+// so a Quarantined event newer than the start that Find read first shows a session that
+// started between the two reads. ok is false, and events are returned as they are, when
+// no event is Quarantined.
+func fromNewestOpener(
+	events []datastore.HealthEventWithStatus,
+) (time.Time, []datastore.HealthEventWithStatus, bool) {
+	for i := len(events) - 1; i >= 0; i-- {
+		if !isStatus(&events[i], model.Quarantined) {
+			continue
+		}
+
+		opener := events[i].CreatedAt
+
+		first := i
+		for first > 0 && !events[first-1].CreatedAt.Before(opener) {
+			first--
+		}
+
+		return opener, events[first:], true
+	}
+
+	return time.Time{}, events, false
 }
 
 // readEvents reads the events that the query selects, oldest first. The batched read is
