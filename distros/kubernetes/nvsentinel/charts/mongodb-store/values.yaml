@@ -123,7 +123,7 @@ mongodb:
 
   # Selected by the metrics-access NetworkPolicy, which matches on this label.
   podLabels:
-    app.kubernetes.io/part-of: nvsentinel
+    nvsentinel.nvidia.com/managed: "true"
   global:
     imagePullSecrets: []
   image:
@@ -351,12 +351,12 @@ mongodb:
     enabled: false
     # Selected by the metrics-access NetworkPolicy, which matches on this label.
     podLabels:
-      app.kubernetes.io/part-of: nvsentinel
+      nvsentinel.nvidia.com/managed: "true"
 
   hidden:
     # Selected by the metrics-access NetworkPolicy, which matches on this label.
     podLabels:
-      app.kubernetes.io/part-of: nvsentinel
+      nvsentinel.nvidia.com/managed: "true"
 
   metrics:
     enabled: true
@@ -403,7 +403,7 @@ validateDeployedCrVersion: false
 psmdb-operator:
   # Selected by the metrics-access NetworkPolicy, which matches on this label.
   podLabels:
-    app.kubernetes.io/part-of: nvsentinel
+    nvsentinel.nvidia.com/managed: "true"
   nodeSelector: {}
   tolerations: []
 
@@ -415,8 +415,20 @@ psmdb-db:
       name: rs0
       size: 3
       # Selected by the metrics-access NetworkPolicy, which matches on this label.
+      # The operator adds a label here only if its own labels lack the key, so
+      # this must not be a key it sets, such as app.kubernetes.io/part-of.
       labels:
-        app.kubernetes.io/part-of: nvsentinel
+        nvsentinel.nvidia.com/managed: "true"
+      # Off by default; labelled so that enabling one keeps it in the policy.
+      arbiter:
+        labels:
+          nvsentinel.nvidia.com/managed: "true"
+      hidden:
+        labels:
+          nvsentinel.nvidia.com/managed: "true"
+      nonvoting:
+        labels:
+          nvsentinel.nvidia.com/managed: "true"
       # Must match mongodb-store.oplogSizeMB. The operator merges this into
       # mongod.conf. Overriding this block replaces the whole string; on an
       # IPv6 cluster, a custom string must also set net.ipv6: true.

@@ -13,7 +13,7 @@
 # limitations under the License.
 
 suite: metrics-access network policy selects the chart's pods by label
-# metrics-access selects pods by app.kubernetes.io/part-of. A workload whose
+# metrics-access selects pods by nvsentinel.nvidia.com/managed. A workload whose
 # pod template lacks that label is silently left out of the policy, so every
 # workload template is listed here. Add new workloads to both lists.
 release:
@@ -44,7 +44,6 @@ templates:
   - charts/event-exporter/templates/deployment.yaml
   - charts/fault-quarantine/templates/deployment.yaml
   - charts/fault-remediation/templates/deployment.yaml
-  - charts/gpu-health-monitor/templates/daemonset-dcgm-3.x.yaml
   - charts/gpu-health-monitor/templates/daemonset-dcgm-4.x.yaml
   - charts/health-events-analyzer/templates/deployment.yaml
   - charts/incluster-file-server/templates/deployment.yaml
@@ -57,6 +56,7 @@ templates:
   - charts/metadata-collector/templates/daemonset.yaml
   - charts/metadata-collector/templates/pod-device-mapper-daemonset.yaml
   - charts/nic-health-monitor/templates/daemonset.yaml
+  - charts/nvhv-health-monitor/templates/daemonset.yaml
   - charts/node-drainer/templates/deployment.yaml
   - charts/nvcre-certification-monitor/templates/deployment.yaml
   - charts/preflight/templates/deployment.yaml
@@ -87,16 +87,20 @@ set:
   global.preflight.enabled: true
   global.slurmDrainMonitor.enabled: true
   global.nicHealthMonitor.enabled: true
+  global.nvhvHealthMonitor.enabled: true
+  # The NVHV image has no default; the chart refuses to render without one.
+  nvhv-health-monitor.nvhv.image.repository: registry.example/nvhv
+  nvhv-health-monitor.nvhv.image.tag: v1
   preflight.imageCache.enabled: true
   platformConnector.deployment.enabled: true
 tests:
-  - it: selects pods by the part-of label instead of the whole namespace
+  - it: selects pods by the chart-owned managed label instead of the whole namespace
     template: templates/networkpolicy.yaml
     asserts:
       - equal:
           path: spec.podSelector.matchLabels
           value:
-            app.kubernetes.io/part-of: nvsentinel
+            nvsentinel.nvidia.com/managed: "true"
       - equal:
           path: spec.podSelector.matchExpressions
           value:
@@ -107,7 +111,7 @@ tests:
             - key: jobset.sigs.k8s.io/jobset-name
               operator: DoesNotExist
 
-  - it: labels the pods of every Deployment with part-of
+  - it: labels the pods of every Deployment with the managed label
     templates:
       - charts/csp-health-monitor/templates/deployment.yaml
       - charts/event-exporter/templates/deployment.yaml
@@ -133,10 +137,10 @@ tests:
       skipEmptyTemplates: true
     asserts:
       - equal:
-          path: spec.template.metadata.labels["app.kubernetes.io/part-of"]
-          value: nvsentinel
+          path: spec.template.metadata.labels["nvsentinel.nvidia.com/managed"]
+          value: "true"
 
-  - it: keeps part-of out of every Deployment selector, which is immutable
+  - it: keeps the managed label out of every Deployment selector, which is immutable
     templates:
       - charts/csp-health-monitor/templates/deployment.yaml
       - charts/event-exporter/templates/deployment.yaml
@@ -162,15 +166,15 @@ tests:
       skipEmptyTemplates: true
     asserts:
       - notExists:
-          path: spec.selector.matchLabels["app.kubernetes.io/part-of"]
+          path: spec.selector.matchLabels["nvsentinel.nvidia.com/managed"]
 
-  - it: labels the pods of every DaemonSet with part-of
+  - it: labels the pods of every DaemonSet with the managed label
     templates:
-      - charts/gpu-health-monitor/templates/daemonset-dcgm-3.x.yaml
       - charts/gpu-health-monitor/templates/daemonset-dcgm-4.x.yaml
       - charts/metadata-collector/templates/daemonset.yaml
       - charts/metadata-collector/templates/pod-device-mapper-daemonset.yaml
       - charts/nic-health-monitor/templates/daemonset.yaml
+      - charts/nvhv-health-monitor/templates/daemonset.yaml
       - charts/preflight/templates/image-cache-daemonset.yaml
       - templates/daemonset.yaml
       - charts/syslog-health-monitor/templates/daemonset-kata.yaml
@@ -182,16 +186,16 @@ tests:
       skipEmptyTemplates: true
     asserts:
       - equal:
-          path: spec.template.metadata.labels["app.kubernetes.io/part-of"]
-          value: nvsentinel
+          path: spec.template.metadata.labels["nvsentinel.nvidia.com/managed"]
+          value: "true"
 
-  - it: keeps part-of out of every DaemonSet selector, which is immutable
+  - it: keeps the managed label out of every DaemonSet selector, which is immutable
     templates:
-      - charts/gpu-health-monitor/templates/daemonset-dcgm-3.x.yaml
       - charts/gpu-health-monitor/templates/daemonset-dcgm-4.x.yaml
       - charts/metadata-collector/templates/daemonset.yaml
       - charts/metadata-collector/templates/pod-device-mapper-daemonset.yaml
       - charts/nic-health-monitor/templates/daemonset.yaml
+      - charts/nvhv-health-monitor/templates/daemonset.yaml
       - charts/preflight/templates/image-cache-daemonset.yaml
       - templates/daemonset.yaml
       - charts/syslog-health-monitor/templates/daemonset-kata.yaml
@@ -203,7 +207,7 @@ tests:
       skipEmptyTemplates: true
     asserts:
       - notExists:
-          path: spec.selector.matchLabels["app.kubernetes.io/part-of"]
+          path: spec.selector.matchLabels["nvsentinel.nvidia.com/managed"]
 
   - it: labels the PostgreSQL pods through the vendored chart's commonLabels
     templates:
@@ -219,12 +223,12 @@ tests:
       skipEmptyTemplates: true
     asserts:
       - equal:
-          path: spec.template.metadata.labels["app.kubernetes.io/part-of"]
-          value: nvsentinel
+          path: spec.template.metadata.labels["nvsentinel.nvidia.com/managed"]
+          value: "true"
       - notExists:
-          path: spec.selector.matchLabels["app.kubernetes.io/part-of"]
+          path: spec.selector.matchLabels["nvsentinel.nvidia.com/managed"]
 
-  - it: keeps part-of nvsentinel when podLabels sets the same key, and renders it once
+  - it: keeps managed "true" when podLabels sets the same key, renders it once, and leaves part-of to the user
     templates:
       - charts/kubernetes-object-monitor/templates/deployment.yaml
       - charts/labeler/templates/deployment.yaml
@@ -232,13 +236,16 @@ tests:
       - charts/nvcre-certification-monitor/templates/deployment.yaml
     set:
       kubernetes-object-monitor.podLabels:
-        app.kubernetes.io/part-of: something-else
+        nvsentinel.nvidia.com/managed: "false"
+        app.kubernetes.io/part-of: platform
         team: gpu-infra
       labeler.podLabels:
-        app.kubernetes.io/part-of: something-else
+        nvsentinel.nvidia.com/managed: "false"
+        app.kubernetes.io/part-of: platform
         team: gpu-infra
       nvcre-certification-monitor.podLabels:
-        app.kubernetes.io/part-of: something-else
+        nvsentinel.nvidia.com/managed: "false"
+        app.kubernetes.io/part-of: platform
         team: gpu-infra
     documentSelector:
       path: kind
@@ -247,8 +254,11 @@ tests:
       skipEmptyTemplates: true
     asserts:
       - equal:
+          path: spec.template.metadata.labels["nvsentinel.nvidia.com/managed"]
+          value: "true"
+      - equal:
           path: spec.template.metadata.labels["app.kubernetes.io/part-of"]
-          value: nvsentinel
+          value: platform
       - equal:
           path: spec.template.metadata.labels.team
           value: gpu-infra

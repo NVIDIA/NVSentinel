@@ -23,10 +23,13 @@ spec:
   # Select the chart's own pods by a positive label rather than everything in
   # the namespace: a NotIn requirement also matches pods that lack the key, so
   # the old selector picked up foreign pods too. Every workload template in
-  # this chart and its subcharts sets app.kubernetes.io/part-of on its pods.
+  # this chart and its subcharts sets nvsentinel.nvidia.com/managed on its
+  # pods. The key is the chart's own: a well-known key such as
+  # app.kubernetes.io/part-of is already set by the Percona operator, which
+  # then ignores the chart's value, and by users through podLabels.
   podSelector:
     matchLabels:
-      app.kubernetes.io/part-of: nvsentinel
+      nvsentinel.nvidia.com/managed: "true"
     matchExpressions:
       - key: app.kubernetes.io/name
         operator: NotIn
