@@ -121,6 +121,39 @@ When Percona is enabled, you configure the replica set under `psmdb-db` instead 
 
 The chart-generated `MONGODB_URI` follows the selected backend automatically (`mongodb-headless` for Bitnami, `mongodb-rs0` for Percona). If you set `global.datastore.connection.host` explicitly in your values, it must match the backend you selected.
 
+### Using an operator from an external catalog
+
+Set `usePerconaOperator: true` and `bundlePerconaOperator: false` together to use the Percona backend without the vendored `psmdb-operator` chart. Use this when an operator from an external catalog, such as the OpenShift OperatorHub, already runs in the cluster and manages the `PerconaServerMongoDB` CRD and controller. Run the external operator in the release namespace. `mongodb-networkpolicy` opens port 27017 only to the release namespace, so an operator in another namespace, such as a cluster-wide OperatorHub install, cannot reach the replica set.
+
+```yaml
+mongodb-store:
+  useBitnami: false
+  usePerconaOperator: true
+  bundlePerconaOperator: false
+```
+
+The `psmdb-db` dependency still deploys. It creates the `PerconaServerMongoDB` custom resource that the external operator reconciles. Install and set up the external operator yourself, with a version that agrees with `crVersion` under the same rules as [Percona versions](#percona-versions).
+
+Also set `psmdb-operator.image.tag` to the external operator's version:
+
+```yaml
+mongodb-store:
+  useBitnami: false
+  usePerconaOperator: true
+  bundlePerconaOperator: false
+  psmdb-operator:
+    image:
+      tag: "1.23.0"
+```
+
+Disabling the bundled chart removes its default values along with its templates, so `psmdb-operator.image.tag` is empty unless you set it. The [Percona versions](#percona-versions) consistency checks compare this value against the other declared versions, and skip silently when it is empty. The `validateDeployedCrVersion` init container is the only check that reads the deployed custom resource. Set `psmdb-operator.image.tag` to keep both checks active with an external operator.
+
+If you leave `bundlePerconaOperator` unset, `usePerconaOperator` alone controls the `psmdb-operator` dependency, so existing installations are unaffected.
+
+To move an existing release from the bundled operator to an external one, install and verify the external operator in the release namespace first, before you set `bundlePerconaOperator: false`. The upgrade that sets `bundlePerconaOperator: false` deletes the bundled operator Deployment. If no operator already reconciles the `PerconaServerMongoDB` resource at that point, the replica set runs unmanaged until one does.
+
+Under Argo CD with pruning enabled, this sync also deletes the bundled `psmdb-operator` chart's CRDs, which deletes the `PerconaServerMongoDB` resource itself. Disable pruning for this sync, or confirm the external operator already owns equivalent CRDs before you apply it.
+
 ### Percona versions
 
 Three values carry the Percona **operator** version and must agree, because the init container runs the operator image:
