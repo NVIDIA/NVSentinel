@@ -133,10 +133,7 @@ tests:
       - failedTemplate:
           errorPattern: global.datastore.setupJob.activeDeadlineSeconds must be an integer
 
-  # A TTL index expires an event by its age alone. With fault-quarantine the
-  # components delete expired events and keep those of drains in progress and
-  # of open quarantines, so the Job must drop the TTL index, or it would delete
-  # those too.
+  # Only fault-quarantine runs the cleaner. The TTL index must not delete the events it keeps.
   - it: keeps the TTL index on health events without fault-quarantine
     asserts:
       - matchRegex:

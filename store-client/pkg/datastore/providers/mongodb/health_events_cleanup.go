@@ -18,26 +18,27 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"maps"
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
 
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/store-client/pkg/client"
+	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
 
-// The health events cleanup deletes the HealthEvents documents stored more than
-// collectionExpirySeconds ago, the cutoff of the TTL index on createdAt. Unlike the TTL, it keeps
-// the events that the PostgreSQL cleanup keeps (postgresql/health_events_cleanup.go): the event of
-// a drain in progress, the event that ended the quarantine of such a drain, and the events of a
-// quarantine that has not ended. The setup Job drops the TTL index when fault-quarantine is
-// enabled; while the index exists, it deletes every event first.
-
 const (
-	envCollectionExpirySeconds  = "MONGODB_COLLECTION_EXPIRY_SECONDS"
+	operatorOr                  = "$or"
+	envCleanupEnabled           = "MONGODB_HEALTH_EVENTS_CLEANUP_ENABLED"
+	retentionFile               = "/etc/nvsentinel/health-events/retention-seconds"
 	healthEventsCleanupInterval = time.Hour
+	cleanupBatchSize            = 1000
+	cleanupMaxBatches           = 100
+	cleanupBatchTimeout         = time.Minute
 
 	fieldNodeQuarantined = "healtheventstatus.nodequarantined"
 	fieldDrainStatus     = "healtheventstatus.userpodsevictionstatus.status"
@@ -49,89 +50,91 @@ var (
 	quarantineEndedStatuses = []string{string(model.UnQuarantined), string(model.Cancelled)}
 )
 
-// healthEventsDrainInProgress matches an event whose drain node-drainer is running: its cold start
-// resumes it, and node-drainer loads it again before each pass of a drain that waits for pods.
-var healthEventsDrainInProgress = map[string]any{fieldDrainStatus: string(model.StatusInProgress)}
-
-// expiredHealthEvent is what the cleanup reads of an expired event that can keep other events.
 type expiredHealthEvent struct {
+	ID          any       `bson:"_id"`
 	CreatedAt   time.Time `bson:"createdAt"`
 	HealthEvent struct {
 		NodeName string `bson:"nodename"`
 	} `bson:"healthevent"`
-	Status struct {
-		NodeQuarantined string `bson:"nodequarantined"`
-		Drain           struct {
-			Status string `bson:"status"`
-		} `bson:"userpodsevictionstatus"`
-	} `bson:"healtheventstatus"`
+	Status datastore.HealthEventStatus `bson:"healtheventstatus"`
 }
 
 type healthEventsCleaner struct {
-	db        client.DatabaseClient
-	deleter   client.DocumentDeleter
-	retention time.Duration
-	interval  time.Duration
-	cancel    context.CancelFunc
-	done      chan struct{}
+	db         client.DatabaseClient
+	deleter    client.DocumentDeleter
+	expiryFile string
+	retention  time.Duration
+	next       batchedQueryPosition
+	cancel     context.CancelFunc
+	done       chan struct{}
 }
 
-// startHealthEventsCleaner starts the cleanup when the chart's expiry reaches the component. It
-// returns nil without it, so a client started outside the chart deletes nothing.
-func startHealthEventsCleaner(ctx context.Context, db client.DatabaseClient) *healthEventsCleaner {
-	raw := os.Getenv(envCollectionExpirySeconds)
-	if raw == "" {
-		return nil
-	}
-
-	seconds, err := strconv.Atoi(raw)
-	if err != nil || seconds < 0 {
-		slog.Warn("Invalid health events expiry; cleanup disabled", "variable", envCollectionExpirySeconds, "value", raw)
-
+// The old expiry variable is present even on clients of self-managed databases.
+// Only the chart-managed fault-quarantine workload takes over from the TTL index.
+func startHealthEventsCleaner(ctx context.Context, db client.DatabaseClient, path string) *healthEventsCleaner {
+	if os.Getenv(envCleanupEnabled) != "true" {
 		return nil
 	}
 
 	deleter, ok := db.(client.DocumentDeleter)
 	if !ok {
 		slog.Warn("This MongoDB client cannot delete documents; health events cleanup disabled")
-
 		return nil
 	}
 
 	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	c := &healthEventsCleaner{db: db, deleter: deleter, expiryFile: path, cancel: cancel, done: make(chan struct{})}
 
-	c := &healthEventsCleaner{
-		db: db, deleter: deleter,
-		retention: time.Duration(seconds) * time.Second, interval: healthEventsCleanupInterval,
-		cancel: cancel, done: make(chan struct{}),
-	}
 	go c.loop(ctx)
 
-	slog.Info("MongoDB health events cleanup enabled", "retention", c.retention, "interval", c.interval)
+	slog.Info("MongoDB health events cleanup enabled", "interval", healthEventsCleanupInterval)
 
 	return c
+}
+
+// Use the projected ConfigMap on every batch. An unreadable or invalid value must never
+// turn into an immediate expiry, or fall back to an old value from the environment.
+func readRetention(path string) (time.Duration, error) {
+	raw, err := os.ReadFile(path) //nolint:gosec // The chart mounts the file at a fixed path.
+	if err != nil {
+		return 0, fmt.Errorf("read health event retention: %w", err)
+	}
+
+	seconds, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 31)
+	if err != nil {
+		return 0, fmt.Errorf("invalid health event retention: %w", err)
+	}
+
+	return time.Duration(seconds) * time.Second, nil
 }
 
 func (c *healthEventsCleaner) loop(ctx context.Context) {
 	defer close(c.done)
 
-	ticker := time.NewTicker(c.interval)
-	defer ticker.Stop()
-
 	for {
-		if _, err := c.run(ctx, time.Now()); err != nil && ctx.Err() == nil {
+		_, err := c.run(ctx, time.Now())
+		delay := healthEventsCleanupInterval
+
+		switch {
+		case ctx.Err() != nil:
+			return
+		case err != nil:
 			slog.Warn("MongoDB health events cleanup failed; ending run", "error", err)
+
+			delay = time.Minute
+		case c.next.set:
+			// A backlog needs another bounded pass, without waiting a full hour.
+			delay = time.Minute
 		}
 
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-time.After(delay):
 		}
 	}
 }
 
-// stop cancels the cleaner and waits for its run to end, so the client is not closed under it.
 func (c *healthEventsCleaner) stop(ctx context.Context) error {
 	if c == nil {
 		return nil
@@ -147,165 +150,297 @@ func (c *healthEventsCleaner) stop(ctx context.Context) error {
 	}
 }
 
-// run deletes the events stored before now minus the retention, except the kept ones. Every
-// component that opens the store runs it. The runs need no lock between them: each deletes by
-// the same rules, so a second run finds the events of the first already gone.
+// Advance past every examined event, including protected events at the front of the index.
+// A failed batch starts at the same position on the next run.
 func (c *healthEventsCleaner) run(ctx context.Context, now time.Time) (int64, error) {
-	cutoff := now.Add(-c.retention)
+	var total int64
 
-	kept, err := c.keptEvents(ctx, cutoff)
-	if err != nil {
-		return 0, err
+	for batch := range cleanupMaxBatches {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+
+		if c.expiryFile != "" {
+			retention, err := readRetention(c.expiryFile)
+			if err != nil {
+				return total, err
+			}
+
+			if batch == 0 || retention != c.retention {
+				slog.Info("Using MongoDB health event retention", "seconds", int64(retention/time.Second))
+			}
+
+			c.retention = retention
+		}
+
+		batchCtx, cancel := context.WithTimeout(ctx, cleanupBatchTimeout)
+		deleted, err := c.deleteBatch(batchCtx, now.Add(-c.retention))
+
+		cancel()
+
+		total += deleted
+
+		if err != nil {
+			return total, err
+		}
+
+		if !c.next.set {
+			break
+		}
 	}
 
-	// The server checks the drain status of each event as it deletes it, so a drain that starts
-	// during the run is kept.
-	deleted, err := c.deleter.DeleteManyDocuments(ctx, map[string]any{
-		fieldCreatedAt: map[string]any{"$lt": cutoff},
-		"$nor":         kept,
+	if total > 0 {
+		slog.Info("Deleted expired health events", "documents", total)
+	}
+
+	return total, nil
+}
+
+func (c *healthEventsCleaner) deleteBatch(ctx context.Context, cutoff time.Time) (int64, error) {
+	filter := c.next.filter(map[string]any{fieldCreatedAt: map[string]any{"$lt": cutoff}})
+	limit := int64(cleanupBatchSize)
+
+	cursor, err := c.db.Find(ctx, filter, &client.FindOptions{
+		Sort:  bson.D{{Key: fieldCreatedAt, Value: 1}, {Key: fieldDocumentID, Value: 1}},
+		Limit: &limit,
 	})
 	if err != nil {
-		return 0, fmt.Errorf("delete expired health events: %w", err)
+		return 0, fmt.Errorf("find expired health events: %w", err)
 	}
 
-	if deleted > 0 {
-		slog.Info("Deleted expired health events", "documents", deleted, "created_before", cutoff)
+	var events []expiredHealthEvent
+	if err := cursor.All(ctx, &events); err != nil {
+		return 0, fmt.Errorf("read expired health events: %w", err)
+	}
+
+	deleted, err := c.deleteEvents(ctx, events, cutoff)
+	if err != nil {
+		return deleted, err
+	}
+
+	c.next = batchedQueryPosition{}
+
+	if len(events) == cleanupBatchSize {
+		last := events[len(events)-1]
+		c.next = batchedQueryPosition{createdAt: last.CreatedAt, id: last.ID, set: true}
 	}
 
 	return deleted, nil
 }
 
-// keptEvents returns the filters of the expired events to keep. Only two kinds of expired events
-// can keep an event, a drain in progress and a quarantined event, so it reads those and builds one
-// filter for each node they name.
-func (c *healthEventsCleaner) keptEvents(ctx context.Context, cutoff time.Time) ([]any, error) {
-	drainSince, quarantined, err := c.expiredDrainsAndQuarantines(ctx, cutoff)
-	if err != nil {
-		return nil, err
+// Group candidates by the state that made them eligible. A worker may have opened
+// a quarantine or advanced a drain since Find. Leave changed records for the next pass.
+type cleanupState struct {
+	quarantine string
+	drain      string
+}
+
+func (event expiredHealthEvent) state() cleanupState {
+	state := cleanupState{drain: string(event.Status.UserPodsEvictionStatus.Status)}
+	if event.Status.NodeQuarantined != nil {
+		state.quarantine = string(*event.Status.NodeQuarantined)
 	}
 
-	kept := []any{healthEventsDrainInProgress}
+	return state
+}
 
-	// An UnQuarantined or Cancelled event of a node whose kept drain started before it. A drain can
-	// stay InProgress after its quarantine ended, as when node-drainer restarts before it stores
-	// the cancellation. Its cold start then cancels the drain only while this later event exists.
-	for _, node := range slices.Sorted(maps.Keys(drainSince)) {
-		kept = append(kept, map[string]any{
-			fieldHealthEventNodeName: node,
-			fieldNodeQuarantined:     map[string]any{operatorIn: quarantineEndedStatuses},
-			fieldCreatedAt:           map[string]any{operatorGreaterThan: drainSince[node]},
+type cleanupGroups map[cleanupState][]any
+
+func (groups cleanupGroups) add(event expiredHealthEvent) {
+	state := event.state()
+	groups[state] = append(groups[state], event.ID)
+}
+
+// The same unset status is stored as a missing key, null or an empty string.
+func storedStatus(value string) any {
+	if value == "" {
+		return map[string]any{operatorIn: []any{"", nil}}
+	}
+
+	return value
+}
+
+func (c *healthEventsCleaner) remove(ctx context.Context, groups cleanupGroups, cutoff time.Time) (int64, error) {
+	if len(groups) == 0 {
+		return 0, nil
+	}
+
+	matches := make([]any, 0, len(groups))
+	for state, ids := range groups {
+		matches = append(matches, map[string]any{
+			fieldDocumentID:      map[string]any{operatorIn: ids},
+			fieldNodeQuarantined: storedStatus(state.quarantine),
+			fieldDrainStatus:     storedStatus(state.drain),
 		})
 	}
 
-	for _, node := range quarantined {
-		open, err := c.openQuarantine(ctx, node, cutoff)
+	if c.expiryFile != "" {
+		current, err := readRetention(c.expiryFile)
 		if err != nil {
-			return nil, err
+			return 0, err
 		}
 
-		if open != nil {
-			kept = append(kept, open)
+		if current != c.retention {
+			return 0, fmt.Errorf("health event retention changed from %s to %s during cleanup", c.retention, current)
 		}
 	}
 
-	return kept, nil
+	deleted, err := c.deleter.DeleteManyDocuments(ctx, map[string]any{
+		fieldCreatedAt: map[string]any{"$lt": cutoff}, operatorOr: matches,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("delete expired health events: %w", err)
+	}
+
+	return deleted, nil
 }
 
-// expiredDrainsAndQuarantines reads the expired events that can keep others. It returns, by node,
-// when the earliest drain in progress was stored, and the nodes that have a quarantined event.
-func (c *healthEventsCleaner) expiredDrainsAndQuarantines(
-	ctx context.Context, cutoff time.Time,
-) (map[string]time.Time, []string, error) {
-	cursor, err := c.db.Find(ctx, map[string]any{
-		fieldCreatedAt: map[string]any{"$lt": cutoff},
-		"$or": []any{
-			healthEventsDrainInProgress,
-			map[string]any{fieldNodeQuarantined: map[string]any{operatorIn: quarantineOpenStatuses}},
-		},
-	}, nil)
-	if err != nil {
-		return nil, nil, fmt.Errorf("find expired drains and quarantines: %w", err)
-	}
+// Remove the session's events before its end marker. A partial delete or a status
+// change must not make a closed session appear active to node-drainer on restart.
+func (c *healthEventsCleaner) deleteEvents(
+	ctx context.Context, events []expiredHealthEvent, cutoff time.Time,
+) (int64, error) {
+	candidates := cleanupGroups{}
 
-	var events []expiredHealthEvent
-	if err := cursor.All(ctx, &events); err != nil {
-		return nil, nil, fmt.Errorf("read expired drains and quarantines: %w", err)
-	}
+	var ends []expiredHealthEvent
 
-	drainSince := map[string]time.Time{}
-	quarantined := map[string]struct{}{}
+	sessions := map[string]quarantineSession{}
 
 	for _, event := range events {
-		node := event.HealthEvent.NodeName
+		state := event.state()
+		switch {
+		case state.drain == string(model.StatusInProgress):
+			continue
+		case slices.Contains(quarantineEndedStatuses, state.quarantine):
+			ends = append(ends, event)
+			continue
+		case slices.Contains(quarantineOpenStatuses, state.quarantine):
+			keep, err := c.keepQuarantined(ctx, sessions, event, cutoff)
+			if err != nil {
+				return 0, err
+			}
 
-		if event.Status.Drain.Status == string(model.StatusInProgress) {
-			if since, ok := drainSince[node]; !ok || event.CreatedAt.Before(since) {
-				drainSince[node] = event.CreatedAt
+			if keep {
+				continue
 			}
 		}
 
-		if slices.Contains(quarantineOpenStatuses, event.Status.NodeQuarantined) {
-			quarantined[node] = struct{}{}
+		candidates.add(event)
+	}
+
+	deleted, err := c.remove(ctx, candidates, cutoff)
+	if err != nil || len(ends) == 0 {
+		return deleted, err
+	}
+
+	n, err := c.deleteEnds(ctx, ends, cutoff)
+
+	return deleted + n, err
+}
+
+type quarantineSession struct {
+	ended  time.Time
+	recent bool
+}
+
+// An old fault on a quiet node can have finished draining only moments ago.
+// node-drainer writes drainfinishtimestamp in the same update as its successful status.
+// Give fault-remediation one retention from that handoff, bounded even if the node disappears.
+func (event expiredHealthEvent) pendingHandoff(cutoff time.Time) bool {
+	status := event.Status
+	drain := status.UserPodsEvictionStatus.Status
+
+	return (drain == datastore.Status(model.StatusSucceeded) || drain == datastore.Status(model.AlreadyDrained)) &&
+		status.FaultRemediated == nil && status.DrainFinishTimestamp != nil &&
+		!status.DrainFinishTimestamp.AsTime().Before(cutoff)
+}
+
+func (c *healthEventsCleaner) keepQuarantined(ctx context.Context, sessions map[string]quarantineSession,
+	event expiredHealthEvent, cutoff time.Time) (bool, error) {
+	node := event.HealthEvent.NodeName
+
+	session, ok := sessions[node]
+	if !ok {
+		ended, err := c.eventTime(ctx, map[string]any{
+			fieldHealthEventNodeName: node,
+			fieldNodeQuarantined:     map[string]any{operatorIn: quarantineEndedStatuses},
+		}, -1)
+		if err != nil {
+			return false, err
+		}
+
+		recent, err := c.eventTime(ctx, map[string]any{
+			fieldHealthEventNodeName: node, fieldCreatedAt: map[string]any{"$gte": cutoff},
+		}, 0)
+		if err != nil {
+			return false, err
+		}
+
+		session = quarantineSession{ended: ended, recent: !recent.IsZero()}
+		sessions[node] = session
+	}
+
+	return !session.ended.After(event.CreatedAt) && (session.recent || event.pendingHandoff(cutoff)), nil
+}
+
+// Cold start needs each later end marker while an older drain is InProgress.
+// Check for a surviving quarantine record too, including one skipped by the delete guard.
+func (c *healthEventsCleaner) deleteEnds(
+	ctx context.Context, ends []expiredHealthEvent, cutoff time.Time,
+) (int64, error) {
+	oldest := map[string]time.Time{}
+	candidates := cleanupGroups{}
+
+	for _, end := range ends {
+		node := end.HealthEvent.NodeName
+
+		first, ok := oldest[node]
+		if !ok {
+			t, err := c.eventTime(ctx, map[string]any{
+				fieldHealthEventNodeName: node,
+				operatorOr: []any{
+					map[string]any{fieldDrainStatus: string(model.StatusInProgress)},
+					map[string]any{fieldNodeQuarantined: map[string]any{operatorIn: quarantineOpenStatuses}},
+				},
+			}, 1)
+			if err != nil {
+				return 0, err
+			}
+
+			first = t
+			oldest[node] = first
+		}
+
+		if first.IsZero() || !first.Before(end.CreatedAt) {
+			candidates.add(end)
 		}
 	}
 
-	return drainSince, slices.Sorted(maps.Keys(quarantined)), nil
+	return c.remove(ctx, candidates, cutoff)
 }
 
-// openQuarantine returns the filter of the Quarantined and AlreadyQuarantined events of a node
-// whose quarantine has not ended: those with no later UnQuarantined or Cancelled event.
-// fault-remediation's pending remediations are such events, and it drops one whose document is
-// gone, leaving the node quarantined. A quarantined node that is deleted gets no end event, so its
-// events are kept only while the node has an event newer than the cutoff: a deleted node's events
-// expire one retention after its last. It returns nil when the node has no such event.
-func (c *healthEventsCleaner) openQuarantine(
-	ctx context.Context, node string, cutoff time.Time,
-) (map[string]any, error) {
-	_, alive, err := c.findOne(ctx, map[string]any{
-		fieldHealthEventNodeName: node,
-		fieldCreatedAt:           map[string]any{"$gte": cutoff},
-	}, nil)
-	if err != nil || !alive {
-		return nil, err
+func (c *healthEventsCleaner) eventTime(ctx context.Context, filter map[string]any, order int) (time.Time, error) {
+	var opts *client.FindOneOptions
+	if order != 0 {
+		opts = &client.FindOneOptions{Sort: map[string]any{fieldCreatedAt: order}}
 	}
 
-	open := map[string]any{
-		fieldHealthEventNodeName: node,
-		fieldNodeQuarantined:     map[string]any{operatorIn: quarantineOpenStatuses},
+	var event struct {
+		CreatedAt time.Time `bson:"createdAt"`
 	}
 
-	ended, found, err := c.findOne(ctx, map[string]any{
-		fieldHealthEventNodeName: node,
-		fieldNodeQuarantined:     map[string]any{operatorIn: quarantineEndedStatuses},
-	}, &client.FindOneOptions{Sort: map[string]any{fieldCreatedAt: -1}})
-	if err != nil {
-		return nil, err
-	}
-
-	if found {
-		open[fieldCreatedAt] = map[string]any{"$gte": ended.CreatedAt}
-	}
-
-	return open, nil
-}
-
-func (c *healthEventsCleaner) findOne(
-	ctx context.Context, filter map[string]any, options *client.FindOneOptions,
-) (expiredHealthEvent, bool, error) {
-	var event expiredHealthEvent
-
-	result, err := c.db.FindOne(ctx, filter, options)
+	result, err := c.db.FindOne(ctx, filter, opts)
 	if err == nil {
 		err = result.Decode(&event)
 	}
 
 	if client.IsNoDocumentsError(err) {
-		return event, false, nil
+		return time.Time{}, nil
 	}
 
 	if err != nil {
-		return event, false, fmt.Errorf("find a health event of node %s: %w", filter[fieldHealthEventNodeName], err)
+		return time.Time{}, fmt.Errorf("find a health event of node %s: %w", filter[fieldHealthEventNodeName], err)
 	}
 
-	return event, true, nil
+	return event.CreatedAt, nil
 }

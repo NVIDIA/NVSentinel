@@ -110,7 +110,7 @@ func NewAdaptedMongoStore(ctx context.Context, certMountPath *string,
 
 	// Initialize store implementations
 	store.healthStore = NewMongoHealthEventStore(databaseClient, collectionClient)
-	store.eventsCleaner = startHealthEventsCleaner(ctx, databaseClient)
+	store.eventsCleaner = startHealthEventsCleaner(ctx, databaseClient, retentionFile)
 
 	slog.Info("Successfully created adapted MongoDB store")
 

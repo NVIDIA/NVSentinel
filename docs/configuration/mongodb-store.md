@@ -555,22 +555,28 @@ mongodb-store:
 
 ### Expiry with fault-quarantine
 
-A TTL index deletes a health event when the health event becomes older than `collectionExpirySeconds`. The TTL index does not examine the state of the health event. A drain or a quarantine can last longer than `collectionExpirySeconds`. If the TTL index deletes the health event of a drain that waits for pods, node-drainer retries the drain without end. If the TTL index deletes the health events of a quarantined node, fault-remediation drops the pending remediation, and the node stays quarantined.
+With `AllowCompletion`, a drain can outlast the retention period. node-drainer still needs the original event to finish the drain. fault-remediation needs that event after the drain finishes. A TTL index can delete it while either component waits.
 
-If `global.faultQuarantine.enabled` is `true`, the init Job drops the TTL index on `HealthEvents.createdAt`. For an external MongoDB, the setup Job drops it. The components that open the datastore then delete the health events that are older than `collectionExpirySeconds`. Each component does this when it starts and then once an hour. fault-quarantine is one of these components, so the cleanup runs in each deployment that has no TTL index. The cleanup keeps three kinds of expired health events, as the PostgreSQL datastore does:
+With `global.faultQuarantine.enabled=true`, the bundled MongoDB init Job or the external MongoDB setup Job drops the TTL index on `HealthEvents.createdAt`. Only the fault-quarantine workload runs cleanup. If it stops, expired events accumulate. With fault-quarantine disabled, the Job maintains the TTL index. `MaintenanceEvents` keeps its own TTL index in both cases.
 
-- The health event of a drain in progress.
-- The `UnQuarantined` and `Cancelled` health events of a node whose kept drain started before them.
-- The `Quarantined` and `AlreadyQuarantined` health events of a quarantine that has not ended.
+For external MongoDB with `global.datastore.setupJob.enabled=false`, the operator manages indexes and retention. The chart does not start cleanup or change the indexes. A TTL index on `HealthEvents.createdAt` can still delete active work. Arrange an alternative retention policy before removing it.
 
-For the full rules, see [Health event retention](postgresql-store.md#health-event-retention).
+Cleanup runs at startup and hourly. It scans up to 100 batches of 1,000 expired events per pass and resumes a backlog after one minute. It applies these rules to events older than `collectionExpirySeconds`:
 
-- The components read `collectionExpirySeconds` when they start. If you change the value, restart the components that open the datastore.
-- Each cleanup run is one `deleteMany` operation. The components use no lock between their runs, because all runs delete by the same rules.
-- The init Job also creates an index on `healthevent.nodename`, `healtheventstatus.nodequarantined` and `createdAt`. The cleanup uses this index to find the health event that ended the quarantine of a node.
-- If fault-quarantine is disabled, no node is quarantined or drained. Then the init Job keeps or creates the TTL index on `HealthEvents.createdAt`.
-- `MaintenanceEvents` keeps its TTL index in all configurations.
-- For an external MongoDB with `global.datastore.setupJob.enabled` set to `false`, drop the TTL index on `HealthEvents.createdAt` yourself. While this index exists, it deletes all expired health events, including the health events that the cleanup keeps.
+- Keep every drain with status `InProgress`.
+- Keep `Quarantined` and `AlreadyQuarantined` events if the node has a recent event and no later `UnQuarantined` or `Cancelled` event ended the session. A recent event falls within the retention period.
+- For an open session on a quiet node, keep a pending `Succeeded` or `AlreadyDrained` event for one retention period after `drainfinishtimestamp`. This extra time applies only when the timestamp exists and `faultremediated` is unset. After that interval, a silent node can lose its pending event.
+- Remove expired session records before their end markers. Keep the markers while an earlier drain in progress or quarantine record still needs them.
+
+The chart mounts the retention setting from a ConfigMap. Kubernetes propagates changes asynchronously. The cleaner reads the mounted value for each batch and checks it again before deletion. An invalid or unreadable value stops the pass. No pod restart is required.
+
+When increasing retention, the old value still applies until each cleaner observes the change. Check the ConfigMap and each fault-quarantine pod's latest `Using MongoDB health event retention` log entry for the new `seconds` value. This can take another cleanup interval. For a strict cutover, stop the cleaners before the change and start them after verifying the ConfigMap. Pausing fault-quarantine also pauses its fault processing.
+
+**Upgrade and rollback**
+
+After an upgrade, check the Job result and confirm that `HealthEvents.createdAt` has no TTL index when cleanup is enabled. The old index can still expire events until the Job drops it. Cleanup cannot restore deleted events.
+
+Before disabling fault-quarantine or rolling back to a chart that restores TTL, pause new fault processing. Let outstanding drains, remediations and dependent quarantine sessions finish. Verify that no active task still needs an expired event. Restoring TTL can delete those records without a grace period.
 
 ### SCRAM Application User
 

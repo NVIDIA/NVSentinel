@@ -2104,9 +2104,9 @@ janitor:
 ################################################################################
 mongodb-store:
   # TTL expireAfterSeconds. Default 2592000 (30d); production often 604800 (7d).
-  # In-cluster and external Mongo. Job name includes this value so helm/argo rerun collMod.
-  # With global.faultQuarantine.enabled the components expire health events in place of the TTL
-  # index, and keep the events of drains in progress and of nodes still quarantined.
+  # When NVSentinel manages MongoDB indexes and global.faultQuarantine.enabled is true,
+  # the fault-quarantine pod reads this value from a mounted ConfigMap before each cleanup batch.
+  # For external MongoDB with global.datastore.setupJob.enabled=false, you manage expiry.
   collectionExpirySeconds: 2592000
 
   # Oplog size in MiB (MongoDB minimum 990). Set this from the sizing

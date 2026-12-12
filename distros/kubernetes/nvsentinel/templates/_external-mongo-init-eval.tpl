@@ -50,10 +50,8 @@ function ensureTTL(collName, field) {
   }
 }
 {{- if dig "faultQuarantine" "enabled" false .Values.global }}
-// fault-quarantine is enabled, so a drain or a quarantine can outlast the expiry. The components
-// then delete the expired health events and keep those of drains in progress and of open
-// quarantines. The TTL index would delete those too, so it is dropped. Without fault-quarantine
-// no node is quarantined or drained, and ensureTTL keeps the index.
+// The fault-quarantine pod removes expired health events and keeps the events of active work.
+// The TTL index cannot make that distinction.
 function dropTTL(collName, field) {
   var existing = db.getCollection(collName).getIndexes().find(function(idx) {
     return idx.key && idx.key[field] === 1 && Object.keys(idx.key).length === 1 && idx.expireAfterSeconds != null;

@@ -26,6 +26,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/nvidia/nvsentinel/store-client/pkg/client"
 )
@@ -33,11 +34,21 @@ import (
 // cleanupTestClient runs the cleaner's filters on a real collection.
 type cleanupTestClient struct {
 	client.DatabaseClient
-	collection *mongo.Collection
+	collection   *mongo.Collection
+	beforeDelete func(context.Context)
 }
 
-func (c cleanupTestClient) Find(ctx context.Context, filter any, _ *client.FindOptions) (client.Cursor, error) {
-	return c.collection.Find(ctx, filter)
+func (c cleanupTestClient) Find(ctx context.Context, filter any, opts *client.FindOptions) (client.Cursor, error) {
+	findOptions := options.Find()
+	if opts != nil && opts.Sort != nil {
+		findOptions.SetSort(opts.Sort)
+	}
+
+	if opts != nil && opts.Limit != nil {
+		findOptions.SetLimit(*opts.Limit)
+	}
+
+	return c.collection.Find(ctx, filter, findOptions)
 }
 
 func (c cleanupTestClient) FindOne(
@@ -51,7 +62,12 @@ func (c cleanupTestClient) FindOne(
 	return c.collection.FindOne(ctx, filter, findOptions), nil
 }
 
-func (c cleanupTestClient) DeleteManyDocuments(ctx context.Context, filter any) (int64, error) {
+func (c *cleanupTestClient) DeleteManyDocuments(ctx context.Context, filter any) (int64, error) {
+	if c.beforeDelete != nil {
+		c.beforeDelete(ctx)
+		c.beforeDelete = nil
+	}
+
 	result, err := c.collection.DeleteMany(ctx, filter)
 	if err != nil {
 		return 0, err
@@ -62,14 +78,13 @@ func (c cleanupTestClient) DeleteManyDocuments(ctx context.Context, filter any) 
 
 // NVSENTINEL_TEST_MONGODB_URI must point to a disposable MongoDB. The test uses its own database
 // and drops it.
-func TestHealthEventsCleaner_Integration_KeepsDrainsInProgressAndOpenQuarantines(t *testing.T) {
+func newCleanupCollection(t *testing.T) *mongo.Collection {
+	t.Helper()
+
 	uri := os.Getenv("NVSENTINEL_TEST_MONGODB_URI")
 	if uri == "" {
 		t.Skip("set NVSENTINEL_TEST_MONGODB_URI to run the MongoDB health events cleanup test")
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
 
 	mongoClient, err := mongo.Connect(options.Client().ApplyURI(uri))
 	require.NoError(t, err)
@@ -77,9 +92,19 @@ func TestHealthEventsCleaner_Integration_KeepsDrainsInProgressAndOpenQuarantines
 	database := mongoClient.Database("nvsentinel_cleanup_" + bson.NewObjectID().Hex())
 
 	t.Cleanup(func() {
-		require.NoError(t, database.Drop(context.Background()))
-		require.NoError(t, mongoClient.Disconnect(context.Background()))
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		require.NoError(t, database.Drop(ctx))
+		require.NoError(t, mongoClient.Disconnect(ctx))
 	})
+
+	return database.Collection("HealthEvents")
+}
+
+func TestHealthEventsCleaner_Integration_KeepsDrainsInProgressAndOpenQuarantines(t *testing.T) {
+	collection := newCleanupCollection(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
 
 	const day = 24 * time.Hour
 
@@ -92,6 +117,8 @@ func TestHealthEventsCleaner_Integration_KeepsDrainsInProgressAndOpenQuarantines
 		age         time.Duration
 		quarantined any
 		drain       string
+		finishedAgo time.Duration
+		remediated  bson.M
 		kept        bool
 	}{
 		{name: "expired", node: "plain", age: 8 * day},
@@ -117,7 +144,19 @@ func TestHealthEventsCleaner_Integration_KeepsDrainsInProgressAndOpenQuarantines
 		{name: "never ended", node: "never-ended", age: 9 * day, quarantined: "Quarantined", drain: "Succeeded", kept: true},
 		{name: "never ended, node reports", node: "never-ended", age: day, kept: true},
 
-		// The same quarantine on a node whose last event has expired: the node is gone.
+		// A quiet node and a deleted node can both stop reporting. Only a recent,
+		// successful drain still awaiting remediation gets another retention.
+		{name: "quiet, just drained", node: "quiet", age: 9 * day, quarantined: "Quarantined",
+			drain: "Succeeded", finishedAgo: time.Minute, kept: true},
+		{name: "quiet, at cutoff", node: "quiet", age: 9 * day, quarantined: "AlreadyQuarantined",
+			drain: "AlreadyDrained", finishedAgo: 7 * day, kept: true},
+		{name: "quiet, past cutoff", node: "quiet", age: 9 * day, quarantined: "Quarantined",
+			drain: "Succeeded", finishedAgo: 7*day + time.Millisecond},
+		{name: "quiet, remediation failed", node: "quiet", age: 9 * day, quarantined: "Quarantined",
+			drain: "Succeeded", finishedAgo: time.Minute, remediated: bson.M{"value": false}},
+		{name: "quiet, closed", node: "closed", age: 9 * day, quarantined: "Quarantined",
+			drain: "Succeeded", finishedAgo: 2 * day},
+		{name: "quiet, end", node: "closed", age: day, quarantined: "UnQuarantined", kept: true},
 		{name: "deleted node", node: "deleted", age: 9 * day, quarantined: "Quarantined", drain: "Succeeded"},
 
 		// Quarantines that ended, by an event that has not expired or by a cancellation.
@@ -128,19 +167,26 @@ func TestHealthEventsCleaner_Integration_KeepsDrainsInProgressAndOpenQuarantines
 		{name: "cancelled, node reports", node: "cancelled", age: day, kept: true},
 	}
 
-	collection := database.Collection("HealthEvents")
-
 	var want []string
 
 	for _, event := range events {
+		status := bson.M{
+			"nodequarantined":        event.quarantined,
+			"userpodsevictionstatus": bson.M{"status": event.drain},
+		}
+		if event.finishedAgo > 0 {
+			status["drainfinishtimestamp"] = timestamppb.New(now.Add(-event.finishedAgo))
+		}
+
+		if event.remediated != nil {
+			status["faultremediated"] = event.remediated
+		}
+
 		_, err := collection.InsertOne(ctx, bson.M{
-			"name":        event.name,
-			"createdAt":   now.Add(-event.age),
-			"healthevent": bson.M{"nodename": event.node},
-			"healtheventstatus": bson.M{
-				"nodequarantined":        event.quarantined,
-				"userpodsevictionstatus": bson.M{"status": event.drain},
-			},
+			"name":              event.name,
+			"createdAt":         now.Add(-event.age),
+			"healthevent":       bson.M{"nodename": event.node},
+			"healtheventstatus": status,
 		})
 		require.NoError(t, err)
 
@@ -149,7 +195,7 @@ func TestHealthEventsCleaner_Integration_KeepsDrainsInProgressAndOpenQuarantines
 		}
 	}
 
-	db := cleanupTestClient{collection: collection}
+	db := &cleanupTestClient{collection: collection}
 	cleaner := &healthEventsCleaner{db: db, deleter: db, retention: 7 * day}
 
 	deleted, err := cleaner.run(ctx, now)
@@ -171,8 +217,82 @@ func TestHealthEventsCleaner_Integration_KeepsDrainsInProgressAndOpenQuarantines
 
 	require.Equal(t, want, got)
 
-	// A second run, as from another component, finds nothing to delete.
+	// Repeating the pass at the same cutoff is idempotent.
 	deleted, err = cleaner.run(ctx, now)
 	require.NoError(t, err)
 	require.Zero(t, deleted)
+}
+
+func TestHealthEventsCleaner_Integration_StateChangesKeepTheEventAndItsEnd(t *testing.T) {
+	collection := newCleanupCollection(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	old := now.Add(-3 * time.Hour)
+	_, err := collection.InsertMany(ctx, []any{
+		bson.M{"_id": "pending", "createdAt": old, "healthevent": bson.M{"nodename": "live"}},
+		bson.M{"_id": "report", "createdAt": now, "healthevent": bson.M{"nodename": "live"}},
+		bson.M{"_id": "fault", "createdAt": old, "healthevent": bson.M{"nodename": "closed"},
+			"healtheventstatus": bson.M{"nodequarantined": "Quarantined"}},
+		bson.M{"_id": "end", "createdAt": old.Add(time.Minute), "healthevent": bson.M{"nodename": "closed"},
+			"healtheventstatus": bson.M{"nodequarantined": "Cancelled"}},
+		bson.M{"_id": "ordinary", "createdAt": old},
+	})
+	require.NoError(t, err)
+
+	update := func(ctx context.Context, id, field, value string) {
+		t.Helper()
+		res, err := collection.UpdateOne(ctx, bson.M{"_id": id}, bson.M{"$set": bson.M{field: value}})
+		require.NoError(t, err)
+		require.EqualValues(t, 1, res.ModifiedCount)
+	}
+
+	db := &cleanupTestClient{collection: collection, beforeDelete: func(ctx context.Context) {
+		update(ctx, "pending", "healtheventstatus.nodequarantined", "Quarantined")
+		update(ctx, "fault", "healtheventstatus.userpodsevictionstatus.status", "InProgress")
+	}}
+	cleaner := healthEventsCleaner{db: db, deleter: db, retention: time.Hour}
+	deleted, err := cleaner.run(ctx, now)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, deleted)
+	require.ErrorIs(t, collection.FindOne(ctx, bson.M{"_id": "ordinary"}).Err(), mongo.ErrNoDocuments)
+
+	// A cold start can still see the cancellation. Once the drain stops, both records expire.
+	require.NoError(t, collection.FindOne(ctx, bson.M{"_id": "end"}).Err())
+	update(ctx, "fault", "healtheventstatus.userpodsevictionstatus.status", "Cancelled")
+	deleted, err = cleaner.run(ctx, now)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, deleted)
+	require.NoError(t, collection.FindOne(ctx, bson.M{"_id": "pending"}).Err())
+}
+
+func TestHealthEventsCleaner_Integration_PagesPastProtectedEventsWithEqualTimestamps(t *testing.T) {
+	collection := newCleanupCollection(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+
+	cutoff := time.Now().UTC().Truncate(time.Millisecond)
+	old := cutoff.Add(-time.Hour)
+	docs := make([]any, 0, cleanupBatchSize+1)
+	for i := range cleanupBatchSize {
+		docs = append(docs, bson.M{"_id": i, "createdAt": old,
+			"healtheventstatus": bson.M{"userpodsevictionstatus": bson.M{"status": "InProgress"}}})
+	}
+
+	docs = append(docs, bson.M{"_id": cleanupBatchSize, "createdAt": old})
+	_, err := collection.InsertMany(ctx, docs)
+	require.NoError(t, err)
+	db := &cleanupTestClient{collection: collection}
+	cleaner := healthEventsCleaner{db: db, deleter: db}
+	n, err := cleaner.deleteBatch(ctx, cutoff)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	require.True(t, cleaner.next.set)
+
+	n, err = cleaner.deleteBatch(ctx, cutoff)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+	require.False(t, cleaner.next.set)
+	require.ErrorIs(t, collection.FindOne(ctx, bson.M{"_id": cleanupBatchSize}).Err(), mongo.ErrNoDocuments)
 }

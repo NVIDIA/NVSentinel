@@ -125,9 +125,21 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 3
             failureThreshold: 3
+          {{- /* Match the init Job for bundled MongoDB and the optional setup Job for external MongoDB. */}}
+          {{- $datastore := .Values.global.datastore | default dict }}
+          {{- $bundled := .Values.global.mongodbStore.enabled }}
+          {{- $mongo := or (and $bundled (not $datastore)) (eq $datastore.provider "mongodb") }}
+          {{- $cleanup := and $mongo (or $bundled (ne (($datastore.setupJob).enabled | toString) "false")) }}
+          {{- $configMap := ternary "mongodb-config" (printf "%s-datastore-config" .Release.Name) (empty $datastore) }}
           volumeMounts:
           - name: config-volume
             mountPath: /etc/config
+          {{- if $cleanup }}
+          # A directory mount receives expiry changes without a pod restart.
+          - name: health-events-retention
+            mountPath: /etc/nvsentinel/health-events
+            readOnly: true
+          {{- end }}
           {{- $certMountPath := include "nvsentinel.mongodb.certMountPath" . }}
           {{- if $certMountPath }}
           {{- if and .Values.global.datastore (eq .Values.global.datastore.provider "postgresql") }}
@@ -157,6 +169,10 @@ spec:
             # App name for connection identification in logs and currentOp
             - name: APP_NAME
               value: {{ .Chart.Name | quote }}
+            {{- if $cleanup }}
+            - name: MONGODB_HEALTH_EVENTS_CLEANUP_ENABLED
+              value: "true"
+            {{- end }}
             {{- if .Values.global.auditLogging.enabled }}
             {{- include "nvsentinel.auditLogging.envVars" . | nindent 12 }}
             {{- end }}
@@ -178,13 +194,21 @@ spec:
             {{- end }}
           envFrom:
             - configMapRef:
-                name: {{ if .Values.global.datastore }}{{ .Release.Name }}-datastore-config{{ else }}mongodb-config{{ end }}
+                name: {{ $configMap }}
                 optional: true
             {{- include "nvsentinel.datastore.secretEnvFrom" . | nindent 12 }}
       volumes:
       - name: config-volume
         configMap:
           name: {{ include "fault-quarantine.fullname" . }}
+      {{- if $cleanup }}
+      - name: health-events-retention
+        configMap:
+          name: {{ $configMap }}
+          items:
+            - key: MONGODB_COLLECTION_EXPIRY_SECONDS
+              path: retention-seconds
+      {{- end }}
       {{- if and .Values.clientCertMountPath $pgClientCert }}
       - name: postgresql-client-cert-original
         secret:

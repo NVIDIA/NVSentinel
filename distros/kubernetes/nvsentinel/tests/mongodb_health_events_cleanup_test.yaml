@@ -1,0 +1,145 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+suite: MongoDB health event cleanup
+release:
+  name: nvsentinel
+templates:
+  - charts/fault-quarantine/templates/deployment.yaml
+  - charts/fault-quarantine/templates/configmap.yaml
+  - charts/health-events-analyzer/templates/deployment.yaml
+  - charts/health-events-analyzer/templates/configmap.yaml
+  - charts/mongodb-store/templates/configmap.yaml
+  - templates/configmap-datastore.yaml
+set:
+  global.faultQuarantine.enabled: true
+tests:
+  - it: gives fault-quarantine the bundled MongoDB expiry as a directory mount that updates on upgrade
+    set:
+      global.mongodbStore.enabled: true
+      mongodb-store.collectionExpirySeconds: 604800
+    asserts:
+      - contains: &enabled
+          path: spec.template.spec.containers[0].env
+          content:
+            name: MONGODB_HEALTH_EVENTS_CLEANUP_ENABLED
+            value: "true"
+        template: charts/fault-quarantine/templates/deployment.yaml
+      - contains: &mount
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: health-events-retention
+            mountPath: /etc/nvsentinel/health-events
+            readOnly: true
+        template: charts/fault-quarantine/templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: health-events-retention
+            configMap:
+              name: mongodb-config
+              items: &retention
+                - key: MONGODB_COLLECTION_EXPIRY_SECONDS
+                  path: retention-seconds
+        template: charts/fault-quarantine/templates/deployment.yaml
+      - equal:
+          path: data.MONGODB_COLLECTION_EXPIRY_SECONDS
+          value: "604800"
+        template: charts/mongodb-store/templates/configmap.yaml
+
+  - it: uses the same projection after a change to the bundled expiry
+    set:
+      global.mongodbStore.enabled: true
+      mongodb-store.collectionExpirySeconds: 2592000
+    asserts:
+      - contains: *mount
+        template: charts/fault-quarantine/templates/deployment.yaml
+      - equal:
+          path: data.MONGODB_COLLECTION_EXPIRY_SECONDS
+          value: "2592000"
+        template: charts/mongodb-store/templates/configmap.yaml
+
+  - it: reads the expiry from the datastore ConfigMap for a managed external MongoDB
+    set:
+      global.datastore.provider: mongodb
+      global.datastore.credentialsFromSecret.name: external-mongodb
+      mongodb-store.collectionExpirySeconds: 864000
+    asserts:
+      - contains: *enabled
+        template: charts/fault-quarantine/templates/deployment.yaml
+      - contains: *mount
+        template: charts/fault-quarantine/templates/deployment.yaml
+      - contains: &datastoreVolume
+          path: spec.template.spec.volumes
+          content:
+            name: health-events-retention
+            configMap:
+              name: nvsentinel-datastore-config
+              items: *retention
+        template: charts/fault-quarantine/templates/deployment.yaml
+      - equal:
+          path: data.MONGODB_COLLECTION_EXPIRY_SECONDS
+          value: "864000"
+        template: templates/configmap-datastore.yaml
+
+  - it: uses the configured datastore in a bundled MongoDB deployment with connection settings
+    template: charts/fault-quarantine/templates/deployment.yaml
+    set:
+      global.mongodbStore.enabled: true
+      global.datastore.provider: mongodb
+      global.datastore.connection.host: mongodb-headless
+    asserts:
+      - contains: *enabled
+      - contains: *datastoreVolume
+
+  - it: leaves expiry to the operator when the external setup Job is disabled
+    template: charts/fault-quarantine/templates/deployment.yaml
+    set:
+      global.datastore.provider: mongodb
+      global.datastore.credentialsFromSecret.name: external-mongodb
+      global.datastore.setupJob.enabled: false
+    asserts: &disabled
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: MONGODB_HEALTH_EVENTS_CLEANUP_ENABLED
+          any: true
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: health-events-retention
+          any: true
+
+  - it: leaves PostgreSQL cleanup unchanged
+    template: charts/fault-quarantine/templates/deployment.yaml
+    set:
+      global.datastore.provider: postgresql
+    asserts: *disabled
+
+  - it: does not start a second cleaner in the analyzer
+    template: charts/health-events-analyzer/templates/deployment.yaml
+    set:
+      global.mongodbStore.enabled: true
+      global.healthEventsAnalyzer.enabled: true
+    asserts: *disabled
+
+  - it: does not transfer cleanup to the analyzer without fault-quarantine
+    template: charts/health-events-analyzer/templates/deployment.yaml
+    set:
+      global.faultQuarantine.enabled: false
+      global.healthEventsAnalyzer.enabled: true
+      global.datastore.provider: mongodb
+      global.datastore.credentialsFromSecret.name: external-mongodb
+      global.datastore.setupJob.enabled: false
+    asserts: *disabled
