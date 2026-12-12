@@ -27,7 +27,6 @@ import (
 	"sync"
 
 	"google.golang.org/grpc"
-	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/dynamicpb"
 
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/verdict"
@@ -61,11 +60,11 @@ func (c *Client) Evaluate(ctx context.Context, r verdict.Request) (*verdict.Verd
 	req, resp := dynamicpb.NewMessage(s.request), dynamicpb.NewMessage(s.response)
 
 	if r.XidFrom != nil {
-		req.Set(s.xidFrom, protoreflect.ValueOfInt64(*r.XidFrom))
+		s.setXidBound(req, s.xidFrom, *r.XidFrom)
 	}
 
 	if r.XidTo != nil {
-		req.Set(s.xidTo, protoreflect.ValueOfInt64(*r.XidTo))
+		s.setXidBound(req, s.xidTo, *r.XidTo)
 	}
 
 	if err := c.conn.Invoke(ctx, s.method, req, resp); err != nil {

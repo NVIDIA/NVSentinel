@@ -1278,16 +1278,17 @@ nvhv-health-monitor:
     # you build must add them:
     # - journalctl (systemd 236 or later), to read Xid and link-flap events from
     #   the host journal
-    # - the DCGM 4 client library (libdcgm.so.4), matching the cluster's
-    #   hostengine
+    # - the DCGM 4 client library (libdcgm.so.4), needed when dcgm.enabled is
+    #   true. NVHV loads libdcgm.so.4 dynamically, so package it from the same
+    #   DCGM release as the cluster's nv-hostengine where practical
     image:
       repository: ""
       tag: ""
       pullPolicy: IfNotPresent
     command: ["/health-validation"]
-    # Loopback port of NVHV's verdict API. With global.dcgm.mode
-    # external-hostengine the pod uses host networking, so this port must be
-    # free on the node.
+    # Loopback port of NVHV's verdict API. When dcgm.enabled is true with
+    # global.dcgm.mode external-hostengine, the pod uses host networking, so
+    # this port must be free on the node.
     port: 8080
     # Root without capabilities: the host journal files are owned by root
     securityContext:
@@ -1302,6 +1303,8 @@ nvhv-health-monitor:
     journalHostPaths:
       - /var/log
       - /run/log
+    # Optional liveness probe for the NVHV sidecar (unset by default).
+    livenessProbe: {}
     resources:
       limits:
         cpu: "1"
@@ -1310,19 +1313,38 @@ nvhv-health-monitor:
         cpu: 100m
         memory: 256Mi
 
+  # DCGM passive health-watch checks (dcgm_health_*), opt-in.
+  dcgm:
+    enabled: false
+    # Empty inherits nvhv-health-monitor.processingStrategy (default STORE_ONLY)
+    processingStrategy: ""
+    suppressedErrorCodes:
+      - DCGM_FR_CLOCK_THROTTLE_POWER
+      - DCGM_FR_CLOCKS_EVENT_POWER
+      - DCGM_FR_CLOCK_THROTTLE_THERMAL
+      - DCGM_FR_CLOCKS_EVENT_THERMAL
+      - DCGM_FR_NVLINK_EFFECTIVE_BER_THRESHOLD
+      - DCGM_FR_NVLINK_SYMBOL_BER_THRESHOLD
+    # Optional map overriding NVHV actions per code and severity:
+    # "DCGM_FR_<NAME>" (targets FAIL), "DCGM_FR_<NAME>:FAIL", or "DCGM_FR_<NAME>:WARN".
+    actionOverrides: {}
+
   # How often the monitor asks NVHV for a verdict
   pollInterval: 15s
 
   # How long NVHV may stay unreachable before NVHVUnreachable is sent
   unreachableThreshold: 5m
 
-  # How long a kind of check may keep failing to collect its data, while NVHV
-  # answers, before NVHV<KIND>CollectionFailure is sent
+  # How long DCGM connectivity, single-GPU DCGM collection, or a non-DCGM kind
+  # of check may keep failing while NVHV answers before
+  # NVHVDcgmConnectivityFailure, NVHVGpuDcgmCollectionFailure, or
+  # NVHV<KIND>CollectionFailure is sent
   collectionFailureThreshold: 5m
 
-  # STORE_ONLY (default) records the events; EXECUTE_REMEDIATION lets NVSentinel
-  # act on them. Faults get no healthy event, so with EXECUTE_REMEDIATION a
-  # cordoned node stays cordoned until something else uncordons it.
+  # Processing strategy of non-DCGM events and NVHVUnreachable: STORE_ONLY
+  # (default) records the events; EXECUTE_REMEDIATION lets NVSentinel act on
+  # them. Non-DCGM faults get no healthy event, so keep STORE_ONLY here and use
+  # dcgm.processingStrategy for DCGM remediation.
   processingStrategy: STORE_ONLY
 
   # Where health events go: socket or deployment. See docs/configuration/platform-connectors.md.

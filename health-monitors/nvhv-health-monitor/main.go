@@ -53,14 +53,23 @@ var (
 	unreachableAfter = flag.Duration("unreachable-threshold", 5*time.Minute,
 		"How long NVHV may stay unreachable before an NVHVUnreachable event is sent")
 	collectionFailureAfter = flag.Duration("collection-failure-threshold", 5*time.Minute,
-		"How long a kind of check may keep failing to collect its data, while NVHV answers, "+
-			"before an NVHV<kind>CollectionFailure event is sent")
+		"How long DCGM connectivity, single-GPU DCGM collection, or a non-DCGM category may keep failing "+
+			"while NVHV answers before NVHVDcgmConnectivityFailure, NVHVGpuDcgmCollectionFailure, or "+
+			"NVHV<kind>CollectionFailure is sent")
 	stateFile = flag.String("state-file", "/var/lib/nvhv-health-monitor/state.json",
-		"Keeps which outage events (NVHVUnreachable, NVHV<kind>CollectionFailure) are raised, "+
+		"Keeps which outage events (NVHVUnreachable, NVHV<kind>CollectionFailure, DCGM outages) are raised, "+
 			"so a restarted monitor still sends their healthy events. Empty disables it")
+	metadataPath = flag.String("metadata-path", "",
+		"Path to gpu_metadata.json for optional metadata.chassis_serial enrichment. Empty disables it")
 	processingStrategy = flag.String("processing-strategy", "STORE_ONLY",
-		"Processing strategy of every event: STORE_ONLY (record only) or EXECUTE_REMEDIATION. "+
-			"Faults get no recovery event, so only use EXECUTE_REMEDIATION if something else clears them")
+		"Processing strategy of non-DCGM events and NVHVUnreachable: STORE_ONLY (record only) or EXECUTE_REMEDIATION")
+	dcgmEnabled = flag.Bool("dcgm-enabled", false,
+		"Enable DCGM passive health-watch handling (dcgm_health_* watches and DCGM outage tracking)")
+	dcgmProcessingStrategy = flag.String("dcgm-processing-strategy", "",
+		"Processing strategy for DCGM events (STORE_ONLY or EXECUTE_REMEDIATION). "+
+			"Empty inherits --processing-strategy")
+	dcgmConfigPath = flag.String("dcgm-config", "",
+		"Path to YAML file with DCGM suppressedErrorCodes and actionOverrides. Empty uses none")
 	metricsPort = flag.Int("metrics-port", 2112,
 		"Port for Prometheus metrics and the /healthz endpoint")
 	platformConnectorSocket = flag.String("platform-connector-socket", "unix:///var/run/nvsentinel.sock",
@@ -96,7 +105,11 @@ func run() error {
 		CollectionFailureAfter:  *collectionFailureAfter,
 		MetricsPort:             *metricsPort,
 		StateFile:               *stateFile,
+		MetadataPath:            *metadataPath,
 		ProcessingStrategy:      *processingStrategy,
+		DCGMEnabled:             *dcgmEnabled,
+		DCGMProcessingStrategy:  *dcgmProcessingStrategy,
+		DCGMConfigPath:          *dcgmConfigPath,
 		PlatformConnectorSocket: *platformConnectorSocket,
 		PlatformConnectorToken:  *platformConnectorTokenPath,
 	})

@@ -30,6 +30,7 @@ import (
 	"github.com/nvidia/nvsentinel/commons/pkg/healthpub"
 	"github.com/nvidia/nvsentinel/commons/pkg/server"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/metadata"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/monitor"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/nvhvclient"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/poller"
@@ -48,7 +49,11 @@ type Params struct {
 	CollectionFailureAfter  time.Duration
 	MetricsPort             int
 	StateFile               string
+	MetadataPath            string
 	ProcessingStrategy      string
+	DCGMEnabled             bool
+	DCGMProcessingStrategy  string
+	DCGMConfigPath          string
 	PlatformConnectorSocket string
 	PlatformConnectorToken  string
 }
@@ -73,12 +78,15 @@ func (c *Components) Close() {
 
 // InitializeAll validates the parameters and builds every component.
 func InitializeAll(params Params) (*Components, error) {
-	strategy, err := validate(params)
+	validated, err := validate(params)
 	if err != nil {
 		return nil, err
 	}
 
-	slog.Info("Event handling strategy configured", "processingStrategy", params.ProcessingStrategy)
+	slog.Info("Event handling strategy configured",
+		"processingStrategy", params.ProcessingStrategy,
+		"dcgmEnabled", params.DCGMEnabled,
+		"dcgmProcessingStrategy", validated.dcgmStrategy.String())
 
 	nvhvConn, err := grpc.NewClient(params.NVHVAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -107,15 +115,24 @@ func InitializeAll(params Params) (*Components, error) {
 		slog.Warn("Read state file; starting without it", "path", params.StateFile, "error", err)
 	}
 
+	mdReader := metadata.NewReader(params.MetadataPath)
+
 	m := monitor.New(monitor.Config{
 		Agent:                  publisher.AgentName,
 		NodeName:               params.NodeName,
 		UnreachableAfter:       params.UnreachableAfter,
 		CollectionFailureAfter: params.CollectionFailureAfter,
 		Publish:                pub.Publish,
-		ProcessingStrategy:     strategy,
-		SavedState:             saved,
-		Save:                   stateFile.WriteState,
+		ProcessingStrategy:     validated.strategy,
+		DCGM: monitor.DCGMConfig{
+			Enabled:              params.DCGMEnabled,
+			ProcessingStrategy:   validated.dcgmStrategy,
+			SuppressedErrorCodes: validated.dcgmFileCfg.SuppressedErrorCodes,
+			ActionOverrides:      validated.dcgmFileCfg.ActionOverrides,
+			ChassisSerial:        mdReader.GetChassisSerial,
+		},
+		SavedState: saved,
+		Save:       stateFile.WriteState,
 	})
 
 	// Healthy while polls keep completing. A failed call to NVHV still counts:
@@ -146,24 +163,56 @@ func InitializeAll(params Params) (*Components, error) {
 	}, nil
 }
 
-// validate checks the parameters and returns the processing strategy.
-func validate(params Params) (pb.ProcessingStrategy, error) {
+type validatedConfig struct {
+	strategy     pb.ProcessingStrategy
+	dcgmStrategy pb.ProcessingStrategy
+	dcgmFileCfg  monitor.DCGMFileConfig
+}
+
+// validate checks the parameters and returns the resolved strategies and DCGM
+// policy configuration.
+func validate(params Params) (validatedConfig, error) {
 	if params.NodeName == "" {
-		return 0, errors.New("node name is required (--node-name or NODE_NAME)")
+		return validatedConfig{}, errors.New("node name is required (--node-name or NODE_NAME)")
 	}
 
 	if params.PollInterval <= 0 {
-		return 0, errors.New("poll-interval must be positive")
+		return validatedConfig{}, errors.New("poll-interval must be positive")
 	}
 
 	if params.RequestTimeout <= 0 {
-		return 0, errors.New("request-timeout must be positive")
+		return validatedConfig{}, errors.New("request-timeout must be positive")
 	}
 
-	strategy, ok := pb.ProcessingStrategy_value[params.ProcessingStrategy]
+	strategyVal, ok := pb.ProcessingStrategy_value[params.ProcessingStrategy]
 	if !ok {
-		return 0, fmt.Errorf("unexpected processingStrategy value: %q", params.ProcessingStrategy)
+		return validatedConfig{}, fmt.Errorf("unexpected processingStrategy value: %q", params.ProcessingStrategy)
 	}
 
-	return pb.ProcessingStrategy(strategy), nil
+	strategy := pb.ProcessingStrategy(strategyVal)
+	dcgmStrategy := strategy
+
+	if params.DCGMProcessingStrategy != "" {
+		val, ok := pb.ProcessingStrategy_value[params.DCGMProcessingStrategy]
+		if !ok || pb.ProcessingStrategy(val) == pb.ProcessingStrategy_UNSPECIFIED {
+			return validatedConfig{}, fmt.Errorf("unexpected dcgm-processing-strategy value: %q", params.DCGMProcessingStrategy)
+		}
+
+		dcgmStrategy = pb.ProcessingStrategy(val)
+	}
+
+	dcgmFileCfg, err := monitor.LoadDCGMConfigFile(params.DCGMConfigPath)
+	if err != nil {
+		return validatedConfig{}, err
+	}
+
+	if err := monitor.ValidateDCGMPolicy(dcgmFileCfg.SuppressedErrorCodes, dcgmFileCfg.ActionOverrides); err != nil {
+		return validatedConfig{}, fmt.Errorf("invalid DCGM configuration: %w", err)
+	}
+
+	return validatedConfig{
+		strategy:     strategy,
+		dcgmStrategy: dcgmStrategy,
+		dcgmFileCfg:  dcgmFileCfg,
+	}, nil
 }

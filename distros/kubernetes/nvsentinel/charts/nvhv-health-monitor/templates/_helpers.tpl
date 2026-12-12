@@ -198,48 +198,214 @@ A user-set affinity overrides the default and renders unchanged.
 {{- end -}}
 
 {{/*
-DCGM for NVHV, from global.dcgm. "addresses" is HV_DCGM_ADDRESS: an ordered
-list, of which NVHV uses the first that answers. NVHV only connects to a
-running hostengine and never starts DCGM itself. By global.dcgm.mode:
-- operator-service: every global.dcgm.service endpoint with its port.
-  global.dcgm.enabled is the switch for this Service integration: with it
-  false, there is no address.
-- external-hostengine: the hostengine runs on the node, at
-  global.dcgm.externalHostengine (default localhost:5555), so the pod uses
-  host networking ("hostNetwork"). NVHV's port (nvhv.port) and the metrics port
-  then bind on the node and must be free there, so the render fails while
-  global.gpuHealthMonitor.enabled is also set: that monitor binds the same
-  metrics port on the host network in this mode.
-- embedded-mode: not supported, no address.
-Any other mode fails the render. Without an address NVHV gets its DCGM checks
-disabled ("disabled"), so a node without a hostengine does not raise
-collection failures for good.
-Returns YAML: {addresses: "...", disabled: bool, hostNetwork: bool}.
+Whether DCGM passive health-watch support is enabled in nvhv-health-monitor.
+Must be a real YAML boolean (true or false); omitted or null defaults to false
+(for umbrella helper contexts that only receive user overrides).
+*/}}
+{{- define "nvhv-health-monitor.dcgmEnabled" -}}
+{{- $dcgm := .Values.dcgm | default dict -}}
+{{- $enabled := index $dcgm "enabled" -}}
+{{- if kindIs "invalid" $enabled -}}
+{{- $enabled = false -}}
+{{- else if not (kindIs "bool" $enabled) -}}
+{{- fail (printf "nvhv-health-monitor.dcgm.enabled must be a boolean (true or false), got %s %#v" (kindOf $enabled) $enabled) -}}
+{{- end -}}
+{{- if $enabled -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+DCGM for NVHV, from nvhv-health-monitor.dcgm.enabled and global.dcgm.
+When dcgm.enabled is false: NVHV opens no DCGM connection (the three unrelated
+continuous metric checks are always disabled in config.yaml), so HV_DCGM_ADDRESS,
+hostNetwork, and dcgm.version node selection are all omitted and Xid-only
+deployments work in every global.dcgm.mode.
+When dcgm.enabled is true: NVHV requires a reachable nv-hostengine:
+- operator-service: requires global.dcgm.enabled true and at least one
+  global.dcgm.service.endpoint entry.
+- external-hostengine: uses global.dcgm.externalHostengine (default
+  localhost:5555) and hostNetwork; fails if global.gpuHealthMonitor.enabled is
+  also true (hostNetwork metrics-port conflict).
+- embedded-mode: unsupported; fails the render.
+Returns YAML: {enabled: bool, addresses: "...", hostNetwork: bool}.
 */}}
 {{- define "nvhv-health-monitor.dcgm" -}}
-{{- $dcgm := (.Values.global).dcgm | default dict -}}
-{{- $mode := $dcgm.mode | default "operator-service" -}}
+{{- $dcgmGlobal := (.Values.global).dcgm | default dict -}}
+{{- $mode := $dcgmGlobal.mode | default "operator-service" -}}
 {{- if not (has $mode (list "operator-service" "external-hostengine" "embedded-mode")) -}}
 {{- fail (printf "nvhv-health-monitor: unsupported global.dcgm.mode %q; expected operator-service, external-hostengine or embedded-mode" $mode) -}}
 {{- end -}}
+{{- $enabled := include "nvhv-health-monitor.dcgmEnabled" . -}}
+{{- if not $enabled -}}
+enabled: false
+addresses: ""
+hostNetwork: false
+{{- else -}}
 {{- $addresses := list -}}
-{{- if and (eq $mode "operator-service") $dcgm.enabled -}}
-{{- $service := $dcgm.service | default dict -}}
+{{- if eq $mode "embedded-mode" -}}
+{{- fail "nvhv-health-monitor.dcgm.enabled is true, which is not supported with global.dcgm.mode embedded-mode because NVHV requires a running nv-hostengine (operator-service or external-hostengine)." -}}
+{{- else if eq $mode "operator-service" -}}
+{{- if not $dcgmGlobal.enabled -}}
+{{- fail "nvhv-health-monitor.dcgm.enabled is true with global.dcgm.mode operator-service, but global.dcgm.enabled is false so there is no DCGM Service endpoint for NVHV to connect to." -}}
+{{- end -}}
+{{- $service := $dcgmGlobal.service | default dict -}}
 {{- range splitList "," ($service.endpoint | default "") -}}
 {{- if trim . -}}
 {{- $addresses = append $addresses (printf "%s:%v" (trim .) ($service.port | default 5555)) -}}
 {{- end -}}
 {{- end -}}
+{{- if eq (len $addresses) 0 -}}
+{{- fail "nvhv-health-monitor.dcgm.enabled is true with global.dcgm.mode operator-service, but global.dcgm.service.endpoint is empty." -}}
+{{- end -}}
 {{- else if eq $mode "external-hostengine" -}}
 {{- if ((.Values.global).gpuHealthMonitor | default dict).enabled -}}
-{{- fail (printf "nvhv-health-monitor: global.gpuHealthMonitor.enabled is also true with global.dcgm.mode external-hostengine. Both monitors then run on the host network and bind metrics port %v on every node, so one of them cannot start. Disable one of them." (.Values.global).metricsPort) -}}
+{{- fail (printf "nvhv-health-monitor: global.gpuHealthMonitor.enabled is also true with global.dcgm.mode external-hostengine and nvhv-health-monitor.dcgm.enabled true. Both monitors then run on the host network and bind metrics port %v on every node, so one of them cannot start. Disable one of them or set nvhv-health-monitor.dcgm.enabled to false." (.Values.global).metricsPort) -}}
 {{- end -}}
-{{- $external := $dcgm.externalHostengine | default dict -}}
+{{- $external := $dcgmGlobal.externalHostengine | default dict -}}
 {{- $addresses = append $addresses (printf "%s:%v" ($external.endpoint | default "localhost") ($external.port | default 5555)) -}}
 {{- end -}}
+enabled: true
 addresses: {{ join "," $addresses | quote }}
-disabled: {{ if $addresses }}false{{ else }}true{{ end }}
 hostNetwork: {{ if eq $mode "external-hostengine" }}true{{ else }}false{{ end }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Convert pollInterval (Go duration such as 15s, 1m, 1m30s) into positive whole
+seconds for NVHV's dcgm_health.update_interval_seconds.
+*/}}
+{{- define "nvhv-health-monitor.dcgmPollIntervalSeconds" -}}
+{{- $raw := toString (.Values.pollInterval | default "15s") | trim -}}
+{{- if not (regexMatch "^([0-9]+h)?([0-9]+m)?([0-9]+s)?$" $raw) -}}
+{{- fail (printf "nvhv-health-monitor.pollInterval %q must be a positive whole-second duration (such as 15s or 1m) when dcgm.enabled is true" $raw) -}}
+{{- end -}}
+{{- $total := 0 -}}
+{{- if regexMatch "[0-9]+h" $raw -}}
+{{- $h := regexFind "[0-9]+h" $raw | trimSuffix "h" | int -}}
+{{- $total = add $total (mul $h 3600) -}}
+{{- end -}}
+{{- if regexMatch "[0-9]+m" $raw -}}
+{{- $m := regexFind "[0-9]+m" $raw | trimSuffix "m" | int -}}
+{{- $total = add $total (mul $m 60) -}}
+{{- end -}}
+{{- if regexMatch "[0-9]+s" $raw -}}
+{{- $s := regexFind "[0-9]+s" $raw | trimSuffix "s" | int -}}
+{{- $total = add $total $s -}}
+{{- end -}}
+{{- if le $total 0 -}}
+{{- fail (printf "nvhv-health-monitor.pollInterval %q must be greater than 0s when dcgm.enabled is true" $raw) -}}
+{{- end -}}
+{{- $total -}}
+{{- end -}}
+
+{{/*
+Validate dcgm.processingStrategy when set (empty inherits processingStrategy).
+*/}}
+{{- define "nvhv-health-monitor.dcgmProcessingStrategy" -}}
+{{- $s := ((.Values.dcgm | default dict).processingStrategy) | default "" | toString | trim -}}
+{{- if and $s (not (has $s (list "STORE_ONLY" "EXECUTE_REMEDIATION"))) -}}
+{{- fail (printf "nvhv-health-monitor.dcgm.processingStrategy must be empty, STORE_ONLY, or EXECUTE_REMEDIATION, got %q" $s) -}}
+{{- end -}}
+{{- $s -}}
+{{- end -}}
+
+{{/*
+Validate dcgm.suppressedErrorCodes syntax at helm template time so typos fail
+early instead of stopping pods at startup.
+*/}}
+{{- define "nvhv-health-monitor.validateDcgmSuppressedErrorCodes" -}}
+{{- $codes := (.Values.dcgm | default dict).suppressedErrorCodes -}}
+{{- if not (kindIs "invalid" $codes) -}}
+{{- if not (kindIs "slice" $codes) -}}
+{{- fail (printf "nvhv-health-monitor.dcgm.suppressedErrorCodes must be a list, got %s %v" (kindOf $codes) $codes) -}}
+{{- end -}}
+{{- range $entry := $codes -}}
+{{- $text := toString $entry | trim -}}
+{{- if not (regexMatch "^DCGM_FR_[A-Z0-9_]+(\\s*:\\s*(?i:WARN|FAIL))?$" $text) -}}
+{{- fail (printf "nvhv-health-monitor.dcgm.suppressedErrorCodes entry %q is invalid; expected DCGM_FR_<NAME> with optional :WARN or :FAIL suffix" $text) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Validate dcgm.actionOverrides key/value syntax at helm template time.
+*/}}
+{{- define "nvhv-health-monitor.validateDcgmActionOverrides" -}}
+{{- $overrides := (.Values.dcgm | default dict).actionOverrides -}}
+{{- $validActions := list "NONE" "COMPONENT_RESET" "CONTACT_SUPPORT" "RUN_FIELDDIAG" "RESTART_VM" "RESTART_BM" "REPLACE_VM" "RUN_DCGMEUD" -}}
+{{- $seen := dict -}}
+{{- if not (kindIs "invalid" $overrides) -}}
+{{- if not (kindIs "map" $overrides) -}}
+{{- fail (printf "nvhv-health-monitor.dcgm.actionOverrides must be a map, got %s %v" (kindOf $overrides) $overrides) -}}
+{{- end -}}
+{{- range $k, $v := $overrides -}}
+{{- $key := toString $k | trim -}}
+{{- if not (regexMatch "^DCGM_FR_[A-Z0-9_]+(\\s*:\\s*(?i:WARN|FAIL))?$" $key) -}}
+{{- fail (printf "nvhv-health-monitor.dcgm.actionOverrides key %q is invalid; expected DCGM_FR_<NAME>, DCGM_FR_<NAME>:FAIL, or DCGM_FR_<NAME>:WARN" $key) -}}
+{{- end -}}
+{{- $parts := splitList ":" $key -}}
+{{- $code := index $parts 0 | trim -}}
+{{- if eq $code "DCGM_FR_CLOCK_THROTTLE_POWER" -}}
+{{- $code = "DCGM_FR_CLOCKS_EVENT_POWER" -}}
+{{- else if eq $code "DCGM_FR_CLOCK_THROTTLE_THERMAL" -}}
+{{- $code = "DCGM_FR_CLOCKS_EVENT_THERMAL" -}}
+{{- else if eq $code "DCGM_FR_THROTTLING_VIOLATION" -}}
+{{- $code = "DCGM_FR_CLOCKS_EVENT_VIOLATION" -}}
+{{- end -}}
+{{- $sev := "FAIL" -}}
+{{- if gt (len $parts) 1 -}}
+{{- $sev = index $parts 1 | trim | upper -}}
+{{- end -}}
+{{- $canonicalKey := printf "%s:%s" $code $sev -}}
+{{- if hasKey $seen $canonicalKey -}}
+{{- fail (printf "nvhv-health-monitor.dcgm.actionOverrides has duplicate entries targeting %s (keys %q and %q)" $canonicalKey (index $seen $canonicalKey) $key) -}}
+{{- end -}}
+{{- $_ := set $seen $canonicalKey $key -}}
+{{- $action := toString $v | trim | upper -}}
+{{- if not (has $action $validActions) -}}
+{{- fail (printf "nvhv-health-monitor.dcgm.actionOverrides action %q for key %q is invalid; expected one of %s" (toString $v) $key (join ", " $validActions)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Host path to gpu_metadata.json (from global.metadataPath).
+*/}}
+{{- define "nvhv-health-monitor.metadataPath" -}}
+{{- ((.Values.global | default dict).metadataPath) | default "/var/lib/nvsentinel/gpu_metadata.json" -}}
+{{- end -}}
+
+{{/*
+ConfigMap data for nvhv-health-monitor-config (NVHV sidecar config.yaml and
+monitor dcgm-config.yaml). Defined as a helper so daemonset.yaml can hash it
+for checksum/config even when rendered without configmap.yaml in unit tests.
+*/}}
+{{- define "nvhv-health-monitor.configData" -}}
+{{- $dcgmEnabled := include "nvhv-health-monitor.dcgmEnabled" . }}
+{{- include "nvhv-health-monitor.validateDcgmSuppressedErrorCodes" . }}
+{{- include "nvhv-health-monitor.validateDcgmActionOverrides" . }}
+config.yaml: |
+  collection_timeout_seconds: 60
+  disabled_checks:
+    - gpu_average_power_draw
+    - gpu_performance_state
+    - nvlink_fabric
+    {{- if $dcgmEnabled }}
+    - ib_port_state
+    {{- end }}
+  {{- if $dcgmEnabled }}
+  dcgm_health:
+    update_interval_seconds: {{ include "nvhv-health-monitor.dcgmPollIntervalSeconds" . }}
+    max_keep_age_seconds: 300
+  experimental:
+    enabled: true
+  {{- end }}
+{{- if $dcgmEnabled }}
+{{- $dcgmCfg := dict "suppressedErrorCodes" ((.Values.dcgm | default dict).suppressedErrorCodes | default list) "actionOverrides" ((.Values.dcgm | default dict).actionOverrides | default dict) }}
+dcgm-config.yaml: |
+  {{- toYaml $dcgmCfg | nindent 2 }}
+{{- end }}
 {{- end -}}
 
 {{/*

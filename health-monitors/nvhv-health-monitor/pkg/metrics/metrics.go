@@ -21,11 +21,14 @@ import (
 )
 
 const (
-	labelNode      = "node"
-	labelCode      = "code"
-	labelCheckName = "check_name"
-	labelFatal     = "is_fatal"
-	labelHealthy   = "is_healthy"
+	labelNode               = "node"
+	labelCode               = "code"
+	labelCheckName          = "check_name"
+	labelFatal              = "is_fatal"
+	labelHealthy            = "is_healthy"
+	labelGPUUUID            = "gpu_uuid"
+	labelErrorCode          = "error_code"
+	labelProcessingStrategy = "processing_strategy"
 )
 
 var (
@@ -53,4 +56,23 @@ var (
 		Name: "nvhv_health_monitor_publish_failures_total",
 		Help: "Total number of event batches that failed to publish",
 	}, []string{labelNode})
+
+	// DCGMActiveFaults tracks active DCGM watch and outage faults (1 active, 0 cleared).
+	DCGMActiveFaults = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "nvhv_health_monitor_dcgm_active_faults",
+		Help: "Active DCGM watch and outage faults (1 active, 0 cleared)",
+	}, []string{labelNode, labelCheckName, labelGPUUUID, labelErrorCode, labelFatal, labelProcessingStrategy})
+
+	// DCGMSuppressedIncidents counts DCGM error codes dropped by suppression.
+	DCGMSuppressedIncidents = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "nvhv_health_monitor_dcgm_suppressed_incidents_total",
+		Help: "Total number of DCGM error codes dropped by suppression",
+	}, []string{labelNode, labelErrorCode})
+
+	// DCGMGPUCollectionErrors counts polls where NVHV failed to read DCGM health
+	// for a GPU (gpu_uuid="unknown" when the UUID is unavailable or unowned).
+	DCGMGPUCollectionErrors = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "nvhv_health_monitor_dcgm_gpu_collection_errors_total",
+		Help: "Total number of polls where NVHV failed to read DCGM health for one GPU",
+	}, []string{labelNode, labelGPUUUID})
 )

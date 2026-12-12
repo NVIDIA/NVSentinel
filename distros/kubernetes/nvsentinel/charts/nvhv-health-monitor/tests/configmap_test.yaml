@@ -21,21 +21,205 @@ set:
   global.dcgm.service.endpoint: nvidia-dcgm.gpu-operator.svc
   global.dcgm.service.port: 5555
 tests:
-  - it: renders no NVHV config while NVHV has a hostengine
-    asserts:
-      - hasDocuments:
-          count: 0
-
-  - it: disables NVHV's DCGM checks when it has no hostengine
-    set:
-      global.dcgm.mode: embedded-mode
+  - it: always disables NVHV's three continuous DCGM metric checks when dcgm.enabled is false
     asserts:
       - hasDocuments:
           count: 1
       - equal:
           path: data["config.yaml"]
           value: |
+            collection_timeout_seconds: 60
             disabled_checks:
               - gpu_average_power_draw
               - gpu_performance_state
               - nvlink_fabric
+      - notExists:
+          path: data["dcgm-config.yaml"]
+
+  - it: enables experimental DCGM health checks, disables ib_port_state, and renders dcgm-config.yaml when dcgm.enabled is true
+    set:
+      dcgm.enabled: true
+      pollInterval: 30s
+      dcgm.actionOverrides:
+        DCGM_FR_NVLINK_ERROR_CRITICAL: NONE
+        "DCGM_FR_CORRUPT_INFOROM:WARN": COMPONENT_RESET
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: data["config.yaml"]
+          value: |
+            collection_timeout_seconds: 60
+            disabled_checks:
+              - gpu_average_power_draw
+              - gpu_performance_state
+              - nvlink_fabric
+              - ib_port_state
+            dcgm_health:
+              update_interval_seconds: 30
+              max_keep_age_seconds: 300
+            experimental:
+              enabled: true
+      - equal:
+          path: data["dcgm-config.yaml"]
+          value: |
+            actionOverrides:
+              DCGM_FR_CORRUPT_INFOROM:WARN: COMPONENT_RESET
+              DCGM_FR_NVLINK_ERROR_CRITICAL: NONE
+            suppressedErrorCodes:
+            - DCGM_FR_CLOCK_THROTTLE_POWER
+            - DCGM_FR_CLOCKS_EVENT_POWER
+            - DCGM_FR_CLOCK_THROTTLE_THERMAL
+            - DCGM_FR_CLOCKS_EVENT_THERMAL
+            - DCGM_FR_NVLINK_EFFECTIVE_BER_THRESHOLD
+            - DCGM_FR_NVLINK_SYMBOL_BER_THRESHOLD
+
+  - it: supports empty suppressedErrorCodes list and lowercase severity suffixes
+    set:
+      dcgm.enabled: true
+      dcgm.suppressedErrorCodes: []
+      dcgm.actionOverrides:
+        "DCGM_FR_NVLINK_DOWN:warn": NONE
+    asserts:
+      - matchRegex:
+          path: data["dcgm-config.yaml"]
+          pattern: "suppressedErrorCodes: \\[\\]"
+      - matchRegex:
+          path: data["dcgm-config.yaml"]
+          pattern: "DCGM_FR_NVLINK_DOWN:warn.*NONE"
+
+  - it: converts minute-based and hour-based pollInterval to seconds for dcgm_health.update_interval_seconds
+    set:
+      dcgm.enabled: true
+      pollInterval: 1m30s
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "update_interval_seconds: 90"
+
+  - it: converts hour-based pollInterval to seconds
+    set:
+      dcgm.enabled: true
+      pollInterval: 1h
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "update_interval_seconds: 3600"
+
+  - it: rejects zero pollInterval when dcgm.enabled is true
+    set:
+      dcgm.enabled: true
+      pollInterval: 0s
+    asserts:
+      - failedTemplate:
+          errorPattern: must be greater than 0s
+
+  - it: rejects sub-second pollInterval when dcgm.enabled is true
+    set:
+      dcgm.enabled: true
+      pollInterval: 500ms
+    asserts:
+      - failedTemplate:
+          errorPattern: must be a positive whole-second duration
+
+  - it: rejects invalid dcgm.suppressedErrorCodes entries
+    set:
+      dcgm.enabled: true
+      dcgm.suppressedErrorCodes:
+        - DCGM_FR_NVLINK_DOWN:WRN
+    asserts:
+      - failedTemplate:
+          errorPattern: suppressedErrorCodes entry .* is invalid
+
+  - it: rejects lowercase code names in dcgm.suppressedErrorCodes and dcgm.actionOverrides
+    set:
+      dcgm.enabled: true
+      dcgm.suppressedErrorCodes:
+        - dcgm_fr_nvlink_down
+    asserts:
+      - failedTemplate:
+          errorPattern: suppressedErrorCodes entry .* is invalid
+
+  - it: rejects lowercase code names in dcgm.actionOverrides
+    set:
+      dcgm.enabled: true
+      dcgm.actionOverrides:
+        dcgm_fr_nvlink_down: NONE
+    asserts:
+      - failedTemplate:
+          errorPattern: actionOverrides key "dcgm_fr_nvlink_down" is invalid
+
+  - it: rejects non-list dcgm.suppressedErrorCodes
+    set:
+      dcgm.enabled: true
+      dcgm.suppressedErrorCodes: DCGM_FR_NVLINK_DOWN
+    asserts:
+      - failedTemplate:
+          errorPattern: suppressedErrorCodes must be a list
+
+  - it: rejects non-map dcgm.actionOverrides
+    set:
+      dcgm.enabled: true
+      dcgm.actionOverrides:
+        - DCGM_FR_NVLINK_DOWN
+    asserts:
+      - failedTemplate:
+          errorPattern: actionOverrides must be a map
+
+  - it: rejects numeric keys in dcgm.actionOverrides
+    set:
+      dcgm.enabled: true
+      dcgm.actionOverrides:
+        "999": NONE
+    asserts:
+      - failedTemplate:
+          errorPattern: actionOverrides key "999" is invalid
+
+  - it: rejects invalid actions in dcgm.actionOverrides
+    set:
+      dcgm.enabled: true
+      dcgm.actionOverrides:
+        DCGM_FR_NVLINK_DOWN: UNKNOWN
+    asserts:
+      - failedTemplate:
+          errorPattern: actionOverrides action "UNKNOWN" for key "DCGM_FR_NVLINK_DOWN" is invalid
+
+  - it: rejects duplicate plain and explicit :FAIL entries in dcgm.actionOverrides
+    set:
+      dcgm.enabled: true
+      dcgm.actionOverrides:
+        DCGM_FR_NVLINK_DOWN: RESTART_VM
+        "DCGM_FR_NVLINK_DOWN:FAIL": NONE
+    asserts:
+      - failedTemplate:
+          errorPattern: actionOverrides has duplicate entries targeting DCGM_FR_NVLINK_DOWN:FAIL
+
+  - it: rejects alias duplicates in dcgm.actionOverrides
+    set:
+      dcgm.enabled: true
+      dcgm.actionOverrides:
+        DCGM_FR_CLOCK_THROTTLE_POWER: NONE
+        "DCGM_FR_CLOCKS_EVENT_POWER:fail": CONTACT_SUPPORT
+    asserts:
+      - failedTemplate:
+          errorPattern: actionOverrides has duplicate entries targeting DCGM_FR_CLOCKS_EVENT_POWER:FAIL
+
+  - it: rejects DCGM_FR_THROTTLING_VIOLATION alias duplicates in dcgm.actionOverrides
+    set:
+      dcgm.enabled: true
+      dcgm.actionOverrides:
+        DCGM_FR_THROTTLING_VIOLATION: NONE
+        DCGM_FR_CLOCKS_EVENT_VIOLATION: RESTART_VM
+    asserts:
+      - failedTemplate:
+          errorPattern: actionOverrides has duplicate entries targeting DCGM_FR_CLOCKS_EVENT_VIOLATION:FAIL
+
+  - it: allows separate :WARN and :FAIL overrides for the same code in dcgm.actionOverrides
+    set:
+      dcgm.enabled: true
+      dcgm.actionOverrides:
+        "DCGM_FR_CORRUPT_INFOROM:WARN": NONE
+        "DCGM_FR_CORRUPT_INFOROM:FAIL": COMPONENT_RESET
+    asserts:
+      - hasDocuments:
+          count: 1

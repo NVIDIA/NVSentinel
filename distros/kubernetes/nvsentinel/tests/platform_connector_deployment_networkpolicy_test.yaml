@@ -112,13 +112,15 @@ tests:
           path: spec.ingress[0].from
 
   # The nvhv monitor runs on the host network in the external-hostengine DCGM
-  # mode, so its traffic carries the node's address, which no selector matches.
-  - it: treats the nvhv monitor in the external-hostengine DCGM mode as a host-network publisher
+  # mode only when dcgm.enabled is true, so its traffic carries the node's
+  # address, which no selector matches.
+  - it: treats the nvhv monitor in external-hostengine mode with dcgm.enabled true as a host-network publisher
     template: templates/platform-connector-deployment-networkpolicy.yaml
     set:
       platformConnector.deployment.enabled: true
       global.nvhvHealthMonitor.enabled: true
       global.gpuHealthMonitor.enabled: false
+      nvhv-health-monitor.dcgm.enabled: true
       nvhv-health-monitor.publishTo: deployment
       global.dcgm.mode: external-hostengine
     asserts:
@@ -126,12 +128,26 @@ tests:
           path: metadata.annotations["nvsentinel.nvidia.com/grpc-ingress"]
           pattern: "nvhv-health-monitor publishes from the host network"
 
+  - it: keeps the strict rule for nvhv in external-hostengine mode when dcgm.enabled is false
+    template: templates/platform-connector-deployment-networkpolicy.yaml
+    set:
+      platformConnector.deployment.enabled: true
+      global.nvhvHealthMonitor.enabled: true
+      global.gpuHealthMonitor.enabled: false
+      nvhv-health-monitor.dcgm.enabled: false
+      nvhv-health-monitor.publishTo: deployment
+      global.dcgm.mode: external-hostengine
+    asserts:
+      - isNotNull:
+          path: spec.ingress[0].from
+
   - it: keeps the strict rule while the host-network nvhv monitor stays on the socket
     template: templates/platform-connector-deployment-networkpolicy.yaml
     set:
       platformConnector.deployment.enabled: true
       global.nvhvHealthMonitor.enabled: true
       global.gpuHealthMonitor.enabled: false
+      nvhv-health-monitor.dcgm.enabled: true
       nvhv-health-monitor.publishTo: socket
       global.dcgm.mode: external-hostengine
     asserts:

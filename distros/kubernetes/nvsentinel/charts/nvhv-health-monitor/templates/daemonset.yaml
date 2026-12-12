@@ -11,6 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+{{- $dcgm := include "nvhv-health-monitor.dcgm" . | fromYaml }}
+{{- $dcgmStrategy := include "nvhv-health-monitor.dcgmProcessingStrategy" . }}
+{{- $metadataPath := include "nvhv-health-monitor.metadataPath" . }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -29,10 +32,11 @@ spec:
       {{- include "nvhv-health-monitor.selectorLabels" . | nindent 6 }}
   template:
     metadata:
-      {{- with .Values.podAnnotations }}
       annotations:
+        {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- end }}
+        checksum/config: {{ include "nvhv-health-monitor.configData" . | sha256sum }}
       labels:
         {{- include "nvhv-health-monitor.selectorLabels" . | nindent 8 }}
     spec:
@@ -52,7 +56,7 @@ spec:
       {{- else if .Values.runtimeClassName }}
       runtimeClassName: {{ .Values.runtimeClassName }}
       {{- end }}
-      {{- if (include "nvhv-health-monitor.dcgm" . | fromYaml).hostNetwork }}
+      {{- if $dcgm.hostNetwork }}
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       {{- end }}
@@ -93,14 +97,20 @@ spec:
           # Only checks meant for normal operation. Without a cadence NVHV also
           # runs its prolog checks, which expect an idle node: gpu_compute_apps
           # fails CRITICAL whenever a workload uses a GPU.
+          # Timeout hierarchy: sensor (60s) < NVHV request (120s) < monitor
+          # request (160s) < stuck-call-deadline (10m).
           args:
             - serve
             - --address=127.0.0.1:{{ .Values.nvhv.port }}
             - --node-id=$(NODE_NAME)
             - --cadence=CONTINUOUS
-            {{- if (include "nvhv-health-monitor.dcgm" . | fromYaml).disabled }}
+            - --request-timeout=120s
+            - --stuck-call-deadline=10m
             - --config=/etc/nvhv/config.yaml
-            {{- end }}
+          {{- with .Values.nvhv.livenessProbe }}
+          livenessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           env:
             - name: NODE_NAME
               valueFrom:
@@ -111,7 +121,7 @@ spec:
               value: all
             - name: NVIDIA_DRIVER_CAPABILITIES
               value: utility
-            {{- with (include "nvhv-health-monitor.dcgm" . | fromYaml).addresses }}
+            {{- with $dcgm.addresses }}
             - name: HV_DCGM_ADDRESS
               value: {{ . | quote }}
             {{- end }}
@@ -125,11 +135,9 @@ spec:
             - name: host-machine-id
               mountPath: /etc/machine-id
               readOnly: true
-            {{- if (include "nvhv-health-monitor.dcgm" . | fromYaml).disabled }}
             - name: nvhv-config
               mountPath: /etc/nvhv
               readOnly: true
-            {{- end }}
           securityContext:
             {{- toYaml .Values.nvhv.securityContext | nindent 12 }}
           resources:
@@ -140,8 +148,9 @@ spec:
             {{- end }}
       containers:
         - name: nvhv-health-monitor
-          # Reads no host files, dials NVHV on loopback and the world-writable
-          # health-event socket; 65532 is the ko/chainguard-static "nonroot" user.
+          # Reads only gpu_metadata.json read-only, dials NVHV on loopback and
+          # the health-event socket; 65532 is the ko/chainguard-static "nonroot"
+          # user.
           securityContext:
             runAsUser: 65532
             runAsGroup: 65532
@@ -157,11 +166,20 @@ spec:
           args:
             - "--nvhv-address=127.0.0.1:{{ .Values.nvhv.port }}"
             - "--poll-interval={{ .Values.pollInterval }}"
+            - "--request-timeout=160s"
             - "--unreachable-threshold={{ .Values.unreachableThreshold }}"
             - "--collection-failure-threshold={{ .Values.collectionFailureThreshold }}"
             - "--processing-strategy={{ .Values.processingStrategy }}"
             - "--state-file=/var/lib/nvhv-health-monitor/state.json"
+            - "--metadata-path={{ $metadataPath }}"
             - "--metrics-port={{ .Values.global.metricsPort }}"
+            {{- if $dcgm.enabled }}
+            - "--dcgm-enabled=true"
+            {{- if $dcgmStrategy }}
+            - "--dcgm-processing-strategy={{ $dcgmStrategy }}"
+            {{- end }}
+            - "--dcgm-config=/etc/nvhv-monitor/dcgm-config.yaml"
+            {{- end }}
             {{- if include "nvhv-health-monitor.pcAuth.enabled" . }}
             - "--platform-connector-token-path={{ include "nvhv-health-monitor.pcAuth.tokenPath" . }}"
             {{- end }}
@@ -205,6 +223,14 @@ spec:
               mountPath: /var/run/
             - name: nvhv-state-vol
               mountPath: /var/lib/nvhv-health-monitor
+            - name: gpu-metadata
+              mountPath: {{ dir $metadataPath }}
+              readOnly: true
+            {{- if $dcgm.enabled }}
+            - name: nvhv-monitor-dcgm-config
+              mountPath: /etc/nvhv-monitor
+              readOnly: true
+            {{- end }}
             {{- if include "nvhv-health-monitor.pcAuth.enabled" . }}
             {{- include "nvhv-health-monitor.pcAuth.volumeMount" . | nindent 12 }}
             {{- end }}
@@ -220,6 +246,10 @@ spec:
           hostPath:
             path: {{ .Values.stateHostPath }}
             type: DirectoryOrCreate
+        - name: gpu-metadata
+          hostPath:
+            path: {{ dir $metadataPath }}
+            type: DirectoryOrCreate
         # The host journal, read-only, for NVHV's journalctl. Type Directory and
         # File: never created on the host.
         {{- range $i, $path := .Values.nvhv.journalHostPaths }}
@@ -232,10 +262,19 @@ spec:
           hostPath:
             path: /etc/machine-id
             type: File
-        {{- if (include "nvhv-health-monitor.dcgm" . | fromYaml).disabled }}
         - name: nvhv-config
           configMap:
             name: {{ include "nvhv-health-monitor.fullname" . }}-config
+            items:
+              - key: config.yaml
+                path: config.yaml
+        {{- if $dcgm.enabled }}
+        - name: nvhv-monitor-dcgm-config
+          configMap:
+            name: {{ include "nvhv-health-monitor.fullname" . }}-config
+            items:
+              - key: dcgm-config.yaml
+                path: dcgm-config.yaml
         {{- end }}
         {{- if include "nvhv-health-monitor.pcAuth.enabled" . }}
         {{- include "nvhv-health-monitor.pcAuth.volume" . | nindent 8 }}
@@ -246,6 +285,9 @@ spec:
       nodeSelector:
         nvidia.com/gpu.present: "true"
         nvsentinel.dgxc.nvidia.com/driver.installed: "true"
+        {{- if $dcgm.enabled }}
+        nvsentinel.dgxc.nvidia.com/dcgm.version: "4.x"
+        {{- end }}
         {{- with (.Values.global.nodeSelector | default .Values.nodeSelector) }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
