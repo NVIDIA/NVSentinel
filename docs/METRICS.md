@@ -372,6 +372,7 @@ These metrics track the performance of the internal ring buffer workqueue:
 
 | Metric Name | Type | Labels | Description |
 |------------|------|--------|-------------|
+| `metadata_collector_gpus_skipped_total` | Counter | - | GPUs that NVML lists but whose handle, UUID, PCI address, or name could not be read. A successful collection leaves them out of `gpus` in `gpu_metadata.json`, and their topology can appear in `unidentified_gpus`. If all detected GPUs are skipped, collection fails and the previous file stays unchanged |
 | `metadata_collector_collection_completed_timestamp_seconds` | Gauge | - | Unix time when GPU metadata collection completed, or 0 while the collection still runs. Collection can block on a stuck GPU driver. So a value of 0 long after the process start means that the collection has stalled |
 
 ### Pod Mapper Metrics
