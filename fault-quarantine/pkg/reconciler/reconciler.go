@@ -1953,7 +1953,9 @@ func (r *Reconciler) handleQuarantinedNode(
 			attribute.String("fault_quarantine.error.message", err.Error()),
 		)
 
-		return true, err
+		// The event gets no status, so cold start replays it, as for a failed quarantine. Nothing retries an event
+		// that has a status, and the node would keep the check that recovered.
+		return true, fmt.Errorf("%w: %w", errQuarantinedNodeNotUpdated, err)
 	}
 
 	if updatedHealthEventsMap.IsEmpty() {
@@ -2306,7 +2308,10 @@ func (r *Reconciler) performUncordon(
 			attribute.String("fault_quarantine.error.message", err.Error()),
 		)
 
-		return true, fmt.Errorf("failed to untaint and uncordon node %s: %w", event.NodeName, err)
+		// As when the annotation update fails, the event gets no status, so cold start replays it. Otherwise the
+		// node would stay cordoned although every check recovered.
+		return true, fmt.Errorf("%w: failed to untaint and uncordon node %s: %w",
+			errQuarantinedNodeNotUpdated, event.NodeName, err)
 	}
 
 	r.updateUncordonMetrics(ctx, event.NodeName, taintsToBeRemoved, ruleLabelsToRemove, isUnCordon)
