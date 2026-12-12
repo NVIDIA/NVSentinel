@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -102,4 +103,35 @@ func TestAttemptCountIsPerGroupAndClearedWithSession(t *testing.T) {
 	state, _, err = m.GetRemediationState(ctx, nodeName)
 	require.NoError(t, err)
 	assert.Empty(t, state.EquivalenceGroups, "ending the session must clear the attempt budget")
+}
+
+// An attempt that hit a CR name collision created nothing, so ReleaseRemediationAttempt gives it back. A group
+// entry that only the released attempt created is dropped; a group with a CR or earlier attempts keeps them.
+func TestReleaseRemediationAttempt(t *testing.T) {
+	ctx := context.Background()
+	nodeName := "test-node"
+
+	m := newAttemptCountTestManager(t, nodeName)
+
+	_, err := m.RecordRemediationAttempt(ctx, nodeName, "reset-GPU-a")
+	require.NoError(t, err)
+	require.NoError(t, m.ReleaseRemediationAttempt(ctx, nodeName, "reset-GPU-a"))
+
+	node := &corev1.Node{}
+	require.NoError(t, m.client.Get(ctx, client.ObjectKey{Name: nodeName}, node))
+	assert.NotContains(t, node.Annotations, AnnotationKey, "the released attempt must leave no group behind")
+
+	_, err = m.RecordRemediationAttempt(ctx, nodeName, "restart")
+	require.NoError(t, err)
+	require.NoError(t, m.UpdateRemediationState(ctx, nodeName, "restart", "cr-1", "RESTART_BM"))
+	_, err = m.RecordRemediationAttempt(ctx, nodeName, "restart")
+	require.NoError(t, err)
+	require.NoError(t, m.ReleaseRemediationAttempt(ctx, nodeName, "restart"))
+	require.NoError(t, m.ReleaseRemediationAttempt(ctx, nodeName, "missing-group"))
+
+	state, _, err := m.GetRemediationState(ctx, nodeName)
+	require.NoError(t, err)
+	assert.Equal(t, 1, state.EquivalenceGroups["restart"].AttemptCount)
+	assert.Equal(t, "cr-1", state.EquivalenceGroups["restart"].MaintenanceCR)
+	assert.NotContains(t, state.EquivalenceGroups, "missing-group")
 }

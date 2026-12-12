@@ -173,6 +173,20 @@ When partial drains are on, node-drainer evicts only the pods that use one devic
 
 A full drain followed by a repair of one device is allowed. Events drained by a version that did not record the drain are not checked.
 
+fault-remediation selects the first impacted entity of `impactedEntityScope` with a non-empty value, in health event order. This value names both the equivalence group and the device in the maintenance CR. If no such entity exists, fault-remediation creates no maintenance CR and retries the health event with backoff. It logs the error and increments `fault_remediation_processing_errors_total` with `error_type="impacted_entity_selection_error"`. The retries continue while the event still needs remediation; an event that is already remediated, has no recommended action, or whose quarantine has ended is acknowledged instead. If fault-remediation cannot read the node to check its quarantine, it retries the event and counts `error_type="quarantine_state_check_error"` instead. While such an event is retried, a healthy event for another device on the node does not set `remediation-failed` for it. A persistent count for one node means its monitor published an event without a usable entity. Check the monitor's event, then let the node recover through a healthy event or remediate it manually.
+
+The template sets the name of the maintenance CR. The default templates name the CR after the node and the health event ID. A CR with that name can then already exist for another device of the same event.
+
+For a `GPUReset` of the `janitor.dgxc.nvidia.com` API group, fault-remediation compares the target. It reuses the existing CR only if it has the same `nodeName` and the same sets of UUIDs and PCI bus IDs in `selector`. An omitted selector equals an empty selector, and both reset all GPUs. For other kinds and API groups, fault-remediation reuses the existing CR without checking it.
+
+fault-remediation adds the `nvsentinel.nvidia.com/equivalence-group` annotation to each Janitor `GPUReset` that it creates. If this annotation names another equivalence group, fault-remediation does not reuse the `GPUReset` or count it as a remediation of the event's group. If the existing `GPUReset` does not match, fault-remediation keeps it and retries the health event with backoff. It increments `fault_remediation_processing_errors_total` with `error_type="cr_target_mismatch"`. If fault-remediation cannot read the existing CR, it retries the event in the same way and counts `error_type="cr_target_unverified"`.
+
+While the health event waits, fault-remediation writes no `FaultRemediated` status and no `remediation-failed` label, and the node keeps the `remediating` label. fault-remediation gives back the attempt that it counted, so the wait does not use an attempt of [`maxRemediationAttempts`](#maximum-remediation-attempts). In rare cases the node update that gives the attempt back fails, and the attempt stays counted.
+
+The retries continue while the quarantine holds the event and the existing CR stays. The Janitor can delete the existing `GPUReset` when its TTL expires (see [TTL-based CR cleanup](janitor.md#ttl-based-cr-cleanup)). The Janitor does not delete a CR with the `nvsentinel.nvidia.com/preserve: "true"` annotation. If the Janitor does not delete the CR, delete it yourself after it finishes.
+
+For a partial GPU drain, set `impactedEntityScope` to `GPU_UUID`. node-drainer uses the same selection rule for `GPU_UUID`, so the drain and the reset target the same GPU.
+
 #### templates
 
 Go template that generates the maintenance CR YAML. See the Template Extension Point section below.
