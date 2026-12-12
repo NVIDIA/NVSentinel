@@ -1,5 +1,7 @@
 # ADR-049: Node Validation
 
+[ADR-084](084-validation-gate-handoff.md) proposes superseding only the order in which fault-quarantine clears its record and lifecycle-manager registers the validation request.
+
 ## Context
 
 If a cluster has deployed GPU Operator and NVSentinel, there is no mechanism to ensure that new GPU nodes or existing nodes which underwent remediation are validated prior to being marked as schedulable. New nodes are able to accept GPU workloads after the nvidia-device-plugin advertises GPU capacity on a given node. Additionally, existing nodes which were remediated by NVSentinel are able to accept GPU workloads after the fault-quarantine module unquarantines them. In either case, there is no ability for an operator to declare that a set of GPU performance tests must succeed prior to a node being returned to service.
