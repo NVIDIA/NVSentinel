@@ -1,0 +1,310 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+suite: janitor-provider authorization
+release:
+  name: nvsentinel
+  namespace: nvsentinel
+templates:
+  - charts/janitor-provider/templates/deployment.yaml
+  - charts/janitor-provider/templates/networkpolicy.yaml
+  - charts/janitor/templates/serviceaccount.yaml
+  - charts/janitor/templates/deployment.yaml
+  # The janitor deployment includes its configmap to hash it into an annotation.
+  - charts/janitor/templates/configmap.yaml
+set:
+  global.janitorProvider.enabled: true
+  global.janitor.enabled: true
+tests:
+  # A valid token for the audience proves nothing about who holds it: any pod can
+  # project a token for any audience. The provider therefore needs the identities
+  # that may call it, and the chart derives the one it ships.
+  - it: allows the janitor controller's ServiceAccount in the release namespace
+    template: charts/janitor-provider/templates/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AUTH_ALLOWED_SERVICE_ACCOUNTS
+            value: system:serviceaccount:nvsentinel:janitor
+
+  # The derived identity is only useful if it is the identity the janitor runs as. A
+  # mismatch is a runtime outage, not a failed render, so pin both ends together.
+  - it: derives the identity the janitor controller actually runs as
+    asserts:
+      - equal:
+          path: metadata.name
+          value: janitor
+        template: charts/janitor/templates/serviceaccount.yaml
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: janitor
+        template: charts/janitor/templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AUTH_ALLOWED_SERVICE_ACCOUNTS
+            value: system:serviceaccount:nvsentinel:janitor
+        template: charts/janitor-provider/templates/deployment.yaml
+
+  - it: follows the release namespace instead of assuming one
+    release:
+      namespace: nvs-prod
+    template: charts/janitor-provider/templates/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AUTH_ALLOWED_SERVICE_ACCOUNTS
+            value: system:serviceaccount:nvs-prod:janitor
+
+  - it: follows a renamed janitor ServiceAccount
+    template: charts/janitor-provider/templates/deployment.yaml
+    set:
+      janitor-provider.janitorServiceAccountName: custom-janitor
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AUTH_ALLOWED_SERVICE_ACCOUNTS
+            value: system:serviceaccount:nvsentinel:custom-janitor
+
+  - it: appends extra callers after the janitor
+    template: charts/janitor-provider/templates/deployment.yaml
+    set:
+      janitor-provider.auth.allowedUsernames:
+        - system:serviceaccount:ops:out-of-tree-janitor
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AUTH_ALLOWED_SERVICE_ACCOUNTS
+            value: system:serviceaccount:nvsentinel:janitor,system:serviceaccount:ops:out-of-tree-janitor
+
+  - it: does not list the janitor twice when it is also given as an extra caller
+    template: charts/janitor-provider/templates/deployment.yaml
+    set:
+      janitor-provider.auth.allowedUsernames:
+        - system:serviceaccount:nvsentinel:janitor
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AUTH_ALLOWED_SERVICE_ACCOUNTS
+            value: system:serviceaccount:nvsentinel:janitor
+
+  # Allowing "default" would allow every pod in the namespace that does not name a
+  # ServiceAccount, which is the whole problem.
+  - it: refuses to allow the default ServiceAccount
+    template: charts/janitor-provider/templates/deployment.yaml
+    set:
+      janitor-provider.janitorServiceAccountName: default
+    asserts:
+      - failedTemplate:
+          errorPattern: not "default"
+
+  - it: refuses an empty janitor ServiceAccount name
+    template: charts/janitor-provider/templates/deployment.yaml
+    set:
+      janitor-provider.janitorServiceAccountName: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: dedicated ServiceAccount
+
+  # An entry that does not match exactly can never equal the username TokenReview
+  # reports, so it would silently allow nobody. Refuse it at render time.
+  - it: refuses a caller that is not a canonical username
+    template: charts/janitor-provider/templates/deployment.yaml
+    set:
+      janitor-provider.auth.allowedUsernames:
+        - ops:out-of-tree-janitor
+    asserts:
+      - failedTemplate:
+          errorPattern: not a canonical Kubernetes username
+
+  - it: refuses a caller that names a default ServiceAccount
+    template: charts/janitor-provider/templates/deployment.yaml
+    set:
+      janitor-provider.auth.allowedUsernames:
+        - system:serviceaccount:tenant:default
+    asserts:
+      - failedTemplate:
+          errorPattern: names a "default" ServiceAccount
+
+  - it: allows a ServiceAccount whose name only contains default
+    template: charts/janitor-provider/templates/deployment.yaml
+    set:
+      janitor-provider.auth.allowedUsernames:
+        - system:serviceaccount:tenant:default-tool
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AUTH_ALLOWED_SERVICE_ACCOUNTS
+            value: system:serviceaccount:nvsentinel:janitor,system:serviceaccount:tenant:default-tool
+
+  - it: refuses a caller with a capital letter
+    template: charts/janitor-provider/templates/deployment.yaml
+    set:
+      janitor-provider.auth.allowedUsernames:
+        - system:serviceaccount:Ops:tool
+    asserts:
+      - failedTemplate:
+          errorPattern: not a canonical Kubernetes username
+
+  # The provider validates one audience. An empty list would render
+  # AUTH_AUDIENCES="", which the provider reads as "no authentication".
+  - it: refuses an empty audiences list instead of turning authentication off
+    template: charts/janitor-provider/templates/deployment.yaml
+    set:
+      janitor-provider.auth.audiences: []
+    asserts:
+      - failedTemplate:
+          errorPattern: must list exactly one audience, got 0
+
+  - it: refuses more than one audience
+    template: charts/janitor-provider/templates/deployment.yaml
+    set:
+      janitor-provider.auth.audiences:
+        - first
+        - second
+    asserts:
+      - failedTemplate:
+          errorPattern: must list exactly one audience, got 2
+
+  - it: refuses a blank audience
+    template: charts/janitor-provider/templates/deployment.yaml
+    set:
+      janitor-provider.auth.audiences:
+        - "  "
+    asserts:
+      - failedTemplate:
+          errorPattern: must not be blank
+
+  - it: refuses audiences that is not a list
+    template: charts/janitor-provider/templates/deployment.yaml
+    set:
+      janitor-provider.auth.audiences: just-a-string
+    asserts:
+      - failedTemplate:
+          errorPattern: must be a list
+
+  - it: passes a single configured audience through
+    template: charts/janitor-provider/templates/deployment.yaml
+    set:
+      janitor-provider.auth.audiences:
+        - custom-audience
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AUTH_AUDIENCES
+            value: custom-audience
+
+  - it: does not check audiences when authentication is disabled
+    template: charts/janitor-provider/templates/deployment.yaml
+    set:
+      janitor-provider.auth.enabled: false
+      janitor-provider.auth.audiences: []
+    asserts:
+      - notExists:
+          path: spec.template.spec.containers[0].env[?(@.name == 'AUTH_AUDIENCES')]
+
+  - it: sets neither auth variable when authentication is disabled
+    template: charts/janitor-provider/templates/deployment.yaml
+    set:
+      janitor-provider.auth.enabled: false
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AUTH_AUDIENCES
+            value: nvsentinel-csp-provider
+      - notExists:
+          path: spec.template.spec.containers[0].env[?(@.name == 'AUTH_ALLOWED_SERVICE_ACCOUNTS')]
+
+  # Network layer, in front of authentication: only the janitor controller's pods
+  # can reach the service port, so a pod in another namespace never gets as far as
+  # presenting a token.
+  - it: admits only the janitor controller's pods to the gRPC service port
+    template: charts/janitor-provider/templates/networkpolicy.yaml
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: metadata.name
+          value: janitor-provider-allow-service-traffic
+      - equal:
+          path: spec.ingress[0].from
+          value:
+            - podSelector:
+                matchLabels:
+                  app.kubernetes.io/component: janitor
+                  app.kubernetes.io/instance: nvsentinel
+            # Pods from before the component label existed, until they roll.
+            - podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: janitor
+                  app.kubernetes.io/instance: nvsentinel
+      - equal:
+          path: spec.ingress[0].ports[0].port
+          value: 50051
+
+  # A podSelector without a namespaceSelector selects only the policy's own
+  # namespace; adding a namespaceSelector would widen it.
+  - it: does not select pods in other namespaces
+    template: charts/janitor-provider/templates/networkpolicy.yaml
+    documentIndex: 0
+    asserts:
+      - notExists:
+          path: spec.ingress[0].from[0].namespaceSelector
+      - notExists:
+          path: spec.ingress[0].from[1].namespaceSelector
+      - notExists:
+          path: spec.ingress[0].from[2]
+
+  # The policy selects the janitor by a label that does not depend on nameOverride,
+  # so an existing release that sets it keeps reaching the provider with no change.
+  # The label must be on the pods the janitor actually runs as, and absent from
+  # the Deployment selector, which is immutable.
+  - it: keeps the janitor reachable when janitor.nameOverride is set
+    set:
+      janitor.nameOverride: renamed
+    asserts:
+      - equal:
+          path: spec.ingress[0].from[0].podSelector.matchLabels
+          value:
+            app.kubernetes.io/component: janitor
+            app.kubernetes.io/instance: nvsentinel
+        template: charts/janitor-provider/templates/networkpolicy.yaml
+        documentIndex: 0
+      - equal:
+          path: spec.template.metadata.labels
+          value:
+            app.kubernetes.io/name: renamed
+            app.kubernetes.io/instance: nvsentinel
+            app.kubernetes.io/component: janitor
+        template: charts/janitor/templates/deployment.yaml
+      - notExists:
+          path: spec.selector.matchLabels["app.kubernetes.io/component"]
+        template: charts/janitor/templates/deployment.yaml
+
+  - it: leaves the metrics policy open to the scraper
+    template: charts/janitor-provider/templates/networkpolicy.yaml
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: metadata.name
+          value: janitor-provider-allow-metrics-traffic
+      - notExists:
+          path: spec.ingress[0].from
