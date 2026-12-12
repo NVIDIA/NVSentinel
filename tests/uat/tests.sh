@@ -549,32 +549,60 @@ wait_for_dry_run_remediation_decision() {
     local timeout=$2
     local test_start_ts=$3
     local elapsed=0
+    # Polls in a row whose log read failed: a minute, which a restarting pod
+    # comes back within and missing RBAC does not.
+    local read_failures=0
+    local max_read_failures=12
+
+    # Without it --since cannot exclude an earlier run.
+    if [[ ! "$test_start_ts" =~ ^[0-9]+$ ]]; then
+        error "The dry-run remediation check needs the test start time in epoch seconds, got '$test_start_ts'"
+    fi
 
     log "fault-remediation is in dry-run, waiting for its remediation decision on node $node..."
 
     while [[ $elapsed -lt $timeout ]]; do
         # The kubelet applies --since from its own clock, so the offset between
-        # this host and the node cancels out, and an earlier run is excluded.
-        # --since=0s would read the whole log.
-        local since=$(( $(date +%s) - test_start_ts ))
-        (( since > 0 )) || since=1
-        local state
-        state=$(kubectl logs -n nvsentinel -l app.kubernetes.io/name=fault-remediation -c fault-remediation \
-                --tail=-1 --since="${since}s" 2>/dev/null \
-            | jq -R -r --arg node "$node" '
-                fromjson? | select(.msg == "Not setting node state label in dry run" and .node == $node)
-                | .value | select(. == "remediation-succeeded" or . == "remediation-failed")' \
-            | tail -1) || state=""
+        # this host and the node cancels out. date +%s truncates both times, so
+        # one second less keeps out lines from just before the test start.
+        # --since=0s would read the whole log, so wait for a positive window.
+        local since=$(( $(date +%s) - test_start_ts - 1 ))
+        if (( since > 0 )); then
+            local logs="" state="" tmp_err
+            tmp_err=$(mktemp)
+            if logs=$(kubectl logs -n nvsentinel -l app.kubernetes.io/name=fault-remediation -c fault-remediation \
+                    --tail=-1 --since="${since}s" 2>"$tmp_err"); then
+                read_failures=0
+            else
+                read_failures=$((read_failures + 1))
+                log "Warning: failed to read fault-remediation logs ($read_failures/$max_read_failures): $(cat "$tmp_err")"
+            fi
+            rm -f "$tmp_err"
 
-        case "$state" in
-            remediation-succeeded)
-                log "fault-remediation completed on node $node with no custom resource created ✓"
-                return 0
-                ;;
-            remediation-failed)
-                error "fault-remediation gave up on node $node: it would set $NVSENTINEL_STATE_LABEL=$state"
-                ;;
-        esac
+            # Lines read before a failure still count. A line that is not a
+            # JSON object is skipped.
+            if ! state=$(jq -R -r --arg node "$node" '
+                    fromjson? | objects
+                    | select(.msg == "Not setting node state label in dry run" and .node == $node)
+                    | .value | select(. == "remediation-succeeded" or . == "remediation-failed")' <<<"$logs" \
+                | tail -1); then
+                error "Failed to parse the fault-remediation logs"
+            fi
+
+            case "$state" in
+                remediation-succeeded)
+                    log "fault-remediation completed on node $node with no custom resource created ✓"
+                    return 0
+                    ;;
+                remediation-failed)
+                    error "fault-remediation gave up on node $node: it would set $NVSENTINEL_STATE_LABEL=$state"
+                    ;;
+            esac
+
+            if (( read_failures >= max_read_failures )); then
+                error "Could not read the fault-remediation logs on $read_failures polls in a row, so its dry-run remediation decision on node $node cannot be seen"
+            fi
+        fi
 
         sleep 5
         elapsed=$((elapsed + 5))

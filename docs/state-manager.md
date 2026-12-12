@@ -12,7 +12,7 @@ The State Manager coordinates the node lifecycle state across three modules that
 - **node-drainer**: Evacuates workloads and applies `draining`, `drain-succeeded`, `drain-failed`, or `drain-stopped`
 - **fault-remediation**: Runs the recovery and applies `remediating`, `remediation-succeeded`, `remediation-failed`, or `remediation-stopped`
 
-In dry run (`global.dryRun`), fault-quarantine, node-drainer and fault-remediation do not set the label. node-drainer and fault-remediation log `Not setting node state label in dry run` with the value that they would set. A label written outside dry run stays on the node when a dry-run drain or remediation ends. node-drainer and fault-remediation still remove the label when the quarantine is cancelled or ends.
+In dry run (`global.dryRun`), fault-quarantine, node-drainer and fault-remediation do not set the label. node-drainer and fault-remediation log `Not setting node state label in dry run` with the value that they would set. A label written outside dry run stays on the node when a dry-run drain or remediation ends. Removals still run in dry run: when the quarantine is cancelled or ends, node-drainer removes the label whatever its value, and fault-remediation removes it only when it holds one of the fault-remediation values.
 
 The State Manager provides:
 
