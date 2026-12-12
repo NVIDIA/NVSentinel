@@ -40,15 +40,38 @@ spec:
   policyTypes:
     - Ingress
   ingress:
-    - ports:
-        - protocol: TCP
-          port: {{ .Values.global.metricsPort }}
-        - protocol: TCP
-          port: 9216 # MongoDB metrics port
-        {{- if .Values.global.inclusterFileServer.enabled }}
-        - protocol: TCP
-          port: {{ .Values.global.inclusterFileServer.metricsPort }}
-        - protocol: TCP
-          port: {{ .Values.global.inclusterFileServer.cleanupMetricsPort }}
-        {{- end }}
+    {{- include "nvsentinel.metricsAccess.ingress" . | nindent 4 }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: metrics-access-upgrade
+  labels:
+    {{- include "nvsentinel.labels" . | nindent 4 }}
+spec:
+  # Keeps metrics-access's restriction on this release's pods that predate
+  # the nvsentinel.nvidia.com/managed label. After an upgrade from a release
+  # without the label, those pods run until their controller replaces them:
+  # for the length of a rollout, longer if it stalls, and until deleted for
+  # an OnDelete DaemonSet. Without this policy nothing would select them, and
+  # they would accept ingress on every port. It matches on the release's
+  # app.kubernetes.io/instance, which every workload in this chart sets and
+  # Helm keeps unique in the namespace, so it does not select foreign pods.
+  # Once every pod carries the label, it selects nothing.
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+    matchExpressions:
+      - key: nvsentinel.nvidia.com/managed
+        operator: DoesNotExist
+      - key: app.kubernetes.io/name
+        operator: NotIn
+        values:
+          - incluster-file-server
+      - key: jobset.sigs.k8s.io/jobset-name
+        operator: DoesNotExist
+  policyTypes:
+    - Ingress
+  ingress:
+    {{- include "nvsentinel.metricsAccess.ingress" . | nindent 4 }}
 {{- end }}

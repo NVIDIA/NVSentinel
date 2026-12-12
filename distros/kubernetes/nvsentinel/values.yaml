@@ -416,12 +416,12 @@ global:
 # The metrics-access network policy restricts ingress to metrics ports only.
 # This can block other services (e.g., cert-manager webhook) when deployed
 # in the same namespace. Set enabled=false to disable the network policy.
-# The policy selects pods labeled nvsentinel.nvidia.com/managed: "true". When upgrading
-# from a release without that label, the new policy applies at once, but each pod gets
-# the label only when it is replaced. Until then the policy does not restrict it: for
-# the length of the rollout, longer if a rollout stalls, and until deleted for a
-# DaemonSet with updateStrategy.type: OnDelete. Check that every rollout finishes, and
-# delete OnDelete pods after the upgrade, as for any other OnDelete change.
+# The policy selects pods labeled nvsentinel.nvidia.com/managed: "true". A second policy,
+# metrics-access-upgrade, applies the same rules to this release's pods that lack the
+# label, which are pods created by an earlier release that have not been replaced yet
+# (for example on a DaemonSet with updateStrategy.type: OnDelete). Plugins deployed
+# separately, such as slinky-drainer, carry the label once redeployed from this
+# release's manifests.
 networkPolicy:
   enabled: true
 

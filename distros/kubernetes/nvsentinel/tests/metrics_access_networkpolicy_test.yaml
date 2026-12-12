@@ -96,6 +96,9 @@ set:
 tests:
   - it: selects pods by the chart-owned managed label instead of the whole namespace
     template: templates/networkpolicy.yaml
+    documentSelector:
+      path: metadata.name
+      value: metrics-access
     asserts:
       - equal:
           path: spec.podSelector.matchLabels
@@ -110,6 +113,58 @@ tests:
                 - incluster-file-server
             - key: jobset.sigs.k8s.io/jobset-name
               operator: DoesNotExist
+
+  - it: keeps this release's pods that predate the managed label under the same restriction during an upgrade
+    template: templates/networkpolicy.yaml
+    documentSelector:
+      path: metadata.name
+      value: metrics-access-upgrade
+    asserts:
+      - equal:
+          path: spec.podSelector.matchLabels
+          value:
+            app.kubernetes.io/instance: nvsentinel
+      - equal:
+          path: spec.podSelector.matchExpressions
+          value:
+            - key: nvsentinel.nvidia.com/managed
+              operator: DoesNotExist
+            - key: app.kubernetes.io/name
+              operator: NotIn
+              values:
+                - incluster-file-server
+            - key: jobset.sigs.k8s.io/jobset-name
+              operator: DoesNotExist
+
+  - it: gives both policies the same metrics-only ingress
+    template: templates/networkpolicy.yaml
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Ingress
+      - equal:
+          path: spec.ingress
+          value:
+            - ports:
+                - protocol: TCP
+                  port: 2112
+                - protocol: TCP
+                  port: 9216
+                - protocol: TCP
+                  port: 9001
+                - protocol: TCP
+                  port: 9002
+
+  - it: renders neither policy when the network policy is disabled
+    template: templates/networkpolicy.yaml
+    set:
+      networkPolicy.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
 
   - it: labels the pods of every Deployment with the managed label
     templates:

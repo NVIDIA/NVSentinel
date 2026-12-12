@@ -1041,3 +1041,21 @@ Matching volume.
         path: ca.crt
 {{- end -}}
 {{- end -}}
+
+{{/*
+Ingress rules shared by the metrics-access and metrics-access-upgrade
+NetworkPolicies: metrics ports only, from any source.
+*/}}
+{{- define "nvsentinel.metricsAccess.ingress" -}}
+- ports:
+    - protocol: TCP
+      port: {{ .Values.global.metricsPort }}
+    - protocol: TCP
+      port: 9216 # MongoDB metrics port
+    {{- if .Values.global.inclusterFileServer.enabled }}
+    - protocol: TCP
+      port: {{ .Values.global.inclusterFileServer.metricsPort }}
+    - protocol: TCP
+      port: {{ .Values.global.inclusterFileServer.cleanupMetricsPort }}
+    {{- end }}
+{{- end -}}
