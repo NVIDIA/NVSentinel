@@ -264,11 +264,35 @@ func (ni *NodeInformer) GetNodeDirect(ctx context.Context, name string) (*v1.Nod
 	return node, nil
 }
 
+// GetLiveNode returns the node from the informer's cache for a live health event.
+//
+// If the cache does not have the node, GetLiveNode asks the API server whether the node exists. A
+// node that the API server does not have either is a permanent event error, as it is during
+// recovery. If the API server has the node, the cache is behind, and the error stays a transient
+// one so that the health event is tried again.
+func (ni *NodeInformer) GetLiveNode(ctx context.Context, name string) (*v1.Node, error) {
+	node, err := ni.lister.Get(name)
+	if err == nil {
+		return node, nil
+	}
+
+	if !apierrors.IsNotFound(err) {
+		return nil, err
+	}
+
+	if _, directErr := ni.GetNodeDirect(ctx, name); apierrors.IsNotFound(directErr) {
+		return nil, coldstart.PermanentError(err)
+	}
+
+	return nil, err
+}
+
 // GetRuleNode returns the node a Node rule is evaluated against.
 //
-// Live processing reads the informer cache. Recovery bypasses it so rules see
-// current node state, reading one API server snapshot per node, and a node
-// deleted before replay is a permanent event error.
+// Live processing reads the informer cache, and a node that neither the cache nor
+// the API server has is a permanent event error. Recovery bypasses the cache so
+// rules see current node state, reading one API server snapshot per node, and a
+// node deleted before replay is a permanent event error.
 func (ni *NodeInformer) GetRuleNode(ctx context.Context, name string) (*v1.Node, error) {
 	var (
 		node *v1.Node
@@ -281,7 +305,7 @@ func (ni *NodeInformer) GetRuleNode(ctx context.Context, name string) (*v1.Node,
 			return ni.GetNodeDirect(ctx, name)
 		})
 	} else {
-		node, err = ni.lister.Get(name)
+		node, err = ni.GetLiveNode(ctx, name)
 	}
 
 	if err != nil {

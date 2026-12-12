@@ -41,6 +41,7 @@ type databaseClientStub struct {
 	updatedFields   map[string]any
 	updateCalls     int
 	updateErr       error
+	updateErrs      []error
 	updateManyCalls int
 	batchFilter     any
 	batchUpdate     any
@@ -129,6 +130,12 @@ func (s *databaseClientStub) UpdateDocumentStatusFields(
 	s.updatedID = documentID
 	s.updatedFields = fields
 	s.updateCalls++
+
+	if index := s.updateCalls - 1; index < len(s.updateErrs) {
+		if err := s.updateErrs[index]; err != nil {
+			return err
+		}
+	}
 
 	return s.updateErr
 }
@@ -528,6 +535,306 @@ func TestWatchEvents_RecoveryOverlapLookupFailureDoesNotCheckpoint(t *testing.T)
 	require.ErrorIs(t, err, lookupErr)
 	assert.Equal(t, liveRecoveryStoreRetryAttempts, dbClient.countCalls)
 	assert.Zero(t, changeStream.markCalls, "an overlap event with unknown durable state must remain replayable")
+}
+
+// testLiveEventRetry keeps the retries of a failed live event short.
+var testLiveEventRetry = liveEventRetryPolicy{
+	window: 150 * time.Millisecond, initialWait: 5 * time.Millisecond, maxWait: 20 * time.Millisecond,
+}
+
+// A live event that fails and gets no status is replayed only by cold start, which runs only at startup.
+// The watcher tries such an event again, and stops on it if the retry window ends with no status. It
+// must not checkpoint past it. A failure that a retry or a replay cannot fix must not stop the watcher.
+func TestWatchEvents_FailedLiveEvent_IsTriedAgainAndStopsOnlyWhenAReplayCanFinishIt(t *testing.T) {
+	quarantined := model.Quarantined
+	nodeUpdateErr := errors.New("Internal error occurred: failed calling webhook")
+	statusWriteErr := errors.New("database unavailable")
+
+	tests := []struct {
+		name string
+		// status is what the callback returns once it stops failing.
+		status *model.Status
+		// callbackFails is the number of first calls that return nodeUpdateErr and no status.
+		callbackFails int
+		// callbackErr is returned by every call, together with status.
+		callbackErr      error
+		statusWriteErr   error
+		statusWriteErrs  []error
+		wantStop         bool
+		wantCallbacks    int
+		wantStatusWrites int
+	}{
+		{name: "the node update fails for the whole retry window", callbackErr: nodeUpdateErr, wantStop: true},
+		{name: "the node update fails twice and then works", status: &quarantined, callbackFails: 2,
+			wantCallbacks: 3, wantStatusWrites: 1},
+		{name: "the node is quarantined and the status write fails for the whole retry window", status: &quarantined,
+			statusWriteErr: statusWriteErr, wantStop: true, wantCallbacks: 1},
+		{name: "the node is quarantined and the status write fails twice and then works", status: &quarantined,
+			statusWriteErrs: []error{statusWriteErr, statusWriteErr}, wantCallbacks: 1, wantStatusWrites: 3},
+		{name: "a permanent error", callbackErr: coldstart.PermanentError(errors.New("invalid rule expression")),
+			wantCallbacks: 1},
+		{name: "the status is written and one rule failed", status: &quarantined,
+			callbackErr: errors.New("rule evaluation failed"), wantCallbacks: 1, wantStatusWrites: 1},
+		{name: "the event is processed", status: &quarantined, wantCallbacks: 1, wantStatusWrites: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			events := make(chan client.Event, 1)
+			events <- &clientEventStub{
+				document:   storedHealthEvent("event-uuid"),
+				eventID:    "51",
+				recordUUID: "event-uuid",
+				token:      []byte("resume-token"),
+			}
+			close(events)
+
+			changeStream := &changeStreamWatcherStub{events: events}
+			dbClient := &databaseClientStub{updateErr: tt.statusWriteErr, updateErrs: tt.statusWriteErrs}
+			watcher := NewEventWatcher(changeStream, dbClient, time.Minute, &objectIDStoreStub{})
+			watcher.liveEventRetry = testLiveEventRetry
+
+			callbacks := 0
+
+			watcher.SetProcessEventCallback(func(context.Context, *model.HealthEventWithStatus) (*model.Status, error) {
+				callbacks++
+				if callbacks <= tt.callbackFails {
+					return nil, nodeUpdateErr
+				}
+
+				return tt.status, tt.callbackErr
+			})
+
+			unfinished := counterValue(t, "live_event_unfinished")
+			err := watcher.watchEvents(context.Background())
+
+			if tt.wantCallbacks > 0 {
+				assert.Equal(t, tt.wantCallbacks, callbacks)
+			}
+
+			if !tt.wantStop {
+				require.NoError(t, err)
+				assert.Equal(t, 1, changeStream.markCalls)
+				assert.Equal(t, tt.wantStatusWrites, dbClient.updateCalls)
+				assert.InDelta(t, unfinished, counterValue(t, "live_event_unfinished"), 0)
+
+				return
+			}
+
+			var withheld checkpointWithholdingError
+
+			require.ErrorAs(t, err, &withheld)
+			assert.Greater(t, callbacks+dbClient.updateCalls, 2, "the event must be tried again before the watcher stops")
+			assert.Zero(t, changeStream.markCalls, "an event with no status must stay ahead of the checkpoint")
+			assert.Zero(t, dbClient.completionCalls, "a failed event is not a skipped one")
+			assert.InDelta(t, unfinished+1, counterValue(t, "live_event_unfinished"), 0)
+		})
+	}
+}
+
+// The status that is written after a failed write is the one that the callback returned. The callback
+// does not run again, because a second run finds the node quarantined and returns another status.
+func TestWatchEvents_StatusWriteFailsOnce_WritesTheStatusOfTheFirstCallback(t *testing.T) {
+	events := make(chan client.Event, 1)
+	events <- &clientEventStub{
+		document: storedHealthEvent("event-uuid"), eventID: "53", recordUUID: "event-uuid", token: []byte("resume-token"),
+	}
+	close(events)
+
+	dbClient := &databaseClientStub{updateErrs: []error{errors.New("database unavailable")}}
+	watcher := NewEventWatcher(&changeStreamWatcherStub{events: events}, dbClient, time.Minute, &objectIDStoreStub{})
+	watcher.liveEventRetry = testLiveEventRetry
+
+	statuses := []model.Status{model.Quarantined, model.AlreadyQuarantined}
+	callbacks := 0
+
+	watcher.SetProcessEventCallback(func(context.Context, *model.HealthEventWithStatus) (*model.Status, error) {
+		status := statuses[min(callbacks, len(statuses)-1)]
+		callbacks++
+
+		return &status, nil
+	})
+
+	require.NoError(t, watcher.watchEvents(context.Background()))
+	assert.Equal(t, 1, callbacks)
+	assert.Equal(t, 2, dbClient.updateCalls)
+	assert.Equal(t, string(model.Quarantined), dbClient.updatedFields["healtheventstatus.nodequarantined"])
+}
+
+// A status write can be stored although its answer was lost. If a manual uncordon cancels the event
+// before the write is repeated, the repeat must leave the event cancelled.
+func TestWatchEvents_EventCancelledBeforeTheStatusWriteIsRepeated_IsNotWrittenAgain(t *testing.T) {
+	tests := []struct {
+		name        string
+		cancelled   int64
+		countErrs   []error
+		wantUpdates int
+		wantCounts  int
+	}{
+		{name: "the event was cancelled", cancelled: 1, wantUpdates: 1, wantCounts: 1},
+		{name: "the event was not cancelled", cancelled: 0, wantUpdates: 2, wantCounts: 1},
+		{name: "the first read of the event fails", cancelled: 1,
+			countErrs: []error{errors.New("database unavailable")}, wantUpdates: 1, wantCounts: 2},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			events := make(chan client.Event, 1)
+			events <- &clientEventStub{
+				document: storedHealthEvent("event-uuid"), eventID: "55", recordUUID: "event-uuid",
+				token: []byte("resume-token"),
+			}
+			close(events)
+
+			dbClient := &databaseClientStub{
+				updateErrs:  []error{errors.New("connection reset by peer")},
+				countResult: tt.cancelled,
+				countErrs:   tt.countErrs,
+			}
+			watcher := NewEventWatcher(&changeStreamWatcherStub{events: events}, dbClient, time.Minute,
+				&objectIDStoreStub{})
+			watcher.liveEventRetry = testLiveEventRetry
+
+			watcher.SetProcessEventCallback(func(context.Context, *model.HealthEventWithStatus) (*model.Status, error) {
+				status := model.Quarantined
+
+				return &status, nil
+			})
+
+			require.NoError(t, watcher.watchEvents(context.Background()))
+			assert.Equal(t, tt.wantUpdates, dbClient.updateCalls)
+			assert.Equal(t, tt.wantCounts, dbClient.countCalls)
+		})
+	}
+}
+
+// With a retry window of zero the watcher stops on the first failure.
+func TestWatchEvents_RetryWindowOfZero_StopsOnTheFirstFailure(t *testing.T) {
+	events := make(chan client.Event, 1)
+	events <- &clientEventStub{
+		document: storedHealthEvent("event-uuid"), eventID: "54", recordUUID: "event-uuid", token: []byte("resume-token"),
+	}
+	close(events)
+
+	watcher := NewEventWatcher(&changeStreamWatcherStub{events: events}, &databaseClientStub{}, time.Minute,
+		&objectIDStoreStub{})
+	watcher.SetLiveEventRetryWindow(0)
+
+	callbacks := 0
+
+	watcher.SetProcessEventCallback(func(context.Context, *model.HealthEventWithStatus) (*model.Status, error) {
+		callbacks++
+
+		return nil, errors.New("Internal error occurred: failed calling webhook")
+	})
+
+	var withheld checkpointWithholdingError
+
+	require.ErrorAs(t, watcher.watchEvents(context.Background()), &withheld)
+	assert.Equal(t, 1, callbacks)
+}
+
+// A callback that fails because fault-quarantine shuts down says nothing about the event.
+func TestWatchEvents_CallbackFailsAtShutdown_IsNotMarkedForReplay(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	events := make(chan client.Event, 1)
+	events <- &clientEventStub{
+		document: storedHealthEvent("event-uuid"), eventID: "52", recordUUID: "event-uuid", token: []byte("resume-token"),
+	}
+	close(events)
+
+	watcher := NewEventWatcher(&changeStreamWatcherStub{events: events}, &databaseClientStub{}, time.Minute,
+		&objectIDStoreStub{})
+	watcher.SetProcessEventCallback(func(ctx context.Context, _ *model.HealthEventWithStatus) (*model.Status, error) {
+		cancel()
+
+		return nil, ctx.Err()
+	})
+
+	var withheld checkpointWithholdingError
+
+	assert.NotErrorAs(t, watcher.watchEvents(ctx), &withheld)
+}
+
+// A shutdown ends the wait for the next try. The event keeps no status, so the next startup replays it.
+func TestWatchEvents_ShutdownDuringTheRetryWait_ReturnsAndIsNotMarkedForReplay(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	events := make(chan client.Event, 1)
+	events <- &clientEventStub{
+		document: storedHealthEvent("event-uuid"), eventID: "55", recordUUID: "event-uuid", token: []byte("resume-token"),
+	}
+	close(events)
+
+	watcher := NewEventWatcher(&changeStreamWatcherStub{events: events}, &databaseClientStub{}, time.Minute,
+		&objectIDStoreStub{})
+	watcher.liveEventRetry = liveEventRetryPolicy{window: time.Hour, initialWait: time.Hour, maxWait: time.Hour}
+
+	failed := make(chan struct{})
+	callbacks := 0
+
+	watcher.SetProcessEventCallback(func(context.Context, *model.HealthEventWithStatus) (*model.Status, error) {
+		callbacks++
+
+		close(failed)
+
+		return nil, errors.New("Internal error occurred: failed calling webhook")
+	})
+
+	stopped := make(chan error, 1)
+
+	go func() { stopped <- watcher.watchEvents(ctx) }()
+
+	<-failed
+	cancel()
+
+	var stopErr error
+
+	require.Eventually(t, func() bool {
+		select {
+		case stopErr = <-stopped:
+			return true
+		default:
+			return false
+		}
+	}, 5*time.Second, 10*time.Millisecond, "the watcher kept waiting for the next try after the shutdown")
+
+	var withheld checkpointWithholdingError
+
+	assert.NotErrorAs(t, stopErr, &withheld)
+	assert.Equal(t, 1, callbacks)
+}
+
+// Cold start counts the failure of a replayed event and the startup decides what to do with it, so a
+// replayed event is tried once.
+func TestProcessStoredEvent_ReconcilerFailure_IsNotTriedAgain(t *testing.T) {
+	watcher := NewEventWatcher(nil, &databaseClientStub{}, time.Minute, &objectIDStoreStub{})
+	watcher.liveEventRetry = testLiveEventRetry
+
+	callbacks := 0
+
+	watcher.SetProcessEventCallback(func(context.Context, *model.HealthEventWithStatus) (*model.Status, error) {
+		callbacks++
+
+		return nil, errors.New("Internal error occurred: failed calling webhook")
+	})
+
+	result, err := watcher.ProcessStoredEvent(
+		context.Background(), parsedStoredHealthEvent(t, "event-uuid"), "event-uuid")
+
+	require.Error(t, err)
+	assert.Equal(t, coldstart.ProcessResultFailed, result)
+	assert.Equal(t, 1, callbacks)
+}
+
+func counterValue(t *testing.T, label string) float64 {
+	t.Helper()
+
+	metric := &dto.Metric{}
+	require.NoError(t, metrics.ProcessingErrors.WithLabelValues(label).Write(metric))
+
+	return metric.GetCounter().GetValue()
 }
 
 func TestRecoveryOverlapLookup_RetriesTransientFailure(t *testing.T) {
