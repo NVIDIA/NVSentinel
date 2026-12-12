@@ -16,9 +16,12 @@ package celevent
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 )
@@ -172,4 +175,49 @@ func TestBuildEventMap_MetadataIsCloned_SoCallersCannotMutateTheEvent(t *testing
 
 	assert.Equal(t, "CHASSIS-1", event.GetMetadata()["chassis_serial"],
 		"the event's own metadata must be unaffected")
+}
+
+func TestEvaluateBool_EntityHelpersAndNewFields_ReadTheEvent(t *testing.T) {
+	event := testEvent()
+	event.ProcessingStrategy = pb.ProcessingStrategy_STORE_AND_ANALYSE
+	event.GeneratedTimestamp = timestamppb.New(time.Unix(1700000000, 0))
+	event.EntitiesImpacted = []*pb.Entity{
+		{EntityType: "GPU_UUID", EntityValue: "GPU-A"},
+		{EntityType: "PCI", EntityValue: "0000:18:00"},
+		{EntityType: "GPU_UUID", EntityValue: "GPU-B"},
+		{EntityType: "REG0", EntityValue: "00000000000000000000000000000010"},
+		{EntityType: "REG0", EntityValue: "00000000000000000000000000000001"},
+	}
+
+	tests := []struct {
+		name       string
+		expression string
+		want       bool
+	}{
+		{"entities lists every value of the type in order", `event.entities('GPU_UUID') == ['GPU-A', 'GPU-B']`, true},
+		{"entities of a missing type is empty", `size(event.entities('NVLINK')) == 0`, true},
+		{"entity is the first value", `event.entity('GPU_UUID') == 'GPU-A'`, true},
+		{"entity of a missing type is null", `event.entity('NVLINK') == null`, true},
+		{"register is the last value", `event.register('REG0') == '00000000000000000000000000000001'`, true},
+		{"missing register is null", `event.register('REG2') == null`, true},
+		{"sets.intersects works on entity lists", `sets.intersects(event.entities('GPU_UUID'), ['GPU-B'])`, true},
+		{"processingStrategy is the enum name", `event.processingStrategy == 'STORE_AND_ANALYSE'`, true},
+		{"generatedTimestamp is a timestamp", `event.generatedTimestamp == timestamp('2023-11-14T22:13:20Z')`, true},
+		{"entitiesImpacted is a list of maps", `event.entitiesImpacted[1].entityType == 'PCI'`, true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, evaluate(t, tc.expression, event))
+		})
+	}
+}
+
+func TestEvaluateBool_EventWithoutEntities_HelpersReadNoEntity(t *testing.T) {
+	event := testEvent()
+
+	assert.True(t, evaluate(t, `event.entities('GPU_UUID') == []`, event))
+	assert.True(t, evaluate(t, `event.entity('GPU_UUID') == null`, event))
+	assert.True(t, evaluate(t, `event.register('REG0') == null`, event))
+	assert.True(t, evaluate(t, `event.processingStrategy == 'UNSPECIFIED'`, event))
 }

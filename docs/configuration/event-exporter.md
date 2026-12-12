@@ -337,6 +337,11 @@ The expression uses the same vocabulary as the [override transformer](platform-c
 | `event.nodeName` | string |
 | `event.metadata` | map of string to string |
 | `event.message` | string |
+| `event.generatedTimestamp` | timestamp |
+| `event.processingStrategy` | string, the enum name such as `EXECUTE_REMEDIATION` or `UNSPECIFIED` |
+| `event.entitiesImpacted` | list of maps with the keys `entityType` and `entityValue` |
+
+The entity functions of the [override transformer](platform-connectors.md#override-transformer-configuration), such as `event.entity('GPU_UUID')`, also work here.
 
 > **`errorCode` is a list, not a string.** A health event can have several codes. Thus, use a membership match: `'45' in event.errorCode`, not `event.errorCode == '45'`. The second form causes a type error, not a false match.
 
