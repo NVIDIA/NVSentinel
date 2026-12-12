@@ -229,6 +229,7 @@ func keyWithHealthState(event *pb.HealthEvent, isHealthy bool) eventKey {
 		entities:           encodeEntities(entities),
 		errorCodes:         encodeStrings(errorCodes),
 		processingStrategy: event.GetProcessingStrategy().String(),
+		recommendedAction:  event.GetRecommendedAction().String(),
 		isHealthy:          isHealthy,
 	}
 }
@@ -239,7 +240,10 @@ type eventKey struct {
 	entities           string
 	errorCodes         string
 	processingStrategy string
-	isHealthy          bool
+	// recommendedAction keeps a request for a different action from being
+	// treated as a repeat. Recovery matching ignores it.
+	recommendedAction string
+	isHealthy         bool
 }
 
 func (k eventKey) matchesUnhealthyCounterpart(clearKey eventKey, event *pb.HealthEvent) bool {

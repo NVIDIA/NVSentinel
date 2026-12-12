@@ -17,7 +17,7 @@ These reach fault-quarantine and node-drainer as distinct events: redundant drai
 Add a **deduplication transformer** to the platform-connector event-processing pipeline (see [ADR-023](./023-health-event-transformer-pipeline.md)), after the existing transformers `MetadataAugmentor` and `OverrideTransformer`. The transformer uses a generic key derived from the event itself:
 
 ```
-key = (NodeName, CheckName, canonical(EntitiesImpacted), canonical(ErrorCode), ProcessingStrategy, IsHealthy)
+key = (NodeName, CheckName, canonical(EntitiesImpacted), canonical(ErrorCode), ProcessingStrategy, RecommendedAction, IsHealthy)
 ```
 
 Within a configurable **suppression window** TTL, an unhealthy event whose key is already in the seen set is marked `STORE_AND_ANALYSE`. Once the entry expires, the next event with that key remains `EXECUTE_REMEDIATION` and starts a fresh window.
@@ -28,7 +28,7 @@ flowchart TD
     Pipe --> MA["MetadataAugmentor<br/>(transformer)"]
     MA --> OT["OverrideTransformer<br/>(transformer)"]
     OT --> Dedup["Deduplicator<br/>(transformer)"]
-    Dedup --> KeyExtract["key = (NodeName,<br/>CheckName,<br/>canonical(EntitiesImpacted),<br/>canonical(ErrorCode),<br/>ProcessingStrategy,<br/>IsHealthy)"]
+    Dedup --> KeyExtract["key = (NodeName,<br/>CheckName,<br/>canonical(EntitiesImpacted),<br/>canonical(ErrorCode),<br/>ProcessingStrategy,<br/>RecommendedAction,<br/>IsHealthy)"]
     KeyExtract --> Seen{"key in seen set<br/>and within TTL?"}
     Seen -->|Yes| StoreAndAnalyse["Mark STORE_AND_ANALYSE<br/>(log Info, increment counter)"]
     Seen -->|No| Mark["Mark seen<br/>(timestamp = now)"]
@@ -42,6 +42,7 @@ flowchart TD
 - `EntitiesImpacted` is a slice; the same logical set may arrive in different orders. The dedup stage sorts entities lexicographically by `(EntityType, EntityValue)` before encoding.
 - `ErrorCode` is `[]string`; sorted lexicographically before encoding.
 - `ProcessingStrategy` is included so a `STORE_AND_ANALYSE` observation cannot deduplicate a later `EXECUTE_REMEDIATION` event for the same fault identity. This matters for tests and workflows that intentionally send both forms to verify downstream behavior.
+- `RecommendedAction` is included so an event that asks for a different action (for example `COMPONENT_RESET` after `CONTACT_SUPPORT` for the same Xid) is not treated as a repeat. Healthy events ignore it when clearing, so one recovery clears the unhealthy entries for every action.
 - `IsHealthy` is a bool; included so healthy events with the same `(node, check, entities, ErrorCode, ProcessingStrategy)` shape as a prior unhealthy event are not deduplicated against it. This matters for the synthetic healthy events emitted by the cancellation rules in [ADR-038](./038-health-monitor-cancellation-rules.md), which by design carry the same `ErrorCode` as the unhealthy event they cancel.
 - The entities and error codes are encoded into fixed, length-prefixed strings (so `"ab" + "c"` can never collide with `"a" + "bc"`) and stored as fields of a comparable `eventKey` struct, which Go uses directly as a map key — deterministic by construction, with no hashing step and no collision risk.
 
@@ -49,11 +50,11 @@ flowchart TD
 
 | Signal                                                          | Cleared                                                                                              |
 |-----------------------------------------------------------------|------------------------------------------------------------------------------------------------------|
-| Healthy event passes the transformer for `(node, check, entities, ErrorCode, ProcessingStrategy)` | The corresponding unhealthy entry (same tuple, `IsHealthy=false`) — fresh recurrence emits as new   |
+| Healthy event passes the transformer for `(node, check, entities, ErrorCode, ProcessingStrategy)` | The corresponding unhealthy entry (same tuple for every `RecommendedAction`, `IsHealthy=false`) — fresh recurrence emits as new |
 | TTL elapses on a seen entry                                     | That entry only — next identical event re-emits                                                      |
 | Platform-connector pod restart                                  | All entries (state is in-memory only)                                                                |
 
-A healthy event clears entries whose keys match `(node, check, entities, ErrorCode, ProcessingStrategy)` with `IsHealthy=false` before it continues downstream. Healthy events are never downgraded, because platform-connector cannot know whether a previous healthy baseline or recovery event updated every downstream consumer. Repeated unhealthy fault observations are deduplicated by downgrading duplicates to `STORE_AND_ANALYSE`.
+A healthy event clears entries whose keys match `(node, check, entities, ErrorCode, ProcessingStrategy)` with `IsHealthy=false`, whatever their `RecommendedAction`, before it continues downstream. Healthy events are never downgraded, because platform-connector cannot know whether a previous healthy baseline or recovery event updated every downstream consumer. Repeated unhealthy fault observations are deduplicated by downgrading duplicates to `STORE_AND_ANALYSE`.
 
 ### TTL semantics
 
@@ -94,7 +95,7 @@ func (t *tracker) clearUnhealthyCounterpart(event *pb.HealthEvent) bool
 func (t *tracker) evictExpired()
 ```
 
-`eventKey` is the canonicalised `(NodeName, CheckName, EntitiesImpacted, ErrorCode, ProcessingStrategy, IsHealthy)` tuple described above, encoded as a comparable Go struct of strings (length-prefixed to avoid delimiter collisions) rather than a hash — collisions are impossible by construction, at the cost of a larger map key.
+`eventKey` is the canonicalised `(NodeName, CheckName, EntitiesImpacted, ErrorCode, ProcessingStrategy, RecommendedAction, IsHealthy)` tuple described above, encoded as a comparable Go struct of strings (length-prefixed to avoid delimiter collisions) rather than a hash — collisions are impossible by construction, at the cost of a larger map key.
 
 The tracker holds no persistent state; on platform-connector pod restart it starts empty.
 
@@ -201,7 +202,7 @@ The dedup tracker lives entirely in memory. A single background goroutine, start
 
 ### Negative
 - Events still travel monitor → platform-connector and are still stored; dedup only downgrades duplicate remediation behavior. The hop is a co-located Unix socket, not a network call.
-- Dedup behaviour is governed entirely by what producers put in `EntitiesImpacted`, `ErrorCode`, and `ProcessingStrategy`. Two events with the same tuple are treated as the same fault — including two XID 79 emissions whose only difference is `pid` in the `Message` text. A monitor that needs to distinguish those must include pid as an entity.
+- Dedup behaviour is governed entirely by what producers put in `EntitiesImpacted`, `ErrorCode`, `ProcessingStrategy`, and `RecommendedAction`. Two events with the same tuple are treated as the same fault — including two XID 79 emissions whose only difference is `pid` in the `Message` text. A monitor that needs to distinguish those must include pid as an entity.
 - Entity and `ErrorCode` slices are now canonicalised by sorting; producers must treat them as sets, not ordered lists.
 - Dedup state is in-memory only. On a platform-connector pod restart, currently-active faults re-emit once each as their next emission arrives, then dedup picks up from there.
 
