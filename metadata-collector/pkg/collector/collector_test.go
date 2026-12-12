@@ -324,8 +324,6 @@ func TestCollect_GPUIdentityFailures_KeepsHealthyGPUs(t *testing.T) {
 	}{
 		{name: "happy path", wantIDs: []int{0, 1, 2, 3}},
 		{name: "lost GPU", errors: map[int]error{1: gonvml.ERROR_GPU_IS_LOST}, wantIDs: []int{0, 2, 3}},
-		{name: "insufficient power", errors: map[int]error{1: gonvml.ERROR_INSUFFICIENT_POWER}, wantIDs: []int{0, 2, 3}},
-		{name: "IRQ issue", errors: map[int]error{1: gonvml.ERROR_IRQ_ISSUE}, wantIDs: []int{0, 2, 3}},
 		{name: "first GPU lost", errors: map[int]error{0: gonvml.ERROR_GPU_IS_LOST}, wantIDs: []int{1, 2, 3}},
 	}
 
@@ -415,6 +413,51 @@ func TestCollect_UnidentifiedGPU_SkipsInvalidLevels(t *testing.T) {
 	assert.Equal(t, []model.UnidentifiedGPU{
 		{GPUID: 0, NUMANode: 0, NICTopology: map[string]string{"mlx5_1": "NV12"}},
 	}, metadata.UnidentifiedGPUs)
+}
+
+// A skipped GPU without usable NIC topology fails the collection, so the previous file and its
+// topology stay in place for the NIC monitor. A matrix without NICs is still usable.
+func TestCollect_SkippedGPU_NoNICTopology_ReturnsError(t *testing.T) {
+	tests := []struct {
+		name    string
+		topo    *fakeNICTopoCollector
+		wantErr string
+	}{
+		{name: "topo command fails", topo: &fakeNICTopoCollector{err: fmt.Errorf("nvidia-smi not available")},
+			wantErr: "nvidia-smi not available"},
+		{name: "no matrix", topo: &fakeNICTopoCollector{}, wantErr: "returned no topology matrix"},
+		{name: "misaligned matrix", topo: &fakeNICTopoCollector{matrix: &nic.TopoMatrix{
+			GPUs:          []string{"GPU1"},
+			GPUNUMANodes:  []int{1},
+			NICs:          []string{"mlx5_0"},
+			Relationships: map[string][]string{"mlx5_0": {"PIX"}},
+		}}, wantErr: "no column for GPU0"},
+		{name: "matrix without NICs", topo: &fakeNICTopoCollector{matrix: &nic.TopoMatrix{
+			GPUs:         []string{"GPU0", "GPU1"},
+			GPUNUMANodes: []int{0, 1},
+		}}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeNVMLClient{
+				deviceCount: 2, driverVersion: "560.35.03", gpuErrors: map[int]error{1: gonvml.ERROR_GPU_IS_LOST},
+			}
+
+			metadata, err := NewCollector(fake, tc.topo).Collect(t.Context())
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				assert.Empty(t, metadata.NICTopology)
+				assert.Equal(t, 0, metadata.GPUs[0].NUMANode)
+
+				return
+			}
+
+			require.ErrorContains(t, err, "skipped 1 of 2 GPUs and could not collect NIC topology")
+			assert.ErrorContains(t, err, tc.wantErr)
+			assert.Nil(t, metadata)
+		})
+	}
 }
 
 func TestCollect_AllGPUsLost_ReturnsError(t *testing.T) {

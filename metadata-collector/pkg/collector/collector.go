@@ -16,6 +16,7 @@ package collector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -136,39 +137,37 @@ func (c *Collector) Collect(ctx context.Context) (*model.GPUMetadata, error) {
 		metadata.GPUs[i].NUMANode = -1
 	}
 
-	c.populateNICTopology(ctx, metadata, count)
+	if err := c.populateNICTopology(ctx, metadata, count); err != nil {
+		// Without NIC topology, the NIC monitor cannot start. When a GPU was also skipped, failing keeps the
+		// last usable file, which has the healthy GPUs and their topology.
+		if skipped := count - len(metadata.GPUs); skipped > 0 {
+			return nil, fmt.Errorf("skipped %d of %d GPUs and could not collect NIC topology: %w", skipped, count, err)
+		}
+
+		slog.Warn("No NIC topology, nic_topology will be empty and gpu numa_node -1", "error", err)
+	}
 
 	return metadata, nil
 }
 
 // populateNICTopology attaches the raw nvidia-smi topo -m matrix to
-// metadata.NICTopology. Failures degrade to an empty map rather than
-// aborting the collector — other consumers of gpu_metadata.json still
-// receive the NVML-derived fields.
-func (c *Collector) populateNICTopology(ctx context.Context, metadata *model.GPUMetadata, deviceCount int) {
+// metadata.NICTopology. It returns an error when the matrix cannot be
+// collected or does not match the GPUs NVML reports, leaving the
+// topology fields empty.
+func (c *Collector) populateNICTopology(ctx context.Context, metadata *model.GPUMetadata, deviceCount int) error {
 	matrix, err := c.nicTopo.Collect(ctx)
 	if err != nil {
-		slog.Warn("Failed to collect NIC topology matrix, nic_topology will be empty",
-			"error", err)
-
-		return
+		return fmt.Errorf("collect NIC topology matrix: %w", err)
 	}
 
 	if matrix == nil {
-		slog.Info("No topology matrix returned by nvidia-smi topo -m")
-		return
+		return errors.New("nvidia-smi topo -m returned no topology matrix")
 	}
 
 	columns, err := alignTopologyToGPUs(matrix, metadata, deviceCount)
 	if err != nil {
-		slog.Warn("Dropping nic_topology and gpu numa_node to avoid misaligned data",
-			"error", err,
-			"nvml_gpu_count", len(metadata.GPUs),
-			"topo_gpu_count", len(matrix.GPUs),
-			"topo_gpus", matrix.GPUs,
-		)
-
-		return
+		return fmt.Errorf("topology matrix with GPUs %v does not match the %d GPUs NVML reports: %w",
+			matrix.GPUs, deviceCount, err)
 	}
 
 	populateGPUNUMANodes(metadata, matrix, columns)
@@ -176,7 +175,7 @@ func (c *Collector) populateNICTopology(ctx context.Context, metadata *model.GPU
 
 	if len(matrix.NICs) == 0 {
 		slog.Info("No InfiniBand NICs reported by nvidia-smi topo -m, nic_topology will be empty")
-		return
+		return nil
 	}
 
 	// The published contract aligns each relationship list with metadata.GPUs, so
@@ -191,6 +190,8 @@ func (c *Collector) populateNICTopology(ctx context.Context, metadata *model.GPU
 		"gpus", len(matrix.GPUs),
 		"nics", len(matrix.NICs),
 	)
+
+	return nil
 }
 
 // projectRelationships returns one NIC's relationship levels in metadata.GPUs
