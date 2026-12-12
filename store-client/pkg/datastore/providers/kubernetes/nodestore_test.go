@@ -16,6 +16,7 @@ package kubernetes
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -264,40 +265,67 @@ func TestNewer_ResourceVersions_CompareAsNumbers(t *testing.T) {
 	}
 }
 
-// The inputs of fault-quarantine in the object are spec and the identity of the object. A resync sends every node
-// again. A status write, also one of fault-quarantine, does not start a pass.
-func TestTriggers_Updates_MatchTheInputsOfFaultQuarantine(t *testing.T) {
+// The inputs of each consumer in the object are spec, the identity of the object and the sections of the consumers
+// before it. node-drainer reads the section of fault-quarantine, and fault-remediation reads the sections of
+// fault-quarantine and node-drainer. A resync sends every node again. A write of a consumer to its own section, or a
+// write to metadata, does not start a pass of that consumer.
+func TestTriggers_Updates_MatchTheInputsOfEachConsumer(t *testing.T) {
+	at := metav1.NewMicroTime(time.Date(2026, 11, 30, 10, 0, 0, 123456000, time.UTC))
 	old := &v1alpha1.NodeHealth{
 		ObjectMeta: metav1.ObjectMeta{Name: "gpu-node-1", UID: "uid-1", ResourceVersion: "5", Generation: 2},
 		Spec:       v1alpha1.NodeHealthSpec{Seq: 3},
+		Status: v1alpha1.NodeHealthStatus{
+			FaultQuarantine: &v1alpha1.FaultQuarantineStatus{Session: 1, State: v1alpha1.QuarantineStateQuarantined},
+			NodeDrainer: &v1alpha1.NodeDrainerStatus{Session: 1, Method: "BuiltIn", Drains: []v1alpha1.DrainRecord{
+				{State: v1alpha1.RecordStateRunning, Faults: []int64{3}, StartedAt: at},
+			}},
+			FaultRemediation: &v1alpha1.FaultRemediationStatus{Session: 1, Remediations: []v1alpha1.RemediationRecord{
+				{Action: "RESTART_BM", Fault: 3, StartedSeq: 3, State: v1alpha1.RecordStatePending},
+			}},
+		},
 	}
+
+	fq, nd, fr := datastore.ConsumerFaultQuarantine, datastore.ConsumerNodeDrainer, datastore.ConsumerFaultRemediation
+	every := []datastore.Consumer{fq, nd, fr}
 
 	tests := []struct {
 		name string
 		edit func(cur *v1alpha1.NodeHealth)
-		want bool
+		want []datastore.Consumer // the consumers whose input the update changes
 	}{
-		{name: "resync", edit: func(*v1alpha1.NodeHealth) {}, want: true},
-		{name: "spec change", want: true, edit: func(cur *v1alpha1.NodeHealth) {
+		{name: "resync", edit: func(*v1alpha1.NodeHealth) {}, want: every},
+		{name: "spec change", want: every, edit: func(cur *v1alpha1.NodeHealth) {
 			cur.ResourceVersion, cur.Generation, cur.Spec.Seq = "6", 3, 4
 		}},
-		{name: "new object with the same name", want: true, edit: func(cur *v1alpha1.NodeHealth) {
+		{name: "new object with the same name", want: every, edit: func(cur *v1alpha1.NodeHealth) {
 			cur.ResourceVersion, cur.UID = "6", "uid-2"
 		}},
-		{name: "status write", edit: func(cur *v1alpha1.NodeHealth) {
-			cur.ResourceVersion = "6"
-			cur.Status.FaultQuarantine = &v1alpha1.FaultQuarantineStatus{Session: 1}
+		{name: "fault-quarantine section", want: []datastore.Consumer{nd, fr}, edit: func(cur *v1alpha1.NodeHealth) {
+			cur.ResourceVersion, cur.Status.FaultQuarantine.State = "6", v1alpha1.QuarantineStateReleased
 		}},
-		{name: "metadata write", edit: func(cur *v1alpha1.NodeHealth) {
+		{name: "node-drainer section", want: []datastore.Consumer{fr}, edit: func(cur *v1alpha1.NodeHealth) {
+			cur.ResourceVersion = "6"
+			cur.Status.NodeDrainer.Drains[0].State = v1alpha1.RecordStateSucceeded
+			cur.Status.NodeDrainer.Drains[0].FinishedAt = &at
+		}},
+		{name: "fault-remediation section", edit: func(cur *v1alpha1.NodeHealth) {
+			cur.ResourceVersion = "6"
+			cur.Status.FaultRemediation.Remediations[0].State = v1alpha1.RecordStateRunning
+		}},
+		{name: "metadata only", edit: func(cur *v1alpha1.NodeHealth) {
 			cur.ResourceVersion, cur.Labels = "6", map[string]string{"team": "gpu"}
 		}},
 	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cur := old.DeepCopy()
-			tt.edit(cur)
-			assert.Equal(t, tt.want, triggers(old, cur))
-		})
+		for _, consumer := range every {
+			t.Run(tt.name+" for "+string(consumer), func(t *testing.T) {
+				cur := old.DeepCopy()
+				tt.edit(cur)
+
+				store := &nodeStore{consumer: consumer}
+				assert.Equal(t, slices.Contains(tt.want, consumer), store.triggers(old, cur))
+			})
+		}
 	}
 }
 
@@ -319,7 +347,7 @@ func TestHandler_ObjectDeleted_DropsOnlyTheEntryOfThatObject(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			store := &nodeStore{}
+			store := &nodeStore{consumer: datastore.ConsumerFaultQuarantine}
 			store.written.Store("gpu-node-1", entry)
 
 			queue := workqueue.NewTyped[string]()
@@ -357,7 +385,7 @@ func TestView_CacheLagsOwnWrite_ShowsTheWrite(t *testing.T) {
 	w, _ := newTestWriter()
 	apply(t, w, 1, unhealthy(node))
 
-	store := &nodeStore{client: testClient, config: testConfig}
+	store := &nodeStore{consumer: datastore.ConsumerFaultQuarantine, client: testClient, config: testConfig}
 	_, err := store.Watch(t.Context())
 	require.NoError(t, err)
 

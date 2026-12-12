@@ -1047,3 +1047,86 @@ spec:
 	require.NoError(t, err)
 	assert.Equal(t, crstatus.CRStateInProgress, state, "the reused CR must count for the event's group")
 }
+
+// RequestName returns the metadata.name of the rendered template, because Kubernetes mode finds each maintenance CR
+// by its name after a restart (ADR-067). A template that renders no name, for example one with only generateName, is
+// an error.
+// TestRequestName_LongNodeName_BoundsTheName proves that a request name fits the 253 characters of an object name. A
+// valid Node name of 210 characters and the event ID of Kubernetes mode give a rendered name of 261 characters.
+func TestRequestName_LongNodeName_BoundsTheName(t *testing.T) {
+	tmpl, err := template.New("rebootnode").Parse("apiVersion: {{.ApiGroup}}/{{.Version}}\nkind: RebootNode\n" +
+		"metadata:\n  name: maintenance-{{.NodeName}}-{{.HealthEventID}}\nspec:\n  nodeName: {{.NodeName}}\n")
+	require.NoError(t, err)
+
+	action := protos.RecommendedAction_RESTART_BM.String()
+	c := &FaultRemediationClient{
+		remediationConfig: config.TomlConfig{RemediationActions: map[string]config.MaintenanceResource{
+			action: {Version: "v1alpha1", ApiGroup: "janitor.dgxc.nvidia.com", Kind: "RebootNode"},
+		}},
+		templates: map[string]*template.Template{action: tmpl},
+	}
+
+	node := strings.Repeat("a", 62) + "." + strings.Repeat("b", 62) + "." + strings.Repeat("c", 62) + "." +
+		strings.Repeat("d", 21)
+	require.Len(t, node, 210)
+	require.Empty(t, validation.IsDNS1123Subdomain(node), "the Node name must be valid")
+
+	event := &protos.HealthEvent{NodeName: node, RecommendedAction: protos.RecommendedAction_RESTART_BM}
+	name := func(eventID string) string {
+		got, err := c.RequestName(t.Context(), event, eventID, &common.EquivalenceGroupConfig{})
+		require.NoError(t, err)
+
+		return got
+	}
+
+	first := name("77848b27-c0ee-47f5-a8af-dd361835f920-1")
+	assert.LessOrEqual(t, len(first), validation.DNS1123SubdomainMaxLength)
+	assert.Empty(t, validation.IsDNS1123Subdomain(first), "the name must be a valid object name")
+	assert.True(t, strings.HasPrefix(first, "maintenance-"+node[:150]), "the name keeps its start")
+	assert.Equal(t, first, name("77848b27-c0ee-47f5-a8af-dd361835f920-1"), "each try gets the same name")
+	assert.NotEqual(t, first, name("77848b27-c0ee-47f5-a8af-dd361835f920-2"), "each fault gets its own name")
+}
+
+func TestRequestName_Templates_NeedAMetadataName(t *testing.T) {
+	tests := []struct {
+		name     string
+		metadata string // the metadata line of the template
+		want     string
+		wantErr  bool
+	}{
+		{name: "template with a name", metadata: "name: maintenance-{{.NodeName}}-{{.HealthEventID}}",
+			want: "maintenance-node-1-event-1"},
+		{name: "template with only generateName", metadata: "generateName: maintenance-{{.NodeName}}-", wantErr: true},
+		{name: "name from the span ID", metadata: "name: maintenance-{{.NodeName}}-{{.SpanID}}", wantErr: true},
+		{name: "name from the trace ID", metadata: "name: maintenance-{{.TraceID}}-{{.NodeName}}", wantErr: true},
+		{name: "name that is not a valid object name", metadata: "name: maintenance/{{.NodeName}}", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpl, err := template.New("rebootnode").Parse("apiVersion: {{.ApiGroup}}/{{.Version}}\nkind: RebootNode\n" +
+				"metadata:\n  " + tt.metadata + "\nspec:\n  nodeName: {{.NodeName}}\n")
+			require.NoError(t, err)
+
+			action := protos.RecommendedAction_RESTART_BM.String()
+			c := &FaultRemediationClient{
+				remediationConfig: config.TomlConfig{RemediationActions: map[string]config.MaintenanceResource{
+					action: {Version: "v1alpha1", ApiGroup: "janitor.dgxc.nvidia.com", Kind: "RebootNode"},
+				}},
+				templates: map[string]*template.Template{action: tmpl},
+			}
+
+			event := &protos.HealthEvent{NodeName: "node-1", RecommendedAction: protos.RecommendedAction_RESTART_BM}
+
+			got, err := c.RequestName(t.Context(), event, "event-1", &common.EquivalenceGroupConfig{})
+			if tt.wantErr {
+				require.Error(t, err)
+
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}

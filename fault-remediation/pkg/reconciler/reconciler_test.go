@@ -53,6 +53,15 @@ import (
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
 
+func TestUnresolvedRemediationReadyEventsQuery_OnlyCompletedDrains(t *testing.T) {
+	t.Parallel()
+
+	filter := unresolvedRemediationReadyEventsQuery("").ToMongo()
+	assert.Equal(t, map[string]any{
+		"$in": []any{string(model.StatusSucceeded), string(model.AlreadyDrained)},
+	}, filter["healtheventstatus.userpodsevictionstatus.status"])
+}
+
 // MockK8sClient is a mock implementation of K8sClient interface
 type MockK8sClient struct {
 	createMaintenanceResourceFn func(ctx context.Context, healthEventData *events.HealthEventData,
@@ -99,6 +108,12 @@ func (m *MockNodeReader) List(
 
 func (m *MockK8sClient) CreateMaintenanceResource(ctx context.Context, healthEventData *events.HealthEventData, groupConfig *common.EquivalenceGroupConfig) (string, error) {
 	return m.createMaintenanceResourceFn(ctx, healthEventData, groupConfig)
+}
+
+// RequestName returns the name that the shipped templates render.
+func (m *MockK8sClient) RequestName(_ context.Context, healthEvent *protos.HealthEvent, healthEventID string,
+	_ *common.EquivalenceGroupConfig) (string, error) {
+	return "maintenance-" + healthEvent.GetNodeName() + "-" + healthEventID, nil
 }
 
 func (m *MockK8sClient) RunLogCollectorJob(ctx context.Context, nodeName string, eventId string) (ctrl.Result, error) {
@@ -1398,6 +1413,58 @@ func TestCRBasedDeduplication(t *testing.T) {
 			assert.Equal(t, tt.expectedInProgress, decision.inProgress)
 		})
 	}
+}
+
+func TestSupersededGroupEventDoesNotEndSupersedingSession(t *testing.T) {
+	ctx := context.Background()
+	crCreatedAt := time.Date(2026, 5, 14, 10, 0, 0, 0, time.UTC)
+
+	mockAnnotationManager := &MockNodeAnnotationManager{
+		existingCRs: map[string]string{
+			"restart": "maintenance-restart-1",
+		},
+		existingCRCreated: crCreatedAt,
+	}
+
+	mockK8sClient := &MockK8sClient{
+		annotationManagerOverride: mockAnnotationManager,
+		mockStatusChecker: &mockStatusChecker{
+			stateByCR: map[string]crstatus.CRState{
+				"maintenance-restart-1": crstatus.CRStateSucceeded,
+			},
+		},
+	}
+
+	cfg := ReconcilerConfig{RemediationClient: mockK8sClient}
+	r := NewFaultRemediationReconciler(nil, nil, nil, cfg, false)
+
+	healthEvent := &protos.HealthEvent{NodeName: "test-node"}
+
+	// Event C (COMPONENT_RESET, group reset-GPU-1 with superseding group restart) arrives after
+	// R1 succeeded. It is outside R1's session so it should be allowed to create its own CR,
+	// without ending the superseding restart session.
+	resetGroup := getGroupConfig("reset-GPU-1", []string{"restart"})
+	decision, err := r.checkExistingCRStatus(ctx, healthEvent, crCreatedAt.Add(time.Minute), resetGroup)
+	require.NoError(t, err)
+	assert.True(t, decision.shouldCreate, "post-session superseded event should be allowed to create a new CR")
+	assert.False(t, decision.remediated)
+	assert.Contains(t, mockAnnotationManager.existingCRs, "restart",
+		"superseded group event must not remove superseding group's succeeded session")
+
+	// Event B (RESTART_VM, group restart) was created before R1. Because R1's session record is
+	// still intact, Event B must be marked remediated instead of creating a second RebootNode CR.
+	restartGroup := getGroupConfig("restart", nil)
+	decision, err = r.checkExistingCRStatus(ctx, healthEvent, crCreatedAt.Add(-time.Minute), restartGroup)
+	require.NoError(t, err)
+	assert.False(t, decision.shouldCreate, "same-session event of superseding group must not create a second CR")
+	assert.True(t, decision.remediated, "same-session event of superseding group should be marked remediated")
+
+	// A post-session event of the restart group itself replaces the restart session.
+	decision, err = r.checkExistingCRStatus(ctx, healthEvent, crCreatedAt.Add(2*time.Minute), restartGroup)
+	require.NoError(t, err)
+	assert.True(t, decision.shouldCreate, "post-session event of own group should be allowed to create a new CR")
+	assert.NotContains(t, mockAnnotationManager.existingCRs, "restart",
+		"post-session event of own group should remove the succeeded session")
 }
 
 // TestInProgressCREventRequeuedUntilTerminal is the regression test for issue #1536: an

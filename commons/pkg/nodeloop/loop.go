@@ -58,21 +58,30 @@ type Loop struct {
 // registry. The package registers nothing by itself, so only a process that calls New exports the gauges. A second
 // call with the same service and registry panics.
 func New(service string, reg prometheus.Registerer, reconcile Reconcile) *Loop {
-	return newLoop(service, reg, reconcile, baseDelay, maxDelay, clock.RealClock{})
+	return newLoop(service, reg, reconcile, nil, baseDelay, maxDelay, clock.RealClock{})
 }
 
-// newLoop is New with the backoff limits and the clock as arguments, so that tests can set them. The clock times
-// the delays of the queue and the wait gauge.
+// NewPriority returns a loop as New does, with two lanes and the backoff limits of the consumer. A node for which first
+// returns false waits until no node for which first returns true waits. node-drainer puts a node whose drain runs in
+// the second lane, as its priority queue does with a database (ADR-067, "The queue"). The queue calls first with its
+// lock held, so first must be fast and must not call the loop.
+func NewPriority(service string, reg prometheus.Registerer, reconcile Reconcile, first func(node string) bool,
+	base, maxBackoff time.Duration) *Loop {
+	return newLoop(service, reg, reconcile, first, base, maxBackoff, clock.RealClock{})
+}
+
+// newLoop is NewPriority with the clock as an argument, so that tests can set it. A nil first puts every node in the
+// first lane. The clock times the delays of the queue and the wait gauge.
 func newLoop(
-	service string, reg prometheus.Registerer, reconcile Reconcile, base, maxBackoff time.Duration,
-	clk clock.WithTicker,
+	service string, reg prometheus.Registerer, reconcile Reconcile, first func(string) bool,
+	base, maxBackoff time.Duration, clk clock.WithTicker,
 ) *Loop {
 	if reg == nil {
 		reg = prometheus.DefaultRegisterer
 	}
 
 	// The queue has no name, so neither client-go nor controller-runtime exports metrics for it.
-	ready := &readyQueue{now: clk.Now}
+	ready := &readyQueue{first: first, now: clk.Now}
 	queue := workqueue.NewTypedRateLimitingQueueWithConfig(
 		workqueue.NewTypedItemExponentialFailureRateLimiter[string](base, maxBackoff),
 		workqueue.TypedRateLimitingQueueConfig[string]{
@@ -179,12 +188,13 @@ func (l *Loop) processNext(ctx context.Context) bool {
 	return true
 }
 
-// readyQueue is the storage under the workqueue. It holds the nodes that wait for a pass in order of arrival, with
-// the time at which each node became ready. The workqueue calls it with its own lock held, and mu protects it from
-// the gauges.
+// readyQueue is the storage under the workqueue. It holds the nodes that wait for a pass in two lanes. Each lane keeps
+// the order of arrival and the time at which each node became ready. A node of the second lane waits until the first
+// lane is empty. The workqueue calls it with its own lock held, and mu protects it from the gauges.
 type readyQueue struct {
 	mu    sync.Mutex
-	nodes []readyNode // nodes[0] waits longest
+	lanes [2][]readyNode    // lanes[i][0] waits longest in lane i
+	first func(string) bool // nil puts every node in the first lane
 	now   func() time.Time
 }
 
@@ -198,39 +208,58 @@ func (q *readyQueue) Touch(string) {}
 
 // Push adds a node that became ready: a new node, a node whose delay ended, or a node that Add queued during its pass.
 func (q *readyQueue) Push(name string) {
+	lane := 0
+	if q.first != nil && !q.first(name) {
+		lane = 1
+	}
+
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	q.nodes = append(q.nodes, readyNode{name: name, since: q.now()})
+	q.lanes[lane] = append(q.lanes[lane], readyNode{name: name, since: q.now()})
 }
 
-// Pop removes and returns the node that waits longest.
+// Pop removes and returns the node that waits longest in the first lane, or in the second lane when the first lane
+// is empty.
 func (q *readyQueue) Pop() string {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	name := q.nodes[0].name
-	q.nodes = q.nodes[1:]
+	lane := &q.lanes[0]
+	if len(*lane) == 0 {
+		lane = &q.lanes[1]
+	}
+
+	name := (*lane)[0].name
+	*lane = (*lane)[1:]
 
 	return name
 }
 
-// Len returns the number of nodes that wait.
+// Len returns the number of nodes that wait in both lanes.
 func (q *readyQueue) Len() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	return len(q.nodes)
+	return len(q.lanes[0]) + len(q.lanes[1])
 }
 
-// oldestWait returns the seconds that the node that waits longest has waited, or 0 when no node waits.
+// oldestWait returns the seconds that the node that waits longest in either lane has waited, or 0 when no node waits.
 func (q *readyQueue) oldestWait() float64 {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	if len(q.nodes) == 0 {
+	var oldest *readyNode
+
+	for _, lane := range q.lanes {
+		if len(lane) > 0 && (oldest == nil || lane[0].since.Before(oldest.since)) {
+			oldest = &lane[0]
+		}
+	}
+
+	if oldest == nil {
 		return 0
 	}
 
-	return q.now().Sub(q.nodes[0].since).Seconds()
+	return q.now().Sub(oldest.since).Seconds()
 }

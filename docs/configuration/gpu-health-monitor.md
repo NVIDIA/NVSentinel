@@ -197,7 +197,7 @@ The GPU Health Monitor DaemonSet selects nodes by the `nvsentinel.dgxc.nvidia.co
 
 In `external-hostengine` and `embedded-mode`, there is no DCGM pod for `nvidia-labeler` to read. Thus, `nvidia-labeler` cannot get the version. If you select one of these modes, the chart automatically configures `nvidia-labeler` to keep a valid label that already exists. `nvidia-labeler` never creates the label.
 
-One case still removes the label. NVSentinel does not manage a node that has the opt-out label `nvsentinel.dgxc.nvidia.com/managed=false`. `nvidia-labeler` removes its detection labels from that node, including `dcgm.version`. This applies in every source mode. Clear the opt-out before you label the node.
+One case still removes the label. NVSentinel does not manage a node that has the opt-out label `nvsentinel.dgxc.nvidia.com/managed=false`. `nvidia-labeler` removes its detection labels from that node, including `dcgm.version`, so that the GPU Health Monitor pod leaves the node. This applies in every source mode. In `external-hostengine` and `embedded-mode`, `nvidia-labeler` keeps the version in the node annotation `nvsentinel.dgxc.nvidia.com/opted-out-dcgm-version`. When the opt-out is cleared, it sets the label again from that annotation and removes the annotation. A node that has no annotation when the opt-out is cleared does not get the label back, for example a node that was opted out before an upgrade to a version with this behavior. Label that node again. A label that you set on an opted-out node is also removed, and its version is kept in the annotation.
 
 An unlabeled node runs no GPU Health Monitor pod, and nothing reports an error. The DaemonSet stays healthy, because Kubernetes never schedules a pod that it can reject. GPU health monitoring is silently absent on that node.
 
@@ -267,6 +267,8 @@ If you do not expect the IMEX daemon to be continuously available, keep this val
 
 This value is the list of DCGM error code names to suppress, as DCGM reports them (for example, `DCGM_FR_CLOCK_THROTTLE_POWER`). Suppression applies only to the listed error codes. The GPU Health Monitor still reports other incidents on the same health watch, for example other `GpuPowerWatch` error codes.
 
+An entry can also name a DCGM severity, as `CODE:WARN` or `CODE:FAIL`. Such an entry drops only the health check incidents that DCGM reports at that severity, and the GPU Health Monitor still reports the code at the other severity. An entry without a severity drops the code at every severity. The severity is case-insensitive. Any other suffix stops the GPU Health Monitor at startup with a configuration error. The field watches of the GPU Health Monitor, for example `GpuThermalMarginWatch` and `GpuPowerBrakeWatch`, have no DCGM severity, so entries with a severity do not apply to them.
+
 The defaults include throttling. Of the errors that these two watches raise, throttling is the only one that tracks load and not a fault. It maps to `NONE`, so it produces only node events.
 
 | Watch | Suppressed | Still reported |
@@ -283,6 +285,23 @@ The cost is the same as in DCGM 4.7: a link with a truly high BER also produces 
 `DCGM_FR_NVLINK_ERROR_CRITICAL` (71) maps to `NONE`, because DCGM does not define a supported recovery and counter-clearing procedure for it. Both WARN and FAIL incidents produce health events that are unhealthy and non-fatal. The default quarantine policy does not cordon nodes for these health events. This applies to every incident with code 71, including other NVLink errors that share this code. Other error codes keep their configured actions.
 
 The suppression does not affect real power and cooling faults. Power faults arrive as `GPU_HW_POWER_BRAKE_VIOLATION` through [`GpuPowerBrakeWatch`](#hardware-power-brake-detection). Cooling faults arrive as `GPU_TEMP_HW_SLOWDOWN_VIOLATION` through `GpuThermalMarginWatch`. Both map to `CONTACT_SUPPORT`. The suppression also does not affect `DCGM_FR_THROTTLING_VIOLATION`, because this code comes only from `dcgmi diag` and not from these watches.
+
+### Example: Suppress one severity of a code
+
+On Blackwell, DCGM reports `DCGM_FR_NVLINK_ERROR_CRITICAL` (71) at WARN for a successful NVLink recovery, and at FAIL for a failed recovery and for NVLink error counters ([NVIDIA/DCGM#318](https://github.com/NVIDIA/DCGM/issues/318)). Use this configuration to drop the successful recoveries and keep the failures.
+
+```yaml
+gpu-health-monitor:
+  dcgmHealthCheck:
+    suppressedErrorCodes:
+      - DCGM_FR_CLOCK_THROTTLE_POWER
+      - DCGM_FR_CLOCKS_EVENT_POWER
+      - DCGM_FR_CLOCK_THROTTLE_THERMAL
+      - DCGM_FR_CLOCKS_EVENT_THERMAL
+      - DCGM_FR_NVLINK_EFFECTIVE_BER_THRESHOLD
+      - DCGM_FR_NVLINK_SYMBOL_BER_THRESHOLD
+      - DCGM_FR_NVLINK_ERROR_CRITICAL:WARN
+```
 
 ### Example: Disable suppression
 
@@ -630,6 +649,8 @@ Use this value for a code whose single-poll occurrences are transients and not f
 The [NVLink-down suppression](#nvlink-suppression-on-unbridged-pcie-cards) cannot cover this case. It is metadata-based, and it intentionally fails closed on SXM, where an untrained link looks the same as a dead link. A time-based threshold separates the two: an untrained link trains, but a dead link does not.
 
 The key of the streak is `(error code, GPU)`. The streak resets when the code is absent for that GPU in a poll. Thus, a code that appears on alternate polls for a GPU never accumulates, and the GPU Health Monitor never publishes it.
+
+An incident that [`suppressedErrorCodes`](#suppressederrorcodes) drops does not count as present. With an entry such as `CODE:WARN`, a poll in which the code appears only at WARN resets the streak for that code and GPU. A FAIL of that code that alternates with WARN therefore never reaches its threshold. This is intended: a WARN poll means that the condition cleared, so the FAILs are not consecutive. If you need every FAIL of such a code, do not set a threshold for it.
 
 The key is the code and the GPU, not the individual link. A GPU can report one down link on one poll and a different down link on the next poll. That GPU keeps its streak, because it has had a link down continuously. A streak also survives a failed poll, because a DCGM timeout observes nothing and must not clear the streak.
 

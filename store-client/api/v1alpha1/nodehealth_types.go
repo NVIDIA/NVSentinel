@@ -19,7 +19,8 @@ import (
 )
 
 // Limits of a NodeHealth object. The platform connector enforces the caps on the whole object, and the schema
-// bounds each spec list.
+// bounds each spec list. The schema bounds each list of status to MaxFaults items too. A seq list of status holds
+// only open faults. A record list holds the records of one session, and a write over the bound fails.
 const (
 	// MaxEntities is the number of identity entities that a device entry keeps.
 	MaxEntities = 8
@@ -218,6 +219,7 @@ const (
 //
 // +kubebuilder:validation:XValidation:rule="self.session >= oldSelf.session",message="session must not decrease"
 // +kubebuilder:validation:XValidation:rule="self.reportAgainUpTo >= oldSelf.reportAgainUpTo",message="reportAgainUpTo must not decrease"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.endedUpTo) || (has(self.endedUpTo) && self.endedUpTo >= oldSelf.endedUpTo)",message="endedUpTo must not decrease"
 //
 //nolint:lll // kubebuilder markers must stay on one line
 type FaultQuarantineStatus struct {
@@ -236,6 +238,13 @@ type FaultQuarantineStatus struct {
 	// it last read or wrote the object at least one minute before.
 	// +kubebuilder:validation:Minimum=0
 	ReportAgainUpTo int64 `json:"reportAgainUpTo"`
+
+	// EndedUpTo is the spec.seq that fault-quarantine read when it recorded the end of a session, Released or
+	// Cancelled. Each entry of the quarantine annotation of an ended session has a seq at or below it. So
+	// fault-quarantine can tell a late report of an uncordon on an ended session from one on a later session.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	EndedUpTo int64 `json:"endedUpTo,omitempty"`
 }
 
 // RecordState is the state of a drain record or a remediation record.
@@ -279,14 +288,17 @@ type NodeDrainerStatus struct {
 
 	// Drains are the drain records of the session.
 	// +optional
+	// +kubebuilder:validation:MaxItems=256
 	Drains []DrainRecord `json:"drains,omitempty"`
 
 	// Skipped are the seq numbers of the open faults that node-drainer skipped. They count as drained.
 	// +optional
+	// +kubebuilder:validation:MaxItems=256
 	Skipped []int64 `json:"skipped,omitempty"`
 
 	// Stopped are the seq numbers of the open faults that a drain stop rule set stopped.
 	// +optional
+	// +kubebuilder:validation:MaxItems=256
 	Stopped []int64 `json:"stopped,omitempty"`
 }
 
@@ -301,6 +313,7 @@ type DrainRecord struct {
 
 	// Faults are the seq numbers of the open faults that the drain covers.
 	// +optional
+	// +kubebuilder:validation:MaxItems=256
 	Faults []int64 `json:"faults,omitempty"`
 
 	// StartedAt is the start of the drain, on the clock of node-drainer. The drain timeout counts from it.
@@ -317,6 +330,11 @@ type DrainRecord struct {
 	// Request is the name of the custom drain of the record. It is empty for a built-in drain.
 	// +optional
 	Request string `json:"request,omitempty"`
+
+	// Force is true when a fault that started or joined the record set drainOverrides.force in a built-in drain.
+	// The record keeps it after that fault clears. A custom drain reads no force, so its records never set it.
+	// +optional
+	Force bool `json:"force,omitempty"`
 
 	// DryRun is true for a record that node-drainer wrote in dry run.
 	// +optional
@@ -342,10 +360,12 @@ type FaultRemediationStatus struct {
 
 	// Remediations are the remediation records of the session.
 	// +optional
+	// +kubebuilder:validation:MaxItems=256
 	Remediations []RemediationRecord `json:"remediations,omitempty"`
 
 	// Stopped are the seq numbers of the open faults that a remediation stop rule set stopped.
 	// +optional
+	// +kubebuilder:validation:MaxItems=256
 	Stopped []int64 `json:"stopped,omitempty"`
 }
 

@@ -32,3 +32,65 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "global.datastore.provider is \"kubernetes\", but this release of the chart cannot deploy Kubernetes mode\\."
+
+  - it: refuses a user-supplied client Secret while the bundled PostgreSQL still names the cert-manager server Secret
+    set:
+      global.datastore:
+        provider: postgresql
+        auth:
+          clientCertSecretName: my-pg-client-tls
+      postgresql:
+        enabled: true
+        tls:
+          enabled: true
+          certificatesSecret: postgresql-server-cert
+    asserts:
+      - failedTemplate:
+          errorPattern: Set postgresql.tls.certificatesSecret to the Secret with the server certificate
+
+  - it: accepts a user-supplied client Secret with a user-supplied server Secret
+    set:
+      global.datastore:
+        provider: postgresql
+        auth:
+          clientCertSecretName: my-pg-client-tls
+      postgresql:
+        enabled: true
+        tls:
+          enabled: true
+          certificatesSecret: my-pg-server-tls
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: accepts the cert-manager server Secret name when server TLS is off
+    set:
+      global.datastore:
+        provider: postgresql
+        auth:
+          clientCertSecretName: my-pg-client-tls
+      postgresql:
+        enabled: true
+        tls:
+          enabled: false
+          certificatesSecret: postgresql-server-cert
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: accepts the cert-manager server Secret name with password authentication
+    set:
+      global.datastore:
+        provider: postgresql
+        credentialsFromSecret:
+          name: pg-password
+        auth:
+          clientCertSecretName: my-pg-client-tls
+      postgresql:
+        enabled: true
+        tls:
+          enabled: true
+          certificatesSecret: postgresql-server-cert
+    asserts:
+      - hasDocuments:
+          count: 0
