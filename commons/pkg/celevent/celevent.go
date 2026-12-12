@@ -27,6 +27,9 @@ import (
 
 	"cel.dev/cel-go/cel"
 	"cel.dev/cel-go/common/types"
+	"cel.dev/cel-go/common/types/ref"
+	"cel.dev/cel-go/common/types/traits"
+	"cel.dev/cel-go/ext"
 
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 )
@@ -57,9 +60,9 @@ type Filter struct {
 // a clear error and silently exporting nothing. It also matches the behaviour the override
 // transformer has always had.
 func Compile(expression string) (*Filter, error) {
-	env, err := cel.NewEnv(
-		cel.Variable("event", cel.MapType(cel.StringType, cel.DynType)),
-	)
+	env, err := cel.NewEnv(append(EnvOptions(),
+		cel.Variable("event", EventType),
+	)...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create CEL environment: %w", err)
 	}
@@ -129,5 +132,125 @@ func BuildEventMap(event *pb.HealthEvent) map[string]any {
 		// Bound as sent. Ingress does not clear it for a built-in action, so match it
 		// together with recommendedAction == 'CUSTOM'.
 		"customRecommendedAction": event.GetCustomRecommendedAction(),
+		"generatedTimestamp":      event.GetGeneratedTimestamp().AsTime(),
+		"processingStrategy":      event.GetProcessingStrategy().String(),
+		"entitiesImpacted":        entityMaps(event.GetEntitiesImpacted()),
 	}
+}
+
+// EventType is the CEL type of a bound health event: a map from field name to value.
+var EventType = cel.MapType(cel.StringType, cel.DynType)
+
+// Field names of an entity in the entitiesImpacted list of a bound event.
+const (
+	EntityTypeKey  = "entityType"
+	EntityValueKey = "entityValue"
+)
+
+// EnvOptions returns the CEL declarations of the vocabulary that every variable of EventType can use: the
+// entity helpers below and the sets extension. A caller adds its own variables.
+//
+//   - x.entities(type) returns all values of the entities of type, in event order, or an empty list.
+//   - x.entity(type) returns the first value of type, or null.
+//   - x.register(name) returns the value of the register entity name (REG0 to REG6, a 32-character bit
+//     string), or null. When the event has the register more than once, the last value wins.
+func EnvOptions() []cel.EnvOption {
+	return []cel.EnvOption{
+		ext.Sets(),
+		cel.Function("entities",
+			cel.MemberOverload("event_entities_string", []*cel.Type{EventType, cel.StringType},
+				cel.ListType(cel.StringType), cel.BinaryBinding(entitiesBinding))),
+		cel.Function("entity",
+			cel.MemberOverload("event_entity_string", []*cel.Type{EventType, cel.StringType},
+				cel.DynType, cel.BinaryBinding(func(recv, entityType ref.Val) ref.Val {
+					return valueAt(recv, entityType, false)
+				}))),
+		cel.Function("register",
+			cel.MemberOverload("event_register_string", []*cel.Type{EventType, cel.StringType},
+				cel.DynType, cel.BinaryBinding(func(recv, name ref.Val) ref.Val {
+					return valueAt(recv, name, true)
+				}))),
+	}
+}
+
+func entityMaps(entities []*pb.Entity) []map[string]any {
+	out := make([]map[string]any, 0, len(entities))
+	for _, e := range entities {
+		out = append(out, map[string]any{EntityTypeKey: e.GetEntityType(), EntityValueKey: e.GetEntityValue()})
+	}
+
+	return out
+}
+
+func entitiesBinding(recv, entityType ref.Val) ref.Val {
+	values, err := entityValues(recv, entityType)
+	if err != nil {
+		return types.WrapErr(err)
+	}
+
+	return types.DefaultTypeAdapter.NativeToValue(values)
+}
+
+// valueAt returns the first (or, with last, the last) value of the entities of the type, or null.
+func valueAt(recv, entityType ref.Val, last bool) ref.Val {
+	values, err := entityValues(recv, entityType)
+	if err != nil {
+		return types.WrapErr(err)
+	}
+
+	if len(values) == 0 {
+		return types.NullValue
+	}
+
+	if last {
+		return types.String(values[len(values)-1])
+	}
+
+	return types.String(values[0])
+}
+
+// entityValues reads the values of the entities of a type from the entitiesImpacted list of a bound event. A
+// missing list, or an element that is not an entity map, reads as no entity.
+func entityValues(recv, entityType ref.Val) ([]string, error) {
+	want, ok := entityType.(types.String)
+	if !ok {
+		return nil, fmt.Errorf("entity type must be a string, got %s", entityType.Type())
+	}
+
+	event, ok := recv.(traits.Mapper)
+	if !ok {
+		return nil, fmt.Errorf("entity helpers need an event map, got %s", recv.Type())
+	}
+
+	list, found := event.Find(types.String("entitiesImpacted"))
+	if !found {
+		return nil, nil
+	}
+
+	lister, ok := list.(traits.Lister)
+	if !ok {
+		return nil, nil
+	}
+
+	var values []string
+
+	for it := lister.Iterator(); it.HasNext() == types.True; {
+		entity, ok := it.Next().(traits.Mapper)
+		if !ok {
+			continue
+		}
+
+		typ, _ := entity.Find(types.String(EntityTypeKey))
+		if typ != want {
+			continue
+		}
+
+		if value, found := entity.Find(types.String(EntityValueKey)); found {
+			if s, ok := value.(types.String); ok {
+				values = append(values, string(s))
+			}
+		}
+	}
+
+	return values, nil
 }

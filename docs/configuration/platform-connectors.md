@@ -212,11 +212,20 @@ CEL expressions can use the `event` object, which has these fields:
 | `event.recommendedAction` | string | Recommended remediation action |
 | `event.customRecommendedAction` | string | Custom action name, as sent. Also check `event.recommendedAction == 'CUSTOM'`, because a health event with a built-in action can also carry a name |
 | `event.metadata` | map | Node metadata from MetadataAugmentor |
+| `event.generatedTimestamp` | timestamp | Time when the health monitor generated the health event |
+| `event.processingStrategy` | string | Processing strategy, the enum name such as `EXECUTE_REMEDIATION` or `UNSPECIFIED` |
 
 **Entity fields:** Each entity in `entitiesImpacted` has:
 
 - `entityType` - Type of entity (for example, "GPU" or "NIC")
 - `entityValue` - Entity identifier (for example, a GPU UUID or a PCI address)
+
+You can also use these functions on `event`:
+
+- `event.entities('GPU_UUID')` returns the values of all entities of a type, in event order, or an empty list.
+- `event.entity('NVLINK')` returns the value of the first entity of a type, or `null`.
+- `event.register('REG0')` returns the value of a register entity, `REG0` to `REG6`, or `null`. If the event has the register more than once, the last value wins.
+- `sets.intersects(list1, list2)` is true when the lists have a value in common.
 
 ### Examples
 
