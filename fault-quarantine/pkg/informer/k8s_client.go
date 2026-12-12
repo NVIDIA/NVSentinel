@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -30,8 +31,6 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic"
@@ -129,20 +128,8 @@ func newFaultQuarantineClient(config *rest.Config, dryRun bool,
 	return client, nil
 }
 
-func (c *FaultQuarantineClient) CreateValidationRequestResource(ctx context.Context, gvr schema.GroupVersionResource,
-	obj *unstructured.Unstructured) error {
-	if c.DryRunMode {
-		slog.InfoContext(ctx, "DryRun mode enabled, skipping ValidationRequest creation", "name", obj.GetName())
-		return nil
-	}
-
-	_, err := c.DynamicClient.Resource(gvr).Create(ctx, obj, metav1.CreateOptions{})
-	if err != nil && !errors.IsAlreadyExists(err) {
-		return fmt.Errorf("failed to create ValidationRequest %s: %w", obj.GetName(), err)
-	}
-
-	return nil
-}
+// NodeCleanupGuard rechecks a handoff against the live Node of each optimistic update attempt.
+type NodeCleanupGuard func(context.Context, *v1.Node) error
 
 func (c *FaultQuarantineClient) EnsureCircuitBreakerConfigMap(ctx context.Context,
 	name, namespace string, initialStatus breaker.State) error {
@@ -244,6 +231,15 @@ func (c *FaultQuarantineClient) VersionEachPatch() {
 }
 
 func (c *FaultQuarantineClient) UpdateNode(ctx context.Context, nodeName string, updateFn func(*v1.Node) error) error {
+	return c.updateNodeWithOptions(ctx, nodeName, updateFn)
+}
+
+func (c *FaultQuarantineClient) UpdateHandoffNode(ctx context.Context, name string, update func(*v1.Node) error) error {
+	return c.updateNodeWithOptions(ctx, name, update, kubeclient.OptimisticLock)
+}
+
+func (c *FaultQuarantineClient) updateNodeWithOptions(ctx context.Context, nodeName string,
+	updateFn func(*v1.Node) error, options ...kubeclient.NodePatchOption) error {
 	value, _ := c.nodeLocks.LoadOrStore(nodeName, semaphore.NewWeighted(1))
 	lock := value.(*semaphore.Weighted)
 
@@ -267,12 +263,18 @@ func (c *FaultQuarantineClient) UpdateNode(ctx context.Context, nodeName string,
 		}
 	}
 
-	changed, err := c.nodePatcher.Patch(
+	if slices.Contains(options, kubeclient.OptimisticLock) {
+		// Validate the handoff against the latest Node rather than a cached observation.
+		cached = nil
+	}
+
+	changed, err := c.nodePatcher.PatchWithOptions(
 		ctx,
 		c.Clientset.CoreV1().Nodes(),
 		nodeName,
 		cached,
 		mutate,
+		options...,
 	)
 	if err != nil {
 		return err
@@ -839,8 +841,17 @@ func (c *FaultQuarantineClient) UnQuarantineNodeAndRemoveAnnotations(
 	annotationKeys []string,
 	labelsToRemove []string,
 	labels map[string]string,
+	guards ...NodeCleanupGuard,
 ) error {
 	updateFn := func(node *v1.Node) error {
+		for _, guard := range guards {
+			if guard != nil {
+				if err := guard(ctx, node); err != nil {
+					return err
+				}
+			}
+		}
+
 		if len(taints) > 0 {
 			c.removeTaints(ctx, node, taints, nodename)
 		}
@@ -863,7 +874,17 @@ func (c *FaultQuarantineClient) UnQuarantineNodeAndRemoveAnnotations(
 		return nil
 	}
 
-	return c.UpdateNode(ctx, nodename, updateFn)
+	return c.updateNodeWithOptions(ctx, nodename, updateFn, cleanupPatchOptions(guards)...)
+}
+
+func cleanupPatchOptions(guards []NodeCleanupGuard) []kubeclient.NodePatchOption {
+	for _, guard := range guards {
+		if guard != nil {
+			return []kubeclient.NodePatchOption{kubeclient.OptimisticLock}
+		}
+	}
+
+	return nil
 }
 
 func (c *FaultQuarantineClient) removeLabels(

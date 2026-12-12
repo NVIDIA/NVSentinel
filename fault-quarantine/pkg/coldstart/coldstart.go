@@ -26,6 +26,7 @@ import (
 
 	"github.com/nvidia/nvsentinel/commons/pkg/healthstatus"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
+	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/metrics"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 	"github.com/nvidia/nvsentinel/store-client/pkg/query"
@@ -493,13 +494,7 @@ func recoverStoredEvent(
 	result, err := processor.ProcessStoredEvent(
 		withRecoveryEffects(ctx, effects), event.parsed, documentID.String)
 	if err != nil {
-		if errors.Is(err, ErrBreakerRefused) {
-			// The breaker refused the event. Propagate the refusal unwrapped so
-			// the scan stops without the refusal counting as a failure.
-			return nil, err
-		}
-
-		return nil, recordRecoveryFailure(fmt.Errorf("failed to recover stored event: %w", err))
+		return nil, storedProcessingError(err)
 	}
 
 	if result == ProcessResultSkipped || result == ProcessResultInvalid {
@@ -509,6 +504,17 @@ func recoverStoredEvent(
 	metrics.ColdStartEvents.WithLabelValues(string(result)).Inc()
 
 	return nil, nil
+}
+
+func storedProcessingError(err error) error {
+	switch {
+	case errors.Is(err, ErrBreakerRefused):
+		return err // Stop the scan without counting the refusal as a failure.
+	case errors.Is(err, common.ErrAwaitingValidationRegistration):
+		return nil // Leave the event unresolved for the Node worker after registration.
+	default:
+		return recordRecoveryFailure(fmt.Errorf("failed to recover stored event: %w", err))
+	}
 }
 
 func parseStoredRecoveryEvent(record datastore.HealthEventWithStatus) storedRecoveryEvent {

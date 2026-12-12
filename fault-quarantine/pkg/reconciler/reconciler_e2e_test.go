@@ -45,6 +45,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
+	annotationutil "github.com/nvidia/nvsentinel/commons/pkg/annotation"
 	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
@@ -252,6 +253,7 @@ type StatusGetter func(eventID string) *model.Status
 
 // E2EReconcilerConfig holds configuration options for test reconciler setup
 type E2EReconcilerConfig struct {
+	HandoffDB            client.DatabaseClient
 	TomlConfig           config.TomlConfig
 	CircuitBreakerConfig *breaker.CircuitBreakerConfig
 	DryRun               bool
@@ -376,6 +378,9 @@ func setupE2EReconcilerWithOptions(t *testing.T, ctx context.Context, cfg E2ERec
 
 	r := NewReconciler(reconcilerCfg, fqClient, cb)
 	r.validationClient = validationClient
+	if cfg.HandoffDB != nil {
+		require.NoError(t, r.watchValidationRegistration(ctx, cfg.HealthEventStore, cfg.HandoffDB))
+	}
 
 	if cfg.EventWatcher != nil {
 		r.eventWatcher = cfg.EventWatcher
@@ -782,10 +787,11 @@ func (s *coldStartHealthEventStore) FindHealthEventsByQueryBatched(
 
 type coldStartDatabaseClient struct {
 	client.DatabaseClient
-	mu          sync.Mutex
-	statuses    map[string]string
-	completions map[string]string
-	calls       int
+	mu                   sync.Mutex
+	statuses             map[string]string
+	completions          map[string]string
+	calls                int
+	failNextHandoffWrite bool
 }
 
 func (c *coldStartDatabaseClient) UpdateDocumentStatusFields(
@@ -797,6 +803,10 @@ func (c *coldStartDatabaseClient) UpdateDocumentStatusFields(
 	defer c.mu.Unlock()
 
 	if status, ok := fields["healtheventstatus.nodequarantined"].(string); ok {
+		if c.failNextHandoffWrite {
+			c.failNextHandoffWrite = false
+			return fmt.Errorf("injected transient status write failure")
+		}
 		c.statuses[documentID] = status
 	}
 
@@ -1710,7 +1720,7 @@ func TestE2E_ValidationRequestCreatedWhenComponentResetEventFullyDrained(t *test
 		}),
 	}
 
-	_, mockWatcher, _, _ := setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{
+	r, mockWatcher, _, _ := setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{
 		TomlConfig:       tomlConfig,
 		HealthEventStore: mockHealthEventStoreWithDrainedComponentResetEvent(t, "GPU_UUID", "GPU-0"),
 	})
@@ -1742,6 +1752,7 @@ func TestE2E_ValidationRequestCreatedWhenComponentResetEventFullyDrained(t *test
 		return len(listValidationRequestTests(ctx, t, nodeName)) == 1
 	}, eventuallyTimeout, eventuallyPollInterval, "A ValidationRequest should be created")
 	assert.ElementsMatch(t, []string{"dcgm-diag-test"}, listValidationRequestTests(ctx, t, nodeName)[0])
+	resumeMockValidationHandoff(ctx, t, r, nodeName, "GpuXidError")
 
 	require.Eventually(t, func() bool {
 		node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
@@ -1912,7 +1923,7 @@ func TestE2E_ValidationRequestCreatedWhenEventDrained(t *testing.T) {
 		}),
 	}
 
-	_, mockWatcher, _, _ := setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{
+	r, mockWatcher, _, _ := setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{
 		TomlConfig:       tomlConfig,
 		HealthEventStore: mockHealthEventStoreWithDrainStatus(t, true),
 	})
@@ -1958,10 +1969,19 @@ func TestE2E_ValidationRequestCreatedWhenEventDrained(t *testing.T) {
 		return len(listValidationRequestTests(ctx, t, nodeName)) == 1
 	}, eventuallyTimeout, eventuallyPollInterval, "A ValidationRequest should be created")
 	assert.ElementsMatch(t, []string{"dcgm-diag-test", "nccl-test"}, listValidationRequestTests(ctx, t, nodeName)[0])
+	resumeMockValidationHandoff(ctx, t, r, nodeName, "GpuMemoryError")
+	require.Eventually(t, func() bool {
+		node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+		return err == nil && node.Annotations[common.QuarantineHealthEventAnnotationKey] == ""
+	}, eventuallyTimeout, eventuallyPollInterval, "FQ should finish its recovery update")
 
 	t.Log("Verify the node stays cordoned and tainted pending validation")
 	node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 	require.NoError(t, err)
+	entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "The validation hold must exist before FQ releases its quarantine hold")
+	assert.ElementsMatch(t, []string{"dcgm-diag-test", "nccl-test"}, entries[0].Tests)
 	assert.True(t, node.Spec.Unschedulable, "Node should stay unschedulable pending validation")
 	verifyFQTaintPresent(t, node, "nvidia.com/gpu-xid-error")
 	assert.Empty(t, node.Annotations[common.QuarantineHealthEventAppliedTaintsAnnotationKey],
@@ -2169,7 +2189,7 @@ func TestE2E_ValidationWhenNoEventIsLeftInStoreFollowsTheNodeState(t *testing.T)
 
 			tomlConfig.Validation.PartialDrainEnabled = tt.partialDrainEnabled
 
-			r, mockWatcher, getStatus, _ := setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{
+			r, mockWatcher, _, _ := setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{
 				TomlConfig: tomlConfig,
 				HealthEventStore: &mockHealthEventStore{
 					findHealthEventsByQueryFn: func(_ context.Context,
@@ -2235,12 +2255,11 @@ func TestE2E_ValidationWhenNoEventIsLeftInStoreFollowsTheNodeState(t *testing.T)
 				}, eventuallyTimeout, eventuallyPollInterval, "A ValidationRequest should be created")
 				assert.ElementsMatch(t, []string{"dcgm-diag-test"}, listValidationRequestTests(ctx, t, nodeName)[0])
 
-				require.Eventually(t, func() bool {
-					return getStatus(healthyEventID) != nil
-				}, statusCheckTimeout, statusCheckPollInterval, "The healthy event should be processed")
-
 				node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 				require.NoError(t, err)
+				assert.Empty(t, node.Annotations[annotationutil.ValidationSessionKey], "LM has not registered the request")
+				assert.NotEmpty(t, node.Annotations[common.QuarantineHealthEventAnnotationKey],
+					"FQ must retain the quarantine until LM registers the request")
 				assert.True(t, node.Spec.Unschedulable, "Node should stay unschedulable pending validation")
 
 				return
@@ -2305,7 +2324,7 @@ func TestE2E_ValidationRequestCreationKeepsTaints(t *testing.T) {
 				Validation: validation,
 			}
 
-			_, mockWatcher, _, _ := setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{
+			r, mockWatcher, _, _ := setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{
 				TomlConfig:       tomlConfig,
 				HealthEventStore: mockHealthEventStoreWithDrainStatus(t, tc.drained),
 			})
@@ -2323,6 +2342,9 @@ func TestE2E_ValidationRequestCreationKeepsTaints(t *testing.T) {
 				generateTestID(), nodeName, "GpuXidError", true, false,
 				[]*protos.Entity{{EntityType: "GPU", EntityValue: "0"}}, model.StatusInProgress,
 			)}
+			if tc.drained {
+				resumeMockValidationHandoff(ctx, t, r, nodeName, "GpuXidError")
+			}
 			require.Eventually(t, func() bool {
 				node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 				return err == nil && node.Annotations[common.QuarantineHealthEventAnnotationKey] == ""

@@ -165,29 +165,23 @@ func (r *ValidationRequestReconciler) addToSessionAndCheckEligibility(ctx contex
 func (r *ValidationRequestReconciler) updateValidationSession(ctx context.Context, nodeName,
 	validationRequestName string, tests []string) error {
 	return r.patchNodeWithRetry(ctx, nodeName, func(node *corev1.Node) (bool, error) {
-		entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
+		current := node.Annotations[annotationutil.ValidationSessionKey]
+
+		value, err := annotationutil.EnsureValidationSessionEntry(current,
+			annotationutil.ValidationSessionEntry{Name: validationRequestName, Tests: tests})
 		if err != nil {
 			return false, err
 		}
 
-		for _, e := range entries {
-			if e.Name == validationRequestName {
-				return false, nil
-			}
+		if value == current {
+			return false, nil
 		}
-
-		entries = append(entries, annotationutil.ValidationSessionEntry{Name: validationRequestName, Tests: tests})
 
 		if node.Annotations == nil {
 			node.Annotations = make(map[string]string)
 		}
 
-		annotation, err := annotationutil.MarshalValidationSession(entries)
-		if err != nil {
-			return false, err
-		}
-
-		node.Annotations[annotationutil.ValidationSessionKey] = annotation
+		node.Annotations[annotationutil.ValidationSessionKey] = value
 
 		return true, nil
 	})
@@ -483,7 +477,7 @@ func (r *ValidationRequestReconciler) patchNodeWithRetry(ctx context.Context, no
 			return nil
 		}
 
-		patch, err := kubeclient.NodeMergePatch(original, &node)
+		patch, err := kubeclient.NodeMergePatchWithOptions(original, &node, kubeclient.OptimisticLock)
 		if err != nil {
 			return fmt.Errorf("build merge patch for node %q: %w", nodeName, err)
 		}

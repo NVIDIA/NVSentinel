@@ -45,6 +45,45 @@ func node(labels, annotations map[string]string) *v1.Node {
 	}
 }
 
+// TestNodeMergePatch_MetadataOptimisticLock_ProtectsOnlyRequestedWrites preserves the default patch contract.
+func TestNodeMergePatch_MetadataOptimisticLock_ProtectsOnlyRequestedWrites(t *testing.T) {
+	original := node(nil, map[string]string{"quarantine": "held"})
+	modified := original.DeepCopy()
+	delete(modified.Annotations, "quarantine")
+	patch, err := NodeMergePatch(original, modified)
+	require.NoError(t, err)
+	require.NotContains(t, string(patch), "resourceVersion")
+	patch, err = NodeMergePatchWithOptions(original, modified, OptimisticLock)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"metadata":{"annotations":{"quarantine":null},"resourceVersion":"1"}}`, string(patch))
+	patch, err = NodeMergePatchWithOptions(original, original.DeepCopy(), OptimisticLock)
+	require.NoError(t, err)
+	require.Nil(t, patch, "optimistic locking must not turn a no-op into a write")
+}
+
+// TestNodeMergePatch_EmptyMapTransitions_AreNoOps checks nil and empty metadata under optimistic locking.
+func TestNodeMergePatch_EmptyMapTransitions_AreNoOps(t *testing.T) {
+	for _, field := range []string{"labels", "annotations"} {
+		for _, reverse := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/reverse-%t", field, reverse), func(t *testing.T) {
+				original := node(nil, nil)
+				modified := original.DeepCopy()
+				if field == "labels" {
+					modified.Labels = map[string]string{}
+				} else {
+					modified.Annotations = map[string]string{}
+				}
+				if reverse {
+					original, modified = modified, original
+				}
+				patch, err := NodeMergePatchWithOptions(original, modified, OptimisticLock)
+				require.NoError(t, err)
+				require.Nil(t, patch)
+			})
+		}
+	}
+}
+
 func TestNodePatcher_CachedNode_UsesPatchAndSkipsNoOp(t *testing.T) {
 	current := node(map[string]string{"a": "1"}, nil)
 	clientset := fake.NewSimpleClientset(current.DeepCopy())
