@@ -706,7 +706,7 @@ spec:
 - **Connection String**: `mongodb://mongodb-headless.{namespace}.svc.{clusterDomain}:27017/?replicaSet=rs0&tls=true` for the default in-cluster MongoDB (the Percona backend uses the host `mongodb-rs0`)
 - **Database**: `HealthEventsDatabase`
 - **Collection**: `HealthEvents`
-- **Indexes**: a TTL index on `createdAt`, and compound indexes on `healthevent` fields such as `nodename`, `agent` and `checkname`
+- **Indexes**: a TTL index on `createdAt` if fault-quarantine is disabled, and compound indexes on `healthevent` fields such as `nodename`, `agent` and `checkname`
 
 ### Kubernetes API Connections
 

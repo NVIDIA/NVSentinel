@@ -132,3 +132,33 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: global.datastore.setupJob.activeDeadlineSeconds must be an integer
+
+  # A TTL index expires an event by its age alone. With fault-quarantine the
+  # components delete expired events and keep those of drains in progress and
+  # of open quarantines, so the Job must drop the TTL index, or it would delete
+  # those too.
+  - it: keeps the TTL index on health events without fault-quarantine
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: "ensureTTL\\('\\$MONGODB_COLLECTION_NAME', 'createdAt'\\);"
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: "dropTTL"
+
+  - it: drops the TTL index on health events with fault-quarantine
+    set:
+      global.faultQuarantine.enabled: true
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: "dropTTL\\('\\$MONGODB_COLLECTION_NAME', 'createdAt'\\);"
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: "ensureTTL\\('\\$MONGODB_COLLECTION_NAME', 'createdAt'\\);"
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: "ensureTTL\\('\\$MONGODB_MAINTENANCE_EVENT_COLLECTION_NAME', 'actualEndTime'\\);"
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: "'healtheventstatus.nodequarantined': 1"

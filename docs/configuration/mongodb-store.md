@@ -553,6 +553,25 @@ mongodb-store:
   collectionExpirySeconds: 604800  # 7 days
 ```
 
+### Expiry with fault-quarantine
+
+A TTL index deletes a health event when the health event becomes older than `collectionExpirySeconds`. The TTL index does not examine the state of the health event. A drain or a quarantine can last longer than `collectionExpirySeconds`. If the TTL index deletes the health event of a drain that waits for pods, node-drainer retries the drain without end. If the TTL index deletes the health events of a quarantined node, fault-remediation drops the pending remediation, and the node stays quarantined.
+
+If `global.faultQuarantine.enabled` is `true`, the init Job drops the TTL index on `HealthEvents.createdAt`. For an external MongoDB, the setup Job drops it. The components that open the datastore then delete the health events that are older than `collectionExpirySeconds`. Each component does this when it starts and then once an hour. fault-quarantine is one of these components, so the cleanup runs in each deployment that has no TTL index. The cleanup keeps three kinds of expired health events, as the PostgreSQL datastore does:
+
+- The health event of a drain in progress.
+- The `UnQuarantined` and `Cancelled` health events of a node whose kept drain started before them.
+- The `Quarantined` and `AlreadyQuarantined` health events of a quarantine that has not ended.
+
+For the full rules, see [Health event retention](postgresql-store.md#health-event-retention).
+
+- The components read `collectionExpirySeconds` when they start. If you change the value, restart the components that open the datastore.
+- Each cleanup run is one `deleteMany` operation. The components use no lock between their runs, because all runs delete by the same rules.
+- The init Job also creates an index on `healthevent.nodename`, `healtheventstatus.nodequarantined` and `createdAt`. The cleanup uses this index to find the health event that ended the quarantine of a node.
+- If fault-quarantine is disabled, no node is quarantined or drained. Then the init Job keeps or creates the TTL index on `HealthEvents.createdAt`.
+- `MaintenanceEvents` keeps its TTL index in all configurations.
+- For an external MongoDB with `global.datastore.setupJob.enabled` set to `false`, drop the TTL index on `HealthEvents.createdAt` yourself. While this index exists, it deletes all expired health events, including the health events that the cleanup keeps.
+
 ### SCRAM Application User
 
 If `mongodb.tls.enabled` is `false`, the initialization Job creates a SCRAM-SHA-256 user with `readWrite` access to the NVSentinel database. If TLS is enabled, MongoDB uses X.509 certificate users instead, and the Job does not create this user.

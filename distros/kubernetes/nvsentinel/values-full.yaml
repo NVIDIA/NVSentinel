@@ -2105,6 +2105,8 @@ janitor:
 mongodb-store:
   # TTL expireAfterSeconds. Default 2592000 (30d); production often 604800 (7d).
   # In-cluster and external Mongo. Job name includes this value so helm/argo rerun collMod.
+  # With global.faultQuarantine.enabled the components expire health events in place of the TTL
+  # index, and keep the events of drains in progress and of nodes still quarantined.
   collectionExpirySeconds: 2592000
 
   # Oplog size in MiB (MongoDB minimum 990). Set this from the sizing

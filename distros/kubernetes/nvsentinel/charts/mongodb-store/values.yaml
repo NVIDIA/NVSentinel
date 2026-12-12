@@ -34,6 +34,9 @@ usePerconaOperator: false
 # TTL expireAfterSeconds. Default 2592000 (30d); production often 604800 (7d).
 # Also used for external Mongo. Unset/null → 2592000 (int(nil) is 0, immediate expiry).
 # Job name is create-mongodb-database-<seconds>-<hash> (-l app.kubernetes.io/name=create-mongodb-database).
+# With global.faultQuarantine.enabled the components expire health events in place of the TTL
+# index, and keep the events of drains in progress and of nodes still quarantined. See
+# docs/configuration/mongodb-store.md#expiry-with-fault-quarantine.
 collectionExpirySeconds: 2592000
 
 # PVC size. Default 8Gi is for development.

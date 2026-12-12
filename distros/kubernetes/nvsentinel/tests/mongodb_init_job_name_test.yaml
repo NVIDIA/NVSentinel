@@ -160,3 +160,28 @@ tests:
         documentSelector:
           path: kind
           value: Job
+
+  # fault-quarantine changes the init script, so the Job runs again and drops
+  # the TTL index that would delete the events the components keep.
+  - it: changes the name and drops the health events TTL index with fault-quarantine
+    set:
+      global.faultQuarantine.enabled: true
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: *defaultName
+        documentSelector:
+          path: kind
+          value: Job
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: "dropTTL\\('\\$MONGODB_COLLECTION_NAME', 'createdAt'\\);"
+        documentSelector:
+          path: kind
+          value: Job
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: "ensureTTL\\('\\$MONGODB_COLLECTION_NAME', 'createdAt'\\);"
+        documentSelector:
+          path: kind
+          value: Job

@@ -16,6 +16,7 @@ package mongodb
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -39,6 +40,8 @@ type AdaptedMongoStore struct {
 
 	// Store implementations
 	healthStore datastore.HealthEventStore
+
+	eventsCleaner *healthEventsCleaner
 }
 
 // NewAdaptedMongoStore creates a new adapted MongoDB store
@@ -107,6 +110,7 @@ func NewAdaptedMongoStore(ctx context.Context, certMountPath *string,
 
 	// Initialize store implementations
 	store.healthStore = NewMongoHealthEventStore(databaseClient, collectionClient)
+	store.eventsCleaner = startHealthEventsCleaner(ctx, databaseClient)
 
 	slog.Info("Successfully created adapted MongoDB store")
 
@@ -128,9 +132,12 @@ func (a *AdaptedMongoStore) Ping(ctx context.Context) error {
 	return a.databaseClient.Ping(ctx)
 }
 
-// Close closes the connection
+// Close stops the health events cleaner, then closes the connection. The connection is closed
+// even when the cleaner does not stop in time.
 func (a *AdaptedMongoStore) Close(ctx context.Context) error {
-	return a.databaseClient.Close(ctx)
+	stopErr := a.eventsCleaner.stop(ctx)
+
+	return errors.Join(stopErr, a.databaseClient.Close(ctx))
 }
 
 // Provider returns the datastore provider type

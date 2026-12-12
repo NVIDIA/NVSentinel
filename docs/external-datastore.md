@@ -78,7 +78,7 @@ You do **not** have to create the `HealthEventsDatabase` database or any collect
 
 - Creates the `HealthEventsDatabase` database (MongoDB creates it lazily on first write)
 - Creates the `HealthEvents`, `ResumeTokens`, and `MaintenanceEvents` collections if they do not exist
-- Creates TTL indexes from `mongodb-store.collectionExpirySeconds` (default 2592000). A TTL change recreates the setup Job. The Job then updates the existing indexes with collMod.
+- Creates TTL indexes from `mongodb-store.collectionExpirySeconds` (default 2592000). A TTL change recreates the setup Job. The Job then updates the existing indexes with collMod. If `global.faultQuarantine.enabled` is `true`, the Job drops the TTL index of `HealthEvents`, and the components delete the expired health events. See [Expiry with fault-quarantine](configuration/mongodb-store.md#expiry-with-fault-quarantine).
 - Creates the query indexes and the unique idempotency index of the deployment platform connector (`healthevent_idempotency_key_unique`). The replicas of the deployment platform connector become ready only when this index exists. Documents that share an idempotency key block this index. The Job then prints an error with a query that lists the shared keys, and runs the rest of the setup. Remove the extra documents. Then run the Job again.
 
 The Job is a plain release resource, not a Helm hook. It runs on install. An upgrade runs it again only when the Job name changes. The name changes with the TTL, the setup script, and the datastore, pull-secret and placement settings. Kubernetes deletes a finished Job after 24 hours, so the next upgrade after that also runs it again.
