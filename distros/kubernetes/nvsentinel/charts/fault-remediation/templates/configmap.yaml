@@ -58,6 +58,36 @@ data:
     maxRetries = {{ .Values.updateRetry.maxRetries }}
     retryDelaySeconds = {{ .Values.updateRetry.retryDelaySeconds }}
 
+    {{- $ruleSets := .Values.ruleSets }}
+    {{- if and (hasKey .Values "ruleSets") (not (and (kindIs "slice" $ruleSets) (eq (len $ruleSets) 0))) }}
+    {{- /* The parent helper checks the shared fields. This chart checks the remediation outcome.
+    Both print nothing. The default empty list does not need the parent helper, so the chart still
+    renders on its own. */}}
+    {{- include "nvsentinel.ruleSets.validate" (dict "ruleSets" $ruleSets "path" "fault-remediation.ruleSets" "outcomeKey" "remediation" "selectionField" "action") }}
+    {{- include "fault-remediation.ruleSets.validate" (dict "ruleSets" $ruleSets "path" "fault-remediation.ruleSets") }}
+    {{- range $ruleSets }}
+
+    [[ruleSets]]
+    name = {{ .name | quote }}
+    {{- if hasKey . "enabled" }}
+    enabled = {{ .enabled }}
+    {{- end }}
+    {{- if hasKey . "priority" }}
+    priority = {{ .priority | int64 }}
+    {{- end }}
+    {{- $which := ternary "all" "any" (hasKey .match "all") }}
+    {{- range index .match $which }}
+
+    [[ruleSets.match.{{ $which }}]]
+    kind = {{ .kind | quote }}
+    {{- dict "expression" .expression | toToml | trim | nindent 4 }}
+    {{- end }}
+
+    [ruleSets.remediation]
+    stop = true
+    {{- end }}
+    {{- end }}
+
     {{- /* fault-remediation fails to start without the key, so the chart fails first. */}}
     {{- $global := .Values.global | default dict }}
     {{- if not (hasKey $global "partialRemediationEntityTypes") }}

@@ -158,6 +158,35 @@ maintenance:
 # 0 (default) disables the cap and preserves the previous unlimited behavior.
 maxRemediationAttempts: 0
 
+# ruleSets stops the remediation of the health events that match. fault-remediation creates no
+# maintenance CR for that health event, sets the node state label to remediation-stopped, and
+# records the stop on the health event. The node stays cordoned. A stop does not count against
+# maxRemediationAttempts. The log collector still runs when it is enabled.
+# This release accepts only remediation.stop: true. A rule can read the Node or the HealthEvent.
+# Test for a label key before you read it. A missing key makes the rule fail.
+# The highest priority wins. Equal priorities keep the order of this list.
+# enabled defaults to true. Set enabled: false to keep the rule set without using it.
+# Add ruleSets in a separate Helm upgrade after upgrading fault-remediation. An older
+# fault-remediation fails to start when ruleSets is set.
+ruleSets: []
+#  - name: hold-for-investigation
+#    priority: 100
+#    match:
+#      all:
+#        - kind: Node
+#          expression: >-
+#            "example.com/hold" in node.metadata.labels &&
+#            node.metadata.labels["example.com/hold"] == "investigate"
+#    remediation:
+#      stop: true
+#  - name: no-reboot-for-xid-79
+#    match:
+#      any:
+#        - kind: HealthEvent
+#          expression: "event.errorCode != null && '79' in event.errorCode"
+#    remediation:
+#      stop: true
+
 # Retry configuration for maintenance resource updates
 # Used when updating annotations on nodes after creating maintenance resources
 updateRetry:
