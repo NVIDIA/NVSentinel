@@ -55,7 +55,31 @@ function ensureTTL(collName, field) {
     print('TTL index ' + collName + '.' + field + ' already ' + secs);
   }
 }
+{{- $datastore := (.Values.global).datastore | default dict }}
+{{- if and (dig "faultQuarantine" "enabled" false (.Values.global | default dict)) (or (not $datastore) (eq $datastore.provider "mongodb")) }}
+// The fault-quarantine pod removes expired health events and keeps the events of active work.
+// The TTL index cannot make that distinction.
+function dropTTL(collName, field) {
+  var existing = db.getCollection(collName).getIndexes().find(function(idx) {
+    return idx.key && idx.key[field] === 1 && Object.keys(idx.key).length === 1 && idx.expireAfterSeconds != null;
+  });
+  if (existing) {
+    db.getCollection(collName).dropIndex(existing.name);
+    print('Dropped TTL index ' + collName + '.' + field);
+  } else {
+    print('No TTL index on ' + collName + '.' + field);
+  }
+}
+dropTTL('$MONGODB_COLLECTION_NAME', 'createdAt');
+// The cleanup looks up the event that ended a node's quarantine.
+db.$MONGODB_COLLECTION_NAME.createIndex({
+  'healthevent.nodename': 1,
+  'healtheventstatus.nodequarantined': 1,
+  'createdAt': 1
+});
+{{- else }}
 ensureTTL('$MONGODB_COLLECTION_NAME', 'createdAt');
+{{- end }}
 ensureTTL('$MONGODB_MAINTENANCE_EVENT_COLLECTION_NAME', 'actualEndTime');
 
 // Non-TTL indexes (MongoDB handles identical duplicates gracefully)
