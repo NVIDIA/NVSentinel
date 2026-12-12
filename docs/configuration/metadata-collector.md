@@ -6,7 +6,7 @@ The Metadata Collector module collects GPU metadata with NVIDIA NVML (Management
 
 The metadata-collector chart also renders the `pod-device-mapper` DaemonSet, which writes the device annotation on pods that partial drains read. Its values are under `metadata-collector` too. See [Pod Device Mapper Configuration](pod-device-mapper.md).
 
-If NVML cannot read a GPU's identity, metadata-collector skips that GPU, logs a warning, and counts it in `metadata_collector_gpus_skipped_total`. NIC topology is still written after a skip, with the skipped GPU's NUMA node and NIC levels in `unidentified_gpus`. Collection fails and leaves the existing file unchanged if every GPU fails, or if a GPU was skipped and the NIC topology could not be collected.
+If NVML cannot read a GPU's identity, metadata-collector skips that GPU, logs a warning, and counts it in `metadata_collector_gpus_skipped_total`. NIC topology is still written after a skip, and if the matrix has a column for the skipped GPU, its NUMA node and NIC levels go in `unidentified_gpus`. Collection fails and leaves the existing file unchanged if every GPU fails, or if a GPU was skipped and the NIC topology could not be collected.
 
 ## Configuration Reference
 
