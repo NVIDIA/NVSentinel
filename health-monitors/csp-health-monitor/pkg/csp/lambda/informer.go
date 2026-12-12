@@ -56,6 +56,9 @@ func NewNodeInformer(k8sClient kubernetes.Interface) (*NodeInformer, error) {
 			node := obj.(*v1.Node)
 			ni.handleNodeAdd(node)
 		},
+		UpdateFunc: func(oldObj, newObj any) {
+			ni.handleNodeUpdate(oldObj.(*v1.Node), newObj.(*v1.Node))
+		},
 		DeleteFunc: func(obj any) {
 			// client-go can deliver a DeletedFinalStateUnknown tombstone when
 			// the informer misses a delete event (e.g. after a watch/relist
@@ -146,6 +149,20 @@ func (ni *NodeInformer) handleNodeAdd(node *v1.Node) {
 	ni.mu.Unlock()
 
 	slog.Info("Node added to Lambda instance map", "node", node.Name, "instanceUUID", uuid)
+}
+
+// handleNodeUpdate maps a node once its provider ID is set, and forgets the old node when a new one takes its name.
+func (ni *NodeInformer) handleNodeUpdate(oldNode, newNode *v1.Node) {
+	replaced := oldNode.UID != newNode.UID
+	if !replaced && oldNode.Spec.ProviderID == newNode.Spec.ProviderID {
+		return
+	}
+
+	if replaced {
+		ni.handleNodeDelete(oldNode)
+	}
+
+	ni.handleNodeAdd(newNode)
 }
 
 func (ni *NodeInformer) handleNodeDelete(node *v1.Node) {

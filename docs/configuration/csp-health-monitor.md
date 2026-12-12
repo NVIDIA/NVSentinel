@@ -232,7 +232,7 @@ csp-health-monitor:
     clusterName: "my-cluster"
 
     lambda:
-      apiEndpoint: "https://cloud.lambda.ai"
+      apiEndpoint: "https://cloud.lambda.com"
       workspaceId: "c4d291f47f9d436fa39f58493ce3b50d"
       pollingIntervalSeconds: 30
 ```

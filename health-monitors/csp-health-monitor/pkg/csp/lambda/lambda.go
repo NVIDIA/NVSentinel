@@ -205,6 +205,7 @@ func (c *Client) pollEvents(ctx context.Context, eventChan chan<- model.Maintena
 
 			meta := eventpkg.LambdaEventMetadata{
 				ID:                internalID,
+				MaintenanceType:   raw.MaintenanceType,
 				Detail:            raw.Detail,
 				Urgency:           raw.Urgency,
 				Status:            raw.Status,

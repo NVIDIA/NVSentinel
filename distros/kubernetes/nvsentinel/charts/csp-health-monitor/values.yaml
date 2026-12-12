@@ -101,7 +101,7 @@ configToml:
     # apiEndpoint is the base URL of the Lambda maintenance API.
     # Defaulted to the production endpoint so the happy path works out of the
     # box; override for staging (cloud.lambdastaging.com) or a local fake.
-    apiEndpoint: "https://cloud.lambda.ai"
+    apiEndpoint: "https://cloud.lambda.com"
     # workspaceId scopes the maintenance-events query to one Lambda workspace,
     # in dashed or undashed UUID form, e.g. "c4d291f47f9d436fa39f58493ce3b50d"
     # or "c4d291f4-7f9d-436f-a39f-58493ce3b50d". Leave it empty to use the
