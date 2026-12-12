@@ -21,6 +21,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -32,10 +33,40 @@ import (
 	"github.com/nvidia/nvsentinel/janitor/pkg/gpuservices"
 )
 
+var resetJobTemplate = &batchv1.JobTemplateSpec{Namespace: "nvsentinel"}
+
+func TestBuild_GPUResetEnabled_ScopesJobCacheToResetJobNamespace(t *testing.T) {
+	options, err := Build(&config.Config{
+		GPUReset: config.GPUResetControllerConfig{
+			Enabled:             true,
+			ResolvedJobTemplate: resetJobTemplate,
+			ServiceManager:      gpuservices.Manager{Name: "gpu-operator"},
+		},
+	})
+	require.NoError(t, err)
+
+	jobCache := cacheForObject(t, options, &batchv1.Job{})
+	assert.Equal(t, map[string]cache.Config{"nvsentinel": {}}, jobCache.Namespaces)
+}
+
+func TestBuild_GPUResetEnabledWithoutJobNamespace_ReturnsError(t *testing.T) {
+	for _, jobTemplate := range []*batchv1.JobTemplateSpec{nil, {}} {
+		_, err := Build(&config.Config{
+			GPUReset: config.GPUResetControllerConfig{
+				Enabled:             true,
+				ResolvedJobTemplate: jobTemplate,
+				ServiceManager:      gpuservices.Manager{Name: "gpu-operator"},
+			},
+		})
+		require.ErrorContains(t, err, "Job template has no namespace")
+	}
+}
+
 func TestBuild_GPUResetEnabled_ScopesPodCache(t *testing.T) {
 	options, err := Build(&config.Config{
 		GPUReset: config.GPUResetControllerConfig{
-			Enabled: true,
+			Enabled:             true,
+			ResolvedJobTemplate: resetJobTemplate,
 			ServiceManager: gpuservices.Manager{
 				Name: "gpu-operator",
 			},
@@ -60,7 +91,8 @@ func TestBuild_GPUResetEnabled_ScopesPodCache(t *testing.T) {
 func TestBuild_ServiceManagerNamespace_ScopesPodCache(t *testing.T) {
 	options, err := Build(&config.Config{
 		GPUReset: config.GPUResetControllerConfig{
-			Enabled: true,
+			Enabled:             true,
+			ResolvedJobTemplate: resetJobTemplate,
 			ServiceManager: gpuservices.Manager{
 				Name:      "gpu-operator",
 				Namespace: "nvidia-gpu-operator",
@@ -79,8 +111,9 @@ func TestBuild_RegistryManagers_PodCacheKeepsEveryAppPod(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			options, err := Build(&config.Config{
 				GPUReset: config.GPUResetControllerConfig{
-					Enabled:        true,
-					ServiceManager: gpuservices.Manager{Name: name},
+					Enabled:             true,
+					ResolvedJobTemplate: resetJobTemplate,
+					ServiceManager:      gpuservices.Manager{Name: name},
 				},
 			})
 			require.NoError(t, err)
@@ -157,8 +190,9 @@ func TestBuild_CustomServiceManager_PodCacheSelector(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			options, err := Build(&config.Config{
 				GPUReset: config.GPUResetControllerConfig{
-					Enabled:        true,
-					ServiceManager: gpuservices.Manager{Name: "custom", Spec: tc.spec},
+					Enabled:             true,
+					ResolvedJobTemplate: resetJobTemplate,
+					ServiceManager:      gpuservices.Manager{Name: "custom", Spec: tc.spec},
 				},
 			})
 			require.NoError(t, err)
@@ -170,7 +204,7 @@ func TestBuild_CustomServiceManager_PodCacheSelector(t *testing.T) {
 	}
 }
 
-func TestBuild_GPUResetDisabled_DoesNotConfigurePodCache(t *testing.T) {
+func TestBuild_GPUResetDisabled_DoesNotConfigurePodOrJobCache(t *testing.T) {
 	options, err := Build(&config.Config{})
 	require.NoError(t, err)
 
@@ -181,7 +215,8 @@ func TestBuild_GPUResetDisabled_DoesNotConfigurePodCache(t *testing.T) {
 func TestBuild_UnknownServiceManager_ReturnsError(t *testing.T) {
 	_, err := Build(&config.Config{
 		GPUReset: config.GPUResetControllerConfig{
-			Enabled: true,
+			Enabled:             true,
+			ResolvedJobTemplate: resetJobTemplate,
 			ServiceManager: gpuservices.Manager{
 				Name: "unknown",
 			},
