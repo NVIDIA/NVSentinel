@@ -408,116 +408,67 @@ func (d *XidBurstDetector) ProcessEvent(event *protos.HealthEvent) (shouldTrigge
 	return triggered, maxBursts
 }
 
-// detectBursts identifies burst patterns in the event history for a specific XID code.
-// A burst is a sequence of events where consecutive events are within burstWindow of each other.
-// Special handling: sticky XIDs can extend bursts if they occur within stickyWindow, and a burst
-// that a sticky XID extended counts once per stickyWindow (see splitStickyRun).
+// detectBursts identifies burst patterns in the event history for a specific XID code
+// A burst is a sequence of events where consecutive events are within burstWindow of each other
+// Special handling: sticky XIDs can extend bursts if they occur within stickyWindow
 func (d *XidBurstDetector) detectBursts(history *NodeXidHistory, targetXid string) []Burst {
-	var bursts []Burst
-
-	for _, run := range d.mergeBursts(history.events) {
-		for _, burst := range d.splitStickyRun(run) {
-			if burst.hasXid(targetXid) {
-				bursts = append(bursts, burst)
-			}
-		}
-	}
-
-	return bursts
-}
-
-// stickyRun is a burst before splitting. stickyJoined is true when a sticky XID kept the burst
-// open across a gap of more than burstWindow.
-type stickyRun struct {
-	burst        Burst
-	stickyJoined bool
-}
-
-// mergeBursts groups the events into bursts: a gap of more than burstWindow starts a new burst
-// unless a sticky XID continues the current one.
-func (d *XidBurstDetector) mergeBursts(events []XidEvent) []stickyRun {
-	if len(events) == 0 {
+	if len(history.events) == 0 {
 		return nil
 	}
 
-	var runs []stickyRun
+	var bursts []Burst
 
-	current := stickyRun{burst: Burst{startTime: events[0].timestamp, xidCodes: make(map[string]bool)}}
+	currentBurst := &Burst{
+		startTime: history.events[0].timestamp,
+		xidCodes:  make(map[string]bool),
+	}
 
-	for i, event := range events {
+	for i, event := range history.events {
+		// Check if this event starts a new burst
 		if i > 0 {
-			newBurst, stickyJoin := d.burstBoundary(event, events[i-1], events[:i])
-			if newBurst {
-				runs = append(runs, current)
-				current = stickyRun{burst: Burst{startTime: event.timestamp, xidCodes: make(map[string]bool)}}
+			if d.shouldStartNewBurst(event, history.events[i-1], history.events[:i]) {
+				// Save current burst if it contains the target XID
+				if currentBurst.hasXid(targetXid) {
+					bursts = append(bursts, *currentBurst)
+				}
+
+				// Start new burst
+				currentBurst = &Burst{
+					startTime: event.timestamp,
+					xidCodes:  make(map[string]bool),
+				}
 			}
-
-			current.stickyJoined = current.stickyJoined || stickyJoin
 		}
 
-		current.burst.addEvent(event)
+		currentBurst.addEvent(event)
 	}
 
-	return append(runs, current)
-}
-
-// splitStickyRun splits a burst that a sticky XID kept open into consecutive stickyWindow slices
-// from its first event, and returns every other burst as it is. Without the split, a GPU that
-// raises a sticky XID every hour or two forms one burst for as long as it keeps faulting and
-// never reaches burstThreshold (issue #2720). It mirrors the burstStart and burstId stages of the
-// RepeatedXIDErrorOnSameGPU pipeline.
-func (d *XidBurstDetector) splitStickyRun(run stickyRun) []Burst {
-	if !run.stickyJoined || d.stickyWindow <= 0 {
-		return []Burst{run.burst}
-	}
-
-	// Like mergeBursts, this takes the events in the order they arrived, which is time order.
-	start := run.burst.startTime
-
-	byIndex := make(map[int64]*Burst)
-
-	var order []int64
-
-	for _, event := range run.burst.events {
-		index := int64(event.timestamp.Sub(start) / d.stickyWindow)
-
-		slice, ok := byIndex[index]
-		if !ok {
-			slice = &Burst{startTime: start.Add(time.Duration(index) * d.stickyWindow), xidCodes: make(map[string]bool)}
-			byIndex[index] = slice
-			order = append(order, index)
-		}
-
-		slice.addEvent(event)
-	}
-
-	slices.Sort(order)
-
-	bursts := make([]Burst, 0, len(order))
-	for _, index := range order {
-		bursts = append(bursts, *byIndex[index])
+	// Add final burst if it contains the target XID
+	if currentBurst.hasXid(targetXid) {
+		bursts = append(bursts, *currentBurst)
 	}
 
 	return bursts
 }
 
-// burstBoundary reports whether event starts a new burst after prevEvent, and whether it
-// continues the current burst only because it is a sticky XID within stickyWindow of an earlier
-// sticky XID.
-func (d *XidBurstDetector) burstBoundary(
+// shouldStartNewBurst determines if an event should start a new burst
+// based on time gap and sticky XID continuation logic
+func (d *XidBurstDetector) shouldStartNewBurst(
 	event XidEvent,
 	prevEvent XidEvent,
 	previousEvents []XidEvent,
-) (newBurst, stickyJoin bool) {
-	if event.timestamp.Sub(prevEvent.timestamp) <= d.burstWindow {
-		return false, false
+) bool {
+	timeDiff := event.timestamp.Sub(prevEvent.timestamp)
+
+	// New burst if gap > burstWindow (10 seconds)
+	if timeDiff > d.burstWindow {
+		// Unless it's a sticky XID within stickyWindow (20 seconds) of a previous sticky XID
+		isStickyContinuation := d.isStickyXidContinuation(event, previousEvents)
+
+		return !isStickyContinuation
 	}
 
-	if d.isStickyXidContinuation(event, previousEvents) {
-		return false, true
-	}
-
-	return true, false
+	return false
 }
 
 // isStickyXidContinuation checks if a sticky XID should extend the current burst
