@@ -230,6 +230,21 @@ spec:
                   name: {{ required "csp.akamai.apiTokenSecretRef.name must be set when csp.provider=akamai" .Values.csp.akamai.apiTokenSecretRef.name }}
                   key: {{ .Values.csp.akamai.apiTokenSecretRef.key | default "LINODE_TOKEN" }}
             {{- end }}
+            {{- if eq (lower (.Values.csp.provider | default "kind")) "verda" }}
+            # Verda-specific environment variables
+            - name: VERDA_CLUSTER_ID
+              value: {{ required "csp.verda.clusterId must be set when csp.provider=verda" .Values.csp.verda.clusterId | quote }}
+            - name: VERDA_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "csp.verda.credentialsSecretRef.name must be set when csp.provider=verda" .Values.csp.verda.credentialsSecretRef.name }}
+                  key: {{ .Values.csp.verda.credentialsSecretRef.clientIdKey | default "client_id" }}
+            - name: VERDA_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.csp.verda.credentialsSecretRef.name }}
+                  key: {{ .Values.csp.verda.credentialsSecretRef.clientSecretKey | default "client_secret" }}
+            {{- end }}
             {{- if .Values.tls.enabled }}
             - name: TLS_CERT_PATH
               value: "{{ .Values.tls.certDir }}/tls.crt"
