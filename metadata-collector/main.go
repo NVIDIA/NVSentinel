@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -109,7 +110,7 @@ func main() {
 		})
 	}
 
-	if _, err := runCollector(ctx); err != nil {
+	if _, err := runCollector(ctx, newNvidiaSmiFailuresCounter(prometheus.DefaultRegisterer)); err != nil {
 		slog.Error("Metadata collector failed", "error", err)
 		cancel()
 		os.Exit(1)
@@ -142,7 +143,7 @@ func setMovedFlags(flags *flag.FlagSet) []string {
 	return set
 }
 
-func runCollector(ctx context.Context) (*model.GPUMetadata, error) {
+func runCollector(ctx context.Context, nvidiaSmiFailures *prometheus.CounterVec) (*model.GPUMetadata, error) {
 	slog.Info("Initializing NVML")
 
 	nvmlWrapper := &nvml.NVMLWrapper{}
@@ -165,11 +166,30 @@ func runCollector(ctx context.Context) (*model.GPUMetadata, error) {
 		return nil, fmt.Errorf("failed to collect GPU metadata: %w", err)
 	}
 
+	metadata.CollectorVersion = version
+
 	slog.Info("GPU metadata collected",
 		"node", metadata.NodeName,
 		"gpu_count", len(metadata.GPUs),
 		"nvswitch_count", len(metadata.NVSwitches),
 	)
+
+	failedSteps := metadataCollector.FailedSteps()
+	for _, step := range failedSteps {
+		nvidiaSmiFailures.WithLabelValues(step).Inc()
+	}
+
+	if reason := keepPreviousReason(ctx, *outputPath, metadata, failedSteps); reason != "" {
+		slog.Warn("nvidia-smi steps failed; not writing the metadata file",
+			"reason", reason, "steps", failedSteps, "output_path", *outputPath)
+
+		return metadata, nil
+	}
+
+	if len(failedSteps) > 0 {
+		slog.Warn("nvidia-smi steps failed and the previous metadata does not cover this run; writing their fields empty",
+			"steps", failedSteps, "output_path", *outputPath)
+	}
 
 	slog.Info("Writing metadata to file", "output_path", *outputPath)
 
@@ -185,4 +205,74 @@ func runCollector(ctx context.Context) (*model.GPUMetadata, error) {
 	slog.Info("Successfully wrote GPU metadata", "output_path", *outputPath)
 
 	return metadata, nil
+}
+
+// keepPreviousReason returns why a run with failed nvidia-smi steps should not write its metadata,
+// or "" when it should. During shutdown the steps fail because ctx is cancelled, not because of
+// the node, so nothing is written and the next start collects again. Otherwise the previous file
+// is kept when it covers this run: consumers such as nic-health-monitor cannot start without
+// nic_topology, and syslog-health-monitor needs the remote link IDs.
+func keepPreviousReason(ctx context.Context, path string, metadata *model.GPUMetadata, failedSteps []string) string {
+	if len(failedSteps) == 0 {
+		return ""
+	}
+
+	if ctx.Err() != nil {
+		return "shutting down"
+	}
+
+	if previousCoversRun(path, metadata) {
+		return "the previous file has all the data this run collected"
+	}
+
+	return ""
+}
+
+// previousCoversRun reports whether the metadata file at path, written by an earlier run, can
+// stand in for this one: same collector version, same driver version, same GPUs by UUID in the
+// same order, and the data of every nvidia-smi step that this run has. The version checks keep a
+// file from before an upgrade, which can lack newer fields, from being kept. A step counts only
+// when this run has its data, so a node whose topo -m lists no NICs can still keep its remote
+// link IDs, and a file without data that this run collected is never kept. Unreadable files
+// count as no.
+func previousCoversRun(path string, metadata *model.GPUMetadata) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+
+	var previous model.GPUMetadata
+	if err := json.Unmarshal(data, &previous); err != nil {
+		return false
+	}
+
+	if previous.CollectorVersion != metadata.CollectorVersion ||
+		previous.DriverVersion != metadata.DriverVersion ||
+		!slices.EqualFunc(previous.GPUs, metadata.GPUs, func(a, b model.GPUInfo) bool { return a.UUID == b.UUID }) {
+		return false
+	}
+
+	for _, step := range []string{collector.StepNVLink, collector.StepTopo} {
+		if hasStepData(metadata, step) && !hasStepData(&previous, step) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// hasStepData reports whether metadata has the fields that step provides.
+func hasStepData(metadata *model.GPUMetadata, step string) bool {
+	switch step {
+	case collector.StepTopo:
+		return len(metadata.NICTopology) > 0
+	case collector.StepNVLink:
+		for _, gpu := range metadata.GPUs {
+			if slices.ContainsFunc(gpu.NVLinks, func(link model.NVLink) bool { return link.RemoteLinkID == -1 }) {
+				return false
+			}
+		}
+	}
+
+	return true
 }

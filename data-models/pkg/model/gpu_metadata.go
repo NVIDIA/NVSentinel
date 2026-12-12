@@ -30,6 +30,10 @@ type GPUMetadata struct {
 	// level between GPUs[i] and "mlx5_0". Valid level strings are "X",
 	// "PIX", "PXB", "PHB", "NODE", "SYS", or "NV<n>" for NVLink bonds.
 	NICTopology map[string][]string `json:"nic_topology,omitempty"`
+
+	// CollectorVersion is the version of the metadata-collector that wrote the file. A file from
+	// another version is not kept in place of a fresh collection, since it can lack newer fields.
+	CollectorVersion string `json:"collector_version,omitempty"`
 }
 
 type GPUInfo struct {
