@@ -1539,6 +1539,19 @@ func (r *GPUResetReconciler) getOrCreateJob(ctx context.Context, gr *v1alpha1.GP
 			r.Config.ResolvedJobTemplate.Namespace, jobName, gr.Name, err)
 	}
 
+	// The node can return to service while Janitor checks whether the managed pods exited.
+	if required := r.Config.RequireNodeOutOfService; required != nil && *required {
+		var latestNode corev1.Node
+		if err := r.APIReader.Get(ctx, client.ObjectKey{Name: nodeName}, &latestNode); err != nil {
+			return ctrl.Result{}, fmt.Errorf("failed to recheck node %s before submitting the reset job: %w", nodeName, err)
+		}
+
+		if refuseNodeInService(required, &latestNode) {
+			return r.reconcileTerminalFailure(ctx, gr, v1alpha1.ReasonNodeInService,
+				"Node returned to service before the GPU reset Job was submitted")
+		}
+	}
+
 	if err := r.Create(ctx, gpuResetJob); err != nil {
 		if apierrors.IsAlreadyExists(err) {
 			log.V(1).Info("GPU reset job already exists", "job", gpuResetJob.Name, "namespace", gpuResetJob.Namespace)
