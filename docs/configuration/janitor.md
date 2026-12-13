@@ -53,7 +53,7 @@ janitor:
     timeout: "25m"
 ```
 
-Choose a value that covers the slowest expected operation for your cloud provider. AWS, Azure, and OCI node reboots typically complete within 25 minutes. GCP can be shorter. On Akamai (LKE), a GPU node reboot and a node recycle each take about 3 minutes. For `kind` clusters in development, a much shorter value, for example `"5m"`, is sufficient.
+Choose a value that covers the slowest expected operation for your cloud provider. AWS, Azure, and OCI node reboots typically complete within 25 minutes. GCP can be shorter. On Akamai (LKE), a GPU node reboot and a node recycle each take about 3 minutes. On Verda Cloud, a GPU VM restart in an Instant Cluster takes about 8 minutes. For `kind` clusters in development, a much shorter value, for example `"5m"`, is sufficient.
 
 ## CSP Provider Connection
 
