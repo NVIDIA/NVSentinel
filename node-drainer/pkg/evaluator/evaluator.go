@@ -200,9 +200,9 @@ func (e *NodeDrainEvaluator) EvaluateEventWithDatabase(ctx context.Context, heal
 }
 
 // evaluateStopAndQuarantine runs the checks that must happen in this order before a drain. A
-// recorded stop is restored first and reads no node. A leftover AlreadyQuarantined event belongs
-// to a quarantine that already ended, so it is cancelled before the stop check, and a matching
-// stop rule does not record Stopped for a node that is no longer quarantined.
+// recorded stop is restored first and reads no node. An event whose node has no quarantine
+// annotation belongs to a quarantine that already ended, so it is cancelled before the stop check,
+// and a matching stop rule does not record Stopped for a node that is no longer quarantined.
 func (e *NodeDrainEvaluator) evaluateStopAndQuarantine(ctx context.Context, statusStr string,
 	healthEvent model.HealthEventWithStatus, partialDrainEntity *protos.Entity,
 	recordDecision RecordDrainDecisionFunc) (*DrainActionResult, error) {
@@ -212,7 +212,7 @@ func (e *NodeDrainEvaluator) evaluateStopAndQuarantine(ctx context.Context, stat
 
 	snapshot := e.newPassNode(ctx, healthEvent)
 
-	if result := e.cancelStaleAlreadyQuarantined(ctx, statusStr, healthEvent, snapshot); result != nil {
+	if result := e.cancelStaleQuarantine(ctx, statusStr, healthEvent, snapshot); result != nil {
 		return result, nil
 	}
 
@@ -240,15 +240,18 @@ func (e *NodeDrainEvaluator) newPassNode(ctx context.Context, healthEvent model.
 	nodeName := healthEvent.HealthEvent.NodeName
 
 	if e.runsStopRules(healthEvent) {
-		return &passNode{read: func() (*v1.Node, error) {
-			readCtx, cancel := context.WithTimeout(ctx, liveNodeReadTimeout)
-			defer cancel()
-
-			return e.informers.GetLiveNode(readCtx, nodeName)
-		}}
+		return &passNode{live: true, read: func() (*v1.Node, error) { return e.liveNode(ctx, nodeName) }}
 	}
 
 	return e.cachedNode(nodeName)
+}
+
+// liveNode reads the node from the API server.
+func (e *NodeDrainEvaluator) liveNode(ctx context.Context, nodeName string) (*v1.Node, error) {
+	readCtx, cancel := context.WithTimeout(ctx, liveNodeReadTimeout)
+	defer cancel()
+
+	return e.informers.GetLiveNode(readCtx, nodeName)
 }
 
 // cachedNode returns a passNode that reads the node from the informer cache.
@@ -265,6 +268,8 @@ var liveNodeReadTimeout = 5 * time.Second
 // see the same copy.
 type passNode struct {
 	read func() (*v1.Node, error)
+	// live is true when read asks the API server, and false when it reads the cache.
+	live bool
 	node *v1.Node
 	err  error
 	done bool
@@ -286,19 +291,34 @@ func (e *NodeDrainEvaluator) runsStopRules(healthEvent model.HealthEventWithStat
 		healthEvent.HealthEventStatus.GetDrainDecision() == nil
 }
 
-// cancelStaleAlreadyQuarantined cancels an AlreadyQuarantined event whose quarantine annotation
-// is gone. fault-quarantine removes that annotation when the last fault recovers. The check runs
-// before the stop rule sets, so a matching stop does not record Stopped for a quarantine that
-// has already ended. A missing node waits, as it does for customDrain.nodeSelector.
-func (e *NodeDrainEvaluator) cancelStaleAlreadyQuarantined(ctx context.Context, statusStr string,
+// cancelStaleQuarantine cancels an event whose node has no quarantine annotation. fault-quarantine
+// removes that annotation when the last fault recovers, and a new Node that takes the name of a
+// deleted node starts without it. The check runs before the stop rule sets, so a matching stop
+// does not record Stopped for a quarantine that has already ended. A missing node waits, as it
+// does for customDrain.nodeSelector.
+//
+// The annotation lists the open faults, not the events of the quarantine. An event that recovers
+// leaves it while another fault keeps the node quarantined, and its drain continues. So the check
+// is that the annotation exists, not that it names the event.
+//
+// fault-quarantine writes the annotation before it records Quarantined, so only the cache can
+// miss it for a Quarantined event. When the cache shows no node or no annotation, the API server
+// decides. A DrainRequest of the event names the node, and a plugin would drain the new one, so
+// the cancellation deletes the DrainRequest and ends the node's drain, as for a deleted node.
+func (e *NodeDrainEvaluator) cancelStaleQuarantine(ctx context.Context, statusStr string,
 	healthEvent model.HealthEventWithStatus, snapshot *passNode) *DrainActionResult {
-	if statusStr != string(model.AlreadyQuarantined) {
+	startedQuarantine := statusStr == string(model.Quarantined)
+	if !startedQuarantine && statusStr != string(model.AlreadyQuarantined) {
 		return nil
 	}
 
 	nodeName := healthEvent.HealthEvent.NodeName
 
 	node, err := snapshot.get()
+	if startedQuarantine && !snapshot.live && (err != nil || !hasQuarantineAnnotation(node)) {
+		node, err = e.liveNode(ctx, nodeName)
+	}
+
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to get node to check the quarantine annotation, retrying",
 			"node", nodeName,
@@ -307,14 +327,21 @@ func (e *NodeDrainEvaluator) cancelStaleAlreadyQuarantined(ctx context.Context, 
 		return &DrainActionResult{Action: ActionWait, WaitDelay: time.Minute}
 	}
 
-	if _, ok := node.Annotations[common.QuarantineHealthEventAnnotationKey]; ok {
+	if hasQuarantineAnnotation(node) {
 		return nil
 	}
 
-	slog.InfoContext(ctx, "Cancelling stale AlreadyQuarantined event with no active quarantine annotation",
-		"node", nodeName)
+	slog.InfoContext(ctx, "Cancelling stale event with no active quarantine annotation",
+		"node", nodeName,
+		"nodeQuarantined", statusStr)
 
-	return &DrainActionResult{Action: ActionCancel, Status: model.Cancelled}
+	return &DrainActionResult{Action: ActionCancel, Status: model.Cancelled, NodeDeleted: startedQuarantine}
+}
+
+func hasQuarantineAnnotation(node *v1.Node) bool {
+	_, ok := node.Annotations[common.QuarantineHealthEventAnnotationKey]
+
+	return ok
 }
 
 // evaluateStop runs the stop rule sets for an event that has no recorded decision.

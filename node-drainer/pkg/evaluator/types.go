@@ -104,8 +104,9 @@ type DrainActionResult struct {
 	// AlreadyDrained result carries a decision with only Scope set. A nil Scope is a drain of
 	// the full node.
 	DrainDecision *protos.DrainDecision
-	// NodeDeleted marks the cancellation of an event whose node was deleted. A DrainRequest the
-	// event created can no longer complete, so the cancellation also deletes it and ends the
+	// NodeDeleted marks the cancellation of an event whose node was deleted, or of a Quarantined
+	// event whose node has no quarantine annotation. A DrainRequest the event created can no longer
+	// complete for the node it was made for, so the cancellation also deletes it and ends the
 	// node's drain.
 	NodeDeleted bool
 	// DrainSucceededFrom lists the node state label values that move to drain-succeeded.
