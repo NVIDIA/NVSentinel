@@ -1088,6 +1088,9 @@ func pendingResetJob(gr *v1alpha1.GPUReset, job *batchv1.Job) bool {
 func (r *GPUResetReconciler) discardPendingJob(ctx context.Context, job *batchv1.Job) error {
 	if err := r.Delete(ctx, job, client.Preconditions{ResourceVersion: &job.ResourceVersion},
 		client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
 		return fmt.Errorf("failed to discard suspended reset Job: %w", err)
 	}
 
@@ -1101,6 +1104,13 @@ func (r *GPUResetReconciler) activateResetJob(ctx context.Context, gr *v1alpha1.
 ) (ctrl.Result, error) {
 	var node corev1.Node
 	if err := r.APIReader.Get(ctx, client.ObjectKey{Name: gr.Spec.NodeName}, &node); err != nil {
+		if apierrors.IsNotFound(err) {
+			if err := r.discardPendingJob(ctx, job); err != nil {
+				return ctrl.Result{}, err
+			}
+			return r.reconcileTerminalFailure(ctx, gr, v1alpha1.NodeNotFound,
+				fmt.Sprintf("Node %s not found before starting reset Job", gr.Spec.NodeName))
+		}
 		return ctrl.Result{}, fmt.Errorf("failed to recheck node before starting reset Job: %w", err)
 	}
 
@@ -1108,9 +1118,13 @@ func (r *GPUResetReconciler) activateResetJob(ctx context.Context, gr *v1alpha1.
 		if err := r.discardPendingJob(ctx, job); err != nil {
 			return ctrl.Result{}, err
 		}
-
 		return r.reconcileTerminalFailure(ctx, gr, v1alpha1.ReasonNodeInService,
 			"Node returned to service before the GPU reset Job was started")
+	}
+
+	if res, wait, err := r.waitForHeldLabels(ctx, gr, node.Labels, "starting the reset job",
+		v1alpha1.ReasonResetJobCreationFailed); wait {
+		return res, err
 	}
 
 	patch := client.MergeFromWithOptions(job.DeepCopy(), client.MergeFromWithOptimisticLock{})
@@ -1544,6 +1558,10 @@ func (r *GPUResetReconciler) getOrCreateJob(ctx context.Context, gr *v1alpha1.GP
 	// The reset must not run against a driver that is being reloaded.
 	var node corev1.Node
 	if err := r.APIReader.Get(ctx, client.ObjectKey{Name: nodeName}, &node); err != nil {
+		if apierrors.IsNotFound(err) {
+			return r.reconcileTerminalFailure(ctx, gr, v1alpha1.NodeNotFound,
+				fmt.Sprintf("Node %s not found before creating the reset job", nodeName))
+		}
 		return ctrl.Result{}, fmt.Errorf("failed to get node %s before creating the reset job: %w", nodeName, err)
 	}
 
@@ -1604,6 +1622,10 @@ func (r *GPUResetReconciler) getOrCreateJob(ctx context.Context, gr *v1alpha1.GP
 	if required := r.Config.RequireNodeOutOfService; required != nil && *required {
 		var latestNode corev1.Node
 		if err := r.APIReader.Get(ctx, client.ObjectKey{Name: nodeName}, &latestNode); err != nil {
+			if apierrors.IsNotFound(err) {
+				return r.reconcileTerminalFailure(ctx, gr, v1alpha1.NodeNotFound,
+					fmt.Sprintf("Node %s not found before submitting the reset job", nodeName))
+			}
 			return ctrl.Result{}, fmt.Errorf("failed to recheck node %s before submitting the reset job: %w", nodeName, err)
 		}
 
