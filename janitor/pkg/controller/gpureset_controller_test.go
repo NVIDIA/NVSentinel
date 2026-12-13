@@ -98,6 +98,20 @@ func (c *staleGetClient) Get(ctx context.Context, key client.ObjectKey, obj clie
 	return c.Client.Get(ctx, key, obj, opts...)
 }
 
+// missingJobCache simulates a Job informer that has not observed the Job yet.
+type missingJobCache struct {
+	client.Client
+}
+
+func (c *missingJobCache) Get(ctx context.Context, key client.ObjectKey, obj client.Object,
+	opts ...client.GetOption) error {
+	if _, ok := obj.(*batchv1.Job); ok {
+		return apierrors.NewNotFound(batchv1.Resource("jobs"), key.Name)
+	}
+
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
 // failOutcomeClient fails the status patch of a GPUReset that has the Succeeded condition with err, as an API server
 // that refuses the outcome write does. When onFail is set, it runs each time a patch is failed, before the error is
 // returned, so that a test can observe the state at the moment of the outcome write. All other calls go to the
@@ -1337,7 +1351,7 @@ var _ = Describe("GPUReset Controller", func() {
 			expectOutcome(&updatedReset, metav1.ConditionFalse, v1alpha1.ReasonRestoreTimeoutExceeded)
 		})
 
-		It("should move to Failed state if the reset job is deleted before finished", func() {
+		It("should keep monitoring an uncached reset Job until it is deleted", func() {
 			reset := &v1alpha1.GPUReset{
 				Name: resetName,
 				Spec: v1alpha1.GPUResetSpec{
@@ -1362,6 +1376,24 @@ var _ = Describe("GPUReset Controller", func() {
 				var createdJob batchv1.Job
 				g.Expect(k8sClient.Get(ctx, jobKey, &createdJob)).To(Succeed())
 			}, "10s", "100ms").Should(Succeed())
+
+			By("Keeping the reset in progress when only the cache misses the Job")
+			Eventually(func(g Gomega) {
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(k8sClient.Get(ctx, typeNamespacedName, &updatedReset)).To(Succeed())
+				g.Expect(meta.FindStatusCondition(updatedReset.Status.Conditions, string(v1alpha1.ResetJobCompleted))).
+					NotTo(BeNil())
+			}, "10s", "100ms").Should(Succeed())
+
+			originalClient := reconciler.Client
+			reconciler.Client = &missingJobCache{Client: originalClient}
+			DeferCleanup(func() { reconciler.Client = originalClient })
+
+			_, err := reconciler.checkJobStatus(ctx, &updatedReset)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, typeNamespacedName, &updatedReset)).To(Succeed())
+			Expect(updatedReset.Status.CompletionTime).To(BeNil())
 
 			By("Manually deleting the job")
 			jobToDelete := &batchv1.Job{
