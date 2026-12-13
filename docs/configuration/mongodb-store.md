@@ -150,9 +150,19 @@ Disabling the bundled chart removes its default values along with its templates,
 
 If you leave `bundlePerconaOperator` unset, `usePerconaOperator` alone controls the `psmdb-operator` dependency, so existing installations are unaffected.
 
-To move an existing release from the bundled operator to an external one, install and verify the external operator in the release namespace first, before you set `bundlePerconaOperator: false`. The upgrade that sets `bundlePerconaOperator: false` deletes the bundled operator Deployment. If no operator already reconciles the `PerconaServerMongoDB` resource at that point, the replica set runs unmanaged until one does.
+Percona says ownership is unpredictable when two operators watch the same namespace. Do not let the external operator reconcile the `PerconaServerMongoDB` resource while the bundled operator still runs. Stop the bundled operator first, and confirm it stopped, before you start the external operator.
 
-Under Argo CD with pruning enabled, this sync also deletes the bundled `psmdb-operator` chart's CRDs, which deletes the `PerconaServerMongoDB` resource itself. Disable pruning for this sync, or confirm the external operator already owns equivalent CRDs before you apply it.
+To move an existing release from the bundled operator to an external one, follow these steps in order:
+
+1. Under Argo CD, annotate each Percona CRD in the cluster with `argocd.argoproj.io/sync-options: Prune=false`: `perconaservermongodbs.psmdb.percona.com`, `perconaservermongodbbackups.psmdb.percona.com`, `perconaservermongodbrestores.psmdb.percona.com` and `perconaservermongodbclustersyncs.psmdb.percona.com`.
+2. Set `psmdb-operator.replicaCount: 0`, with `bundlePerconaOperator` still `true`, and sync or apply the change. This scales down the bundled operator Deployment through the declared Helm value, so an automated sync cannot restart it. The CRDs, the `PerconaServerMongoDB` resource and the replica set keep running; only the operator stops reconciling them.
+3. Confirm the bundled operator stopped: wait until its Deployment has zero ready replicas.
+4. Install the external operator in the release namespace. Confirm it reconciles the `PerconaServerMongoDB` resource, for example through its logs or a rise in the resource's `status.observedGeneration`.
+5. Set `bundlePerconaOperator: false` and sync or apply the change.
+
+The upgrade in step 5 deletes the bundled operator Deployment, which step 2 already scaled to zero, so no operator loses reconciliation at that point. The external operator from step 4 already owns the resource.
+
+Step 1 applies only under Argo CD. Native Helm does not prune CRDs on `helm upgrade`. Under Argo CD, the rendered manifest stops including the CRDs once `bundlePerconaOperator` is `false`, so a sync with pruning enabled deletes them, which deletes the `PerconaServerMongoDB` resource with them. Argo CD reads the `Prune=false` annotation from the live CRD once the CRD leaves the rendered manifest, so annotating the CRD before that sync protects it from every later prune-enabled sync, not only the next one. Disabling pruning for a single sync does not give this protection, because the CRD stays tracked by the Application and a later sync with pruning enabled can still delete it. Annotate the CRDs before step 2, because an automated sync between step 2 and step 5 must not prune them either.
 
 ### Percona versions
 
