@@ -2561,7 +2561,8 @@ var _ = Describe("GPUReset Controller", func() {
 			expectUnchanged(observed, nodeLabels, nil)
 		})
 
-		It("should reset the GPUs of a cordoned node when the node must be out of service", func() {
+		createCordonedReset := func() {
+			GinkgoHelper()
 			reconciler.Config.RequireNodeOutOfService = new(true)
 			createNodeWithOperandPods(devicePluginDeployLabels(), devicePluginOperandPodLabels())
 
@@ -2576,6 +2577,40 @@ var _ = Describe("GPUReset Controller", func() {
 			}, "10s", "100ms").Should(Succeed())
 
 			createReset()
+		}
+
+		It("should restore services without creating a reset Job when the node returns to service after teardown", func() {
+			createCordonedReset()
+			reconcileUntil(v1alpha1.ServicesTornDown)
+			Expect(getNodeLabels()).To(HaveKeyWithValue("nvidia.com/gpu.deploy.dcgm", "false"))
+
+			By("Uncordoning the node before the reset Job is created")
+			var node corev1.Node
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: nodeName}, &node)).To(Succeed())
+			node.Spec.Unschedulable = false
+			Expect(k8sClient.Update(ctx, &node)).To(Succeed())
+
+			reconcileUntil(v1alpha1.Complete)
+			updated := getReset()
+			key := client.ObjectKey{
+				Namespace: reconciler.Config.ResolvedJobTemplate.Namespace,
+				Name:      reconciler.expectedJobName(&updated),
+			}
+			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, &batchv1.Job{}))).To(BeTrue())
+			expectOutcome(&updated, metav1.ConditionFalse, v1alpha1.ReasonNodeInService)
+
+			// A refused reset restores the labels without waiting for the pods to become Ready.
+			Eventually(func(g Gomega) {
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(getNodeLabels()).To(Equal(devicePluginDeployLabels()))
+				current := getReset()
+				g.Expect(restorationPending(&current)).To(BeFalse())
+			}, "10s", "100ms").Should(Succeed())
+		})
+
+		It("should reset the GPUs of a cordoned node when the node must be out of service", func() {
+			createCordonedReset()
 			reconcileUntil(v1alpha1.Complete)
 			Expect(getConditionReason(v1alpha1.ServicesTornDown)).To(Equal(string(v1alpha1.ReasonServiceTeardownSucceeded)))
 			Expect(getConditionReason(v1alpha1.Complete)).To(Equal(string(v1alpha1.ReasonGPUResetSucceeded)))
