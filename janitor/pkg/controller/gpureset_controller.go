@@ -1110,6 +1110,7 @@ func (r *GPUResetReconciler) checkJobStatus(ctx context.Context, gr *v1alpha1.GP
 		// Job creation can be visible to the API reader before the informer observes it.
 		err = r.APIReader.Get(ctx, key, job)
 	}
+
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			log.Error(err, "GPU reset job not found, it may have been deleted", "job", jobName, "namespace", jobNamespace)
