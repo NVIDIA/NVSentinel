@@ -370,10 +370,12 @@ func parseFlags() {
 			"Requires controller-runtime enabled.",
 	)
 
+	// The timing matches janitor and lifecycle-manager. fault-remediation is not sensitive to a slow
+	// leader transition, and it must not lose the lease on a short API server stall.
 	flag.DurationVar(
 		&leaderElectionLeaseDuration,
 		"leader-elect-lease-duration",
-		15*time.Second,
+		90*time.Second,
 		"Interval at which non-leader candidates will wait to force acquire leadership (duration string). "+
 			"Requires controller-runtime enabled.",
 	)
@@ -381,7 +383,7 @@ func parseFlags() {
 	flag.DurationVar(
 		&leaderElectionRenewDeadline,
 		"leader-elect-renew-deadline",
-		10*time.Second,
+		60*time.Second,
 		"Duration that the leading controller manager will retry refreshing leadership "+
 			"before giving up (duration string). Requires controller-runtime enabled.",
 	)
@@ -389,7 +391,7 @@ func parseFlags() {
 	flag.DurationVar(
 		&leaderElectionRetryPeriod,
 		"leader-elect-retry-period",
-		2*time.Second,
+		5*time.Second,
 		"Duration the LeaderElector clients should wait between tries of actions (duration string). "+
 			"Requires controller-runtime enabled.",
 	)

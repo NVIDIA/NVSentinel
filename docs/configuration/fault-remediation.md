@@ -42,6 +42,10 @@ fault-remediation:
   logLevel: info  # Options: debug, info, warn, error
 ```
 
+### Leader Election
+
+The chart enables leader election. fault-remediation retries a lease renewal every 5 seconds for up to 60 seconds, so it keeps the lease during a short API server stall. When the leader pod stops or restarts, the next leader waits until the lease expires, at most 90 seconds. janitor and lifecycle-manager use the same durations.
+
 ### Change Stream Resume Token
 
 > **Important**: In step 4, start only one replica. If two replicas start at the same time, both can run the reset. The second reset can then discard the resume token that the first replica saved.
