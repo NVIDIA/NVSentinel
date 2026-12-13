@@ -1481,9 +1481,16 @@ func (r *GPUResetReconciler) getOrCreateJob(ctx context.Context, gr *v1alpha1.GP
 
 	// A driver upgrade that started after the teardown holds the labels of the operands the reset did not stop.
 	// The reset must not run against a driver that is being reloaded.
-	node, err := r.getNode(ctx, nodeName)
-	if err != nil {
+	var node corev1.Node
+	if err := r.APIReader.Get(ctx, client.ObjectKey{Name: nodeName}, &node); err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to get node %s before creating the reset job: %w", nodeName, err)
+	}
+
+	// The node can return to service while teardown waits for pods to exit. A terminal failure
+	// keeps the node lock until the controller restores the labels it changed.
+	if refuseNodeInService(r.Config.RequireNodeOutOfService, &node) {
+		return r.reconcileTerminalFailure(ctx, gr, v1alpha1.ReasonNodeInService,
+			"Node returned to service before the GPU reset Job was created")
 	}
 
 	if res, wait, err := r.waitForHeldLabels(ctx, gr, node.Labels, "creating the reset job",
@@ -1568,7 +1575,8 @@ func (r *GPUResetReconciler) getJob(ctx context.Context, gr *v1alpha1.GPUReset) 
 	jobName := r.expectedJobName(gr)
 
 	job := &batchv1.Job{}
-	if err := r.Get(ctx, client.ObjectKey{Namespace: r.Config.ResolvedJobTemplate.Namespace, Name: jobName},
+	// A previous create can have succeeded before the cache caught up. Never refuse a running reset.
+	if err := r.APIReader.Get(ctx, client.ObjectKey{Namespace: r.Config.ResolvedJobTemplate.Namespace, Name: jobName},
 		job); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, nil
