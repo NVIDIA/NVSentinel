@@ -57,6 +57,8 @@ import (
 const (
 	// gpuResetFinalizer is the name of the finalizer added to GPUReset objects.
 	gpuResetFinalizer = "janitor.dgxc.nvidia.com/finalizer"
+	// pendingResetKey distinguishes Janitor's safety hold from user-suspended Jobs.
+	pendingResetKey = "janitor.dgxc.nvidia.com/pending-reset"
 	// jobOwnerKey is used to index Jobs by their owner (the GPUReset resource).
 	jobOwnerKey = "metadata.controller"
 	// gpuResetsEnvVar is the name of the environment variable set in the GPU reset Job
@@ -414,7 +416,7 @@ func (r *GPUResetReconciler) reconcileDelete(ctx context.Context, gr *v1alpha1.G
 			return ctrl.Result{RequeueAfter: time.Second}, nil
 		}
 
-		if running, err := r.resetJobRunning(ctx, gr); err != nil {
+		if running, err := r.prepareJobForDeletion(ctx, gr); err != nil {
 			return ctrl.Result{}, err
 		} else if running {
 			log.V(1).Info("Waiting for the reset job to finish before restoring managed services", "job",
@@ -493,24 +495,28 @@ func (r *GPUResetReconciler) reconcileDelete(ctx context.Context, gr *v1alpha1.G
 	return ctrl.Result{}, nil
 }
 
-// resetJobRunning reports whether the reset Job referenced by the GPUReset status is still running. Restoring the
+// prepareJobForDeletion discards a pending reset or reports whether a started Job is still running. Restoring the
 // managed services while `nvidia-smi --gpu-reset` is in flight would re-attach DCGM (and the DRA kubelet plugin) to
 // GPUs under reset, so deletion waits for the Job. Killing the Job would not help: the function-level reset runs in
 // the driver and does not stop with the pod. The wait is bounded by the GPUReset timeout for templates without an
 // activeDeadlineSeconds; after that the restoration proceeds and the overlap is logged.
-func (r *GPUResetReconciler) resetJobRunning(ctx context.Context, gr *v1alpha1.GPUReset) (bool, error) {
+func (r *GPUResetReconciler) prepareJobForDeletion(ctx context.Context, gr *v1alpha1.GPUReset) (bool, error) {
 	if gr.Status.JobRef == nil || meta.IsStatusConditionTrue(gr.Status.Conditions, string(v1alpha1.ResetJobCompleted)) {
 		return false, nil
 	}
 
 	job := &batchv1.Job{}
-	if err := r.Get(ctx, client.ObjectKey{Namespace: gr.Status.JobRef.Namespace, Name: gr.Status.JobRef.Name},
+	if err := r.APIReader.Get(ctx, client.ObjectKey{Namespace: gr.Status.JobRef.Namespace, Name: gr.Status.JobRef.Name},
 		job); err != nil {
 		if apierrors.IsNotFound(err) {
 			return false, nil
 		}
 
 		return false, fmt.Errorf("failed to get Job %s/%s: %w", gr.Status.JobRef.Namespace, gr.Status.JobRef.Name, err)
+	}
+
+	if pendingResetJob(gr, job) {
+		return false, r.discardPendingJob(ctx, job)
 	}
 
 	if job.Status.Succeeded > 0 || jobConditionTrue(job, batchv1.JobComplete) || jobConditionTrue(job, batchv1.JobFailed) {
@@ -1074,6 +1080,50 @@ func (r *GPUResetReconciler) createJob(ctx context.Context, gr *v1alpha1.GPURese
 	return ctrl.Result{}, nil
 }
 
+func pendingResetJob(gr *v1alpha1.GPUReset, job *batchv1.Job) bool {
+	return job.Spec.Suspend != nil && *job.Spec.Suspend && job.Annotations[pendingResetKey] == string(gr.UID) &&
+		metav1.IsControlledBy(job, gr)
+}
+
+func (r *GPUResetReconciler) discardPendingJob(ctx context.Context, job *batchv1.Job) error {
+	if err := r.Delete(ctx, job, client.Preconditions{ResourceVersion: &job.ResourceVersion},
+		client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil {
+		return fmt.Errorf("failed to discard suspended reset Job: %w", err)
+	}
+
+	return nil
+}
+
+// activateResetJob fences both writes with the same Job version. If a previous resume timed out
+// but succeeded, a stale informer read must never let us delete the running Job and release the lock.
+func (r *GPUResetReconciler) activateResetJob(ctx context.Context, gr *v1alpha1.GPUReset,
+	job *batchv1.Job,
+) (ctrl.Result, error) {
+	var node corev1.Node
+	if err := r.APIReader.Get(ctx, client.ObjectKey{Name: gr.Spec.NodeName}, &node); err != nil {
+		return ctrl.Result{}, fmt.Errorf("failed to recheck node before starting reset Job: %w", err)
+	}
+
+	if refuseNodeInService(r.Config.RequireNodeOutOfService, &node) {
+		if err := r.discardPendingJob(ctx, job); err != nil {
+			return ctrl.Result{}, err
+		}
+
+		return r.reconcileTerminalFailure(ctx, gr, v1alpha1.ReasonNodeInService,
+			"Node returned to service before the GPU reset Job was started")
+	}
+
+	patch := client.MergeFromWithOptions(job.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	job.Spec.Suspend = new(false)
+	delete(job.Annotations, pendingResetKey)
+
+	if err := r.Patch(ctx, job, patch); err != nil {
+		return ctrl.Result{}, fmt.Errorf("failed to start suspended reset Job: %w", err)
+	}
+
+	return ctrl.Result{}, nil
+}
+
 // checkJobStatus monitors the created Job for completion (Succeeded or Failed).
 func (r *GPUResetReconciler) checkJobStatus(ctx context.Context, gr *v1alpha1.GPUReset) (ctrl.Result, error) {
 	log := log.FromContext(ctx)
@@ -1124,6 +1174,10 @@ func (r *GPUResetReconciler) checkJobStatus(ctx context.Context, gr *v1alpha1.GP
 		}
 
 		return ctrl.Result{}, fmt.Errorf("failed to get Job %s/%s: %w", jobNamespace, jobName, err)
+	}
+
+	if pendingResetJob(gr, job) {
+		return r.activateResetJob(ctx, gr, job)
 	}
 
 	if job.Status.Succeeded > 0 {
@@ -1556,6 +1610,13 @@ func (r *GPUResetReconciler) getOrCreateJob(ctx context.Context, gr *v1alpha1.GP
 		if refuseNodeInService(required, &latestNode) {
 			return r.reconcileTerminalFailure(ctx, gr, v1alpha1.ReasonNodeInService,
 				"Node returned to service before the GPU reset Job was submitted")
+		}
+
+		// A timed-out POST can commit after a retry has refused the reset and released the lock.
+		// Only start the Job once ResetJobCreated is durable, so even a short TTL cannot cause a second reset.
+		if gpuResetJob.Spec.Suspend == nil || !*gpuResetJob.Spec.Suspend {
+			gpuResetJob.Spec.Suspend = new(true)
+			metav1.SetMetaDataAnnotation(&gpuResetJob.ObjectMeta, pendingResetKey, string(gr.UID))
 		}
 	}
 
