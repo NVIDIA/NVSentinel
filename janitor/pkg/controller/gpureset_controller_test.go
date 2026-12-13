@@ -2579,35 +2579,56 @@ var _ = Describe("GPUReset Controller", func() {
 			createReset()
 		}
 
-		It("should restore services without creating a reset Job when the node returns to service after teardown", func() {
-			createCordonedReset()
-			reconcileUntil(v1alpha1.ServicesTornDown)
-			Expect(getNodeLabels()).To(HaveKeyWithValue("nvidia.com/gpu.deploy.dcgm", "false"))
+		DescribeTable("should restore services without creating a reset Job when the node returns to service after teardown",
+			func(duringPodCheck bool) {
+				createCordonedReset()
+				reconcileUntil(v1alpha1.ServicesTornDown)
+				Expect(getNodeLabels()).To(HaveKeyWithValue("nvidia.com/gpu.deploy.dcgm", "false"))
 
-			By("Uncordoning the node before the reset Job is created")
-			var node corev1.Node
-			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: nodeName}, &node)).To(Succeed())
-			node.Spec.Unschedulable = false
-			Expect(k8sClient.Update(ctx, &node)).To(Succeed())
+				uncordon := func(ctx context.Context) error {
+					var node corev1.Node
+					if err := k8sClient.Get(ctx, types.NamespacedName{Name: nodeName}, &node); err != nil {
+						return err
+					}
 
-			reconcileUntil(v1alpha1.Complete)
-			updated := getReset()
-			key := client.ObjectKey{
-				Namespace: reconciler.Config.ResolvedJobTemplate.Namespace,
-				Name:      reconciler.expectedJobName(&updated),
-			}
-			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, &batchv1.Job{}))).To(BeTrue())
-			expectOutcome(&updated, metav1.ConditionFalse, v1alpha1.ReasonNodeInService)
+					node.Spec.Unschedulable = false
 
-			// A refused reset restores the labels without waiting for the pods to become Ready.
-			Eventually(func(g Gomega) {
-				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(getNodeLabels()).To(Equal(devicePluginDeployLabels()))
-				current := getReset()
-				g.Expect(restorationPending(&current)).To(BeFalse())
-			}, "10s", "100ms").Should(Succeed())
-		})
+					return k8sClient.Update(ctx, &node)
+				}
+
+				if duringPodCheck {
+					By("Uncordoning the node during the managed pod check")
+					reconciler.checkPodsTerminatedFn = func(ctx context.Context, _ string, _ []gpuservices.AppSpec) (bool, error) {
+						err := uncordon(ctx)
+
+						return err == nil, err
+					}
+				} else {
+					By("Uncordoning the node before Janitor starts creating the reset Job")
+					Expect(uncordon(ctx)).To(Succeed())
+				}
+
+				reconcileUntil(v1alpha1.Complete)
+				updated := getReset()
+				key := client.ObjectKey{
+					Namespace: reconciler.Config.ResolvedJobTemplate.Namespace,
+					Name:      reconciler.expectedJobName(&updated),
+				}
+				Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, &batchv1.Job{}))).To(BeTrue())
+				expectOutcome(&updated, metav1.ConditionFalse, v1alpha1.ReasonNodeInService)
+
+				// A refused reset restores the labels without waiting for the pods to become Ready.
+				Eventually(func(g Gomega) {
+					_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(getNodeLabels()).To(Equal(devicePluginDeployLabels()))
+					current := getReset()
+					g.Expect(restorationPending(&current)).To(BeFalse())
+				}, "10s", "100ms").Should(Succeed())
+			},
+			Entry("before the initial node check", false),
+			Entry("during the managed pod check", true),
+		)
 
 		It("should reset the GPUs of a cordoned node when the node must be out of service", func() {
 			createCordonedReset()
