@@ -354,8 +354,11 @@ func drainAfterClear(t *testing.T, forced bool) {
 
 // drainInDryRunInstall runs node-drainer in dry run in a dry-run install. fault-quarantine records WouldQuarantine
 // and does not cordon the node (ADR-067, "Dry run"). node-drainer records a dry-run drain, which ends with no pod left.
+// The node carries the state label of an earlier live quarantine, as after a switch to dry run, and the end of the
+// dry-run drain leaves it.
 func drainInDryRunInstall(t *testing.T) {
-	node := scenarioNode(t, "dry-run-install", nil)
+	node := scenarioNode(t, "dry-run-install",
+		map[string]string{statemanager.NVSentinelStateLabelKey: string(statemanager.QuarantinedLabelValue)})
 	s := startDrainer(t, drainerOptions{Toml: scenarioToml(), DryRun: true})
 
 	s.apply(t, scenarioFault(node))
@@ -366,12 +369,17 @@ func drainInDryRunInstall(t *testing.T) {
 	require.Eventually(t, scenarioRecordsAre(s, node, scenarioRecord{State: v1alpha1.RecordStateSucceeded,
 		Faults: []int64{seq}, DryRun: true}), scenarioWait, scenarioPoll,
 		"node-drainer records a dry-run drain in a WouldQuarantine session")
+
+	label, _, err := scenarioStateLabel(s, node)
+	require.NoError(t, err)
+	require.Equal(t, string(statemanager.QuarantinedLabelValue), label, "node-drainer in dry run sets no state label")
 }
 
 // drainInDryRun runs node-drainer in dry run while fault-quarantine is not in dry run. A live record of fault A exists,
 // as when a rollout changes the mode of node-drainer alone, and no pod of GPU-A is left. node-drainer records a dry-run
-// drain for fault B, and its dry-run eviction leaves the pod of GPU-B. The live record counts as the decision of fault
-// A, but node-drainer never acts on it, so it stays Running (ADR-067 safety rule "Dry run").
+// drain for fault B, and its dry-run eviction leaves the pod of GPU-B. It leaves the state label of fault-quarantine
+// too, where a live drain sets draining. The live record counts as the decision of fault A, but node-drainer never
+// acts on it, so it stays Running (ADR-067 safety rule "Dry run").
 func drainInDryRun(t *testing.T) {
 	node := scenarioNode(t, "dry-run", nil)
 	pod := node + "-gpu-b"
@@ -407,8 +415,11 @@ func drainInDryRun(t *testing.T) {
 	polls := evictions.Count(http.MethodPost)
 
 	scenarioNever(t, func() bool {
-		return !scenarioRecordsAre(s, node, live, dryRun)() || scenarioPodFootprint(s, scenarioApps, pod) != ""
-	}, "node-drainer in dry run never acts on the live record and never evicts")
+		label, _, err := scenarioStateLabel(s, node)
+
+		return !scenarioRecordsAre(s, node, live, dryRun)() || scenarioPodFootprint(s, scenarioApps, pod) != "" ||
+			err != nil || label != string(statemanager.QuarantinedLabelValue)
+	}, "node-drainer in dry run never acts on the live record, never evicts and keeps the quarantined label")
 	assert.Greater(t, evictions.Count(http.MethodPost), polls, "node-drainer polls the dry-run drain in the window")
 }
 

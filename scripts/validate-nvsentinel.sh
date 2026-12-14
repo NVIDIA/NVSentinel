@@ -342,9 +342,9 @@ else
         echo "=== Pending Pod Issues ==="
         for pod in $pending_pods; do
             # Check for common scheduling issues
-            if kubectl get events -n "$NAMESPACE" --field-selector involvedObject.name="$pod" -o jsonpath='{.items[?(@.reason=="FailedScheduling")].message}' 2>/dev/null | grep -q "untolerated taint.*control-plane"; then
+            if grep -q "untolerated taint.*control-plane" < <(kubectl get events -n "$NAMESPACE" --field-selector involvedObject.name="$pod" -o jsonpath='{.items[?(@.reason=="FailedScheduling")].message}' 2>/dev/null); then
                 warn "$pod: missing control-plane toleration"
-            elif kubectl get events -n "$NAMESPACE" --field-selector involvedObject.name="$pod" -o jsonpath='{.items[?(@.reason=="FailedScheduling")].message}' 2>/dev/null | grep -q "didn't match.*node affinity"; then
+            elif grep -q "didn't match.*node affinity" < <(kubectl get events -n "$NAMESPACE" --field-selector involvedObject.name="$pod" -o jsonpath='{.items[?(@.reason=="FailedScheduling")].message}' 2>/dev/null); then
                 warn "$pod: node selector/affinity not matched"
             else
                 warn "$pod: scheduling failed (check kubectl describe)"
@@ -401,7 +401,7 @@ high_restart_containers=$(kubectl get pods -n "$NAMESPACE" -o jsonpath='{range .
 [[ -z "$high_restart_containers" ]] && ok "no containers with excessive restarts" || error "high restart count: $high_restart_containers"
 
 # Certificates (if cert-manager available)
-if kubectl api-resources | grep -q certificates.cert-manager.io; then
+if grep -q certificates.cert-manager.io < <(kubectl api-resources); then
     echo "=== Certificates ==="
     if [[ "$DATASTORE" == "postgresql" ]]; then
         certs=("postgresql-root-ca" "postgresql-server-cert" "postgresql-client-cert")

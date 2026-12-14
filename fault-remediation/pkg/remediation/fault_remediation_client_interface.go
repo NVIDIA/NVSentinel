@@ -30,6 +30,10 @@ import (
 type FaultRemediationClientInterface interface {
 	CreateMaintenanceResource(ctx context.Context, healthEventData *events.HealthEventData,
 		groupConfig *common.EquivalenceGroupConfig) (string, error)
+	// RequestName returns the name of the maintenance CR for the event and its action, with no create. Kubernetes mode
+	// creates the maintenance CR under that name.
+	RequestName(ctx context.Context, healthEvent *protos.HealthEvent, healthEventID string,
+		groupConfig *common.EquivalenceGroupConfig) (string, error)
 	RunLogCollectorJob(ctx context.Context, nodeName string, eventId string) (ctrl.Result, error)
 	GetAnnotationManager() annotation.NodeAnnotationManagerInterface
 	GetStatusChecker() crstatus.CRStatusCheckerInterface
