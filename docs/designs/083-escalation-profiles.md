@@ -204,7 +204,7 @@ sequenceDiagram
 At both points where fault-remediation repeats the action today, it moves the fault to the next tier instead:
 
 1. **The repair failed:** the CR condition is `False`.
-2. **The fault came back:** the CR succeeded, and an unhealthy event for the same fault was created after the CR finished. An event from during the repair does not count, so it cannot start a more disruptive tier.
+2. **The fault came back:** the CR succeeded, and an unhealthy event for the same fault was created after the CR finished. An event from during the repair does not count, so it cannot start a more disruptive tier. Deduplication marks a repeat within its suppression window, 3 minutes by default, as `STORE_AND_ANALYSE`, and fault-remediation does not see it. The next repeat after the window does reach it, so detection can wait up to one window.
 
 If a tier has no CR result, for example because a fault-remediation rule set stopped the action, fault-remediation does not escalate. It logs the fault and increments a metric.
 
@@ -244,7 +244,7 @@ fault-quarantine keys each annotation entry by agent and the fault's key, so the
 
 **Publishing.** The reconciler publishes once for each tier and tries again if the publish fails. A repeated publish has the same quarantine key, so it updates the same entry.
 
-**Earlier tiers stop.** The monitor keeps sending events with the original action. fault-remediation reads the fault's requests from its informer cache and skips an event whose action belongs to a tier before the latest request.
+**Monitor events stop starting repairs.** Once a fault has a request, a monitor event for it only tells fault-remediation that the fault came back. Only events with `escalationTier` start a repair. So a ladder can repeat an action, for example two GPU resets in a row.
 
 **Handoff tiers.** After `CONTACT_SUPPORT`, the node stays with the operator. After an ExternalRemediationRequest tier, the external system owns the node. fault-remediation creates no request after a handoff tier.
 
@@ -289,7 +289,7 @@ Deleting a request is the one step that fault-remediation does not do for other 
 - **platform-connectors**:
   - Override rules can set `escalationActions`.
   - Deduplication must not treat an escalated event of a deduplicated check, such as `SysLogsXIDError`, as a repeat of the monitor's event. Otherwise fault-quarantine never sees it. [#2697](https://github.com/NVIDIA/NVSentinel/issues/2697) adds `recommendedAction` and `customRecommendedAction` to the key.
-- **fault-remediation** adds the switch and `maxConcurrentNodes`. It reads and filters the list, creates EscalationRequests from a template, deletes them when the fault clears, records when each CR finished, skips events of earlier tiers, and sets `remediation-failed` only after the last tier. Its RBAC gains write access to EscalationRequests, and no other component has it.
+- **fault-remediation** adds the switch and `maxConcurrentNodes`. It reads and filters the list, creates EscalationRequests from a template, deletes them when the fault clears, records when each CR finished, treats monitor events of an escalating fault only as signs that it came back, and sets `remediation-failed` only after the last tier. Only fault-remediation can create and delete EscalationRequests. lifecycle-manager can update their status and finalizers.
 - **lifecycle-manager** adds the CRD and the reconciler. The reconciler publishes with the publisher of the MaintenanceRequest controller.
 - **fault-quarantine** compares the effective action, not only `recommendedAction`, when it decides whether an event replaces an existing entry. Today an entry that moves between two custom actions keeps the old one.
 - **Health monitors** can set `escalationActions` for each fault, for example for each Xid in a catalog. Each monitor adds its ladders in its own change.
