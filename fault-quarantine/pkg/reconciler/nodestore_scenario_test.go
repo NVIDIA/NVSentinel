@@ -56,6 +56,7 @@ import (
 	"github.com/nvidia/nvsentinel/store-client/api/v1alpha1"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 	k8sstore "github.com/nvidia/nvsentinel/store-client/pkg/datastore/providers/kubernetes"
+	"github.com/nvidia/nvsentinel/store-client/pkg/testutils"
 )
 
 // This file holds the scenario harness of fault-quarantine in Kubernetes mode (ADR-067) and the helpers that the
@@ -81,7 +82,8 @@ type nodeStoreOptions struct {
 	TomlConfig config.TomlConfig
 	DryRun     bool
 	Breaker    *breaker.Config                           // nil: no breaker; built directly, so standing bounds can be set
-	Wrap       func(http.RoundTripper) http.RoundTripper // fault injection for Node and NodeHealth requests
+	Faults     []*testutils.Faults                       // fault injection for Node and NodeHealth requests
+	Wrap       func(http.RoundTripper) http.RoundTripper // a request hook that testutils.Faults cannot express
 	NodeWatch  func(http.RoundTripper) http.RoundTripper // holds back the Node watch, for a lagging cache
 }
 
@@ -218,6 +220,10 @@ func scenarioLaunch(t *testing.T, s *nodeStoreScenario, opts nodeStoreOptions) *
 	cfg := rest.CopyConfig(e2eTestEnv.Config)
 	if opts.Wrap != nil {
 		cfg.Wrap(opts.Wrap)
+	}
+
+	for _, faults := range opts.Faults {
+		cfg.Wrap(faults.Wrap)
 	}
 
 	nodeConfig := rest.CopyConfig(cfg)
@@ -857,72 +863,6 @@ func scenarioStatusPath(node string) string {
 	return scenarioObjectPath(node) + "/status"
 }
 
-// scenarioFaults injects faults into the requests of fault-quarantine to one API path, and counts them by method.
-// Its wrap method goes in nodeStoreOptions.Wrap. Before the first PATCH request to the path, before runs once. Then,
-// while fail is above zero, a PATCH request fails with 500, as when etcd is full, and the API server never sees it.
-// Then, while drop is above zero, a PATCH request reaches the API server and its reply is lost, as when a connection
-// breaks.
-type scenarioFaults struct {
-	path   string
-	before func() // nil, or a step that runs once before the first PATCH request is sent
-
-	fail, drop atomic.Int32
-
-	once     sync.Once
-	mu       sync.Mutex
-	requests map[string]int
-}
-
-func (f *scenarioFaults) wrap(next http.RoundTripper) http.RoundTripper {
-	return scenarioRoundTripper(func(req *http.Request) (*http.Response, error) {
-		if req.URL.Path != f.path {
-			return next.RoundTrip(req)
-		}
-
-		f.mu.Lock()
-		if f.requests == nil {
-			f.requests = map[string]int{}
-		}
-		f.requests[req.Method]++
-		f.mu.Unlock()
-
-		if req.Method != http.MethodPatch {
-			return next.RoundTrip(req)
-		}
-
-		if f.before != nil {
-			f.once.Do(f.before)
-		}
-
-		if scenarioTake(&f.fail) {
-			if req.Body != nil {
-				_ = req.Body.Close()
-			}
-
-			return scenarioErrorResponse(req, http.StatusInternalServerError)
-		}
-
-		// Only an update that the API server applied can lose its reply, so a refused update keeps its answer.
-		resp, err := next.RoundTrip(req)
-		if err != nil || resp.StatusCode/100 != 2 || !scenarioTake(&f.drop) {
-			return resp, err
-		}
-
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-
-		return nil, io.ErrUnexpectedEOF
-	})
-}
-
-// count returns the number of requests with method to the path so far.
-func (f *scenarioFaults) count(method string) int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	return f.requests[method]
-}
-
 // scenarioConflictOnce gives the first PATCH request to path after arm a conflict. Right before that request, it writes
 // the section of node-drainer in the NodeHealth object of node, as node-drainer can do after the uncordon of a release.
 // So the request carries an old resourceVersion. conflicts counts the replies with 409.
@@ -958,20 +898,6 @@ func (c *scenarioConflictOnce) wrap(next http.RoundTripper) http.RoundTripper {
 
 		return resp, err
 	})
-}
-
-// scenarioTake takes one from n when n is above zero, and reports whether it did.
-func scenarioTake(n *atomic.Int32) bool {
-	for {
-		v := n.Load()
-		if v <= 0 {
-			return false
-		}
-
-		if n.CompareAndSwap(v, v-1) {
-			return true
-		}
-	}
 }
 
 // scenarioErrorResponse returns the reply of an API server that refuses req with code.

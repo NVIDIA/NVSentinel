@@ -30,6 +30,7 @@ import (
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/config"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/metrics"
+	"github.com/nvidia/nvsentinel/store-client/pkg/testutils"
 )
 
 // The crash tests stop fault-quarantine at each crash point of a pass. A failed write or a lost reply stands for the
@@ -44,13 +45,13 @@ func TestNodeStoreLoop_CrashAfterStartNodeUpdate_RecordsTheSessionOnce(t *testin
 	node := scenarioNode(t, "crash-start")
 	rules := sessionEndRules()
 
-	writes := &scenarioFaults{path: scenarioStatusPath(node)}
-	writes.fail.Store(math.MaxInt32)
+	writes := &testutils.Faults{Method: http.MethodPatch, Path: scenarioStatusPath(node)}
+	writes.Fail.Store(math.MaxInt32)
 
-	s := startNodeStore(t, nodeStoreOptions{TomlConfig: rules, Wrap: writes.wrap})
+	s := startNodeStore(t, nodeStoreOptions{TomlConfig: rules, Faults: []*testutils.Faults{writes}})
 
 	s.apply(t, scenarioUnhealthy(node, scenarioCheck("GpuXidError"), scenarioGPU("0")))
-	require.Eventually(t, func() bool { return writes.count(http.MethodPatch) > 0 },
+	require.Eventually(t, func() bool { return writes.Count(http.MethodPatch) > 0 },
 		eventuallyTimeout, eventuallyPollInterval, "the record of the start fails")
 
 	n := getTestNode(ctx, t, node)
@@ -78,8 +79,8 @@ func TestNodeStoreLoop_CrashAfterStartThenUncordon_CancelsAndNeverCordons(t *tes
 
 	node := scenarioNode(t, "crash-uncordon")
 	rules := cordonOnFatalXidRules()
-	writes := &scenarioFaults{path: scenarioStatusPath(node)}
-	s := startNodeStore(t, nodeStoreOptions{TomlConfig: rules, Wrap: writes.wrap})
+	writes := &testutils.Faults{Method: http.MethodPatch, Path: scenarioStatusPath(node)}
+	s := startNodeStore(t, nodeStoreOptions{TomlConfig: rules, Faults: []*testutils.Faults{writes}})
 
 	s.apply(t, scenarioUnhealthy(node, scenarioCheck("GpuXidError"), scenarioGPU("0")))
 	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
@@ -93,10 +94,10 @@ func TestNodeStoreLoop_CrashAfterStartThenUncordon_CancelsAndNeverCordons(t *tes
 	require.Eventually(t, scenarioNodeIs(node, func(n *corev1.Node) bool { return !scenarioIsAnnotated(n) }),
 		eventuallyTimeout, eventuallyPollInterval, "the cancel removes the annotations")
 
-	writes.fail.Store(math.MaxInt32)
-	tries := writes.count(http.MethodPatch)
+	writes.Fail.Store(math.MaxInt32)
+	tries := writes.Count(http.MethodPatch)
 	s.apply(t, scenarioUnhealthy(node, scenarioCheck("GpuXidError"), scenarioGPU("1")))
-	require.Eventually(t, func() bool { return writes.count(http.MethodPatch) > tries },
+	require.Eventually(t, func() bool { return writes.Count(http.MethodPatch) > tries },
 		eventuallyTimeout, eventuallyPollInterval, "the record of the second start fails")
 
 	n := getTestNode(ctx, t, node)
@@ -138,8 +139,8 @@ func TestNodeStoreLoop_CrashAfterValidationRequest_CreatesOneRequest(t *testing.
 
 	node := scenarioNode(t, "crash-validation")
 	rules := scenarioValidationRules()
-	patches := &scenarioFaults{path: scenarioNodePath(node)}
-	s := startNodeStore(t, nodeStoreOptions{TomlConfig: rules, Wrap: patches.wrap})
+	patches := &testutils.Faults{Method: http.MethodPatch, Path: scenarioNodePath(node)}
+	s := startNodeStore(t, nodeStoreOptions{TomlConfig: rules, Faults: []*testutils.Faults{patches}})
 	gpu0 := []scenarioEventOpt{scenarioCheck("GpuXidError"), scenarioGPU("0")}
 
 	s.apply(t, scenarioUnhealthy(node, gpu0...))
@@ -147,11 +148,11 @@ func TestNodeStoreLoop_CrashAfterValidationRequest_CreatesOneRequest(t *testing.
 		eventuallyTimeout, eventuallyPollInterval, "the fault quarantines the node")
 	s.seedDrain(t, node, scenarioDrained(1))
 
-	patches.fail.Store(math.MaxInt32)
-	tries := patches.count(http.MethodPatch)
+	patches.Fail.Store(math.MaxInt32)
+	tries := patches.Count(http.MethodPatch)
 	s.apply(t, scenarioHealthy(node, gpu0...))
 	require.Eventually(t, func() bool {
-		return patches.count(http.MethodPatch) > tries && scenarioRequested(node)
+		return patches.Count(http.MethodPatch) > tries && scenarioRequested(node)
 	}, eventuallyTimeout, eventuallyPollInterval, "the release creates the request, and then its Node update fails")
 	require.Len(t, listValidationRequestTests(ctx, t, node), 1, "the release creates one request")
 	require.True(t, scenarioIsAnnotated(getTestNode(ctx, t, node)), "the annotations stay")
@@ -178,18 +179,18 @@ func TestNodeStoreLoop_CrashAfterReleaseNodeUpdate_RecordsReleased(t *testing.T)
 
 	node := scenarioNode(t, "crash-release")
 	rules := sessionEndRules()
-	writes := &scenarioFaults{path: scenarioStatusPath(node)}
-	s := startNodeStore(t, nodeStoreOptions{TomlConfig: rules, Wrap: writes.wrap})
+	writes := &testutils.Faults{Method: http.MethodPatch, Path: scenarioStatusPath(node)}
+	s := startNodeStore(t, nodeStoreOptions{TomlConfig: rules, Faults: []*testutils.Faults{writes}})
 	gpu0 := []scenarioEventOpt{scenarioCheck("GpuXidError"), scenarioGPU("0")}
 
 	s.apply(t, scenarioUnhealthy(node, gpu0...))
 	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "the fault quarantines the node")
 
-	writes.fail.Store(math.MaxInt32)
-	tries := writes.count(http.MethodPatch)
+	writes.Fail.Store(math.MaxInt32)
+	tries := writes.Count(http.MethodPatch)
 	s.apply(t, scenarioHealthy(node, gpu0...))
-	require.Eventually(t, func() bool { return writes.count(http.MethodPatch) > tries },
+	require.Eventually(t, func() bool { return writes.Count(http.MethodPatch) > tries },
 		eventuallyTimeout, eventuallyPollInterval, "the record of the release fails")
 
 	n := getTestNode(ctx, t, node)
@@ -217,19 +218,19 @@ func TestNodeStoreLoop_CrashAfterCancelRecord_CleansWithoutASecondRecord(t *test
 
 	node := scenarioNode(t, "crash-cancel")
 	rules := sessionEndRules()
-	patches := &scenarioFaults{path: scenarioNodePath(node)}
-	s := startNodeStore(t, nodeStoreOptions{TomlConfig: rules, Wrap: patches.wrap})
+	patches := &testutils.Faults{Method: http.MethodPatch, Path: scenarioNodePath(node)}
+	s := startNodeStore(t, nodeStoreOptions{TomlConfig: rules, Faults: []*testutils.Faults{patches}})
 
 	s.apply(t, scenarioUnhealthy(node, scenarioCheck("GpuXidError"), scenarioGPU("0")))
 	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
 		eventuallyTimeout, eventuallyPollInterval, "the fault quarantines the node")
 
-	patches.fail.Store(math.MaxInt32)
-	tries := patches.count(http.MethodPatch)
+	patches.Fail.Store(math.MaxInt32)
+	tries := patches.Count(http.MethodPatch)
 	updateTestNode(ctx, t, node, uncordonTestNode)
 
 	cancelled := scenarioCancelled(1, scenarioSeq(t, s, node))
-	require.Eventually(t, func() bool { return patches.count(http.MethodPatch) > tries },
+	require.Eventually(t, func() bool { return patches.Count(http.MethodPatch) > tries },
 		eventuallyTimeout, eventuallyPollInterval, "the cleanup after the record fails")
 	require.Equal(t, &cancelled, s.section(node), "the record of the cancel comes before the cleanup")
 	require.True(t, scenarioIsAnnotated(getTestNode(ctx, t, node)))
@@ -270,8 +271,8 @@ func TestNodeStoreLoop_LostNodePatchReply_AppliesOnce(t *testing.T) {
 
 			node := scenarioNode(t, "crash-reply")
 			rules := sessionActionsTestConfig(true)
-			patches := &scenarioFaults{path: scenarioNodePath(node)}
-			s := startNodeStore(t, nodeStoreOptions{TomlConfig: rules, Wrap: patches.wrap})
+			patches := &testutils.Faults{Method: http.MethodPatch, Path: scenarioNodePath(node)}
+			s := startNodeStore(t, nodeStoreOptions{TomlConfig: rules, Faults: []*testutils.Faults{patches}})
 
 			if tt.before != "" {
 				s.apply(t, scenarioUnhealthy(node, scenarioCheck(tt.before), scenarioGPU("0")))
@@ -279,7 +280,7 @@ func TestNodeStoreLoop_LostNodePatchReply_AppliesOnce(t *testing.T) {
 					eventuallyTimeout, eventuallyPollInterval, "the first fault starts the session")
 			}
 
-			patches.drop.Store(1)
+			patches.Drop.Store(1)
 			s.apply(t, scenarioUnhealthy(node, scenarioCheck("NicFault"), scenarioGPU("1")))
 
 			require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
@@ -287,7 +288,7 @@ func TestNodeStoreLoop_LostNodePatchReply_AppliesOnce(t *testing.T) {
 			require.Eventually(t, scenarioNodeIs(node, func(n *corev1.Node) bool {
 				return n.Spec.Unschedulable && nodeHasTaint(n, scenarioNICTaint.Key)
 			}), eventuallyTimeout, eventuallyPollInterval, "the update with the lost reply applies the NIC fault")
-			require.Zero(t, patches.drop.Load(), "the reply of the Node update is lost")
+			require.Zero(t, patches.Drop.Load(), "the reply of the Node update is lost")
 			require.Eventually(t, func() bool {
 				return getGaugeVecValue(t, metrics.CurrentQuarantinedNodes, node) == 1
 			}, eventuallyTimeout, eventuallyPollInterval, "the gauge counts the node before a restart sets it again")
