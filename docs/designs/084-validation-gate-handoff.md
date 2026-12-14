@@ -60,7 +60,11 @@ Request creation is too early: Kubernetes can store B before LM sees it. Waiting
 
 ## Consequences and verification
 
-A delayed LM keeps the node gated longer. An LM that does not understand the marker can still register B, but may fail A on the retained annotation. For each label being migrated, configure LM to remove it before FQ starts retaining it.
+A delayed LM keeps the node gated longer.
+
+**Rolling upgrades.** Complete the rollout of an LM version that understands the pending handoff marker before upgrading FQ, even if no rule labels are being migrated. An older LM can still register B, but may treat the retained `quarantineHealthEvent` as an active fault and fail a running request A.
+
+**Optional label migration.** For each label being migrated, configure LM to remove it before FQ starts retaining it.
 
 **Negative: downgrade during handoff.** An older FQ may never clear the retained `quarantineHealthEvent`, leaving the node cordoned. An operator must verify that the recorded fault has recovered, no newer fault is present and LM has taken over the matching request before manually removing the stale annotation. Condition the patch on the verified Node version. Leave the cordon, taints and labels for normal release. If ownership or recovery is uncertain, keep the node isolated. An older LM may also leave handed-off labels behind, so verify their removal before downgrading LM.
 
