@@ -104,8 +104,8 @@ func TestBind_SupportedConstructs_RenderMongoAndSQL(t *testing.T) {
 			name:   "first entity value equals the trigger's",
 			filter: `e.entity('NVLINK') == event.entity('NVLINK')`,
 			mongo: `{"$expr":{"$eq":[{"$arrayElemAt":[{"$map":{"in":"$$this.entityvalue","input":{"$filter":{"cond":` +
-				`{"$eq":["$$this.entitytype","NVLINK"]},"input":{"$ifNull":["$healthevent.entitiesimpacted",[]]}}}}},0]},"3"]}}`,
-			sql: "COALESCE((SELECT x->>'entityValue' FROM jsonb_array_elements(" + ents + ") WITH ORDINALITY AS t(x, i) " +
+				`{"$eq":["$$this.entitytype",{"$literal":"NVLINK"}]},"input":{"$ifNull":["$healthevent.entitiesimpacted",[]]}}}}},0]},{"$literal":"3"}]}}`,
+			sql: "COALESCE((SELECT COALESCE(x->>'entityValue', '') FROM jsonb_array_elements(" + ents + ") WITH ORDINALITY AS t(x, i) " +
 				"WHERE x->>'entityType' = $1 ORDER BY i LIMIT 1) = $2, false)",
 			args: []any{"NVLINK", "3"},
 		},
@@ -113,8 +113,8 @@ func TestBind_SupportedConstructs_RenderMongoAndSQL(t *testing.T) {
 			name:   "last register value in a list",
 			filter: `e.register('REG2') in ['01', '10']`,
 			mongo: `{"$expr":{"$in":[{"$arrayElemAt":[{"$map":{"in":"$$this.entityvalue","input":{"$filter":{"cond":` +
-				`{"$eq":["$$this.entitytype","REG2"]},"input":{"$ifNull":["$healthevent.entitiesimpacted",[]]}}}}},-1]},["01","10"]]}}`,
-			sql: "COALESCE((SELECT x->>'entityValue' FROM jsonb_array_elements(" + ents + ") WITH ORDINALITY AS t(x, i) " +
+				`{"$eq":["$$this.entitytype",{"$literal":"REG2"}]},"input":{"$ifNull":["$healthevent.entitiesimpacted",[]]}}}}},-1]},{"$literal":["01","10"]}]}}`,
+			sql: "COALESCE((SELECT COALESCE(x->>'entityValue', '') FROM jsonb_array_elements(" + ents + ") WITH ORDINALITY AS t(x, i) " +
 				"WHERE x->>'entityType' = $1 ORDER BY i DESC LIMIT 1) IN ($2, $3), false)",
 			args: []any{"REG2", "01", "10"},
 		},
@@ -122,12 +122,12 @@ func TestBind_SupportedConstructs_RenderMongoAndSQL(t *testing.T) {
 			name:   "all() over a list literal unrolls",
 			filter: `['REG1', 'REG3'].all(r, e.register(r) == '00')`,
 			mongo: `{"$and":[{"$expr":{"$eq":[{"$arrayElemAt":[{"$map":{"in":"$$this.entityvalue","input":{"$filter":{"cond":` +
-				`{"$eq":["$$this.entitytype","REG1"]},"input":{"$ifNull":["$healthevent.entitiesimpacted",[]]}}}}},-1]},"00"]}},` +
+				`{"$eq":["$$this.entitytype",{"$literal":"REG1"}]},"input":{"$ifNull":["$healthevent.entitiesimpacted",[]]}}}}},-1]},{"$literal":"00"}]}},` +
 				`{"$expr":{"$eq":[{"$arrayElemAt":[{"$map":{"in":"$$this.entityvalue","input":{"$filter":{"cond":` +
-				`{"$eq":["$$this.entitytype","REG3"]},"input":{"$ifNull":["$healthevent.entitiesimpacted",[]]}}}}},-1]},"00"]}}]}`,
-			sql: "(COALESCE((SELECT x->>'entityValue' FROM jsonb_array_elements(" + ents + ") WITH ORDINALITY AS t(x, i) " +
+				`{"$eq":["$$this.entitytype",{"$literal":"REG3"}]},"input":{"$ifNull":["$healthevent.entitiesimpacted",[]]}}}}},-1]},{"$literal":"00"}]}}]}`,
+			sql: "(COALESCE((SELECT COALESCE(x->>'entityValue', '') FROM jsonb_array_elements(" + ents + ") WITH ORDINALITY AS t(x, i) " +
 				"WHERE x->>'entityType' = $1 ORDER BY i DESC LIMIT 1) = $2, false)) AND " +
-				"(COALESCE((SELECT x->>'entityValue' FROM jsonb_array_elements(" + ents + ") WITH ORDINALITY AS t(x, i) " +
+				"(COALESCE((SELECT COALESCE(x->>'entityValue', '') FROM jsonb_array_elements(" + ents + ") WITH ORDINALITY AS t(x, i) " +
 				"WHERE x->>'entityType' = $3 ORDER BY i DESC LIMIT 1) = $4, false))",
 			args: []any{"REG1", "00", "REG3", "00"},
 		},
@@ -141,7 +141,7 @@ func TestBind_SupportedConstructs_RenderMongoAndSQL(t *testing.T) {
 		{
 			name:   "an entity type is missing",
 			filter: `e.entity('NVLINK') == null`,
-			mongo: `{"$expr":{"$eq":[{"$size":{"$filter":{"cond":{"$eq":["$$this.entitytype","NVLINK"]},` +
+			mongo: `{"$expr":{"$eq":[{"$size":{"$filter":{"cond":{"$eq":["$$this.entitytype",{"$literal":"NVLINK"}]},` +
 				`"input":{"$ifNull":["$healthevent.entitiesimpacted",[]]}}}},0]}}`,
 			sql:  "NOT EXISTS (SELECT 1 FROM jsonb_array_elements(" + ents + ") AS t(x) WHERE x->>'entityType' = $1)",
 			args: []any{"NVLINK"},
@@ -208,7 +208,7 @@ func TestBind_SupportedConstructs_RenderMongoAndSQL(t *testing.T) {
 		{
 			name:   "an entity type is present",
 			filter: `e.entity('NVLINK') != null`,
-			mongo: `{"$nor":[{"$expr":{"$eq":[{"$size":{"$filter":{"cond":{"$eq":["$$this.entitytype","NVLINK"]},` +
+			mongo: `{"$nor":[{"$expr":{"$eq":[{"$size":{"$filter":{"cond":{"$eq":["$$this.entitytype",{"$literal":"NVLINK"}]},` +
 				`"input":{"$ifNull":["$healthevent.entitiesimpacted",[]]}}}},0]}}]}`,
 			sql:  "NOT (NOT EXISTS (SELECT 1 FROM jsonb_array_elements(" + ents + ") AS t(x) WHERE x->>'entityType' = $1))",
 			args: []any{"NVLINK"},
@@ -307,6 +307,72 @@ func TestBind_NullFromTheTrigger_EqualsNothing(t *testing.T) {
 	}
 }
 
+func TestBind_NullLiteralOnTheTrigger_TestsForAMissingValue(t *testing.T) {
+	tests := []struct {
+		name, filter string
+		trigger      *protos.HealthEvent
+		want         string
+	}{
+		{"a missing error code equals null", `event.errorCode[0] == null && e.isFatal`, &protos.HealthEvent{}, "COND"},
+		{"a present error code does not equal null", `event.errorCode[0] == null && e.isFatal`, xid74Trigger(), "FALSE"},
+		{"null on the left", `null != event.entity('PCI') || e.isFatal`, &protos.HealthEvent{}, "COND"},
+		{"a present entity is not null", `null != event.entity('NVLINK') || e.isFatal`, xid74Trigger(), "TRUE"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, sql, _ := bindFilter(t, tc.filter, tc.trigger)
+
+			if tc.want == "COND" {
+				assert.Equal(t, "COALESCE(document->'healthevent'->>'isFatal', 'false') = $1", sql)
+			} else {
+				assert.Equal(t, tc.want, sql)
+			}
+		})
+	}
+}
+
+func TestBind_UnknownTriggerEnumValue_ComparesAsItsNumber(t *testing.T) {
+	trigger := &protos.HealthEvent{ProcessingStrategy: protos.ProcessingStrategy(99)}
+
+	mongo, sql, args := bindFilter(t, `e.processingStrategy == event.processingStrategy`, trigger)
+
+	assert.JSONEq(t, `{"healthevent.processingstrategy":99}`, mongo)
+	assert.Equal(t, "COALESCE(document->'healthevent'->>'processingStrategy', '0') = $1", sql)
+	assert.Equal(t, []any{"99"}, args)
+}
+
+func TestBind_DollarValues_StayLiteralInMongo(t *testing.T) {
+	trigger := &protos.HealthEvent{EntitiesImpacted: []*protos.Entity{{EntityType: "LABEL", EntityValue: "$label"}}}
+
+	mongo, _, _ := bindFilter(t, `e.entity('LABEL') == event.entity('LABEL')`, trigger)
+
+	assert.Contains(t, mongo, `{"$literal":"$label"}`)
+	assert.Contains(t, mongo, `{"$literal":"LABEL"}`)
+}
+
+func TestBind_EmptyEntityValue_MatchesAnOmittedValueInSQL(t *testing.T) {
+	_, sql, args := bindFilter(t, `'' in e.entities('LABEL') || 'a' in e.entities('LABEL')`, xid74Trigger())
+
+	assert.Equal(t, "(EXISTS (SELECT 1 FROM jsonb_array_elements("+ents+") AS t(x) "+
+		"WHERE x->>'entityType' = $1 AND COALESCE(x->>'entityValue', '') = $2)) OR "+
+		"(COALESCE(document->'healthevent'->'entitiesImpacted' @> jsonb_build_array(jsonb_build_object("+
+		"'entityType', $3::text, 'entityValue', $4::text)), false))", sql)
+	assert.Equal(t, []any{"LABEL", "", "LABEL", "a"}, args)
+}
+
+func TestCompile_NestedMacros_UseTheCheckedBody(t *testing.T) {
+	mongo, sql, args := bindFilter(t,
+		`['31', '45'].all(x, e.errorCode.exists(c, c == x)) && `+
+			`['GPU_UUID'].all(t, sets.intersects(e.entities('GPU_UUID'), event.entities('GPU_UUID')))`,
+		xid74Trigger())
+
+	assert.JSONEq(t, `{"$and":[{"healthevent.errorcode":"31"},{"healthevent.errorcode":"45"}],`+
+		`"healthevent.entitiesimpacted":{"$elemMatch":{"entitytype":"GPU_UUID","entityvalue":"GPU-A"}}}`, mongo)
+	assert.Len(t, args, 4)
+	assert.Contains(t, sql, "@> jsonb_build_array($1::text)")
+}
+
 func TestCompile_UnsupportedConstructs_FailAtLoad(t *testing.T) {
 	tests := []struct {
 		name, filter, wantErr string
@@ -339,6 +405,11 @@ func TestCompile_UnsupportedConstructs_FailAtLoad(t *testing.T) {
 		{"a map literal", `e.agent == {'a': 'b'}`, "a map"},
 		{"in a trigger scalar", `'a' in event.agent`, "the right side must be a list"},
 		{"comparing lists", `event.entities('GPU_UUID') == ['a']`, "comparing lists"},
+		{"a trigger boolean in a list", `event.isFatal in ['true']`, "the left side must be a string"},
+		{"a presence test on the trigger", `has(event.isFatal)`, "has(event.isFatal)"},
+		{"a presence test on e", `has(e.agent)`, "has(e.agent)"},
+		{"exists_one", `e.errorCode.exists_one(c, c == '31')`, "macro exists_one"},
+		{"all() over an empty list", `[].all(x, e.message == 'x')`, "empty list"},
 	}
 
 	for _, tc := range tests {

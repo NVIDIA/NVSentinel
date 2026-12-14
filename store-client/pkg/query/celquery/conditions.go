@@ -125,13 +125,18 @@ func mongoStatusBool(f *storedField, want bool) map[string]any {
 	return map[string]any{opNor: []any{set}}
 }
 
+// mongoEntityIn wraps the values in $literal, so that a value that starts with $ is not read as a field path.
 func mongoEntityIn(f *storedField, values []any) map[string]any {
 	value := mongoEntityValue(f)
 	if len(values) == 1 {
-		return map[string]any{opExpr: map[string]any{opEq: []any{value, values[0]}}}
+		return map[string]any{opExpr: map[string]any{opEq: []any{value, mongoLiteral(values[0])}}}
 	}
 
-	return map[string]any{opExpr: map[string]any{opIn: []any{value, values}}}
+	return map[string]any{opExpr: map[string]any{opIn: []any{value, mongoLiteral(values)}}}
+}
+
+func mongoLiteral(v any) map[string]any {
+	return map[string]any{"$literal": v}
 }
 
 func mongoIn(path string, values []any) map[string]any {
@@ -159,7 +164,7 @@ func mongoEntityValue(f *storedField) map[string]any {
 func mongoEntitiesOfType(entityType string) map[string]any {
 	return map[string]any{"$filter": map[string]any{
 		"input": map[string]any{"$ifNull": []any{"$" + mgEntities, []any{}}},
-		"cond":  map[string]any{opEq: []any{"$$this.entitytype", entityType}},
+		"cond":  map[string]any{opEq: []any{"$$this.entitytype", mongoLiteral(entityType)}},
 	}}
 }
 
@@ -213,14 +218,15 @@ const sqlEntities = "CASE WHEN jsonb_typeof(" + pgEntities + ") = 'array' THEN "
 	" ELSE '[]'::jsonb END"
 
 // sqlEntityValue is the SQL expression of the first value of an entity type, or the last value of a register.
-// It is NULL when the event has no such entity. The entity type is parameter paramNum.
+// It is NULL when the event has no such entity. The writer omits an empty entityValue, which reads as an empty
+// string. The entity type is parameter paramNum.
 func sqlEntityValue(f *storedField, paramNum int) (string, any) {
 	order := "i"
 	if f.kind == kindRegisterLast {
 		order = "i DESC"
 	}
 
-	return fmt.Sprintf("(SELECT x->>'entityValue' FROM jsonb_array_elements(%s) WITH ORDINALITY AS t(x, i) "+
+	return fmt.Sprintf("(SELECT COALESCE(x->>'entityValue', '') FROM jsonb_array_elements(%s) WITH ORDINALITY AS t(x, i) "+
 		"WHERE x->>'entityType' = $%d ORDER BY %s LIMIT 1)", sqlEntities, paramNum, order), f.entityType
 }
 
@@ -303,15 +309,21 @@ func (c entityCondition) ToMongo() map[string]any {
 	}}}
 }
 
-// ToSQL uses JSONB containment, which the GIN index on the document can serve.
+// ToSQL uses JSONB containment, which the GIN index on the document can serve. The writer omits an empty
+// entityValue, so an empty value has no containment form and reads the entities instead.
 func (c entityCondition) ToSQL(paramNum int) (string, []any, int) {
 	parts := make([]string, len(c.values))
 	args := make([]any, 0, 2*len(c.values))
 
 	for i, v := range c.values {
 		p := paramNum + 2*i
-		parts[i] = fmt.Sprintf("COALESCE(%s @> jsonb_build_array(jsonb_build_object("+
-			"'entityType', $%d::text, 'entityValue', $%d::text)), false)", pgEntities, p, p+1)
+		if v == "" {
+			parts[i] = fmt.Sprintf("EXISTS (SELECT 1 FROM jsonb_array_elements(%s) AS t(x) "+
+				"WHERE x->>'entityType' = $%d AND COALESCE(x->>'entityValue', '') = $%d)", sqlEntities, p, p+1)
+		} else {
+			parts[i] = fmt.Sprintf("COALESCE(%s @> jsonb_build_array(jsonb_build_object("+
+				"'entityType', $%d::text, 'entityValue', $%d::text)), false)", pgEntities, p, p+1)
+		}
 
 		args = append(args, c.entityType, v)
 	}

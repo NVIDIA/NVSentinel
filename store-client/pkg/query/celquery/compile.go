@@ -18,6 +18,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strconv"
 
 	"cel.dev/cel-go/common/ast"
 	"cel.dev/cel-go/common/operators"
@@ -318,16 +319,26 @@ func (c *compiler) in(l, r operand) (node, error) {
 	case r.kind != valList:
 		return nil, unsupported("%s in %s; the right side must be a list", l.text, r.text)
 	case !l.stored():
-		return func(trigger *protos.HealthEvent) bound {
-			v, list := l.value(trigger), r.value(trigger).([]string)
-
-			return bound{value: v != nil && slices.Contains(list, v.(string))}
-		}, nil
+		return constantIn(l, r)
 	case l.field == nil:
 		return nil, unsupported("%s in a list", l.text)
 	}
 
 	return inList(l.field, r)
+}
+
+// constantIn compiles l in r where neither side reads e, so the trigger decides it.
+func constantIn(l, r operand) (node, error) {
+	if l.kind != valString && l.kind != valEnum {
+		return nil, unsupported("%s in %s; the left side must be a string", l.text, r.text)
+	}
+
+	return func(trigger *protos.HealthEvent) bound {
+		v, ok := l.value(trigger).(string)
+		list, _ := r.value(trigger).([]string)
+
+		return bound{value: ok && slices.Contains(list, v)}
+	}, nil
 }
 
 // inStoredList compiles `v in e.entities(T)` and `v in e.errorCode` for a constant v.
@@ -398,10 +409,19 @@ func (c *compiler) intersects(l, r operand) (node, error) {
 	}), nil
 }
 
-// constantCompare compiles l == r where neither side reads e, so the trigger decides it.
+// constantCompare compiles l == r where neither side reads e, so the trigger decides it. A comparison with the
+// null literal tests for a missing value; otherwise a null equals nothing.
 func constantCompare(l, r operand) (node, error) {
 	if l.kind == valList || r.kind == valList {
 		return nil, unsupported("comparing lists: %s == %s", l.text, r.text)
+	}
+
+	if l.kind == valNull {
+		l, r = r, l
+	}
+
+	if r.kind == valNull {
+		return func(trigger *protos.HealthEvent) bound { return bound{value: l.value(trigger) == nil} }, nil
 	}
 
 	return func(trigger *protos.HealthEvent) bound {
@@ -463,12 +483,20 @@ func checkEnumList(f *storedField, r operand) error {
 	return nil
 }
 
-// storedValue converts a constant to the value that the datastore holds for the field.
+// storedValue converts a constant to the value that the datastore holds for the field. An enum value of the
+// trigger that this build does not know reads as its number, as the generated String method gives it.
 func storedValue(f *storedField, v any) any {
-	if f.kind == kindEnum {
-		if name, ok := v.(string); ok {
-			return f.enum[name]
-		}
+	name, ok := v.(string)
+	if f.kind != kindEnum || !ok {
+		return v
+	}
+
+	if n, known := f.enum[name]; known {
+		return n
+	}
+
+	if n, err := strconv.ParseInt(name, 10, 32); err == nil {
+		return int32(n)
 	}
 
 	return v

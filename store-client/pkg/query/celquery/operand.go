@@ -79,6 +79,10 @@ func (c *compiler) selectOperand(e ast.Expr) (operand, error) {
 	sel := e.AsSelect()
 	name, base := sel.FieldName(), sel.Operand()
 
+	if sel.IsTestOnly() {
+		return operand{}, unsupported("has(%s)", describe(e))
+	}
+
 	switch {
 	case isStatusOfStored(base) && name == "faultRemediated":
 		return operand{field: statusFaultRemediated, text: "e.status.faultRemediated"}, nil
@@ -238,32 +242,37 @@ func (c *compiler) indexOperand(call ast.CallExpr) (operand, error) {
 	return operand{}, unsupported("index of %s", describe(list))
 }
 
-// macro compiles all() over a list literal, unrolled, and e.errorCode.exists(c, …).
+// macro compiles all() over a list literal, unrolled, and e.errorCode.exists(c, …). The tracked macro call
+// names the macro; the checked comprehension gives the range and the body, which hold nested macros and the
+// names that the checker resolves, such as sets.intersects.
 func (c *compiler) macro(e ast.Expr) (node, error) {
 	call, ok := c.info.GetMacroCall(e.ID())
 	if !ok || call.Kind() != ast.CallKind {
 		return nil, unsupported("a comprehension")
 	}
 
-	m := call.AsCall()
-	args := m.Args()
+	fn := call.AsCall().FunctionName()
+	comp := e.AsComprehension()
 
-	if len(args) != 2 || args[0].Kind() != ast.IdentKind {
-		return nil, unsupported("macro %s", m.FunctionName())
+	step := comp.LoopStep()
+	if step.Kind() != ast.CallKind || len(step.AsCall().Args()) != 2 || !isIdent(step.AsCall().Args()[0], comp.AccuVar()) {
+		return nil, unsupported("macro %s", fn)
 	}
 
-	iterVar, body := args[0].AsIdent(), args[1]
+	op, body := step.AsCall().FunctionName(), step.AsCall().Args()[1]
 
-	switch m.FunctionName() {
-	case "all":
-		return c.unrollAll(m.Target(), iterVar, body)
-	case "exists":
-		return c.errorCodeExists(m.Target(), iterVar, body)
+	switch {
+	case fn == "all" && op == operators.LogicalAnd:
+		return c.unrollAll(comp.IterRange(), comp.IterVar(), body)
+	case fn == "exists" && op == operators.LogicalOr:
+		return c.errorCodeExists(comp.IterRange(), comp.IterVar(), body)
 	}
 
-	return nil, unsupported("macro %s", m.FunctionName())
+	return nil, unsupported("macro %s", fn)
 }
 
+// unrollAll compiles the body once for each element of the list. An empty list is rejected: its all() is always
+// true, and its body would go unchecked.
 func (c *compiler) unrollAll(target ast.Expr, iterVar string, body ast.Expr) (node, error) {
 	if target.Kind() != ast.ListKind {
 		return nil, unsupported("all() over %s; use a list literal", describe(target))
@@ -280,9 +289,14 @@ func (c *compiler) unrollAll(target ast.Expr, iterVar string, body ast.Expr) (no
 
 	defer delete(c.vars, iterVar)
 
+	values := list.value(nil).([]string)
+	if len(values) == 0 {
+		return nil, unsupported("all() over an empty list")
+	}
+
 	var parts []node
 
-	for _, v := range list.value(nil).([]string) {
+	for _, v := range values {
 		c.vars[iterVar] = v
 
 		part, err := c.condition(body)
