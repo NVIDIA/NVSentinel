@@ -161,6 +161,7 @@ config:
       # AWS/Azure/OCI: Typically 25m (includes 5min cooldown period)
       # GCP: Can be shorter as operation status is tracked directly
       # Akamai (LKE): About 3m for a GPU node in testing
+      # Verda (Instant Cluster): About 8m for a GPU VM in testing
       # kind/kwok: Can be much shorter for testing (5m)
       timeout: "25m"
       # Manual mode for this controller alone. Inherits config.manualMode when not set,
