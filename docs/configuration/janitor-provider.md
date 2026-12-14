@@ -93,7 +93,7 @@ List of accepted token audiences. This list must include the value of `janitor.c
 ```yaml
 janitor-provider:
   csp:
-    provider: "kind"  # Options: kind, aws, gcp, azure, oci, nebius, lambda, akamai, generic, label
+    provider: "kind"  # Options: kind, aws, gcp, azure, oci, nebius, lambda, akamai, verda, generic, label
 ```
 
 Only one provider is active at a time. `kind` is for development only. It simulates reboots and does not contact a cloud API.
@@ -473,6 +473,63 @@ A restricted identity that Akamai limits by permission needs these permissions:
 The pod reads the token from its environment when it starts. Thus, after you rotate the Secret, restart the janitor-provider pods, for example with `kubectl rollout restart deployment/janitor-provider -n nvsentinel`.
 
 The CSP Health Monitor reads the same variable, but it only lists maintenance events. Thus, give the CSP Health Monitor its own read-only token. Do not share this token with it.
+
+## Verda
+
+The `verda` provider restarts the VM of a Verda Cloud Instant Cluster node through the Verda Cloud Public API. The API has no restart action for cluster nodes. Thus, a reboot has these steps:
+
+1. The provider sends `force_shutdown` to the VM of the node. If the VM is already `offline`, the provider does not send it.
+2. While the Janitor polls the node, the provider sends `force_shutdown` and then `boot` when the VM is `offline`. A `boot` alone does not start a VM whose last start failed. If the VM is still `offline` 5 minutes later, the provider sends the two actions again.
+3. The provider reports the reboot as complete when the VM is `running` and the kubelet reports a new `bootID`.
+
+The provider does not support terminate.
+
+The provider returns `Unavailable` for these Cloud API errors, and the Janitor tries again:
+
+- The Cloud API is unreachable.
+- The Cloud API limits the request rate (HTTP 429).
+- The Cloud API answers with a server error (HTTP 5xx).
+- The state of the VM does not allow the action (HTTP 409).
+
+The provider does not send `force_shutdown` to a running VM after the deadline of the reboot attempt.
+
+If a reboot attempt fails after the stop, the VM can stay `offline`. To bring the node back, start the VM in the Verda Cloud console. A new RebootNode for the node also boots an `offline` VM.
+
+The provider finds the VM of a node through `status.nodeInfo.systemUUID`. On Verda Cloud, this field is the VM ID. The kubelet reports this field, so the provider trusts the kubelets of the cluster. Before the provider stops a VM, it checks that the VM is a node of the configured cluster.
+
+The provider keeps the time of its last `boot` request in memory. Thus, run one janitor-provider replica. One replica is the default.
+
+Use the Cloud API credentials of the project that owns the cluster. The credentials are a client ID and a client secret.
+
+**Warning:** Cloud API credentials belong to the team member who created them, not to the project. If that member leaves the project, Verda Cloud deletes the credentials. Then reboots fail until you replace the credentials.
+
+To create the credentials, open the **Credentials** page of the Verda Cloud console. Under **Cloud API credentials**, click **+ Create**.
+
+```yaml
+global:
+  janitor:
+    enabled: true
+  janitorProvider:
+    enabled: true
+
+janitor-provider:
+  csp:
+    provider: "verda"
+    verda:
+      clusterId: "<cluster UUID>"
+      credentialsSecretRef:
+        name: "verda-api-credentials"
+```
+
+### clusterId
+
+Required. The UUID of the Instant Cluster that runs NVSentinel. `GET /v1/clusters` returns it. The chart passes it as `VERDA_CLUSTER_ID`. If it is not set, the install fails.
+
+### credentialsSecretRef
+
+Secret that holds the client ID and the client secret. The chart injects them as `VERDA_CLIENT_ID` and `VERDA_CLIENT_SECRET`. If `csp.provider` is `verda`, `name` is required, and the install fails without it. `clientIdKey` defaults to `client_id`, and `clientSecretKey` defaults to `client_secret`.
+
+The pod reads the credentials from its environment when it starts. Thus, after you rotate the Secret, restart the janitor-provider pods, for example with `kubectl rollout restart deployment/janitor-provider -n nvsentinel`.
 
 ## Generic / Bare-Metal
 
