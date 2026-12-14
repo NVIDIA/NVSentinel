@@ -31,6 +31,7 @@ type NodeAnnotationManagerInterface interface {
 	GetRemediationState(ctx context.Context, nodeName string) (*RemediationStateAnnotation, *corev1.Node, error)
 	UpdateRemediationState(ctx context.Context, nodeName string, group string, crName string, actionName string) error
 	RecordRemediationAttempt(ctx context.Context, nodeName string, group string) (int, error)
+	ReleaseRemediationAttempt(ctx context.Context, nodeName string, group string) error
 	ClearRemediationState(ctx context.Context, nodeName string) error
 	KeepAttemptsForValidation(ctx context.Context, nodeName string) error
 	PrepareRemediationAttempt(ctx context.Context, nodeName string) (*RemediationStateAnnotation, error)
