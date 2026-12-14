@@ -1441,8 +1441,9 @@ func compactMessageField(msg string, maxLen int) string {
 //  2. If compacted messages still exceed the limit, shrink every entry to its identity (ErrorCode
 //     and entity tokens with a shortened GPU_UUID, no diagnostic text) so that each fault keeps
 //     the tokens a recovery event matches on.
-//  3. If the shrunk messages still exceed the limit, truncate the last entry at the byte level
-//     to fill the remaining space.
+//  3. If the shrunk messages still exceed the limit, keep only the entries that fit whole and
+//     report the dropped ones with the truncation suffix. A partial entry is written only when
+//     no entry fits at all, so that a single oversized entry still carries content.
 func (r *K8sConnector) truncateNodeConditionMessage(messages []string) string {
 	maxLen := int(r.config.MaxNodeConditionMessageLength)
 
@@ -1470,41 +1471,52 @@ func (r *K8sConnector) truncateNodeConditionMessage(messages []string) string {
 		messages = shortened
 	}
 
-	// Tier 3: build the result, truncating at byte level if the messages still don't fit.
-	var result strings.Builder
+	// Tier 3: either every entry fits or entries have to be dropped.
+	if totalMessageLength(messages) <= maxLen {
+		return strings.Join(messages, ";") + ";"
+	}
 
-	truncated := false
+	// Entries are being dropped, so the truncation suffix follows the trailing ";"
+	// and both need room.
+	budget := maxLen - 1 - len(truncationSuffix)
+
+	kept := make([]string, 0, len(messages))
+	length := 0
 
 	for i, msg := range messages {
-		separator := ""
+		separator := 0
 		if i > 0 {
-			separator = ";"
+			separator = 1 // ";"
 		}
 
-		// +1 accounts for the trailing semicolon that is always appended after the loop
-		if result.Len()+len(separator)+len(msg)+1 > maxLen {
-			available := maxLen - result.Len() - len(separator) - 1 - len(truncationSuffix)
-			if available > 0 {
-				result.WriteString(separator)
-				result.WriteString(msg[:available])
-			}
-
-			truncated = true
-
+		if length+separator+len(msg) > budget {
 			break
 		}
 
-		result.WriteString(separator)
-		result.WriteString(msg)
+		length += separator + len(msg)
+
+		kept = append(kept, msg)
 	}
 
-	result.WriteString(";")
-
-	if truncated {
-		result.WriteString(truncationSuffix)
+	// Entries are dropped whole. A byte-level cut leaves a fragment carrying no
+	// ErrorCode and no entity token: parseMessages reads it back as an entry,
+	// entitiesMatchMessage can never match it because it matches on those tokens,
+	// and the condition stays True after every fault has recovered. The truncation
+	// suffix reports that entries were dropped, so the condition still cannot clear
+	// while a dropped fault may be active.
+	if len(kept) > 0 {
+		return strings.Join(kept, ";") + ";" + truncationSuffix
 	}
 
-	return result.String()
+	// Nothing fits whole. A single oversized entry keeps the byte-level cut so the
+	// message still carries content instead of an empty ";...". The fragment is
+	// unmatchable for the same reason as above, which is why this is the last
+	// resort and not the general case.
+	if budget > 0 {
+		return messages[0][:budget] + ";" + truncationSuffix
+	}
+
+	return ";" + truncationSuffix
 }
 
 // retryKubernetesAPIWrite preserves client-go's short retry policy while honoring

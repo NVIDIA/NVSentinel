@@ -17,6 +17,7 @@ package kubernetes
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -237,4 +238,95 @@ func TestProcessNodeCondition_ClearsAfterAllGPUsRecoverWhenTruncated(t *testing.
 			assert.Equal(t, NoHealthFailureMsg, condition.Message)
 		})
 	}
+}
+
+// A GB200 NVL72 node raises three error codes on each of its four GPUs during an
+// NVSwitch reset, so one watch aggregates twelve entries. Twelve entries do not
+// fit in the limit even after they are shrunk to their identity, which is the
+// case tier 3 has to drop entries for. Every stored entry must still be one a
+// recovery event can match: a byte-level fragment carries no ErrorCode and no
+// entity token, so it would never be removed and the condition would stay True
+// after every fault had recovered.
+func TestTruncateConditionMessage_DropsWholeEntriesWhenShrunkEntriesOverflow(t *testing.T) {
+	connector := &K8sConnector{config: K8sConnectorConfig{MaxNodeConditionMessageLength: 1024, CompactedHealthEventMsgLen: 72}}
+
+	codes := []string{"DCGM_FR_FIELD_VIOLATION", "DCGM_FR_NVLINK_DOWN", "DCGM_FR_FABRIC_PROBE_STATE"}
+
+	var messages []string
+
+	for _, code := range codes {
+		for i := range 4 {
+			messages = append(messages, strings.TrimSuffix(
+				connector.constructHealthEventMessage(
+					gpuFaultEvent("GpuNvlinkWatch", code, protos.RecommendedAction_RESTART_VM, i, int64(i))), ";"))
+		}
+	}
+
+	require.Len(t, messages, 12)
+
+	result := connector.truncateNodeConditionMessage(messages)
+	require.LessOrEqual(t, len(result), 1024, "result must respect the limit: %q", result)
+	require.Contains(t, result, truncationSuffix, "dropped entries must be reported: %q", result)
+
+	stored := parseMessages(result)
+	require.NotEmpty(t, stored, "at least one whole entry must survive: %q", result)
+	require.Less(t, len(stored), 12, "this case only exercises tier 3 if entries are dropped")
+
+	// Every stored entry other than the suffix marker must still be matchable, which
+	// is what lets a per-GPU recovery event remove it.
+	for _, entry := range stored {
+		if entry == truncationSuffix {
+			continue
+		}
+
+		assert.Contains(t, entry, "ErrorCode:", "stored entry must keep its ErrorCode: %q", entry)
+
+		entryCodes, entities, _ := extractMessageIdentity(entry)
+		assert.NotEmpty(t, entryCodes, "stored entry must parse an ErrorCode: %q", entry)
+		assert.NotEmpty(t, entities, "stored entry must keep an entity token: %q", entry)
+
+		assert.True(t, slices.ContainsFunc(messages, func(original string) bool {
+			return messagesMatchByIdentity(original, entry)
+		}), "stored entry must match one of the original faults: %q", entry)
+	}
+}
+
+// The condition must come back to False once every fault has recovered, even when
+// the message held more entries than fit and some had to be dropped.
+func TestProcessNodeCondition_ClearsAfterRecoveryWhenEntriesWereDropped(t *testing.T) {
+	connector := &K8sConnector{config: K8sConnectorConfig{MaxNodeConditionMessageLength: 1024, CompactedHealthEventMsgLen: 72}}
+
+	const check = "GpuNvlinkWatch"
+
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}}
+
+	codes := []string{"DCGM_FR_FIELD_VIOLATION", "DCGM_FR_NVLINK_DOWN", "DCGM_FR_FABRIC_PROBE_STATE"}
+
+	var faults []*protos.HealthEvent
+
+	ts := int64(1000)
+
+	for _, code := range codes {
+		for i := range 4 {
+			faults = append(faults, gpuFaultEvent(check, code, protos.RecommendedAction_RESTART_VM, i, ts))
+			ts++
+		}
+	}
+
+	connector.processNodeCondition(context.Background(), node, check, faults)
+	require.Len(t, node.Status.Conditions, 1)
+	require.Equal(t, corev1.ConditionTrue, node.Status.Conditions[0].Status)
+	require.LessOrEqual(t, len(node.Status.Conditions[0].Message), 1024)
+
+	var recoveries []*protos.HealthEvent
+	for i := range 4 {
+		recoveries = append(recoveries, gpuRecoveryEvent(check, i, 2000+int64(i)))
+	}
+
+	connector.processNodeCondition(context.Background(), node, check, recoveries)
+
+	condition := node.Status.Conditions[0]
+	assert.Equal(t, corev1.ConditionFalse, condition.Status,
+		"every GPU recovered but the condition kept message %q", condition.Message)
+	assert.Equal(t, NoHealthFailureMsg, condition.Message)
 }
