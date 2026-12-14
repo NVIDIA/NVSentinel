@@ -71,6 +71,10 @@ RETRYABLE_STATUS_CODES = frozenset(
         grpc.StatusCode.DEADLINE_EXCEEDED,
     }
 )
+# In Kubernetes mode, the platform connector writes a repeat of an open fault only when a consumer asks for it or the
+# event sets this key. The cache sends each fault one time until it clears. So each unhealthy event is the first report
+# of its fault since the fault last cleared or since the monitor started.
+FORCE_PUBLISH_METADATA: dict[str, str] = {"forcePublish": "true"}
 
 
 def _serialized_event_state(method: Callable[..., Any]) -> Callable[..., Any]:
@@ -858,7 +862,7 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                                     )
                                     recommended_action = platformconnector_pb2.RESTART_VM
 
-                                event_metadata = {}
+                                event_metadata = dict(FORCE_PUBLISH_METADATA)
                                 chassis_serial = self._metadata_reader.get_chassis_serial()
                                 if chassis_serial:
                                     event_metadata["chassis_serial"] = chassis_serial
@@ -1026,6 +1030,7 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                                     message=failure_details.message,
                                     recommendedAction=recommended_action,
                                     nodeName=self._node_name,
+                                    metadata=dict(FORCE_PUBLISH_METADATA),
                                     processingStrategy=switch_strategy,
                                 )
                             )
@@ -1507,7 +1512,7 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                     )
                     recommended_action = platformconnector_pb2.RESTART_BM
 
-                event_metadata = {}
+                event_metadata = dict(FORCE_PUBLISH_METADATA)
                 chassis_serial = self._metadata_reader.get_chassis_serial()
                 if chassis_serial:
                     event_metadata["chassis_serial"] = chassis_serial
@@ -1635,7 +1640,7 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                 f"DCGM probe {operation} unresponsive for {elapsed_seconds:.1f}s, "
                 f"sending {check_name} health event (mode={dcgm_mode})"
             )
-            event_metadata = {"probe_operation": operation, "dcgm_mode": dcgm_mode}
+            event_metadata = {"probe_operation": operation, "dcgm_mode": dcgm_mode, **FORCE_PUBLISH_METADATA}
             chassis_serial = self._metadata_reader.get_chassis_serial()
             if chassis_serial:
                 event_metadata["chassis_serial"] = chassis_serial
