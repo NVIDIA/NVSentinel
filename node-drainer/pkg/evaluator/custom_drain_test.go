@@ -346,11 +346,11 @@ func TestEvaluateEventWithDatabase_NodeMissingFromCache_CancelsOnlyADeletedNode(
 	}
 }
 
-// TestEvaluateEventWithDatabase_Quarantined_CancelsWithoutQuarantineAnnotation covers a
-// Quarantined event whose node was replaced by a new node of the same name. The new node has no
-// quarantine annotation. The cache can also miss the annotation of a new quarantine, so only the
+// TestEvaluateEventWithDatabase_CancelsWithoutQuarantineAnnotation covers a Quarantined or
+// AlreadyQuarantined event whose node was replaced by a new node of the same name. The new node has
+// no quarantine annotation. The cache can also miss the annotation of a new quarantine, so only the
 // API server decides, and it is read only when the cache shows no annotation.
-func TestEvaluateEventWithDatabase_Quarantined_CancelsWithoutQuarantineAnnotation(t *testing.T) {
+func TestEvaluateEventWithDatabase_CancelsWithoutQuarantineAnnotation(t *testing.T) {
 	const nodeName = "gpu-node"
 
 	replaced := labelledNode(nodeName, map[string]string{"pool": "quarantine-only"})
@@ -362,14 +362,15 @@ func TestEvaluateEventWithDatabase_Quarantined_CancelsWithoutQuarantineAnnotatio
 	}
 
 	for _, tt := range []struct {
-		name          string
-		cached        *v1.Node
-		live          *v1.Node
-		liveErr       error
-		stopRules     bool
-		decision      *protos.DrainDecision
-		want          DrainAction
-		wantLiveReads int
+		name               string
+		alreadyQuarantined bool
+		cached             *v1.Node
+		live               *v1.Node
+		liveErr            error
+		stopRules          bool
+		decision           *protos.DrainDecision
+		want               DrainAction
+		wantLiveReads      int
 	}{
 		{name: "replaced node", cached: replaced, want: ActionCancel, wantLiveReads: 1},
 		{name: "replaced node with a recorded drain", cached: replaced,
@@ -382,6 +383,10 @@ func TestEvaluateEventWithDatabase_Quarantined_CancelsWithoutQuarantineAnnotatio
 			want: ActionWait, wantLiveReads: 1},
 		{name: "another fault keeps the node quarantined", cached: otherFaultOpen, live: replaced,
 			want: ActionUpdateStatus},
+		{name: "AlreadyQuarantined event of a replaced node", alreadyQuarantined: true, cached: replaced,
+			want: ActionCancel, wantLiveReads: 1},
+		{name: "AlreadyQuarantined event with the cache behind a quarantine", alreadyQuarantined: true,
+			cached: replaced, live: quarantined, want: ActionWait, wantLiveReads: 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			nodes := &nodeSelectorInformers{nodes: map[string]*v1.Node{nodeName: tt.cached}, liveErr: tt.liveErr}
@@ -392,8 +397,12 @@ func TestEvaluateEventWithDatabase_Quarantined_CancelsWithoutQuarantineAnnotatio
 			evaluator := newPassNodeEvaluator(t, "replaced-node", tt.stopRules, nodes)
 			recorder := &decisionRecorder{}
 
-			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), eventWithDecision(nodeName, tt.decision),
-				nil, nil, recorder.record)
+			event := eventWithDecision(nodeName, tt.decision)
+			if tt.alreadyQuarantined {
+				event.HealthEventStatus.NodeQuarantined = string(model.AlreadyQuarantined)
+			}
+
+			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), event, nil, nil, recorder.record)
 			require.NoError(t, err)
 			require.Equal(t, tt.want, result.Action)
 			require.Equal(t, tt.wantLiveReads, nodes.liveReads)

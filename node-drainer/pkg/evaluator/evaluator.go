@@ -301,8 +301,8 @@ func (e *NodeDrainEvaluator) runsStopRules(healthEvent model.HealthEventWithStat
 // leaves it while another fault keeps the node quarantined, and its drain continues. So the check
 // is that the annotation exists, not that it names the event.
 //
-// fault-quarantine writes the annotation before it records Quarantined, so only the cache can
-// miss it for a Quarantined event. When the cache shows no node or no annotation, the API server
+// fault-quarantine writes the annotation before it records Quarantined or AlreadyQuarantined, so
+// only the cache can miss it. When the cache shows no node or no annotation, the API server
 // decides. A DrainRequest of the event names the node, and a plugin would drain the new one, so
 // the cancellation deletes the DrainRequest and ends the node's drain, as for a deleted node.
 //
@@ -313,15 +313,14 @@ func (e *NodeDrainEvaluator) runsStopRules(healthEvent model.HealthEventWithStat
 // a live read (newPassNode).
 func (e *NodeDrainEvaluator) cancelStaleQuarantine(ctx context.Context, statusStr string,
 	healthEvent model.HealthEventWithStatus, snapshot *passNode) *DrainActionResult {
-	startedQuarantine := statusStr == string(model.Quarantined)
-	if !startedQuarantine && statusStr != string(model.AlreadyQuarantined) {
+	if statusStr != string(model.Quarantined) && statusStr != string(model.AlreadyQuarantined) {
 		return nil
 	}
 
 	nodeName := healthEvent.HealthEvent.NodeName
 
 	node, err := snapshot.get()
-	if startedQuarantine && !snapshot.live && (err != nil || !hasQuarantineAnnotation(node)) {
+	if !snapshot.live && (err != nil || !hasQuarantineAnnotation(node)) {
 		node, err = e.liveNode(ctx, nodeName)
 	}
 
@@ -341,7 +340,7 @@ func (e *NodeDrainEvaluator) cancelStaleQuarantine(ctx context.Context, statusSt
 		"node", nodeName,
 		"nodeQuarantined", statusStr)
 
-	return &DrainActionResult{Action: ActionCancel, Status: model.Cancelled, NodeDeleted: startedQuarantine}
+	return &DrainActionResult{Action: ActionCancel, Status: model.Cancelled, NodeDeleted: true}
 }
 
 func hasQuarantineAnnotation(node *v1.Node) bool {
@@ -695,14 +694,12 @@ func (e *NodeDrainEvaluator) handleAlreadyQuarantined(ctx context.Context, statu
 		}
 	}
 
+	// cancelStaleQuarantine found the annotation, so a cache without it is behind the API server.
 	if !hasQuarantineAnnotation {
-		slog.InfoContext(ctx, "Cancelling stale AlreadyQuarantined event with no active quarantine annotation",
+		slog.InfoContext(ctx, "Node cache does not show the quarantine annotation yet, retrying",
 			"node", nodeName)
 
-		return &DrainActionResult{
-			Action: ActionCancel,
-			Status: model.Cancelled,
-		}
+		return &DrainActionResult{Action: ActionWait, WaitDelay: time.Minute}
 	}
 
 	if isDrained {

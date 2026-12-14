@@ -3152,7 +3152,7 @@ func (d *deletedNodeTest) crExists() bool {
 
 // newDeletedNodeTest creates a node with a running pod, makes its event create a DrainRequest, and
 // deletes the node. The node is then missing from the cache, and the API server reports it deleted.
-func newDeletedNodeTest(t *testing.T, nodeName string) *deletedNodeTest {
+func newDeletedNodeTest(t *testing.T, nodeName string, status model.Status) *deletedNodeTest {
 	t.Helper()
 
 	customDrainCfg := config.CustomDrainConfig{
@@ -3176,7 +3176,7 @@ func newDeletedNodeTest(t *testing.T, nodeName string) *deletedNodeTest {
 		setup:       setup,
 		customDrain: customDrainCfg,
 		nodeName:    nodeName,
-		event:       createHealthEvent(healthEventOptions{nodeName: nodeName, nodeQuarantined: model.Quarantined}),
+		event:       createHealthEvent(healthEventOptions{nodeName: nodeName, nodeQuarantined: status}),
 		gvr:         schema.GroupVersionResource{Group: "drain.example.com", Version: "v1alpha1", Resource: "drainrequests"},
 		crName:      customdrain.GenerateCRName(nodeName, nodeName+"-event"),
 	}
@@ -3206,18 +3206,21 @@ func newDeletedNodeTest(t *testing.T, nodeName string) *deletedNodeTest {
 
 // A node deleted while its custom drain runs cannot complete the DrainRequest: no plugin can
 // drain a missing node. The event is cancelled and its DrainRequest deleted with it. A new node
-// that took the name before node-drainer saw the deletion ends the event in the same way, and a
-// plugin does not drain the new node for it.
+// that took the name before node-drainer saw the deletion ends the event in the same way, whether
+// the event started the quarantine or joined it, and a plugin does not drain the new node for it.
 func TestReconciler_CustomDrainDeletedNode_CancelsEventAndDeletesItsCR(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
+		status   model.Status
 		replaced bool
 	}{
-		{name: "deleted"},
-		{name: "replaced by a node of the same name", replaced: true},
+		{name: "deleted", status: model.Quarantined},
+		{name: "replaced by a node of the same name", status: model.Quarantined, replaced: true},
+		{name: "AlreadyQuarantined event, replaced by a node of the same name", status: model.AlreadyQuarantined,
+			replaced: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			d := newDeletedNodeTest(t, "custom-drain-deleted-node")
+			d := newDeletedNodeTest(t, "custom-drain-deleted-node", tt.status)
 
 			if tt.replaced {
 				createNodeWithLabelsAndAnnotations(d.setup.ctx, t, d.setup.client, d.nodeName, nil, nil)
@@ -3335,7 +3338,7 @@ func TestReconciler_CustomDrainDeletedNode_FailedCleanupIsRetried(t *testing.T) 
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			d := newDeletedNodeTest(t, "custom-drain-retried-node")
+			d := newDeletedNodeTest(t, "custom-drain-retried-node", model.Quarantined)
 
 			var failDeletes, sawDeadline atomic.Bool
 
@@ -3378,7 +3381,7 @@ func TestReconciler_CustomDrainDeletedNode_FailedCleanupIsRetried(t *testing.T) 
 // A DrainRequest kind the API server stopped serving, as after its CRD is removed, leaves nothing to
 // delete: the event of a deleted node ends although discovery no longer finds the kind.
 func TestReconciler_CustomDrainDeletedNode_KindNoLongerServed_EventEnds(t *testing.T) {
-	d := newDeletedNodeTest(t, "custom-drain-unserved-node")
+	d := newDeletedNodeTest(t, "custom-drain-unserved-node", model.Quarantined)
 
 	// Built while the kind is served, as at startup.
 	r, restMapper := newCustomDrainReconciler(t, d.setup, d.customDrain, d.setup.dynamicClient, nil)

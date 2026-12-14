@@ -309,12 +309,11 @@ func TestEvaluateEventWithDatabase_StopRule_QuarantineCheckReadsTheSameNode(t *t
 			wantLiveReads: 1,
 		},
 		{
-			name:          "without stop rule sets the quarantine check reads the cache",
+			name:          "without stop rule sets the API server confirms a missing annotation",
 			cached:        recovered,
 			live:          held,
-			wantAction:    ActionCancel,
-			wantStatus:    model.Cancelled,
-			wantLiveReads: 0,
+			wantAction:    ActionWait,
+			wantLiveReads: 1,
 		},
 	}
 
