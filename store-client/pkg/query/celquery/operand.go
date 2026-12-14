@@ -317,6 +317,10 @@ func (c *compiler) errorCodeExists(target ast.Expr, iterVar string, body ast.Exp
 		return nil, unsupported("exists() on %s; only e.errorCode.exists(c, c == v) is supported", describe(target))
 	}
 
+	if _, shadows := c.vars[iterVar]; shadows || iterVar == StoredVar || iterVar == TriggerVar {
+		return nil, unsupported("exists() variable %s shadows another name", iterVar)
+	}
+
 	if value, list, ok := existsValue(iterVar, body); ok {
 		return c.errorCodeIn(value, list)
 	}

@@ -410,6 +410,7 @@ func TestCompile_UnsupportedConstructs_FailAtLoad(t *testing.T) {
 		{"a presence test on e", `has(e.agent)`, "has(e.agent)"},
 		{"exists_one", `e.errorCode.exists_one(c, c == '31')`, "macro exists_one"},
 		{"all() over an empty list", `[].all(x, e.message == 'x')`, "empty list"},
+		{"exists() shadows the all() variable", `['31'].all(c, e.errorCode.exists(c, c == c))`, "exists() variable c shadows"},
 	}
 
 	for _, tc := range tests {
