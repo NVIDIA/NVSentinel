@@ -17,7 +17,7 @@ To serve as an alternate for `gpu-health-monitor`'s GPU watches, `nvhv-health-mo
 | A fault clears                                                             | Per-code recovery while sibling codes remain, or watch-wide recovery when all codes clear                            |
 | DCGM is unreachable or stuck                                               | `NVHVDcgmConnectivityFailure` after `5m`, and recovery once DCGM responds                                            |
 | DCGM responds but GPU health collection fails | `NVHVGpuDcgmCollectionFailure` after `5m`, scoped to the GPU if its UUID is available or to the node otherwise |
-| Monitor or NVHV restart                                                    | Active faults remain tracked and outages clear under their raising strategy                                          |
+| Monitor or NVHV restart                                                    | Active faults remain tracked and active `EXECUTE_REMEDIATION` outages clear after recovery                           |
 
 ## Decision
 
@@ -153,7 +153,7 @@ sequenceDiagram
     Note over M: Keep per-GPU faults unchanged, track outage timer in memory
     opt Continuous outage reaches collectionFailureThreshold (5m)
       M->>P: UNHEALTHY NVHVDcgmConnectivityFailure (CONTACT_SUPPORT)
-      M->>S: Persist active outage and raising strategy
+      M->>S: Persist active outage (EXECUTE_REMEDIATION only)
     end
   else DCGM responds
     N-->>M: GPU health results
@@ -164,7 +164,7 @@ sequenceDiagram
     opt GPU collection failure reaches collectionFailureThreshold (5m)
       M->>P: UNHEALTHY NVHVGpuDcgmCollectionFailure (CONTACT_SUPPORT)
       Note over M,P: Include GPU_UUID when known, otherwise send no entities
-      M->>S: Persist collection failure scope and raising strategy
+      M->>S: Persist collection failure scope (EXECUTE_REMEDIATION only)
     end
   end
 ```
@@ -173,7 +173,7 @@ sequenceDiagram
 - **Connectivity recovery.** The monitor publishes a healthy `NVHVDcgmConnectivityFailure` baseline or recovery when DCGM responds. This does not clear GPU collection failures.
 - **Per-GPU collection recovery.** Any non-skipped `UNKNOWN` `dcgm_health_*` result for a GPU counts as a collection failure for that GPU in that poll. Collection succeeds for an identified GPU only when one poll has at least one non-skipped `dcgm_health_*` result for that GPU and none is `UNKNOWN`. That poll must also have no unowned `dcgm_health` error. When collection succeeds, the monitor resets the GPU's failure timer and sends recovery with the original fault's entities if a failure is active.
 - **Node-level collection recovery.** A recovery without entities clears every `NVHVGpuDcgmCollectionFailure` on the node. The monitor uses the `nvsentinel.dgxc.nvidia.com/gpu.count.expected` node label from [labeler](043-expected-device-count-labels.md) as the expected GPU count. One poll with no unidentified `UNKNOWN` results must collect data successfully from exactly that many distinct GPU UUIDs. Those UUIDs must include every UUID with an active collection failure. If the label is missing, invalid or zero, the monitor withholds node-level recovery.
-- **Outage state.** Both checks use in-memory timers that survive sidecar restarts and reset on node reboot. The monitor persists each active failure's scope and `processingStrategy` under `stateHostPath` and uses that strategy for recovery. On cutover, it republishes continuing `STORE_ONLY` failures under `EXECUTE_REMEDIATION` and saves the new strategy.
+- **Outage state.** Both checks use in-memory timers that survive sidecar restarts and reset on node reboot. Every fault and recovery event uses the currently configured `dcgm.processingStrategy`. The monitor persists active failure scope under `stateHostPath` only for `EXECUTE_REMEDIATION` failures. That preserves recovery across restarts without blocking new `EXECUTE_REMEDIATION` faults after cutover from `STORE_ONLY`.
 
 ### Metrics, Helm Values, and Migration
 
