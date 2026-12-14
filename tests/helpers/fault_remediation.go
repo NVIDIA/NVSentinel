@@ -16,8 +16,11 @@ package helpers
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -36,6 +39,9 @@ const (
 	FRKeyNamespace
 	FRKeyNodeDrainerConfigMapBackup
 )
+
+// faultRemediationName is the name of the fault-remediation configmap and deployment.
+const faultRemediationName = "fault-remediation"
 
 const (
 	RebootNodeCRDGroup   = "janitor.dgxc.nvidia.com"
@@ -202,6 +208,66 @@ func rebootNodeNamesForNode(
 	}
 
 	return crList, nil
+}
+
+// ApplyFaultRemediationRuleSets appends the rule sets in ruleSetsPath to the config.toml of the
+// deployed fault-remediation configmap and restarts fault-remediation. The configmap also holds the
+// maintenance templates, so the test adds to the deployed config instead of replacing it.
+//
+// It registers the restore on parent before it changes the configmap, so a failed restart does not
+// leave the rule sets for later tests. Pass the test that owns the feature as parent, not a step.
+func ApplyFaultRemediationRuleSets(
+	ctx context.Context, t, parent *testing.T, c *envconf.Config, ruleSetsPath string,
+) {
+	t.Helper()
+
+	client, err := c.NewClient()
+	require.NoError(t, err)
+
+	ruleSets, err := os.ReadFile(ruleSetsPath)
+	require.NoError(t, err)
+
+	t.Log("Backing up the fault-remediation configmap")
+
+	backupData, err := BackupConfigMap(ctx, client, faultRemediationName, NVSentinelNamespace)
+	require.NoError(t, err)
+
+	restoreCtx := context.WithoutCancel(ctx)
+
+	parent.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(restoreCtx, EventuallyWaitTimeout)
+		defer cancel()
+
+		parent.Log("Restoring the fault-remediation configmap")
+
+		err := createConfigMapFromBytes(cleanupCtx, client, backupData, faultRemediationName, NVSentinelNamespace)
+		if err == nil {
+			err = RestartDeployment(cleanupCtx, parent, client, faultRemediationName, NVSentinelNamespace)
+		}
+
+		assert.NoError(parent, err, "restore the fault-remediation configmap")
+	})
+
+	t.Logf("Appending the rule sets in %s to the fault-remediation config", ruleSetsPath)
+
+	err = retry.RetryOnConflict(ConflictBackoff, func() error {
+		cm := &v1.ConfigMap{}
+		if err := client.Resources().Get(ctx, faultRemediationName, NVSentinelNamespace, cm); err != nil {
+			return err
+		}
+
+		config, ok := cm.Data["config.toml"]
+		if !ok {
+			return fmt.Errorf("configmap %s has no config.toml", faultRemediationName)
+		}
+
+		cm.Data["config.toml"] = config + "\n" + string(ruleSets)
+
+		return client.Resources().Update(ctx, cm)
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, RestartDeployment(ctx, t, client, faultRemediationName, NVSentinelNamespace))
 }
 
 func TriggerFullRemediationFlow(
