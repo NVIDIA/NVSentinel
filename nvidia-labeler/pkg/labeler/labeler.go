@@ -45,6 +45,11 @@ const (
 	DCGMVersionLabel                 = "nvsentinel.dgxc.nvidia.com/dcgm.version"
 	DriverInstalledLabel             = "nvsentinel.dgxc.nvidia.com/driver.installed"
 	DCGMBootstrapCompletedAnnotation = "nvsentinel.dgxc.nvidia.com/dcgm-bootstrap-completed"
+	// OptedOutDCGMVersionAnnotation keeps the dcgm.version label that the labeler
+	// removed from an opted-out node when --assume-dcgm-available is set. In that
+	// mode, an operator sets the label and no DCGM pod gives the version, so the
+	// labeler restores the label from this annotation when the node opts back in.
+	OptedOutDCGMVersionAnnotation = "nvsentinel.dgxc.nvidia.com/opted-out-dcgm-version"
 
 	NodeDCGMIndex               = "nodeDCGM"
 	NodeDriverIndex             = "nodeDriver"
@@ -248,8 +253,8 @@ func transformPodForCache(obj any) (any, error) {
 	return pod, nil
 }
 
-// transformNodeForCache keeps the node's identity, its labels and the DCGM
-// bootstrap annotation. All other Node fields are discarded before the object
+// transformNodeForCache keeps the node's identity, its labels and the annotations
+// that the labeler writes. All other Node fields are discarded before the object
 // enters the informer cache.
 func transformNodeForCache(obj any) (any, error) {
 	node, ok := obj.(*v1.Node)
@@ -260,8 +265,15 @@ func transformNodeForCache(obj any) (any, error) {
 	objectMeta := node.ObjectMeta
 
 	var annotations map[string]string
-	if value, exists := objectMeta.Annotations[DCGMBootstrapCompletedAnnotation]; exists {
-		annotations = map[string]string{DCGMBootstrapCompletedAnnotation: value}
+
+	for _, key := range []string{DCGMBootstrapCompletedAnnotation, OptedOutDCGMVersionAnnotation} {
+		if value, exists := objectMeta.Annotations[key]; exists {
+			if annotations == nil {
+				annotations = map[string]string{}
+			}
+
+			annotations[key] = value
+		}
 	}
 
 	node.TypeMeta = metav1.TypeMeta{}
@@ -693,8 +705,27 @@ func (l *Labeler) cachedNode(nodeName string) *v1.Node {
 // stripDetectionLabels removes the DCGM and driver labels that DaemonSet monitors
 // select on. Called when a node carries managed=false so monitors evict without
 // any per-monitor chart change.
-func stripDetectionLabels(node *v1.Node) bool {
+//
+// With --assume-dcgm-available, an operator sets dcgm.version and no DCGM pod
+// gives it, so a removed label could not be calculated again after the opt-out.
+// The labeler keeps a valid value in OptedOutDCGMVersionAnnotation, and
+// restoreOptedOutDCGMVersion sets it again when the node opts back in.
+func (l *Labeler) stripDetectionLabels(node *v1.Node) bool {
 	needsUpdate := false
+
+	if l.assumeDCGMAvailable {
+		if version := normalizeDCGMVersion(node.Labels[DCGMVersionLabel]); version != "" &&
+			node.Annotations[OptedOutDCGMVersionAnnotation] != version {
+			if node.Annotations == nil {
+				node.Annotations = make(map[string]string)
+			}
+
+			node.Annotations[OptedOutDCGMVersionAnnotation] = version
+			needsUpdate = true
+
+			slog.Info("Keeping DCGM version of opted-out node", "node", node.Name, "version", version)
+		}
+	}
 
 	for _, key := range []string{DCGMVersionLabel, DriverInstalledLabel} {
 		if _, exists := node.Labels[key]; exists {
@@ -727,7 +758,7 @@ func (l *Labeler) calculateAndSetNodeLabels(node *v1.Node, excludePod *v1.Pod) (
 		// fired (ADR-040).
 		metrics.NodeLabelsSkippedManaged.Inc()
 
-		return stripDetectionLabels(node), nil
+		return l.stripDetectionLabels(node), nil
 	}
 
 	driverInstalledValue, err := l.resolveDriverInstalledLabelValue(node, excludePod)
@@ -740,7 +771,42 @@ func (l *Labeler) calculateAndSetNodeLabels(node *v1.Node, excludePod *v1.Pod) (
 		return false, fmt.Errorf("resolve DCGM version label value: %w", err)
 	}
 
-	return l.setDriverAndDCGMLabelValues(node, driverInstalledValue, dcgmVersionValue), nil
+	restored := l.restoreOptedOutDCGMVersion(node, dcgmVersionValue)
+
+	return l.setDriverAndDCGMLabelValues(node, driverInstalledValue, dcgmVersionValue) || restored, nil
+}
+
+// restoreOptedOutDCGMVersion runs on a node that is not opted out. It sets the
+// dcgm.version label that stripDetectionLabels kept, when no DCGM pod gives a
+// version, --assume-dcgm-available is set and the node has no label, and then
+// removes the annotation. The annotation is removed in every case, so a label that
+// an operator removes later from a managed node is not set again.
+func (l *Labeler) restoreOptedOutDCGMVersion(node *v1.Node, podVersion string) bool {
+	saved, exists := node.Annotations[OptedOutDCGMVersionAnnotation]
+	if !exists {
+		return false
+	}
+
+	delete(node.Annotations, OptedOutDCGMVersionAnnotation)
+
+	_, hasLabel := node.Labels[DCGMVersionLabel]
+	if podVersion != "" || !l.assumeDCGMAvailable || hasLabel {
+		return true
+	}
+
+	version := normalizeDCGMVersion(saved)
+	if version == "" {
+		slog.Warn("Ignoring invalid DCGM version of opted-out node", "node", node.Name,
+			"annotation", OptedOutDCGMVersionAnnotation, "value", saved)
+
+		return true
+	}
+
+	node.Labels[DCGMVersionLabel] = version
+
+	slog.Info("Restoring DCGM version label after opt-out", "node", node.Name, "version", version)
+
+	return true
 }
 
 func (l *Labeler) setDriverAndDCGMLabelValues(

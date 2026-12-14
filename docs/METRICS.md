@@ -112,7 +112,7 @@ This document lists all Prometheus metrics that NVSentinel components expose.
 | `node_drainer_awaiting_completion_event_timestamp_seconds` | Gauge | `node` | Unix time of the health event behind an `allowCompletion` drain that still waits for pods. This mode has no deadline, so alert on `time() -` this value. For its caveats, see [AllowCompletion Drain Metric](configuration/node-drainer.md#allowcompletion-drain-metric). |
 | `node_drainer_force_delete_pods_after_timeout` | Counter | `node`, `namespace` | Total number of node-drainer operations that reached the timeout and force deleted pods |
 | `node_drainer_partial_drains_total` | Counter | `node`, `entity_type`, `entity_value` | Total number of partial drains, by the entity that they targeted. Disabled by default. To enable it, set [`node-drainer.partialDrainEntityMetricEnabled`](configuration/node-drainer.md#partial-drain-entity-metric) to `true` |
-| `node_drainer_current_drain_stopped_nodes` | Gauge | `node` | Nodes whose state label is `drain-stopped`. The value is 1. The series is absent when the label has another value or when the node is deleted. The node informer sets the series from the live label, so a restart rebuilds it |
+| `node_drainer_current_drain_stopped_nodes` | Gauge | `node` | Nodes whose state label is `drain-stopped`. The value is 1. The series is absent when the label has another value or when the node is deleted. The node informer sets the series from the live label, so a restart rebuilds it. In dry run, node-drainer does not set the label, so a stop in dry run adds no series. A `drain-stopped` label written outside dry run is still reported until it is removed |
 
 ---
 
@@ -128,7 +128,7 @@ This document lists all Prometheus metrics that NVSentinel components expose.
 | `fault_remediation_unsupported_actions_total` | Counter | `action`, `node_name` | Total number of health events with unsupported remediation actions |
 | `fault_remediation_event_handling_duration_seconds` | Histogram | - | Histogram of event handling durations |
 | `fault_remediation_cr_generate_duration_seconds` | Histogram | - | Time from drain completion (or quarantine completion, if the drain timestamp is not available) to maintenance CR creation. Buckets: Prometheus DefBuckets |
-| `fault_remediation_current_remediation_stopped_nodes` | Gauge | `node_name` | Nodes whose state label is `remediation-stopped`. The value is 1. The series is absent when the label has another value or when the node is deleted. fault-remediation watches only the nodes with this label, so a restart rebuilds the gauge. With leader election, only the leader reports it |
+| `fault_remediation_current_remediation_stopped_nodes` | Gauge | `node_name` | Nodes whose state label is `remediation-stopped`. The value is 1. The series is absent when the label has another value or when the node is deleted. fault-remediation watches only the nodes with this label, so a restart rebuilds the gauge. With leader election, only the leader reports it. In dry run, fault-remediation does not set the label, so a stop in dry run adds no series. A `remediation-stopped` label written outside dry run is still reported until it is removed |
 
 ### Log Collector Metrics
 
@@ -373,6 +373,7 @@ These metrics track the performance of the internal ring buffer workqueue:
 | Metric Name | Type | Labels | Description |
 |------------|------|--------|-------------|
 | `metadata_collector_collection_completed_timestamp_seconds` | Gauge | - | Unix time when GPU metadata collection completed, or 0 while the collection still runs. Collection can block on a stuck GPU driver. So a value of 0 long after the process start means that the collection has stalled |
+| `metadata_collector_nvidia_smi_failures_total` | Counter | `command` | nvidia-smi steps (`nvlink`, `topo`) whose output could not be used, for example a timeout on a stuck GPU driver. Collection still completes, and a failed step's fields are taken from the previous metadata file when it is from the same driver version and GPUs. Nothing is written when collection is cut short by shutdown |
 
 ### Pod Mapper Metrics
 
@@ -507,6 +508,15 @@ SXID errors are NVSwitch-related errors:
 | Metric Name | Type | Labels | Description |
 |------------|------|--------|-------------|
 | `syslog_health_monitor_nic_driver_errors` | Counter | `node`, `event`, `severity` | Total number of NIC driver or firmware errors detected in kernel logs |
+
+#### Check Freshness Metrics
+
+The liveness probe tracks the polling loop, and it counts failed runs as activity. These gauges show, for each configured check, when it last ran and when it last succeeded. Both are set at startup. To measure how long a check has had no completed run, use `time() - metric`; this includes a stall in the first run. A check whose completed gauge advances while its success gauge stays behind is running but failing, for example because its journal cannot be read. While a post-reboot flush is pending, the monitor skips all checks, so neither gauge advances.
+
+| Metric Name | Type | Labels | Description |
+|------------|------|--------|-------------|
+| `syslog_health_monitor_check_last_completed_timestamp_seconds` | Gauge | `node`, `check` | Unix timestamp of monitor startup or the last run of the check, successful or not |
+| `syslog_health_monitor_check_last_success_timestamp_seconds` | Gauge | `node`, `check` | Unix timestamp of monitor startup or the last successful run of the check |
 
 ---
 

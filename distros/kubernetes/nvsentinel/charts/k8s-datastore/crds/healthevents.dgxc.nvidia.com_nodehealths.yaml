@@ -342,6 +342,7 @@ spec:
                       - startedSeq
                       - state
                       type: object
+                    maxItems: 256
                     type: array
                   reportAgainUpTo:
                     description: |-
@@ -362,6 +363,7 @@ spec:
                     items:
                       format: int64
                       type: integer
+                    maxItems: 256
                     type: array
                 required:
                 - reportAgainUpTo
@@ -390,12 +392,18 @@ spec:
                           items:
                             format: int64
                             type: integer
+                          maxItems: 256
                           type: array
                         finishedAt:
                           description: FinishedAt is the end of the drain.
                           format: date-time
                           pattern: ^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}(Z|[+-]([01]\d|2[0-4]):([0-5]\d|60))$
                           type: string
+                        force:
+                          description: |-
+                            Force is true when a fault that started or joined the record set drainOverrides.force in a built-in drain.
+                            The record keeps it after that fault clears. A custom drain reads no force, so its records never set it.
+                          type: boolean
                         request:
                           description: Request is the name of the custom drain of
                             the record. It is empty for a built-in drain.
@@ -427,6 +435,7 @@ spec:
                       - startedAt
                       - state
                       type: object
+                    maxItems: 256
                     type: array
                   method:
                     description: Method is the drain method of the session, BuiltIn
@@ -454,6 +463,7 @@ spec:
                     items:
                       format: int64
                       type: integer
+                    maxItems: 256
                     type: array
                   stopped:
                     description: Stopped are the seq numbers of the open faults that
@@ -461,6 +471,7 @@ spec:
                     items:
                       format: int64
                       type: integer
+                    maxItems: 256
                     type: array
                 required:
                 - reportAgainUpTo

@@ -9,6 +9,9 @@
 IS_GO_MODULE := 1
 IS_KO_MODULE := 1
 
+# With -race, the envtest tests of pkg/reconciler take about 9 minutes, near the default package timeout of 10 minutes.
+TEST_EXTRA_FLAGS := -timeout=20m
+
 # =============================================================================
 # INCLUDE SHARED DEFINITIONS
 # =============================================================================

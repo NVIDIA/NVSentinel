@@ -1027,6 +1027,7 @@ func TestLabelerInformerTransforms_EndToEnd(t *testing.T) {
 			},
 			Annotations: map[string]string{
 				DCGMBootstrapCompletedAnnotation: "true",
+				OptedOutDCGMVersionAnnotation:    "4.x",
 				"drop":                           "annotation",
 			},
 			Spec: corev1.NodeSpec{ProviderID: "drop-provider"},
@@ -1111,6 +1112,7 @@ func TestLabelerInformerTransforms_EndToEnd(t *testing.T) {
 			Labels:          node.Labels,
 			Annotations: map[string]string{
 				DCGMBootstrapCompletedAnnotation: "true",
+				OptedOutDCGMVersionAnnotation:    "4.x",
 			},
 		}, cachedNode)
 
@@ -2114,4 +2116,227 @@ func TestSetLabelValues_EmptyLabelWithoutSource_IsRemoved(t *testing.T) {
 
 		assert.False(t, l.setDriverAndDCGMLabelValues(node, "", ""), "absent labels need no update")
 	}
+}
+
+// TestCalculateAndSetNodeLabels_OptedOutDCGMVersion covers the dcgm.version label
+// that an operator sets with --assume-dcgm-available. The labeler keeps it in an
+// annotation when the node opts out, and sets it again when the node opts back in.
+func TestCalculateAndSetNodeLabels_OptedOutDCGMVersion(t *testing.T) {
+	const nodeName = "test-node"
+
+	dcgm3Pod := &corev1.Pod{
+		Name:   "dcgm-3",
+		UID:    "dcgm-3",
+		Labels: map[string]string{"app": "nvidia-dcgm"},
+		Spec: corev1.PodSpec{
+			NodeName:   nodeName,
+			Containers: []corev1.Container{{Image: "nvcr.io/nvidia/dcgm:3.3.0"}},
+		},
+	}
+
+	tests := []struct {
+		name           string
+		assume         bool
+		optedOut       bool
+		label          string
+		annotation     string
+		pods           []*corev1.Pod
+		wantChanged    bool
+		wantLabel      string
+		wantAnnotation string
+	}{
+		{
+			name:           "opt-out keeps a valid label in the annotation",
+			assume:         true,
+			optedOut:       true,
+			label:          dcgmVersion4,
+			wantChanged:    true,
+			wantAnnotation: dcgmVersion4,
+		},
+		{
+			name:        "opt-out without assume-dcgm-available keeps nothing",
+			optedOut:    true,
+			label:       dcgmVersion4,
+			wantChanged: true,
+		},
+		{
+			name:        "opt-out keeps no invalid label",
+			assume:      true,
+			optedOut:    true,
+			label:       "5.x",
+			wantChanged: true,
+		},
+		{
+			name:           "opted-out node with a kept version needs no update",
+			assume:         true,
+			optedOut:       true,
+			annotation:     dcgmVersion4,
+			wantAnnotation: dcgmVersion4,
+		},
+		{
+			name:        "opt-in restores the kept label",
+			assume:      true,
+			annotation:  dcgmVersion4,
+			wantChanged: true,
+			wantLabel:   dcgmVersion4,
+		},
+		{
+			name:        "opt-in without assume-dcgm-available removes the annotation",
+			annotation:  dcgmVersion4,
+			wantChanged: true,
+		},
+		{
+			name:        "opt-in keeps a label that is set again",
+			assume:      true,
+			label:       dcgmVersion3,
+			annotation:  dcgmVersion4,
+			wantChanged: true,
+			wantLabel:   dcgmVersion3,
+		},
+		{
+			name:        "opt-in uses the version of a DCGM pod",
+			assume:      true,
+			annotation:  dcgmVersion4,
+			pods:        []*corev1.Pod{dcgm3Pod},
+			wantChanged: true,
+			wantLabel:   dcgmVersion3,
+		},
+		{
+			name:        "opt-in ignores an invalid kept version",
+			assume:      true,
+			annotation:  "5.x",
+			wantChanged: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node := &corev1.Node{Name: nodeName, Labels: map[string]string{}, Annotations: map[string]string{}}
+			if tt.optedOut {
+				node.Labels[managed.ManagedLabelKey] = managed.ManagedLabelValueFalse
+			}
+
+			if tt.label != "" {
+				node.Labels[DCGMVersionLabel] = tt.label
+			}
+
+			if tt.annotation != "" {
+				node.Annotations[OptedOutDCGMVersionAnnotation] = tt.annotation
+			}
+
+			l, _ := newLabelerWithCachedDriverPods(t, node, tt.pods...)
+			l.assumeDCGMAvailable = tt.assume
+
+			target := node.DeepCopy()
+			changed, err := l.calculateAndSetNodeLabels(target, nil)
+			require.NoError(t, err)
+
+			assert.Equal(t, tt.wantChanged, changed)
+
+			if tt.wantLabel == "" {
+				assert.NotContains(t, target.Labels, DCGMVersionLabel)
+			} else {
+				assert.Equal(t, tt.wantLabel, target.Labels[DCGMVersionLabel])
+			}
+
+			if tt.wantAnnotation == "" {
+				assert.NotContains(t, target.Annotations, OptedOutDCGMVersionAnnotation)
+			} else {
+				assert.Equal(t, tt.wantAnnotation, target.Annotations[OptedOutDCGMVersionAnnotation])
+			}
+		})
+	}
+}
+
+// TestOptedOutDCGMVersion_RestoredAfterOptIn runs the labeler against an API server
+// with --assume-dcgm-available and no DCGM pod, as in external-hostengine mode. It
+// checks the whole opt-out cycle of an operator-set dcgm.version label.
+func TestOptedOutDCGMVersion_RestoredAfterOptIn(t *testing.T) {
+	const nodeName = "external-hostengine-node"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	testEnv := envtest.Environment{}
+	cfg, err := testEnv.Start()
+	require.NoError(t, err, "failed to setup envtest")
+
+	defer func() { _ = testEnv.Stop() }()
+
+	cli, err := kubernetes.NewForConfig(cfg)
+	require.NoError(t, err)
+
+	_, err = cli.CoreV1().Nodes().Create(ctx, &corev1.Node{
+		Name:   nodeName,
+		Labels: map[string]string{DCGMVersionLabel: dcgmVersion4},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	labeler, err := NewLabeler(cli, time.Minute, "nvidia-dcgm", "nvidia-driver-daemonset",
+		"nvidia-driver-installer", false, false, true)
+	require.NoError(t, err)
+
+	labelerCtx, labelerCancel := context.WithCancel(ctx)
+	defer labelerCancel()
+
+	go func() { _ = labeler.Run(labelerCtx) }()
+
+	patchLabel := func(key, value string) {
+		t.Helper()
+
+		v := "null"
+		if value != "" {
+			v = fmt.Sprintf("%q", value)
+		}
+
+		_, err := cli.CoreV1().Nodes().Patch(ctx, nodeName, types.MergePatchType,
+			fmt.Appendf(nil, `{"metadata":{"labels":{%q:%s}}}`, key, v), metav1.PatchOptions{})
+		require.NoError(t, err)
+	}
+
+	// nodeState returns the dcgm.version label and the kept version, or ok=false
+	// when the node cannot be read.
+	nodeState := func() (label string, hasLabel bool, kept string, hasKept bool, ok bool) {
+		node, err := cli.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+		if err != nil {
+			return "", false, "", false, false
+		}
+
+		label, hasLabel = node.Labels[DCGMVersionLabel]
+		kept, hasKept = node.Annotations[OptedOutDCGMVersionAnnotation]
+
+		return label, hasLabel, kept, hasKept, true
+	}
+
+	require.Eventually(t, func() bool {
+		node, err := cli.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+		return err == nil && node.Labels[DCGMVersionLabel] == dcgmVersion4 &&
+			node.Annotations[DCGMBootstrapCompletedAnnotation] == LabelValueTrue
+	}, 30*time.Second, 100*time.Millisecond, "the labeler keeps the operator-set label")
+
+	patchLabel(managed.ManagedLabelKey, managed.ManagedLabelValueFalse)
+
+	require.Eventually(t, func() bool {
+		_, hasLabel, kept, _, ok := nodeState()
+		return ok && !hasLabel && kept == dcgmVersion4
+	}, 30*time.Second, 100*time.Millisecond, "opt-out removes the label and keeps its version")
+
+	require.Never(t, func() bool {
+		_, hasLabel, _, _, ok := nodeState()
+		return ok && hasLabel
+	}, 3*time.Second, 100*time.Millisecond, "the label stays off while the node is opted out")
+
+	patchLabel(managed.ManagedLabelKey, "")
+
+	require.Eventually(t, func() bool {
+		label, _, _, hasKept, ok := nodeState()
+		return ok && label == dcgmVersion4 && !hasKept
+	}, 30*time.Second, 100*time.Millisecond, "opt-in restores the label and removes the annotation")
+
+	patchLabel(DCGMVersionLabel, "")
+
+	require.Never(t, func() bool {
+		_, hasLabel, _, _, ok := nodeState()
+		return ok && hasLabel
+	}, 3*time.Second, 100*time.Millisecond, "a label that the operator removes later is not restored")
 }
