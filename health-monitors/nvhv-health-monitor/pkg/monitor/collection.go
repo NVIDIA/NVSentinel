@@ -42,6 +42,11 @@ func isCollectionFailure(r verdict.Result) bool {
 func (m *Monitor) handleCollection(ctx context.Context, v *verdict.Verdict) {
 	failed, collecting := collectionByCategory(v)
 
+	// Xid detection off: clear an Xid collection failure raised while it was on.
+	if !m.cfg.Xid.Enabled {
+		collecting[verdict.CategoryXid] = true
+	}
+
 	m.endCollectionEpisodes(ctx, failed, collecting)
 	m.raiseCollectionFailures(ctx, failed)
 }

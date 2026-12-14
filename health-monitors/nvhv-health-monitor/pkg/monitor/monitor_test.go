@@ -28,8 +28,10 @@ import (
 	"google.golang.org/grpc/status"
 
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/gpumetadata"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/metrics"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/nvhvclient"
+	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/resetlog"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/statefile"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/verdict"
 )
@@ -39,6 +41,17 @@ type harness struct {
 	batches [][]*pb.HealthEvent
 	failing bool
 	now     time.Time
+
+	// verdicts answer Evaluate calls in turn; the last one repeats. evalErr
+	// fails every call.
+	verdicts []*verdict.Verdict
+	evalErr  error
+	requests []verdict.Request
+
+	resets    []resetlog.Reset
+	resetsErr error
+	gpus      []gpumetadata.GPU
+	serial    string
 }
 
 func (h *harness) config() Config {
@@ -47,7 +60,9 @@ func (h *harness) config() Config {
 		NodeName:               "node-1",
 		UnreachableAfter:       5 * time.Minute,
 		CollectionFailureAfter: 5 * time.Minute,
+		RequestTimeout:         time.Minute,
 		Now:                    func() time.Time { return h.now },
+		Evaluate:               h.evaluate,
 		Publish: func(_ context.Context, events []*pb.HealthEvent) error {
 			if h.failing {
 				return errors.New("publish failed")
@@ -57,18 +72,84 @@ func (h *harness) config() Config {
 
 			return nil
 		},
+		Xid:    XidConfig{Enabled: true, Metadata: h, Resets: h},
+		BootID: "boot-1",
 	}
 }
 
+func (h *harness) evaluate(_ context.Context, r verdict.Request) (*verdict.Verdict, error) {
+	h.requests = append(h.requests, r)
+
+	if h.evalErr != nil {
+		return nil, h.evalErr
+	}
+
+	v := h.verdicts[0]
+	if len(h.verdicts) > 1 {
+		h.verdicts = h.verdicts[1:]
+	}
+
+	return v, nil
+}
+
+func (h *harness) Resets(_ context.Context, from, to time.Time) ([]resetlog.Reset, error) {
+	var out []resetlog.Reset
+
+	for _, r := range h.resets {
+		if r.Time.After(from) && !r.Time.After(to) {
+			out = append(out, r)
+		}
+	}
+
+	return out, h.resetsErr
+}
+
+func (h *harness) ByPCI(pci string) (gpumetadata.GPU, bool) {
+	for _, g := range h.gpus {
+		if g.PCI == gpumetadata.NormalizePCI(pci) {
+			return g, true
+		}
+	}
+
+	return gpumetadata.GPU{}, false
+}
+
+func (h *harness) ByUUID(uuid string) (gpumetadata.GPU, bool) {
+	for _, g := range h.gpus {
+		if g.UUID == uuid {
+			return g, true
+		}
+	}
+
+	return gpumetadata.GPU{}, false
+}
+
+func (h *harness) ChassisSerial() string { return h.serial }
+
+// newHarness starts a monitor whose metadata file has GPU 1.
 func newHarness() *harness {
-	h := &harness{now: time.Unix(1_000, 0)}
+	h := &harness{now: start, gpus: []gpumetadata.GPU{{UUID: gpu1, PCI: bus1}}}
 	h.m = New(h.config())
 
 	return h
 }
 
+// poll runs a poll in which NVHV answers every call with results.
 func (h *harness) poll(results ...verdict.Result) {
-	h.m.Handle(context.Background(), &verdict.Verdict{Results: results}, nil)
+	h.pollVerdicts(&verdict.Verdict{Results: results})
+}
+
+// pollVerdicts runs a poll in which NVHV gives each call the next verdict.
+func (h *harness) pollVerdicts(vs ...*verdict.Verdict) {
+	h.verdicts, h.evalErr = vs, nil
+	h.m.Poll(context.Background())
+}
+
+func (h *harness) fail() { h.failWith(errors.New("unavailable")) }
+
+func (h *harness) failWith(err error) {
+	h.evalErr = err
+	h.m.Poll(context.Background())
 }
 
 func result(id string, sev verdict.Severity, entities ...string) verdict.Result {
@@ -160,8 +241,6 @@ func TestMissingOrUnknownNeverClears(t *testing.T) {
 	assert.Len(t, h.batches, 1)
 }
 
-func (h *harness) fail() { h.m.Handle(context.Background(), nil, errors.New("unavailable")) }
-
 func TestUnreachableThreshold(t *testing.T) {
 	h := newHarness()
 
@@ -208,9 +287,9 @@ func TestUnreachableMessageNamesAnIncompatibleSchema(t *testing.T) {
 	h := newHarness()
 	err := fmt.Errorf("%w: severity enum has FUTURE", nvhvclient.ErrIncompatibleSchema)
 
-	h.m.Handle(context.Background(), nil, err)
+	h.failWith(err)
 	h.now = h.now.Add(6 * time.Minute)
-	h.m.Handle(context.Background(), nil, err)
+	h.failWith(err)
 
 	require.Len(t, h.batches, 1)
 	assert.Contains(t, h.batches[0][0].Message, "schema")
@@ -223,7 +302,7 @@ func TestUnreachableMetrics(t *testing.T) {
 	before := testutil.ToFloat64(failures)
 
 	// A gRPC status wrapped the way the poller wraps it still gives its code.
-	h.m.Handle(context.Background(), nil, fmt.Errorf("evaluate: %w", status.Error(codes.Unavailable, "down")))
+	h.failWith(fmt.Errorf("evaluate: %w", status.Error(codes.Unavailable, "down")))
 	assert.InDelta(t, 1, testutil.ToFloat64(unreachable), 0)
 	assert.InDelta(t, before+1, testutil.ToFloat64(failures), 0)
 
@@ -233,7 +312,7 @@ func TestUnreachableMetrics(t *testing.T) {
 	// An incompatible schema is counted apart from gRPC failures.
 	schema := metrics.EvaluateFailures.WithLabelValues("node-1", "IncompatibleSchema")
 	beforeSchema := testutil.ToFloat64(schema)
-	h.m.Handle(context.Background(), nil, fmt.Errorf("%w: check_id", nvhvclient.ErrIncompatibleSchema))
+	h.failWith(fmt.Errorf("%w: check_id", nvhvclient.ErrIncompatibleSchema))
 	assert.InDelta(t, beforeSchema+1, testutil.ToFloat64(schema), 0)
 }
 
@@ -449,24 +528,24 @@ func TestStateIsSavedAndRestored(t *testing.T) {
 	// A restarted monitor does not send either event again while the outage
 	// lasts, and sends the healthy events once it ends.
 	before := len(h.batches)
-	m2 := h.restarted(&saved)
+	h.m = h.restarted(&saved)
 
-	m2.Handle(context.Background(), nil, errors.New("unavailable"))
+	h.fail()
 	assert.Len(t, h.batches, before, "the raised NVHVUnreachable is not sent again")
 
 	pass := collectionResultIn("xid", "xid", verdict.Pass, "reset_gpu")
-	m2.Handle(context.Background(), &verdict.Verdict{Results: []verdict.Result{xid}}, nil)
+	h.poll(xid)
 	require.Len(t, h.batches, before+1, "only the healthy NVHVUnreachable: the collection failure is still raised")
 	assert.Equal(t, UnreachableCheckName, h.batches[before][0].CheckName)
 	assert.True(t, h.batches[before][0].IsHealthy)
 
-	m2.Handle(context.Background(), &verdict.Verdict{Results: []verdict.Result{pass}}, nil)
+	h.poll(pass)
 	require.Len(t, h.batches, before+2)
 	assert.Equal(t, "NVHVXIDCollectionFailure", h.batches[before+1][0].CheckName)
 	assert.True(t, h.batches[before+1][0].IsHealthy)
 }
 
-func TestSaveIsCalledOnlyWhenOutagesChange(t *testing.T) {
+func TestSaveIsCalledOnlyWhenTheStateChanges(t *testing.T) {
 	h := newHarness()
 	saves := 0
 	h.m.cfg.Save = func(statefile.State) error { saves++; return nil }
@@ -481,7 +560,7 @@ func TestSaveIsCalledOnlyWhenOutagesChange(t *testing.T) {
 	assert.Equal(t, 1, saves, "raised")
 
 	h.poll()
-	assert.Equal(t, 2, saves, "cleared")
+	assert.Equal(t, 3, saves, "cleared, and the window moved")
 }
 
 func TestProcessingStrategyIsSetOnEveryEvent(t *testing.T) {
@@ -560,84 +639,126 @@ func TestPassNamingNoEntityClearsEveryFaultOfTheCheck(t *testing.T) {
 // xidPass is an Xid check that read its window and found nothing.
 var xidPass = verdict.Result{CheckID: "gpu_xid_48", Category: verdict.CategoryXid, Severity: verdict.Pass}
 
-func window(t *testing.T, r verdict.Request) (from, to int64) {
+// lastWindow is the Xid window of the last Evaluate call.
+func (h *harness) lastWindow(t *testing.T) (from, to time.Time) {
 	t.Helper()
+	require.NotEmpty(t, h.requests)
+
+	r := h.requests[len(h.requests)-1]
 	require.NotNil(t, r.XidFrom)
 	require.NotNil(t, r.XidTo)
 
 	return *r.XidFrom, *r.XidTo
 }
 
+// start is a recent date.
+var start = time.Unix(1_700_000_000, 0)
+
 func TestWindowAdvancesAfterADeliveredPoll(t *testing.T) {
 	h := newHarness()
 
-	h.m.Request()
-	h.now = h.now.Add(15 * time.Second)
+	h.now = start.Add(15 * time.Second)
 	h.poll(xidPass) // nothing to deliver, nothing failed
 
-	from, to := window(t, h.m.Request())
-	assert.Equal(t, int64(1000), from, "the next window starts where the last one ended")
-	assert.Equal(t, int64(1015), to)
+	from, to := h.lastWindow(t)
+	assert.Equal(t, start, from, "Xids logged before the monitor started are not read")
+	assert.Equal(t, start.Add(15*time.Second), to)
+
+	h.now = start.Add(30*time.Second + 1500*time.Nanosecond)
+	h.poll(xidPass)
+
+	from, to = h.lastWindow(t)
+	assert.Equal(t, start.Add(15*time.Second), from, "the next window starts where the last one ended")
+	assert.Equal(t, h.now, to)
 }
 
 // While a source call is stuck, NVHV answers with collection_source_busy alone:
 // no check ran, so the Xid window was not read and must be read again.
-func TestWindowDoesNotAdvanceWhenNoXidCheckRan(t *testing.T) {
-	busy := collectionResultIn("collection_source_busy", "node", verdict.Unknown, "retry_collection")
-	skipped := xidPass
-	skipped.Skipped = true
+func TestWindowDoesNotAdvanceWhileNVHVIsBusy(t *testing.T) {
+	h := newHarness()
 
-	for name, v := range map[string][]verdict.Result{
-		"source busy":        {busy},
-		"xid checks skipped": {skipped},
-		"no results":         nil,
-	} {
-		t.Run(name, func(t *testing.T) {
-			h := newHarness()
+	h.now = start.Add(15 * time.Second)
+	h.poll(collectionResultIn("collection_source_busy", "node", verdict.Unknown, "retry_collection"))
 
-			h.m.Request()
-			h.now = h.now.Add(15 * time.Second)
-			h.poll(v...)
+	h.now = start.Add(30 * time.Second)
+	h.poll(xidPass)
 
-			h.now = h.now.Add(15 * time.Second)
-			from, to := window(t, h.m.Request())
-			assert.Equal(t, int64(999), from, "the unread window is read again")
-			assert.Equal(t, int64(1030), to)
-		})
-	}
+	from, to := h.lastWindow(t)
+	assert.Equal(t, start, from, "the unread window is read again")
+	assert.Equal(t, start.Add(30*time.Second), to)
+}
+
+func TestWindowAdvancesWithoutXidResults(t *testing.T) {
+	h := newHarness()
+
+	h.now = start.Add(15 * time.Second)
+	h.poll(result("row_remap", verdict.Pass))
+
+	h.now = start.Add(30 * time.Second)
+	h.poll()
+
+	from, _ := h.lastWindow(t)
+	assert.Equal(t, start.Add(15*time.Second), from)
+}
+
+func TestWindowIsAtMostMaxXidWindow(t *testing.T) {
+	h := newHarness()
+
+	h.now = start.Add(3 * time.Hour)
+	h.poll(xidPass)
+
+	from, to := h.lastWindow(t)
+	assert.Equal(t, start, from)
+	assert.Equal(t, start.Add(maxXidWindow), to)
+
+	h.poll(xidPass)
+
+	from, _ = h.lastWindow(t)
+	assert.Equal(t, start.Add(maxXidWindow), from, "the next poll reads the next part")
+}
+
+// Go's monotonic reading would hide the wall clock stepping back.
+func TestNowIsWallClockOnly(t *testing.T) {
+	m := New(Config{})
+
+	assert.NotContains(t, m.cfg.Now().String(), "m=")
 }
 
 func TestWindowDoesNotAdvanceWhenTheCallFailed(t *testing.T) {
 	h := newHarness()
 
-	h.m.Request()
-	h.now = h.now.Add(15 * time.Second)
+	h.now = start.Add(15 * time.Second)
 	h.fail()
 
-	h.now = h.now.Add(15 * time.Second)
-	from, to := window(t, h.m.Request())
-	assert.Equal(t, int64(999), from, "the failed window is read again")
-	assert.Equal(t, int64(1030), to, "as part of a longer one")
+	h.now = start.Add(30 * time.Second)
+	h.poll(xidPass)
+
+	from, to := h.lastWindow(t)
+	assert.Equal(t, start, from, "the failed window is read again")
+	assert.Equal(t, start.Add(30*time.Second), to, "as part of a longer one")
 }
 
 func TestWindowDoesNotAdvanceWhenPublishingFailed(t *testing.T) {
 	h := newHarness()
+	fault := xidResult("gpu_xid_48", verdict.Critical, xidLine(48, 1))
 
-	h.m.Request()
-	h.now = h.now.Add(15 * time.Second)
+	h.now = start.Add(15 * time.Second)
 	h.failing = true
-	h.poll(result("c", verdict.Critical, "GPU-1")) // the event is not delivered
-
-	h.now = h.now.Add(15 * time.Second)
-	from, _ := window(t, h.m.Request())
-	assert.Equal(t, int64(999), from, "an Xid line must not be lost")
+	h.poll(fault) // the event is not delivered
 
 	h.failing = false
-	h.poll(result("c", verdict.Critical, "GPU-1"), xidPass)
-	assert.Len(t, h.batches, 1)
+	h.now = start.Add(30 * time.Second)
+	h.poll(fault)
 
-	from, _ = window(t, h.m.Request())
-	assert.Equal(t, int64(1030), from, "it advances once the event was delivered")
+	from, _ := h.lastWindow(t)
+	assert.Equal(t, start, from, "an Xid line must not be lost")
+	require.Len(t, h.batches, 1)
+
+	h.now = start.Add(45 * time.Second)
+	h.poll(xidPass)
+
+	from, _ = h.lastWindow(t)
+	assert.Equal(t, start.Add(30*time.Second), from, "it advances once the event was delivered")
 }
 
 func TestWindowDoesNotAdvanceWhenAnXidCheckFailedToCollect(t *testing.T) {
@@ -649,23 +770,27 @@ func TestWindowDoesNotAdvanceWhenAnXidCheckFailedToCollect(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness()
 
-			h.m.Request()
-			h.now = h.now.Add(15 * time.Second)
-			h.poll(r)
+			h.now = start.Add(15 * time.Second)
+			h.poll(r, xidPass)
 
-			from, _ := window(t, h.m.Request())
-			assert.Equal(t, int64(999), from)
+			h.now = start.Add(30 * time.Second)
+			h.poll(xidPass)
+
+			from, _ := h.lastWindow(t)
+			assert.Equal(t, start, from)
 		})
 	}
 
 	// A check of another kind that failed to collect does not hold the Xid window.
 	h := newHarness()
-	h.m.Request()
-	h.now = h.now.Add(15 * time.Second)
+	h.now = start.Add(15 * time.Second)
 	h.poll(collectionResultIn("d", "gpu", verdict.Unknown, "check_collection"), xidPass)
 
-	from, _ := window(t, h.m.Request())
-	assert.Equal(t, int64(1000), from)
+	h.now = start.Add(30 * time.Second)
+	h.poll(xidPass)
+
+	from, _ := h.lastWindow(t)
+	assert.Equal(t, start.Add(15*time.Second), from)
 }
 
 func TestWindowPositionIsSavedAndRestored(t *testing.T) {
@@ -675,45 +800,40 @@ func TestWindowPositionIsSavedAndRestored(t *testing.T) {
 
 	h.m.cfg.Save = func(s statefile.State) error { saved = s; return nil }
 
-	h.m.Request() // the window ends at 1000, when the request is built
-	h.now = h.now.Add(15 * time.Second)
+	h.now = start.Add(15*time.Second + 250*time.Microsecond)
 	h.poll(xidPass)
-	assert.Equal(t, int64(1000), saved.XidLastTo)
+	assert.Equal(t, h.now.UnixMicro(), saved.XidLastTo, "saved to the microsecond")
+	assert.Equal(t, "boot-1", saved.BootID)
 
 	// A restarted monitor resumes from the saved position, so the downtime is
 	// covered by its first window.
+	end := h.now
 	h.now = h.now.Add(5 * time.Minute)
-	m2 := h.restarted(&saved)
+	h.m = h.restarted(&saved)
+	h.poll(xidPass)
 
-	from, to := window(t, m2.Request())
-	assert.Equal(t, int64(1000), from)
-	assert.Equal(t, int64(1315), to)
+	from, to := h.lastWindow(t)
+	assert.Equal(t, end, from)
+	assert.Equal(t, h.now, to)
 }
 
-func TestWindowDoesNotAdvancePastTheReadTime(t *testing.T) {
-	for name, back := range map[string]time.Duration{
-		"restart in the same second": 0,
-		"clock stepped back":         5 * time.Second,
-	} {
-		t.Run(name, func(t *testing.T) {
-			h := newHarness()
+func TestWindowDoesNotAdvanceWhenTheClockStepsBack(t *testing.T) {
+	h := newHarness()
+	h.m = h.restarted(&statefile.State{XidLastTo: start.UnixMicro(), BootID: "boot-1"})
 
-			saved := statefile.State{XidLastTo: 1000}
-			h.now = time.Unix(1000, 700_000_000).Add(-back)
-			h.m = h.restarted(&saved)
+	h.now = start.Add(-5 * time.Second)
+	h.poll(xidResult("gpu_xid_48", verdict.Critical, xidLine(48, 1)), xidPass)
 
-			from, to := window(t, h.m.Request())
-			assert.Equal(t, int64(1000), from)
-			assert.Equal(t, int64(1001), to, "the request still ends after its start")
-			h.poll(xidPass)
+	from, to := h.lastWindow(t)
+	assert.Equal(t, start, from)
+	assert.Equal(t, start.Add(time.Microsecond), to, "the request still ends after its start")
+	assert.Empty(t, h.batches, "the Xids of a window that does not advance are read again later")
 
-			// An Xid logged later in second 1001 must be in the next window.
-			h.now = time.Unix(1015, 0)
-			from, to = window(t, h.m.Request())
-			assert.Equal(t, int64(1000), from, "second 1001 was not marked read early")
-			assert.Equal(t, int64(1015), to)
-		})
-	}
+	h.now = start.Add(15 * time.Second)
+	h.poll(xidPass)
+
+	from, _ = h.lastWindow(t)
+	assert.Equal(t, start, from, "nothing was marked read early")
 }
 
 func TestPascalCase(t *testing.T) {

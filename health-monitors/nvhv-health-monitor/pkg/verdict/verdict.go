@@ -17,6 +17,8 @@
 // the monitor carries no copy of NVHV's proto.
 package verdict
 
+import "time"
+
 // Severity is the name of a value of NVHV's severity enum.
 type Severity string
 
@@ -44,11 +46,11 @@ const (
 	StateMonitor = "monitor"
 )
 
-// Request is what the monitor asks of NVHV for one poll.
+// Request is what the monitor asks of NVHV for one call.
 type Request struct {
-	// XidFrom and XidTo bound the Xid journal read to the interval (XidFrom,
-	// XidTo], in Unix seconds. A nil bound is unbounded.
-	XidFrom, XidTo *int64
+	// XidFrom and XidTo bound the Xid read to (XidFrom, XidTo], to the
+	// microsecond; nil is unbounded.
+	XidFrom, XidTo *time.Time
 }
 
 // Verdict is one node verdict.
@@ -71,4 +73,42 @@ type Result struct {
 	RemediationActions []string
 	// ObservedStrings holds the observed values that are strings, by name.
 	ObservedStrings map[string]string
+	// XidEvents is an Xid result's observed "events", one per distinct line.
+	XidEvents []XidEvent
+	// XidEventsErr is set when the observed "events" value could not be read.
+	XidEventsErr error
+}
+
+// XidEvent is one entry of an Xid result's "events"; identical lines share one.
+type XidEvent struct {
+	NVLink5        *NVLink5Detail  `json:"nvlink5,omitempty"`
+	RecoveryAction *RecoveryAction `json:"recovery_action,omitempty"`
+	GPC            *int64          `json:"gpc,omitempty"`
+	TPC            *int64          `json:"tpc,omitempty"`
+	SM             *int64          `json:"sm,omitempty"`
+	PCIAddress     string          `json:"pci_address"`
+	Message        string          `json:"message"`
+	XidCode        int64           `json:"xid_code"`
+	// Sequence is the 1-based position of the first line in NVHV's journal
+	// scan, comparable across one call's results; zero if unknown.
+	Sequence int64 `json:"sequence,omitempty"`
+	// LastSequence is the position of a grouped event's last line, if it differs.
+	LastSequence int64 `json:"last_sequence,omitempty"`
+}
+
+// Position is the event's last line, so a line repeated after another event
+// sorts after it.
+func (e XidEvent) Position() int64 {
+	return max(e.Sequence, e.LastSequence)
+}
+
+// NVLink5Detail is the decoded part of an NVLink5 line (Xid 144-150).
+type NVLink5Detail struct {
+	SubComponent string `json:"sub_component"`
+}
+
+// RecoveryAction is the change an Xid 154 line reports, as hex codes such as
+// "0x0" (None).
+type RecoveryAction struct {
+	ToCode string `json:"to_code"`
 }

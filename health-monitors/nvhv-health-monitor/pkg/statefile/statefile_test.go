@@ -26,8 +26,17 @@ import (
 func TestRoundTrip(t *testing.T) {
 	f := File{Path: filepath.Join(t.TempDir(), "sub", "state.json")}
 
-	want := State{UnreachableRaised: true, CollectionRaised: []string{"xid", "gpu"}, XidLastTo: 1700000000}
+	want := State{
+		UnreachableRaised: true,
+		CollectionRaised:  []string{"xid", "gpu"},
+		XidLastTo:         1_700_000_000_123_456,
+		BootID:            "boot-1",
+	}
 	require.NoError(t, f.WriteState(want))
+
+	raw, err := os.ReadFile(f.Path)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `"xidLastTo":1700000000123456`, "saved under xidLastTo, in microseconds")
 
 	got, err := f.ReadSavedState()
 	require.NoError(t, err)
