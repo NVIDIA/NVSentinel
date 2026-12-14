@@ -228,7 +228,7 @@ sequenceDiagram
 fault-remediation already reaches both decision points today:
 
 1. **The repair failed.** The CR condition is `False`. Today fault-remediation drops the remediation and starts a new CR of the same action at the next event. Under a profile, it moves the fault to the next tier instead.
-2. **The fault came back.** The CR succeeded, and an unhealthy event for the same fault arrives with a creation time after the start of the CR. Today fault-remediation treats it as a new remediation of the same action. Under a profile, it moves the fault to the next tier instead.
+2. **The fault came back.** The CR succeeded, and an unhealthy event for the same fault arrives with a creation time after the CR finished. Today fault-remediation treats an event created after the start of the CR as a new remediation of the same action. Under a profile, it moves the fault to the next tier only for an event created after the CR finished, so a report from during the repair does not start a more disruptive tier.
 
 If a tier has no CR result, for example because a fault-remediation rule set stopped the action, fault-remediation does not escalate. It logs the fault and increments a metric.
 
@@ -273,7 +273,7 @@ fault-quarantine keys each annotation entry by agent and the fault's key, so the
 
 **Several faults on one node.** Each fault has its own request. If two faults reach a full-node tier, fault-remediation holds the second event while a CR of the same equivalence group runs, and the result of that CR closes it. janitor also takes a per-node lock for each reboot, terminate and GPU reset. CRs of different equivalence groups that a CR controller other than janitor handles can still run at once, as they can today.
 
-**A limit for the fleet.** The fault-quarantine circuit breaker counts only nodes that it cordons, and an escalation runs on a node that is already cordoned. So fault-remediation counts the requests in its cache, and `maxConcurrentNodes` limits how many nodes can have one at the same time. At the limit, fault-remediation waits, keeps today's behaviour for the fault, and increments a metric. Requests at a handoff tier do not count.
+**A limit for the fleet.** The fault-quarantine circuit breaker counts only nodes that it cordons, and an escalation runs on a node that is already cordoned. So fault-remediation counts the distinct nodes that have a request in its cache, and `maxConcurrentNodes` limits that number. Several faults on one node count once. At the limit, fault-remediation waits, keeps today's behaviour for the fault, and increments a metric. Requests at a handoff tier do not count.
 
 **Node claim.** Before it publishes, the reconciler takes the per-node claim lease that the MaintenanceRequest and ValidationRequest controllers share. Planned maintenance wins. A tier's action can itself create a MaintenanceRequest, for example to schedule a hardware repair. The two requests stay separate objects.
 
@@ -309,7 +309,7 @@ A finalizer holds the request until lifecycle-manager has published the healthy 
 
 ### Changes in other components
 
-- **fault-remediation** adds the profiles, the rule sets and `maxConcurrentNodes`. It creates, updates and deletes EscalationRequests, skips events of earlier tiers, and sets `remediation-failed` only after the last tier. Its RBAC gains access to EscalationRequests.
+- **fault-remediation** adds the profiles, the rule sets and `maxConcurrentNodes`. It creates, updates and deletes EscalationRequests, records when each CR finished, skips events of earlier tiers, and sets `remediation-failed` only after the last tier. Its RBAC gains access to EscalationRequests.
 - **lifecycle-manager** adds the CRD, the reconciler and a validating webhook. The webhook accepts `spec` changes only from fault-remediation's service account. The reconciler publishes with the publisher of the MaintenanceRequest controller.
 - **platform-connectors**: deduplication must not treat an escalated event of a deduplicated check, such as `SysLogsXIDError`, as a repeat of the monitor's event. Otherwise fault-quarantine never sees it. [#2697](https://github.com/NVIDIA/NVSentinel/issues/2697) adds `recommendedAction` and `customRecommendedAction` to the key. An event or override that sets `escalationProfile` also gets it in `keepMetadata`, so Kubernetes mode keeps it.
 - **fault-quarantine** compares the effective action, not only `recommendedAction`, when it decides whether an event replaces an existing entry. Today an entry that moves between two custom actions keeps the old one.
