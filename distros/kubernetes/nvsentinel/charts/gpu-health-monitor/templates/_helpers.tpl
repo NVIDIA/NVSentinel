@@ -389,7 +389,7 @@ template names are global; this chart also renders standalone. Keep them in step
 {{- if and (include "gpu-health-monitor.publish.enabled" .) (eq (include "gpu-health-monitor.publish.tlsMode" .) "required") -}}
 - name: platform-connector-deployment-ca
   secret:
-    secretName: platform-connector-deployment-grpc-cert
+    secretName: {{ include "gpu-health-monitor.publish.caSecretName" . | quote }}
     items:
       - key: ca.crt
         path: ca.crt
@@ -484,3 +484,41 @@ IPv6 section in docs/configuration/README.md.
 {{- end -}}
 {{- $stagger -}}
 {{- end }}
+
+{{/*
+SuppressedErrorCodes, joined for the INI config. An entry with a severity suffix
+must be CODE:WARN or CODE:FAIL (any case), the only form the monitor accepts.
+Without this check a typo such as CODE:WRN renders fine and then stops every
+gpu-health-monitor pod at startup.
+*/}}
+{{- define "gpu-health-monitor.suppressedErrorCodes" -}}
+{{- $codes := .Values.dcgmHealthCheck.suppressedErrorCodes | default list -}}
+{{- if not (kindIs "slice" $codes) -}}
+{{- fail (printf "gpu-health-monitor.dcgmHealthCheck.suppressedErrorCodes must be a list, got %s %v" (kindOf $codes) $codes) -}}
+{{- end -}}
+{{- range $entry := $codes -}}
+{{- $text := toString $entry -}}
+{{- if and (contains ":" $text) (not (regexMatch "(?i)^\\s*[A-Za-z0-9_]+\\s*:\\s*(WARN|FAIL)\\s*$" $text)) -}}
+{{- fail (printf "gpu-health-monitor.dcgmHealthCheck.suppressedErrorCodes entry %q is invalid; a severity suffix must be :WARN or :FAIL (any case), as in DCGM_FR_NVLINK_ERROR_CRITICAL:WARN" $text) -}}
+{{- end -}}
+{{- end -}}
+{{- join "," $codes -}}
+{{- end }}
+
+{{/*
+Secret with the CA of the deployment platform connector in ca.crt: the Secret
+that cert-manager writes, or the user's Secret when
+global.platformConnectorDeployment.tls.certProvider is user-supplied. A copy of
+nvsentinel.pcDeployment.certSecretName in the umbrella chart; keep them in step.
+*/}}
+{{- define "gpu-health-monitor.publish.caSecretName" -}}
+{{- $tls := (((.Values.global).platformConnectorDeployment).tls) | default dict -}}
+{{- $provider := $tls.certProvider | default "cert-manager" -}}
+{{- if eq $provider "user-supplied" -}}
+{{- required "global.platformConnectorDeployment.tls.userSuppliedCert.secretName is required when global.platformConnectorDeployment.tls.certProvider is user-supplied" (($tls.userSuppliedCert).secretName) -}}
+{{- else if eq $provider "cert-manager" -}}
+platform-connector-deployment-grpc-cert
+{{- else -}}
+{{- fail (printf "global.platformConnectorDeployment.tls.certProvider must be \"cert-manager\" or \"user-supplied\", got %q." $provider) -}}
+{{- end -}}
+{{- end -}}

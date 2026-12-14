@@ -48,9 +48,6 @@ const (
 		`node.metadata.labels["dgxc.nvidia.com/nvsentinel-state"] == "quarantined"`
 )
 
-// The rule sets below are placed on TomlConfig directly. LoadTomlConfig still rejects
-// ruleSets, so a production process cannot reach this code until that rejection is removed.
-
 func TestReconciler_StopRule_MatchDoesNotDrain(t *testing.T) {
 	setup := setupStopTest(t, "stop-match", stopPoolExpression)
 	createNamespace(setup.ctx, t, setup.client, "app-ns")

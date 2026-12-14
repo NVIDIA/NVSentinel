@@ -62,8 +62,8 @@ func TestMain(m *testing.M) {
 }
 
 // runWithEnvtest installs the CRD of the Helm chart, with one more field at each level of spec, as a newer
-// release can add. It adds the same field to the section of fault-quarantine. The writer and the node store must
-// keep these fields.
+// release can add. It adds the same field to each section of status. The writer and the node stores must keep
+// these fields.
 func runWithEnvtest(m *testing.M) int {
 	crd, err := chartCRDWithFutureFields()
 	if err != nil {
@@ -139,9 +139,13 @@ func chartCRDWithFutureFields() (*apiextensionsv1.CustomResourceDefinition, erro
 		crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"] = spec
 
 		status := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["status"]
-		quarantine := status.Properties["faultQuarantine"]
-		addFuture(&quarantine)
-		status.Properties["faultQuarantine"] = quarantine
+
+		for _, name := range []string{"faultQuarantine", "nodeDrainer", "faultRemediation"} {
+			section := status.Properties[name]
+			addFuture(&section)
+			status.Properties[name] = section
+		}
+
 		crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["status"] = status
 
 		return crd, nil

@@ -104,7 +104,7 @@ func setupDirectTest(t *testing.T, userNamespaces []config.UserNamespace, dryRun
 		SystemNamespaces:              "kube-*",
 		DeleteAfterTimeoutMinutes:     5,
 		NotReadyTimeoutMinutes:        2,
-		DrainGPUPods:                  false,
+		DrainOnlyConfiguredDevicePods: false,
 		UserNamespaces:                userNamespaces,
 		PartialDrainEnabled:           partialDrainEnabled,
 		PartialRemediationEntityTypes: modeltest.GPUEntityTypes(),

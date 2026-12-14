@@ -59,6 +59,7 @@ spec:
           args:
             - "--metrics-bind-address=:{{ ((.Values.global).metricsPort) | default 2112 }}"
             - "--health-probe-bind-address=:8081"
+            - "--leader-elect=true"
             - "--config=/etc/nvsentinel/janitor/config.yaml"
             - "--webhook-cert-path={{ .Values.webhook.certDir }}"
             - "--webhook-cert-name=tls.crt"

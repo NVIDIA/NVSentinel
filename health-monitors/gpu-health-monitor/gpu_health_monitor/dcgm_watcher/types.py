@@ -46,6 +46,10 @@ class DCGMWatcherConfig:
     thermal_margin_enabled: bool = False
     dcgm_mode: str = "remote"
     suppressed_error_codes: frozenset[str] | None = None
+    # (error code, severity) pairs from SuppressedErrorCodes entries with a
+    # severity suffix, for example DCGM_FR_NVLINK_ERROR_CRITICAL:WARN. Only
+    # health check incidents carry a severity, so field watches ignore these.
+    suppressed_error_code_severities: frozenset[tuple[str, HealthStatus]] | None = None
     suppress_unbridged_pcie_nvlink_down: bool = False
     probe_deadline_seconds: float = 0.0
     thermal_margin_min_consecutive_polls: int = 1

@@ -35,6 +35,11 @@ type DrainEvaluator interface {
 	// Database-agnostic method
 	EvaluateEventWithDatabase(context.Context, model.HealthEventWithStatus, queue.DataStore,
 		datastore.HealthEventStore, RecordDrainDecisionFunc) (*DrainActionResult, error)
+	// EvaluateFault and EvaluateRecordedDrain serve the NodeStore loop of Kubernetes mode (ADR-067).
+	EvaluateFault(ctx context.Context, event *protos.HealthEvent, node *v1.Node, method string,
+		joins func(scope *protos.Entity) bool) (*protos.DrainDecision, *DrainActionResult, error)
+	EvaluateRecordedDrain(ctx context.Context, event *protos.HealthEvent,
+		decision *protos.DrainDecision) (*DrainActionResult, error)
 }
 
 // RecordDrainDecisionFunc stores the drain decision that a pass chooses for an event with no
@@ -62,6 +67,7 @@ type InformersInterface interface {
 	FindEvictablePodsInNamespaceAndNode(context.Context, string, string, *protos.Entity,
 		...informers.PodFilter) ([]*v1.Pod, error)
 	GetNode(string) (*v1.Node, error)
+	GetLiveNode(context.Context, string) (*v1.Node, error)
 	NodeDeleted(context.Context, string) (bool, error)
 }
 

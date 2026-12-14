@@ -147,6 +147,12 @@ func run() error {
 		return fmt.Errorf("failed to initialize components: %w", err)
 	}
 
+	if components.NodeStore != nil {
+		ff.Set("custom_drain", components.CustomDrainEnabled)
+
+		return runNodeStore(g, gCtx, components, readinessChecker)
+	}
+
 	readinessChecker.SetWatcher(components.EventWatcher)
 
 	ff.Set("custom_drain", components.CustomDrainEnabled)
@@ -164,20 +170,7 @@ func run() error {
 	components.QueueManager.Start(gCtx)
 
 	// Handle cold start - re-process any events that were in-progress during restart.
-	if components.StartFresh {
-		slog.InfoContext(gCtx, "Skipping cold start because resume-control CREATE was consumed")
-	} else {
-		slog.InfoContext(gCtx, "Handling cold start")
-
-		if err := coldstart.Handle(gCtx, coldstart.Dependencies{
-			QueueManager:       components.QueueManager,
-			DatabaseClient:     components.DatabaseClient,
-			HealthEventStore:   components.DataStore.HealthEventStore(),
-			ColdStartAfterTime: components.ColdStartAfterTime,
-		}); err != nil {
-			slog.ErrorContext(gCtx, "Cold start handling failed", "error", err)
-		}
-	}
+	handleColdStart(gCtx, components)
 
 	slog.InfoContext(gCtx, "Starting database event watcher")
 
@@ -208,6 +201,40 @@ func run() error {
 	})
 
 	// Wait for all goroutines to finish
+	return g.Wait()
+}
+
+// handleColdStart re-processes the events that were in progress during a restart, unless resume-control CREATE was
+// consumed.
+func handleColdStart(gCtx context.Context, components *initializer.Components) {
+	if components.StartFresh {
+		slog.InfoContext(gCtx, "Skipping cold start because resume-control CREATE was consumed")
+
+		return
+	}
+
+	slog.InfoContext(gCtx, "Handling cold start")
+
+	if err := coldstart.Handle(gCtx, coldstart.Dependencies{
+		QueueManager:       components.QueueManager,
+		DatabaseClient:     components.DatabaseClient,
+		HealthEventStore:   components.DataStore.HealthEventStore(),
+		ColdStartAfterTime: components.ColdStartAfterTime,
+	}); err != nil {
+		slog.ErrorContext(gCtx, "Cold start handling failed", "error", err)
+	}
+}
+
+// runNodeStore runs node-drainer in Kubernetes mode (ADR-067) until gCtx ends. There is no change stream and no cold
+// start: each pass reads the current state of a node. An error of the loop stops the process, so it exits with 1.
+func runNodeStore(g *errgroup.Group, gCtx context.Context, components *initializer.Components,
+	readinessChecker *server.DatastoreReadinessChecker) error {
+	g.Go(func() error {
+		defer components.QueueManager.Shutdown() // NewReconciler starts the queue of database mode
+
+		return components.Reconciler.RunNodeStore(gCtx, components.NodeStore, readinessChecker, nil)
+	})
+
 	return g.Wait()
 }
 

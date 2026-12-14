@@ -326,19 +326,14 @@ func TestWatch_APIServerStalls_ReturnsWhenCtxEnds(t *testing.T) {
 	require.ErrorIs(t, <-done, context.DeadlineExceeded)
 }
 
-// The provider implements the NodeStore of fault-quarantine only.
+// The provider implements the NodeStore of fault-quarantine, node-drainer and fault-remediation, and of no other
+// consumer.
 func TestNodeStore_OtherConsumer_IsUnsupported(t *testing.T) {
-	ds := &DataStore{client: testClient, config: testConfig}
+	store := (&DataStore{client: testClient, config: testConfig}).NodeStore("unknown")
 
-	for _, consumer := range []datastore.Consumer{"node-drainer", "fault-remediation", "unknown"} {
-		t.Run(string(consumer), func(t *testing.T) {
-			store := ds.NodeStore(consumer)
+	_, err := store.Watch(t.Context())
+	require.ErrorIs(t, err, datastore.ErrNodeStoreUnsupported)
 
-			_, err := store.Watch(t.Context())
-			require.ErrorIs(t, err, datastore.ErrNodeStoreUnsupported)
-
-			_, err = store.View(t.Context(), "node")
-			require.ErrorIs(t, err, datastore.ErrNodeStoreUnsupported)
-		})
-	}
+	_, err = store.View(t.Context(), "node")
+	require.ErrorIs(t, err, datastore.ErrNodeStoreUnsupported)
 }

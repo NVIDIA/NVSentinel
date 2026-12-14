@@ -81,6 +81,7 @@ type Collector struct {
 	nvml        nvmlClient
 	nicTopo     NICTopoCollector
 	skippedGPUs prometheus.Counter
+	failed      []string
 }
 
 // WithSkippedGPUCounter records GPUs omitted because their identity cannot be queried.
@@ -97,10 +98,25 @@ func NewCollector(nvmlWrapper nvmlClient, topo NICTopoCollector, options ...func
 	return c
 }
 
+// The collection steps that run nvidia-smi, as reported by FailedSteps.
+const (
+	StepNVLink = "nvlink"
+	StepTopo   = "topo"
+)
+
+// FailedSteps returns the steps of the last Collect whose nvidia-smi output could not be used.
+// Collect continues without them and leaves their fields empty, so the caller can keep a
+// previous metadata file instead of writing this one.
+func (c *Collector) FailedSteps() []string {
+	return c.failed
+}
+
 // Collect gathers GPU metadata via NVML (device info, NVLink topology,
 // NVSwitch PCIs, and for driver ≥ R560 the chassis serial) and enriches
 // it with the nvidia-smi topo -m matrix.
 func (c *Collector) Collect(ctx context.Context) (*model.GPUMetadata, error) {
+	c.failed = nil
+
 	count, err := c.nvml.GetDeviceCount()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get GPU device count: %w", err)
@@ -140,11 +156,14 @@ func (c *Collector) Collect(ctx context.Context) (*model.GPUMetadata, error) {
 	if err := c.populateNICTopology(ctx, metadata, count); err != nil {
 		// Without NIC topology, the NIC monitor cannot start. When a GPU was also skipped, failing keeps the
 		// last usable file, which has the healthy GPUs and their topology.
+		// The caller's carry-over of failed steps does not help here: it needs a previous file with the same GPUs.
 		if skipped := count - len(metadata.GPUs); skipped > 0 {
 			return nil, fmt.Errorf("skipped %d of %d GPUs and could not collect NIC topology: %w", skipped, count, err)
 		}
 
 		slog.Warn("No NIC topology, nic_topology will be empty and gpu numa_node -1", "error", err)
+
+		c.failed = append(c.failed, StepTopo)
 	}
 
 	return metadata, nil
@@ -345,6 +364,8 @@ func (c *Collector) prepareTopologyData(
 	parsedTopology, err := c.nvml.ParseNVLinkTopologyWithContext(ctx)
 	if err != nil {
 		slog.Warn("Failed to parse nvidia-smi topology, remote link IDs will be -1", "error", err)
+
+		c.failed = append(c.failed, StepNVLink)
 
 		parsedTopology = make(map[int]nvml.GPUNVLinkTopology)
 	}

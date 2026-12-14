@@ -206,7 +206,7 @@ spec:
       {{- if and .Values.clientCertMountPath $pgClientCert }}
       - name: postgresql-client-cert-original
         secret:
-          secretName: postgresql-client-cert
+          secretName: {{ include "nvsentinel.datastore.postgresClientCertSecretName" . | quote }}
           optional: false
       - name: client-certs-fixed
         emptyDir: {}

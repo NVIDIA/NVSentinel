@@ -432,6 +432,7 @@ The dedicated guide of each module documents its additional configuration option
 - [Lifecycle Manager](./lifecycle-manager.md)
 - [Validation](./validation.md)
 - [Node Drainer](./node-drainer.md)
+- [Stop a Drain with Rule Sets](./node-drainer-rule-sets.md)
 - [Fault Remediation](./fault-remediation.md)
 - [Preflight](./preflight.md)
 - [Event Exporter](./event-exporter.md)

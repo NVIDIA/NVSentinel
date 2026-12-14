@@ -17,6 +17,8 @@ package main
 import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
+
+	"github.com/nvidia/nvsentinel/metadata-collector/pkg/collector"
 )
 
 // newCollectionCompletedGauge makes a collection that never finishes alertable: the metrics
@@ -36,6 +38,24 @@ func newSkippedGPUCounter(reg prometheus.Registerer) prometheus.Counter {
 		Name: "metadata_collector_gpus_skipped_total",
 		Help: "GPUs that NVML lists but whose handle, UUID, PCI address, or name could not be read. " +
 			"These GPUs are missing from gpus in gpu_metadata.json; their topology can appear in unidentified_gpus. " +
-			"Collection fails if all GPUs are skipped.",
+			"Collection fails if all GPUs are skipped, or if one is skipped and NIC topology cannot be collected.",
 	})
+}
+
+// newNvidiaSmiFailuresCounter makes a degraded collection visible: collection still completes
+// when an nvidia-smi step fails, so the completed timestamp alone reads healthy.
+//
+// Both series are created at 0, so the first failure is an increase that increase() can see.
+func newNvidiaSmiFailuresCounter(reg prometheus.Registerer) *prometheus.CounterVec {
+	failures := promauto.With(reg).NewCounterVec(prometheus.CounterOpts{
+		Name: "metadata_collector_nvidia_smi_failures_total",
+		Help: "nvidia-smi steps whose output could not be used, by command. " +
+			"A failed step's fields are taken from the previous metadata file when it is from the same driver version " +
+			"and GPUs. Nothing is written when collection is cut short by shutdown.",
+	}, []string{"command"})
+
+	failures.WithLabelValues(collector.StepNVLink)
+	failures.WithLabelValues(collector.StepTopo)
+
+	return failures
 }

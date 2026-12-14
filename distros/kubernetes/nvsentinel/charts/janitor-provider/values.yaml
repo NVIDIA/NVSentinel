@@ -104,7 +104,7 @@ auth:
 # The janitor-provider module supports multiple cloud providers for node reboot operations
 # Configure the appropriate CSP for your environment
 csp:
-  # CSP provider type (kind, kwok, aws, gcp, azure, oci, nebius, lambda, akamai, generic, label)
+  # CSP provider type (kind, kwok, aws, gcp, azure, oci, nebius, lambda, akamai, verda, generic, label)
   # - kind: For local development with kind clusters (simulated reboots)
   # - kwok: For testing with kwok (simulated nodes)
   # - aws: For AWS EKS clusters
@@ -114,6 +114,7 @@ csp:
   # - nebius: For Nebius Managed Kubernetes (MK8s) clusters
   # - lambda: For Lambda Cloud clusters (reboot = power cycle, terminate = terminate instance)
   # - akamai: For Akamai Cloud (LKE) clusters (reboot = instance reboot, terminate = recycle the LKE node)
+  # - verda: For Verda Cloud Instant Clusters (reboot = force shutdown, then boot of the node's VM; no terminate)
   # - generic: For bare-metal / on-premises clusters (reboots via privileged Job)
   # - label: Request reboot/terminate by labeling the Node (default keys are NKE)
   provider: "kind"
@@ -307,4 +308,20 @@ csp:
     apiTokenSecretRef:
       name: ""
       key: "LINODE_TOKEN"
+
+  verda:
+    # clusterId is the UUID of the Verda Instant Cluster that runs NVSentinel,
+    # set via VERDA_CLUSTER_ID. Required when provider=verda.
+    clusterId: ""
+    # credentialsSecretRef names the Secret that holds the client ID and secret
+    # of the project's Verda Cloud API credentials. Required when provider=verda.
+    # Example:
+    #   credentialsSecretRef:
+    #     name: verda-api-credentials
+    #     clientIdKey: client_id
+    #     clientSecretKey: client_secret
+    credentialsSecretRef:
+      name: ""
+      clientIdKey: "client_id"
+      clientSecretKey: "client_secret"
 

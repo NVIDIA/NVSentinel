@@ -62,12 +62,15 @@ deleteAfterTimeoutMinutes: 60
 # Default: 5 minutes if not specified (validated in config.go)
 notReadyTimeoutMinutes: 5
 
-# Flag to restrict draining to GPU workloads
-# If enabled, only pods with the metadata-collector device annotation
-# (indicating assigned GPU devices) are eligible for draining. Pods without
-# the annotation are also eligible if they request GPUs through container
-# limits or a DRA ResourceClaim for the gpu.nvidia.com DeviceClass
-# Default: false if not specified
+# Restrict full drains to the pods that use a device listed in
+# global.partialRemediationEntityTypes (NVIDIA GPUs by default).
+# A pod is eligible if it has the dgxc.nvidia.com/devices annotation from the
+# pod device mapper, or requests one of the devices through a container limit
+# or a DRA ResourceClaim. Other pods stay on the node.
+drainOnlyConfiguredDevicePods: false
+
+# Deprecated: use drainOnlyConfiguredDevicePods. The chart turns the option on when either
+# value is true.
 drainGPUPods: false
 
 # User namespace configuration with eviction modes
@@ -121,6 +124,27 @@ partialDrainEnabled: false
 # entity_value is a GPU UUID, so it adds a series per GPU. The drain_scope label on
 # node_drainer_events_processed_total already separates partial from full without it.
 partialDrainEntityMetricEnabled: false
+
+# ruleSets stops the drain for the nodes that match. node-drainer does not evict
+# pods for that health event, and fault-remediation does not create a maintenance
+# CR for it. node-drainer does not change the cordon or taints of fault-quarantine.
+# This release accepts only drain.stop: true. A stop rule set can use only Node rules.
+# Test for a label key before you read it. A missing key makes the rule fail.
+# The highest priority wins. Equal priorities keep the order of this list.
+# enabled defaults to true. Set enabled: false to keep the rule set without using it.
+# Add ruleSets in a separate Helm upgrade after upgrading node-drainer.
+# If an in-progress drain has no stored decision, a new stop rule can stop it.
+ruleSets: []
+#  - name: quarantine-only
+#    priority: 100
+#    match:
+#      all:
+#        - kind: Node
+#          expression: >-
+#            "example.com/pool" in node.metadata.labels &&
+#            node.metadata.labels["example.com/pool"] == "quarantine-only"
+#    drain:
+#      stop: true
 
 # Custom drain configuration for extensible drain handling
 # When enabled, node-drainer creates a customer-defined CR from a template instead of evicting pods directly
