@@ -147,10 +147,10 @@ func prepareCounterPoll(
 
 	events = append(events, evaluate(candidate, result.Devices)...)
 	// Sweep before the unobserved replay: latches the sweep consumes
-	// (disabled counter, ineligible device) drop to Breached=false and
-	// must not be re-asserted.
+	// (disabled counter, counter no longer fatal, ineligible device) drop
+	// to Breached=false and must not be re-asserted.
 	events = append(events, candidate.SweepStaleBreaches(
-		enabledCounterNames(deps.cfg),
+		enabledCounterSeverity(deps.cfg),
 		ineligibleDevices(result.Devices, deps.classifier),
 		deps.checkName,
 	)...)
@@ -170,14 +170,14 @@ func prepareCounterPoll(
 	return candidate, events, nil
 }
 
-// enabledCounterNames returns the counter names currently enabled in
-// the configuration; input to the stale-breach sweep.
-func enabledCounterNames(cfg *config.Config) map[string]bool {
+// enabledCounterSeverity maps each counter currently enabled in the
+// configuration to whether it is fatal; input to the stale-breach sweep.
+func enabledCounterSeverity(cfg *config.Config) map[string]bool {
 	out := make(map[string]bool, len(cfg.CounterDetection.Counters))
 
 	for _, c := range cfg.CounterDetection.Counters {
 		if c.Enabled {
-			out[c.Name] = true
+			out[c.Name] = c.IsFatal
 		}
 	}
 

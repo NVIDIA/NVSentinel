@@ -134,8 +134,8 @@ var counterDefinitions = map[string]counterDefinition{
 	},
 	"rnr_nak_retry_err": {
 		path:        "hw_counters/rnr_nak_retry_err",
-		isFatal:     true,
-		description: "Receiver Not Ready NAK retry exhausted - connection severed",
+		isFatal:     false,
+		description: "RNR NAK received - remote receiver had no receive buffer posted",
 	},
 	"roce_slow_restart": {
 		path:        "hw_counters/roce_slow_restart",

@@ -78,7 +78,7 @@ This monitor uses a binary severity model based on **workload impact**:
 │  │  └── hw_counters/                    →  Extended counters               │    │
 │  │      ├── roce_slow_restart           →  Victim flow oscillation         │    │
 │  │      ├── local_ack_timeout_err       →  ACK timeout (path issues)       │    │
-│  │      ├── rnr_nak_retry_err           →  Connection severed (FATAL)      │    │
+│  │      ├── rnr_nak_retry_err           →  RNR NAK received (non-fatal)    │    │
 │  │      └── req_transport_retries_exceeded → IB only (FATAL)               │    │
 │  │                                                                          │    │
 │  │  /sys/class/net/{interface}/statistics/                                  │    │
@@ -104,13 +104,13 @@ This monitor uses a binary severity model based on **workload impact**:
 │  │  ├── link_downed (Delta > 0)               →  FATAL                     │    │
 │  │  ├── excessive_buffer_overrun (any)        →  FATAL                     │    │
 │  │  ├── local_link_integrity_errors (any)     →  FATAL                     │    │
-│  │  ├── rnr_nak_retry_err (any)               →  FATAL                     │    │
 │  │  └── symbol_error_fatal (> 120/hour)       →  FATAL                     │    │
 │  │                                                                          │    │
 │  │  NON-FATAL THRESHOLDS (degradation event):                               │    │
 │  │  ├── symbol_error           > 10/sec       →  NON-FATAL                 │    │
 │  │  ├── link_error_recovery    > 5/min        →  NON-FATAL                 │    │
 │  │  ├── roce_slow_restart      > 10/sec       →  NON-FATAL                 │    │
+│  │  ├── rnr_nak_retry_err      any            →  NON-FATAL                 │    │
 │  │  └── carrier_changes        > 2/interval   →  NON-FATAL                 │    │
 │  │                                                                          │    │
 │  │  RECOVERY (when previously breached counter clears):                     │    │
@@ -215,10 +215,9 @@ The following counters represent **absolute deterministic failure** when they in
 |-------------------------------------|----------------------------------------------------------|-----------------------------------------------------------------------------------------|
 | **link_downed**                     | Port Training State Machine fails to maintain LinkUp     | Standard HPC applications do not support transparent dynamic rerouting of active QPs    |
 | **excessive_buffer_overrun_errors** | HCA internal ingress buffer overflows                    | Violates fundamental "lossless" contract; packet causing overrun is dropped immediately |
-| **RNR_nak_retry_err**               | Receiver Not Ready NAK retry exhausted                   | Terminal state of error handling; connection is severed                                 |
 | **local_link_integrity_errors**     | Raw physical errors exceed LocalPhyErrors hardware limit | Link is operating outside design specifications                                         |
 
-> **Note**: These four counters represent absolute deterministic failure. Additionally, `symbol_error` has a fatal threshold at > 120/hour (IBTA BER spec violation) via the `symbol_error_fatal` config entry. All other counters (symbol_error at > 10/sec, port_rcv_errors, etc.) are non-fatal degradation indicators.
+> **Note**: These three counters represent absolute deterministic failure. `rnr_nak_retry_err` is not one of them: it counts the RNR NAKs that the requester receives ([mlx5 kernel commit](https://github.com/torvalds/linux/commit/0ad17a8f7fa000cbfc51eedd7fddd20f7664e4b6)), including NAKs for requests that then succeed, and the cause is on the receiver. It is classified non-fatal. Additionally, `symbol_error` has a fatal threshold at > 120/hour (IBTA BER spec violation) via the `symbol_error_fatal` config entry. All other counters (symbol_error at > 10/sec, port_rcv_errors, etc.) are non-fatal degradation indicators.
 
 ### 2.5 The Transport Layer Retry Window
 
@@ -355,13 +354,13 @@ Fatal counter thresholds (configurable, defaults shown):
 ├── link_downed (Delta > 0)                    → QP disconnect (FATAL)
 ├── excessive_buffer_overrun_errors (any)      → Lossless violation (FATAL)
 ├── local_link_integrity_errors (any)          → Link outside spec (FATAL)
-├── rnr_nak_retry_err (any)                    → Connection severed (FATAL)
 └── symbol_error_fatal (> 120/hour)            → IBTA BER spec violation (FATAL)
 
 Non-fatal thresholds (configurable, defaults shown):
 ├── symbol_error           > 10/sec
 ├── link_error_recovery    > 5/min
 ├── roce_slow_restart      > 10/sec
+├── rnr_nak_retry_err      any increment
 └── carrier_changes        > 2/interval
 
 Persists (to hostPath-backed state file after each poll cycle):
@@ -407,12 +406,12 @@ All extended counters are **non-fatal** by default. They indicate congestion, re
 | **Integrity**  | `port_rcv_errors`       | **No**  | > 10/sec        | FCS/CRC Corruption (Bit Rot).                                                                                                        |
 | **Congestion** | `port_xmit_discards`    | **No**  | > 100/sec       | Congestion Collapse / PFC breakdown.                                                                                                 |
 | **Transport**  | `roce_slow_restart`     | **No**  | > 10/sec        | Victim Flow / Transport Oscillation (Straggler).                                                                                     |
-| **Transport**  | `rnr_nak_retry_err`     | **YES** | **> 0 (any)**   | RNR NAK retry exhausted; QP enters error state ([ref](https://man7.org/linux/man-pages/man3/ibv_modify_qp.3.html)).                  |
+| **Transport**  | `rnr_nak_retry_err`     | **No**  | > 0 (any)       | RNR NAK received; the remote receiver had no receive buffer posted. The request can still succeed.                                   |
 | **Timeout**    | `local_ack_timeout_err` | **No**  | > 1/sec         | Broken Path / Fabric Black Hole. Can be caused by remote app crash (see [Section 2.6](#26-transport-retry-count-exceeded-error-12)). |
 | **Interface**  | `carrier_changes`       | **No**  | > 2/interval    | Physical instability visible to OS.                                                                                                  |
 
 > **Key Insights:**
-> - **`rnr_nak_retry_err` > 0**: **FATAL** - Indicates RNR NAK retry exhausted; the connection has been severed.
+> - **`rnr_nak_retry_err` > 0**: Non-fatal. The requester received an RNR NAK; the cause is on the receiver, and the request can still succeed.
 > - **`roce_slow_restart` > 10/sec**: Primary indicator for Grey Failures. Indicates flow oscillation and straggler behavior.
 > - **`port_xmit_discards` > 100/sec**: Flow control breakdown. Network physically unable to handle load.
 > - **`symbol_error` > 10/sec**: Signature of "Dirty Fiber" or microscopic dust on connectors.
@@ -444,10 +443,10 @@ ibdiagnet -o /tmp/ibdiag_output
 
 - **`link_downed`** is **Fatal**. In running MPI/NCCL jobs, any increment (Delta > 0) guarantees job crash.
 - **`excessive_buffer_overrun_errors`** is **Fatal**. Violates fundamental "lossless" contract; packet causing overrun is dropped immediately.
-- **`rnr_nak_retry_err`** is **Fatal**. Indicates Receiver Not Ready NAK retry exhausted; the connection has been severed.
+- **`rnr_nak_retry_err`** is **Non-Fatal**. It counts the RNR NAKs that the requester receives, including NAKs for requests that then succeed. The cause is on the receiver.
 - **`local_link_integrity_errors`** is **Fatal**. This counter is a "meta-threshold"—it only increments when raw physical errors exceed the hardware-defined LocalPhyErrors cap.
 - **`symbol_error`** uses **PAM4 (HDR/NDR)** considerations. Zero-tolerance is obsolete for modern links; non-zero raw BER is expected. Monitor velocity for degradation trends.
-- Most `hw_counters` are **Non-Fatal** by default—they indicate degradation that should be monitored but doesn't immediately crash workloads. Exception: `rnr_nak_retry_err` is fatal.
+- Most `hw_counters` are **Non-Fatal** by default—they indicate degradation that should be monitored but doesn't immediately crash workloads.
 
 ### 4.5 Consolidated Deterministic Failure Thresholds (Defaults)
 
@@ -461,7 +460,6 @@ Breaching these thresholds **guarantees application failure** or mandatory node 
 |-----------------------------------|----------|-------------------------|---------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `link_downed`                     | Standard | **Delta > 0 (Runtime)** | **YES** | Logical path destruction; QP disconnect. Standard HPC apps don't support transparent QP rerouting.                                                                | [HPE ClusterStor](https://support.hpe.com/hpesc/public/docDisplay?docId=sd00001143en_us)                                                                                                                                             |
 | `excessive_buffer_overrun_errors` | Standard | **> 0 (Any)**           | **YES** | Lossless guarantee violation; packet dropped immediately. HCA ingress buffer overflow.                                                                            | [IBM Redbooks](https://www.redbooks.ibm.com/redbooks/pdfs/sg247767.pdf)                                                                                                                                                              |
-| `rnr_nak_retry_err`               | Extended | **> 0 (Any)**           | **YES** | Receiver Not Ready NAK retry exhausted; QP transitions to error state (`IBV_WC_RNR_RETRY_EXC_ERR`). Connection cannot recover without application-level teardown. | [ibv_modify_qp(3) - rnr_retry QP attr](https://man7.org/linux/man-pages/man3/ibv_modify_qp.3.html), [NVIDIA RDMA Programming](https://docs.nvidia.com/networking/display/rdmaawareprogrammingv17/queue+pair+bringup+(ibv_modify_qp)) |
 | `local_link_integrity_errors`     | Standard | **> 0 (Any)**           | **YES** | Physical error density exceeds hardware-defined LocalPhyErrors cap. Link outside spec.                                                                            | [HPE ClusterStor](https://support.hpe.com/hpesc/public/docDisplay?docId=sd00001143en_us)                                                                                                                                             |
 | `symbol_error_fatal`              | Standard | **> 120/hour**          | **YES** | IBTA BER spec violation (10E-12). Link operating outside specification; FEC margin exhausted.                                                                     | [Oracle/IBTA BER Threshold](https://docs.oracle.com/cd/E19654-01/820-7751-12/z40004881932077.html)                                                                                                                                   |
 
@@ -498,7 +496,7 @@ The following analysis validates the efficacy of the proposed monitoring design 
 *   **RoCE Slow Restart (`roce_slow_restart` > 10/sec)**: Primary indicator for Grey Failures. Indicates a flow is timing out and resetting its congestion window repeatedly. This creates stragglers that stall the entire GPU fleet during collective operations (AllReduce).
 *   **Local ACK Timeout (`local_ack_timeout_err` > 1/sec)**: In a reliable lossless network, ACKs should not be lost. A persistent rate of 1/sec implies a "Fabric Black Hole" (e.g., a specific bad ECMP path).
 
-> **Note on `rnr_nak_retry_err`**: This counter is **FATAL** (not a non-fatal threshold). Any increment indicates the Receiver Not Ready NAK retry limit has been exhausted and the connection has been severed. This is a terminal state of error handling.
+> **Note on `rnr_nak_retry_err`**: This counter is **non-fatal**. It counts the RNR NAKs that the requester receives, including NAKs for requests that then succeed, and the cause is on the receiver. An exhausted RNR retry limit is a different condition (`IBV_WC_RNR_RETRY_EXC_ERR`), which this counter does not isolate.
 >
 > **Final Verdict**: These thresholds are calibrated to distinguish between background noise (standard FEC activity) and pathological hardware degradation that threatens AI training efficiency.
 
@@ -513,8 +511,7 @@ For Mellanox devices (IB and RoCE), the monitor reads:
     *   Fatal counters: `link_downed`, `local_link_integrity_errors`, `excessive_buffer_overrun_errors`
     *   Two-tier counter: `symbol_error` — non-fatal at > 10/sec (degradation warning), fatal at > 120/hour (IBTA BER spec violation)
 2.  **Extended Counters**: `/sys/class/infiniband/{dev}/ports/1/hw_counters/`
-    *   Fatal counter: `rnr_nak_retry_err`
-    *   Non-fatal counters for degradation monitoring
+    *   Non-fatal counters for degradation monitoring, including `rnr_nak_retry_err`
 
 > **Note**: Mellanox throughput counters (`port_rcv_data`, `port_xmit_data`) are in 4-byte words. Multiply by 4 to get bytes.
 
@@ -525,7 +522,6 @@ For Mellanox devices (IB and RoCE), the monitor reads:
 | `symbol_error_fatal`              | `/sys/class/infiniband/{dev}/ports/{port}/counters/symbol_error`                    | > 120/hour      |
 | `local_link_integrity_errors`     | `/sys/class/infiniband/{dev}/ports/{port}/counters/local_link_integrity_errors`     | Delta > 0       |
 | `excessive_buffer_overrun_errors` | `/sys/class/infiniband/{dev}/ports/{port}/counters/excessive_buffer_overrun_errors` | Delta > 0       |
-| `rnr_nak_retry_err`               | `/sys/class/infiniband/{dev}/ports/{port}/hw_counters/rnr_nak_retry_err`            | Delta > 0       |
 
 > **Note**: `symbol_error` has two default config entries: `symbol_error` (non-fatal, > 10/sec for degradation) and `symbol_error_fatal` (fatal, > 120/hour per [IBTA specification (10E-12 BER)](https://docs.oracle.com/cd/E19654-01/820-7751-12/z40004881932077.html)). Both read from the same sysfs file. On PAM4 links (HDR/NDR), some non-zero symbol errors are expected; tune the fatal threshold if 120/hour is too sensitive for your environment.
 
@@ -969,11 +965,6 @@ counterDetection:
       thresholdType: delta
       threshold: 0              # Any increment is fatal
       
-    - name: rnr_nak_retry_err
-      enabled: true
-      thresholdType: delta
-      threshold: 0              # Any increment is fatal
-    
     #--------------------------------------------------------------------------
     # NON-FATAL COUNTER PROFILES (severity/action owned by code)
     # These counters indicate degradation requiring monitoring
@@ -1016,6 +1007,11 @@ counterDetection:
       thresholdType: velocity
       threshold: 1.0
       velocityUnit: second
+
+    - name: rnr_nak_retry_err
+      enabled: true
+      thresholdType: delta
+      threshold: 0              # Any RNR NAK received
     
     # Congestion Indicators
     - name: port_xmit_discards
@@ -1248,7 +1244,6 @@ The monitor validates configuration at startup:
 | `link_downed`                     | `counters/`    | Delta > 0         | **REPLACE_VM** | Yes          |
 | `excessive_buffer_overrun_errors` | `counters/`    | Delta > 0         | **REPLACE_VM** | Yes          |
 | `local_link_integrity_errors`     | `counters/`    | Delta > 0         | **REPLACE_VM** | Yes          |
-| `rnr_nak_retry_err`               | `hw_counters/` | Delta > 0         | **REPLACE_VM** | Yes          |
 | `symbol_error_fatal`              | `counters/`    | > 120/hour        | **REPLACE_VM** | Yes          |
 
 ### Driver/Firmware Logs
@@ -1265,9 +1260,10 @@ For kernel log pattern details (fatal and non-fatal classifications, regex patte
 | `port_xmit_discards`    | `counters/`    | > 100/sec         | Monitor        | Yes          |
 | `roce_slow_restart`     | `hw_counters/` | > 10/sec          | Monitor        | Yes          |
 | `local_ack_timeout_err` | `hw_counters/` | > 1/sec           | Monitor        | Yes          |
+| `rnr_nak_retry_err`     | `hw_counters/` | Delta > 0         | Monitor        | Yes          |
 | `carrier_changes`       | interface      | > 2/interval      | Monitor        | Yes          |
 
-> **Note**: `rnr_nak_retry_err` is **FATAL** by default (see Fatal Counters table above). Counter thresholds can be overridden via configuration; severity changes should use platform connector / analyzer overrides.
+> **Note**: Counter thresholds can be overridden via configuration; severity changes should use platform connector / analyzer overrides.
 
 ### Design Principle
 

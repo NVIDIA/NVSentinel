@@ -86,7 +86,7 @@ Automatically excludes management NICs by NUMA locality and default-route detect
 
 #### InfiniBandDegradationCheck
 
-Polls InfiniBand hardware counters every 1 second. Emits fatal health events when counters such as `link_downed`, `rnr_nak_retry_err`, or `excessive_buffer_overrun_errors` increment. For a rate-based threshold breach, the check emits a health event at the severity configured for each counter. For example, `symbol_error > 10/sec` is non-fatal, and `symbol_error_fatal > 120/hour` is fatal. The check keeps the counter breach state across pod restarts.
+Polls InfiniBand hardware counters every 1 second. Emits fatal health events when counters such as `link_downed` or `excessive_buffer_overrun_errors` increment. For a rate-based threshold breach, the check emits a health event at the severity configured for each counter. For example, `symbol_error > 10/sec` is non-fatal, and `symbol_error_fatal > 120/hour` is fatal. The check keeps the counter breach state across pod restarts.
 
 #### InfiniBandCharDeviceCheck
 
@@ -311,11 +311,6 @@ nic-health-monitor:
         thresholdType: delta
         threshold: 0
 
-      - name: rnr_nak_retry_err              # Connection severed by retry exhaustion
-        enabled: true
-        thresholdType: delta
-        threshold: 0
-
       # Fatal PHY threshold
       - name: symbol_error_fatal             # IBTA BER spec violation (> 120/hour = fatal)
         enabled: true
@@ -348,6 +343,11 @@ nic-health-monitor:
         thresholdType: velocity
         threshold: 1.0
         velocityUnit: second
+
+      - name: rnr_nak_retry_err              # RNR NAK received (remote receiver had no receive buffer)
+        enabled: true
+        thresholdType: delta
+        threshold: 0
 
       # Congestion — non-fatal
       - name: port_xmit_discards             # TX discards due to flow control breakdown
