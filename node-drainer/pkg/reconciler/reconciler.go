@@ -139,6 +139,10 @@ func NewReconciler(
 		return nil, fmt.Errorf("failed to initialize drain evaluator: %w", err)
 	}
 
+	if dryRunEnabled && cfg.StateManager != nil {
+		cfg.StateManager = statemanager.NewDryRunStateManager(cfg.StateManager)
+	}
+
 	reconciler := &Reconciler{
 		Config:              cfg,
 		NodeEvictionContext: sync.Map{},

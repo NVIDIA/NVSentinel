@@ -1083,6 +1083,141 @@ func TestReconciler_DryRunMode(t *testing.T) {
 	}, 30*time.Second, 1*time.Second)
 }
 
+// TestReconciler_DryRunStateLabel runs each event once outside dry run and once in dry run. The run outside dry run
+// is the guard that the event changes the label. Dry run sets no node state label, with a plain set or with a set
+// that checks the current value, and leaves the outcome of the pass as it is outside dry run. A removal still clears
+// a label left on the node.
+func TestReconciler_DryRunStateLabel(t *testing.T) {
+	tomlConfig := config.TomlConfig{
+		EvictionTimeoutInSeconds:      config.Duration{Duration: 30 * time.Second},
+		SystemNamespaces:              "kube-*",
+		DeleteAfterTimeoutMinutes:     5,
+		NotReadyTimeoutMinutes:        2,
+		UserNamespaces:                []config.UserNamespace{{Name: "immediate-*", Mode: config.ModeImmediateEvict}},
+		RuleSets:                      []config.DrainRuleSet{stopRuleSet("dry-run-stop", stopPoolExpression)},
+		PartialDrainEnabled:           true,
+		PartialRemediationEntityTypes: modeltest.GPUEntityTypes(),
+	}
+	dryRun := setupConfiguredTest(t, tomlConfig, true)
+	live := setupConfiguredTest(t, tomlConfig, false)
+
+	tests := []struct {
+		name            string
+		nodeQuarantined model.Status
+		label           statemanager.NVSentinelStateLabelValue
+		userPod         bool
+		skip            bool // the event carries DrainOverrides.Skip
+		stopPool        bool // the node matches the stop rule set
+		wantErr         string
+		wantLiveLabel   statemanager.NVSentinelStateLabelValue
+		wantDryRunLabel statemanager.NVSentinelStateLabelValue
+	}{
+		{
+			name:            "drain with a user pod",
+			nodeQuarantined: model.Quarantined,
+			userPod:         true,
+			wantErr:         "immediate eviction completed, requeuing for status verification",
+			wantLiveLabel:   statemanager.DrainingLabelValue,
+		},
+		{
+			name:            "drain without user pods",
+			nodeQuarantined: model.Quarantined,
+			wantLiveLabel:   statemanager.DrainSucceededLabelValue,
+		},
+		{
+			name:            "drain of a quarantined node",
+			nodeQuarantined: model.Quarantined,
+			label:           statemanager.QuarantinedLabelValue,
+			wantLiveLabel:   statemanager.DrainSucceededLabelValue,
+			wantDryRunLabel: statemanager.QuarantinedLabelValue,
+		},
+		{
+			name:            "skip of a quarantined node",
+			nodeQuarantined: model.Quarantined,
+			label:           statemanager.QuarantinedLabelValue,
+			skip:            true,
+			wantLiveLabel:   statemanager.DrainSucceededLabelValue,
+			wantDryRunLabel: statemanager.QuarantinedLabelValue,
+		},
+		{
+			name:            "stop of a quarantined node",
+			nodeQuarantined: model.Quarantined,
+			label:           statemanager.QuarantinedLabelValue,
+			stopPool:        true,
+			wantLiveLabel:   statemanager.DrainStoppedLabelValue,
+			wantDryRunLabel: statemanager.QuarantinedLabelValue,
+		},
+		{
+			name:            "unquarantine removes a draining label",
+			nodeQuarantined: model.UnQuarantined,
+			label:           statemanager.DrainingLabelValue,
+		},
+	}
+
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, mode := range []struct {
+				name      string
+				setup     *testSetup
+				wantLabel statemanager.NVSentinelStateLabelValue
+			}{
+				{name: "live", setup: live, wantLabel: tt.wantLiveLabel},
+				{name: "dry-run", setup: dryRun, wantLabel: tt.wantDryRunLabel},
+			} {
+				setup := mode.setup
+				nodeName := fmt.Sprintf("state-label-%s-%d", mode.name, i)
+				namespace := "immediate-" + nodeName
+
+				labels := map[string]string{"test": "true"}
+				if tt.label != "" {
+					labels[statemanager.NVSentinelStateLabelKey] = string(tt.label)
+				}
+
+				if tt.stopPool {
+					labels["pool"] = "quarantine-only"
+				}
+
+				createNodeWithLabelsAndAnnotations(setup.ctx, t, setup.client, nodeName, labels, nil)
+				waitForNodeInInformer(t, setup.informersInstance, nodeName)
+
+				if tt.stopPool {
+					waitForCachedNodeLabel(t, setup.informersInstance, nodeName, "pool", "quarantine-only")
+				}
+
+				if tt.userPod {
+					createNamespace(setup.ctx, t, setup.client, namespace)
+					createPod(setup.ctx, t, setup.client, namespace, "user-pod", nodeName, v1.PodRunning, nil, nil, nil)
+					require.Eventually(t, func() bool {
+						pods, err := setup.informersInstance.FindEvictablePodsInNamespaceAndNode(setup.ctx, namespace,
+							nodeName, nil)
+						return err == nil && len(pods) == 1
+					}, 10*time.Second, 50*time.Millisecond)
+				}
+
+				event := createHealthEvent(healthEventOptions{nodeName: nodeName, nodeQuarantined: tt.nodeQuarantined})
+				if tt.skip {
+					event["healthevent"].(*protos.HealthEvent).DrainOverrides = &protos.BehaviourOverrides{Skip: true}
+				}
+
+				err := setup.reconciler.ProcessEventGeneric(setup.ctx, event, newRecordingStore(), setup.healthEventStore,
+					nodeName)
+				if tt.wantErr != "" {
+					require.ErrorContains(t, err, tt.wantErr, mode.name)
+				} else {
+					require.NoError(t, err, mode.name)
+				}
+
+				// The state manager writes the label before the pass returns.
+				if mode.wantLabel == "" {
+					requireNoNodeStateLabel(t, setup, nodeName)
+				} else {
+					require.Equal(t, mode.wantLabel, nodeStateLabel(t, setup, nodeName), mode.name)
+				}
+			}
+		})
+	}
+}
+
 // TestReconciler_RequeueMechanism validates that the queue requeues events for multi-step workflows.
 // Tests immediate eviction triggers requeue, pods get evicted, and node transitions to drain-succeeded.
 func TestReconciler_RequeueMechanism(t *testing.T) {
