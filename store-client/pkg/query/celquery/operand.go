@@ -135,10 +135,9 @@ func triggerSelect(name string) (operand, error) {
 const (
 	fnEntities = "entities"
 	fnEntity   = "entity"
-	fnRegister = "register"
 )
 
-var helpers = map[string]bool{fnEntities: true, fnEntity: true, fnRegister: true}
+var helpers = map[string]bool{fnEntities: true, fnEntity: true}
 
 // callOperand reads errorCode[0], and the entity helpers of e and event.
 func (c *compiler) callOperand(e ast.Expr) (operand, error) {
@@ -167,7 +166,7 @@ func (c *compiler) callOperand(e ast.Expr) (operand, error) {
 	return operand{}, unsupported("%s() on %s", fn, describe(target))
 }
 
-// helperArg returns the literal entity type or register name of an entity helper call.
+// helperArg returns the literal entity type of an entity helper call.
 func (c *compiler) helperArg(call ast.CallExpr) (string, error) {
 	fn := call.FunctionName()
 	if !call.IsMemberFunction() || len(call.Args()) != 1 || !helpers[fn] {
@@ -185,22 +184,15 @@ func (c *compiler) helperArg(call ast.CallExpr) (string, error) {
 		return "", unsupported("%s() with an empty entity type", fn)
 	}
 
-	if fn == fnRegister && !registerNames[name] {
-		return "", unsupported("register %q; use REG0 to REG6", name)
-	}
-
 	return name, nil
 }
 
 func storedEntityOperand(fn, name, text string) operand {
-	switch fn {
-	case fnEntities:
+	if fn == fnEntities {
 		return operand{isEntity: true, entities: name, text: text}
-	case fnRegister:
-		return operand{field: registerField(name), text: text}
-	default:
-		return operand{field: entityField(name), text: text}
 	}
+
+	return operand{field: entityField(name), text: text}
 }
 
 func triggerEntityOperand(fn, name, text string) operand {
@@ -210,19 +202,12 @@ func triggerEntityOperand(fn, name, text string) operand {
 		}}
 	}
 
-	last := fn == fnRegister
-
 	return operand{kind: valString, text: text, value: func(trigger *protos.HealthEvent) any {
-		values := entityValues(trigger, name)
-		if len(values) == 0 {
-			return nil
+		if values := entityValues(trigger, name); len(values) > 0 {
+			return values[0]
 		}
 
-		if last {
-			return values[len(values)-1]
-		}
-
-		return values[0]
+		return nil
 	}}
 }
 

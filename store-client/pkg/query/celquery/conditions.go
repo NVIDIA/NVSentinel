@@ -88,7 +88,7 @@ func (c valueCondition) ToMongo() map[string]any {
 		return mongoBool(f, c.values[0] == true)
 	case kindStatusBool:
 		return mongoStatusBool(f, c.values[0] == true)
-	case kindEntityFirst, kindRegisterLast:
+	case kindEntityFirst:
 		return mongoEntityIn(f, c.values)
 	}
 
@@ -147,17 +147,12 @@ func mongoIn(path string, values []any) map[string]any {
 	return map[string]any{path: map[string]any{opIn: values}}
 }
 
-// mongoEntityValue is the aggregation expression of the first value of an entity type, or the last value of a
-// register. It is missing when the event has no such entity, and $eq or $in then gives false.
+// mongoEntityValue is the aggregation expression of the first value of an entity type. It is missing when the
+// event has no such entity, and $eq or $in then gives false.
 func mongoEntityValue(f *storedField) map[string]any {
-	index := 0
-	if f.kind == kindRegisterLast {
-		index = -1
-	}
-
 	return map[string]any{"$arrayElemAt": []any{
 		map[string]any{"$map": map[string]any{"input": mongoEntitiesOfType(f.entityType), "in": "$$this.entityvalue"}},
-		index,
+		0,
 	}}
 }
 
@@ -190,7 +185,7 @@ func (c valueCondition) ToSQL(paramNum int) (string, []any, int) {
 		sql, args, next := sqlIn(f.sql, c.values, paramNum)
 
 		return fmt.Sprintf("COALESCE(%s, false)", sql), args, next
-	case kindEntityFirst, kindRegisterLast:
+	case kindEntityFirst:
 		value, typeParam := sqlEntityValue(f, paramNum)
 		sql, args, next := sqlIn(value, c.values, paramNum+1)
 
@@ -217,17 +212,12 @@ func sqlIn(expr string, values []any, paramNum int) (string, []any, int) {
 const sqlEntities = "CASE WHEN jsonb_typeof(" + pgEntities + ") = 'array' THEN " + pgEntities +
 	" ELSE '[]'::jsonb END"
 
-// sqlEntityValue is the SQL expression of the first value of an entity type, or the last value of a register.
-// It is NULL when the event has no such entity. The writer omits an empty entityValue, which reads as an empty
-// string. The entity type is parameter paramNum.
+// sqlEntityValue is the SQL expression of the first value of an entity type. It is NULL when the event has no
+// such entity. The writer omits an empty entityValue, which reads as an empty string. The entity type is
+// parameter paramNum.
 func sqlEntityValue(f *storedField, paramNum int) (string, any) {
-	order := "i"
-	if f.kind == kindRegisterLast {
-		order = "i DESC"
-	}
-
 	return fmt.Sprintf("(SELECT COALESCE(x->>'entityValue', '') FROM jsonb_array_elements(%s) WITH ORDINALITY AS t(x, i) "+
-		"WHERE x->>'entityType' = $%d ORDER BY %s LIMIT 1)", sqlEntities, paramNum, order), f.entityType
+		"WHERE x->>'entityType' = $%d ORDER BY i LIMIT 1)", sqlEntities, paramNum), f.entityType
 }
 
 // nullCondition is true when a nullable field is null (missing). A filter tests for a present value with

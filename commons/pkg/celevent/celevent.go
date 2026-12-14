@@ -152,8 +152,6 @@ const (
 //
 //   - x.entities(type) returns all values of the entities of type, in event order, or an empty list.
 //   - x.entity(type) returns the first value of type, or null.
-//   - x.register(name) returns the value of the register entity name (REG0 to REG6, a 32-character bit
-//     string), or null. When the event has the register more than once, the last value wins.
 func EnvOptions() []cel.EnvOption {
 	return []cel.EnvOption{
 		ext.Sets(),
@@ -162,14 +160,7 @@ func EnvOptions() []cel.EnvOption {
 				cel.ListType(cel.StringType), cel.BinaryBinding(entitiesBinding))),
 		cel.Function("entity",
 			cel.MemberOverload("event_entity_string", []*cel.Type{EventType, cel.StringType},
-				cel.DynType, cel.BinaryBinding(func(recv, entityType ref.Val) ref.Val {
-					return valueAt(recv, entityType, false)
-				}))),
-		cel.Function("register",
-			cel.MemberOverload("event_register_string", []*cel.Type{EventType, cel.StringType},
-				cel.DynType, cel.BinaryBinding(func(recv, name ref.Val) ref.Val {
-					return valueAt(recv, name, true)
-				}))),
+				cel.DynType, cel.BinaryBinding(firstValue))),
 	}
 }
 
@@ -191,8 +182,8 @@ func entitiesBinding(recv, entityType ref.Val) ref.Val {
 	return types.DefaultTypeAdapter.NativeToValue(values)
 }
 
-// valueAt returns the first (or, with last, the last) value of the entities of the type, or null.
-func valueAt(recv, entityType ref.Val, last bool) ref.Val {
+// firstValue returns the first value of the entities of the type, or null.
+func firstValue(recv, entityType ref.Val) ref.Val {
 	values, err := entityValues(recv, entityType)
 	if err != nil {
 		return types.WrapErr(err)
@@ -200,10 +191,6 @@ func valueAt(recv, entityType ref.Val, last bool) ref.Val {
 
 	if len(values) == 0 {
 		return types.NullValue
-	}
-
-	if last {
-		return types.String(values[len(values)-1])
 	}
 
 	return types.String(values[0])

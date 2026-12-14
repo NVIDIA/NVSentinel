@@ -110,25 +110,25 @@ func TestBind_SupportedConstructs_RenderMongoAndSQL(t *testing.T) {
 			args: []any{"NVLINK", "3"},
 		},
 		{
-			name:   "last register value in a list",
-			filter: `e.register('REG2') in ['01', '10']`,
+			name:   "first entity value in a list",
+			filter: `e.entity('REG2') in ['01', '10']`,
 			mongo: `{"$expr":{"$in":[{"$arrayElemAt":[{"$map":{"in":"$$this.entityvalue","input":{"$filter":{"cond":` +
-				`{"$eq":["$$this.entitytype",{"$literal":"REG2"}]},"input":{"$ifNull":["$healthevent.entitiesimpacted",[]]}}}}},-1]},{"$literal":["01","10"]}]}}`,
+				`{"$eq":["$$this.entitytype",{"$literal":"REG2"}]},"input":{"$ifNull":["$healthevent.entitiesimpacted",[]]}}}}},0]},{"$literal":["01","10"]}]}}`,
 			sql: "COALESCE((SELECT COALESCE(x->>'entityValue', '') FROM jsonb_array_elements(" + ents + ") WITH ORDINALITY AS t(x, i) " +
-				"WHERE x->>'entityType' = $1 ORDER BY i DESC LIMIT 1) IN ($2, $3), false)",
+				"WHERE x->>'entityType' = $1 ORDER BY i LIMIT 1) IN ($2, $3), false)",
 			args: []any{"REG2", "01", "10"},
 		},
 		{
 			name:   "all() over a list literal unrolls",
-			filter: `['REG1', 'REG3'].all(r, e.register(r) == '00')`,
+			filter: `['REG1', 'REG3'].all(r, e.entity(r) == '00')`,
 			mongo: `{"$and":[{"$expr":{"$eq":[{"$arrayElemAt":[{"$map":{"in":"$$this.entityvalue","input":{"$filter":{"cond":` +
-				`{"$eq":["$$this.entitytype",{"$literal":"REG1"}]},"input":{"$ifNull":["$healthevent.entitiesimpacted",[]]}}}}},-1]},{"$literal":"00"}]}},` +
+				`{"$eq":["$$this.entitytype",{"$literal":"REG1"}]},"input":{"$ifNull":["$healthevent.entitiesimpacted",[]]}}}}},0]},{"$literal":"00"}]}},` +
 				`{"$expr":{"$eq":[{"$arrayElemAt":[{"$map":{"in":"$$this.entityvalue","input":{"$filter":{"cond":` +
-				`{"$eq":["$$this.entitytype",{"$literal":"REG3"}]},"input":{"$ifNull":["$healthevent.entitiesimpacted",[]]}}}}},-1]},{"$literal":"00"}]}}]}`,
+				`{"$eq":["$$this.entitytype",{"$literal":"REG3"}]},"input":{"$ifNull":["$healthevent.entitiesimpacted",[]]}}}}},0]},{"$literal":"00"}]}}]}`,
 			sql: "(COALESCE((SELECT COALESCE(x->>'entityValue', '') FROM jsonb_array_elements(" + ents + ") WITH ORDINALITY AS t(x, i) " +
-				"WHERE x->>'entityType' = $1 ORDER BY i DESC LIMIT 1) = $2, false)) AND " +
+				"WHERE x->>'entityType' = $1 ORDER BY i LIMIT 1) = $2, false)) AND " +
 				"(COALESCE((SELECT COALESCE(x->>'entityValue', '') FROM jsonb_array_elements(" + ents + ") WITH ORDINALITY AS t(x, i) " +
-				"WHERE x->>'entityType' = $3 ORDER BY i DESC LIMIT 1) = $4, false))",
+				"WHERE x->>'entityType' = $3 ORDER BY i LIMIT 1) = $4, false))",
 			args: []any{"REG1", "00", "REG3", "00"},
 		},
 		{
@@ -381,7 +381,6 @@ func TestCompile_UnsupportedConstructs_FailAtLoad(t *testing.T) {
 		{"the node is the implicit scope", `e.nodeName == 'n'`, "field e.nodeName"},
 		{"an error code other than the first", `e.errorCode[1] == '1'`, "only errorCode[0]"},
 		{"an entity type that is not a literal", `e.entity(event.agent) == 'x'`, "literal string argument"},
-		{"an unknown register", `e.register('REG9') == 'x'`, "REG0 to REG6"},
 		{"two stored fields", `e.agent == e.checkName`, "two fields of e"},
 		{"a boolean compared with a string", `e.isFatal == 'true'`, "compare it with true or false"},
 		{"an unknown enum value", `e.recommendedAction == 'BOGUS'`, "not a value of e.recommendedAction"},

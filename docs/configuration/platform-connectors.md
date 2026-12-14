@@ -224,7 +224,6 @@ You can also use these functions on `event`:
 
 - `event.entities('GPU_UUID')` returns the values of all entities of a type, in event order, or an empty list.
 - `event.entity('NVLINK')` returns the value of the first entity of a type, or `null`.
-- `event.register('REG0')` returns the value of a register entity, `REG0` to `REG6`, or `null`. If the event has the register more than once, the last value wins.
 - `sets.intersects(list1, list2)` is true when the lists have a value in common.
 
 ### Examples

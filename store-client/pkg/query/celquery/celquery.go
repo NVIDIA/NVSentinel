@@ -23,7 +23,7 @@
 //
 // The subset is: ==, != and in; &&, || and !; list literals; all() over a non-empty list literal, unrolled into
 // one condition for each element; e.errorCode[0]; e.errorCode.exists(c, c == v); sets.intersects(e.entities(T),
-// event.entities(T)); v in e.entities(T); e.entity(T) and e.register(R) compared with a value or with null;
+// event.entities(T)); v in e.entities(T); e.entity(T) compared with a value or with null;
 // and the scalar fields of the field table. In a filter, a null equals nothing, not even another null, and
 // only a comparison with the null literal tests for a missing value.
 package celquery

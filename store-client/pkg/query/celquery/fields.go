@@ -24,18 +24,17 @@ import (
 type fieldKind int
 
 const (
-	kindString       fieldKind = iota // a proto3 string: a missing value reads as ""
-	kindBool                          // a proto3 bool of the health event: a missing value reads as false
-	kindStatusBool                    // a bool of the event status: a missing value reads as false
-	kindEnum                          // a proto3 enum, stored as its number: a missing value reads as 0
-	kindErrorCode0                    // the first error code: null when errorCode is missing or empty
-	kindEntityFirst                   // the first value of the entities of a type: null when there is none
-	kindRegisterLast                  // the last value of a register entity: null when there is none
+	kindString      fieldKind = iota // a proto3 string: a missing value reads as ""
+	kindBool                         // a proto3 bool of the health event: a missing value reads as false
+	kindStatusBool                   // a bool of the event status: a missing value reads as false
+	kindEnum                         // a proto3 enum, stored as its number: a missing value reads as 0
+	kindErrorCode0                   // the first error code: null when errorCode is missing or empty
+	kindEntityFirst                  // the first value of the entities of a type: null when there is none
 )
 
 // nullable reports whether a value of the kind can be null, so that it compares with the null literal.
 func (k fieldKind) nullable() bool {
-	return k == kindErrorCode0 || k == kindEntityFirst || k == kindRegisterLast
+	return k == kindErrorCode0 || k == kindEntityFirst
 }
 
 // storedField is one entry of the field table: a field of a stored event, e in a filter, with its storage on
@@ -47,7 +46,7 @@ type storedField struct {
 	sql   string // the PostgreSQL expression, as text
 	enum  map[string]int32
 
-	entityType string // for kindEntityFirst and kindRegisterLast
+	entityType string // for kindEntityFirst
 }
 
 const (
@@ -124,15 +123,6 @@ var errorCode0 = &storedField{cel: "errorCode[0]", kind: kindErrorCode0, mongo: 
 
 func entityField(entityType string) *storedField {
 	return &storedField{cel: fmt.Sprintf("entity('%s')", entityType), kind: kindEntityFirst, entityType: entityType}
-}
-
-func registerField(name string) *storedField {
-	return &storedField{cel: fmt.Sprintf("register('%s')", name), kind: kindRegisterLast, entityType: name}
-}
-
-// registerNames are the names that register() accepts.
-var registerNames = map[string]bool{
-	"REG0": true, "REG1": true, "REG2": true, "REG3": true, "REG4": true, "REG5": true, "REG6": true,
 }
 
 // eventField is a field of the trigger, event in a filter, that a filter can read as a constant.
