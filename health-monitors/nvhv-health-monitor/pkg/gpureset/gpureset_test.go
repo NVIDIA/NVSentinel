@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package resetlog
+package gpureset
 
 import (
 	"context"
 	"errors"
+	"fmt"
+	"syscall"
 	"testing"
 	"time"
 
@@ -37,6 +39,7 @@ type fakeJournal struct {
 	pos     int
 	closed  bool
 	nextErr error
+	msgErr  error
 }
 
 func (f *fakeJournal) AddMatch(m string) error {
@@ -71,9 +74,14 @@ func (f *fakeJournal) Next() (uint64, error) {
 
 func (f *fakeJournal) GetRealtimeUsec() (uint64, error) { return f.entries[f.pos].us, nil }
 
+// GetDataValue fails as go-systemd does: the errno, wrapped.
 func (f *fakeJournal) GetDataValue(string) (string, error) {
+	if f.msgErr != nil {
+		return "", fmt.Errorf("failed to read message: %w", f.msgErr)
+	}
+
 	if f.entries[f.pos].msg == "" {
-		return "", errors.New("no such field")
+		return "", fmt.Errorf("failed to read message: %w", syscall.ENOENT)
 	}
 
 	return f.entries[f.pos].msg, nil
@@ -140,5 +148,18 @@ func TestResetsFailsWhenTheJournalCannotBeRead(t *testing.T) {
 
 	_, err := reader(j).Resets(context.Background(), time.Unix(0, 0), time.Unix(1, 0))
 	assert.ErrorContains(t, err, "bad message")
+	assert.True(t, j.closed)
+}
+
+// Only a missing MESSAGE skips an entry; another read error fails the read, so
+// its reset line is not dropped silently.
+func TestResetsFailsWhenAMessageCannotBeRead(t *testing.T) {
+	j := &fakeJournal{
+		entries: []entry{{1_000_000_001, "GPU reset executed: GPU-aa-1, success: true"}},
+		msgErr:  syscall.EIO,
+	}
+
+	_, err := reader(j).Resets(context.Background(), time.UnixMicro(1_000_000_000), time.UnixMicro(1_000_000_002))
+	require.ErrorIs(t, err, syscall.EIO)
 	assert.True(t, j.closed)
 }

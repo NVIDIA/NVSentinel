@@ -27,9 +27,9 @@ import (
 
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/gpumetadata"
+	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/gpureset"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/metrics"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/nvhvclient"
-	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/resetlog"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/statefile"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/verdict"
 )
@@ -59,7 +59,7 @@ type GPUMetadata interface {
 
 // ResetReader returns the GPU resets logged in the current boot in (from, to].
 type ResetReader interface {
-	Resets(ctx context.Context, from, to time.Time) ([]resetlog.Reset, error)
+	Resets(ctx context.Context, from, to time.Time) ([]gpureset.Reset, error)
 }
 
 // XidConfig configures Xid detection.
@@ -191,7 +191,7 @@ func New(cfg Config) *Monitor {
 // logged at to, published after the window's Xids.
 type segment struct {
 	from, to time.Time
-	resets   []resetlog.Reset
+	resets   []gpureset.Reset
 	// stale: the clock is not past the saved window end. The node is still
 	// checked, but the window is not advanced.
 	stale bool
@@ -275,7 +275,7 @@ func (m *Monitor) segments(ctx context.Context) (out []segment) {
 			continue
 		}
 
-		out = append(out, segment{from: from, to: r.Time, resets: []resetlog.Reset{r}})
+		out = append(out, segment{from: from, to: r.Time, resets: []gpureset.Reset{r}})
 		from = r.Time
 	}
 

@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package resetlog
+package gpureset
 
 import "github.com/coreos/go-systemd/v22/sdjournal"
 

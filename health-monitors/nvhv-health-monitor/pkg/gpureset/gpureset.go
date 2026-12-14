@@ -12,16 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package resetlog reads GPU reset lines from the host journal; builds without the systemd tag fail every read.
-package resetlog
+// Package gpureset reads GPU reset lines from the host journal; builds without the systemd tag fail every read.
+package gpureset
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -119,8 +121,12 @@ func read(ctx context.Context, j Journal, from, to time.Time) ([]Reset, error) {
 		}
 
 		msg, err := j.GetDataValue("MESSAGE")
-		if err != nil {
+		if errors.Is(err, syscall.ENOENT) {
 			continue // no message, so not a reset line
+		}
+
+		if err != nil {
+			return nil, fmt.Errorf("failed to read the message of a GPU reset line: %w", err)
 		}
 
 		if m := resetLine.FindStringSubmatch(msg); m != nil {

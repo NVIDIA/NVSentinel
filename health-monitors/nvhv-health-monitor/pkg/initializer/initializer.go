@@ -32,11 +32,11 @@ import (
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/boot"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/gpumetadata"
+	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/gpureset"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/monitor"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/nvhvclient"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/poller"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/publisher"
-	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/resetlog"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/statefile"
 )
 
@@ -94,7 +94,7 @@ func InitializeAll(params Params) (*Components, error) {
 		return nil, err
 	}
 
-	resets := &resetlog.Reader{BootID: bootID}
+	resets := &gpureset.Reader{BootID: bootID}
 
 	// Fail at once on a build or mount that cannot read the host journal.
 	if params.XidEnabled {

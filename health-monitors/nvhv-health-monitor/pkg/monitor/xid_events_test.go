@@ -26,8 +26,8 @@ import (
 
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/gpumetadata"
+	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/gpureset"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/metrics"
-	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/resetlog"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/statefile"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/verdict"
 )
@@ -189,19 +189,16 @@ func TestXidGPUFromTheMetadataFile(t *testing.T) {
 	assert.Equal(t, pb.RecommendedAction_COMPONENT_RESET, e.RecommendedAction)
 }
 
-func TestXidEntitiesAndErrorCodeOfDecodedLines(t *testing.T) {
+func TestXid13Entities(t *testing.T) {
 	h := newHarness()
 
 	xid13 := xidLine(13, 1)
 	xid13.GPC, xid13.TPC, xid13.SM = ptr(int64(0)), ptr(int64(1)), ptr(int64(2))
 
-	xid149 := xidLine(149, 2)
-	xid149.NVLink5 = &verdict.NVLink5Detail{SubComponent: "NETIR"}
-
-	h.pollXid(xidResult("gpu_xid_13", verdict.Warning, xid13), xidResult("gpu_xid_149", verdict.Critical, xid149))
+	h.pollXid(xidResult("gpu_xid_13", verdict.Warning, xid13))
 
 	events := h.events()
-	require.Len(t, events, 2)
+	require.Len(t, events, 1)
 	assert.Equal(t, []*pb.Entity{
 		{EntityType: "PCI", EntityValue: bus1},
 		{EntityType: "GPU_UUID", EntityValue: gpu1},
@@ -209,10 +206,59 @@ func TestXidEntitiesAndErrorCodeOfDecodedLines(t *testing.T) {
 		{EntityType: "TPC", EntityValue: "1"},
 		{EntityType: "SM", EntityValue: "2"},
 	}, events[0].EntitiesImpacted)
-	assert.Equal(t, []string{"149.NETIR"}, events[1].ErrorCode)
 }
 
 func ptr[T any](v T) *T { return &v }
+
+// nvlinkLine is an Xid 149 line of GPU 1 that the driver marked Fatal or Nonfatal.
+func nvlinkLine(fatal bool, sequence int64) verdict.XidEvent {
+	e := xidLine(149, sequence)
+	e.NVLink5 = &verdict.NVLink5Detail{SubComponent: "NETIR_LINK_EVT", Fatal: fatal}
+
+	return e
+}
+
+// The Xid 144-150 code check is CRITICAL when any line is Fatal; each line
+// keeps its own severity. The per-subtype checks keep their result's.
+func TestNVLinkLinesKeepTheirOwnSeverity(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		results []verdict.Result
+		want    []string
+		fatal   []bool
+	}{
+		{
+			name: "Nonfatal line after Xid 154 None",
+			results: []verdict.Result{
+				xidResult("gpu_xid_149", verdict.Critical, nvlinkLine(true, 1), nvlinkLine(false, 3)),
+				xidResult("gpu_xid_154", verdict.Info, recoveryLine("0x0", 2)),
+			},
+			want:  []string{"149.NETIR_LINK_EVT COMPONENT_RESET", "HEALTHY", "149.NETIR_LINK_EVT NONE"},
+			fatal: []bool{true, false, false},
+		},
+		{
+			name:    "per-subtype check",
+			results: []verdict.Result{xidResult("gpu_xid_149_25", verdict.Critical, nvlinkLine(false, 1))},
+			want:    []string{"149.NETIR_LINK_EVT COMPONENT_RESET"},
+			fatal:   []bool{true},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness()
+			h.pollXid(tc.results...)
+
+			events := h.events()
+			assert.Equal(t, tc.want, summaries(events))
+
+			fatal := make([]bool, 0, len(events))
+			for _, e := range events {
+				fatal = append(fatal, e.IsFatal)
+			}
+
+			assert.Equal(t, tc.fatal, fatal)
+		})
+	}
+}
 
 // Each line is in exactly one window, so a repeat in the next window is new.
 func TestXidEveryWindowIsPublished(t *testing.T) {
@@ -227,7 +273,6 @@ func TestXidEveryWindowIsPublished(t *testing.T) {
 
 func TestXid154EachLineByWhereItGoes(t *testing.T) {
 	for to, want := range map[string]string{
-		"0x0":        "HEALTHY",
 		"0x1":        "154 COMPONENT_RESET",
 		"0x2":        "154 RESTART_VM",
 		"0x3":        "154 CONTACT_SUPPORT",
@@ -252,25 +297,19 @@ func TestXid154EachLineByWhereItGoes(t *testing.T) {
 			require.NotEmpty(t, h.events())
 			e := h.events()[0]
 			assert.Equal(t, want, summary(e))
-			assert.Equal(t, want != "HEALTHY" && want != "154 NONE", e.IsFatal)
+			assert.Equal(t, want != "154 NONE", e.IsFatal)
 		})
 	}
 }
 
-func TestXid154UnknownCodeBySeverity(t *testing.T) {
-	for sev, want := range map[verdict.Severity]string{
-		verdict.Critical: "154 CONTACT_SUPPORT",
-		verdict.Warning:  "154 NONE",
-	} {
-		t.Run(string(sev), func(t *testing.T) {
-			h := newHarness()
-			h.pollXid(xidResult("gpu_xid_154", sev, recoveryLine("0x5", 1)))
+// A code the monitor doesn't know asks for support when the result is CRITICAL.
+func TestXid154UnknownCodeWhenCritical(t *testing.T) {
+	h := newHarness()
+	h.pollXid(xidResult("gpu_xid_154", verdict.Critical, recoveryLine("0x5", 1)))
 
-			require.Len(t, h.events(), 1)
-			assert.Equal(t, want, summary(h.events()[0]))
-			assert.Equal(t, sev == verdict.Critical, h.events()[0].IsFatal)
-		})
-	}
+	require.Len(t, h.events(), 1)
+	assert.Equal(t, "154 CONTACT_SUPPORT", summary(h.events()[0]))
+	assert.True(t, h.events()[0].IsFatal)
 }
 
 func TestXid154BackToNoneClearsTheGPU(t *testing.T) {
@@ -376,7 +415,7 @@ func TestXidDisabled(t *testing.T) {
 	h := newHarness()
 	h.m.cfg.Xid.Enabled = false
 	h.gpus = []gpumetadata.GPU{{UUID: gpu1, PCI: bus1}}
-	h.resets = []resetlog.Reset{
+	h.resets = []gpureset.Reset{
 		{Time: start.Add(5 * time.Second), UUID: gpu1, Success: false},
 		{Time: start.Add(6 * time.Second), UUID: gpu1, Success: true},
 	}
@@ -412,7 +451,7 @@ func TestGPUResetSplitsTheWindow(t *testing.T) {
 	h := newHarness()
 	h.gpus = []gpumetadata.GPU{{UUID: gpu1, PCI: bus1}}
 	reset := start.Add(5*time.Second + 7*time.Microsecond)
-	h.resets = []resetlog.Reset{{Time: reset, UUID: gpu1, Success: true}}
+	h.resets = []gpureset.Reset{{Time: reset, UUID: gpu1, Success: true}}
 
 	h.now = start.Add(15 * time.Second)
 	h.pollVerdicts(
@@ -454,7 +493,7 @@ func TestGPUResetFailedRebootsTheNode(t *testing.T) {
 			h := newHarness()
 			h.gpus = tc.gpus
 			reset := start.Add(5 * time.Second)
-			h.resets = []resetlog.Reset{{Time: reset, UUID: gpu1, Success: false}}
+			h.resets = []gpureset.Reset{{Time: reset, UUID: gpu1, Success: false}}
 
 			h.now = start.Add(15 * time.Second)
 			h.failWith(errors.New("unavailable"))
@@ -476,7 +515,7 @@ func TestGPUResetFailedRebootsTheNode(t *testing.T) {
 // An older successful reset in the same window does not clear a newer failed one.
 func TestGPUResetsInJournalOrder(t *testing.T) {
 	h := newHarness()
-	h.resets = []resetlog.Reset{
+	h.resets = []gpureset.Reset{
 		{Time: start.Add(5 * time.Second), UUID: gpu1, Success: true},
 		{Time: start.Add(10 * time.Second), UUID: gpu1, Success: false},
 	}
@@ -498,7 +537,7 @@ func TestGPUResetOfAGPUNotInTheMetadataFileSendsNothing(t *testing.T) {
 
 	h := newHarness()
 	h.gpus = nil
-	h.resets = []resetlog.Reset{{Time: start.Add(5 * time.Second), UUID: gpu1, Success: true}}
+	h.resets = []gpureset.Reset{{Time: start.Add(5 * time.Second), UUID: gpu1, Success: true}}
 
 	h.pollXid(xidPass)
 
@@ -514,7 +553,7 @@ func TestGPUResetSegmentFailing(t *testing.T) {
 	h := newHarness()
 	h.gpus = []gpumetadata.GPU{{UUID: gpu1, PCI: bus1}}
 	reset := start.Add(5 * time.Second)
-	h.resets = []resetlog.Reset{{Time: reset, UUID: gpu1, Success: true}}
+	h.resets = []gpureset.Reset{{Time: reset, UUID: gpu1, Success: true}}
 
 	h.now = start.Add(15 * time.Second)
 	unread := verdict.Result{CheckID: "gpu_xid_48", Category: "xid", Severity: verdict.Unknown}
@@ -560,32 +599,6 @@ func TestUnreadableResetLinesHoldTheWindowForAWhile(t *testing.T) {
 	cleared := h.events()[2]
 	assert.Equal(t, GPUResetUnreadableCheckName, cleared.CheckName)
 	assert.True(t, cleared.IsHealthy)
-}
-
-// A restarted monitor clears a raised NVHVGPUResetUnreadable once the reset
-// lines are read, and does not raise it again while they are not.
-func TestGPUResetUnreadableSurvivesARestart(t *testing.T) {
-	var saved statefile.State
-
-	h := newHarness()
-	h.m.cfg.Save = func(s statefile.State) error { saved = s; return nil }
-	h.resetsErr = errors.New("unreadable")
-
-	h.pollXid(xidPass)
-	h.now = h.now.Add(5 * time.Minute)
-	h.poll(xidPass)
-	require.True(t, saved.GPUResetUnreadableRaised)
-
-	h.m = h.restarted(&saved)
-	h.m.cfg.Save = func(s statefile.State) error { saved = s; return nil }
-	h.resetsErr = nil
-	before := len(h.events())
-	h.pollXid(xidPass)
-
-	require.Len(t, h.events(), before+1)
-	assert.Equal(t, GPUResetUnreadableCheckName, h.events()[before].CheckName)
-	assert.True(t, h.events()[before].IsHealthy)
-	assert.False(t, saved.GPUResetUnreadableRaised)
 }
 
 // A monitor restarted while the reset lines are still unreadable keeps

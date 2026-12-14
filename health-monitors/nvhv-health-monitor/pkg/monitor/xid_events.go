@@ -25,8 +25,8 @@ import (
 
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/gpumetadata"
+	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/gpureset"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/metrics"
-	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/resetlog"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/verdict"
 )
 
@@ -83,14 +83,26 @@ func (m *Monitor) xidEvents(results []verdict.Result) []*pb.HealthEvent {
 
 func (m *Monitor) xidFaultEvent(r verdict.Result, e verdict.XidEvent) *pb.HealthEvent {
 	gpu := m.xidGPU(r, e)
+	critical := r.Severity == verdict.Critical && !nonfatalNVLinkLine(r, e)
 
 	action := pb.RecommendedAction_NONE
-	if r.Severity == verdict.Critical {
+	if critical {
 		action = xidAction(r.RemediationActions, gpu.resettable)
 	}
 
 	return m.xidEvent(append(gpuEntities(gpu.pci, gpu.uuid), unitEntities(e)...), e.Message, xidErrorCode(e),
-		r.Severity == verdict.Critical, action)
+		critical, action)
+}
+
+// nonfatalNVLinkLine reports an NVLink line (Xid 144-150) the driver marked
+// Nonfatal, in the check of its own Xid code. That check is CRITICAL when any
+// of the GPU's lines in the window is Fatal, so each line keeps its own
+// severity: a Nonfatal line logged after a Xid 154 None does not raise a fatal
+// fault again. The per-subtype checks (such as gpu_xid_149_25) keep their
+// result's severity.
+func nonfatalNVLinkLine(r verdict.Result, e verdict.XidEvent) bool {
+	return e.NVLink5 != nil && !e.NVLink5.Fatal &&
+		r.CheckID == "gpu_xid_"+strconv.FormatInt(e.XidCode, 10)
 }
 
 // xidAction maps the first remediation step. A GPU reset is asked for only
@@ -227,7 +239,7 @@ func (m *Monitor) recoveryActionEvent(r verdict.Result, gpu gpuIdentity, e verdi
 // resetEvents clears a GPU's Xid faults on a successful reset and asks for a
 // reboot on a failed one. Without the GPU's PCI address (faults name it) a
 // success is dropped; a failure still names the UUID.
-func (m *Monitor) resetEvents(resets []resetlog.Reset) []*pb.HealthEvent {
+func (m *Monitor) resetEvents(resets []gpureset.Reset) []*pb.HealthEvent {
 	var out []*pb.HealthEvent
 
 	for _, r := range resets {

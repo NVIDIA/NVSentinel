@@ -29,9 +29,9 @@ import (
 
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/gpumetadata"
+	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/gpureset"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/metrics"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/nvhvclient"
-	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/resetlog"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/statefile"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/verdict"
 )
@@ -48,7 +48,7 @@ type harness struct {
 	evalErr  error
 	requests []verdict.Request
 
-	resets    []resetlog.Reset
+	resets    []gpureset.Reset
 	resetsErr error
 	gpus      []gpumetadata.GPU
 	serial    string
@@ -92,8 +92,8 @@ func (h *harness) evaluate(_ context.Context, r verdict.Request) (*verdict.Verdi
 	return v, nil
 }
 
-func (h *harness) Resets(_ context.Context, from, to time.Time) ([]resetlog.Reset, error) {
-	var out []resetlog.Reset
+func (h *harness) Resets(_ context.Context, from, to time.Time) ([]gpureset.Reset, error) {
+	var out []gpureset.Reset
 
 	for _, r := range h.resets {
 		if r.Time.After(from) && !r.Time.After(to) {
