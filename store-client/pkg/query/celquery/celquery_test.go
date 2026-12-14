@@ -410,6 +410,9 @@ func TestCompile_UnsupportedConstructs_FailAtLoad(t *testing.T) {
 		{"a presence test on e", `has(e.agent)`, "has(e.agent)"},
 		{"exists_one", `e.errorCode.exists_one(c, c == '31')`, "macro exists_one"},
 		{"all() over an empty list", `[].all(x, e.message == 'x')`, "empty list"},
+		{"an empty entity type", `'x' in e.entities('')`, "empty entity type"},
+		{"an empty entity type on the trigger", `e.agent == event.entity('')`, "empty entity type"},
+		{"nested all() past the size bound", nestedAll(3), "more than 256 terms"},
 		{"exists() shadows the all() variable", `['31'].all(c, e.errorCode.exists(c, c == c))`, "exists() variable c shadows"},
 	}
 
@@ -422,6 +425,25 @@ func TestCompile_UnsupportedConstructs_FailAtLoad(t *testing.T) {
 			assert.Contains(t, err.Error(), tc.wantErr)
 		})
 	}
+}
+
+// nestedAll nests depth all() calls over a 16-element list, so the body unrolls 16^depth times.
+func nestedAll(depth int) string {
+	list := "['a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p']"
+	vars := []string{"v0", "v1", "v2", "v3"}[:depth]
+
+	filter := "v0 in e.entities('X')"
+	for i := depth - 1; i >= 0; i-- {
+		filter = list + ".all(" + vars[i] + ", " + filter + ")"
+	}
+
+	return filter
+}
+
+func TestCompile_NestedAllWithinTheBound_Compiles(t *testing.T) {
+	_, err := Compile(nestedAll(1))
+
+	require.NoError(t, err)
 }
 
 func TestCompile_InvalidCEL_FailsAtLoad(t *testing.T) {

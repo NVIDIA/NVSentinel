@@ -98,9 +98,26 @@ func unsupported(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrUnsupported, fmt.Sprintf(format, args...))
 }
 
+// maxTerms bounds the size of a compiled filter: the conditions after all() is unrolled, plus the elements of
+// its list literals. A term binds at most two query parameters for each value it compares, and a list of the
+// trigger, such as event.entities(T), has as many values as the event has entities of the type. The bound keeps
+// a query under the PostgreSQL limit of 65535 parameters for an event with up to about 100 entities of a type.
+const maxTerms = 256
+
 // compiler walks the checked AST. vars binds the iteration variable of an unrolled all() to the list element
-// of the current copy of its body.
+// of the current copy of its body. terms counts the size of the filter against maxTerms.
 type compiler struct {
-	info *ast.SourceInfo
-	vars map[string]string
+	info  *ast.SourceInfo
+	vars  map[string]string
+	terms int
+}
+
+// grow adds n terms and fails when the filter gets larger than maxTerms.
+func (c *compiler) grow(n int) error {
+	c.terms += n
+	if c.terms > maxTerms {
+		return unsupported("a filter of more than %d terms after all() is unrolled", maxTerms)
+	}
+
+	return nil
 }

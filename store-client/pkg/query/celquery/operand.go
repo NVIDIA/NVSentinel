@@ -60,6 +60,10 @@ func literalOperand(e ast.Expr) (operand, error) {
 }
 
 func (c *compiler) listLiteral(e ast.Expr) (operand, error) {
+	if err := c.grow(len(e.AsList().Elements())); err != nil {
+		return operand{}, err
+	}
+
 	var values []string
 
 	for _, elem := range e.AsList().Elements() {
@@ -176,6 +180,11 @@ func (c *compiler) helperArg(call ast.CallExpr) (string, error) {
 	}
 
 	name := arg.value(nil).(string)
+	if name == "" {
+		// PostgreSQL documents omit an empty entityType, so it has no query form there.
+		return "", unsupported("%s() with an empty entity type", fn)
+	}
+
 	if fn == fnRegister && !registerNames[name] {
 		return "", unsupported("register %q; use REG0 to REG6", name)
 	}

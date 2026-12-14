@@ -153,6 +153,10 @@ func literal(v any, kind valueKind, text string) operand {
 
 // condition compiles a boolean expression.
 func (c *compiler) condition(e ast.Expr) (node, error) {
+	if err := c.grow(1); err != nil {
+		return nil, err
+	}
+
 	kind := e.Kind()
 
 	if kind == ast.CallKind {
