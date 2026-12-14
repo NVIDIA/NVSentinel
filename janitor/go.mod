@@ -1,6 +1,6 @@
 module github.com/nvidia/nvsentinel/janitor
 
-go 1.27.3
+go 1.27.5
 
 require (
 	github.com/go-logr/logr v1.4.4
