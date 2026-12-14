@@ -148,7 +148,7 @@ NVRM: nvAssertOkFailedNoLog: Assertion failed: Call timed out [NV_ERR_TIMEOUT] (
 
 Each line raises a non-fatal GPU event with the error code `GPU_STOP_CHANNEL_TIMEOUT` and the recommended action `NONE`. The default fault-quarantine rules cordon only on fatal events, so the event cordons nothing by itself. To act on it, add a fault-quarantine rule or a health-events-analyzer rule on `checkName == 'SysLogsGPUStopChannelTimeout'`.
 
-The driver's line names no GPU. The event lists the GPU only when the same journal entry carries its PCI address or UUID. Otherwise, it lists no entity, and it applies to the node's GPUs as a whole. The monitor clears the check after a reboot, as it clears the other checks. The metric `syslog_health_monitor_gpu_stop_channel_timeout_errors` counts the lines per node.
+The driver's line names no GPU. The event lists the GPU only when the same journal entry carries its PCI address or UUID. Otherwise, it lists no entity, and it applies to the node's GPUs as a whole. The monitor clears the check after a reboot, as it clears the other checks. The metric `syslog_health_monitor_gpu_stop_channel_timeout_errors` increments per node each time the check processes a matching entry. If the event fails to publish, the monitor processes the same entry again on the next poll, and the metric increments again.
 
 The check is off by default. Add it to `enabledChecks` to enable it.
 

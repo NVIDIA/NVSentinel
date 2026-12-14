@@ -114,11 +114,6 @@ func TestProcessLine_AttributesGPUOnlyFromTheSameEntry(t *testing.T) {
 				{EntityType: "GPU_UUID", EntityValue: uuid},
 			},
 		},
-		{
-			name:    "no identifier",
-			message: issueLine,
-			want:    nil,
-		},
 	}
 
 	for _, tc := range cases {

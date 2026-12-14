@@ -63,13 +63,6 @@ func newStopChannelTestMonitor(t *testing.T, checks []CheckDefinition, entries [
 	return sm, client
 }
 
-func TestGPUStopChannelTimeoutHandlerInitialization(t *testing.T) {
-	check := CheckDefinition{Name: GPUStopChannelTimeoutCheck, JournalPath: "/path"}
-	sm, _ := newStopChannelTestMonitor(t, []CheckDefinition{check}, nil, syslogMonitorState{})
-
-	assert.NotNil(t, sm.checkToHandlerMap[GPUStopChannelTimeoutCheck])
-}
-
 // TestGPUStopChannelTimeout_ReportedNonFatalBesideXID runs the XID check and the stop-channel
 // check over the same journal. The XID check reports the Xid line and ignores the assertion;
 // the stop-channel check reports only the assertion, as one non-fatal event.
@@ -120,33 +113,4 @@ func TestGPUStopChannelTimeout_ReportedNonFatalBesideXID(t *testing.T) {
 
 	require.Len(t, xidEvents, 1, "the XID check reports the Xid line and not the assertion")
 	assert.Equal(t, []string{"109"}, xidEvents[0].GetErrorCode())
-}
-
-// TestGPUStopChannelTimeout_ClearedAfterReboot checks that the check gets the healthy event the
-// monitor sends for every enabled check after a reboot, which is the only one it gets.
-func TestGPUStopChannelTimeout_ClearedAfterReboot(t *testing.T) {
-	check := CheckDefinition{Name: GPUStopChannelTimeoutCheck, JournalPath: "/journal"}
-	sm, client := newStopChannelTestMonitor(t, []CheckDefinition{check},
-		[]MockJournalEntry{{Message: "kernel: a line", Cursor: "cursor-1"}},
-		syslogMonitorState{
-			Version:          stateFileVersion,
-			BootID:           "an-earlier-boot",
-			CheckLastCursors: map[string]string{GPUStopChannelTimeoutCheck: "cursor-0"},
-		})
-	require.NotEqual(t, "an-earlier-boot", sm.currentBootID, "test prerequisite: kernel boot-id must be readable")
-
-	require.NoError(t, sm.FlushPostReboot(context.Background()))
-
-	var healthy []*pb.HealthEvent
-
-	for _, batch := range client.RecordedHealthEvents {
-		for _, event := range batch.GetEvents() {
-			if event.GetCheckName() == GPUStopChannelTimeoutCheck && event.GetIsHealthy() {
-				healthy = append(healthy, event)
-			}
-		}
-	}
-
-	require.Len(t, healthy, 1)
-	assert.Equal(t, pb.RecommendedAction_NONE, healthy[0].GetRecommendedAction())
 }

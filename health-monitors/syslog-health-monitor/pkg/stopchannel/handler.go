@@ -30,6 +30,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/health-monitors/syslog-health-monitor/pkg/patterns"
 )
 
 // ErrorCode is the error code of the events this check raises.
@@ -43,9 +44,8 @@ var (
 	// The driver's line names no GPU. These pick up an identifier only when the same journal
 	// entry carries one, in the forms the driver uses elsewhere ("(PCI:0000:b3:00.0)",
 	// "GPU at PCI:0000:b3:00: GPU-<uuid>"). The GPU is never inferred from other lines.
-	rePCIAddress = regexp.MustCompile(`\bPCI:([0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}(?:\.[0-9a-fA-F])?)`)
-	reGPUUUID    = regexp.MustCompile(
-		`\b(GPU-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\b`)
+	rePCIAddress = regexp.MustCompile(`\bPCI:(` + patterns.PCIDeviceAddress + `(?:` + patterns.PCIFunction + `)?)`)
+	reGPUUUID    = regexp.MustCompile(`\b(` + patterns.GPUUUID + `)\b`)
 )
 
 // Handler raises a non-fatal GPU event for each stop-channel timeout line.
