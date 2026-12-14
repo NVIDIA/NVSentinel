@@ -263,7 +263,7 @@ janitor:
 janitor-provider:
   # Cloud provider configuration
   csp:
-    provider: "kind"  # Options: kind, kwok, aws, gcp, azure, oci, akamai
+    provider: "kind"  # Options: kind, kwok, aws, gcp, azure, oci, akamai, verda
 ```
 
 ##### AWS Configuration
@@ -335,6 +335,26 @@ janitor-provider:
       apiTokenSecretRef:
         name: "akamai-api-token"
         key: "LINODE_TOKEN"
+```
+
+##### Verda Configuration
+
+The Verda provider restarts the VM of a Verda Cloud Instant Cluster node. It reads the Cloud API client ID and client secret of the project that owns the cluster from a Kubernetes Secret. The janitor and the janitor provider are both off by default, so the example turns them on. Create the Secret in the release namespace before the install. See the [janitor-provider configuration](../../docs/configuration/janitor-provider.md) for details.
+
+```yaml
+global:
+  janitor:
+    enabled: true
+  janitorProvider:
+    enabled: true
+
+janitor-provider:
+  csp:
+    provider: "verda"
+    verda:
+      clusterId: "<cluster UUID>"
+      credentialsSecretRef:
+        name: "verda-api-credentials"
 ```
 
 ##### Label provider
