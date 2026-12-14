@@ -29,14 +29,14 @@ func TestRoundTrip(t *testing.T) {
 	want := State{
 		UnreachableRaised: true,
 		CollectionRaised:  []string{"xid", "gpu"},
-		XidLastTo:         1_700_000_000_123_456,
+		XidLastToMicros:   1_700_000_000_123_456,
 		BootID:            "boot-1",
 	}
 	require.NoError(t, f.WriteState(want))
 
 	raw, err := os.ReadFile(f.Path)
 	require.NoError(t, err)
-	assert.Contains(t, string(raw), `"xidLastTo":1700000000123456`, "saved under xidLastTo, in microseconds")
+	assert.Contains(t, string(raw), `"xidLastToMicros":1700000000123456`, "saved under xidLastToMicros")
 
 	got, err := f.ReadSavedState()
 	require.NoError(t, err)

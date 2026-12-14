@@ -220,7 +220,7 @@ func (m *Monitor) Poll(ctx context.Context) {
 // read again. Without them, resets neither clear Xid faults nor reboot the node.
 func (m *Monitor) handleResetLines(ctx context.Context) {
 	failing := !m.resetsFailingSince.IsZero() &&
-		m.cfg.Now().Sub(m.resetsFailingSince) >= m.cfg.CollectionFailureAfter
+		(m.resetsRaised || m.cfg.Now().Sub(m.resetsFailingSince) >= m.cfg.CollectionFailureAfter)
 	if failing == m.resetsRaised {
 		return
 	}
@@ -562,7 +562,7 @@ func forget(reported map[string]fault, r verdict.Result) {
 func (m *Monitor) applySavedState(s statefile.State) {
 	m.unreachableSent = s.UnreachableRaised
 	m.resetsRaised = s.GPUResetUnreadableRaised
-	m.lastTo = fromUnixMicro(s.XidLastTo)
+	m.lastTo = fromUnixMicro(s.XidLastToMicros)
 	m.bootID = s.BootID
 
 	for _, category := range s.CollectionRaised {
@@ -616,7 +616,7 @@ func (m *Monitor) saveState() {
 		UnreachableRaised:        m.unreachableSent,
 		GPUResetUnreadableRaised: m.resetsRaised,
 		CollectionRaised:         []string{},
-		XidLastTo:                m.lastTo.UnixMicro(),
+		XidLastToMicros:          m.lastTo.UnixMicro(),
 		BootID:                   m.bootID,
 	}
 

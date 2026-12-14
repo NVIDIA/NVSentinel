@@ -36,9 +36,9 @@ type State struct {
 	// CollectionRaised lists the categories (the verdict's own category names,
 	// such as "xid") with a raised NVHV<kind>CollectionFailure event.
 	CollectionRaised []string `json:"collectionRaised"`
-	// XidLastTo is where the next Xid window starts, in Unix microseconds;
-	// zero means none yet.
-	XidLastTo int64 `json:"xidLastTo,omitempty"`
+	// XidLastToMicros is where the next Xid window starts, in Unix
+	// microseconds; zero means none yet.
+	XidLastToMicros int64 `json:"xidLastToMicros,omitempty"`
 	// BootID is the boot the state was saved in, to tell a reboot from a
 	// restart. Empty means unknown.
 	BootID string `json:"bootID,omitempty"`

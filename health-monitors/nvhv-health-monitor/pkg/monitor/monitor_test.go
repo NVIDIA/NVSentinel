@@ -802,7 +802,7 @@ func TestWindowPositionIsSavedAndRestored(t *testing.T) {
 
 	h.now = start.Add(15*time.Second + 250*time.Microsecond)
 	h.poll(xidPass)
-	assert.Equal(t, h.now.UnixMicro(), saved.XidLastTo, "saved to the microsecond")
+	assert.Equal(t, h.now.UnixMicro(), saved.XidLastToMicros, "saved to the microsecond")
 	assert.Equal(t, "boot-1", saved.BootID)
 
 	// A restarted monitor resumes from the saved position, so the downtime is
@@ -819,7 +819,7 @@ func TestWindowPositionIsSavedAndRestored(t *testing.T) {
 
 func TestWindowDoesNotAdvanceWhenTheClockStepsBack(t *testing.T) {
 	h := newHarness()
-	h.m = h.restarted(&statefile.State{XidLastTo: start.UnixMicro(), BootID: "boot-1"})
+	h.m = h.restarted(&statefile.State{XidLastToMicros: start.UnixMicro(), BootID: "boot-1"})
 
 	h.now = start.Add(-5 * time.Second)
 	h.poll(xidResult("gpu_xid_48", verdict.Critical, xidLine(48, 1)), xidPass)

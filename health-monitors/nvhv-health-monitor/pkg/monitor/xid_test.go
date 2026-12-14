@@ -227,15 +227,15 @@ func TestXidEveryWindowIsPublished(t *testing.T) {
 
 func TestXid154EachLineByWhereItGoes(t *testing.T) {
 	for to, want := range map[string]string{
-		"0x0": "HEALTHY",
-		"0x1": "154 COMPONENT_RESET",
-		"0x2": "154 RESTART_VM",
-		"0x3": "154 CONTACT_SUPPORT",
-		"0x4": "154 COMPONENT_RESET",
-		"0x5": "154 NONE", // Recover IMEX Domain: unknown, and the result is INFO
-		"0x6": "154 RESTART_VM",
-		"0x7": "154 RESTART_VM",
-		"bad": "154 NONE",
+		"0x0":        "HEALTHY",
+		"0x1":        "154 COMPONENT_RESET",
+		"0x2":        "154 RESTART_VM",
+		"0x3":        "154 CONTACT_SUPPORT",
+		"0x4":        "154 COMPONENT_RESET",
+		"0x5":        "154 NONE", // Recover IMEX Domain: unknown, and the result is INFO
+		"0x6":        "154 RESTART_VM",
+		"0x7":        "154 RESTART_VM",
+		"not-a-code": "154 NONE",
 		// NVHV could not read the line's action.
 		"no action": "154 NONE",
 	} {
@@ -588,6 +588,42 @@ func TestGPUResetUnreadableSurvivesARestart(t *testing.T) {
 	assert.False(t, saved.GPUResetUnreadableRaised)
 }
 
+// A monitor restarted while the reset lines are still unreadable keeps
+// NVHVGPUResetUnreadable raised: no false HEALTHY, and no second raise after
+// CollectionFailureAfter. It is cleared once the lines are read.
+func TestGPUResetUnreadableStaysRaisedAfterARestart(t *testing.T) {
+	var saved statefile.State
+
+	h := newHarness()
+	h.m.cfg.Save = func(s statefile.State) error { saved = s; return nil }
+	h.resetsErr = errors.New("unreadable")
+
+	h.pollXid(xidPass)
+	h.now = h.now.Add(5 * time.Minute)
+	h.poll(xidPass)
+	require.True(t, saved.GPUResetUnreadableRaised)
+
+	h.m = h.restarted(&saved)
+	h.m.cfg.Save = func(s statefile.State) error { saved = s; return nil }
+	before := len(h.events())
+
+	h.pollXid(xidPass)
+	h.now = h.now.Add(5 * time.Minute)
+	h.poll(xidPass)
+
+	assert.NotContains(t, checkNames(h.events()[before:]), GPUResetUnreadableCheckName)
+	assert.True(t, saved.GPUResetUnreadableRaised)
+
+	h.resetsErr = nil
+	h.pollXid(xidPass)
+
+	after := h.events()[before:]
+	require.Len(t, after, 1)
+	assert.Equal(t, GPUResetUnreadableCheckName, after[0].CheckName)
+	assert.True(t, after[0].IsHealthy)
+	assert.False(t, saved.GPUResetUnreadableRaised)
+}
+
 func checkNames(events []*pb.HealthEvent) []string {
 	out := make([]string, 0, len(events))
 	for _, e := range events {
@@ -604,7 +640,7 @@ func TestRebootClearsEveryXidFault(t *testing.T) {
 	var saved statefile.State
 
 	cfg := h.config()
-	cfg.SavedState = statefile.State{XidLastTo: start.Add(50_000 * time.Second).UnixMicro(), BootID: "boot-0"}
+	cfg.SavedState = statefile.State{XidLastToMicros: start.Add(50_000 * time.Second).UnixMicro(), BootID: "boot-0"}
 	cfg.Save = func(s statefile.State) error { saved = s; return nil }
 
 	h.failing = true
@@ -632,7 +668,7 @@ func TestRebootClearsEveryXidFault(t *testing.T) {
 func TestStateWithoutABootIsThisBoot(t *testing.T) {
 	h := newHarness()
 	h.now = start.Add(15 * time.Second)
-	h.m = h.restarted(&statefile.State{XidLastTo: start.UnixMicro()})
+	h.m = h.restarted(&statefile.State{XidLastToMicros: start.UnixMicro()})
 	h.poll(xidPass)
 
 	assert.Empty(t, h.batches)
@@ -647,7 +683,7 @@ func TestRebootWithXidDisabledSendsNothing(t *testing.T) {
 
 	cfg := h.config()
 	cfg.Xid.Enabled = false
-	cfg.SavedState = statefile.State{XidLastTo: start.Add(50_000 * time.Second).UnixMicro(), BootID: "boot-0"}
+	cfg.SavedState = statefile.State{XidLastToMicros: start.Add(50_000 * time.Second).UnixMicro(), BootID: "boot-0"}
 	h.m = New(cfg)
 	h.poll(xidPass)
 
@@ -660,7 +696,7 @@ func TestXidDisabledClearsARaisedXidCollectionFailure(t *testing.T) {
 	cfg := h.config()
 	cfg.Xid.Enabled = false
 	cfg.SavedState = statefile.State{
-		CollectionRaised: []string{"xid"}, XidLastTo: start.UnixMicro(), BootID: "boot-1",
+		CollectionRaised: []string{"xid"}, XidLastToMicros: start.UnixMicro(), BootID: "boot-1",
 	}
 	h.m = New(cfg)
 
