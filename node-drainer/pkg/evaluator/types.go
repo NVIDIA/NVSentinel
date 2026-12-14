@@ -56,6 +56,10 @@ type NodeDrainEvaluator struct {
 	podPolicies       *config.PodPolicyMatcher
 	customDrainNodes  *config.CustomDrainNodeMatcher
 	stopRules         *ruleset.Evaluator[config.DrainRuleSet]
+	methodRules       *ruleset.Evaluator[config.DrainRuleSet]
+	// knownRuleSets names every configured rule set, including a disabled one.
+	// A recorded BuiltIn rule set outside this set has left the configuration.
+	knownRuleSets map[string]struct{}
 }
 
 type InformersInterface interface {

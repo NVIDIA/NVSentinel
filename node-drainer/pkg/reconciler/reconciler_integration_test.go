@@ -178,8 +178,59 @@ func (mockStore *mockHealthEventStore) FindHealthEventsByQuery(_ context.Context
 	return mockStore.healthEvents, mockStore.err
 }
 
-func (mockStore *mockHealthEventStore) FindHealthEventsByQueryBatched(_ context.Context, _ datastore.QueryBuilder, _ int, _ func([]datastore.HealthEventWithStatus) error) error {
-	return nil
+func (mockStore *mockHealthEventStore) FindLatestHealthEventByQuery(_ context.Context,
+	_ datastore.QueryBuilder) (*datastore.HealthEventWithStatus, error) {
+	if mockStore.err != nil {
+		return nil, mockStore.err
+	}
+
+	latest := -1
+
+	for i := range mockStore.healthEvents {
+		if !sessionBoundaryStatus(mockStore.healthEvents[i].HealthEventStatus.NodeQuarantined) {
+			continue
+		}
+
+		if latest < 0 || mockStore.healthEvents[i].CreatedAt.After(mockStore.healthEvents[latest].CreatedAt) {
+			latest = i
+		}
+	}
+
+	if latest < 0 {
+		return nil, nil
+	}
+
+	event := mockStore.healthEvents[latest]
+
+	return &event, nil
+}
+
+func (mockStore *mockHealthEventStore) FindHealthEventsByQueryBatched(_ context.Context, _ datastore.QueryBuilder,
+	_ int, fn func([]datastore.HealthEventWithStatus) error) error {
+	if mockStore.err != nil {
+		return mockStore.err
+	}
+
+	if len(mockStore.healthEvents) == 0 {
+		return nil
+	}
+
+	return fn(mockStore.healthEvents)
+}
+
+// sessionBoundaryStatus reports a quarantine status that can open or close a session.
+// AlreadyQuarantined belongs to a session, but it does not start or end one.
+func sessionBoundaryStatus(status *datastore.Status) bool {
+	if status == nil {
+		return false
+	}
+
+	switch string(*status) {
+	case string(model.Quarantined), string(model.UnQuarantined), string(model.Cancelled):
+		return true
+	default:
+		return false
+	}
 }
 
 func (m *mockDatabaseConfig) GetConnectionURI() string {
@@ -1762,11 +1813,11 @@ func setupRequeueTest(t *testing.T, userNamespaces []config.UserNamespace) *requ
 func setupCustomDrainTest(t *testing.T, customDrainConfig config.CustomDrainConfig) *testSetup {
 	t.Helper()
 
-	return setupCustomDrain(t, customDrainConfig, nil)
+	return setupCustomDrain(t, customDrainConfig, nil, nil)
 }
 
 func setupCustomDrain(t *testing.T, customDrainConfig config.CustomDrainConfig,
-	userNamespaces []config.UserNamespace) *testSetup {
+	userNamespaces []config.UserNamespace, ruleSets []config.DrainRuleSet) *testSetup {
 	t.Helper()
 	ctx := t.Context()
 
@@ -1810,6 +1861,7 @@ func setupCustomDrain(t *testing.T, customDrainConfig config.CustomDrainConfig,
 		DrainOnlyConfiguredDevicePods: false,
 		UserNamespaces:                userNamespaces,
 		CustomDrain:                   customDrainConfig,
+		RuleSets:                      ruleSets,
 		PartialDrainEnabled:           true,
 		PartialRemediationEntityTypes: modeltest.GPUEntityTypes(),
 	}
@@ -1839,7 +1891,7 @@ func setupCustomDrain(t *testing.T, customDrainConfig config.CustomDrainConfig,
 		tomlConfig.PartialRemediationEntityTypes,
 		false,
 		tomlConfig.SystemNamespaces,
-		informers.NodeFields(customDrainNodes.LabelKeys()),
+		informers.NodeFieldsWithRules(customDrainNodes.LabelKeys(), config.NodeRuleExpressions(ruleSets)),
 	)
 	require.NoError(t, err)
 
@@ -1856,6 +1908,7 @@ func setupCustomDrain(t *testing.T, customDrainConfig config.CustomDrainConfig,
 		client:            client,
 		reconciler:        r,
 		mockCollection:    &MockMongoCollection{},
+		healthEventStore:  healthEventStore,
 		informersInstance: informersInstance,
 		restConfig:        cfg,
 		dynamicClient:     dynamicClient,
@@ -2343,6 +2396,18 @@ func (s *recordingHealthEventStore) FindHealthEventsByQuery(_ context.Context,
 	}
 
 	return nil, nil
+}
+
+// FindLatestHealthEventByQuery and FindHealthEventsByQueryBatched find no quarantine session, so the event
+// selects its own drain method.
+func (s *recordingHealthEventStore) FindLatestHealthEventByQuery(context.Context,
+	datastore.QueryBuilder) (*datastore.HealthEventWithStatus, error) {
+	return nil, nil
+}
+
+func (s *recordingHealthEventStore) FindHealthEventsByQueryBatched(context.Context, datastore.QueryBuilder, int,
+	func([]datastore.HealthEventWithStatus) error) error {
+	return nil
 }
 
 // TestReconciler_HealthyAndSkipRecordNoScope keeps a healthy event and a skipped event free of a
@@ -3565,7 +3630,7 @@ func TestReconciler_CustomDrainMultipleEventsOnSameNode(t *testing.T) {
 // key. The pass after that CR completes marks the event AlreadyDrained and deletes the CR, while the CR of another
 // event of the node that still runs stays. A producer id that is not a valid object name does not hold the event back.
 func TestReconciler_CustomDrainProducerIDFindsOwnCR(t *testing.T) {
-	setup := setupCustomDrain(t, testCustomDrainConfig("scheduler=slurm"), nil)
+	setup := setupCustomDrain(t, testCustomDrainConfig("scheduler=slurm"), nil, nil)
 	createNamespace(setup.ctx, t, setup.client, "default")
 
 	tests := []struct {
@@ -3830,7 +3895,7 @@ func TestReconciler_CustomDrainCompleted_KeepsDrainingWhileBuiltInDrainRuns(t *t
 
 	setup := setupCustomDrain(t, testCustomDrainConfig("scheduler=slurm"), []config.UserNamespace{
 		{Name: "*", Mode: config.ModeImmediateEvict},
-	})
+	}, nil)
 
 	// fault-quarantine lists the first event of the quarantine under its record key.
 	quarantineAnnotation, err := createHealthEventAnnotationsMap([]*protos.HealthEvent{
@@ -3852,15 +3917,18 @@ func TestReconciler_CustomDrainCompleted_KeepsDrainingWhileBuiltInDrainRuns(t *t
 	healthEventStore := newMockHealthEventStore(nil, nil)
 
 	// storeFirstEvent sets the stored drain status of the first event, which the later event reads to find out
-	// whether an earlier drain covers it.
+	// whether an earlier drain covers it. The stored record has no drain method, as a record written before
+	// node-drainer recorded decisions. A later event of that quarantine selects its own method, so it is
+	// the one way that a quarantine still mixes the custom drain and the built-in drain.
 	storeFirstEvent := func(status datastore.Status) {
 		healthEventStore.healthEvents = []datastore.HealthEventWithStatus{{
+			CreatedAt:   time.Now().Add(-time.Minute),
 			HealthEvent: &protos.HealthEvent{Id: firstEventID, NodeName: nodeName},
 			HealthEventStatus: datastore.HealthEventStatus{
 				NodeQuarantined:        ptr.To(datastore.Quarantined),
 				UserPodsEvictionStatus: datastore.OperationStatus{Status: status},
-				DrainDecision:          &datastore.DrainDecision{Method: model.DrainMethodCustom},
 			},
+			RawEvent: datastore.Event{"_id": firstEventID},
 		}}
 	}
 	storeFirstEvent(datastore.StatusInProgress)
@@ -4159,7 +4227,7 @@ func startScopedCustomDrain(t *testing.T, nodeName string) *testSetup {
 
 	setup := setupCustomDrain(t, testCustomDrainConfig("scheduler=slurm"), []config.UserNamespace{
 		{Name: "*", Mode: config.ModeImmediateEvict},
-	})
+	}, nil)
 
 	createNodeWithLabelsAndAnnotations(setup.ctx, t, setup.client, nodeName,
 		map[string]string{"scheduler": "slurm"}, quarantineAnnotations(t, nodeName))

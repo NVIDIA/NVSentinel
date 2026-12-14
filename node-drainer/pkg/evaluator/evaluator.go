@@ -26,6 +26,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/drain"
+	"github.com/nvidia/nvsentinel/commons/pkg/quarantinesession"
 	"github.com/nvidia/nvsentinel/commons/pkg/ruleset"
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
@@ -38,6 +39,7 @@ import (
 	"github.com/nvidia/nvsentinel/node-drainer/pkg/metrics"
 	"github.com/nvidia/nvsentinel/node-drainer/pkg/queue"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
+	"github.com/nvidia/nvsentinel/store-client/pkg/utils"
 )
 
 const (
@@ -87,12 +89,12 @@ func NewNodeDrainEvaluator(
 		return nil, fmt.Errorf("compile custom drain node selector: %w", err)
 	}
 
-	stopRules, err := ruleset.Compile(cfg.RuleSets)
+	stopRules, methodRules, err := compileDrainRuleSets(cfg.RuleSets)
 	if err != nil {
-		return nil, fmt.Errorf("compile stop rule sets: %w", err)
+		return nil, err
 	}
 
-	metrics.RuleSets.Init(stopRules.Names()...)
+	metrics.RuleSets.Init(append(stopRules.Names(), methodRules.Names()...)...)
 
 	return &NodeDrainEvaluator{
 		config:            cfg,
@@ -101,7 +103,61 @@ func NewNodeDrainEvaluator(
 		podPolicies:       policies,
 		customDrainNodes:  customDrainNodes,
 		stopRules:         stopRules,
+		methodRules:       methodRules,
+		knownRuleSets:     knownRuleSetNames(cfg),
 	}, nil
+}
+
+// compileDrainRuleSets compiles stop rule sets and method rule sets separately.
+// Stop rule sets are evaluated first, whatever their priority. A rule set that sets
+// both stop and method is compiled with the stop rule sets, so it cannot drain.
+func compileDrainRuleSets(ruleSets []config.DrainRuleSet) (
+	*ruleset.Evaluator[config.DrainRuleSet], *ruleset.Evaluator[config.DrainRuleSet], error,
+) {
+	stopList, methodList := splitDrainRuleSets(ruleSets)
+
+	stopRules, err := ruleset.Compile(stopList)
+	if err != nil {
+		return nil, nil, fmt.Errorf("compile stop rule sets: %w", err)
+	}
+
+	methodRules, err := ruleset.Compile(methodList)
+	if err != nil {
+		return nil, nil, fmt.Errorf("compile method rule sets: %w", err)
+	}
+
+	return stopRules, methodRules, nil
+}
+
+// splitDrainRuleSets separates rule sets that select a method from the rest.
+// A rule set that also stops stays with the stop rule sets.
+func splitDrainRuleSets(ruleSets []config.DrainRuleSet) (stop, method []config.DrainRuleSet) {
+	for _, ruleSet := range ruleSets {
+		if ruleSet.Drain != nil && ruleSet.Drain.IsMethod() && !ruleSet.Drain.Stopped() {
+			method = append(method, ruleSet)
+
+			continue
+		}
+
+		stop = append(stop, ruleSet)
+	}
+
+	return stop, method
+}
+
+// knownRuleSetNames names every configured rule set, including a disabled one.
+func knownRuleSetNames(cfg config.TomlConfig) map[string]struct{} {
+	names := make(map[string]struct{}, len(cfg.RuleSets))
+
+	for _, ruleSet := range cfg.RuleSets {
+		if ruleSet.Name == "" {
+			continue
+		}
+
+		names[ruleSet.Name] = struct{}{}
+	}
+
+	return names
 }
 
 // EvaluateEvent method has been removed - use EvaluateEventWithDatabase instead
@@ -186,8 +242,12 @@ func (e *NodeDrainEvaluator) EvaluateEventWithDatabase(ctx context.Context, heal
 		return result, nil
 	}
 
-	decision, isNewDecision, retry := e.selectDrainMethod(ctx, healthEvent, partialDrainEntity,
-		e.cachedNode(nodeName))
+	decision, isNewDecision, retry, err := e.selectDatabaseDrainMethod(ctx, healthEvent, partialDrainEntity,
+		healthEventStore)
+	if err != nil {
+		return nil, err
+	}
+
 	if retry != nil {
 		return retry, nil
 	}
@@ -240,10 +300,15 @@ func (e *NodeDrainEvaluator) newPassNode(ctx context.Context, healthEvent model.
 	nodeName := healthEvent.HealthEvent.NodeName
 
 	if e.runsStopRules(healthEvent) {
-		return &passNode{live: true, read: func() (*v1.Node, error) { return e.liveNode(ctx, nodeName) }}
+		return e.livePassNode(ctx, nodeName)
 	}
 
 	return e.cachedNode(nodeName)
+}
+
+// livePassNode returns a passNode that reads the node from the API server.
+func (e *NodeDrainEvaluator) livePassNode(ctx context.Context, nodeName string) *passNode {
+	return &passNode{live: true, read: func() (*v1.Node, error) { return e.liveNode(ctx, nodeName) }}
 }
 
 // liveNode reads the node from the API server.
@@ -424,33 +489,83 @@ func (e *NodeDrainEvaluator) eventDrainScope(healthEvent model.HealthEventWithSt
 		e.config.PartialRemediationEntityTypes)
 }
 
+// selectDatabaseDrainMethod is selectDrainMethod for database mode. An event with no record first takes
+// the method of its quarantine session, so a label change between two events does not change the method.
+// The copied method passes the same guard as a recorded one, as EvaluateFault does in Kubernetes mode:
+// the configuration can have changed since the earlier event chose it.
+//
+// The session is read for every new decision, also without a method rule set. A method rule set that
+// chose the method of an earlier event can have left the configuration, and customDrain.nodeSelector
+// reads labels that can change between two events.
+func (e *NodeDrainEvaluator) selectDatabaseDrainMethod(ctx context.Context, healthEvent model.HealthEventWithStatus,
+	partialDrainEntity *protos.Entity, healthEventStore datastore.HealthEventStore,
+) (*protos.DrainDecision, bool, *DrainActionResult, error) {
+	nodeName := healthEvent.HealthEvent.NodeName
+
+	if healthEvent.HealthEventStatus.GetDrainDecision() == nil {
+		decision, err := e.sessionDrainMethod(ctx, healthEvent, partialDrainEntity, healthEventStore)
+		if err != nil {
+			return nil, false, nil, err
+		}
+
+		if decision != nil {
+			if early := e.guardRecordedDrainMethod(ctx, nodeName, decision); early != nil {
+				return nil, false, early, nil
+			}
+
+			return decision, true, nil, nil
+		}
+	}
+
+	return e.selectDrainMethod(ctx, healthEvent, partialDrainEntity, e.drainMethodNode(ctx, nodeName))
+}
+
+// drainMethodNode returns the node that selectDrainMethod reads in database mode. With a method rule
+// set it is the live node, and customDrain.nodeSelector reads the same copy. Without one, the cache is
+// enough for customDrain.nodeSelector. The read is lazy, so an event with a record reads nothing.
+func (e *NodeDrainEvaluator) drainMethodNode(ctx context.Context, nodeName string) *passNode {
+	if e.hasMethodRules() {
+		return e.livePassNode(ctx, nodeName)
+	}
+
+	return e.cachedNode(nodeName)
+}
+
 // selectDrainMethod chooses BuiltIn or Custom for this event. A new decision carries the
 // partial drain entity as its scope, and no scope for a drain of the full node.
 // A method already stored on the event is kept, so a label change during the drain
 // cannot switch it. The bool is true when this pass chose the method and it still
 // needs to be stored. The early result is a wait when the node or configured
 // drain method is unavailable, or a fail-closed stop when a stored stop reaches this guard.
-// node gives the node that customDrain.nodeSelector reads.
+// node gives the node that the method rule sets and customDrain.nodeSelector read. An error means
+// a method rule set could not be evaluated. Nothing is stored, and the caller retries. The method
+// of the quarantine session is the caller's: Kubernetes mode reads it from its own records.
 func (e *NodeDrainEvaluator) selectDrainMethod(ctx context.Context, healthEvent model.HealthEventWithStatus,
-	partialDrainEntity *protos.Entity, node *passNode) (*protos.DrainDecision, bool, *DrainActionResult) {
+	partialDrainEntity *protos.Entity, node *passNode,
+) (*protos.DrainDecision, bool, *DrainActionResult, error) {
 	nodeName := healthEvent.HealthEvent.NodeName
 
 	// Any stored decision counts, including one with no method, such as a stop (stopped: true).
 	// Treating it as absent would drain an event that must not drain.
 	if recorded := healthEvent.HealthEventStatus.GetDrainDecision(); recorded != nil {
 		if early := e.guardRecordedDrainMethod(ctx, nodeName, recorded); early != nil {
-			return nil, false, early
+			return nil, false, early, nil
 		}
 
-		return recorded, false, nil
+		return recorded, false, nil, nil
+	}
+
+	decision, retry, err := e.evaluateMethodRules(ctx, healthEvent, partialDrainEntity, node)
+	if err != nil || retry != nil || decision != nil {
+		return decision, decision != nil, retry, err
 	}
 
 	useCustomDrain, retry := e.shouldUseCustomDrain(ctx, nodeName, node)
 	if retry != nil {
-		return nil, false, retry
+		return nil, false, retry, nil
 	}
 
-	decision := &protos.DrainDecision{Method: model.DrainMethodBuiltIn, Scope: partialDrainEntity}
+	decision = &protos.DrainDecision{Method: model.DrainMethodBuiltIn, Scope: partialDrainEntity}
 	if useCustomDrain {
 		decision.Method = model.DrainMethodCustom
 		if e.customDrainNodes.IsScoped() {
@@ -458,7 +573,149 @@ func (e *NodeDrainEvaluator) selectDrainMethod(ctx context.Context, healthEvent 
 		}
 	}
 
-	return decision, true, nil
+	return decision, true, nil, nil
+}
+
+// hasMethodRules reports whether an enabled rule set selects a drain method.
+func (e *NodeDrainEvaluator) hasMethodRules() bool {
+	return e.methodRules != nil && len(e.methodRules.Names()) > 0
+}
+
+// sessionDrainMethod returns the method of the oldest other event in the quarantine session
+// that recorded one. A stopped event and a scope-only record have no method, so they do not count.
+// No session, or no such event, returns no decision. A lookup that fails returns an error, so the
+// caller does not pick a new method that could differ from the event it could not read.
+func (e *NodeDrainEvaluator) sessionDrainMethod(ctx context.Context, healthEvent model.HealthEventWithStatus,
+	partialDrainEntity *protos.Entity, healthEventStore datastore.HealthEventStore,
+) (*protos.DrainDecision, error) {
+	nodeName := healthEvent.HealthEvent.NodeName
+
+	session, err := quarantinesession.Find(ctx, healthEventStore, nodeName)
+	if err != nil {
+		slog.ErrorContext(ctx, "Failed to find the quarantine session, retrying",
+			"node", nodeName,
+			"error", err)
+		metrics.ProcessingErrors.WithLabelValues(metrics.ErrorTypeQuarantineSessionLookup, nodeName).Inc()
+
+		return nil, err
+	}
+
+	if session == nil {
+		return nil, nil
+	}
+
+	method, ruleSet, reusedFrom, err := sessionMethodSource(session.Events, healthEvent.HealthEvent.GetId())
+	if err != nil {
+		slog.ErrorContext(ctx, "Failed to read the drain method of the quarantine session, retrying",
+			"node", nodeName,
+			"error", err)
+		metrics.ProcessingErrors.WithLabelValues(metrics.ErrorTypeQuarantineSessionLookup, nodeName).Inc()
+
+		return nil, fmt.Errorf("read the drain method of the quarantine session for node %s: %w", nodeName, err)
+	}
+
+	if method == "" {
+		return nil, nil
+	}
+
+	slog.InfoContext(ctx, "Using the drain method of the quarantine session",
+		"node", nodeName,
+		"method", method,
+		"ruleSet", ruleSet,
+		"reusedFrom", reusedFrom)
+
+	return &protos.DrainDecision{
+		Method:     method,
+		RuleSet:    ruleSet,
+		ReusedFrom: reusedFrom,
+		Scope:      partialDrainEntity,
+	}, nil
+}
+
+// sessionMethodSource returns the method of the oldest session event, other than currentID, that
+// recorded one. Find returns the session oldest first, so the first event with a method is the
+// one that selected it. A later event only copied that method. Two events stored at the same
+// time keep the store's order, and the first of them wins. An event that has a method and no
+// record id is an error: skipping it could hide the method the session already selected.
+// If that event also copied its method, the returned id is the event it copied from, so that
+// reusedFrom always names the event that selected the method.
+func sessionMethodSource(events []datastore.HealthEventWithStatus, currentID string) (string, string, string, error) {
+	for i := range events {
+		decision := events[i].HealthEventStatus.DrainDecision
+		if decision == nil || decision.Method == "" {
+			continue
+		}
+
+		id, err := utils.ExtractDocumentID(events[i].RawEvent)
+		if err != nil || id == "" {
+			return "", "", "", fmt.Errorf("quarantine session event has drain method %q and no record id",
+				decision.Method)
+		}
+
+		if id == currentID {
+			continue
+		}
+
+		if decision.ReusedFrom != "" {
+			id = decision.ReusedFrom
+		}
+
+		return decision.Method, decision.RuleSet, id, nil
+	}
+
+	return "", "", "", nil
+}
+
+// evaluateMethodRules returns the method of the first matching method rule set. No rule set, or
+// no match, returns no decision, and the caller uses customDrain. Both callers pass the live node:
+// a decision is stored once, so a label the cache has not caught up with would select the wrong
+// method for the rest of the drain. A node that cannot be read waits and is not a rule error.
+// A rule that cannot be evaluated returns an error and stores nothing.
+func (e *NodeDrainEvaluator) evaluateMethodRules(ctx context.Context, healthEvent model.HealthEventWithStatus,
+	partialDrainEntity *protos.Entity, snapshot *passNode) (*protos.DrainDecision, *DrainActionResult, error) {
+	if !e.hasMethodRules() {
+		return nil, nil, nil
+	}
+
+	nodeName := healthEvent.HealthEvent.NodeName
+
+	node, err := snapshot.get()
+	if err != nil {
+		slog.ErrorContext(ctx, "Failed to get node to evaluate method rule sets, retrying",
+			"node", nodeName,
+			"error", err)
+
+		return nil, &DrainActionResult{Action: ActionWait, WaitDelay: time.Minute}, nil
+	}
+
+	winner, matched, evalErr := e.methodRules.Evaluate(ruleset.Input{
+		Event: healthEvent.HealthEvent,
+		Node:  node,
+	})
+	ruleset.Observe(metrics.RuleSets, winner, matched, evalErr)
+
+	if evalErr != nil {
+		slog.ErrorContext(ctx, "Method rule set evaluation failed",
+			"node", nodeName,
+			"error", evalErr)
+
+		return nil, nil, fmt.Errorf("evaluate method rule sets for node %s: %w", nodeName, evalErr)
+	}
+
+	if !matched {
+		return nil, nil, nil
+	}
+
+	slog.InfoContext(ctx, "Method rule set matched",
+		"node", nodeName,
+		"ruleSet", winner.Common().Name,
+		"method", winner.Drain.Method)
+
+	return &protos.DrainDecision{
+		RuleSet: winner.Common().Name,
+		Method:  winner.Drain.Method,
+		Scope:   partialDrainEntity,
+	}, nil, nil
 }
 
 // guardRecordedDrainMethod stops a pass that would drain against a stored method
@@ -484,6 +741,10 @@ func (e *NodeDrainEvaluator) guardRecordedDrainMethod(ctx context.Context, nodeN
 		e.countRecordedDrainGuard(ctx, nodeName, recorded, metrics.ErrorTypeRecordedCustomDrainUnavailable,
 			"Recorded custom drain cannot run because custom drain is unavailable")
 	case model.DrainMethodBuiltIn:
+		// A rule set that left the configuration does not change the method. BuiltIn then uses
+		// the top-level lists. The warning is counted on every pass, as the other guards are.
+		e.warnMissingRecordedRuleSet(ctx, nodeName, recorded)
+
 		// With custom drain off, empty lists act as they do for an event with no record.
 		// With custom drain on and unscoped, validation requires empty lists, so the drain
 		// would complete without evicting any pod.
@@ -499,6 +760,27 @@ func (e *NodeDrainEvaluator) guardRecordedDrainMethod(ctx context.Context, nodeN
 	}
 
 	return &DrainActionResult{Action: ActionWait, WaitDelay: time.Minute}
+}
+
+// warnMissingRecordedRuleSet counts a BuiltIn decision whose rule set is no longer configured.
+// An empty rule set is the default, and a name that is still configured, including a disabled
+// rule set, is kept. The drain continues with the top-level lists.
+func (e *NodeDrainEvaluator) warnMissingRecordedRuleSet(ctx context.Context, nodeName string,
+	recorded *protos.DrainDecision) {
+	ruleSet := recorded.GetRuleSet()
+	if ruleSet == "" {
+		return
+	}
+
+	if _, known := e.knownRuleSets[ruleSet]; known {
+		return
+	}
+
+	slog.WarnContext(ctx, "Recorded drain rule set is no longer in the configuration, using the top-level lists",
+		"node", nodeName,
+		"ruleSet", ruleSet,
+		"method", recorded.GetMethod())
+	metrics.ProcessingErrors.WithLabelValues(metrics.ErrorTypeRecordedRuleSetMissing, nodeName).Inc()
 }
 
 // countRecordedDrainGuard logs and counts a stored decision that the current configuration
@@ -564,6 +846,7 @@ func (e *NodeDrainEvaluator) recordAndEvaluateNewDecision(ctx context.Context, d
 
 // storeDrainDecision calls the recorder and wraps any failure in ErrDrainDecisionNotRecorded.
 // A missing recorder is a failure, so a new decision is never acted on unstored.
+// A stored decision that copies the session method counts as a reuse.
 func storeDrainDecision(ctx context.Context, recordDecision RecordDrainDecisionFunc,
 	decision *protos.DrainDecision, nodeName string) error {
 	if recordDecision == nil {
@@ -572,6 +855,10 @@ func storeDrainDecision(ctx context.Context, recordDecision RecordDrainDecisionF
 
 	if err := recordDecision(ctx, decision); err != nil {
 		return fmt.Errorf("%w: %w", ErrDrainDecisionNotRecorded, err)
+	}
+
+	if decision.GetReusedFrom() != "" {
+		metrics.SessionMethodReused.WithLabelValues(decision.GetMethod()).Inc()
 	}
 
 	return nil

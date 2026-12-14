@@ -90,7 +90,7 @@ expression = "true"
 stop = false
 `,
 			want:     []error{ErrDrainOutcome},
-			contains: []string{"drain.stop must be true"},
+			contains: []string{"drain must set stop or method"},
 		},
 		{
 			name: "EmptyDrain_ReturnsErrDrainOutcome",
@@ -171,6 +171,97 @@ stop = false
 `,
 			want:     []error{ErrDrainOutcome, ErrStopWithHealthEventRule},
 			contains: []string{`ruleSets[0] "both"`},
+		},
+		{
+			name: "BuiltIn_Accepted",
+			doc: `
+[[ruleSets]]
+name = "inference"
+
+[[ruleSets.match.all]]
+kind = "Node"
+expression = "true"
+
+[ruleSets.drain]
+method = "BuiltIn"
+`,
+		},
+		{
+			name: "Custom_Accepted",
+			doc: `
+[[ruleSets]]
+name = "slurm"
+
+[[ruleSets.match.all]]
+kind = "Node"
+expression = "true"
+
+[ruleSets.drain]
+method = "Custom"
+`,
+		},
+		{
+			name: "HealthEventMethod_Accepted",
+			doc: `
+[[ruleSets]]
+name = "gpu-fault"
+
+[[ruleSets.match.all]]
+kind = "HealthEvent"
+expression = "true"
+
+[ruleSets.drain]
+method = "BuiltIn"
+`,
+		},
+		{
+			name: "UnknownMethod_ReturnsErrDrainOutcome",
+			doc: `
+[[ruleSets]]
+name = "other"
+
+[[ruleSets.match.all]]
+kind = "Node"
+expression = "true"
+
+[ruleSets.drain]
+method = "Evict"
+`,
+			want:     []error{ErrDrainOutcome},
+			contains: []string{"drain.method must be BuiltIn or Custom"},
+		},
+		{
+			name: "StopAndMethod_ReturnsErrDrainOutcome",
+			doc: `
+[[ruleSets]]
+name = "both"
+
+[[ruleSets.match.all]]
+kind = "Node"
+expression = "true"
+
+[ruleSets.drain]
+stop = true
+method = "BuiltIn"
+`,
+			want:     []error{ErrDrainOutcome},
+			contains: []string{"drain sets both stop and method"},
+		},
+		{
+			name: "StopAndMethodWithHealthEvent_ReturnsBothErrors",
+			doc: `
+[[ruleSets]]
+name = "both"
+
+[[ruleSets.match.any]]
+kind = "HealthEvent"
+expression = "true"
+
+[ruleSets.drain]
+stop = true
+method = "BuiltIn"
+`,
+			want: []error{ErrDrainOutcome, ErrStopWithHealthEventRule},
 		},
 		{
 			name: "MissingDrain_ReturnsErrMissingOutcome",
@@ -297,9 +388,9 @@ stop = true
 `,
 		},
 		{
-			name:     "MethodKey_ReturnsErrUnknownKey",
-			want:     ruleset.ErrUnknownKey,
-			contains: "method",
+			name:     "MethodWithStop_ReturnsOutcomeAndSupportErrors",
+			want:     ErrDrainMethodNotSupported,
+			contains: "drain sets both stop and method",
 			doc: `
 [[ruleSets]]
 name = "slurm"
@@ -311,6 +402,21 @@ expression = "true"
 [ruleSets.drain]
 stop = true
 method = "Custom"
+`,
+		},
+		{
+			name: "BuiltIn_ReturnsErrDrainMethodNotSupported",
+			want: ErrDrainMethodNotSupported,
+			doc: `
+[[ruleSets]]
+name = "inference"
+
+[[ruleSets.match.all]]
+kind = "Node"
+expression = "true"
+
+[ruleSets.drain]
+method = "BuiltIn"
 `,
 		},
 		{
@@ -455,6 +561,70 @@ func TestLoadTomlConfigFromString_NoRuleSets_KeepsDefaults(t *testing.T) {
 	require.Empty(t, cfg.RuleSets)
 	require.Equal(t, 15, cfg.DeleteAfterTimeoutMinutes)
 	require.Equal(t, 5, cfg.NotReadyTimeoutMinutes)
+}
+
+func TestLoadTomlConfigFromString_DrainMethodGate(t *testing.T) {
+	t.Parallel()
+
+	t.Run("StopAndCustomWithoutCustomDrain_ReportsEveryError", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := loadTestConfig(`
+[[ruleSets]]
+name = "slurm"
+
+[[ruleSets.match.all]]
+kind = "Node"
+expression = "true"
+
+[ruleSets.drain]
+stop = true
+method = "Custom"
+`)
+		require.ErrorIs(t, err, ErrDrainOutcome)
+		require.ErrorIs(t, err, ErrCustomMethodWithoutCustomDrain)
+		require.ErrorIs(t, err, ErrDrainMethodNotSupported)
+		require.NotErrorIs(t, err, ruleset.ErrUnknownKey)
+	})
+
+	t.Run("DisabledCustomWithCustomDrain_ReturnsOnlyTheGate", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := loadTestConfig(validCustomDrain + `
+[[ruleSets]]
+name = "slurm"
+enabled = false
+
+[[ruleSets.match.all]]
+kind = "HealthEvent"
+expression = "true"
+
+[ruleSets.drain]
+method = "Custom"
+`)
+		require.ErrorIs(t, err, ErrDrainMethodNotSupported)
+		require.NotErrorIs(t, err, ErrCustomMethodWithoutCustomDrain)
+		require.NotErrorIs(t, err, ErrDrainOutcome)
+	})
+
+	t.Run("UnknownMethod_ReturnsOutcomeAndGate", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := loadTestConfig(`
+[[ruleSets]]
+name = "other"
+
+[[ruleSets.match.all]]
+kind = "Node"
+expression = "true"
+
+[ruleSets.drain]
+method = "Evict"
+`)
+		require.ErrorIs(t, err, ErrDrainOutcome)
+		require.ErrorIs(t, err, ErrDrainMethodNotSupported)
+		require.NotErrorIs(t, err, ErrCustomMethodWithoutCustomDrain)
+	})
 }
 
 func decodeTomlConfig(t *testing.T, doc string) TomlConfig {

@@ -230,7 +230,7 @@ func TestEvaluateEventWithDatabase_NodeSelector_RoutesEachNodeToItsDrainPath(t *
 			evaluator, client := newNodeSelectorEvaluator(t, "scheduler=slurm", nodes)
 			recorder := &decisionRecorder{}
 
-			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), quarantinedEvent(tt.nodeName), nil, nil,
+			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), quarantinedEvent(tt.nodeName), nil, &sessionStore{},
 				recorder.record)
 			require.NoError(t, err)
 			require.Len(t, recorder.decisions, 1)
@@ -257,7 +257,7 @@ func TestEvaluateEventWithDatabase_NodeMissingFromCache_RetriesInsteadOfGuessing
 	evaluator, client := newNodeSelectorEvaluator(t, "scheduler=slurm", nil)
 	recorder := &decisionRecorder{}
 
-	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), quarantinedEvent("absent-node"), nil, nil,
+	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), quarantinedEvent("absent-node"), nil, &sessionStore{},
 		recorder.record)
 	require.NoError(t, err)
 	require.Equal(t, ActionWait, result.Action)
@@ -323,7 +323,7 @@ func TestEvaluateEventWithDatabase_NodeMissingFromCache_CancelsOnlyADeletedNode(
 			recorder := &decisionRecorder{}
 
 			start := time.Now()
-			result, err := built.EvaluateEventWithDatabase(t.Context(), event, nil, nil, recorder.record)
+			result, err := built.EvaluateEventWithDatabase(t.Context(), event, nil, &sessionStore{}, recorder.record)
 			require.NoError(t, err)
 			require.Less(t, time.Since(start), 5*time.Second)
 			require.Empty(t, recorder.decisions)
@@ -431,7 +431,7 @@ func TestEvaluateEventWithDatabase_NoNodeSelector_SendsEveryNodeToCustomDrain(t 
 	evaluator.config.UserNamespaces = nil
 	recorder := &decisionRecorder{}
 
-	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), quarantinedEvent("absent-node"), nil, nil,
+	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), quarantinedEvent("absent-node"), nil, &sessionStore{},
 		recorder.record)
 	require.NoError(t, err)
 	require.Equal(t, ActionCreateCR, result.Action)
@@ -708,7 +708,7 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 
 			recorder := &decisionRecorder{}
 
-			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), tt.event, nil, nil, recorder.record)
+			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), tt.event, nil, &sessionStore{}, recorder.record)
 			require.NoError(t, err)
 			require.Equal(t, tt.wantAction, result.Action)
 			require.ElementsMatch(t, tt.wantDrainSucceededFrom, result.DrainSucceededFrom,
@@ -825,7 +825,7 @@ func TestEvaluateEventWithDatabase_NewBuiltInDecision_StoresBeforePodChecks(t *t
 		return nil
 	}
 
-	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), quarantinedEvent("plain-node"), nil, nil,
+	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), quarantinedEvent("plain-node"), nil, &sessionStore{},
 		recordDecision)
 	require.NoError(t, err)
 	require.Equal(t, ActionUpdateStatus, result.Action)
@@ -867,7 +867,7 @@ func TestEvaluateEventWithDatabase_NewDecision_RecordsPartialDrainScope(t *testi
 			event.HealthEvent.EntitiesImpacted = []*protos.Entity{gpu}
 			recorder := &decisionRecorder{}
 
-			_, err := evaluator.EvaluateEventWithDatabase(t.Context(), event, nil, nil, recorder.record)
+			_, err := evaluator.EvaluateEventWithDatabase(t.Context(), event, nil, &sessionStore{}, recorder.record)
 			require.NoError(t, err)
 			require.Len(t, recorder.decisions, 1)
 
@@ -922,7 +922,7 @@ func TestEvaluateEventWithDatabase_RecordedDecision_KeepsRecordedScope(t *testin
 			event.HealthEvent.EntitiesImpacted = tt.entities
 			recorder := &decisionRecorder{}
 
-			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), event, nil, nil, recorder.record)
+			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), event, nil, &sessionStore{}, recorder.record)
 			require.NoError(t, err)
 			require.Equal(t, ActionCreateCR, result.Action)
 			require.Empty(t, recorder.decisions)
@@ -973,7 +973,7 @@ func TestEvaluateEventWithDatabase_DecisionNotStored_ReturnsNoAction(t *testing.
 				recordDecision = tt.recorder.record
 			}
 
-			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), quarantinedEvent("plain-node"), nil, nil,
+			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), quarantinedEvent("plain-node"), nil, &sessionStore{},
 				recordDecision)
 			require.ErrorIs(t, err, ErrDrainDecisionNotRecorded)
 
@@ -1123,7 +1123,7 @@ func TestEvaluateEventWithDatabase_ScopedActionWithoutEntity_ReturnsErrorForRetr
 
 	recorder := &decisionRecorder{}
 
-	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), event, nil, nil, recorder.record)
+	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), event, nil, &sessionStore{}, recorder.record)
 	require.Error(t, err)
 	require.Nil(t, result)
 	require.Empty(t, recorder.decisions)

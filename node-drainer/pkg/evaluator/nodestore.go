@@ -36,8 +36,9 @@ import (
 // the session has none yet; then the configuration chooses it now. It writes nothing and evaluates no pod, so the
 // caller records the decision before any drain.
 //
-// node is the live Node that the pass read before it decides. The stop rule sets and customDrain.nodeSelector read
-// it, so a fault needs no Node read of its own. A Node cache that lags cannot choose the method of the session.
+// node is the live Node that the pass read before it decides. The stop rule sets, the method rule sets and
+// customDrain.nodeSelector read it, so a fault needs no Node read of its own. A Node cache that lags cannot
+// choose the method of the session.
 func (e *NodeDrainEvaluator) EvaluateFault(ctx context.Context, event *protos.HealthEvent, node *v1.Node,
 	method string, joins func(scope *protos.Entity) bool) (*protos.DrainDecision, *DrainActionResult, error) {
 	if event.GetDrainOverrides().GetSkip() {
@@ -72,9 +73,9 @@ func (e *NodeDrainEvaluator) EvaluateFault(ctx context.Context, event *protos.He
 		return decision, nil, nil
 	}
 
-	decision, _, wait := e.selectDrainMethod(ctx, healthEvent, scope, live)
+	decision, _, wait, err := e.selectDrainMethod(ctx, healthEvent, scope, live)
 
-	return decision, wait, nil
+	return decision, wait, err
 }
 
 // recordNothing is the recorder of evaluateStop in Kubernetes mode, where the loop records a stop in its section.
