@@ -137,6 +137,8 @@ func NewSyslogMonitorWithFactory(
 		return nil, err
 	}
 
+	initCheckFreshness(nodeName, checks)
+
 	// Handle boot ID changes (system reboot detection)
 	sm.handleBootIDChange(state.BootID, currentBootID)
 
@@ -312,6 +314,8 @@ func (sm *SyslogMonitor) Run(ctx context.Context) error {
 
 	for _, check := range sm.checks {
 		err := sm.executeCheck(check)
+		recordCheckRun(sm.nodeName, check.Name, err)
+
 		if err != nil {
 			slog.Error("Check failed during execution",
 				"check", check.Name,

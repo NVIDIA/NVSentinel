@@ -173,6 +173,20 @@ When partial drains are on, node-drainer evicts only the pods that use one devic
 
 A full drain followed by a repair of one device is allowed. Events drained by a version that did not record the drain are not checked.
 
+fault-remediation selects the first impacted entity of `impactedEntityScope` with a non-empty value, in health event order. This value names both the equivalence group and the device in the maintenance CR. If no such entity exists, fault-remediation creates no maintenance CR and retries the health event with backoff. It logs the error and increments `fault_remediation_processing_errors_total` with `error_type="impacted_entity_selection_error"`. The retries continue while the event still needs remediation; an event that is already remediated, has no recommended action, or whose quarantine has ended is acknowledged instead. If fault-remediation cannot read the node to check its quarantine, it retries the event and counts `error_type="quarantine_state_check_error"` instead. While such an event is retried, a healthy event for another device on the node does not set `remediation-failed` for it. A persistent count for one node means its monitor published an event without a usable entity. Check the monitor's event, then let the node recover through a healthy event or remediate it manually.
+
+The template sets the name of the maintenance CR. The default templates name the CR after the node and the health event ID. A CR with that name can then already exist for another device of the same event.
+
+For a `GPUReset` of the `janitor.dgxc.nvidia.com` API group, fault-remediation compares the target. It reuses the existing CR only if it has the same `nodeName` and the same sets of UUIDs and PCI bus IDs in `selector`. An omitted selector equals an empty selector, and both reset all GPUs. For other kinds and API groups, fault-remediation reuses the existing CR without checking it.
+
+fault-remediation adds the `nvsentinel.nvidia.com/equivalence-group` annotation to each Janitor `GPUReset` that it creates. If this annotation names another equivalence group, fault-remediation does not reuse the `GPUReset` or count it as a remediation of the event's group. If the existing `GPUReset` does not match, fault-remediation keeps it and retries the health event with backoff. It increments `fault_remediation_processing_errors_total` with `error_type="cr_target_mismatch"`. If fault-remediation cannot read the existing CR, it retries the event in the same way and counts `error_type="cr_target_unverified"`.
+
+While the health event waits, fault-remediation writes no `FaultRemediated` status and no `remediation-failed` label, and the node keeps the `remediating` label. fault-remediation gives back the attempt that it counted, so the wait does not use an attempt of [`maxRemediationAttempts`](#maximum-remediation-attempts). In rare cases the node update that gives the attempt back fails, and the attempt stays counted.
+
+The retries continue while the quarantine holds the event and the existing CR stays. The Janitor can delete the existing `GPUReset` when its TTL expires (see [TTL-based CR cleanup](janitor.md#ttl-based-cr-cleanup)). The Janitor does not delete a CR with the `nvsentinel.nvidia.com/preserve: "true"` annotation. If the Janitor does not delete the CR, delete it yourself after it finishes.
+
+For a partial GPU drain, set `impactedEntityScope` to `GPU_UUID`. node-drainer uses the same selection rule for `GPU_UUID`, so the drain and the reset target the same GPU.
+
 #### templates
 
 Go template that generates the maintenance CR YAML. See the Template Extension Point section below.
@@ -288,6 +302,94 @@ After validation releases the node, the count for the next fault also starts fro
 After the cap, the health monitors can send more health events for the same fault. Fault-remediation closes each of these health events before the log collector starts. Thus, a capped node gets no more log-collector Jobs.
 
 If an unattended loop is worse than an unremediated node in your cluster, set a cap. With `0`, fault-remediation never sets `remediation-failed` because of a loop. Thus, an operator who watches only that state does not see the loop. If an operator detects remediation loops by other means, you can keep the value at `0`. Otherwise, set a cap.
+
+## Rule Sets
+
+A rule set selects health events. When a health event matches a stop rule set, fault-remediation does not remediate the node for that health event. It creates no maintenance CR. The node stays cordoned. Use a stop rule set to turn off remediation for a group of nodes, or for a type of fault.
+
+```yaml
+fault-remediation:
+  ruleSets:
+    - name: hold-for-investigation
+      priority: 100
+      match:
+        all:
+          - kind: Node
+            expression: >-
+              "example.com/hold" in node.metadata.labels &&
+              node.metadata.labels["example.com/hold"] == "investigate"
+      remediation:
+        stop: true
+    - name: no-reboot-for-xid-79
+      match:
+        any:
+          - kind: HealthEvent
+            expression: "event.errorCode != null && '79' in event.errorCode"
+      remediation:
+        stop: true
+```
+
+The first rule set stops remediation for a node with the label `example.com/hold=investigate`. The second stops remediation for every health event with XID 79. A health event without an error code has a null `errorCode`, so the rule tests for null first. Other health events use the configured `maintenance.actions`.
+
+`ruleSets: []` is the default.
+
+### Fields
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `name` | Yes | A unique DNS-1123 label in fault-remediation. Use at most 63 characters. |
+| `enabled` | No | Set this to `false` to skip the rule set. The default is `true`. |
+| `priority` | No | The highest number wins. The default is `0`. Equal numbers keep the list order. |
+| `match` | Yes | Set `all` or `any`. Do not set both. Each list needs at least one rule. |
+| `remediation.stop` | Yes | Set this to `true`. This stops the remediation. |
+
+`match.all` matches when every rule matches. `match.any` matches when one rule matches.
+
+A rule has `kind` and `expression`. The expression is CEL, and it must return `true` or `false`:
+
+- `kind: Node` tests the Node as `node`. Fault-remediation reads the Node from the API server, so a rule sees the current labels.
+- `kind: HealthEvent` tests the health event as `event`, as in the [fault-quarantine rule sets](./fault-quarantine.md#rule-sets).
+
+Test for a label key before you read the value. A missing key makes the rule fail. If the failure decides the result, fault-remediation retries the health event and does not remediate the node. This continues until you fix the rule, the node gets the label, or the quarantine ends. A rule without the key test can prevent the remediation of each node that does not have the label.
+
+In an `all` list, a rule that returns `false` decides the result, even if another rule fails. In an `any` list, a rule that returns `true` decides the result. Refer to [Evaluation errors](#evaluation-errors).
+
+Helm checks the structure of each rule set and fails the install or upgrade on an error. Fault-remediation checks the syntax of each expression at startup and does not start on an error. Use `helm upgrade --wait` to wait for the new pod to become ready.
+
+### What a stop does
+
+Fault-remediation evaluates the rule sets once for each health event, after node-drainer drains the node. It skips a health event with the action `NONE` and a health event that is already remediated. It evaluates before it reads the action, so a stop also applies to an action with no entry in `maintenance.actions`.
+
+For a match, fault-remediation:
+
+- Records the stop on the health event, with the name of the rule set. A retry of the same health event keeps the stop, and it does not evaluate the rule sets again.
+- Creates no maintenance CR.
+- Runs the log collector, if `logCollector.enabled` is `true`. When the node already reads `remediation-stopped`, the log collector does not run again.
+- Sets the node label `dgxc.nvidia.com/nvsentinel-state` to `remediation-stopped` when it is `drain-succeeded` or already `remediation-stopped`. When it is `remediation-succeeded` or `remediation-failed`, fault-remediation computes the label again from the active failures of the node. A `remediating` label stays, because another health event of the node is being remediated.
+- Closes the health event as not remediated. A stop does not count against `maxRemediationAttempts`, and a health-events-analyzer rule that counts remediations does not count it.
+
+A health event that already has a recorded action keeps it. A rule set that you add later does not stop it.
+
+A health event that a [node-drainer stop rule set](./node-drainer-rule-sets.md) stopped never reaches fault-remediation, because node-drainer does not drain the node.
+
+### When the stop ends
+
+The node stays `remediation-stopped` until the quarantine ends, or until a later health event changes the node state. Fault-quarantine removes the state label when the last failure of the node recovers, or when you cancel the quarantine.
+
+A stopped health event stays stopped. If you remove the label that a rule matched, a later health event of the node can be remediated.
+
+### Metrics
+
+- `fault_remediation_current_remediation_stopped_nodes` is `1` for each node in `remediation-stopped`.
+- `fault_remediation_events_processed_total` counts a stopped health event with `cr_status="stopped"`.
+- `nvsentinel_rule_set_matches_total` counts the winning rule set, with `service="fault-remediation"` and the rule set name in `rule_set`.
+- `nvsentinel_rule_set_errors_total` counts a rule set that cannot be evaluated, with the same labels.
+
+### Evaluation errors
+
+Fault-remediation checks the enabled rule sets by priority. The first match wins. Fault-remediation does not check the rule sets after the winner.
+
+If a rule set fails before a match, fault-remediation records nothing, does not change the node label, and retries the health event. If it cannot read the Node, it also retries, and the rule set error counter does not change.
 
 ## Update Retry Configuration
 

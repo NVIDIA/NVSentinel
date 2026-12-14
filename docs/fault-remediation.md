@@ -94,6 +94,7 @@ fault-remediation:
 - **Maintenance CRD**: Defines the custom resource to create (apiGroup, version, kind, namespace)
 - **Template**: Go template that generates the maintenance CRs
 - **Log Collection**: Optional collection of diagnostic logs before remediation (syslog, GPU logs, driver information)
+- **Stop rule sets**: Turn off remediation for selected nodes or faults. See [Rule Sets](configuration/fault-remediation.md#rule-sets)
 
 ## Key Features
 
