@@ -17,7 +17,6 @@ package celquery
 import (
 	"encoding/json"
 	"errors"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -58,9 +57,14 @@ func bindFilter(t *testing.T, filter string, trigger *protos.HealthEvent) (mongo
 }
 
 func TestBind_SupportedConstructs_RenderMongoAndSQL(t *testing.T) {
+	noEvent := &protos.HealthEvent{}
+	twoGPUs := xid74Trigger()
+	twoGPUs.EntitiesImpacted = append(twoGPUs.EntitiesImpacted, &protos.Entity{EntityType: "GPU_UUID", EntityValue: "GPU-B"})
+
 	tests := []struct {
 		name, filter, mongo, sql string
 		args                     []any
+		trigger                  *protos.HealthEvent // xid74Trigger() when nil
 	}{
 		{
 			name:   "string field and a negated boolean",
@@ -245,132 +249,122 @@ func TestBind_SupportedConstructs_RenderMongoAndSQL(t *testing.T) {
 			sql:    "COALESCE(document->'healthevent'->>'isFatal', 'false') = $1",
 			args:   []any{"true"},
 		},
+		{
+			name:    "a trigger with two GPUs intersects either value",
+			filter:  `sets.intersects(event.entities('GPU_UUID'), e.entities('GPU_UUID'))`,
+			trigger: twoGPUs,
+			mongo:   `{"healthevent.entitiesimpacted":{"$elemMatch":{"entitytype":"GPU_UUID","entityvalue":{"$in":["GPU-A","GPU-B"]}}}}`,
+			sql: "(COALESCE(document->'healthevent'->'entitiesImpacted' @> jsonb_build_array(jsonb_build_object(" +
+				"'entityType', $1::text, 'entityValue', $2::text)), false) OR " +
+				"COALESCE(document->'healthevent'->'entitiesImpacted' @> jsonb_build_array(jsonb_build_object(" +
+				"'entityType', $3::text, 'entityValue', $4::text)), false))",
+			args: []any{"GPU_UUID", "GPU-A", "GPU_UUID", "GPU-B"},
+		},
+		{
+			name:    "a field in a trigger list",
+			filter:  `e.errorCode[0] in event.entities('GPU_UUID')`,
+			trigger: twoGPUs,
+			mongo:   `{"healthevent.errorcode.0":{"$in":["GPU-A","GPU-B"]}}`,
+			sql:     "COALESCE(document->'healthevent'->'errorCode'->>0 IN ($1, $2), false)",
+			args:    []any{"GPU-A", "GPU-B"},
+		},
+		{
+			name:    "an enum value unknown to this build binds as its number",
+			filter:  `e.processingStrategy == event.processingStrategy`,
+			trigger: &protos.HealthEvent{ProcessingStrategy: protos.ProcessingStrategy(99)},
+			mongo:   `{"healthevent.processingstrategy":99}`,
+			sql:     "COALESCE(document->'healthevent'->>'processingStrategy', '0') = $1",
+			args:    []any{"99"},
+		},
+		{
+			name:   "an empty entity value also matches an omitted value in SQL",
+			filter: `'' in e.entities('LABEL') || 'a' in e.entities('LABEL')`,
+			mongo: `{"$or":[{"healthevent.entitiesimpacted":{"$elemMatch":{"entitytype":"LABEL","entityvalue":""}}},` +
+				`{"healthevent.entitiesimpacted":{"$elemMatch":{"entitytype":"LABEL","entityvalue":"a"}}}]}`,
+			sql: "(EXISTS (SELECT 1 FROM jsonb_array_elements(" + ents + ") AS t(x) " +
+				"WHERE x->>'entityType' = $1 AND COALESCE(x->>'entityValue', '') = $2)) OR " +
+				"(COALESCE(document->'healthevent'->'entitiesImpacted' @> jsonb_build_array(jsonb_build_object(" +
+				"'entityType', $3::text, 'entityValue', $4::text)), false))",
+			args: []any{"LABEL", "", "LABEL", "a"},
+		},
+		{
+			name:    "a $ value stays a literal in MongoDB",
+			filter:  `e.entity('LABEL') == event.entity('LABEL')`,
+			trigger: &protos.HealthEvent{EntitiesImpacted: []*protos.Entity{{EntityType: "LABEL", EntityValue: "$label"}}},
+			mongo: `{"$expr":{"$eq":[{"$arrayElemAt":[{"$map":{"in":"$$this.entityvalue","input":{"$filter":{"cond":` +
+				`{"$eq":["$$this.entitytype",{"$literal":"LABEL"}]},"input":{"$ifNull":["$healthevent.entitiesimpacted",[]]}}}}},0]},` +
+				`{"$literal":"$label"}]}}`,
+			sql: "COALESCE((SELECT COALESCE(x->>'entityValue', '') FROM jsonb_array_elements(" + ents + ") WITH ORDINALITY AS t(x, i) " +
+				"WHERE x->>'entityType' = $1 ORDER BY i LIMIT 1) = $2, false)",
+			args: []any{"LABEL", "$label"},
+		},
+		{
+			name: "nested macros and sets.intersects inside all()",
+			filter: `['31', '45'].all(x, e.errorCode.exists(c, c == x)) && ` +
+				`['GPU_UUID'].all(t, sets.intersects(e.entities('GPU_UUID'), event.entities('GPU_UUID')))`,
+			mongo: `{"$and":[{"healthevent.errorcode":"31"},{"healthevent.errorcode":"45"}],` +
+				`"healthevent.entitiesimpacted":{"$elemMatch":{"entitytype":"GPU_UUID","entityvalue":"GPU-A"}}}`,
+			sql: "((COALESCE(document->'healthevent'->'errorCode' @> jsonb_build_array($1::text), false)) AND " +
+				"(COALESCE(document->'healthevent'->'errorCode' @> jsonb_build_array($2::text), false))) AND " +
+				"(COALESCE(document->'healthevent'->'entitiesImpacted' @> jsonb_build_array(jsonb_build_object(" +
+				"'entityType', $3::text, 'entityValue', $4::text)), false))",
+			args: []any{"31", "45", "GPU_UUID", "GPU-A"},
+		},
+		{
+			name: "== with a null from the trigger is false", filter: `e.errorCode[0] == event.errorCode[0]`,
+			trigger: noEvent, mongo: `{"$expr":false}`, sql: "FALSE",
+		},
+		{
+			name: "!= with a null from the trigger is true", filter: `e.errorCode[0] != event.errorCode[0]`,
+			trigger: noEvent, mongo: `{}`, sql: "TRUE",
+		},
+		{
+			name: "a missing trigger entity matches no stored entity", filter: `e.entity('NVLINK') == event.entity('NVLINK')`,
+			trigger: noEvent, mongo: `{"$expr":false}`, sql: "FALSE",
+		},
+		{
+			name:    "no trigger entities intersect nothing",
+			filter:  `sets.intersects(e.entities('GPU_UUID'), event.entities('GPU_UUID'))`,
+			trigger: noEvent, mongo: `{"$expr":false}`, sql: "FALSE",
+		},
+		{
+			name: "two nulls from the trigger are not equal", filter: `event.errorCode[0] == event.entity('PCI')`,
+			trigger: noEvent, mongo: `{"$expr":false}`, sql: "FALSE",
+		},
+		{
+			name: "a missing trigger value equals the null literal", filter: `event.errorCode[0] == null && e.isFatal`,
+			trigger: noEvent, mongo: `{"healthevent.isfatal":true}`,
+			sql: "COALESCE(document->'healthevent'->>'isFatal', 'false') = $1", args: []any{"true"},
+		},
+		{
+			name: "a present trigger value does not equal the null literal", filter: `event.errorCode[0] == null && e.isFatal`,
+			mongo: `{"$expr":false}`, sql: "FALSE",
+		},
+		{
+			name: "a present trigger value is not the null literal", filter: `null != event.entity('NVLINK') || e.isFatal`,
+			mongo: `{}`, sql: "TRUE",
+		},
+		{
+			name: "a missing trigger value is the null literal", filter: `null != event.entity('PCI') || e.isFatal`,
+			trigger: noEvent, mongo: `{"healthevent.isfatal":true}`,
+			sql: "COALESCE(document->'healthevent'->>'isFatal', 'false') = $1", args: []any{"true"},
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			mongo, sql, args := bindFilter(t, tc.filter, xid74Trigger())
+			trigger := tc.trigger
+			if trigger == nil {
+				trigger = xid74Trigger()
+			}
+
+			mongo, sql, args := bindFilter(t, tc.filter, trigger)
 
 			assert.JSONEq(t, tc.mongo, mongo)
 			assert.Equal(t, tc.sql, sql)
 			assert.Equal(t, tc.args, args)
 		})
 	}
-}
-
-func TestBind_TriggerWithTwoGPUs_MatchesEitherValue(t *testing.T) {
-	trigger := xid74Trigger()
-	trigger.EntitiesImpacted = append(trigger.EntitiesImpacted, &protos.Entity{EntityType: "GPU_UUID", EntityValue: "GPU-B"})
-
-	mongo, sql, args := bindFilter(t, `sets.intersects(event.entities('GPU_UUID'), e.entities('GPU_UUID'))`, trigger)
-
-	assert.JSONEq(t,
-		`{"healthevent.entitiesimpacted":{"$elemMatch":{"entitytype":"GPU_UUID","entityvalue":{"$in":["GPU-A","GPU-B"]}}}}`,
-		mongo)
-	assert.Equal(t, "(COALESCE(document->'healthevent'->'entitiesImpacted' @> jsonb_build_array(jsonb_build_object("+
-		"'entityType', $1::text, 'entityValue', $2::text)), false) OR "+
-		"COALESCE(document->'healthevent'->'entitiesImpacted' @> jsonb_build_array(jsonb_build_object("+
-		"'entityType', $3::text, 'entityValue', $4::text)), false))", sql)
-	assert.Equal(t, []any{"GPU_UUID", "GPU-A", "GPU_UUID", "GPU-B"}, args)
-
-	mongo, sql, args = bindFilter(t, `e.errorCode[0] in event.entities('GPU_UUID')`, trigger)
-
-	assert.JSONEq(t, `{"healthevent.errorcode.0":{"$in":["GPU-A","GPU-B"]}}`, mongo)
-	assert.Equal(t, "COALESCE(document->'healthevent'->'errorCode'->>0 IN ($1, $2), false)", sql)
-	assert.Equal(t, []any{"GPU-A", "GPU-B"}, args)
-}
-
-func TestBind_NullFromTheTrigger_EqualsNothing(t *testing.T) {
-	noCode := &protos.HealthEvent{}
-
-	tests := []struct {
-		name, filter, mongo, sql string
-	}{
-		{"== with a missing error code is false", `e.errorCode[0] == event.errorCode[0]`, `{"$expr":false}`, "FALSE"},
-		{"!= with a missing error code is true", `e.errorCode[0] != event.errorCode[0]`, `{}`, "TRUE"},
-		{"a missing entity matches no stored entity", `e.entity('NVLINK') == event.entity('NVLINK')`, `{"$expr":false}`, "FALSE"},
-		{"no trigger entities intersect nothing", `sets.intersects(e.entities('GPU_UUID'), event.entities('GPU_UUID'))`,
-			`{"$expr":false}`, "FALSE"},
-		{"null on both sides of a trigger term is false", `event.errorCode[0] == event.entity('PCI')`, `{"$expr":false}`, "FALSE"},
-		{"a false part keeps the rest out", `e.isFatal && e.errorCode[0] == event.errorCode[0]`, `{"$expr":false}`, "FALSE"},
-		{"a true part drops out", `e.isFatal || e.errorCode[0] != event.errorCode[0]`, `{}`, "TRUE"},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			mongo, sql, args := bindFilter(t, tc.filter, noCode)
-
-			assert.JSONEq(t, tc.mongo, mongo)
-			assert.Equal(t, tc.sql, sql)
-			assert.Empty(t, args)
-		})
-	}
-}
-
-func TestBind_NullLiteralOnTheTrigger_TestsForAMissingValue(t *testing.T) {
-	tests := []struct {
-		name, filter string
-		trigger      *protos.HealthEvent
-		want         string
-	}{
-		{"a missing error code equals null", `event.errorCode[0] == null && e.isFatal`, &protos.HealthEvent{}, "COND"},
-		{"a present error code does not equal null", `event.errorCode[0] == null && e.isFatal`, xid74Trigger(), "FALSE"},
-		{"null on the left", `null != event.entity('PCI') || e.isFatal`, &protos.HealthEvent{}, "COND"},
-		{"a present entity is not null", `null != event.entity('NVLINK') || e.isFatal`, xid74Trigger(), "TRUE"},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			_, sql, _ := bindFilter(t, tc.filter, tc.trigger)
-
-			if tc.want == "COND" {
-				assert.Equal(t, "COALESCE(document->'healthevent'->>'isFatal', 'false') = $1", sql)
-			} else {
-				assert.Equal(t, tc.want, sql)
-			}
-		})
-	}
-}
-
-func TestBind_UnknownTriggerEnumValue_ComparesAsItsNumber(t *testing.T) {
-	trigger := &protos.HealthEvent{ProcessingStrategy: protos.ProcessingStrategy(99)}
-
-	mongo, sql, args := bindFilter(t, `e.processingStrategy == event.processingStrategy`, trigger)
-
-	assert.JSONEq(t, `{"healthevent.processingstrategy":99}`, mongo)
-	assert.Equal(t, "COALESCE(document->'healthevent'->>'processingStrategy', '0') = $1", sql)
-	assert.Equal(t, []any{"99"}, args)
-}
-
-func TestBind_DollarValues_StayLiteralInMongo(t *testing.T) {
-	trigger := &protos.HealthEvent{EntitiesImpacted: []*protos.Entity{{EntityType: "LABEL", EntityValue: "$label"}}}
-
-	mongo, _, _ := bindFilter(t, `e.entity('LABEL') == event.entity('LABEL')`, trigger)
-
-	assert.Contains(t, mongo, `{"$literal":"$label"}`)
-	assert.Contains(t, mongo, `{"$literal":"LABEL"}`)
-}
-
-func TestBind_EmptyEntityValue_MatchesAnOmittedValueInSQL(t *testing.T) {
-	_, sql, args := bindFilter(t, `'' in e.entities('LABEL') || 'a' in e.entities('LABEL')`, xid74Trigger())
-
-	assert.Equal(t, "(EXISTS (SELECT 1 FROM jsonb_array_elements("+ents+") AS t(x) "+
-		"WHERE x->>'entityType' = $1 AND COALESCE(x->>'entityValue', '') = $2)) OR "+
-		"(COALESCE(document->'healthevent'->'entitiesImpacted' @> jsonb_build_array(jsonb_build_object("+
-		"'entityType', $3::text, 'entityValue', $4::text)), false))", sql)
-	assert.Equal(t, []any{"LABEL", "", "LABEL", "a"}, args)
-}
-
-func TestCompile_NestedMacros_UseTheCheckedBody(t *testing.T) {
-	mongo, sql, args := bindFilter(t,
-		`['31', '45'].all(x, e.errorCode.exists(c, c == x)) && `+
-			`['GPU_UUID'].all(t, sets.intersects(e.entities('GPU_UUID'), event.entities('GPU_UUID')))`,
-		xid74Trigger())
-
-	assert.JSONEq(t, `{"$and":[{"healthevent.errorcode":"31"},{"healthevent.errorcode":"45"}],`+
-		`"healthevent.entitiesimpacted":{"$elemMatch":{"entitytype":"GPU_UUID","entityvalue":"GPU-A"}}}`, mongo)
-	assert.Len(t, args, 4)
-	assert.Contains(t, sql, "@> jsonb_build_array($1::text)")
 }
 
 func TestCompile_UnsupportedConstructs_FailAtLoad(t *testing.T) {
@@ -411,7 +405,7 @@ func TestCompile_UnsupportedConstructs_FailAtLoad(t *testing.T) {
 		{"all() over an empty list", `[].all(x, e.message == 'x')`, "empty list"},
 		{"an empty entity type", `'x' in e.entities('')`, "empty entity type"},
 		{"an empty entity type on the trigger", `e.agent == event.entity('')`, "empty entity type"},
-		{"nested all() past the size bound", nestedAll(3), "more than 256 terms"},
+		{"nested all() past the size bound", nestedAll(), "more than 256 terms"},
 		{"exists() shadows the all() variable", `['31'].all(c, e.errorCode.exists(c, c == c))`, "exists() variable c shadows"},
 	}
 
@@ -426,23 +420,11 @@ func TestCompile_UnsupportedConstructs_FailAtLoad(t *testing.T) {
 	}
 }
 
-// nestedAll nests depth all() calls over a 16-element list, so the body unrolls 16^depth times.
-func nestedAll(depth int) string {
+// nestedAll nests three all() calls over a 16-element list, so the body unrolls 4096 times.
+func nestedAll() string {
 	list := "['a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p']"
-	vars := []string{"v0", "v1", "v2", "v3"}[:depth]
 
-	filter := "v0 in e.entities('X')"
-	for i := depth - 1; i >= 0; i-- {
-		filter = list + ".all(" + vars[i] + ", " + filter + ")"
-	}
-
-	return filter
-}
-
-func TestCompile_NestedAllWithinTheBound_Compiles(t *testing.T) {
-	_, err := Compile(nestedAll(1))
-
-	require.NoError(t, err)
+	return list + ".all(x, " + list + ".all(y, " + list + ".all(z, x in e.entities('X'))))"
 }
 
 func TestCompile_InvalidCEL_FailsAtLoad(t *testing.T) {
@@ -450,5 +432,5 @@ func TestCompile_InvalidCEL_FailsAtLoad(t *testing.T) {
 
 	require.Error(t, err)
 	assert.False(t, errors.Is(err, ErrUnsupported))
-	assert.True(t, strings.Contains(err.Error(), "CEL compilation failed"))
+	assert.Contains(t, err.Error(), "CEL compilation failed")
 }

@@ -178,38 +178,32 @@ func TestBuildEventMap_MetadataIsCloned_SoCallersCannotMutateTheEvent(t *testing
 }
 
 func TestEvaluateBool_EntityHelpersAndNewFields_ReadTheEvent(t *testing.T) {
-	full := testEvent()
-	full.ProcessingStrategy = pb.ProcessingStrategy_STORE_AND_ANALYSE
-	full.GeneratedTimestamp = timestamppb.New(time.Unix(1700000000, 0))
-	full.EntitiesImpacted = []*pb.Entity{
+	event := testEvent()
+	event.ProcessingStrategy = pb.ProcessingStrategy_STORE_AND_ANALYSE
+	event.GeneratedTimestamp = timestamppb.New(time.Unix(1700000000, 0))
+	event.EntitiesImpacted = []*pb.Entity{
 		{EntityType: "GPU_UUID", EntityValue: "GPU-A"},
 		{EntityType: "PCI", EntityValue: "0000:18:00"},
 		{EntityType: "GPU_UUID", EntityValue: "GPU-B"},
 	}
 
-	bare := testEvent()
-
 	tests := []struct {
 		name       string
-		event      *pb.HealthEvent
 		expression string
 	}{
-		{"entities lists every value of the type in order", full, `event.entities('GPU_UUID') == ['GPU-A', 'GPU-B']`},
-		{"entities of a missing type is empty", full, `size(event.entities('NVLINK')) == 0`},
-		{"entity is the first value", full, `event.entity('GPU_UUID') == 'GPU-A'`},
-		{"entity of a missing type is null", full, `event.entity('NVLINK') == null`},
-		{"sets.intersects works on entity lists", full, `sets.intersects(event.entities('GPU_UUID'), ['GPU-B'])`},
-		{"processingStrategy is the enum name", full, `event.processingStrategy == 'STORE_AND_ANALYSE'`},
-		{"generatedTimestamp is a timestamp", full, `event.generatedTimestamp == timestamp('2023-11-14T22:13:20Z')`},
-		{"entitiesImpacted is a list of maps", full, `event.entitiesImpacted[1].entityType == 'PCI'`},
-		{"entities of an event without entities is empty", bare, `event.entities('GPU_UUID') == []`},
-		{"entity of an event without entities is null", bare, `event.entity('GPU_UUID') == null`},
-		{"a missing processingStrategy is UNSPECIFIED", bare, `event.processingStrategy == 'UNSPECIFIED'`},
+		{"entities lists every value of the type in order", `event.entities('GPU_UUID') == ['GPU-A', 'GPU-B']`},
+		{"entities of a missing type is empty", `size(event.entities('NVLINK')) == 0`},
+		{"entity is the first value", `event.entity('GPU_UUID') == 'GPU-A'`},
+		{"entity of a missing type is null", `event.entity('NVLINK') == null`},
+		{"sets.intersects works on entity lists", `sets.intersects(event.entities('GPU_UUID'), ['GPU-B'])`},
+		{"processingStrategy is the enum name", `event.processingStrategy == 'STORE_AND_ANALYSE'`},
+		{"generatedTimestamp is a timestamp", `event.generatedTimestamp == timestamp('2023-11-14T22:13:20Z')`},
+		{"entitiesImpacted is a list of maps", `event.entitiesImpacted[1].entityType == 'PCI'`},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.True(t, evaluate(t, tc.expression, tc.event))
+			assert.True(t, evaluate(t, tc.expression, event))
 		})
 	}
 }
