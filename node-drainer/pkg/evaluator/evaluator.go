@@ -305,6 +305,12 @@ func (e *NodeDrainEvaluator) runsStopRules(healthEvent model.HealthEventWithStat
 // miss it for a Quarantined event. When the cache shows no node or no annotation, the API server
 // decides. A DrainRequest of the event names the node, and a plugin would drain the new one, so
 // the cancellation deletes the DrainRequest and ends the node's drain, as for a deleted node.
+//
+// Known limit: a cached annotation is trusted. While the Node watch lags, the cache can still
+// show the deleted node with its annotation. The drain then goes on by name and can evict pods of
+// the new Node until the cache gets it. Kubernetes mode has the same limit (startPass). A live read
+// on each pass would close it, but the drain of an event with a stored decision does not wait for
+// a live read (newPassNode).
 func (e *NodeDrainEvaluator) cancelStaleQuarantine(ctx context.Context, statusStr string,
 	healthEvent model.HealthEventWithStatus, snapshot *passNode) *DrainActionResult {
 	startedQuarantine := statusStr == string(model.Quarantined)
