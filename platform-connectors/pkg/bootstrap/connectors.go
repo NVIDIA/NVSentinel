@@ -472,6 +472,13 @@ func storeRetryWindow(raw map[string]any) (time.Duration, error) {
 		return 0, nil
 	}
 
+	return retryWindowSetting(raw)
+}
+
+// retryWindowSetting reads StoreConnectorRetryWindow, how long a store connector keeps a failed write of the DaemonSet
+// once its retries are used. An absent or zero value selects store.DefaultPostgreSQLRetryWindow, as a chart that
+// predates the key renders none, and a negative or unreadable one is refused.
+func retryWindowSetting(raw map[string]any) (time.Duration, error) {
 	if _, ok := raw["StoreConnectorRetryWindow"]; !ok {
 		return store.DefaultPostgreSQLRetryWindow, nil
 	}
