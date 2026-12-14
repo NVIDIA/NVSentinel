@@ -171,7 +171,8 @@ sequenceDiagram
 
 - **Timeout hierarchy.** NVHV sensor timeout (`60s`) < NVHV `--request-timeout` (`120s`) < monitor `--request-timeout` (`160s`) < NVHV `--stuck-call-deadline` (`10m`). Slow or wedged `go-dcgm` calls return structured DCGM errors or `collection_source_busy` rather than `NVHVUnreachable`.
 - **Connectivity recovery.** The monitor publishes a healthy `NVHVDcgmConnectivityFailure` baseline or recovery when DCGM responds. This does not clear GPU collection failures.
-- **GPU collection recovery.** When collection succeeds for an identified GPU, the monitor sends recovery with the original fault's entities. A recovery without entities clears every `NVHVGpuDcgmCollectionFailure` on the node. The monitor sends it only after one complete poll identifies and collects data successfully from every expected GPU. A missing GPU or an incomplete poll does not confirm recovery.
+- **Per-GPU collection recovery.** When collection succeeds for an identified GPU, the monitor sends recovery with the original fault's entities.
+- **Node-level collection recovery.** A recovery without entities clears every `NVHVGpuDcgmCollectionFailure` on the node. The monitor uses the `nvsentinel.dgxc.nvidia.com/gpu.count.expected` node label from [labeler](043-expected-device-count-labels.md) as the expected GPU count. One complete poll must collect data successfully from exactly that many distinct GPU UUIDs, including every UUID with an active collection failure. If the label is missing, invalid or zero, the monitor withholds node-level recovery.
 - **Outage state.** Both checks use in-memory timers that survive sidecar restarts and reset on node reboot. The monitor persists each active failure's scope and `processingStrategy` under `stateHostPath` and uses that strategy for recovery. On cutover, it republishes continuing `STORE_ONLY` failures under `EXECUTE_REMEDIATION` and saves the new strategy.
 
 ### Metrics, Helm Values, and Migration
@@ -225,6 +226,7 @@ nvhv-health-monitor:
 
 ### Mitigations
 
+- If a hardware class has no reliable baseline at first startup, set `expectedCountOverrides` for that class in [labeler](../configuration/labeler.md#expected-device-counts). Otherwise, the labeler can learn a count that already excludes a missing GPU.
 - Default `STORE_ONLY` lets operators validate events before switching `dcgm.processingStrategy` to `EXECUTE_REMEDIATION`.
 - A stuck DCGM call blocks all NVHV checks, including Xid detection. After `--stuck-call-deadline` (default `10m`), NVHV reports `/healthz` as unhealthy. After repeated probe failures, the kubelet restarts only the NVHV sidecar. Without the probe, checks remain blocked until the call returns or the sidecar restarts.
 - Independently, `NVHVDcgmConnectivityFailure` triggers quarantine after `collectionFailureThreshold` (default `5m`) only under `EXECUTE_REMEDIATION`.
@@ -248,6 +250,7 @@ nvhv-health-monitor:
 - [ADR-020: NVSentinel Support for GPU Reset](020-nvsentinel-gpu-reset.md)
 - [ADR-021: Configuration — Health Event Property Overrides](021-health-event-property-overrides.md)
 - [ADR-025: Health Event Processing Strategy](025-processing-strategy-for-health-checks.md)
+- [ADR-043: Labeler — Expected Device Count Labels](043-expected-device-count-labels.md)
 - [ADR-044: GPU Health Monitor — DCGM Source Modes](044-dcgm-source-modes.md)
 - [ADR-076: Health Monitors — Integration with NVHV](076-integration-with-nvhv.md)
 - [ADR-078: DCGM — Unified Version-Lane Client Selection for DCGM 4.x and Later](078-dcgm-runtime-client-selection.md)
