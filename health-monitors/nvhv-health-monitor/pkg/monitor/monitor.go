@@ -248,7 +248,7 @@ func (m *Monitor) handleResetLines(ctx context.Context) {
 // segments splits (lastTo, now] at each successful GPU reset, capped at
 // maxXidWindow, so each reset event goes out in journal order among the Xids.
 // It also returns the failed resets not sent yet.
-func (m *Monitor) segments(ctx context.Context) (out []segment, failed []gpureset.Reset) {
+func (m *Monitor) segments(ctx context.Context) ([]segment, []gpureset.Reset) {
 	now := m.cfg.Now()
 
 	// Clock stepped back: never mark time read before it is over.
@@ -271,22 +271,32 @@ func (m *Monitor) segments(ctx context.Context) (out []segment, failed []gpurese
 		return []segment{{from: from, to: now}}, nil
 	}
 
-	if limit := m.lastTo.Add(maxXidWindow); now.After(limit) {
-		now = limit
+	end := now
+	if limit := m.lastTo.Add(maxXidWindow); end.After(limit) {
+		end = limit
 	}
 
+	// Read up to now, past the capped end, so a failed reset is sent even while
+	// the window is behind and NVHV fails.
 	resets, err := m.cfg.Xid.Resets.Resets(ctx, m.lastTo, now)
 	if err != nil {
-		return []segment{m.unreadableResets(now, err)}, nil
+		return []segment{m.unreadableResets(end, err)}, nil
 	}
 
 	m.resetsFailingSince = time.Time{}
 
 	succeeded, failed := splitResets(resets, m.lastFailedReset)
 
-	from := m.lastTo
+	return splitWindow(m.lastTo, end, succeeded), failed
+}
 
+// splitWindow splits (from, end] at each successful reset in it.
+func splitWindow(from, end time.Time, succeeded []gpureset.Reset) (out []segment) {
 	for _, r := range succeeded {
+		if r.Time.After(end) {
+			break // read again once the window reaches it
+		}
+
 		if n := len(out); n > 0 && out[n-1].to.Equal(r.Time) {
 			out[n-1].resets = append(out[n-1].resets, r)
 
@@ -297,11 +307,11 @@ func (m *Monitor) segments(ctx context.Context) (out []segment, failed []gpurese
 		from = r.Time
 	}
 
-	if now.After(from) {
-		out = append(out, segment{from: from, to: now})
+	if end.After(from) {
+		out = append(out, segment{from: from, to: end})
 	}
 
-	return out, failed
+	return out
 }
 
 // splitResets returns the successful resets and the failed resets after
@@ -360,7 +370,8 @@ func (m *Monitor) unreadableResets(to time.Time, err error) segment {
 
 	m.resetsErr = err
 
-	if now.Sub(m.resetsFailingSince) < m.cfg.CollectionFailureAfter {
+	// Once the outage is raised, a restart does not hold the window again.
+	if !m.resetsRaised && now.Sub(m.resetsFailingSince) < m.cfg.CollectionFailureAfter {
 		slog.Error("Read GPU reset lines; the Xid window is read again next poll", "error", err)
 
 		return segment{from: m.lastTo, to: to, stale: true}

@@ -523,6 +523,44 @@ func TestGPUResetFailedRebootsTheNode(t *testing.T) {
 	}
 }
 
+// Reset lines are read up to now, so a failed reset past the capped window is
+// sent while NVHV fails.
+func TestGPUResetFailedPastTheCappedWindow(t *testing.T) {
+	for name, saved := range map[string]statefile.State{
+		"window behind":  {XidLastToMicros: start.UnixMicro(), BootID: "boot-1"},
+		"after a reboot": {XidLastToMicros: start.UnixMicro(), BootID: "boot-0"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness()
+			h.now = start.Add(3 * time.Hour)
+			h.resets = []gpureset.Reset{{Time: h.now.Add(-time.Minute), UUID: gpu1, Success: false}}
+			h.m = h.restarted(&saved)
+
+			h.failWith(errors.New("unavailable"))
+
+			assert.Contains(t, summaries(h.events()), "GPU_RESET_FAILURE RESTART_VM")
+			_, to := h.lastWindow(t)
+			assert.True(t, to.Before(h.resets[0].Time), "the NVHV window stays capped")
+		})
+	}
+}
+
+// A successful reset past the capped window splits it once the window gets there.
+func TestGPUResetSucceededPastTheCappedWindow(t *testing.T) {
+	h := newHarness()
+	reset := start.Add(45 * time.Minute)
+	h.resets = []gpureset.Reset{{Time: reset, UUID: gpu1, Success: true}}
+	h.now = start.Add(time.Hour)
+
+	h.pollXid(xidPass)
+	assert.Len(t, h.requests, 1)
+	assert.Empty(t, h.events())
+
+	h.pollXid(xidPass)
+	assert.Equal(t, reset, *h.requests[1].XidTo)
+	assert.Equal(t, []string{"HEALTHY"}, summaries(h.events()))
+}
+
 func TestGPUResetFailedIsRetriedUntilDelivered(t *testing.T) {
 	h := newHarness()
 	h.resets = []gpureset.Reset{{Time: start.Add(5 * time.Second), UUID: gpu1, Success: false}}
@@ -673,7 +711,10 @@ func TestGPUResetUnreadableStaysRaisedAfterARestart(t *testing.T) {
 	h.m.cfg.Save = func(s statefile.State) error { saved = s; return nil }
 	before := len(h.events())
 
+	h.now = h.now.Add(15 * time.Second)
 	h.pollXid(xidPass)
+	assert.Equal(t, h.now, h.m.lastTo, "a raised outage does not hold the window again after a restart")
+
 	h.now = h.now.Add(5 * time.Minute)
 	h.poll(xidPass)
 
@@ -703,10 +744,9 @@ func TestRebootClearsEveryXidFault(t *testing.T) {
 	h := newHarness()
 	h.now = start.Add(100_000 * time.Second)
 
-	var saved statefile.State
-
 	cfg := h.config()
 	cfg.SavedState = statefile.State{XidLastToMicros: start.Add(50_000 * time.Second).UnixMicro(), BootID: "boot-0"}
+	saved := cfg.SavedState
 	cfg.Save = func(s statefile.State) error { saved = s; return nil }
 
 	h.failing = true
@@ -714,9 +754,11 @@ func TestRebootClearsEveryXidFault(t *testing.T) {
 	h.poll(xidPass)
 
 	assert.Empty(t, h.requests, "no Xid polling until the HEALTHY event is delivered")
-	assert.Empty(t, saved.BootID, "the old boot stays saved")
+	assert.Equal(t, "boot-0", saved.BootID, "the old boot stays saved")
 
 	h.failing = false
+	h.m = h.restarted(&saved)
+	h.m.cfg.Save = cfg.Save
 	h.poll(xidPass)
 
 	require.NotEmpty(t, h.events())
