@@ -38,9 +38,9 @@ type stickyRunCase struct {
 // TestRepeatedXIDErrorOnSameGPU_StickyRuns runs RepeatedXIDErrorOnSameGPU, as shipped in the chart
 // values.yaml and in values-tilt.yaml, against a real MongoDB.
 //
-// A sticky XID that recurs within the sticky window continues the current burst, so before issue
-// #2720 a GPU that raised Xid 109 every 90 minutes all day formed one burst and never fired. A
-// sticky run now counts as one burst per sticky window, from its first event.
+// A sticky XID that recurs within the sticky window continues the current burst, so without the
+// split a GPU that raised Xid 109 every 90 minutes all day formed one burst and never fired. A
+// sticky run counts as one burst per sticky window, from its first event.
 func TestRepeatedXIDErrorOnSameGPU_StickyRuns(t *testing.T) {
 	r := &Reconciler{databaseClient: newRuleTestMongoDBClient(t)}
 

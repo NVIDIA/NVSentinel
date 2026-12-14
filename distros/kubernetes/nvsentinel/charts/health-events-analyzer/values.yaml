@@ -344,12 +344,17 @@ config: |
       }
     }
     ''',
-    # A sticky XID that keeps recurring within the sticky window would otherwise hold one burst
-    # open for as long as the GPU keeps faulting, so a GPU that raises Xid 109 every hour or two
-    # all day would never reach the threshold. A burst that a sticky XID joined across a gap of
-    # more than the burst window therefore counts once per sticky window, from its first event
-    # (issue #2720). Bursts without such a join are not split. Keep 180 equal to the burst window
-    # and 10800 to the sticky window above.
+    # The next three stages split a burst that a sticky XID kept open, so that it counts once per
+    # sticky window instead of once in total:
+    #   1. stickyJoin marks a sticky XID that came more than 180 seconds after the previous event
+    #      but stayed in its burst because it came within the sticky window.
+    #   2. burstStart is the time of each burst's first event, and burstHasStickyJoin is 1 when any
+    #      event in the burst is a stickyJoin.
+    #   3. In a burst with a stickyJoin, burstId becomes the start of the sticky window, counted from
+    #      burstStart, that the event falls in. Other bursts keep one burstId each.
+    # For example, Xid 109 every 90 minutes, 16 events, is one burst before stage 3 and 8 after it.
+    # 180 must equal the burst window (the $gt in the burstId stage above) and 10800 the sticky window
+    # (the $lte in stickyXidWithin3Hours above).
     '''
     {
       "$addFields": {
