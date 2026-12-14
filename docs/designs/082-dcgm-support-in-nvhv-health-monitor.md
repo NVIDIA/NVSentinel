@@ -16,7 +16,7 @@ To serve as an alternate for `gpu-health-monitor`'s GPU watches, `nvhv-health-mo
 | A fault persists across polls                                              | Reported once and held until recovery                                                                                |
 | A fault clears                                                             | Per-code recovery while sibling codes remain, or watch-wide recovery when all codes clear                            |
 | DCGM is unreachable or stuck                                               | `NVHVDcgmConnectivityFailure` after `5m`, and recovery once DCGM responds                                            |
-| One GPU persistently fails DCGM collection (such as `DCGM_ST_GPU_IS_LOST`) | `NVHVGpuDcgmCollectionFailure` for that GPU after `5m`, and recovery once it collects cleanly                        |
+| DCGM responds but GPU health collection fails | `NVHVGpuDcgmCollectionFailure` after `5m`, scoped to the GPU if its UUID is available or to the node otherwise |
 | Monitor or NVHV restart                                                    | Active faults remain tracked and outages clear under their raising strategy                                          |
 
 ## Decision
@@ -27,7 +27,7 @@ When `dcgm.enabled` is `true`, the monitor polls NVHV every `pollInterval` and:
 
 1. Evaluates NVHV's `dcgm_health_*` results with code suppression, NVHV's default actions, and optional `dcgm.actionOverrides`.
 2. Publishes `NVHVGpu<Watch>Watch` and `NVHVGpuAllWatch` fault, baseline, and recovery events carrying `DCGM_FR_*` codes and normalized `{PCI, GPU_UUID}` entities.
-3. Tracks whole-DCGM outages (`NVHVDcgmConnectivityFailure`) and persistent single-GPU collection failures (`NVHVGpuDcgmCollectionFailure`) with thresholded fault and recovery events.
+3. Distinguishes a DCGM outage (`NVHVDcgmConnectivityFailure`) from a GPU health collection failure (`NVHVGpuDcgmCollectionFailure`), even when the GPU UUID is unavailable.
 
 `NVHVUnreachable` keeps the monitor's top-level `processingStrategy`, matching [ADR-081](081-xid-detection-in-nvhv-monitor.md). When `dcgm.enabled` is `false`, NVHV opens no DCGM connection and the monitor ignores `dcgm_health_*` results.
 
@@ -64,19 +64,20 @@ flowchart LR
 
 ### Verdict Classification
 
-`nvhv-health-monitor` reads `dcgm_health_*` results, `skipped_checks`, and `collection_source_busy`, ignoring node-level `overall_severity` and `severity_by_domain`. `dcgm_health_*` results and DCGM `collection_source_busy` (`source == "dcgm"`) bypass the generic `NVHV<KIND>CollectionFailure` tracker so DCGM outages raise only `NVHVDcgmConnectivityFailure`.
+`nvhv-health-monitor` reads `dcgm_health_*` results, `skipped_checks`, and `collection_source_busy`, ignoring node-level `overall_severity` and `severity_by_domain`. DCGM results and `collection_source_busy` with `source == "dcgm"` bypass the generic `NVHV<KIND>CollectionFailure` tracker. Both DCGM failure checks use `collectionFailureThreshold` (default `5m`) and recommend `CONTACT_SUPPORT`.
 
-| NVHV result | Meaning | Monitor behaviour |
-|---|---|---|
-| `CRITICAL` | DCGM `FAIL` (`20`) | Unless suppressed, publish fault with NVHV's action (or `dcgm.actionOverrides`) |
-| `WARNING` (per-code) | DCGM `WARN` (`10`) | Unless suppressed, publish non-fatal `NONE` by default, or use the `:WARN` action (and resulting `isFatal`) from `dcgm.actionOverrides` |
-| `WARNING` (`dcgm_health_unknown_*`) | Codes in `observed_values.dcgm_unknown_codes` without a dedicated NVHV check | Resolve known numbers to `DCGM_FR_<NAME>` (applying suppression and `dcgm.actionOverrides`); `WARN` (`< 20`) → `NONE`, `FAIL` (`>= 20`) → fail-closed `CONTACT_SUPPORT` (`isFatal: true`; unnamed numeric codes cannot be overridden or suppressed) |
-| `INFO` | Insufficient watch history (NVHV warm-up) | Publish nothing; hold baseline and recovery for `(GPU_UUID, checkName)` |
-| `PASS` (not `skipped`) | No incident and valid watch history | Clear active code; emit first-poll baseline once all checks of `(GPU_UUID, checkName)` evaluate |
-| Per-GPU `UNKNOWN` naming `GPU-<uuid>` alongside valid GPU results | Single-GPU DCGM failure (`DCGM_ST_GPU_IS_LOST`, `DCGM_ST_MAX_LIMIT`) | Keep that GPU's watch faults unchanged; log, increment `nvhv_health_monitor_dcgm_gpu_collection_errors_total`, and advance that GPU's `NVHVGpuDcgmCollectionFailure` timer (`5m`, `CONTACT_SUPPORT`) |
-| Missing GPU UUID, truncated 1024-incident reply, or unowned error alongside valid GPU results | Incomplete snapshot or transient identity failure | Keep per-GPU faults unchanged (hold recoveries); log and increment `nvhv_health_monitor_dcgm_gpu_collection_errors_total` without raising an outage |
-| Whole-DCGM `UNKNOWN` (`["dcgm_health"]` with no GPU results) or zero `dcgm_health_*` checks evaluated (except unsupported-architecture skips) | `nv-hostengine` unreachable, timed out, stuck, or blocked | Keep per-GPU faults unchanged; advance `NVHVDcgmConnectivityFailure` timer (`5m`, `CONTACT_SUPPORT`) |
-| `skipped` due to `SIGNAL_UNAVAILABLE_ARCHITECTURE` | Check or GPU architecture is outside NVHV's catalog | Never treat as `PASS` and do not advance `NVHVDcgmConnectivityFailure`; log a warning if all `dcgm_health_*` checks skip |
+| NVHV result                                                                                                             | Meaning                                                                      | Monitor behaviour                                                                                                                                                                                                 |
+| ----------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CRITICAL`                                                                                                              | DCGM `FAIL` (`20`)                                                           | Unless suppressed, publish fault with NVHV's action (or `dcgm.actionOverrides`)                                                                                                                                   |
+| `WARNING` (per-code)                                                                                                    | DCGM `WARN` (`10`)                                                           | Unless suppressed, publish non-fatal `NONE` by default, or use the `:WARN` action (and resulting `isFatal`) from `dcgm.actionOverrides`                                                                           |
+| `WARNING` (`dcgm_health_unknown_*`)                                                                                     | DCGM reports a code without a dedicated NVHV check                           | Publish each unsuppressed code as non-fatal `NONE` by default, for both `WARN` and `FAIL`. Use the original severity in `observed_values.dcgm_unknown_codes` for suppression and action overrides on named codes. |
+| `INFO`                                                                                                                  | Insufficient watch history (NVHV warm-up)                                    | Publish nothing; hold baseline and recovery for `(GPU_UUID, checkName)`                                                                                                                                           |
+| `PASS` (not `skipped`)                                                                                                  | No incident and valid watch history                                          | Clear active code; emit first-poll baseline once all checks of `(GPU_UUID, checkName)` evaluate                                                                                                                   |
+| `UNKNOWN` naming `GPU-<uuid>`                                                                                           | NVHV cannot fully evaluate that GPU, including when DCGM truncates the reply | Log and count the error. Hold recovery for that GPU. If the failure persists, raise `NVHVGpuDcgmCollectionFailure` for that UUID.                                                                                 |
+| `dcgm_health_*` returns `UNKNOWN` with empty `affected_entities`                                                        | NVHV cannot identify the GPU                                                 | Log and count the error under `gpu_uuid="unknown"`. Hold GPU watch recoveries. If the failure persists, raise one node-level `NVHVGpuDcgmCollectionFailure` without entities.                                     |
+| `UNKNOWN` naming `dcgm_health` alongside valid GPU results                                                              | DCGM reports an error that belongs to no GPU                                 | Hold recoveries, log the error and increment `nvhv_health_monitor_dcgm_gpu_collection_errors_total` without raising an outage.                                                                                    |
+| Only `dcgm_health` source errors or no `dcgm_health_*` results other than skips (except unsupported-architecture skips) | `nv-hostengine` unreachable, timed out, stuck, or blocked                    | Keep GPU faults unchanged. If the outage persists, raise `NVHVDcgmConnectivityFailure`.                                                                                                                           |
+| `skipped` due to `SIGNAL_UNAVAILABLE_ARCHITECTURE`                                                                      | Check or GPU architecture is outside NVHV's catalog                          | Never treat as `PASS` and do not advance `NVHVDcgmConnectivityFailure`; log a warning if all `dcgm_health_*` checks skip                                                                                          |
 
 ### HealthEvent Mapping
 
@@ -85,21 +86,54 @@ flowchart LR
 | `agent` | `nvhv-health-monitor` |
 | `componentClass` | `GPU` (matches `gpu-health-monitor` and post-reboot rules across NVHV's `gpu`, `nvlink`, and `pcie` categories) |
 | `checkName` | `NVHVGpu{Pcie,Nvlink,Mem,Inforom,Thermal,Power,Driver}Watch` (`*_shared_fabric` and `dcgm_health_unknown_nvlink` → `NVHVGpuNvlinkWatch`; `dcgm_health_unknown_pcie` → `NVHVGpuPcieWatch`); `NVHVGpuAllWatch` for `dcgm_health_unknown_gpu`; `NVHVGpuDcgmCollectionFailure`; `NVHVDcgmConnectivityFailure` |
-| `errorCode` | `["DCGM_FR_<NAME>"]` (known codes); `["<number>"]` (unlisted catch-all codes); `["DCGM_GPU_COLLECTION_ERROR"]` (single-GPU failure); `["DCGM_CONNECTIVITY_ERROR"]` (whole-DCGM outage); `["<cleared_code>"]` (single-code recovery); `[]` (full-watch recovery, baseline, and outage recovery) |
-| `entitiesImpacted` | `[{PCI, <normalized-pci>}, {GPU_UUID, GPU-<uuid>}]` from `dcgm_pci_address` (`00000000:1A:00.0` → `0000:1a:00.0`) and `dcgm_gpu_id` (`PCI` omitted if empty); `[]` on `NVHVDcgmConnectivityFailure`. Numeric `GPU` index is omitted because consumers key off `GPU_UUID` and `gpu_metadata.json` indices can go stale across reboots |
-| `isFatal` | `true` when `recommendedAction != NONE` or on `NVHVDcgmConnectivityFailure` / `NVHVGpuDcgmCollectionFailure`; `false` on `NONE` and healthy events |
-| `recommendedAction` | First step of NVHV's action (`reset_gpu` → `COMPONENT_RESET`; `restart_os` → `RESTART_VM`; `monitor` → `NONE`; others → `CONTACT_SUPPORT`), overridden by `dcgm.actionOverrides` (`COMPONENT_RESET` falls back to `RESTART_VM` without `GPU_UUID`); `NONE` on healthy events |
+| `errorCode` | `["DCGM_FR_<NAME>"]` (known codes); `["<number>"]` (unlisted catch-all codes); `["DCGM_GPU_COLLECTION_ERROR"]` (GPU collection failure with or without a UUID); `["DCGM_CONNECTIVITY_ERROR"]` (whole-DCGM outage); `["<cleared_code>"]` (single-code recovery); `[]` (full-watch recovery, baseline, and outage recovery) |
+| `entitiesImpacted` | `GPU_UUID` from `dcgm_gpu_id` or `affected_entities` and, when available, `PCI` from `dcgm_pci_address` (`00000000:1A:00.0` → `0000:1a:00.0`). Omit the numeric GPU index. Use `[]` for DCGM outages and GPU collection failures without a UUID. |
+| `isFatal` | `true` for unhealthy events with `recommendedAction != NONE`; `false` otherwise |
+| `recommendedAction` | `CONTACT_SUPPORT` for connectivity and GPU collection failures. For watch faults, use NVHV's first step (`reset_gpu` → `COMPONENT_RESET`; `restart_os` → `RESTART_VM`; `monitor` → `NONE`; others → `CONTACT_SUPPORT`) or `dcgm.actionOverrides`. Only a watch fault with `COMPONENT_RESET` falls back to `RESTART_VM` without `GPU_UUID`. Healthy events use `NONE`. |
 | `processingStrategy` | `dcgm.processingStrategy`, or `nvhv-health-monitor.processingStrategy` when unset |
 | `metadata.chassis_serial` | From `gpu_metadata.json` when present |
 
 ### Action Overrides and Suppression
 
-- **Action overrides (**`dcgm.actionOverrides`**).** No `dcgmerrorsmapping.csv` table is maintained in `nvhv-health-monitor` (matching [ADR-081](081-xid-detection-in-nvhv-monitor.md)). Operators customize individual codes in either direction (fatal or non-fatal `NONE`) through the Helm map `dcgm.actionOverrides: {}` using key format `DCGM_FR_<NAME>` or `DCGM_FR_<NAME>:FAIL` for `FAIL` and `DCGM_FR_<NAME>:WARN` for `WARN`, mapped to a `RecommendedAction` (`isFatal` follows the resulting action: `true` for non-`NONE`, `false` for `NONE`; invalid entries fail startup).
-- **Suppression (**`dcgm.suppressedErrorCodes`**).** Dropped codes count as absent and increment `nvhv_health_monitor_dcgm_suppressed_incidents_total`. Entries support plain code names (matched by code number across `CLOCK_THROTTLE_*` and `CLOCKS_EVENT_*` aliases) and optional `:WARN` / `:FAIL` severity suffixes (matching `gpu-health-monitor`); defaults suppress power/thermal throttling and NVLink BER noise (listed in the Helm values below).
+**Suppression.** `dcgm.suppressedErrorCodes` filters incidents before the monitor applies overrides. A bare code suppresses both severities. Use `:WARN` or `:FAIL` to suppress only one severity. The monitor matches `CLOCK_THROTTLE_`* and `CLOCKS_EVENT_*` aliases by code number. Suppressed codes count as absent and increment `nvhv_health_monitor_dcgm_suppressed_incidents_total`.
+
+**Action overrides.** To keep a health event but change its recommended action, set `dcgm.actionOverrides`. A bare code or `:FAIL` targets `FAIL` only. Use `:WARN` for warnings. `NONE` makes the event non-fatal. Any other action makes it fatal. Invalid entries prevent startup.
+
+These optional overrides match the recommended actions of `gpu-health-monitor` for the listed DCGM 4.7.0 incidents. Each comment shows the `nvhv-health-monitor` default.
+
+```yaml
+nvhv-health-monitor:
+  dcgm:
+    actionOverrides:
+      # nvhv-health-monitor default: NONE (non-fatal)
+      "DCGM_FR_PCI_REPLAY_RATE:WARN": CONTACT_SUPPORT
+      "DCGM_FR_PENDING_PAGE_RETIREMENTS:WARN": COMPONENT_RESET
+      "DCGM_FR_CORRUPT_INFOROM:WARN": COMPONENT_RESET
+      "DCGM_FR_POWER_UNREADABLE:WARN": RESTART_VM
+      "DCGM_FR_FABRIC_PROBE_STATE:WARN": CONTACT_SUPPORT
+      "DCGM_FR_GPU_RECOVERY_DRAIN_P2P:WARN": CONTACT_SUPPORT
+      "DCGM_FR_UNCORRECTABLE_ROW_REMAP_LIMIT:WARN": CONTACT_SUPPORT
+
+      # nvhv-health-monitor default: NONE (non-fatal, catch-all)
+      "DCGM_FR_FIELD_VIOLATION:FAIL": RESTART_VM
+      "DCGM_FR_FAULTY_MEMORY:FAIL": CONTACT_SUPPORT
+      "DCGM_FR_FABRIC_PROBE_STATE:FAIL": CONTACT_SUPPORT
+
+      # nvhv-health-monitor default: COMPONENT_RESET (fatal)
+      "DCGM_FR_NVLINK_ERROR_CRITICAL:FAIL": NONE
+      "DCGM_FR_RETIRED_PAGES_LIMIT:FAIL": CONTACT_SUPPORT
+      "DCGM_FR_RETIRED_PAGES_DBE_LIMIT:FAIL": CONTACT_SUPPORT
+      "DCGM_FR_NVLINK_CRC_ERROR_THRESHOLD:FAIL": CONTACT_SUPPORT
+      "DCGM_FR_GPU_RECOVERY_IMEX_DOMAIN:FAIL": CONTACT_SUPPORT
+      "DCGM_FR_NVLINK_DOWN:FAIL": RESTART_VM
+
+      # nvhv-health-monitor default: RESTART_VM (fatal)
+      "DCGM_FR_GPU_RECOVERY_REBOOT:FAIL": RESTART_BM
+```
 
 ### State and Recovery
 
-- **Commit order and escalation.** Active fault state stays in memory per `(GPU_UUID, checkName)` and commits only after `platform-connectors` accepts the batch, with unhealthy events preceding healthy events (`isHealthy: false` before `isHealthy: true`). A code escalating from non-fatal `WARN` to fatal `FAIL` (or changing action) always publishes the fatal event, and an active fatal fault never downgrades to `WARN` until `PASS`.
+- **Commit order and escalation.** The monitor tracks active faults in memory per `(GPU_UUID, checkName)` and updates them after `platform-connectors` accepts the batch. It publishes unhealthy events before healthy events. When a code escalates from `WARN` to `FAIL` or its action changes, the monitor publishes the new action and its resulting `isFatal`. A `WARN` does not clear an active fatal `FAIL`.
 - **Baseline and recovery.** On the first complete evaluation of `(GPU_UUID, checkName)` without `INFO` or `UNKNOWN`, the monitor publishes active faults or one healthy baseline (`errorCode: []`). Later complete polls emit `["<cleared_code>"]` when one code clears while sibling codes remain active, or one watch-wide healthy event (`errorCode: []`) when no active codes remain.
 
 ### DCGM Connectivity and Timeouts
@@ -121,18 +155,24 @@ sequenceDiagram
       M->>P: UNHEALTHY NVHVDcgmConnectivityFailure (CONTACT_SUPPORT)
       M->>S: Persist active outage and raising strategy
     end
-  else DCGM responds with per-GPU verdicts
-    N-->>M: Per-GPU dcgm_health verdicts
-    M->>P: HEALTHY NVHVDcgmConnectivityFailure (baseline or recovery)
-    M->>S: Clear persisted outage state
-    opt Single GPU fails collection for 5m
-      M->>P: UNHEALTHY NVHVGpuDcgmCollectionFailure (PCI, GPU_UUID, CONTACT_SUPPORT)
+  else DCGM responds
+    N-->>M: GPU health results
+    opt Connectivity baseline or recovery
+      M->>P: HEALTHY NVHVDcgmConnectivityFailure
+      M->>S: Clear connectivity outage state
+    end
+    opt GPU collection failure reaches collectionFailureThreshold (5m)
+      M->>P: UNHEALTHY NVHVGpuDcgmCollectionFailure (CONTACT_SUPPORT)
+      Note over M,P: Include GPU_UUID when known, otherwise send no entities
+      M->>S: Persist collection failure scope and raising strategy
     end
   end
 ```
 
 - **Timeout hierarchy.** NVHV sensor timeout (`60s`) < NVHV `--request-timeout` (`120s`) < monitor `--request-timeout` (`160s`) < NVHV `--stuck-call-deadline` (`10m`). Slow or wedged `go-dcgm` calls return structured DCGM errors or `collection_source_busy` rather than `NVHVUnreachable`.
-- **Outage invariants.** `collectionFailureThreshold` (default `5m`) absorbs post-boot `nv-hostengine` startup and rolling restarts. Outage timers stay in memory so `nvhv` sidecar restarts do not reset them while node reboots start a clean `5m` grace window. Persisting active outages and their raising `processingStrategy` under `stateHostPath` ensures outages clear under the strategy that raised them, and a continuing `STORE_ONLY` outage republishes under `EXECUTE_REMEDIATION` on cutover. `NVHVGpuDcgmCollectionFailure` clears once the affected GPU collects cleanly; the first clean DCGM poll after startup emits a healthy `NVHVDcgmConnectivityFailure` baseline.
+- **Connectivity recovery.** The monitor publishes a healthy `NVHVDcgmConnectivityFailure` baseline or recovery when DCGM responds. This does not clear GPU collection failures.
+- **GPU collection recovery.** When collection succeeds for an identified GPU, the monitor sends recovery with the original fault's entities. A recovery without entities clears every `NVHVGpuDcgmCollectionFailure` on the node. The monitor sends it only after one complete poll identifies and collects data successfully from every expected GPU. A missing GPU or an incomplete poll does not confirm recovery.
+- **Outage state.** Both checks use in-memory timers that survive sidecar restarts and reset on node reboot. The monitor persists each active failure's scope and `processingStrategy` under `stateHostPath` and uses that strategy for recovery. On cutover, it republishes continuing `STORE_ONLY` failures under `EXECUTE_REMEDIATION` and saves the new strategy.
 
 ### Metrics, Helm Values, and Migration
 
@@ -154,18 +194,14 @@ nvhv-health-monitor:
       - DCGM_FR_CLOCKS_EVENT_THERMAL
       - DCGM_FR_NVLINK_EFFECTIVE_BER_THRESHOLD
       - DCGM_FR_NVLINK_SYMBOL_BER_THRESHOLD
-    # Optional map overriding NVHV actions (and resulting isFatal) per code and severity.
-    # Key format: "DCGM_FR_<NAME>" (targets FAIL), "DCGM_FR_<NAME>:FAIL", or "DCGM_FR_<NAME>:WARN".
-    # Example:
-    #   DCGM_FR_NVLINK_ERROR_CRITICAL: NONE
-    #   "DCGM_FR_CORRUPT_INFOROM:WARN": COMPONENT_RESET
     actionOverrides: {}
 ```
 
 - **Chart contract and guards:**
   - Always mount NVHV's ConfigMap disabling the three continuous DCGM metric checks, and mount `global.metadataPath` read-only into `nvhv-health-monitor` (shared with [ADR-081](081-xid-detection-in-nvhv-monitor.md)).
   - When `dcgm.enabled` is `false`, omit `HV_DCGM_ADDRESS`, `hostNetwork`, and `dcgm.version` node selection so Xid-only deployments work in every `global.dcgm.mode`.
-  - When `dcgm.enabled` is `true`, require 4.x `nvsentinel.dgxc.nvidia.com/dcgm.version` node selection matching `gpu-health-monitor` (without letting user `affinity` drop it; `external-hostengine` requires manual `4.x` node labels), set `HV_DCGM_ADDRESS` (plus `hostNetwork` in `external-hostengine` mode), enable NVHV's `dcgm_health_*` checks with sampling aligned to `pollInterval` (`max_keep_age_seconds: 300`), and expose an optional `nvhv.livenessProbe`.
+  - When `dcgm.enabled` is `true`, the chart selects nodes with `nvsentinel.dgxc.nvidia.com/dcgm.version: "4.x"` and sets `HV_DCGM_ADDRESS`. Custom `affinity` cannot remove this requirement. `external-hostengine` mode requires manual `4.x` labels and `hostNetwork`. NVHV samples `dcgm_health_*` checks at `pollInterval` (`max_keep_age_seconds: 300`).
+  - The chart enables `nvhv.livenessProbe` by default only when `dcgm.enabled` is `true`. The NVHV image must support an `exec` probe that checks `/healthz` on the configured loopback port. Operators can override or explicitly disable the probe.
   - Fail `helm template` when `dcgm.enabled` is `true` without a hostengine endpoint (`embedded-mode`, or `operator-service` with `global.dcgm.enabled: false`), alongside `gpu-health-monitor` in `external-hostengine` mode (`hostNetwork` metrics-port conflict), or when both monitors resolve DCGM checks to `EXECUTE_REMEDIATION`.
 - **Migration:** Switching between `gpu-health-monitor` and `nvhv-health-monitor` is opt-in; clusters relying on `gpu-health-monitor`-only features (such as `GpuThermalMarginWatch`, `GpuPowerBrakeWatch`, `GpuUptimeLimitWatch`, `suppressNvlinkDownOnUnbridgedPcie`, or unsupported GPU models) keep `gpu-health-monitor`. Because the two monitors publish under different `agent` and `checkName` values, switching in either direction requires a one-time cleanup of the previous monitor's conditions (and `NodeHealth` faults in Kubernetes datastore mode); step-by-step switch and rollback procedures belong in `docs/configuration/nvhv-health-monitor.md`.
 
@@ -190,14 +226,15 @@ nvhv-health-monitor:
 ### Mitigations
 
 - Default `STORE_ONLY` lets operators validate events before switching `dcgm.processingStrategy` to `EXECUTE_REMEDIATION`.
-- `collectionFailureThreshold` (`5m`) and persisted outage state quarantine the node under `EXECUTE_REMEDIATION` (`NVHVDcgmConnectivityFailure`, `CONTACT_SUPPORT`) on stuck `go-dcgm` calls, while optional `nvhv.livenessProbe` restarts the wedged sidecar after `--stuck-call-deadline`; when the probe is unset, a stuck call blocks NVHV checks until it returns or the sidecar restarts.
+- A stuck DCGM call blocks all NVHV checks, including Xid detection. After `--stuck-call-deadline` (default `10m`), NVHV reports `/healthz` as unhealthy. After repeated probe failures, the kubelet restarts only the NVHV sidecar. Without the probe, checks remain blocked until the call returns or the sidecar restarts.
+- Independently, `NVHVDcgmConnectivityFailure` triggers quarantine after `collectionFailureThreshold` (default `5m`) only under `EXECUTE_REMEDIATION`.
 - Pinning `nvhv.image` to the oldest `nv-hostengine` within DCGM's two-minor `client <= hostengine` window (such as `4.7.0` for `4.7.x`/`4.8.x`, or `4.5.0` for `4.5.x`/`4.6.x`) avoids `DCGM_ST_FUNCTION_NOT_FOUND` and wire mismatches.
 
 ## Alternatives Considered
 
 ### Reuse `gpu-health-monitor` Check Names or Emit Cross-Agent Recoveries
 
-**Rejected** because: shared check names overwrite node conditions across monitors during rollouts and prevent cleaning up retired `Gpu*` conditions by name, and emitting healthy events under `agent: "gpu-health-monitor"` falsifies event provenance.
+**Rejected** because: shared check names overwrite node conditions across monitors during rollouts and prevent cleaning up retired `Gpu`* conditions by name, and emitting healthy events under `agent: "gpu-health-monitor"` falsifies event provenance.
 
 ## Notes
 
