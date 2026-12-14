@@ -251,8 +251,15 @@ func (m *Monitor) segments(ctx context.Context) (out []segment) {
 		return []segment{{from: m.lastTo, to: m.lastTo.Add(time.Microsecond), stale: true}}
 	}
 
+	// Xid detection off: every Xid result is dropped, so skip a backlog older
+	// than maxXidWindow instead of reading it.
 	if !m.cfg.Xid.Enabled {
-		return []segment{{from: m.lastTo, to: now}}
+		from := m.lastTo
+		if limit := now.Add(-maxXidWindow); from.Before(limit) {
+			from = limit
+		}
+
+		return []segment{{from: from, to: now}}
 	}
 
 	if limit := m.lastTo.Add(maxXidWindow); now.After(limit) {

@@ -701,7 +701,9 @@ func TestRebootWithXidDisabledSendsNothing(t *testing.T) {
 	h.poll(xidPass)
 
 	assert.Empty(t, h.batches)
-	assert.Len(t, h.requests, 1)
+	require.Len(t, h.requests, 1)
+	assert.Equal(t, h.now.Add(-maxXidWindow), *h.requests[0].XidFrom,
+		"the reboot lookback is longer than maxXidWindow; the Xid results are dropped, so it is cut")
 }
 
 func TestXidDisabledClearsARaisedXidCollectionFailure(t *testing.T) {

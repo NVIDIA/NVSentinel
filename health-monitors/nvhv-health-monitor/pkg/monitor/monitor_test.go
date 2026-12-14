@@ -717,6 +717,19 @@ func TestWindowIsAtMostMaxXidWindow(t *testing.T) {
 	assert.Equal(t, start.Add(maxXidWindow), from, "the next poll reads the next part")
 }
 
+func TestXidDisabledSkipsABacklogOlderThanMaxXidWindow(t *testing.T) {
+	h := newHarness()
+	h.m.cfg.Xid.Enabled = false
+
+	h.now = start.Add(3 * time.Hour)
+	h.poll(xidPass)
+
+	from, to := h.lastWindow(t)
+	assert.Equal(t, h.now.Add(-maxXidWindow), from, "the Xid results are dropped, so the backlog is skipped")
+	assert.Equal(t, h.now, to)
+	assert.Equal(t, h.now, h.m.lastTo)
+}
+
 // Go's monotonic reading would hide the wall clock stepping back.
 func TestNowIsWallClockOnly(t *testing.T) {
 	m := New(Config{})
