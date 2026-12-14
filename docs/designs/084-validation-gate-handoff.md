@@ -41,10 +41,17 @@ sequenceDiagram
 ## Implementation
 
 - FQ evaluates validation requirements for the whole quarantine session. A test required by an earlier fault still belongs in the request even if the last fault to recover required no test of its own.
-- LM is the sole writer of the validation session. Register before evaluating readiness: readiness may itself require the quarantine annotation to be absent. FQ must recheck on registration or restart without a second healthy event. If a new fault arrives before cleanup, an acknowledgement for the old recovery must not clear it.
+- LM remains the sole writer of `validation-session`. It already registers a request before checking readiness. FQ rechecks registration on Node updates and restart without requiring another healthy event.
+- FQ records the pending handoff in the Node annotation `nvsentinel.nvidia.com/pending-validation-handoff` before creating the request. It stores the quarantine session ID and ordered recovery IDs, not a copy of the request. After restart FQ reconstructs the expected request from the session and checks its Node owner and recovery ID against the first ID in the list. The last ID identifies the recovery to complete. `creating` tracks unconfirmed request creation; `active` means the recovery is still valid, not that a fault is active.
+- FQ invalidates the marker in the same Node update that records a new fault, even if the same device reports the same fault again. FQ removes the marker with the recovered record. A stale acknowledgement must not clear a newer fault.
 - FQ and LM use the same opt-in list: a rule label is handed off only for an exact key/value entry in `schedulingGate.labels` with `remove: true`. With an absent or empty list, FQ cleans up its rule labels as before. At release, LM removes a handed-off label only if the current value still matches. Use dedicated keys: an identical key/value does not identify its writer.
 - Before releasing scheduling gates, LM must check the current Node for FQ quarantine even if the operator omitted `not-under-quarantine` from readiness criteria. Make the release conditional on the Node version checked; on conflict, read it again.
-- If A's tests passed and the only obstacle to release is the quarantine record retained for handoff, LM defers release rather than recording a terminal `Failed/ReleaseBlocked` for A. Reconcile A when the Node changes and recheck all release conditions. Once B is registered and FQ clears the record, A can finish without releasing B's gates. B need not repeat A's tests. This does not turn a failed test or an independent readiness failure into a success.
+
+### When another request is already running
+
+LM uses the same check during A's running attempt and at final release. Only a valid, active FQ marker matching the current quarantine session on the same Node snapshot identifies a recovered fault awaiting handoff. A missing, malformed, inactive or mismatched marker leaves normal readiness and failure handling intact. The existence of request B alone is not sufficient.
+
+While that marker is valid, the retained record alone must not consume a retry or fail A with `ReleaseBlocked`. Continue evaluating test failures, timeouts and independent readiness checks. Do not start B or release gates on the strength of the marker, even while FQ is creating B. Recheck on Node changes. Once LM registers B and FQ clears the record, A can finish without releasing B's gates. If a fault invalidates the marker first, normal quarantine checks apply again.
 - Keep existing release behavior for recoveries that do not request validation. The first implementation targets database-backed FQ with native validation. The [NodeHealth path](067-nodehealth-remediation-without-a-database.md) identifies a quarantine session rather than a database recovery event; how to acknowledge it is a separate implementation decision. Do not require a database event ID there.
 
 ## Rationale and alternatives considered
@@ -53,13 +60,11 @@ Request creation is too early: Kubernetes can store B before LM sees it. Waiting
 
 ## Consequences and verification
 
-**Open question: A is still running.** The default readiness check tests whether `quarantineHealthEvent` is present, not why it is present. With zero retries, LM fails A's running attempt both for an active fault and for a recovered fault whose record FQ retains while B awaits registration. Creating B does not change that check, and B's existence alone does not rule out a new fault. The release deferral above applies after tests pass; it does not resolve this earlier failure. Before changing running-attempt semantics, establish how LM can distinguish these cases without masking an active fault. Until then, keep the existing readiness check.
+A delayed LM keeps the node gated longer. An LM that does not understand the marker can still register B, but may fail A on the retained annotation. For each label being migrated, configure LM to remove it before FQ starts retaining it.
 
-A delayed or unavailable LM keeps the node gated longer rather than releasing it early. Upgrade LM before enabling an FQ that waits for registration; otherwise each may wait for the other. For each label being migrated, configure LM to remove it before FQ starts retaining it.
+**Negative: downgrade during handoff.** An older FQ may never clear the retained `quarantineHealthEvent`, leaving the node cordoned. An operator must verify that the recorded fault has recovered, no newer fault is present and LM has taken over the matching request before manually removing the stale annotation. Condition the patch on the verified Node version. Leave the cordon, taints and labels for normal release. If ownership or recovery is uncertain, keep the node isolated. An older LM may also leave handed-off labels behind, so verify their removal before downgrading LM.
 
-This ADR does not define a procedure for downgrading FQ or LM while a validation handoff is in progress. Replacing a controller does not revert Node metadata: an earlier version may leave a quarantine record or rule label from an unfinished handoff on the Node.
-
-Verify overlapping requests, delayed registration with only one healthy event, restart on either side of registration, and recurrence during cleanup. Verify that a failed validation retains gates, a successful last request removes only configured gates, and changed labels survive. Cover no-validation recovery and existing NodeHealth behavior as regressions.
+With A running and zero retries, compare active quarantine, a valid pending handoff, and a same-device recurrence that invalidates it. Only the pending handoff should avoid a quarantine-induced failure under the default criteria. Verify delayed registration with one healthy event, restart, no-validation recovery and unchanged NodeHealth behavior.
 
 In particular, let A's tests pass before B registers, with different tests for B. Run once with the default readiness criteria and once without the quarantine criterion: neither run may release early or require operator cleanup after both pass. Repeat with a real failed test to confirm the failure is preserved. On upgrade with no label opt-in, verify that FQ still removes its labels.
 
