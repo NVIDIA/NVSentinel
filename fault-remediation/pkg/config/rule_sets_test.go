@@ -40,7 +40,6 @@ func TestValidateRuleSets(t *testing.T) {
 		name     string
 		doc      string
 		want     []error
-		absent   error
 		contains []string
 	}{
 		{
@@ -52,7 +51,7 @@ func TestValidateRuleSets(t *testing.T) {
 			doc:  "ruleSets = []\n",
 		},
 		{
-			name: "NodeRules_ReturnsErrRuleSetsNotSupported",
+			name: "NodeRules_Accepted",
 			doc: `
 [[ruleSets]]
 name = "partner-repair"
@@ -65,11 +64,9 @@ expression = '"example.com/repair" in node.metadata.labels && node.metadata.labe
 [ruleSets.remediation]
 stop = true
 `,
-			want:     []error{ErrRuleSetsNotSupported},
-			contains: []string{"not supported in this release"},
 		},
 		{
-			name: "HealthEventRules_ReturnsErrRuleSetsNotSupported",
+			name: "HealthEventRules_Accepted",
 			doc: `
 [[ruleSets]]
 name = "lpu-fault"
@@ -81,10 +78,9 @@ expression = 'event.componentClass == "LPU"'
 [ruleSets.remediation]
 stop = true
 `,
-			want: []error{ErrRuleSetsNotSupported},
 		},
 		{
-			name: "Disabled_ReturnsErrRuleSetsNotSupported",
+			name: "Disabled_Accepted",
 			doc: `
 [[ruleSets]]
 name = "off"
@@ -97,7 +93,6 @@ expression = "true"
 [ruleSets.remediation]
 stop = true
 `,
-			want: []error{ErrRuleSetsNotSupported},
 		},
 		{
 			name: "StopFalse_ReturnsErrRemediationOutcome",
@@ -113,7 +108,6 @@ expression = "true"
 stop = false
 `,
 			want:     []error{ErrRemediationOutcome},
-			absent:   ErrRuleSetsNotSupported,
 			contains: []string{"remediation.stop must be true"},
 		},
 		{
@@ -128,8 +122,7 @@ expression = "true"
 
 [ruleSets.remediation]
 `,
-			want:   []error{ErrRemediationOutcome},
-			absent: ErrRuleSetsNotSupported,
+			want: []error{ErrRemediationOutcome},
 		},
 		{
 			name: "MissingRemediation_ReturnsErrMissingOutcome",
@@ -142,7 +135,6 @@ kind = "Node"
 expression = "true"
 `,
 			want:     []error{ruleset.ErrMissingOutcome},
-			absent:   ErrRuleSetsNotSupported,
 			contains: []string{`"remediation"`},
 		},
 		{
@@ -159,7 +151,6 @@ expression = "true"
 action = "EXTERNAL_REPAIR"
 `,
 			want:     []error{ruleset.ErrUnknownKey, ErrRemediationOutcome},
-			absent:   ErrRuleSetsNotSupported,
 			contains: []string{"action"},
 		},
 		{
@@ -176,7 +167,6 @@ expression = "true"
 stop = true
 `,
 			want:     []error{ruleset.ErrUnknownKey, ruleset.ErrMissingOutcome},
-			absent:   ErrRuleSetsNotSupported,
 			contains: []string{"drain"},
 		},
 		{
@@ -194,7 +184,6 @@ expression = "true"
 stop = true
 `,
 			want:     []error{ruleset.ErrUnknownKey},
-			absent:   ErrRuleSetsNotSupported,
 			contains: []string{"priorty"},
 		},
 		{
@@ -210,8 +199,7 @@ expression = "true"
 [ruleSets.remediation]
 stop = true
 `,
-			want:   []error{ruleset.ErrInvalidName},
-			absent: ErrRuleSetsNotSupported,
+			want: []error{ruleset.ErrInvalidName},
 		},
 		{
 			name: "BadExpression_ReturnsErrRuleExpression",
@@ -226,8 +214,7 @@ expression = "event.componentClass =="
 [ruleSets.remediation]
 stop = true
 `,
-			want:   []error{ruleset.ErrRuleExpression},
-			absent: ErrRuleSetsNotSupported,
+			want: []error{ruleset.ErrRuleExpression},
 		},
 		{
 			name: "SecondRuleSetInvalid_NamesThatRuleSet",
@@ -253,7 +240,6 @@ expression = "true"
 stop = false
 `,
 			want:     []error{ErrRemediationOutcome},
-			absent:   ErrRuleSetsNotSupported,
 			contains: []string{`ruleSets[1] "bad"`},
 		},
 		{
@@ -271,7 +257,6 @@ expression = "true"
 stop = false
 `,
 			want:     []error{ruleset.ErrUnknownKey, ruleset.ErrInvalidName, ErrRemediationOutcome},
-			absent:   ErrRuleSetsNotSupported,
 			contains: []string{"priorty"},
 		},
 	}
@@ -294,10 +279,6 @@ stop = false
 
 			for _, want := range tt.want {
 				require.ErrorIs(t, err, want)
-			}
-
-			if tt.absent != nil {
-				require.NotErrorIs(t, err, tt.absent)
 			}
 
 			for _, text := range tt.contains {
@@ -323,26 +304,24 @@ stop = true
 `
 
 	tests := []struct {
-		name     string
-		doc      string
-		want     error
-		absent   error
-		contains string
+		name         string
+		doc          string
+		want         error
+		contains     string
+		wantRuleSets int
 	}{
 		{
 			name: "NoRuleSets_Loads",
 			doc:  baseConfig,
 		},
 		{
-			name:     "ValidStop_FailsStartup",
-			doc:      baseConfig + stopRuleSet,
-			want:     ErrRuleSetsNotSupported,
-			contains: "configuration validation failed: ruleSets is not supported in this release",
+			name:         "ValidStop_Loads",
+			doc:          baseConfig + stopRuleSet,
+			wantRuleSets: 1,
 		},
 		{
-			name:     "ValidStopWithBadConfig_ReturnsValidateErrorFirst",
+			name:     "ValidStopWithBadConfig_ReturnsValidateError",
 			doc:      "maxRemediationAttempts = -1\n" + baseConfig + stopRuleSet,
-			absent:   ErrRuleSetsNotSupported,
 			contains: "maxRemediationAttempts must be non-negative",
 		},
 		{
@@ -359,7 +338,6 @@ expression = "true"
 action = "EXTERNAL_REPAIR"
 `,
 			want:     ruleset.ErrUnknownKey,
-			absent:   ErrRuleSetsNotSupported,
 			contains: "configuration validation failed",
 		},
 	}
@@ -374,7 +352,7 @@ action = "EXTERNAL_REPAIR"
 			cfg, err := Load(path)
 			if tt.want == nil && tt.contains == "" {
 				require.NoError(t, err)
-				require.Empty(t, cfg.RuleSets)
+				require.Len(t, cfg.RuleSets, tt.wantRuleSets)
 				require.Equal(t, "/etc/config", cfg.Template.MountPath)
 
 				return
@@ -384,10 +362,6 @@ action = "EXTERNAL_REPAIR"
 
 			if tt.want != nil {
 				require.ErrorIs(t, err, tt.want)
-			}
-
-			if tt.absent != nil {
-				require.NotErrorIs(t, err, tt.absent)
 			}
 
 			if tt.contains != "" {
