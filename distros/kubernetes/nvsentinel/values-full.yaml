@@ -675,7 +675,11 @@ fault-quarantine:
     # percentage and maxNodes pair above. Prefer it when the blast radius you care about is
     # a share of the fleet rather than a number of machines, since an absolute count
     # silently changes meaning when the fleet is resized.
-    maxCordonedPercentage: 0
+    #
+    # Unset by default: 0 (off) with a database, and 10 in Kubernetes mode (global.datastore.provider "kubernetes").
+    # In Kubernetes mode, a limit that this percentage gives is at least 2 nodes. A value that you set, 0 included,
+    # applies in every mode.
+    # maxCordonedPercentage: 0
     # Cooldown period after circuit breaker trips
     # Circuit breaker waits this long before attempting to close again
     # Even if node count drops below threshold during cooldown, it stays open

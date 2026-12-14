@@ -107,6 +107,7 @@ func InitializeAll(ctx context.Context, params InitializationParams) (*Component
 	if datastoreConfig.Provider == datastore.ProviderKubernetes {
 		// The kubernetes provider builds its NodeHealth client from the client configuration of the module (ADR-067).
 		datastoreConfig.RESTConfig = k8sClient.RESTConfig()
+		tomlCfg.CircuitBreaker.StandingFloor = 2
 	}
 
 	circuitBreaker, err := setupCircuitBreaker(ctx, params, tomlCfg, k8sClient)
@@ -228,6 +229,7 @@ func initializeCircuitBreaker(
 		TripMaxNodes:              cbConfig.MaxNodes,
 		TripMaxCordonedNodes:      cbConfig.MaxCordonedNodes,
 		TripMaxCordonedPercentage: float64(cbConfig.MaxCordonedPercentage),
+		StandingFloor:             cbConfig.StandingFloor,
 		K8sClient:                 k8sClient,
 		ConfigMapName:             circuitBreakerName,
 		ConfigMapNamespace:        namespace,

@@ -79,7 +79,7 @@ Node Drainer supports three eviction modes for different workload types:
 
 **DeleteAfterTimeout**: Wait for the configured timeout, then force delete
 
-- Waits up to `deleteAfterTimeoutMinutes` from the creation time of the health event
+- Waits up to `deleteAfterTimeoutMinutes` from the creation time of the health event, or from the start of the drain in [Kubernetes mode](kubernetes-mode.md)
 - Force deletes the remaining pods after the timeout
 - Use for training jobs that need time to checkpoint
 

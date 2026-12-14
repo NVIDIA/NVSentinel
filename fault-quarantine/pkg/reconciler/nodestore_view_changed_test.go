@@ -15,6 +15,7 @@
 package reconciler
 
 import (
+	"context"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -25,7 +26,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/store-client/api/v1alpha1"
+	k8sstore "github.com/nvidia/nvsentinel/store-client/pkg/datastore/providers/kubernetes"
 	"github.com/nvidia/nvsentinel/store-client/pkg/testutils"
 )
 
@@ -75,4 +78,39 @@ func TestNodeStoreLoop_CancelLosesToAnotherSection_RecordsAfterTheRequeue(t *tes
 
 	assert.True(t, drained.Load(), "node-drainer must write its section before the first record of the cancel")
 	assert.Equal(t, 2, writes.Count(http.MethodPatch), "the first record must fail and the second must succeed")
+}
+
+// The fault clears between the view of a pass and its Node update. The live read of step 2 finds the new generation,
+// so the pass quarantines nothing, and the pass after the requeue finds no open fault. Without the read, the pass
+// cordons the node from the old view. The TTL controller relies on this read (deleteIfIdle in janitor/pkg/ttl).
+func TestNodeStoreLoop_FaultClearsBeforeTheQuarantine_QuarantinesNothing(t *testing.T) {
+	node := scenarioNode(t, "clears-first")
+
+	nh, err := k8sstore.NewClient(e2eTestEnv.Config)
+	require.NoError(t, err)
+
+	connector := k8sstore.NewWriter(nh, 0) // a second connector, so the hook shares no writer with the test
+
+	// The hook runs once, right before the first live read of the object. It runs in fault-quarantine, so it reports
+	// an error with t.Errorf.
+	var cleared atomic.Bool
+
+	reads := &testutils.Faults{Method: http.MethodGet, Path: scenarioObjectPath(node), Before: func() {
+		healthy := []*protos.HealthEvent{scenarioHealthy(node)}
+		if _, err := connector.ApplyHealthEvents(context.Background(), 1, healthy); err != nil {
+			t.Errorf("clear the fault: %v", err)
+
+			return
+		}
+
+		cleared.Store(true)
+	}}
+	s := startNodeStore(t, nodeStoreOptions{TomlConfig: scenarioRules(), Faults: []*testutils.Faults{reads}})
+	before := scenarioFootprints(t, s, node)
+
+	s.apply(t, scenarioUnhealthy(node))
+	scenarioControl(t, s)
+	scenarioNeverWrites(t, s, before)
+
+	assert.True(t, cleared.Load(), "the fault must clear right before the live read of step 2")
 }
