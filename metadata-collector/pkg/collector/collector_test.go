@@ -479,6 +479,20 @@ func TestCollect_SkippedGPU_NoNICTopology_ReturnsError(t *testing.T) {
 	}
 }
 
+// A collection that fails on a skipped GPU still reports its failed nvidia-smi steps, so they are counted.
+func TestCollect_SkippedGPU_TopoFailure_RecordsFailedSteps(t *testing.T) {
+	fake := &fakeNVMLClient{
+		deviceCount: 2, driverVersion: "560.35.03", nvlinkErr: fmt.Errorf("nvlink -R timed out"),
+		gpuErrors: map[int]error{1: gonvml.ERROR_GPU_IS_LOST},
+	}
+
+	collector := NewCollector(fake, &fakeNICTopoCollector{err: fmt.Errorf("topo -m timed out")})
+
+	_, err := collector.Collect(t.Context())
+	require.Error(t, err)
+	assert.Equal(t, []string{StepNVLink, StepTopo}, collector.FailedSteps())
+}
+
 func TestCollect_AllGPUsLost_ReturnsError(t *testing.T) {
 	fake := &fakeNVMLClient{
 		deviceCount: 2, driverVersion: "560.35.03",

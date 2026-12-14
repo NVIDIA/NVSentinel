@@ -154,6 +154,8 @@ func (c *Collector) Collect(ctx context.Context) (*model.GPUMetadata, error) {
 	}
 
 	if err := c.populateNICTopology(ctx, metadata, count); err != nil {
+		c.failed = append(c.failed, StepTopo)
+
 		// Without NIC topology, the NIC monitor cannot start. When a GPU was also skipped, failing keeps the
 		// last usable file, which has the healthy GPUs and their topology.
 		// The caller's carry-over of failed steps does not help here: it needs a previous file with the same GPUs.
@@ -162,8 +164,6 @@ func (c *Collector) Collect(ctx context.Context) (*model.GPUMetadata, error) {
 		}
 
 		slog.Warn("No NIC topology, nic_topology will be empty and gpu numa_node -1", "error", err)
-
-		c.failed = append(c.failed, StepTopo)
 	}
 
 	return metadata, nil
