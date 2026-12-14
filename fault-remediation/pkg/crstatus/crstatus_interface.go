@@ -21,5 +21,5 @@ import (
 )
 
 type CRStatusCheckerInterface interface {
-	GetCRState(context.Context, string, string) (CRState, error)
+	GetCRState(ctx context.Context, actionName, crName, group string) (CRState, error)
 }

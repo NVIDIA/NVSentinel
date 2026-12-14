@@ -38,3 +38,24 @@ Selector labels
 app.kubernetes.io/name: {{ include "fault-remediation.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
+
+{{/*
+fault-remediation.ruleSets.validate checks the remediation outcome. It prints nothing.
+Call it after nvsentinel.ruleSets.validate. This release accepts only stop: true.
+A stop rule set can use Node and HealthEvent rules, so a stop can depend on the fault.
+*/}}
+{{- define "fault-remediation.ruleSets.validate" -}}
+{{- $path := .path -}}
+{{- range $i, $ruleSet := .ruleSets -}}
+{{- $at := printf "%s[%d]" $path $i -}}
+{{- $remediation := $ruleSet.remediation -}}
+{{- if hasKey $remediation "action" -}}
+{{- fail (printf "%s.remediation.action is not supported in this release. Set remediation.stop to true." $at) -}}
+{{- end -}}
+{{- range $key, $_ := $remediation -}}
+{{- if ne $key "stop" -}}
+{{- fail (printf "%s.remediation has unknown key %q. This release accepts only stop." $at $key) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
