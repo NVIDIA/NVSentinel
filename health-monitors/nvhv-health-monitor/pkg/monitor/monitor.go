@@ -141,6 +141,10 @@ type Monitor struct {
 	// lastTo is the end of the last Xid window that was read and delivered.
 	lastTo time.Time
 
+	// lastFailedReset is the latest failed GPU reset delivered, in Unix
+	// microseconds, so each is sent once; zero for none in this boot.
+	lastFailedReset int64
+
 	// resetsFailingSince is when reading GPU reset lines started failing; zero
 	// while it works. resetsErr is the last failure.
 	resetsFailingSince time.Time
@@ -187,8 +191,8 @@ func New(cfg Config) *Monitor {
 	return m
 }
 
-// segment is one Evaluate call: the Xid window (from, to] and the GPU resets
-// logged at to, published after the window's Xids.
+// segment is one Evaluate call: the Xid window (from, to] and the successful
+// GPU resets logged at to, published after the window's Xids.
 type segment struct {
 	from, to time.Time
 	resets   []gpureset.Reset
@@ -205,8 +209,12 @@ func (m *Monitor) Poll(ctx context.Context) {
 		return
 	}
 
-	segments := m.segments(ctx)
+	segments, failed := m.segments(ctx)
 	m.handleResetLines(ctx)
+
+	if !m.publishFailedResets(ctx, failed) {
+		return
+	}
 
 	for _, seg := range segments {
 		if !m.evaluate(ctx, seg) {
@@ -237,9 +245,10 @@ func (m *Monitor) handleResetLines(ctx context.Context) {
 	}
 }
 
-// segments splits (lastTo, now] at each GPU reset, capped at maxXidWindow, so
-// each reset event goes out in journal order among the Xids.
-func (m *Monitor) segments(ctx context.Context) (out []segment) {
+// segments splits (lastTo, now] at each successful GPU reset, capped at
+// maxXidWindow, so each reset event goes out in journal order among the Xids.
+// It also returns the failed resets not sent yet.
+func (m *Monitor) segments(ctx context.Context) (out []segment, failed []gpureset.Reset) {
 	now := m.cfg.Now()
 
 	// Clock stepped back: never mark time read before it is over.
@@ -248,7 +257,7 @@ func (m *Monitor) segments(ctx context.Context) (out []segment) {
 			"and Xid lines logged before that end are skipped",
 			"windowEnd", m.lastTo, "now", now)
 
-		return []segment{{from: m.lastTo, to: m.lastTo.Add(time.Microsecond), stale: true}}
+		return []segment{{from: m.lastTo, to: m.lastTo.Add(time.Microsecond), stale: true}}, nil
 	}
 
 	// Xid detection off: every Xid result is dropped, so skip a backlog older
@@ -259,7 +268,7 @@ func (m *Monitor) segments(ctx context.Context) (out []segment) {
 			from = limit
 		}
 
-		return []segment{{from: from, to: now}}
+		return []segment{{from: from, to: now}}, nil
 	}
 
 	if limit := m.lastTo.Add(maxXidWindow); now.After(limit) {
@@ -268,14 +277,16 @@ func (m *Monitor) segments(ctx context.Context) (out []segment) {
 
 	resets, err := m.cfg.Xid.Resets.Resets(ctx, m.lastTo, now)
 	if err != nil {
-		return []segment{m.unreadableResets(now, err)}
+		return []segment{m.unreadableResets(now, err)}, nil
 	}
 
 	m.resetsFailingSince = time.Time{}
 
+	succeeded, failed := splitResets(resets, m.lastFailedReset)
+
 	from := m.lastTo
 
-	for _, r := range resets {
+	for _, r := range succeeded {
 		if n := len(out); n > 0 && out[n-1].to.Equal(r.Time) {
 			out[n-1].resets = append(out[n-1].resets, r)
 
@@ -290,7 +301,50 @@ func (m *Monitor) segments(ctx context.Context) (out []segment) {
 		out = append(out, segment{from: from, to: now})
 	}
 
-	return out
+	return out, failed
+}
+
+// splitResets returns the successful resets and the failed resets after
+// sentUpTo (Unix microseconds). A successful reset at or before a failed one of
+// the same GPU is dropped: the failure is published first, and the success
+// would clear it.
+func splitResets(resets []gpureset.Reset, sentUpTo int64) (succeeded, failed []gpureset.Reset) {
+	lastFailure := map[string]time.Time{} // resets are in journal order
+
+	for _, r := range resets {
+		if !r.Success {
+			lastFailure[r.UUID] = r.Time
+		}
+	}
+
+	for _, r := range resets {
+		switch {
+		case !r.Success && r.Time.UnixMicro() > sentUpTo:
+			failed = append(failed, r)
+		case r.Success && r.Time.After(lastFailure[r.UUID]):
+			succeeded = append(succeeded, r)
+		}
+	}
+
+	return succeeded, failed
+}
+
+// publishFailedResets sends failed GPU resets before NVHV is called: a failed
+// reset can break NVML or the driver, and then every NVHV call fails, so a
+// reboot request that waits for one is never sent.
+func (m *Monitor) publishFailedResets(ctx context.Context, failed []gpureset.Reset) bool {
+	if len(failed) == 0 {
+		return true
+	}
+
+	if !m.publishXid(ctx, m.resetEvents(failed)) {
+		return false
+	}
+
+	m.lastFailedReset = failed[len(failed)-1].Time.UnixMicro()
+	m.saveState()
+
+	return true
 }
 
 // unreadableResets holds the window for up to CollectionFailureAfter so its
@@ -570,6 +624,7 @@ func (m *Monitor) applySavedState(s statefile.State) {
 	m.unreachableSent = s.UnreachableRaised
 	m.resetsRaised = s.GPUResetUnreadableRaised
 	m.lastTo = fromUnixMicro(s.XidLastToMicros)
+	m.lastFailedReset = s.LastFailedResetMicros
 	m.bootID = s.BootID
 
 	for _, category := range s.CollectionRaised {
@@ -607,6 +662,7 @@ func (m *Monitor) handleReboot(ctx context.Context) bool {
 	m.bootID = m.cfg.BootID
 
 	m.lastTo = m.cfg.Now().Add(-rebootLookback)
+	m.lastFailedReset = 0
 
 	m.saveState()
 
@@ -624,6 +680,7 @@ func (m *Monitor) saveState() {
 		GPUResetUnreadableRaised: m.resetsRaised,
 		CollectionRaised:         []string{},
 		XidLastToMicros:          m.lastTo.UnixMicro(),
+		LastFailedResetMicros:    m.lastFailedReset,
 		BootID:                   m.bootID,
 	}
 

@@ -15,8 +15,9 @@
 // Package statefile keeps what a restarted monitor needs to continue: the
 // outage events it has raised, so it still sends their healthy events and does
 // not send the unhealthy ones again; the end of the last delivered Xid window,
-// so it neither skips nor repeats an Xid line; and the boot ID, so it can tell
-// a reboot from a restart.
+// so it neither skips nor repeats an Xid line; the latest failed GPU reset
+// delivered, so it is not sent again; and the boot ID, so it can tell a reboot
+// from a restart.
 package statefile
 
 import (
@@ -39,6 +40,9 @@ type State struct {
 	// XidLastToMicros is where the next Xid window starts, in Unix
 	// microseconds; zero means none yet.
 	XidLastToMicros int64 `json:"xidLastToMicros,omitempty"`
+	// LastFailedResetMicros is the time of the latest failed GPU reset
+	// delivered, in Unix microseconds, so each is sent once; zero means none.
+	LastFailedResetMicros int64 `json:"lastFailedResetMicros,omitempty"`
 	// BootID is the boot the state was saved in, to tell a reboot from a
 	// restart. Empty means unknown.
 	BootID string `json:"bootID,omitempty"`

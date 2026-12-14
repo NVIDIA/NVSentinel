@@ -478,6 +478,8 @@ func TestGPUResetSplitsTheWindow(t *testing.T) {
 
 // A failed reset reboots the node, also when the GPU is not in the metadata
 // file. Like a successful one, it goes out once NVHV has read the window up to it.
+// A failed reset can break NVML or the driver, so its reboot request does not
+// wait for NVHV, and it is sent once, also across a restart.
 func TestGPUResetFailedRebootsTheNode(t *testing.T) {
 	for name, tc := range map[string]struct {
 		gpus []gpumetadata.GPU
@@ -495,25 +497,49 @@ func TestGPUResetFailedRebootsTheNode(t *testing.T) {
 			reset := start.Add(5 * time.Second)
 			h.resets = []gpureset.Reset{{Time: reset, UUID: gpu1, Success: false}}
 
+			var saved statefile.State
+
+			h.m.cfg.Save = func(s statefile.State) error { saved = s; return nil }
+
 			h.now = start.Add(15 * time.Second)
 			h.failWith(errors.New("unavailable"))
-			assert.Empty(t, h.events(), "nothing is sent while NVHV fails")
 
-			h.now = start.Add(30 * time.Second)
-			h.poll(xidPass)
-
-			require.Len(t, h.events(), 1)
-			assert.Equal(t, reset, *h.requests[1].XidTo, "a failed reset splits the window")
+			require.Len(t, h.events(), 1, "sent while NVHV fails")
 			e := h.events()[0]
 			assert.Equal(t, "GPU_RESET_FAILURE RESTART_VM", summary(e))
 			assert.True(t, e.IsFatal)
 			assert.Equal(t, tc.want, e.EntitiesImpacted)
+			assert.Equal(t, h.now, *h.requests[0].XidTo, "a failed reset does not split the window")
+			assert.Equal(t, reset.UnixMicro(), saved.LastFailedResetMicros)
+
+			h.now = start.Add(30 * time.Second)
+			h.failWith(errors.New("unavailable"))
+			assert.Len(t, h.events(), 1, "not sent again while the window is read again")
+
+			h.m = h.restarted(&saved)
+			h.poll(xidPass)
+			assert.Len(t, h.events(), 1, "not sent again after a restart")
 		})
 	}
 }
 
-// An older successful reset in the same window does not clear a newer failed one.
-func TestGPUResetsInJournalOrder(t *testing.T) {
+func TestGPUResetFailedIsRetriedUntilDelivered(t *testing.T) {
+	h := newHarness()
+	h.resets = []gpureset.Reset{{Time: start.Add(5 * time.Second), UUID: gpu1, Success: false}}
+	h.now = start.Add(15 * time.Second)
+
+	h.failing = true
+	h.pollXid(xidPass)
+	assert.Empty(t, h.requests, "NVHV is not called before the failed reset is delivered")
+
+	h.failing = false
+	h.pollXid(xidPass)
+	assert.Equal(t, []string{"GPU_RESET_FAILURE RESTART_VM"}, summaries(h.events()))
+}
+
+// A successful reset at or before a newer failed one is dropped: the failure
+// goes out first, and the success would clear it.
+func TestGPUResetSucceededBeforeAFailureIsDropped(t *testing.T) {
 	h := newHarness()
 	h.resets = []gpureset.Reset{
 		{Time: start.Add(5 * time.Second), UUID: gpu1, Success: true},
@@ -521,14 +547,41 @@ func TestGPUResetsInJournalOrder(t *testing.T) {
 	}
 
 	h.now = start.Add(15 * time.Second)
-	h.pollVerdicts(
-		&verdict.Verdict{Results: []verdict.Result{xidResult("gpu_xid_48", verdict.Critical, xidLine(48, 1))}},
-		&verdict.Verdict{Results: []verdict.Result{xidPass}},
-		&verdict.Verdict{Results: []verdict.Result{xidPass}},
-	)
+	h.pollXid(xidPass)
 
-	assert.Len(t, h.requests, 3)
-	assert.Equal(t, []string{"48 COMPONENT_RESET", "HEALTHY", "GPU_RESET_FAILURE RESTART_VM"}, summaries(h.events()))
+	assert.Len(t, h.requests, 1, "only successful resets split the window")
+	assert.Equal(t, []string{"GPU_RESET_FAILURE RESTART_VM"}, summaries(h.events()))
+}
+
+func TestGPUResetSucceededAfterAFailureClearsIt(t *testing.T) {
+	h := newHarness()
+	h.resets = []gpureset.Reset{
+		{Time: start.Add(5 * time.Second), UUID: gpu1, Success: false},
+		{Time: start.Add(10 * time.Second), UUID: gpu1, Success: true},
+	}
+
+	h.now = start.Add(15 * time.Second)
+	h.pollXid(xidPass)
+
+	assert.Equal(t, []string{"GPU_RESET_FAILURE RESTART_VM", "HEALTHY"}, summaries(h.events()))
+}
+
+func TestRebootForgetsTheLastFailedReset(t *testing.T) {
+	h := newHarness()
+	cfg := h.config()
+	cfg.SavedState = statefile.State{
+		XidLastToMicros: start.UnixMicro(), LastFailedResetMicros: start.UnixMicro(), BootID: "boot-0",
+	}
+
+	var saved statefile.State
+
+	cfg.Save = func(s statefile.State) error { saved = s; return nil }
+	h.m = New(cfg)
+
+	h.pollXid(xidPass)
+
+	assert.Equal(t, "boot-1", saved.BootID)
+	assert.Zero(t, saved.LastFailedResetMicros)
 }
 
 func TestGPUResetOfAGPUNotInTheMetadataFileSendsNothing(t *testing.T) {
