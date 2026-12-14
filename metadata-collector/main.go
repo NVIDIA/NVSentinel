@@ -166,8 +166,6 @@ func runCollector(ctx context.Context, nvidiaSmiFailures *prometheus.CounterVec)
 		return nil, fmt.Errorf("failed to collect GPU metadata: %w", err)
 	}
 
-	metadata.CollectorVersion = version
-
 	slog.Info("GPU metadata collected",
 		"node", metadata.NodeName,
 		"gpu_count", len(metadata.GPUs),
@@ -179,16 +177,11 @@ func runCollector(ctx context.Context, nvidiaSmiFailures *prometheus.CounterVec)
 		nvidiaSmiFailures.WithLabelValues(step).Inc()
 	}
 
-	if reason := keepPreviousReason(ctx, *outputPath, metadata, failedSteps); reason != "" {
-		slog.Warn("nvidia-smi steps failed; not writing the metadata file",
-			"reason", reason, "steps", failedSteps, "output_path", *outputPath)
+	if !prepareWrite(ctx, *outputPath, metadata, failedSteps) {
+		slog.Warn("nvidia-smi steps failed while shutting down; not writing the metadata file",
+			"steps", failedSteps, "output_path", *outputPath)
 
 		return metadata, nil
-	}
-
-	if len(failedSteps) > 0 {
-		slog.Warn("nvidia-smi steps failed and the previous metadata does not cover this run; writing their fields empty",
-			"steps", failedSteps, "output_path", *outputPath)
 	}
 
 	slog.Info("Writing metadata to file", "output_path", *outputPath)
@@ -207,72 +200,97 @@ func runCollector(ctx context.Context, nvidiaSmiFailures *prometheus.CounterVec)
 	return metadata, nil
 }
 
-// keepPreviousReason returns why a run with failed nvidia-smi steps should not write its metadata,
-// or "" when it should. During shutdown the steps fail because ctx is cancelled, not because of
-// the node, so nothing is written and the next start collects again. Otherwise the previous file
-// is kept when it covers this run: consumers such as nic-health-monitor cannot start without
-// nic_topology, and syslog-health-monitor needs the remote link IDs.
-func keepPreviousReason(ctx context.Context, path string, metadata *model.GPUMetadata, failedSteps []string) string {
+// prepareWrite reports whether a run should write its metadata, and before that fills the fields
+// of failed nvidia-smi steps from the previous file. During shutdown the steps fail because ctx is
+// cancelled, not because of the node, so nothing is written and the next start collects again.
+func prepareWrite(ctx context.Context, path string, metadata *model.GPUMetadata, failedSteps []string) bool {
 	if len(failedSteps) == 0 {
-		return ""
+		return true
 	}
 
 	if ctx.Err() != nil {
-		return "shutting down"
+		return false
 	}
 
-	if previousCoversRun(path, metadata) {
-		return "the previous file has all the data this run collected"
-	}
+	carried := carryOverFailedSteps(path, metadata, failedSteps)
+	slog.Warn("nvidia-smi steps failed; their fields are taken from the previous metadata file where it has them",
+		"steps", failedSteps, "carried_over", carried, "output_path", path)
 
-	return ""
+	return true
 }
 
-// previousCoversRun reports whether the metadata file at path, written by an earlier run, can
-// stand in for this one: same collector version, same driver version, same GPUs by UUID in the
-// same order, and the data of every nvidia-smi step that this run has. The version checks keep a
-// file from before an upgrade, which can lack newer fields, from being kept. A step counts only
-// when this run has its data, so a node whose topo -m lists no NICs can still keep its remote
-// link IDs, and a file without data that this run collected is never kept. Unreadable files
-// count as no.
-func previousCoversRun(path string, metadata *model.GPUMetadata) bool {
+// carryOverFailedSteps fills the fields of each failed nvidia-smi step from the metadata file at
+// path, written by an earlier run, and returns the steps it filled. Every other field stays from
+// this run. The previous file is used only with the same driver version and the same GPUs by UUID
+// in the same order, since nic_topology rows and NUMA nodes follow GPU order. Unreadable files are
+// not used. Consumers such as nic-health-monitor cannot start without nic_topology, and
+// syslog-health-monitor needs the remote link IDs.
+func carryOverFailedSteps(path string, metadata *model.GPUMetadata, failedSteps []string) []string {
+	previous := readMatchingPrevious(path, metadata)
+	if previous == nil {
+		return nil
+	}
+
+	var carried []string
+
+	for _, step := range failedSteps {
+		switch step {
+		case collector.StepTopo:
+			if len(previous.NICTopology) == 0 {
+				continue
+			}
+
+			metadata.NICTopology = previous.NICTopology
+			for i := range metadata.GPUs {
+				metadata.GPUs[i].NUMANode = previous.GPUs[i].NUMANode
+			}
+		case collector.StepNVLink:
+			for i := range metadata.GPUs {
+				carryOverRemoteLinkIDs(metadata.GPUs[i].NVLinks, previous.GPUs[i].NVLinks)
+			}
+		}
+
+		carried = append(carried, step)
+	}
+
+	return carried
+}
+
+// readMatchingPrevious returns the metadata file at path when it has the same driver version and
+// the same GPUs by UUID in the same order as metadata, or nil.
+func readMatchingPrevious(path string, metadata *model.GPUMetadata) *model.GPUMetadata {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return false
+		return nil
 	}
 
 	var previous model.GPUMetadata
 	if err := json.Unmarshal(data, &previous); err != nil {
-		return false
+		return nil
 	}
 
-	if previous.CollectorVersion != metadata.CollectorVersion ||
-		previous.DriverVersion != metadata.DriverVersion ||
+	if previous.DriverVersion != metadata.DriverVersion ||
 		!slices.EqualFunc(previous.GPUs, metadata.GPUs, func(a, b model.GPUInfo) bool { return a.UUID == b.UUID }) {
-		return false
+		return nil
 	}
 
-	for _, step := range []string{collector.StepNVLink, collector.StepTopo} {
-		if hasStepData(metadata, step) && !hasStepData(&previous, step) {
-			return false
-		}
-	}
-
-	return true
+	return &previous
 }
 
-// hasStepData reports whether metadata has the fields that step provides.
-func hasStepData(metadata *model.GPUMetadata, step string) bool {
-	switch step {
-	case collector.StepTopo:
-		return len(metadata.NICTopology) > 0
-	case collector.StepNVLink:
-		for _, gpu := range metadata.GPUs {
-			if slices.ContainsFunc(gpu.NVLinks, func(link model.NVLink) bool { return link.RemoteLinkID == -1 }) {
-				return false
+// carryOverRemoteLinkIDs fills each unknown (-1) remote link ID in links from the previous link
+// with the same link ID and remote PCI address, when that one is known.
+func carryOverRemoteLinkIDs(links, previous []model.NVLink) {
+	for i, link := range links {
+		if link.RemoteLinkID != -1 {
+			continue
+		}
+
+		for _, prev := range previous {
+			if prev.LinkID == link.LinkID && prev.RemotePCIAddress == link.RemotePCIAddress && prev.RemoteLinkID != -1 {
+				links[i].RemoteLinkID = prev.RemoteLinkID
+
+				break
 			}
 		}
 	}
-
-	return true
 }
