@@ -204,7 +204,11 @@ sequenceDiagram
 At both points where fault-remediation repeats the action today, it moves the fault to the next tier instead:
 
 1. **The repair failed:** the CR condition is `False`.
-2. **The fault came back:** the CR succeeded, and an unhealthy event for the same fault was created after the CR finished. An event from during the repair does not count, so it cannot start a more disruptive tier. Deduplication marks a repeat within its suppression window, 3 minutes by default, as `STORE_AND_ANALYSE`, and fault-remediation does not see it. The next repeat after the window does reach it, so detection can wait up to one window.
+2. **The fault came back:** the CR succeeded, and NVSentinel stored an unhealthy event for the same fault after the CR finished. An event from during the repair does not count, so it cannot start a more disruptive tier.
+
+fault-remediation compares the time the store recorded the event with the `lastTransitionTime` of the CR's condition. Both come from cluster services, not from the monitor's node. An event recorded less than 30 seconds after the transition counts as from during the repair, to absorb clock skew between the two.
+
+In database mode, deduplication marks a repeat within its suppression window, 3 minutes by default, as `STORE_AND_ANALYSE`, and fault-remediation does not see it. Escalation then waits for a later repeat. If the monitor reports the fault only once, the node stays quarantined, as when a monitor sends nothing after a repair. In Kubernetes mode, NodeHealth receives events before deduplication, so every repeat reaches fault-remediation.
 
 If a tier has no CR result, for example because a fault-remediation rule set stopped the action, fault-remediation does not escalate. It logs the fault and increments a metric.
 
@@ -250,7 +254,7 @@ fault-quarantine keys each annotation entry by agent and the fault's key, so the
 
 **Several faults on one node.** Each fault has its own requests. Repairs on one node are held back as they are today.
 
-**A limit for the fleet.** The fault-quarantine circuit breaker counts only nodes that it cordons, and an escalation runs on a node that is already cordoned. So fault-remediation counts the distinct nodes that have a request in its cache, and `maxConcurrentNodes` limits that number. Several faults on one node count once. At the limit, fault-remediation waits, keeps today's behaviour for the fault, and increments a metric. Requests at a handoff tier do not count.
+**A limit for the fleet.** The fault-quarantine circuit breaker counts only nodes that it cordons, and an escalation runs on a node that is already cordoned. So fault-remediation counts the distinct nodes that have a request, including requests it created that its cache does not show yet, and `maxConcurrentNodes` limits that number. fault-remediation runs with leader election, so one process makes this check. Several faults on one node count once. At the limit, fault-remediation waits, keeps today's behaviour for the fault, and increments a metric. Requests at a handoff tier do not count.
 
 **Node claim.** Before it publishes, the reconciler takes the per-node claim lease that the MaintenanceRequest and ValidationRequest controllers share. Planned maintenance wins, and the reconciler waits until the claim is free.
 
