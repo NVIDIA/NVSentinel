@@ -101,8 +101,8 @@ type TomlConfig struct {
 	// one of its entity types. Validation fails without the key; an empty table configures no entity type.
 	PartialRemediationEntityTypes model.PartialRemediationEntityTypes `toml:"partialRemediationEntityTypes"`
 
-	// RuleSets selects events whose remediation stops. Startup validates the list and
-	// then rejects it while the remediation decision does not use it yet.
+	// RuleSets stops the remediation of the events that match. An empty list keeps the
+	// current remediation for every event.
 	RuleSets []RemediationRuleSet `toml:"ruleSets"`
 }
 

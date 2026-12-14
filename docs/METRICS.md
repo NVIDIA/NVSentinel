@@ -373,6 +373,7 @@ These metrics track the performance of the internal ring buffer workqueue:
 | Metric Name | Type | Labels | Description |
 |------------|------|--------|-------------|
 | `metadata_collector_collection_completed_timestamp_seconds` | Gauge | - | Unix time when GPU metadata collection completed, or 0 while the collection still runs. Collection can block on a stuck GPU driver. So a value of 0 long after the process start means that the collection has stalled |
+| `metadata_collector_nvidia_smi_failures_total` | Counter | `command` | nvidia-smi steps (`nvlink`, `topo`) whose output could not be used, for example a timeout on a stuck GPU driver. Collection still completes, and a failed step's fields are taken from the previous metadata file when it is from the same driver version and GPUs. Nothing is written when collection is cut short by shutdown |
 
 ### Pod Mapper Metrics
 
@@ -507,6 +508,15 @@ SXID errors are NVSwitch-related errors:
 | Metric Name | Type | Labels | Description |
 |------------|------|--------|-------------|
 | `syslog_health_monitor_nic_driver_errors` | Counter | `node`, `event`, `severity` | Total number of NIC driver or firmware errors detected in kernel logs |
+
+#### Check Freshness Metrics
+
+The liveness probe tracks the polling loop, and it counts failed runs as activity. These gauges show, for each configured check, when it last ran and when it last succeeded. Both are set at startup. To measure how long a check has had no completed run, use `time() - metric`; this includes a stall in the first run. A check whose completed gauge advances while its success gauge stays behind is running but failing, for example because its journal cannot be read. While a post-reboot flush is pending, the monitor skips all checks, so neither gauge advances.
+
+| Metric Name | Type | Labels | Description |
+|------------|------|--------|-------------|
+| `syslog_health_monitor_check_last_completed_timestamp_seconds` | Gauge | `node`, `check` | Unix timestamp of monitor startup or the last run of the check, successful or not |
+| `syslog_health_monitor_check_last_success_timestamp_seconds` | Gauge | `node`, `check` | Unix timestamp of monitor startup or the last successful run of the check |
 
 ---
 
