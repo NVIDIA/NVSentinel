@@ -121,6 +121,9 @@ func TestErrorCodes_EventErrorCodes_ReturnsOneCodeForEachFault(t *testing.T) {
 // The clear rule of the HealthEvent proto, with the cases of the ADR.
 func TestClears_HealthyEvent_ClearsOnlyWhenTheClearRuleHolds(t *testing.T) {
 	gpu3 := []v1alpha1.Entity{crdEnt("GPU", "3"), crdEnt("PCI", "0002:00:03"), crdEnt("GPU_UUID", "GPU-old")}
+	// A fault from an event that did not list REG0 in detailEntities holds REG0 as an identity entity. Such an event
+	// comes, for example, from a custom monitor or from an earlier monitor build during an upgrade.
+	xid74 := []v1alpha1.Entity{crdEnt("PCI", "0002:00:03"), crdEnt("NVLINK", "2"), crdEnt("REG0", "0x1")}
 
 	tests := []struct {
 		name     string
@@ -148,17 +151,17 @@ func TestClears_HealthyEvent_ClearsOnlyWhenTheClearRuleHolds(t *testing.T) {
 		{name: "another GPU", healthy: &protos.HealthEvent{EntitiesImpacted: []*protos.Entity{
 			ent("GPU", "4"), ent("PCI", "0002:00:04"), ent("GPU_UUID", "GPU-other")}},
 			code: "48", entities: gpu3, want: false},
-		{name: "a replaced GPU with detailEntities", healthy: &protos.HealthEvent{
-			EntitiesImpacted: []*protos.Entity{ent("GPU", "3"), ent("PCI", "0002:00:03"), ent("GPU_UUID", "GPU-new")},
-			Metadata:         withMetadata("detailEntities", "GPU_UUID")},
-			code: "48", entities: gpu3, want: true},
-		{name: "a replaced GPU without detailEntities", healthy: &protos.HealthEvent{
-			EntitiesImpacted: []*protos.Entity{ent("GPU", "3"), ent("PCI", "0002:00:03"), ent("GPU_UUID", "GPU-new")}},
-			code: "48", entities: gpu3, want: false},
+		{name: "another value of a detail type with detailEntities", healthy: &protos.HealthEvent{
+			EntitiesImpacted: []*protos.Entity{ent("PCI", "0002:00:03"), ent("NVLINK", "2"), ent("REG0", "0x9")},
+			Metadata:         withMetadata("detailEntities", "REG0")},
+			code: "74", entities: xid74, want: true},
+		{name: "another value of a detail type without detailEntities", healthy: &protos.HealthEvent{
+			EntitiesImpacted: []*protos.Entity{ent("PCI", "0002:00:03"), ent("NVLINK", "2"), ent("REG0", "0x9")}},
+			code: "74", entities: xid74, want: false},
 		{name: "only detail entities match nothing", healthy: &protos.HealthEvent{
-			EntitiesImpacted: []*protos.Entity{ent("GPU_UUID", "GPU-new")},
-			Metadata:         withMetadata("detailEntities", "GPU_UUID")},
-			code: "48", entities: []v1alpha1.Entity{crdEnt("GPU_UUID", "GPU-old")}, want: false},
+			EntitiesImpacted: []*protos.Entity{ent("REG0", "0x9")},
+			Metadata:         withMetadata("detailEntities", "REG0")},
+			code: "74", entities: []v1alpha1.Entity{crdEnt("REG0", "0x1")}, want: false},
 		{name: "a fault with no entities needs a clear with no entities", healthy: &protos.HealthEvent{
 			EntitiesImpacted: []*protos.Entity{ent("GPU", "3")}}, code: "", want: false},
 		{name: "a clear with no entities clears a fault with no entities", healthy: &protos.HealthEvent{},

@@ -89,7 +89,11 @@ circuitBreaker:
   # number of machines, since an absolute count silently changes meaning when the fleet is
   # resized: maxCordonedNodes: 3 is a quarter of a 12 node cluster, and 19% once it grows
   # to 16.
-  maxCordonedPercentage: 0
+  #
+  # Unset by default: 0 (off) with a database, and 10 in Kubernetes mode (global.datastore.provider "kubernetes").
+  # In Kubernetes mode, a limit that this percentage gives is at least 2 nodes. A value that you set, 0 included,
+  # applies in every mode.
+  # maxCordonedPercentage: 0
   # Time window for the sliding window circuit breaker
   # The circuit breaker counts cordon events within this time window
   # Example: "5m" means if 50% of GPU nodes are cordoned within any 5-minute window, the circuit breaker trips

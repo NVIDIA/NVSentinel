@@ -23,6 +23,7 @@ import (
 
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/gpumetadata"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/gpureset"
@@ -93,8 +94,22 @@ func (m *Monitor) xidFaultEvent(r verdict.Result, e verdict.XidEvent) *pb.Health
 		action = xidAction(r.RemediationActions, gpu.resettable)
 	}
 
-	return m.xidEvent(append(gpuEntities(gpu.pci, gpu.uuid), unitEntities(e)...), e.Message, xidErrorCode(e),
+	units := unitEntities(e)
+	event := m.xidEvent(append(gpuEntities(gpu.pci, gpu.uuid), units...), e.Message, xidErrorCode(e),
 		critical, action)
+
+	if len(units) > 0 {
+		// Kubernetes mode (ADR-067) leaves the entity types that detailEntities
+		// lists out of the identity of the fault. So the recovery event of the
+		// GPU also clears the fault in that mode.
+		if event.Metadata == nil {
+			event.Metadata = map[string]string{}
+		}
+
+		event.Metadata[model.MetadataDetailEntities] = "GPC,TPC,SM"
+	}
+
+	return event
 }
 
 // nonfatalNVLinkLine reports an NVLink line (Xid 144-150) the driver marked

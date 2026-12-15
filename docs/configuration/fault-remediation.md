@@ -278,6 +278,7 @@ maintenance:
 1. **Unique Names**: Use `.NodeName` and `.HealthEventID` in the CR name to make the name unique
 2. **Owner Reference**: The module automatically adds the Node as the owner, for automatic cleanup
 3. **Action Codes**: Use conditional logic on `.RecommendedAction` for different repair types
+4. **Names in Kubernetes mode**: In [Kubernetes mode](./kubernetes-mode.md), the template must render `metadata.name`, and the name must not use `.TraceID` or `.SpanID`. fault-remediation refuses a template with only `generateName`, and it sets `remediation-failed`
 
 ## Maximum Remediation Attempts
 
@@ -308,6 +309,8 @@ After validation releases the node, the count for the next fault also starts fro
 After the cap, the health monitors can send more health events for the same fault. Fault-remediation closes each of these health events before the log collector starts. Thus, a capped node gets no more log-collector Jobs.
 
 If an unattended loop is worse than an unremediated node in your cluster, set a cap. With `0`, fault-remediation never sets `remediation-failed` because of a loop. Thus, an operator who watches only that state does not see the loop. If an operator detects remediation loops by other means, you can keep the value at `0`. Otherwise, set a cap.
+
+In [Kubernetes mode](./kubernetes-mode.md), a quarantine session keeps at most 256 remediation records. When the list is full, fault-remediation sets `remediation-failed`, also with `0`.
 
 ## Rule Sets
 

@@ -264,6 +264,7 @@ func TestNodeDeletedDuringDrain(t *testing.T) {
 	var testCtx *helpers.RemediationTestContext
 	var podNames []string
 	var nodeBackup *v1.Node
+	var nodeBeforeFault *v1.Node
 	testNamespace := "delete-timeout-test"
 
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
@@ -288,6 +289,16 @@ func TestNodeDeletedDuringDrain(t *testing.T) {
 	feature.Assess("trigger drain with fatal health event", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		client, err := c.NewClient()
 		require.NoError(t, err)
+
+		// The teardown recreates the deleted Node. In Kubernetes mode, the delete also removes the NodeHealth object
+		// of the node, so nothing releases a quarantine that the recreated Node carries. A Node that registers again
+		// has no quarantine state, so keep the Node as it is before the fault.
+		node, err := helpers.GetNodeByName(ctx, client, testCtx.NodeName)
+		require.NoError(t, err)
+
+		nodeBeforeFault = node.DeepCopy()
+		nodeBeforeFault.ResourceVersion = ""
+		nodeBeforeFault.UID = ""
 
 		fatalEvent := helpers.NewHealthEvent(testCtx.NodeName).
 			WithErrorCode("79").
@@ -361,6 +372,10 @@ func TestNodeDeletedDuringDrain(t *testing.T) {
 		require.NoError(t, err)
 
 		if nodeBackup != nil {
+			if nodeBeforeFault != nil && helpers.KubernetesModeDeployed(t, client) {
+				nodeBackup = nodeBeforeFault
+			}
+
 			err = client.Resources().Create(ctx, nodeBackup)
 			if err != nil {
 				t.Logf("Warning: Failed to recreate node from backup: %v", err)

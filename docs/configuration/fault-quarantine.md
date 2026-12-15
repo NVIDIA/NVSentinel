@@ -151,7 +151,7 @@ fault-quarantine:
     percentage: 50
     maxNodes: 0
     maxCordonedNodes: 0
-    maxCordonedPercentage: 0
+    # maxCordonedPercentage: 0   # unset by default: 0 with a datastore, 10 in Kubernetes mode
     duration: "5m"
 ```
 
@@ -195,7 +195,9 @@ To disable the breaker, use `enabled: false`. Do not use an unreachable threshol
 
 #### maxCordonedPercentage
 
-The percentage form of `maxCordonedNodes`: the share of the GPU fleet that NVSentinel can hold quarantined at the same time. Defaults to `0`, which disables it. The value rounds up, so `25` on a 12-node cluster is 3 nodes.
+The percentage form of `maxCordonedNodes`: the share of the GPU fleet that NVSentinel can hold quarantined at the same time. With a datastore, it defaults to `0`, which disables it. The value rounds up, so `25` on a 12-node cluster is 3 nodes.
+
+In [Kubernetes mode](./kubernetes-mode.md#circuit-breaker), it defaults to `10`, and the limit that it gives is at least 2 nodes. A value that you set, `0` included, replaces the default in each mode.
 
 It pairs with `maxCordonedNodes` exactly as `percentage` pairs with `maxNodes`. If you set both, **the lower one binds**. Thus, a larger fleet cannot silently raise the standing limit.
 

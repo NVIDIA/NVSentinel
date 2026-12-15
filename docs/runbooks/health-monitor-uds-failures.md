@@ -51,10 +51,11 @@ Find these errors in the logs:
 - `"failed to initialize database store connector"` → MongoDB connection failed
 - `"failed to create database client"` → MongoDB authentication or network problem
 - `"failed to listen on unix socket"` → Volume mount problem
+- `"failed to initialize Kubernetes store connector"` → In [Kubernetes mode](../kubernetes-mode.md), the NodeHealth CRD is missing or old, or the ClusterRole has no rules of Kubernetes mode. See [Troubleshooting](kubernetes-mode.md#troubleshooting)
 
 ### 3. Verify MongoDB Connectivity
 
-Platform-connector requires a MongoDB connection during startup. If MongoDB is unavailable, platform-connector does not start.
+Platform-connector requires a MongoDB connection during startup. If MongoDB is unavailable, platform-connector does not start. In Kubernetes mode, platform-connector uses no MongoDB, so skip this step.
 
 ```bash
 # Check MongoDB pods are running

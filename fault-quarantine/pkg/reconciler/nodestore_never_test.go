@@ -1162,6 +1162,32 @@ func TestNodeStoreLoop_StandingBoundReached_TripsOnlyOnAPassWithWork(t *testing.
 	scenarioNeverWrites(t, s, before)
 }
 
+// Kubernetes mode puts a floor of two nodes on the bound that the percentage gives (ADR-067). The configuration of
+// the test above then gives a bound of two nodes. The release pass counts one held node, so it does not trip the
+// breaker, and it releases the node.
+func TestNodeStoreLoop_StandingFloor_ReleaseDoesNotTrip(t *testing.T) {
+	opts := nodeStoreOptions{
+		TomlConfig: scenarioRules(),
+		Breaker:    &breaker.Config{Window: 5 * time.Minute, TripMaxCordonedPercentage: 10, StandingFloor: 2},
+	}
+	node := scenarioNode(t, "standing-floor")
+
+	gpuNodes, err := e2eTestClient.CoreV1().Nodes().List(t.Context(), metav1.ListOptions{
+		LabelSelector: informer.GPUNodeLabel + "=" + informer.GPUNodeLabelValue,
+	})
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(gpuNodes.Items), 10, "with at most ten GPU nodes, the percentage gives one node")
+
+	s := startNodeStore(t, opts)
+	s.apply(t, scenarioUnhealthy(node))
+	scenarioWaitQuarantined(t, s, node)
+
+	s.apply(t, scenarioHealthy(node))
+	scenarioWaitReleased(t, s, node)
+	require.Equal(t, string(breaker.StateClosed), scenarioBreakerData(scenarioBreakerName(t))["status"],
+		"the release must not trip the breaker")
+}
+
 // In dry run, fault-quarantine records WouldQuarantine and writes its annotations and the dry-run marker (ADR-067
 // safety rule "Dry run"). It writes no cordon, taint or rule label. The first record of the start fails, so step 1 of
 // a later pass records the start from the annotation of dry run.

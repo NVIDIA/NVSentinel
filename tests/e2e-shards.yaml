@@ -37,6 +37,27 @@
 # Every health monitor that can publish to the deployment platform connector has at least one test
 # in the deployment platform connector job of its architecture.
 #
+# The Kubernetes mode jobs run with no database. They list the pipeline tests that read Node state,
+# or the NodeHealth object through helpers/nodehealth.go. The tests in "all" that need a database
+# component skip themselves in Kubernetes mode, or need the mongodb build tag. These jobs do not
+# set that tag. A test that reads a status of one health event, a rule set name or a message is
+# not in these jobs, because Kubernetes mode keeps none of them. These tests are not in the
+# Kubernetes mode jobs:
+# - TestDontCordonIfEventDoesntMatchCELExpression leaves a fault that no rule matches. After the
+#   next restart of fault-quarantine, a rule set of a later test matches it.
+# - TestEventDuringInProgressCRIsRetriedAfterCompletion reads a log line of database mode and the
+#   message of a health event.
+# - TestNodeDrainerPartialDrain, TestNodeDrainerCustomDrain and TestNodeDrainerStopRuleSet read the
+#   drain method of one health event, a message or a rule set name.
+# - TestManualUncordonCancelsEveryEventOfTheSession reads the AlreadyQuarantined status of one
+#   health event.
+# - TestPlatformConnectorDeduplicatesRepeatedHealthEvents checks the deduplication stage of the
+#   platform connector. Kubernetes mode does not use that stage for the NodeHealth objects.
+# - The tests in external_remediation_test.go. They create each ExternalRemediationRequest
+#   directly, and janitor handles it in the same way in both modes.
+# - The csp-health-monitor tests. Kubernetes mode refuses csp-health-monitor.
+# - The node condition tests of the platform connector. Their path is the same in both modes.
+#
 # The tests in health_events_analyzer_recovery_test.go and health_events_analyzer_test.go are in the
 # same job, and run in file order. TestMultipleRemediationsNotTriggered needs a node with no
 # remediations. The analyzer tests take nodes from the node pool, but other tests use the same nodes
@@ -235,6 +256,35 @@ amd64-postgresql:
   # validation_request_test.go
   - TestValidationController
 
+amd64-kubernetes:
+  # Pipeline tests.
+
+  # fault_quarantine_test.go
+  - TestDontCordonNodeWithManagedByNVSentinelFalse
+  - TestFaultQuarantineWithProcessingStrategy
+  - TestPreCordonedNodeHandling
+
+  # fault_remediation_test.go
+  - TestNewCRsAreCreatedAfterFaultsAreRemediated
+
+  # kubernetes_mode_test.go
+  - TestKubernetesModeIdleObjectIsDeleted
+
+  # maintenance_request_test.go
+  - TestMaintenanceRequestLifecycle
+
+  # node_drainer_pod_policies_test.go
+  - TestNodeDrainerPodPolicies
+
+  # node_drainer_test.go
+  - TestNodeDrainerEvictionModes
+
+  # scale_test.go
+  - TestScaleHealthEvents
+
+  # validation_request_test.go
+  - TestValidationController
+
 amd64-mongodb-deployment-pc:
   # Tests that do not depend on the datastore.
 
@@ -380,6 +430,23 @@ arm64-postgresql:
   # fault_management_test.go
   - TestManualUncordonWithFaultRemediation
   - TestNodeDeletedDuringDrain
+
+  # gpu_reset_test.go
+  - TestGPUReset
+
+  # log_collector_test.go
+  - TestLogCollectorFailure
+
+arm64-kubernetes:
+  # Pipeline tests.
+
+  # fault_management_test.go
+  - TestDryRunMode
+  - TestManualUncordonPropagation
+  - TestManualUncordonWithFaultRemediation
+  - TestNodeDeletedDuringDrain
+  - TestNodeRecoveryDuringDrain
+  - TestPartialRecoveryClearsStaleRemediationFailed
 
   # gpu_reset_test.go
   - TestGPUReset

@@ -47,6 +47,10 @@ config.json: |
     {{- end }}
     "enableMongoDBStorePlatformConnector": "{{ or .Values.global.mongodbStore.enabled (and .Values.global.datastore (eq (default "" .Values.global.datastore.provider) "mongodb")) }}",
     "enablePostgresDBStorePlatformConnector": {{ if and .Values.global.datastore .Values.global.datastore.provider }}{{ eq .Values.global.datastore.provider "postgresql" | quote }}{{ else }}"false"{{ end }}
+    {{- if eq ((((.Values.global).datastore).provider) | default "") "kubernetes" }}
+    ,"enableKubernetesStorePlatformConnector": "true"
+    ,"KubernetesStoreCopyIdleTime": {{ ((((.Values.global).datastore).kubernetes).copyIdleTime) | default "10m" | quote }}
+    {{- end }}
     ,"enableNodeBindingAuth": "{{ include "nvsentinel.pcAuth.enabled" . | default "false" }}"
     ,"AuthAudience": "{{ include "nvsentinel.pcAuth.audience" . }}"
     ,"AuthCrossNodeServiceAccounts": {{ include "nvsentinel.pcAuth.crossNodeUsernames" . }}

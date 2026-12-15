@@ -29,6 +29,11 @@ spec:
       annotations:
         # Force pod restart when configmap changes
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if eq ((((.Values.global).datastore).provider) | default "") "kubernetes" }}
+        # Kubernetes mode: the module reads the datastore provider only at start, so a switch of the provider in
+        # either direction must restart it.
+        nvsentinel.dgxc.nvidia.com/datastore-provider: kubernetes
+        {{- end }}
         {{- with ((.Values.global).podAnnotations | default .Values.podAnnotations) }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
