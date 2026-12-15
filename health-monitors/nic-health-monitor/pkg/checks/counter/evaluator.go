@@ -711,6 +711,9 @@ func (e *Evaluator) SweepStaleBreaches(
 				continue
 			}
 
+			// SaveCounterState does not persist snapshot deletions.
+			// A pod restart before the counter becomes readable again
+			// can restore the old snapshot and replay past increments.
 			delete(e.snapshots, key)
 		}
 

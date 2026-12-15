@@ -344,7 +344,7 @@ nic-health-monitor:
         threshold: 1.0
         velocityUnit: second
 
-      - name: rnr_nak_retry_err              # RNR NAK received (remote receiver had no receive buffer)
+      - name: rnr_nak_retry_err              # RNR NAK received (remote responder not ready, e.g., no receive buffer)
         enabled: true
         thresholdType: delta
         threshold: 0

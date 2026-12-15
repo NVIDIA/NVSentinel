@@ -45,7 +45,7 @@ Polls InfiniBand hardware counters every second for error rate violations:
 - `symbol_error` > 10/sec — dirty fiber / PHY degradation
 - `link_error_recovery` > 5/min — link flapping
 - `roce_slow_restart` > 10/sec — grey failure straggler indicator
-- `rnr_nak_retry_err` (any increment) — RNR NAK received; the remote receiver had no receive buffer posted
+- `rnr_nak_retry_err` (any increment) — RNR NAK received; the remote responder was not ready (e.g., no receive buffer posted)
 - `carrier_changes`, `port_rcv_errors`, and others
 
 The monitor keeps the counter breach state across pod restarts. The monitor automatically sends recovery health events when an administrator resets the counters, for example with `perfquery -r` or `perfquery -R`. It also sends them when the node reboots.

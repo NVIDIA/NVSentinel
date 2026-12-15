@@ -217,7 +217,7 @@ The following counters represent **absolute deterministic failure** when they in
 | **excessive_buffer_overrun_errors** | HCA internal ingress buffer overflows                    | Violates fundamental "lossless" contract; packet causing overrun is dropped immediately |
 | **local_link_integrity_errors**     | Raw physical errors exceed LocalPhyErrors hardware limit | Link is operating outside design specifications                                         |
 
-> **Note**: These three counters represent absolute deterministic failure. `rnr_nak_retry_err` is not one of them: it counts the RNR NAKs that the requester receives ([mlx5 kernel commit](https://github.com/torvalds/linux/commit/0ad17a8f7fa000cbfc51eedd7fddd20f7664e4b6)), including NAKs for requests that then succeed, and the cause is on the receiver. It is classified non-fatal. Additionally, `symbol_error` has a fatal threshold at > 120/hour (IBTA BER spec violation) via the `symbol_error_fatal` config entry. All other counters (symbol_error at > 10/sec, port_rcv_errors, etc.) are non-fatal degradation indicators.
+> **Note**: These three counters represent absolute deterministic failure. `rnr_nak_retry_err` was originally classified as fatal because an increment was assumed to indicate RNR retry exhaustion. It actually counts the RNR NAKs received by the requester ([mlx5 kernel commit](https://github.com/torvalds/linux/commit/0ad17a8f7fa000cbfc51eedd7fddd20f7664e4b6)), including those for requests that subsequently succeed. It is therefore classified as non-fatal. Additionally, `symbol_error` has a fatal threshold at > 120/hour (IBTA BER spec violation) via the `symbol_error_fatal` config entry. All other counters (symbol_error at > 10/sec, port_rcv_errors, etc.) are non-fatal degradation indicators.
 
 ### 2.5 The Transport Layer Retry Window
 
@@ -406,7 +406,7 @@ All extended counters are **non-fatal** by default. They indicate congestion, re
 | **Integrity**  | `port_rcv_errors`       | **No**  | > 10/sec        | FCS/CRC Corruption (Bit Rot).                                                                                                        |
 | **Congestion** | `port_xmit_discards`    | **No**  | > 100/sec       | Congestion Collapse / PFC breakdown.                                                                                                 |
 | **Transport**  | `roce_slow_restart`     | **No**  | > 10/sec        | Victim Flow / Transport Oscillation (Straggler).                                                                                     |
-| **Transport**  | `rnr_nak_retry_err`     | **No**  | > 0 (any)       | RNR NAK received; the remote receiver had no receive buffer posted. The request can still succeed.                                   |
+| **Transport**  | `rnr_nak_retry_err`     | **No**  | > 0 (any)       | RNR NAK received; the remote responder was not ready (e.g., no receive buffer posted). The request can still succeed.                |
 | **Timeout**    | `local_ack_timeout_err` | **No**  | > 1/sec         | Broken Path / Fabric Black Hole. Can be caused by remote app crash (see [Section 2.6](#26-transport-retry-count-exceeded-error-12)). |
 | **Interface**  | `carrier_changes`       | **No**  | > 2/interval    | Physical instability visible to OS.                                                                                                  |
 
