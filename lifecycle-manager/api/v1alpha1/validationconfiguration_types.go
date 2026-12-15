@@ -96,6 +96,12 @@ type NewNodeValidationConfig struct {
 	// nodes before creating a ValidationRequest for them as a batch.
 	// +required
 	BatchPeriodSeconds int64 `json:"batchPeriodSeconds,omitempty"`
+
+	// GroupByLabel is an optional node label key. If set, the controller batches eligible nodes separately for each
+	// value of this label, with its own batchPeriodSeconds window, and creates one ValidationRequest per group. Nodes
+	// without the label form their own group. If unset, all eligible nodes share one batch.
+	// +optional
+	GroupByLabel string `json:"groupByLabel,omitempty"`
 }
 
 // CriteriaSpec is a named CEL expression evaluated against a node and its pods.

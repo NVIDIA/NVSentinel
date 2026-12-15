@@ -212,7 +212,7 @@ var _ = Describe("NodeValidationReconciler", func() {
 			reconciler := newNodeValidationTestSetup(ctx, nodeValidationTestCase{nodes: []*corev1.Node{node1}})
 
 			reconcileNode(ctx, reconciler, node1.Name)
-			Expect(reconciler.nodesInBatch).To(HaveKey(node1.Name))
+			Expect(pendingNodes(reconciler)).To(HaveKey(node1.Name))
 			removeGPULabel(ctx, node1)
 
 			time.Sleep(nodeValidationBatchWait)
@@ -236,9 +236,9 @@ var _ = Describe("NodeValidationReconciler", func() {
 			reconcileNode(ctx, reconciler, labelFail.Name)
 			reconcileNode(ctx, reconciler, conditionFail.Name)
 
-			Expect(reconciler.nodesInBatch).NotTo(HaveKey(labelFail.Name))
-			Expect(reconciler.nodesInBatch).NotTo(HaveKey(conditionFail.Name))
-			Expect(reconciler.nodesInBatch).To(HaveKey(persist.Name))
+			Expect(pendingNodes(reconciler)).NotTo(HaveKey(labelFail.Name))
+			Expect(pendingNodes(reconciler)).NotTo(HaveKey(conditionFail.Name))
+			Expect(pendingNodes(reconciler)).To(HaveKey(persist.Name))
 
 			time.Sleep(nodeValidationBatchWait)
 			reconcileNode(ctx, reconciler, "flush-trigger")
@@ -264,18 +264,18 @@ var _ = Describe("NodeValidationReconciler", func() {
 			reconcileNode(ctx, reconciler, labelFail.Name)
 			reconcileNode(ctx, reconciler, conditionFail.Name)
 
-			Expect(reconciler.nodesInBatch).To(HaveKey(persist.Name))
-			Expect(reconciler.nodesInBatch).To(HaveKey(labelFail.Name))
-			Expect(reconciler.nodesInBatch).To(HaveKey(conditionFail.Name))
+			Expect(pendingNodes(reconciler)).To(HaveKey(persist.Name))
+			Expect(pendingNodes(reconciler)).To(HaveKey(labelFail.Name))
+			Expect(pendingNodes(reconciler)).To(HaveKey(conditionFail.Name))
 
 			removeGPULabel(ctx, labelFail)
 			reconcileNode(ctx, reconciler, labelFail.Name)
 			markAlreadyValidated(ctx, conditionFail)
 			reconcileNode(ctx, reconciler, conditionFail.Name)
 
-			Expect(reconciler.nodesInBatch).NotTo(HaveKey(labelFail.Name))
-			Expect(reconciler.nodesInBatch).NotTo(HaveKey(conditionFail.Name))
-			Expect(reconciler.nodesInBatch).To(HaveKey(persist.Name))
+			Expect(pendingNodes(reconciler)).NotTo(HaveKey(labelFail.Name))
+			Expect(pendingNodes(reconciler)).NotTo(HaveKey(conditionFail.Name))
+			Expect(pendingNodes(reconciler)).To(HaveKey(persist.Name))
 
 			time.Sleep(nodeValidationBatchWait)
 			reconcileNode(ctx, reconciler, "flush-trigger")
@@ -300,9 +300,9 @@ var _ = Describe("NodeValidationReconciler", func() {
 			reconcileNode(ctx, reconciler, labelFail.Name)
 			reconcileNode(ctx, reconciler, conditionFail.Name)
 
-			Expect(reconciler.nodesInBatch).To(HaveKey(persist.Name))
-			Expect(reconciler.nodesInBatch).To(HaveKey(labelFail.Name))
-			Expect(reconciler.nodesInBatch).To(HaveKey(conditionFail.Name))
+			Expect(pendingNodes(reconciler)).To(HaveKey(persist.Name))
+			Expect(pendingNodes(reconciler)).To(HaveKey(labelFail.Name))
+			Expect(pendingNodes(reconciler)).To(HaveKey(conditionFail.Name))
 
 			removeGPULabel(ctx, labelFail)
 			markAlreadyValidated(ctx, conditionFail)
@@ -362,11 +362,11 @@ var _ = Describe("NodeValidationReconciler", func() {
 			reconciler := newNodeValidationTestSetup(ctx, nodeValidationTestCase{nodes: []*corev1.Node{node}})
 
 			reconcileNode(ctx, reconciler, node.Name)
-			Expect(reconciler.nodesInBatch).To(HaveKey(node.Name))
+			Expect(pendingNodes(reconciler)).To(HaveKey(node.Name))
 
 			Expect(k8sClient.Delete(ctx, node)).To(Succeed())
 			reconcileNode(ctx, reconciler, node.Name)
-			Expect(reconciler.nodesInBatch).NotTo(HaveKey(node.Name))
+			Expect(pendingNodes(reconciler)).NotTo(HaveKey(node.Name))
 
 			time.Sleep(nodeValidationBatchWait)
 			reconcileNode(ctx, reconciler, "flush-trigger")
@@ -381,8 +381,8 @@ var _ = Describe("NodeValidationReconciler", func() {
 			reconcileNode(ctx, reconciler, node1.Name)
 			reconcileNode(ctx, reconciler, node2.Name)
 
-			Expect(reconciler.nodesInBatch).To(HaveKey(node1.Name))
-			Expect(reconciler.nodesInBatch).To(HaveKey(node2.Name))
+			Expect(pendingNodes(reconciler)).To(HaveKey(node1.Name))
+			Expect(pendingNodes(reconciler)).To(HaveKey(node2.Name))
 
 			Expect(k8sClient.Delete(ctx, node2)).To(Succeed())
 			time.Sleep(nodeValidationBatchWait)
@@ -427,13 +427,13 @@ var _ = Describe("NodeValidationReconciler", func() {
 			failureBefore := counterValue(metrics.NewNodeValidationBatchesTotal.WithLabelValues(metrics.StatusFailure))
 
 			reconcileNodeExpectError(ctx, reconciler, "flush-trigger")
-			Expect(reconciler.nodesInBatch).To(HaveKey(node.Name))
+			Expect(pendingNodes(reconciler)).To(HaveKey(node.Name))
 
 			reconcileNodeExpectError(ctx, reconciler, "flush-trigger")
-			Expect(reconciler.nodesInBatch).To(HaveKey(node.Name))
+			Expect(pendingNodes(reconciler)).To(HaveKey(node.Name))
 
 			reconcileNode(ctx, reconciler, "flush-trigger")
-			Expect(reconciler.nodesInBatch).To(BeNil())
+			Expect(pendingNodes(reconciler)).To(BeNil())
 
 			var list v1alpha1.ValidationRequestList
 			Expect(k8sClient.List(ctx, &list)).To(Succeed())
@@ -489,12 +489,12 @@ var _ = Describe("NodeValidationReconciler", func() {
 			reconcileNodeExpectError(ctx, reconciler, "flush-trigger")
 			Expect(findValidationRequestForNodes(ctx, node.Name)).NotTo(BeNil())
 			Expect(nodeCondition(ctx, node.Name)).To(BeNil())
-			Expect(reconciler.nodesInBatch).To(HaveKey(node.Name))
+			Expect(pendingNodes(reconciler)).To(HaveKey(node.Name))
 
 			failPatchesPermanently = false
 			reconcileNode(ctx, reconciler, "flush-trigger")
 			Expect(nodeCondition(ctx, node.Name).Status).To(Equal(corev1.ConditionTrue))
-			Expect(reconciler.nodesInBatch).To(BeNil())
+			Expect(pendingNodes(reconciler)).To(BeNil())
 		})
 
 		It("uses the node batch defined in the ValidationRequest after encountering an AlreadyExists error", func() {
@@ -542,7 +542,251 @@ var _ = Describe("NodeValidationReconciler", func() {
 			Expect(nodeCondition(ctx, node2.Name).Status).To(Equal(corev1.ConditionTrue))
 		})
 	})
+
+	Context("grouping by label", func() {
+		rackA := batchKey{labeled: true, value: "rack-a"}
+		rackB := batchKey{labeled: true, value: "rack-b"}
+
+		It("creates one ValidationRequest per label value", func() {
+			a1, b1, a2 := newRackNode("a1-"+suffix, "rack-a"), newRackNode("b1-"+suffix, "rack-b"),
+				newRackNode("a2-"+suffix, "rack-a")
+			reconciler := newNodeValidationTestSetup(ctx, nodeValidationTestCase{
+				config: groupedNodeValidationConfig(),
+				nodes:  []*corev1.Node{a1, b1, a2},
+			})
+
+			Expect(reconcileNode(ctx, reconciler, a1.Name).RequeueAfter).To(BeNumerically(">", 0))
+			Expect(reconcileNode(ctx, reconciler, b1.Name).RequeueAfter).To(BeNumerically(">", 0),
+				"the first node of another label value should start its own batch")
+			Expect(reconcileNode(ctx, reconciler, a2.Name).RequeueAfter).To(BeZero())
+
+			expireBatches(reconciler)
+			reconcileNode(ctx, reconciler, "flush-trigger")
+
+			vrA := findValidationRequestForNodes(ctx, a1.Name, a2.Name)
+			Expect(vrA).NotTo(BeNil())
+			vrB := findValidationRequestForNodes(ctx, b1.Name)
+			Expect(vrB).NotTo(BeNil())
+			Expect(vrB.Name).NotTo(Equal(vrA.Name))
+			Expect(pendingNodes(reconciler)).To(BeNil())
+
+			for _, name := range []string{a1.Name, a2.Name, b1.Name} {
+				Expect(nodeCondition(ctx, name).Status).To(Equal(corev1.ConditionTrue))
+			}
+		})
+
+		It("never batches a node without the label with a labeled node", func() {
+			a1 := newRackNode("a1-"+suffix, "rack-a")
+			empty := newRackNode("empty-"+suffix, "")
+			missing1, missing2 := newEligibleNode("missing1-"+suffix), newEligibleNode("missing2-"+suffix)
+			reconciler := newNodeValidationTestSetup(ctx, nodeValidationTestCase{
+				config: groupedNodeValidationConfig(),
+				nodes:  []*corev1.Node{a1, empty, missing1, missing2},
+			})
+
+			for _, name := range []string{a1.Name, missing1.Name, empty.Name, missing2.Name} {
+				reconcileNode(ctx, reconciler, name)
+			}
+
+			Expect(reconciler.batches).To(HaveLen(3))
+			Expect(reconciler.batches[batchKey{}].nodes).To(Equal(map[string]bool{missing1.Name: true,
+				missing2.Name: true}))
+
+			expireBatches(reconciler)
+			reconcileNode(ctx, reconciler, "flush-trigger")
+
+			Expect(findValidationRequestForNodes(ctx, a1.Name)).NotTo(BeNil())
+			Expect(findValidationRequestForNodes(ctx, empty.Name)).NotTo(BeNil(),
+				"an empty label value is a value, not a missing label")
+			Expect(findValidationRequestForNodes(ctx, missing1.Name, missing2.Name)).NotTo(BeNil())
+		})
+
+		It("batches all label values together when groupByLabel is unset", func() {
+			a1, b1, missing := newRackNode("a1-"+suffix, "rack-a"), newRackNode("b1-"+suffix, "rack-b"),
+				newEligibleNode("missing-"+suffix)
+			reconciler := newNodeValidationTestSetup(ctx, nodeValidationTestCase{
+				nodes: []*corev1.Node{a1, b1, missing},
+			})
+
+			Expect(reconcileNode(ctx, reconciler, a1.Name).RequeueAfter).To(BeNumerically(">", 0))
+			Expect(reconcileNode(ctx, reconciler, b1.Name).RequeueAfter).To(BeZero())
+			Expect(reconcileNode(ctx, reconciler, missing.Name).RequeueAfter).To(BeZero())
+			Expect(reconciler.batches).To(HaveLen(1))
+
+			expireBatches(reconciler)
+			reconcileNode(ctx, reconciler, "flush-trigger")
+
+			Expect(findValidationRequestForNodes(ctx, a1.Name, b1.Name, missing.Name)).NotTo(BeNil())
+		})
+
+		It("flushes each group at the end of its own batch period", func() {
+			a1, b1 := newRackNode("a1-"+suffix, "rack-a"), newRackNode("b1-"+suffix, "rack-b")
+			reconciler := newNodeValidationTestSetup(ctx, nodeValidationTestCase{
+				config: groupedNodeValidationConfig(),
+				nodes:  []*corev1.Node{a1, b1},
+			})
+
+			reconcileNode(ctx, reconciler, a1.Name)
+			reconcileNode(ctx, reconciler, b1.Name)
+			bEndTime := reconciler.batches[rackB].endTime
+
+			expireBatch(reconciler, rackA)
+			reconcileNode(ctx, reconciler, "flush-trigger")
+
+			Expect(findValidationRequestForNodes(ctx, a1.Name)).NotTo(BeNil())
+			Expect(nodeCondition(ctx, a1.Name).Status).To(Equal(corev1.ConditionTrue))
+			Expect(findValidationRequestForNodes(ctx, b1.Name)).To(BeNil())
+			Expect(nodeCondition(ctx, b1.Name)).To(BeNil())
+			Expect(pendingNodes(reconciler)).To(Equal(map[string]bool{b1.Name: true}))
+			Expect(reconciler.batches[rackB].endTime).To(Equal(bEndTime),
+				"flushing another group must not change the batch period of this group")
+
+			expireBatch(reconciler, rackB)
+			reconcileNode(ctx, reconciler, "flush-trigger")
+
+			Expect(findValidationRequestForNodes(ctx, b1.Name)).NotTo(BeNil())
+			Expect(pendingNodes(reconciler)).To(BeNil())
+		})
+
+		It("moves a node to the batch of its new label value", func() {
+			a1, a2 := newRackNode("a1-"+suffix, "rack-a"), newRackNode("a2-"+suffix, "rack-a")
+			reconciler := newNodeValidationTestSetup(ctx, nodeValidationTestCase{
+				config: groupedNodeValidationConfig(),
+				nodes:  []*corev1.Node{a1, a2},
+			})
+
+			reconcileNode(ctx, reconciler, a1.Name)
+			reconcileNode(ctx, reconciler, a2.Name)
+
+			setNodeLabel(ctx, a2.Name, rackLabel, "rack-b")
+			Expect(reconcileNode(ctx, reconciler, a2.Name).RequeueAfter).To(BeNumerically(">", 0))
+			Expect(reconciler.batches[rackA].nodes).To(Equal(map[string]bool{a1.Name: true}))
+			Expect(reconciler.batches[rackB].nodes).To(Equal(map[string]bool{a2.Name: true}))
+
+			expireBatches(reconciler)
+			reconcileNode(ctx, reconciler, "flush-trigger")
+
+			Expect(findValidationRequestForNodes(ctx, a1.Name)).NotTo(BeNil())
+			Expect(findValidationRequestForNodes(ctx, a2.Name)).NotTo(BeNil())
+		})
+
+		It("drops a node from the batch at flush time if its label value changed", func() {
+			a1, a2 := newRackNode("a1-"+suffix, "rack-a"), newRackNode("a2-"+suffix, "rack-a")
+			reconciler := newNodeValidationTestSetup(ctx, nodeValidationTestCase{
+				config: groupedNodeValidationConfig(),
+				nodes:  []*corev1.Node{a1, a2},
+			})
+
+			reconcileNode(ctx, reconciler, a1.Name)
+			reconcileNode(ctx, reconciler, a2.Name)
+			setNodeLabel(ctx, a2.Name, rackLabel, "rack-b")
+
+			expireBatches(reconciler)
+			reconcileNode(ctx, reconciler, "flush-trigger")
+
+			Expect(findValidationRequestForNodes(ctx, a1.Name)).NotTo(BeNil())
+			Expect(nodeCondition(ctx, a2.Name)).To(BeNil())
+
+			Expect(reconcileNode(ctx, reconciler, a2.Name).RequeueAfter).To(BeNumerically(">", 0))
+			Expect(reconciler.batches[rackB].nodes).To(Equal(map[string]bool{a2.Name: true}))
+		})
+
+		It("flushes the other groups when the flush of one group fails", func() {
+			a1, b1 := newRackNode("a1-"+suffix, "rack-a"), newRackNode("b1-"+suffix, "rack-b")
+
+			failRackB := true
+
+			watchClient, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme.Scheme})
+			Expect(err).NotTo(HaveOccurred())
+			interceptedClient := interceptor.NewClient(watchClient, interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if vr, ok := obj.(*v1alpha1.ValidationRequest); ok && failRackB &&
+						slices.ContainsFunc(vr.Spec.Nodes, func(n v1alpha1.NodeSpec) bool { return n.Name == b1.Name }) {
+						return apierrors.NewInternalError(fmt.Errorf("injected create failure"))
+					}
+
+					return c.Create(ctx, obj, opts...)
+				},
+			})
+
+			reconciler, err := NewNodeValidationReconciler(interceptedClient, interceptedClient, scheme.Scheme,
+				groupedNodeValidationConfig())
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(interceptedClient.Create(ctx, a1)).To(Succeed())
+			Expect(interceptedClient.Create(ctx, b1)).To(Succeed())
+			DeferCleanup(func() { cleanupNodeValidationTest(ctx, []string{a1.Name, b1.Name}) })
+
+			// Rack B starts first, so its failed flush runs before the flush of rack A.
+			reconcileNode(ctx, reconciler, b1.Name)
+			reconcileNode(ctx, reconciler, a1.Name)
+			expireBatches(reconciler)
+
+			reconcileNodeExpectError(ctx, reconciler, "flush-trigger")
+			Expect(findValidationRequestForNodes(ctx, a1.Name)).NotTo(BeNil())
+			Expect(nodeCondition(ctx, a1.Name).Status).To(Equal(corev1.ConditionTrue))
+			Expect(pendingNodes(reconciler)).To(Equal(map[string]bool{b1.Name: true}))
+
+			failRackB = false
+			reconcileNode(ctx, reconciler, "flush-trigger")
+			Expect(findValidationRequestForNodes(ctx, b1.Name)).NotTo(BeNil())
+			Expect(pendingNodes(reconciler)).To(BeNil())
+		})
+	})
 })
+
+const rackLabel = "cloud.google.com/gce-topology-subblock"
+
+func groupedNodeValidationConfig() *config.Config {
+	cfg := defaultNodeValidationConfig()
+	cfg.Validation.Spec.NewNodeValidation.GroupByLabel = rackLabel
+
+	return cfg
+}
+
+func newRackNode(name, rack string) *corev1.Node {
+	node := newEligibleNode(name)
+	node.Labels[rackLabel] = rack
+
+	return node
+}
+
+func setNodeLabel(ctx context.Context, name, key, value string) {
+	var current corev1.Node
+	Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name}, &current)).To(Succeed())
+	current.Labels[key] = value
+	Expect(k8sClient.Update(ctx, &current)).To(Succeed())
+}
+
+// pendingNodes returns the nodes of every pending batch, or nil if no batch is pending.
+func pendingNodes(r *NodeValidationReconciler) map[string]bool {
+	var nodes map[string]bool
+
+	for _, batch := range r.batches {
+		for name := range batch.nodes {
+			if nodes == nil {
+				nodes = make(map[string]bool)
+			}
+
+			nodes[name] = true
+		}
+	}
+
+	return nodes
+}
+
+// expireBatch moves the end of the batch period into the past, so that the next reconcile flushes the batch. It keeps
+// the end times of different batches distinct.
+func expireBatch(r *NodeValidationReconciler, key batchKey) {
+	Expect(r.batches).To(HaveKey(key))
+	r.batches[key].endTime = r.batches[key].endTime.Add(-time.Hour)
+}
+
+func expireBatches(r *NodeValidationReconciler) {
+	for key := range r.batches {
+		expireBatch(r, key)
+	}
+}
 
 func newEligibleNode(name string) *corev1.Node {
 	return &corev1.Node{

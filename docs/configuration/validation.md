@@ -116,6 +116,17 @@ This configuration batches nodes over a 10-minute period. Each node in the batch
 
 A node that already has the NewNodeValidationRequested condition is not eligible. This rule prevents the inclusion of the same node in multiple batches. The result is a ValidationRequest with newNodeTests that targets all nodes in the batch.
 
+To keep the nodes of different racks in different ValidationRequests, set groupByLabel to a node label that identifies the rack. For example, on GKE the `cloud.google.com/gce-topology-subblock` label identifies an NVL72 NVLink domain:
+
+```yaml
+lifecycle-manager:
+  config:
+    newNodeValidation:
+      groupByLabel: cloud.google.com/gce-topology-subblock
+```
+
+With this setting, a slow or failed node in one rack does not delay the release of the nodes in a different rack.
+
 ## Enabling Post-Remediation Validation
 
 You can enable fault-quarantine to create ValidationRequests automatically when a node has an unquarantine event. This ValidationRequest includes the tests from each health event of the node's quarantine session that required validation. The tests come from validation.ruleSets, which map a HealthEvent to a list of tests for the ValidationRequest. To enable post-remediation validation, set fault-quarantine.validation.enabled to true.
@@ -356,6 +367,7 @@ status:
 | criteria | []CriteriaSpec | A set of CEL expressions that the controller evaluates against each node to find whether it needs new node validation. All expressions must evaluate to true, and the condition check above must also pass. The CEL environment contains the node under validation (`node`) and its node-local ResourceSlices (`resourceSlices`), the same as readinessCriteria |
 | newNodeTests | []string | The list of tests to run for new nodes. When the controller creates a ValidationRequest for a new node, these tests take precedence over defaultTests |
 | batchPeriodSeconds | int64 | The period in which the controller collects eligible new nodes, before it creates ValidationRequests for them as a batch. Applies only to new node validation |
+| groupByLabel | string | Optional. A node label key. If you set it, the controller keeps a separate batch for each value of this label. Each batch has its own batchPeriodSeconds period and its own ValidationRequest. Nodes without the label go into one separate batch. If you do not set it, all eligible nodes share one batch |
 
 ### lifecycle-manager.config.schedulingGate
 
