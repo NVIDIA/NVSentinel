@@ -3,7 +3,7 @@
   "@id": "https://github.com/NVIDIA/NVSentinel/.openvex.json",
   "author": "NVIDIA NVSentinel maintainers",
   "role": "Document Creator",
-  "timestamp": "2026-12-15T06:46:51Z",
+  "timestamp": "2026-12-15T08:42:08Z",
   "version": 7,
   "statements": [
     {
@@ -66,6 +66,33 @@
       "impact_statement": "The vulnerable code is in the genrb tool of icu-devtools, not in the ICU libraries."
     },
     {
+      "vulnerability": {"name": "CVE-2026-102010"},
+      "timestamp": "2026-12-15T08:42:08Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libstdc%2B%2B-13-dev@13.3.0-6ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-13"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libstdc%2B%2B-13-dev@13.3.0-6ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-13"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The package contains the affected GNU PBDS binary heap header. Neither supplied NCCL benchmark uses its erase_if template or compiles code with that header at runtime."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-102010"},
+      "timestamp": "2026-12-15T08:42:08Z",
+      "products": [
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/gcc-14-base@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libatomic1@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libgcc-s1@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libstdc%2B%2B6@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}]},
+        {"@id": "pkg:oci/gpu-reset", "subcomponents": [{"@id": "pkg:deb/ubuntu/gcc-14-base@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libgcc-s1@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libstdc%2B%2B6@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}]},
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/gcc-16-base@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libgcc-s1@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libstdc%2B%2B6@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}]},
+        {"@id": "pkg:oci/metadata-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/gcc-12-base@12.3.0-1ubuntu1~22.04.3?arch=amd64&distro=ubuntu-22.04&upstream=gcc-12"}, {"@id": "pkg:deb/ubuntu/libgcc-s1@12.3.0-1ubuntu1~22.04.3?arch=amd64&distro=ubuntu-22.04&upstream=gcc-12"}, {"@id": "pkg:deb/ubuntu/libstdc%2B%2B6@12.3.0-1ubuntu1~22.04.3?arch=amd64&distro=ubuntu-22.04&upstream=gcc-12"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/gcc-14-base@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libatomic1@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libgcc-s1@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libstdc%2B%2B6@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/cpp-13-x86-64-linux-gnu@13.3.0-6ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/cpp-13@13.3.0-6ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/g%2B%2B-13-x86-64-linux-gnu@13.3.0-6ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/g%2B%2B-13@13.3.0-6ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/gcc-13-base@13.3.0-6ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/gcc-13-x86-64-linux-gnu@13.3.0-6ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/gcc-13@13.3.0-6ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04"}, {"@id": "pkg:deb/ubuntu/gcc-14-base@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libasan8@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libatomic1@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libcc1-0@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libgcc-13-dev@13.3.0-6ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/libgcc-s1@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libgfortran5@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libgomp1@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libhwasan0@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libitm1@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/liblsan0@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libquadmath0@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libstdc%2B%2B6@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libtsan2@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libubsan1@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/cpp-13-x86-64-linux-gnu@13.3.0-6ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/cpp-13@13.3.0-6ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/g%2B%2B-13-x86-64-linux-gnu@13.3.0-6ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/g%2B%2B-13@13.3.0-6ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/gcc-13-base@13.3.0-6ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/gcc-13-x86-64-linux-gnu@13.3.0-6ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/gcc-13@13.3.0-6ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04"}, {"@id": "pkg:deb/ubuntu/gcc-14-base@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libasan8@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libatomic1@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libcc1-0@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libgcc-13-dev@13.3.0-6ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/libgcc-s1@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libgfortran5@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libgomp1@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libhwasan0@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libitm1@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/liblsan0@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libquadmath0@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libstdc%2B%2B6@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libtsan2@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libubsan1@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The affected erase_if template is in the GNU PBDS binary heap header. These packages do not contain that header or provide the affected function as a runtime library symbol."
+    },
+    {
       "vulnerability": {"name": "CVE-2026-102633"},
       "timestamp": "2026-12-04T09:23:22Z",
       "products": [
@@ -115,8 +142,9 @@
     },
     {
       "vulnerability": {"name": "CVE-2026-107493"},
-      "timestamp": "2026-12-15T06:24:01Z",
+      "timestamp": "2026-12-15T08:38:44Z",
       "products": [
+        {"@id": "pkg:oci/file-server-cleanup", "subcomponents": [{"@id": "pkg:apk/alpine/libcrypto3@3.5.9-r0?arch=x86_64&distro=alpine-3.24.4&upstream=openssl"}, {"@id": "pkg:apk/alpine/libssl3@3.5.9-r0?arch=x86_64&distro=alpine-3.24.4&upstream=openssl"}]},
         {"@id": "pkg:oci/syslog-health-monitor", "subcomponents": [{"@id": "pkg:deb/debian/libssl3t64@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8&upstream=openssl"}, {"@id": "pkg:deb/debian/openssl-provider-legacy@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8&upstream=openssl"}, {"@id": "pkg:deb/debian/openssl@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8"}]},
         {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.0.13-0ubuntu3.16?arch=amd64&distro=ubuntu-24.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.0.13-0ubuntu3.16?arch=amd64&distro=ubuntu-24.04"}]},
         {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.0.13-0ubuntu3.16?arch=amd64&distro=ubuntu-24.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.0.13-0ubuntu3.16?arch=amd64&distro=ubuntu-24.04"}]}
@@ -129,6 +157,7 @@
       "vulnerability": {"name": "CVE-2026-107494"},
       "timestamp": "2026-12-07T11:03:47Z",
       "products": [
+        {"@id": "pkg:oci/file-server-cleanup", "subcomponents": [{"@id": "pkg:apk/alpine/libcrypto3@3.5.9-r0?arch=x86_64&distro=alpine-3.24.4&upstream=openssl"}, {"@id": "pkg:apk/alpine/libssl3@3.5.9-r0?arch=x86_64&distro=alpine-3.24.4&upstream=openssl"}]},
         {"@id": "pkg:oci/syslog-health-monitor", "subcomponents": [{"@id": "pkg:deb/debian/libssl3t64@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8&upstream=openssl"}, {"@id": "pkg:deb/debian/openssl-provider-legacy@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8&upstream=openssl"}, {"@id": "pkg:deb/debian/openssl@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8"}]}
       ],
       "status": "not_affected",
@@ -137,8 +166,9 @@
     },
     {
       "vulnerability": {"name": "CVE-2026-107496"},
-      "timestamp": "2026-12-15T06:24:01Z",
+      "timestamp": "2026-12-15T08:38:44Z",
       "products": [
+        {"@id": "pkg:oci/file-server-cleanup", "subcomponents": [{"@id": "pkg:apk/alpine/libcrypto3@3.5.9-r0?arch=x86_64&distro=alpine-3.24.4&upstream=openssl"}, {"@id": "pkg:apk/alpine/libssl3@3.5.9-r0?arch=x86_64&distro=alpine-3.24.4&upstream=openssl"}]},
         {"@id": "pkg:oci/syslog-health-monitor", "subcomponents": [{"@id": "pkg:deb/debian/libssl3t64@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8&upstream=openssl"}, {"@id": "pkg:deb/debian/openssl-provider-legacy@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8&upstream=openssl"}, {"@id": "pkg:deb/debian/openssl@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8"}]},
         {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.0.13-0ubuntu3.16?arch=amd64&distro=ubuntu-24.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.0.13-0ubuntu3.16?arch=amd64&distro=ubuntu-24.04"}]},
         {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.0.13-0ubuntu3.16?arch=amd64&distro=ubuntu-24.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.0.13-0ubuntu3.16?arch=amd64&distro=ubuntu-24.04"}]}
@@ -353,8 +383,9 @@
     },
     {
       "vulnerability": {"name": "CVE-2026-121482"},
-      "timestamp": "2026-12-15T06:24:01Z",
+      "timestamp": "2026-12-15T08:38:44Z",
       "products": [
+        {"@id": "pkg:oci/file-server-cleanup", "subcomponents": [{"@id": "pkg:apk/alpine/libcrypto3@3.5.9-r0?arch=x86_64&distro=alpine-3.24.4&upstream=openssl"}, {"@id": "pkg:apk/alpine/libssl3@3.5.9-r0?arch=x86_64&distro=alpine-3.24.4&upstream=openssl"}]},
         {"@id": "pkg:oci/syslog-health-monitor", "subcomponents": [{"@id": "pkg:deb/debian/libssl3t64@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8&upstream=openssl"}, {"@id": "pkg:deb/debian/openssl-provider-legacy@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8&upstream=openssl"}, {"@id": "pkg:deb/debian/openssl@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8"}]},
         {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.0.13-0ubuntu3.16?arch=amd64&distro=ubuntu-24.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.0.13-0ubuntu3.16?arch=amd64&distro=ubuntu-24.04"}]},
         {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.0.13-0ubuntu3.16?arch=amd64&distro=ubuntu-24.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.0.13-0ubuntu3.16?arch=amd64&distro=ubuntu-24.04"}]}
@@ -367,6 +398,7 @@
       "vulnerability": {"name": "CVE-2026-124709"},
       "timestamp": "2026-12-07T11:03:47Z",
       "products": [
+        {"@id": "pkg:oci/file-server-cleanup", "subcomponents": [{"@id": "pkg:apk/alpine/libcrypto3@3.5.9-r0?arch=x86_64&distro=alpine-3.24.4&upstream=openssl"}, {"@id": "pkg:apk/alpine/libssl3@3.5.9-r0?arch=x86_64&distro=alpine-3.24.4&upstream=openssl"}]},
         {"@id": "pkg:oci/syslog-health-monitor", "subcomponents": [{"@id": "pkg:deb/debian/libssl3t64@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8&upstream=openssl"}, {"@id": "pkg:deb/debian/openssl-provider-legacy@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8&upstream=openssl"}, {"@id": "pkg:deb/debian/openssl@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8"}]}
       ],
       "status": "not_affected",
@@ -400,6 +432,16 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "libexpat is loaded because python3.12 links it, but the NCCL check parses no XML: none of its Python processes imports xml, pyexpat, plistlib or xmlrpc. libexpat1-dev holds only the headers and the static library for building against libexpat, and the NCCL check builds nothing. libexpat is in the PyTorch base image. Only Python, vim, git and cuda-gdb link it, and nccl-loopback runs none of them."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-140044"},
+      "timestamp": "2026-12-07T11:03:47Z",
+      "products": [
+        {"@id": "pkg:oci/file-server-cleanup", "subcomponents": [{"@id": "pkg:apk/alpine/busybox-binsh@1.37.0-r31?arch=x86_64&distro=alpine-3.24.4&upstream=busybox"}, {"@id": "pkg:apk/alpine/busybox@1.37.0-r31?arch=x86_64&distro=alpine-3.24.4"}, {"@id": "pkg:apk/alpine/ssl_client@1.37.0-r31?arch=x86_64&distro=alpine-3.24.4&upstream=busybox"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The advisory is about the OpenRC service of BusyBox httpd in busybox-extras-openrc, which the image does not install."
     },
     {
       "vulnerability": {"name": "CVE-2026-141595"},
@@ -488,6 +530,16 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The PyTorch base image includes libsndfile, but neither NCCL check reads audio files or calls libsndfile."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-4738"},
+      "timestamp": "2026-12-07T11:03:47Z",
+      "products": [
+        {"@id": "pkg:oci/file-server-cleanup", "subcomponents": [{"@id": "pkg:apk/alpine/zlib@1.3.2-r1?arch=x86_64&distro=alpine-3.24.4"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The advisory is about the infback9 code of GDAL. zlib does not build it: libz.so does not export inflateBack9."
     },
     {
       "vulnerability": {"name": "CVE-2026-48959"},
@@ -672,8 +724,9 @@
     },
     {
       "vulnerability": {"name": "CVE-2026-84786"},
-      "timestamp": "2026-12-15T06:24:01Z",
+      "timestamp": "2026-12-15T08:38:44Z",
       "products": [
+        {"@id": "pkg:oci/file-server-cleanup", "subcomponents": [{"@id": "pkg:apk/alpine/libcrypto3@3.5.9-r0?arch=x86_64&distro=alpine-3.24.4&upstream=openssl"}, {"@id": "pkg:apk/alpine/libssl3@3.5.9-r0?arch=x86_64&distro=alpine-3.24.4&upstream=openssl"}]},
         {"@id": "pkg:oci/syslog-health-monitor", "subcomponents": [{"@id": "pkg:deb/debian/libssl3t64@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8&upstream=openssl"}, {"@id": "pkg:deb/debian/openssl-provider-legacy@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8&upstream=openssl"}, {"@id": "pkg:deb/debian/openssl@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8"}]},
         {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.0.13-0ubuntu3.16?arch=amd64&distro=ubuntu-24.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.0.13-0ubuntu3.16?arch=amd64&distro=ubuntu-24.04"}]},
         {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.0.13-0ubuntu3.16?arch=amd64&distro=ubuntu-24.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.0.13-0ubuntu3.16?arch=amd64&distro=ubuntu-24.04"}]}
@@ -710,6 +763,7 @@
       "vulnerability": {"name": "CVE-2026-88823"},
       "timestamp": "2026-12-07T11:03:47Z",
       "products": [
+        {"@id": "pkg:oci/file-server-cleanup", "subcomponents": [{"@id": "pkg:apk/alpine/libcrypto3@3.5.9-r0?arch=x86_64&distro=alpine-3.24.4&upstream=openssl"}, {"@id": "pkg:apk/alpine/libssl3@3.5.9-r0?arch=x86_64&distro=alpine-3.24.4&upstream=openssl"}]},
         {"@id": "pkg:oci/syslog-health-monitor", "subcomponents": [{"@id": "pkg:deb/debian/libssl3t64@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8&upstream=openssl"}, {"@id": "pkg:deb/debian/openssl-provider-legacy@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8&upstream=openssl"}, {"@id": "pkg:deb/debian/openssl@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8"}]}
       ],
       "status": "not_affected",
@@ -767,6 +821,7 @@
       "vulnerability": {"name": "CVE-2026-95691"},
       "timestamp": "2026-12-07T11:03:47Z",
       "products": [
+        {"@id": "pkg:oci/file-server-cleanup", "subcomponents": [{"@id": "pkg:apk/alpine/libcrypto3@3.5.9-r0?arch=x86_64&distro=alpine-3.24.4&upstream=openssl"}, {"@id": "pkg:apk/alpine/libssl3@3.5.9-r0?arch=x86_64&distro=alpine-3.24.4&upstream=openssl"}]},
         {"@id": "pkg:oci/syslog-health-monitor", "subcomponents": [{"@id": "pkg:deb/debian/libssl3t64@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8&upstream=openssl"}, {"@id": "pkg:deb/debian/openssl-provider-legacy@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8&upstream=openssl"}, {"@id": "pkg:deb/debian/openssl@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8"}]}
       ],
       "status": "not_affected",
@@ -777,6 +832,7 @@
       "vulnerability": {"name": "CVE-2026-95692"},
       "timestamp": "2026-12-07T11:03:47Z",
       "products": [
+        {"@id": "pkg:oci/file-server-cleanup", "subcomponents": [{"@id": "pkg:apk/alpine/libcrypto3@3.5.9-r0?arch=x86_64&distro=alpine-3.24.4&upstream=openssl"}, {"@id": "pkg:apk/alpine/libssl3@3.5.9-r0?arch=x86_64&distro=alpine-3.24.4&upstream=openssl"}]},
         {"@id": "pkg:oci/syslog-health-monitor", "subcomponents": [{"@id": "pkg:deb/debian/libssl3t64@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8&upstream=openssl"}, {"@id": "pkg:deb/debian/openssl-provider-legacy@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8&upstream=openssl"}, {"@id": "pkg:deb/debian/openssl@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8"}]}
       ],
       "status": "not_affected",
