@@ -71,7 +71,7 @@ With Xid detection off (the default), the monitor drops every Xid result: it pub
 
 ### How Xids Are Read
 
-- **One window per poll.** Every poll, NVHV reads the Xid lines logged since the end of the last window. Each line falls in exactly one window, so NVHV reads it once. The same Xid logged again in a later window is a new health event.
+- **One window per poll.** Every poll, NVHV reads the Xid lines logged since the end of the last window. Windows do not overlap. The same Xid logged again in a later window is a new health event.
 - **Windows of at most 30 minutes.** After a long outage, the monitor reads the backlog oldest first, 30 minutes per poll. With Xid detection off, it skips a backlog older than 30 minutes, because it drops the Xid results anyway.
 - **Identical lines are grouped.** NVHV groups identical lines of one window into one event. Thus, 50 identical lines in one window give one health event.
 - **Line order is kept.** The monitor publishes the health events of one window in the order of their lines.
@@ -146,7 +146,7 @@ syslog-health-monitor:
 
 - `enabledChecks` replaces all the checks of the syslog health monitor, so keep every other check that you enabled, such as `SysLogsNICDriverError`.
 - If `SysLogsXIDError` stays enabled, both monitors report every Xid, under `SysLogsXIDError` and `NVHVXIDError`, and either one can start remediation.
-- The monitor publishes no Xid twice: its Xid window is already current, because it moves while Xid detection is off.
+- The monitor does not publish the Xids that the syslog health monitor already reported: its Xid window is already current, because it moves while Xid detection is off.
 - The `SysLogsXIDError` node conditions, and the nodes that the syslog health monitor quarantined for an Xid, stay. No healthy event comes under that check name anymore.
 - NVHV is not supported on Kata nodes. On a cluster of Kata nodes, keep `SysLogsXIDError`, and leave Xid detection off.
 
@@ -213,6 +213,7 @@ Before you enable the module, read [Known Limitations](#known-limitations).
   - the Xids logged before the monitor first started on the node, or before an upgrade from an earlier NVSentinel release: the monitor then starts at the end of the journal.
   - after a reboot, the Xids logged more than 2 hours before the monitor started.
   - after the state file becomes unreadable: the monitor starts at the end of the journal, as on a first start.
+  - the Xids of a batch that Platform Connectors rejects for good, for example an invalid batch: the monitor does not send it again.
 
 ## Key Features
 
@@ -220,9 +221,9 @@ Before you enable the module, read [Known Limitations](#known-limitations).
 
 Fault events name the affected GPU by its UUID (`GPU_UUID`) and PCI address (`PCI`), when NVHV reports them. Thus, you can tell which GPU of the node has the fault.
 
-### No Missed Xids Across Restarts
+### Xids Logged During a Restart Are Reported
 
-After a monitor restart or upgrade, the monitor reports the Xids that were logged while it was down. It does not report an Xid twice. Xids logged before the monitor first started on the node are not reported.
+After a monitor restart or upgrade, the monitor reports the Xids that were logged while it was down. A window whose health events were not all delivered is read again, so an Xid can be reported twice, for example after the monitor stops between publishing and saving its position. For the Xids that are not reported, see [Known Limitations](#known-limitations).
 
 ### Outages Are Visible
 
