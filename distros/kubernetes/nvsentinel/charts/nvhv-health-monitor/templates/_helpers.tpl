@@ -257,6 +257,33 @@ admin-access GPU claim. Fails the render otherwise.
 {{- end -}}
 
 {{/*
+Whether xid.enabled is on. Fails unless it is true or false: a string such as
+"false" would count as on and run the monitor as root.
+*/}}
+{{- define "nvhv-health-monitor.xidEnabled" -}}
+{{- $enabled := (.Values.xid | default dict).enabled | default false -}}
+{{- if not (kindIs "bool" $enabled) -}}
+{{- fail (printf "xid.enabled must be a boolean (true or false), got %s %#v" (kindOf $enabled) $enabled) -}}
+{{- end -}}
+{{- if $enabled -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+Directory of global.metadataPath, mounted with Xid on. The directory is
+mounted, not the file, because the file is replaced when it changes. Fails
+unless the path is absolute and not directly under "/": an empty path would
+mount ".", and "/file" would mount the whole host filesystem.
+*/}}
+{{- define "nvhv-health-monitor.metadataDir" -}}
+{{- $path := (.Values.global | default dict).metadataPath | default "" -}}
+{{- $dir := dir $path -}}
+{{- if or (not (hasPrefix "/" $path)) (eq $dir "/") -}}
+{{- fail (printf "global.metadataPath must be an absolute file path below the root directory when xid.enabled is true, got %q" $path) -}}
+{{- end -}}
+{{- $dir -}}
+{{- end -}}
+
+{{/*
 Secret with the CA of the deployment platform connector in ca.crt: the Secret
 that cert-manager writes, or the user's Secret when
 global.platformConnectorDeployment.tls.certProvider is user-supplied. A copy of
