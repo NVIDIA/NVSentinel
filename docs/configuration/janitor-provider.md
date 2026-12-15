@@ -78,15 +78,83 @@ janitor-provider:
     enabled: true
     audiences:
       - "nvsentinel-csp-provider"
+    allowedUsernames: []
+  janitorServiceAccountName: "janitor"
 ```
 
 ### enabled
 
-When `true`, the Janitor Provider validates the ServiceAccount token that the Janitor sends on every gRPC call.
+When `true`, the Janitor Provider validates the ServiceAccount token that the Janitor sends on every gRPC call, and only accepts calls from the allowed ServiceAccounts (see [allowedUsernames](#allowedusernames)).
 
 ### audiences
 
-List of accepted token audiences. This list must include the value of `janitor.config.cspProvider.auth.audience`.
+The token audience. It must be exactly one value, and it must equal `janitor.config.cspProvider.auth.audience`. The provider requires the API server to confirm the audience in its TokenReview response.
+
+The chart refuses to render with no audience, more than one, or a blank one. An empty list would otherwise leave authentication off, and more than one audience stops the provider from starting.
+
+A valid token for this audience does not authorize a caller. Any pod can project a token for any audience through its own pod spec, so the audience says which service a token is for, not which workload holds it. The allowed ServiceAccounts decide who may call.
+
+### allowedUsernames
+
+Additional callers allowed to use the service, as canonical Kubernetes usernames: `system:serviceaccount:<namespace>:<name>`. The Janitor controller is always allowed, so list only a Janitor that this chart does not ship. The default is an empty list.
+
+Each entry must match the username that TokenReview reports exactly. The chart refuses an entry that is not canonical, such as one with a capital letter or stray whitespace, because an entry that does not match exactly can never equal a real username. It also refuses an entry that names a `default` ServiceAccount, because every pod in that namespace that does not name a ServiceAccount runs as it. Every entry lets that ServiceAccount reboot and terminate any node, so add as few as possible.
+
+### janitorServiceAccountName
+
+The name of the ServiceAccount the Janitor controller runs as, in the release namespace. The chart allows `system:serviceaccount:<release namespace>:<janitorServiceAccountName>`, so a release installed into any namespace allows the right identity. The default is `janitor`.
+
+This must match the Janitor chart: `janitor.serviceAccount.name` when you set it, otherwise the name that chart generates, which is `janitor` unless `janitor.fullnameOverride` changes it. The provider rejects every call from any other identity. To keep a mismatch from stopping reboots and terminations, the chart refuses to render when the two disagree, and the error names the value to set. Listing the Janitor's username in [allowedUsernames](#allowedusernames) also satisfies the check.
+
+The chart refuses to render when this is `default`, which would allow every pod in the namespace that does not name a ServiceAccount.
+
+### Network access
+
+The service-port NetworkPolicy admits only the Janitor's pods, which carry the `app.kubernetes.io/component: janitor` label and the release's `app.kubernetes.io/instance` label, in the same namespace. A pod in another namespace cannot reach the port. The Janitor chart sets the component label whatever `janitor.nameOverride` is. NetworkPolicy is enforced only when your CNI supports it, so the ServiceAccount allowlist is the control that does not depend on the network.
+
+#### A Janitor outside this release
+
+The chart derives the allowed Janitor and the NetworkPolicy from its own release namespace. When the Janitor runs somewhere else, neither matches it and every call fails. This is the case when the Janitor Provider is in a different namespace from the Janitor, which is why you change `janitor.config.cspProviderHost`, or when a Janitor that this chart does not ship calls the provider. Two settings let it through:
+
+1. List the Janitor's real username in `allowedUsernames`. Use the namespace and ServiceAccount the Janitor runs as, not the provider's:
+
+   ```yaml
+   janitor-provider:
+     auth:
+       allowedUsernames:
+         - system:serviceaccount:<janitor namespace>:<janitor ServiceAccount>
+   ```
+
+   The derived entry stays on the list. It allows a ServiceAccount named `janitorServiceAccountName` in the provider's own namespace, which matters only if one exists there.
+
+2. Admit the Janitor's pods with your own NetworkPolicy in the provider's namespace. NetworkPolicies add up, so this widens access without changing the chart's policy:
+
+   ```yaml
+   apiVersion: networking.k8s.io/v1
+   kind: NetworkPolicy
+   metadata:
+     name: allow-janitor-to-janitor-provider
+     namespace: <provider namespace>
+   spec:
+     podSelector:
+       matchLabels:
+         app.kubernetes.io/name: janitor-provider
+     policyTypes:
+       - Ingress
+     ingress:
+       - from:
+           - namespaceSelector:
+               matchLabels:
+                 kubernetes.io/metadata.name: <janitor namespace>
+             podSelector:
+               matchLabels:
+                 app.kubernetes.io/component: janitor
+         ports:
+           - port: 50051
+             protocol: TCP
+   ```
+
+   Change the pod labels if that Janitor is not the one from the Janitor chart, and the port if you changed `service.port`.
 
 ## Cloud Provider Selection
 

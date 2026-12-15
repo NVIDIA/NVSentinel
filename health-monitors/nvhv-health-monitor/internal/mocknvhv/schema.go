@@ -19,7 +19,8 @@ import (
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
-	_ "google.golang.org/protobuf/types/known/structpb" // registers google/protobuf/struct.proto, which the schema imports
+	_ "google.golang.org/protobuf/types/known/structpb"    // registers google/protobuf/struct.proto, which the schema imports
+	_ "google.golang.org/protobuf/types/known/timestamppb" // registers google/protobuf/timestamp.proto, which the schema imports
 )
 
 // Package and service names of the schema the mock serves.
@@ -41,7 +42,6 @@ func FileDescriptorProto() *descriptorpb.FileDescriptorProto {
 	const (
 		str  = descriptorpb.FieldDescriptorProto_TYPE_STRING
 		bl   = descriptorpb.FieldDescriptorProto_TYPE_BOOL
-		i64  = descriptorpb.FieldDescriptorProto_TYPE_INT64
 		msg  = descriptorpb.FieldDescriptorProto_TYPE_MESSAGE
 		enum = descriptorpb.FieldDescriptorProto_TYPE_ENUM
 
@@ -79,6 +79,12 @@ func FileDescriptorProto() *descriptorpb.FileDescriptorProto {
 		return e
 	}
 
+	timestamp := func(f *descriptorpb.FieldDescriptorProto) *descriptorpb.FieldDescriptorProto {
+		f.TypeName = proto.String(".google.protobuf.Timestamp")
+
+		return f
+	}
+
 	observed := field("observed_values", 16, msg, many, "CheckVerdict.ObservedValuesEntry")
 
 	value := field("value", 2, msg, one, "")
@@ -88,7 +94,7 @@ func FileDescriptorProto() *descriptorpb.FileDescriptorProto {
 		Name:       proto.String("health/v1/verdict.proto"),
 		Package:    proto.String(Package),
 		Syntax:     proto.String("proto3"),
-		Dependency: []string{"google/protobuf/struct.proto"},
+		Dependency: []string{"google/protobuf/struct.proto", "google/protobuf/timestamp.proto"},
 		EnumType: []*descriptorpb.EnumDescriptorProto{
 			enumOf("Severity", "SEVERITY_UNSPECIFIED", "PASS", "INFO", "WARNING", "UNKNOWN", "CRITICAL"),
 			enumOf("Category", "gpu", "nvlink", "pcie", "infiniband", "storage", "node", "xid", "cpu"),
@@ -98,8 +104,12 @@ func FileDescriptorProto() *descriptorpb.FileDescriptorProto {
 			{
 				Name: proto.String("EvaluateRequest"),
 				Field: []*descriptorpb.FieldDescriptorProto{
-					optional(field("xid_from", 4, i64, one, ""), 0),
-					optional(field("xid_to", 5, i64, one, ""), 1),
+					optional(timestamp(field("xid_from", 6, msg, one, "")), 0),
+					optional(timestamp(field("xid_to", 7, msg, one, "")), 1),
+				},
+				// 4 and 5 were xid_from and xid_to as int64 Unix seconds.
+				ReservedRange: []*descriptorpb.DescriptorProto_ReservedRange{
+					{Start: proto.Int32(4), End: proto.Int32(6)},
 				},
 				OneofDecl: []*descriptorpb.OneofDescriptorProto{
 					{Name: proto.String("_xid_from")},
@@ -155,13 +165,15 @@ func FileDescriptorProto() *descriptorpb.FileDescriptorProto {
 func files(fdp *descriptorpb.FileDescriptorProto) *protoregistry.Files {
 	f := &protoregistry.Files{}
 
-	structFile, err := protoregistry.GlobalFiles.FindFileByPath("google/protobuf/struct.proto")
-	if err != nil {
-		panic(err)
-	}
+	for _, path := range []string{"google/protobuf/struct.proto", "google/protobuf/timestamp.proto"} {
+		known, err := protoregistry.GlobalFiles.FindFileByPath(path)
+		if err != nil {
+			panic(err)
+		}
 
-	if err := f.RegisterFile(structFile); err != nil {
-		panic(err)
+		if err := f.RegisterFile(known); err != nil {
+			panic(err)
+		}
 	}
 
 	fd, err := protodesc.NewFile(fdp, f)

@@ -154,7 +154,7 @@ func TestBuildConnectors_SinkSettings(t *testing.T) {
 // TestBuildConnectors_InvalidKubernetesStoreSettings_ReturnsError: Kubernetes
 // mode runs without a database, so the Kubernetes store connector next to a
 // database store connector is refused before either connects. The connector
-// needs its retry count and copy idle time.
+// needs its retry count and copy idle time, and refuses a negative retry window.
 func TestBuildConnectors_InvalidKubernetesStoreSettings_ReturnsError(t *testing.T) {
 	const kubernetesStore = "enableKubernetesStorePlatformConnector"
 
@@ -182,6 +182,14 @@ func TestBuildConnectors_InvalidKubernetesStoreSettings_ReturnsError(t *testing.
 			name:    "no copy idle time",
 			raw:     map[string]any{kubernetesStore: "true", "StoreConnectorMaxRetries": json.Number("3")},
 			wantErr: "KubernetesStoreCopyIdleTime",
+		},
+		{
+			name: "a negative retry window",
+			raw: map[string]any{
+				kubernetesStore: "true", "StoreConnectorMaxRetries": json.Number("3"),
+				"KubernetesStoreCopyIdleTime": "10m", "StoreConnectorRetryWindow": "-1s",
+			},
+			wantErr: "StoreConnectorRetryWindow must not be negative",
 		},
 	}
 

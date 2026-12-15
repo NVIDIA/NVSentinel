@@ -26,6 +26,20 @@ const (
 	labelCheckName = "check_name"
 	labelFatal     = "is_fatal"
 	labelHealthy   = "is_healthy"
+	labelReason    = "reason"
+)
+
+// Reasons of XidProcessingErrors.
+const (
+	// ReasonEventsUnreadable: a result's observed events could not be read.
+	ReasonEventsUnreadable = "events_unreadable"
+	// ReasonInsufficientData: a CRITICAL or WARNING Xid result has no Xid lines to
+	// build its events from, so its fault is not sent.
+	ReasonInsufficientData = "insufficient_data"
+	// ReasonResetLinesUnreadable: the GPU reset lines could not be read.
+	ReasonResetLinesUnreadable = "reset_lines_unreadable"
+	// ReasonResetGPUUnknown: a reset GPU is not in the metadata file; no event sent.
+	ReasonResetGPUUnknown = "reset_gpu_unknown"
 )
 
 var (
@@ -47,6 +61,12 @@ var (
 		Name: "nvhv_health_monitor_events_published_total",
 		Help: "Total number of health events delivered to the platform connector",
 	}, []string{labelNode, labelCheckName, labelFatal, labelHealthy})
+
+	// XidProcessingErrors counts Xid results and GPU resets that produced no event.
+	XidProcessingErrors = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "nvhv_health_monitor_xid_processing_errors_total",
+		Help: "Total number of Xid results and GPU resets the monitor could not turn into an event, by reason",
+	}, []string{labelNode, labelReason})
 
 	// PublishFailures counts batches the platform connector did not accept.
 	PublishFailures = promauto.NewCounterVec(prometheus.CounterOpts{

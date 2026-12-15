@@ -315,8 +315,7 @@ func TestCircuitBreakerCursorCreateSkipsAccumulatedEvents(t *testing.T) {
 
 		t.Log("Waiting for the accumulated event to be stored before the CREATE reset")
 		require.Eventually(t, func() bool {
-			return helpers.HealthEventStored(newCtx, t, client.RESTConfig(), client, testCtx.NodeName,
-				accumulatedMessage)
+			return helpers.HealthEventStored(newCtx, t, client.RESTConfig(), client, event)
 		}, helpers.EventuallyWaitTimeout, helpers.WaitInterval, "the accumulated event was never stored")
 
 		return newCtx
@@ -342,8 +341,16 @@ func TestCircuitBreakerCursorCreateSkipsAccumulatedEvents(t *testing.T) {
 		// Send a NEW event for the same node - this should be processed
 		t.Logf("Sending NEW event for node %s (should be processed)", testCtx.NodeName)
 
+		// Kubernetes mode writes a repeat of an open fault only on a report-again request, so a new error code makes
+		// a new fault there. With a datastore, the same code proves that a repeat of a skipped event is handled after
+		// the reset.
+		errorCode := "79"
+		if helpers.KubernetesModeDeployed(t, client) {
+			errorCode = "48"
+		}
+
 		event := helpers.NewHealthEvent(testCtx.NodeName).
-			WithErrorCode("79").
+			WithErrorCode(errorCode).
 			WithMessage("New event after CB reset")
 		helpers.SendHealthEvent(ctx, t, event)
 

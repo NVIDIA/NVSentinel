@@ -20,7 +20,8 @@ PLATFORMS ?= linux/arm64,linux/amd64
 
 # Module definitions with their relative paths from docker/ directory
 GO_MODULES := \
-	health-monitors/syslog-health-monitor
+	health-monitors/syslog-health-monitor \
+	health-monitors/nvhv-health-monitor
 
 PYTHON_MODULES := \
 	health-monitors/gpu-health-monitor
@@ -37,7 +38,7 @@ ALL_MODULES := $(GO_MODULES) $(PYTHON_MODULES) $(CONTAINER_MODULES)
 
 # Build all Docker images for local development
 .PHONY: build-all
-build-all: build-gpu-health-monitor build-syslog-health-monitor build-metadata-collector build-log-collector
+build-all: build-gpu-health-monitor build-syslog-health-monitor build-nvhv-health-monitor build-metadata-collector build-log-collector
 	@echo "All Docker images built successfully for local development"
 
 # GPU health monitor (special case with a DCGM version tag suffix)
@@ -57,6 +58,11 @@ build-syslog-health-monitor:
 	@echo "Building syslog health monitor..."
 	$(MAKE) -C ../health-monitors/syslog-health-monitor docker-build
 
+.PHONY: build-nvhv-health-monitor
+build-nvhv-health-monitor:
+	@echo "Building nvhv health monitor..."
+	$(MAKE) -C ../health-monitors/nvhv-health-monitor docker-build
+
 .PHONY: build-metadata-collector
 build-metadata-collector:
 	@echo "Building metadata collector..."
@@ -74,7 +80,7 @@ build-log-collector:
 
 # Publish all Docker images to registry (CI-like behavior)
 .PHONY: publish-all
-publish-all: publish-gpu-health-monitor publish-syslog-health-monitor publish-metadata-collector publish-log-collector
+publish-all: publish-gpu-health-monitor publish-syslog-health-monitor publish-nvhv-health-monitor publish-metadata-collector publish-log-collector
 	@echo "All Docker images published successfully to registry"
 
 # GPU health monitor publish (special case with a DCGM version tag suffix)
@@ -94,6 +100,11 @@ publish-syslog-health-monitor:
 	@echo "Publishing syslog health monitor..."
 	$(MAKE) -C ../health-monitors/syslog-health-monitor docker-publish
 
+.PHONY: publish-nvhv-health-monitor
+publish-nvhv-health-monitor:
+	@echo "Publishing nvhv health monitor..."
+	$(MAKE) -C ../health-monitors/nvhv-health-monitor docker-publish
+
 .PHONY: publish-metadata-collector
 publish-metadata-collector:
 	@echo "Publishing metadata collector..."
@@ -110,11 +121,11 @@ publish-log-collector:
 
 # Health monitors group
 .PHONY: build-health-monitors
-build-health-monitors: build-gpu-health-monitor build-syslog-health-monitor
+build-health-monitors: build-gpu-health-monitor build-syslog-health-monitor build-nvhv-health-monitor
 	@echo "All health monitor Docker images built successfully"
 
 .PHONY: publish-health-monitors
-publish-health-monitors: publish-gpu-health-monitor publish-syslog-health-monitor
+publish-health-monitors: publish-gpu-health-monitor publish-syslog-health-monitor publish-nvhv-health-monitor
 	@echo "All health monitor Docker images published successfully"
 
 # Main modules group (non-health-monitors)
@@ -183,7 +194,7 @@ help:
 	@echo "  publish-<module-name>  - Build and push specific module to registry"
 	@echo ""
 	@echo "Available modules:"
-	@echo "  syslog-health-monitor, gpu-health-monitor, log-collector"
+	@echo "  syslog-health-monitor, nvhv-health-monitor, gpu-health-monitor, log-collector"
 	@echo ""
 	@echo "Utility targets:"
 	@echo "  setup-buildx   - Setup Docker buildx builder"

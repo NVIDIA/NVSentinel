@@ -94,7 +94,11 @@ func (sxidHandler *SXIDHandler) ProcessLine(message string) (*pb.HealthEvents, e
 		errRes = pb.RecommendedAction_CONTACT_SUPPORT
 	}
 
-	metadata := make(map[string]string)
+	metadata := map[string]string{
+		// In Kubernetes mode (ADR-067), the NVLink is not part of the identity of an SXID fault: the SXID check clears
+		// its faults only together, after a reboot. The event still lists the NVLink for database mode.
+		model.MetadataDetailEntities: "NVLINK",
+	}
 	if chassisSerial := sxidHandler.metadataReader.GetChassisSerial(); chassisSerial != nil {
 		metadata["chassis_serial"] = *chassisSerial
 	}

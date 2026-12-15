@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -251,6 +252,7 @@ func TestProcessLineWithValidTopologyFatalSXID(t *testing.T) {
 	assert.Equal(t, "1", event.EntitiesImpacted[3].EntityValue)
 	assert.Equal(t, "GPU_UUID", event.EntitiesImpacted[4].EntityType)
 	assert.Equal(t, "GPU-aaaabbbb-cccc-dddd-eeee-ffffffffffff", event.EntitiesImpacted[4].EntityValue)
+	assert.Equal(t, "NVLINK", event.Metadata[model.MetadataDetailEntities])
 }
 
 // A switch-scope SXid has no Link segment, so no GPU lookup happens: the

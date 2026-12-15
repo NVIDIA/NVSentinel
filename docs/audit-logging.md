@@ -49,6 +49,8 @@ When Helm enables audit logging, the chart also mounts a **hostPath** volume at 
 
 The **modules** that use the audit logger include **fault-quarantine**, **node-drainer**, **fault-remediation**, **platform-connectors**, **janitor** (K8s client), **janitor-provider** (CSP HTTP clients), **labeler**, and **nvidia-labeler**. The list in your cluster depends on the Helm subcharts that you enable.
 
+In [Kubernetes mode](kubernetes-mode.md), **nvsentinel-ttl-controller** also uses the audit logger for its deletes of NodeHealth objects. It runs the janitor image, so its audit lines have the component `janitor`. Its log file has the name of its pod, which starts with `nvsentinel-ttl-controller`.
+
 ## Log file location and format
 
 - **Default directory**: `/var/log/nvsentinel`. To override it, extend the chart to set `AUDIT_LOG_BASE_PATH`.
