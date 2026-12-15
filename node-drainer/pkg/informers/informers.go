@@ -571,6 +571,16 @@ func isDaemonSetOwned(ownerReferences []metav1.OwnerReference) bool {
 	return false
 }
 
+// AddNodeEventHandler adds a handler to the Node informer. Add it before Run. A handler that you add after Run gets
+// each cached Node as an add of the first list. That includes a Node that changed after the list.
+func (i *Informers) AddNodeEventHandler(handler cache.ResourceEventHandler) error {
+	if _, err := i.nodeInformer.AddEventHandler(handler); err != nil {
+		return fmt.Errorf("add node event handler: %w", err)
+	}
+
+	return nil
+}
+
 func (i *Informers) HasSynced() bool {
 	return i.podInformer.HasSynced() && i.nodeInformer.HasSynced() && i.claimInformer.HasSynced()
 }

@@ -159,6 +159,11 @@ dcgmHealthCheck:
   # reported. DCGM 4.7.0 removed the NVLink BER checks
   # (DCGM_FR_NVLINK_*_BER_THRESHOLD) because they failed healthy GPUs; only
   # older hostengines still report them. Set to [] to report all codes.
+  # An entry can add a DCGM severity, as CODE:WARN or CODE:FAIL, to drop the
+  # health check incidents of that code at that severity only. An entry without
+  # a severity drops the code at every severity. For example,
+  # DCGM_FR_NVLINK_ERROR_CRITICAL:WARN drops successful NVLink recoveries and
+  # keeps failed ones.
   suppressedErrorCodes:
     - DCGM_FR_CLOCK_THROTTLE_POWER
     - DCGM_FR_CLOCKS_EVENT_POWER

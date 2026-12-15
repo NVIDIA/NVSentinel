@@ -98,6 +98,35 @@ func (c *staleGetClient) Get(ctx context.Context, key client.ObjectKey, obj clie
 	return c.Client.Get(ctx, key, obj, opts...)
 }
 
+// delayedJobClient holds a create request until the test simulates its late arrival.
+type delayedJobClient struct {
+	client.Client
+	pending *batchv1.Job
+}
+
+func (c *delayedJobClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	if job, ok := obj.(*batchv1.Job); ok {
+		c.pending = job.DeepCopy()
+		return context.DeadlineExceeded
+	}
+
+	return c.Client.Create(ctx, obj, opts...)
+}
+
+// missingJobCache simulates a Job informer that has not observed the Job yet.
+type missingJobCache struct {
+	client.Client
+}
+
+func (c *missingJobCache) Get(ctx context.Context, key client.ObjectKey, obj client.Object,
+	opts ...client.GetOption) error {
+	if _, ok := obj.(*batchv1.Job); ok {
+		return apierrors.NewNotFound(batchv1.Resource("jobs"), key.Name)
+	}
+
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
 // failOutcomeClient fails the status patch of a GPUReset that has the Succeeded condition with err, as an API server
 // that refuses the outcome write does. When onFail is set, it runs each time a patch is failed, before the error is
 // returned, so that a test can observe the state at the moment of the outcome write. All other calls go to the
@@ -1337,7 +1366,7 @@ var _ = Describe("GPUReset Controller", func() {
 			expectOutcome(&updatedReset, metav1.ConditionFalse, v1alpha1.ReasonRestoreTimeoutExceeded)
 		})
 
-		It("should move to Failed state if the reset job is deleted before finished", func() {
+		It("should keep monitoring an uncached reset Job until it is deleted", func() {
 			reset := &v1alpha1.GPUReset{
 				Name: resetName,
 				Spec: v1alpha1.GPUResetSpec{
@@ -1362,6 +1391,24 @@ var _ = Describe("GPUReset Controller", func() {
 				var createdJob batchv1.Job
 				g.Expect(k8sClient.Get(ctx, jobKey, &createdJob)).To(Succeed())
 			}, "10s", "100ms").Should(Succeed())
+
+			By("Keeping the reset in progress when only the cache misses the Job")
+			Eventually(func(g Gomega) {
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(k8sClient.Get(ctx, typeNamespacedName, &updatedReset)).To(Succeed())
+				g.Expect(meta.FindStatusCondition(updatedReset.Status.Conditions, string(v1alpha1.ResetJobCompleted))).
+					NotTo(BeNil())
+			}, "10s", "100ms").Should(Succeed())
+
+			originalClient := reconciler.Client
+			reconciler.Client = &missingJobCache{Client: originalClient}
+			DeferCleanup(func() { reconciler.Client = originalClient })
+
+			_, err := reconciler.checkJobStatus(ctx, &updatedReset)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, typeNamespacedName, &updatedReset)).To(Succeed())
+			Expect(updatedReset.Status.CompletionTime).To(BeNil())
 
 			By("Manually deleting the job")
 			jobToDelete := &batchv1.Job{
@@ -2313,7 +2360,8 @@ var _ = Describe("GPUReset Controller", func() {
 				if updatedReset.Status.JobRef != nil {
 					var job batchv1.Job
 					jobKey := types.NamespacedName{Name: updatedReset.Status.JobRef.Name, Namespace: updatedReset.Status.JobRef.Namespace}
-					if err := k8sClient.Get(ctx, jobKey, &job); err == nil && job.Status.Succeeded == 0 {
+					if err := k8sClient.Get(ctx, jobKey, &job); err == nil && job.Status.Succeeded == 0 &&
+						(job.Spec.Suspend == nil || !*job.Spec.Suspend) {
 						job.Status.Succeeded = 1
 						g.Expect(k8sClient.Status().Update(ctx, &job)).To(Succeed())
 					}
@@ -2561,7 +2609,8 @@ var _ = Describe("GPUReset Controller", func() {
 			expectUnchanged(observed, nodeLabels, nil)
 		})
 
-		It("should reset the GPUs of a cordoned node when the node must be out of service", func() {
+		createCordonedReset := func() {
+			GinkgoHelper()
 			reconciler.Config.RequireNodeOutOfService = new(true)
 			createNodeWithOperandPods(devicePluginDeployLabels(), devicePluginOperandPodLabels())
 
@@ -2576,6 +2625,135 @@ var _ = Describe("GPUReset Controller", func() {
 			}, "10s", "100ms").Should(Succeed())
 
 			createReset()
+		}
+
+		uncordon := func(ctx context.Context) error {
+			var node corev1.Node
+			if err := k8sClient.Get(ctx, types.NamespacedName{Name: nodeName}, &node); err != nil {
+				return err
+			}
+
+			node.Spec.Unschedulable = false
+
+			return k8sClient.Update(ctx, &node)
+		}
+
+		It("should keep a late reset Job suspended after the node returns to service", func() {
+			createCordonedReset()
+			reconcileUntil(v1alpha1.ServicesTornDown)
+			delayed := &delayedJobClient{Client: reconciler.Client}
+			reconciler.Client = delayed
+			defer func() { reconciler.Client = delayed.Client }()
+
+			Eventually(func(g Gomega) {
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+				g.Expect(err).To(MatchError(ContainSubstring(context.DeadlineExceeded.Error())))
+				g.Expect(delayed.pending).NotTo(BeNil())
+			}, "10s", "100ms").Should(Succeed())
+
+			Expect(uncordon(ctx)).To(Succeed())
+			reconcileUntil(v1alpha1.Complete)
+			updated := getReset()
+			expectOutcome(&updated, metav1.ConditionFalse, v1alpha1.ReasonNodeInService)
+
+			Expect(k8sClient.Create(ctx, delayed.pending)).To(Succeed())
+			Expect(delayed.pending.Spec.Suspend).To(HaveValue(BeTrue()))
+		})
+
+		It("should discard a suspended reset Job during finalization without waiting for timeout", func() {
+			createCordonedReset()
+			reconcileUntil(v1alpha1.ResetJobCreated)
+			updated := getReset()
+			running, err := reconciler.prepareJobForDeletion(ctx, &updated)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(running).To(BeFalse())
+			key := client.ObjectKey{Namespace: updated.Status.JobRef.Namespace, Name: updated.Status.JobRef.Name}
+			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, &batchv1.Job{}))).To(BeTrue())
+		})
+
+		It("should never discard a resumed Job based on a stale suspended reset Job", func() {
+			createCordonedReset()
+			reconcileUntil(v1alpha1.ResetJobCreated)
+			updated := getReset()
+			key := client.ObjectKey{Namespace: updated.Status.JobRef.Namespace, Name: updated.Status.JobRef.Name}
+			var pending batchv1.Job
+			Expect(k8sClient.Get(ctx, key, &pending)).To(Succeed())
+			Expect(pending.Spec.Suspend).To(HaveValue(BeTrue()))
+
+			_, err := reconciler.activateResetJob(ctx, &updated, pending.DeepCopy())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(uncordon(ctx)).To(Succeed())
+			_, err = reconciler.activateResetJob(ctx, &updated, &pending)
+			Expect(apierrors.IsConflict(err)).To(BeTrue())
+
+			var live batchv1.Job
+			Expect(k8sClient.Get(ctx, key, &live)).To(Succeed())
+			Expect(live.Spec.Suspend).To(HaveValue(BeFalse()))
+			Expect(live.DeletionTimestamp).To(BeNil())
+			reconcileUntil(v1alpha1.Complete)
+			Expect(getConditionReason(v1alpha1.Complete)).To(Equal(string(v1alpha1.ReasonGPUResetSucceeded)))
+		})
+
+		It("should discard a suspended reset Job if the node recovers before activation", func() {
+			createCordonedReset()
+			reconcileUntil(v1alpha1.ResetJobCreated)
+			Expect(uncordon(ctx)).To(Succeed())
+			reconcileUntil(v1alpha1.Complete)
+			updated := getReset()
+			expectOutcome(&updated, metav1.ConditionFalse, v1alpha1.ReasonNodeInService)
+			key := client.ObjectKey{Namespace: updated.Status.JobRef.Namespace, Name: updated.Status.JobRef.Name}
+			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, &batchv1.Job{}))).To(BeTrue())
+		})
+
+		DescribeTable("should restore services without creating a reset Job when the node returns to service after teardown",
+			func(duringPodCheck bool) {
+				createCordonedReset()
+				reconcileUntil(v1alpha1.ServicesTornDown)
+				Expect(getNodeLabels()).To(HaveKeyWithValue("nvidia.com/gpu.deploy.dcgm", "false"))
+
+				if duringPodCheck {
+					By("Waiting for the reconciler cache to observe teardown before injecting recovery")
+					Eventually(func(g Gomega) {
+						var cached v1alpha1.GPUReset
+						g.Expect(mgrClient.Get(ctx, typeNamespacedName, &cached)).To(Succeed())
+						g.Expect(meta.IsStatusConditionTrue(cached.Status.Conditions, string(v1alpha1.ServicesTornDown))).To(BeTrue())
+					}, "10s", "100ms").Should(Succeed())
+
+					By("Uncordoning the node during the managed pod check")
+					reconciler.checkPodsTerminatedFn = func(ctx context.Context, _ string, _ []gpuservices.AppSpec) (bool, error) {
+						err := uncordon(ctx)
+
+						return err == nil, err
+					}
+				} else {
+					By("Uncordoning the node before Janitor starts creating the reset Job")
+					Expect(uncordon(ctx)).To(Succeed())
+				}
+
+				reconcileUntil(v1alpha1.Complete)
+				updated := getReset()
+				key := client.ObjectKey{
+					Namespace: reconciler.Config.ResolvedJobTemplate.Namespace,
+					Name:      reconciler.expectedJobName(&updated),
+				}
+				Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, &batchv1.Job{}))).To(BeTrue())
+				expectOutcome(&updated, metav1.ConditionFalse, v1alpha1.ReasonNodeInService)
+
+				// A refused reset restores the labels without waiting for the pods to become Ready.
+				Eventually(func(g Gomega) {
+					_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(getNodeLabels()).To(Equal(devicePluginDeployLabels()))
+					current := getReset()
+					g.Expect(restorationPending(&current)).To(BeFalse())
+				}, "10s", "100ms").Should(Succeed())
+			},
+			Entry("before the initial node check", false),
+			Entry("during the managed pod check", true),
+		)
+
+		It("should reset the GPUs of a cordoned node when the node must be out of service", func() {
+			createCordonedReset()
 			reconcileUntil(v1alpha1.Complete)
 			Expect(getConditionReason(v1alpha1.ServicesTornDown)).To(Equal(string(v1alpha1.ReasonServiceTeardownSucceeded)))
 			Expect(getConditionReason(v1alpha1.Complete)).To(Equal(string(v1alpha1.ReasonGPUResetSucceeded)))

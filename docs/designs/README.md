@@ -88,3 +88,6 @@ Each record states one decision: the context that forced it, what was decided, w
 | 077 | [Architecture — Move NVIDIA Detection out of the Labeler (proposed)](077-nvidia-labeler.md) |
 | 078 | [DCGM — Unified Version-Lane Client Selection for DCGM 4.x and Later (proposed)](078-dcgm-runtime-client-selection.md) |
 | 079 | [Health Monitors — Health Monitors Own Device Recovery (proposed)](079-device-neutral-recovery.md) |
+| 081 | [Health Monitors — Xid Detection in nvhv-health-monitor (proposed)](081-xid-detection-in-nvhv-monitor.md) |
+| 082 | [Health Monitors — DCGM Support in nvhv-health-monitor (proposed)](082-dcgm-support-in-nvhv-health-monitor.md) |
+| 083 | [Fault Management — Escalation Ladders for Remediation (proposed)](083-escalation-profiles.md) |

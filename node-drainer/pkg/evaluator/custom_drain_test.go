@@ -52,6 +52,8 @@ type nodeSelectorInformers struct {
 	liveHangs    bool
 	liveDeadline time.Time
 	podChecks    int
+	// namespaceLists counts the lists of the namespaces of the pods of a node.
+	namespaceLists int
 }
 
 // GetNode serves the node cache the drain path decision reads. A miss is a NotFound, as in
@@ -104,6 +106,8 @@ func (i *nodeSelectorInformers) GetLiveNode(ctx context.Context, nodeName string
 // creating its CR.
 func (i *nodeSelectorInformers) GetNamespacesMatchingPattern(context.Context, string, string,
 	string) ([]string, error) {
+	i.namespaceLists++
+
 	return []string{"workloads"}, nil
 }
 

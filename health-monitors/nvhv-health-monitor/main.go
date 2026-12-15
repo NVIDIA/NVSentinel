@@ -17,6 +17,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"flag"
 	"fmt"
@@ -56,11 +57,21 @@ var (
 		"How long a kind of check may keep failing to collect its data, while NVHV answers, "+
 			"before an NVHV<kind>CollectionFailure event is sent")
 	stateFile = flag.String("state-file", "/var/lib/nvhv-health-monitor/state.json",
-		"Keeps which outage events (NVHVUnreachable, NVHV<kind>CollectionFailure) are raised, "+
-			"so a restarted monitor still sends their healthy events. Empty disables it")
+		"Keeps which outage events (NVHVUnreachable, NVHV<kind>CollectionFailure) are raised, the Xid window "+
+			"position and the boot, so a restarted monitor continues where it stopped. Empty disables it")
 	processingStrategy = flag.String("processing-strategy", "STORE_ONLY",
-		"Processing strategy of every event: STORE_ONLY (record only) or EXECUTE_REMEDIATION. "+
-			"Faults get no recovery event, so only use EXECUTE_REMEDIATION if something else clears them")
+		"Processing strategy of every event but NVHVXIDError: STORE_ONLY (record only) or EXECUTE_REMEDIATION. "+
+			"Faults of NVHV's other checks get no recovery event, so only use EXECUTE_REMEDIATION if something "+
+			"else clears them")
+	xidEnabled = flag.Bool("xid-enabled", false,
+		"Publish NVHV's Xid results as NVHVXIDError events, cleared by a GPU reset, Xid 154 back to None or "+
+			"a reboot. When off, Xid results are dropped and the Xid window still moves")
+	xidProcessingStrategy = flag.String("xid-processing-strategy", "",
+		"Processing strategy of NVHVXIDError events: STORE_ONLY or EXECUTE_REMEDIATION. Empty uses "+
+			"--processing-strategy")
+	metadataPath = flag.String("metadata-path", "",
+		"GPU metadata file of NVSentinel's metadata collector, for the GPU UUID when NVHV cannot name the GPU, "+
+			"the PCI address of a reset GPU, and the chassis serial. Empty disables it")
 	metricsPort = flag.Int("metrics-port", 2112,
 		"Port for Prometheus metrics and the /healthz endpoint")
 	platformConnectorSocket = flag.String("platform-connector-socket", "unix:///var/run/nvsentinel.sock",
@@ -82,7 +93,10 @@ func main() {
 }
 
 func run() error {
-	featureflags.NewRegistry(defaultAgentName).SetStoreOnlyMode(*processingStrategy)
+	flags := featureflags.NewRegistry(defaultAgentName)
+	flags.SetStoreOnlyMode(*processingStrategy)
+	// NVHVXIDError events have their own strategy, or the monitor's when unset.
+	flags.Set("xid_store_only_mode", cmp.Or(*xidProcessingStrategy, *processingStrategy) == "STORE_ONLY")
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -97,6 +111,9 @@ func run() error {
 		MetricsPort:             *metricsPort,
 		StateFile:               *stateFile,
 		ProcessingStrategy:      *processingStrategy,
+		XidEnabled:              *xidEnabled,
+		XidProcessingStrategy:   *xidProcessingStrategy,
+		MetadataPath:            *metadataPath,
 		PlatformConnectorSocket: *platformConnectorSocket,
 		PlatformConnectorToken:  *platformConnectorTokenPath,
 	})

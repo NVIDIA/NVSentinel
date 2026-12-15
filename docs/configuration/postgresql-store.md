@@ -47,7 +47,7 @@ helm upgrade --install nvsentinel {chart-path} \
 | Datastore provider | `global.datastore.*` |
 | In-cluster PostgreSQL | `postgresql.*` |
 
-Server TLS and `pg_hba` are under `postgresql.primary.*` (see the example values file). The modules create the schema when they start, so the example sets no init script.
+Server TLS is under `postgresql.tls.*`, and `pg_hba` is under `postgresql.primary.*` (see the example values file). The modules create the schema when they start, so the example sets no init script.
 
 ### The `postgresql` subchart is upstream
 
@@ -60,7 +60,7 @@ The NVSentinel example values file sets these keys:
 | `postgresql.enabled` | Deploys the in-cluster instance. Set `false` for an external or cloud-managed server |
 | `postgresql.auth.database` | The database that the modules connect to. Must match `global.datastore.connection.database` |
 | `postgresql.auth.postgresPassword` | Password for the `postgres` user. Supply it through `auth.existingSecret`, not in values. Refer to [Secrets](#secrets) below |
-| `postgresql.primary.tls.*` | Server certificate, key and CA, and the Secret that holds them |
+| `postgresql.tls.*` | Server certificate, key and CA, and the Secret that holds them |
 | `postgresql.primary.pgHbaConfiguration` | Client authentication rules. These rules enforce certificate authentication |
 
 The upstream chart also offers other features, such as replication, backups, resource presets, `ldap`, `audit` and network policy. These features are available and unmodified. But NVSentinel does not test them, and the NVSentinel version does not pin your use of them.
@@ -100,6 +100,140 @@ postgresql:
 The example values file ships `postgresPassword: "changeme"`, so that a first install works. Replace it before any real deployment.
 
 For the connection of the modules, set `global.datastore.credentialsFromSecret.name` to a Secret that defines `DATASTORE_PASSWORD`. Do not put the password in values. For the full credential model, refer to [External Datastore](../external-datastore.md).
+
+## Certificates
+
+Without `global.datastore.credentialsFromSecret`, the components log in to PostgreSQL with a client certificate. Two Secrets hold the certificates:
+
+- The client Secret has the client certificate and key in `tls.crt` and `tls.key`, and the CA that verifies the server in `ca.crt`. Every component that uses the datastore mounts it.
+- The server Secret of the in-cluster PostgreSQL, set in `postgresql.tls.certificatesSecret`, has the server certificate and key, and the CA that verifies the client certificates in `ca.crt`.
+
+```yaml
+global:
+  datastore:
+    auth:
+      clientCertSecretName: "" # your client Secret
+```
+
+- Empty (default): the chart creates a CA, the server Secret `postgresql-server-cert` and the client Secret `postgresql-client-cert` with cert-manager. It creates them only when `global.clusterType` is `standalone` or `mgmt`.
+- Set: you create the Secrets. The chart creates no cert-manager objects for PostgreSQL. Other NVSentinel components can still need cert-manager. MongoDB x509 authentication uses the same value for its client Secret.
+
+The components and the in-cluster PostgreSQL copy the certificates when their pods start. A running pod does not see a change to a Secret. After you change a Secret, restart the pods that use it.
+
+### Use your own certificates
+
+The steps below are for a new install. If PostgreSQL already uses the cert-manager certificates, follow [Switch an existing install from cert-manager](#switch-an-existing-install-from-cert-manager) instead.
+
+1. Create a client certificate. PostgreSQL compares its common name with the database user, so set the common name to `global.datastore.connection.username`.
+2. For the in-cluster PostgreSQL, also create a server certificate. The components connect to `global.datastore.connection.host`, and with `sslmode: verify-full` they check that name, so the certificate must list it in its subject alternative names. The readiness probe of the in-cluster PostgreSQL connects with the server certificate as its client certificate, so the certificate must also allow client authentication: set no extended key usage, or both `serverAuth` and `clientAuth`. For the same reason, `ca.crt` of the server Secret must also hold the CA that signed the server certificate. For an external server, its owner provides the server certificate.
+3. Check each certificate against the CA that verifies it, check the names, and check that each key belongs to its certificate:
+
+   ```bash
+   openssl verify -purpose sslclient -trusted ca.crt -untrusted client.crt client.crt
+   openssl x509 -in client.crt -noout -subject
+   openssl verify -purpose sslserver -trusted ca.crt -untrusted server.crt server.crt
+   openssl verify -purpose sslclient -trusted ca.crt -untrusted server.crt server.crt
+   openssl x509 -in server.crt -noout -ext subjectAltName
+   for pair in client server; do
+     echo "$pair: $(openssl x509 -in $pair.crt -noout -pubkey | openssl sha256) $(openssl pkey -in $pair.key -pubout | openssl sha256)"
+   done
+   ```
+
+   `ca.crt` must hold the root CA, and any intermediate CAs. PostgreSQL does not accept an intermediate CA as the end of the chain. Each `openssl verify` must print `OK`. The subject must show the database user as `CN`, and the names must include the host. On each line of the loop, the two hashes must be the same.
+4. Create the client Secret, and the server Secret for the in-cluster PostgreSQL, in the release namespace. Do not use the names `postgresql-client-cert` or `postgresql-server-cert`, because the cert-manager provider uses them:
+
+   ```bash
+   kubectl create secret generic postgresql-client-user-tls -n nvsentinel \
+     --from-file=tls.crt=client.crt --from-file=tls.key=client.key --from-file=ca.crt=ca.crt
+   kubectl create secret generic postgresql-server-user-tls -n nvsentinel \
+     --from-file=tls.crt=server.crt --from-file=tls.key=server.key --from-file=ca.crt=ca.crt
+   ```
+
+5. Give the chart the Secret names. On a new install, also pass the values that you install with:
+
+   ```bash
+   helm upgrade --install nvsentinel <chart> -n nvsentinel --reset-then-reuse-values \
+     --set global.datastore.auth.clientCertSecretName=postgresql-client-user-tls \
+     --set postgresql.tls.certificatesSecret=postgresql-server-user-tls
+   ```
+
+   For an external server, leave out the last `--set`.
+
+The chart refuses to render if the in-cluster PostgreSQL still names `postgresql-server-cert`. It cannot check the Secrets themselves. If a Secret is missing, the pods that mount it do not start.
+
+### Renew the certificates
+
+You renew the certificates yourself. Check each new certificate as in step 3 above. Then replace it in its Secret, for example:
+
+```bash
+kubectl create secret generic postgresql-client-user-tls -n nvsentinel \
+  --from-file=tls.crt=client.crt --from-file=tls.key=client.key --from-file=ca.crt=ca.crt \
+  --dry-run=client -o yaml | kubectl apply -f -
+```
+
+Then restart the pods that use the Secret:
+
+- For the server Secret, restart the in-cluster PostgreSQL. The database is not available until its pod is ready again:
+
+  ```bash
+  kubectl rollout restart statefulset/nvsentinel-postgresql -n nvsentinel
+  kubectl rollout status statefulset/nvsentinel-postgresql -n nvsentinel
+  ```
+
+- For the client Secret, restart every workload that mounts it. The loop skips DaemonSets with the `OnDelete` update strategy, so delete their pods yourself:
+
+  ```bash
+  for w in $(kubectl get deployments,daemonsets -n nvsentinel -o json | jq -r '.items[]
+      | select(any(.spec.template.spec.volumes[]?; .secret.secretName == "postgresql-client-user-tls"))
+      | select(.spec.updateStrategy.type != "OnDelete")
+      | "\(.kind | ascii_downcase)/\(.metadata.name)"'); do
+    kubectl rollout restart "$w" -n nvsentinel && kubectl rollout status "$w" -n nvsentinel --timeout=10m \
+      || { echo "STOPPED: $w did not finish its rollout"; break; }
+  done
+  ```
+
+  If the loop prints `STOPPED`, fix that workload and run the loop again before you continue.
+
+If the new certificates have the same CA, the order does not matter.
+
+If they have a different CA, keep both CAs trusted during the change, so that the server and the components always trust each other:
+
+1. Put both the old and the new CA in `ca.crt` of the client Secret, and of the server Secret for the in-cluster PostgreSQL. For an external server, its owner makes it trust both CAs for client certificates. Keep the old certificates and keys. Restart PostgreSQL, then the components.
+2. Put the new certificates and keys in the Secrets, and keep both CAs. Restart PostgreSQL, then the components.
+3. Put only the new CA in `ca.crt`. If the new CA did not sign the server certificate, for example on an external server, also keep the CA that verifies the server certificate in `ca.crt` of the client Secret. Restart PostgreSQL, then the components.
+
+### Switch an existing install from cert-manager
+
+To switch from cert-manager, first move PostgreSQL and the components to Secrets that you own, with the certificates that they use now. Then change the certificates as in [Renew the certificates](#renew-the-certificates).
+
+1. Copy the current certificates into Secrets that you own:
+
+   ```bash
+   for pair in postgresql-client-cert:postgresql-client-user-tls postgresql-server-cert:postgresql-server-user-tls; do
+     src=${pair%%:*}; dst=${pair##*:}
+     kubectl get secret $src -n nvsentinel -o json \
+       | jq --arg n $dst '{apiVersion, kind, type, metadata: {name: $n}, data: (.data | {"tls.crt", "tls.key", "ca.crt"})}' \
+       | kubectl create -n nvsentinel -f -
+   done
+   kubectl get secret postgresql-client-user-tls postgresql-server-user-tls -n nvsentinel
+   ```
+
+   Continue only when the last command lists both Secrets without an error.
+
+2. Give the chart these Secrets, as in step 5 of [Use your own certificates](#use-your-own-certificates). PostgreSQL and the components restart, because they mount different Secrets. They still use the same certificates. Then list the pods that still mount the old Secrets:
+
+   ```bash
+   kubectl get pods -n nvsentinel -o json | jq -r '.items[]
+     | select(.status.phase != "Failed" and .status.phase != "Succeeded")
+     | select(.metadata.deletionTimestamp == null)
+     | select(any(.spec.volumes[]?; .secret.secretName == "postgresql-client-cert" or .secret.secretName == "postgresql-server-cert"))
+     | .metadata.name'
+   ```
+
+   Continue only when the list is empty. Delete any pod that remains, for example one of a DaemonSet with the `OnDelete` update strategy.
+3. Replace the certificates with yours. If your CA is different, use the three steps for a different CA in [Renew the certificates](#renew-the-certificates).
+
+cert-manager stops renewing the copied certificates after step 2, so finish the switch before they expire. After the switch, you can delete the old `postgresql-client-cert`, `postgresql-server-cert` and `postgresql-root-ca-secret` Secrets.
 
 ## Health event retention
 
