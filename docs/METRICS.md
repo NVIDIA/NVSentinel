@@ -456,6 +456,46 @@ These metrics track the GPU health events that the monitor detects through DCGM 
 
 The `number_of_fields` and `number_of_health_watches` gauges describe the binding inventory. They do not confirm active watches, hardware support, successful polling or valid samples. A field can appear in the inventory while its monitor is disabled.
 
+#### Check Coverage Metrics
+
+The liveness probe tracks the polling loop, and the loop is live when DCGM cannot be reached. A healthy node also publishes few health events. These metrics show, for each check, if it is enabled, when it last ran, and when it last evaluated usable data for every GPU.
+
+| Metric Name | Type | Labels | Description |
+|------------|------|--------|-------------|
+| `gpu_health_monitor_check_enabled` | Gauge | `check`, `reason` | `1` if the check is enabled, `0` if not. The monitor sets it at startup. `reason` is `enabled`, `disabled` or `unsupported`. `unsupported` means that the check is configured, but the installed DCGM does not provide its field |
+| `gpu_health_monitor_check_last_completed_timestamp_seconds` | Gauge | `check` | Unix timestamp of monitor startup or the last attempt of the check, successful or not. An attempt that fails because DCGM cannot be reached also advances it |
+| `gpu_health_monitor_check_last_success_timestamp_seconds` | Gauge | `check` | Unix timestamp of the last attempt that evaluated usable data for every GPU. The value is `0` until the first success |
+| `gpu_health_monitor_check_failures_total` | Counter | `check`, `reason` | Number of attempts that did not evaluate usable data for every GPU |
+| `gpu_health_monitor_dcgm_watch_enabled` | Gauge | `watch` | `1` if the DCGM health watch is in the mask that the monitor sets, `0` if not. `DCGM_HEALTH_WATCH_CONNECTX` is always `0`. `DCGM_HEALTH_WATCH_IMEX` follows the IMEX monitoring setting |
+| `gpu_health_monitor_gpus_discovered` | Gauge | - | Number of GPUs that DCGM reported at the last successful connection |
+
+The `check` label has one of these values:
+
+| Value | Check |
+|-------|-------|
+| `DcgmHealthWatch` | All native DCGM health watches. One DCGM health check covers all of them, so they share one series |
+| `GpuThermalMarginWatch` | The thermal margin check |
+| `GpuPowerBrakeWatch` | The hardware power brake check |
+| `GpuUptimeLimitWatch` | The uptime limit check |
+
+The monitor creates the timestamp series only for an enabled check.
+
+An attempt is a success only when the monitor has usable inputs for every GPU that DCGM reports. A detected GPU fault is a success, because the check evaluated the data. A GPU that has not yet failed for the configured number of consecutive polls also has usable inputs. One GPU without usable data holds back the success of the check for the node.
+
+The `reason` label of `gpu_health_monitor_check_failures_total` has one of these values:
+
+| Value | Meaning |
+|-------|---------|
+| `dependency_error` | The monitor cannot connect to DCGM, a DCGM request fails, or the node uptime cannot be read |
+| `no_gpus` | DCGM reports no GPUs |
+| `missing_metadata` | A GPU has no slowdown threshold in the GPU metadata, or its vBIOS version is not known after the uptime limit |
+| `invalid_sample` | A GPU has no field sample, or its sample is blank or not valid |
+| `incomplete` | The DCGM health check response reached the incident capacity, so it can omit incidents |
+
+To measure how long a check has had no completed attempt, use `time() - gpu_health_monitor_check_last_completed_timestamp_seconds`. To measure how long a check has had no success, use the success gauge in the same expression. If the completed gauge advances but the success gauge does not, the check runs but cannot evaluate every GPU. Use `gpu_health_monitor_check_failures_total` to find the reason.
+
+These metrics describe the checks that run on the GPUs that DCGM reports. If DCGM does not report a GPU, the check of that GPU is not included. Compare `gpu_health_monitor_gpus_discovered` with `labeler_device_count_expected` to find GPUs that DCGM does not report.
+
 ---
 
 ### NIC Health Monitor

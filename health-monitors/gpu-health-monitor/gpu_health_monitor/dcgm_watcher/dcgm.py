@@ -15,6 +15,7 @@
 import dcgm_agent, dcgm_structs, dcgm_errors, dcgm_fields, dcgmvalue, pydcgm, bisect
 import logging as log
 from . import types, metrics
+from . import check_freshness
 from gpu_health_monitor.metadata import MetadataReader, NVLinkDownExpectation
 from threading import Event, Lock, Thread
 from functools import partial
@@ -188,6 +189,15 @@ def _first_defined(module: object, *names: str) -> int | None:
         if value is not None:
             return value
     return None
+
+
+def _field_monitor_state(requested: bool, supported: bool) -> str:
+    """Return the check_enabled reason of an optional field monitor."""
+    if not requested:
+        return check_freshness.STATE_DISABLED
+    if not supported:
+        return check_freshness.STATE_UNSUPPORTED
+    return check_freshness.STATE_ENABLED
 
 
 DCGM_FIELDS_MONITORING: dict[str, types.DCGMFieldMonitor] = {}
@@ -516,6 +526,21 @@ class DCGMWatcher:
         log.debug(f"Got available health watches {self._health_watches}")
         metrics.num_health_watches.set(len(self._health_watches))
         metrics.num_fields.set(len(self._get_available_fields()))
+        self._report_dcgm_watch_mask()
+        self._check_freshness = check_freshness.CheckFreshness(
+            {
+                check_freshness.DCGM_HEALTH_WATCH: check_freshness.STATE_ENABLED,
+                check_freshness.GPU_THERMAL_MARGIN_WATCH: _field_monitor_state(
+                    config.thermal_margin_enabled, thermal_margin_supported
+                ),
+                check_freshness.GPU_POWER_BRAKE_WATCH: _field_monitor_state(
+                    config.power_brake_enabled, power_brake_supported
+                ),
+                check_freshness.GPU_UPTIME_LIMIT_WATCH: (
+                    check_freshness.STATE_ENABLED if self._uptime_limit_enabled else check_freshness.STATE_DISABLED
+                ),
+            }
+        )
 
         self._error_codes = self._get_available_error_codes()
         log.debug(f"Got available error codes {self._error_codes}")
@@ -546,6 +571,26 @@ class DCGMWatcher:
                 health_watches[getattr(dcgm_structs, var)] = var
         log.info(f"dcgm_health_watches {health_watches}")
         return health_watches
+
+    def _health_watch_mask(self) -> int:
+        """Return the DCGM health watch mask that the monitor sets on its group."""
+        health_mask = dcgm_structs.DCGM_HEALTH_WATCH_ALL & ~DCGM_CONNECTX_HEALTH_WATCH_BIT
+        if not self._imex_monitoring_enabled:
+            health_mask &= ~DCGM_IMEX_HEALTH_WATCH_BIT
+        return health_mask
+
+    def _report_dcgm_watch_mask(self) -> None:
+        """Expose which single-bit DCGM health watches the mask enables.
+
+        ConnectX is never in the mask, and IMEX follows its setting, so both
+        are reported even when the installed bindings do not name them.
+        """
+        watches = {name: bit for bit, name in self._health_watches.items() if bit > 0 and bit & (bit - 1) == 0}
+        watches.setdefault("DCGM_HEALTH_WATCH_CONNECTX", DCGM_CONNECTX_HEALTH_WATCH_BIT)
+        watches.setdefault("DCGM_HEALTH_WATCH_IMEX", DCGM_IMEX_HEALTH_WATCH_BIT)
+        health_mask = self._health_watch_mask()
+        for name, bit in watches.items():
+            metrics.dcgm_watch_enabled.labels(name).set(1 if health_mask & bit else 0)
 
     def _warn_on_severity_entries_outside_health_checks(self) -> None:
         """Warn about CODE:SEVERITY entries that can never match a health check incident.
@@ -1084,6 +1129,21 @@ class DCGMWatcher:
             # Return empty health status with connectivity failure flag
             return self._get_health_status_dict(), False
 
+    def _record_dcgm_health_watch(self, health_status: dict[str, types.HealthDetails], gpu_ids: list[int]) -> None:
+        """Record a health check that returned.
+
+        One ``health.Check()`` call covers every native DCGM watch, so it is one
+        check. A response that reached the incident capacity is truncated and
+        does not count as a success.
+        """
+        if not gpu_ids:
+            failure_reason = check_freshness.REASON_NO_GPUS
+        elif any(not details.is_complete for details in health_status.values()):
+            failure_reason = check_freshness.REASON_INCOMPLETE
+        else:
+            failure_reason = None
+        self._check_freshness.record(check_freshness.DCGM_HEALTH_WATCH, failure_reason)
+
     def _read_field_samples(
         self,
         dcgm_handle: pydcgm.DcgmHandle,
@@ -1243,7 +1303,17 @@ class DCGMWatcher:
         evaluated GPUs, or ``None`` when the watch is disabled, the field group
         is unset, no metadata reader is configured, or no GPU was evaluated.
         """
-        if not self._thermal_margin_enabled or self._field_group is None or self._metadata_reader is None:
+        if not self._thermal_margin_enabled:
+            return None
+        if self._field_group is None:
+            self._check_freshness.record(
+                check_freshness.GPU_THERMAL_MARGIN_WATCH, check_freshness.REASON_DEPENDENCY_ERROR
+            )
+            return None
+        if self._metadata_reader is None:
+            self._check_freshness.record(
+                check_freshness.GPU_THERMAL_MARGIN_WATCH, check_freshness.REASON_MISSING_METADATA
+            )
             return None
 
         monitor = DCGM_FIELDS_MONITORING["gputemplimitmonitoringenabled"]
@@ -1257,8 +1327,14 @@ class DCGMWatcher:
         except Exception as e:
             log.error("Error reading DCGM field 153 values for GpuThermalMarginWatch: %s", e)
             metrics.dcgm_api_failures.labels("dcgm_field_153_get_since").inc()
+            self._check_freshness.record(
+                check_freshness.GPU_THERMAL_MARGIN_WATCH, check_freshness.REASON_DEPENDENCY_ERROR
+            )
             return None
 
+        # Coverage is decided before the streak checks: a GPU still counting
+        # toward the threshold had usable inputs even though it is not evaluated.
+        coverage_failure = None if gpu_ids else check_freshness.REASON_NO_GPUS
         for gpu_id in gpu_ids:
             slowdown_threshold = self._metadata_reader.get_slowdown_tlimit_c(gpu_id)
             if slowdown_threshold is None:
@@ -1267,6 +1343,7 @@ class DCGMWatcher:
                     gpu_id,
                 )
                 metrics.gpu_temp_limit_slowdown_threshold_missing.inc()
+                coverage_failure = coverage_failure or check_freshness.REASON_MISSING_METADATA
                 continue
 
             sample = samples.get(gpu_id)
@@ -1285,6 +1362,7 @@ class DCGMWatcher:
                 log.warning("GPU %s field 153 unavailable (%s, sample=%s); skipping evaluation", gpu_id, reason, sample)
                 if reason in ("no_sample", "blank"):
                     metrics.gpu_temp_limit_margin_blank.inc()
+                coverage_failure = coverage_failure or check_freshness.REASON_INVALID_SAMPLE
                 continue
 
             margin_c = sample.value
@@ -1328,6 +1406,8 @@ class DCGMWatcher:
                     slowdown_threshold,
                 )
 
+        self._check_freshness.record(check_freshness.GPU_THERMAL_MARGIN_WATCH, coverage_failure)
+
         if not margin_details.evaluated_gpu_ids:
             return None
 
@@ -1358,7 +1438,10 @@ class DCGMWatcher:
         Returns ``None`` when the watch is disabled, the field group is unset, or
         no GPU produced a usable sample.
         """
-        if not self._power_brake_enabled or self._field_group is None:
+        if not self._power_brake_enabled:
+            return None
+        if self._field_group is None:
+            self._check_freshness.record(check_freshness.GPU_POWER_BRAKE_WATCH, check_freshness.REASON_DEPENDENCY_ERROR)
             return None
 
         monitor = DCGM_FIELDS_MONITORING["gpupowerbrakemonitoringenabled"]
@@ -1370,8 +1453,11 @@ class DCGMWatcher:
         except Exception as e:
             log.error("Error reading DCGM clocks-event-reasons values for GpuPowerBrakeWatch: %s", e)
             metrics.dcgm_api_failures.labels("dcgm_clocks_event_reasons_get_latest").inc()
+            self._check_freshness.record(check_freshness.GPU_POWER_BRAKE_WATCH, check_freshness.REASON_DEPENDENCY_ERROR)
             return None
 
+        # Coverage is decided before the streak checks, as for the thermal margin.
+        coverage_failure = None if gpu_ids else check_freshness.REASON_NO_GPUS
         for gpu_id in gpu_ids:
             sample = samples.get(gpu_id)
             reason = None
@@ -1393,6 +1479,7 @@ class DCGMWatcher:
                 )
                 if reason in ("no_sample", "blank"):
                     metrics.gpu_power_brake_reasons_blank.inc()
+                coverage_failure = coverage_failure or check_freshness.REASON_INVALID_SAMPLE
                 continue
 
             reasons_mask = sample.value
@@ -1430,6 +1517,8 @@ class DCGMWatcher:
                 self._power_brake_streaks.pop(gpu_id, None)
                 brake_details.evaluated_gpu_ids.add(gpu_id)
 
+        self._check_freshness.record(check_freshness.GPU_POWER_BRAKE_WATCH, coverage_failure)
+
         if not brake_details.evaluated_gpu_ids:
             return None
 
@@ -1461,6 +1550,9 @@ class DCGMWatcher:
             uptime_seconds = _read_node_uptime_seconds()
         except (OSError, AttributeError) as e:
             log.error("Cannot read the node uptime; skipping GpuUptimeLimitWatch: %s", e)
+            self._check_freshness.record(
+                check_freshness.GPU_UPTIME_LIMIT_WATCH, check_freshness.REASON_DEPENDENCY_ERROR
+            )
             return None
 
         past_limit = uptime_seconds > self._uptime_limit_max_uptime_seconds
@@ -1497,6 +1589,14 @@ class DCGMWatcher:
                     "not known; these GPUs are not evaluated",
                     unevaluated,
                 )
+
+        if not gpu_ids:
+            coverage_failure = check_freshness.REASON_NO_GPUS
+        elif unevaluated:
+            coverage_failure = check_freshness.REASON_MISSING_METADATA
+        else:
+            coverage_failure = None
+        self._check_freshness.record(check_freshness.GPU_UPTIME_LIMIT_WATCH, coverage_failure)
 
         if not details.evaluated_gpu_ids:
             return None
@@ -1583,12 +1683,10 @@ class DCGMWatcher:
         self._gpu_identities = None
         try:
             with metrics.dcgm_api_latency.labels("group_health_set").time():
-                health_mask = dcgm_structs.DCGM_HEALTH_WATCH_ALL & ~DCGM_CONNECTX_HEALTH_WATCH_BIT
-                if not self._imex_monitoring_enabled:
-                    health_mask &= ~DCGM_IMEX_HEALTH_WATCH_BIT
-                dcgm_group.health.Set(health_mask)
+                dcgm_group.health.Set(self._health_watch_mask())
 
             gpu_ids = dcgm_group.GetGpuIds()
+            metrics.gpus_discovered.set(len(gpu_ids))
             gpu_serials, self._gpu_vbios = self._get_gpu_identifiers(dcgm_handle)
             log.info(f"dcgm gpu_id are {gpu_ids}")
             self._gpu_vbios_retry_at = time.monotonic() + GPU_VERSIONS_RETRY_SECONDS
@@ -1752,6 +1850,7 @@ class DCGMWatcher:
                                 dcgm_handle = self._get_dcgm_handle()
                             if dcgm_handle is None:
                                 self._report_connectivity_failed()
+                                self._check_freshness.record_all_failed(check_freshness.REASON_DEPENDENCY_ERROR)
                                 self._cleanup_dcgm_resources(dcgm_group, dcgm_handle)
                                 continue
                             with self._probe("dcgm_initialize_monitoring"):
@@ -1762,6 +1861,7 @@ class DCGMWatcher:
                             log.error(f"Error getting DCGM handle: {e}")
                             metrics.dcgm_api_failures.labels("dcgm_initialize_monitoring").inc()
                             self._report_connectivity_failed()
+                            self._check_freshness.record_all_failed(check_freshness.REASON_DEPENDENCY_ERROR)
                             self._cleanup_dcgm_resources(dcgm_group, dcgm_handle)
                             dcgm_handle = None
                             dcgm_group = None
@@ -1778,12 +1878,14 @@ class DCGMWatcher:
                             # DCGM as well, so an unresponsive driver would block
                             # here and the event would never be sent.
                             self._report_connectivity_failed()
+                            self._check_freshness.record_all_failed(check_freshness.REASON_DEPENDENCY_ERROR)
                             self._cleanup_dcgm_resources(dcgm_group, dcgm_handle)
                             dcgm_handle = None
                             dcgm_group = None
                             gpu_ids = []
                             switch_ids = []
                         else:
+                            self._record_dcgm_health_watch(health_status, gpu_ids)
                             with self._probe("dcgm_thermal_margin"):
                                 margin_details = self._evaluate_gpu_thermal_margin(dcgm_handle, dcgm_group, gpu_ids)
                             if margin_details is not None:

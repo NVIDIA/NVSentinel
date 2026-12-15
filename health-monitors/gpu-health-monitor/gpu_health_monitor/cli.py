@@ -407,6 +407,7 @@ def cli(
     connectivity_failure_threshold = 1
     connectivity_success_threshold = 1
     imex_monitoring_enabled = config.getboolean("dcgmhealthcheck", "ImexMonitoringEnabled", fallback=False)
+    metrics.set_flag("imex_monitoring_enabled", imex_monitoring_enabled)
     if config.has_section("dcgmhealthcheck"):
         health_check_config = config["dcgmhealthcheck"]
         suppressed_error_codes_raw = health_check_config.get("SuppressedErrorCodes", fallback="")
