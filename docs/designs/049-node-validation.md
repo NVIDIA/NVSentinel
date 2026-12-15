@@ -1,6 +1,6 @@
 # ADR-049: Node Validation
 
-[ADR-084](084-validation-gate-handoff.md) proposes superseding only the order in which fault-quarantine clears its record and lifecycle-manager registers the validation request.
+[ADR-084](084-validation-gate-handoff.md) proposes a pending hold between fault-quarantine clearing its record and lifecycle-manager registering the validation request.
 
 ## Context
 
