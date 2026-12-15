@@ -23,7 +23,7 @@ flowchart LR
 ```
 
 1. **Poll.** Every poll interval (default 15 seconds), the monitor calls the `Evaluate` API of NVHV on loopback and gets one verdict for the node. The chart starts NVHV with `--cadence=CONTINUOUS`, so the verdict holds only NVHV's continuous checks, the checks meant for a node in normal operation.
-2. **Read the Xid window.** Each request asks NVHV to read the Xid lines of the host journal since the end of the last window that the monitor read. The window moves forward only after the Xid checks ran and the health events of the poll were delivered or rejected for good. Thus, no Xid line is skipped: a window whose Xid checks did not run, or whose health events were not delivered, is read again as part of the next one. The position is saved in the state file, so a restarted monitor continues from it. The monitor sends the window even when Xid detection is off, so NVHV reads only the new lines of the journal.
+2. **Read the Xid window.** Each request asks NVHV to read the Xid lines of the host journal since the end of the last window that the monitor read. The window moves forward only after the Xid checks ran and the health events of the poll were delivered or rejected for good. Thus, a window whose Xid checks did not run, or whose health events could not be delivered, is read again as part of the next one. The position is saved in the state file, so a restarted monitor continues from it. The monitor sends the window even when Xid detection is off, so NVHV reads only the new lines of the journal.
 3. **Turn results into faults.** A result whose check ran and whose severity is `CRITICAL`, `WARNING` or `INFO` is a fault. A skipped result, an `UNKNOWN` result and a result whose data could not be collected are not faults. Xid results follow their own rules; see [Xid Detection](#xid-detection).
 4. **Publish what is new.** The monitor publishes a fault when it is new, or when its severity or recommended action changed. It does not publish the same fault again at every poll. A `PASS` of the same check and entity ends the record of a fault. Thus, if the fault comes back later, the monitor publishes it again.
 5. **Report outages.** If NVHV does not answer for longer than `unreachableThreshold`, or a kind of check keeps failing to collect its data for longer than `collectionFailureThreshold`, the monitor sends an outage event, and a healthy event when it ends. Both thresholds are 5 minutes by default; set them in the Helm values (see [Outage Thresholds](./configuration/nvhv-health-monitor.md#outage-thresholds)).
@@ -71,7 +71,7 @@ With Xid detection off (the default), the monitor drops every Xid result: it pub
 
 ### How Xids Are Read
 
-- **One window per poll.** Every poll, NVHV reads the Xid lines logged since the end of the last window. Each line falls in exactly one window. Thus, the monitor publishes each Xid line once, and the same Xid logged again in a later window is a new health event.
+- **One window per poll.** Every poll, NVHV reads the Xid lines logged since the end of the last window. Each line falls in exactly one window, so NVHV reads it once. The same Xid logged again in a later window is a new health event.
 - **Windows of at most 30 minutes.** After a long outage, the monitor reads the backlog oldest first, 30 minutes per poll. With Xid detection off, it skips a backlog older than 30 minutes, because it drops the Xid results anyway.
 - **Identical lines are grouped.** NVHV groups identical lines of one window into one event. Thus, 50 identical lines in one window give one health event.
 - **Line order is kept.** The monitor publishes the health events of one window in the order of their lines.
@@ -144,12 +144,13 @@ syslog-health-monitor:
     - SysLogsGPUFallenOff
 ```
 
+- `enabledChecks` replaces all the checks of the syslog health monitor, so keep every other check that you enabled, such as `SysLogsNICDriverError`.
 - If `SysLogsXIDError` stays enabled, both monitors report every Xid, under `SysLogsXIDError` and `NVHVXIDError`, and either one can start remediation.
 - The monitor publishes no Xid twice: its Xid window is already current, because it moves while Xid detection is off.
 - The `SysLogsXIDError` node conditions, and the nodes that the syslog health monitor quarantined for an Xid, stay. No healthy event comes under that check name anymore.
 - NVHV is not supported on Kata nodes. On a cluster of Kata nodes, keep `SysLogsXIDError`, and leave Xid detection off.
 
-To go back, set `xid.enabled: false` and add `SysLogsXIDError` back, in the same Helm release. Before that, on each node, stop the syslog health monitor and remove the `SysLogsXIDError` entry from `check_last_cursors` in its state file (`/var/run/nvsentinel/syslog_monitor/state.json` on the host by default). Otherwise, it publishes again every Xid that the NVHV Health Monitor handled meanwhile.
+To go back, set `xid.enabled: false` and add `SysLogsXIDError` back, in the same Helm release. Before that, on each node, stop the syslog health monitor and remove the `SysLogsXIDError` entry from `check_last_cursors` in its state file (`/var/run/nvsentinel/syslog_monitor/state.json` on the host by default). Otherwise, it publishes again every Xid that the NVHV Health Monitor handled meanwhile. The `NVHVXIDError` node conditions, and the nodes quarantined for them, stay: with Xid detection off, the monitor sends no healthy event for them, not even after a reboot.
 
 ## Configuration
 

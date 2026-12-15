@@ -212,7 +212,7 @@ nvhv-health-monitor:
     nvsentinel.dgxc.nvidia.com/kata.enabled: "false"
 ```
 
-The [Labeler](../labeler.md#kata-enabled) sets this label to `true` or `false` on every node.
+The [Labeler](../labeler.md#kata-enabled) sets this label to `true` or `false` on every node. If you set `global.nodeSelector`, it replaces this value, so add the label there.
 
 With `affinity` and `global.affinity` empty, the pod runs only on nodes whose `nvidia.com/gpu.deploy.client` label is `true` or absent. So it leaves a node while the GPU Operator pauses GPU clients, for example for a driver upgrade or a MIG change. A set `affinity` replaces this rule.
 
