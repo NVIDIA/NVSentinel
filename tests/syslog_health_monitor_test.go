@@ -576,6 +576,10 @@ func TestSyslogHealthMonitorSXIDDetection(t *testing.T) {
 			"kernel: [123.456789] nvidia-nvswitch0: SXid (PCI:0000:c3:00.0): 20009, Non-fatal, Link 28 RX Short Error Rate",
 			"kernel: [123.456790] nvidia-nvswitch0: SXid (PCI:0000:c3:00.0): 28006, Non-fatal, Link 29 MC TS crumbstore MCTO",
 			"kernel: [123.456791] nvidia-nvswitch0: SXid (PCI:0000:c3:00.0): 24007, Fatal, Link 30 sourcetrack timeout error",
+			// Switch-scope fatal: the line carries no Link segment (the shape
+			// of a switch entering firmware recovery mode). The event must
+			// publish with only the NVSWITCH and PCI entities.
+			"kernel: [123.456792] nvidia-nvswitch0: SXid (PCI:0000:c3:00.0): 10009, Fatal, Firmware recovery mode (0x3/0x219, 0x10e528, 0x0, 0x0/0x0, 0x0, 0x5630033, 0x0, 0x0",
 		}
 
 		expectedEventPatterns := []string{
@@ -585,6 +589,8 @@ func TestSyslogHealthMonitorSXIDDetection(t *testing.T) {
 
 		expectedConditionPattern := []string{
 			`ErrorCode:24007 NVSWITCH:0 PCI:0000:c3:00\.0 NVLINK:30 GPU:1 GPU_UUID:GPU-[0-9a-fA-F-]+ kernel:.*?nvidia-nvswitch0: SXid \(PCI:0000:c3:00\.0\): 24007, Fatal, Link 30.*?Recommended Action=CONTACT_SUPPORT`,
+			// No NVLINK/GPU/GPU_UUID tokens: the SXid is about the switch itself.
+			`ErrorCode:10009 NVSWITCH:0 PCI:0000:c3:00\.0 kernel:.*?nvidia-nvswitch0: SXid \(PCI:0000:c3:00\.0\): 10009, Fatal, Firmware recovery mode.*?Recommended Action=CONTACT_SUPPORT`,
 		}
 
 		helpers.InjectSyslogMessages(t, helpers.StubJournalHTTPPort, sxidMessages)

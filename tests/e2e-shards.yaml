@@ -112,6 +112,12 @@ amd64-mongodb:
   # fault_quarantine_test.go
   - TestPreCordonedNodeHandling
 
+  # fault_remediation_rule_sets_test.go
+  - TestFaultRemediationStopRuleSet
+
+  # node_drainer_rule_sets_test.go
+  - TestNodeDrainerStopRuleSet
+
   # scale_test.go
   - TestScaleHealthEvents
 
@@ -172,6 +178,9 @@ amd64-mongodb-percona:
   # fault_remediation_test.go
   - TestNewCRsAreCreatedAfterFaultsAreRemediated
 
+  # node_drainer_custom_drain_test.go
+  - TestNodeDrainerCustomDrain
+
   # node_drainer_test.go
   - TestNodeDrainerEvictionModes
   - TestNodeDrainerPartialDrain
@@ -191,6 +200,9 @@ amd64-postgresql:
   # fault_remediation_inprogress_test.go
   - TestEventDuringInProgressCRIsRetriedAfterCompletion
 
+  # fault_remediation_rule_sets_test.go
+  - TestFaultRemediationStopRuleSet
+
   # fault_remediation_test.go
   - TestNewCRsAreCreatedAfterFaultsAreRemediated
 
@@ -199,6 +211,12 @@ amd64-postgresql:
 
   # node_drainer_pod_policies_test.go
   - TestNodeDrainerPodPolicies
+
+  # node_drainer_custom_drain_test.go
+  - TestNodeDrainerCustomDrain
+
+  # node_drainer_rule_sets_test.go
+  - TestNodeDrainerStopRuleSet
 
   # node_drainer_test.go
   - TestNodeDrainerEvictionModes

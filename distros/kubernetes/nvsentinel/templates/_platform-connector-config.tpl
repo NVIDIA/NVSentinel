@@ -41,6 +41,10 @@ config.json: |
     "MaxNodeConditionMessageLength": {{ .Values.platformConnector.k8sConnector.maxNodeConditionMessageLength }},
     "CompactedHealthEventMsgLen": {{ .Values.platformConnector.k8sConnector.compactedHealthEventMsgLen }},
     "StoreConnectorMaxRetries": {{ .Values.platformConnector.mongodbStore.maxRetries }},
+    {{- /* The key is written only when the value is set. A release whose values predate the key renders none, and the connector applies its default. */}}
+    {{- with (.Values.platformConnector.postgresqlStore | default dict).retryWindow }}
+    "StoreConnectorRetryWindow": {{ . | quote }},
+    {{- end }}
     "enableMongoDBStorePlatformConnector": "{{ or .Values.global.mongodbStore.enabled (and .Values.global.datastore (eq (default "" .Values.global.datastore.provider) "mongodb")) }}",
     "enablePostgresDBStorePlatformConnector": {{ if and .Values.global.datastore .Values.global.datastore.provider }}{{ eq .Values.global.datastore.provider "postgresql" | quote }}{{ else }}"false"{{ end }}
     ,"enableNodeBindingAuth": "{{ include "nvsentinel.pcAuth.enabled" . | default "false" }}"

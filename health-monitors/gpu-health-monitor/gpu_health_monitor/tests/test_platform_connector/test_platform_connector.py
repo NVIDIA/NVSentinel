@@ -1822,9 +1822,8 @@ class TestPlatformConnectors(unittest.TestCase):
     def test_health_event_fault_is_published_again_for_the_gpu_in_rewritten_metadata(self) -> None:
         """A fault that lasts across the rewrite is published again for the board now in slot 0, so a GPU
         reset goes to that board. A copy without a UUID or PCI address for slot 0 names no other board.
-        The event for the old board is not recovered while the fault lasts: fault-quarantine and the node
-        condition clear a GPU fault by index and PCI address, so that recovery would also clear the new
-        event. When the fault clears, both events are recovered."""
+        The event for the old board stays active while the fault lasts. When the fault clears, both events
+        are recovered."""
         rewrite, poll = self._processor_on_metadata(
             self._metadata_with_gpus(
                 (0, "GPU-aaaaaaaa-0000-0000-0000-000000000000", "0000:17:00.0"),
@@ -1859,11 +1858,11 @@ class TestPlatformConnectors(unittest.TestCase):
             "GPU-cccccccc-0000-0000-0000-000000000000",
         ]
 
-    def test_health_event_recovery_leaves_out_a_uuid_that_rewritten_metadata_gives_to_another_gpu(self) -> None:
+    def test_health_event_recovery_keeps_the_published_uuid_after_metadata_is_rewritten(self) -> None:
         """When the board at 17:00 does not come up after the reboot, the board at 2a:00 becomes DCGM id 0.
         The faults of id 1 published from the previous boot's file name the UUID of that board. Their
-        recoveries leave that UUID out and clear them by index and PCI address: the node condition also
-        clears a GPU fault by UUID alone, so they would also clear the fault of id 0."""
+        recoveries name the same entities, with that UUID, so they do not match the fault of id 0, which
+        names another GPU index."""
         dbe, pages = "DCGM_FR_VOLATILE_DBE_DETECTED", "DCGM_FR_PENDING_PAGE_RETIREMENTS"
         uuid_a, uuid_b = "GPU-aaaaaaaa-0000-0000-0000-000000000000", "GPU-bbbbbbbb-0000-0000-0000-000000000000"
         rewrite, poll = self._processor_on_metadata(
@@ -1896,7 +1895,7 @@ class TestPlatformConnectors(unittest.TestCase):
             (False, [pages], board_b),
         ]
 
-        old_slot = {"GPU": "1", "PCI": "0000:2a:00.0"}
+        old_slot = {"GPU": "1", "PCI": "0000:2a:00.0", "GPU_UUID": uuid_a}
         # The double-bit error of id 1 clears while its page retirements stay pending.
         assert events({0: (dbe,), 1: (pages,)}) == [(True, [dbe], old_slot), (True, [dbe], board_b)]
         # Then id 1 recovers while board a still fails.

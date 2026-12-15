@@ -42,6 +42,8 @@ syslog-health-monitor:
     - SysLogsXIDError       # GPU XID hardware errors and GPU reset events
     - SysLogsSXIDError      # NVSwitch/NVLink SXID errors
     - SysLogsGPUFallenOff   # GPU fallen off the bus
+    # Optional: driver timeouts stopping a channel on a wedged GPU (non-fatal)
+    # - SysLogsGPUStopChannelTimeout
   
   logLevel: info
   

@@ -299,6 +299,11 @@ postgresql:
           CREATE OR REPLACE FUNCTION log_table_changes()
           RETURNS TRIGGER AS $$
           BEGIN
+              -- The health events retention deletes in batches. No consumer acts on a delete.
+              IF TG_OP = 'DELETE' AND TG_TABLE_NAME = 'health_events'
+                  AND current_setting('nvsentinel.health_events_cleanup', true) = 'on' THEN
+                  RETURN OLD;
+              END IF;
               IF TG_OP = 'DELETE' THEN
                   INSERT INTO datastore_changelog (table_name, record_id, operation, old_values)
                   VALUES (TG_TABLE_NAME, OLD.id, TG_OP, to_jsonb(OLD));

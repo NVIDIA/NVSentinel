@@ -57,6 +57,7 @@ Individual component feature documentation:
 - [Validation](./validation.md)
 - [Kubernetes Object Monitor](./kubernetes-object-monitor.md)
 - [NVCRE Certification Monitor](./nvcre-certification-monitor.md)
+- [NVHV Health Monitor](./nvhv-health-monitor.md)
 - [Circuit Breaker](./circuit-breaker.md)
 - [Cancelling Breakfix](./cancelling-breakfix.md)
 - [Event Exporter](./event-exporter.md)

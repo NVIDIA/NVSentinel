@@ -380,17 +380,22 @@ platformConnector:
     maxRetries: 3
   postgresqlStore:
     clientCertMountPath: "/etc/ssl/client-certs"
+    retryWindow: 5m
 ```
 
 If a PostgreSQL client certificate is mounted, platform-connectors first runs a `fix-cert-permissions` init container. The reason is that the PostgreSQL client rejects a key file that is group-readable or world-readable. `mongodbStore.maxRetries` limits the retries of a failed store write before the store connector drops the health event.
 
-The store connector holds a failed batch and retries it before it takes the next batch. As a result, a newer batch cannot overtake a pending fault or recovery.
+On PostgreSQL, the store connector also retries until `postgresqlStore.retryWindow` has passed since the first attempt of the write. The default is `5m`. A write to a PostgreSQL that is down fails at once, so the 3 default retries end after about 3.5 seconds. The window keeps the write through a restart or a failover of PostgreSQL. A MongoDB write waits up to 5 minutes for a reachable server, so the window does not apply to MongoDB.
+
+If you omit `retryWindow` or set a zero duration, the default applies. Negative and invalid durations are rejected. Retry delays start at 500 milliseconds and double after each failure, up to a maximum of 3 seconds. If a write still fails when the connector has used its retries, the connector drops the batch and logs `Max retries exceeded, dropping health events permanently` at Error. `platform_connector_workqueue_retries_total_databaseStore` counts each retry.
+
+The store connector holds a failed batch and retries it before it takes the next batch. As a result, a newer batch cannot overtake a pending fault or recovery. Newer batches wait in memory while the connector retries. There is no persistent queue and no ingress memory limit.
 
 The datastore can reject a health event for its content, for example a check name that is longer than its PostgreSQL column. Such a health event gets the same answer on every attempt. The store connector does not retry it. It drops that health event, logs it at Error, and stores the health events after it in the batch.
 
-At shutdown, the loops get up to 10 seconds to finish before the datastore client closes. The store connector logs at Error each batch that it drops during a write. It logs the batches that are still in the queue when its loop stops as one Error line with their count. Shutdown does not wait for a connector that does not stop within 5 seconds after that. Shutdown then closes the connections and logs at Error the number of batches that the connector still holds.
+At shutdown, the loops get up to 10 seconds to finish before the datastore client closes, and `retryWindow` does not extend this time. The store connector logs at Error each batch that it drops during a write. It logs the batches that are still in the queue when its loop stops as one Error line with their count. Shutdown does not wait for a connector that does not stop within 5 seconds after that. Shutdown then closes the connections and logs at Error the number of batches that the connector still holds.
 
-The deployment platform connector does not use this queue. It writes each batch one time per request, so the retries above and `mongodbStore.maxRetries` do not apply there.
+The deployment platform connector does not use this queue. It writes each batch one time per request, so the retries above, `mongodbStore.maxRetries` and `postgresqlStore.retryWindow` do not apply there.
 
 To rotate certificates without a restart of the pods, see [Client Certificate Rotation](./README.md#client-certificate-rotation).
 
@@ -477,7 +482,7 @@ One node condition message can carry several health events. The connector compac
 
 If the result still does not fit, the connector removes diagnostic text. It also shortens GPU UUID values to 8 characters plus `...` when the same entry also has a GPU or PCI identifier. This form keeps the error code, entity tokens and recommended action. The connector uses this form only when it saves bytes.
 
-A healthy GPU event clears an entry that names its GPU index and PCI address, or its complete GPU UUID. A shortened UUID does not match, so a shortened entry clears only through its GPU index and PCI address.
+A healthy event with entities clears an entry when the entry's entities are a superset of the event's entities. If the event has error codes, the entry must also have one of them. A healthy event with no entities clears every entry, whatever its error codes. A shortened UUID in an entry matches the full UUID of the event by its prefix, and every other entity of the event must also be in the entry.
 
 If the list still exceeds the limit, a byte-level cut is the final fallback. Lower this value to fit more health events into one condition. Raise it to keep more of the original text of each health event.
 
@@ -508,9 +513,9 @@ The deployment platform connector is disabled by default. To move to it, do thes
 
 1. Set `platformConnector.deployment.enabled: true` on the umbrella chart. Keep every publisher on `publishTo: socket`. The chart then renders the Deployment, its Service, its certificate and its network policy. The replicas need the idempotency index. The datastore setup creates it, like every other index. On MongoDB, the setup Job creates it. On PostgreSQL, the components that create the tables also create the index when they start: fault-quarantine, fault-remediation, health-events-analyzer and node-drainer. Unlike these components, platform-connectors does not create it. A replica exits after it waits five minutes for the index. Thus a missing index shows as CrashLoopBackOff, not as a pod that is quietly not ready. The replica tries again after each restart until the index exists. Wait until the replicas are ready.
 2. Move the publishers to the deployment platform connector. Then disable the DaemonSet:
-   1. Set `publishTo: deployment` on each enabled monitor subchart: `gpu-health-monitor`, `syslog-health-monitor`, `nic-health-monitor`, `kubernetes-object-monitor`, `slurm-drain-monitor`, `csp-health-monitor`, `nvcre-certification-monitor` and `health-events-analyzer`.
+   1. Set `publishTo: deployment` on each enabled monitor subchart: `gpu-health-monitor`, `syslog-health-monitor`, `nic-health-monitor`, `nvhv-health-monitor`, `kubernetes-object-monitor`, `slurm-drain-monitor`, `csp-health-monitor`, `nvcre-certification-monitor` and `health-events-analyzer`.
    2. If the MaintenanceRequest controller of lifecycle-manager is enabled, set `lifecycle-manager.publishTo: deployment`. See [Lifecycle Manager](lifecycle-manager.md#maintenancerequest-controller).
-   3. If preflight is enabled, set `preflight.publishTo: deployment`. The webhook then gives each injected check the target, the token path and the CA bundle. It also puts the publisher label on the tenant pod. The preflight controller keeps a copy of the CA bundle in a ConfigMap named `nvsentinel-platform-connector-ca`, in each namespace that it injects into. It updates the copies when cert-manager rotates the CA. See [Preflight](preflight.md#publishing-to-the-deployment-platform-connector).
+   3. If preflight is enabled, set `preflight.publishTo: deployment`. The webhook then gives each injected check the target, the token path and the CA bundle. It also puts the publisher label on the tenant pod. The preflight controller keeps a copy of the CA bundle in a ConfigMap named `nvsentinel-platform-connector-ca`, in each namespace that it injects into. It updates the copies when the CA changes. See [Preflight](preflight.md#publishing-to-the-deployment-platform-connector).
    4. Set `platformConnector.daemonset.enabled: false` last. This removes the DaemonSet and its RBAC. The chart refuses this value while an enabled publisher still uses `publishTo: socket`. Also, gpu-health-monitor still mounts the socket directory `/var/run/nvsentinel` of the node, and this directory must exist. The DaemonSet creates it. After a node restart, the directory is gone, because `/var/run` is not persistent. Thus, while gpu-health-monitor runs, keep the DaemonSet or create the directory on each node in another way.
 
 A publisher on `publishTo: deployment` gets its connection settings from the chart as `HEALTH_PUBLISH_*` environment variables: the target, the token path and the CA bundle. With `global.platformConnectorDeployment.tls.mode: insecureDevelopmentMode`, the publisher gets `HEALTH_PUBLISH_INSECURE=true` instead of the CA bundle. The token is the same projected token that the publisher uses on the socket path. See [Authentication](authentication.md#deployment-platform-connector). The client in the publisher works as follows:
@@ -522,7 +527,7 @@ A publisher on `publishTo: deployment` gets its connection settings from the cha
 - The pause between two attempts is at most 30 seconds. The client retries the connection at most 10 seconds apart. Thus the client delivers a batch within about 30 seconds after the deployment platform connector is available again.
 - A monitor can stop waiting earlier, because its context ended or its own timeout expired. The client then withdraws the batch at once, even when the batch is already on the wire.
 - An attempt can be cut or can time out after the deployment platform connector stores the batch. This can leave a duplicate next to the health event that the monitor sends again. The deployment platform connector tolerates this duplicate.
-- The deployment platform connector can refuse a batch permanently. It does this if the batch is invalid, or if the datastore rejects the batch for its content. It also does this if the batch names a node that the monitor has no permission to report on. The client then reports the batch as rejected at once and does not retry. If the datastore rejects a health event for its content, the health events before it in the batch can already be in the datastore. The deployment platform connector does not store the health events after it. For each permanent rejection, syslog-health-monitor skips the journal entry. Both nic-health-monitor and health-events-analyzer drop the health event and count it.
+- The deployment platform connector can refuse a batch permanently. It does this if the batch is invalid, or if the datastore rejects the batch for its content. It also does this if the batch names a node that the monitor has no permission to report on. The client then reports the batch as rejected at once and does not retry. If the datastore rejects a health event for its content, the health events before it in the batch can already be in the datastore. The deployment platform connector does not store the health events after it. For each permanent rejection, syslog-health-monitor skips the journal entry. Both nic-health-monitor and health-events-analyzer drop the health event and count it. nvhv-health-monitor records the faults of the batch as reported, moves its Xid window on, and counts the batch in `nvhv_health_monitor_publish_failures_total`.
 - `nvsentinel_health_events_publisher_dropped_total` counts the drops by reason. See [METRICS.md](../METRICS.md#health-event-publisher).
 
 The deployment platform connector has its own network policy for the gRPC port. The metrics port is open through the `metrics-access` policy of the chart, as for the other components. The gRPC port admits these pods:
@@ -531,9 +536,10 @@ The deployment platform connector has its own network policy for the gRPC port. 
 - Pods with the label `nvsentinel.nvidia.com/health-publisher: "true"` in the namespace of each entry in `global.platformConnectorAuth.crossNodeServiceAccounts`. A publisher that this chart does not ship must put the label on its pods itself.
 - Pods with the same label in the namespaces that the preflight webhook injects into, while `preflight.publishTo` is `deployment`. The policy uses `preflight.namespaceSelector`, so the webhook and the policy select the same namespaces. The webhook puts the label on the tenant pods.
 
-Two publishers can run on the host network:
+Three publishers can run on the host network:
 
 - gpu-health-monitor, when `useHostNetworking` is set or the DCGM mode (`global.dcgm.mode`) is `external-hostengine`.
+- nvhv-health-monitor, when the DCGM mode is `external-hostengine`.
 - The preflight checks, when their workload pods use the host network (`preflight.hostNetworkWorkloads: true`).
 
 A CNI that enforces network policies identifies such a pod by its node, not by its labels. Thus, while such a publisher uses the deployment platform connector, the chart opens the gRPC rule to every source. The chart annotates the policy to say so. It also prints the same note at install and upgrade time. In all cases, the token of the caller decides who can publish. On a CNI that does not enforce network policies, the policy has no effect.
@@ -565,6 +571,147 @@ The replicas verify the idempotency index one time, before they become ready. To
 4. Run the datastore setup again, so that the index exists. On MongoDB, delete the completed setup Job. Then run a Helm upgrade, or a manual sync of the GitOps application. On PostgreSQL, restart a component that creates the tables.
 5. Scale the Deployment up again. The replicas verify the index again when they start.
 6. If you stopped the reconciliation in step 1, start it again.
+
+### Server Certificate
+
+With `global.platformConnectorDeployment.tls.mode: required`, the deployment platform connector serves TLS with a certificate from a Secret. Each component that sends health events to it checks this certificate against the CA in the `ca.crt` key of the same Secret.
+
+```yaml
+global:
+  platformConnectorDeployment:
+    tls:
+      mode: required
+      certProvider: cert-manager # or user-supplied
+      userSuppliedCert:
+        secretName: ""
+```
+
+- `cert-manager` (default): the chart creates a CA and the server certificate with cert-manager, and cert-manager renews them.
+- `user-supplied`: you create the Secret. The chart creates no cert-manager objects for the deployment platform connector. Other NVSentinel components can still need cert-manager.
+
+#### Use your own certificate
+
+The steps below are for a new install, or for a release where the deployment platform connector is off. If it already runs with cert-manager, follow [Switch an existing install to user-supplied](#switch-an-existing-install-to-user-supplied) instead.
+
+1. Create a certificate for the Service. Publishers connect to `platform-connector-deployment.<namespace>.svc.<cluster domain>` and check that name, so the certificate must list it in its subject alternative names. With the release namespace `nvsentinel` and the default cluster domain, use these names:
+   - `platform-connector-deployment.nvsentinel.svc.cluster.local` (required)
+   - `platform-connector-deployment` and `platform-connector-deployment.nvsentinel.svc` (optional, the short forms that the cert-manager certificate also contains)
+2. Check the certificate against the CA, check its names, and check that the key belongs to the certificate:
+
+   ```bash
+   openssl verify -partial_chain -purpose sslserver -trusted ca.crt -untrusted tls.crt tls.crt
+   openssl x509 -in tls.crt -noout -ext subjectAltName
+   openssl x509 -in tls.crt -noout -pubkey | openssl sha256
+   openssl pkey -in tls.key -pubout | openssl sha256
+   ```
+
+   The first command must print `tls.crt: OK`. The second must list the required name. The last two must print the same hash.
+3. Put the certificate, its key and the CA in a Secret in the release namespace. Do not use the name `platform-connector-deployment-grpc-cert`, because the cert-manager provider uses it:
+
+   ```bash
+   kubectl create secret generic platform-connector-deployment-user-tls -n nvsentinel \
+     --from-file=tls.crt --from-file=tls.key --from-file=ca.crt
+   ```
+
+4. Give the chart the Secret name. On a new install, also pass the values that you install with:
+
+   ```bash
+   helm upgrade --install nvsentinel <chart> -n nvsentinel --reset-then-reuse-values \
+     --set global.platformConnectorDeployment.tls.certProvider=user-supplied \
+     --set global.platformConnectorDeployment.tls.userSuppliedCert.secretName=platform-connector-deployment-user-tls
+   ```
+
+The chart fails to render if the Secret name is missing. It cannot check the Secret itself. If the Secret has no `ca.crt` key, the publisher pods do not start. This includes preflight and lifecycle-manager, whose webhooks then reject new pods or requests.
+
+#### Renew the certificate
+
+You renew the certificate yourself. The deployment platform connector loads a new certificate and key from the Secret without a restart. The publishers read `ca.crt` again when they open a new connection. Check each new certificate as in step 2 above before you put it in the Secret.
+
+If the new certificate has the same CA, replace `tls.crt` and `tls.key` in the Secret. Nothing else changes:
+
+```bash
+kubectl create secret generic platform-connector-deployment-user-tls -n nvsentinel \
+  --from-file=tls.crt --from-file=tls.key --from-file=ca.crt \
+  --dry-run=client -o yaml | kubectl apply -f -
+```
+
+If the new certificate has a different CA, change the Secret three times, so that the publishers trust the new CA before the server uses it:
+
+1. Put both the old and the new CA in `ca.crt`. Leave `tls.crt` and `tls.key` as they are. The commands below expect the new CA in `new-ca.crt`:
+
+   ```bash
+   kubectl get secret platform-connector-deployment-user-tls -n nvsentinel -o jsonpath='{.data.ca\.crt}' | base64 -d > old-ca.crt
+   if grep -q "BEGIN CERTIFICATE" old-ca.crt && grep -q "BEGIN CERTIFICATE" new-ca.crt; then
+     { cat old-ca.crt; echo; cat new-ca.crt; } > both-ca.crt
+     kubectl patch secret platform-connector-deployment-user-tls -n nvsentinel --type merge \
+       -p "{\"data\":{\"ca.crt\":\"$(base64 < both-ca.crt | tr -d '\n')\"}}"
+   else
+     echo "Could not read old-ca.crt or new-ca.crt. The Secret is unchanged."
+   fi
+   ```
+
+2. Wait at least 4 minutes. With the default kubelet settings, a running pod sees a change to a mounted Secret or ConfigMap within about 90 seconds. Tenant pods of preflight take up to twice as long, because the preflight controller copies the CA into a ConfigMap in their namespace after its own pod sees the change. Then put the new `tls.crt` and `tls.key` in the Secret, and keep both CAs:
+
+   ```bash
+   kubectl create secret generic platform-connector-deployment-user-tls -n nvsentinel \
+     --from-file=tls.crt --from-file=tls.key --from-file=ca.crt=both-ca.crt \
+     --dry-run=client -o yaml | kubectl apply -f -
+   ```
+
+3. Check that every replica serves the new certificate. The loop below prints the fingerprint that each replica serves, and then the fingerprint of the new certificate:
+
+   ```bash
+   for pod in $(kubectl get pods -n nvsentinel -l app.kubernetes.io/name=platform-connector-deployment --field-selector=status.phase=Running -o name); do
+     kubectl port-forward -n nvsentinel --address 127.0.0.1 "$pod" :50051 > pf.log 2>&1 & pf=$!
+     sleep 3
+     port=$(sed -n 's/^Forwarding from 127.0.0.1:\([0-9]*\) .*/\1/p' pf.log)
+     if [ -z "$port" ]; then echo "$pod: port-forward failed"; cat pf.log; kill "$pf" 2>/dev/null; break; fi
+     echo "$pod $(openssl s_client -connect "127.0.0.1:$port" </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256)"
+     kill "$pf"; wait "$pf" 2>/dev/null
+   done
+   openssl x509 -in tls.crt -noout -fingerprint -sha256
+   ```
+
+   Continue only when every replica shows the fingerprint of `tls.crt`. If a replica still shows the old fingerprint after a few minutes, run `kubectl rollout restart deployment/platform-connector-deployment -n nvsentinel`, wait for `kubectl rollout status`, and check again. If the loop fails for a pod that no longer exists, run it again.
+4. Put only the new CA in `ca.crt`:
+
+   ```bash
+   kubectl create secret generic platform-connector-deployment-user-tls -n nvsentinel \
+     --from-file=tls.crt --from-file=tls.key --from-file=ca.crt=new-ca.crt \
+     --dry-run=client -o yaml | kubectl apply -f -
+   ```
+
+Publishers that this chart does not ship need the same CA changes in their own copy of the CA.
+
+If a publisher does not trust the server certificate yet, its connection fails. The publisher retries for up to 5 minutes. Then it drops the batch, and the monitor sends the health event again on its next cycle.
+
+#### Switch an existing install to user-supplied
+
+To switch from cert-manager without failed connections, first move the deployment platform connector to a Secret that you own, with the certificate and CA that it uses now. Then change the certificate as in [Renew the certificate](#renew-the-certificate).
+
+1. Copy the current certificate, key and CA into a Secret that you own:
+
+   ```bash
+   src=platform-connector-deployment-grpc-cert
+   kubectl create secret generic platform-connector-deployment-user-tls -n nvsentinel \
+     --from-file=tls.crt=<(kubectl get secret $src -n nvsentinel -o jsonpath='{.data.tls\.crt}' | base64 -d) \
+     --from-file=tls.key=<(kubectl get secret $src -n nvsentinel -o jsonpath='{.data.tls\.key}' | base64 -d) \
+     --from-file=ca.crt=<(kubectl get secret $src -n nvsentinel -o jsonpath='{.data.ca\.crt}' | base64 -d)
+   ```
+
+2. Switch to `user-supplied` with that Secret, as in step 4 of [Use your own certificate](#use-your-own-certificate). The server and the publishers restart, because they mount a different Secret. They still use the same certificate and CA. Then list the pods that still mount the old Secret:
+
+   ```bash
+   kubectl get pods -n nvsentinel -o json | jq -r '.items[]
+     | select(.status.phase != "Failed" and .status.phase != "Succeeded")
+     | select(any(.spec.volumes[]?; .secret.secretName == "platform-connector-deployment-grpc-cert"))
+     | .metadata.name'
+   ```
+
+   Continue only when the list is empty. Delete any pod that remains, for example one of a DaemonSet with the `OnDelete` update strategy.
+3. Replace the certificate with yours. If your CA is different, use the steps for a different CA in [Renew the certificate](#renew-the-certificate).
+
+cert-manager stops renewing the copied certificate after step 2, so finish the switch before it expires. After the switch, you can delete the old `platform-connector-deployment-grpc-cert` and `platform-connector-deployment-ca` Secrets.
 
 ## Kubernetes Authentication
 

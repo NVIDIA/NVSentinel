@@ -167,9 +167,14 @@ func (c *Connectors) addStore(ctx context.Context, raw map[string]any) error {
 		return fmt.Errorf("store connector settings: %w", err)
 	}
 
+	retryWindow, err := storeRetryWindow(raw)
+	if err != nil {
+		return fmt.Errorf("store connector settings: %w", err)
+	}
+
 	queue := c.queue(ctx, "databaseStore")
 
-	c.Store, err = store.InitializeDatabaseStoreConnector(ctx, queue, c.opts.CertMountPath, int(maxRetries))
+	c.Store, err = store.InitializeDatabaseStoreConnector(ctx, queue, c.opts.CertMountPath, int(maxRetries), retryWindow)
 	if err != nil {
 		return fmt.Errorf("failed to initialize database store connector: %w", err)
 	}
@@ -453,5 +458,35 @@ func (c *Connectors) stopLoops() {
 
 	for _, loop := range c.loops {
 		loop.stop()
+	}
+}
+
+// storeRetryWindow reads StoreConnectorRetryWindow, how long the store
+// connector keeps retrying a failed PostgreSQL write. A MongoDB write waits
+// for a reachable server itself, so MongoDB keeps no window and its retries
+// stay as StoreConnectorMaxRetries sets them. An absent or zero value selects
+// store.DefaultPostgreSQLRetryWindow, as a chart that predates the key renders
+// none, and a negative or unreadable one is refused.
+func storeRetryWindow(raw map[string]any) (time.Duration, error) {
+	if !configfile.Bool(raw, "enablePostgresDBStorePlatformConnector") {
+		return 0, nil
+	}
+
+	if _, ok := raw["StoreConnectorRetryWindow"]; !ok {
+		return store.DefaultPostgreSQLRetryWindow, nil
+	}
+
+	window, err := configfile.Duration(raw, "StoreConnectorRetryWindow")
+	if err != nil {
+		return 0, err
+	}
+
+	switch {
+	case window < 0:
+		return 0, fmt.Errorf("StoreConnectorRetryWindow must not be negative, got %s", window)
+	case window == 0:
+		return store.DefaultPostgreSQLRetryWindow, nil
+	default:
+		return window, nil
 	}
 }

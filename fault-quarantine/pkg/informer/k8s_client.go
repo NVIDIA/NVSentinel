@@ -17,6 +17,7 @@ package informer
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -31,6 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
@@ -65,6 +67,14 @@ type FaultQuarantineClient struct {
 	uncordonedReasonLabelKey string
 	nodeLocks                sync.Map // map[string]*semaphore.Weighted, one permit per node
 	nodePatcher              kubeclient.NodePatcher
+	// restConfig is the configuration of the clients, after the rate limits and the audit wrapper.
+	restConfig *rest.Config
+}
+
+// RESTConfig returns the Kubernetes client configuration of the module: its kubeconfig, rate limits and audit wrapper.
+// The kubernetes datastore provider builds its NodeHealth client from it (ADR-067). Do not change the returned value.
+func (c *FaultQuarantineClient) RESTConfig() *rest.Config {
+	return c.restConfig
 }
 
 // NewFaultQuarantineClient constructs a FaultQuarantineClient using the
@@ -113,6 +123,7 @@ func newFaultQuarantineClient(config *rest.Config, dryRun bool,
 		DynamicClient: dynamicClient,
 		DryRunMode:    dryRun,
 		NodeInformer:  nodeInformer,
+		restConfig:    config,
 	}
 
 	return client, nil
@@ -214,6 +225,24 @@ func (c *FaultQuarantineClient) SetLabelKeys(cordonedReasonKey, uncordonedReason
 	c.uncordonedReasonLabelKey = uncordonedReasonKey
 }
 
+// ErrNodeReplaced is the error of UpdateNode for a Node that has another UID than the one of WithNodeUID: someone
+// deleted the Node and created it again with the same name.
+var ErrNodeReplaced = stderrors.New("the node was created again with the same name")
+
+type nodeUIDKey struct{}
+
+// WithNodeUID returns ctx for the updates of the Node with uid. UpdateNode then checks the UID of the Node that it
+// changes on each attempt, also on a retry after a conflict, and returns ErrNodeReplaced for another UID.
+func WithNodeUID(ctx context.Context, uid types.UID) context.Context {
+	return context.WithValue(ctx, nodeUIDKey{}, uid)
+}
+
+// VersionEachPatch puts the resourceVersion in each Node patch of UpdateNode, also in a patch that changes only
+// labels or annotations (kubeclient.NodePatcher.Versioned). Call it before the first update.
+func (c *FaultQuarantineClient) VersionEachPatch() {
+	c.nodePatcher.Versioned = true
+}
+
 func (c *FaultQuarantineClient) UpdateNode(ctx context.Context, nodeName string, updateFn func(*v1.Node) error) error {
 	value, _ := c.nodeLocks.LoadOrStore(nodeName, semaphore.NewWeighted(1))
 	lock := value.(*semaphore.Weighted)
@@ -223,12 +252,27 @@ func (c *FaultQuarantineClient) UpdateNode(ctx context.Context, nodeName string,
 	}
 	defer lock.Release(1)
 
+	cached, mutate := c.cachedNodeForPatch(nodeName), updateFn
+	if uid, ok := ctx.Value(nodeUIDKey{}).(types.UID); ok {
+		if cached != nil && cached.UID != uid {
+			cached = nil // the cache can still hold an earlier Node, so the patcher reads the Node from the API server
+		}
+
+		mutate = func(node *v1.Node) error {
+			if node.UID != uid {
+				return fmt.Errorf("node %s has the UID %s, not %s: %w", nodeName, node.UID, uid, ErrNodeReplaced)
+			}
+
+			return updateFn(node)
+		}
+	}
+
 	changed, err := c.nodePatcher.Patch(
 		ctx,
 		c.Clientset.CoreV1().Nodes(),
 		nodeName,
-		c.cachedNodeForPatch(nodeName),
-		updateFn,
+		cached,
+		mutate,
 	)
 	if err != nil {
 		return err
@@ -391,45 +435,62 @@ func (c *FaultQuarantineClient) QuarantineNodeAndSetAnnotations(
 	alreadyQuarantined := false
 
 	updateFn := func(node *v1.Node) error {
-		alreadyQuarantined = hasNonEmptyQuarantineHealthEvent(node)
+		var err error
 
-		// A live quarantine is real, so a dry-run marker left on the node (for example
-		// after a rollback to a version that does not know it) must not survive it.
-		if !c.DryRunMode {
-			delete(node.Annotations, common.QuarantineHealthEventDryRunAnnotationKey)
-		}
+		alreadyQuarantined, err = c.QuarantineNode(ctx, node, taints, isCordon, annotations, labels)
 
-		if len(taints) > 0 {
-			if err := c.applyTaints(ctx, node, taints, nodename); err != nil {
-				return fmt.Errorf("failed to apply taints to node %s: %w", nodename, err)
-			}
-		}
-
-		if isCordon {
-			c.handleCordon(ctx, node, nodename)
-		}
-
-		if len(annotations) > 0 {
-			if err := c.applyAnnotations(ctx, node, annotations, nodename); err != nil {
-				return err
-			}
-		}
-
-		if len(labels) > 0 {
-			labelsToApply, err := labelsWithSessionWinners(node, labels)
-			if err != nil {
-				return fmt.Errorf("failed to get merged applied labels on node %s: %w", nodename, err)
-			}
-
-			c.applyLabels(ctx, node, labelsToApply, nodename)
-		}
-
-		return nil
+		return err
 	}
 
 	err := c.UpdateNode(ctx, nodename, updateFn)
 
 	return alreadyQuarantined, err
+}
+
+// QuarantineNode applies the taints, the cordon, the annotations and the labels of a quarantine to node, which an
+// UpdateNode mutator holds. It reports whether node already had a quarantine before the change.
+func (c *FaultQuarantineClient) QuarantineNode(
+	ctx context.Context,
+	node *v1.Node,
+	taints []config.Taint,
+	isCordon bool,
+	annotations map[string]string,
+	labels map[string]string,
+) (bool, error) {
+	alreadyQuarantined := hasNonEmptyQuarantineHealthEvent(node)
+
+	// A live quarantine is real, so a dry-run marker left on the node (for example
+	// after a rollback to a version that does not know it) must not survive it.
+	if !c.DryRunMode {
+		delete(node.Annotations, common.QuarantineHealthEventDryRunAnnotationKey)
+	}
+
+	if len(taints) > 0 {
+		if err := c.applyTaints(ctx, node, taints, node.Name); err != nil {
+			return alreadyQuarantined, fmt.Errorf("failed to apply taints to node %s: %w", node.Name, err)
+		}
+	}
+
+	if isCordon {
+		c.handleCordon(ctx, node, node.Name)
+	}
+
+	if len(annotations) > 0 {
+		if err := c.applyAnnotations(ctx, node, annotations, node.Name); err != nil {
+			return alreadyQuarantined, err
+		}
+	}
+
+	if len(labels) > 0 {
+		labelsToApply, err := labelsWithSessionWinners(node, labels)
+		if err != nil {
+			return alreadyQuarantined, fmt.Errorf("failed to get merged applied labels on node %s: %w", node.Name, err)
+		}
+
+		c.applyLabels(ctx, node, labelsToApply, node.Name)
+	}
+
+	return alreadyQuarantined, nil
 }
 
 func labelsWithSessionWinners(node *v1.Node, labels map[string]string) (map[string]string, error) {
@@ -572,7 +633,7 @@ func mergeQuarantineHealthEventAnnotation(existingValue, incomingValue string) (
 		existingValue,
 		incomingValue,
 		"quarantine health event",
-		parseHealthEventsAnnotation,
+		ParseHealthEventsAnnotation,
 		mergeHealthEventsAnnotations,
 	)
 }
@@ -735,7 +796,9 @@ func mergeAppliedLabels(existingLabels, incomingLabels []config.AppliedLabel) []
 	return mergedLabels
 }
 
-func parseHealthEventsAnnotation(value string) (*healthEventsAnnotation.HealthEventsAnnotationMap, error) {
+// ParseHealthEventsAnnotation parses the value of the quarantineHealthEvent annotation. It also accepts the old
+// format, which holds one event object in place of an array.
+func ParseHealthEventsAnnotation(value string) (*healthEventsAnnotation.HealthEventsAnnotationMap, error) {
 	healthEventsMap := healthEventsAnnotation.NewHealthEventsAnnotationMap()
 	if err := json.Unmarshal([]byte(value), healthEventsMap); err == nil {
 		return healthEventsMap, nil

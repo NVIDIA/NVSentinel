@@ -504,6 +504,116 @@ def test_connect_reads_the_attributes_of_each_gpu_once(watchers) -> None:
     assert [c.args for c in discovery.GetGpuAttributes.call_args_list] == [(0,), (1,)]
 
 
+def _install_identity_fields(monkeypatch, values_by_gpu: dict[int, dict[int, str]]) -> MagicMock:
+    """Serve the GPU identity fields through dcgmGetValuesSince_v2, as the watcher reads them."""
+
+    def read(handle, group, field_group, since, callback, user_data):
+        for gpu, fields in values_by_gpu.items():
+            raw = [
+                SimpleNamespace(fieldId=field_id, status=0, value=SimpleNamespace(str=text))
+                for field_id, text in fields.items()
+            ]
+            assert callback(dcgm.dcgm_fields.DCGM_FE_GPU, gpu, raw, len(raw), user_data) == 0
+        return 1
+
+    reader = MagicMock(side_effect=read)
+    monkeypatch.setattr(dcgm.dcgm_agent, "dcgmGetValuesSince_v2", reader, raising=False)
+    monkeypatch.setattr(dcgm.dcgm_agent, "dcgmFieldValueEntityEnumeration_f", lambda callback: callback, raising=False)
+    return reader
+
+
+UUID_FIELD = dcgm.dcgm_fields.DCGM_FI_DEV_UUID
+PCI_FIELD = dcgm.dcgm_fields.DCGM_FI_DEV_PCI_BUSID
+
+
+def test_gpu_identities_come_from_the_fields_in_the_metadata_format(watchers, monkeypatch) -> None:
+    """DCGM reports an 8-digit PCI domain in uppercase; the identities use the metadata file's format."""
+    watcher = _make_watcher()
+    watchers.append(watcher)
+    watcher._field_group = SimpleNamespace(fieldGroupId=456)
+    reader = _install_identity_fields(
+        monkeypatch,
+        {
+            0: {UUID_FIELD: "GPU-aaaa", PCI_FIELD: "00000000:1A:00.0"},
+            1: {UUID_FIELD: "GPU-bbbb", PCI_FIELD: "00000000:2B:00.0"},
+        },
+    )
+
+    watcher._read_gpu_identities(MagicMock(), MagicMock(), [0, 1])
+
+    assert watcher._gpu_identities == {
+        0: dcgm.types.GpuIdentity(uuid="GPU-aaaa", pci="0000:1a:00.0"),
+        1: dcgm.types.GpuIdentity(uuid="GPU-bbbb", pci="0000:2b:00.0"),
+    }
+    # The identities are kept for the connection and not read again.
+    watcher._read_gpu_identities(MagicMock(), MagicMock(), [0, 1])
+    assert reader.call_count == 1
+
+
+def test_gpu_identities_do_not_depend_on_device_attributes(watchers, monkeypatch) -> None:
+    """An older hostengine rejects the device attribute request; the identity fields still work."""
+    watcher = _make_watcher()
+    watchers.append(watcher)
+    handle = MagicMock()
+    handle.GetSystem.return_value.discovery.GetEntityGroupEntities.return_value = [0]
+    handle.GetSystem.return_value.discovery.GetGpuAttributes.side_effect = (
+        dcgm.dcgm_structs.DCGMError_FunctionNotFound()
+    )
+    watcher._get_gpu_identifiers(handle)
+    watcher._field_group = SimpleNamespace(fieldGroupId=456)
+    _install_identity_fields(monkeypatch, {0: {UUID_FIELD: "GPU-aaaa", PCI_FIELD: "00000000:1A:00.0"}})
+
+    watcher._read_gpu_identities(handle, MagicMock(), [0])
+
+    assert watcher._gpu_identities == {0: dcgm.types.GpuIdentity(uuid="GPU-aaaa", pci="0000:1a:00.0")}
+
+
+def test_gpu_identities_wait_until_every_gpu_has_both_fields(watchers, monkeypatch) -> None:
+    """A missing or marker value leaves the identities unset, so the processor compares later."""
+    watcher = _make_watcher()
+    watchers.append(watcher)
+    watcher._field_group = SimpleNamespace(fieldGroupId=456)
+    _install_identity_fields(
+        monkeypatch,
+        {
+            0: {UUID_FIELD: "GPU-aaaa", PCI_FIELD: "00000000:1A:00.0"},
+            1: {UUID_FIELD: "<<<NOT_SUPPORTED>>>", PCI_FIELD: "00000000:2B:00.0"},
+        },
+    )
+
+    watcher._read_gpu_identities(MagicMock(), MagicMock(), [0, 1])
+
+    assert watcher._gpu_identities is None
+
+
+def test_gpu_identities_stay_unset_when_the_read_fails(watchers, monkeypatch) -> None:
+    watcher = _make_watcher()
+    watchers.append(watcher)
+    watcher._field_group = SimpleNamespace(fieldGroupId=456)
+    monkeypatch.setattr(
+        dcgm.dcgm_agent, "dcgmGetValuesSince_v2", MagicMock(side_effect=RuntimeError("boom")), raising=False
+    )
+    monkeypatch.setattr(dcgm.dcgm_agent, "dcgmFieldValueEntityEnumeration_f", lambda callback: callback, raising=False)
+
+    watcher._read_gpu_identities(MagicMock(), MagicMock(), [0])
+
+    assert watcher._gpu_identities is None
+
+
+@pytest.mark.parametrize(
+    "bus_id, want",
+    [
+        ("00000000:1A:00.0", "0000:1a:00.0"),
+        ("00000001:2B:00.1", "0001:2b:00.1"),
+        ("0000:17:00.0", "0000:17:00.0"),
+        ("", ""),
+        ("not-a-bus-id", "not-a-bus-id"),
+    ],
+)
+def test_normalize_pci_address(bus_id: str, want: str) -> None:
+    assert dcgm._normalize_pci_address(bus_id) == want
+
+
 def test_connect_with_the_check_disabled_reads_only_serials(watchers) -> None:
     """Without the check, identifiers that lack the vBIOS field are not an error."""
     watcher = _make_watcher(enabled=False)
@@ -526,6 +636,9 @@ def test_connect_without_attribute_support_continues_without_serials_and_version
 
     with caplog.at_level("WARNING"):
         assert watcher._get_gpu_identifiers(handle) == ({}, {})
+
+    # The GPU identities come from the DCGM fields, not the GPU attributes, so this call does not set them.
+    assert watcher._gpu_identities is None
 
     assert dcgm.GPU_ATTRIBUTES_UNSUPPORTED_MESSAGE in caplog.text
     assert dcgm.metrics.dcgm_api_failures.labels("get_gpu_versions")._value.get() == before + 2
@@ -603,7 +716,7 @@ def test_poll_loop_publishes_uptime_limit_watch(watchers, uptime) -> None:
 
     watcher.start([], exit)
 
-    func_name, (health_status, gpu_ids, _switch_ids) = watcher._fire_callback_funcs.call_args.args
+    func_name, (health_status, gpu_ids, _switch_ids, _gpu_identities) = watcher._fire_callback_funcs.call_args.args
     assert func_name == "health_event_occurred"
     assert gpu_ids == [0]
     details = health_status[dcgm.types.UPTIME_LIMIT_WATCH_NAME]

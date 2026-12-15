@@ -522,6 +522,19 @@ node-drainer:
 
   partialDrainEnabled: true
 
+  # Only nodes with this label use custom drain. The custom drain end-to-end test labels its node, and
+  # tests/helpers/custom_drain.go holds the same label. The Tiltfile creates the DrainRequest CRD before
+  # node-drainer starts, and applies the drain-template ConfigMap with node-drainer.
+  customDrain:
+    enabled: true
+    nodeSelector: "e2e.nvsentinel.nvidia.com/custom-drain=true"
+    apiGroup: "nvsentinel.nvidia.com"
+    version: "v1alpha1"
+    kind: "DrainRequest"
+    resource: "drainrequests"
+    statusConditionType: "Complete"
+    statusConditionStatus: "True"
+
 
 health-events-analyzer:
   # The MongoDB annotation recovery E2E test supplies its rule at runtime.

@@ -52,18 +52,33 @@ func (sxidHandler *SXIDHandler) ProcessLine(message string) (*pb.HealthEvents, e
 		return nil, nil
 	}
 
-	gpuID, gpuInfo, err := sxidHandler.getGPUID(sxidErrorEvent.PCI, sxidErrorEvent.Link)
-	if err != nil {
-		slog.Error("Error finding GPU ID",
-			"pci", sxidErrorEvent.PCI,
-			"link", sxidErrorEvent.Link,
-			"error", err.Error())
+	entities := []*pb.Entity{
+		{EntityType: "NVSWITCH", EntityValue: strconv.Itoa(sxidErrorEvent.NVSwitch)},
+		{EntityType: "PCI", EntityValue: sxidErrorEvent.PCI},
+	}
 
-		return nil, fmt.Errorf(
-			"error in finding GPU ID with PCI %s and NVLink %d: %w",
-			sxidErrorEvent.PCI,
-			sxidErrorEvent.Link,
-			err,
+	// A switch-scope SXid is about the NVSwitch itself, so there is no link,
+	// GPU or GPU UUID to attach — and no topology lookup to fail or require.
+	if sxidErrorEvent.Link >= 0 {
+		gpuID, gpuInfo, err := sxidHandler.getGPUID(sxidErrorEvent.PCI, sxidErrorEvent.Link)
+		if err != nil {
+			slog.Error("Error finding GPU ID",
+				"pci", sxidErrorEvent.PCI,
+				"link", sxidErrorEvent.Link,
+				"error", err.Error())
+
+			return nil, fmt.Errorf(
+				"error in finding GPU ID with PCI %s and NVLink %d: %w",
+				sxidErrorEvent.PCI,
+				sxidErrorEvent.Link,
+				err,
+			)
+		}
+
+		entities = append(entities,
+			&pb.Entity{EntityType: "NVLINK", EntityValue: strconv.Itoa(sxidErrorEvent.Link)},
+			&pb.Entity{EntityType: "GPU", EntityValue: strconv.Itoa(gpuID)},
+			&pb.Entity{EntityType: "GPU_UUID", EntityValue: gpuInfo.UUID},
 		)
 	}
 
@@ -77,14 +92,6 @@ func (sxidHandler *SXIDHandler) ProcessLine(message string) (*pb.HealthEvents, e
 	errRes := pb.RecommendedAction_NONE
 	if sxidErrorEvent.IsFatal {
 		errRes = pb.RecommendedAction_CONTACT_SUPPORT
-	}
-
-	entities := []*pb.Entity{
-		{EntityType: "NVSWITCH", EntityValue: strconv.Itoa(sxidErrorEvent.NVSwitch)},
-		{EntityType: "PCI", EntityValue: sxidErrorEvent.PCI},
-		{EntityType: "NVLINK", EntityValue: strconv.Itoa(sxidErrorEvent.Link)},
-		{EntityType: "GPU", EntityValue: strconv.Itoa(gpuID)},
-		{EntityType: "GPU_UUID", EntityValue: gpuInfo.UUID},
 	}
 
 	metadata := make(map[string]string)
@@ -131,9 +138,14 @@ func (sxidHandler *SXIDHandler) extractInfoFromNVSwitchErrorMsg(line string) (*s
 		return nil, fmt.Errorf("error converting nvswitch SXID to int %s: %w", m[3], err)
 	}
 
-	link, err := strconv.Atoi(m[5])
-	if err != nil {
-		return nil, fmt.Errorf("error converting nvlink ID to int %s: %w", m[5], err)
+	// m[5] is empty when the line carries no Link segment (switch-scope
+	// SXid); -1 cannot collide with a real link id, which is >= 0.
+	link := -1
+	if m[5] != "" {
+		link, err = strconv.Atoi(m[5])
+		if err != nil {
+			return nil, fmt.Errorf("error converting nvlink ID to int %s: %w", m[5], err)
+		}
 	}
 
 	return &sxidErrorEvent{

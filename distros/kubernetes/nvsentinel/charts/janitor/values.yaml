@@ -64,6 +64,8 @@ resources: {}
   #   cpu: 100m
   #   memory: 128Mi
 
+# No template reads livenessProbe or readinessProbe. The janitor pod has a fixed
+# readiness probe on /readyz at port 8081 and no liveness probe.
 livenessProbe:
   httpGet:
     path: /
@@ -159,22 +161,34 @@ config:
       # AWS/Azure/OCI: Typically 25m (includes 5min cooldown period)
       # GCP: Can be shorter as operation status is tracked directly
       # Akamai (LKE): About 3m for a GPU node in testing
+      # Verda (Instant Cluster): About 8m for a GPU VM in testing
       # kind/kwok: Can be much shorter for testing (5m)
       timeout: "25m"
       # Manual mode for this controller alone. Inherits config.manualMode when not set,
       # so set it only to differ from the global value.
       # manualMode: true
+      # Inherits config.requireNodeOutOfService when not set.
+      # requireNodeOutOfService: false
     
     # Terminate node controller configuration
     terminateNode:
       # Enable/disable the terminate node controller (default: true)
       enabled: true
-      # Timeout for terminate operations
+      # Timeout for terminate operations, counted from the terminate signal
       # If not set or set to empty, defaults to config.timeout (25m)
       timeout: "25m"
       # Manual mode for this controller alone. Inherits config.manualMode when not set,
       # so set it only to differ from the global value.
       # manualMode: true
+      # Inherits config.requireNodeOutOfService when not set.
+      # requireNodeOutOfService: false
+      # Paces the terminate signals the janitor sends across the cluster: at most
+      # maxTerminations in any window. A request over the limit waits with the
+      # SignalSent condition Unknown and the reason RateLimited; it does not fail.
+      # maxTerminations 0, the default, is no limit.
+      rateLimit:
+        maxTerminations: 0
+        window: "1m"
 
     # GPU reset controller configuration
     gpuReset:
@@ -184,6 +198,8 @@ config:
       # Manual mode for this controller alone. Inherits config.manualMode when not set,
       # so set it only to differ from the global value.
       # manualMode: true
+      # Inherits config.requireNodeOutOfService when not set.
+      # requireNodeOutOfService: false
       serviceManager:
         name: "gpu-operator"
         # Namespace of the GPU Operator operands. Empty uses the built-in

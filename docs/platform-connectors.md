@@ -268,7 +268,7 @@ Two classes of publisher share the per-node Unix socket:
 
 | Class | Components | Names other nodes? |
 |-------|------------|--------------------|
-| Node-local | gpu-health-monitor, syslog-health-monitor, nic-health-monitor, preflight checks, custom monitors | No. Always their own node |
+| Node-local | gpu-health-monitor, syslog-health-monitor, nic-health-monitor, nvhv-health-monitor, preflight checks, custom monitors | No. Always their own node |
 | Cluster-scoped | csp-health-monitor, kubernetes-object-monitor, nvcre-certification-monitor, slurm-drain-monitor, health-events-analyzer, lifecycle-manager (MaintenanceRequest controller) | Yes, by design |
 
 Every first-party monitor presents a credential. This credential is a projected Kubernetes ServiceAccount token, minted for a dedicated audience. Platform Connectors validates it with the TokenReview API. On Kubernetes 1.30+, the API server writes the **node** of the bound pod into the token when it issues the token. TokenReview reports this node back (`authentication.kubernetes.io/node-name`). As a result, the token carries a verified statement of *where its holder runs*, and the holder cannot change it.
@@ -345,7 +345,7 @@ They are the only bundled identities that can name a node other than their own. 
 
 Run them on nodes that do not also run tenant workloads. Use a system or control plane node pool, not a GPU node that serves tenants. The reason is the credential, not the code. Their pods hold a projected token that Platform Connectors accepts for any node name. Every container in the pod can read that token file. If you keep those pods away from tenant workloads, the one credential with cluster-wide reach stays off the machines where untrusted code runs.
 
-To set this placement, use `nodeSelector`, `affinity` or tolerations for a tainted system pool, whichever your cluster already uses. Node-local monitors (gpu-health-monitor, syslog-health-monitor, nic-health-monitor and preflight checks) need no such placement. Their tokens attest the node that they run on and grant nothing more, so they are safe to run on all nodes.
+To set this placement, use `nodeSelector`, `affinity` or tolerations for a tainted system pool, whichever your cluster already uses. Node-local monitors (gpu-health-monitor, syslog-health-monitor, nic-health-monitor, nvhv-health-monitor and preflight checks) need no such placement. Their tokens attest the node that they run on and grant nothing more, so they are safe to run on all nodes.
 
 #### Enabling node binding on a live cluster
 

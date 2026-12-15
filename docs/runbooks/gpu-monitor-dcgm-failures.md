@@ -57,7 +57,7 @@ Then diagnose the DCGM source that the mode uses:
 
 - **`operator-service`** — continue to step 3. The DCGM pod and the DCGM service are the dependency.
 - **`external-hostengine`** — skip step 3. No DCGM pod exists. Instead, examine the externally managed `nv-hostengine` on the node. Confirm that the GPU Health Monitor pod has `hostNetwork: true`, so that `localhost` resolves in the host network namespace.
-- **`embedded-mode`** — skip step 3. The hostengine runs in the GPU Health Monitor container. Thus, a connectivity failure shows a problem with the GPU and driver access of the container itself. Confirm that `runtimeClassName` names the NVIDIA RuntimeClass of the cluster. Also confirm that the container is privileged.
+- **`embedded-mode`** — skip step 3. The hostengine runs in the GPU Health Monitor container. Thus, a connectivity failure shows a problem with the GPU and driver access of the container itself. Confirm that the container is privileged. If `global.gpuDraEnabled` is false, confirm that `runtimeClassName` names the NVIDIA RuntimeClass of the cluster. If `global.gpuDraEnabled` is true, confirm that the DRA claim of the pod is allocated, as in [Test DCGM Connectivity](#4-test-dcgm-connectivity).
 
 ### 3. Verify DCGM Pod Running (operator-service only)
 
@@ -91,7 +91,7 @@ dcgmi discovery -l --host localhost:5555                      # external-hosteng
 In `embedded-mode`, the GPU Health Monitor starts the hostengine in-process and exposes it on the pod-local loopback. Thus, `dcgmi` in this pod reaches that same engine. A failure here is node-local and not a broken network hop. But the failure alone does not show which part failed. There are two possible causes:
 
 - The hostengine did not start.
-- The hostengine started, but it cannot reach the GPUs, because the driver, the RuntimeClass or the container runtime does not give the pod device access.
+- The hostengine started, but it cannot reach the GPUs, because the driver, the RuntimeClass, the DRA claim or the container runtime does not give the pod device access.
 
 The checks that follow separate the two causes.
 
@@ -111,7 +111,9 @@ If DCGM commands fail, check the items for your mode:
   ```
 
 - **`external-hostengine`** — `nv-hostengine` runs on the node and listens on the configured port. The GPU Health Monitor pod has `hostNetwork: true`. A host firewall does not block the port.
-- **`embedded-mode`** — `runtimeClassName` names the NVIDIA RuntimeClass of the cluster. The container is privileged. `nvidia-smi -L` in the pod lists the GPUs. Without GPU and driver injection, the embedded engine cannot start.
+- **`embedded-mode`** — the container is privileged. `nvidia-smi -L` in the pod lists the GPUs. Without GPU and driver injection, the embedded engine cannot start. Then check the GPU access path:
+  - If `global.gpuDraEnabled` is false, `runtimeClassName` names the NVIDIA RuntimeClass of the cluster.
+  - If `global.gpuDraEnabled` is true, `kubectl get resourceclaims -n nvsentinel` shows the GPU Health Monitor claim of the node as `allocated,reserved`. The namespace has the label `resource.kubernetes.io/admin-access=true`. If the pod stays `Pending`, examine its events. A node without `gpu.nvidia.com` devices, for example a node with static MIG, cannot allocate the claim.
 
 If `dcgmi` works but the GPU Health Monitor still logs `Duplicate key passed to function` or `Max limit reached for the object`, go to [Stale DCGM Field Groups](#stale-dcgm-field-groups).
 

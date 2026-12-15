@@ -90,7 +90,7 @@ exporter:
 
   # Failure handling and retry configuration
   failureHandling:
-    maxRetries: 17           # ~30 minutes of retries
+    maxRetries: 17           # ~48 minutes of retries
     initialBackoff: "1s"
     maxBackoff: "5m"
     backoffMultiplier: 2.0

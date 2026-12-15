@@ -69,3 +69,10 @@ tests:
           sslmode: require
     asserts:
       - notFailedTemplate: {}
+
+  - it: renders with DRA GPUs and the embedded DCGM hostengine
+    set:
+      global.gpuDraEnabled: true
+      global.dcgm.mode: embedded-mode
+    asserts:
+      - notFailedTemplate: {}

@@ -26,11 +26,15 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
@@ -43,9 +47,20 @@ import (
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/config"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/crstatus"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/events"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/metrics"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/remediation"
 	"github.com/nvidia/nvsentinel/store-client/pkg/client"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
+
+func TestUnresolvedRemediationReadyEventsQuery_OnlyCompletedDrains(t *testing.T) {
+	t.Parallel()
+
+	filter := unresolvedRemediationReadyEventsQuery("").ToMongo()
+	assert.Equal(t, map[string]any{
+		"$in": []any{string(model.StatusSucceeded), string(model.AlreadyDrained)},
+	}, filter["healtheventstatus.userpodsevictionstatus.status"])
+}
 
 // MockK8sClient is a mock implementation of K8sClient interface
 type MockK8sClient struct {
@@ -95,6 +110,12 @@ func (m *MockK8sClient) CreateMaintenanceResource(ctx context.Context, healthEve
 	return m.createMaintenanceResourceFn(ctx, healthEventData, groupConfig)
 }
 
+// RequestName returns the name that the shipped templates render.
+func (m *MockK8sClient) RequestName(_ context.Context, healthEvent *protos.HealthEvent, healthEventID string,
+	_ *common.EquivalenceGroupConfig) (string, error) {
+	return "maintenance-" + healthEvent.GetNodeName() + "-" + healthEventID, nil
+}
+
 func (m *MockK8sClient) RunLogCollectorJob(ctx context.Context, nodeName string, eventId string) (ctrl.Result, error) {
 	return m.runLogCollectorJobFn(ctx, nodeName)
 }
@@ -115,7 +136,7 @@ type mockStatusChecker struct {
 	callCount  int
 }
 
-func (statusChecker *mockStatusChecker) GetCRState(_ context.Context, _ string, crName string) (crstatus.CRState, error) {
+func (statusChecker *mockStatusChecker) GetCRState(_ context.Context, _, crName, _ string) (crstatus.CRState, error) {
 	if err, ok := statusChecker.errByCR[crName]; ok {
 		return "", err
 	}
@@ -289,6 +310,15 @@ func (m *MockNodeAnnotationManager) RecordRemediationAttempt(ctx context.Context
 	m.attemptCounts[group]++
 
 	return m.attemptCounts[group], nil
+}
+
+func (m *MockNodeAnnotationManager) ReleaseRemediationAttempt(ctx context.Context, nodeName string,
+	group string) error {
+	if m.attemptCounts[group] > 0 {
+		m.attemptCounts[group]--
+	}
+
+	return nil
 }
 
 func (m *MockNodeAnnotationManager) ClearRemediationState(ctx context.Context, nodeName string) error {
@@ -1385,6 +1415,58 @@ func TestCRBasedDeduplication(t *testing.T) {
 	}
 }
 
+func TestSupersededGroupEventDoesNotEndSupersedingSession(t *testing.T) {
+	ctx := context.Background()
+	crCreatedAt := time.Date(2026, 5, 14, 10, 0, 0, 0, time.UTC)
+
+	mockAnnotationManager := &MockNodeAnnotationManager{
+		existingCRs: map[string]string{
+			"restart": "maintenance-restart-1",
+		},
+		existingCRCreated: crCreatedAt,
+	}
+
+	mockK8sClient := &MockK8sClient{
+		annotationManagerOverride: mockAnnotationManager,
+		mockStatusChecker: &mockStatusChecker{
+			stateByCR: map[string]crstatus.CRState{
+				"maintenance-restart-1": crstatus.CRStateSucceeded,
+			},
+		},
+	}
+
+	cfg := ReconcilerConfig{RemediationClient: mockK8sClient}
+	r := NewFaultRemediationReconciler(nil, nil, nil, cfg, false)
+
+	healthEvent := &protos.HealthEvent{NodeName: "test-node"}
+
+	// Event C (COMPONENT_RESET, group reset-GPU-1 with superseding group restart) arrives after
+	// R1 succeeded. It is outside R1's session so it should be allowed to create its own CR,
+	// without ending the superseding restart session.
+	resetGroup := getGroupConfig("reset-GPU-1", []string{"restart"})
+	decision, err := r.checkExistingCRStatus(ctx, healthEvent, crCreatedAt.Add(time.Minute), resetGroup)
+	require.NoError(t, err)
+	assert.True(t, decision.shouldCreate, "post-session superseded event should be allowed to create a new CR")
+	assert.False(t, decision.remediated)
+	assert.Contains(t, mockAnnotationManager.existingCRs, "restart",
+		"superseded group event must not remove superseding group's succeeded session")
+
+	// Event B (RESTART_VM, group restart) was created before R1. Because R1's session record is
+	// still intact, Event B must be marked remediated instead of creating a second RebootNode CR.
+	restartGroup := getGroupConfig("restart", nil)
+	decision, err = r.checkExistingCRStatus(ctx, healthEvent, crCreatedAt.Add(-time.Minute), restartGroup)
+	require.NoError(t, err)
+	assert.False(t, decision.shouldCreate, "same-session event of superseding group must not create a second CR")
+	assert.True(t, decision.remediated, "same-session event of superseding group should be marked remediated")
+
+	// A post-session event of the restart group itself replaces the restart session.
+	decision, err = r.checkExistingCRStatus(ctx, healthEvent, crCreatedAt.Add(2*time.Minute), restartGroup)
+	require.NoError(t, err)
+	assert.True(t, decision.shouldCreate, "post-session event of own group should be allowed to create a new CR")
+	assert.NotContains(t, mockAnnotationManager.existingCRs, "restart",
+		"post-session event of own group should remove the succeeded session")
+}
+
 // TestInProgressCREventRequeuedUntilTerminal is the regression test for issue #1536: an
 // event that arrives while an equivalent maintenance CR is still InProgress must be
 // requeued — without advancing the resume token or finalizing the event — and must be
@@ -1969,6 +2051,27 @@ func TestCloseStaleEquivalentEvents(t *testing.T) {
 			unexpectedUpdates: []string{"event-contact-support"},
 		},
 		{
+			name:   "UnQuarantined keeps a stopped equivalent event not remediated",
+			status: model.UnQuarantined,
+			// A rule set stopped event-stopped, and the stop has not closed it yet, for example
+			// while its log collector runs. The end of the session must not mark it remediated,
+			// as handleCancellationEvent does not for the event it handles.
+			state: &annotation.RemediationStateAnnotation{
+				EquivalenceGroups: map[string]annotation.EquivalenceGroupState{
+					"restart": {MaintenanceCR: "maintenance-test-node-event-a", ActionName: "RESTART_BM"},
+				},
+			},
+			rawEvents: []datastore.Event{
+				testRawHealthEvent("event-a", nodeName, protos.RecommendedAction_RESTART_BM),
+				testRawStoppedHealthEvent("event-stopped", nodeName, protos.RecommendedAction_RESTART_BM),
+			},
+			expectedUpdates: map[string]bool{
+				"event-a":       true,
+				"event-stopped": false,
+			},
+			expectTimestamp: true,
+		},
+		{
 			name:   "Cancelled closes equivalent restart events as not remediated",
 			status: model.Cancelled,
 			// Cancelled is the external/manual cancellation path, for example someone
@@ -2036,7 +2139,7 @@ func TestCloseStaleEquivalentEvents(t *testing.T) {
 				assert.True(t, ok, "expected update for %s", id)
 				assert.NotNil(t, status.FaultRemediated)
 				assert.Equal(t, expectedRemediated, *status.FaultRemediated)
-				if tt.expectTimestamp {
+				if tt.expectTimestamp && expectedRemediated {
 					assert.NotNil(t, status.LastRemediationTimestamp)
 				} else {
 					assert.Nil(t, status.LastRemediationTimestamp)
@@ -2348,6 +2451,11 @@ func TestHandleCancellationEvent_StateLabelOwnership_ClearsOnlyFaultRemediationL
 			expectRemoval: true,
 		},
 		{
+			name:          "remediation stopped",
+			label:         string(statemanager.RemediationStoppedLabelValue),
+			expectRemoval: true,
+		},
+		{
 			name:          "drain succeeded belongs to node drainer",
 			label:         string(statemanager.DrainSucceededLabelValue),
 			expectRemoval: false,
@@ -2387,6 +2495,7 @@ func TestHandleCancellationEvent_StateLabelOwnership_ClearsOnlyFaultRemediationL
 							statemanager.RemediatingLabelValue,
 							statemanager.RemediationSucceededLabelValue,
 							statemanager.RemediationFailedLabelValue,
+							statemanager.RemediationStoppedLabelValue,
 						}, expectedValues)
 
 						labelRemoved = tt.expectRemoval
@@ -2413,7 +2522,7 @@ func TestHandleCancellationEvent_StateLabelOwnership_ClearsOnlyFaultRemediationL
 			}
 
 			result, err := r.handleCancellationEvent(
-				ctx, nodeName, model.UnQuarantined, mockWatcher, eventWithToken, mockStore)
+				ctx, nodeName, model.UnQuarantined, mockWatcher, eventWithToken, mockStore, false)
 
 			assert.NoError(t, err)
 			assert.True(t, result.IsZero())
@@ -2447,10 +2556,13 @@ func TestPartialRecoveryRecomputesLabelToRemediationSucceeded(t *testing.T) {
 	cfg := ReconcilerConfig{
 		RemediationClient: &MockK8sClient{annotationManagerOverride: mockAnnotationManager},
 		StateManager: &statemanager.MockStateManager{
-			UpdateNVSentinelStateNodeLabelFn: func(_ context.Context, nodeName string,
-				newStateLabelValue statemanager.NVSentinelStateLabelValue, removeStateLabel bool) (bool, error) {
+			UpdateNVSentinelStateNodeLabelIfMatchFn: func(_ context.Context, nodeName string,
+				newStateLabelValue statemanager.NVSentinelStateLabelValue,
+				expectedValues ...statemanager.NVSentinelStateLabelValue) (bool, error) {
 				assert.Equal(t, "test-node", nodeName)
-				assert.False(t, removeStateLabel)
+				assert.Equal(t, []statemanager.NVSentinelStateLabelValue{
+					statemanager.RemediationFailedLabelValue,
+				}, expectedValues)
 				targetLabels = append(targetLabels, newStateLabelValue)
 
 				// Moving away from remediation-failed is an intentional recompute and
@@ -2522,10 +2634,13 @@ func TestPartialRecoveryKeepsRemediationFailedWhenUnsupportedEventRemains(t *tes
 	cfg := ReconcilerConfig{
 		RemediationClient: &MockK8sClient{annotationManagerOverride: mockAnnotationManager},
 		StateManager: &statemanager.MockStateManager{
-			UpdateNVSentinelStateNodeLabelFn: func(_ context.Context, nodeName string,
-				newStateLabelValue statemanager.NVSentinelStateLabelValue, removeStateLabel bool) (bool, error) {
+			UpdateNVSentinelStateNodeLabelIfMatchFn: func(_ context.Context, nodeName string,
+				newStateLabelValue statemanager.NVSentinelStateLabelValue,
+				expectedValues ...statemanager.NVSentinelStateLabelValue) (bool, error) {
 				assert.Equal(t, "test-node", nodeName)
-				assert.False(t, removeStateLabel)
+				assert.Equal(t, []statemanager.NVSentinelStateLabelValue{
+					statemanager.RemediationFailedLabelValue,
+				}, expectedValues)
 				targetLabels = append(targetLabels, newStateLabelValue)
 
 				return false, nil
@@ -2604,8 +2719,8 @@ func TestPartialRecoveryLeavesLabelWhenNoActiveCoveringCR(t *testing.T) {
 			},
 		},
 		StateManager: &statemanager.MockStateManager{
-			UpdateNVSentinelStateNodeLabelFn: func(context.Context, string,
-				statemanager.NVSentinelStateLabelValue, bool) (bool, error) {
+			UpdateNVSentinelStateNodeLabelIfMatchFn: func(context.Context, string,
+				statemanager.NVSentinelStateLabelValue, ...statemanager.NVSentinelStateLabelValue) (bool, error) {
 				labelUpdateCalled = true
 
 				return true, nil
@@ -2686,10 +2801,13 @@ func TestPartialRecoveryRecomputesSucceededWhenCoveringCRInProgress(t *testing.T
 			},
 		},
 		StateManager: &statemanager.MockStateManager{
-			UpdateNVSentinelStateNodeLabelFn: func(_ context.Context, nodeName string,
-				newStateLabelValue statemanager.NVSentinelStateLabelValue, removeStateLabel bool) (bool, error) {
+			UpdateNVSentinelStateNodeLabelIfMatchFn: func(_ context.Context, nodeName string,
+				newStateLabelValue statemanager.NVSentinelStateLabelValue,
+				expectedValues ...statemanager.NVSentinelStateLabelValue) (bool, error) {
 				assert.Equal(t, "test-node", nodeName)
-				assert.False(t, removeStateLabel)
+				assert.Equal(t, []statemanager.NVSentinelStateLabelValue{
+					statemanager.RemediationFailedLabelValue,
+				}, expectedValues)
 				targetLabels = append(targetLabels, newStateLabelValue)
 
 				return true, nil
@@ -2763,8 +2881,8 @@ func TestPartialRecoveryLeavesLabelWhenCoveringCRCannotBeRead(t *testing.T) {
 			},
 		},
 		StateManager: &statemanager.MockStateManager{
-			UpdateNVSentinelStateNodeLabelFn: func(context.Context, string, statemanager.NVSentinelStateLabelValue,
-				bool) (bool, error) {
+			UpdateNVSentinelStateNodeLabelIfMatchFn: func(context.Context, string, statemanager.NVSentinelStateLabelValue,
+				...statemanager.NVSentinelStateLabelValue) (bool, error) {
 				t.Fatal("the node label must not change when the covering CR cannot be read")
 				return false, nil
 			},
@@ -2890,10 +3008,13 @@ func TestPartialRecoveryDowngradesStaleRemediationSucceeded(t *testing.T) {
 	cfg := ReconcilerConfig{
 		RemediationClient: &MockK8sClient{annotationManagerOverride: mockAnnotationManager},
 		StateManager: &statemanager.MockStateManager{
-			UpdateNVSentinelStateNodeLabelFn: func(_ context.Context, nodeName string,
-				newStateLabelValue statemanager.NVSentinelStateLabelValue, removeStateLabel bool) (bool, error) {
+			UpdateNVSentinelStateNodeLabelIfMatchFn: func(_ context.Context, nodeName string,
+				newStateLabelValue statemanager.NVSentinelStateLabelValue,
+				expectedValues ...statemanager.NVSentinelStateLabelValue) (bool, error) {
 				assert.Equal(t, "test-node", nodeName)
-				assert.False(t, removeStateLabel)
+				assert.Equal(t, []statemanager.NVSentinelStateLabelValue{
+					statemanager.RemediationSucceededLabelValue,
+				}, expectedValues)
 				targetLabels = append(targetLabels, newStateLabelValue)
 
 				return true, nil
@@ -2961,8 +3082,8 @@ func TestPartialRecoverySkipsRecomputeWhenLabelNotTerminal(t *testing.T) {
 	cfg := ReconcilerConfig{
 		RemediationClient: &MockK8sClient{annotationManagerOverride: mockAnnotationManager},
 		StateManager: &statemanager.MockStateManager{
-			UpdateNVSentinelStateNodeLabelFn: func(context.Context, string,
-				statemanager.NVSentinelStateLabelValue, bool) (bool, error) {
+			UpdateNVSentinelStateNodeLabelIfMatchFn: func(context.Context, string,
+				statemanager.NVSentinelStateLabelValue, ...statemanager.NVSentinelStateLabelValue) (bool, error) {
 				labelUpdateCalled = true
 
 				return true, nil
@@ -3101,6 +3222,17 @@ func testRawHealthEvent(id, nodeName string, action protos.RecommendedAction) da
 			},
 		},
 	}
+}
+
+// testRawStoppedHealthEvent returns testRawHealthEvent with a stop that a rule set recorded.
+func testRawStoppedHealthEvent(id, nodeName string, action protos.RecommendedAction) datastore.Event {
+	event := testRawHealthEvent(id, nodeName, action)
+	event["healtheventstatus"].(map[string]any)["remediationdecision"] = map[string]any{
+		"ruleset": "remediation-off",
+		"stopped": true,
+	}
+
+	return event
 }
 
 // TestLogCollectorOnlyCalledWhenShouldCreateCR verifies that log collector is only called
@@ -3481,7 +3613,7 @@ func TestDeletedNodeCancellationEventMarkedTerminal(t *testing.T) {
 	}
 
 	result, err := r.handleCancellationEvent(
-		ctx, nodeName, model.Cancelled, mockWatcher, eventWithToken, mockStore)
+		ctx, nodeName, model.Cancelled, mockWatcher, eventWithToken, mockStore, false)
 	assert.NoError(t, err)
 	assert.True(t, result.IsZero())
 	assert.True(t, updated, "expected faultRemediated=true to be written")
@@ -3628,4 +3760,361 @@ func TestRecordRemediationDecision_WriteError_StopsRemediation(t *testing.T) {
 	assert.Zero(t, createCalls, "no CR may be created without the record")
 	_, markProcessedCount, _, _ := mockWatcher.GetCallCounts()
 	assert.Zero(t, markProcessedCount, "the event must stay unprocessed so that it is retried")
+}
+
+// Embedding preserves the existing client mock while configuring a scoped reset.
+type scopedResetClient struct {
+	MockK8sClient
+}
+
+func (m *scopedResetClient) GetConfig() *config.TomlConfig {
+	return &config.TomlConfig{RemediationActions: map[string]config.MaintenanceResource{
+		"COMPONENT_RESET": {EquivalenceGroup: "reset", ImpactedEntityScope: "GPU_UUID"},
+	}}
+}
+
+func TestHandleRemediationEvent_NoValidScopedEntity_FinishedEventIsAcknowledged(t *testing.T) {
+	remediated := true
+	tests := []struct {
+		name   string
+		action protos.RecommendedAction
+		status *protos.HealthEventStatus
+	}{
+		{"already remediated", protos.RecommendedAction_COMPONENT_RESET,
+			&protos.HealthEventStatus{FaultRemediated: wrapperspb.Bool(remediated)}},
+		{"recommended action none", protos.RecommendedAction_NONE, &protos.HealthEventStatus{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// A finished event needs no entity, so a missing one must not keep it retrying.
+			r := NewFaultRemediationReconciler(nil, nil, nil,
+				ReconcilerConfig{RemediationClient: &scopedResetClient{}}, false)
+			doc := &events.HealthEventDoc{
+				ID: "finished-without-scope",
+				HealthEventWithStatus: model.HealthEventWithStatus{
+					HealthEvent: &protos.HealthEvent{
+						NodeName: "node-a", RecommendedAction: tt.action,
+						EntitiesImpacted: []*protos.Entity{{EntityType: "GPU_UUID"}},
+					},
+					HealthEventStatus: tt.status,
+				},
+			}
+			watcher := &MockChangeStreamWatcher{}
+			store := &MockHealthEventStore{
+				UpdateHealthEventStatusFn: func(context.Context, string, datastore.HealthEventStatus) error {
+					t.Fatal("a finished event must not write status or a decision")
+					return nil
+				},
+			}
+			before := getCounterVecValue(t, metrics.ProcessingErrors, "impacted_entity_selection_error", "node-a")
+			result, err := r.handleRemediationEvent(context.Background(), doc,
+				datastore.EventWithToken{ResumeToken: []byte("finished-token")}, watcher, store)
+			require.NoError(t, err)
+			require.True(t, result.IsZero())
+			_, processed, _, _ := watcher.GetCallCounts()
+			require.Equal(t, 1, processed, "a finished event must be acknowledged once")
+			after := getCounterVecValue(t, metrics.ProcessingErrors, "impacted_entity_selection_error", "node-a")
+			require.Equal(t, before, after, "a finished event is not a selection error")
+		})
+	}
+}
+
+func TestHandleRemediationEvent_NoValidScopedEntity_EndedQuarantineIsAcknowledged(t *testing.T) {
+	// fault-quarantine recovered the node, but this event's own record still reads Quarantined
+	// with FaultRemediated unset. The live quarantine has ended, so the event must not retry.
+	doc := &events.HealthEventDoc{
+		ID: "recovered-without-scope",
+		HealthEventWithStatus: model.HealthEventWithStatus{
+			HealthEvent: &protos.HealthEvent{
+				Id: "recovered-without-scope", NodeName: "node-a",
+				RecommendedAction: protos.RecommendedAction_COMPONENT_RESET,
+				EntitiesImpacted:  []*protos.Entity{{EntityType: "GPU_UUID"}},
+			},
+			HealthEventStatus: &protos.HealthEventStatus{},
+		},
+	}
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}}
+	r := NewFaultRemediationReconciler(nil, nil, nil, ReconcilerConfig{
+		RemediationClient: &scopedResetClient{},
+		NodeReader:        fake.NewClientBuilder().WithObjects(node).Build(),
+	}, false)
+	watcher := &MockChangeStreamWatcher{}
+	store := &MockHealthEventStore{
+		UpdateHealthEventStatusFn: func(context.Context, string, datastore.HealthEventStatus) error {
+			t.Fatal("an event whose quarantine ended must not write status or a decision")
+			return nil
+		},
+	}
+	before := getCounterVecValue(t, metrics.ProcessingErrors, "impacted_entity_selection_error", "node-a")
+
+	result, err := r.handleRemediationEvent(context.Background(), doc,
+		datastore.EventWithToken{ResumeToken: []byte("recovered-token")}, watcher, store)
+	require.NoError(t, err)
+	require.True(t, result.IsZero())
+	_, processed, _, _ := watcher.GetCallCounts()
+	require.Equal(t, 1, processed, "the event must be acknowledged once")
+	require.Equal(t, before, getCounterVecValue(t, metrics.ProcessingErrors, "impacted_entity_selection_error", "node-a"))
+}
+
+func TestHandleRemediationEvent_NoValidScopedEntity_RetriesWithoutSideEffects(t *testing.T) {
+	tests := []struct {
+		name     string
+		entities []*protos.Entity
+	}{
+		{"missing", nil},
+		{"empty", []*protos.Entity{{EntityType: "GPU_UUID"}}},
+		{"other type", []*protos.Entity{{EntityType: "PCI", EntityValue: "0000:01:00.0"}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			doc := &events.HealthEventDoc{
+				ID: "missing-scope",
+				HealthEventWithStatus: model.HealthEventWithStatus{
+					HealthEvent: &protos.HealthEvent{
+						Id: "missing-scope", NodeName: "node-a", RecommendedAction: protos.RecommendedAction_COMPONENT_RESET,
+						EntitiesImpacted: tt.entities,
+					},
+					HealthEventStatus: &protos.HealthEventStatus{},
+				},
+			}
+			// The node's quarantine still holds this event, so the selection failure must retry.
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+				Name: "node-a", Annotations: quarantineAnnotationForTest(t, doc.HealthEvent),
+			}}
+			// Unconfigured methods panic if selection failure reaches any other I/O path.
+			r := NewFaultRemediationReconciler(nil, nil, nil, ReconcilerConfig{
+				RemediationClient: &scopedResetClient{},
+				NodeReader:        fake.NewClientBuilder().WithObjects(node).Build(),
+			}, false)
+			watcher := &MockChangeStreamWatcher{}
+			store := &MockHealthEventStore{
+				UpdateHealthEventStatusFn: func(context.Context, string, datastore.HealthEventStatus) error {
+					t.Fatal("selection failure must not write status or a decision")
+					return nil
+				},
+			}
+			before := getCounterVecValue(t, metrics.ProcessingErrors, "impacted_entity_selection_error", "node-a")
+			for range 2 {
+				// A non-empty token, so an accidental acknowledgement would be counted.
+				result, err := r.handleRemediationEvent(context.Background(), doc,
+					datastore.EventWithToken{ResumeToken: []byte("missing-scope-token")}, watcher, store)
+				require.ErrorContains(t, err, "no non-empty impacted entity of type GPU_UUID")
+				require.True(t, result.IsZero())
+				require.Nil(t, doc.HealthEventStatus.RemediationDecision)
+				require.Nil(t, doc.HealthEventStatus.FaultRemediated)
+			}
+			_, processed, _, _ := watcher.GetCallCounts()
+			require.Zero(t, processed, "failed selection must not acknowledge the event")
+			after := getCounterVecValue(t, metrics.ProcessingErrors, "impacted_entity_selection_error", "node-a")
+			require.Equal(t, before+2, after, "each failed attempt must increment the processing error metric")
+		})
+	}
+}
+
+func TestHandleRemediationEvent_NoValidScopedEntity_QuarantineCheckFailureIsCountedSeparately(t *testing.T) {
+	// The live quarantine cannot be read. The event retries, but the error is the API read,
+	// so it must not be counted as an entity selection failure or a status recheck failure.
+	notRemediated := false
+	quarantined := datastore.Quarantined
+	tests := []struct {
+		name   string
+		stored []datastore.HealthEventWithStatus
+	}{
+		// No stored record: trySkipFinishedEvent reads the live quarantine.
+		{name: "no stored record"},
+		// A failed remediation that is still quarantined: eventResolvedInStore reads it.
+		{name: "stored as not remediated", stored: []datastore.HealthEventWithStatus{{
+			HealthEventStatus: datastore.HealthEventStatus{
+				FaultRemediated: &notRemediated,
+				NodeQuarantined: &quarantined,
+			},
+		}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			doc := &events.HealthEventDoc{
+				ID: "unreadable-node",
+				HealthEventWithStatus: model.HealthEventWithStatus{
+					HealthEvent: &protos.HealthEvent{
+						Id: "unreadable-node", NodeName: "node-a",
+						RecommendedAction: protos.RecommendedAction_COMPONENT_RESET,
+						EntitiesImpacted:  []*protos.Entity{{EntityType: "GPU_UUID"}},
+					},
+					HealthEventStatus: &protos.HealthEventStatus{},
+				},
+			}
+			nodeReader := fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(context.Context, ctrlclient.WithWatch, ctrlclient.ObjectKey, ctrlclient.Object,
+					...ctrlclient.GetOption) error {
+					return errors.New("api server unavailable")
+				},
+			}).Build()
+			r := NewFaultRemediationReconciler(nil, nil, nil, ReconcilerConfig{
+				RemediationClient: &scopedResetClient{},
+				NodeReader:        nodeReader,
+			}, false)
+			watcher := &MockChangeStreamWatcher{}
+			store := &MockHealthEventStore{
+				FindHealthEventsByQueryFn: func(context.Context, datastore.QueryBuilder) (
+					[]datastore.HealthEventWithStatus, error) {
+					return tt.stored, nil
+				},
+				UpdateHealthEventStatusFn: func(context.Context, string, datastore.HealthEventStatus) error {
+					t.Fatal("a failed quarantine check must not write status or a decision")
+					return nil
+				},
+			}
+			counter := func(errorType string) float64 {
+				return getCounterVecValue(t, metrics.ProcessingErrors, errorType, "node-a")
+			}
+			selectionBefore := counter("impacted_entity_selection_error")
+			recheckBefore := counter("status_recheck_error")
+			checkBefore := counter("quarantine_state_check_error")
+
+			result, err := r.handleRemediationEvent(context.Background(), doc,
+				datastore.EventWithToken{ResumeToken: []byte("unreadable-token")}, watcher, store)
+			require.ErrorContains(t, err, "api server unavailable")
+			require.True(t, result.IsZero())
+			_, processed, _, _ := watcher.GetCallCounts()
+			require.Zero(t, processed, "a failed quarantine check must not acknowledge the event")
+			require.Equal(t, selectionBefore, counter("impacted_entity_selection_error"))
+			require.Equal(t, recheckBefore, counter("status_recheck_error"))
+			require.Equal(t, checkBefore+1, counter("quarantine_state_check_error"))
+		})
+	}
+}
+
+func TestPartialRecoveryDoesNotFailRemediationForEventWithoutScopedEntity(t *testing.T) {
+	ctx := context.Background()
+	nodeName := "test-node"
+	recoveryEventID := "event-c"
+	labelUpdateCalled := false
+
+	var requestedLabels []statemanager.NVSentinelStateLabelValue
+
+	// The active event has no GPU_UUID value, so handleRemediationEvent retries it. The
+	// recomputed label must not treat it as an unsupported action and set remediation-failed.
+	activeEvent := testAnnotationHealthEvent("event-a", nodeName, protos.RecommendedAction_COMPONENT_RESET, "")
+	mockAnnotationManager := &MockNodeAnnotationManager{
+		nodeAnnotations: quarantineAnnotationForTest(t, activeEvent),
+		nodeLabels: map[string]string{
+			statemanager.NVSentinelStateLabelKey: string(statemanager.RemediationFailedLabelValue),
+		},
+	}
+
+	cfg := ReconcilerConfig{
+		RemediationClient: &scopedResetClient{MockK8sClient{annotationManagerOverride: mockAnnotationManager}},
+		StateManager: &statemanager.MockStateManager{
+			UpdateNVSentinelStateNodeLabelFn: func(context.Context, string,
+				statemanager.NVSentinelStateLabelValue, bool) (bool, error) {
+				labelUpdateCalled = true
+
+				return true, nil
+			},
+			UpdateNVSentinelStateNodeLabelIfMatchFn: func(_ context.Context, _ string,
+				newStateLabelValue statemanager.NVSentinelStateLabelValue,
+				_ ...statemanager.NVSentinelStateLabelValue) (bool, error) {
+				requestedLabels = append(requestedLabels, newStateLabelValue)
+
+				return true, nil
+			},
+		},
+	}
+
+	mockStore := &MockHealthEventStore{
+		FindHealthEventsByQueryFn: func(context.Context, datastore.QueryBuilder) ([]datastore.HealthEventWithStatus, error) {
+			return []datastore.HealthEventWithStatus{
+				{
+					HealthEventStatus: datastore.HealthEventStatus{
+						UserPodsEvictionStatus: datastore.OperationStatus{
+							Status: datastore.StatusSucceeded,
+						},
+					},
+				},
+			}, nil
+		},
+		UpdateHealthEventStatusFn: func(_ context.Context, id string, status datastore.HealthEventStatus) error {
+			assert.Equal(t, recoveryEventID, id)
+
+			return nil
+		},
+	}
+
+	r := NewFaultRemediationReconciler(nil, nil, mockStore, cfg, false)
+	mockWatcher := &MockChangeStreamWatcher{}
+	eventWithToken := datastore.EventWithToken{
+		Event:       testRawHealthEvent(recoveryEventID, nodeName, protos.RecommendedAction_NONE),
+		ResumeToken: []byte("resume-token"),
+	}
+
+	result, err := r.handlePartialRecoveryEvent(ctx, nodeName, mockWatcher, eventWithToken, mockStore)
+
+	assert.NoError(t, err)
+	assert.True(t, result.IsZero())
+	assert.False(t, labelUpdateCalled, "an event that is retried must not force remediation-failed")
+	assert.Empty(t, requestedLabels, "an event that is retried leaves the label to the normal remediation flow")
+	_, markProcessedCount, _, _ := mockWatcher.GetCallCounts()
+	assert.Equal(t, 1, markProcessedCount)
+}
+
+// A collision that cannot be verified created nothing and observed no failure. The event stays unresolved: only the
+// remediating label, no FaultRemediated status, no checkpoint, and the attempt goes back to the budget.
+// TestCreateMaintenanceResource_UnverifiedCollision covers the causes.
+func TestRunLogCollectorAndRemediate_UnverifiedCollision_LeavesEventUnresolved(t *testing.T) {
+	ctx := context.Background()
+	nodeName := "unverified-" + uuid.NewString()
+
+	annotationManager := &MockNodeAnnotationManager{}
+	k8sClient := &MockK8sClient{
+		createMaintenanceResourceFn: func(context.Context, *events.HealthEventData,
+			*common.EquivalenceGroupConfig) (string, error) {
+			return "", fmt.Errorf("%w: %w", remediation.ErrMaintenanceCRUnverified,
+				apierrors.NewServiceUnavailable("etcd timeout"))
+		},
+		annotationManagerOverride: annotationManager,
+		configOverride:            &config.TomlConfig{MaxRemediationAttempts: 1},
+	}
+
+	var labels []statemanager.NVSentinelStateLabelValue
+
+	stateManager := &statemanager.MockStateManager{
+		UpdateNVSentinelStateNodeLabelFn: func(_ context.Context, _ string,
+			value statemanager.NVSentinelStateLabelValue, _ bool) (bool, error) {
+			labels = append(labels, value)
+			return true, nil
+		},
+	}
+
+	store := &MockHealthEventStore{}
+	statusWrites := 0
+	store.UpdateHealthEventStatusFn = func(context.Context, string, datastore.HealthEventStatus) error {
+		statusWrites++
+		return nil
+	}
+
+	watcher := NewMockChangeStreamWatcher()
+	r := NewFaultRemediationReconciler(nil, watcher, store, ReconcilerConfig{
+		RemediationClient: k8sClient,
+		StateManager:      stateManager,
+		UpdateMaxRetries:  1,
+		UpdateRetryDelay:  time.Microsecond,
+	}, false)
+
+	healthEvent := &protos.HealthEvent{NodeName: nodeName, RecommendedAction: protos.RecommendedAction_RESTART_BM}
+	doc := &events.HealthEventDoc{
+		ID:                    "unverified-event",
+		HealthEventWithStatus: model.HealthEventWithStatus{HealthEvent: healthEvent},
+	}
+	unverifiedBefore := getCounterVecValue(t, metrics.ProcessingErrors, "cr_target_unverified", nodeName)
+
+	_, err := r.runLogCollectorAndRemediate(ctx, healthEvent, doc, datastore.EventWithToken{
+		Event: map[string]any{"_id": doc.ID}, ResumeToken: []byte("unverified-token"),
+	}, watcher, store, getGroupConfig("restart", nil), nodeName)
+
+	assert.ErrorIs(t, err, remediation.ErrMaintenanceCRUnverified, "the event must be retried")
+	assert.Equal(t, []statemanager.NVSentinelStateLabelValue{statemanager.RemediatingLabelValue}, labels)
+	assert.Zero(t, statusWrites, "no FaultRemediated status may be written")
+	assert.Empty(t, watcher.MarkProcessedTokens(), "the event must not be checkpointed")
+	assert.Zero(t, annotationManager.attemptCounts["restart"], "the attempt must go back to the budget")
+	assert.Equal(t, unverifiedBefore+1, getCounterVecValue(t, metrics.ProcessingErrors, "cr_target_unverified", nodeName))
 }

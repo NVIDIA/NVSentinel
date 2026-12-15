@@ -68,9 +68,9 @@ Device:
     PciInfo:
       FunctionReturn: 0
       ReturnValue:
-        bus: 0
-        busId: '00000000:00:00.0'
-        busIdLegacy: '0000:00:00.0'
+        bus: 0x17
+        busId: '00000000:17:00.0'
+        busIdLegacy: '0000:17:00.0'
         device: 0
         domain: 0
         pciDeviceId: 0x00000000

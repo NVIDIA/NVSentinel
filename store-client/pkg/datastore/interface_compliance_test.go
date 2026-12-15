@@ -83,6 +83,7 @@ func TestNodeStore_MongoDBAndPostgreSQL_ReturnErrNodeStoreUnsupported(t *testing
 			require.ErrorIs(t, nodeStore.RecordRemediation(t.Context(), view, datastore.RemediationStatus{}),
 				datastore.ErrNodeStoreUnsupported)
 			require.ErrorIs(t, nodeStore.RequestReportAgain(t.Context(), view, 0), datastore.ErrNodeStoreUnsupported)
+			require.ErrorIs(t, nodeStore.Recheck(t.Context(), view), datastore.ErrNodeStoreUnsupported)
 		})
 	}
 }

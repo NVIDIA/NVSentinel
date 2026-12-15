@@ -67,11 +67,13 @@ type NodeInformer struct {
 	// onLastGPUNodeDeleted is called when a delete leaves no GPU nodes
 	onLastGPUNodeDeleted func()
 
-	// onManualUncordon is called when a node is manually uncordoned while having FQ annotations
-	onManualUncordon func(nodeName string) error
+	// onManualUncordon is called with the Node of the informer event when a node is manually uncordoned while having
+	// FQ annotations
+	onManualUncordon func(node *v1.Node) error
 
-	// onManualUntaint is called when a node is manually untainted while having FQ annotations
-	onManualUntaint func(nodeName string) error
+	// onManualUntaint is called with the Node of the informer event when a node is manually untainted while having FQ
+	// annotations
+	onManualUntaint func(node *v1.Node) error
 }
 
 // Lister returns the informer's node lister.
@@ -328,7 +330,7 @@ func (ni *NodeInformer) checkStaleStateOnAdd(node *v1.Node) {
 	// keeps it in dry run and discards it otherwise. Dry run is a startup flag, so every
 	// switch reaches this through a restart.
 	if _, dryRun := node.Annotations[common.QuarantineHealthEventDryRunAnnotationKey]; dryRun {
-		if err := ni.onManualUncordon(node.Name); err != nil {
+		if err := ni.onManualUncordon(node); err != nil {
 			slog.Error("Failed to handle dry-run quarantine on node add", "node", node.Name, "error", err)
 		}
 
@@ -382,7 +384,7 @@ func (ni *NodeInformer) checkStaleUncordonState(node *v1.Node) bool {
 	slog.Info("Detected stale uncordon state on node add (node has FQ annotation but is not cordoned)",
 		"node", node.Name)
 
-	if err := ni.onManualUncordon(node.Name); err != nil {
+	if err := ni.onManualUncordon(node); err != nil {
 		slog.Error("Failed to handle stale uncordon state on node add", "node", node.Name, "error", err)
 	} else {
 		slog.Debug("Successfully handled stale uncordon state on node add", "node", node.Name)
@@ -421,7 +423,7 @@ func (ni *NodeInformer) checkStaleUntaintState(node *v1.Node) {
 	slog.Info("Detected stale untaint state on node add (node has FQ taint annotation but taints are missing)",
 		"node", node.Name)
 
-	if err := ni.onManualUntaint(node.Name); err != nil {
+	if err := ni.onManualUntaint(node); err != nil {
 		slog.Error("Failed to handle stale untaint state on node add", "node", node.Name, "error", err)
 	} else {
 		slog.Debug("Successfully handled stale untaint state on node add", "node", node.Name)
@@ -480,7 +482,7 @@ func (ni *NodeInformer) detectAndHandleManualUncordon(oldNode, newNode *v1.Node)
 	if ni.onManualUncordon != nil {
 		slog.Debug("Invoking manual uncordon callback", "node", newNode.Name)
 
-		if err := ni.onManualUncordon(newNode.Name); err != nil {
+		if err := ni.onManualUncordon(newNode); err != nil {
 			slog.Error("Manual uncordon callback failed", "node", newNode.Name, "error", err)
 		} else {
 			slog.Debug("Manual uncordon callback completed successfully", "node", newNode.Name)
@@ -537,7 +539,7 @@ func (ni *NodeInformer) detectAndHandleManualUntaint(oldNode, newNode *v1.Node) 
 
 	slog.Info("Detected manual untaint of FQ-quarantined node", "node", newNode.Name)
 
-	if err := ni.onManualUntaint(newNode.Name); err != nil {
+	if err := ni.onManualUntaint(newNode); err != nil {
 		slog.Error("Manual untaint callback failed", "node", newNode.Name, "error", err)
 	}
 
@@ -564,12 +566,12 @@ func (ni *NodeInformer) SetOnLastGPUNodeDeletedCallback(callback func()) {
 }
 
 // SetOnManualUncordonCallback sets the callback function for when a node is manually uncordoned
-func (ni *NodeInformer) SetOnManualUncordonCallback(callback func(nodeName string) error) {
+func (ni *NodeInformer) SetOnManualUncordonCallback(callback func(node *v1.Node) error) {
 	ni.onManualUncordon = callback
 }
 
 // SetOnManualUntaintCallback sets the callback function for when a node is manually untainted
-func (ni *NodeInformer) SetOnManualUntaintCallback(callback func(nodeName string) error) {
+func (ni *NodeInformer) SetOnManualUntaintCallback(callback func(node *v1.Node) error) {
 	ni.onManualUntaint = callback
 }
 

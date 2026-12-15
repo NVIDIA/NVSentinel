@@ -201,6 +201,70 @@ func (m *NodeAnnotationManager) RecordRemediationAttempt(ctx context.Context, no
 	return attemptCount, nil
 }
 
+// ReleaseRemediationAttempt gives back one attempt that RecordRemediationAttempt recorded for a group, for an
+// attempt that created no CR because another CR holds, or may hold, the generated name. Such a wait does not use the
+// attempt budget. A group entry left with no CR and no attempt is dropped, so the attempt leaves no group behind.
+func (m *NodeAnnotationManager) ReleaseRemediationAttempt(ctx context.Context, nodeName string, group string) error {
+	err := retry.RetryOnConflict(conflictBackoff, func() error {
+		state, node, err := m.GetRemediationState(ctx, nodeName)
+		if err != nil {
+			return err
+		}
+
+		attemptCount, released := releaseAttempt(state, group)
+		if !released {
+			return nil
+		}
+
+		updatedNode := node.DeepCopy()
+
+		if len(state.EquivalenceGroups) == 0 && len(state.ValidationAttempts) == 0 {
+			delete(updatedNode.Annotations, AnnotationKey)
+		} else {
+			stateJSON, err := json.Marshal(state)
+			if err != nil {
+				return err
+			}
+
+			updatedNode.Annotations[AnnotationKey] = string(stateJSON)
+		}
+
+		if err := m.client.Update(ctx, updatedNode); err != nil {
+			return err
+		}
+
+		slog.InfoContext(ctx, "Released remediation attempt for node",
+			"node", nodeName,
+			"group", group,
+			"attemptCount", attemptCount)
+
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("failed to release remediation attempt for node %s: %w", nodeName, err)
+	}
+
+	return nil
+}
+
+// releaseAttempt takes one attempt off the group's count, and drops a group left with no CR and no attempt. It
+// returns the new count, and false when the group has no attempt to release.
+func releaseAttempt(state *RemediationStateAnnotation, group string) (int, bool) {
+	groupState, exists := state.EquivalenceGroups[group]
+	if !exists || groupState.AttemptCount == 0 {
+		return 0, false
+	}
+
+	groupState.AttemptCount--
+	if groupState.AttemptCount == 0 && groupState.MaintenanceCR == "" {
+		delete(state.EquivalenceGroups, group)
+	} else {
+		state.EquivalenceGroups[group] = groupState
+	}
+
+	return groupState.AttemptCount, true
+}
+
 // ClearRemediationState removes the remediation state annotation from a node
 func (m *NodeAnnotationManager) ClearRemediationState(ctx context.Context, nodeName string) error {
 	err := retry.RetryOnConflict(conflictBackoff, func() error {

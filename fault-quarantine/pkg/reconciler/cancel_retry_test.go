@@ -759,8 +759,8 @@ func TestEndSessionBeforeEvent_WaitsForTheNodeInformer(t *testing.T) {
 	r.eventWatcher = recorder
 
 	// No worker runs here, so only the event can finish the cancel.
-	nodeInformer.SetOnManualUncordonCallback(func(string) error { return nil })
-	nodeInformer.SetOnManualUntaintCallback(func(string) error { return nil })
+	nodeInformer.SetOnManualUncordonCallback(func(*corev1.Node) error { return nil })
+	nodeInformer.SetOnManualUntaintCallback(func(*corev1.Node) error { return nil })
 
 	stopInformer := make(chan struct{})
 	informerStopped := make(chan struct{})

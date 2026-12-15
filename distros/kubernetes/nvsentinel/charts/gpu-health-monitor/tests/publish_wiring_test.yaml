@@ -83,6 +83,23 @@ tests:
                 - key: ca.crt
                   path: ca.crt
 
+  - it: mounts ca.crt from the user's Secret with certProvider user-supplied
+    template: templates/daemonset-dcgm-4.x.yaml
+    set:
+      publishTo: deployment
+      global.platformConnectorDeployment.tls.certProvider: user-supplied
+      global.platformConnectorDeployment.tls.userSuppliedCert.secretName: my-pc-tls
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: platform-connector-deployment-ca
+            secret:
+              secretName: my-pc-tls
+              items:
+                - key: ca.crt
+                  path: ca.crt
+
   # The explicitly named insecure development mode swaps the CA file for
   # HEALTH_PUBLISH_INSECURE and renders no cert resources.
   - it: swaps to HEALTH_PUBLISH_INSECURE in insecure development mode
@@ -114,3 +131,24 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: publishTo must be "socket" or "deployment"
+
+  # The GPU inventory must outlive the reboot that replaces a GPU, so it is
+  # kept on a hostPath under /var/lib, not /var/run.
+  - it: keeps the GPU inventory on a hostPath that survives a reboot
+    template: templates/daemonset-dcgm-4.x.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "/var/lib/gpu-health-monitor/gpu-inventory.json"
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: gpu-inventory
+            mountPath: /var/lib/gpu-health-monitor
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: gpu-inventory
+            hostPath:
+              path: /var/lib/nvsentinel/gpu-health-monitor
+              type: DirectoryOrCreate

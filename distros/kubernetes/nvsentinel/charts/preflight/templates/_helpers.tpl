@@ -120,10 +120,38 @@ Webhook name for MutatingWebhookConfiguration
 {{- end }}
 
 {{/*
-Certificate secret name
+Certificate secret name. With certProvider "user-supplied", the user creates this
+Secret and names it in webhook.userSuppliedCert.secretName.
 */}}
 {{- define "preflight.certSecretName" -}}
+{{- if eq .Values.webhook.certProvider "user-supplied" -}}
+{{ required "webhook.userSuppliedCert.secretName is required when webhook.certProvider is user-supplied" .Values.webhook.userSuppliedCert.secretName }}
+{{- else -}}
 {{ include "preflight.fullname" . }}-webhook-tls
+{{- end -}}
+{{- end }}
+
+{{/*
+Returns "true" when cert-manager issues the webhook certificate. A missing
+certProvider (for example, set to null) means cert-manager, as before.
+*/}}
+{{- define "preflight.certManager" -}}
+{{- if eq (.Values.webhook.certProvider | default "cert-manager") "cert-manager" }}true{{ end -}}
+{{- end }}
+
+{{/*
+CA bundle for the webhook configuration when certProvider is "user-supplied": the
+PEM CA from webhook.userSuppliedCert.caCert, base64 encoded.
+*/}}
+{{- define "preflight.caBundle" -}}
+{{- $ca := required "webhook.userSuppliedCert.caCert is required when webhook.certProvider is user-supplied" .Values.webhook.userSuppliedCert.caCert -}}
+{{- if not (contains "-----BEGIN CERTIFICATE-----" $ca) -}}
+{{- fail "webhook.userSuppliedCert.caCert must be the PEM certificate of the CA, not base64 encoded" -}}
+{{- end -}}
+{{- if contains "PRIVATE KEY-----" $ca -}}
+{{- fail "webhook.userSuppliedCert.caCert must hold only CA certificates, not a private key" -}}
+{{- end -}}
+{{- $ca | b64enc -}}
 {{- end }}
 
 {{/*
@@ -239,4 +267,22 @@ the workload never starts and the reason is a long way from the values file.
 {{- fail (printf "global.platformConnectorAuth.tokenExpirationSeconds is %v, but Kubernetes rejects a projected token lifetime over 2^32 seconds." $v) -}}
 {{- end -}}
 {{- int64 $v -}}
+{{- end -}}
+
+{{/*
+Secret with the CA of the deployment platform connector in ca.crt: the Secret
+that cert-manager writes, or the user's Secret when
+global.platformConnectorDeployment.tls.certProvider is user-supplied. A copy of
+nvsentinel.pcDeployment.certSecretName in the umbrella chart; keep them in step.
+*/}}
+{{- define "preflight.publish.caSecretName" -}}
+{{- $tls := (((.Values.global).platformConnectorDeployment).tls) | default dict -}}
+{{- $provider := $tls.certProvider | default "cert-manager" -}}
+{{- if eq $provider "user-supplied" -}}
+{{- required "global.platformConnectorDeployment.tls.userSuppliedCert.secretName is required when global.platformConnectorDeployment.tls.certProvider is user-supplied" (($tls.userSuppliedCert).secretName) -}}
+{{- else if eq $provider "cert-manager" -}}
+platform-connector-deployment-grpc-cert
+{{- else -}}
+{{- fail (printf "global.platformConnectorDeployment.tls.certProvider must be \"cert-manager\" or \"user-supplied\", got %q." $provider) -}}
+{{- end -}}
 {{- end -}}
