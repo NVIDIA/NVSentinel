@@ -409,4 +409,31 @@ func parseFlags() {
 		"enable log collector feature for gathering logs from affected nodes")
 
 	flag.Parse()
+
+	keepEarlierLeaderElectionDefaults()
+}
+
+// keepEarlierLeaderElectionDefaults sets each leader election timing flag that is not set to its earlier
+// default, 15s, 10s or 2s, when any of the three is set. Every combination of these flags that started
+// with the earlier defaults then starts with the same timing.
+func keepEarlierLeaderElectionDefaults() {
+	unset := map[string]struct {
+		value   *time.Duration
+		earlier time.Duration
+	}{
+		"leader-elect-lease-duration": {&leaderElectionLeaseDuration, 15 * time.Second},
+		"leader-elect-renew-deadline": {&leaderElectionRenewDeadline, 10 * time.Second},
+		"leader-elect-retry-period":   {&leaderElectionRetryPeriod, 2 * time.Second},
+	}
+	timingFlags := len(unset)
+
+	flag.Visit(func(f *flag.Flag) { delete(unset, f.Name) })
+
+	if len(unset) == timingFlags {
+		return
+	}
+
+	for _, d := range unset {
+		*d.value = d.earlier
+	}
 }

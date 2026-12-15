@@ -24,17 +24,43 @@ import (
 )
 
 // TestParseFlags_LeaderElectionDefaults checks that fault-remediation keeps its lease through the
-// same API server stalls as janitor and lifecycle-manager, which use the same three durations.
+// same API server stalls as janitor and lifecycle-manager, which use the same three durations, and
+// that a deployment that sets some of the durations keeps the earlier defaults for the others.
 func TestParseFlags_LeaderElectionDefaults(t *testing.T) {
-	args, flags := os.Args, flag.CommandLine
-	t.Cleanup(func() { os.Args, flag.CommandLine = args, flags })
+	tests := []struct {
+		name                string
+		args                []string
+		lease, renew, retry time.Duration
+	}{
+		{
+			name:  "no timing flag",
+			lease: 90 * time.Second, renew: 60 * time.Second, retry: 5 * time.Second,
+		},
+		{
+			name:  "lease duration only",
+			args:  []string{"--leader-elect-lease-duration=30s"},
+			lease: 30 * time.Second, renew: 10 * time.Second, retry: 2 * time.Second,
+		},
+		{
+			name:  "retry period only",
+			args:  []string{"--leader-elect-retry-period=1s"},
+			lease: 15 * time.Second, renew: 10 * time.Second, retry: time.Second,
+		},
+	}
 
-	flag.CommandLine = flag.NewFlagSet("fault-remediation", flag.ContinueOnError)
-	os.Args = []string{"fault-remediation"}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			args, flags := os.Args, flag.CommandLine
+			t.Cleanup(func() { os.Args, flag.CommandLine = args, flags })
 
-	parseFlags()
+			flag.CommandLine = flag.NewFlagSet("fault-remediation", flag.ContinueOnError)
+			os.Args = append([]string{"fault-remediation"}, tt.args...)
 
-	require.Equal(t, 90*time.Second, leaderElectionLeaseDuration)
-	require.Equal(t, 60*time.Second, leaderElectionRenewDeadline)
-	require.Equal(t, 5*time.Second, leaderElectionRetryPeriod)
+			parseFlags()
+
+			require.Equal(t, tt.lease, leaderElectionLeaseDuration)
+			require.Equal(t, tt.renew, leaderElectionRenewDeadline)
+			require.Equal(t, tt.retry, leaderElectionRetryPeriod)
+		})
+	}
 }
