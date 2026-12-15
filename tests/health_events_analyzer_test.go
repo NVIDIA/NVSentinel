@@ -467,11 +467,14 @@ func TestRepeatedXIDOnSameGPU_StickyRun(t *testing.T) {
 		time.Sleep(20 * time.Second)
 
 		sendXID119()
+		secondSentAt := time.Now()
 
+		// This waits NeverWaitTimeout, so the next sleep counts from the second event: a gap of
+		// more than 30s would start a new burst, and the rule would fire without the split.
 		helpers.EnsureNodeConditionNotPresent(ctx, t, client, testNodeName, "RepeatedXIDErrorOnSameGPU")
 
-		t.Log("Waiting 20s so the next event falls in the second sticky window")
-		time.Sleep(20 * time.Second)
+		t.Log("Waiting until 20s after the second event so the next event falls in the second sticky window")
+		time.Sleep(time.Until(secondSentAt.Add(20 * time.Second)))
 
 		// Second sticky window: about 40s after the first event.
 		sendXID119()
