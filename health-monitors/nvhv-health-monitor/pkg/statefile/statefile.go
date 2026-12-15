@@ -12,9 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package statefile keeps which outage events the monitor has raised, so a
-// restarted monitor still sends their healthy events and does not send the
-// unhealthy ones again.
+// Package statefile keeps what a restarted monitor needs to continue: the
+// outage events it has raised, so it still sends their healthy events and does
+// not send the unhealthy ones again; the end of the last delivered Xid window,
+// so it neither skips nor repeats an Xid line; the latest failed GPU reset
+// delivered, so it is not sent again; and the boot ID, so it can tell a reboot
+// from a restart.
 package statefile
 
 import (
@@ -29,12 +32,20 @@ import (
 type State struct {
 	// UnreachableRaised is true while an NVHVUnreachable event is raised.
 	UnreachableRaised bool `json:"unreachableRaised"`
+	// GPUResetUnreadableRaised is true while an NVHVGPUResetUnreadable event is raised.
+	GPUResetUnreadableRaised bool `json:"gpuResetUnreadableRaised,omitempty"`
 	// CollectionRaised lists the categories (the verdict's own category names,
 	// such as "xid") with a raised NVHV<kind>CollectionFailure event.
 	CollectionRaised []string `json:"collectionRaised"`
-	// XidLastTo is the end, in Unix seconds, of the last Xid window that was
-	// read and delivered. The next window starts there. Zero means none yet.
-	XidLastTo int64 `json:"xidLastTo,omitempty"`
+	// XidLastToMicros is where the next Xid window starts, in Unix
+	// microseconds; zero means none yet.
+	XidLastToMicros int64 `json:"xidLastToMicros,omitempty"`
+	// LastFailedResetMicros is the time of the latest failed GPU reset
+	// delivered, in Unix microseconds, so each is sent once; zero means none.
+	LastFailedResetMicros int64 `json:"lastFailedResetMicros,omitempty"`
+	// BootID is the boot the state was saved in, to tell a reboot from a
+	// restart. Empty means unknown.
+	BootID string `json:"bootID,omitempty"`
 }
 
 // File is a state file. An empty path disables it: ReadSavedState returns an empty
