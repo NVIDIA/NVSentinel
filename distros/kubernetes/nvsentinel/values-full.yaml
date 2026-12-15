@@ -423,6 +423,7 @@ platformConnector:
     includeChecks:
       - SysLogsXIDError
       - SysLogsSXIDError
+      - NVHVXIDError
 
   # Health event transformers pipeline
   # Transformers process health events before storage and propagation

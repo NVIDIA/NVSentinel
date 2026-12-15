@@ -20,6 +20,7 @@ set:
   nvhv.image.repository: registry.example/nvhv
   nvhv.image.tag: v1
   global.metricsPort: 2112
+  global.metadataPath: /var/lib/nvsentinel/gpu_metadata.json
   global.initContainerImage.repository: registry.example/shell
   global.initContainerImage.tag: "1"
   global.initContainerImage.pullPolicy: IfNotPresent
@@ -90,14 +91,115 @@ tests:
           path: spec.template.spec.containers[0].args
           content: --processing-strategy=STORE_ONLY
 
-  - it: runs the monitor as non-root without capabilities
+  - it: runs the monitor as non-root without capabilities when Xid is off
     asserts:
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.runAsUser
+          value: 65532
       - equal:
           path: spec.template.spec.containers[0].securityContext.runAsNonRoot
           value: true
       - equal:
           path: spec.template.spec.containers[0].securityContext.capabilities.drop
           value: ["ALL"]
+      - equal:
+          path: spec.template.spec.initContainers[0].command[2]
+          value: chown -R 65532:65532 /var/lib/nvhv-health-monitor
+
+  - it: runs the monitor as root without capabilities with Xid on, to read the journal
+    set:
+      xid.enabled: true
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.runAsUser
+          value: 0
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.runAsNonRoot
+          value: false
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation
+          value: false
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.capabilities.drop
+          value: ["ALL"]
+      - equal:
+          path: spec.template.spec.initContainers[0].command[2]
+          value: chown -R 0:0 /var/lib/nvhv-health-monitor
+
+  - it: leaves Xid off by default, without host mounts in the monitor
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --xid-enabled=false
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --metadata-path=/var/lib/nvsentinel/gpu_metadata.json
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts
+          value:
+            - name: var-run-vol
+              mountPath: /var/run/
+            - name: nvhv-state-vol
+              mountPath: /var/lib/nvhv-health-monitor
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: gpu-metadata-vol
+          any: true
+
+  - it: with Xid on, passes the metadata file and mounts the journal and metadata read-only
+    set:
+      xid.enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --xid-enabled=true
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --metadata-path=/var/lib/nvsentinel/gpu_metadata.json
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --xid-processing-strategy=STORE_ONLY
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts
+          value:
+            - name: var-run-vol
+              mountPath: /var/run/
+            - name: nvhv-state-vol
+              mountPath: /var/lib/nvhv-health-monitor
+            - name: host-journal-0
+              mountPath: /var/log
+              readOnly: true
+              recursiveReadOnly: IfPossible
+            - name: host-journal-1
+              mountPath: /run/log
+              readOnly: true
+              recursiveReadOnly: IfPossible
+            - name: host-machine-id
+              mountPath: /etc/machine-id
+              readOnly: true
+            - name: gpu-metadata-vol
+              mountPath: /var/lib/nvsentinel
+              readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: gpu-metadata-vol
+            hostPath:
+              path: /var/lib/nvsentinel
+              type: DirectoryOrCreate
+
+  - it: passes a separate Xid processing strategy
+    set:
+      xid.enabled: true
+      xid.processingStrategy: EXECUTE_REMEDIATION
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --xid-processing-strategy=EXECUTE_REMEDIATION
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --processing-strategy=STORE_ONLY
 
   - it: exposes metrics and probes the monitor, not NVHV
     asserts:
