@@ -52,7 +52,7 @@ sequenceDiagram
 
 1. Before first applying a key, FQ records whether it existed and its original value alongside the winning rule value in `quarantineHealthEventAppliedLabels`. Capture this in the same version-checked Node update as the label. Retries and later rule matches must not replace the original value.
 2. When registering the matching FQ request, LM merges these entries into a per-node snapshot in `validation-session` in the same Node update. Keep the first baseline for each key, not a separate copy per request. FQ checks that the registration covers its current labels before clearing its records. LM never recomputes labels from current rules.
-3. A later quarantine must respect keys held by that snapshot. If it temporarily changes a held value, restore the held value on recovery without validation. If it also requires validation, transfer the new winning value while preserving the original baseline. Finishing one request must not discard the snapshot while another hold remains.
+3. If a later quarantine changes a held value and recovers without validation, FQ restores the held value only if the key still has the value that quarantine wrote. Preserve external edits and deletions. Guard the patch with the Node's `resourceVersion` and repeat the comparison after a conflict. If the later quarantine requires validation, transfer the new winning value while preserving the original baseline. Finishing one request must not discard the snapshot while another hold remains.
 4. At final release, LM removes keys that FQ introduced and restores pre-existing values. Skip keys whose current value no longer matches the handed-off value. Remove the snapshot in the same `resourceVersion`-guarded Node patch as the permitted taint and cordon changes. If quarantine still blocks release, retain the snapshot and recheck on Node updates, even if no further request is created.
 
 ### When another request is already running
@@ -81,21 +81,29 @@ For database-backed native validation with LM in the same release, add a `wait-f
 2. Wait for the LM Deployment to observe its current generation and for all desired replicas (at least one) to be updated and available. Check the Deployment's Pods as well: no previous revision may still be running, including terminating Pods.
 3. On missing evidence or API errors, log the reason and retry with backoff. Do not start FQ on timeout. This requires namespace-scoped read access to the LM Deployment, ReplicaSets and Pods. If no previous FQ replica remains, a stalled LM rollout also delays new quarantines.
 
-This check orders startup only. It does not protect a running FQ from a later LM downgrade.
-
 Test a single Helm upgrade with A running and zero retries. Start the new FQ Pod first, keep an old LM Pod terminating, then complete the LM rollout. FQ must wait until the old Pod exits, then start without a second upgrade. Recover B and verify that the handoff does not fail A. Repeat with LM first, an incompatible image override and denied API reads. Verify that deployments outside the gate's scope have no new startup dependency.
+
+### Downgrades
+
+The init container cannot stop an already running FQ from handing a recovery to an older LM. A direct rolling rollback across this protocol boundary is unsupported. Use a maintenance window because stopping FQ delays new quarantines.
+
+1. Keep both compatible controllers running until pending handoffs and associated validations finish and LM releases their label snapshots.
+2. Scale FQ to zero, prevent automatic reconciliation from restarting it and wait for all FQ Pods to exit. Recheck all affected Nodes for pending markers, unfinished handoffs and retained snapshots. If any remain or the check fails, keep the compatible LM, restart the compatible FQ and defer the downgrade.
+3. Only then roll back to a release with the older FQ and LM. Never restart the newer FQ alongside the older LM.
+
+Test a recovery arriving between the first check and FQ shutdown. The second check must catch the pending handoff before any older LM starts.
 
 ### Migration and recovery checks
 
 **Label ownership.** No second label list is needed. For in-flight quarantines that lack a recorded baseline, do not infer ownership from a matching value. Preserve the label for operator review. Use dedicated keys because an identical rewrite by another controller is indistinguishable from the original write.
 
-**Negative: downgrade during handoff.** An older FQ may never clear the retained `quarantineHealthEvent`, leaving the node cordoned. An operator must verify that the recorded fault has recovered, no newer fault is present and LM has taken over the matching request before manually removing the stale annotation. Condition the patch on the verified Node version. Leave the cordon, taints and labels for normal release. If ownership or recovery is uncertain, keep the node isolated. An older LM may also leave handed-off labels behind, so verify their removal before downgrading LM.
+**Accidental rollback during handoff.** An older FQ may leave `quarantineHealthEvent` behind and an older LM may not release the label snapshot. Restore the compatible LM first, then the compatible FQ, and verify that they reconcile the pending request. Keep the node isolated if recovery or label ownership is uncertain.
 
 With A running and zero retries, compare active quarantine, a valid pending handoff, and a same-device recurrence that invalidates it. Only the pending handoff should avoid a quarantine-induced failure under the default criteria. Verify delayed registration with one healthy event, restart, no-validation recovery and unchanged NodeHealth behavior.
 
 In particular, let A's tests pass before B registers, with different tests for B. Run once with the default readiness criteria and once without the quarantine criterion: neither run may release early or require operator cleanup after both pass. Repeat with a real failed test to confirm the failure is preserved.
 
-Verify that a second quarantine reusing the same label cannot remove it on recovery without validation. Repeat with overlapping requests, finish the first request and restart LM. Only final release may remove the label. Test pre-existing identical and different values, an external edit, a missing baseline and a conflicting Node update during release.
+Verify that a second quarantine reusing the same label cannot remove it on recovery without validation. If LM holds X and FQ writes Y, restore X only while Y remains. An external write of Z or deletion between read and patch must survive the retry. Repeat with overlapping requests, finish the first request and restart LM. Only final release may remove the label. Test pre-existing identical and different values, a missing baseline and a conflicting Node update during release.
 
 ## References
 
