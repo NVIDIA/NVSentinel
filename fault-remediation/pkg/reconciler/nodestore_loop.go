@@ -387,7 +387,8 @@ func (r *FaultRemediationReconciler) advanceRunning(ctx context.Context, p *node
 // create as database mode does.
 func (r *FaultRemediationReconciler) requestState(ctx context.Context, p *nodePass,
 	rec datastore.RemediationRecord) (crstatus.CRState, bool) {
-	state, err := r.Config.RemediationClient.GetStatusChecker().GetCRState(ctx, rec.Action, rec.Request)
+	state, err := r.Config.RemediationClient.GetStatusChecker().GetCRState(ctx, rec.Action, rec.Request,
+		recordGroup(r.actions(), rec))
 	if rec.State == datastore.RecordStatePending && meta.IsNoMatchError(err) {
 		return crstatus.CRStateNotFound, true
 	}
