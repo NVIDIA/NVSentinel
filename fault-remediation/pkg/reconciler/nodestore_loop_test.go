@@ -28,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
 	"github.com/nvidia/nvsentinel/commons/pkg/ruleset"
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
@@ -285,7 +286,6 @@ func TestRemediationLabel_Outcomes_MapToDatabaseLabels(t *testing.T) {
 	reset := unitReset(10, "48", unitGPU1)
 	resetAgain := unitReset(11, "64", unitGPU1)
 	unsupported := unitFault(12, protos.RecommendedAction_CONTACT_SUPPORT, "79", unitGPU1)
-	resetWithoutGPU := unitReset(13, "48", "") // a scoped action without the entity of its scope
 
 	record := func(state datastore.RecordState) datastore.RemediationRecord {
 		return datastore.RemediationRecord{
@@ -313,9 +313,6 @@ func TestRemediationLabel_Outcomes_MapToDatabaseLabels(t *testing.T) {
 	}{
 		{name: "unsupported action", faults: []datastore.NodeFault{unsupported},
 			want: statemanager.RemediationFailedLabelValue, wantFrom: failedFrom, wantUnsupported: 1},
-		{name: "scoped action without its entity", faults: []datastore.NodeFault{resetWithoutGPU},
-			want: statemanager.RemediationFailedLabelValue, wantFrom: failedFrom, wantUnsupported: 1,
-			unsupportedAction: "COMPONENT_RESET"},
 		{name: "group with no attempts left and no record", faults: []datastore.NodeFault{reset}, spent: true,
 			want: statemanager.RemediationFailedLabelValue, wantFrom: failedFrom, wantSkipped: 1},
 		{name: "covering Running record", faults: []datastore.NodeFault{reset},
@@ -383,6 +380,63 @@ func TestRemediationLabel_Outcomes_MapToDatabaseLabels(t *testing.T) {
 			assert.Equal(t, tt.wantSkipped,
 				getCounterVecValue(t, metrics.EventsProcessed, metrics.CRStatusSkipped, node)-skippedBefore,
 				"a fault of a group with no attempts left counts once")
+		})
+	}
+}
+
+// A scoped fault without its entity is retried, as in database mode (#2507): no record, no attempt, no failed label,
+// and an error that requeues the node with backoff. An action with no configuration still fails.
+func TestDecideCandidates_ScopedFaultWithoutItsEntity_RetriesWithoutFailing(t *testing.T) {
+	tests := []struct {
+		name       string
+		fault      datastore.NodeFault
+		action     string
+		wantLabel  statemanager.NVSentinelStateLabelValue
+		wantRetry  bool
+		wantFailed float64 // the unsupported count
+	}{
+		{name: "COMPONENT_RESET without a GPU_UUID entity", fault: unitReset(13, "48", ""),
+			action: "COMPONENT_RESET", wantRetry: true},
+		{name: "action with no configuration", fault: unitFault(12, protos.RecommendedAction_CONTACT_SUPPORT, "79", unitGPU1),
+			action: "CONTACT_SUPPORT", wantLabel: statemanager.RemediationFailedLabelValue, wantFailed: 1},
+	}
+
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node := "unit-no-entity-" + strconv.Itoa(i)
+			annotations := &MockNodeAnnotationManager{}
+			r := unitReconciler(restartAndResetRemediationActions, 2, annotations)
+			v := unitView([]datastore.NodeFault{tt.fault}, unitDrained(nil, tt.fault))
+			v.Node = node
+
+			unsupportedBefore := getCounterVecValue(t, metrics.TotalUnsupportedRemediationActions, tt.action, node)
+			selectionBefore := getCounterVecValue(t, metrics.ProcessingErrors, "impacted_entity_selection_error", node)
+
+			state, _, err := annotations.GetRemediationState(t.Context(), node)
+			require.NoError(t, err)
+
+			p := &nodePass{name: node, v: v, node: &corev1.Node{}, held: unitHeld(tt.fault), state: state}
+
+			// The NodeStore of unitReconciler refuses every write, so no error here means no record was written.
+			label, _, err := r.decideCandidates(t.Context(), p)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantLabel, label)
+			assert.Empty(t, v.Remediation.Remediations, "no record")
+			assert.Empty(t, annotations.attemptCounts, "no attempt")
+			assert.Equal(t, tt.wantFailed,
+				getCounterVecValue(t, metrics.TotalUnsupportedRemediationActions, tt.action, node)-unsupportedBefore)
+
+			if !tt.wantRetry {
+				assert.Empty(t, p.errs)
+
+				return
+			}
+
+			// The error of the pass makes the controller requeue the node with backoff, so the next pass decides again.
+			require.Len(t, p.errs, 1)
+			assert.ErrorIs(t, p.errs[0], eventutil.ErrNoImpactedEntity)
+			assert.Equal(t, float64(1),
+				getCounterVecValue(t, metrics.ProcessingErrors, "impacted_entity_selection_error", node)-selectionBefore)
 		})
 	}
 }

@@ -36,6 +36,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 
+	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
 	"github.com/nvidia/nvsentinel/commons/pkg/nodeloop"
 	"github.com/nvidia/nvsentinel/commons/pkg/ruleset"
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
@@ -947,8 +948,9 @@ func (r *FaultRemediationReconciler) candidate(p *nodePass, f datastore.NodeFaul
 }
 
 // decideCandidate decides one candidate (ADR-067 step 5) and returns its outcome for the state label. The stop rule
-// sets decide first. An action with no remediation configuration, or a scoped action without its entity, is
-// unsupported, as in database mode. A candidate that a record covers gets no new record.
+// sets decide first. An action with no remediation configuration is unsupported, as in database mode. A scoped action
+// without its entity is retried, as in database mode: it gets no record and no label, and its error requeues the node
+// with backoff. A candidate that a record covers gets no new record.
 func (r *FaultRemediationReconciler) decideCandidate(ctx context.Context, p *nodePass, d *decisions,
 	f datastore.NodeFault, drain *datastore.DrainRecord) candidateOutcome {
 	if outcome, decided := r.stopCandidate(ctx, p, d, f); decided {
@@ -967,6 +969,12 @@ func (r *FaultRemediationReconciler) decideCandidate(ctx context.Context, p *nod
 	gc, err := common.GetGroupConfigForEvent(actions, f.Event)
 	if outcome, covered := r.coveredOutcome(p, d.next, f, gc); covered {
 		return outcome
+	}
+
+	if errors.Is(err, eventutil.ErrNoImpactedEntity) {
+		p.errs = append(p.errs, recordNoImpactedEntity(ctx, p.name, f, err))
+
+		return outcomeNone // the other candidates go on
 	}
 
 	if gc == nil {
@@ -1167,6 +1175,17 @@ func (r *FaultRemediationReconciler) capped(p *nodePass, gc *common.EquivalenceG
 func (r *FaultRemediationReconciler) countUnsupported(ctx context.Context, node, action string, err error) {
 	slog.InfoContext(ctx, "Unsupported recommended action for node", "action", action, "node", node, "error", err)
 	metrics.TotalUnsupportedRemediationActions.WithLabelValues(action, node).Inc()
+}
+
+// recordNoImpactedEntity logs and counts a candidate without an entity of its scoped type, as database mode does, and
+// returns the error that requeues the node.
+func recordNoImpactedEntity(ctx context.Context, node string, f datastore.NodeFault, err error) error {
+	metrics.ProcessingErrors.WithLabelValues("impacted_entity_selection_error", node).Inc()
+	slog.ErrorContext(ctx, "Error selecting impacted entity for remediation, retrying event",
+		"error", err, "event", f.Event.GetId(), "node", node)
+	tracing.RecordError(tracing.SpanFromContext(ctx), err)
+
+	return fmt.Errorf("getting group config for fault %s: %w", f.Event.GetId(), err)
 }
 
 // countSpentAttempts logs and counts a remediation that the attempt cap stops, as database mode does.
