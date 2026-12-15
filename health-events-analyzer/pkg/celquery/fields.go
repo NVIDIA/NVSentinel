@@ -50,11 +50,14 @@ type storedField struct {
 }
 
 const (
-	pgEvent    = "document->'healthevent'"
-	pgEntities = pgEvent + "->'entitiesImpacted'"
-	mgEntities = "healthevent.entitiesimpacted"
-	mgErrors   = "healthevent.errorcode"
-	pgErrors   = pgEvent + "->'errorCode'"
+	pgKeyEvent     = "healthevent"
+	pgKeyEntities  = "entitiesImpacted"
+	pgKeyErrorCode = "errorCode"
+	pgEvent        = "document->'" + pgKeyEvent + "'"
+	pgEntities     = pgEvent + "->'" + pgKeyEntities + "'"
+	mgEntities     = "healthevent.entitiesimpacted"
+	mgErrors       = "healthevent.errorcode"
+	pgErrors       = pgEvent + "->'" + pgKeyErrorCode + "'"
 )
 
 // pgKey reads a key of the PostgreSQL health event document as text.
@@ -62,10 +65,11 @@ func pgKey(key string) string {
 	return fmt.Sprintf("%s->>'%s'", pgEvent, key)
 }
 
-// pgDualKey reads a key that PostgreSQL documents hold in camelCase or in lowercase, as mongoFieldToJSONB in
-// store-client/pkg/query does.
+// pgDualKey reads a key that PostgreSQL documents hold in lowercase or in camelCase. It reads the lowercase key
+// first, as mongoFieldToJSONB in store-client/pkg/query and the expression indexes of the schema do, so that the
+// expression matches those indexes.
 func pgDualKey(camel, lower string) string {
-	return fmt.Sprintf("COALESCE(%s, %s)", pgKey(camel), pgKey(lower))
+	return fmt.Sprintf("COALESCE(%s, %s)", pgKey(lower), pgKey(camel))
 }
 
 // Field names of the vocabulary that a filter can read.
@@ -112,10 +116,11 @@ func named(fields map[string]*storedField) map[string]*storedField {
 	return fields
 }
 
-// statusFaultRemediated is e.status.faultRemediated. MongoDB stores it as a BoolValue wrapper, and older
-// documents as a plain bool. PostgreSQL keeps it in the fault_remediated column.
+// statusFaultRemediated is e.status.faultRemediated. MongoDB stores it as a BoolValue wrapper, and reads only
+// its value, as the MultipleRemediations stage rule does and its index expects. PostgreSQL keeps it in the
+// fault_remediated column.
 var statusFaultRemediated = &storedField{
-	cel: "status.faultRemediated", kind: kindStatusBool, mongo: "healtheventstatus.faultremediated",
+	cel: "status.faultRemediated", kind: kindStatusBool, mongo: "healtheventstatus.faultremediated.value",
 	sql: "fault_remediated",
 }
 

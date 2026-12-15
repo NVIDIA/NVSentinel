@@ -113,8 +113,18 @@ func not(inner node) node {
 			return bound{value: !b.value}
 		}
 
-		return bound{cond: notCondition{inner: b.cond}}
+		return bound{cond: negate(b.cond)}
 	}
+}
+
+// negate negates a condition. A boolean field flips its value, so that the negation stays an equality that an
+// index can seek.
+func negate(c query.Condition) query.Condition {
+	if v, ok := c.(valueCondition); ok && (v.field.kind == kindBool || v.field.kind == kindStatusBool) {
+		return valueCondition{field: v.field, values: []any{v.values[0] != true}}
+	}
+
+	return notCondition{inner: c}
 }
 
 // valueKind is the type of a constant operand.
@@ -139,6 +149,7 @@ type operand struct {
 	kind      valueKind
 	enum      map[string]int32 // for valEnum
 	isLiteral bool             // the value is a literal, not a read of event
+	nullable  bool             // a read of event that can be null: event.errorCode[0] and event.entity(T)
 	value     func(trigger *protos.HealthEvent) any
 	text      string // the source, for errors
 }
@@ -337,6 +348,12 @@ func constantIn(l, r operand) (node, error) {
 		return nil, unsupported("%s in %s; the left side must be a string", l.text, r.text)
 	}
 
+	if l.kind == valEnum {
+		if err := checkEnumList(l.enum, l.text, r); err != nil {
+			return nil, err
+		}
+	}
+
 	return func(trigger *protos.HealthEvent) bound {
 		v, ok := l.value(trigger).(string)
 		list, _ := r.value(trigger).([]string)
@@ -372,7 +389,7 @@ func inList(f *storedField, r operand) (node, error) {
 	}
 
 	if f.kind == kindEnum {
-		if err := checkEnumList(f, r); err != nil {
+		if err := checkEnumList(f.enum, "e."+f.cel, r); err != nil {
 			return nil, err
 		}
 	}
@@ -425,7 +442,15 @@ func constantCompare(l, r operand) (node, error) {
 	}
 
 	if r.kind == valNull {
+		if l.kind != valNull && !l.nullable {
+			return nil, unsupported("%s compared with null; it is never null", l.text)
+		}
+
 		return func(trigger *protos.HealthEvent) bound { return bound{value: l.value(trigger) == nil} }, nil
+	}
+
+	if err := checkConstants(l, r); err != nil {
+		return nil, err
 	}
 
 	return func(trigger *protos.HealthEvent) bound {
@@ -433,6 +458,24 @@ func constantCompare(l, r operand) (node, error) {
 
 		return bound{value: lv != nil && rv != nil && reflect.DeepEqual(lv, rv)}
 	}, nil
+}
+
+// checkConstants reports an error when two constants can never be equal, so that a mistake in a rule fails at
+// load instead of making the comparison false for every trigger.
+func checkConstants(l, r operand) error {
+	if r.kind == valEnum {
+		l, r = r, l
+	}
+
+	if l.kind == valEnum {
+		return checkEnum(l.enum, l.text, r)
+	}
+
+	if (l.kind == valBool) != (r.kind == valBool) {
+		return unsupported("%s compared with %s; the types differ", l.text, r.text)
+	}
+
+	return nil
 }
 
 // checkType reports an error when the constant r cannot compare with the field f.
@@ -446,7 +489,7 @@ func checkType(f *storedField, r operand) error {
 	}
 
 	if f.kind == kindEnum {
-		return checkEnum(f, r)
+		return checkEnum(f.enum, "e."+f.cel, r)
 	}
 
 	if r.kind != valString {
@@ -456,31 +499,32 @@ func checkType(f *storedField, r operand) error {
 	return nil
 }
 
-func checkEnum(f *storedField, r operand) error {
-	if r.kind == valEnum && maps.Equal(r.enum, f.enum) {
+// checkEnum reports an error when r cannot compare with the enum value that text names.
+func checkEnum(enum map[string]int32, text string, r operand) error {
+	if r.kind == valEnum && maps.Equal(r.enum, enum) {
 		return nil
 	}
 
 	if r.kind != valString || !r.isLiteral {
-		return unsupported("e.%s compared with %s; compare it with a value name of its enum", f.cel, r.text)
+		return unsupported("%s compared with %s; compare it with a value name of its enum", text, r.text)
 	}
 
-	if _, ok := f.enum[r.value(nil).(string)]; !ok {
-		return unsupported("%s is not a value of e.%s", r.text, f.cel)
+	if _, ok := enum[r.value(nil).(string)]; !ok {
+		return unsupported("%s is not a value of %s", r.text, text)
 	}
 
 	return nil
 }
 
-func checkEnumList(f *storedField, r operand) error {
+func checkEnumList(enum map[string]int32, text string, r operand) error {
 	if !r.isLiteral {
-		return unsupported("e.%s in %s; use a list literal of value names", f.cel, r.text)
+		return unsupported("%s in %s; use a list literal of value names", text, r.text)
 	}
 
 	list, _ := r.value(nil).([]string)
 	for _, name := range list {
-		if _, ok := f.enum[name]; !ok {
-			return unsupported("%q is not a value of e.%s", name, f.cel)
+		if _, ok := enum[name]; !ok {
+			return unsupported("%q is not a value of %s", name, text)
 		}
 	}
 

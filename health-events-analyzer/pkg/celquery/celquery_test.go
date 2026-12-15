@@ -39,6 +39,15 @@ func xid74Trigger() *protos.HealthEvent {
 	}
 }
 
+// errorCodeDoc and entityDoc are the PostgreSQL containment documents of an error code and of an entity.
+func errorCodeDoc(code string) string {
+	return `{"healthevent":{"errorCode":["` + code + `"]}}`
+}
+
+func entityDoc(entityType, value string) string {
+	return `{"healthevent":{"entitiesImpacted":[{"entityType":"` + entityType + `","entityValue":"` + value + `"}]}}`
+}
+
 func bindFilter(t *testing.T, filter string, trigger *protos.HealthEvent) (mongo, sql string, args []any) {
 	t.Helper()
 
@@ -69,10 +78,10 @@ func TestBind_SupportedConstructs_RenderMongoAndSQL(t *testing.T) {
 		{
 			name:   "string field and a negated boolean",
 			filter: `e.checkName == 'SysLogsXIDError' && !e.isHealthy`,
-			mongo:  `{"$nor":[{"healthevent.ishealthy":true}],"healthevent.checkname":"SysLogsXIDError"}`,
-			sql: "(COALESCE(COALESCE(document->'healthevent'->>'checkName', document->'healthevent'->>'checkname'), '') = $1) " +
-				"AND (NOT (COALESCE(document->'healthevent'->>'isHealthy', 'false') = $2))",
-			args: []any{"SysLogsXIDError", "true"},
+			mongo:  `{"healthevent.checkname":"SysLogsXIDError","healthevent.ishealthy":{"$in":[false,null]}}`,
+			sql: "(COALESCE(COALESCE(document->'healthevent'->>'checkname', document->'healthevent'->>'checkName'), '') = $1) " +
+				"AND (COALESCE(document->'healthevent'->>'isHealthy', 'false') = $2)",
+			args: []any{"SysLogsXIDError", "false"},
 		},
 		{
 			name:   "first error code equals the trigger's",
@@ -92,17 +101,15 @@ func TestBind_SupportedConstructs_RenderMongoAndSQL(t *testing.T) {
 			name:   "entity lists intersect",
 			filter: `sets.intersects(e.entities('GPU_UUID'), event.entities('GPU_UUID'))`,
 			mongo:  `{"healthevent.entitiesimpacted":{"$elemMatch":{"entitytype":"GPU_UUID","entityvalue":"GPU-A"}}}`,
-			sql: "COALESCE(document->'healthevent'->'entitiesImpacted' @> jsonb_build_array(jsonb_build_object(" +
-				"'entityType', $1::text, 'entityValue', $2::text)), false)",
-			args: []any{"GPU_UUID", "GPU-A"},
+			sql:    "document @> $1::jsonb",
+			args:   []any{entityDoc("GPU_UUID", "GPU-A")},
 		},
 		{
 			name:   "a constant in an entity list",
 			filter: `'GPU-A' in e.entities('GPU_UUID')`,
 			mongo:  `{"healthevent.entitiesimpacted":{"$elemMatch":{"entitytype":"GPU_UUID","entityvalue":"GPU-A"}}}`,
-			sql: "COALESCE(document->'healthevent'->'entitiesImpacted' @> jsonb_build_array(jsonb_build_object(" +
-				"'entityType', $1::text, 'entityValue', $2::text)), false)",
-			args: []any{"GPU_UUID", "GPU-A"},
+			sql:    "document @> $1::jsonb",
+			args:   []any{entityDoc("GPU_UUID", "GPU-A")},
 		},
 		{
 			name:   "first entity value equals the trigger's",
@@ -139,8 +146,8 @@ func TestBind_SupportedConstructs_RenderMongoAndSQL(t *testing.T) {
 			name:   "an error code anywhere in the list",
 			filter: `e.errorCode.exists(c, c == '31')`,
 			mongo:  `{"healthevent.errorcode":"31"}`,
-			sql:    "COALESCE(document->'healthevent'->'errorCode' @> jsonb_build_array($1::text), false)",
-			args:   []any{"31"},
+			sql:    "document @> $1::jsonb",
+			args:   []any{errorCodeDoc("31")},
 		},
 		{
 			name:   "an entity type is missing",
@@ -161,7 +168,7 @@ func TestBind_SupportedConstructs_RenderMongoAndSQL(t *testing.T) {
 		{
 			name:   "fault remediated status",
 			filter: `e.status.faultRemediated == true`,
-			mongo:  `{"$or":[{"healtheventstatus.faultremediated.value":true},{"healtheventstatus.faultremediated":true}]}`,
+			mongo:  `{"healtheventstatus.faultremediated.value":true}`,
 			sql:    "COALESCE(fault_remediated, false) = $1",
 			args:   []any{true},
 		},
@@ -175,39 +182,37 @@ func TestBind_SupportedConstructs_RenderMongoAndSQL(t *testing.T) {
 		{
 			name:   "a false boolean also matches a missing value",
 			filter: `e.isFatal == false`,
-			mongo:  `{"healthevent.isfatal":{"$ne":true}}`,
+			mongo:  `{"healthevent.isfatal":{"$in":[false,null]}}`,
 			sql:    "COALESCE(document->'healthevent'->>'isFatal', 'false') = $1",
 			args:   []any{"false"},
 		},
 		{
 			name:   "fault not remediated",
 			filter: `e.status.faultRemediated == false`,
-			mongo: `{"$nor":[{"$or":[{"healtheventstatus.faultremediated.value":true},` +
-				`{"healtheventstatus.faultremediated":true}]}]}`,
-			sql:  "COALESCE(fault_remediated, false) = $1",
-			args: []any{false},
+			mongo:  `{"healtheventstatus.faultremediated.value":{"$in":[false,null]}}`,
+			sql:    "COALESCE(fault_remediated, false) = $1",
+			args:   []any{false},
 		},
 		{
 			name:   "any error code in a list",
 			filter: `e.errorCode.exists(c, c in ['31', '45'])`,
 			mongo:  `{"healthevent.errorcode":{"$in":["31","45"]}}`,
-			sql: "(COALESCE(document->'healthevent'->'errorCode' @> jsonb_build_array($1::text), false) OR " +
-				"COALESCE(document->'healthevent'->'errorCode' @> jsonb_build_array($2::text), false))",
-			args: []any{"31", "45"},
+			sql:    "(document @> $1::jsonb OR document @> $2::jsonb)",
+			args:   []any{errorCodeDoc("31"), errorCodeDoc("45")},
 		},
 		{
 			name:   "a constant in the error codes",
 			filter: `'31' in e.errorCode`,
 			mongo:  `{"healthevent.errorcode":"31"}`,
-			sql:    "COALESCE(document->'healthevent'->'errorCode' @> jsonb_build_array($1::text), false)",
-			args:   []any{"31"},
+			sql:    "document @> $1::jsonb",
+			args:   []any{errorCodeDoc("31")},
 		},
 		{
 			name:   "the trigger's error code anywhere in the list",
 			filter: `e.errorCode.exists(c, event.errorCode[0] == c)`,
 			mongo:  `{"healthevent.errorcode":"74"}`,
-			sql:    "COALESCE(document->'healthevent'->'errorCode' @> jsonb_build_array($1::text), false)",
-			args:   []any{"74"},
+			sql:    "document @> $1::jsonb",
+			args:   []any{errorCodeDoc("74")},
 		},
 		{
 			name:   "an entity type is present",
@@ -243,6 +248,13 @@ func TestBind_SupportedConstructs_RenderMongoAndSQL(t *testing.T) {
 			args:   []any{"true"},
 		},
 		{
+			name:   "a trigger enum in a list of value names folds away",
+			filter: `event.recommendedAction in ['NONE', 'RESTART_BM'] && e.isFatal`,
+			mongo:  `{"healthevent.isfatal":true}`,
+			sql:    "COALESCE(document->'healthevent'->>'isFatal', 'false') = $1",
+			args:   []any{"true"},
+		},
+		{
 			name:   "a term on the trigger alone folds away",
 			filter: `event.errorCode[0] == '74' && e.isFatal`,
 			mongo:  `{"healthevent.isfatal":true}`,
@@ -254,11 +266,8 @@ func TestBind_SupportedConstructs_RenderMongoAndSQL(t *testing.T) {
 			filter:  `sets.intersects(event.entities('GPU_UUID'), e.entities('GPU_UUID'))`,
 			trigger: twoGPUs,
 			mongo:   `{"healthevent.entitiesimpacted":{"$elemMatch":{"entitytype":"GPU_UUID","entityvalue":{"$in":["GPU-A","GPU-B"]}}}}`,
-			sql: "(COALESCE(document->'healthevent'->'entitiesImpacted' @> jsonb_build_array(jsonb_build_object(" +
-				"'entityType', $1::text, 'entityValue', $2::text)), false) OR " +
-				"COALESCE(document->'healthevent'->'entitiesImpacted' @> jsonb_build_array(jsonb_build_object(" +
-				"'entityType', $3::text, 'entityValue', $4::text)), false))",
-			args: []any{"GPU_UUID", "GPU-A", "GPU_UUID", "GPU-B"},
+			sql:     "(document @> $1::jsonb OR document @> $2::jsonb)",
+			args:    []any{entityDoc("GPU_UUID", "GPU-A"), entityDoc("GPU_UUID", "GPU-B")},
 		},
 		{
 			name:    "a field in a trigger list",
@@ -282,10 +291,8 @@ func TestBind_SupportedConstructs_RenderMongoAndSQL(t *testing.T) {
 			mongo: `{"$or":[{"healthevent.entitiesimpacted":{"$elemMatch":{"entitytype":"LABEL","entityvalue":""}}},` +
 				`{"healthevent.entitiesimpacted":{"$elemMatch":{"entitytype":"LABEL","entityvalue":"a"}}}]}`,
 			sql: "(EXISTS (SELECT 1 FROM jsonb_array_elements(" + ents + ") AS t(x) " +
-				"WHERE x->>'entityType' = $1 AND COALESCE(x->>'entityValue', '') = $2)) OR " +
-				"(COALESCE(document->'healthevent'->'entitiesImpacted' @> jsonb_build_array(jsonb_build_object(" +
-				"'entityType', $3::text, 'entityValue', $4::text)), false))",
-			args: []any{"LABEL", "", "LABEL", "a"},
+				"WHERE x->>'entityType' = $1 AND COALESCE(x->>'entityValue', '') = '')) OR (document @> $2::jsonb)",
+			args: []any{"LABEL", entityDoc("LABEL", "a")},
 		},
 		{
 			name:    "a $ value stays a literal in MongoDB",
@@ -304,11 +311,8 @@ func TestBind_SupportedConstructs_RenderMongoAndSQL(t *testing.T) {
 				`['GPU_UUID'].all(t, sets.intersects(e.entities('GPU_UUID'), event.entities('GPU_UUID')))`,
 			mongo: `{"$and":[{"healthevent.errorcode":"31"},{"healthevent.errorcode":"45"}],` +
 				`"healthevent.entitiesimpacted":{"$elemMatch":{"entitytype":"GPU_UUID","entityvalue":"GPU-A"}}}`,
-			sql: "((COALESCE(document->'healthevent'->'errorCode' @> jsonb_build_array($1::text), false)) AND " +
-				"(COALESCE(document->'healthevent'->'errorCode' @> jsonb_build_array($2::text), false))) AND " +
-				"(COALESCE(document->'healthevent'->'entitiesImpacted' @> jsonb_build_array(jsonb_build_object(" +
-				"'entityType', $3::text, 'entityValue', $4::text)), false))",
-			args: []any{"31", "45", "GPU_UUID", "GPU-A"},
+			sql:  "((document @> $1::jsonb) AND (document @> $2::jsonb)) AND (document @> $3::jsonb)",
+			args: []any{errorCodeDoc("31"), errorCodeDoc("45"), entityDoc("GPU_UUID", "GPU-A")},
 		},
 		{
 			name: "== with a null from the trigger is false", filter: `e.errorCode[0] == event.errorCode[0]`,
@@ -399,6 +403,14 @@ func TestCompile_UnsupportedConstructs_FailAtLoad(t *testing.T) {
 		{"in a trigger scalar", `'a' in event.agent`, "the right side must be a list"},
 		{"comparing lists", `event.entities('GPU_UUID') == ['a']`, "comparing lists"},
 		{"a trigger boolean in a list", `event.isFatal in ['true']`, "the left side must be a string"},
+		{"a trigger boolean compared with a string", `event.isFatal == 'true'`, "the types differ"},
+		{"a trigger enum compared with an unknown name", `event.recommendedAction == 'BOGUS'`,
+			`"BOGUS" is not a value of event.recommendedAction`},
+		{"a trigger enum in a list with an unknown name", `event.recommendedAction in ['NONE', 'BOGUS']`,
+			`"BOGUS" is not a value of event.recommendedAction`},
+		{"a trigger enum in a trigger list", `event.recommendedAction in event.entities('GPU_UUID')`,
+			"use a list literal of value names"},
+		{"a trigger string that is never null", `event.agent == null`, "event.agent compared with null; it is never null"},
 		{"a presence test on the trigger", `has(event.isFatal)`, "has(event.isFatal)"},
 		{"a presence test on e", `has(e.agent)`, "has(e.agent)"},
 		{"exists_one", `e.errorCode.exists_one(c, c == '31')`, "macro exists_one"},

@@ -202,7 +202,7 @@ func triggerEntityOperand(fn, name, text string) operand {
 		}}
 	}
 
-	return operand{kind: valString, text: text, value: func(trigger *protos.HealthEvent) any {
+	return operand{kind: valString, nullable: true, text: text, value: func(trigger *protos.HealthEvent) any {
 		if values := entityValues(trigger, name); len(values) > 0 {
 			return values[0]
 		}
@@ -224,16 +224,18 @@ func (c *compiler) indexOperand(call ast.CallExpr) (operand, error) {
 	case isIdent(base, StoredVar):
 		return operand{field: errorCode0, text: "e.errorCode[0]"}, nil
 	case isIdent(base, TriggerVar):
-		return operand{kind: valString, text: "event.errorCode[0]", value: func(trigger *protos.HealthEvent) any {
-			if codes := trigger.GetErrorCode(); len(codes) > 0 {
-				return codes[0]
-			}
-
-			return nil
-		}}, nil
+		return operand{kind: valString, nullable: true, text: "event.errorCode[0]", value: triggerErrorCode0}, nil
 	}
 
 	return operand{}, unsupported("index of %s", describe(list))
+}
+
+func triggerErrorCode0(trigger *protos.HealthEvent) any {
+	if codes := trigger.GetErrorCode(); len(codes) > 0 {
+		return codes[0]
+	}
+
+	return nil
 }
 
 // macro compiles all() over a list literal, unrolled, and e.errorCode.exists(c, …). The tracked macro call

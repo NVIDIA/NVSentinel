@@ -15,6 +15,7 @@
 package celquery
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -84,10 +85,8 @@ func (c valueCondition) ToMongo() map[string]any {
 		return mongoIn(f.mongo, withMissingZero(c.values))
 	case kindErrorCode0:
 		return mongoIn(f.mongo, c.values)
-	case kindBool:
+	case kindBool, kindStatusBool:
 		return mongoBool(f, c.values[0] == true)
-	case kindStatusBool:
-		return mongoStatusBool(f, c.values[0] == true)
 	case kindEntityFirst:
 		return mongoEntityIn(f, c.values)
 	}
@@ -105,24 +104,13 @@ func withMissingZero(values []any) []any {
 	return values
 }
 
+// mongoBool matches false as false or missing, two exact values, so that an index on the field seeks them.
 func mongoBool(f *storedField, want bool) map[string]any {
 	if want {
 		return map[string]any{f.mongo: true}
 	}
 
-	return map[string]any{f.mongo: map[string]any{"$ne": true}}
-}
-
-func mongoStatusBool(f *storedField, want bool) map[string]any {
-	set := map[string]any{"$or": []any{
-		map[string]any{f.mongo + ".value": true},
-		map[string]any{f.mongo: true},
-	}}
-	if want {
-		return set
-	}
-
-	return map[string]any{opNor: []any{set}}
+	return map[string]any{f.mongo: map[string]any{opIn: []any{false, nil}}}
 }
 
 // mongoEntityIn wraps the values in $literal, so that a value that starts with $ is not read as a field path.
@@ -263,16 +251,28 @@ func (c errorCodeCondition) ToMongo() map[string]any {
 	return mongoIn(mgErrors, values)
 }
 
+// ToSQL tests document containment, which the GIN index on the document can serve.
 func (c errorCodeCondition) ToSQL(paramNum int) (string, []any, int) {
 	parts := make([]string, len(c.values))
 	args := make([]any, len(c.values))
 
 	for i, v := range c.values {
-		parts[i] = fmt.Sprintf("COALESCE(%s @> jsonb_build_array($%d::text), false)", pgErrors, paramNum+i)
-		args[i] = v
+		parts[i] = fmt.Sprintf("document @> $%d::jsonb", paramNum+i)
+		args[i] = documentContaining(pgKeyErrorCode, v)
 	}
 
 	return joinOr(parts), args, paramNum + len(c.values)
+}
+
+// documentContaining is the JSON of a health event document whose array key holds element, for a containment
+// test with @>. The document column is NOT NULL, so the test is never NULL.
+func documentContaining(key string, element any) string {
+	doc, err := json.Marshal(map[string]any{pgKeyEvent: map[string]any{key: []any{element}}})
+	if err != nil {
+		panic(fmt.Sprintf("celquery: marshal a containment document: %v", err))
+	}
+
+	return string(doc)
 }
 
 // entityCondition is true when the event has an entity of the type with one of values, as in
@@ -299,26 +299,30 @@ func (c entityCondition) ToMongo() map[string]any {
 	}}}
 }
 
-// ToSQL uses JSONB containment, which the GIN index on the document can serve. The writer omits an empty
+// ToSQL tests document containment, which the GIN index on the document can serve. The writer omits an empty
 // entityValue, so an empty value has no containment form and reads the entities instead.
 func (c entityCondition) ToSQL(paramNum int) (string, []any, int) {
 	parts := make([]string, len(c.values))
-	args := make([]any, 0, 2*len(c.values))
+	args := make([]any, 0, len(c.values))
+	p := paramNum
 
 	for i, v := range c.values {
-		p := paramNum + 2*i
 		if v == "" {
 			parts[i] = fmt.Sprintf("EXISTS (SELECT 1 FROM jsonb_array_elements(%s) AS t(x) "+
-				"WHERE x->>'entityType' = $%d AND COALESCE(x->>'entityValue', '') = $%d)", sqlEntities, p, p+1)
+				"WHERE x->>'entityType' = $%d AND COALESCE(x->>'entityValue', '') = '')", sqlEntities, p)
+
+			args = append(args, c.entityType)
 		} else {
-			parts[i] = fmt.Sprintf("COALESCE(%s @> jsonb_build_array(jsonb_build_object("+
-				"'entityType', $%d::text, 'entityValue', $%d::text)), false)", pgEntities, p, p+1)
+			parts[i] = fmt.Sprintf("document @> $%d::jsonb", p)
+
+			args = append(args, documentContaining(pgKeyEntities,
+				map[string]string{"entityType": c.entityType, "entityValue": v}))
 		}
 
-		args = append(args, c.entityType, v)
+		p++
 	}
 
-	return joinOr(parts), args, paramNum + 2*len(c.values)
+	return joinOr(parts), args, p
 }
 
 func joinOr(parts []string) string {
