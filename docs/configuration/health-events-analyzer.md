@@ -317,6 +317,6 @@ Two NIC rules complement the NIC Health Monitor module:
 
 `enableRepeatedNICDriverErrorRule` — correlates `SysLogsNICDriverError` events from the Syslog Health Monitor. It matches when the same kernel-log error pattern (for example, `mlx5_tx_timeout_detected` or `netdev_watchdog`) occurs three or more times on the same node in one hour. This shows that automatic driver recovery does not work.
 
-`enableRepeatedNICDegradationRule` — correlates `InfiniBandDegradationCheck` and `EthernetDegradationCheck` events from the NIC Health Monitor. It matches when a non-fatal counter degradation occurs three or more times on the same NIC port in one hour. This can indicate a persistent physical-layer problem.
+`enableRepeatedNICDegradationRule` — correlates `InfiniBandDegradationCheck` and `EthernetDegradationCheck` events from the NIC Health Monitor. It matches when a non-fatal counter degradation occurs three or more times on the same NIC port in one hour. This can indicate a persistent physical-layer problem. Events with the `rnr_nak_retry_err` error code are not counted, because an RNR NAK does not, by itself, indicate degradation of the requester NIC.
 
 For the related check and detection configuration, see the [NIC Health Monitor configuration](nic-health-monitor.md).

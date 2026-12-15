@@ -4181,7 +4181,7 @@ health-events-analyzer:
     recommended_action = "CONTACT_SUPPORT"
     message = "Repeated non-fatal NIC port degradation on the same port - counter has cleared and re-tripped, or multiple non-fatal counters are degrading; investigate physical layer, cable, optics, or adapter"
     evaluate_rule = true
-    when = "event.agent == 'nic-health-monitor' && event.isFatal == false && event.isHealthy == false && event.checkName in ['InfiniBandDegradationCheck', 'EthernetDegradationCheck']"
+    when = "event.agent == 'nic-health-monitor' && event.isFatal == false && event.isHealthy == false && event.checkName in ['InfiniBandDegradationCheck', 'EthernetDegradationCheck'] && (size(event.errorCode) == 0 || event.errorCode[0] != 'rnr_nak_retry_err')"
     stage = [
       '''
       {
@@ -4218,7 +4218,8 @@ health-events-analyzer:
                   "this.healthevent.checkname",
                   ["InfiniBandDegradationCheck", "EthernetDegradationCheck"]
                 ]
-              }
+              },
+              {"$ne": ["this.healthevent.errorcode.0", "rnr_nak_retry_err"]}
             ]
           }
         }
@@ -4231,7 +4232,8 @@ health-events-analyzer:
           "healthevent.checkname": {"$in": ["InfiniBandDegradationCheck", "EthernetDegradationCheck"]},
           "healthevent.isfatal": false,
           "healthevent.ishealthy": false,
-          "healthevent.nodename": "this.healthevent.nodename"
+          "healthevent.nodename": "this.healthevent.nodename",
+          "$expr": {"$ne": [{"$arrayElemAt": ["$healthevent.errorcode", 0]}, "rnr_nak_retry_err"]}
         }
       }
       ''',

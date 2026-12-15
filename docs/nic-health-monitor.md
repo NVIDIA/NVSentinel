@@ -40,7 +40,7 @@ Polls InfiniBand hardware counters every second for error rate violations:
 - `local_link_integrity_errors` — physical errors exceed hardware cap
 - `symbol_error_fatal` > 120/hour — IBTA BER spec violation (10E-12 threshold)
 
-**Non-fatal degradation** (monitored; 3 health events in 1 hour escalate to `CONTACT_SUPPORT`):
+**Non-fatal degradation** (monitored; 3 health events in 1 hour escalate to `CONTACT_SUPPORT`, except for `rnr_nak_retry_err`):
 
 - `symbol_error` > 10/sec — dirty fiber / PHY degradation
 - `link_error_recovery` > 5/min — link flapping
