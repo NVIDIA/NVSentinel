@@ -68,8 +68,40 @@ func sampleVerdict() *verdict.Verdict {
 			CheckID:  "xid",
 			Severity: verdict.Unknown,
 			Category: "xid",
+		}, {
+			CheckID:         "gpu_xid_154",
+			Severity:        verdict.Critical,
+			Category:        "xid",
+			ObservedStrings: map[string]string{"gpu_id": "GPU-1", "pci_address": "0000:1b:00.0"},
+			XidEvents: []verdict.XidEvent{{
+				XidCode: 154, Message: "NVRM: Xid (PCI:0000:1b:00): 154, ...", PCIAddress: "0000:1b:00.0",
+				Sequence: 3, LastSequence: 7,
+				RecoveryAction: &verdict.RecoveryAction{ToCode: "0x4"},
+			}, {
+				XidCode: 149, Message: "NVRM: Xid (PCI:0000:1b:00): 149, ...", Sequence: 5,
+				NVLink5: &verdict.NVLink5Detail{SubComponent: "NETIR", Fatal: true}, GPC: new(int64(0)), SM: new(int64(2)),
+			}},
 		}},
 	}
+}
+
+// Without google.protobuf.Value the Xid result reports an error, not empty events.
+func TestXidEventsNeedGoogleProtobufValue(t *testing.T) {
+	str := descriptorpb.FieldDescriptorProto_TYPE_STRING
+	fdp := mocknvhv.FileDescriptorProto()
+	withValueMessage(fdp, &str)
+
+	srv, addr := mocknvhv.Start(t, mocknvhv.Options{Schema: fdp})
+	srv.Set(&verdict.Verdict{Results: []verdict.Result{{
+		CheckID: "gpu_xid_48", Severity: verdict.Critical, Category: "xid",
+		XidEvents: []verdict.XidEvent{{XidCode: 48, Message: "m", Sequence: 1}},
+	}}}, nil)
+
+	got, err := New(dial(t, addr)).Evaluate(ctx(t), verdict.Request{})
+	require.NoError(t, err, "the other results are still read")
+	require.Len(t, got.Results, 1)
+	assert.Nil(t, got.Results[0].XidEvents)
+	assert.ErrorIs(t, got.Results[0].XidEventsErr, ErrIncompatibleSchema)
 }
 
 func TestEvaluateReadsTheVerdictThroughReflection(t *testing.T) {
@@ -178,16 +210,6 @@ func TestNewSchemaRejectsAChangeThatBreaksTheMonitor(t *testing.T) {
 			},
 			"CheckVerdict.check_id",
 		},
-		"a renamed window field": {
-			func(f *descriptorpb.FileDescriptorProto) {
-				for _, fd := range message(f, "EvaluateRequest").Field {
-					if fd.GetName() == "xid_from" {
-						fd.Name = proto.String("xid_start")
-					}
-				}
-			},
-			"EvaluateRequest.xid_from",
-		},
 		"a field of another type": {
 			func(f *descriptorpb.FileDescriptorProto) {
 				for _, fd := range message(f, "CheckVerdict").Field {
@@ -275,7 +297,8 @@ func TestEvaluateSendsTheXidWindow(t *testing.T) {
 	srv, addr := mocknvhv.Start(t, mocknvhv.Options{})
 	c := New(dial(t, addr))
 
-	from, to := int64(1000), int64(1015)
+	// Sent to the microsecond, NVHV's precision.
+	from, to := time.Unix(1000, 123_456_789), time.Unix(1015, 0)
 
 	_, err := c.Evaluate(ctx(t), verdict.Request{XidFrom: &from, XidTo: &to})
 	require.NoError(t, err)
@@ -283,7 +306,7 @@ func TestEvaluateSendsTheXidWindow(t *testing.T) {
 	got := srv.LastRequest()
 	require.NotNil(t, got.XidFrom)
 	require.NotNil(t, got.XidTo)
-	assert.Equal(t, from, *got.XidFrom)
+	assert.Equal(t, time.Unix(1000, 123_456_000), *got.XidFrom)
 	assert.Equal(t, to, *got.XidTo)
 
 	// No window asked for: the fields stay unset, so NVHV reads unbounded.
@@ -295,19 +318,51 @@ func TestEvaluateSendsTheXidWindow(t *testing.T) {
 	assert.Nil(t, got.XidTo)
 }
 
-func TestNewSchemaRejectsXidBoundsInARealOneof(t *testing.T) {
-	// In a real oneof, setting xid_to would clear xid_from.
-	_, err := newSchema(filesWith(t, func(f *descriptorpb.FileDescriptorProto) {
-		m := message(f, "EvaluateRequest")
-		m.OneofDecl = []*descriptorpb.OneofDescriptorProto{{Name: proto.String("bounds")}}
+// Every request sends the Xid window, so an NVHV that can't take it is
+// incompatible.
+func TestNewSchemaRejectsAWindowNVHVCannotTake(t *testing.T) {
+	for name, tc := range map[string]struct {
+		edit func(*descriptorpb.FileDescriptorProto)
+		want string
+	}{
+		"a renamed window field": {
+			func(f *descriptorpb.FileDescriptorProto) {
+				for _, fd := range message(f, "EvaluateRequest").Field {
+					if fd.GetName() == "xid_from" {
+						fd.Name = proto.String("xid_start")
+					}
+				}
+			},
+			"EvaluateRequest.xid_from",
+		},
+		"an NVHV that takes the window in Unix seconds": {
+			func(f *descriptorpb.FileDescriptorProto) {
+				for _, fd := range message(f, "EvaluateRequest").Field {
+					fd.Type, fd.TypeName = descriptorpb.FieldDescriptorProto_TYPE_INT64.Enum(), nil
+				}
+			},
+			"EvaluateRequest.xid_from",
+		},
+		// In a real oneof, setting xid_to would clear xid_from.
+		"bounds in a real oneof": {
+			func(f *descriptorpb.FileDescriptorProto) {
+				m := message(f, "EvaluateRequest")
+				m.OneofDecl = []*descriptorpb.OneofDescriptorProto{{Name: proto.String("bounds")}}
 
-		for _, fd := range m.Field {
-			fd.Proto3Optional = nil
-			fd.OneofIndex = proto.Int32(0)
-		}
-	}))
-	require.ErrorIs(t, err, ErrIncompatibleSchema)
-	assert.ErrorContains(t, err, "must not be in a oneof")
+				for _, fd := range m.Field {
+					fd.Proto3Optional = nil
+					fd.OneofIndex = proto.Int32(0)
+				}
+			},
+			"must not be in a oneof",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := newSchema(filesWith(t, tc.edit))
+			require.ErrorIs(t, err, ErrIncompatibleSchema)
+			assert.ErrorContains(t, err, tc.want)
+		})
+	}
 }
 
 // withValueMessage points observed_values at a message of its own whose

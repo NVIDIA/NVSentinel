@@ -16,61 +16,22 @@ package poller
 
 import (
 	"context"
-	"errors"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-
-	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/verdict"
 )
 
-type mockEvaluator struct {
-	mu       sync.Mutex
-	calls    int
-	results  []error // error to return per call; nil means success
-	requests []verdict.Request
-}
-
-func (f *mockEvaluator) Evaluate(_ context.Context, r verdict.Request) (*verdict.Verdict, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	i := f.calls
-	f.calls++
-	f.requests = append(f.requests, r)
-
-	if i < len(f.results) && f.results[i] != nil {
-		return nil, f.results[i]
-	}
-
-	return &verdict.Verdict{}, nil
-}
-
-func TestPollerReportsEachResult(t *testing.T) {
-	boom := errors.New("boom")
-	ev := &mockEvaluator{results: []error{nil, boom, nil}}
-
+func TestPollerPollsUntilStopped(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	var got []error
-
+	polls := 0
 	p := &Poller{
-		Evaluator: ev,
-		Interval:  time.Millisecond,
-		Timeout:   time.Second,
-		Handle: func(_ context.Context, v *verdict.Verdict, err error) {
-			if err == nil {
-				assert.NotNil(t, v)
-			} else {
-				assert.Nil(t, v)
-			}
-
-			got = append(got, err)
-			if len(got) == 3 {
+		Interval: time.Millisecond,
+		Poll: func(context.Context) {
+			polls++
+			if polls == 3 {
 				cancel()
 			}
 		},
@@ -78,59 +39,17 @@ func TestPollerReportsEachResult(t *testing.T) {
 
 	p.Run(ctx)
 
-	require.Len(t, got, 3)
-	assert.NoError(t, got[0])
-	assert.ErrorIs(t, got[1], boom)
-	assert.NoError(t, got[2])
+	assert.Equal(t, 3, polls)
 }
 
-func TestPollerStopsWithoutReportingOnShutdown(t *testing.T) {
+func TestPollerDoesNotPollOnceStopped(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
 	called := false
-	p := &Poller{
-		Evaluator: &mockEvaluator{results: []error{context.Canceled}},
-		Interval:  time.Hour,
-		Timeout:   time.Second,
-		Handle:    func(context.Context, *verdict.Verdict, error) { called = true },
-	}
+	p := &Poller{Interval: time.Hour, Poll: func(context.Context) { called = true }}
 
 	p.Run(ctx)
 
 	assert.False(t, called)
-}
-
-func TestPollerAsksForARequestEveryPoll(t *testing.T) {
-	ev := &mockEvaluator{}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	asked, handled := int64(0), 0
-	p := &Poller{
-		Evaluator: ev,
-		Interval:  time.Millisecond,
-		Timeout:   time.Second,
-		Request: func() verdict.Request {
-			asked++
-			from := asked
-
-			return verdict.Request{XidFrom: &from}
-		},
-		Handle: func(context.Context, *verdict.Verdict, error) {
-			handled++
-			if handled == 3 {
-				cancel()
-			}
-		},
-	}
-
-	p.Run(ctx)
-
-	require.Len(t, ev.requests, 3)
-
-	for i, r := range ev.requests {
-		require.NotNil(t, r.XidFrom)
-		assert.Equal(t, int64(i+1), *r.XidFrom, "each poll gets a fresh request")
-	}
 }
