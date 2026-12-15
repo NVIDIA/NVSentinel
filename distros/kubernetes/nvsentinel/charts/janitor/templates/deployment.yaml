@@ -34,6 +34,9 @@ spec:
         {{- end }}
       labels:
         {{- include "janitor.selectorLabels" . | nindent 8 }}
+        # Stable whatever nameOverride is set to. janitor-provider's NetworkPolicy
+        # admits callers by this label. It is not part of the Deployment selector.
+        app.kubernetes.io/component: janitor
     spec:
       {{- with ((.Values.global).imagePullSecrets | default .Values.imagePullSecrets) }}
       imagePullSecrets:
