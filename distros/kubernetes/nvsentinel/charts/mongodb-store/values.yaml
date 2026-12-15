@@ -31,6 +31,20 @@
 useBitnami: true
 usePerconaOperator: false
 
+# bundlePerconaOperator: set to false to skip deploying the vendored psmdb-operator
+# chart while still enabling the Percona backend (usePerconaOperator: true). Use this
+# when an operator from an external catalog, such as the OpenShift OperatorHub,
+# already manages the PerconaServerMongoDB CRD and controller in the cluster.
+# Left unset, usePerconaOperator alone keeps controlling the operator dependency, so
+# existing installations are unaffected. Do not set this key to true: it overrides
+# usePerconaOperator and force-enables the operator dependency even when the
+# Bitnami backend is selected, deploying an operator with no CR for it to manage.
+# Must be a boolean (true/false), not a quoted string: the chart dependency
+# condition cannot parse a quoted value and silently falls back to
+# usePerconaOperator instead of failing. See
+# docs/configuration/mongodb-store.md#using-an-operator-from-an-external-catalog
+# for the namespace requirement, psmdb-operator.image.tag, and upgrade order.
+
 # TTL expireAfterSeconds. Default 2592000 (30d); production often 604800 (7d).
 # Also used for external Mongo. Unset/null → 2592000 (int(nil) is 0, immediate expiry).
 # Job name is create-mongodb-database-<seconds>-<hash> (-l app.kubernetes.io/name=create-mongodb-database).
