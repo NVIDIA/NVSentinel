@@ -99,7 +99,8 @@ type NewNodeValidationConfig struct {
 
 	// GroupByLabel is an optional node label key. If set, the controller batches eligible nodes separately for each
 	// value of this label, with its own batchPeriodSeconds window, and creates one ValidationRequest per group. Nodes
-	// without the label form their own group. If unset, all eligible nodes share one batch.
+	// without the label form their own group. The label must be stable, such as a topology label: a node stays in the
+	// group that it had when it became eligible. If unset, all eligible nodes share one batch.
 	// +optional
 	GroupByLabel string `json:"groupByLabel,omitempty"`
 }

@@ -125,7 +125,9 @@ lifecycle-manager:
       groupByLabel: cloud.google.com/gce-topology-subblock
 ```
 
-With this setting, a slow or failed node in one rack does not delay the release of the nodes in a different rack.
+With this setting, each rack gets its own ValidationRequest. As a result, the release of the nodes in one rack does not wait for a slow or failed node in a different rack. The racks still share the limits of the validation-controller, such as maxConcurrentGroups.
+
+Use a label that does not change during the life of a node, such as a topology label. A node stays in the batch that it joined when it became eligible, even if its label value changes later.
 
 ## Enabling Post-Remediation Validation
 
@@ -367,7 +369,7 @@ status:
 | criteria | []CriteriaSpec | A set of CEL expressions that the controller evaluates against each node to find whether it needs new node validation. All expressions must evaluate to true, and the condition check above must also pass. The CEL environment contains the node under validation (`node`) and its node-local ResourceSlices (`resourceSlices`), the same as readinessCriteria |
 | newNodeTests | []string | The list of tests to run for new nodes. When the controller creates a ValidationRequest for a new node, these tests take precedence over defaultTests |
 | batchPeriodSeconds | int64 | The period in which the controller collects eligible new nodes, before it creates ValidationRequests for them as a batch. Applies only to new node validation |
-| groupByLabel | string | Optional. A node label key. If you set it, the controller keeps a separate batch for each value of this label. Each batch has its own batchPeriodSeconds period and its own ValidationRequest. Nodes without the label go into one separate batch. If you do not set it, all eligible nodes share one batch |
+| groupByLabel | string | Optional. A node label key. If you set it, the controller keeps a separate batch for each value of this label. Each batch has its own batchPeriodSeconds period and its own ValidationRequest. Nodes without the label go into one separate batch. A node stays in the batch that it joined, so use a label that does not change. If you do not set it, all eligible nodes share one batch |
 
 ### lifecycle-manager.config.schedulingGate
 
