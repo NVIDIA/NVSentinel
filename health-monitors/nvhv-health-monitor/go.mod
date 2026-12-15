@@ -1,6 +1,6 @@
 module github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor
 
-go 1.27.3
+go 1.27.5
 
 require (
 	github.com/coreos/go-systemd/v22 v22.8.0
