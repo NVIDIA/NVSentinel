@@ -177,7 +177,7 @@ sequenceDiagram
 At both points where fault-remediation repeats the action today, it moves the fault to the next tier instead:
 
 1. **The repair failed:** the CR condition is `False`.
-2. **The fault came back:** the CR succeeded, and NVSentinel stored an unhealthy event for the same fault after the CR finished. An event from during the repair does not count, so it cannot start a more disruptive tier.
+2. **The fault came back:** the CR succeeded, and NVSentinel stored an unhealthy event for the same fault after the CR finished. An event stored during the repair does not count.
 
 In database mode, fault-remediation compares the time the store recorded the event with the `lastTransitionTime` of the CR's condition. Both come from cluster services, not from the monitor's node. An event recorded less than 30 seconds after the transition counts as from during the repair, to absorb clock skew between the two.
 
@@ -258,7 +258,7 @@ sequenceDiagram
 
 fault-remediation clears a fault in two cases:
 
-- **The monitor reports the fault healthy.** If the CR of the tier is still running, fault-remediation waits until it finishes, so the node is not released during a repair.
+- **The monitor reports the fault healthy.** If the CR of the tier is still running, fault-remediation clears its state after the CR finishes.
 - **The node returns to service**, for example because an operator ended the quarantine.
 
 The monitor's healthy event clears the monitor's entry. Deleting the MaintenanceRequest clears its entry: its finalizer publishes the healthy event. Deleting a MaintenanceRequest is the one step that fault-remediation does not do for other CRs today. When no entries are left, fault-quarantine ends the session.
