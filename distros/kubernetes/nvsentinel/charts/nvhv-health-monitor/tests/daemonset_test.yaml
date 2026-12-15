@@ -128,7 +128,10 @@ tests:
 
   - it: leaves Xid off by default, without host mounts in the monitor
     asserts:
-      - contains:
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --xid-enabled=true
+      - notContains:
           path: spec.template.spec.containers[0].args
           content: --xid-enabled=false
       - notContains:
@@ -160,6 +163,9 @@ tests:
       - notContains:
           path: spec.template.spec.containers[0].args
           content: --xid-processing-strategy=STORE_ONLY
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --xid-processing-strategy=
       - equal:
           path: spec.template.spec.containers[0].volumeMounts
           value:
@@ -284,6 +290,35 @@ tests:
             - name: gpus
       - notExists:
           path: spec.template.spec.containers[0].resources.claims
+
+  - it: with Xid on, refuses an empty global.metadataPath
+    set:
+      xid.enabled: true
+      global.metadataPath: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: global.metadataPath must be an absolute file path below the root directory
+
+  - it: with Xid on, refuses a global.metadataPath directly under the root
+    set:
+      xid.enabled: true
+      global.metadataPath: /gpu_metadata.json
+    asserts:
+      - failedTemplate:
+          errorPattern: global.metadataPath must be an absolute file path below the root directory
+
+  - it: with Xid off, ignores global.metadataPath
+    set:
+      global.metadataPath: ""
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: refuses an xid.enabled that is not a boolean
+    set:
+      xid.enabled: "false"
+    asserts:
+      - failedTemplate:
+          errorPattern: xid.enabled must be a boolean
 
   - it: refuses a global.gpuDraEnabled that is not a boolean
     set:

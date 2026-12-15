@@ -36,8 +36,9 @@ spec:
       labels:
         {{- include "nvhv-health-monitor.selectorLabels" . | nindent 8 }}
     spec:
-      {{- /* Root only with Xid, to read the root-owned host journal. */}}
-      {{- $monitorUID := ternary 0 65532 (.Values.xid.enabled | default false) }}
+      {{- $xid := eq (include "nvhv-health-monitor.xidEnabled" .) "true" }}
+      {{- /* Root only with Xid on, to read the host journal, which root owns. */}}
+      {{- $monitorUID := ternary 0 65532 $xid }}
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -59,10 +60,9 @@ spec:
       dnsPolicy: ClusterFirstWithHostNet
       {{- end }}
       initContainers:
-        # The state hostPath is created root-owned by the kubelet
-        # (DirectoryOrCreate), and Kubernetes does not apply fsGroup to hostPath
-        # volumes, so ownership is handed to the monitor's UID here. Root with
-        # only CHOWN.
+        # The kubelet creates the state directory owned by root, and fsGroup
+        # does not apply to hostPath volumes, so this gives the directory to the
+        # monitor's user. Runs as root with only the CHOWN capability.
         - name: fix-state-permissions
           image: "{{ .Values.global.initContainerImage.repository }}:{{ .Values.global.initContainerImage.tag }}"
           imagePullPolicy: {{ .Values.global.initContainerImage.pullPolicy }}
@@ -144,7 +144,7 @@ spec:
           securityContext:
             runAsUser: {{ $monitorUID }}
             runAsGroup: {{ $monitorUID }}
-            runAsNonRoot: {{ not .Values.xid.enabled }}
+            runAsNonRoot: {{ not $xid }}
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             seccompProfile:
@@ -159,8 +159,8 @@ spec:
             - "--unreachable-threshold={{ .Values.unreachableThreshold }}"
             - "--collection-failure-threshold={{ .Values.collectionFailureThreshold }}"
             - "--processing-strategy={{ .Values.processingStrategy }}"
-            - "--xid-enabled={{ .Values.xid.enabled }}"
-            {{- if .Values.xid.enabled }}
+            {{- if $xid }}
+            - "--xid-enabled=true"
             {{- with .Values.xid.processingStrategy }}
             - "--xid-processing-strategy={{ . }}"
             {{- end }}
@@ -211,8 +211,7 @@ spec:
               mountPath: /var/run/
             - name: nvhv-state-vol
               mountPath: /var/lib/nvhv-health-monitor
-            {{- if .Values.xid.enabled }}
-            # The metadata directory, not the file: the file is replaced on change.
+            {{- if $xid }}
             {{- range $i, $path := .Values.nvhv.journalHostPaths }}
             - name: host-journal-{{ $i }}
               mountPath: {{ $path }}
@@ -223,7 +222,7 @@ spec:
               mountPath: /etc/machine-id
               readOnly: true
             - name: gpu-metadata-vol
-              mountPath: {{ dir .Values.global.metadataPath }}
+              mountPath: {{ include "nvhv-health-monitor.metadataDir" . }}
               readOnly: true
             {{- end }}
             {{- if include "nvhv-health-monitor.pcAuth.enabled" . }}
@@ -241,8 +240,8 @@ spec:
           hostPath:
             path: {{ .Values.stateHostPath }}
             type: DirectoryOrCreate
-        # The host journal, read-only, for NVHV and the monitor's Xid reader.
-        # Type Directory and File: never created on the host.
+        # The host journal and machine ID, mounted read-only for NVHV and, with
+        # Xid on, for the monitor. Never created on the host if missing.
         {{- range $i, $path := .Values.nvhv.journalHostPaths }}
         - name: host-journal-{{ $i }}
           hostPath:
@@ -253,11 +252,11 @@ spec:
           hostPath:
             path: /etc/machine-id
             type: File
-        {{- if .Values.xid.enabled }}
-        # Written by the metadata collector, which creates the directory.
+        {{- if $xid }}
+        # The metadata collector writes the file and creates the directory.
         - name: gpu-metadata-vol
           hostPath:
-            path: {{ dir .Values.global.metadataPath }}
+            path: {{ include "nvhv-health-monitor.metadataDir" . }}
             type: DirectoryOrCreate
         {{- end }}
         {{- if (include "nvhv-health-monitor.dcgm" . | fromYaml).disabled }}
