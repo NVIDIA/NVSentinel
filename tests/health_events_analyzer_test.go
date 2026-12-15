@@ -460,28 +460,34 @@ func TestRepeatedXIDOnSameGPU_StickyRun(t *testing.T) {
 			)
 		}
 
-		// First sticky window: the first event and one 20s later.
+		// The handler stamps each event when it receives it, but answers only after publishing,
+		// which can take seconds. So each gap is timed from the start of the previous send, and the
+		// test fails if a send ran so late that its gap would leave the 30s sticky window, with a
+		// margin for whole-second timestamps. Past that window the rule would fire without the split.
+		sendAfter := func(previous time.Time) time.Time {
+			time.Sleep(time.Until(previous.Add(20 * time.Second)))
+			require.Less(t, time.Since(previous), 25*time.Second,
+				"each event must fall in the 30s sticky window of the previous one to prove the split")
+
+			sentAt := time.Now()
+			sendXID119()
+
+			return sentAt
+		}
+
+		// First sticky window: the first event and one 20s later, more than the 15s burst window
+		// but within the 30s sticky window.
+		firstSentAt := time.Now()
 		sendXID119()
 
-		t.Log("Waiting 20s: more than the 15s burst window, within the 30s sticky window")
-		time.Sleep(20 * time.Second)
+		t.Log("Waiting until 20s after the first event")
+		secondSentAt := sendAfter(firstSentAt)
 
-		sendXID119()
-		secondSentAt := time.Now()
-
-		// This waits NeverWaitTimeout, so the next sleep counts from the second event: a gap of
-		// more than 30s would start a new burst, and the rule would fire without the split.
 		helpers.EnsureNodeConditionNotPresent(ctx, t, client, testNodeName, "RepeatedXIDErrorOnSameGPU")
 
-		t.Log("Waiting until 20s after the second event so the next event falls in the second sticky window")
-		time.Sleep(time.Until(secondSentAt.Add(20 * time.Second)))
-		// The rule's timestamps are whole seconds and the send takes time, so leave a margin below
-		// the 30s sticky window. Past it the rule would fire without the split.
-		require.Less(t, time.Since(secondSentAt), 25*time.Second,
-			"the third event must fall inside the 30s sticky window, or the test cannot prove the split")
-
+		t.Log("Waiting until 20s after the second event, so the third falls in the second sticky window")
 		// Second sticky window: about 40s after the first event.
-		sendXID119()
+		sendAfter(secondSentAt)
 
 		message := fmt.Sprintf("ErrorCode:%s PCI:0002:00:00 GPU_UUID:GPU-22222222-2222-2222-2222-222222222222 Recommended Action=CONTACT_SUPPORT;", helpers.ERRORCODE_119)
 		helpers.WaitForNodeConditionWithCheckName(ctx, t, client, testNodeName, "RepeatedXIDErrorOnSameGPU",
