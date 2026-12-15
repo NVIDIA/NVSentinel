@@ -153,7 +153,11 @@ func (r *Reconciler) setupNodeTriggers() error {
 // update, and the watch as an add after the start. A pass that ran while the cache held the earlier Node did not see
 // the view of the new Node, so it found no work.
 func nodeChangeQueuesPass(oldNode, newNode *corev1.Node) bool {
-	return oldNode.UID != newNode.UID || !maps.Equal(quarantineAnnotationsOf(oldNode), quarantineAnnotationsOf(newNode))
+	_, oldHeld := oldNode.Annotations[common.MaintenanceHoldAnnotationKey]
+	_, newHeld := newNode.Annotations[common.MaintenanceHoldAnnotationKey]
+
+	return oldHeld != newHeld || oldNode.UID != newNode.UID ||
+		!maps.Equal(quarantineAnnotationsOf(oldNode), quarantineAnnotationsOf(newNode))
 }
 
 // queueEndedSession returns the informer callback of a manual uncordon or untaint. It queues the node and keeps what
@@ -842,6 +846,10 @@ func (r *Reconciler) releaseClearedFaults(ctx context.Context, v *datastore.Node
 	)
 
 	err := r.k8sClient.UpdateNode(ctx, name, func(n *corev1.Node) error {
+		if _, held := n.Annotations[common.MaintenanceHoldAnnotationKey]; held {
+			return informer.ErrMaintenanceHold
+		}
+
 		annotations = quarantineAnnotationsOf(n)
 
 		var err error
@@ -850,6 +858,10 @@ func (r *Reconciler) releaseClearedFaults(ctx context.Context, v *datastore.Node
 
 		return err
 	})
+	if errors.Is(err, informer.ErrMaintenanceHold) {
+		return nil
+	}
+
 	if err != nil {
 		// As in database mode, a failed removal of some keys counts no error type.
 		return fmt.Errorf("failed to remove the cleared faults of node %s: %w", name, err)
@@ -867,7 +879,12 @@ func (r *Reconciler) releaseClearedFaults(ctx context.Context, v *datastore.Node
 		return fmt.Errorf("failed to read the NodeHealth object of node %s before the release: %w", name, err)
 	}
 
-	if _, err := r.performUncordon(ctx, &protos.HealthEvent{NodeName: name}, annotations); err != nil {
+	releaseCtx := informer.WithMaintenanceHoldCheck(ctx)
+	if _, err := r.performUncordon(releaseCtx, &protos.HealthEvent{NodeName: name}, annotations); err != nil {
+		if errors.Is(err, informer.ErrMaintenanceHold) {
+			return nil
+		}
+
 		countProcessingError(err, "uncordon_error")
 
 		return fmt.Errorf("failed to release node %s: %w", name, err)

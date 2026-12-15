@@ -117,6 +117,8 @@ func (k *Keys) addOperational(cfg config.TomlConfig, operational Operational) {
 		k.inner.AddAnnotation(key)
 	}
 
+	k.inner.AddAnnotation(common.MaintenanceHoldAnnotationKey)
+
 	k.inner.AddLabel(statemanager.NVSentinelStateLabelKey)
 
 	if operational.GPUNodeLabelKey != "" {

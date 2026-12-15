@@ -257,6 +257,37 @@ func TestNodeStoreLoop_RefusedFault_DoesNotHoldBackOtherFaults(t *testing.T) {
 	}
 }
 
+func TestNodeStoreLoop_MaintenanceHoldDefersAutomaticUncordon(t *testing.T) {
+	ctx, cancel := context.WithTimeout(e2eTestContext, time.Minute)
+	defer cancel()
+
+	node := scenarioNode(t, "maintenance-hold")
+	s := startNodeStore(t, nodeStoreOptions{TomlConfig: sessionEndRules()})
+	check := []scenarioEventOpt{scenarioCheck("GpuXidError"), scenarioGPU("0")}
+
+	s.apply(t, scenarioUnhealthy(node, check...))
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioQuarantined(1, 0)),
+		eventuallyTimeout, eventuallyPollInterval)
+
+	updateTestNode(ctx, t, node, func(n *corev1.Node) {
+		n.Annotations[common.MaintenanceHoldAnnotationKey] = "post-reboot-validation"
+	})
+	s.apply(t, scenarioHealthy(node, check...))
+	latest := scenarioSeq(t, s, node)
+	require.Never(t, scenarioNodeIs(node, func(n *corev1.Node) bool {
+		return !n.Spec.Unschedulable || !nodeHasTaint(n, sessionEndTaintKey) ||
+			n.Annotations[common.QuarantineHealthEventAnnotationKey] == ""
+	}), time.Second, eventuallyPollInterval)
+	assert.Equal(t, new(scenarioQuarantined(1, 0)), s.section(node))
+
+	updateTestNode(ctx, t, node, func(n *corev1.Node) {
+		delete(n.Annotations, common.MaintenanceHoldAnnotationKey)
+	})
+	require.Eventually(t, scenarioSectionIs(s, node, scenarioReleased(1, latest)),
+		eventuallyTimeout, eventuallyPollInterval, "removing the hold resumes release without another health event")
+	assert.False(t, getTestNode(ctx, t, node).Spec.Unschedulable)
+}
+
 // A clear removes only the key of its fault. Another open fault keeps the node quarantined. The last clear releases
 // the node as today, and fault-quarantine records Released (ADR-067 step 3). Clears have no delay, so a fault that
 // opens again starts session 2 (ADR-067, "How faults clear").

@@ -831,6 +831,16 @@ func (c *FaultQuarantineClient) applyLabels(
 	maps.Copy(node.Labels, labels)
 }
 
+// ErrMaintenanceHold indicates that the node cannot be released during host maintenance.
+var ErrMaintenanceHold = stderrors.New("the node has a maintenance hold")
+
+type maintenanceHoldCheckKey struct{}
+
+// WithMaintenanceHoldCheck checks for a hold on the Node used in the release patch.
+func WithMaintenanceHoldCheck(ctx context.Context) context.Context {
+	return context.WithValue(ctx, maintenanceHoldCheckKey{}, true)
+}
+
 func (c *FaultQuarantineClient) UnQuarantineNodeAndRemoveAnnotations(
 	ctx context.Context,
 	nodename string,
@@ -841,6 +851,12 @@ func (c *FaultQuarantineClient) UnQuarantineNodeAndRemoveAnnotations(
 	labels map[string]string,
 ) error {
 	updateFn := func(node *v1.Node) error {
+		if _, check := ctx.Value(maintenanceHoldCheckKey{}).(bool); check {
+			if _, held := node.Annotations[common.MaintenanceHoldAnnotationKey]; held {
+				return ErrMaintenanceHold
+			}
+		}
+
 		if len(taints) > 0 {
 			c.removeTaints(ctx, node, taints, nodename)
 		}

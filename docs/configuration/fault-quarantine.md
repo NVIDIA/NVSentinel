@@ -482,3 +482,18 @@ Fault-quarantine cancels these health events in the same way as when you uncordo
 - It tries the write again in the background, and again after a restart.
 
 Until the write succeeds, node-drainer can still process the health events of the node. If a real fault occurs on the node during this time, fault-quarantine first discards the record and then quarantines the node. After you disable dry run, verify that `fault_quarantine_nodes_pending_cancellation` returns to zero. For more information, see [Cancelling Break-Fix Workflows](../cancelling-breakfix.md).
+
+
+## Hold automatic release during post-reboot maintenance
+
+With the Kubernetes datastore, a host maintenance workflow can set the Node
+annotation `nvsentinel.nvidia.com/maintenance-hold` before rebooting a
+quarantined node. Fault Quarantine keeps its cordon, taints, and release state
+while the annotation is present, even after the tracked faults clear.
+
+The workflow should remove the annotation only after post-reboot checks pass.
+Removing it queues a new reconciliation. Fault Quarantine checks recovery
+and applies its existing release rules, including any configured validation.
+If post-reboot checks fail, leave the hold in place. The same Kubernetes Node
+object must survive the reboot for the annotation to persist. This annotation
+controls automatic release in Kubernetes datastore mode.

@@ -1286,3 +1286,27 @@ func TestHasTaint_MatchesByKeyAndEffect(t *testing.T) {
 		Effect: string(v1.TaintEffectNoExecute),
 	}))
 }
+
+func TestUnquarantinePreservesNodeWithMaintenanceHold(t *testing.T) {
+	ctx := WithMaintenanceHoldCheck(t.Context())
+	node := &v1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "node-held",
+			Annotations: map[string]string{
+				common.MaintenanceHoldAnnotationKey:       "post-reboot",
+				common.QuarantineHealthEventAnnotationKey: "tracked",
+			},
+		},
+		Spec: v1.NodeSpec{Unschedulable: true},
+	}
+	clientset := fake.NewSimpleClientset(node)
+	c := &FaultQuarantineClient{Clientset: clientset}
+
+	err := c.UnQuarantineNodeAndRemoveAnnotations(ctx, node.Name, nil, true,
+		[]string{common.QuarantineHealthEventAnnotationKey}, nil, nil)
+	require.ErrorIs(t, err, ErrMaintenanceHold)
+
+	got, err := clientset.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, node, got)
+}

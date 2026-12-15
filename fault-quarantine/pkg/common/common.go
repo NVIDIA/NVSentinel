@@ -50,6 +50,9 @@ const (
 	QuarantineHealthEventDryRunAnnotationKey   = "quarantineHealthEventDryRun"
 	QuarantineHealthEventDryRunAnnotationValue = "True"
 
+	// MaintenanceHoldAnnotationKey blocks automatic release in Kubernetes datastore mode while present.
+	MaintenanceHoldAnnotationKey = "nvsentinel.nvidia.com/maintenance-hold"
+
 	ServiceName = "NVSentinel"
 )
 

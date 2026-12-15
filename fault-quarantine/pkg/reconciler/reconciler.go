@@ -2298,6 +2298,10 @@ func (r *Reconciler) performUncordon(
 		labelsToRemove,
 		labelsMap,
 	); err != nil {
+		if errors.Is(err, informer.ErrMaintenanceHold) {
+			return true, err
+		}
+
 		slog.ErrorContext(ctx, "Failed to untaint and uncordon node", "node", event.NodeName, "error", err)
 		countProcessingError(err, "untaint_and_uncordon_error")
 		tracing.RecordError(span, err)
