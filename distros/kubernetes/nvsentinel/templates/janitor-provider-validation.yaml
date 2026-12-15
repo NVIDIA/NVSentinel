@@ -1,0 +1,33 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Renders nothing; only validates. janitor-provider accepts calls only from the
+# janitor controller's ServiceAccount, which it derives from
+# janitor-provider.janitorServiceAccountName. The janitor chart decides the name
+# the janitor actually runs as, and subcharts cannot read each other's values, so
+# a mismatch would render cleanly and then have every call rejected with
+# PermissionDenied. It is checked here instead, using the janitor chart's own
+# janitor.serviceAccountName helper. The janitor is also accepted when its username is listed in
+# janitor-provider.auth.allowedUsernames.
+{{- $global := .Values.global | default dict }}
+{{- $provider := index .Values "janitor-provider" | default dict }}
+{{- if and ($global.janitor | default dict).enabled ($global.janitorProvider | default dict).enabled ($provider.auth | default dict).enabled }}
+{{- /* The janitor chart's own helper, so the two cannot drift apart. */}}
+{{- $janitorSA := include "janitor.serviceAccountName" (index .Subcharts "janitor") }}
+{{- $janitorUser := printf "system:serviceaccount:%s:%s" .Release.Namespace $janitorSA }}
+{{- $configured := $provider.janitorServiceAccountName | default "" }}
+{{- if and (ne $janitorSA $configured) (not (has $janitorUser ($provider.auth.allowedUsernames | default list))) }}
+{{- fail (printf "The janitor runs as ServiceAccount %q but janitor-provider.janitorServiceAccountName is %q, so janitor-provider would reject every call the janitor makes. Set janitor-provider.janitorServiceAccountName to %q, or list %q in janitor-provider.auth.allowedUsernames." $janitorSA $configured $janitorSA $janitorUser) }}
+{{- end }}
+{{- end }}

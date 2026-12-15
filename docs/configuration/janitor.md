@@ -65,7 +65,7 @@ janitor:
     cspProviderHost: "janitor-provider.nvsentinel.svc.cluster.local:50051"
 ```
 
-`cspProviderHost` is the gRPC address of the Janitor Provider. If you deploy the Janitor Provider in a different namespace or under a custom service name, change this value. Otherwise, keep the default.
+`cspProviderHost` is the gRPC address of the Janitor Provider. If you deploy the Janitor Provider in a different namespace or under a custom service name, change this value. A Janitor in another namespace also has to be allowed to call the provider, as described in [Janitor Provider configuration](janitor-provider.md#a-janitor-outside-this-release). Otherwise, keep the default.
 
 ### TLS
 
@@ -106,6 +106,8 @@ janitor:
 ### enabled
 
 When `true`, the Janitor mounts a projected ServiceAccount token and sends it to the Janitor Provider for authentication.
+
+The Janitor Provider accepts calls only from the Janitor's ServiceAccount, which it derives from the release namespace and `janitor-provider.janitorServiceAccountName` (default `janitor`). If you set `janitor.serviceAccount.name` or change the generated name with `janitor.fullnameOverride`, set `janitor-provider.janitorServiceAccountName` to the same name. The chart refuses to render until they agree, because the Janitor Provider would otherwise reject the Janitor's calls with `PermissionDenied`. See [Janitor Provider configuration](janitor-provider.md#authentication).
 
 ### audience
 
