@@ -15,14 +15,26 @@
 package nvhvclient
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
+	"time"
 
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/dynamicpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/verdict"
+)
+
+const (
+	timestampName = "google.protobuf.Timestamp"
+	valueName     = "google.protobuf.Value"
+
+	observedEvents = "events"
 )
 
 // schema is NVHV's verdict schema as the monitor reads it: the Evaluate method
@@ -32,10 +44,13 @@ type schema struct {
 	request, response protoreflect.MessageDescriptor
 
 	xidFrom, xidTo   protoreflect.FieldDescriptor // the request's Xid window
+	seconds, nanos   protoreflect.FieldDescriptor // of google.protobuf.Timestamp
 	version, results protoreflect.FieldDescriptor
 	check            checkFields
 	action           actionFields
 	valueString      protoreflect.FieldDescriptor // string_value of google.protobuf.Value
+	// valueIsStruct: observed values are google.protobuf.Value, so lists can be read.
+	valueIsStruct bool
 }
 
 type checkFields struct {
@@ -114,13 +129,23 @@ func (s *schema) bind() error {
 	return nil
 }
 
-// bindVerdict finds the request's Xid window and the reply's top-level fields.
+// bindVerdict finds the reply's top-level fields and the request's Xid window.
 func (s *schema) bindVerdict() error {
 	f := &fieldFinder{}
-	s.xidFrom = f.require(s.request, "xid_from", protoreflect.Int64Kind, false)
-	s.xidTo = f.require(s.request, "xid_to", protoreflect.Int64Kind, false)
 	s.version = f.require(s.response, "schema_version", protoreflect.StringKind, false)
 	s.results = f.require(s.response, "check_results", protoreflect.MessageKind, true)
+
+	if f.err != nil {
+		return f.err
+	}
+
+	return s.bindWindow()
+}
+
+func (s *schema) bindWindow() error {
+	f := &fieldFinder{}
+	s.xidFrom = f.require(s.request, "xid_from", protoreflect.MessageKind, false)
+	s.xidTo = f.require(s.request, "xid_to", protoreflect.MessageKind, false)
 
 	if f.err != nil {
 		return f.err
@@ -133,9 +158,28 @@ func (s *schema) bindVerdict() error {
 		if o := fd.ContainingOneof(); o != nil && !o.IsSynthetic() {
 			return fmt.Errorf("%w: %s must not be in a oneof", ErrIncompatibleSchema, fd.FullName())
 		}
+
+		// An NVHV that takes Unix seconds would misread the window.
+		if fd.Message().FullName() != timestampName {
+			return fmt.Errorf("%w: %s must be a %s", ErrIncompatibleSchema, fd.FullName(), timestampName)
+		}
 	}
 
-	return nil
+	ts := s.xidFrom.Message()
+	s.seconds = f.require(ts, "seconds", protoreflect.Int64Kind, false)
+	s.nanos = f.require(ts, "nanos", protoreflect.Int32Kind, false)
+
+	return f.err
+}
+
+// timestamp returns t, truncated to the microsecond, as a Timestamp value of fd.
+func (s *schema) timestamp(fd protoreflect.FieldDescriptor, t time.Time) protoreflect.Value {
+	ts := timestamppb.New(t.Truncate(time.Microsecond))
+	m := dynamicpb.NewMessage(fd.Message())
+	m.Set(s.seconds, protoreflect.ValueOfInt64(ts.GetSeconds()))
+	m.Set(s.nanos, protoreflect.ValueOfInt32(ts.GetNanos()))
+
+	return protoreflect.ValueOfMessage(m)
 }
 
 // bindCheck finds the fields of one check result.
@@ -225,6 +269,8 @@ func (s *schema) bindValue() error {
 	// A value without string_value just has no observed strings. If it has one,
 	// it must be a plain string: reading another type as a string would turn
 	// a number into text without any error.
+	s.valueIsStruct = s.check.observed.MapValue().Message().FullName() == valueName
+
 	s.valueString = s.check.observed.MapValue().Message().Fields().ByName("string_value")
 	if v := s.valueString; v != nil && (v.Kind() != protoreflect.StringKind || v.IsList() || v.IsMap()) {
 		return fmt.Errorf("%w: %s must be a string", ErrIncompatibleSchema, v.FullName())
@@ -272,6 +318,10 @@ func (s *schema) decodeResult(m protoreflect.Message) (verdict.Result, error) {
 		ObservedStrings:  s.observedStrings(m.Get(c.observed).Map()),
 	}
 
+	if r.Category == verdict.CategoryXid {
+		r.XidEvents, r.XidEventsErr = s.xidEvents(m.Get(c.observed).Map())
+	}
+
 	if m.Has(c.action) {
 		am := m.Get(c.action).Message()
 		r.OperationalState = enumName(am, s.action.state)
@@ -303,6 +353,32 @@ func (s *schema) observedStrings(m protoreflect.Map) map[string]string {
 	})
 
 	return out
+}
+
+// xidEvents reads an Xid result's observed "events"; missing or null means none.
+func (s *schema) xidEvents(m protoreflect.Map) ([]verdict.XidEvent, error) {
+	v := m.Get(protoreflect.ValueOfString(observedEvents).MapKey())
+	if !v.IsValid() {
+		return nil, nil
+	}
+
+	if !s.valueIsStruct {
+		return nil, fmt.Errorf("%w: observed values are not %s, so the Xid events cannot be read",
+			ErrIncompatibleSchema, valueName)
+	}
+
+	// A Value's JSON is the bare list.
+	data, err := protojson.Marshal(v.Message().Interface())
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert the observed Xid events to JSON: %w", err)
+	}
+
+	var events []verdict.XidEvent
+	if err := json.Unmarshal(data, &events); err != nil {
+		return nil, fmt.Errorf("failed to read the observed Xid events %s: %w", data, err)
+	}
+
+	return events, nil
 }
 
 // enumName is the name of an enum field's value, or its number if NVHV sent a
