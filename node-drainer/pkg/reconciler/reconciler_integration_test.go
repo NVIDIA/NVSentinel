@@ -3169,6 +3169,7 @@ func newDeletedNodeTest(t *testing.T, nodeName string, status model.Status) *del
 
 	setup := setupCustomDrainTest(t, customDrainCfg)
 	createNode(setup.ctx, t, setup.client, nodeName)
+	waitForNodeInInformer(t, setup.informersInstance, nodeName)
 	createNamespace(setup.ctx, t, setup.client, "default")
 	createPod(setup.ctx, t, setup.client, "default", "pod-1", nodeName, v1.PodRunning, nil, nil, nil)
 
