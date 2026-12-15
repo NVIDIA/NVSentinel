@@ -475,6 +475,10 @@ func TestRepeatedXIDOnSameGPU_StickyRun(t *testing.T) {
 
 		t.Log("Waiting until 20s after the second event so the next event falls in the second sticky window")
 		time.Sleep(time.Until(secondSentAt.Add(20 * time.Second)))
+		// The rule's timestamps are whole seconds and the send takes time, so leave a margin below
+		// the 30s sticky window. Past it the rule would fire without the split.
+		require.Less(t, time.Since(secondSentAt), 25*time.Second,
+			"the third event must fall inside the 30s sticky window, or the test cannot prove the split")
 
 		// Second sticky window: about 40s after the first event.
 		sendXID119()
