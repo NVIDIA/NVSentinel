@@ -44,7 +44,9 @@ fault-remediation:
 
 ### Leader Election
 
-The chart enables leader election. fault-remediation retries a lease renewal every 5 seconds for up to 60 seconds, so it keeps the lease during a short API server stall. When the leader pod stops or restarts, the next leader waits until the lease expires, at most 90 seconds. janitor and lifecycle-manager use the same durations.
+The chart enables leader election. fault-remediation retries a lease renewal every 5 seconds for up to 60 seconds, so it keeps the lease during a short API server stall. When the leader pod stops or restarts, the next leader waits until the lease expires, about 90 to 100 seconds. janitor and lifecycle-manager use the same durations.
+
+To change a duration, set `--leader-elect-lease-duration`, `--leader-elect-renew-deadline` and `--leader-elect-retry-period` together. The lease duration must be longer than the renew deadline. The renew deadline must be longer than 1.2 times the retry period. fault-remediation does not start with other values.
 
 ### Change Stream Resume Token
 
