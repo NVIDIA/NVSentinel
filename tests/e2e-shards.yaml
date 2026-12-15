@@ -147,6 +147,7 @@ amd64-mongodb-no-tls:
   - TestRepeatedNICRules_RepeatedNonFatalSignals_TriggersExpectedEscalations
   - TestRepeatedXID31OnSameGPU
   - TestRepeatedXIDOnSameGPU
+  - TestRepeatedXIDOnSameGPU_StickyRun
   - TestSoloNoBurstRule
   - TestXID74Reg0ECCParityError
   - TestXID74Reg0SoloNVLinkError
