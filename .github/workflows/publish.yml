@@ -104,6 +104,9 @@ jobs:
           - component: syslog-health-monitor
             make_command: 'make -C health-monitors/syslog-health-monitor docker-publish'
             container_name: 'nvsentinel/syslog-health-monitor'
+          - component: nvhv-health-monitor
+            make_command: 'make -C health-monitors/nvhv-health-monitor docker-publish'
+            container_name: 'nvsentinel/nvhv-health-monitor'
           - component: metadata-collector
             make_command: 'make -C metadata-collector docker-publish'
             container_name: 'nvsentinel/metadata-collector'
