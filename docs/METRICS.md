@@ -400,8 +400,9 @@ In Kubernetes mode, the DaemonSet adds the workqueue `nodeHealth`, for example `
 
 | Metric Name | Type | Labels | Description |
 |------------|------|--------|-------------|
+| `metadata_collector_gpus_skipped_total` | Counter | - | GPUs that NVML lists but whose handle, UUID, PCI address, or name could not be read. A successful collection leaves them out of `gpus` in `gpu_metadata.json`, and their topology can appear in `unidentified_gpus`. If all detected GPUs are skipped, or a GPU is skipped and the NIC topology could not be collected, collection fails and the previous file stays unchanged |
 | `metadata_collector_collection_completed_timestamp_seconds` | Gauge | - | Unix time when GPU metadata collection completed, or 0 while the collection still runs. Collection can block on a stuck GPU driver. So a value of 0 long after the process start means that the collection has stalled |
-| `metadata_collector_nvidia_smi_failures_total` | Counter | `command` | nvidia-smi steps (`nvlink`, `topo`) whose output could not be used, for example a timeout on a stuck GPU driver. Collection still completes, and a failed step's fields are taken from the previous metadata file when it is from the same driver version and GPUs. Nothing is written when collection is cut short by shutdown |
+| `metadata_collector_nvidia_smi_failures_total` | Counter | `command` | nvidia-smi steps (`nvlink`, `topo`) whose output could not be used, for example a timeout on a stuck GPU driver. Collection still completes, unless a GPU was also skipped and `topo` failed (see `metadata_collector_gpus_skipped_total`). A failed step's fields are taken from the previous metadata file when it is from the same driver version and GPUs. Nothing is written when collection is cut short by shutdown |
 
 ### Pod Mapper Metrics
 

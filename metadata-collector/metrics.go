@@ -32,6 +32,17 @@ func newCollectionCompletedGauge(reg prometheus.Registerer) prometheus.Gauge {
 	})
 }
 
+// newSkippedGPUCounter reports degraded inventory even when collection completes.
+func newSkippedGPUCounter(reg prometheus.Registerer) prometheus.Counter {
+	return promauto.With(reg).NewCounter(prometheus.CounterOpts{
+		Name: "metadata_collector_gpus_skipped_total",
+		Help: "GPUs that NVML lists but whose handle, UUID, PCI address, or name could not be read. " +
+			"A successful collection leaves these GPUs out of gpus in gpu_metadata.json; " +
+			"their topology can appear in unidentified_gpus. " +
+			"Collection fails if all GPUs are skipped, or if one is skipped and NIC topology cannot be collected.",
+	})
+}
+
 // newNvidiaSmiFailuresCounter makes a degraded collection visible: collection still completes
 // when an nvidia-smi step fails, so the completed timestamp alone reads healthy.
 //

@@ -127,6 +127,7 @@ func LoadFromMetadata(metadataPath string, reader sysfs.Reader, procNetRoutePath
 	}
 
 	c.populateGPUNUMASet(meta.GPUs)
+	c.mergeUnidentifiedGPUs(meta.UnidentifiedGPUs)
 
 	if len(c.gpuNUMASet) == 0 {
 		return nil, fmt.Errorf("gpu metadata at %s has no GPUs with valid NUMA nodes — "+
@@ -182,6 +183,38 @@ func NewOverrideClassifier(reader sysfs.Reader, procNetRoutePath ...string) *Cla
 		"(inclusion override active) — only explicitly pinned devices are monitored")
 
 	return c
+}
+
+// mergeUnidentifiedGPUs adds the GPUs that the metadata collector could not identify to the
+// classification inputs. They still host compute traffic, so their NUMA nodes join the GPU NUMA set
+// and their NIC levels join each NIC's levels. Without them, a NIC that is PIX to only such a GPU
+// would be classified as management and stop being monitored.
+func (c *Classifier) mergeUnidentifiedGPUs(gpus []model.UnidentifiedGPU) {
+	if len(gpus) == 0 {
+		return
+	}
+
+	merged := make(map[string][]string, len(c.topology))
+	for name, levels := range c.topology {
+		merged[name] = append([]string(nil), levels...)
+	}
+
+	for _, g := range gpus {
+		if g.NUMANode >= 0 {
+			c.gpuNUMASet[g.NUMANode] = struct{}{}
+		}
+
+		for name, level := range g.NICTopology {
+			// Only the levels that classification reads. Any other value, such as an empty cell from
+			// a truncated matrix, would clear allSYS and bypass the BlueField DPU exclusion.
+			switch level {
+			case LevelPIX, LevelPXB, LevelPHB, LevelNODE, LevelSYS:
+				merged[name] = append(merged[name], level)
+			}
+		}
+	}
+
+	c.topology = merged
 }
 
 // populateGPUNUMASet reads each GPU's NUMA node from the metadata file

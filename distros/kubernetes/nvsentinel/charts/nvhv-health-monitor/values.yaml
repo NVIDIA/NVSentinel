@@ -75,20 +75,30 @@ unreachableThreshold: 5m
 # data while NVHV answers, before the monitor sends NVHV<kind>CollectionFailure.
 collectionFailureThreshold: 5m
 
-# Processing strategy of every event: STORE_ONLY (the default) records the events
-# and never acts on them; EXECUTE_REMEDIATION lets NVSentinel act on them. Faults
-# get no recovery event (only NVHVUnreachable and NVHV<kind>CollectionFailure
-# do), so use EXECUTE_REMEDIATION only if something else clears them, or nodes
-# stay cordoned.
+# How NVSentinel handles this monitor's events. Xid events use
+# xid.processingStrategy instead when it is set.
+# - STORE_ONLY (default): only records them.
+# - EXECUTE_REMEDIATION: acts on them, for example cordons the node.
 processingStrategy: STORE_ONLY
+
+xid:
+  # Sends the Xid errors that NVHV finds as NVHVXIDError events. A GPU reset, a
+  # reboot, or Xid 154 going back to None clears the fault.
+  # When on, the monitor runs as root to read the host journal. It also reads
+  # the GPU metadata file (global.metadataPath).
+  # Needs the metadata collector and an NVHV version with Xid support.
+  enabled: false
+  # What NVSentinel does with Xid events. "" (default) uses processingStrategy.
+  # Changing it to STORE_ONLY does not clear faults that are already raised.
+  processingStrategy: ""
 
 # "socket" sends events to the node-local platform connector; "deployment"
 # to the central platform connector (HEALTH_PUBLISH_*).
 publishTo: socket
 
-# Host directory for the monitor's state file: the Xid window position and the
-# raised outage events (NVHVUnreachable, NVHV<kind>CollectionFailure), so a
-# restarted monitor continues the window and still sends their healthy events.
+# Host directory where the monitor saves its progress (how far it has read Xid
+# errors, and which outage events it has raised), so a restart continues from
+# there.
 stateHostPath: /var/lib/nvsentinel/nvhv-health-monitor
 
 logLevel: info

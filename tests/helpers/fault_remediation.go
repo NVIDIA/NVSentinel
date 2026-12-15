@@ -18,14 +18,17 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/e2e-framework/klient"
+	"sigs.k8s.io/e2e-framework/klient/k8s/resources"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
@@ -42,6 +45,9 @@ const (
 
 // faultRemediationName is the name of the fault-remediation configmap and deployment.
 const faultRemediationName = "fault-remediation"
+
+// faultRemediationLeaseName is the LeaderElectionID in fault-remediation/main.go.
+const faultRemediationLeaseName = "controller-leader-elect-fault-remediation"
 
 const (
 	RebootNodeCRDGroup   = "janitor.dgxc.nvidia.com"
@@ -296,4 +302,40 @@ func TriggerFullRemediationFlow(
 	t.Log("Node cordoned successfully")
 
 	t.Log("Full remediation flow trigger completed")
+}
+
+// WaitForFaultRemediationLeader blocks until a current fault-remediation pod holds the leader election lease.
+// fault-remediation is ready before it leads and does not release the lease when it stops, so a pod that starts
+// after a scale-down or a restart reconciles only after the previous lease expires.
+func WaitForFaultRemediationLeader(ctx context.Context, t *testing.T, c klient.Client) {
+	t.Helper()
+
+	require.Eventually(t, func() bool {
+		lease := &coordinationv1.Lease{}
+		if err := c.Resources().Get(ctx, faultRemediationLeaseName, NVSentinelNamespace, lease); err != nil {
+			t.Logf("Error getting lease %s: %v", faultRemediationLeaseName, err)
+			return false
+		}
+
+		if lease.Spec.HolderIdentity == nil {
+			return false
+		}
+
+		pods := &v1.PodList{}
+		if err := c.Resources(NVSentinelNamespace).List(ctx, pods,
+			resources.WithLabelSelector("app.kubernetes.io/name="+faultRemediationName)); err != nil {
+			t.Logf("Error listing pods: %v", err)
+			return false
+		}
+
+		for _, pod := range pods.Items {
+			// controller-runtime sets the holder identity to the pod hostname, "_" and a UUID.
+			if pod.DeletionTimestamp == nil && strings.HasPrefix(*lease.Spec.HolderIdentity, pod.Name+"_") {
+				t.Logf("fault-remediation pod %s holds the lease", pod.Name)
+				return true
+			}
+		}
+
+		return false
+	}, EventuallyWaitTimeout, WaitInterval, "a fault-remediation pod should hold the leader election lease")
 }
