@@ -1091,6 +1091,7 @@ func (r *GPUResetReconciler) discardPendingJob(ctx context.Context, job *batchv1
 		if apierrors.IsNotFound(err) {
 			return nil
 		}
+
 		return fmt.Errorf("failed to discard suspended reset Job: %w", err)
 	}
 
@@ -1108,9 +1109,11 @@ func (r *GPUResetReconciler) activateResetJob(ctx context.Context, gr *v1alpha1.
 			if err := r.discardPendingJob(ctx, job); err != nil {
 				return ctrl.Result{}, err
 			}
+
 			return r.reconcileTerminalFailure(ctx, gr, v1alpha1.NodeNotFound,
 				fmt.Sprintf("Node %s not found before starting reset Job", gr.Spec.NodeName))
 		}
+
 		return ctrl.Result{}, fmt.Errorf("failed to recheck node before starting reset Job: %w", err)
 	}
 
