@@ -176,7 +176,7 @@ status:
 
 fault-remediation manages the request as it manages every CR it creates today:
 
-- **One request for each tier, written once.** fault-remediation renders it from its template, as it renders a maintenance CR or an ExternalRemediationRequest, and never changes its `spec`. The name comes from the node and the ID of the event that failed the tier before it, so a retry finds the existing request.
+- **One request for each tier, written once.** fault-remediation renders it from its template, as it renders a maintenance CR or an ExternalRemediationRequest, and never changes its `spec`. The name comes from the node and the record ID of the stored event that failed the tier before it, as maintenance CR names do, so a retry finds the existing request.
 - **The result is a condition.** lifecycle-manager sets `TierEventPublished` when it has published the event of the tier. fault-remediation reads it through `completeConditionType` and records it in its node annotation, as for any CR.
 - **The owner is the Node**, so deleting the Node deletes the request.
 - **The history of a fault is its requests.** Each carries a label with a hash of the fault's key, so `kubectl get escalationrequests -l nvsentinel.nvidia.com/fault=3f9c2e` lists its tiers in order. The fault's key is the quarantine key of the monitor's entry without the agent: its component class, check, entities and error code.
@@ -254,7 +254,7 @@ fault-quarantine keys each annotation entry by agent and the fault's key, so the
 
 **Several faults on one node.** Each fault has its own requests. Repairs on one node are held back as they are today.
 
-**A limit for the fleet.** The fault-quarantine circuit breaker counts only nodes that it cordons, and an escalation runs on a node that is already cordoned. So fault-remediation counts the distinct nodes that have a request, including requests it created that its cache does not show yet, and `maxConcurrentNodes` limits that number. fault-remediation runs with leader election, so one process makes this check. Several faults on one node count once. At the limit, fault-remediation keeps today's behaviour for the fault and increments a metric. Requests at a handoff tier do not count.
+**A limit for the fleet.** The fault-quarantine circuit breaker counts only nodes that it cordons, and an escalation runs on a node that is already cordoned. So fault-remediation counts the distinct nodes that have a request, including requests it created that its cache does not show yet, and `maxConcurrentNodes` limits that number. fault-remediation runs with leader election, so one process makes this check. Several faults on one node count once. When a new request would add a node past the limit, fault-remediation keeps today's behaviour for that fault and increments a metric. A node that already has a request can move to its next tier. Requests at a handoff tier do not count.
 
 **Node claim.** Before it publishes, the reconciler takes the per-node claim lease that the MaintenanceRequest and ValidationRequest controllers share. Planned maintenance wins, and the reconciler waits until the claim is free.
 
