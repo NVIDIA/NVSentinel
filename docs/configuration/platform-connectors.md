@@ -67,6 +67,7 @@ platformConnector:
     includeChecks:
       - SysLogsXIDError
       - SysLogsSXIDError
+      - NVHVXIDError
 
   transformers:
     MetadataAugmentor:
@@ -267,6 +268,7 @@ platformConnector:
     includeChecks:
       - SysLogsXIDError
       - SysLogsSXIDError
+      - NVHVXIDError
 ```
 
 ### Parameters
@@ -285,7 +287,7 @@ Go duration string that controls how often the in-memory tracker removes expired
 
 #### includeChecks
 
-List of `checkName` values that platform-connectors can deduplicate. Keep this list focused on high-volume repeated signal streams, such as `SysLogsXIDError` and `SysLogsSXIDError`. If the list has entries, every other check passes through unchanged. If the list is empty, platform-connectors can deduplicate every check.
+List of `checkName` values that platform-connectors can deduplicate. Keep this list focused on high-volume repeated signal streams, such as `SysLogsXIDError`, `SysLogsSXIDError` and `NVHVXIDError`. If the list has entries, every other check passes through unchanged. If the list is empty, platform-connectors can deduplicate every check.
 
 ### Healthy Event Behavior
 

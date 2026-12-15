@@ -8,6 +8,8 @@ The monitor runs NVHV as a sidecar in its own pod, one pod on each GPU node. Eve
 
 The module is disabled by default. When you enable it, its health events use the `STORE_ONLY` processing strategy by default. Thus, NVSentinel records and exports the faults that NVHV finds, but does not act on them.
 
+Xid detection is a separate option, off by default. When you turn it on, the monitor publishes Xid errors as `NVHVXIDError` health events, and clears them when the GPU recovers. You can then turn off the Xid check of the [Syslog Health Monitor](./syslog-health-monitor.md) (see [Moving from the Syslog Health Monitor](#moving-from-the-syslog-health-monitor)).
+
 ## How It Works
 
 ```mermaid
@@ -21,8 +23,8 @@ flowchart LR
 ```
 
 1. **Poll.** Every poll interval (default 15 seconds), the monitor calls the `Evaluate` API of NVHV on loopback and gets one verdict for the node. The chart starts NVHV with `--cadence=CONTINUOUS`, so the verdict holds only NVHV's continuous checks, the checks meant for a node in normal operation.
-2. **Read the Xid window.** Each request asks NVHV to read the Xid lines of the host journal since the end of the last window that the monitor read. The window moves forward only after the Xid checks ran and the health events of the poll were delivered or rejected for good. Thus, no Xid line is skipped: a window whose Xid checks did not run, or whose health events were not delivered, is read again as part of the next one. The monitor publishes a fault only once, even when its Xid line is read again. The position is saved in the state file, so a restarted monitor continues from it.
-3. **Turn results into faults.** A result whose check ran and whose severity is `CRITICAL`, `WARNING` or `INFO` is a fault. A skipped result, an `UNKNOWN` result and a result whose data could not be collected are not faults.
+2. **Read the Xid window.** Each request asks NVHV to read the Xid lines of the host journal since the end of the last window that the monitor read. The window moves forward only after the Xid checks ran and the health events of the poll were delivered or rejected for good. Thus, no Xid line is skipped: a window whose Xid checks did not run, or whose health events were not delivered, is read again as part of the next one. The position is saved in the state file, so a restarted monitor continues from it. The monitor sends the window even when Xid detection is off, so NVHV reads only the new lines of the journal.
+3. **Turn results into faults.** A result whose check ran and whose severity is `CRITICAL`, `WARNING` or `INFO` is a fault. A skipped result, an `UNKNOWN` result and a result whose data could not be collected are not faults. Xid results follow their own rules; see [Xid Detection](#xid-detection).
 4. **Publish what is new.** The monitor publishes a fault when it is new, or when its severity or recommended action changed. It does not publish the same fault again at every poll. A `PASS` of the same check and entity ends the record of a fault. Thus, if the fault comes back later, the monitor publishes it again.
 5. **Report outages.** If NVHV does not answer for longer than `unreachableThreshold`, or a kind of check keeps failing to collect its data for longer than `collectionFailureThreshold`, the monitor sends an outage event, and a healthy event when it ends. Both thresholds are 5 minutes by default; set them in the Helm values (see [Outage Thresholds](./configuration/nvhv-health-monitor.md#outage-thresholds)).
 
@@ -32,11 +34,13 @@ The monitor publishes the faults of one poll as one batch. It updates its record
 
 ### Faults
 
+These are the faults of every NVHV check except the Xid checks. For Xid faults, see [Xid Health Events](#xid-health-events).
+
 | Field                | Value                                                                                                                                                                                                                           |
 | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `agent`              | `nvhv-health-monitor`                                                                                                                                                                                                           |
-| `checkName`          | `NVHV` followed by the check ID of NVHV in PascalCase, for example `gpu_xid_48` → `NVHVGpuXid48`                                                                                                                                |
-| `componentClass`     | The category of the check in upper case, for example `XID` or `GPU`                                                                                                                                                             |
+| `checkName`          | `NVHV` followed by the check ID of NVHV in PascalCase, for example `gpu_power_limit` → `NVHVGpuPowerLimit`                                                                                                                      |
+| `componentClass`     | The category of the check in upper case, for example `GPU` or `NVLINK`                                                                                                                                                          |
 | `isFatal`            | `true` for `CRITICAL`; `false` for `WARNING` and `INFO`                                                                                                                                                                         |
 | `isHealthy`          | `false`                                                                                                                                                                                                                         |
 | `errorCode`          | `["<check ID>"]`                                                                                                                                                                                                                |
@@ -45,7 +49,7 @@ The monitor publishes the faults of one poll as one batch. It updates its record
 | `entitiesImpacted`   | The GPU UUIDs in the affected entities of the result (`GPU_UUID`), and every PCI address among its observed values (`PCI`)                                                                                                      |
 | `processingStrategy` | The Helm value `processingStrategy` (default `STORE_ONLY`)                                                                                                                                                                      |
 
-Faults get no healthy event. When a check passes again, the monitor only forgets the fault. Thus, use `EXECUTE_REMEDIATION` only if something else clears the node conditions and cordons that these health events cause.
+These faults get no healthy event. When a check passes again, the monitor only forgets the fault. Thus, use `EXECUTE_REMEDIATION` only if something else clears the node conditions and cordons that these health events cause.
 
 ### Outage Events
 
@@ -53,10 +57,99 @@ Faults get no healthy event. When a check passes again, the monitor only forgets
 |------------|-------------|--------------|
 | `NVHVUnreachable` | Calls to NVHV fail for longer than `unreachableThreshold` (default 5 minutes). A verdict schema that does not match the monitor also counts | NVHV answers again |
 | `NVHV<KIND>CollectionFailure`, for example `NVHVXIDCollectionFailure` | At least one check of a category keeps failing to collect its data for longer than `collectionFailureThreshold` (default 5 minutes), while NVHV answers | No check of that category fails to collect, and at least one check of that category is evaluated (not skipped or `UNKNOWN`) |
+| `NVHVGPUResetUnreadable` | Only with Xid detection on: the monitor cannot read the GPU reset lines from the host journal for longer than `collectionFailureThreshold` | The monitor reads the GPU reset lines again |
 
-Outage events are node-level: `componentClass` is `Node`, `isFatal` is `true`, `recommendedAction` is `CONTACT_SUPPORT`, and `entitiesImpacted` is empty. The healthy event has the same check name, with `isHealthy: true`, `isFatal: false` and `recommendedAction: NONE`.
+Outage events are node-level: `componentClass` is `Node`, `isFatal` is `true`, `recommendedAction` is `CONTACT_SUPPORT`, and `entitiesImpacted` is empty. The healthy event has the same check name, with `isHealthy: true`, `isFatal: false` and `recommendedAction: NONE`. Outage events use the Helm value `processingStrategy`, also with Xid detection on.
 
 The monitor saves which outage events are raised in a state file on the host. Thus, a restarted monitor still sends their healthy events, and does not raise them again.
+
+## Xid Detection
+
+Turn it on with `xid.enabled: true` (see [Xid Detection](./configuration/nvhv-health-monitor.md#xid-detection) in the configuration). The monitor then publishes NVHV's Xid results as `NVHVXIDError` health events. An Xid is an event, not a state: the driver logs the line once, and nothing later says that the GPU is fine again. Thus, an Xid fault stays until the GPU is reset, the node reboots or Xid 154 goes back to None ([Recovery](#recovery)). A check that passes again clears nothing.
+
+With Xid detection off (the default), the monitor drops every Xid result: it publishes no Xid fault and no `NVHVXIDCollectionFailure`. It still moves its Xid window every poll. Thus, when you turn Xid detection on later, the monitor publishes only the Xids logged from then on.
+
+### How Xids Are Read
+
+- **One window per poll.** Every poll, NVHV reads the Xid lines logged since the end of the last window. Each line falls in exactly one window. Thus, the monitor publishes each Xid line once, and the same Xid logged again in a later window is a new health event.
+- **Windows of at most 30 minutes.** After a long outage, the monitor reads the backlog oldest first, 30 minutes per poll. With Xid detection off, it skips a backlog older than 30 minutes, because it drops the Xid results anyway.
+- **Identical lines are grouped.** NVHV groups identical lines of one window into one event. Thus, 50 identical lines in one window give one health event.
+- **Line order is kept.** The monitor publishes the health events of one window in the order of their lines.
+- **Successful GPU resets split the window.** The monitor reads the GPU reset lines itself, and splits the window at each successful reset. Thus, the Xids logged before a reset go out before its healthy event, and the Xids logged after it go out after its healthy event. A failed reset is sent before the monitor calls NVHV ([Recovery](#recovery)).
+
+### Xid Health Events
+
+| Field                     | Value                                                                                                                                                                                         |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `agent`                   | `nvhv-health-monitor`                                                                                                                                                                         |
+| `checkName`               | `NVHVXIDError`, for every Xid. Thus, one node condition holds every Xid fault of the node                                                                                                     |
+| `componentClass`          | `GPU`                                                                                                                                                                                         |
+| `errorCode`               | The Xid code, for example `79`. For Xid 144–150, the code and the NVLink sub-component, for example `149.NETIR_LINK_EVT`. `GPU_RESET_FAILURE` for a failed GPU reset. Empty on healthy events |
+| `message`                 | The `NVRM: Xid` line                                                                                                                                                                          |
+| `entitiesImpacted`        | The PCI address (`PCI`) and the GPU UUID (`GPU_UUID`). `GPC`, `TPC` and `SM` too for Xid 13                                                                                                   |
+| `isFatal`                 | `true` for `CRITICAL`; `false` for `WARNING` and for healthy events                                                                                                                           |
+| `recommendedAction`       | See below                                                                                                                                                                                     |
+| `processingStrategy`      | The Helm value `xid.processingStrategy`, or `processingStrategy` when it is unset                                                                                                             |
+| `metadata.chassis_serial` | The chassis serial from the GPU metadata file                                                                                                                                                 |
+
+When NVHV does not name the GPU, the monitor looks up its UUID by PCI address in the GPU metadata file that the [Metadata Collector](./metadata-collector.md) writes.
+
+Each Xid result becomes health events by its severity:
+
+- **`CRITICAL`:** one fatal health event per distinct line. The action comes from the first remediation step of NVHV:
+  - `reset_gpu` → `COMPONENT_RESET`. If the GPU is not in the GPU metadata file, `RESTART_VM` instead, because a GPU reset could not clear the fault.
+  - `restart_os` → `RESTART_VM`.
+  - any other step → `CONTACT_SUPPORT`.
+- **`WARNING`:** one non-fatal health event per distinct line, with `NONE`. NVSentinel records it, and does not act on it.
+- **`INFO`, `PASS` or skipped:** nothing. A `PASS` only means that the window has no new line.
+- **Xid 154:** one health event per line, by the recovery action of the line, whatever the severity of the result ([Recovery](#recovery)).
+- **NVLink (Xid 144–150):** a line that the driver marks `Nonfatal` gives a non-fatal health event with `NONE`, even when the result is `CRITICAL` because another line of the GPU is `Fatal`. NVHV also reports each NVLink line in a check of its sub-code (for example `gpu_xid_149_25`), where one exists. That check gives a second health event for the line, with its own severity.
+
+### Recovery
+
+| Trigger | Health event |
+|---------|--------------|
+| A GPU reset by NVSentinel's GPU reset job, which succeeded | Healthy for the GPU (`PCI` and `GPU_UUID`): clears every Xid fault of the GPU. The GPU must be in the GPU metadata file; otherwise, the monitor sends nothing, and the GPU's faults stay until a reboot or Xid 154 back to None |
+| A GPU reset that failed | A fatal `GPU_RESET_FAILURE` with `RESTART_VM`, sent at once, before the monitor calls NVHV |
+| A node reboot | On the first poll of the new boot, one healthy `NVHVXIDError` without entities: clears every Xid fault of the node. Then the monitor reads the Xids logged up to 2 hours back, from the new boot only |
+| Xid 154 back to `0x0` (None) | Healthy for the GPU: clears every Xid fault of the GPU logged before the line |
+
+Xid 154 is logged each time the recovery action of a GPU changes. The monitor maps each Xid 154 line by the action that it changes to:
+
+| Action changed to | Health event |
+|-------------------|--------------|
+| `0x0` None | Healthy for the GPU |
+| `0x1` GPU Reset Required, `0x4` Drain and Reset | Fatal, `COMPONENT_RESET` (`RESTART_VM` if the GPU is not in the GPU metadata file) |
+| `0x2` OS Reboot, `0x6` Bus Reset, `0x7` System Reboot | Fatal, `RESTART_VM` |
+| `0x3` Drain P2P | Fatal, `CONTACT_SUPPORT`, because NVSentinel cannot stop P2P traffic |
+| Any other code | Fatal with `CONTACT_SUPPORT` when NVHV's result is `CRITICAL`; non-fatal with `NONE` otherwise |
+
+A request that the driver withdraws within one window is still published. For example, a change to Drain P2P and back to None in one window gives a fatal health event and then a healthy one.
+
+If the monitor cannot read the GPU reset lines, it holds the Xid window for up to `collectionFailureThreshold`, so that the resets are read later. After that, it raises `NVHVGPUResetUnreadable` and publishes the Xids without their resets, until it can read the reset lines again.
+
+### Moving from the Syslog Health Monitor
+
+Use one monitor for Xids in a cluster. To switch, change these values in the same Helm release:
+
+```yaml
+nvhv-health-monitor:
+  xid:
+    enabled: true
+    processingStrategy: EXECUTE_REMEDIATION  # to act on Xids, as the syslog health monitor does
+
+syslog-health-monitor:
+  enabledChecks:  # SysLogsXIDError removed
+    - SysLogsSXIDError
+    - SysLogsGPUFallenOff
+```
+
+- If `SysLogsXIDError` stays enabled, both monitors report every Xid, under `SysLogsXIDError` and `NVHVXIDError`, and either one can start remediation.
+- The monitor publishes no Xid twice: its Xid window is already current, because it moves while Xid detection is off.
+- The `SysLogsXIDError` node conditions, and the nodes that the syslog health monitor quarantined for an Xid, stay. No healthy event comes under that check name anymore.
+- NVHV is not supported on Kata nodes. On a cluster of Kata nodes, keep `SysLogsXIDError`, and leave Xid detection off.
+
+To go back, set `xid.enabled: false` and add `SysLogsXIDError` back, in the same Helm release. Before that, on each node, stop the syslog health monitor and remove the `SysLogsXIDError` entry from `check_last_cursors` in its state file (`/var/run/nvsentinel/syslog_monitor/state.json` on the host by default). Otherwise, it publishes again every Xid that the NVHV Health Monitor handled meanwhile.
 
 ## Configuration
 
@@ -80,7 +173,7 @@ Before you enable the module, read [Known Limitations](#known-limitations).
 
 ## Prerequisites
 
-- An NVHV image that you build from NVHV commit [`ed4bab1`](https://github.com/dsx-ai-factory/health-validation/commit/ed4bab1) or later, and that runs `health-validation serve`. Neither NVSentinel nor NVHV publishes one. The image that NVHV's own build produces lacks two things, so your image must add them:
+- An NVHV image that you build from NVHV commit [`93e111e`](https://github.com/dsx-ai-factory/health-validation/commit/93e111e) or later, and that runs `health-validation serve`. Neither NVSentinel nor NVHV publishes one. With an older NVHV, every call fails, and the monitor raises `NVHVUnreachable`. The image that NVHV's own build produces lacks two things, so your image must add them:
   - `journalctl` from systemd 236 or later. NVHV runs it to read Xid lines from the host journal, so it must read the journal files of the nodes' systemd: build the image on a base that is not older than the operating system of the nodes.
   - the DCGM 4 client library (`libdcgm.so.4`), matching the version of the DCGM hostengine. NVHV's DCGM checks need it.
 - GPU access for NVHV, so that it can read GPUs through NVML. Either:
@@ -88,6 +181,10 @@ Before you enable the module, read [Known Limitations](#known-limitations).
   - the NVIDIA DRA driver, with `global.gpuDraEnabled: true`. NVHV then holds an admin-access claim on every GPU of its node, which does not take the GPUs from workloads. The namespace of NVSentinel needs the label `resource.kubernetes.io/admin-access=true`.
 - A DCGM hostengine that NVHV can reach, for its DCGM checks. See the DCGM limitation in [Known Limitations](#known-limitations).
 - Permission to run the NVHV container as root without capabilities, and to mount the host journal directories and `/etc/machine-id` read-only into it. The journal files are owned by root. Admission policies that forbid root containers or `hostPath` volumes block the pod.
+- For Xid detection:
+  - the Metadata Collector (`global.metadataCollector.enabled: true`, the default). Without its GPU metadata file, GPU resets clear no Xid fault, and Xid faults ask for `RESTART_VM` instead of `COMPONENT_RESET`.
+  - NVSentinel's GPU reset job for GPU resets. The monitor sees only the resets that this job logs.
+  - permission to run the monitor container as root, to read the host journal.
 
 ## Known Limitations
 
@@ -97,12 +194,24 @@ Before you enable the module, read [Known Limitations](#known-limitations).
   - `embedded-mode`: not supported. NVHV has no hostengine to reach, so the chart disables its DCGM checks.
 
   Where NVHV reaches no hostengine, for example with a wrong address or a missing `libdcgm.so.4`, its DCGM checks fail to collect. After `collectionFailureThreshold`, the monitor raises `NVHVGPUCollectionFailure` and `NVHVNVLINKCollectionFailure` on every such node, and keeps them raised. Other checks, such as Xid detection, are not affected.
-- **Faults get no healthy event.** The monitor sends an unhealthy event when a fault is new or changes, but never a healthy event for it. When the check passes again, the monitor only drops the fault from its record, so that it publishes the fault again if it comes back. See [Faults](#faults). With the default `STORE_ONLY`, this has no effect on the node. With `EXECUTE_REMEDIATION`:
+- **Faults other than Xid faults get no healthy event.** The monitor sends an unhealthy event when a fault is new or changes, but never a healthy event for it. When the check passes again, the monitor only drops the fault from its record, so that it publishes the fault again if it comes back. See [Faults](#faults). With the default `STORE_ONLY`, this has no effect on the node. With `EXECUTE_REMEDIATION`:
   - A fatal fault (`CRITICAL`) sets a node condition, and the bundled Fault Quarantine ruleset cordons the node.
   - Fault Quarantine uncordons a node only after the checks that quarantined it report healthy again. This monitor never reports that, so the node stays cordoned even after the fault is fixed and the check passes again. The node condition also stays as last reported.
   - To return the node to service, uncordon it manually. See [Cancelling Break-Fix Workflows](./cancelling-breakfix.md).
 
-  Thus, use `EXECUTE_REMEDIATION` only if you have a process that uncordons these nodes.
+  Thus, use `EXECUTE_REMEDIATION` only if you have a process that uncordons these nodes. Xid faults are different: they get healthy events ([Recovery](#recovery)).
+- **NVHV is not supported on Kata nodes.** Their Xids are in containerd's logs, which NVHV does not read. Keep the monitor off them with `nodeSelector` (see [Scheduling](./configuration/nvhv-health-monitor.md#scheduling)), and keep the Xid check of the syslog health monitor for them.
+- **Xid detection covers only the GPUs that NVHV knows.** NVHV's Xid checks cover the A100, H100, H200, B200, B300, GB200, GB300 and VR GPUs. On any other GPU, for example L40, NVHV skips every Xid check, so the monitor publishes no Xid.
+- **Xid detection does not cover SXid, a GPU fallen off the bus or NIC driver errors.** Keep the syslog health monitor for `SysLogsSXIDError`, `SysLogsGPUFallenOff` and `SysLogsNICDriverError`.
+- **Xid health events differ from those of the syslog health monitor:**
+  - identical lines of one window are one health event, and an NVLink line can give two health events ([Xid Health Events](#xid-health-events)).
+  - for Xid 144–150, NVHV takes the action from the `Fatal` or `Nonfatal` mark of the driver, not from the exact row of NVIDIA's decode table. Thus, the action can differ.
+  - the Xid rules of the health events analyzer match only `SysLogsXIDError`, so they do not see `NVHVXIDError`.
+- **A GPU reset outside NVSentinel's GPU reset job is not seen,** for example a reset that an operator runs by hand. The GPU's Xid faults stay until Xid 154 back to None or a reboot.
+- **Some Xids are not reported:**
+  - the Xids logged before the monitor first started on the node, or before an upgrade from an earlier NVSentinel release: the monitor then starts at the end of the journal.
+  - after a reboot, the Xids logged more than 2 hours before the monitor started.
+  - after the state file becomes unreadable: the monitor starts at the end of the journal, as on a first start.
 
 ## Key Features
 
@@ -135,3 +244,4 @@ The Fault Quarantine chart includes the `NVHV health monitor fatal error ruleset
 
 - [Fault Quarantine](./fault-quarantine.md) for how rulesets act on fatal health events.
 - [Metrics](./METRICS.md#nvhv-health-monitor) for the Prometheus metrics of the monitor.
+- [ADR-081: Xid detection in nvhv-health-monitor](./designs/081-xid-detection-in-nvhv-monitor.md) for the design of Xid detection.

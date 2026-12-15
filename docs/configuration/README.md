@@ -22,7 +22,7 @@ This value sets the shell image for the helper init containers that NVSentinel m
 
 - `fix-audit-log-permissions` sets the ownership of the audit log directory.
 - `fix-cert-permissions` copies the PostgreSQL client certificates with the permissions that the client needs.
-- `fix-state-permissions` hands the state directory of the NIC health monitor and of the NVHV health monitor to UID 65532.
+- `fix-state-permissions` hands the state directory of the NIC health monitor and of the NVHV health monitor to UID 65532. With [Xid detection](./nvhv-health-monitor.md#xid-detection) on, the NVHV health monitor runs as root, so its state directory goes to UID 0.
 
 A module runs the first two init containers only when [audit logging](../audit-logging.md) is enabled or when a client certificate is mounted. The NIC and NVHV health monitors always run `fix-state-permissions`.
 

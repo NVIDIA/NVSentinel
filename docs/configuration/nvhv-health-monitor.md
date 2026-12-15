@@ -30,7 +30,7 @@ nvhv-health-monitor:
     command: ["/health-validation"]
 ```
 
-Neither NVSentinel nor NVHV publishes an NVHV image. Build one from NVHV commit [`ed4bab1`](https://github.com/dsx-ai-factory/health-validation/commit/ed4bab1) or later, and push it to a registry that your nodes can pull from. The image must run `health-validation serve`. On top of the image that NVHV's own build produces (see NVHV's [integration guide](https://github.com/dsx-ai-factory/health-validation/blob/main/docs/integration.md)), add:
+Neither NVSentinel nor NVHV publishes an NVHV image. Build one from NVHV commit [`93e111e`](https://github.com/dsx-ai-factory/health-validation/commit/93e111e) or later, and push it to a registry that your nodes can pull from. The image must run `health-validation serve`. On top of the image that NVHV's own build produces (see NVHV's [integration guide](https://github.com/dsx-ai-factory/health-validation/blob/main/docs/integration.md)), add:
 
 - `journalctl` from systemd 236 or later, to read the host journal. Build on a base that is not older than the operating system of the nodes.
 - the DCGM 4 client library (`libdcgm.so.4`), matching the version of the DCGM hostengine. See [DCGM Configuration](#dcgm-configuration).
@@ -135,7 +135,7 @@ Shorter outages, such as an NVHV restart, send no health event. See [Outage Even
 
 ### Processing Strategy
 
-The processing strategy of every health event of the monitor.
+The processing strategy of the monitor's health events. `NVHVXIDError` events use `xid.processingStrategy` instead when it is set (see [Xid Detection](#xid-detection)).
 
 ```yaml
 nvhv-health-monitor:
@@ -145,7 +145,23 @@ nvhv-health-monitor:
 - `STORE_ONLY` (default) records and exports the health events, but NVSentinel does not act on them: no node condition and no cordon.
 - `EXECUTE_REMEDIATION` lets NVSentinel act on them. The bundled Fault Quarantine ruleset cordons the node on every fatal health event of the monitor.
 
-The monitor fails to start if the value is not a processing strategy. Before you use `EXECUTE_REMEDIATION`, read [Known Limitations](../nvhv-health-monitor.md#known-limitations): faults get no healthy event, so a cordoned node stays cordoned until you uncordon it.
+The monitor fails to start if the value is not a processing strategy. Before you use `EXECUTE_REMEDIATION`, read [Known Limitations](../nvhv-health-monitor.md#known-limitations): faults other than Xid faults get no healthy event, so a node cordoned for one stays cordoned until you uncordon it.
+
+### Xid Detection
+
+Publishes NVHV's Xid results as `NVHVXIDError` health events. Off by default.
+
+```yaml
+nvhv-health-monitor:
+  xid:
+    enabled: false
+    processingStrategy: ""  # STORE_ONLY or EXECUTE_REMEDIATION; "" uses processingStrategy
+```
+
+- `enabled`: `true` or `false`. Any other value, such as a quoted `"false"`, fails the render. With `true`, the monitor publishes Xid faults, and clears them on a GPU reset, a reboot or Xid 154 back to None. With `false`, it drops every Xid result, but still moves its Xid window. Thus, turning it on later publishes only the Xids logged from then on.
+- `processingStrategy`: the processing strategy of `NVHVXIDError` health events only. Thus, you can act on Xids while the other checks stay `STORE_ONLY`. Outage events, `NVHVXIDCollectionFailure` included, keep `processingStrategy`. Switching to `STORE_ONLY` leaves raised Xid faults raised.
+
+To replace the Xid check of the syslog health monitor, remove `SysLogsXIDError` from `syslog-health-monitor.enabledChecks` in the same Helm release. See [Moving from the Syslog Health Monitor](../nvhv-health-monitor.md#moving-from-the-syslog-health-monitor).
 
 ### Publishing Target
 
@@ -168,7 +184,7 @@ nvhv-health-monitor:
   stateHostPath: /var/lib/nvsentinel/nvhv-health-monitor
 ```
 
-The file keeps the position of the Xid window and the outage events that are raised, so a restarted monitor misses no Xid and still clears its outage events. Keep the default unless `/var/lib` is not persistent on your nodes.
+The file keeps the position of the Xid window, the boot in which it was written and the outage events that are raised. Thus, a restarted monitor misses no Xid, notices a reboot, and still clears its outage events. Keep the default unless `/var/lib` is not persistent on your nodes.
 
 ### Scheduling
 
@@ -187,6 +203,16 @@ nvhv-health-monitor:
 ```
 
 The global `nodeSelector`, `affinity`, `tolerations` and `priorityClassName` override these values when they are set. The chart always adds `nvidia.com/gpu.present=true` and `nvsentinel.dgxc.nvidia.com/driver.installed=true` to the node selector.
+
+The chart does not keep the monitor off Kata nodes, where NVHV is not supported. If your cluster has Kata nodes, add this node selector:
+
+```yaml
+nvhv-health-monitor:
+  nodeSelector:
+    nvsentinel.dgxc.nvidia.com/kata.enabled: "false"
+```
+
+The [Labeler](../labeler.md#kata-enabled) sets this label to `true` or `false` on every node.
 
 With `affinity` and `global.affinity` empty, the pod runs only on nodes whose `nvidia.com/gpu.deploy.client` label is `true` or absent. So it leaves a node while the GPU Operator pauses GPU clients, for example for a driver upgrade or a MIG change. A set `affinity` replaces this rule.
 
@@ -216,7 +242,7 @@ nvhv-health-monitor:
       - /run/log
 ```
 
-`/var/log` holds the persistent journal and `/run/log` the volatile one. The chart mounts each path read-only at the same path in the NVHV container, and also mounts `/etc/machine-id`. Each path must exist on every node, or the pod does not start. Change the list only if your nodes store the journal elsewhere.
+`/var/log` holds the persistent journal and `/run/log` the volatile one. The chart mounts each path read-only at the same path in the NVHV container, and also mounts `/etc/machine-id`. With Xid detection on, it mounts them in the monitor container too, which reads the GPU reset lines. Each path must exist on every node, or the pod does not start. Change the list only if your nodes store the journal elsewhere.
 
 ## DCGM Configuration
 

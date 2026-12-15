@@ -616,6 +616,7 @@ The CSP health monitor tracks cloud provider maintenance events and node health 
 | `nvhv_health_monitor_evaluate_failures_total` | Counter | `node`, `code` | Failed calls to NVHV. `code` is the gRPC status code, such as `Unavailable` or `DeadlineExceeded`, or `IncompatibleSchema` when the verdict schema of NVHV lacks something that the monitor needs |
 | `nvhv_health_monitor_events_published_total` | Counter | `node`, `check_name`, `is_fatal`, `is_healthy` | Health events that the platform connector accepted. |
 | `nvhv_health_monitor_publish_failures_total` | Counter | `node` | Batches that the platform connector did not accept. This includes batches that it rejected permanently. The monitor does not send a batch again: the next poll computes the events again from its own verdict. So a rejected batch is dropped, and a fault that passes before the next poll is not sent |
+| `nvhv_health_monitor_xid_processing_errors_total` | Counter | `node`, `reason` | Xid results and GPU resets that the monitor could not turn into a health event. `reason` is `events_unreadable` (the Xid lines of a result could not be read), `insufficient_data` (a `CRITICAL` or `WARNING` Xid result lists no Xid line), `reset_lines_unreadable` (the GPU reset lines could not be read) or `reset_gpu_unknown` (a reset GPU is not in the GPU metadata file) |
 
 ---
 
