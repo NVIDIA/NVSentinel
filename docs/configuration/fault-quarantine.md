@@ -495,5 +495,17 @@ The workflow should remove the annotation only after post-reboot checks pass.
 Removing it queues a new reconciliation. Fault Quarantine checks recovery
 and applies its existing release rules, including any configured validation.
 If post-reboot checks fail, leave the hold in place. The same Kubernetes Node
-object must survive the reboot for the annotation to persist. This annotation
-controls automatic release in Kubernetes datastore mode.
+object must survive the reboot for the annotation to persist. Coordinate host
+maintenance so that only one workflow at a time manages the hold for a node.
+That workflow should remove the annotation only after all work covered by its
+hold is complete.
+
+The annotation only controls automatic release by Fault Quarantine in
+Kubernetes datastore mode. Lifecycle Manager does not check the hold. A
+`ValidationRequest` can still remove the node's cordon or configured taints
+when its scheduling gate permits release. Before relying on the hold, check
+for `Pending` or `Running` ValidationRequests that list the node in
+`spec.nodes`. Coordinate any such requests with the maintenance workflow.
+Keep the default `not-under-quarantine` readiness criterion, or an equivalent
+check, to prevent validation from releasing a node while Fault Quarantine
+still records it as quarantined.
