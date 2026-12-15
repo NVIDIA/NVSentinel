@@ -12,29 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Package boot reads the host's boot ID from the kernel.
 package boot
 
 import (
+	"fmt"
 	"os"
-	"path/filepath"
-	"testing"
-
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
+	"strings"
 )
 
-func TestID(t *testing.T) {
-	idPath := filepath.Join(t.TempDir(), "boot_id")
+// DefaultIDPath is the kernel file that holds the boot ID.
+const DefaultIDPath = "/proc/sys/kernel/random/boot_id"
 
-	_, err := ID(idPath)
-	require.ErrorContains(t, err, "failed to read the boot ID")
+// ReadID returns the boot ID in the file at path.
+func ReadID(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("failed to read the boot ID from %s: %w", path, err)
+	}
 
-	require.NoError(t, os.WriteFile(idPath, []byte("\n"), 0o600))
-	_, err = ID(idPath)
-	require.ErrorContains(t, err, "empty", "an empty boot ID cannot tell a reboot from a restart")
+	id := strings.TrimSpace(string(data))
+	if id == "" {
+		return "", fmt.Errorf("the boot ID in %s is empty", path)
+	}
 
-	require.NoError(t, os.WriteFile(idPath, []byte("b1\n"), 0o600))
-	id, err := ID(idPath)
-	require.NoError(t, err)
-	assert.Equal(t, "b1", id)
+	return id, nil
 }

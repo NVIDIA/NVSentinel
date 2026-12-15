@@ -89,7 +89,7 @@ func InitializeAll(params Params) (*Components, error) {
 	slog.Info("Event handling strategy configured", "processingStrategy", params.ProcessingStrategy,
 		"xidEnabled", params.XidEnabled, "xidProcessingStrategy", params.XidProcessingStrategy)
 
-	bootID, err := boot.ID(boot.DefaultIDPath)
+	bootID, err := boot.ReadID(boot.DefaultIDPath)
 	if err != nil {
 		return nil, err
 	}
