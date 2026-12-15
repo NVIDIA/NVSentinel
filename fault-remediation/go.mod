@@ -1,6 +1,6 @@
 module github.com/nvidia/nvsentinel/fault-remediation
 
-go 1.27.3
+go 1.27.5
 
 require (
 	github.com/BurntSushi/toml v1.6.0
