@@ -43,6 +43,8 @@ const (
 	SXIDErrorCheck      = "SysLogsSXIDError"
 	GPUFallenOffCheck   = "SysLogsGPUFallenOff"
 	NICDriverErrorCheck = "SysLogsNICDriverError"
+	// GPUStopChannelTimeoutCheck is opt-in: it is not in the default -checks list.
+	GPUStopChannelTimeoutCheck = "SysLogsGPUStopChannelTimeout"
 )
 
 // CancellationSupportedChecks lists checks whose handler attaches a Resolver.

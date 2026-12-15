@@ -47,7 +47,7 @@ helm upgrade --install cert-manager jetstack/cert-manager \
 This block works for both a first install and every later upgrade; rerun it as is. By default it only turns on health monitoring: it won't cordon a node, evict a pod, or reboot a machine, so it's safe to run anywhere. The flags below the command are everything you can layer on later; see [Adoption](#adoption) for what each one does.
 
 ```bash
-NVSENTINEL_VERSION=v1.35.0
+NVSENTINEL_VERSION=v1.36.0
 
 kubectl create namespace nvsentinel --dry-run=client -o yaml | kubectl apply -f -
 
@@ -172,6 +172,7 @@ graph LR
         ND["Node Drainer<br/>(Workload Eviction)"]
         FR["Fault Remediation<br/>(Trigger Node Maintenance)"]
         JAN["Janitor<br/>(Reset / Reboot)"]
+        JP["Janitor Provider<br/>(CSP Reboot / Terminate)"]
     end
 
     subgraph "Kubernetes Cluster"
@@ -187,22 +188,20 @@ graph LR
 
     PC -->|persist| STORE
     PC -->|update node conditions, events| K8S
-    STORE ~~~ FQ
-    STORE ~~~ ND
-    STORE ~~~ FR
-    STORE ~~~ JAN
+    STORE -->|watch changes, aggregate| HEA
 
-    FQ -->|reconcile changes| STORE
+    STORE <-->|watch changes, update status| FQ
     FQ -->|cordon| K8S
 
-    ND -->|reconcile changes| STORE
+    STORE <-->|watch changes, update status| ND
     ND -->|drain| K8S
 
-    FR -->|reconcile changes| STORE
+    STORE <-->|watch changes, update status| FR
     FR -->|create maintenance CRs| K8S
 
     JAN -.->|reconcile maintenance CRs| K8S
-    JAN -->|reboot / reset| K8S
+    JAN -->|GPU reset Job| K8S
+    JAN -->|gRPC reboot / terminate| JP
 ```
 
 

@@ -260,7 +260,7 @@ validate_gomod() {
         TOTAL_ISSUES=$((TOTAL_ISSUES + 1))
     else
         # Check if current module replaces itself
-        if echo "$replace_directives" | grep -q "^$current_module$"; then
+        if grep -q "^$current_module$" <<<"$replace_directives"; then
             print_error "  ✗ Circular self-reference detected: $current_module replaces itself"
             print_error "    Remove: replace $current_module => ..."
             print_error "    Modules should not replace themselves"
@@ -293,7 +293,7 @@ validate_gomod() {
 
         if [[ -d "$local_dep_dir" && -f "$local_dep_dir/go.mod" ]]; then
             # This is a local module, check if replace directive exists
-            if echo "$replace_directives" | grep -q "^$dep$"; then
+            if grep -q "^$dep$" <<<"$replace_directives"; then
                 # Replace directive exists, verify it points to the correct local path
                 local current_replace
                 current_replace=$(go mod edit -print | awk -v dep="$dep" '

@@ -662,7 +662,6 @@ func TestAddEventToNodeAnnotation_NewerEntryWithAnotherAction_KeepsItsKey(t *tes
 	reset := func(seq datastore.OrderKey) *protos.HealthEvent {
 		return unitFault(seq, unitEvent("", protos.RecommendedAction_COMPONENT_RESET, "")).Event
 	}
-	view := unitView(9, nil)
 
 	tests := []struct {
 		name    string
@@ -673,13 +672,13 @@ func TestAddEventToNodeAnnotation_NewerEntryWithAnotherAction_KeepsItsKey(t *tes
 		{
 			name:    "a newer entry of the object keeps its key",
 			stored:  reset(8),
-			newer:   atLeastAsNew(view, 6),
+			newer:   healthEventsAnnotation.AtLeastAsNew(unitObjectUID, 6),
 			wantGPU: unitID(unitObjectUID, 8),
 		},
 		{
 			name:    "an older entry of the object gets the fault",
 			stored:  reset(4),
-			newer:   atLeastAsNew(view, 6),
+			newer:   healthEventsAnnotation.AtLeastAsNew(unitObjectUID, 6),
 			wantGPU: unitID(unitObjectUID, 6),
 		},
 		{
