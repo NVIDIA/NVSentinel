@@ -500,30 +500,6 @@ maintenance so that only one workflow at a time manages the hold for a node.
 That workflow should remove the annotation only after all work covered by its
 hold is complete.
 
-The sequence below shows Fault Quarantine deferring automatic release until
-the post-reboot checks pass.
-
-```mermaid
-sequenceDiagram
-    participant FQ as Fault Quarantine
-    participant N as Kubernetes Node
-    participant M as Maintenance workflow
-    participant H as Health monitor
-
-    FQ->>N: Cordon the unhealthy node
-    M->>N: Set the maintenance hold before reboot
-    M->>M: Repair and reboot the host
-    H-->>FQ: Report recovery
-    FQ->>N: Preserve the cordon and taints while held
-    M->>M: Complete post-reboot checks
-    M->>N: Remove the hold
-    N-->>FQ: Notify of the annotation change
-    FQ->>FQ: Recheck recovery and release conditions
-    opt Release conditions are met
-        FQ->>N: Release quarantine or hand off to configured validation
-    end
-```
-
 The annotation only controls automatic release by Fault Quarantine in
 Kubernetes datastore mode. Lifecycle Manager does not check the hold. A
 `ValidationRequest` can still remove the node's cordon or configured taints
