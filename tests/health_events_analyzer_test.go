@@ -410,6 +410,95 @@ func TestRepeatedXIDOnSameGPU(t *testing.T) {
 	testEnv.Test(t, feature.Feature())
 }
 
+// TestRepeatedXIDOnSameGPU_StickyRun sends one sticky XID every 20 seconds. Each event is more
+// than the 15s burst window after the previous one but within the 30s sticky window of it, so the
+// three events form one burst. RepeatedXIDErrorOnSameGPU counts such a burst once per sticky
+// window, from its first event: the first two events fall in the first window and the third in
+// the second, so the rule fires on the third event and not before.
+func TestRepeatedXIDOnSameGPU_StickyRun(t *testing.T) {
+	feature := features.New("TestRepeatedXIDOnSameGPU_StickyRun").
+		WithLabel("suite", "health-event-analyzer")
+
+	var testCtx *helpers.HealthEventsAnalyzerTestContext
+	var testNodeName string
+
+	entities := []helpers.EntityImpacted{
+		{
+			EntityType:  "PCI",
+			EntityValue: "0002:00:00",
+		},
+		{
+			EntityType:  "GPU_UUID",
+			EntityValue: "GPU-22222222-2222-2222-2222-222222222222",
+		},
+	}
+
+	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		client, err := c.NewClient()
+		require.NoError(t, err)
+
+		testNodeName = helpers.AcquireNodeFromPool(ctx, t, client, helpers.DefaultExpiry)
+
+		var newCtx context.Context
+		newCtx, testCtx = helpers.SetupHealthEventsAnalyzerTest(ctx, t, c, "", "health-events-analyzer-test", testNodeName)
+
+		return newCtx
+	})
+
+	feature.Assess("A sticky XID recurring within the sticky window counts once per sticky window", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		client, err := c.NewClient()
+		require.NoError(t, err)
+
+		sendXID119 := func() {
+			helpers.SendHealthEvent(ctx, t, helpers.NewHealthEvent(testNodeName).
+				WithAgent(helpers.SYSLOG_HEALTH_MONITOR_AGENT).
+				WithCheckName("SysLogsXIDError").
+				WithEntitiesImpacted(entities).
+				WithFatal(true).
+				WithErrorCode(helpers.ERRORCODE_119).
+				WithRecommendedAction(int(pb.RecommendedAction_RESTART_VM)),
+			)
+		}
+
+		// First sticky window: the first event and one 20s later.
+		sendXID119()
+
+		t.Log("Waiting 20s: more than the 15s burst window, within the 30s sticky window")
+		time.Sleep(20 * time.Second)
+
+		sendXID119()
+
+		helpers.EnsureNodeConditionNotPresent(ctx, t, client, testNodeName, "RepeatedXIDErrorOnSameGPU")
+
+		t.Log("Waiting 20s so the next event falls in the second sticky window")
+		time.Sleep(20 * time.Second)
+
+		// Second sticky window: about 40s after the first event.
+		sendXID119()
+
+		message := fmt.Sprintf("ErrorCode:%s PCI:0002:00:00 GPU_UUID:GPU-22222222-2222-2222-2222-222222222222 Recommended Action=CONTACT_SUPPORT;", helpers.ERRORCODE_119)
+		helpers.WaitForNodeConditionWithCheckName(ctx, t, client, testNodeName, "RepeatedXIDErrorOnSameGPU",
+			message, "RepeatedXIDErrorOnSameGPUIsNotHealthy", v1.ConditionTrue)
+
+		return ctx
+	})
+
+	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		helpers.SendHealthEvent(ctx, t, helpers.NewHealthEvent(testNodeName).
+			WithAgent(helpers.SYSLOG_HEALTH_MONITOR_AGENT).
+			WithEntitiesImpacted(entities).
+			WithCheckName("SysLogsXIDError").
+			WithFatal(false).
+			WithHealthy(true).
+			WithMessage("No health failures").
+			WithComponentClass("GPU"))
+
+		return helpers.TeardownHealthEventsAnalyzer(ctx, t, c, testNodeName, testCtx.ConfigMapBackup)
+	})
+
+	testEnv.Test(t, feature.Feature())
+}
+
 func TestRepeatedXID31OnSameGPU(t *testing.T) {
 	feature := features.New("TestRepeatedXID31OnSameGPU").
 		WithLabel("suite", "health-event-analyzer")
