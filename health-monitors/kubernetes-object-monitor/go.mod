@@ -1,6 +1,6 @@
 module github.com/nvidia/nvsentinel/health-monitors/kubernetes-object-monitor
 
-go 1.27.3
+go 1.27.5
 
 require (
 	cel.dev/cel-go v0.33.4
