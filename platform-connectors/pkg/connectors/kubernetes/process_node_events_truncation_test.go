@@ -272,13 +272,12 @@ func TestTruncateConditionMessage_DropsWholeEntriesWhenShrunkEntriesOverflow(t *
 	require.NotEmpty(t, stored, "at least one whole entry must survive: %q", result)
 	require.Less(t, len(stored), 12, "this case only exercises tier 3 if entries are dropped")
 
-	// Every stored entry other than the suffix marker must still be matchable, which
-	// is what lets a per-GPU recovery event remove it.
-	for _, entry := range stored {
-		if entry == truncationSuffix {
-			continue
-		}
+	// parseMessages already drops the suffix, so every entry it returns is a stored
+	// fault and must still be matchable, which is what lets a per-GPU recovery event
+	// remove it.
+	assert.NotContains(t, stored, truncationSuffix, "parseMessages must not return the suffix as an entry")
 
+	for _, entry := range stored {
 		assert.Contains(t, entry, "ErrorCode:", "stored entry must keep its ErrorCode: %q", entry)
 
 		entryCodes, entities, _ := extractMessageIdentity(entry)
@@ -318,6 +317,11 @@ func TestProcessNodeCondition_ClearsAfterRecoveryWhenEntriesWereDropped(t *testi
 	require.Equal(t, corev1.ConditionTrue, node.Status.Conditions[0].Status)
 	require.LessOrEqual(t, len(node.Status.Conditions[0].Message), 1024)
 
+	// Entries really were dropped here, so this exercises the drop path and not just
+	// a message that happened to fit.
+	require.Contains(t, node.Status.Conditions[0].Message, truncationSuffix,
+		"expected dropped entries: %q", node.Status.Conditions[0].Message)
+
 	var recoveries []*protos.HealthEvent
 	for i := range 4 {
 		recoveries = append(recoveries, gpuRecoveryEvent(check, i, 2000+int64(i)))
@@ -328,5 +332,36 @@ func TestProcessNodeCondition_ClearsAfterRecoveryWhenEntriesWereDropped(t *testi
 	condition := node.Status.Conditions[0]
 	assert.Equal(t, corev1.ConditionFalse, condition.Status,
 		"every GPU recovered but the condition kept message %q", condition.Message)
+	assert.Equal(t, NoHealthFailureMsg, condition.Message)
+}
+
+// The truncation suffix is a marker for a reader, not a fault. parseMessages skips
+// it and processNodeCondition counts only the entries it parses, so a message that
+// holds nothing but the suffix clears the condition instead of pinning it True.
+// This is the property the drop path relies on, so assert it directly rather than
+// leaving it to a comment.
+func TestProcessNodeCondition_TruncationSuffixAloneDoesNotHoldConditionTrue(t *testing.T) {
+	connector := &K8sConnector{config: K8sConnectorConfig{MaxNodeConditionMessageLength: 1024, CompactedHealthEventMsgLen: 72}}
+
+	require.Empty(t, parseMessages(";"+truncationSuffix), "the suffix must not read back as a fault")
+
+	const check = "GpuNvlinkWatch"
+
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name: "node",
+	}}
+	node.Status.Conditions = []corev1.NodeCondition{{
+		Type:    check,
+		Status:  corev1.ConditionTrue,
+		Reason:  "GpuNvlinkWatchIsNotHealthy",
+		Message: ";" + truncationSuffix,
+	}}
+
+	connector.processNodeCondition(context.Background(), node, check,
+		[]*protos.HealthEvent{gpuRecoveryEvent(check, 0, 3000)})
+
+	condition := node.Status.Conditions[0]
+	assert.Equal(t, corev1.ConditionFalse, condition.Status,
+		"a suffix-only message must not keep the condition True: %q", condition.Message)
 	assert.Equal(t, NoHealthFailureMsg, condition.Message)
 }

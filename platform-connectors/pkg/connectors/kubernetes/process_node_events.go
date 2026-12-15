@@ -1501,17 +1501,28 @@ func (r *K8sConnector) truncateNodeConditionMessage(messages []string) string {
 	// Entries are dropped whole. A byte-level cut leaves a fragment carrying no
 	// ErrorCode and no entity token: parseMessages reads it back as an entry,
 	// entitiesMatchMessage can never match it because it matches on those tokens,
-	// and the condition stays True after every fault has recovered. The truncation
-	// suffix reports that entries were dropped, so the condition still cannot clear
-	// while a dropped fault may be active.
+	// and the condition stays True for good after every fault has recovered.
+	//
+	// The suffix marks the drop for a reader and does nothing else. parseMessages
+	// skips it and processNodeCondition decides the condition from the entries it
+	// parses, so a dropped fault does not hold the condition True: once the entries
+	// that survived have recovered, the condition clears even if a dropped one is
+	// still active. Entries past the cut were already lost that way, because the
+	// loop stopped at the first entry that did not fit; what changes here is that
+	// the one partial entry joins them instead of pinning the condition True for
+	// good. Forgetting a fault that was never stored is the lesser failure, since a
+	// healthy node stuck at Degraded clears only by hand.
 	if len(kept) > 0 {
 		return strings.Join(kept, ";") + ";" + truncationSuffix
 	}
 
-	// Nothing fits whole. A single oversized entry keeps the byte-level cut so the
-	// message still carries content instead of an empty ";...". The fragment is
-	// unmatchable for the same reason as above, which is why this is the last
-	// resort and not the general case.
+	// Nothing fits whole, so the first entry keeps the byte-level cut and leaves a
+	// fragment that is unmatchable in the way described above: this corner keeps the
+	// original defect. It is kept because ";..." alone names no fault at all, which
+	// TestTruncateConditionMessage asserts against. Reaching it needs one shrunk
+	// entry wider than maxLen less the suffix, 1020 bytes at the shipped 1024, where
+	// an entry shrunk to its identity runs to about a hundred. Real events cannot
+	// get here; only a limit set near the width of a single entry can.
 	if budget > 0 {
 		return messages[0][:budget] + ";" + truncationSuffix
 	}
