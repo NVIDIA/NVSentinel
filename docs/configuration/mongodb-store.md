@@ -162,13 +162,16 @@ To move an existing release from the bundled operator to an external one, follow
 4. Confirm the bundled operator stopped: wait until its Deployment has zero ready replicas.
 5. Install the external operator in the release namespace. Confirm it reconciles the `PerconaServerMongoDB` resource, for example through its logs or a rise in the resource's `status.observedGeneration`.
 6. Confirm each Percona CRD still carries the `Prune=false` annotation from step 2. An OLM install, or a sync that uses the `Replace=true` sync option, replaces the CRD definition and drops the annotation. Reapply the annotation to any CRD that lost it.
-7. Set `bundlePerconaOperator: false`, resume automated sync, and sync or apply the change.
+7. Set `bundlePerconaOperator: false` and sync that revision by hand. Confirm the Application shows `Synced` for it.
+8. Resume automated sync.
+
+Resuming automated sync before step 7 finishes risks self-heal: Argo CD would reconcile against the commit that still tracks the CRDs, and a sync at that point can re-strip the `Prune=false` annotation you confirmed in step 6.
 
 The upgrade in step 7 deletes the bundled operator Deployment, which step 3 already scaled to zero, so no operator loses reconciliation at that point. The external operator from step 5 already owns the resource.
 
-Step 2 applies only under Argo CD. Native Helm does not prune CRDs on `helm upgrade`. Under Argo CD, the rendered manifest stops including the CRDs once `bundlePerconaOperator` is `false`, so a sync with pruning enabled deletes them, which deletes the `PerconaServerMongoDB` resource with them. Argo CD reads the `Prune=false` annotation from the live CRD once the CRD leaves the rendered manifest, so annotating the CRD before that sync protects it from every later prune-enabled sync, not only the next one. Disabling pruning for a single sync does not give this protection, because the CRD stays tracked by the Application and a later sync with pruning enabled can still delete it. Pausing automated sync at step 1, and checking the annotation again at step 6, close the window where an external installer or a sync replaces the CRD and removes that protection.
+Step 2 applies only under Argo CD. Native Helm does not prune CRDs on `helm upgrade`. Under Argo CD, the rendered manifest stops including the CRDs once `bundlePerconaOperator` is `false`, so a sync with pruning enabled deletes them, which deletes the `PerconaServerMongoDB` resource with them. Argo CD reads the `Prune=false` annotation from the live CRD once the CRD leaves the rendered manifest, so annotating the CRD before that sync protects it from every later prune-enabled sync, not only the next one. Disabling pruning for a single sync does not give this protection, because the CRD stays tracked by the Application and a later sync with pruning enabled can still delete it. Pausing automated sync at step 1, checking the annotation again at step 6, and keeping sync paused until step 7 completes, close the window where an external installer, a sync, or a self-heal replaces the CRD and removes that protection.
 
-After step 7, the Application shows the retained CRDs as `OutOfSync`, because the rendered manifest no longer declares them. Do not remove the `Prune=false` annotation to clear this. Instead, add the `argocd.argoproj.io/compare-options: IgnoreExtraneous` annotation to each retained CRD, so Argo CD excludes it from the diff while it keeps the `Prune=false` protection.
+After step 8, the Application shows the retained CRDs as `OutOfSync`, because the rendered manifest no longer declares them. Do not remove the `Prune=false` annotation to clear this. Instead, add the `argocd.argoproj.io/compare-options: IgnoreExtraneous` annotation to each retained CRD, so Argo CD excludes it from the diff while it keeps the `Prune=false` protection.
 
 ### Percona versions
 
