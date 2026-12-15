@@ -254,7 +254,7 @@ fault-quarantine keys each annotation entry by agent and the fault's key, so the
 
 **Several faults on one node.** Each fault has its own requests. Repairs on one node are held back as they are today.
 
-**A limit for the fleet.** The fault-quarantine circuit breaker counts only nodes that it cordons, and an escalation runs on a node that is already cordoned. So fault-remediation counts the distinct nodes that have a request, including requests it created that its cache does not show yet, and `maxConcurrentNodes` limits that number. fault-remediation runs with leader election, so one process makes this check. Several faults on one node count once. At the limit, fault-remediation waits, keeps today's behaviour for the fault, and increments a metric. Requests at a handoff tier do not count.
+**A limit for the fleet.** The fault-quarantine circuit breaker counts only nodes that it cordons, and an escalation runs on a node that is already cordoned. So fault-remediation counts the distinct nodes that have a request, including requests it created that its cache does not show yet, and `maxConcurrentNodes` limits that number. fault-remediation runs with leader election, so one process makes this check. Several faults on one node count once. At the limit, fault-remediation keeps today's behaviour for the fault and increments a metric. Requests at a handoff tier do not count.
 
 **Node claim.** Before it publishes, the reconciler takes the per-node claim lease that the MaintenanceRequest and ValidationRequest controllers share. Planned maintenance wins, and the reconciler waits until the claim is free.
 
