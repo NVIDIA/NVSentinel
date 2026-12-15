@@ -1121,6 +1121,7 @@ func (r *GPUResetReconciler) activateResetJob(ctx context.Context, gr *v1alpha1.
 		if err := r.discardPendingJob(ctx, job); err != nil {
 			return ctrl.Result{}, err
 		}
+
 		return r.reconcileTerminalFailure(ctx, gr, v1alpha1.ReasonNodeInService,
 			"Node returned to service before the GPU reset Job was started")
 	}
@@ -1565,6 +1566,7 @@ func (r *GPUResetReconciler) getOrCreateJob(ctx context.Context, gr *v1alpha1.GP
 			return r.reconcileTerminalFailure(ctx, gr, v1alpha1.NodeNotFound,
 				fmt.Sprintf("Node %s not found before creating the reset job", nodeName))
 		}
+
 		return ctrl.Result{}, fmt.Errorf("failed to get node %s before creating the reset job: %w", nodeName, err)
 	}
 
@@ -1629,6 +1631,7 @@ func (r *GPUResetReconciler) getOrCreateJob(ctx context.Context, gr *v1alpha1.GP
 				return r.reconcileTerminalFailure(ctx, gr, v1alpha1.NodeNotFound,
 					fmt.Sprintf("Node %s not found before submitting the reset job", nodeName))
 			}
+
 			return ctrl.Result{}, fmt.Errorf("failed to recheck node %s before submitting the reset job: %w", nodeName, err)
 		}
 
