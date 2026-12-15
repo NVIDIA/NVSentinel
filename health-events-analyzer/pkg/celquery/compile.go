@@ -15,10 +15,8 @@
 package celquery
 
 import (
-	"maps"
 	"reflect"
 	"slices"
-	"strconv"
 
 	"cel.dev/cel-go/common/ast"
 	"cel.dev/cel-go/common/operators"
@@ -133,7 +131,6 @@ type valueKind int
 const (
 	valString valueKind = iota // a string, which can be null for the nullable reads of event
 	valBool
-	valEnum // an enum name, of the enum in operand.enum
 	valList // a list of strings
 	valNull // the null literal
 )
@@ -147,9 +144,8 @@ type operand struct {
 	isErrors bool // e.errorCode as a list
 
 	kind      valueKind
-	enum      map[string]int32 // for valEnum
-	isLiteral bool             // the value is a literal, not a read of event
-	nullable  bool             // a read of event that can be null: event.errorCode[0] and event.entity(T)
+	isLiteral bool // the value is a literal, not a read of event
+	nullable  bool // a read of event that can be null: event.errorCode[0] and event.entity(T)
 	value     func(trigger *protos.HealthEvent) any
 	text      string // the source, for errors
 }
@@ -312,7 +308,7 @@ func (c *compiler) compare(l, r operand) (node, error) {
 			return nil // a null equals nothing
 		}
 
-		return valueCondition{field: f, values: []any{storedValue(f, v)}}
+		return valueCondition{field: f, values: []any{v}}
 	}), nil
 }
 
@@ -344,14 +340,8 @@ func (c *compiler) in(l, r operand) (node, error) {
 
 // constantIn compiles l in r where neither side reads e, so the trigger decides it.
 func constantIn(l, r operand) (node, error) {
-	if l.kind != valString && l.kind != valEnum {
+	if l.kind != valString {
 		return nil, unsupported("%s in %s; the left side must be a string", l.text, r.text)
-	}
-
-	if l.kind == valEnum {
-		if err := checkEnumList(l.enum, l.text, r); err != nil {
-			return nil, err
-		}
 	}
 
 	return func(trigger *protos.HealthEvent) bound {
@@ -388,12 +378,6 @@ func inList(f *storedField, r operand) (node, error) {
 		return nil, unsupported("e.%s in a list", f.cel)
 	}
 
-	if f.kind == kindEnum {
-		if err := checkEnumList(f.enum, "e."+f.cel, r); err != nil {
-			return nil, err
-		}
-	}
-
 	return leaf(func(trigger *protos.HealthEvent) query.Condition {
 		list, _ := r.value(trigger).([]string)
 		if len(list) == 0 {
@@ -402,7 +386,7 @@ func inList(f *storedField, r operand) (node, error) {
 
 		values := make([]any, len(list))
 		for i, v := range list {
-			values[i] = storedValue(f, v)
+			values[i] = v
 		}
 
 		return valueCondition{field: f, values: values}
@@ -463,14 +447,6 @@ func constantCompare(l, r operand) (node, error) {
 // checkConstants reports an error when two constants can never be equal, so that a mistake in a rule fails at
 // load instead of making the comparison false for every trigger.
 func checkConstants(l, r operand) error {
-	if r.kind == valEnum {
-		l, r = r, l
-	}
-
-	if l.kind == valEnum {
-		return checkEnum(l.enum, l.text, r)
-	}
-
 	if (l.kind == valBool) != (r.kind == valBool) {
 		return unsupported("%s compared with %s; the types differ", l.text, r.text)
 	}
@@ -488,64 +464,9 @@ func checkType(f *storedField, r operand) error {
 		return nil
 	}
 
-	if f.kind == kindEnum {
-		return checkEnum(f.enum, "e."+f.cel, r)
-	}
-
 	if r.kind != valString {
 		return unsupported("e.%s compared with %s; compare it with a string", f.cel, r.text)
 	}
 
 	return nil
-}
-
-// checkEnum reports an error when r cannot compare with the enum value that text names.
-func checkEnum(enum map[string]int32, text string, r operand) error {
-	if r.kind == valEnum && maps.Equal(r.enum, enum) {
-		return nil
-	}
-
-	if r.kind != valString || !r.isLiteral {
-		return unsupported("%s compared with %s; compare it with a value name of its enum", text, r.text)
-	}
-
-	if _, ok := enum[r.value(nil).(string)]; !ok {
-		return unsupported("%s is not a value of %s", r.text, text)
-	}
-
-	return nil
-}
-
-func checkEnumList(enum map[string]int32, text string, r operand) error {
-	if !r.isLiteral {
-		return unsupported("%s in %s; use a list literal of value names", text, r.text)
-	}
-
-	list, _ := r.value(nil).([]string)
-	for _, name := range list {
-		if _, ok := enum[name]; !ok {
-			return unsupported("%q is not a value of %s", name, text)
-		}
-	}
-
-	return nil
-}
-
-// storedValue converts a constant to the value that the datastore holds for the field. An enum value of the
-// trigger that this build does not know reads as its number, as the generated String method gives it.
-func storedValue(f *storedField, v any) any {
-	name, ok := v.(string)
-	if f.kind != kindEnum || !ok {
-		return v
-	}
-
-	if n, known := f.enum[name]; known {
-		return n
-	}
-
-	if n, err := strconv.ParseInt(name, 10, 32); err == nil {
-		return int32(n)
-	}
-
-	return v
 }

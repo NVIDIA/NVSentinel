@@ -123,12 +123,7 @@ func triggerSelect(name string) (operand, error) {
 		return operand{}, unsupported("field event.%s", name)
 	}
 
-	o := operand{kind: ef.kind, text: "event." + name, value: ef.read}
-	if ef.kind == valEnum {
-		o.enum = scalarFields[name].enum
-	}
-
-	return o, nil
+	return operand{kind: ef.kind, text: "event." + name, value: ef.read}, nil
 }
 
 // Entity helpers of the vocabulary (see celevent.EnvOptions).

@@ -70,8 +70,8 @@ func (c notCondition) ToSQL(paramNum int) (string, []any, int) {
 	return fmt.Sprintf("NOT (%s)", sql), args, next
 }
 
-// valueCondition is true when the field has one of values. values holds strings, bools or enum numbers,
-// following the kind of the field, and is never empty.
+// valueCondition is true when the field has one of values. values holds strings or bools, following the kind
+// of the field, and is never empty.
 type valueCondition struct {
 	field  *storedField
 	values []any
@@ -81,7 +81,7 @@ func (c valueCondition) ToMongo() map[string]any {
 	f := c.field
 
 	switch f.kind {
-	case kindString, kindEnum:
+	case kindString:
 		return mongoIn(f.mongo, withMissingZero(c.values))
 	case kindErrorCode0:
 		return mongoIn(f.mongo, c.values)
@@ -94,10 +94,10 @@ func (c valueCondition) ToMongo() map[string]any {
 	panic(fmt.Sprintf("celquery: no MongoDB form for field kind %d", f.kind))
 }
 
-// withMissingZero adds null to values that hold a proto3 zero value, because MongoDB can hold such a value or
+// withMissingZero adds null to values that hold an empty string, because MongoDB can hold an empty string or
 // no field at all.
 func withMissingZero(values []any) []any {
-	if slices.Contains(values, any("")) || slices.Contains(values, any(int32(0))) {
+	if slices.Contains(values, any("")) {
 		return append(slices.Clone(values), nil)
 	}
 
@@ -157,14 +157,6 @@ func (c valueCondition) ToSQL(paramNum int) (string, []any, int) {
 	switch f.kind {
 	case kindString:
 		return sqlIn(fmt.Sprintf("COALESCE(%s, '')", f.sql), c.values, paramNum)
-	case kindEnum:
-		// Compared as text, so a value that is not a number cannot fail the query.
-		values := make([]any, len(c.values))
-		for i, v := range c.values {
-			values[i] = fmt.Sprint(v)
-		}
-
-		return sqlIn(fmt.Sprintf("COALESCE(%s, '0')", f.sql), values, paramNum)
 	case kindBool:
 		return sqlIn(fmt.Sprintf("COALESCE(%s, 'false')", f.sql), []any{fmt.Sprint(c.values[0])}, paramNum)
 	case kindStatusBool:

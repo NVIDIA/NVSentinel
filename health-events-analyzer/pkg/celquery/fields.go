@@ -27,7 +27,6 @@ const (
 	kindString      fieldKind = iota // a proto3 string: a missing value reads as ""
 	kindBool                         // a proto3 bool of the health event: a missing value reads as false
 	kindStatusBool                   // a bool of the event status: a missing value reads as false
-	kindEnum                         // a proto3 enum, stored as its number: a missing value reads as 0
 	kindErrorCode0                   // the first error code: null when errorCode is missing or empty
 	kindEntityFirst                  // the first value of the entities of a type: null when there is none
 )
@@ -44,7 +43,6 @@ type storedField struct {
 	kind  fieldKind
 	mongo string // the MongoDB path
 	sql   string // the PostgreSQL expression, as text
-	enum  map[string]int32
 
 	entityType string // for kindEntityFirst
 }
@@ -74,37 +72,24 @@ func pgDualKey(camel, lower string) string {
 
 // Field names of the vocabulary that a filter can read.
 const (
-	fieldAgent              = "agent"
-	fieldCheckName          = "checkName"
-	fieldComponentClass     = "componentClass"
-	fieldNodeName           = "nodeName"
-	fieldIsFatal            = "isFatal"
-	fieldIsHealthy          = "isHealthy"
-	fieldRecommendedAction  = "recommendedAction"
-	fieldProcessingStrategy = "processingStrategy"
-	fieldErrorCode          = "errorCode"
+	fieldAgent     = "agent"
+	fieldCheckName = "checkName"
+	fieldNodeName  = "nodeName"
+	fieldIsFatal   = "isFatal"
+	fieldIsHealthy = "isHealthy"
+	fieldErrorCode = "errorCode"
 )
 
-// scalarFields are the fields of e that a filter can compare. The node of the event is the implicit scope of
-// every query, so it is not here.
+// scalarFields are the fields of e that a filter can compare: the fields that the default rules read. The node
+// of the event is the implicit scope of every query, so it is not here. A field joins the table when a rule needs
+// it, because a rule that reads a field keeps it in the vocabulary for good.
 var scalarFields = named(map[string]*storedField{
 	fieldAgent: {kind: kindString, mongo: "healthevent.agent", sql: pgKey(fieldAgent)},
 	fieldCheckName: {
 		kind: kindString, mongo: "healthevent.checkname", sql: pgDualKey(fieldCheckName, "checkname"),
 	},
-	fieldComponentClass: {
-		kind: kindString, mongo: "healthevent.componentclass", sql: pgDualKey(fieldComponentClass, "componentclass"),
-	},
 	fieldIsFatal:   {kind: kindBool, mongo: "healthevent.isfatal", sql: pgKey(fieldIsFatal)},
 	fieldIsHealthy: {kind: kindBool, mongo: "healthevent.ishealthy", sql: pgKey(fieldIsHealthy)},
-	fieldRecommendedAction: {
-		kind: kindEnum, mongo: "healthevent.recommendedaction", sql: pgKey(fieldRecommendedAction),
-		enum: protos.RecommendedAction_value,
-	},
-	fieldProcessingStrategy: {
-		kind: kindEnum, mongo: "healthevent.processingstrategy", sql: pgKey(fieldProcessingStrategy),
-		enum: protos.ProcessingStrategy_value,
-	},
 })
 
 // named sets the CEL name of each field to its key.
@@ -137,18 +122,11 @@ type eventField struct {
 }
 
 var eventFields = map[string]eventField{
-	fieldAgent:          {valString, func(ev *protos.HealthEvent) any { return ev.GetAgent() }},
-	fieldCheckName:      {valString, func(ev *protos.HealthEvent) any { return ev.GetCheckName() }},
-	fieldComponentClass: {valString, func(ev *protos.HealthEvent) any { return ev.GetComponentClass() }},
-	fieldNodeName:       {valString, func(ev *protos.HealthEvent) any { return ev.GetNodeName() }},
-	fieldIsFatal:        {valBool, func(ev *protos.HealthEvent) any { return ev.GetIsFatal() }},
-	fieldIsHealthy:      {valBool, func(ev *protos.HealthEvent) any { return ev.GetIsHealthy() }},
-	fieldRecommendedAction: {
-		valEnum, func(ev *protos.HealthEvent) any { return ev.GetRecommendedAction().String() },
-	},
-	fieldProcessingStrategy: {
-		valEnum, func(ev *protos.HealthEvent) any { return ev.GetProcessingStrategy().String() },
-	},
+	fieldAgent:     {valString, func(ev *protos.HealthEvent) any { return ev.GetAgent() }},
+	fieldCheckName: {valString, func(ev *protos.HealthEvent) any { return ev.GetCheckName() }},
+	fieldNodeName:  {valString, func(ev *protos.HealthEvent) any { return ev.GetNodeName() }},
+	fieldIsFatal:   {valBool, func(ev *protos.HealthEvent) any { return ev.GetIsFatal() }},
+	fieldIsHealthy: {valBool, func(ev *protos.HealthEvent) any { return ev.GetIsHealthy() }},
 }
 
 // entityValues returns the values of the entities of a type of the trigger, in event order.
