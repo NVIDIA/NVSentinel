@@ -68,3 +68,32 @@ gpu_power_brake_reasons_blank = Counter(
     "Number of GPU polls where DCGM clocks-event-reasons was missing or blank, so "
     "GpuPowerBrakeWatch could not be evaluated",
 )
+check_enabled = Gauge(
+    "gpu_health_monitor_check_enabled",
+    "Whether a check is enabled (1) or not (0), set at startup; reason is enabled, disabled or unsupported",
+    labelnames=["check", "reason"],
+)
+check_last_completed = Gauge(
+    "gpu_health_monitor_check_last_completed_timestamp_seconds",
+    "Unix timestamp of monitor startup or the last attempt of an enabled check, successful or not",
+    labelnames=["check"],
+)
+check_last_success = Gauge(
+    "gpu_health_monitor_check_last_success_timestamp_seconds",
+    "Unix timestamp of the last attempt of an enabled check that evaluated usable data for every GPU, 0 until then",
+    labelnames=["check"],
+)
+check_failures = Counter(
+    "gpu_health_monitor_check_failures",
+    "Number of attempts of an enabled check that did not evaluate usable data for every GPU",
+    labelnames=["check", "reason"],
+)
+dcgm_watch_enabled = Gauge(
+    "gpu_health_monitor_dcgm_watch_enabled",
+    "Whether a DCGM health watch is in the mask that the monitor sets (1) or not (0)",
+    labelnames=["watch"],
+)
+gpus_discovered = Gauge(
+    "gpu_health_monitor_gpus_discovered",
+    "Number of GPUs that DCGM reported at the last successful connection",
+)
