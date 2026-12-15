@@ -15,6 +15,8 @@
 package main
 
 import (
+	"flag"
+	"strings"
 	"testing"
 	"time"
 
@@ -41,14 +43,15 @@ func TestBuildChecksFromFlag_KernelOriginGetKernelFilter(t *testing.T) {
 
 	*kataEnabled = "false"
 	*checksList = fd.XIDErrorCheck + "," + fd.SXIDErrorCheck + "," + fd.GPUFallenOffCheck +
-		"," + fd.NICDriverErrorCheck
+		"," + fd.NICDriverErrorCheck + "," + fd.GPUStopChannelTimeoutCheck
 
 	checks, err := buildChecksFromFlag()
 	if err != nil {
 		t.Fatalf("buildChecksFromFlag: %v", err)
 	}
 
-	names := []string{fd.XIDErrorCheck, fd.SXIDErrorCheck, fd.GPUFallenOffCheck, fd.NICDriverErrorCheck}
+	names := []string{fd.XIDErrorCheck, fd.SXIDErrorCheck, fd.GPUFallenOffCheck, fd.NICDriverErrorCheck,
+		fd.GPUStopChannelTimeoutCheck}
 	for _, name := range names {
 		tags, ok := tagsOf(checks, name)
 		if !ok {
@@ -69,6 +72,19 @@ func TestBuildChecksFromFlag_KernelOriginGetKernelFilter(t *testing.T) {
 func TestKernelOriginChecks_IncludesNICDriverCheck(t *testing.T) {
 	if !kernelOriginChecks[fd.NICDriverErrorCheck] {
 		t.Fatalf("kernelOriginChecks must include %q", fd.NICDriverErrorCheck)
+	}
+}
+
+// TestChecksFlag_StopChannelTimeoutIsOptIn pins the default check list: the stop-channel
+// timeout check is new and reports events that existing deployments have never seen, so an
+// operator enables it.
+func TestChecksFlag_StopChannelTimeoutIsOptIn(t *testing.T) {
+	def := flag.Lookup("checks").DefValue
+
+	for c := range strings.SplitSeq(def, ",") {
+		if strings.TrimSpace(c) == fd.GPUStopChannelTimeoutCheck {
+			t.Fatalf("%q must not be enabled by default, got -checks default %q", fd.GPUStopChannelTimeoutCheck, def)
+		}
 	}
 }
 
