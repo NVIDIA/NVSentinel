@@ -20,19 +20,24 @@ package mocknvhv
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/reflection"
 	reflectionv1 "google.golang.org/grpc/reflection/grpc_reflection_v1"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/dynamicpb"
+	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/verdict"
 )
@@ -162,16 +167,22 @@ func readRequest(m *dynamicpb.Message) verdict.Request {
 
 	fields := m.Descriptor().Fields()
 	if fd := fields.ByName("xid_from"); fd != nil && m.Has(fd) {
-		v := m.Get(fd).Int()
-		r.XidFrom = &v
+		t := readTimestamp(m.Get(fd).Message())
+		r.XidFrom = &t
 	}
 
 	if fd := fields.ByName("xid_to"); fd != nil && m.Has(fd) {
-		v := m.Get(fd).Int()
-		r.XidTo = &v
+		t := readTimestamp(m.Get(fd).Message())
+		r.XidTo = &t
 	}
 
 	return r
+}
+
+func readTimestamp(m protoreflect.Message) time.Time {
+	f := m.Descriptor().Fields()
+
+	return time.Unix(m.Get(f.ByName("seconds")).Int(), m.Get(f.ByName("nanos")).Int())
 }
 
 // encode writes a verdict into a dynamic message of the served schema.
@@ -217,7 +228,39 @@ func encodeResult(md protoreflect.MessageDescriptor, r verdict.Result) protorefl
 		observed.Set(protoreflect.ValueOfString(k).MapKey(), protoreflect.ValueOfMessage(vm))
 	}
 
+	if r.XidEvents != nil {
+		observed.Set(protoreflect.ValueOfString("events").MapKey(),
+			protoreflect.ValueOfMessage(encodeEvents(valueDesc, r.XidEvents)))
+	}
+
 	return m
+}
+
+// encodeEvents writes Xid events as NVHV does: a Value list of JSON objects.
+// It goes through the wire format so a test schema with another value type
+// gets the same bytes.
+func encodeEvents(valueDesc protoreflect.MessageDescriptor, events []verdict.XidEvent) *dynamicpb.Message {
+	data, err := json.Marshal(events)
+	if err != nil {
+		panic(err)
+	}
+
+	v := &structpb.Value{}
+	if err := protojson.Unmarshal(data, v); err != nil {
+		panic(err)
+	}
+
+	raw, err := proto.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+
+	vm := dynamicpb.NewMessage(valueDesc)
+	if err := proto.Unmarshal(raw, vm); err != nil {
+		panic(err)
+	}
+
+	return vm
 }
 
 func enumValue(fd protoreflect.FieldDescriptor, name string) protoreflect.Value {
