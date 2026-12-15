@@ -176,7 +176,7 @@ status:
 
 fault-remediation manages the request as it manages every CR it creates today:
 
-- **One request for each tier, written once.** fault-remediation renders it from its template, as it renders a maintenance CR or an ExternalRemediationRequest, and never changes its `spec`. The name comes from the node and the record ID of the stored event that failed the tier before it, as maintenance CR names do, so a retry finds the existing request.
+- **One request for each tier, written once.** fault-remediation renders it from its template, as it renders a maintenance CR or an ExternalRemediationRequest, and never changes its `spec`. The name comes from the node and the record ID of the stored event that failed the tier before it, as maintenance CR names do, so a retry finds the existing request. In Kubernetes mode, the record ID is the UID of the NodeHealth object and the sequence number of the fault.
 - **The result is a condition.** lifecycle-manager sets `TierEventPublished` when it has published the event of the tier. fault-remediation reads it through `completeConditionType` and records it in its node annotation, as for any CR.
 - **The owner is the Node**, so deleting the Node deletes the request.
 - **The history of a fault is its requests.** Each carries a label with a hash of the fault's key, so `kubectl get escalationrequests -l nvsentinel.nvidia.com/fault=3f9c2e` lists its tiers in order. The fault's key is the quarantine key of the monitor's entry without the agent: its component class, check, entities and error code.
@@ -208,7 +208,7 @@ At both points where fault-remediation repeats the action today, it moves the fa
 
 fault-remediation compares the time the store recorded the event with the `lastTransitionTime` of the CR's condition. Both come from cluster services, not from the monitor's node. An event recorded less than 30 seconds after the transition counts as from during the repair, to absorb clock skew between the two.
 
-In database mode, deduplication marks a repeat within its suppression window, 3 minutes by default, as `STORE_AND_ANALYSE`, and fault-remediation does not see it. Escalation then waits for a later repeat. If the monitor reports the fault only once, the node stays quarantined, as when a monitor sends nothing after a repair. In Kubernetes mode, NodeHealth receives events before deduplication, so every repeat reaches fault-remediation.
+In database mode, deduplication marks a repeat within its suppression window, 3 minutes by default, as `STORE_AND_ANALYSE`, and fault-remediation does not see it. Escalation then waits for a later repeat. If the monitor reports the fault only once, the node stays quarantined, as when a monitor sends nothing after a repair. In Kubernetes mode, NodeHealth stores a repeat only when the fault changes or a consumer asks for a report again. So when the CR of a tier finishes, fault-remediation asks for a report again, and NodeHealth stores the next repeat of the fault.
 
 If a tier has no CR result, for example because a fault-remediation rule set stopped the action, fault-remediation does not escalate. It logs the fault and increments a metric.
 
@@ -289,7 +289,7 @@ Deleting a request is the one step that fault-remediation does not do for other 
 ### Changes in other components
 
 - **data-models** adds `escalationActions` to `HealthEvent`, and documents the two metadata keys in its comments.
-- **store-client** adds `escalationActions` to the fault of NodeHealth, so Kubernetes mode keeps the list.
+- **store-client** adds `escalationActions` and `escalationTier` to the fault of NodeHealth, so Kubernetes mode keeps the list. A new `escalationTier` counts as a change, so NodeHealth stores each tier event with a new sequence number, even when the tier repeats the action of the tier before it.
 - **platform-connectors**:
   - Override rules can set `escalationActions`.
   - Deduplication must not treat an escalated event of a deduplicated check, such as `SysLogsXIDError`, as a repeat of the monitor's event. Otherwise fault-quarantine never sees it. [#2697](https://github.com/NVIDIA/NVSentinel/issues/2697) adds `recommendedAction` and `customRecommendedAction` to the key.
