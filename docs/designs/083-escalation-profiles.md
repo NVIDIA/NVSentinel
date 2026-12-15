@@ -100,7 +100,7 @@ E, F and G answer every question. G is chosen because:
 
 Design G, with the ladder in the health event. Escalation is off by default.
 
-1. **The monitor proposes the ladder.** `HealthEvent` gets an optional list of action names, `escalationActions`. The event's `recommendedAction` stays the first tier, and the list holds the tiers after it.
+1. **The monitor proposes the ladder.** `HealthEvent` gets an optional list of action names, `escalationActions`, in order from the first tier. A monitor sets either `recommendedAction` for one action, or `escalationActions` for a ladder with `recommendedAction` set to the new value `USE_ESCALATION_LADDER`.
 2. **The operator can change it.** An override ([ADR-021](021-health-event-property-overrides.md)) can set or replace the list for a platform. fault-remediation drops each tier whose action has no `maintenance.actions` entry, because the platform does not support it.
 3. **A tier fails** when its CR fails, or when a new unhealthy event for the same fault arrives after its CR finished.
 4. **fault-remediation does not repeat the same action.** It creates an EscalationRequest for the next tier.
@@ -115,13 +115,19 @@ Design G, with the ladder in the health event. Escalation is off by default.
 ```protobuf
 message HealthEvent {
   // ...
-  // The actions to try, in order, after recommendedAction. Each entry is the
-  // name of a RecommendedAction value or of a custom action.
+  // The actions to try, in order, from the first tier. Each entry is the
+  // name of a RecommendedAction value or of a custom action. Set only when
+  // recommendedAction is USE_ESCALATION_LADDER.
   repeated string escalationActions = 19;
+}
+
+enum RecommendedAction {
+  // ...
+  USE_ESCALATION_LADDER = 28; // the actions are in escalationActions
 }
 ```
 
-For example, a monitor that reports an Xid with `recommendedAction: COMPONENT_RESET` and `escalationActions: [RESTART_BM, CONTACT_SUPPORT]` proposes a GPU reset, then a power cycle, then a support ticket.
+For example, a monitor that reports an Xid with `recommendedAction: USE_ESCALATION_LADDER` and `escalationActions: [COMPONENT_RESET, RESTART_BM, CONTACT_SUPPORT]` proposes a GPU reset, then a power cycle, then a support ticket.
 
 ```mermaid
 flowchart LR
@@ -134,6 +140,7 @@ flowchart LR
 - **Filtering.** fault-remediation drops an entry whose action has no `maintenance.actions` entry, except `CONTACT_SUPPORT`. The escalated event keeps the entities of the original fault, so it also drops a device tier that repairs a different kind of device than the tier before it. A full-node tier can follow any tier. Each drop is logged and counted in a metric.
 - **Attempts.** The attempt cap of an equivalence group does not apply to escalated tiers, so `COMPONENT_RESET` and `RESTART_BM`, both in `restart`, do not block each other.
 - **Overrides** set `escalationActions` with the same rules that set `recommendedAction` today.
+- **The first tier** is the first entry of the list. Components that read the action of an event read the first entry when `recommendedAction` is `USE_ESCALATION_LADDER`.
 
 fault-remediation reads the list once, from the event of the fault's first tier, and copies it into each EscalationRequest of the fault. Later tiers follow the copy, so a monitor event with a different list does not change an escalation that has started.
 
@@ -288,7 +295,7 @@ Deleting a request is the one step that fault-remediation does not do for other 
 
 ### Changes in other components
 
-- **data-models** adds `escalationActions` to `HealthEvent`, and documents the two metadata keys in its comments.
+- **data-models** adds `escalationActions` to `HealthEvent` and `USE_ESCALATION_LADDER` to `RecommendedAction`, and documents the two metadata keys in its comments.
 - **store-client** adds `escalationActions` and `escalationTier` to the fault of NodeHealth, so Kubernetes mode keeps the list. A new `escalationTier` counts as a change, so NodeHealth stores each tier event with a new sequence number, even when the tier repeats the action of the tier before it.
 - **platform-connectors**:
   - Override rules can set `escalationActions`.
