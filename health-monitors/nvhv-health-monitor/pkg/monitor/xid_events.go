@@ -62,13 +62,16 @@ type placedEvent struct {
 	event    *pb.HealthEvent
 }
 
-// xidEvents returns events in line order, so Xid 154 back to None clears only
-// faults logged before it. Positions are shared across checks and GPUs.
+// xidEvents returns the events of the Xid results in line order, so Xid 154
+// back to None clears only faults logged before it. Positions are shared across
+// checks and GPUs.
 func (m *Monitor) xidEvents(results []verdict.Result) []*pb.HealthEvent {
 	var placed []placedEvent
 
 	for _, r := range results {
-		placed = append(placed, m.placedEvents(r)...)
+		if r.Category == verdict.CategoryXid {
+			placed = append(placed, m.placedEvents(r)...)
+		}
 	}
 
 	slices.SortStableFunc(placed, func(a, b placedEvent) int { return cmp.Compare(a.position, b.position) })
@@ -266,19 +269,12 @@ func (m *Monitor) resetEvents(resets []gpureset.Reset) []*pb.HealthEvent {
 
 // xidGPU takes the UUID from NVHV, or from the metadata file if NVHV lacks it.
 func (m *Monitor) xidGPU(r verdict.Result, e verdict.XidEvent) gpuIdentity {
-	pci := e.PCIAddress
-	if pci == "" {
-		pci = r.ObservedStrings[observedPCI]
-	}
-
+	pci := cmp.Or(e.PCIAddress, r.ObservedStrings[observedPCI])
 	g := gpuIdentity{pci: gpumetadata.NormalizePCI(pci), uuid: r.ObservedStrings[observedGPU]}
 
 	if g.pci != "" {
 		if gpu, ok := m.cfg.Xid.Metadata.ByPCI(g.pci); ok && gpu.UUID != "" {
-			if g.uuid == "" {
-				g.uuid = gpu.UUID
-			}
-
+			g.uuid = cmp.Or(g.uuid, gpu.UUID)
 			g.resettable = g.uuid == gpu.UUID
 		}
 	}

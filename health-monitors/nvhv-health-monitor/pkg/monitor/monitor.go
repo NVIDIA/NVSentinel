@@ -415,14 +415,7 @@ func (m *Monitor) evaluate(ctx context.Context, seg segment) bool {
 
 	m.handleReachable(ctx)
 
-	xid, other := splitXid(v.Results)
-
-	checked := other
-	if m.cfg.Xid.Enabled {
-		checked = v.Results
-	}
-
-	if !m.handleVerdict(ctx, &verdict.Verdict{SchemaVersion: v.SchemaVersion, Results: checked}) {
+	if !m.handleVerdict(ctx, v) {
 		return false
 	}
 
@@ -438,7 +431,7 @@ func (m *Monitor) evaluate(ctx context.Context, seg segment) bool {
 			return false
 		}
 
-		if !m.publishXid(ctx, append(m.xidEvents(xid), m.resetEvents(seg.resets)...)) {
+		if !m.publishXid(ctx, append(m.xidEvents(v.Results), m.resetEvents(seg.resets)...)) {
 			return false
 		}
 	}
@@ -466,18 +459,6 @@ func (m *Monitor) publishXid(ctx context.Context, events []*pb.HealthEvent) bool
 	}
 
 	return true
-}
-
-func splitXid(results []verdict.Result) (xid, other []verdict.Result) {
-	for _, r := range results {
-		if r.Category == verdict.CategoryXid {
-			xid = append(xid, r)
-		} else {
-			other = append(other, r)
-		}
-	}
-
-	return xid, other
 }
 
 // handleReachable sends the healthy NVHVUnreachable event, once, after NVHV

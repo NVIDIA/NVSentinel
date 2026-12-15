@@ -79,13 +79,11 @@ func sampleVerdict() *verdict.Verdict {
 				RecoveryAction: &verdict.RecoveryAction{ToCode: "0x4"},
 			}, {
 				XidCode: 149, Message: "NVRM: Xid (PCI:0000:1b:00): 149, ...", Sequence: 5,
-				NVLink5: &verdict.NVLink5Detail{SubComponent: "NETIR", Fatal: true}, GPC: ptr(int64(0)), SM: ptr(int64(2)),
+				NVLink5: &verdict.NVLink5Detail{SubComponent: "NETIR", Fatal: true}, GPC: new(int64(0)), SM: new(int64(2)),
 			}},
 		}},
 	}
 }
-
-func ptr[T any](v T) *T { return &v }
 
 // Without google.protobuf.Value the Xid result reports an error, not empty events.
 func TestXidEventsNeedGoogleProtobufValue(t *testing.T) {

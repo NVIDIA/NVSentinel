@@ -89,7 +89,7 @@ func InitializeAll(params Params) (*Components, error) {
 	slog.Info("Event handling strategy configured", "processingStrategy", params.ProcessingStrategy,
 		"xidEnabled", params.XidEnabled, "xidProcessingStrategy", params.XidProcessingStrategy)
 
-	bootID, err := readBootID(boot.DefaultIDPath)
+	bootID, err := boot.ID(boot.DefaultIDPath)
 	if err != nil {
 		return nil, err
 	}
@@ -214,13 +214,3 @@ func parseStrategy(name, value string) (pb.ProcessingStrategy, error) {
 }
 
 const maxNVHVReply = 64 << 20
-
-// readBootID reads the boot ID, which tells a reboot from a restart.
-func readBootID(path string) (string, error) {
-	id, err := boot.ID(path)
-	if err != nil {
-		return "", fmt.Errorf("failed to read the boot ID: %w", err)
-	}
-
-	return id, nil
-}

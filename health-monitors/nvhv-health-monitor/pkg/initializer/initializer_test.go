@@ -15,8 +15,6 @@
 package initializer
 
 import (
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -60,21 +58,4 @@ func TestValidate(t *testing.T) {
 	ok.ProcessingStrategy = "NOT_A_STRATEGY"
 	_, _, err = validate(ok)
 	assert.ErrorContains(t, err, "unexpected processingStrategy value")
-}
-
-func TestReadBootID(t *testing.T) {
-	dir := t.TempDir()
-	idPath := filepath.Join(dir, "boot_id")
-
-	_, err := readBootID(idPath)
-	require.ErrorContains(t, err, "failed to read the boot ID")
-
-	require.NoError(t, os.WriteFile(idPath, []byte("\n"), 0o600))
-	_, err = readBootID(idPath)
-	require.ErrorContains(t, err, "empty", "an empty boot ID cannot tell a reboot from a restart")
-
-	require.NoError(t, os.WriteFile(idPath, []byte("b1\n"), 0o600))
-	id, err := readBootID(idPath)
-	require.NoError(t, err)
-	assert.Equal(t, "b1", id)
 }

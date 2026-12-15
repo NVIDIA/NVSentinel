@@ -193,7 +193,7 @@ func TestXid13Entities(t *testing.T) {
 	h := newHarness()
 
 	xid13 := xidLine(13, 1)
-	xid13.GPC, xid13.TPC, xid13.SM = ptr(int64(0)), ptr(int64(1)), ptr(int64(2))
+	xid13.GPC, xid13.TPC, xid13.SM = new(int64(0)), new(int64(1)), new(int64(2))
 
 	h.pollXid(xidResult("gpu_xid_13", verdict.Warning, xid13))
 
@@ -207,8 +207,6 @@ func TestXid13Entities(t *testing.T) {
 		{EntityType: "SM", EntityValue: "2"},
 	}, events[0].EntitiesImpacted)
 }
-
-func ptr[T any](v T) *T { return &v }
 
 // nvlinkLine is an Xid 149 line of GPU 1 that the driver marked Fatal or Nonfatal.
 func nvlinkLine(fatal bool, sequence int64) verdict.XidEvent {
@@ -409,6 +407,18 @@ func TestXidResultsTheMonitorCannotRead(t *testing.T) {
 	h.pollXid(xidPass)
 	assert.Equal(t, start.Add(15*time.Second), *h.requests[len(h.requests)-1].XidFrom,
 		"the window advances: reading it again would give the same answer")
+}
+
+func TestXidEventsSkipOtherChecks(t *testing.T) {
+	noEvents := metrics.XidProcessingErrors.WithLabelValues("node-1", metrics.ReasonInsufficientData)
+	before := testutil.ToFloat64(noEvents)
+
+	h := newHarness()
+	h.pollXid(result("row_remap", verdict.Critical, "GPU-1"))
+
+	require.Len(t, h.events(), 1)
+	assert.Equal(t, "NVHVRowRemap", h.events()[0].CheckName)
+	assert.InDelta(t, before, testutil.ToFloat64(noEvents), 0, "a non-Xid result is not an Xid result without events")
 }
 
 func TestXidDisabled(t *testing.T) {
