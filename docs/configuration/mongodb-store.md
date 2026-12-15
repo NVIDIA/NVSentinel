@@ -146,7 +146,9 @@ mongodb-store:
       tag: "1.23.0"
 ```
 
-Disabling the bundled chart removes its default values along with its templates, so `psmdb-operator.image.tag` is empty unless you set it. The [Percona versions](#percona-versions) consistency checks compare this value against the other declared versions, and skip silently when it is empty. The `validateDeployedCrVersion` init container is the only check that reads the deployed custom resource. Set `psmdb-operator.image.tag` to keep both checks active with an external operator.
+Disabling the bundled chart removes its default values along with its templates, so `psmdb-operator.image.tag` is empty unless you set it. The [Percona versions](#percona-versions) consistency checks compare this value against the other declared versions, and skip silently when it is empty. Set `psmdb-operator.image.tag` to keep those render-time checks active with an external operator.
+
+Setting the tag does not enable [the deployed-resource check](#checking-the-deployed-resource). That check is off by default. Set `mongodb-store.validateDeployedCrVersion: true` as well if you also want the deployed `PerconaServerMongoDB` resource checked against the tag.
 
 If you leave `bundlePerconaOperator` unset, `usePerconaOperator` alone controls the `psmdb-operator` dependency, so existing installations are unaffected.
 
@@ -154,15 +156,19 @@ Percona says ownership is unpredictable when two operators watch the same namesp
 
 To move an existing release from the bundled operator to an external one, follow these steps in order:
 
-1. Under Argo CD, annotate each Percona CRD in the cluster with `argocd.argoproj.io/sync-options: Prune=false`: `perconaservermongodbs.psmdb.percona.com`, `perconaservermongodbbackups.psmdb.percona.com`, `perconaservermongodbrestores.psmdb.percona.com` and `perconaservermongodbclustersyncs.psmdb.percona.com`.
-2. Set `psmdb-operator.replicaCount: 0`, with `bundlePerconaOperator` still `true`, and sync or apply the change. This scales down the bundled operator Deployment through the declared Helm value, so an automated sync cannot restart it. The CRDs, the `PerconaServerMongoDB` resource and the replica set keep running; only the operator stops reconciling them.
-3. Confirm the bundled operator stopped: wait until its Deployment has zero ready replicas.
-4. Install the external operator in the release namespace. Confirm it reconciles the `PerconaServerMongoDB` resource, for example through its logs or a rise in the resource's `status.observedGeneration`.
-5. Set `bundlePerconaOperator: false` and sync or apply the change.
+1. Under Argo CD, pause automated sync for the Application. This stops a sync from running between the steps below.
+2. Annotate each Percona CRD in the cluster with `argocd.argoproj.io/sync-options: Prune=false`: `perconaservermongodbs.psmdb.percona.com`, `perconaservermongodbbackups.psmdb.percona.com`, `perconaservermongodbrestores.psmdb.percona.com` and `perconaservermongodbclustersyncs.psmdb.percona.com`.
+3. Set `psmdb-operator.replicaCount: 0`, with `bundlePerconaOperator` still `true`, and sync or apply the change. This scales down the bundled operator Deployment through the declared Helm value, so an automated sync cannot restart it. The CRDs, the `PerconaServerMongoDB` resource and the replica set keep running; only the operator stops reconciling them.
+4. Confirm the bundled operator stopped: wait until its Deployment has zero ready replicas.
+5. Install the external operator in the release namespace. Confirm it reconciles the `PerconaServerMongoDB` resource, for example through its logs or a rise in the resource's `status.observedGeneration`.
+6. Confirm each Percona CRD still carries the `Prune=false` annotation from step 2. An OLM install, or a sync that uses the `Replace=true` sync option, replaces the CRD definition and drops the annotation. Reapply the annotation to any CRD that lost it.
+7. Set `bundlePerconaOperator: false`, resume automated sync, and sync or apply the change.
 
-The upgrade in step 5 deletes the bundled operator Deployment, which step 2 already scaled to zero, so no operator loses reconciliation at that point. The external operator from step 4 already owns the resource.
+The upgrade in step 7 deletes the bundled operator Deployment, which step 3 already scaled to zero, so no operator loses reconciliation at that point. The external operator from step 5 already owns the resource.
 
-Step 1 applies only under Argo CD. Native Helm does not prune CRDs on `helm upgrade`. Under Argo CD, the rendered manifest stops including the CRDs once `bundlePerconaOperator` is `false`, so a sync with pruning enabled deletes them, which deletes the `PerconaServerMongoDB` resource with them. Argo CD reads the `Prune=false` annotation from the live CRD once the CRD leaves the rendered manifest, so annotating the CRD before that sync protects it from every later prune-enabled sync, not only the next one. Disabling pruning for a single sync does not give this protection, because the CRD stays tracked by the Application and a later sync with pruning enabled can still delete it. Annotate the CRDs before step 2, because an automated sync between step 2 and step 5 must not prune them either.
+Step 2 applies only under Argo CD. Native Helm does not prune CRDs on `helm upgrade`. Under Argo CD, the rendered manifest stops including the CRDs once `bundlePerconaOperator` is `false`, so a sync with pruning enabled deletes them, which deletes the `PerconaServerMongoDB` resource with them. Argo CD reads the `Prune=false` annotation from the live CRD once the CRD leaves the rendered manifest, so annotating the CRD before that sync protects it from every later prune-enabled sync, not only the next one. Disabling pruning for a single sync does not give this protection, because the CRD stays tracked by the Application and a later sync with pruning enabled can still delete it. Pausing automated sync at step 1, and checking the annotation again at step 6, close the window where an external installer or a sync replaces the CRD and removes that protection.
+
+After step 7, the Application shows the retained CRDs as `OutOfSync`, because the rendered manifest no longer declares them. Do not remove the `Prune=false` annotation to clear this. Instead, add the `argocd.argoproj.io/compare-options: IgnoreExtraneous` annotation to each retained CRD, so Argo CD excludes it from the diff while it keeps the `Prune=false` protection.
 
 ### Percona versions
 

@@ -15,8 +15,11 @@
 suite: bundlePerconaOperator type validation
 templates:
   - templates/configmap.yaml
+  - charts/psmdb-operator/templates/deployment.yaml
+  - charts/psmdb-db/templates/cluster.yaml
 tests:
   - it: renders when bundlePerconaOperator is left unset
+    template: templates/configmap.yaml
     set:
       useBitnami: false
       usePerconaOperator: true
@@ -25,6 +28,7 @@ tests:
           count: 1
 
   - it: renders when bundlePerconaOperator is a boolean false
+    template: templates/configmap.yaml
     set:
       useBitnami: false
       usePerconaOperator: true
@@ -34,6 +38,7 @@ tests:
           count: 1
 
   - it: renders when bundlePerconaOperator is a boolean true
+    template: templates/configmap.yaml
     set:
       useBitnami: false
       usePerconaOperator: true
@@ -47,6 +52,7 @@ tests:
   # would deploy the bundled operator next to an externally managed one
   # instead of failing the render.
   - it: refuses a quoted string bundlePerconaOperator
+    template: templates/configmap.yaml
     set:
       useBitnami: false
       usePerconaOperator: true
@@ -59,6 +65,7 @@ tests:
   # dependency condition, so this pairing would deploy the operator with no
   # PerconaServerMongoDB resource for it to manage.
   - it: refuses bundlePerconaOperator true when usePerconaOperator is false
+    template: templates/configmap.yaml
     set:
       useBitnami: true
       usePerconaOperator: false
@@ -66,3 +73,56 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "bundlePerconaOperator is true but usePerconaOperator is false"
+
+  # These assert on the chart dependency condition itself (Chart.yaml), not
+  # on the render-time validation above. They catch a reverted
+  # psmdb-operator condition, or bundlePerconaOperator added to the
+  # psmdb-db condition by mistake.
+  - it: deploys the operator and the PerconaServerMongoDB when bundlePerconaOperator is left unset
+    template: charts/psmdb-operator/templates/deployment.yaml
+    set:
+      useBitnami: false
+      usePerconaOperator: true
+    asserts:
+      - hasDocuments:
+          count: 1
+
+  - it: still deploys the PerconaServerMongoDB when bundlePerconaOperator is false
+    template: charts/psmdb-db/templates/cluster.yaml
+    set:
+      useBitnami: false
+      usePerconaOperator: true
+      bundlePerconaOperator: false
+    asserts:
+      - hasDocuments:
+          count: 1
+
+  # A disabled dependency condition drops its templates from the render
+  # entirely, so hasDocuments can't select this template to assert count: 0
+  # against it. documentSelector with skipEmptyTemplates lets the Deployment
+  # template be skipped instead of erroring, so containsDocument can assert
+  # on whatever is actually selected across the suite's templates.
+  - it: omits the operator when bundlePerconaOperator is false
+    set:
+      useBitnami: false
+      usePerconaOperator: true
+      bundlePerconaOperator: false
+    documentSelector:
+      path: kind
+      value: Deployment
+      skipEmptyTemplates: true
+    asserts:
+      - containsDocument:
+          kind: Deployment
+          apiVersion: apps/v1
+        not: true
+
+  - it: deploys the operator when bundlePerconaOperator is true
+    template: charts/psmdb-operator/templates/deployment.yaml
+    set:
+      useBitnami: false
+      usePerconaOperator: true
+      bundlePerconaOperator: true
+    asserts:
+      - hasDocuments:
+          count: 1
