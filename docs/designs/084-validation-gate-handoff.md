@@ -85,19 +85,11 @@ Test a single Helm upgrade with A running and zero retries. Start the new FQ Pod
 
 ### Downgrades
 
-The init container cannot stop an already running FQ from handing a recovery to an older LM. A direct rolling rollback across this protocol boundary is unsupported. Use a maintenance window because stopping FQ delays new quarantines.
-
-1. Keep both compatible controllers running until pending handoffs and associated validations finish and LM releases their label snapshots.
-2. Scale FQ to zero, prevent automatic reconciliation from restarting it and wait for all FQ Pods to exit. Recheck all affected Nodes for pending markers, unfinished handoffs and retained snapshots. If any remain or the check fails, keep the compatible LM, restart the compatible FQ and defer the downgrade.
-3. Only then roll back to a release with the older FQ and LM. Never restart the newer FQ alongside the older LM.
-
-Test a recovery arriving between the first check and FQ shutdown. The second check must catch the pending handoff before any older LM starts.
+Rolling downgrades across this protocol boundary are unsupported: older controllers can discard the original label values. Let all affected quarantines, handoffs and validation sessions finish with compatible controllers. Stop FQ and keep it stopped while rechecking every affected Node. Do not start an older LM or FQ unless the check confirms that no active quarantine, pending handoff, validation session, label baseline or snapshot remains.
 
 ### Migration and recovery checks
 
 **Label ownership.** No second label list is needed. For in-flight quarantines that lack a recorded baseline, do not infer ownership from a matching value. Preserve the label for operator review. Use dedicated keys because an identical rewrite by another controller is indistinguishable from the original write.
-
-**Accidental rollback during handoff.** An older FQ may leave `quarantineHealthEvent` behind and an older LM may not release the label snapshot. Restore the compatible LM first, then the compatible FQ, and verify that they reconcile the pending request. Keep the node isolated if recovery or label ownership is uncertain.
 
 With A running and zero retries, compare active quarantine, a valid pending handoff, and a same-device recurrence that invalidates it. Only the pending handoff should avoid a quarantine-induced failure under the default criteria. Verify delayed registration with one healthy event, restart, no-validation recovery and unchanged NodeHealth behavior.
 
