@@ -73,6 +73,7 @@ spec:
       {{- end }}
       labels:
         {{- include "syslog-health-monitor.selectorLabels" $root | nindent 8 }}
+        nvsentinel.nvidia.com/managed: "true"
         nvsentinel.dgxc.nvidia.com/kata: {{ $kataLabel | quote }}
     spec:
       {{- with $root.Values.global.imagePullSecrets }}

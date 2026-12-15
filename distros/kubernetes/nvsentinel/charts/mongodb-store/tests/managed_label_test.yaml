@@ -1,0 +1,114 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+suite: MongoDB pods carry the label the metrics-access policy selects
+# The umbrella chart's metrics-access NetworkPolicy selects pods by
+# nvsentinel.nvidia.com/managed. These pods come from vendored charts, so the
+# label is set through their values rather than a shared template.
+#
+# The Percona cases check the PerconaServerMongoDB resource, not the pods: the
+# operator builds those. It copies a replica set's labels onto its pods only
+# for keys its own labels lack, which is why the key is chart-owned rather
+# than app.kubernetes.io/part-of (the operator sets that to
+# percona-server-mongodb).
+templates:
+  - charts/mongodb/templates/replicaset/statefulset.yaml
+  - charts/mongodb/templates/arbiter/statefulset.yaml
+  - charts/mongodb/templates/hidden/statefulset.yaml
+  - charts/psmdb-db/templates/cluster.yaml
+  - charts/psmdb-operator/templates/deployment.yaml
+release:
+  name: nvsentinel
+  namespace: nvsentinel
+tests:
+  - it: labels the Bitnami MongoDB pods
+    template: charts/mongodb/templates/replicaset/statefulset.yaml
+    set:
+      useBitnami: true
+      usePerconaOperator: false
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels["nvsentinel.nvidia.com/managed"]
+          value: "true"
+
+  - it: keeps the managed label out of the Bitnami StatefulSet selector, which is immutable
+    template: charts/mongodb/templates/replicaset/statefulset.yaml
+    set:
+      useBitnami: true
+      usePerconaOperator: false
+    asserts:
+      - notExists:
+          path: spec.selector.matchLabels["nvsentinel.nvidia.com/managed"]
+
+  - it: labels the Percona replica set pods
+    template: charts/psmdb-db/templates/cluster.yaml
+    set:
+      useBitnami: false
+      usePerconaOperator: true
+    asserts:
+      - equal:
+          path: spec.replsets[0].labels["nvsentinel.nvidia.com/managed"]
+          value: "true"
+
+  - it: labels the Percona arbiter, hidden and non-voting members, so enabling one keeps it in the policy
+    template: charts/psmdb-db/templates/cluster.yaml
+    set:
+      useBitnami: false
+      usePerconaOperator: true
+    asserts:
+      - equal:
+          path: spec.replsets[0].arbiter.labels["nvsentinel.nvidia.com/managed"]
+          value: "true"
+      - equal:
+          path: spec.replsets[0].hidden.labels["nvsentinel.nvidia.com/managed"]
+          value: "true"
+      - equal:
+          path: spec.replsets[0].nonvoting.labels["nvsentinel.nvidia.com/managed"]
+          value: "true"
+
+  - it: labels the Percona operator pod
+    template: charts/psmdb-operator/templates/deployment.yaml
+    set:
+      useBitnami: false
+      usePerconaOperator: true
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels["nvsentinel.nvidia.com/managed"]
+          value: "true"
+
+  - it: labels the Bitnami arbiter pod when the arbiter is enabled
+    template: charts/mongodb/templates/arbiter/statefulset.yaml
+    set:
+      useBitnami: true
+      usePerconaOperator: false
+      mongodb.arbiter.enabled: true
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels["nvsentinel.nvidia.com/managed"]
+          value: "true"
+      - notExists:
+          path: spec.selector.matchLabels["nvsentinel.nvidia.com/managed"]
+
+  - it: labels the Bitnami hidden member pods when hidden members are enabled
+    template: charts/mongodb/templates/hidden/statefulset.yaml
+    set:
+      useBitnami: true
+      usePerconaOperator: false
+      mongodb.hidden.enabled: true
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels["nvsentinel.nvidia.com/managed"]
+          value: "true"
+      - notExists:
+          path: spec.selector.matchLabels["nvsentinel.nvidia.com/managed"]

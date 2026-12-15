@@ -1,0 +1,319 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+suite: metrics-access network policy selects the chart's pods by label
+# metrics-access selects pods by nvsentinel.nvidia.com/managed. A workload whose
+# pod template lacks that label is silently left out of the policy, so every
+# workload template is listed here. Add new workloads to both lists.
+release:
+  name: nvsentinel
+  namespace: nvsentinel
+templates:
+  - templates/networkpolicy.yaml
+  # Templates the workloads include for their config checksums.
+  - charts/gpu-health-monitor/templates/configmap.yaml
+  - charts/syslog-health-monitor/templates/configmap.yaml
+  - charts/csp-health-monitor/templates/configmap.yaml
+  - charts/event-exporter/templates/configmap.yaml
+  - charts/fault-quarantine/templates/configmap.yaml
+  - charts/fault-remediation/templates/configmap.yaml
+  - charts/health-events-analyzer/templates/configmap.yaml
+  - charts/incluster-file-server/templates/configmap-nginx.yaml
+  - charts/janitor/templates/configmap.yaml
+  - charts/kubernetes-object-monitor/templates/configmap.yaml
+  - charts/lifecycle-manager/templates/configmap-templates.yaml
+  - charts/lifecycle-manager/templates/configmap.yaml
+  - charts/node-drainer/templates/configmap.yaml
+  - charts/nvcre-certification-monitor/templates/configmap.yaml
+  - charts/preflight/templates/configmap.yaml
+  - charts/slurm-drain-monitor/templates/configmap.yaml
+  - templates/configmap.yaml
+  - templates/platform-connector-deployment-configmap.yaml
+  - charts/csp-health-monitor/templates/deployment.yaml
+  - charts/event-exporter/templates/deployment.yaml
+  - charts/fault-quarantine/templates/deployment.yaml
+  - charts/fault-remediation/templates/deployment.yaml
+  - charts/gpu-health-monitor/templates/daemonset-dcgm-4.x.yaml
+  - charts/health-events-analyzer/templates/deployment.yaml
+  - charts/incluster-file-server/templates/deployment.yaml
+  - charts/janitor-provider/templates/deployment.yaml
+  - charts/janitor/templates/deployment.yaml
+  - charts/kubernetes-object-monitor/templates/deployment.yaml
+  - charts/labeler/templates/deployment.yaml
+  - charts/labeler/templates/nvidia-labeler-deployment.yaml
+  - charts/lifecycle-manager/templates/deployment.yaml
+  - charts/metadata-collector/templates/daemonset.yaml
+  - charts/metadata-collector/templates/pod-device-mapper-daemonset.yaml
+  - charts/nic-health-monitor/templates/daemonset.yaml
+  - charts/nvhv-health-monitor/templates/daemonset.yaml
+  - charts/node-drainer/templates/deployment.yaml
+  - charts/nvcre-certification-monitor/templates/deployment.yaml
+  - charts/preflight/templates/deployment.yaml
+  - charts/preflight/templates/image-cache-daemonset.yaml
+  - charts/slurm-drain-monitor/templates/deployment.yaml
+  - templates/daemonset.yaml
+  - templates/platform-connector-deployment-deployment.yaml
+  - charts/syslog-health-monitor/templates/daemonset-kata.yaml
+  - charts/syslog-health-monitor/templates/daemonset-regular.yaml
+set:
+  networkPolicy.enabled: true
+  global.gpuHealthMonitor.enabled: true
+  global.healthEventsAnalyzer.enabled: true
+  global.faultQuarantine.enabled: true
+  global.nodeDrainer.enabled: true
+  global.faultRemediation.enabled: true
+  global.janitor.enabled: true
+  global.lifecycleManager.enabled: true
+  global.janitorProvider.enabled: true
+  global.cspHealthMonitor.enabled: true
+  global.syslogHealthMonitor.enabled: true
+  global.labeler.enabled: true
+  global.metadataCollector.enabled: true
+  global.inclusterFileServer.enabled: true
+  global.kubernetesObjectMonitor.enabled: true
+  global.nvcreCertificationMonitor.enabled: true
+  global.eventExporter.enabled: true
+  global.preflight.enabled: true
+  global.slurmDrainMonitor.enabled: true
+  global.nicHealthMonitor.enabled: true
+  global.nvhvHealthMonitor.enabled: true
+  # The NVHV image has no default; the chart refuses to render without one.
+  nvhv-health-monitor.nvhv.image.repository: registry.example/nvhv
+  nvhv-health-monitor.nvhv.image.tag: v1
+  preflight.imageCache.enabled: true
+  platformConnector.deployment.enabled: true
+tests:
+  - it: selects pods by the chart-owned managed label instead of the whole namespace
+    template: templates/networkpolicy.yaml
+    documentSelector:
+      path: metadata.name
+      value: metrics-access
+    asserts:
+      - equal:
+          path: spec.podSelector.matchLabels
+          value:
+            nvsentinel.nvidia.com/managed: "true"
+      - equal:
+          path: spec.podSelector.matchExpressions
+          value:
+            - key: app.kubernetes.io/name
+              operator: NotIn
+              values:
+                - incluster-file-server
+            - key: jobset.sigs.k8s.io/jobset-name
+              operator: DoesNotExist
+
+  - it: keeps this release's pods that predate the managed label under the same restriction during an upgrade
+    template: templates/networkpolicy.yaml
+    documentSelector:
+      path: metadata.name
+      value: metrics-access-upgrade
+    asserts:
+      - equal:
+          path: spec.podSelector.matchLabels
+          value:
+            app.kubernetes.io/instance: nvsentinel
+      - equal:
+          path: spec.podSelector.matchExpressions
+          value:
+            - key: nvsentinel.nvidia.com/managed
+              operator: DoesNotExist
+            - key: app.kubernetes.io/name
+              operator: NotIn
+              values:
+                - incluster-file-server
+            - key: jobset.sigs.k8s.io/jobset-name
+              operator: DoesNotExist
+
+  - it: gives both policies the same metrics-only ingress
+    template: templates/networkpolicy.yaml
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Ingress
+      - equal:
+          path: spec.ingress
+          value:
+            - ports:
+                - protocol: TCP
+                  port: 2112
+                - protocol: TCP
+                  port: 9216
+                - protocol: TCP
+                  port: 9001
+                - protocol: TCP
+                  port: 9002
+
+  - it: renders neither policy when the network policy is disabled
+    template: templates/networkpolicy.yaml
+    set:
+      networkPolicy.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: labels the pods of every Deployment with the managed label
+    templates:
+      - charts/csp-health-monitor/templates/deployment.yaml
+      - charts/event-exporter/templates/deployment.yaml
+      - charts/fault-quarantine/templates/deployment.yaml
+      - charts/fault-remediation/templates/deployment.yaml
+      - charts/health-events-analyzer/templates/deployment.yaml
+      - charts/incluster-file-server/templates/deployment.yaml
+      - charts/janitor-provider/templates/deployment.yaml
+      - charts/janitor/templates/deployment.yaml
+      - charts/kubernetes-object-monitor/templates/deployment.yaml
+      - charts/labeler/templates/deployment.yaml
+      - charts/labeler/templates/nvidia-labeler-deployment.yaml
+      - charts/lifecycle-manager/templates/deployment.yaml
+      - charts/node-drainer/templates/deployment.yaml
+      - charts/nvcre-certification-monitor/templates/deployment.yaml
+      - charts/preflight/templates/deployment.yaml
+      - charts/slurm-drain-monitor/templates/deployment.yaml
+      - templates/platform-connector-deployment-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+      matchMany: true
+      skipEmptyTemplates: true
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels["nvsentinel.nvidia.com/managed"]
+          value: "true"
+
+  - it: keeps the managed label out of every Deployment selector, which is immutable
+    templates:
+      - charts/csp-health-monitor/templates/deployment.yaml
+      - charts/event-exporter/templates/deployment.yaml
+      - charts/fault-quarantine/templates/deployment.yaml
+      - charts/fault-remediation/templates/deployment.yaml
+      - charts/health-events-analyzer/templates/deployment.yaml
+      - charts/incluster-file-server/templates/deployment.yaml
+      - charts/janitor-provider/templates/deployment.yaml
+      - charts/janitor/templates/deployment.yaml
+      - charts/kubernetes-object-monitor/templates/deployment.yaml
+      - charts/labeler/templates/deployment.yaml
+      - charts/labeler/templates/nvidia-labeler-deployment.yaml
+      - charts/lifecycle-manager/templates/deployment.yaml
+      - charts/node-drainer/templates/deployment.yaml
+      - charts/nvcre-certification-monitor/templates/deployment.yaml
+      - charts/preflight/templates/deployment.yaml
+      - charts/slurm-drain-monitor/templates/deployment.yaml
+      - templates/platform-connector-deployment-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+      matchMany: true
+      skipEmptyTemplates: true
+    asserts:
+      - notExists:
+          path: spec.selector.matchLabels["nvsentinel.nvidia.com/managed"]
+
+  - it: labels the pods of every DaemonSet with the managed label
+    templates:
+      - charts/gpu-health-monitor/templates/daemonset-dcgm-4.x.yaml
+      - charts/metadata-collector/templates/daemonset.yaml
+      - charts/metadata-collector/templates/pod-device-mapper-daemonset.yaml
+      - charts/nic-health-monitor/templates/daemonset.yaml
+      - charts/nvhv-health-monitor/templates/daemonset.yaml
+      - charts/preflight/templates/image-cache-daemonset.yaml
+      - templates/daemonset.yaml
+      - charts/syslog-health-monitor/templates/daemonset-kata.yaml
+      - charts/syslog-health-monitor/templates/daemonset-regular.yaml
+    documentSelector:
+      path: kind
+      value: DaemonSet
+      matchMany: true
+      skipEmptyTemplates: true
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels["nvsentinel.nvidia.com/managed"]
+          value: "true"
+
+  - it: keeps the managed label out of every DaemonSet selector, which is immutable
+    templates:
+      - charts/gpu-health-monitor/templates/daemonset-dcgm-4.x.yaml
+      - charts/metadata-collector/templates/daemonset.yaml
+      - charts/metadata-collector/templates/pod-device-mapper-daemonset.yaml
+      - charts/nic-health-monitor/templates/daemonset.yaml
+      - charts/nvhv-health-monitor/templates/daemonset.yaml
+      - charts/preflight/templates/image-cache-daemonset.yaml
+      - templates/daemonset.yaml
+      - charts/syslog-health-monitor/templates/daemonset-kata.yaml
+      - charts/syslog-health-monitor/templates/daemonset-regular.yaml
+    documentSelector:
+      path: kind
+      value: DaemonSet
+      matchMany: true
+      skipEmptyTemplates: true
+    asserts:
+      - notExists:
+          path: spec.selector.matchLabels["nvsentinel.nvidia.com/managed"]
+
+  - it: labels the PostgreSQL pods through the vendored chart's commonLabels
+    templates:
+      - charts/postgresql/templates/primary/statefulset.yaml
+      - charts/postgresql/templates/primary/configmap.yaml
+      - charts/postgresql/templates/primary/extended-configmap.yaml
+    set:
+      postgresql.enabled: true
+    documentSelector:
+      path: kind
+      value: StatefulSet
+      matchMany: true
+      skipEmptyTemplates: true
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels["nvsentinel.nvidia.com/managed"]
+          value: "true"
+      - notExists:
+          path: spec.selector.matchLabels["nvsentinel.nvidia.com/managed"]
+
+  - it: keeps managed "true" when podLabels sets the same key, renders it once, and leaves part-of to the user
+    templates:
+      - charts/kubernetes-object-monitor/templates/deployment.yaml
+      - charts/labeler/templates/deployment.yaml
+      - charts/labeler/templates/nvidia-labeler-deployment.yaml
+      - charts/nvcre-certification-monitor/templates/deployment.yaml
+    set:
+      kubernetes-object-monitor.podLabels:
+        nvsentinel.nvidia.com/managed: "false"
+        app.kubernetes.io/part-of: platform
+        team: gpu-infra
+      labeler.podLabels:
+        nvsentinel.nvidia.com/managed: "false"
+        app.kubernetes.io/part-of: platform
+        team: gpu-infra
+      nvcre-certification-monitor.podLabels:
+        nvsentinel.nvidia.com/managed: "false"
+        app.kubernetes.io/part-of: platform
+        team: gpu-infra
+    documentSelector:
+      path: kind
+      value: Deployment
+      matchMany: true
+      skipEmptyTemplates: true
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels["nvsentinel.nvidia.com/managed"]
+          value: "true"
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/part-of"]
+          value: platform
+      - equal:
+          path: spec.template.metadata.labels.team
+          value: gpu-infra

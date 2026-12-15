@@ -39,6 +39,7 @@ spec:
         {{- end }}
       labels:
         {{- include "preflight.imageCacheSelectorLabels" . | nindent 8 }}
+        nvsentinel.nvidia.com/managed: "true"
     spec:
       {{- with ($global.imagePullSecrets | default .Values.imagePullSecrets) }}
       imagePullSecrets:
