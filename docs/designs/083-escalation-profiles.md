@@ -307,7 +307,7 @@ Deleting a request is the one step that fault-remediation does not do for other 
 
 ### Backwards compatibility
 
-Escalation is off by default, and a fault without `escalationActions` is repaired as it is today. The new field, the CRD, the metadata keys and the metrics are additive. A component that does not know the field ignores it, so the fault is repaired as it is today. The chart releases the core components together. A monitor sets the field only after the core supports it, and an operator turns escalation on after the upgrade.
+Escalation is off by default, and a fault without `escalationActions` is repaired as it is today. The new field, the CRD, the metadata keys and the metrics are additive. A component that does not know the field ignores it, so the fault is repaired as it is today. The chart releases the core components together. A monitor sets the field only after the core supports it, and an operator turns escalation on after the upgrade. A later release can deprecate `recommendedAction` in favour of `escalationActions`.
 
 ## Rationale
 
