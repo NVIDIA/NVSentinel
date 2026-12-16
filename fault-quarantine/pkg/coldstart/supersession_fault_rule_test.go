@@ -193,6 +193,38 @@ func TestColdStartReplay_MatchesLiveReplay(t *testing.T) {
 			wantKeys: append(gpu("0", "P0", "A", ""), gpu("1", "P1", "B", "")...),
 		},
 		{
+			name: "replacements of a stored two-GPU fault each fault and recover after a restart",
+			events: []event{
+				{entities: []any{impactedEntity("A"), impactedEntity("B")}, errorCodes: []any{"48"}},
+				{entities: []any{impactedEntity("A")}, errorCodes: []any{"48"}},
+				{healthy: true, entities: []any{impactedEntity("A")}, errorCodes: []any{"48"}},
+				{entities: []any{impactedEntity("B")}, errorCodes: []any{"48"}},
+				{healthy: true, entities: []any{impactedEntity("B")}, errorCodes: []any{"48"}},
+			},
+			appliedBeforeRestart: 1,
+		},
+		{
+			name: "replacement of a stored two-GPU fault recovers after a restart and the other GPU stays",
+			events: []event{
+				{entities: []any{impactedEntity("A"), impactedEntity("B")}, errorCodes: []any{"48"}},
+				{entities: []any{impactedEntity("A")}, errorCodes: []any{"48"}},
+				{healthy: true, entities: []any{impactedEntity("A")}, errorCodes: []any{"48"}},
+			},
+			appliedBeforeRestart: 1,
+			wantKeys:             []string{"GPU:B:48"},
+		},
+		{
+			name: "recovered replacement does not release a key that a later fault holds",
+			events: []event{
+				{entities: []any{impactedEntity("A"), impactedEntity("B")}, errorCodes: []any{"48"}},
+				{entities: []any{impactedEntity("A")}, errorCodes: []any{"48"}},
+				{healthy: true, entities: []any{impactedEntity("A")}, errorCodes: []any{"48"}},
+				{entities: []any{impactedEntity("A"), impactedEntity("C")}, errorCodes: []any{"48"}},
+			},
+			appliedBeforeRestart: 1,
+			wantKeys:             []string{"GPU:A:48", "GPU:B:48", "GPU:C:48"},
+		},
+		{
 			name: "fault that names two GPUs clears through a recovery that names both",
 			events: []event{
 				{entities: append(gpuEntities("0", "P0", "A"), gpuEntities("1", "P1", "B")...)},
@@ -359,6 +391,7 @@ func TestColdStartReplay_MatchesLiveReplay(t *testing.T) {
 					}
 
 					if healthyPass {
+						TakeOverReleasedEffects(ctx, cold, parsed.HealthEvent)
 						cold.RemoveEventFiltered(parsed.HealthEvent, keep)
 					} else {
 						cold.AddOrUpdateEventFiltered(parsed.HealthEvent, keep)
