@@ -9273,3 +9273,85 @@ func TestE2E_StaleRecoveryAfterIndexShift_KeepsNodeCordoned(t *testing.T) {
 		return err == nil && !node.Spec.Unschedulable && node.Annotations[common.QuarantineHealthEventAnnotationKey] == ""
 	}, eventuallyTimeout, eventuallyPollInterval, "node should be uncordoned after GPU 2 recovers")
 }
+
+// TestE2E_HealthyEventWithExtraEntities (#2698): a healthy event that names every entity of the fault, and
+// more, clears the fault and uncordons the node.
+func TestE2E_HealthyEventWithExtraEntities(t *testing.T) {
+	e := func(typ, val string) *protos.Entity { return &protos.Entity{EntityType: typ, EntityValue: val} }
+
+	tests := []struct {
+		name    string
+		check   string
+		fault   []*protos.Entity
+		healthy []*protos.Entity
+	}{
+		{
+			// syslog-health-monitor: XID 154 back to None after an earlier XID 13 on the same GPU.
+			name:  "xid154 recovery after xid13",
+			check: "SysLogsXIDError",
+			fault: []*protos.Entity{e("PCI", "0000:18:00"), e("GPU_UUID", "GPU-A")},
+			healthy: []*protos.Entity{
+				e("PCI", "0000:18:00"), e("GPU_UUID", "GPU-A"), e("GPC", "0"), e("TPC", "1"), e("SM", "0"),
+			},
+		},
+		{
+			// gpu-health-monitor: fault published before the identity was known, recovery after a restart.
+			name:    "gpu recovery after restart",
+			check:   "GpuNvlinkWatch",
+			fault:   []*protos.Entity{e("GPU", "0")},
+			healthy: []*protos.Entity{e("GPU", "0"), e("PCI", "0000:18:00"), e("GPU_UUID", "GPU-A")},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(e2eTestContext, 30*time.Second)
+			defer cancel()
+
+			nodeName := "e2e-superset-" + generateShortTestID()
+			createE2ETestNode(ctx, t, nodeName, nil, nil, nil, false)
+			defer func() {
+				_ = e2eTestClient.CoreV1().Nodes().Delete(ctx, nodeName, metav1.DeleteOptions{})
+			}()
+
+			tomlConfig := config.TomlConfig{
+				LabelPrefix: "k8s.nvidia.com/",
+				RuleSets: []config.QuarantineRuleSet{{
+					Enabled:  true,
+					Name:     "repro",
+					Version:  "1",
+					Priority: 10,
+					Match: config.Match{Any: []config.Rule{{
+						Kind:       "HealthEvent",
+						Expression: "event.checkName == '" + tt.check + "' && event.isFatal == true",
+					}}},
+					Cordon: config.Cordon{ShouldCordon: true},
+				}},
+			}
+
+			_, mockWatcher, _, _ := setupE2EReconciler(t, ctx, tomlConfig, nil)
+
+			send := func(healthy bool, entities []*protos.Entity) {
+				mockWatcher.EventsChan <- &TestEvent{Data: createHealthEventBSON(
+					generateTestID(), nodeName, tt.check, healthy, !healthy, entities, model.StatusInProgress,
+				)}
+			}
+
+			cordoned := func() bool {
+				node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+				return err == nil && node.Spec.Unschedulable
+			}
+
+			send(false, tt.fault)
+			require.Eventually(t, cordoned, eventuallyTimeout, eventuallyPollInterval, "fault should cordon")
+
+			send(true, tt.healthy)
+			require.Eventually(t, func() bool {
+				node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+				return err == nil && !node.Spec.Unschedulable &&
+					node.Annotations[common.QuarantineHealthEventAnnotationKey] == ""
+			}, eventuallyTimeout, eventuallyPollInterval,
+				"healthy event with the fault's entities and more should clear the fault and uncordon")
+		})
+	}
+}

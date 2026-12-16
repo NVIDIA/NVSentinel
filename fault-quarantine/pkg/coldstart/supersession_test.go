@@ -134,12 +134,26 @@ func TestSupersessionResolver_PartiallyClearedCompoundFailure_KeepsEvent(t *test
 	assert.False(t, superseded)
 }
 
-func TestSupersessionResolver_FullyClearedCompoundFailure_SkipsEvent(t *testing.T) {
+// A compound fault does not clear one entity at a time: each recovery names only part of it.
+func TestSupersessionResolver_CompoundFailureRecoveredOneEntityAtATime_KeepsEvent(t *testing.T) {
 	base := time.Date(2026, 8, 28, 12, 0, 0, 0, time.UTC)
 	failure := recoveryRecord(base, false, []any{impactedEntity("0"), impactedEntity("1")})
 	recovery0 := recoveryRecord(base.Add(time.Minute), true, []any{impactedEntity("0")})
 	recovery1 := recoveryRecord(base.Add(2*time.Minute), true, []any{impactedEntity("1")})
 	store := &latestEventStoreStub{events: []datastore.HealthEventWithStatus{failure, recovery0, recovery1}}
+
+	superseded, err := resolveSupersession(t, newSupersessionResolver(store, base.Add(time.Hour)), failure)
+	require.NoError(t, err)
+	assert.False(t, superseded)
+}
+
+// A recovery that names every entity of the fault and more clears it (#2698).
+func TestSupersessionResolver_RecoveryWithExtraEntities_SkipsEvent(t *testing.T) {
+	base := time.Date(2026, 8, 28, 12, 0, 0, 0, time.UTC)
+	failure := recoveryRecord(base, false, []any{impactedEntity("0"), impactedEntity("1")})
+	recovery := recoveryRecord(base.Add(time.Minute), true,
+		[]any{impactedEntity("1"), impactedEntity("0"), map[string]any{"entityType": "PCI", "entityValue": "P0"}})
+	store := &latestEventStoreStub{events: []datastore.HealthEventWithStatus{failure, recovery}}
 
 	superseded, err := resolveSupersession(t, newSupersessionResolver(store, base.Add(time.Hour)), failure)
 	require.NoError(t, err)
@@ -349,7 +363,9 @@ func TestRecoverStoredEvent_ProjectsResidualBeforeRuleEvaluation(t *testing.T) {
 		failureCodes     []any
 		recoveryEntities []any
 		recoveryCodes    []any
-		expected         []projectedEventExpectation
+		// laterFault: the later event is a fault, which takes over the effects it names.
+		laterFault bool
+		expected   []projectedEventExpectation
 	}{
 		{
 			name:             "non-rectangular entity and error-code residual",
@@ -357,11 +373,12 @@ func TestRecoverStoredEvent_ProjectsResidualBeforeRuleEvaluation(t *testing.T) {
 			failureCodes:     []any{"48", "79"},
 			recoveryEntities: []any{impactedEntity("A")},
 			recoveryCodes:    []any{"79"},
+			laterFault:       true,
 			expected: []projectedEventExpectation{
 				{codes: []string{"48"}, entities: []string{"A", "B"}},
 				{
 					codes: []string{"48", "79"}, entities: []string{"B"},
-					message: "the recovered A/79 effect must not reach rule evaluation " +
+					message: "the A/79 effect that a later fault took over must not reach rule evaluation " +
 						"while B keeps both codes",
 				},
 			},
@@ -395,7 +412,7 @@ func TestRecoverStoredEvent_ProjectsResidualBeforeRuleEvaluation(t *testing.T) {
 			base := time.Date(2026, 8, 28, 12, 0, 0, 0, time.UTC)
 			failure := withErrorCodes(recoveryRecord(base, false, tt.failureEntities), tt.failureCodes...)
 			recovery := withErrorCodes(
-				recoveryRecord(base.Add(time.Minute), true, tt.recoveryEntities), tt.recoveryCodes...)
+				recoveryRecord(base.Add(time.Minute), !tt.laterFault, tt.recoveryEntities), tt.recoveryCodes...)
 			recovery.RawEvent["id"] = "recovery-id"
 			store := &latestEventStoreStub{events: []datastore.HealthEventWithStatus{failure, recovery}}
 
