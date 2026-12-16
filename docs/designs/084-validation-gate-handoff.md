@@ -33,14 +33,33 @@ sequenceDiagram
 
 ## Decision
 
-FQ starts independently of LM. Before creating B, FQ marks the current quarantine as recovered but awaiting handoff. Once it confirms B exists, FQ clears the recovered record but keeps the marker. LM registers B and removes its marker in one Node update. This changes the handoff in [ADR-049](049-node-validation.md): the marker prevents release without treating a recovered fault as a failed check.
+Before creating a `ValidationRequest` for fault B, FQ marks the current quarantine as recovered and awaiting handoff using a new Node annotation, `nvsentinel.nvidia.com/pending-validation-handoff`. The annotation holds one entry per pending handoff. FQ adds B's entry with the Node UID, the quarantine session ID, the recovery event ID, the name it will use for the request and the state `creating`.
 
-| After this step | What prevents release for B? |
-| --- | --- |
-| FQ records recovery before creating B | The recovered record and B's `creating` entry in `nvsentinel.nvidia.com/pending-validation-handoff` |
-| A new fault arrives before confirmation | The active quarantine and B's `suspended` entry |
-| FQ confirms B and clears the recovered record | B's `confirmed` entry in the same annotation |
-| LM accepts B | B's entry in `validation-session` |
+For example, before FQ creates the request for `gpu-node-17`, the annotation could look like this:
+
+```yaml
+metadata:
+  name: gpu-node-17
+  annotations:
+    nvsentinel.nvidia.com/pending-validation-handoff: |
+      {
+        "entries": [
+          {
+            "nodeUID": "907ce91c-03c4-4c1d-841d-728aaaf197a1",
+            "quarantineSessionID": "q-42",
+            "recoveryID": "675e9c52a0f31d0e1c0a6001",
+            "requestName": "validate-gpu-node-17-q42",
+            "state": "creating"
+          }
+        ]
+      }
+```
+
+Once FQ confirms that request B exists, it adds the request UID and applied label records to B's entry, sets its state to `confirmed` and clears `quarantineHealthEvent` for that quarantine in the same Node update. The pending entry keeps the node cordoned and tainted. In one Node update, LM adds B to `validation-session`, merges B's label records into its per-node snapshot and removes B's pending entry.
+
+If a new fault arrives before FQ confirms B, FQ sets B's entry to `suspended`. Once all outstanding faults clear, FQ records the new recovery ID alongside the original one and sets the state back to `creating`.
+
+This changes the handoff in [ADR-049](049-node-validation.md): the marker prevents release without treating a recovered fault as a failed check.
 
 ### Proposed: the marker holds the node until LM registers B
 
