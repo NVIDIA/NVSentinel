@@ -92,3 +92,4 @@ Each record states one decision: the context that forced it, what was decided, w
 | 082 | [Health Monitors — DCGM Support in nvhv-health-monitor (proposed)](082-dcgm-support-in-nvhv-health-monitor.md) |
 | 083 | [Fault Management — Escalation Ladders for Remediation (proposed)](083-escalation-profiles.md) |
 | 084 | [Fault Management — Hand off quarantine gates to node validation (proposed)](084-validation-gate-handoff.md) |
+| 085 | [Fault Quarantine — A Healthy Event Clears a Fault When It Names Every Entity of the Fault (proposed)](085-healthy-event-names-every-fault-entity.md) |
