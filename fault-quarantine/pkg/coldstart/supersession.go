@@ -27,7 +27,6 @@ import (
 	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
-	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/healthEventsAnnotation"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 	"github.com/nvidia/nvsentinel/store-client/pkg/query"
 	"github.com/nvidia/nvsentinel/store-client/pkg/utils"
@@ -50,16 +49,6 @@ type eventPosition struct {
 type supersessionResolver struct {
 	store datastore.HealthEventStore
 	until time.Time
-	// released maps a healthy event to the faults whose effects it recovered first. Live
-	// matching applied each fault before the healthy event, so the fault took those keys
-	// over from an older fault in the annotation, and the healthy event then cleared them.
-	released map[eventPosition][]releasedFault
-}
-
-// releasedFault is a fault and the effects of it that one healthy event recovered.
-type releasedFault struct {
-	fault   *protos.HealthEvent
-	effects map[eventEffect]struct{}
 }
 
 func newSupersessionResolver(
@@ -67,9 +56,8 @@ func newSupersessionResolver(
 	until time.Time,
 ) *supersessionResolver {
 	return &supersessionResolver{
-		store:    store,
-		until:    until,
-		released: make(map[eventPosition][]releasedFault),
+		store: store,
+		until: until,
 	}
 }
 
@@ -111,9 +99,6 @@ func (r *supersessionResolver) resolve(
 				return nil //nolint:nilerr // Keep scanning for a valid covering event.
 			}
 
-			r.recordReleased(candidate.HealthEvent, coverage, newer.HealthEvent,
-				eventPosition{createdAt: record.CreatedAt, id: id})
-
 			if coverage.add(newer.HealthEvent) {
 				resolved = true
 
@@ -126,37 +111,7 @@ func (r *supersessionResolver) resolve(
 		return false, nil, err
 	}
 
-	// Only healthy events have released faults, so a fault candidate gets none.
-	coverage.released = r.released[eventPosition{createdAt: createdAt, id: documentID}]
-
 	return resolved, coverage, nil
-}
-
-// recordReleased records the effects of fault candidate that the newer healthy event recovers
-// first. The fault phase can skip or project the fault, so it does not take these keys over
-// from an older fault in the annotation, as live matching did. The healthy phase takes them
-// over before it replays the healthy event (TakeOverReleasedEffects).
-func (r *supersessionResolver) recordReleased(
-	candidate *protos.HealthEvent,
-	coverage *eventCoverage,
-	newer *protos.HealthEvent,
-	position eventPosition,
-) {
-	if candidate.GetIsHealthy() || !newer.GetIsHealthy() || len(newer.GetEntitiesImpacted()) == 0 {
-		return
-	}
-
-	effects := make(map[eventEffect]struct{})
-
-	for effect := range coverage.remaining {
-		if coverage.identityFullyCoveredBy(effect, newer) && coverage.errorCodeFullyCoveredBy(effect.errorCode, newer) {
-			effects[effect] = struct{}{}
-		}
-	}
-
-	if len(effects) > 0 {
-		r.released[position] = append(r.released[position], releasedFault{fault: candidate, effects: effects})
-	}
 }
 
 func (r *supersessionResolver) scanNewerEvents(
@@ -233,8 +188,6 @@ type eventCoverage struct {
 	remaining         map[eventEffect]struct{}
 	shadowing         []shadow
 	projected         bool
-	// released are the faults whose effects the healthy candidate recovered first.
-	released []releasedFault
 }
 
 // shadow is a newer event that keeps an older recovery from clearing some of its effects.
@@ -279,32 +232,6 @@ func ShouldRecoverEffect(
 	return coverage.allows(eventEffect{
 		entityType: entityType, entityValue: entityValue, errorCode: errorCode,
 	})
-}
-
-// TakeOverReleasedEffects applies, during cold start, what live matching did before the healthy
-// event: each fault that the event recovered took its keys over from the older fault that held them
-// in the annotation. Then the event clears them, because it names every entity of that fault. Only
-// keys that the annotation holds, and that the event may still clear, are taken over. Outside cold
-// start, it does nothing.
-func TakeOverReleasedEffects(
-	ctx context.Context,
-	annotation *healthEventsAnnotation.HealthEventsAnnotationMap,
-	event *protos.HealthEvent,
-) {
-	coverage, ok := ctx.Value(recoveryEffectsContextKey{}).(*eventCoverage)
-	if !ok || !event.GetIsHealthy() || annotation == nil {
-		return
-	}
-
-	for _, released := range coverage.released {
-		annotation.AddOrUpdateEventFiltered(released.fault, func(key healthEventsAnnotation.HealthEventKey) bool {
-			effect := eventEffect{entityType: key.EntityType, entityValue: key.EntityValue, errorCode: key.ErrorCode}
-			_, isReleased := released.effects[effect]
-			_, held := annotation.Events[key]
-
-			return isReleased && held && coverage.allows(effect)
-		})
-	}
 }
 
 // ProjectHealthEvent returns rule-evaluation-safe residual events. Projected

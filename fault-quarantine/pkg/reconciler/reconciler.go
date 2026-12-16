@@ -2040,8 +2040,6 @@ func (r *Reconciler) getHealthEventsFromAnnotation(
 		}
 	}
 
-	coldstart.TakeOverReleasedEffects(ctx, &healthEventsMap, event)
-
 	return &healthEventsMap, annotations, nil
 }
 
@@ -2191,8 +2189,6 @@ func (r *Reconciler) removeEventFromAnnotation(
 				return fmt.Errorf("failed to parse existing annotation (tried both formats): %w", err)
 			}
 		}
-
-		coldstart.TakeOverReleasedEffects(ctx, healthEventsMap, event)
 
 		removed := healthEventsMap.RemoveEventFiltered(event, recoveryEffectFilter(ctx))
 		if removed == 0 {
