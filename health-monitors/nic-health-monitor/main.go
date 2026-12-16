@@ -181,7 +181,7 @@ func run() error {
 // when the monitor does not run in a cluster. Without it, outstanding faults
 // are not reported again after the Node object is recreated.
 func newNodeUIDWatcher(nodeName string) *nodeuid.Watcher {
-	getter, err := nodeuid.NewInClusterGetter()
+	client, err := nodeuid.NewInClusterClient()
 	if err != nil {
 		slog.Warn("Node UID tracking disabled: outstanding faults are not re-reported "+
 			"if the Node object is recreated", "error", err)
@@ -189,7 +189,7 @@ func newNodeUIDWatcher(nodeName string) *nodeuid.Watcher {
 		return nil
 	}
 
-	return nodeuid.NewWatcher(nodeName, getter, nodeuid.DefaultRefreshInterval)
+	return nodeuid.NewWatcher(nodeName, client)
 }
 
 // setNodeUIDSource hands the Node UID source to every check that reports

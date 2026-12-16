@@ -16,126 +16,147 @@ package nodeuid
 
 import (
 	"context"
-	"errors"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/metadata/fake"
+	clienttesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 )
 
-// scriptedGetter answers each call with the next scripted result and repeats
-// the last one when the script runs out.
-type scriptedGetter struct {
-	mu      sync.Mutex
-	results []getResult
-	calls   int
+const (
+	eventually = 5 * time.Second
+	tick       = 10 * time.Millisecond
+)
+
+func nodeMeta(name, uid string) *metav1.PartialObjectMetadata {
+	return &metav1.PartialObjectMetadata{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Node"},
+		ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(uid)},
+	}
 }
 
-type getResult struct {
-	uid string
-	err error
+func newFakeClient(t *testing.T, objects ...runtime.Object) *fake.FakeMetadataClient {
+	t.Helper()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, metav1.AddMetaToScheme(scheme))
+
+	return fake.NewSimpleMetadataClient(scheme, objects...)
 }
 
-func (s *scriptedGetter) get(_ context.Context, _ string) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	r := s.results[min(s.calls, len(s.results)-1)]
-	s.calls++
-
-	return r.uid, r.err
-}
-
-func (s *scriptedGetter) callCount() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	return s.calls
-}
-
-func runWatcher(t *testing.T, w *Watcher) context.CancelFunc {
+// runWatcher runs w until the test ends and returns when Run has returned.
+func runWatcher(t *testing.T, w *Watcher) {
 	t.Helper()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
+	done := make(chan error, 1)
 
-	go func() {
-		defer close(done)
-
-		assert.NoError(t, w.Run(ctx))
-	}()
+	go func() { done <- w.Run(ctx) }()
 
 	t.Cleanup(func() {
 		cancel()
-		<-done
+
+		select {
+		case err := <-done:
+			assert.NoError(t, err)
+		case <-time.After(eventually):
+			t.Error("Run did not return after cancel")
+		}
 	})
-
-	return cancel
 }
 
-func TestWatcher_UnknownUntilFirstLookupSucceeds(t *testing.T) {
-	g := &scriptedGetter{results: []getResult{
-		{err: errors.New("forbidden")},
-		{err: errors.New("forbidden")},
-		{uid: "uid-1"},
-	}}
-	w := NewWatcher("node1", g.get, time.Hour)
-	w.retryDelay = time.Millisecond
-
-	assert.Empty(t, w.NodeUID(), "no lookup has succeeded yet")
-
-	runWatcher(t, w)
-
-	require.Eventually(t, func() bool { return w.NodeUID() == "uid-1" }, time.Second, time.Millisecond)
-	assert.Equal(t, 3, g.callCount(), "failed lookups are retried, a known UID waits for the refresh interval")
+func uidIs(w *Watcher, uid string) func() bool {
+	return func() bool { return w.NodeUID() == uid }
 }
 
-func TestWatcher_RefreshPicksUpRecreatedNode(t *testing.T) {
-	g := &scriptedGetter{results: []getResult{
-		{uid: "uid-1"},
-		{err: errors.New("nodes \"node1\" not found")},
-		{uid: "uid-2"},
-	}}
-	w := NewWatcher("node1", g.get, 5*time.Millisecond)
-
+func TestWatcher_UnknownUntilTheNodeRegisters(t *testing.T) {
+	client := newFakeClient(t)
+	w := NewWatcher("node1", client)
 	runWatcher(t, w)
 
-	require.Eventually(t, func() bool { return g.callCount() >= 2 }, time.Second, time.Millisecond)
-	require.Eventually(t, func() bool { return w.NodeUID() == "uid-2" }, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return len(client.Actions()) > 0 }, eventually, tick)
+	assert.Empty(t, w.NodeUID(), "no Node object yet")
+
+	require.NoError(t, client.Tracker().Add(nodeMeta("node1", "uid-1")))
+	assert.Eventually(t, uidIs(w, "uid-1"), eventually, tick)
 }
 
-func TestWatcher_FailedRefreshKeepsLastUID(t *testing.T) {
-	g := &scriptedGetter{results: []getResult{
-		{uid: "uid-1"},
-		{err: errors.New("timeout")},
-	}}
-	w := NewWatcher("node1", g.get, 5*time.Millisecond)
-
+func TestWatcher_RecreatedNodeIsSeenThroughTheWatch(t *testing.T) {
+	client := newFakeClient(t, nodeMeta("node1", "uid-1"))
+	w := NewWatcher("node1", client)
 	runWatcher(t, w)
 
-	require.Eventually(t, func() bool { return g.callCount() >= 3 }, time.Second, time.Millisecond)
+	require.Eventually(t, uidIs(w, "uid-1"), eventually, tick)
+
+	require.NoError(t, client.Tracker().Delete(nodesResource, "", "node1"))
+	assert.Never(t, func() bool { return w.NodeUID() != "uid-1" }, 100*time.Millisecond, tick,
+		"a deleted Node keeps its UID until the new one registers")
+
+	require.NoError(t, client.Tracker().Add(nodeMeta("node1", "uid-2")))
+	assert.Eventually(t, uidIs(w, "uid-2"), eventually, tick)
+}
+
+func TestWatcher_ListsAndWatchesOnlyItsOwnNode(t *testing.T) {
+	client := newFakeClient(t, nodeMeta("node1", "uid-1"))
+	w := NewWatcher("node1", client)
+	runWatcher(t, w)
+
+	require.Eventually(t, func() bool {
+		var list, watch bool
+
+		for _, a := range client.Actions() {
+			switch action := a.(type) {
+			case clienttesting.ListActionImpl:
+				list = action.GetListOptions().FieldSelector == "metadata.name=node1"
+			case clienttesting.WatchActionImpl:
+				watch = action.GetWatchRestrictions().Fields.String() == "metadata.name=node1"
+			}
+		}
+
+		return list && watch
+	}, eventually, tick, "both the list and the watch are scoped to metadata.name=node1")
+}
+
+func TestWatcher_IgnoresOtherObjects(t *testing.T) {
+	w := NewWatcher("node1", nil)
+
+	w.observe(nodeMeta("node1", "uid-1"))
+	w.observe(nodeMeta("node2", "uid-other"))
+	w.observe(nodeMeta("node1", ""))
+	w.observe("not-a-node")
 	assert.Equal(t, "uid-1", w.NodeUID())
+
+	w.observeDelete(cache.DeletedFinalStateUnknown{Key: "node1", Obj: nodeMeta("node1", "uid-1")})
+	w.observeDelete(cache.DeletedFinalStateUnknown{Key: "node1", Obj: nil})
+	assert.Equal(t, "uid-1", w.NodeUID(), "a delete keeps the UID")
 }
 
-func TestWatcher_EmptyUIDIsAFailedLookup(t *testing.T) {
-	g := &scriptedGetter{results: []getResult{{uid: ""}, {uid: "uid-1"}}}
-	w := NewWatcher("node1", g.get, time.Hour)
-	w.retryDelay = time.Millisecond
+func TestNodeUIDTransform(t *testing.T) {
+	node := &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{
+		Name:            "node1",
+		UID:             "uid-1",
+		ResourceVersion: "42",
+		Labels:          map[string]string{"example.com/label": "value"},
+		Annotations:     map[string]string{"example.com/annotation": "value"},
+		ManagedFields:   []metav1.ManagedFieldsEntry{{Manager: "kubelet"}},
+	}}
 
-	runWatcher(t, w)
+	got, err := nodeUIDTransform(node)
+	require.NoError(t, err)
+	assert.Equal(t, &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{
+		Name:            "node1",
+		UID:             "uid-1",
+		ResourceVersion: "42",
+	}}, got)
 
-	require.Eventually(t, func() bool { return w.NodeUID() == "uid-1" }, time.Second, time.Millisecond)
-}
-
-func TestWatcher_RunReturnsOnCancel(t *testing.T) {
-	g := &scriptedGetter{results: []getResult{{err: errors.New("forbidden")}}}
-	w := NewWatcher("node1", g.get, time.Hour)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	assert.NoError(t, w.Run(ctx))
-	assert.Empty(t, w.NodeUID())
+	tombstone := cache.DeletedFinalStateUnknown{Key: "node1", Obj: nodeMeta("node1", "uid-1")}
+	got, err = nodeUIDTransform(tombstone)
+	require.NoError(t, err)
+	assert.Equal(t, tombstone, got)
 }

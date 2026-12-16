@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-suite: node UID lookup RBAC
+suite: node UID watch RBAC
 templates:
   - templates/daemonset.yaml
   - templates/serviceaccount.yaml
@@ -41,7 +41,7 @@ tests:
           path: metadata.name
           value: nic-health-monitor
 
-  - it: grants get on nodes and nothing else
+  - it: grants list and watch on nodes and nothing else
     template: templates/clusterrole.yaml
     asserts:
       - isKind:
@@ -51,7 +51,7 @@ tests:
           value:
             - apiGroups: [""]
               resources: ["nodes"]
-              verbs: ["get"]
+              verbs: ["list", "watch"]
 
   - it: binds the ClusterRole to the ServiceAccount in the release namespace
     template: templates/clusterrolebinding.yaml
