@@ -143,7 +143,7 @@ The NIC Health Monitor saves counter snapshots, breach flags, and port state to 
 
 The monitor sends a recovery health event when an administrator clears a breached counter. After a host reboot, the monitor first completes device discovery. Then it clears the counter conditions of the previous boot and reports fresh baselines.
 
-If the Node object is deleted and registered again under the same name while the host keeps running, the monitor reports the faults that are still outstanding again, once, to the new Node object. See [Node Objects Recreated Under the Same Name](configuration/nic-health-monitor.md#node-objects-recreated-under-the-same-name).
+If the Node object is deleted and registered again under the same name while the host keeps running, the monitor reports its outstanding port, card, device and character-device faults again, once, to the new Node object. Latched counter breaches are not reported again. See [Node Objects Recreated Under the Same Name](configuration/nic-health-monitor.md#node-objects-recreated-under-the-same-name).
 
 ### Uncabled Port Detection
 

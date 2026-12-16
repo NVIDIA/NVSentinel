@@ -511,3 +511,84 @@ func TestIBCharDev_NodeRecreated_ReassertsMissingDevice(t *testing.T) {
 		assert.Equal(t, "uid-2", flag.ReportedNodeUID)
 	}
 }
+
+// A port whose disappearance is still latched (it came back unhealthy, which
+// does not consume the latch) can disappear again on the poll where the Node
+// UID changes. Ordinary detection reports it then, so the re-assertion pass
+// must not report it a second time.
+func TestIBState_NodeRecreated_PortDisappearsAgainReportedOnce(t *testing.T) {
+	mgr, _, _ := newStateManagerForTest(t, "boot-1")
+	node := threeIBCardNode()
+	reader := node.reader()
+	src := &fakeNodeUID{uid: "uid-1"}
+
+	check := newIBCheck(t, node, reader, mgr, src)
+	settle(t, check)
+
+	node.ib["mlx5_0"].ports[2] = stubPort{state: "ACTIVE", physState: "LinkUp", linkLayer: "InfiniBand"}
+	_, err := check.Run()
+	require.NoError(t, err)
+
+	delete(node.ib["mlx5_0"].ports, 2)
+
+	events, err := check.Run()
+	require.NoError(t, err)
+	require.Len(t, eventsMentioning(events, "Port mlx5_0 port 2 disappeared"), 1)
+
+	node.ib["mlx5_0"].ports[2] = stubPort{state: "DOWN", physState: "Disabled", linkLayer: "InfiniBand"}
+	_, err = check.Run()
+	require.NoError(t, err)
+
+	delete(node.ib["mlx5_0"].ports, 2)
+	src.uid = "uid-2"
+
+	events, err = check.Run()
+	require.NoError(t, err)
+	assert.Len(t, eventsMentioning(events, "Port mlx5_0 port 2 disappeared"), 1,
+		"one disappearance FATAL for the port in this poll")
+
+	runSilent(t, check, 2, "reported once")
+}
+
+// The same for a device: its disappearance latch survives an unhealthy
+// reappearance, and the device can reach the miss threshold again on the
+// poll where the Node UID changes.
+func TestIBState_NodeRecreated_DeviceDisappearsAgainReportedOnce(t *testing.T) {
+	mgr, _, _ := newStateManagerForTest(t, "boot-1")
+	node := threeIBCardNode()
+	reader := node.reader()
+	src := &fakeNodeUID{uid: "uid-1"}
+
+	check := newIBCheck(t, node, reader, mgr, src)
+	settle(t, check)
+
+	gone := node.ib["mlx5_2"]
+	delete(node.ib, "mlx5_2")
+
+	for range deviceMissThreshold {
+		_, err := check.Run()
+		require.NoError(t, err)
+	}
+
+	gone.ports[1] = stubPort{state: "DOWN", physState: "Disabled", linkLayer: "InfiniBand"}
+	node.addIB("mlx5_2", gone)
+
+	_, err := check.Run()
+	require.NoError(t, err)
+
+	delete(node.ib, "mlx5_2")
+
+	for range deviceMissThreshold - 1 {
+		_, err = check.Run()
+		require.NoError(t, err)
+	}
+
+	src.uid = "uid-2"
+
+	events, err := check.Run()
+	require.NoError(t, err)
+	assert.Len(t, eventsMentioning(events, "mlx5_2 disappeared"), 1,
+		"one disappearance FATAL for the device in this poll")
+
+	runSilent(t, check, 2, "reported once")
+}

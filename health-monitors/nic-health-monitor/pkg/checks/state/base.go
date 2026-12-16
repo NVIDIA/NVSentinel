@@ -1197,6 +1197,10 @@ func (b *baseStateCheck) detectDeviceDisappearance(
 		delete(b.deviceMissCounts, device)
 		b.disappearedLatch[device] = true
 		b.windowLatchedDisappearances[device] = true
+		// Reported to the current Node now: the latch can predate this
+		// report (an unhealthy reappearance keeps it), and its old UID
+		// would make the re-assertion pass report it a second time.
+		b.book.nodeUIDs[deviceFault(device)] = b.pollNodeUID
 
 		slog.Warn("Device disappeared from sysfs",
 			"device", device, "linkLayer", b.strategy.linkLayer())
@@ -1243,6 +1247,8 @@ func (b *baseStateCheck) detectPortDisappearance(
 			LinkLayer:        b.strategy.linkLayer(),
 			ObservedThisBoot: true,
 		}
+		// As for devices: the latch can predate this report.
+		b.book.nodeUIDs[portGoneFault(key)] = b.pollNodeUID
 
 		slog.Warn("Port disappeared from sysfs",
 			"device", prev.Device, "port", prev.Port, "linkLayer", b.strategy.linkLayer())
