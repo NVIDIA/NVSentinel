@@ -33,6 +33,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -280,6 +281,24 @@ func (c *FaultRemediationClient) createMaintenanceCR(ctx context.Context, select
 	if healthEventData.RequestName != "" {
 		maintenance.SetName(healthEventData.RequestName)
 	} else {
+		legacy, err := c.legacyCRExists(ctx, maintenance)
+		if err != nil {
+			tracing.RecordError(span, err)
+			span.SetAttributes(
+				attribute.String("fault_remediation.error.type", "read_legacy_maintenance_cr_error"),
+				attribute.String("fault_remediation.error.message", err.Error()),
+			)
+
+			return "", err
+		}
+
+		if legacy {
+			slog.InfoContext(ctx, "Reusing the maintenance CR that an earlier version created for the event",
+				"CR", maintenance.GetName(), "node", healthEventData.HealthEvent.NodeName)
+
+			return maintenance.GetName(), nil
+		}
+
 		maintenance.SetName(RequestCRName(maintenance.GetName(), templateData.ImpactedEntityScopeValue))
 	}
 
@@ -324,6 +343,31 @@ func (c *FaultRemediationClient) createMaintenanceCR(ctx context.Context, select
 		"crName", maintenance.GetName(), "node", healthEventData.HealthEvent.NodeName, "template", actionKey)
 
 	return maintenance.GetName(), nil
+}
+
+// legacyCRExists reports whether a CR exists under the name that the template rendered, with no hash of the request.
+// Earlier versions created each CR under that name, and in database mode they recorded it on the node only after the
+// create. If that record failed before an upgrade, the retry of the event finds no recorded CR. It then reuses the CR
+// under the rendered name, as earlier versions did, so the request does not get a second CR. Remove this in a later
+// release.
+func (c *FaultRemediationClient) legacyCRExists(ctx context.Context,
+	maintenance *unstructured.Unstructured,
+) (bool, error) {
+	existing := &unstructured.Unstructured{}
+	existing.SetGroupVersionKind(maintenance.GroupVersionKind())
+
+	key := types.NamespacedName{Namespace: maintenance.GetNamespace(), Name: maintenance.GetName()}
+
+	err := c.client.Get(ctx, key, existing)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("failed to read maintenance CR %s of an earlier version: %w", key.Name, err)
+	}
+
+	return true, nil
 }
 
 // updateRemediationAnnotationIfNeeded updates node remediation state when equivalence group
@@ -473,13 +517,14 @@ const firstEscalationTier = 1
 const requestSuffixLength = 10
 
 // RequestCRName returns the name of the maintenance CR of a request: the name that the template rendered, then a dash
-// and a hash of the target and the escalation tier. The template names the CR after the node and the event, and one
-// event can lead to more than one request: the target changes when an upgrade or a configuration change selects
-// another entity, and each tier of an escalation ladder is a request of its own. With the hash, a CR that already has
-// the name is the CR of the same request. When the name is too long, the rendered part is shortened (see boundName)
-// and the hash is kept.
+// and a hash of the rendered name, the target and the escalation tier. The template names the CR after the node and
+// the event, and one event can lead to more than one request: the target changes when an upgrade or a configuration
+// change selects another entity, and each tier of an escalation ladder is a request of its own. With the hash, a CR
+// that already has the name is the CR of the same request. When the name is too long, the rendered part is shortened
+// (see boundName) and the hash is kept. The hash covers the whole rendered name, so two rendered names never share a
+// CR name.
 func RequestCRName(rendered, target string) string {
-	sum := sha256.Sum256([]byte(target + "\x00" + strconv.Itoa(firstEscalationTier)))
+	sum := sha256.Sum256([]byte(rendered + "\x00" + target + "\x00" + strconv.Itoa(firstEscalationTier)))
 	suffix := hex.EncodeToString(sum[:])[:requestSuffixLength]
 
 	return boundName(rendered, validation.DNS1123SubdomainMaxLength-len(suffix)-1) + "-" + suffix

@@ -236,37 +236,39 @@ func getGPUReset(ctx context.Context, t *testing.T, name string) (*unstructured.
 	return cr, uuids
 }
 
-// An earlier version created a CR for B under the name of the node and the event. On replay the selector picks A. The
-// CR name of A's request includes its target, so the replay creates A's CR at once and leaves B's CR and its
-// association as they are.
-func TestReconcile_ReplayWithLegacyCRForAnotherGPU_CreatesItsOwnCR(t *testing.T) {
+// An earlier version created the CR for A under the name of the node and the event, and its record on the node failed.
+// After the upgrade, the retry finds no recorded CR. It reuses the CR of the earlier version, records it, and creates no
+// second CR.
+func TestReconcile_ReplayWithUnrecordedLegacyCR_ReusesIt(t *testing.T) {
 	ctx, cancel := context.WithTimeout(testContext, 30*time.Second)
 	defer cancel()
 
 	g := newGPUResetReplay(ctx, t, "legacy-gpureset", 1)
-	legacy := g.createLegacyCR(ctx, t, replayGPUB)
-	require.NoError(t, g.r.annotationManager.UpdateRemediationState(ctx, g.nodeName, "reset-"+replayGPUB, g.crName,
-		protos.RecommendedAction_COMPONENT_RESET.String()))
+	legacy := g.createLegacyCR(ctx, t, replayGPUA)
 
 	_, err := g.reconcile(ctx, g.eventID)
 	require.NoError(t, err)
 
-	state := g.state(ctx, t)
-	groupA := state.EquivalenceGroups["reset-"+replayGPUA]
-	require.NotEmpty(t, groupA.MaintenanceCR)
-	assert.NotEqual(t, g.crName, groupA.MaintenanceCR, "A's request has a name of its own")
-	assert.Equal(t, 1, groupA.AttemptCount)
+	groupA := g.state(ctx, t).EquivalenceGroups["reset-"+replayGPUA]
+	assert.Equal(t, g.crName, groupA.MaintenanceCR, "the CR of the earlier version is recorded")
 
-	_, uuids := getGPUReset(ctx, t, groupA.MaintenanceCR)
-	assert.Equal(t, []string{replayGPUA}, uuids, "the event remediates A")
+	resets, err := testDynamic.Resource(gpuResetGVR).List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+
+	var names []string
+
+	for _, reset := range resets.Items {
+		if strings.HasPrefix(reset.GetName(), "maintenance-"+g.nodeName+"-") {
+			names = append(names, reset.GetName())
+		}
+	}
+
+	assert.Equal(t, []string{g.crName}, names, "the request gets no second CR")
 
 	kept, uuids := getGPUReset(ctx, t, g.crName)
-	assert.Equal(t, legacy.GetUID(), kept.GetUID(), "the legacy CR stays")
-	assert.Equal(t, []string{replayGPUB}, uuids, "the legacy CR for B stays intact")
-	assert.Equal(t, g.crName, state.EquivalenceGroups["reset-"+replayGPUB].MaintenanceCR, "B keeps its association")
-
+	assert.Equal(t, legacy.GetUID(), kept.GetUID())
+	assert.Equal(t, []string{replayGPUA}, uuids)
 	assert.Equal(t, []*bool{new(true)}, g.faultRemediated)
-	assert.Equal(t, string(statemanager.RemediationSucceededLabelValue), nodeStateLabel(ctx, t, g.nodeName))
 }
 
 // The node annotation records B's legacy CR under B's group, and the CR is then deleted. The replay creates A's CR

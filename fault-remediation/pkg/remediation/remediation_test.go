@@ -16,6 +16,7 @@ package remediation
 
 import (
 	"context"
+	"errors"
 	"github.com/google/uuid"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/common"
@@ -747,16 +748,14 @@ spec:
 	}
 }
 
-// When the target of an event changes between two tries, for example after an upgrade, the new target has a CR name
-// of its own. fault-remediation creates its CR, and the CR of the old target stays as it is. A CR that an older version
-// created under the name of the node and the event also stays.
+// When the target of an event changes between two tries, for example after a change of impactedEntityScope, the new
+// target has a CR name of its own. fault-remediation creates its CR, and the CR of the old target stays as it is.
 func TestCreateMaintenanceResource_AnotherTargetOfTheEvent_GetsItsOwnCR(t *testing.T) {
 	crForB := gpuResetCR(gpuResetSpec(collisionNode, collisionGPUB), nil)
 	crForB.SetName(RequestCRName(collisionCRName, collisionGPUB))
-	legacy := gpuResetCR(gpuResetSpec(collisionNode, collisionGPUB), nil)
 
 	fakeClient := fake.NewClientBuilder().
-		WithObjects(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: collisionNode}}, crForB.DeepCopy(), legacy.DeepCopy()).
+		WithObjects(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: collisionNode}}, crForB.DeepCopy()).
 		Build()
 	remediationClient, eventData, groupConfig := newCollisionTest(t, fakeClient)
 
@@ -766,12 +765,10 @@ func TestCreateMaintenanceResource_AnotherTargetOfTheEvent_GetsItsOwnCR(t *testi
 	assert.NotEqual(t, crForB.GetName(), crName)
 	assert.NotEqual(t, collisionCRName, crName)
 
-	for _, cr := range []*unstructured.Unstructured{crForB, legacy} {
-		kept := &unstructured.Unstructured{}
-		kept.SetGroupVersionKind(gpuResetGVK)
-		require.NoError(t, fakeClient.Get(context.Background(), types.NamespacedName{Name: cr.GetName()}, kept))
-		assert.Equal(t, cr.Object["spec"], kept.Object["spec"], "the CR of another target must stay intact")
-	}
+	kept := &unstructured.Unstructured{}
+	kept.SetGroupVersionKind(gpuResetGVK)
+	require.NoError(t, fakeClient.Get(context.Background(), types.NamespacedName{Name: crForB.GetName()}, kept))
+	assert.Equal(t, crForB.Object["spec"], kept.Object["spec"], "the CR of another target must stay intact")
 
 	created := &unstructured.Unstructured{}
 	created.SetGroupVersionKind(gpuResetGVK)
@@ -781,6 +778,57 @@ func TestCreateMaintenanceResource_AnotherTargetOfTheEvent_GetsItsOwnCR(t *testi
 	assert.Equal(t, []string{collisionGPUA}, uuids)
 	assert.Empty(t, created.GetAnnotations()["nvsentinel.nvidia.com/equivalence-group"],
 		"fault-remediation no longer writes the equivalence group marker")
+}
+
+// An earlier version created the CR under the name that the template renders, and its record on the node failed. The
+// retry after the upgrade reuses that CR and creates no second one.
+func TestCreateMaintenanceResource_CROfAnEarlierVersion_IsReused(t *testing.T) {
+	legacy := gpuResetCR(gpuResetSpec(collisionNode, collisionGPUA), nil)
+
+	fakeClient := fake.NewClientBuilder().
+		WithObjects(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: collisionNode}}, legacy.DeepCopy()).
+		Build()
+	remediationClient, eventData, groupConfig := newCollisionTest(t, fakeClient)
+
+	crName, err := remediationClient.CreateMaintenanceResource(context.Background(), eventData, groupConfig)
+	require.NoError(t, err)
+	assert.Equal(t, collisionCRName, crName)
+
+	resets := &unstructured.UnstructuredList{}
+	resets.SetGroupVersionKind(gpuResetGVK.GroupVersion().WithKind("GPUResetList"))
+	require.NoError(t, fakeClient.List(context.Background(), resets))
+	require.Len(t, resets.Items, 1, "the request must not get a second CR")
+	assert.Equal(t, collisionCRName, resets.Items[0].GetName())
+}
+
+// A CR of an earlier version that cannot be read may exist, so fault-remediation creates no CR and returns the error,
+// and the event is retried.
+func TestCreateMaintenanceResource_CROfAnEarlierVersionUnreadable_CreatesNothing(t *testing.T) {
+	creates := 0
+	fakeClient := fake.NewClientBuilder().
+		WithObjects(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: collisionNode}}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
+				opts ...client.GetOption) error {
+				if key.Name == collisionCRName {
+					return errors.New("connection refused")
+				}
+
+				return c.Get(ctx, key, obj, opts...)
+			},
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				creates++
+
+				return c.Create(ctx, obj, opts...)
+			},
+		}).
+		Build()
+	remediationClient, eventData, groupConfig := newCollisionTest(t, fakeClient)
+
+	crName, err := remediationClient.CreateMaintenanceResource(context.Background(), eventData, groupConfig)
+	require.Error(t, err)
+	assert.Empty(t, crName)
+	assert.Zero(t, creates)
 }
 
 func TestRequestCRName(t *testing.T) {
@@ -798,7 +846,11 @@ func TestRequestCRName(t *testing.T) {
 	bounded := RequestCRName(long, "GPU-aaaa")
 	assert.Len(t, bounded, validation.DNS1123SubdomainMaxLength)
 	assert.Empty(t, validation.IsDNS1123Subdomain(bounded))
-	assert.True(t, strings.HasSuffix(bounded, name[len(base):]), "a long name keeps the hash of the request")
+	assert.Equal(t, bounded, RequestCRName(long, "GPU-aaaa"), "a long name is stable")
+
+	// A rendered name that equals the shortened form of another long name still gets a CR name of its own.
+	shortened := boundName(long, validation.DNS1123SubdomainMaxLength-requestSuffixLength-1)
+	assert.NotEqual(t, bounded, RequestCRName(shortened, "GPU-aaaa"))
 }
 
 // RequestName returns the metadata.name of the rendered template, because Kubernetes mode finds each maintenance CR
