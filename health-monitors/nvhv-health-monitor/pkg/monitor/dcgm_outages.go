@@ -36,10 +36,11 @@ type dcgmOutages struct {
 }
 
 type dcgmOutage struct {
-	since   time.Time
-	raised  bool
-	persist bool // keep an open actionable scope across checkpoints, even after a strategy change
-	pci     string
+	since      time.Time
+	raised     bool
+	persist    bool // keep an open actionable scope across checkpoints, even after a strategy change
+	pci        string
+	failedCats map[string]bool // in-memory categories that failed; empty (e.g. restored) holds on any source failure
 }
 
 // After a failed publish, keep timer starts and resets for unreported outages.
@@ -57,7 +58,7 @@ func (o *dcgmOutages) keepTimers(next dcgmOutages) {
 
 	for uuid, ep := range next.collection {
 		if !o.collection[uuid].raised {
-			o.collection[uuid] = dcgmOutage{since: ep.since}
+			o.collection[uuid] = dcgmOutage{since: ep.since, failedCats: maps.Clone(ep.failedCats)}
 		}
 	}
 }
@@ -89,7 +90,12 @@ func (t *dcgmTracker) applySavedState(s statefile.State) {
 	}
 
 	for uuid, saved := range s.DCGMGPUCollection {
-		t.outages.collection[uuid] = dcgmOutage{raised: true, persist: true, pci: saved.PCI}
+		t.outages.collection[uuid] = dcgmOutage{
+			raised:     true,
+			persist:    true,
+			pci:        saved.PCI,
+			failedCats: map[string]bool{"": true},
+		}
 		t.setGauge(collectionGauge(uuid, 1))
 	}
 }
@@ -201,28 +207,50 @@ func (t *dcgmTracker) planGPUOutages(snap dcgmSnapshot, p *dcgmPlan) {
 	p.outages.collection = maps.Clone(t.outages.collection)
 
 	for _, uuid := range slices.Sorted(maps.Keys(snap.gpuFailures)) {
-		t.planGPUOutageFailing(uuid, snap.gpuFailures[uuid], p)
-	}
-
-	if len(snap.sourceFailures) > 0 {
-		return
+		t.planGPUOutageFailing(uuid, snap.gpuFailures[uuid], snap.gpuFailureCats[uuid], p)
 	}
 
 	for _, uuid := range slices.Sorted(maps.Keys(t.outages.collection)) {
-		if _, failed := snap.gpuFailures[uuid]; failed || !snap.evaluatedGPUs[uuid] {
-			continue
+		if uuid != "" {
+			t.planGPUOutageRecovery(uuid, snap, p)
 		}
-
-		t.recoverCollection(uuid, p)
 	}
 
-	if snap.canRecoverNode(t.outages.collection) {
-		t.recoverCollection("", p)
+	t.planNodeOutageRecovery(snap, p)
+}
+
+func (t *dcgmTracker) planGPUOutageRecovery(uuid string, snap dcgmSnapshot, p *dcgmPlan) {
+	if _, failed := snap.gpuFailures[uuid]; failed {
+		return
+	}
+
+	ep := t.outages.collection[uuid]
+	if snap.sourceFailureBlocks(ep.failedCats) {
+		return
+	}
+
+	if snap.evaluatedGPUs[uuid] {
+		t.recoverCollection(uuid, "", p)
+	} else if ep.raised && snap.replacedAtPCI(uuid, ep.pci) {
+		t.recoverCollection(uuid, "DCGM health collection recovered for "+uuid+" (GPU replaced at PCI "+ep.pci+")", p)
 	}
 }
 
-func (t *dcgmTracker) planGPUOutageFailing(uuid, msg string, p *dcgmPlan) {
+func (t *dcgmTracker) planNodeOutageRecovery(snap dcgmSnapshot, p *dcgmPlan) {
+	node, active := p.outages.collection[""]
+	if !active || snap.sourceFailureBlocks(node.failedCats) {
+		return
+	}
+
+	if snap.canRecoverNode(p.outages.collection) {
+		t.recoverCollection("", "", p)
+	}
+}
+
+func (t *dcgmTracker) planGPUOutageFailing(uuid, msg string, cats map[string]bool, p *dcgmPlan) {
 	ep := t.outages.collection[uuid]
+	ep.failedCats = mergeCategories(ep.failedCats, cats)
+
 	if !t.raiseIfDue(&ep) {
 		p.outages.collection[uuid] = ep
 
@@ -241,7 +269,22 @@ func (t *dcgmTracker) planGPUOutageFailing(uuid, msg string, p *dcgmPlan) {
 	p.stateChanged = p.stateChanged || ep.persist
 }
 
-func (t *dcgmTracker) recoverCollection(uuid string, p *dcgmPlan) {
+func mergeCategories(existing, added map[string]bool) map[string]bool {
+	if len(added) == 0 {
+		return existing
+	}
+
+	merged := maps.Clone(existing)
+	if merged == nil {
+		merged = make(map[string]bool, len(added))
+	}
+
+	maps.Copy(merged, added)
+
+	return merged
+}
+
+func (t *dcgmTracker) recoverCollection(uuid, customMsg string, p *dcgmPlan) {
 	ep := t.outages.collection[uuid]
 	delete(p.outages.collection, uuid)
 
@@ -249,9 +292,12 @@ func (t *dcgmTracker) recoverCollection(uuid string, p *dcgmPlan) {
 		return
 	}
 
-	msg := "DCGM health collection recovered"
-	if uuid != "" {
-		msg += " for " + uuid
+	msg := customMsg
+	if msg == "" {
+		msg = "DCGM health collection recovered"
+		if uuid != "" {
+			msg += " for " + uuid
+		}
 	}
 
 	p.events = append(p.events, t.buildEvent(
@@ -259,6 +305,41 @@ func (t *dcgmTracker) recoverCollection(uuid string, p *dcgmPlan) {
 	))
 	p.gaugeUpdates = append(p.gaugeUpdates, collectionGauge(uuid, 0))
 	p.stateChanged = p.stateChanged || ep.persist
+}
+
+func (s dcgmSnapshot) sourceFailureBlocks(failedCats map[string]bool) bool {
+	if len(s.sourceFailures) == 0 {
+		return false
+	}
+
+	if len(failedCats) == 0 {
+		return true
+	}
+
+	for cat := range failedCats {
+		if cat == "" || s.hasSourceFailureFor(cat) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// replacedAtPCI reports whether a different, healthy GPU now occupies pci,
+// clearing a persisted collection outage after a bare-metal board swap.
+func (s dcgmSnapshot) replacedAtPCI(uuid, pci string) bool {
+	if pci == "" {
+		return false
+	}
+
+	replacement := s.evaluatedPCI[pci]
+	if replacement == "" || replacement == uuid {
+		return false
+	}
+
+	_, replacementFailed := s.gpuFailures[replacement]
+
+	return !replacementFailed
 }
 
 // A recovery without entities clears the entire check. One poll must cover
@@ -279,7 +360,7 @@ func (s dcgmSnapshot) canRecoverNode(collection map[string]dcgmOutage) bool {
 	}
 
 	for uuid, ep := range collection {
-		if uuid != "" && ep.raised && !s.evaluatedGPUs[uuid] {
+		if uuid != "" && ep.raised {
 			return false
 		}
 	}

@@ -31,6 +31,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/dynamicpb"
+	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/internal/mocknvhv"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/verdict"
@@ -432,7 +433,7 @@ func TestEvaluateDecodesSkippedChecksAndObservedIntMaps(t *testing.T) {
 			AffectedEntities: []string{"GPU-1"},
 			OperationalState: "monitor",
 			ObservedStrings:  map[string]string{"dcgm_gpu_id": "GPU-1", "dcgm_pci_address": "00000000:1A:00.0"},
-			ObservedIntMaps:  map[string]map[int64]int64{"dcgm_unknown_codes": {123: 20, 999: 10}},
+			DCGMUnknownCodes: map[int64]int64{123: 20, 999: 10},
 		}},
 		Skipped: []verdict.Result{
 			{
@@ -534,27 +535,6 @@ func TestNewSchemaRejectsWrongTypedOptionalFields(t *testing.T) {
 			},
 			"skip_reason",
 		},
-		"number_value wrong type": {
-			func(f *descriptorpb.FileDescriptorProto) {
-				withValueMessage(f, "number_value", descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum())
-			},
-			"number_value must be a double",
-		},
-		"struct_value wrong type": {
-			func(f *descriptorpb.FileDescriptorProto) {
-				withValueMessage(f, "struct_value", descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum())
-			},
-			"struct_value must be a message",
-		},
-		"struct_value fields map value mismatches value descriptor": {
-			func(f *descriptorpb.FileDescriptorProto) {
-				// MyValue.struct_value points at google.protobuf.Struct whose fields
-				// map values are google.protobuf.Value, not MyValue.
-				withValueMessage(f, "struct_value", descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum())
-				message(f, "MyValue").Field[0].TypeName = proto.String(".google.protobuf.Struct")
-			},
-			"fields must be a map of",
-		},
 		"skip_reason missing CHECK_DISABLED": {
 			func(f *descriptorpb.FileDescriptorProto) {
 				renameEnumValue(f, "SkipReason", "CHECK_DISABLED", "DISABLED")
@@ -576,7 +556,7 @@ func TestNewSchemaRejectsWrongTypedOptionalFields(t *testing.T) {
 	}
 }
 
-func TestDecodeIntMapIgnoresNonIntegerEntries(t *testing.T) {
+func TestDCGMUnknownCodesIgnoresNonIntegerEntries(t *testing.T) {
 	files, err := buildFiles(map[string]*descriptorpb.FileDescriptorProto{
 		mocknvhv.FileDescriptorProto().GetName(): mocknvhv.FileDescriptorProto(),
 	})
@@ -585,30 +565,31 @@ func TestDecodeIntMapIgnoresNonIntegerEntries(t *testing.T) {
 	s, err := newSchema(files)
 	require.NoError(t, err)
 
-	makeStruct := func(entries map[string]any) protoreflect.Map {
-		sm := dynamicpb.NewMessage(s.valueStruct.Message())
-		m := sm.Mutable(s.structFields).Map()
-		valDesc := s.structFields.MapValue().Message()
+	makeObserved := func(entries map[string]any) protoreflect.Map {
+		cm := dynamicpb.NewMessage(s.check.id.ContainingMessage())
+		m := cm.Mutable(s.check.observed).Map()
 
-		for k, v := range entries {
-			vm := dynamicpb.NewMessage(valDesc)
-			switch typed := v.(type) {
-			case float64:
-				vm.Set(s.valueNumber, protoreflect.ValueOfFloat64(typed))
-			case string:
-				vm.Set(s.valueString, protoreflect.ValueOfString(typed))
-			}
+		val, err := structpb.NewValue(entries)
+		require.NoError(t, err)
 
-			m.Set(protoreflect.ValueOfString(k).MapKey(), protoreflect.ValueOfMessage(vm))
-		}
+		raw, err := proto.Marshal(val)
+		require.NoError(t, err)
+
+		dynVal := dynamicpb.NewMessage(s.check.observed.MapValue().Message())
+		require.NoError(t, proto.Unmarshal(raw, dynVal))
+
+		m.Set(protoreflect.ValueOfString(observedDCGMUnknownCodes).MapKey(), protoreflect.ValueOfMessage(dynVal))
 
 		return m
 	}
 
-	assert.Equal(t, map[int64]int64{123: 20}, s.decodeIntMap(makeStruct(map[string]any{"123": float64(20)})))
-	assert.Nil(t, s.decodeIntMap(makeStruct(map[string]any{"not_an_int": float64(20)})))
-	assert.Nil(t, s.decodeIntMap(makeStruct(map[string]any{"123": float64(1.5)})))
-	assert.Nil(t, s.decodeIntMap(makeStruct(map[string]any{"123": float64(1e20)})))
-	assert.Nil(t, s.decodeIntMap(makeStruct(map[string]any{"123": "twenty"})))
-	assert.Nil(t, s.decodeIntMap(makeStruct(map[string]any{"123": float64(20), "456": "bad"})), "no partial map")
+	assert.Equal(t, map[int64]int64{123: 20}, s.dcgmUnknownCodes(makeObserved(map[string]any{"123": float64(20)})))
+	assert.Nil(t, s.dcgmUnknownCodes(makeObserved(map[string]any{"not_an_int": float64(20)})))
+	assert.Nil(t, s.dcgmUnknownCodes(makeObserved(map[string]any{"123": float64(1.5)})))
+	assert.Nil(t, s.dcgmUnknownCodes(makeObserved(map[string]any{"123": float64(1e20)})))
+	assert.Nil(t, s.dcgmUnknownCodes(makeObserved(map[string]any{"123": "twenty"})))
+	assert.Nil(t, s.dcgmUnknownCodes(makeObserved(map[string]any{"123": float64(20), "456": "bad"})), "no partial map")
+	assert.Nil(t, s.dcgmUnknownCodes(makeObserved(map[string]any{"123": float64(20), "456": nil})), "no null value")
+	assert.Nil(t, s.dcgmUnknownCodes(makeObserved(map[string]any{"456": nil})), "single null value")
+	assert.Nil(t, s.dcgmUnknownCodes(makeObserved(map[string]any{})), "empty map")
 }

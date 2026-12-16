@@ -104,7 +104,8 @@ type dcgmTracker struct {
 	gpuPCI  map[string]string
 	outages dcgmOutages
 
-	archSkipLogged bool
+	archSkipLogged     bool
+	disabledSkipLogged bool
 }
 
 func newDCGMTracker(cfg Config) *dcgmTracker {
@@ -133,37 +134,31 @@ func newDCGMTracker(cfg Config) *dcgmTracker {
 
 // dcgmSnapshot is the classified DCGM portion of a single NVHV verdict.
 type dcgmSnapshot struct {
-	dcgmBusy           bool
-	dcgmResultCount    int
-	archSkippedCount   int
-	otherSkippedCount  int
-	sourceFailures     map[string]string // keyed by lowercase NVHV category; "" blocks all categories
-	sourceFailureMsg   string
-	suppressedIMEX     bool
-	missingUUID        bool
-	responded          bool // any non-UNKNOWN dcgm_health_* result (including INFO or unnamed)
-	identifiedResponse bool // any non-UNKNOWN dcgm_health_* result carrying a GPU UUID
-	evaluatedGPUs      map[string]bool
-	gpuFailures        map[string]string // first UNKNOWN per UUID; "" is the node-level scope
-	watchPolls         map[dcgmWatchKey]*dcgmWatchPoll
+	dcgmBusy             bool
+	dcgmResultCount      int
+	archSkippedCount     int
+	disabledSkippedCount int
+	otherSkippedCount    int
+	sourceFailures       map[string]string // keyed by lowercase NVHV category; "" blocks all categories
+	sourceFailureMsg     string
+	suppressedIMEX       bool
+	missingUUID          bool
+	responded            bool // any non-UNKNOWN dcgm_health_* result (including INFO or unnamed)
+	identifiedResponse   bool // any non-UNKNOWN dcgm_health_* result carrying a GPU UUID
+	evaluatedGPUs        map[string]bool
+	evaluatedPCI         map[string]string // normalized PCI -> evaluated GPU UUID
+	gpuFailures          map[string]string // first UNKNOWN per UUID; "" is the node-level scope
+	gpuFailureCats       map[string]map[string]bool
+	watchPolls           map[dcgmWatchKey]*dcgmWatchPoll
 }
 
 func (t *dcgmTracker) plan(v *verdict.Verdict) dcgmPlan {
 	snap := t.classify(v)
 	p := dcgmPlan{outages: t.outages}
 
-	// All dcgm_health_* checks skipped solely due to SIGNAL_UNAVAILABLE_ARCHITECTURE.
-	if snap.onlyUnsupportedArchitecture() {
-		if !t.archSkipLogged {
-			slog.Warn("All DCGM health checks were skipped due to unsupported GPU architecture",
-				"node", t.nodeName, "skipped", snap.archSkippedCount)
-			t.archSkipLogged = true
-		}
-
+	if t.handleSkippedOnly(snap) {
 		return p
 	}
-
-	t.archSkipLogged = false
 
 	if snap.wholeDCGMOutage() {
 		t.planConnectivityOutage(snap.sourceFailureMsg, &p)
@@ -182,6 +177,36 @@ func (t *dcgmTracker) plan(v *verdict.Verdict) dcgmPlan {
 	}
 
 	return p
+}
+
+func (t *dcgmTracker) handleSkippedOnly(snap dcgmSnapshot) bool {
+	if snap.onlyUnsupportedArchitecture() {
+		if !t.archSkipLogged {
+			slog.Warn("All DCGM health checks were skipped due to unsupported GPU architecture",
+				"node", t.nodeName, "skipped", snap.archSkippedCount)
+			t.archSkipLogged = true
+		}
+
+		t.disabledSkipLogged = false
+
+		return true
+	}
+
+	t.archSkipLogged = false
+
+	if snap.onlyDisabledChecks() {
+		if !t.disabledSkipLogged {
+			slog.Warn("All applicable DCGM health checks are disabled in NVHV configuration",
+				"node", t.nodeName, "disabled", snap.disabledSkippedCount, "archSkipped", snap.archSkippedCount)
+			t.disabledSkipLogged = true
+		}
+
+		return true
+	}
+
+	t.disabledSkipLogged = false
+
+	return false
 }
 
 func (s dcgmSnapshot) wholeDCGMOutage() bool {
@@ -206,15 +231,29 @@ func (s dcgmSnapshot) hasSourceFailureFor(category string) bool {
 	return catFailed
 }
 
+func (s dcgmSnapshot) hasGPUFailureFor(uuid, category string) bool {
+	cats := s.gpuFailureCats[uuid]
+
+	return cats[""] || cats[category]
+}
+
 func (s dcgmSnapshot) onlyUnsupportedArchitecture() bool {
-	return !s.dcgmBusy && s.dcgmResultCount == 0 && s.archSkippedCount > 0 && s.otherSkippedCount == 0
+	return !s.dcgmBusy && s.dcgmResultCount == 0 &&
+		s.archSkippedCount > 0 && s.disabledSkippedCount == 0 && s.otherSkippedCount == 0
+}
+
+func (s dcgmSnapshot) onlyDisabledChecks() bool {
+	return !s.dcgmBusy && s.dcgmResultCount == 0 &&
+		s.disabledSkippedCount > 0 && s.otherSkippedCount == 0
 }
 
 func (t *dcgmTracker) classify(v *verdict.Verdict) dcgmSnapshot {
 	snap := dcgmSnapshot{
 		sourceFailures: map[string]string{},
 		evaluatedGPUs:  map[string]bool{},
+		evaluatedPCI:   map[string]string{},
 		gpuFailures:    map[string]string{},
+		gpuFailureCats: map[string]map[string]bool{},
 		watchPolls:     map[dcgmWatchKey]*dcgmWatchPoll{},
 	}
 
@@ -254,13 +293,14 @@ func recordSkippedDCGMCheck(r verdict.Result, snap *dcgmSnapshot) {
 		return
 	}
 
-	if r.SkipReason == verdict.SkipReasonArchUnsupported {
+	switch r.SkipReason {
+	case verdict.SkipReasonArchUnsupported:
 		snap.archSkippedCount++
-
-		return
+	case verdict.SkipReasonCheckDisabled:
+		snap.disabledSkippedCount++
+	default:
+		snap.otherSkippedCount++
 	}
-
-	snap.otherSkippedCount++
 }
 
 func (t *dcgmTracker) classifyResult(r verdict.Result, snap *dcgmSnapshot) {
@@ -298,8 +338,19 @@ func (t *dcgmTracker) classifyResult(r verdict.Result, snap *dcgmSnapshot) {
 
 	wp := ensureWatchPoll(snap, wk, pci)
 
-	if t.classifyEvaluatedResult(r, stem, gpuUUID, wp) && gpuUUID != "" {
-		snap.evaluatedGPUs[gpuUUID] = true
+	if t.classifyEvaluatedResult(r, stem, gpuUUID, wp) {
+		recordEvaluatedGPU(snap, gpuUUID, pci)
+	}
+}
+
+func recordEvaluatedGPU(snap *dcgmSnapshot, gpuUUID, pci string) {
+	if gpuUUID == "" {
+		return
+	}
+
+	snap.evaluatedGPUs[gpuUUID] = true
+	if pci != "" {
+		snap.evaluatedPCI[pci] = gpuUUID
 	}
 }
 
@@ -319,6 +370,7 @@ func ensureWatchPoll(snap *dcgmSnapshot, wk dcgmWatchKey, pci string) *dcgmWatch
 
 func (snap *dcgmSnapshot) recordCollectionFailure(r verdict.Result, gpuUUID string) {
 	msg := strings.Join(r.Messages, "; ")
+	cat := strings.ToLower(strings.TrimSpace(r.Category))
 
 	if slices.Contains(r.AffectedEntities, dcgmSourceEntity) {
 		if isLegacyIMEXSourceFailure(r.Category, r.Messages) {
@@ -327,7 +379,6 @@ func (snap *dcgmSnapshot) recordCollectionFailure(r verdict.Result, gpuUUID stri
 			return
 		}
 
-		cat := strings.ToLower(strings.TrimSpace(r.Category))
 		if _, exists := snap.sourceFailures[cat]; !exists {
 			snap.sourceFailures[cat] = msg
 		}
@@ -346,6 +397,12 @@ func (snap *dcgmSnapshot) recordCollectionFailure(r verdict.Result, gpuUUID stri
 	if _, exists := snap.gpuFailures[gpuUUID]; !exists {
 		snap.gpuFailures[gpuUUID] = msg
 	}
+
+	if snap.gpuFailureCats[gpuUUID] == nil {
+		snap.gpuFailureCats[gpuUUID] = map[string]bool{}
+	}
+
+	snap.gpuFailureCats[gpuUUID][cat] = true
 }
 
 // isLegacyIMEXSourceFailure reports whether a dcgm_health source failure in
@@ -434,7 +491,7 @@ func (t *dcgmTracker) addCode(
 }
 
 func (t *dcgmTracker) classifyCatchAll(r verdict.Result, gpuUUID string, wp *dcgmWatchPoll) bool {
-	rawCodes := r.ObservedIntMaps[dcgmObservedUnknownCode]
+	rawCodes := r.DCGMUnknownCodes
 	if len(rawCodes) == 0 {
 		slog.Warn("DCGM catch-all check reported WARNING without dcgm_unknown_codes; holding recovery",
 			"node", t.nodeName, "check", r.CheckID, "gpu", gpuUUID)
@@ -477,9 +534,9 @@ func (t *dcgmTracker) planWatches(snap dcgmSnapshot, p *dcgmPlan) {
 
 	for _, wk := range keys {
 		wp := snap.watchPolls[wk]
-		_, failed := snap.gpuFailures[wk.gpuUUID]
-		catFailed := snap.hasSourceFailureFor(dcgmWatchCategory(wk.checkName))
-		complete := !wp.incomplete && !catFailed && !snap.missingUUID && !failed
+		cat := dcgmWatchCategory(wk.checkName)
+		catFailed := snap.hasSourceFailureFor(cat) || snap.hasGPUFailureFor(wk.gpuUUID, cat)
+		complete := !wp.incomplete && !catFailed && !snap.missingUUID
 		t.reconcileWatch(wk, wp, complete, p)
 	}
 }

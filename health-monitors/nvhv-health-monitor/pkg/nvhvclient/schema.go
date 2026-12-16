@@ -17,7 +17,6 @@ package nvhvclient
 import (
 	"encoding/json"
 	"fmt"
-	"math"
 	"slices"
 	"strconv"
 	"time"
@@ -35,7 +34,8 @@ const (
 	timestampName = "google.protobuf.Timestamp"
 	valueName     = "google.protobuf.Value"
 
-	observedEvents = "events"
+	observedEvents           = "events"
+	observedDCGMUnknownCodes = "dcgm_unknown_codes"
 )
 
 // schema is NVHV's verdict schema as the monitor reads it: the Evaluate method
@@ -50,10 +50,7 @@ type schema struct {
 	check                     checkFields
 	action                    actionFields
 	valueString               protoreflect.FieldDescriptor // string_value of google.protobuf.Value
-	valueNumber               protoreflect.FieldDescriptor // number_value of google.protobuf.Value
-	valueStruct               protoreflect.FieldDescriptor // struct_value of google.protobuf.Value
-	structFields              protoreflect.FieldDescriptor // fields of google.protobuf.Struct
-	// valueIsStruct: observed values are google.protobuf.Value, so lists can be read.
+	// valueIsStruct: observed values are google.protobuf.Value, so lists and structs can be read.
 	valueIsStruct bool
 }
 
@@ -303,53 +300,20 @@ func (s *schema) checkSeverities() error {
 	return nil
 }
 
-// bindValue finds string_value, number_value, and struct_value in the message
-// of an observed value.
+// bindValue finds string_value in the message of an observed value.
 func (s *schema) bindValue() error {
 	vm := s.check.observed.MapValue().Message()
 	s.valueIsStruct = vm.FullName() == valueName
 
-	var err error
-
 	// A value without string_value just has no observed strings. If it has one,
 	// it must be a plain string: reading another type as a string would turn
 	// a number into text without any error.
-	if s.valueString, err = optionalScalarField(vm, "string_value", protoreflect.StringKind); err != nil {
-		return err
+	v := vm.Fields().ByName("string_value")
+	if v != nil && (v.Kind() != protoreflect.StringKind || v.IsList() || v.IsMap()) {
+		return fmt.Errorf("%w: %s must be a string", ErrIncompatibleSchema, v.FullName())
 	}
 
-	if s.valueNumber, err = optionalScalarField(vm, "number_value", protoreflect.DoubleKind); err != nil {
-		return err
-	}
-
-	return s.bindValueStruct(vm)
-}
-
-func optionalScalarField(
-	md protoreflect.MessageDescriptor, name protoreflect.Name, kind protoreflect.Kind,
-) (protoreflect.FieldDescriptor, error) {
-	v := md.Fields().ByName(name)
-	if v != nil && (v.Kind() != kind || v.IsList() || v.IsMap()) {
-		return nil, fmt.Errorf("%w: %s must be a %s", ErrIncompatibleSchema, v.FullName(), kind)
-	}
-
-	return v, nil
-}
-
-func (s *schema) bindValueStruct(vm protoreflect.MessageDescriptor) error {
-	v, err := optionalScalarField(vm, "struct_value", protoreflect.MessageKind)
-	if err != nil || v == nil {
-		return err
-	}
-
-	fields := v.Message().Fields().ByName("fields")
-	if fields == nil || !fields.IsMap() || fields.MapValue().Kind() != protoreflect.MessageKind ||
-		fields.MapValue().Message() != vm {
-		return fmt.Errorf("%w: %s.fields must be a map of %s", ErrIncompatibleSchema, v.Message().FullName(), vm.FullName())
-	}
-
-	s.valueStruct = v
-	s.structFields = fields
+	s.valueString = v
 
 	return nil
 }
@@ -405,8 +369,9 @@ func (s *schema) decodeResult(m protoreflect.Message, allowUnspecifiedSeverity b
 		Skipped:          m.Get(c.skipped).Bool(),
 		Messages:         stringList(m.Get(c.messages).List()),
 		AffectedEntities: stringList(m.Get(c.entities).List()),
+		ObservedStrings:  s.observedStrings(observedMap),
+		DCGMUnknownCodes: s.dcgmUnknownCodes(observedMap),
 	}
-	s.decodeObservedValues(observedMap, &r)
 
 	if c.skipReason != nil && m.Has(c.skipReason) {
 		r.SkipReason = enumName(m, c.skipReason)
@@ -425,61 +390,61 @@ func (s *schema) decodeResult(m protoreflect.Message, allowUnspecifiedSeverity b
 	return r, nil
 }
 
-// Read strings and integer maps (such as dcgm_unknown_codes) in one pass.
-func (s *schema) decodeObservedValues(m protoreflect.Map, r *verdict.Result) {
+func (s *schema) observedStrings(m protoreflect.Map) map[string]string {
+	if s.valueString == nil {
+		return nil
+	}
+
+	var out map[string]string
+
 	m.Range(func(k protoreflect.MapKey, v protoreflect.Value) bool {
 		vm := v.Message()
-		if s.valueString != nil && vm.Has(s.valueString) {
-			if r.ObservedStrings == nil {
-				r.ObservedStrings = map[string]string{}
-			}
-
-			r.ObservedStrings[k.String()] = vm.Get(s.valueString).String()
-		}
-
-		if s.valueStruct == nil || s.valueNumber == nil || !vm.Has(s.valueStruct) {
+		if !vm.Has(s.valueString) {
 			return true
 		}
 
-		parsed := s.decodeIntMap(vm.Get(s.valueStruct).Message().Get(s.structFields).Map())
-		if len(parsed) == 0 {
-			return true
+		if out == nil {
+			out = map[string]string{}
 		}
 
-		if r.ObservedIntMaps == nil {
-			r.ObservedIntMaps = map[string]map[int64]int64{}
-		}
-
-		r.ObservedIntMaps[k.String()] = parsed
+		out[k.String()] = vm.Get(s.valueString).String()
 
 		return true
 	})
+
+	return out
 }
 
-func (s *schema) decodeIntMap(fields protoreflect.Map) map[int64]int64 {
-	parsed := make(map[int64]int64, fields.Len())
-
-	fields.Range(func(k protoreflect.MapKey, v protoreflect.Value) bool {
-		keyInt, err := strconv.ParseInt(k.String(), 10, 64)
-		vm := v.Message()
-
-		if err != nil || !vm.Has(s.valueNumber) {
-			return false
-		}
-
-		num := vm.Get(s.valueNumber).Float()
-		if math.IsNaN(num) || math.IsInf(num, 0) || math.Trunc(num) != num || num < -0x1p63 || num >= 0x1p63 {
-			return false
-		}
-
-		parsed[keyInt] = int64(num)
-
-		return true
-	})
-
-	// Never return a partial map: a missing code could clear an active fault.
-	if len(parsed) != fields.Len() {
+// dcgmUnknownCodes decodes an observed google.protobuf.Value struct for
+// dcgm_unknown_codes into map[int64]int64. Non-integer keys or values fail the
+// whole map so a partial map can never clear an active fault.
+func (s *schema) dcgmUnknownCodes(m protoreflect.Map) map[int64]int64 {
+	if !s.valueIsStruct {
 		return nil
+	}
+
+	v := m.Get(protoreflect.ValueOfString(observedDCGMUnknownCodes).MapKey())
+	if !v.IsValid() {
+		return nil
+	}
+
+	data, err := protojson.Marshal(v.Message().Interface())
+	if err != nil {
+		return nil
+	}
+
+	var raw map[int64]*int64
+	if err := json.Unmarshal(data, &raw); err != nil || len(raw) == 0 {
+		return nil
+	}
+
+	parsed := make(map[int64]int64, len(raw))
+	for k, val := range raw {
+		if val == nil {
+			return nil
+		}
+
+		parsed[k] = *val
 	}
 
 	return parsed

@@ -81,9 +81,9 @@ type Result struct {
 	RemediationActions []string
 	// ObservedStrings holds the observed values that are strings, by name.
 	ObservedStrings map[string]string
-	// ObservedIntMaps holds observed struct values whose keys parse as int64
-	// and whose values are integral numbers (such as dcgm_unknown_codes).
-	ObservedIntMaps map[string]map[int64]int64
+	// DCGMUnknownCodes holds a DCGM catch-all check's observed
+	// dcgm_unknown_codes map (DCGM error code number -> DCGM health result).
+	DCGMUnknownCodes map[int64]int64
 	// XidEvents is an Xid result's observed "events", one per distinct line.
 	XidEvents []XidEvent
 	// XidEventsErr is set when the observed "events" value could not be read.

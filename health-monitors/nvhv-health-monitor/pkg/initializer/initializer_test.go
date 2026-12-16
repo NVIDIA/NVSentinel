@@ -59,7 +59,12 @@ func TestValidate(t *testing.T) {
 	assert.Equal(t, pb.ProcessingStrategy_STORE_ONLY, got.strategy)
 	assert.Equal(t, pb.ProcessingStrategy_EXECUTE_REMEDIATION, got.dcgmStrategy)
 
-	for _, invalid := range []string{"UNSPECIFIED", "BOGUS", "STORE_AND_ANALYSE"} {
+	ok.DCGMProcessingStrategy = "STORE_AND_ANALYSE"
+	got, err = validate(ok)
+	require.NoError(t, err)
+	assert.Equal(t, pb.ProcessingStrategy_STORE_AND_ANALYSE, got.dcgmStrategy)
+
+	for _, invalid := range []string{"UNSPECIFIED", "BOGUS"} {
 		ok.DCGMProcessingStrategy = invalid
 		_, err = validate(ok)
 		assert.ErrorContains(t, err, "unexpected dcgm-processing-strategy value")

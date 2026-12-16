@@ -254,7 +254,7 @@ func validateDCGM(params Params, fallback pb.ProcessingStrategy) (pb.ProcessingS
 	if params.DCGMProcessingStrategy != "" {
 		var err error
 
-		if dcgmStrategy, err = parseDCGMStrategy("dcgm-processing-strategy", params.DCGMProcessingStrategy); err != nil {
+		if dcgmStrategy, err = parseStrategy("dcgm-processing-strategy", params.DCGMProcessingStrategy); err != nil {
 			return 0, nil, err
 		}
 	}
@@ -274,19 +274,6 @@ func parseStrategy(name, value string) (pb.ProcessingStrategy, error) {
 	}
 
 	return pb.ProcessingStrategy(v), nil
-}
-
-func parseDCGMStrategy(name, value string) (pb.ProcessingStrategy, error) {
-	s, err := parseStrategy(name, value)
-	if err != nil {
-		return 0, err
-	}
-
-	if s != pb.ProcessingStrategy_STORE_ONLY && s != pb.ProcessingStrategy_EXECUTE_REMEDIATION {
-		return 0, fmt.Errorf("unexpected %s value: %q (must be STORE_ONLY or EXECUTE_REMEDIATION)", name, value)
-	}
-
-	return s, nil
 }
 
 const maxNVHVReply = 64 << 20

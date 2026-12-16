@@ -75,7 +75,7 @@ func newDCGMHarness(t *testing.T, edit func(*Config)) *dcgmHarness {
 func mustDCGMPolicy(t *testing.T, suppressed []string, overrides map[string]string) *DCGMPolicy {
 	t.Helper()
 
-	p, err := ParseDCGMPolicy(suppressed, overrides)
+	p, err := parseDCGMPolicy(suppressed, overrides)
 	require.NoError(t, err)
 
 	return p
@@ -348,11 +348,9 @@ func TestDCGMCatchAll_NumericCodes(t *testing.T) {
 	h := newDCGMHarness(t, nil)
 
 	catchAll := dcgmResult("dcgm_health_unknown_gpu", "gpu", verdict.Warning, "GPU-1", "0000:1a:00.0")
-	catchAll.ObservedIntMaps = map[string]map[int64]int64{
-		dcgmObservedUnknownCode: {
-			123: 20, // FAIL -> NONE, non-fatal
-			998: 10, // WARN -> NONE, non-fatal
-		},
+	catchAll.DCGMUnknownCodes = map[int64]int64{
+		123: 20, // FAIL -> NONE, non-fatal
+		998: 10, // WARN -> NONE, non-fatal
 	}
 
 	h.poll(catchAll)
@@ -376,7 +374,7 @@ func TestDCGMCatchAll_NumericCodes(t *testing.T) {
 
 	// NVLink catch-all routes to NVHVGpuNvlinkWatch; malformed empty dcgm_unknown_codes holds recovery until PASS.
 	nvUnknown := dcgmResult("dcgm_health_unknown_nvlink", "nvlink", verdict.Warning, "GPU-1", "0000:1a:00.0")
-	nvUnknown.ObservedIntMaps = map[string]map[int64]int64{dcgmObservedUnknownCode: {998: 20}}
+	nvUnknown.DCGMUnknownCodes = map[int64]int64{998: 20}
 	nvPass := dcgmResult("dcgm_health_nvlink_down", "nvlink", verdict.Pass, "GPU-1", "0000:1a:00.0")
 	h.poll(nvPass, nvUnknown)
 	require.Len(t, h.batches, 2)
@@ -820,10 +818,10 @@ func TestDCGMIncompleteSnapshot_TruncationMissingUUIDAndUnownedErrorHoldRecoveri
 	h.poll(passGPU1, unowned)
 	assert.Len(t, h.batches, 2, "unowned error alongside valid GPU results must hold recovery without raising outage")
 
-	// Sibling truncation on GPU-1 also holds both watch recovery and GPU collection recovery.
-	pcieTrunc := dcgmUnknownResult("dcgm_health_pci_replay_rate", "pcie", []string{"GPU-1"}, "DCGM may have omitted incidents at its limit")
-	h.poll(passGPU1, pcieTrunc)
-	assert.Len(t, h.batches, 2, "truncation on GPU-1 must hold sibling watch recovery and GPU outage recovery")
+	// Truncation on a sibling check in the same category holds both watch and GPU collection recovery.
+	gpuTrunc := dcgmUnknownResult("dcgm_health_power_unreadable", "gpu", []string{"GPU-1"}, "DCGM may have omitted incidents at its limit")
+	h.poll(passGPU1, gpuTrunc)
+	assert.Len(t, h.batches, 2, "truncation in same category on GPU-1 must hold watch recovery and GPU outage recovery")
 
 	// An unidentified error holds watch recovery, not a successful named GPU's collection recovery.
 	missingUUID := dcgmUnknownResult("dcgm_health_power_unreadable", "gpu", nil, "GPU UUID unavailable")
@@ -883,7 +881,7 @@ func TestParseDCGMPolicy(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			p, err := ParseDCGMPolicy(tt.suppressed, tt.overrides)
+			p, err := parseDCGMPolicy(tt.suppressed, tt.overrides)
 			if tt.wantErr == "" {
 				require.NoError(t, err)
 				assert.NotNil(t, p)
@@ -1304,6 +1302,8 @@ func TestDCGMArchSkips(t *testing.T) {
 	}
 	disabled := mem
 	disabled.SkipReason = verdict.SkipReasonCheckDisabled
+	otherSkip := mem
+	otherSkip.SkipReason = "SENSOR_MISSING"
 
 	for _, tc := range []struct {
 		name   string
@@ -1311,8 +1311,12 @@ func TestDCGMArchSkips(t *testing.T) {
 		outage bool
 	}{
 		{"unsupported only", verdict.Verdict{Skipped: []verdict.Result{archSkip, mem}}, false},
-		{"mixed skips", verdict.Verdict{Skipped: []verdict.Result{archSkip, disabled}}, true},
-		{"busy", verdict.Verdict{Skipped: []verdict.Result{archSkip}, Results: []verdict.Result{dcgmBusyResult("dcgm")}}, true},
+		{"disabled only", verdict.Verdict{Skipped: []verdict.Result{disabled}}, false},
+		{"disabled plus opposite-fabric arch skip", verdict.Verdict{Skipped: []verdict.Result{archSkip, disabled}}, false},
+		{"other skip reason raises outage", verdict.Verdict{Skipped: []verdict.Result{archSkip, otherSkip}}, true},
+		{"disabled plus other skip reason raises outage", verdict.Verdict{Skipped: []verdict.Result{disabled, otherSkip}}, true},
+		{"busy with arch skip", verdict.Verdict{Skipped: []verdict.Result{archSkip}, Results: []verdict.Result{dcgmBusyResult("dcgm")}}, true},
+		{"busy with disabled skip", verdict.Verdict{Skipped: []verdict.Result{disabled}, Results: []verdict.Result{dcgmBusyResult("dcgm")}}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newDCGMHarness(t, nil)
@@ -1332,25 +1336,33 @@ func TestDCGMArchSkips(t *testing.T) {
 		})
 	}
 
-	t.Run("arch skip alongside evaluated DCGM fault and recovery publishes normally", func(t *testing.T) {
-		h := newDCGMHarness(t, nil)
+	for _, sc := range []struct {
+		name string
+		skip verdict.Result
+	}{
+		{"arch skip alongside evaluated DCGM fault and recovery publishes normally", archSkip},
+		{"disabled skip alongside evaluated DCGM fault and recovery publishes normally", disabled},
+	} {
+		t.Run(sc.name, func(t *testing.T) {
+			h := newDCGMHarness(t, nil)
 
-		h.pollVerdicts(&verdict.Verdict{
-			Results: []verdict.Result{dcgmResult("dcgm_health_row_remap_failure", "gpu", verdict.Critical, "GPU-1", "0000:1a:00.0")},
-			Skipped: []verdict.Result{archSkip},
-		})
-		require.Len(t, h.batches, 1)
-		assert.Equal(t, DCGMWatchMem, h.batches[0][0].CheckName)
-		assert.False(t, h.batches[0][0].IsHealthy)
+			h.pollVerdicts(&verdict.Verdict{
+				Results: []verdict.Result{dcgmResult("dcgm_health_row_remap_failure", "gpu", verdict.Critical, "GPU-1", "0000:1a:00.0")},
+				Skipped: []verdict.Result{sc.skip},
+			})
+			require.Len(t, h.batches, 1)
+			assert.Equal(t, DCGMWatchMem, h.batches[0][0].CheckName)
+			assert.False(t, h.batches[0][0].IsHealthy)
 
-		h.pollVerdicts(&verdict.Verdict{
-			Results: []verdict.Result{dcgmResult("dcgm_health_row_remap_failure", "gpu", verdict.Pass, "GPU-1", "0000:1a:00.0")},
-			Skipped: []verdict.Result{archSkip},
+			h.pollVerdicts(&verdict.Verdict{
+				Results: []verdict.Result{dcgmResult("dcgm_health_row_remap_failure", "gpu", verdict.Pass, "GPU-1", "0000:1a:00.0")},
+				Skipped: []verdict.Result{sc.skip},
+			})
+			require.Len(t, h.batches, 2)
+			assert.Equal(t, DCGMWatchMem, h.batches[1][0].CheckName)
+			assert.True(t, h.batches[1][0].IsHealthy)
 		})
-		require.Len(t, h.batches, 2)
-		assert.Equal(t, DCGMWatchMem, h.batches[1][0].CheckName)
-		assert.True(t, h.batches[1][0].IsHealthy)
-	})
+	}
 }
 
 func TestUpgradeClearsDisabledGPUCollectionFailure(t *testing.T) {
@@ -1761,5 +1773,247 @@ func TestDCGMLegacyIMEXSourceFailure_FilteredAndFailClosed(t *testing.T) {
 				assert.False(t, isLegacyIMEXSourceFailure(tc.category, []string{tc.msg}))
 			})
 		}
+	})
+}
+
+func TestDCGMCollectionTimerResetsAndCategoryRecovery_DuringUnrelatedSourceFailure(t *testing.T) {
+	h := newDCGMHarness(t, nil)
+
+	nvlinkUnowned := dcgmUnknownResult(
+		"dcgm_health_nvlink_down", "nvlink", []string{dcgmSourceEntity}, "DCGM_ST_NOT_SUPPORTED",
+	)
+	gpu1Err := dcgmUnknownResult("dcgm_health_row_remap_failure", "gpu", []string{"GPU-1"}, "DCGM_ST_NVML_ERROR")
+	gpu1Pass := dcgmResult("dcgm_health_row_remap_failure", "gpu", verdict.Pass, "GPU-1", "0000:1a:00.0")
+	pciePass := dcgmResult("dcgm_health_pci_replay_rate", "pcie", verdict.Pass, "GPU-1", "0000:1a:00.0")
+
+	// Transient GPU-1 UNKNOWN at t=0, followed by clean poll while nvlink has an unowned error.
+	// The unraised timer must reset so another single blip >5m later does not raise a fatal outage.
+	h.poll(gpu1Err, pciePass, nvlinkUnowned)
+	require.Len(t, h.batches, 1) // connectivity + pcie baseline
+
+	h.now = h.now.Add(15 * time.Second)
+	h.poll(gpu1Pass, pciePass, nvlinkUnowned)
+	require.Len(t, h.batches, 2) // mem baseline
+
+	h.now = h.now.Add(6 * time.Minute)
+	h.poll(gpu1Err, pciePass, nvlinkUnowned)
+	assert.Len(t, h.batches, 2, "reset unraised timer must not fire on isolated glitches >5m apart")
+
+	// Sustained gpu-category outage raises, then recovers even while nvlink still has an unowned error.
+	h.now = h.now.Add(6 * time.Minute)
+	h.poll(gpu1Err, pciePass, nvlinkUnowned)
+	require.Len(t, h.batches, 3)
+	require.Len(t, h.batches[2], 1)
+	assert.Equal(t, DCGMGPUCollectionCheckName, h.batches[2][0].CheckName)
+	assert.False(t, h.batches[2][0].IsHealthy)
+
+	h.poll(gpu1Pass, pciePass, nvlinkUnowned)
+	require.Len(t, h.batches, 4)
+	require.Len(t, h.batches[3], 1)
+	assert.Equal(t, DCGMGPUCollectionCheckName, h.batches[3][0].CheckName)
+	assert.True(t, h.batches[3][0].IsHealthy)
+}
+
+func TestDCGMGPUFailure_ScopedPerCategoryInPlanWatches(t *testing.T) {
+	h := newDCGMHarness(t, nil)
+
+	pcieFault := dcgmResult("dcgm_health_pci_replay_rate", "pcie", verdict.Critical, "GPU-1", "0000:1a:00.0")
+	pciePass := dcgmResult("dcgm_health_pci_replay_rate", "pcie", verdict.Pass, "GPU-1", "0000:1a:00.0")
+	memFault := dcgmResult("dcgm_health_row_remap_failure", "gpu", verdict.Critical, "GPU-1", "0000:1a:00.0")
+	memPass := dcgmResult("dcgm_health_row_remap_failure", "gpu", verdict.Pass, "GPU-1", "0000:1a:00.0")
+	gpuDriverErr := dcgmUnknownResult("dcgm_health_gpu_recovery_reset", "gpu", []string{"GPU-1"}, "DCGM_ST_NOT_SUPPORTED")
+
+	h.poll(pcieFault, memFault)
+	require.Len(t, h.batches, 1)
+
+	// GPU-1 driver (gpu category) is UNKNOWN while pcie and mem both PASS:
+	// PCIe watch must recover; Memory watch (same gpu category) must hold recovery.
+	h.poll(pciePass, memPass, gpuDriverErr)
+	require.Len(t, h.batches, 2)
+	require.Len(t, h.batches[1], 1)
+	assert.Equal(t, DCGMWatchPcie, h.batches[1][0].CheckName)
+	assert.True(t, h.batches[1][0].IsHealthy)
+
+	// Once gpu-category error clears, Memory watch recovers too.
+	h.poll(pciePass, memPass)
+	require.Len(t, h.batches, 3)
+	require.Len(t, h.batches[2], 1)
+	assert.Equal(t, DCGMWatchMem, h.batches[2][0].CheckName)
+	assert.True(t, h.batches[2][0].IsHealthy)
+}
+
+func TestDCGMGPUCollection_SamePCIReplacementClearsStaleUUIDWhileMissingStaysFaulted(t *testing.T) {
+	// Start from persisted state simulating a bare-metal reboot with three raised GPU outages
+	// plus a node-level outage: GPU-OLD at 0000:1a:00.0, GPU-GONE at 0000:1b:00.0, and UUID-only GPU-NOPCI.
+	h := newDCGMHarness(t, func(c *Config) {
+		c.SavedState = statefile.State{
+			DCGMGPUCollection: map[string]statefile.GPUOutageState{
+				"GPU-OLD":   {PCI: "0000:1a:00.0"},
+				"GPU-GONE":  {PCI: "0000:1b:00.0"},
+				"GPU-NOPCI": {PCI: ""},
+				"":          {},
+			},
+		}
+	})
+
+	// Unhealthy replacement at 0000:1a:00.0 (PASS + UNKNOWN) and another empty-PCI GPU must NOT clear
+	// GPU-OLD or GPU-NOPCI.
+	gpuNewPass := dcgmResult("dcgm_health_row_remap_failure", "gpu", verdict.Pass, "GPU-NEW", "00000000:1A:00.0")
+	gpuNewErr := dcgmUnknownResult("dcgm_health_pci_replay_rate", "pcie", []string{"GPU-NEW"}, "DCGM_ST_NVML_ERROR")
+	otherNoPCI := dcgmResult("dcgm_health_row_remap_failure", "gpu", verdict.Pass, "GPU-OTHER", "")
+	h.poll(gpuNewPass, gpuNewErr, otherNoPCI)
+	require.Len(t, h.batches, 1) // only connectivity + watch baselines
+
+	for _, e := range h.batches[0] {
+		assert.NotEqual(t, DCGMGPUCollectionCheckName, e.CheckName)
+	}
+
+	// GPU-NEW is now clean in GPU-OLD's PCI slot; GPU-GONE is absent and GPU-NOPCI has empty PCI.
+	// Only GPU-OLD recovers; GPU-GONE, GPU-NOPCI, and node-level stay faulted.
+	h.poll(gpuNewPass, otherNoPCI)
+	require.Len(t, h.batches, 2)
+
+	var recovered []string
+	for _, e := range h.batches[1] {
+		if e.CheckName == DCGMGPUCollectionCheckName && e.IsHealthy {
+			if len(e.EntitiesImpacted) == 0 {
+				recovered = append(recovered, "")
+			} else {
+				recovered = append(recovered, e.EntitiesImpacted[1].EntityValue)
+				assert.Equal(t, "0000:1a:00.0", e.EntitiesImpacted[0].EntityValue)
+			}
+		}
+	}
+
+	assert.Equal(t, []string{"GPU-OLD"}, recovered, "replaced GPU recovers while missing/empty-PCI/node stay faulted")
+	assert.Contains(t, h.saved.DCGMGPUCollection, "GPU-GONE")
+	assert.Contains(t, h.saved.DCGMGPUCollection, "GPU-NOPCI")
+	assert.Contains(t, h.saved.DCGMGPUCollection, "")
+	assert.NotContains(t, h.saved.DCGMGPUCollection, "GPU-OLD")
+
+	// Once GPU-NEW-2 takes GPU-GONE's slot and GPU-NOPCI itself reports clean, all remaining outages clear.
+	gpuNew2 := dcgmResult("dcgm_health_row_remap_failure", "gpu", verdict.Pass, "GPU-NEW-2", "00000000:1B:00.0")
+	gpuNoPCIPass := dcgmResult("dcgm_health_row_remap_failure", "gpu", verdict.Pass, "GPU-NOPCI", "")
+	h.poll(gpuNewPass, gpuNew2, gpuNoPCIPass)
+	require.Len(t, h.batches, 3)
+	assert.Empty(t, h.saved.DCGMGPUCollection)
+}
+
+func TestDCGMCollectionOutage_FailClosedRegressions(t *testing.T) {
+	t.Run("source-held per-GPU outage blocks entity-less node recovery", func(t *testing.T) {
+		h := newDCGMHarness(t, func(c *Config) {
+			c.SavedState = statefile.State{
+				DCGMGPUCollection: map[string]statefile.GPUOutageState{
+					"GPU-1": {PCI: "0000:1a:00.0"},
+				},
+			}
+		})
+
+		// Raise node-level outage in gpu category while nvlinkUnowned holds restored GPU-1,
+		// then poll GPU-1 PASS + nvlinkUnowned: GPU-1 stays held, so entity-less node recovery must also hold.
+		unnamedGPU := dcgmUnknownResult("dcgm_health_row_remap_failure", "gpu", nil, "GPU UUID unavailable")
+		gpu1Pass := dcgmResult("dcgm_health_row_remap_failure", "gpu", verdict.Pass, "GPU-1", "0000:1a:00.0")
+		nvlinkUnowned := dcgmUnknownResult("dcgm_health_nvlink_down", "nvlink", []string{dcgmSourceEntity}, "DCGM_ST_NOT_SUPPORTED")
+
+		h.poll(gpu1Pass, unnamedGPU, nvlinkUnowned)
+		h.now = h.now.Add(6 * time.Minute)
+		h.poll(gpu1Pass, unnamedGPU, nvlinkUnowned)
+		require.Contains(t, h.saved.DCGMGPUCollection, "GPU-1")
+		require.Contains(t, h.saved.DCGMGPUCollection, "")
+
+		// Poll 3: unnamedGPU clears, gpu1Pass baselines NVHVGpuMemWatch, but nvlinkUnowned still holds GPU-1,
+		// so NO NVHVGpuDcgmCollectionFailure recovery (neither GPU-1 nor entity-less node) may be emitted.
+		before := len(h.events())
+		h.poll(gpu1Pass, nvlinkUnowned)
+
+		for _, e := range h.events()[before:] {
+			assert.NotEqual(t, DCGMGPUCollectionCheckName, e.CheckName, "entity-less node recovery must not fire while GPU-1 is held")
+		}
+
+		assert.Contains(t, h.saved.DCGMGPUCollection, "GPU-1")
+		assert.Contains(t, h.saved.DCGMGPUCollection, "")
+	})
+
+	t.Run("unraised timers hold during INFO warmup and same-category source failures", func(t *testing.T) {
+		h := newDCGMHarness(t, nil)
+
+		gpu1Err := dcgmUnknownResult("dcgm_health_row_remap_failure", "gpu", []string{"GPU-1"}, "DCGM_ST_NVML_ERROR")
+		gpu1Info := dcgmResult("dcgm_health_clocks_event_power", "gpu", verdict.Info, "GPU-1", "0000:1a:00.0")
+		gpu2Pass := dcgmResult("dcgm_health_row_remap_failure", "gpu", verdict.Pass, "GPU-2", "0000:1b:00.0")
+		gpuUnowned := dcgmUnknownResult("dcgm_health_power_unreadable", "gpu", []string{dcgmSourceEntity}, "DCGM_ST_GENERIC_ERROR")
+
+		h.poll(gpu1Err, gpu2Pass)
+		h.now = h.now.Add(2 * time.Minute)
+		h.poll(gpu1Info, gpu2Pass) // INFO does not evaluate GPU-1 -> must NOT reset timer
+		h.now = h.now.Add(2 * time.Minute)
+		h.poll(gpuUnowned, gpu2Pass) // same-category source error -> must NOT reset timer
+		h.now = h.now.Add(2 * time.Minute)
+		h.poll(gpu1Err, gpu2Pass) // t=6m total -> raises
+
+		var raised bool
+		for _, e := range h.events() {
+			if e.CheckName == DCGMGPUCollectionCheckName && !e.IsHealthy {
+				raised = true
+			}
+		}
+
+		assert.True(t, raised, "INFO warmup and same-category source failures must not reset unraised GPU timer")
+	})
+
+	t.Run("restored outage stays fail-closed after post-restart failure in another category", func(t *testing.T) {
+		h := newDCGMHarness(t, func(c *Config) {
+			c.SavedState = statefile.State{
+				DCGMGPUCollection: map[string]statefile.GPUOutageState{
+					"GPU-1": {PCI: "0000:1a:00.0"},
+				},
+			}
+		})
+
+		pcieErr := dcgmUnknownResult("dcgm_health_pci_replay_rate", "pcie", []string{"GPU-1"}, "DCGM_ST_NVML_ERROR")
+		pciePass := dcgmResult("dcgm_health_pci_replay_rate", "pcie", verdict.Pass, "GPU-1", "0000:1a:00.0")
+		gpuUnowned := dcgmUnknownResult("dcgm_health_power_unreadable", "gpu", []string{dcgmSourceEntity}, "DCGM_ST_GENERIC_ERROR")
+
+		h.poll(pcieErr, gpuUnowned)
+		h.poll(pciePass, gpuUnowned)
+
+		for _, e := range h.events() {
+			assert.NotEqual(t, DCGMGPUCollectionCheckName, e.CheckName, "restored wildcard must survive post-restart pcie error")
+		}
+
+		// Once gpu source failure clears, GPU-1 finally recovers.
+		h.poll(pciePass)
+		assert.Empty(t, h.saved.DCGMGPUCollection)
+
+		var recovered bool
+		for _, e := range h.events() {
+			if e.CheckName == DCGMGPUCollectionCheckName && e.IsHealthy {
+				recovered = true
+			}
+		}
+
+		assert.True(t, recovered)
+	})
+
+	t.Run("empty-message source failure still blocks same-category recovery", func(t *testing.T) {
+		h := newDCGMHarness(t, nil)
+
+		gpu1Err := dcgmUnknownResult("dcgm_health_row_remap_failure", "gpu", []string{"GPU-1"}, "DCGM_ST_NVML_ERROR")
+		pciePass := dcgmResult("dcgm_health_pci_replay_rate", "pcie", verdict.Pass, "GPU-1", "0000:1a:00.0")
+		emptyMsgSource := verdict.Result{
+			CheckID:          "dcgm_health_power_unreadable",
+			Category:         "gpu",
+			Severity:         verdict.Unknown,
+			AffectedEntities: []string{dcgmSourceEntity},
+		}
+
+		h.poll(gpu1Err, pciePass)
+		h.now = h.now.Add(6 * time.Minute)
+		h.poll(gpu1Err, pciePass)
+		require.Contains(t, h.saved.DCGMGPUCollection, "GPU-1")
+
+		before := len(h.batches)
+		h.poll(pciePass, emptyMsgSource)
+		assert.Len(t, h.batches, before, "empty-message source failure in gpu must still hold recovery")
+		assert.Contains(t, h.saved.DCGMGPUCollection, "GPU-1")
 	})
 }

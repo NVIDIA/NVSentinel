@@ -45,7 +45,6 @@ const (
 	dcgmSharedFabricSuffix     = "_shared_fabric"
 	dcgmObservedGPUID          = "dcgm_gpu_id"
 	dcgmObservedPCIAddress     = "dcgm_pci_address"
-	dcgmObservedUnknownCode    = "dcgm_unknown_codes"
 	dcgmSourceEntity           = "dcgm_health"
 	dcgmBusyObservedSource     = "source"
 	dcgmCategoryGPU            = "gpu"

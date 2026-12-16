@@ -246,9 +246,9 @@ func encodeObservedValues(m *dynamicpb.Message, observedFD protoreflect.FieldDes
 		observed.Set(protoreflect.ValueOfString(k).MapKey(), protoreflect.ValueOfMessage(vm))
 	}
 
-	for name, entries := range r.ObservedIntMaps {
-		observed.Set(protoreflect.ValueOfString(name).MapKey(),
-			protoreflect.ValueOfMessage(encodeValue(valueDesc, entries)))
+	if r.DCGMUnknownCodes != nil {
+		observed.Set(protoreflect.ValueOfString("dcgm_unknown_codes").MapKey(),
+			protoreflect.ValueOfMessage(encodeValue(valueDesc, r.DCGMUnknownCodes)))
 	}
 
 	if r.XidEvents != nil {

@@ -63,7 +63,7 @@ func LoadDCGMPolicy(path string) (*DCGMPolicy, error) {
 		return nil, fmt.Errorf("failed to parse DCGM config file %s: %w", path, err)
 	}
 
-	policy, err := ParseDCGMPolicy(cfg.SuppressedErrorCodes, cfg.ActionOverrides)
+	policy, err := parseDCGMPolicy(cfg.SuppressedErrorCodes, cfg.ActionOverrides)
 	if err != nil {
 		return nil, fmt.Errorf("invalid DCGM configuration: %w", err)
 	}
@@ -97,8 +97,8 @@ type DCGMPolicy struct {
 	actionOverrides map[dcgmCodeSeverityKey]pb.RecommendedAction
 }
 
-// ParseDCGMPolicy accepts new code names but rejects duplicate overrides, including aliases.
-func ParseDCGMPolicy(suppressed []string, overrides map[string]string) (*DCGMPolicy, error) {
+// parseDCGMPolicy accepts new code names but rejects duplicate overrides, including aliases.
+func parseDCGMPolicy(suppressed []string, overrides map[string]string) (*DCGMPolicy, error) {
 	p := &DCGMPolicy{
 		suppressed:      map[dcgmCodeSeverityKey]bool{},
 		actionOverrides: map[dcgmCodeSeverityKey]pb.RecommendedAction{},
