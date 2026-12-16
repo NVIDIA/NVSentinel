@@ -181,3 +181,36 @@ func TestState_LegacyFallbackLatch_ClearsAfterUpgrade(t *testing.T) {
 		}
 	}
 }
+
+func TestState_DeviceNamedLikeAnotherCard_DoesNotReleaseThatCardsLatch(t *testing.T) {
+	// Device "0000:03:00" sits on card 0000:04:00, while mlx5_1 sits on
+	// card 0000:03:00. The latch of card 0000:03:00 must not be taken for
+	// a legacy device-name latch of "0000:03:00" and released because
+	// that device's own card is healthy.
+	for _, layer := range bothLayers {
+		t.Run(layer, func(t *testing.T) {
+			node := newStubNode()
+			for name, pci := range map[string]string{
+				"0000:03:00": "0000:04:00.0",
+				"mlx5_1":     "0000:03:00.0",
+				"mlx5_2":     "0000:05:00.0",
+			} {
+				node.addIB(name, &stubDevice{
+					pciAddress: pci, numaNode: 0, ports: map[int]stubPort{1: upPort(layer)},
+				})
+			}
+
+			check, _ := newLayerCheckOn(t, layer, node, 0, freshStateManager(t), suppressedStart, false)
+			require.Empty(t, runPoll(t, check))
+
+			node.ib["mlx5_1"].ports[1] = downPort(layer)
+			events := runPoll(t, check)
+			events = append(events, runPoll(t, check)...)
+
+			cardEvts := eventsNamingOnly(events, "0000:03:00")
+			require.Len(t, cardEvts, 1, "the card FATALs once")
+			assert.True(t, cardEvts[0].IsFatal)
+			assert.Equal(t, map[string]bool{"0000:03:00": true}, cardAnomalyLatch(t, check))
+		})
+	}
+}

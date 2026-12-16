@@ -1017,17 +1017,17 @@ func (b *baseStateCheck) cardHomogeneityEvents(
 func (b *baseStateCheck) releaseStaleFallbackLatches(
 	agg pollAggregates, anomalies map[string]topology.CardAnomaly, evaluated map[string]int,
 ) []*pb.HealthEvent {
-	deviceCard := make(map[string]string)
-
-	for key, snap := range agg.currentPorts {
-		if card, ok := agg.portCard[key]; ok {
-			deviceCard[snap.Device] = card
-		}
-	}
+	deviceCard, liveCards := deviceCardsOf(agg)
 
 	var events []*pb.HealthEvent
 
 	for latched := range b.anomalousLatch {
+		// A latch under a live card key is judged by the homogeneity pass,
+		// even when a device happens to be named like that key.
+		if liveCards[latched] {
+			continue
+		}
+
 		device, ok := topology.UnresolvedCardDevice(latched)
 		if !ok {
 			device = latched // the fallback key before it had its own form
@@ -1060,6 +1060,22 @@ func (b *baseStateCheck) releaseStaleFallbackLatches(
 	}
 
 	return events
+}
+
+// deviceCardsOf returns the card key of each current device, and the set of
+// those keys.
+func deviceCardsOf(agg pollAggregates) (map[string]string, map[string]bool) {
+	deviceCard := make(map[string]string)
+	liveCards := make(map[string]bool)
+
+	for key, snap := range agg.currentPorts {
+		if card, ok := agg.portCard[key]; ok {
+			deviceCard[snap.Device] = card
+			liveCards[card] = true
+		}
+	}
+
+	return deviceCard, liveCards
 }
 
 // cardHealthyEvent builds the IsHealthy card event used for both latch
