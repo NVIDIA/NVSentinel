@@ -269,6 +269,8 @@ This value is the list of DCGM error code names to suppress, as DCGM reports the
 
 An entry can also name a DCGM severity, as `CODE:WARN` or `CODE:FAIL`. Such an entry drops only the health check incidents that DCGM reports at that severity, and the GPU Health Monitor still reports the code at the other severity. An entry without a severity drops the code at every severity. The severity is case-insensitive. Any other suffix stops the GPU Health Monitor at startup with a configuration error. The field watches of the GPU Health Monitor, for example `GpuThermalMarginWatch` and `GpuPowerBrakeWatch`, have no DCGM severity, so entries with a severity do not apply to them.
 
+The GPU Health Monitor assigns `GPU_FABRIC_RECOVERY_IN_PROGRESS` to NVLink fabric health recoveries in progress before suppression. An entry for `DCGM_FR_FIELD_VIOLATION` therefore does not suppress them. To suppress them, list `GPU_FABRIC_RECOVERY_IN_PROGRESS`.
+
 The defaults include throttling. Of the errors that these two watches raise, throttling is the only one that tracks load and not a fault. It maps to `NONE`, so it produces only node events.
 
 | Watch | Suppressed | Still reported |
@@ -655,6 +657,16 @@ An incident that [`suppressedErrorCodes`](#suppressederrorcodes) drops does not 
 The key is the code and the GPU, not the individual link. A GPU can report one down link on one poll and a different down link on the next poll. That GPU keeps its streak, because it has had a link down continuously. A streak also survives a failed poll, because a DCGM timeout observes nothing and must not clear the streak.
 
 **Tradeoff**: a threshold of `N` delays a truly sustained fault by up to `N-1` poll intervals. At the default `pollIntervalSeconds: 15`, a threshold of `2` costs at most 15 seconds of detection latency. Use the smallest threshold that suppresses the transient. A permanent suppression of the code through `suppressedErrorCodes` also hides real failures, and the threshold avoids this problem.
+
+The GPU Health Monitor also assigns `GPU_FABRIC_RECOVERY_IN_PROGRESS` before the debounce. A threshold for `DCGM_FR_FIELD_VIOLATION` applies only to the fabric health faults and to the other field violations. On GB200 NVL72, `Access Timeout Recovery` and `Route Recovery` can appear for one or two polls while a job's GPU contexts close. They are non-fatal, but to avoid a health event for each one, set a threshold for their code as well:
+
+```yaml
+gpu-health-monitor:
+  dcgmHealthCheck:
+    minConsecutivePolls:
+      DCGM_FR_FIELD_VIOLATION: 4
+      GPU_FABRIC_RECOVERY_IN_PROGRESS: 4
+```
 
 `dcgm_health_check_debounced_incidents{error_code, gpu_id}` counts the withheld incidents, so you can observe the suppression for each GPU. It increments one time for each poll and each `(error code, GPU)`, not one time for each incident record.
 
