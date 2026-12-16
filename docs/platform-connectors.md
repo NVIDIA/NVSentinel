@@ -29,7 +29,7 @@ Platform Connectors usually runs as a DaemonSet in the cluster. It works as foll
    - **Metadata Augmentor**: Adds node metadata to health events (cloud provider, labels, topology)
    - **Override Transformer**: Applies CEL-based rules to change the properties of health events
 4. Runs deduplication as a transformer:
-   - **Deduplicator**: Marks repeated health events with the same node, check, impacted entities, error code, and health state as `STORE_AND_ANALYSE`
+   - **Deduplicator**: Marks repeated health events with the same node, check, impacted entities, error code, processing strategy, health state, and recommended action as `STORE_AND_ANALYSE`
 5. Queues the health events in ring buffers for parallel processing
 6. Processes the health events through multiple connectors:
    - **Store Connector**: Persists health events to the datastore

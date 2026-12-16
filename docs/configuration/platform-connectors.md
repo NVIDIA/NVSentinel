@@ -258,7 +258,7 @@ Downgrades repeated unhealthy health events within a burst window to `STORE_AND_
 
 `customRecommendedAction` is part of the key only when `recommendedAction` is `CUSTOM`.
 
-`message`, `pid`, timestamps, and other fields outside the key do not distinguish health events. If a producer needs those fields to create distinct faults, it must include them in `entitiesImpacted` or `errorCode`. The key includes `processingStrategy`, so that a `STORE_ONLY` observation cannot suppress a later `EXECUTE_REMEDIATION` health event for the same fault identity. The key includes `recommendedAction`, so that a health event that escalates to a different action, or to a different custom action, is not suppressed. A healthy event clears the matching entries regardless of both action fields.
+`message`, `pid`, timestamps, and other fields outside the key do not distinguish health events. If a producer needs those fields to create distinct faults, it must include them in `entitiesImpacted` or `errorCode`. The key includes `processingStrategy`, so that a `STORE_ONLY` observation cannot suppress a later `EXECUTE_REMEDIATION` health event for the same fault identity. The key includes `recommendedAction`, so that a health event that asks for a different action, or for a different custom action, is not suppressed. A healthy event clears the matching entries regardless of both action fields.
 
 ```yaml
 platformConnector:
