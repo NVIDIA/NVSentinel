@@ -181,6 +181,8 @@ make cluster-delete            # Deletes the cluster
 
 By default the monitors publish through the node-local platform connector socket. `USE_DEPLOYMENT_PLATFORM_CONNECTOR=1 make dev-env` also deploys the deployment platform connector and points every publisher at it (`values-tilt-deployment.yaml`). CI runs this mode in two extra jobs, AMD64 + MongoDB + Deployment PC and ARM64 + PostgreSQL + Deployment PC. The `TestPlatformConnectorDeployment*` e2e tests need it and skip without it.
 
+`USE_KUBERNETES_DATASTORE=1 make dev-env` deploys Kubernetes mode, with NodeHealth objects in place of a database (`values-tilt-kubernetes.yaml`). `USE_KUBERNETES_DATASTORE=1 make e2e-test` runs the e2e tests without the `mongodb` build tag. Some tests need a database, so add `E2E_SHARD=amd64-kubernetes` or `E2E_SHARD=arm64-kubernetes` to run only the tests of one Kubernetes mode job. CI runs these two jobs on the node-local socket path.
+
 **ctlptl Cluster Features:**
 
 - Declarative cluster configuration with YAML

@@ -308,7 +308,8 @@ func (b *slidingWindowBreaker) tripThreshold(totalNodes int) (int, Bound) {
 
 // standingThreshold returns the standing quarantined-node count that trips the breaker for the
 // given GPU node count, along with the bound that produced it. Resolved like tripThreshold but
-// from the standing pair.
+// from the standing pair. A limit that the percentage gives is at least StandingFloor, unless a
+// lower TripMaxCordonedNodes binds.
 //
 // Deliberately NOT clamped to the fleet size, unlike tripThreshold. The quarantined count comes
 // from the annotation index over every watched node, while totalNodes counts only GPU-labelled
@@ -316,8 +317,20 @@ func (b *slidingWindowBreaker) tripThreshold(totalNodes int) (int, Bound) {
 // whose GPU label is temporarily absent stays recoverable). The count can therefore legitimately
 // exceed totalNodes, and clamping would trip the breaker spuriously whenever it did.
 func (b *slidingWindowBreaker) standingThreshold(totalNodes int) (int, Bound) {
-	return resolveThreshold(totalNodes, b.cfg.TripMaxCordonedPercentage, boundMaxCordonedPercentage,
+	threshold, bound := resolveThreshold(totalNodes, b.cfg.TripMaxCordonedPercentage, boundMaxCordonedPercentage,
 		b.cfg.TripMaxCordonedNodes, boundMaxCordonedNodes)
+
+	// The floor raises only the limit that the percentage gives, also when the fleet size clamps it, so an explicit
+	// maxCordonedNodes still binds.
+	if (bound == boundMaxCordonedPercentage || bound == boundFleetSize) && threshold < b.cfg.StandingFloor {
+		threshold, bound = b.cfg.StandingFloor, boundMaxCordonedPercentage
+
+		if n := b.cfg.TripMaxCordonedNodes; n > 0 && n < threshold {
+			threshold, bound = n, boundMaxCordonedNodes
+		}
+	}
+
+	return threshold, bound
 }
 
 // standingBoundReached reports whether the number of nodes NVSentinel currently holds

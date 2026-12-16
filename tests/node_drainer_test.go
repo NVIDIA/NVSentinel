@@ -313,6 +313,9 @@ func TestNodeDrainerPartialDrain(t *testing.T) {
 			})
 		helpers.SendHealthEvent(ctx, t, event)
 
+		// The pod that the scale-up started reconciles only after it takes the lease from the previous pod.
+		helpers.WaitForFaultRemediationLeader(ctx, t, client)
+
 		t.Log("Phase 1: Drain should be skipped")
 		timer := time.NewTimer(1 * time.Minute)
 

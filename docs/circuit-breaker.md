@@ -122,6 +122,8 @@ fault-quarantine:
     maxNodes: 0        # 0 disables this bound
 ```
 
+In [Kubernetes mode](configuration/kubernetes-mode.md#circuit-breaker), `maxCordonedPercentage` is `10` by default, and the limit that it gives is at least 2 nodes. Thus, one quarantine does not reach this limit, also on a small cluster. On up to 20 GPU nodes, two quarantines that overlap reach it and trip the breaker.
+
 Keep the breaker enabled on production clusters. It is the only automatic limit on how much of your fleet NVSentinel can remove from service.
 
 ## Monitoring the Circuit Breaker
@@ -241,6 +243,8 @@ There is one exception. If fault quarantine has no cold-start cutoff stored yet,
 Faults that are still present are quarantined, so they count toward the breaker. If they reach its threshold, the breaker trips again during the cold start. Before you reset, check how many nodes still have a fault. If they would reach the threshold, repair them first, or raise the threshold.
 
 `CREATE` deletes the change stream resume token and skips the cold start. Health monitors report a fault once, so after a `CREATE` nothing reports again a fault that started during the trip and is still present. Its node stays schedulable until a monitor reports a new change. After fault quarantine consumes the request, the cursor reverts to `RESUME` automatically. Thus, you never set it back manually.
+
+In [Kubernetes mode](kubernetes-mode.md), fault quarantine has no change stream and no cold start. `RESUME` evaluates the faults that are open at the reset. `CREATE` asks for the next report of each open fault on each node that fault quarantine does not quarantine. Such a fault counts only after its monitor reports it again.
 
 Deleting the ConfigMap also resets the breaker. When fault quarantine next starts, it recreates the ConfigMap as `CLOSED`, with the cursor at `RESUME`. Thus, deleting the ConfigMap is equivalent to choosing `RESUME`, but it does not make the choice visible. Prefer the patch.
 

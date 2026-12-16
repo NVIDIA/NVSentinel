@@ -14,10 +14,11 @@
 
 // Package monitor turns NVHV verdicts into NVSentinel health events.
 //
-// Faults are reported as unhealthy events only, with no recovery event: only the
-// outage events (NVHVUnreachable, NVHV<kind>CollectionFailure) get a healthy
-// one. The processing strategy is the monitor's, STORE_ONLY by default, which
-// records faults for observability and never asks NVSentinel to act on them.
+// Each Xid line becomes an NVHVXIDError event, cleared by a GPU reset, Xid 154
+// back to None, or a reboot. Other faults get no recovery event; only the outage
+// events (NVHVUnreachable, NVHV<kind>CollectionFailure) get a healthy one. The
+// processing strategy defaults to STORE_ONLY, which records faults and never
+// asks NVSentinel to act; Xid events can have their own.
 package monitor
 
 import (
