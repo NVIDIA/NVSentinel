@@ -92,13 +92,15 @@ A new GPU can take the place of a GPU in the same slot. The faults of the old GP
 
 gpu-health-monitor cannot find a GPU that someone replaced before the monitor stored its first inventory. The fault of such a GPU stays open until you remove it, as in [Remove a Stale Fault](runbooks/kubernetes-mode.md#remove-a-stale-fault). A datastore install has the same limit.
 
+nvhv-health-monitor keeps no persistent GPU inventory for `NVHVGpu*Watch` checks. When a new GPU replaces an old GPU at the same PCI address, nvhv-health-monitor clears only a raised `NVHVGpuDcgmCollectionFailure` that recorded that PCI address. Open `NVHVGpu*Watch` faults and UUID-only collection failures on the old GPU stay open until you remove them, as in [Remove a Stale Fault](runbooks/kubernetes-mode.md#remove-a-stale-fault).
+
 ## Metadata Keys
 
 A health monitor can set three metadata keys on a health event that needs other treatment. A key that lists items separates them with commas. With a datastore, no component acts on these keys, and the datastore keeps them with the other metadata.
 
 | Key | What platform-connectors does in Kubernetes mode | Shipped components that set it |
 |---|---|---|
-| `forcePublish` | With the value `"true"`, it writes this repeat of an open fault. It does this one time for each fault on each connection of the monitor. A later repeat with the key writes nothing, but platform-connectors first checks that a Node with the same name has not replaced the Node of the object | gpu-health-monitor, on each unhealthy health event. The monitor sends each fault one time until the fault clears. After a start, it sends its open faults again, except the DCGM checks `GpuDcgmUnresponsive` and `GpuDcgmConnectivityFailure`. nic-health-monitor, on each fault that it reports again because the Node object was recreated under the same name |
+| `forcePublish` | With the value `"true"`, it writes this repeat of an open fault. It does this one time for each fault on each connection of the monitor. A later repeat with the key writes nothing, but platform-connectors first checks that a Node with the same name has not replaced the Node of the object | gpu-health-monitor, on each unhealthy health event (after a start, it sends open faults again except `GpuDcgmUnresponsive` and `GpuDcgmConnectivityFailure`). nvhv-health-monitor, on each unhealthy DCGM health event (after a restart, it sends persistent watch faults again, not saved DCGM outages). nic-health-monitor, on each fault that it reports again because the Node object was recreated under the same name |
 | `detailEntities` | It removes the listed entity types from the identity of the fault, and it does not store their entities | syslog-health-monitor: `NVLINK` on SXID health events, `REG0` to `REG6` on XID 74, and `GPC`, `TPC` and `SM` on XID 13. nvhv-health-monitor: `GPC`, `TPC` and `SM` on XID 13 |
 | `keepMetadata` | It stores the listed metadata keys with the fault. A change of only these values does not change the fault | lifecycle-manager: `maintenanceRequestName`, which the bundled `MaintenanceRequest ruleset` of fault-quarantine reads |
 
