@@ -6,7 +6,7 @@ Status: Proposed (tracking issue [#2698](https://github.com/NVIDIA/NVSentinel/is
 
 In database mode, a healthy event with entities clears a stored fault when it names every entity of that fault. Extra entities in the event do not matter. fault-quarantine applies the rule live and in the cold-start replay. A healthy event with no entities still clears every fault of its check.
 
-This is the rule of Kubernetes mode ([ADR-067](067-nodehealth-remediation-without-a-database.md), `clears()` in `store-client/pkg/datastore/providers/kubernetes/fault.go`), so both modes give the same result for the same events. The rule is plain set logic. fault-quarantine knows no entity types, component classes or vendors, and the configuration does not change.
+This is the same set rule as Kubernetes mode ([ADR-067](067-nodehealth-remediation-without-a-database.md), `clears()` in `store-client/pkg/datastore/providers/kubernetes/fault.go`). The modes still differ in detail: Kubernetes mode also applies `detailEntities` and keeps at most eight identity entities of a fault. The rule is plain set logic. fault-quarantine knows no entity types, component classes or vendors, and the configuration does not change.
 
 | Fault entities | Healthy event entities | ADR-079 | ADR-085 |
 |---|---|---|---|
@@ -20,45 +20,44 @@ This is the rule of Kubernetes mode ([ADR-067](067-nodehealth-remediation-withou
 
 ## Context
 
-ADR-079 clears a fault only when every entity of the healthy event belongs to the fault. Monitors send healthy events with extra entities in normal operation, as the first four rows show, and the node then stays cordoned until a reboot or a manual uncordon ([#2698](https://github.com/NVIDIA/NVSentinel/issues/2698)).
+ADR-079 clears a fault only when every entity of the healthy event belongs to the fault. Monitors send extra entities in normal operation (the first four rows), and the node stays cordoned until a reboot or manual uncordon ([#2698](https://github.com/NVIDIA/NVSentinel/issues/2698)).
 
 ## Implementation
 
 - `entityMatches` (`healthEventsAnnotation`) matches a stored key when the healthy event names the key's entity and every entity of its fault (`faultEntitiesOf`).
-- The cold-start replay (`coldstart/supersession.go`) uses the same rule, so a restart gives the same result as live matching.
-- fault-quarantine does not apply the `detailEntities` metadata key, as before.
+- The cold-start replay uses the same rule. It skips a fault that a later healthy event recovered, so before replaying that healthy event it moves the fault's keys from an older stored fault, as live matching did. Tests compare cold-start and live replay.
 
 ## Rationale
 
 - **The fix of ADR-079 still holds.** A healthy event for another GPU at the same index, PCI address or UUID names another value for one of the fault's entities, so it does not clear the fault.
-- **One rule in both modes**, with no device knowledge in the core.
+- **The same set rule in both modes**, with no device knowledge in the core.
 
 ## Consequences
 
 ### Positive
 
 - The first four rows release the node again, as before #2607.
-- XID 154 back to None clears an XID 74 fault on the same GPU when the same pod saw the XID 74, as #1997 intended.
+- XID 154 back to None clears an XID 74 fault on the same GPU if the same pod saw it, as #1997 intended.
 
 ### Negative
 
 - When nic-health-monitor cannot read a card's PCI address, a card fault is `{NIC:mlx5_0}`, and a port healthy event `{NIC:mlx5_0, NICPort:1}` clears it while the anomaly remains.
-- A fault that names several devices clears only when one healthy event names all of them. No current monitor sends one.
-- A healthy event with fewer entities than the fault still does not clear it, for example an XID 154 recovery after a pod restart against an XID 74 fault with NVLINK and REG entities.
-- platform-connectors still clears node condition messages by the ADR-079 rule, so a message can stay after the node is released.
+- A fault that names several devices clears only when one healthy event names all of them; no current monitor sends one.
+- A healthy event with fewer entities than the fault still does not clear it, such as an XID 154 recovery after a pod restart against an XID 74 fault.
+- Node-condition messages in platform-connectors still use the old per-key rule, so a condition can stay True after the node is released, as it already can on main. This is tracked separately.
 
 ### Mitigations
 
 - nic-health-monitor gives card faults an entity that a port event cannot name, in a separate change that ships first.
-- A monitor that needs a smaller recovery to clear a fault keeps the entities it published for each fault across restarts.
+- A monitor that needs a smaller recovery to clear a fault keeps its published entities across restarts.
 
 ## Alternatives Considered
 
-- **Keep the ADR-079 rule:** rejected, nodes stay cordoned in normal operation.
+- **Keep the ADR-079 rule:** rejected, nodes stay cordoned.
 - **Remove every key a healthy event names (before #2607):** rejected, a recovery for another device at the same index releases a faulty one.
-- **Also apply `detailEntities`, as Kubernetes mode does:** rejected for now, it lets a smaller healthy event clear a fault, a larger change.
+- **Also apply `detailEntities`:** rejected for now, it lets a smaller healthy event clear a fault.
 
 ## References
 
 - [ADR-079](079-device-neutral-recovery.md), superseded in part: the fault-quarantine recovery matching rule.
-- [ADR-067](067-nodehealth-remediation-without-a-database.md), whose rule database mode now follows.
+- [ADR-067](067-nodehealth-remediation-without-a-database.md), whose set rule database mode now follows.
