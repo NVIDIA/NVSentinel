@@ -18,13 +18,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
-	"slices"
+	"strconv"
 	"strings"
 	"text/template"
 	"time"
@@ -34,7 +33,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -201,8 +199,7 @@ func (c *FaultRemediationClient) CreateMaintenanceResource(ctx context.Context, 
 	templateData := templateDataFromEvent(healthEvent, healthEventID, traceID, tracing.SpanIDFromSpan(span),
 		recommendedActionName, groupConfig.ImpactedEntityScopeValue, maintenanceResource)
 
-	actualCRName, err := c.createMaintenanceCR(ctx, selectedTemplate, templateData, actionKey,
-		groupConfig.EffectiveEquivalenceGroup, node, healthEventData)
+	actualCRName, err := c.createMaintenanceCR(ctx, selectedTemplate, templateData, actionKey, node, healthEventData)
 	if err != nil {
 		tracing.RecordError(span, err)
 		span.SetAttributes(
@@ -254,7 +251,7 @@ func templateDataFromEvent(healthEvent *protos.HealthEvent, healthEventID, trace
 
 // createMaintenanceCR renders the template, sets owner ref, and creates the maintenance CR.
 func (c *FaultRemediationClient) createMaintenanceCR(ctx context.Context, selectedTemplate *template.Template,
-	templateData TemplateData, actionKey string, group string, node *corev1.Node,
+	templateData TemplateData, actionKey string, node *corev1.Node,
 	healthEventData *events.HealthEventData,
 ) (string, error) {
 	ctx, span := tracing.StartSpan(ctx, "fault_remediation.create_maintenance_cr")
@@ -282,12 +279,14 @@ func (c *FaultRemediationClient) createMaintenanceCR(ctx context.Context, select
 	// Kubernetes mode creates each maintenance CR under the name of its record, so the next pass finds it by that name.
 	if healthEventData.RequestName != "" {
 		maintenance.SetName(healthEventData.RequestName)
+	} else {
+		maintenance.SetName(RequestCRName(maintenance.GetName(), templateData.ImpactedEntityScopeValue))
 	}
 
 	crdtemplates.SetNodeOwnerRef(maintenance, node)
-	setEquivalenceGroupMarker(maintenance, group)
 
-	created, err := c.createOrReuseMaintenanceCR(ctx, maintenance)
+	// The name identifies the request (see RequestCRName), so a CR that already has it is the CR of this request.
+	err = c.client.Create(ctx, maintenance)
 	if apierrors.IsAlreadyExists(err) {
 		tracing.RecordError(span, err)
 		span.SetAttributes(
@@ -308,11 +307,7 @@ func (c *FaultRemediationClient) createMaintenanceCR(ctx context.Context, select
 			attribute.String("fault_remediation.error.message", err.Error()),
 		)
 
-		return "", err
-	}
-
-	if !created {
-		return maintenance.GetName(), nil
+		return "", fmt.Errorf("failed to create maintenance CR: %w", err)
 	}
 
 	if healthEventData.HealthEventStatus != nil && healthEventData.HealthEventStatus.DrainFinishTimestamp != nil {
@@ -329,180 +324,6 @@ func (c *FaultRemediationClient) createMaintenanceCR(ctx context.Context, select
 		"crName", maintenance.GetName(), "node", healthEventData.HealthEvent.NodeName, "template", actionKey)
 
 	return maintenance.GetName(), nil
-}
-
-// setEquivalenceGroupMarker records on a Janitor GPUReset the equivalence group that it remediates. The CR name comes
-// from the node and the event ID only, so a later GPUReset can take the name of a deleted one for another device. The
-// marker lets the CR status checks reject a group reference that the new CR does not serve. Other kinds get no marker,
-// so a CR that is reused for them always counts for the event's group.
-func setEquivalenceGroupMarker(maintenance *unstructured.Unstructured, group string) {
-	if group == "" || maintenance.GroupVersionKind().GroupKind() != crstatus.JanitorGPUReset {
-		return
-	}
-
-	annotations := maintenance.GetAnnotations()
-	if annotations == nil {
-		annotations = map[string]string{}
-	}
-
-	annotations[crstatus.EquivalenceGroupAnnotationKey] = group
-	maintenance.SetAnnotations(annotations)
-}
-
-// ErrMaintenanceCRTargetMismatch reports that a Janitor GPUReset for another target holds the generated name, which
-// comes from the node and the event ID only. Callers keep that CR and leave the event unresolved.
-var ErrMaintenanceCRTargetMismatch = errors.New("existing maintenance CR targets another node or device")
-
-// ErrMaintenanceCRUnverified reports that a Janitor GPUReset with the generated name exists, or existed, but
-// could not be read to check its target. Callers handle it like ErrMaintenanceCRTargetMismatch.
-var ErrMaintenanceCRUnverified = errors.New("existing maintenance CR could not be verified")
-
-// IsMaintenanceCRCollision reports whether another CR holds, or may hold, the generated name. Nothing was created
-// and nothing failed, so the event is retried.
-func IsMaintenanceCRCollision(err error) bool {
-	return errors.Is(err, ErrMaintenanceCRTargetMismatch) || errors.Is(err, ErrMaintenanceCRUnverified)
-}
-
-// maxMaintenanceCRCreates bounds the create calls of one attempt. The CR that holds the name can be deleted between
-// the create that reports AlreadyExists and the read that verifies it, so the create runs once more.
-const maxMaintenanceCRCreates = 2
-
-// createOrReuseMaintenanceCR creates the maintenance CR, or reuses an existing Janitor GPUReset with the same name
-// and target. It reports whether it created the CR. Only a GPUReset is checked, because it targets one device of the
-// node. For any other kind it returns the AlreadyExists error, which the caller treats as success.
-func (c *FaultRemediationClient) createOrReuseMaintenanceCR(ctx context.Context,
-	maintenance *unstructured.Unstructured,
-) (bool, error) {
-	for range maxMaintenanceCRCreates {
-		err := c.client.Create(ctx, maintenance)
-		if err == nil {
-			return true, nil
-		}
-
-		if !apierrors.IsAlreadyExists(err) {
-			return false, fmt.Errorf("failed to create maintenance CR: %w", err)
-		}
-
-		if maintenance.GroupVersionKind().GroupKind() != crstatus.JanitorGPUReset {
-			return false, err
-		}
-
-		existing := &unstructured.Unstructured{}
-		existing.SetGroupVersionKind(maintenance.GroupVersionKind())
-
-		key := types.NamespacedName{Namespace: maintenance.GetNamespace(), Name: maintenance.GetName()}
-
-		err = c.client.Get(ctx, key, existing)
-		if apierrors.IsNotFound(err) {
-			slog.InfoContext(ctx, "Maintenance CR was deleted after the create found it, creating it again",
-				"CR", maintenance.GetName())
-
-			continue
-		}
-
-		if err != nil {
-			return false, fmt.Errorf("%w: reading maintenance CR %s: %w", ErrMaintenanceCRUnverified,
-				maintenance.GetName(), err)
-		}
-
-		return false, checkExistingMaintenanceCR(ctx, maintenance, existing)
-	}
-
-	return false, fmt.Errorf("%w: maintenance CR %s was deleted again before it could be read",
-		ErrMaintenanceCRUnverified, maintenance.GetName())
-}
-
-// checkExistingMaintenanceCR accepts an existing GPUReset with the generated name only when it has the rendered target
-// and, if it carries an equivalence group marker, the same group. Otherwise it keeps the CR and returns
-// ErrMaintenanceCRTargetMismatch.
-func checkExistingMaintenanceCR(ctx context.Context, desired, existing *unstructured.Unstructured) error {
-	desiredGroup := desired.GetAnnotations()[crstatus.EquivalenceGroupAnnotationKey]
-	existingGroup := existing.GetAnnotations()[crstatus.EquivalenceGroupAnnotationKey]
-	sameGroup := existingGroup == "" || existingGroup == desiredGroup
-
-	if !sameGroup || !gpuResetTargetMatches(desired.Object["spec"], existing.Object["spec"]) {
-		slog.WarnContext(ctx, "Maintenance CR already exists for another target; keeping it and leaving the event unresolved",
-			"CR", desired.GetName(), "group", desiredGroup, "existingGroup", existingGroup)
-
-		return fmt.Errorf("%w: CR %s does not have the rendered target of group %s", ErrMaintenanceCRTargetMismatch,
-			desired.GetName(), desiredGroup)
-	}
-
-	slog.InfoContext(ctx, "Maintenance CR with the generated name has the same target",
-		"CR", desired.GetName(), "group", desiredGroup)
-
-	return nil
-}
-
-// gpuResetTargetMatches requires the same node and the same sets of UUIDs and PCI bus IDs. Janitor resets every
-// device in the selector, and an omitted or empty selector means all GPUs.
-func gpuResetTargetMatches(desired, existing any) bool {
-	desiredSpec, _ := desired.(map[string]any)
-	existingSpec, _ := existing.(map[string]any)
-
-	nodeName, ok := desiredSpec["nodeName"].(string)
-	if !ok || nodeName == "" || nodeName != existingSpec["nodeName"] {
-		return false
-	}
-
-	desiredUUIDs, desiredPCIBusIDs, ok := gpuResetSelector(desiredSpec["selector"])
-	if !ok {
-		return false
-	}
-
-	existingUUIDs, existingPCIBusIDs, ok := gpuResetSelector(existingSpec["selector"])
-
-	return ok && slices.Equal(desiredUUIDs, existingUUIDs) && slices.Equal(desiredPCIBusIDs, existingPCIBusIDs)
-}
-
-// gpuResetSelector returns the sorted UUIDs and PCI bus IDs of a selector, and false for a selector with other fields.
-func gpuResetSelector(selector any) ([]string, []string, bool) {
-	if selector == nil {
-		return nil, nil, true
-	}
-
-	fields, ok := selector.(map[string]any)
-	if !ok {
-		return nil, nil, false
-	}
-
-	for key := range fields {
-		if key != "uuids" && key != "pciBusIDs" {
-			return nil, nil, false
-		}
-	}
-
-	uuids, uuidsOK := stringSet(fields["uuids"])
-	pciBusIDs, pciBusIDsOK := stringSet(fields["pciBusIDs"])
-
-	return uuids, pciBusIDs, uuidsOK && pciBusIDsOK
-}
-
-// stringSet returns the sorted, unique strings of a list. An omitted list is empty.
-func stringSet(value any) ([]string, bool) {
-	if value == nil {
-		return nil, true
-	}
-
-	items, ok := value.([]any)
-	if !ok {
-		return nil, false
-	}
-
-	set := make([]string, 0, len(items))
-
-	for _, item := range items {
-		text, ok := item.(string)
-		if !ok {
-			return nil, false
-		}
-
-		set = append(set, text)
-	}
-
-	slices.Sort(set)
-
-	return slices.Compact(set), true
 }
 
 // updateRemediationAnnotationIfNeeded updates node remediation state when equivalence group
@@ -643,6 +464,25 @@ func boundName(name string, limit int) string {
 	prefix := strings.TrimRight(name[:limit-len(suffix)-1], "-_.")
 
 	return prefix + "-" + suffix
+}
+
+// firstEscalationTier is the tier of a fault without an escalation ladder, and of the first tier of a ladder.
+const firstEscalationTier = 1
+
+// requestSuffixLength is the number of hex characters of the hash that RequestCRName appends.
+const requestSuffixLength = 10
+
+// RequestCRName returns the name of the maintenance CR of a request: the name that the template rendered, then a dash
+// and a hash of the target and the escalation tier. The template names the CR after the node and the event, and one
+// event can lead to more than one request: the target changes when an upgrade or a configuration change selects
+// another entity, and each tier of an escalation ladder is a request of its own. With the hash, a CR that already has
+// the name is the CR of the same request. When the name is too long, the rendered part is shortened (see boundName)
+// and the hash is kept.
+func RequestCRName(rendered, target string) string {
+	sum := sha256.Sum256([]byte(target + "\x00" + strconv.Itoa(firstEscalationTier)))
+	suffix := hex.EncodeToString(sum[:])[:requestSuffixLength]
+
+	return boundName(rendered, validation.DNS1123SubdomainMaxLength-len(suffix)-1) + "-" + suffix
 }
 
 func (c *FaultRemediationClient) launchLogCollectorJob(
@@ -992,7 +832,7 @@ func (c *FaultRemediationClient) RequestName(ctx context.Context, healthEvent *p
 			"span ID", actionName)
 	}
 
-	name := boundName(obj.GetName(), validation.DNS1123SubdomainMaxLength)
+	name := RequestCRName(obj.GetName(), groupConfig.ImpactedEntityScopeValue)
 	if errs := validation.IsDNS1123Subdomain(name); len(errs) > 0 {
 		return "", fmt.Errorf("the maintenance template of action %s renders the invalid metadata.name %q: %s",
 			actionName, name, strings.Join(errs, "; "))

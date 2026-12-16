@@ -2727,7 +2727,7 @@ func TestReconcile_AlreadyDrainedEventWithStaleStateLabel_RemediatesOnlyActiveUn
 
 			nodeName := testutils.GenerateTestNodeName("stale-state-label")
 			eventID := "stale-state-label-event"
-			crName := "maintenance-" + nodeName + "-" + eventID
+			crName := remediation.RequestCRName("maintenance-"+nodeName+"-"+eventID, "")
 
 			quarantineStatus, action := model.Quarantined, protos.RecommendedAction_RESTART_BM
 			if tt.healthy {
