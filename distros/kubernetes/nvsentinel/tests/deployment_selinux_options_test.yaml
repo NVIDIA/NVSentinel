@@ -36,6 +36,7 @@ templates:
   - charts/janitor-provider/templates/deployment.yaml
   - charts/janitor/templates/deployment.yaml
   - charts/janitor/templates/configmap.yaml
+  - templates/ttl-controller.yaml
   - charts/labeler/templates/deployment.yaml
   - charts/labeler/templates/configmap.yaml
   - charts/node-drainer/templates/deployment.yaml
@@ -300,6 +301,35 @@ tests:
     template: charts/janitor/templates/deployment.yaml
     set:
       global.janitor.enabled: true
+      global.auditLogging.enabled: true
+      global.seLinuxOptions:
+        type: spc_t
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext
+          value:
+            fsGroup: 65532
+            seLinuxOptions:
+              type: spc_t
+
+  - it: nvsentinel-ttl-controller must not set SELinux options without audit logging
+    template: templates/ttl-controller.yaml
+    documentIndex: 3
+    set:
+      global.datastore.provider: kubernetes
+      global.k8sdatastoreCrds.enabled: true
+      global.seLinuxOptions:
+        type: spc_t
+    asserts:
+      - notExists:
+          path: spec.template.spec.securityContext
+
+  - it: nvsentinel-ttl-controller must add SELinux options next to the audit-logging fsGroup
+    template: templates/ttl-controller.yaml
+    documentIndex: 3
+    set:
+      global.datastore.provider: kubernetes
+      global.k8sdatastoreCrds.enabled: true
       global.auditLogging.enabled: true
       global.seLinuxOptions:
         type: spc_t

@@ -375,11 +375,16 @@ func CancelledHealthEventFaultRemediated(
 
 // HealthEventDrainMethod reads drainDecision.method for the newest succeeded health event that
 // matches. Test nodes are reused, so an older event can carry the same message.
-// ok is false until that document is visible with a method.
+// ok is false until that document is visible with a method. In Kubernetes mode, it reads the
+// drain method of the session from the NodeHealth object of the node.
 func HealthEventDrainMethod(
 	ctx context.Context, t *testing.T, restConfig *rest.Config, client klient.Client, nodeName, message string,
 ) (string, bool) {
 	t.Helper()
+
+	if KubernetesModeDeployed(t, client) {
+		return nodeHealthDrainMethod(ctx, t, client, nodeName)
+	}
 
 	decision, ok := healthEventDrainDecision(ctx, t, restConfig, client, nodeName, message, "Succeeded")
 	if !ok || decision.method == "" {
@@ -594,13 +599,20 @@ func HealthEventQuarantineStatus(
 	return status, status != ""
 }
 
-// HealthEventStored reports whether a health event for the node with the given message is in
+// HealthEventStored reports whether a health event for the node with the message of the event is in
 // MongoDB or PostgreSQL. The node-local platform connector replies before it stores an event,
-// so a test that needs the event in the datastore must wait for this.
+// so a test that needs the event in the datastore must wait for this. In Kubernetes mode, it
+// reports whether the NodeHealth object of the node has the fault of the event.
 func HealthEventStored(
-	ctx context.Context, t *testing.T, restConfig *rest.Config, client klient.Client, nodeName, message string,
+	ctx context.Context, t *testing.T, restConfig *rest.Config, client klient.Client, event *HealthEventTemplate,
 ) bool {
 	t.Helper()
+
+	if KubernetesModeDeployed(t, client) {
+		return nodeHealthStored(ctx, t, client, event)
+	}
+
+	nodeName, message := event.NodeName, event.Message
 
 	if podName, found := TryGetMongoDBPrimaryPodName(ctx, t, client); found {
 		js := fmt.Sprintf(`

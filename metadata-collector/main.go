@@ -159,9 +159,17 @@ func runCollector(ctx context.Context, nvidiaSmiFailures *prometheus.CounterVec)
 
 	slog.Info("Collecting GPU metadata")
 
-	metadataCollector := collector.NewCollector(nvmlWrapper, collector.NewDefaultTopoCollector())
+	metadataCollector := collector.NewCollector(nvmlWrapper, collector.NewDefaultTopoCollector(),
+		collector.WithSkippedGPUCounter(newSkippedGPUCounter(prometheus.DefaultRegisterer)))
 
 	metadata, err := metadataCollector.Collect(ctx)
+
+	// Counted before the error check: a failed collection can still have failed nvidia-smi steps.
+	failedSteps := metadataCollector.FailedSteps()
+	for _, step := range failedSteps {
+		nvidiaSmiFailures.WithLabelValues(step).Inc()
+	}
+
 	if err != nil {
 		return nil, fmt.Errorf("failed to collect GPU metadata: %w", err)
 	}
@@ -171,11 +179,6 @@ func runCollector(ctx context.Context, nvidiaSmiFailures *prometheus.CounterVec)
 		"gpu_count", len(metadata.GPUs),
 		"nvswitch_count", len(metadata.NVSwitches),
 	)
-
-	failedSteps := metadataCollector.FailedSteps()
-	for _, step := range failedSteps {
-		nvidiaSmiFailures.WithLabelValues(step).Inc()
-	}
 
 	if !prepareWrite(ctx, *outputPath, metadata, failedSteps) {
 		slog.Warn("nvidia-smi steps failed while shutting down; not writing the metadata file",

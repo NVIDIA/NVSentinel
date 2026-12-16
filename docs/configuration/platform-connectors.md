@@ -46,6 +46,8 @@ platformConnector:
 
 Authentication still needs `create` on `tokenreviews`. The Metadata Augmentor needs `get` on `nodes`. The node-local role keeps its read permissions for node and pod discovery. Other components, including labeler, nvidia-labeler, metadata-collector and the enabled action controllers, have separate permissions. A disabled Kubernetes sink does not make the whole installation read-only. It also does not remove host access.
 
+In [Kubernetes mode](./kubernetes-mode.md#permissions), both ClusterRoles also get `get`, `create` and `patch` on `nodehealths`, and `get` on the NodeHealth CRD. They give no access to `nodehealths/status`, and no `list` or `watch` on `nodehealths`.
+
 ## Event Processing Pipeline
 
 Configures the event processing pipeline. This pipeline processes health events before platform-connectors stores them and propagates them to Kubernetes. Transformers change the health events in order, before the fan-out to the connectors.
@@ -396,6 +398,10 @@ The datastore can reject a health event for its content, for example a check nam
 At shutdown, the loops get up to 10 seconds to finish before the datastore client closes, and `retryWindow` does not extend this time. The store connector logs at Error each batch that it drops during a write. It logs the batches that are still in the queue when its loop stops as one Error line with their count. Shutdown does not wait for a connector that does not stop within 5 seconds after that. Shutdown then closes the connections and logs at Error the number of batches that the connector still holds.
 
 The deployment platform connector does not use this queue. It writes each batch one time per request, so the retries above, `mongodbStore.maxRetries` and `postgresqlStore.retryWindow` do not apply there.
+
+In [Kubernetes mode](./kubernetes-mode.md), the store connector writes NodeHealth objects in place of a datastore. The DaemonSet keeps a failed write until it used the `mongodbStore.maxRetries` retries and the `postgresqlStore.retryWindow` passed, as for PostgreSQL. A new fault that finds no room in a full NodeHealth object gets only the retries. When the DaemonSet drops a batch, it logs `Max retries exceeded before the batch was written to NodeHealth objects` at Error.
+
+In Kubernetes mode, `platform_connector_workqueue_retries_total_nodeHealth` counts each retry. `global.datastore.kubernetes.copyIdleTime` sets how long the store connector keeps its copy of the object of a node. See [Helm Values](./kubernetes-mode.md#helm-values).
 
 To rotate certificates without a restart of the pods, see [Client Certificate Rotation](./README.md#client-certificate-rotation).
 

@@ -601,6 +601,8 @@ Resource requests and limits for the GPU reset Job container.
 
 The Janitor deletes maintenance CRs after their TTL expires.
 
+In [Kubernetes mode](./kubernetes-mode.md#nvsentinel-ttl-controller), a separate Deployment, `nvsentinel-ttl-controller`, deletes the idle NodeHealth objects. These values do not configure it. The Janitor uses them for its own maintenance CRs in each mode.
+
 ```yaml
 janitor:
   ttl:
