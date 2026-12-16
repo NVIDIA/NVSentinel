@@ -261,7 +261,8 @@ func (r *NodeValidationReconciler) flushExpiredBatches(ctx context.Context) erro
 
 		if err := r.createValidationRequestForNewNodes(ctx, key); err != nil {
 			if r.grouped() {
-				batch.retryAt = now.Add(newNodeBatchRetryDelay)
+				// Start the delay when the failed flush returns. A slow flush must not leave retryAt in the past.
+				batch.retryAt = time.Now().Add(newNodeBatchRetryDelay)
 			}
 
 			errs = append(errs, fmt.Errorf("flush new node validation batch: %w", err))

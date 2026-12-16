@@ -704,12 +704,16 @@ var _ = Describe("NodeValidationReconciler", func() {
 
 			failRackB := true
 
+			var failedAt time.Time
+
 			watchClient, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme.Scheme})
 			Expect(err).NotTo(HaveOccurred())
 			interceptedClient := interceptor.NewClient(watchClient, interceptor.Funcs{
 				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 					if vr, ok := obj.(*v1alpha1.ValidationRequest); ok && failRackB &&
 						slices.ContainsFunc(vr.Spec.Nodes, func(n v1alpha1.NodeSpec) bool { return n.Name == b1.Name }) {
+						failedAt = time.Now()
+
 						return apierrors.NewInternalError(fmt.Errorf("injected create failure"))
 					}
 
@@ -739,8 +743,10 @@ var _ = Describe("NodeValidationReconciler", func() {
 			Expect(requeue).To(BeNumerically(">", 0))
 
 			Expect(reconciler.batches[rackB].retryAt).To(
-				BeTemporally("~", time.Now().Add(newNodeBatchRetryDelay), time.Second),
-				"the failed batch should be retried after the retry delay")
+				BeTemporally(">=", failedAt.Add(newNodeBatchRetryDelay)),
+				"the retry delay should start when the failed flush returns, not before the flush")
+			Expect(reconciler.batches[rackB].retryAt).To(
+				BeTemporally("<=", time.Now().Add(newNodeBatchRetryDelay)))
 
 			reconcileNode(ctx, reconciler, "flush-trigger")
 			Expect(findValidationRequestForNodes(ctx, b1.Name)).To(BeNil(),

@@ -125,7 +125,7 @@ lifecycle-manager:
       groupByLabel: cloud.google.com/gce-topology-subblock
 ```
 
-With this setting, each rack gets its own ValidationRequest. As a result, the release of the nodes in one rack does not wait for a slow or failed node in a different rack. The racks still share the limits of the validation-controller, such as maxConcurrentGroups.
+With this setting, each rack gets its own ValidationRequest. As a result, the release of the nodes in one rack does not wait for a slow or failed node in a different rack. maxConcurrentGroups applies to each ValidationRequest, so with groupByLabel each group has its own budget.
 
 Use a label that does not change during the life of a node, such as a topology label. A node stays in the batch that it joined when it became eligible, even if its label value changes later.
 
