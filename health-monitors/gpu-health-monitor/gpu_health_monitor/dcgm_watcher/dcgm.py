@@ -103,7 +103,7 @@ def _is_fabric_recovery_in_progress(watch_name: str, error_code: str, message: s
     """True when an incident is a fabric health recovery in progress (see FABRIC_RECOVERY_ERROR_CODE)."""
     if watch_name != "DCGM_HEALTH_WATCH_NVLINK" or error_code != "DCGM_FR_FIELD_VIOLATION":
         return False
-    match = _FABRIC_HEALTH_INCIDENT.match(message or "")
+    match = _FABRIC_HEALTH_INCIDENT.match(message)
     return match is not None and match.group("incident") in _FABRIC_RECOVERY_INCIDENTS
 
 

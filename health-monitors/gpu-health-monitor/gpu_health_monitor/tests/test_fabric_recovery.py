@@ -22,6 +22,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import dcgm_errors
+import dcgm_fields
 import dcgm_structs
 import pytest
 
@@ -181,6 +182,8 @@ def test_fabric_fault_keeps_the_mapped_action(publisher: Publisher, fault: str) 
         "NVLink fabric reported Access Timeout Recovery for GPU 0",
         "Detected 106 Fabric Health: Access Timeout Recovery Pending for GPU 0",
         "GPU 0 field 1 violated: Detected 106 Fabric Health: Route Recovery for GPU 0",
+        "Detected 106 Fabric Health: Route Recovery for GPU",
+        "Detected 106 Fabric Health: Route Recovery for 0",
     ],
 )
 def test_field_violation_that_is_not_a_recognized_recovery_keeps_its_code(message: str) -> None:
@@ -190,6 +193,17 @@ def test_field_violation_that_is_not_a_recognized_recovery_keeps_its_code(messag
 def test_recovery_text_under_another_code_keeps_its_code() -> None:
     health = poll(watcher(), incident(fabric(106, "Route Recovery"), code="DCGM_FR_FIELD_THRESHOLD"))
     assert codes(health) == ["DCGM_FR_FIELD_THRESHOLD"]
+
+
+def test_recovery_text_on_a_switch_keeps_its_code() -> None:
+    switch = Incident(
+        system=dcgm_structs.DCGM_HEALTH_WATCH_NVLINK,
+        health=dcgm_structs.DCGM_HEALTH_RESULT_FAIL,
+        error=IncidentError(code=dcgm_errors.DCGM_FR_FIELD_VIOLATION, msg=fabric(106, "Route Recovery")),
+        entityInfo=IncidentEntityInfo(entityId=0, entityGroupId=dcgm_fields.DCGM_FE_SWITCH),
+    )
+    failures = poll(watcher(), switch)[NVLINK].entity_failures
+    assert [failure.code for failure in failures[(dcgm_fields.DCGM_FE_SWITCH, 0)]] == [FIELD_VIOLATION]
 
 
 def test_recovery_text_under_another_watch_keeps_its_code() -> None:

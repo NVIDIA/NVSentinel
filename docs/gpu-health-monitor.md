@@ -94,7 +94,7 @@ The monitor writes the new inventory only after the platform connector accepted 
 
 The GPU Health Monitor maps the result of each DCGM health check to a fatal or a non-fatal health event. A health event is fatal when the recommended action for its DCGM error code is not `NONE`. NVSentinel uses this classification to select the level of response.
 
-DCGM reports each NVLink fabric health incident as `DCGM_FR_FIELD_VIOLATION`. NVML documents two of them, `Route Recovery` and `Access Timeout Recovery`, as recoveries in progress, not faults. The GPU Health Monitor reports these two under the error code `GPU_FABRIC_RECOVERY_IN_PROGRESS`, which `dcgmerrorsmapping.csv` maps to `NONE`, so they produce non-fatal health events. `Route Unhealthy`, `Bandwidth Degraded` and `Incorrect Configuration` keep `DCGM_FR_FIELD_VIOLATION` and its recommended action. A fault and a recovery on the same GPU are separate health events.
+DCGM reports each NVLink fabric health incident as `DCGM_FR_FIELD_VIOLATION`. NVML documents two of them, `Route Recovery` and `Access Timeout Recovery`, as recoveries in progress, not faults. The GPU Health Monitor reports these two under the error code `GPU_FABRIC_RECOVERY_IN_PROGRESS`, which `dcgmerrorsmapping.csv` maps to `NONE`, so they produce non-fatal health events. The other fabric health incidents that DCGM reports, `Route Unhealthy`, `Bandwidth Degraded` and `Incorrect Configuration`, keep `DCGM_FR_FIELD_VIOLATION` and its recommended action. A fault and a recovery on the same GPU are separate health events.
 
 ### GPU Metadata Enrichment
 
