@@ -493,3 +493,188 @@ override = {recommendedAction = "CUSTOM", customRecommendedAction = "hardware-re
 	require.NotNil(t, cfg.Rules[0].Override.CustomRecommendedAction)
 	assert.Equal(t, "hardware-repair", *cfg.Rules[0].Override.CustomRecommendedAction)
 }
+
+// ladderConfig returns a config with one rule that sets recommendedAction and escalationActions.
+func ladderConfig(action string, entries []string) *Config {
+	return &Config{
+		Enabled: true,
+		Rules: []Rule{
+			{
+				Name:     "ladder-rule",
+				When:     `event.agent == "test-agent"`,
+				Override: Override{RecommendedAction: &action, EscalationActions: entries},
+			},
+		},
+	}
+}
+
+func TestNewProcessor_EscalationLadder(t *testing.T) {
+	tests := []struct {
+		name   string
+		config *Config
+		errMsg string
+	}{
+		{name: "valid ladder", config: ladderConfig("USE_ESCALATION_LADDER", []string{"COMPONENT_RESET", "RESTART_BM"})},
+		{
+			name:   "ladder without entries",
+			config: ladderConfig("USE_ESCALATION_LADDER", nil),
+			errMsg: "escalationActions is empty",
+		},
+		{
+			name:   "entry that is not an action",
+			config: ladderConfig("USE_ESCALATION_LADDER", []string{"COMPONENT_RESET", "NONE"}),
+			errMsg: "not an action",
+		},
+		{
+			name:   "entries with a built-in action",
+			config: ladderConfig("RESTART_BM", []string{"COMPONENT_RESET"}),
+			errMsg: "escalationActions requires recommendedAction USE_ESCALATION_LADDER",
+		},
+		{
+			name: "entries without an action",
+			config: &Config{Enabled: true, Rules: []Rule{{
+				Name: "ladder-rule", When: `event.agent == "test-agent"`,
+				Override: Override{EscalationActions: []string{"COMPONENT_RESET"}},
+			}}},
+			errMsg: "escalationActions requires recommendedAction USE_ESCALATION_LADDER",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := NewProcessor(tt.config)
+			if tt.errMsg == "" {
+				require.NoError(t, err)
+
+				return
+			}
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.errMsg)
+		})
+	}
+}
+
+func TestApplyOverrides_EscalationLadder(t *testing.T) {
+	ladder := []string{"COMPONENT_RESET", "RESTART_BM", "CONTACT_SUPPORT"}
+
+	tests := []struct {
+		name          string
+		config        *Config
+		event         *pb.HealthEvent
+		wantAction    pb.RecommendedAction
+		wantCustom    string
+		wantEscalated []string
+	}{
+		{
+			name:          "built-in action to a ladder",
+			config:        ladderConfig("USE_ESCALATION_LADDER", ladder),
+			event:         &pb.HealthEvent{Agent: "test-agent", RecommendedAction: pb.RecommendedAction_RESTART_BM},
+			wantAction:    pb.RecommendedAction_USE_ESCALATION_LADDER,
+			wantEscalated: ladder,
+		},
+		{
+			name:   "custom action to a ladder clears the custom name",
+			config: ladderConfig("USE_ESCALATION_LADDER", ladder),
+			event: &pb.HealthEvent{
+				Agent: "test-agent", RecommendedAction: pb.RecommendedAction_CUSTOM, CustomRecommendedAction: "reimage",
+			},
+			wantAction:    pb.RecommendedAction_USE_ESCALATION_LADDER,
+			wantEscalated: ladder,
+		},
+		{
+			name:   "ladder to another ladder",
+			config: ladderConfig("USE_ESCALATION_LADDER", ladder),
+			event: &pb.HealthEvent{
+				Agent: "test-agent", RecommendedAction: pb.RecommendedAction_USE_ESCALATION_LADDER,
+				EscalationActions: []string{"RESTART_VM"},
+			},
+			wantAction:    pb.RecommendedAction_USE_ESCALATION_LADDER,
+			wantEscalated: ladder,
+		},
+		{
+			name:   "ladder to a built-in action clears the entries",
+			config: customActionConfig(`event.agent == "test-agent"`, "RESTART_BM", nil),
+			event: &pb.HealthEvent{
+				Agent: "test-agent", RecommendedAction: pb.RecommendedAction_USE_ESCALATION_LADDER, EscalationActions: ladder,
+			},
+			wantAction: pb.RecommendedAction_RESTART_BM,
+		},
+		{
+			name:   "ladder to a custom action clears the entries",
+			config: customActionConfig(`event.agent == "test-agent"`, "CUSTOM", new("reimage")),
+			event: &pb.HealthEvent{
+				Agent: "test-agent", RecommendedAction: pb.RecommendedAction_USE_ESCALATION_LADDER, EscalationActions: ladder,
+			},
+			wantAction: pb.RecommendedAction_CUSTOM,
+			wantCustom: "reimage",
+		},
+		{
+			name: "override without an action keeps the ladder",
+			config: &Config{Enabled: true, Rules: []Rule{{
+				Name: "ladder-rule", When: `event.agent == "test-agent"`, Override: Override{IsFatal: new(false)},
+			}}},
+			event: &pb.HealthEvent{
+				Agent: "test-agent", IsFatal: true,
+				RecommendedAction: pb.RecommendedAction_USE_ESCALATION_LADDER, EscalationActions: ladder,
+			},
+			wantAction:    pb.RecommendedAction_USE_ESCALATION_LADDER,
+			wantEscalated: ladder,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			proc, err := NewProcessor(tt.config)
+			require.NoError(t, err)
+			require.NoError(t, proc.Transform(context.Background(), tt.event))
+
+			assert.Equal(t, tt.wantAction, tt.event.RecommendedAction)
+			assert.Equal(t, tt.wantCustom, tt.event.CustomRecommendedAction)
+			assert.Equal(t, tt.wantEscalated, tt.event.EscalationActions)
+		})
+	}
+}
+
+func TestApplyOverrides_EscalationLadder_CountsAChangedLadderOnce(t *testing.T) {
+	cfg := ladderConfig("USE_ESCALATION_LADDER", []string{"COMPONENT_RESET", "RESTART_BM"})
+	cfg.Rules[0].Name = "ladder-metrics"
+
+	proc, err := NewProcessor(cfg)
+	require.NoError(t, err)
+
+	before := testutil.ToFloat64(overridesApplied.WithLabelValues("ladder-metrics", "escalationActions"))
+
+	// Another ladder: the entries change.
+	require.NoError(t, proc.Transform(context.Background(), &pb.HealthEvent{
+		Agent: "test-agent", RecommendedAction: pb.RecommendedAction_USE_ESCALATION_LADDER,
+		EscalationActions: []string{"RESTART_VM"},
+	}))
+
+	// Already this ladder: nothing changes.
+	require.NoError(t, proc.Transform(context.Background(), &pb.HealthEvent{
+		Agent: "test-agent", RecommendedAction: pb.RecommendedAction_USE_ESCALATION_LADDER,
+		EscalationActions: []string{"COMPONENT_RESET", "RESTART_BM"},
+	}))
+
+	assert.InDelta(t, 1,
+		testutil.ToFloat64(overridesApplied.WithLabelValues("ladder-metrics", "escalationActions"))-before, 0)
+}
+
+func TestLoadConfig_EscalationLadder_ReadsChartOutput(t *testing.T) {
+	// The rule as the chart renders it in overrides.toml.
+	path := filepath.Join(t.TempDir(), "overrides.toml")
+	require.NoError(t, os.WriteFile(path, []byte(`enabled = true
+
+[[rules]]
+name = "nvlink-reset-then-reboot"
+when = "event.checkName == \"GpuNvlinkWatch\""
+override = {recommendedAction = "USE_ESCALATION_LADDER", escalationActions = ["COMPONENT_RESET", "RESTART_BM", "CONTACT_SUPPORT"]}
+`), 0o600))
+
+	cfg, err := LoadConfig(path)
+	require.NoError(t, err)
+	require.NoError(t, cfg.Validate())
+	require.Len(t, cfg.Rules, 1)
+	assert.Equal(t, []string{"COMPONENT_RESET", "RESTART_BM", "CONTACT_SUPPORT"}, cfg.Rules[0].Override.EscalationActions)
+}

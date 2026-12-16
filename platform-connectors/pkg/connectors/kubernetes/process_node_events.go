@@ -39,6 +39,7 @@ import (
 	"k8s.io/client-go/util/retry"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -945,7 +946,7 @@ func (r *K8sConnector) constructHealthEventMessage(healthEvent *protos.HealthEve
 		fmt.Fprintf(&message, "%s ", sanitizedMessage)
 	}
 
-	fmt.Fprintf(&message, "Recommended Action=%s;", healthEvent.RecommendedAction.String())
+	fmt.Fprintf(&message, "Recommended Action=%s;", model.GetEffectiveAction(healthEvent).String())
 
 	return message.String()
 }

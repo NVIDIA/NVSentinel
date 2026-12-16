@@ -23,6 +23,7 @@ import (
 	"maps"
 	"math"
 	"reflect"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -365,6 +366,7 @@ func eventOf(
 		IsFatal:                 fault.IsFatal,
 		RecommendedAction:       actionOf(fault.RecommendedAction),
 		CustomRecommendedAction: fault.CustomRecommendedAction,
+		EscalationActions:       slices.Clone(fault.EscalationActions),
 		QuarantineOverrides:     eventOverrides(fault.QuarantineOverrides),
 		DrainOverrides:          eventOverrides(fault.DrainOverrides),
 		GeneratedTimestamp:      timestamppb.New(fault.GeneratedTimestamp.Time),

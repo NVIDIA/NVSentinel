@@ -265,6 +265,10 @@ func checkCompositeFieldsImmutable(old, new *pb.HealthEvent) error {
 		return fmt.Errorf("spec.healthEvent.errorCode is immutable after creation")
 	}
 
+	if !slices.Equal(old.EscalationActions, new.EscalationActions) {
+		return fmt.Errorf("spec.healthEvent.escalationActions is immutable after creation")
+	}
+
 	if !overridesEqual(old.QuarantineOverrides, new.QuarantineOverrides) {
 		return fmt.Errorf("spec.healthEvent.quarantineOverrides is immutable after creation")
 	}

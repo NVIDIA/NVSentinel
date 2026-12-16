@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -38,6 +39,7 @@ type originalState struct {
 	isHealthy               bool
 	recommendedAction       pb.RecommendedAction
 	customRecommendedAction string
+	escalationActions       []string
 }
 
 func captureOriginalState(event *pb.HealthEvent) originalState {
@@ -46,6 +48,7 @@ func captureOriginalState(event *pb.HealthEvent) originalState {
 		isHealthy:               event.IsHealthy,
 		recommendedAction:       event.RecommendedAction,
 		customRecommendedAction: event.CustomRecommendedAction,
+		escalationActions:       slices.Clone(event.EscalationActions),
 	}
 }
 
@@ -147,13 +150,16 @@ func (p *Processor) applyOverride(
 			"original_action", original.recommendedAction.String(),
 			"new_action", event.RecommendedAction.String(),
 			"original_custom_action", original.customRecommendedAction,
-			"new_custom_action", event.CustomRecommendedAction)
+			"new_custom_action", event.CustomRecommendedAction,
+			"original_escalation_actions", original.escalationActions,
+			"new_escalation_actions", event.EscalationActions)
 	}
 }
 
-// applyActionOverride sets recommendedAction and customRecommendedAction from the rule and
+// applyActionOverride sets recommendedAction, customRecommendedAction and escalationActions from the rule and
 // returns the fields it changed. An action other than CUSTOM clears customRecommendedAction:
-// consumers such as event-exporter read the name whenever it is set.
+// consumers such as event-exporter read the name whenever it is set. An action other than
+// USE_ESCALATION_LADDER clears escalationActions, because platform-connectors accepts the list only with it.
 func applyActionOverride(
 	ctx context.Context, event *pb.HealthEvent, rule compiledRule, original originalState,
 ) []string {
@@ -175,6 +181,11 @@ func applyActionOverride(
 		newCustomAction = *rule.override.CustomRecommendedAction
 	}
 
+	var newEscalationActions []string
+	if newAction == pb.RecommendedAction_USE_ESCALATION_LADDER {
+		newEscalationActions = slices.Clone(rule.override.EscalationActions)
+	}
+
 	changed := []string{}
 
 	if newAction != original.recommendedAction {
@@ -191,6 +202,14 @@ func applyActionOverride(
 		overridesApplied.WithLabelValues(rule.name, "customRecommendedAction").Inc()
 
 		changed = append(changed, "customRecommendedAction")
+	}
+
+	if !slices.Equal(newEscalationActions, original.escalationActions) {
+		event.EscalationActions = newEscalationActions
+
+		overridesApplied.WithLabelValues(rule.name, "escalationActions").Inc()
+
+		changed = append(changed, "escalationActions")
 	}
 
 	return changed

@@ -275,9 +275,61 @@ func TestRoundTrip(t *testing.T) {
 		"quarantineOverrides":     nil,
 		"drainOverrides":          nil,
 		"customRecommendedAction": "",
+		"escalationActions":       nil,
 	}
 
 	if !reflect.DeepEqual(result, expectedMap) {
 		t.Errorf("Expected map %v, got %v", expectedMap, result)
+	}
+}
+
+// A rule that matches an action, such as the post-reboot validation rule set (event.recommendedAction in [15, 24]),
+// also matches a ladder that starts with that action. The whole ladder is in escalationActions.
+func TestHealthEventRule_EscalationLadder_ShowsTheFirstTierAsTheAction(t *testing.T) {
+	ladder := func(entries ...string) *protos.HealthEvent {
+		return &protos.HealthEvent{
+			RecommendedAction: protos.RecommendedAction_USE_ESCALATION_LADDER,
+			EscalationActions: entries,
+		}
+	}
+
+	tests := []struct {
+		name       string
+		expression string
+		event      *protos.HealthEvent
+		want       bool
+	}{
+		{"built-in first tier", `event.recommendedAction in [15, 24]`, ladder("RESTART_BM", "CONTACT_SUPPORT"), true},
+		{"another first tier", `event.recommendedAction in [15, 24]`, ladder("COMPONENT_RESET", "RESTART_BM"), false},
+		{
+			"custom first tier",
+			`event.recommendedAction == 27 && event.customRecommendedAction == 'reimage'`,
+			ladder("reimage", "CONTACT_SUPPORT"),
+			true,
+		},
+		{"whole ladder", `'RESTART_BM' in event.escalationActions`, ladder("COMPONENT_RESET", "RESTART_BM"), true},
+		{
+			"no ladder is an empty list",
+			`!('RESTART_BM' in event.escalationActions)`,
+			&protos.HealthEvent{RecommendedAction: protos.RecommendedAction_RESTART_BM},
+			true,
+		},
+		{
+			"action without a ladder",
+			`event.recommendedAction == 24`,
+			&protos.HealthEvent{RecommendedAction: protos.RecommendedAction_RESTART_BM},
+			true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rule, err := NewHealthEventRule(tt.expression)
+			require.NoError(t, err)
+
+			matched, err := rule.Evaluate(tt.event)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, matched)
+		})
 	}
 }

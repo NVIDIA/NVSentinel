@@ -171,7 +171,7 @@ platformConnector:
 
 ## Override Transformer Configuration
 
-Applies CEL-based rules to change the properties of health events (isFatal, isHealthy, recommendedAction, customRecommendedAction).
+Applies CEL-based rules to change the properties of health events (isFatal, isHealthy, recommendedAction, customRecommendedAction, escalationActions).
 
 ```yaml
 platformConnector:
@@ -193,9 +193,11 @@ Array of override rules that the transformer evaluates in order (the first match
 
 - **name**: Human-readable rule name for logging
 - **when**: CEL expression that evaluates to a boolean
-- **override**: Properties to change (isFatal, isHealthy, recommendedAction, customRecommendedAction)
+- **override**: Properties to change (isFatal, isHealthy, recommendedAction, customRecommendedAction, escalationActions)
 
 To send a fault to a custom remediation action, set `recommendedAction: "CUSTOM"` and set `customRecommendedAction` to the action name. Each of the two needs the other: platform-connectors does not start if a rule sets only one of them, or sets an empty name. An override to a built-in action clears the `customRecommendedAction` of the health event.
+
+To set an escalation ladder, set `recommendedAction: "USE_ESCALATION_LADDER"` and set `escalationActions` to the actions to try, in order, from the first tier. Each of the two needs the other, as for a custom action. An override to any other action clears the `escalationActions` of the health event.
 
 ### CEL Expression Context
 
@@ -212,8 +214,9 @@ CEL expressions can use the `event` object, which has these fields:
 | `event.entitiesImpacted` | []Entity | Affected entities (for example, GPUs and NICs) |
 | `event.isFatal` | bool | Whether the error is fatal |
 | `event.isHealthy` | bool | Overall health status |
-| `event.recommendedAction` | string | Recommended remediation action |
-| `event.customRecommendedAction` | string | Custom action name, as sent. Also check `event.recommendedAction == 'CUSTOM'`, because a health event with a built-in action can also carry a name |
+| `event.recommendedAction` | string | Recommended remediation action. For an escalation ladder, the first tier: its name, or `CUSTOM` for a custom action |
+| `event.customRecommendedAction` | string | Custom action name, as sent. For an escalation ladder whose first tier is a custom action, the name of that action. Also check `event.recommendedAction == 'CUSTOM'`, because a health event with a built-in action can also carry a name |
+| `event.escalationActions` | []string | The escalation ladder, in order from the first tier. Empty for a health event without a ladder |
 | `event.metadata` | map | Node metadata from MetadataAugmentor |
 | `event.generatedTimestamp` | timestamp | Time when the health monitor generated the health event |
 | `event.processingStrategy` | string | Processing strategy, the enum name such as `EXECUTE_REMEDIATION` or `UNSPECIFIED` |
@@ -258,6 +261,19 @@ transformers:
 ```
 
 fault-remediation must have an entry for the action name in `maintenance.actions`. See [Custom remediation plugin](../tutorials/plugin-custom-remediation.md).
+
+**Set an escalation ladder:**
+
+```yaml
+transformers:
+  OverrideTransformer:
+    rules:
+      - name: "nvlink-reset-then-reboot"
+        when: 'event.checkName == "GpuNvlinkWatch" && event.isFatal == true'
+        override:
+          recommendedAction: "USE_ESCALATION_LADDER"
+          escalationActions: ["COMPONENT_RESET", "RESTART_BM", "CONTACT_SUPPORT"]
+```
 
 ## Deduplication Transformer Configuration
 

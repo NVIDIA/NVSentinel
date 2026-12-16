@@ -514,6 +514,13 @@ func TestValidateUpdate_DefaultedFieldsAreImmutable(t *testing.T) {
 				event.Metadata = map[string]string{"changed": "value"}
 			},
 		},
+		{
+			name:  "escalation actions",
+			field: "escalationActions",
+			mutate: func(event *protos.HealthEvent) {
+				event.EscalationActions = []string{"RESTART_BM"}
+			},
+		},
 	}
 
 	for _, tt := range tests {

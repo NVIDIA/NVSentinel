@@ -107,6 +107,16 @@ func TestViewOf_StoredValues_MapToTheView(t *testing.T) {
 				e.DrainOverrides = &protos.BehaviourOverrides{Skip: true}
 				e.EntitiesImpacted = append(e.EntitiesImpacted, ent("PCI", "0002"))
 			}},
+		{name: "escalation ladder",
+			edit: func(o *v1alpha1.NodeHealth) {
+				f := firstFault(o)
+				f.RecommendedAction, f.EscalationActions = "USE_ESCALATION_LADDER", []string{"COMPONENT_RESET", "RESTART_BM"}
+			},
+			want: func(v *datastore.NodeView) {
+				e := v.Faults[0].Event
+				e.RecommendedAction = protos.RecommendedAction_USE_ESCALATION_LADDER
+				e.EscalationActions = []string{"COMPONENT_RESET", "RESTART_BM"}
+			}},
 		{name: "empty attributes and overrides that set no flag",
 			edit: func(o *v1alpha1.NodeHealth) {
 				f := firstFault(o)

@@ -200,8 +200,8 @@ The maintenance template is a Go template that generates the Kubernetes CR YAML 
 - `.NodeName` (string) - Name of the node that needs maintenance
 - `.HealthEventID` (string) - Unique ID of the triggering health event
 - `.HealthEvent` (HealthEvent) - The entire content of the triggering health event
-- `.RecommendedAction` (int) - Numeric action code from the health event (see [RecommendedAction Enum](../health-event-data-model.md#recommendedaction-enum))
-- `.RecommendedActionName` (string) - Action name from the health event
+- `.RecommendedAction` (int) - Numeric action code from the health event (see [RecommendedAction Enum](../health-event-data-model.md#recommendedaction-enum)). For an escalation ladder, the code of the first tier, or `27` (`CUSTOM`) for a custom action
+- `.RecommendedActionName` (string) - Action name from the health event. For an escalation ladder, the first tier
 - `.ImpactedEntityScopeValue` (string) - The GPU_UUID used in COMPONENT_RESET remediation actions
 - `.TraceID` (string) - Trace ID from the health event metadata
 - `.SpanID` (string) - Span ID of the fault-remediation span

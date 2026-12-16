@@ -19,6 +19,7 @@ import (
 	"os"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/configmanager"
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 )
 
@@ -40,6 +41,9 @@ type Override struct {
 	// CustomRecommendedAction names the custom action (ADR-036). It is set together with
 	// RecommendedAction "CUSTOM", and only then.
 	CustomRecommendedAction *string `toml:"customRecommendedAction,omitempty"`
+	// EscalationActions is the escalation ladder (ADR-083): the actions to try, in order, from the first tier.
+	// It is set together with RecommendedAction "USE_ESCALATION_LADDER", and only then.
+	EscalationActions []string `toml:"escalationActions,omitempty"`
 }
 
 func LoadConfig(path string) (*Config, error) {
@@ -96,6 +100,10 @@ func (r *Rule) Validate() error {
 		return fmt.Errorf("(%s): %w", r.Name, err)
 	}
 
+	if err := r.Override.validateEscalationActions(); err != nil {
+		return fmt.Errorf("(%s): %w", r.Name, err)
+	}
+
 	return nil
 }
 
@@ -115,8 +123,26 @@ func (o *Override) validateCustomAction() error {
 	return nil
 }
 
+// validateEscalationActions rejects a ladder that platform-connectors would reject from a monitor, and entries
+// without USE_ESCALATION_LADDER, which nothing would read.
+func (o *Override) validateEscalationActions() error {
+	isLadder := o.RecommendedAction != nil &&
+		*o.RecommendedAction == pb.RecommendedAction_USE_ESCALATION_LADDER.String()
+
+	if isLadder {
+		return model.ValidateEscalationLadder(o.EscalationActions)
+	}
+
+	if o.EscalationActions != nil {
+		return fmt.Errorf("escalationActions requires recommendedAction USE_ESCALATION_LADDER")
+	}
+
+	return nil
+}
+
 func (o *Override) isEmpty() bool {
-	return o.IsFatal == nil && o.IsHealthy == nil && o.RecommendedAction == nil && o.CustomRecommendedAction == nil
+	return o.IsFatal == nil && o.IsHealthy == nil && o.RecommendedAction == nil &&
+		o.CustomRecommendedAction == nil && o.EscalationActions == nil
 }
 
 func (o *Override) ParseRecommendedAction() (pb.RecommendedAction, error) {

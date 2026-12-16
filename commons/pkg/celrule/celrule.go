@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/celfields"
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 )
 
@@ -91,9 +92,31 @@ func (he *HealthEventRule) Evaluate(event *protos.HealthEvent) (bool, error) {
 		return false, &EvaluationError{err: fmt.Errorf("error roundtripping event: %w", err)}
 	}
 
+	bindFirstTier(obj, event)
+
 	return evaluate(he.program, map[string]any{
 		EventVar: obj,
 	})
+}
+
+// bindFirstTier shows a rule the first tier of an escalation ladder as the action of the event, as every component
+// that reads the action does, so a rule that matches an action also matches a ladder that starts with it. The rule
+// can read the whole ladder in escalationActions, which is an empty list for an event without a ladder.
+func bindFirstTier(obj map[string]any, event *protos.HealthEvent) {
+	if obj["escalationActions"] == nil {
+		obj["escalationActions"] = []any{}
+	}
+
+	if event.GetRecommendedAction() != protos.RecommendedAction_USE_ESCALATION_LADDER {
+		return
+	}
+
+	action := model.GetEffectiveAction(event)
+	obj["recommendedAction"] = float64(action)
+
+	if action == protos.RecommendedAction_CUSTOM {
+		obj["customRecommendedAction"] = model.GetEffectiveActionName(event)
+	}
 }
 
 // NewNodeRule compiles a Node rule.

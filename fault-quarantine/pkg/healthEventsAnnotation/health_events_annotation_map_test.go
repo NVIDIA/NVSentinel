@@ -223,6 +223,39 @@ func TestHealthEventsAnnotationMap_AddOrUpdateEvent_RefreshesRecommendedAction(t
 	require.Equal(t, 1, hem.Count())
 }
 
+// TestHealthEventsAnnotationMap_AddOrUpdateEvent_RefreshesEscalationLadder: a ladder is part of the action. A
+// fault that moves from one action to a ladder with that action first, or to another ladder, replaces the stored
+// event. The same ladder again does not.
+func TestHealthEventsAnnotationMap_AddOrUpdateEvent_RefreshesEscalationLadder(t *testing.T) {
+	fault := func(action protos.RecommendedAction, ladder ...string) *protos.HealthEvent {
+		event := gpuEvent(false, "NVLINK_DOWN", &protos.Entity{EntityType: "GPU", EntityValue: "0"})
+		event.RecommendedAction, event.EscalationActions = action, ladder
+
+		return event
+	}
+	ladder := protos.RecommendedAction_USE_ESCALATION_LADDER
+	never := func(*protos.HealthEvent) bool { return false }
+
+	hem := NewHealthEventsAnnotationMap()
+	require.True(t, hem.AddOrUpdateEvent(fault(protos.RecommendedAction_COMPONENT_RESET)))
+
+	first := fault(ladder, "COMPONENT_RESET", "RESTART_BM")
+	require.False(t, hem.Holds(first, never), "a plain action does not hold a ladder that starts with it")
+	require.True(t, hem.AddOrUpdateEvent(first), "a ladder that starts with the stored action replaces it")
+	require.True(t, hem.Holds(first, never))
+
+	require.False(t, hem.AddOrUpdateEvent(fault(ladder, "COMPONENT_RESET", "RESTART_BM")), "the same ladder")
+
+	second := fault(ladder, "COMPONENT_RESET", "RESTART_VM")
+	require.False(t, hem.Holds(second, never), "an older entry with another ladder does not hold the key")
+	require.True(t, hem.AddOrUpdateEvent(second), "another ladder replaces the stored one")
+
+	stored, found := hem.GetEvent(second)
+	require.True(t, found)
+	require.Equal(t, []string{"COMPONENT_RESET", "RESTART_VM"}, stored.EscalationActions)
+	require.Equal(t, 1, hem.Count())
+}
+
 // TestHealthEventsAnnotationMap_GetEvent tests retrieving events
 func TestHealthEventsAnnotationMap_GetEvent(t *testing.T) {
 	hem := NewHealthEventsAnnotationMap()

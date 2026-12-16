@@ -393,3 +393,15 @@ func TestTruncateConditionMessage_StaysWithinEveryLimit(t *testing.T) {
 		require.LessOrEqual(t, len(result), limit, "limit %d: %q", limit, result)
 	}
 }
+
+// The condition shows the first tier of an escalation ladder as the recommended action, not USE_ESCALATION_LADDER.
+func TestConstructHealthEventMessage_EscalationLadderShowsTheFirstTier(t *testing.T) {
+	connector := &K8sConnector{}
+
+	event := gpuFaultEvent("GpuNvlinkWatch", "NVLINK_DOWN", protos.RecommendedAction_USE_ESCALATION_LADDER, 0, 1)
+	event.EscalationActions = []string{"COMPONENT_RESET", "RESTART_BM"}
+	assert.True(t, strings.HasSuffix(connector.constructHealthEventMessage(event), "Recommended Action=COMPONENT_RESET;"))
+
+	event.EscalationActions = []string{"reimage", "CONTACT_SUPPORT"}
+	assert.True(t, strings.HasSuffix(connector.constructHealthEventMessage(event), "Recommended Action=CUSTOM;"))
+}
