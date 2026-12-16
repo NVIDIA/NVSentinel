@@ -55,6 +55,12 @@ type Params struct {
 	XidEnabled bool
 	// XidProcessingStrategy applies to NVHVXIDError events; empty uses ProcessingStrategy.
 	XidProcessingStrategy string
+	// DCGMEnabled turns on DCGM passive health-watch handling.
+	DCGMEnabled bool
+	// DCGMProcessingStrategy applies to DCGM events; empty uses ProcessingStrategy.
+	DCGMProcessingStrategy string
+	// DCGMConfigPath points to the YAML file with DCGM suppression and action overrides.
+	DCGMConfigPath string
 	// MetadataPath is the GPU metadata file from NVSentinel's metadata collector.
 	MetadataPath            string
 	PlatformConnectorSocket string
@@ -79,17 +85,23 @@ func (c *Components) Close() {
 	}
 }
 
+var bootIDPath = boot.DefaultIDPath
+
 // InitializeAll validates the parameters and builds every component.
 func InitializeAll(params Params) (*Components, error) {
-	strategy, xidStrategy, err := validate(params)
+	validated, err := validate(params)
 	if err != nil {
 		return nil, err
 	}
 
-	slog.Info("Event handling strategy configured", "processingStrategy", params.ProcessingStrategy,
-		"xidEnabled", params.XidEnabled, "xidProcessingStrategy", params.XidProcessingStrategy)
+	slog.Info("Event handling strategy configured",
+		"processingStrategy", params.ProcessingStrategy,
+		"xidEnabled", params.XidEnabled,
+		"xidProcessingStrategy", params.XidProcessingStrategy,
+		"dcgmEnabled", params.DCGMEnabled,
+		"dcgmProcessingStrategy", validated.dcgmStrategy.String())
 
-	bootID, err := boot.ReadID(boot.DefaultIDPath)
+	bootID, err := boot.ReadID(bootIDPath)
 	if err != nil {
 		return nil, err
 	}
@@ -133,6 +145,8 @@ func InitializeAll(params Params) (*Components, error) {
 		slog.Warn("Read state file; starting without it", "path", params.StateFile, "error", err)
 	}
 
+	meta := gpumetadata.NewReader(params.MetadataPath)
+
 	// Healthy while polls complete, even failed NVHV calls: a restart would not
 	// fix NVHV. Waiting on the platform connector is not hung.
 	healthChecker := server.NewPollingHealthChecker(3*params.PollInterval + params.RequestTimeout)
@@ -146,14 +160,20 @@ func InitializeAll(params Params) (*Components, error) {
 		UnreachableAfter:       params.UnreachableAfter,
 		CollectionFailureAfter: params.CollectionFailureAfter,
 		Publish:                pub.Publish,
-		ProcessingStrategy:     strategy,
+		ProcessingStrategy:     validated.strategy,
 		SavedState:             saved,
 		Save:                   stateFile.WriteState,
 		Xid: monitor.XidConfig{
 			Enabled:            params.XidEnabled,
-			ProcessingStrategy: xidStrategy,
-			Metadata:           gpumetadata.NewReader(params.MetadataPath),
+			ProcessingStrategy: validated.xidStrategy,
+			Metadata:           meta,
 			Resets:             resets,
+		},
+		DCGM: monitor.DCGMConfig{
+			Enabled:            params.DCGMEnabled,
+			ProcessingStrategy: validated.dcgmStrategy,
+			Policy:             validated.dcgmPolicy,
+			ChassisSerial:      meta.ChassisSerial,
 		},
 		BootID: bootID,
 	})
@@ -176,32 +196,75 @@ func InitializeAll(params Params) (*Components, error) {
 	}, nil
 }
 
-// validate returns the processing strategies; the Xid one is UNSPECIFIED when unset.
-func validate(params Params) (strategy, xidStrategy pb.ProcessingStrategy, err error) {
+type validatedConfig struct {
+	strategy     pb.ProcessingStrategy
+	xidStrategy  pb.ProcessingStrategy
+	dcgmStrategy pb.ProcessingStrategy
+	dcgmPolicy   *monitor.DCGMPolicy
+}
+
+// validate checks the parameters and returns the resolved strategies and DCGM
+// policy configuration. xidStrategy is UNSPECIFIED when unset; dcgmStrategy
+// inherits strategy when unset.
+func validate(params Params) (validatedConfig, error) {
 	if params.NodeName == "" {
-		return 0, 0, errors.New("node name is required (--node-name or NODE_NAME)")
+		return validatedConfig{}, errors.New("node name is required (--node-name or NODE_NAME)")
 	}
 
 	if params.PollInterval <= 0 {
-		return 0, 0, errors.New("poll-interval must be positive")
+		return validatedConfig{}, errors.New("poll-interval must be positive")
 	}
 
 	if params.RequestTimeout <= 0 {
-		return 0, 0, errors.New("request-timeout must be positive")
+		return validatedConfig{}, errors.New("request-timeout must be positive")
 	}
 
-	strategy, err = parseStrategy("processingStrategy", params.ProcessingStrategy)
+	strategy, err := parseStrategy("processingStrategy", params.ProcessingStrategy)
 	if err != nil {
-		return 0, 0, err
+		return validatedConfig{}, err
 	}
 
+	var xidStrategy pb.ProcessingStrategy
 	if params.XidProcessingStrategy != "" {
 		if xidStrategy, err = parseStrategy("xidProcessingStrategy", params.XidProcessingStrategy); err != nil {
-			return 0, 0, err
+			return validatedConfig{}, err
 		}
 	}
 
-	return strategy, xidStrategy, nil
+	dcgmStrategy, dcgmPolicy, err := validateDCGM(params, strategy)
+	if err != nil {
+		return validatedConfig{}, err
+	}
+
+	return validatedConfig{
+		strategy:     strategy,
+		xidStrategy:  xidStrategy,
+		dcgmStrategy: dcgmStrategy,
+		dcgmPolicy:   dcgmPolicy,
+	}, nil
+}
+
+func validateDCGM(params Params, fallback pb.ProcessingStrategy) (pb.ProcessingStrategy, *monitor.DCGMPolicy, error) {
+	if !params.DCGMEnabled {
+		return fallback, nil, nil
+	}
+
+	dcgmStrategy := fallback
+
+	if params.DCGMProcessingStrategy != "" {
+		var err error
+
+		if dcgmStrategy, err = parseDCGMStrategy("dcgm-processing-strategy", params.DCGMProcessingStrategy); err != nil {
+			return 0, nil, err
+		}
+	}
+
+	dcgmPolicy, err := monitor.LoadDCGMPolicy(params.DCGMConfigPath)
+	if err != nil {
+		return 0, nil, err
+	}
+
+	return dcgmStrategy, dcgmPolicy, nil
 }
 
 func parseStrategy(name, value string) (pb.ProcessingStrategy, error) {
@@ -211,6 +274,19 @@ func parseStrategy(name, value string) (pb.ProcessingStrategy, error) {
 	}
 
 	return pb.ProcessingStrategy(v), nil
+}
+
+func parseDCGMStrategy(name, value string) (pb.ProcessingStrategy, error) {
+	s, err := parseStrategy(name, value)
+	if err != nil {
+		return 0, err
+	}
+
+	if s != pb.ProcessingStrategy_STORE_ONLY && s != pb.ProcessingStrategy_EXECUTE_REMEDIATION {
+		return 0, fmt.Errorf("unexpected %s value: %q (must be STORE_ONLY or EXECUTE_REMEDIATION)", name, value)
+	}
+
+	return s, nil
 }
 
 const maxNVHVReply = 64 << 20

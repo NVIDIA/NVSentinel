@@ -197,6 +197,13 @@ func encode(md protoreflect.MessageDescriptor, v *verdict.Verdict) *dynamicpb.Me
 		results.Append(protoreflect.ValueOfMessage(encodeResult(fields.ByName("check_results").Message(), r)))
 	}
 
+	if skippedFD := fields.ByName("skipped_checks"); skippedFD != nil {
+		skipped := m.Mutable(skippedFD).List()
+		for _, r := range v.Skipped {
+			skipped.Append(protoreflect.ValueOfMessage(encodeResult(skippedFD.Message(), r)))
+		}
+	}
+
 	return m
 }
 
@@ -208,6 +215,11 @@ func encodeResult(md protoreflect.MessageDescriptor, r verdict.Result) protorefl
 	m.Set(f.ByName("severity"), enumValue(f.ByName("severity"), string(r.Severity)))
 	m.Set(f.ByName("category"), enumValue(f.ByName("category"), r.Category))
 	m.Set(f.ByName("skipped"), protoreflect.ValueOfBool(r.Skipped))
+
+	if skipReasonFD := f.ByName("skip_reason"); skipReasonFD != nil && r.SkipReason != "" {
+		m.Set(skipReasonFD, enumValue(skipReasonFD, r.SkipReason))
+	}
+
 	appendStrings(m, f.ByName("messages"), r.Messages)
 	appendStrings(m, f.ByName("affected_entities"), r.AffectedEntities)
 
@@ -219,8 +231,14 @@ func encodeResult(md protoreflect.MessageDescriptor, r verdict.Result) protorefl
 		m.Set(f.ByName("recommended_action"), protoreflect.ValueOfMessage(am))
 	}
 
-	observed := m.Mutable(f.ByName("observed_values")).Map()
-	valueDesc := f.ByName("observed_values").MapValue().Message()
+	encodeObservedValues(m, f.ByName("observed_values"), r)
+
+	return m
+}
+
+func encodeObservedValues(m *dynamicpb.Message, observedFD protoreflect.FieldDescriptor, r verdict.Result) {
+	observed := m.Mutable(observedFD).Map()
+	valueDesc := observedFD.MapValue().Message()
 
 	for k, s := range r.ObservedStrings {
 		vm := dynamicpb.NewMessage(valueDesc)
@@ -228,19 +246,21 @@ func encodeResult(md protoreflect.MessageDescriptor, r verdict.Result) protorefl
 		observed.Set(protoreflect.ValueOfString(k).MapKey(), protoreflect.ValueOfMessage(vm))
 	}
 
-	if r.XidEvents != nil {
-		observed.Set(protoreflect.ValueOfString("events").MapKey(),
-			protoreflect.ValueOfMessage(encodeEvents(valueDesc, r.XidEvents)))
+	for name, entries := range r.ObservedIntMaps {
+		observed.Set(protoreflect.ValueOfString(name).MapKey(),
+			protoreflect.ValueOfMessage(encodeValue(valueDesc, entries)))
 	}
 
-	return m
+	if r.XidEvents != nil {
+		observed.Set(protoreflect.ValueOfString("events").MapKey(),
+			protoreflect.ValueOfMessage(encodeValue(valueDesc, r.XidEvents)))
+	}
 }
 
-// encodeEvents writes Xid events as NVHV does: a Value list of JSON objects.
-// It goes through the wire format so a test schema with another value type
-// gets the same bytes.
-func encodeEvents(valueDesc protoreflect.MessageDescriptor, events []verdict.XidEvent) *dynamicpb.Message {
-	data, err := json.Marshal(events)
+// Encode Xid lists and DCGM maps as google.protobuf.Value on the wire, even
+// when the test schema declares a different observed value type.
+func encodeValue(valueDesc protoreflect.MessageDescriptor, value any) *dynamicpb.Message {
+	data, err := json.Marshal(value)
 	if err != nil {
 		panic(err)
 	}
