@@ -189,7 +189,7 @@ At least one of `percentage`, `maxNodes`, `maxCordonedNodes` and `maxCordonedPer
 
 For the same reason, the breaker clamps a **window** threshold above the fleet size to the fleet size. It does not leave the threshold unreachable. When this occurs, the `bound` label (described below) reports `fleetSize`. This clamp applies only to `percentage` and `maxNodes`.
 
-The breaker does **not** clamp the standing bounds to the fleet size. The breaker compares these bounds against the count of nodes that NVSentinel holds quarantined. This count comes from an index over every watched node, but the fleet total counts only GPU-labeled nodes. Thus, the quarantined count can legitimately exceed the GPU total, for example when the GPU label of a quarantined node is temporarily absent. In that case, a clamp can cause a false trip of the breaker.
+The breaker does **not** clamp the standing bounds to the fleet size. The breaker compares these bounds against the count of nodes that NVSentinel holds quarantined. This count comes from an index over every watched node, but the fleet total counts only the managed nodes. Thus, the quarantined count can legitimately exceed the managed node total, for example when the managed node label of a quarantined node is temporarily absent. In that case, a clamp can cause a false trip of the breaker.
 
 For this reason, `maxCordonedNodes` never reports `fleetSize`. `maxCordonedPercentage` reports it only for a value above `100`. For such a value, the breaker caps the scaled result before an unsafe float-to-int conversion.
 
@@ -197,7 +197,7 @@ To disable the breaker, use `enabled: false`. Do not use an unreachable threshol
 
 #### maxCordonedPercentage
 
-The percentage form of `maxCordonedNodes`: the share of the GPU fleet that NVSentinel can hold quarantined at the same time. With a datastore, it defaults to `0`, which disables it. The value rounds up, so `25` on a 12-node cluster is 3 nodes.
+The percentage form of `maxCordonedNodes`: the share of the managed nodes that NVSentinel can hold quarantined at the same time. With a datastore, it defaults to `0`, which disables it. The value rounds up, so `25` on a 12-node cluster is 3 nodes.
 
 In [Kubernetes mode](./kubernetes-mode.md#circuit-breaker), it defaults to `10`, and the limit that it gives is at least 2 nodes. A value that you set, `0` included, replaces the default in each mode.
 
