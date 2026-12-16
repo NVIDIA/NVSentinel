@@ -1046,7 +1046,8 @@ class DCGMWatcher:
 
                 # Before suppression, debounce and grouping, so each of them sees the recovery under its own code
                 # and a fault on the same GPU keeps DCGM_FR_FIELD_VIOLATION. Only on a complete response: at
-                # incident capacity DCGM may have dropped a concurrent fault on the same GPU.
+                # incident capacity DCGM may have dropped a concurrent fault on the same GPU. Capacity counts
+                # incidents from every watch, so a flood on another watch also keeps the recovery's code.
                 if (
                     response_is_complete
                     and entity_group_id == dcgm_fields.DCGM_FE_GPU

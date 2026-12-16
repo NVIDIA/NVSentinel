@@ -167,15 +167,26 @@ def test_recovery_in_progress_is_published_non_fatal(publisher: Publisher, messa
     assert publisher.publish(health) == [(RECOVERY, False, False, pb.NONE)]
 
 
-def test_recovery_in_a_response_at_incident_capacity_keeps_the_mapped_action(publisher: Publisher) -> None:
-    # At capacity DCGM may have dropped a concurrent fault on the same GPU.
-    capacity = getattr(dcgm_structs, "DCGM_HEALTH_WATCH_MAX_INCIDENTS_V2", None) or (
-        dcgm_structs.DCGM_HEALTH_WATCH_MAX_INCIDENTS
-    )
-    health = poll(watcher(), *[incident(fabric(106, "Route Recovery"))] * capacity)
-    assert not health[NVLINK].is_complete
-    assert codes(health) == [FIELD_VIOLATION]
-    assert publisher.publish(health) == [(FIELD_VIOLATION, False, True, pb.RESTART_VM)]
+# What real DCGM defines; the shared mock only has the 128 fallback.
+INCIDENT_CAPACITY = 1024
+
+
+@pytest.mark.parametrize(
+    ("count", "expected"),
+    [
+        (INCIDENT_CAPACITY - 1, (RECOVERY, False, False, pb.NONE)),
+        # At capacity DCGM may have dropped a concurrent fault on the same GPU.
+        (INCIDENT_CAPACITY, (FIELD_VIOLATION, False, True, pb.RESTART_VM)),
+    ],
+)
+def test_recovery_is_reclassified_only_below_incident_capacity(
+    publisher: Publisher, monkeypatch: pytest.MonkeyPatch, count: int, expected: tuple[str, bool, bool, int]
+) -> None:
+    monkeypatch.setattr(dcgm_structs, "DCGM_HEALTH_WATCH_MAX_INCIDENTS_V2", INCIDENT_CAPACITY, raising=False)
+    health = poll(watcher(), *[incident(fabric(106, "Route Recovery"))] * count)
+    assert health[NVLINK].is_complete == (expected[0] == RECOVERY)
+    assert codes(health) == [expected[0]]
+    assert publisher.publish(health) == [expected]
 
 
 @pytest.mark.parametrize("fault", ["Route Unhealthy", "Bandwidth Degraded", "Incorrect Configuration"])
