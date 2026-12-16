@@ -112,7 +112,7 @@ fault-quarantine:
 
 The default matches the label that the NVIDIA GPU Operator applies. If your cluster labels its nodes differently, override it. The value must not be empty.
 
-`gpuNodeLabel` is a deprecated name of this value. If you set both, fault-quarantine uses `managedNodeLabel` and logs a warning.
+`gpuNodeLabel` is a deprecated name of this value. If you set `managedNodeLabel` to a value other than its default, fault-quarantine uses it and ignores `gpuNodeLabel`.
 
 A label that matches no node gives the circuit breaker a node count of zero. If the window has no cordons, the breaker stays `CLOSED` and fault-quarantine continues to run. While the managed node count is zero, a node cordoned in the window that is still in the cluster trips the breaker. Thus, if the breaker behaves unexpectedly on a cluster with non-standard labels, examine this value first.
 
