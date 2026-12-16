@@ -80,7 +80,7 @@ func (c *FaultQuarantineClient) RESTConfig() *rest.Config {
 // NewFaultQuarantineClient constructs a FaultQuarantineClient using the
 // configured client-go rate limits.
 func NewFaultQuarantineClient(kubeconfig string, dryRun bool,
-	resyncPeriod time.Duration, gpuNodeLabelKey, gpuNodeLabelValue string,
+	resyncPeriod time.Duration, managedNodeLabelKey, managedNodeLabelValue string,
 	rateLimits kubeclient.RateLimitConfig, retained nodecache.Keys) (*FaultQuarantineClient, error) {
 	config, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
 	if err != nil {
@@ -88,12 +88,12 @@ func NewFaultQuarantineClient(kubeconfig string, dryRun bool,
 	}
 
 	return newFaultQuarantineClient(
-		config, dryRun, resyncPeriod, gpuNodeLabelKey, gpuNodeLabelValue, rateLimits, retained,
+		config, dryRun, resyncPeriod, managedNodeLabelKey, managedNodeLabelValue, rateLimits, retained,
 	)
 }
 
 func newFaultQuarantineClient(config *rest.Config, dryRun bool,
-	resyncPeriod time.Duration, gpuNodeLabelKey, gpuNodeLabelValue string,
+	resyncPeriod time.Duration, managedNodeLabelKey, managedNodeLabelValue string,
 	rateLimits kubeclient.RateLimitConfig, retained nodecache.Keys) (*FaultQuarantineClient, error) {
 	if err := rateLimits.Apply(config); err != nil {
 		return nil, fmt.Errorf("invalid Kubernetes client rate limits: %w", err)
@@ -113,7 +113,7 @@ func newFaultQuarantineClient(config *rest.Config, dryRun bool,
 		return nil, fmt.Errorf("error creating dynamic client: %w", err)
 	}
 
-	nodeInformer, err := NewNodeInformer(clientset, resyncPeriod, gpuNodeLabelKey, gpuNodeLabelValue, retained)
+	nodeInformer, err := NewNodeInformer(clientset, resyncPeriod, managedNodeLabelKey, managedNodeLabelValue, retained)
 	if err != nil {
 		return nil, fmt.Errorf("error creating node informer: %w", err)
 	}

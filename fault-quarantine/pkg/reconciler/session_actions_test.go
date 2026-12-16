@@ -583,8 +583,8 @@ func TestE2E_LaterEventOnQuarantinedNode_PreExistingTaintAndCordon_SurviveRecove
 func newSessionTestReconciler(t *testing.T, clientset kubernetes.Interface) (*Reconciler, func()) {
 	t.Helper()
 
-	nodeInformer, err := informer.NewNodeInformer(clientset, 0, informer.GPUNodeLabel, informer.GPUNodeLabelValue,
-		nodecache.Derive(config.TomlConfig{}, nodecache.Operational{GPUNodeLabelKey: informer.GPUNodeLabel}))
+	nodeInformer, err := informer.NewNodeInformer(clientset, 0, testManagedNodeLabelKey, testManagedNodeLabelValue,
+		nodecache.Derive(config.TomlConfig{}, nodecache.Operational{ManagedNodeLabelKey: testManagedNodeLabelKey}))
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -662,7 +662,7 @@ func TestHandleAlreadyQuarantinedNode_NodeUpdateFails_WritesNoStatus(t *testing.
 			clientset := fake.NewSimpleClientset(&corev1.Node{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:        "node",
-					Labels:      map[string]string{informer.GPUNodeLabel: informer.GPUNodeLabelValue},
+					Labels:      map[string]string{testManagedNodeLabelKey: testManagedNodeLabelValue},
 					Annotations: map[string]string{common.QuarantineHealthEventAnnotationKey: sessionFaultAnnotation(t, trackedEvent)},
 				},
 			})
