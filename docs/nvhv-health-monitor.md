@@ -146,7 +146,7 @@ syslog-health-monitor:
 
 - `enabledChecks` replaces all the checks of the syslog health monitor, so keep every other check that you enabled, such as `SysLogsNICDriverError`.
 - If `SysLogsXIDError` stays enabled, both monitors report every Xid, under `SysLogsXIDError` and `NVHVXIDError`, and either one can start remediation.
-- The monitor does not publish the Xids that the syslog health monitor already reported: its Xid window moves while Xid detection is off, so it starts from the last poll that NVHV answered.
+- The monitor skips the Xids logged before its last poll with Xid detection off, because its Xid window moves while Xid detection is off. An Xid logged during the switch, after that poll and before the syslog health monitor stops, can be reported by both monitors. With `EXECUTE_REMEDIATION`, both reports can start remediation.
 - The `SysLogsXIDError` node conditions, and the nodes that the syslog health monitor quarantined for an Xid, stay. No healthy event comes under that check name anymore.
 - NVHV is not supported on Kata nodes, and checks no Xid on the GPUs that it does not know, such as L40 ([Known Limitations](#known-limitations)). On a cluster with such nodes, keep `SysLogsXIDError`, and leave Xid detection off.
 
