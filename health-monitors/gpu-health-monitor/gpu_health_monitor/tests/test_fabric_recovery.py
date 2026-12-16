@@ -167,6 +167,17 @@ def test_recovery_in_progress_is_published_non_fatal(publisher: Publisher, messa
     assert publisher.publish(health) == [(RECOVERY, False, False, pb.NONE)]
 
 
+def test_recovery_in_a_response_at_incident_capacity_keeps_the_mapped_action(publisher: Publisher) -> None:
+    # At capacity DCGM may have dropped a concurrent fault on the same GPU.
+    capacity = getattr(dcgm_structs, "DCGM_HEALTH_WATCH_MAX_INCIDENTS_V2", None) or (
+        dcgm_structs.DCGM_HEALTH_WATCH_MAX_INCIDENTS
+    )
+    health = poll(watcher(), *[incident(fabric(106, "Route Recovery"))] * capacity)
+    assert not health[NVLINK].is_complete
+    assert codes(health) == [FIELD_VIOLATION]
+    assert publisher.publish(health) == [(FIELD_VIOLATION, False, True, pb.RESTART_VM)]
+
+
 @pytest.mark.parametrize("fault", ["Route Unhealthy", "Bandwidth Degraded", "Incorrect Configuration"])
 def test_fabric_fault_keeps_the_mapped_action(publisher: Publisher, fault: str) -> None:
     health = poll(watcher(), incident(fabric(5802, fault)))

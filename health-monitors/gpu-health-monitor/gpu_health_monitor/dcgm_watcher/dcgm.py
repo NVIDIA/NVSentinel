@@ -1045,9 +1045,12 @@ class DCGMWatcher:
                 log.debug(f"incident.error.code is {incident.error.code} and error msg is {error_msg}")
 
                 # Before suppression, debounce and grouping, so each of them sees the recovery under its own code
-                # and a fault on the same GPU keeps DCGM_FR_FIELD_VIOLATION.
-                if entity_group_id == dcgm_fields.DCGM_FE_GPU and _is_fabric_recovery_in_progress(
-                    watch_name, error_code, error_msg
+                # and a fault on the same GPU keeps DCGM_FR_FIELD_VIOLATION. Only on a complete response: at
+                # incident capacity DCGM may have dropped a concurrent fault on the same GPU.
+                if (
+                    response_is_complete
+                    and entity_group_id == dcgm_fields.DCGM_FE_GPU
+                    and _is_fabric_recovery_in_progress(watch_name, error_code, error_msg)
                 ):
                     error_code = FABRIC_RECOVERY_ERROR_CODE
 
