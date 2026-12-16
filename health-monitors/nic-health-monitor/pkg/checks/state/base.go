@@ -45,6 +45,11 @@ type linkLayerStrategy interface {
 	// earlier and still unhealthy, with the severity it was reported with,
 	// so reassertOutstanding can deliver it to a recreated Node.
 	outstandingPortEvent(current portSnapshot, fatal bool) *pb.HealthEvent
+
+	// confirmsOutstandingPort reports whether the port's current unhealthy
+	// state is one the check reports with the recorded severity. A state
+	// the check ignores or reports less severely does not confirm it.
+	confirmsOutstandingPort(current portSnapshot, fatal bool) bool
 }
 
 // baseStateCheck holds the fields and methods shared by both

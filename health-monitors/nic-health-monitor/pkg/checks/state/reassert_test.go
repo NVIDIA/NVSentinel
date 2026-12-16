@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/health-monitors/nic-health-monitor/pkg/checks"
 	"github.com/nvidia/nvsentinel/health-monitors/nic-health-monitor/pkg/config"
 	"github.com/nvidia/nvsentinel/health-monitors/nic-health-monitor/pkg/statefile"
 	"github.com/nvidia/nvsentinel/health-monitors/nic-health-monitor/pkg/sysfs"
@@ -591,4 +592,209 @@ func TestIBState_NodeRecreated_DeviceDisappearsAgainReportedOnce(t *testing.T) {
 		"one disappearance FATAL for the device in this poll")
 
 	runSilent(t, check, 2, "reported once")
+}
+
+// A baseline that is owed but cannot run, because a device stays unreadable,
+// does not hold back re-reporting a fault on another device: each fault is
+// confirmed on its own.
+func TestIBState_NodeRecreated_UnreadableDeviceDoesNotBlockOthers(t *testing.T) {
+	mgr, _, _ := newStateManagerForTest(t, "boot-1")
+	node := threeIBCardNode()
+	node.ib["mlx5_2"].attrReadsFail = true
+	reader := node.reader()
+	src := &fakeNodeUID{uid: "uid-1"}
+
+	check := newIBCheck(t, node, reader, mgr, src)
+
+	for range checks.FirstPollDeferralLimit + 1 {
+		events, err := check.Run()
+		require.NoError(t, err)
+		require.Empty(t, unhealthyEvents(events), "healthy readable devices")
+	}
+
+	require.True(t, check.emitHealthyBaselines, "the baseline stays owed while mlx5_2 is unreadable")
+
+	node.ib["mlx5_0"].ports[1] = stubPort{state: "DOWN", physState: "Disabled", linkLayer: "InfiniBand"}
+
+	events, err := check.Run()
+	require.NoError(t, err)
+	require.Len(t, eventsMentioning(unhealthyEvents(events), "Port mlx5_0 port 1"), 1)
+
+	src.uid = "uid-2"
+
+	events, err = check.Run()
+	require.NoError(t, err)
+	assert.Empty(t, checkScopedClears(events))
+
+	port := eventsMentioning(events, "Port mlx5_0 port 1")
+	require.Len(t, port, 1, "re-reported although mlx5_2 is still unreadable")
+	assert.True(t, port[0].IsFatal)
+
+	runSilent(t, check, 2, "re-reported once")
+}
+
+// A latched device that came back and is missing again when the Node UID
+// changes waits for the miss threshold, like any disappearance, and is then
+// reported once.
+func TestIBState_NodeRecreated_DeviceMissingAgainWaitsForThreshold(t *testing.T) {
+	mgr, _, _ := newStateManagerForTest(t, "boot-1")
+	node := threeIBCardNode()
+	reader := node.reader()
+	src := &fakeNodeUID{uid: "uid-1"}
+
+	check := newIBCheck(t, node, reader, mgr, src)
+	settle(t, check)
+
+	gone := node.ib["mlx5_2"]
+	delete(node.ib, "mlx5_2")
+
+	for range deviceMissThreshold {
+		_, err := check.Run()
+		require.NoError(t, err)
+	}
+
+	gone.ports[1] = stubPort{state: "DOWN", physState: "Disabled", linkLayer: "InfiniBand"}
+	node.addIB("mlx5_2", gone)
+
+	_, err := check.Run()
+	require.NoError(t, err)
+
+	delete(node.ib, "mlx5_2")
+	src.uid = "uid-2"
+
+	for miss := 1; miss < deviceMissThreshold; miss++ {
+		events, err := check.Run()
+		require.NoError(t, err)
+		assert.Emptyf(t, eventsMentioning(events, "mlx5_2 disappeared"),
+			"miss %d of %d: the device is held, not reported", miss, deviceMissThreshold)
+	}
+
+	events, err := check.Run()
+	require.NoError(t, err)
+	assert.Len(t, eventsMentioning(events, "mlx5_2 disappeared"), 1, "reported at the threshold")
+
+	runSilent(t, check, 2, "reported once")
+}
+
+// A RoCE port reported DOWN that is now INIT or ARMED is not reported again:
+// Ethernet ignores those states. It is reported when it goes DOWN again.
+func TestEthState_NodeRecreated_TransientStateNotReasserted(t *testing.T) {
+	for _, state := range []string{"INIT", "ARMED"} {
+		t.Run(state, func(t *testing.T) {
+			mgr, _, _ := newStateManagerForTest(t, "boot-1")
+			node := threeCardNode("ACTIVE", "LinkUp")
+			reader := node.reader()
+			src := &fakeNodeUID{uid: "uid-1"}
+
+			check := NewEthernetStateCheck("node1", reader, &config.Config{},
+				threeCardClassifier(t, reader), pb.ProcessingStrategy_EXECUTE_REMEDIATION, mgr, mgr.BootIDChanged())
+			check.SetNodeUIDSource(src)
+			settle(t, check)
+
+			node.ib["mlx5_0"].ports[1] = stubPort{state: "DOWN", physState: "Disabled", linkLayer: "Ethernet"}
+
+			events, err := check.Run()
+			require.NoError(t, err)
+			require.Len(t, eventsMentioning(events, "RoCE port mlx5_0 port 1"), 1)
+
+			node.ib["mlx5_0"].ports[1] = stubPort{state: state, physState: "LinkUp", linkLayer: "Ethernet"}
+			src.uid = "uid-2"
+
+			for range 2 {
+				events, err = check.Run()
+				require.NoError(t, err)
+				assert.Empty(t, eventsMentioning(events, "RoCE port mlx5_0 port 1"), "%s is not reported", state)
+			}
+
+			node.ib["mlx5_0"].ports[1] = stubPort{state: "DOWN", physState: "Disabled", linkLayer: "Ethernet"}
+
+			events, err = check.Run()
+			require.NoError(t, err)
+
+			port := eventsMentioning(events, "RoCE port mlx5_0 port 1")
+			require.Len(t, port, 1, "DOWN again is reported")
+			assert.True(t, port[0].IsFatal)
+
+			runSilent(t, check, 2, "reported once")
+		})
+	}
+}
+
+// The same for InfiniBand: INIT and ARMED are non-fatal, so they do not
+// confirm a port reported FATAL.
+func TestIBState_NodeRecreated_FatalPortNowInitNotReasserted(t *testing.T) {
+	mgr, _, _ := newStateManagerForTest(t, "boot-1")
+	node := threeIBCardNode()
+	reader := node.reader()
+	src := &fakeNodeUID{uid: "uid-1"}
+
+	check := newIBCheck(t, node, reader, mgr, src)
+	reportPortLoss(t, node, check)
+
+	node.ib["mlx5_0"].ports[1] = stubPort{state: "INIT", physState: "LinkUp", linkLayer: "InfiniBand"}
+	src.uid = "uid-2"
+
+	for range 2 {
+		events, err := check.Run()
+		require.NoError(t, err)
+		assert.Empty(t, eventsMentioning(events, "Port mlx5_0 port 1"), "INIT does not confirm a FATAL")
+	}
+}
+
+// A missing character device is re-reported while the baseline is owed
+// because another device is unreadable.
+func TestIBCharDev_NodeRecreated_UnreadableDeviceDoesNotBlockOthers(t *testing.T) {
+	t.Parallel()
+
+	mgr, _, _ := newStateManagerForTest(t, "boot-1")
+
+	node := newStubNode().
+		addIB("mlx5_0", singleIBDevice()).
+		addIB("mlx5_1", &stubDevice{pciAddress: "0000:48:00.0", numaNode: 0, ports: map[int]stubPort{
+			1: {state: "ACTIVE", physState: "LinkUp", linkLayer: "InfiniBand"},
+		}})
+	mad, verbs := fullCharDevs(node)
+	f := &charDevFixture{node: node, mad: mad, verbs: verbs}
+	f.mad = dropUmadOf(f.mad, "mlx5_0")
+	node.ib["mlx5_1"].attrReadsFail = true
+	reader := f.reader()
+
+	src := &fakeNodeUID{uid: "uid-1"}
+	check := newCharDevCheckWithManager(t, f, reader, mgr, true)
+	check.SetNodeUIDSource(src)
+
+	var fatals []*pb.HealthEvent
+
+	for range charDevMissThreshold + 1 {
+		events, err := check.Run()
+		require.NoError(t, err)
+		fatals = append(fatals, fatalEvents(events)...)
+	}
+
+	require.Len(t, fatals, 1, "umad of mlx5_0 reported while mlx5_1 is unreadable")
+	require.True(t, check.emitHealthyBaselines, "the baseline stays owed")
+
+	src.uid = "uid-2"
+
+	events, err := check.Run()
+	require.NoError(t, err)
+	require.Len(t, fatalEvents(events), 1, "re-reported although mlx5_1 is still unreadable")
+	assert.Equal(t, []string{"umad"}, events[0].ErrorCode)
+
+	runQuietPolls(t, check, 2)
+}
+
+// dropUmadOf removes the umad entries of one device.
+func dropUmadOf(entries []madEntry, ibdev string) []madEntry {
+	var out []madEntry
+
+	for _, e := range entries {
+		if e.ibdev == ibdev && strings.HasPrefix(e.name, "umad") {
+			continue
+		}
+
+		out = append(out, e)
+	}
+
+	return out
 }

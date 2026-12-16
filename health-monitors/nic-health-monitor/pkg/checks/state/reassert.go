@@ -120,18 +120,20 @@ func (b *baseStateCheck) staleReport(fault string) bool {
 
 // reassertOutstanding reports again, once, every outstanding fault that was
 // last delivered to a different Node object and that this poll still
-// confirms. A fault the poll cannot confirm (device unreadable, card not
-// evaluated, discovery uncertain) keeps its old UID and is retried on later
-// polls. A fault that cleared is not here: its recovery event already went
-// out through the usual paths. No check-scoped clear is emitted, so nothing
-// held downstream is released in between.
+// confirms. Each fault is confirmed on its own: one the poll cannot confirm
+// (device unreadable, card not evaluated, discovery uncertain) keeps its old
+// UID and is retried on later polls, and does not hold back the others. A
+// fault that cleared is not here: its recovery event already went out
+// through the usual paths. No check-scoped clear is emitted, so nothing held
+// downstream is released in between.
 //
-// It does not run while a baseline reconciliation is owed: that one clears
-// and re-asserts everything anyway.
+// The poll that runs the baseline reconciliation does not call it: that poll
+// clears and re-asserts everything anyway. A baseline that is owed but
+// cannot run yet, because a device is unreadable, does not stop it.
 func (b *baseStateCheck) reassertOutstanding(
 	agg pollAggregates, anomalousCards map[string]topology.CardAnomaly,
 ) []*pb.HealthEvent {
-	if b.pollNodeUID == "" || b.emitHealthyBaselines {
+	if b.pollNodeUID == "" {
 		return nil
 	}
 
@@ -167,12 +169,14 @@ func (b *baseStateCheck) reassertCards(anomalousCards map[string]topology.CardAn
 }
 
 // reassertDisappearedDevices re-reports latched devices still absent from a
-// complete enumeration.
+// complete enumeration. A device that was present and is now missing for
+// fewer than deviceMissThreshold polls is held in currentDevices and waits:
+// ordinary detection reports it when the threshold is reached.
 func (b *baseStateCheck) reassertDisappearedDevices(agg pollAggregates) []*pb.HealthEvent {
 	var events []*pb.HealthEvent
 
 	for device := range b.disappearedLatch {
-		if !b.staleReport(deviceFault(device)) || agg.seenDevices[device] {
+		if !b.staleReport(deviceFault(device)) || agg.currentDevices[device] {
 			continue
 		}
 
@@ -211,7 +215,9 @@ func (b *baseStateCheck) reassertDisappearedPorts(agg pollAggregates) []*pb.Heal
 }
 
 // reassertPortStates re-reports ports read unhealthy this poll whose last
-// event was unhealthy, with the severity they were reported with.
+// event was unhealthy, with the severity they were reported with. A port
+// whose current state the check would not report with that severity, such
+// as a port reported DOWN that is now INIT or ARMED, waits.
 func (b *baseStateCheck) reassertPortStates(agg pollAggregates) []*pb.HealthEvent {
 	var events []*pb.HealthEvent
 
@@ -221,7 +227,8 @@ func (b *baseStateCheck) reassertPortStates(agg pollAggregates) []*pb.HealthEven
 		}
 
 		current, ok := agg.currentPorts[key]
-		if !ok || portIsHealthy(current) || !readThisPoll(agg, current.Device) {
+		if !ok || portIsHealthy(current) || !readThisPoll(agg, current.Device) ||
+			!b.strategy.confirmsOutstandingPort(current, fatal) {
 			continue
 		}
 

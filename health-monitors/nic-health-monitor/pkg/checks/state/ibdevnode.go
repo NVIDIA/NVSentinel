@@ -480,11 +480,13 @@ func (c *InfiniBandCharDeviceCheck) evaluateExpectedKey(
 
 // reassertIfReportedElsewhere re-reports a latched key that is still missing
 // when its FATAL was last delivered to a Node object other than the current
-// one. It does nothing while the current UID is unknown, while a baseline is
-// owed (that one re-asserts everything anyway), and for a key reported while
-// the UID was unknown.
+// one. It does nothing while the current UID is unknown and for a key
+// reported while the UID was unknown. The caller skips it on the poll that
+// runs the baseline reconciliation, which re-asserts everything anyway; a
+// baseline still owed because a device is unreadable does not stop it, since
+// keys of an unreadable device are not expected this poll.
 func (c *InfiniBandCharDeviceCheck) reassertIfReportedElsewhere(key charDevKey, pollNodeUID string) *pb.HealthEvent {
-	if !c.latched[key] || pollNodeUID == "" || c.emitHealthyBaselines {
+	if !c.latched[key] || pollNodeUID == "" {
 		return nil
 	}
 

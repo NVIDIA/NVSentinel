@@ -515,6 +515,12 @@ func (c *EthernetStateCheck) outstandingPortEvent(current portSnapshot, _ bool) 
 	return c.portEvent(current.Device, current.Port, msg, true, false, pb.RecommendedAction_REPLACE_VM)
 }
 
+// confirmsOutstandingPort implements linkLayerStrategy. Ethernet reports
+// only DOWN; INIT and ARMED are ignored.
+func (c *EthernetStateCheck) confirmsOutstandingPort(current portSnapshot, _ bool) bool {
+	return ethernetPortIsFatal(current)
+}
+
 func ethernetPortIsFatal(snap portSnapshot) bool {
 	return snap.State == checks.IBStateDown
 }

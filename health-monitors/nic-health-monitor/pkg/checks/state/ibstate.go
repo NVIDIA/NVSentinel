@@ -636,6 +636,16 @@ func (c *InfiniBandStateCheck) outstandingPortEvent(current portSnapshot, fatal 
 	return c.portStateEvent(current, fatal)
 }
 
+// confirmsOutstandingPort implements linkLayerStrategy. A port reported
+// FATAL confirms it while it is still DOWN or Disabled, including DOWN with
+// Polling, which a suppressed port is reported FATAL for. INIT and ARMED are
+// non-fatal, so they do not. A port reported non-fatal confirms it in any
+// unhealthy state: one that turned fatal was already reported by the
+// escalation path.
+func (c *InfiniBandStateCheck) confirmsOutstandingPort(current portSnapshot, fatal bool) bool {
+	return !fatal || current.State == checks.IBStateDown || ibPortIsFatal(current)
+}
+
 func (c *InfiniBandStateCheck) portStateEvent(snap portSnapshot, isFatal bool) *pb.HealthEvent {
 	c.recordPortReport(portKey(snap.Device, snap.Port), isFatal)
 
