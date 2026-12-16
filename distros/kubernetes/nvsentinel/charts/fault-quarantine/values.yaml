@@ -53,17 +53,21 @@ labelPrefix: "k8saas.nvidia.com/"
 # The circuit breaker prevents quarantining too many GPU nodes in the cluster at once
 # If the percentage threshold is exceeded, the circuit breaker trips and new quarantine actions are blocked
 # The circuit breaker state is stored in a ConfigMap and persists across restarts
-# Label selector (key=value) identifying GPU nodes. Only matching nodes are watched
-# by the NodeInformer and counted by the circuit breaker. Override when your cluster
-# uses a non-standard label or value.
-gpuNodeLabel: "nvidia.com/gpu.present=true"
+# Label (key=value) that selects the nodes the circuit breaker counts. fault-quarantine
+# watches all nodes; the circuit breaker measures its percentages against the nodes that
+# match this label. Required.
+managedNodeLabel: "nvidia.com/gpu.present=true"
+
+# Deprecated: use managedNodeLabel. If you change managedNodeLabel from its default,
+# managedNodeLabel is used and this key is ignored.
+gpuNodeLabel: ""
 
 circuitBreaker:
   # Enable/disable circuit breaker protection (passed as command-line arg to the deployment)
   enabled: true
-  # Maximum percentage of GPU nodes (identified by gpuNodeLabel) that can be quarantined
+  # Maximum percentage of the nodes that match managedNodeLabel that can be quarantined
   # before the circuit breaker trips.
-  # Example: 50 means if 50% or more GPU nodes are cordoned, no new quarantines will be allowed
+  # Example: 50 means if 50% or more of these nodes are cordoned, no new quarantines will be allowed
   percentage: 50
   # Optional absolute cap on cordoned nodes within the window, independent of fleet size.
   # 0 disables it. When both are set the lower bound binds, so "percentage: 5, maxNodes: 10"

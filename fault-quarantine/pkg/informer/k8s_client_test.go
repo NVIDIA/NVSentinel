@@ -93,7 +93,7 @@ func setupTestClient(t *testing.T) *FaultQuarantineClient {
 		DryRunMode: false,
 	}
 
-	nodeInformer, err := NewNodeInformer(testClient, 0, GPUNodeLabel, GPUNodeLabelValue, nodecache.Keys{})
+	nodeInformer, err := NewNodeInformer(testClient, 0, testManagedNodeLabelKey, testManagedNodeLabelValue, nodecache.Keys{})
 	if err != nil {
 		t.Fatalf("Failed to create NodeInformer: %v", err)
 	}
@@ -127,7 +127,7 @@ func createTestNode(ctx context.Context, t *testing.T, name string, annotations 
 	if labels == nil {
 		labels = make(map[string]string)
 	}
-	labels[GPUNodeLabel] = "true"
+	labels[testManagedNodeLabelKey] = "true"
 
 	node := &v1.Node{
 		Name:        name,
@@ -203,8 +203,8 @@ func measureCordonThroughput(t *testing.T, prefix string, nodeCount int, qps flo
 		rest.CopyConfig(testConfig),
 		false,
 		0,
-		GPUNodeLabel,
-		GPUNodeLabelValue,
+		testManagedNodeLabelKey,
+		testManagedNodeLabelValue,
 		kubeclient.RateLimitConfig{QPS: qps, Burst: burst},
 		nodecache.Keys{},
 	)
