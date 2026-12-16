@@ -1,10 +1,10 @@
 # ADR-085: Fault Quarantine — A Healthy Event Clears a Fault When It Names Every Entity of the Fault
 
-Status: Proposed (tracking issue [#2698](https://github.com/NVIDIA/NVSentinel/issues/2698)). Supersedes in part [ADR-079](079-device-neutral-recovery.md): the rule that fault-quarantine uses to match a healthy event to a fault.
+Status: Proposed (tracking issue [#2698](https://github.com/NVIDIA/NVSentinel/issues/2698)). Supersedes in part [ADR-079](079-device-neutral-recovery.md): the rules that fault-quarantine and the node-condition sink of platform-connectors use to match a healthy event to a fault.
 
 ## Decision
 
-In database mode, a healthy event with entities clears a stored fault when it names every entity of that fault. Extra entities in the event do not matter. fault-quarantine applies the rule live and in the cold-start replay. platform-connectors applies it to node-condition messages: a healthy event removes a message when it names every entity in the message, within the existing error-code scoping ([#2779](https://github.com/NVIDIA/NVSentinel/issues/2779)). A healthy event with no entities still clears every fault of its check.
+In database mode, a healthy event with entities clears a stored fault when it names every entity of that fault. Extra entities in the event do not matter. fault-quarantine applies the rule live and in the cold-start replay. In both datastore modes, platform-connectors applies it to node-condition messages: a healthy event removes a message when it names every entity in the message, within the existing error-code scoping ([#2779](https://github.com/NVIDIA/NVSentinel/issues/2779)). A healthy event with no entities still clears every fault of its check in the datastore; when it supplies error codes, the datastore fault matchers clear only faults with those codes, while the node-condition sink clears the whole condition.
 
 This is the same set rule as Kubernetes mode ([ADR-067](067-nodehealth-remediation-without-a-database.md), `clears()` in `store-client/pkg/datastore/providers/kubernetes/fault.go`). The modes still differ in detail: Kubernetes mode also applies `detailEntities` and keeps at most eight identity entities of a fault. The rule is plain set logic. fault-quarantine knows no entity types, component classes or vendors, and the configuration does not change.
 
@@ -25,7 +25,7 @@ ADR-079 clears a fault only when every entity of the healthy event belongs to th
 ## Implementation
 
 - `entityMatches` (`healthEventsAnnotation`) matches a stored key when the healthy event names the key's entity and every entity of its fault (`faultEntitiesOf`).
-- `entitiesMatchMessage` (platform-connectors) reads the entities from the message text, so a message with no entities is not removed by a healthy event with entities.
+- `entitiesMatchMessage` (platform-connectors) matches the identity kept in the message text, including shortened tokens such as `GPU_UUID:GPU-8614...`. An entry cut at the message length limit, which has lost its Recommended Action and possibly entities, keeps the earlier rule: it must contain every entity of the healthy event. A message with no entities is not removed by a healthy event with entities.
 - The cold-start replay uses the same rule. Known limitation: cold start does not re-derive how per-device faults replaced a stored multi-device fault, so after a restart such a fault can stay until its own recovery; no current monitor publishes multi-device faults.
 
 ## Rationale

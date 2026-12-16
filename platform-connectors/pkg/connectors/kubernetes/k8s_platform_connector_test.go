@@ -939,6 +939,193 @@ func TestAggregateEventMessages_HealthyEventNamesEveryEntity(t *testing.T) {
 	}
 }
 
+// Entries cut inside their identity were written by earlier versions of the
+// connector (the writer no longer stores them), so the matcher must still
+// refuse to clear them on a recovery for another GPU.
+func TestLegacyGPURecoveryKeepsTruncatedModernEntries(t *testing.T) {
+	tests := []struct {
+		name     string
+		fragment string
+		gpu      string
+	}{
+		{name: "cut inside the GPU index", fragment: "ErrorCode:48 GPU:1", gpu: "1"},
+		{name: "cut before the PCI colon", fragment: "ErrorCode:48 GPU:0 PCI", gpu: "0"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var stored []string
+
+			for i := range 17 {
+				stored = append(stored,
+					fmt.Sprintf("ErrorCode:%d GPU:7 fault Recommended Action=RESTART_VM", 100+i))
+			}
+
+			stored = append(stored, tc.fragment)
+			require.Len(t, stored, 18)
+
+			event := &protos.HealthEvent{
+				ComponentClass: "GPU",
+				IsHealthy:      true,
+				EntitiesImpacted: []*protos.Entity{
+					{EntityType: "GPU", EntityValue: tc.gpu},
+					{EntityType: "PCI", EntityValue: "0000:01:00.0"},
+				},
+			}
+
+			assert.Equal(t, stored, k8sConnector.aggregateEventMessages(slices.Clone(stored), []*protos.HealthEvent{event}))
+		})
+	}
+}
+
+// TestCutEntryAtDefaultCapKeepsEarlierRule: an entry cut at the byte limit can
+// lose entities, so a recovery that names the entities left in it, plus others,
+// must not clear it. The entry keeps the earlier rule: it must contain every
+// entity of the recovery.
+func TestCutEntryAtDefaultCapKeepsEarlierRule(t *testing.T) {
+	const checkName = "SysLogsXIDError"
+
+	zeros := strings.Repeat("0", 32)
+
+	var faults []*protos.HealthEvent
+
+	for i := range 11 {
+		faults = append(faults, &protos.HealthEvent{
+			CheckName: checkName,
+			IsFatal:   true,
+			ErrorCode: []string{"154"},
+			EntitiesImpacted: []*protos.Entity{
+				{EntityType: "PCI", EntityValue: fmt.Sprintf("0000:%02x:00", i+1)},
+				{EntityType: "GPU_UUID", EntityValue: fmt.Sprintf("GPU-%08d-1111-1111-1111-111111111111", i)},
+			},
+			Message:           "GPU reset required",
+			RecommendedAction: protos.RecommendedAction_RESTART_VM,
+		})
+	}
+
+	xid74 := []*protos.Entity{
+		{EntityType: "PCI", EntityValue: "0000:3f:00"},
+		{EntityType: "GPU_UUID", EntityValue: "GPU-74747474-1111-1111-1111-111111111111"},
+		{EntityType: "NVLINK", EntityValue: "14"},
+	}
+	for r := range 7 {
+		xid74 = append(xid74, &protos.Entity{EntityType: fmt.Sprintf("REG%d", r), EntityValue: zeros})
+	}
+
+	faults = append(faults, &protos.HealthEvent{
+		CheckName:         checkName,
+		IsFatal:           true,
+		ErrorCode:         []string{"74"},
+		EntitiesImpacted:  xid74,
+		Message:           "NVLink error",
+		RecommendedAction: protos.RecommendedAction_CONTACT_SUPPORT,
+	})
+
+	node := &corev1.Node{}
+	require.True(t, k8sConnector.processNodeCondition(ctx, node, checkName, faults))
+
+	written := node.Status.Conditions[0].Message
+	require.Len(t, written, int(k8sConnector.config.MaxNodeConditionMessageLength))
+
+	stored := parseMessages(written)
+	cut := stored[len(stored)-1]
+	require.Equal(t, "ErrorCode:74 PCI:0000:3f:00 GPU_UUID:GPU-7474... NVLINK:14 REG0:"+zeros, cut,
+		"the XID 74 entry is cut after REG0 and lost REG1 to REG6")
+
+	// The recovery names every entity left in the cut entry, and GPC, TPC and
+	// SM from another fault, but not the registers that were cut.
+	recovery := &protos.HealthEvent{
+		CheckName: checkName,
+		IsHealthy: true,
+		EntitiesImpacted: []*protos.Entity{
+			xid74[0], xid74[1], xid74[2], xid74[3],
+			{EntityType: "GPC", EntityValue: "0"},
+			{EntityType: "TPC", EntityValue: "1"},
+			{EntityType: "SM", EntityValue: "0"},
+		},
+	}
+
+	k8sConnector.processNodeCondition(ctx, node, checkName, []*protos.HealthEvent{recovery})
+
+	assert.Equal(t, corev1.ConditionTrue, node.Status.Conditions[0].Status)
+	assert.Contains(t, parseMessages(node.Status.Conditions[0].Message), cut)
+}
+
+// TestUpdateNodeConditions_RecoveryWithExtraEntitiesClearsOnlyItsFault: two
+// faults under one check. A recovery that names more entities than its fault
+// clears only that fault, and the condition turns False only after the last
+// fault clears.
+func TestUpdateNodeConditions_RecoveryWithExtraEntitiesClearsOnlyItsFault(t *testing.T) {
+	const (
+		nodeName  = "testnode-2779"
+		checkName = "SysLogsXIDError"
+	)
+
+	gpu := func(pci, uuid string, extra ...*protos.Entity) []*protos.Entity {
+		return append([]*protos.Entity{
+			{EntityType: "PCI", EntityValue: pci},
+			{EntityType: "GPU_UUID", EntityValue: uuid},
+		}, extra...)
+	}
+	sm := []*protos.Entity{
+		{EntityType: "GPC", EntityValue: "0"},
+		{EntityType: "TPC", EntityValue: "1"},
+		{EntityType: "SM", EntityValue: "0"},
+	}
+
+	_, err := clientSet.CoreV1().Nodes().Create(ctx, &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: nodeName},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = clientSet.CoreV1().Nodes().Delete(ctx, nodeName, metav1.DeleteOptions{}) })
+
+	now := time.Now()
+	send := func(offset time.Duration, event *protos.HealthEvent) corev1.NodeCondition {
+		event.NodeName = nodeName
+		event.CheckName = checkName
+		event.GeneratedTimestamp = timestamppb.New(now.Add(offset))
+
+		_, err := k8sConnector.updateNodeConditions(ctx, []*protos.HealthEvent{event})
+		require.NoError(t, err)
+
+		node, err := clientSet.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+		require.NoError(t, err)
+
+		condition, _, found := findNodeCondition(node, checkName)
+		require.True(t, found)
+
+		return condition
+	}
+
+	resetRequired := func(pci, uuid string) *protos.HealthEvent {
+		return &protos.HealthEvent{
+			IsFatal:           true,
+			ErrorCode:         []string{"154"},
+			EntitiesImpacted:  gpu(pci, uuid),
+			Message:           "GPU Reset Required",
+			RecommendedAction: protos.RecommendedAction_COMPONENT_RESET,
+		}
+	}
+
+	send(0, resetRequired("0000:18:00", "GPU-A"))
+	condition := send(time.Second, resetRequired("0000:3b:00", "GPU-B"))
+	require.Equal(t, corev1.ConditionTrue, condition.Status)
+	require.Len(t, parseMessages(condition.Message), 2)
+
+	// XID 154 back to None: an unscoped recovery that also names the GPC, TPC
+	// and SM of a nonfatal XID 13 on the same GPU.
+	condition = send(2*time.Second, &protos.HealthEvent{IsHealthy: true, EntitiesImpacted: gpu("0000:18:00", "GPU-A", sm...)})
+	assert.Equal(t, corev1.ConditionTrue, condition.Status)
+	assert.Equal(t,
+		"ErrorCode:154 PCI:0000:3b:00 GPU_UUID:GPU-B GPU Reset Required Recommended Action=COMPONENT_RESET;",
+		condition.Message)
+
+	condition = send(3*time.Second, &protos.HealthEvent{IsHealthy: true, EntitiesImpacted: gpu("0000:3b:00", "GPU-B", sm...)})
+	assert.Equal(t, corev1.ConditionFalse, condition.Status)
+	assert.Equal(t, NoHealthFailureMsg, condition.Message)
+}
+
 func TestUpdateHealthEventReason(t *testing.T) {
 	tests := []struct {
 		checkName string

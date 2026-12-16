@@ -503,33 +503,83 @@ func deduplicateMessagesByIdentity(messages []string) []string {
 	return result
 }
 
+// entityMatchesMessage reports whether msg contains the entity token, handling
+// both exact matches and truncated tokens. Prefix matching only activates when
+// there is evidence of truncation (token ends with "..." or the message was
+// byte-truncated before the Recommended Action marker) to prevent false
+// positives against complete but shorter entity values.
+func entityMatchesMessage(msg string, entity *protos.Entity) bool {
+	fullToken := fmt.Sprintf("%s:%s ", entity.EntityType, entity.EntityValue)
+	if strings.Contains(msg, fullToken) {
+		return true
+	}
+
+	prefix := msg
+
+	hasRecommendedAction := false
+	if raIdx := strings.LastIndex(msg, recommendedActionMarker); raIdx >= 0 {
+		hasRecommendedAction = true
+		prefix = msg[:raIdx]
+	}
+
+	entityToken := fmt.Sprintf("%s:%s", entity.EntityType, entity.EntityValue)
+	typePrefix := entity.EntityType + ":"
+
+	tokens := strings.Fields(prefix)
+
+	for i, tok := range tokens {
+		if !strings.HasPrefix(tok, typePrefix) {
+			continue
+		}
+
+		isTruncated := strings.HasSuffix(tok, truncationSuffix) || (!hasRecommendedAction && i == len(tokens)-1)
+
+		candidate := strings.TrimSuffix(tok, truncationSuffix)
+
+		if isTruncated && len(candidate) > len(typePrefix) && strings.HasPrefix(entityToken, candidate) {
+			return true
+		}
+	}
+
+	return false
+}
+
 // entitiesMatchMessage reports whether a healthy event that names entities
-// clears msg: the event names every entity of msg. Extra entities in the event
-// do not matter, so a recovery that names more than the fault still clears it,
-// while a recovery that names fewer entities, or another value for one of
-// them (another GPU at the same index, PCI address or UUID), does not. This is
-// the rule of fault-quarantine and of Kubernetes mode (ADR-085). A message
-// without entity tokens is not cleared by an event with entities.
+// clears msg. For an entry that keeps its whole identity, the event must name
+// every entity of the entry. Extra entities in the event do not matter, so a
+// recovery that names more than the fault still clears it, while a recovery
+// that names fewer entities, or another value for one of them (another GPU at
+// the same index, PCI address or UUID), does not. This is the rule of
+// fault-quarantine and of Kubernetes mode (ADR-085). A message without entity
+// tokens is not cleared by an event with entities.
+//
+// Compaction keeps the identity and the Recommended Action of every entry, so
+// an entry without the Recommended Action was cut at the byte limit and may
+// have lost entities. Such an entry keeps the earlier rule: it must contain
+// every entity of the event.
 func entitiesMatchMessage(msg string, entities []*protos.Entity) bool {
 	if len(entities) == 0 {
 		return false
 	}
 
-	errorCodes, tokens, _ := extractMessageIdentity(msg)
+	if !strings.Contains(msg, recommendedActionMarker) {
+		for _, entity := range entities {
+			if !entityMatchesMessage(msg, entity) {
+				return false
+			}
+		}
+
+		return true
+	}
+
+	_, tokens, _ := extractMessageIdentity(msg)
 	if len(tokens) == 0 {
 		return false
 	}
 
-	// A message cut at the byte level has lost its Recommended Action, and its
-	// last token may be cut as well.
-	lastCut := !strings.Contains(msg, recommendedActionMarker) &&
-		len(errorCodes)+len(tokens) == len(strings.Fields(msg))
-
-	for i, tok := range tokens {
-		cut := strings.HasSuffix(tok, truncationSuffix) || (lastCut && i == len(tokens)-1)
-
+	for _, tok := range tokens {
 		if !slices.ContainsFunc(entities, func(entity *protos.Entity) bool {
-			return tokenNamesEntity(tok, cut, entity)
+			return tokenNamesEntity(tok, entity)
 		}) {
 			return false
 		}
@@ -539,11 +589,11 @@ func entitiesMatchMessage(msg string, entities []*protos.Entity) bool {
 }
 
 // tokenNamesEntity reports whether a message's entity token names entity. A
-// cut token (ending in the truncation suffix, or cut at the byte level) names
-// the entity whose token it is a prefix of, when it keeps part of the value. A
-// complete token must match exactly, so a shorter value does not match a
-// longer one.
-func tokenNamesEntity(tok string, cut bool, entity *protos.Entity) bool {
+// shortened token (ending in the truncation suffix, such as a GPU_UUID cut to
+// make room) names the entity whose token it is a prefix of, when it keeps
+// part of the value. A complete token must match exactly, so a shorter value
+// does not match a longer one.
+func tokenNamesEntity(tok string, entity *protos.Entity) bool {
 	typePrefix := entity.EntityType + ":"
 	entityToken := typePrefix + entity.EntityValue
 
@@ -551,11 +601,10 @@ func tokenNamesEntity(tok string, cut bool, entity *protos.Entity) bool {
 		return true
 	}
 
+	candidate, cut := strings.CutSuffix(tok, truncationSuffix)
 	if !cut {
 		return false
 	}
-
-	candidate := strings.TrimSuffix(tok, truncationSuffix)
 
 	return len(candidate) > len(typePrefix) &&
 		strings.HasPrefix(candidate, typePrefix) &&
