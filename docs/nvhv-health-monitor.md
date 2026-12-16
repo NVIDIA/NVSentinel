@@ -67,11 +67,11 @@ The monitor saves which outage events are raised in a state file on the host. Th
 
 Turn it on with `xid.enabled: true` (see [Xid Detection](./configuration/nvhv-health-monitor.md#xid-detection) in the configuration). The monitor then publishes NVHV's Xid results as `NVHVXIDError` health events. An Xid is an event, not a state: the driver logs the line once, and nothing later says that the GPU is fine again. Thus, an Xid fault stays until the GPU is reset, the node reboots or Xid 154 goes back to None ([Recovery](#recovery)). A check that passes again clears nothing.
 
-With Xid detection off (the default), the monitor drops every Xid result: it publishes no Xid fault and no `NVHVXIDCollectionFailure`. It still moves its Xid window every poll. Thus, when you turn Xid detection on later, the monitor publishes only the Xids logged from then on.
+With Xid detection off (the default), the monitor drops every Xid result: it publishes no Xid fault and no `NVHVXIDCollectionFailure`. It still moves its Xid window on every poll that NVHV answers. Thus, when you turn Xid detection on later, the monitor publishes only the Xids logged since the last poll that NVHV answered.
 
 ### How Xids Are Read
 
-- **One window per poll.** Every poll, NVHV reads the Xid lines logged since the end of the last window. Windows do not overlap. The same Xid logged again in a later window is a new health event.
+- **One window per poll.** Every poll, NVHV reads the Xid lines logged since the end of the last window. Windows do not overlap, except that a window whose health events were not all delivered is read again as part of the next one. The same Xid logged again in a later window is a new health event.
 - **Windows of at most 30 minutes.** After a long outage, the monitor reads the backlog oldest first, 30 minutes per poll. With Xid detection off, it skips a backlog older than 30 minutes, because it drops the Xid results anyway.
 - **Identical lines are grouped.** NVHV groups identical lines of one window into one event. Thus, 50 identical lines in one window give one health event.
 - **Line order is kept.** The monitor publishes the health events of one window in the order of their lines.
@@ -130,7 +130,7 @@ If the monitor cannot read the GPU reset lines, it holds the Xid window for up t
 
 ### Moving from the Syslog Health Monitor
 
-Use one monitor for Xids in a cluster. To switch, change these values in the same Helm release:
+Use one monitor for Xids in a cluster. Enable the NVHV Health Monitor first ([Configuration](#configuration)). Then, to switch, change these values in the same Helm release:
 
 ```yaml
 nvhv-health-monitor:
@@ -146,9 +146,9 @@ syslog-health-monitor:
 
 - `enabledChecks` replaces all the checks of the syslog health monitor, so keep every other check that you enabled, such as `SysLogsNICDriverError`.
 - If `SysLogsXIDError` stays enabled, both monitors report every Xid, under `SysLogsXIDError` and `NVHVXIDError`, and either one can start remediation.
-- The monitor does not publish the Xids that the syslog health monitor already reported: its Xid window is already current, because it moves while Xid detection is off.
+- The monitor does not publish the Xids that the syslog health monitor already reported: its Xid window moves while Xid detection is off, so it starts from the last poll that NVHV answered.
 - The `SysLogsXIDError` node conditions, and the nodes that the syslog health monitor quarantined for an Xid, stay. No healthy event comes under that check name anymore.
-- NVHV is not supported on Kata nodes. On a cluster of Kata nodes, keep `SysLogsXIDError`, and leave Xid detection off.
+- NVHV is not supported on Kata nodes, and checks no Xid on the GPUs that it does not know, such as L40 ([Known Limitations](#known-limitations)). On a cluster with such nodes, keep `SysLogsXIDError`, and leave Xid detection off.
 
 To go back, set `xid.enabled: false` and add `SysLogsXIDError` back, in the same Helm release. Before that, on each node, stop the syslog health monitor and remove the `SysLogsXIDError` entry from `check_last_cursors` in its state file (`/var/run/nvsentinel/syslog_monitor/state.json` on the host by default). Otherwise, it publishes again every Xid that the NVHV Health Monitor handled meanwhile. The `NVHVXIDError` node conditions, and the nodes quarantined for them, stay: with Xid detection off, the monitor sends no healthy event for them, not even after a reboot.
 

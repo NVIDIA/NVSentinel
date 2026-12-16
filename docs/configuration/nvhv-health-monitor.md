@@ -158,7 +158,7 @@ nvhv-health-monitor:
     processingStrategy: ""  # STORE_ONLY or EXECUTE_REMEDIATION; "" uses processingStrategy
 ```
 
-- `enabled`: `true` or `false`. Any other value, such as a quoted `"false"`, fails the render. With `true`, the monitor publishes Xid faults, and clears them on a GPU reset, a reboot or Xid 154 back to None. With `false`, it drops every Xid result, but still moves its Xid window. Thus, turning it on later publishes only the Xids logged from then on.
+- `enabled`: `true` or `false`. Any other value, such as a quoted `"false"`, fails the render. With `true`, the monitor publishes Xid faults, and clears them on a GPU reset, a reboot or Xid 154 back to None. With `false`, it drops every Xid result, but still moves its Xid window on every poll that NVHV answers. Thus, turning it on later publishes only the Xids logged since the last poll that NVHV answered.
 - `processingStrategy`: the processing strategy of `NVHVXIDError` health events only. Thus, you can act on Xids while the other checks stay `STORE_ONLY`. Outage events, `NVHVXIDCollectionFailure` included, keep `processingStrategy`. Switching to `STORE_ONLY` leaves raised Xid faults raised.
 
 To replace the Xid check of the syslog health monitor, remove `SysLogsXIDError` from `syslog-health-monitor.enabledChecks` in the same Helm release. See [Moving from the Syslog Health Monitor](../nvhv-health-monitor.md#moving-from-the-syslog-health-monitor).
