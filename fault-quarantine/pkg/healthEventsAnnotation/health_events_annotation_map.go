@@ -525,7 +525,7 @@ func withFaultEntitiesMetadata(event *protos.HealthEvent) *protos.HealthEvent {
 		return event
 	}
 
-	impacted := withLegacySlotEntities(event)
+	impacted := event.EntitiesImpacted
 	if len(impacted) < 2 {
 		return event
 	}
@@ -551,54 +551,21 @@ func withFaultEntitiesMetadata(event *protos.HealthEvent) *protos.HealthEvent {
 }
 
 // faultEntitiesOf returns the entities that the monitor reported for a stored fault. It reads the
-// entities recorded in metadata first, and falls back to EntitiesImpacted, with the GPU slot that the
-// previous release recorded, for faults stored without them.
+// entities recorded in metadata first, and falls back to EntitiesImpacted for faults stored without them.
 func faultEntitiesOf(event *protos.HealthEvent) []*protos.Entity {
 	raw, ok := event.GetMetadata()[faultEntitiesKey]
 	if !ok || raw == "" {
-		return withLegacySlotEntities(event)
+		return event.EntitiesImpacted
 	}
 
 	var stored []storedEntity
 	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
-		return withLegacySlotEntities(event)
+		return event.EntitiesImpacted
 	}
 
 	entities := make([]*protos.Entity, 0, len(stored))
 	for _, s := range stored {
 		entities = append(entities, &protos.Entity{EntityType: s.EntityType, EntityValue: s.EntityValue})
-	}
-
-	return entities
-}
-
-// legacyGPUSlotKey is where the previous release recorded the GPU index and PCI entities of a fault
-// that names one GPU UUID, because its compaction could cut them from EntitiesImpacted. It is read
-// only to rebuild the entities of such a fault, and never written.
-const legacyGPUSlotKey = "nvsentinel.dgxc.nvidia.com/gpu-recovery-slot"
-
-// withLegacySlotEntities returns EntitiesImpacted with the entities of the legacy GPU slot metadata
-// that EntitiesImpacted does not already name.
-func withLegacySlotEntities(event *protos.HealthEvent) []*protos.Entity {
-	raw, ok := event.GetMetadata()[legacyGPUSlotKey]
-	if !ok || raw == "" {
-		return event.EntitiesImpacted
-	}
-
-	var slot []storedEntity
-	if err := json.Unmarshal([]byte(raw), &slot); err != nil {
-		return event.EntitiesImpacted
-	}
-
-	entities := slices.Clone(event.EntitiesImpacted)
-
-	for _, s := range slot {
-		named := slices.ContainsFunc(entities, func(e *protos.Entity) bool {
-			return e.GetEntityType() == s.EntityType && e.GetEntityValue() == s.EntityValue
-		})
-		if !named {
-			entities = append(entities, &protos.Entity{EntityType: s.EntityType, EntityValue: s.EntityValue})
-		}
 	}
 
 	return entities
