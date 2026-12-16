@@ -25,7 +25,7 @@ ADR-079 clears a fault only when every entity of the healthy event belongs to th
 ## Implementation
 
 - `entityMatches` (`healthEventsAnnotation`) matches a stored key when the healthy event names the key's entity and every entity of its fault (`faultEntitiesOf`).
-- The cold-start replay uses the same rule. It skips a fault that a later healthy event recovered, so before replaying that healthy event it moves the fault's keys from an older stored fault, as live matching did. Tests compare cold-start and live replay.
+- The cold-start replay uses the same rule. Known limitation: cold start does not re-derive how per-device faults replaced a stored multi-device fault, so after a restart such a fault can stay until its own recovery; no current monitor publishes multi-device faults.
 
 ## Rationale
 
