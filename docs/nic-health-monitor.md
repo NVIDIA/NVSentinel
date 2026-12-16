@@ -143,6 +143,8 @@ The NIC Health Monitor saves counter snapshots, breach flags, and port state to 
 
 The monitor sends a recovery health event when an administrator clears a breached counter. After a host reboot, the monitor first completes device discovery. Then it clears the counter conditions of the previous boot and reports fresh baselines.
 
+If the Node object is deleted and registered again under the same name while the host keeps running, the monitor reports the faults that are still outstanding again, once, to the new Node object. See [Node Objects Recreated Under the Same Name](configuration/nic-health-monitor.md#node-objects-recreated-under-the-same-name).
+
 ### Uncabled Port Detection
 
 The monitor uses a card homogeneity check to detect cards with fewer ports than expected. The check compares the active port count of each NIC card with the port counts of its role-group peers. A card with fewer active ports indicates a failed or uncabled port. The check does not require a static configuration of expected port counts.

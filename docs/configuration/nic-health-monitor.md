@@ -168,6 +168,16 @@ nic-health-monitor:
 - **Survives restarts.** The monitor keeps the suppression time in the state file, so a pod restart does not restart the wait. This includes a restart while the reboot baseline is still pending because a device is unreadable. A reboot or a discovery-scope change resets the suppression time, and the next first poll decides again.
 - **Recorded while off.** The monitor saves the suppression time even when the option is off. If you enable the option later, the monitor reports a port that has stayed down since its suppression. It reports the port at the first poll after the delay, without a reboot.
 
+## Node Objects Recreated Under the Same Name
+
+A Node object can be deleted and registered again under the same name while the host keeps running, for example when an autoscaler or an operator removes the Node and the kubelet registers it again. The new Node object carries none of the conditions or the quarantine that the monitor's health events produced on the old one. The monitor's state file still holds those faults, so without further action the monitor would treat them as already reported and stay silent.
+
+To detect this, the monitor reads the UID of its own Node object at startup and every 5 minutes, and saves with each outstanding fault the UID of the Node object it was reported to. When a poll finds a fault that is still present and was reported to a different Node UID, the monitor reports it again, once, with the severity it was reported with. This covers unhealthy ports, card anomalies, disappeared devices and ports, and missing character devices. A port that the monitor never reported, such as a port suppressed on the first poll, is not reported. A plain pod restart keeps the Node UID, so it reports nothing again, and a node that an administrator uncordoned stays uncordoned.
+
+- **Confirmed by the current poll.** A fault is reported again only when the current poll still observes it. While its device is unreadable, the fault waits.
+- **Unknown UID.** While the Node UID cannot be read, the monitor behaves as before and reports nothing again. A fault saved without a UID, because it was reported before the UID was first read or by an earlier version of the monitor, takes the first UID the monitor reads. Such a fault is reported again only after a later change of UID.
+- **Permissions.** The chart runs the monitor under its own ServiceAccount, bound to a ClusterRole that allows `get` on `nodes`. The monitor reads only the metadata of its own Node object. Outside a cluster, the monitor logs a warning and runs without this detection.
+
 ## Poll Stall Detection
 
 Reports when the monitor itself cannot observe NIC state. If a state or counter poll stays in flight for `pollStallDeadline`, the monitor publishes an unhealthy, non-fatal `NICPollStallCheck` health event (recommended action `NONE`). After the stall ends, it publishes the healthy health event. No check runs while a publish waits for the deployment platform connector. Thus, the monitor does not report a connector outage as a NIC stall.

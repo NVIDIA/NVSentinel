@@ -1,0 +1,513 @@
+// Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package state
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/health-monitors/nic-health-monitor/pkg/config"
+	"github.com/nvidia/nvsentinel/health-monitors/nic-health-monitor/pkg/statefile"
+	"github.com/nvidia/nvsentinel/health-monitors/nic-health-monitor/pkg/sysfs"
+)
+
+// fakeNodeUID is a settable checks.NodeUIDSource.
+type fakeNodeUID struct{ uid string }
+
+func (f *fakeNodeUID) NodeUID() string { return f.uid }
+
+const card0 = "0000:47:00"
+
+// threeIBCardNode builds three same-role cards with one ACTIVE InfiniBand
+// port each: taking mlx5_0's port down makes card0 a below-mode anomaly.
+func threeIBCardNode() *stubNode {
+	up := stubPort{state: "ACTIVE", physState: "LinkUp", linkLayer: "InfiniBand"}
+
+	return newStubNode().
+		addIB("mlx5_0", &stubDevice{pciAddress: "0000:47:00.0", numaNode: 0, ports: map[int]stubPort{1: up}}).
+		addIB("mlx5_1", &stubDevice{pciAddress: "0000:48:00.0", numaNode: 0, ports: map[int]stubPort{1: up}}).
+		addIB("mlx5_2", &stubDevice{pciAddress: "0000:49:00.0", numaNode: 0, ports: map[int]stubPort{1: up}})
+}
+
+func newIBCheck(
+	t *testing.T, node *stubNode, reader sysfs.Reader, mgr *statefile.Manager, src *fakeNodeUID,
+) *InfiniBandStateCheck {
+	t.Helper()
+
+	check := NewInfiniBandStateCheck("node1", reader, &config.Config{},
+		threeCardClassifier(t, reader), pb.ProcessingStrategy_EXECUTE_REMEDIATION, mgr, mgr.BootIDChanged())
+	if src != nil {
+		check.SetNodeUIDSource(src)
+	}
+
+	return check
+}
+
+func unhealthyEvents(events []*pb.HealthEvent) []*pb.HealthEvent {
+	var out []*pb.HealthEvent
+
+	for _, e := range events {
+		if !e.IsHealthy {
+			out = append(out, e)
+		}
+	}
+
+	return out
+}
+
+func eventsMentioning(events []*pb.HealthEvent, text string) []*pb.HealthEvent {
+	var out []*pb.HealthEvent
+
+	for _, e := range events {
+		if strings.Contains(e.Message, text) {
+			out = append(out, e)
+		}
+	}
+
+	return out
+}
+
+// settle runs the first poll on a fresh state file: a baseline run, whose
+// healthy baselines are expected. Nothing unhealthy may come out of it.
+func settle(t *testing.T, check interface {
+	Run() ([]*pb.HealthEvent, error)
+},
+) {
+	t.Helper()
+
+	events, err := check.Run()
+	require.NoError(t, err)
+	require.Empty(t, unhealthyEvents(events), "healthy node")
+}
+
+func runSilent(t *testing.T, check interface {
+	Run() ([]*pb.HealthEvent, error)
+}, polls int, why string,
+) {
+	t.Helper()
+
+	for range polls {
+		events, err := check.Run()
+		require.NoError(t, err)
+		require.Empty(t, events, why)
+	}
+}
+
+// reportPortLoss brings the node up healthy and takes mlx5_0 port 1 down,
+// returning the onset batch: the port event and the card0 FATAL.
+func reportPortLoss(t *testing.T, node *stubNode, check *InfiniBandStateCheck) []*pb.HealthEvent {
+	t.Helper()
+
+	settle(t, check)
+
+	node.ib["mlx5_0"].ports[1] = stubPort{state: "DOWN", physState: "Disabled", linkLayer: "InfiniBand"}
+
+	events, err := check.Run()
+	require.NoError(t, err)
+	require.Len(t, events, 2, "port FATAL and card FATAL")
+	require.Len(t, eventsMentioning(events, "Port mlx5_0 port 1"), 1)
+	require.Len(t, cardEvents(events, card0), 1)
+
+	return events
+}
+
+// assertReasserted checks one re-assertion of the port and card FATALs from
+// reportPortLoss, with no check-scoped clear and nothing healthy.
+func assertReasserted(t *testing.T, events []*pb.HealthEvent) {
+	t.Helper()
+
+	assert.Empty(t, checkScopedClears(events), "re-assertion must not release anything downstream")
+	assert.Len(t, events, 2, "one port FATAL and one card FATAL, nothing else")
+
+	port := eventsMentioning(events, "Port mlx5_0 port 1")
+	require.Len(t, port, 1)
+	assert.True(t, port[0].IsFatal)
+	assert.False(t, port[0].IsHealthy)
+	assert.Equal(t, pb.RecommendedAction_REPLACE_VM, port[0].RecommendedAction)
+
+	card := cardEvents(events, card0)
+	require.Len(t, card, 1)
+	assert.True(t, card[0].IsFatal)
+}
+
+// The issue scenario: faults reported to a Node object that was then deleted
+// and re-registered while the host kept running. The new pod starts on the
+// same boot and finds a different Node UID.
+func TestIBState_NodeRecreatedAcrossRestart_ReassertsOnce(t *testing.T) {
+	mgr, _, _ := newStateManagerForTest(t, "boot-1")
+	node := threeIBCardNode()
+	reader := node.reader()
+
+	first := newIBCheck(t, node, reader, mgr, &fakeNodeUID{uid: "uid-1"})
+	reportPortLoss(t, node, first)
+
+	sameBoot := reloadManager(t, mgr)
+	require.False(t, sameBoot.BootIDChanged())
+
+	second := newIBCheck(t, node, reader, sameBoot, &fakeNodeUID{uid: "uid-2"})
+
+	events, err := second.Run()
+	require.NoError(t, err)
+	assertReasserted(t, events)
+
+	runSilent(t, second, 3, "re-asserted once, then silent while the port stays down")
+
+	// The next pod on the same Node stays silent: the new UID was persisted.
+	third := newIBCheck(t, node, reader, reloadManager(t, sameBoot), &fakeNodeUID{uid: "uid-2"})
+	runSilent(t, third, 3, "same-boot restart on the same Node must not report again")
+}
+
+// A plain same-boot pod restart keeps the Node UID and must stay silent: an
+// operator may have uncordoned the node, and a restart must not quarantine it
+// again.
+func TestIBState_SameNodeRestart_DoesNotReassert(t *testing.T) {
+	mgr, _, _ := newStateManagerForTest(t, "boot-1")
+	node := threeIBCardNode()
+	reader := node.reader()
+
+	first := newIBCheck(t, node, reader, mgr, &fakeNodeUID{uid: "uid-1"})
+	reportPortLoss(t, node, first)
+
+	second := newIBCheck(t, node, reader, reloadManager(t, mgr), &fakeNodeUID{uid: "uid-1"})
+	runSilent(t, second, 3, "same Node, same boot: the still-down port is not reported again")
+}
+
+// The pod can outlive the Node object (re-registered within the pod GC
+// quarantine), so a UID change seen by a running check re-asserts too.
+func TestIBState_NodeRecreatedWhilePodRuns_ReassertsOnce(t *testing.T) {
+	mgr, _, _ := newStateManagerForTest(t, "boot-1")
+	node := threeIBCardNode()
+	reader := node.reader()
+	src := &fakeNodeUID{uid: "uid-1"}
+
+	check := newIBCheck(t, node, reader, mgr, src)
+	reportPortLoss(t, node, check)
+	runSilent(t, check, 2, "latched")
+
+	src.uid = "uid-2"
+
+	events, err := check.Run()
+	require.NoError(t, err)
+	assertReasserted(t, events)
+
+	runSilent(t, check, 2, "re-asserted once")
+}
+
+// Remediation safety: a healthy node whose Node object is recreated emits
+// nothing at all.
+func TestIBState_NodeRecreated_HealthyNodeEmitsNothing(t *testing.T) {
+	mgr, _, _ := newStateManagerForTest(t, "boot-1")
+	node := threeIBCardNode()
+	reader := node.reader()
+	src := &fakeNodeUID{uid: "uid-1"}
+
+	check := newIBCheck(t, node, reader, mgr, src)
+	settle(t, check)
+	runSilent(t, check, 1, "healthy node")
+
+	src.uid = "uid-2"
+	runSilent(t, check, 2, "healthy node, new Node object: nothing to report")
+
+	restarted := newIBCheck(t, node, reader, reloadManager(t, mgr), &fakeNodeUID{uid: "uid-3"})
+	runSilent(t, restarted, 2, "healthy node, new pod and new Node object: nothing to report")
+}
+
+// A port saved DOWN that was never reported (the first-poll peer-evidence
+// gate suppressed it, like an uncabled second port) stays silent when the
+// Node is recreated: only reported faults are re-asserted.
+func TestIBState_NodeRecreated_NeverReportedDownPortStaysSilent(t *testing.T) {
+	mgr, _, _ := newStateManagerForTest(t, "boot-1")
+
+	up := stubPort{state: "ACTIVE", physState: "LinkUp", linkLayer: "InfiniBand"}
+	uncabled := stubPort{state: "DOWN", physState: "Disabled", linkLayer: "InfiniBand"}
+	node := newStubNode()
+
+	for i, pci := range []string{"0000:47:00.0", "0000:48:00.0", "0000:49:00.0"} {
+		node.addIB("mlx5_"+string(rune('0'+i)), &stubDevice{
+			pciAddress: pci, numaNode: 0, ports: map[int]stubPort{1: up, 2: uncabled},
+		})
+	}
+
+	reader := node.reader()
+	src := &fakeNodeUID{uid: "uid-1"}
+
+	check := newIBCheck(t, node, reader, mgr, src)
+	events, err := check.Run()
+	require.NoError(t, err)
+	require.Empty(t, unhealthyEvents(events), "every card has one port down: no peer evidence, suppressed")
+
+	src.uid = "uid-2"
+	runSilent(t, check, 2, "a never-reported DOWN port is not re-asserted")
+
+	restarted := newIBCheck(t, node, reader, reloadManager(t, mgr), &fakeNodeUID{uid: "uid-3"})
+	runSilent(t, restarted, 2, "nor by a new pod")
+}
+
+// Faults reported before the UID was known (lookup still failing, or a
+// state file written before UIDs were tracked) adopt the first UID seen
+// without reporting: the state file cannot tell which Node they went to.
+// A later change of UID re-asserts them.
+func TestIBState_UnknownNodeUID_AdoptedThenTracked(t *testing.T) {
+	mgr, _, _ := newStateManagerForTest(t, "boot-1")
+	node := threeIBCardNode()
+	reader := node.reader()
+
+	// No source at all: the state file carries no UID, as one written by an
+	// older version does.
+	legacy := newIBCheck(t, node, reader, mgr, nil)
+	reportPortLoss(t, node, legacy)
+
+	src := &fakeNodeUID{}
+	upgraded := newIBCheck(t, node, reader, reloadManager(t, mgr), src)
+	runSilent(t, upgraded, 2, "UID still unknown: nothing to compare")
+
+	src.uid = "uid-1"
+	runSilent(t, upgraded, 2, "the first known UID is adopted, not treated as a change")
+
+	src.uid = "uid-2"
+
+	events, err := upgraded.Run()
+	require.NoError(t, err)
+	assertReasserted(t, events)
+}
+
+// A fault the current poll cannot confirm waits: here the device holding the
+// down port becomes unreadable (homogeneity does not run either), then
+// readable again.
+func TestIBState_NodeRecreated_UnreadableDeviceWaits(t *testing.T) {
+	mgr, _, _ := newStateManagerForTest(t, "boot-1")
+	node := threeIBCardNode()
+	reader := node.reader()
+	src := &fakeNodeUID{uid: "uid-1"}
+
+	check := newIBCheck(t, node, reader, mgr, src)
+	reportPortLoss(t, node, check)
+
+	node.ib["mlx5_0"].attrReadsFail = true
+	src.uid = "uid-2"
+
+	events, err := check.Run()
+	require.NoError(t, err)
+	assert.Empty(t, unhealthyEvents(events), "unconfirmed this poll: nothing re-asserted yet")
+
+	node.ib["mlx5_0"].attrReadsFail = false
+
+	events, err = check.Run()
+	require.NoError(t, err)
+	assertReasserted(t, events)
+}
+
+// A re-assertion whose publication fails is retried: the new UID is staged
+// with the poll and commits only after delivery.
+func TestIBState_NodeRecreated_DiscardedPollRetries(t *testing.T) {
+	mgr, _, _ := newStateManagerForTest(t, "boot-1")
+	node := threeIBCardNode()
+	reader := node.reader()
+	src := &fakeNodeUID{uid: "uid-1"}
+
+	check := newIBCheck(t, node, reader, mgr, src)
+	reportPortLoss(t, node, check)
+
+	src.uid = "uid-2"
+
+	events, err := check.Prepare()
+	require.NoError(t, err)
+	assertReasserted(t, events)
+	check.Discard()
+
+	events, err = check.Prepare()
+	require.NoError(t, err)
+	assertReasserted(t, events)
+	check.Commit()
+
+	runSilent(t, check, 2, "delivered once, then silent")
+}
+
+// A recovery that happens together with the Node change goes out as the
+// usual healthy events; nothing unhealthy is re-asserted.
+func TestIBState_NodeRecreated_RecoveredFaultIsNotReasserted(t *testing.T) {
+	mgr, _, _ := newStateManagerForTest(t, "boot-1")
+	node := threeIBCardNode()
+	reader := node.reader()
+
+	check := newIBCheck(t, node, reader, mgr, &fakeNodeUID{uid: "uid-1"})
+	reportPortLoss(t, node, check)
+
+	node.ib["mlx5_0"].ports[1] = stubPort{state: "ACTIVE", physState: "LinkUp", linkLayer: "InfiniBand"}
+
+	restarted := newIBCheck(t, node, reader, reloadManager(t, mgr), &fakeNodeUID{uid: "uid-2"})
+
+	events, err := restarted.Run()
+	require.NoError(t, err)
+	assert.Empty(t, unhealthyEvents(events))
+	assert.NotEmpty(t, events, "the port and card recoveries")
+}
+
+func TestIBState_NodeRecreated_ReassertsDeviceDisappearance(t *testing.T) {
+	mgr, _, _ := newStateManagerForTest(t, "boot-1")
+	node := threeIBCardNode()
+	reader := node.reader()
+	src := &fakeNodeUID{uid: "uid-1"}
+
+	check := newIBCheck(t, node, reader, mgr, src)
+	settle(t, check)
+
+	delete(node.ib, "mlx5_2")
+
+	var gone []*pb.HealthEvent
+
+	for range deviceMissThreshold {
+		events, err := check.Run()
+		require.NoError(t, err)
+
+		gone = append(gone, eventsMentioning(events, "mlx5_2 disappeared")...)
+	}
+
+	require.Len(t, gone, 1)
+	runSilent(t, check, 1, "latched")
+
+	src.uid = "uid-2"
+
+	events, err := check.Run()
+	require.NoError(t, err)
+	assert.Empty(t, checkScopedClears(events))
+	require.Len(t, events, 1)
+	assert.True(t, events[0].IsFatal)
+	assert.Contains(t, events[0].Message, "mlx5_2 disappeared")
+
+	runSilent(t, check, 2, "re-asserted once")
+}
+
+func TestIBState_NodeRecreated_ReassertsPortDisappearance(t *testing.T) {
+	mgr, _, _ := newStateManagerForTest(t, "boot-1")
+	node := threeIBCardNode()
+	reader := node.reader()
+	src := &fakeNodeUID{uid: "uid-1"}
+
+	check := newIBCheck(t, node, reader, mgr, src)
+	settle(t, check)
+
+	// A second port on mlx5_0 is first seen healthy, then vanishes while
+	// the device stays.
+	node.ib["mlx5_0"].ports[2] = stubPort{state: "ACTIVE", physState: "LinkUp", linkLayer: "InfiniBand"}
+	_, err := check.Run()
+	require.NoError(t, err)
+
+	delete(node.ib["mlx5_0"].ports, 2)
+
+	events, err := check.Run()
+	require.NoError(t, err)
+	require.Len(t, eventsMentioning(events, "Port mlx5_0 port 2 disappeared"), 1)
+	runSilent(t, check, 1, "latched")
+
+	src.uid = "uid-2"
+
+	events, err = check.Run()
+	require.NoError(t, err)
+	assert.Empty(t, checkScopedClears(events))
+
+	gone := eventsMentioning(events, "Port mlx5_0 port 2 disappeared")
+	require.Len(t, gone, 1)
+	assert.True(t, gone[0].IsFatal)
+
+	runSilent(t, check, 2, "re-asserted once")
+}
+
+func TestEthState_NodeRecreatedAcrossRestart_ReassertsOnce(t *testing.T) {
+	mgr, _, _ := newStateManagerForTest(t, "boot-1")
+	node := threeCardNode("ACTIVE", "LinkUp")
+	reader := node.reader()
+
+	newCheck := func(m *statefile.Manager, uid string) *EthernetStateCheck {
+		c := NewEthernetStateCheck("node1", reader, &config.Config{},
+			threeCardClassifier(t, reader), pb.ProcessingStrategy_EXECUTE_REMEDIATION, m, m.BootIDChanged())
+		c.SetNodeUIDSource(&fakeNodeUID{uid: uid})
+
+		return c
+	}
+
+	first := newCheck(mgr, "uid-1")
+	settle(t, first)
+
+	node.ib["mlx5_0"].ports[1] = stubPort{state: "DOWN", physState: "Disabled", linkLayer: "Ethernet"}
+
+	events, err := first.Run()
+	require.NoError(t, err)
+	require.Len(t, unhealthyEvents(events), 2, "port FATAL and card FATAL")
+
+	same := newCheck(reloadManager(t, mgr), "uid-1")
+	runSilent(t, same, 2, "same Node: silent")
+
+	recreated := newCheck(reloadManager(t, mgr), "uid-2")
+
+	events, err = recreated.Run()
+	require.NoError(t, err)
+	assert.Empty(t, checkScopedClears(events))
+	require.Len(t, events, 2)
+
+	port := eventsMentioning(events, "RoCE port mlx5_0 port 1")
+	require.Len(t, port, 1)
+	assert.True(t, port[0].IsFatal)
+	require.Len(t, cardEvents(events, card0), 1)
+
+	runSilent(t, recreated, 2, "re-asserted once")
+}
+
+func TestIBCharDev_NodeRecreated_ReassertsMissingDevice(t *testing.T) {
+	t.Parallel()
+
+	mgr, _, _ := newStateManagerForTest(t, "boot-1")
+
+	_, f := singleIBNode(t)
+	f.mad = dropKind(f.mad, "umad")
+	reader := f.reader()
+
+	src := &fakeNodeUID{uid: "uid-1"}
+	check := newCharDevCheckWithManager(t, f, reader, mgr, false)
+	check.SetNodeUIDSource(src)
+
+	runQuietPolls(t, check, charDevMissThreshold-1)
+
+	events, err := check.Run()
+	require.NoError(t, err)
+	require.Len(t, fatalEvents(events), 1)
+
+	same := newCharDevCheckWithManager(t, f, reader, reloadManager(t, mgr), false)
+	same.SetNodeUIDSource(&fakeNodeUID{uid: "uid-1"})
+	runQuietPolls(t, same, 2)
+
+	recreated := newCharDevCheckWithManager(t, f, reader, reloadManager(t, mgr), false)
+	recreated.SetNodeUIDSource(&fakeNodeUID{uid: "uid-2"})
+
+	events, err = recreated.Run()
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	assert.True(t, events[0].IsFatal)
+	assert.Equal(t, []string{"umad"}, events[0].ErrorCode)
+
+	runQuietPolls(t, recreated, 2)
+
+	// The new UID is persisted with the latch.
+	flags := reloadManager(t, mgr).MissingCharDevices()
+	require.Len(t, flags, 1)
+
+	for _, flag := range flags {
+		assert.Equal(t, "uid-2", flag.ReportedNodeUID)
+	}
+}

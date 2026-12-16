@@ -218,6 +218,7 @@ func (c *InfiniBandStateCheck) Prepare() ([]*pb.HealthEvent, error) {
 	c.disappearedPortLatch = maps.Clone(committedPortLatch)
 	c.deviceMissCounts = maps.Clone(committedMisses)
 	c.suppressedSince = maps.Clone(committedSuppressed)
+	committedBook := c.beginReportBook()
 
 	c.collectDevicesAndPorts(result.Devices, st)
 	c.retainUnreadableDevices(
@@ -237,6 +238,7 @@ func (c *InfiniBandStateCheck) Prepare() ([]*pb.HealthEvent, error) {
 		disappearedPortLatch: c.disappearedPortLatch,
 		deviceMissCounts:     c.deviceMissCounts,
 		suppressedSince:      c.suppressedSince,
+		book:                 c.book,
 		linkLayer:            ibLinkLayer,
 		baselineRan:          baselineRun,
 	}
@@ -246,6 +248,7 @@ func (c *InfiniBandStateCheck) Prepare() ([]*pb.HealthEvent, error) {
 	c.disappearedPortLatch = committedPortLatch
 	c.deviceMissCounts = committedMisses
 	c.suppressedSince = committedSuppressed
+	c.book = committedBook
 
 	return events, nil
 }
@@ -265,6 +268,7 @@ func (c *InfiniBandStateCheck) Commit() {
 	c.disappearedPortLatch = pending.disappearedPortLatch
 	c.deviceMissCounts = pending.deviceMissCounts
 	c.suppressedSince = pending.suppressedSince
+	c.book = pending.book
 
 	if pending.baselineRan {
 		c.emitHealthyBaselines = false
@@ -598,6 +602,8 @@ func (c *InfiniBandStateCheck) healthyBaselineEvent(current portSnapshot) *pb.He
 	msg := fmt.Sprintf("Port %s port %d: healthy (%s, %s)",
 		current.Device, current.Port, current.State, current.PhysicalState)
 
+	c.forgetPortReport(portKey(current.Device, current.Port))
+
 	return c.portEvent(current.Device, current.Port, msg, false, true, pb.RecommendedAction_NONE)
 }
 
@@ -625,7 +631,14 @@ func (c *InfiniBandStateCheck) suppressedPortEvent(snap portSnapshot) *pb.Health
 	return c.portStateEvent(snap, snap.State == checks.IBStateDown || ibPortIsFatal(snap))
 }
 
+// outstandingPortEvent implements linkLayerStrategy.
+func (c *InfiniBandStateCheck) outstandingPortEvent(current portSnapshot, fatal bool) *pb.HealthEvent {
+	return c.portStateEvent(current, fatal)
+}
+
 func (c *InfiniBandStateCheck) portStateEvent(snap portSnapshot, isFatal bool) *pb.HealthEvent {
+	c.recordPortReport(portKey(snap.Device, snap.Port), isFatal)
+
 	action := pb.RecommendedAction_NONE
 	if isFatal {
 		action = pb.RecommendedAction_REPLACE_VM

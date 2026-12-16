@@ -141,6 +141,14 @@ type InfiniBandCharDeviceCheck struct {
 	// happens while the pod is down is still emitted by the next pod.
 	latched map[charDevKey]bool
 
+	// reportedNodeUIDs holds, per latched key, the UID of the Node object
+	// its FATAL was last delivered to ("" when the UID was not known yet).
+	// A latched key still missing is reported again, once, when the Node
+	// UID differs (see reportBook in reassert.go). nodeUIDs is where the
+	// current UID is read.
+	reportedNodeUIDs map[charDevKey]string
+	nodeUIDs         checks.NodeUIDSource
+
 	// missStreak counts consecutive polls each expected key has been
 	// missing; a FATAL fires when it reaches charDevMissThreshold.
 	// In-memory only: losing it to a restart merely restarts the
@@ -166,6 +174,7 @@ type InfiniBandCharDeviceCheck struct {
 // charDevPollCommit stages a prepared poll until Commit makes it durable.
 type charDevPollCommit struct {
 	latched     map[charDevKey]bool
+	nodeUIDs    map[charDevKey]string
 	missStreak  map[charDevKey]int
 	baselineRan bool
 }
@@ -191,8 +200,11 @@ func NewInfiniBandCharDeviceCheck(
 	}
 
 	latched := make(map[charDevKey]bool)
+	reportedNodeUIDs := make(map[charDevKey]string)
+
 	for _, flag := range stateManager.MissingCharDevices() {
 		latched[keyOfFlag(flag)] = true
+		reportedNodeUIDs[keyOfFlag(flag)] = flag.ReportedNodeUID
 	}
 
 	pendingBaseline := bootIDChanged || stateManager.PendingBaseline(checks.InfiniBandCharDeviceCheckName)
@@ -210,8 +222,15 @@ func NewInfiniBandCharDeviceCheck(
 		issmMode:             issmMode,
 		emitHealthyBaselines: pendingBaseline,
 		latched:              latched,
+		reportedNodeUIDs:     reportedNodeUIDs,
 		missStreak:           make(map[charDevKey]int),
 	}
+}
+
+// SetNodeUIDSource sets where the check reads the current Node UID. Without
+// a source, latched faults are never reported again within a boot.
+func (c *InfiniBandCharDeviceCheck) SetNodeUIDSource(src checks.NodeUIDSource) {
+	c.nodeUIDs = src
 }
 
 // Name returns the check identifier used by the orchestrator and in events.
@@ -286,8 +305,15 @@ func (c *InfiniBandCharDeviceCheck) Prepare() ([]*pb.HealthEvent, error) {
 
 	c.uncertainWarned = false
 
-	events, nextLatched, nextStreak := c.evaluatePoll(expected, observed, baselineRun)
-	c.pending = &charDevPollCommit{latched: nextLatched, missStreak: nextStreak, baselineRan: baselineRun}
+	pollNodeUID := ""
+	if c.nodeUIDs != nil {
+		pollNodeUID = c.nodeUIDs.NodeUID()
+	}
+
+	events, nextLatched, nextStreak, nextNodeUIDs := c.evaluatePoll(expected, observed, baselineRun, pollNodeUID)
+	c.pending = &charDevPollCommit{
+		latched: nextLatched, nodeUIDs: nextNodeUIDs, missStreak: nextStreak, baselineRan: baselineRun,
+	}
 
 	return events, nil
 }
@@ -301,12 +327,15 @@ func (c *InfiniBandCharDeviceCheck) Commit() {
 	pending := c.pending
 	c.pending = nil
 	c.latched = pending.latched
+	c.reportedNodeUIDs = pending.nodeUIDs
 	c.missStreak = pending.missStreak
 	c.seeded = true
 
 	flags := make(map[string]statefile.MissingCharDeviceFlag, len(pending.latched))
 	for key := range pending.latched {
-		flags[key.flagKey()] = key.flagOf()
+		flag := key.flagOf()
+		flag.ReportedNodeUID = pending.nodeUIDs[key]
+		flags[key.flagKey()] = flag
 	}
 
 	changed := c.state.UpdateMissingCharDevices(flags)
@@ -363,13 +392,19 @@ func (c *InfiniBandCharDeviceCheck) Discard() {
 // FATAL with fresh events, and latches whose keys are no longer expected
 // are dropped with the clear — if their device returns still broken, the
 // debounce re-fatals it within charDevMissThreshold polls.
+//
+// Outside a baseline, a latched key still missing whose FATAL was delivered
+// to a different Node object than pollNodeUID's is reported again, once (see
+// reportBook in reassert.go). The returned UID map stamps every key reported
+// by this poll with pollNodeUID.
 func (c *InfiniBandCharDeviceCheck) evaluatePoll(
-	expected expectedCharDevices, observed observedCharDevices, baselineRun bool,
-) ([]*pb.HealthEvent, map[charDevKey]bool, map[charDevKey]int) {
+	expected expectedCharDevices, observed observedCharDevices, baselineRun bool, pollNodeUID string,
+) ([]*pb.HealthEvent, map[charDevKey]bool, map[charDevKey]int, map[charDevKey]string) {
 	var events []*pb.HealthEvent
 
 	nextLatched := make(map[charDevKey]bool)
 	nextStreak := make(map[charDevKey]int)
+	nextNodeUIDs := make(map[charDevKey]string)
 
 	if baselineRun {
 		events = append(events, checks.NewBaselineClearEvent(
@@ -380,7 +415,9 @@ func (c *InfiniBandCharDeviceCheck) evaluatePoll(
 	}
 
 	for key := range expected.keys {
-		if evt := c.evaluateKey(key, observed.present[key], baselineRun, nextLatched, nextStreak); evt != nil {
+		if evt := c.evaluateExpectedKey(
+			key, observed.present[key], baselineRun, pollNodeUID, nextLatched, nextStreak, nextNodeUIDs,
+		); evt != nil {
 			events = append(events, evt)
 		}
 	}
@@ -414,11 +451,72 @@ func (c *InfiniBandCharDeviceCheck) evaluatePoll(
 		}
 	}
 
+	c.carryNodeUIDs(nextLatched, nextNodeUIDs, pollNodeUID)
+
 	if baselineRun {
 		checks.EnsureClearPrecedesBatch(events)
 	}
 
-	return events, nextLatched, nextStreak
+	return events, nextLatched, nextStreak, nextNodeUIDs
+}
+
+// evaluateExpectedKey evaluates one expected key and stamps the Node UID of
+// an unhealthy event it returns.
+func (c *InfiniBandCharDeviceCheck) evaluateExpectedKey(
+	key charDevKey, present, baselineRun bool, pollNodeUID string,
+	nextLatched map[charDevKey]bool, nextStreak map[charDevKey]int, nextNodeUIDs map[charDevKey]string,
+) *pb.HealthEvent {
+	evt := c.evaluateKey(key, present, baselineRun, nextLatched, nextStreak)
+	if evt == nil && !baselineRun && !present {
+		evt = c.reassertIfReportedElsewhere(key, pollNodeUID)
+	}
+
+	if evt != nil && !evt.IsHealthy {
+		nextNodeUIDs[key] = pollNodeUID
+	}
+
+	return evt
+}
+
+// reassertIfReportedElsewhere re-reports a latched key that is still missing
+// when its FATAL was last delivered to a Node object other than the current
+// one. It does nothing while the current UID is unknown, while a baseline is
+// owed (that one re-asserts everything anyway), and for a key reported while
+// the UID was unknown.
+func (c *InfiniBandCharDeviceCheck) reassertIfReportedElsewhere(key charDevKey, pollNodeUID string) *pb.HealthEvent {
+	if !c.latched[key] || pollNodeUID == "" || c.emitHealthyBaselines {
+		return nil
+	}
+
+	if uid := c.reportedNodeUIDs[key]; uid == "" || uid == pollNodeUID {
+		return nil
+	}
+
+	slog.Warn("Re-reporting outstanding fault: it was reported to a Node object that no longer exists",
+		"check", c.Name(), "fault", "missing character device", "kind", key.kind,
+		"device", key.device, "port", key.port, "node_uid", pollNodeUID)
+
+	return c.missingEvent(key)
+}
+
+// carryNodeUIDs fills in the UID of every latched key this poll did not
+// report: the one it was reported under, or the current one if that was not
+// known yet.
+func (c *InfiniBandCharDeviceCheck) carryNodeUIDs(
+	nextLatched map[charDevKey]bool, nextNodeUIDs map[charDevKey]string, pollNodeUID string,
+) {
+	for key := range nextLatched {
+		if _, reported := nextNodeUIDs[key]; reported {
+			continue
+		}
+
+		uid := c.reportedNodeUIDs[key]
+		if uid == "" {
+			uid = pollNodeUID
+		}
+
+		nextNodeUIDs[key] = uid
+	}
 }
 
 // evaluateKey applies the transition rules to one expected key, updating
