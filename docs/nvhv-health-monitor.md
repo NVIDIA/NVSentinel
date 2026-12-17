@@ -109,10 +109,12 @@ Each Xid result becomes health events by its severity:
 
 | Trigger | Health event |
 |---------|--------------|
-| A GPU reset by NVSentinel's GPU reset job, which succeeded | Healthy for the GPU (`PCI` and `GPU_UUID`): clears every Xid fault of the GPU. The GPU must be in the GPU metadata file; otherwise, the monitor sends nothing, and the GPU's faults stay until a reboot or Xid 154 back to None |
+| A GPU reset by NVSentinel's GPU reset job, which succeeded | Healthy for the GPU (`PCI` and `GPU_UUID`): clears the Xid faults of the GPU that name both. The GPU must be in the GPU metadata file; otherwise, the monitor sends nothing, and the GPU's faults stay until a reboot or Xid 154 back to None |
 | A GPU reset that failed | A fatal `GPU_RESET_FAILURE` with `RESTART_VM`, sent at once, before the monitor calls NVHV |
 | A node reboot | On the first poll of the new boot, one healthy `NVHVXIDError` without entities: clears every Xid fault of the node. Then the monitor reads the Xids logged up to 2 hours back, from the new boot only |
-| Xid 154 back to `0x0` (None) | Healthy for the GPU: clears every Xid fault of the GPU logged before the line |
+| Xid 154 back to `0x0` (None) | Healthy for the GPU: clears the matching Xid faults of the GPU logged before the line |
+
+A healthy event clears only the faults that name every one of its entities. If neither NVHV nor the GPU metadata file gave the GPU UUID when the fault was published, the fault names only `PCI`. A later healthy event with `PCI` and `GPU_UUID` does not clear it, so it stays until the node reboots.
 
 Xid 154 is logged each time the recovery action of a GPU changes. The monitor maps each Xid 154 line by the action that it changes to:
 
@@ -145,7 +147,7 @@ syslog-health-monitor:
 ```
 
 - `enabledChecks` replaces all the checks of the syslog health monitor, so keep every other check that you enabled, such as `SysLogsNICDriverError`.
-- If `SysLogsXIDError` stays enabled, both monitors report every Xid, under `SysLogsXIDError` and `NVHVXIDError`, and either one can start remediation.
+- If `SysLogsXIDError` stays enabled, both monitors can report the same Xid, under `SysLogsXIDError` and `NVHVXIDError`, and either one can start remediation. The two monitors do not cover the same Xids with the same actions ([Known Limitations](#known-limitations)).
 - The monitor skips the Xids logged before its last poll with Xid detection off, because its Xid window moves while Xid detection is off. An Xid logged during the switch, after that poll and before the syslog health monitor stops, can be reported by both monitors. With `EXECUTE_REMEDIATION`, both reports can start remediation.
 - The `SysLogsXIDError` node conditions, and the nodes that the syslog health monitor quarantined for an Xid, stay. No healthy event comes under that check name anymore.
 - NVHV is not supported on Kata nodes, and checks no Xid on the GPUs that it does not know, such as L40 ([Known Limitations](#known-limitations)). On a cluster with such nodes, keep `SysLogsXIDError`, and leave Xid detection off.
@@ -201,12 +203,14 @@ Before you enable the module, read [Known Limitations](#known-limitations).
   - To return the node to service, uncordon it manually. See [Cancelling Break-Fix Workflows](./cancelling-breakfix.md).
 
   Thus, use `EXECUTE_REMEDIATION` only if you have a process that uncordons these nodes. Xid faults are different: they get healthy events ([Recovery](#recovery)).
-- **NVHV is not supported on Kata nodes.** Their Xids are in containerd's logs, which NVHV does not read. Keep the monitor off them with `nodeSelector` (see [Scheduling](./configuration/nvhv-health-monitor.md#scheduling)), and keep the Xid check of the syslog health monitor for them.
+- **NVHV is not supported on Kata nodes.** Their Xids are in containerd's logs, which NVHV does not read. Keep the monitor off them with a node affinity (see [Scheduling](./configuration/nvhv-health-monitor.md#scheduling)), and keep the Xid check of the syslog health monitor for them.
 - **Xid detection covers only the GPUs that NVHV knows.** NVHV's Xid checks cover the A100, H100, H200, B200, B300, GB200, GB300 and VR GPUs. On any other GPU, for example L40, NVHV skips every Xid check, so the monitor publishes no Xid.
 - **Xid detection does not cover SXid, a GPU fallen off the bus or NIC driver errors.** Keep the syslog health monitor for `SysLogsSXIDError`, `SysLogsGPUFallenOff` and `SysLogsNICDriverError`.
 - **Xid health events differ from those of the syslog health monitor:**
   - identical lines of one window are one health event, and an NVLink line can give two health events ([Xid Health Events](#xid-health-events)).
   - for Xid 144–150, NVHV takes the action from the `Fatal` or `Nonfatal` mark of the driver, not from the exact row of NVIDIA's decode table. Thus, the action can differ.
+  - NVHV reports some Xids as `INFO`, for example 157, 161, 162 and 163, so the monitor publishes nothing for them. The syslog health monitor publishes them. It treats Xid 163 as fatal, and clears it when Xid 162 follows on the same GPU.
+  - an Xid code that NVHV has no check for gives a non-fatal health event with `NONE`. The syslog health monitor treats a code that is missing from its catalog as fatal, with `CONTACT_SUPPORT`.
   - the Xid rules of the health events analyzer match only `SysLogsXIDError`, so they do not see `NVHVXIDError`.
 - **A GPU reset outside NVSentinel's GPU reset job is not seen,** for example a reset that an operator runs by hand. The GPU's Xid faults stay until Xid 154 back to None or a reboot.
 - **Some Xids are not reported:**
