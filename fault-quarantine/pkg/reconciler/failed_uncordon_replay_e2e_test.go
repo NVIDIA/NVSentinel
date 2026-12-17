@@ -595,26 +595,31 @@ func TestE2E_CordonFailsOnce_NextStartQuarantinesTheNode(t *testing.T) {
 }
 
 // A recovery that a replay cannot finish is not replayed at every start, so fault-quarantine still starts.
-// When the node is gone, the replay ends the health event as permanent. A failure before the node update keeps the
-// status of the health event.
+// When the node is gone after the uncordon failed, the next start replays the recovery once and ends it as permanent.
+// A failure before the node update keeps the status of the health event, so no start replays it.
 func TestE2E_RecoveryThatCannotFinish_IsNotReplayedAgain(t *testing.T) {
 	tests := []struct {
 		name string
-		// failRecovery makes the recovery of the quarantined node fail.
-		failRecovery func(t *testing.T, ctx context.Context, f *replayFixture, inst *replayInstance)
+		// failRecovery makes the recovery of the quarantined node fail. It returns the ID of the recovery.
+		failRecovery func(t *testing.T, ctx context.Context, f *replayFixture, inst *replayInstance) string
+		// replayedOnce is true when the recovery gets no status, so the next start replays it.
+		replayedOnce bool
 	}{
 		{
 			name: "the node is deleted after its uncordon failed",
-			failRecovery: func(t *testing.T, ctx context.Context, f *replayFixture, inst *replayInstance) {
+			failRecovery: func(t *testing.T, ctx context.Context, f *replayFixture, inst *replayInstance) string {
 				f.transport.remaining.Store(1)
-				f.send(t, inst, replayNvlinkCheck, true)
+				recoveryID := f.send(t, inst, replayNvlinkCheck, true)
 				require.Equal(t, int32(1), f.transport.failed.Load())
 				require.NoError(t, e2eTestClient.CoreV1().Nodes().Delete(ctx, f.nodeName, metav1.DeleteOptions{}))
+
+				return recoveryID
 			},
+			replayedOnce: true,
 		},
 		{
 			name: "the applied taints annotation of the node cannot be read",
-			failRecovery: func(t *testing.T, ctx context.Context, f *replayFixture, inst *replayInstance) {
+			failRecovery: func(t *testing.T, ctx context.Context, f *replayFixture, inst *replayInstance) string {
 				patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": map[string]string{
 					common.QuarantineHealthEventAppliedTaintsAnnotationKey: "not json",
 				}}})
@@ -628,6 +633,8 @@ func TestE2E_RecoveryThatCannotFinish_IsNotReplayedAgain(t *testing.T) {
 				recoveryID := f.send(t, inst, replayNvlinkCheck, true)
 				assert.Equal(t, string(model.AlreadyQuarantined), f.db.status(recoveryID),
 					"a failure before the node update keeps the status of the recovery")
+
+				return recoveryID
 			},
 		},
 	}
@@ -640,11 +647,20 @@ func TestE2E_RecoveryThatCannotFinish_IsNotReplayedAgain(t *testing.T) {
 			f := newReplayFixture(t, ctx)
 			first := f.quarantineWithFaults(t, ctx, replayNvlinkCheck)
 
-			tt.failRecovery(t, ctx, f, first)
+			recoveryID := tt.failRecovery(t, ctx, f, first)
 			first.stop(t)
 
 			second := f.start(t, ctx)
 			t.Logf("the next start replayed %v", second.replayedIDs())
+
+			if tt.replayedOnce {
+				assert.Equal(t, []string{recoveryID}, second.replayedIDs(), "the next start must replay the recovery")
+				assert.Equal(t, coldstart.RecoveryCompletionValue, f.db.completion(recoveryID),
+					"the replay must end the recovery")
+			} else {
+				assert.Empty(t, second.replayedIDs(), "a recovery with a status is not replayed")
+			}
+
 			second.stop(t)
 
 			third := f.start(t, ctx)
