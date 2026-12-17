@@ -17,6 +17,7 @@ package kubernetes
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -236,5 +237,159 @@ func TestProcessNodeCondition_ClearsAfterAllGPUsRecoverWhenTruncated(t *testing.
 				"all GPUs recovered but the condition kept message %q", condition.Message)
 			assert.Equal(t, NoHealthFailureMsg, condition.Message)
 		})
+	}
+}
+
+// gb200NVSwitchResetMessages returns the twelve condition entries one watch holds
+// on a GB200 NVL72 node during an NVSwitch reset: three error codes on each of its
+// four GPUs.
+func gb200NVSwitchResetMessages(connector *K8sConnector) []string {
+	codes := []string{"DCGM_FR_FIELD_VIOLATION", "DCGM_FR_NVLINK_DOWN", "DCGM_FR_FABRIC_PROBE_STATE"}
+
+	var messages []string
+
+	for _, code := range codes {
+		for i := range 4 {
+			messages = append(messages, strings.TrimSuffix(
+				connector.constructHealthEventMessage(
+					gpuFaultEvent("GpuNvlinkWatch", code, protos.RecommendedAction_RESTART_VM, i, int64(i))), ";"))
+		}
+	}
+
+	return messages
+}
+
+// A GB200 NVL72 node raises three error codes on each of its four GPUs during an
+// NVSwitch reset, so one watch aggregates twelve entries. Twelve entries do not
+// fit in the limit even after they are shrunk to their identity, which is the
+// case tier 3 has to drop entries for. Every stored entry must still be one a
+// recovery event can match: a byte-level fragment carries no ErrorCode and no
+// entity token, so it would never be removed and the condition would stay True
+// after every fault had recovered.
+func TestTruncateConditionMessage_DropsWholeEntriesWhenShrunkEntriesOverflow(t *testing.T) {
+	connector := &K8sConnector{config: K8sConnectorConfig{MaxNodeConditionMessageLength: 1024, CompactedHealthEventMsgLen: 72}}
+
+	messages := gb200NVSwitchResetMessages(connector)
+	require.Len(t, messages, 12)
+
+	result := connector.truncateNodeConditionMessage(messages)
+	require.LessOrEqual(t, len(result), 1024, "result must respect the limit: %q", result)
+	require.True(t, strings.HasSuffix(result, ";"+truncationSuffix), "dropped entries must be reported: %q", result)
+
+	stored := parseMessages(result)
+	require.NotEmpty(t, stored, "at least one whole entry must survive: %q", result)
+	require.Less(t, len(stored), 12, "this case only exercises tier 3 if entries are dropped")
+
+	// parseMessages already drops the suffix, so every entry it returns is a stored
+	// fault and must still be matchable, which is what lets a per-GPU recovery event
+	// remove it.
+	assert.NotContains(t, stored, truncationSuffix, "parseMessages must not return the suffix as an entry")
+
+	for _, entry := range stored {
+		assert.Contains(t, entry, "ErrorCode:", "stored entry must keep its ErrorCode: %q", entry)
+
+		entryCodes, entities, _ := extractMessageIdentity(entry)
+		assert.NotEmpty(t, entryCodes, "stored entry must parse an ErrorCode: %q", entry)
+		assert.NotEmpty(t, entities, "stored entry must keep an entity token: %q", entry)
+
+		assert.True(t, slices.ContainsFunc(messages, func(original string) bool {
+			return messagesMatchByIdentity(original, entry)
+		}), "stored entry must match one of the original faults: %q", entry)
+	}
+}
+
+// The condition must come back to False once every fault has recovered, even when
+// the message held more entries than fit and some had to be dropped.
+func TestProcessNodeCondition_ClearsAfterRecoveryWhenEntriesWereDropped(t *testing.T) {
+	connector := &K8sConnector{config: K8sConnectorConfig{MaxNodeConditionMessageLength: 1024, CompactedHealthEventMsgLen: 72}}
+
+	const check = "GpuNvlinkWatch"
+
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}}
+
+	codes := []string{"DCGM_FR_FIELD_VIOLATION", "DCGM_FR_NVLINK_DOWN", "DCGM_FR_FABRIC_PROBE_STATE"}
+
+	var faults []*protos.HealthEvent
+
+	ts := int64(1000)
+
+	for _, code := range codes {
+		for i := range 4 {
+			faults = append(faults, gpuFaultEvent(check, code, protos.RecommendedAction_RESTART_VM, i, ts))
+			ts++
+		}
+	}
+
+	connector.processNodeCondition(context.Background(), node, check, faults)
+	require.Len(t, node.Status.Conditions, 1)
+	require.Equal(t, corev1.ConditionTrue, node.Status.Conditions[0].Status)
+	require.LessOrEqual(t, len(node.Status.Conditions[0].Message), 1024)
+
+	// Entries really were dropped here, so this exercises the drop path and not just
+	// a message that happened to fit. Shrunk entries carry "..." themselves, so check
+	// for the trailing marker and the entry count.
+	message := node.Status.Conditions[0].Message
+	require.True(t, strings.HasSuffix(message, ";"+truncationSuffix), "expected dropped entries: %q", message)
+	require.Less(t, len(parseMessages(message)), len(faults), "expected dropped entries: %q", message)
+
+	var recoveries []*protos.HealthEvent
+	for i := range 4 {
+		recoveries = append(recoveries, gpuRecoveryEvent(check, i, 2000+int64(i)))
+	}
+
+	connector.processNodeCondition(context.Background(), node, check, recoveries)
+
+	condition := node.Status.Conditions[0]
+	assert.Equal(t, corev1.ConditionFalse, condition.Status,
+		"every GPU recovered but the condition kept message %q", condition.Message)
+	assert.Equal(t, NoHealthFailureMsg, condition.Message)
+}
+
+// The truncation suffix is a marker for a reader, not a fault. parseMessages skips
+// it and processNodeCondition counts only the entries it parses, so a message that
+// holds nothing but the suffix clears the condition instead of pinning it True.
+// This is the property the drop path relies on, so assert it directly rather than
+// leaving it to a comment.
+func TestProcessNodeCondition_TruncationSuffixAloneDoesNotHoldConditionTrue(t *testing.T) {
+	connector := &K8sConnector{config: K8sConnectorConfig{MaxNodeConditionMessageLength: 1024, CompactedHealthEventMsgLen: 72}}
+
+	require.Empty(t, parseMessages(";"+truncationSuffix), "the suffix must not read back as a fault")
+
+	const check = "GpuNvlinkWatch"
+
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name: "node",
+	}}
+	node.Status.Conditions = []corev1.NodeCondition{{
+		Type:    check,
+		Status:  corev1.ConditionTrue,
+		Reason:  "GpuNvlinkWatchIsNotHealthy",
+		Message: ";" + truncationSuffix,
+	}}
+
+	connector.processNodeCondition(context.Background(), node, check,
+		[]*protos.HealthEvent{gpuRecoveryEvent(check, 0, 3000)})
+
+	condition := node.Status.Conditions[0]
+	assert.Equal(t, corev1.ConditionFalse, condition.Status,
+		"a suffix-only message must not keep the condition True: %q", condition.Message)
+	assert.Equal(t, NoHealthFailureMsg, condition.Message)
+}
+
+// Every limit, including the ones where the kept entries end exactly where the
+// truncation suffix would start, must produce a message within the limit. Room for
+// the suffix is reserved before entries are kept, so the last entry that fits is
+// dropped rather than the suffix pushing the message past the limit. The bound
+// holds from a limit of 4, the length of ";..." on its own.
+func TestTruncateConditionMessage_StaysWithinEveryLimit(t *testing.T) {
+	messages := gb200NVSwitchResetMessages(&K8sConnector{config: K8sConnectorConfig{
+		MaxNodeConditionMessageLength: 1024, CompactedHealthEventMsgLen: 72}})
+
+	for limit := 4; limit <= 1200; limit++ {
+		connector := &K8sConnector{config: K8sConnectorConfig{
+			MaxNodeConditionMessageLength: int64(limit), CompactedHealthEventMsgLen: 72}}
+
+		result := connector.truncateNodeConditionMessage(messages)
+		require.LessOrEqual(t, len(result), limit, "limit %d: %q", limit, result)
 	}
 }

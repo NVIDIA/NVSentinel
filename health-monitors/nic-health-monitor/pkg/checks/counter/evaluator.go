@@ -355,7 +355,7 @@ func (e *Evaluator) evaluateOne(
 		return nil
 	}
 
-	if e.isReset(key, currentValue, prev.Value) {
+	if e.isReset(key, currentValue, prev.Value) || e.fatalLatchOutdated(key, counterCfg) {
 		return e.handleReset(key, currentValue, now, counterCfg, entities, checkName)
 	}
 
@@ -400,7 +400,7 @@ func (e *Evaluator) baselineOne(
 	// window breach would publish a false condition right after the
 	// clear — while destroying the only evidence of the reset.
 	flag, hasFlag := e.breachFlags[key]
-	windowBreached := hasFlag && flag.Breached
+	windowBreached := hasFlag && flag.Breached && !e.fatalLatchOutdated(key, counterCfg)
 	resetObserved := false
 
 	if windowBreached {
@@ -674,13 +674,13 @@ func (e *Evaluator) replayBreach(
 
 // SweepStaleBreaches emits recovery events for latched breaches that
 // can never recover through evaluation again: their counter is no
-// longer enabled in the configuration, or their device is discovered
-// but no longer eligible (e.g., classified as a management NIC). Without
-// this, such a latch would hold its downstream FATAL condition forever —
-// the normal recovery path only fires from a counter that is actually
-// read.
+// longer enabled in the configuration or no longer fatal, or their
+// device is discovered but no longer eligible (e.g., classified as a
+// management NIC). Without this, such a latch would hold its downstream
+// FATAL condition forever — the normal recovery path only fires from a
+// counter that is actually read.
 //
-// Keys whose device is merely absent from this poll's discovery are NOT
+// Otherwise, keys whose device is merely absent from this poll's discovery are NOT
 // swept: absence can be transient (firmware reset), and the next
 // boot-ID change clears those conditions via the baseline clear. Flags
 // recorded by the sibling check (different CheckName) are left for that
@@ -689,7 +689,7 @@ func (e *Evaluator) replayBreach(
 // keys; a flag with no resolvable identity is left for the baseline
 // reconciliation, which consumes it.
 func (e *Evaluator) SweepStaleBreaches(
-	enabledCounters map[string]bool,
+	counterSeverity map[string]bool,
 	ineligibleDevices map[string]bool,
 	checkName string,
 ) []*pb.HealthEvent {
@@ -705,21 +705,30 @@ func (e *Evaluator) SweepStaleBreaches(
 			continue
 		}
 
-		if enabledCounters[counterName] && !ineligibleDevices[device] {
-			continue
+		isFatal, enabled := counterSeverity[counterName]
+		if enabled && !ineligibleDevices[device] {
+			if isFatal || !flag.IsFatal {
+				continue
+			}
+
+			// SaveCounterState does not persist snapshot deletions.
+			// A pod restart before the counter becomes readable again
+			// can restore the old snapshot and replay past increments.
+			delete(e.snapshots, key)
 		}
 
 		e.ownedKeys[key] = struct{}{}
 		e.breachFlags[key] = statefile.CounterBreachFlag{Breached: false}
 
-		slog.Info("Clearing stale counter breach: key is no longer monitored",
+		slog.Info("Clearing stale counter breach",
 			"key", key, "check", checkName,
-			"counter_enabled", enabledCounters[counterName],
+			"counter_enabled", enabled,
+			"counter_fatal", isFatal,
 			"device_ineligible", ineligibleDevices[device])
 
 		message := fmt.Sprintf(
-			"Counter %s on %s is no longer monitored "+
-				"(counter disabled or device out of monitoring scope); clearing stale breach",
+			"Clearing stale breach for counter %s on %s "+
+				"(counter disabled, no longer fatal, or device out of monitoring scope)",
 			counterName, device)
 
 		events = append(events, withCounterCode(checks.NewHealthEvent(
@@ -838,6 +847,14 @@ func (e *Evaluator) isReset(key string, currentValue, snapshotValue uint64) bool
 	}
 
 	return currentValue < snapshotValue
+}
+
+// fatalLatchOutdated reports whether key holds a breach latched as fatal
+// for a counter that is no longer fatal.
+func (e *Evaluator) fatalLatchOutdated(key string, counterCfg config.CounterConfig) bool {
+	flag, ok := e.breachFlags[key]
+
+	return ok && flag.Breached && flag.IsFatal && !counterCfg.IsFatal
 }
 
 // isBreached reports whether the persisted breach flag for this key is
