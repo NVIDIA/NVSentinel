@@ -78,16 +78,18 @@ type HealthEventWithStatus struct {
 // For CUSTOM actions, returns the customRecommendedAction string.
 // For USE_ESCALATION_LADDER, returns the first entry of escalationActions.
 func GetEffectiveActionName(he *protos.HealthEvent) string {
-	switch he.GetRecommendedAction() {
-	case protos.RecommendedAction_CUSTOM:
+	action := he.GetRecommendedAction()
+	if action == protos.RecommendedAction_CUSTOM {
 		return he.GetCustomRecommendedAction()
-	case protos.RecommendedAction_USE_ESCALATION_LADDER:
+	}
+
+	if action == protos.RecommendedAction_USE_ESCALATION_LADDER {
 		if first, ok := firstEscalationAction(he); ok {
 			return first
 		}
 	}
 
-	return he.GetRecommendedAction().String()
+	return action.String()
 }
 
 // GetEffectiveAction returns the action of the event as a RecommendedAction. For USE_ESCALATION_LADDER, it
