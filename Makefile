@@ -766,6 +766,10 @@ docker-gpu-health-monitor:
 docker-syslog-health-monitor:
 	$(MAKE) -C docker build-syslog-health-monitor
 
+.PHONY: docker-nvhv-health-monitor
+docker-nvhv-health-monitor:
+	$(MAKE) -C docker build-nvhv-health-monitor
+
 .PHONY: docker-csp-health-monitor
 docker-csp-health-monitor:
 	$(MAKE) -C docker build-csp-health-monitor

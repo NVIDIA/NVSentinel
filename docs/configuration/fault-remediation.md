@@ -42,6 +42,12 @@ fault-remediation:
   logLevel: info  # Options: debug, info, warn, error
 ```
 
+### Leader Election
+
+The chart enables leader election. fault-remediation retries a lease renewal every 5 seconds for up to 60 seconds, so it keeps the lease during a short API server stall. When the leader pod stops or restarts, the next leader waits until the lease expires, about 90 to 100 seconds. janitor and lifecycle-manager use the same durations.
+
+Three flags set these durations: `--leader-elect-lease-duration`, `--leader-elect-renew-deadline` and `--leader-elect-retry-period`. If you set only some of them, the flags that you do not set use shorter defaults. These are 15 seconds for the lease duration, 10 seconds for the renew deadline and 2 seconds for the retry period. The lease duration must be longer than the renew deadline. The renew deadline must be longer than 1.2 times the retry period. fault-remediation does not start with other values.
+
 ### Change Stream Resume Token
 
 > **Important**: In step 4, start only one replica. If two replicas start at the same time, both can run the reset. The second reset can then discard the resume token that the first replica saved.
@@ -175,15 +181,9 @@ A full drain followed by a repair of one device is allowed. Events drained by a 
 
 fault-remediation selects the first impacted entity of `impactedEntityScope` with a non-empty value, in health event order. This value names both the equivalence group and the device in the maintenance CR. If no such entity exists, fault-remediation creates no maintenance CR and retries the health event with backoff. It logs the error and increments `fault_remediation_processing_errors_total` with `error_type="impacted_entity_selection_error"`. The retries continue while the event still needs remediation; an event that is already remediated, has no recommended action, or whose quarantine has ended is acknowledged instead. If fault-remediation cannot read the node to check its quarantine, it retries the event and counts `error_type="quarantine_state_check_error"` instead. While such an event is retried, a healthy event for another device on the node does not set `remediation-failed` for it. A persistent count for one node means its monitor published an event without a usable entity. Check the monitor's event, then let the node recover through a healthy event or remediate it manually.
 
-The template sets the name of the maintenance CR. The default templates name the CR after the node and the health event ID. A CR with that name can then already exist for another device of the same event.
+The template sets the name of the maintenance CR. The default templates name the CR after the node and the health event ID. fault-remediation then adds a dash and an 8-character hash of the request's target: the selected value of `impactedEntityScope`, or no value for an action without it. So each target of an event gets a CR of its own, also when the target changes between two tries of the event, for example after an upgrade or a change of `impactedEntityScope`. A CR that already has the name is the CR of the same request, and fault-remediation reuses it without reading it. When the name is longer than 253 characters, fault-remediation shortens the rendered part and keeps the hash.
 
-For a `GPUReset` of the `janitor.dgxc.nvidia.com` API group, fault-remediation compares the target. It reuses the existing CR only if it has the same `nodeName` and the same sets of UUIDs and PCI bus IDs in `selector`. An omitted selector equals an empty selector, and both reset all GPUs. For other kinds and API groups, fault-remediation reuses the existing CR without checking it.
-
-fault-remediation adds the `nvsentinel.nvidia.com/equivalence-group` annotation to each Janitor `GPUReset` that it creates. If this annotation names another equivalence group, fault-remediation does not reuse the `GPUReset` or count it as a remediation of the event's group. If the existing `GPUReset` does not match, fault-remediation keeps it and retries the health event with backoff. It increments `fault_remediation_processing_errors_total` with `error_type="cr_target_mismatch"`. If fault-remediation cannot read the existing CR, it retries the event in the same way and counts `error_type="cr_target_unverified"`.
-
-While the health event waits, fault-remediation writes no `FaultRemediated` status and no `remediation-failed` label, and the node keeps the `remediating` label. fault-remediation gives back the attempt that it counted, so the wait does not use an attempt of [`maxRemediationAttempts`](#maximum-remediation-attempts). In rare cases the node update that gives the attempt back fails, and the attempt stays counted.
-
-The retries continue while the quarantine holds the event and the existing CR stays. The Janitor can delete the existing `GPUReset` when its TTL expires (see [TTL-based CR cleanup](janitor.md#ttl-based-cr-cleanup)). The Janitor does not delete a CR with the `nvsentinel.nvidia.com/preserve: "true"` annotation. If the Janitor does not delete the CR, delete it yourself after it finishes.
+A CR that an earlier version created keeps its name. fault-remediation records the name of each CR on the node, so it finds such a CR after the upgrade and does not create a second one for the same request. If the node has no record of the CR, for example because the node update failed before the upgrade, fault-remediation reuses a CR that has the name that the template renders, with no hash.
 
 For a partial GPU drain, set `impactedEntityScope` to `GPU_UUID`. node-drainer uses the same selection rule for `GPU_UUID`, so the drain and the reset target the same GPU.
 
@@ -272,6 +272,7 @@ maintenance:
 1. **Unique Names**: Use `.NodeName` and `.HealthEventID` in the CR name to make the name unique
 2. **Owner Reference**: The module automatically adds the Node as the owner, for automatic cleanup
 3. **Action Codes**: Use conditional logic on `.RecommendedAction` for different repair types
+4. **Names in Kubernetes mode**: In [Kubernetes mode](./kubernetes-mode.md), the template must render `metadata.name`, and the name must not use `.TraceID` or `.SpanID`. fault-remediation refuses a template with only `generateName`, and it sets `remediation-failed`
 
 ## Maximum Remediation Attempts
 
@@ -302,6 +303,8 @@ After validation releases the node, the count for the next fault also starts fro
 After the cap, the health monitors can send more health events for the same fault. Fault-remediation closes each of these health events before the log collector starts. Thus, a capped node gets no more log-collector Jobs.
 
 If an unattended loop is worse than an unremediated node in your cluster, set a cap. With `0`, fault-remediation never sets `remediation-failed` because of a loop. Thus, an operator who watches only that state does not see the loop. If an operator detects remediation loops by other means, you can keep the value at `0`. Otherwise, set a cap.
+
+In [Kubernetes mode](./kubernetes-mode.md), a quarantine session keeps at most 256 remediation records. When the list is full, fault-remediation sets `remediation-failed`, also with `0`.
 
 ## Rule Sets
 

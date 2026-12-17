@@ -1,0 +1,480 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Kubernetes mode (global.datastore.provider "kubernetes"): the NodeHealth rules of each role, the store connector
+# keys, the default of the standing limit, the TTL controller and the restart annotation. Each rule list is exactly
+# the rules of the envtest that runs the component with only those rules. Cases with provider "postgresql", and with
+# the bundled MongoDB and no global.datastore, show that a database install gets none of these.
+suite: Kubernetes mode
+release:
+  name: nvsentinel
+  namespace: nvsentinel
+templates:
+  - templates/clusterrole.yaml
+  - templates/platform-connector-deployment-serviceaccount.yaml
+  - templates/configmap.yaml
+  - templates/platform-connector-deployment-configmap.yaml
+  - templates/ttl-controller.yaml
+  - templates/configmap-datastore.yaml
+  - templates/job-external-mongodb-setup.yaml
+  - templates/certmanager-postgresql.yaml
+  - charts/fault-quarantine/templates/clusterrole.yaml
+  - charts/fault-quarantine/templates/deployment.yaml
+  - charts/fault-quarantine/templates/configmap.yaml
+  - charts/node-drainer/templates/clusterrole.yaml
+  - charts/node-drainer/templates/deployment.yaml
+  - charts/node-drainer/templates/configmap.yaml
+  - charts/fault-remediation/templates/clusterrole.yaml
+  - charts/fault-remediation/templates/deployment.yaml
+  - charts/fault-remediation/templates/configmap.yaml
+set:
+  global.datastore.provider: kubernetes
+  global.k8sdatastoreCrds.enabled: true
+  global.faultQuarantine.enabled: true
+  global.nodeDrainer.enabled: true
+  global.faultRemediation.enabled: true
+  platformConnector.deployment.enabled: true
+tests:
+  - it: grants the DaemonSet connector exactly its rules
+    template: templates/clusterrole.yaml
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: [nodes]
+              verbs: [get, list]
+            - apiGroups: [""]
+              resources: [nodes/status]
+              verbs: [get, patch, update, list]
+            - apiGroups: [""]
+              resources: [events]
+              verbs: [create, get, update, list]
+            - apiGroups: [""]
+              resources: [pods]
+              verbs: [get, list, watch]
+            - apiGroups: [authentication.k8s.io]
+              resources: [tokenreviews]
+              verbs: [create]
+            - &connectorWrite
+              apiGroups: [healthevents.dgxc.nvidia.com]
+              resources: [nodehealths]
+              verbs: [get, create, patch]
+            - &crdRead
+              apiGroups: [apiextensions.k8s.io]
+              resources: [customresourcedefinitions]
+              resourceNames: [nodehealths.healthevents.dgxc.nvidia.com]
+              verbs: [get]
+
+  - it: grants the deployment connector exactly its rules
+    template: templates/platform-connector-deployment-serviceaccount.yaml
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: [nodes]
+              verbs: [get]
+            - apiGroups: [""]
+              resources: [nodes/status]
+              verbs: [patch, update]
+            - apiGroups: [""]
+              resources: [events]
+              verbs: [create, get, update]
+            - apiGroups: [authentication.k8s.io]
+              resources: [tokenreviews]
+              verbs: [create]
+            - *connectorWrite
+            - *crdRead
+
+  - it: grants fault-quarantine exactly its rules
+    template: charts/fault-quarantine/templates/clusterrole.yaml
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: [nodes, nodes/status]
+              verbs: [get, patch, update, list, watch]
+            - apiGroups: [""]
+              resources: [configmaps]
+              verbs: [get, update, create]
+            - &consumerRead
+              apiGroups: [healthevents.dgxc.nvidia.com]
+              resources: [nodehealths]
+              verbs: [get, list, watch]
+            - &consumerStatus
+              apiGroups: [healthevents.dgxc.nvidia.com]
+              resources: [nodehealths/status]
+              verbs: [patch]
+            - *crdRead
+
+  - it: grants node-drainer exactly its rules
+    template: charts/node-drainer/templates/clusterrole.yaml
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: [pods]
+              verbs: [list, delete, watch]
+            - apiGroups: [""]
+              resources: [pods/eviction]
+              verbs: [create]
+            - apiGroups: [""]
+              resources: [namespaces]
+              verbs: [list]
+            - apiGroups: [""]
+              resources: [nodes]
+              verbs: [get, list, patch, update, watch]
+            - apiGroups: [""]
+              resources: [events]
+              verbs: [create, patch]
+            - apiGroups: [""]
+              resources: [configmaps]
+              verbs: [get, update, create]
+            - apiGroups: [resource.k8s.io]
+              resources: [resourceclaims]
+              verbs: [get, list, watch]
+            - *consumerRead
+            - *consumerStatus
+            - *crdRead
+
+  - it: grants fault-remediation exactly its rules
+    template: charts/fault-remediation/templates/clusterrole.yaml
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [janitor.dgxc.nvidia.com]
+              resources: [rebootnodes, terminatenodes]
+              verbs: [get, list, create, update, patch]
+            - apiGroups: [coordination.k8s.io]
+              resources: [leases]
+              verbs: [get, create, update, patch]
+            - apiGroups: [""]
+              resources: [nodes]
+              verbs: [get, list, update, patch, watch]
+            - apiGroups: [""]
+              resources: [events]
+              verbs: [create, patch]
+            - apiGroups: [""]
+              resources: [configmaps]
+              verbs: [get, update, create]
+            - apiGroups: [batch]
+              resources: [jobs]
+              verbs: [create, delete, update, get, list, watch]
+            - *consumerRead
+            - *consumerStatus
+            - *crdRead
+
+  - it: grants the TTL controller exactly its rules
+    template: templates/ttl-controller.yaml
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [healthevents.dgxc.nvidia.com]
+              resources: [nodehealths]
+              verbs: [get, list, watch, delete]
+            - apiGroups: [""]
+              resources: [nodes]
+              verbs: [get]
+
+  - it: binds the TTL pod to its ServiceAccount and its role
+    template: templates/ttl-controller.yaml
+    asserts:
+      - equal:
+          path: metadata.name
+          value: nvsentinel-ttl-controller
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: nvsentinel-ttl-controller
+        documentIndex: 1
+      - equal:
+          path: roleRef
+          value:
+            apiGroup: rbac.authorization.k8s.io
+            kind: ClusterRole
+            name: nvsentinel-ttl-controller
+        documentIndex: 2
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: nvsentinel-ttl-controller
+              namespace: nvsentinel
+        documentIndex: 2
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: nvsentinel-ttl-controller
+        documentIndex: 3
+
+  # The consumer roles must have no rule of the NodeHealth API group, so this case also fails on one rule outside the
+  # Kubernetes mode block. Other suites pin all rules of the two connector roles with the default values.
+  - it: grants no NodeHealth rule with a database
+    set:
+      global.datastore.provider: postgresql
+    asserts:
+      - notContains:
+          path: rules
+          content: *crdRead
+        template: templates/clusterrole.yaml
+      - notContains:
+          path: rules
+          content: *crdRead
+        template: templates/platform-connector-deployment-serviceaccount.yaml
+        documentIndex: 1
+      - notContains:
+          path: rules
+          content: *crdRead
+        template: charts/fault-quarantine/templates/clusterrole.yaml
+      - notContains:
+          path: rules
+          content: *crdRead
+        template: charts/node-drainer/templates/clusterrole.yaml
+      - notContains:
+          path: rules
+          content: *crdRead
+        template: charts/fault-remediation/templates/clusterrole.yaml
+      - notContains:
+          path: rules
+          content: &nodeHealthGroup
+            apiGroups: [healthevents.dgxc.nvidia.com]
+          any: true
+        template: charts/fault-quarantine/templates/clusterrole.yaml
+      - notContains:
+          path: rules
+          content: *nodeHealthGroup
+          any: true
+        template: charts/node-drainer/templates/clusterrole.yaml
+      - notContains:
+          path: rules
+          content: *nodeHealthGroup
+          any: true
+        template: charts/fault-remediation/templates/clusterrole.yaml
+
+  # The most common database install: the bundled MongoDB, with no global.datastore.
+  - it: renders nothing of Kubernetes mode with the bundled MongoDB
+    set:
+      global.datastore: null
+      global.mongodbStore.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/ttl-controller.yaml
+      - notMatchRegex:
+          path: data["config.json"]
+          pattern: KubernetesStore
+        template: templates/configmap.yaml
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '(?m)^ *maxCordonedPercentage = 0$'
+        template: charts/fault-quarantine/templates/configmap.yaml
+      - notContains:
+          path: rules
+          content: *crdRead
+        template: charts/fault-quarantine/templates/clusterrole.yaml
+      - notContains:
+          path: rules
+          content: *crdRead
+        template: charts/node-drainer/templates/clusterrole.yaml
+      - notContains:
+          path: rules
+          content: *crdRead
+        template: charts/fault-remediation/templates/clusterrole.yaml
+      - notExists:
+          path: spec.template.metadata.annotations["nvsentinel.dgxc.nvidia.com/datastore-provider"]
+        template: charts/fault-quarantine/templates/deployment.yaml
+      - notExists:
+          path: spec.template.metadata.annotations["nvsentinel.dgxc.nvidia.com/datastore-provider"]
+        template: charts/node-drainer/templates/deployment.yaml
+      - notExists:
+          path: spec.template.metadata.annotations["nvsentinel.dgxc.nvidia.com/datastore-provider"]
+        template: charts/fault-remediation/templates/deployment.yaml
+
+  - it: turns on the store connector of Kubernetes mode in both roles
+    asserts:
+      - matchRegex:
+          path: data["config.json"]
+          pattern: '"enableKubernetesStorePlatformConnector": "true"\s*,"KubernetesStoreCopyIdleTime": "10m"'
+        template: templates/configmap.yaml
+      - matchRegex:
+          path: data["config.json"]
+          pattern: '"enableKubernetesStorePlatformConnector": "true"\s*,"KubernetesStoreCopyIdleTime": "10m"'
+        template: templates/platform-connector-deployment-configmap.yaml
+
+  - it: passes copyIdleTime
+    template: templates/configmap.yaml
+    set:
+      global.datastore.kubernetes.copyIdleTime: 90s
+    asserts:
+      - matchRegex:
+          path: data["config.json"]
+          pattern: '"KubernetesStoreCopyIdleTime": "90s"'
+
+  - it: renders no store key of Kubernetes mode with a database
+    set:
+      global.datastore.provider: postgresql
+    asserts:
+      - notMatchRegex:
+          path: data["config.json"]
+          pattern: KubernetesStore
+        template: templates/configmap.yaml
+      - notMatchRegex:
+          path: data["config.json"]
+          pattern: KubernetesStore
+        template: templates/platform-connector-deployment-configmap.yaml
+
+  - it: defaults the standing limit to 10
+    template: charts/fault-quarantine/templates/configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '(?m)^ *maxCordonedPercentage = 10$'
+
+  - it: keeps a 0 that the user sets
+    template: charts/fault-quarantine/templates/configmap.yaml
+    set:
+      fault-quarantine.circuitBreaker.maxCordonedPercentage: 0
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '(?m)^ *maxCordonedPercentage = 0$'
+
+  - it: keeps 25 that the user sets
+    template: charts/fault-quarantine/templates/configmap.yaml
+    set:
+      fault-quarantine.circuitBreaker.maxCordonedPercentage: 25
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '(?m)^ *maxCordonedPercentage = 25$'
+
+  - it: keeps 0 with a database
+    template: charts/fault-quarantine/templates/configmap.yaml
+    set:
+      global.datastore.provider: postgresql
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '(?m)^ *maxCordonedPercentage = 0$'
+
+  - it: runs the TTL controller with janitor off
+    template: templates/ttl-controller.yaml
+    documentIndex: 3
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --mode=ttl-controller
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --nodehealth-idle-time=60m
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app.kubernetes.io/name: nvsentinel-ttl-controller
+            app.kubernetes.io/instance: nvsentinel
+      - notExists:
+          path: spec.template.metadata.labels["app.kubernetes.io/component"]
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/nvidia/nvsentinel/janitor:main
+      - equal:
+          path: spec.strategy.type
+          value: Recreate
+      - equal:
+          path: spec.replicas
+          value: 1
+
+  - it: passes objectIdleTime and the janitor values
+    template: templates/ttl-controller.yaml
+    documentIndex: 3
+    set:
+      global.datastore.kubernetes.objectIdleTime: 2h
+      janitor:
+        image:
+          repository: registry.example.com/janitor
+          tag: v1.2.3
+        imagePullSecrets:
+          - name: regcred
+        resources:
+          requests:
+            cpu: 10m
+            memory: 64Mi
+        logLevel: debug
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --nodehealth-idle-time=2h
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: registry.example.com/janitor:v1.2.3
+      - equal:
+          path: spec.template.spec.imagePullSecrets
+          value:
+            - name: regcred
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: LOG_LEVEL
+            value: debug
+
+  - it: renders no TTL controller with a database
+    template: templates/ttl-controller.yaml
+    set:
+      global.datastore.provider: postgresql
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: restarts the consumers at a switch
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["nvsentinel.dgxc.nvidia.com/datastore-provider"]
+          value: kubernetes
+        template: charts/fault-quarantine/templates/deployment.yaml
+      - equal:
+          path: spec.template.metadata.annotations["nvsentinel.dgxc.nvidia.com/datastore-provider"]
+          value: kubernetes
+        template: charts/node-drainer/templates/deployment.yaml
+      - equal:
+          path: spec.template.metadata.annotations["nvsentinel.dgxc.nvidia.com/datastore-provider"]
+          value: kubernetes
+        template: charts/fault-remediation/templates/deployment.yaml
+
+  # With clusterType standalone, a PostgreSQL provider renders the PostgreSQL certificates.
+  - it: gives the modules the kubernetes provider and no database
+    set:
+      global.clusterType: standalone
+    asserts:
+      - equal:
+          path: data.DATASTORE_PROVIDER
+          value: kubernetes
+        template: templates/configmap-datastore.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/job-external-mongodb-setup.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/certmanager-postgresql.yaml

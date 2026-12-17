@@ -46,6 +46,8 @@ platformConnector:
 
 Authentication still needs `create` on `tokenreviews`. The Metadata Augmentor needs `get` on `nodes`. The node-local role keeps its read permissions for node and pod discovery. Other components, including labeler, nvidia-labeler, metadata-collector and the enabled action controllers, have separate permissions. A disabled Kubernetes sink does not make the whole installation read-only. It also does not remove host access.
 
+In [Kubernetes mode](./kubernetes-mode.md#permissions), both ClusterRoles also get `get`, `create` and `patch` on `nodehealths`, and `get` on the NodeHealth CRD. They give no access to `nodehealths/status`, and no `list` or `watch` on `nodehealths`.
+
 ## Event Processing Pipeline
 
 Configures the event processing pipeline. This pipeline processes health events before platform-connectors stores them and propagates them to Kubernetes. Transformers change the health events in order, before the fan-out to the connectors.
@@ -67,6 +69,7 @@ platformConnector:
     includeChecks:
       - SysLogsXIDError
       - SysLogsSXIDError
+      - NVHVXIDError
 
   transformers:
     MetadataAugmentor:
@@ -212,11 +215,19 @@ CEL expressions can use the `event` object, which has these fields:
 | `event.recommendedAction` | string | Recommended remediation action |
 | `event.customRecommendedAction` | string | Custom action name, as sent. Also check `event.recommendedAction == 'CUSTOM'`, because a health event with a built-in action can also carry a name |
 | `event.metadata` | map | Node metadata from MetadataAugmentor |
+| `event.generatedTimestamp` | timestamp | Time when the health monitor generated the health event |
+| `event.processingStrategy` | string | Processing strategy, the enum name such as `EXECUTE_REMEDIATION` or `UNSPECIFIED` |
 
 **Entity fields:** Each entity in `entitiesImpacted` has:
 
 - `entityType` - Type of entity (for example, "GPU" or "NIC")
 - `entityValue` - Entity identifier (for example, a GPU UUID or a PCI address)
+
+You can also use these functions on `event`:
+
+- `event.entities('GPU_UUID')` returns the values of all entities of a type, in event order, or an empty list.
+- `event.entity('NVLINK')` returns the value of the first entity of a type, or `null`.
+- `sets.intersects(list1, list2)` is true when the lists have a value in common.
 
 ### Examples
 
@@ -253,10 +264,12 @@ fault-remediation must have an entry for the action name in `maintenance.actions
 Downgrades repeated unhealthy health events within a burst window to `STORE_AND_ANALYSE`. The downgraded health events still reach the datastore, so deduplication does not reduce the datastore writes. For these health events, platform-connectors creates no node conditions and no Kubernetes Events. The deduplicator derives the dedup key from:
 
 ```text
-(nodeName, checkName, canonical entitiesImpacted, canonical errorCode, processingStrategy, isHealthy)
+(nodeName, checkName, canonical entitiesImpacted, canonical errorCode, processingStrategy, isHealthy, recommendedAction, customRecommendedAction)
 ```
 
-`message`, `pid`, timestamps, and other fields outside the key do not distinguish health events. If a producer needs those fields to create distinct faults, it must include them in `entitiesImpacted` or `errorCode`. The key includes `processingStrategy`, so that a `STORE_ONLY` observation cannot suppress a later `EXECUTE_REMEDIATION` health event for the same fault identity.
+`customRecommendedAction` is part of the key only when `recommendedAction` is `CUSTOM`.
+
+`message`, `pid`, timestamps, and other fields outside the key do not distinguish health events. If a producer needs those fields to create distinct faults, it must include them in `entitiesImpacted` or `errorCode`. The key includes `processingStrategy`, so that a `STORE_ONLY` observation cannot suppress a later `EXECUTE_REMEDIATION` health event for the same fault identity. The key includes `recommendedAction`, so that a health event that asks for a different action, or for a different custom action, is not suppressed. A healthy event clears the matching entries regardless of both action fields.
 
 ```yaml
 platformConnector:
@@ -267,6 +280,7 @@ platformConnector:
     includeChecks:
       - SysLogsXIDError
       - SysLogsSXIDError
+      - NVHVXIDError
 ```
 
 ### Parameters
@@ -285,7 +299,7 @@ Go duration string that controls how often the in-memory tracker removes expired
 
 #### includeChecks
 
-List of `checkName` values that platform-connectors can deduplicate. Keep this list focused on high-volume repeated signal streams, such as `SysLogsXIDError` and `SysLogsSXIDError`. If the list has entries, every other check passes through unchanged. If the list is empty, platform-connectors can deduplicate every check.
+List of `checkName` values that platform-connectors can deduplicate. Keep this list focused on high-volume repeated signal streams, such as `SysLogsXIDError`, `SysLogsSXIDError` and `NVHVXIDError`. If the list has entries, every other check passes through unchanged. If the list is empty, platform-connectors can deduplicate every check.
 
 ### Healthy Event Behavior
 
@@ -396,6 +410,10 @@ The datastore can reject a health event for its content, for example a check nam
 At shutdown, the loops get up to 10 seconds to finish before the datastore client closes, and `retryWindow` does not extend this time. The store connector logs at Error each batch that it drops during a write. It logs the batches that are still in the queue when its loop stops as one Error line with their count. Shutdown does not wait for a connector that does not stop within 5 seconds after that. Shutdown then closes the connections and logs at Error the number of batches that the connector still holds.
 
 The deployment platform connector does not use this queue. It writes each batch one time per request, so the retries above, `mongodbStore.maxRetries` and `postgresqlStore.retryWindow` do not apply there.
+
+In [Kubernetes mode](./kubernetes-mode.md), the store connector writes NodeHealth objects in place of a datastore. The DaemonSet keeps a failed write until it used the `mongodbStore.maxRetries` retries and the `postgresqlStore.retryWindow` passed, as for PostgreSQL. A new fault that finds no room in a full NodeHealth object gets only the retries. When the DaemonSet drops a batch, it logs `Max retries exceeded before the batch was written to NodeHealth objects` at Error.
+
+In Kubernetes mode, `platform_connector_workqueue_retries_total_nodeHealth` counts each retry. `global.datastore.kubernetes.copyIdleTime` sets how long the store connector keeps its copy of the object of a node. See [Helm Values](./kubernetes-mode.md#helm-values).
 
 To rotate certificates without a restart of the pods, see [Client Certificate Rotation](./README.md#client-certificate-rotation).
 

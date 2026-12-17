@@ -1,6 +1,6 @@
 module github.com/nvidia/nvsentinel/janitor
 
-go 1.27.3
+go 1.27.5
 
 require (
 	github.com/go-logr/logr v1.4.4
@@ -9,6 +9,8 @@ require (
 	github.com/nvidia/nvsentinel/commons v0.0.0
 	github.com/nvidia/nvsentinel/data-models v0.0.0
 	github.com/nvidia/nvsentinel/fault-quarantine v0.0.0
+	github.com/nvidia/nvsentinel/fault-remediation v0.0.0
+	github.com/nvidia/nvsentinel/store-client v0.0.0
 	github.com/onsi/ginkgo/v2 v2.37.0
 	github.com/onsi/gomega v1.45.0
 	github.com/prometheus/client_golang v1.25.0
@@ -40,7 +42,6 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc // indirect
 	github.com/emicklei/go-restful/v3 v3.13.0 // indirect
-	github.com/evanphx/json-patch v5.6.0+incompatible // indirect
 	github.com/evanphx/json-patch/v5 v5.9.11 // indirect
 	github.com/felixge/httpsnoop v1.1.0 // indirect
 	github.com/fsnotify/fsnotify v1.10.1 // indirect
@@ -133,5 +134,7 @@ replace github.com/nvidia/nvsentinel/data-models => ../data-models
 replace github.com/nvidia/nvsentinel/commons => ../commons
 
 replace github.com/nvidia/nvsentinel/fault-quarantine => ../fault-quarantine
+
+replace github.com/nvidia/nvsentinel/fault-remediation => ../fault-remediation
 
 replace github.com/nvidia/nvsentinel/api => ../api

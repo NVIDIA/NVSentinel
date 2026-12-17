@@ -46,6 +46,7 @@ import (
 
 	cspv1alpha1 "github.com/nvidia/nvsentinel/api/gen/go/csp/v1alpha1"
 	"github.com/nvidia/nvsentinel/commons/pkg/auditlogger"
+	"github.com/nvidia/nvsentinel/commons/pkg/grpcauth"
 	"github.com/nvidia/nvsentinel/commons/pkg/logger"
 	"github.com/nvidia/nvsentinel/commons/pkg/server"
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
@@ -390,21 +391,56 @@ func buildServerOpts(
 	}
 
 	if audiences := os.Getenv("AUTH_AUDIENCES"); audiences != "" {
-		parts := strings.Split(audiences, ",")
-		auds := make([]string, 0, len(parts))
-
-		for _, a := range parts {
-			if trimmed := strings.TrimSpace(a); trimmed != "" {
-				auds = append(auds, trimmed)
-			}
+		interceptor, err := buildAuthInterceptor(k8sClient, audiences, os.Getenv("AUTH_ALLOWED_SERVICE_ACCOUNTS"))
+		if err != nil {
+			return nil, nil, err
 		}
 
-		serverOpts = append(serverOpts,
-			grpc.UnaryInterceptor(
-				auth.TokenReviewInterceptor(k8sClient, auds)))
-
-		slog.Info("gRPC TokenReview auth enabled", "audiences", auds)
+		serverOpts = append(serverOpts, grpc.UnaryInterceptor(interceptor))
 	}
 
 	return serverOpts, certWatcher, nil
+}
+
+// splitList splits a comma-separated list, dropping blank entries.
+func splitList(list string) []string {
+	var items []string
+
+	for _, item := range strings.Split(list, ",") {
+		if trimmed := strings.TrimSpace(item); trimmed != "" {
+			items = append(items, trimmed)
+		}
+	}
+
+	return items
+}
+
+// buildAuthInterceptor builds the caller authentication and authorization
+// interceptor. A valid token for the audience is not enough on its own, since
+// any pod can project a token for any audience, so the allowed ServiceAccounts
+// are required too: with none configured it refuses to build and the process
+// does not start.
+func buildAuthInterceptor(
+	k8sClient kubernetes.Interface, audiences, allowedServiceAccounts string,
+) (grpc.UnaryServerInterceptor, error) {
+	auds := splitList(audiences)
+	if len(auds) != 1 {
+		return nil, fmt.Errorf("AUTH_AUDIENCES must name exactly one audience, got %d", len(auds))
+	}
+
+	validator, err := grpcauth.NewValidator(k8sClient, auds[0])
+	if err != nil {
+		return nil, fmt.Errorf("failed to create token validator: %w", err)
+	}
+
+	allowed := splitList(allowedServiceAccounts)
+
+	interceptor, err := auth.NewInterceptor(auth.Config{Validator: validator, AllowedServiceAccounts: allowed})
+	if err != nil {
+		return nil, fmt.Errorf("AUTH_ALLOWED_SERVICE_ACCOUNTS: %w", err)
+	}
+
+	slog.Info("gRPC TokenReview auth enabled", "audience", auds[0], "allowedServiceAccounts", allowed)
+
+	return interceptor, nil
 }

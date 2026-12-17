@@ -24,9 +24,9 @@ IS_GO_MODULE := 1
 TEST_EXTRA_FLAGS := -timeout 75m -count 1 -failfast
 
 # Database-aware test tags:
-# - USE_POSTGRESQL=1: excludes mongodb-only tests (e.g., health_events_analyzer_test.go)
+# - USE_POSTGRESQL=1 or USE_KUBERNETES_DATASTORE=1: excludes mongodb-only tests (e.g., health_events_analyzer_test.go)
 # - Default (MongoDB): includes all tests
-ifeq ($(USE_POSTGRESQL),1)
+ifneq ($(filter 1,$(USE_POSTGRESQL) $(USE_KUBERNETES_DATASTORE)),)
     TEST_TAGS ?= amd64_group,arm64_group
 else
     TEST_TAGS ?= amd64_group,arm64_group,mongodb
@@ -95,5 +95,6 @@ help: ## Show help for available targets
 	@echo ""
 	@echo "Database-specific behavior:"
 	@echo "  USE_POSTGRESQL=1 make test  - Excludes MongoDB-only tests (health_events_analyzer)"
+	@echo "  USE_KUBERNETES_DATASTORE=1 make test - Excludes MongoDB-only tests (Kubernetes mode)"
 	@echo "  E2E_SHARD=<job> make test   - Runs only the job's tests in e2e-shards.yaml"
 	@echo "  make test                   - Includes all tests (default, for MongoDB)"

@@ -1129,7 +1129,6 @@ The key question: **"Will the workload fail because of this?"**
 | `link_downed`                     | Delta > 0 (runtime) | **RecommendedAction_REPLACE_VM** |
 | `excessive_buffer_overrun_errors` | > 0 (any)           | **RecommendedAction_REPLACE_VM** |
 | `local_link_integrity_errors`     | > 0 (any)           | **RecommendedAction_REPLACE_VM** |
-| `rnr_nak_retry_err`               | > 0 (any)           | **RecommendedAction_REPLACE_VM** |
 
 ### Driver/Firmware Logs
 

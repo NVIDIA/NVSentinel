@@ -35,7 +35,6 @@ import (
 	metrics "github.com/nvidia/nvsentinel/commons/pkg/metrics"
 	"github.com/nvidia/nvsentinel/commons/pkg/server"
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
-	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/informer"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/initializer"
 )
 
@@ -80,7 +79,7 @@ func main() {
 
 func run() error {
 	metricsPort, databaseClientCertMountPath, kubeconfigPath, dryRun, circuitBreakerEnabled,
-		tomlConfigPath, gpuNodeLabelKey, gpuNodeLabelValue, rateLimits := parseFlags()
+		tomlConfigPath, managedNodeLabelKey, managedNodeLabelValue, rateLimits := parseFlags()
 
 	ff := metrics.NewRegistry("fault-quarantine")
 	ff.Set("dry_run", *dryRun)
@@ -109,8 +108,8 @@ func run() error {
 		TomlConfigPath:              *tomlConfigPath,
 		DryRun:                      *dryRun,
 		CircuitBreakerEnabled:       *circuitBreakerEnabled,
-		GPUNodeLabelKey:             *gpuNodeLabelKey,
-		GPUNodeLabelValue:           *gpuNodeLabelValue,
+		ManagedNodeLabelKey:         *managedNodeLabelKey,
+		ManagedNodeLabelValue:       *managedNodeLabelValue,
 		KubernetesClientRateLimits:  *rateLimits,
 	}
 
@@ -144,18 +143,22 @@ func run() error {
 	return g.Wait()
 }
 
+const (
+	managedNodeLabelFlag = "managed-node-label"
+	// gpuNodeLabelFlag is the deprecated name of managedNodeLabelFlag.
+	gpuNodeLabelFlag = "gpu-node-label"
+)
+
 func parseFlags() (
 	metricsPort *string,
 	databaseClientCertMountPath string,
 	kubeconfigPath *string,
 	dryRun, circuitBreakerEnabled *bool,
 	tomlConfigPath *string,
-	gpuNodeLabelKey *string,
-	gpuNodeLabelValue *string,
+	managedNodeLabelKey *string,
+	managedNodeLabelValue *string,
 	rateLimits *kubeclient.RateLimitConfig,
 ) {
-	const defaultGPUNodeLabel = informer.GPUNodeLabel + "=" + informer.GPUNodeLabelValue
-
 	metricsPort = flag.String("metrics-port", "2112", "port to expose Prometheus metrics on")
 
 	// Register database certificate flags using common package
@@ -171,25 +174,52 @@ func parseFlags() (
 	circuitBreakerEnabled = flag.Bool("circuit-breaker-enabled", true,
 		"enable or disable fault quarantine circuit breaker")
 
-	gpuNodeLabel := flag.String("gpu-node-label", defaultGPUNodeLabel,
-		"Label selector (key=value) identifying GPU nodes. Only matching nodes are watched "+
-			"by the NodeInformer and counted by the circuit breaker. "+
+	managedNodeLabel := flag.String(managedNodeLabelFlag, "",
+		"Required. Label (key=value) that selects the nodes the circuit breaker counts. "+
 			"Example: nvidia.com/gpu.present=true")
+	gpuNodeLabel := flag.String(gpuNodeLabelFlag, "",
+		"Deprecated: use --"+managedNodeLabelFlag+". If both are set, --"+managedNodeLabelFlag+" is used.")
 	rateLimits = kubeclient.RegisterRateLimitFlags()
 
 	flag.Parse()
 
-	key, value, ok := strings.Cut(*gpuNodeLabel, "=")
+	set := map[string]bool{}
+
+	flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
+
+	flagName, label := resolveManagedNodeLabel(*managedNodeLabel, set[managedNodeLabelFlag],
+		*gpuNodeLabel, set[gpuNodeLabelFlag])
+
+	key, value, ok := strings.Cut(label, "=")
 	if !ok || key == "" {
-		slog.Error("--gpu-node-label must be in key=value format", "got", *gpuNodeLabel)
+		slog.Error("--"+flagName+" must be set, in key=value format", "got", label)
 		os.Exit(1)
 	}
 
-	gpuNodeLabelKey = &key
-	gpuNodeLabelValue = &value
+	managedNodeLabelKey = &key
+	managedNodeLabelValue = &value
 
 	// Resolve the certificate path using common logic
 	databaseClientCertMountPath = certConfig.ResolveCertPath()
 
 	return
+}
+
+// resolveManagedNodeLabel returns the name of the flag that sets the managed node label, and
+// the label. --managed-node-label wins over the deprecated --gpu-node-label, which is used
+// only when it is the one set.
+func resolveManagedNodeLabel(managed string, managedSet bool, gpu string, gpuSet bool) (string, string) {
+	switch {
+	case gpuSet && managedSet:
+		slog.Warn("--"+gpuNodeLabelFlag+" is deprecated and ignored because --"+managedNodeLabelFlag+" is set",
+			"managedNodeLabel", managed, "gpuNodeLabel", gpu)
+
+		return managedNodeLabelFlag, managed
+	case gpuSet:
+		slog.Warn("--"+gpuNodeLabelFlag+" is deprecated, use --"+managedNodeLabelFlag, "gpuNodeLabel", gpu)
+
+		return gpuNodeLabelFlag, gpu
+	default:
+		return managedNodeLabelFlag, managed
+	}
 }

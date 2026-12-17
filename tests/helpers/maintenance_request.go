@@ -69,8 +69,9 @@ const (
 // the event stops at quarantine instead of pulling a reboot template into an
 // E2E run. startTime is left unset, which the webhook reads as "now"; any value
 // it accepts must be in the future, and a future timestamp would race the test.
+// isFatal is the isFatal field of the health event.
 func CreateMaintenanceRequest(
-	ctx context.Context, c klient.Client, crName, nodeName, checkName string,
+	ctx context.Context, c klient.Client, crName, nodeName, checkName string, isFatal bool,
 ) (*unstructured.Unstructured, error) {
 	mr := &unstructured.Unstructured{}
 	mr.SetGroupVersionKind(MaintenanceRequestGVK)
@@ -83,7 +84,7 @@ func CreateMaintenanceRequest(
 		"checkName":         checkName,
 		"nodeName":          nodeName,
 		"isHealthy":         false,
-		"isFatal":           false,
+		"isFatal":           isFatal,
 		"recommendedAction": "NONE",
 		fieldMessageKey:     fmt.Sprintf("e2e maintenance request for node %s", nodeName),
 	}
