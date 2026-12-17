@@ -59,6 +59,7 @@ jobs:
         component:
           - gpu-health-monitor-dcgm4
           - syslog-health-monitor
+          - nvhv-health-monitor
           - log-collector
           - file-server-cleanup
           - preflight-dcgm-diag
@@ -73,6 +74,8 @@ jobs:
             make_command: 'make -C health-monitors/gpu-health-monitor docker-build-dcgm4'
           - component: syslog-health-monitor
             make_command: 'make -C health-monitors/syslog-health-monitor docker-build'
+          - component: nvhv-health-monitor
+            make_command: 'make -C health-monitors/nvhv-health-monitor docker-build'
           # Log Collection (Docker-based)
           - component: log-collector
             make_command: 'make -C log-collector docker-build-log-collector'
@@ -157,8 +160,6 @@ jobs:
           - module: health-monitors/nvcre-certification-monitor
             path: .
           - module: health-monitors/nic-health-monitor
-            path: .
-          - module: health-monitors/nvhv-health-monitor
             path: .
           - module: health-monitors/slurm-drain-monitor
             path: .

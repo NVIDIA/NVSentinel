@@ -204,7 +204,7 @@ This table summarises each flag, the XID or event type that it covers, and the r
 | Flag | Rule | Recommended Action | Description |
 |------|------|--------------------|-------------|
 | `enableMultipleRemediationsRule` | MultipleRemediations | `CONTACT_SUPPORT` | 5 or more remediations on the same node within 7 days |
-| `enableRepeatedXIDErrorOnSameGPURule` | RepeatedXIDErrorOnSameGPU | `CONTACT_SUPPORT` | Any XID whose immediate action in the Xid catalogue is not `IGNORE` or `RESTART_APP` (and not 45), plus the retirement failures 157 and 161. Five or more times within 24 hours on the same GPU (burst window 3 min, sticky XID window 3 h) |
+| `enableRepeatedXIDErrorOnSameGPURule` | RepeatedXIDErrorOnSameGPU | `CONTACT_SUPPORT` | Any XID whose immediate action in the Xid catalogue is not `IGNORE` or `RESTART_APP` (and not 45), plus the retirement failures 157 and 161. Five or more times within 24 hours on the same GPU (burst window 3 min, sticky XID window 3 h). A burst that a sticky XID keeps open past the burst window counts once per 3 h from its first event |
 | `enableRepeatedXID31OnSameGPURule` | RepeatedXID31OnSameGPU | `RUN_DCGMEUD` | XID 31 two or more times on the same GPU within 24 hours |
 | `enableRepeatedXID31OnDifferentGPURule` | RepeatedXID31OnDifferentGPU | `NONE` | XID 31 on two or more different GPUs within 24 hours |
 | `enableRepeatedXID13OnSameGPCAndTPCRule` | RepeatedXID13OnSameGPCAndTPC | `RUN_DCGMEUD` | XID 13 two or more times on the same GPC and TPC within 24 hours |

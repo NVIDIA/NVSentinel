@@ -121,6 +121,8 @@ kubectl rollout status deploy fault-quarantine -n nvsentinel
 
 Use `cursor: CREATE` only when you deliberately abandon the backlog, for example because its health events are wrong. Fault quarantine discards the health events that accumulated while the breaker was tripped, and starts from the latest. Faults that started during the trip, and are still present, are never quarantined, because health monitors do not report them again. Before the reset, find the nodes that still have a fault (for example, from their node conditions), and cordon them yourself. Otherwise workloads keep landing on them.
 
+In [Kubernetes mode](../kubernetes-mode.md), `CREATE` asks for the next report of each open fault on each node that fault quarantine does not quarantine. Such a fault counts only after its monitor reports it again.
+
 A manual cordon only stops new scheduling. NVSentinel does not quarantine or remediate the node until its fault is reported again. For a fault from the Kubernetes object monitor, a restart of the monitor alone does not report it again: the monitor keeps the match in the `nvsentinel.nvidia.com/k8s-object-monitor-policy-matches` node annotation, and on startup it checks saved matches only for recovery. After the reset, remove that match's key from the annotation's JSON map (keep the other keys), then restart the monitor. It then reports the fault again.
 
 ```bash

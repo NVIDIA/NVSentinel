@@ -17,6 +17,9 @@
 // auto-delete maintenance CRs (RebootNode, GPUReset, TerminateNode,
 // ExternalRemediationRequest) once they are past their TTL.
 //
+// nodehealth.go deletes the idle NodeHealth objects of Kubernetes mode, with an idle time in memory in place of
+// annotations.
+//
 // See docs/designs/037-janitor-cr-ttl-cleanup.md for the design rationale.
 package ttl
 

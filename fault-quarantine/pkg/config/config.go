@@ -54,6 +54,9 @@ type CircuitBreaker struct {
 	// the lower one binds.
 	MaxCordonedPercentage int    `toml:"maxCordonedPercentage"`
 	Duration              string `toml:"duration"`
+	// StandingFloor is not a setting. In Kubernetes mode (ADR-067), fault-quarantine sets it to 2, so the standing
+	// limit that MaxCordonedPercentage gives is at least two nodes.
+	StandingFloor int `toml:"-"`
 }
 
 type Match struct {

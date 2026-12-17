@@ -557,20 +557,22 @@ func TestApplyHealthEvents_ClearMovesNextEntryUp_CopyMatchesStoredObject(t *test
 	}
 }
 
-func TestApplyHealthEvents_DetailEntities_ReplacedGPUClearsOldFault(t *testing.T) {
+// A fault from an event that did not list REG0 in detailEntities holds REG0 as an identity entity. A healthy event
+// that lists REG0 in detailEntities clears the fault with any REG0 value.
+func TestApplyHealthEvents_DetailEntities_HealthyEventClearsFaultWithOtherDetailValue(t *testing.T) {
 	node, _ := newNode(t)
 	w, _ := newTestWriter()
 
-	gpu := func(uuid string) eventOpt {
-		return entities(ent("GPU", "3"), ent("PCI", "0002:00:03"), ent("GPU_UUID", uuid))
+	xid74 := func(reg0 string) eventOpt {
+		return entities(ent("PCI", "0002:00:03"), ent("NVLINK", "2"), ent("REG0", reg0))
 	}
 
-	apply(t, w, 1, unhealthy(node, gpu("GPU-old")))
-	apply(t, w, 1, healthy(node, gpu("GPU-new")))
-	assert.Contains(t, faults(t, get(t, node)), "48", "without detailEntities, another UUID clears nothing")
+	apply(t, w, 1, unhealthy(node, codes("74"), xid74("0x1")))
+	apply(t, w, 1, healthy(node, codes("74"), xid74("0x9")))
+	assert.Contains(t, faults(t, get(t, node)), "74", "without detailEntities, another REG0 value clears nothing")
 
-	apply(t, w, 1, healthy(node, gpu("GPU-new"), metadata("detailEntities", "GPU_UUID")))
-	assert.Empty(t, get(t, node).Spec.Checks, "with detailEntities, the healthy event clears the old GPU")
+	apply(t, w, 1, healthy(node, codes("74"), xid74("0x9"), metadata("detailEntities", "REG0")))
+	assert.Empty(t, get(t, node).Spec.Checks, "with detailEntities, the REG0 value does not count")
 }
 
 func TestApplyHealthEvents_DetailEntities_OneDeviceForEachIdentity(t *testing.T) {

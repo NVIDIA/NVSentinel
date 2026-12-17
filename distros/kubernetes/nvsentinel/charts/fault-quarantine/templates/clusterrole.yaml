@@ -45,3 +45,29 @@ rules:
   verbs:
   - create
 {{- end }}
+{{- if eq ((((.Values.global).datastore).provider) | default "") "kubernetes" }}
+# Kubernetes mode: the module watches NodeHealth objects, reads one live before a decision, and writes only status.
+# It reads the NodeHealth CRD at start to check the fields of its section. It never writes spec.
+- apiGroups:
+  - healthevents.dgxc.nvidia.com
+  resources:
+  - nodehealths
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - healthevents.dgxc.nvidia.com
+  resources:
+  - nodehealths/status
+  verbs:
+  - patch
+- apiGroups:
+  - apiextensions.k8s.io
+  resources:
+  - customresourcedefinitions
+  resourceNames:
+  - nodehealths.healthevents.dgxc.nvidia.com
+  verbs:
+  - get
+{{- end }}

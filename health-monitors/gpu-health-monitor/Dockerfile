@@ -52,6 +52,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get install -y --no-install-recommends \
         apt-transport-https \
         ca-certificates \
+        libexpat1 \
         python3-venv && \
     python3 -m venv /opt/venv && \
     rm -rf /var/lib/apt/lists/*

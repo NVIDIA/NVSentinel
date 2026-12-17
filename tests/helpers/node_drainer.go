@@ -294,6 +294,16 @@ func NodeDrainerMetric(
 ) (float64, error) {
 	t.Helper()
 
+	return ComponentMetric(ctx, t, c, "node-drainer", name, labels)
+}
+
+// ComponentMetric adds the sample described by name and labels over every pod with the label
+// app.kubernetes.io/name=component, as NodeDrainerMetric does for node-drainer.
+func ComponentMetric(
+	ctx context.Context, t *testing.T, c *envconf.Config, component, name string, labels map[string]string,
+) (float64, error) {
+	t.Helper()
+
 	client, err := c.NewClient()
 	if err != nil {
 		return 0, fmt.Errorf("failed to create client: %w", err)
@@ -302,10 +312,10 @@ func NodeDrainerMetric(
 	pods := &v1.PodList{}
 
 	err = client.Resources(NVSentinelNamespace).List(ctx, pods, func(opts *metav1.ListOptions) {
-		opts.LabelSelector = "app.kubernetes.io/name=node-drainer"
+		opts.LabelSelector = "app.kubernetes.io/name=" + component
 	})
 	if err != nil {
-		return 0, fmt.Errorf("failed to list node-drainer pods: %w", err)
+		return 0, fmt.Errorf("failed to list %s pods: %w", component, err)
 	}
 
 	total := 0.0
@@ -327,7 +337,7 @@ func NodeDrainerMetric(
 	}
 
 	if scraped == 0 {
-		return 0, fmt.Errorf("no node-drainer replica exposes a metrics port")
+		return 0, fmt.Errorf("no %s replica exposes a metrics port", component)
 	}
 
 	return total, nil

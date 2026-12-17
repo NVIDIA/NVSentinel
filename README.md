@@ -172,6 +172,7 @@ graph LR
         ND["Node Drainer<br/>(Workload Eviction)"]
         FR["Fault Remediation<br/>(Trigger Node Maintenance)"]
         JAN["Janitor<br/>(Reset / Reboot)"]
+        JP["Janitor Provider<br/>(CSP Reboot / Terminate)"]
     end
 
     subgraph "Kubernetes Cluster"
@@ -187,22 +188,20 @@ graph LR
 
     PC -->|persist| STORE
     PC -->|update node conditions, events| K8S
-    STORE ~~~ FQ
-    STORE ~~~ ND
-    STORE ~~~ FR
-    STORE ~~~ JAN
+    STORE -->|watch changes, aggregate| HEA
 
-    FQ -->|reconcile changes| STORE
+    STORE <-->|watch changes, update status| FQ
     FQ -->|cordon| K8S
 
-    ND -->|reconcile changes| STORE
+    STORE <-->|watch changes, update status| ND
     ND -->|drain| K8S
 
-    FR -->|reconcile changes| STORE
+    STORE <-->|watch changes, update status| FR
     FR -->|create maintenance CRs| K8S
 
     JAN -.->|reconcile maintenance CRs| K8S
-    JAN -->|reboot / reset| K8S
+    JAN -->|GPU reset Job| K8S
+    JAN -->|gRPC reboot / terminate| JP
 ```
 
 

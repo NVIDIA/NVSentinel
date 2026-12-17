@@ -659,7 +659,8 @@ func TestJournalStateManagement(t *testing.T) {
 	assert.Equal(t, cursor, loadedCursor, "Loaded cursor should match saved cursor")
 }
 
-// TestBootIDChangeHandling tests boot ID change detection
+// TestBootIDChangeHandling tests boot ID change detection, and that the stop-channel check gets
+// the one healthy event the monitor sends for every enabled check after a reboot.
 func TestBootIDChangeHandling(t *testing.T) {
 	testStateFile := "/tmp/test-syslog-monitor-bootid.json"
 	defer os.Remove(testStateFile)
@@ -667,6 +668,10 @@ func TestBootIDChangeHandling(t *testing.T) {
 	check := CheckDefinition{
 		Name:        "bootCheck",
 		JournalPath: TEST_JOURNAL_PATH,
+	}
+	stopChannelCheck := CheckDefinition{
+		Name:        GPUStopChannelTimeoutCheck,
+		JournalPath: TEST_JOURNAL_PATH + "/" + GPUStopChannelTimeoutCheck,
 	}
 
 	mockJournal := &MockJournal{
@@ -679,18 +684,24 @@ func TestBootIDChangeHandling(t *testing.T) {
 
 	mockFactory := NewMockJournalFactory()
 	mockFactory.JournalsByPath[check.JournalPath] = mockJournal
+	mockFactory.JournalsByPath[stopChannelCheck.JournalPath] = &MockJournal{
+		Entries:         []MockJournalEntry{{Message: "entry1", Cursor: "cursor-1", BootID: "boot-2"}},
+		CurrentPosition: -1,
+		TestBootID:      "boot-2",
+	}
 
 	initialState := syslogMonitorState{
 		BootID:           "boot-1",
-		CheckLastCursors: map[string]string{"bootCheck": "old-cursor"},
+		CheckLastCursors: map[string]string{"bootCheck": "old-cursor", GPUStopChannelTimeoutCheck: "old-cursor"},
 	}
 	stateData, _ := json.Marshal(initialState)
 	_ = os.WriteFile(testStateFile, stateData, 0644)
 
+	client := &mockPlatformConnectorClient{}
 	sm, err := NewSyslogMonitorWithFactory(
 		TEST_NODE,
-		[]CheckDefinition{check},
-		&mockPlatformConnectorClient{},
+		[]CheckDefinition{check, stopChannelCheck},
+		client,
 		TEST_AGENT,
 		TEST_COMPONENT,
 		"60s",
@@ -710,6 +721,22 @@ func TestBootIDChangeHandling(t *testing.T) {
 	if exists {
 		assert.Empty(t, cursor, "Cursor should be cleared after boot ID change")
 	}
+
+	require.NotEqual(t, "boot-1", sm.currentBootID, "test prerequisite: kernel boot-id must be readable")
+	require.NoError(t, sm.FlushPostReboot(context.Background()))
+
+	var stopChannelHealthy []*pb.HealthEvent
+
+	for _, batch := range client.RecordedHealthEvents {
+		for _, event := range batch.GetEvents() {
+			if event.GetCheckName() == GPUStopChannelTimeoutCheck && event.GetIsHealthy() {
+				stopChannelHealthy = append(stopChannelHealthy, event)
+			}
+		}
+	}
+
+	require.Len(t, stopChannelHealthy, 1)
+	assert.Equal(t, pb.RecommendedAction_NONE, stopChannelHealthy[0].GetRecommendedAction())
 }
 
 // TestBootIDChange_StateNotPersistedWhenSendSkipped: when the
