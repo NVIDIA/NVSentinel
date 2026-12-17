@@ -127,6 +127,7 @@ func LoadFromMetadata(metadataPath string, reader sysfs.Reader, procNetRoutePath
 	}
 
 	c.populateGPUNUMASet(meta.GPUs)
+	c.mergeUnidentifiedGPUs(meta.UnidentifiedGPUs)
 
 	if len(c.gpuNUMASet) == 0 {
 		return nil, fmt.Errorf("gpu metadata at %s has no GPUs with valid NUMA nodes — "+
@@ -182,6 +183,38 @@ func NewOverrideClassifier(reader sysfs.Reader, procNetRoutePath ...string) *Cla
 		"(inclusion override active) — only explicitly pinned devices are monitored")
 
 	return c
+}
+
+// mergeUnidentifiedGPUs adds the GPUs that the metadata collector could not identify to the
+// classification inputs. They still host compute traffic, so their NUMA nodes join the GPU NUMA set
+// and their NIC levels join each NIC's levels. Without them, a NIC that is PIX to only such a GPU
+// would be classified as management and stop being monitored.
+func (c *Classifier) mergeUnidentifiedGPUs(gpus []model.UnidentifiedGPU) {
+	if len(gpus) == 0 {
+		return
+	}
+
+	merged := make(map[string][]string, len(c.topology))
+	for name, levels := range c.topology {
+		merged[name] = append([]string(nil), levels...)
+	}
+
+	for _, g := range gpus {
+		if g.NUMANode >= 0 {
+			c.gpuNUMASet[g.NUMANode] = struct{}{}
+		}
+
+		for name, level := range g.NICTopology {
+			// Only the levels that classification reads. Any other value, such as an empty cell from
+			// a truncated matrix, would clear allSYS and bypass the BlueField DPU exclusion.
+			switch level {
+			case LevelPIX, LevelPXB, LevelPHB, LevelNODE, LevelSYS:
+				merged[name] = append(merged[name], level)
+			}
+		}
+	}
+
+	c.topology = merged
 }
 
 // populateGPUNUMASet reads each GPU's NUMA node from the metadata file
@@ -430,10 +463,23 @@ func (c *Classifier) netIfaceToIBDevice(iface string) string {
 	return entries[0]
 }
 
+// unresolvedCardPrefix starts the card key of a device whose PCI address
+// could not be read. Device names are sysfs directory names, which cannot
+// contain "/", so this key never equals a device name. A card fault names
+// its card key as its NIC entity, and a port event names the device, so a
+// port event can never name the entity of a card fault.
+const unresolvedCardPrefix = "pci-unknown/"
+
+// UnresolvedCardDevice returns the device of a card key that PCICardOf gave
+// a device whose PCI address could not be read.
+func UnresolvedCardDevice(card string) (string, bool) {
+	return strings.CutPrefix(card, unresolvedCardPrefix)
+}
+
 // PCICardOf returns the "bus:device" portion of a NIC's PCI slot (i.e.,
 // the PCI address with the function digit stripped) so ports on the same
-// physical card are grouped together. Falls back to the device name on
-// sysfs errors so the caller still has a usable key. The fallback is
+// physical card are grouped together. Falls back to "pci-unknown/<device>"
+// on sysfs errors so the caller still has a usable key. The fallback is
 // cached like a resolved card: card-keyed state such as the card-anomaly
 // latch and the card entity of its events must keep the key the device was
 // first given, or a latch under the old key is never cleared. Use
@@ -457,8 +503,10 @@ func (c *Classifier) PCICardOf(device string) string {
 
 	addr, err := c.reader.ReadPCIAddress(device)
 	if err != nil {
-		c.cachedCards[device] = device
-		return device
+		card = unresolvedCardPrefix + device
+		c.cachedCards[device] = card
+
+		return card
 	}
 
 	card = cardOfPCIAddress(addr)
@@ -472,13 +520,14 @@ func (c *Classifier) PCICardOf(device string) string {
 // read failed, and it does not change the cached key. Use it only to find
 // where a device sits, never as a key for state.
 func (c *Classifier) LocatePCICard(device string) (string, bool) {
-	if card := c.PCICardOf(device); card != device {
+	card := c.PCICardOf(device)
+	if _, unresolved := UnresolvedCardDevice(card); !unresolved {
 		return card, true
 	}
 
 	addr, err := c.reader.ReadPCIAddress(device)
 	if err != nil {
-		return device, false
+		return card, false
 	}
 
 	return cardOfPCIAddress(addr), true

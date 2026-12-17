@@ -64,4 +64,25 @@ rules:
   verbs:
   - create
 {{- end }}
+{{- if eq ((((.Values.global).datastore).provider) | default "") "kubernetes" }}
+# Kubernetes mode: the store connector writes the open faults in spec of the NodeHealth object of a node, and it
+# reads the NodeHealth CRD at start to check the fields of spec. It never lists or watches these objects, and it
+# never writes their status.
+- apiGroups:
+  - healthevents.dgxc.nvidia.com
+  resources:
+  - nodehealths
+  verbs:
+  - get
+  - create
+  - patch
+- apiGroups:
+  - apiextensions.k8s.io
+  resources:
+  - customresourcedefinitions
+  resourceNames:
+  - nodehealths.healthevents.dgxc.nvidia.com
+  verbs:
+  - get
+{{- end }}
 {{- end }}

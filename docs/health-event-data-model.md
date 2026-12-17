@@ -9,6 +9,7 @@ This document is the authoritative reference for the `HealthEvent` data model. A
 - [Where the Model Lives](#where-the-model-lives)
 - [Core Message: HealthEvent](#core-message-healthevent)
 - [Field Reference](#field-reference)
+- [Metadata Keys](#metadata-keys)
 - [RecommendedAction Enum](#recommendedaction-enum)
 - [ProcessingStrategy Enum](#processingstrategy-enum)
 - [BehaviourOverrides](#behaviouroverrides)
@@ -78,7 +79,7 @@ If you build a custom health monitor, use the table below. It shows what happens
 | 8 | `recommendedAction` | `RecommendedAction` | Enum that specifies the remediation to do. See [RecommendedAction Enum](#recommendedaction-enum). | Defaults to `NONE`. NVSentinel stores the event but does not create a maintenance CR. |
 | 9 | `errorCode` | `repeated string` | Machine-readable error identifiers, for example `["XID_48", "XID_79"]`. CEL rules and alerting use them. | CEL rules that match on `errorCode` do not fire. Alerting integrations lose granularity. |
 | 10 | `entitiesImpacted` | `repeated Entity` | The specific hardware entities that the fault affects. See [Entity](#entity-impacted-resources). | GPU Reset cannot target a specific GPU. It uses a node-level action instead, or it skips the reset. |
-| 11 | `metadata` | `map<string, string>` | Arbitrary key-value pairs. Monitors attach diagnostic context (driver version, PCI address, XID details). NVSentinel propagates the metadata to the CloudEvents export. | Exported events have no diagnostic context. Debugging requires correlation with the monitor logs. |
+| 11 | `metadata` | `map<string, string>` | Arbitrary key-value pairs. Monitors attach diagnostic context (driver version, PCI address, XID details). NVSentinel propagates the metadata to the CloudEvents export. Three keys, `forcePublish`, `detailEntities` and `keepMetadata`, have a meaning in Kubernetes mode. See [Metadata Keys](#metadata-keys). | Exported events have no diagnostic context. Debugging requires correlation with the monitor logs. |
 | 12 | `generatedTimestamp` | `Timestamp` | When the monitor detected the fault. NVSentinel uses it for deduplication windows and metric duration calculations. | Deduplication window anchoring and remediation-duration metrics become inaccurate. |
 | 13 | `nodeName` | `string` | Name of the Kubernetes node where the monitor detected the fault. It is the primary routing key for all downstream modules. | **Required** for an allowlisted cross-node publisher: the platform connector rejects its event without a node name (`missing_node_name`). For a node-local publisher, the platform connector sets this field to the node of the publisher. These rules apply when `global.platformConnectorAuth.enabled` is `true` (the default). |
 | 14 | `quarantineOverrides` | `BehaviourOverrides` | Per-event override for quarantine behavior. See [BehaviourOverrides](#behaviouroverrides). | No override — CEL rules evaluate normally. |
@@ -86,6 +87,20 @@ If you build a custom health monitor, use the table below. It shows what happens
 | 16 | `processingStrategy` | `ProcessingStrategy` | Controls whether downstream modules are allowed to modify cluster state. See [ProcessingStrategy Enum](#processingstrategy-enum). | The platform connector normalizes `UNSPECIFIED` to `EXECUTE_REMEDIATION` at ingestion. The full remediation pipeline runs. |
 | 17 | `id` | `string` | ID that the producer of the event can set. Health monitors leave it empty, and the platform connector stores it as received. lifecycle-manager sets a UUID when the MaintenanceRequest gives none, and sets `clear-<MaintenanceRequest UID>` on the healthy event that it sends when the MaintenanceRequest is deleted. health-events-analyzer copies the `id` into the events that it derives, so it is not unique. It is not the record ID of the stored event (the MongoDB `_id` or the PostgreSQL `id`). fault-quarantine and node-drainer replace it in memory with the record ID. The quarantine annotation entries and the custom drain CR names use the record ID. | The platform connector stores the event with an empty `id`. No action needed from the monitor. |
 | 18 | `customRecommendedAction` | `string` | Free-form action name when `recommendedAction == CUSTOM`. It must not be empty, and the platform connector validates it at ingestion. It maps to a Helm-configured remediation action. | If `recommendedAction == CUSTOM` and this field is empty, the platform connector **rejects the event at ingestion**. |
+
+---
+
+## Metadata Keys
+
+A health monitor can set three optional metadata keys on a health event that needs other treatment in [Kubernetes mode](kubernetes-mode.md). A key that lists items separates them with commas. With a datastore, no component acts on these keys, and the datastore stores them with the other metadata.
+
+| Key | Effect in Kubernetes mode | Shipped components that set it |
+|-----|---------------------------|--------------------------------|
+| `forcePublish` | The value `"true"` makes the platform connector write this repeat of an open fault. It does this one time for each fault on each connection of the monitor. | gpu-health-monitor, on each unhealthy health event |
+| `detailEntities` | Lists the entity types that are not part of the identity of the fault. | syslog-health-monitor, on SXID, XID 13 and XID 74 health events. nvhv-health-monitor, on XID 13 health events |
+| `keepMetadata` | Lists the metadata keys that the platform connector stores with the fault. A change of only these values does not change the fault. | lifecycle-manager, with `maintenanceRequestName` |
+
+See [Fault Identity and the Clear Rule](kubernetes-mode.md#fault-identity-and-the-clear-rule) for the identity of a fault and the clear rule.
 
 ---
 
@@ -157,7 +172,7 @@ Per-event overrides that let a health monitor bypass default pipeline behavior.
 
 | Field | Effect |
 |-------|--------|
-| `force = true` | fault-quarantine quarantines the node, regardless of the CEL rule evaluation. |
+| `force = true` | fault-quarantine quarantines the node, regardless of the CEL rule evaluation. In [Kubernetes mode](kubernetes-mode.md), also list `creator_id` in `keepMetadata`. Otherwise, the `cordon-by` label is not valid, and the quarantine fails. |
 | `skip = true` | fault-quarantine does not quarantine the node, even if the rules match. |
 
 ### `drainOverrides`

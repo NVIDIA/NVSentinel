@@ -28,12 +28,19 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/kubeclient"
-	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/informer"
+)
+
+// testManagedNodeLabelKey and testManagedNodeLabelValue form the managed node label that the
+// tests give fault-quarantine. Production code has no default: the chart sets the label.
+const (
+	testManagedNodeLabelKey   = "nvidia.com/gpu.present"
+	testManagedNodeLabelValue = "true"
 )
 
 // InitializeAll reads only the settings of the datastore provider. Kubernetes mode runs with no database (ADR-067), so
 // it needs no MongoDB setting. The datastore gets the Kubernetes client configuration of the module: its kubeconfig,
-// QPS, burst and audit wrapper. A database provider still needs its settings, as today.
+// QPS, burst and audit wrapper. A database provider still needs its settings, as today. Only Kubernetes mode sets a
+// floor of two nodes on the standing limit of the circuit breaker.
 func TestInitializeAll_DatastoreProviders_ReadOnlyTheirSettings(t *testing.T) {
 	testEnv := &envtest.Environment{}
 	_, err := testEnv.Start()
@@ -73,8 +80,10 @@ func TestInitializeAll_DatastoreProviders_ReadOnlyTheirSettings(t *testing.T) {
 		wantErr string
 		// wantRESTConfig is true when the datastore gets the Kubernetes client configuration of the module.
 		wantRESTConfig bool
+		// wantStandingFloor is the floor of the standing limit of the circuit breaker. Only Kubernetes mode sets one.
+		wantStandingFloor int
 	}{
-		{name: "kubernetes with no MongoDB settings", provider: "kubernetes", wantRESTConfig: true},
+		{name: "kubernetes with no MongoDB settings", provider: "kubernetes", wantRESTConfig: true, wantStandingFloor: 2},
 		{name: "mongodb with no MongoDB settings", provider: "mongodb", wantErr: "MONGODB_DATABASE_NAME"},
 		{name: "mongodb with the MongoDB settings of the chart", provider: "mongodb", mongoDB: chartMongoDB},
 	}
@@ -93,8 +102,8 @@ func TestInitializeAll_DatastoreProviders_ReadOnlyTheirSettings(t *testing.T) {
 			components, err := InitializeAll(ctx, InitializationParams{
 				KubeconfigPath:             kubeconfigPath,
 				TomlConfigPath:             tomlPath,
-				GPUNodeLabelKey:            informer.GPUNodeLabel,
-				GPUNodeLabelValue:          informer.GPUNodeLabelValue,
+				ManagedNodeLabelKey:        testManagedNodeLabelKey,
+				ManagedNodeLabelValue:      testManagedNodeLabelValue,
 				KubernetesClientRateLimits: rateLimits,
 			})
 			if tt.wantErr != "" {
@@ -104,6 +113,7 @@ func TestInitializeAll_DatastoreProviders_ReadOnlyTheirSettings(t *testing.T) {
 			}
 
 			require.NoError(t, err)
+			assert.Equal(t, tt.wantStandingFloor, components.TomlConfig.CircuitBreaker.StandingFloor)
 
 			got := components.DatastoreConfig.RESTConfig
 			if !tt.wantRESTConfig {

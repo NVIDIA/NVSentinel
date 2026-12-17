@@ -747,8 +747,8 @@ func TestEndSessionBeforeEvent_WaitsForTheNodeInformer(t *testing.T) {
 	eventID := generateTestID()
 	nodeName := createQuarantinedTestNode(ctx, t, eventID, true)
 
-	nodeInformer, err := informer.NewNodeInformer(e2eTestClient, 0, informer.GPUNodeLabel, informer.GPUNodeLabelValue,
-		nodecache.Derive(config.TomlConfig{}, nodecache.Operational{GPUNodeLabelKey: informer.GPUNodeLabel}))
+	nodeInformer, err := informer.NewNodeInformer(e2eTestClient, 0, testManagedNodeLabelKey, testManagedNodeLabelValue,
+		nodecache.Derive(config.TomlConfig{}, nodecache.Operational{ManagedNodeLabelKey: testManagedNodeLabelKey}))
 	require.NoError(t, err)
 
 	recorder := newCancelRecorder(nil)

@@ -123,6 +123,22 @@ func TestLambdaNormalizer_Normalize(t *testing.T) {
 			},
 		},
 		{
+			name: "maintenance type kept in metadata and the action stays NONE",
+			meta: LambdaEventMetadata{
+				ID:              testID,
+				MaintenanceType: "retirement",
+				Urgency:         UrgencyCriticalWithDeadline,
+				Status:          "scheduled",
+				NotBefore:       &notBefore,
+				NodeName:        testNode,
+				ClusterName:     testCluster,
+			},
+			check: func(t *testing.T, e *model.MaintenanceEvent) {
+				assert.Equal(t, "retirement", e.Metadata["maintenanceType"])
+				assert.Equal(t, "NONE", e.RecommendedAction)
+			},
+		},
+		{
 			name: "notAfter absent when nil",
 			meta: LambdaEventMetadata{
 				ID:          testID,

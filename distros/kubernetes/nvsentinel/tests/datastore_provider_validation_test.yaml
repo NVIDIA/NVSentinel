@@ -26,12 +26,113 @@ tests:
     asserts:
       - notFailedTemplate: {}
 
-  - it: refuses the kubernetes provider
+  # With the kubernetes key, this case also fails a refusal of that key that ignores the provider.
+  - it: renders Kubernetes mode with its CRD and no database
+    set:
+      global.datastore:
+        provider: kubernetes
+        kubernetes:
+          objectIdleTime: 30m
+      global.k8sdatastoreCrds.enabled: true
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: refuses a Kubernetes mode key with no provider
+    set:
+      global.datastore.kubernetes.objectIdleTime: 30m
+    asserts:
+      - failedTemplate:
+          errorPattern: global\.datastore\.kubernetes is set, but global\.datastore\.provider is empty
+
+  # A values file that keeps the kubernetes key with its children commented out gives null.
+  - it: refuses an empty Kubernetes mode block with no provider
+    set:
+      global.datastore.kubernetes: null
+    asserts:
+      - failedTemplate:
+          errorPattern: global\.datastore\.kubernetes is set, but global\.datastore\.provider is empty
+
+  # A switch back to an external database can keep the kubernetes key.
+  - it: accepts a Kubernetes mode key with a database provider
+    set:
+      global.datastore:
+        provider: postgresql
+        kubernetes:
+          objectIdleTime: 30m
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: refuses Kubernetes mode without the NodeHealth CRD
     set:
       global.datastore.provider: kubernetes
     asserts:
       - failedTemplate:
-          errorPattern: "global.datastore.provider is \"kubernetes\", but this release of the chart cannot deploy Kubernetes mode\\."
+          errorPattern: set global\.k8sdatastoreCrds\.enabled to true
+
+  - it: refuses Kubernetes mode with the bundled MongoDB
+    set:
+      global.datastore.provider: kubernetes
+      global.k8sdatastoreCrds.enabled: true
+      global.mongodbStore.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: set global\.mongodbStore\.enabled to false
+
+  - it: refuses Kubernetes mode with the bundled PostgreSQL
+    set:
+      global.datastore.provider: kubernetes
+      global.k8sdatastoreCrds.enabled: true
+      postgresql.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: set postgresql\.enabled to false
+
+  - it: refuses health-events-analyzer in Kubernetes mode
+    set:
+      global.datastore.provider: kubernetes
+      global.k8sdatastoreCrds.enabled: true
+      global.healthEventsAnalyzer.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: set global\.healthEventsAnalyzer\.enabled to false, because health-events-analyzer needs a database
+
+  - it: refuses event-exporter in Kubernetes mode
+    set:
+      global.datastore.provider: kubernetes
+      global.k8sdatastoreCrds.enabled: true
+      global.eventExporter.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: set global\.eventExporter\.enabled to false, because event-exporter needs a database
+
+  - it: refuses csp-health-monitor in Kubernetes mode
+    set:
+      global.datastore.provider: kubernetes
+      global.k8sdatastoreCrds.enabled: true
+      global.cspHealthMonitor.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: set global\.cspHealthMonitor\.enabled to false, because csp-health-monitor needs a database
+
+  - it: names every problem in one message
+    set:
+      global.datastore.provider: kubernetes
+      global.mongodbStore.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "cannot run with these values: set global\\.k8sdatastoreCrds\\.enabled to true, because Kubernetes mode needs the NodeHealth CRD; set global\\.mongodbStore\\.enabled to false, because Kubernetes mode runs with no database\\."
+
+  # Helm installs a subchart unless its condition is the boolean false, so null, "" and 0 keep it on.
+  - it: refuses a toggle that Helm reads as on
+    set:
+      global.datastore.provider: kubernetes
+      global.k8sdatastoreCrds.enabled: true
+      global.mongodbStore.enabled: null
+      postgresql.enabled: ""
+      global.eventExporter.enabled: 0
+    asserts:
+      - failedTemplate:
+          errorPattern: "cannot run with these values: set global\\.mongodbStore\\.enabled to false, because Kubernetes mode runs with no database; set postgresql\\.enabled to false, because Kubernetes mode runs with no database; set global\\.eventExporter\\.enabled to false, because event-exporter needs a database\\."
 
   - it: refuses a user-supplied client Secret while the bundled PostgreSQL still names the cert-manager server Secret
     set:

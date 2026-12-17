@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -348,12 +349,15 @@ func TestFetchAndProcessHealthMetric_QueuedBatches_WrittenWithTheirOrigin(t *tes
 	}
 }
 
+// A new fault that finds no room gets only the retries, also with a retry window. The clears that make room wait
+// behind its batch.
 func TestFetchAndProcessHealthMetric_FullObject_RetriesThenDropsNewFault(t *testing.T) {
 	logs := captureLogs(t)
 	node := newNode(t)
 	queue := ringbuffer.NewRingBuffer("nodehealth-full-test", t.Context(),
 		ringbuffer.WithRetryConfig(time.Millisecond, 2*time.Millisecond))
 	c := New(k8sstore.NewWriter(testClient, 0), queue, 2)
+	c.retryWindow = time.Hour
 	fill(t, c, node)
 
 	rejected, dropped := testutil.ToFloat64(rejectedFaults), testutil.ToFloat64(droppedFaults)
@@ -368,7 +372,11 @@ func TestFetchAndProcessHealthMetric_FullObject_RetriesThenDropsNewFault(t *test
 	require.NoError(t, queue.ProcessBatch(t.Context(), &pb.HealthEvents{Events: []*pb.HealthEvent{clear1}}))
 	queue.ShutDownHealthMetricQueue()
 
-	c.FetchAndProcessHealthMetric(t.Context())
+	// A window that holds the batch keeps the loop on it until this context ends.
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	c.FetchAndProcessHealthMetric(ctx)
 
 	open := openCodes(t, node)
 	assert.NotContains(t, open, "1", "the loop writes the next batch after it drops one")
@@ -422,6 +430,67 @@ func TestFetchAndProcessHealthMetric_TransientWriteFailure_RetryWritesBatchInOrd
 	assert.Equal(t, retries+1, queueRetries(t, name), "one retry")
 	assert.Equal(t, dropped, testutil.ToFloat64(droppedFaults))
 	assert.NotContains(t, logs.String(), "dropping")
+}
+
+// The DaemonSet keeps a failed batch for the retry window, also after its retries are used. So the batch survives a
+// restart of the API server. A later retry writes the batch, and the DaemonSet drops nothing and logs no drop.
+func TestFetchAndProcessHealthMetric_FailuresInTheRetryWindow_WriteTheBatch(t *testing.T) {
+	const name = "nodehealth-window-test"
+
+	logs := captureLogs(t)
+	node := newNode(t)
+	queue := ringbuffer.NewRingBuffer(name, t.Context(), ringbuffer.WithRetryConfig(time.Millisecond, 2*time.Millisecond))
+	// Two failures fail one try. So ten failures fail the first attempt and four retries, and only the window keeps
+	// the batch after the first retry.
+	c := New(k8sstore.NewWriter(&failingCreates{Client: testClient, failures: 10}, 0), queue, 1)
+	c.retryWindow = time.Minute
+
+	retries := queueRetries(t, name)
+
+	require.NoError(t, queue.ProcessBatch(t.Context(), &pb.HealthEvents{Events: []*pb.HealthEvent{xid(node, "48")}}))
+	queue.ShutDownHealthMetricQueue()
+
+	c.FetchAndProcessHealthMetric(t.Context())
+
+	assert.Equal(t, []string{"48"}, openCodes(t, node))
+	assert.Equal(t, retries+5, queueRetries(t, name), "the retry that writes the batch is the fifth")
+	assert.NotContains(t, logs.String(), "dropping")
+}
+
+// The retry window ends. The DaemonSet drops a batch that still fails after its retries and the window, and then
+// writes the next batch. So a batch that always fails holds the queue only for the window.
+func TestFetchAndProcessHealthMetric_FailuresAfterTheRetryWindow_DropTheBatch(t *testing.T) {
+	const window = 200 * time.Millisecond
+
+	logs := captureLogs(t)
+	stuck, other := newNode(t), newNode(t)
+	// The object of other exists, so its next write is a patch, which failingCreates does not fail.
+	require.NoError(t, New(k8sstore.NewWriter(testClient, 0), nil, 0).ProcessBatch(t.Context(),
+		&pb.HealthEvents{Events: []*pb.HealthEvent{xid(other, "48")}}))
+
+	queue := ringbuffer.NewRingBuffer("nodehealth-window-end-test", t.Context(),
+		ringbuffer.WithRetryConfig(time.Millisecond, 2*time.Millisecond))
+	c := New(k8sstore.NewWriter(&failingCreates{Client: testClient, failures: math.MaxInt}, 0), queue, 1)
+	c.retryWindow = window
+
+	for _, event := range []*pb.HealthEvent{xid(stuck, "48"), xid(other, "64")} {
+		require.NoError(t, queue.ProcessBatch(t.Context(), &pb.HealthEvents{Events: []*pb.HealthEvent{event}}))
+	}
+
+	queue.ShutDownHealthMetricQueue()
+
+	// A window that does not end keeps the loop on the first batch until this context ends.
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	c.FetchAndProcessHealthMetric(ctx)
+
+	assert.GreaterOrEqual(t, time.Since(start), window, "the window keeps the batch after its retry")
+	assert.Equal(t, []string{"48", "64"}, openCodes(t, other), "the loop writes the next batch after the drop")
+	assert.Contains(t, logs.String(), `level=ERROR msg="Max retries exceeded before the batch was written to `+
+		`NodeHealth objects, dropping its unwritten events permanently"`)
+	assert.NotContains(t, logs.String(), "Stopped before")
 }
 
 // kubeconfigOf writes a kubeconfig of user for the envtest API server and returns its path.
@@ -478,9 +547,11 @@ func TestInitialize_OnlyTheNeededRules_StartsAndWrites(t *testing.T) {
 	require.EventuallyWithT(t, func(collect *assert.CollectT) {
 		var err error
 
-		c, err = Initialize(t.Context(), nil, path, 50, 100, time.Minute, 3)
+		c, err = Initialize(t.Context(), nil, path, 50, 100, time.Minute, 3, 5*time.Minute)
 		assert.NoError(collect, err)
 	}, 10*time.Second, 50*time.Millisecond)
+
+	assert.Equal(t, 5*time.Minute, c.retryWindow, "the DaemonSet loop gets the retry window")
 
 	node := newNode(t)
 	first, second := connectors.WithConnection(t.Context(), 1), connectors.WithConnection(t.Context(), 2)
@@ -498,7 +569,7 @@ func TestInitialize_OnlyTheNeededRules_StartsAndWrites(t *testing.T) {
 func TestInitialize_NoReadAccessToTheCRD_Fails(t *testing.T) {
 	path := kubeconfigOf(t, envtest.User{Name: "nodehealth-no-crd-access"})
 
-	_, err := Initialize(t.Context(), nil, path, 50, 100, time.Minute, 3)
+	_, err := Initialize(t.Context(), nil, path, 50, 100, time.Minute, 3, 0)
 	require.ErrorContains(t, err, "read the NodeHealth CRD")
 	assert.True(t, apierrors.IsForbidden(err), "got %v", err)
 }
