@@ -329,3 +329,26 @@ func TestExecuteTokenRequest_ReusesConnection(t *testing.T) {
 		t.Errorf("5 token requests opened %d connections, want 1", got)
 	}
 }
+
+func TestFetchNewToken_CapDoesNotLimitAttempts(t *testing.T) {
+	var attempts atomic.Int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("service unavailable"))
+	}))
+	defer server.Close()
+
+	provider := NewTokenProvider(server.URL, "test-client", "test-secret", "test-scope", false)
+	provider.backoff.Duration = 1 * time.Millisecond
+	provider.backoff.Cap = 10 * time.Millisecond
+
+	if _, err := provider.GetToken(context.Background()); err == nil {
+		t.Fatal("expected an error from a token server that always returns 503")
+	}
+
+	if got, want := int(attempts.Load()), provider.backoff.Steps; got != want {
+		t.Fatalf("token fetch attempts = %d, want %d", got, want)
+	}
+}

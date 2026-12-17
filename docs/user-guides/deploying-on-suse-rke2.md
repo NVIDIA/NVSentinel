@@ -19,7 +19,7 @@ global:
     type: spc_t
 ```
 
-Without this setting, platform-connectors cannot create `/var/run/nvsentinel.sock`, so no monitor can publish health events. Also, the init container of nic-health-monitor cannot read its state directory. To check a node, use these commands:
+Without this setting, platform-connectors cannot create `/var/run/nvsentinel.sock`, so no monitor can publish health events. Also, the init containers of nic-health-monitor and nvhv-health-monitor cannot read their state directories. To check a node, use these commands:
 
 ```bash
 sestatus | grep "Current mode"                # enforcing?

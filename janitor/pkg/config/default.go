@@ -68,6 +68,18 @@ func applyConfigDefaults(config *Config) {
 	applyRequireNodeOutOfServiceDefaults(config)
 	applyExclusionsDefaults(config)
 	applyCSPProviderHostDefaults(config)
+	applyTerminateRateLimitDefaults(config)
+}
+
+// DefaultTerminateRateLimitWindow is the window of the terminate rate limit when only
+// maxTerminations is set.
+const DefaultTerminateRateLimitWindow = time.Minute
+
+func applyTerminateRateLimitDefaults(config *Config) {
+	limit := &config.TerminateNode.RateLimit
+	if limit.MaxTerminations > 0 && limit.Window <= 0 {
+		limit.Window = DefaultTerminateRateLimitWindow
+	}
 }
 
 func applyGlobalDefaults(config *Config) {
@@ -100,29 +112,29 @@ func applyTimeoutDefaults(config *Config) {
 
 func applyManualModeDefaults(config *Config) {
 	if config.RebootNode.ManualMode == nil {
-		config.RebootNode.ManualMode = config.Global.ManualMode
+		config.RebootNode.ManualMode = new(*config.Global.ManualMode)
 	}
 
 	if config.TerminateNode.ManualMode == nil {
-		config.TerminateNode.ManualMode = config.Global.ManualMode
+		config.TerminateNode.ManualMode = new(*config.Global.ManualMode)
 	}
 
 	if config.GPUReset.ManualMode == nil {
-		config.GPUReset.ManualMode = config.Global.ManualMode
+		config.GPUReset.ManualMode = new(*config.Global.ManualMode)
 	}
 }
 
 func applyRequireNodeOutOfServiceDefaults(config *Config) {
 	if config.RebootNode.RequireNodeOutOfService == nil {
-		config.RebootNode.RequireNodeOutOfService = config.Global.RequireNodeOutOfService
+		config.RebootNode.RequireNodeOutOfService = new(*config.Global.RequireNodeOutOfService)
 	}
 
 	if config.TerminateNode.RequireNodeOutOfService == nil {
-		config.TerminateNode.RequireNodeOutOfService = config.Global.RequireNodeOutOfService
+		config.TerminateNode.RequireNodeOutOfService = new(*config.Global.RequireNodeOutOfService)
 	}
 
 	if config.GPUReset.RequireNodeOutOfService == nil {
-		config.GPUReset.RequireNodeOutOfService = config.Global.RequireNodeOutOfService
+		config.GPUReset.RequireNodeOutOfService = new(*config.Global.RequireNodeOutOfService)
 	}
 }
 

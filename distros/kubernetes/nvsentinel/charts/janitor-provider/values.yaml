@@ -95,16 +95,34 @@ tls:
 auth:
   # Enable TokenReview-based authentication for incoming gRPC requests
   enabled: true
-  # Audiences to validate in the TokenReview.
+  # The audience to validate in the TokenReview. Exactly one entry: the chart
+  # refuses to render with none, because that would turn authentication off.
   # Must match the audience configured on the janitor's projected SA token volume.
   audiences:
     - "nvsentinel-csp-provider"
+  # Additional callers allowed to use the service, as canonical Kubernetes
+  # usernames: "system:serviceaccount:<namespace>:<name>". The janitor controller
+  # (janitorServiceAccountName, in this release's namespace) is always allowed,
+  # so list only a janitor that this chart does not ship. Entries are matched
+  # verbatim against the username TokenReview reports.
+  #
+  # A valid token for the audience above is not enough on its own: any pod can
+  # project a token for any audience. Only the identities named here, and the
+  # janitor, can reboot or terminate nodes.
+  allowedUsernames: []
+
+# Name of the ServiceAccount the janitor controller runs as, in this release's
+# namespace. It must match the janitor chart: janitor.serviceAccount.name when
+# that is set, otherwise the name the janitor chart generates ("janitor" unless
+# janitor.fullnameOverride changes it). The provider rejects every call from
+# any other identity, so the umbrella chart refuses to render when they differ.
+janitorServiceAccountName: "janitor"
 
 # Cloud Service Provider (CSP) Configuration
 # The janitor-provider module supports multiple cloud providers for node reboot operations
 # Configure the appropriate CSP for your environment
 csp:
-  # CSP provider type (kind, kwok, aws, gcp, azure, oci, nebius, lambda, akamai, generic, label)
+  # CSP provider type (kind, kwok, aws, gcp, azure, oci, nebius, lambda, akamai, verda, generic, label)
   # - kind: For local development with kind clusters (simulated reboots)
   # - kwok: For testing with kwok (simulated nodes)
   # - aws: For AWS EKS clusters
@@ -114,6 +132,7 @@ csp:
   # - nebius: For Nebius Managed Kubernetes (MK8s) clusters
   # - lambda: For Lambda Cloud clusters (reboot = power cycle, terminate = terminate instance)
   # - akamai: For Akamai Cloud (LKE) clusters (reboot = instance reboot, terminate = recycle the LKE node)
+  # - verda: For Verda Cloud Instant Clusters (reboot = force shutdown, then boot of the node's VM; no terminate)
   # - generic: For bare-metal / on-premises clusters (reboots via privileged Job)
   # - label: Request reboot/terminate by labeling the Node (default keys are NKE)
   provider: "kind"
@@ -307,4 +326,20 @@ csp:
     apiTokenSecretRef:
       name: ""
       key: "LINODE_TOKEN"
+
+  verda:
+    # clusterId is the UUID of the Verda Instant Cluster that runs NVSentinel,
+    # set via VERDA_CLUSTER_ID. Required when provider=verda.
+    clusterId: ""
+    # credentialsSecretRef names the Secret that holds the client ID and secret
+    # of the project's Verda Cloud API credentials. Required when provider=verda.
+    # Example:
+    #   credentialsSecretRef:
+    #     name: verda-api-credentials
+    #     clientIdKey: client_id
+    #     clientSecretKey: client_secret
+    credentialsSecretRef:
+      name: ""
+      clientIdKey: "client_id"
+      clientSecretKey: "client_secret"
 

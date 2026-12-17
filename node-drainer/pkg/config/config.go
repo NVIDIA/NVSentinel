@@ -72,13 +72,13 @@ type TomlConfig struct {
 	SystemNamespaces          string   `toml:"systemNamespaces"`
 	DeleteAfterTimeoutMinutes int      `toml:"deleteAfterTimeoutMinutes"`
 	// NotReadyTimeoutMinutes is the time after which a pod in NotReady state is considered stuck
-	NotReadyTimeoutMinutes int               `toml:"notReadyTimeoutMinutes"`
-	DrainGPUPods           bool              `toml:"drainGPUPods"`
-	UserNamespaces         []UserNamespace   `toml:"userNamespaces"`
-	PodDrainPolicies       []PodDrainPolicy  `toml:"podDrainPolicies"`
-	CustomDrain            CustomDrainConfig `toml:"customDrain"`
-	// RuleSets selects nodes whose drain stops. Startup validates the list and
-	// then rejects it while the drain decision does not use it yet.
+	NotReadyTimeoutMinutes        int               `toml:"notReadyTimeoutMinutes"`
+	DrainOnlyConfiguredDevicePods bool              `toml:"drainGPUPods"` // The key keeps its old name for compatibility.
+	UserNamespaces                []UserNamespace   `toml:"userNamespaces"`
+	PodDrainPolicies              []PodDrainPolicy  `toml:"podDrainPolicies"`
+	CustomDrain                   CustomDrainConfig `toml:"customDrain"`
+	// RuleSets stops the drain for nodes that match. An empty list keeps the
+	// current drain for every node.
 	RuleSets            []DrainRuleSet `toml:"ruleSets"`
 	PartialDrainEnabled bool           `toml:"partialDrainEnabled"`
 	// Registers node_drainer_partial_drains_total, which labels partial drains with the
@@ -226,12 +226,6 @@ func validateAndSetDefaults(config *TomlConfig, md toml.MetaData) (*TomlConfig, 
 
 	if err := setTimeoutDefaults(config); err != nil {
 		return nil, err
-	}
-
-	// The checks above accept a valid list. The drain decision does not read it yet,
-	// so a configured list fails startup instead of being ignored.
-	if len(config.RuleSets) > 0 {
-		return nil, ErrRuleSetsNotSupported
 	}
 
 	return config, nil

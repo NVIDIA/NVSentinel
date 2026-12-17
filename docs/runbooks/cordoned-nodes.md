@@ -338,6 +338,12 @@ kubectl uncordon $NODE_NAME
 kubectl label node $NODE_NAME k8saas.nvidia.com/ManagedByNVSentinel=false
 ```
 
+End a quarantine with an uncordon. Do not remove the quarantine annotations of fault-quarantine from the node. fault-quarantine finds the uncordon only while these annotations are on the node. It records the uncordon, and then it removes the annotations.
+
+If you remove the annotations before fault-quarantine records the uncordon, the result depends on the mode. With a datastore, fault-quarantine does not cancel the health events of the quarantine, and node-drainer continues to drain the node. In [Kubernetes mode](../kubernetes-mode.md), fault-quarantine quarantines the node again for the faults that stay open in the NodeHealth object of the node.
+
+In Kubernetes mode, a fault that no monitor can clear stays open after the uncordon. To remove such a fault, see [Remove a Stale Fault](kubernetes-mode.md#remove-a-stale-fault).
+
 Report the issue to your organization's support team for investigation.
 
 ### 7. Verify Node Recovery

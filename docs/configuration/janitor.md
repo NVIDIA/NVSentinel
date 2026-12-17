@@ -53,7 +53,7 @@ janitor:
     timeout: "25m"
 ```
 
-Choose a value that covers the slowest expected operation for your cloud provider. AWS, Azure, and OCI node reboots typically complete within 25 minutes. GCP can be shorter. On Akamai (LKE), a GPU node reboot and a node recycle each take about 3 minutes. For `kind` clusters in development, a much shorter value, for example `"5m"`, is sufficient.
+Choose a value that covers the slowest expected operation for your cloud provider. AWS, Azure, and OCI node reboots typically complete within 25 minutes. GCP can be shorter. On Akamai (LKE), a GPU node reboot and a node recycle each take about 3 minutes. On Verda Cloud, a GPU VM restart in an Instant Cluster takes about 8 minutes. For `kind` clusters in development, a much shorter value, for example `"5m"`, is sufficient.
 
 ## CSP Provider Connection
 
@@ -65,7 +65,7 @@ janitor:
     cspProviderHost: "janitor-provider.nvsentinel.svc.cluster.local:50051"
 ```
 
-`cspProviderHost` is the gRPC address of the Janitor Provider. If you deploy the Janitor Provider in a different namespace or under a custom service name, change this value. Otherwise, keep the default.
+`cspProviderHost` is the gRPC address of the Janitor Provider. If you deploy the Janitor Provider in a different namespace or under a custom service name, change this value. A Janitor in another namespace also has to be allowed to call the provider, as described in [Janitor Provider configuration](janitor-provider.md#a-janitor-outside-this-release). Otherwise, keep the default.
 
 ### TLS
 
@@ -106,6 +106,8 @@ janitor:
 ### enabled
 
 When `true`, the Janitor mounts a projected ServiceAccount token and sends it to the Janitor Provider for authentication.
+
+The Janitor Provider accepts calls only from the Janitor's ServiceAccount, which it derives from the release namespace and `janitor-provider.janitorServiceAccountName` (default `janitor`). If you set `janitor.serviceAccount.name` or change the generated name with `janitor.fullnameOverride`, set `janitor-provider.janitorServiceAccountName` to the same name. The chart refuses to render until they agree, because the Janitor Provider would otherwise reject the Janitor's calls with `PermissionDenied`. See [Janitor Provider configuration](janitor-provider.md#authentication).
 
 ### audience
 
@@ -150,9 +152,22 @@ janitor:
     requireNodeOutOfService: true
 ```
 
-When `true`, the default, the Janitor refuses a reboot, a terminate or a GPU reset on a node that is neither cordoned nor quarantined by NVSentinel. A node is quarantined while it has the `quarantineHealthEvent` annotation, which fault-quarantine sets also for a ruleset that taints without a cordon. The check runs before the Janitor sends the reboot or terminate signal, and before the GPU reset stops any service.
+When `true`, the default, the Janitor refuses a reboot, a terminate or a GPU reset on a node that is neither cordoned nor quarantined by NVSentinel. A node is quarantined while it has the `quarantineHealthEvent` annotation, which fault-quarantine sets also for a ruleset that taints without a cordon. The check runs before the Janitor sends the reboot or terminate signal, and before the GPU reset stops any service. Janitor checks again before it creates the GPU reset Job. If the node returns to service during teardown, Janitor refuses the reset and restores the service labels it changed.
 
 A refused `RebootNode` or `TerminateNode` gets the `SignalSent` condition `False` with the reason `NodeInService`. Its completion condition (`NodeReady` and `RebootCompleted`, or `NodeTerminated`) is also `False` with that reason, so fault-remediation reads the request as failed. A refused `GPUReset` fails with the reason `NodeInService`. A refused request is complete, so delete it and create a new one after you cordon the node.
+
+Each controller can also set its own `requireNodeOutOfService`, which overrides the global value for that controller alone:
+
+```yaml
+janitor:
+  config:
+    requireNodeOutOfService: true
+    controllers:
+      rebootNode:
+        requireNodeOutOfService: false
+```
+
+A controller that does not set `requireNodeOutOfService` inherits `config.requireNodeOutOfService`.
 
 This protects a node that went back into service while a request for it waited, for example in manual mode. Set it to `false` if you create requests for nodes that stay schedulable.
 
@@ -253,9 +268,23 @@ janitor:
       terminateNode:
         enabled: true
         timeout: "25m"
+        rateLimit:
+          maxTerminations: 0
+          window: "1m"
 ```
 
-Handles `TerminateNode` CRs. `timeout` overrides `config.timeout` for terminate operations.
+Handles `TerminateNode` CRs. `timeout` overrides `config.timeout` for terminate operations. It counts from the terminate signal, so it covers the wait for the instance to go away.
+
+#### Terminate rate limit
+
+`rateLimit` paces the terminate signals the Janitor sends across the cluster: at most `maxTerminations` in any `window`. `maxTerminations: 0`, the default, is no limit. `window` defaults to `1m`.
+
+- A request over the limit waits; it does not fail. Its `SignalSent` condition is `Unknown` with the reason `RateLimited`, and the Janitor sends the signal when an earlier one leaves the window. fault-remediation sees a terminate in progress, so the wait does not use up a remediation attempt, as a rejection by an admission webhook would.
+- The Janitor counts the signals in memory. When it starts, it reads from the API server the signals that the `TerminateNode` statuses record, so the limit holds when the Janitor restarts. A signal the provider accepted just before a restart, whose status was not written yet, is not counted after the restart. A signal still counts when its `TerminateNode` is deleted, until the Janitor restarts.
+- The limit holds for one active Janitor. The chart runs the Janitor with leader election, so only the leader sends signals, also while the old and the new pods overlap in a rolling update. A pod that becomes the leader reads the statuses again.
+- The upgrade from a chart version that ran the Janitor without leader election is the exception. During that rollout, the old pod takes no part in leader election, so it can send signals beside the new leader, and the limit does not count them. To avoid it, scale the Janitor Deployment to zero replicas before that upgrade: the upgrade then starts the new pod alone. Later upgrades need no such step.
+- The limit covers every CSP provider, because it applies before the Janitor calls the provider.
+- In manual mode the Janitor sends no signals, so the limit does not apply.
 
 ### GPUReset Controller
 
@@ -571,6 +600,8 @@ Resource requests and limits for the GPU reset Job container.
 ## TTL-Based CR Cleanup
 
 The Janitor deletes maintenance CRs after their TTL expires.
+
+In [Kubernetes mode](./kubernetes-mode.md#nvsentinel-ttl-controller), a separate Deployment, `nvsentinel-ttl-controller`, deletes the idle NodeHealth objects. These values do not configure it. The Janitor uses them for its own maintenance CRs in each mode.
 
 ```yaml
 janitor:

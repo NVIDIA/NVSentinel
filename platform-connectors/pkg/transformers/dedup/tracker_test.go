@@ -95,6 +95,64 @@ func TestKey(t *testing.T) {
 			equal: false,
 		},
 		{
+			name: "includes recommended action",
+			left: &pb.HealthEvent{
+				NodeName:          "node-a",
+				CheckName:         "SysLogsXIDError",
+				ErrorCode:         []string{"154"},
+				RecommendedAction: pb.RecommendedAction_CONTACT_SUPPORT,
+				EntitiesImpacted:  []*pb.Entity{{EntityType: "gpu", EntityValue: "GPU-1"}},
+			},
+			right: &pb.HealthEvent{
+				NodeName:          "node-a",
+				CheckName:         "SysLogsXIDError",
+				ErrorCode:         []string{"154"},
+				RecommendedAction: pb.RecommendedAction_COMPONENT_RESET,
+				EntitiesImpacted:  []*pb.Entity{{EntityType: "gpu", EntityValue: "GPU-1"}},
+			},
+			equal: false,
+		},
+		{
+			name: "includes custom recommended action for CUSTOM",
+			left: &pb.HealthEvent{
+				NodeName:                "node-a",
+				CheckName:               "SysLogsXIDError",
+				ErrorCode:               []string{"154"},
+				RecommendedAction:       pb.RecommendedAction_CUSTOM,
+				CustomRecommendedAction: "ACTION_A",
+				EntitiesImpacted:        []*pb.Entity{{EntityType: "gpu", EntityValue: "GPU-1"}},
+			},
+			right: &pb.HealthEvent{
+				NodeName:                "node-a",
+				CheckName:               "SysLogsXIDError",
+				ErrorCode:               []string{"154"},
+				RecommendedAction:       pb.RecommendedAction_CUSTOM,
+				CustomRecommendedAction: "ACTION_B",
+				EntitiesImpacted:        []*pb.Entity{{EntityType: "gpu", EntityValue: "GPU-1"}},
+			},
+			equal: false,
+		},
+		{
+			name: "matches repeated custom recommended action",
+			left: &pb.HealthEvent{
+				NodeName:                "node-a",
+				CheckName:               "SysLogsXIDError",
+				ErrorCode:               []string{"154"},
+				RecommendedAction:       pb.RecommendedAction_CUSTOM,
+				CustomRecommendedAction: "ACTION_A",
+				EntitiesImpacted:        []*pb.Entity{{EntityType: "gpu", EntityValue: "GPU-1"}},
+			},
+			right: &pb.HealthEvent{
+				NodeName:                "node-a",
+				CheckName:               "SysLogsXIDError",
+				ErrorCode:               []string{"154"},
+				RecommendedAction:       pb.RecommendedAction_CUSTOM,
+				CustomRecommendedAction: "ACTION_A",
+				EntitiesImpacted:        []*pb.Entity{{EntityType: "gpu", EntityValue: "GPU-1"}},
+			},
+			equal: true,
+		},
+		{
 			name: "includes processing strategy",
 			left: &pb.HealthEvent{
 				NodeName:           "node-a",
@@ -245,6 +303,31 @@ func TestClearUnhealthyCounterpartWithCheckLevelHealthyEvent(t *testing.T) {
 	assert.True(t, cleared)
 	assert.False(t, tracker.checkAndMark(unhealthy))
 	assert.True(t, tracker.checkAndMark(healthy))
+}
+
+func TestClearUnhealthyCounterpartClearsEveryRecommendedAction(t *testing.T) {
+	tracker := newTracker(time.Minute)
+	event := func(action pb.RecommendedAction, customAction string, isHealthy bool) *pb.HealthEvent {
+		return &pb.HealthEvent{
+			NodeName:                "node-a",
+			CheckName:               "SysLogsXIDError",
+			ErrorCode:               []string{"154"},
+			RecommendedAction:       action,
+			CustomRecommendedAction: customAction,
+			IsHealthy:               isHealthy,
+			EntitiesImpacted:        []*pb.Entity{{EntityType: "gpu", EntityValue: "GPU-1"}},
+		}
+	}
+
+	require.False(t, tracker.checkAndMark(event(pb.RecommendedAction_CONTACT_SUPPORT, "", false)))
+	require.False(t, tracker.checkAndMark(event(pb.RecommendedAction_COMPONENT_RESET, "", false)))
+	require.True(t, tracker.checkAndMark(event(pb.RecommendedAction_COMPONENT_RESET, "", false)))
+	require.False(t, tracker.checkAndMark(event(pb.RecommendedAction_CUSTOM, "ACTION_A", false)))
+	require.False(t, tracker.checkAndMark(event(pb.RecommendedAction_CUSTOM, "ACTION_B", false)))
+	require.True(t, tracker.checkAndMark(event(pb.RecommendedAction_CUSTOM, "ACTION_B", false)))
+
+	assert.True(t, tracker.clearUnhealthyCounterpart(event(pb.RecommendedAction_NONE, "", true)))
+	assert.Zero(t, tracked(tracker))
 }
 
 func TestClearUnhealthyCounterpartNoopForUnhealthyEvent(t *testing.T) {

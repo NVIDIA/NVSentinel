@@ -27,6 +27,8 @@ resources:
     cpu: 100m
     memory: 128Mi
 
+# Optional checks, off by default: SysLogsNICDriverError, and SysLogsGPUStopChannelTimeout
+# (a non-fatal GPU event when the driver times out stopping a channel, as on a wedged GPU).
 enabledChecks: 
   - SysLogsXIDError
   - SysLogsSXIDError

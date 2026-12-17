@@ -1,0 +1,211 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+suite: webhook certificate providers
+templates:
+  - templates/certificate.yaml
+  - templates/ca-certificate.yaml
+  - templates/ca-issuer.yaml
+  - templates/selfsigned-issuer.yaml
+  - templates/mutatingwebhook.yaml
+  - templates/configmap.yaml
+  - templates/deployment.yaml
+  - templates/service.yaml
+release:
+  name: nvsentinel
+  namespace: nvsentinel
+set:
+  global.platformConnectorAuth.enabled: false
+tests:
+  - it: uses cert-manager by default
+    asserts:
+      - hasDocuments:
+          count: 1
+        template: templates/certificate.yaml
+      - hasDocuments:
+          count: 1
+        template: templates/ca-certificate.yaml
+      - hasDocuments:
+          count: 1
+        template: templates/ca-issuer.yaml
+      - hasDocuments:
+          count: 1
+        template: templates/selfsigned-issuer.yaml
+      - equal:
+          path: metadata.annotations["cert-manager.io/inject-ca-from"]
+          value: nvsentinel/preflight-ca
+        template: templates/mutatingwebhook.yaml
+      - notExists:
+          path: webhooks[0].clientConfig.caBundle
+        template: templates/mutatingwebhook.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: tls-certs
+            secret:
+              secretName: preflight-webhook-tls
+        template: templates/deployment.yaml
+
+  - it: uses cert-manager when certProvider is null
+    set:
+      webhook.certProvider: null
+    asserts:
+      - hasDocuments:
+          count: 1
+        template: templates/certificate.yaml
+      - hasDocuments:
+          count: 1
+        template: templates/ca-issuer.yaml
+      - equal:
+          path: metadata.annotations["cert-manager.io/inject-ca-from"]
+          value: nvsentinel/preflight-ca
+        template: templates/mutatingwebhook.yaml
+
+  - it: keeps a Secret name of only digits a string
+    set:
+      webhook.certProvider: user-supplied
+      webhook.userSuppliedCert.secretName: "123"
+      webhook.userSuppliedCert.caCert: |
+        -----BEGIN CERTIFICATE-----
+        MIIBfakeCA
+        -----END CERTIFICATE-----
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: tls-certs
+            secret:
+              secretName: "123"
+        template: templates/deployment.yaml
+
+  - it: uses the OpenShift service CA without cert-manager objects
+    set:
+      webhook.certProvider: openshift-service-ca
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/certificate.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/ca-issuer.yaml
+      - equal:
+          path: metadata.annotations["service.beta.openshift.io/inject-cabundle"]
+          value: "true"
+        template: templates/mutatingwebhook.yaml
+      - equal:
+          path: metadata.annotations["service.beta.openshift.io/serving-cert-secret-name"]
+          value: preflight-webhook-tls
+        template: templates/service.yaml
+
+  - it: uses the user's Secret and CA without cert-manager objects
+    set:
+      webhook.certProvider: user-supplied
+      webhook.userSuppliedCert.secretName: my-preflight-tls
+      webhook.userSuppliedCert.caCert: |
+        -----BEGIN CERTIFICATE-----
+        MIIBfakeCA
+        -----END CERTIFICATE-----
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/certificate.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/ca-certificate.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/ca-issuer.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/selfsigned-issuer.yaml
+      - notExists:
+          path: metadata.annotations
+        template: templates/mutatingwebhook.yaml
+      - equal:
+          path: webhooks[0].clientConfig.caBundle
+          value: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUJmYWtlQ0EKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=
+        template: templates/mutatingwebhook.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: tls-certs
+            secret:
+              secretName: my-preflight-tls
+        template: templates/deployment.yaml
+      - notExists:
+          path: metadata.annotations
+        template: templates/service.yaml
+
+  - it: fails without the Secret name
+    set:
+      webhook.certProvider: user-supplied
+      webhook.userSuppliedCert.caCert: |
+        -----BEGIN CERTIFICATE-----
+        MIIBfakeCA
+        -----END CERTIFICATE-----
+    template: templates/deployment.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: webhook.userSuppliedCert.secretName is required when webhook.certProvider is user-supplied
+
+  - it: fails without the CA
+    set:
+      webhook.certProvider: user-supplied
+      webhook.userSuppliedCert.secretName: my-preflight-tls
+    template: templates/mutatingwebhook.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: webhook.userSuppliedCert.caCert is required when webhook.certProvider is user-supplied
+
+  - it: fails when the CA is base64 encoded instead of PEM
+    set:
+      webhook.certProvider: user-supplied
+      webhook.userSuppliedCert.secretName: my-preflight-tls
+      webhook.userSuppliedCert.caCert: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUJmYWtlQ0EKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=
+    template: templates/mutatingwebhook.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: webhook.userSuppliedCert.caCert must be the PEM certificate of the CA
+
+  - it: fails when the CA value includes a private key
+    set:
+      webhook.certProvider: user-supplied
+      webhook.userSuppliedCert.secretName: my-preflight-tls
+      webhook.userSuppliedCert.caCert: |
+        -----BEGIN CERTIFICATE-----
+        MIIBfakeCA
+        -----END CERTIFICATE-----
+        -----BEGIN EC PRIVATE KEY-----
+        MHcfakeKEY
+        -----END EC PRIVATE KEY-----
+    template: templates/mutatingwebhook.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: webhook.userSuppliedCert.caCert must hold only CA certificates, not a private key
+
+  - it: accepts a bundle of two CA certificates
+    set:
+      webhook.certProvider: user-supplied
+      webhook.userSuppliedCert.secretName: my-preflight-tls
+      webhook.userSuppliedCert.caCert: |
+        -----BEGIN CERTIFICATE-----
+        MIIBoldCA
+        -----END CERTIFICATE-----
+        -----BEGIN CERTIFICATE-----
+        MIIBnewCA
+        -----END CERTIFICATE-----
+    template: templates/mutatingwebhook.yaml
+    asserts:
+      - exists:
+          path: webhooks[0].clientConfig.caBundle

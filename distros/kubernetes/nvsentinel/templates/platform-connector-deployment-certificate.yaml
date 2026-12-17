@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-{{- if and (include "nvsentinel.pcDeployment.enabled" .) (eq (include "nvsentinel.pcDeployment.tlsMode" .) "required") }}
+{{- if and (include "nvsentinel.pcDeployment.enabled" .) (eq (include "nvsentinel.pcDeployment.tlsMode" .) "required") (eq (include "nvsentinel.pcDeployment.certProvider" .) "cert-manager") }}
 # TLS for the deployment platform connector gRPC listener. A long-lived CA is
 # bootstrapped from the self-signed issuer and signs the short-lived server
 # certificate through a CA issuer. cert-manager writes that CA into ca.crt of

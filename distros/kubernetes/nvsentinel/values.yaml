@@ -154,16 +154,27 @@ global:
   # connection cannot disagree. Every field is optional; the defaults below
   # apply when unset.
   #
-  # tls.mode "required" is a cert-manager issued server certificate, verified
-  # by the publishers against the mounted CA. The only alternative is the
-  # explicitly named "insecureDevelopmentMode" (plaintext listener); the
-  # caller token crosses the pod network in gRPC metadata, so never use it
-  # outside development.
+  # tls.mode "required" is a TLS listener whose server certificate the
+  # publishers verify against the CA in ca.crt of the same Secret. The only
+  # alternative is the explicitly named "insecureDevelopmentMode" (plaintext
+  # listener); the caller token crosses the pod network in gRPC metadata, so
+  # never use it outside development.
+  #
+  # tls.certProvider says who creates that Secret:
+  #   "cert-manager" (default): the chart creates a CA and the server
+  #     certificate with cert-manager.
+  #   "user-supplied": you create a Secret in the release namespace with
+  #     tls.crt, tls.key and ca.crt, and set userSuppliedCert.secretName.
+  #     The chart then creates no cert-manager objects for this connector.
+  # See docs/configuration/platform-connectors.md#server-certificate.
   #
   # platformConnectorDeployment:
   #   grpcPort: 50051
   #   tls:
   #     mode: required
+  #     certProvider: cert-manager
+  #     userSuppliedCert:
+  #       secretName: ""
   platformConnectorDeployment: {}
 
   # Datastore configuration
@@ -175,8 +186,24 @@ global:
   #   global.mongodbStore.enabled: false   (skip deploying internal MongoDB)
   #
   # datastore:
-  #   # Database provider. Supported values: "mongodb", "postgresql"
+  #   # Datastore provider. Supported values: "mongodb", "postgresql", "kubernetes". "kubernetes" is Kubernetes
+  #   # mode: NodeHealth objects in place of a database, for clusters of up to about 1,900 nodes. It needs
+  #   # global.k8sdatastoreCrds.enabled: true, global.mongodbStore.enabled: false, postgresql.enabled: false, and
+  #   # health-events-analyzer, event-exporter and csp-health-monitor turned off. See
+  #   # docs/configuration/kubernetes-mode.md.
   #   provider: "mongodb"
+  #
+  #   # --- Kubernetes mode (provider "kubernetes") ---
+  #   # The chart applies these defaults; set a key only to change it. Set these keys only with
+  #   # provider "kubernetes": the chart refuses them with no provider.
+  #   kubernetes:
+  #     # How long the platform connector keeps its copy of the NodeHealth object of a node that gets no health
+  #     # event. A Go duration; 0 or less means 10m.
+  #     copyIdleTime: "10m"
+  #     # How long a NodeHealth object that holds nothing stays unchanged before the TTL controller deletes it.
+  #     # A Go duration of at least 1m. The TTL controller runs the janitor image, and it uses janitor.image,
+  #     # janitor.imagePullSecrets, janitor.resources and janitor.logLevel, also with janitor turned off.
+  #     objectIdleTime: "60m"
   #
   #   # --- MongoDB connection URI ---
   #   # External MongoDB (global.mongodbStore.enabled false): full URI only via Secret
@@ -226,6 +253,9 @@ global:
   #     existingSecret: ""
   #     # For x509: name of a Kubernetes Secret containing the client certificate.
   #     # Secret must have keys: tls.crt, tls.key, ca.crt.
+  #     # PostgreSQL client certificate authentication uses this Secret too. Then
+  #     # the chart creates no cert-manager objects for PostgreSQL; see
+  #     # docs/configuration/postgresql-store.md#certificates.
   #     clientCertSecretName: ""
   #     # For x509: Subject DN of the application user certificate.
   #     # Defaults to the NVIDIA internal DN if not set.
@@ -258,7 +288,7 @@ global:
   # provide updated certificates to new MongoDB connections.
   certificateRotationEnabled: false
 
-  # Shared metadata path used by metadata-collector and syslog-health-monitor
+  # Shared metadata path written by metadata-collector and read by health monitors
   metadataPath: /var/lib/nvsentinel/gpu_metadata.json
 
   # Kubelet's --root-dir. metadata-collector mounts <kubeletRootDir>/pod-resources
@@ -404,6 +434,9 @@ global:
     enabled: false
   preflight:
     enabled: false
+  # Installs the NodeHealth CRD, which Kubernetes mode needs, and the HealthEventResource CRD, which no component reads.
+  # Helm installs CRDs only at install: before an upgrade that turns on Kubernetes mode, and before each later
+  # upgrade, apply the CRDs of the chart.
   k8sdatastoreCrds:
     enabled: false
   slurmDrainMonitor:
@@ -558,6 +591,14 @@ platformConnector:
 
   postgresqlStore:
     clientCertMountPath: "/etc/ssl/client-certs"
+    # How long the node-local store connector keeps retrying a failed PostgreSQL write,
+    # counted from its first attempt. It retries at least mongodbStore.maxRetries times too.
+    # A write to a PostgreSQL that is down fails at once, so without this window the
+    # retries end after about 3.5s, before a restart or failover is over. Zero or omission
+    # selects 5m. Newer health events of the node wait in memory meanwhile, in order.
+    # In Kubernetes mode, it also keeps a failed NodeHealth write of the DaemonSet, except
+    # a new fault that finds no room in a full object.
+    retryWindow: 5m
 
   # gRPC sink connector - forwards health events to an external gRPC server
   # using the PlatformConnector HealthEventOccurredV1 RPC.
@@ -617,11 +658,12 @@ platformConnector:
     suppressionWindow: "3m"
     # How often expired dedup keys are removed from the in-memory tracker.
     cleanupInterval: "60s"
-    # Checks eligible for deduplication. Keep this focused on high-volume syslog
-    # fault streams; all other checks pass through unchanged.
+    # Checks eligible for deduplication. Keep this focused on high-volume Xid and
+    # SXID fault streams; all other checks pass through unchanged.
     includeChecks:
       - SysLogsXIDError
       - SysLogsSXIDError
+      - NVHVXIDError
 
   # Node metadata enrichment configuration
   # Health event transformers pipeline

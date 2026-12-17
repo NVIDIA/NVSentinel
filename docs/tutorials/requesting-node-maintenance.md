@@ -202,7 +202,7 @@ spec:
     checkName: PlannedMaintenance
     nodeName: ${NODE}
     isHealthy: false
-    isFatal: false
+    isFatal: false    # true in Kubernetes mode
     recommendedAction: NONE
     message: "Planned hardware maintenance"
 EOF
@@ -219,7 +219,7 @@ EOF
 | `recommendedAction` | No | The action after the drain. The default is `NONE`. |
 | `agent` | No | The name of your tool. |
 | `componentClass` | No | The part of the node that the maintenance affects. Use `Node`. |
-| `isFatal` | No | Use `false`, because planned maintenance is not a hardware fault. |
+| `isFatal` | No | Use `false`, because planned maintenance is not a hardware fault. In [Kubernetes mode](../kubernetes-mode.md), set `isFatal: true`. A request with `false` has no effect in that mode. |
 | `message` | No | A description that operators see. |
 | `spec.startTime` | No | When the maintenance starts. The time must be in the future. |
 
@@ -412,6 +412,8 @@ If the `HealthEventEmitted` condition is `True` but the node does not show `Sche
 
 5. **platform-connector rejected the health event.** For the authentication checks and the `platform_connector_auth_violations_total` metric, see [Lifecycle Manager Configuration](../configuration/lifecycle-manager.md#authentication).
 
+6. **The request sets `isFatal: false` in Kubernetes mode.** In [Kubernetes mode](../kubernetes-mode.md), NVSentinel keeps no health event that is not fatal. lifecycle-manager still sets `HealthEventEmitted` to `True`. Delete the request. Then create it again with `isFatal: true`.
+
 ### The drain state is drain-failed
 
 node-drainer failed to evict all pods from the node. The node stays cordoned. List the pods that are still on the node:
@@ -522,7 +524,7 @@ Follow these requirements:
 
 4. Create a cluster-scoped MaintenanceRequest (apiVersion
    nvsentinel.dgxc.nvidia.com/v1) named maintenance-[node]. In spec.healthEvent,
-   set version: 1, nodeName, isHealthy: false, isFatal: false,
+   set version: 1, nodeName, isHealthy: false, isFatal: false (true in Kubernetes mode),
    componentClass: Node, a checkName, a message and recommendedAction: NONE.
    Omit spec.startTime. NVSentinel acts when the MaintenanceRequest is created
    and does not wait for startTime.

@@ -497,7 +497,7 @@ func EnsureNodeEventNotPresent(ctx context.Context, t *testing.T,
 }
 
 // SelectTestNodeFromUnusedPool returns an uncordoned node carrying no leftover
-// quarantine state, and fails the test if there is none.
+// quarantine state or custom drain label, and fails the test if there is none.
 //
 // Uncordoned alone is not enough. A node can be uncordoned while still holding
 // the AggregatedNodeHealth taint or the quarantine annotations from an earlier
@@ -536,7 +536,7 @@ func SelectTestNodeFromUnusedPool(ctx context.Context, t *testing.T, client klie
 			continue
 		}
 
-		if hasQuarantineResidue(node) {
+		if hasQuarantineResidue(node) || hasCustomDrainLabel(node) {
 			contaminated = append(contaminated, name)
 			continue
 		}
@@ -547,17 +547,17 @@ func SelectTestNodeFromUnusedPool(ctx context.Context, t *testing.T, client klie
 	}
 
 	require.FailNowf(t, "no clean test node available",
-		"no node is both uncordoned and free of quarantine state from an earlier test. "+
+		"no node is both uncordoned and free of quarantine state or the custom drain label from an earlier test. "+
 			"This is a cleanup regression, not a reason to continue on a dirty node.\n"+
 			"  cordoned:   %v\n"+
-			"  residue (taint %q or annotations %v): %v\n"+
+			"  residue (taint %q, annotations %v or label %q): %v\n"+
 			"  unreadable: %v",
 		cordoned, AggregatedNodeHealthTaintKey,
 		[]string{
 			QuarantineHealthEventAnnotationKey,
 			QuarantineHealthEventIsCordonedAnnotationKey,
 			QuarantineHealthEventCordonPreExistingAnnotationKey,
-		}, contaminated, unreadable)
+		}, CustomDrainNodeLabelKey, contaminated, unreadable)
 
 	// Unreachable: require.FailNowf does not return.
 	return ""
@@ -583,6 +583,15 @@ func hasQuarantineResidue(node *v1.Node) bool {
 	}
 
 	return false
+}
+
+// hasCustomDrainLabel reports whether a node still carries the custom drain label from an earlier test.
+// node-drainer drains such a node with custom drain, and a test that expects eviction then waits for a
+// DrainRequest that nothing completes.
+func hasCustomDrainLabel(node *v1.Node) bool {
+	_, ok := node.Labels[CustomDrainNodeLabelKey]
+
+	return ok
 }
 
 // SelectTestNodeWithEmptyProviderID selects a test node with empty providerID.

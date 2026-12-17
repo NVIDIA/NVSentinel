@@ -15,14 +15,27 @@
 package nvhvclient
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
+	"time"
 
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/dynamicpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/verdict"
+)
+
+const (
+	timestampName = "google.protobuf.Timestamp"
+	valueName     = "google.protobuf.Value"
+
+	observedEvents           = "events"
+	observedDCGMUnknownCodes = "dcgm_unknown_codes"
 )
 
 // schema is NVHV's verdict schema as the monitor reads it: the Evaluate method
@@ -31,15 +44,18 @@ type schema struct {
 	method            string
 	request, response protoreflect.MessageDescriptor
 
-	xidFrom, xidTo   protoreflect.FieldDescriptor // the request's Xid window
-	version, results protoreflect.FieldDescriptor
-	check            checkFields
-	action           actionFields
-	valueString      protoreflect.FieldDescriptor // string_value of google.protobuf.Value
+	xidFrom, xidTo            protoreflect.FieldDescriptor // the request's Xid window
+	seconds, nanos            protoreflect.FieldDescriptor // of google.protobuf.Timestamp
+	version, results, skipped protoreflect.FieldDescriptor
+	check                     checkFields
+	action                    actionFields
+	valueString               protoreflect.FieldDescriptor // string_value of google.protobuf.Value
+	// valueIsStruct: observed values are google.protobuf.Value, so lists and structs can be read.
+	valueIsStruct bool
 }
 
 type checkFields struct {
-	id, severity, category, skipped, messages, action, entities, observed protoreflect.FieldDescriptor
+	id, severity, category, skipped, skipReason, messages, action, entities, observed protoreflect.FieldDescriptor
 }
 
 type actionFields struct {
@@ -114,13 +130,33 @@ func (s *schema) bind() error {
 	return nil
 }
 
-// bindVerdict finds the request's Xid window and the reply's top-level fields.
+// bindVerdict finds the reply's top-level fields and the request's Xid window.
 func (s *schema) bindVerdict() error {
 	f := &fieldFinder{}
-	s.xidFrom = f.require(s.request, "xid_from", protoreflect.Int64Kind, false)
-	s.xidTo = f.require(s.request, "xid_to", protoreflect.Int64Kind, false)
 	s.version = f.require(s.response, "schema_version", protoreflect.StringKind, false)
 	s.results = f.require(s.response, "check_results", protoreflect.MessageKind, true)
+
+	if f.err != nil {
+		return f.err
+	}
+
+	if skipped := s.response.Fields().ByName("skipped_checks"); skipped != nil {
+		if skipped.Kind() != protoreflect.MessageKind || !skipped.IsList() || skipped.IsMap() ||
+			skipped.Message().FullName() != s.results.Message().FullName() {
+			return fmt.Errorf("%w: %s.skipped_checks must be a repeated %s field",
+				ErrIncompatibleSchema, s.response.FullName(), s.results.Message().FullName())
+		}
+
+		s.skipped = skipped
+	}
+
+	return s.bindWindow()
+}
+
+func (s *schema) bindWindow() error {
+	f := &fieldFinder{}
+	s.xidFrom = f.require(s.request, "xid_from", protoreflect.MessageKind, false)
+	s.xidTo = f.require(s.request, "xid_to", protoreflect.MessageKind, false)
 
 	if f.err != nil {
 		return f.err
@@ -133,9 +169,28 @@ func (s *schema) bindVerdict() error {
 		if o := fd.ContainingOneof(); o != nil && !o.IsSynthetic() {
 			return fmt.Errorf("%w: %s must not be in a oneof", ErrIncompatibleSchema, fd.FullName())
 		}
+
+		// An NVHV that takes Unix seconds would misread the window.
+		if fd.Message().FullName() != timestampName {
+			return fmt.Errorf("%w: %s must be a %s", ErrIncompatibleSchema, fd.FullName(), timestampName)
+		}
 	}
 
-	return nil
+	ts := s.xidFrom.Message()
+	s.seconds = f.require(ts, "seconds", protoreflect.Int64Kind, false)
+	s.nanos = f.require(ts, "nanos", protoreflect.Int32Kind, false)
+
+	return f.err
+}
+
+// timestamp returns t, truncated to the microsecond, as a Timestamp value of fd.
+func (s *schema) timestamp(fd protoreflect.FieldDescriptor, t time.Time) protoreflect.Value {
+	ts := timestamppb.New(t.Truncate(time.Microsecond))
+	m := dynamicpb.NewMessage(fd.Message())
+	m.Set(s.seconds, protoreflect.ValueOfInt64(ts.GetSeconds()))
+	m.Set(s.nanos, protoreflect.ValueOfInt32(ts.GetNanos()))
+
+	return protoreflect.ValueOfMessage(m)
 }
 
 // bindCheck finds the fields of one check result.
@@ -156,6 +211,10 @@ func (s *schema) bindCheck() error {
 		return f.err
 	}
 
+	if err := s.bindSkipReason(cm); err != nil {
+		return err
+	}
+
 	if err := requireEnumValue(s.check.category, verdict.CategoryXid); err != nil {
 		return err
 	}
@@ -166,6 +225,27 @@ func (s *schema) bindCheck() error {
 	}
 
 	s.check.observed = observed
+
+	return nil
+}
+
+func (s *schema) bindSkipReason(cm protoreflect.MessageDescriptor) error {
+	skipReason := cm.Fields().ByName("skip_reason")
+	if skipReason == nil {
+		return nil
+	}
+
+	if skipReason.Kind() != protoreflect.EnumKind || skipReason.IsList() || skipReason.IsMap() {
+		return fmt.Errorf("%w: %s.skip_reason must be an enum field", ErrIncompatibleSchema, cm.FullName())
+	}
+
+	for _, name := range []string{verdict.SkipReasonArchUnsupported, verdict.SkipReasonCheckDisabled} {
+		if err := requireEnumValue(skipReason, name); err != nil {
+			return err
+		}
+	}
+
+	s.check.skipReason = skipReason
 
 	return nil
 }
@@ -222,13 +302,18 @@ func (s *schema) checkSeverities() error {
 
 // bindValue finds string_value in the message of an observed value.
 func (s *schema) bindValue() error {
+	vm := s.check.observed.MapValue().Message()
+	s.valueIsStruct = vm.FullName() == valueName
+
 	// A value without string_value just has no observed strings. If it has one,
 	// it must be a plain string: reading another type as a string would turn
 	// a number into text without any error.
-	s.valueString = s.check.observed.MapValue().Message().Fields().ByName("string_value")
-	if v := s.valueString; v != nil && (v.Kind() != protoreflect.StringKind || v.IsList() || v.IsMap()) {
+	v := vm.Fields().ByName("string_value")
+	if v != nil && (v.Kind() != protoreflect.StringKind || v.IsList() || v.IsMap()) {
 		return fmt.Errorf("%w: %s must be a string", ErrIncompatibleSchema, v.FullName())
 	}
+
+	s.valueString = v
 
 	return nil
 }
@@ -239,7 +324,7 @@ func (s *schema) decode(m protoreflect.Message) (*verdict.Verdict, error) {
 
 	list := m.Get(s.results).List()
 	for i := range list.Len() {
-		r, err := s.decodeResult(list.Get(i).Message())
+		r, err := s.decodeResult(list.Get(i).Message(), false)
 		if err != nil {
 			return nil, err
 		}
@@ -247,20 +332,35 @@ func (s *schema) decode(m protoreflect.Message) (*verdict.Verdict, error) {
 		v.Results = append(v.Results, r)
 	}
 
+	if s.skipped != nil {
+		skipped := m.Get(s.skipped).List()
+		for i := range skipped.Len() {
+			r, err := s.decodeResult(skipped.Get(i).Message(), true)
+			if err != nil {
+				return nil, err
+			}
+
+			v.Skipped = append(v.Skipped, r)
+		}
+	}
+
 	return v, nil
 }
 
 // decodeResult reads one check result. A severity the monitor does not know,
 // such as an unset one or a number missing from the enum, fails the whole
-// reply: dropping the result could lose an Xid for good.
-func (s *schema) decodeResult(m protoreflect.Message) (verdict.Result, error) {
+// reply for non-skipped check results: dropping the result could lose an Xid
+// or DCGM fault for good.
+func (s *schema) decodeResult(m protoreflect.Message, allowUnspecifiedSeverity bool) (verdict.Result, error) {
 	c := s.check
 
 	sev := verdict.Severity(enumName(m, c.severity))
-	if !slices.Contains(verdict.Severities, sev) {
+	if !allowUnspecifiedSeverity && !slices.Contains(verdict.Severities, sev) {
 		return verdict.Result{}, fmt.Errorf("%w: check %s has severity %s, which the monitor does not know",
 			ErrIncompatibleSchema, m.Get(c.id).String(), sev)
 	}
+
+	observedMap := m.Get(c.observed).Map()
 
 	r := verdict.Result{
 		CheckID:          m.Get(c.id).String(),
@@ -269,7 +369,16 @@ func (s *schema) decodeResult(m protoreflect.Message) (verdict.Result, error) {
 		Skipped:          m.Get(c.skipped).Bool(),
 		Messages:         stringList(m.Get(c.messages).List()),
 		AffectedEntities: stringList(m.Get(c.entities).List()),
-		ObservedStrings:  s.observedStrings(m.Get(c.observed).Map()),
+		ObservedStrings:  s.observedStrings(observedMap),
+		DCGMUnknownCodes: s.dcgmUnknownCodes(observedMap),
+	}
+
+	if c.skipReason != nil && m.Has(c.skipReason) {
+		r.SkipReason = enumName(m, c.skipReason)
+	}
+
+	if r.Category == verdict.CategoryXid {
+		r.XidEvents, r.XidEventsErr = s.xidEvents(observedMap)
 	}
 
 	if m.Has(c.action) {
@@ -281,7 +390,6 @@ func (s *schema) decodeResult(m protoreflect.Message) (verdict.Result, error) {
 	return r, nil
 }
 
-// observedStrings keeps the observed values that are strings.
 func (s *schema) observedStrings(m protoreflect.Map) map[string]string {
 	if s.valueString == nil {
 		return nil
@@ -291,18 +399,81 @@ func (s *schema) observedStrings(m protoreflect.Map) map[string]string {
 
 	m.Range(func(k protoreflect.MapKey, v protoreflect.Value) bool {
 		vm := v.Message()
-		if vm.Has(s.valueString) {
-			if out == nil {
-				out = map[string]string{}
-			}
-
-			out[k.String()] = vm.Get(s.valueString).String()
+		if !vm.Has(s.valueString) {
+			return true
 		}
+
+		if out == nil {
+			out = map[string]string{}
+		}
+
+		out[k.String()] = vm.Get(s.valueString).String()
 
 		return true
 	})
 
 	return out
+}
+
+// dcgmUnknownCodes decodes an observed google.protobuf.Value struct for
+// dcgm_unknown_codes into map[int64]int64. Non-integer keys or values fail the
+// whole map so a partial map can never clear an active fault.
+func (s *schema) dcgmUnknownCodes(m protoreflect.Map) map[int64]int64 {
+	if !s.valueIsStruct {
+		return nil
+	}
+
+	v := m.Get(protoreflect.ValueOfString(observedDCGMUnknownCodes).MapKey())
+	if !v.IsValid() {
+		return nil
+	}
+
+	data, err := protojson.Marshal(v.Message().Interface())
+	if err != nil {
+		return nil
+	}
+
+	var raw map[int64]*int64
+	if err := json.Unmarshal(data, &raw); err != nil || len(raw) == 0 {
+		return nil
+	}
+
+	parsed := make(map[int64]int64, len(raw))
+	for k, val := range raw {
+		if val == nil {
+			return nil
+		}
+
+		parsed[k] = *val
+	}
+
+	return parsed
+}
+
+// xidEvents reads an Xid result's observed "events"; missing or null means none.
+func (s *schema) xidEvents(m protoreflect.Map) ([]verdict.XidEvent, error) {
+	v := m.Get(protoreflect.ValueOfString(observedEvents).MapKey())
+	if !v.IsValid() {
+		return nil, nil
+	}
+
+	if !s.valueIsStruct {
+		return nil, fmt.Errorf("%w: observed values are not %s, so the Xid events cannot be read",
+			ErrIncompatibleSchema, valueName)
+	}
+
+	// A Value's JSON is the bare list.
+	data, err := protojson.Marshal(v.Message().Interface())
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert the observed Xid events to JSON: %w", err)
+	}
+
+	var events []verdict.XidEvent
+	if err := json.Unmarshal(data, &events); err != nil {
+		return nil, fmt.Errorf("failed to read the observed Xid events %s: %w", data, err)
+	}
+
+	return events, nil
 }
 
 // enumName is the name of an enum field's value, or its number if NVHV sent a

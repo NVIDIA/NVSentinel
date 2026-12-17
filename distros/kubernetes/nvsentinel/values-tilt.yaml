@@ -32,8 +32,9 @@ global:
       - "system:serviceaccount:nvsentinel:simple-health-client"
 
   # NOTE: Datastore configuration is provided by:
-  # - values-tilt-mongodb.yaml (default, when USE_POSTGRESQL is not set)
+  # - values-tilt-mongodb.yaml (default, when USE_POSTGRESQL and USE_KUBERNETES_DATASTORE are not set)
   # - values-tilt-postgresql.yaml (when USE_POSTGRESQL=1)
+  # - values-tilt-kubernetes.yaml (when USE_KUBERNETES_DATASTORE=1: Kubernetes mode, with no database)
   # This ensures proper configuration for both database backends
 
   # Audit logging enabled for Tilt development
@@ -522,6 +523,19 @@ node-drainer:
 
   partialDrainEnabled: true
 
+  # Only nodes with this label use custom drain. The custom drain end-to-end test labels its node, and
+  # tests/helpers/custom_drain.go holds the same label. The Tiltfile creates the DrainRequest CRD before
+  # node-drainer starts, and applies the drain-template ConfigMap with node-drainer.
+  customDrain:
+    enabled: true
+    nodeSelector: "e2e.nvsentinel.nvidia.com/custom-drain=true"
+    apiGroup: "nvsentinel.nvidia.com"
+    version: "v1alpha1"
+    kind: "DrainRequest"
+    resource: "drainrequests"
+    statusConditionType: "Complete"
+    statusConditionStatus: "True"
+
 
 health-events-analyzer:
   # The MongoDB annotation recovery E2E test supplies its rule at runtime.
@@ -783,6 +797,64 @@ health-events-analyzer:
                 }
               },
               "window": {"documents": ["unbounded", "current"]}
+            }
+          }
+        }
+      }
+      ''',
+      # The next three stages split a burst that a sticky XID kept open, so that it counts once per
+      # sticky window instead of once in total:
+      #   1. stickyJoin marks a sticky XID that came more than 15 seconds after the previous event
+      #      but stayed in its burst because it came within the sticky window.
+      #   2. burstStart is the time of each burst's first event, and burstHasStickyJoin is 1 when any
+      #      event in the burst is a stickyJoin.
+      #   3. In a burst with a stickyJoin, burstId becomes the start of the sticky window, counted from
+      #      burstStart, that the event falls in. Other bursts keep one burstId each.
+      # For example, Xid 109 every 20 seconds, 16 events, is one burst before stage 3 and 11 after it.
+      # 15 must equal the burst window (the $gt in the burstId stage above) and 30 the sticky window
+      # (the $lte in stickyXidWithin3Hours above).
+      '''
+      {
+        "$addFields": {
+          "stickyJoin": {
+            "$and": [
+              "$stickyXidWithin3Hours",
+              {"$ne": ["$prevTimestamp", null]},
+              {"$gt": [{"$subtract": ["$healthevent.generatedtimestamp.seconds", "$prevTimestamp"]}, 15]}
+            ]
+          }
+        }
+      }
+      ''',
+      '''
+      {
+        "$setWindowFields": {
+          "partitionBy": "$burstId",
+          "output": {
+            "burstStart": {"$min": "$healthevent.generatedtimestamp.seconds"},
+            "burstHasStickyJoin": {"$max": {"$cond": ["$stickyJoin", 1, 0]}}
+          }
+        }
+      }
+      ''',
+      '''
+      {
+        "$addFields": {
+          "burstId": {
+            "$cond": {
+              "if": {"$eq": ["$burstHasStickyJoin", 1]},
+              "then": {
+                "$add": [
+                  "$burstStart",
+                  {
+                    "$multiply": [
+                      {"$floor": {"$divide": [{"$subtract": ["$healthevent.generatedtimestamp.seconds", "$burstStart"]}, 30]}},
+                      30
+                    ]
+                  }
+                ]
+              },
+              "else": "$burstStart"
             }
           }
         }
@@ -4168,7 +4240,7 @@ health-events-analyzer:
     recommended_action = "CONTACT_SUPPORT"
     message = "Repeated non-fatal NIC port degradation on the same port - counter has cleared and re-tripped, or multiple non-fatal counters are degrading; investigate physical layer, cable, optics, or adapter"
     evaluate_rule = true
-    when = "event.agent == 'nic-health-monitor' && event.isFatal == false && event.isHealthy == false && event.checkName in ['InfiniBandDegradationCheck', 'EthernetDegradationCheck']"
+    when = "event.agent == 'nic-health-monitor' && event.isFatal == false && event.isHealthy == false && event.checkName in ['InfiniBandDegradationCheck', 'EthernetDegradationCheck'] && (size(event.errorCode) == 0 || event.errorCode[0] != 'rnr_nak_retry_err')"
     stage = [
       '''
       {
@@ -4205,7 +4277,8 @@ health-events-analyzer:
                   "this.healthevent.checkname",
                   ["InfiniBandDegradationCheck", "EthernetDegradationCheck"]
                 ]
-              }
+              },
+              {"$ne": ["this.healthevent.errorcode.0", "rnr_nak_retry_err"]}
             ]
           }
         }
@@ -4218,7 +4291,8 @@ health-events-analyzer:
           "healthevent.checkname": {"$in": ["InfiniBandDegradationCheck", "EthernetDegradationCheck"]},
           "healthevent.isfatal": false,
           "healthevent.ishealthy": false,
-          "healthevent.nodename": "this.healthevent.nodename"
+          "healthevent.nodename": "this.healthevent.nodename",
+          "$expr": {"$ne": [{"$arrayElemAt": ["$healthevent.errorcode", 0]}, "rnr_nak_retry_err"]}
         }
       }
       ''',

@@ -24,11 +24,14 @@ This document lists all Prometheus metrics that NVSentinel components expose.
   - [NVCRE Certification Monitor](#nvcre-certification-monitor)
   - [Kubernetes Object Monitor](#kubernetes-object-monitor)
   - [Slurm Drain Monitor](#slurm-drain-monitor)
+  - [NVHV Health Monitor](#nvhv-health-monitor)
 - [Change Stream Metrics](#change-stream-metrics)
 
 ---
 
 ## Fault Quarantine Module
+
+In [Kubernetes mode](kubernetes-mode.md), fault-quarantine does not emit `fault_quarantine_events_received_total`, `fault_quarantine_events_successfully_processed_total`, `fault_quarantine_event_handling_duration_seconds` and the two cold-start metrics. `fault_quarantine_event_backlog_count` stays `-1`, and `fault_quarantine_ruleset_evaluations_total` counts only matches. For the queue of fault-quarantine, see [Node Queue Metrics](#node-queue-metrics).
 
 ### Event Processing Metrics
 
@@ -80,13 +83,15 @@ This document lists all Prometheus metrics that NVSentinel components expose.
 |------------|------|--------|-------------|
 | `fault_quarantine_breaker_state` | Gauge | `state` | State of the fault quarantine breaker |
 | `fault_quarantine_breaker_utilization` | Gauge | - | Fraction of GPU nodes cordoned in the sliding window of the circuit breaker |
-| `fault_quarantine_breaker_threshold_nodes` | Gauge | `bound` | Cordoned-node count that trips the circuit breaker. The label shows which configured bound produced this count: `percentage`, `maxNodes`, `fleetSize` when clamped, or `noGPUNodes` when the circuit breaker counts no GPU nodes. In that last case, a node cordoned in the window that is still in the cluster trips the breaker |
+| `fault_quarantine_breaker_threshold_nodes` | Gauge | `bound` | Cordoned-node count that trips the circuit breaker. The label shows which configured bound produced this count: `percentage`, `maxNodes`, `fleetSize` when clamped, or `noGPUNodes` when the circuit breaker counts no GPU nodes. In that last case, a node cordoned in the window that is still in the cluster trips the breaker. When the standing bound trips the breaker, the label is `maxCordonedNodes` or `maxCordonedPercentage`. With no window bound, the label is empty and the value is `0` until the standing bound trips the breaker. In [Kubernetes mode](kubernetes-mode.md), a `maxCordonedPercentage` count is at least 2 |
 | `fault_quarantine_get_total_nodes_duration_seconds` | Histogram | `result` | Duration in seconds of each read of the GPU node count for the circuit breaker |
 | `fault_quarantine_get_total_nodes_errors_total` | Counter | `error_type` | Total number of errors when fault quarantine reads the GPU node count for the circuit breaker |
 
 ---
 
 ## Node Drainer Module
+
+In [Kubernetes mode](kubernetes-mode.md), node-drainer does not emit `node_drainer_events_received_total`, `node_drainer_event_handling_duration_seconds`, `node_drainer_queue_items_assigned_total` and `node_drainer_cancelled_event_total`. `node_drainer_queue_depth` stays `0`. `node_drainer_pod_eviction_duration_seconds` and `node_drainer_awaiting_completion_event_timestamp_seconds` count from the start of the drain. For the queue of node-drainer, see [Node Queue Metrics](#node-queue-metrics).
 
 ### Event Processing Metrics
 
@@ -111,22 +116,25 @@ This document lists all Prometheus metrics that NVSentinel components expose.
 | `node_drainer_awaiting_completion_event_timestamp_seconds` | Gauge | `node` | Unix time of the health event behind an `allowCompletion` drain that still waits for pods. This mode has no deadline, so alert on `time() -` this value. For its caveats, see [AllowCompletion Drain Metric](configuration/node-drainer.md#allowcompletion-drain-metric). |
 | `node_drainer_force_delete_pods_after_timeout` | Counter | `node`, `namespace` | Total number of node-drainer operations that reached the timeout and force deleted pods |
 | `node_drainer_partial_drains_total` | Counter | `node`, `entity_type`, `entity_value` | Total number of partial drains, by the entity that they targeted. Disabled by default. To enable it, set [`node-drainer.partialDrainEntityMetricEnabled`](configuration/node-drainer.md#partial-drain-entity-metric) to `true` |
-| `node_drainer_current_drain_stopped_nodes` | Gauge | `node` | Nodes whose state label is `drain-stopped`. The value is 1. The series is absent when the label has another value or when the node is deleted. The node informer sets the series from the live label, so a restart rebuilds it |
+| `node_drainer_current_drain_stopped_nodes` | Gauge | `node` | Nodes whose state label is `drain-stopped`. The value is 1. The series is absent when the label has another value or when the node is deleted. The node informer sets the series from the live label, so a restart rebuilds it. In dry run, node-drainer does not set the label, so a stop in dry run adds no series. A `drain-stopped` label written outside dry run is still reported until it is removed |
 
 ---
 
 ## Fault Remediation Module
+
+In [Kubernetes mode](kubernetes-mode.md), fault-remediation does not emit `fault_remediation_events_received_total` and `fault_remediation_event_handling_duration_seconds`. For the queue of fault-remediation, see [Node Queue Metrics](#node-queue-metrics).
 
 ### Event Processing Metrics
 
 | Metric Name | Type | Labels | Description |
 |------------|------|--------|-------------|
 | `fault_remediation_events_received_total` | Counter | - | Total number of health events received from the watcher |
-| `fault_remediation_events_processed_total` | Counter | `cr_status`, `node_name` | Total number of remediation events processed, by CR creation status. CR status values: `created`, `skipped` |
+| `fault_remediation_events_processed_total` | Counter | `cr_status`, `node_name` | Total number of remediation events processed, by CR creation status. CR status values: `created`, `skipped`, `stopped` |
 | `fault_remediation_processing_errors_total` | Counter | `error_type`, `node_name` | Total number of errors during event processing |
 | `fault_remediation_unsupported_actions_total` | Counter | `action`, `node_name` | Total number of health events with unsupported remediation actions |
 | `fault_remediation_event_handling_duration_seconds` | Histogram | - | Histogram of event handling durations |
 | `fault_remediation_cr_generate_duration_seconds` | Histogram | - | Time from drain completion (or quarantine completion, if the drain timestamp is not available) to maintenance CR creation. Buckets: Prometheus DefBuckets |
+| `fault_remediation_current_remediation_stopped_nodes` | Gauge | `node_name` | Nodes whose state label is `remediation-stopped`. The value is 1. The series is absent when the label has another value or when the node is deleted. fault-remediation watches only the nodes with this label, so a restart rebuilds the gauge. With leader election, only the leader reports it. In dry run, fault-remediation does not set the label, so a stop in dry run adds no series. A `remediation-stopped` label written outside dry run is still reported until it is removed |
 
 ### Log Collector Metrics
 
@@ -192,7 +200,7 @@ The labeler chart runs two Deployments, `labeler` and `nvidia-labeler`. Only `nv
 | `gpu_reset_duration_seconds` | Histogram | `node`, `status` | The end-to-end duration of GPU reset workflows, from controller acknowledgment to completion, labeled by their final status |
 | `gpu_reset_active_requests` | Gauge | `node` | The number of GPU reset requests in progress |
 | `gpu_reset_failure_reasons_total` | Counter | `node`, `reason` | Total number of GPU reset failures, labeled by the specific reason |
-| `janitor_ttl_deletions_total` | Counter | `kind` | Total number of CRs that the TTL reconciler deleted, labeled by kind |
+| `janitor_ttl_deletions_total` | Counter | `kind` | Total number of CRs that the TTL reconciler deleted, labeled by kind. In Kubernetes mode, nvsentinel-ttl-controller counts its deletes of idle NodeHealth objects with `kind="NodeHealth"` |
 
 ### External Remediation Metrics
 
@@ -201,6 +209,16 @@ The labeler chart runs two Deployments, `labeler` and `nvidia-labeler`. Only `nv
 | `nvsentinel_external_remediation_total` | Counter | `phase`, `result` | Lifecycle transitions of ExternalRemediationRequest objects, labeled by phase and outcome |
 | `nvsentinel_external_remediation_open` | Gauge | `node`, `recommended_action`, `state` | Open ExternalRemediationRequest objects, by node, action, and substate |
 | `nvsentinel_external_remediation_age_seconds` | Histogram | `recommended_action`, `result` | Age of an ExternalRemediationRequest at close time |
+
+### TTL Controller Metrics
+
+In [Kubernetes mode](kubernetes-mode.md), nvsentinel-ttl-controller exports these metrics. It runs the janitor image, so it also exports `janitor_ttl_deletions_total`, with `kind="NodeHealth"` for its deletes.
+
+| Metric Name | Type | Labels | Description |
+|------------|------|--------|-------------|
+| `nvsentinel_nodehealth_open_faults` | Gauge | `agent`, `check_name` | Open faults in the NodeHealth objects, for each agent and check. A check with no open fault has no series |
+| `nvsentinel_nodehealth_open_fault_oldest_age_seconds` | Gauge | `agent`, `check_name` | Seconds since the last written health event of the oldest open fault, for each agent and check. The age grows until platform-connectors writes the fault again or the fault clears. Thus, a stale fault and a real fault that waits for a repair both get old. For an alert, see [Metrics and Alerts](configuration/kubernetes-mode.md#metrics-and-alerts) |
+| `controller_runtime_reconcile_errors_total` | Counter | `controller` | With `controller="nodehealth-ttl"`, the passes of nvsentinel-ttl-controller that failed, for example on a failed read of a Node or a failed delete. nvsentinel-ttl-controller tries such a pass again |
 
 ---
 
@@ -235,7 +253,7 @@ sum(rate(platform_connector_auth_violations_total{reason=~"node_mismatch|token_i
 
 ### Prometheus Connector Metrics
 
-Every health monitor publishes through the platform connector, so this one metric covers `gpu-health-monitor`, `syslog-health-monitor`, `nic-health-monitor`, `csp-health-monitor`, `kubernetes-object-monitor` and `health-events-analyzer` without per-monitor instrumentation. Enable it with `platformConnector.promConnector.enabled` (default `false`, like the other optional connectors).
+Every health monitor publishes through the platform connector, so this one metric covers `gpu-health-monitor`, `syslog-health-monitor`, `nic-health-monitor`, `nvhv-health-monitor`, `csp-health-monitor`, `kubernetes-object-monitor` and `health-events-analyzer` without per-monitor instrumentation. Enable it with `platformConnector.promConnector.enabled` (default `false`, like the other optional connectors).
 
 | Metric Name | Type | Labels | Description |
 |------------|------|--------|-------------|
@@ -272,6 +290,16 @@ Both roles of the platform connector, the node-local DaemonSet and the deploymen
 | `platform_connector_store_batches_total` | Counter | `outcome` | Batches that either role wrote to the datastore: `stored`, or `duplicate` (a resend or a retried batch whose events already existed). The platform connector treats a duplicate like a store |
 | `platform_connector_best_effort_failures_total` | Counter | `connector`, `reason` | Deployment platform connector only. Work that a best-effort connector (`kubernetes` node conditions and Events, `grpcsink` forwards) did not finish, although the platform connector acknowledged the batch. Reasons: `failed` or `timeout`. The node shows the old state until the next report from the monitor |
 
+### Kubernetes Mode Store Metrics
+
+Both roles of the platform connector expose these metrics only in [Kubernetes mode](kubernetes-mode.md). In that mode, they write no batch to a datastore, so `platform_connector_store_batches_total` has no series.
+
+| Metric Name | Type | Labels | Description |
+|------------|------|--------|-------------|
+| `platform_connector_nodehealth_writes_total` | Counter | `node`, `reason` | Writes of NodeHealth objects, by node and reason. Reasons: `open`, `change`, `clear`, `report_again`, `force_publish`. A write with more than one reason counts one time for each reason |
+| `platform_connector_nodehealth_rejected_faults_total` | Counter | - | Attempts to open a new fault in a full NodeHealth object, one count for each attempt. The deployment platform connector replies `RESOURCE_EXHAUSTED`, so that the monitor sends the batch again. The DaemonSet tries the batch again until its retries run out |
+| `platform_connector_nodehealth_dropped_faults_total` | Counter | - | New faults that the DaemonSet dropped, one count for each fault. The NodeHealth object was still full when the retries of the DaemonSet ran out or its loop stopped. Kubernetes mode keeps no record of these faults |
+
 ### Workqueue Metrics
 
 These metrics track the performance of the internal ring buffer workqueue:
@@ -287,6 +315,8 @@ These metrics track the performance of the internal ring buffer workqueue:
 | `platform_connector_workqueue_unfinished_work_seconds_{name}` | Gauge | `workqueue` | The total time in seconds of work in progress in the platform connector workqueue |
 
 **Note:** At runtime, the actual workqueue name replaces `{name}` in the metric names.
+
+In Kubernetes mode, the DaemonSet adds the workqueue `nodeHealth`, for example `platform_connector_workqueue_retries_total_nodeHealth`.
 
 ### gRPC Sink Connector Metrics
 
@@ -370,7 +400,9 @@ These metrics track the performance of the internal ring buffer workqueue:
 
 | Metric Name | Type | Labels | Description |
 |------------|------|--------|-------------|
+| `metadata_collector_gpus_skipped_total` | Counter | - | GPUs that NVML lists but whose handle, UUID, PCI address, or name could not be read. A successful collection leaves them out of `gpus` in `gpu_metadata.json`, and their topology can appear in `unidentified_gpus`. If all detected GPUs are skipped, or a GPU is skipped and the NIC topology could not be collected, collection fails and the previous file stays unchanged |
 | `metadata_collector_collection_completed_timestamp_seconds` | Gauge | - | Unix time when GPU metadata collection completed, or 0 while the collection still runs. Collection can block on a stuck GPU driver. So a value of 0 long after the process start means that the collection has stalled |
+| `metadata_collector_nvidia_smi_failures_total` | Counter | `command` | nvidia-smi steps (`nvlink`, `topo`) whose output could not be used, for example a timeout on a stuck GPU driver. Collection still completes, unless a GPU was also skipped and `topo` failed (see `metadata_collector_gpus_skipped_total`). A failed step's fields are taken from the previous metadata file when it is from the same driver version and GPUs. Nothing is written when collection is cut short by shutdown |
 
 ### Pod Mapper Metrics
 
@@ -401,6 +433,15 @@ These counters report the wins and the evaluation errors of each rule set. A dec
 |------------|------|--------|-------------|
 | `nvsentinel_rule_set_matches_total` | Counter | `service`, `rule_set` | Total number of decisions that a rule set won |
 | `nvsentinel_rule_set_errors_total` | Counter | `service`, `rule_set` | Total number of rule set evaluations that returned an error. Each failed attempt adds one, and each retry is an attempt |
+
+### Node Queue Metrics
+
+fault-quarantine, node-drainer and fault-remediation expose these gauges only in [Kubernetes mode](kubernetes-mode.md). In that mode, each module keeps a queue of the nodes to check. The `service` label names the module: `fault-quarantine`, `node-drainer` or `fault-remediation`.
+
+| Metric Name | Type | Labels | Description |
+|------------|------|--------|-------------|
+| `nvsentinel_node_queue_length` | Gauge | `service` | Number of nodes that wait in the queue for a pass. A node that waits for a retry or a requeue delay does not count |
+| `nvsentinel_node_queue_oldest_wait_seconds` | Gauge | `service` | Seconds that the node that waits longest in the queue has waited for its pass. `0` when no node waits. A value that grows shows a pass that does not end |
 
 ---
 
@@ -492,7 +533,7 @@ SXID errors are NVSwitch-related errors:
 
 | Metric Name | Type | Labels | Description |
 |------------|------|--------|-------------|
-| `syslog_health_monitor_sxid_errors` | Counter | `node`, `err_code`, `link`, `nvswitch` | Total number of SXID errors found |
+| `syslog_health_monitor_sxid_errors` | Counter | `node`, `err_code`, `link`, `nvswitch` | Total number of SXID errors found. Switch-scope SXid lines (no `Link` segment in the kernel line) carry `link="-1"` |
 
 #### GPU Fallen Off Bus Metrics
 
@@ -505,6 +546,15 @@ SXID errors are NVSwitch-related errors:
 | Metric Name | Type | Labels | Description |
 |------------|------|--------|-------------|
 | `syslog_health_monitor_nic_driver_errors` | Counter | `node`, `event`, `severity` | Total number of NIC driver or firmware errors detected in kernel logs |
+
+#### Check Freshness Metrics
+
+The liveness probe tracks the polling loop, and it counts failed runs as activity. These gauges show, for each configured check, when it last ran and when it last succeeded. Both are set at startup. To measure how long a check has had no completed run, use `time() - metric`; this includes a stall in the first run. A check whose completed gauge advances while its success gauge stays behind is running but failing, for example because its journal cannot be read. While a post-reboot flush is pending, the monitor skips all checks, so neither gauge advances.
+
+| Metric Name | Type | Labels | Description |
+|------------|------|--------|-------------|
+| `syslog_health_monitor_check_last_completed_timestamp_seconds` | Gauge | `node`, `check` | Unix timestamp of monitor startup or the last run of the check, successful or not |
+| `syslog_health_monitor_check_last_success_timestamp_seconds` | Gauge | `node`, `check` | Unix timestamp of monitor startup or the last successful run of the check |
 
 ---
 
@@ -596,11 +646,25 @@ The CSP health monitor tracks cloud provider maintenance events and node health 
 
 ---
 
+### NVHV Health Monitor
+
+| Metric Name | Type | Labels | Description |
+|------------|------|--------|-------------|
+| `nvhv_health_monitor_unreachable` | Gauge | `node` | `1` while the calls of the monitor to NVHV fail, and `0` while NVHV answers. A call also fails when the verdict schema of NVHV does not match the monitor |
+| `nvhv_health_monitor_evaluate_failures_total` | Counter | `node`, `code` | Failed calls to NVHV. `code` is the gRPC status code, such as `Unavailable` or `DeadlineExceeded`, or `IncompatibleSchema` when the verdict schema of NVHV lacks something that the monitor needs |
+| `nvhv_health_monitor_events_published_total` | Counter | `node`, `check_name`, `is_fatal`, `is_healthy` | Health events that the platform connector accepted. |
+| `nvhv_health_monitor_publish_failures_total` | Counter | `node` | Batches that the platform connector did not accept. This includes batches that it rejected permanently. The monitor does not send a batch again: the next poll computes the events again from its own verdict. So a rejected batch is dropped, and a fault that passes before the next poll is not sent |
+| `nvhv_health_monitor_xid_processing_errors_total` | Counter | `node`, `reason` | Xid results and GPU resets that the monitor could not turn into a health event. `reason` is `events_unreadable` (the Xid lines of a result could not be read), `insufficient_data` (a `CRITICAL` or `WARNING` Xid result lists no Xid line), `reset_lines_unreadable` (the GPU reset lines could not be read) or `reset_gpu_unknown` (a reset GPU is not in the GPU metadata file) |
+
+---
+
 ## Change Stream Metrics
 
 `store-client` emits these metrics, so they appear on every module that reads the change stream, on both the MongoDB and PostgreSQL providers. These modules are `event-exporter`, `fault-quarantine`, `health-events-analyzer`, `node-drainer`, and `fault-remediation`. The `client` label is the name of the consumer.
 
 `datastore_connected` is the one exception in this table. Only `fault-quarantine`, `node-drainer` and `fault-remediation` export it, and it carries no `client` label.
+
+[Kubernetes mode](kubernetes-mode.md) has no change stream, so the modules emit none of these metrics in that mode, except `datastore_connected`. In Kubernetes mode, `datastore_connected` is `1` after the module synced its cache of NodeHealth objects.
 
 | Metric Name | Type | Labels | Description |
 |------------|------|--------|-------------|

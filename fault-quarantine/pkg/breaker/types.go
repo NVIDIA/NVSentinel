@@ -121,6 +121,12 @@ type Config struct {
 	// meaning as the fleet is resized.
 	TripMaxCordonedPercentage float64
 
+	// StandingFloor is the smallest standing threshold that TripMaxCordonedPercentage gives. Zero means no floor. An
+	// explicit TripMaxCordonedNodes below it still binds. Kubernetes mode sets 2, because its default of 10% gives a
+	// limit of one node on 10 or fewer GPU nodes. With that limit, the first quarantine trips the breaker at the
+	// release of the node.
+	StandingFloor int
+
 	// K8sClient provides operations for node counts and ConfigMap state persistence
 	K8sClient K8sClientOperations
 

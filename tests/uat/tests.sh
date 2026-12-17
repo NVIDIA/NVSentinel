@@ -26,7 +26,7 @@ get_epoch_time() {
     date -d "$ts" +%s 2>/dev/null || date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "$ts" +%s 2>/dev/null
 }
 
-# Written by fault-remediation in dry-run as well as live.
+# No module sets it in dry-run. A label left by a run outside dry-run stays.
 NVSENTINEL_STATE_LABEL="dgxc.nvidia.com/nvsentinel-state"
 
 # Helm global.dryRun is one switch; fault-remediation's args are enough.
@@ -47,11 +47,36 @@ discover_dry_run() {
     fi
 
     log "NVSentinel dry-run mode: $NVSENTINEL_DRY_RUN"
+
+    if [[ "$NVSENTINEL_DRY_RUN" == "true" ]]; then
+        check_dry_run_log_level
+    fi
+}
+
+# In dry-run the remediation decision is read from an info log of
+# fault-remediation, which warn and error suppress. Fail before any fault is
+# injected rather than time out after it.
+check_dry_run_log_level() {
+    local level
+
+    if ! level=$(kubectl get deployment -n nvsentinel -l app.kubernetes.io/name=fault-remediation -o json \
+        | jq -r '[.items[].spec.template.spec.containers[] | select(.name == "fault-remediation")
+            | .env[]? | select(.name == "LOG_LEVEL") | .value // ""] | first // ""'); then
+        error "Failed to read the log level of fault-remediation"
+    fi
+
+    level=$(tr -d '[:space:]' <<<"$level" | tr '[:upper:]' '[:lower:]')
+
+    case "$level" in
+        warn|warning|error)
+            error "fault-remediation logs at $level, which suppresses the info log that the dry-run check reads: set its logLevel to info or debug"
+            ;;
+    esac
 }
 
 # Dry-run does not reboot. After Test 1 we restart the node-local DCGM
-# hostengine (clears the injected XID) and strip FQ/FR node metadata (FQ will
-# not remove the state label in dry-run). Same strip when each test exits.
+# hostengine (clears the injected XID) and strip FQ/FR node metadata, and a
+# state label left by a run outside dry-run. Same strip when each test exits.
 UAT_CLEANUP_NODE=""
 
 reset_dry_run_node_state() {
@@ -514,35 +539,76 @@ wait_for_node_unquarantine() {
     error "Timeout waiting for node $node to be uncordoned"
 }
 
-# Dry-run creates no CR. remediation-succeeded is set after that skipped
-# create, so it is the last remediation signal.
+# Dry-run creates no CR and sets no state label. fault-remediation logs the
+# label value that it does not set, and remediation-succeeded follows the
+# skipped create, so it is the last remediation signal. The match depends on
+# the log message of the dry-run state manager in commons/pkg/statemanager.
+# wait_for_dry_run_remediation_decision NODE TIMEOUT TEST_START_TS
 wait_for_dry_run_remediation_decision() {
     local node=$1
     local timeout=$2
+    local test_start_ts=$3
     local elapsed=0
+    # Polls in a row whose log read failed: a minute, which a restarting pod
+    # comes back within and missing RBAC does not.
+    local read_failures=0
+    local max_read_failures=12
 
-    log "fault-remediation is in dry-run, waiting for the remediation state on node $node..."
+    # Without it --since cannot exclude an earlier run.
+    if [[ ! "$test_start_ts" =~ ^[0-9]+$ ]]; then
+        error "The dry-run remediation check needs the test start time in epoch seconds, got '$test_start_ts'"
+    fi
+
+    log "fault-remediation is in dry-run, waiting for its remediation decision on node $node..."
 
     while [[ $elapsed -lt $timeout ]]; do
-        local state
-        state=$(kubectl get node "$node" -o json \
-            | jq -r --arg label "$NVSENTINEL_STATE_LABEL" '.metadata.labels[$label] // ""')
+        # The kubelet applies --since from its own clock, so the offset between
+        # this host and the node cancels out. date +%s truncates both times, so
+        # one second less keeps out lines from just before the test start.
+        # --since=0s would read the whole log, so wait for a positive window.
+        local since=$(( $(date +%s) - test_start_ts - 1 ))
+        if (( since > 0 )); then
+            local logs="" state="" tmp_err
+            tmp_err=$(mktemp)
+            if logs=$(kubectl logs -n nvsentinel -l app.kubernetes.io/name=fault-remediation -c fault-remediation \
+                    --tail=-1 --since="${since}s" 2>"$tmp_err"); then
+                read_failures=0
+            else
+                read_failures=$((read_failures + 1))
+                log "Warning: failed to read fault-remediation logs ($read_failures/$max_read_failures): $(cat "$tmp_err")"
+            fi
+            rm -f "$tmp_err"
 
-        case "$state" in
-            remediation-succeeded)
-                log "fault-remediation completed on node $node with no custom resource created ✓"
-                return 0
-                ;;
-            remediation-failed)
-                error "fault-remediation gave up on node $node: $NVSENTINEL_STATE_LABEL=$state"
-                ;;
-        esac
+            # Lines read before a failure still count. A line that is not a
+            # JSON object is skipped.
+            if ! state=$(jq -R -r --arg node "$node" '
+                    fromjson? | objects
+                    | select(.msg == "Not setting node state label in dry run" and .node == $node)
+                    | .value | select(. == "remediation-succeeded" or . == "remediation-failed")' <<<"$logs" \
+                | tail -1); then
+                error "Failed to parse the fault-remediation logs"
+            fi
+
+            case "$state" in
+                remediation-succeeded)
+                    log "fault-remediation completed on node $node with no custom resource created ✓"
+                    return 0
+                    ;;
+                remediation-failed)
+                    error "fault-remediation gave up on node $node: it would set $NVSENTINEL_STATE_LABEL=$state"
+                    ;;
+            esac
+
+            if (( read_failures >= max_read_failures )); then
+                error "Could not read the fault-remediation logs on $read_failures polls in a row, so its dry-run remediation decision on node $node cannot be seen"
+            fi
+        fi
 
         sleep 5
         elapsed=$((elapsed + 5))
     done
 
-    error "Timeout waiting for fault-remediation to record a remediation state on node $node: in dry-run it creates no custom resource, but must still label the node"
+    error "Timeout waiting for the remediation decision on node $node: in dry-run fault-remediation creates no custom resource and sets no label, but must still log the label value that it does not set"
 }
 
 REBOOTNODE_RESOURCE="rebootnodes.janitor.dgxc.nvidia.com"
@@ -597,7 +663,7 @@ log_node_rebootnodes() {
 # wait_for_boot_id_change NODE ORIGINAL_BOOT_ID [TEST_START_TS]
 # With TEST_START_TS, also watches the node's RebootNode and fails as soon as
 # its reboot signal fails, instead of waiting UAT_REBOOT_TIMEOUT for a reboot
-# that will not come.
+# that will not come. Dry-run needs TEST_START_TS.
 wait_for_boot_id_change() {
     local node=$1
     local original_boot_id=$2
@@ -608,7 +674,7 @@ wait_for_boot_id_change() {
     local watch_rebootnodes=false
 
     if [[ "${NVSENTINEL_DRY_RUN:-false}" == "true" ]]; then
-        wait_for_dry_run_remediation_decision "$node" "$timeout"
+        wait_for_dry_run_remediation_decision "$node" "$timeout" "$test_start_ts"
         return 0
     fi
 
@@ -673,7 +739,7 @@ wait_for_gpu_reset() {
     local matching_crd=""
 
     if [[ "${NVSENTINEL_DRY_RUN:-false}" == "true" ]]; then
-        wait_for_dry_run_remediation_decision "$node" "$timeout"
+        wait_for_dry_run_remediation_decision "$node" "$timeout" "$current_ts"
         return 0
     fi
 

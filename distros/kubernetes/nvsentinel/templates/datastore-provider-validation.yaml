@@ -12,10 +12,49 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Renders nothing; only validates. The modules have the kubernetes datastore provider of ADR-067, but the
-# chart cannot deploy Kubernetes mode. It renders no RBAC for NodeHealth objects, and it does not disable the
-# components that need a database. So the chart refuses the provider.
+# Renders nothing; only validates. Kubernetes mode keeps the open faults of each node in a NodeHealth object in place
+# of a database. The chart refuses the values that this mode cannot run with, and names all of them in one message.
 {{- $datastore := (.Values.global | default dict).datastore | default dict }}
 {{- if eq ($datastore.provider | default "") "kubernetes" }}
-{{- fail "global.datastore.provider is \"kubernetes\", but this release of the chart cannot deploy Kubernetes mode. Set global.datastore.provider to \"mongodb\" or \"postgresql\"." }}
+{{- $global := .Values.global | default dict }}
+{{- $problems := list }}
+{{- if not ($global.k8sdatastoreCrds | default dict).enabled }}
+{{- $problems = append $problems "set global.k8sdatastoreCrds.enabled to true, because Kubernetes mode needs the NodeHealth CRD" }}
+{{- end }}
+{{- /* Helm installs a subchart unless its condition is the boolean false. A null, an empty string or 0 keeps the
+subchart on, so each toggle below counts as on unless it is the boolean false. */}}
+{{- $on := ($global.mongodbStore | default dict).enabled }}
+{{- if not (and (kindIs "bool" $on) (not $on)) }}
+{{- $problems = append $problems "set global.mongodbStore.enabled to false, because Kubernetes mode runs with no database" }}
+{{- end }}
+{{- $on = (.Values.postgresql | default dict).enabled }}
+{{- if not (and (kindIs "bool" $on) (not $on)) }}
+{{- $problems = append $problems "set postgresql.enabled to false, because Kubernetes mode runs with no database" }}
+{{- end }}
+{{- range $key, $component := dict "healthEventsAnalyzer" "health-events-analyzer" "eventExporter" "event-exporter" "cspHealthMonitor" "csp-health-monitor" }}
+{{- $on = (index $global $key | default dict).enabled }}
+{{- if not (and (kindIs "bool" $on) (not $on)) }}
+{{- $problems = append $problems (printf "set global.%s.enabled to false, because %s needs a database" $key $component) }}
+{{- end }}
+{{- end }}
+{{- with $problems }}
+{{- fail (printf "global.datastore.provider is \"kubernetes\", but Kubernetes mode cannot run with these values: %s." (join "; " .)) }}
+{{- end }}
+{{- end }}
+{{- /* Any key under global.datastore moves every database client to the datastore ConfigMap. With no provider, that
+ConfigMap has no database settings, so a key of Kubernetes mode stops the clients of the bundled MongoDB.
+hasKey also catches an empty kubernetes block, which still makes global.datastore non-empty. */}}
+{{- if and (hasKey $datastore "kubernetes") (not $datastore.provider) }}
+{{- fail "global.datastore.kubernetes is set, but global.datastore.provider is empty. Set global.datastore.provider to \"kubernetes\", or remove global.datastore.kubernetes. To use the bundled MongoDB, remove all of global.datastore." }}
+{{- end }}
+
+{{- /*
+With a user-supplied PostgreSQL client Secret, the chart creates no
+postgresql-server-cert. The bundled PostgreSQL would then wait for that Secret
+forever, and every client with it, so refuse the render.
+*/}}
+{{- $pg := .Values.postgresql | default dict }}
+{{- $pgTLS := $pg.tls | default dict }}
+{{- if and $pg.enabled $pgTLS.enabled (include "nvsentinel.datastore.postgresClientCertEnabled" . | eq "true") (($datastore.auth | default dict).clientCertSecretName) (eq ($pgTLS.certificatesSecret | default "") "postgresql-server-cert") }}
+{{- fail "global.datastore.auth.clientCertSecretName is set, so the chart does not create the postgresql-server-cert Secret that postgresql.tls.certificatesSecret names. Set postgresql.tls.certificatesSecret to the Secret with the server certificate of the bundled PostgreSQL." }}
 {{- end }}
