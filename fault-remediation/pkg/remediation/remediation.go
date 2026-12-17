@@ -239,7 +239,7 @@ func templateDataFromEvent(healthEvent *protos.HealthEvent, healthEventID, trace
 		HealthEventID:            healthEventID,
 		TraceID:                  traceID,
 		SpanID:                   spanID,
-		RecommendedAction:        healthEvent.RecommendedAction,
+		RecommendedAction:        model.GetEffectiveAction(healthEvent),
 		RecommendedActionName:    recommendedActionName,
 		ImpactedEntityScopeValue: impactedEntityScopeValue,
 		HealthEvent:              healthEvent,

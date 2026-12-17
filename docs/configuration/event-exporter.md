@@ -332,8 +332,9 @@ The expression uses the same vocabulary as the [override transformer](platform-c
 | `event.errorCode` | **list of string** |
 | `event.isFatal` | bool |
 | `event.isHealthy` | bool |
-| `event.recommendedAction` | string, the enum name such as `NONE` or `CONTACT_SUPPORT` |
-| `event.customRecommendedAction` | string, the custom action name as sent. Also check `event.recommendedAction == 'CUSTOM'`, because an event with a built-in action can also have a name |
+| `event.recommendedAction` | string, the enum name such as `NONE` or `CONTACT_SUPPORT`. For an escalation ladder, the first tier: its name, or `CUSTOM` for a custom action |
+| `event.customRecommendedAction` | string, the custom action name as sent. For an escalation ladder whose first tier is a custom action, the name of that action. Also check `event.recommendedAction == 'CUSTOM'`, because an event with a built-in action can also have a name |
+| `event.escalationActions` | **list of string**, the escalation ladder in order from the first tier. Empty for an event without a ladder |
 | `event.nodeName` | string |
 | `event.metadata` | map of string to string |
 | `event.message` | string |

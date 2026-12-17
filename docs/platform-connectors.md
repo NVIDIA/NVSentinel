@@ -138,7 +138,7 @@ Platform Connectors processes health events through a configurable transformer p
 
 ### Event Deduplication
 
-Platform Connectors marks repeated health events for the configured checks as `STORE_AND_ANALYSE` within a configurable burst window. It does this before it sends the health events to the connectors. The deduplication key uses `nodeName`, `checkName`, sorted `entitiesImpacted`, sorted `errorCode`, `processingStrategy`, `isHealthy`, and `recommendedAction` (plus `customRecommendedAction` when the action is `CUSTOM`). Health events that differ only in their message do not create distinct faults.
+Platform Connectors marks repeated health events for the configured checks as `STORE_AND_ANALYSE` within a configurable burst window. It does this before it sends the health events to the connectors. The deduplication key uses `nodeName`, `checkName`, sorted `entitiesImpacted`, sorted `errorCode`, `processingStrategy`, `isHealthy`, and `recommendedAction` (plus `customRecommendedAction` when the action is `CUSTOM`, and `escalationActions` when it is `USE_ESCALATION_LADDER`). Health events that differ only in their message do not create distinct faults.
 
 The deduplicator uses `STORE_AND_ANALYSE`, not `STORE_ONLY`, on purpose. With `STORE_AND_ANALYSE`, health-events-analyzer still ingests the deduplicated health events for rule evaluation. As a result, repeated occurrences can together trigger a correlation rule that emits a new `EXECUTE_REMEDIATION` derived health event. With `STORE_ONLY`, health-events-analyzer does not get these health events at all.
 

@@ -241,6 +241,40 @@ func TestDispatch_ConnectorFailureIsNotAcknowledged(t *testing.T) {
 
 // TestDispatch_RejectsBeforeAnySideEffect: an invalid batch is rejected
 // before the pipeline or the connector see anything.
+// TestDispatch_RejectsAnInvalidEscalationLadder: a batch with a ladder that has no entries, or with entries on
+// another action, is rejected before it reaches the store. A valid ladder is accepted.
+func TestDispatch_RejectsAnInvalidEscalationLadder(t *testing.T) {
+	tests := []struct {
+		name     string
+		action   pb.RecommendedAction
+		entries  []string
+		wantCode codes.Code
+	}{
+		{name: "valid ladder", action: pb.RecommendedAction_USE_ESCALATION_LADDER,
+			entries: []string{"COMPONENT_RESET", "RESTART_BM"}, wantCode: codes.OK},
+		{name: "ladder with no entries", action: pb.RecommendedAction_USE_ESCALATION_LADDER,
+			wantCode: codes.InvalidArgument},
+		{name: "entries on another action", action: pb.RecommendedAction_RESTART_BM,
+			entries: []string{"COMPONENT_RESET"}, wantCode: codes.InvalidArgument},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := &fakeConnector{}
+			he := keyedBatch("batch-1", "node-a")
+			he.Events[0].RecommendedAction = tt.action
+			he.Events[0].EscalationActions = tt.entries
+
+			_, err := newServer(store, nil).HealthEventOccurredV1(context.Background(), he)
+			require.Equal(t, tt.wantCode, status.Code(err))
+
+			if tt.wantCode != codes.OK {
+				require.Zero(t, store.calls.Load())
+			}
+		})
+	}
+}
+
 func TestDispatch_RejectsBeforeAnySideEffect(t *testing.T) {
 	store := &fakeConnector{}
 	he := keyedBatch("batch-1", "node-a")

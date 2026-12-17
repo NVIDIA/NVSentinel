@@ -207,3 +207,35 @@ func TestEvaluateBool_EntityHelpersAndNewFields_ReadTheEvent(t *testing.T) {
 		})
 	}
 }
+
+func TestEvaluateBool_EscalationLadder_ShowsTheFirstTierAsTheAction(t *testing.T) {
+	ladder := func(entries ...string) *pb.HealthEvent {
+		event := testEvent()
+		event.RecommendedAction = pb.RecommendedAction_USE_ESCALATION_LADDER
+		event.EscalationActions = entries
+
+		return event
+	}
+
+	tests := []struct {
+		name       string
+		expression string
+		event      *pb.HealthEvent
+		want       bool
+	}{
+		{"built-in first tier", `event.recommendedAction == 'COMPONENT_RESET'`, ladder("COMPONENT_RESET", "RESTART_BM"), true},
+		{
+			"custom first tier",
+			`event.recommendedAction == 'CUSTOM' && event.customRecommendedAction == 'reimage'`,
+			ladder("reimage", "CONTACT_SUPPORT"),
+			true,
+		},
+		{"no ladder", `size(event.escalationActions) == 0`, testEvent(), true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, evaluate(t, tc.expression, tc.event))
+		})
+	}
+}
