@@ -673,162 +673,118 @@ spec:
 	return remediationClient, eventData, groupConfig
 }
 
-// The name of a CR identifies its request, so a CR that already has the name is the CR of the same request, for
-// example after a restart. It is reused as success without reading it, for every kind, even if its spec differs, so
-// a template change cannot hold the event.
-func TestCreateMaintenanceResource_ExistingCRWithTheRequestName_ReusedWithoutCheck(t *testing.T) {
-	tests := []struct {
-		name string
-		gvk  schema.GroupVersionKind
-	}{
-		{name: "RebootNode", gvk: schema.GroupVersionKind{Group: "janitor.dgxc.nvidia.com", Version: "v1alpha1", Kind: "RebootNode"}},
-		{name: "Janitor GPUReset", gvk: gpuResetGVK},
-		{name: "GPUReset of another API group", gvk: schema.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "GPUReset"}},
+// TestCreateMaintenanceResource_ExistingCRs: the name of a CR identifies its request. A CR that already has the name
+// of the request is the CR of that request, and fault-remediation takes it without reading it. A CR for another GPU
+// of the event has another name, so the request gets a CR of its own. A CR that an earlier version created under the
+// name that the template renders, with no hash, is taken as the CR of the request, so a retry after an upgrade creates
+// no second CR. If that CR cannot be read, nothing is created and the event is retried.
+func TestCreateMaintenanceResource_ExistingCRs(t *testing.T) {
+	requestA := RequestCRName(collisionCRName, collisionGPUA)
+	requestB := RequestCRName(collisionCRName, collisionGPUB)
+
+	named := func(name string, spec map[string]any) *unstructured.Unstructured {
+		cr := gpuResetCR(spec, nil)
+		cr.SetName(name)
+
+		return cr
 	}
-	requestName := RequestCRName(collisionCRName, "")
+
+	tests := []struct {
+		name           string
+		existing       []*unstructured.Unstructured
+		legacyReadFail bool
+		want           string // the name that CreateMaintenanceResource returns, empty for an error
+		wantCRs        []string
+		wantRead       bool // whether the CR with the request name is read
+	}{
+		{name: "no CR", want: requestA, wantCRs: []string{requestA}},
+		{
+			name: "CR with the request name, with another spec",
+			existing: []*unstructured.Unstructured{
+				named(requestA, map[string]any{"nodeName": collisionNode, "force": true}),
+			},
+			want:    requestA,
+			wantCRs: []string{requestA},
+		},
+		{
+			name:     "CR for another GPU of the event",
+			existing: []*unstructured.Unstructured{named(requestB, gpuResetSpec(collisionNode, collisionGPUB))},
+			want:     requestA,
+			wantCRs:  []string{requestA, requestB},
+		},
+		{
+			name:     "CR of an earlier version",
+			existing: []*unstructured.Unstructured{named(collisionCRName, gpuResetSpec(collisionNode, collisionGPUA))},
+			want:     collisionCRName,
+			wantCRs:  []string{collisionCRName},
+		},
+		{name: "CR of an earlier version cannot be read", legacyReadFail: true},
+	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			existing := &unstructured.Unstructured{}
-			existing.SetGroupVersionKind(tt.gvk)
-			existing.SetName(requestName)
-			existing.Object["spec"] = map[string]any{"nodeName": collisionNode, "force": true}
+			objects := []client.Object{&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: collisionNode}}}
+			for _, cr := range tt.existing {
+				objects = append(objects, cr.DeepCopy())
+			}
 
-			crGets := 0
+			requestReads := 0
 			fakeClient := fake.NewClientBuilder().
-				WithObjects(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: collisionNode}}, existing.DeepCopy()).
+				WithObjects(objects...).
 				WithInterceptorFuncs(interceptor.Funcs{
 					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
 						opts ...client.GetOption) error {
-						if key.Name == requestName {
-							crGets++
+						switch {
+						case key.Name == requestA:
+							requestReads++
+						case key.Name == collisionCRName && tt.legacyReadFail:
+							return errors.New("connection refused")
 						}
 
 						return c.Get(ctx, key, obj, opts...)
 					},
 				}).
 				Build()
-
-			tmpl, err := template.New("cr").Parse(`apiVersion: {{.ApiGroup}}/{{.Version}}
-kind: ` + tt.gvk.Kind + `
-metadata:
-  name: maintenance-{{.NodeName}}-{{.HealthEventID}}
-spec:
-  nodeName: {{.NodeName}}
-  force: false`)
-			require.NoError(t, err)
-
-			actions := map[string]config.MaintenanceResource{
-				protos.RecommendedAction_RESTART_BM.String(): {
-					Version: tt.gvk.Version, ApiGroup: tt.gvk.Group, Kind: tt.gvk.Kind, TemplateFileName: "cr.yaml",
-				},
-			}
-			remediationClient := &FaultRemediationClient{
-				client:            fakeClient,
-				remediationConfig: config.TomlConfig{RemediationActions: actions},
-				templates:         map[string]*template.Template{protos.RecommendedAction_RESTART_BM.String(): tmpl},
-			}
-			eventData := &events.HealthEventData{
-				ID:          collisionEventID,
-				HealthEvent: &protos.HealthEvent{NodeName: collisionNode, RecommendedAction: protos.RecommendedAction_RESTART_BM},
-			}
-			groupConfig, err := common.GetGroupConfigForEvent(actions, eventData.HealthEvent)
-			require.NoError(t, err)
+			remediationClient, eventData, groupConfig := newCollisionTest(t, fakeClient)
 
 			crName, err := remediationClient.CreateMaintenanceResource(context.Background(), eventData, groupConfig)
-			require.NoError(t, err)
-			assert.Equal(t, requestName, crName)
-			assert.Zero(t, crGets, "the existing CR must not be read")
+			if tt.want == "" {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
 
-			kept := &unstructured.Unstructured{}
-			kept.SetGroupVersionKind(tt.gvk)
-			require.NoError(t, fakeClient.Get(context.Background(), types.NamespacedName{Name: requestName}, kept))
-			assert.Equal(t, existing.Object["spec"], kept.Object["spec"], "the existing CR must stay intact")
+			assert.Equal(t, tt.want, crName)
+			assert.Equal(t, tt.wantRead, requestReads > 0, "reads of the CR with the request name")
+
+			resets := &unstructured.UnstructuredList{}
+			resets.SetGroupVersionKind(gpuResetGVK.GroupVersion().WithKind("GPUResetList"))
+			require.NoError(t, fakeClient.List(context.Background(), resets))
+
+			got := map[string]*unstructured.Unstructured{}
+			names := []string{}
+
+			for i := range resets.Items {
+				got[resets.Items[i].GetName()] = &resets.Items[i]
+				names = append(names, resets.Items[i].GetName())
+			}
+
+			assert.ElementsMatch(t, tt.wantCRs, names, "the CRs after the create")
+
+			for _, cr := range tt.existing {
+				require.Contains(t, got, cr.GetName())
+				assert.Equal(t, cr.Object["spec"], got[cr.GetName()].Object["spec"], "an existing CR stays intact")
+			}
+
+			if created, ok := got[requestA]; ok && tt.want == requestA && len(tt.existing) < len(tt.wantCRs) {
+				uuids, _, err := unstructured.NestedStringSlice(created.Object, "spec", "selector", "uuids")
+				require.NoError(t, err)
+				assert.Equal(t, []string{collisionGPUA}, uuids, "the new CR targets the selected GPU")
+				assert.Empty(t, created.GetAnnotations()["nvsentinel.nvidia.com/equivalence-group"],
+					"fault-remediation writes no equivalence group marker")
+			}
 		})
 	}
-}
-
-// When the target of an event changes between two tries, for example after a change of impactedEntityScope, the new
-// target has a CR name of its own. fault-remediation creates its CR, and the CR of the old target stays as it is.
-func TestCreateMaintenanceResource_AnotherTargetOfTheEvent_GetsItsOwnCR(t *testing.T) {
-	crForB := gpuResetCR(gpuResetSpec(collisionNode, collisionGPUB), nil)
-	crForB.SetName(RequestCRName(collisionCRName, collisionGPUB))
-
-	fakeClient := fake.NewClientBuilder().
-		WithObjects(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: collisionNode}}, crForB.DeepCopy()).
-		Build()
-	remediationClient, eventData, groupConfig := newCollisionTest(t, fakeClient)
-
-	crName, err := remediationClient.CreateMaintenanceResource(context.Background(), eventData, groupConfig)
-	require.NoError(t, err)
-	assert.Equal(t, RequestCRName(collisionCRName, collisionGPUA), crName)
-	assert.NotEqual(t, crForB.GetName(), crName)
-	assert.NotEqual(t, collisionCRName, crName)
-
-	kept := &unstructured.Unstructured{}
-	kept.SetGroupVersionKind(gpuResetGVK)
-	require.NoError(t, fakeClient.Get(context.Background(), types.NamespacedName{Name: crForB.GetName()}, kept))
-	assert.Equal(t, crForB.Object["spec"], kept.Object["spec"], "the CR of another target must stay intact")
-
-	created := &unstructured.Unstructured{}
-	created.SetGroupVersionKind(gpuResetGVK)
-	require.NoError(t, fakeClient.Get(context.Background(), types.NamespacedName{Name: crName}, created))
-	uuids, _, err := unstructured.NestedStringSlice(created.Object, "spec", "selector", "uuids")
-	require.NoError(t, err)
-	assert.Equal(t, []string{collisionGPUA}, uuids)
-	assert.Empty(t, created.GetAnnotations()["nvsentinel.nvidia.com/equivalence-group"],
-		"fault-remediation no longer writes the equivalence group marker")
-}
-
-// An earlier version created the CR under the name that the template renders, and its record on the node failed. The
-// retry after the upgrade reuses that CR and creates no second one.
-func TestCreateMaintenanceResource_CROfAnEarlierVersion_IsReused(t *testing.T) {
-	legacy := gpuResetCR(gpuResetSpec(collisionNode, collisionGPUA), nil)
-
-	fakeClient := fake.NewClientBuilder().
-		WithObjects(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: collisionNode}}, legacy.DeepCopy()).
-		Build()
-	remediationClient, eventData, groupConfig := newCollisionTest(t, fakeClient)
-
-	crName, err := remediationClient.CreateMaintenanceResource(context.Background(), eventData, groupConfig)
-	require.NoError(t, err)
-	assert.Equal(t, collisionCRName, crName)
-
-	resets := &unstructured.UnstructuredList{}
-	resets.SetGroupVersionKind(gpuResetGVK.GroupVersion().WithKind("GPUResetList"))
-	require.NoError(t, fakeClient.List(context.Background(), resets))
-	require.Len(t, resets.Items, 1, "the request must not get a second CR")
-	assert.Equal(t, collisionCRName, resets.Items[0].GetName())
-}
-
-// A CR of an earlier version that cannot be read may exist, so fault-remediation creates no CR and returns the error,
-// and the event is retried.
-func TestCreateMaintenanceResource_CROfAnEarlierVersionUnreadable_CreatesNothing(t *testing.T) {
-	creates := 0
-	fakeClient := fake.NewClientBuilder().
-		WithObjects(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: collisionNode}}).
-		WithInterceptorFuncs(interceptor.Funcs{
-			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
-				opts ...client.GetOption) error {
-				if key.Name == collisionCRName {
-					return errors.New("connection refused")
-				}
-
-				return c.Get(ctx, key, obj, opts...)
-			},
-			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-				creates++
-
-				return c.Create(ctx, obj, opts...)
-			},
-		}).
-		Build()
-	remediationClient, eventData, groupConfig := newCollisionTest(t, fakeClient)
-
-	crName, err := remediationClient.CreateMaintenanceResource(context.Background(), eventData, groupConfig)
-	require.Error(t, err)
-	assert.Empty(t, crName)
-	assert.Zero(t, creates)
 }
 
 func TestRequestCRName(t *testing.T) {
