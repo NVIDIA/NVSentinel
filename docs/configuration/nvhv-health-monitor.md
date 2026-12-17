@@ -216,20 +216,20 @@ nvhv-health-monitor:
         nodeSelectorTerms:
           - matchExpressions:
               - key: nvsentinel.dgxc.nvidia.com/kata.enabled
-                operator: NotIn
-                values: ["true"]
+                operator: In
+                values: ["false"]
               - key: nvidia.com/gpu.deploy.client
                 operator: In
                 values: ["true"]
           - matchExpressions:
               - key: nvsentinel.dgxc.nvidia.com/kata.enabled
-                operator: NotIn
-                values: ["true"]
+                operator: In
+                values: ["false"]
               - key: nvidia.com/gpu.deploy.client
                 operator: DoesNotExist
 ```
 
-The [Labeler](../labeler.md#kata-enabled) sets `nvsentinel.dgxc.nvidia.com/kata.enabled` to `true` or `false` on every node. This affects only the NVHV Health Monitor, and `global.nodeSelector` does not replace it. If you set `global.affinity`, it replaces this value.
+The [Labeler](../labeler.md#kata-enabled) sets `nvsentinel.dgxc.nvidia.com/kata.enabled` to `true` or `false` on every node. The monitor runs on a node only after the Labeler marks it `false`, so it does not start on a new Kata node before the label is set. This affects only the NVHV Health Monitor, and `global.nodeSelector` does not replace it. If you set `global.affinity`, it replaces this value.
 
 Do not add the Kata label to `global.nodeSelector`. That selector applies to every component, and the syslog health monitor runs its Kata DaemonSet only on nodes where the label is `true`.
 

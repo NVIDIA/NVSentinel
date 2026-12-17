@@ -209,7 +209,7 @@ Before you enable the module, read [Known Limitations](#known-limitations).
 - **Xid health events differ from those of the syslog health monitor:**
   - identical lines of one window are one health event, and an NVLink line can give two health events ([Xid Health Events](#xid-health-events)).
   - for Xid 144–150, NVHV takes the action from the `Fatal` or `Nonfatal` mark of the driver, not from the exact row of NVIDIA's decode table. Thus, the action can differ.
-  - NVHV reports some Xids as `INFO`, for example 157, 161, 162 and 163, so the monitor publishes nothing for them. The syslog health monitor publishes them. It treats Xid 163 as fatal, and clears it when Xid 162 follows on the same GPU.
+  - NVHV reports some Xids as `INFO`, for example 157, 161, 162 and 163, so the monitor publishes nothing for them. The syslog health monitor publishes them, and treats Xid 163 as fatal. With its default [cancellation rule](./configuration/syslog-health-monitor.md#cancellation-rules), an Xid 162 also gives a healthy event for error code `163` on the same GPU. The Xid 162 event itself is still published.
   - an Xid code that NVHV has no check for gives a non-fatal health event with `NONE`. The syslog health monitor treats a code that is missing from its catalog as fatal, with `CONTACT_SUPPORT`.
   - the Xid rules of the health events analyzer match only `SysLogsXIDError`, so they do not see `NVHVXIDError`.
 - **A GPU reset outside NVSentinel's GPU reset job is not seen,** for example a reset that an operator runs by hand. The GPU's Xid faults stay until Xid 154 back to None or a reboot.
