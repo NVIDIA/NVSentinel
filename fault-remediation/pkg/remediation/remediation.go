@@ -23,6 +23,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"text/template"
 	"time"
@@ -32,7 +33,9 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
@@ -249,7 +252,8 @@ func templateDataFromEvent(healthEvent *protos.HealthEvent, healthEventID, trace
 
 // createMaintenanceCR renders the template, sets owner ref, and creates the maintenance CR.
 func (c *FaultRemediationClient) createMaintenanceCR(ctx context.Context, selectedTemplate *template.Template,
-	templateData TemplateData, actionKey string, node *corev1.Node, healthEventData *events.HealthEventData,
+	templateData TemplateData, actionKey string, node *corev1.Node,
+	healthEventData *events.HealthEventData,
 ) (string, error) {
 	ctx, span := tracing.StartSpan(ctx, "fault_remediation.create_maintenance_cr")
 	defer span.End()
@@ -272,23 +276,50 @@ func (c *FaultRemediationClient) createMaintenanceCR(ctx context.Context, select
 	}
 
 	slog.DebugContext(ctx, "Generated YAML from template", "template", actionKey, "yaml", yamlStr)
-	crdtemplates.SetNodeOwnerRef(maintenance, node)
 
-	err = c.client.Create(ctx, maintenance)
-	if err != nil {
-		if apierrors.IsAlreadyExists(err) {
+	// Kubernetes mode creates each maintenance CR under the name of its record, so the next pass finds it by that name.
+	if healthEventData.RequestName != "" {
+		maintenance.SetName(healthEventData.RequestName)
+	} else {
+		legacy, err := c.legacyCRExists(ctx, maintenance)
+		if err != nil {
 			tracing.RecordError(span, err)
 			span.SetAttributes(
-				attribute.String("fault_remediation.error.type", "maintenance_cr_already_exists_error"),
+				attribute.String("fault_remediation.error.type", "read_legacy_maintenance_cr_error"),
 				attribute.String("fault_remediation.error.message", err.Error()),
 			)
 
-			slog.InfoContext(ctx, "Maintenance CR already exists for node, treating as success",
+			return "", err
+		}
+
+		if legacy {
+			slog.InfoContext(ctx, "Reusing the maintenance CR that an earlier version created for the event",
 				"CR", maintenance.GetName(), "node", healthEventData.HealthEvent.NodeName)
 
 			return maintenance.GetName(), nil
 		}
 
+		maintenance.SetName(RequestCRName(maintenance.GetName(), templateData.ImpactedEntityScopeValue))
+	}
+
+	crdtemplates.SetNodeOwnerRef(maintenance, node)
+
+	// The name identifies the request (see RequestCRName), so a CR that already has it is the CR of this request.
+	err = c.client.Create(ctx, maintenance)
+	if apierrors.IsAlreadyExists(err) {
+		tracing.RecordError(span, err)
+		span.SetAttributes(
+			attribute.String("fault_remediation.error.type", "maintenance_cr_already_exists_error"),
+			attribute.String("fault_remediation.error.message", err.Error()),
+		)
+
+		slog.InfoContext(ctx, "Maintenance CR already exists for node, treating as success",
+			"CR", maintenance.GetName(), "node", healthEventData.HealthEvent.NodeName)
+
+		return maintenance.GetName(), nil
+	}
+
+	if err != nil {
 		tracing.RecordError(span, err)
 		span.SetAttributes(
 			attribute.String("fault_remediation.error.type", "create_maintenance_cr_error"),
@@ -296,7 +327,9 @@ func (c *FaultRemediationClient) createMaintenanceCR(ctx context.Context, select
 		)
 
 		return "", fmt.Errorf("failed to create maintenance CR: %w", err)
-	} else if healthEventData.HealthEventStatus != nil && healthEventData.HealthEventStatus.DrainFinishTimestamp != nil {
+	}
+
+	if healthEventData.HealthEventStatus != nil && healthEventData.HealthEventStatus.DrainFinishTimestamp != nil {
 		duration := time.Since(healthEventData.HealthEventStatus.DrainFinishTimestamp.AsTime()).Seconds()
 		if duration > 0 {
 			slog.InfoContext(ctx, "Fault remediation CR generation duration",
@@ -310,6 +343,31 @@ func (c *FaultRemediationClient) createMaintenanceCR(ctx context.Context, select
 		"crName", maintenance.GetName(), "node", healthEventData.HealthEvent.NodeName, "template", actionKey)
 
 	return maintenance.GetName(), nil
+}
+
+// legacyCRExists reports whether a CR exists under the name that the template rendered, with no hash of the request.
+// Earlier versions created each CR under that name, and in database mode they recorded it on the node only after the
+// create. If that record failed before an upgrade, the retry of the event finds no recorded CR. It then reuses the CR
+// under the rendered name, as earlier versions did, so the request does not get a second CR. Remove this in a later
+// release.
+func (c *FaultRemediationClient) legacyCRExists(ctx context.Context,
+	maintenance *unstructured.Unstructured,
+) (bool, error) {
+	existing := &unstructured.Unstructured{}
+	existing.SetGroupVersionKind(maintenance.GroupVersionKind())
+
+	key := types.NamespacedName{Namespace: maintenance.GetNamespace(), Name: maintenance.GetName()}
+
+	err := c.client.Get(ctx, key, existing)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("failed to read maintenance CR %s of an earlier version: %w", key.Name, err)
+	}
+
+	return true, nil
 }
 
 // updateRemediationAnnotationIfNeeded updates node remediation state when equivalence group
@@ -435,15 +493,41 @@ func (c *FaultRemediationClient) RunLogCollectorJob(
 // 253 characters, so longer names are truncated and suffixed with a hash of the full name, which
 // keeps the value unique, deterministic, and ending in an alphanumeric character.
 func logCollectorNodeLabelValue(nodeName string) string {
-	if len(nodeName) <= labelValueCharactersLimit {
-		return nodeName
+	return boundName(nodeName, labelValueCharactersLimit)
+}
+
+// boundName returns name when it has at most limit characters. Else it truncates name and adds a hash of the full name,
+// so the result stays unique, deterministic and ends in an alphanumeric character.
+func boundName(name string, limit int) string {
+	if len(name) <= limit {
+		return name
 	}
 
-	sum := sha256.Sum256([]byte(nodeName))
+	sum := sha256.Sum256([]byte(name))
 	suffix := hex.EncodeToString(sum[:])[:8]
-	prefix := strings.TrimRight(nodeName[:labelValueCharactersLimit-len(suffix)-1], "-_.")
+	prefix := strings.TrimRight(name[:limit-len(suffix)-1], "-_.")
 
 	return prefix + "-" + suffix
+}
+
+// firstEscalationTier is the tier of a fault without an escalation ladder, and of the first tier of a ladder.
+const firstEscalationTier = 1
+
+// requestSuffixLength is the number of hex characters of the hash that RequestCRName appends.
+const requestSuffixLength = 8
+
+// RequestCRName returns the name of the maintenance CR of a request: the name that the template rendered, then a dash
+// and a hash of the rendered name, the target and the escalation tier. The template names the CR after the node and
+// the event, and one event can lead to more than one request: the target changes when an upgrade or a configuration
+// change selects another entity, and each tier of an escalation ladder is a request of its own. With the hash, a CR
+// that already has the name is the CR of the same request. When the name is too long, the rendered part is shortened
+// (see boundName) and the hash is kept. The hash covers the whole rendered name, so two rendered names never share a
+// CR name.
+func RequestCRName(rendered, target string) string {
+	sum := sha256.Sum256([]byte(rendered + "\x00" + target + "\x00" + strconv.Itoa(firstEscalationTier)))
+	suffix := hex.EncodeToString(sum[:])[:requestSuffixLength]
+
+	return boundName(rendered, validation.DNS1123SubdomainMaxLength-len(suffix)-1) + "-" + suffix
 }
 
 func (c *FaultRemediationClient) launchLogCollectorJob(
@@ -748,3 +832,63 @@ func (c *FaultRemediationClient) checkLogCollectorTimedOut(
 func (c *FaultRemediationClient) GetConfig() *config.TomlConfig {
 	return &c.remediationConfig
 }
+
+// RequestName returns the name of the maintenance CR for the event and its action. It is the metadata.name of the
+// rendered template, with no trace ID and no span ID. It creates nothing. Kubernetes mode keeps the name in the
+// remediation record and creates the maintenance CR under it (HealthEventData.RequestName). A template that renders no
+// name is an error, because fault-remediation finds each request by its name after a restart (ADR-067). A name that
+// changes with the trace ID or the span ID is also an error. With no IDs, such a name is not the name of one fault: it
+// can be the same for each fault of the node, or not a valid name.
+//
+// The API server refuses an object name of more than 253 characters, and the event ID of Kubernetes mode is long. So a
+// name of more than 253 characters gets a hash of the full name in place of its end (see boundName). Each try of the
+// fault then gets the same name. A name that is not a valid object name after that is an error, so dry run fails as
+// live mode does.
+func (c *FaultRemediationClient) RequestName(ctx context.Context, healthEvent *protos.HealthEvent,
+	healthEventID string, groupConfig *common.EquivalenceGroupConfig) (string, error) {
+	actionName := model.GetEffectiveActionName(healthEvent)
+
+	resource, tmpl, _, err := c.selectRemediationActionAndTemplate(ctx, actionName, healthEvent.NodeName)
+	if err != nil {
+		return "", fmt.Errorf("error selecting remediation action and template: %w", err)
+	}
+
+	data := templateDataFromEvent(healthEvent, healthEventID, "", "", actionName, groupConfig.ImpactedEntityScopeValue,
+		resource)
+
+	obj, _, err := crdtemplates.Render(tmpl, data)
+	if err != nil {
+		return "", fmt.Errorf("error rendering maintenance template: %w", err)
+	}
+
+	if obj.GetName() == "" {
+		return "", fmt.Errorf("the maintenance template of action %s renders no metadata.name", actionName)
+	}
+
+	data.TraceID, data.SpanID = requestNameTraceID, requestNameSpanID
+
+	traced, _, err := crdtemplates.Render(tmpl, data)
+	if err != nil {
+		return "", fmt.Errorf("error rendering maintenance template: %w", err)
+	}
+
+	if traced.GetName() != obj.GetName() {
+		return "", fmt.Errorf("the maintenance template of action %s renders metadata.name from the trace ID or the "+
+			"span ID", actionName)
+	}
+
+	name := RequestCRName(obj.GetName(), groupConfig.ImpactedEntityScopeValue)
+	if errs := validation.IsDNS1123Subdomain(name); len(errs) > 0 {
+		return "", fmt.Errorf("the maintenance template of action %s renders the invalid metadata.name %q: %s",
+			actionName, name, strings.Join(errs, "; "))
+	}
+
+	return name, nil
+}
+
+// requestNameTraceID and requestNameSpanID are the IDs of the second render of RequestName, in the W3C trace context
+// format. A name that differs from the first render, which has no IDs, depends on them.
+const (
+	requestNameTraceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+	requestNameSpanID  = "00f067aa0ba902b7"
+)

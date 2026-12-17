@@ -39,6 +39,7 @@ import (
 	"github.com/nvidia/nvsentinel/health-monitors/syslog-health-monitor/pkg/cancellation"
 	"github.com/nvidia/nvsentinel/health-monitors/syslog-health-monitor/pkg/common"
 	"github.com/nvidia/nvsentinel/health-monitors/syslog-health-monitor/pkg/gpufallen"
+	"github.com/nvidia/nvsentinel/health-monitors/syslog-health-monitor/pkg/stopchannel"
 	fd "github.com/nvidia/nvsentinel/health-monitors/syslog-health-monitor/pkg/syslog-monitor"
 	xidmetrics "github.com/nvidia/nvsentinel/health-monitors/syslog-health-monitor/pkg/xid/metrics"
 	"github.com/nvidia/nvsentinel/health-monitors/syslog-health-monitor/pkg/xid/parser"
@@ -279,10 +280,11 @@ func dialPlatformConnector(ctx context.Context, socket, tokenPath string) (
 // GPU runs in the guest VM and XIDs surface via containerd rather than as host
 // kernel entries.
 var kernelOriginChecks = map[string]bool{
-	fd.XIDErrorCheck:       true,
-	fd.SXIDErrorCheck:      true,
-	fd.GPUFallenOffCheck:   true,
-	fd.NICDriverErrorCheck: true,
+	fd.XIDErrorCheck:              true,
+	fd.SXIDErrorCheck:             true,
+	fd.GPUFallenOffCheck:          true,
+	fd.NICDriverErrorCheck:        true,
+	fd.GPUStopChannelTimeoutCheck: true,
 }
 
 func buildChecksFromFlag() ([]fd.CheckDefinition, error) {
@@ -379,6 +381,11 @@ func preInitializeMetrics(nodeName string, enabledChecks []fd.CheckDefinition) {
 	if enabled[fd.GPUFallenOffCheck] {
 		gpufallen.PreInitialize(nodeName)
 		slog.Info("Pre-initialized GPU-fallen counter metric at zero", "node", nodeName)
+	}
+
+	if enabled[fd.GPUStopChannelTimeoutCheck] {
+		stopchannel.PreInitialize(nodeName)
+		slog.Info("Pre-initialized GPU stop-channel timeout counter metric at zero", "node", nodeName)
 	}
 
 	// SxidCounterMetric is deliberately not pre-initialized because its

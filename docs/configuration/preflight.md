@@ -6,7 +6,7 @@ Preflight is a mutating admission webhook. It injects GPU diagnostic init contai
 ## Prerequisites
 
 - The Helm subchart is off by default. To enable it, set `global.preflight.enabled` (see below).
-- cert-manager (or OpenShift service CA) for the webhook TLS. The rest of the NVSentinel chart has the same requirement.
+- A TLS certificate for the webhook. By default, cert-manager issues it. On OpenShift, the service CA can issue it instead. You can also supply your own certificate. See [certProvider](#certprovider).
 - A DCGM endpoint that the injected init containers can reach. This is usually the DCGM / hostengine service of the NVIDIA GPU Operator. To configure the endpoint, set `DCGM_HOSTENGINE_ADDR` on the `preflight-dcgm-diag` init container. If the check cannot reach this endpoint, it reports a fatal health event. If Fault Quarantine is enabled and `processingStrategy` is `EXECUTE_REMEDIATION` (the default), a default Fault Quarantine ruleset then cordons the node. If `processingStrategy` is `STORE_ONLY`, NVSentinel only stores the health event.
 - Multi-node / gang checks (for example, `preflight-nccl-allreduce`) need gang coordination and gang discovery for your scheduler (see below). The default gang discovery uses the native Kubernetes gang APIs, which need Kubernetes 1.35 or later. On an earlier cluster, configure a PodGroup-based scheduler or disable gang coordination. See [Single-node and single-GPU clusters](#single-node-and-single-gpu-clusters).
 
@@ -635,7 +635,7 @@ To use it, set `preflight.publishTo: deployment`. The checks then publish direct
 These changes apply to an injected pod:
 
 - Every check gets `HEALTH_PUBLISH_TARGET`, `HEALTH_PUBLISH_TOKEN_PATH` and `HEALTH_PUBLISH_TLS_CA_FILE`. The target is the Service of the deployment platform connector. The token is the same projected token as on the socket path, minted against the pod's own ServiceAccount. The socket environment variable and mount stay as they are. The checks ignore them while the target has a value.
-- The CA bundle comes from a ConfigMap named `nvsentinel-platform-connector-ca`. The preflight controller keeps this ConfigMap in every namespace that it injects into, because a pod cannot mount a Secret from the NVSentinel namespace. The controller creates it at pod admission and for every labeled namespace. It rewrites every copy when cert-manager rotates the CA. The pod mounts it at `/etc/nvsentinel/platform-connector-deployment-ca`.
+- The CA bundle comes from a ConfigMap named `nvsentinel-platform-connector-ca`. The preflight controller keeps this ConfigMap in every namespace that it injects into, because a pod cannot mount a Secret from the NVSentinel namespace. The controller creates it at pod admission and for every labeled namespace. It rewrites every copy when the CA changes. The pod mounts it at `/etc/nvsentinel/platform-connector-deployment-ca`.
 - The pod gets the label `nvsentinel.nvidia.com/health-publisher: "true"`. The network policy of the deployment platform connector admits pods with this label in the namespaces that `preflight.namespaceSelector` selects. These are the namespaces that the webhook injects into. The policy cannot match workload pods on the host network. For such pods, set `preflight.hostNetworkWorkloads: true`. The chart then opens the gRPC rule to every source, and the caller token is the only gate.
 
 A check waits at most five minutes in total for an unreachable deployment platform connector. This budget is `HEALTH_PUBLISH_RETRY_WINDOW`, a client default. One attempt lasts at most 30 seconds. After the budget expires, each later report of the same run gets one attempt of 5 seconds. As a result, a check that sends many reports, like `preflight-dcgm-diag`, waits through one outage at most.
@@ -681,7 +681,10 @@ preflight:
     createIssuer: true
     certIssuer: ""
     caCertificateName: ""
-    # certProvider: openshift-service-ca
+    certProvider: cert-manager # or openshift-service-ca, user-supplied
+    userSuppliedCert:
+      secretName: ""
+      caCert: ""
 ```
 
 ### failurePolicy
@@ -707,6 +710,139 @@ The name of the existing CA certificate. cert-manager injects the bundle of this
 ### certProvider
 
 The default is `cert-manager`. On OpenShift, set it to `openshift-service-ca`. The built-in service-ca-operator then issues the webhook certificate instead of cert-manager.
+
+To use a certificate that you create, set it to `user-supplied`. The chart then creates no cert-manager objects for preflight, so preflight does not need cert-manager. Other NVSentinel components can still need it. See [Use your own webhook certificate](#use-your-own-webhook-certificate).
+
+### Use your own webhook certificate
+
+With `certProvider: user-supplied`, you supply the webhook certificate and the CA that signed it.
+
+The steps below are for a new install, or for a release where preflight is off. If preflight already runs with another provider, follow [Switch an existing install to user-supplied](#switch-an-existing-install-to-user-supplied) instead. That procedure keeps pods from being rejected during the change, and it fills the Secret with the current certificate first.
+
+1. Create a certificate for the webhook service. The API server connects to preflight at `<service>.<namespace>.svc`, so the certificate must list that name in its subject alternative names. With the default service name `preflight` and the release namespace `nvsentinel`, use these names:
+   - `preflight.nvsentinel.svc` (required)
+   - `preflight` and `preflight.nvsentinel` (optional, the short forms that the cert-manager certificate also contains)
+2. Put the certificate and its key in a Secret in the release namespace. Do not use the name `preflight-webhook-tls`, because cert-manager and the OpenShift service CA use it:
+
+   ```bash
+   kubectl create secret tls preflight-webhook-user-tls -n nvsentinel --cert=tls.crt --key=tls.key
+   ```
+
+3. Give the chart the Secret name and the PEM certificate of the CA:
+
+   ```bash
+   helm upgrade --install nvsentinel <chart> -n nvsentinel --reset-then-reuse-values \
+     --set global.preflight.enabled=true \
+     --set preflight.webhook.certProvider=user-supplied \
+     --set preflight.webhook.userSuppliedCert.secretName=preflight-webhook-user-tls \
+     --set-file preflight.webhook.userSuppliedCert.caCert=ca.crt
+   ```
+
+The API server uses `caCert` to verify the webhook, so it must hold the CA that signed the certificate in the Secret. It can hold more than one CA certificate, but never a private key. The chart fails to render if the Secret name or the CA is missing, or if `caCert` contains a private key.
+
+#### Renew the certificate
+
+You renew the certificate yourself. Preflight loads a new certificate and key from the Secret without a restart. Each pod logs `Updated current TLS certificate` when it loads them, which can take a minute or two after the Secret changes.
+
+Before you put a new certificate in the Secret, check it against the CA certificates that `caCert` holds when the change is done (`ca.crt` below), and check its names. `-untrusted tls.crt` uses the intermediate CAs in `tls.crt`, as the API server does:
+
+```bash
+openssl verify -partial_chain -purpose sslserver -trusted ca.crt -untrusted tls.crt tls.crt
+openssl x509 -in tls.crt -noout -ext subjectAltName
+```
+
+The first command must print `tls.crt: OK`. The second must list `preflight.nvsentinel.svc`. Once the pods load a certificate that fails these checks, the API server rejects the pods in the selected namespaces.
+
+If the new certificate has the same CA, replace the certificate and key in the Secret. Nothing else changes.
+
+If the new certificate has a different CA, keep both CAs trusted during the change. Each `helm upgrade` below changes only `caCert`. Keep the other values of the release, either with `--reset-then-reuse-values` as shown, or by passing the same values files and `--set` flags as before. Without them, the upgrade resets `certProvider` to `cert-manager`. `--reset-then-reuse-values` also takes the defaults of a newer chart, which `--reuse-values` does not. The API server rejects the pods in the selected namespaces while preflight serves a certificate that `caCert` does not trust, because `failurePolicy` is `Fail` by default.
+
+1. Run `helm upgrade` with both the old and the new CA in `caCert`:
+
+   ```bash
+   { cat old-ca.crt; echo; cat new-ca.crt; } > both-ca.crt
+   helm upgrade nvsentinel <chart> -n nvsentinel --reset-then-reuse-values \
+     --set-file preflight.webhook.userSuppliedCert.caCert=both-ca.crt
+   ```
+
+   Wait at least one minute before the next step. Each API server takes a few seconds to load the new webhook configuration.
+
+2. Replace the certificate and key in the Secret with the ones that the new CA signed:
+
+   ```bash
+   kubectl create secret tls preflight-webhook-user-tls -n nvsentinel --cert=tls.crt --key=tls.key \
+     --dry-run=client -o yaml | kubectl apply -f -
+   ```
+
+3. Restart preflight, so that every pod loads the new certificate, and wait for the rollout:
+
+   ```bash
+   kubectl rollout restart deployment/preflight -n nvsentinel
+   kubectl rollout status deployment/preflight -n nvsentinel
+   ```
+
+4. Check that every pod serves the new certificate. A finished rollout does not show this: a new pod can start with an old copy of the Secret. The loop below prints the fingerprint that each pod serves, and then the fingerprint of the new certificate:
+
+   ```bash
+   for pod in $(kubectl get pods -n nvsentinel -l app.kubernetes.io/name=preflight --field-selector=status.phase=Running -o name); do
+     kubectl port-forward -n nvsentinel --address 127.0.0.1 "$pod" :8443 > pf.log 2>&1 & pf=$!
+     sleep 3
+     port=$(sed -n 's/^Forwarding from 127.0.0.1:\([0-9]*\) .*/\1/p' pf.log)
+     if [ -z "$port" ]; then echo "$pod: port-forward failed"; cat pf.log; kill "$pf" 2>/dev/null; break; fi
+     echo "$pod $(openssl s_client -connect "127.0.0.1:$port" </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256)"
+     kill "$pf"; wait "$pf" 2>/dev/null
+   done
+   openssl x509 -in tls.crt -noout -fingerprint -sha256
+   ```
+
+   Continue only when every pod shows the fingerprint of `tls.crt`. If a pod still shows the old fingerprint after a few minutes, run the `kubectl rollout restart` from step 3 again and check again. The restart starts a new pod before it stops the old one, so the webhook stays available. Right after a restart, the list can still contain an old pod that is stopping. If the loop fails for a pod that no longer exists, run it again.
+
+5. Run `helm upgrade` with only the new CA in `caCert`:
+
+   ```bash
+   helm upgrade nvsentinel <chart> -n nvsentinel --reset-then-reuse-values \
+     --set-file preflight.webhook.userSuppliedCert.caCert=new-ca.crt
+   ```
+
+From step 2 on, do not roll back the release to a revision whose `caCert` does not hold the new CA. A rollback does not change the Secret, so preflight keeps serving the new certificate, and the API server rejects the pods in the selected namespaces.
+
+#### Switch an existing install to user-supplied
+
+To switch from `cert-manager` or `openshift-service-ca` without rejected pods, first move preflight to a Secret that you own, with the certificate that it serves now. Then change the certificate as in [Renew the certificate](#renew-the-certificate). This way, preflight never serves a certificate that the webhook does not trust yet, even if an upgrade fails halfway.
+
+1. Save the CA that the webhook trusts now:
+
+   ```bash
+   kubectl get mutatingwebhookconfiguration preflight \
+     -o jsonpath='{.webhooks[0].clientConfig.caBundle}' | base64 -d > old-ca.crt
+   ```
+
+2. Copy the current certificate into a Secret that you own:
+
+   ```bash
+   kubectl create secret tls preflight-webhook-user-tls -n nvsentinel \
+     --cert=<(kubectl get secret preflight-webhook-tls -n nvsentinel -o jsonpath='{.data.tls\.crt}' | base64 -d) \
+     --key=<(kubectl get secret preflight-webhook-tls -n nvsentinel -o jsonpath='{.data.tls\.key}' | base64 -d)
+   ```
+
+3. Switch to `user-supplied` with that Secret. Put the old CA and your new CA in `caCert`:
+
+   ```bash
+   { cat old-ca.crt; echo; cat new-ca.crt; } > both-ca.crt
+   helm upgrade nvsentinel <chart> -n nvsentinel --reset-then-reuse-values \
+     --set preflight.webhook.certProvider=user-supplied \
+     --set preflight.webhook.userSuppliedCert.secretName=preflight-webhook-user-tls \
+     --set-file preflight.webhook.userSuppliedCert.caCert=both-ca.crt
+   kubectl rollout status deployment/preflight -n nvsentinel
+   ```
+
+   The preflight pods restart, because they mount a different Secret. They still serve the old certificate, which the old CA trusts.
+
+   On a release that uses server-side apply, such as one first installed with Helm 4, this upgrade fails with a conflict on the `caBundle` field. cert-manager or the OpenShift service CA still owns that field. Run the upgrade again with `--force-conflicts` to let Helm take ownership. The flag applies to every object in the upgrade, so use it only for this upgrade. Do not use it on a release that uses client-side apply, such as one first installed with Helm 3. Helm 4 rejects the flag there, and the upgrade succeeds without it.
+
+4. Wait at least one minute, so that every API server trusts both CAs. Then check your certificate, replace the certificate in the Secret with yours, restart preflight, check that every pod serves it, and remove the old CA from `caCert`. These are the certificate check and steps 2 to 5 of [Renew the certificate](#renew-the-certificate).
+
+cert-manager and the OpenShift service CA stop renewing the copied certificate after step 3, so finish the switch before it expires. After the switch, you can delete the old `preflight-webhook-tls` Secret.
 
 ## Object selector (pod-level filtering)
 

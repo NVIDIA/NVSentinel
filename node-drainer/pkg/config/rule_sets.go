@@ -34,7 +34,7 @@ type DrainRuleSet struct {
 	Drain *DrainOutcome `toml:"drain" json:"drain,omitempty"`
 }
 
-// DrainOutcome is the drain result of a rule set. This release accepts only stop.
+// DrainOutcome is the drain result of a rule set. The only accepted outcome is stop.
 // method is absent on purpose: a method key stays undecoded, and startup rejects it
 // until a later change adds the field.
 type DrainOutcome struct {
@@ -53,9 +53,6 @@ var (
 	// Every event of a quarantine session reads the same Node, so only a Node rule
 	// gives those events the same stop decision.
 	ErrStopWithHealthEventRule = errors.New("stop rule set must use only Node rules")
-	// ErrRuleSetsNotSupported means ruleSets is configured. This release validates
-	// the field and then refuses it, so a rule set cannot be ignored silently.
-	ErrRuleSetsNotSupported = errors.New("ruleSets is not supported in this release")
 )
 
 // Outcome returns the drain outcome. ok is false when the drain key is absent.
@@ -67,7 +64,7 @@ func (r DrainRuleSet) Outcome() (ruleset.Outcome, bool) {
 	return r.Drain, true
 }
 
-// Validate accepts only a stop. There is no other drain outcome in this release.
+// Validate accepts only a stop. There is no other drain outcome yet.
 func (o DrainOutcome) Validate() error {
 	if o.Stopped() {
 		return nil
@@ -83,8 +80,8 @@ func validateRuleSets(ruleSets []DrainRuleSet) error {
 	return ruleset.Validate(ruleSets, drainOutcomeKey, checkDrainRuleSet)
 }
 
-// checkDrainRuleSet rejects a HealthEvent rule. This release has no other drain
-// outcome, so the check runs even when stop is false and both problems are reported.
+// checkDrainRuleSet rejects a HealthEvent rule. A stop rule set can use only Node
+// rules. The check runs even when stop is false, so one startup reports both problems.
 func checkDrainRuleSet(ruleSet DrainRuleSet) error {
 	if len(rulesOfKind(ruleSet.Match, ruleset.KindHealthEvent)) > 0 {
 		return ErrStopWithHealthEventRule

@@ -2969,6 +2969,46 @@ class TestPlatformConnectors(unittest.TestCase):
             assert event.metadata["dcgm_mode"] == "remote"
             assert event.processingStrategy == platformconnector_pb2.EXECUTE_REMEDIATION
 
+    def test_only_unhealthy_events_set_force_publish(self) -> None:
+        """Each unhealthy event sets forcePublish, so that Kubernetes mode also writes the first report of an open
+        fault after a restart. No healthy event sets it."""
+        with self._running_connector(nvswitch_store_only=False) as (servicer, processor):
+            events: list[platformconnector_pb2.HealthEvent] = []
+            processor.health_event_occurred(
+                {
+                    "DCGM_HEALTH_WATCH_PCIE": dcgmtypes.HealthDetails(
+                        status=dcgmtypes.HealthStatus.FAIL,
+                        entity_failures={
+                            0: [dcgmtypes.ErrorDetails(code="GPU_ERROR", message="GPU 0 failed")],
+                            (dcgm_fields.DCGM_FE_SWITCH, 0): [
+                                dcgmtypes.ErrorDetails(code="SWITCH_ERROR", message="NVSwitch 0 failed")
+                            ],
+                        },
+                    )
+                },
+                [0, 1],
+                [0, 1],
+            )
+            events.extend(servicer.health_events)
+            assert processor.dcgm_connectivity_failed() is True
+            events.extend(servicer.health_events)
+            assert processor.dcgm_probe_unresponsive("dcgm_health_check", 42.5, "local-managed") is True
+            events.extend(servicer.health_events)
+
+        unhealthy = [event for event in events if not event.isHealthy]
+        assert sorted((event.componentClass, event.checkName) for event in unhealthy) == [
+            ("GPU", "GpuDcgmConnectivityFailure"),
+            ("GPU", "GpuDcgmUnresponsive"),
+            ("GPU", "GpuPcieWatch"),
+            ("NVSWITCH", "GpuPcieWatch"),
+        ]
+        for event in unhealthy:
+            assert event.metadata.get("forcePublish") == "true", event
+        healthy = [event for event in events if event.isHealthy]
+        assert {event.componentClass for event in healthy} == {"GPU", "NVSWITCH"}
+        for event in healthy:
+            assert "forcePublish" not in event.metadata, event
+
     def test_remote_probe_hang_respects_probe_store_only_and_clears_with_same_strategy(self):
         """Remote probe hangs honor the probe setting across recovery and restart."""
         with self._running_connector(store_only_checks=frozenset({"GpuDcgmUnresponsive"})) as (

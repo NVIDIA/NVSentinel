@@ -13,7 +13,7 @@
 # limitations under the License.
 
 # MongoDB-specific values for Tilt development
-# This file is automatically included when USE_POSTGRESQL is not set
+# This file is automatically included when USE_POSTGRESQL and USE_KUBERNETES_DATASTORE are not set
 # Example: Run `tilt up` (default uses MongoDB)
 
 global:

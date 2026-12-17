@@ -141,7 +141,7 @@ func TestGetRuleNode_RecoveryRead_PrunedCacheDoesNotHideOptOut(t *testing.T) {
 	const optOutGuard = `!('k8saas.nvidia.com/ManagedByNVSentinel' in node.metadata.labels && ` +
 		`node.metadata.labels['k8saas.nvidia.com/ManagedByNVSentinel'] == "false")`
 
-	retained := retainedForRule(optOutGuard, nodecache.Operational{GPUNodeLabelKey: "nvidia.com/gpu.present"})
+	retained := retainedForRule(optOutGuard, nodecache.Operational{ManagedNodeLabelKey: "nvidia.com/gpu.present"})
 
 	// The cached entry predates the opt-out, and pruning has stripped the rest.
 	cached, err := retained.Transform()(&v1.Node{

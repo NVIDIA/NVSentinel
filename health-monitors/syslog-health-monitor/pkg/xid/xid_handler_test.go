@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/health-monitors/syslog-health-monitor/pkg/xid/parser"
 )
@@ -784,6 +785,74 @@ func TestCreateHealthEventFromResponse(t *testing.T) {
 				assert.Equal(t, "Test XID message", event.Message)
 				assert.Empty(t, event.Metadata)
 				assert.Equal(t, pb.ProcessingStrategy_EXECUTE_REMEDIATION, event.ProcessingStrategy)
+			},
+		},
+		{
+			name: "XID 13 lists GPC, TPC and SM as detail entities",
+			xidResp: &parser.Response{
+				Success: true,
+				Result: parser.XIDDetails{
+					DecodedXIDStr: "13",
+					PCIE:          "0000:00:09.0",
+					Number:        13,
+					Metadata:      map[string]string{"GPC": "0", "TPC": "1", "SM": "2"},
+				},
+			},
+			message:      "Test XID message",
+			setupHandler: func() {},
+			validateEvent: func(t *testing.T, events *pb.HealthEvents) {
+				require.Len(t, events.Events, 1)
+				event := events.Events[0]
+				assert.Equal(t, "GPC,TPC,SM", event.Metadata[model.MetadataDetailEntities])
+				assert.Subset(t, event.EntitiesImpacted, []*pb.Entity{
+					{EntityType: "GPC", EntityValue: "0"},
+					{EntityType: "TPC", EntityValue: "1"},
+					{EntityType: "SM", EntityValue: "2"},
+				})
+			},
+		},
+		{
+			name: "XID 74 lists the registers as detail entities and keeps the NVLink",
+			xidResp: &parser.Response{
+				Success: true,
+				Result: parser.XIDDetails{
+					DecodedXIDStr: "74",
+					PCIE:          "0000:00:09.0",
+					Number:        74,
+					Metadata: map[string]string{"NVLINK": "2", "REG0": "0x0", "REG1": "0x1", "REG2": "0x2",
+						"REG3": "0x3", "REG4": "0x4", "REG5": "0x5", "REG6": "0x6"},
+				},
+			},
+			message:      "Test XID message",
+			setupHandler: func() {},
+			validateEvent: func(t *testing.T, events *pb.HealthEvents) {
+				require.Len(t, events.Events, 1)
+				event := events.Events[0]
+				assert.Equal(t, "REG0,REG1,REG2,REG3,REG4,REG5,REG6", event.Metadata[model.MetadataDetailEntities])
+				assert.Subset(t, event.EntitiesImpacted, []*pb.Entity{
+					{EntityType: "NVLINK", EntityValue: "2"},
+					{EntityType: "REG0", EntityValue: "0x0"},
+					{EntityType: "REG6", EntityValue: "0x6"},
+				})
+			},
+		},
+		{
+			// The CSV parser returns empty metadata, not nil, for each standard XID.
+			name: "XID 79 with parser metadata lists no detail entities",
+			xidResp: &parser.Response{
+				Success: true,
+				Result: parser.XIDDetails{
+					DecodedXIDStr: "79",
+					PCIE:          "0000:00:09.0",
+					Number:        79,
+					Metadata:      map[string]string{},
+				},
+			},
+			message:      "Test XID message",
+			setupHandler: func() {},
+			validateEvent: func(t *testing.T, events *pb.HealthEvents) {
+				require.Len(t, events.Events, 1)
+				assert.NotContains(t, events.Events[0].Metadata, model.MetadataDetailEntities)
 			},
 		},
 	}

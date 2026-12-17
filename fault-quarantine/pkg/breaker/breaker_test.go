@@ -924,6 +924,7 @@ func TestStandingThreshold_ConfiguredBounds_ReturnsEffectiveThreshold(t *testing
 		name             string
 		maxCordonedNodes int
 		maxCordonedPct   float64
+		floor            int
 		totalNodes       int
 		wantThreshold    int
 		wantBound        Bound
@@ -1006,6 +1007,39 @@ func TestStandingThreshold_ConfiguredBounds_ReturnsEffectiveThreshold(t *testing
 			wantThreshold:  288,
 			wantBound:      boundFleetSize,
 		},
+		{
+			name:           "the floor raises a one-node percentage limit",
+			maxCordonedPct: 10,
+			floor:          2,
+			totalNodes:     5,
+			wantThreshold:  2,
+			wantBound:      boundMaxCordonedPercentage,
+		},
+		{
+			name:             "an explicit node bound below the floor stays exact",
+			maxCordonedNodes: 1,
+			maxCordonedPct:   10,
+			floor:            2,
+			totalNodes:       5,
+			wantThreshold:    1,
+			wantBound:        boundMaxCordonedNodes,
+		},
+		{
+			name:           "the floor does not lower a larger limit",
+			maxCordonedPct: 10,
+			floor:          2,
+			totalNodes:     50,
+			wantThreshold:  5,
+			wantBound:      boundMaxCordonedPercentage,
+		},
+		{
+			name:           "the floor raises a percentage limit that the fleet size clamps",
+			maxCordonedPct: 101,
+			floor:          2,
+			totalNodes:     1,
+			wantThreshold:  2,
+			wantBound:      boundMaxCordonedPercentage,
+		},
 	}
 
 	for _, tt := range tests {
@@ -1013,6 +1047,7 @@ func TestStandingThreshold_ConfiguredBounds_ReturnsEffectiveThreshold(t *testing
 			b := &slidingWindowBreaker{cfg: Config{
 				TripMaxCordonedNodes:      tt.maxCordonedNodes,
 				TripMaxCordonedPercentage: tt.maxCordonedPct,
+				StandingFloor:             tt.floor,
 			}}
 
 			threshold, bound := b.standingThreshold(tt.totalNodes)

@@ -212,6 +212,20 @@ func (he *HealthEventsAnnotationMap) addEventKeys(
 	return updated, replaced
 }
 
+// Holds reports whether the map holds each key of event (ADR-067). A key is held when its entry has the recommended
+// action of event, as in addEventKeys. The key is also held when newer reports that its entry is at least as new as
+// event. An older entry with another action does not hold its key, so that a changed action replaces the entry.
+func (he *HealthEventsAnnotationMap) Holds(event *protos.HealthEvent, newer func(entry *protos.HealthEvent) bool) bool {
+	for _, key := range createEventKeys(event) {
+		entry, ok := he.Events[key]
+		if !ok || (entry.RecommendedAction != event.RecommendedAction && !newer(entry)) {
+			return false
+		}
+	}
+
+	return true
+}
+
 type annotationRectangle struct {
 	keys       []HealthEventKey
 	entities   []HealthEventKey
@@ -449,7 +463,7 @@ func entitiesBelongToFault(event, storedEvent *protos.HealthEvent) bool {
 
 	for _, e := range event.EntitiesImpacted {
 		if !slices.ContainsFunc(faultEntities, func(f *protos.Entity) bool {
-			return f.EntityType == e.EntityType && f.EntityValue == e.EntityValue
+			return f.GetEntityType() == e.GetEntityType() && f.GetEntityValue() == e.GetEntityValue()
 		}) {
 			return false
 		}
@@ -469,7 +483,7 @@ func sameFaultEntities(a, b *protos.HealthEvent) bool {
 func containsAllEntities(entities, others []*protos.Entity) bool {
 	for _, o := range others {
 		if !slices.ContainsFunc(entities, func(e *protos.Entity) bool {
-			return e.EntityType == o.EntityType && e.EntityValue == o.EntityValue
+			return e.GetEntityType() == o.GetEntityType() && e.GetEntityValue() == o.GetEntityValue()
 		}) {
 			return false
 		}
@@ -480,7 +494,7 @@ func containsAllEntities(entities, others []*protos.Entity) bool {
 
 func entityInEvent(key HealthEventKey, event *protos.HealthEvent) bool {
 	for _, e := range event.EntitiesImpacted {
-		if e.EntityType == key.EntityType && e.EntityValue == key.EntityValue {
+		if e.GetEntityType() == key.EntityType && e.GetEntityValue() == key.EntityValue {
 			return true
 		}
 	}
@@ -511,14 +525,14 @@ func withFaultEntitiesMetadata(event *protos.HealthEvent) *protos.HealthEvent {
 		return event
 	}
 
-	impacted := withLegacySlotEntities(event)
+	impacted := event.EntitiesImpacted
 	if len(impacted) < 2 {
 		return event
 	}
 
 	entities := make([]storedEntity, 0, len(impacted))
 	for _, e := range impacted {
-		entities = append(entities, storedEntity{EntityType: e.EntityType, EntityValue: e.EntityValue})
+		entities = append(entities, storedEntity{EntityType: e.GetEntityType(), EntityValue: e.GetEntityValue()})
 	}
 
 	encoded, err := json.Marshal(entities)
@@ -537,54 +551,21 @@ func withFaultEntitiesMetadata(event *protos.HealthEvent) *protos.HealthEvent {
 }
 
 // faultEntitiesOf returns the entities that the monitor reported for a stored fault. It reads the
-// entities recorded in metadata first, and falls back to EntitiesImpacted, with the GPU slot that the
-// previous release recorded, for faults stored without them.
+// entities recorded in metadata first, and falls back to EntitiesImpacted for faults stored without them.
 func faultEntitiesOf(event *protos.HealthEvent) []*protos.Entity {
 	raw, ok := event.GetMetadata()[faultEntitiesKey]
 	if !ok || raw == "" {
-		return withLegacySlotEntities(event)
+		return event.EntitiesImpacted
 	}
 
 	var stored []storedEntity
 	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
-		return withLegacySlotEntities(event)
+		return event.EntitiesImpacted
 	}
 
 	entities := make([]*protos.Entity, 0, len(stored))
 	for _, s := range stored {
 		entities = append(entities, &protos.Entity{EntityType: s.EntityType, EntityValue: s.EntityValue})
-	}
-
-	return entities
-}
-
-// legacyGPUSlotKey is where the previous release recorded the GPU index and PCI entities of a fault
-// that names one GPU UUID, because its compaction could cut them from EntitiesImpacted. It is read
-// only to rebuild the entities of such a fault, and never written.
-const legacyGPUSlotKey = "nvsentinel.dgxc.nvidia.com/gpu-recovery-slot"
-
-// withLegacySlotEntities returns EntitiesImpacted with the entities of the legacy GPU slot metadata
-// that EntitiesImpacted does not already name.
-func withLegacySlotEntities(event *protos.HealthEvent) []*protos.Entity {
-	raw, ok := event.GetMetadata()[legacyGPUSlotKey]
-	if !ok || raw == "" {
-		return event.EntitiesImpacted
-	}
-
-	var slot []storedEntity
-	if err := json.Unmarshal([]byte(raw), &slot); err != nil {
-		return event.EntitiesImpacted
-	}
-
-	entities := slices.Clone(event.EntitiesImpacted)
-
-	for _, s := range slot {
-		named := slices.ContainsFunc(entities, func(e *protos.Entity) bool {
-			return e.EntityType == s.EntityType && e.EntityValue == s.EntityValue
-		})
-		if !named {
-			entities = append(entities, &protos.Entity{EntityType: s.EntityType, EntityValue: s.EntityValue})
-		}
 	}
 
 	return entities
@@ -673,6 +654,29 @@ func (he *HealthEventsAnnotationMap) RemoveEventFiltered(
 	}
 
 	return len(keysToRemove)
+}
+
+// RemoveIf removes each key for which remove returns true (ADR-067). It compacts the stored events as
+// RemoveEventFiltered does, so that a JSON round trip does not restore a removed key. It returns the number of
+// keys that it removed.
+func (he *HealthEventsAnnotationMap) RemoveIf(remove func(HealthEventKey, *protos.HealthEvent) bool) int {
+	var keys []HealthEventKey
+
+	for key, event := range he.Events {
+		if remove(key, event) {
+			keys = append(keys, key)
+		}
+	}
+
+	for _, key := range keys {
+		delete(he.Events, key)
+	}
+
+	if len(keys) > 0 && len(he.Events) > 0 {
+		he.compactStoredValues()
+	}
+
+	return len(keys)
 }
 
 // removeAllEntitiesForCheck removes all entities for a specific check
@@ -776,6 +780,11 @@ func (he *HealthEventsAnnotationMap) UnmarshalJSON(data []byte) error {
 	var events []*protos.HealthEvent
 	if err := json.Unmarshal(data, &events); err != nil {
 		return fmt.Errorf("failed to unmarshal health events: %w", err)
+	}
+
+	// An edit of the annotation can add a null entry, which has no keys. Return an error, as for any other bad value.
+	if i := slices.Index(events, nil); i >= 0 {
+		return fmt.Errorf("failed to unmarshal health events: entry %d is null", i)
 	}
 
 	if he.Events == nil {

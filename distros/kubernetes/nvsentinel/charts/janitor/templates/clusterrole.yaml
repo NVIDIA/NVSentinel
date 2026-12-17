@@ -72,6 +72,8 @@ rules:
   - list
   - watch
   - create
+  - update
+  - patch
   - delete
 - apiGroups:
   - janitor.dgxc.nvidia.com

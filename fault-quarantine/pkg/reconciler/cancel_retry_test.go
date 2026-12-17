@@ -747,8 +747,8 @@ func TestEndSessionBeforeEvent_WaitsForTheNodeInformer(t *testing.T) {
 	eventID := generateTestID()
 	nodeName := createQuarantinedTestNode(ctx, t, eventID, true)
 
-	nodeInformer, err := informer.NewNodeInformer(e2eTestClient, 0, informer.GPUNodeLabel, informer.GPUNodeLabelValue,
-		nodecache.Derive(config.TomlConfig{}, nodecache.Operational{GPUNodeLabelKey: informer.GPUNodeLabel}))
+	nodeInformer, err := informer.NewNodeInformer(e2eTestClient, 0, testManagedNodeLabelKey, testManagedNodeLabelValue,
+		nodecache.Derive(config.TomlConfig{}, nodecache.Operational{ManagedNodeLabelKey: testManagedNodeLabelKey}))
 	require.NoError(t, err)
 
 	recorder := newCancelRecorder(nil)
@@ -759,8 +759,8 @@ func TestEndSessionBeforeEvent_WaitsForTheNodeInformer(t *testing.T) {
 	r.eventWatcher = recorder
 
 	// No worker runs here, so only the event can finish the cancel.
-	nodeInformer.SetOnManualUncordonCallback(func(string) error { return nil })
-	nodeInformer.SetOnManualUntaintCallback(func(string) error { return nil })
+	nodeInformer.SetOnManualUncordonCallback(func(*corev1.Node) error { return nil })
+	nodeInformer.SetOnManualUntaintCallback(func(*corev1.Node) error { return nil })
 
 	stopInformer := make(chan struct{})
 	informerStopped := make(chan struct{})

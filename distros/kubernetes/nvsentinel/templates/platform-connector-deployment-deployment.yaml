@@ -176,7 +176,7 @@ spec:
         {{- if eq $tlsMode "required" }}
         - name: grpc-tls
           secret:
-            secretName: {{ include "nvsentinel.pcDeployment.certSecretName" . }}
+            secretName: {{ include "nvsentinel.pcDeployment.certSecretName" . | quote }}
         {{- end }}
         {{- include "nvsentinel.platformConnector.datastoreVolumes" . | nindent 8 }}
       # Spread replicas across nodes so one node loss does not take the

@@ -49,7 +49,7 @@ var errPass = errors.New("the pass failed")
 
 // testLoop returns a loop with millisecond backoffs and a registry of its own, so that no two loops share gauges.
 func testLoop(reconcile Reconcile) *Loop {
-	return newLoop(testService, prometheus.NewRegistry(), reconcile, testBase, testMaxBackoff, clock.RealClock{})
+	return newLoop(testService, prometheus.NewRegistry(), reconcile, nil, testBase, testMaxBackoff, clock.RealClock{})
 }
 
 // start runs l until the test ends. Then it checks that Run returns with no error. Run gets a nil channel, which
@@ -237,7 +237,7 @@ func TestLoop_RetryWaits_LaterRequeueDoesNotDelayIt(t *testing.T) {
 		return s.reconcile(ctx, node)
 	}
 	fake := testingclock.NewFakeClock(time.Now())
-	s.loop = newLoop(testService, prometheus.NewRegistry(), addDuringFirstPass, time.Second, time.Minute, fake)
+	s.loop = newLoop(testService, prometheus.NewRegistry(), addDuringFirstPass, nil, time.Second, time.Minute, fake)
 	queue := requeueReport{TypedRateLimitingInterface: s.loop.queue, requeued: make(chan time.Duration, 1)}
 	s.loop.queue = queue
 	s.loop.Add(nodeA)
@@ -410,46 +410,87 @@ func TestMetrics_QueueLengthAndOldestWait_CountOnlyReadyNodes(t *testing.T) {
 	// A pass of node A fails, and a pass of node B asks for a requeue. Both then wait an hour, so neither is ready
 	// again during the test.
 	s := newScript(map[string][]result{nodeA: {{err: errPass}}, nodeB: {{requeueAfter: time.Hour}}})
-	s.loop = newLoop(testService, nil, s.reconcile, time.Hour, time.Hour, fake)
+	s.loop = newLoop(testService, nil, s.reconcile, nil, time.Hour, time.Hour, fake)
 
-	gauges := func() map[string]float64 {
-		families, err := reg.Gather()
-		require.NoError(t, err)
-
-		values := map[string]float64{}
-
-		for _, family := range families {
-			for _, sample := range family.GetMetric() {
-				series := family.GetName()
-				for _, label := range sample.GetLabel() {
-					series += fmt.Sprintf("{%s=%q}", label.GetName(), label.GetValue())
-				}
-
-				values[series] = sample.GetGauge().GetValue()
-			}
-		}
-
-		return values
-	}
-	want := func(length, wait float64) map[string]float64 {
-		return map[string]float64{
-			`nvsentinel_node_queue_length{service="fault-quarantine"}`:              length,
-			`nvsentinel_node_queue_oldest_wait_seconds{service="fault-quarantine"}`: wait,
-		}
-	}
-
-	require.Equal(t, want(0, 0), gauges(), "empty queue")
+	require.Equal(t, wantGauges(0, 0), queueGauges(t, reg), "empty queue")
 
 	s.loop.Add(nodeA)
 	advance(3 * time.Second)
 	s.loop.Add(nodeB)
 	s.loop.Add(nodeA) // keeps its place and its wait
 	advance(2 * time.Second)
-	require.Equal(t, want(2, 5), gauges(), "two ready nodes")
+	require.Equal(t, wantGauges(2, 5), queueGauges(t, reg), "two ready nodes")
 
 	start(t, s.loop)
 
 	// A worker takes the nodes in order, so both are out of the queue when the pass of node B starts.
 	require.Eventually(t, func() bool { return len(s.failureCounts(nodeB)) == 1 }, eventuallyTimeout, pollInterval)
-	require.Equal(t, want(0, 0), gauges(), "a node that waits for a retry or a requeue delay counts")
+	require.Equal(t, wantGauges(0, 0), queueGauges(t, reg), "a node that waits for a retry or a requeue delay counts")
+}
+
+// queueGauges returns the value of each gauge series of reg, by its name and labels.
+func queueGauges(t *testing.T, reg *prometheus.Registry) map[string]float64 {
+	t.Helper()
+
+	families, err := reg.Gather()
+	require.NoError(t, err)
+
+	values := map[string]float64{}
+
+	for _, family := range families {
+		for _, sample := range family.GetMetric() {
+			series := family.GetName()
+			for _, label := range sample.GetLabel() {
+				series += fmt.Sprintf("{%s=%q}", label.GetName(), label.GetValue())
+			}
+
+			values[series] = sample.GetGauge().GetValue()
+		}
+	}
+
+	return values
+}
+
+// wantGauges returns the two gauge series of a test loop with the queue length and the oldest wait.
+func wantGauges(length, wait float64) map[string]float64 {
+	return map[string]float64{
+		`nvsentinel_node_queue_length{service="fault-quarantine"}`:              length,
+		`nvsentinel_node_queue_oldest_wait_seconds{service="fault-quarantine"}`: wait,
+	}
+}
+
+// A node of the second lane runs only when no node of the first lane waits. node-drainer puts a node whose drain runs
+// in the second lane (ADR-067, "The queue"). Each lane keeps the order of arrival. The gauges count the nodes of both
+// lanes, and the oldest wait can be in the second lane. A fake clock times the waits. The queue puts a node in its lane
+// when Add queues it, so the nodes that Add queues before Run wait in their lanes.
+func TestLoop_SecondLane_WaitsBehindTheFirstLane(t *testing.T) {
+	t.Parallel()
+
+	const (
+		drain1 = "drain-1" // second lane
+		drain2 = "drain-2" // second lane
+		fresh  = "fresh"   // first lane, queued last
+	)
+
+	passes := make(chan string, 3)
+	reg := prometheus.NewRegistry()
+	fake := testingclock.NewFakeClock(time.Now())
+	l := newLoop(testService, reg, func(_ context.Context, node string) (time.Duration, error) {
+		passes <- node
+
+		return 0, nil
+	}, func(node string) bool { return node != drain1 && node != drain2 }, testBase, testMaxBackoff, fake)
+
+	l.Add(drain1)
+	fake.Step(3 * time.Second)
+	l.Add(drain2)
+	fake.Step(2 * time.Second)
+	l.Add(fresh)
+	fake.Step(time.Second)
+	require.Equal(t, wantGauges(3, 6), queueGauges(t, reg), "the gauges count both lanes")
+
+	start(t, l)
+	require.Eventually(t, func() bool { return len(passes) == 3 }, eventuallyTimeout, pollInterval)
+	require.Equal(t, []string{fresh, drain1, drain2}, []string{<-passes, <-passes, <-passes},
+		"the first lane runs first, and each lane keeps its order")
 }

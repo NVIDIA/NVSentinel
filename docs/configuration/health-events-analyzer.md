@@ -204,7 +204,7 @@ This table summarises each flag, the XID or event type that it covers, and the r
 | Flag | Rule | Recommended Action | Description |
 |------|------|--------------------|-------------|
 | `enableMultipleRemediationsRule` | MultipleRemediations | `CONTACT_SUPPORT` | 5 or more remediations on the same node within 7 days |
-| `enableRepeatedXIDErrorOnSameGPURule` | RepeatedXIDErrorOnSameGPU | `CONTACT_SUPPORT` | Any XID whose immediate action in the Xid catalogue is not `IGNORE` or `RESTART_APP` (and not 45), plus the retirement failures 157 and 161. Five or more times within 24 hours on the same GPU (burst window 3 min, sticky XID window 3 h) |
+| `enableRepeatedXIDErrorOnSameGPURule` | RepeatedXIDErrorOnSameGPU | `CONTACT_SUPPORT` | Any XID whose immediate action in the Xid catalogue is not `IGNORE` or `RESTART_APP` (and not 45), plus the retirement failures 157 and 161. Five or more times within 24 hours on the same GPU (burst window 3 min, sticky XID window 3 h). A burst that a sticky XID keeps open past the burst window counts once per 3 h from its first event |
 | `enableRepeatedXID31OnSameGPURule` | RepeatedXID31OnSameGPU | `RUN_DCGMEUD` | XID 31 two or more times on the same GPU within 24 hours |
 | `enableRepeatedXID31OnDifferentGPURule` | RepeatedXID31OnDifferentGPU | `NONE` | XID 31 on two or more different GPUs within 24 hours |
 | `enableRepeatedXID13OnSameGPCAndTPCRule` | RepeatedXID13OnSameGPCAndTPC | `RUN_DCGMEUD` | XID 13 two or more times on the same GPC and TPC within 24 hours |
@@ -262,7 +262,7 @@ when = "size(event.errorCode) > 0 && event.errorCode[0] == '74'"
 stage = [ ... ]
 ```
 
-The expression can read these fields of the incoming event: `agent`, `checkName`, `componentClass`, `errorCode`, `isFatal`, `isHealthy`, `recommendedAction`, `customRecommendedAction`, `nodeName`, `metadata`, and `message`. `errorCode` is a list and `metadata` is a map. The platform connector overrides and the event exporter filter use the same fields.
+The expression can read these fields of the incoming event: `agent`, `checkName`, `componentClass`, `errorCode`, `isFatal`, `isHealthy`, `recommendedAction`, `customRecommendedAction`, `nodeName`, `metadata`, `message`, `generatedTimestamp`, `processingStrategy` and `entitiesImpacted`. `errorCode` is a list and `metadata` is a map. The entity functions, such as `event.entity('GPU_UUID')`, also work ([list](platform-connectors.md#override-transformer-configuration)). The platform connector overrides and the event exporter filter use the same fields.
 
 **The expression must be true for every event that the stages can match.** If it is false for such an event, the analyzer misses that match. To write it safely, copy the stage of the rule that compares `this.` fields to constants. For example, the stage `{"$match": {"$expr": {"$eq": ["this.healthevent.errorcode.0", "74"]}}}` becomes the `when` in the example above. If the event has no error code, the analyzer resolves `this.healthevent.errorcode.0` to null. Thus, check `size(event.errorCode) > 0` before you read `event.errorCode[0]`.
 
@@ -317,6 +317,6 @@ Two NIC rules complement the NIC Health Monitor module:
 
 `enableRepeatedNICDriverErrorRule` — correlates `SysLogsNICDriverError` events from the Syslog Health Monitor. It matches when the same kernel-log error pattern (for example, `mlx5_tx_timeout_detected` or `netdev_watchdog`) occurs three or more times on the same node in one hour. This shows that automatic driver recovery does not work.
 
-`enableRepeatedNICDegradationRule` — correlates `InfiniBandDegradationCheck` and `EthernetDegradationCheck` events from the NIC Health Monitor. It matches when a non-fatal counter degradation occurs three or more times on the same NIC port in one hour. This can indicate a persistent physical-layer problem.
+`enableRepeatedNICDegradationRule` — correlates `InfiniBandDegradationCheck` and `EthernetDegradationCheck` events from the NIC Health Monitor. It matches when a non-fatal counter degradation occurs three or more times on the same NIC port in one hour. This can indicate a persistent physical-layer problem. Events with the `rnr_nak_retry_err` error code are not counted, because an RNR NAK does not, by itself, indicate degradation of the requester NIC.
 
 For the related check and detection configuration, see the [NIC Health Monitor configuration](nic-health-monitor.md).

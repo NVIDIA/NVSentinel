@@ -22,12 +22,31 @@ from threading import Event, Thread
 from gpu_health_monitor.healthz import start_server as start_health_server
 import csv
 from .dcgm_watcher import dcgm
-from .dcgm_watcher.types import DCGMWatcherConfig, UPTIME_LIMIT_WATCH_NAME
+from .dcgm_watcher.types import DCGMWatcherConfig, HealthStatus, UPTIME_LIMIT_WATCH_NAME
 from .platform_connector import platform_connector
 from . import metrics
 from gpu_health_monitor.metadata import MetadataReader
 from gpu_health_monitor.protos import health_event_pb2 as platformconnector_pb2
 from gpu_health_monitor.logger import set_default_structured_logger_with_level
+
+
+def _load_dcgm_error_mapping(path: str) -> dict[str, str]:
+    """Read the error code to recommended action map.
+
+    A code missing from the map publishes as CONTACT_SUPPORT, which is fatal. A
+    mapping file from before GPU_FABRIC_RECOVERY_IN_PROGRESS existed, such as an
+    operator's own copy, would then turn every fabric health recovery in progress
+    into a fatal event, so that code defaults to NONE. A row in the file wins.
+    """
+    mapping: dict[str, str] = {}
+    with open(path, mode="r") as file:
+        for row in csv.reader(file):
+            mapping[row[0]] = row[1]
+            log.debug(f"dcgm error {row[0]} dcgm_error_recommended_action {row[1]}")
+    if dcgm.FABRIC_RECOVERY_ERROR_CODE not in mapping:
+        log.warning(f"{path} has no row for {dcgm.FABRIC_RECOVERY_ERROR_CODE}; mapping it to NONE")
+        mapping[dcgm.FABRIC_RECOVERY_ERROR_CODE] = "NONE"
+    return mapping
 
 
 def _parse_min_consecutive_polls(raw: str) -> dict[str, int]:
@@ -57,6 +76,57 @@ def _parse_min_consecutive_polls(raw: str) -> dict[str, int]:
         thresholds[code] = int(polls)
 
     return thresholds
+
+
+SUPPRESSED_ERROR_CODE_SEVERITIES = {
+    "WARN": HealthStatus.WARN,
+    "FAIL": HealthStatus.FAIL,
+}
+
+
+def _parse_suppressed_error_codes(raw: str) -> tuple[frozenset[str], frozenset[tuple[str, HealthStatus]]]:
+    """Parse SuppressedErrorCodes into plain codes and (code, severity) pairs.
+
+    A plain entry such as ``DCGM_FR_CLOCKS_EVENT_POWER`` drops every incident with
+    that code. An entry with a severity suffix such as
+    ``DCGM_FR_NVLINK_ERROR_CRITICAL:WARN`` drops only the incidents that DCGM
+    reports at that severity. An unknown suffix refuses to start: skipping the
+    entry would report incidents the operator asked to drop, and treating it as a
+    plain code would drop incidents the operator asked to keep.
+    """
+    codes: set[str] = set()
+    severities: set[tuple[str, HealthStatus]] = set()
+
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+
+        code, separator, severity_name = entry.partition(":")
+        code = code.strip()
+        if not separator:
+            codes.add(code)
+            continue
+
+        severity = SUPPRESSED_ERROR_CODE_SEVERITIES.get(severity_name.strip().upper())
+        if not code or severity is None:
+            raise click.BadParameter(
+                f"invalid entry {entry!r}; expected CODE or CODE:SEVERITY with SEVERITY one of "
+                f"{', '.join(SUPPRESSED_ERROR_CODE_SEVERITIES)}",
+                param_hint="dcgmhealthcheck.SuppressedErrorCodes",
+            )
+        severities.add((code, severity))
+
+    # A plain entry already drops the code at every severity, so a suffixed entry
+    # for the same code has no effect. Say so instead of accepting it silently.
+    for code, severity in sorted(severities, key=lambda pair: (pair[0], pair[1].name)):
+        if code in codes:
+            log.warning(
+                f"SuppressedErrorCodes entry {code}:{severity.name} has no effect because the plain entry "
+                f"{code} already suppresses {code} at every severity"
+            )
+
+    return frozenset(codes), frozenset(severities)
 
 
 def _parse_version_list(raw: str) -> frozenset[str]:
@@ -245,11 +315,9 @@ def cli(
     cli_config = config["cli"]
     state_file_path = state_file
     node_name = os.getenv("NODE_NAME")
-    if node_name == "":
+    if not node_name:
         log.fatal("Failed to fetch nodename from environment variable 'NODE_NAME'")
         sys.exit(1)
-
-    dcgm_errors_info_dict: dict[str, str] = {}
 
     # Initialize structured JSON logging
     # Version is read from package metadata (set at build time via poetry version)
@@ -257,13 +325,7 @@ def cli(
     log_level = "debug" if verbose else os.getenv("LOG_LEVEL", "info")
     set_default_structured_logger_with_level("gpu-health-monitor", version, log_level)
 
-    with open(dcgm_error_mapping_config_file, mode="r") as file:
-        csv_reader = csv.reader(file)
-        for row in csv_reader:
-            dcgm_errors_info_dict[row[0]] = row[1]
-            log.debug(
-                f"dcgm error {row[0]} dcgm_error_name {dcgm_errors_info_dict[row[0]]} dcgm_error_recommended_action {row[1]}"
-            )
+    dcgm_errors_info_dict = _load_dcgm_error_mapping(dcgm_error_mapping_config_file)
 
     try:
         processing_strategy_value = platformconnector_pb2.ProcessingStrategy.Value(processing_strategy)
@@ -350,6 +412,7 @@ def cli(
     store_only_checks = frozenset(store_only_checks)
 
     suppressed_error_codes = frozenset()
+    suppressed_error_code_severities: frozenset[tuple[str, HealthStatus]] = frozenset()
     connectivity_failure_escalation_threshold = 0
     health_check_min_consecutive_polls: dict[str, int] = {}
     connectivity_failure_threshold = 1
@@ -358,11 +421,16 @@ def cli(
     if config.has_section("dcgmhealthcheck"):
         health_check_config = config["dcgmhealthcheck"]
         suppressed_error_codes_raw = health_check_config.get("SuppressedErrorCodes", fallback="")
-        suppressed_error_codes = frozenset(
-            code.strip() for code in suppressed_error_codes_raw.split(",") if code.strip()
+        suppressed_error_codes, suppressed_error_code_severities = _parse_suppressed_error_codes(
+            suppressed_error_codes_raw
         )
         if suppressed_error_codes:
             log.info(f"DCGM error codes suppressed via config: {sorted(suppressed_error_codes)}")
+        if suppressed_error_code_severities:
+            log.info(
+                "DCGM error codes suppressed at one severity via config: "
+                f"{sorted(f'{code}:{severity.name}' for code, severity in suppressed_error_code_severities)}"
+            )
 
         connectivity_failure_escalation_threshold = health_check_config.getint(
             "ConnectivityFailureEscalationThreshold", fallback=0
@@ -474,6 +542,7 @@ def cli(
         thermal_margin_min_consecutive_polls=thermal_margin_min_consecutive_polls,
         dcgm_mode=dcgm_mode,
         suppressed_error_codes=suppressed_error_codes,
+        suppressed_error_code_severities=suppressed_error_code_severities,
         suppress_unbridged_pcie_nvlink_down=suppress_nvlink_down_unbridged_pcie,
         probe_deadline_seconds=probe_deadline_seconds,
         power_brake_enabled=power_brake_enabled,

@@ -73,7 +73,9 @@ func TestMaintenanceRequestLifecycle(t *testing.T) {
 			client, err := c.NewClient()
 			require.NoError(t, err, "failed to create kubernetes client")
 
-			_, err = helpers.CreateMaintenanceRequest(ctx, client, mrName, targetNode, checkName)
+			// Kubernetes mode stores only fatal health events, so a request must be fatal there.
+			_, err = helpers.CreateMaintenanceRequest(ctx, client, mrName, targetNode, checkName,
+				helpers.KubernetesModeDeployed(t, client))
 			require.NoError(t, err, "MaintenanceRequest should be admitted by the validating webhook")
 
 			mr := helpers.WaitForMaintenanceRequestEmitted(ctx, t, client, mrName)

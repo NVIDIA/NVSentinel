@@ -1,0 +1,317 @@
+// Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package reconciler
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
+	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/annotation"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/common"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/config"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/remediation"
+	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
+	"github.com/nvidia/nvsentinel/store-client/pkg/testutils"
+)
+
+// These tests cover a maintenance CR name that another target holds. The CR name comes from the node and the
+// event ID only. An earlier version could pick GPU B of an event with GPUs A and B, and the current selector picks
+// A, the first GPU in event order.
+
+const (
+	replayGPUA = "GPU-aaaaaaaa-0000-0000-0000-000000000001"
+	replayGPUB = "GPU-bbbbbbbb-0000-0000-0000-000000000002"
+)
+
+var gpuResetGVR = schema.GroupVersionResource{Group: "janitor.dgxc.nvidia.com", Version: "v1alpha1", Resource: "gpuresets"}
+
+// gpuResetReplay is a drained node, quarantined for an event with GPUs A and B and for any other events.
+type gpuResetReplay struct {
+	nodeName string
+	eventID  string
+	crName   string
+	r        *FaultRemediationReconciler
+	watcher  *MockChangeStreamWatcher
+
+	// faultRemediated holds the FaultRemediated values written for the replayed event, by synchronous reconciles.
+	faultRemediated []*bool
+}
+
+func gpuResetEvent(id, nodeName string, uuids ...string) *protos.HealthEvent {
+	event := &protos.HealthEvent{Id: id, NodeName: nodeName, RecommendedAction: protos.RecommendedAction_COMPONENT_RESET}
+	for _, uuid := range uuids {
+		event.EntitiesImpacted = append(event.EntitiesImpacted, &protos.Entity{EntityType: "GPU_UUID", EntityValue: uuid})
+	}
+
+	return event
+}
+
+func newGPUResetReplay(ctx context.Context, t *testing.T, prefix string, maxAttempts int,
+	otherEvents ...*protos.HealthEvent) *gpuResetReplay {
+	t.Helper()
+
+	nodeName := testutils.GenerateTestNodeName(prefix)
+	eventID := prefix + "-event"
+	replay := &gpuResetReplay{
+		nodeName: nodeName,
+		eventID:  eventID,
+		crName:   "maintenance-" + nodeName + "-" + eventID,
+	}
+
+	healthEvents := []*protos.HealthEvent{gpuResetEvent(eventID, nodeName, replayGPUA, replayGPUB)}
+	for _, other := range otherEvents {
+		other.NodeName = nodeName
+		healthEvents = append(healthEvents, other)
+	}
+
+	createTestNode(ctx, nodeName, quarantineAnnotationForTest(t, healthEvents...), map[string]string{"test": "label"})
+	t.Cleanup(func() {
+		resets, err := testDynamic.Resource(gpuResetGVR).List(context.Background(), metav1.ListOptions{})
+		if err == nil {
+			for _, reset := range resets.Items {
+				if strings.HasPrefix(reset.GetName(), "maintenance-"+nodeName+"-") {
+					_ = testDynamic.Resource(gpuResetGVR).Delete(context.Background(), reset.GetName(),
+						metav1.DeleteOptions{})
+				}
+			}
+		}
+
+		_ = testClient.CoreV1().Nodes().Delete(context.Background(), nodeName, metav1.DeleteOptions{})
+	})
+
+	stateManager := statemanager.NewStateManager(testClient)
+	for _, label := range []statemanager.NVSentinelStateLabelValue{
+		statemanager.QuarantinedLabelValue, statemanager.DrainingLabelValue,
+	} {
+		_, err := stateManager.UpdateNVSentinelStateNodeLabel(ctx, nodeName, label, false)
+		require.NoError(t, err)
+	}
+
+	store := &MockHealthEventStore{}
+	store.UpdateHealthEventStatusFn = func(_ context.Context, id string, status datastore.HealthEventStatus) error {
+		if id == eventID && status.FaultRemediated != nil {
+			replay.faultRemediated = append(replay.faultRemediated, status.FaultRemediated)
+		}
+
+		return nil
+	}
+
+	for _, event := range healthEvents {
+		entities := []any{}
+		for _, entity := range event.EntitiesImpacted {
+			entities = append(entities, map[string]any{"entitytype": entity.EntityType, "entityvalue": entity.EntityValue})
+		}
+
+		store.SeedEvent(t, datastore.Event{
+			"_id": event.Id,
+			"healtheventstatus": map[string]any{
+				"nodequarantined":        string(model.Quarantined),
+				"userpodsevictionstatus": map[string]any{"status": string(model.AlreadyDrained)},
+			},
+			"healthevent": map[string]any{
+				"id":                event.Id,
+				"nodename":          nodeName,
+				"checkname":         event.CheckName,
+				"recommendedaction": int32(protos.RecommendedAction_COMPONENT_RESET),
+				"entitiesimpacted":  entities,
+			},
+		})
+	}
+
+	// Like the manager client in main.go, read Nodes from the API server and everything else through the cache.
+	k8sClient, err := client.New(testRestConfig, client.Options{
+		Scheme: scheme.Scheme,
+		Cache:  &client.CacheOptions{Reader: ctrlRuntimeCache, DisableFor: []client.Object{&corev1.Node{}}},
+	})
+	require.NoError(t, err)
+
+	remediationClient, err := remediation.NewRemediationClient(k8sClient, false, config.TomlConfig{
+		Template:               config.Template{MountPath: "./templates"},
+		RemediationActions:     restartAndResetRemediationActions,
+		MaxRemediationAttempts: maxAttempts,
+	})
+	require.NoError(t, err)
+
+	replay.watcher = NewMockChangeStreamWatcher()
+	replay.r = NewFaultRemediationReconciler(nil, replay.watcher, store, ReconcilerConfig{
+		RemediationClient: remediationClient,
+		StateManager:      stateManager,
+		NodeReader:        ctrlRuntimeAPIReader,
+		UpdateMaxRetries:  3,
+		UpdateRetryDelay:  100 * time.Millisecond,
+	}, false)
+
+	return replay
+}
+
+// createLegacyCR creates the CR that an earlier version created for the event: a GPUReset for uuid, without the
+// equivalence group marker.
+func (g *gpuResetReplay) createLegacyCR(ctx context.Context, t *testing.T, uuid string) *unstructured.Unstructured {
+	t.Helper()
+
+	legacy := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "janitor.dgxc.nvidia.com/v1alpha1",
+		"kind":       "GPUReset",
+		"metadata":   map[string]any{"name": g.crName},
+		"spec": map[string]any{
+			"nodeName": g.nodeName,
+			"selector": map[string]any{"uuids": []any{uuid}},
+		},
+	}}
+
+	created, err := testDynamic.Resource(gpuResetGVR).Create(ctx, legacy, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	return created
+}
+
+func (g *gpuResetReplay) deleteCR(ctx context.Context, t *testing.T, name string) {
+	t.Helper()
+
+	require.NoError(t, testDynamic.Resource(gpuResetGVR).Delete(ctx, name, metav1.DeleteOptions{}))
+	require.Eventually(t, func() bool {
+		_, err := testDynamic.Resource(gpuResetGVR).Get(ctx, name, metav1.GetOptions{})
+
+		return apierrors.IsNotFound(err)
+	}, 5*time.Second, 50*time.Millisecond)
+}
+
+func (g *gpuResetReplay) reconcile(ctx context.Context, eventID string) (ctrl.Result, error) {
+	return g.r.Reconcile(ctx, reconcileRequest{documentID: eventID, resumeToken: eventID + "-token"})
+}
+
+// state reads the remediation state from the API server, not from the reconciler's cache.
+func (g *gpuResetReplay) state(ctx context.Context, t *testing.T) *annotation.RemediationStateAnnotation {
+	t.Helper()
+
+	node, err := testClient.CoreV1().Nodes().Get(ctx, g.nodeName, metav1.GetOptions{})
+	require.NoError(t, err)
+
+	state := &annotation.RemediationStateAnnotation{EquivalenceGroups: map[string]annotation.EquivalenceGroupState{}}
+	if value, ok := node.Annotations[annotation.AnnotationKey]; ok {
+		require.NoError(t, json.Unmarshal([]byte(value), state))
+	}
+
+	return state
+}
+
+func getGPUReset(ctx context.Context, t *testing.T, name string) (*unstructured.Unstructured, []string) {
+	t.Helper()
+
+	cr, err := testDynamic.Resource(gpuResetGVR).Get(ctx, name, metav1.GetOptions{})
+	require.NoError(t, err)
+
+	uuids, _, err := unstructured.NestedStringSlice(cr.Object, "spec", "selector", "uuids")
+	require.NoError(t, err)
+
+	return cr, uuids
+}
+
+// An earlier version created the CR for A under the name of the node and the event, and its record on the node failed.
+// After the upgrade, the retry finds no recorded CR. It reuses the CR of the earlier version, records it, and creates no
+// second CR.
+func TestReconcile_ReplayWithUnrecordedLegacyCR_ReusesIt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(testContext, 30*time.Second)
+	defer cancel()
+
+	g := newGPUResetReplay(ctx, t, "legacy-gpureset", 1)
+	legacy := g.createLegacyCR(ctx, t, replayGPUA)
+
+	_, err := g.reconcile(ctx, g.eventID)
+	require.NoError(t, err)
+
+	groupA := g.state(ctx, t).EquivalenceGroups["reset-"+replayGPUA]
+	assert.Equal(t, g.crName, groupA.MaintenanceCR, "the CR of the earlier version is recorded")
+
+	resets, err := testDynamic.Resource(gpuResetGVR).List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+
+	var names []string
+
+	for _, reset := range resets.Items {
+		if strings.HasPrefix(reset.GetName(), "maintenance-"+g.nodeName+"-") {
+			names = append(names, reset.GetName())
+		}
+	}
+
+	assert.Equal(t, []string{g.crName}, names, "the request gets no second CR")
+
+	kept, uuids := getGPUReset(ctx, t, g.crName)
+	assert.Equal(t, legacy.GetUID(), kept.GetUID())
+	assert.Equal(t, []string{replayGPUA}, uuids)
+	assert.Equal(t, []*bool{new(true)}, g.faultRemediated)
+}
+
+// The node annotation records B's legacy CR under B's group, and the CR is then deleted. The replay creates A's CR
+// under a name of its own, so B's stale reference finds no CR: A's CR gives B no coverage, and a later event for B
+// gets its own CR.
+func TestReconcile_DeletedLegacyCR_GivesNoCoverageToStaleGroup(t *testing.T) {
+	ctx, cancel := context.WithTimeout(testContext, 30*time.Second)
+	defer cancel()
+
+	// Another check keeps B's event apart from the replayed event in the quarantine annotation.
+	eventForB := gpuResetEvent("stale-group-event-b", "", replayGPUB)
+	eventForB.CheckName = "GpuMemWatch"
+	g := newGPUResetReplay(ctx, t, "stale-group", 0, eventForB)
+	g.createLegacyCR(ctx, t, replayGPUB)
+	require.NoError(t, g.r.annotationManager.UpdateRemediationState(ctx, g.nodeName, "reset-"+replayGPUB, g.crName,
+		protos.RecommendedAction_COMPONENT_RESET.String()))
+	g.deleteCR(ctx, t, g.crName)
+
+	_, err := g.reconcile(ctx, g.eventID)
+	require.NoError(t, err)
+
+	state := g.state(ctx, t)
+	crNameA := state.EquivalenceGroups["reset-"+replayGPUA].MaintenanceCR
+	require.NotEqual(t, g.crName, crNameA)
+	require.Equal(t, g.crName, state.EquivalenceGroups["reset-"+replayGPUB].MaintenanceCR,
+		"B's stale reference stays readable")
+
+	groupConfigB, err := common.GetGroupConfigForEvent(restartAndResetRemediationActions, eventForB)
+	require.NoError(t, err)
+
+	covered, err := g.r.coveredByActiveRemediationCR(ctx, groupConfigB, state)
+	require.NoError(t, err)
+	assert.False(t, covered, "A's CR gives B no coverage")
+
+	result, err := g.reconcile(ctx, eventForB.Id)
+	require.NoError(t, err)
+	assert.Zero(t, result.RequeueAfter, "B must not wait on A's CR")
+
+	crNameB := g.state(ctx, t).EquivalenceGroups["reset-"+replayGPUB].MaintenanceCR
+	require.NotEqual(t, g.crName, crNameB)
+	_, uuids := getGPUReset(ctx, t, crNameB)
+	assert.Equal(t, []string{replayGPUB}, uuids, "B gets its own CR")
+
+	_, uuids = getGPUReset(ctx, t, crNameA)
+	assert.Equal(t, []string{replayGPUA}, uuids, "A's CR stays intact")
+}

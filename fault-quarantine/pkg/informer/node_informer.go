@@ -39,39 +39,35 @@ import (
 
 const (
 	quarantineAnnotationIndexName = "quarantineAnnotation"
-
-	// GPUNodeLabel is the default label key used to identify GPU nodes.
-	GPUNodeLabel = "nvidia.com/gpu.present"
-
-	// GPUNodeLabelValue is the default label value that marks a node as GPU-capable.
-	GPUNodeLabelValue = "true"
 )
 
 // NodeInformer watches all nodes and provides counts.
 type NodeInformer struct {
-	clientset         kubernetes.Interface
-	informer          cache.SharedIndexInformer
-	lister            corelisters.NodeLister
-	informerSynced    cache.InformerSynced
-	gpuNodeLabelKey   string
-	gpuNodeLabelValue string
+	clientset             kubernetes.Interface
+	informer              cache.SharedIndexInformer
+	lister                corelisters.NodeLister
+	informerSynced        cache.InformerSynced
+	managedNodeLabelKey   string
+	managedNodeLabelValue string
 
-	// gpuNodes counts cached nodes carrying gpuNodeLabelKey=gpuNodeLabelValue. It is kept
-	// current by its own event handler so the circuit breaker reads its denominator in
-	// O(1) instead of listing the node cache on every event.
-	gpuNodes atomic.Int64
+	// managedNodes counts cached nodes carrying managedNodeLabelKey=managedNodeLabelValue. It
+	// is kept current by its own event handler so the circuit breaker reads its denominator
+	// in O(1) instead of listing the node cache on every event.
+	managedNodes atomic.Int64
 
 	// onQuarantinedNodeDeleted is called when a quarantined node with annotations is deleted
 	onQuarantinedNodeDeleted func(nodeName string)
 
-	// onLastGPUNodeDeleted is called when a delete leaves no GPU nodes
-	onLastGPUNodeDeleted func()
+	// onLastManagedNodeDeleted is called when a delete leaves no managed nodes
+	onLastManagedNodeDeleted func()
 
-	// onManualUncordon is called when a node is manually uncordoned while having FQ annotations
-	onManualUncordon func(nodeName string) error
+	// onManualUncordon is called with the Node of the informer event when a node is manually uncordoned while having
+	// FQ annotations
+	onManualUncordon func(node *v1.Node) error
 
-	// onManualUntaint is called when a node is manually untainted while having FQ annotations
-	onManualUntaint func(nodeName string) error
+	// onManualUntaint is called with the Node of the informer event when a node is manually untainted while having FQ
+	// annotations
+	onManualUntaint func(node *v1.Node) error
 }
 
 // Lister returns the informer's node lister.
@@ -85,21 +81,20 @@ func (ni *NodeInformer) GetInformer() cache.SharedIndexInformer {
 }
 
 // NewNodeInformer creates a new NodeInformer that watches all nodes.
-// gpuNodeLabelKey and gpuNodeLabelValue identify which nodes are GPU nodes for the
-// purpose of the circuit breaker denominator in GetNodeCounts(); they do not filter
-// the informer itself, so FQ can still look up and recover any node regardless of
-// whether its GPU label is currently present.
+// managedNodeLabelKey and managedNodeLabelValue identify the nodes that the circuit breaker
+// counts in GetNodeCounts(); they do not filter the informer itself, so FQ can still look
+// up and recover any node regardless of whether the label is currently present.
 //
 // retained names the label and annotation keys the cache keeps. Its zero value
 // keeps every key, so a caller that has not derived a set holds whole objects
 // rather than pruning one away.
 func NewNodeInformer(clientset kubernetes.Interface,
-	resyncPeriod time.Duration, gpuNodeLabelKey, gpuNodeLabelValue string,
+	resyncPeriod time.Duration, managedNodeLabelKey, managedNodeLabelValue string,
 	retained nodecache.Keys) (*NodeInformer, error) {
 	ni := &NodeInformer{
-		clientset:         clientset,
-		gpuNodeLabelKey:   gpuNodeLabelKey,
-		gpuNodeLabelValue: gpuNodeLabelValue,
+		clientset:             clientset,
+		managedNodeLabelKey:   managedNodeLabelKey,
+		managedNodeLabelValue: managedNodeLabelValue,
 	}
 
 	informerFactory := informers.NewSharedInformerFactory(clientset, resyncPeriod)
@@ -128,23 +123,23 @@ func NewNodeInformer(clientset kubernetes.Interface,
 		return nil, fmt.Errorf("failed to add event handler: %w", err)
 	}
 
-	gpuCounter, err := ni.informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+	managedCounter, err := ni.informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    ni.countAddedNode,
 		UpdateFunc: ni.countUpdatedNode,
 		DeleteFunc: ni.countDeletedNode,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to add GPU node counter: %w", err)
+		return nil, fmt.Errorf("failed to add managed node counter: %w", err)
 	}
 
-	// The store syncs before handlers have processed the initial list, so the GPU count
+	// The store syncs before handlers have processed the initial list, so the node count
 	// is complete only once the counter's own registration has synced too.
 	ni.informerSynced = func() bool {
-		return ni.informer.HasSynced() && gpuCounter.HasSynced()
+		return ni.informer.HasSynced() && managedCounter.HasSynced()
 	}
 
 	slog.Info("NodeInformer created, watching all nodes",
-		"gpuNodeLabelKey", gpuNodeLabelKey, "gpuNodeLabelValue", gpuNodeLabelValue)
+		"managedNodeLabelKey", managedNodeLabelKey, "managedNodeLabelValue", managedNodeLabelValue)
 
 	return ni, nil
 }
@@ -205,21 +200,21 @@ func quarantineAnnotationIndexFunc(obj any) ([]string, error) {
 	return []string{}, nil
 }
 
-// GetNodeCounts returns the count of GPU nodes and the set of quarantined nodes.
-// Only nodes where gpuNodeLabelKey=gpuNodeLabelValue are counted in the total so that
-// the circuit breaker denominator reflects the GPU population, not every node in the
+// GetNodeCounts returns the count of managed nodes and the set of quarantined nodes.
+// Only nodes where managedNodeLabelKey=managedNodeLabelValue are counted in the total so
+// that the circuit breaker denominator reflects the managed nodes, not every node in the
 // cluster. The informer itself watches all nodes so that FQ can still look up and
-// recover a quarantined node even if its GPU label is temporarily absent.
+// recover a quarantined node even if its label is temporarily absent.
 //
 // The circuit breaker calls this on every event, so neither value scans the cache: the
-// GPU total comes from a counter its own event handler maintains, and the quarantined
+// managed node total comes from a counter its own event handler maintains, and the quarantined
 // set from an index.
 func (ni *NodeInformer) GetNodeCounts() (totalNodes int, quarantinedNodesMap map[string]bool, err error) {
 	if !ni.HasSynced() {
 		return 0, nil, fmt.Errorf("node informer cache not synced yet")
 	}
 
-	total := int(ni.gpuNodes.Load())
+	total := int(ni.managedNodes.Load())
 
 	quarantinedObjs, err := ni.informer.GetIndexer().ByIndex(quarantineAnnotationIndexName, "quarantined")
 	if err != nil {
@@ -352,7 +347,7 @@ func (ni *NodeInformer) checkStaleStateOnAdd(node *v1.Node) {
 	// keeps it in dry run and discards it otherwise. Dry run is a startup flag, so every
 	// switch reaches this through a restart.
 	if _, dryRun := node.Annotations[common.QuarantineHealthEventDryRunAnnotationKey]; dryRun {
-		if err := ni.onManualUncordon(node.Name); err != nil {
+		if err := ni.onManualUncordon(node); err != nil {
 			slog.Error("Failed to handle dry-run quarantine on node add", "node", node.Name, "error", err)
 		}
 
@@ -406,7 +401,7 @@ func (ni *NodeInformer) checkStaleUncordonState(node *v1.Node) bool {
 	slog.Info("Detected stale uncordon state on node add (node has FQ annotation but is not cordoned)",
 		"node", node.Name)
 
-	if err := ni.onManualUncordon(node.Name); err != nil {
+	if err := ni.onManualUncordon(node); err != nil {
 		slog.Error("Failed to handle stale uncordon state on node add", "node", node.Name, "error", err)
 	} else {
 		slog.Debug("Successfully handled stale uncordon state on node add", "node", node.Name)
@@ -445,7 +440,7 @@ func (ni *NodeInformer) checkStaleUntaintState(node *v1.Node) {
 	slog.Info("Detected stale untaint state on node add (node has FQ taint annotation but taints are missing)",
 		"node", node.Name)
 
-	if err := ni.onManualUntaint(node.Name); err != nil {
+	if err := ni.onManualUntaint(node); err != nil {
 		slog.Error("Failed to handle stale untaint state on node add", "node", node.Name, "error", err)
 	} else {
 		slog.Debug("Successfully handled stale untaint state on node add", "node", node.Name)
@@ -504,7 +499,7 @@ func (ni *NodeInformer) detectAndHandleManualUncordon(oldNode, newNode *v1.Node)
 	if ni.onManualUncordon != nil {
 		slog.Debug("Invoking manual uncordon callback", "node", newNode.Name)
 
-		if err := ni.onManualUncordon(newNode.Name); err != nil {
+		if err := ni.onManualUncordon(newNode); err != nil {
 			slog.Error("Manual uncordon callback failed", "node", newNode.Name, "error", err)
 		} else {
 			slog.Debug("Manual uncordon callback completed successfully", "node", newNode.Name)
@@ -561,7 +556,7 @@ func (ni *NodeInformer) detectAndHandleManualUntaint(oldNode, newNode *v1.Node) 
 
 	slog.Info("Detected manual untaint of FQ-quarantined node", "node", newNode.Name)
 
-	if err := ni.onManualUntaint(newNode.Name); err != nil {
+	if err := ni.onManualUntaint(newNode); err != nil {
 		slog.Error("Manual untaint callback failed", "node", newNode.Name, "error", err)
 	}
 
@@ -580,20 +575,20 @@ func (ni *NodeInformer) SetOnQuarantinedNodeDeletedCallback(callback func(nodeNa
 	ni.onQuarantinedNodeDeleted = callback
 }
 
-// SetOnLastGPUNodeDeletedCallback sets the callback function for when a delete leaves no GPU
-// nodes. It runs in the handler that keeps the GPU node count, so it sees deletes and adds in
-// the order they happened.
-func (ni *NodeInformer) SetOnLastGPUNodeDeletedCallback(callback func()) {
-	ni.onLastGPUNodeDeleted = callback
+// SetOnLastManagedNodeDeletedCallback sets the callback function for when a delete leaves no
+// managed nodes. It runs in the handler that keeps the managed node count, so it sees deletes
+// and adds in the order they happened.
+func (ni *NodeInformer) SetOnLastManagedNodeDeletedCallback(callback func()) {
+	ni.onLastManagedNodeDeleted = callback
 }
 
 // SetOnManualUncordonCallback sets the callback function for when a node is manually uncordoned
-func (ni *NodeInformer) SetOnManualUncordonCallback(callback func(nodeName string) error) {
+func (ni *NodeInformer) SetOnManualUncordonCallback(callback func(node *v1.Node) error) {
 	ni.onManualUncordon = callback
 }
 
 // SetOnManualUntaintCallback sets the callback function for when a node is manually untainted
-func (ni *NodeInformer) SetOnManualUntaintCallback(callback func(nodeName string) error) {
+func (ni *NodeInformer) SetOnManualUntaintCallback(callback func(node *v1.Node) error) {
 	ni.onManualUntaint = callback
 }
 
@@ -631,23 +626,23 @@ func (ni *NodeInformer) handleDeleteNode(obj any) {
 	}
 }
 
-// isGPUNode reports whether a node counts toward the circuit breaker's denominator. The
-// label must be present, as the label selector this replaces required: an empty
+// isManagedNode reports whether a node counts toward the circuit breaker's denominator.
+// The label must be present, as the label selector this replaces required: an empty
 // configured value must not match nodes that lack the label.
-func (ni *NodeInformer) isGPUNode(node *v1.Node) bool {
-	value, ok := node.Labels[ni.gpuNodeLabelKey]
+func (ni *NodeInformer) isManagedNode(node *v1.Node) bool {
+	value, ok := node.Labels[ni.managedNodeLabelKey]
 
-	return ok && value == ni.gpuNodeLabelValue
+	return ok && value == ni.managedNodeLabelValue
 }
 
 // countAddedNode counts a node entering the cache, including every node of the initial list.
 func (ni *NodeInformer) countAddedNode(obj any) {
-	if node, ok := obj.(*v1.Node); ok && ni.isGPUNode(node) {
-		ni.gpuNodes.Add(1)
+	if node, ok := obj.(*v1.Node); ok && ni.isManagedNode(node) {
+		ni.managedNodes.Add(1)
 	}
 }
 
-// countUpdatedNode adjusts the count when a node gains or loses the GPU label.
+// countUpdatedNode adjusts the count when a node gains or loses the managed node label.
 func (ni *NodeInformer) countUpdatedNode(oldObj, newObj any) {
 	oldNode, okOld := oldObj.(*v1.Node)
 	newNode, okNew := newObj.(*v1.Node)
@@ -656,13 +651,13 @@ func (ni *NodeInformer) countUpdatedNode(oldObj, newObj any) {
 		return
 	}
 
-	wasGPU, isGPU := ni.isGPUNode(oldNode), ni.isGPUNode(newNode)
+	wasManaged, isManaged := ni.isManagedNode(oldNode), ni.isManagedNode(newNode)
 
 	switch {
-	case !wasGPU && isGPU:
-		ni.gpuNodes.Add(1)
-	case wasGPU && !isGPU:
-		ni.gpuNodes.Add(-1)
+	case !wasManaged && isManaged:
+		ni.managedNodes.Add(1)
+	case wasManaged && !isManaged:
+		ni.managedNodes.Add(-1)
 	}
 }
 
@@ -674,12 +669,12 @@ func (ni *NodeInformer) countDeletedNode(obj any) {
 	}
 
 	node, ok := obj.(*v1.Node)
-	if !ok || !ni.isGPUNode(node) {
+	if !ok || !ni.isManagedNode(node) {
 		return
 	}
 
-	if ni.gpuNodes.Add(-1) == 0 && ni.onLastGPUNodeDeleted != nil {
-		ni.onLastGPUNodeDeleted()
+	if ni.managedNodes.Add(-1) == 0 && ni.onLastManagedNodeDeleted != nil {
+		ni.onLastManagedNodeDeleted()
 	}
 }
 

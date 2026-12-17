@@ -107,18 +107,20 @@ A consumed `CREATE` request skips cold start and records its creation time. Late
 
 These metrics show the cold-start activity: `fault_quarantine_cold_start_events_total{result=...}` and `fault_quarantine_cold_start_duration_seconds`.
 
-### GPU Node Label
+### Managed Node Label
 
-Label selector, as `key=value`, that identifies GPU nodes. The circuit breaker counts only the matching nodes when it measures the cordoned percentage. Fault-quarantine watches all nodes, so that it can recover a quarantined node whose GPU label is temporarily absent.
+Label, as `key=value`, that selects the nodes that the circuit breaker counts. In this document, these nodes are the managed nodes. The circuit breaker measures the cordoned percentage against the managed nodes. Fault-quarantine watches all nodes, so that it can recover a quarantined node whose label is temporarily absent.
 
 ```yaml
 fault-quarantine:
-  gpuNodeLabel: "nvidia.com/gpu.present=true"
+  managedNodeLabel: "nvidia.com/gpu.present=true"
 ```
 
-The default matches the label that the NVIDIA GPU Operator applies. If your cluster labels GPU nodes differently, override it.
+The default matches the label that the NVIDIA GPU Operator applies. If your cluster labels its nodes differently, override it. The value must not be empty.
 
-A selector that matches no node gives the circuit breaker a node count of zero. If the window has no cordons, the breaker stays `CLOSED` and fault-quarantine continues to run. While the GPU node count is zero, a node cordoned in the window that is still in the cluster trips the breaker. Thus, if the breaker behaves unexpectedly on a cluster with non-standard labels, examine this value first.
+`gpuNodeLabel` is a deprecated name of this value. If you set `managedNodeLabel` to a value other than its default, fault-quarantine uses it and ignores `gpuNodeLabel`.
+
+A label that matches no node gives the circuit breaker a node count of zero. If the window has no cordons, the breaker stays `CLOSED` and fault-quarantine continues to run. While the managed node count is zero, a node cordoned in the window that is still in the cluster trips the breaker. Thus, if the breaker behaves unexpectedly on a cluster with non-standard labels, examine this value first.
 
 ### Label Prefix
 
@@ -157,7 +159,7 @@ fault-quarantine:
     percentage: 50
     maxNodes: 0
     maxCordonedNodes: 0
-    maxCordonedPercentage: 0
+    # maxCordonedPercentage: 0   # unset by default: 0 with a datastore, 10 in Kubernetes mode
     duration: "5m"
 ```
 
@@ -169,7 +171,7 @@ Enables or disables circuit breaker protection. If you disable the breaker, faul
 
 #### percentage
 
-Maximum percentage of GPU nodes that fault-quarantine can quarantine within the time window. When the cordon count in the window reaches this limit, the circuit breaker trips and blocks all new quarantine actions. The value rounds up, so `1` on a 288-node cluster is 3 nodes, not 2. To bound by `maxNodes` alone, set it to `0`.
+Maximum percentage of managed nodes that fault-quarantine can quarantine within the time window. When the cordon count in the window reaches this limit, the circuit breaker trips and blocks all new quarantine actions. The value rounds up, so `1` on a 288-node cluster is 3 nodes, not 2. To bound by `maxNodes` alone, set it to `0`.
 
 #### maxNodes
 
@@ -193,7 +195,7 @@ At least one of `percentage`, `maxNodes`, `maxCordonedNodes` and `maxCordonedPer
 
 For the same reason, the breaker clamps a **window** threshold above the fleet size to the fleet size. It does not leave the threshold unreachable. When this occurs, the `bound` label (described below) reports `fleetSize`. This clamp applies only to `percentage` and `maxNodes`.
 
-The breaker does **not** clamp the standing bounds to the fleet size. The breaker compares these bounds against the count of nodes that NVSentinel holds quarantined. This count comes from an index over every watched node, but the fleet total counts only GPU-labeled nodes. Thus, the quarantined count can legitimately exceed the GPU total, for example when the GPU label of a quarantined node is temporarily absent. In that case, a clamp can cause a false trip of the breaker.
+The breaker does **not** clamp the standing bounds to the fleet size. The breaker compares these bounds against the count of nodes that NVSentinel holds quarantined. This count comes from an index over every watched node, but the fleet total counts only the managed nodes. Thus, the quarantined count can legitimately exceed the managed node total, for example when the managed node label of a quarantined node is temporarily absent. In that case, a clamp can cause a false trip of the breaker.
 
 For this reason, `maxCordonedNodes` never reports `fleetSize`. `maxCordonedPercentage` reports it only for a value above `100`. For such a value, the breaker caps the scaled result before an unsafe float-to-int conversion.
 
@@ -201,7 +203,9 @@ To disable the breaker, use `enabled: false`. Do not use an unreachable threshol
 
 #### maxCordonedPercentage
 
-The percentage form of `maxCordonedNodes`: the share of the GPU fleet that NVSentinel can hold quarantined at the same time. Defaults to `0`, which disables it. The value rounds up, so `25` on a 12-node cluster is 3 nodes.
+The percentage form of `maxCordonedNodes`: the share of the managed nodes that NVSentinel can hold quarantined at the same time. With a datastore, it defaults to `0`, which disables it. The value rounds up, so `25` on a 12-node cluster is 3 nodes.
+
+In [Kubernetes mode](./kubernetes-mode.md#circuit-breaker), it defaults to `10`, and the limit that it gives is at least 2 nodes. A value that you set, `0` included, replaces the default in each mode.
 
 It pairs with `maxCordonedNodes` exactly as `percentage` pairs with `maxNodes`. If you set both, **the lower one binds**. Thus, a larger fleet cannot silently raise the standing limit.
 
@@ -210,7 +214,7 @@ If your limit is a share of the fleet, not a count of machines, prefer this form
 - Your limit is a fixed number of machines.
 - One value must apply to clusters of different sizes.
 
-The denominator is the GPU node population, the same one that `percentage` uses. The numerator counts only the cordons of NVSentinel. Thus, the bound limits the standing footprint of NVSentinel, and not the total capacity that is out of service. An operator cordon or a GPU Operator upgrade does not consume or relax this bound. To alert on the total capacity out of service, watch all unschedulable nodes separately.
+The denominator is the managed node count, the same one that `percentage` uses. The numerator counts only the cordons of NVSentinel. Thus, the bound limits the standing footprint of NVSentinel, and not the total capacity that is out of service. An operator cordon or a GPU Operator upgrade does not consume or relax this bound. To alert on the total capacity out of service, watch all unschedulable nodes separately.
 
 #### duration
 
@@ -223,9 +227,9 @@ Time window for tracking cordon events. The circuit breaker counts unique node c
 - `percentage` or `maxNodes`
 - `maxCordonedNodes` or `maxCordonedPercentage`, when the standing bound is what tripped
 - `fleetSize`, when a configured bound exceeded the cluster size and the breaker clamped it
-- `noGPUNodes`, when the GPU node count is zero. The metric then reports `1`, because one node cordoned in the window that is still in the cluster trips the breaker
+- `noGPUNodes`, when the managed node count is zero. The metric then reports `1`, because one node cordoned in the window that is still in the cluster trips the breaker
 
-`fault_quarantine_breaker_utilization` reports the recent cordon count as a fraction of GPU nodes.
+`fault_quarantine_breaker_utilization` reports the recent cordon count as a fraction of managed nodes.
 
 ### Configuration Examples
 

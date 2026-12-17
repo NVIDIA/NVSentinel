@@ -251,7 +251,21 @@ webhook:
   port: 9443
   certDir: "/tmp/k8s-webhook-server/serving-certs"
   certIssuer: "lifecycle-manager-selfsigned-issuer"
+  # Certificate provider: "cert-manager", "openshift-service-ca" or "user-supplied"
+  # Use "user-supplied" to use a certificate that you create, without cert-manager.
+  # Without cert-manager, the metrics server also uses this certificate when
+  # metrics.tls.enabled is true.
   certProvider: cert-manager
+  # Used only when certProvider is "user-supplied".
+  userSuppliedCert:
+    # Name of a Secret in the release namespace with the keys tls.crt and
+    # tls.key. The API server connects to <service>.<namespace>.svc, so the
+    # certificate must list that name, for example
+    # lifecycle-manager.nvsentinel.svc.
+    secretName: ""
+    # PEM certificate of the CA that signed tls.crt. The API server uses it to
+    # verify the webhooks.
+    caCert: ""
 
 metrics:
   tls:

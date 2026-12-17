@@ -184,7 +184,7 @@ postgresql:
 
 PostgreSQL requires TLS for secure connections. The Helm chart configures these items automatically:
 
-1. **cert-manager resources** for certificate generation
+1. **cert-manager resources** for certificate generation, unless you supply your own certificates. See [Certificates](configuration/postgresql-store.md#certificates)
 2. **Client certificates** for application authentication
 3. **Server certificates** for PostgreSQL TLS
 4. **InitContainers** to fix certificate permissions
@@ -338,7 +338,7 @@ The provider extracts frequently-queried fields from JSONB. This has these effec
 **Solutions**:
 
 - Check that cert-manager created the certificates: `kubectl get certificate -n nvsentinel`
-- Verify that the certificate secret exists: `kubectl get secret postgresql-client-cert -n nvsentinel`
+- Verify that the certificate secret exists: `kubectl get secret postgresql-client-cert -n nvsentinel`, or the Secret in `global.datastore.auth.clientCertSecretName` if you supply your own certificates
 - Examine the initContainer logs: `kubectl logs -n nvsentinel deployment/fault-quarantine -c fix-cert-permissions`
 - Verify that the certificate permissions are correct (key: 600, cert/ca: 644)
 

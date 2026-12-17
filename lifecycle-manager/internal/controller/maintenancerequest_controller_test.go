@@ -1110,6 +1110,8 @@ var _ = Describe("MaintenanceRequest Controller", func() {
 				"maintenanceRequestName", "mr-copy"))
 			Expect(event.Metadata).To(HaveKeyWithValue(
 				"maintenanceRequestUID", "test-uid-123"))
+			Expect(event.Metadata).To(HaveKeyWithValue(
+				"keepMetadata", "maintenanceRequestName"))
 			Expect(mr.Spec.HealthEvent.Id).To(BeEmpty())
 			Expect(mr.Spec.HealthEvent.Agent).To(Equal("maintenance-controller"))
 			Expect(mr.Spec.HealthEvent.GeneratedTimestamp).To(BeNil())
@@ -1124,7 +1126,8 @@ var _ = Describe("MaintenanceRequest Controller", func() {
 			mr.Spec.HealthEvent.Id = "custom-id"
 			mr.Spec.HealthEvent.GeneratedTimestamp = ts
 			mr.Spec.HealthEvent.Metadata = map[string]string{
-				"existingKey": "existingValue",
+				"existingKey":  "existingValue",
+				"keepMetadata": "creator_id",
 			}
 
 			event := eventForPublishing(mr)
@@ -1139,6 +1142,8 @@ var _ = Describe("MaintenanceRequest Controller", func() {
 					"maintenanceRequestName", "mr-keep"))
 			Expect(event.Metadata).To(
 				HaveKeyWithValue("maintenanceRequestUID", "uid-keep"))
+			Expect(event.Metadata).To(HaveKeyWithValue(
+				"keepMetadata", "creator_id,maintenanceRequestName"))
 			Expect(mr.Spec.HealthEvent.Metadata).NotTo(
 				HaveKey("maintenanceRequestUID"))
 		})

@@ -1,0 +1,452 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+suite: node-drainer rule sets
+release:
+  name: nvsentinel
+  namespace: nvsentinel
+templates:
+  - charts/node-drainer/templates/configmap.yaml
+set:
+  global.nodeDrainer.enabled: true
+tests:
+  - it: omits ruleSets when the list is empty
+    asserts:
+      - notMatchRegex:
+          path: data["config.toml"]
+          pattern: '\[\[ruleSets\]\]'
+
+  - it: renders a stop rule set that matches every rule
+    set:
+      node-drainer.ruleSets:
+        - name: quarantine-only
+          priority: 100
+          match:
+            all:
+              - kind: Node
+                expression: '"example.com/pool" in node.metadata.labels'
+          drain:
+            stop: true
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '(?s)\[\[ruleSets\]\]\s+name = "quarantine-only"\s+priority = 100\s+\[\[ruleSets\.match\.all\]\]\s+kind = "Node"\s+expression = "\\"example.com/pool\\" in node.metadata.labels"\s+\[ruleSets\.drain\]\s+stop = true'
+      - notMatchRegex:
+          path: data["config.toml"]
+          pattern: 'enabled ='
+
+  - it: renders any, enabled false, and priority zero
+    set:
+      node-drainer.ruleSets:
+        - name: hold
+          enabled: false
+          priority: 0
+          match:
+            any:
+              - kind: Node
+                expression: "true"
+          drain:
+            stop: true
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '(?s)\[\[ruleSets\]\]\s+name = "hold"\s+enabled = false\s+priority = 0\s+\[\[ruleSets\.match\.any\]\]\s+kind = "Node"\s+expression = "true"\s+\[ruleSets\.drain\]\s+stop = true'
+
+  - it: keeps quotes and a newline inside a multi-line expression
+    set:
+      node-drainer.ruleSets:
+        - name: quarantine-only
+          match:
+            all:
+              - kind: Node
+                expression: |
+                  "example.com/pool" in node.metadata.labels &&
+                  node.metadata.labels["example.com/pool"] == "quarantine-only"
+          drain:
+            stop: true
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: 'expression = "\\"example.com/pool\\" in node.metadata.labels &&\\nnode.metadata.labels\[\\"example.com/pool\\"\] == \\"quarantine-only\\"\\n"'
+
+  - it: preserves literal Unicode escape text in CEL
+    set:
+      node-drainer.ruleSets:
+        - name: quarantine-only
+          match:
+            all:
+              - kind: Node
+                expression: 'node.metadata.annotations["example.com/hold"] == "\\u0026"'
+          drain:
+            stop: true
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: 'expression = "node.metadata.annotations\[\\"example.com/hold\\"\] == \\"[\\]{4}u0026\\""'
+
+  - it: rejects a ruleSets value that is not a list
+    set:
+      node-drainer.ruleSets:
+        name: quarantine-only
+    asserts:
+      - failedTemplate:
+          errorPattern: "must be a list, got map"
+
+  - it: rejects false as a ruleSets value
+    set:
+      node-drainer.ruleSets: false
+    asserts:
+      - failedTemplate:
+          errorPattern: "must be a list, got bool"
+
+  - it: rejects zero as a ruleSets value
+    set:
+      node-drainer.ruleSets: 0
+    asserts:
+      - failedTemplate:
+          errorPattern: "must be a list"
+
+  - it: rejects an empty string as a ruleSets value
+    set:
+      node-drainer.ruleSets: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: "must be a list, got string"
+
+  - it: rejects a rule set that is not a map
+    set:
+      node-drainer.ruleSets:
+        - quarantine-only
+    asserts:
+      - failedTemplate:
+          errorPattern: "must be a map, got string"
+
+  - it: rejects a name that is not a DNS-1123 label
+    set:
+      node-drainer.ruleSets:
+        - name: Bad_Name
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+          drain:
+            stop: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "must be a DNS-1123 label"
+
+  - it: rejects a name longer than 63 characters
+    set:
+      node-drainer.ruleSets:
+        - name: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+          drain:
+            stop: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "must be a DNS-1123 label"
+
+  - it: rejects a duplicate name
+    set:
+      node-drainer.ruleSets:
+        - name: hold
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+          drain:
+            stop: true
+        - name: hold
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+          drain:
+            stop: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "is a duplicate"
+
+  - it: rejects an enabled value that is not a boolean
+    set:
+      node-drainer.ruleSets:
+        - name: hold
+          enabled: "false"
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+          drain:
+            stop: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "enabled must be a boolean"
+
+  - it: rejects a priority outside Helm's safe integer range
+    set:
+      node-drainer.ruleSets:
+        - name: hold
+          priority: 9007199254740993
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+          drain:
+            stop: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "priority must be between"
+
+  - it: rejects a priority that is not an integer
+    set:
+      node-drainer.ruleSets:
+        - name: hold
+          priority: 1.5
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+          drain:
+            stop: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "priority must be an integer"
+
+  - it: rejects a match that sets neither all nor any
+    set:
+      node-drainer.ruleSets:
+        - name: hold
+          match: {}
+          drain:
+            stop: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "must set exactly one of all or any"
+
+  - it: rejects a match that sets both all and any
+    set:
+      node-drainer.ruleSets:
+        - name: hold
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+            any:
+              - kind: Node
+                expression: "true"
+          drain:
+            stop: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "must set exactly one of all or any"
+
+  - it: rejects an empty rule list
+    set:
+      node-drainer.ruleSets:
+        - name: hold
+          match:
+            all: []
+          drain:
+            stop: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "must contain at least one rule"
+
+  - it: rejects a rule kind that is not Node or HealthEvent
+    set:
+      node-drainer.ruleSets:
+        - name: hold
+          match:
+            all:
+              - kind: Pod
+                expression: "true"
+          drain:
+            stop: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "must be Node or HealthEvent"
+
+  - it: rejects an empty expression
+    set:
+      node-drainer.ruleSets:
+        - name: hold
+          match:
+            all:
+              - kind: Node
+                expression: ""
+          drain:
+            stop: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "expression must not be empty"
+
+  - it: rejects an unquoted boolean expression as the wrong type
+    set:
+      node-drainer.ruleSets:
+        - name: hold
+          match:
+            all:
+              - kind: Node
+                expression: true
+          drain:
+            stop: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "expression must be a string, got bool"
+
+  - it: rejects an unknown key on a rule
+    set:
+      node-drainer.ruleSets:
+        - name: hold
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+                cel: "true"
+          drain:
+            stop: true
+    asserts:
+      - failedTemplate:
+          errorPattern: 'unknown key "cel"'
+
+  - it: rejects an unknown key on match
+    set:
+      node-drainer.ruleSets:
+        - name: hold
+          match:
+            one:
+              - kind: Node
+                expression: "true"
+          drain:
+            stop: true
+    asserts:
+      - failedTemplate:
+          errorPattern: 'unknown key "one"'
+
+  - it: rejects an outcome key that is not drain
+    set:
+      node-drainer.ruleSets:
+        - name: hold
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+          remediation:
+            stop: true
+    asserts:
+      - failedTemplate:
+          errorPattern: 'unknown key "remediation"'
+
+  - it: rejects a rule set that has no drain outcome
+    set:
+      node-drainer.ruleSets:
+        - name: hold
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+    asserts:
+      - failedTemplate:
+          errorPattern: "must set drain"
+
+  - it: rejects stop false
+    set:
+      node-drainer.ruleSets:
+        - name: hold
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+          drain:
+            stop: false
+    asserts:
+      - failedTemplate:
+          errorPattern: "drain.stop must be true"
+
+  - it: rejects a quoted stop value
+    set:
+      node-drainer.ruleSets:
+        - name: hold
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+          drain:
+            stop: "true"
+    asserts:
+      - failedTemplate:
+          errorPattern: "drain.stop must be true"
+
+  - it: rejects stop together with method
+    set:
+      node-drainer.ruleSets:
+        - name: hold
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+          drain:
+            stop: true
+            method: Custom
+    asserts:
+      - failedTemplate:
+          errorPattern: "exactly one of stop: true or method"
+
+  - it: rejects method until a later release adds it
+    set:
+      node-drainer.ruleSets:
+        - name: hold
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+          drain:
+            method: Custom
+    asserts:
+      - failedTemplate:
+          errorPattern: "method is not supported in this release"
+
+  - it: rejects an unknown key under drain
+    set:
+      node-drainer.ruleSets:
+        - name: hold
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+          drain:
+            stop: true
+            userNamespaces: []
+    asserts:
+      - failedTemplate:
+          errorPattern: 'unknown key "userNamespaces". This release accepts only stop.'
+
+  - it: rejects a HealthEvent rule in a stop rule set
+    set:
+      node-drainer.ruleSets:
+        - name: hold
+          match:
+            all:
+              - kind: Node
+                expression: "true"
+              - kind: HealthEvent
+                expression: "true"
+          drain:
+            stop: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "must use only Node rules"

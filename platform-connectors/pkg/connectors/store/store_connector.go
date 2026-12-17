@@ -58,6 +58,14 @@ var batchesWritten = promauto.NewCounterVec(prometheus.CounterOpts{
 	Help: "Batches written to the datastore, by outcome: stored, or duplicate (a resend whose events already existed)",
 }, []string{"outcome"})
 
+// DefaultPostgreSQLRetryWindow is how long the store connector keeps retrying
+// a failed PostgreSQL write by default, counted from its first attempt. A
+// write to a PostgreSQL that is down or restarting fails at once, so the
+// retry count alone gives up within seconds, while a MongoDB write waits up to
+// five minutes for a reachable server. This gives PostgreSQL the same time to
+// come back.
+const DefaultPostgreSQLRetryWindow = 5 * time.Minute
+
 // EventIdempotencyKey is the idempotency key of the event at index in a batch
 // keyed batchKey. The deployment platform connector keys a batch as
 // callerPodUID#clientKey before the pipeline runs; the ring buffer loop keys
@@ -72,18 +80,25 @@ type DatabaseStoreConnector struct {
 	// ringBuffer is the queue the node-local loop drains; nil in the deployment role
 	ringBuffer *ringbuffer.RingBuffer
 	maxRetries int
+	// retryWindow keeps a failed write retried, once maxRetries are used,
+	// until this long after its first attempt. Zero retries by count alone.
+	retryWindow time.Duration
 	// instanceID and batchSeq form the idempotency keys of the batches the
 	// ring buffer loop writes; see batchKey.
 	instanceID string
 	batchSeq   atomic.Uint64
 }
 
+// InitializeDatabaseStoreConnector connects the store connector to the
+// datastore. A failed write is retried until it has had maxRetries retries
+// and retryWindow has passed since its first attempt.
 func InitializeDatabaseStoreConnector(ctx context.Context, ringbuffer *ringbuffer.RingBuffer,
-	clientCertMountPath string, maxRetries int) (*DatabaseStoreConnector, error) {
+	clientCertMountPath string, maxRetries int, retryWindow time.Duration) (*DatabaseStoreConnector, error) {
 	connector := &DatabaseStoreConnector{
-		ringBuffer: ringbuffer,
-		maxRetries: maxRetries,
-		instanceID: uuid.NewString(),
+		ringBuffer:  ringbuffer,
+		maxRetries:  maxRetries,
+		retryWindow: retryWindow,
+		instanceID:  uuid.NewString(),
 	}
 
 	// Create database client factory using store-client
@@ -101,7 +116,7 @@ func InitializeDatabaseStoreConnector(ctx context.Context, ringbuffer *ringbuffe
 	connector.databaseClient = databaseClient
 
 	slog.InfoContext(ctx, "Successfully initialized database store connector",
-		"maxRetries", maxRetries)
+		"maxRetries", maxRetries, "retryWindow", retryWindow)
 
 	return connector, nil
 }
@@ -164,6 +179,7 @@ func (r *DatabaseStoreConnector) FetchAndProcessHealthMetric(ctx context.Context
 					attribute.String("platform_connector.store.error", err.Error()),
 					attribute.Int("platform_connector.store.retry_count", retryCount),
 					attribute.Int("platform_connector.store.max_retries", r.maxRetries),
+					attribute.String("platform_connector.store.retry_window", r.retryWindow.String()),
 					attribute.String("platform_connector.store.status", "failed"),
 				)
 
@@ -171,6 +187,7 @@ func (r *DatabaseStoreConnector) FetchAndProcessHealthMetric(ctx context.Context
 					"error", err,
 					"retryCount", retryCount,
 					"maxRetries", r.maxRetries,
+					"retryWindow", r.retryWindow,
 					"eventCount", eventCount,
 					"firstEventNodeName", healthEvents.GetEvents()[0].GetNodeName(),
 					"firstEventCheckName", healthEvents.GetEvents()[0].GetCheckName())
@@ -187,9 +204,10 @@ func (r *DatabaseStoreConnector) FetchAndProcessHealthMetric(ctx context.Context
 }
 
 // insertWithRetry writes one batch and, after a failed write, retries it in
-// place with exponential backoff, up to maxRetries times. The loop holds the
-// batch meanwhile, so no later batch is stored ahead of it. The backoff is the
-// one the ring buffer was configured with, and a canceled context ends the
+// place with exponential backoff, until it has had maxRetries retries and
+// retryWindow has passed since its first attempt. The loop holds the batch
+// meanwhile, so no later batch is stored ahead of it. The backoff is the one
+// the ring buffer was configured with, and a canceled context ends the
 // retries. An event the datastore can never store as sent is dropped on its
 // own, at Error, and the events after it are still stored. It returns the
 // outcome and the number of retries made.
@@ -198,6 +216,7 @@ func (r *DatabaseStoreConnector) insertWithRetry(
 ) (string, int, error) {
 	delay, maxDelay := r.ringBuffer.RetryDelays()
 	batch := &batchWrite{events: healthEvents.GetEvents()}
+	firstAttempt := time.Now()
 
 	for retries := 0; ; {
 		outcome, err := r.insertHealthEventsFrom(ctx, healthEvents, batchKey, batch.from)
@@ -220,7 +239,7 @@ func (r *DatabaseStoreConnector) insertWithRetry(
 			continue
 		}
 
-		if retries >= r.maxRetries || ctx.Err() != nil {
+		if r.retriesUsedUp(retries, firstAttempt) || ctx.Err() != nil {
 			return outcome, retries, err
 		}
 
@@ -228,6 +247,7 @@ func (r *DatabaseStoreConnector) insertWithRetry(
 			"error", err,
 			"retryCount", retries+1,
 			"maxRetries", r.maxRetries,
+			"retryWindow", r.retryWindow,
 			"retryDelay", delay,
 			"eventCount", len(healthEvents.GetEvents()))
 		r.ringBuffer.CountRetry()
@@ -245,6 +265,14 @@ func (r *DatabaseStoreConnector) insertWithRetry(
 		delay = min(delay*2, maxDelay)
 		retries++
 	}
+}
+
+// retriesUsedUp reports whether a failed write has had every retry it gets.
+// It gets maxRetries of them, and retries until retryWindow after its first
+// attempt. A PostgreSQL that is down refuses each attempt at once, so the
+// window is what keeps the write through a restart.
+func (r *DatabaseStoreConnector) retriesUsedUp(retries int, firstAttempt time.Time) bool {
+	return retries >= r.maxRetries && time.Since(firstAttempt) >= r.retryWindow
 }
 
 // batchWrite follows one batch through insertWithRetry.

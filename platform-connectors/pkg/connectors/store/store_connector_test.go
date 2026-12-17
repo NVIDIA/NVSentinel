@@ -1101,3 +1101,160 @@ func TestInsertWithRetry_DefaultBackoff_KeepsRetryCountAndTiming(t *testing.T) {
 		})
 	}
 }
+
+// TestInsertWithRetry_RetryWindow_RetriesUntilBothLimitsAreUsedUp checks that a
+// failed write is retried until it has had maxRetries retries and the retry
+// window has passed since its first attempt. A PostgreSQL that is down refuses
+// every attempt at once, so with the default backoff the chart's three retries
+// end after 3.5 s, while the default window keeps the write for five minutes.
+// Without a window the count alone decides, as for MongoDB. The fake clock
+// checks the timing without waiting for it.
+func TestInsertWithRetry_RetryWindow_RetriesUntilBothLimitsAreUsedUp(t *testing.T) {
+	ringBuffer := ringbuffer.NewRingBuffer("testRetryWindowLimits", context.Background())
+
+	for _, test := range []struct {
+		name        string
+		maxRetries  int
+		retryWindow time.Duration
+		wantCalls   int
+		wantElapsed time.Duration
+	}{
+		{name: "no window retries by count alone", maxRetries: 3, wantCalls: 4,
+			wantElapsed: 3500 * time.Millisecond},
+		{name: "the default window outlasts the count", maxRetries: 3, retryWindow: DefaultPostgreSQLRetryWindow,
+			wantCalls: 103, wantElapsed: 300500 * time.Millisecond},
+		{name: "a count that outlasts the window", maxRetries: 5, retryWindow: time.Second, wantCalls: 6,
+			wantElapsed: 9500 * time.Millisecond},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				mockClient := &mockDatabaseClient{}
+				mockClient.On("InsertManyIdempotent", mock.Anything, mock.Anything).
+					Return(nil, errors.New("dial tcp 10.0.0.5:5432: connect: connection refused"))
+
+				connector := &DatabaseStoreConnector{
+					databaseClient: mockClient, ringBuffer: ringBuffer,
+					maxRetries: test.maxRetries, retryWindow: test.retryWindow,
+				}
+
+				start := time.Now()
+				_, retries, err := connector.insertWithRetry(context.Background(), simpleHealthEvents(), "inst#1")
+
+				require.Error(t, err)
+				require.Equal(t, test.wantCalls-1, retries)
+				mockClient.AssertNumberOfCalls(t, "InsertManyIdempotent", test.wantCalls)
+				require.Equal(t, test.wantElapsed, time.Since(start))
+			})
+		})
+	}
+}
+
+// TestInsertWithRetry_DatastoreBackWithinTheWindow_StoresTheBatch checks that a
+// batch whose writes fail for almost two minutes, as they do while PostgreSQL
+// restarts, is stored on the first attempt after the datastore answers again.
+// The chart's three retries alone would have dropped it after 3.5 s, although
+// the node-local server had already acknowledged it to the monitor.
+func TestInsertWithRetry_DatastoreBackWithinTheWindow_StoresTheBatch(t *testing.T) {
+	ringBuffer := ringbuffer.NewRingBuffer("testRetryWindowStores", context.Background())
+
+	synctest.Test(t, func(t *testing.T) {
+		mockClient := &mockDatabaseClient{}
+		mockClient.On("InsertManyIdempotent", mock.Anything, mock.Anything).
+			Return(nil, errors.New("dial tcp 10.0.0.5:5432: connect: connection refused")).Times(40)
+		mockClient.On("InsertManyIdempotent", mock.Anything, mock.Anything).
+			Return(&client.InsertManyResult{InsertedIDs: []any{"id"}}, nil).Once()
+
+		connector := &DatabaseStoreConnector{
+			databaseClient: mockClient, ringBuffer: ringBuffer,
+			maxRetries: 3, retryWindow: DefaultPostgreSQLRetryWindow,
+		}
+
+		start := time.Now()
+		outcome, retries, err := connector.insertWithRetry(context.Background(), simpleHealthEvents(), "inst#1")
+
+		require.NoError(t, err)
+		require.Equal(t, outcomeStored, outcome)
+		require.Equal(t, 40, retries)
+		require.Equal(t, 114500*time.Millisecond, time.Since(start), "stored on the attempt after the outage")
+		mockClient.AssertExpectations(t)
+	})
+}
+
+// TestFetchAndProcessHealthMetric_DatastoreDownPastMaxRetries_StoresInOrder
+// checks that a fault whose write keeps failing past maxRetries is retried
+// within the window, and the recovery queued behind it is stored only after it,
+// so the window keeps the order the loop guarantees.
+func TestFetchAndProcessHealthMetric_DatastoreDownPastMaxRetries_StoresInOrder(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ringBuffer := ringbuffer.NewRingBuffer("testRetryWindowOrder", ctx,
+		ringbuffer.WithRetryConfig(5*time.Millisecond, 10*time.Millisecond))
+	inserts := &insertedMessages{}
+
+	mockClient := &mockDatabaseClient{}
+	mockClient.On("InsertManyIdempotent", mock.Anything, mock.Anything).
+		Run(inserts.record).Return(nil, errors.New("dial tcp 10.0.0.5:5432: connect: connection refused")).Times(10)
+	mockClient.On("InsertManyIdempotent", mock.Anything, mock.Anything).
+		Run(inserts.record).Return(&client.InsertManyResult{InsertedIDs: []any{"id"}}, nil)
+
+	connector := &DatabaseStoreConnector{
+		databaseClient: mockClient, ringBuffer: ringBuffer, maxRetries: 3, retryWindow: time.Minute,
+	}
+
+	ringBuffer.Enqueue(batchWithMessage("fault", false))
+	ringBuffer.Enqueue(batchWithMessage("recovery", true))
+
+	exited := runLoop(ctx, connector)
+
+	require.Eventually(t, func() bool { return len(inserts.get()) == 12 }, 5*time.Second, 5*time.Millisecond,
+		"the fault was not retried until it was stored")
+
+	ringBuffer.ShutDownHealthMetricQueue()
+	requireClosed(t, exited, "the loop did not return after the queue was shut down")
+
+	want := make([]string, 0, 12)
+	for range 11 {
+		want = append(want, "fault")
+	}
+
+	require.Equal(t, append(want, "recovery"), inserts.get(),
+		"the fault is retried past maxRetries until it is stored, before the recovery behind it")
+}
+
+// TestFetchAndProcessHealthMetric_ContextCanceledInTheRetryWindow_StopsAtOnce
+// checks that a long retry window does not hold shutdown. Canceling the loop's
+// context ends the wait for the next retry at once, and the batch that was not
+// stored is logged at Error.
+func TestFetchAndProcessHealthMetric_ContextCanceledInTheRetryWindow_StopsAtOnce(t *testing.T) {
+	logs := captureLogs(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ringBuffer := ringbuffer.NewRingBuffer("testRetryWindowCancel", context.Background(),
+		ringbuffer.WithRetryConfig(5*time.Millisecond, 10*time.Millisecond))
+	t.Cleanup(ringBuffer.ShutDownHealthMetricQueue)
+
+	inserts := &insertedMessages{}
+
+	mockClient := &mockDatabaseClient{}
+	mockClient.On("InsertManyIdempotent", mock.Anything, mock.Anything).
+		Run(inserts.record).Return(nil, errors.New("dial tcp 10.0.0.5:5432: connect: connection refused"))
+
+	connector := &DatabaseStoreConnector{
+		databaseClient: mockClient, ringBuffer: ringBuffer, maxRetries: 3, retryWindow: DefaultPostgreSQLRetryWindow,
+	}
+
+	ringBuffer.Enqueue(batchWithMessage("fault", false))
+
+	exited := runLoop(ctx, connector)
+
+	require.Eventually(t, func() bool { return len(inserts.get()) > 4 }, 5*time.Second, 5*time.Millisecond,
+		"the write was not retried past maxRetries within the window")
+	cancel()
+	requireClosed(t, exited, "the loop kept retrying in its window after its context was canceled")
+
+	require.Contains(t, logs.String(), `level=ERROR msg="Stopped before the batch was stored`)
+	require.Contains(t, logs.String(), "retryWindow=5m0s")
+}

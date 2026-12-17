@@ -2,7 +2,7 @@
 
 ## Overview
 
-The node-drainer module safely evacuates workloads from quarantined nodes. Kubernetes then reschedules the pods on healthy nodes. This document describes all the Helm configuration options for system administrators.
+The node-drainer module safely evacuates workloads from quarantined nodes. Kubernetes then reschedules the pods on healthy nodes. This document describes the Helm configuration options for system administrators. To stop the drain for a group of nodes, see [Stop a Drain with Rule Sets](node-drainer-rule-sets.md).
 
 ## Configuration Reference
 
@@ -141,7 +141,7 @@ global:
 
 To stop partial drains for GPUs but keep another type, set `GPU_UUID.scopedActions` to `[]`. Setting `GPU_UUID` to `null` does not remove the default.
 
-A health event with a scoped action must include an entity of that type with a value. Otherwise the drain fails and retries.
+A health event with a scoped action must include an entity of that type with a value. The node-drainer uses the first such entity, in health event order. If the event has none, the drain fails and retries, and each attempt increments `node_drainer_processing_errors_total` with `error_type="impacted_entity_selection_error"`.
 
 A partial drain waits if a pod requests a device of the entity type and its `dgxc.nvidia.com/devices` annotation has no entry for that resource name or DRA driver. This happens when the pod device mapper is not working, when it is disabled (`metadata-collector.podMapper.enabled: false`), or when the mapper wrote the annotation before you added the name. Rather than drain the wrong pods, the node-drainer returns an error and retries the event until the annotation has the entry or the pod is removed. A pod requests a device through a container limit for one of the `resourceNames`, or through a DRA ResourceClaim for one of the `deviceClasses`. The node-drainer reads the ResourceClaims of a pod only when its annotation has no entry for one of the drivers of the entity type.
 
@@ -220,13 +220,13 @@ Off by default, because `entity_value` holds a GPU UUID, which adds one time ser
 
 ### AllowCompletion Drain Metric
 
-`node_drainer_awaiting_completion_event_timestamp_seconds{node}` holds the creation time of the health event behind an `allowCompletion` drain that still waits for pods. That mode is the only mode with no deadline. The metric gives it a way to say "waiting too long". Alert when `time() -` this value exceeds the longest expected run of the drained namespaces.
+`node_drainer_awaiting_completion_event_timestamp_seconds{node}` holds the creation time of the health event behind an `allowCompletion` drain that still waits for pods. That mode is the only mode with no deadline. The metric gives it a way to say "waiting too long". Alert when `time() -` this value exceeds the longest expected run of the drained namespaces. In [Kubernetes mode](../kubernetes-mode.md), the metric holds the start of the drain.
 
 ```promql
 time() - node_drainer_awaiting_completion_event_timestamp_seconds > 7200
 ```
 
-The value is the creation time of the health event, not the moment when the drain started. It is the same instant that the `DeleteAfterTimeout` deadline measures from, and it can be earlier than the drain itself. If the drain for a health event starts hours after the event was created, the first poll already shows hours of waiting. Set thresholds with this behavior in mind.
+With a datastore, the value is the creation time of the health event, not the moment when the drain started. It is the same instant that the `DeleteAfterTimeout` deadline measures from, and it can be earlier than the drain itself. If the drain for a health event starts hours after the event was created, the first poll already shows hours of waiting. Set thresholds with this behavior in mind. In Kubernetes mode, the value and the deadline both count from the start of the drain.
 
 Several health events can be in the queue for one node while it drains. The poll of each health event sets the time of that health event again. The series keeps the earliest time, so a newer health event cannot hide an older wait.
 
@@ -276,7 +276,7 @@ During drain operations, node-drainer does not evict pods in namespaces that mat
 
 ### Delete After Timeout
 
-Time in minutes, from the creation of the health event, after which node-drainer force deletes the pods that still run.
+Time in minutes, from the creation of the health event, after which node-drainer force deletes the pods that still run. In [Kubernetes mode](../kubernetes-mode.md), the time counts from the start of the drain.
 
 ```yaml
 node-drainer:
@@ -296,18 +296,20 @@ node-drainer:
 
 In a full drain, node-drainer skips a pod that is in NotReady state for longer than this timeout. It does not evict the pod, and it does not wait for the pod in any eviction mode. Thus, the drain can complete while the pod stays on the node. Node-drainer skips these pods because they are already unhealthy and unlikely to respond to eviction requests.
 
-### GPU-Only Draining
+### Drain Only Pods That Use Configured Devices
 
-If enabled, the node-drainer limits pod eviction to the workloads that request GPU resources.
+If enabled, a full drain evicts only the pods that use a device listed in [`global.partialRemediationEntityTypes`](#partial-drain). By default, these devices are NVIDIA GPUs.
 
 ```yaml
 node-drainer:
-  drainGPUPods: false
+  drainOnlyConfiguredDevicePods: false
 ```
 
-The node-drainer detects GPU resource requests through device annotations added to pods by the pod device mapper. Pods with device annotations are identified as GPU workloads and eligible for eviction. A pod without the annotation is also a GPU workload if it requests a device of any entity type in [`global.partialRemediationEntityTypes`](#partial-drain), through a container limit for one of its `resourceNames` or a DRA ResourceClaim for one of its `deviceClasses`. The default container limits are `nvidia.com/gpu`, `nvidia.com/pgpu` and `nvidia.com/gpu.shared`. The default DeviceClass is `gpu.nvidia.com`. If the node-drainer cannot read a ResourceClaim, the drain stops and retries.
+`drainGPUPods` is the old name of this value. It still works, but it is deprecated. If either value is `true`, the option is on.
 
-The pod device mapper adds device annotations to pods that request GPU resources. The annotations have this format:
+A pod uses a device if the pod device mapper added the device annotation to it. A pod without the annotation also uses a device if it requests a device of any entity type in `global.partialRemediationEntityTypes`, through a container limit for one of its `resourceNames` or a DRA ResourceClaim for one of its `deviceClasses`. The default container limits are `nvidia.com/gpu`, `nvidia.com/pgpu` and `nvidia.com/gpu.shared`. The default DeviceClass is `gpu.nvidia.com`. If the node-drainer cannot read a ResourceClaim, the drain stops and retries.
+
+The device annotation has this format:
 
 ```yaml
 annotations:
@@ -316,7 +318,7 @@ annotations:
 
 #### Behavior
 
-- **When enabled (`true`)**: During drain operations, node-drainer evicts only pods that have GPU device annotations, or that request GPUs through container limits or DRA claims. It keeps pods without GPU requests, to maintain critical infrastructure services
+- **When enabled (`true`)**: During a full drain, node-drainer evicts only the pods that use a configured device. It keeps the other pods, such as infrastructure services, on the node. A partial drain already selects only the pods that use the failed device
 - **When disabled (`false`)**: Node-drainer evicts all eligible pods in the configured namespaces (default behavior)
 
 ## Pod Drain Policies
@@ -364,7 +366,7 @@ Policies narrow the eligible workloads. System namespace exclusions, DaemonSet e
 
 Node-drainer reads pod labels from the informer cache on each reconciliation, and before eviction or timeout deletion. If you change a relevant label, the policy changes on a later observation. API deletion preconditions prevent a stale observation from deleting a relabeled or replaced pod. To apply configuration changes, restart node-drainer. The pod cache of node-drainer keeps only the label keys that policies reference. The cache keeps the kind and controller flag of each owner reference.
 
-`DeleteAfterTimeout` uses `deleteAfterTimeoutMinutes`, measured from the creation of the health event, also after a restart. Policies do not add a new timeout. By default, policies never choose a mode from the workload kind. Operators list the owner kinds in `ownerKinds`, or workload owners select a policy through labels.
+`DeleteAfterTimeout` uses `deleteAfterTimeoutMinutes`, measured from the creation of the health event, also after a restart. In Kubernetes mode, it measures from the start of the drain. Policies do not add a new timeout. By default, policies never choose a mode from the workload kind. Operators list the owner kinds in `ownerKinds`, or workload owners select a policy through labels.
 
 ## Scoping custom drain to part of the cluster
 
@@ -395,17 +397,19 @@ Sometimes the method is `Custom`, and the CR of another health event already dra
 
 Node-drainer can mark a health event `AlreadyDrained` because an earlier drain covered it. If that health event has no decision yet, node-drainer records the scope of that health event in the same update as the status. A full drain records a decision with no scope and no method. A health event that already has a decision keeps it.
 
-If the cache cannot resolve a node, node-drainer retries the node, and does not assign a path to it. The node cache keeps only the label keys that the selector references.
+If the cache cannot resolve a node, node-drainer retries the node, and does not assign a path to it. The node cache keeps the label keys that the selector references.
 
 Node-drainer keeps a recorded method when the current configuration cannot apply it. In these cases, node-drainer logs an error, increments `node_drainer_processing_errors_total`, and retries:
 
 - The record says `Custom`, but custom drain is off. While custom drain is off, node-drainer does not delete the DrainRequest CR of the health event. Thus, the plugin can continue to drain the node. The name of the CR is `drain-<node name>-<record ID>`, and the CR is in the custom drain namespace. The record ID is the ID of the health event in the datastore (the MongoDB `_id` or the PostgreSQL `id`). Do one of these steps:
   - Enable custom drain again.
-  - End the quarantine. Then delete the DrainRequest CR of the health event.
+  - End the quarantine. Then delete the DrainRequest CR of the health event. In [Kubernetes mode](../kubernetes-mode.md), its name is `drain-<node name>-<object UID>-<seq>`.
 - The record says `BuiltIn`, custom drain is on with no `nodeSelector`, and both `userNamespaces` and `podDrainPolicies` are empty. Node-drainer does not use the empty lists. With empty lists, node-drainer can mark the node drained while its pods continue to run. While custom drain is off, empty lists act as they do for a health event with no record. Do one of these steps:
   - Set the `nodeSelector` and one of those lists again.
   - End the quarantine.
-- The record has no method, or a method other than `BuiltIn` or `Custom`. A stop (`stopped: true`) is one example of a record with no method. Node-drainer does not choose a method in its place.
+- The record is not a stop, and it has no method or a method other than `BuiltIn` or `Custom`. Node-drainer does not choose a method in its place.
+
+A stop (`stopped: true`) records no method, and it is not an error. Node-drainer keeps the stop and does not drain. See [Stop a Drain with Rule Sets](node-drainer-rule-sets.md).
 
 ## User Namespaces
 
@@ -460,7 +464,7 @@ userNamespaces:
 
 #### DeleteAfterTimeout
 
-Waits up to `deleteAfterTimeoutMinutes` (from the creation of the health event), then force deletes the remaining pods.
+Waits up to `deleteAfterTimeoutMinutes` (from the creation of the health event), then force deletes the remaining pods. In Kubernetes mode, the wait counts from the start of the drain.
 
 Best for: Long-running training jobs that need time to checkpoint and save state.
 
@@ -572,7 +576,7 @@ Create a Helm values overlay for NVSentinel node-drainer per-namespace drain mod
 Modes (exact strings): Immediate, AllowCompletion, DeleteAfterTimeout.
 - Immediate: Eviction API; evictionTimeoutInSeconds as a quoted string (e.g. "60")
 - AllowCompletion: no eviction; wait with no time limit until the pod exits by itself (Jobs, batch)
-- DeleteAfterTimeout: force-delete after deleteAfterTimeoutMinutes from health-event createdAt
+- DeleteAfterTimeout: force-delete after deleteAfterTimeoutMinutes from health-event createdAt (from the drain start in Kubernetes mode)
 
 YAML under global.nodeDrainer and node-drainer:
   global.nodeDrainer.enabled: true

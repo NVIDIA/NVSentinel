@@ -16,6 +16,7 @@ package remediation
 
 import (
 	"context"
+	"errors"
 	"github.com/google/uuid"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/common"
@@ -35,6 +36,7 @@ import (
 	"path/filepath"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"strings"
 	"testing"
 	"text/template"
@@ -598,4 +600,294 @@ func TestRemediationClientGetters(t *testing.T) {
 	assert.NotNil(t, c.GetAnnotationManager())
 	assert.NotNil(t, c.GetStatusChecker())
 	assert.Equal(t, "templates", c.GetConfig().Template.MountPath)
+}
+
+const (
+	collisionNode    = "node-a"
+	collisionEventID = "event-1"
+	collisionGPUA    = "GPU-aaaa"
+	collisionGPUB    = "GPU-bbbb"
+	collisionCRName  = "maintenance-" + collisionNode + "-" + collisionEventID
+	collisionGroupA  = "reset-" + collisionGPUA
+)
+
+var gpuResetGVK = schema.GroupVersionKind{Group: "janitor.dgxc.nvidia.com", Version: "v1alpha1", Kind: "GPUReset"}
+
+func gpuResetCR(spec map[string]any, annotations map[string]string) *unstructured.Unstructured {
+	cr := &unstructured.Unstructured{}
+	cr.SetGroupVersionKind(gpuResetGVK)
+	cr.SetName(collisionCRName)
+	cr.SetAnnotations(annotations)
+	cr.Object["spec"] = spec
+
+	return cr
+}
+
+func gpuResetSpec(node string, uuids ...any) map[string]any {
+	return map[string]any{"nodeName": node, "selector": map[string]any{"uuids": uuids}}
+}
+
+// newCollisionTest returns a client that renders the shipped GPUReset spec, and an event that lists GPU A
+// before GPU B, so the selector picks A.
+func newCollisionTest(t *testing.T, k8sClient client.Client) (*FaultRemediationClient, *events.HealthEventData,
+	*common.EquivalenceGroupConfig) {
+	t.Helper()
+
+	tmpl, err := template.New("gpureset").Parse(`apiVersion: {{.ApiGroup}}/{{.Version}}
+kind: GPUReset
+metadata:
+  name: maintenance-{{.NodeName}}-{{.HealthEventID}}
+spec:
+  nodeName: {{.NodeName}}
+  selector:
+    uuids:
+      - {{.ImpactedEntityScopeValue}}`)
+	require.NoError(t, err)
+
+	actions := map[string]config.MaintenanceResource{
+		protos.RecommendedAction_COMPONENT_RESET.String(): {
+			Version: "v1alpha1", ApiGroup: "janitor.dgxc.nvidia.com", Kind: "GPUReset",
+			TemplateFileName: "gpu-reset.yaml", EquivalenceGroup: "reset", ImpactedEntityScope: "GPU_UUID",
+		},
+	}
+	remediationClient := &FaultRemediationClient{
+		client:            k8sClient,
+		remediationConfig: config.TomlConfig{RemediationActions: actions},
+		templates:         map[string]*template.Template{protos.RecommendedAction_COMPONENT_RESET.String(): tmpl},
+	}
+
+	eventData := &events.HealthEventData{
+		ID: collisionEventID,
+		HealthEvent: &protos.HealthEvent{
+			NodeName: collisionNode, RecommendedAction: protos.RecommendedAction_COMPONENT_RESET,
+			EntitiesImpacted: []*protos.Entity{
+				{EntityType: "GPU_UUID", EntityValue: collisionGPUA},
+				{EntityType: "GPU_UUID", EntityValue: collisionGPUB},
+			},
+		},
+	}
+	groupConfig, err := common.GetGroupConfigForEvent(actions, eventData.HealthEvent)
+	require.NoError(t, err)
+	require.Equal(t, collisionGroupA, groupConfig.EffectiveEquivalenceGroup)
+
+	return remediationClient, eventData, groupConfig
+}
+
+// TestCreateMaintenanceResource_ExistingCRs: the name of a CR identifies its request. A CR that already has the name
+// of the request is the CR of that request, and fault-remediation takes it without reading it. A CR for another GPU
+// of the event has another name, so the request gets a CR of its own. A CR that an earlier version created under the
+// name that the template renders, with no hash, is taken as the CR of the request, so a retry after an upgrade creates
+// no second CR. If that CR cannot be read, nothing is created and the event is retried.
+func TestCreateMaintenanceResource_ExistingCRs(t *testing.T) {
+	requestA := RequestCRName(collisionCRName, collisionGPUA)
+	requestB := RequestCRName(collisionCRName, collisionGPUB)
+
+	named := func(name string, spec map[string]any) *unstructured.Unstructured {
+		cr := gpuResetCR(spec, nil)
+		cr.SetName(name)
+
+		return cr
+	}
+
+	tests := []struct {
+		name           string
+		existing       []*unstructured.Unstructured
+		legacyReadFail bool
+		want           string // the name that CreateMaintenanceResource returns, empty for an error
+		wantCRs        []string
+		wantRead       bool // whether the CR with the request name is read
+	}{
+		{name: "no CR", want: requestA, wantCRs: []string{requestA}},
+		{
+			name: "CR with the request name, with another spec",
+			existing: []*unstructured.Unstructured{
+				named(requestA, map[string]any{"nodeName": collisionNode, "force": true}),
+			},
+			want:    requestA,
+			wantCRs: []string{requestA},
+		},
+		{
+			name:     "CR for another GPU of the event",
+			existing: []*unstructured.Unstructured{named(requestB, gpuResetSpec(collisionNode, collisionGPUB))},
+			want:     requestA,
+			wantCRs:  []string{requestA, requestB},
+		},
+		{
+			name:     "CR of an earlier version",
+			existing: []*unstructured.Unstructured{named(collisionCRName, gpuResetSpec(collisionNode, collisionGPUA))},
+			want:     collisionCRName,
+			wantCRs:  []string{collisionCRName},
+		},
+		{name: "CR of an earlier version cannot be read", legacyReadFail: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			objects := []client.Object{&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: collisionNode}}}
+			for _, cr := range tt.existing {
+				objects = append(objects, cr.DeepCopy())
+			}
+
+			requestReads := 0
+			fakeClient := fake.NewClientBuilder().
+				WithObjects(objects...).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
+						opts ...client.GetOption) error {
+						switch {
+						case key.Name == requestA:
+							requestReads++
+						case key.Name == collisionCRName && tt.legacyReadFail:
+							return errors.New("connection refused")
+						}
+
+						return c.Get(ctx, key, obj, opts...)
+					},
+				}).
+				Build()
+			remediationClient, eventData, groupConfig := newCollisionTest(t, fakeClient)
+
+			crName, err := remediationClient.CreateMaintenanceResource(context.Background(), eventData, groupConfig)
+			if tt.want == "" {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+
+			assert.Equal(t, tt.want, crName)
+			assert.Equal(t, tt.wantRead, requestReads > 0, "reads of the CR with the request name")
+
+			resets := &unstructured.UnstructuredList{}
+			resets.SetGroupVersionKind(gpuResetGVK.GroupVersion().WithKind("GPUResetList"))
+			require.NoError(t, fakeClient.List(context.Background(), resets))
+
+			got := map[string]*unstructured.Unstructured{}
+			names := []string{}
+
+			for i := range resets.Items {
+				got[resets.Items[i].GetName()] = &resets.Items[i]
+				names = append(names, resets.Items[i].GetName())
+			}
+
+			assert.ElementsMatch(t, tt.wantCRs, names, "the CRs after the create")
+
+			for _, cr := range tt.existing {
+				require.Contains(t, got, cr.GetName())
+				assert.Equal(t, cr.Object["spec"], got[cr.GetName()].Object["spec"], "an existing CR stays intact")
+			}
+
+			if created, ok := got[requestA]; ok && tt.want == requestA && len(tt.existing) < len(tt.wantCRs) {
+				uuids, _, err := unstructured.NestedStringSlice(created.Object, "spec", "selector", "uuids")
+				require.NoError(t, err)
+				assert.Equal(t, []string{collisionGPUA}, uuids, "the new CR targets the selected GPU")
+				assert.Empty(t, created.GetAnnotations()["nvsentinel.nvidia.com/equivalence-group"],
+					"fault-remediation writes no equivalence group marker")
+			}
+		})
+	}
+}
+
+func TestRequestCRName(t *testing.T) {
+	base := "maintenance-node-a-event-1"
+
+	name := RequestCRName(base, "GPU-aaaa")
+	assert.True(t, strings.HasPrefix(name, base+"-"), "the name keeps the rendered name")
+	assert.Len(t, name, len(base)+1+requestSuffixLength)
+	assert.Equal(t, name, RequestCRName(base, "GPU-aaaa"), "each try of a request gets the same name")
+	assert.NotEqual(t, name, RequestCRName(base, "GPU-bbbb"), "each target gets its own name")
+	assert.NotEqual(t, name, RequestCRName(base, ""), "a device target differs from no target")
+	assert.Empty(t, validation.IsDNS1123Subdomain(name))
+
+	long := strings.Repeat("a", validation.DNS1123SubdomainMaxLength)
+	bounded := RequestCRName(long, "GPU-aaaa")
+	assert.Len(t, bounded, validation.DNS1123SubdomainMaxLength)
+	assert.Empty(t, validation.IsDNS1123Subdomain(bounded))
+	assert.Equal(t, bounded, RequestCRName(long, "GPU-aaaa"), "a long name is stable")
+
+	// A rendered name that equals the shortened form of another long name still gets a CR name of its own.
+	shortened := boundName(long, validation.DNS1123SubdomainMaxLength-requestSuffixLength-1)
+	assert.NotEqual(t, bounded, RequestCRName(shortened, "GPU-aaaa"))
+}
+
+// RequestName returns the metadata.name of the rendered template, because Kubernetes mode finds each maintenance CR
+// by its name after a restart (ADR-067). A template that renders no name, for example one with only generateName, is
+// an error.
+// TestRequestName_LongNodeName_BoundsTheName proves that a request name fits the 253 characters of an object name. A
+// valid Node name of 210 characters and the event ID of Kubernetes mode give a rendered name of 261 characters.
+func TestRequestName_LongNodeName_BoundsTheName(t *testing.T) {
+	tmpl, err := template.New("rebootnode").Parse("apiVersion: {{.ApiGroup}}/{{.Version}}\nkind: RebootNode\n" +
+		"metadata:\n  name: maintenance-{{.NodeName}}-{{.HealthEventID}}\nspec:\n  nodeName: {{.NodeName}}\n")
+	require.NoError(t, err)
+
+	action := protos.RecommendedAction_RESTART_BM.String()
+	c := &FaultRemediationClient{
+		remediationConfig: config.TomlConfig{RemediationActions: map[string]config.MaintenanceResource{
+			action: {Version: "v1alpha1", ApiGroup: "janitor.dgxc.nvidia.com", Kind: "RebootNode"},
+		}},
+		templates: map[string]*template.Template{action: tmpl},
+	}
+
+	node := strings.Repeat("a", 62) + "." + strings.Repeat("b", 62) + "." + strings.Repeat("c", 62) + "." +
+		strings.Repeat("d", 21)
+	require.Len(t, node, 210)
+	require.Empty(t, validation.IsDNS1123Subdomain(node), "the Node name must be valid")
+
+	event := &protos.HealthEvent{NodeName: node, RecommendedAction: protos.RecommendedAction_RESTART_BM}
+	name := func(eventID string) string {
+		got, err := c.RequestName(t.Context(), event, eventID, &common.EquivalenceGroupConfig{})
+		require.NoError(t, err)
+
+		return got
+	}
+
+	first := name("77848b27-c0ee-47f5-a8af-dd361835f920-1")
+	assert.LessOrEqual(t, len(first), validation.DNS1123SubdomainMaxLength)
+	assert.Empty(t, validation.IsDNS1123Subdomain(first), "the name must be a valid object name")
+	assert.True(t, strings.HasPrefix(first, "maintenance-"+node[:150]), "the name keeps its start")
+	assert.Equal(t, first, name("77848b27-c0ee-47f5-a8af-dd361835f920-1"), "each try gets the same name")
+	assert.NotEqual(t, first, name("77848b27-c0ee-47f5-a8af-dd361835f920-2"), "each fault gets its own name")
+}
+
+func TestRequestName_Templates_NeedAMetadataName(t *testing.T) {
+	tests := []struct {
+		name     string
+		metadata string // the metadata line of the template
+		want     string
+		wantErr  bool
+	}{
+		{name: "template with a name", metadata: "name: maintenance-{{.NodeName}}-{{.HealthEventID}}",
+			want: "maintenance-node-1-event-1"},
+		{name: "template with only generateName", metadata: "generateName: maintenance-{{.NodeName}}-", wantErr: true},
+		{name: "name from the span ID", metadata: "name: maintenance-{{.NodeName}}-{{.SpanID}}", wantErr: true},
+		{name: "name from the trace ID", metadata: "name: maintenance-{{.TraceID}}-{{.NodeName}}", wantErr: true},
+		{name: "name that is not a valid object name", metadata: "name: maintenance/{{.NodeName}}", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpl, err := template.New("rebootnode").Parse("apiVersion: {{.ApiGroup}}/{{.Version}}\nkind: RebootNode\n" +
+				"metadata:\n  " + tt.metadata + "\nspec:\n  nodeName: {{.NodeName}}\n")
+			require.NoError(t, err)
+
+			action := protos.RecommendedAction_RESTART_BM.String()
+			c := &FaultRemediationClient{
+				remediationConfig: config.TomlConfig{RemediationActions: map[string]config.MaintenanceResource{
+					action: {Version: "v1alpha1", ApiGroup: "janitor.dgxc.nvidia.com", Kind: "RebootNode"},
+				}},
+				templates: map[string]*template.Template{action: tmpl},
+			}
+
+			event := &protos.HealthEvent{NodeName: "node-1", RecommendedAction: protos.RecommendedAction_RESTART_BM}
+
+			got, err := c.RequestName(t.Context(), event, "event-1", &common.EquivalenceGroupConfig{})
+			if tt.wantErr {
+				require.Error(t, err)
+
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, RequestCRName(tt.want, ""), got)
+		})
+	}
 }

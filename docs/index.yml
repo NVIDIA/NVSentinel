@@ -51,6 +51,8 @@ navigation:
         path: health-event-data-model.md
       - page: External Datastore
         path: external-datastore.md
+      - page: Kubernetes Mode
+        path: kubernetes-mode.md
 
   - section: Components
     contents:
@@ -66,6 +68,8 @@ navigation:
         path: kubernetes-object-monitor.md
       - page: NVCRE Certification Monitor
         path: nvcre-certification-monitor.md
+      - page: NVHV Health Monitor
+        path: nvhv-health-monitor.md
       - page: Event Exporter
         path: event-exporter.md
       - page: Metadata Collector
@@ -132,6 +136,8 @@ navigation:
         path: configuration/kubernetes-object-monitor.md
       - page: NVCRE Certification Monitor
         path: configuration/nvcre-certification-monitor.md
+      - page: NVHV Health Monitor
+        path: configuration/nvhv-health-monitor.md
       - page: Fault Quarantine
         path: configuration/fault-quarantine.md
       - page: Lifecycle Manager
@@ -140,6 +146,8 @@ navigation:
         path: configuration/validation.md
       - page: Node Drainer
         path: configuration/node-drainer.md
+      - page: Stop a Drain with Rule Sets
+        path: configuration/node-drainer-rule-sets.md
       - page: Fault Remediation
         path: configuration/fault-remediation.md
       - page: Health Events Analyzer
@@ -170,6 +178,8 @@ navigation:
         path: configuration/mongodb-store.md
       - page: PostgreSQL Store
         path: configuration/postgresql-store.md
+      - page: Kubernetes Mode
+        path: configuration/kubernetes-mode.md
 
   - section: Runbooks
     contents:
@@ -189,6 +199,8 @@ navigation:
         path: runbooks/health-event-analyzer-high-error-rate.md
       - page: Health Monitor UDS Failures
         path: runbooks/health-monitor-uds-failures.md
+      - page: Kubernetes Mode
+        path: runbooks/kubernetes-mode.md
       - page: Log Collection Job Failures
         path: runbooks/log-collection-job-failures.md
       - page: Log Rotation Failures

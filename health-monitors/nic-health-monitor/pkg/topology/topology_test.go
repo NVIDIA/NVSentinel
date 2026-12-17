@@ -401,10 +401,10 @@ func TestPCICardOf_TransientReadFailure_KeepsFallbackKey(t *testing.T) {
 	unreadable := true
 	classifier, reads := newFlakyPCIClassifier(t, &unreadable)
 
-	assert.Equal(t, "mlx5_0", classifier.PCICardOf("mlx5_0"))
+	assert.Equal(t, "pci-unknown/mlx5_0", classifier.PCICardOf("mlx5_0"))
 
 	unreadable = false
-	assert.Equal(t, "mlx5_0", classifier.PCICardOf("mlx5_0"),
+	assert.Equal(t, "pci-unknown/mlx5_0", classifier.PCICardOf("mlx5_0"),
 		"card-keyed state must keep the key the device was first given")
 	assert.Equal(t, 1, *reads, "the fallback must be cached")
 }
@@ -415,13 +415,29 @@ func TestLocatePCICard_TransientReadFailure_ResolvesAfterRecovery(t *testing.T) 
 
 	card, placed := classifier.LocatePCICard("mlx5_0")
 	assert.False(t, placed)
-	assert.Equal(t, "mlx5_0", card)
+	assert.Equal(t, "pci-unknown/mlx5_0", card)
 
 	unreadable = false
 	card, placed = classifier.LocatePCICard("mlx5_0")
 	assert.True(t, placed, "a recovered read must place the device")
 	assert.Equal(t, "0000:47:00", card)
-	assert.Equal(t, "mlx5_0", classifier.PCICardOf("mlx5_0"), "locating must not change the cached key")
+	assert.Equal(t, "pci-unknown/mlx5_0", classifier.PCICardOf("mlx5_0"), "locating must not change the cached key")
+}
+
+func TestPCICardOf_UnresolvedKeyIsNeverADeviceName(t *testing.T) {
+	unreadable := true
+	classifier, _ := newFlakyPCIClassifier(t, &unreadable)
+
+	card := classifier.PCICardOf("mlx5_0")
+	assert.NotEqual(t, "mlx5_0", card, "a port event names the device, so it must never name the card")
+	assert.Contains(t, card, "/", "sysfs device names cannot contain a slash")
+
+	device, ok := UnresolvedCardDevice(card)
+	assert.True(t, ok)
+	assert.Equal(t, "mlx5_0", device)
+
+	_, ok = UnresolvedCardDevice("0000:47:00")
+	assert.False(t, ok, "a resolved card is not an unresolved key")
 }
 
 func TestLocatePCICard_ResolvedCard_UsesCache(t *testing.T) {
@@ -696,4 +712,55 @@ func TestClassifier_ConcurrentUseFromBothPollingLoops(t *testing.T) {
 	})
 
 	wg.Wait()
+}
+
+// The NIC is PIX to GPU0 and SYS to GPU1, and GPU0 is the only GPU on the NIC's NUMA node. When GPU0's
+// identity lookup fails, the collector publishes metadata for GPU1 only, and keeps GPU0's topology in
+// unidentified_gpus. The NIC must stay compute instead of becoming a management NIC that is not monitored.
+func TestClassify_UnidentifiedGPUKeepsItsNICCompute(t *testing.T) {
+	published := &model.GPUMetadata{
+		GPUs:        []model.GPUInfo{{GPUID: 1, PCIAddress: "0000:15:00.0", NUMANode: 1}},
+		NICTopology: map[string][]string{"mlx5_0": {"SYS"}},
+		UnidentifiedGPUs: []model.UnidentifiedGPU{
+			{GPUID: 0, NUMANode: 0, NICTopology: map[string]string{"mlx5_0": "PIX"}},
+		},
+	}
+	reader := readerForTest(map[string]int{"mlx5_0": 0}, map[string]string{})
+
+	c, err := LoadFromMetadata(writeMetadata(t, published), reader)
+	require.NoError(t, err)
+	assert.Equal(t, RoleCompute, c.RoleOf("mlx5_0"))
+	assert.False(t, c.IsManagementNIC("mlx5_0"))
+
+	// The same metadata without unidentified_gpus is what an older collector published.
+	published.UnidentifiedGPUs = nil
+	c, err = LoadFromMetadata(writeMetadata(t, published), readerForTest(map[string]int{"mlx5_0": 0}, map[string]string{}))
+	require.NoError(t, err)
+	assert.Equal(t, RoleManagement, c.RoleOf("mlx5_0"), "without GPU0's topology the NIC looks like management")
+}
+
+// A truncated matrix leaves an empty cell for the skipped GPU. It must not join the NIC's levels: an
+// all-SYS BlueField DPU would stop being all-SYS, bypass the DPU exclusion and be monitored as storage.
+func TestClassify_UnidentifiedGPUInvalidLevelKeepsBlueFieldExcluded(t *testing.T) {
+	path := writeMetadata(t, &model.GPUMetadata{
+		GPUs:        []model.GPUInfo{{GPUID: 1, PCIAddress: "0009:01:00.0", NUMANode: 0}},
+		NICTopology: map[string][]string{"roceP6p3s0": {"SYS"}},
+		UnidentifiedGPUs: []model.UnidentifiedGPU{
+			{GPUID: 0, NUMANode: 0, NICTopology: map[string]string{"roceP6p3s0": ""}},
+		},
+	})
+	reader := &sysfs.MockReader{
+		ReadIBDeviceNUMAFunc: func(string) (int, error) { return 0, nil },
+		ReadIBDeviceFieldFunc: func(_, field string) (string, error) {
+			if field == "hca_type" {
+				return "MT41692", nil
+			}
+
+			return "", nil
+		},
+	}
+
+	c, err := LoadFromMetadata(path, reader)
+	require.NoError(t, err)
+	assert.Equal(t, RoleManagement, c.RoleOf("roceP6p3s0"))
 }

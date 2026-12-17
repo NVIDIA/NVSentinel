@@ -30,6 +30,22 @@ type GPUMetadata struct {
 	// level between GPUs[i] and "mlx5_0". Valid level strings are "X",
 	// "PIX", "PXB", "PHB", "NODE", "SYS", or "NV<n>" for NVLink bonds.
 	NICTopology map[string][]string `json:"nic_topology,omitempty"`
+
+	// UnidentifiedGPUs lists GPUs that NVML reports but whose identity (handle, UUID, PCI address or
+	// name) could not be read, so they are missing from GPUs. Each keeps the topology data that does
+	// not need the identity, so a consumer that classifies NICs, such as the NIC Health Monitor, still
+	// sees the GPU's NUMA node and NIC levels. Empty when every GPU was collected.
+	UnidentifiedGPUs []UnidentifiedGPU `json:"unidentified_gpus,omitempty"`
+}
+
+// UnidentifiedGPU is the topology of a GPU that is missing from GPUMetadata.GPUs.
+type UnidentifiedGPU struct {
+	// GPUID is the NVML index of the GPU, the N in its GPU<n> topology column.
+	GPUID int `json:"gpu_id"`
+	// NUMANode is the NUMA Affinity of the GPU from nvidia-smi topo -m, or -1 when unknown.
+	NUMANode int `json:"numa_node"`
+	// NICTopology maps each InfiniBand device name to its topology level to this GPU.
+	NICTopology map[string]string `json:"nic_topology,omitempty"`
 }
 
 type GPUInfo struct {

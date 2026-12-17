@@ -159,6 +159,11 @@ dcgmHealthCheck:
   # reported. DCGM 4.7.0 removed the NVLink BER checks
   # (DCGM_FR_NVLINK_*_BER_THRESHOLD) because they failed healthy GPUs; only
   # older hostengines still report them. Set to [] to report all codes.
+  # An entry can add a DCGM severity, as CODE:WARN or CODE:FAIL, to drop the
+  # health check incidents of that code at that severity only. An entry without
+  # a severity drops the code at every severity. For example,
+  # DCGM_FR_NVLINK_ERROR_CRITICAL:WARN drops successful NVLink recoveries and
+  # keeps failed ones.
   suppressedErrorCodes:
     - DCGM_FR_CLOCK_THROTTLE_POWER
     - DCGM_FR_CLOCKS_EVENT_POWER
@@ -175,10 +180,16 @@ dcgmHealthCheck:
   # Consecutive polls an incident must persist, per error code and GPU, before it is
   # published. Codes left out publish on first observation. Motivating case: SXM
   # DCGM_FR_NVLINK_DOWN is briefly asserted after every boot while links train.
+  # GPU_FABRIC_RECOVERY_IN_PROGRESS (NVLink fabric Route Recovery and Access
+  # Timeout Recovery, non-fatal) waits 4 polls, so a recovery that completes
+  # within about a minute publishes no health event. Set it to 1 to publish
+  # every recovery. Helm merges an override map with this default, so {} keeps
+  # it; set the key to null to remove it.
   # Example:
   #   minConsecutivePolls:
   #     DCGM_FR_NVLINK_DOWN: 2
-  minConsecutivePolls: {}
+  minConsecutivePolls:
+    GPU_FABRIC_RECOVERY_IN_PROGRESS: 4
 
 # Use host networking for GPU health monitor pods. external-hostengine mode
 # enables host networking automatically because the configured endpoint is
