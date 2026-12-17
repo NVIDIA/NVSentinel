@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/gpumetadata"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/gpureset"
@@ -206,6 +207,7 @@ func TestXid13Entities(t *testing.T) {
 		{EntityType: "TPC", EntityValue: "1"},
 		{EntityType: "SM", EntityValue: "2"},
 	}, events[0].EntitiesImpacted)
+	assert.Equal(t, map[string]string{model.MetadataDetailEntities: "GPC,TPC,SM"}, events[0].Metadata)
 }
 
 // nvlinkLine is an Xid 149 line of GPU 1 that the driver marked Fatal or Nonfatal.

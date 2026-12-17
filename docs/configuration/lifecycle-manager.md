@@ -224,6 +224,8 @@ For the full node-binding model, see [Authentication](./authentication.md). If p
 
 The publication of the health event is only half of the result. If no fault-quarantine ruleset matches the health event, fault-quarantine does not cordon the node. The bundled `MaintenanceRequest ruleset` in the fault-quarantine chart matches on the `maintenanceRequestName` metadata key. The mutating webhook puts this key on every health event that this controller publishes. If you remove or narrow that ruleset, the API server still accepts MaintenanceRequests, but they have no effect. The resource exists and its condition reports success, but fault-quarantine never cordons the node.
 
+The controller also lists `maintenanceRequestName` in the `keepMetadata` metadata key of the health event. Thus, [Kubernetes mode](../kubernetes-mode.md#metadata-keys) keeps the key with the fault, and the bundled ruleset still matches.
+
 ### Example
 
 ```yaml
@@ -245,6 +247,8 @@ spec:
 ```
 
 The webhook changes `agent` to `lifecycle-manager` before it stores the object. It keeps `csp-maintenance-integration` in `healthEvent.metadata.maintenanceRequestRequesterAgent`.
+
+In Kubernetes mode, set `isFatal: true`. A request with `false` has no effect in that mode.
 
 ### Validation Rules
 

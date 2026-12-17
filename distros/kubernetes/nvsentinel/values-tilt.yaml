@@ -32,8 +32,9 @@ global:
       - "system:serviceaccount:nvsentinel:simple-health-client"
 
   # NOTE: Datastore configuration is provided by:
-  # - values-tilt-mongodb.yaml (default, when USE_POSTGRESQL is not set)
+  # - values-tilt-mongodb.yaml (default, when USE_POSTGRESQL and USE_KUBERNETES_DATASTORE are not set)
   # - values-tilt-postgresql.yaml (when USE_POSTGRESQL=1)
+  # - values-tilt-kubernetes.yaml (when USE_KUBERNETES_DATASTORE=1: Kubernetes mode, with no database)
   # This ensures proper configuration for both database backends
 
   # Audit logging enabled for Tilt development

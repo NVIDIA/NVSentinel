@@ -67,32 +67,32 @@ Configure the circuit breaker through your Helm values:
 fault-quarantine:
   circuitBreaker:
     enabled: true      # Enable or disable the protection
-    percentage: 50     # Percentage of GPU nodes that can be cordoned
+    percentage: 50     # Percentage of managed nodes that can be cordoned
     maxNodes: 0        # Absolute node ceiling; 0 disables this bound
     duration: "5m"     # Time window to monitor
 ```
 
-When the breaker calculates the threshold, it includes only nodes labeled `nvidia.com/gpu.present=true`.
+When the breaker calculates the threshold, it includes only the nodes that match the managed node label. In this document, these nodes are the managed nodes. The default label is `nvidia.com/gpu.present=true`. To change it, set `fault-quarantine.managedNodeLabel`.
 
-**Example:** With `percentage: 50` and `duration: "5m"`, the circuit breaker trips if NVSentinel cordons 50% or more of your GPU nodes within any 5-minute period.
+**Example:** With `percentage: 50` and `duration: "5m"`, the circuit breaker trips if NVSentinel cordons 50% or more of your managed nodes within any 5-minute period.
 
 `maxNodes` bounds the same window by an absolute count instead. If you set both, the lower one binds. For example, `percentage: 10` with `maxNodes: 20` trips at 20 nodes on a 300 node cluster, and at 10% on a 100 node cluster. If a percentage for one cluster size can become too permissive as the fleet grows, use this bound. At least one of `percentage`, `maxNodes`, `maxCordonedNodes` and `maxCordonedPercentage` must be positive.
 
 **Recommended Settings:**
 
-- For production clusters with 10+ GPU nodes: Keep the breaker enabled with a 50% threshold
-- For small clusters (< 10 GPU nodes): See [Small clusters](#small-clusters) below
+- For production clusters with 10+ managed nodes: Keep the breaker enabled with a 50% threshold
+- For small clusters (< 10 managed nodes): See [Small clusters](#small-clusters) below
 - For a fleet of differently sized clusters: Set both bounds, so that one configuration bounds every cluster
 
 ### Small clusters
 
-The breaker trips when the nodes cordoned in the window reach `ceil(gpuNodes × percentage / 100)`. That formula rounds up, so the threshold falls to a single node on the smallest clusters.
+The breaker trips when the nodes cordoned in the window reach `ceil(managedNodes × percentage / 100)`. That formula rounds up, so the threshold falls to a single node on the smallest clusters.
 
-A deleted node continues to count until it leaves the window. The last GPU node is the exception. If its deletion leaves no GPU nodes, the breaker stops counting the cordons of every node that left the cluster. Thus, the GPU nodes that return start with a full budget. The breaker continues to count the cordons of nodes that are still in the cluster.
+A deleted node continues to count until it leaves the window. The last managed node is the exception. If its deletion leaves no managed nodes, the breaker stops counting the cordons of every node that left the cluster. Thus, the managed nodes that return start with a full budget. The breaker continues to count the cordons of nodes that are still in the cluster.
 
 The table below assumes the default `maxNodes: 0`, which leaves the percentage as the only bound:
 
-| GPU nodes | Trips at, `percentage: 50` | Trips at, `percentage: 100` |
+| Managed nodes | Trips at, `percentage: 50` | Trips at, `percentage: 100` |
 |---|---|---|
 | 1 | 1st cordon | 1st cordon |
 | 2 | 1st cordon | 2nd cordon |
@@ -100,9 +100,9 @@ The table below assumes the default `maxNodes: 0`, which leaves the percentage a
 | 4 | 2nd cordon | 4th cordon |
 | 10 | 5th cordon | 10th cordon |
 
-If `percentage` and `maxNodes` are both above `0`, the effective threshold is `min(ceil(gpuNodes × percentage / 100), maxNodes)`, capped at the fleet size. The lower bound wins. If `percentage` is `0`, the effective threshold is `maxNodes`, capped at the fleet size. Thus, `maxNodes: 1` trips on the first cordon at any percentage, and every row above becomes "1st cordon".
+If `percentage` and `maxNodes` are both above `0`, the effective threshold is `min(ceil(managedNodes × percentage / 100), maxNodes)`, capped at the fleet size. The lower bound wins. If `percentage` is `0`, the effective threshold is `maxNodes`, capped at the fleet size. Thus, `maxNodes: 1` trips on the first cordon at any percentage, and every row above becomes "1st cordon".
 
-On a one-GPU-node cluster, **no percentage avoids the trip**. One cordoned node is always the whole fleet, and the breaker clamps the threshold to the fleet size. The first cordon trips the breaker. Then the breaker blocks the healthy event, which otherwise uncordons the node.
+On a cluster with one managed node, **no percentage avoids the trip**. One cordoned node is always the whole fleet, and the breaker clamps the threshold to the fleet size. The first cordon trips the breaker. Then the breaker blocks the healthy event, which otherwise uncordons the node.
 
 Disable the breaker on test, demo, and single-node clusters:
 
@@ -112,15 +112,17 @@ fault-quarantine:
     enabled: false
 ```
 
-On clusters of two to nine GPU nodes, you can keep the breaker and raise the threshold instead. Set `percentage` to `100` and `maxNodes` to `0`. If you also set `maxCordonedNodes` or `maxCordonedPercentage`, the bound must be at least two nodes. With these values, a single fault does not trip the breaker:
+On clusters of two to nine managed nodes, you can keep the breaker and raise the threshold instead. Set `percentage` to `100` and `maxNodes` to `0`. If you also set `maxCordonedNodes` or `maxCordonedPercentage`, the bound must be at least two nodes. With these values, a single fault does not trip the breaker:
 
 ```yaml
 fault-quarantine:
   circuitBreaker:
     enabled: true
-    percentage: 100    # trip only when every GPU node is cordoned
+    percentage: 100    # trip only when every managed node is cordoned
     maxNodes: 0        # 0 disables this bound
 ```
+
+In [Kubernetes mode](configuration/kubernetes-mode.md#circuit-breaker), `maxCordonedPercentage` is `10` by default, and the limit that it gives is at least 2 nodes. Thus, one quarantine does not reach this limit, also on a small cluster. On up to 20 GPU nodes, two quarantines that overlap reach it and trip the breaker.
 
 Keep the breaker enabled on production clusters. It is the only automatic limit on how much of your fleet NVSentinel can remove from service.
 
@@ -242,6 +244,8 @@ Faults that are still present are quarantined, so they count toward the breaker.
 
 `CREATE` deletes the change stream resume token and skips the cold start. Health monitors report a fault once, so after a `CREATE` nothing reports again a fault that started during the trip and is still present. Its node stays schedulable until a monitor reports a new change. After fault quarantine consumes the request, the cursor reverts to `RESUME` automatically. Thus, you never set it back manually.
 
+In [Kubernetes mode](kubernetes-mode.md), fault quarantine has no change stream and no cold start. `RESUME` evaluates the faults that are open at the reset. `CREATE` asks for the next report of each open fault on each node that fault quarantine does not quarantine. Such a fault counts only after its monitor reports it again.
+
 Deleting the ConfigMap also resets the breaker. When fault quarantine next starts, it recreates the ConfigMap as `CLOSED`, with the cursor at `RESUME`. Thus, deleting the ConfigMap is equivalent to choosing `RESUME`, but it does not make the choice visible. Prefer the patch.
 
 Resetting the breaker does not uncordon anything. It only lets fault quarantine act again. Uncordon recovered nodes as part of the runbook procedure.
@@ -285,9 +289,9 @@ Resetting the breaker does not uncordon anything. It only lets fault quarantine 
 
 - This is expected at any percentage, because one cordoned node is the whole fleet. Disable the breaker on single-node clusters. See [Small clusters](#small-clusters).
 
-**Q: What happens on a cluster with no GPU nodes?**
+**Q: What happens on a cluster with no managed nodes?**
 
-- The breaker stays `CLOSED` and fault quarantine continues to run, because there is nothing to cordon. The breaker trips in one case: the GPU node count is zero, and a node cordoned in the window is still in the cluster. This case means that `gpuNodeLabel` does not match the nodes that fault quarantine quarantines. A cordoned node that was deleted does not trip the breaker. An example is the last GPU node, when you replace it.
+- The breaker stays `CLOSED` and fault quarantine continues to run, because there is nothing to cordon. The breaker trips in one case: the managed node count is zero, and a node cordoned in the window is still in the cluster. This case means that `managedNodeLabel` does not match the nodes that fault quarantine quarantines. A cordoned node that was deleted does not trip the breaker. An example is the last managed node, when you replace it.
 
 **Q: Can I disable the circuit breaker?**
 

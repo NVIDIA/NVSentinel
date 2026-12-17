@@ -37,7 +37,8 @@ func TestNormalizeEndpoint_ValidationRules_NormalizesOrRejectsEndpoint(t *testin
 		want    string
 		wantErr string
 	}{
-		{name: "unset defaults to production", raw: "", want: DefaultAPIEndpoint},
+		{name: "unset defaults to production", raw: "", want: "https://cloud.lambda.com"},
+		{name: "production host accepted", raw: "https://cloud.lambda.com", want: "https://cloud.lambda.com"},
 		{name: "trailing slash trimmed", raw: "https://cloud.lambda.ai/", want: "https://cloud.lambda.ai"},
 		// Paths are appended by concatenation, so one leftover slash is enough
 		// to send every request to a doubled path.

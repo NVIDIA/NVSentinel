@@ -91,3 +91,4 @@ Each record states one decision: the context that forced it, what was decided, w
 | 081 | [Health Monitors — Xid Detection in nvhv-health-monitor (proposed)](081-xid-detection-in-nvhv-monitor.md) |
 | 082 | [Health Monitors — DCGM Support in nvhv-health-monitor (proposed)](082-dcgm-support-in-nvhv-health-monitor.md) |
 | 083 | [Fault Management — Escalation Ladders for Remediation (proposed)](083-escalation-profiles.md) |
+| 084 | [Fault Management — Hand off quarantine gates to node validation (proposed)](084-validation-gate-handoff.md) |

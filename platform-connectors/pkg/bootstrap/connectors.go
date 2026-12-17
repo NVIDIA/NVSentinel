@@ -209,10 +209,18 @@ func (c *Connectors) addNodeHealth(ctx context.Context, raw map[string]any) erro
 		return fmt.Errorf("kubernetes store connector settings: %w", err)
 	}
 
+	// The DaemonSet keeps a failed write for the retry window of the store connector, as it does for PostgreSQL. An
+	// API server that restarts refuses each attempt at once. With the retry count alone, the DaemonSet drops the write
+	// after about 3.5 s, and it already replied to the monitor.
+	retryWindow, err := retryWindowSetting(raw)
+	if err != nil {
+		return fmt.Errorf("kubernetes store connector settings: %w", err)
+	}
+
 	queue := c.queue(ctx, "nodeHealth")
 
 	connector, err := nodehealth.Initialize(ctx, queue, c.opts.KubeconfigPath, c.k8s.QPS, c.k8s.Burst,
-		copyIdleTime, int(maxRetries))
+		copyIdleTime, int(maxRetries), retryWindow)
 	if err != nil {
 		return fmt.Errorf("failed to initialize Kubernetes store connector: %w", err)
 	}
@@ -472,6 +480,13 @@ func storeRetryWindow(raw map[string]any) (time.Duration, error) {
 		return 0, nil
 	}
 
+	return retryWindowSetting(raw)
+}
+
+// retryWindowSetting reads StoreConnectorRetryWindow, how long a store connector keeps a failed write of the DaemonSet
+// once its retries are used. An absent or zero value selects store.DefaultPostgreSQLRetryWindow, as a chart that
+// predates the key renders none, and a negative or unreadable one is refused.
+func retryWindowSetting(raw map[string]any) (time.Duration, error) {
 	if _, ok := raw["StoreConnectorRetryWindow"]; !ok {
 		return store.DefaultPostgreSQLRetryWindow, nil
 	}

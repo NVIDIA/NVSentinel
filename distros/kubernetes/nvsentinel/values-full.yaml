@@ -640,9 +640,12 @@ fault-quarantine:
   # Also used for uncordon tracking
   labelPrefix: "k8saas.nvidia.com/"
 
-  # Label selector (key=value) identifying GPU nodes. Override when the cluster uses a
-  # non-standard label key or a value other than "true".
-  gpuNodeLabel: "nvidia.com/gpu.present=true"
+  # Label (key=value) that selects the nodes the circuit breaker counts. Required.
+  managedNodeLabel: "nvidia.com/gpu.present=true"
+
+  # Deprecated: use managedNodeLabel. If you change managedNodeLabel from its default,
+  # managedNodeLabel is used and this key is ignored.
+  gpuNodeLabel: ""
 
   # Circuit breaker prevents quarantining too many GPU nodes at once
   # If the threshold is exceeded, new quarantines are blocked
@@ -676,7 +679,11 @@ fault-quarantine:
     # percentage and maxNodes pair above. Prefer it when the blast radius you care about is
     # a share of the fleet rather than a number of machines, since an absolute count
     # silently changes meaning when the fleet is resized.
-    maxCordonedPercentage: 0
+    #
+    # Unset by default: 0 (off) with a database, and 10 in Kubernetes mode (global.datastore.provider "kubernetes").
+    # In Kubernetes mode, a limit that this percentage gives is at least 2 nodes. A value that you set, 0 included,
+    # applies in every mode.
+    # maxCordonedPercentage: 0
     # Cooldown period after circuit breaker trips
     # Circuit breaker waits this long before attempting to close again
     # Even if node count drops below threshold during cooldown, it stays open

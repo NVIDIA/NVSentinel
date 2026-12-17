@@ -51,6 +51,8 @@ navigation:
         path: health-event-data-model.md
       - page: External Datastore
         path: external-datastore.md
+      - page: Kubernetes Mode
+        path: kubernetes-mode.md
 
   - section: Components
     contents:
@@ -176,6 +178,8 @@ navigation:
         path: configuration/mongodb-store.md
       - page: PostgreSQL Store
         path: configuration/postgresql-store.md
+      - page: Kubernetes Mode
+        path: configuration/kubernetes-mode.md
 
   - section: Runbooks
     contents:
@@ -195,6 +199,8 @@ navigation:
         path: runbooks/health-event-analyzer-high-error-rate.md
       - page: Health Monitor UDS Failures
         path: runbooks/health-monitor-uds-failures.md
+      - page: Kubernetes Mode
+        path: runbooks/kubernetes-mode.md
       - page: Log Collection Job Failures
         path: runbooks/log-collection-job-failures.md
       - page: Log Rotation Failures
