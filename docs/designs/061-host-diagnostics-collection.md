@@ -4,7 +4,7 @@ Status: Proposed for upstream review (tracking issue #1955). Maintainer acceptan
 
 ## Context
 
-When fault-remediation handles an event with a supported action, it drains the node and then starts a log-collector Job on it (`docs/log-collection.md`). The remediation waits for that Job: `runLogCollectorAndRemediate` requeues the event until the Job completes, fails, or reaches `logCollector.timeout` (default 10 minutes), and only then creates the remediation CR (`fault-remediation/pkg/reconciler/reconciler.go`, `fault-remediation/pkg/remediation/remediation.go`). Every second the Job runs therefore delays the remediation.
+When fault-remediation handles an event with a supported action on a node that node-drainer has already drained, it starts a log-collector Job on it (`docs/log-collection.md`). The remediation waits for that Job: `runLogCollectorAndRemediate` requeues the event until the Job completes, fails, or reaches `logCollector.timeout` (default 10 minutes), and only then creates the remediation CR (`fault-remediation/pkg/reconciler/reconciler.go`, `fault-remediation/pkg/remediation/remediation.go`). Every second the Job runs therefore delays the remediation.
 
 `log-collector/entrypoint.sh` runs a fixed sequence under `set -e`:
 
@@ -42,11 +42,14 @@ The log collector runs an ordered list of **independent collectors**, each with 
   - `skipped`: exit 0 with a `SKIP:<reason>` line, for example "disabled" or "neither supportconfig nor sos is installed on the host".
   - `failed`: any other exit code.
   - `timeout`: killed at its deadline.
-- **Isolation.** Each collector runs in its own process under `timeout --kill-after`. `timeout` signals the collector's whole process group, so children such as `supportconfig` workers do not outlive the deadline. `set -e` applies inside a collector, never across collectors.
-- **Deadlines and budget.**
-  - Each collector has its own deadline (`logCollector.collectorTimeout` by default, or one set per collector).
-  - The runner also receives `logCollector.timeout`, the time fault-remediation waits. It caps each collector's deadline at the time that remains minus an upload margin (30 s by default). If no time remains, it skips the remaining collectors with that reason.
-  - The Job therefore finishes, uploads included, before fault-remediation stops waiting, whatever the per-collector values add up to.
+- **Isolation.** Each collector runs in its own process under `timeout --kill-after`. For a local collector, `timeout` signals the collector's whole process group, so children such as `supportconfig` workers do not outlive the deadline. `set -e` applies inside a collector, never across collectors.
+- **Remote work.** A collector that starts work in another container is not covered by that process group. The `nvidia-bug-report` collector in the driver pod is one: it runs the report through `kubectl exec`, and `timeout` stops only the local `kubectl` client. Such a collector must bound the remote command itself, as `timeout --kill-after=10 <seconds> <command>` inside the remote shell. The seconds are the Job's `activeDeadlineSeconds`, which fault-remediation also passes to the Job as an environment variable, so the remote process stops no later than the Job. If the remote container has no `timeout` binary, which can happen in a minimal driver image (the SUSE precompiled driver image already lacks `tar`, see [#2681](https://github.com/NVIDIA/NVSentinel/issues/2681)), the remote process can outlive the deadline. The effect is bounded: it uses driver-container CPU and disk and can write a late report. It does not delay the Job or the remediation, which stay within `logCollector.timeout`.
+- **Deadlines.**
+  - **The Job is bounded by the platform.** Fault-remediation sets `activeDeadlineSeconds` on the Job it creates, from `logCollector.timeout`, and a short `terminationGracePeriodSeconds` (10 s). The runner keeps no clock of its own.
+  - **Deadline value.** `activeDeadlineSeconds` is `logCollector.timeout` minus the grace period minus a 30 s margin. Kubernetes counts it from the Job's `status.startTime`, which is about 1 s after the `creationTimestamp` that fault-remediation's wait uses, and the final `Failed` condition appears only after the pod ends, so the margin makes the Job end before the wait does. We measured both effects (see Prototype validation).
+  - **No retries.** The Job template sets `backoffLimit: 0`. Without it Kubernetes starts up to 6 pods after a failed one, and each would run every collector again, including a heavy host report. A failed collector is recorded in the manifest and the Job exits non-zero once.
+  - **Per-collector deadlines apply to the new collectors only.** `host-report` has its own deadline (`logCollector.hostDiagnostics.timeout`). `nvidia-bug-report` and GPU Operator must-gather keep today's behaviour: no deadline of their own, bounded by `logCollector.timeout`, which the documentation already tells users to raise when must-gather is on.
+  - **Collectors are on or off.** The runner does not skip or shorten a collector because of time. If the Job deadline arrives, the Job is stopped and the collectors that already finished have already uploaded.
 - **Incremental upload.** After each collector, the runner uploads that collector's artifacts.
 - **Manifest.** After each collector, the runner updates a `collectors.json` manifest in the same file-server directory: name, status, seconds, reason, and artifact names. Someone who opens the directory sees what is missing and why.
 - **Exit status.** The Job exits non-zero if any enabled collector failed or timed out, after all collectors ran. Skipped collectors do not count. The existing `success`/`failure` metrics keep their meaning; a failure no longer means "nothing was collected".
@@ -68,7 +71,6 @@ The log collector runs an ordered list of **independent collectors**, each with 
 - **Scrub.** `scrub: true` adds `supportconfig -j` or `sos report --clean`.
   - The collector first checks that the scrubber is installed (`supportutils-scrub` for `-j`). If scrubbing is requested and the scrubber is missing, the collector fails and uploads nothing, so an unscrubbed archive is never presented as scrubbed.
   - Scrubbing is best effort, done by the host tool with its own defaults, and the docs say so. Scrubbed archives must still be treated as sensitive. See the measured results below.
-- **No duplicate host reports.** If a cloud SOS collector produced a report in the same run, `host-report` is skipped.
 
 ### Helm (`charts/fault-remediation`)
 
@@ -76,15 +78,14 @@ The values are passed to the Job as environment variables, like the existing log
 
 ```yaml
 logCollector:
-  timeout: "10m"            # existing: how long remediation waits; also the Job's budget
-  collectorTimeout: "8m"    # new: default deadline of one collector
+  timeout: "10m"            # existing: how long remediation waits; also sets the Job's activeDeadlineSeconds
   collectors: [nvidia-bug-report, gpu-operator-must-gather, gcp-sos, aws-sos, host-report]
   hostDiagnostics:
     enabled: false
     tool: auto              # auto | supportconfig | sos
     profile: minimal        # minimal | full
     scrub: false
-    timeout: "5m"           # this collector's deadline, capped by the budget
+    timeout: "5m"           # this collector's deadline
     extraArgs: []
 ```
 
@@ -95,14 +96,14 @@ With ADR-070, the core chart's default list is `[host-report]`, and the NVIDIA p
 - Entrypoint mock mode gets mock `supportconfig`/`sos` and cases for:
   - a failing first collector;
   - a collector killed at its deadline (process tree gone, per-run directory and PID file removed);
-  - the budget cap;
+  - the Job template renders `backoffLimit: 0` and the deadline arithmetic;
   - the manifest contents.
 - helm-unittest covers the env wiring and the defaults-off render. The default render stays byte-identical apart from the new env variables.
 
 ## Rationale
 
 - **Independent collectors** address both review points: a missing driver pod no longer stops the host report, and no collector sits behind a vendor step. This is the ADR-070 split: the runner and `host-report` are core, and vendor collectors plug in.
-- **Bounded time.** A per-collector deadline plus the budget cap bounds the remediation delay by configuration rather than by tool behaviour. Incremental upload means a timeout costs only the collector that timed out.
+- **Bounded time.** The Job deadline set by fault-remediation bounds the remediation delay by configuration rather than by tool behaviour, and Kubernetes enforces it. Incremental upload means a timeout costs only the collector that timed out.
 - **The `minimal` profile fits the existing budget.** It took 11–15 s on SLES 16 nodes, measured below. A full report is one setting away when support asks for it, with its cost stated in the docs.
 - **Host tools.** Using the host's own tool keeps the report identical to what the distribution's support team expects, and adds no image to build, scan, or keep in step with the host. `-k` stops `supportconfig` from loading kernel modules on the node being diagnosed, and `-c` skips update-server checks that stall on air-gapped nodes.
 
@@ -122,7 +123,8 @@ With ADR-070, the core chart's default list is `[host-report]`, and the NVIDIA p
 
 ### Mitigations
 - Everything new is off by default, and `minimal` is the default profile.
-- The budget cap keeps the Job inside `logCollector.timeout`, and the docs state the delay of `full`.
+- The Job deadline keeps the Job inside `logCollector.timeout`, `backoffLimit: 0` prevents reruns, and the docs state the delay of `full`.
+- The upload to the file server is plain HTTP by default, as today. The docs say so for host reports and recommend serving the file server over HTTPS when they are enabled.
 - Artifacts go to the existing in-cluster file server with its existing access controls. Scrubbing fails closed when the scrubber is missing.
 - The runner is covered by mock-mode tests, including timeouts.
 
@@ -138,7 +140,8 @@ We ran a prototype of the runner and the `host-report` collector (about 380 line
 | No driver pod, `minimal` profile | `nvidia-bug-report` failed, the host report was still collected and uploaded, and the Job reported failure. |
 | `full` profile | Host report in 160 s and 283 s on the two VMs. An earlier measurement on an 80-core bare-metal node with a btrfs root took 598 s. |
 | `full` with a 45–60 s deadline | Killed on time. The bug report was already uploaded, and no `supportconfig` process, per-run directory, or PID file was left on the host. The next run succeeded. |
-| `full` with `logCollector.timeout: 90s` | The host-report deadline was capped to 54 s. The Job ended after 65 s, uploads included. |
+| Job `activeDeadlineSeconds` of 40 and 45 s on a test cluster (not a design prototype) | `FailureTarget` appeared exactly at `startTime` plus the deadline, even while the image was still being pulled. The final `Failed` condition came about 31 s later, after the pod's 30 s grace period. |
+| Job that exits 1, no `backoffLimit` | Kubernetes started a new pod each time (4 pods in 100 s; `backoffLimit` 6). |
 | Host without `supportconfig` or `sos` (SLES 16 minimal image) | `host-report` skipped with that reason. |
 | `scrub: true` without `supportutils-scrub` | Failed closed; nothing uploaded from that collector. |
 | `scrub: true` with `supportutils-scrub` 1.5 defaults | IPv4 occurrences went from 77 to 6. The remaining 6 were embedded in tokens such as `cn-<ip>`. Hostname, MAC addresses, and domain names remained. |
@@ -165,9 +168,8 @@ The SLES 16 repositories on the test nodes provide `supportconfig` (`supportutil
 
 ## Open Questions
 
-1. **Bound the Job by `logCollector.timeout`?** Should the Job get `activeDeadlineSeconds` from `logCollector.timeout`, so it can never keep running after fault-remediation has moved on? This changes current behaviour for every collector, so it could be a separate change. The budget cap above already bounds the runner itself.
-2. **Collector packaging.** How do plugin collectors ship (#2421): scripts in a ConfigMap mounted into the Job, or a plugin-provided image per collector?
-3. **`hostPID` for `host-report`.** Should the collector also join the host PID namespace? `supportconfig`'s PID-file check would then compare PIDs from the same namespace. The cleanup above handles our own runs without it.
+1. **Collector packaging.** How do plugin collectors ship (#2421): scripts in a ConfigMap mounted into the Job, or a plugin-provided image per collector?
+2. **`hostPID` for `host-report`.** Should the collector also join the host PID namespace? `supportconfig`'s PID-file check would then compare PIDs from the same namespace. The cleanup above handles our own runs without it.
 
 ## Notes
 
