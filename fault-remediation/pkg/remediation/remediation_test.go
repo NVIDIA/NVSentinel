@@ -1073,7 +1073,7 @@ func TestRequestName_LongNodeName_BoundsTheName(t *testing.T) {
 
 	event := &protos.HealthEvent{NodeName: node, RecommendedAction: protos.RecommendedAction_RESTART_BM}
 	name := func(eventID string) string {
-		got, err := c.RequestName(t.Context(), event, eventID, &common.EquivalenceGroupConfig{})
+		got, err := c.RequestName(t.Context(), "RESTART_BM", event, eventID, &common.EquivalenceGroupConfig{})
 		require.NoError(t, err)
 
 		return got
@@ -1118,7 +1118,7 @@ func TestRequestName_Templates_NeedAMetadataName(t *testing.T) {
 
 			event := &protos.HealthEvent{NodeName: "node-1", RecommendedAction: protos.RecommendedAction_RESTART_BM}
 
-			got, err := c.RequestName(t.Context(), event, "event-1", &common.EquivalenceGroupConfig{})
+			got, err := c.RequestName(t.Context(), action, event, "event-1", &common.EquivalenceGroupConfig{})
 			if tt.wantErr {
 				require.Error(t, err)
 

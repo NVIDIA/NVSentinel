@@ -951,7 +951,7 @@ func (c *FaultRemediationClient) GetConfig() *config.TomlConfig {
 	return &c.remediationConfig
 }
 
-// RequestName returns the name of the maintenance CR for the event and its action. It is the metadata.name of the
+// RequestName returns the name of the maintenance CR for the event and the action actionName. It is the metadata.name of the
 // rendered template, with no trace ID and no span ID. It creates nothing. Kubernetes mode keeps the name in the
 // remediation record and creates the maintenance CR under it (HealthEventData.RequestName). A template that renders no
 // name is an error, because fault-remediation finds each request by its name after a restart (ADR-067). A name that
@@ -962,10 +962,8 @@ func (c *FaultRemediationClient) GetConfig() *config.TomlConfig {
 // name of more than 253 characters gets a hash of the full name in place of its end (see boundName). Each try of the
 // fault then gets the same name. A name that is not a valid object name after that is an error, so dry run fails as
 // live mode does.
-func (c *FaultRemediationClient) RequestName(ctx context.Context, healthEvent *protos.HealthEvent,
+func (c *FaultRemediationClient) RequestName(ctx context.Context, actionName string, healthEvent *protos.HealthEvent,
 	healthEventID string, groupConfig *common.EquivalenceGroupConfig) (string, error) {
-	actionName := model.GetEffectiveActionName(healthEvent)
-
 	resource, tmpl, _, err := c.selectRemediationActionAndTemplate(ctx, actionName, healthEvent.NodeName)
 	if err != nil {
 		return "", fmt.Errorf("error selecting remediation action and template: %w", err)
