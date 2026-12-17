@@ -202,7 +202,7 @@ func (he *HealthEventsAnnotationMap) addEventKeys(
 ) (updated, replaced bool) {
 	for _, key := range keys {
 		existing, exists := he.Events[key]
-		if !exists || !sameAction(existing, event) || !sameFaultEntities(existing, event) {
+		if !exists || !SameAction(existing, event) || !sameFaultEntities(existing, event) {
 			he.Events[key] = event
 			updated = true
 			replaced = replaced || exists
@@ -218,7 +218,7 @@ func (he *HealthEventsAnnotationMap) addEventKeys(
 func (he *HealthEventsAnnotationMap) Holds(event *protos.HealthEvent, newer func(entry *protos.HealthEvent) bool) bool {
 	for _, key := range createEventKeys(event) {
 		entry, ok := he.Events[key]
-		if !ok || (!sameAction(entry, event) && !newer(entry)) {
+		if !ok || (!SameAction(entry, event) && !newer(entry)) {
 			return false
 		}
 	}
@@ -226,9 +226,9 @@ func (he *HealthEventsAnnotationMap) Holds(event *protos.HealthEvent, newer func
 	return true
 }
 
-// sameAction reports whether two events have the same recommended action and the same escalation ladder. A
+// SameAction reports whether two events have the same recommended action and the same escalation ladder. A
 // changed ladder, like a changed action, replaces the stored entry.
-func sameAction(a, b *protos.HealthEvent) bool {
+func SameAction(a, b *protos.HealthEvent) bool {
 	return a.GetRecommendedAction() == b.GetRecommendedAction() &&
 		slices.Equal(a.GetEscalationActions(), b.GetEscalationActions())
 }

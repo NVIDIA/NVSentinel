@@ -108,6 +108,39 @@ func TestValidateCreate_ZeroVersion_Rejects(t *testing.T) {
 	assert.Contains(t, err.Error(), "spec.healthEvent.version is required")
 }
 
+func TestValidateCreate_InvalidLadder_Rejects(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		action  protos.RecommendedAction
+		ladder  []string
+		wantErr string
+	}{
+		{"ladder with another action", protos.RecommendedAction_RESTART_BM, []string{"RESTART_BM"},
+			"escalationActions is set but recommendedAction is RESTART_BM"},
+		{"ladder action without a ladder", protos.RecommendedAction_USE_ESCALATION_LADDER, nil,
+			"escalationActions is empty"},
+		{"entry that is not an action", protos.RecommendedAction_USE_ESCALATION_LADDER, []string{"NONE"},
+			"is NONE, which is not an action"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			v := &MaintenanceRequestValidator{Enabled: true}
+			mr := validMR()
+			mr.Spec.HealthEvent.RecommendedAction = tt.action
+			mr.Spec.HealthEvent.EscalationActions = tt.ladder
+
+			_, err := v.ValidateCreate(context.Background(), mr)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
+}
+
 func TestValidateCreate_IsHealthyTrue_Rejects(t *testing.T) {
 	t.Parallel()
 

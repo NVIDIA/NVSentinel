@@ -117,6 +117,12 @@ func TestViewOf_StoredValues_MapToTheView(t *testing.T) {
 				e.RecommendedAction = protos.RecommendedAction_USE_ESCALATION_LADDER
 				e.EscalationActions = []string{"COMPONENT_RESET", "RESTART_BM"}
 			}},
+		{name: "ladder that a writer of an earlier release kept with another action",
+			edit: func(o *v1alpha1.NodeHealth) {
+				f := firstFault(o)
+				f.RecommendedAction, f.EscalationActions = "RESTART_BM", []string{"COMPONENT_RESET", "RESTART_BM"}
+			},
+			want: func(v *datastore.NodeView) { v.Faults[0].Event.RecommendedAction = protos.RecommendedAction_RESTART_BM }},
 		{name: "empty attributes and overrides that set no flag",
 			edit: func(o *v1alpha1.NodeHealth) {
 				f := firstFault(o)

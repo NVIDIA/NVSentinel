@@ -32,6 +32,7 @@ import (
 
 	"github.com/nvidia/nvsentinel/commons/pkg/distributedlock"
 	"github.com/nvidia/nvsentinel/commons/pkg/managed"
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/lifecycle-manager/api/v1alpha1"
 	"github.com/nvidia/nvsentinel/lifecycle-manager/internal/controller"
@@ -100,16 +101,8 @@ func (v *MaintenanceRequestValidator) ValidateCreate(ctx context.Context,
 
 	he := obj.Spec.HealthEvent
 
-	if he.NodeName == "" {
-		return nil, fmt.Errorf("spec.healthEvent.nodeName is required")
-	}
-
-	if he.IsHealthy {
-		return nil, fmt.Errorf("spec.healthEvent.isHealthy must be false for an opening event")
-	}
-
-	if he.Version == 0 {
-		return nil, fmt.Errorf("spec.healthEvent.version is required")
+	if err := validateOpeningEvent(he); err != nil {
+		return nil, err
 	}
 
 	if err := v.checkNodeExists(ctx, he.NodeName); err != nil {
@@ -125,6 +118,27 @@ func (v *MaintenanceRequestValidator) ValidateCreate(ctx context.Context,
 	}
 
 	return nil, nil
+}
+
+// validateOpeningEvent checks the fields of the health event that a new MaintenanceRequest opens.
+func validateOpeningEvent(he *pb.HealthEvent) error {
+	if he.NodeName == "" {
+		return fmt.Errorf("spec.healthEvent.nodeName is required")
+	}
+
+	if he.IsHealthy {
+		return fmt.Errorf("spec.healthEvent.isHealthy must be false for an opening event")
+	}
+
+	if he.Version == 0 {
+		return fmt.Errorf("spec.healthEvent.version is required")
+	}
+
+	if err := model.ValidateEscalationActions(he); err != nil {
+		return fmt.Errorf("spec.healthEvent: %w", err)
+	}
+
+	return nil
 }
 
 func (v *MaintenanceRequestValidator) ValidateUpdate(_ context.Context,

@@ -366,11 +366,15 @@ func eventOf(
 		IsFatal:                 fault.IsFatal,
 		RecommendedAction:       actionOf(fault.RecommendedAction),
 		CustomRecommendedAction: fault.CustomRecommendedAction,
-		EscalationActions:       slices.Clone(fault.EscalationActions),
 		QuarantineOverrides:     eventOverrides(fault.QuarantineOverrides),
 		DrainOverrides:          eventOverrides(fault.DrainOverrides),
 		GeneratedTimestamp:      timestamppb.New(fault.GeneratedTimestamp.Time),
 		ProcessingStrategy:      protos.ProcessingStrategy_EXECUTE_REMEDIATION,
+	}
+
+	// A writer of an earlier release can change the action of a fault and keep the ladder field it does not know.
+	if event.RecommendedAction == protos.RecommendedAction_USE_ESCALATION_LADDER {
+		event.EscalationActions = slices.Clone(fault.EscalationActions)
 	}
 
 	if fault.ErrorCode != "" {
