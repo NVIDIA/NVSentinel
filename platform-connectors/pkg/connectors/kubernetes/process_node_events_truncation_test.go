@@ -365,3 +365,31 @@ func TestProcessNodeCondition_TruncationSuffixAloneDoesNotHoldConditionTrue(t *t
 		"a suffix-only message must not keep the condition True: %q", condition.Message)
 	assert.Equal(t, NoHealthFailureMsg, condition.Message)
 }
+
+// Every limit, including the ones where the kept entries end exactly where the
+// truncation suffix would start, must produce a message within the limit. Room for
+// the suffix is reserved before entries are kept, so the last entry that fits is
+// dropped rather than the suffix pushing the message past the limit.
+func TestTruncateConditionMessage_StaysWithinEveryLimit(t *testing.T) {
+	base := &K8sConnector{config: K8sConnectorConfig{MaxNodeConditionMessageLength: 1024, CompactedHealthEventMsgLen: 72}}
+
+	codes := []string{"DCGM_FR_FIELD_VIOLATION", "DCGM_FR_NVLINK_DOWN", "DCGM_FR_FABRIC_PROBE_STATE"}
+
+	var messages []string
+
+	for _, code := range codes {
+		for i := range 4 {
+			messages = append(messages, strings.TrimSuffix(
+				base.constructHealthEventMessage(
+					gpuFaultEvent("GpuNvlinkWatch", code, protos.RecommendedAction_RESTART_VM, i, int64(i))), ";"))
+		}
+	}
+
+	for limit := 8; limit <= 1200; limit++ {
+		connector := &K8sConnector{config: K8sConnectorConfig{
+			MaxNodeConditionMessageLength: int64(limit), CompactedHealthEventMsgLen: 72}}
+
+		result := connector.truncateNodeConditionMessage(slices.Clone(messages))
+		require.LessOrEqual(t, len(result), limit, "limit %d: %q", limit, result)
+	}
+}

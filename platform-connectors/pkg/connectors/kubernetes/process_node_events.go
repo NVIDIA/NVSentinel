@@ -1434,6 +1434,30 @@ func compactMessageField(msg string, maxLen int) string {
 	return compactMessagePrefix(identityPrefix, diagnosticText, maxLen) + " " + raPart
 }
 
+// leadingEntriesWithin returns the longest prefix of messages whose ";"-joined
+// length is at most budget.
+func leadingEntriesWithin(messages []string, budget int) []string {
+	kept := make([]string, 0, len(messages))
+	length := 0
+
+	for i, msg := range messages {
+		separator := 0
+		if i > 0 {
+			separator = 1 // ";"
+		}
+
+		if length+separator+len(msg) > budget {
+			break
+		}
+
+		length += separator + len(msg)
+
+		kept = append(kept, msg)
+	}
+
+	return kept
+}
+
 // truncateNodeConditionMessage builds the node condition message while respecting the max node condition
 // message length. It applies three tiers of truncation:
 //  1. If full messages exceed the limit, compact each message's free-text diagnostic field
@@ -1479,24 +1503,7 @@ func (r *K8sConnector) truncateNodeConditionMessage(messages []string) string {
 	// Entries are being dropped, so the truncation suffix follows the trailing ";"
 	// and both need room.
 	budget := maxLen - 1 - len(truncationSuffix)
-
-	kept := make([]string, 0, len(messages))
-	length := 0
-
-	for i, msg := range messages {
-		separator := 0
-		if i > 0 {
-			separator = 1 // ";"
-		}
-
-		if length+separator+len(msg) > budget {
-			break
-		}
-
-		length += separator + len(msg)
-
-		kept = append(kept, msg)
-	}
+	kept := leadingEntriesWithin(messages, budget)
 
 	// Entries are dropped whole. A byte-level cut leaves a fragment carrying no
 	// ErrorCode and no entity token: parseMessages reads it back as an entry,
