@@ -17,6 +17,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -560,8 +561,8 @@ var _ = Describe("NodeValidationReconciler", func() {
 			reconcileNode(ctx, reconciler, a2.Name)
 
 			Expect(reconciler.batches).To(HaveLen(2))
-			Expect(reconciler.batches[rackA].nodes).To(Equal(map[string]bool{a1.Name: true, a2.Name: true}))
-			Expect(reconciler.batches[rackB].nodes).To(Equal(map[string]bool{b1.Name: true}))
+			Expect(batchMembers(reconciler, rackA)).To(ConsistOf(a1.Name, a2.Name))
+			Expect(batchMembers(reconciler, rackB)).To(ConsistOf(b1.Name))
 
 			expireBatches(reconciler)
 			reconcileNode(ctx, reconciler, "flush-trigger")
@@ -592,8 +593,7 @@ var _ = Describe("NodeValidationReconciler", func() {
 			}
 
 			Expect(reconciler.batches).To(HaveLen(3))
-			Expect(reconciler.batches[batchKey{}].nodes).To(Equal(map[string]bool{missing1.Name: true,
-				missing2.Name: true}))
+			Expect(batchMembers(reconciler, batchKey{})).To(ConsistOf(missing1.Name, missing2.Name))
 
 			expireBatches(reconciler)
 			reconcileNode(ctx, reconciler, "flush-trigger")
@@ -608,7 +608,8 @@ var _ = Describe("NodeValidationReconciler", func() {
 			a1, b1, missing := newRackNode("a1-"+suffix, "rack-a"), newRackNode("b1-"+suffix, "rack-b"),
 				newEligibleNode("missing-"+suffix)
 			reconciler := newNodeValidationTestSetup(ctx, nodeValidationTestCase{
-				nodes: []*corev1.Node{a1, b1, missing},
+				config: manualFlushNodeValidationConfig(),
+				nodes:  []*corev1.Node{a1, b1, missing},
 			})
 
 			Expect(reconcileNode(ctx, reconciler, a1.Name).RequeueAfter).To(BeNumerically(">", 0))
@@ -664,7 +665,7 @@ var _ = Describe("NodeValidationReconciler", func() {
 			setNodeLabel(ctx, a2.Name, rackLabel, "rack-b")
 			reconcileNode(ctx, reconciler, a2.Name)
 			Expect(reconciler.batches).To(HaveLen(1))
-			Expect(reconciler.batches[rackA].nodes).To(Equal(map[string]bool{a1.Name: true, a2.Name: true}))
+			Expect(batchMembers(reconciler, rackA)).To(ConsistOf(a1.Name, a2.Name))
 
 			expireBatches(reconciler)
 			reconcileNode(ctx, reconciler, "flush-trigger")
@@ -672,7 +673,7 @@ var _ = Describe("NodeValidationReconciler", func() {
 			Expect(findValidationRequestForNodes(ctx, a1.Name, a2.Name)).NotTo(BeNil())
 		})
 
-		It("requeues every member of a pending batch for the earliest batch deadline", func() {
+		It("requeues every member of a pending batch for the deadline of its own batch", func() {
 			a1, a2, b1 := newRackNode("a1-"+suffix, "rack-a"), newRackNode("a2-"+suffix, "rack-a"),
 				newRackNode("b1-"+suffix, "rack-b")
 			other := newEligibleNode("other-" + suffix)
@@ -684,15 +685,20 @@ var _ = Describe("NodeValidationReconciler", func() {
 
 			reconcileNode(ctx, reconciler, a1.Name)
 			reconcileNode(ctx, reconciler, b1.Name)
+			reconciler.batches[rackB].endTime = reconciler.batches[rackB].endTime.Add(time.Minute)
 			untilA := time.Until(reconciler.batches[rackA].endTime)
 
 			// A watch event can replace the delayed requeue of the first node, so a later member and a repeated
-			// reconcile of the first node must each carry the wakeup for the earliest batch.
-			for _, name := range []string{a2.Name, a1.Name, b1.Name} {
+			// reconcile of the first node must each carry the wakeup for their own batch.
+			for _, name := range []string{a2.Name, a1.Name} {
 				requeue := reconcileNode(ctx, reconciler, name).RequeueAfter
 				Expect(requeue).To(BeNumerically(">", 0), name)
 				Expect(requeue).To(BeNumerically("<=", untilA), name)
 			}
+
+			Expect(reconcileNode(ctx, reconciler, b1.Name).RequeueAfter).To(
+				BeNumerically("~", time.Until(reconciler.batches[rackB].endTime), time.Second),
+				"a node should not wake for the deadline of another group")
 
 			Expect(reconcileNode(ctx, reconciler, other.Name).RequeueAfter).To(BeZero(),
 				"a node that is not in a pending batch does not need a wakeup")
@@ -706,29 +712,16 @@ var _ = Describe("NodeValidationReconciler", func() {
 
 			var failedAt time.Time
 
-			watchClient, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme.Scheme})
-			Expect(err).NotTo(HaveOccurred())
-			interceptedClient := interceptor.NewClient(watchClient, interceptor.Funcs{
-				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-					if vr, ok := obj.(*v1alpha1.ValidationRequest); ok && failRackB &&
-						slices.ContainsFunc(vr.Spec.Nodes, func(n v1alpha1.NodeSpec) bool { return n.Name == b1.Name }) {
-						failedAt = time.Now()
+			reconciler := newCreateFailingReconciler(ctx, func(vr *v1alpha1.ValidationRequest) bool {
+				if !failRackB || !slices.ContainsFunc(vr.Spec.Nodes,
+					func(n v1alpha1.NodeSpec) bool { return n.Name == b1.Name }) {
+					return false
+				}
 
-						return apierrors.NewInternalError(fmt.Errorf("injected create failure"))
-					}
+				failedAt = time.Now()
 
-					return c.Create(ctx, obj, opts...)
-				},
-			})
-
-			reconciler, err := NewNodeValidationReconciler(interceptedClient, interceptedClient, scheme.Scheme,
-				groupedNodeValidationConfig())
-			Expect(err).NotTo(HaveOccurred())
-
-			Expect(interceptedClient.Create(ctx, a1)).To(Succeed())
-			Expect(interceptedClient.Create(ctx, b1)).To(Succeed())
-			Expect(interceptedClient.Create(ctx, c1)).To(Succeed())
-			DeferCleanup(func() { cleanupNodeValidationTest(ctx, []string{a1.Name, b1.Name, c1.Name}) })
+				return true
+			}, a1, b1, c1)
 
 			// Rack B starts first, so its failed flush runs before the flush of rack A.
 			reconcileNode(ctx, reconciler, b1.Name)
@@ -748,26 +741,136 @@ var _ = Describe("NodeValidationReconciler", func() {
 			Expect(reconciler.batches[rackB].retryAt).To(
 				BeTemporally("<=", time.Now().Add(newNodeBatchRetryDelay)))
 
+			failRackB = false
 			reconcileNode(ctx, reconciler, "flush-trigger")
 			Expect(findValidationRequestForNodes(ctx, b1.Name)).To(BeNil(),
 				"the failed batch should not be retried before its retry delay")
 
-			failRackB = false
 			expireBatch(reconciler, rackB)
 			reconcileNode(ctx, reconciler, "flush-trigger")
 			Expect(findValidationRequestForNodes(ctx, b1.Name)).NotTo(BeNil())
 			Expect(pendingNodes(reconciler)).To(Equal(map[string]bool{c1.Name: true}))
+		})
+
+		It("keeps the members of a failed batch until it flushes", func() {
+			b1, b2, b3 := newRackNode("b1-"+suffix, "rack-b"), newRackNode("b2-"+suffix, "rack-b"),
+				newRackNode("b3-"+suffix, "rack-b")
+			fail := true
+			reconciler := newCreateFailingReconciler(ctx, func(*v1alpha1.ValidationRequest) bool { return fail },
+				b1, b2, b3)
+
+			reconcileNode(ctx, reconciler, b1.Name)
+			reconcileNode(ctx, reconciler, b2.Name)
+			expireBatches(reconciler)
+			reconcileNode(ctx, reconciler, "flush-trigger")
+			Expect(reconciler.batches[rackB].frozen()).To(BeTrue())
+
+			requeue := reconcileNode(ctx, reconciler, b3.Name).RequeueAfter
+			Expect(requeue).To(BeNumerically(">", 0), "a late joiner should wake when the failed batch can flush")
+			Expect(requeue).To(BeNumerically("<=", newNodeBatchRetryDelay))
+
+			removeGPULabel(ctx, b2)
+			reconcileNode(ctx, reconciler, b2.Name)
+			Expect(batchMembers(reconciler, rackB)).To(ConsistOf(b1.Name, b2.Name))
+
+			fail = false
+			expireBatch(reconciler, rackB)
+			reconcileNode(ctx, reconciler, b3.Name)
+			Expect(findValidationRequestForNodes(ctx, b1.Name)).NotTo(BeNil(),
+				"the flush should drop the member that became ineligible")
+			Expect(batchMembers(reconciler, rackB)).To(ConsistOf(b3.Name),
+				"the late joiner should join the next batch")
+			Expect(reconciler.batches[rackB].frozen()).To(BeFalse())
+		})
+
+		It("drops a member whose Node was recreated under the same name", func() {
+			a1, a2 := newRackNode("a1-"+suffix, "rack-a"), newRackNode("a2-"+suffix, "rack-a")
+			reconciler := newNodeValidationTestSetup(ctx, nodeValidationTestCase{
+				config: groupedNodeValidationConfig(),
+				nodes:  []*corev1.Node{a1, a2},
+			})
+
+			reconcileNode(ctx, reconciler, a1.Name)
+			reconcileNode(ctx, reconciler, a2.Name)
+
+			recreateNode(ctx, newRackNode(a1.Name, "rack-b"))
+			reconcileNode(ctx, reconciler, a1.Name)
+			Expect(batchMembers(reconciler, rackA)).To(ConsistOf(a2.Name))
+			Expect(batchMembers(reconciler, rackB)).To(ConsistOf(a1.Name),
+				"the new Node should join the batch of its own group")
+
+			// The flush also drops a recreated member that was not reconciled before the batch ended.
+			recreateNode(ctx, newRackNode(a2.Name, "rack-a"))
+			expireBatch(reconciler, rackA)
+			reconcileNode(ctx, reconciler, "flush-trigger")
+			Expect(findValidationRequestForNodes(ctx, a2.Name)).To(BeNil())
+			Expect(reconciler.batches).NotTo(HaveKey(rackA))
 		})
 	})
 })
 
 const rackLabel = "cloud.google.com/gce-topology-subblock"
 
-func groupedNodeValidationConfig() *config.Config {
+// manualFlushNodeValidationConfig uses a long batch period for specs that expire batches by hand, so that a slow run
+// does not expire a batch early.
+func manualFlushNodeValidationConfig() *config.Config {
 	cfg := defaultNodeValidationConfig()
+	cfg.Validation.Spec.NewNodeValidation.BatchPeriodSeconds = 600
+
+	return cfg
+}
+
+func groupedNodeValidationConfig() *config.Config {
+	cfg := manualFlushNodeValidationConfig()
 	cfg.Validation.Spec.NewNodeValidation.GroupByLabel = rackLabel
 
 	return cfg
+}
+
+// newCreateFailingReconciler creates the nodes and returns a grouped reconciler whose ValidationRequest creates fail
+// while shouldFail returns true.
+func newCreateFailingReconciler(ctx context.Context, shouldFail func(*v1alpha1.ValidationRequest) bool,
+	nodes ...*corev1.Node) *NodeValidationReconciler {
+	watchClient, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme.Scheme})
+	Expect(err).NotTo(HaveOccurred())
+	interceptedClient := interceptor.NewClient(watchClient, interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if vr, ok := obj.(*v1alpha1.ValidationRequest); ok && shouldFail(vr) {
+				return apierrors.NewInternalError(fmt.Errorf("injected create failure"))
+			}
+
+			return c.Create(ctx, obj, opts...)
+		},
+	})
+
+	reconciler, err := NewNodeValidationReconciler(interceptedClient, interceptedClient, scheme.Scheme,
+		groupedNodeValidationConfig())
+	Expect(err).NotTo(HaveOccurred())
+
+	names := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		Expect(interceptedClient.Create(ctx, n)).To(Succeed())
+		names = append(names, n.Name)
+	}
+
+	DeferCleanup(func() { cleanupNodeValidationTest(ctx, names) })
+
+	return reconciler
+}
+
+// recreateNode deletes the Node with the name of the given node and creates the given node, which gets a new UID.
+func recreateNode(ctx context.Context, node *corev1.Node) {
+	var old corev1.Node
+	Expect(k8sClient.Get(ctx, types.NamespacedName{Name: node.Name}, &old)).To(Succeed())
+	Expect(k8sClient.Delete(ctx, &old)).To(Succeed())
+	Expect(k8sClient.Create(ctx, node)).To(Succeed())
+	Expect(node.UID).NotTo(Equal(old.UID))
+}
+
+func batchMembers(r *NodeValidationReconciler, key batchKey) []string {
+	Expect(r.batches).To(HaveKey(key))
+
+	return slices.Collect(maps.Keys(r.batches[key].nodes))
 }
 
 func newRackNode(name, rack string) *corev1.Node {

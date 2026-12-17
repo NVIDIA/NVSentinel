@@ -30,6 +30,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -77,10 +78,27 @@ type batchKey struct {
 
 // pendingBatch holds the nodes of one group and the time at which the controller flushes them.
 type pendingBatch struct {
-	nodes   map[string]bool
+	// nodes maps the name of each member to the UID of the Node that joined, so that a Node recreated under the same
+	// name is not mistaken for the member.
+	nodes   map[string]types.UID
 	endTime time.Time
 	// retryAt is the earliest time for the next flush after a failed flush. It is set only if groupByLabel is set.
 	retryAt time.Time
+}
+
+// frozen reports whether a flush of the batch failed. The members of a frozen batch do not change until it flushes,
+// so a retry targets the same nodes as the failed attempt.
+func (b *pendingBatch) frozen() bool {
+	return !b.retryAt.IsZero()
+}
+
+// wakeTime returns the earliest time at which the batch can be flushed.
+func (b *pendingBatch) wakeTime() time.Time {
+	if b.retryAt.After(b.endTime) {
+		return b.retryAt
+	}
+
+	return b.endTime
 }
 
 /*
@@ -147,10 +165,14 @@ and each batch has its own batchPeriodSeconds window and its own ValidationReque
 batch, which never contains a node that has the label. The label is expected to be stable, such as a topology label: a
 node stays in the batch that it joined, even if its label value changes. Everything below applies to each batch
 independently, with these differences in grouped mode:
-- Every reconcile of a node in a pending batch requeues that node for the earliest pending batch deadline. A watch event
+- Every reconcile of a node in a pending batch requeues that node for the deadline of its own batch. A watch event
 can replace the delayed requeue of a node, so each member carries the wakeup, not only the first node.
 - A failed flush of one batch is logged and does not stop the reconcile of the current node, so a failing group does
-not block the enrollment of other groups. The failed batch is retried after newNodeBatchRetryDelay.
+not block the enrollment of other groups. The failed batch is retried after newNodeBatchRetryDelay. Until it flushes,
+its members do not change: an eligible node of that group waits for the flush and then joins the next batch, and a
+member that becomes ineligible or is deleted is dropped by the eligibility check of the flush.
+- A batch member is the Node with the UID that joined. If a Node is recreated under the same name, the old member is
+dropped, and the new Node joins the batch of its own group.
 
 Batch management:
 - The controller tracks the nodes and the end time of each batch as in-memory state and does not persist any pending
@@ -207,11 +229,16 @@ func (r *NodeValidationReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			"retryDelay", newNodeBatchRetryDelay)
 	}
 
-	if _, err := r.reconcileNode(ctx, req); err != nil {
+	result, err := r.reconcileNode(ctx, req)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
 
-	return ctrl.Result{RequeueAfter: r.requeueForPendingBatch(req.Name)}, nil
+	if key, ok := r.pendingBatchOf(req.Name); ok {
+		result.RequeueAfter = r.untilBatchWake(key)
+	}
+
+	return result, nil
 }
 
 func (r *NodeValidationReconciler) reconcileNode(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -235,7 +262,7 @@ func (r *NodeValidationReconciler) reconcileNode(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, nil
 	}
 
-	requeueDurationForBatch := r.addNodeToPendingBatch(ctx, node.Name, r.batchKeyForNode(&node))
+	requeueDurationForBatch := r.addNodeToPendingBatch(ctx, &node, r.batchKeyForNode(&node))
 
 	return ctrl.Result{RequeueAfter: requeueDurationForBatch}, nil
 }
@@ -272,35 +299,17 @@ func (r *NodeValidationReconciler) flushExpiredBatches(ctx context.Context) erro
 	return errors.Join(errs...)
 }
 
-// requeueForPendingBatch returns the requeue duration for the node in grouped mode. If the node is in a pending batch,
-// it is the time until the earliest pending batch can be flushed, and at least newNodeBatchMinRequeue. Otherwise it is
-// zero.
-func (r *NodeValidationReconciler) requeueForPendingBatch(nodeName string) time.Duration {
-	if _, ok := r.pendingBatchOf(nodeName); !ok {
-		return 0
-	}
-
-	var earliest time.Time
-
-	for _, batch := range r.batches {
-		wake := batch.endTime
-		if batch.retryAt.After(wake) {
-			wake = batch.retryAt
-		}
-
-		if earliest.IsZero() || wake.Before(earliest) {
-			earliest = wake
-		}
-	}
-
-	return max(time.Until(earliest), newNodeBatchMinRequeue)
+// untilBatchWake returns the time until the batch of the given group can be flushed, and at least
+// newNodeBatchMinRequeue.
+func (r *NodeValidationReconciler) untilBatchWake(key batchKey) time.Duration {
+	return max(time.Until(r.batches[key].wakeTime()), newNodeBatchMinRequeue)
 }
 
 func (r *NodeValidationReconciler) createValidationRequestForNewNodes(ctx context.Context, key batchKey) error {
 	batch := r.batches[key]
 	candidateNames := slices.Collect(maps.Keys(batch.nodes))
 
-	eligibleNames, err := r.getEligibleNodesInBatch(ctx, candidateNames)
+	eligibleNames, err := r.getEligibleNodesInBatch(ctx, batch.nodes)
 	if err != nil {
 		metrics.NewNodeValidationBatchesTotal.WithLabelValues(metrics.StatusFailure).Inc()
 		return err
@@ -336,16 +345,35 @@ func (r *NodeValidationReconciler) createValidationRequestForNewNodes(ctx contex
 }
 
 // addNodeToPendingBatch adds the node to the batch of its group and starts that batch if it does not exist. A node that
-// is already in a pending batch stays in that batch. It returns the time until the batch ends if this call started the
-// batch, and zero otherwise.
-func (r *NodeValidationReconciler) addNodeToPendingBatch(ctx context.Context, nodeName string,
+// is already in a pending batch stays in that batch. A member with the name of the node but another UID is dropped
+// first. If a batch that the call would change is frozen, the node waits for it to flush. It returns the time until
+// the batch ends if this call started the batch, the time until the frozen batch can be flushed if the node waits, and
+// zero otherwise.
+func (r *NodeValidationReconciler) addNodeToPendingBatch(ctx context.Context, node *corev1.Node,
 	key batchKey) time.Duration {
-	if _, ok := r.pendingBatchOf(nodeName); ok {
-		return 0
+	nodeName := node.Name
+
+	if oldKey, ok := r.pendingBatchOf(nodeName); ok {
+		oldBatch := r.batches[oldKey]
+		if oldBatch.nodes[nodeName] == node.UID {
+			return 0
+		}
+
+		if oldBatch.frozen() {
+			return r.untilBatchWake(oldKey)
+		}
+
+		slog.InfoContext(ctx, "Node was recreated, dropping the old Node from its new-node-validation batch",
+			"node", nodeName, r.groupAttr(oldKey))
+		r.removeNodeFromBatch(ctx, oldKey, nodeName, true)
 	}
 
 	if batch, ok := r.batches[key]; ok {
-		batch.nodes[nodeName] = true
+		if batch.frozen() {
+			return r.untilBatchWake(key)
+		}
+
+		batch.nodes[nodeName] = node.UID
 
 		slog.InfoContext(ctx, "Node added to new-node-validation batch", "node", nodeName,
 			"batchSize", len(batch.nodes), r.groupAttr(key))
@@ -357,7 +385,7 @@ func (r *NodeValidationReconciler) addNodeToPendingBatch(ctx context.Context, no
 		r.batches = make(map[batchKey]*pendingBatch)
 	}
 
-	batch := &pendingBatch{nodes: map[string]bool{nodeName: true}, endTime: r.newBatchEndTime()}
+	batch := &pendingBatch{nodes: map[string]types.UID{nodeName: node.UID}, endTime: r.newBatchEndTime()}
 	r.batches[key] = batch
 
 	slog.InfoContext(ctx, "Started new-node-validation batch", "node", nodeName, "batchEndTime", batch.endTime,
@@ -392,7 +420,7 @@ func (r *NodeValidationReconciler) batchEndTimeInUse(endTime time.Time) bool {
 // pendingBatchOf returns the key of the pending batch that contains the node.
 func (r *NodeValidationReconciler) pendingBatchOf(nodeName string) (batchKey, bool) {
 	for key, batch := range r.batches {
-		if batch.nodes[nodeName] {
+		if _, ok := batch.nodes[nodeName]; ok {
 			return key, true
 		}
 	}
@@ -400,10 +428,12 @@ func (r *NodeValidationReconciler) pendingBatchOf(nodeName string) (batchKey, bo
 	return batchKey{}, false
 }
 
-// removeNodeFromPendingBatch removes the node from any pending batch.
+// removeNodeFromPendingBatch removes the node from any pending batch that is not frozen.
 func (r *NodeValidationReconciler) removeNodeFromPendingBatch(ctx context.Context, nodeName string, isDeleted bool) {
-	for key := range r.batches {
-		r.removeNodeFromBatch(ctx, key, nodeName, isDeleted)
+	for key, batch := range r.batches {
+		if !batch.frozen() {
+			r.removeNodeFromBatch(ctx, key, nodeName, isDeleted)
+		}
 	}
 }
 
@@ -412,7 +442,11 @@ func (r *NodeValidationReconciler) removeNodeFromPendingBatch(ctx context.Contex
 func (r *NodeValidationReconciler) removeNodeFromBatch(ctx context.Context, key batchKey, nodeName string,
 	isDeleted bool) {
 	batch, ok := r.batches[key]
-	if !ok || !batch.nodes[nodeName] {
+	if !ok {
+		return
+	}
+
+	if _, ok := batch.nodes[nodeName]; !ok {
 		return
 	}
 
@@ -476,9 +510,11 @@ func (r *NodeValidationReconciler) isNodeEligibleForBatch(ctx context.Context, n
 	return len(failedCriterion) == 0, nil
 }
 
-func (r *NodeValidationReconciler) getEligibleNodesInBatch(ctx context.Context, names []string) ([]string, error) {
-	sorted := append([]string{}, names...)
-	sort.Strings(sorted)
+// getEligibleNodesInBatch returns the sorted names of the members that are still eligible. A member whose Node was
+// recreated with another UID is not eligible.
+func (r *NodeValidationReconciler) getEligibleNodesInBatch(ctx context.Context,
+	members map[string]types.UID) ([]string, error) {
+	sorted := slices.Sorted(maps.Keys(members))
 
 	var eligible []string
 
@@ -490,6 +526,10 @@ func (r *NodeValidationReconciler) getEligibleNodesInBatch(ctx context.Context, 
 			}
 
 			return nil, fmt.Errorf("get node %q: %w", name, err)
+		}
+
+		if node.UID != members[name] {
+			continue
 		}
 
 		isEligible, err := r.isNodeEligibleForBatch(ctx, &node)

@@ -125,7 +125,7 @@ lifecycle-manager:
       groupByLabel: cloud.google.com/gce-topology-subblock
 ```
 
-With this setting, each rack gets its own ValidationRequest. As a result, the release of the nodes in one rack does not wait for a slow or failed node in a different rack. maxConcurrentGroups applies to each ValidationRequest, so with groupByLabel each group has its own budget.
+With this setting, each rack gets its own ValidationRequest. As a result, the release of the nodes in one rack does not wait for a slow or failed node in a different rack. maxConcurrentGroups applies to each ValidationRequest, so with groupByLabel each label value has its own budget.
 
 Use a label that does not change during the life of a node, such as a topology label. A node stays in the batch that it joined when it became eligible, even if its label value changes later.
 
@@ -327,7 +327,7 @@ status:
 |---|---|---|
 | defaultTests | []string | The default set of tests for a ValidationRequest that does not include tests |
 | readinessCriteria | []CriteriaSpec | A set of CEL expressions. All of them must evaluate to true before a validation test can start on a node. The controller evaluates each entry against an environment that contains the node under validation (`node`) and the ResourceSlices whose `spec.nodeName` is that node (`resourceSlices`). When a criterion reads `resourceSlices`, lifecycle-manager watches ResourceSlices, so a slice published after the last node update still unblocks a pending request. The expressions decide which drivers lifecycle-manager watches. It filters the slice events to the `spec.driver` values that the expressions compare with string literals, as in `s.spec.driver == "gpu.nvidia.com"` or `s.spec.driver in [...]`. A criterion can read `spec.driver` in a different way, or read slices without a test of the driver. Such a criterion turns the filter off, and lifecycle-manager processes the slice events of every driver (it logs this at startup). The filter affects only the events that wake the controller. The `resourceSlices` variable always holds all slices of the node. If you apply a node cordon or taint externally, you can block validation until it is present. To do this, add these properties to readinessCriteria. If the criteria are not met, the node cannot start validation. If the criteria were met first and then reverted, validation fails |
-| maxConcurrentGroups | int | The maximum number of test groups that can run at the same time. Node overlap also limits the groups. Two groups that share a node never run at the same time, whatever this setting is |
+| maxConcurrentGroups | int | The maximum number of test groups in one ValidationRequest that can run at the same time. Node overlap also limits the groups. Two groups that share a node never run at the same time, whatever this setting is |
 | templateMountPath | string | The directory from which the controller resolves the templateFile paths |
 | providers | map[string]ProviderConfig | Test provider settings that apply to all tests of this provider. The key is the name that tests[].provider references (see below) |
 | tests | map[string]TestConfig | The set of supported tests that clients can request in ValidationRequests. The key is the test name (see below) |
