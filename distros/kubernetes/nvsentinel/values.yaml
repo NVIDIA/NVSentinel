@@ -740,6 +740,7 @@ platformConnector:
       #     recommendedAction: "CUSTOM"
       #     customRecommendedAction: "hardware-repair"
       # A rule can set an escalation ladder: the actions to try, in order, from the first tier.
+      # fault-remediation acts on the first entry only.
       # Set both fields:
       # - name: "nvlink-reset-then-reboot"
       #   when: 'event.checkName == "GpuNvlinkWatch" && event.isFatal == true'

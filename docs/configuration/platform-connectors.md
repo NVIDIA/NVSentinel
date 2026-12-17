@@ -197,7 +197,7 @@ Array of override rules that the transformer evaluates in order (the first match
 
 To send a fault to a custom remediation action, set `recommendedAction: "CUSTOM"` and set `customRecommendedAction` to the action name. Each of the two needs the other: platform-connectors does not start if a rule sets only one of them, or sets an empty name. An override to a built-in action clears the `customRecommendedAction` of the health event.
 
-To set an escalation ladder, set `recommendedAction: "USE_ESCALATION_LADDER"` and set `escalationActions` to the actions to try, in order, from the first tier. Each of the two needs the other, as for a custom action. An override to any other action clears the `escalationActions` of the health event.
+To set an escalation ladder, set `recommendedAction: "USE_ESCALATION_LADDER"` and set `escalationActions` to the actions to try, in order, from the first tier. Each of the two needs the other, as for a custom action. An override to any other action clears the `escalationActions` of the health event. fault-remediation acts on the first entry only.
 
 ### CEL Expression Context
 
