@@ -158,8 +158,7 @@ func TestSessionQueries_RendersForPostgreSQL(t *testing.T) {
 	start := time.Date(2026, 12, 7, 15, 0, 0, 0, time.UTC)
 
 	boundarySQL, boundaryArgs := sessionBoundaryQuery("node-a").ToSQL()
-	require.Contains(t, boundarySQL,
-		"COALESCE(document->'healthevent'->>'nodename', document->'healthevent'->>'nodeName') = $1")
+	require.Contains(t, boundarySQL, "node_name = $1")
 	require.Contains(t, boundarySQL,
 		"COALESCE(document->'healtheventstatus'->>'nodequarantined', "+
 			"document->'healtheventstatus'->>'nodeQuarantined') IN ($2, $3, $4)")
@@ -168,8 +167,7 @@ func TestSessionQueries_RendersForPostgreSQL(t *testing.T) {
 
 	eventsSQL, eventsArgs := sessionEventsQuery("node-a", start).ToSQL()
 	require.Contains(t, eventsSQL, "created_at >= $2")
-	require.Contains(t, eventsSQL,
-		"COALESCE(document->'healthevent'->>'nodename', document->'healthevent'->>'nodeName') = $1")
+	require.Contains(t, eventsSQL, "node_name = $1")
 	require.Contains(t, eventsSQL,
 		"COALESCE(document->'healtheventstatus'->>'nodequarantined', "+
 			"document->'healtheventstatus'->>'nodeQuarantined') IN ($3, $4)")
@@ -177,6 +175,7 @@ func TestSessionQueries_RendersForPostgreSQL(t *testing.T) {
 
 	afterEndSQL, afterEndArgs := eventsAfterEndQuery("node-a", &datastore.HealthEventWithStatus{CreatedAt: start}).ToSQL()
 	require.Contains(t, afterEndSQL, "created_at > $2")
+	require.Contains(t, afterEndSQL, "node_name = $1")
 	require.Contains(t, afterEndSQL,
 		"COALESCE(document->'healtheventstatus'->>'nodequarantined', "+
 			"document->'healtheventstatus'->>'nodeQuarantined') IN ($3, $4)")
@@ -184,6 +183,7 @@ func TestSessionQueries_RendersForPostgreSQL(t *testing.T) {
 
 	noEndSQL, noEndArgs := eventsAfterEndQuery("node-a", nil).ToSQL()
 	require.NotContains(t, noEndSQL, "created_at")
+	require.Contains(t, noEndSQL, "node_name = $1")
 	require.Contains(t, noEndSQL,
 		"COALESCE(document->'healtheventstatus'->>'nodequarantined', "+
 			"document->'healtheventstatus'->>'nodeQuarantined') IN ($2, $3)")
@@ -709,7 +709,7 @@ func eventMatchesMongo(event storedEvent, filter map[string]any) (bool, error) {
 
 func storedField(event storedEvent, field string) any {
 	switch field {
-	case fieldNodeName:
+	case "healthevent.nodename":
 		return event.node
 	case fieldNodeQuarantined:
 		return string(event.status)
@@ -768,7 +768,7 @@ func matchingPostgres(events []storedEvent, builder datastore.QueryBuilder) ([]s
 	}
 
 	node, ok := args[0].(string)
-	if !ok || !strings.Contains(sql, "nodename") ||
+	if !ok || !strings.Contains(sql, "node_name = $1") ||
 		!strings.Contains(sql, "nodequarantined") || !strings.Contains(sql, " IN ") {
 		return nil, fmt.Errorf("unexpected session query SQL: %s", sql)
 	}
