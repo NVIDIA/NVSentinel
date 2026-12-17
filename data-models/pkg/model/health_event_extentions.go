@@ -92,6 +92,17 @@ func GetEffectiveActionName(he *protos.HealthEvent) string {
 	return action.String()
 }
 
+// GetEffectiveCustomAction returns the customRecommendedAction of the event's action. For an escalation ladder whose
+// first tier is a custom action, it is the name of that action. Otherwise it is customRecommendedAction as sent.
+func GetEffectiveCustomAction(he *protos.HealthEvent) string {
+	if he.GetRecommendedAction() == protos.RecommendedAction_USE_ESCALATION_LADDER &&
+		GetEffectiveAction(he) == protos.RecommendedAction_CUSTOM {
+		return GetEffectiveActionName(he)
+	}
+
+	return he.GetCustomRecommendedAction()
+}
+
 // GetEffectiveAction returns the action of the event as a RecommendedAction. For USE_ESCALATION_LADDER, it
 // is the first entry of escalationActions: its RecommendedAction value, or CUSTOM for the name of a custom
 // action. An event with USE_ESCALATION_LADDER and no entries keeps USE_ESCALATION_LADDER, which no component

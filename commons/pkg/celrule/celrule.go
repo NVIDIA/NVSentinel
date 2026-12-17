@@ -111,12 +111,8 @@ func bindFirstTier(obj map[string]any, event *protos.HealthEvent) {
 		return
 	}
 
-	action := model.GetEffectiveAction(event)
-	obj["recommendedAction"] = float64(action)
-
-	if action == protos.RecommendedAction_CUSTOM {
-		obj["customRecommendedAction"] = model.GetEffectiveActionName(event)
-	}
+	obj["recommendedAction"] = float64(model.GetEffectiveAction(event))
+	obj["customRecommendedAction"] = model.GetEffectiveCustomAction(event)
 }
 
 // NewNodeRule compiles a Node rule.

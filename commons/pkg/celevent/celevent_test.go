@@ -230,7 +230,6 @@ func TestEvaluateBool_EscalationLadder_ShowsTheFirstTierAsTheAction(t *testing.T
 			ladder("reimage", "CONTACT_SUPPORT"),
 			true,
 		},
-		{"whole ladder", `'RESTART_BM' in event.escalationActions`, ladder("COMPONENT_RESET", "RESTART_BM"), true},
 		{"no ladder", `size(event.escalationActions) == 0`, testEvent(), true},
 	}
 

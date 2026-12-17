@@ -122,15 +122,6 @@ func (f *Filter) Matches(event *pb.HealthEvent) (bool, error) {
 // For an escalation ladder, recommendedAction and customRecommendedAction show the first tier, as every component
 // that reads the action does, and escalationActions holds the whole ladder.
 func BuildEventMap(event *pb.HealthEvent) map[string]any {
-	action := model.GetEffectiveAction(event)
-
-	customAction := event.GetCustomRecommendedAction()
-
-	isLadder := event.GetRecommendedAction() == pb.RecommendedAction_USE_ESCALATION_LADDER
-	if isLadder && action == pb.RecommendedAction_CUSTOM {
-		customAction = model.GetEffectiveActionName(event)
-	}
-
 	return map[string]any{
 		"agent":             event.GetAgent(),
 		"checkName":         event.GetCheckName(),
@@ -138,13 +129,13 @@ func BuildEventMap(event *pb.HealthEvent) map[string]any {
 		"errorCode":         slices.Clone(event.GetErrorCode()),
 		"isFatal":           event.GetIsFatal(),
 		"isHealthy":         event.GetIsHealthy(),
-		"recommendedAction": action.String(),
+		"recommendedAction": model.GetEffectiveAction(event).String(),
 		"nodeName":          event.GetNodeName(),
 		"metadata":          maps.Clone(event.GetMetadata()),
 		"message":           event.GetMessage(),
 		// Bound as sent. Ingress does not clear it for a built-in action, so match it
 		// together with recommendedAction == 'CUSTOM'.
-		"customRecommendedAction": customAction,
+		"customRecommendedAction": model.GetEffectiveCustomAction(event),
 		"escalationActions":       slices.Clone(event.GetEscalationActions()),
 		"generatedTimestamp":      event.GetGeneratedTimestamp().AsTime(),
 		"processingStrategy":      event.GetProcessingStrategy().String(),

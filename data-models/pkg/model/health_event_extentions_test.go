@@ -26,6 +26,7 @@ func TestGetEffectiveAction(t *testing.T) {
 		event      *protos.HealthEvent
 		wantAction protos.RecommendedAction
 		wantName   string
+		wantCustom string
 	}{
 		{
 			name:       "built-in action",
@@ -47,6 +48,7 @@ func TestGetEffectiveAction(t *testing.T) {
 			},
 			wantAction: protos.RecommendedAction_CUSTOM,
 			wantName:   "drain-and-reimage",
+			wantCustom: "drain-and-reimage",
 		},
 		{
 			name: "ladder with a built-in first tier",
@@ -65,6 +67,7 @@ func TestGetEffectiveAction(t *testing.T) {
 			},
 			wantAction: protos.RecommendedAction_CUSTOM,
 			wantName:   "drain-and-reimage",
+			wantCustom: "drain-and-reimage",
 		},
 		{
 			name:       "ladder with no entries",
@@ -97,6 +100,10 @@ func TestGetEffectiveAction(t *testing.T) {
 
 			if got := GetEffectiveActionName(tt.event); got != tt.wantName {
 				t.Errorf("GetEffectiveActionName() = %q, want %q", got, tt.wantName)
+			}
+
+			if got := GetEffectiveCustomAction(tt.event); got != tt.wantCustom {
+				t.Errorf("GetEffectiveCustomAction() = %q, want %q", got, tt.wantCustom)
 			}
 		})
 	}

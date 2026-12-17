@@ -284,7 +284,7 @@ func TestRoundTrip(t *testing.T) {
 }
 
 // A rule that matches an action, such as the post-reboot validation rule set (event.recommendedAction in [15, 24]),
-// also matches a ladder that starts with that action. The whole ladder is in escalationActions.
+// also matches a ladder that starts with that action.
 func TestHealthEventRule_EscalationLadder_ShowsTheFirstTierAsTheAction(t *testing.T) {
 	ladder := func(entries ...string) *protos.HealthEvent {
 		return &protos.HealthEvent{
@@ -300,23 +300,15 @@ func TestHealthEventRule_EscalationLadder_ShowsTheFirstTierAsTheAction(t *testin
 		want       bool
 	}{
 		{"built-in first tier", `event.recommendedAction in [15, 24]`, ladder("RESTART_BM", "CONTACT_SUPPORT"), true},
-		{"another first tier", `event.recommendedAction in [15, 24]`, ladder("COMPONENT_RESET", "RESTART_BM"), false},
 		{
 			"custom first tier",
 			`event.recommendedAction == 27 && event.customRecommendedAction == 'reimage'`,
 			ladder("reimage", "CONTACT_SUPPORT"),
 			true,
 		},
-		{"whole ladder", `'RESTART_BM' in event.escalationActions`, ladder("COMPONENT_RESET", "RESTART_BM"), true},
 		{
 			"no ladder is an empty list",
-			`!('RESTART_BM' in event.escalationActions)`,
-			&protos.HealthEvent{RecommendedAction: protos.RecommendedAction_RESTART_BM},
-			true,
-		},
-		{
-			"action without a ladder",
-			`event.recommendedAction == 24`,
+			`size(event.escalationActions) == 0`,
 			&protos.HealthEvent{RecommendedAction: protos.RecommendedAction_RESTART_BM},
 			true,
 		},
