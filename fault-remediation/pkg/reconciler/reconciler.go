@@ -310,11 +310,11 @@ func (r *FaultRemediationReconciler) trySkipFinishedEvent(
 func (r *FaultRemediationReconciler) handleUnsupportedAction(ctx context.Context,
 	healthEventWithStatus model.HealthEventWithStatus,
 	recordID string,
+	actionName string,
 ) error {
 	nodeName := healthEventWithStatus.HealthEvent.NodeName
 	span := tracing.SpanFromContext(ctx)
 
-	actionName := model.GetEffectiveActionName(healthEventWithStatus.HealthEvent)
 	slog.Info("Unsupported recommended action for node",
 		"action", actionName,
 		"node", nodeName)
@@ -461,6 +461,7 @@ func (r *FaultRemediationReconciler) performRemediation(ctx context.Context,
 		ID:                    healthEventWithStatus.ID,
 		HealthEventWithStatus: healthEventWithStatus.HealthEventWithStatus,
 		RequestName:           healthEventWithStatus.RequestName,
+		Action:                healthEventWithStatus.ActionName(),
 	}
 
 	remediationLabelValue := statemanager.RemediationSucceededLabelValue
@@ -888,7 +889,8 @@ func (r *FaultRemediationReconciler) activeEventForcesRemediationFailed(
 		return false, nil
 	}
 
-	groupConfig, supported := r.partialRecoveryGroupConfig(activeEvent)
+	groupConfig, supported := r.partialRecoveryGroupConfig(activeEvent,
+		events.SelectedAction(activeEvent, recordedAction(status)))
 	if !supported {
 		return true, nil
 	}
@@ -915,20 +917,30 @@ func (r *FaultRemediationReconciler) activeEventForcesRemediationFailed(
 	return false, nil
 }
 
+// recordedAction returns the action of the recorded remediation decision of the event, or "" for none.
+func recordedAction(status *datastore.HealthEventStatus) string {
+	if status == nil || status.RemediationDecision == nil {
+		return ""
+	}
+
+	return status.RemediationDecision.Action
+}
+
 // stoppedByRuleSet reports whether the recorded remediation decision of the event is a stop.
 func stoppedByRuleSet(status *datastore.HealthEventStatus) bool {
 	return status != nil && status.RemediationDecision != nil && status.RemediationDecision.Stopped
 }
 
-// partialRecoveryGroupConfig returns the event's remediation group config and whether the action
+// partialRecoveryGroupConfig returns the remediation group config of actionName and whether the action
 // is supported. A nil config with a non-NONE action means the action is unsupported. An event
 // without its scoped entity is supported with a nil config: handleRemediationEvent retries it
 // rather than failing it, so it must not force the remediation-failed label either.
 func (r *FaultRemediationReconciler) partialRecoveryGroupConfig(
 	healthEvent *protos.HealthEvent,
+	actionName string,
 ) (*common.EquivalenceGroupConfig, bool) {
-	groupConfig, lookupErr := common.GetGroupConfigForEvent(
-		r.Config.RemediationClient.GetConfig().RemediationActions, healthEvent)
+	groupConfig, lookupErr := common.GetGroupConfigForAction(
+		r.Config.RemediationClient.GetConfig().RemediationActions, actionName, healthEvent)
 	if errors.Is(lookupErr, eventutil.ErrNoImpactedEntity) {
 		return nil, true
 	}
@@ -1251,8 +1263,11 @@ func (r *FaultRemediationReconciler) handleRemediationEvent(
 		return res, err
 	}
 
-	// The checks above do not read the event's action. Everything below does, starting with
+	// The checks above do not read the event's action. Everything below reads the selected action, starting with
 	// the equivalence group.
+	healthEventWithStatus.Action = events.SelectedAction(healthEvent,
+		healthEventWithStatus.HealthEventStatus.GetRemediationDecision().GetAction())
+
 	groupConfig, res, err, done := r.groupConfigOrSkip(ctx, healthEventWithStatus, eventWithToken, watcherInstance,
 		healthEventStore, nodeName)
 	if done {
@@ -1387,8 +1402,8 @@ func recordCRStatusCheckError(ctx context.Context, span oteltrace.Span, nodeName
 func (r *FaultRemediationReconciler) groupConfigForEvent(ctx context.Context,
 	healthEventWithStatus *events.HealthEventDoc,
 ) (*common.EquivalenceGroupConfig, error) {
-	groupConfig, err := common.GetGroupConfigForEvent(r.Config.RemediationClient.GetConfig().RemediationActions,
-		healthEventWithStatus.HealthEvent)
+	groupConfig, err := common.GetGroupConfigForAction(r.Config.RemediationClient.GetConfig().RemediationActions,
+		healthEventWithStatus.ActionName(), healthEventWithStatus.HealthEvent)
 	if errors.Is(err, eventutil.ErrNoImpactedEntity) {
 		return nil, err
 	}
@@ -1473,7 +1488,7 @@ func (r *FaultRemediationReconciler) trySkipUnsupportedAction(
 	}
 
 	if err := r.handleUnsupportedAction(ctx, healthEventWithStatus.HealthEventWithStatus,
-		healthEventWithStatus.ID); err != nil {
+		healthEventWithStatus.ID, healthEventWithStatus.ActionName()); err != nil {
 		return ctrl.Result{}, err, true
 	}
 
@@ -1830,8 +1845,10 @@ func (r *FaultRemediationReconciler) closeStaleEquivalentEventBatch(
 			continue
 		}
 
-		groupConfig, err := common.GetGroupConfigForEvent(
+		groupConfig, err := common.GetGroupConfigForAction(
 			r.Config.RemediationClient.GetConfig().RemediationActions,
+			events.SelectedAction(parsedEvent.HealthEvent,
+				parsedEvent.HealthEventStatus.GetRemediationDecision().GetAction()),
 			parsedEvent.HealthEvent,
 		)
 		if err != nil || groupConfig == nil || !groupConfigMatchesAny(groupConfig, coveredGroups) {
@@ -2207,7 +2224,7 @@ func (r *FaultRemediationReconciler) updateNodeRemediatedStatus(
 
 // recordRemediationDecision records the entry of maintenance.actions that fault-remediation
 // uses for the event, before the existing CR check, the log collector and the CR. With no stop,
-// the entry is the recommended action of the event.
+// the entry is the selected action of the event.
 func (r *FaultRemediationReconciler) recordRemediationDecision(
 	ctx context.Context,
 	healthEventStore datastore.HealthEventStore,
@@ -2215,7 +2232,7 @@ func (r *FaultRemediationReconciler) recordRemediationDecision(
 	healthEventWithStatus *events.HealthEventDoc,
 ) error {
 	return r.storeRemediationDecision(ctx, healthEventStore, eventWithToken, healthEventWithStatus,
-		&protos.RemediationDecision{Action: model.GetEffectiveActionName(healthEventWithStatus.HealthEvent)})
+		&protos.RemediationDecision{Action: healthEventWithStatus.ActionName()})
 }
 
 // storeRemediationDecision writes decision to the status of the event: an action, or a stop.

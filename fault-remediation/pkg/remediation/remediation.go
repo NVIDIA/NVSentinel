@@ -168,7 +168,10 @@ func (c *FaultRemediationClient) CreateMaintenanceResource(ctx context.Context, 
 		return crName, nil
 	}
 
-	recommendedActionName := model.GetEffectiveActionName(healthEvent)
+	recommendedActionName := healthEventData.Action
+	if recommendedActionName == "" {
+		recommendedActionName = model.GetEffectiveActionName(healthEvent)
+	}
 
 	maintenanceResource, selectedTemplate, actionKey, err :=
 		c.selectRemediationActionAndTemplate(ctx, recommendedActionName, healthEvent.NodeName)
@@ -833,21 +836,19 @@ func (c *FaultRemediationClient) GetConfig() *config.TomlConfig {
 	return &c.remediationConfig
 }
 
-// RequestName returns the name of the maintenance CR for the event and its action. It is the metadata.name of the
-// rendered template, with no trace ID and no span ID. It creates nothing. Kubernetes mode keeps the name in the
-// remediation record and creates the maintenance CR under it (HealthEventData.RequestName). A template that renders no
-// name is an error, because fault-remediation finds each request by its name after a restart (ADR-067). A name that
-// changes with the trace ID or the span ID is also an error. With no IDs, such a name is not the name of one fault: it
-// can be the same for each fault of the node, or not a valid name.
+// RequestName returns the name of the maintenance CR for the event and the action actionName. It is the
+// metadata.name of the rendered template, with no trace ID and no span ID. It creates nothing. Kubernetes mode keeps
+// the name in the remediation record and creates the maintenance CR under it (HealthEventData.RequestName). A template
+// that renders no name is an error, because fault-remediation finds each request by its name after a restart
+// (ADR-067). A name that changes with the trace ID or the span ID is also an error. With no IDs, such a name is not the
+// name of one fault: it can be the same for each fault of the node, or not a valid name.
 //
 // The API server refuses an object name of more than 253 characters, and the event ID of Kubernetes mode is long. So a
 // name of more than 253 characters gets a hash of the full name in place of its end (see boundName). Each try of the
 // fault then gets the same name. A name that is not a valid object name after that is an error, so dry run fails as
 // live mode does.
-func (c *FaultRemediationClient) RequestName(ctx context.Context, healthEvent *protos.HealthEvent,
+func (c *FaultRemediationClient) RequestName(ctx context.Context, actionName string, healthEvent *protos.HealthEvent,
 	healthEventID string, groupConfig *common.EquivalenceGroupConfig) (string, error) {
-	actionName := model.GetEffectiveActionName(healthEvent)
-
 	resource, tmpl, _, err := c.selectRemediationActionAndTemplate(ctx, actionName, healthEvent.NodeName)
 	if err != nil {
 		return "", fmt.Errorf("error selecting remediation action and template: %w", err)
