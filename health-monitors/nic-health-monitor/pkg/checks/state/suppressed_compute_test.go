@@ -273,7 +273,7 @@ func TestState_SuppressedPort_TransientPCIReadFailure_DoesNotBlockUnrelatedCard(
 func TestState_CardAnomaly_TransientPCIReadFailure_RecoversUnderFirstKey(t *testing.T) {
 	for _, layer := range bothLayers {
 		t.Run(layer, func(t *testing.T) {
-			// mlx5_2's card is keyed by its device name while its PCI read
+			// mlx5_2's card is keyed "pci-unknown/mlx5_2" while its PCI read
 			// fails. The key must not change when the read recovers: the
 			// card-anomaly latch holds absent cards, so a FATAL latched under
 			// the old key would never clear.
@@ -289,11 +289,11 @@ func TestState_CardAnomaly_TransientPCIReadFailure_RecoversUnderFirstKey(t *test
 
 			node.ib["mlx5_2"].ports[1] = downPort(layer)
 			runPoll(t, check)
-			require.Equal(t, map[string]bool{"mlx5_2": true}, cardAnomalyLatch(t, check))
+			require.Equal(t, map[string]bool{"pci-unknown/mlx5_2": true}, cardAnomalyLatch(t, check))
 
 			node.ib["mlx5_2"].pciUnreadable = false
 			assert.Empty(t, runPoll(t, check), "a recovered PCI read must not report the card again")
-			assert.Equal(t, map[string]bool{"mlx5_2": true}, cardAnomalyLatch(t, check))
+			assert.Equal(t, map[string]bool{"pci-unknown/mlx5_2": true}, cardAnomalyLatch(t, check))
 
 			node.ib["mlx5_2"].ports[1] = upPort(layer)
 			runPoll(t, check)

@@ -29,7 +29,7 @@ Platform Connectors usually runs as a DaemonSet in the cluster. It works as foll
    - **Metadata Augmentor**: Adds node metadata to health events (cloud provider, labels, topology)
    - **Override Transformer**: Applies CEL-based rules to change the properties of health events
 4. Runs deduplication as a transformer:
-   - **Deduplicator**: Marks repeated health events with the same node, check, impacted entities, error code, and health state as `STORE_AND_ANALYSE`
+   - **Deduplicator**: Marks repeated health events with the same node, check, impacted entities, error code, processing strategy, health state, and recommended action as `STORE_AND_ANALYSE`
 5. Queues the health events in ring buffers for parallel processing
 6. Processes the health events through multiple connectors:
    - **Store Connector**: Persists health events to the datastore
@@ -66,6 +66,7 @@ platformConnector:
     includeChecks:
       - SysLogsXIDError
       - SysLogsSXIDError
+      - NVHVXIDError
   
   # Transformer configurations
   transformers:
@@ -137,7 +138,7 @@ Platform Connectors processes health events through a configurable transformer p
 
 ### Event Deduplication
 
-Platform Connectors marks repeated health events for the configured checks as `STORE_AND_ANALYSE` within a configurable burst window. It does this before it sends the health events to the connectors. The deduplication key uses `nodeName`, `checkName`, sorted `entitiesImpacted`, sorted `errorCode`, `processingStrategy`, and `isHealthy`. Health events that differ only in their message do not create distinct faults.
+Platform Connectors marks repeated health events for the configured checks as `STORE_AND_ANALYSE` within a configurable burst window. It does this before it sends the health events to the connectors. The deduplication key uses `nodeName`, `checkName`, sorted `entitiesImpacted`, sorted `errorCode`, `processingStrategy`, `isHealthy`, and `recommendedAction` (plus `customRecommendedAction` when the action is `CUSTOM`). Health events that differ only in their message do not create distinct faults.
 
 The deduplicator uses `STORE_AND_ANALYSE`, not `STORE_ONLY`, on purpose. With `STORE_AND_ANALYSE`, health-events-analyzer still ingests the deduplicated health events for rule evaluation. As a result, repeated occurrences can together trigger a correlation rule that emits a new `EXECUTE_REMEDIATION` derived health event. With `STORE_ONLY`, health-events-analyzer does not get these health events at all.
 
@@ -248,6 +249,7 @@ platformConnector:
     includeChecks:
       - SysLogsXIDError
       - SysLogsSXIDError
+      - NVHVXIDError
 ```
 
 ### Error Handling

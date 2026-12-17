@@ -44,6 +44,12 @@ const (
 	CategoryXid = "xid"
 	// StateMonitor is the operational state of a result that needs no action.
 	StateMonitor = "monitor"
+	// SkipReasonArchUnsupported is NVHV's SkipReason enum name when a check
+	// does not apply to the node's GPU architecture.
+	SkipReasonArchUnsupported = "SIGNAL_UNAVAILABLE_ARCHITECTURE"
+	// SkipReasonCheckDisabled is NVHV's SkipReason enum name when a check is
+	// explicitly disabled in configuration or experimental and not enabled.
+	SkipReasonCheckDisabled = "CHECK_DISABLED"
 )
 
 // Request is what the monitor asks of NVHV for one call.
@@ -57,6 +63,7 @@ type Request struct {
 type Verdict struct {
 	SchemaVersion string
 	Results       []Result
+	Skipped       []Result
 }
 
 // Result is one check's result in a verdict.
@@ -66,6 +73,7 @@ type Result struct {
 	// Category is the name of NVHV's category enum value, such as "xid" or "gpu".
 	Category         string
 	Skipped          bool
+	SkipReason       string
 	Messages         []string
 	AffectedEntities []string
 	// OperationalState is "ready", "monitor" or "drain".
@@ -73,6 +81,9 @@ type Result struct {
 	RemediationActions []string
 	// ObservedStrings holds the observed values that are strings, by name.
 	ObservedStrings map[string]string
+	// DCGMUnknownCodes holds a DCGM catch-all check's observed
+	// dcgm_unknown_codes map (DCGM error code number -> DCGM health result).
+	DCGMUnknownCodes map[int64]int64
 	// XidEvents is an Xid result's observed "events", one per distinct line.
 	XidEvents []XidEvent
 	// XidEventsErr is set when the observed "events" value could not be read.
