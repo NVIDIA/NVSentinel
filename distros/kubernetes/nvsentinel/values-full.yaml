@@ -423,6 +423,7 @@ platformConnector:
     includeChecks:
       - SysLogsXIDError
       - SysLogsSXIDError
+      - NVHVXIDError
 
   # Health event transformers pipeline
   # Transformers process health events before storage and propagation
@@ -639,9 +640,12 @@ fault-quarantine:
   # Also used for uncordon tracking
   labelPrefix: "k8saas.nvidia.com/"
 
-  # Label selector (key=value) identifying GPU nodes. Override when the cluster uses a
-  # non-standard label key or a value other than "true".
-  gpuNodeLabel: "nvidia.com/gpu.present=true"
+  # Label (key=value) that selects the nodes the circuit breaker counts. Required.
+  managedNodeLabel: "nvidia.com/gpu.present=true"
+
+  # Deprecated: use managedNodeLabel. If you change managedNodeLabel from its default,
+  # managedNodeLabel is used and this key is ignored.
+  gpuNodeLabel: ""
 
   # Circuit breaker prevents quarantining too many GPU nodes at once
   # If the threshold is exceeded, new quarantines are blocked
@@ -675,7 +679,11 @@ fault-quarantine:
     # percentage and maxNodes pair above. Prefer it when the blast radius you care about is
     # a share of the fleet rather than a number of machines, since an absolute count
     # silently changes meaning when the fleet is resized.
-    maxCordonedPercentage: 0
+    #
+    # Unset by default: 0 (off) with a database, and 10 in Kubernetes mode (global.datastore.provider "kubernetes").
+    # In Kubernetes mode, a limit that this percentage gives is at least 2 nodes. A value that you set, 0 included,
+    # applies in every mode.
+    # maxCordonedPercentage: 0
     # Cooldown period after circuit breaker trips
     # Circuit breaker waits this long before attempting to close again
     # Even if node count drops below threshold during cooldown, it stays open
@@ -1348,16 +1356,29 @@ nvhv-health-monitor:
   # answers, before NVHV<KIND>CollectionFailure is sent
   collectionFailureThreshold: 5m
 
-  # STORE_ONLY (default) records the events; EXECUTE_REMEDIATION lets NVSentinel
-  # act on them. Faults get no healthy event, so with EXECUTE_REMEDIATION a
-  # cordoned node stays cordoned until something else uncordons it.
+  # How NVSentinel handles this monitor's events. Xid events use
+  # xid.processingStrategy instead when it is set.
+  # - STORE_ONLY (default): only records them.
+  # - EXECUTE_REMEDIATION: acts on them, for example cordons the node.
   processingStrategy: STORE_ONLY
+
+  xid:
+    # Sends the Xid errors that NVHV finds as NVHVXIDError events. A GPU reset, a
+    # reboot, or Xid 154 going back to None clears the fault.
+    # When on, the monitor runs as root to read the host journal. It also reads
+    # the GPU metadata file (global.metadataPath).
+    # Needs the metadata collector and an NVHV version with Xid support.
+    enabled: false
+    # What NVSentinel does with Xid events. "" (default) uses processingStrategy.
+    # Changing it to STORE_ONLY does not clear faults that are already raised.
+    processingStrategy: ""
 
   # Where health events go: socket or deployment. See docs/configuration/platform-connectors.md.
   publishTo: socket
 
-  # Host directory of the state file: the Xid window position and the raised
-  # outage events, so a restarted monitor continues from them
+  # Host directory where the monitor saves its progress (how far it has read Xid
+  # errors, and which outage events it has raised), so a restart continues from
+  # there.
   stateHostPath: /var/lib/nvsentinel/nvhv-health-monitor
 
   logLevel: info

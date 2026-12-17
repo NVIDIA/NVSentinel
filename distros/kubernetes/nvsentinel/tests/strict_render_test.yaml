@@ -76,3 +76,16 @@ tests:
       global.dcgm.mode: embedded-mode
     asserts:
       - notFailedTemplate: {}
+
+  - it: renders Kubernetes mode
+    set:
+      global.datastore.provider: kubernetes
+      global.k8sdatastoreCrds.enabled: true
+      global.faultQuarantine.enabled: true
+      global.nodeDrainer.enabled: true
+      global.faultRemediation.enabled: true
+      global.janitor.enabled: true
+      global.lifecycleManager.enabled: true
+      platformConnector.deployment.enabled: true
+    asserts:
+      - notFailedTemplate: {}

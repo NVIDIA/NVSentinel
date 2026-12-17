@@ -240,8 +240,8 @@ func scenarioLaunch(t *testing.T, s *nodeStoreScenario, opts nodeStoreOptions) *
 	rules := opts.TomlConfig
 	rules.RuleSets = append(slices.Clip(rules.RuleSets), scenarioControlRuleSet)
 
-	nodeInformer, err := informer.NewNodeInformer(clientset, 30*time.Minute, informer.GPUNodeLabel,
-		informer.GPUNodeLabelValue, nodecache.Derive(rules, nodecache.Operational{GPUNodeLabelKey: informer.GPUNodeLabel}))
+	nodeInformer, err := informer.NewNodeInformer(clientset, 30*time.Minute, testManagedNodeLabelKey,
+		testManagedNodeLabelValue, nodecache.Derive(rules, nodecache.Operational{ManagedNodeLabelKey: testManagedNodeLabelKey}))
 	require.NoError(t, err)
 
 	k8sClient := &informer.FaultQuarantineClient{

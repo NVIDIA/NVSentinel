@@ -34,6 +34,10 @@ import (
 )
 
 func TestEventExporterChangeStream(t *testing.T) {
+	if helpers.KubernetesModeDeployed(t, testEnv.EnvConf().Client()) {
+		t.Skip("the event exporter does not run in Kubernetes mode")
+	}
+
 	feature := features.New("EventExporterChangeStream").
 		WithLabel("suite", helpers.EventExporterName)
 
@@ -97,6 +101,10 @@ func TestEventExporterChangeStream(t *testing.T) {
 }
 
 func TestEventExporterResumeToken(t *testing.T) {
+	if helpers.KubernetesModeDeployed(t, testEnv.EnvConf().Client()) {
+		t.Skip("the event exporter does not run in Kubernetes mode")
+	}
+
 	feature := features.New("EventExporterResumeToken").
 		WithLabel("suite", helpers.EventExporterName)
 
