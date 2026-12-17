@@ -29,6 +29,7 @@ import (
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/annotation"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/metrics"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/remediation"
 	"github.com/nvidia/nvsentinel/store-client/api/v1alpha1"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 	k8sstore "github.com/nvidia/nvsentinel/store-client/pkg/datastore/providers/kubernetes"
@@ -225,7 +226,8 @@ func TestNodeStoreRemediation_LostRunningWrite_FindsTheRequestByTheRecordName(t 
 			s := startRemediation(t, opts)
 
 			seq := scenarioDrain(t, s, node, nil, fault)
-			request := "maintenance-" + scenarioEventID(t, s, node, seq)
+			request := remediation.RequestCRName("maintenance-"+scenarioEventID(t, s, node, seq),
+				scenarioTarget(t, s, node, seq))
 
 			pending := scenarioWaitState(t, s, node, seq, v1alpha1.RecordStatePending, "the fault gets a record")
 			require.Equal(t, request, pending.Request, "the record takes the name that the template renders")
