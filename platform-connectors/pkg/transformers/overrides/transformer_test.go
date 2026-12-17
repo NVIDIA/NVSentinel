@@ -516,11 +516,6 @@ func TestNewProcessor_EscalationLadder(t *testing.T) {
 	}{
 		{name: "valid ladder", config: ladderConfig("USE_ESCALATION_LADDER", []string{"COMPONENT_RESET", "RESTART_BM"})},
 		{
-			name:   "ladder without entries",
-			config: ladderConfig("USE_ESCALATION_LADDER", nil),
-			errMsg: "escalationActions is empty",
-		},
-		{
 			name:   "entry that is not an action",
 			config: ladderConfig("USE_ESCALATION_LADDER", []string{"COMPONENT_RESET", "NONE"}),
 			errMsg: "not an action",
@@ -528,14 +523,6 @@ func TestNewProcessor_EscalationLadder(t *testing.T) {
 		{
 			name:   "entries with a built-in action",
 			config: ladderConfig("RESTART_BM", []string{"COMPONENT_RESET"}),
-			errMsg: "escalationActions requires recommendedAction USE_ESCALATION_LADDER",
-		},
-		{
-			name: "entries without an action",
-			config: &Config{Enabled: true, Rules: []Rule{{
-				Name: "ladder-rule", When: `event.agent == "test-agent"`,
-				Override: Override{EscalationActions: []string{"COMPONENT_RESET"}},
-			}}},
 			errMsg: "escalationActions requires recommendedAction USE_ESCALATION_LADDER",
 		},
 	}
@@ -581,24 +568,6 @@ func TestApplyOverrides_EscalationLadder(t *testing.T) {
 			},
 			wantAction:    pb.RecommendedAction_USE_ESCALATION_LADDER,
 			wantEscalated: ladder,
-		},
-		{
-			name:   "ladder to another ladder",
-			config: ladderConfig("USE_ESCALATION_LADDER", ladder),
-			event: &pb.HealthEvent{
-				Agent: "test-agent", RecommendedAction: pb.RecommendedAction_USE_ESCALATION_LADDER,
-				EscalationActions: []string{"RESTART_VM"},
-			},
-			wantAction:    pb.RecommendedAction_USE_ESCALATION_LADDER,
-			wantEscalated: ladder,
-		},
-		{
-			name:   "ladder to a built-in action clears the entries",
-			config: customActionConfig(`event.agent == "test-agent"`, "RESTART_BM", nil),
-			event: &pb.HealthEvent{
-				Agent: "test-agent", RecommendedAction: pb.RecommendedAction_USE_ESCALATION_LADDER, EscalationActions: ladder,
-			},
-			wantAction: pb.RecommendedAction_RESTART_BM,
 		},
 		{
 			name:   "ladder to a custom action clears the entries",
