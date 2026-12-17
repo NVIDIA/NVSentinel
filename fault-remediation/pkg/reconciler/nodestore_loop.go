@@ -541,9 +541,10 @@ func (r *FaultRemediationReconciler) stopMatches(node *corev1.Node, f datastore.
 
 // substituteConfig returns the group config of an open fault that can take the place of a Pending record, or nil
 // (ADR-067 step 4). fault-quarantine must hold the fault. The action of the fault (see faultAction) must be the action
-// of the record, because the create renders the template of the action of the record. Its group must be the group of the record, which for a
-// scoped action names the target. fault-remediation must not have stopped it, and no other counting record can cover
-// it. So a reboot that covers the fault of a Pending reset ends the reset with no maintenance CR.
+// of the record, because the create renders the template of the action of the record. Its group must be the group of
+// the record, which for a scoped action names the target. fault-remediation must not have stopped it, and no other
+// counting record can cover it. So a reboot that covers the fault of a Pending reset ends the reset with no
+// maintenance CR.
 func (r *FaultRemediationReconciler) substituteConfig(v *datastore.NodeView,
 	held *fqannotation.HealthEventsAnnotationMap, rec *datastore.RemediationRecord, next *datastore.RemediationStatus,
 	f datastore.NodeFault) *common.EquivalenceGroupConfig {

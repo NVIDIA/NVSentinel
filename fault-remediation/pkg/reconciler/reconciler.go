@@ -898,13 +898,8 @@ func (r *FaultRemediationReconciler) activeEventForcesRemediationFailed(
 		return false, nil
 	}
 
-	var recordedAction string
-	if status != nil && status.RemediationDecision != nil {
-		recordedAction = status.RemediationDecision.Action
-	}
-
 	groupConfig, supported := r.partialRecoveryGroupConfig(activeEvent,
-		events.SelectedAction(activeEvent, recordedAction))
+		events.SelectedAction(activeEvent, recordedAction(status)))
 	if !supported {
 		return true, nil
 	}
@@ -929,6 +924,15 @@ func (r *FaultRemediationReconciler) activeEventForcesRemediationFailed(
 	}
 
 	return false, nil
+}
+
+// recordedAction returns the action of the recorded remediation decision of the event, or "" for none.
+func recordedAction(status *datastore.HealthEventStatus) string {
+	if status == nil || status.RemediationDecision == nil {
+		return ""
+	}
+
+	return status.RemediationDecision.Action
 }
 
 // stoppedByRuleSet reports whether the recorded remediation decision of the event is a stop.
