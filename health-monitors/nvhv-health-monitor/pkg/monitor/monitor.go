@@ -97,10 +97,13 @@ type Config struct {
 	// Save is called whenever the saved state changes. A failure is logged and
 	// does not stop the monitor.
 	Save func(statefile.State) error
-	// ProcessingStrategy is set on every event but NVHVXIDError; STORE_ONLY
-	// when unset.
+	// ProcessingStrategy is set on every event but NVHVXIDError and DCGM checks;
+	// STORE_ONLY when unset.
 	ProcessingStrategy pb.ProcessingStrategy
 	Xid                XidConfig
+	// DCGM configures opt-in DCGM passive health-watch handling, independent
+	// of Xid handling and top-level NVHVUnreachable handling.
+	DCGM DCGMConfig
 	// BootID is the current boot. A saved state of another boot means the node
 	// rebooted while the monitor was down.
 	BootID string
@@ -159,6 +162,10 @@ type Monitor struct {
 	// collection holds the running collection-failure episode of each kind of
 	// check; a kind is absent while none of its checks fails to collect.
 	collection map[string]*collectionEpisode
+
+	// dcgm handles dcgm_health_* watches and DCGM outages when cfg.DCGM.Enabled
+	// is true; nil when DCGM support is disabled.
+	dcgm *dcgmTracker
 }
 
 type collectionEpisode struct {
@@ -187,6 +194,10 @@ func New(cfg Config) *Monitor {
 
 	m := &Monitor{cfg: cfg, reported: map[string]fault{}, collection: map[string]*collectionEpisode{}}
 	m.applySavedState(cfg.SavedState)
+
+	if cfg.DCGM.Enabled {
+		m.dcgm = newDCGMTracker(cfg)
+	}
 
 	return m
 }
@@ -442,13 +453,17 @@ func (m *Monitor) evaluate(ctx context.Context, seg segment) bool {
 	return true
 }
 
-// publishXid publishes Xid events in order, in batches. They share one
-// timestamp: the platform connector sorts by timestamp, so equal ones keep order.
-func (m *Monitor) publishXid(ctx context.Context, events []*pb.HealthEvent) bool {
+// The platform connector sorts by timestamp. Equal timestamps preserve wire order.
+func (m *Monitor) stampBatch(events []*pb.HealthEvent) {
 	now := m.cfg.Now()
 	for _, e := range events {
 		e.GeneratedTimestamp = timestamppb.New(now)
 	}
+}
+
+// publishXid publishes Xid events in order, in batches.
+func (m *Monitor) publishXid(ctx context.Context, events []*pb.HealthEvent) bool {
+	m.stampBatch(events)
 
 	for batch := range slices.Chunk(events, xidBatchSize) {
 		if err := m.cfg.Publish(ctx, batch); err != nil {
@@ -539,16 +554,32 @@ func (m *Monitor) handleUnreachable(ctx context.Context, err error) {
 // handleVerdict publishes the non-Xid faults that are new or changed since the
 // last delivered batch. A PASS result forgets its faults, so they are reported
 // again if they come back; nothing is sent for it. Faults missing from the
-// verdict are kept: only a PASS ends one.
+// verdict are kept: only a PASS ends one. When DCGM support is enabled,
+// dcgm_health_* checks are handled by dcgmTracker with stateful baselines,
+// recoveries, and outage tracking; otherwise dcgm_health_* results are ignored.
 func (m *Monitor) handleVerdict(ctx context.Context, v *verdict.Verdict) bool {
-	m.handleCollection(ctx, v)
+	failed, collecting, disabledOnly := m.collectionByCategory(v)
+	m.raiseCollectionFailures(ctx, failed)
 
 	next := maps.Clone(m.reported)
 	events := m.changedFaults(v.Results, next)
 
+	var dp dcgmPlan
+	if m.dcgm != nil {
+		dp = m.dcgm.plan(v)
+		events = append(events, dp.events...)
+	}
+
 	if len(events) > 0 {
+		sortUnhealthyFirst(events)
+		m.stampBatch(events)
+
 		if err := m.cfg.Publish(ctx, events); err != nil {
-			slog.Warn("Publish failed; the record is unchanged and events are recomputed next poll",
+			if m.dcgm != nil {
+				m.dcgm.outages.keepTimers(dp.outages)
+			}
+
+			slog.Warn("Publish failed; events are recomputed next poll",
 				"events", len(events), "error", err)
 
 			return false
@@ -556,21 +587,27 @@ func (m *Monitor) handleVerdict(ctx context.Context, v *verdict.Verdict) bool {
 	}
 
 	m.reported = next
+	m.commitDCGMPlan(dp)
+	m.endCollectionEpisodes(ctx, failed, collecting, disabledOnly)
 
 	return true
 }
 
-// changedFaults returns the events of the non-Xid faults that are new or
-// changed, and records them in next. A PASS result removes its faults from next.
+// changedFaults returns the events of the non-Xid, non-DCGM faults that are new
+// or changed, and records them in next. A PASS result removes its faults from next.
 func (m *Monitor) changedFaults(results []verdict.Result, next map[string]fault) []*pb.HealthEvent {
 	var events []*pb.HealthEvent
 
 	for _, r := range results {
+		if m.handledByDCGM(r) {
+			continue
+		}
+
 		switch {
 		case r.Category == verdict.CategoryXid:
 			// Published per window, not compared with the last poll.
 		case isCollectionFailure(r):
-			// Reported by handleCollection, not as a fault of the node.
+			// Reported by raiseCollectionFailures, not as a fault of the node.
 		case r.Severity == verdict.Pass && !r.Skipped:
 			forget(next, r)
 		case evaluated(r):
@@ -584,6 +621,38 @@ func (m *Monitor) changedFaults(results []verdict.Result, next map[string]fault)
 	}
 
 	return events
+}
+
+func (m *Monitor) handledByDCGM(r verdict.Result) bool {
+	return isDCGMHealthCheck(r.CheckID) || (m.dcgm != nil && isDCGMBusyResult(r))
+}
+
+func (m *Monitor) commitDCGMPlan(dp dcgmPlan) {
+	if m.dcgm == nil {
+		return
+	}
+
+	m.dcgm.commit(dp)
+
+	if dp.stateChanged {
+		m.saveState()
+	}
+}
+
+// sortUnhealthyFirst orders unhealthy events before healthy events so
+// replacement faults are recorded before recoveries clear conditions or
+// quarantine state.
+func sortUnhealthyFirst(events []*pb.HealthEvent) {
+	slices.SortStableFunc(events, func(a, b *pb.HealthEvent) int {
+		switch {
+		case !a.GetIsHealthy() && b.GetIsHealthy():
+			return -1
+		case a.GetIsHealthy() && !b.GetIsHealthy():
+			return 1
+		default:
+			return 0
+		}
+	})
 }
 
 // forget drops the reported faults a PASS result covers: those of its check
@@ -683,6 +752,14 @@ func (m *Monitor) saveState() {
 	}
 
 	slices.Sort(s.CollectionRaised)
+
+	if m.dcgm != nil {
+		m.dcgm.exportState(&s)
+	} else {
+		// Xid progress must not erase pending recoveries while DCGM is disabled.
+		s.DCGMConnectivity = m.cfg.SavedState.DCGMConnectivity
+		s.DCGMGPUCollection = m.cfg.SavedState.DCGMGPUCollection
+	}
 
 	if err := m.cfg.Save(s); err != nil {
 		slog.Warn("Save state failed", "error", err)

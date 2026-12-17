@@ -255,7 +255,10 @@ def test_cli_passes_configuration_to_watcher_and_processor(
     assert processor._socket_path == socket_path
     assert processor.state_file_path == str(state_file)
     assert processor._metadata_reader._path == str(metadata_file)
-    assert processor.dcgm_errors_info_dict == {"DCGM_FR_NVLINK_DOWN": "CONTACT_SUPPORT"}
+    assert processor.dcgm_errors_info_dict == {
+        "DCGM_FR_NVLINK_DOWN": "CONTACT_SUPPORT",
+        "GPU_FABRIC_RECOVERY_IN_PROGRESS": "NONE",
+    }
     assert processor._token_path == (token_path or None)
     assert processor._processing_strategy == (
         cli_module.platformconnector_pb2.STORE_ONLY
@@ -463,3 +466,19 @@ def test_enabled_field_watches_name_the_watches_the_platform_connector_holds() -
     assert cli_module._enabled_field_watches(True, True, True) == GPU_ONLY_FIELD_HEALTH_WATCHES
     assert cli_module._enabled_field_watches(True, False, False) == {"DCGM_HEALTH_WATCH_THERMAL_MARGIN"}
     assert cli_module._enabled_field_watches(False, False, False) == frozenset()
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        ("DCGM_FR_FIELD_VIOLATION,RESTART_VM\n", "NONE"),
+        ("DCGM_FR_FIELD_VIOLATION,RESTART_VM\nGPU_FABRIC_RECOVERY_IN_PROGRESS,CONTACT_SUPPORT\n", "CONTACT_SUPPORT"),
+    ],
+    ids=["missing-row-defaults-to-none", "row-wins"],
+)
+def test_fabric_recovery_code_is_never_left_unmapped(tmp_path: Path, rows: str, expected: str) -> None:
+    mapping_file = tmp_path / "mapping.csv"
+    mapping_file.write_text(rows)
+    mapping = cli_module._load_dcgm_error_mapping(str(mapping_file))
+    assert mapping["DCGM_FR_FIELD_VIOLATION"] == "RESTART_VM"
+    assert mapping["GPU_FABRIC_RECOVERY_IN_PROGRESS"] == expected

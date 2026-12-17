@@ -30,6 +30,25 @@ from gpu_health_monitor.protos import health_event_pb2 as platformconnector_pb2
 from gpu_health_monitor.logger import set_default_structured_logger_with_level
 
 
+def _load_dcgm_error_mapping(path: str) -> dict[str, str]:
+    """Read the error code to recommended action map.
+
+    A code missing from the map publishes as CONTACT_SUPPORT, which is fatal. A
+    mapping file from before GPU_FABRIC_RECOVERY_IN_PROGRESS existed, such as an
+    operator's own copy, would then turn every fabric health recovery in progress
+    into a fatal event, so that code defaults to NONE. A row in the file wins.
+    """
+    mapping: dict[str, str] = {}
+    with open(path, mode="r") as file:
+        for row in csv.reader(file):
+            mapping[row[0]] = row[1]
+            log.debug(f"dcgm error {row[0]} dcgm_error_recommended_action {row[1]}")
+    if dcgm.FABRIC_RECOVERY_ERROR_CODE not in mapping:
+        log.warning(f"{path} has no row for {dcgm.FABRIC_RECOVERY_ERROR_CODE}; mapping it to NONE")
+        mapping[dcgm.FABRIC_RECOVERY_ERROR_CODE] = "NONE"
+    return mapping
+
+
 def _parse_min_consecutive_polls(raw: str) -> dict[str, int]:
     """Parse ``CODE=N`` pairs from the INI value into a per-error-code threshold map.
 
@@ -300,21 +319,13 @@ def cli(
         log.fatal("Failed to fetch nodename from environment variable 'NODE_NAME'")
         sys.exit(1)
 
-    dcgm_errors_info_dict: dict[str, str] = {}
-
     # Initialize structured JSON logging
     # Version is read from package metadata (set at build time via poetry version)
     version = get_package_version("gpu-health-monitor")
     log_level = "debug" if verbose else os.getenv("LOG_LEVEL", "info")
     set_default_structured_logger_with_level("gpu-health-monitor", version, log_level)
 
-    with open(dcgm_error_mapping_config_file, mode="r") as file:
-        csv_reader = csv.reader(file)
-        for row in csv_reader:
-            dcgm_errors_info_dict[row[0]] = row[1]
-            log.debug(
-                f"dcgm error {row[0]} dcgm_error_name {dcgm_errors_info_dict[row[0]]} dcgm_error_recommended_action {row[1]}"
-            )
+    dcgm_errors_info_dict = _load_dcgm_error_mapping(dcgm_error_mapping_config_file)
 
     try:
         processing_strategy_value = platformconnector_pb2.ProcessingStrategy.Value(processing_strategy)

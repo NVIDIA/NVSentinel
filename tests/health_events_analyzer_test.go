@@ -215,6 +215,18 @@ func TestRepeatedNICRules_RepeatedNonFatalSignals_TriggersExpectedEscalations(t 
 			{EntityType: "NICPort", EntityValue: "2"},
 		}
 
+		helpers.SendHealthEvent(ctx, t, helpers.NewHealthEvent(testNodeName).
+			WithAgent("nic-health-monitor").
+			WithCheckName("InfiniBandDegradationCheck").
+			WithComponentClass("NIC").
+			WithEntitiesImpacted(port1Entities).
+			WithFatal(false).
+			WithHealthy(false).
+			WithErrorCode("rnr_nak_retry_err").
+			WithMessage("Port mlx5_0 port 1: rnr_nak_retry_err - RNR NAK received (value=1, delta=1, rate=1.00/sec)").
+			WithRecommendedAction(int(pb.RecommendedAction_NONE)).
+			WithProcessingStrategy(int(pb.ProcessingStrategy_EXECUTE_REMEDIATION)))
+
 		for range 2 {
 			helpers.SendNICDegradationEvent(ctx, t, testNodeName, port1Entities)
 		}

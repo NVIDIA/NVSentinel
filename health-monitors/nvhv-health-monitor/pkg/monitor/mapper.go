@@ -15,10 +15,12 @@
 // Package monitor turns NVHV verdicts into NVSentinel health events.
 //
 // Each Xid line becomes an NVHVXIDError event, cleared by a GPU reset, Xid 154
-// back to None, or a reboot. Other faults get no recovery event; only the outage
+// back to None, or a reboot. When DCGM support is enabled, dcgm_health_* checks
+// produce stateful watch, baseline, recovery, and outage events under
+// DCGM.ProcessingStrategy. Other faults get no recovery event; only the outage
 // events (NVHVUnreachable, NVHV<kind>CollectionFailure) get a healthy one. The
 // processing strategy defaults to STORE_ONLY, which records faults and never
-// asks NVSentinel to act; Xid events can have their own.
+// asks NVSentinel to act; Xid and DCGM events can each have their own.
 package monitor
 
 import (
@@ -27,8 +29,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-
-	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/verdict"
@@ -102,7 +102,6 @@ func (m *Monitor) faultEvent(r verdict.Result) *pb.HealthEvent {
 		RecommendedAction:  recommendedAction(r),
 		ErrorCode:          []string{r.CheckID},
 		EntitiesImpacted:   entitiesOf(r),
-		GeneratedTimestamp: timestamppb.New(m.cfg.Now()),
 		ProcessingStrategy: m.cfg.ProcessingStrategy,
 	}
 }
