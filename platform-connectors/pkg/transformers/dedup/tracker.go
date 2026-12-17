@@ -228,6 +228,12 @@ func keyWithHealthState(event *pb.HealthEvent, isHealthy bool) eventKey {
 		customRecommendedAction = event.GetCustomRecommendedAction()
 	}
 
+	// In order: the same actions in another order are another ladder.
+	var escalationActions string
+	if event.GetRecommendedAction() == pb.RecommendedAction_USE_ESCALATION_LADDER {
+		escalationActions = encodeStrings(event.GetEscalationActions())
+	}
+
 	return eventKey{
 		nodeName:                event.GetNodeName(),
 		checkName:               event.GetCheckName(),
@@ -236,6 +242,7 @@ func keyWithHealthState(event *pb.HealthEvent, isHealthy bool) eventKey {
 		processingStrategy:      event.GetProcessingStrategy().String(),
 		recommendedAction:       event.GetRecommendedAction().String(),
 		customRecommendedAction: customRecommendedAction,
+		escalationActions:       escalationActions,
 		isHealthy:               isHealthy,
 	}
 }
@@ -246,11 +253,12 @@ type eventKey struct {
 	entities           string
 	errorCodes         string
 	processingStrategy string
-	// recommendedAction and customRecommendedAction keep a request for a
-	// different action from being treated as a repeat. Recovery matching
-	// ignores both.
+	// recommendedAction, customRecommendedAction and escalationActions keep a
+	// request for a different action or ladder from being treated as a repeat.
+	// Recovery matching ignores all three.
 	recommendedAction       string
 	customRecommendedAction string
+	escalationActions       string
 	isHealthy               bool
 }
 

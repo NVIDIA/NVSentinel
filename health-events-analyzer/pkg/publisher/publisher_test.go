@@ -189,3 +189,49 @@ func TestPublish_SourceWithIdempotencyKey_DropsTheIngestionKey(t *testing.T) {
 	require.Equal(t, "pod-uid#client-key#0", src.GetMetadata()[datastore.HealthEventIdempotencyKeyMetadataField],
 		"the caller's event is untouched")
 }
+
+// The rule names one action, so a derived event and a recovery clear must not keep the escalation ladder of the
+// source: platform-connectors rejects a ladder with any other action.
+func TestPublish_SourceWithLadder_PublishesNoLadder(t *testing.T) {
+	tests := []struct {
+		name       string
+		publish    func(pub *PublisherConfig, src *protos.HealthEvent) error
+		wantAction protos.RecommendedAction
+	}{
+		{
+			name: "derived event",
+			publish: func(pub *PublisherConfig, src *protos.HealthEvent) error {
+				return pub.Publish(t.Context(), src, protos.RecommendedAction_RESTART_BM, "RepeatedXid", "reboot", nil)
+			},
+			wantAction: protos.RecommendedAction_RESTART_BM,
+		},
+		{
+			name: "recovery clear",
+			publish: func(pub *PublisherConfig, src *protos.HealthEvent) error {
+				_, err := pub.PublishRecovery(t.Context(), src, config.HealthEventsAnalyzerRule{Name: "RepeatedXid"})
+				return err
+			},
+			wantAction: protos.RecommendedAction_NONE,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := &fakePlatformConnectorClient{}
+			pub := NewPublisher(client, protos.ProcessingStrategy_EXECUTE_REMEDIATION)
+
+			src := sourceEvent(time.Now())
+			src.RecommendedAction = protos.RecommendedAction_USE_ESCALATION_LADDER
+			src.EscalationActions = []string{"COMPONENT_RESET", "RESTART_BM"}
+
+			require.NoError(t, tt.publish(pub, src))
+
+			require.NotNil(t, client.events)
+			published := client.events.GetEvents()[0]
+			require.Equal(t, tt.wantAction, published.GetRecommendedAction())
+			require.Empty(t, published.GetEscalationActions())
+			require.Equal(t, []string{"COMPONENT_RESET", "RESTART_BM"}, src.GetEscalationActions(),
+				"the source event must not change")
+		})
+	}
+}

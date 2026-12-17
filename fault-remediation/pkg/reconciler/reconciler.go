@@ -242,7 +242,7 @@ func (r *FaultRemediationReconciler) completeEventSession(
 func noRemediationNeeded(ctx context.Context, healthEventWithStatus model.HealthEventWithStatus) bool {
 	span := tracing.SpanFromContext(ctx)
 
-	if healthEventWithStatus.HealthEvent.RecommendedAction == protos.RecommendedAction_NONE {
+	if model.GetEffectiveAction(healthEventWithStatus.HealthEvent) == protos.RecommendedAction_NONE {
 		slog.InfoContext(ctx, "Skipping event for node: recommended action is NONE (no remediation needed)",
 			"node", healthEventWithStatus.HealthEvent.NodeName)
 
@@ -418,7 +418,7 @@ func (r *FaultRemediationReconciler) runLogCollector(
 	healthEvent *protos.HealthEvent,
 	eventUID string,
 ) (ctrl.Result, error) {
-	if healthEvent.RecommendedAction == protos.RecommendedAction_NONE || !r.Config.EnableLogCollector {
+	if model.GetEffectiveAction(healthEvent) == protos.RecommendedAction_NONE || !r.Config.EnableLogCollector {
 		return ctrl.Result{}, nil
 	}
 
@@ -1103,7 +1103,7 @@ func unsupportedRemediationAction(
 	healthEvent *protos.HealthEvent,
 	groupConfig *common.EquivalenceGroupConfig,
 ) bool {
-	return healthEvent.RecommendedAction != protos.RecommendedAction_NONE && groupConfig == nil
+	return model.GetEffectiveAction(healthEvent) != protos.RecommendedAction_NONE && groupConfig == nil
 }
 
 func isPartialRecoveryRemediationEvent(healthEventWithStatus model.HealthEventWithStatus) bool {

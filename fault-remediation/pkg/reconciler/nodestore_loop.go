@@ -229,7 +229,7 @@ func (r *FaultRemediationReconciler) hasWork(v *datastore.NodeView) bool {
 	return slices.ContainsFunc(v.Faults, func(f datastore.NodeFault) bool {
 		_, drained := drainOf(v, f.Order, r.dryRun)
 
-		return drained && f.Event.GetRecommendedAction() != protos.RecommendedAction_NONE
+		return drained && model.GetEffectiveAction(f.Event) != protos.RecommendedAction_NONE
 	})
 }
 
@@ -940,7 +940,7 @@ func (r *FaultRemediationReconciler) decideCandidates(ctx context.Context, p *no
 // candidate, and node-drainer drained or skipped it in the session. fault-remediation did not stop it, and its action
 // is not NONE. It also returns the drain record of the fault, nil for a fault that node-drainer skipped.
 func (r *FaultRemediationReconciler) candidate(p *nodePass, f datastore.NodeFault) (*datastore.DrainRecord, bool) {
-	if f.Event.GetRecommendedAction() == protos.RecommendedAction_NONE || stopped(p.v.Remediation, f.Order) ||
+	if model.GetEffectiveAction(f.Event) == protos.RecommendedAction_NONE || stopped(p.v.Remediation, f.Order) ||
 		!p.held.HoldsOpenFault(p.v.ID, int64(f.Order), f.Event) {
 		return nil, false
 	}
