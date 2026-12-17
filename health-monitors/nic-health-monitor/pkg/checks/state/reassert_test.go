@@ -285,7 +285,7 @@ func TestIBState_NodeRecreated_NeverReportedDownPortStaysSilent(t *testing.T) {
 	runSilent(t, restarted, 2, "nor by a new pod")
 }
 
-// Faults reported before the UID was known (lookup still failing, or a
+// Faults reported before the UID was known (the watch has not seen the Node yet, or a
 // state file written before UIDs were tracked) adopt the first UID seen
 // without reporting: the state file cannot tell which Node they went to.
 // A later change of UID re-asserts them.
