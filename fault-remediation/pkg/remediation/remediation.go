@@ -514,7 +514,7 @@ func boundName(name string, limit int) string {
 const firstEscalationTier = 1
 
 // requestSuffixLength is the number of hex characters of the hash that RequestCRName appends.
-const requestSuffixLength = 10
+const requestSuffixLength = 8
 
 // RequestCRName returns the name of the maintenance CR of a request: the name that the template rendered, then a dash
 // and a hash of the rendered name, the target and the escalation tier. The template names the CR after the node and
