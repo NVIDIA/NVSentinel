@@ -287,8 +287,9 @@ func forcePublishIf(evt *pb.HealthEvent, reportedElsewhere bool) *pb.HealthEvent
 // re-report acknowledged and never written. A write reads the Node first:
 // while the object still belongs to the replaced Node the publish fails, and
 // the staged UID is discarded, so the next poll reports the fault again. The
-// connector honours the key once for each fault on each monitor connection.
-// In database mode no component acts on it.
+// connector writes a fault with the key once on each monitor connection, and
+// checks the Node before it accepts a later repeat with the key. In database
+// mode no component acts on it.
 func forcePublish(evt *pb.HealthEvent) *pb.HealthEvent {
 	if evt == nil {
 		return nil
