@@ -35,7 +35,6 @@ import (
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/breaker"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/config"
-	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/informer"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/metrics"
 	"github.com/nvidia/nvsentinel/store-client/api/v1alpha1"
 	"github.com/nvidia/nvsentinel/store-client/pkg/testutils"
@@ -386,7 +385,7 @@ func scenarioCreateNodeAgain(t *testing.T, node string, cordoned bool) bool {
 		return false
 	}
 
-	again := &corev1.Node{Name: node, Labels: map[string]string{informer.GPUNodeLabel: "true"}}
+	again := &corev1.Node{Name: node, Labels: map[string]string{testManagedNodeLabelKey: "true"}}
 	again.Spec.Unschedulable = cordoned
 
 	if _, err := nodes.Create(e2eTestContext, again, metav1.CreateOptions{}); err != nil {
@@ -1121,11 +1120,11 @@ func TestNodeStoreLoop_StandingBoundReached_TripsOnlyOnAPassWithWork(t *testing.
 	}
 	node, probe := scenarioNode(t, "standing"), scenarioNode(t, "standing-probe")
 
-	gpuNodes, err := e2eTestClient.CoreV1().Nodes().List(t.Context(), metav1.ListOptions{
-		LabelSelector: informer.GPUNodeLabel + "=" + informer.GPUNodeLabelValue,
+	managedNodes, err := e2eTestClient.CoreV1().Nodes().List(t.Context(), metav1.ListOptions{
+		LabelSelector: testManagedNodeLabelKey + "=" + testManagedNodeLabelValue,
 	})
 	require.NoError(t, err)
-	require.LessOrEqual(t, len(gpuNodes.Items), 10, "with at most ten GPU nodes, the bound is one node")
+	require.LessOrEqual(t, len(managedNodes.Items), 10, "with at most ten GPU nodes, the bound is one node")
 
 	status := func() string { return scenarioBreakerData(scenarioBreakerName(t))["status"] }
 
@@ -1172,11 +1171,11 @@ func TestNodeStoreLoop_StandingFloor_ReleaseDoesNotTrip(t *testing.T) {
 	}
 	node := scenarioNode(t, "standing-floor")
 
-	gpuNodes, err := e2eTestClient.CoreV1().Nodes().List(t.Context(), metav1.ListOptions{
-		LabelSelector: informer.GPUNodeLabel + "=" + informer.GPUNodeLabelValue,
+	managedNodes, err := e2eTestClient.CoreV1().Nodes().List(t.Context(), metav1.ListOptions{
+		LabelSelector: testManagedNodeLabelKey + "=" + testManagedNodeLabelValue,
 	})
 	require.NoError(t, err)
-	require.LessOrEqual(t, len(gpuNodes.Items), 10, "with at most ten GPU nodes, the percentage gives one node")
+	require.LessOrEqual(t, len(managedNodes.Items), 10, "with at most ten GPU nodes, the percentage gives one node")
 
 	s := startNodeStore(t, opts)
 	s.apply(t, scenarioUnhealthy(node))

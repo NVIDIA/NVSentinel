@@ -53,10 +53,10 @@ func TestNewNodeInformer_DerivedKeys_CachesOnlyRetainedEntries(t *testing.T) {
 	client := fake.NewClientset(testFullNode())
 
 	retained := nodecache.Derive(testRuleConfig(), nodecache.Operational{
-		GPUNodeLabelKey: GPUNodeLabel,
+		ManagedNodeLabelKey: testManagedNodeLabelKey,
 	})
 
-	nodeInformer, err := NewNodeInformer(client, 0, GPUNodeLabel, GPUNodeLabelValue, retained)
+	nodeInformer, err := NewNodeInformer(client, 0, testManagedNodeLabelKey, testManagedNodeLabelValue, retained)
 	require.NoError(t, err)
 
 	stopCh := make(chan struct{})
@@ -74,7 +74,7 @@ func TestNewNodeInformer_DerivedKeys_CachesOnlyRetainedEntries(t *testing.T) {
 
 	// The circuit breaker selects on this key, so it survives even though no
 	// rule mentions it.
-	require.Equal(t, GPUNodeLabelValue, node.Labels[GPUNodeLabel],
+	require.Equal(t, testManagedNodeLabelValue, node.Labels[testManagedNodeLabelKey],
 		"cached node dropped the GPU label the breaker selects on")
 
 	// Nothing reads this one.
@@ -113,7 +113,7 @@ func testRuleConfig() config.TomlConfig {
 
 func BenchmarkNodeCacheTransform(b *testing.B) {
 	retained := nodecache.Derive(testRuleConfig(), nodecache.Operational{
-		GPUNodeLabelKey: GPUNodeLabel,
+		ManagedNodeLabelKey: testManagedNodeLabelKey,
 	})
 	transform := retained.Transform()
 
@@ -158,9 +158,9 @@ func testFullNode() *v1.Node {
 		UID:             types.UID("test-uid"),
 		ResourceVersion: "42",
 		Labels: map[string]string{
-			"label":      "value",
-			"opt-out":    "false",
-			GPUNodeLabel: GPUNodeLabelValue,
+			"label":                 "value",
+			"opt-out":               "false",
+			testManagedNodeLabelKey: testManagedNodeLabelValue,
 		},
 		Annotations:     map[string]string{"annotation": "value"},
 		OwnerReferences: []metav1.OwnerReference{{Name: "owner"}},

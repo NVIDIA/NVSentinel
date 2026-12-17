@@ -292,7 +292,7 @@ func TestInitializeRuleSetEvaluators_NodeRule_RecoveryReadsLiveNode(t *testing.T
 	clientset := fake.NewSimpleClientset(&v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}})
 
 	nodeInformer, err := informer.NewNodeInformer(clientset, 0,
-		informer.GPUNodeLabel, informer.GPUNodeLabelValue, nodecache.Keys{})
+		testManagedNodeLabelKey, testManagedNodeLabelValue, nodecache.Keys{})
 	require.NoError(t, err)
 
 	stopCh := make(chan struct{})

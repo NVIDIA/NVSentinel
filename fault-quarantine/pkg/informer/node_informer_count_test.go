@@ -30,6 +30,13 @@ import (
 	"github.com/nvidia/nvsentinel/store-client/pkg/testutils"
 )
 
+// testManagedNodeLabelKey and testManagedNodeLabelValue form the managed node label that the
+// tests give fault-quarantine. Production code has no default: the chart sets the label.
+const (
+	testManagedNodeLabelKey   = "nvidia.com/gpu.present"
+	testManagedNodeLabelValue = "true"
+)
+
 // The API-facing tests run against the package's shared envtest API server, so other tests'
 // nodes may exist alongside these. They assert on changes to the GPU total from a baseline,
 // and compare the counter with a full recount, rather than on absolute counts.
@@ -37,7 +44,7 @@ import (
 func countTestNode(name string, gpu bool) *v1.Node {
 	node := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{"pool": "a"}}}
 	if gpu {
-		node.Labels[GPUNodeLabel] = GPUNodeLabelValue
+		node.Labels[testManagedNodeLabelKey] = testManagedNodeLabelValue
 	}
 
 	return node
@@ -76,7 +83,7 @@ func setNodeLabel(ctx context.Context, t *testing.T, name, key, value string, re
 func startCountingInformer(t *testing.T) *NodeInformer {
 	t.Helper()
 
-	ni, err := NewNodeInformer(testClient, 0, GPUNodeLabel, GPUNodeLabelValue, nodecache.Keys{})
+	ni, err := NewNodeInformer(testClient, 0, testManagedNodeLabelKey, testManagedNodeLabelValue, nodecache.Keys{})
 	require.NoError(t, err)
 
 	stopCh := make(chan struct{})
@@ -99,7 +106,7 @@ func gpuTotal(t *testing.T, ni *NodeInformer) int {
 func recountGPUNodes(t *testing.T, ni *NodeInformer) int {
 	t.Helper()
 
-	nodes, err := ni.lister.List(labels.Set{GPUNodeLabel: GPUNodeLabelValue}.AsSelector())
+	nodes, err := ni.lister.List(labels.Set{testManagedNodeLabelKey: testManagedNodeLabelValue}.AsSelector())
 	require.NoError(t, err)
 
 	return len(nodes)
@@ -147,10 +154,10 @@ func TestGetNodeCounts_TracksAddUpdateDelete(t *testing.T) {
 	createCountNode(ctx, t, cpu2, false)
 	requireGPUTotal(t, ni, base+1)
 
-	setNodeLabel(ctx, t, cpu1, GPUNodeLabel, GPUNodeLabelValue, false) // gains the label
+	setNodeLabel(ctx, t, cpu1, testManagedNodeLabelKey, testManagedNodeLabelValue, false) // gains the label
 	requireGPUTotal(t, ni, base+2)
 
-	setNodeLabel(ctx, t, gpu1, GPUNodeLabel, "", true) // loses it
+	setNodeLabel(ctx, t, gpu1, testManagedNodeLabelKey, "", true) // loses it
 	requireGPUTotal(t, ni, base+1)
 
 	setNodeLabel(ctx, t, gpu2, "pool", "b", false) // an update that leaves the label alone
@@ -177,9 +184,9 @@ func TestGetNodeCounts_MatchesRecountAfterMixedChanges(t *testing.T) {
 	for i, name := range names {
 		switch i % 4 {
 		case 0: // GPU node loses the label
-			setNodeLabel(ctx, t, name, GPUNodeLabel, "", true)
+			setNodeLabel(ctx, t, name, testManagedNodeLabelKey, "", true)
 		case 1: // non-GPU node gains it
-			setNodeLabel(ctx, t, name, GPUNodeLabel, GPUNodeLabelValue, false)
+			setNodeLabel(ctx, t, name, testManagedNodeLabelKey, testManagedNodeLabelValue, false)
 		case 2, 3: // GPU and non-GPU nodes are deleted
 			require.NoError(t, testClient.CoreV1().Nodes().Delete(ctx, name, metav1.DeleteOptions{}))
 		}
@@ -193,23 +200,23 @@ func TestGetNodeCounts_MatchesRecountAfterMixedChanges(t *testing.T) {
 // A real API server cannot be made to emit a tombstone; it is produced only when a watch
 // misses a delete, so the handler is exercised directly.
 func TestCountDeletedNode_Tombstone(t *testing.T) {
-	ni := &NodeInformer{gpuNodeLabelKey: GPUNodeLabel, gpuNodeLabelValue: GPUNodeLabelValue}
-	ni.gpuNodes.Store(2)
+	ni := &NodeInformer{managedNodeLabelKey: testManagedNodeLabelKey, managedNodeLabelValue: testManagedNodeLabelValue}
+	ni.managedNodes.Store(2)
 
 	ni.countDeletedNode(cache.DeletedFinalStateUnknown{Key: "gpu-1", Obj: countTestNode("gpu-1", true)})
-	require.Equal(t, int64(1), ni.gpuNodes.Load(), "a tombstone for a GPU node must uncount it")
+	require.Equal(t, int64(1), ni.managedNodes.Load(), "a tombstone for a GPU node must uncount it")
 
 	ni.countDeletedNode(cache.DeletedFinalStateUnknown{Key: "cpu-1", Obj: countTestNode("cpu-1", false)})
-	require.Equal(t, int64(1), ni.gpuNodes.Load(), "a tombstone for a non-GPU node must not change the count")
+	require.Equal(t, int64(1), ni.managedNodes.Load(), "a tombstone for a non-GPU node must not change the count")
 }
 
-func TestIsGPUNode_EmptyValueRequiresTheLabel(t *testing.T) {
-	ni := &NodeInformer{gpuNodeLabelKey: GPUNodeLabel, gpuNodeLabelValue: ""}
+func TestIsManagedNode_EmptyValueRequiresTheLabel(t *testing.T) {
+	ni := &NodeInformer{managedNodeLabelKey: testManagedNodeLabelKey, managedNodeLabelValue: ""}
 
 	unlabelled := countTestNode("cpu-1", false)
-	require.False(t, ni.isGPUNode(unlabelled), "a node without the label must not match an empty value")
+	require.False(t, ni.isManagedNode(unlabelled), "a node without the label must not match an empty value")
 
 	labelled := countTestNode("gpu-1", false)
-	labelled.Labels[GPUNodeLabel] = ""
-	require.True(t, ni.isGPUNode(labelled), "a node carrying the label with an empty value must match")
+	labelled.Labels[testManagedNodeLabelKey] = ""
+	require.True(t, ni.isManagedNode(labelled), "a node carrying the label with an empty value must match")
 }

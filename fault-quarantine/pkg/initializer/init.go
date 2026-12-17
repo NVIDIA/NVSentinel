@@ -40,8 +40,8 @@ type InitializationParams struct {
 	DryRun                      bool
 	CircuitBreakerEnabled       bool
 	DatabaseClientCertMountPath string
-	GPUNodeLabelKey             string
-	GPUNodeLabelValue           string
+	ManagedNodeLabelKey         string
+	ManagedNodeLabelValue       string
 	KubernetesClientRateLimits  kubeclient.RateLimitConfig
 }
 
@@ -90,12 +90,12 @@ func InitializeAll(ctx context.Context, params InitializationParams) (*Component
 	// evaluators compile the same expressions later, after the cache has
 	// synced, which is far too late to decide what the cache keeps.
 	retained := nodecache.Derive(tomlCfg, nodecache.Operational{
-		GPUNodeLabelKey: params.GPUNodeLabelKey,
+		ManagedNodeLabelKey: params.ManagedNodeLabelKey,
 	})
 
 	k8sClient, err := informer.NewFaultQuarantineClient(
 		params.KubeconfigPath, params.DryRun, 30*time.Minute,
-		params.GPUNodeLabelKey, params.GPUNodeLabelValue, params.KubernetesClientRateLimits,
+		params.ManagedNodeLabelKey, params.ManagedNodeLabelValue, params.KubernetesClientRateLimits,
 		retained,
 	)
 	if err != nil {
