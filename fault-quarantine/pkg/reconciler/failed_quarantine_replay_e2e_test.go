@@ -17,6 +17,7 @@ package reconciler
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -46,6 +47,9 @@ import (
 // internalErrorTransport answers the next PATCH requests to one node with the HTTP 500 that an API
 // server returns when an admission webhook of the node times out. The client does not retry it.
 //
+// While refusal is set, it refuses each PATCH of the node instead, the way the API server or an admission
+// webhook refuses the content of an update.
+//
 // While unavailableReads is set, it also answers each GET of the node with the HTTP 503 of an API
 // server that cannot serve the request. The client tries such a read again before it gives up.
 type internalErrorTransport struct {
@@ -53,8 +57,17 @@ type internalErrorTransport struct {
 	path             string
 	remaining        atomic.Int32
 	failed           atomic.Int32
+	refusal          atomic.Pointer[cordonRefusal]
+	refused          atomic.Int32
 	unavailableReads atomic.Bool
 	failedReads      atomic.Int32
+}
+
+// cordonRefusal is how the transport refuses a PATCH of the node. code is the HTTP status of the refusal, 422, 400 or
+// 403. When only is set, the transport refuses only a PATCH whose body contains it.
+type cordonRefusal struct {
+	code int
+	only string
 }
 
 func (f *internalErrorTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -71,7 +84,26 @@ func (f *internalErrorTransport) RoundTrip(req *http.Request) (*http.Response, e
 				`"reason":"ServiceUnavailable","code":503}`), nil
 	}
 
-	if req.Method != http.MethodPatch || f.remaining.Add(-1) < 0 {
+	if req.Method != http.MethodPatch {
+		return f.next.RoundTrip(req)
+	}
+
+	if refusal := f.refusal.Load(); refusal != nil {
+		refuse, forward, err := refusal.refuses(req)
+		if err != nil {
+			return nil, err
+		}
+
+		if refuse {
+			f.refused.Add(1)
+
+			return scenarioErrorResponse(req, refusal.code)
+		}
+
+		req = forward
+	}
+
+	if f.remaining.Add(-1) < 0 {
 		return f.next.RoundTrip(req)
 	}
 
@@ -81,6 +113,30 @@ func (f *internalErrorTransport) RoundTrip(req *http.Request) (*http.Response, e
 		`{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure",`+
 			`"message":"Internal error occurred: failed calling webhook \"nodes.policy.example.com\": `+
 			`context deadline exceeded","reason":"InternalError","code":500}`), nil
+}
+
+// refuses reports whether the refusal applies to the PATCH req. It returns the request to send on in place of req,
+// because it reads the body of req.
+func (r *cordonRefusal) refuses(req *http.Request) (bool, *http.Request, error) {
+	if r.only == "" {
+		return true, req, nil
+	}
+
+	body, err := io.ReadAll(req.Body)
+	_ = req.Body.Close()
+
+	if err != nil {
+		return false, nil, fmt.Errorf("read the body of the node update: %w", err)
+	}
+
+	if bytes.Contains(body, []byte(r.only)) {
+		return true, req, nil
+	}
+
+	forward := req.Clone(req.Context())
+	forward.Body = io.NopCloser(bytes.NewReader(body))
+
+	return false, forward, nil
 }
 
 func statusResponse(req *http.Request, code int, body string) *http.Response {
@@ -519,4 +575,89 @@ func TestE2E_QuarantineSucceeds_WatcherCheckpointsAndGoesOn(t *testing.T) {
 	assert.True(t, f.node(t, ctx).Spec.Unschedulable)
 
 	f.requireStillRunning(t)
+}
+
+// nodeUpdateRefusals are the HTTP statuses with which the API server or an admission webhook refuses the content of a
+// node update. A webhook that denies a request with no code of its own gets a 400.
+var nodeUpdateRefusals = []int{http.StatusBadRequest, http.StatusForbidden, http.StatusUnprocessableEntity}
+
+// A cordon that the API server or an admission webhook refuses is refused the same way on every try. The event watcher
+// must not try the event again or stop on it. It goes on with no status for the event, and a later start replays the
+// event once, ends it and starts. A later event for the node is processed as usual.
+func TestE2E_QuarantineIsRefused_WatcherGoesOnAndTheNextStartEndsTheEvent(t *testing.T) {
+	for _, code := range nodeUpdateRefusals {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(e2eTestContext, 60*time.Second)
+			defer cancel()
+
+			f := startLiveWatcher(t, ctx, failedQuarantineTestConfig(), shortRetryWindow)
+			f.transport.refusal.Store(&cordonRefusal{code: code})
+
+			// The completion marker of the test datastore is kept by this ID only when it is not in the ObjectID form.
+			eventID := "refused-event-" + generateShortTestID()
+			f.sendLiveEvent(eventID, "GpuNvlinkWatch")
+
+			require.Eventually(t, func() bool {
+				return f.changeStream.checkpoints.Load() == 1
+			}, eventuallyTimeout, statusCheckPollInterval, "the event watcher did not go on past the refused event")
+			assert.Equal(t, int32(1), f.transport.refused.Load(), "a refused cordon must not be tried again")
+			assert.Empty(t, f.dbClient.status(eventID))
+			assert.False(t, f.node(t, ctx).Spec.Unschedulable)
+			f.requireStillRunning(t)
+
+			f.restart(t, ctx, map[string]string{eventID: "GpuNvlinkWatch"})
+			assert.Equal(t, int32(2), f.transport.refused.Load(), "the next start replays the refused event once")
+			assert.Equal(t, coldstart.RecoveryCompletionValue, f.dbClient.completion(eventID),
+				"the replay must end the refused event, so that no later start replays it")
+			assert.False(t, f.node(t, ctx).Spec.Unschedulable)
+
+			f.transport.refusal.Store(nil)
+
+			nextEventID := generateTestID()
+			f.sendLiveEvent(nextEventID, "GpuNvlinkWatch")
+
+			require.Eventually(t, func() bool {
+				return f.dbClient.status(nextEventID) == string(model.Quarantined) && f.changeStream.checkpoints.Load() == 2
+			}, eventuallyTimeout, statusCheckPollInterval)
+			assert.True(t, f.node(t, ctx).Spec.Unschedulable)
+		})
+	}
+}
+
+// The update that a later event makes on a quarantined node can be refused the same way. That is the update of the
+// quarantine annotation, or the update that applies the taint of the later event once the annotation has the event.
+func TestE2E_LaterEventIsRefused_WatcherGoesOn(t *testing.T) {
+	tests := []struct {
+		name string
+		// only limits the refusal to the update whose body contains it.
+		only string
+	}{
+		{name: "the update of the quarantine annotation is refused"},
+		{name: "the update that applies the taint is refused", only: xidFailureTaint.Key},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(e2eTestContext, 60*time.Second)
+			defer cancel()
+
+			f := startLiveWatcher(t, ctx, laterEventTestConfig(), shortRetryWindow)
+			f.quarantineWithFirstEvent(t)
+
+			f.transport.refusal.Store(&cordonRefusal{code: http.StatusUnprocessableEntity, only: tt.only})
+
+			laterEventID := generateTestID()
+			f.sendLiveEvent(laterEventID, "GpuXidError")
+
+			require.Eventually(t, func() bool {
+				return f.changeStream.checkpoints.Load() == 2
+			}, eventuallyTimeout, statusCheckPollInterval, "the event watcher did not go on past the refused event")
+			assert.Equal(t, int32(1), f.transport.refused.Load(), "a refused update must not be tried again")
+			assert.Empty(t, f.dbClient.status(laterEventID))
+			assert.NotContains(t, f.node(t, ctx).Spec.Taints, xidFailureTaint)
+			assert.True(t, f.node(t, ctx).Spec.Unschedulable, "the first event keeps the node quarantined")
+
+			f.requireStillRunning(t)
+		})
+	}
 }

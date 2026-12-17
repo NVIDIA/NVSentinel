@@ -828,6 +828,18 @@ func shouldDeferRecoveryActions(ctx context.Context, err error) bool {
 	return coldstart.IsRecoveryContext(ctx) && err != nil && !coldstart.IsPermanentError(err)
 }
 
+// permanentIfRefused marks the error of a failed node update as permanent when the API server or an admission webhook
+// refused the content of the update. That is a 422, 400 or 403, as isRefusedContent tells it in Kubernetes mode. A
+// retry or a replay of the health event sends the same update and is refused the same way, so the event is not tried
+// again.
+func permanentIfRefused(err error) error {
+	if isRefusedContent(err) {
+		return coldstart.PermanentError(err)
+	}
+
+	return err
+}
+
 func recoveryEffectFilter(ctx context.Context) func(healthEventsAnnotation.HealthEventKey) bool {
 	return func(key healthEventsAnnotation.HealthEventKey) bool {
 		return coldstart.ShouldRecoverEffect(
@@ -1405,7 +1417,7 @@ func (r *Reconciler) applyQuarantine(
 			attribute.String("fault_quarantine.error.message", err.Error()),
 		)
 
-		return nil, err
+		return nil, permanentIfRefused(err)
 	}
 
 	slog.DebugContext(ctx, "QuarantineNodeAndSetAnnotations completed successfully", "node", event.HealthEvent.NodeName)
@@ -1622,7 +1634,8 @@ func (r *Reconciler) handleUnhealthyEventOnQuarantinedNode(
 		if err := r.addEventToAnnotation(ctx, event); err != nil {
 			slog.ErrorContext(ctx, "Failed to update health events annotation", "error", err)
 
-			return true, errors.Join(evaluationErr, fmt.Errorf("%w: %w", errQuarantinedNodeNotUpdated, err))
+			return true, errors.Join(evaluationErr,
+				permanentIfRefused(fmt.Errorf("%w: %w", errQuarantinedNodeNotUpdated, err)))
 		}
 	} else {
 		slog.DebugContext(ctx, "All entities already tracked for check on node",
@@ -1695,8 +1708,8 @@ func (r *Reconciler) applyRuleActionsForEvent(
 	if _, err := r.k8sClient.QuarantineNodeAndSetAnnotations(
 		ctx, event.NodeName, update.taints, update.cordon, update.annotations, update.labels,
 	); err != nil {
-		return errors.Join(evaluationErr, fmt.Errorf("%w: apply session actions to node %s: %w",
-			errQuarantinedNodeNotUpdated, event.NodeName, err))
+		return errors.Join(evaluationErr, permanentIfRefused(fmt.Errorf("%w: apply session actions to node %s: %w",
+			errQuarantinedNodeNotUpdated, event.NodeName, err)))
 	}
 
 	r.updateSessionActionMetrics(update)
