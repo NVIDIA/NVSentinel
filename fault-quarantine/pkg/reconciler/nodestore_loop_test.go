@@ -213,7 +213,7 @@ func unitCreateNode(t *testing.T, node *corev1.Node) *corev1.Node {
 func unitReconciler(t *testing.T, cached ...*corev1.Node) *Reconciler {
 	t.Helper()
 
-	ni, err := informer.NewNodeInformer(e2eTestClient, 0, informer.GPUNodeLabel, informer.GPUNodeLabelValue,
+	ni, err := informer.NewNodeInformer(e2eTestClient, 0, testManagedNodeLabelKey, testManagedNodeLabelValue,
 		nodecache.Keys{})
 	require.NoError(t, err)
 

@@ -640,9 +640,12 @@ fault-quarantine:
   # Also used for uncordon tracking
   labelPrefix: "k8saas.nvidia.com/"
 
-  # Label selector (key=value) identifying GPU nodes. Override when the cluster uses a
-  # non-standard label key or a value other than "true".
-  gpuNodeLabel: "nvidia.com/gpu.present=true"
+  # Label (key=value) that selects the nodes the circuit breaker counts. Required.
+  managedNodeLabel: "nvidia.com/gpu.present=true"
+
+  # Deprecated: use managedNodeLabel. If you change managedNodeLabel from its default,
+  # managedNodeLabel is used and this key is ignored.
+  gpuNodeLabel: ""
 
   # Circuit breaker prevents quarantining too many GPU nodes at once
   # If the threshold is exceeded, new quarantines are blocked

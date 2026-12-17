@@ -459,7 +459,7 @@ func (r *Reconciler) SetupNodeInformerCallbacks() {
 		slog.Info("Set currentQuarantinedNodes to 0 for deleted quarantined node", "node", nodeName)
 	})
 
-	r.k8sClient.NodeInformer.SetOnLastGPUNodeDeletedCallback(func() {
+	r.k8sClient.NodeInformer.SetOnLastManagedNodeDeletedCallback(func() {
 		if r.breakerActive() {
 			r.forgetDeletedNodes()
 		}
