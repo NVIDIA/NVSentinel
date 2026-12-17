@@ -34,6 +34,10 @@ import (
 const (
 	// methodPoolExpression matches a node only when the scheduler label is slurm.
 	methodPoolExpression = `"scheduler" in node.metadata.labels && node.metadata.labels["scheduler"] == "slurm"`
+
+	// methodCustomDrainSelector scopes custom drain in the method tests. Startup rejects custom drain
+	// without a node selector when userNamespaces is set, and stopTestConfig sets userNamespaces.
+	methodCustomDrainSelector = "scheduler=slurm"
 )
 
 // The rule sets below are placed on TomlConfig directly. LoadTomlConfig rejects a method,
@@ -60,6 +64,7 @@ func TestEvaluateEventWithDatabase_MethodRule(t *testing.T) {
 			nodeName:   "slurm-node",
 			nodes:      map[string]*v1.Node{"slurm-node": slurmNode},
 			ruleSets:   []config.DrainRuleSet{methodRuleSet("slurm", methodPoolExpression, model.DrainMethodCustom)},
+			custom:     customDrainTestConfig(methodCustomDrainSelector),
 			wantAction: ActionCreateCR,
 			wantMethod: model.DrainMethodCustom,
 			wantRule:   "slurm",
@@ -73,6 +78,7 @@ func TestEvaluateEventWithDatabase_MethodRule(t *testing.T) {
 				methodRuleSetWithPriority("low", "true", model.DrainMethodBuiltIn, 1),
 				methodRuleSetWithPriority("high", "true", model.DrainMethodCustom, 10),
 			},
+			custom:     customDrainTestConfig(methodCustomDrainSelector),
 			wantAction: ActionCreateCR,
 			wantMethod: model.DrainMethodCustom,
 			wantRule:   "high",
@@ -82,7 +88,7 @@ func TestEvaluateEventWithDatabase_MethodRule(t *testing.T) {
 			name:       "no match uses the scoped custom drain fallback",
 			nodeName:   "plain-node",
 			nodes:      map[string]*v1.Node{"plain-node": plainNode},
-			ruleSets:   []config.DrainRuleSet{methodRuleSet("slurm", methodPoolExpression, model.DrainMethodCustom)},
+			ruleSets:   []config.DrainRuleSet{methodRuleSet("other", "false", model.DrainMethodBuiltIn)},
 			custom:     customDrainTestConfig("scheduler=slurm"),
 			wantAction: ActionUpdateStatus,
 			wantMethod: model.DrainMethodBuiltIn,
@@ -102,6 +108,7 @@ func TestEvaluateEventWithDatabase_MethodRule(t *testing.T) {
 			nodeName:   "absent-node",
 			nodes:      map[string]*v1.Node{},
 			ruleSets:   []config.DrainRuleSet{methodRuleSet("slurm", methodPoolExpression, model.DrainMethodCustom)},
+			custom:     customDrainTestConfig(methodCustomDrainSelector),
 			wantAction: ActionWait,
 		},
 		{
@@ -118,7 +125,9 @@ func TestEvaluateEventWithDatabase_MethodRule(t *testing.T) {
 			nodes := &nodeSelectorInformers{nodes: tt.nodes}
 			evaluator := newMethodEvaluator(t, tt.ruleSets, nodes, tt.custom)
 			recorder := &decisionRecorder{}
-			store := &sessionStore{}
+			store := &sessionStore{events: []datastore.HealthEventWithStatus{
+				sessionDrainEvent("event-1", time.Now(), datastore.Quarantined, nil),
+			}}
 
 			ruleName := tt.wantRule
 			if ruleName == "" && len(tt.ruleSets) == 1 {
@@ -159,10 +168,10 @@ func TestEvaluateEventWithDatabase_MethodRule(t *testing.T) {
 func TestEvaluateEventWithDatabase_MethodRule_SessionReusesOldestMethod(t *testing.T) {
 	const nodeName = "session-node"
 
-	node := labelledNode(nodeName, map[string]string{"scheduler": "other"})
+	node := quarantinedNode(nodeName, map[string]string{"scheduler": "other"})
 	evaluator := newMethodEvaluator(t, []config.DrainRuleSet{
 		methodRuleSet("slurm", methodPoolExpression, model.DrainMethodCustom),
-	}, &nodeSelectorInformers{nodes: map[string]*v1.Node{nodeName: node}}, config.CustomDrainConfig{})
+	}, &nodeSelectorInformers{nodes: map[string]*v1.Node{nodeName: node}}, customDrainTestConfig(methodCustomDrainSelector))
 	evaluator.config.PartialDrainEnabled = true
 
 	start := time.Now().Add(-time.Hour)
@@ -178,8 +187,7 @@ func TestEvaluateEventWithDatabase_MethodRule_SessionReusesOldestMethod(t *testi
 		sessionDrainEvent("event-b", start.Add(4*time.Minute), datastore.AlreadyQuarantined, nil),
 	}}
 
-	event := quarantinedEvent(nodeName)
-	event.HealthEvent.Id = "event-b"
+	event := laterSessionEvent(nodeName, "event-b")
 	event.HealthEvent.RecommendedAction = protos.RecommendedAction_COMPONENT_RESET
 	event.HealthEvent.EntitiesImpacted = []*protos.Entity{{EntityType: "GPU_UUID", EntityValue: "GPU-0"}}
 
@@ -224,7 +232,7 @@ func TestEvaluateEventWithDatabase_MethodRule_DoesNotDrainHealthyNode(t *testing
 			node := labelledNode(nodeName, map[string]string{"scheduler": "slurm"})
 			evaluator := newMethodEvaluator(t, []config.DrainRuleSet{
 				methodRuleSet(ruleName, methodPoolExpression, model.DrainMethodCustom),
-			}, &nodeSelectorInformers{nodes: map[string]*v1.Node{nodeName: node}}, customDrainTestConfig(""))
+			}, &nodeSelectorInformers{nodes: map[string]*v1.Node{nodeName: node}}, customDrainTestConfig(methodCustomDrainSelector))
 			store := &sessionStore{events: []datastore.HealthEventWithStatus{
 				sessionDrainEvent("custom-first", time.Now().Add(-time.Minute), datastore.Quarantined,
 					&datastore.DrainDecision{Method: model.DrainMethodCustom, RuleSet: ruleName}),
@@ -248,18 +256,17 @@ func TestEvaluateEventWithDatabase_MethodRule_DoesNotDrainHealthyNode(t *testing
 func TestEvaluateEventWithDatabase_MethodRule_SessionReusedFromNamesTheSelectingEvent(t *testing.T) {
 	const nodeName = "chain-node"
 
-	node := labelledNode(nodeName, nil)
+	node := quarantinedNode(nodeName, nil)
 	evaluator := newMethodEvaluator(t, []config.DrainRuleSet{
 		methodRuleSet("slurm", methodPoolExpression, model.DrainMethodCustom),
-	}, &nodeSelectorInformers{nodes: map[string]*v1.Node{nodeName: node}}, config.CustomDrainConfig{})
-	store := &sessionStore{events: []datastore.HealthEventWithStatus{
+	}, &nodeSelectorInformers{nodes: map[string]*v1.Node{nodeName: node}}, customDrainTestConfig(methodCustomDrainSelector))
+	store := laterEventSessionStore(
 		sessionDrainEvent("copied-first", time.Now().Add(-time.Minute), datastore.Quarantined,
-			&datastore.DrainDecision{Method: model.DrainMethodBuiltIn, RuleSet: "training", ReusedFrom: "selected"}),
-	}}
+			&datastore.DrainDecision{Method: model.DrainMethodBuiltIn, RuleSet: "training", ReusedFrom: "selected"}))
 	recorder := &decisionRecorder{}
 
-	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), quarantinedEvent(nodeName), nil, store,
-		recorder.record)
+	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), laterSessionEvent(nodeName, laterEventID), nil,
+		store, recorder.record)
 	require.NoError(t, err)
 	require.Equal(t, model.DrainMethodBuiltIn, result.DrainDecision.GetMethod())
 	require.Equal(t, "selected", result.DrainDecision.GetReusedFrom())
@@ -270,19 +277,18 @@ func TestEvaluateEventWithDatabase_MethodRule_SessionReusedFromNamesTheSelecting
 func TestEvaluateEventWithDatabase_MethodRule_SessionReuseNotStoredIsNotCounted(t *testing.T) {
 	const nodeName = "unstored-reuse-node"
 
-	node := labelledNode(nodeName, nil)
+	node := quarantinedNode(nodeName, nil)
 	evaluator := newMethodEvaluator(t, []config.DrainRuleSet{
 		methodRuleSet("slurm", methodPoolExpression, model.DrainMethodCustom),
-	}, &nodeSelectorInformers{nodes: map[string]*v1.Node{nodeName: node}}, config.CustomDrainConfig{})
-	store := &sessionStore{events: []datastore.HealthEventWithStatus{
+	}, &nodeSelectorInformers{nodes: map[string]*v1.Node{nodeName: node}}, customDrainTestConfig(methodCustomDrainSelector))
+	store := laterEventSessionStore(
 		sessionDrainEvent("builtin-first", time.Now().Add(-time.Minute), datastore.Quarantined,
-			&datastore.DrainDecision{Method: model.DrainMethodBuiltIn, RuleSet: "training"}),
-	}}
+			&datastore.DrainDecision{Method: model.DrainMethodBuiltIn, RuleSet: "training"}))
 	recorder := &decisionRecorder{err: errors.New("write failed")}
 	reusedBefore := counterValue(t, metrics.SessionMethodReused, model.DrainMethodBuiltIn)
 
-	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), quarantinedEvent(nodeName), nil, store,
-		recorder.record)
+	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), laterSessionEvent(nodeName, laterEventID), nil,
+		store, recorder.record)
 	require.ErrorIs(t, err, ErrDrainDecisionNotRecorded)
 	require.Nil(t, result)
 	require.Equal(t, reusedBefore, counterValue(t, metrics.SessionMethodReused, model.DrainMethodBuiltIn))
@@ -293,19 +299,18 @@ func TestEvaluateEventWithDatabase_MethodRule_SessionReuseNotStoredIsNotCounted(
 func TestEvaluateEventWithDatabase_MethodRule_SessionCustomWithoutCustomDrainWaits(t *testing.T) {
 	const nodeName = "custom-off-node"
 
-	node := labelledNode(nodeName, nil)
+	node := quarantinedNode(nodeName, nil)
 	evaluator := newMethodEvaluator(t, []config.DrainRuleSet{
 		methodRuleSet("training", methodPoolExpression, model.DrainMethodBuiltIn),
 	}, &nodeSelectorInformers{nodes: map[string]*v1.Node{nodeName: node}}, config.CustomDrainConfig{})
-	store := &sessionStore{events: []datastore.HealthEventWithStatus{
+	store := laterEventSessionStore(
 		sessionDrainEvent("custom-first", time.Now().Add(-time.Minute), datastore.Quarantined,
-			&datastore.DrainDecision{Method: model.DrainMethodCustom, RuleSet: "slurm"}),
-	}}
+			&datastore.DrainDecision{Method: model.DrainMethodCustom, RuleSet: "slurm"}))
 	recorder := &decisionRecorder{}
 	errorsBefore := counterValue(t, metrics.ProcessingErrors, metrics.ErrorTypeRecordedCustomDrainUnavailable, nodeName)
 
-	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), quarantinedEvent(nodeName), nil, store,
-		recorder.record)
+	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), laterSessionEvent(nodeName, laterEventID), nil,
+		store, recorder.record)
 	require.NoError(t, err)
 	require.Equal(t, ActionWait, result.Action)
 	require.Empty(t, recorder.decisions, "a copied method that cannot run is not stored")
@@ -316,39 +321,38 @@ func TestEvaluateEventWithDatabase_MethodRule_SessionCustomWithoutCustomDrainWai
 func TestEvaluateEventWithDatabase_MethodRule_SessionLookupErrorStoresNothing(t *testing.T) {
 	const nodeName = "lookup-node"
 
-	node := labelledNode(nodeName, map[string]string{"scheduler": "slurm"})
+	node := quarantinedNode(nodeName, map[string]string{"scheduler": "slurm"})
 	evaluator := newMethodEvaluator(t, []config.DrainRuleSet{
 		methodRuleSet("slurm", methodPoolExpression, model.DrainMethodCustom),
-	}, &nodeSelectorInformers{nodes: map[string]*v1.Node{nodeName: node}}, config.CustomDrainConfig{})
+	}, &nodeSelectorInformers{nodes: map[string]*v1.Node{nodeName: node}}, customDrainTestConfig(methodCustomDrainSelector))
 	store := &sessionStore{err: errors.New("datastore unavailable")}
 	recorder := &decisionRecorder{}
 	errorsBefore := counterValue(t, metrics.ProcessingErrors, metrics.ErrorTypeQuarantineSessionLookup, nodeName)
 
-	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), quarantinedEvent(nodeName), nil, store,
-		recorder.record)
-	require.Error(t, err)
+	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), laterSessionEvent(nodeName, laterEventID), nil,
+		store, recorder.record)
+	require.ErrorIs(t, err, ErrQuarantineSessionLookup)
 	require.Nil(t, result)
 	require.Empty(t, recorder.decisions)
-	require.Equal(t, errorsBefore+1, counterValue(t, metrics.ProcessingErrors,
-		metrics.ErrorTypeQuarantineSessionLookup, nodeName))
+	require.Equal(t, errorsBefore, counterValue(t, metrics.ProcessingErrors,
+		metrics.ErrorTypeQuarantineSessionLookup, nodeName), "the reconciler counts the failure once")
 }
 
 func TestEvaluateEventWithDatabase_MethodRule_SessionEventWithoutIDStoresNothing(t *testing.T) {
 	const nodeName = "missing-id-node"
 
-	node := labelledNode(nodeName, map[string]string{"scheduler": "slurm"})
+	node := quarantinedNode(nodeName, map[string]string{"scheduler": "slurm"})
 	evaluator := newMethodEvaluator(t, []config.DrainRuleSet{
 		methodRuleSet("slurm", methodPoolExpression, model.DrainMethodCustom),
-	}, &nodeSelectorInformers{nodes: map[string]*v1.Node{nodeName: node}}, config.CustomDrainConfig{})
-	store := &sessionStore{events: []datastore.HealthEventWithStatus{
+	}, &nodeSelectorInformers{nodes: map[string]*v1.Node{nodeName: node}}, customDrainTestConfig(methodCustomDrainSelector))
+	store := laterEventSessionStore(
 		sessionDrainEvent("", time.Now().Add(-time.Minute), datastore.Quarantined,
-			&datastore.DrainDecision{Method: model.DrainMethodBuiltIn}),
-	}}
+			&datastore.DrainDecision{Method: model.DrainMethodBuiltIn}))
 	recorder := &decisionRecorder{}
 
-	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), quarantinedEvent(nodeName), nil, store,
-		recorder.record)
-	require.Error(t, err)
+	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), laterSessionEvent(nodeName, laterEventID), nil,
+		store, recorder.record)
+	require.ErrorIs(t, err, ErrQuarantineSessionLookup)
 	require.Nil(t, result)
 	require.Empty(t, recorder.decisions)
 }
@@ -359,15 +363,14 @@ func TestEvaluateEventWithDatabase_NodeSelector_SessionKeepsMethodAfterLabelChan
 	const nodeName = "relabelled-node"
 
 	evaluator, _ := newNodeSelectorEvaluator(t, "scheduler=slurm",
-		map[string]*v1.Node{nodeName: labelledNode(nodeName, nil)})
-	store := &sessionStore{events: []datastore.HealthEventWithStatus{
+		map[string]*v1.Node{nodeName: quarantinedNode(nodeName, nil)})
+	store := laterEventSessionStore(
 		sessionDrainEvent("selector-first", time.Now().Add(-time.Minute), datastore.Quarantined,
-			&datastore.DrainDecision{Method: model.DrainMethodCustom, RuleSet: model.CustomDrainNodeSelectorRuleSet}),
-	}}
+			&datastore.DrainDecision{Method: model.DrainMethodCustom, RuleSet: model.CustomDrainNodeSelectorRuleSet}))
 	recorder := &decisionRecorder{}
 
-	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), quarantinedEvent(nodeName), nil, store,
-		recorder.record)
+	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), laterSessionEvent(nodeName, laterEventID), nil,
+		store, recorder.record)
 	require.NoError(t, err)
 	require.Equal(t, 2, store.calls, "the session is read without a method rule set")
 	require.Equal(t, model.DrainMethodCustom, result.DrainDecision.GetMethod())
@@ -382,15 +385,123 @@ func TestEvaluateEventWithDatabase_NodeSelector_SessionLookupErrorStoresNothing(
 	const nodeName = "selector-lookup-node"
 
 	evaluator, _ := newNodeSelectorEvaluator(t, "scheduler=slurm",
-		map[string]*v1.Node{nodeName: labelledNode(nodeName, map[string]string{"scheduler": "slurm"})})
+		map[string]*v1.Node{nodeName: quarantinedNode(nodeName, map[string]string{"scheduler": "slurm"})})
 	store := &sessionStore{err: errors.New("datastore unavailable")}
+	recorder := &decisionRecorder{}
+
+	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), laterSessionEvent(nodeName, laterEventID), nil,
+		store, recorder.record)
+	require.ErrorIs(t, err, ErrQuarantineSessionLookup)
+	require.Nil(t, result)
+	require.Empty(t, recorder.decisions)
+}
+
+// TestEvaluateEventWithDatabase_MethodRule_EventBeforeSessionStart covers an AlreadyQuarantined event that
+// is stored a few milliseconds before the event that opened its session. The session leaves it out, so
+// it waits for the first event and takes its method. It selects its own only after the first event has
+// settled without one. The method rule matches the node, so a fresh selection would give Custom.
+func TestEvaluateEventWithDatabase_MethodRule_EventBeforeSessionStart(t *testing.T) {
+	tests := []struct {
+		name       string
+		decision   *datastore.DrainDecision
+		status     datastore.Status
+		wantAction DrainAction
+		wantMethod string
+		wantReused string
+	}{
+		{name: "first event not yet decided waits", status: datastore.StatusInProgress, wantAction: ActionWait},
+		{name: "first event with no status waits", wantAction: ActionWait},
+		{name: "first event not started waits", status: datastore.StatusNotStarted, wantAction: ActionWait},
+		{
+			name:       "first event method is reused",
+			decision:   &datastore.DrainDecision{Method: model.DrainMethodBuiltIn, RuleSet: "training"},
+			status:     datastore.StatusInProgress,
+			wantAction: ActionUpdateStatus,
+			wantMethod: model.DrainMethodBuiltIn,
+			wantReused: "first",
+		},
+		{
+			name:       "first event skipped selects its own",
+			status:     datastore.AlreadyDrained,
+			wantAction: ActionCreateCR,
+			wantMethod: model.DrainMethodCustom,
+		},
+		{
+			name:       "first event stopped by a label that is gone selects its own",
+			decision:   &datastore.DrainDecision{Stopped: true, RuleSet: "hold"},
+			status:     datastore.Stopped,
+			wantAction: ActionCreateCR,
+			wantMethod: model.DrainMethodCustom,
+		},
+		{
+			name:       "first event failed selects its own",
+			status:     datastore.StatusFailed,
+			wantAction: ActionCreateCR,
+			wantMethod: model.DrainMethodCustom,
+		},
+		{
+			name:       "first event cancelled selects its own",
+			status:     datastore.Status(model.Cancelled),
+			wantAction: ActionCreateCR,
+			wantMethod: model.DrainMethodCustom,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			nodeName := "early-" + sanitizeRuleName(tt.name)
+			node := quarantinedNode(nodeName, map[string]string{"scheduler": "slurm"})
+			evaluator := newMethodEvaluator(t, []config.DrainRuleSet{
+				methodRuleSet("slurm", methodPoolExpression, model.DrainMethodCustom),
+			}, &nodeSelectorInformers{nodes: map[string]*v1.Node{nodeName: node}}, customDrainTestConfig(methodCustomDrainSelector))
+
+			start := time.Now().Add(-time.Minute)
+			first := sessionDrainEvent("first", start, datastore.Quarantined, tt.decision)
+			first.HealthEventStatus.UserPodsEvictionStatus.Status = tt.status
+			store := &sessionStore{events: []datastore.HealthEventWithStatus{
+				sessionDrainEvent("early", start.Add(-3*time.Millisecond), datastore.AlreadyQuarantined, nil),
+				first,
+			}}
+			recorder := &decisionRecorder{}
+
+			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), laterSessionEvent(nodeName, "early"), nil,
+				store, recorder.record)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantAction, result.Action)
+			require.Equal(t, tt.wantMethod, result.DrainDecision.GetMethod())
+			require.Equal(t, tt.wantReused, result.DrainDecision.GetReusedFrom())
+
+			if tt.wantAction == ActionWait {
+				require.Empty(t, recorder.decisions, "a waiting event stores nothing")
+
+				return
+			}
+
+			require.Equal(t, []*protos.DrainDecision{result.DrainDecision}, recorder.decisions)
+		})
+	}
+}
+
+// TestEvaluateEventWithDatabase_MethodRule_EventInSessionDoesNotWait checks that the first event of the
+// session selects its own method, so it never waits for itself.
+func TestEvaluateEventWithDatabase_MethodRule_EventInSessionDoesNotWait(t *testing.T) {
+	const nodeName = "opener-node"
+
+	node := labelledNode(nodeName, map[string]string{"scheduler": "slurm"})
+	evaluator := newMethodEvaluator(t, []config.DrainRuleSet{
+		methodRuleSet("slurm", methodPoolExpression, model.DrainMethodCustom),
+	}, &nodeSelectorInformers{nodes: map[string]*v1.Node{nodeName: node}}, customDrainTestConfig(methodCustomDrainSelector))
+	first := sessionDrainEvent("event-1", time.Now(), datastore.Quarantined, nil)
+	first.HealthEventStatus.UserPodsEvictionStatus.Status = datastore.StatusInProgress
+	store := &sessionStore{events: []datastore.HealthEventWithStatus{first}}
 	recorder := &decisionRecorder{}
 
 	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), quarantinedEvent(nodeName), nil, store,
 		recorder.record)
-	require.Error(t, err)
-	require.Nil(t, result)
-	require.Empty(t, recorder.decisions)
+	require.NoError(t, err)
+	require.Equal(t, ActionCreateCR, result.Action)
+	require.Equal(t, model.DrainMethodCustom, result.DrainDecision.GetMethod())
+	require.Equal(t, []*protos.DrainDecision{result.DrainDecision}, recorder.decisions)
 }
 
 func TestEvaluateEventWithDatabase_StopRuleWinsOverMethodRule(t *testing.T) {
@@ -406,7 +517,7 @@ func TestEvaluateEventWithDatabase_StopRuleWinsOverMethodRule(t *testing.T) {
 		stopRuleSet("hold", stopPoolExpression),
 		methodRuleSet("slurm", methodPoolExpression, model.DrainMethodCustom),
 	})
-	cfg.CustomDrain = customDrainTestConfig("scheduler=slurm")
+	cfg.CustomDrain = customDrainTestConfig(methodCustomDrainSelector)
 
 	built, err := NewNodeDrainEvaluator(cfg, nodes, client)
 	require.NoError(t, err)
@@ -428,7 +539,7 @@ func TestEvaluateEventWithDatabase_RecordedRuleSetMissingUsesTopLevelLists(t *te
 	node := labelledNode(nodeName, nil)
 	evaluator := newMethodEvaluator(t, []config.DrainRuleSet{
 		methodRuleSet("slurm", methodPoolExpression, model.DrainMethodCustom),
-	}, &nodeSelectorInformers{nodes: map[string]*v1.Node{nodeName: node}}, config.CustomDrainConfig{})
+	}, &nodeSelectorInformers{nodes: map[string]*v1.Node{nodeName: node}}, customDrainTestConfig(methodCustomDrainSelector))
 
 	event := eventWithDecision(nodeName, &protos.DrainDecision{
 		Method:  model.DrainMethodBuiltIn,
@@ -493,7 +604,13 @@ func newMethodEvaluator(t *testing.T, ruleSets []config.DrainRuleSet, nodes *nod
 	cfg := stopTestConfig(ruleSets)
 	cfg.CustomDrain = custom
 
-	built, err := NewNodeDrainEvaluator(cfg, nodes, &countingCustomDrainClient{})
+	// NewReconciler builds no custom drain client when custom drain is off.
+	var client CustomDrainClientInterface
+	if custom.Enabled {
+		client = &countingCustomDrainClient{}
+	}
+
+	built, err := NewNodeDrainEvaluator(cfg, nodes, client)
 	require.NoError(t, err)
 
 	return built.(*NodeDrainEvaluator)
@@ -532,6 +649,27 @@ func sessionDrainEvent(id string, createdAt time.Time, status datastore.Status,
 	}
 
 	return event
+}
+
+// laterEventID is the record id of the event under test when it follows the first event of its session.
+const laterEventID = "event-later"
+
+// laterSessionEvent is an AlreadyQuarantined event, as fault-quarantine writes for a fault after the first
+// one of a session. Its node needs the quarantine annotation (quarantinedNode), or the event is cancelled.
+func laterSessionEvent(nodeName, id string) model.HealthEventWithStatus {
+	event := alreadyQuarantinedEvent(nodeName)
+	event.HealthEvent.Id = id
+
+	return event
+}
+
+// laterEventSessionStore holds the first event of a session and, after it, the event under test with no
+// decision, as the datastore does when the later event is processed.
+func laterEventSessionStore(first datastore.HealthEventWithStatus) *sessionStore {
+	return &sessionStore{events: []datastore.HealthEventWithStatus{
+		first,
+		sessionDrainEvent(laterEventID, first.CreatedAt.Add(time.Second), datastore.AlreadyQuarantined, nil),
+	}}
 }
 
 // sessionStore returns the events of one test session. It does not apply the query.

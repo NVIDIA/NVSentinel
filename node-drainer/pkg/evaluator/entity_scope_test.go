@@ -57,7 +57,7 @@ func TestEvaluateEventWithDatabase_NoValidScopedEntity_RetriesWithoutDraining(t 
 			}
 			for range 2 {
 				// Nil collaborators ensure that no drain, datastore write, or decision recording starts.
-				result, err := evaluator.EvaluateEventWithDatabase(context.Background(), event, nil, &sessionStore{}, nil)
+				result, err := evaluator.EvaluateEventWithDatabase(context.Background(), event, nil, nil, nil)
 				require.ErrorContains(t, err, "no supported entities for a partial drain found")
 				require.ErrorIs(t, err, eventutil.ErrNoImpactedEntity)
 				require.Nil(t, result)
@@ -80,7 +80,7 @@ func TestEvaluateEventWithDatabase_HealthyEvent_DoesNotDrain(t *testing.T) {
 			UserPodsEvictionStatus: &protos.OperationStatus{Status: string(model.StatusInProgress)},
 		},
 	}
-	result, err := evaluator.EvaluateEventWithDatabase(context.Background(), event, nil, &sessionStore{}, nil)
+	result, err := evaluator.EvaluateEventWithDatabase(context.Background(), event, nil, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, ActionMarkAlreadyDrained, result.Action)
 	require.Nil(t, event.HealthEventStatus.DrainDecision)

@@ -544,9 +544,10 @@ func counts(recDryRun, dryRun bool) bool {
 // holds back no other fault. The stop rule sets and the choice of the drain method read the live Node of the pass.
 func (r *Reconciler) decideFault(ctx context.Context, p *pass, next *datastore.DrainStatus, f datastore.NodeFault,
 	now time.Time, made *decisions) {
-	decision, early, err := r.evaluator.EvaluateFault(ctx, f.Event, p.node, next.Method, func(scope *protos.Entity) bool {
-		return joinTarget(next, f, storeEntity(scope), r.DryRun) >= 0
-	})
+	decision, early, err := r.evaluator.EvaluateFault(ctx, f.Event, p.node, next.Method, next.RuleSet,
+		func(scope *protos.Entity) bool {
+			return joinTarget(next, f, storeEntity(scope), r.DryRun) >= 0
+		})
 	if err != nil {
 		metrics.ProcessingErrors.WithLabelValues("evaluate_event_error", p.v.Node).Inc()
 		p.errs = append(p.errs, fmt.Errorf("failed to decide fault %d of node %s: %w", f.Order, p.v.Node, err))
@@ -722,7 +723,7 @@ func (r *Reconciler) runDrains(ctx context.Context, p *pass) error {
 			continue
 		}
 
-		state, err := r.runDrain(ctx, p, d.Method, rec)
+		state, err := r.runDrain(ctx, p, d.Method, d.RuleSet, rec)
 		if err != nil {
 			p.errs = append(p.errs, err)
 		}
@@ -747,10 +748,10 @@ func (r *Reconciler) ownRunning(rec datastore.DrainRecord) bool {
 
 // runDrain runs the next step of one Running drain record. It returns Succeeded or Failed when the record ended, and ""
 // while the drain runs.
-func (r *Reconciler) runDrain(ctx context.Context, p *pass, method string, rec datastore.DrainRecord) (
+func (r *Reconciler) runDrain(ctx context.Context, p *pass, method, ruleSet string, rec datastore.DrainRecord) (
 	datastore.RecordState, error) {
 	action, err := r.evaluator.EvaluateRecordedDrain(ctx, recordEvent(p.v, rec),
-		&protos.DrainDecision{Method: method, Scope: protoEntity(rec.Scope)})
+		&protos.DrainDecision{Method: method, RuleSet: ruleSet, Scope: protoEntity(rec.Scope)})
 	if err != nil {
 		return "", fmt.Errorf("failed to evaluate the drain of node %s: %w", p.v.Node, err)
 	}

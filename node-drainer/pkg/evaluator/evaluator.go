@@ -503,9 +503,9 @@ func (e *NodeDrainEvaluator) selectDatabaseDrainMethod(ctx context.Context, heal
 	nodeName := healthEvent.HealthEvent.NodeName
 
 	if healthEvent.HealthEventStatus.GetDrainDecision() == nil {
-		decision, err := e.sessionDrainMethod(ctx, healthEvent, partialDrainEntity, healthEventStore)
-		if err != nil {
-			return nil, false, nil, err
+		decision, wait, err := e.sessionDrainMethod(ctx, healthEvent, partialDrainEntity, healthEventStore)
+		if err != nil || wait != nil {
+			return nil, false, wait, err
 		}
 
 		if decision != nil {
@@ -576,18 +576,19 @@ func (e *NodeDrainEvaluator) selectDrainMethod(ctx context.Context, healthEvent 
 	return decision, true, nil, nil
 }
 
-// hasMethodRules reports whether an enabled rule set selects a drain method.
-func (e *NodeDrainEvaluator) hasMethodRules() bool {
-	return e.methodRules != nil && len(e.methodRules.Names()) > 0
-}
-
 // sessionDrainMethod returns the method of the oldest other event in the quarantine session
 // that recorded one. A stopped event and a scope-only record have no method, so they do not count.
-// No session, or no such event, returns no decision. A lookup that fails returns an error, so the
-// caller does not pick a new method that could differ from the event it could not read.
+// No session, or no such event, returns no decision. A lookup that fails returns an error that
+// wraps ErrQuarantineSessionLookup, so the caller does not pick a new method that could differ
+// from the event it could not read.
+//
+// fault-quarantine can store two events of one batch a few milliseconds apart in the other order,
+// so an AlreadyQuarantined event can be stored just before the event that opened the session.
+// Find leaves it out of the session. Until that first event has settled, such an event waits, so
+// it takes the method of the first event and does not select its own.
 func (e *NodeDrainEvaluator) sessionDrainMethod(ctx context.Context, healthEvent model.HealthEventWithStatus,
 	partialDrainEntity *protos.Entity, healthEventStore datastore.HealthEventStore,
-) (*protos.DrainDecision, error) {
+) (*protos.DrainDecision, *DrainActionResult, error) {
 	nodeName := healthEvent.HealthEvent.NodeName
 
 	session, err := quarantinesession.Find(ctx, healthEventStore, nodeName)
@@ -595,27 +596,28 @@ func (e *NodeDrainEvaluator) sessionDrainMethod(ctx context.Context, healthEvent
 		slog.ErrorContext(ctx, "Failed to find the quarantine session, retrying",
 			"node", nodeName,
 			"error", err)
-		metrics.ProcessingErrors.WithLabelValues(metrics.ErrorTypeQuarantineSessionLookup, nodeName).Inc()
 
-		return nil, err
+		return nil, nil, fmt.Errorf("%w: %w", ErrQuarantineSessionLookup, err)
 	}
 
 	if session == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 
-	method, ruleSet, reusedFrom, err := sessionMethodSource(session.Events, healthEvent.HealthEvent.GetId())
+	currentID := healthEvent.HealthEvent.GetId()
+
+	method, ruleSet, reusedFrom, err := sessionMethodSource(session.Events, currentID)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to read the drain method of the quarantine session, retrying",
 			"node", nodeName,
 			"error", err)
-		metrics.ProcessingErrors.WithLabelValues(metrics.ErrorTypeQuarantineSessionLookup, nodeName).Inc()
 
-		return nil, fmt.Errorf("read the drain method of the quarantine session for node %s: %w", nodeName, err)
+		return nil, nil, fmt.Errorf("%w: read the drain method of the quarantine session for node %s: %w",
+			ErrQuarantineSessionLookup, nodeName, err)
 	}
 
 	if method == "" {
-		return nil, nil
+		return nil, waitForSessionStart(ctx, nodeName, session.Events, currentID), nil
 	}
 
 	slog.InfoContext(ctx, "Using the drain method of the quarantine session",
@@ -629,7 +631,7 @@ func (e *NodeDrainEvaluator) sessionDrainMethod(ctx context.Context, healthEvent
 		RuleSet:    ruleSet,
 		ReusedFrom: reusedFrom,
 		Scope:      partialDrainEntity,
-	}, nil
+	}, nil, nil
 }
 
 // sessionMethodSource returns the method of the oldest session event, other than currentID, that
@@ -664,6 +666,56 @@ func sessionMethodSource(events []datastore.HealthEventWithStatus, currentID str
 	}
 
 	return "", "", "", nil
+}
+
+// waitForSessionStart returns a wait when the current event is not in the session and the first
+// event of the session has not settled. The first event settles when it stores a decision, or when
+// its drain status is final with no decision, as for drainOverrides.skip. The current event then
+// selects its own method. A stop of the first event comes from a Node rule, and the current event
+// evaluates the same node before it reaches this check, so it stops as well. An event with no id
+// cannot be found in the session, so it does not wait.
+func waitForSessionStart(ctx context.Context, nodeName string, events []datastore.HealthEventWithStatus,
+	currentID string) *DrainActionResult {
+	if len(events) == 0 || currentID == "" || sessionContains(events, currentID) || sessionEventSettled(events[0]) {
+		return nil
+	}
+
+	slog.InfoContext(ctx, "Event was stored before the first event of the quarantine session, "+
+		"waiting for that event to select the drain method",
+		"node", nodeName,
+		"eventID", currentID)
+
+	return &DrainActionResult{Action: ActionWait, WaitDelay: time.Minute}
+}
+
+// sessionContains reports whether an event of the session has the record id.
+func sessionContains(events []datastore.HealthEventWithStatus, id string) bool {
+	for i := range events {
+		if eventID, err := utils.ExtractDocumentID(events[i].RawEvent); err == nil && eventID == id {
+			return true
+		}
+	}
+
+	return false
+}
+
+// sessionEventSettled reports whether node-drainer has finished deciding for the event. node-drainer
+// sets InProgress when it enqueues the event, before it decides, so InProgress alone does not settle it.
+func sessionEventSettled(event datastore.HealthEventWithStatus) bool {
+	if event.HealthEventStatus.DrainDecision != nil {
+		return true
+	}
+
+	switch event.HealthEventStatus.UserPodsEvictionStatus.Status {
+	case datastore.StatusSucceeded, datastore.StatusFailed, datastore.AlreadyDrained,
+		datastore.Stopped, datastore.Status(model.Cancelled):
+		return true
+	case datastore.StatusNotStarted, datastore.StatusInProgress, datastore.UnQuarantined, datastore.Quarantined,
+		datastore.AlreadyQuarantined:
+		return false
+	default:
+		return false
+	}
 }
 
 // evaluateMethodRules returns the method of the first matching method rule set. No rule set, or
@@ -716,6 +768,11 @@ func (e *NodeDrainEvaluator) evaluateMethodRules(ctx context.Context, healthEven
 		Method:  winner.Drain.Method,
 		Scope:   partialDrainEntity,
 	}, nil, nil
+}
+
+// hasMethodRules reports whether an enabled rule set selects a drain method.
+func (e *NodeDrainEvaluator) hasMethodRules() bool {
+	return e.methodRules != nil && len(e.methodRules.Names()) > 0
 }
 
 // guardRecordedDrainMethod stops a pass that would drain against a stored method
@@ -776,7 +833,7 @@ func (e *NodeDrainEvaluator) warnMissingRecordedRuleSet(ctx context.Context, nod
 		return
 	}
 
-	slog.WarnContext(ctx, "Recorded drain rule set is no longer in the configuration, using the top-level lists",
+	slog.WarnContext(ctx, "Recorded drain rule set is no longer in the configuration, keeping the built-in method",
 		"node", nodeName,
 		"ruleSet", ruleSet,
 		"method", recorded.GetMethod())

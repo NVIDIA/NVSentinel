@@ -36,7 +36,7 @@ type DrainEvaluator interface {
 	EvaluateEventWithDatabase(context.Context, model.HealthEventWithStatus, queue.DataStore,
 		datastore.HealthEventStore, RecordDrainDecisionFunc) (*DrainActionResult, error)
 	// EvaluateFault and EvaluateRecordedDrain serve the NodeStore loop of Kubernetes mode (ADR-067).
-	EvaluateFault(ctx context.Context, event *protos.HealthEvent, node *v1.Node, method string,
+	EvaluateFault(ctx context.Context, event *protos.HealthEvent, node *v1.Node, method, ruleSet string,
 		joins func(scope *protos.Entity) bool) (*protos.DrainDecision, *DrainActionResult, error)
 	EvaluateRecordedDrain(ctx context.Context, event *protos.HealthEvent,
 		decision *protos.DrainDecision) (*DrainActionResult, error)
@@ -48,6 +48,9 @@ type RecordDrainDecisionFunc func(context.Context, *protos.DrainDecision) error
 
 // ErrDrainDecisionNotRecorded wraps every failure to store a new drain decision.
 var ErrDrainDecisionNotRecorded = errors.New("drain decision not recorded")
+
+// ErrQuarantineSessionLookup wraps every failure to read the drain method of the quarantine session.
+var ErrQuarantineSessionLookup = errors.New("quarantine session lookup failed")
 
 type NodeDrainEvaluator struct {
 	config            config.TomlConfig

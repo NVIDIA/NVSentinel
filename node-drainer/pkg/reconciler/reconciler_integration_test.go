@@ -170,7 +170,10 @@ func newMockHealthEventStore(healthEvents []datastore.HealthEventWithStatus, err
 type mockHealthEventStore struct {
 	datastore.HealthEventStore
 	healthEvents []datastore.HealthEventWithStatus
-	err          error
+	// sessionOnlyEvents are newer events that only the quarantine session read returns, after healthEvents.
+	// The lookup of one event by id returns healthEvents, so an event here does not change that lookup.
+	sessionOnlyEvents []datastore.HealthEventWithStatus
+	err               error
 }
 
 func (mockStore *mockHealthEventStore) FindHealthEventsByQuery(_ context.Context,
@@ -211,11 +214,12 @@ func (mockStore *mockHealthEventStore) FindHealthEventsByQueryBatched(_ context.
 		return mockStore.err
 	}
 
-	if len(mockStore.healthEvents) == 0 {
+	events := append(slices.Clone(mockStore.healthEvents), mockStore.sessionOnlyEvents...)
+	if len(events) == 0 {
 		return nil
 	}
 
-	return fn(mockStore.healthEvents)
+	return fn(events)
 }
 
 // sessionBoundaryStatus reports a quarantine status that can open or close a session.
@@ -3946,11 +3950,21 @@ func TestReconciler_CustomDrainCompleted_KeepsDrainingWhileBuiltInDrainRuns(t *t
 
 	// The later event of the quarantine selects the built-in drain and evicts the pod, which stays until a kubelet
 	// confirms it.
+	laterID := nodeName + "-later"
+	laterCreatedAt := time.Now().Add(time.Minute)
 	later := createHealthEvent(healthEventOptions{
-		nodeName: nodeName, eventID: nodeName + "-later", nodeQuarantined: model.AlreadyQuarantined,
-		createdAt: time.Now().Add(time.Minute),
+		nodeName: nodeName, eventID: laterID, nodeQuarantined: model.AlreadyQuarantined, createdAt: laterCreatedAt,
 	})
 	setup.mockDB.storeEvent(nodeName, later)
+	// The later event is in the datastore before node-drainer reads it, so it is in its quarantine session.
+	healthEventStore.sessionOnlyEvents = []datastore.HealthEventWithStatus{{
+		CreatedAt:   laterCreatedAt,
+		HealthEvent: &protos.HealthEvent{Id: laterID, NodeName: nodeName},
+		HealthEventStatus: datastore.HealthEventStatus{
+			NodeQuarantined: ptr.To(datastore.AlreadyQuarantined),
+		},
+		RawEvent: datastore.Event{"_id": laterID},
+	}}
 	require.Error(t, setup.reconciler.ProcessEventGeneric(setup.ctx, later, store, healthEventStore, nodeName))
 	// The next pass reads the event with the built-in drain that this pass recorded.
 	later["healtheventstatus"].(*protos.HealthEventStatus).DrainDecision = &protos.DrainDecision{

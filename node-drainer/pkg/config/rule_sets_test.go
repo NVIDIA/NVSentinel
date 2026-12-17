@@ -607,6 +607,26 @@ method = "Custom"
 		require.NotErrorIs(t, err, ErrDrainOutcome)
 	})
 
+	t.Run("DisabledCustomWithoutCustomDrain_ReportsCustomDrainOff", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := loadTestConfig(`
+[[ruleSets]]
+name = "slurm"
+enabled = false
+
+[[ruleSets.match.all]]
+kind = "Node"
+expression = "true"
+
+[ruleSets.drain]
+method = "Custom"
+`)
+		require.ErrorIs(t, err, ErrCustomMethodWithoutCustomDrain)
+		require.ErrorIs(t, err, ErrDrainMethodNotSupported)
+		require.NotErrorIs(t, err, ErrDrainOutcome)
+	})
+
 	t.Run("UnknownMethod_ReturnsOutcomeAndGate", func(t *testing.T) {
 		t.Parallel()
 

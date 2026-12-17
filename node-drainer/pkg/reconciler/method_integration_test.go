@@ -15,6 +15,7 @@
 package reconciler_test
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -30,25 +31,27 @@ import (
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
 	"github.com/nvidia/nvsentinel/node-drainer/pkg/config"
 	"github.com/nvidia/nvsentinel/node-drainer/pkg/customdrain"
+	"github.com/nvidia/nvsentinel/node-drainer/pkg/evaluator"
+	"github.com/nvidia/nvsentinel/node-drainer/pkg/metrics"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
 
-const methodSchedulerExpression = `"scheduler" in node.metadata.labels && ` +
-	`node.metadata.labels["scheduler"] == "slurm"`
+const methodPoolExpression = `"pool" in node.metadata.labels && node.metadata.labels["pool"] == "training"`
 
 // The rule set is placed on TomlConfig directly. LoadTomlConfig rejects a method, so a
 // production process cannot reach this code until that rejection is removed.
 
 // TestReconciler_MethodRule_LabelChangeKeepsSessionMethod changes the label that the method rule set reads
 // while the drain of the first event is still in progress. The later event of the session is not covered by
-// that drain, so it selects a method, and it must select the method of the first event.
+// that drain, so it selects a method, and it must select the method of the first event. The training rule
+// set selects BuiltIn on pool=training. Other nodes with scheduler=slurm use the custom drain of the selector.
 func TestReconciler_MethodRule_LabelChangeKeepsSessionMethod(t *testing.T) {
 	setup := setupCustomDrain(t, testCustomDrainConfig("scheduler=slurm"), []config.UserNamespace{
 		{Name: "*", Mode: config.ModeImmediateEvict},
-	}, []config.DrainRuleSet{methodRuleSet("slurm", methodSchedulerExpression, model.DrainMethodCustom)})
+	}, []config.DrainRuleSet{methodRuleSet("training", methodPoolExpression, model.DrainMethodBuiltIn)})
 	createNamespace(setup.ctx, t, setup.client, "default")
 
-	t.Run("later event keeps Custom after the label is removed", func(t *testing.T) {
+	t.Run("later event keeps Custom after the pool label is added", func(t *testing.T) {
 		const (
 			nodeName = "method-custom-node"
 			firstID  = "custom-first"
@@ -71,15 +74,14 @@ func TestReconciler_MethodRule_LabelChangeKeepsSessionMethod(t *testing.T) {
 
 		firstDecision := decodeLatestDecision(t, firstStore.updates)
 		require.Equal(t, model.DrainMethodCustom, firstDecision.Method)
-		require.Equal(t, "slurm", firstDecision.RuleSet)
+		require.Equal(t, model.CustomDrainNodeSelectorRuleSet, firstDecision.RuleSet)
 		require.Empty(t, firstDecision.ReusedFrom)
 		requireCustomDrainCRForEvent(t, setup, nodeName, firstID)
 
-		removeNodeLabel(t, setup, nodeName, "scheduler")
-		setup.healthEventStore.healthEvents = []datastore.HealthEventWithStatus{
+		setNodeLabel(t, setup, nodeName, "pool", "training")
+		storeMethodSession(t, setup,
 			recordedSessionEvent(firstID, nodeName, start, firstDecision),
-		}
-		t.Cleanup(func() { setup.healthEventStore.healthEvents = nil })
+			undecidedSessionEvent(secondID, nodeName, start.Add(time.Minute)))
 
 		second := createHealthEvent(healthEventOptions{
 			nodeName:        nodeName,
@@ -93,11 +95,12 @@ func TestReconciler_MethodRule_LabelChangeKeepsSessionMethod(t *testing.T) {
 
 		secondDecision := decodeLatestDecision(t, secondStore.updates)
 		require.Equal(t, model.DrainMethodCustom, secondDecision.Method)
-		require.Equal(t, "slurm", secondDecision.RuleSet)
+		require.Equal(t, model.CustomDrainNodeSelectorRuleSet, secondDecision.RuleSet)
 		require.Equal(t, firstID, secondDecision.ReusedFrom)
+		requireNoCustomDrainCR(t, setup, nodeName, secondID)
 	})
 
-	t.Run("later event keeps BuiltIn after the label is added", func(t *testing.T) {
+	t.Run("later event keeps BuiltIn after the pool label is removed", func(t *testing.T) {
 		const (
 			nodeName = "method-builtin-node"
 			podName  = "method-builtin-pod"
@@ -107,10 +110,11 @@ func TestReconciler_MethodRule_LabelChangeKeepsSessionMethod(t *testing.T) {
 
 		start := time.Now().Add(-time.Minute).UTC()
 		prepareMethodNode(t, setup, nodeName, firstID, map[string]string{
+			"scheduler":                          "slurm",
+			"pool":                               "training",
 			statemanager.NVSentinelStateLabelKey: string(statemanager.QuarantinedLabelValue),
 		})
-		waitForCachedNodeLabel(t, setup.informersInstance, nodeName, statemanager.NVSentinelStateLabelKey,
-			string(statemanager.QuarantinedLabelValue))
+		waitForCachedNodeLabel(t, setup.informersInstance, nodeName, "pool", "training")
 		// The pod keeps the built-in drain of the first event in progress: no kubelet confirms its eviction.
 		createPod(setup.ctx, t, setup.client, "default", podName, nodeName, v1.PodRunning, nil, nil, nil)
 		require.Eventually(t, func() bool {
@@ -127,15 +131,14 @@ func TestReconciler_MethodRule_LabelChangeKeepsSessionMethod(t *testing.T) {
 
 		firstDecision := decodeLatestDecision(t, firstStore.updates)
 		require.Equal(t, model.DrainMethodBuiltIn, firstDecision.Method)
-		require.Empty(t, firstDecision.RuleSet)
+		require.Equal(t, "training", firstDecision.RuleSet)
 		require.Empty(t, firstDecision.ReusedFrom)
 		requireNoCustomDrainCR(t, setup, nodeName, firstID)
 
-		setNodeLabel(t, setup, nodeName, "scheduler", "slurm")
-		setup.healthEventStore.healthEvents = []datastore.HealthEventWithStatus{
+		removeNodeLabel(t, setup, nodeName, "pool")
+		storeMethodSession(t, setup,
 			recordedSessionEvent(firstID, nodeName, start, firstDecision),
-		}
-		t.Cleanup(func() { setup.healthEventStore.healthEvents = nil })
+			undecidedSessionEvent(secondID, nodeName, start.Add(time.Minute)))
 
 		second := createHealthEvent(healthEventOptions{
 			nodeName:        nodeName,
@@ -149,10 +152,41 @@ func TestReconciler_MethodRule_LabelChangeKeepsSessionMethod(t *testing.T) {
 
 		secondDecision := decodeLatestDecision(t, secondStore.updates)
 		require.Equal(t, model.DrainMethodBuiltIn, secondDecision.Method)
-		require.Empty(t, secondDecision.RuleSet)
+		require.Equal(t, "training", secondDecision.RuleSet)
 		require.Equal(t, firstID, secondDecision.ReusedFrom)
 		requireNoCustomDrainCR(t, setup, nodeName, secondID)
 	})
+}
+
+// TestReconciler_SessionLookupFailure_CountedOnceAndDoesNotDrain checks that a quarantine session that
+// cannot be read stores no decision, starts no drain, and is counted once with its own error type.
+func TestReconciler_SessionLookupFailure_CountedOnceAndDoesNotDrain(t *testing.T) {
+	setup := setupCustomDrainTest(t, testCustomDrainConfig(""))
+
+	const nodeName = "session-lookup-node"
+
+	createNode(setup.ctx, t, setup.client, nodeName)
+	setup.healthEventStore.err = errors.New("injected session lookup failure")
+	t.Cleanup(func() { setup.healthEventStore.err = nil })
+
+	store := newRecordingStore()
+	event := createHealthEvent(healthEventOptions{nodeName: nodeName, nodeQuarantined: model.Quarantined})
+
+	lookupBefore := getCounterVecValue(t, metrics.ProcessingErrors, metrics.ErrorTypeQuarantineSessionLookup, nodeName)
+	evaluateBefore := getCounterVecValue(t, metrics.ProcessingErrors, "evaluate_event_error", nodeName)
+
+	err := setup.reconciler.ProcessEventGeneric(setup.ctx, event, store, setup.healthEventStore, nodeName)
+	require.ErrorIs(t, err, evaluator.ErrQuarantineSessionLookup)
+	require.Equal(t, lookupBefore+1,
+		getCounterVecValue(t, metrics.ProcessingErrors, metrics.ErrorTypeQuarantineSessionLookup, nodeName))
+	require.Equal(t, evaluateBefore, getCounterVecValue(t, metrics.ProcessingErrors, "evaluate_event_error", nodeName),
+		"a session lookup failure is counted once, with its own error type")
+	require.Zero(t, drainDecisionUpdateCount(store.updates))
+
+	crs, listErr := setup.dynamicClient.Resource(drainRequestGVR()).Namespace("default").List(setup.ctx,
+		metav1.ListOptions{})
+	require.NoError(t, listErr)
+	require.Empty(t, crs.Items)
 }
 
 func methodRuleSet(name, expression, method string) config.DrainRuleSet {
@@ -180,6 +214,20 @@ func prepareMethodNode(t *testing.T, setup *testSetup, nodeName, firstID string,
 	})
 }
 
+// storeMethodSession stores the first event of the session and the later event under test. The later event
+// is only in the session read, so the lookup of the first event by id still returns one event.
+func storeMethodSession(t *testing.T, setup *testSetup, first, later datastore.HealthEventWithStatus) {
+	t.Helper()
+
+	setup.healthEventStore.healthEvents = []datastore.HealthEventWithStatus{first}
+	setup.healthEventStore.sessionOnlyEvents = []datastore.HealthEventWithStatus{later}
+
+	t.Cleanup(func() {
+		setup.healthEventStore.healthEvents = nil
+		setup.healthEventStore.sessionOnlyEvents = nil
+	})
+}
+
 // recordedSessionEvent is the stored first event of the session. Its drain is still in progress, so it
 // does not cover the later event.
 func recordedSessionEvent(id, nodeName string, createdAt time.Time,
@@ -191,6 +239,20 @@ func recordedSessionEvent(id, nodeName string, createdAt time.Time,
 			NodeQuarantined:        ptr.To(datastore.Quarantined),
 			UserPodsEvictionStatus: datastore.OperationStatus{Status: datastore.StatusInProgress},
 			DrainDecision:          &decision,
+		},
+		RawEvent: datastore.Event{"_id": id},
+	}
+}
+
+// undecidedSessionEvent is the stored later event of the session, as the datastore holds it while node-drainer
+// processes it: AlreadyQuarantined, with no decision yet.
+func undecidedSessionEvent(id, nodeName string, createdAt time.Time) datastore.HealthEventWithStatus {
+	return datastore.HealthEventWithStatus{
+		CreatedAt:   createdAt,
+		HealthEvent: &protos.HealthEvent{Id: id, NodeName: nodeName},
+		HealthEventStatus: datastore.HealthEventStatus{
+			NodeQuarantined:        ptr.To(datastore.AlreadyQuarantined),
+			UserPodsEvictionStatus: datastore.OperationStatus{Status: datastore.StatusInProgress},
 		},
 		RawEvent: datastore.Event{"_id": id},
 	}
