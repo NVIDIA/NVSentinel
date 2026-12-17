@@ -69,6 +69,7 @@ platformConnector:
     includeChecks:
       - SysLogsXIDError
       - SysLogsSXIDError
+      - NVHVXIDError
 
   transformers:
     MetadataAugmentor:
@@ -255,10 +256,12 @@ fault-remediation must have an entry for the action name in `maintenance.actions
 Downgrades repeated unhealthy health events within a burst window to `STORE_AND_ANALYSE`. The downgraded health events still reach the datastore, so deduplication does not reduce the datastore writes. For these health events, platform-connectors creates no node conditions and no Kubernetes Events. The deduplicator derives the dedup key from:
 
 ```text
-(nodeName, checkName, canonical entitiesImpacted, canonical errorCode, processingStrategy, isHealthy)
+(nodeName, checkName, canonical entitiesImpacted, canonical errorCode, processingStrategy, isHealthy, recommendedAction, customRecommendedAction)
 ```
 
-`message`, `pid`, timestamps, and other fields outside the key do not distinguish health events. If a producer needs those fields to create distinct faults, it must include them in `entitiesImpacted` or `errorCode`. The key includes `processingStrategy`, so that a `STORE_ONLY` observation cannot suppress a later `EXECUTE_REMEDIATION` health event for the same fault identity.
+`customRecommendedAction` is part of the key only when `recommendedAction` is `CUSTOM`.
+
+`message`, `pid`, timestamps, and other fields outside the key do not distinguish health events. If a producer needs those fields to create distinct faults, it must include them in `entitiesImpacted` or `errorCode`. The key includes `processingStrategy`, so that a `STORE_ONLY` observation cannot suppress a later `EXECUTE_REMEDIATION` health event for the same fault identity. The key includes `recommendedAction`, so that a health event that asks for a different action, or for a different custom action, is not suppressed. A healthy event clears the matching entries regardless of both action fields.
 
 ```yaml
 platformConnector:
@@ -269,6 +272,7 @@ platformConnector:
     includeChecks:
       - SysLogsXIDError
       - SysLogsSXIDError
+      - NVHVXIDError
 ```
 
 ### Parameters
@@ -287,7 +291,7 @@ Go duration string that controls how often the in-memory tracker removes expired
 
 #### includeChecks
 
-List of `checkName` values that platform-connectors can deduplicate. Keep this list focused on high-volume repeated signal streams, such as `SysLogsXIDError` and `SysLogsSXIDError`. If the list has entries, every other check passes through unchanged. If the list is empty, platform-connectors can deduplicate every check.
+List of `checkName` values that platform-connectors can deduplicate. Keep this list focused on high-volume repeated signal streams, such as `SysLogsXIDError`, `SysLogsSXIDError` and `NVHVXIDError`. If the list has entries, every other check passes through unchanged. If the list is empty, platform-connectors can deduplicate every check.
 
 ### Healthy Event Behavior
 
