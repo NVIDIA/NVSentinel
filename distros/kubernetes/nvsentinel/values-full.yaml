@@ -1536,7 +1536,7 @@ gpu-health-monitor:
     # SXM DCGM_FR_NVLINK_DOWN is briefly asserted after every boot while links train.
     # GPU_FABRIC_RECOVERY_IN_PROGRESS (NVLink fabric Route Recovery and Access
     # Timeout Recovery, non-fatal) waits 4 polls by default; set it to 1 to
-    # publish every recovery.
+    # publish every recovery, or to null to remove it ({} keeps it).
     # Example:
     #   minConsecutivePolls:
     #     DCGM_FR_NVLINK_DOWN: 2

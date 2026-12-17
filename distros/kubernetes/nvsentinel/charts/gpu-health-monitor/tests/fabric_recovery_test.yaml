@@ -48,3 +48,21 @@ tests:
       - matchRegex:
           path: data["config.ini"]
           pattern: "(?m)^\\s*MinConsecutivePolls = DCGM_FR_NVLINK_DOWN=2,GPU_FABRIC_RECOVERY_IN_PROGRESS=4$"
+
+  - it: keeps the recovery default for an empty map
+    set:
+      global.platformConnectorAuth.enabled: false
+      dcgmHealthCheck.minConsecutivePolls: {}
+    asserts:
+      - matchRegex:
+          path: data["config.ini"]
+          pattern: "(?m)^\\s*MinConsecutivePolls = GPU_FABRIC_RECOVERY_IN_PROGRESS=4$"
+
+  - it: drops the recovery default when it is set to null
+    set:
+      global.platformConnectorAuth.enabled: false
+      dcgmHealthCheck.minConsecutivePolls.GPU_FABRIC_RECOVERY_IN_PROGRESS: null
+    asserts:
+      - matchRegex:
+          path: data["config.ini"]
+          pattern: "(?m)^\\s*MinConsecutivePolls = $"

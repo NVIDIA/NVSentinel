@@ -183,7 +183,8 @@ dcgmHealthCheck:
   # GPU_FABRIC_RECOVERY_IN_PROGRESS (NVLink fabric Route Recovery and Access
   # Timeout Recovery, non-fatal) waits 4 polls, so a recovery that completes
   # within about a minute publishes no health event. Set it to 1 to publish
-  # every recovery.
+  # every recovery. Helm merges an override map with this default, so {} keeps
+  # it; set the key to null to remove it.
   # Example:
   #   minConsecutivePolls:
   #     DCGM_FR_NVLINK_DOWN: 2

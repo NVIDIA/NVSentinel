@@ -646,7 +646,7 @@ gpu-health-monitor:
       DCGM_FR_NVLINK_DOWN: 2
 ```
 
-Helm merges this map with the chart default, so the example keeps the default entry.
+Helm merges this map with the chart default, so the example keeps the default entry. An empty map (`{}`) also keeps it. To remove the default entry, set `GPU_FABRIC_RECOVERY_IN_PROGRESS: null`.
 
 Use this value for a code whose single-poll occurrences are transients and not faults. `DCGM_FR_NVLINK_DOWN` is the main use case. On SXM systems, the NVLink links are down for a short time after every node boot, while they train. Without a threshold, a routine maintenance reboot produces a FATAL health event with `RESTART_VM`.
 
