@@ -498,7 +498,7 @@ func (c *InfiniBandCharDeviceCheck) reassertIfReportedElsewhere(key charDevKey, 
 		"check", c.Name(), "fault", "missing character device", "kind", key.kind,
 		"device", key.device, "port", key.port, "node_uid", pollNodeUID)
 
-	return c.missingEvent(key)
+	return forcePublish(c.missingEvent(key))
 }
 
 // carryNodeUIDs fills in the UID of every latched key this poll did not

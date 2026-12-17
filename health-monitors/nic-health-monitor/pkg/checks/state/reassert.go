@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"maps"
 
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/health-monitors/nic-health-monitor/pkg/checks"
 	"github.com/nvidia/nvsentinel/health-monitors/nic-health-monitor/pkg/statefile"
@@ -161,7 +162,7 @@ func (b *baseStateCheck) reassertCards(anomalousCards map[string]topology.CardAn
 		}
 
 		b.logReassert("card anomaly", "card", card)
-		events = append(events, b.cardAnomalyEvent(card, a))
+		events = append(events, forcePublish(b.cardAnomalyEvent(card, a)))
 		b.book.nodeUIDs[cardFault(card)] = b.pollNodeUID
 	}
 
@@ -181,7 +182,7 @@ func (b *baseStateCheck) reassertDisappearedDevices(agg pollAggregates) []*pb.He
 		}
 
 		b.logReassert("device disappearance", "device", device)
-		events = append(events, b.deviceDisappearanceEvent(device))
+		events = append(events, forcePublish(b.deviceDisappearanceEvent(device)))
 		b.book.nodeUIDs[deviceFault(device)] = b.pollNodeUID
 	}
 
@@ -203,11 +204,11 @@ func (b *baseStateCheck) reassertDisappearedPorts(agg pollAggregates) []*pb.Heal
 		}
 
 		b.logReassert("port disappearance", "device", flag.Device, "port", flag.Port)
-		events = append(events, b.portEvent(
+		events = append(events, forcePublish(b.portEvent(
 			flag.Device, flag.Port,
 			b.strategy.formatPortDisappearance(flag.Device, flag.Port),
 			true, false, pb.RecommendedAction_REPLACE_VM,
-		))
+		)))
 		b.book.nodeUIDs[portGoneFault(key)] = b.pollNodeUID
 	}
 
@@ -234,11 +235,31 @@ func (b *baseStateCheck) reassertPortStates(agg pollAggregates) []*pb.HealthEven
 
 		b.logReassert("port state", "device", current.Device, "port", current.Port,
 			"state", current.State, "physState", current.PhysicalState, "fatal", fatal)
-		events = append(events, b.strategy.outstandingPortEvent(current, fatal))
+		events = append(events, forcePublish(b.strategy.outstandingPortEvent(current, fatal)))
 		b.recordPortReport(key, fatal)
 	}
 
 	return events
+}
+
+// forcePublish marks a re-report so that, in Kubernetes mode, the platform
+// connector writes it even when its copy of the NodeHealth object already
+// holds the fault. Unmarked, such a repeat writes nothing, and while the copy
+// is less than a minute old the connector accepts it without reading the
+// Node, so a monitor pod that outlives the Node replacement could have its
+// re-report acknowledged and never written. A write reads the Node first:
+// while the object still belongs to the replaced Node the publish fails, and
+// the staged UID is discarded, so the next poll reports the fault again. The
+// connector honours the key once for each fault on each monitor connection.
+// In database mode no component acts on it.
+func forcePublish(evt *pb.HealthEvent) *pb.HealthEvent {
+	if evt.Metadata == nil {
+		evt.Metadata = map[string]string{}
+	}
+
+	evt.Metadata[model.MetadataForcePublish] = "true"
+
+	return evt
 }
 
 // readThisPoll reports whether the device was enumerated and read this poll,

@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/health-monitors/nic-health-monitor/pkg/checks"
 	"github.com/nvidia/nvsentinel/health-monitors/nic-health-monitor/pkg/config"
@@ -124,6 +125,7 @@ func reportPortLoss(t *testing.T, node *stubNode, check *InfiniBandStateCheck) [
 	require.Len(t, events, 2, "port FATAL and card FATAL")
 	require.Len(t, eventsMentioning(events, "Port mlx5_0 port 1"), 1)
 	require.Len(t, cardEvents(events, card0), 1)
+	assertNotForcePublished(t, events)
 
 	return events
 }
@@ -145,6 +147,29 @@ func assertReasserted(t *testing.T, events []*pb.HealthEvent) {
 	card := cardEvents(events, card0)
 	require.Len(t, card, 1)
 	assert.True(t, card[0].IsFatal)
+
+	assertForcePublished(t, events)
+}
+
+// assertForcePublished checks that every re-report asks the platform
+// connector to write it, so that a copy of the NodeHealth object that still
+// belongs to the replaced Node cannot absorb it as a repeat.
+func assertForcePublished(t *testing.T, events []*pb.HealthEvent) {
+	t.Helper()
+
+	for _, e := range events {
+		assert.Equal(t, "true", e.GetMetadata()[model.MetadataForcePublish], "re-report %q", e.GetMessage())
+	}
+}
+
+// assertNotForcePublished checks that an ordinary report leaves the
+// connector's repeat handling alone.
+func assertNotForcePublished(t *testing.T, events []*pb.HealthEvent) {
+	t.Helper()
+
+	for _, e := range events {
+		assert.NotContains(t, e.GetMetadata(), model.MetadataForcePublish, "ordinary report %q", e.GetMessage())
+	}
 }
 
 // The issue scenario: faults reported to a Node object that was then deleted
@@ -381,6 +406,7 @@ func TestIBState_NodeRecreated_ReassertsDeviceDisappearance(t *testing.T) {
 	}
 
 	require.Len(t, gone, 1)
+	assertNotForcePublished(t, gone)
 	runSilent(t, check, 1, "latched")
 
 	src.uid = "uid-2"
@@ -391,6 +417,7 @@ func TestIBState_NodeRecreated_ReassertsDeviceDisappearance(t *testing.T) {
 	require.Len(t, events, 1)
 	assert.True(t, events[0].IsFatal)
 	assert.Contains(t, events[0].Message, "mlx5_2 disappeared")
+	assertForcePublished(t, events)
 
 	runSilent(t, check, 2, "re-asserted once")
 }
@@ -426,6 +453,7 @@ func TestIBState_NodeRecreated_ReassertsPortDisappearance(t *testing.T) {
 	gone := eventsMentioning(events, "Port mlx5_0 port 2 disappeared")
 	require.Len(t, gone, 1)
 	assert.True(t, gone[0].IsFatal)
+	assertForcePublished(t, gone)
 
 	runSilent(t, check, 2, "re-asserted once")
 }
@@ -451,6 +479,7 @@ func TestEthState_NodeRecreatedAcrossRestart_ReassertsOnce(t *testing.T) {
 	events, err := first.Run()
 	require.NoError(t, err)
 	require.Len(t, unhealthyEvents(events), 2, "port FATAL and card FATAL")
+	assertNotForcePublished(t, events)
 
 	same := newCheck(reloadManager(t, mgr), "uid-1")
 	runSilent(t, same, 2, "same Node: silent")
@@ -466,6 +495,7 @@ func TestEthState_NodeRecreatedAcrossRestart_ReassertsOnce(t *testing.T) {
 	require.Len(t, port, 1)
 	assert.True(t, port[0].IsFatal)
 	require.Len(t, cardEvents(events, card0), 1)
+	assertForcePublished(t, events)
 
 	runSilent(t, recreated, 2, "re-asserted once")
 }
@@ -488,6 +518,7 @@ func TestIBCharDev_NodeRecreated_ReassertsMissingDevice(t *testing.T) {
 	events, err := check.Run()
 	require.NoError(t, err)
 	require.Len(t, fatalEvents(events), 1)
+	assertNotForcePublished(t, events)
 
 	same := newCharDevCheckWithManager(t, f, reader, reloadManager(t, mgr), false)
 	same.SetNodeUIDSource(&fakeNodeUID{uid: "uid-1"})
@@ -501,6 +532,7 @@ func TestIBCharDev_NodeRecreated_ReassertsMissingDevice(t *testing.T) {
 	require.Len(t, events, 1)
 	assert.True(t, events[0].IsFatal)
 	assert.Equal(t, []string{"umad"}, events[0].ErrorCode)
+	assertForcePublished(t, events)
 
 	runQuietPolls(t, recreated, 2)
 
