@@ -83,13 +83,17 @@ func replayTestConfig() config.TomlConfig {
 
 // nodePatchErrorTransport answers the next PATCH requests to one node with the HTTP 500 that an API server returns
 // when an admission webhook of the node times out. The node patcher does not retry that error. The transport can
-// also stop fault-quarantine during the next PATCH of the node, as a pod shutdown does.
+// also stop fault-quarantine during the next PATCH of the node, as a pod shutdown does. While refusal is set, it
+// refuses each PATCH of the node with that HTTP status, as the API server or an admission webhook refuses the content
+// of an update.
 type nodePatchErrorTransport struct {
 	next      http.RoundTripper
 	path      string
 	remaining atomic.Int32
 	failed    atomic.Int32
 	patches   atomic.Int32
+	refusal   atomic.Int32
+	refused   atomic.Int32
 	// shutdown, when set, is called on the next PATCH of the node. The PATCH then fails with the cancelled context.
 	shutdown atomic.Pointer[context.CancelFunc]
 }
@@ -105,6 +109,12 @@ func (f *nodePatchErrorTransport) RoundTrip(req *http.Request) (*http.Response, 
 		(*shutdown)()
 
 		return nil, req.Context().Err()
+	}
+
+	if code := f.refusal.Load(); code != 0 {
+		f.refused.Add(1)
+
+		return scenarioErrorResponse(req, int(code))
 	}
 
 	if f.remaining.Add(-1) < 0 {
@@ -694,4 +704,85 @@ func TestE2E_ShutdownDuringUncordon_NextStartReplaysTheHealthyEvent(t *testing.T
 	assert.False(t, node.Spec.Unschedulable)
 	assert.NotContains(t, node.Spec.Taints, replayNvlinkTaint)
 	assert.Empty(t, quarantineAnnotationsOf(node))
+}
+
+// A node update that the API server or an admission webhook refuses with 422, 400 or 403 is refused the same way on a
+// replay. Such a recovery keeps the AlreadyQuarantined status, and the next start does not replay it. The node stays
+// quarantined. This holds for the uncordon and for the update of the quarantine annotation on a partial recovery.
+func TestE2E_RecoveryNodeUpdateIsRefused_KeepsItsStatusAndIsNotReplayed(t *testing.T) {
+	tests := []struct {
+		name string
+		// faults quarantine the node, in this order. The recovery of the first one is refused.
+		faults []string
+		code   int
+	}{
+		{name: "an admission webhook denies the uncordon", faults: []string{replayNvlinkCheck},
+			code: http.StatusBadRequest},
+		{name: "the API server forbids the uncordon", faults: []string{replayNvlinkCheck},
+			code: http.StatusForbidden},
+		{name: "the API server finds the uncordon invalid", faults: []string{replayNvlinkCheck},
+			code: http.StatusUnprocessableEntity},
+		{name: "the update of the quarantine annotation is refused", faults: []string{replayNvlinkCheck, replayXidCheck},
+			code: http.StatusUnprocessableEntity},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(e2eTestContext, 60*time.Second)
+			defer cancel()
+
+			f := newReplayFixture(t, ctx)
+			first := f.quarantineWithFaults(t, ctx, tt.faults...)
+
+			f.transport.refusal.Store(int32(tt.code))
+			recoveryID := f.send(t, first, tt.faults[0], true)
+
+			node := f.node(t, ctx)
+			t.Logf("after the refused recovery: status=%q refused=%d %s", f.db.status(recoveryID),
+				f.transport.refused.Load(), describeNode(t, node))
+			assert.Equal(t, int32(1), f.transport.refused.Load(), "the refused update is sent once")
+			assert.Equal(t, string(model.AlreadyQuarantined), f.db.status(recoveryID),
+				"a refused recovery keeps its status")
+			assert.False(t, first.stoppedOnError())
+			assert.True(t, node.Spec.Unschedulable)
+			assert.Equal(t, tt.faults, trackedChecks(t, node))
+
+			first.stop(t)
+
+			second := f.start(t, ctx)
+			assert.Empty(t, second.replayedIDs(), "a refused recovery must not be replayed")
+			assert.Equal(t, int32(1), f.transport.refused.Load())
+		})
+	}
+}
+
+// A recovery can reach fault-quarantine only through cold start, for example when it was stored while
+// fault-quarantine was down. If its uncordon is refused, the start must not fail on it. The recovery gets the status
+// that the live path gives it, and no later start replays it.
+func TestE2E_ReplayedRecoveryIsRefused_StartDoesNotFail(t *testing.T) {
+	ctx, cancel := context.WithTimeout(e2eTestContext, 60*time.Second)
+	defer cancel()
+
+	f := newReplayFixture(t, ctx)
+	first := f.quarantineWithFaults(t, ctx, replayNvlinkCheck)
+	first.stop(t)
+
+	recoveryID := "replay-event-" + generateShortTestID()
+
+	f.mu.Lock()
+	f.stored = append(f.stored, replayStoredEvent{id: recoveryID, check: replayNvlinkCheck, healthy: true})
+	f.mu.Unlock()
+
+	f.transport.refusal.Store(http.StatusUnprocessableEntity)
+
+	second := f.start(t, ctx)
+	assert.Equal(t, []string{recoveryID}, second.replayedIDs())
+	assert.Equal(t, int32(1), f.transport.refused.Load())
+	assert.Equal(t, string(model.AlreadyQuarantined), f.db.status(recoveryID))
+	assert.True(t, f.node(t, ctx).Spec.Unschedulable)
+
+	second.stop(t)
+
+	third := f.start(t, ctx)
+	assert.Empty(t, third.replayedIDs(), "a refused recovery must not be replayed at every start")
 }
