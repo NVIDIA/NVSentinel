@@ -240,16 +240,10 @@ func TestProcessNodeCondition_ClearsAfterAllGPUsRecoverWhenTruncated(t *testing.
 	}
 }
 
-// A GB200 NVL72 node raises three error codes on each of its four GPUs during an
-// NVSwitch reset, so one watch aggregates twelve entries. Twelve entries do not
-// fit in the limit even after they are shrunk to their identity, which is the
-// case tier 3 has to drop entries for. Every stored entry must still be one a
-// recovery event can match: a byte-level fragment carries no ErrorCode and no
-// entity token, so it would never be removed and the condition would stay True
-// after every fault had recovered.
-func TestTruncateConditionMessage_DropsWholeEntriesWhenShrunkEntriesOverflow(t *testing.T) {
-	connector := &K8sConnector{config: K8sConnectorConfig{MaxNodeConditionMessageLength: 1024, CompactedHealthEventMsgLen: 72}}
-
+// gb200NVSwitchResetMessages returns the twelve condition entries one watch holds
+// on a GB200 NVL72 node during an NVSwitch reset: three error codes on each of its
+// four GPUs.
+func gb200NVSwitchResetMessages(connector *K8sConnector) []string {
 	codes := []string{"DCGM_FR_FIELD_VIOLATION", "DCGM_FR_NVLINK_DOWN", "DCGM_FR_FABRIC_PROBE_STATE"}
 
 	var messages []string
@@ -262,11 +256,25 @@ func TestTruncateConditionMessage_DropsWholeEntriesWhenShrunkEntriesOverflow(t *
 		}
 	}
 
+	return messages
+}
+
+// A GB200 NVL72 node raises three error codes on each of its four GPUs during an
+// NVSwitch reset, so one watch aggregates twelve entries. Twelve entries do not
+// fit in the limit even after they are shrunk to their identity, which is the
+// case tier 3 has to drop entries for. Every stored entry must still be one a
+// recovery event can match: a byte-level fragment carries no ErrorCode and no
+// entity token, so it would never be removed and the condition would stay True
+// after every fault had recovered.
+func TestTruncateConditionMessage_DropsWholeEntriesWhenShrunkEntriesOverflow(t *testing.T) {
+	connector := &K8sConnector{config: K8sConnectorConfig{MaxNodeConditionMessageLength: 1024, CompactedHealthEventMsgLen: 72}}
+
+	messages := gb200NVSwitchResetMessages(connector)
 	require.Len(t, messages, 12)
 
 	result := connector.truncateNodeConditionMessage(messages)
 	require.LessOrEqual(t, len(result), 1024, "result must respect the limit: %q", result)
-	require.Contains(t, result, truncationSuffix, "dropped entries must be reported: %q", result)
+	require.True(t, strings.HasSuffix(result, ";"+truncationSuffix), "dropped entries must be reported: %q", result)
 
 	stored := parseMessages(result)
 	require.NotEmpty(t, stored, "at least one whole entry must survive: %q", result)
@@ -318,9 +326,11 @@ func TestProcessNodeCondition_ClearsAfterRecoveryWhenEntriesWereDropped(t *testi
 	require.LessOrEqual(t, len(node.Status.Conditions[0].Message), 1024)
 
 	// Entries really were dropped here, so this exercises the drop path and not just
-	// a message that happened to fit.
-	require.Contains(t, node.Status.Conditions[0].Message, truncationSuffix,
-		"expected dropped entries: %q", node.Status.Conditions[0].Message)
+	// a message that happened to fit. Shrunk entries carry "..." themselves, so check
+	// for the trailing marker and the entry count.
+	message := node.Status.Conditions[0].Message
+	require.True(t, strings.HasSuffix(message, ";"+truncationSuffix), "expected dropped entries: %q", message)
+	require.Less(t, len(parseMessages(message)), len(faults), "expected dropped entries: %q", message)
 
 	var recoveries []*protos.HealthEvent
 	for i := range 4 {
@@ -372,25 +382,14 @@ func TestProcessNodeCondition_TruncationSuffixAloneDoesNotHoldConditionTrue(t *t
 // dropped rather than the suffix pushing the message past the limit. The bound
 // holds from a limit of 4, the length of ";..." on its own.
 func TestTruncateConditionMessage_StaysWithinEveryLimit(t *testing.T) {
-	base := &K8sConnector{config: K8sConnectorConfig{MaxNodeConditionMessageLength: 1024, CompactedHealthEventMsgLen: 72}}
-
-	codes := []string{"DCGM_FR_FIELD_VIOLATION", "DCGM_FR_NVLINK_DOWN", "DCGM_FR_FABRIC_PROBE_STATE"}
-
-	var messages []string
-
-	for _, code := range codes {
-		for i := range 4 {
-			messages = append(messages, strings.TrimSuffix(
-				base.constructHealthEventMessage(
-					gpuFaultEvent("GpuNvlinkWatch", code, protos.RecommendedAction_RESTART_VM, i, int64(i))), ";"))
-		}
-	}
+	messages := gb200NVSwitchResetMessages(&K8sConnector{config: K8sConnectorConfig{
+		MaxNodeConditionMessageLength: 1024, CompactedHealthEventMsgLen: 72}})
 
 	for limit := 4; limit <= 1200; limit++ {
 		connector := &K8sConnector{config: K8sConnectorConfig{
 			MaxNodeConditionMessageLength: int64(limit), CompactedHealthEventMsgLen: 72}}
 
-		result := connector.truncateNodeConditionMessage(slices.Clone(messages))
+		result := connector.truncateNodeConditionMessage(messages)
 		require.LessOrEqual(t, len(result), limit, "limit %d: %q", limit, result)
 	}
 }

@@ -484,7 +484,7 @@ If the result still does not fit, the connector removes diagnostic text. It also
 
 A healthy event with entities clears an entry when the entry's entities are a superset of the event's entities. If the event has error codes, the entry must also have one of them. A healthy event with no entities clears every entry, whatever its error codes. A shortened UUID in an entry matches the full UUID of the event by its prefix, and every other entity of the event must also be in the entry.
 
-If the list still exceeds the limit, a byte-level cut is the final fallback. Lower this value to fit more health events into one condition. Raise it to keep more of the original text of each health event.
+If the list still exceeds the limit, the connector keeps the entries that fit whole, in order, and appends `;...` to mark that others were omitted. An omitted entry does not hold the condition `True`: once the kept entries recover, the condition clears. Only when no single entry fits does the connector cut the first entry at the byte level. Lower this value to fit more health events into one condition. Raise it to keep more of the original text of each health event.
 
 #### qps
 

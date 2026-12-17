@@ -1437,25 +1437,22 @@ func compactMessageField(msg string, maxLen int) string {
 // leadingEntriesWithin returns the longest prefix of messages whose ";"-joined
 // length is at most budget.
 func leadingEntriesWithin(messages []string, budget int) []string {
-	kept := make([]string, 0, len(messages))
 	length := 0
 
 	for i, msg := range messages {
-		separator := 0
+		needed := len(msg)
 		if i > 0 {
-			separator = 1 // ";"
+			needed++ // ";"
 		}
 
-		if length+separator+len(msg) > budget {
-			break
+		if length+needed > budget {
+			return messages[:i]
 		}
 
-		length += separator + len(msg)
-
-		kept = append(kept, msg)
+		length += needed
 	}
 
-	return kept
+	return messages
 }
 
 // truncateNodeConditionMessage builds the node condition message while respecting the max node condition
@@ -1527,9 +1524,10 @@ func (r *K8sConnector) truncateNodeConditionMessage(messages []string) string {
 	// fragment that is unmatchable in the way described above: this corner keeps the
 	// original defect. It is kept because ";..." alone names no fault at all, which
 	// TestTruncateConditionMessage asserts against. Reaching it needs one shrunk
-	// entry wider than maxLen less the suffix, 1020 bytes at the shipped 1024, where
-	// an entry shrunk to its identity runs to about a hundred. Real events cannot
-	// get here; only a limit set near the width of a single entry can.
+	// entry wider than maxLen less the suffix, 1020 bytes at the shipped 1024. A
+	// typical single-device entry shrunk to its identity runs to about a hundred, so
+	// this applies only to an unusually wide entry, such as one with many impacted
+	// entities, or to a limit set near the width of a single entry.
 	if budget > 0 {
 		return messages[0][:budget] + ";" + truncationSuffix
 	}
