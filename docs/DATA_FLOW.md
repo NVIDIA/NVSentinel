@@ -706,7 +706,7 @@ spec:
 - **Connection String**: `mongodb://mongodb-headless.{namespace}.svc.{clusterDomain}:27017/?replicaSet=rs0&tls=true` for the default in-cluster MongoDB (the Percona backend uses the host `mongodb-rs0`)
 - **Database**: `HealthEventsDatabase`
 - **Collection**: `HealthEvents`
-- **Indexes**: compound indexes on `healthevent` fields such as `nodename`, `agent` and `checkname`. With chart-managed indexes, [health event expiry](configuration/mongodb-store.md#expiry-with-fault-quarantine) uses a TTL index on `createdAt` only when fault-quarantine is disabled.
+- **Indexes**: compound indexes on `healthevent` fields such as `nodename`, `agent` and `checkname`. With chart-managed indexes, [health event expiry](configuration/mongodb-store.md#expiry-with-fault-quarantine) uses a TTL index on `createdAt`. With fault-quarantine enabled, fault-quarantine deletes expired events and the TTL index is four times the expiry.
 
 ### Kubernetes API Connections
 

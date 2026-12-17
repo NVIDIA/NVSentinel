@@ -20,9 +20,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -36,13 +36,32 @@ type deletingClient struct {
 	client.DatabaseClient
 	find    func(any, *client.FindOptions) (client.Cursor, error)
 	deletes []any
+	// Each query takes this long, or fails when its context ends first.
+	latency time.Duration
 }
 
-func (c *deletingClient) Find(_ context.Context, filter any, opts *client.FindOptions) (client.Cursor, error) {
+func (c *deletingClient) wait(ctx context.Context) error {
+	select {
+	case <-time.After(c.latency):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *deletingClient) Find(ctx context.Context, filter any, opts *client.FindOptions) (client.Cursor, error) {
+	if err := c.wait(ctx); err != nil {
+		return nil, err
+	}
+
 	return c.find(filter, opts)
 }
 
-func (c *deletingClient) DeleteManyDocuments(_ context.Context, filter any) (int64, error) {
+func (c *deletingClient) DeleteManyDocuments(ctx context.Context, filter any) (int64, error) {
+	if err := c.wait(ctx); err != nil {
+		return 0, err
+	}
+
 	c.deletes = append(c.deletes, filter)
 	return 1, nil
 }
@@ -155,14 +174,59 @@ func TestHealthEventsCleaner_PendingHandoffBSON(t *testing.T) {
 	}
 }
 
+// A batch of slow queries must not fail as a whole: every retry would repeat the same batch.
+func TestHealthEventsCleaner_LimitsEachQueryNotTheBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now()
+		db := &deletingClient{latency: 40 * time.Second}
+		db.find = func(any, *client.FindOptions) (client.Cursor, error) {
+			row := bson.M{"_id": 1, "createdAt": now.Add(-2 * time.Hour)}
+			return mongo.NewCursorFromDocuments([]any{row}, nil, nil)
+		}
+		cleaner := &healthEventsCleaner{db: db, deleter: db, retention: time.Hour}
+
+		deleted, err := cleaner.run(t.Context(), now)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, deleted)
+
+		db.latency = cleanupQueryTimeout + time.Second
+		_, err = cleaner.run(t.Context(), now)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+}
+
+func TestHealthEventsCleaner_KeepsUndecodableEventAndBoundsTheDelete(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	old := now.Add(-48 * time.Hour)
+	db := &deletingClient{}
+	db.find = func(any, *client.FindOptions) (client.Cursor, error) {
+		return mongo.NewCursorFromDocuments([]any{
+			// The handoff rule reads this timestamp.
+			bson.M{"_id": 1, "createdAt": old, "healtheventstatus": bson.M{"drainfinishtimestamp": "bad"}},
+			// No rule reads this one.
+			bson.M{"_id": 2, "createdAt": old.Add(time.Minute),
+				"healtheventstatus": bson.M{"quarantinefinishtimestamp": "bad"}},
+			bson.M{"_id": 3, "createdAt": old.Add(time.Hour)},
+		}, nil, nil)
+	}
+	cleaner := &healthEventsCleaner{db: db, deleter: db, retention: 24 * time.Hour}
+
+	_, err := cleaner.run(t.Context(), now)
+	require.NoError(t, err)
+	require.Equal(t, []any{map[string]any{
+		fieldCreatedAt: map[string]any{"$gte": old.Add(time.Minute), "$lte": old.Add(time.Hour)},
+		operatorOr: []any{map[string]any{
+			fieldDocumentID:      map[string]any{operatorIn: []any{int32(2), int32(3)}},
+			fieldNodeQuarantined: storedStatus(""),
+			fieldDrainStatus:     storedStatus(""),
+		}},
+	}}, db.deletes)
+}
+
 func TestHealthEventsCleaner_ResumesAfterFullPassOfProtectedDrains(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	old := now.Add(-48 * time.Hour)
-	page := make([]expiredHealthEvent, cleanupBatchSize)
-	for i := range page {
-		page[i].CreatedAt = old
-		page[i].Status.UserPodsEvictionStatus.Status = "InProgress"
-	}
+	draining := bson.M{"userpodsevictionstatus": bson.M{"status": "InProgress"}}
 
 	db := &deletingClient{}
 	cleaner := &healthEventsCleaner{db: db, deleter: db, retention: 24 * time.Hour}
@@ -171,7 +235,7 @@ func TestHealthEventsCleaner_ResumesAfterFullPassOfProtectedDrains(t *testing.T)
 		require.EqualValues(t, cleanupBatchSize, *opts.Limit)
 		require.Equal(t, bson.D{{Key: "createdAt", Value: 1}, {Key: "_id", Value: 1}}, opts.Sort)
 		if reads > 0 {
-			pos := batchedQueryPosition{set: true, createdAt: old, id: reads*cleanupBatchSize - 1}
+			pos := batchedQueryPosition{set: true, createdAt: old, id: int32(reads*cleanupBatchSize - 1)}
 			require.Equal(t, pos.filter(map[string]any{"createdAt": map[string]any{"$lt": now.Add(-cleaner.retention)}}), filter)
 		}
 
@@ -181,15 +245,14 @@ func TestHealthEventsCleaner_ResumesAfterFullPassOfProtectedDrains(t *testing.T)
 			return mongo.NewCursorFromDocuments([]any{row}, nil, nil)
 		}
 
+		page := make([]any, cleanupBatchSize)
 		for i := range page {
-			page[i].ID = (reads-1)*cleanupBatchSize + i
+			page[i] = bson.M{"_id": (reads-1)*cleanupBatchSize + i, "createdAt": old, "healtheventstatus": draining}
 		}
-		cursor := &MockCursor{}
-		cursor.On("All", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
-			*args.Get(1).(*[]expiredHealthEvent) = page
-		}).Return(nil)
+		// The position also moves past a last event that cannot be decoded.
+		page[cleanupBatchSize-1].(bson.M)["healtheventstatus"] = "bad"
 
-		return cursor, nil
+		return mongo.NewCursorFromDocuments(page, nil, nil)
 	}
 
 	deleted, err := cleaner.run(t.Context(), now)

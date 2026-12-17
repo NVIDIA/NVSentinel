@@ -25,10 +25,10 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/store-client/pkg/client"
-	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
 
 const (
@@ -38,7 +38,9 @@ const (
 	healthEventsCleanupInterval = time.Hour
 	cleanupBatchSize            = 1000
 	cleanupMaxBatches           = 100
-	cleanupBatchTimeout         = time.Minute
+	// Each query gets its own limit. A batch runs up to three lookups for every node in it,
+	// so a limit on the batch would fail the same large batch on every retry.
+	cleanupQueryTimeout = time.Minute
 
 	fieldNodeQuarantined = "healtheventstatus.nodequarantined"
 	fieldDrainStatus     = "healtheventstatus.userpodsevictionstatus.status"
@@ -50,13 +52,22 @@ var (
 	quarantineEndedStatuses = []string{string(model.UnQuarantined), string(model.Cancelled)}
 )
 
+// expiredHealthEvent has only the fields that the cleanup rules read, so a malformed value
+// in any other field does not stop the decode.
 type expiredHealthEvent struct {
 	ID          any       `bson:"_id"`
 	CreatedAt   time.Time `bson:"createdAt"`
 	HealthEvent struct {
 		NodeName string `bson:"nodename"`
 	} `bson:"healthevent"`
-	Status datastore.HealthEventStatus `bson:"healtheventstatus"`
+	Status struct {
+		NodeQuarantined        *string `bson:"nodequarantined"`
+		UserPodsEvictionStatus struct {
+			Status string `bson:"status"`
+		} `bson:"userpodsevictionstatus"`
+		DrainFinishTimestamp *timestamppb.Timestamp `bson:"drainfinishtimestamp"`
+		FaultRemediated      any                    `bson:"faultremediated"`
+	} `bson:"healtheventstatus"`
 }
 
 type healthEventsCleaner struct {
@@ -173,11 +184,7 @@ func (c *healthEventsCleaner) run(ctx context.Context, now time.Time) (int64, er
 			c.retention = retention
 		}
 
-		batchCtx, cancel := context.WithTimeout(ctx, cleanupBatchTimeout)
-		deleted, err := c.deleteBatch(batchCtx, now.Add(-c.retention))
-
-		cancel()
-
+		deleted, err := c.deleteBatch(ctx, now.Add(-c.retention))
 		total += deleted
 
 		if err != nil {
@@ -197,6 +204,29 @@ func (c *healthEventsCleaner) run(ctx context.Context, now time.Time) (int64, er
 }
 
 func (c *healthEventsCleaner) deleteBatch(ctx context.Context, cutoff time.Time) (int64, error) {
+	events, next, err := c.findExpired(ctx, cutoff)
+	if err != nil {
+		return 0, err
+	}
+
+	deleted, err := c.deleteEvents(ctx, events, cutoff)
+	if err != nil {
+		return deleted, err
+	}
+
+	c.next = next
+
+	return deleted, nil
+}
+
+// findExpired reads one batch, oldest first, and returns the position after a full batch.
+// An event that cannot be decoded stays in the store, and the position moves past it.
+func (c *healthEventsCleaner) findExpired(
+	ctx context.Context, cutoff time.Time,
+) ([]expiredHealthEvent, batchedQueryPosition, error) {
+	ctx, cancel := context.WithTimeout(ctx, cleanupQueryTimeout)
+	defer cancel()
+
 	filter := c.next.filter(map[string]any{fieldCreatedAt: map[string]any{"$lt": cutoff}})
 	limit := int64(cleanupBatchSize)
 
@@ -205,27 +235,47 @@ func (c *healthEventsCleaner) deleteBatch(ctx context.Context, cutoff time.Time)
 		Limit: &limit,
 	})
 	if err != nil {
-		return 0, fmt.Errorf("find expired health events: %w", err)
+		return nil, batchedQueryPosition{}, fmt.Errorf("find expired health events: %w", err)
 	}
 
-	var events []expiredHealthEvent
-	if err := cursor.All(ctx, &events); err != nil {
-		return 0, fmt.Errorf("read expired health events: %w", err)
+	defer cursor.Close(ctx)
+
+	// The sort key decodes on its own, so the position can move past an event that does not.
+	var (
+		events []expiredHealthEvent
+		read   int
+		last   struct {
+			ID        any       `bson:"_id"`
+			CreatedAt time.Time `bson:"createdAt"`
+		}
+	)
+
+	for cursor.Next(ctx) {
+		if err := cursor.Decode(&last); err != nil {
+			return nil, batchedQueryPosition{}, fmt.Errorf("read expired health events: %w", err)
+		}
+
+		read++
+
+		var event expiredHealthEvent
+		if err := cursor.Decode(&event); err != nil {
+			slog.Warn("Keeping an expired health event that cannot be decoded", "id", last.ID, "error", err)
+
+			continue
+		}
+
+		events = append(events, event)
 	}
 
-	deleted, err := c.deleteEvents(ctx, events, cutoff)
-	if err != nil {
-		return deleted, err
+	if err := cursor.Err(); err != nil {
+		return nil, batchedQueryPosition{}, fmt.Errorf("read expired health events: %w", err)
 	}
 
-	c.next = batchedQueryPosition{}
-
-	if len(events) == cleanupBatchSize {
-		last := events[len(events)-1]
-		c.next = batchedQueryPosition{createdAt: last.CreatedAt, id: last.ID, set: true}
+	if read < cleanupBatchSize {
+		return events, batchedQueryPosition{}, nil
 	}
 
-	return deleted, nil
+	return events, batchedQueryPosition{createdAt: last.CreatedAt, id: last.ID, set: true}, nil
 }
 
 // Group candidates by the state that made them eligible. A worker may have opened
@@ -236,9 +286,9 @@ type cleanupState struct {
 }
 
 func (event expiredHealthEvent) state() cleanupState {
-	state := cleanupState{drain: string(event.Status.UserPodsEvictionStatus.Status)}
+	state := cleanupState{drain: event.Status.UserPodsEvictionStatus.Status}
 	if event.Status.NodeQuarantined != nil {
-		state.quarantine = string(*event.Status.NodeQuarantined)
+		state.quarantine = *event.Status.NodeQuarantined
 	}
 
 	return state
@@ -260,7 +310,11 @@ func storedStatus(value string) any {
 	return value
 }
 
-func (c *healthEventsCleaner) remove(ctx context.Context, groups cleanupGroups, cutoff time.Time) (int64, error) {
+// remove deletes the grouped events of a batch. first and last are the createdAt bounds of
+// that batch, so the delete scans only its part of the createdAt index.
+func (c *healthEventsCleaner) remove(
+	ctx context.Context, groups cleanupGroups, first, last time.Time,
+) (int64, error) {
 	if len(groups) == 0 {
 		return 0, nil
 	}
@@ -285,8 +339,11 @@ func (c *healthEventsCleaner) remove(ctx context.Context, groups cleanupGroups, 
 		}
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, cleanupQueryTimeout)
+	defer cancel()
+
 	deleted, err := c.deleter.DeleteManyDocuments(ctx, map[string]any{
-		fieldCreatedAt: map[string]any{"$lt": cutoff}, operatorOr: matches,
+		fieldCreatedAt: map[string]any{"$gte": first, "$lte": last}, operatorOr: matches,
 	})
 	if err != nil {
 		return 0, fmt.Errorf("delete expired health events: %w", err)
@@ -300,6 +357,10 @@ func (c *healthEventsCleaner) remove(ctx context.Context, groups cleanupGroups, 
 func (c *healthEventsCleaner) deleteEvents(
 	ctx context.Context, events []expiredHealthEvent, cutoff time.Time,
 ) (int64, error) {
+	if len(events) == 0 {
+		return 0, nil
+	}
+
 	candidates := cleanupGroups{}
 
 	var ends []expiredHealthEvent
@@ -328,12 +389,14 @@ func (c *healthEventsCleaner) deleteEvents(
 		candidates.add(event)
 	}
 
-	deleted, err := c.remove(ctx, candidates, cutoff)
+	first, last := events[0].CreatedAt, events[len(events)-1].CreatedAt
+
+	deleted, err := c.remove(ctx, candidates, first, last)
 	if err != nil || len(ends) == 0 {
 		return deleted, err
 	}
 
-	n, err := c.deleteEnds(ctx, ends, cutoff)
+	n, err := c.deleteEnds(ctx, ends, first, last)
 
 	return deleted + n, err
 }
@@ -350,7 +413,7 @@ func (event expiredHealthEvent) pendingHandoff(cutoff time.Time) bool {
 	status := event.Status
 	drain := status.UserPodsEvictionStatus.Status
 
-	return (drain == datastore.Status(model.StatusSucceeded) || drain == datastore.Status(model.AlreadyDrained)) &&
+	return (drain == string(model.StatusSucceeded) || drain == string(model.AlreadyDrained)) &&
 		status.FaultRemediated == nil && status.DrainFinishTimestamp != nil &&
 		!status.DrainFinishTimestamp.AsTime().Before(cutoff)
 }
@@ -386,7 +449,7 @@ func (c *healthEventsCleaner) keepQuarantined(ctx context.Context, sessions map[
 // Cold start needs each later end marker while an older drain is InProgress.
 // Check for a surviving quarantine record too, including one skipped by the delete guard.
 func (c *healthEventsCleaner) deleteEnds(
-	ctx context.Context, ends []expiredHealthEvent, cutoff time.Time,
+	ctx context.Context, ends []expiredHealthEvent, first, last time.Time,
 ) (int64, error) {
 	oldest := map[string]time.Time{}
 	candidates := cleanupGroups{}
@@ -416,7 +479,7 @@ func (c *healthEventsCleaner) deleteEnds(
 		}
 	}
 
-	return c.remove(ctx, candidates, cutoff)
+	return c.remove(ctx, candidates, first, last)
 }
 
 func (c *healthEventsCleaner) eventTime(ctx context.Context, filter map[string]any, order int) (time.Time, error) {
@@ -428,6 +491,9 @@ func (c *healthEventsCleaner) eventTime(ctx context.Context, filter map[string]a
 	var event struct {
 		CreatedAt time.Time `bson:"createdAt"`
 	}
+
+	ctx, cancel := context.WithTimeout(ctx, cleanupQueryTimeout)
+	defer cancel()
 
 	result, err := c.db.FindOne(ctx, filter, opts)
 	if err == nil {

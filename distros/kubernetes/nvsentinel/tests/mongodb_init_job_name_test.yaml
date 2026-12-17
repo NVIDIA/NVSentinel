@@ -39,7 +39,7 @@ tests:
       - equal:
           path: metadata.name
           # &defaultName names this value; the tests below reuse it as *defaultName.
-          value: &defaultName create-mongodb-database-2592000-f2dfdcc5
+          value: &defaultName create-mongodb-database-2592000-038d3880
         documentSelector:
           path: kind
           value: Job
@@ -173,9 +173,9 @@ tests:
           path: kind
           value: Job
 
-  # fault-quarantine changes the init script, so the Job runs again and drops
-  # the TTL index that would delete the events the cleaner keeps.
-  - it: changes the name and drops the health events TTL index with fault-quarantine
+  # fault-quarantine changes the init script, so the Job runs again and moves the TTL index
+  # to four times the expiry. At the expiry it would delete the events the cleaner keeps.
+  - it: changes the name and sets the health events TTL index to four times the expiry with fault-quarantine
     set:
       global.faultQuarantine.enabled: true
     asserts:
@@ -187,7 +187,7 @@ tests:
           value: Job
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
-          pattern: "dropTTL\\('\\$MONGODB_COLLECTION_NAME', 'createdAt'\\);"
+          pattern: "ensureTTL\\('\\$MONGODB_COLLECTION_NAME', 'createdAt', 4\\);"
         documentSelector:
           path: kind
           value: Job

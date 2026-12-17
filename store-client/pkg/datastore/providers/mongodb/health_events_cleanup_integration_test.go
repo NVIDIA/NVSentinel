@@ -18,7 +18,9 @@ package mongodb
 
 import (
 	"context"
+	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -29,56 +31,28 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/nvidia/nvsentinel/store-client/pkg/client"
+	"github.com/nvidia/nvsentinel/store-client/pkg/config"
 )
 
-// cleanupTestClient runs the cleaner's filters on a real collection.
-type cleanupTestClient struct {
-	client.DatabaseClient
-	collection   *mongo.Collection
+// hookedDeleter runs beforeDelete once, then deletes through the MongoDB client.
+type hookedDeleter struct {
+	client.DocumentDeleter
 	beforeDelete func(context.Context)
 }
 
-func (c cleanupTestClient) Find(ctx context.Context, filter any, opts *client.FindOptions) (client.Cursor, error) {
-	findOptions := options.Find()
-	if opts != nil && opts.Sort != nil {
-		findOptions.SetSort(opts.Sort)
+func (d *hookedDeleter) DeleteManyDocuments(ctx context.Context, filter any) (int64, error) {
+	if d.beforeDelete != nil {
+		d.beforeDelete(ctx)
+		d.beforeDelete = nil
 	}
 
-	if opts != nil && opts.Limit != nil {
-		findOptions.SetLimit(*opts.Limit)
-	}
-
-	return c.collection.Find(ctx, filter, findOptions)
+	return d.DocumentDeleter.DeleteManyDocuments(ctx, filter)
 }
 
-func (c cleanupTestClient) FindOne(
-	ctx context.Context, filter any, opts *client.FindOneOptions,
-) (client.SingleResult, error) {
-	findOptions := options.FindOne()
-	if opts != nil && opts.Sort != nil {
-		findOptions.SetSort(opts.Sort)
-	}
-
-	return c.collection.FindOne(ctx, filter, findOptions), nil
-}
-
-func (c *cleanupTestClient) DeleteManyDocuments(ctx context.Context, filter any) (int64, error) {
-	if c.beforeDelete != nil {
-		c.beforeDelete(ctx)
-		c.beforeDelete = nil
-	}
-
-	result, err := c.collection.DeleteMany(ctx, filter)
-	if err != nil {
-		return 0, err
-	}
-
-	return result.DeletedCount, nil
-}
-
-// NVSENTINEL_TEST_MONGODB_URI must point to a disposable MongoDB. The test uses its own database
-// and drops it.
-func newCleanupCollection(t *testing.T) *mongo.Collection {
+// newCleanupClient returns the client that the adapter gives the cleaner in production, and its
+// collection for the test's own reads and writes. NVSENTINEL_TEST_MONGODB_URI must point to a
+// disposable MongoDB. The test uses its own database and drops it.
+func newCleanupClient(t *testing.T) (*client.MongoDBClient, *mongo.Collection) {
 	t.Helper()
 
 	uri := os.Getenv("NVSENTINEL_TEST_MONGODB_URI")
@@ -98,11 +72,54 @@ func newCleanupCollection(t *testing.T) *mongo.Collection {
 		require.NoError(t, mongoClient.Disconnect(ctx))
 	})
 
-	return database.Collection("HealthEvents")
+	// The client connects only to a collection that exists.
+	require.NoError(t, database.CreateCollection(t.Context(), "HealthEvents"))
+
+	t.Setenv("DATASTORE_PROVIDER", "")
+	t.Setenv(config.EnvMongoDBURI, uri)
+	t.Setenv(config.EnvMongoDBDatabaseName, database.Name())
+	t.Setenv(config.EnvMongoDBCollectionName, "HealthEvents")
+	t.Setenv(config.EnvMongoDBPingTimeoutTotalSeconds, "30")
+	t.Setenv(config.EnvMongoDBPingIntervalSeconds, "1")
+
+	dbConfig, err := config.NewDatabaseConfigFromEnvWithDefaults("")
+	require.NoError(t, err)
+
+	db, err := client.NewMongoDBClient(t.Context(), dbConfig)
+	require.NoError(t, err)
+
+	t.Cleanup(func() { require.NoError(t, db.Close(context.Background())) })
+
+	return db, database.Collection("HealthEvents")
+}
+
+// The adapter starts the cleaner with the same call.
+func TestHealthEventsCleaner_Integration_StartedCleanerDeletesExpiredEvents(t *testing.T) {
+	db, collection := newCleanupClient(t)
+	ctx := t.Context()
+
+	_, err := collection.InsertMany(ctx, []any{
+		bson.M{"_id": "expired", "createdAt": time.Now().Add(-2 * time.Hour)},
+		bson.M{"_id": "recent", "createdAt": time.Now()},
+	})
+	require.NoError(t, err)
+
+	path := filepath.Join(t.TempDir(), "retention-seconds")
+	require.NoError(t, os.WriteFile(path, []byte("3600"), 0600))
+	t.Setenv(envCleanupEnabled, "true")
+
+	cleaner := startHealthEventsCleaner(ctx, db, path)
+	require.NotNil(t, cleaner)
+	t.Cleanup(func() { require.NoError(t, cleaner.stop(context.Background())) })
+
+	require.Eventually(t, func() bool {
+		return errors.Is(collection.FindOne(ctx, bson.M{"_id": "expired"}).Err(), mongo.ErrNoDocuments)
+	}, 30*time.Second, 100*time.Millisecond)
+	require.NoError(t, collection.FindOne(ctx, bson.M{"_id": "recent"}).Err())
 }
 
 func TestHealthEventsCleaner_Integration_KeepsDrainsInProgressAndOpenQuarantines(t *testing.T) {
-	collection := newCleanupCollection(t)
+	db, collection := newCleanupClient(t)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 
@@ -195,7 +212,6 @@ func TestHealthEventsCleaner_Integration_KeepsDrainsInProgressAndOpenQuarantines
 		}
 	}
 
-	db := &cleanupTestClient{collection: collection}
 	cleaner := &healthEventsCleaner{db: db, deleter: db, retention: 7 * day}
 
 	deleted, err := cleaner.run(ctx, now)
@@ -224,7 +240,7 @@ func TestHealthEventsCleaner_Integration_KeepsDrainsInProgressAndOpenQuarantines
 }
 
 func TestHealthEventsCleaner_Integration_StateChangesKeepTheEventAndItsEnd(t *testing.T) {
-	collection := newCleanupCollection(t)
+	db, collection := newCleanupClient(t)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 
@@ -248,11 +264,11 @@ func TestHealthEventsCleaner_Integration_StateChangesKeepTheEventAndItsEnd(t *te
 		require.EqualValues(t, 1, res.ModifiedCount)
 	}
 
-	db := &cleanupTestClient{collection: collection, beforeDelete: func(ctx context.Context) {
+	deleter := &hookedDeleter{DocumentDeleter: db, beforeDelete: func(ctx context.Context) {
 		update(ctx, "pending", "healtheventstatus.nodequarantined", "Quarantined")
 		update(ctx, "fault", "healtheventstatus.userpodsevictionstatus.status", "InProgress")
 	}}
-	cleaner := healthEventsCleaner{db: db, deleter: db, retention: time.Hour}
+	cleaner := healthEventsCleaner{db: db, deleter: deleter, retention: time.Hour}
 	deleted, err := cleaner.run(ctx, now)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, deleted)
@@ -268,7 +284,7 @@ func TestHealthEventsCleaner_Integration_StateChangesKeepTheEventAndItsEnd(t *te
 }
 
 func TestHealthEventsCleaner_Integration_PagesPastProtectedEventsWithEqualTimestamps(t *testing.T) {
-	collection := newCleanupCollection(t)
+	db, collection := newCleanupClient(t)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 
@@ -283,7 +299,6 @@ func TestHealthEventsCleaner_Integration_PagesPastProtectedEventsWithEqualTimest
 	docs = append(docs, bson.M{"_id": cleanupBatchSize, "createdAt": old})
 	_, err := collection.InsertMany(ctx, docs)
 	require.NoError(t, err)
-	db := &cleanupTestClient{collection: collection}
 	cleaner := healthEventsCleaner{db: db, deleter: db}
 	n, err := cleaner.deleteBatch(ctx, cutoff)
 	require.NoError(t, err)

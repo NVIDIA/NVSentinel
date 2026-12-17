@@ -27,13 +27,15 @@ if (!db.getCollectionNames().includes('$MONGODB_MAINTENANCE_EVENT_COLLECTION_NAM
   print('Collection already exists: $MONGODB_MAINTENANCE_EVENT_COLLECTION_NAME');
 }
 
-// createIndex if missing; collMod if expireAfterSeconds changed
-function ensureTTL(collName, field) {
+// createIndex if missing; collMod if expireAfterSeconds changed.
+// multiple scales the expiry, up to the largest expireAfterSeconds that MongoDB accepts.
+function ensureTTL(collName, field, multiple) {
   var raw = '$MONGODB_COLLECTION_EXPIRY_SECONDS';
   var secs = Number(raw);
   if (raw === '' || !Number.isInteger(secs) || secs < 0) {
     throw new Error('MONGODB_COLLECTION_EXPIRY_SECONDS must be a non-negative integer, got ' + JSON.stringify(raw));
   }
+  secs = Math.min(secs * (multiple || 1), 2147483647);
   var key = {};
   key[field] = 1;
   var existing = db.getCollection(collName).getIndexes().find(function(idx) {
@@ -58,19 +60,9 @@ function ensureTTL(collName, field) {
 {{- $datastore := (.Values.global).datastore | default dict }}
 {{- if and (dig "faultQuarantine" "enabled" false (.Values.global | default dict)) (or (not $datastore) (eq $datastore.provider "mongodb")) }}
 // The fault-quarantine pod removes expired health events and keeps the events of active work.
-// The TTL index cannot make that distinction.
-function dropTTL(collName, field) {
-  var existing = db.getCollection(collName).getIndexes().find(function(idx) {
-    return idx.key && idx.key[field] === 1 && Object.keys(idx.key).length === 1 && idx.expireAfterSeconds != null;
-  });
-  if (existing) {
-    db.getCollection(collName).dropIndex(existing.name);
-    print('Dropped TTL index ' + collName + '.' + field);
-  } else {
-    print('No TTL index on ' + collName + '.' + field);
-  }
-}
-dropTTL('$MONGODB_COLLECTION_NAME', 'createdAt');
+// The TTL index cannot make that distinction. It stays at four times the expiry, so events
+// still expire when no fault-quarantine pod runs the cleanup.
+ensureTTL('$MONGODB_COLLECTION_NAME', 'createdAt', 4);
 // The cleanup looks up the event that ended a node's quarantine.
 db.$MONGODB_COLLECTION_NAME.createIndex({
   'healthevent.nodename': 1,
