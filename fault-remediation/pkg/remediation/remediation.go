@@ -169,7 +169,10 @@ func (c *FaultRemediationClient) CreateMaintenanceResource(ctx context.Context, 
 		return crName, nil
 	}
 
-	recommendedActionName := model.GetEffectiveActionName(healthEvent)
+	recommendedActionName := healthEventData.Action
+	if recommendedActionName == "" {
+		recommendedActionName = model.GetEffectiveActionName(healthEvent)
+	}
 
 	maintenanceResource, selectedTemplate, actionKey, err :=
 		c.selectRemediationActionAndTemplate(ctx, recommendedActionName, healthEvent.NodeName)
