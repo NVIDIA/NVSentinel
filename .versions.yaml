@@ -37,7 +37,7 @@ languages:
 # Build & Package Management
 build_tools:
   # renovate: datasource=pypi depName=poetry depType=build_tools
-  poetry: '2.5.2'
+  poetry: '2.5.3'
   # renovate: datasource=pypi depName=poetry-plugin-export depType=build_tools
   poetry_plugin_export: '1.10.2'
 
