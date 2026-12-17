@@ -196,7 +196,7 @@ func newNodeUIDWatcher(nodeName string) *nodeuid.Watcher {
 // latched faults.
 func setNodeUIDSource(enabled []checks.TransactionalCheck, src checks.NodeUIDSource) {
 	for _, chk := range enabled {
-		if s, ok := chk.(interface{ SetNodeUIDSource(checks.NodeUIDSource) }); ok {
+		if s, ok := chk.(checks.NodeUIDTracker); ok {
 			s.SetNodeUIDSource(src)
 		}
 	}

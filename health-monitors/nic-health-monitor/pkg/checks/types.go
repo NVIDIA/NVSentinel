@@ -89,6 +89,12 @@ type NodeUIDSource interface {
 	NodeUID() string
 }
 
+// NodeUIDTracker is a check that reports its outstanding faults again when
+// the Node UID changes. The monitor gives each such check its NodeUIDSource.
+type NodeUIDTracker interface {
+	SetNodeUIDSource(src NodeUIDSource)
+}
+
 // CheckCategory indicates whether a check monitors port/device state or
 // counters. The orchestrator runs each category on its own polling loop
 // so counter checks can run on a fixed fast cadence regardless of the

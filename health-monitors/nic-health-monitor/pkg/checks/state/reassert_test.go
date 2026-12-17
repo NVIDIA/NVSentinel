@@ -874,6 +874,73 @@ func TestIBState_NodeRecreated_FatalPortNowInitNotReasserted(t *testing.T) {
 	runSilent(t, check, 2, "reported once")
 }
 
+// A port reported FATAL that is now DOWN with Polling still confirms the
+// FATAL: the port is DOWN, although Polling alone is not fatal.
+func TestIBState_NodeRecreated_FatalPortNowPollingReasserted(t *testing.T) {
+	t.Parallel()
+
+	mgr, _, _ := newStateManagerForTest(t, "boot-1")
+	node := threeIBCardNode()
+	reader := node.reader()
+	src := &fakeNodeUID{uid: "uid-1"}
+
+	check := newIBCheck(t, node, reader, mgr, src)
+	reportPortLoss(t, node, check)
+
+	node.ib["mlx5_0"].ports[1] = stubPort{state: "DOWN", physState: "Polling", linkLayer: "InfiniBand"}
+	runSilent(t, check, 1, "Disabled to Polling while DOWN reports nothing")
+
+	src.uid = "uid-2"
+
+	events, err := check.Run()
+	require.NoError(t, err)
+
+	port := eventsMentioning(events, "Port mlx5_0 port 1")
+	require.Len(t, port, 1, "DOWN with Polling confirms the FATAL")
+	assert.True(t, port[0].IsFatal)
+	assert.Equal(t, pb.RecommendedAction_REPLACE_VM, port[0].RecommendedAction)
+	assertForcePublished(t, port)
+
+	runSilent(t, check, 2, "reported once")
+}
+
+// A port reported non-fatal is reported again, non-fatal, while it stays
+// unhealthy.
+func TestIBState_NodeRecreated_NonFatalPortReasserted(t *testing.T) {
+	t.Parallel()
+
+	mgr, _, _ := newStateManagerForTest(t, "boot-1")
+	node := threeIBCardNode()
+	reader := node.reader()
+	src := &fakeNodeUID{uid: "uid-1"}
+
+	check := newIBCheck(t, node, reader, mgr, src)
+	settle(t, check)
+
+	node.ib["mlx5_0"].ports[1] = stubPort{state: "INIT", physState: "LinkUp", linkLayer: "InfiniBand"}
+
+	events, err := check.Run()
+	require.NoError(t, err)
+
+	port := eventsMentioning(events, "Port mlx5_0 port 1")
+	require.Len(t, port, 1)
+	require.False(t, port[0].IsFatal, "INIT is reported non-fatal")
+
+	src.uid = "uid-2"
+
+	events, err = check.Run()
+	require.NoError(t, err)
+
+	port = eventsMentioning(events, "Port mlx5_0 port 1")
+	require.Len(t, port, 1, "an INIT port reported non-fatal is reported again")
+	assert.False(t, port[0].IsFatal)
+	assert.False(t, port[0].IsHealthy)
+	assert.Equal(t, pb.RecommendedAction_NONE, port[0].RecommendedAction)
+	assertForcePublished(t, port)
+
+	runSilent(t, check, 2, "reported once")
+}
+
 // A missing character device is re-reported while the baseline is owed
 // because another device is unreadable.
 func TestIBCharDev_NodeRecreated_UnreadableDeviceDoesNotBlockOthers(t *testing.T) {

@@ -67,9 +67,17 @@ func deviceFault(device string) string { return "device/" + device }
 func portGoneFault(key string) string  { return "port-gone/" + key }
 func portStateFault(key string) string { return "port/" + key }
 
+// The monitor finds the checks that take a NodeUIDSource through
+// checks.NodeUIDTracker, so a check that stops implementing it fails the
+// build here instead of silently losing the re-report.
+var (
+	_ checks.NodeUIDTracker = (*InfiniBandStateCheck)(nil)
+	_ checks.NodeUIDTracker = (*EthernetStateCheck)(nil)
+	_ checks.NodeUIDTracker = (*InfiniBandCharDeviceCheck)(nil)
+)
+
 // SetNodeUIDSource sets where the check reads the current Node UID. Without
-// a source, or while it returns "", outstanding faults are never reported
-// again (the behaviour before Node UIDs were tracked).
+// a source, or while it returns "", outstanding faults are never reported again.
 func (b *baseStateCheck) SetNodeUIDSource(src checks.NodeUIDSource) {
 	b.nodeUIDs = src
 }
@@ -284,12 +292,16 @@ func forcePublishIf(evt *pb.HealthEvent, reportedElsewhere bool) *pb.HealthEvent
 // holds the fault. Unmarked, such a repeat writes nothing, and while the copy
 // is less than a minute old the connector accepts it without reading the
 // Node, so a monitor pod that outlives the Node replacement could have its
-// re-report acknowledged and never written. A write reads the Node first:
-// while the object still belongs to the replaced Node the publish fails, and
-// the staged UID is discarded, so the next poll reports the fault again. The
-// connector writes a fault with the key once on each monitor connection, and
-// checks the Node before it accepts a later repeat with the key. In database
-// mode no component acts on it.
+// re-report acknowledged and never written. A write reads the Node first and
+// is refused while the object still belongs to the replaced Node. The
+// deployment platform connector returns that error, so the staged UID is
+// discarded and the next poll reports the fault again. The DaemonSet has
+// already acknowledged the event when it queued it: it retries the write for
+// its retry window and then drops it, and the fault is reported again only
+// at its next reported change, the next reboot baseline or the next UID
+// change. The connector writes a fault with the key once on each monitor
+// connection, and checks the Node before it accepts a later repeat with the
+// key. In database mode no component acts on it.
 func forcePublish(evt *pb.HealthEvent) *pb.HealthEvent {
 	if evt == nil {
 		return nil
