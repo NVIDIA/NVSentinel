@@ -112,6 +112,36 @@ func resolveSupersession(
 	return resolved, err
 }
 
+func TestRecoveryAfter(t *testing.T) {
+	now := time.Now()
+	previous := recoveryRecord(now, true, nil)
+	store := &latestEventStoreStub{events: []datastore.HealthEventWithStatus{previous}}
+	current, err := parseStoredRecord(previous)
+	require.NoError(t, err)
+	check := func(at time.Time, id string, want bool) {
+		_, effects, err := newSupersessionResolver(store, now).resolve(t.Context(), current, at, id)
+		require.NoError(t, err)
+		later, err := RecoveryAfter(withRecoveryEffects(t.Context(), effects), id, "event-id")
+		require.NoError(t, err)
+		require.Equal(t, want, later)
+	}
+	check(now.Add(-time.Second), "z", false)
+	check(now, "a", false)
+	check(now, "z", true)
+	check(now.Add(time.Second), "a", true)
+
+	store.events = nil
+	_, effects, err := newSupersessionResolver(store, now).resolve(t.Context(), current, now, "z")
+	require.NoError(t, err)
+	ctx := withRecoveryEffects(t.Context(), effects)
+	_, err = RecoveryAfter(ctx, "z", "event-id")
+	require.ErrorContains(t, err, "cannot verify")
+	previous.RawEvent["healthevent"].(map[string]any)["nodeName"] = "node-b"
+	store.events = []datastore.HealthEventWithStatus{previous}
+	_, err = RecoveryAfter(ctx, "z", "event-id")
+	require.ErrorContains(t, err, "cannot verify")
+}
+
 func TestSupersessionResolver_FullyClearedFailure_SkipsEvent(t *testing.T) {
 	base := time.Date(2026, 8, 28, 12, 0, 0, 0, time.UTC)
 	failure := recoveryRecord(base, false, []any{impactedEntity("0"), impactedEntity("1")})

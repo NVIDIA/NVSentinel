@@ -100,6 +100,59 @@ func (c *ValidationClient) CheckRecovery(n *corev1.Node, id string) error {
 	return nil
 }
 
+// TrackRecovery runs in the same versioned Node mutation as the fault removal.
+// An empty remainder means the final record stays in place until confirmation.
+func (c *ValidationClient) TrackRecovery(ctx context.Context, n *corev1.Node, id, remaining string) error {
+	if !c.UsesHandoff() || n.Annotations[a.HandoffKey] == "" {
+		return nil
+	}
+
+	h, err := a.ReadHandoffs(n.Annotations[a.HandoffKey])
+	if err != nil {
+		return err
+	}
+
+	for i := range h.Entries {
+		e := &h.Entries[i]
+		if e.State != a.Creating {
+			continue
+		}
+
+		if err := trackCreating(ctx, n, e, id, remaining); err != nil {
+			return err
+		}
+	}
+
+	return h.Store(n.Annotations)
+}
+
+func trackCreating(ctx context.Context, n *corev1.Node, e *a.Handoff, id, remaining string) error {
+	if e.NodeUID != n.UID || e.Snapshot != a.Snapshot(n.Annotations[common.QuarantineHealthEventAnnotationKey]) {
+		return fmt.Errorf("quarantine changed during %q", e.RequestName)
+	}
+
+	if previous := e.CurrentRecovery(); previous != id {
+		later, err := coldstart.RecoveryAfter(ctx, id, previous)
+		if err != nil {
+			return err
+		}
+
+		if !later {
+			return ErrObsoleteRecovery
+		}
+
+		if remaining == "" {
+			e.Resumed = append(e.Resumed, id)
+		}
+	}
+
+	if remaining != "" {
+		e.Snapshot = a.Snapshot(remaining)
+	}
+
+	return nil
+}
+
 type Cleanup func(*corev1.Node) error
 
 // Legacy request names use a hex session hash and carry no recovery identity.
@@ -111,10 +164,10 @@ func targetsOnlyNode(obj *unstructured.Unstructured, name string) bool {
 	return len(nodes) == 1 && reflect.DeepEqual(nodes[0], map[string]any{"name": name})
 }
 
-func matchesTemplateTests(tests, required []string) bool {
+func matchesRequiredTests(tests, required []string) bool {
 	slices.Sort(tests)
 
-	return len(tests) == 0 || slices.Equal(tests, slices.Sorted(slices.Values(required)))
+	return len(tests) > 0 && slices.Equal(tests, slices.Sorted(slices.Values(required)))
 }
 
 func (c *ValidationClient) renderHandoff(n *corev1.Node, tests []string, session, trace, span string) (
@@ -129,7 +182,7 @@ func (c *ValidationClient) renderHandoff(n *corev1.Node, tests []string, session
 	}
 
 	selected, _, err := unstructured.NestedStringSlice(obj.Object, "spec", "tests")
-	if err != nil || !matchesTemplateTests(selected, tests) {
+	if err != nil || (len(selected) > 0 && !matchesRequiredTests(selected, tests)) {
 		return nil, coldstart.PermanentError(
 			fmt.Errorf("validation request template does not match required tests %v", tests))
 	}
@@ -331,21 +384,28 @@ func (c *ValidationClient) ensureRequest(ctx context.Context, n *corev1.Node, e 
 		return "", fmt.Errorf("ensure validation request %q: %w", e.RequestName, err)
 	}
 
-	if !validRequest(actual, n, e) {
-		return "", fmt.Errorf("validation request %q does not match recovery", e.RequestName)
+	if err := validateRequest(actual, n, e); err != nil {
+		return "", err
 	}
 
 	return actual.GetUID(), nil
 }
 
-func validRequest(actual *unstructured.Unstructured, n *corev1.Node, e a.Handoff) bool {
+func validateRequest(actual *unstructured.Unstructured, n *corev1.Node, e a.Handoff) error {
 	owner := slices.ContainsFunc(actual.GetOwnerReferences(), func(ref metav1.OwnerReference) bool {
 		return ref.Kind == "Node" && ref.Name == n.Name && ref.UID == n.UID
 	})
+	if !owner || actual.GetUID() == "" || actual.GetDeletionTimestamp() != nil ||
+		actual.GetAnnotations()[a.RecoveryKey] != e.RecoveryID || !targetsOnlyNode(actual, n.Name) {
+		return fmt.Errorf("validation request %q does not match recovery", e.RequestName)
+	}
 
+	// Unlike a template, a stored request with no tests would run lifecycle-manager's defaults.
 	tests, _, err := unstructured.NestedStringSlice(actual.Object, "spec", "tests")
+	if err != nil || !matchesRequiredTests(tests, e.Tests) {
+		return coldstart.PermanentError(fmt.Errorf(
+			"validation request %q must explicitly list the required tests %v in spec.tests", e.RequestName, e.Tests))
+	}
 
-	return err == nil && owner && actual.GetUID() != "" && actual.GetDeletionTimestamp() == nil &&
-		actual.GetAnnotations()[a.RecoveryKey] == e.RecoveryID && matchesTemplateTests(tests, e.Tests) &&
-		targetsOnlyNode(actual, n.Name)
+	return nil
 }

@@ -146,11 +146,15 @@ Keep `{{ .SessionID }}` in the request name when customizing the template. A han
 
 For this handoff, `spec.nodes` must contain only the recovering node (`{{ .NodeName }}`). Fault-quarantine rejects other targets before recording the handoff or creating the request.
 
-The template can list the required tests in any order. If `spec.tests` is missing or empty, fault-quarantine writes the tests selected by the rules into each new request. For an existing request without tests, lifecycle-manager's `defaultTests` must match the required tests at registration.
+The template may omit `spec.tests` or leave it empty. Fault-quarantine fills in the tests selected by the rules before creating the request. Define each selected test in lifecycle-manager's `ValidationConfiguration`.
 
-If a new fault changes the contributing events or required tests, fault-quarantine checks for a full drain again. Without proof of a full drain, it keeps the node isolated and does not start the expanded validation.
+Before confirming a handoff, fault-quarantine checks that the stored request explicitly lists the required tests, in any order. Missing, extra or different tests leave the quarantine in place for operator review. Fault-quarantine cannot verify lifecycle-manager's `defaultTests` and does not replace the request.
+
+If a new fault changes the contributing events or required tests, fault-quarantine checks for a full drain again. A full drain recorded for an earlier contributing event in the same session is sufficient. Without proof of a full drain, the node stays isolated. A later drain status update alone does not retry the handoff. A fresh matching healthy event triggers another check.
 
 Manual uncordon or taint removal cancels unconfirmed handoffs for that quarantine. If a request already exists but was never registered, it stays `Pending` and does not run tests. Check the node's handoff and validation session before deleting a cancelled request. Confirmed handoffs and registered requests are not cancelled.
+
+If an earlier validation already succeeded and left the session, cancelling the next handoff does not make the earlier validation release other restrictions. Manual uncordon leaves taints in place, and manual taint removal leaves the cordon in place. Both preserve rule labels.
 
 ## Circuit Breaker
 

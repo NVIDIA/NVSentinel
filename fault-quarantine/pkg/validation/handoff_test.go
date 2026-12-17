@@ -40,9 +40,11 @@ func TestHandoffTemplateTests(t *testing.T) {
 		tests []any
 		valid bool
 	}{
-		{"defaults", nil, true},
+		{"missing tests", nil, false},
+		{"empty tests", []any{}, false},
 		{"same tests reordered", []any{"extended", "basic"}, true},
 		{"incomplete", []any{"basic"}, false},
+		{"extra", []any{"basic", "extended", "other"}, false},
 		{"malformed", []any{42}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -54,7 +56,13 @@ func TestHandoffTemplateTests(t *testing.T) {
 			obj.SetUID("request")
 			obj.SetAnnotations(map[string]string{a.RecoveryKey: entry.RecoveryID})
 			templates.SetNodeOwnerRef(obj, node)
-			require.Equal(t, tc.valid, validRequest(obj, node, entry))
+			err := validateRequest(obj, node, entry)
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "spec.tests")
+				require.True(t, coldstart.IsPermanentError(err))
+			}
 		})
 	}
 }

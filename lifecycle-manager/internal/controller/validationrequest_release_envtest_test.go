@@ -417,7 +417,7 @@ var _ = Describe("Validation release readiness check", func() {
 		expectGateRetained(name)
 	})
 
-	It("keeps the scheduling gate when A finishes before B registers", func() {
+	DescribeTable("A finishes before B registers", func(action string) {
 		const name = "handoff-between-requests"
 		f := newReleaseFixture("handoff-a", releaseFixtureOptions{}, name)
 		vr := f.running()
@@ -433,6 +433,25 @@ var _ = Describe("Validation release readiness check", func() {
 		n = getNode(ctx, name)
 		Expect(n.Annotations).To(HaveKey(annotationutil.HandoffKey))
 		Expect(n.Annotations).NotTo(HaveKey(annotationutil.ValidationSessionKey))
+
+		if action != "confirm" {
+			// The operator changed one gate and fault-quarantine cancelled B.
+			// Reconciling the already successful A must not remove the other gate.
+			delete(n.Annotations, releaseQuarantineAnnotation)
+			delete(n.Annotations, annotationutil.HandoffKey)
+			if action == "uncordon" {
+				n.Spec.Unschedulable = false
+			} else {
+				n.Spec.Taints = nil
+			}
+			Expect(k8sClient.Update(ctx, &n)).To(Succeed())
+			Expect(f.reconciler.nodeToValidationRequest(ctx, &n)).To(BeEmpty())
+			Expect(f.reconcile().Status.Phase).To(Equal(v1alpha1.PhaseSucceeded))
+			after := getNode(ctx, name)
+			Expect(after.Spec.Unschedulable).To(Equal(n.Spec.Unschedulable))
+			Expect(after.Spec.Taints).To(ConsistOf(n.Spec.Taints))
+			return
+		}
 
 		b := &v1alpha1.ValidationRequest{ObjectMeta: metav1.ObjectMeta{Name: entry.RequestName,
 			Annotations:     map[string]string{annotationutil.RecoveryKey: "h"},
@@ -467,7 +486,11 @@ var _ = Describe("Validation release readiness check", func() {
 		Expect(updateObjectStatusForAllTestGroups(ctx, &running, testSuccessCondType)).To(Succeed())
 		reconcileUntilPhase(ctx, f.reconciler, req, v1alpha1.PhaseSucceeded, maxReconcileIterations)
 		expectGateReleased(name)
-	})
+	},
+		Entry("keeps the scheduling gate until B passes", "confirm"),
+		Entry("preserves the taint after manual uncordon", "uncordon"),
+		Entry("preserves the cordon after manual untaint", "untaint"),
+	)
 
 	DescribeTable("retains the gate and fails the request when a quarantine starts before release",
 		func(timing, annotation string) {

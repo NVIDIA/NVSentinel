@@ -1688,6 +1688,13 @@ func TestE2E_ValidationRequestSkippedWhenDrainIsPartial(t *testing.T) {
 func TestE2E_ValidationRequestCreatedWhenComponentResetEventFullyDrained(t *testing.T) {
 	t.Run("new request", func(t *testing.T) { checkValidationHandoff(t, annotationutil.Confirmed) })
 	t.Run("restart before confirmation", func(t *testing.T) { checkValidationHandoff(t, annotationutil.Creating) })
+	t.Run("replay original recovery", func(t *testing.T) { checkValidationHandoff(t, "original") })
+	t.Run("newer recovery covers all codes", func(t *testing.T) { checkValidationHandoff(t, "covered") })
+	t.Run("newer recovery covers one code", func(t *testing.T) { checkValidationHandoff(t, "partial") })
+	t.Run("new fault after partial replay", func(t *testing.T) { checkValidationHandoff(t, "refault") })
+	t.Run("earlier drain covers new tests", func(t *testing.T) { checkValidationHandoff(t, "prior-drain") })
+	t.Run("drain finishes after recovery", func(t *testing.T) { checkValidationHandoff(t, "late-drain") })
+	t.Run("existing request has no tests", func(t *testing.T) { checkValidationHandoff(t, "missing-tests") })
 	t.Run("legacy request already exists", func(t *testing.T) { checkValidationHandoff(t, "legacy") })
 }
 
@@ -1730,9 +1737,18 @@ func checkValidationHandoff(t *testing.T, scenario string) {
 		}),
 	}
 
+	if scenario == "prior-drain" || scenario == "late-drain" {
+		tomlConfig.RuleSets[0].Match.Any = append(tomlConfig.RuleSets[0].Match.Any,
+			config.Rule{Kind: "HealthEvent", Expression: "event.checkName == 'GpuMemoryError' && event.isFatal"})
+		tomlConfig.Validation.RuleSets = append(tomlConfig.Validation.RuleSets, config.ValidationRuleSet{
+			Enabled: true, Name: "memory", Version: "1", Tests: []string{"memory-test"},
+			Match: config.Match{Any: []config.Rule{{Kind: "HealthEvent", Expression: "event.checkName == 'GpuMemoryError'"}}},
+		})
+	}
+	store := mockHealthEventStoreWithDrainedComponentResetEvent(t, "GPU_UUID", "GPU-0")
 	r, mockWatcher, _, _ := setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{
 		TomlConfig:       tomlConfig,
-		HealthEventStore: mockHealthEventStoreWithDrainedComponentResetEvent(t, "GPU_UUID", "GPU-0"),
+		HealthEventStore: store,
 	})
 
 	eventID1 := generateTestID()
@@ -1742,6 +1758,10 @@ func checkValidationHandoff(t *testing.T, scenario string) {
 	)
 	unhealthyBSON["fullDocument"].(datastore.Event)["healthevent"].(datastore.Event)["recommendedaction"] =
 		float64(protos.RecommendedAction_COMPONENT_RESET)
+	switch scenario {
+	case "covered", "partial", "original", "refault", "missing-tests":
+		unhealthyBSON["fullDocument"].(datastore.Event)["healthevent"].(datastore.Event)["errorcode"] = []string{"X", "Y"}
+	}
 	mockWatcher.EventsChan <- &TestEvent{Data: unhealthyBSON}
 
 	t.Log("Wait for node to be quarantined with a validation annotation recorded")
@@ -1754,21 +1774,43 @@ func checkValidationHandoff(t *testing.T, scenario string) {
 	eventID2 := generateTestID()
 	wantRequests := 1
 	legacy := scenario == "legacy"
-	if legacy || scenario == annotationutil.Creating {
+	if scenario != annotationutil.Confirmed {
 		n, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 		require.NoError(t, err)
 		tests, session, err := r.validationClient.FetchValidationTestsFromQuarantineSession(ctx, n,
 			n.Annotations[common.QuarantineValidationHealthEventAnnotationKey])
 		require.NoError(t, err)
-		if !legacy {
+		switch scenario {
+		case "legacy":
+			require.NoError(t, r.validationClient.CreateValidationRequest(ctx, n, tests, session, "", ""))
+			wantRequests++
+		case "covered":
+			// Restart between staging the Node and creating the request.
+			h := annotationutil.Handoffs{Entries: []annotationutil.Handoff{{
+				NodeUID: n.UID, Session: session, RecoveryID: eventID2, RequestName: "vr-h" + session,
+				State: annotationutil.Creating, Tests: tests,
+				Snapshot: annotationutil.Snapshot(n.Annotations[common.QuarantineHealthEventAnnotationKey]),
+			}}}
+			require.NoError(t, h.Store(n.Annotations))
+			_, err = e2eTestClient.CoreV1().Nodes().Update(ctx, n, metav1.UpdateOptions{})
+			require.NoError(t, err)
+			checkInterruptedReplay(t, ctx, r, n.Name, eventID2, scenario)
+			return
+		default:
 			// Stop after create, before the confirmation patch and database status write.
 			_, err = r.validationClient.PrepareHandoff(ctx, n, n.Annotations, tests, session, eventID2, "", "")
 			require.NoError(t, err)
+			if scenario == "prior-drain" || scenario == "late-drain" {
+				checkExpandedDrain(t, ctx, r, store, nodeName, eventID1, scenario == "prior-drain")
+				return
+			}
+			if scenario != annotationutil.Creating {
+				checkInterruptedReplay(t, ctx, r, n.Name, eventID2, scenario)
+				return
+			}
 			checkRecoveryReplay(t, ctx, r, n, eventID2, annotationutil.Suspended)
 			return
 		}
-		require.NoError(t, r.validationClient.CreateValidationRequest(ctx, n, tests, session, "", ""))
-		wantRequests++
 	}
 
 	mockWatcher.EventsChan <- &TestEvent{Data: createHealthEventBSON(
@@ -1817,6 +1859,168 @@ func checkValidationHandoff(t *testing.T, scenario string) {
 	if !legacy {
 		checkRecoveryReplay(t, ctx, r, node, eventID2, annotationutil.Confirmed)
 	}
+}
+
+func checkExpandedDrain(t *testing.T, ctx context.Context, r *Reconciler, store *mockHealthEventStore,
+	name, original string, priorDrain bool) {
+	t.Helper()
+	lookup := store.findHealthEventsByQueryFn
+	draining := true
+	store.findHealthEventsByQueryFn = func(ctx context.Context, q datastore.QueryBuilder) ([]datastore.HealthEventWithStatus, error) {
+		_, args := q.ToSQL()
+		if args[0] == original && !priorDrain {
+			return nil, nil // The original drain record expired.
+		}
+		events, err := lookup(ctx, q)
+		if args[0] != original && draining {
+			events[0].HealthEventStatus.UserPodsEvictionStatus.Status = datastore.StatusInProgress
+		}
+		return events, err
+	}
+	db := &coldStartDatabaseClient{statuses: make(map[string]string)}
+	processor := newColdStartEventProcessor(t, r, db)
+	send := func(healthy bool) string {
+		id := generateTestID()
+		doc := directStoredHealthEvent(id, name, "GpuMemoryError", healthy, !healthy)
+		event, err := eventutil.ParseHealthEventFromEvent(doc)
+		require.NoError(t, err)
+		_, err = processor.ProcessStoredEvent(ctx, event, id)
+		require.NoError(t, err)
+		return db.status(id)
+	}
+	require.Equal(t, string(model.AlreadyQuarantined), send(false))
+	status := send(true)
+	if !priorDrain {
+		require.Equal(t, string(model.AlreadyQuarantined), status)
+		n, err := e2eTestClient.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.NotEmpty(t, n.Annotations[common.QuarantineHealthEventAnnotationKey])
+		require.True(t, n.Spec.Unschedulable)
+		verifyFQTaintPresent(t, n, "nvidia.com/gpu-xid-error")
+		h, err := annotationutil.ReadHandoffs(n.Annotations[annotationutil.HandoffKey])
+		require.NoError(t, err)
+		require.Len(t, h.Entries, 1)
+		require.Equal(t, annotationutil.Suspended, h.Entries[0].State)
+
+		// A drain update alone does not replay the last healthy event.
+		draining = false
+		n.Labels[statemanager.NVSentinelStateLabelKey] = string(statemanager.DrainSucceededLabelValue)
+		updated, err := e2eTestClient.CoreV1().Nodes().Update(ctx, n, metav1.UpdateOptions{})
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			cached, err := r.k8sClient.NodeInformer.GetNode(name)
+			return err == nil && cached.ResourceVersion == updated.ResourceVersion
+		}, eventuallyTimeout, statusCheckPollInterval)
+		require.Len(t, listValidationRequestTests(ctx, t, name), 1)
+		status = send(true)
+	}
+	require.Equal(t, string(model.UnQuarantined), status)
+	require.ElementsMatch(t, [][]string{{"dcgm-diag-test"}, {"dcgm-diag-test", "memory-test"}},
+		listValidationRequestTests(ctx, t, name))
+}
+
+func checkInterruptedReplay(t *testing.T, ctx context.Context, r *Reconciler, name, first, scenario string) {
+	t.Helper()
+	read := func() (*corev1.Node, annotationutil.Handoff) {
+		n, err := e2eTestClient.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+		require.NoError(t, err)
+		h, err := annotationutil.ReadHandoffs(n.Annotations[annotationutil.HandoffKey])
+		require.NoError(t, err)
+		require.Len(t, h.Entries, 1)
+		return n, h.Entries[0]
+	}
+	_, before := read()
+	requests := e2eTestDynamicClient.Resource(validationRequestGVR)
+	vr, err := requests.Get(ctx, before.RequestName, metav1.GetOptions{})
+	if scenario == "covered" {
+		require.True(t, apierrors.IsNotFound(err))
+	} else {
+		require.NoError(t, err)
+	}
+	if scenario == "missing-tests" {
+		unstructured.RemoveNestedField(vr.Object, "spec", "tests")
+		_, err = requests.Update(ctx, vr, metav1.UpdateOptions{})
+		require.NoError(t, err)
+	}
+	record := func(id string, at time.Time, codes ...string) datastore.HealthEventWithStatus {
+		doc := directStoredHealthEvent(id, name, "GpuXidError", true, false)
+		doc["healthevent"].(datastore.Event)["errorcode"] = codes
+		return datastore.HealthEventWithStatus{CreatedAt: at, RawEvent: doc}
+	}
+	now := time.Now()
+	records := []datastore.HealthEventWithStatus{record(first, now.Add(-time.Minute), "X", "Y")}
+	last := first
+	partial := scenario == "partial" || scenario == "refault"
+	if scenario != "original" && scenario != "missing-tests" {
+		last = generateTestID()
+		codes := []string{"X", "Y"}
+		if partial {
+			codes = codes[:1]
+		}
+		records = append(records, record(last, now, codes...))
+	}
+	stop := errors.New("stop after the first recovery batch")
+	db := &coldStartDatabaseClient{statuses: make(map[string]string)}
+	store := &coldStartHealthEventStore{findBatched: func(_ context.Context, q datastore.QueryBuilder,
+		_ int, fn func([]datastore.HealthEventWithStatus) error) error {
+		if _, lookup := q.ToMongo()["_id"]; lookup {
+			return fn(records[:1])
+		}
+		if !strings.Contains(fmt.Sprint(q.ToMongo()), coldstart.RecoveryCompletionStatusPath) {
+			return fn(records)
+		}
+		if err := fn(records[:1]); err != nil {
+			return err
+		}
+		if partial && db.status(first) != "" {
+			n, entry := read()
+			raw := n.Annotations[common.QuarantineHealthEventAnnotationKey]
+			assert.Contains(t, raw, `"X"`)
+			assert.NotContains(t, raw, `"Y"`)
+			assert.Equal(t, annotationutil.Snapshot(raw), entry.Snapshot)
+			if scenario == "refault" {
+				return stop
+			}
+		}
+		return fn(records[1:])
+	}}
+	completed, err := coldstart.Handle(ctx, coldstart.Dependencies{
+		HealthEventStore: store, EventProcessor: newColdStartEventProcessor(t, r, db),
+	})
+	if partial {
+		require.Equal(t, string(model.AlreadyQuarantined), db.status(first))
+	}
+	if scenario == "refault" {
+		require.ErrorIs(t, err, stop)
+		n, _ := read()
+		checkRecoveryReplay(t, ctx, r, n, first, annotationutil.Suspended)
+		return
+	}
+	require.NoError(t, err)
+	require.True(t, completed)
+	n, entry := read()
+	if scenario == "missing-tests" {
+		require.Equal(t, before, entry)
+		require.NotEmpty(t, n.Annotations[common.QuarantineHealthEventAnnotationKey])
+		require.True(t, n.Spec.Unschedulable)
+		verifyFQTaintPresent(t, n, "nvidia.com/gpu-xid-error")
+		require.Equal(t, string(model.AlreadyQuarantined), db.status(first))
+		return
+	}
+	require.Equal(t, annotationutil.Confirmed, entry.State)
+	require.Equal(t, first, entry.RecoveryID)
+	require.Equal(t, last, entry.CurrentRecovery())
+	actual, err := requests.Get(ctx, before.RequestName, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, actual.GetUID(), entry.RequestUID)
+	require.Equal(t, first, actual.GetAnnotations()[annotationutil.RecoveryKey])
+	if vr != nil {
+		require.Equal(t, vr.GetUID(), actual.GetUID())
+	}
+	require.Empty(t, n.Annotations[common.QuarantineHealthEventAnnotationKey])
+	require.True(t, n.Spec.Unschedulable)
+	verifyFQTaintPresent(t, n, "nvidia.com/gpu-xid-error")
+	require.Len(t, listValidationRequestTests(ctx, t, name), 1)
 }
 
 func checkRecoveryReplay(t *testing.T, ctx context.Context, r *Reconciler, node *corev1.Node, recoveryID, wantState string) {

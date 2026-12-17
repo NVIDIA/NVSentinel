@@ -2052,6 +2052,20 @@ func (r *Reconciler) getHealthEventsFromAnnotation(
 	return &healthEventsMap, annotations, nil
 }
 
+// decodeQuarantine also accepts the legacy single-event format.
+func decodeQuarantine(raw string, events *healthEventsAnnotation.HealthEventsAnnotationMap) error {
+	if err := json.Unmarshal([]byte(raw), events); err != nil {
+		var single protos.HealthEvent
+		if err2 := json.Unmarshal([]byte(raw), &single); err2 != nil {
+			return fmt.Errorf("failed to parse existing annotation (tried both formats): %w", err)
+		}
+
+		events.AddOrUpdateEvent(&single)
+	}
+
+	return nil
+}
+
 // addEventToAnnotation adds or updates a health event in the node's quarantine annotation
 func (r *Reconciler) addEventToAnnotation(
 	ctx context.Context,
@@ -2091,13 +2105,8 @@ func (r *Reconciler) addEventToNodeAnnotation(
 	existingAnnotation := node.Annotations[common.QuarantineHealthEventAnnotationKey]
 
 	if existingAnnotation != "" {
-		if err := json.Unmarshal([]byte(existingAnnotation), healthEventsMap); err != nil {
-			var singleEvent protos.HealthEvent
-			if err2 := json.Unmarshal([]byte(existingAnnotation), &singleEvent); err2 == nil {
-				healthEventsMap.AddOrUpdateEvent(&singleEvent)
-			} else {
-				return fmt.Errorf("failed to parse existing annotation (tried both formats): %w", err)
-			}
+		if err := decodeQuarantine(existingAnnotation, healthEventsMap); err != nil {
+			return err
 		}
 	}
 
@@ -2190,13 +2199,8 @@ func (r *Reconciler) removeEventFromAnnotation(
 		}
 
 		healthEventsMap := healthEventsAnnotation.NewHealthEventsAnnotationMap()
-		if err := json.Unmarshal([]byte(existingAnnotation), healthEventsMap); err != nil {
-			var singleEvent protos.HealthEvent
-			if err2 := json.Unmarshal([]byte(existingAnnotation), &singleEvent); err2 == nil {
-				healthEventsMap.AddOrUpdateEvent(&singleEvent)
-			} else {
-				return fmt.Errorf("failed to parse existing annotation (tried both formats): %w", err)
-			}
+		if err := decodeQuarantine(existingAnnotation, healthEventsMap); err != nil {
+			return err
 		}
 
 		if err := r.validationClient.CheckRecovery(node, event.GetId()); err != nil {
@@ -2220,7 +2224,7 @@ func (r *Reconciler) removeEventFromAnnotation(
 			// the event off while the node remains cordoned or tainted.
 			updatedMap = healthEventsMap
 
-			return nil
+			return r.validationClient.TrackRecovery(ctx, node, event.GetId(), "")
 		}
 
 		annotationBytes, err := json.Marshal(healthEventsMap)
@@ -2228,7 +2232,12 @@ func (r *Reconciler) removeEventFromAnnotation(
 			return fmt.Errorf("failed to marshal health events after removal: %w", err)
 		}
 
-		node.Annotations[common.QuarantineHealthEventAnnotationKey] = string(annotationBytes)
+		remaining := string(annotationBytes)
+		if err := r.validationClient.TrackRecovery(ctx, node, event.GetId(), remaining); err != nil {
+			return err
+		}
+
+		node.Annotations[common.QuarantineHealthEventAnnotationKey] = remaining
 
 		slog.DebugContext(ctx, "Removed entities for node",
 			"node", event.NodeName, "remainingEntityLevelEvents", healthEventsMap.Count())
