@@ -369,7 +369,8 @@ func TestProcessNodeCondition_TruncationSuffixAloneDoesNotHoldConditionTrue(t *t
 // Every limit, including the ones where the kept entries end exactly where the
 // truncation suffix would start, must produce a message within the limit. Room for
 // the suffix is reserved before entries are kept, so the last entry that fits is
-// dropped rather than the suffix pushing the message past the limit.
+// dropped rather than the suffix pushing the message past the limit. The bound
+// holds from a limit of 4, the length of ";..." on its own.
 func TestTruncateConditionMessage_StaysWithinEveryLimit(t *testing.T) {
 	base := &K8sConnector{config: K8sConnectorConfig{MaxNodeConditionMessageLength: 1024, CompactedHealthEventMsgLen: 72}}
 
@@ -385,7 +386,7 @@ func TestTruncateConditionMessage_StaysWithinEveryLimit(t *testing.T) {
 		}
 	}
 
-	for limit := 8; limit <= 1200; limit++ {
+	for limit := 4; limit <= 1200; limit++ {
 		connector := &K8sConnector{config: K8sConnectorConfig{
 			MaxNodeConditionMessageLength: int64(limit), CompactedHealthEventMsgLen: 72}}
 
