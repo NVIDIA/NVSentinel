@@ -99,6 +99,18 @@ func FileDescriptorProto() *descriptorpb.FileDescriptorProto {
 			enumOf("Severity", "SEVERITY_UNSPECIFIED", "PASS", "INFO", "WARNING", "UNKNOWN", "CRITICAL"),
 			enumOf("Category", "gpu", "nvlink", "pcie", "infiniband", "storage", "node", "xid", "cpu"),
 			enumOf("OperationalState", "OPERATIONAL_STATE_UNSPECIFIED", "ready", "monitor", "drain"),
+			enumOf(
+				"SkipReason",
+				"NOT_SKIPPED",
+				"SIGNAL_UNAVAILABLE_ARCHITECTURE",
+				"SIGNAL_UNAVAILABLE_DEPLOYMENT_MODEL",
+				"CHECK_DISABLED",
+				"INSUFFICIENT_HISTORY",
+				"THRESHOLD_UNCONFIGURED",
+				"NO_APPLICABLE_MEASUREMENT",
+				"SENSOR_MISSING",
+				"CADENCE_MISMATCH",
+			),
 		},
 		MessageType: []*descriptorpb.DescriptorProto{
 			{
@@ -121,6 +133,7 @@ func FileDescriptorProto() *descriptorpb.FileDescriptorProto {
 				Field: []*descriptorpb.FieldDescriptorProto{
 					field("schema_version", 1, str, one, ""),
 					field("check_results", 10, msg, many, "CheckVerdict"),
+					field("skipped_checks", 11, msg, many, "CheckVerdict"),
 				},
 			},
 			{
@@ -130,10 +143,14 @@ func FileDescriptorProto() *descriptorpb.FileDescriptorProto {
 					field("severity", 5, enum, one, "Severity"),
 					field("category", 6, enum, one, "Category"),
 					field("skipped", 9, bl, one, ""),
+					optional(field("skip_reason", 11, enum, one, "SkipReason"), 0),
 					field("messages", 13, str, many, ""),
 					field("recommended_action", 14, msg, one, "RecommendedAction"),
 					field("affected_entities", 15, str, many, ""),
 					observed,
+				},
+				OneofDecl: []*descriptorpb.OneofDescriptorProto{
+					{Name: proto.String("_skip_reason")},
 				},
 				NestedType: []*descriptorpb.DescriptorProto{{
 					Name:    proto.String("ObservedValuesEntry"),
