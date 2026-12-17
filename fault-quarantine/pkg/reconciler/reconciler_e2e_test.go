@@ -45,6 +45,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
+	annotationutil "github.com/nvidia/nvsentinel/commons/pkg/annotation"
 	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
@@ -64,6 +65,7 @@ import (
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 	"github.com/nvidia/nvsentinel/store-client/pkg/query"
 	"github.com/nvidia/nvsentinel/store-client/pkg/testutils"
+	"github.com/nvidia/nvsentinel/store-client/pkg/utils"
 )
 
 // testManagedNodeLabelKey and testManagedNodeLabelValue form the managed node label that the
@@ -842,7 +844,11 @@ func (c *coldStartDatabaseClient) UpdateManyDocuments(
 		c.completions = make(map[string]string)
 	}
 	for _, id := range ids {
-		c.completions[fmt.Sprint(id)] = completion
+		key, err := utils.ExtractDocumentID(datastore.Event{"_id": id})
+		if err != nil {
+			return nil, err
+		}
+		c.completions[key] = completion
 	}
 	c.calls++
 
@@ -1680,6 +1686,13 @@ func TestE2E_ValidationRequestSkippedWhenDrainIsPartial(t *testing.T) {
 }
 
 func TestE2E_ValidationRequestCreatedWhenComponentResetEventFullyDrained(t *testing.T) {
+	t.Run("new request", func(t *testing.T) { checkValidationHandoff(t, annotationutil.Confirmed) })
+	t.Run("restart before confirmation", func(t *testing.T) { checkValidationHandoff(t, annotationutil.Creating) })
+	t.Run("legacy request already exists", func(t *testing.T) { checkValidationHandoff(t, "legacy") })
+}
+
+func checkValidationHandoff(t *testing.T, scenario string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(e2eTestContext, 20*time.Second)
 	defer cancel()
 
@@ -1717,7 +1730,7 @@ func TestE2E_ValidationRequestCreatedWhenComponentResetEventFullyDrained(t *test
 		}),
 	}
 
-	_, mockWatcher, _, _ := setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{
+	r, mockWatcher, _, _ := setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{
 		TomlConfig:       tomlConfig,
 		HealthEventStore: mockHealthEventStoreWithDrainedComponentResetEvent(t, "GPU_UUID", "GPU-0"),
 	})
@@ -1739,6 +1752,25 @@ func TestE2E_ValidationRequestCreatedWhenComponentResetEventFullyDrained(t *test
 	}, eventuallyTimeout, eventuallyPollInterval, "Node should be quarantined with a validation annotation")
 
 	eventID2 := generateTestID()
+	wantRequests := 1
+	legacy := scenario == "legacy"
+	if legacy || scenario == annotationutil.Creating {
+		n, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+		require.NoError(t, err)
+		tests, session, err := r.validationClient.FetchValidationTestsFromQuarantineSession(ctx, n,
+			n.Annotations[common.QuarantineValidationHealthEventAnnotationKey])
+		require.NoError(t, err)
+		if !legacy {
+			// Stop after create, before the confirmation patch and database status write.
+			_, err = r.validationClient.PrepareHandoff(ctx, n, n.Annotations, tests, session, eventID2, "", "")
+			require.NoError(t, err)
+			checkRecoveryReplay(t, ctx, r, n, eventID2, annotationutil.Suspended)
+			return
+		}
+		require.NoError(t, r.validationClient.CreateValidationRequest(ctx, n, tests, session, "", ""))
+		wantRequests++
+	}
+
 	mockWatcher.EventsChan <- &TestEvent{Data: createHealthEventBSON(
 		eventID2, nodeName, "GpuXidError", true, false,
 		[]*protos.Entity{{EntityType: "GPU_UUID", EntityValue: "GPU-0"}}, model.StatusInProgress,
@@ -1746,7 +1778,7 @@ func TestE2E_ValidationRequestCreatedWhenComponentResetEventFullyDrained(t *test
 
 	t.Log("Verify a ValidationRequest was created (with partial drain disabled, the drain covered the whole node)")
 	require.Eventually(t, func() bool {
-		return len(listValidationRequestTests(ctx, t, nodeName)) == 1
+		return len(listValidationRequestTests(ctx, t, nodeName)) == wantRequests
 	}, eventuallyTimeout, eventuallyPollInterval, "A ValidationRequest should be created")
 	assert.ElementsMatch(t, []string{"dcgm-diag-test"}, listValidationRequestTests(ctx, t, nodeName)[0])
 
@@ -1758,12 +1790,87 @@ func TestE2E_ValidationRequestCreatedWhenComponentResetEventFullyDrained(t *test
 	t.Log("Verify the node stays cordoned and tainted pending validation")
 	node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 	require.NoError(t, err)
+	pending, err := annotationutil.ReadHandoffs(node.Annotations[annotationutil.HandoffKey])
+	require.NoError(t, err)
+	require.Len(t, pending.Entries, 1)
+	entry := pending.Entries[0]
+	require.Equal(t, annotationutil.Confirmed, entry.State)
+	require.Equal(t, eventID2, entry.RecoveryID)
+	require.Equal(t, node.UID, entry.NodeUID)
+	vr, err := e2eTestDynamicClient.Resource(validationRequestGVR).Get(ctx, entry.RequestName, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, vr.GetUID(), entry.RequestUID)
+	require.Equal(t, eventID2, vr.GetAnnotations()[annotationutil.RecoveryKey])
+	if legacy {
+		old, err := e2eTestDynamicClient.Resource(validationRequestGVR).Get(ctx, "vr-"+entry.Session, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.NotEqual(t, vr.GetUID(), old.GetUID())
+		require.NotContains(t, old.GetAnnotations(), annotationutil.RecoveryKey)
+	}
+	require.Empty(t, node.Annotations[annotationutil.ValidationSessionKey])
 	assert.True(t, node.Spec.Unschedulable, "Node should stay unschedulable pending validation")
 	verifyFQTaintPresent(t, node, "nvidia.com/gpu-xid-error")
 	assert.Empty(t, node.Annotations[common.QuarantineHealthEventAppliedTaintsAnnotationKey],
 		"Applied-taints annotation should be cleared once the ValidationRequest is created")
 	assert.Empty(t, node.Annotations[common.QuarantineValidationHealthEventAnnotationKey],
 		"Validation-session annotation should be cleared once the ValidationRequest is created")
+	if !legacy {
+		checkRecoveryReplay(t, ctx, r, node, eventID2, annotationutil.Confirmed)
+	}
+}
+
+func checkRecoveryReplay(t *testing.T, ctx context.Context, r *Reconciler, node *corev1.Node, recoveryID, wantState string) {
+	t.Helper()
+	gpu := []*protos.Entity{{EntityType: "GPU_UUID", EntityValue: "GPU-0"}}
+	record := func(id string, healthy bool, at time.Time) datastore.HealthEventWithStatus {
+		event := createHealthEventBSON(id, node.Name, "GpuXidError", healthy, !healthy, gpu, model.StatusNotStarted)
+		doc := event["fullDocument"].(datastore.Event)
+		delete(doc["healtheventstatus"].(datastore.Event), "nodequarantined")
+		return datastore.HealthEventWithStatus{CreatedAt: at, RawEvent: doc}
+	}
+
+	records := []datastore.HealthEventWithStatus{record(recoveryID, true, time.Now().Add(-time.Minute))}
+	store := &coldStartHealthEventStore{findBatched: func(_ context.Context, _ datastore.QueryBuilder,
+		_ int, fn func([]datastore.HealthEventWithStatus) error) error {
+		return fn(records)
+	}}
+	replay := func() *corev1.Node {
+		db := &coldStartDatabaseClient{statuses: make(map[string]string)}
+		completed, err := coldstart.Handle(ctx, coldstart.Dependencies{
+			HealthEventStore: store, EventProcessor: newColdStartEventProcessor(t, r, db),
+		})
+		require.NoError(t, err)
+		require.True(t, completed)
+		require.Equal(t, coldstart.RecoveryCompletionValue, db.completion(recoveryID))
+		live, err := e2eTestClient.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.True(t, live.Spec.Unschedulable)
+		if wantState == annotationutil.Confirmed {
+			require.Equal(t, node.Annotations[annotationutil.HandoffKey], live.Annotations[annotationutil.HandoffKey])
+		}
+		return live
+	}
+	if wantState == annotationutil.Confirmed {
+		require.Empty(t, replay().Annotations[common.QuarantineHealthEventAnnotationKey])
+	}
+
+	// A later fault on the same GPU must survive the old recovery.
+	id := generateTestID()
+	records = append(records, record(id, false, time.Now()))
+	live := replay()
+	require.Contains(t, live.Annotations[common.QuarantineHealthEventAnnotationKey], id)
+	pending, err := annotationutil.ReadHandoffs(live.Annotations[annotationutil.HandoffKey])
+	require.NoError(t, err)
+	require.Len(t, pending.Entries, 1)
+	require.Equal(t, wantState, pending.Entries[0].State)
+	require.Equal(t, recoveryID, pending.Entries[0].RecoveryID)
+
+	// Retry only the stale recovery if the completion write was lost.
+	records = records[:1]
+	retried := replay()
+	require.Contains(t, retried.Annotations[common.QuarantineHealthEventAnnotationKey], id)
+	require.Equal(t, live.Annotations[annotationutil.HandoffKey], retried.Annotations[annotationutil.HandoffKey])
+	require.Len(t, listValidationRequestTests(ctx, t, node.Name), 1)
 }
 
 func TestE2E_ValidationRequestSkippedWhenNoEventDrained(t *testing.T) {

@@ -37,15 +37,21 @@ rules:
   - get
   - update
   - create
+{{- $kubernetes := eq (((.Values.global).datastore).provider) "kubernetes" }}
 {{- if .Values.validation.enabled }}
+{{- $resource := printf "%ss" (.Values.validation.kind | lower) }}
+{{- $nativeVR := and (eq .Values.validation.apiGroup "nvsentinel.nvidia.com") (eq $resource "validationrequests") }}
 - apiGroups:
   - {{ .Values.validation.apiGroup }}
   resources:
-  - {{ printf "%ss" (.Values.validation.kind | lower) }}
+  - {{ $resource }}
   verbs:
   - create
+{{- if and (not $kubernetes) $nativeVR }}
+  - get
 {{- end }}
-{{- if eq ((((.Values.global).datastore).provider) | default "") "kubernetes" }}
+{{- end }}
+{{- if $kubernetes }}
 # Kubernetes mode: the module watches NodeHealth objects, reads one live before a decision, and writes only status.
 # It reads the NodeHealth CRD at start to check the fields of its section. It never writes spec.
 - apiGroups:

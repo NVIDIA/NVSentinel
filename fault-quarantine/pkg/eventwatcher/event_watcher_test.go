@@ -403,6 +403,19 @@ func TestProcessEvent_IntentionallySkippedMarksRecoveryComplete(t *testing.T) {
 	assert.Equal(t, 1, dbClient.completionCalls)
 }
 
+func TestRetryHandoffDoesNotPersistPartialStatus(t *testing.T) {
+	db := &databaseClientStub{}
+	w := NewEventWatcher(nil, db, time.Minute, &objectIDStoreStub{})
+	w.SetProcessEventCallback(func(context.Context, *model.HealthEventWithStatus) (*model.Status, error) {
+		status := model.AlreadyQuarantined
+		return &status, ErrRetryHandoff
+	})
+	err := w.processEvent(context.Background(), &clientEventStub{document: storedHealthEvent("id"), eventID: "47", recordUUID: "id"})
+	require.ErrorIs(t, err, ErrRetryHandoff)
+	require.Zero(t, db.updateCalls)
+	require.Zero(t, db.completionCalls)
+}
+
 func TestProcessEvent_SkippedCompletionFailureIsReplayable(t *testing.T) {
 	completionErr := errors.New("database unavailable")
 	dbClient := &databaseClientStub{completionErr: completionErr}

@@ -33,8 +33,7 @@ import (
 	"github.com/nvidia/nvsentinel/lifecycle-manager/pkg/config"
 )
 
-// The controller never reads this annotation itself. The tests write it because the not-under-quarantine readiness
-// criterion of the fixture evaluates it, as the default configuration does.
+// The release guard and the default readiness check both use this record.
 const releaseQuarantineAnnotation = "quarantineHealthEvent"
 
 const releaseQuarantineEvent = `{"new-fatal-event":{}}`
@@ -345,6 +344,131 @@ func expectAttemptFailedReadiness(vr v1alpha1.ValidationRequest, nodeNames ...st
 }
 
 var _ = Describe("Validation release readiness check", func() {
+	It("does not start an unregistered request after manual cancellation", func() {
+		const name = "cancel-before-confirmation"
+		f := newReleaseFixture("cancelled-handoff", releaseFixtureOptions{}, name)
+		var vr v1alpha1.ValidationRequest
+		Expect(k8sClient.Get(ctx, f.request.NamespacedName, &vr)).To(Succeed())
+		vr.Annotations = map[string]string{annotationutil.RecoveryKey: "cancelled"}
+		Expect(k8sClient.Update(ctx, &vr)).To(Succeed())
+		current := reconcileForIterations(ctx, f.reconciler, f.request, 3)
+		Expect(current.Status.Phase).To(Equal(v1alpha1.PhasePending))
+		Expect(current.Status.TestGroups).To(BeEmpty())
+		Expect(getNode(ctx, name).Annotations).NotTo(HaveKey(annotationutil.ValidationSessionKey))
+	})
+
+	DescribeTable("deferred release", func(withFailures bool) {
+		const name = "release-after-quarantine"
+		f := newReleaseFixture("deferred-release", releaseFixtureOptions{}, name)
+		// Operators may omit not-under-quarantine. The quarantine is still a hold.
+		f.config.Validation.Spec.ReadinessCriteria = nil
+		vr := f.running()
+		n := getNode(ctx, name)
+		updateNode := func(request string) {
+			if withFailures {
+				_, err := registerSession(&n, request, []string{"basic"})
+				Expect(err).NotTo(HaveOccurred())
+				_, err = markNodeSessionEntryFailed(&n, request)
+				Expect(err).NotTo(HaveOccurred())
+			}
+			Expect(k8sClient.Update(ctx, &n)).To(Succeed())
+		}
+		n.Annotations[quarantineRecord] = releaseQuarantineEvent
+		updateNode("older")
+		Expect(updateObjectStatusForAllTestGroups(ctx, &vr, testSuccessCondType)).To(Succeed())
+		Expect(f.reconcile().Status.Phase).To(Equal(v1alpha1.PhaseSucceeded))
+		expectGateRetained(name)
+		n = getNode(ctx, name)
+		Expect(n.Annotations[annotationutil.ValidationSessionKey]).NotTo(ContainSubstring("older"))
+		delete(n.Annotations, quarantineRecord)
+		updateNode("newer")
+		Expect(f.reconciler.nodeToValidationRequest(ctx, &n)).To(ContainElement(f.request))
+		Expect(f.reconcile().Status.Phase).To(Equal(v1alpha1.PhaseSucceeded))
+		if !withFailures {
+			expectGateReleased(name)
+			return
+		}
+		n = getNode(ctx, name)
+		Expect(n.Annotations[annotationutil.ValidationSessionKey]).To(ContainSubstring("newer"))
+		Expect(n.Annotations[annotationutil.ValidationSessionKey]).NotTo(ContainSubstring(vr.Name))
+		expectGateRetained(name)
+	},
+		Entry("rechecks a successful request when quarantine ends without another validation", false),
+		Entry("does not supersede a later failure when retrying a deferred release", true),
+	)
+
+	It("continues a running attempt when a new fault suspends its handoff", func() {
+		const name = "running-handoff"
+		f := newReleaseFixture("running-before-upgrade", releaseFixtureOptions{}, name)
+		vr := f.running()
+		vr.Annotations = map[string]string{annotationutil.RecoveryKey: "first"}
+		Expect(k8sClient.Update(ctx, &vr)).To(Succeed())
+		n := getNode(ctx, name)
+		n.Annotations[releaseQuarantineAnnotation] = releaseQuarantineEvent
+		pending := annotationutil.Handoffs{Entries: []annotationutil.Handoff{{
+			NodeUID: n.UID, Session: "s", RecoveryID: "first", RequestName: vr.Name,
+			State: annotationutil.Suspended, Tests: []string{"basic"},
+		}}}
+		Expect(pending.Store(n.Annotations)).To(Succeed())
+		Expect(k8sClient.Update(ctx, &n)).To(Succeed())
+		vr = f.reconcile()
+		Expect(vr.Status.Phase).To(Equal(v1alpha1.PhaseFailed))
+		Expect(vr.Status.TestGroups[0].Attempts[0].FailureReason).To(Equal(v1alpha1.FailureReasonNodeReadinessViolation))
+		expectGateRetained(name)
+	})
+
+	It("keeps the scheduling gate when A finishes before B registers", func() {
+		const name = "handoff-between-requests"
+		f := newReleaseFixture("handoff-a", releaseFixtureOptions{}, name)
+		vr := f.running()
+		Expect(updateObjectStatusForAllTestGroups(ctx, &vr, testSuccessCondType)).To(Succeed())
+		n := getNode(ctx, name)
+		n.Annotations[releaseQuarantineAnnotation] = releaseQuarantineEvent
+		entry := annotationutil.Handoff{NodeUID: n.UID, RecoveryID: "h", Session: "s", RequestName: "handoff-b", State: annotationutil.Creating, Tests: []string{"basic"}, Snapshot: annotationutil.Snapshot(releaseQuarantineEvent)}
+		pending := annotationutil.Handoffs{Entries: []annotationutil.Handoff{entry}}
+		Expect(pending.Store(n.Annotations)).To(Succeed())
+		Expect(k8sClient.Update(ctx, &n)).To(Succeed())
+		Expect(f.reconcile().Status.Phase).To(Equal(v1alpha1.PhaseSucceeded))
+		expectGateRetained(name)
+		n = getNode(ctx, name)
+		Expect(n.Annotations).To(HaveKey(annotationutil.HandoffKey))
+		Expect(n.Annotations).NotTo(HaveKey(annotationutil.ValidationSessionKey))
+
+		b := &v1alpha1.ValidationRequest{ObjectMeta: metav1.ObjectMeta{Name: entry.RequestName,
+			Annotations:     map[string]string{annotationutil.RecoveryKey: "h"},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Node", Name: name, UID: n.UID}}},
+			Spec: v1alpha1.ValidationRequestSpec{Nodes: []v1alpha1.NodeSpec{{Name: name}}, Tests: entry.Tests}}
+		Expect(k8sClient.Create(ctx, b)).To(Succeed())
+		DeferCleanup(func() { cleanupValidationRequestTest(ctx, b.Name, nil) })
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(b)}
+		f.config.Validation.Spec.ReadinessCriteria = nil
+		for _, state := range []string{annotationutil.Creating, annotationutil.Suspended} {
+			n = getNode(ctx, name)
+			pending.Entries[0].State = state
+			Expect(pending.Store(n.Annotations)).To(Succeed())
+			Expect(k8sClient.Update(ctx, &n)).To(Succeed())
+			current := reconcileForIterations(ctx, f.reconciler, req, 2)
+			Expect(current.Status.Phase).To(Equal(v1alpha1.PhasePending))
+			Expect(current.Status.TestGroups).To(BeEmpty())
+			expectGateRetained(name)
+		}
+		n = getNode(ctx, name)
+		pending.Entries[0].State = annotationutil.Confirmed
+		pending.Entries[0].RequestUID = b.UID
+		delete(n.Annotations, releaseQuarantineAnnotation)
+		Expect(pending.Store(n.Annotations)).To(Succeed())
+		Expect(k8sClient.Update(ctx, &n)).To(Succeed())
+		Expect(f.reconciler.nodeToValidationRequest(ctx, &n)).To(ContainElement(req))
+		running := reconcileUntilPhase(ctx, f.reconciler, req, v1alpha1.PhaseRunning, maxReconcileIterations)
+		n = getNode(ctx, name)
+		Expect(n.Annotations).NotTo(HaveKey(annotationutil.HandoffKey))
+		Expect(n.Annotations[annotationutil.ValidationSessionKey]).To(ContainSubstring(b.Name))
+		expectGateRetained(name)
+		Expect(updateObjectStatusForAllTestGroups(ctx, &running, testSuccessCondType)).To(Succeed())
+		reconcileUntilPhase(ctx, f.reconciler, req, v1alpha1.PhaseSucceeded, maxReconcileIterations)
+		expectGateReleased(name)
+	})
+
 	DescribeTable("retains the gate and fails the request when a quarantine starts before release",
 		func(timing, annotation string) {
 			nodeName := "release-" + timing

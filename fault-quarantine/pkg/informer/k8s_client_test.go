@@ -37,6 +37,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
+	a "github.com/nvidia/nvsentinel/commons/pkg/annotation"
 	"github.com/nvidia/nvsentinel/commons/pkg/kubeclient"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
@@ -372,6 +373,50 @@ func TestQuarantineNodeAndSetAnnotationsMergesAppliedLabelWinners(t *testing.T) 
 		{Key: "gpu-fault", Value: "critical", Priority: 10, Order: 0},
 		{Key: "network-fault", Value: "active", Priority: 5, Order: 1},
 	}, applied)
+}
+
+func TestCancelUnconfirmedHandoffs(t *testing.T) {
+	for _, action := range []string{"uncordon", "untaint"} {
+		t.Run(action, func(t *testing.T) {
+			ctx := t.Context()
+			name := testutils.GenerateTestNodeName("cancel-handoff")
+			nodes := testClient.CoreV1().Nodes()
+			createTestNode(ctx, t, name, nil, nil, nil, false)
+			defer func() { _ = nodes.Delete(ctx, name, metav1.DeleteOptions{}) }()
+			node, err := nodes.Get(ctx, name, metav1.GetOptions{})
+			require.NoError(t, err)
+			node.Annotations = map[string]string{common.QuarantineHealthEventAnnotationKey: "q", a.ValidationSessionKey: "keep"}
+			old := a.Handoff{NodeUID: node.UID, Session: "s", RecoveryID: "h", RequestName: "previous",
+				RequestUID: "uid", Tests: []string{"basic"}, State: a.Confirmed}
+			current := a.Handoff{NodeUID: node.UID, Session: "s2", RecoveryID: "h2", RequestName: "cancel",
+				Tests: []string{"basic"}, State: a.Creating, Snapshot: a.Snapshot("q")}
+			paused := a.Handoff{NodeUID: node.UID, Session: "s2", RecoveryID: "h1", RequestName: "paused",
+				Tests: []string{"basic"}, State: a.Suspended}
+			pending := a.Handoffs{Entries: []a.Handoff{old, current, paused}}
+			require.NoError(t, pending.Store(node.Annotations))
+			node, err = nodes.Update(ctx, node, metav1.UpdateOptions{})
+			require.NoError(t, err)
+			// Simulate a restart with validation disabled and a pruned informer cache.
+			_, err = nodecache.Derive(config.TomlConfig{}, nodecache.Operational{}).Transform()(node)
+			require.NoError(t, err)
+			c := &FaultQuarantineClient{Clientset: testClient, NodeInformer: cachedNodeInformer(t, node)}
+			c.VersionEachPatch()
+			remove := []string{common.QuarantineHealthEventAnnotationKey}
+			if action == "uncordon" {
+				err = c.HandleManualUncordonCleanup(ctx, name, remove, nil, nil, nil)
+			} else {
+				err = c.HandleManualUntaintCleanup(ctx, name, remove, nil, nil)
+			}
+			require.NoError(t, err)
+			node, err = nodes.Get(ctx, name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.NotContains(t, node.Annotations, common.QuarantineHealthEventAnnotationKey)
+			require.Equal(t, "keep", node.Annotations[a.ValidationSessionKey])
+			remaining, err := a.ReadHandoffs(node.Annotations[a.HandoffKey])
+			require.NoError(t, err)
+			require.Equal(t, []a.Handoff{old}, remaining.Entries)
+		})
+	}
 }
 
 func TestUnQuarantineNodeAndRemoveAnnotations(t *testing.T) {
