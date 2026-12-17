@@ -2017,3 +2017,111 @@ func TestDCGMCollectionOutage_FailClosedRegressions(t *testing.T) {
 		assert.Contains(t, h.saved.DCGMGPUCollection, "GPU-1")
 	})
 }
+
+func TestDCGMFirstPollWatchSync_AfterRestartOrReboot(t *testing.T) {
+	t.Run("active fatal faults emit per-code healthy events for passing and suppressed checks once", func(t *testing.T) {
+		h := newDCGMHarness(t, func(cfg *Config) {
+			cfg.DCGM.Policy = mustDCGMPolicy(t, []string{"DCGM_FR_VOLATILE_SBE_DETECTED:WARN"}, nil)
+		})
+
+		// First complete poll after restart: 2 active faults (B stayed, D new), 2 passed (A, C cleared),
+		// 1 suppressed WARN (counts as passed).
+		rowPass := dcgmResult("dcgm_health_row_remap_failure", "gpu", verdict.Pass, "GPU-1", "0000:1a:00.0")
+		pendFail := dcgmResult("dcgm_health_pending_page_retirements", "gpu", verdict.Critical, "GPU-1", "0000:1a:00.0")
+		sramFail := dcgmResult("dcgm_health_sram_threshold", "gpu", verdict.Critical, "GPU-1", "0000:1a:00.0")
+		dbePass := dcgmResult("dcgm_health_volatile_dbe_detected", "gpu", verdict.Pass, "GPU-1", "0000:1a:00.0")
+		sbeSuppressed := dcgmResult("dcgm_health_volatile_sbe_detected", "gpu", verdict.Warning, "GPU-1", "0000:1a:00.0")
+
+		h.poll(rowPass, pendFail, sramFail, dbePass, sbeSuppressed)
+		require.Len(t, h.batches, 1)
+
+		var unhealthy, healthyCodes []string
+		seenHealthy := false
+
+		for _, e := range h.batches[0] {
+			if e.CheckName != DCGMWatchMem {
+				continue
+			}
+
+			if !e.IsHealthy {
+				assert.False(t, seenHealthy, "unhealthy events must precede healthy per-code clears")
+				unhealthy = append(unhealthy, e.ErrorCode...)
+			} else {
+				seenHealthy = true
+				require.Len(t, e.ErrorCode, 1)
+				healthyCodes = append(healthyCodes, e.ErrorCode[0])
+			}
+		}
+
+		assert.ElementsMatch(t, []string{"DCGM_FR_PENDING_PAGE_RETIREMENTS", "DCGM_FR_SRAM_THRESHOLD"}, unhealthy)
+		assert.Equal(t, []string{
+			"DCGM_FR_ROW_REMAP_FAILURE",
+			"DCGM_FR_VOLATILE_DBE_DETECTED",
+			"DCGM_FR_VOLATILE_SBE_DETECTED",
+		}, healthyCodes)
+
+		// Poll 2 with identical state emits nothing (no repeated per-code healthy events).
+		h.poll(rowPass, pendFail, sramFail, dbePass, sbeSuppressed)
+		assert.Len(t, h.batches, 1)
+	})
+
+	t.Run("only non-fatal WARN active emits watch-wide healthy baseline to clear stale fatal fault", func(t *testing.T) {
+		h := newDCGMHarness(t, nil)
+
+		rowPass := dcgmResult("dcgm_health_row_remap_failure", "gpu", verdict.Pass, "GPU-1", "0000:1a:00.0")
+		pendWarn := dcgmResult("dcgm_health_pending_page_retirements", "gpu", verdict.Warning, "GPU-1", "0000:1a:00.0")
+		h.poll(rowPass, pendWarn)
+		require.Len(t, h.batches, 1)
+
+		var gotWarn, gotWatchWideHealthy bool
+		for _, e := range h.batches[0] {
+			if e.CheckName != DCGMWatchMem {
+				continue
+			}
+
+			if !e.IsHealthy && !e.IsFatal {
+				gotWarn = true
+			}
+
+			if e.IsHealthy {
+				assert.Empty(t, e.ErrorCode, "watch with zero fatal faults emits watch-wide baseline")
+				gotWatchWideHealthy = true
+			}
+		}
+
+		assert.True(t, gotWarn)
+		assert.True(t, gotWatchWideHealthy)
+	})
+
+	t.Run("fault cleared after warmup INFO emits single per-code recovery without duplicate", func(t *testing.T) {
+		h := newDCGMHarness(t, nil)
+
+		downFail := dcgmResult("dcgm_health_nvlink_down", "nvlink", verdict.Critical, "GPU-1", "0000:1a:00.0")
+		critFail := dcgmResult("dcgm_health_nvlink_error_critical", "nvlink", verdict.Critical, "GPU-1", "0000:1a:00.0")
+		crcInfo := dcgmResult("dcgm_health_nvlink_crc_error_threshold", "nvlink", verdict.Info, "GPU-1", "0000:1a:00.0")
+
+		// Poll 1: warm-up INFO -> baselined stays false, both faults recorded in memory.
+		h.poll(downFail, critFail, crcInfo)
+		require.Len(t, h.batches, 1)
+
+		// Poll 2: warm-up finishes; critFail cleared to PASS while downFail remains active.
+		critPass := dcgmResult("dcgm_health_nvlink_error_critical", "nvlink", verdict.Pass, "GPU-1", "0000:1a:00.0")
+		crcPass := dcgmResult("dcgm_health_nvlink_crc_error_threshold", "nvlink", verdict.Pass, "GPU-1", "0000:1a:00.0")
+		h.poll(downFail, critPass, crcPass)
+		require.Len(t, h.batches, 2)
+
+		var cleared []string
+		for _, e := range h.batches[1] {
+			if e.CheckName == DCGMWatchNvlink && e.IsHealthy {
+				require.Len(t, e.ErrorCode, 1)
+				cleared = append(cleared, e.ErrorCode[0])
+			}
+		}
+
+		assert.ElementsMatch(t, []string{"DCGM_FR_NVLINK_ERROR_CRITICAL", "DCGM_FR_NVLINK_CRC_ERROR_THRESHOLD"}, cleared)
+		critGauge := metrics.DCGMActiveFaults.WithLabelValues(
+			h.m.cfg.NodeName, DCGMWatchNvlink, "GPU-1", "DCGM_FR_NVLINK_ERROR_CRITICAL", "true", "EXECUTE_REMEDIATION",
+		)
+		assert.InDelta(t, 0, testutil.ToFloat64(critGauge), 0)
+	})
+}

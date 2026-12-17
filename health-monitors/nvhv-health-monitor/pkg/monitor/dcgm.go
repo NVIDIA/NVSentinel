@@ -70,9 +70,10 @@ type dcgmObservedFault struct {
 }
 
 type dcgmWatchPoll struct {
-	pci        string
-	incomplete bool
-	faults     map[string]dcgmObservedFault
+	pci         string
+	incomplete  bool
+	faults      map[string]dcgmObservedFault
+	passedCodes map[string]bool
 }
 
 type dcgmGaugeUpdate struct {
@@ -357,7 +358,10 @@ func recordEvaluatedGPU(snap *dcgmSnapshot, gpuUUID, pci string) {
 func ensureWatchPoll(snap *dcgmSnapshot, wk dcgmWatchKey, pci string) *dcgmWatchPoll {
 	wp := snap.watchPolls[wk]
 	if wp == nil {
-		wp = &dcgmWatchPoll{faults: map[string]dcgmObservedFault{}}
+		wp = &dcgmWatchPoll{
+			faults:      map[string]dcgmObservedFault{},
+			passedCodes: map[string]bool{},
+		}
 		snap.watchPolls[wk] = wp
 	}
 
@@ -435,6 +439,10 @@ func isLegacyIMEXSourceFailure(category string, messages []string) bool {
 func (t *dcgmTracker) classifyEvaluatedResult(r verdict.Result, stem, gpuUUID string, wp *dcgmWatchPoll) bool {
 	switch r.Severity {
 	case verdict.Pass:
+		if !strings.HasPrefix(stem, "unknown_") {
+			wp.passedCodes[canonicalDCGMCode("DCGM_FR_"+stem)] = true
+		}
+
 		return true
 	case verdict.Warning, verdict.Critical:
 		if strings.HasPrefix(stem, "unknown_") {
@@ -469,6 +477,7 @@ func (t *dcgmTracker) addCode(
 	key := dcgmCodeSeverityKey{code: code, severity: sev}
 	if t.policy.suppressed[key] || t.policy.suppressed[dcgmCodeSeverityKey{code: code}] {
 		metrics.DCGMSuppressedIncidents.WithLabelValues(t.nodeName, code).Inc()
+		wp.passedCodes[code] = true
 
 		return
 	}
@@ -623,23 +632,84 @@ func (t *dcgmTracker) applyWatchRecoveryOrBaseline(
 	wasBaselined := next.baselined
 	next.baselined = true
 
-	if !wasBaselined && len(next.active) == 0 {
-		p.events = append(p.events, t.buildEvent(
-			wk.checkName, true, false, pb.RecommendedAction_NONE, nil, gpuEntities(pci, wk.gpuUUID),
-			fmt.Sprintf("%s reported no errors", wk.checkName),
-		))
+	cleared := collectClearedWatchFaults(wk, next, wp, p)
+
+	if !wasBaselined {
+		if !hasFatalActiveFault(next.active) {
+			t.appendBaselineOrFullRecovery(wk, cleared, pci, p)
+
+			return true
+		}
+
+		t.appendWatchRecoveries(wk, cleared, false, p)
+		t.appendInitialPassedCodes(wk, next, wp, cleared, pci, p)
 
 		return true
 	}
 
-	cleared := collectClearedWatchFaults(wk, next, wp, p)
 	if len(cleared) == 0 {
-		return !wasBaselined
+		return false
 	}
 
 	t.appendWatchRecoveries(wk, cleared, len(next.active) == 0, p)
 
 	return true
+}
+
+func hasFatalActiveFault(active map[string]dcgmActiveFault) bool {
+	for _, f := range active {
+		if f.isFatal {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (t *dcgmTracker) appendBaselineOrFullRecovery(
+	wk dcgmWatchKey, cleared []dcgmActiveFault, pci string, p *dcgmPlan,
+) {
+	if len(cleared) > 0 {
+		t.appendWatchRecoveries(wk, cleared, true, p)
+
+		for _, cf := range cleared {
+			if slices.Contains(cf.publishedPCI, pci) {
+				return
+			}
+		}
+	}
+
+	p.events = append(p.events, t.buildEvent(
+		wk.checkName, true, false, pb.RecommendedAction_NONE, nil, gpuEntities(pci, wk.gpuUUID),
+		fmt.Sprintf("%s reported no errors", wk.checkName),
+	))
+}
+
+// On the first complete poll after startup when a fatal fault is active on the
+// watch, emit per-code healthy events for each passing dedicated check so any
+// sibling code that cleared while the monitor was down clears right away.
+func (t *dcgmTracker) appendInitialPassedCodes(
+	wk dcgmWatchKey, next *dcgmWatchState, wp *dcgmWatchPoll, cleared []dcgmActiveFault, pci string, p *dcgmPlan,
+) {
+	alreadyCleared := make(map[string]bool, len(cleared))
+	for _, cf := range cleared {
+		alreadyCleared[cf.code] = true
+	}
+
+	for _, code := range slices.Sorted(maps.Keys(wp.passedCodes)) {
+		if alreadyCleared[code] {
+			continue
+		}
+
+		if _, active := next.active[code]; active {
+			continue
+		}
+
+		p.events = append(p.events, t.buildEvent(
+			wk.checkName, true, false, pb.RecommendedAction_NONE, []string{code}, gpuEntities(pci, wk.gpuUUID),
+			fmt.Sprintf("%s no longer reports %s", wk.checkName, code),
+		))
+	}
 }
 
 func collectClearedWatchFaults(
