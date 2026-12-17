@@ -16,6 +16,7 @@ package monitor
 
 import (
 	"context"
+	"maps"
 	"strings"
 
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/verdict"
@@ -37,31 +38,23 @@ func isCollectionFailure(r verdict.Result) bool {
 	return len(actions) > 0 && (actions[0] == "retry_collection" || actions[0] == "check_collection")
 }
 
-// handleCollection raises and clears the NVHV<kind>CollectionFailure events of
-// one verdict.
-func (m *Monitor) handleCollection(ctx context.Context, v *verdict.Verdict) {
-	failed, collecting := collectionByCategory(v)
-
-	// Xid detection off: ignore Xid collection failures, and clear one raised
-	// while it was on.
-	if !m.cfg.Xid.Enabled {
-		delete(failed, verdict.CategoryXid)
-		collecting[verdict.CategoryXid] = true
-	}
-
-	m.endCollectionEpisodes(ctx, failed, collecting)
-	m.raiseCollectionFailures(ctx, failed)
-}
-
-// collectionByCategory returns, per category, the first result that failed to
-// collect, and whether any result of the category was evaluated.
-func collectionByCategory(v *verdict.Verdict) (failed map[string]verdict.Result, collecting map[string]bool) {
+// Track non-DCGM collection failures and evaluations by category. A disabled
+// check can clear a category only if no non-skipped result is present.
+func (m *Monitor) collectionByCategory(
+	v *verdict.Verdict,
+) (failed map[string]verdict.Result, collecting, disabledOnly map[string]bool) {
 	failed = map[string]verdict.Result{}
 	collecting = map[string]bool{}
+	disabledOnly = m.disabledCategories(v)
 
 	for _, r := range v.Results {
+		if m.handledByDCGM(r) || r.Skipped {
+			continue
+		}
+
+		delete(disabledOnly, r.Category)
+
 		switch {
-		case r.Skipped:
 		case isCollectionFailure(r):
 			if _, ok := failed[r.Category]; !ok {
 				failed[r.Category] = r
@@ -71,31 +64,54 @@ func collectionByCategory(v *verdict.Verdict) (failed map[string]verdict.Result,
 		}
 	}
 
-	return failed, collecting
+	// Xid detection off: ignore Xid collection failures, and clear one raised
+	// while it was on.
+	if !m.cfg.Xid.Enabled {
+		delete(failed, verdict.CategoryXid)
+		collecting[verdict.CategoryXid] = true
+	}
+
+	return failed, collecting, disabledOnly
 }
 
-// endCollectionEpisodes ends the episode of each kind that no longer fails: one
-// never sent is dropped, and a sent one gets its healthy event once the kind
-// collects again. A kind missing from the verdict, or only UNKNOWN, has not.
+func (m *Monitor) disabledCategories(v *verdict.Verdict) map[string]bool {
+	disabled := map[string]bool{}
+
+	for _, r := range v.Skipped {
+		if !m.handledByDCGM(r) && r.SkipReason == verdict.SkipReasonCheckDisabled {
+			disabled[r.Category] = true
+		}
+	}
+
+	for _, r := range v.Results {
+		if !m.handledByDCGM(r) && r.Skipped && r.SkipReason == verdict.SkipReasonCheckDisabled {
+			disabled[r.Category] = true
+		}
+	}
+
+	return disabled
+}
+
+// endCollectionEpisodes publishes recoveries after replacement faults. A missing
+// category or an UNKNOWN result alone does not confirm recovery.
 func (m *Monitor) endCollectionEpisodes(
-	ctx context.Context, failed map[string]verdict.Result, collecting map[string]bool,
+	ctx context.Context, failed map[string]verdict.Result, collecting, disabledOnly map[string]bool,
 ) {
-	for category, ep := range m.collection {
+	for category := range m.collection {
 		if _, ok := failed[category]; ok {
 			continue
 		}
 
-		if !ep.sent {
-			delete(m.collection, category)
-
+		if !collecting[category] && !disabledOnly[category] {
 			continue
 		}
 
+		msg := "NVHV collects the data again"
 		if !collecting[category] {
-			continue
+			msg = "Checks for this category are disabled in NVHV configuration"
 		}
 
-		if m.publishOne(ctx, m.outageEvent(collectionFailureName(category), "NVHV collects the data again", true)) {
+		if m.publishOne(ctx, m.outageEvent(collectionFailureName(category), msg, true)) {
 			delete(m.collection, category)
 			m.saveState()
 		}
@@ -106,6 +122,13 @@ func (m *Monitor) endCollectionEpisodes(
 // its unhealthy event once the kind has failed for longer than the threshold,
 // unless NVHVUnreachable is raised.
 func (m *Monitor) raiseCollectionFailures(ctx context.Context, failed map[string]verdict.Result) {
+	// Reset interrupted timers before an unrelated batch can fail to publish.
+	maps.DeleteFunc(m.collection, func(category string, ep *collectionEpisode) bool {
+		_, failing := failed[category]
+
+		return !ep.sent && !failing
+	})
+
 	now := m.cfg.Now()
 
 	for category, first := range failed {

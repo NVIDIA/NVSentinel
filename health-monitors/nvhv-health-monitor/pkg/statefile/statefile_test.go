@@ -31,6 +31,10 @@ func TestRoundTrip(t *testing.T) {
 		CollectionRaised:  []string{"xid", "gpu"},
 		XidLastToMicros:   1_700_000_000_123_456,
 		BootID:            "boot-1",
+		DCGMConnectivity:  true,
+		DCGMGPUCollection: map[string]GPUOutageState{
+			"GPU-1": {PCI: "0000:1a:00.0"},
+		},
 	}
 	require.NoError(t, f.WriteState(want))
 
@@ -41,6 +45,19 @@ func TestRoundTrip(t *testing.T) {
 	got, err := f.ReadSavedState()
 	require.NoError(t, err)
 	assert.Equal(t, want, got)
+}
+
+func TestReadsLegacyStateWithoutDCGMFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"unreachableRaised":true,"collectionRaised":["xid"],"xidLastToMicros":42}`), 0o600))
+
+	got, err := File{Path: path}.ReadSavedState()
+	require.NoError(t, err)
+	assert.True(t, got.UnreachableRaised)
+	assert.Equal(t, []string{"xid"}, got.CollectionRaised)
+	assert.Equal(t, int64(42), got.XidLastToMicros)
+	assert.False(t, got.DCGMConnectivity)
+	assert.Empty(t, got.DCGMGPUCollection)
 }
 
 func TestMissingFileIsEmptyState(t *testing.T) {

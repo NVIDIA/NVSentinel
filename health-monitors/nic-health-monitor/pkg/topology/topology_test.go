@@ -401,10 +401,10 @@ func TestPCICardOf_TransientReadFailure_KeepsFallbackKey(t *testing.T) {
 	unreadable := true
 	classifier, reads := newFlakyPCIClassifier(t, &unreadable)
 
-	assert.Equal(t, "mlx5_0", classifier.PCICardOf("mlx5_0"))
+	assert.Equal(t, "pci-unknown/mlx5_0", classifier.PCICardOf("mlx5_0"))
 
 	unreadable = false
-	assert.Equal(t, "mlx5_0", classifier.PCICardOf("mlx5_0"),
+	assert.Equal(t, "pci-unknown/mlx5_0", classifier.PCICardOf("mlx5_0"),
 		"card-keyed state must keep the key the device was first given")
 	assert.Equal(t, 1, *reads, "the fallback must be cached")
 }
@@ -415,13 +415,29 @@ func TestLocatePCICard_TransientReadFailure_ResolvesAfterRecovery(t *testing.T) 
 
 	card, placed := classifier.LocatePCICard("mlx5_0")
 	assert.False(t, placed)
-	assert.Equal(t, "mlx5_0", card)
+	assert.Equal(t, "pci-unknown/mlx5_0", card)
 
 	unreadable = false
 	card, placed = classifier.LocatePCICard("mlx5_0")
 	assert.True(t, placed, "a recovered read must place the device")
 	assert.Equal(t, "0000:47:00", card)
-	assert.Equal(t, "mlx5_0", classifier.PCICardOf("mlx5_0"), "locating must not change the cached key")
+	assert.Equal(t, "pci-unknown/mlx5_0", classifier.PCICardOf("mlx5_0"), "locating must not change the cached key")
+}
+
+func TestPCICardOf_UnresolvedKeyIsNeverADeviceName(t *testing.T) {
+	unreadable := true
+	classifier, _ := newFlakyPCIClassifier(t, &unreadable)
+
+	card := classifier.PCICardOf("mlx5_0")
+	assert.NotEqual(t, "mlx5_0", card, "a port event names the device, so it must never name the card")
+	assert.Contains(t, card, "/", "sysfs device names cannot contain a slash")
+
+	device, ok := UnresolvedCardDevice(card)
+	assert.True(t, ok)
+	assert.Equal(t, "mlx5_0", device)
+
+	_, ok = UnresolvedCardDevice("0000:47:00")
+	assert.False(t, ok, "a resolved card is not an unresolved key")
 }
 
 func TestLocatePCICard_ResolvedCard_UsesCache(t *testing.T) {
