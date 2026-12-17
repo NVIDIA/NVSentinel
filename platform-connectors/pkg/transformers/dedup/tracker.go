@@ -223,13 +223,20 @@ func keyWithHealthState(event *pb.HealthEvent, isHealthy bool) eventKey {
 	errorCodes := append([]string(nil), event.GetErrorCode()...)
 	sort.Strings(errorCodes)
 
+	var customRecommendedAction string
+	if event.GetRecommendedAction() == pb.RecommendedAction_CUSTOM {
+		customRecommendedAction = event.GetCustomRecommendedAction()
+	}
+
 	return eventKey{
-		nodeName:           event.GetNodeName(),
-		checkName:          event.GetCheckName(),
-		entities:           encodeEntities(entities),
-		errorCodes:         encodeStrings(errorCodes),
-		processingStrategy: event.GetProcessingStrategy().String(),
-		isHealthy:          isHealthy,
+		nodeName:                event.GetNodeName(),
+		checkName:               event.GetCheckName(),
+		entities:                encodeEntities(entities),
+		errorCodes:              encodeStrings(errorCodes),
+		processingStrategy:      event.GetProcessingStrategy().String(),
+		recommendedAction:       event.GetRecommendedAction().String(),
+		customRecommendedAction: customRecommendedAction,
+		isHealthy:               isHealthy,
 	}
 }
 
@@ -239,7 +246,12 @@ type eventKey struct {
 	entities           string
 	errorCodes         string
 	processingStrategy string
-	isHealthy          bool
+	// recommendedAction and customRecommendedAction keep a request for a
+	// different action from being treated as a repeat. Recovery matching
+	// ignores both.
+	recommendedAction       string
+	customRecommendedAction string
+	isHealthy               bool
 }
 
 func (k eventKey) matchesUnhealthyCounterpart(clearKey eventKey, event *pb.HealthEvent) bool {

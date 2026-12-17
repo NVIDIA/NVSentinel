@@ -54,21 +54,29 @@ var (
 	unreachableAfter = flag.Duration("unreachable-threshold", 5*time.Minute,
 		"How long NVHV may stay unreachable before an NVHVUnreachable event is sent")
 	collectionFailureAfter = flag.Duration("collection-failure-threshold", 5*time.Minute,
-		"How long a kind of check may keep failing to collect its data, while NVHV answers, "+
-			"before an NVHV<kind>CollectionFailure event is sent")
+		"How long DCGM connectivity, GPU health collection, or a non-DCGM category may keep failing "+
+			"while NVHV answers before NVHVDcgmConnectivityFailure, NVHVGpuDcgmCollectionFailure, or "+
+			"NVHV<kind>CollectionFailure is sent")
 	stateFile = flag.String("state-file", "/var/lib/nvhv-health-monitor/state.json",
-		"Keeps which outage events (NVHVUnreachable, NVHV<kind>CollectionFailure) are raised, the Xid window "+
-			"position and the boot, so a restarted monitor continues where it stopped. Empty disables it")
+		"Keeps which outage events (NVHVUnreachable, NVHV<kind>CollectionFailure, actionable DCGM outages) are raised, "+
+			"the Xid window position and the boot, so a restarted monitor continues where it stopped. Empty disables it")
 	processingStrategy = flag.String("processing-strategy", "STORE_ONLY",
-		"Processing strategy of every event but NVHVXIDError: STORE_ONLY (record only) or EXECUTE_REMEDIATION. "+
-			"Faults of NVHV's other checks get no recovery event, so only use EXECUTE_REMEDIATION if something "+
-			"else clears them")
+		"Processing strategy of every event but NVHVXIDError and DCGM checks: STORE_ONLY (record only) or "+
+			"EXECUTE_REMEDIATION. Faults of NVHV's other checks get no recovery event, so only use "+
+			"EXECUTE_REMEDIATION if something else clears them")
 	xidEnabled = flag.Bool("xid-enabled", false,
 		"Publish NVHV's Xid results as NVHVXIDError events, cleared by a GPU reset, Xid 154 back to None or "+
 			"a reboot. When off, Xid results are dropped and the Xid window still moves")
 	xidProcessingStrategy = flag.String("xid-processing-strategy", "",
 		"Processing strategy of NVHVXIDError events: STORE_ONLY or EXECUTE_REMEDIATION. Empty uses "+
 			"--processing-strategy")
+	dcgmEnabled = flag.Bool("dcgm-enabled", false,
+		"Enable DCGM passive health-watch handling (dcgm_health_* watches and DCGM outage tracking)")
+	dcgmProcessingStrategy = flag.String("dcgm-processing-strategy", "",
+		"Processing strategy for DCGM events (STORE_ONLY or EXECUTE_REMEDIATION). "+
+			"Empty inherits --processing-strategy")
+	dcgmConfigPath = flag.String("dcgm-config", "",
+		"Path to YAML file with DCGM suppressedErrorCodes and actionOverrides. Empty uses none")
 	metadataPath = flag.String("metadata-path", "",
 		"GPU metadata file of NVSentinel's metadata collector, for the GPU UUID when NVHV cannot name the GPU, "+
 			"the PCI address of a reset GPU, and the chassis serial. Empty disables it")
@@ -95,8 +103,10 @@ func main() {
 func run() error {
 	flags := featureflags.NewRegistry(defaultAgentName)
 	flags.SetStoreOnlyMode(*processingStrategy)
-	// NVHVXIDError events have their own strategy, or the monitor's when unset.
+	// NVHVXIDError and DCGM events have their own strategies, or the monitor's when unset.
 	flags.Set("xid_store_only_mode", cmp.Or(*xidProcessingStrategy, *processingStrategy) == "STORE_ONLY")
+	flags.Set("dcgm_enabled", *dcgmEnabled)
+	flags.Set("dcgm_store_only_mode", cmp.Or(*dcgmProcessingStrategy, *processingStrategy) == "STORE_ONLY")
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -113,6 +123,9 @@ func run() error {
 		ProcessingStrategy:      *processingStrategy,
 		XidEnabled:              *xidEnabled,
 		XidProcessingStrategy:   *xidProcessingStrategy,
+		DCGMEnabled:             *dcgmEnabled,
+		DCGMProcessingStrategy:  *dcgmProcessingStrategy,
+		DCGMConfigPath:          *dcgmConfigPath,
 		MetadataPath:            *metadataPath,
 		PlatformConnectorSocket: *platformConnectorSocket,
 		PlatformConnectorToken:  *platformConnectorTokenPath,

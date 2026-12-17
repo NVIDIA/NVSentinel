@@ -27,6 +27,9 @@ const (
 	labelFatal     = "is_fatal"
 	labelHealthy   = "is_healthy"
 	labelReason    = "reason"
+	labelGPUUUID   = "gpu_uuid"
+	labelErrorCode = "error_code"
+	labelStrategy  = "processing_strategy"
 )
 
 // Reasons of XidProcessingErrors.
@@ -73,4 +76,23 @@ var (
 		Name: "nvhv_health_monitor_publish_failures_total",
 		Help: "Total number of event batches that failed to publish",
 	}, []string{labelNode})
+
+	// DCGMActiveFaults tracks active DCGM watch and outage faults (1 active, 0 cleared).
+	DCGMActiveFaults = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "nvhv_health_monitor_dcgm_active_faults",
+		Help: "Active DCGM watch and outage faults (1 active, 0 cleared)",
+	}, []string{labelNode, labelCheckName, labelGPUUUID, labelErrorCode, labelFatal, labelStrategy})
+
+	// DCGMSuppressedIncidents counts DCGM error codes dropped by suppression.
+	DCGMSuppressedIncidents = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "nvhv_health_monitor_dcgm_suppressed_incidents_total",
+		Help: "Total number of DCGM error codes dropped by suppression",
+	}, []string{labelNode, labelErrorCode})
+
+	// DCGMGPUCollectionErrors counts polls where NVHV failed to read DCGM health
+	// for one GPU (or "unknown" when the GPU UUID is unavailable or the error is unowned).
+	DCGMGPUCollectionErrors = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "nvhv_health_monitor_dcgm_gpu_collection_errors_total",
+		Help: "Total polls where NVHV failed to read DCGM health for a GPU",
+	}, []string{labelNode, labelGPUUUID})
 )

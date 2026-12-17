@@ -37,28 +37,28 @@ languages:
 # Build & Package Management
 build_tools:
   # renovate: datasource=pypi depName=poetry depType=build_tools
-  poetry: '2.5.2'
+  poetry: '2.5.3'
   # renovate: datasource=pypi depName=poetry-plugin-export depType=build_tools
   poetry_plugin_export: '1.10.2'
 
 # Go Development Tools
 go_tools:
   # renovate: datasource=github-releases depName=golangci/golangci-lint depType=go_tools
-  golangci_lint: 'v2.15.0'
+  golangci_lint: 'v2.16.0'
   # renovate: datasource=github-releases depName=gotestyourself/gotestsum depType=go_tools
   gotestsum: 'v1.13.0'
   # renovate: datasource=github-releases depName=boumenot/gocover-cobertura depType=go_tools
-  gocover_cobertura: 'v1.5.0'
+  gocover_cobertura: 'v1.6.0'
   # renovate: datasource=go depName=sigs.k8s.io/controller-runtime/tools/setup-envtest depType=go_tools
   setup_envtest: 'v0.25.3'
   # renovate: datasource=go depName=golang.org/x/tools depType=go_tools
-  goimports: 'v0.53.0'
+  goimports: 'v0.54.0'
   # renovate: datasource=go depName=golang.org/x/tools depType=go_tools
-  deadcode: 'v0.53.0'
+  deadcode: 'v0.54.0'
   # renovate: datasource=github-releases depName=google/go-containerregistry depType=go_tools
   crane: 'v0.22.1'
   # renovate: datasource=go depName=golang.org/x/vuln depType=go_tools
-  govulncheck: 'v1.10.0'
+  govulncheck: 'v1.11.0'
   # renovate: datasource=github-releases depName=google/go-licenses depType=go_tools
   go_licenses: 'v2.0.1'
   # renovate: datasource=github-releases depName=kubernetes-sigs/controller-tools depType=go_tools
@@ -67,7 +67,7 @@ go_tools:
 # Protocol Buffers / gRPC
 protobuf:
   # renovate: datasource=github-releases depName=protocolbuffers/protobuf depType=protobuf
-  protobuf: 'v36.2'
+  protobuf: 'v37.0'
   # renovate: datasource=go depName=google.golang.org/protobuf depType=protobuf
   protoc_gen_go: 'v1.36.12'
   # renovate: datasource=go depName=google.golang.org/grpc/cmd/protoc-gen-go-grpc depType=protobuf
@@ -121,7 +121,7 @@ testing_tools:
 # Cluster Dependencies
 cluster:
   # renovate: datasource=helm depName=kube-prometheus-stack depType=cluster
-  prometheus_operator: '94.5.0'
+  prometheus_operator: '96.2.1'
   # renovate: datasource=helm depName=gpu-operator depType=cluster
   gpu_operator: 'v26.7.3'
   # renovate: datasource=helm depName=cert-manager depType=cluster
