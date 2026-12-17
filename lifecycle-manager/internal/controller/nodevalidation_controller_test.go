@@ -806,6 +806,48 @@ var _ = Describe("NodeValidationReconciler", func() {
 			Expect(findValidationRequestForNodes(ctx, a2.Name)).To(BeNil())
 			Expect(reconciler.batches).NotTo(HaveKey(rackA))
 		})
+
+		It("finishes a committed request when its retry has no eligible node", func() {
+			b1 := newRackNode("b1-"+suffix, "rack-b")
+			failPatch := true
+			reconciler := newStatusPatchFailingReconciler(ctx, &failPatch, b1)
+
+			reconcileNode(ctx, reconciler, b1.Name)
+			expireBatches(reconciler)
+			reconcileNode(ctx, reconciler, "flush-trigger")
+			Expect(findValidationRequestForNodes(ctx, b1.Name)).NotTo(BeNil())
+			Expect(nodeCondition(ctx, b1.Name)).To(BeNil())
+
+			removeGPULabel(ctx, b1)
+			failPatch = false
+			expireBatch(reconciler, rackB)
+			reconcileNode(ctx, reconciler, "flush-trigger")
+			Expect(nodeCondition(ctx, b1.Name)).To(HaveField("Status", corev1.ConditionTrue))
+			Expect(reconciler.batches).To(BeEmpty())
+
+			setNodeLabel(ctx, b1.Name, "nvidia.com/gpu.present", "true")
+			reconcileNode(ctx, reconciler, b1.Name)
+			Expect(reconciler.batches).To(BeEmpty(), "a node of a committed request must not join another batch")
+			Expect(validationRequestsForNode(ctx, b1.Name)).To(Equal(1))
+		})
+
+		It("does not mark a Node recreated after its request was committed", func() {
+			b1 := newRackNode("b1-"+suffix, "rack-b")
+			failPatch := true
+			reconciler := newStatusPatchFailingReconciler(ctx, &failPatch, b1)
+
+			reconcileNode(ctx, reconciler, b1.Name)
+			expireBatches(reconciler)
+			reconcileNode(ctx, reconciler, "flush-trigger")
+			Expect(findValidationRequestForNodes(ctx, b1.Name)).NotTo(BeNil())
+
+			recreateNode(ctx, newRackNode(b1.Name, "rack-b"))
+			failPatch = false
+			expireBatch(reconciler, rackB)
+			reconcileNode(ctx, reconciler, "flush-trigger")
+			Expect(nodeCondition(ctx, b1.Name)).To(BeNil(), "the new Node was not validated by the old request")
+			Expect(reconciler.batches).To(BeEmpty())
+		})
 	})
 })
 
@@ -831,9 +873,7 @@ func groupedNodeValidationConfig() *config.Config {
 // while shouldFail returns true.
 func newCreateFailingReconciler(ctx context.Context, shouldFail func(*v1alpha1.ValidationRequest) bool,
 	nodes ...*corev1.Node) *NodeValidationReconciler {
-	watchClient, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme.Scheme})
-	Expect(err).NotTo(HaveOccurred())
-	interceptedClient := interceptor.NewClient(watchClient, interceptor.Funcs{
+	return newInterceptedReconciler(ctx, interceptor.Funcs{
 		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 			if vr, ok := obj.(*v1alpha1.ValidationRequest); ok && shouldFail(vr) {
 				return apierrors.NewInternalError(fmt.Errorf("injected create failure"))
@@ -841,7 +881,30 @@ func newCreateFailingReconciler(ctx context.Context, shouldFail func(*v1alpha1.V
 
 			return c.Create(ctx, obj, opts...)
 		},
-	})
+	}, nodes...)
+}
+
+// newStatusPatchFailingReconciler creates the nodes and returns a grouped reconciler whose node status patches fail
+// while *fail is true.
+func newStatusPatchFailingReconciler(ctx context.Context, fail *bool, nodes ...*corev1.Node) *NodeValidationReconciler {
+	return newInterceptedReconciler(ctx, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object,
+			patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if _, ok := obj.(*corev1.Node); ok && *fail {
+				return apierrors.NewInternalError(fmt.Errorf("injected status patch failure"))
+			}
+
+			return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+		},
+	}, nodes...)
+}
+
+// newInterceptedReconciler creates the nodes and returns a grouped reconciler whose client calls go through funcs.
+func newInterceptedReconciler(ctx context.Context, funcs interceptor.Funcs,
+	nodes ...*corev1.Node) *NodeValidationReconciler {
+	watchClient, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme.Scheme})
+	Expect(err).NotTo(HaveOccurred())
+	interceptedClient := interceptor.NewClient(watchClient, funcs)
 
 	reconciler, err := NewNodeValidationReconciler(interceptedClient, interceptedClient, scheme.Scheme,
 		groupedNodeValidationConfig())
@@ -865,6 +928,22 @@ func recreateNode(ctx context.Context, node *corev1.Node) {
 	Expect(k8sClient.Delete(ctx, &old)).To(Succeed())
 	Expect(k8sClient.Create(ctx, node)).To(Succeed())
 	Expect(node.UID).NotTo(Equal(old.UID))
+}
+
+// validationRequestsForNode returns the number of ValidationRequests that target the node.
+func validationRequestsForNode(ctx context.Context, name string) int {
+	var list v1alpha1.ValidationRequestList
+	Expect(k8sClient.List(ctx, &list)).To(Succeed())
+
+	count := 0
+
+	for _, vr := range list.Items {
+		if slices.ContainsFunc(vr.Spec.Nodes, func(n v1alpha1.NodeSpec) bool { return n.Name == name }) {
+			count++
+		}
+	}
+
+	return count
 }
 
 func batchMembers(r *NodeValidationReconciler, key batchKey) []string {
@@ -905,10 +984,15 @@ func pendingNodes(r *NodeValidationReconciler) map[string]bool {
 }
 
 // expireBatch moves the end of the batch period and any retry delay into the past, so that the next reconcile flushes
-// the batch. It keeps the end times of different batches distinct.
+// the batch. It keeps the end times of different batches distinct, and it moves an end time only once, so that a
+// retry uses the ValidationRequest name of the failed flush.
 func expireBatch(r *NodeValidationReconciler, key batchKey) {
 	Expect(r.batches).To(HaveKey(key))
-	r.batches[key].endTime = r.batches[key].endTime.Add(-time.Hour)
+
+	if r.batches[key].endTime.After(time.Now()) {
+		r.batches[key].endTime = r.batches[key].endTime.Add(-time.Hour)
+	}
+
 	r.batches[key].retryAt = time.Time{}
 }
 

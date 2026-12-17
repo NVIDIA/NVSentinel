@@ -213,7 +213,10 @@ server-side, and we retry, we will gracefully handle the AlreadyExists error and
 If the ValidationRequest does not currently exist, we will proceed with targeting the nodes currently in the batch.
 If the ValidationRequest does already exist, we will inherit the nodes that were included in the ValidationRequest
 and override our in-memory state. At this point, we will update the newNodeValidation.condition for all nodes
-which were included in the ValidationRequest. If any of these requests fail, we will re-execute the steps above.
+which were included in the ValidationRequest, except a Node whose UID differs from the batch member's UID. If any of
+these requests fail, we will re-execute the steps above.
+- If no node in the batch is eligible on a retry, we still look up the ValidationRequest by its name. If it exists, we
+finish updating the newNodeValidation.condition of its nodes, so that they cannot join another batch.
 */
 func (r *NodeValidationReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	if !r.grouped() {
@@ -326,7 +329,8 @@ func (r *NodeValidationReconciler) createValidationRequestForNewNodes(ctx contex
 			"nodes", targetedNodes, r.groupAttr(key))
 
 		for _, name := range targetedNodes {
-			if err := r.setNewNodeValidationCondition(ctx, name, validationRequestName); err != nil {
+			if err := r.setNewNodeValidationCondition(ctx, name, batch.nodes[name],
+				validationRequestName); err != nil {
 				metrics.NewNodeValidationBatchesTotal.WithLabelValues(metrics.StatusFailure).Inc()
 				return fmt.Errorf("mark node %q validated for %q: %w", name, validationRequestName, err)
 			}
@@ -547,16 +551,27 @@ func (r *NodeValidationReconciler) getEligibleNodesInBatch(ctx context.Context,
 
 func (r *NodeValidationReconciler) createValidationRequest(ctx context.Context, batchEndTime time.Time,
 	eligibleNames []string) (string, []string, error) {
+	name := fmt.Sprintf("validation-%d", batchEndTime.UnixNano())
+
 	if len(eligibleNames) == 0 {
-		return "", nil, nil
+		// A failed flush can create the ValidationRequest and then fail to mark its nodes. Finish that request even if
+		// its nodes are no longer eligible, so that they do not join another batch and get a second request.
+		targets, err := r.getValidationRequestTargets(ctx, name)
+		if apierrors.IsNotFound(err) {
+			return "", nil, nil
+		}
+
+		if err != nil {
+			return "", nil, fmt.Errorf("get existing ValidationRequest %q: %w", name, err)
+		}
+
+		return name, targets, nil
 	}
 
 	nodes := make([]v1alpha1.NodeSpec, len(eligibleNames))
 	for i, name := range eligibleNames {
 		nodes[i] = v1alpha1.NodeSpec{Name: name}
 	}
-
-	name := fmt.Sprintf("validation-%d", batchEndTime.UnixNano())
 
 	validationRequest := &v1alpha1.ValidationRequest{
 		ObjectMeta: metav1.ObjectMeta{
@@ -577,25 +592,38 @@ func (r *NodeValidationReconciler) createValidationRequest(ctx context.Context, 
 			return "", nil, fmt.Errorf("create ValidationRequest for new nodes %v: %w", eligibleNames, err)
 		}
 
-		existing := &v1alpha1.ValidationRequest{}
-		if err := r.Get(ctx, client.ObjectKey{Name: name}, existing); err != nil {
+		targets, err := r.getValidationRequestTargets(ctx, name)
+		if err != nil {
 			return "", nil, fmt.Errorf("get existing ValidationRequest %q for new nodes %v: %w", name,
 				eligibleNames, err)
 		}
 
-		existingNames := make([]string, len(existing.Spec.Nodes))
-		for i, n := range existing.Spec.Nodes {
-			existingNames[i] = n.Name
-		}
-
-		return existing.Name, existingNames, nil
+		return name, targets, nil
 	}
 
 	return validationRequest.Name, eligibleNames, nil
 }
 
-func (r *NodeValidationReconciler) setNewNodeValidationCondition(ctx context.Context, nodeName,
-	validationRequestName string) error {
+// getValidationRequestTargets returns the node names of the ValidationRequest. It reads from the API server, because
+// the request may have been created moments ago.
+func (r *NodeValidationReconciler) getValidationRequestTargets(ctx context.Context, name string) ([]string, error) {
+	existing := &v1alpha1.ValidationRequest{}
+	if err := r.APIReader.Get(ctx, client.ObjectKey{Name: name}, existing); err != nil {
+		return nil, err
+	}
+
+	names := make([]string, len(existing.Spec.Nodes))
+	for i, n := range existing.Spec.Nodes {
+		names[i] = n.Name
+	}
+
+	return names, nil
+}
+
+// setNewNodeValidationCondition marks the node as validated. It skips a Node whose UID is not the UID of the batch
+// member, because that Node was recreated after it joined the batch.
+func (r *NodeValidationReconciler) setNewNodeValidationCondition(ctx context.Context, nodeName string,
+	memberUID types.UID, validationRequestName string) error {
 	conditionType := r.Config.Validation.Spec.NewNodeValidation.Condition
 	message := fmt.Sprintf("New node validation requested via ValidationRequest %q", validationRequestName)
 
@@ -603,6 +631,13 @@ func (r *NodeValidationReconciler) setNewNodeValidationCondition(ctx context.Con
 		var node corev1.Node
 		if err := r.APIReader.Get(ctx, client.ObjectKey{Name: nodeName}, &node); err != nil {
 			return client.IgnoreNotFound(err)
+		}
+
+		if node.UID != memberUID {
+			slog.InfoContext(ctx, "Node was recreated, not marking it validated", "node", nodeName,
+				"validationRequest", validationRequestName)
+
+			return nil
 		}
 
 		original := node.DeepCopy()
