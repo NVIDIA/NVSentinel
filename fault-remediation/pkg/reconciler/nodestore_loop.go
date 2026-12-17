@@ -865,12 +865,14 @@ const (
 	outcomeSucceeded                         // a record covers the candidate
 	outcomeFailed                            // an unsupported action, no attempts left, a full list or a template error
 	outcomeStopped                           // a stop rule set stopped the fault
+	outcomeWaiting                           // a scoped fault without its entity: no label, and no remediation-stopped
 )
 
 // decisions is the state of step 5 of a pass.
 type decisions struct {
 	next                       *datastore.RemediationStatus
 	failed, succeeded, stopped bool            // the outcomes of the candidates and of the stopped faults
+	waiting                    bool            // a fault waits for its entity, so not every active fault is stopped
 	seen, counted              map[string]bool // the faults that earlier passes counted, and the faults of this pass
 }
 
@@ -879,6 +881,7 @@ func (d *decisions) add(outcome candidateOutcome) {
 	d.failed = d.failed || outcome == outcomeFailed
 	d.succeeded = d.succeeded || outcome == outcomeSucceeded
 	d.stopped = d.stopped || outcome == outcomeStopped
+	d.waiting = d.waiting || outcome == outcomeWaiting
 }
 
 // once runs count only for a fault that the loop has not counted yet. So an unsupported fault, or a fault of a group
@@ -930,7 +933,8 @@ func (r *FaultRemediationReconciler) decideCandidates(ctx context.Context, p *no
 		}
 	}
 
-	label, from := remediationLabel(d.failed, d.succeeded, d.stopped)
+	// As in database mode, remediation-stopped needs every active fault stopped, so a waiting fault blocks it.
+	label, from := remediationLabel(d.failed, d.succeeded, d.stopped && !d.waiting)
 
 	return label, from, nil
 }
@@ -949,8 +953,10 @@ func (r *FaultRemediationReconciler) candidate(p *nodePass, f datastore.NodeFaul
 
 // decideCandidate decides one candidate (ADR-067 step 5) and returns its outcome for the state label. The stop rule
 // sets decide first. An action with no remediation configuration is unsupported, as in database mode. A scoped action
-// without its entity is retried, as in database mode: it gets no record and no label, and its error requeues the node
-// with backoff. A candidate that a record covers gets no new record.
+// without its entity waits, as in database mode: it gets no record and no label, and it counts
+// impacted_entity_selection_error in each pass. It adds no pass error, because the stored fault keeps its entities and
+// the configuration does not change, so a retry with backoff cannot succeed. A candidate that a record covers gets no
+// new record.
 func (r *FaultRemediationReconciler) decideCandidate(ctx context.Context, p *nodePass, d *decisions,
 	f datastore.NodeFault, drain *datastore.DrainRecord) candidateOutcome {
 	if outcome, decided := r.stopCandidate(ctx, p, d, f); decided {
@@ -972,9 +978,9 @@ func (r *FaultRemediationReconciler) decideCandidate(ctx context.Context, p *nod
 	}
 
 	if errors.Is(err, eventutil.ErrNoImpactedEntity) {
-		p.errs = append(p.errs, recordNoImpactedEntity(ctx, p.name, f, err))
+		recordNoImpactedEntity(ctx, p.name, f, err)
 
-		return outcomeNone // the other candidates go on
+		return outcomeWaiting
 	}
 
 	if gc == nil {
@@ -1177,15 +1183,12 @@ func (r *FaultRemediationReconciler) countUnsupported(ctx context.Context, node,
 	metrics.TotalUnsupportedRemediationActions.WithLabelValues(action, node).Inc()
 }
 
-// recordNoImpactedEntity logs and counts a candidate without an entity of its scoped type, as database mode does, and
-// returns the error that requeues the node.
-func recordNoImpactedEntity(ctx context.Context, node string, f datastore.NodeFault, err error) error {
+// recordNoImpactedEntity logs and counts a candidate without an entity of its scoped type, as database mode does.
+func recordNoImpactedEntity(ctx context.Context, node string, f datastore.NodeFault, err error) {
 	metrics.ProcessingErrors.WithLabelValues("impacted_entity_selection_error", node).Inc()
-	slog.ErrorContext(ctx, "Error selecting impacted entity for remediation, retrying event",
+	slog.ErrorContext(ctx, "Error selecting impacted entity for remediation, fault waits",
 		"error", err, "event", f.Event.GetId(), "node", node)
 	tracing.RecordError(tracing.SpanFromContext(ctx), err)
-
-	return fmt.Errorf("getting group config for fault %s: %w", f.Event.GetId(), err)
 }
 
 // countSpentAttempts logs and counts a remediation that the attempt cap stops, as database mode does.

@@ -28,7 +28,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
 	"github.com/nvidia/nvsentinel/commons/pkg/ruleset"
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
@@ -286,6 +285,7 @@ func TestRemediationLabel_Outcomes_MapToDatabaseLabels(t *testing.T) {
 	reset := unitReset(10, "48", unitGPU1)
 	resetAgain := unitReset(11, "64", unitGPU1)
 	unsupported := unitFault(12, protos.RecommendedAction_CONTACT_SUPPORT, "79", unitGPU1)
+	resetWithoutGPU := unitReset(13, "48", "") // a scoped action without the entity of its scope
 
 	record := func(state datastore.RecordState) datastore.RemediationRecord {
 		return datastore.RemediationRecord{
@@ -298,6 +298,10 @@ func TestRemediationLabel_Outcomes_MapToDatabaseLabels(t *testing.T) {
 		statemanager.RemediationFailedLabelValue, statemanager.RemediationStoppedLabelValue,
 	}
 	failedFrom := append([]statemanager.NVSentinelStateLabelValue{statemanager.DrainSucceededLabelValue}, ownValues...)
+	stoppedFrom := []statemanager.NVSentinelStateLabelValue{
+		statemanager.DrainSucceededLabelValue, statemanager.RemediationSucceededLabelValue,
+		statemanager.RemediationFailedLabelValue, statemanager.RemediationStoppedLabelValue,
+	}
 
 	tests := []struct {
 		name     string
@@ -333,6 +337,12 @@ func TestRemediationLabel_Outcomes_MapToDatabaseLabels(t *testing.T) {
 			records: []datastore.RemediationRecord{record(datastore.RecordStateRunning)},
 			stopped: []datastore.OrderKey{unsupported.Order},
 			want:    statemanager.RemediationSucceededLabelValue, wantFrom: ownValues},
+		{name: "stopped fault alone", faults: []datastore.NodeFault{unsupported},
+			stopped: []datastore.OrderKey{unsupported.Order},
+			want:    statemanager.RemediationStoppedLabelValue, wantFrom: stoppedFrom},
+		// As in database mode (ADR-064), remediation-stopped needs every active fault stopped.
+		{name: "a fault waiting for its entity blocks a stop", faults: []datastore.NodeFault{unsupported, resetWithoutGPU},
+			stopped: []datastore.OrderKey{unsupported.Order}},
 		{name: "failed wins over succeeded", faults: []datastore.NodeFault{reset, unsupported},
 			records: []datastore.RemediationRecord{record(datastore.RecordStateSucceeded)},
 			want:    statemanager.RemediationFailedLabelValue, wantFrom: failedFrom, wantUnsupported: 1},
@@ -384,19 +394,20 @@ func TestRemediationLabel_Outcomes_MapToDatabaseLabels(t *testing.T) {
 	}
 }
 
-// A scoped fault without its entity is retried, as in database mode (#2507): no record, no attempt, no failed label,
-// and an error that requeues the node with backoff. An action with no configuration still fails.
-func TestDecideCandidates_ScopedFaultWithoutItsEntity_RetriesWithoutFailing(t *testing.T) {
+// A scoped fault without its entity waits, as in database mode (#2507): no record, no attempt, no failed label, and
+// no pass error, so the other records of the node keep their own delay. Each pass counts it. An action with no
+// configuration still fails.
+func TestDecideCandidates_ScopedFaultWithoutItsEntity_WaitsWithoutFailing(t *testing.T) {
 	tests := []struct {
-		name       string
-		fault      datastore.NodeFault
-		action     string
-		wantLabel  statemanager.NVSentinelStateLabelValue
-		wantRetry  bool
-		wantFailed float64 // the unsupported count
+		name          string
+		fault         datastore.NodeFault
+		action        string
+		wantLabel     statemanager.NVSentinelStateLabelValue
+		wantSelection float64 // the impacted_entity_selection_error count after two passes
+		wantFailed    float64 // the unsupported count after two passes
 	}{
 		{name: "COMPONENT_RESET without a GPU_UUID entity", fault: unitReset(13, "48", ""),
-			action: "COMPONENT_RESET", wantRetry: true},
+			action: "COMPONENT_RESET", wantSelection: 2},
 		{name: "action with no configuration", fault: unitFault(12, protos.RecommendedAction_CONTACT_SUPPORT, "79", unitGPU1),
 			action: "CONTACT_SUPPORT", wantLabel: statemanager.RemediationFailedLabelValue, wantFailed: 1},
 	}
@@ -412,30 +423,25 @@ func TestDecideCandidates_ScopedFaultWithoutItsEntity_RetriesWithoutFailing(t *t
 			unsupportedBefore := getCounterVecValue(t, metrics.TotalUnsupportedRemediationActions, tt.action, node)
 			selectionBefore := getCounterVecValue(t, metrics.ProcessingErrors, "impacted_entity_selection_error", node)
 
-			state, _, err := annotations.GetRemediationState(t.Context(), node)
-			require.NoError(t, err)
+			for range 2 {
+				state, _, err := annotations.GetRemediationState(t.Context(), node)
+				require.NoError(t, err)
 
-			p := &nodePass{name: node, v: v, node: &corev1.Node{}, held: unitHeld(tt.fault), state: state}
+				p := &nodePass{name: node, v: v, node: &corev1.Node{}, held: unitHeld(tt.fault), state: state}
 
-			// The NodeStore of unitReconciler refuses every write, so no error here means no record was written.
-			label, _, err := r.decideCandidates(t.Context(), p)
-			require.NoError(t, err)
-			assert.Equal(t, tt.wantLabel, label)
+				// The NodeStore of unitReconciler refuses every write, so no error here means no record was written.
+				label, _, err := r.decideCandidates(t.Context(), p)
+				require.NoError(t, err)
+				assert.Equal(t, tt.wantLabel, label)
+				assert.Empty(t, p.errs, "no pass error")
+				assert.Zero(t, p.requeue, "no requeue of its own")
+			}
+
 			assert.Empty(t, v.Remediation.Remediations, "no record")
 			assert.Empty(t, annotations.attemptCounts, "no attempt")
 			assert.Equal(t, tt.wantFailed,
 				getCounterVecValue(t, metrics.TotalUnsupportedRemediationActions, tt.action, node)-unsupportedBefore)
-
-			if !tt.wantRetry {
-				assert.Empty(t, p.errs)
-
-				return
-			}
-
-			// The error of the pass makes the controller requeue the node with backoff, so the next pass decides again.
-			require.Len(t, p.errs, 1)
-			assert.ErrorIs(t, p.errs[0], eventutil.ErrNoImpactedEntity)
-			assert.Equal(t, float64(1),
+			assert.Equal(t, tt.wantSelection,
 				getCounterVecValue(t, metrics.ProcessingErrors, "impacted_entity_selection_error", node)-selectionBefore)
 		})
 	}
