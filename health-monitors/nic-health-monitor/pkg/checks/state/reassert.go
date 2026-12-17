@@ -89,10 +89,35 @@ func (b *baseStateCheck) beginReportBook() reportBook {
 	return committed
 }
 
-// recordPortReport notes that this poll reports the port unhealthy.
-func (b *baseStateCheck) recordPortReport(key string, fatal bool) {
+// recordPortReport notes that this poll reports the port unhealthy. It
+// returns whether the port's state or disappearance was last reported to
+// another Node, in which case the event needs forcePublish: the platform
+// connector keys both by the port's entities, so a copy that still holds
+// the old fault would take the event as a repeat.
+func (b *baseStateCheck) recordPortReport(key string, fatal bool) bool {
+	elsewhere := b.reportedElsewhere(portStateFault(key), portGoneFault(key))
+
 	b.book.ports[key] = fatal
 	b.book.nodeUIDs[portStateFault(key)] = b.pollNodeUID
+
+	return elsewhere
+}
+
+// reportedElsewhere reports whether any of the faults was last reported to
+// a Node other than the current one. Unlike staleReport it adopts nothing:
+// the caller is about to record the fault under the current UID.
+func (b *baseStateCheck) reportedElsewhere(faults ...string) bool {
+	if b.pollNodeUID == "" {
+		return false
+	}
+
+	for _, fault := range faults {
+		if uid := b.book.nodeUIDs[fault]; uid != "" && uid != b.pollNodeUID {
+			return true
+		}
+	}
+
+	return false
 }
 
 // forgetPortReport notes that this poll reports the port healthy.
@@ -172,12 +197,13 @@ func (b *baseStateCheck) reassertCards(anomalousCards map[string]topology.CardAn
 // reassertDisappearedDevices re-reports latched devices still absent from a
 // complete enumeration. A device that was present and is now missing for
 // fewer than deviceMissThreshold polls is held in currentDevices and waits:
-// ordinary detection reports it when the threshold is reached.
+// ordinary detection reports it when the threshold is reached. A device
+// that is enumerated again, readable or not, is not absent, so it waits too.
 func (b *baseStateCheck) reassertDisappearedDevices(agg pollAggregates) []*pb.HealthEvent {
 	var events []*pb.HealthEvent
 
 	for device := range b.disappearedLatch {
-		if !b.staleReport(deviceFault(device)) || agg.currentDevices[device] {
+		if !b.staleReport(deviceFault(device)) || agg.currentDevices[device] || agg.seenDevices[device] {
 			continue
 		}
 
@@ -242,6 +268,17 @@ func (b *baseStateCheck) reassertPortStates(agg pollAggregates) []*pb.HealthEven
 	return events
 }
 
+// forcePublishIf marks evt with forcePublish when the fault it reports was
+// last reported to another Node: an ordinary detection of such a fault meets
+// the same repeat handling as a re-report.
+func forcePublishIf(evt *pb.HealthEvent, reportedElsewhere bool) *pb.HealthEvent {
+	if reportedElsewhere {
+		return forcePublish(evt)
+	}
+
+	return evt
+}
+
 // forcePublish marks a re-report so that, in Kubernetes mode, the platform
 // connector writes it even when its copy of the NodeHealth object already
 // holds the fault. Unmarked, such a repeat writes nothing, and while the copy
@@ -253,6 +290,10 @@ func (b *baseStateCheck) reassertPortStates(agg pollAggregates) []*pb.HealthEven
 // connector honours the key once for each fault on each monitor connection.
 // In database mode no component acts on it.
 func forcePublish(evt *pb.HealthEvent) *pb.HealthEvent {
+	if evt == nil {
+		return nil
+	}
+
 	if evt.Metadata == nil {
 		evt.Metadata = map[string]string{}
 	}

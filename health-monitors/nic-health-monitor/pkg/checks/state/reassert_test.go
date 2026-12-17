@@ -567,6 +567,7 @@ func TestIBState_NodeRecreated_PortDisappearsAgainReportedOnce(t *testing.T) {
 	events, err := check.Run()
 	require.NoError(t, err)
 	require.Len(t, eventsMentioning(events, "Port mlx5_0 port 2 disappeared"), 1)
+	assertNotForcePublished(t, events)
 
 	node.ib["mlx5_0"].ports[2] = stubPort{state: "DOWN", physState: "Disabled", linkLayer: "InfiniBand"}
 	_, err = check.Run()
@@ -577,8 +578,9 @@ func TestIBState_NodeRecreated_PortDisappearsAgainReportedOnce(t *testing.T) {
 
 	events, err = check.Run()
 	require.NoError(t, err)
-	assert.Len(t, eventsMentioning(events, "Port mlx5_0 port 2 disappeared"), 1,
-		"one disappearance FATAL for the port in this poll")
+	gone := eventsMentioning(events, "Port mlx5_0 port 2 disappeared")
+	assert.Len(t, gone, 1, "one disappearance FATAL for the port in this poll")
+	assertForcePublished(t, gone)
 
 	runSilent(t, check, 2, "reported once")
 }
@@ -620,10 +622,96 @@ func TestIBState_NodeRecreated_DeviceDisappearsAgainReportedOnce(t *testing.T) {
 
 	events, err := check.Run()
 	require.NoError(t, err)
-	assert.Len(t, eventsMentioning(events, "mlx5_2 disappeared"), 1,
-		"one disappearance FATAL for the device in this poll")
+	reported := eventsMentioning(events, "mlx5_2 disappeared")
+	assert.Len(t, reported, 1, "one disappearance FATAL for the device in this poll")
+	assertForcePublished(t, reported)
 
 	runSilent(t, check, 2, "reported once")
+}
+
+// The Node is recreated while a latched device is back, and the device then
+// goes missing again. The re-assertion pass waits for the miss threshold;
+// ordinary detection reports the device then, and its event must carry
+// forcePublish: the platform connector's copy can still hold the old fault.
+func TestIBState_NodeRecreated_DeviceMissingAgainAtThresholdIsForcePublished(t *testing.T) {
+	mgr, _, _ := newStateManagerForTest(t, "boot-1")
+	node := threeIBCardNode()
+	reader := node.reader()
+	src := &fakeNodeUID{uid: "uid-1"}
+
+	check := newIBCheck(t, node, reader, mgr, src)
+	settle(t, check)
+
+	gone := node.ib["mlx5_2"]
+	delete(node.ib, "mlx5_2")
+
+	var first []*pb.HealthEvent
+
+	for range deviceMissThreshold {
+		events, err := check.Run()
+		require.NoError(t, err)
+
+		first = append(first, eventsMentioning(events, "mlx5_2 disappeared")...)
+	}
+
+	require.Len(t, first, 1)
+	assertNotForcePublished(t, first)
+
+	gone.ports[1] = stubPort{state: "DOWN", physState: "Disabled", linkLayer: "InfiniBand"}
+	node.addIB("mlx5_2", gone)
+
+	_, err := check.Run()
+	require.NoError(t, err)
+
+	src.uid = "uid-2"
+
+	delete(node.ib, "mlx5_2")
+
+	var again []*pb.HealthEvent
+
+	for range deviceMissThreshold {
+		events, err := check.Run()
+		require.NoError(t, err)
+
+		again = append(again, eventsMentioning(events, "mlx5_2 disappeared")...)
+	}
+
+	require.Len(t, again, 1, "reported at the miss threshold")
+	assertForcePublished(t, again)
+
+	runSilent(t, check, 2, "reported once")
+}
+
+// A latched device that is enumerated again but cannot be read is not
+// absent: the poll does not confirm its disappearance, so it waits.
+func TestIBState_NodeRecreated_ReenumeratedUnreadableDeviceWaits(t *testing.T) {
+	mgr, _, _ := newStateManagerForTest(t, "boot-1")
+	node := threeIBCardNode()
+	reader := node.reader()
+	src := &fakeNodeUID{uid: "uid-1"}
+
+	check := newIBCheck(t, node, reader, mgr, src)
+	settle(t, check)
+
+	gone := node.ib["mlx5_2"]
+	delete(node.ib, "mlx5_2")
+
+	for range deviceMissThreshold {
+		_, err := check.Run()
+		require.NoError(t, err)
+	}
+
+	gone.attrReadsFail = true
+	node.addIB("mlx5_2", gone)
+
+	_, err := check.Run()
+	require.NoError(t, err)
+
+	src.uid = "uid-2"
+
+	events, err := check.Run()
+	require.NoError(t, err)
+	assert.Empty(t, eventsMentioning(events, "mlx5_2 disappeared"), "unreadable, not absent")
 }
 
 // A baseline that is owed but cannot run, because a device stays unreadable,
@@ -746,6 +834,7 @@ func TestEthState_NodeRecreated_TransientStateNotReasserted(t *testing.T) {
 			port := eventsMentioning(events, "RoCE port mlx5_0 port 1")
 			require.Len(t, port, 1, "DOWN again is reported")
 			assert.True(t, port[0].IsFatal)
+			assertForcePublished(t, port)
 
 			runSilent(t, check, 2, "reported once")
 		})
@@ -771,6 +860,18 @@ func TestIBState_NodeRecreated_FatalPortNowInitNotReasserted(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, eventsMentioning(events, "Port mlx5_0 port 1"), "INIT does not confirm a FATAL")
 	}
+
+	node.ib["mlx5_0"].ports[1] = stubPort{state: "DOWN", physState: "Disabled", linkLayer: "InfiniBand"}
+
+	events, err := check.Run()
+	require.NoError(t, err)
+
+	port := eventsMentioning(events, "Port mlx5_0 port 1")
+	require.Len(t, port, 1, "DOWN again is reported once, by the escalation path")
+	assert.True(t, port[0].IsFatal)
+	assertForcePublished(t, port)
+
+	runSilent(t, check, 2, "reported once")
 }
 
 // A missing character device is re-reported while the baseline is owed

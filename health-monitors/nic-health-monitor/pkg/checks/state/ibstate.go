@@ -647,7 +647,7 @@ func (c *InfiniBandStateCheck) confirmsOutstandingPort(current portSnapshot, fat
 }
 
 func (c *InfiniBandStateCheck) portStateEvent(snap portSnapshot, isFatal bool) *pb.HealthEvent {
-	c.recordPortReport(portKey(snap.Device, snap.Port), isFatal)
+	elsewhere := c.recordPortReport(portKey(snap.Device, snap.Port), isFatal)
 
 	action := pb.RecommendedAction_NONE
 	if isFatal {
@@ -661,7 +661,7 @@ func (c *InfiniBandStateCheck) portStateEvent(snap portSnapshot, isFatal bool) *
 	msg := fmt.Sprintf("Port %s port %d: state %s, phys_state %s",
 		snap.Device, snap.Port, snap.State, snap.PhysicalState)
 
-	return c.portEvent(snap.Device, snap.Port, msg, isFatal, false, action)
+	return forcePublishIf(c.portEvent(snap.Device, snap.Port, msg, isFatal, false, action), elsewhere)
 }
 
 func ibPortIsFatal(snap portSnapshot) bool {

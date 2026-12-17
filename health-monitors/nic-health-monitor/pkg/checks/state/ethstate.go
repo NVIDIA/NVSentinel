@@ -573,7 +573,7 @@ func (c *EthernetStateCheck) unhealthyEvent(
 	).Inc()
 
 	msg := c.buildDownMessage(pi)
-	c.recordPortReport(pi.key, true)
+	elsewhere := c.recordPortReport(pi.key, true)
 
 	slog.Warn("RoCE port DOWN detected",
 		"device", pi.snap.Device, "port", pi.snap.Port,
@@ -581,7 +581,8 @@ func (c *EthernetStateCheck) unhealthyEvent(
 		"prevPhysState", prev.PhysicalState, "newPhysState", pi.snap.PhysicalState,
 	)
 
-	return c.portEvent(pi.snap.Device, pi.snap.Port, msg, true, false, pb.RecommendedAction_REPLACE_VM)
+	return forcePublishIf(
+		c.portEvent(pi.snap.Device, pi.snap.Port, msg, true, false, pb.RecommendedAction_REPLACE_VM), elsewhere)
 }
 
 // logDiscoverySummaryIfChanged emits a one-line summary whenever the

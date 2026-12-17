@@ -1205,6 +1205,7 @@ func (b *baseStateCheck) detectDeviceDisappearance(
 		// Reported to the current Node now: the latch can predate this
 		// report (an unhealthy reappearance keeps it), and its old UID
 		// would make the re-assertion pass report it a second time.
+		elsewhere := b.reportedElsewhere(deviceFault(device))
 		b.book.nodeUIDs[deviceFault(device)] = b.pollNodeUID
 
 		slog.Warn("Device disappeared from sysfs",
@@ -1214,7 +1215,7 @@ func (b *baseStateCheck) detectDeviceDisappearance(
 			b.nodeName, b.strategy.checkName(), device, "",
 		).Inc()
 
-		events = append(events, b.deviceDisappearanceEvent(device))
+		events = append(events, forcePublishIf(b.deviceDisappearanceEvent(device), elsewhere))
 	}
 
 	return events, heldMissingState
@@ -1252,7 +1253,9 @@ func (b *baseStateCheck) detectPortDisappearance(
 			LinkLayer:        b.strategy.linkLayer(),
 			ObservedThisBoot: true,
 		}
-		// As for devices: the latch can predate this report.
+		// As for devices: the latch can predate this report. The port's
+		// state fault has the same entities in the platform connector.
+		elsewhere := b.reportedElsewhere(portGoneFault(key), portStateFault(key))
 		b.book.nodeUIDs[portGoneFault(key)] = b.pollNodeUID
 
 		slog.Warn("Port disappeared from sysfs",
@@ -1262,11 +1265,11 @@ func (b *baseStateCheck) detectPortDisappearance(
 			b.nodeName, b.strategy.checkName(), prev.Device, discovery.PortEntityValue(prev.Port),
 		).Inc()
 
-		events = append(events, b.portEvent(
+		events = append(events, forcePublishIf(b.portEvent(
 			prev.Device, prev.Port,
 			b.strategy.formatPortDisappearance(prev.Device, prev.Port),
 			true, false, pb.RecommendedAction_REPLACE_VM,
-		))
+		), elsewhere))
 	}
 
 	return events
