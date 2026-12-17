@@ -572,7 +572,8 @@ class DCGMWatcher:
         GPU_TEMP_HW_SLOWDOWN_VIOLATION) suppresses nothing. This is a warning and not a
         startup failure, because the set of codes differs between DCGM versions.
         """
-        known_codes = set(self._error_codes.values())
+        # The fabric recovery code is assigned to health check incidents before suppression.
+        known_codes = set(self._error_codes.values()) | {FABRIC_RECOVERY_ERROR_CODE}
         for code, severity in sorted(self._suppressed_error_code_severities, key=lambda pair: pair[0]):
             if code not in known_codes:
                 log.warning(

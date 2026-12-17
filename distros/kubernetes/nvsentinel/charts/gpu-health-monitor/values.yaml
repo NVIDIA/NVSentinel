@@ -180,10 +180,15 @@ dcgmHealthCheck:
   # Consecutive polls an incident must persist, per error code and GPU, before it is
   # published. Codes left out publish on first observation. Motivating case: SXM
   # DCGM_FR_NVLINK_DOWN is briefly asserted after every boot while links train.
+  # GPU_FABRIC_RECOVERY_IN_PROGRESS (NVLink fabric Route Recovery and Access
+  # Timeout Recovery, non-fatal) waits 4 polls, so a recovery that completes
+  # within about a minute publishes no health event. Set it to 1 to publish
+  # every recovery.
   # Example:
   #   minConsecutivePolls:
   #     DCGM_FR_NVLINK_DOWN: 2
-  minConsecutivePolls: {}
+  minConsecutivePolls:
+    GPU_FABRIC_RECOVERY_IN_PROGRESS: 4
 
 # Use host networking for GPU health monitor pods. external-hostengine mode
 # enables host networking automatically because the configured endpoint is

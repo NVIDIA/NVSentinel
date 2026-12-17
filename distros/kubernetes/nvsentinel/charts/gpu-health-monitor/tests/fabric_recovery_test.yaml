@@ -31,3 +31,20 @@ tests:
       - matchRegex:
           path: data["dcgmerrorsmapping.csv"]
           pattern: "(?m)^DCGM_FR_FIELD_VIOLATION,RESTART_VM$"
+
+  - it: waits four polls before publishing a fabric health recovery in progress
+    set:
+      global.platformConnectorAuth.enabled: false
+    asserts:
+      - matchRegex:
+          path: data["config.ini"]
+          pattern: "(?m)^\\s*MinConsecutivePolls = GPU_FABRIC_RECOVERY_IN_PROGRESS=4$"
+
+  - it: keeps the recovery default when another threshold is set
+    set:
+      global.platformConnectorAuth.enabled: false
+      dcgmHealthCheck.minConsecutivePolls.DCGM_FR_NVLINK_DOWN: 2
+    asserts:
+      - matchRegex:
+          path: data["config.ini"]
+          pattern: "(?m)^\\s*MinConsecutivePolls = DCGM_FR_NVLINK_DOWN=2,GPU_FABRIC_RECOVERY_IN_PROGRESS=4$"

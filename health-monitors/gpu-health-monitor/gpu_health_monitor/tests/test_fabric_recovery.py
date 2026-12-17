@@ -279,6 +279,16 @@ def test_suppressing_the_recovery_code_keeps_the_fault(publisher: Publisher) -> 
     assert publisher.publish(health) == [(FIELD_VIOLATION, False, True, pb.RESTART_VM)]
 
 
+def test_severity_entry_for_the_recovery_code_suppresses_without_a_warning(
+    publisher: Publisher, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("WARNING"):
+        w = watcher(suppressed_error_code_severities=frozenset({(RECOVERY, dcgm.types.HealthStatus.FAIL)}))
+    assert not [r for r in caplog.records if "suppresses nothing" in r.getMessage()]
+    health = poll(w, incident(fabric(106, "Route Recovery")), incident(fabric(5802, "Route Unhealthy")))
+    assert publisher.publish(health) == [(FIELD_VIOLATION, False, True, pb.RESTART_VM)]
+
+
 def test_suppressing_field_violation_does_not_suppress_the_recovery() -> None:
     w = watcher(suppressed_error_codes=frozenset({FIELD_VIOLATION}))
     health = poll(w, incident(fabric(106, "Route Recovery")), incident(fabric(5802, "Route Unhealthy")))
