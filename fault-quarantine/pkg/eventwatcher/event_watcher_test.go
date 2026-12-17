@@ -708,6 +708,14 @@ func TestWatchEvents_EventCancelledBeforeTheStatusWriteIsRepeated_IsNotWrittenAg
 	}
 }
 
+// Unless the reconciler sets the window of the circuit breaker, the watcher tries a live health event again for the
+// default window of the breaker. A stop at the end of it then drops no cordon that the breaker still counts.
+func TestNewEventWatcher_LiveEventRetryWindow_IsTheDefaultWindowOfTheBreaker(t *testing.T) {
+	watcher := NewEventWatcher(nil, &databaseClientStub{}, time.Minute, &objectIDStoreStub{})
+
+	assert.Equal(t, 5*time.Minute, watcher.liveEventRetry.window)
+}
+
 // With a retry window of zero the watcher stops on the first failure.
 func TestWatchEvents_RetryWindowOfZero_StopsOnTheFirstFailure(t *testing.T) {
 	events := make(chan client.Event, 1)

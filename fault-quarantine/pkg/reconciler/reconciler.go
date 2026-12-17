@@ -264,6 +264,11 @@ func (r *Reconciler) runDatabaseLoop(ctx context.Context, ds datastore.DataStore
 		r,              // Reconciler implements LastProcessedObjectIDStore interface
 	)
 	eventWatcher.SetHealthEventStore(ds.HealthEventStore(), ds.Provider())
+
+	if window, ok := r.breakerWindow(); ok {
+		eventWatcher.SetLiveEventRetryWindow(window)
+	}
+
 	r.eventWatcher = eventWatcher
 
 	r.SetupNodeInformerCallbacks()
@@ -1490,6 +1495,19 @@ func syncMapToStringMap(m *sync.Map) map[string]string {
 // neither feeds nor is halted by the breaker, even when one was constructed.
 func (r *Reconciler) breakerActive() bool {
 	return r.config.CircuitBreakerEnabled && !r.config.DryRun
+}
+
+// breakerWindow returns the window of the circuit breaker, circuitBreaker.duration. The event watcher tries a live
+// health event that got no status again for this long before it stops. Nothing is cordoned while it waits, so the
+// restart after the stop drops no cordon that the breaker still counts. It reports false when the configuration has
+// no valid window. The event watcher then keeps its default, which is the default window of the breaker.
+func (r *Reconciler) breakerWindow() (time.Duration, bool) {
+	window, err := time.ParseDuration(r.config.TomlConfig.CircuitBreaker.Duration)
+	if err != nil || window <= 0 {
+		return 0, false
+	}
+
+	return window, true
 }
 
 // recordCordonEventInCircuitBreaker records a cordon event in the circuit breaker if enabled

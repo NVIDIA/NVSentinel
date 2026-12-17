@@ -41,9 +41,10 @@ const (
 	recoveredEventDedupRetention      = 24 * time.Hour
 	liveRecoveryStoreRetryAttempts    = 4
 	liveRecoveryStoreRetryInitialWait = 100 * time.Millisecond
-	// A live health event that got no status is tried again for this long before the watcher stops.
+	// A live health event that got no status is tried again for this long before the watcher stops. It is
+	// the default window of the circuit breaker, and the reconciler sets the window that the breaker has.
 	// The wait between two tries doubles from the initial wait up to the longest wait.
-	liveEventRetryWindow      = 3 * time.Minute
+	liveEventRetryWindow      = 5 * time.Minute
 	liveEventRetryInitialWait = time.Second
 	liveEventRetryMaxWait     = 30 * time.Second
 )
