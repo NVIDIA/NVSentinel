@@ -26,6 +26,7 @@ import (
 	"time"
 
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -39,6 +40,7 @@ import (
 
 	"github.com/nvidia/nvsentinel/commons/pkg/kubeclient"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/coldstart"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/config"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/nodecache"
@@ -1179,6 +1181,41 @@ func TestGetNode_ConcurrentUpdateCannotAcknowledgeAfterStaleSnapshot(t *testing.
 	node, err := client.GetNode(ctx, nodeName)
 	require.NoError(t, err)
 	assert.True(t, node.Spec.Unschedulable, "a decision after the cordon must see it")
+}
+
+// A node can be deleted after fault-quarantine wrote it and before the cache has that write. GetNode
+// then reads the node from the API server, and the API server does not have it. The read fails the
+// same way on every try, so it is a permanent event error.
+func TestGetNode_OwnWriteNotInCacheAndNodeDeleted_ReturnsPermanentError(t *testing.T) {
+	ctx := t.Context()
+	nodeName := testutils.GenerateTestNodeName("get-node-deleted")
+	createTestNode(ctx, t, nodeName, nil, nil, nil, false)
+
+	nodes := testClient.CoreV1().Nodes()
+	t.Cleanup(func() {
+		_ = nodes.Delete(context.Background(), nodeName, metav1.DeleteOptions{})
+	})
+
+	cached, err := nodes.Get(ctx, nodeName, metav1.GetOptions{})
+	require.NoError(t, err)
+
+	client := &FaultQuarantineClient{Clientset: testClient, NodeInformer: cachedNodeInformer(t, cached)}
+	require.NoError(t, client.UpdateNode(ctx, nodeName, func(node *v1.Node) error {
+		node.Spec.Unschedulable = true
+
+		return nil
+	}))
+
+	node, err := client.GetNode(ctx, nodeName)
+	require.NoError(t, err, "while the API server has the node, GetNode must return it")
+	require.True(t, node.Spec.Unschedulable)
+
+	require.NoError(t, nodes.Delete(ctx, nodeName, metav1.DeleteOptions{}))
+
+	node, err = client.GetNode(ctx, nodeName)
+	require.Nil(t, node)
+	require.True(t, apierrors.IsNotFound(err), "got %v", err)
+	require.True(t, coldstart.IsPermanentError(err), "a node that the API server does not have must be permanent")
 }
 
 // TestApplyTaints_DeduplicatesByKeyAndEffect verifies that taints with the same

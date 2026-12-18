@@ -20,10 +20,12 @@ import (
 
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	corelisters "k8s.io/client-go/listers/core/v1"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/celrule"
@@ -206,7 +208,71 @@ func TestGetRuleNode_DeletedNodeDuringRecovery_ReturnsPermanentError(t *testing.
 	require.True(t, coldstart.IsPermanentError(err))
 	require.Equal(t, 1, countNodeGets(clientset))
 
-	_, err = ni.GetRuleNode(context.Background(), "deleted-node")
+	// Outside recovery a cache miss alone is not permanent. The API server still has this node.
+	ni, _ = newRuleNodeInformer(t, nil, &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "uncached-node"}})
+
+	_, err = ni.GetRuleNode(context.Background(), "uncached-node")
 	require.Error(t, err)
 	require.False(t, coldstart.IsPermanentError(err), "a cache miss outside recovery is not permanent")
+}
+
+// A live health event reads the node from the cache. If the cache does not have the node, only the
+// API server can tell a deleted node from a cache that is behind. The first fails the same way on
+// every try, so it is a permanent event error. The second is gone on a later try.
+func TestGetLiveNode_NodeNotInCache_IsPermanentOnlyWhenTheAPIServerHasNoNode(t *testing.T) {
+	node := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}}
+
+	tests := []struct {
+		name          string
+		cached        []*v1.Node
+		live          []*v1.Node
+		apiErr        error
+		wantNode      bool
+		wantPermanent bool
+		wantGets      int
+	}{
+		{name: "the cache has the node", cached: []*v1.Node{node}, live: []*v1.Node{node}, wantNode: true},
+		{name: "the node is deleted", wantPermanent: true, wantGets: 1},
+		{name: "the cache is behind the API server", live: []*v1.Node{node}, wantGets: 1},
+		{name: "the API server does not answer", apiErr: apierrors.NewServiceUnavailable("etcd leader changed"),
+			wantGets: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ni, clientset := newRuleNodeInformer(t, tt.cached, tt.live...)
+
+			if tt.apiErr != nil {
+				clientset.PrependReactor("get", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, tt.apiErr
+				})
+			}
+
+			got, err := ni.GetLiveNode(context.Background(), "node-a")
+
+			require.Equal(t, tt.wantGets, countNodeGets(clientset))
+
+			if tt.wantNode {
+				require.NoError(t, err)
+				require.Equal(t, "node-a", got.Name)
+
+				return
+			}
+
+			require.Nil(t, got)
+			require.True(t, apierrors.IsNotFound(err), "got %v", err)
+			require.Equal(t, tt.wantPermanent, coldstart.IsPermanentError(err))
+		})
+	}
+}
+
+// A Node rule of a live health event for a deleted node fails the same way on every try.
+func TestGetRuleNode_DeletedNodeOnTheLivePath_ReturnsPermanentError(t *testing.T) {
+	ni, clientset := newRuleNodeInformer(t, nil)
+
+	_, err := ni.GetRuleNode(context.Background(), "node-a")
+
+	require.True(t, apierrors.IsNotFound(err), "got %v", err)
+	require.True(t, coldstart.IsPermanentError(err))
+	require.Equal(t, 1, countNodeGets(clientset))
 }

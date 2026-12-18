@@ -264,6 +264,11 @@ func (r *Reconciler) runDatabaseLoop(ctx context.Context, ds datastore.DataStore
 		r,              // Reconciler implements LastProcessedObjectIDStore interface
 	)
 	eventWatcher.SetHealthEventStore(ds.HealthEventStore(), ds.Provider())
+
+	if window, ok := r.breakerWindow(); ok {
+		eventWatcher.SetLiveEventRetryWindow(window)
+	}
+
 	r.eventWatcher = eventWatcher
 
 	r.SetupNodeInformerCallbacks()
@@ -821,6 +826,18 @@ func (r *Reconciler) buildQuarantineStart(
 
 func shouldDeferRecoveryActions(ctx context.Context, err error) bool {
 	return coldstart.IsRecoveryContext(ctx) && err != nil && !coldstart.IsPermanentError(err)
+}
+
+// permanentIfRefused marks the error of a failed node update as permanent when the API server or an admission webhook
+// refused the content of the update. That is a 422, 400 or 403, as isRefusedContent tells it in Kubernetes mode. A
+// retry or a replay of the health event sends the same update and is refused the same way, so the event is not tried
+// again.
+func permanentIfRefused(err error) error {
+	if isRefusedContent(err) {
+		return coldstart.PermanentError(err)
+	}
+
+	return err
 }
 
 func recoveryEffectFilter(ctx context.Context) func(healthEventsAnnotation.HealthEventKey) bool {
@@ -1400,7 +1417,7 @@ func (r *Reconciler) applyQuarantine(
 			attribute.String("fault_quarantine.error.message", err.Error()),
 		)
 
-		return nil, err
+		return nil, permanentIfRefused(err)
 	}
 
 	slog.DebugContext(ctx, "QuarantineNodeAndSetAnnotations completed successfully", "node", event.HealthEvent.NodeName)
@@ -1490,6 +1507,19 @@ func syncMapToStringMap(m *sync.Map) map[string]string {
 // neither feeds nor is halted by the breaker, even when one was constructed.
 func (r *Reconciler) breakerActive() bool {
 	return r.config.CircuitBreakerEnabled && !r.config.DryRun
+}
+
+// breakerWindow returns the window of the circuit breaker, circuitBreaker.duration. The event watcher tries a live
+// health event that got no status again for this long before it stops. Nothing is cordoned while it waits, so the
+// restart after the stop drops no cordon that the breaker still counts. It reports false when the configuration has
+// no valid window. The event watcher then keeps its default, which is the default window of the breaker.
+func (r *Reconciler) breakerWindow() (time.Duration, bool) {
+	window, err := time.ParseDuration(r.config.TomlConfig.CircuitBreaker.Duration)
+	if err != nil || window <= 0 {
+		return 0, false
+	}
+
+	return window, true
 }
 
 // recordCordonEventInCircuitBreaker records a cordon event in the circuit breaker if enabled
@@ -1604,7 +1634,8 @@ func (r *Reconciler) handleUnhealthyEventOnQuarantinedNode(
 		if err := r.addEventToAnnotation(ctx, event); err != nil {
 			slog.ErrorContext(ctx, "Failed to update health events annotation", "error", err)
 
-			return true, errors.Join(evaluationErr, fmt.Errorf("%w: %w", errQuarantinedNodeNotUpdated, err))
+			return true, errors.Join(evaluationErr,
+				permanentIfRefused(fmt.Errorf("%w: %w", errQuarantinedNodeNotUpdated, err)))
 		}
 	} else {
 		slog.DebugContext(ctx, "All entities already tracked for check on node",
@@ -1677,8 +1708,8 @@ func (r *Reconciler) applyRuleActionsForEvent(
 	if _, err := r.k8sClient.QuarantineNodeAndSetAnnotations(
 		ctx, event.NodeName, update.taints, update.cordon, update.annotations, update.labels,
 	); err != nil {
-		return errors.Join(evaluationErr, fmt.Errorf("%w: apply session actions to node %s: %w",
-			errQuarantinedNodeNotUpdated, event.NodeName, err))
+		return errors.Join(evaluationErr, permanentIfRefused(fmt.Errorf("%w: apply session actions to node %s: %w",
+			errQuarantinedNodeNotUpdated, event.NodeName, err)))
 	}
 
 	r.updateSessionActionMetrics(update)
@@ -2542,7 +2573,8 @@ func quarantineAnnotationsOf(node *corev1.Node) map[string]string {
 
 // getNode bypasses the informer during recovery so reconciliation uses current node state.
 // A node deleted before replay is a permanent event error. Outside recovery the
-// client checks whether the informer has caught up with its writes.
+// client checks whether the informer has caught up with its writes, and a node
+// that neither the informer nor the API server has is a permanent event error too.
 func (r *Reconciler) getNode(ctx context.Context, nodeName string) (*corev1.Node, error) {
 	if coldstart.IsRecoveryContext(ctx) {
 		node, err := coldstart.GetRecoveryNode(ctx, nodeName, func() (*corev1.Node, error) {
