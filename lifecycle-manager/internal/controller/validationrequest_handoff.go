@@ -30,6 +30,8 @@ import (
 	"github.com/nvidia/nvsentinel/lifecycle-manager/api/v1alpha1"
 )
 
+const quarantineCriterion = "not-under-quarantine"
+
 const defaultQuarantineCheck = `!(has(node.metadata.annotations) &&
  "quarantineHealthEvent" in node.metadata.annotations)`
 
@@ -122,7 +124,7 @@ func handoffCriteria(n *corev1.Node, criteria []v1alpha1.CriteriaSpec) []v1alpha
 		}
 
 		return slices.DeleteFunc(slices.Clone(criteria), func(c v1alpha1.CriteriaSpec) bool {
-			return c.Name == "not-under-quarantine" &&
+			return c.Name == quarantineCriterion &&
 				slices.Equal(strings.Fields(c.Expression), strings.Fields(defaultQuarantineCheck))
 		})
 	}

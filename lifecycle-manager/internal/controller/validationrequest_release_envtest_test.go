@@ -563,6 +563,40 @@ var _ = Describe("Validation release readiness check", func() {
 		checkNodeValidationState(ctx, vr.Name, []string{nodeName}, v1alpha1.PhaseFailed)
 	})
 
+	DescribeTable("when the Node cache has not seen the recovery marker", func(ready bool) {
+		const name = "handoff-cache-node"
+		f := newReleaseFixture("handoff-cache-a", releaseFixtureOptions{}, name)
+		vr := f.running()
+		Expect(setQuarantine(ctx, name, releaseQuarantineEvent)).To(Succeed())
+		node := getNode(ctx, name)
+		lagging := &releaseLaggingNodeClient{Client: f.client, snapshot: node.DeepCopy()}
+		f.reconciler.Client = lagging
+
+		pending := annotationutil.Handoffs{Entries: []annotationutil.Handoff{{
+			NodeUID: node.UID, Session: "s", RecoveryID: "h", RequestName: "handoff-cache-b",
+			State: annotationutil.Creating, Tests: []string{"basic"}, Snapshot: annotationutil.Snapshot(releaseQuarantineEvent),
+		}}}
+		Expect(pending.Store(node.Annotations)).To(Succeed())
+		if !ready {
+			delete(node.Labels, "ready")
+		}
+		Expect(k8sClient.Update(ctx, &node)).To(Succeed())
+		Expect(updateObjectStatusForAllTestGroups(ctx, &vr, testSuccessCondType)).To(Succeed())
+
+		vr = f.reconcile()
+		Expect(lagging.staleReads).To(BeNumerically(">", 0))
+		if ready {
+			Expect(vr.Status.Phase).To(Equal(v1alpha1.PhaseSucceeded))
+		} else {
+			expectAttemptFailedReadiness(vr, name)
+		}
+		Expect(getNode(ctx, name).Annotations).To(HaveKey(annotationutil.HandoffKey))
+		expectGateRetained(name)
+	},
+		Entry("accepts the running test result without releasing the node", true),
+		Entry("still fails the attempt when another live criterion fails", false),
+	)
+
 	It("fails the request from the live Node when the cached Node lags behind a quarantine", func() {
 		nodeName := "release-cache-node"
 		fixture := newReleaseFixture("release-cache", releaseFixtureOptions{}, nodeName)

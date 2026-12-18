@@ -213,9 +213,7 @@ func (r *ValidationRequestReconciler) releaseNodesFromSuccessfulRequest(ctx cont
 		var violation *readinessViolation
 
 		err := r.patchNodeWithRetry(ctx, ns.Name, func(node *corev1.Node) (bool, error) {
-			criterion, err := evaluateCriteria(ctx, r.Client, node,
-				handoffCriteria(node, r.Config.Validation.Spec.ReadinessCriteria),
-				r.ReadinessPrograms, r.ResourceSliceWatch.Enabled)
+			criterion, err := r.evaluateHandoffReadiness(ctx, node)
 			if err != nil {
 				return false, fmt.Errorf("check readiness of node %q: %w", node.Name, err)
 			}
@@ -258,9 +256,7 @@ func (r *ValidationRequestReconciler) checkNodesReadyForRelease(ctx context.Cont
 			return nil, fmt.Errorf("get node %q before validation release: %w", ns.Name, err)
 		}
 
-		criterion, err := evaluateCriteria(ctx, r.Client, &node,
-			handoffCriteria(&node, r.Config.Validation.Spec.ReadinessCriteria),
-			r.ReadinessPrograms, r.ResourceSliceWatch.Enabled)
+		criterion, err := r.evaluateHandoffReadiness(ctx, &node)
 		if err != nil {
 			return nil, fmt.Errorf("check readiness of node %q: %w", ns.Name, err)
 		}
@@ -433,34 +429,59 @@ func (r *ValidationRequestReconciler) setActiveValidationRequest(ctx context.Con
 	})
 }
 
+func (r *ValidationRequestReconciler) evaluateHandoffReadiness(ctx context.Context, node *corev1.Node) (string, error) {
+	return evaluateCriteria(ctx, r.Client, node, handoffCriteria(node, r.Config.Validation.Spec.ReadinessCriteria),
+		r.ReadinessPrograms, r.ResourceSliceWatch.Enabled)
+}
+
 func (r *ValidationRequestReconciler) fetchDeletedAndNotReadyNodes(ctx context.Context,
 	g *v1alpha1.TestGroupStatus) ([]string, []string, error) {
 	var deletedNodes, nodesFailingReadiness []string
 
 	for _, nodeName := range g.Nodes {
-		var node corev1.Node
-		if err := r.Get(ctx, client.ObjectKey{Name: nodeName}, &node); err != nil {
-			if apierrors.IsNotFound(err) {
-				deletedNodes = append(deletedNodes, nodeName)
-				continue
-			}
-
-			return nil, nil, fmt.Errorf("get node %q: %w", nodeName, err)
-		}
-
-		failedCriteria, err := evaluateCriteria(ctx, r.Client, &node,
-			handoffCriteria(&node, r.Config.Validation.Spec.ReadinessCriteria),
-			r.ReadinessPrograms, r.ResourceSliceWatch.Enabled)
+		exists, ready, err := r.checkGroupNodeReadiness(ctx, nodeName, g.Phase)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to check node readiness: %w", err)
+			return nil, nil, fmt.Errorf("check readiness of node %q: %w", nodeName, err)
 		}
 
-		if len(failedCriteria) != 0 {
+		if !exists {
+			deletedNodes = append(deletedNodes, nodeName)
+		} else if !ready {
 			nodesFailingReadiness = append(nodesFailingReadiness, nodeName)
 		}
 	}
 
 	return deletedNodes, nodesFailingReadiness, nil
+}
+
+func (r *ValidationRequestReconciler) checkGroupNodeReadiness(ctx context.Context, name string,
+	phase v1alpha1.Phase) (exists, ready bool, err error) {
+	key := client.ObjectKey{Name: name}
+
+	var cached corev1.Node
+	if err := r.Get(ctx, key, &cached); err != nil {
+		return false, false, client.IgnoreNotFound(err)
+	}
+
+	criterion, err := r.evaluateHandoffReadiness(ctx, &cached)
+	if err != nil || phase != v1alpha1.PhaseRunning || criterion != quarantineCriterion {
+		return true, criterion == "", err
+	}
+
+	// The test result can arrive before the Node cache sees the recovery marker.
+	// Confirm quarantine before failing a running attempt and consuming a retry.
+	var live corev1.Node
+	if err := r.APIReader.Get(ctx, key, &live); err != nil {
+		return false, false, client.IgnoreNotFound(err)
+	}
+
+	if live.UID != cached.UID {
+		return false, false, nil
+	}
+
+	criterion, err = r.evaluateHandoffReadiness(ctx, &live)
+
+	return true, criterion == "", err
 }
 
 func (r *ValidationRequestReconciler) patchNodeWithRetry(ctx context.Context, nodeName string,
