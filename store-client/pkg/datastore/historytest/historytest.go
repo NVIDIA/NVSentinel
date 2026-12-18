@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build integration
+
 // Package historytest holds one table of history query cases that the integration tests of every store run, so
 // that MongoDB and PostgreSQL count the same history.
 package historytest
