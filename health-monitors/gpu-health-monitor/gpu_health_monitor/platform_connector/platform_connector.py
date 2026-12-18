@@ -197,6 +197,9 @@ class PlatformConnectorConfig:
     # The field-based watches that are enabled. The monitor holds a recovery only for a
     # watch that can report, because a disabled watch never releases it.
     enabled_field_watches: frozenset[str] = GPU_ONLY_FIELD_HEALTH_WATCHES
+    # Whether passive DCGM health watches are enabled. When False, held
+    # recoveries for passive watches are dropped on startup.
+    health_watches_enabled: bool = True
 
 
 class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
@@ -265,8 +268,13 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
         # Recoveries that wait until their check reports the GPU that is now in the slot.
         # A recovery held for a watch that is now disabled is dropped, because that watch never reports.
         self._enabled_field_watches = config.enabled_field_watches
-        disabled_watches = GPU_ONLY_FIELD_HEALTH_WATCHES - self._enabled_field_watches
-        self._held_recoveries = [h for h in (stored.held if stored else []) if h.watch not in disabled_watches]
+        disabled_field_watches = GPU_ONLY_FIELD_HEALTH_WATCHES - self._enabled_field_watches
+        self._held_recoveries = [
+            h
+            for h in (stored.held if stored else [])
+            if h.watch not in disabled_field_watches
+            and (config.health_watches_enabled or h.watch in self._enabled_field_watches)
+        ]
         # The identity of each GPU from DCGM for the poll in progress; None when DCGM cannot report it.
         self._gpu_identities: dict[int, dcgmtypes.GpuIdentity] | None = None
         # Direct mode: when HEALTH_PUBLISH_TARGET is set, publishes go over

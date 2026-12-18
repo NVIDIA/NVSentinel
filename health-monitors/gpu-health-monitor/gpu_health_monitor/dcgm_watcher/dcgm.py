@@ -528,9 +528,12 @@ class DCGMWatcher:
         self._thermal_since_timestamp = 0
         self._power_brake_since_timestamp = 0
         self._dcgm_mode = config.dcgm_mode
+        self._health_watches_enabled = config.health_watches_enabled
 
         self._health_watches = self._get_available_health_watches()
         log.debug(f"Got available health watches {self._health_watches}")
+        if not self._health_watches_enabled:
+            log.info("DCGM passive health watches disabled via config")
         metrics.num_health_watches.set(len(self._health_watches))
         metrics.num_fields.set(len(self._get_available_fields()))
 
@@ -621,6 +624,8 @@ class DCGMWatcher:
         return fields
 
     def _get_health_status_dict(self) -> dict[str, types.HealthDetails]:
+        if not self._health_watches_enabled:
+            return {}
         health_status = {}
         for system_name in self._health_watches.values():
             if not self._imex_monitoring_enabled and system_name == "DCGM_HEALTH_WATCH_IMEX":
@@ -974,6 +979,9 @@ class DCGMWatcher:
             with metrics.dcgm_api_latency.labels("health_check").time():
                 health_details = dcgm_group.health.Check()
             log.debug(f"initial health status is {health_details}")
+
+            if not self._health_watches_enabled:
+                return {}, True
 
             health_status = self._get_health_status_dict()
             incident_capacity = getattr(dcgm_structs, "DCGM_HEALTH_WATCH_MAX_INCIDENTS_V2", None)
@@ -1611,11 +1619,14 @@ class DCGMWatcher:
         self._power_brake_since_timestamp = 0
         self._gpu_identities = None
         try:
-            with metrics.dcgm_api_latency.labels("group_health_set").time():
-                health_mask = dcgm_structs.DCGM_HEALTH_WATCH_ALL & ~DCGM_CONNECTX_HEALTH_WATCH_BIT
-                if not self._imex_monitoring_enabled:
-                    health_mask &= ~DCGM_IMEX_HEALTH_WATCH_BIT
-                dcgm_group.health.Set(health_mask)
+            if self._health_watches_enabled:
+                with metrics.dcgm_api_latency.labels("group_health_set").time():
+                    health_mask = dcgm_structs.DCGM_HEALTH_WATCH_ALL & ~DCGM_CONNECTX_HEALTH_WATCH_BIT
+                    if not self._imex_monitoring_enabled:
+                        health_mask &= ~DCGM_IMEX_HEALTH_WATCH_BIT
+                    dcgm_group.health.Set(health_mask)
+            else:
+                log.info("DCGM passive health watches disabled; skipping group health watch registration")
 
             gpu_ids = dcgm_group.GetGpuIds()
             gpu_serials, self._gpu_vbios = self._get_gpu_identifiers(dcgm_handle)
