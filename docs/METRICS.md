@@ -91,7 +91,7 @@ In [Kubernetes mode](kubernetes-mode.md), fault-quarantine does not emit `fault_
 
 ## Node Drainer Module
 
-In [Kubernetes mode](kubernetes-mode.md), node-drainer does not emit `node_drainer_events_received_total`, `node_drainer_event_handling_duration_seconds`, `node_drainer_queue_items_assigned_total` and `node_drainer_cancelled_event_total`. `node_drainer_queue_depth` stays `0`. `node_drainer_pod_eviction_duration_seconds` and `node_drainer_awaiting_completion_event_timestamp_seconds` count from the start of the drain. For the queue of node-drainer, see [Node Queue Metrics](#node-queue-metrics).
+In [Kubernetes mode](kubernetes-mode.md), node-drainer does not emit `node_drainer_events_received_total`, `node_drainer_event_handling_duration_seconds`, `node_drainer_queue_items_assigned_total`, `node_drainer_cancelled_event_total` and `node_drainer_session_method_reused_total`. `node_drainer_queue_depth` stays `0`. `node_drainer_pod_eviction_duration_seconds` and `node_drainer_awaiting_completion_event_timestamp_seconds` count from the start of the drain. For the queue of node-drainer, see [Node Queue Metrics](#node-queue-metrics).
 
 ### Event Processing Metrics
 
