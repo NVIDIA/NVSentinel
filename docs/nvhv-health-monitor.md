@@ -102,7 +102,7 @@ DCGM connectivity recovery does not clear GPU collection failures. A non-skipped
 
 Collection succeeds for a GPU when a poll includes an evaluated, non-skipped result (not `INFO` warm-up) for that GPU, none of its checks reports `UNKNOWN`, and no blocking source error applies. If a GPU is physically replaced at the same PCI address, a raised `NVHVGpuDcgmCollectionFailure` for the old UUID clears once a different healthy GPU evaluates at that recorded PCI address; missing GPUs with no replacement, UUID-only outages (where NVHV never observed the PCI address), and `NVHVGpu*Watch` faults on a replaced GPU stay open until you clear them manually.
 
-Without a GPU UUID, the monitor holds all GPU watch recoveries and raises one `NVHVGpuDcgmCollectionFailure` without entities. Its entity-less recovery clears every collection failure for this check and is sent only when one poll has no blocking source error, no unidentified GPU, no GPU collection failure, at least one evaluated GPU (not skipped or `INFO` warm-up), and no remaining raised per-GPU collection failure. This confirms collection rather than physical GPU inventory, so a GPU that disappears before NVHV identifies it does not block recovery.
+Without a GPU UUID, the monitor holds all GPU watch recoveries. An unidentified collection failure, such as an `UNKNOWN` result, raises one `NVHVGpuDcgmCollectionFailure` without entities. Its entity-less recovery clears every collection failure for this check and is sent only when one poll has no blocking source error, no unidentified GPU, no GPU collection failure, at least one evaluated GPU (not skipped or `INFO` warm-up), and no remaining raised per-GPU collection failure. This confirms collection rather than physical GPU inventory, so a GPU that disappears before NVHV identifies it does not block recovery.
 
 Only active `EXECUTE_REMEDIATION` DCGM outages persist across monitor restarts. Each DCGM fault and recovery uses the configured DCGM strategy. In [Kubernetes mode](./kubernetes-mode.md#metadata-keys), `forcePublish` lets the connector record a persistent watch fault again after a restart.
 
@@ -210,7 +210,7 @@ nvhv-health-monitor:
   nvhv:
     image:
       repository: registry.example.com/health-validation
-      tag: v0.5.0
+      tag: my-tag
   dcgm:
     enabled: true
     processingStrategy: STORE_ONLY
@@ -222,11 +222,11 @@ Before you enable the module, read [Known Limitations](#known-limitations).
 
 ## Prerequisites
 
-- An NVHV image that you build from NVHV commit [`93e111e`](https://github.com/dsx-ai-factory/health-validation/commit/93e111e) or later and that runs `health-validation serve` with `journalctl` (systemd 236 or later), `curl` (for the default liveness probe), and `libdcgm.so.4` when `dcgm.enabled` is `true` (see [NVHV Image](./configuration/nvhv-health-monitor.md#nvhv-image)). With an older NVHV, every call fails and the monitor raises `NVHVUnreachable`. `DRIVER` watches require `nv-hostengine` 4.5.0 or later.
+- An NVHV image that you build from NVHV commit [`93e111e`](https://github.com/dsx-ai-factory/health-validation/commit/93e111e) or later and that runs `health-validation serve` with `journalctl` (systemd 236 or later), `curl` (for the default liveness probe), and `libdcgm.so.4` when `dcgm.enabled` is `true` (see [NVHV Image](./configuration/nvhv-health-monitor.md#nvhv-image)). With an older NVHV, every call fails and the monitor raises `NVHVUnreachable`. `DRIVER` watches (`NVHVGpuDriverWatch`) require `nv-hostengine` 4.5.0 or later; earlier 4.x releases return `PASS` without evaluating them.
 - GPU access for NVHV, so that it can read GPUs through NVML. Either:
   - the NVIDIA container runtime on the GPU nodes (`runtimeClassName: nvidia`, default), or
   - the NVIDIA DRA driver, with `global.gpuDraEnabled: true`. NVHV then holds an admin-access claim on every GPU of its node, which does not take the GPUs from workloads. The namespace of NVSentinel needs the label `resource.kubernetes.io/admin-access=true`.
-- A reachable DCGM 4.x `nv-hostengine` when `dcgm.enabled` is `true` (`operator-service` with `global.dcgm.enabled: true`, or `external-hostengine`). The `libdcgm.so.4` client in `nvhv.image` must not be newer than any reachable 4.x `nv-hostengine` (`client <= hostengine`).
+- A reachable DCGM 4.x `nv-hostengine` when `dcgm.enabled` is `true` (`operator-service` with `global.dcgm.enabled: true`, or `external-hostengine`), matching the DCGM release of `libdcgm.so.4` in `nvhv.image`.
 - Permission to run the NVHV container as root without capabilities, and to mount the host journal directories and `/etc/machine-id` read-only into it. The journal files are owned by root. Admission policies that forbid root containers or `hostPath` volumes block the pod.
 - For Xid detection:
   - the Metadata Collector (`global.metadataCollector.enabled: true`, the default). Without its GPU metadata file, GPU resets clear no Xid fault, and Xid faults ask for `RESTART_VM` instead of `COMPONENT_RESET`.

@@ -25,7 +25,7 @@ nvhv-health-monitor:
   nvhv:
     image:
       repository: registry.example.com/health-validation
-      tag: v0.5.0
+      tag: my-tag
       pullPolicy: IfNotPresent
     command: ["/health-validation"]
 ```
@@ -34,7 +34,7 @@ Neither NVSentinel nor NVHV publishes an NVHV image. Build one from NVHV commit 
 
 - `journalctl` from systemd 236 or later, built on a base OS compatible with your nodes.
 - `curl` if you use the default [NVHV liveness probe](#nvhv-liveness-probe).
-- The DCGM 4 client library (`libdcgm.so.4`) when `dcgm.enabled` is `true`. NVHV loads `libdcgm.so.4` dynamically; package it from the oldest 4.x `nv-hostengine` release in the cluster (`client <= hostengine`). See [NVIDIA DCGM `nv-hostengine` documentation](https://docs.nvidia.com/datacenter/dcgm/latest/reference/command-line-reference/nv-hostengine.html).
+- The DCGM 4 client library (`libdcgm.so.4`) when `dcgm.enabled` is `true`. NVHV loads `libdcgm.so.4` dynamically; package it from the same DCGM release as the cluster's `nv-hostengine` so calls do not fail with an API version mismatch. See [NVIDIA DCGM `nv-hostengine` documentation](https://docs.nvidia.com/datacenter/dcgm/latest/reference/command-line-reference/nv-hostengine.html).
 
 Set `command` only if your image puts the binary at a different path.
 
@@ -131,7 +131,7 @@ nvhv-health-monitor:
 
 ### Poll Interval
 
-How often the monitor calls NVHV for a verdict. When `dcgm.enabled` is `true`, `pollInterval` must be a positive whole-second duration such as `15s` or `1m`. It sets NVHV's `dcgm_health.update_interval_seconds` with `max_keep_age_seconds: 300`.
+How often the monitor calls NVHV for a verdict. When `dcgm.enabled` is `true`, `pollInterval` must be a positive whole-second duration up to `300s` (`5m`), such as `15s` or `1m`. It sets NVHV's `dcgm_health.update_interval_seconds` with `max_keep_age_seconds: 300`, so a longer interval exceeds the sample retention window.
 
 ```yaml
 nvhv-health-monitor:
