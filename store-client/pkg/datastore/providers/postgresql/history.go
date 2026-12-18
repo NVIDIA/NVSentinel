@@ -23,7 +23,9 @@ import (
 )
 
 // The expressions of the history query that the analyzer indexes hold. PostgreSQL uses an expression index only
-// for a query that spells the expression in the same way, so the query and the index definitions both use these.
+// for a query that spells the expression in the same way, so the index definitions in docs/postgresql-schema.sql
+// spell these in the same way. An integration test builds the indexes from that file and checks that the query
+// uses them.
 // isHealthy and isFatal are spelled as the health-events-analyzer celquery package compiles them. The writer
 // omits a false boolean, which reads as 'false'.
 //

@@ -20,6 +20,8 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
+	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -50,6 +52,14 @@ func TestCountHealthEvents_Integration_CountsTheHistory(t *testing.T) {
 // expressions match the query's.
 func TestCountHealthEvents_Integration_UsesTheAnalyzerIndexes(t *testing.T) {
 	db, _ := openEventsCleanupIntegrationDB(t, "history_plan")
+
+	// The component setup does not build them: a build on a large table would hold up the setup lock.
+	var built int
+	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM pg_indexes
+		WHERE schemaname = current_schema() AND indexname LIKE 'idx_health_events_analyzer_%'`).Scan(&built))
+	require.Zero(t, built)
+
+	createAnalyzerHistoryIndexes(t, db)
 	store := NewPostgreSQLHealthEventStore(db)
 
 	tests := []struct {
@@ -102,11 +112,7 @@ func TestCountHealthEvents_Integration_UsesTheAnalyzerIndexes(t *testing.T) {
 func TestCountHealthEvents_Integration_IndexesTakeAnyDocument(t *testing.T) {
 	db, _ := openEventsCleanupIntegrationDB(t, "history_timestamp")
 	ctx := t.Context()
-
-	var indexes int
-	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pg_indexes
-		WHERE schemaname = current_schema() AND indexname LIKE 'idx_health_events_analyzer_%'`).Scan(&indexes))
-	require.Equal(t, 3, indexes)
+	createAnalyzerHistoryIndexes(t, db)
 
 	// The platform-connectors write path.
 	result, err := NewPostgreSQLDatabaseClient(db, "HealthEvents").InsertManyIdempotent(ctx, []any{
@@ -140,6 +146,27 @@ func TestCountHealthEvents_Integration_IndexesTakeAnyDocument(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, int64(1), count, "only the event whose seconds is a number in the window")
+}
+
+// analyzerIndexStatement is the definition of one analyzer index in the schema file.
+var analyzerIndexStatement = regexp.MustCompile(
+	`(?s)CREATE INDEX IF NOT EXISTS idx_health_events_analyzer_\w+ ON health_events \(.*?\n\);`)
+
+// createAnalyzerHistoryIndexes builds the analyzer indexes from docs/postgresql-schema.sql, which is where a
+// database gets them, so the tests check the definitions that ship.
+func createAnalyzerHistoryIndexes(t *testing.T, db *sql.DB) {
+	t.Helper()
+
+	schema, err := os.ReadFile("../../../../../docs/postgresql-schema.sql")
+	require.NoError(t, err)
+
+	statements := analyzerIndexStatement.FindAllString(string(schema), -1)
+	require.Len(t, statements, 3)
+
+	for _, statement := range statements {
+		_, err := db.ExecContext(t.Context(), statement)
+		require.NoError(t, err, statement)
+	}
 }
 
 func explain(t *testing.T, conn *sql.Conn, statement string, args []any) string {

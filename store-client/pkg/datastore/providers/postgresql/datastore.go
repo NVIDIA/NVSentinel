@@ -533,7 +533,12 @@ func createTables(ctx context.Context, db *sql.DB) error {
 			"stays unready until it exists", "index", datastore.HealthEventIdempotencyIndexName, "error", err)
 	}
 
-	ensureQueryIndexes(ctx, db)
+	// Not fatal: without the index the change stream still works, but each
+	// poll scans and sorts the changelog rows of its table.
+	if err := ensureChangelogResumeIndex(ctx, db); err != nil {
+		slog.Error("Failed to ensure the changelog resume index; change stream polls stay slow until it exists",
+			"index", changelogResumeIndexName, "error", err)
+	}
 
 	// Create change tracking triggers
 	if err := createChangeTriggers(ctx, db); err != nil {
@@ -543,25 +548,6 @@ func createTables(ctx context.Context, db *sql.DB) error {
 	slog.Info("Successfully created PostgreSQL tables and indexes")
 
 	return nil
-}
-
-// ensureQueryIndexes builds the indexes that only make queries faster. A
-// failure is logged and not returned: without the changelog resume index the
-// change stream still works, but each poll scans and sorts the changelog rows
-// of its table, and without an analyzer history index the analyzer's history
-// queries still work, but each one reads every event of the node.
-func ensureQueryIndexes(ctx context.Context, db *sql.DB) {
-	if err := ensureConcurrentIndex(ctx, db, changelogResumeIndex); err != nil {
-		slog.Error("Failed to ensure the changelog resume index; change stream polls stay slow until it exists",
-			"index", changelogResumeIndexName, "error", err)
-	}
-
-	for _, idx := range analyzerHistoryIndexes {
-		if err := ensureConcurrentIndex(ctx, db, idx); err != nil {
-			slog.Error("Failed to ensure an analyzer history index; the analyzer's history queries stay slow "+
-				"until it exists", "index", idx.name, "error", err)
-		}
-	}
 }
 
 // createChangeTriggers creates triggers for change tracking
@@ -847,26 +833,6 @@ func ensureIdempotencyIndexOnce(ctx context.Context, db *sql.DB) error {
 	return c.VerifyHealthEventIdempotencyIndex(ctx)
 }
 
-// concurrentIndex is an index that the table setup builds CONCURRENTLY, because it is added to a table that is
-// already large and written to. label names it in logs and errors.
-type concurrentIndex struct {
-	name   string
-	table  string
-	label  string
-	create string
-	drop   string
-}
-
-func newConcurrentIndex(name, table, label, columns string) concurrentIndex {
-	return concurrentIndex{
-		name:   name,
-		table:  table,
-		label:  label,
-		create: "CREATE INDEX CONCURRENTLY IF NOT EXISTS " + name + " ON " + table + " " + columns,
-		drop:   "DROP INDEX CONCURRENTLY IF EXISTS " + name,
-	}
-}
-
 // changelogResumeIndexName is the index that the change stream poll in
 // fetchNewChanges uses: WHERE table_name = $1 AND (changed_at, id) after the
 // resume position, ORDER BY changed_at, id. It is not partial, because the
@@ -877,59 +843,49 @@ const (
 	changelogTable           = "datastore_changelog"
 )
 
-// changelogResumeIndex builds without blocking the changelog writes of the
-// health event triggers, as the changelog of a running cluster can hold
-// millions of rows.
-var changelogResumeIndex = newConcurrentIndex(changelogResumeIndexName, changelogTable,
-	"changelog resume index", "(table_name, changed_at, id)")
+const (
+	// createChangelogResumeIndexStatement builds the index without blocking
+	// the changelog writes of the health event triggers, as the changelog of
+	// a running cluster can hold millions of rows. CONCURRENTLY must run
+	// outside a transaction block.
+	createChangelogResumeIndexStatement = "CREATE INDEX CONCURRENTLY IF NOT EXISTS " + changelogResumeIndexName +
+		" ON " + changelogTable + " (table_name, changed_at, id)"
+	dropChangelogResumeIndexStatement = "DROP INDEX CONCURRENTLY IF EXISTS " + changelogResumeIndexName
+)
 
-// analyzerHistoryIndexes serve the history queries of health-events-analyzer (CountHealthEvents). Each starts
-// with the node and ends with the event time, as the MongoDB analyzer indexes of the chart do, and puts the
-// equality fields that the default rules filter on in between: 16 of the 22 rules filter on isHealthy, and
-// MultipleRemediations, the rule with the longest window, filters on faultRemediated and isFatal. Rules that
-// filter on neither use the node and event time index, which the GIN index on document joins for entity filters.
-var analyzerHistoryIndexes = []concurrentIndex{
-	newConcurrentIndex("idx_health_events_analyzer_healthy", healthEventsTable,
-		"analyzer isHealthy index", "(node_name, "+sqlIsHealthy+", "+sqlEventTime+")"),
-	newConcurrentIndex("idx_health_events_analyzer_remediated", healthEventsTable,
-		"analyzer faultRemediated index",
-		"(node_name, "+sqlRemediated+", "+sqlIsFatal+", "+sqlEventTime+")"),
-	newConcurrentIndex("idx_health_events_analyzer_time", healthEventsTable,
-		"analyzer event time index", "(node_name, "+sqlEventTime+")"),
-}
+// changelogResumeIndexBuildAttempts and changelogResumeIndexRetryDelay bound
+// how often a build of the changelog resume index is tried again after
+// PostgreSQL aborted it as a deadlock victim.
+const changelogResumeIndexBuildAttempts = 3
 
-// concurrentIndexBuildAttempts and concurrentIndexRetryDelay bound how often
-// a build of a concurrent index is tried again after PostgreSQL aborted it as
-// a deadlock victim.
-const concurrentIndexBuildAttempts = 3
+var changelogResumeIndexRetryDelay = 2 * time.Second
 
-var concurrentIndexRetryDelay = 2 * time.Second
-
-// ensureConcurrentIndex creates idx, or repairs it, in the same way as
-// ensureIdempotencyIndex: CONCURRENTLY, a build in progress is left alone, an
-// INVALID leftover of a failed build is dropped and built again, and a build
-// that PostgreSQL aborted as a deadlock victim is tried again.
-func ensureConcurrentIndex(ctx context.Context, db *sql.DB, idx concurrentIndex) error {
+// ensureChangelogResumeIndex creates the changelog resume index, or repairs
+// it, in the same way as ensureIdempotencyIndex: CONCURRENTLY, a build in
+// progress is left alone, an INVALID leftover of a failed build is dropped
+// and built again, and a build that PostgreSQL aborted as a deadlock victim
+// is tried again.
+func ensureChangelogResumeIndex(ctx context.Context, db *sql.DB) error {
 	for attempt := 1; ; attempt++ {
-		err := ensureConcurrentIndexOnce(ctx, db, idx)
-		if err == nil || attempt == concurrentIndexBuildAttempts || !isDeadlockVictim(err) {
+		err := ensureChangelogResumeIndexOnce(ctx, db)
+		if err == nil || attempt == changelogResumeIndexBuildAttempts || !isDeadlockVictim(err) {
 			return err
 		}
 
-		slog.Warn("Building an index was chosen as a deadlock victim; trying again",
-			"index", idx.name, "attempt", attempt, "error", err)
+		slog.Warn("Building the changelog resume index was chosen as a deadlock victim; trying again",
+			"index", changelogResumeIndexName, "attempt", attempt, "error", err)
 
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(concurrentIndexRetryDelay):
+		case <-time.After(changelogResumeIndexRetryDelay):
 		}
 	}
 }
 
-// ensureConcurrentIndexOnce is one pass of ensureConcurrentIndex.
-func ensureConcurrentIndexOnce(ctx context.Context, db *sql.DB, idx concurrentIndex) error {
-	exists, valid, err := concurrentIndexState(ctx, db, idx)
+// ensureChangelogResumeIndexOnce is one pass of ensureChangelogResumeIndex.
+func ensureChangelogResumeIndexOnce(ctx context.Context, db *sql.DB) error {
+	exists, valid, err := changelogResumeIndexState(ctx, db)
 	if err != nil {
 		return err
 	}
@@ -939,62 +895,64 @@ func ensureConcurrentIndexOnce(ctx context.Context, db *sql.DB, idx concurrentIn
 	}
 
 	if exists {
-		building, err := concurrentIndexBuildInProgress(ctx, db, idx)
+		building, err := changelogResumeIndexBuildInProgress(ctx, db)
 		if err != nil {
 			return err
 		}
 
 		if building {
-			slog.Info("Index is being built by another session; leaving it alone", "index", idx.name)
+			slog.Info("Changelog resume index is being built by another session; leaving it alone",
+				"index", changelogResumeIndexName)
 
 			return nil
 		}
 
-		if _, err := db.ExecContext(ctx, idx.drop); err != nil {
-			return fmt.Errorf("dropping the invalid %s: %w", idx.label, err)
+		if _, err := db.ExecContext(ctx, dropChangelogResumeIndexStatement); err != nil {
+			return fmt.Errorf("dropping the invalid changelog resume index: %w", err)
 		}
 	}
 
-	if _, err := db.ExecContext(ctx, idx.create); err != nil {
-		return fmt.Errorf("building the %s: %w", idx.label, err)
+	if _, err := db.ExecContext(ctx, createChangelogResumeIndexStatement); err != nil {
+		return fmt.Errorf("building the changelog resume index: %w", err)
 	}
 
-	if _, valid, err = concurrentIndexState(ctx, db, idx); err != nil {
+	if _, valid, err = changelogResumeIndexState(ctx, db); err != nil {
 		return err
 	}
 
 	if !valid {
-		return fmt.Errorf("%s %s is not valid after the build", idx.label, idx.name)
+		return fmt.Errorf("changelog resume index %s is not valid after the build", changelogResumeIndexName)
 	}
 
 	return nil
 }
 
-// concurrentIndexState reports whether idx exists and whether it is valid. A
-// failed CONCURRENTLY build leaves an INVALID index behind, which CREATE INDEX
-// IF NOT EXISTS would then skip. Only the name is checked, not the
-// definition: no other code creates an index of these names.
-func concurrentIndexState(ctx context.Context, db *sql.DB, idx concurrentIndex) (exists bool, valid bool, err error) {
+// changelogResumeIndexState reports whether the changelog resume index exists
+// and whether it is valid. A failed CONCURRENTLY build leaves an INVALID index
+// behind, which CREATE INDEX IF NOT EXISTS would then skip. Only the name is
+// checked, not the definition: no other code creates an index of this name.
+func changelogResumeIndexState(ctx context.Context, db *sql.DB) (exists bool, valid bool, err error) {
 	query := `
 		SELECT i.indisvalid
 		FROM pg_index i
 		JOIN pg_class idx ON idx.oid = i.indexrelid
 		WHERE idx.relname = $1 AND i.indrelid = to_regclass($2)`
 
-	err = db.QueryRowContext(ctx, query, idx.name, idx.table).Scan(&valid)
+	err = db.QueryRowContext(ctx, query, changelogResumeIndexName, changelogTable).Scan(&valid)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, false, nil
 	}
 
 	if err != nil {
-		return false, false, fmt.Errorf("checking the %s: %w", idx.label, err)
+		return false, false, fmt.Errorf("checking the changelog resume index: %w", err)
 	}
 
 	return true, valid, nil
 }
 
-// concurrentIndexBuildInProgress reports whether a session is building idx now.
-func concurrentIndexBuildInProgress(ctx context.Context, db *sql.DB, idx concurrentIndex) (bool, error) {
+// changelogResumeIndexBuildInProgress reports whether a session is building
+// the changelog resume index now.
+func changelogResumeIndexBuildInProgress(ctx context.Context, db *sql.DB) (bool, error) {
 	query := `
 		SELECT EXISTS (
 		    SELECT 1
@@ -1004,8 +962,8 @@ func concurrentIndexBuildInProgress(ctx context.Context, db *sql.DB, idx concurr
 
 	var building bool
 
-	if err := db.QueryRowContext(ctx, query, idx.name, idx.table).Scan(&building); err != nil {
-		return false, fmt.Errorf("checking whether the %s is being built: %w", idx.label, err)
+	if err := db.QueryRowContext(ctx, query, changelogResumeIndexName, changelogTable).Scan(&building); err != nil {
+		return false, fmt.Errorf("checking whether the changelog resume index is being built: %w", err)
 	}
 
 	return building, nil

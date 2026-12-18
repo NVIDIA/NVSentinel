@@ -137,8 +137,8 @@ CREATE INDEX IF NOT EXISTS idx_health_events_updated_desc ON health_events(updat
 -- Indexes behind the history queries of health-events-analyzer. Each starts with
 -- the node and ends with the event time, as the MongoDB analyzer indexes do. The
 -- expressions must match the store's history query exactly, or PostgreSQL does
--- not use them. On an existing database, the components build them CONCURRENTLY
--- when they are missing.
+-- not use them. The components do not build them at start, because a build on a
+-- large table would hold up their setup.
 CREATE INDEX IF NOT EXISTS idx_health_events_analyzer_healthy ON health_events (
     node_name,
     (COALESCE(document->'healthevent'->>'isHealthy', 'false')),

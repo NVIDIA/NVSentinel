@@ -535,8 +535,8 @@ func TestChangelogResumeIndexStatement_MatchesPollQuery_NonPartialConcurrentBuil
 	assert.Equal(t,
 		"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_changelog_resume_all "+
 			"ON datastore_changelog (table_name, changed_at, id)",
-		changelogResumeIndex.create)
-	assert.Equal(t, "DROP INDEX CONCURRENTLY IF EXISTS idx_changelog_resume_all", changelogResumeIndex.drop)
+		createChangelogResumeIndexStatement)
+	assert.Equal(t, "DROP INDEX CONCURRENTLY IF EXISTS idx_changelog_resume_all", dropChangelogResumeIndexStatement)
 }
 
 // TestEnsureChangelogResumeIndex: the table setup builds the index
@@ -544,8 +544,8 @@ func TestChangelogResumeIndexStatement_MatchesPollQuery_NonPartialConcurrentBuil
 // session is running alone, replaces an INVALID leftover, retries a build
 // aborted as a deadlock victim, and reports a build that did not end valid.
 func TestEnsureChangelogResumeIndex(t *testing.T) {
-	createStatement := regexp.QuoteMeta(changelogResumeIndex.create)
-	dropStatement := regexp.QuoteMeta(changelogResumeIndex.drop)
+	createStatement := regexp.QuoteMeta(createChangelogResumeIndexStatement)
+	dropStatement := regexp.QuoteMeta(dropChangelogResumeIndexStatement)
 	stateQuery := "SELECT i.indisvalid"
 	progressQuery := "pg_stat_progress_create_index"
 
@@ -580,7 +580,7 @@ func TestEnsureChangelogResumeIndex(t *testing.T) {
 		mock.ExpectExec(createStatement).WillReturnResult(sqlmock.NewResult(0, 0))
 		expectIndex(mock, true)
 
-		require.NoError(t, ensureConcurrentIndex(context.Background(), db, changelogResumeIndex))
+		require.NoError(t, ensureChangelogResumeIndex(context.Background(), db))
 		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
@@ -588,7 +588,7 @@ func TestEnsureChangelogResumeIndex(t *testing.T) {
 		db, mock := newDB(t)
 		expectIndex(mock, true)
 
-		require.NoError(t, ensureConcurrentIndex(context.Background(), db, changelogResumeIndex))
+		require.NoError(t, ensureChangelogResumeIndex(context.Background(), db))
 		assert.NoError(t, mock.ExpectationsWereMet(), "no DDL runs when the index is already valid")
 	})
 
@@ -597,7 +597,7 @@ func TestEnsureChangelogResumeIndex(t *testing.T) {
 		expectIndex(mock, false)
 		expectBuilding(mock, true)
 
-		require.NoError(t, ensureConcurrentIndex(context.Background(), db, changelogResumeIndex))
+		require.NoError(t, ensureChangelogResumeIndex(context.Background(), db))
 		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
@@ -609,7 +609,7 @@ func TestEnsureChangelogResumeIndex(t *testing.T) {
 		mock.ExpectExec(createStatement).WillReturnResult(sqlmock.NewResult(0, 0))
 		expectIndex(mock, true)
 
-		require.NoError(t, ensureConcurrentIndex(context.Background(), db, changelogResumeIndex))
+		require.NoError(t, ensureChangelogResumeIndex(context.Background(), db))
 		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
@@ -619,7 +619,7 @@ func TestEnsureChangelogResumeIndex(t *testing.T) {
 		expectBuilding(mock, false)
 		mock.ExpectExec(dropStatement).WillReturnError(errors.New("lock timeout"))
 
-		err := ensureConcurrentIndex(context.Background(), db, changelogResumeIndex)
+		err := ensureChangelogResumeIndex(context.Background(), db)
 		require.ErrorContains(t, err, "dropping the invalid changelog resume index")
 		assert.NoError(t, mock.ExpectationsWereMet())
 	})
@@ -630,7 +630,7 @@ func TestEnsureChangelogResumeIndex(t *testing.T) {
 		mock.ExpectExec(createStatement).WillReturnResult(sqlmock.NewResult(0, 0))
 		expectIndex(mock, false)
 
-		err := ensureConcurrentIndex(context.Background(), db, changelogResumeIndex)
+		err := ensureChangelogResumeIndex(context.Background(), db)
 		require.ErrorContains(t, err, "is not valid after the build")
 		assert.NoError(t, mock.ExpectationsWereMet())
 	})
@@ -642,7 +642,7 @@ func TestEnsureChangelogResumeIndex(t *testing.T) {
 			WithArgs(changelogResumeIndexName, changelogTable).
 			WillReturnError(errors.New("permission denied"))
 
-		err := ensureConcurrentIndex(context.Background(), db, changelogResumeIndex)
+		err := ensureChangelogResumeIndex(context.Background(), db)
 		require.ErrorContains(t, err, "checking whether the changelog resume index is being built")
 		assert.NoError(t, mock.ExpectationsWereMet())
 	})
@@ -653,7 +653,7 @@ func TestEnsureChangelogResumeIndex(t *testing.T) {
 			WithArgs(changelogResumeIndexName, changelogTable).
 			WillReturnError(errors.New("connection refused"))
 
-		err := ensureConcurrentIndex(context.Background(), db, changelogResumeIndex)
+		err := ensureChangelogResumeIndex(context.Background(), db)
 		require.ErrorContains(t, err, "checking the changelog resume index")
 		assert.NoError(t, mock.ExpectationsWereMet())
 	})
@@ -661,10 +661,10 @@ func TestEnsureChangelogResumeIndex(t *testing.T) {
 	noRetryDelay := func(t *testing.T) {
 		t.Helper()
 
-		previous := concurrentIndexRetryDelay
-		concurrentIndexRetryDelay = 0
+		previous := changelogResumeIndexRetryDelay
+		changelogResumeIndexRetryDelay = 0
 
-		t.Cleanup(func() { concurrentIndexRetryDelay = previous })
+		t.Cleanup(func() { changelogResumeIndexRetryDelay = previous })
 	}
 	deadlock := &pq.Error{Code: pqerror.TRDeadlockDetected, Message: "deadlock detected"}
 
@@ -680,7 +680,7 @@ func TestEnsureChangelogResumeIndex(t *testing.T) {
 		mock.ExpectExec(createStatement).WillReturnResult(sqlmock.NewResult(0, 0))
 		expectIndex(mock, true)
 
-		require.NoError(t, ensureConcurrentIndex(context.Background(), db, changelogResumeIndex))
+		require.NoError(t, ensureChangelogResumeIndex(context.Background(), db))
 		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
@@ -689,12 +689,12 @@ func TestEnsureChangelogResumeIndex(t *testing.T) {
 
 		db, mock := newDB(t)
 
-		for range concurrentIndexBuildAttempts {
+		for range changelogResumeIndexBuildAttempts {
 			expectMissing(mock)
 			mock.ExpectExec(createStatement).WillReturnError(deadlock)
 		}
 
-		err := ensureConcurrentIndex(context.Background(), db, changelogResumeIndex)
+		err := ensureChangelogResumeIndex(context.Background(), db)
 		require.ErrorContains(t, err, "building the changelog resume index")
 		assert.NoError(t, mock.ExpectationsWereMet())
 	})
@@ -706,7 +706,7 @@ func TestEnsureChangelogResumeIndex(t *testing.T) {
 		expectMissing(mock)
 		mock.ExpectExec(createStatement).WillReturnError(errors.New("disk full"))
 
-		err := ensureConcurrentIndex(context.Background(), db, changelogResumeIndex)
+		err := ensureChangelogResumeIndex(context.Background(), db)
 		require.ErrorContains(t, err, "disk full")
 		assert.NoError(t, mock.ExpectationsWereMet())
 	})
