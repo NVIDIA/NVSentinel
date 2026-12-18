@@ -27,6 +27,7 @@ import (
 	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/healthEventsAnnotation"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 	"github.com/nvidia/nvsentinel/store-client/pkg/query"
 	"github.com/nvidia/nvsentinel/store-client/pkg/utils"
@@ -182,12 +183,12 @@ type eventCoverage struct {
 	checkWide             bool
 	candidateHealthy      bool
 	candidateCodeWildcard bool
-	// candidateEntities are the entities of the candidate event. A newer healthy event
-	// covers a fault only when it names every one of these, as live matching requires.
-	candidateEntities []*protos.Entity
-	remaining         map[eventEffect]struct{}
-	shadowing         []shadow
-	projected         bool
+	// candidate is the candidate event. A newer healthy event covers a fault only when
+	// it names every identity entity of it, as live matching requires.
+	candidate *protos.HealthEvent
+	remaining map[eventEffect]struct{}
+	shadowing []shadow
+	projected bool
 }
 
 // shadow is a newer event that keeps an older recovery from clearing some of its effects.
@@ -516,7 +517,7 @@ func newEventCoverage(event *protos.HealthEvent) *eventCoverage {
 		checkWide:             len(event.GetEntitiesImpacted()) == 0,
 		candidateHealthy:      event.GetIsHealthy(),
 		candidateCodeWildcard: event.GetIsHealthy() && len(event.GetErrorCode()) == 0,
-		candidateEntities:     event.GetEntitiesImpacted(),
+		candidate:             event,
 		remaining:             make(map[eventEffect]struct{}),
 	}
 	errorCodes := normalizedErrorCodes(event.GetErrorCode())
@@ -634,15 +635,11 @@ func (c *eventCoverage) identityFullyCoveredBy(candidate eventEffect, newer *pro
 		return newer.GetIsHealthy()
 	}
 
-	if !namesEffectEntity(newer, candidate) {
-		return false
-	}
-
 	// A newer fault that names the entity takes the effect over, as live matching
 	// moves a shared key to the newest fault. An older recovery keeps the effect: it
 	// is shadowed only while the newer fault still holds it (see shadow).
 	if !newer.GetIsHealthy() {
-		return !c.candidateHealthy
+		return namesEffectEntity(newer, candidate) && !c.candidateHealthy
 	}
 
 	// A newer recovery that names entities is replayed itself. Live matching applies
@@ -651,9 +648,12 @@ func (c *eventCoverage) identityFullyCoveredBy(candidate eventEffect, newer *pro
 		return false
 	}
 
-	// Live matching clears a fault's effect only when the recovery names every entity
-	// of that fault (entityMatches in healthEventsAnnotation).
-	return namesAllEntities(newer.GetEntitiesImpacted(), c.candidateEntities)
+	// Live matching clears a fault's effect only when the recovery names every identity
+	// entity of that fault, and names the effect's entity unless it is a detail entity
+	// of the fault (entityMatches in healthEventsAnnotation).
+	return (namesEffectEntity(newer, candidate) ||
+		healthEventsAnnotation.IsDetailEntityType(c.candidate, candidate.entityType)) &&
+		healthEventsAnnotation.NamesFaultIdentity(newer.GetEntitiesImpacted(), c.candidate)
 }
 
 func namesEffectEntity(event *protos.HealthEvent, effect eventEffect) bool {
@@ -664,20 +664,6 @@ func namesEffectEntity(event *protos.HealthEvent, effect eventEffect) bool {
 	}
 
 	return false
-}
-
-// namesAllEntities reports whether entities has an entity with the same type and value
-// as each entity of fault. Other entities in entities do not matter.
-func namesAllEntities(entities, fault []*protos.Entity) bool {
-	for _, f := range fault {
-		if !slices.ContainsFunc(entities, func(entity *protos.Entity) bool {
-			return f.GetEntityType() == entity.GetEntityType() && f.GetEntityValue() == entity.GetEntityValue()
-		}) {
-			return false
-		}
-	}
-
-	return true
 }
 
 func (c *eventCoverage) newerIdentityCanShadow(candidate eventEffect, newer *protos.HealthEvent) bool {

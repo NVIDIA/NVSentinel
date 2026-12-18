@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/healthEventsAnnotation"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
@@ -43,6 +44,25 @@ type event struct {
 	healthy    bool
 	entities   []any
 	errorCodes []any
+	detail     string // detailEntities metadata
+}
+
+// xid13 is an XID 13 fault as nvhv-health-monitor and syslog-health-monitor send it: the GPU, and the
+// GPC, TPC and SM of the error as detail entities.
+func xid13(pci, uuid, gpc string) event {
+	return event{
+		entities: []any{
+			typedEntity("PCI", pci), typedEntity("GPU_UUID", uuid),
+			typedEntity("GPC", gpc), typedEntity("TPC", "1"), typedEntity("SM", "0"),
+		},
+		errorCodes: []any{"13"},
+		detail:     "GPC,TPC,SM",
+	}
+}
+
+// gpuReset is the recovery of a GPU after a reset: it names only the PCI address and the GPU UUID.
+func gpuReset(pci, uuid string) event {
+	return event{healthy: true, entities: []any{typedEntity("PCI", pci), typedEntity("GPU_UUID", uuid)}}
 }
 
 // storeRecords turns events into store records, one minute apart, in the given order.
@@ -54,6 +74,12 @@ func storeRecords(events []event) []datastore.HealthEventWithStatus {
 		record := recoveryRecord(base.Add(time.Duration(i)*time.Minute), e.healthy, e.entities)
 		if len(e.errorCodes) > 0 {
 			record = withErrorCodes(record, e.errorCodes...)
+		}
+
+		if e.detail != "" {
+			record.RawEvent["healthevent"].(map[string]any)["metadata"] = map[string]any{
+				model.MetadataDetailEntities: e.detail,
+			}
 		}
 
 		records = append(records, record)
@@ -119,6 +145,45 @@ func TestColdStartReplay_MatchesLiveReplay(t *testing.T) {
 					typedEntity("GPC", "0"), typedEntity("TPC", "1"), typedEntity("SM", "0"),
 				}},
 			},
+		},
+		{
+			name:   "XID 13 recovery after a GPU reset clears the fault without naming its detail entities",
+			events: []event{xid13("P0", "A", "0"), gpuReset("P0", "A")},
+		},
+		{
+			name:                 "XID 13 recovery after a GPU reset clears the fault after a fault-quarantine restart",
+			events:               []event{xid13("P0", "A", "0"), gpuReset("P0", "A")},
+			appliedBeforeRestart: 1,
+		},
+		{
+			name:   "XID 13 recovery clears two faults of the GPU with other detail entities",
+			events: []event{xid13("P0", "A", "0"), xid13("P0", "A", "2"), gpuReset("P0", "A")},
+		},
+		{
+			name:     "XID 13 recovery for another GPU keeps the fault",
+			events:   []event{xid13("P0", "A", "0"), gpuReset("P1", "B")},
+			wantKeys: []string{"PCI:P0:13", "GPU_UUID:A:13", "GPC:0:13", "TPC:1:13", "SM:0:13"},
+		},
+		{
+			name: "XID 13 recovery without the GPU UUID keeps the fault",
+			events: []event{
+				xid13("P0", "A", "0"),
+				{healthy: true, entities: []any{typedEntity("PCI", "P0")}},
+			},
+			wantKeys: []string{"PCI:P0:13", "GPU_UUID:A:13", "GPC:0:13", "TPC:1:13", "SM:0:13"},
+		},
+		{
+			name:                 "XID 13 recovery after a restart keeps a later fault of the same GPU",
+			events:               []event{xid13("P0", "A", "0"), gpuReset("P0", "A"), xid13("P0", "A", "0")},
+			appliedBeforeRestart: 1,
+			wantKeys:             []string{"PCI:P0:13", "GPU_UUID:A:13", "GPC:0:13", "TPC:1:13", "SM:0:13"},
+		},
+		{
+			name: "XID 13 recoveries after a restart clear a later fault of the GPU with other detail entities",
+			events: []event{
+				xid13("P0", "A", "0"), gpuReset("P0", "A"), xid13("P0", "A", "2"), gpuReset("P0", "A"),
+			},
+			appliedBeforeRestart: 1,
 		},
 		{
 			name: "recovery after a monitor restart names the GPU identity and clears the fault",

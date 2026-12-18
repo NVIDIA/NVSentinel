@@ -9336,17 +9336,47 @@ func TestE2E_StaleRecoveryAfterIndexShift_KeepsNodeCordoned(t *testing.T) {
 	}, eventuallyTimeout, eventuallyPollInterval, "node should be uncordoned after GPU 2 recovers")
 }
 
-// TestE2E_HealthyEventWithExtraEntities (#2698): a healthy event that names every entity of the fault, and
-// more, clears the fault and uncordons the node.
+// TestE2E_HealthyEventWithExtraEntities (#2698): a healthy event that names every identity entity of the
+// fault, and more, clears the fault and uncordons the node. The identity entities leave out the types that
+// the fault lists in detailEntities. A healthy event that misses an identity entity keeps the node cordoned.
 func TestE2E_HealthyEventWithExtraEntities(t *testing.T) {
 	e := func(typ, val string) *protos.Entity { return &protos.Entity{EntityType: typ, EntityValue: val} }
+	xid13 := []*protos.Entity{
+		e("PCI", "0000:18:00"), e("GPU_UUID", "GPU-A"), e("GPC", "0"), e("TPC", "1"), e("SM", "0"),
+	}
 
 	tests := []struct {
 		name    string
 		check   string
 		fault   []*protos.Entity
+		detail  string // detailEntities metadata of the fault
 		healthy []*protos.Entity
+		keep    bool // the healthy event must not clear the fault
 	}{
+		{
+			// nvhv-health-monitor and syslog-health-monitor: XID 13, then the recovery after a GPU reset.
+			name:    "xid13 recovery after gpu reset",
+			check:   "NVHVXIDError",
+			fault:   xid13,
+			detail:  "GPC,TPC,SM",
+			healthy: []*protos.Entity{e("PCI", "0000:18:00"), e("GPU_UUID", "GPU-A")},
+		},
+		{
+			name:    "xid13 recovery for another gpu",
+			check:   "NVHVXIDError",
+			fault:   xid13,
+			detail:  "GPC,TPC,SM",
+			healthy: []*protos.Entity{e("PCI", "0000:19:00"), e("GPU_UUID", "GPU-B")},
+			keep:    true,
+		},
+		{
+			name:    "xid13 recovery without the gpu uuid",
+			check:   "NVHVXIDError",
+			fault:   xid13,
+			detail:  "GPC,TPC,SM",
+			healthy: []*protos.Entity{e("PCI", "0000:18:00")},
+			keep:    true,
+		},
 		{
 			// syslog-health-monitor: XID 154 back to None after an earlier XID 13 on the same GPU.
 			name:  "xid154 recovery after xid13",
@@ -9394,9 +9424,15 @@ func TestE2E_HealthyEventWithExtraEntities(t *testing.T) {
 			_, mockWatcher, _, _ := setupE2EReconciler(t, ctx, tomlConfig, nil)
 
 			send := func(healthy bool, entities []*protos.Entity) {
-				mockWatcher.EventsChan <- &TestEvent{Data: createHealthEventBSON(
+				data := createHealthEventBSON(
 					generateTestID(), nodeName, tt.check, healthy, !healthy, entities, model.StatusInProgress,
-				)}
+				)
+				if !healthy && tt.detail != "" {
+					data["fullDocument"].(datastore.Event)["healthevent"].(datastore.Event)["metadata"] =
+						map[string]any{model.MetadataDetailEntities: tt.detail}
+				}
+
+				mockWatcher.EventsChan <- &TestEvent{Data: data}
 			}
 
 			cordoned := func() bool {
@@ -9408,6 +9444,13 @@ func TestE2E_HealthyEventWithExtraEntities(t *testing.T) {
 			require.Eventually(t, cordoned, eventuallyTimeout, eventuallyPollInterval, "fault should cordon")
 
 			send(true, tt.healthy)
+			if tt.keep {
+				require.Never(t, func() bool { return !cordoned() }, neverTimeout, eventuallyPollInterval,
+					"a healthy event that misses an identity entity of the fault must not uncordon")
+
+				return
+			}
+
 			require.Eventually(t, func() bool {
 				node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 				return err == nil && !node.Spec.Unschedulable &&

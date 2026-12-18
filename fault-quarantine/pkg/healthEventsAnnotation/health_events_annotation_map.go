@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"google.golang.org/protobuf/proto"
 )
@@ -444,20 +445,86 @@ func keyMatchesEvent(storedKey HealthEventKey, storedEvent, event *protos.Health
 }
 
 // entityMatches: any entity matches when the event lists none. A healthy
-// event matches a listed key only when it names the key's entity and every
-// entity of the fault that owns the key. Extra entities in the event do not
-// matter, so a recovery that names more than the fault still clears it, while
-// a recovery for another device, which names another value for one of the
-// fault's entities, does not. This is the rule of Kubernetes mode (clears in
-// store-client/pkg/datastore/providers/kubernetes/fault.go), without its
-// detailEntities exception (ADR-085).
+// event matches a listed key only when it names every identity entity of the
+// fault that owns the key (NamesFaultIdentity), and either names the key's
+// entity or the key is a detail entity of that fault. Extra entities in the
+// event do not matter, so a recovery that names more than the fault still
+// clears it, while a recovery for another device, which names another value
+// for one of the fault's entities, does not. This is the rule of Kubernetes
+// mode (clears in store-client/pkg/datastore/providers/kubernetes/fault.go,
+// ADR-085).
 func entityMatches(storedKey HealthEventKey, storedEvent, event *protos.HealthEvent) bool {
 	if len(event.EntitiesImpacted) == 0 {
 		return true
 	}
 
-	return entityInEvent(storedKey, event) &&
-		(!event.IsHealthy || containsAllEntities(event.EntitiesImpacted, faultEntitiesOf(storedEvent)))
+	if !event.IsHealthy {
+		return entityInEvent(storedKey, event)
+	}
+
+	return (entityInEvent(storedKey, event) || isDetailKey(storedKey, storedEvent)) &&
+		NamesFaultIdentity(event.EntitiesImpacted, storedEvent)
+}
+
+// NamesFaultIdentity reports whether entities, the entities of a healthy event, name each identity
+// entity of fault, and at least one. The identity entities of a fault are its entities except the
+// types that its detailEntities metadata key lists (ADR-067), as in Kubernetes mode.
+func NamesFaultIdentity(entities []*protos.Entity, fault *protos.HealthEvent) bool {
+	identity := identityEntities(fault)
+
+	return len(identity) > 0 && containsAllEntities(entities, identity)
+}
+
+// IsDetailEntityType reports whether fault lists entityType in its detailEntities metadata key.
+func IsDetailEntityType(fault *protos.HealthEvent, entityType string) bool {
+	for item := range strings.SplitSeq(fault.GetMetadata()[model.MetadataDetailEntities], ",") {
+		if item = strings.TrimSpace(item); item != "" && item == entityType {
+			return true
+		}
+	}
+
+	return false
+}
+
+// identityEntities returns the entities of fault (faultEntitiesOf) except its detail entities.
+func identityEntities(fault *protos.HealthEvent) []*protos.Entity {
+	var identity []*protos.Entity
+
+	for _, entity := range faultEntitiesOf(fault) {
+		if !IsDetailEntityType(fault, entity.GetEntityType()) {
+			identity = append(identity, entity)
+		}
+	}
+
+	return identity
+}
+
+func isDetailKey(key HealthEventKey, storedEvent *protos.HealthEvent) bool {
+	return key.EntityType != "" && IsDetailEntityType(storedEvent, key.EntityType)
+}
+
+// keyAccepted reports whether keep accepts storedKey. A detail key of a fault goes with the identity of
+// that fault: keep must accept the key of each identity entity, with the same error code. So a cold
+// start that keeps the identity of a fault for a newer fault also keeps its detail entities.
+func keyAccepted(keep func(HealthEventKey) bool, storedKey HealthEventKey, storedEvent *protos.HealthEvent) bool {
+	if keep == nil {
+		return true
+	}
+
+	if !isDetailKey(storedKey, storedEvent) {
+		return keep(storedKey)
+	}
+
+	for _, entity := range identityEntities(storedEvent) {
+		identityKey := storedKey
+		identityKey.EntityType, identityKey.EntityValue = entity.GetEntityType(), entity.GetEntityValue()
+
+		if !keep(identityKey) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // sameFaultEntities reports whether two stored faults name the same entities, in any order.
@@ -628,7 +695,7 @@ func (he *HealthEventsAnnotationMap) RemoveEventFiltered(
 	keysToRemove := make([]HealthEventKey, 0)
 
 	for storedKey, storedEvent := range he.Events {
-		if keyMatchesEvent(storedKey, storedEvent, event) && (keep == nil || keep(storedKey)) {
+		if keyMatchesEvent(storedKey, storedEvent, event) && keyAccepted(keep, storedKey, storedEvent) {
 			keysToRemove = append(keysToRemove, storedKey)
 		}
 	}

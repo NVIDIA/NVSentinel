@@ -20,6 +20,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1753,10 +1754,39 @@ func TestRemoveEvent_SupersetOfFaultEntities(t *testing.T) {
 		name      string
 		fault     []*protos.Entity
 		faultCode string
+		detail    string // detailEntities metadata of the fault
 		healthy   []*protos.Entity
 		code      string
 		wantClear bool
 	}{
+		{
+			name:      "XID 13 recovery after a GPU reset names only the GPU, not the detail entities",
+			fault:     xid13Entities("0000:18:00", "GPU-A"),
+			faultCode: "13",
+			detail:    "GPC,TPC,SM",
+			healthy:   []*protos.Entity{e("PCI", "0000:18:00"), e("GPU_UUID", "GPU-A")},
+			wantClear: true,
+		},
+		{
+			name:      "XID 13 recovery for another GPU",
+			fault:     xid13Entities("0000:18:00", "GPU-A"),
+			faultCode: "13",
+			detail:    "GPC,TPC,SM",
+			healthy:   []*protos.Entity{e("PCI", "0000:19:00"), e("GPU_UUID", "GPU-B")},
+		},
+		{
+			name:      "XID 13 recovery without the GPU UUID of the fault",
+			fault:     xid13Entities("0000:18:00", "GPU-A"),
+			faultCode: "13",
+			detail:    "GPC,TPC,SM",
+			healthy:   []*protos.Entity{e("PCI", "0000:18:00")},
+		},
+		{
+			name:      "XID 13 fault without detailEntities keeps GPC, TPC and SM in its identity",
+			fault:     xid13Entities("0000:18:00", "GPU-A"),
+			faultCode: "13",
+			healthy:   []*protos.Entity{e("PCI", "0000:18:00"), e("GPU_UUID", "GPU-A")},
+		},
 		{
 			name:      "XID 154 recovery with the GPC, TPC and SM of an earlier XID 13",
 			fault:     []*protos.Entity{e("PCI", "0000:18:00"), e("GPU_UUID", "GPU-A")},
@@ -1802,7 +1832,12 @@ func TestRemoveEvent_SupersetOfFaultEntities(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			hem := NewHealthEventsAnnotationMap()
-			require.True(t, hem.AddOrUpdateEvent(gpuEvent(false, tt.faultCode, tt.fault...)))
+			fault := gpuEvent(false, tt.faultCode, tt.fault...)
+			if tt.detail != "" {
+				fault.Metadata = map[string]string{model.MetadataDetailEntities: tt.detail}
+			}
+
+			require.True(t, hem.AddOrUpdateEvent(fault))
 
 			// The fault must match the same way after the annotation is written and read back.
 			encoded, err := json.Marshal(hem)
@@ -1824,6 +1859,44 @@ func TestRemoveEvent_SupersetOfFaultEntities(t *testing.T) {
 				assert.Equal(t, len(tt.fault), restored.Count())
 			}
 		})
+	}
+}
+
+// xid13Entities returns the entities of an XID 13 fault as nvhv-health-monitor and syslog-health-monitor send
+// it: the GPU, and the GPC, TPC and SM of the error as detail entities.
+func xid13Entities(pci, uuid string) []*protos.Entity {
+	return []*protos.Entity{
+		{EntityType: "PCI", EntityValue: pci}, {EntityType: "GPU_UUID", EntityValue: uuid},
+		{EntityType: "GPC", EntityValue: "0"}, {EntityType: "TPC", EntityValue: "1"}, {EntityType: "SM", EntityValue: "0"},
+	}
+}
+
+// TestRemoveEventFiltered_DetailKeysFollowTheFaultIdentity (#2780): a cold start that keeps the identity keys of
+// an XID 13 fault, because a newer fault holds them, also keeps its detail keys. When it accepts the identity
+// keys, the detail keys go with them.
+func TestRemoveEventFiltered_DetailKeysFollowTheFaultIdentity(t *testing.T) {
+	healthy := gpuEvent(true, "", &protos.Entity{EntityType: "PCI", EntityValue: "0000:18:00"},
+		&protos.Entity{EntityType: "GPU_UUID", EntityValue: "GPU-A"})
+
+	for _, accept := range []bool{false, true} {
+		hem := NewHealthEventsAnnotationMap()
+		fault := gpuEvent(false, "13", xid13Entities("0000:18:00", "GPU-A")...)
+		fault.Metadata = map[string]string{model.MetadataDetailEntities: "GPC,TPC,SM"}
+		require.True(t, hem.AddOrUpdateEvent(fault))
+
+		removed := hem.RemoveEventFiltered(healthy, func(key HealthEventKey) bool {
+			require.Contains(t, []string{"PCI", "GPU_UUID"}, key.EntityType, "the filter sees only identity keys")
+
+			return accept
+		})
+
+		if accept {
+			assert.Equal(t, 5, removed)
+			assert.True(t, hem.IsEmpty())
+		} else {
+			assert.Zero(t, removed)
+			assert.Equal(t, 5, hem.Count())
+		}
 	}
 }
 
