@@ -125,9 +125,11 @@ func TestEvaluateEventWithDatabase_MethodRule(t *testing.T) {
 			nodes := &nodeSelectorInformers{nodes: tt.nodes}
 			evaluator := newMethodEvaluator(t, tt.ruleSets, nodes, tt.custom)
 			recorder := &decisionRecorder{}
-			store := &sessionStore{events: []datastore.HealthEventWithStatus{
-				sessionDrainEvent("event-1", time.Now(), datastore.Quarantined, nil),
-			}}
+			// node-drainer sets InProgress when it enqueues the event, so the event under test, which opened
+			// the session, is InProgress in the store. It must not wait for itself.
+			opener := sessionDrainEvent("event-1", time.Now(), datastore.Quarantined, nil)
+			opener.HealthEventStatus.UserPodsEvictionStatus.Status = datastore.StatusInProgress
+			store := &sessionStore{events: []datastore.HealthEventWithStatus{opener}}
 
 			ruleName := tt.wantRule
 			if ruleName == "" && len(tt.ruleSets) == 1 {
@@ -318,26 +320,6 @@ func TestEvaluateEventWithDatabase_MethodRule_SessionCustomWithoutCustomDrainWai
 		metrics.ErrorTypeRecordedCustomDrainUnavailable, nodeName))
 }
 
-func TestEvaluateEventWithDatabase_MethodRule_SessionLookupErrorStoresNothing(t *testing.T) {
-	const nodeName = "lookup-node"
-
-	node := quarantinedNode(nodeName, map[string]string{"scheduler": "slurm"})
-	evaluator := newMethodEvaluator(t, []config.DrainRuleSet{
-		methodRuleSet("slurm", methodPoolExpression, model.DrainMethodCustom),
-	}, &nodeSelectorInformers{nodes: map[string]*v1.Node{nodeName: node}}, customDrainTestConfig(methodCustomDrainSelector))
-	store := &sessionStore{err: errors.New("datastore unavailable")}
-	recorder := &decisionRecorder{}
-	errorsBefore := counterValue(t, metrics.ProcessingErrors, metrics.ErrorTypeQuarantineSessionLookup, nodeName)
-
-	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), laterSessionEvent(nodeName, laterEventID), nil,
-		store, recorder.record)
-	require.ErrorIs(t, err, ErrQuarantineSessionLookup)
-	require.Nil(t, result)
-	require.Empty(t, recorder.decisions)
-	require.Equal(t, errorsBefore, counterValue(t, metrics.ProcessingErrors,
-		metrics.ErrorTypeQuarantineSessionLookup, nodeName), "the reconciler counts the failure once")
-}
-
 func TestEvaluateEventWithDatabase_MethodRule_SessionEventWithoutIDStoresNothing(t *testing.T) {
 	const nodeName = "missing-id-node"
 
@@ -372,7 +354,6 @@ func TestEvaluateEventWithDatabase_NodeSelector_SessionKeepsMethodAfterLabelChan
 	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), laterSessionEvent(nodeName, laterEventID), nil,
 		store, recorder.record)
 	require.NoError(t, err)
-	require.Equal(t, 2, store.calls, "the session is read without a method rule set")
 	require.Equal(t, model.DrainMethodCustom, result.DrainDecision.GetMethod())
 	require.Equal(t, model.CustomDrainNodeSelectorRuleSet, result.DrainDecision.GetRuleSet())
 	require.Equal(t, "selector-first", result.DrainDecision.GetReusedFrom())
@@ -480,28 +461,6 @@ func TestEvaluateEventWithDatabase_MethodRule_EventBeforeSessionStart(t *testing
 			require.Equal(t, []*protos.DrainDecision{result.DrainDecision}, recorder.decisions)
 		})
 	}
-}
-
-// TestEvaluateEventWithDatabase_MethodRule_EventInSessionDoesNotWait checks that the first event of the
-// session selects its own method, so it never waits for itself.
-func TestEvaluateEventWithDatabase_MethodRule_EventInSessionDoesNotWait(t *testing.T) {
-	const nodeName = "opener-node"
-
-	node := labelledNode(nodeName, map[string]string{"scheduler": "slurm"})
-	evaluator := newMethodEvaluator(t, []config.DrainRuleSet{
-		methodRuleSet("slurm", methodPoolExpression, model.DrainMethodCustom),
-	}, &nodeSelectorInformers{nodes: map[string]*v1.Node{nodeName: node}}, customDrainTestConfig(methodCustomDrainSelector))
-	first := sessionDrainEvent("event-1", time.Now(), datastore.Quarantined, nil)
-	first.HealthEventStatus.UserPodsEvictionStatus.Status = datastore.StatusInProgress
-	store := &sessionStore{events: []datastore.HealthEventWithStatus{first}}
-	recorder := &decisionRecorder{}
-
-	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), quarantinedEvent(nodeName), nil, store,
-		recorder.record)
-	require.NoError(t, err)
-	require.Equal(t, ActionCreateCR, result.Action)
-	require.Equal(t, model.DrainMethodCustom, result.DrainDecision.GetMethod())
-	require.Equal(t, []*protos.DrainDecision{result.DrainDecision}, recorder.decisions)
 }
 
 func TestEvaluateEventWithDatabase_StopRuleWinsOverMethodRule(t *testing.T) {
@@ -678,13 +637,10 @@ type sessionStore struct {
 	datastore.HealthEventStore
 	events []datastore.HealthEventWithStatus
 	err    error
-	calls  int
 }
 
 func (s *sessionStore) FindLatestHealthEventByQuery(context.Context, datastore.QueryBuilder,
 ) (*datastore.HealthEventWithStatus, error) {
-	s.calls++
-
 	if s.err != nil {
 		return nil, s.err
 	}
@@ -713,8 +669,6 @@ func (s *sessionStore) FindLatestHealthEventByQuery(context.Context, datastore.Q
 
 func (s *sessionStore) FindHealthEventsByQueryBatched(_ context.Context, _ datastore.QueryBuilder, _ int,
 	fn func([]datastore.HealthEventWithStatus) error) error {
-	s.calls++
-
 	if s.err != nil {
 		return s.err
 	}

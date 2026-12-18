@@ -16,6 +16,7 @@ package reconciler_test
 
 import (
 	"errors"
+	"maps"
 	"testing"
 	"time"
 
@@ -51,111 +52,110 @@ func TestReconciler_MethodRule_LabelChangeKeepsSessionMethod(t *testing.T) {
 	}, []config.DrainRuleSet{methodRuleSet("training", methodPoolExpression, model.DrainMethodBuiltIn)})
 	createNamespace(setup.ctx, t, setup.client, "default")
 
-	t.Run("later event keeps Custom after the pool label is added", func(t *testing.T) {
-		const (
-			nodeName = "method-custom-node"
-			firstID  = "custom-first"
-			secondID = "custom-later"
-		)
+	tests := []struct {
+		name     string
+		nodeName string
+		firstID  string
+		secondID string
+		labels   map[string]string
+		// podName is a running pod that keeps the built-in drain of the first event in progress: no kubelet
+		// confirms its eviction. Empty means no pod.
+		podName     string
+		changeLabel func(t *testing.T, nodeName string)
+		wantMethod  string
+		wantRuleSet string
+		// firstErr and secondErr are the errors that the drain returns while it waits. Empty means any error.
+		firstErr    string
+		secondErr   string
+		wantFirstCR bool
+	}{
+		{
+			name:     "later event keeps Custom after the pool label is added",
+			nodeName: "method-custom-node",
+			firstID:  "custom-first",
+			secondID: "custom-later",
+			labels:   map[string]string{"scheduler": "slurm"},
+			changeLabel: func(t *testing.T, nodeName string) {
+				setNodeLabel(t, setup, nodeName, "pool", "training")
+			},
+			wantMethod:  model.DrainMethodCustom,
+			wantRuleSet: model.CustomDrainNodeSelectorRuleSet,
+			firstErr:    "waiting for custom drain CR to complete",
+			secondErr:   "waiting for retry delay",
+			wantFirstCR: true,
+		},
+		{
+			name:     "later event keeps BuiltIn after the pool label is removed",
+			nodeName: "method-builtin-node",
+			firstID:  "builtin-first",
+			secondID: "builtin-later",
+			labels:   map[string]string{"scheduler": "slurm", "pool": "training"},
+			podName:  "method-builtin-pod",
+			changeLabel: func(t *testing.T, nodeName string) {
+				removeNodeLabel(t, setup, nodeName, "pool")
+			},
+			wantMethod:  model.DrainMethodBuiltIn,
+			wantRuleSet: "training",
+		},
+	}
 
-		start := time.Now().Add(-time.Minute).UTC()
-		prepareMethodNode(t, setup, nodeName, firstID, map[string]string{
-			"scheduler":                          "slurm",
-			statemanager.NVSentinelStateLabelKey: string(statemanager.QuarantinedLabelValue),
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			start := time.Now().Add(-time.Minute).UTC()
+			labels := maps.Clone(tt.labels)
+			labels[statemanager.NVSentinelStateLabelKey] = string(statemanager.QuarantinedLabelValue)
+			prepareMethodNode(t, setup, tt.nodeName, tt.firstID, labels)
+			waitForCachedNodeLabel(t, setup.informersInstance, tt.nodeName, "scheduler", "slurm")
+
+			if tt.podName != "" {
+				createPod(setup.ctx, t, setup.client, "default", tt.podName, tt.nodeName, v1.PodRunning, nil, nil, nil)
+				require.Eventually(t, func() bool {
+					pods, err := setup.informersInstance.FindEvictablePodsInNamespaceAndNode(
+						setup.ctx, "default", tt.nodeName, nil)
+					return err == nil && len(pods) == 1
+				}, 30*time.Second, 50*time.Millisecond, "pod should be visible to the drainer")
+			}
+
+			first := createHealthEvent(healthEventOptions{
+				nodeName: tt.nodeName, eventID: tt.firstID, nodeQuarantined: model.Quarantined, createdAt: start,
+			})
+			firstStore := newRecordingStore()
+			requireDrainWaits(t, setup.reconciler.ProcessEventGeneric(
+				setup.ctx, first, firstStore, setup.healthEventStore, tt.nodeName), tt.firstErr)
+
+			firstDecision := decodeLatestDecision(t, firstStore.updates)
+			require.Equal(t, tt.wantMethod, firstDecision.Method)
+			require.Equal(t, tt.wantRuleSet, firstDecision.RuleSet)
+			require.Empty(t, firstDecision.ReusedFrom)
+
+			if tt.wantFirstCR {
+				requireCustomDrainCRForEvent(t, setup, tt.nodeName, tt.firstID)
+			} else {
+				requireNoCustomDrainCR(t, setup, tt.nodeName, tt.firstID)
+			}
+
+			tt.changeLabel(t, tt.nodeName)
+			storeMethodSession(t, setup,
+				recordedSessionEvent(tt.firstID, tt.nodeName, start, firstDecision),
+				undecidedSessionEvent(tt.secondID, tt.nodeName, start.Add(time.Minute)))
+
+			second := createHealthEvent(healthEventOptions{
+				nodeName:        tt.nodeName,
+				eventID:         tt.secondID,
+				nodeQuarantined: model.AlreadyQuarantined,
+				createdAt:       start.Add(time.Minute),
+			})
+			secondStore := newRecordingStore()
+			requireDrainWaits(t, setup.reconciler.ProcessEventGeneric(
+				setup.ctx, second, secondStore, setup.healthEventStore, tt.nodeName), tt.secondErr)
+
+			secondDecision := decodeLatestDecision(t, secondStore.updates)
+			require.Equal(t, tt.wantMethod, secondDecision.Method)
+			require.Equal(t, tt.wantRuleSet, secondDecision.RuleSet)
+			require.Equal(t, tt.firstID, secondDecision.ReusedFrom)
+			requireNoCustomDrainCR(t, setup, tt.nodeName, tt.secondID)
 		})
-		waitForCachedNodeLabel(t, setup.informersInstance, nodeName, "scheduler", "slurm")
-
-		first := createHealthEvent(healthEventOptions{
-			nodeName: nodeName, eventID: firstID, nodeQuarantined: model.Quarantined, createdAt: start,
-		})
-		firstStore := newRecordingStore()
-		err := setup.reconciler.ProcessEventGeneric(setup.ctx, first, firstStore, setup.healthEventStore, nodeName)
-		require.ErrorContains(t, err, "waiting for custom drain CR to complete")
-
-		firstDecision := decodeLatestDecision(t, firstStore.updates)
-		require.Equal(t, model.DrainMethodCustom, firstDecision.Method)
-		require.Equal(t, model.CustomDrainNodeSelectorRuleSet, firstDecision.RuleSet)
-		require.Empty(t, firstDecision.ReusedFrom)
-		requireCustomDrainCRForEvent(t, setup, nodeName, firstID)
-
-		setNodeLabel(t, setup, nodeName, "pool", "training")
-		storeMethodSession(t, setup,
-			recordedSessionEvent(firstID, nodeName, start, firstDecision),
-			undecidedSessionEvent(secondID, nodeName, start.Add(time.Minute)))
-
-		second := createHealthEvent(healthEventOptions{
-			nodeName:        nodeName,
-			eventID:         secondID,
-			nodeQuarantined: model.AlreadyQuarantined,
-			createdAt:       start.Add(time.Minute),
-		})
-		secondStore := newRecordingStore()
-		err = setup.reconciler.ProcessEventGeneric(setup.ctx, second, secondStore, setup.healthEventStore, nodeName)
-		require.ErrorContains(t, err, "waiting for retry delay")
-
-		secondDecision := decodeLatestDecision(t, secondStore.updates)
-		require.Equal(t, model.DrainMethodCustom, secondDecision.Method)
-		require.Equal(t, model.CustomDrainNodeSelectorRuleSet, secondDecision.RuleSet)
-		require.Equal(t, firstID, secondDecision.ReusedFrom)
-		requireNoCustomDrainCR(t, setup, nodeName, secondID)
-	})
-
-	t.Run("later event keeps BuiltIn after the pool label is removed", func(t *testing.T) {
-		const (
-			nodeName = "method-builtin-node"
-			podName  = "method-builtin-pod"
-			firstID  = "builtin-first"
-			secondID = "builtin-later"
-		)
-
-		start := time.Now().Add(-time.Minute).UTC()
-		prepareMethodNode(t, setup, nodeName, firstID, map[string]string{
-			"scheduler":                          "slurm",
-			"pool":                               "training",
-			statemanager.NVSentinelStateLabelKey: string(statemanager.QuarantinedLabelValue),
-		})
-		waitForCachedNodeLabel(t, setup.informersInstance, nodeName, "pool", "training")
-		// The pod keeps the built-in drain of the first event in progress: no kubelet confirms its eviction.
-		createPod(setup.ctx, t, setup.client, "default", podName, nodeName, v1.PodRunning, nil, nil, nil)
-		require.Eventually(t, func() bool {
-			pods, err := setup.informersInstance.FindEvictablePodsInNamespaceAndNode(setup.ctx, "default", nodeName, nil)
-			return err == nil && len(pods) == 1
-		}, 30*time.Second, 50*time.Millisecond, "pod should be visible to the drainer")
-
-		first := createHealthEvent(healthEventOptions{
-			nodeName: nodeName, eventID: firstID, nodeQuarantined: model.Quarantined, createdAt: start,
-		})
-		firstStore := newRecordingStore()
-		require.Error(t, setup.reconciler.ProcessEventGeneric(
-			setup.ctx, first, firstStore, setup.healthEventStore, nodeName), "the drain waits for the pod")
-
-		firstDecision := decodeLatestDecision(t, firstStore.updates)
-		require.Equal(t, model.DrainMethodBuiltIn, firstDecision.Method)
-		require.Equal(t, "training", firstDecision.RuleSet)
-		require.Empty(t, firstDecision.ReusedFrom)
-		requireNoCustomDrainCR(t, setup, nodeName, firstID)
-
-		removeNodeLabel(t, setup, nodeName, "pool")
-		storeMethodSession(t, setup,
-			recordedSessionEvent(firstID, nodeName, start, firstDecision),
-			undecidedSessionEvent(secondID, nodeName, start.Add(time.Minute)))
-
-		second := createHealthEvent(healthEventOptions{
-			nodeName:        nodeName,
-			eventID:         secondID,
-			nodeQuarantined: model.AlreadyQuarantined,
-			createdAt:       start.Add(time.Minute),
-		})
-		secondStore := newRecordingStore()
-		require.Error(t, setup.reconciler.ProcessEventGeneric(
-			setup.ctx, second, secondStore, setup.healthEventStore, nodeName), "the drain waits for the pod")
-
-		secondDecision := decodeLatestDecision(t, secondStore.updates)
-		require.Equal(t, model.DrainMethodBuiltIn, secondDecision.Method)
-		require.Equal(t, "training", secondDecision.RuleSet)
-		require.Equal(t, firstID, secondDecision.ReusedFrom)
-		requireNoCustomDrainCR(t, setup, nodeName, secondID)
-	})
+	}
 }
 
 // TestReconciler_SessionLookupFailure_CountedOnceAndDoesNotDrain checks that a quarantine session that
@@ -187,6 +187,20 @@ func TestReconciler_SessionLookupFailure_CountedOnceAndDoesNotDrain(t *testing.T
 		metav1.ListOptions{})
 	require.NoError(t, listErr)
 	require.Empty(t, crs.Items)
+}
+
+// requireDrainWaits checks that processing returned the error of a drain that is still waiting. An empty want
+// accepts any error.
+func requireDrainWaits(t *testing.T, err error, want string) {
+	t.Helper()
+
+	if want == "" {
+		require.Error(t, err, "the drain waits")
+
+		return
+	}
+
+	require.ErrorContains(t, err, want)
 }
 
 func methodRuleSet(name, expression, method string) config.DrainRuleSet {

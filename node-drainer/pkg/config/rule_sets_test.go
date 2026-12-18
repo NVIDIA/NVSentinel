@@ -566,10 +566,15 @@ func TestLoadTomlConfigFromString_NoRuleSets_KeepsDefaults(t *testing.T) {
 func TestLoadTomlConfigFromString_DrainMethodGate(t *testing.T) {
 	t.Parallel()
 
-	t.Run("StopAndCustomWithoutCustomDrain_ReportsEveryError", func(t *testing.T) {
-		t.Parallel()
-
-		_, err := loadTestConfig(`
+	tests := []struct {
+		name    string
+		toml    string
+		want    []error
+		notWant []error
+	}{
+		{
+			name: "StopAndCustomWithoutCustomDrain_ReportsEveryError",
+			toml: `
 [[ruleSets]]
 name = "slurm"
 
@@ -580,17 +585,13 @@ expression = "true"
 [ruleSets.drain]
 stop = true
 method = "Custom"
-`)
-		require.ErrorIs(t, err, ErrDrainOutcome)
-		require.ErrorIs(t, err, ErrCustomMethodWithoutCustomDrain)
-		require.ErrorIs(t, err, ErrDrainMethodNotSupported)
-		require.NotErrorIs(t, err, ruleset.ErrUnknownKey)
-	})
-
-	t.Run("DisabledCustomWithCustomDrain_ReturnsOnlyTheGate", func(t *testing.T) {
-		t.Parallel()
-
-		_, err := loadTestConfig(validCustomDrain + `
+`,
+			want:    []error{ErrDrainOutcome, ErrCustomMethodWithoutCustomDrain, ErrDrainMethodNotSupported},
+			notWant: []error{ruleset.ErrUnknownKey},
+		},
+		{
+			name: "DisabledCustomWithCustomDrain_ReturnsOnlyTheGate",
+			toml: validCustomDrain + `
 [[ruleSets]]
 name = "slurm"
 enabled = false
@@ -601,16 +602,15 @@ expression = "true"
 
 [ruleSets.drain]
 method = "Custom"
-`)
-		require.ErrorIs(t, err, ErrDrainMethodNotSupported)
-		require.NotErrorIs(t, err, ErrCustomMethodWithoutCustomDrain)
-		require.NotErrorIs(t, err, ErrDrainOutcome)
-	})
-
-	t.Run("DisabledCustomWithoutCustomDrain_ReportsCustomDrainOff", func(t *testing.T) {
-		t.Parallel()
-
-		_, err := loadTestConfig(`
+`,
+			want:    []error{ErrDrainMethodNotSupported},
+			notWant: []error{ErrCustomMethodWithoutCustomDrain, ErrDrainOutcome},
+		},
+		{
+			// A disabled rule set is checked too, so enabling it later cannot select a method that the
+			// process cannot run.
+			name: "DisabledCustomWithoutCustomDrain_ReportsCustomDrainOff",
+			toml: `
 [[ruleSets]]
 name = "slurm"
 enabled = false
@@ -621,16 +621,13 @@ expression = "true"
 
 [ruleSets.drain]
 method = "Custom"
-`)
-		require.ErrorIs(t, err, ErrCustomMethodWithoutCustomDrain)
-		require.ErrorIs(t, err, ErrDrainMethodNotSupported)
-		require.NotErrorIs(t, err, ErrDrainOutcome)
-	})
-
-	t.Run("UnknownMethod_ReturnsOutcomeAndGate", func(t *testing.T) {
-		t.Parallel()
-
-		_, err := loadTestConfig(`
+`,
+			want:    []error{ErrCustomMethodWithoutCustomDrain, ErrDrainMethodNotSupported},
+			notWant: []error{ErrDrainOutcome},
+		},
+		{
+			name: "UnknownMethod_ReturnsOutcomeAndGate",
+			toml: `
 [[ruleSets]]
 name = "other"
 
@@ -640,11 +637,26 @@ expression = "true"
 
 [ruleSets.drain]
 method = "Evict"
-`)
-		require.ErrorIs(t, err, ErrDrainOutcome)
-		require.ErrorIs(t, err, ErrDrainMethodNotSupported)
-		require.NotErrorIs(t, err, ErrCustomMethodWithoutCustomDrain)
-	})
+`,
+			want:    []error{ErrDrainOutcome, ErrDrainMethodNotSupported},
+			notWant: []error{ErrCustomMethodWithoutCustomDrain},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := loadTestConfig(tt.toml)
+			for _, want := range tt.want {
+				require.ErrorIs(t, err, want)
+			}
+
+			for _, notWant := range tt.notWant {
+				require.NotErrorIs(t, err, notWant)
+			}
+		})
+	}
 }
 
 func decodeTomlConfig(t *testing.T, doc string) TomlConfig {
