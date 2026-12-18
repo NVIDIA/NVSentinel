@@ -30,7 +30,7 @@ nvhv-health-monitor:
     command: ["/health-validation"]
 ```
 
-Neither NVSentinel nor NVHV publishes an NVHV image. Build one from NVHV commit [`93e111e`](https://github.com/dsx-ai-factory/health-validation/commit/93e111e) or later, and push it to a registry that your nodes can pull from. The image must run `health-validation serve`. On top of the image that NVHV's own build produces (see NVHV's [integration guide](https://github.com/dsx-ai-factory/health-validation/blob/main/docs/integration.md)), add:
+Neither NVSentinel nor NVHV publishes an NVHV image. Build one from NVHV commit [`ca684b6`](https://github.com/dsx-ai-factory/health-validation/commit/ca684b6) or later, and push it to a registry that your nodes can pull from. The image must run `health-validation serve`. On top of the image that NVHV's own build produces (see NVHV's [integration guide](https://github.com/dsx-ai-factory/health-validation/blob/main/docs/integration.md)), add:
 
 - `journalctl` from systemd 236 or later, to read the host journal. Build on a base that is not older than the operating system of the nodes.
 - the DCGM 4 client library (`libdcgm.so.4`), matching the version of the DCGM hostengine. See [DCGM Configuration](#dcgm-configuration).
