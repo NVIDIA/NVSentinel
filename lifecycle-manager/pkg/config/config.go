@@ -339,6 +339,8 @@ func validateNewNodeValidation(cfg *v1alpha1.ValidationConfiguration) []error {
 		errs = append(errs, fmt.Errorf("spec.newNodeValidation: newNodeTests and defaultTests are both empty"))
 	}
 
+	errs = append(errs, validateGroupByLabel(cfg.Spec.NewNodeValidation.GroupByLabel)...)
+
 	errs = append(errs, validateTestNameList("spec.newNodeValidation.newNodeTests",
 		cfg.Spec.NewNodeValidation.NewNodeTests, cfg.Spec.Tests)...)
 
@@ -346,6 +348,20 @@ func validateNewNodeValidation(cfg *v1alpha1.ValidationConfiguration) []error {
 		cfg.Spec.NewNodeValidation.Criteria)...)
 
 	return errs
+}
+
+// validateGroupByLabel checks that groupByLabel, if set, is a valid Kubernetes label key.
+func validateGroupByLabel(groupByLabel string) []error {
+	if len(groupByLabel) == 0 {
+		return nil
+	}
+
+	if msgs := validation.IsQualifiedName(groupByLabel); len(msgs) != 0 {
+		return []error{fmt.Errorf("spec.newNodeValidation.groupByLabel: invalid label key %q: %s",
+			groupByLabel, strings.Join(msgs, ", "))}
+	}
+
+	return nil
 }
 
 func validateReadinessCriteria(cfg *v1alpha1.ValidationConfiguration) []error {
