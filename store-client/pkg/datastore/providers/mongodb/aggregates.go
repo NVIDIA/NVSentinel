@@ -31,6 +31,7 @@ const eventTime = "$" + fieldEventTime
 const (
 	opAnd      = "$and"
 	opEq       = "$eq"
+	opGte      = "$gte"
 	opGroup    = "$group"
 	opIfNull   = "$ifNull"
 	opLte      = "$lte"

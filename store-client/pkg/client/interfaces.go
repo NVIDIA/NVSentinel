@@ -155,6 +155,12 @@ type SingleResult interface {
 	Err() error
 }
 
+// DocumentDeleter deletes the documents that match a filter and reports how many. The MongoDB
+// client implements it for the health events cleanup, the only caller that deletes health events.
+type DocumentDeleter interface {
+	DeleteManyDocuments(ctx context.Context, filter any) (int64, error)
+}
+
 // Cursor represents a query result cursor
 type Cursor interface {
 	Next(ctx context.Context) bool

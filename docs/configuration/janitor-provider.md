@@ -348,9 +348,15 @@ Optional. Overrides the base URL of the Lambda Cloud API. The chart passes it as
 
 The URL must use https, and must not carry userinfo, a query string, or a fragment. The provider checks the host against a fixed allowlist built into the provider. Thus, an unapproved host fails at startup, not on the first remediation.
 
+### endpointOverride
+
+Optional. The base URL of a fake Lambda API for tests. The chart passes it as `LAMBDA_API_ENDPOINT_OVERRIDE`. If you set it, the provider uses this URL and ignores `apiEndpoint`.
+
+The provider sends no credential to this URL, so the URL can use http and any host. The URL must not carry userinfo, a query string, or a fragment. The provider logs a warning at startup while this value is set.
+
 ### apiKeySecretRef
 
-Secret that holds the Lambda API key. The chart injects the key as `LAMBDA_API_KEY`. If `csp.provider` is `lambda`, `name` is required, unless you set `workloadIdentity.identityLRN`. The install fails without one of the two. `key` defaults to `LAMBDA_API_KEY`.
+Secret that holds the Lambda API key. The chart injects the key as `LAMBDA_API_KEY`. If `csp.provider` is `lambda`, `name` is required, unless you set `workloadIdentity.identityLRN` or `endpointOverride`. The install fails without one of the three. `key` defaults to `LAMBDA_API_KEY`.
 
 You can share the same Secret with the CSP Health Monitor, which reads the key in the same way. The key needs permission to power cycle and terminate instances.
 

@@ -56,7 +56,7 @@ func historyFilter(q datastore.HealthEventHistoryQuery) map[string]any {
 	base := map[string]any{
 		fieldHealthEventNodeName: q.NodeName,
 		fieldEventAgent:          map[string]any{opNe: datastore.HealthEventsAnalyzerAgent},
-		fieldEventTime:           map[string]any{"$gte": q.From.Unix(), opLte: q.To.Unix()},
+		fieldEventTime:           map[string]any{opGte: q.From.Unix(), opLte: q.To.Unix()},
 		opOr:                     strategies,
 	}
 

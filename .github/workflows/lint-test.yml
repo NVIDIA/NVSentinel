@@ -273,8 +273,9 @@ jobs:
           NVSENTINEL_TEST_POSTGRES_DSN: host=127.0.0.1 port=5432 user=postgres password=nvsentinel-test dbname=nvsentinel_test sslmode=disable
         run: go test -race -count=1 -tags integration -run '_Integration_' -v ./pkg/datastore/providers/postgresql/
 
-  # The MongoDB store's integration tests run its history queries against MongoDB, with the same cases as the
-  # PostgreSQL store's, so both stores must count the same history.
+  # The MongoDB store's integration tests run its filters against MongoDB: the health events cleanup, and the
+  # history queries with the same cases as the PostgreSQL store's. They need a disposable server and the
+  # integration build tag.
   store-client-mongodb-integration-test:
     if: github.repository == 'nvidia/nvsentinel'
     runs-on: linux-amd64-cpu16
