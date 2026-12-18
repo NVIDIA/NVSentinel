@@ -605,6 +605,33 @@ mongodb-store:
   collectionExpirySeconds: 604800  # 7 days
 ```
 
+### Expiry with fault-quarantine
+
+With `AllowCompletion`, a drain can outlast the retention period. node-drainer still needs the original event to finish the drain. fault-remediation needs that event after the drain finishes. A TTL index can delete it while either component waits.
+
+With `global.faultQuarantine.enabled=true`, the bundled MongoDB init Job or the external MongoDB setup Job sets the TTL index on `HealthEvents.createdAt` to four times `collectionExpirySeconds`. Only the fault-quarantine workload runs cleanup. If it stops, or its image has no cleanup, the TTL index deletes events at four times the retention period. The TTL index also deletes an event that cleanup keeps when the event reaches that age. With fault-quarantine disabled, the Job sets the TTL index to `collectionExpirySeconds`. `MaintenanceEvents` keeps its own TTL index in both cases.
+
+For external MongoDB with `global.datastore.setupJob.enabled=false`, the operator manages indexes and retention. The chart does not start cleanup or change the indexes. A setup Job that ran with fault-quarantine enabled left the TTL index at four times the retention period. Before disabling the setup Job, set the TTL index to the retention period you need, or arrange another retention policy. A TTL index on `HealthEvents.createdAt` can delete active work.
+
+Cleanup runs at startup and hourly. It scans up to 100 batches of 1,000 expired events per pass and resumes a backlog after one minute. It applies these rules to events older than `collectionExpirySeconds`:
+
+- Keep every drain with status `InProgress`.
+- Keep `Quarantined` and `AlreadyQuarantined` events if the node has a recent event and no later `UnQuarantined` or `Cancelled` event ended the session. A recent event falls within the retention period.
+- For an open session on a quiet node, keep a pending `Succeeded` or `AlreadyDrained` event for one retention period after `drainfinishtimestamp`. This extra time applies only when the timestamp exists and `faultremediated` is unset. After that interval, a silent node can lose its pending event.
+- Remove expired session records before their end markers. Keep the markers while an earlier drain in progress or quarantine record still needs them.
+
+The chart mounts the retention setting from a ConfigMap. Kubernetes propagates changes asynchronously. The cleaner reads the mounted value for each batch and checks it again before deletion. An invalid or unreadable value stops the pass. No pod restart is required.
+
+Each cleanup query has a time limit of one minute. Cleanup logs and keeps an expired event that it cannot decode. The TTL index deletes that event at four times the retention period.
+
+When increasing retention, the old value still applies until each cleaner observes the change. Check the ConfigMap and each fault-quarantine pod's latest `Using MongoDB health event retention` log entry for the new `seconds` value. This can take another cleanup interval. For a strict cutover, stop the cleaners before the change and start them after verifying the ConfigMap. Pausing fault-quarantine also pauses its fault processing.
+
+**Upgrade and rollback**
+
+After an upgrade, check the Job result. When cleanup is enabled, confirm that the TTL index on `HealthEvents.createdAt` has four times the retention period. The old value can still expire events until the Job updates the index. Cleanup cannot restore deleted events.
+
+Before disabling fault-quarantine or rolling back to a chart that restores the shorter TTL, pause new fault processing. Let outstanding drains, remediations and dependent quarantine sessions finish. Verify that no active task still needs an expired event. Restoring the shorter TTL can delete those records without a grace period.
+
 ### SCRAM Application User
 
 If `mongodb.tls.enabled` is `false`, the initialization Job creates a SCRAM-SHA-256 user with `readWrite` access to the NVSentinel database. If TLS is enabled, MongoDB uses X.509 certificate users instead, and the Job does not create this user.

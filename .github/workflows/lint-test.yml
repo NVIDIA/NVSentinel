@@ -273,6 +273,38 @@ jobs:
           NVSENTINEL_TEST_POSTGRES_DSN: host=127.0.0.1 port=5432 user=postgres password=nvsentinel-test dbname=nvsentinel_test sslmode=disable
         run: go test -race -count=1 -tags integration -run '_Integration_' -v ./pkg/datastore/providers/postgresql/
 
+  # The MongoDB health events cleanup's integration test is the only test that runs its filters
+  # against MongoDB. It needs a disposable server and the integration build tag.
+  store-client-mongodb-integration-test:
+    if: github.repository == 'nvidia/nvsentinel'
+    runs-on: linux-amd64-cpu16
+    timeout-minutes: 15
+    services:
+      mongodb:
+        image: mongo:8.0
+        ports:
+          - 127.0.0.1:27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.runCommand({ping: 1}).ok'"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Setup build environment
+        uses: ./.github/actions/setup-ci-env
+
+      - name: Download Go modules
+        working-directory: store-client
+        run: ${{ github.workspace }}/scripts/retry.sh go mod download
+
+      - name: Run MongoDB integration tests
+        working-directory: store-client
+        env:
+          NVSENTINEL_TEST_MONGODB_URI: mongodb://127.0.0.1:27017
+        run: go test -race -count=1 -tags integration -run '_Integration_' -v ./pkg/datastore/providers/mongodb/
+
   plugins-lint-test:
     if: github.repository == 'nvidia/nvsentinel'
     runs-on: linux-amd64-cpu16

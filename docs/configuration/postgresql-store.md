@@ -237,7 +237,7 @@ cert-manager stops renewing the copied certificates after step 2, so finish the 
 
 ## Health event retention
 
-MongoDB deletes health events after `collectionExpirySeconds`, 30 days by default. PostgreSQL has no TTL, so by default the `health_events` table keeps every event for the life of the cluster. To delete events older than a retention, set `global.datastore.healthEventsCleanup.retention`:
+[MongoDB health event expiry](mongodb-store.md#expiry-with-fault-quarantine) uses `collectionExpirySeconds`, which defaults to 30 days. PostgreSQL has no TTL, so by default the `health_events` table keeps every event for the life of the cluster. To delete events older than a retention, set `global.datastore.healthEventsCleanup.retention`:
 
 ```yaml
 global:
