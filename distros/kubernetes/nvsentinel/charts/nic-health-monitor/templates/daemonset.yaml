@@ -37,6 +37,8 @@ spec:
       labels:
         {{- include "nic-health-monitor.selectorLabels" . | nindent 8 }}
     spec:
+      # Reads this pod's own Node UID; see templates/clusterrole.yaml.
+      serviceAccountName: {{ include "nic-health-monitor.fullname" . }}
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
