@@ -998,3 +998,128 @@ func dropUmadOf(entries []madEntry, ibdev string) []madEntry {
 
 	return out
 }
+
+// disappearanceCase names a disappearance latch and how to create it on a
+// running check.
+type disappearanceCase struct {
+	name  string
+	gone  string
+	latch func(t *testing.T, node *stubNode, check *InfiniBandStateCheck)
+}
+
+var disappearanceCases = []disappearanceCase{
+	{name: "device", gone: "mlx5_2 disappeared", latch: latchDeviceDisappearance},
+	{name: "port", gone: "Port mlx5_0 port 2 disappeared", latch: latchPortDisappearance},
+}
+
+// latchDeviceDisappearance removes mlx5_2 until its disappearance is reported.
+func latchDeviceDisappearance(t *testing.T, node *stubNode, check *InfiniBandStateCheck) {
+	t.Helper()
+
+	delete(node.ib, "mlx5_2")
+
+	var gone []*pb.HealthEvent
+
+	for range deviceMissThreshold {
+		events, err := check.Run()
+		require.NoError(t, err)
+
+		gone = append(gone, eventsMentioning(events, "mlx5_2 disappeared")...)
+	}
+
+	require.Len(t, gone, 1)
+}
+
+// latchPortDisappearance adds a second port to mlx5_0, then removes it until
+// its disappearance is reported.
+func latchPortDisappearance(t *testing.T, node *stubNode, check *InfiniBandStateCheck) {
+	t.Helper()
+
+	node.ib["mlx5_0"].ports[2] = stubPort{state: "ACTIVE", physState: "LinkUp", linkLayer: "InfiniBand"}
+	_, err := check.Run()
+	require.NoError(t, err)
+
+	delete(node.ib["mlx5_0"].ports, 2)
+
+	events, err := check.Run()
+	require.NoError(t, err)
+	require.Len(t, eventsMentioning(events, "Port mlx5_0 port 2 disappeared"), 1)
+}
+
+// A reboot that also recreates the Node, with a device unreadable so that
+// the baseline stays owed: a disappearance latched in the previous boot is
+// not reported again. The baseline drops such a latch, because device names
+// can change across a reboot, and the re-report must not assert more than
+// the baseline would.
+func TestIBState_NodeRecreatedAfterReboot_PreviousBootDisappearanceNotReasserted(t *testing.T) {
+	for _, tc := range disappearanceCases {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, _, _ := newStateManagerForTest(t, "boot-1")
+			node := threeIBCardNode()
+			reader := node.reader()
+
+			before := newIBCheck(t, node, reader, mgr, &fakeNodeUID{uid: "uid-1"})
+			settle(t, before)
+			tc.latch(t, node, before)
+
+			node.ib["mlx5_1"].attrReadsFail = true
+			after := newIBCheck(t, node, reader, rebootManager(t, mgr, "boot-2"), &fakeNodeUID{uid: "uid-2"})
+
+			for range checks.FirstPollDeferralLimit + 1 {
+				events, err := after.Run()
+				require.NoError(t, err)
+				assert.Empty(t, eventsMentioning(events, tc.gone), "a latch from the previous boot is not re-reported")
+			}
+
+			require.True(t, after.emitHealthyBaselines, "the baseline stays owed while mlx5_1 is unreadable")
+
+			node.ib["mlx5_1"].attrReadsFail = false
+
+			events, err := after.Run()
+			require.NoError(t, err)
+			require.NotEmpty(t, checkScopedClears(events), "the baseline runs")
+			assert.Empty(t, eventsMentioning(events, tc.gone), "the baseline drops the latch too")
+		})
+	}
+}
+
+// While the baseline is owed, a disappearance latched in this boot is still
+// reported again to a recreated Node, also from a restarted pod: its
+// provenance is persisted.
+func TestIBState_NodeRecreated_ThisBootDisappearanceReassertedWhileBaselineOwed(t *testing.T) {
+	for _, tc := range disappearanceCases {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, _, _ := newStateManagerForTest(t, "boot-1")
+			node := threeIBCardNode()
+			node.ib["mlx5_1"].attrReadsFail = true
+			reader := node.reader()
+
+			check := newIBCheck(t, node, reader, mgr, &fakeNodeUID{uid: "uid-1"})
+
+			for range checks.FirstPollDeferralLimit + 1 {
+				events, err := check.Run()
+				require.NoError(t, err)
+				require.Empty(t, unhealthyEvents(events), "healthy readable devices")
+			}
+
+			require.True(t, check.emitHealthyBaselines, "the baseline stays owed while mlx5_1 is unreadable")
+			tc.latch(t, node, check)
+
+			restarted := newIBCheck(t, node, reader, reloadManager(t, mgr), &fakeNodeUID{uid: "uid-2"})
+
+			var gone []*pb.HealthEvent
+
+			for range checks.FirstPollDeferralLimit + 1 {
+				events, err := restarted.Run()
+				require.NoError(t, err)
+				assert.Empty(t, checkScopedClears(events), "the baseline is still owed")
+
+				gone = append(gone, eventsMentioning(events, tc.gone)...)
+			}
+
+			require.Len(t, gone, 1, "re-reported once")
+			assert.True(t, gone[0].IsFatal)
+			assertForcePublished(t, gone)
+		})
+	}
+}

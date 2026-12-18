@@ -163,7 +163,10 @@ func (b *baseStateCheck) staleReport(fault string) bool {
 //
 // The poll that runs the baseline reconciliation does not call it: that poll
 // clears and re-asserts everything anyway. A baseline that is owed but
-// cannot run yet, because a device is unreadable, does not stop it.
+// cannot run yet, because a device is unreadable, does not stop it. Such a
+// poll re-reports only what the baseline would re-assert: a disappearance
+// latch carried over from a previous boot is not reported again, because
+// the baseline drops it.
 func (b *baseStateCheck) reassertOutstanding(
 	agg pollAggregates, anomalousCards map[string]topology.CardAnomaly,
 ) []*pb.HealthEvent {
@@ -207,10 +210,16 @@ func (b *baseStateCheck) reassertCards(anomalousCards map[string]topology.CardAn
 // fewer than deviceMissThreshold polls is held in currentDevices and waits:
 // ordinary detection reports it when the threshold is reached. A device
 // that is enumerated again, readable or not, is not absent, so it waits too.
+// A latch from a previous boot is skipped: device names can change across a
+// reboot, so its absence from this boot's enumeration is no evidence.
 func (b *baseStateCheck) reassertDisappearedDevices(agg pollAggregates) []*pb.HealthEvent {
 	var events []*pb.HealthEvent
 
 	for device := range b.disappearedLatch {
+		if !b.windowLatchedDisappearances[device] {
+			continue
+		}
+
 		if !b.staleReport(deviceFault(device)) || agg.currentDevices[device] || agg.seenDevices[device] {
 			continue
 		}
@@ -224,11 +233,16 @@ func (b *baseStateCheck) reassertDisappearedDevices(agg pollAggregates) []*pb.He
 }
 
 // reassertDisappearedPorts re-reports latched ports still missing from a
-// device that was read in full this poll.
+// device that was read in full this poll. Like a device latch, a port latch
+// from a previous boot is skipped.
 func (b *baseStateCheck) reassertDisappearedPorts(agg pollAggregates) []*pb.HealthEvent {
 	var events []*pb.HealthEvent
 
 	for key, flag := range b.disappearedPortLatch {
+		if !flag.ObservedThisBoot {
+			continue
+		}
+
 		if !b.staleReport(portGoneFault(key)) || !readThisPoll(agg, flag.Device) || !agg.currentDevices[flag.Device] {
 			continue
 		}
