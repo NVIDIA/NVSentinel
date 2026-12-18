@@ -52,6 +52,9 @@ type annotationUpdate struct {
 
 type ResourceReconciler struct {
 	client.Client
+	// KeepInitialNode preserves the original association for name-only database reports.
+	KeepInitialNode bool
+
 	evaluator     *policy.Evaluator
 	publisher     HealthEventPublisher
 	annotationMgr *annotations.Manager
@@ -336,6 +339,10 @@ func (r *ResourceReconciler) reconcilePolicy(
 		return nil
 	}
 
+	if r.KeepInitialNode && len(nodes) != 0 {
+		return r.reassertPendingFault(ctx, p, obj, nodeName, nodes)
+	}
+
 	if err := r.ensureMatch(ctx, p, obj, nodeName, nodes); err != nil {
 		return err
 	}
@@ -347,6 +354,24 @@ func (r *ResourceReconciler) reconcilePolicy(
 	delete(nodes, nodeName)
 
 	return r.releaseMatches(ctx, p, obj, nodes, nodeName)
+}
+
+// A continuing database match cannot move to another node. Only reassert
+// the original fault if a clear on the same Node UID lost its reply.
+func (r *ResourceReconciler) reassertPendingFault(
+	ctx context.Context, p *config.Policy, obj *unstructured.Unstructured, name string, nodes map[string]annotations.Match,
+) error {
+	current := nodes[name]
+	if len(nodes) != 1 || current.PendingOn != name {
+		return nil
+	}
+
+	live, err := r.annotationMgr.SameTarget(ctx, current)
+	if err != nil || !live {
+		return err
+	}
+
+	return r.reconcileMove(ctx, p, obj, current, nodes)
 }
 
 func (r *ResourceReconciler) ensureMatch(

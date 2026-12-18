@@ -307,13 +307,15 @@ Maintains state for each resource to detect transitions between healthy and unhe
 
 The monitor saves each unhealthy match in the `nvsentinel.nvidia.com/k8s-object-monitor-policy-matches` annotation on the node. When the monitor starts, it reads these annotations and checks each saved resource again. If a resource became healthy or was deleted while the monitor was stopped, the monitor sends a healthy health event for it. Thus, its node can recover. If the monitor cannot read the node annotations at startup, it does not start, and Kubernetes restarts it.
 
-If a resource changes nodes while the policy still matches, the monitor first records the new Node UID in `nvsentinel.nvidia.com/k8s-object-monitor-pending-matches`. This annotation lets the monitor retry an interrupted report or clear the fault after resource deletion.
+With MongoDB or PostgreSQL, the monitor keeps the original node association while the policy still matches. Recovery or resource deletion clears the original match.
+
+In Kubernetes mode, if a matching resource changes nodes, the monitor first records the new Node UID in `nvsentinel.nvidia.com/k8s-object-monitor-pending-matches`. This annotation lets the monitor retry an interrupted report or clear the fault after resource deletion.
 
 In Kubernetes mode, the monitor uses `NodeHealthPublisher.PublishNodeHealthV1` for a change of node association, recovery and reports about the Node object itself. The connector checks the Node UID and confirms each required NodeHealth write. A nonfatal report that stays informational needs no NodeHealth write.
 
 The monitor records a pending clear before it sends the healthy health event. If the resource matches again before confirmation, the monitor reports the fault again.
 
-The monitor keeps the previous match until the connector confirms the replacement fault and the monitor saves the new match. If the policy sets `recoveryPredicate`, the monitor keeps both matches until recovery or resource deletion.
+In Kubernetes mode, the monitor keeps the previous match until the connector confirms the replacement fault and the monitor saves the new match. If the policy sets `recoveryPredicate`, the monitor keeps both matches until recovery or resource deletion.
 
 In Kubernetes mode, the Helm chart creates the `kubernetes-object-monitor-recovery` ConfigMap in the release namespace. If a pending record exceeds the Node annotation limit, the monitor saves the record in this ConfigMap. The record survives deletion of the original Node.
 

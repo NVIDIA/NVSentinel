@@ -68,6 +68,75 @@ func movingJob(t *testing.T, setup *testSetup) (*unstructured.Unstructured, ctrl
 	return job, req
 }
 
+func TestReconciler_DatabaseMode_IgnoresMissingAndRecreatedDestination(t *testing.T) {
+	p := defaultGPUJobFailedPolicy()
+	p.HealthEvent.IsFatal = true
+	s := setupTestWithCRD(t, []config.Policy{p}, gpuJobCRD())
+	s.reconciler.KeepInitialNode = true
+	job, req := movingJob(t, s)
+
+	require.NoError(t, s.k8sClient.Delete(s.ctx, &v1.Node{Name: nextNode}))
+	_, err := s.reconciler.Reconcile(s.ctx, req)
+	require.NoError(t, err)
+	require.Empty(t, s.publisher.publishedEvents)
+
+	createNode(t, s, nextNode, v1.ConditionTrue)
+	_, err = s.reconciler.Reconcile(s.ctx, req)
+	require.NoError(t, err)
+	require.Empty(t, s.publisher.publishedEvents)
+
+	manager := annotations.NewManager(s.k8sClient)
+	matches, err := manager.GetMatches(s.ctx, firstNode)
+	require.NoError(t, err)
+	require.Contains(t, matches, jobKey)
+	matches, err = manager.GetMatches(s.ctx, nextNode)
+	require.NoError(t, err)
+	require.Empty(t, matches)
+
+	require.NoError(t, s.k8sClient.Delete(s.ctx, job))
+	_, err = s.reconciler.Reconcile(s.ctx, req)
+	require.NoError(t, err)
+	require.Len(t, s.publisher.publishedEvents, 1)
+	require.Equal(t, firstNode, s.publisher.publishedEvents[0].nodeName)
+	require.True(t, s.publisher.publishedEvents[0].isHealthy)
+}
+
+func TestReconciler_DatabaseMode_ReassertsAfterLostClearOnlyOnSameUID(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		s := setupTest(t)
+		s.reconciler.KeepInitialNode = true
+		createNode(t, s, firstNode, v1.ConditionFalse)
+		req := ctrl.Request{Name: firstNode}
+		_, err := s.reconciler.Reconcile(s.ctx, req)
+		require.NoError(t, err)
+		require.Len(t, s.publisher.publishedEvents, 1)
+		s.publisher.publishedEvents = nil
+
+		updateNodeStatus(t, s, firstNode, v1.ConditionTrue)
+		s.publisher.failNode = firstNode
+		s.publisher.failure = errors.New("clear reply lost")
+		_, err = s.reconciler.Reconcile(s.ctx, req)
+		require.ErrorIs(t, err, s.publisher.failure)
+		s.publisher.failure = nil
+
+		if replace {
+			require.NoError(t, s.k8sClient.Delete(s.ctx, &v1.Node{Name: firstNode}))
+			createNode(t, s, firstNode, v1.ConditionFalse)
+		} else {
+			updateNodeStatus(t, s, firstNode, v1.ConditionFalse)
+		}
+
+		_, err = s.reconciler.Reconcile(s.ctx, req)
+		require.NoError(t, err)
+		if replace {
+			require.Empty(t, s.publisher.publishedEvents)
+		} else {
+			require.Len(t, s.publisher.publishedEvents, 1)
+			require.False(t, s.publisher.publishedEvents[0].isHealthy)
+		}
+	}
+}
+
 func TestReconciler_MatchedResourceMoves_RetriesBeforeClearingOldNode(t *testing.T) {
 	policies := []config.Policy{defaultGPUJobFailedPolicy()}
 	setup := setupTestWithCRD(t, policies, gpuJobCRD())

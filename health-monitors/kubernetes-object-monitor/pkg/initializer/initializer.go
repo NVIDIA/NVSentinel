@@ -380,7 +380,8 @@ func registerControllers(
 ) error {
 	annotationMgr := annotations.NewManagerWithReader(mgr.GetClient(), mgr.GetAPIReader())
 
-	if os.Getenv("DATASTORE_PROVIDER") == "kubernetes" {
+	kubernetesMode := os.Getenv("DATASTORE_PROVIDER") == "kubernetes"
+	if kubernetesMode {
 		key := client.ObjectKey{Namespace: os.Getenv("KOM_RECOVERY_NAMESPACE"), Name: os.Getenv("KOM_RECOVERY_CONFIGMAP")}
 		if key.Name != "" || key.Namespace != "" {
 			if err := annotationMgr.SetRecoveryConfigMap(key); err != nil {
@@ -401,6 +402,7 @@ func registerControllers(
 
 	for gvk, policies := range gvkPolicies {
 		reconciler := controller.NewResourceReconciler(mgr.GetClient(), evaluator, pub, annotationMgr, policies, gvk)
+		reconciler.KeepInitialNode = !kubernetesMode
 		restored := restoredEventSource(reconciler.RestoreMatches(allMatches))
 
 		if err := ctrl.NewControllerManagedBy(mgr).
