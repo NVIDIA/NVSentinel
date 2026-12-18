@@ -49,6 +49,7 @@ data:
     [lambda]
     enabled = {{ eq .Values.cspName "lambda" }}
     apiEndpoint = {{ .Values.configToml.lambda.apiEndpoint | default "" | quote }}
+    endpointOverride = {{ .Values.configToml.lambda.endpointOverride | default "" | quote }}
     workspaceId = {{ .Values.configToml.lambda.workspaceId | default "" | quote }}
     pollingIntervalSeconds = {{ .Values.configToml.lambda.pollingIntervalSeconds | default 30 }}
 
