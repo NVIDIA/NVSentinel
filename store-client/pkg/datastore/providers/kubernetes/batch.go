@@ -66,6 +66,8 @@ type batch struct {
 	rejected map[string]bool
 	// quietRepeat is true when a repeat of an open fault caused no write.
 	quietRepeat bool
+	// forcedRepeat is true when such a repeat set forcePublish, which the connection already used for the fault.
+	forcedRepeat bool
 	// unmatchedClear is true when a healthy event found no open fault of the copy to clear.
 	unmatchedClear bool
 	// newSeq is spec.seq after the write.
@@ -232,13 +234,22 @@ func (b *batch) report(e *protos.HealthEvent, id checkID, entities []v1alpha1.En
 		fault.cur = merge(fault.cur, next)
 		b.write(fault, ReasonForcePublish)
 	default:
-		b.quietRepeat = true
+		b.repeat(e)
 
 		return
 	}
 
 	if forcePublish(e) {
 		b.forcedNow = append(b.forcedNow, key(b.node, id, device.entities, code))
+	}
+}
+
+// repeat notes a repeat of an open fault that causes no write.
+func (b *batch) repeat(e *protos.HealthEvent) {
+	b.quietRepeat = true
+
+	if forcePublish(e) {
+		b.forcedRepeat = true
 	}
 }
 

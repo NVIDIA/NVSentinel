@@ -273,6 +273,61 @@ func TestLoadSave_RoundTripPreservesFields(t *testing.T) {
 	assert.Contains(t, m2.PortStatesFor("InfiniBand"), "mlx5_0_1")
 }
 
+// The reported-fault fields are additive: a file written before they existed
+// loads with them empty (the same schema version), and a file written with
+// them keeps them across a same-boot reload.
+func TestLoadSave_ReportedNodeUIDRoundTrip(t *testing.T) {
+	m, statePath, _ := tempEnv(t, "boot-1")
+	require.NoError(t, m.Load())
+
+	legacy := `{"version": 2, "boot_id": "boot-1",
+		"port_states": {"mlx5_0_1": {"device": "mlx5_0", "port": 1, "state": "DOWN",
+			"physical_state": "Disabled", "link_layer": "InfiniBand"}},
+		"anomalous_cards": {"InfiniBand/0000:47:00": {"card": "0000:47:00", "link_layer": "InfiniBand"}}}`
+	require.NoError(t, os.WriteFile(statePath, []byte(legacy), 0o644))
+
+	old, _, _ := newManagerForExisting(t, statePath, "boot-1")
+	require.NoError(t, old.Load())
+	require.False(t, old.BootIDChanged(), "additive fields need no schema bump")
+
+	port := old.PortStatesFor("InfiniBand")["mlx5_0_1"]
+	assert.False(t, port.ReportedUnhealthy, "a legacy DOWN port is not known to have been reported")
+	assert.Empty(t, port.ReportedNodeUID)
+	assert.Empty(t, old.AnomalousCardsFor("InfiniBand")["0000:47:00"].ReportedNodeUID)
+
+	m.UpdatePortStates(map[string]PortStateSnapshot{
+		"mlx5_0_1": {
+			Device: "mlx5_0", Port: 1, State: "DOWN", PhysicalState: "Disabled", LinkLayer: "InfiniBand",
+			ReportedUnhealthy: true, ReportedFatal: true, ReportedNodeUID: "uid-1",
+		},
+	}, []string{"mlx5_0"}, "InfiniBand")
+	m.UpdateAnomalousCards(map[string]AnomalousCardFlag{
+		"0000:47:00": {LinkLayer: "InfiniBand", ReportedNodeUID: "uid-1"},
+	}, "InfiniBand")
+	m.UpdateDisappearedDevices(map[string]DisappearedDeviceFlag{
+		"mlx5_1": {LinkLayer: "InfiniBand", ReportedNodeUID: "uid-1"},
+	}, "InfiniBand")
+	m.UpdateDisappearedPorts(map[string]DisappearedPortFlag{
+		"mlx5_0_2": {Device: "mlx5_0", Port: 2, LinkLayer: "InfiniBand", ReportedNodeUID: "uid-1"},
+	}, "InfiniBand")
+	m.UpdateMissingCharDevices(map[string]MissingCharDeviceFlag{
+		"umad/mlx5_0_1": {Kind: "umad", Device: "mlx5_0", Port: 1, ReportedNodeUID: "uid-1"},
+	})
+	require.NoError(t, m.Save())
+
+	reloaded, _, _ := newManagerForExisting(t, statePath, "boot-1")
+	require.NoError(t, reloaded.Load())
+
+	port = reloaded.PortStatesFor("InfiniBand")["mlx5_0_1"]
+	assert.True(t, port.ReportedUnhealthy)
+	assert.True(t, port.ReportedFatal)
+	assert.Equal(t, "uid-1", port.ReportedNodeUID)
+	assert.Equal(t, "uid-1", reloaded.AnomalousCardsFor("InfiniBand")["0000:47:00"].ReportedNodeUID)
+	assert.Equal(t, "uid-1", reloaded.DisappearedDevicesFor("InfiniBand")["mlx5_1"].ReportedNodeUID)
+	assert.Equal(t, "uid-1", reloaded.DisappearedPortsFor("InfiniBand")["mlx5_0_2"].ReportedNodeUID)
+	assert.Equal(t, "uid-1", reloaded.MissingCharDevices()["umad/mlx5_0_1"].ReportedNodeUID)
+}
+
 func TestLoad_DifferentBootIDDiscardsState(t *testing.T) {
 	dir := t.TempDir()
 	statePath := filepath.Join(dir, "state.json")

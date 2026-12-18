@@ -972,6 +972,22 @@ func (c *MongoDBClient) DeleteResumeToken(ctx context.Context, tokenConfig Token
 	return nil
 }
 
+// DeleteManyDocuments deletes the documents that match the filter.
+func (c *MongoDBClient) DeleteManyDocuments(ctx context.Context, filter any) (int64, error) {
+	resolvedFilter := resolveMongoFilter(filter)
+
+	result, err := c.mongoCol.DeleteMany(ctx, resolvedFilter)
+	if err != nil {
+		return 0, datastore.NewQueryError(
+			datastore.ProviderMongoDB,
+			"failed to delete documents",
+			err,
+		).WithMetadata("filter", resolvedFilter)
+	}
+
+	return result.DeletedCount, nil
+}
+
 // Collection-specific methods for MongoDBCollectionClient
 
 func (c *MongoDBCollectionClient) GetCollectionName() string {

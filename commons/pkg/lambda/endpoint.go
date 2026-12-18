@@ -26,6 +26,8 @@ const (
 
 	// DefaultAPIEndpoint is the production Lambda Cloud API.
 	DefaultAPIEndpoint = "https://" + DefaultAPIHost
+
+	schemeHTTPS = "https"
 )
 
 // allowedAPIHosts is every host an endpoint may point at. Anything else fails
@@ -97,4 +99,35 @@ func allowedHost(host string) bool {
 	}
 
 	return false
+}
+
+// NormalizeEndpointOverride validates raw as the base URL of a fake Lambda API,
+// such as a mock server in a test environment, and returns it with any
+// trailing slash trimmed. setting names the configuration key in every error.
+//
+// The caller must build its Client WithoutCredential. That is why this check
+// allows http and any host, which NormalizeEndpoint refuses: no credential is
+// sent.
+func NormalizeEndpointOverride(setting, raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("parse %s: %w", setting, err)
+	}
+
+	// url.Parse drops a bare "#" and reports a bare "?" only through ForceQuery.
+	if parsed.User != nil || strings.ContainsAny(raw, "?#") {
+		return "", fmt.Errorf("%s must not include userinfo, query parameters, or fragments", setting)
+	}
+
+	if parsed.Scheme != "http" && parsed.Scheme != schemeHTTPS {
+		return "", fmt.Errorf("%s %q must be an absolute http or https URL", setting, raw)
+	}
+
+	if parsed.Hostname() == "" {
+		return "", fmt.Errorf("%s %q has no host", setting, raw)
+	}
+
+	return strings.TrimRight(raw, "/"), nil
 }
