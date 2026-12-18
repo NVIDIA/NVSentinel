@@ -142,17 +142,17 @@ CREATE INDEX IF NOT EXISTS idx_health_events_updated_desc ON health_events(updat
 CREATE INDEX IF NOT EXISTS idx_health_events_analyzer_healthy ON health_events (
     node_name,
     (COALESCE(document->'healthevent'->>'isHealthy', 'false')),
-    ((document->'healthevent'->'generatedTimestamp'->>'seconds')::numeric)
+    (CASE WHEN jsonb_typeof(document->'healthevent'->'generatedTimestamp'->'seconds') = 'number' THEN (document->'healthevent'->'generatedTimestamp'->>'seconds')::numeric END)
 );
 CREATE INDEX IF NOT EXISTS idx_health_events_analyzer_remediated ON health_events (
     node_name,
     (COALESCE(fault_remediated, false)),
     (COALESCE(document->'healthevent'->>'isFatal', 'false')),
-    ((document->'healthevent'->'generatedTimestamp'->>'seconds')::numeric)
+    (CASE WHEN jsonb_typeof(document->'healthevent'->'generatedTimestamp'->'seconds') = 'number' THEN (document->'healthevent'->'generatedTimestamp'->>'seconds')::numeric END)
 );
 CREATE INDEX IF NOT EXISTS idx_health_events_analyzer_time ON health_events (
     node_name,
-    ((document->'healthevent'->'generatedTimestamp'->>'seconds')::numeric)
+    (CASE WHEN jsonb_typeof(document->'healthevent'->'generatedTimestamp'->'seconds') = 'number' THEN (document->'healthevent'->'generatedTimestamp'->>'seconds')::numeric END)
 );
 
 -- Unique partial index behind the idempotency keys the platform connectors write

@@ -95,9 +95,11 @@ func TestCountHealthEvents_Integration_UsesTheAnalyzerIndexes(t *testing.T) {
 	}
 }
 
-// The analyzer indexes run on every insert, so they must take every event that the datastore takes without them.
-// The writer stores seconds near the int64 limit as 9223372036854776000, which is above the bigint range.
-func TestCountHealthEvents_Integration_IndexesTakeAnyTimestamp(t *testing.T) {
+// The analyzer indexes run on every insert, so they must take every document that the table takes without them:
+// seconds near the int64 limit, which the platform-connectors writer stores as 9223372036854776000, above the
+// bigint range, and seconds of any JSON type from a writer that stores the document as it is. Only a number is
+// an event time.
+func TestCountHealthEvents_Integration_IndexesTakeAnyDocument(t *testing.T) {
 	db, _ := openEventsCleanupIntegrationDB(t, "history_timestamp")
 	ctx := t.Context()
 
@@ -123,11 +125,21 @@ func TestCountHealthEvents_Integration_IndexesTakeAnyTimestamp(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result.InsertedIDs, 1)
 
+	// A writer that stores the document as it is.
+	at := historytest.Trigger.Unix()
+	for _, seconds := range []string{
+		fmt.Sprint(at), fmt.Sprintf(`"%d"`, at), `"not a number"`, `true`, `null`, `[1]`, `{"value": 1}`,
+	} {
+		_, err := db.ExecContext(ctx, `INSERT INTO health_events (node_name, document) VALUES ($1, $2::jsonb)`,
+			"node-1", fmt.Sprintf(`{"healthevent": {"generatedTimestamp": {"seconds": %s}}}`, seconds))
+		require.NoError(t, err, "seconds %s", seconds)
+	}
+
 	count, err := NewPostgreSQLHealthEventStore(db).CountHealthEvents(ctx, datastore.HealthEventHistoryQuery{
 		NodeName: "node-1", From: historytest.Trigger.Add(-time.Hour), To: historytest.Trigger,
 	})
 	require.NoError(t, err)
-	require.Zero(t, count)
+	require.Equal(t, int64(1), count, "only the event whose seconds is a number in the window")
 }
 
 func explain(t *testing.T, conn *sql.Conn, statement string, args []any) string {

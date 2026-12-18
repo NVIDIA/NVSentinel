@@ -27,11 +27,14 @@ import (
 // isHealthy and isFatal are spelled as the health-events-analyzer celquery package compiles them. The writer
 // omits a false boolean, which reads as 'false'.
 //
-// The event time is numeric, not bigint. An index expression runs on every insert, and the writer stores every
-// number as a float, so seconds near the int64 limit come out above the bigint range. A bigint cast would then
-// reject an event that the datastore accepts without the index. Every JSON number converts to numeric.
+// An index expression runs on every insert, so the event time must not fail on any document that the table takes:
+// a failing cast would reject the insert. Seconds that are a JSON number convert to numeric, which holds any JSON
+// number; bigint does not, and the writer stores seconds near the int64 limit as a float above its range. Seconds
+// of any other JSON type, which only a writer outside platform-connectors can store, read as null, so the event is
+// in no window, as a non-numeric value matches no time range on MongoDB.
 const (
-	sqlEventTime  = "((document->'healthevent'->'generatedTimestamp'->>'seconds')::numeric)"
+	sqlEventTime = "(CASE WHEN jsonb_typeof(document->'healthevent'->'generatedTimestamp'->'seconds') = 'number' " +
+		"THEN (document->'healthevent'->'generatedTimestamp'->>'seconds')::numeric END)"
 	sqlIsHealthy  = "(COALESCE(document->'healthevent'->>'isHealthy', 'false'))"
 	sqlIsFatal    = "(COALESCE(document->'healthevent'->>'isFatal', 'false'))"
 	sqlRemediated = "(COALESCE(fault_remediated, false))"
