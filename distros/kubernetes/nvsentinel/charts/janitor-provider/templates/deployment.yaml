@@ -205,7 +205,11 @@ spec:
             - name: LAMBDA_API_ENDPOINT
               value: {{ .Values.csp.lambda.apiEndpoint | quote }}
             {{- end }}
-            {{- if not $lambdaIdentityLRN }}
+            {{- if .Values.csp.lambda.endpointOverride }}
+            - name: LAMBDA_API_ENDPOINT_OVERRIDE
+              value: {{ .Values.csp.lambda.endpointOverride | quote }}
+            {{- end }}
+            {{- if not (or $lambdaIdentityLRN .Values.csp.lambda.endpointOverride) }}
             - name: LAMBDA_API_KEY
               valueFrom:
                 secretKeyRef:

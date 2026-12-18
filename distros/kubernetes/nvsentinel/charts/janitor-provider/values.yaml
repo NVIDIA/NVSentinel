@@ -284,8 +284,13 @@ csp:
     # Must be https, and the host is checked in code against a fixed allowlist,
     # so an unapproved host fails at startup.
     apiEndpoint: ""
+    # endpointOverride points the provider at a fake Lambda API for tests, set
+    # via LAMBDA_API_ENDPOINT_OVERRIDE, and replaces apiEndpoint. It can use http
+    # and any host, because no credential is sent.
+    endpointOverride: ""
     # apiKeySecretRef names the Secret containing the LAMBDA_API_KEY env var.
-    # Required when provider=lambda unless workloadIdentity.identityLRN is set;
+    # Required when provider=lambda unless workloadIdentity.identityLRN or
+    # endpointOverride is set;
     # plaintext key values are not supported. The key needs permission to power
     # cycle and terminate instances.
     # Example:

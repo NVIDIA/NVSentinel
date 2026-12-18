@@ -98,7 +98,7 @@ A health monitor can set three optional metadata keys on a health event that nee
 
 | Key | Effect in Kubernetes mode | Shipped components that set it |
 |-----|---------------------------|--------------------------------|
-| `forcePublish` | The value `"true"` makes the platform connector write this repeat of an open fault. It does this one time for each fault on each connection of the monitor. | gpu-health-monitor, on each unhealthy health event |
+| `forcePublish` | The value `"true"` makes the platform connector write this repeat of an open fault. It does this one time for each fault on each connection of the monitor. A later repeat with the key writes nothing, but the platform connector first checks that a Node with the same name has not replaced the Node of the object. | gpu-health-monitor, on each unhealthy health event. nic-health-monitor, on each fault that it reports again after the Node object was recreated |
 | `detailEntities` | Lists the entity types that are not part of the identity of the fault. | syslog-health-monitor, on SXID, XID 13 and XID 74 health events. nvhv-health-monitor, on XID 13 health events |
 | `keepMetadata` | Lists the metadata keys that the platform connector stores with the fault. A change of only these values does not change the fault. | lifecycle-manager, with `maintenanceRequestName` |
 

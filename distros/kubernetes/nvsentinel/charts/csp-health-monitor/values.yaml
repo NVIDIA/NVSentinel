@@ -100,8 +100,12 @@ configToml:
   lambda:
     # apiEndpoint is the base URL of the Lambda maintenance API.
     # Defaulted to the production endpoint so the happy path works out of the
-    # box; override for staging (cloud.lambdastaging.com) or a local fake.
-    apiEndpoint: "https://cloud.lambda.ai"
+    # box; override for staging (cloud.lambdastaging.com).
+    apiEndpoint: "https://cloud.lambda.com"
+    # endpointOverride points the monitor at a fake Lambda API for tests, and
+    # replaces apiEndpoint. It can use http and any host, because no credential
+    # is sent.
+    endpointOverride: ""
     # workspaceId scopes the maintenance-events query to one Lambda workspace,
     # in dashed or undashed UUID form, e.g. "c4d291f47f9d436fa39f58493ce3b50d"
     # or "c4d291f4-7f9d-436f-a39f-58493ce3b50d". Leave it empty to use the
@@ -113,10 +117,6 @@ configToml:
     # API is polled for new / updated events. Lower values reduce trigger
     # latency at the cost of more API traffic.
     pollingIntervalSeconds: 30
-    # mockEventsFilePath is intentionally not exposed through the chart. It is
-    # a dev-only path in pkg/config.LambdaConfig that swaps the real API poller
-    # for a JSON-file source; set it directly in a locally-run config.toml when
-    # exercising csp-health-monitor without hitting cloud.lambda.ai.
 
   akamai:
     # apiEndpoint is the base URL of the Akamai Cloud API, version included.
@@ -130,7 +130,8 @@ configToml:
     pollingIntervalSeconds: 60
 
 # lambdaApiKeySecret names the Secret containing the LAMBDA_API_KEY env var.
-# Required when cspName=lambda unless lambdaWorkloadIdentity.identityLRN is set.
+# Required when cspName=lambda unless lambdaWorkloadIdentity.identityLRN or
+# configToml.lambda.endpointOverride is set.
 lambdaApiKeySecret:
   name: ""
   key: "LAMBDA_API_KEY"
