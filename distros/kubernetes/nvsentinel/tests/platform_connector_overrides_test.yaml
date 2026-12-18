@@ -28,6 +28,18 @@ tests:
       - matchRegex:
           path: data["overrides.toml"]
           pattern: 'override = \{recommendedAction = "CUSTOM", customRecommendedAction = "hardware-repair"\}'
+  - it: renders a rule that sets an escalation ladder
+    set:
+      platformConnector.transformers.OverrideTransformer.rules:
+        - name: nvlink-reset-then-reboot
+          when: 'event.checkName == "GpuNvlinkWatch"'
+          override:
+            recommendedAction: USE_ESCALATION_LADDER
+            escalationActions: [COMPONENT_RESET, RESTART_BM, CONTACT_SUPPORT]
+    asserts:
+      - matchRegex:
+          path: data["overrides.toml"]
+          pattern: 'override = \{recommendedAction = "USE_ESCALATION_LADDER", escalationActions = \["COMPONENT_RESET", "RESTART_BM", "CONTACT_SUPPORT"\]\}'
   - it: renders a rule without a custom action unchanged
     set:
       platformConnector.transformers.OverrideTransformer.rules:

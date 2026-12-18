@@ -211,9 +211,9 @@ func labelledNode(name string, labels map[string]string) *v1.Node {
 // checks that a scoped custom drain leaves the unmatched nodes on native eviction.
 func TestEvaluateEventWithDatabase_NodeSelector_RoutesEachNodeToItsDrainPath(t *testing.T) {
 	nodes := map[string]*v1.Node{
-		"slurm-node": labelledNode("slurm-node", map[string]string{"scheduler": "slurm"}),
-		"kueue-node": labelledNode("kueue-node", map[string]string{"scheduler": "kueue"}),
-		"plain-node": labelledNode("plain-node", nil),
+		"slurm-node": quarantinedNode("slurm-node", map[string]string{"scheduler": "slurm"}),
+		"kueue-node": quarantinedNode("kueue-node", map[string]string{"scheduler": "kueue"}),
+		"plain-node": quarantinedNode("plain-node", nil),
 	}
 
 	tests := []struct {
@@ -346,11 +346,88 @@ func TestEvaluateEventWithDatabase_NodeMissingFromCache_CancelsOnlyADeletedNode(
 	}
 }
 
+// TestEvaluateEventWithDatabase_CancelsWithoutQuarantineAnnotation covers a Quarantined or
+// AlreadyQuarantined event whose node was replaced by a new node of the same name. The new node has
+// no quarantine annotation. The cache can also miss the annotation of a new quarantine, so only the
+// API server decides, and it is read only when the cache shows no annotation.
+func TestEvaluateEventWithDatabase_CancelsWithoutQuarantineAnnotation(t *testing.T) {
+	const nodeName = "gpu-node"
+
+	replaced := labelledNode(nodeName, map[string]string{"pool": "quarantine-only"})
+	quarantined := quarantinedNode(nodeName, nil)
+	// The fault of the event recovered, and the fault of another event keeps the node quarantined.
+	otherFaultOpen := labelledNode(nodeName, nil)
+	otherFaultOpen.Annotations = map[string]string{
+		common.QuarantineHealthEventAnnotationKey: `[{"id":"other-event","nodeName":"gpu-node","checkName":"other"}]`,
+	}
+
+	for _, tt := range []struct {
+		name               string
+		alreadyQuarantined bool
+		cached             *v1.Node
+		live               *v1.Node
+		liveErr            error
+		stopRules          bool
+		decision           *protos.DrainDecision
+		want               DrainAction
+		wantLiveReads      int
+	}{
+		{name: "replaced node", cached: replaced, want: ActionCancel, wantLiveReads: 1},
+		{name: "replaced node with a recorded drain", cached: replaced,
+			decision: &protos.DrainDecision{Method: model.DrainMethodBuiltIn}, want: ActionCancel, wantLiveReads: 1},
+		{name: "replaced node that matches a stop rule set", cached: replaced, stopRules: true,
+			want: ActionCancel, wantLiveReads: 1},
+		{name: "cache behind a new quarantine", cached: replaced, live: quarantined,
+			want: ActionUpdateStatus, wantLiveReads: 1},
+		{name: "API server read fails", cached: replaced, liveErr: errors.New("server unavailable"),
+			want: ActionWait, wantLiveReads: 1},
+		{name: "another fault keeps the node quarantined", cached: otherFaultOpen, live: replaced,
+			want: ActionUpdateStatus},
+		{name: "AlreadyQuarantined event of a replaced node", alreadyQuarantined: true, cached: replaced,
+			want: ActionCancel, wantLiveReads: 1},
+		{name: "AlreadyQuarantined event with the cache behind a quarantine", alreadyQuarantined: true,
+			cached: replaced, live: quarantined, want: ActionWait, wantLiveReads: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			nodes := &nodeSelectorInformers{nodes: map[string]*v1.Node{nodeName: tt.cached}, liveErr: tt.liveErr}
+			if tt.live != nil {
+				nodes.liveNodes = map[string]*v1.Node{nodeName: tt.live}
+			}
+
+			evaluator := newPassNodeEvaluator(t, "replaced-node", tt.stopRules, nodes)
+			recorder := &decisionRecorder{}
+
+			event := eventWithDecision(nodeName, tt.decision)
+			if tt.alreadyQuarantined {
+				event.HealthEventStatus.NodeQuarantined = string(model.AlreadyQuarantined)
+			}
+
+			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), event, nil, nil, recorder.record)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, result.Action)
+			require.Equal(t, tt.wantLiveReads, nodes.liveReads)
+
+			switch tt.want {
+			case ActionCancel:
+				require.Equal(t, model.Cancelled, result.Status)
+				require.True(t, result.NodeDeleted, "the cancellation deletes the DrainRequest of the event")
+				require.Empty(t, recorder.decisions, "a stop rule set records nothing for a replaced node")
+				require.Zero(t, nodes.podChecks)
+			case ActionWait:
+				require.Equal(t, time.Minute, result.WaitDelay)
+				require.Zero(t, nodes.podChecks)
+			default:
+				require.Positive(t, nodes.podChecks, "the drain goes on")
+			}
+		})
+	}
+}
+
 // TestEvaluateEventWithDatabase_NoNodeSelector_SendsEveryNodeToCustomDrain
-// pins the pre-selector behaviour: the drain path never reads the node, so a node missing
-// from the cache but still on the API server goes to custom drain as before.
+// A node missing from the cache but quarantined on the API server still goes to custom drain.
 func TestEvaluateEventWithDatabase_NoNodeSelector_SendsEveryNodeToCustomDrain(t *testing.T) {
 	evaluator, client := newNodeSelectorEvaluator(t, "", nil)
+	evaluator.informers.(*nodeSelectorInformers).liveNodes = map[string]*v1.Node{"absent-node": quarantinedNode("absent-node", nil)}
 	evaluator.config.UserNamespaces = nil
 	recorder := &decisionRecorder{}
 
@@ -369,8 +446,8 @@ func TestEvaluateEventWithDatabase_NoNodeSelector_SendsEveryNodeToCustomDrain(t 
 // label values each result moves to drain-succeeded: only a completed drain CR and DrainOverrides.Skip move any.
 func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *testing.T) {
 	slurmNodes := map[string]*v1.Node{
-		"slurm-node": labelledNode("slurm-node", map[string]string{"scheduler": "slurm"}),
-		"plain-node": labelledNode("plain-node", nil),
+		"slurm-node": quarantinedNode("slurm-node", map[string]string{"scheduler": "slurm"}),
+		"plain-node": quarantinedNode("plain-node", nil),
 	}
 
 	fromDrainCompletion := []statemanager.NVSentinelStateLabelValue{
@@ -734,7 +811,7 @@ func TestEvaluateEventWithDatabase_AlreadyDrained_RecordsScopeOnly(t *testing.T)
 // TestEvaluateEventWithDatabase_NewBuiltInDecision_StoresBeforePodChecks keeps the pod checks,
 // which can force-delete pods, behind the store of the decision in the same pass.
 func TestEvaluateEventWithDatabase_NewBuiltInDecision_StoresBeforePodChecks(t *testing.T) {
-	podInformers := &nodeSelectorInformers{}
+	podInformers := &nodeSelectorInformers{nodes: map[string]*v1.Node{"plain-node": quarantinedNode("plain-node", nil)}}
 	cfg := config.TomlConfig{
 		SystemNamespaces: "kube-*",
 		UserNamespaces:   []config.UserNamespace{{Name: "*", Mode: config.ModeImmediateEvict}},
@@ -940,6 +1017,13 @@ func newDecisionEvaluator(t *testing.T, customEnabled bool, nodeSelector string,
 	if customEnabled {
 		client = &countingCustomDrainClient{}
 		drainClient = client
+	}
+
+	if nodes == nil {
+		nodes = map[string]*v1.Node{
+			"plain-node": quarantinedNode("plain-node", nil),
+			"any-node":   quarantinedNode("any-node", nil),
+		}
 	}
 
 	evaluator, err := NewNodeDrainEvaluator(cfg, &nodeSelectorInformers{nodes: nodes}, drainClient)

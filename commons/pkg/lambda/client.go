@@ -136,9 +136,16 @@ func WithRetryPolicy(maxAttempts int, initialBackoff time.Duration, factor, jitt
 	}
 }
 
+// WithoutCredential sends no Authorization header. The client then never reads
+// LAMBDA_API_KEY or the projected token, and never calls the token exchange.
+// Use it only with an endpoint from NormalizeEndpointOverride.
+func WithoutCredential() Option {
+	return func(c *Client) { c.creds = noCredential{} }
+}
+
 // NewClient constructs a Lambda API client. endpoint is the base URL,
 // e.g. "https://cloud.lambda.ai". The credential is picked from the
-// environment, see DetectAuthMode.
+// environment, see DetectAuthMode, unless WithoutCredential is set.
 func NewClient(endpoint string, opts ...Option) *Client {
 	c := &Client{
 		endpoint: endpoint,
@@ -367,7 +374,7 @@ func (c *Client) doOnce(ctx context.Context, method, u, apiKey string, payload [
 
 	req.Header.Set("Accept", "application/json")
 
-	// Empty only for the token exchange, which is unauthenticated: the JWT in
+	// Empty for the token exchange, which is unauthenticated: the JWT in
 	// its body is the credential.
 	if apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)

@@ -268,7 +268,7 @@ global:
   #   # The setup job creates required collections and indexes in the external MongoDB.
   #   # It runs once on install/upgrade when using an external DB.
   #   setupJob:
-  #     enabled: true  # Set to false to skip the setup job entirely
+  #     enabled: true  # Set to false to manage indexes and health event expiry yourself.
   #     image:
   #       repository: ghcr.io/rtsp/docker-mongosh
   #       tag: "2.5.2"
@@ -739,6 +739,14 @@ platformConnector:
       #   override:
       #     recommendedAction: "CUSTOM"
       #     customRecommendedAction: "hardware-repair"
+      # A rule can set an escalation ladder: the actions to try, in order, from the first tier.
+      # fault-remediation acts on the first entry only.
+      # Set both fields:
+      # - name: "nvlink-reset-then-reboot"
+      #   when: 'event.checkName == "GpuNvlinkWatch" && event.isFatal == true'
+      #   override:
+      #     recommendedAction: "USE_ESCALATION_LADDER"
+      #     escalationActions: ["COMPONENT_RESET", "RESTART_BM", "CONTACT_SUPPORT"]
 
 socketPath: "/var/run/nvsentinel.sock"
 

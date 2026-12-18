@@ -39,6 +39,7 @@ import (
 	"k8s.io/client-go/util/retry"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -945,7 +946,7 @@ func (r *K8sConnector) constructHealthEventMessage(healthEvent *protos.HealthEve
 		fmt.Fprintf(&message, "%s ", sanitizedMessage)
 	}
 
-	fmt.Fprintf(&message, "Recommended Action=%s;", healthEvent.RecommendedAction.String())
+	fmt.Fprintf(&message, "Recommended Action=%s;", model.GetEffectiveAction(healthEvent).String())
 
 	return message.String()
 }
@@ -1434,6 +1435,27 @@ func compactMessageField(msg string, maxLen int) string {
 	return compactMessagePrefix(identityPrefix, diagnosticText, maxLen) + " " + raPart
 }
 
+// leadingEntriesWithin returns the longest prefix of messages whose ";"-joined
+// length is at most budget.
+func leadingEntriesWithin(messages []string, budget int) []string {
+	length := 0
+
+	for i, msg := range messages {
+		needed := len(msg)
+		if i > 0 {
+			needed++ // ";"
+		}
+
+		if length+needed > budget {
+			return messages[:i]
+		}
+
+		length += needed
+	}
+
+	return messages
+}
+
 // truncateNodeConditionMessage builds the node condition message while respecting the max node condition
 // message length. It applies three tiers of truncation:
 //  1. If full messages exceed the limit, compact each message's free-text diagnostic field
@@ -1441,8 +1463,9 @@ func compactMessageField(msg string, maxLen int) string {
 //  2. If compacted messages still exceed the limit, shrink every entry to its identity (ErrorCode
 //     and entity tokens with a shortened GPU_UUID, no diagnostic text) so that each fault keeps
 //     the tokens a recovery event matches on.
-//  3. If the shrunk messages still exceed the limit, truncate the last entry at the byte level
-//     to fill the remaining space.
+//  3. If the shrunk messages still exceed the limit, keep only the entries that fit whole and
+//     report the dropped ones with the truncation suffix. A partial entry is written only when
+//     no entry fits at all, so that a single oversized entry still carries content.
 func (r *K8sConnector) truncateNodeConditionMessage(messages []string) string {
 	maxLen := int(r.config.MaxNodeConditionMessageLength)
 
@@ -1470,41 +1493,47 @@ func (r *K8sConnector) truncateNodeConditionMessage(messages []string) string {
 		messages = shortened
 	}
 
-	// Tier 3: build the result, truncating at byte level if the messages still don't fit.
-	var result strings.Builder
-
-	truncated := false
-
-	for i, msg := range messages {
-		separator := ""
-		if i > 0 {
-			separator = ";"
-		}
-
-		// +1 accounts for the trailing semicolon that is always appended after the loop
-		if result.Len()+len(separator)+len(msg)+1 > maxLen {
-			available := maxLen - result.Len() - len(separator) - 1 - len(truncationSuffix)
-			if available > 0 {
-				result.WriteString(separator)
-				result.WriteString(msg[:available])
-			}
-
-			truncated = true
-
-			break
-		}
-
-		result.WriteString(separator)
-		result.WriteString(msg)
+	// Tier 3: either every entry fits or entries have to be dropped.
+	if totalMessageLength(messages) <= maxLen {
+		return strings.Join(messages, ";") + ";"
 	}
 
-	result.WriteString(";")
+	// Entries are being dropped, so the truncation suffix follows the trailing ";"
+	// and both need room.
+	budget := maxLen - 1 - len(truncationSuffix)
+	kept := leadingEntriesWithin(messages, budget)
 
-	if truncated {
-		result.WriteString(truncationSuffix)
+	// Entries are dropped whole. A byte-level cut leaves a fragment carrying no
+	// ErrorCode and no entity token: parseMessages reads it back as an entry,
+	// entitiesMatchMessage can never match it because it matches on those tokens,
+	// and the condition stays True for good after every fault has recovered.
+	//
+	// The suffix marks the drop for a reader and does nothing else. parseMessages
+	// skips it and processNodeCondition decides the condition from the entries it
+	// parses, so a dropped fault does not hold the condition True: once the entries
+	// that survived have recovered, the condition clears even if a dropped one is
+	// still active. Entries past the cut were already lost that way, because the
+	// loop stopped at the first entry that did not fit; what changes here is that
+	// the one partial entry joins them instead of pinning the condition True for
+	// good. Forgetting a fault that was never stored is the lesser failure, since a
+	// healthy node stuck at Degraded clears only by hand.
+	if len(kept) > 0 {
+		return strings.Join(kept, ";") + ";" + truncationSuffix
 	}
 
-	return result.String()
+	// Nothing fits whole, so the first entry keeps the byte-level cut and leaves a
+	// fragment that is unmatchable in the way described above: this corner keeps the
+	// original defect. It is kept because ";..." alone names no fault at all, which
+	// TestTruncateConditionMessage asserts against. Reaching it needs one shrunk
+	// entry wider than maxLen less the suffix, 1020 bytes at the shipped 1024. A
+	// typical single-device entry shrunk to its identity runs to about a hundred, so
+	// this applies only to an unusually wide entry, such as one with many impacted
+	// entities, or to a limit set near the width of a single entry.
+	if budget > 0 {
+		return messages[0][:budget] + ";" + truncationSuffix
+	}
+
+	return ";" + truncationSuffix
 }
 
 // retryKubernetesAPIWrite preserves client-go's short retry policy while honoring

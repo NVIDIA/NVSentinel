@@ -15,6 +15,7 @@
 package transformer
 
 import (
+	"reflect"
 	"testing"
 	"time"
 
@@ -277,6 +278,32 @@ func TestToCloudEvent(t *testing.T) {
 				}
 				if healthEvent["customRecommendedAction"] != "REPLACE_DISK" {
 					t.Errorf("customRecommendedAction = %v, want REPLACE_DISK", healthEvent["customRecommendedAction"])
+				}
+				if _, ok := healthEvent["escalationActions"]; ok {
+					t.Error("escalationActions is set for an event without a ladder")
+				}
+			},
+		},
+		{
+			name: "escalation ladder includes escalationActions",
+			event: &pb.HealthEvent{
+				Version:            1,
+				Agent:              "gpu-health-monitor",
+				ComponentClass:     "GPU",
+				CheckName:          "GpuNvlinkWatch",
+				NodeName:           "node-1",
+				GeneratedTimestamp: fixedTimestamp,
+				RecommendedAction:  pb.RecommendedAction_USE_ESCALATION_LADDER,
+				EscalationActions:  []string{"COMPONENT_RESET", "RESTART_BM"},
+			},
+			metadata: map[string]string{"cluster": "test-cluster"},
+			validateFunc: func(t *testing.T, ce *CloudEvent) {
+				healthEvent := ce.Data["healthEvent"].(map[string]any)
+				if healthEvent["recommendedAction"] != "USE_ESCALATION_LADDER" {
+					t.Errorf("recommendedAction = %v, want USE_ESCALATION_LADDER", healthEvent["recommendedAction"])
+				}
+				if got := healthEvent["escalationActions"]; !reflect.DeepEqual(got, []string{"COMPONENT_RESET", "RESTART_BM"}) {
+					t.Errorf("escalationActions = %v, want [COMPONENT_RESET RESTART_BM]", got)
 				}
 			},
 		},

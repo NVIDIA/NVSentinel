@@ -28,6 +28,11 @@ import (
 	"path/filepath"
 )
 
+// GPUOutageState retains the optional PCI address from the fault event.
+type GPUOutageState struct {
+	PCI string `json:"pci,omitempty"`
+}
+
 // State is what is saved.
 type State struct {
 	// UnreachableRaised is true while an NVHVUnreachable event is raised.
@@ -46,6 +51,11 @@ type State struct {
 	// BootID is the boot the state was saved in, to tell a reboot from a
 	// restart. Empty means unknown.
 	BootID string `json:"bootID,omitempty"`
+	// DCGMConnectivity is true while an actionable NVHVDcgmConnectivityFailure is raised.
+	DCGMConnectivity bool `json:"dcgmConnectivity,omitempty"`
+	// DCGMGPUCollection maps raised actionable collection failures by GPU UUID.
+	// The empty key denotes a node-level failure without entities.
+	DCGMGPUCollection map[string]GPUOutageState `json:"dcgmGpuCollection,omitempty"`
 }
 
 // File is a state file. An empty path disables it: ReadSavedState returns an empty

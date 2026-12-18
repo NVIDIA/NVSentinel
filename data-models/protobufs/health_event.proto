@@ -106,6 +106,8 @@ enum RecommendedAction {
   REPLACE_VM = 25;
   RUN_DCGMEUD = 26;
   CUSTOM = 27;
+  // The actions are in escalationActions, in order from the first tier.
+  USE_ESCALATION_LADDER = 28;
 
   UNKNOWN = 99;
 }
@@ -172,6 +174,12 @@ message HealthEvent {
   // which the quarantine annotation entries and the custom drain CR names use.
   string id = 17;
   string customRecommendedAction = 18;
+  // The actions to try, in order, from the first tier. Each entry is the name of a RecommendedAction
+  // value or of a custom action. Set only when recommendedAction is USE_ESCALATION_LADDER, and then not
+  // empty. Components that read the action of an event read the first entry.
+  //
+  // fault-remediation sets the escalationTier metadata key on the event of a tier after the first.
+  repeated string escalationActions = 19;
 }
 
 message BehaviourOverrides {
