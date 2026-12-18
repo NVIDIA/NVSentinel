@@ -218,6 +218,24 @@ func TestFaultOf_UnhealthyEvent_ReturnsFieldsOfFault(t *testing.T) {
 	}, faultOf(e, "79", now))
 }
 
+func TestFaultOf_EscalationLadder_KeepsTheLadder(t *testing.T) {
+	generated := time.Date(2026, 9, 16, 12, 46, 12, 0, time.UTC)
+
+	e := &protos.HealthEvent{
+		IsFatal:            true,
+		RecommendedAction:  protos.RecommendedAction_USE_ESCALATION_LADDER,
+		EscalationActions:  []string{"COMPONENT_RESET", "RESTART_BM"},
+		GeneratedTimestamp: timestamppb.New(generated),
+	}
+
+	f := faultOf(e, "79", generated)
+	assert.Equal(t, "USE_ESCALATION_LADDER", f.RecommendedAction)
+	assert.Equal(t, []string{"COMPONENT_RESET", "RESTART_BM"}, f.EscalationActions)
+
+	e.EscalationActions[0] = "RESTART_VM"
+	assert.Equal(t, "COMPONENT_RESET", f.EscalationActions[0], "the fault holds its own copy of the ladder")
+}
+
 // The API server rejects the zero time of Go and a time after the year 9999. Each fails the write of the whole node.
 func TestFaultOf_GeneratedTimestamp_NowWhenMissingOrRejected(t *testing.T) {
 	generated := time.Date(2026, 9, 16, 12, 46, 12, 104382000, time.UTC)
@@ -262,6 +280,16 @@ func TestChanges_OpenAndNextFault_ChangeOnlyForFatalActionOrOverrideFlags(t *tes
 		}},
 		{name: "action", want: true, next: func(f *v1alpha1.Fault) { f.RecommendedAction = "RESTART_BM" }},
 		{name: "custom action", want: true, next: func(f *v1alpha1.Fault) { f.CustomRecommendedAction = "x" }},
+		{name: "escalation ladder", want: true, next: func(f *v1alpha1.Fault) {
+			f.RecommendedAction, f.EscalationActions = "USE_ESCALATION_LADDER", []string{"COMPONENT_RESET", "RESTART_BM"}
+		}},
+		{name: "another escalation ladder", want: true,
+			open: func(f *v1alpha1.Fault) {
+				f.RecommendedAction, f.EscalationActions = "USE_ESCALATION_LADDER", []string{"COMPONENT_RESET", "RESTART_BM"}
+			},
+			next: func(f *v1alpha1.Fault) {
+				f.RecommendedAction, f.EscalationActions = "USE_ESCALATION_LADDER", []string{"COMPONENT_RESET", "RESTART_VM"}
+			}},
 		{name: "quarantine override", want: true, next: func(f *v1alpha1.Fault) {
 			f.QuarantineOverrides = &v1alpha1.BehaviourOverrides{Force: true}
 		}},

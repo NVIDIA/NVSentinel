@@ -41,8 +41,8 @@ const (
 )
 
 func TestEvaluateEventWithDatabase_StopRule(t *testing.T) {
-	matchNode := labelledNode("match-node", map[string]string{"pool": "quarantine-only"})
-	plainNode := labelledNode("plain-node", map[string]string{"other": "value"})
+	matchNode := quarantinedNode("match-node", map[string]string{"pool": "quarantine-only"})
+	plainNode := quarantinedNode("plain-node", map[string]string{"other": "value"})
 
 	tests := []struct {
 		name       string
@@ -140,7 +140,7 @@ func TestEvaluateEventWithDatabase_StopRule(t *testing.T) {
 			name:       "stale quarantine is cancelled",
 			expression: stopPoolExpression,
 			nodeName:   "match-node",
-			nodes:      map[string]*v1.Node{"match-node": matchNode},
+			nodes:      map[string]*v1.Node{"match-node": labelledNode("match-node", matchNode.Labels)},
 			event:      alreadyQuarantinedEvent("match-node"),
 			wantAction: ActionCancel,
 			wantStatus: model.Cancelled,
@@ -201,8 +201,8 @@ func TestEvaluateEventWithDatabase_StopRule(t *testing.T) {
 func TestEvaluateEventWithDatabase_StopRule_ReadsLiveNode(t *testing.T) {
 	const nodeName = "lagging-cache-node"
 
-	labelled := labelledNode(nodeName, map[string]string{"pool": "quarantine-only"})
-	plain := labelledNode(nodeName, map[string]string{"other": "value"})
+	labelled := quarantinedNode(nodeName, map[string]string{"pool": "quarantine-only"})
+	plain := quarantinedNode(nodeName, map[string]string{"other": "value"})
 
 	tests := []struct {
 		name       string
@@ -309,12 +309,11 @@ func TestEvaluateEventWithDatabase_StopRule_QuarantineCheckReadsTheSameNode(t *t
 			wantLiveReads: 1,
 		},
 		{
-			name:          "without stop rule sets the quarantine check reads the cache",
+			name:          "without stop rule sets the API server confirms a missing annotation",
 			cached:        recovered,
 			live:          held,
-			wantAction:    ActionCancel,
-			wantStatus:    model.Cancelled,
-			wantLiveReads: 0,
+			wantAction:    ActionWait,
+			wantLiveReads: 1,
 		},
 	}
 
@@ -511,7 +510,7 @@ func quarantinedNode(name string, labels map[string]string) *v1.Node {
 func TestEvaluateEventWithDatabase_StopRule_KeepsPartialScope(t *testing.T) {
 	const nodeName = "partial-stop-node"
 
-	node := labelledNode(nodeName, map[string]string{"pool": "quarantine-only"})
+	node := quarantinedNode(nodeName, map[string]string{"pool": "quarantine-only"})
 	evaluator := newStopEvaluator(t, "partial-stop", stopPoolExpression, map[string]*v1.Node{nodeName: node})
 	evaluator.config.PartialDrainEnabled = true
 
@@ -538,7 +537,7 @@ func TestEvaluateEventWithDatabase_StopRule_KeepsPartialScope(t *testing.T) {
 func TestEvaluateEventWithDatabase_StopRule_StoreFailureReturnsNoAction(t *testing.T) {
 	const nodeName = "store-failure-node"
 
-	node := labelledNode(nodeName, map[string]string{"pool": "quarantine-only"})
+	node := quarantinedNode(nodeName, map[string]string{"pool": "quarantine-only"})
 	evaluator := newStopEvaluator(t, "store-failure", stopPoolExpression, map[string]*v1.Node{nodeName: node})
 
 	tests := []struct {

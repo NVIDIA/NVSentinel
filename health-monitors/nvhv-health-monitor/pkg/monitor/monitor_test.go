@@ -380,14 +380,30 @@ func TestCollectionFailureIsNotAFault(t *testing.T) {
 }
 
 func TestCollectionFailureNeedsEveryPollToFail(t *testing.T) {
-	h := newHarness()
-	h.poll(collectionResult("xid", verdict.Unknown, "retry_collection"))
-	h.now = h.now.Add(4 * time.Minute)
-	h.poll() // collection recovered: the clock restarts
-	h.now = h.now.Add(2 * time.Minute)
-	h.poll(collectionResult("xid", verdict.Unknown, "retry_collection"))
+	failure := collectionResult("gpu_xid_48", verdict.Unknown, "retry_collection")
 
-	assert.Empty(t, h.batches)
+	for name, results := range map[string][]verdict.Result{
+		"no collection failure":   nil,
+		"unrelated publish fails": {xidPass, result("pcie_link_width", verdict.Warning)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness()
+			h.poll(failure)
+			h.now = h.now.Add(4 * time.Minute)
+			h.failing = results != nil
+			h.poll(results...)
+			h.failing = false
+
+			h.now = h.now.Add(2 * time.Minute)
+			h.poll(failure)
+			require.Empty(t, h.batches, "the new failure must start a fresh timer")
+
+			h.now = h.now.Add(5 * time.Minute)
+			h.poll(failure)
+			require.Len(t, h.batches, 1)
+			assert.Equal(t, "NVHVXIDCollectionFailure", h.batches[0][0].CheckName)
+		})
+	}
 }
 
 func TestCollectionFailureWaitsWhileUnreachableIsRaised(t *testing.T) {

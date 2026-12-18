@@ -176,6 +176,12 @@ class MockDCGMErrors:
     # Add more error codes as needed by tests (8 manual + 108 generated = 116 total)
     for i in range(5, 113):
         locals()[f"DCGM_FR_ERROR_{i}"] = i
+    # Named replacements for generated codes keep the total at 116, which
+    # test_get_available_error_codes asserts.
+    DCGM_FR_FIELD_VIOLATION = 64
+    del DCGM_FR_ERROR_64
+    DCGM_FR_FIELD_THRESHOLD = 65
+    del DCGM_FR_ERROR_65
 
 
 class MockDCGMFields:

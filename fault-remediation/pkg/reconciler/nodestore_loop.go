@@ -229,7 +229,7 @@ func (r *FaultRemediationReconciler) hasWork(v *datastore.NodeView) bool {
 	return slices.ContainsFunc(v.Faults, func(f datastore.NodeFault) bool {
 		_, drained := drainOf(v, f.Order, r.dryRun)
 
-		return drained && f.Event.GetRecommendedAction() != protos.RecommendedAction_NONE
+		return drained && model.GetEffectiveAction(f.Event) != protos.RecommendedAction_NONE
 	})
 }
 
@@ -540,22 +540,23 @@ func (r *FaultRemediationReconciler) stopMatches(node *corev1.Node, f datastore.
 }
 
 // substituteConfig returns the group config of an open fault that can take the place of a Pending record, or nil
-// (ADR-067 step 4). fault-quarantine must hold the fault. The fault must have the action of the record, because the
-// create renders the template of the action of the fault. Its group must be the group of the record, which for a
-// scoped action names the target. fault-remediation must not have stopped it, and no other counting record can cover
-// it. So a reboot that covers the fault of a Pending reset ends the reset with no maintenance CR.
+// (ADR-067 step 4). fault-quarantine must hold the fault. The action of the fault (see faultAction) must be the action
+// of the record, because the create renders the template of the action of the record. Its group must be the group of
+// the record, which for a scoped action names the target. fault-remediation must not have stopped it, and no other
+// counting record can cover it. So a reboot that covers the fault of a Pending reset ends the reset with no
+// maintenance CR.
 func (r *FaultRemediationReconciler) substituteConfig(v *datastore.NodeView,
 	held *fqannotation.HealthEventsAnnotationMap, rec *datastore.RemediationRecord, next *datastore.RemediationStatus,
 	f datastore.NodeFault) *common.EquivalenceGroupConfig {
 	actions := r.actions()
 
 	group := recordGroup(actions, *rec)
-	if group == "" || model.GetEffectiveActionName(f.Event) != rec.Action || stopped(next, f.Order) ||
+	if group == "" || r.faultAction(next, f) != rec.Action || stopped(next, f.Order) ||
 		!held.HoldsOpenFault(v.ID, int64(f.Order), f.Event) {
 		return nil
 	}
 
-	gc, err := common.GetGroupConfigForEvent(actions, f.Event)
+	gc, err := common.GetGroupConfigForAction(actions, rec.Action, f.Event)
 	if err != nil || gc == nil || gc.EffectiveEquivalenceGroup != group || len(r.covering(next, rec, f, gc)) > 0 {
 		return nil
 	}
@@ -631,6 +632,7 @@ func (r *FaultRemediationReconciler) createRequest(ctx context.Context, p *nodeP
 	drain, _ := drainOf(p.v, q.Order, r.dryRun)
 	doc := faultDoc(eventID, q, drain)
 	doc.RequestName = rec.Request
+	doc.Action = rec.Action
 
 	_, err = r.performRemediation(ctx, doc, gc)
 	p.labelWritten = true
@@ -938,7 +940,7 @@ func (r *FaultRemediationReconciler) decideCandidates(ctx context.Context, p *no
 // candidate, and node-drainer drained or skipped it in the session. fault-remediation did not stop it, and its action
 // is not NONE. It also returns the drain record of the fault, nil for a fault that node-drainer skipped.
 func (r *FaultRemediationReconciler) candidate(p *nodePass, f datastore.NodeFault) (*datastore.DrainRecord, bool) {
-	if f.Event.GetRecommendedAction() == protos.RecommendedAction_NONE || stopped(p.v.Remediation, f.Order) ||
+	if model.GetEffectiveAction(f.Event) == protos.RecommendedAction_NONE || stopped(p.v.Remediation, f.Order) ||
 		!p.held.HoldsOpenFault(p.v.ID, int64(f.Order), f.Event) {
 		return nil, false
 	}
@@ -956,7 +958,7 @@ func (r *FaultRemediationReconciler) decideCandidate(ctx context.Context, p *nod
 	}
 
 	actions := r.actions()
-	action := model.GetEffectiveActionName(f.Event)
+	action := r.faultAction(d.next, f)
 
 	if _, ok := actions[action]; !ok {
 		d.once(f, func() { r.countUnsupported(ctx, p.name, action, nil) })
@@ -964,7 +966,7 @@ func (r *FaultRemediationReconciler) decideCandidate(ctx context.Context, p *nod
 		return outcomeFailed
 	}
 
-	gc, err := common.GetGroupConfigForEvent(actions, f.Event)
+	gc, err := common.GetGroupConfigForAction(actions, action, f.Event)
 	if outcome, covered := r.coveredOutcome(p, d.next, f, gc); covered {
 		return outcome
 	}
@@ -975,7 +977,21 @@ func (r *FaultRemediationReconciler) decideCandidate(ctx context.Context, p *nod
 		return outcomeFailed
 	}
 
-	return r.newRecord(ctx, p, d, f, drain, gc)
+	return r.newRecord(ctx, p, d, f, drain, gc, action)
+}
+
+// faultAction returns the remediation action of the open fault f. The action of its own counting record always wins, so
+// a decided fault keeps its action, as in database mode. With no such record, it is the action of the event.
+func (r *FaultRemediationReconciler) faultAction(s *datastore.RemediationStatus, f datastore.NodeFault) string {
+	var recorded string
+
+	if i := slices.IndexFunc(s.Remediations, func(rec datastore.RemediationRecord) bool {
+		return rec.Fault == f.Order && counts(rec.DryRun, r.dryRun)
+	}); i >= 0 {
+		recorded = s.Remediations[i].Action
+	}
+
+	return events.SelectedAction(f.Event, recorded)
 }
 
 // stopCandidate runs the stop rule sets for a candidate that has no own record (ADR-067 step 5). The rule sets read
@@ -1077,11 +1093,12 @@ func (r *FaultRemediationReconciler) coveredOutcome(p *nodePass, next *datastore
 // that name. So a pass after a crash or a lost Running write finds the maintenance CR. It returns failed for a group
 // with no attempts left or for a full record list. It also returns failed for a maintenance template that fails to
 // render, renders no metadata.name, or renders the name from the trace ID or the span ID, as a failed create does in
-// database mode. Else it returns no label.
+// database mode. Else it returns no label. action is the action of the candidate, and gc its group config.
 func (r *FaultRemediationReconciler) newRecord(ctx context.Context, p *nodePass, d *decisions, f datastore.NodeFault,
-	drain *datastore.DrainRecord, gc *common.EquivalenceGroupConfig) candidateOutcome {
+	drain *datastore.DrainRecord, gc *common.EquivalenceGroupConfig, action string) candidateOutcome {
 	if !drainCoversAction(drainDecision(drain), gc) {
 		doc := faultDoc(f.Event.GetId(), f, drain)
+		doc.Action = action
 		p.errs = append(p.errs, recordDrainScopeMismatch(ctx, tracing.SpanFromContext(ctx), doc, gc))
 
 		return outcomeNone // the other candidates go on
@@ -1112,7 +1129,7 @@ func (r *FaultRemediationReconciler) newRecord(ctx context.Context, p *nodePass,
 		return outcomeFailed
 	}
 
-	request, err := r.Config.RemediationClient.RequestName(ctx, f.Event, f.Event.GetId(), gc)
+	request, err := r.Config.RemediationClient.RequestName(ctx, action, f.Event, f.Event.GetId(), gc)
 	if err != nil {
 		metrics.ProcessingErrors.WithLabelValues("cr_creation_failed", p.name).Inc()
 		p.errs = append(p.errs, fmt.Errorf("failed to name the maintenance CR of fault %s: %w", f.Event.GetId(), err))
@@ -1121,7 +1138,7 @@ func (r *FaultRemediationReconciler) newRecord(ctx context.Context, p *nodePass,
 	}
 
 	d.next.Remediations = append(d.next.Remediations, datastore.RemediationRecord{
-		Target: targetOf(gc), Action: model.GetEffectiveActionName(f.Event), Fault: f.Order, Started: p.v.Latest,
+		Target: targetOf(gc), Action: action, Fault: f.Order, Started: p.v.Latest,
 		State: datastore.RecordStatePending, Request: request, DryRun: r.dryRun,
 	})
 
@@ -1381,7 +1398,7 @@ func blocks(rec datastore.RemediationRecord, recGroup string, gc *common.Equival
 		(recGroup == gc.EffectiveEquivalenceGroup || slices.Contains(gc.SupersedingEquivalenceGroups, recGroup))
 }
 
-// recordGroup returns the equivalence group of a record, named as GetGroupConfigForEvent names it, or "" for an action
+// recordGroup returns the equivalence group of a record, named as GetGroupConfigForAction names it, or "" for an action
 // that has no remediation configuration. Such a record covers only its own fault and blocks nothing.
 func recordGroup(actions map[string]config.MaintenanceResource, rec datastore.RemediationRecord) string {
 	action, ok := actions[rec.Action]

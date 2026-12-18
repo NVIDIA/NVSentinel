@@ -2149,7 +2149,7 @@ func joinFilter(
 
 	return func(key healthEventsAnnotation.HealthEventKey) bool {
 		entry, ok := held.Events[key]
-		kept := ok && entry.GetRecommendedAction() != event.GetRecommendedAction() && newer(entry)
+		kept := ok && !healthEventsAnnotation.SameAction(entry, event) && newer(entry)
 
 		return recovered(key) && !kept
 	}

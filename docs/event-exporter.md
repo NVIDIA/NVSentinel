@@ -132,6 +132,8 @@ The exporter transforms events into the CloudEvents v1.0 format:
 }
 ```
 
+For a health event with an escalation ladder, `recommendedAction` is `USE_ESCALATION_LADDER`, and `escalationActions` holds the ladder in order from the first tier.
+
 ## Key Features
 
 ### CloudEvents Standard
