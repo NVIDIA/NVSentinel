@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/lib/pq"
@@ -143,4 +144,49 @@ func TestConfigureConnectionPool(t *testing.T) {
 
 	ConfigureConnectionPool(db, nil)
 	assert.Equal(t, 7, db.Stats().MaxOpenConnections)
+}
+
+func TestResolveConnMaxIdleTime(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     string
+		options map[string]string
+		want    time.Duration
+	}{
+		{name: "default when nothing is configured", want: defaultConnMaxIdleTime},
+		{name: "option wins over the environment", env: "1m", options: map[string]string{"connMaxIdleTime": "30s"},
+			want: 30 * time.Second},
+		{name: "environment fallback", env: "1m", want: time.Minute},
+		{name: "zero keeps idle connections open", env: "0s", want: 0},
+		{name: "invalid values fall through to the default", env: "-5s",
+			options: map[string]string{"connMaxIdleTime": "ten seconds"}, want: defaultConnMaxIdleTime},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("DATASTORE_CONN_MAX_IDLE_TIME", tt.env)
+			assert.Equal(t, tt.want, resolveConnMaxIdleTime(tt.options))
+		})
+	}
+}
+
+// TestConfigureConnectionPool_IdleConnection_IsClosed checks that a connection
+// the pool holds with nothing to do is closed once the idle time passes. Each
+// node's platform connector holds such a connection between writes, and kept
+// open they add up to one PostgreSQL connection per node.
+func TestConfigureConnectionPool_IdleConnection_IsClosed(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+
+	defer db.Close()
+
+	require.NoError(t, db.PingContext(t.Context()), "the ping leaves one idle connection in the pool")
+	require.Equal(t, 1, db.Stats().Idle)
+
+	mock.ExpectClose()
+	ConfigureConnectionPool(db, map[string]string{"connMaxIdleTime": "1s"})
+
+	require.Eventually(t, func() bool { return db.Stats().OpenConnections == 0 },
+		10*time.Second, 50*time.Millisecond, "the idle connection is still open")
+	assert.Equal(t, int64(1), db.Stats().MaxIdleTimeClosed)
 }

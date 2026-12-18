@@ -204,4 +204,10 @@ data:
   MONGODB_CHANGE_STREAM_RETRY_DEADLINE_SECONDS: "300"
   MONGODB_CHANGE_STREAM_RETRY_INTERVAL_SECONDS: "5"
   UNPROCESSED_EVENTS_METRIC_UPDATE_INTERVAL_SECONDS: "25"
+  {{- /* Only for PostgreSQL. When it is unset, the components close a pooled connection after 10s
+         idle. The check is for presence, not truthiness, so an explicit 0 reaches the components
+         and keeps idle connections open. */}}
+  {{- if and (eq .Values.global.datastore.provider "postgresql") (hasKey .Values.global.datastore "connMaxIdleTime") }}
+  DATASTORE_CONN_MAX_IDLE_TIME: {{ .Values.global.datastore.connMaxIdleTime | quote }}
+  {{- end }}
 {{- end }}
