@@ -75,14 +75,36 @@ func (r *ValidationRequestReconciler) saveProviders(ctx context.Context, vr *v1a
 	return nil
 }
 
+// A failed request can still own terminating objects. A group that never created an object
+// (for example, BatchMinimumNotMet) does not need its provider to remain configured.
+func failedRequestProviders(vr *v1alpha1.ValidationRequest) map[string]bool {
+	if vr.Status.Phase != v1alpha1.PhaseFailed || vr.DeletionTimestamp.IsZero() {
+		return nil
+	}
+
+	providers := make(map[string]bool)
+
+	for i := range vr.Status.TestGroups {
+		group := &vr.Status.TestGroups[i]
+		if len(cancellationObjectNames(vr, group)) != 0 {
+			providers[group.Provider] = true
+		}
+	}
+
+	return providers
+}
+
 // A legacy request has only its original session and group keys. For a new request, a changed provider
-// must not turn a lookup of a running attempt into a miss. Cancellation can use another configured key
+// must not turn a lookup of an owned object into a miss. Cancellation can use another configured key
 // for the same resource. No value supplied in an annotation authorizes a provider type.
 func (r *ValidationRequestReconciler) originalProviders(
 	vr *v1alpha1.ValidationRequest,
 ) (map[string]schema.GroupVersionKind, error) {
 	value, recorded := vr.Annotations[v1alpha1.ValidationProvidersAnnotation]
-	if !recorded || (vr.Status.Phase != v1alpha1.PhaseRunning && vr.Status.Phase != v1alpha1.PhasePending) {
+	attempted := failedRequestProviders(vr)
+
+	if !recorded || (vr.Status.Phase != v1alpha1.PhaseRunning &&
+		vr.Status.Phase != v1alpha1.PhasePending && len(attempted) == 0) {
 		return nil, nil
 	}
 
@@ -100,14 +122,18 @@ func (r *ValidationRequestReconciler) originalProviders(
 		return nil, fmt.Errorf("restore original tests and providers of pending request %q before retrying", vr.Name)
 	}
 
-	return r.trustedProviderKinds(vr, bindings)
+	return r.trustedProviderKinds(vr, bindings, attempted)
 }
 
 func (r *ValidationRequestReconciler) trustedProviderKinds(vr *v1alpha1.ValidationRequest,
-	bindings map[string]validationProvider) (map[string]schema.GroupVersionKind, error) {
+	bindings map[string]validationProvider, attempted map[string]bool) (map[string]schema.GroupVersionKind, error) {
 	providers := make(map[string]schema.GroupVersionKind)
 
 	for _, binding := range bindings {
+		if attempted != nil && !attempted[binding.Provider] {
+			continue
+		}
+
 		key, target := binding.Provider, schema.GroupVersionKind(binding.GroupVersionKind)
 		cfg, ok := r.Config.Validation.Spec.Providers[key]
 

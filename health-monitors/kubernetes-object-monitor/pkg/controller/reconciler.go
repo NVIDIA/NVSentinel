@@ -334,13 +334,13 @@ func (r *ResourceReconciler) reconcilePolicy(
 		return r.handlePredicateCleared(ctx, p, obj, nodes)
 	}
 
+	if r.KeepInitialNode && len(nodes) != 0 {
+		return r.reassertPendingFault(ctx, p, obj, stateKey, nodes)
+	}
+
 	// Keep the source until the replacement write and annotation both succeed.
 	if r.pendingReplacement(stateKey, nodeName) {
 		return nil
-	}
-
-	if r.KeepInitialNode && len(nodes) != 0 {
-		return r.reassertPendingFault(ctx, p, obj, nodeName, nodes)
 	}
 
 	if err := r.ensureMatch(ctx, p, obj, nodeName, nodes); err != nil {
@@ -359,19 +359,27 @@ func (r *ResourceReconciler) reconcilePolicy(
 // A continuing database match cannot move to another node. Only reassert
 // the original fault if a clear on the same Node UID lost its reply.
 func (r *ResourceReconciler) reassertPendingFault(
-	ctx context.Context, p *config.Policy, obj *unstructured.Unstructured, name string, nodes map[string]annotations.Match,
+	ctx context.Context, p *config.Policy, obj *unstructured.Unstructured, key string, nodes map[string]annotations.Match,
 ) error {
-	current := nodes[name]
-	if len(nodes) != 1 || current.PendingOn != name {
+	if len(nodes) != 1 {
 		return nil
 	}
 
-	live, err := r.annotationMgr.SameTarget(ctx, current)
-	if err != nil || !live {
-		return err
+	// The association can change while the original node awaits a clear reply.
+	for name, current := range nodes {
+		if current.PendingOn != name || r.pendingReplacement(key, name) {
+			continue
+		}
+
+		live, err := r.annotationMgr.SameTarget(ctx, current)
+		if err != nil || !live {
+			return err
+		}
+
+		return r.reconcileMove(ctx, p, obj, current, nodes)
 	}
 
-	return r.reconcileMove(ctx, p, obj, current, nodes)
+	return nil
 }
 
 func (r *ResourceReconciler) ensureMatch(

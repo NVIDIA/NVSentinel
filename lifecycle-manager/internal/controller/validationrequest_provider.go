@@ -85,23 +85,6 @@ func (r *ValidationRequestReconciler) createTestGroupObject(ctx context.Context,
 	return nil
 }
 
-func (r *ValidationRequestReconciler) deleteTestGroupObject(ctx context.Context, group *v1alpha1.TestGroupStatus,
-	objectName string) error {
-	providerCfg := r.Config.Validation.Spec.Providers[group.Provider]
-
-	u := &unstructured.Unstructured{}
-	u.SetGroupVersionKind(providerGVK(providerCfg))
-	u.SetName(objectName)
-	u.SetNamespace(r.Namespace)
-
-	deleteOpt := client.PropagationPolicy(metav1.DeletePropagationForeground)
-	if err := r.Delete(ctx, u, deleteOpt); client.IgnoreNotFound(err) != nil {
-		return fmt.Errorf("delete provider resource %q: %w", objectName, err)
-	}
-
-	return nil
-}
-
 // Provider creation precedes the status update. A failed write can leave one unrecorded attempt
 // per group. The first such write also persists the groups, so a Pending request has no names yet.
 func (r *ValidationRequestReconciler) cancelProviders(ctx context.Context,
@@ -126,17 +109,16 @@ func (r *ValidationRequestReconciler) cancelProviders(ctx context.Context,
 			gvk, ok = providerGVK(cfg), configured
 		}
 
-		if !ok {
-			if vr.Status.Phase == v1alpha1.PhaseRunning {
-				return false, fmt.Errorf("cannot cancel running request %q: provider %q is not configured",
+		for _, name := range cancellationObjectNames(vr, group) {
+			if !ok {
+				if vr.Status.Phase == v1alpha1.PhaseSucceeded {
+					continue
+				}
+
+				return false, fmt.Errorf("cannot cancel request %q: provider %q is not configured",
 					vr.Name, group.Provider)
 			}
 
-			// A removed provider has no GVK. Leave terminal requests' objects to owner garbage collection.
-			continue
-		}
-
-		for _, name := range cancellationObjectNames(vr, group) {
 			gone, err := r.cancelProviderObject(ctx, vr, gvk, name)
 			if err != nil {
 				return false, err
@@ -315,7 +297,7 @@ func (r *ValidationRequestReconciler) ownedProviderObject(ctx context.Context, v
 			return nil, nil
 		}
 
-		return nil, fmt.Errorf("get provider resource %q during cancellation: %w", key.Name, err)
+		return nil, fmt.Errorf("get provider resource %q during cleanup: %w", key.Name, err)
 	}
 
 	if !metav1.IsControlledBy(obj, vr) {

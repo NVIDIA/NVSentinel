@@ -507,8 +507,8 @@ func (r *ValidationRequestReconciler) persistAndCleanup(ctx context.Context,
 	return r.cleanupFinishedTestGroupObjects(ctx, validationRequest)
 }
 
-// A foreground DELETE can succeed while the provider still runs. Keep the active claim, scheduling gate
-// and request finalizer until the last provider object disappears (ADR-049).
+// A foreground DELETE can succeed while the provider still runs. Keep the request finalizer
+// and any remaining node claims and scheduling gates until provider cleanup finishes (ADR-049).
 func (r *ValidationRequestReconciler) reconcileDelete(ctx context.Context,
 	validationRequest *v1alpha1.ValidationRequest) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(validationRequest, finalizerName) {
@@ -520,8 +520,9 @@ func (r *ValidationRequestReconciler) reconcileDelete(ctx context.Context,
 		return ctrl.Result{}, err
 	}
 
-	if pending && (validationRequest.Status.Phase == v1alpha1.PhaseRunning ||
-		validationRequest.Status.Phase == v1alpha1.PhasePending) {
+	// A timeout can leave a failed request in the validation session while its Job terminates.
+	// Only successful requests have already released their nodes.
+	if pending && validationRequest.Status.Phase != v1alpha1.PhaseSucceeded {
 		// The provider watch normally wakes us. Recheck if the deletion event was missed.
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
@@ -837,19 +838,14 @@ func (r *ValidationRequestReconciler) cleanupFinishedTestGroupObjects(ctx contex
 
 		// A provider removed from the configuration has no GVK to look the object up with. The ValidationRequest owns
 		// the object, so owner garbage collection removes it.
-		if _, ok := r.Config.Validation.Spec.Providers[group.Provider]; !ok {
+		cfg, ok := r.Config.Validation.Spec.Providers[group.Provider]
+		if !ok {
 			continue
 		}
 
-		deleted, err := r.checkTestGroupObjectDeleted(ctx, group, attempt.ObjectName)
-		if err != nil {
+		// The attempt name can now belong to another request. Only delete a resource we still own.
+		if _, err := r.cancelProviderObject(ctx, validationRequest, providerGVK(cfg), attempt.ObjectName); err != nil {
 			return err
-		}
-
-		if !deleted {
-			if err := r.deleteTestGroupObject(ctx, group, attempt.ObjectName); err != nil {
-				return err
-			}
 		}
 	}
 

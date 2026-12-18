@@ -137,6 +137,60 @@ func TestReconciler_DatabaseMode_ReassertsAfterLostClearOnlyOnSameUID(t *testing
 	}
 }
 
+func TestReconciler_DatabaseMode_RematchAfterLostClearKeepsOriginalNode(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		replace bool
+	}{
+		{name: "same original node"},
+		{name: "original name reused", replace: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policies := []config.Policy{defaultGPUJobFailedPolicy()}
+			s := setupTestWithCRD(t, policies, gpuJobCRD())
+			s.reconciler.KeepInitialNode = true
+			job, req := movingJob(t, s)
+
+			original := &v1.Node{}
+			require.NoError(t, s.k8sClient.Get(s.ctx, types.NamespacedName{Name: firstNode}, original))
+
+			job.Object["status"] = map[string]any{"state": "Pending"}
+			require.NoError(t, s.k8sClient.Status().Update(s.ctx, job))
+			s.publisher.failNode = firstNode
+			s.publisher.failure = errors.New("clear reply lost")
+			_, err := s.reconciler.Reconcile(s.ctx, req)
+			require.ErrorIs(t, err, s.publisher.failure)
+
+			// Restore the pending clear before the job matches again on the other node.
+			s = restartReconcilerWithCRD(t, s, policies, gpuJobCRD())
+			s.reconciler.KeepInitialNode = true
+			if tc.replace {
+				require.NoError(t, s.k8sClient.Delete(s.ctx, original))
+				createNode(t, s, firstNode, v1.ConditionTrue)
+			}
+
+			job.Object["status"] = map[string]any{"state": "Failed"}
+			require.NoError(t, s.k8sClient.Status().Update(s.ctx, job))
+			_, err = s.reconciler.Reconcile(s.ctx, req)
+			require.NoError(t, err)
+			if tc.replace {
+				require.Empty(t, s.publisher.publishedEvents)
+				return
+			}
+
+			require.Len(t, s.publisher.publishedEvents, 1)
+			event := s.publisher.publishedEvents[0]
+			require.False(t, event.isHealthy)
+			require.Equal(t, firstNode, event.nodeName)
+			require.Equal(t, string(original.UID), event.resourceInfo.TargetNodeUID)
+
+			_, err = s.reconciler.Reconcile(s.ctx, req)
+			require.NoError(t, err)
+			require.Len(t, s.publisher.publishedEvents, 1)
+		})
+	}
+}
+
 func TestReconciler_MatchedResourceMoves_RetriesBeforeClearingOldNode(t *testing.T) {
 	policies := []config.Policy{defaultGPUJobFailedPolicy()}
 	setup := setupTestWithCRD(t, policies, gpuJobCRD())

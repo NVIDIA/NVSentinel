@@ -21,6 +21,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -171,6 +172,123 @@ var _ = Describe("ValidationRequest provider cleanup", func() {
 		Entry("last request", false, false),
 		Entry("another request pending", true, false),
 		Entry("provider remapped while running", false, true),
+	)
+
+	It("leaves a same-name foreign provider object untouched during finished attempt cleanup", func() {
+		suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+		nodeName := "node-foreign-" + suffix
+		r, req := newValidationRequestTestSetup(ctx, "vr-foreign-"+suffix, validationRequestTestCase{
+			nodeNames: []string{nodeName},
+			spec:      v1alpha1.ValidationRequestSpec{Nodes: []v1alpha1.NodeSpec{{Name: nodeName}}},
+		})
+		vr := reconcileUntilPhase(ctx, r, req, v1alpha1.PhaseRunning, maxReconcileIterations)
+		name := vr.Status.TestGroups[0].Attempts[0].ObjectName
+		Expect(updateObjectStatus(ctx, name, testSuccessCondType)).To(Succeed())
+		reconcileUntilPhase(ctx, r, req, v1alpha1.PhaseSucceeded, maxReconcileIterations)
+
+		replacement := &unstructured.Unstructured{}
+		replacement.SetGroupVersionKind(testJobGVK)
+		replacement.SetNamespace(testNamespace)
+		replacement.SetName(name)
+		other := metav1.NewControllerRef(&vr, v1alpha1.GroupVersion.WithKind("ValidationRequest"))
+		other.UID = "other-request"
+		replacement.SetOwnerReferences([]metav1.OwnerReference{*other})
+		Expect(k8sClient.Create(ctx, replacement)).To(Succeed())
+		uid := replacement.GetUID()
+
+		_, err := r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(replacement), replacement)).To(Succeed())
+		Expect(replacement.GetUID()).To(Equal(uid))
+		Expect(replacement.GetDeletionTimestamp()).To(BeNil())
+	})
+
+	DescribeTable("retains the failed session while a timed-out Job is terminating", func(change string) {
+		// Use the API directly so the suite's simulated garbage collector leaves the Job terminating.
+		direct, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+		Expect(err).NotTo(HaveOccurred())
+		config := loadChartConfig()
+		spec := &config.Validation.Spec
+		fixture := defaultTestConfig().Validation.Spec
+		spec.ReadinessCriteria = fixture.ReadinessCriteria
+		const key = "k8s-job-provider"
+		provider := spec.Providers[key]
+		provider.Retries = 0
+		spec.Providers[key] = provider
+
+		// This second group cannot start on the same node before the Job fails.
+		spec.Tests["basic"] = fixture.Tests["basic"]
+		spec.Providers["test-provider"] = fixture.Providers["test-provider"]
+		spec.DefaultTests = append(spec.DefaultTests, "basic")
+
+		suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+		nodeName := "node-timeout-" + suffix
+		r, req := newValidationRequestTestSetup(ctx, "vr-timeout-"+suffix, validationRequestTestCase{
+			client: direct, config: config, nodeNames: []string{nodeName},
+			spec: v1alpha1.ValidationRequestSpec{Nodes: []v1alpha1.NodeSpec{{Name: nodeName}}},
+		})
+		Expect(cordonNode(ctx, nodeName)).To(Succeed())
+		vr := reconcileUntilPhase(ctx, r, req, v1alpha1.PhaseRunning, maxReconcileIterations)
+		start := metav1.NewTime(time.Now().Add(-time.Duration(provider.TimeoutSeconds+1) * time.Second))
+		vr.Status.TestGroups[0].Attempts[0].StartTime = &start
+		Expect(direct.Status().Update(ctx, &vr)).To(Succeed())
+		vr = reconcileUntilPhase(ctx, r, req, v1alpha1.PhaseFailed, maxReconcileIterations)
+		Expect(vr.Status.TestGroups[1].Attempts).To(BeEmpty())
+		delete(spec.Providers, "test-provider")
+		attempt := vr.Status.TestGroups[0].Attempts[0]
+		Expect(attempt.FailureReason).To(Equal(v1alpha1.FailureReasonTestTimeout))
+
+		var job batchv1.Job
+		jobKey := client.ObjectKey{Namespace: testNamespace, Name: attempt.ObjectName}
+		Expect(direct.Get(ctx, jobKey, &job)).To(Succeed())
+		Expect(job.DeletionTimestamp).NotTo(BeNil())
+		Expect(job.Finalizers).To(ContainElement(metav1.FinalizerDeleteDependents))
+		if change == "legacy" {
+			delete(vr.Annotations, v1alpha1.ValidationProvidersAnnotation)
+			Expect(direct.Update(ctx, &vr)).To(Succeed())
+		}
+
+		switch change {
+		case "removed", "legacy":
+			delete(spec.Providers, key)
+		case "remapped":
+			spec.Providers["original"] = provider
+			spec.Providers[key] = fixture.Providers["test-provider"]
+		}
+		_, err = r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred(), "a terminal request can tolerate a provider configuration change")
+		Expect(direct.Delete(ctx, &vr)).To(Succeed())
+
+		if change == "removed" || change == "legacy" {
+			_, err = r.Reconcile(ctx, req)
+			Expect(err).To(MatchError(ContainSubstring(key)))
+			Expect(getNode(ctx, nodeName).Spec.Unschedulable).To(BeTrue())
+			Expect(direct.Get(ctx, req.NamespacedName, &vr)).To(Succeed())
+			Expect(vr.Finalizers).To(ContainElement(finalizerName))
+			spec.Providers[key] = provider
+		}
+
+		result, err := r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(getNode(ctx, nodeName).Spec.Unschedulable).To(BeTrue())
+		Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+		vr = reconcileForIterations(ctx, r, req, 2)
+		Expect(vr.Finalizers).To(ContainElement(finalizerName))
+		checkNodeValidationState(ctx, req.Name, []string{nodeName}, v1alpha1.PhaseFailed)
+
+		job.Finalizers = nil
+		Expect(direct.Update(ctx, &job)).To(Succeed())
+		Expect(apierrors.IsNotFound(direct.Get(ctx, jobKey, &job))).To(BeTrue())
+		_, err = r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apierrors.IsNotFound(direct.Get(ctx, req.NamespacedName, &vr))).To(BeTrue())
+		Expect(getNode(ctx, nodeName).Spec.Unschedulable).To(BeFalse())
+		checkNodeValidationState(ctx, req.Name, []string{nodeName}, v1alpha1.PhaseSucceeded)
+	},
+		Entry("with unchanged Job configuration", "unchanged"),
+		Entry("with its Job type now under a different provider key", "remapped"),
+		Entry("until its Job provider is restored", "removed"),
+		Entry("until its Job provider is restored on a legacy request", "legacy"),
 	)
 
 	It("cancellation preserves a same-name replacement owned by another request UID", func() {

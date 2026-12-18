@@ -23,6 +23,40 @@ set:
   global.platformConnectorAuth.enabled: false
   global.datastore.provider: kubernetes
 tests:
+  - it: stops the previous monitor before a replacement loads recovery records
+    template: templates/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 1
+      - equal:
+          path: spec.strategy
+          value:
+            type: Recreate
+
+  - it: allows the operator to pause the monitor
+    template: templates/deployment.yaml
+    set:
+      replicaCount: 0
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 0
+
+  - it: rejects concurrent writers of the recovery records
+    template: templates/deployment.yaml
+    set:
+      replicaCount: 2
+    asserts: &invalidReplicas
+      - failedTemplate:
+          errorPattern: replicaCount must be 0 or 1 in Kubernetes mode
+
+  - it: rejects a fractional replica count without rounding it down
+    template: templates/deployment.yaml
+    set:
+      replicaCount: 1.5
+    asserts: *invalidReplicas
+
   - it: leaves recovery data to the monitor
     template: templates/recovery.yaml
     asserts:
@@ -101,7 +135,15 @@ tests:
   - it: omits recovery resources and settings for MongoDB
     set:
       global.datastore.provider: mongodb
+      replicaCount: 2
     asserts: &database
+      - equal:
+          path: spec.replicas
+          value: 2
+        template: templates/deployment.yaml
+      - notExists:
+          path: spec.strategy
+        template: templates/deployment.yaml
       - hasDocuments:
           count: 0
         template: templates/recovery.yaml
@@ -121,4 +163,5 @@ tests:
   - it: omits recovery resources and settings for PostgreSQL
     set:
       global.datastore.provider: postgresql
+      replicaCount: 2
     asserts: *database
