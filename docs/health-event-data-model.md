@@ -80,7 +80,7 @@ If you build a custom health monitor, use the table below. It shows what happens
 | 8 | `recommendedAction` | `RecommendedAction` | Enum that specifies the remediation to do. See [RecommendedAction Enum](#recommendedaction-enum). | Defaults to `NONE`. NVSentinel stores the event but does not create a maintenance CR. |
 | 9 | `errorCode` | `repeated string` | Machine-readable error identifiers, for example `["XID_48", "XID_79"]`. CEL rules and alerting use them. | CEL rules that match on `errorCode` do not fire. Alerting integrations lose granularity. |
 | 10 | `entitiesImpacted` | `repeated Entity` | The specific hardware entities that the fault affects. See [Entity](#entity-impacted-resources). | GPU Reset cannot target a specific GPU. It uses a node-level action instead, or it skips the reset. |
-| 11 | `metadata` | `map<string, string>` | Arbitrary key-value pairs. Monitors attach diagnostic context (driver version, PCI address, XID details). NVSentinel propagates the metadata to the CloudEvents export. Three keys, `forcePublish`, `detailEntities` and `keepMetadata`, have a meaning in Kubernetes mode. See [Metadata Keys](#metadata-keys). | Exported events have no diagnostic context. Debugging requires correlation with the monitor logs. |
+| 11 | `metadata` | `map<string, string>` | Arbitrary key-value pairs. Monitors attach diagnostic context (driver version, PCI address, XID details). NVSentinel propagates the metadata to the CloudEvents export. Four keys, `forcePublish`, `detailEntities`, `keepMetadata` and `targetNodeUID`, have a meaning in Kubernetes mode. See [Metadata Keys](#metadata-keys). | Exported events have no diagnostic context. Debugging requires correlation with the monitor logs. |
 | 12 | `generatedTimestamp` | `Timestamp` | When the monitor detected the fault. NVSentinel uses it for deduplication windows and metric duration calculations. | Deduplication window anchoring and remediation-duration metrics become inaccurate. |
 | 13 | `nodeName` | `string` | Name of the Kubernetes node where the monitor detected the fault. It is the primary routing key for all downstream modules. | **Required** for an allowlisted cross-node publisher: the platform connector rejects its event without a node name (`missing_node_name`). For a node-local publisher, the platform connector sets this field to the node of the publisher. These rules apply when `global.platformConnectorAuth.enabled` is `true` (the default). |
 | 14 | `quarantineOverrides` | `BehaviourOverrides` | Per-event override for quarantine behavior. See [BehaviourOverrides](#behaviouroverrides). | No override — CEL rules evaluate normally. |
@@ -94,13 +94,14 @@ If you build a custom health monitor, use the table below. It shows what happens
 
 ## Metadata Keys
 
-A health monitor can set three optional metadata keys on a health event that needs other treatment in [Kubernetes mode](kubernetes-mode.md). A key that lists items separates them with commas. With a datastore, no component acts on these keys, and the datastore stores them with the other metadata.
+A health monitor can set four optional metadata keys on a health event that needs other treatment in [Kubernetes mode](kubernetes-mode.md). A key that lists items separates them with commas. A datastore saves these keys with the other metadata. The deduplication check distinguishes different values of `targetNodeUID`.
 
 | Key | Effect in Kubernetes mode | Shipped components that set it |
 |-----|---------------------------|--------------------------------|
 | `forcePublish` | The value `"true"` makes the platform connector write this repeat of an open fault. It does this one time for each fault on each connection of the monitor. A later repeat with the key writes nothing, but the platform connector first checks that a Node with the same name has not replaced the Node of the object. | gpu-health-monitor, on each unhealthy health event. nvhv-health-monitor, on each unhealthy DCGM health event. nic-health-monitor, on each fault that it reports again after the Node object was recreated |
 | `detailEntities` | Lists the entity types that are not part of the identity of the fault. | syslog-health-monitor, on SXID, XID 13 and XID 74 health events. nvhv-health-monitor, on XID 13 health events |
 | `keepMetadata` | Lists the metadata keys that the platform connector stores with the fault. A change of only these values does not change the fault. | lifecycle-manager, with `maintenanceRequestName` |
+| `targetNodeUID` | platform-connectors checks the UID of the live Node before it applies a fault or a clear. A different UID fails the request. | kubernetes-object-monitor, for changes of node association and recovery |
 
 See [Fault Identity and the Clear Rule](kubernetes-mode.md#fault-identity-and-the-clear-rule) for the identity of a fault and the clear rule.
 

@@ -72,6 +72,7 @@ type Connectors struct {
 	k8s    kubernetes.Settings
 	sink   *grpcsink.GRPCSinkConnector
 	queues []*ringbuffer.RingBuffer
+	limits ringbuffer.Limits
 	// stopCh, on the queued path, ends the Kubernetes connector's loop and
 	// the retries of the batch it is on. Shutdown closes it, once, when the
 	// loops are stopped: at the drain timeout, or after they have returned.
@@ -100,8 +101,8 @@ type queueLoop struct {
 // queueDrainTimeout bounds the wait at shutdown for the queue loops to process
 // the batches their queues still hold, which were acknowledged when they were
 // queued. Counting from SIGTERM on the node-local DaemonSet, requests in flight
-// take up to 10 s and this wait ends by 20 s, so the queued events are safe by
-// then. Loops still running then are stopped and get up to queueStopTimeout to
+// take up to 10 s and this wait ends by 20 s, so a slow or failed write can
+// still leave queued events at risk. Loops still running then are stopped and get up to queueStopTimeout to
 // return, and the datastore disconnect, the metrics server and the trace
 // exporter take up to 5 s each after that, 40 s in all, which the pod's
 // termination grace period has to cover.
@@ -217,7 +218,7 @@ func (c *Connectors) addNodeHealth(ctx context.Context, raw map[string]any) erro
 		return fmt.Errorf("kubernetes store connector settings: %w", err)
 	}
 
-	queue := c.queue(ctx, "nodeHealth")
+	queue := c.kubernetesQueue(ctx, "nodeHealth")
 
 	connector, err := nodehealth.Initialize(ctx, queue, c.opts.KubeconfigPath, c.k8s.QPS, c.k8s.Burst,
 		copyIdleTime, int(maxRetries), retryWindow)
@@ -236,12 +237,16 @@ func (c *Connectors) addKubernetes(ctx context.Context, raw map[string]any) erro
 		return nil
 	}
 
-	queue := c.queue(ctx, "kubernetes")
+	queue := c.kubernetesQueue(ctx, "kubernetes")
 
 	connector, _, err := kubernetes.InitializeK8sConnector(
 		ctx, queue, c.k8s.QPS, c.k8s.Burst, c.stopCh, c.k8s.K8sConnectorConfig, c.opts.KubeconfigPath)
 	if err != nil {
 		return fmt.Errorf("failed to initialize Kubernetes connector: %w", err)
+	}
+
+	if c.BeforeDedup != nil {
+		connector.EnableTargetUIDGuard()
 	}
 
 	c.add(ctx, queue, "kubernetes", connector, true)
@@ -298,6 +303,20 @@ func (c *Connectors) addProm(ctx context.Context, raw map[string]any) {
 	// Counting cannot fail, so there is nothing to bound: health_events_total
 	// counts every batch the handler accepted, in both roles.
 	c.add(ctx, queue, "prom", prom.InitializePromConnector(queue), false)
+}
+
+// kubernetesQueue bounds the backlog of both NodeHealth and Node condition writes
+// in Kubernetes mode. Allow one client burst, at most two seconds of sustained QPS.
+// A normal single-node update takes several API calls. Leave the rest of the ten
+// second drain window for those calls. An outage can still outlast the window.
+func (c *Connectors) kubernetesQueue(ctx context.Context, name string) *ringbuffer.RingBuffer {
+	queue := c.queue(ctx, name)
+	if queue != nil && (name == "nodeHealth" || c.BeforeDedup != nil) {
+		capacity := max(1, min(c.k8s.Burst, int(2*c.k8s.QPS)))
+		c.limits.Add(queue, capacity)
+	}
+
+	return queue
 }
 
 // queue returns a new ring buffer on the queued path, nil otherwise.
