@@ -24,6 +24,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -40,56 +41,99 @@ type Match struct {
 
 type pendingMoves map[string]map[string]types.UID
 
+// Decode each target independently. Startup keeps valid entries alongside the
+// error. A writer must never persist that partial view over the original.
 func parseMoves(raw string) (pendingMoves, error) {
 	moves := pendingMoves{}
-	if raw != "" {
-		if err := json.Unmarshal([]byte(raw), &moves); err != nil || moves == nil {
-			return nil, errors.New("invalid pending policy matches")
+	if raw == "" {
+		return moves, nil
+	}
+
+	var entries map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &entries); err != nil || entries == nil {
+		return nil, errors.New("invalid pending policy matches")
+	}
+
+	var invalid error
+
+	for key, data := range entries {
+		if err := moves.loadTargets(key, data); err != nil {
+			invalid = err
 		}
 	}
 
-	return moves, nil
+	return moves, invalid
 }
 
-func loadNodeMatches(node *metav1.PartialObjectMetadata, matches map[string][]Match) error {
+func (moves pendingMoves) loadTargets(key string, data json.RawMessage) error {
+	var targets map[string]json.RawMessage
+	if key == "" || json.Unmarshal(data, &targets) != nil || len(targets) == 0 {
+		return errors.New("invalid pending policy matches")
+	}
+
+	var invalid error
+
+	for target, encoded := range targets {
+		var uid types.UID
+		if len(validation.IsDNS1123Subdomain(target)) > 0 || json.Unmarshal(encoded, &uid) != nil || uid == "" {
+			invalid = errors.New("invalid pending policy target")
+
+			continue
+		}
+
+		moves.update(key, Match{Name: target, UID: uid}, true)
+	}
+
+	return invalid
+}
+
+func loadNodeMatches(node *metav1.PartialObjectMetadata, matches map[string][]Match) {
 	saved, err := parseMatches(node.Annotations[AnnotationKey])
 	if err != nil {
-		slog.Warn("Failed to load matches from node", "node", node.Name, "error", err)
+		slog.Warn("Invalid policy match annotation", "node", node.Name, "key", AnnotationKey)
 	}
 
 	for key, target := range saved {
-		if target == node.Name {
+		if key != "" && target == node.Name {
 			matches[key] = append(matches[key], Match{Name: target, UID: node.UID})
 		}
 	}
 
-	moves, err := parseMoves(node.Annotations[PendingKey])
-	if err != nil {
-		return fmt.Errorf("read pending moves on %s: %w", node.Name, err)
-	}
-
-	for key, targets := range moves {
-		for target, uid := range targets {
-			if target == "" || uid == "" {
-				return fmt.Errorf("invalid pending target on %s", node.Name)
-			}
-
-			matches[key] = append(matches[key], Match{Name: target, UID: uid, PendingOn: node.Name})
-		}
-	}
-
-	return nil
+	loadPendingMatches(node.Name, node.Annotations[PendingKey], matches)
 }
 
-// PrepareMove records the intent on the destination. If its annotation budget
-// is exhausted, the old node can still retain the obligation to clear it.
+func loadPendingMatches(owner, raw string, matches map[string][]Match) {
+	moves, err := parseMoves(raw)
+	if err != nil {
+		slog.Warn("Invalid policy match annotation", "node", owner, "key", PendingKey)
+	}
+
+	moves.restore(owner, matches)
+}
+
+func (moves pendingMoves) restore(owner string, matches map[string][]Match) {
+	for key, targets := range moves {
+		for target, uid := range targets {
+			matches[key] = append(matches[key], Match{Name: target, UID: uid, PendingOn: owner})
+		}
+	}
+}
+
+// PrepareMove records the intent on the destination. The recovery ConfigMap
+// survives deletion of the source when the destination has no annotation space.
 func (m *Manager) PrepareMove(
 	ctx context.Context, key string, target Match, nodes map[string]Match,
 ) (Match, error) {
 	target.PendingOn = target.Name
 
 	err := m.updateMove(ctx, key, target, target.UID, true)
-	if apierrors.IsInvalid(err) {
+	if m.recovery.Name != "" && annotationLimit(err) {
+		target.PendingOn = recoveryOwner
+		return target, m.updateRecovery(ctx, key, target, true)
+	}
+
+	// Preserve the previous path for installations without the chart's ConfigMap.
+	if m.recovery.Name == "" && apierrors.IsInvalid(err) {
 		for _, source := range nodes {
 			if source.Name != target.Name && source.PendingOn == "" {
 				target.PendingOn = source.Name
@@ -106,6 +150,10 @@ func (m *Manager) PrepareMove(
 func (m *Manager) FinishMove(ctx context.Context, key string, target Match) error {
 	if target.PendingOn == "" {
 		return nil
+	}
+
+	if target.PendingOn == recoveryOwner {
+		return m.updateRecovery(ctx, key, target, false)
 	}
 
 	err := m.updateMove(ctx, key, target, "", false)
@@ -151,7 +199,7 @@ func (m *Manager) updateMove(ctx context.Context, key string, target Match, owne
 			node.Annotations[PendingKey] = string(raw)
 		}
 
-		return m.client.Update(ctx, node, &client.UpdateOptions{FieldManager: "kubernetes-object-monitor"})
+		return m.client.Update(ctx, node, &client.UpdateOptions{FieldManager: monitorFieldManager})
 	})
 }
 

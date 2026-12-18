@@ -30,7 +30,8 @@ import (
 )
 
 const (
-	AnnotationKey = "nvsentinel.nvidia.com/k8s-object-monitor-policy-matches"
+	monitorFieldManager = "kubernetes-object-monitor"
+	AnnotationKey       = "nvsentinel.nvidia.com/k8s-object-monitor-policy-matches"
 
 	// loadPageSize is the number of nodes in each page of the startup load.
 	loadPageSize = 500
@@ -42,8 +43,9 @@ type PolicyMatchState map[string]string
 var ErrTargetChanged = errors.New("target node changed")
 
 type Manager struct {
-	client client.Client
-	live   client.Reader
+	client   client.Client
+	live     client.Reader
+	recovery client.ObjectKey
 }
 
 func NewManager(c client.Client) *Manager {
@@ -57,6 +59,19 @@ func NewManagerWithReader(c client.Client, live client.Reader) *Manager {
 
 // LiveTarget returns the node that can receive a replacement match.
 func (m *Manager) LiveTarget(ctx context.Context, nodeName string) (*v1.Node, error) {
+	node, err := m.liveNode(ctx, nodeName)
+	if err != nil {
+		return nil, err
+	}
+
+	if _, err := checkedMatches(node); err != nil {
+		return nil, err
+	}
+
+	return node, nil
+}
+
+func (m *Manager) liveNode(ctx context.Context, nodeName string) (*v1.Node, error) {
 	node := &v1.Node{}
 	if err := m.live.Get(ctx, client.ObjectKey{Name: nodeName}, node); err != nil {
 		return nil, fmt.Errorf("read target node %s: %w", nodeName, err)
@@ -162,15 +177,15 @@ func (m *Manager) LoadMatchesByResource(ctx context.Context, reader client.Reade
 		}
 
 		for i := range nodeList.Items {
-			node := &nodeList.Items[i]
-
-			if err := loadNodeMatches(node, allMatches); err != nil {
-				return nil, err
-			}
+			loadNodeMatches(&nodeList.Items[i], allMatches)
 		}
 
 		continueToken = nodeList.GetContinue()
 		if continueToken == "" {
+			if err := m.loadRecovery(ctx, allMatches); err != nil {
+				return nil, err
+			}
+
 			return allMatches, nil
 		}
 	}
@@ -182,8 +197,29 @@ func parseMatches(annotationStr string) (PolicyMatchState, error) {
 	}
 
 	var state PolicyMatchState
-	if err := json.Unmarshal([]byte(annotationStr), &state); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal annotation: %w", err)
+	if err := json.Unmarshal([]byte(annotationStr), &state); err != nil || state == nil {
+		return state, errors.New("invalid policy matches")
+	}
+
+	for key, name := range state {
+		if key == "" || name == "" {
+			return state, errors.New("invalid policy match")
+		}
+	}
+
+	return state, nil
+}
+
+// A damaged marker can hide an unconfirmed report or clear. Recheck the live
+// annotations before relying on a restored match or writing either annotation.
+func checkedMatches(node *v1.Node) (PolicyMatchState, error) {
+	state, err := parseMatches(node.Annotations[AnnotationKey])
+	if err != nil {
+		return nil, fmt.Errorf("node %s has invalid annotation %s", node.Name, AnnotationKey)
+	}
+
+	if _, err := parseMoves(node.Annotations[PendingKey]); err != nil {
+		return nil, fmt.Errorf("node %s has invalid annotation %s", node.Name, PendingKey)
 	}
 
 	return state, nil
@@ -191,7 +227,7 @@ func parseMatches(annotationStr string) (PolicyMatchState, error) {
 
 func (m *Manager) nodeForUpdate(ctx context.Context, nodeName string, uid types.UID) (*v1.Node, error) {
 	if uid != "" {
-		node, err := m.LiveTarget(ctx, nodeName)
+		node, err := m.liveNode(ctx, nodeName)
 		if err != nil {
 			return nil, err
 		}
@@ -232,11 +268,9 @@ func (m *Manager) updateAnnotation(ctx context.Context,
 			node.Annotations = make(map[string]string)
 		}
 
-		state := make(PolicyMatchState)
-		if existingAnnotation := node.Annotations[AnnotationKey]; existingAnnotation != "" {
-			if err := json.Unmarshal([]byte(existingAnnotation), &state); err != nil {
-				slog.Warn("Failed to parse existing annotation, starting fresh", "node", nodeName, "error", err)
-			}
+		state, err := checkedMatches(node)
+		if err != nil {
+			return err
 		}
 
 		updatedState, changed := updateFn(state)
@@ -256,7 +290,7 @@ func (m *Manager) updateAnnotation(ctx context.Context,
 		}
 
 		return m.client.Update(ctx, node, &client.UpdateOptions{
-			FieldManager: "kubernetes-object-monitor",
+			FieldManager: monitorFieldManager,
 		})
 	})
 }

@@ -262,16 +262,39 @@ func (r *ResourceReconciler) cleanupDeletedResource(ctx context.Context, req ctr
 
 		stateKey := r.getStateKey(&p, obj)
 		if r.gvk.Group == "" && r.gvk.Kind == "Node" {
-			// The deleted node cannot receive a healthy event or an annotation update.
-			r.forgetMatch(stateKey, req.Name)
+			// A ConfigMap intent outlives the Node. Remove it before forgetting the UID.
+			if err := r.forgetDeletedNode(ctx, stateKey, req.Name); err != nil {
+				retryErr = errors.Join(retryErr, err)
+
+				continue
+			}
 		}
 
 		retryErr = errors.Join(retryErr, r.retryAnnotations(ctx, stateKey))
-		err := r.releaseMatches(ctx, &p, obj, r.matchedNodes(stateKey))
+		err := r.releaseMatches(ctx, &p, obj, r.matchedNodes(stateKey), "")
 		retryErr = errors.Join(retryErr, err)
 	}
 
 	return retryErr
+}
+
+func (r *ResourceReconciler) forgetDeletedNode(ctx context.Context, key, name string) error {
+	r.matchStatesMu.RLock()
+	node := r.matchStates[key][name]
+
+	if node.PendingOn == "" {
+		node = r.pendingAnnotations[key][name].target
+	}
+
+	r.matchStatesMu.RUnlock()
+
+	if err := r.annotationMgr.FinishMove(ctx, key, node); err != nil {
+		return err
+	}
+
+	r.forgetMatch(key, name)
+
+	return nil
 }
 
 func (r *ResourceReconciler) resourceInfo(obj *unstructured.Unstructured) *config.ResourceInfo {
@@ -323,7 +346,7 @@ func (r *ResourceReconciler) reconcilePolicy(
 
 	delete(nodes, nodeName)
 
-	return r.releaseMatches(ctx, p, obj, nodes)
+	return r.releaseMatches(ctx, p, obj, nodes, nodeName)
 }
 
 func (r *ResourceReconciler) ensureMatch(
@@ -339,11 +362,9 @@ func (r *ResourceReconciler) ensureMatch(
 	info := r.resourceInfo(obj)
 
 	target := annotations.Match{Name: name, UID: obj.GetUID()}
-	if r.isTargetNode(obj, name) {
-		// The predicate was evaluated on this exact object. Never substitute
-		// a fresh Node's UID into a report derived from a stale informer.
-		info.TargetNodeUID = string(obj.GetUID())
-	} else {
+	// A Node predicate belongs to the object that the informer observed.
+	// For an association, bind even the first report to the live Node.
+	if !r.isTargetNode(obj, name) {
 		live, err := r.annotationMgr.LiveTarget(ctx, name)
 		if err != nil {
 			return err
@@ -352,7 +373,8 @@ func (r *ResourceReconciler) ensureMatch(
 		target.UID = live.UID
 	}
 
-	if len(nodes) == 0 {
+	if len(nodes) == 0 && !r.annotationMgr.RecoveryEnabled() {
+		info.TargetNodeUID = string(target.UID)
 		return r.handleUnhealthyTransition(ctx, p, target, key, info)
 	}
 
@@ -424,7 +446,7 @@ func (r *ResourceReconciler) handlePredicateCleared(
 		return nil
 	}
 
-	return r.releaseMatches(ctx, p, obj, nodes)
+	return r.releaseMatches(ctx, p, obj, nodes, "")
 }
 
 func (r *ResourceReconciler) releaseMatches(
@@ -432,11 +454,26 @@ func (r *ResourceReconciler) releaseMatches(
 	p *config.Policy,
 	obj *unstructured.Unstructured,
 	nodes map[string]annotations.Match,
+	replacement string,
 ) error {
+	if len(nodes) == 0 {
+		return nil
+	}
+
+	key := r.getStateKey(p, obj)
+
+	var guard annotations.Match
+	if replacement != "" {
+		guard = r.matchedNodes(key)[replacement]
+		if guard.UID == "" || guard.PendingOn != "" {
+			return fmt.Errorf("unconfirmed replacement %s: %w", replacement, annotations.ErrTargetChanged)
+		}
+	}
+
 	var retryErr error
 
 	for _, node := range nodes {
-		err := r.handleHealthyTransition(ctx, p, node, r.getStateKey(p, obj), r.resourceInfo(obj))
+		err := r.handleHealthyTransition(ctx, p, node, guard, key, r.resourceInfo(obj))
 		retryErr = errors.Join(retryErr, err)
 	}
 
@@ -477,7 +514,7 @@ func rejectedForGood(err error, p *config.Policy, nodeName, kind string) bool {
 }
 
 func (r *ResourceReconciler) handleHealthyTransition(
-	ctx context.Context, p *config.Policy, node annotations.Match, key string, info *config.ResourceInfo,
+	ctx context.Context, p *config.Policy, node, guard annotations.Match, key string, info *config.ResourceInfo,
 ) error {
 	if node.UID != "" {
 		prepared, err := r.prepareClear(ctx, key, node)
@@ -487,6 +524,19 @@ func (r *ResourceReconciler) handleHealthyTransition(
 
 		node = prepared
 		info.TargetNodeUID = string(node.UID)
+	}
+
+	// Preparing a clear can involve several API writes. Recheck the destination
+	// after those writes, immediately before each source recovery.
+	if guard.Name != "" {
+		live, err := r.annotationMgr.SameTarget(ctx, guard)
+		if err != nil {
+			return fmt.Errorf("verify replacement: %w", err)
+		}
+
+		if !live {
+			return fmt.Errorf("replacement %s: %w", guard.Name, annotations.ErrTargetChanged)
+		}
 	}
 
 	if err := r.publisher.PublishHealthEvent(ctx, p, node.Name, true, info); err != nil {
@@ -520,18 +570,21 @@ func (r *ResourceReconciler) prepareClear(
 		return annotations.Match{}, nil
 	}
 
-	if node.PendingOn != "" {
-		return node, nil
+	if node.PendingOn == "" {
+		node, err = r.annotationMgr.PrepareMove(ctx, key, node, r.matchedNodes(key))
+		if err != nil {
+			return annotations.Match{}, fmt.Errorf("record recovery on %s: %w", node.Name, err)
+		}
 	}
 
-	prepared, err := r.annotationMgr.PrepareMove(ctx, key, node, r.matchedNodes(key))
-	if err != nil {
-		return annotations.Match{}, fmt.Errorf("record recovery on %s: %w", node.Name, err)
-	}
+	// The durable intent now supersedes any failed annotation add. Its retry
+	// must not confirm a fault after a clear whose reply was lost.
+	r.matchStatesMu.Lock()
+	r.clearPendingLocked(key, node.Name)
+	r.matchStates[key][node.Name] = node
+	r.matchStatesMu.Unlock()
 
-	r.rememberMatch(key, prepared)
-
-	return prepared, nil
+	return node, nil
 }
 
 func (r *ResourceReconciler) pendingReplacement(key, name string) bool {

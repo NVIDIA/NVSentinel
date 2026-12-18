@@ -166,7 +166,11 @@ func (p *PlatformConnectorServer) PublishNodeHealthV1(ctx context.Context, he *p
 		return nil, status.Error(codes.FailedPrecondition, "NodeHealth storage is disabled")
 	}
 
-	if len(he.GetEvents()) != 1 || he.GetEvents()[0].GetMetadata()[model.MetadataTargetNodeUID] == "" {
+	if len(he.GetEvents()) != 1 {
+		return nil, status.Error(codes.InvalidArgument, "expected one event with a target Node UID")
+	}
+
+	if _, marked := he.GetEvents()[0].GetMetadata()[model.MetadataTargetNodeUID]; !marked {
 		return nil, status.Error(codes.InvalidArgument, "expected one event with a target Node UID")
 	}
 
@@ -212,12 +216,21 @@ func (p *PlatformConnectorServer) handle(ctx context.Context, he *pb.HealthEvent
 		return outcomeRejected, err
 	}
 
-	ctx, err := p.Limits.Reserve(ctx)
+	intents, err := p.nodeHealthIntents(he.GetEvents())
+	if err != nil {
+		return outcomeRejected, err
+	}
+
+	ctx, err = p.Limits.Reserve(ctx)
 	if err != nil {
 		return outcomeFailed, batchFailure(ctx, err, eventCount)
 	}
 
-	beforeDedup, err := p.runPipeline(ctx, he)
+	beforeDedup, err := p.transform(ctx, he)
+	if err == nil && len(intents) != 0 {
+		beforeDedup, err = checkNodeHealthIntents(intents, he, beforeDedup)
+	}
+
 	if err != nil {
 		p.Limits.Release()
 
@@ -262,21 +275,23 @@ func (intent nodeHealthIntent) matches(event *pb.HealthEvent) bool {
 		event.GetIsHealthy() == intent.healthy
 }
 
-func (p *PlatformConnectorServer) runPipeline(ctx context.Context, he *pb.HealthEvents) (*pb.HealthEvents, error) {
+// Validate the original request before taking queue slots. A transformer can later
+// exclude an eligible report, but that failure must remain retryable.
+func (p *PlatformConnectorServer) nodeHealthIntents(events []*pb.HealthEvent) ([]nodeHealthIntent, error) {
 	if p.BeforeDedup == nil {
-		return p.transform(ctx, he)
+		return nil, nil
 	}
 
 	var intents []nodeHealthIntent
 
-	for i, event := range he.GetEvents() {
+	for i, event := range events {
 		uid, guarded := event.GetMetadata()[model.MetadataTargetNodeUID]
 		if !guarded {
 			continue
 		}
 
 		if uid == "" || event.GetProcessingStrategy() != pb.ProcessingStrategy_EXECUTE_REMEDIATION {
-			return nil, errors.New("expected a target Node UID and EXECUTE_REMEDIATION")
+			return nil, status.Error(codes.InvalidArgument, "expected a target Node UID and EXECUTE_REMEDIATION")
 		}
 
 		intents = append(intents, nodeHealthIntent{
@@ -285,12 +300,7 @@ func (p *PlatformConnectorServer) runPipeline(ctx context.Context, he *pb.Health
 		})
 	}
 
-	stored, err := p.transform(ctx, he)
-	if err != nil || len(intents) == 0 {
-		return stored, err
-	}
-
-	return checkNodeHealthIntents(intents, he, stored)
+	return intents, nil
 }
 
 func checkNodeHealthIntents(intents []nodeHealthIntent, outgoing, stored *pb.HealthEvents) (*pb.HealthEvents, error) {

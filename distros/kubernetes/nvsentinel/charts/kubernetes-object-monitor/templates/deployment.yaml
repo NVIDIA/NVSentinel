@@ -96,6 +96,10 @@ spec:
             {{- if eq (((.Values.global).datastore).provider | default "") "kubernetes" }}
             - name: DATASTORE_PROVIDER
               value: "kubernetes"
+            - name: KOM_RECOVERY_NAMESPACE
+              value: {{ .Release.Namespace | quote }}
+            - name: KOM_RECOVERY_CONFIGMAP
+              value: {{ include "kubernetes-object-monitor.recoveryName" . | quote }}
             {{- end }}
             - name: LOG_LEVEL
               value: "{{ .Values.logLevel }}"

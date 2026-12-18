@@ -103,7 +103,7 @@ var _ = Describe("ValidationRequest provider cleanup", func() {
 		Entry("terminal request with deletion failure", true, false),
 	)
 
-	DescribeTable("cancellation waits for foreground cleanup before releasing the node", func(queued bool) {
+	DescribeTable("cancellation waits for foreground cleanup before releasing the node", func(queued, remap bool) {
 		// Unlike the suite client, this client leaves the foreground finalizer for the test to release.
 		direct, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
 		Expect(err).NotTo(HaveOccurred())
@@ -127,6 +127,10 @@ var _ = Describe("ValidationRequest provider cleanup", func() {
 			Expect(reconcileForIterations(ctx, r, next, 2).Status.Phase).To(Equal(v1alpha1.PhasePending))
 		}
 
+		if remap {
+			config.Validation.Spec.Providers["original"] = config.Validation.Spec.Providers["test-provider"]
+			remapProvider(config.Validation, "test-provider")
+		}
 		Expect(direct.Delete(ctx, &vr)).To(Succeed())
 		result, err := r.Reconcile(ctx, req)
 		Expect(err).NotTo(HaveOccurred())
@@ -164,8 +168,9 @@ var _ = Describe("ValidationRequest provider cleanup", func() {
 			checkNodeValidationState(ctx, req.Name, []string{nodeName}, v1alpha1.PhaseSucceeded)
 		}
 	},
-		Entry("last request", false),
-		Entry("another request pending", true),
+		Entry("last request", false, false),
+		Entry("another request pending", true, false),
+		Entry("provider remapped while running", false, true),
 	)
 
 	It("cancellation preserves a same-name replacement owned by another request UID", func() {
@@ -215,6 +220,79 @@ var _ = Describe("ValidationRequest provider cleanup", func() {
 		Expect(replacement.GetDeletionTimestamp()).To(BeNil())
 	})
 
+	It("refuses to create a provider that the configured GVK cannot find", func() {
+		suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+		nodeName := "node-kind-" + suffix
+		config := defaultTestConfig()
+		remapProvider(config.Validation, "test-provider")
+		r, req := newValidationRequestTestSetup(ctx, "vr-kind-"+suffix, validationRequestTestCase{
+			config: config, nodeNames: []string{nodeName},
+			spec: v1alpha1.ValidationRequestSpec{Nodes: []v1alpha1.NodeSpec{{Name: nodeName}}},
+		})
+		reconcileUntilPhase(ctx, r, req, v1alpha1.PhasePending, maxReconcileIterations)
+		_, err := r.Reconcile(ctx, req)
+		Expect(err).To(MatchError(ContainSubstring("rendered")))
+
+		job := &unstructured.Unstructured{}
+		job.SetGroupVersionKind(testJobGVK)
+		key := client.ObjectKey{Namespace: testNamespace, Name: attemptObjectName(req.Name, "basic-group-1", 1)}
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, job))).To(BeTrue())
+	})
+
+	It("keeps a corrupt binding closed and supports requests created before provider bindings", func() {
+		suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+		nodeName := "node-binding-" + suffix
+		r, req := newValidationRequestTestSetup(ctx, "vr-binding-"+suffix, validationRequestTestCase{
+			nodeNames: []string{nodeName},
+			spec:      v1alpha1.ValidationRequestSpec{Nodes: []v1alpha1.NodeSpec{{Name: nodeName}}},
+		})
+		vr := reconcileUntilPhase(ctx, r, req, v1alpha1.PhaseRunning, maxReconcileIterations)
+		// Simulate damaged persisted metadata without admission, then an older object with no binding.
+		key := v1alpha1.ValidationProvidersAnnotation
+		Expect(vr.Annotations[key]).To(ContainSubstring(testProviderKind))
+		Expect(vr.Annotations[key]).NotTo(ContainSubstring("test-image"))
+		vr.Annotations[key] = "{"
+		Expect(k8sClient.Update(ctx, &vr)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, &vr)).To(Succeed())
+		_, err := r.Reconcile(ctx, req)
+		Expect(err).To(MatchError(ContainSubstring("read providers")))
+		checkNodeValidationState(ctx, req.Name, []string{nodeName}, v1alpha1.PhaseRunning)
+		Expect(k8sClient.Get(ctx, req.NamespacedName, &vr)).To(Succeed())
+		Expect(vr.Finalizers).To(ContainElement(finalizerName))
+
+		delete(vr.Annotations, key)
+		Expect(k8sClient.Update(ctx, &vr)).To(Succeed())
+		_, err = r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, req.NamespacedName, &vr))).To(BeTrue())
+	})
+
+	It("holds the node when the original provider type is no longer configured", func() {
+		suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+		nodeName := "node-remap-" + suffix
+		r, req := newValidationRequestTestSetup(ctx, "vr-remap-"+suffix, validationRequestTestCase{
+			nodeNames: []string{nodeName},
+			spec:      v1alpha1.ValidationRequestSpec{Nodes: []v1alpha1.NodeSpec{{Name: nodeName}}},
+		})
+		vr := reconcileUntilPhase(ctx, r, req, v1alpha1.PhaseRunning, maxReconcileIterations)
+		original := r.Config.Validation.Spec.Providers["test-provider"]
+		remapProvider(r.Config.Validation, "test-provider")
+		_, err := r.Reconcile(ctx, req)
+		Expect(err).To(MatchError(ContainSubstring("test-provider")))
+
+		Expect(k8sClient.Delete(ctx, &vr)).To(Succeed())
+		_, err = r.Reconcile(ctx, req)
+		Expect(err).To(MatchError(ContainSubstring("restore")))
+		checkNodeValidationState(ctx, req.Name, []string{nodeName}, v1alpha1.PhaseRunning)
+		Expect(k8sClient.Get(ctx, req.NamespacedName, &vr)).To(Succeed())
+		Expect(vr.Finalizers).To(ContainElement(finalizerName))
+
+		r.Config.Validation.Spec.Providers["test-provider"] = original
+		_, err = r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, req.NamespacedName, &vr))).To(BeTrue())
+	})
+
 	It("cancellation retains the claim when a running provider is missing from the configuration", func() {
 		suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 		nodeName := "node-unconfigured-" + suffix
@@ -240,7 +318,7 @@ var _ = Describe("ValidationRequest provider cleanup", func() {
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, req.NamespacedName, &vr))).To(BeTrue())
 	})
 
-	DescribeTable("cancellation before recording an owned provider", func(attempt int) {
+	DescribeTable("cancellation before recording an owned provider", func(attempt int, remap bool) {
 		suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 		nodeName := "node-conflict-" + suffix
 		config := defaultTestConfig()
@@ -301,6 +379,15 @@ var _ = Describe("ValidationRequest provider cleanup", func() {
 		config.Validation.Spec.Tests["unrelated"] = v1alpha1.TestConfig{Provider: "unrelated"}
 		config.Validation.Spec.Providers["unrelated"] = v1alpha1.ProviderConfig{Version: "v1", Kind: "Pod"}
 
+		if remap {
+			if attempt == 1 {
+				remapProvider(config.Validation, "new-provider")
+			} else {
+				config.Validation.Spec.Providers["original"] = config.Validation.Spec.Providers["test-provider"]
+				remapProvider(config.Validation, "test-provider")
+			}
+		}
+
 		// Use the API directly so the suite's simulated garbage collector does not finish deletion.
 		direct, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
 		Expect(err).NotTo(HaveOccurred())
@@ -325,8 +412,10 @@ var _ = Describe("ValidationRequest provider cleanup", func() {
 			Expect(obj.GetDeletionTimestamp()).To(BeNil())
 		}
 	},
-		Entry("first attempt", 1),
-		Entry("retry", 2),
+		Entry("first attempt", 1, false),
+		Entry("retry", 2, false),
+		Entry("test remapped after first create", 1, true),
+		Entry("provider remapped after retry", 2, true),
 	)
 
 	It("does not scan providers when cancelling a request pending without a claim", func() {
@@ -632,6 +721,16 @@ var _ = Describe("ValidationRequest provider cleanup", func() {
 			"the persisted attempt is cleaned up even though the other group could not be read")
 	})
 })
+
+// A restart can remap a test or its provider key to a different served resource.
+func remapProvider(cfg *v1alpha1.ValidationConfiguration, key string) {
+	provider := cfg.Spec.Providers["test-provider"]
+	provider.APIGroup, provider.Version, provider.Kind, provider.Resource = "batch", "v1", "Job", "jobs"
+	cfg.Spec.Providers[key] = provider
+	test := cfg.Spec.Tests["basic"]
+	test.Provider = key
+	cfg.Spec.Tests["basic"] = test
+}
 
 // Scope guards for a different request, a different namespace, and a non-provider resource.
 func createCancellationControls(ctx context.Context, job *unstructured.Unstructured) []client.Object {

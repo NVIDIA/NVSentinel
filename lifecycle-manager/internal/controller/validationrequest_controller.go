@@ -216,6 +216,10 @@ func (r *ValidationRequestReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		return r.reconcileDelete(ctx, &validationRequest)
 	}
 
+	if _, err := r.originalProviders(&validationRequest); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	switch validationRequest.Status.Phase {
 	case "":
 		return r.reconcileInit(ctx, &validationRequest)
@@ -232,7 +236,11 @@ func (r *ValidationRequestReconciler) Reconcile(ctx context.Context, req ctrl.Re
 
 func (r *ValidationRequestReconciler) reconcileInit(ctx context.Context,
 	validationRequest *v1alpha1.ValidationRequest) (ctrl.Result, error) {
-	if controllerutil.AddFinalizer(validationRequest, finalizerName) {
+	// Provider bindings come from the controller, never from a newly submitted request.
+	_, supplied := validationRequest.Annotations[v1alpha1.ValidationProvidersAnnotation]
+	delete(validationRequest.Annotations, v1alpha1.ValidationProvidersAnnotation)
+
+	if controllerutil.AddFinalizer(validationRequest, finalizerName) || supplied {
 		if err := r.Update(ctx, validationRequest); err != nil {
 			return ctrl.Result{}, fmt.Errorf("add finalizer to ValidationRequest %q: %w", validationRequest.Name, err)
 		}
@@ -614,6 +622,10 @@ func setReleaseBlockedCondition(validationRequest *v1alpha1.ValidationRequest, v
 func (r *ValidationRequestReconciler) transitionValidationRequestToRunning(ctx context.Context,
 	validationRequest *v1alpha1.ValidationRequest, existingNodes map[string]bool, deletedNodes []string,
 	skippedTests []string) (ctrl.Result, error) {
+	if err := r.saveProviders(ctx, validationRequest); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	for n := range existingNodes {
 		if err := r.setActiveValidationRequest(ctx, n, validationRequest.Name); err != nil {
 			return ctrl.Result{}, fmt.Errorf("set active annotation on node %q: %w", n, err)

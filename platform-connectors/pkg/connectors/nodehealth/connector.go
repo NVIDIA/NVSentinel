@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -133,7 +134,10 @@ func New(writer *k8sstore.Writer, ringBuffer *ringbuffer.RingBuffer, maxRetries 
 //
 // The monitor sends the batch again after each of these codes.
 func (c *Connector) ProcessBatch(ctx context.Context, he *pb.HealthEvents) error {
-	_, err := c.apply(ctx, connectors.Connection(ctx), he.GetEvents(), time.Time{})
+	events, err := remediable(he.GetEvents())
+	if err == nil {
+		_, err = c.apply(ctx, connectors.Connection(ctx), events, time.Time{})
+	}
 
 	switch {
 	case err == nil:
@@ -149,12 +153,7 @@ func (c *Connector) ProcessBatch(ctx context.Context, he *pb.HealthEvents) error
 func (c *Connector) apply(
 	ctx context.Context, conn uint64, events []*pb.HealthEvent, enqueuedAt time.Time,
 ) (k8sstore.Result, error) {
-	selected, err := remediable(events)
-	if err != nil {
-		return k8sstore.Result{}, err
-	}
-
-	result, err := c.writer.ApplyQueuedHealthEvents(ctx, conn, selected, enqueuedAt)
+	result, err := c.writer.ApplyQueuedHealthEvents(ctx, conn, events, enqueuedAt)
 
 	for _, write := range result.Writes {
 		for _, reason := range write.Reasons {
@@ -176,8 +175,9 @@ func remediable(events []*pb.HealthEvent) ([]*pb.HealthEvent, error) {
 
 	for _, event := range events {
 		execute := event.GetProcessingStrategy() == pb.ProcessingStrategy_EXECUTE_REMEDIATION
-		if _, guarded := event.GetMetadata()[model.MetadataTargetNodeUID]; guarded &&
-			(!execute || (!event.GetIsHealthy() && !event.GetIsFatal() && !event.GetQuarantineOverrides().GetForce())) {
+		if uid, guarded := event.GetMetadata()[model.MetadataTargetNodeUID]; guarded &&
+			(uid == "" || !execute ||
+				(!event.GetIsHealthy() && !event.GetIsFatal() && !event.GetQuarantineOverrides().GetForce())) {
 			return nil, errGuardExcluded
 		}
 
@@ -231,7 +231,90 @@ func (c *Connector) FetchAndProcessHealthMetric(ctx context.Context) {
 	}
 }
 
-// writeWithRetry writes one queued batch. After a failure, it tries the batch again in place with exponential
+// Ordinary batches keep the writer's batch retry policy. A UID mismatch is
+// permanent only for its node. Keep all events for that node together, in
+// order, so a stale guard cannot leave a partial write on the replacement.
+func retryGroups(events []*pb.HealthEvent) [][]*pb.HealthEvent {
+	if len(events) < 2 || !slices.ContainsFunc(events, func(event *pb.HealthEvent) bool {
+		_, guarded := event.GetMetadata()[model.MetadataTargetNodeUID]
+
+		return guarded
+	}) {
+		return [][]*pb.HealthEvent{events}
+	}
+
+	var groups [][]*pb.HealthEvent
+
+	index := make(map[string]int)
+
+	for _, event := range events {
+		node := event.GetNodeName()
+
+		i, seen := index[node]
+		if !seen {
+			i = len(groups)
+			index[node] = i
+
+			groups = append(groups, nil)
+		}
+
+		groups[i] = append(groups[i], event)
+	}
+
+	return groups
+}
+
+type queuedWrites struct {
+	pending [][]*pb.HealthEvent
+	stale   []error
+}
+
+// Try every pending node before waiting. A stale node still fails the
+// receipt after the other writes finish. As in the writer, a transient
+// error takes precedence over ErrNoRoom for the retry window.
+func (c *Connector) attempt(
+	ctx context.Context, item *ringbuffer.QueuedHealthEvents, batch *queuedWrites,
+) (int, error) {
+	var (
+		failed, full []error
+		noRoom       int
+	)
+
+	retry := batch.pending[:0]
+
+	for _, events := range batch.pending {
+		if err := ctx.Err(); err != nil {
+			return noRoom, fmt.Errorf("batch stopped: %w", err)
+		}
+
+		result, err := c.apply(ctx, item.Connection, events, item.EnqueuedAt)
+		noRoom += result.NoRoom
+
+		switch {
+		case err == nil:
+			continue
+		case errors.Is(err, k8sstore.ErrTargetNodeUIDMismatch):
+			batch.stale = append(batch.stale, err)
+			continue
+		case errors.Is(err, k8sstore.ErrNoRoom):
+			full = append(full, err)
+		default:
+			failed = append(failed, err)
+		}
+
+		retry = append(retry, events)
+	}
+
+	batch.pending = retry
+
+	if len(failed) > 0 {
+		return noRoom, errors.Join(failed...)
+	}
+
+	return noRoom, errors.Join(full...)
+}
+
+// writeWithRetry writes one queued batch. It retries the pending writes in place with exponential
 // backoff: maxRetries times, and until retryWindow after its first attempt. A batch that fails only because a new
 // fault finds no room gets only the maxRetries retries.
 //
@@ -239,13 +322,20 @@ func (c *Connector) FetchAndProcessHealthMetric(ctx context.Context) {
 // them. After the last retry, or when ctx ends, it drops the batch. It counts the new faults that found no room at
 // the last attempt. The events of the batch that it wrote stay written.
 func (c *Connector) writeWithRetry(ctx context.Context, item *ringbuffer.QueuedHealthEvents) error {
+	// Reject the whole batch before any write if a guard is ineligible.
+	events, err := remediable(item.Events.GetEvents())
+	if err != nil {
+		return err
+	}
+
+	batch := queuedWrites{pending: retryGroups(events)}
 	delay, maxDelay := c.ringBuffer.RetryDelays()
 	first := time.Now()
 
 	for retries := 0; ; retries++ {
-		result, err := c.apply(ctx, item.Connection, item.Events.GetEvents(), item.EnqueuedAt)
-		if err == nil || permanentGuardError(err) {
-			return err
+		noRoom, err := c.attempt(ctx, item, &batch)
+		if err == nil {
+			return errors.Join(batch.stale...)
 		}
 
 		// A new fault that finds no room fails until a clear makes room, and the clears of the node wait behind this
@@ -269,18 +359,15 @@ func (c *Connector) writeWithRetry(ctx context.Context, item *ringbuffer.QueuedH
 		}
 
 		// The new faults that found no room are dropped, also when another node of the batch failed.
-		droppedFaults.Add(float64(result.NoRoom))
+		droppedFaults.Add(float64(noRoom))
+
+		err = errors.Join(append(batch.stale, err)...)
 
 		slog.ErrorContext(ctx, dropMessage(ctx), "error", err, "retryCount", retries, "maxRetries", c.maxRetries,
 			"retryWindow", c.retryWindow, "eventCount", len(item.Events.GetEvents()))
 
 		return fmt.Errorf("drop the batch after %d retries: %w", retries, err)
 	}
-}
-
-// Replaying the same stale or ineligible report in place cannot deliver it.
-func permanentGuardError(err error) bool {
-	return errors.Is(err, k8sstore.ErrTargetNodeUIDMismatch) || errors.Is(err, errGuardExcluded)
 }
 
 // dropMessage says why the loop drops a batch: the loop stopped first, or the retries ran out.

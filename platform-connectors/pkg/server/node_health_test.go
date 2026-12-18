@@ -235,3 +235,59 @@ func TestPublishNodeHealthV1_ExcludedReport_ReleasesReservations(t *testing.T) {
 	require.NoError(t, err)
 	s.Limits.Release()
 }
+
+func TestHealthEventOccurredV1_InvalidGuard_RejectsBeforeReservation(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		uid      string
+		strategy pb.ProcessingStrategy
+	}{
+		{"empty UID", "", pb.ProcessingStrategy_EXECUTE_REMEDIATION},
+		{"store only", "uid-a", pb.ProcessingStrategy_STORE_ONLY},
+		{"analyse", "uid-a", pb.ProcessingStrategy_STORE_AND_ANALYSE},
+		{"unknown strategy", "uid-a", pb.ProcessingStrategy(99)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, conditions := &fakeConnector{}, &fakeConnector{}
+			s := newServer(conditions, nil)
+			s.BeforeDedup = store
+			queue := ringbuffer.NewRingBuffer("invalid-guard", t.Context())
+			t.Cleanup(queue.ShutDownHealthMetricQueue)
+			s.Limits.Add(queue, 1)
+			_, err := s.Limits.Reserve(t.Context())
+			require.NoError(t, err)
+			defer s.Limits.Release()
+
+			// A full queue and a cancelled caller make any attempted reservation fail.
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			batch := keyedBatch("bad", "ordinary", "marked")
+			marked := batch.Events[1]
+			marked.Metadata[model.MetadataTargetNodeUID] = tc.uid
+			marked.ProcessingStrategy = tc.strategy
+			outcome, err := s.handle(ctx, batch)
+			require.Equal(t, outcomeRejected, outcome)
+			require.Equal(t, codes.InvalidArgument, status.Code(err))
+			reply, err := s.HealthEventOccurredV1(ctx, batch)
+			require.Nil(t, reply)
+			require.Equal(t, codes.InvalidArgument, status.Code(err))
+			reply, err = s.PublishNodeHealthV1(ctx, &pb.HealthEvents{Events: []*pb.HealthEvent{marked}})
+			require.Nil(t, reply)
+			require.Equal(t, codes.InvalidArgument, status.Code(err))
+			require.Zero(t, store.calls.Load())
+			require.Zero(t, conditions.calls.Load())
+		})
+	}
+}
+
+func TestHealthEventOccurredV1_DatabaseMode_DoesNotInterpretTargetUID(t *testing.T) {
+	store := &fakeConnector{}
+	s := newServer(store, nil)
+	batch := keyedBatch("database", "node-a")
+	batch.Events[0].Metadata[model.MetadataTargetNodeUID] = ""
+	batch.Events[0].ProcessingStrategy = pb.ProcessingStrategy_STORE_ONLY
+	_, err := s.HealthEventOccurredV1(t.Context(), batch)
+	require.NoError(t, err)
+	require.Len(t, store.accepted, 1)
+	require.Equal(t, pb.ProcessingStrategy_STORE_ONLY, store.accepted[0].GetEvents()[0].GetProcessingStrategy())
+}

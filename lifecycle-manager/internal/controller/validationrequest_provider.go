@@ -106,8 +106,13 @@ func (r *ValidationRequestReconciler) deleteTestGroupObject(ctx context.Context,
 // per group. The first such write also persists the groups, so a Pending request has no names yet.
 func (r *ValidationRequestReconciler) cancelProviders(ctx context.Context,
 	vr *v1alpha1.ValidationRequest) (bool, error) {
+	providers, err := r.originalProviders(vr)
+	if err != nil {
+		return false, err
+	}
+
 	if vr.Status.Phase == v1alpha1.PhasePending {
-		return r.cancelInitialProviders(ctx, vr)
+		return r.cancelInitialProviders(ctx, vr, providers)
 	}
 
 	pending := false
@@ -115,7 +120,12 @@ func (r *ValidationRequestReconciler) cancelProviders(ctx context.Context,
 	for i := range vr.Status.TestGroups {
 		group := &vr.Status.TestGroups[i]
 
-		cfg, ok := r.Config.Validation.Spec.Providers[group.Provider]
+		gvk, ok := providers[group.Provider]
+		if providers == nil {
+			cfg, configured := r.Config.Validation.Spec.Providers[group.Provider]
+			gvk, ok = providerGVK(cfg), configured
+		}
+
 		if !ok {
 			if vr.Status.Phase == v1alpha1.PhaseRunning {
 				return false, fmt.Errorf("cannot cancel running request %q: provider %q is not configured",
@@ -127,7 +137,7 @@ func (r *ValidationRequestReconciler) cancelProviders(ctx context.Context,
 		}
 
 		for _, name := range cancellationObjectNames(vr, group) {
-			gone, err := r.cancelProviderObject(ctx, vr, providerGVK(cfg), name)
+			gone, err := r.cancelProviderObject(ctx, vr, gvk, name)
 			if err != nil {
 				return false, err
 			}
@@ -159,7 +169,7 @@ func cancellationObjectNames(vr *v1alpha1.ValidationRequest, group *v1alpha1.Tes
 // cancelInitialProviders only needs discovery if the controller had already claimed a node.
 // Rebuilding group names from today's nodes can miss work when a batch member has disappeared.
 func (r *ValidationRequestReconciler) cancelInitialProviders(ctx context.Context,
-	vr *v1alpha1.ValidationRequest) (bool, error) {
+	vr *v1alpha1.ValidationRequest, providers map[string]schema.GroupVersionKind) (bool, error) {
 	for _, target := range vr.Spec.Nodes {
 		var node corev1.Node
 		if err := r.APIReader.Get(ctx, client.ObjectKey{Name: target.Name}, &node); err != nil {
@@ -171,7 +181,11 @@ func (r *ValidationRequestReconciler) cancelInitialProviders(ctx context.Context
 		}
 
 		if node.Annotations[annotationActiveValidationRequest] == vr.Name {
-			// The session records the resolved tests even if the controller restarts with new defaults.
+			if providers != nil {
+				return r.cancelProviderKinds(ctx, vr, providers)
+			}
+
+			// Legacy requests only have the session's test names.
 			entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
 			if err != nil {
 				return false, fmt.Errorf("read validation session on node %q: %w", target.Name, err)
@@ -192,8 +206,7 @@ func (r *ValidationRequestReconciler) cancelInitialProviders(ctx context.Context
 
 func (r *ValidationRequestReconciler) cancelClaimedProviders(ctx context.Context,
 	vr *v1alpha1.ValidationRequest, tests []string) (bool, error) {
-	pending := false
-	visited := make(map[schema.GroupVersionKind]bool)
+	providers := make(map[string]schema.GroupVersionKind)
 
 	for _, test := range tests {
 		provider := r.Config.Validation.Spec.Tests[test].Provider
@@ -204,7 +217,18 @@ func (r *ValidationRequestReconciler) cancelClaimedProviders(ctx context.Context
 				vr.Name, provider, test)
 		}
 
-		gvk := providerGVK(cfg)
+		providers[provider] = providerGVK(cfg)
+	}
+
+	return r.cancelProviderKinds(ctx, vr, providers)
+}
+
+func (r *ValidationRequestReconciler) cancelProviderKinds(ctx context.Context, vr *v1alpha1.ValidationRequest,
+	providers map[string]schema.GroupVersionKind) (bool, error) {
+	pending := false
+	visited := make(map[schema.GroupVersionKind]bool)
+
+	for _, gvk := range providers {
 		if visited[gvk] {
 			continue
 		}
@@ -469,6 +493,10 @@ func (r *ValidationRequestReconciler) renderTestGroupObject(vr *v1alpha1.Validat
 	}
 
 	u := &unstructured.Unstructured{Object: obj}
+	if expected := providerGVK(providerCfg); u.GroupVersionKind() != expected {
+		return nil, fmt.Errorf("provider %q rendered %s, expected %s", group.Provider, u.GroupVersionKind(), expected)
+	}
+
 	u.SetName(objectName)
 	u.SetNamespace(r.Namespace)
 

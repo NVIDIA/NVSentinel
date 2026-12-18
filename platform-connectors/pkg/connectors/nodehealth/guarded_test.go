@@ -19,15 +19,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/ringbuffer"
+	"github.com/nvidia/nvsentinel/store-client/api/v1alpha1"
 	k8sstore "github.com/nvidia/nvsentinel/store-client/pkg/datastore/providers/kubernetes"
 )
 
@@ -226,4 +229,102 @@ func TestGuardedBatch_OtherQueues_KeepAsynchronousDispatch(t *testing.T) {
 	item, quit := q.Dequeue()
 	require.False(t, quit)
 	q.HealthMetricEleProcessingCompleted(item)
+}
+
+// nodeReads observes the worker's live UID checks and fails the first check for one node.
+type nodeReads struct {
+	client.Client
+	failOnce string
+	reads    map[string]int
+}
+
+func (r *nodeReads) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if obj.GetObjectKind().GroupVersionKind().Kind == "Node" {
+		r.reads[key.Name]++
+		if key.Name == r.failOnce && r.reads[key.Name] == 1 {
+			return apierrors.NewServiceUnavailable("temporary read failure")
+		}
+	}
+
+	return r.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestGuardedBatch_MixedNodes_RetriesOnlyTemporaryFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		retries int
+		window  time.Duration
+	}{
+		{"count", 1, 0},
+		{"window", 0, time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "guarded-mixed-" + tc.name
+			stale, transient, other := newNode(t), newNode(t), newNode(t)
+			reads := &nodeReads{Client: testClient, failOnce: transient, reads: map[string]int{}}
+			q := ringbuffer.NewRingBuffer(name, t.Context(), ringbuffer.WithRetryConfig(time.Millisecond, time.Millisecond))
+			c := New(k8sstore.NewWriter(reads, 0), q, tc.retries)
+			c.retryWindow = tc.window
+			startWorker(t, c)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			bad := guardedBatch(t, stale).Events[0]
+			bad.Metadata[model.MetadataTargetNodeUID] = "old-node"
+			clear := xid(transient, "48")
+			clear.IsHealthy, clear.IsFatal = true, false
+			// Even the unmarked report for stale must remain in the same conditional
+			// write as bad. The other nodes have independent outcomes.
+			batch := &pb.HealthEvents{Events: []*pb.HealthEvent{
+				xid(stale, "31"), xid(transient, "48"), bad, xid(other, "64"), clear, xid(transient, "79"),
+			}}
+			before := queueRetries(t, name)
+			require.ErrorIs(t, q.ProcessBatch(ctx, batch), k8sstore.ErrTargetNodeUIDMismatch)
+			require.Equal(t, before+1, queueRetries(t, name))
+			require.Equal(t, 1, reads.reads[stale], "do not replay a stale UID")
+			require.Equal(t, 1, reads.reads[other], "do not replay successful writes")
+			require.True(t, apierrors.IsNotFound(testClient.Get(ctx, client.ObjectKey{Name: stale}, &v1alpha1.NodeHealth{})))
+			require.Equal(t, []string{"64"}, openCodes(t, other))
+			require.Equal(t, []string{"79"}, openCodes(t, transient))
+			obj := &v1alpha1.NodeHealth{}
+			require.NoError(t, testClient.Get(ctx, client.ObjectKey{Name: transient}, obj))
+			require.Equal(t, int64(1), obj.Generation, "apply all events of a node in one ordered write")
+		})
+	}
+}
+
+func TestGuardedBatch_StaleAndFull_PreservesBoundedRetriesAndDropCount(t *testing.T) {
+	const name = "guarded-full"
+	stale, full := newNode(t), newNode(t)
+	q := ringbuffer.NewRingBuffer(name, t.Context(), ringbuffer.WithRetryConfig(time.Millisecond, time.Millisecond))
+	c := New(k8sstore.NewWriter(testClient, 0), q, 1)
+	c.retryWindow = time.Hour
+	fill(t, c, full)
+	startWorker(t, c)
+
+	batch := guardedBatch(t, stale)
+	batch.Events[0].Metadata[model.MetadataTargetNodeUID] = "old-node"
+	batch.Events = append(batch.Events, xid(full, "overflow"))
+	retries := queueRetries(t, name)
+	dropped := testutil.ToFloat64(droppedFaults)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	err := q.ProcessBatch(ctx, batch)
+	require.ErrorIs(t, err, k8sstore.ErrTargetNodeUIDMismatch)
+	require.ErrorIs(t, err, k8sstore.ErrNoRoom)
+	require.Equal(t, retries+1, queueRetries(t, name))
+	require.Equal(t, dropped+1, testutil.ToFloat64(droppedFaults))
+}
+
+func TestGuardedBatch_ExcludedAfterOrdinary_RejectsBeforeAnyWrite(t *testing.T) {
+	other := newNode(t)
+	q := ringbuffer.NewRingBuffer("guarded-invalid", t.Context())
+	c := New(k8sstore.NewWriter(testClient, 0), q, 1)
+	startWorker(t, c)
+	excluded := guardedBatch(t, newNode(t)).Events[0]
+	excluded.ProcessingStrategy = pb.ProcessingStrategy_STORE_ONLY
+	batch := &pb.HealthEvents{Events: []*pb.HealthEvent{xid(other, "48"), excluded}}
+	require.ErrorIs(t, q.ProcessBatch(t.Context(), batch), errGuardExcluded)
+	require.Equal(t, codes.Unavailable, status.Code(c.ProcessBatch(t.Context(), batch)))
+	require.True(t, apierrors.IsNotFound(testClient.Get(t.Context(), client.ObjectKey{Name: other}, &v1alpha1.NodeHealth{})))
 }

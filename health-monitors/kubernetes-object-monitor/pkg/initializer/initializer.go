@@ -380,6 +380,15 @@ func registerControllers(
 ) error {
 	annotationMgr := annotations.NewManagerWithReader(mgr.GetClient(), mgr.GetAPIReader())
 
+	if os.Getenv("DATASTORE_PROVIDER") == "kubernetes" {
+		key := client.ObjectKey{Namespace: os.Getenv("KOM_RECOVERY_NAMESPACE"), Name: os.Getenv("KOM_RECOVERY_CONFIGMAP")}
+		if key.Name != "" || key.Namespace != "" {
+			if err := annotationMgr.SetRecoveryConfigMap(key); err != nil {
+				return fmt.Errorf("configure recovery: %w", err)
+			}
+		}
+	}
+
 	// The manager cache has not started yet, so the saved match state is read through
 	// the API reader. Without this state, a resource that recovers or is deleted while
 	// the monitor is stopped never gets a healthy event, and its node stays cordoned.
