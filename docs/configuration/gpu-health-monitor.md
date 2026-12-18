@@ -245,6 +245,7 @@ Incident suppression drops the DCGM health check incidents that match specific e
 ```yaml
 gpu-health-monitor:
   dcgmHealthCheck:
+    healthWatchesEnabled: true
     imexMonitoringEnabled: false
     suppressedErrorCodes:
       - DCGM_FR_CLOCK_THROTTLE_POWER
@@ -254,6 +255,18 @@ gpu-health-monitor:
       - DCGM_FR_NVLINK_EFFECTIVE_BER_THRESHOLD
       - DCGM_FR_NVLINK_SYMBOL_BER_THRESHOLD
 ```
+
+### healthWatchesEnabled
+
+This value controls whether the GPU Health Monitor runs passive DCGM health watches. The default is `true`, and the value must be a YAML boolean (`true` or `false`). Passive watches cover `GpuPcieWatch`, `GpuNvlinkWatch`, `GpuMemWatch`, `GpuInforomWatch`, `GpuThermalWatch`, `GpuPowerWatch`, `GpuDriverWatch`, `GpuAllWatch`, `GpuPmuWatch`, `GpuMcuWatch`, `GpuSmWatch`, `GpuNvswitchNonfatalWatch`, `GpuNvswitchFatalWatch`, and `GpuImexWatch`.
+
+When `healthWatchesEnabled` is `true`, [`imexMonitoringEnabled`](#imexmonitoringenabled), `dcgm.nvswitchStoreOnly`, and [`minConsecutivePolls`](#minconsecutivepolls) apply to passive watches. Plain entries in [`suppressedErrorCodes`](#suppressederrorcodes) still apply to field watches when `healthWatchesEnabled` is `false`.
+
+Set `healthWatchesEnabled` to `false` to disable all passive DCGM health watches. DCGM field watches (`GpuThermalMarginWatch`, `GpuPowerBrakeWatch`, `GpuUptimeLimitWatch`) and DCGM connectivity monitoring (`GpuDcgmConnectivityFailure`) keep running. The probe watchdog (`GpuDcgmUnresponsive`) still wraps every remaining DCGM connect, initialization, poll, and cleanup call. Because disabled passive watches skip synchronous NVML watch checks, a steady-state driver hang in `embedded-mode` triggers `GpuDcgmUnresponsive` only when a remaining DCGM call blocks.
+
+In `operator-service` mode with `global.dcgm.enabled: true`, setting `healthWatchesEnabled` to `false` allows `nvhv-health-monitor` DCGM watches to run in `EXECUTE_REMEDIATION` on the same cluster. Both monitors still publish their own connectivity checks (`GpuDcgmConnectivityFailure` and `NVHVDcgmConnectivityFailure`). `external-hostengine` mode fails rendering when both monitors are enabled (host-network `global.metricsPort` conflict), and `embedded-mode` does not support `nvhv-health-monitor` DCGM watches.
+
+**Warning:** Wait for active passive-watch faults to clear before you set `dcgmHealthCheck.healthWatchesEnabled` to `false`. While `healthWatchesEnabled` is `false`, the GPU Health Monitor publishes no recovery event for passive watches. Open passive-watch node conditions, `NodeHealth` faults, and node quarantines stay active until you clear them manually.
 
 ### imexMonitoringEnabled
 

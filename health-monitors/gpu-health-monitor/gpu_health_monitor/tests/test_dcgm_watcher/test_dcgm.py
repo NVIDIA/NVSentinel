@@ -2894,3 +2894,178 @@ def test_gpu_identity_field_ids_accepts_old_and_new_field_names(
     monkeypatch.setattr(dcgm, "dcgm_fields", SimpleNamespace(**defined))
 
     assert dcgm._gpu_identity_field_ids() == expected
+
+
+class TestPassiveHealthChecksEnabled:
+    """Verify disabling all passive DCGM health watches preserves field & connectivity checks."""
+
+    def test_enabled_by_default_registers_watches_including_imex_and_nvswitch_policy(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        watcher = dcgm.DCGMWatcher(
+            dcgm.types.DCGMWatcherConfig(
+                addr="localhost:5555",
+                poll_interval_seconds=10,
+                dcgm_k8s_service_enabled=False,
+                imex_monitoring_enabled=True,
+            ),
+            callbacks=[],
+        )
+        group = MagicMock()
+        group.GetGpuIds.return_value = [0]
+        handle = MagicMock()
+        monkeypatch.setattr(watcher, "_create_dcgm_group_with_all_entities", lambda _h: (group, [0]))
+        monkeypatch.setattr(watcher, "_get_gpu_identifiers", lambda _h: ({0: "SER0"}, {}))
+        monkeypatch.setattr(dcgm, "_gpu_identity_field_ids", lambda: None)
+
+        watcher._initialize_dcgm_monitoring(handle)
+
+        group.health.Set.assert_called_once_with(
+            dcgm.dcgm_structs.DCGM_HEALTH_WATCH_ALL & ~dcgm.DCGM_CONNECTX_HEALTH_WATCH_BIT
+        )
+        assert watcher._get_health_status_dict()
+
+    def test_disabled_skips_health_set_drops_passive_incidents_and_keeps_connectivity_and_field_watches(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        watcher = dcgm.DCGMWatcher(
+            dcgm.types.DCGMWatcherConfig(
+                addr="localhost:5555",
+                poll_interval_seconds=10,
+                dcgm_k8s_service_enabled=False,
+                imex_monitoring_enabled=True,
+                power_brake_enabled=True,
+                health_watches_enabled=False,
+            ),
+            callbacks=[],
+        )
+        group = MagicMock()
+        group.GetGpuIds.return_value = [0]
+        health_response = MagicMock()
+        health_response.incidentCount = 1
+        health_response.overallHealth = dcgm.dcgm_structs.DCGM_HEALTH_RESULT_FAIL
+        group.health.Check.return_value = health_response
+
+        handle = MagicMock()
+        monkeypatch.setattr(watcher, "_create_dcgm_group_with_all_entities", lambda _h: (group, [0]))
+        monkeypatch.setattr(watcher, "_get_gpu_identifiers", lambda _h: ({0: "SER0"}, {}))
+        monkeypatch.setattr(dcgm, "_gpu_identity_field_ids", lambda: None)
+        monkeypatch.setattr(dcgm.pydcgm, "DcgmFieldGroup", MagicMock())
+
+        watcher._initialize_dcgm_monitoring(handle)
+
+        group.health.Set.assert_not_called()
+        group.samples.WatchFields.assert_called_once()
+        assert watcher._get_health_status_dict() == {}
+
+        health_status, ok = watcher._perform_health_check(group)
+        assert ok is True
+        assert health_status == {}
+        group.health.Check.assert_called_once()
+
+        # Connectivity failure must still be detected when passive watches are disabled.
+        group.health.Check.side_effect = dcgm.dcgm_structs.DCGMError_Timeout("timeout")
+        health_status, ok = watcher._perform_health_check(group)
+        assert ok is False
+        assert health_status == {}
+
+    def test_start_loop_runs_field_monitors_and_connectivity_monitoring_when_passive_watches_disabled(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        snapshots: list[dict[str, dcgm.types.HealthDetails]] = []
+        connectivity_failures: list[bool] = []
+        snapshot_recorded = Event()
+        exit_event = Event()
+
+        class RecordingCallback(dcgm.types.CallbackInterface):
+            def health_event_occurred(self, health_details, gpu_ids, switch_ids=None, gpu_identities=None) -> None:
+                snapshots.append(dict(health_details))
+                snapshot_recorded.set()
+
+            def dcgm_connectivity_failed(self) -> bool:
+                connectivity_failures.append(True)
+                exit_event.set()
+                return True
+
+            def dcgm_probe_unresponsive(self, operation, elapsed_seconds, dcgm_mode) -> bool:
+                return True
+
+        watcher = dcgm.DCGMWatcher(
+            dcgm.types.DCGMWatcherConfig(
+                addr="localhost:5555",
+                poll_interval_seconds=0,
+                dcgm_k8s_service_enabled=False,
+                imex_monitoring_enabled=True,
+                thermal_margin_enabled=True,
+                power_brake_enabled=True,
+                uptime_limit_enabled=True,
+                uptime_limit_affected_vbios_versions=frozenset({"97.00.82.00.4b"}),
+                uptime_limit_max_uptime_hours=100.0,
+                health_watches_enabled=False,
+            ),
+            callbacks=[RecordingCallback()],
+        )
+
+        group = MagicMock()
+        group.GetGpuIds.return_value = [0]
+        ok_response = MagicMock()
+        ok_response.incidentCount = 0
+        ok_response.overallHealth = dcgm.dcgm_structs.DCGM_HEALTH_RESULT_PASS
+        check_calls = 0
+
+        def check_side_effect():
+            nonlocal check_calls
+            check_calls += 1
+            if check_calls == 1:
+                return ok_response
+            assert snapshot_recorded.wait(timeout=5), "health_event_occurred did not run before second poll"
+            raise dcgm.dcgm_structs.DCGMError_Timeout("lost hostengine")
+
+        group.health.Check.side_effect = check_side_effect
+        handle = MagicMock()
+
+        monkeypatch.setattr(watcher, "_get_dcgm_handle", lambda: handle)
+        monkeypatch.setattr(watcher, "_create_dcgm_group_with_all_entities", lambda _h: (group, [0]))
+        monkeypatch.setattr(watcher, "_get_gpu_identifiers", lambda _h: ({0: "SER0"}, {0: "97.00.82.00.4b"}))
+        monkeypatch.setattr(dcgm, "_gpu_identity_field_ids", lambda: None)
+        monkeypatch.setattr(dcgm.pydcgm, "DcgmFieldGroup", MagicMock())
+        monkeypatch.setattr(
+            watcher,
+            "_evaluate_gpu_thermal_margin",
+            lambda _h, _g, _ids: dcgm.types.HealthDetails(
+                status=dcgm.types.HealthStatus.FAIL,
+                entity_failures={0: [dcgm.types.ErrorDetails(code="GPU_TEMP_HW_SLOWDOWN_VIOLATION", message="hot")]},
+                evaluated_gpu_ids={0},
+            ),
+        )
+        monkeypatch.setattr(
+            watcher,
+            "_evaluate_gpu_power_brake",
+            lambda _h, _g, _ids: dcgm.types.HealthDetails(
+                status=dcgm.types.HealthStatus.PASS,
+                entity_failures={},
+                evaluated_gpu_ids={0},
+            ),
+        )
+        monkeypatch.setattr(
+            watcher,
+            "_evaluate_uptime_limit",
+            lambda _ids: dcgm.types.HealthDetails(
+                status=dcgm.types.HealthStatus.PASS,
+                entity_failures={},
+                evaluated_gpu_ids={0},
+            ),
+        )
+        monkeypatch.setattr(watcher, "_read_gpu_identities", lambda _h, _g, _ids: None)
+
+        watcher.start([], exit_event)
+
+        group.health.Set.assert_not_called()
+        assert len(snapshots) == 1
+        assert set(snapshots[0]) == {
+            "DCGM_HEALTH_WATCH_THERMAL_MARGIN",
+            "DCGM_HEALTH_WATCH_POWER_BRAKE",
+            dcgm.types.UPTIME_LIMIT_WATCH_NAME,
+        }
+        assert snapshots[0]["DCGM_HEALTH_WATCH_THERMAL_MARGIN"].status == dcgm.types.HealthStatus.FAIL
+        assert len(connectivity_failures) == 1

@@ -417,7 +417,14 @@ def cli(
     health_check_min_consecutive_polls: dict[str, int] = {}
     connectivity_failure_threshold = 1
     connectivity_success_threshold = 1
+    health_watches_enabled = config.getboolean("dcgmhealthcheck", "HealthWatchesEnabled", fallback=True)
     imex_monitoring_enabled = config.getboolean("dcgmhealthcheck", "ImexMonitoringEnabled", fallback=False)
+    log.info("DCGM passive health watches: enabled=%s", health_watches_enabled)
+    if not health_watches_enabled and imex_monitoring_enabled:
+        log.warning(
+            "ImexMonitoringEnabled is true, but dcgmhealthcheck.HealthWatchesEnabled is false; "
+            "all passive DCGM health watches including IMEX are disabled"
+        )
     if config.has_section("dcgmhealthcheck"):
         health_check_config = config["dcgmhealthcheck"]
         suppressed_error_codes_raw = health_check_config.get("SuppressedErrorCodes", fallback="")
@@ -491,6 +498,7 @@ def cli(
         connectivity_failure_window_seconds=connectivity_failure_window_seconds,
         token_path=platform_connector_token_path or None,
         enabled_field_watches=_enabled_field_watches(thermal_margin_enabled, power_brake_enabled, uptime_limit.enabled),
+        health_watches_enabled=health_watches_enabled,
     )
     enabled_event_processor_names = cli_config["EnabledEventProcessors"].split(",")
     enabled_event_processors = []
@@ -554,6 +562,7 @@ def cli(
         uptime_limit_max_uptime_hours=uptime_limit.max_uptime_hours,
         uptime_limit_stagger_hours=uptime_limit.stagger_hours,
         node_name=node_name or "",
+        health_watches_enabled=health_watches_enabled,
     )
     dcgm_watcher = dcgm.DCGMWatcher(
         config=watcher_config,
