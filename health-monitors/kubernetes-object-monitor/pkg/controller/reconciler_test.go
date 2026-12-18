@@ -830,6 +830,9 @@ type mockPublishedEvent struct {
 }
 
 type mockPublisher struct {
+	onPublish       func(string)
+	failNode        string
+	failure         error
 	publishedEvents []mockPublishedEvent
 }
 
@@ -840,6 +843,14 @@ func (m *mockPublisher) PublishHealthEvent(
 	isHealthy bool,
 	resourceInfo *config.ResourceInfo,
 ) error {
+	if m.failure != nil && m.failNode == nodeName {
+		return m.failure
+	}
+
+	if m.onPublish != nil {
+		m.onPublish(nodeName)
+	}
+
 	m.publishedEvents = append(m.publishedEvents, mockPublishedEvent{
 		ctx:          ctx,
 		policy:       policy,
@@ -967,12 +978,12 @@ func restartReconcilerWithCRD(t *testing.T, setup *testSetup, policies []config.
 		gvk,
 	)
 
-	allMatches, err := annotationMgr.LoadAllMatches(setup.ctx, setup.k8sClient)
+	allMatches, err := annotationMgr.LoadMatchesByResource(setup.ctx, setup.k8sClient)
 	if err != nil {
 		t.Fatalf("Failed to load state after restart: %v", err)
 	}
 
-	reconciler.RestoreState(allMatches)
+	reconciler.RestoreMatches(allMatches)
 
 	return &testSetup{
 		ctx:        setup.ctx,

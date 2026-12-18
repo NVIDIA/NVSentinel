@@ -134,12 +134,11 @@ else
   # Collect bug report from driver container
   BUG_REPORT_REMOTE_BASE="/var/tmp/nvidia-bug-report-${NODE_NAME}-${TIMESTAMP}"
   BUG_REPORT_LOCAL_BASE="${ARTIFACTS_DIR}/nvidia-bug-report-${NODE_NAME}-${TIMESTAMP}"
-  BUG_REPORT_REMOTE_PATH="${BUG_REPORT_REMOTE_BASE}.log.gz"
 
   # Direct exec of nvidia-bug-report.sh fails on GPU Operator driver containers because
   # the binary lives under ${DRIVER_ROOT}/usr/bin, not on $PATH. Prefer PATH lookup,
-  # then chroot into DRIVER_ROOT (same pattern as gpu-reset). If chroot wrote the
-  # report under the driver root, copy it to the container path kubectl cp expects.
+  # then chroot into DRIVER_ROOT (same pattern as gpu-reset). With chroot the report
+  # is written under the driver root; the copy step below looks there too.
   # $1/$2/$PATH must expand in the remote shell, not this script.
   # shellcheck disable=SC2016
   kubectl -n "${GPU_OPERATOR_NAMESPACE}" exec -c "${DRIVER_CONTAINER_NAME}" "${DRIVER_POD_NAME}" -- \
@@ -152,23 +151,46 @@ else
           echo "[ERROR] chroot nvidia-bug-report.sh failed (DRIVER_ROOT=${DRIVER_ROOT})" >&2
           exit 1
         fi
-        if [ -f "${DRIVER_ROOT}${OUT}.gz" ] && [ ! -f "${OUT}.gz" ]; then
-          mkdir -p "$(dirname "$OUT")"
-          cp "${DRIVER_ROOT}${OUT}.gz" "${OUT}.gz"
-        fi
       else
         echo "[ERROR] nvidia-bug-report.sh not found on PATH or ${DRIVER_ROOT}/usr/bin" >&2
         exit 1
       fi' \
     sh "${DRIVER_ROOT}" "${BUG_REPORT_REMOTE_BASE}.log"
 
-  # Copy the bug report with retry
+  # Copy the bug report with retry. Stream it with kubectl exec instead of kubectl cp:
+  # kubectl cp runs tar in the container, and some driver images (for example the
+  # SUSE precompiled driver image) have no tar. The report is written as .log.gz or as
+  # a plain .log (the SUSE image writes a plain .log), either at the path given or under
+  # DRIVER_ROOT (chroot). A plain report is compressed on the fly.
+  # $1/$2 must expand in the remote shell, not this script.
+  # shellcheck disable=SC2016
+  BUG_REPORT_FETCH_SCRIPT='DRIVER_ROOT="$1"; OUT="$2"
+    for f in "${OUT}.gz" "${DRIVER_ROOT}${OUT}.gz"; do
+      if [ -f "$f" ]; then exec cat "$f"; fi
+    done
+    for f in "${OUT}" "${DRIVER_ROOT}${OUT}"; do
+      if [ -f "$f" ]; then exec gzip -c "$f"; fi
+    done
+    echo "[ERROR] bug report not found at ${OUT}[.gz] or ${DRIVER_ROOT}${OUT}[.gz]" >&2
+    exit 1'
   BUG_REPORT_LOCAL="${BUG_REPORT_LOCAL_BASE}.log.gz"
-  if ! kubectl -n "${GPU_OPERATOR_NAMESPACE}" cp -c "${DRIVER_CONTAINER_NAME}" "${DRIVER_POD_NAME}:${BUG_REPORT_REMOTE_PATH}" "${BUG_REPORT_LOCAL}"; then
+  fetch_bug_report() {
+    kubectl -n "${GPU_OPERATOR_NAMESPACE}" exec -c "${DRIVER_CONTAINER_NAME}" "${DRIVER_POD_NAME}" -- \
+      sh -c "${BUG_REPORT_FETCH_SCRIPT}" sh "${DRIVER_ROOT}" "${BUG_REPORT_REMOTE_BASE}.log" \
+      > "${BUG_REPORT_LOCAL}" && gzip -t "${BUG_REPORT_LOCAL}"
+  }
+  if ! fetch_bug_report; then
     sleep 2
-    kubectl -n "${GPU_OPERATOR_NAMESPACE}" cp -c "${DRIVER_CONTAINER_NAME}" "${DRIVER_POD_NAME}:${BUG_REPORT_REMOTE_PATH}" "${BUG_REPORT_LOCAL}"
+    fetch_bug_report
   fi
   echo "[INFO] Bug report saved to ${BUG_REPORT_LOCAL}"
+
+  # Remove the report from the driver container so every run does not leave a copy.
+  # shellcheck disable=SC2016
+  if ! kubectl -n "${GPU_OPERATOR_NAMESPACE}" exec -c "${DRIVER_CONTAINER_NAME}" "${DRIVER_POD_NAME}" -- \
+    sh -c 'rm -f "$2" "$2.gz" "$1$2" "$1$2.gz"' sh "${DRIVER_ROOT}" "${BUG_REPORT_REMOTE_BASE}.log"; then
+    echo "[WARNING] Could not remove ${BUG_REPORT_REMOTE_BASE}.log[.gz] from the driver container" >&2
+  fi
 fi
 
 # 2) Collect GCP SOS report if on GCP and enabled

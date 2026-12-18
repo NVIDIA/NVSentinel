@@ -132,3 +132,28 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: global.datastore.setupJob.activeDeadlineSeconds must be an integer
+
+  # Only fault-quarantine runs the cleaner. With it, the TTL index is a backstop at four times
+  # the expiry, so the index does not delete the events that the cleaner keeps at the expiry.
+  - it: keeps the TTL index on health events at the expiry without fault-quarantine
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: "ensureTTL\\('\\$MONGODB_COLLECTION_NAME', 'createdAt'\\);"
+
+  - it: sets the TTL index on health events to four times the expiry with fault-quarantine
+    set:
+      global.faultQuarantine.enabled: true
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: "ensureTTL\\('\\$MONGODB_COLLECTION_NAME', 'createdAt', 4\\);"
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: "ensureTTL\\('\\$MONGODB_COLLECTION_NAME', 'createdAt'\\);"
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: "ensureTTL\\('\\$MONGODB_MAINTENANCE_EVENT_COLLECTION_NAME', 'actualEndTime'\\);"
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: "'healtheventstatus.nodequarantined': 1"
