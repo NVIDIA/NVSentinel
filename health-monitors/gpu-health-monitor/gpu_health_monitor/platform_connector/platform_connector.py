@@ -1211,7 +1211,8 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
         fault. A recovery for a check goes out only in a poll where that check
         reports the GPU that is now there, after the current state of every
         GPU, so a GPU that is still faulty keeps the node quarantined while its
-        old fault clears. Until then the recovery is held, and it is stored with
+        old fault clears. It is also held while it would clear the fault of a GPU
+        that the poll skips. Until then the recovery is held, and it is stored with
         the inventory so that a restart does not lose it.
         """
         new_held: list[device_inventory.HeldRecovery] = []
@@ -1256,10 +1257,55 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                     held.watch,
                 )
                 continue
+            if self._clears_unprotected_fault(held, details, current):
+                still_held.append(held)
+                continue
             released.append(held)
         if not compared and len(still_held) == len(self._held_recoveries):
             return None, released
         return _InventoryUpdate(inventory=inventory or {}, held=still_held, compared=compared), released
+
+    def _clears_unprotected_fault(
+        self,
+        held: device_inventory.HeldRecovery,
+        details: dcgmtypes.HealthDetails,
+        current: dict[str, device_inventory.GpuRecord],
+    ) -> bool:
+        """True when the held recovery would clear an active fault of a GPU that this poll does not report.
+
+        The recovery clears a fault published with only entities it names, such as a fault published by GPU
+        index before the GPU's PCI address and UUID were known. Such a fault is safe to clear once it was also
+        published with every entity of the GPU now at its index. A GPU that this poll reports is handled in
+        the same send: its fault is published again before the recovery, or its own recovery goes out.
+        """
+        held_entities = set(held.entities)
+        by_index = {record.index: record for record in current.values()}
+        prefix = self._build_cache_key(
+            self._convert_dcgm_watch_name_to_check_name(held.watch), self._component_class, ""
+        )
+        for key, entry in self.entity_cache.items():
+            if not key.startswith(prefix):
+                continue
+            index = key.removeprefix(prefix)
+            record = by_index.get(index)
+            if record is not None and (details.evaluated_gpu_ids is None or int(index) in details.evaluated_gpu_ids):
+                continue
+            for code in sorted(entry.active_errors):
+                published = entry.error_entities.get(code, [])
+                if not any(set(identity) <= held_entities for identity in published):
+                    continue
+                if record is None or not any(
+                    _names_every_entity(identity, record.entities()) for identity in published
+                ):
+                    log.info(
+                        "Holding the %s recovery for %s: it would clear the %s fault of GPU %s",
+                        held.watch,
+                        held.entities,
+                        code,
+                        index,
+                    )
+                    return True
+        return False
 
     def _held_recovery_events(
         self, released: list[device_inventory.HeldRecovery], timestamp: Timestamp

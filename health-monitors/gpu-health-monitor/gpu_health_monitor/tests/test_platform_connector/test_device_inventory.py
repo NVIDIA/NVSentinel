@@ -329,6 +329,115 @@ class TestProcessorInventory(unittest.TestCase):
         processor.health_event_occurred(self._poll(), [0])
         self.assertEqual([self._entities(e) for e in self._gpu_sends()[-1]], [(("GPU", "0"),)])
 
+    THERMAL = "DCGM_HEALTH_WATCH_THERMAL_MARGIN"
+    # A moves from index 0 to index 1. B is now at index 0.
+    MOVED_A = GpuRecord(uuid=A0.uuid, index="1", pci="0000:2a:00.0")
+    B0 = GpuRecord(uuid="GPU-cccc", index="0", pci="0000:17:00.0")
+
+    def _thermal_poll(self, evaluated: set[int], failing: frozenset[int] = frozenset()) -> dict[str, Any]:
+        poll = self._poll()
+        poll[self.THERMAL] = dcgmtypes.HealthDetails(
+            status=dcgmtypes.HealthStatus.FAIL if failing else dcgmtypes.HealthStatus.PASS,
+            entity_failures={gpu: [dcgmtypes.ErrorDetails(code="GPU_ERROR", message="GPU too hot")] for gpu in failing},
+            evaluated_gpu_ids=evaluated,
+        )
+        return poll
+
+    def _thermal_events(self, batch: list[platformconnector_pb2.HealthEvent]) -> list[tuple[bool, Any]]:
+        """The thermal events, without the healthy event that A's first sample at index 1 sends."""
+        return [
+            (e.isHealthy, self._entities(e))
+            for e in batch
+            if e.checkName == "GpuThermalMarginWatch" and self._entities(e) != self.MOVED_A.entities()
+        ]
+
+    def _thermal_held(self) -> bool:
+        return self.THERMAL in {h.watch for h in device_inventory.load(self.inventory_path).held}
+
+    def _moved_gpu_with_index_only_fault_at_its_old_index(self) -> platform_connector.PlatformConnectorEventProcessor:
+        """A moved from index 0 to index 1. B, now at index 0, fails the thermal check before DCGM reports GPU
+        identities, so its fault names only GPU 0. A poll then samples A but skips B."""
+        device_inventory.save(self.inventory_path, {A0.uuid: A0})
+        processor = self._processor([self.B0, self.MOVED_A])
+        with open(self.metadata_path, "w") as f:
+            json.dump(_metadata([]), f)
+        processor.health_event_occurred(self._thermal_poll({0}, failing=frozenset({0})), [0, 1], gpu_identities=None)
+        self.assertEqual(self._thermal_events(self.sent[-1]), [(False, (("GPU", "0"),))])
+
+        processor.health_event_occurred(self._thermal_poll({1}), [0, 1])
+        return processor
+
+    def test_held_recovery_waits_while_it_would_clear_a_skipped_gpus_index_only_fault(self) -> None:
+        """A's recovery names GPU 0, so it would clear B's index-only fault while B can still fail."""
+        self._moved_gpu_with_index_only_fault_at_its_old_index()
+
+        self.assertNotIn((True, A0.entities()), self._thermal_events(self.sent[-1]))
+        self.assertTrue(self._thermal_held())
+        # The PCIe check reported both GPUs and has no fault that A's recovery would clear.
+        self.assertIn(A0.entities(), [self._entities(e) for e in self._gpu_sends()[-1] if e.isHealthy])
+
+    def test_held_recovery_goes_out_after_the_skipped_gpus_fault_is_published_with_its_identity(self) -> None:
+        processor = self._moved_gpu_with_index_only_fault_at_its_old_index()
+
+        processor.health_event_occurred(self._thermal_poll({0, 1}, failing=frozenset({0})), [0, 1])
+        self.assertEqual(self._thermal_events(self.sent[-1]), [(False, self.B0.entities()), (True, A0.entities())])
+        self.assertFalse(self._thermal_held())
+
+        processor.health_event_occurred(self._thermal_poll({0}), [0, 1])
+        self.assertEqual(self._thermal_events(self.sent[-1]), [(True, (("GPU", "0"),)), (True, self.B0.entities())])
+
+    def test_held_recovery_goes_out_after_the_skipped_gpus_own_recovery(self) -> None:
+        b_recovery = (True, (("GPU", "0"),))
+        for name, evaluated in (("same poll", {0, 1}), ("later poll", {0})):
+            with self.subTest(name):
+                self.sent.clear()
+                processor = self._moved_gpu_with_index_only_fault_at_its_old_index()
+
+                processor.health_event_occurred(self._thermal_poll(evaluated), [0, 1])
+                if evaluated == {0}:
+                    # A is not sampled, so its recovery still waits for A, but no fault of B holds it any more.
+                    self.assertEqual(self._thermal_events(self.sent[-1]), [b_recovery])
+                    self.assertTrue(self._thermal_held())
+                    processor.health_event_occurred(self._thermal_poll({1}), [0, 1])
+                    self.assertEqual(self._thermal_events(self.sent[-1]), [(True, A0.entities())])
+                else:
+                    self.assertEqual(self._thermal_events(self.sent[-1]), [b_recovery, (True, A0.entities())])
+                self.assertFalse(self._thermal_held())
+
+    def test_held_recovery_without_an_overlapping_fault_goes_out_when_its_gpu_reports(self) -> None:
+        device_inventory.save(self.inventory_path, {A0.uuid: A0})
+        processor = self._processor([self.B0, self.MOVED_A])
+        # B's thermal fault names its PCI address and UUID, so A's recovery does not clear it.
+        processor.health_event_occurred(self._thermal_poll({0}, failing=frozenset({0})), [0, 1])
+        self.assertIn((False, self.B0.entities()), self._thermal_events(self.sent[-1]))
+        self.assertTrue(self._thermal_held())
+
+        processor.health_event_occurred(self._thermal_poll({1}), [0, 1])
+        self.assertEqual(self._thermal_events(self.sent[-1]), [(True, A0.entities())])
+        self.assertFalse(self._thermal_held())
+
+    def test_held_recovery_and_republished_fault_are_retried_together_after_a_failed_send(self) -> None:
+        processor = self._moved_gpu_with_index_only_fault_at_its_old_index()
+
+        self.send_result = False
+        processor.health_event_occurred(self._thermal_poll({0, 1}, failing=frozenset({0})), [0, 1])
+        failed = self._thermal_events(self.sent[-1])
+        self.assertEqual(failed, [(False, self.B0.entities()), (True, A0.entities())])
+        self.assertTrue(self._thermal_held())
+
+        # The failed send changed nothing: a poll that skips B still holds the recovery.
+        self.send_result = True
+        sends = len(self.sent)
+        processor.health_event_occurred(self._thermal_poll({1}), [0, 1])
+        self.assertEqual(
+            [self._thermal_events(batch) for batch in self.sent[sends:] if self._thermal_events(batch)], []
+        )
+        self.assertTrue(self._thermal_held())
+
+        processor.health_event_occurred(self._thermal_poll({0, 1}, failing=frozenset({0})), [0, 1])
+        self.assertEqual(self._thermal_events(self.sent[-1]), failed)
+        self.assertFalse(self._thermal_held())
+
     def test_recovery_waits_until_its_check_reports_the_gpu(self) -> None:
         device_inventory.save(self.inventory_path, {A0.uuid: A0})
         new_gpu = GpuRecord(uuid="GPU-cccc", index="0", pci="0000:17:00.0")
