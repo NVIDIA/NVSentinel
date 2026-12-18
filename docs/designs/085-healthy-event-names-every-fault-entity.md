@@ -10,7 +10,7 @@ ADR-079 clears a fault only when every entity of the healthy event belongs to th
 
 In database mode, a healthy event with entities clears a stored fault when it names every entity of that fault. Extra entities in the event do not matter. fault-quarantine applies the rule live and in the cold-start replay. In both datastore modes, platform-connectors applies it to node-condition messages: a healthy event removes a message when it names every entity in the message, within the existing error-code scoping ([#2779](https://github.com/NVIDIA/NVSentinel/issues/2779)). A healthy event with no entities still clears every fault of its check in the datastore; when it supplies error codes, the datastore fault matchers clear only faults with those codes, while the node-condition sink clears the whole condition.
 
-This is the same set rule as Kubernetes mode ([ADR-067](067-nodehealth-remediation-without-a-database.md), `clears()` in `store-client/pkg/datastore/providers/kubernetes/fault.go`). The modes still differ in detail: Kubernetes mode also applies `detailEntities` and keeps at most eight identity entities of a fault. The rule is plain set logic. fault-quarantine knows no entity types, component classes or vendors, and the configuration does not change.
+This is the same set rule as Kubernetes mode ([ADR-067](067-nodehealth-remediation-without-a-database.md), `clears()` in `store-client/pkg/datastore/providers/kubernetes/fault.go`). The modes still differ in detail: Kubernetes mode also applies `detailEntities` and keeps at most eight identity entities of a fault. fault-quarantine knows no entity types, component classes or vendors, and the configuration does not change.
 
 | Fault entities | Healthy event entities | ADR-079 | ADR-085 |
 |---|---|---|---|
@@ -27,7 +27,7 @@ This is the same set rule as Kubernetes mode ([ADR-067](067-nodehealth-remediati
 - `entityMatches` (`healthEventsAnnotation`) matches a stored key when the healthy event names the key's entity and every entity of its fault (`faultEntitiesOf`).
 - `entitiesMatchMessage` (platform-connectors) matches the identity kept in the message text, including shortened tokens such as `GPU_UUID:GPU-8614...`. An entry cut at the message length limit, which has lost its Recommended Action and possibly entities, keeps the earlier rule: it must contain every entity of the healthy event. A message with no entities is not removed by a healthy event with entities.
 - The cold-start replay uses the same rule. Known limitation: cold start does not re-derive how per-device faults replaced a stored multi-device fault, so after a restart such a fault can stay until its own recovery; no current monitor publishes multi-device faults.
-- gpu-health-monitor publishes an active fault again when no event published for it names every entity it knows now. Otherwise a fault published as `GPU:0`, before the GPU's PCI address and UUID were known, would be cleared by the held recovery of the GPU that it replaced (ADR-079). The new event goes out in the same batch, before that recovery, and keeps the `RESTART_VM` of the first event; the node stays cordoned until the new GPU recovers.
+- Before gpu-health-monitor sends a held recovery for a GPU index (ADR-079), it publishes that index's active fault again with the GPU's PCI address and UUID if the fault was published as `GPU:0` before they were known; under this rule, the recovery would clear it. The new event goes first in the same batch and keeps `RESTART_VM`. Without a held recovery, the monitor does not publish a fault again.
 
 ## Rationale
 
@@ -46,6 +46,7 @@ This is the same set rule as Kubernetes mode ([ADR-067](067-nodehealth-remediati
 - When nic-health-monitor cannot read a card's PCI address, a card fault is `{NIC:mlx5_0}`, and a port healthy event `{NIC:mlx5_0, NICPort:1}` clears it while the anomaly remains.
 - A fault that names several devices clears only when one healthy event names all of them; no current monitor sends one.
 - A healthy event with fewer entities than the fault still does not clear it, such as an XID 154 recovery after a pod restart against an XID 74 fault.
+- Known limitation: like the existing republish for another GPU at the same index, that event can add drain or remediation work for the new GPU's fault.
 
 ### Mitigations
 
@@ -68,7 +69,7 @@ This is the same set rule as Kubernetes mode ([ADR-067](067-nodehealth-remediati
 
 ## Notes
 
-- fault-quarantine cannot tell such a `GPU:0` fault from the monitor-restart row of the table, so the monitor, which knows the device, handles it.
+- fault-quarantine cannot tell that `GPU:0` fault from the monitor-restart row, so the monitor handles it.
 
 ## References
 
