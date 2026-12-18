@@ -452,32 +452,20 @@ func keyMatchesEvent(storedKey HealthEventKey, storedEvent, event *protos.Health
 }
 
 // entityMatches: any entity matches when the event lists none. A healthy
-// event matches a listed key only when its entities belong to the fault that
-// owns the key, so a healthy event for one device cannot clear a key that
-// another device's current fault uses.
+// event matches a listed key only when it names the key's entity and every
+// entity of the fault that owns the key. Extra entities in the event do not
+// matter, so a recovery that names more than the fault still clears it, while
+// a recovery for another device, which names another value for one of the
+// fault's entities, does not. This is the rule of Kubernetes mode (clears in
+// store-client/pkg/datastore/providers/kubernetes/fault.go), without its
+// detailEntities exception (ADR-085).
 func entityMatches(storedKey HealthEventKey, storedEvent, event *protos.HealthEvent) bool {
 	if len(event.EntitiesImpacted) == 0 {
 		return true
 	}
 
-	return entityInEvent(storedKey, event) && (!event.IsHealthy || entitiesBelongToFault(event, storedEvent))
-}
-
-// entitiesBelongToFault reports whether every entity of the healthy event
-// belongs to the stored fault, that is, the fault names the same entity type
-// with the same value.
-func entitiesBelongToFault(event, storedEvent *protos.HealthEvent) bool {
-	faultEntities := faultEntitiesOf(storedEvent)
-
-	for _, e := range event.EntitiesImpacted {
-		if !slices.ContainsFunc(faultEntities, func(f *protos.Entity) bool {
-			return f.GetEntityType() == e.GetEntityType() && f.GetEntityValue() == e.GetEntityValue()
-		}) {
-			return false
-		}
-	}
-
-	return true
+	return entityInEvent(storedKey, event) &&
+		(!event.IsHealthy || containsAllEntities(event.EntitiesImpacted, faultEntitiesOf(storedEvent)))
 }
 
 // sameFaultEntities reports whether two stored faults name the same entities, in any order.

@@ -280,6 +280,55 @@ class TestProcessorInventory(unittest.TestCase):
         self.assertGreater(events.index(old[0]), 0)
         self.assertEqual(device_inventory.load(self.inventory_path).gpus, {new_gpu.uuid: new_gpu})
 
+    def test_replaced_gpu_fault_published_by_index_is_published_again_before_old_entities_clear(self) -> None:
+        """B replaces A and fails before its UUID is known, so its fault names only GPU 0. A's recovery names
+        GPU 0 too, so it would clear B's fault. B's fault is published again with B's entities before it."""
+        device_inventory.save(self.inventory_path, {A0.uuid: A0})
+        new_gpu = GpuRecord(uuid="GPU-cccc", index="0", pci="0000:17:00.0")
+        processor = self._processor([new_gpu])
+        # Neither DCGM nor the metadata file names the GPU yet.
+        with open(self.metadata_path, "w") as f:
+            json.dump(_metadata([]), f)
+
+        processor.health_event_occurred(self._poll(failing_gpu=0), [0], gpu_identities=None)
+        [index_only] = self._gpu_sends()[-1]
+        self.assertEqual(self._entities(index_only), (("GPU", "0"),))
+        self.assertEqual(index_only.recommendedAction, platformconnector_pb2.RESTART_VM)
+
+        processor.health_event_occurred(self._poll(failing_gpu=0), [0])
+        events = self._gpu_sends()[-1]
+        self.assertEqual(
+            [(e.isHealthy, self._entities(e)) for e in events], [(False, new_gpu.entities()), (True, A0.entities())]
+        )
+        self.assertEqual(events[0].recommendedAction, platformconnector_pb2.RESTART_VM)
+        self.assertEqual(list(events[0].errorCode), ["GPU_ERROR"])
+
+        # The fault is published once with B's entities, and its recovery names both published lists.
+        processor.health_event_occurred(self._poll(failing_gpu=0), [0])
+        self.assertEqual(len(self._gpu_sends()), 2)
+        processor.health_event_occurred(self._poll(), [0])
+        recoveries = self._gpu_sends()[-1]
+        self.assertTrue(all(e.isHealthy for e in recoveries))
+        self.assertEqual({self._entities(e) for e in recoveries}, {(("GPU", "0"),), new_gpu.entities()})
+
+    def test_fault_published_by_index_is_not_published_again_without_a_held_recovery(self) -> None:
+        """With no GPU replaced, a fault published before the GPU's UUID was known is not published again when
+        the UUID becomes known: another actionable event could start a second remediation of the same fault."""
+        device_inventory.save(self.inventory_path, {A0.uuid: A0})
+        processor = self._processor([A0])
+        with open(self.metadata_path, "w") as f:
+            json.dump(_metadata([]), f)
+
+        processor.health_event_occurred(self._poll(failing_gpu=0), [0], gpu_identities=None)
+        [index_only] = self._gpu_sends()[-1]
+        self.assertEqual(self._entities(index_only), (("GPU", "0"),))
+
+        processor.health_event_occurred(self._poll(failing_gpu=0), [0])
+        self.assertEqual(len(self._gpu_sends()), 1)
+
+        processor.health_event_occurred(self._poll(), [0])
+        self.assertEqual([self._entities(e) for e in self._gpu_sends()[-1]], [(("GPU", "0"),)])
+
     def test_recovery_waits_until_its_check_reports_the_gpu(self) -> None:
         device_inventory.save(self.inventory_path, {A0.uuid: A0})
         new_gpu = GpuRecord(uuid="GPU-cccc", index="0", pci="0000:17:00.0")

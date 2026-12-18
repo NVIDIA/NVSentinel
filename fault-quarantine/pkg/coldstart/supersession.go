@@ -183,8 +183,7 @@ type eventCoverage struct {
 	candidateHealthy      bool
 	candidateCodeWildcard bool
 	// candidateEntities are the entities of the candidate event. A newer healthy event
-	// covers a fault only when every entity it names is one of these, as live matching
-	// requires.
+	// covers a fault only when it names every one of these, as live matching requires.
 	candidateEntities []*protos.Entity
 	remaining         map[eventEffect]struct{}
 	shadowing         []shadow
@@ -652,9 +651,9 @@ func (c *eventCoverage) identityFullyCoveredBy(candidate eventEffect, newer *pro
 		return false
 	}
 
-	// Live matching clears a fault's effect only when every entity of the recovery
-	// belongs to that fault.
-	return entitiesBelongTo(newer.GetEntitiesImpacted(), c.candidateEntities)
+	// Live matching clears a fault's effect only when the recovery names every entity
+	// of that fault (entityMatches in healthEventsAnnotation).
+	return namesAllEntities(newer.GetEntitiesImpacted(), c.candidateEntities)
 }
 
 func namesEffectEntity(event *protos.HealthEvent, effect eventEffect) bool {
@@ -667,11 +666,11 @@ func namesEffectEntity(event *protos.HealthEvent, effect eventEffect) bool {
 	return false
 }
 
-// entitiesBelongTo reports whether every entity of entities has the same type and value
-// as an entity of fault.
-func entitiesBelongTo(entities, fault []*protos.Entity) bool {
-	for _, entity := range entities {
-		if !slices.ContainsFunc(fault, func(f *protos.Entity) bool {
+// namesAllEntities reports whether entities has an entity with the same type and value
+// as each entity of fault. Other entities in entities do not matter.
+func namesAllEntities(entities, fault []*protos.Entity) bool {
+	for _, f := range fault {
+		if !slices.ContainsFunc(entities, func(entity *protos.Entity) bool {
 			return f.GetEntityType() == entity.GetEntityType() && f.GetEntityValue() == entity.GetEntityValue()
 		}) {
 			return false

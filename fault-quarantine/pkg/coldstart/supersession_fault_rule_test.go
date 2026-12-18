@@ -16,6 +16,7 @@ package coldstart
 
 import (
 	"context"
+	"encoding/json"
 	"sort"
 	"testing"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/healthEventsAnnotation"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 	"github.com/nvidia/nvsentinel/store-client/pkg/utils"
@@ -64,8 +66,8 @@ func storeRecords(events []event) []datastore.HealthEventWithStatus {
 // arrive. After a restart, cold start rebuilds the same state from the stored events: it replays
 // the faults first, then the recoveries, and skips what later events already cleared or took over.
 // For each sequence, live replay must leave wantKeys on the node, and cold-start replay must leave
-// the same keys. A recovery removes a key of a fault only when every entity that the recovery
-// names belongs to that fault.
+// the same keys. A recovery removes the keys of a fault only when it names every entity of that
+// fault (#2698). Extra entities in the recovery do not matter.
 func TestColdStartReplay_MatchesLiveReplay(t *testing.T) {
 	gpu := func(index, pci, uuid, errorCode string) []string {
 		return []string{"GPU:" + index + ":" + errorCode, "PCI:" + pci + ":" + errorCode, "GPU_UUID:" + uuid + ":" + errorCode}
@@ -79,6 +81,9 @@ func TestColdStartReplay_MatchesLiveReplay(t *testing.T) {
 		appliedBeforeRestart int
 		// wantKeys: the annotation keys left on the node, as entityType:entityValue:errorCode.
 		wantKeys []string
+		// previousRelease: the annotation that the release before #2607 left on the node.
+		// Live and cold-start replay both begin from it.
+		previousRelease []*protos.HealthEvent
 	}{
 		{
 			name: "faulty GPU swaps slots with a healthy GPU and keeps its fault",
@@ -98,12 +103,76 @@ func TestColdStartReplay_MatchesLiveReplay(t *testing.T) {
 			},
 		},
 		{
-			name: "recovery that names part of the fault clears only that part",
+			name: "recovery that names part of the fault keeps it",
 			events: []event{
 				{entities: gpuEntities("0", "P0", "A")},
 				{healthy: true, entities: []any{typedEntity("PCI", "P0"), typedEntity("GPU_UUID", "A")}},
 			},
-			wantKeys: []string{"GPU:0:"},
+			wantKeys: gpu("0", "P0", "A", ""),
+		},
+		{
+			name: "XID 154 recovery with the GPC, TPC and SM of an earlier XID 13 clears the fault",
+			events: []event{
+				{entities: []any{typedEntity("PCI", "P0"), typedEntity("GPU_UUID", "A")}},
+				{healthy: true, entities: []any{
+					typedEntity("PCI", "P0"), typedEntity("GPU_UUID", "A"),
+					typedEntity("GPC", "0"), typedEntity("TPC", "1"), typedEntity("SM", "0"),
+				}},
+			},
+		},
+		{
+			name: "recovery after a monitor restart names the GPU identity and clears the fault",
+			events: []event{
+				{entities: []any{typedEntity("GPU", "0")}},
+				{healthy: true, entities: gpuEntities("0", "P0", "A")},
+			},
+		},
+		{
+			name: "recovery after a monitor restart clears the fault after a fault-quarantine restart",
+			events: []event{
+				{entities: []any{typedEntity("GPU", "0")}},
+				{healthy: true, entities: gpuEntities("0", "P0", "A")},
+			},
+			appliedBeforeRestart: 1,
+		},
+		{
+			name: "XID 162 cancels XID 163 and names the GPU UUID",
+			events: []event{
+				{entities: []any{typedEntity("PCI", "P0")}, errorCodes: []any{"163"}},
+				{healthy: true, entities: []any{typedEntity("PCI", "P0"), typedEntity("GPU_UUID", "A")}, errorCodes: []any{"163"}},
+			},
+		},
+		{
+			name: "recovery for another GPU at the same index keeps the fault",
+			events: []event{
+				{entities: gpuEntities("0", "P0", "A")},
+				{healthy: true, entities: gpuEntities("0", "P1", "B")},
+			},
+			wantKeys: gpu("0", "P0", "A", ""),
+		},
+		{
+			name: "recovery for the same GPU UUID at another index and PCI address keeps the fault",
+			events: []event{
+				{entities: gpuEntities("0", "P0", "A")},
+				{healthy: true, entities: gpuEntities("1", "P1", "A")},
+			},
+			wantKeys: gpu("0", "P0", "A", ""),
+		},
+		{
+			name:            "NIC fault cut down by the release before #2607 clears through its own recovery",
+			previousRelease: []*protos.HealthEvent{storedFault(typedProto("NIC", "mlx5_1"))},
+			events: []event{
+				{healthy: true, entities: []any{typedEntity("NIC", "mlx5_0"), typedEntity("NICPort", "1")}},
+				{healthy: true, entities: []any{typedEntity("NIC", "mlx5_1"), typedEntity("NICPort", "1")}},
+			},
+		},
+		{
+			name:            "NIC fault cut down by the release before #2607 keeps through another NIC's recovery",
+			previousRelease: []*protos.HealthEvent{storedFault(typedProto("NIC", "mlx5_1"))},
+			events: []event{
+				{healthy: true, entities: []any{typedEntity("NIC", "mlx5_0"), typedEntity("NICPort", "1")}},
+			},
+			wantKeys: []string{"NIC:mlx5_1:"},
 		},
 		{
 			name: "replaced GPU's recovery keeps the faulty replacement's fault",
@@ -115,12 +184,20 @@ func TestColdStartReplay_MatchesLiveReplay(t *testing.T) {
 			wantKeys: gpu("0", "P0", "B", ""),
 		},
 		{
-			name: "fault that names two GPUs clears one GPU at a time",
+			name: "fault that names two GPUs does not clear one GPU at a time",
 			events: []event{
 				{entities: append(gpuEntities("0", "P0", "A"), gpuEntities("1", "P1", "B")...)},
 				{healthy: true, entities: gpuEntities("0", "P0", "A")},
+				{healthy: true, entities: gpuEntities("1", "P1", "B")},
 			},
-			wantKeys: gpu("1", "P1", "B", ""),
+			wantKeys: append(gpu("0", "P0", "A", ""), gpu("1", "P1", "B", "")...),
+		},
+		{
+			name: "fault that names two GPUs clears through a recovery that names both",
+			events: []event{
+				{entities: append(gpuEntities("0", "P0", "A"), gpuEntities("1", "P1", "B")...)},
+				{healthy: true, entities: append(gpuEntities("1", "P1", "B"), gpuEntities("0", "P0", "A")...)},
+			},
 		},
 		{
 			name: "later fault takes over the entities it shares with an earlier fault",
@@ -178,7 +255,7 @@ func TestColdStartReplay_MatchesLiveReplay(t *testing.T) {
 			wantKeys:             gpu("0", "P0", "B", "48"),
 		},
 		{
-			name: "recovery after a restart keeps what a later partial recovery left of a replacement's fault",
+			name: "recovery after a restart keeps a replacement's fault that a later partial recovery does not clear",
 			events: []event{
 				{entities: gpuEntities("0", "P0", "A"), errorCodes: []any{"48"}},
 				{healthy: true, entities: gpuEntities("0", "P0", "A"), errorCodes: []any{"48"}},
@@ -186,7 +263,7 @@ func TestColdStartReplay_MatchesLiveReplay(t *testing.T) {
 				{healthy: true, entities: []any{typedEntity("GPU_UUID", "B")}, errorCodes: []any{"48"}},
 			},
 			appliedBeforeRestart: 1,
-			wantKeys:             []string{"GPU:0:48", "PCI:P0:48"},
+			wantKeys:             gpu("0", "P0", "B", "48"),
 		},
 		{
 			name: "recovery after a restart clears when a moved GPU faults and recovers later",
@@ -231,7 +308,7 @@ func TestColdStartReplay_MatchesLiveReplay(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			records := storeRecords(tt.events)
 
-			live := healthEventsAnnotation.NewHealthEventsAnnotationMap()
+			live := previousReleaseAnnotation(t, tt.previousRelease)
 			for _, record := range records {
 				parsed, err := parseStoredRecord(record)
 				require.NoError(t, err)
@@ -243,7 +320,7 @@ func TestColdStartReplay_MatchesLiveReplay(t *testing.T) {
 				}
 			}
 
-			cold := healthEventsAnnotation.NewHealthEventsAnnotationMap()
+			cold := previousReleaseAnnotation(t, tt.previousRelease)
 			for _, record := range records[:tt.appliedBeforeRestart] {
 				parsed, err := parseStoredRecord(record)
 				require.NoError(t, err)
@@ -295,6 +372,38 @@ func TestColdStartReplay_MatchesLiveReplay(t *testing.T) {
 			assert.Equal(t, want, annotationKeys(cold), "cold-start replay")
 		})
 	}
+}
+
+// previousReleaseAnnotation loads faults from an annotation that the release before #2607 wrote: plain
+// events, without the fault entities in their metadata.
+func previousReleaseAnnotation(
+	t *testing.T,
+	faults []*protos.HealthEvent,
+) *healthEventsAnnotation.HealthEventsAnnotationMap {
+	t.Helper()
+
+	hem := healthEventsAnnotation.NewHealthEventsAnnotationMap()
+	if len(faults) == 0 {
+		return hem
+	}
+
+	data, err := json.Marshal(faults)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(data, hem))
+
+	return hem
+}
+
+// storedFault is a fault of the check that recoveryRecord writes.
+func storedFault(entities ...*protos.Entity) *protos.HealthEvent {
+	return &protos.HealthEvent{
+		Version: 1, Agent: "gpu-health-monitor", ComponentClass: "GPU", CheckName: "GpuNvlinkWatch",
+		NodeName: "node-a", IsFatal: true, EntitiesImpacted: entities,
+	}
+}
+
+func typedProto(entityType, value string) *protos.Entity {
+	return &protos.Entity{EntityType: entityType, EntityValue: value}
 }
 
 func annotationKeys(hem *healthEventsAnnotation.HealthEventsAnnotationMap) []string {
