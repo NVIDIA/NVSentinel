@@ -22,6 +22,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/nvidia/nvsentinel/commons/pkg/annotation"
 	cordonlabels "github.com/nvidia/nvsentinel/commons/pkg/labels"
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
@@ -288,6 +289,18 @@ func TestDerive_ValidationRuleSets_AreWalked(t *testing.T) {
 	})
 
 	require.Equal(t, map[string]string{"validate-me": "yes"}, cached)
+
+	annotations := map[string]string{annotation.HandoffKey: "pending", annotation.ValidationSessionKey: "other"}
+	node := &v1.Node{Annotations: annotations}
+	_, err := keys.Transform()(node)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{annotation.HandoffKey: "pending"}, node.Annotations)
+
+	cfg.Validation.RuleSets[0].Match.All[0].Expression = "'" + annotation.ValidationSessionKey + "' in node.metadata.annotations"
+	node.Annotations[annotation.ValidationSessionKey] = "other"
+	_, err = Derive(cfg, testOperational()).Transform()(node)
+	require.NoError(t, err)
+	require.Equal(t, "other", node.Annotations[annotation.ValidationSessionKey])
 }
 
 // TestDerive_RuleSetLabelKeys_SurvivePruning covers the labels a rule set

@@ -59,6 +59,10 @@ func (e *recoveryOverlapLookupError) Error() string       { return e.err.Error()
 func (e *recoveryOverlapLookupError) Unwrap() error       { return e.err }
 func (e *recoveryOverlapLookupError) withholdCheckpoint() {}
 
+// ErrRetryHandoff requires replay of a transient failure before FQ has
+// durably transferred the hold. Waiting for LM is never a reason to replay.
+var ErrRetryHandoff = errors.New("retry validation handoff")
+
 type checkpointWithholdingError interface {
 	error
 	withholdCheckpoint()
@@ -234,7 +238,7 @@ func (w *EventWatcher) watchEvents(ctx context.Context) error {
 
 		if processErr := w.processEvent(ctx, event); processErr != nil {
 			var withholdErr checkpointWithholdingError
-			if errors.As(processErr, &withholdErr) {
+			if errors.As(processErr, &withholdErr) || errors.Is(processErr, ErrRetryHandoff) {
 				return fmt.Errorf("live event requires replay before checkpointing: %w", processErr)
 			}
 
@@ -299,6 +303,9 @@ func (w *EventWatcher) processEvent(ctx context.Context, event client.Event) err
 	if skip {
 		return nil
 	}
+
+	ctx = coldstart.WithRecoveryPosition(ctx, w.healthEventStore, healthEventWithStatus.HealthEvent,
+		healthEventWithStatus.CreatedAt, recordUUID)
 
 	processed, err := w.processHealthEvent(ctx, &healthEventWithStatus, recordUUID, eventID)
 	if err != nil {
@@ -642,7 +649,8 @@ func (w *EventWatcher) processHealthEvent(
 }
 
 func withholdTransientRecoveryStatus(ctx context.Context, err error) bool {
-	return coldstart.IsRecoveryContext(ctx) && err != nil && !coldstart.IsPermanentError(err)
+	return errors.Is(err, ErrRetryHandoff) ||
+		(coldstart.IsRecoveryContext(ctx) && err != nil && !coldstart.IsPermanentError(err))
 }
 
 func EmitNodeQuarantineDuration(status *model.Status, healthEventWithStatus *model.HealthEventWithStatus) {

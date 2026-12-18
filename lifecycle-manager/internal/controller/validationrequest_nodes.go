@@ -165,32 +165,36 @@ func (r *ValidationRequestReconciler) addToSessionAndCheckEligibility(ctx contex
 func (r *ValidationRequestReconciler) updateValidationSession(ctx context.Context, nodeName,
 	validationRequestName string, tests []string) error {
 	return r.patchNodeWithRetry(ctx, nodeName, func(node *corev1.Node) (bool, error) {
-		entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
-		if err != nil {
-			return false, err
-		}
-
-		for _, e := range entries {
-			if e.Name == validationRequestName {
-				return false, nil
-			}
-		}
-
-		entries = append(entries, annotationutil.ValidationSessionEntry{Name: validationRequestName, Tests: tests})
-
-		if node.Annotations == nil {
-			node.Annotations = make(map[string]string)
-		}
-
-		annotation, err := annotationutil.MarshalValidationSession(entries)
-		if err != nil {
-			return false, err
-		}
-
-		node.Annotations[annotationutil.ValidationSessionKey] = annotation
-
-		return true, nil
+		return registerSession(node, validationRequestName, tests)
 	})
+}
+
+func registerSession(node *corev1.Node, validationRequestName string, tests []string) (bool, error) {
+	entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
+	if err != nil {
+		return false, err
+	}
+
+	for _, e := range entries {
+		if e.Name == validationRequestName {
+			return false, nil
+		}
+	}
+
+	entries = append(entries, annotationutil.ValidationSessionEntry{Name: validationRequestName, Tests: tests})
+
+	if node.Annotations == nil {
+		node.Annotations = make(map[string]string)
+	}
+
+	annotation, err := annotationutil.MarshalValidationSession(entries)
+	if err != nil {
+		return false, err
+	}
+
+	node.Annotations[annotationutil.ValidationSessionKey] = annotation
+
+	return true, nil
 }
 
 // releaseNodesFromSuccessfulRequest removes the request from the session of every node and releases the scheduling
@@ -209,8 +213,7 @@ func (r *ValidationRequestReconciler) releaseNodesFromSuccessfulRequest(ctx cont
 		var violation *readinessViolation
 
 		err := r.patchNodeWithRetry(ctx, ns.Name, func(node *corev1.Node) (bool, error) {
-			criterion, err := evaluateCriteria(ctx, r.Client, node, r.Config.Validation.Spec.ReadinessCriteria,
-				r.ReadinessPrograms, r.ResourceSliceWatch.Enabled)
+			criterion, err := r.evaluateHandoffReadiness(ctx, node)
 			if err != nil {
 				return false, fmt.Errorf("check readiness of node %q: %w", node.Name, err)
 			}
@@ -221,7 +224,9 @@ func (r *ValidationRequestReconciler) releaseNodesFromSuccessfulRequest(ctx cont
 				return false, nil
 			}
 
-			return releaseNodeFromSession(node, validationRequest.Name, supersedeTests, r.Config.Validation.Spec.SchedulingGate)
+			tests := testsForRelease(node, validationRequest, supersedeTests)
+
+			return releaseNodeFromSession(node, validationRequest.Name, tests, r.Config.Validation.Spec.SchedulingGate)
 		})
 		if err != nil {
 			return nil, fmt.Errorf("release node %q from successful request: %w", ns.Name, err)
@@ -251,8 +256,7 @@ func (r *ValidationRequestReconciler) checkNodesReadyForRelease(ctx context.Cont
 			return nil, fmt.Errorf("get node %q before validation release: %w", ns.Name, err)
 		}
 
-		criterion, err := evaluateCriteria(ctx, r.Client, &node, r.Config.Validation.Spec.ReadinessCriteria,
-			r.ReadinessPrograms, r.ResourceSliceWatch.Enabled)
+		criterion, err := r.evaluateHandoffReadiness(ctx, &node)
 		if err != nil {
 			return nil, fmt.Errorf("check readiness of node %q: %w", ns.Name, err)
 		}
@@ -273,7 +277,7 @@ func (r *ValidationRequestReconciler) releaseNodesFromDeletedRequest(ctx context
 		retainedCriterion := ""
 
 		err := r.patchNodeWithRetry(ctx, ns.Name, func(node *corev1.Node) (bool, error) {
-			schedulingGate, criterion, err := r.schedulingGateForDeletion(ctx, node, validationRequest.Name)
+			schedulingGate, criterion, err := r.schedulingGateForRelease(ctx, node, validationRequest.Name)
 			if err != nil {
 				return false, err
 			}
@@ -296,13 +300,9 @@ func (r *ValidationRequestReconciler) releaseNodesFromDeletedRequest(ctx context
 	return nil
 }
 
-// schedulingGateForDeletion returns the scheduling gate to release when the deleted request leaves the session of the
-// node: the configured gate when the node satisfies the readiness criteria, otherwise nil, so the gate is retained,
-// together with the name of the failing criterion. Whether the session becomes empty is left to releaseNodeFromSession.
-// A criterion that cannot be evaluated against the Node, for example one that indexes a label the Node no longer
-// carries, is treated as failed so the deletion completes with the gate retained instead of waiting for the Node to
-// change.
-func (r *ValidationRequestReconciler) schedulingGateForDeletion(ctx context.Context, node *corev1.Node,
+// Return a gate only if the node is ready. A criterion that fails to
+// evaluate retains the gate, but does not prevent request deletion.
+func (r *ValidationRequestReconciler) schedulingGateForRelease(ctx context.Context, node *corev1.Node,
 	validationRequestName string) (*v1alpha1.SchedulingGateConfig, string, error) {
 	criterion, err := evaluateCriteria(ctx, r.Client, node, r.Config.Validation.Spec.ReadinessCriteria,
 		r.ReadinessPrograms, r.ResourceSliceWatch.Enabled)
@@ -311,7 +311,7 @@ func (r *ValidationRequestReconciler) schedulingGateForDeletion(ctx context.Cont
 			return nil, "", fmt.Errorf("check readiness of node %q: %w", node.Name, err)
 		}
 
-		slog.WarnContext(ctx, "Readiness criterion could not be evaluated while deleting a validation request; "+
+		slog.WarnContext(ctx, "Readiness criterion could not be evaluated during scheduling gate release; "+
 			"treating it as failed", "validationRequest", validationRequestName, "node", node.Name,
 			"criterion", criterion, "error", err)
 	}
@@ -330,7 +330,10 @@ func releaseNodeFromSession(node *corev1.Node, validationRequestName string, sup
 		return false, err
 	}
 
-	remaining, sessionBecameEmpty := removeSessionEntry(entries, validationRequestName, supersedeTests)
+	// Clear older failures now, but keep the successful request as the Node
+	// watch's retry key when quarantine can end without another validation.
+	keepForRetry := supersedeTests != nil && deferRelease(node)
+	remaining, sessionBecameEmpty := removeSessionEntry(entries, validationRequestName, supersedeTests, keepForRetry)
 
 	changed := false
 
@@ -355,7 +358,7 @@ func releaseNodeFromSession(node *corev1.Node, validationRequestName string, sup
 		changed = true
 	}
 
-	if sessionBecameEmpty && applySchedulingGateRelease(node, schedulingGate) {
+	if sessionBecameEmpty && !hasReleaseHold(node) && applySchedulingGateRelease(node, schedulingGate) {
 		changed = true
 	}
 
@@ -426,33 +429,59 @@ func (r *ValidationRequestReconciler) setActiveValidationRequest(ctx context.Con
 	})
 }
 
+func (r *ValidationRequestReconciler) evaluateHandoffReadiness(ctx context.Context, node *corev1.Node) (string, error) {
+	return evaluateCriteria(ctx, r.Client, node, handoffCriteria(node, r.Config.Validation.Spec.ReadinessCriteria),
+		r.ReadinessPrograms, r.ResourceSliceWatch.Enabled)
+}
+
 func (r *ValidationRequestReconciler) fetchDeletedAndNotReadyNodes(ctx context.Context,
 	g *v1alpha1.TestGroupStatus) ([]string, []string, error) {
 	var deletedNodes, nodesFailingReadiness []string
 
 	for _, nodeName := range g.Nodes {
-		var node corev1.Node
-		if err := r.Get(ctx, client.ObjectKey{Name: nodeName}, &node); err != nil {
-			if apierrors.IsNotFound(err) {
-				deletedNodes = append(deletedNodes, nodeName)
-				continue
-			}
-
-			return nil, nil, fmt.Errorf("get node %q: %w", nodeName, err)
-		}
-
-		failedCriteria, err := evaluateCriteria(ctx, r.Client, &node, r.Config.Validation.Spec.ReadinessCriteria,
-			r.ReadinessPrograms, r.ResourceSliceWatch.Enabled)
+		exists, ready, err := r.checkGroupNodeReadiness(ctx, nodeName, g.Phase)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to check node readiness: %w", err)
+			return nil, nil, fmt.Errorf("check readiness of node %q: %w", nodeName, err)
 		}
 
-		if len(failedCriteria) != 0 {
+		if !exists {
+			deletedNodes = append(deletedNodes, nodeName)
+		} else if !ready {
 			nodesFailingReadiness = append(nodesFailingReadiness, nodeName)
 		}
 	}
 
 	return deletedNodes, nodesFailingReadiness, nil
+}
+
+func (r *ValidationRequestReconciler) checkGroupNodeReadiness(ctx context.Context, name string,
+	phase v1alpha1.Phase) (exists, ready bool, err error) {
+	key := client.ObjectKey{Name: name}
+
+	var cached corev1.Node
+	if err := r.Get(ctx, key, &cached); err != nil {
+		return false, false, client.IgnoreNotFound(err)
+	}
+
+	criterion, err := r.evaluateHandoffReadiness(ctx, &cached)
+	if err != nil || phase != v1alpha1.PhaseRunning || criterion != quarantineCriterion {
+		return true, criterion == "", err
+	}
+
+	// The test result can arrive before the Node cache sees the recovery marker.
+	// Confirm quarantine before failing a running attempt and consuming a retry.
+	var live corev1.Node
+	if err := r.APIReader.Get(ctx, key, &live); err != nil {
+		return false, false, client.IgnoreNotFound(err)
+	}
+
+	if live.UID != cached.UID {
+		return false, false, nil
+	}
+
+	criterion, err = r.evaluateHandoffReadiness(ctx, &live)
+
+	return true, criterion == "", err
 }
 
 func (r *ValidationRequestReconciler) patchNodeWithRetry(ctx context.Context, nodeName string,
@@ -483,7 +512,7 @@ func (r *ValidationRequestReconciler) patchNodeWithRetry(ctx context.Context, no
 			return nil
 		}
 
-		patch, err := kubeclient.NodeMergePatch(original, &node)
+		patch, err := kubeclient.VersionedNodeMergePatch(original, &node)
 		if err != nil {
 			return fmt.Errorf("build merge patch for node %q: %w", nodeName, err)
 		}
@@ -497,9 +526,9 @@ func (r *ValidationRequestReconciler) patchNodeWithRetry(ctx context.Context, no
 }
 
 func removeSessionEntry(entries []annotationutil.ValidationSessionEntry, validationRequestName string,
-	supersedeTests []string) (remaining []annotationutil.ValidationSessionEntry, sessionBecameEmpty bool) {
+	supersedeTests []string, keepEntry bool) (remaining []annotationutil.ValidationSessionEntry, sessionBecameEmpty bool) {
 	for _, e := range entries {
-		if e.Name == validationRequestName {
+		if !keepEntry && e.Name == validationRequestName {
 			continue
 		}
 

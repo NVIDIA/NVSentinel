@@ -490,6 +490,8 @@ func recoverStoredEvent(
 		return &StoredEventCompletion{DocumentID: documentID, Result: ProcessResultSuperseded}, nil
 	}
 
+	ctx = WithRecoveryPosition(ctx, resolver.store, event.parsed.HealthEvent, event.record.CreatedAt, documentID.String)
+
 	result, err := processor.ProcessStoredEvent(
 		withRecoveryEffects(ctx, effects), event.parsed, documentID.String)
 	if err != nil {
