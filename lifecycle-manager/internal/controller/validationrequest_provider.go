@@ -307,22 +307,27 @@ func (r *ValidationRequestReconciler) ownedProviderObject(ctx context.Context, v
 	return obj, nil
 }
 
-func (r *ValidationRequestReconciler) checkTestGroupObjectDeleted(ctx context.Context, group *v1alpha1.TestGroupStatus,
-	objectName string) (bool, error) {
-	providerCfg := r.Config.Validation.Spec.Providers[group.Provider]
-
-	u := &unstructured.Unstructured{}
-	u.SetGroupVersionKind(providerGVK(providerCfg))
-
-	if err := r.Get(ctx, types.NamespacedName{Name: objectName, Namespace: r.Namespace}, u); err != nil {
-		if apierrors.IsNotFound(err) {
-			return true, nil
-		}
-
-		return false, fmt.Errorf("checking provider resource %q is deleted: %w", objectName, err)
+func (r *ValidationRequestReconciler) awaitingProviderDeletion(ctx context.Context,
+	vr *v1alpha1.ValidationRequest, group *v1alpha1.TestGroupStatus) (bool, error) {
+	if len(group.Attempts) == 0 {
+		return false, nil
 	}
 
-	return false, nil
+	// Losing a node can skip the whole group even while its provider still uses the remaining nodes.
+	previous := group.Attempts[len(group.Attempts)-1]
+	if group.Phase != v1alpha1.PhasePending && !providerInterrupted(previous.FailureReason) {
+		return false, nil
+	}
+
+	provider, ok := r.Config.Validation.Spec.Providers[group.Provider]
+	if !ok {
+		return false, fmt.Errorf("provider %q for group %q is not configured", group.Provider, group.Name)
+	}
+
+	key := client.ObjectKey{Namespace: r.Namespace, Name: previous.ObjectName}
+	obj, err := r.ownedProviderObject(ctx, vr, key, providerGVK(provider))
+
+	return obj != nil, err
 }
 
 func (r *ValidationRequestReconciler) checkTestGroupObjectStatus(ctx context.Context, group *v1alpha1.TestGroupStatus,

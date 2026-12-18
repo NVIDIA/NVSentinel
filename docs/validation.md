@@ -52,7 +52,9 @@ A ValidationRequest without the `nvsentinel.nvidia.com/validation-providers` ann
 
 If you delete a running ValidationRequest, the controller requests deletion of its test resources. The controller keeps the request and its remaining node claims until the provider resources disappear.
 
-A timeout can mark a ValidationRequest as `Failed` while a test Job still terminates. If you delete that request, the controller waits for the Job to disappear before it removes the failed session entry. If deletion stalls, check the provider configuration and the finalizers on the test resources. If the controller cannot find the original provider type, restore its configuration.
+A timeout, a readiness failure or a node deletion can interrupt a running test. The controller keeps the active claims on the remaining nodes until the test resource disappears. Other ValidationRequests for those nodes wait.
+
+If you delete a `Failed` request, the controller waits for its test resources to disappear before it removes the failed session entry. If deletion stalls, check the provider configuration and the finalizers on the test resources. If the controller cannot find the original provider type, restore its configuration.
 
 The controller removes the session entry when it finishes deletion. If this is the last entry, either condition can prevent node release.
 
