@@ -37,7 +37,8 @@ func TestNormalizeEndpoint_ValidationRules_NormalizesOrRejectsEndpoint(t *testin
 		want    string
 		wantErr string
 	}{
-		{name: "unset defaults to production", raw: "", want: DefaultAPIEndpoint},
+		{name: "unset defaults to production", raw: "", want: "https://cloud.lambda.com"},
+		{name: "production host accepted", raw: "https://cloud.lambda.com", want: "https://cloud.lambda.com"},
 		{name: "trailing slash trimmed", raw: "https://cloud.lambda.ai/", want: "https://cloud.lambda.ai"},
 		// Paths are appended by concatenation, so one leftover slash is enough
 		// to send every request to a doubled path.
@@ -82,6 +83,48 @@ func TestNormalizeEndpoint_ValidationRules_NormalizesOrRejectsEndpoint(t *testin
 				assert.ErrorContains(t, err, tt.wantErr)
 				// Every rejection names the setting, so the operator knows
 				// which value to fix.
+				assert.ErrorContains(t, err, testSetting)
+
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// TestNormalizeEndpointOverride_ValidationRules_NormalizesOrRejectsOverride checks
+// the override accepts a fake API on any host, over http too, and still refuses
+// the URL parts that NormalizeEndpoint refuses.
+func TestNormalizeEndpointOverride_ValidationRules_NormalizesOrRejectsOverride(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		want    string
+		wantErr string
+	}{
+		{
+			name: "http in-cluster service accepted",
+			raw:  "http://csp-api-mock.nvsentinel.svc.cluster.local:8080",
+			want: "http://csp-api-mock.nvsentinel.svc.cluster.local:8080",
+		},
+		{name: "https on any host accepted, trailing slash trimmed", raw: "https://fake.example.com/", want: "https://fake.example.com"},
+		{name: "userinfo rejected", raw: "http://user:pass@fake.example.com", wantErr: "must not include userinfo"},
+		{name: "query rejected", raw: "http://fake.example.com?x=1", wantErr: "query parameters"},
+		{name: "bare query mark rejected", raw: "http://fake.example.com?", wantErr: "query parameters"},
+		{name: "bare fragment mark rejected", raw: "http://fake.example.com#", wantErr: "fragments"},
+		{name: "non-http scheme rejected", raw: "ftp://fake.example.com", wantErr: "must be an absolute http or https URL"},
+		{name: "host only rejected", raw: "fake.example.com", wantErr: "must be an absolute http or https URL"},
+		{name: "scheme without host rejected", raw: "http://", wantErr: "has no host"},
+		{name: "port without host rejected", raw: "http://:8080", wantErr: "has no host"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := NormalizeEndpointOverride(testSetting, tt.raw)
+			if tt.wantErr != "" {
+				assert.ErrorContains(t, err, tt.wantErr)
 				assert.ErrorContains(t, err, testSetting)
 
 				return

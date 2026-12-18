@@ -23,14 +23,15 @@ image:
   tag: ""
 
 nvhv:
-  # NVHV image, required. Neither NVSentinel nor NVHV publishes one; the
-  # image that NVHV's own build produces has neither of these, so the image
-  # you build must add them:
+  # Build the required NVHV image with these tools and libraries:
   # - journalctl (systemd 236 or later), which NVHV runs to read Xid and
   #   link-flap events from the host journal mounted below.
-  # - the DCGM 4 client library (libdcgm.so.4), matching the cluster's
-  #   hostengine; without it, NVHV's DCGM checks fail to collect. The
-  #   hostengine address comes from global.dcgm.
+  # - the DCGM 4 client library (libdcgm.so.4), needed when dcgm.enabled is
+  #   true. NVHV loads libdcgm.so.4 dynamically, so package it from the same
+  #   DCGM release as the cluster's nv-hostengine where practical
+  #   (https://docs.nvidia.com/datacenter/dcgm/latest/reference/command-line-reference/nv-hostengine.html).
+  #   The hostengine address comes from global.dcgm.
+  # - curl for the default DCGM liveness probe.
   image:
     repository: ""
     tag: ""
@@ -38,8 +39,9 @@ nvhv:
   command: ["/health-validation"]
   # Loopback port of NVHV's gRPC verdict API; only the monitor in the same pod
   # calls it.
-  # With global.dcgm.mode external-hostengine the pod uses host networking, so
-  # this port binds on the node's loopback and must be free there.
+  # When dcgm.enabled is true with global.dcgm.mode external-hostengine, the pod
+  # uses host networking, so this port binds on the node's loopback and must be
+  # free there.
   port: 8080
   # Root without capabilities: the host journal files are owned by root.
   securityContext:
@@ -58,6 +60,11 @@ nvhv:
   journalHostPaths:
     - /var/log
     - /run/log
+  # {} enables the sidecar probe only when dcgm.enabled is true. It runs
+  # curl against /healthz on 127.0.0.1 at nvhv.port every 30s (5s timeout,
+  # 3 failures). Set {enabled: false} to disable it. A complete Kubernetes
+  # probe replaces the default, even when DCGM is off.
+  livenessProbe: {}
   resources:
     limits:
       cpu: "1"
@@ -66,29 +73,86 @@ nvhv:
       cpu: 100m
       memory: 256Mi
 
+# DCGM passive health-watch checks (dcgm_health_*), opt-in.
+# Independent of Xid checks and top-level NVHVUnreachable handling.
+dcgm:
+  # Enable NVHV's seven passive GPU DCGM health-system watches (PCIe, NVLink,
+  # Memory, InfoROM, Thermal, Power, Driver) plus per-category catch-alls,
+  # NVHVDcgmConnectivityFailure, and NVHVGpuDcgmCollectionFailure.
+  # Must be a YAML boolean (true or false). Requires global.nvhvHealthMonitor.enabled
+  # and a reachable nv-hostengine (operator-service with global.dcgm.enabled: true,
+  # or external-hostengine).
+  # Mounts the parent of global.metadataPath read-only for the chassis serial.
+  # The file path must be absolute and inside a subdirectory of /.
+  enabled: false
+  # Processing strategy for DCGM watch and DCGM outage health events:
+  # STORE_ONLY or EXECUTE_REMEDIATION. Empty inherits processingStrategy below.
+  # The configured strategy also applies to recovery after a restart.
+  processingStrategy: ""
+  # DCGM error codes to drop before they become health events (dedicated
+  # per-code dcgm_health_* checks only). Entries support plain names
+  # (normalizing CLOCK_THROTTLE_* aliases to CLOCKS_EVENT_*) and optional
+  # :WARN or :FAIL severity suffixes (case-insensitive).
+  # Set to [] to report all codes.
+  suppressedErrorCodes:
+    - DCGM_FR_CLOCK_THROTTLE_POWER
+    - DCGM_FR_CLOCKS_EVENT_POWER
+    - DCGM_FR_CLOCK_THROTTLE_THERMAL
+    - DCGM_FR_CLOCKS_EVENT_THERMAL
+    - DCGM_FR_NVLINK_EFFECTIVE_BER_THRESHOLD
+    - DCGM_FR_NVLINK_SYMBOL_BER_THRESHOLD
+  # Optional map overriding NVHV actions (and resulting isFatal) per code and
+  # severity for dedicated per-code dcgm_health_* checks. Key format:
+  # "DCGM_FR_<NAME>" (targets FAIL), "DCGM_FR_<NAME>:FAIL", or
+  # "DCGM_FR_<NAME>:WARN". Valid actions: NONE, COMPONENT_RESET,
+  # CONTACT_SUPPORT, RUN_FIELDDIAG, RESTART_VM, RESTART_BM, REPLACE_VM,
+  # RUN_DCGMEUD. Catch-all (dcgm_health_unknown_*) WARN and FAIL incidents
+  # always emit numeric codes as non-fatal NONE and cannot be overridden or
+  # suppressed.
+  # Example:
+  #   DCGM_FR_NVLINK_ERROR_CRITICAL: NONE
+  #   "DCGM_FR_CORRUPT_INFOROM:WARN": COMPONENT_RESET
+  actionOverrides: {}
+
 pollInterval: 15s
+
+# Timeout of one NVHV Evaluate gRPC call. Keep it above NVHV's 120s server
+# request timeout so slow or stuck sources return structured collection errors.
+requestTimeout: 160s
 
 # How long NVHV may stay unreachable before the monitor sends NVHVUnreachable.
 unreachableThreshold: 5m
 
-# How long a kind of check (Xid, GPU, node, ...) may keep failing to collect its
-# data while NVHV answers, before the monitor sends NVHV<kind>CollectionFailure.
+# How long DCGM connectivity, GPU health collection, or a non-DCGM kind of
+# check may keep failing while NVHV answers before NVHVDcgmConnectivityFailure,
+# NVHVGpuDcgmCollectionFailure, or NVHV<kind>CollectionFailure is sent.
 collectionFailureThreshold: 5m
 
-# Processing strategy of every event: STORE_ONLY (the default) records the events
-# and never acts on them; EXECUTE_REMEDIATION lets NVSentinel act on them. Faults
-# get no recovery event (only NVHVUnreachable and NVHV<kind>CollectionFailure
-# do), so use EXECUTE_REMEDIATION only if something else clears them, or nodes
-# stay cordoned.
+# How NVSentinel handles this monitor's events. Xid events use
+# xid.processingStrategy and DCGM events use dcgm.processingStrategy instead
+# when set.
+# - STORE_ONLY (default): only records them.
+# - EXECUTE_REMEDIATION: acts on them, for example cordons the node.
 processingStrategy: STORE_ONLY
+
+xid:
+  # Sends the Xid errors that NVHV finds as NVHVXIDError events. A GPU reset, a
+  # reboot, or Xid 154 going back to None clears the fault.
+  # When on, the monitor runs as root to read the host journal. It also reads
+  # the GPU metadata file (global.metadataPath).
+  # Needs the metadata collector and an NVHV version with Xid support.
+  enabled: false
+  # What NVSentinel does with Xid events. "" (default) uses processingStrategy.
+  # Changing it to STORE_ONLY does not clear faults that are already raised.
+  processingStrategy: ""
 
 # "socket" sends events to the node-local platform connector; "deployment"
 # to the central platform connector (HEALTH_PUBLISH_*).
 publishTo: socket
 
-# Host directory for the monitor's state file: the Xid window position and the
-# raised outage events (NVHVUnreachable, NVHV<kind>CollectionFailure), so a
-# restarted monitor continues the window and still sends their healthy events.
+# Host directory where the monitor saves its progress (the Xid window position
+# and raised outages; for DCGM, only active EXECUTE_REMEDIATION outage scopes),
+# so a restart continues from there.
 stateHostPath: /var/lib/nvsentinel/nvhv-health-monitor
 
 logLevel: info

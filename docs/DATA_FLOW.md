@@ -119,6 +119,7 @@ enum RecommendedAction {
   REPLACE_VM = 25;
   RUN_DCGMEUD = 26;
   CUSTOM = 27;
+  USE_ESCALATION_LADDER = 28;
   UNKNOWN = 99;
 }
 

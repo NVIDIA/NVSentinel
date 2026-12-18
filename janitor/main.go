@@ -34,6 +34,7 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
@@ -56,6 +57,7 @@ import (
 	janitormetrics "github.com/nvidia/nvsentinel/janitor/pkg/metrics"
 	"github.com/nvidia/nvsentinel/janitor/pkg/ttl"
 	webhookv1alpha1 "github.com/nvidia/nvsentinel/janitor/pkg/webhook/v1alpha1"
+	nodehealthv1alpha1 "github.com/nvidia/nvsentinel/store-client/api/v1alpha1"
 )
 
 var (
@@ -64,6 +66,12 @@ var (
 	version = "dev"
 	commit  = "none"
 	date    = "unknown"
+)
+
+// Modes of the janitor binary. ttl-controller runs only the TTL controller of Kubernetes mode (ADR-067).
+const (
+	modeJanitor       = "janitor"
+	modeTTLController = "ttl-controller"
 )
 
 func init() {
@@ -88,6 +96,8 @@ type runFlags struct {
 	retryPeriod                                      time.Duration
 	enableTTL                                        bool
 	defaultTTL                                       time.Duration
+	mode                                             string
+	nodeHealthIdleTime                               time.Duration
 }
 
 // serverSetup holds the webhook server, metrics options, and optional cert watchers
@@ -144,6 +154,10 @@ func main() {
 func run() error {
 	// 1. Parse flags and resolve pod namespace
 	flags := parseFlags()
+	if flags.mode == modeTTLController {
+		return runTTLController(flags)
+	}
+
 	podNamespace := resolvePodNamespace()
 
 	// 2. Load configuration
@@ -326,6 +340,61 @@ func run() error {
 	return g.Wait()
 }
 
+// runTTLController runs only the TTL controller of Kubernetes mode (ADR-067, "Idle objects"): the delete of idle
+// NodeHealth objects and the open-fault metrics. It loads no janitor configuration and starts no janitor controller,
+// webhook or config server, so it needs no janitor CRD and no webhook certificate. janitor keeps the TTL of its own
+// maintenance CRs. It runs no leader election, so it never takes the Lease of janitor. It needs no election, because
+// each delete is conditional and the chart runs one pod with the Recreate strategy.
+func runTTLController(flags runFlags) error {
+	flags.webhookCertPath = "" // the TTL controller serves no webhook, so it loads no webhook certificate
+
+	setup, err := setupTLSAndServers(flags) // only the metrics options and the metrics certificate watcher are used
+	if err != nil {
+		return err
+	}
+
+	restConfig := ctrl.GetConfigOrDie()
+	restConfig.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+		return auditlogger.NewAuditingRoundTripper(rt)
+	})
+
+	ttlScheme := runtime.NewScheme()
+	utilruntime.Must(clientgoscheme.AddToScheme(ttlScheme))
+	utilruntime.Must(nodehealthv1alpha1.AddToScheme(ttlScheme))
+
+	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
+		Scheme:                 ttlScheme,
+		Cache:                  cache.Options{DefaultTransform: cache.TransformStripManagedFields()},
+		Metrics:                setup.metricsServerOptions,
+		HealthProbeBindAddress: flags.probeAddr,
+	})
+	if err != nil {
+		return fmt.Errorf("create the manager of the TTL controller: %w", err)
+	}
+
+	if err := ttl.SetupNodeHealth(mgr, flags.nodeHealthIdleTime, janitormetrics.GlobalMetrics.IncTTLDeletion); err != nil {
+		return err
+	}
+
+	if setup.metricsCertWatcher != nil {
+		if err := mgr.Add(setup.metricsCertWatcher); err != nil {
+			return fmt.Errorf("add the metrics certificate watcher: %w", err)
+		}
+	}
+
+	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
+		return fmt.Errorf("add the health check: %w", err)
+	}
+
+	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+		return fmt.Errorf("add the ready check: %w", err)
+	}
+
+	slog.Info("Starting the TTL controller of Kubernetes mode", "nodeHealthIdleTime", flags.nodeHealthIdleTime)
+
+	return mgr.Start(ctrl.SetupSignalHandler())
+}
+
 func parseFlags() runFlags {
 	var rf runFlags
 
@@ -367,10 +436,20 @@ func parseFlags() runFlags {
 			"annotation. Only consulted when --enable-ttl=true. Set to 0 to disable automatic "+
 			"defaulting while still honoring per-CR annotations.")
 
+	flag.StringVar(&rf.mode, "mode", modeJanitor, "janitor runs janitor. ttl-controller runs only the TTL "+
+		"controller of Kubernetes mode, which deletes idle NodeHealth objects and exports the open-fault metrics.")
+	flag.DurationVar(&rf.nodeHealthIdleTime, "nodehealth-idle-time", time.Hour, "With --mode=ttl-controller, the "+
+		"time that a NodeHealth object that holds nothing must stay unchanged before the TTL controller deletes it.")
+
 	flag.Parse()
 
 	if rf.defaultTTL < 0 {
 		slog.Error("--default-ttl must be >= 0", "value", rf.defaultTTL)
+		os.Exit(1)
+	}
+
+	if rf.mode != modeJanitor && rf.mode != modeTTLController {
+		slog.Error("--mode must be janitor or ttl-controller", "value", rf.mode)
 		os.Exit(1)
 	}
 

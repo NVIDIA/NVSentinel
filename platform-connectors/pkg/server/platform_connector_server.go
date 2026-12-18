@@ -36,6 +36,7 @@ import (
 
 	"github.com/nvidia/nvsentinel/commons/pkg/healthpub"
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/connectors"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/pipeline"
@@ -143,6 +144,10 @@ func ApplyEventDefaultsAndValidate(events []*pb.HealthEvent) error {
 			return status.Errorf(codes.InvalidArgument,
 				"recommendedAction is CUSTOM but customRecommendedAction is empty (node=%s, agent=%s)",
 				event.NodeName, event.Agent)
+		}
+
+		if err := model.ValidateEscalationActions(event); err != nil {
+			return status.Errorf(codes.InvalidArgument, "%v (node=%s, agent=%s)", err, event.NodeName, event.Agent)
 		}
 	}
 

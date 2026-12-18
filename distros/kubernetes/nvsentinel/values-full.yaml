@@ -266,7 +266,7 @@ global:
 
   # Janitor Module - executes node reboots and terminations
   # Integrates with cloud provider APIs to perform actual maintenance
-  # Supports: AWS, GCP, Azure, OCI, Akamai (LKE), kind (for testing)
+  # Supports: AWS, GCP, Azure, OCI, Akamai (LKE), Verda (Instant Clusters), kind (for testing)
   # Requires: Cloud provider credentials configured
   janitor:
     enabled: false
@@ -423,6 +423,7 @@ platformConnector:
     includeChecks:
       - SysLogsXIDError
       - SysLogsSXIDError
+      - NVHVXIDError
 
   # Health event transformers pipeline
   # Transformers process health events before storage and propagation
@@ -639,9 +640,12 @@ fault-quarantine:
   # Also used for uncordon tracking
   labelPrefix: "k8saas.nvidia.com/"
 
-  # Label selector (key=value) identifying GPU nodes. Override when the cluster uses a
-  # non-standard label key or a value other than "true".
-  gpuNodeLabel: "nvidia.com/gpu.present=true"
+  # Label (key=value) that selects the nodes the circuit breaker counts. Required.
+  managedNodeLabel: "nvidia.com/gpu.present=true"
+
+  # Deprecated: use managedNodeLabel. If you change managedNodeLabel from its default,
+  # managedNodeLabel is used and this key is ignored.
+  gpuNodeLabel: ""
 
   # Circuit breaker prevents quarantining too many GPU nodes at once
   # If the threshold is exceeded, new quarantines are blocked
@@ -675,7 +679,11 @@ fault-quarantine:
     # percentage and maxNodes pair above. Prefer it when the blast radius you care about is
     # a share of the fleet rather than a number of machines, since an absolute count
     # silently changes meaning when the fleet is resized.
-    maxCordonedPercentage: 0
+    #
+    # Unset by default: 0 (off) with a database, and 10 in Kubernetes mode (global.datastore.provider "kubernetes").
+    # In Kubernetes mode, a limit that this percentage gives is at least 2 nodes. A value that you set, 0 included,
+    # applies in every mode.
+    # maxCordonedPercentage: 0
     # Cooldown period after circuit breaker trips
     # Circuit breaker waits this long before attempting to close again
     # Even if node count drops below threshold during cooldown, it stays open
@@ -1102,6 +1110,34 @@ fault-remediation:
       #     nodeName: {{ .NodeName }}
       #     ttlSecondsAfterFinished: 60
 
+  # Stop rule sets
+  # A health event that matches a stop rule set gets no maintenance CR. The node stays
+  # cordoned, and its state label becomes remediation-stopped. The stop is recorded on the
+  # health event and does not count against maxRemediationAttempts.
+  # Rules are CEL expressions. kind Node reads the Node as node. kind HealthEvent reads the
+  # health event as event. Test for a label key before you read it.
+  # Only remediation.stop: true is accepted. The highest priority wins.
+  # Add ruleSets in a separate Helm upgrade after upgrading fault-remediation.
+  # See docs/configuration/fault-remediation.md.
+  ruleSets: []
+  #  - name: hold-for-investigation
+  #    priority: 100
+  #    match:
+  #      all:
+  #        - kind: Node
+  #          expression: >-
+  #            "example.com/hold" in node.metadata.labels &&
+  #            node.metadata.labels["example.com/hold"] == "investigate"
+  #    remediation:
+  #      stop: true
+  #  - name: no-reboot-for-xid-79
+  #    match:
+  #      any:
+  #        - kind: HealthEvent
+  #          expression: "event.errorCode != null && '79' in event.errorCode"
+  #    remediation:
+  #      stop: true
+
   # Retry configuration for node annotation updates
   # After creating maintenance resource, module updates node annotations
   # These settings control retry behavior on failures (conflicts, network issues)
@@ -1273,21 +1309,21 @@ nvhv-health-monitor:
     tag: ""
 
   nvhv:
-    # NVHV image, required. Neither NVSentinel nor NVHV publishes one; the
-    # image that NVHV's own build produces has neither of these, so the image
-    # you build must add them:
+    # Build the required NVHV image with these tools and libraries:
     # - journalctl (systemd 236 or later), to read Xid and link-flap events from
     #   the host journal
-    # - the DCGM 4 client library (libdcgm.so.4), matching the cluster's
-    #   hostengine
+    # - the DCGM 4 client library (libdcgm.so.4), needed when dcgm.enabled is
+    #   true. NVHV loads libdcgm.so.4 dynamically, so package it from the same
+    #   DCGM release as the cluster's nv-hostengine where practical
+    # - curl for the default DCGM liveness probe.
     image:
       repository: ""
       tag: ""
       pullPolicy: IfNotPresent
     command: ["/health-validation"]
-    # Loopback port of NVHV's verdict API. With global.dcgm.mode
-    # external-hostengine the pod uses host networking, so this port must be
-    # free on the node.
+    # Loopback port of NVHV's verdict API. When dcgm.enabled is true with
+    # global.dcgm.mode external-hostengine, the pod uses host networking, so
+    # this port must be free on the node.
     port: 8080
     # Root without capabilities: the host journal files are owned by root
     securityContext:
@@ -1302,6 +1338,9 @@ nvhv-health-monitor:
     journalHostPaths:
       - /var/log
       - /run/log
+    # {} enables the loopback /healthz probe on nvhv.port only with DCGM.
+    # Set {enabled: false} to disable it or supply a complete Kubernetes probe.
+    livenessProbe: {}
     resources:
       limits:
         cpu: "1"
@@ -1310,26 +1349,66 @@ nvhv-health-monitor:
         cpu: 100m
         memory: 256Mi
 
+  # DCGM passive health-watch checks (dcgm_health_*), opt-in.
+  dcgm:
+    # Mounts the parent of global.metadataPath read-only for the chassis serial.
+    # The file path must be absolute and inside a subdirectory of /.
+    enabled: false
+    # Applies to faults and recoveries. Empty inherits processingStrategy (default STORE_ONLY).
+    processingStrategy: ""
+    suppressedErrorCodes:
+      - DCGM_FR_CLOCK_THROTTLE_POWER
+      - DCGM_FR_CLOCKS_EVENT_POWER
+      - DCGM_FR_CLOCK_THROTTLE_THERMAL
+      - DCGM_FR_CLOCKS_EVENT_THERMAL
+      - DCGM_FR_NVLINK_EFFECTIVE_BER_THRESHOLD
+      - DCGM_FR_NVLINK_SYMBOL_BER_THRESHOLD
+    # Optional map overriding NVHV actions per code and severity (dedicated
+    # per-code dcgm_health_* checks only). Catch-all (dcgm_health_unknown_*)
+    # WARN and FAIL incidents always emit numeric codes as non-fatal NONE and
+    # cannot be overridden or suppressed.
+    # "DCGM_FR_<NAME>" (targets FAIL), "DCGM_FR_<NAME>:FAIL", or "DCGM_FR_<NAME>:WARN".
+    actionOverrides: {}
+
   # How often the monitor asks NVHV for a verdict
   pollInterval: 15s
+
+  # Timeout of one NVHV Evaluate gRPC call; keep above NVHV's 120s request timeout
+  requestTimeout: 160s
 
   # How long NVHV may stay unreachable before NVHVUnreachable is sent
   unreachableThreshold: 5m
 
-  # How long a kind of check may keep failing to collect its data, while NVHV
-  # answers, before NVHV<KIND>CollectionFailure is sent
+  # How long DCGM connectivity, GPU health collection, or a non-DCGM kind
+  # of check may keep failing while NVHV answers before
+  # NVHVDcgmConnectivityFailure, NVHVGpuDcgmCollectionFailure, or
+  # NVHV<KIND>CollectionFailure is sent
   collectionFailureThreshold: 5m
 
-  # STORE_ONLY (default) records the events; EXECUTE_REMEDIATION lets NVSentinel
-  # act on them. Faults get no healthy event, so with EXECUTE_REMEDIATION a
-  # cordoned node stays cordoned until something else uncordons it.
+  # How NVSentinel handles this monitor's events. Xid events use
+  # xid.processingStrategy and DCGM events use dcgm.processingStrategy instead
+  # when set.
+  # - STORE_ONLY (default): only records them.
+  # - EXECUTE_REMEDIATION: acts on them, for example cordons the node.
   processingStrategy: STORE_ONLY
+
+  xid:
+    # Sends the Xid errors that NVHV finds as NVHVXIDError events. A GPU reset, a
+    # reboot, or Xid 154 going back to None clears the fault.
+    # When on, the monitor runs as root to read the host journal. It also reads
+    # the GPU metadata file (global.metadataPath).
+    # Needs the metadata collector and an NVHV version with Xid support.
+    enabled: false
+    # What NVSentinel does with Xid events. "" (default) uses processingStrategy.
+    # Changing it to STORE_ONLY does not clear faults that are already raised.
+    processingStrategy: ""
 
   # Where health events go: socket or deployment. See docs/configuration/platform-connectors.md.
   publishTo: socket
 
-  # Host directory of the state file: the Xid window position and the raised
-  # outage events, so a restarted monitor continues from them
+  # Host directory where the monitor saves its progress (the Xid window position
+  # and raised outages; for DCGM, only active EXECUTE_REMEDIATION outage scopes),
+  # so a restart continues from there.
   stateHostPath: /var/lib/nvsentinel/nvhv-health-monitor
 
   logLevel: info
@@ -1485,10 +1564,16 @@ gpu-health-monitor:
     # Consecutive polls an incident must persist, per error code and GPU, before it
     # is published. Codes left out publish on first observation. Motivating case:
     # SXM DCGM_FR_NVLINK_DOWN is briefly asserted after every boot while links train.
+    # GPU_FABRIC_RECOVERY_IN_PROGRESS (NVLink fabric Route Recovery and Access
+    # Timeout Recovery, non-fatal) waits 4 polls, so a recovery that completes
+    # within about a minute publishes no health event. Set it to 1 to publish
+    # every recovery. Helm merges an override map with this default, so {} keeps
+    # it; set the key to null to remove it.
     # Example:
     #   minConsecutivePolls:
     #     DCGM_FR_NVLINK_DOWN: 2
-    minConsecutivePolls: {}
+    minConsecutivePolls:
+      GPU_FABRIC_RECOVERY_IN_PROGRESS: 4
 
   # Additional volume mounts for GPU health monitor
   # Use when monitor needs access to host files

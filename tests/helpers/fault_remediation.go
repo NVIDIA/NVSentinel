@@ -16,13 +16,19 @@ package helpers
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/e2e-framework/klient"
+	"sigs.k8s.io/e2e-framework/klient/k8s/resources"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
@@ -36,6 +42,12 @@ const (
 	FRKeyNamespace
 	FRKeyNodeDrainerConfigMapBackup
 )
+
+// faultRemediationName is the name of the fault-remediation configmap and deployment.
+const faultRemediationName = "fault-remediation"
+
+// faultRemediationLeaseName is the LeaderElectionID in fault-remediation/main.go.
+const faultRemediationLeaseName = "controller-leader-elect-fault-remediation"
 
 const (
 	RebootNodeCRDGroup   = "janitor.dgxc.nvidia.com"
@@ -204,6 +216,66 @@ func rebootNodeNamesForNode(
 	return crList, nil
 }
 
+// ApplyFaultRemediationRuleSets appends the rule sets in ruleSetsPath to the config.toml of the
+// deployed fault-remediation configmap and restarts fault-remediation. The configmap also holds the
+// maintenance templates, so the test adds to the deployed config instead of replacing it.
+//
+// It registers the restore on parent before it changes the configmap, so a failed restart does not
+// leave the rule sets for later tests. Pass the test that owns the feature as parent, not a step.
+func ApplyFaultRemediationRuleSets(
+	ctx context.Context, t, parent *testing.T, c *envconf.Config, ruleSetsPath string,
+) {
+	t.Helper()
+
+	client, err := c.NewClient()
+	require.NoError(t, err)
+
+	ruleSets, err := os.ReadFile(ruleSetsPath)
+	require.NoError(t, err)
+
+	t.Log("Backing up the fault-remediation configmap")
+
+	backupData, err := BackupConfigMap(ctx, client, faultRemediationName, NVSentinelNamespace)
+	require.NoError(t, err)
+
+	restoreCtx := context.WithoutCancel(ctx)
+
+	parent.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(restoreCtx, EventuallyWaitTimeout)
+		defer cancel()
+
+		parent.Log("Restoring the fault-remediation configmap")
+
+		err := createConfigMapFromBytes(cleanupCtx, client, backupData, faultRemediationName, NVSentinelNamespace)
+		if err == nil {
+			err = RestartDeployment(cleanupCtx, parent, client, faultRemediationName, NVSentinelNamespace)
+		}
+
+		assert.NoError(parent, err, "restore the fault-remediation configmap")
+	})
+
+	t.Logf("Appending the rule sets in %s to the fault-remediation config", ruleSetsPath)
+
+	err = retry.RetryOnConflict(ConflictBackoff, func() error {
+		cm := &v1.ConfigMap{}
+		if err := client.Resources().Get(ctx, faultRemediationName, NVSentinelNamespace, cm); err != nil {
+			return err
+		}
+
+		config, ok := cm.Data["config.toml"]
+		if !ok {
+			return fmt.Errorf("configmap %s has no config.toml", faultRemediationName)
+		}
+
+		cm.Data["config.toml"] = config + "\n" + string(ruleSets)
+
+		return client.Resources().Update(ctx, cm)
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, RestartDeployment(ctx, t, client, faultRemediationName, NVSentinelNamespace))
+}
+
 func TriggerFullRemediationFlow(
 	ctx context.Context, t *testing.T, client klient.Client, nodeName string, recommendedAction int,
 ) {
@@ -230,4 +302,40 @@ func TriggerFullRemediationFlow(
 	t.Log("Node cordoned successfully")
 
 	t.Log("Full remediation flow trigger completed")
+}
+
+// WaitForFaultRemediationLeader blocks until a current fault-remediation pod holds the leader election lease.
+// fault-remediation is ready before it leads and does not release the lease when it stops, so a pod that starts
+// after a scale-down or a restart reconciles only after the previous lease expires.
+func WaitForFaultRemediationLeader(ctx context.Context, t *testing.T, c klient.Client) {
+	t.Helper()
+
+	require.Eventually(t, func() bool {
+		lease := &coordinationv1.Lease{}
+		if err := c.Resources().Get(ctx, faultRemediationLeaseName, NVSentinelNamespace, lease); err != nil {
+			t.Logf("Error getting lease %s: %v", faultRemediationLeaseName, err)
+			return false
+		}
+
+		if lease.Spec.HolderIdentity == nil {
+			return false
+		}
+
+		pods := &v1.PodList{}
+		if err := c.Resources(NVSentinelNamespace).List(ctx, pods,
+			resources.WithLabelSelector("app.kubernetes.io/name="+faultRemediationName)); err != nil {
+			t.Logf("Error listing pods: %v", err)
+			return false
+		}
+
+		for _, pod := range pods.Items {
+			// controller-runtime sets the holder identity to the pod hostname, "_" and a UUID.
+			if pod.DeletionTimestamp == nil && strings.HasPrefix(*lease.Spec.HolderIdentity, pod.Name+"_") {
+				t.Logf("fault-remediation pod %s holds the lease", pod.Name)
+				return true
+			}
+		}
+
+		return false
+	}, EventuallyWaitTimeout, WaitInterval, "a fault-remediation pod should hold the leader election lease")
 }

@@ -27,7 +27,13 @@ data:
     percentage = {{ .Values.circuitBreaker.percentage }}
     maxNodes = {{ .Values.circuitBreaker.maxNodes | default 0 }}
     maxCordonedNodes = {{ .Values.circuitBreaker.maxCordonedNodes | default 0 }}
-    maxCordonedPercentage = {{ .Values.circuitBreaker.maxCordonedPercentage | default 0 }}
+    {{- /* With no value, the standing percentage is 10 in Kubernetes mode (ADR-067) and 0, off, with a database. A
+    value that you set, 0 included, wins. */}}
+    {{- $standing := .Values.circuitBreaker.maxCordonedPercentage }}
+    {{- if and (kindIs "invalid" $standing) (eq ((((.Values.global).datastore).provider) | default "") "kubernetes") }}
+    {{- $standing = 10 }}
+    {{- end }}
+    maxCordonedPercentage = {{ $standing | default 0 }}
     duration = {{ .Values.circuitBreaker.duration | quote }}
     
     {{- range .Values.ruleSets }}

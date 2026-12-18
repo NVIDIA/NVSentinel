@@ -46,6 +46,8 @@ For recoverable GPU faults, NVSentinel can reset individual GPUs instead of rebo
 
 NVSentinel supports MongoDB and PostgreSQL as datastore backends. Both provide change streams for real-time processing of health events. MongoDB uses native change streams. PostgreSQL uses LISTEN/NOTIFY, with polling as a fallback. NVSentinel persists all health events with full audit trails.
 
+Small clusters can use [Kubernetes mode](kubernetes-mode.md) in place of a datastore. In that mode, NVSentinel keeps the open faults of each node in a NodeHealth object, with no history of health events.
+
 ## GPU support
 
 NVSentinel is validated on the following NVIDIA GPU architectures:
@@ -66,7 +68,7 @@ NVSentinel is designed to work with any GPU that the NVIDIA GPU Operator support
 
 ```bash
 helm install nvsentinel oci://ghcr.io/nvidia/nvsentinel \
-  --version v1.35.0 \
+  --version v1.36.0 \
   --namespace nvsentinel \
   --create-namespace
 ```

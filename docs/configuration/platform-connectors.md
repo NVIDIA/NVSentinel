@@ -46,6 +46,8 @@ platformConnector:
 
 Authentication still needs `create` on `tokenreviews`. The Metadata Augmentor needs `get` on `nodes`. The node-local role keeps its read permissions for node and pod discovery. Other components, including labeler, nvidia-labeler, metadata-collector and the enabled action controllers, have separate permissions. A disabled Kubernetes sink does not make the whole installation read-only. It also does not remove host access.
 
+In [Kubernetes mode](./kubernetes-mode.md#permissions), both ClusterRoles also get `get`, `create` and `patch` on `nodehealths`, and `get` on the NodeHealth CRD. They give no access to `nodehealths/status`, and no `list` or `watch` on `nodehealths`.
+
 ## Event Processing Pipeline
 
 Configures the event processing pipeline. This pipeline processes health events before platform-connectors stores them and propagates them to Kubernetes. Transformers change the health events in order, before the fan-out to the connectors.
@@ -67,6 +69,7 @@ platformConnector:
     includeChecks:
       - SysLogsXIDError
       - SysLogsSXIDError
+      - NVHVXIDError
 
   transformers:
     MetadataAugmentor:
@@ -168,7 +171,7 @@ platformConnector:
 
 ## Override Transformer Configuration
 
-Applies CEL-based rules to change the properties of health events (isFatal, isHealthy, recommendedAction, customRecommendedAction).
+Applies CEL-based rules to change the properties of health events (isFatal, isHealthy, recommendedAction, customRecommendedAction, escalationActions).
 
 ```yaml
 platformConnector:
@@ -190,9 +193,11 @@ Array of override rules that the transformer evaluates in order (the first match
 
 - **name**: Human-readable rule name for logging
 - **when**: CEL expression that evaluates to a boolean
-- **override**: Properties to change (isFatal, isHealthy, recommendedAction, customRecommendedAction)
+- **override**: Properties to change (isFatal, isHealthy, recommendedAction, customRecommendedAction, escalationActions)
 
 To send a fault to a custom remediation action, set `recommendedAction: "CUSTOM"` and set `customRecommendedAction` to the action name. Each of the two needs the other: platform-connectors does not start if a rule sets only one of them, or sets an empty name. An override to a built-in action clears the `customRecommendedAction` of the health event.
+
+To set an escalation ladder, set `recommendedAction: "USE_ESCALATION_LADDER"` and set `escalationActions` to the actions to try, in order, from the first tier. Each of the two needs the other, as for a custom action. An override to any other action clears the `escalationActions` of the health event. fault-remediation acts on the first entry only.
 
 ### CEL Expression Context
 
@@ -209,14 +214,23 @@ CEL expressions can use the `event` object, which has these fields:
 | `event.entitiesImpacted` | []Entity | Affected entities (for example, GPUs and NICs) |
 | `event.isFatal` | bool | Whether the error is fatal |
 | `event.isHealthy` | bool | Overall health status |
-| `event.recommendedAction` | string | Recommended remediation action |
-| `event.customRecommendedAction` | string | Custom action name, as sent. Also check `event.recommendedAction == 'CUSTOM'`, because a health event with a built-in action can also carry a name |
+| `event.recommendedAction` | string | Recommended remediation action. For an escalation ladder, the first tier: its name, or `CUSTOM` for a custom action |
+| `event.customRecommendedAction` | string | Custom action name, as sent. For an escalation ladder whose first tier is a custom action, the name of that action. Also check `event.recommendedAction == 'CUSTOM'`, because a health event with a built-in action can also carry a name |
+| `event.escalationActions` | []string | The escalation ladder, in order from the first tier. Empty for a health event without a ladder |
 | `event.metadata` | map | Node metadata from MetadataAugmentor |
+| `event.generatedTimestamp` | timestamp | Time when the health monitor generated the health event |
+| `event.processingStrategy` | string | Processing strategy, the enum name such as `EXECUTE_REMEDIATION` or `UNSPECIFIED` |
 
 **Entity fields:** Each entity in `entitiesImpacted` has:
 
 - `entityType` - Type of entity (for example, "GPU" or "NIC")
 - `entityValue` - Entity identifier (for example, a GPU UUID or a PCI address)
+
+You can also use these functions on `event`:
+
+- `event.entities('GPU_UUID')` returns the values of all entities of a type, in event order, or an empty list.
+- `event.entity('NVLINK')` returns the value of the first entity of a type, or `null`.
+- `sets.intersects(list1, list2)` is true when the lists have a value in common.
 
 ### Examples
 
@@ -248,15 +262,30 @@ transformers:
 
 fault-remediation must have an entry for the action name in `maintenance.actions`. See [Custom remediation plugin](../tutorials/plugin-custom-remediation.md).
 
+**Set an escalation ladder:**
+
+```yaml
+transformers:
+  OverrideTransformer:
+    rules:
+      - name: "nvlink-reset-then-reboot"
+        when: 'event.checkName == "GpuNvlinkWatch" && event.isFatal == true'
+        override:
+          recommendedAction: "USE_ESCALATION_LADDER"
+          escalationActions: ["COMPONENT_RESET", "RESTART_BM", "CONTACT_SUPPORT"]
+```
+
 ## Deduplication Transformer Configuration
 
 Downgrades repeated unhealthy health events within a burst window to `STORE_AND_ANALYSE`. The downgraded health events still reach the datastore, so deduplication does not reduce the datastore writes. For these health events, platform-connectors creates no node conditions and no Kubernetes Events. The deduplicator derives the dedup key from:
 
 ```text
-(nodeName, checkName, canonical entitiesImpacted, canonical errorCode, processingStrategy, isHealthy)
+(nodeName, checkName, canonical entitiesImpacted, canonical errorCode, processingStrategy, isHealthy, recommendedAction, customRecommendedAction, escalationActions)
 ```
 
-`message`, `pid`, timestamps, and other fields outside the key do not distinguish health events. If a producer needs those fields to create distinct faults, it must include them in `entitiesImpacted` or `errorCode`. The key includes `processingStrategy`, so that a `STORE_ONLY` observation cannot suppress a later `EXECUTE_REMEDIATION` health event for the same fault identity.
+`customRecommendedAction` is part of the key only when `recommendedAction` is `CUSTOM`. `escalationActions` is part of the key, in order, only when `recommendedAction` is `USE_ESCALATION_LADDER`.
+
+`message`, `pid`, timestamps, and other fields outside the key do not distinguish health events. If a producer needs those fields to create distinct faults, it must include them in `entitiesImpacted` or `errorCode`. The key includes `processingStrategy`, so that a `STORE_ONLY` observation cannot suppress a later `EXECUTE_REMEDIATION` health event for the same fault identity. The key includes `recommendedAction`, so that a health event that asks for a different action, a different custom action or a different escalation ladder is not suppressed. A healthy event clears the matching entries regardless of the action fields.
 
 ```yaml
 platformConnector:
@@ -267,6 +296,7 @@ platformConnector:
     includeChecks:
       - SysLogsXIDError
       - SysLogsSXIDError
+      - NVHVXIDError
 ```
 
 ### Parameters
@@ -285,7 +315,7 @@ Go duration string that controls how often the in-memory tracker removes expired
 
 #### includeChecks
 
-List of `checkName` values that platform-connectors can deduplicate. Keep this list focused on high-volume repeated signal streams, such as `SysLogsXIDError` and `SysLogsSXIDError`. If the list has entries, every other check passes through unchanged. If the list is empty, platform-connectors can deduplicate every check.
+List of `checkName` values that platform-connectors can deduplicate. Keep this list focused on high-volume repeated signal streams, such as `SysLogsXIDError`, `SysLogsSXIDError` and `NVHVXIDError`. If the list has entries, every other check passes through unchanged. If the list is empty, platform-connectors can deduplicate every check.
 
 ### Healthy Event Behavior
 
@@ -397,6 +427,10 @@ At shutdown, the loops get up to 10 seconds to finish before the datastore clien
 
 The deployment platform connector does not use this queue. It writes each batch one time per request, so the retries above, `mongodbStore.maxRetries` and `postgresqlStore.retryWindow` do not apply there.
 
+In [Kubernetes mode](./kubernetes-mode.md), the store connector writes NodeHealth objects in place of a datastore. The DaemonSet keeps a failed write until it used the `mongodbStore.maxRetries` retries and the `postgresqlStore.retryWindow` passed, as for PostgreSQL. A new fault that finds no room in a full NodeHealth object gets only the retries. When the DaemonSet drops a batch, it logs `Max retries exceeded before the batch was written to NodeHealth objects` at Error.
+
+In Kubernetes mode, `platform_connector_workqueue_retries_total_nodeHealth` counts each retry. `global.datastore.kubernetes.copyIdleTime` sets how long the store connector keeps its copy of the object of a node. See [Helm Values](./kubernetes-mode.md#helm-values).
+
 To rotate certificates without a restart of the pods, see [Client Certificate Rotation](./README.md#client-certificate-rotation).
 
 ## Kubernetes Connector
@@ -484,7 +518,7 @@ If the result still does not fit, the connector removes diagnostic text. It also
 
 A healthy event with entities clears an entry when the entry's entities are a superset of the event's entities. If the event has error codes, the entry must also have one of them. A healthy event with no entities clears every entry, whatever its error codes. A shortened UUID in an entry matches the full UUID of the event by its prefix, and every other entity of the event must also be in the entry.
 
-If the list still exceeds the limit, a byte-level cut is the final fallback. Lower this value to fit more health events into one condition. Raise it to keep more of the original text of each health event.
+If the list still exceeds the limit, the connector keeps the entries that fit whole, in order, and appends `;...` to mark that others were omitted. An omitted entry does not hold the condition `True`: once the kept entries recover, the condition clears. Only when no single entry fits does the connector cut the first entry at the byte level. Lower this value to fit more health events into one condition. Raise it to keep more of the original text of each health event.
 
 #### qps
 

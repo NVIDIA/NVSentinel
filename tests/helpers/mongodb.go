@@ -375,11 +375,16 @@ func CancelledHealthEventFaultRemediated(
 
 // HealthEventDrainMethod reads drainDecision.method for the newest succeeded health event that
 // matches. Test nodes are reused, so an older event can carry the same message.
-// ok is false until that document is visible with a method.
+// ok is false until that document is visible with a method. In Kubernetes mode, it reads the
+// drain method of the session from the NodeHealth object of the node.
 func HealthEventDrainMethod(
 	ctx context.Context, t *testing.T, restConfig *rest.Config, client klient.Client, nodeName, message string,
 ) (string, bool) {
 	t.Helper()
+
+	if KubernetesModeDeployed(t, client) {
+		return nodeHealthDrainMethod(ctx, t, client, nodeName)
+	}
 
 	decision, ok := healthEventDrainDecision(ctx, t, restConfig, client, nodeName, message, "Succeeded")
 	if !ok || decision.method == "" {
@@ -594,13 +599,20 @@ func HealthEventQuarantineStatus(
 	return status, status != ""
 }
 
-// HealthEventStored reports whether a health event for the node with the given message is in
+// HealthEventStored reports whether a health event for the node with the message of the event is in
 // MongoDB or PostgreSQL. The node-local platform connector replies before it stores an event,
-// so a test that needs the event in the datastore must wait for this.
+// so a test that needs the event in the datastore must wait for this. In Kubernetes mode, it
+// reports whether the NodeHealth object of the node has the fault of the event.
 func HealthEventStored(
-	ctx context.Context, t *testing.T, restConfig *rest.Config, client klient.Client, nodeName, message string,
+	ctx context.Context, t *testing.T, restConfig *rest.Config, client klient.Client, event *HealthEventTemplate,
 ) bool {
 	t.Helper()
+
+	if KubernetesModeDeployed(t, client) {
+		return nodeHealthStored(ctx, t, client, event)
+	}
+
+	nodeName, message := event.NodeName, event.Message
 
 	if podName, found := TryGetMongoDBPrimaryPodName(ctx, t, client); found {
 		js := fmt.Sprintf(`
@@ -678,6 +690,126 @@ func queryPostgres(ctx context.Context, restConfig *rest.Config, podName, query 
 // sqlLiteral escapes single quotes so the value can sit inside a quoted SQL string.
 func sqlLiteral(value string) string {
 	return strings.ReplaceAll(value, "'", "''")
+}
+
+// HealthEventRemediationStopped reports whether the newest event of the node with the message has a
+// recorded stop from ruleSet and is closed as not remediated. The event document is stored only in
+// the datastore, so the check reads MongoDB or PostgreSQL.
+func HealthEventRemediationStopped(
+	ctx context.Context, t *testing.T, restConfig *rest.Config, client klient.Client,
+	nodeName, message, ruleSet string,
+) bool {
+	t.Helper()
+
+	var (
+		stdout string
+		found  bool
+	)
+
+	if podName, ok := TryGetMongoDBPrimaryPodName(ctx, t, client); ok {
+		stdout, found = mongoRemediationStop(ctx, t, restConfig, client, podName, nodeName, message), true
+	} else if podName, ok := postgresPrimaryPodName(ctx, t, client); ok {
+		stdout, found = postgresRemediationStop(ctx, t, restConfig, podName, nodeName, message), true
+	}
+
+	if !found {
+		t.Logf("No MongoDB or PostgreSQL pod found for remediation decision lookup")
+
+		return false
+	}
+
+	return parseRemediationStop(stdout, ruleSet)
+}
+
+// parseRemediationStop reads the REMEDIATION_STOP line that mongoRemediationStop and
+// postgresRemediationStop print: the rule set, the stopped flag, and faultremediated.
+func parseRemediationStop(stdout, ruleSet string) bool {
+	for _, line := range strings.Split(stdout, "\n") {
+		fields, ok := strings.CutPrefix(strings.TrimSpace(line), "REMEDIATION_STOP\t")
+		if !ok {
+			continue
+		}
+
+		parts := strings.Split(fields, "\t")
+		if len(parts) != 3 {
+			return false
+		}
+
+		// faultremediated is not a boolean until fault-remediation closes the event.
+		stopped, stoppedErr := strconv.ParseBool(parts[1])
+		remediated, remediatedErr := strconv.ParseBool(parts[2])
+
+		if stoppedErr != nil || remediatedErr != nil {
+			return false
+		}
+
+		return parts[0] == ruleSet && stopped && !remediated
+	}
+
+	return false
+}
+
+// mongoRemediationStop prints the rule set, the stopped flag, and faultremediated of the newest
+// matching event. MongoDB stores faultremediated as {value: bool}.
+func mongoRemediationStop(
+	ctx context.Context, t *testing.T, restConfig *rest.Config, client klient.Client,
+	mongoPod, nodeName, message string,
+) string {
+	t.Helper()
+
+	js := fmt.Sprintf(`
+		db = db.getSiblingDB("%s");
+		const doc = db.HealthEvents.find({
+			"healthevent.nodename": %q,
+			"healthevent.message": %q
+		}).sort({ createdAt: -1 }).limit(1).toArray()[0];
+		const status = doc && doc.healtheventstatus;
+		const decision = status && status.remediationdecision;
+		if (!decision) {
+			print("NOT_READY");
+		} else {
+			const fr = status.faultremediated;
+			const remediated = (fr !== null && typeof fr === "object") ? fr.value : fr;
+			print("REMEDIATION_STOP\t" + (decision.ruleset || "") + "\t" +
+				(decision.stopped === true ? "true" : "false") + "\t" + String(remediated));
+		}
+	`, MongoDBDatabase, nodeName, message)
+
+	stdout, _ := ExecMongosh(ctx, t, restConfig, client, mongoPod, js)
+
+	return stdout
+}
+
+// postgresRemediationStop prints the same fields as mongoRemediationStop from PostgreSQL.
+func postgresRemediationStop(
+	ctx context.Context, t *testing.T, restConfig *rest.Config, podName, nodeName, message string,
+) string {
+	t.Helper()
+
+	query := fmt.Sprintf(`
+		SELECT CASE
+			WHEN document #> '{healtheventstatus,remediationdecision}' IS NULL THEN 'NOT_READY'
+			ELSE 'REMEDIATION_STOP'
+				|| E'\t' || COALESCE(document #>> '{healtheventstatus,remediationdecision,ruleset}', '')
+				|| E'\t' || COALESCE(document #>> '{healtheventstatus,remediationdecision,stopped}', 'false')
+				|| E'\t' || COALESCE(document #>> '{healtheventstatus,faultremediated,value}',
+					document #>> '{healtheventstatus,faultremediated}', 'undefined')
+			END
+		FROM health_events
+		WHERE node_name = '%s'
+		  AND document #>> '{healthevent,message}' = '%s'
+		ORDER BY created_at DESC
+		LIMIT 1;
+	`, sqlLiteral(nodeName), sqlLiteral(message))
+
+	stdout, stderr, err := queryPostgres(ctx, restConfig, podName, query)
+	if err != nil {
+		t.Logf("PostgreSQL remediation decision lookup failed: %v stderr=%s", err, stderr)
+
+		return ""
+	}
+
+	return stdout
 }
 
 // LatestHealthEventRemediationAction returns the action of the remediation decision recorded

@@ -23,6 +23,7 @@ import (
 
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/health-monitors/syslog-health-monitor/pkg/cancellation"
 	"github.com/nvidia/nvsentinel/health-monitors/syslog-health-monitor/pkg/common"
@@ -228,23 +229,29 @@ func (xidHandler *XIDHandler) createHealthEventFromResponse(
 	uuid, fromMetadata := xidHandler.getGPUUUID(normPCI)
 
 	entities := getDefaultImpactedEntities(normPCI, uuid)
+	metadata := make(map[string]string)
 
 	if xidResp.Result.Metadata != nil {
-		var metadata []*pb.Entity
+		var details []*pb.Entity
 
+		// In Kubernetes mode (ADR-067), the entity types that detailEntities lists are not part of the identity of the
+		// fault. XID 74 keeps its NVLink as an identity entity, so the healthy event of a GPU reset, which names no
+		// NVLink, does not clear it. The event still lists the detail entities, because database mode stores them and
+		// health-events-analyzer reads some of them.
 		switch xidResp.Result.DecodedXIDStr {
 		case "13":
-			metadata = getXID13Metadata(xidResp.Result.Metadata)
+			details = getXID13Metadata(xidResp.Result.Metadata)
+			metadata[model.MetadataDetailEntities] = "GPC,TPC,SM"
 		case "74":
-			metadata = getXID74Metadata(xidResp.Result.Metadata)
+			details = getXID74Metadata(xidResp.Result.Metadata)
+			metadata[model.MetadataDetailEntities] = "REG0,REG1,REG2,REG3,REG4,REG5,REG6"
 		}
 
-		entities = append(entities, metadata...)
+		entities = append(entities, details...)
 	}
 
 	trackedEntities := xidHandler.trackEntities(normPCI, entities)
 
-	metadata := make(map[string]string)
 	if chassisSerial := xidHandler.metadataReader.GetChassisSerial(); chassisSerial != nil {
 		metadata["chassis_serial"] = *chassisSerial
 	}

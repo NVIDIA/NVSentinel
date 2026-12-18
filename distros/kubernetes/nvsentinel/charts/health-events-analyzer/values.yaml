@@ -344,6 +344,64 @@ config: |
       }
     }
     ''',
+    # The next three stages split a burst that a sticky XID kept open, so that it counts once per
+    # sticky window instead of once in total:
+    #   1. stickyJoin marks a sticky XID that came more than 180 seconds after the previous event
+    #      but stayed in its burst because it came within the sticky window.
+    #   2. burstStart is the time of each burst's first event, and burstHasStickyJoin is 1 when any
+    #      event in the burst is a stickyJoin.
+    #   3. In a burst with a stickyJoin, burstId becomes the start of the sticky window, counted from
+    #      burstStart, that the event falls in. Other bursts keep one burstId each.
+    # For example, Xid 109 every 90 minutes, 16 events, is one burst before stage 3 and 8 after it.
+    # 180 must equal the burst window (the $gt in the burstId stage above) and 10800 the sticky window
+    # (the $lte in stickyXidWithin3Hours above).
+    '''
+    {
+      "$addFields": {
+        "stickyJoin": {
+          "$and": [
+            "$stickyXidWithin3Hours",
+            {"$ne": ["$prevTimestamp", null]},
+            {"$gt": [{"$subtract": ["$healthevent.generatedtimestamp.seconds", "$prevTimestamp"]}, 180]}
+          ]
+        }
+      }
+    }
+    ''',
+    '''
+    {
+      "$setWindowFields": {
+        "partitionBy": "$burstId",
+        "output": {
+          "burstStart": {"$min": "$healthevent.generatedtimestamp.seconds"},
+          "burstHasStickyJoin": {"$max": {"$cond": ["$stickyJoin", 1, 0]}}
+        }
+      }
+    }
+    ''',
+    '''
+    {
+      "$addFields": {
+        "burstId": {
+          "$cond": {
+            "if": {"$eq": ["$burstHasStickyJoin", 1]},
+            "then": {
+              "$add": [
+                "$burstStart",
+                {
+                  "$multiply": [
+                    {"$floor": {"$divide": [{"$subtract": ["$healthevent.generatedtimestamp.seconds", "$burstStart"]}, 10800]}},
+                    10800
+                  ]
+                }
+              ]
+            },
+            "else": "$burstStart"
+          }
+        }
+      }
+    }
+    ''',
     '''
     {
       "$group": {
@@ -1912,7 +1970,7 @@ config: |
     recommended_action = "CONTACT_SUPPORT"
     message = "Repeated non-fatal NIC port degradation on the same port - counter has cleared and re-tripped, or multiple non-fatal counters are degrading; investigate physical layer, cable, optics, or adapter"
     evaluate_rule = {{ .Values.enableRepeatedNICDegradationRule }}
-    when = "event.agent == 'nic-health-monitor' && event.isFatal == false && event.isHealthy == false && event.checkName in ['InfiniBandDegradationCheck', 'EthernetDegradationCheck']"
+    when = "event.agent == 'nic-health-monitor' && event.isFatal == false && event.isHealthy == false && event.checkName in ['InfiniBandDegradationCheck', 'EthernetDegradationCheck'] && (size(event.errorCode) == 0 || event.errorCode[0] != 'rnr_nak_retry_err')"
     stage = [
       '''
       {
@@ -1949,7 +2007,8 @@ config: |
                   "this.healthevent.checkname",
                   ["InfiniBandDegradationCheck", "EthernetDegradationCheck"]
                 ]
-              }
+              },
+              {"$ne": ["this.healthevent.errorcode.0", "rnr_nak_retry_err"]}
             ]
           }
         }
@@ -1962,7 +2021,8 @@ config: |
           "healthevent.checkname": {"$in": ["InfiniBandDegradationCheck", "EthernetDegradationCheck"]},
           "healthevent.isfatal": false,
           "healthevent.ishealthy": false,
-          "healthevent.nodename": "this.healthevent.nodename"
+          "healthevent.nodename": "this.healthevent.nodename",
+          "$expr": {"$ne": [{"$arrayElemAt": ["$healthevent.errorcode", 0]}, "rnr_nak_retry_err"]}
         }
       }
       ''',

@@ -148,6 +148,8 @@ If partial drain is enabled in node-drainer, also set `fault-quarantine.validati
 
 After the open quarantine sessions finish, change this value together with the node-drainer setting. The reason is that fault-quarantine judges each event by the current value. As a result, an event that node-drainer drained partially before the change can count as a full drain after the change. See [Partial Drain](node-drainer.md#partial-drain).
 
+In [Kubernetes mode](../kubernetes-mode.md), fault-quarantine reads the drain records of node-drainer in the NodeHealth object of the node. A drain record of the session that succeeded and has no scope counts as a full drain. A partial drain records a scope, so it does not count. Thus, `fault-quarantine.validation.partialDrainEnabled` and the `dgxc.nvidia.com/nvsentinel-state` label have no effect on validation in that mode.
+
 ## Enabling NVCRE Validation
 
 [NVCRE](https://github.com/NVIDIA/cluster-readiness-engine) support adds validation tests from an NVCRE test provider, for new nodes or after remediation. The default configuration supports only a k8s-job-provider test provider that can run a dcgm-diag-test. The nvcre-provider is an additional test provider that supports the nccl-loopback-nvswitch and nccl-all-reduce tests. You must explicitly enable NVCRE after you enable lifecycle-manager with its existing defaults.

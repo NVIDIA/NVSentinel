@@ -215,6 +215,18 @@ func TestRepeatedNICRules_RepeatedNonFatalSignals_TriggersExpectedEscalations(t 
 			{EntityType: "NICPort", EntityValue: "2"},
 		}
 
+		helpers.SendHealthEvent(ctx, t, helpers.NewHealthEvent(testNodeName).
+			WithAgent("nic-health-monitor").
+			WithCheckName("InfiniBandDegradationCheck").
+			WithComponentClass("NIC").
+			WithEntitiesImpacted(port1Entities).
+			WithFatal(false).
+			WithHealthy(false).
+			WithErrorCode("rnr_nak_retry_err").
+			WithMessage("Port mlx5_0 port 1: rnr_nak_retry_err - RNR NAK received (value=1, delta=1, rate=1.00/sec)").
+			WithRecommendedAction(int(pb.RecommendedAction_NONE)).
+			WithProcessingStrategy(int(pb.ProcessingStrategy_EXECUTE_REMEDIATION)))
+
 		for range 2 {
 			helpers.SendNICDegradationEvent(ctx, t, testNodeName, port1Entities)
 		}
@@ -403,6 +415,108 @@ func TestRepeatedXIDOnSameGPU(t *testing.T) {
 
 			helpers.SendHealthEvent(ctx, t, syslogHealthEvent)
 		}
+
+		return helpers.TeardownHealthEventsAnalyzer(ctx, t, c, testNodeName, testCtx.ConfigMapBackup)
+	})
+
+	testEnv.Test(t, feature.Feature())
+}
+
+// TestRepeatedXIDOnSameGPU_StickyRun sends one sticky XID every 20 seconds. Each event is more
+// than the 15s burst window after the previous one but within the 30s sticky window of it, so the
+// three events form one burst. RepeatedXIDErrorOnSameGPU counts such a burst once per sticky
+// window, from its first event: the first two events fall in the first window and the third in
+// the second, so the rule fires on the third event and not before.
+func TestRepeatedXIDOnSameGPU_StickyRun(t *testing.T) {
+	feature := features.New("TestRepeatedXIDOnSameGPU_StickyRun").
+		WithLabel("suite", "health-event-analyzer")
+
+	var testCtx *helpers.HealthEventsAnalyzerTestContext
+	var testNodeName string
+
+	entities := []helpers.EntityImpacted{
+		{
+			EntityType:  "PCI",
+			EntityValue: "0002:00:00",
+		},
+		{
+			EntityType:  "GPU_UUID",
+			EntityValue: "GPU-22222222-2222-2222-2222-222222222222",
+		},
+	}
+
+	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		client, err := c.NewClient()
+		require.NoError(t, err)
+
+		testNodeName = helpers.AcquireNodeFromPool(ctx, t, client, helpers.DefaultExpiry)
+
+		var newCtx context.Context
+		newCtx, testCtx = helpers.SetupHealthEventsAnalyzerTest(ctx, t, c, "", "health-events-analyzer-test", testNodeName)
+
+		return newCtx
+	})
+
+	feature.Assess("A sticky XID recurring within the sticky window counts once per sticky window", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		client, err := c.NewClient()
+		require.NoError(t, err)
+
+		sendXID119 := func() {
+			helpers.SendHealthEvent(ctx, t, helpers.NewHealthEvent(testNodeName).
+				WithAgent(helpers.SYSLOG_HEALTH_MONITOR_AGENT).
+				WithCheckName("SysLogsXIDError").
+				WithEntitiesImpacted(entities).
+				WithFatal(true).
+				WithErrorCode(helpers.ERRORCODE_119).
+				WithRecommendedAction(int(pb.RecommendedAction_RESTART_VM)),
+			)
+		}
+
+		// The handler stamps each event when it receives it, but answers only after publishing,
+		// which can take seconds. So each gap is timed from the start of the previous send, and the
+		// test fails if a send ran so late that its gap would leave the 30s sticky window, with a
+		// margin for whole-second timestamps. Past that window the rule would fire without the split.
+		sendAfter := func(previous time.Time) time.Time {
+			time.Sleep(time.Until(previous.Add(20 * time.Second)))
+			require.Less(t, time.Since(previous), 25*time.Second,
+				"each event must fall in the 30s sticky window of the previous one to prove the split")
+
+			sentAt := time.Now()
+			sendXID119()
+
+			return sentAt
+		}
+
+		// First sticky window: the first event and one 20s later, more than the 15s burst window
+		// but within the 30s sticky window.
+		firstSentAt := time.Now()
+		sendXID119()
+
+		t.Log("Waiting until 20s after the first event")
+		secondSentAt := sendAfter(firstSentAt)
+
+		helpers.EnsureNodeConditionNotPresent(ctx, t, client, testNodeName, "RepeatedXIDErrorOnSameGPU")
+
+		t.Log("Waiting until 20s after the second event, so the third falls in the second sticky window")
+		// Second sticky window: about 40s after the first event.
+		sendAfter(secondSentAt)
+
+		message := fmt.Sprintf("ErrorCode:%s PCI:0002:00:00 GPU_UUID:GPU-22222222-2222-2222-2222-222222222222 Recommended Action=CONTACT_SUPPORT;", helpers.ERRORCODE_119)
+		helpers.WaitForNodeConditionWithCheckName(ctx, t, client, testNodeName, "RepeatedXIDErrorOnSameGPU",
+			message, "RepeatedXIDErrorOnSameGPUIsNotHealthy", v1.ConditionTrue)
+
+		return ctx
+	})
+
+	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		helpers.SendHealthEvent(ctx, t, helpers.NewHealthEvent(testNodeName).
+			WithAgent(helpers.SYSLOG_HEALTH_MONITOR_AGENT).
+			WithEntitiesImpacted(entities).
+			WithCheckName("SysLogsXIDError").
+			WithFatal(false).
+			WithHealthy(true).
+			WithMessage("No health failures").
+			WithComponentClass("GPU"))
 
 		return helpers.TeardownHealthEventsAnalyzer(ctx, t, c, testNodeName, testCtx.ConfigMapBackup)
 	})

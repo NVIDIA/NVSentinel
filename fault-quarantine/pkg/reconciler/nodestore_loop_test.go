@@ -213,7 +213,7 @@ func unitCreateNode(t *testing.T, node *corev1.Node) *corev1.Node {
 func unitReconciler(t *testing.T, cached ...*corev1.Node) *Reconciler {
 	t.Helper()
 
-	ni, err := informer.NewNodeInformer(e2eTestClient, 0, informer.GPUNodeLabel, informer.GPUNodeLabelValue,
+	ni, err := informer.NewNodeInformer(e2eTestClient, 0, testManagedNodeLabelKey, testManagedNodeLabelValue,
 		nodecache.Keys{})
 	require.NoError(t, err)
 
@@ -662,9 +662,15 @@ func TestAddEventToNodeAnnotation_NewerEntryWithAnotherAction_KeepsItsKey(t *tes
 	reset := func(seq datastore.OrderKey) *protos.HealthEvent {
 		return unitFault(seq, unitEvent("", protos.RecommendedAction_COMPONENT_RESET, "")).Event
 	}
+	// ladder returns event with the escalation ladder actions.
+	ladder := func(event *protos.HealthEvent, actions ...string) *protos.HealthEvent {
+		event.RecommendedAction, event.EscalationActions = protos.RecommendedAction_USE_ESCALATION_LADDER, actions
+		return event
+	}
 
 	tests := []struct {
 		name    string
+		fault   *protos.HealthEvent // nil is the fault at seq 6
 		stored  *protos.HealthEvent
 		newer   func(*protos.HealthEvent) bool
 		wantGPU string // the event ID of the key of GPU 0 after the join
@@ -686,13 +692,26 @@ func TestAddEventToNodeAnnotation_NewerEntryWithAnotherAction_KeepsItsKey(t *tes
 			stored:  reset(8),
 			wantGPU: unitID(unitObjectUID, 6),
 		},
+		{
+			name: "a newer entry with another ladder keeps its key",
+			fault: ladder(unitFault(6, unitEvent("", protos.RecommendedAction_RESTART_VM, "GPU-1234")).Event,
+				"RESTART_VM"),
+			stored:  ladder(reset(8), "COMPONENT_RESET", "RESTART_VM"),
+			newer:   healthEventsAnnotation.AtLeastAsNew(unitObjectUID, 6),
+			wantGPU: unitID(unitObjectUID, 8),
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			event := fault
+			if tt.fault != nil {
+				event = tt.fault
+			}
+
 			n := unitNode(t, []*protos.HealthEvent{tt.stored}, nil)
 
-			require.NoError(t, (&Reconciler{}).addEventToNodeAnnotation(t.Context(), n, fault, tt.newer))
+			require.NoError(t, (&Reconciler{}).addEventToNodeAnnotation(t.Context(), n, event, tt.newer))
 
 			held, err := informer.ParseHealthEventsAnnotation(n.Annotations[common.QuarantineHealthEventAnnotationKey])
 			require.NoError(t, err)
@@ -702,7 +721,7 @@ func TestAddEventToNodeAnnotation_NewerEntryWithAnotherAction_KeepsItsKey(t *tes
 				ids[key.EntityType] = entry.GetId()
 			}
 
-			assert.Equal(t, map[string]string{"GPU": tt.wantGPU, "GPU_UUID": fault.GetId()}, ids)
+			assert.Equal(t, map[string]string{"GPU": tt.wantGPU, "GPU_UUID": event.GetId()}, ids)
 		})
 	}
 }
