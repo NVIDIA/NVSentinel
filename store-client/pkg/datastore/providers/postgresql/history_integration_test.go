@@ -42,8 +42,8 @@ func TestCountHealthEvents_Integration_CountsTheHistory(t *testing.T) {
 	db, _ := openEventsCleanupIntegrationDB(t, "history_count")
 	store := NewPostgreSQLHealthEventStore(db)
 
-	historytest.Run(t, store, func(t *testing.T, events []historytest.Event) {
-		saveHistoryEvents(t, db, store, events)
+	historytest.Run(t, store, func(t *testing.T, events []historytest.Event) []string {
+		return saveHistoryEvents(t, db, store, events)
 	})
 }
 
@@ -192,28 +192,33 @@ func explain(t *testing.T, conn *sql.Conn, statement string, args []any) string 
 }
 
 // saveHistoryEvents stores each event as platform-connectors does, and writes faultRemediated as
-// fault-remediation does.
-func saveHistoryEvents(t *testing.T, db *sql.DB, store *PostgreSQLHealthEventStore, events []historytest.Event) {
+// fault-remediation does. It returns the record IDs.
+func saveHistoryEvents(
+	t *testing.T, db *sql.DB, store *PostgreSQLHealthEventStore, events []historytest.Event,
+) []string {
 	t.Helper()
 
 	ctx := t.Context()
 
-	for _, event := range events {
+	ids := make([]string, len(events))
+
+	for i, event := range events {
 		require.NoError(t, store.InsertHealthEvents(ctx, &datastore.HealthEventWithStatus{
 			HealthEvent: event.HealthEvent(),
 		}))
+
+		require.NoError(t, db.QueryRowContext(ctx,
+			`SELECT id::text FROM health_events WHERE node_name = $1 AND event_type = $2`,
+			event.Node, event.Check).Scan(&ids[i]), fmt.Sprintf("event %s on %s", event.Check, event.Node))
 
 		if !event.Remediated {
 			continue
 		}
 
-		var id string
-		require.NoError(t, db.QueryRowContext(ctx,
-			`SELECT id::text FROM health_events WHERE node_name = $1 AND event_type = $2`,
-			event.Node, event.Check).Scan(&id), fmt.Sprintf("event %s on %s", event.Check, event.Node))
-
 		remediated := true
-		require.NoError(t, store.UpdateHealthEventStatus(ctx, id,
+		require.NoError(t, store.UpdateHealthEventStatus(ctx, ids[i],
 			datastore.HealthEventStatus{FaultRemediated: &remediated}))
 	}
+
+	return ids
 }

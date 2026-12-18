@@ -55,14 +55,14 @@ func historyFilter(q datastore.HealthEventHistoryQuery) map[string]any {
 
 	base := map[string]any{
 		fieldHealthEventNodeName: q.NodeName,
-		fieldEventAgent:          map[string]any{"$ne": datastore.HealthEventsAnalyzerAgent},
-		fieldEventTime:           map[string]any{"$gte": q.From.Unix(), "$lte": q.To.Unix()},
-		"$or":                    strategies,
+		fieldEventAgent:          map[string]any{opNe: datastore.HealthEventsAnalyzerAgent},
+		fieldEventTime:           map[string]any{"$gte": q.From.Unix(), opLte: q.To.Unix()},
+		opOr:                     strategies,
 	}
 
 	if q.Condition == nil {
 		return base
 	}
 
-	return map[string]any{"$and": []any{base, q.Condition.ToMongo()}}
+	return map[string]any{opAnd: []any{base, q.Condition.ToMongo()}}
 }

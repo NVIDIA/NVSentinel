@@ -42,8 +42,8 @@ func TestCountHealthEvents_Integration_CountsTheHistory(t *testing.T) {
 	dbClient := openHistoryIntegrationDB(t)
 	store := NewMongoHealthEventStore(dbClient, nil)
 
-	historytest.Run(t, store, func(t *testing.T, events []historytest.Event) {
-		saveHistoryEvents(t, dbClient, store, events)
+	historytest.Run(t, store, func(t *testing.T, events []historytest.Event) []string {
+		return saveHistoryEvents(t, dbClient, store, events)
 	})
 }
 
@@ -88,10 +88,10 @@ func openHistoryIntegrationDB(t *testing.T) *client.MongoDBClient {
 }
 
 // saveHistoryEvents stores each event as platform-connectors does, and writes faultRemediated as
-// fault-remediation does.
+// fault-remediation does. It returns the record IDs.
 func saveHistoryEvents(
 	t *testing.T, dbClient *client.MongoDBClient, store datastore.HealthEventStore, events []historytest.Event,
-) {
+) []string {
 	t.Helper()
 
 	ctx := t.Context()
@@ -111,15 +111,20 @@ func saveHistoryEvents(
 	require.NoError(t, err)
 	require.Len(t, result.InsertedIDs, len(events))
 
+	ids := make([]string, len(events))
+
 	for i, event := range events {
+		ids[i] = documentID(t, result.InsertedIDs[i])
 		if !event.Remediated {
 			continue
 		}
 
 		remediated := true
-		require.NoError(t, store.UpdateHealthEventStatus(ctx, documentID(t, result.InsertedIDs[i]),
+		require.NoError(t, store.UpdateHealthEventStatus(ctx, ids[i],
 			datastore.HealthEventStatus{FaultRemediated: &remediated}))
 	}
+
+	return ids
 }
 
 func documentID(t *testing.T, id any) string {
