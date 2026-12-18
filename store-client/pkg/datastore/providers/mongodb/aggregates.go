@@ -29,25 +29,29 @@ const eventTime = "$" + fieldEventTime
 
 // MongoDB operators and the fields of the aggregation pipelines.
 const (
-	opAnd      = "$and"
-	opEq       = "$eq"
-	opGte      = "$gte"
-	opGroup    = "$group"
-	opIfNull   = "$ifNull"
-	opLte      = "$lte"
-	opMatch    = "$match"
-	opMax      = "$max"
-	opNe       = "$ne"
-	opOr       = "$or"
-	opSum      = "$sum"
-	refID      = "$_id"
-	refTargets = "$targets"
-	keyCase    = "case"
-	keyThen    = "then"
-	keyInput   = "input"
-	keyOutput  = "output"
-	keySticky  = "sticky"
-	keyTargets = "targets"
+	opAnd             = "$and"
+	opCond            = "$cond"
+	opEq              = "$eq"
+	opGte             = "$gte"
+	opGroup           = "$group"
+	opIfNull          = "$ifNull"
+	opLte             = "$lte"
+	opMatch           = "$match"
+	opMax             = "$max"
+	opNe              = "$ne"
+	opOr              = "$or"
+	opSet             = "$set"
+	opSetWindowFields = "$setWindowFields"
+	opSubtract        = "$subtract"
+	opSum             = "$sum"
+	refID             = "$_id"
+	refTargets        = "$targets"
+	keyCase           = "case"
+	keyThen           = "then"
+	keyInput          = "input"
+	keyOutput         = "output"
+	keySticky         = "sticky"
+	keyTargets        = "targets"
 )
 
 // mongoKey is the aggregation expression of a key, which is null when the event has no value for it.
@@ -151,9 +155,12 @@ func (h *MongoHealthEventStore) CountHealthEventBursts(
 		return m{"$map": m{keyInput: input, "in": m{"sec": "$$this._id", keySticky: stickyField, "n": n}}}
 	}
 
-	var out struct{ Bursts, Latest int64 }
+	// joined marks a sticky second that continued its burst over a gap.
+	stickyJoin := m{opAnd: []any{"$sticky", m{opNe: []any{"$lastSticky", nil}},
+		m{opLte: []any{m{opSubtract: []any{refID, "$lastSticky"}}, int64(b.StickyWindow.Seconds())}}}}
+	overGap := m{"$gt": []any{m{opSubtract: []any{refID, "$prev"}}, int64(b.Gap.Seconds())}}
 
-	_, err := h.aggregateOne(ctx, "count health event bursts", []any{
+	pipeline := []any{
 		m{opMatch: historyFilter(q)},
 		m{"$facet": m{
 			"seconds":  []any{m{opGroup: m{fieldDocumentID: eventTime, keySticky: m{opMax: sticky}}}},
@@ -164,32 +171,62 @@ func (h *MongoHealthEventStore) CountHealthEventBursts(
 		}}}},
 		m{"$unwind": "$s"},
 		m{opGroup: m{fieldDocumentID: "$s.sec", keySticky: m{opMax: "$s.sticky"}, keyTargets: m{opSum: "$s.n"}}},
-		m{"$setWindowFields": m{"sortBy": m{fieldDocumentID: 1}, keyOutput: m{
+		m{opSetWindowFields: m{"sortBy": m{fieldDocumentID: 1}, keyOutput: m{
 			"prev": m{"$shift": m{keyOutput: refID, "by": -1}},
 			"lastSticky": m{
-				opMax:    m{"$cond": []any{"$sticky", refID, nil}},
+				opMax:    m{opCond: []any{"$sticky", refID, nil}},
 				"window": m{"documents": []any{"unbounded", -1}},
 			},
 		}}},
-		m{"$set": m{"start": m{"$switch": m{"default": 0, "branches": []any{
-			m{keyCase: m{opEq: []any{"$prev", nil}}, keyThen: 1},
-			m{keyCase: m{opAnd: []any{"$sticky", m{opNe: []any{"$lastSticky", nil}},
-				m{opLte: []any{m{"$subtract": []any{refID, "$lastSticky"}}, int64(b.StickyWindow.Seconds())}}}}, keyThen: 0},
-			m{keyCase: m{"$gt": []any{m{"$subtract": []any{refID, "$prev"}}, int64(b.Gap.Seconds())}}, keyThen: 1},
-		}}}}},
-		m{"$setWindowFields": m{"sortBy": m{fieldDocumentID: 1}, keyOutput: m{
+		m{opSet: m{
+			"start": m{"$switch": m{"default": 0, "branches": []any{
+				m{keyCase: m{opEq: []any{"$prev", nil}}, keyThen: 1},
+				m{keyCase: stickyJoin, keyThen: 0},
+				m{keyCase: overGap, keyThen: 1},
+			}}},
+			"joined": m{opAnd: []any{stickyJoin, overGap}},
+		}},
+		m{opSetWindowFields: m{"sortBy": m{fieldDocumentID: 1}, keyOutput: m{
 			"burst": m{opSum: "$start", "window": m{"documents": []any{"unbounded", "current"}}},
 		}}},
-		m{opGroup: m{fieldDocumentID: "$burst", keyTargets: m{opSum: refTargets}}},
+	}
+
+	pipeline = append(pipeline, burstKeys(b)...)
+	pipeline = append(pipeline,
+		m{opGroup: m{fieldDocumentID: "$key", keyTargets: m{opSum: refTargets}}},
 		m{"$sort": m{fieldDocumentID: -1}},
 		m{opGroup: m{
 			fieldDocumentID: nil,
-			"bursts":        m{opSum: m{"$cond": []any{m{"$gt": []any{refTargets, 0}}, 1, 0}}},
+			"bursts":        m{opSum: m{opCond: []any{m{"$gt": []any{refTargets, 0}}, 1, 0}}},
 			"latest":        m{"$first": refTargets},
 		}},
-	}, &out)
+	)
+
+	var out struct{ Bursts, Latest int64 }
+
+	_, err := h.aggregateOne(ctx, "count health event bursts", pipeline, &out)
 
 	return datastore.BurstsResult{Bursts: out.Bursts, LatestTargets: out.Latest}, err
+}
+
+// burstKeys sets key: the second that the burst starts at, or that its slice starts at when SplitStickyRuns
+// splits it.
+func burstKeys(b datastore.BurstsQuery) []any {
+	const burstStart = "$burstStart"
+
+	start := m{opSetWindowFields: m{"partitionBy": "$burst", keyOutput: m{
+		"burstStart": m{"$min": refID}, "split": m{opMax: "$joined"},
+	}}}
+	if !b.SplitStickyRuns {
+		return []any{start, m{opSet: m{"key": burstStart}}}
+	}
+
+	window := int64(b.StickyWindow.Seconds())
+	slice := m{"$add": []any{burstStart, m{"$multiply": []any{
+		m{"$floor": m{"$divide": []any{m{opSubtract: []any{refID, burstStart}}, window}}}, window,
+	}}}}
+
+	return []any{start, m{opSet: m{"key": m{opCond: []any{"$split", slice, burstStart}}}}}
 }
 
 // CountSoloGroups reads the groups of the candidates, then runs the look-up of each group: the newest second of

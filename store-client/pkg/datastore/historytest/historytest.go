@@ -101,7 +101,7 @@ type Case struct {
 func Cases() []Case {
 	inside := Trigger.Add(-window / 2)
 
-	return []Case{
+	return append([]Case{
 		{
 			Name: "base predicate",
 			Events: []Event{
@@ -178,11 +178,11 @@ func Cases() []Case {
 		},
 		burstsCase(),
 		soloCase(),
-	}
+	}, stickyRunCases()...)
 }
 
 // burstsCase has a sticky candidate that continues a burst over a gap, one whose sticky window has passed, and
-// two candidates in one second. Without the sticky codes, it has 4 bursts.
+// two candidates in one second. Without the sticky codes, it has 5 bursts. The last burst has no target.
 func burstsCase() Case {
 	t0 := Trigger.Add(-2 * window)
 	at := func(seconds int, code string) Event {
@@ -200,6 +200,7 @@ func burstsCase() Case {
 			at(1000, "74"),                 // sticky: 1000 s after the sticky 74 at 0, so still burst 1
 			at(2000, "13"), at(2100, "74"), // burst 2: a gap of 1000 s, then a sticky 74
 			at(4000, "74"), // burst 3: the latest sticky 74 is 1900 s earlier
+			at(6000, "13"), // not counted: a burst without a target
 		},
 		Aggregate: func(
 			ctx context.Context, hs datastore.HealthEventStore, q datastore.HealthEventHistoryQuery,
@@ -209,12 +210,13 @@ func burstsCase() Case {
 				Target: ErrorCode0("74"),
 			})
 		},
-		Want: datastore.BurstsResult{Bursts: 3, LatestTargets: 1},
+		Want: datastore.BurstsResult{Bursts: 3, LatestTargets: 0},
 	}
 }
 
 // soloCase has two groups. GPU A is solo: its other XID 79 is healthy in its newest second, and the look-up
-// leaves out the trigger, the only active XID 74 of GPU A. GPU B is not solo: XID 13 is active on it.
+// leaves out the trigger, the only active XID 74 of GPU A. GPU B is not solo: its older XID 13 is active, and its
+// newer XID 74 is healthy.
 func soloCase() Case {
 	at := func(minutes int, code, gpuID string, isHealthy bool) Event {
 		e := entities(event("solo", Trigger.Add(-time.Duration(minutes)*time.Minute), xid), gpu(gpuID))
@@ -229,7 +231,7 @@ func soloCase() Case {
 			at(0, "74", "A", false), // the trigger
 			at(40, "74", "A", true),
 			at(30, "79", "A", false), at(15, "79", "A", true),
-			at(20, "74", "B", false), at(25, "13", "B", false),
+			at(20, "74", "B", true), at(25, "13", "B", false),
 		},
 		Condition: ErrorCode0("74"),
 		Aggregate: func(
@@ -243,6 +245,46 @@ func soloCase() Case {
 			})
 		},
 		Want: int64(1),
+	}
+}
+
+// stickyRunCases are the sticky runs of RepeatedXIDErrorOnSameGPU: a gap of 3 minutes, sticky XIDs within 3
+// hours, a window of 24 hours, and the first code of the run as the target. A sticky run counts once per 3 hours.
+func stickyRunCases() []Case {
+	const day = 24 * time.Hour
+
+	run := func(name string, every time.Duration, n int, codes ...string) Case {
+		events := make([]Event, n)
+		for i := range events {
+			events[i] = event(name, Trigger.Add(-day+time.Duration(i)*every), xid)
+			events[i].ErrorCode = codes[i%len(codes)]
+		}
+
+		return Case{
+			Name: name, Events: events, Window: day,
+			Aggregate: func(
+				ctx context.Context, hs datastore.HealthEventStore, q datastore.HealthEventHistoryQuery,
+			) (any, error) {
+				return hs.CountHealthEventBursts(ctx, q, datastore.BurstsQuery{
+					Gap: 3 * time.Minute, StickyCodes: []string{"74", "79", "95", "109", "119"},
+					StickyWindow: 3 * time.Hour, SplitStickyRuns: true, Target: ErrorCode0(codes[0]),
+				})
+			},
+		}
+	}
+	want := func(c Case, bursts, latest int64) Case {
+		c.Want = datastore.BurstsResult{Bursts: bursts, LatestTargets: latest}
+
+		return c
+	}
+
+	return []Case{
+		want(run("sticky every 90 minutes for a day", 90*time.Minute, 16, "109"), 8, 2),
+		want(run("sticky every 90 minutes for 9 hours", 90*time.Minute, 7, "109"), 4, 1),
+		want(run("sticky every 4 hours", 4*time.Hour, 6, "109"), 6, 1),
+		// Within the gap for 3.5 hours, so no sticky XID continues the burst over a gap.
+		want(run("sticky and non-sticky every 3 minutes", 3*time.Minute, 71, "48", "79"), 1, 36),
+		want(run("non-sticky every 90 minutes", 90*time.Minute, 16, "48"), 16, 1),
 	}
 }
 

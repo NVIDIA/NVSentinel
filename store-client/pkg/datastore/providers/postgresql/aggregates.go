@@ -111,9 +111,12 @@ func (p *PostgreSQLHealthEventStore) CountHealthEventBursts(
 		target = sqlCondition(sql, condArgs, &args)
 	}
 
-	args = append(args, pq.Array(b.StickyCodes), int64(b.StickyWindow.Seconds()), int64(b.Gap.Seconds()))
-	codes, stickyWindow, gap := len(args)-2, len(args)-1, len(args)
+	args = append(args, pq.Array(b.StickyCodes), int64(b.StickyWindow.Seconds()), int64(b.Gap.Seconds()),
+		b.SplitStickyRuns)
+	codes, stickyWindow, gap, split := len(args)-3, len(args)-2, len(args)-1, len(args)
 
+	// joined marks a sticky second that continued its burst over a gap. g keys each burst, or each slice of a
+	// split burst, by the second that it starts at.
 	sql := fmt.Sprintf(`WITH s AS (
   SELECT %[1]s AS sec, bool_or(COALESCE(%[2]s = ANY($%[3]d), false)) AS sticky,
     SUM(CASE WHEN %[4]s THEN 1 ELSE 0 END) AS targets
@@ -121,11 +124,15 @@ func (p *PostgreSQLHealthEventStore) CountHealthEventBursts(
 w AS (SELECT sec, sticky, targets, LAG(sec) OVER (ORDER BY sec) AS prev,
   MAX(CASE WHEN sticky THEN sec END) OVER (ORDER BY sec ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS last_sticky
   FROM s),
-b AS (SELECT targets, SUM(CASE WHEN prev IS NULL THEN 1 WHEN sticky AND sec - last_sticky <= $%[6]d THEN 0
-  WHEN sec - prev > $%[7]d THEN 1 ELSE 0 END) OVER (ORDER BY sec) AS burst FROM w),
-g AS (SELECT burst, SUM(targets) AS targets FROM b GROUP BY burst)
+b AS (SELECT sec, targets, SUM(CASE WHEN prev IS NULL THEN 1 WHEN sticky AND sec - last_sticky <= $%[6]d THEN 0
+  WHEN sec - prev > $%[7]d THEN 1 ELSE 0 END) OVER (ORDER BY sec) AS burst,
+  COALESCE(sticky AND sec - last_sticky <= $%[6]d AND sec - prev > $%[7]d, false) AS joined FROM w),
+c AS (SELECT sec, targets, MIN(sec) OVER (PARTITION BY burst) AS start,
+  $%[8]d AND bool_or(joined) OVER (PARTITION BY burst) AS split FROM b),
+g AS (SELECT CASE WHEN split THEN start + floor((sec - start) / $%[6]d) * $%[6]d ELSE start END AS burst,
+  SUM(targets) AS targets FROM c GROUP BY 1)
 SELECT COUNT(*) FILTER (WHERE targets > 0), COALESCE((SELECT targets FROM g ORDER BY burst DESC LIMIT 1), 0) FROM g`,
-		sqlEventTime, sqlErrorCode0, codes, target, where, stickyWindow, gap)
+		sqlEventTime, sqlErrorCode0, codes, target, where, stickyWindow, gap, split)
 
 	var r datastore.BurstsResult
 

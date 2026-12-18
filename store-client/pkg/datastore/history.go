@@ -87,6 +87,9 @@ type BurstsQuery struct {
 	// latest sticky candidate of an earlier second.
 	StickyCodes  []string
 	StickyWindow time.Duration
+	// SplitStickyRuns counts a burst that a sticky candidate continued over a gap once per StickyWindow, from
+	// the first second of the burst, as RepeatedXIDErrorOnSameGPU does. The other bursts stay whole.
+	SplitStickyRuns bool
 	// Target selects the candidates that a burst counts. Nil counts every candidate.
 	Target query.Condition
 }
