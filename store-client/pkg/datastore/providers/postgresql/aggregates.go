@@ -88,7 +88,9 @@ func (p *PostgreSQLHealthEventStore) CountDistinctHealthEvents(
 
 	var count int64
 
-	return count, p.queryInt64s(ctx, "count distinct health event history", sql, args, &count)
+	err := p.queryInt64s(ctx, "count distinct health event history", sql, args, &count)
+
+	return count, err
 }
 
 // CountHealthEventBursts groups the candidates by second, then walks the seconds in time order with LAG() and a
@@ -127,7 +129,9 @@ SELECT COUNT(*) FILTER (WHERE targets > 0), COALESCE((SELECT targets FROM g ORDE
 
 	var r datastore.BurstsResult
 
-	return r, p.queryInt64s(ctx, "count health event bursts", sql, args, &r.Bursts, &r.LatestTargets)
+	err := p.queryInt64s(ctx, "count health event bursts", sql, args, &r.Bursts, &r.LatestTargets)
+
+	return r, err
 }
 
 // CountSoloGroups reads the groups of the candidates, then runs the look-up of each group: per state key, the

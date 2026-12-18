@@ -72,7 +72,8 @@ const (
 	KeyEntity
 )
 
-// HistoryKey is a field that an aggregate groups or counts by. A null key value matches no other value.
+// HistoryKey is a field that an aggregate groups or counts by. distinct does not count a null key value, and solo
+// makes no group of one. A null state key of solo is one state, as the stage rules group it today.
 type HistoryKey struct {
 	Kind       HistoryKeyKind
 	EntityType string // for KeyEntity

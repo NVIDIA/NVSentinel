@@ -261,7 +261,7 @@ func (h *MongoHealthEventStore) soloGroupActive(
 	inNewest := make([]any, len(newest))
 	for i, n := range newest {
 		inNewest[i] = m{"$expr": m{opAnd: []any{
-			m{opEq: []any{state, n.Key}}, m{opEq: []any{eventTime, n.Sec}},
+			m{opEq: []any{state, m{"$literal": n.Key}}}, m{opEq: []any{eventTime, n.Sec}},
 		}}}
 	}
 
