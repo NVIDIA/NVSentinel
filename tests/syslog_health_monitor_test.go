@@ -583,12 +583,12 @@ func TestSyslogHealthMonitorSXIDDetection(t *testing.T) {
 		}
 
 		expectedEventPatterns := []string{
-			`ErrorCode:20009 NVSWITCH:0 PCI:0000:c3:00\.0 NVLINK:28 GPU:0 GPU_UUID:GPU-[0-9a-fA-F-]+ kernel:.*?nvidia-nvswitch0: SXid \(PCI:0000:c3:00\.0\): 20009.*?Recommended Action=NONE`,
-			`ErrorCode:28006 NVSWITCH:0 PCI:0000:c3:00\.0 NVLINK:29 GPU:0 GPU_UUID:GPU-[0-9a-fA-F-]+ kernel:.*?nvidia-nvswitch0: SXid \(PCI:0000:c3:00\.0\): 28006.*?Recommended Action=NONE`,
+			`ErrorCode:20009 NVSWITCH:0 PCI:0000:c3:00\.0 NVLINK=28 GPU:0 GPU_UUID:GPU-[0-9a-fA-F-]+ kernel:.*?nvidia-nvswitch0: SXid \(PCI:0000:c3:00\.0\): 20009.*?Recommended Action=NONE`,
+			`ErrorCode:28006 NVSWITCH:0 PCI:0000:c3:00\.0 NVLINK=29 GPU:0 GPU_UUID:GPU-[0-9a-fA-F-]+ kernel:.*?nvidia-nvswitch0: SXid \(PCI:0000:c3:00\.0\): 28006.*?Recommended Action=NONE`,
 		}
 
 		expectedConditionPattern := []string{
-			`ErrorCode:24007 NVSWITCH:0 PCI:0000:c3:00\.0 NVLINK:30 GPU:1 GPU_UUID:GPU-[0-9a-fA-F-]+ kernel:.*?nvidia-nvswitch0: SXid \(PCI:0000:c3:00\.0\): 24007, Fatal, Link 30.*?Recommended Action=CONTACT_SUPPORT`,
+			`ErrorCode:24007 NVSWITCH:0 PCI:0000:c3:00\.0 NVLINK=30 GPU:1 GPU_UUID:GPU-[0-9a-fA-F-]+ kernel:.*?nvidia-nvswitch0: SXid \(PCI:0000:c3:00\.0\): 24007, Fatal, Link 30.*?Recommended Action=CONTACT_SUPPORT`,
 			// No NVLINK/GPU/GPU_UUID tokens: the SXid is about the switch itself.
 			`ErrorCode:10009 NVSWITCH:0 PCI:0000:c3:00\.0 kernel:.*?nvidia-nvswitch0: SXid \(PCI:0000:c3:00\.0\): 10009, Fatal, Firmware recovery mode.*?Recommended Action=CONTACT_SUPPORT`,
 		}

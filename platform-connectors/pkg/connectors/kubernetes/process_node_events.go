@@ -39,6 +39,7 @@ import (
 	"k8s.io/client-go/util/retry"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -509,8 +510,7 @@ func deduplicateMessagesByIdentity(messages []string) []string {
 // byte-truncated before the Recommended Action marker) to prevent false
 // positives against complete but shorter entity values.
 func entityMatchesMessage(msg string, entity *protos.Entity) bool {
-	fullToken := fmt.Sprintf("%s:%s ", entity.EntityType, entity.EntityValue)
-	if strings.Contains(msg, fullToken) {
+	if containsEntityToken(msg, entity) {
 		return true
 	}
 
@@ -544,14 +544,26 @@ func entityMatchesMessage(msg string, entity *protos.Entity) bool {
 	return false
 }
 
+// containsEntityToken reports whether msg has the complete token of entity, as
+// TYPE:VALUE or as the detail entity TYPE=VALUE.
+func containsEntityToken(msg string, entity *protos.Entity) bool {
+	fullToken := fmt.Sprintf("%s:%s ", entity.EntityType, entity.EntityValue)
+	detailToken := entity.EntityType + detailEntitySeparator + entity.EntityValue + " "
+
+	return strings.Contains(msg, fullToken) || strings.Contains(msg, detailToken)
+}
+
 // entitiesMatchMessage reports whether a healthy event that names entities
 // clears msg. For an entry that keeps its whole identity, the event must name
-// every entity of the entry. Extra entities in the event do not matter, so a
-// recovery that names more than the fault still clears it, while a recovery
-// that names fewer entities, or another value for one of them (another GPU at
-// the same index, PCI address or UUID), does not. This is the rule of
-// fault-quarantine and of Kubernetes mode (ADR-085). A message without entity
-// tokens is not cleared by an event with entities.
+// every identity entity of the entry, and the entry must have one. The
+// identity entities are the entity tokens except the detail entities, which
+// the entry writes as TYPE=VALUE (constructHealthEventMessage). Extra entities
+// in the event do not matter, so a recovery that names more than the fault
+// still clears it, while a recovery that names fewer identity entities, or
+// another value for one of them (another GPU at the same index, PCI address or
+// UUID), does not. This is the rule of fault-quarantine and of Kubernetes mode
+// (ADR-085). A message without identity entity tokens is not cleared by an
+// event with entities.
 //
 // Compaction keeps the identity and the Recommended Action of every entry, so
 // an entry without the Recommended Action was cut at the byte limit and may
@@ -573,6 +585,8 @@ func entitiesMatchMessage(msg string, entities []*protos.Entity) bool {
 	}
 
 	_, tokens, _ := extractMessageIdentity(msg)
+	tokens = slices.DeleteFunc(tokens, isDetailEntityToken)
+
 	if len(tokens) == 0 {
 		return false
 	}
@@ -989,8 +1003,17 @@ func (r *K8sConnector) constructHealthEventMessage(healthEvent *protos.HealthEve
 		fmt.Fprintf(&message, "ErrorCode:%s ", errorCode)
 	}
 
+	detail := detailEntityTypes(healthEvent)
+
 	for _, entity := range healthEvent.EntitiesImpacted {
-		fmt.Fprintf(&message, "%s:%s ", entity.EntityType, entity.EntityValue)
+		// A detail entity is written as TYPE=VALUE, so that recovery matching can
+		// leave it out of the identity of the entry (entitiesMatchMessage).
+		separator := ":"
+		if slices.Contains(detail, entity.EntityType) {
+			separator = detailEntitySeparator
+		}
+
+		fmt.Fprintf(&message, "%s%s%s ", entity.EntityType, separator, entity.EntityValue)
 	}
 
 	if healthEvent.Message != "" {
@@ -1359,15 +1382,48 @@ func totalMessageLength(messages []string) int {
 }
 
 // isStructuredEntityToken reports whether a whitespace-delimited token matches
-// the TYPE:VALUE pattern produced by constructHealthEventMessage.
+// the TYPE:VALUE or the detail TYPE=VALUE pattern produced by
+// constructHealthEventMessage.
 func isStructuredEntityToken(token string) bool {
 	if strings.HasPrefix(token, "ErrorCode:") {
 		return false
 	}
 
+	if isDetailEntityToken(token) {
+		return true
+	}
+
 	colonIdx := strings.Index(token, ":")
 
 	return colonIdx > 0 && colonIdx < len(token)-1
+}
+
+// detailEntitySeparator separates the type and the value of a detail entity in
+// a message.
+const detailEntitySeparator = "="
+
+// isDetailEntityToken reports whether token is a detail entity, TYPE=VALUE,
+// whose separator comes before any colon.
+func isDetailEntityToken(token string) bool {
+	eq := strings.Index(token, detailEntitySeparator)
+	colon := strings.Index(token, ":")
+
+	return eq > 0 && eq < len(token)-1 && (colon < 0 || eq < colon)
+}
+
+// detailEntityTypes returns the entity types that event lists in its
+// detailEntities metadata key (ADR-067). They are not part of the identity of
+// its fault.
+func detailEntityTypes(event *protos.HealthEvent) []string {
+	var types []string
+
+	for item := range strings.SplitSeq(event.GetMetadata()[model.MetadataDetailEntities], ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			types = append(types, item)
+		}
+	}
+
+	return types
 }
 
 func splitIdentityAndDiagnostic(beforeRA string) (string, string) {

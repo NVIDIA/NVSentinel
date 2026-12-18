@@ -42,6 +42,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/ringbuffer"
 )
@@ -844,6 +845,10 @@ func TestAggregateEventMessages_MovedGPU(t *testing.T) {
 func TestAggregateEventMessages_HealthyEventNamesEveryEntity(t *testing.T) {
 	const (
 		xid13Fault = "ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A Graphics engine exception Recommended Action=NONE"
+		// An XID 13 fault whose GPC, TPC and SM are detail entities (detailEntities metadata).
+		xid13Detail = "ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC=0 TPC=1 SM=0 Graphics engine exception Recommended Action=NONE"
+		// The same fault without detailEntities, or written before the detail entities had their own form.
+		xid13Plain = "ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC:0 TPC:1 SM:0 Graphics engine exception Recommended Action=NONE"
 		gpu0Fault  = "ErrorCode:DCGM_FR_POWER_UN GPU:0 Recommended Action=CONTACT_SUPPORT"
 		fullFault  = "ErrorCode:DCGM_FR_POWER_UN GPU:0 PCI:0000:18:00.0 GPU_UUID:GPU-A Recommended Action=CONTACT_SUPPORT"
 		portFault  = "ErrorCode:NIC_PORT_DOWN NIC:mlx5_0 NICPort:1 link down Recommended Action=CONTACT_SUPPORT"
@@ -868,6 +873,29 @@ func TestAggregateEventMessages_HealthyEventNamesEveryEntity(t *testing.T) {
 				entity("GPC", "0"), entity("TPC", "1"), entity("SM", "0"),
 			},
 			messages: []string{xid13Fault},
+		},
+		{
+			name:     "GPU reset recovery clears an XID 13 message without naming its detail entities",
+			entities: []*protos.Entity{entity("PCI", "0000:18:00"), entity("GPU_UUID", "GPU-A")},
+			messages: []string{xid13Detail},
+		},
+		{
+			name:     "GPU reset recovery for another GPU keeps the XID 13 message",
+			entities: []*protos.Entity{entity("PCI", "0000:3b:00"), entity("GPU_UUID", "GPU-B")},
+			messages: []string{xid13Detail},
+			expected: []string{xid13Detail},
+		},
+		{
+			name:     "recovery without the GPU UUID keeps the XID 13 message",
+			entities: []*protos.Entity{entity("PCI", "0000:18:00")},
+			messages: []string{xid13Detail},
+			expected: []string{xid13Detail},
+		},
+		{
+			name:     "GPU reset recovery keeps an XID 13 message whose GPC, TPC and SM are identity entities",
+			entities: []*protos.Entity{entity("PCI", "0000:18:00"), entity("GPU_UUID", "GPU-A")},
+			messages: []string{xid13Plain},
+			expected: []string{xid13Plain},
 		},
 		{
 			name:       "recovery with GPU, PCI and UUID clears a GPU-only message",
@@ -1124,6 +1152,99 @@ func TestUpdateNodeConditions_RecoveryWithExtraEntitiesClearsOnlyItsFault(t *tes
 	condition = send(3*time.Second, &protos.HealthEvent{IsHealthy: true, EntitiesImpacted: gpu("0000:3b:00", "GPU-B", sm...)})
 	assert.Equal(t, corev1.ConditionFalse, condition.Status)
 	assert.Equal(t, NoHealthFailureMsg, condition.Message)
+}
+
+// TestUpdateNodeConditions_XID13DetailEntities (#2780): nvhv-health-monitor and syslog-health-monitor send XID 13
+// with GPC, TPC and SM as detail entities. The condition writes them as TYPE=VALUE, and the recovery after a GPU
+// reset, which names only the PCI address and the GPU UUID, clears the entry. A recovery for another GPU, or one
+// without the GPU UUID, keeps it.
+func TestUpdateNodeConditions_XID13DetailEntities(t *testing.T) {
+	const (
+		nodeName  = "testnode-2780-xid13"
+		checkName = "NVHVXIDError"
+	)
+
+	entity := func(typ, value string) *protos.Entity { return &protos.Entity{EntityType: typ, EntityValue: value} }
+
+	_, err := clientSet.CoreV1().Nodes().Create(ctx, &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: nodeName},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = clientSet.CoreV1().Nodes().Delete(ctx, nodeName, metav1.DeleteOptions{}) })
+
+	now := time.Now()
+	send := func(offset time.Duration, event *protos.HealthEvent) corev1.NodeCondition {
+		event.NodeName = nodeName
+		event.CheckName = checkName
+		event.GeneratedTimestamp = timestamppb.New(now.Add(offset))
+
+		_, err := k8sConnector.updateNodeConditions(ctx, []*protos.HealthEvent{event})
+		require.NoError(t, err)
+
+		node, err := clientSet.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+		require.NoError(t, err)
+
+		condition, _, found := findNodeCondition(node, checkName)
+		require.True(t, found)
+
+		return condition
+	}
+
+	const fault = "ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC=0 TPC=1 SM=0 Graphics Exception " +
+		"Recommended Action=RESTART_VM;"
+
+	condition := send(0, &protos.HealthEvent{
+		IsFatal:   true,
+		ErrorCode: []string{"13"},
+		EntitiesImpacted: []*protos.Entity{
+			entity("PCI", "0000:18:00"), entity("GPU_UUID", "GPU-A"),
+			entity("GPC", "0"), entity("TPC", "1"), entity("SM", "0"),
+		},
+		Metadata:          map[string]string{model.MetadataDetailEntities: "GPC,TPC,SM"},
+		Message:           "Graphics Exception",
+		RecommendedAction: protos.RecommendedAction_RESTART_VM,
+	})
+	require.Equal(t, corev1.ConditionTrue, condition.Status)
+	require.Equal(t, fault, condition.Message)
+
+	for i, recovery := range [][]*protos.Entity{
+		{entity("PCI", "0000:3b:00"), entity("GPU_UUID", "GPU-B")}, // another GPU
+		{entity("PCI", "0000:18:00")},                              // without the GPU UUID
+	} {
+		condition = send(time.Duration(i+1)*time.Second, &protos.HealthEvent{IsHealthy: true, EntitiesImpacted: recovery})
+		assert.Equal(t, corev1.ConditionTrue, condition.Status)
+		assert.Equal(t, fault, condition.Message)
+	}
+
+	condition = send(3*time.Second, &protos.HealthEvent{
+		IsHealthy:        true,
+		EntitiesImpacted: []*protos.Entity{entity("PCI", "0000:18:00"), entity("GPU_UUID", "GPU-A")},
+	})
+	assert.Equal(t, corev1.ConditionFalse, condition.Status)
+	assert.Equal(t, NoHealthFailureMsg, condition.Message)
+}
+
+// TestDetailEntitiesStayInTheIdentityOfACompactedEntry: compaction keeps the detail entities with the identity
+// of an entry, so the identity match and the recovery rule work as on the full entry.
+func TestDetailEntitiesStayInTheIdentityOfACompactedEntry(t *testing.T) {
+	const full = "ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-00000000-1111-2222-3333-444444444444 GPC=0 TPC=1 SM=0 " +
+		"Graphics Exception: ESR 0x50a648=0x80000003 0x50a650=0x0 Recommended Action=RESTART_VM"
+
+	for _, compacted := range []string{compactMessageField(full, 10), shortenIdentityForSpace(full)} {
+		assert.Contains(t, compacted, " GPC=0 TPC=1 SM=0 ")
+		assert.True(t, messagesMatchByIdentity(full, compacted), compacted)
+		assert.True(t, entitiesMatchMessage(compacted, []*protos.Entity{
+			{EntityType: "PCI", EntityValue: "0000:18:00"},
+			{EntityType: "GPU_UUID", EntityValue: "GPU-00000000-1111-2222-3333-444444444444"},
+		}), compacted)
+	}
+
+	// The diagnostic text is not part of the identity, even where it has an equals sign.
+	_, entities, _ := extractMessageIdentity(full)
+	assert.Equal(t, []string{
+		"PCI:0000:18:00", "GPU_UUID:GPU-00000000-1111-2222-3333-444444444444", "GPC=0", "TPC=1", "SM=0",
+	}, entities)
 }
 
 func TestUpdateHealthEventReason(t *testing.T) {
