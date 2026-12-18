@@ -402,7 +402,7 @@ func TestEvaluateEventWithDatabase_CancelsWithoutQuarantineAnnotation(t *testing
 				event.HealthEventStatus.NodeQuarantined = string(model.AlreadyQuarantined)
 			}
 
-			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), event, nil, nil, recorder.record)
+			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), event, nil, &sessionStore{}, recorder.record)
 			require.NoError(t, err)
 			require.Equal(t, tt.want, result.Action)
 			require.Equal(t, tt.wantLiveReads, nodes.liveReads)

@@ -44,8 +44,8 @@ const (
 // so a production process cannot reach this code until that rejection is removed.
 
 func TestEvaluateEventWithDatabase_MethodRule(t *testing.T) {
-	slurmNode := labelledNode("slurm-node", map[string]string{"scheduler": "slurm"})
-	plainNode := labelledNode("plain-node", map[string]string{"scheduler": "other"})
+	slurmNode := quarantinedNode("slurm-node", map[string]string{"scheduler": "slurm"})
+	plainNode := quarantinedNode("plain-node", map[string]string{"scheduler": "other"})
 
 	tests := []struct {
 		name       string
@@ -466,7 +466,7 @@ func TestEvaluateEventWithDatabase_MethodRule_EventBeforeSessionStart(t *testing
 func TestEvaluateEventWithDatabase_StopRuleWinsOverMethodRule(t *testing.T) {
 	const nodeName = "held-node"
 
-	node := labelledNode(nodeName, map[string]string{
+	node := quarantinedNode(nodeName, map[string]string{
 		"pool":      "quarantine-only",
 		"scheduler": "slurm",
 	})
@@ -495,7 +495,7 @@ func TestEvaluateEventWithDatabase_StopRuleWinsOverMethodRule(t *testing.T) {
 func TestEvaluateEventWithDatabase_RecordedRuleSetMissingUsesTopLevelLists(t *testing.T) {
 	const nodeName = "missing-rule-node"
 
-	node := labelledNode(nodeName, nil)
+	node := quarantinedNode(nodeName, nil)
 	evaluator := newMethodEvaluator(t, []config.DrainRuleSet{
 		methodRuleSet("slurm", methodPoolExpression, model.DrainMethodCustom),
 	}, &nodeSelectorInformers{nodes: map[string]*v1.Node{nodeName: node}}, customDrainTestConfig(methodCustomDrainSelector))
@@ -522,7 +522,7 @@ func TestEvaluateEventWithDatabase_RecordedRuleSetStillConfiguredDoesNotWarn(t *
 	kept := methodRuleSet("kept", "true", model.DrainMethodBuiltIn)
 	kept.Enabled = &disabled
 
-	node := labelledNode(nodeName, nil)
+	node := quarantinedNode(nodeName, nil)
 	evaluator := newMethodEvaluator(t, []config.DrainRuleSet{kept}, &nodeSelectorInformers{
 		nodes: map[string]*v1.Node{nodeName: node},
 	}, config.CustomDrainConfig{})
@@ -539,7 +539,7 @@ func TestEvaluateEventWithDatabase_RecordedRuleSetStillConfiguredDoesNotWarn(t *
 func TestEvaluateEventWithDatabase_RecordedRuleSetMissingAndNoListsWaits(t *testing.T) {
 	const nodeName = "empty-lists-node"
 
-	node := labelledNode(nodeName, nil)
+	node := quarantinedNode(nodeName, nil)
 	evaluator := newMethodEvaluator(t, nil, &nodeSelectorInformers{nodes: map[string]*v1.Node{nodeName: node}},
 		customDrainTestConfig(""))
 	evaluator.config.UserNamespaces = nil
