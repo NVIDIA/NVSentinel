@@ -303,7 +303,12 @@ func (m *MockNodeAnnotationManager) UpdateRemediationState(ctx context.Context, 
 }
 
 func (m *MockNodeAnnotationManager) RecordEscalationTier(context.Context, string, annotation.EscalationTier,
-	string) error {
+	string, string) error {
+	return nil
+}
+
+func (m *MockNodeAnnotationManager) RecordPendingRequest(context.Context, string, annotation.EscalationTier,
+	string, string) error {
 	return nil
 }
 

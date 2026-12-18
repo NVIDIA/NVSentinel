@@ -76,34 +76,55 @@ func keyParts(he *protos.HealthEvent) []any {
 	return []any{he.GetComponentClass(), he.GetCheckName(), entities, codes}
 }
 
-// Clears reports whether the healthy event clears the fault with the key: it has the same component class, check and
-// entities, and the same error codes or none. A healthy event often has no error code, and then clears the fault for
-// every code. A healthy event with no entities clears the fault for every entity of the check. fault-quarantine
-// clears its entries in the same way.
+// Clears reports whether the healthy event clears the fault with the key, as fault-quarantine clears its entries:
+//   - the component class and check must be the same;
+//   - a healthy event with entities must have the entities of the fault, and one with no entities clears the fault
+//     for every entity of the check;
+//   - a healthy event with error codes must list every error code of the fault, and one with no error code clears
+//     the fault for every code.
 func Clears(key string, healthy *protos.HealthEvent) bool {
-	if Key(healthy) == key {
-		return true
-	}
-
-	if len(healthy.GetErrorCode()) > 0 {
-		return false
-	}
-
 	var stored []json.RawMessage
 	if err := json.Unmarshal([]byte(key), &stored); err != nil || len(stored) != 4 {
 		return false
 	}
 
-	compared := 3
-	if len(healthy.GetEntitiesImpacted()) == 0 {
-		compared = 2
+	parts := keyParts(healthy)
+
+	compared := 2
+	if len(healthy.GetEntitiesImpacted()) > 0 {
+		compared = 3
 	}
 
 	// Marshalling strings and slices of strings does not fail.
-	healthyParts, _ := json.Marshal(keyParts(healthy)[:compared])
+	healthyParts, _ := json.Marshal(parts[:compared])
 	storedParts, _ := json.Marshal(stored[:compared])
 
-	return string(healthyParts) == string(storedParts)
+	if string(healthyParts) != string(storedParts) {
+		return false
+	}
+
+	return clearsCodes(stored[3], healthy.GetErrorCode())
+}
+
+// clearsCodes reports whether the error codes of a healthy event clear the stored error codes of a fault: every
+// stored code is listed, or the healthy event lists none. A fault with no code is cleared only by an event with none.
+func clearsCodes(stored json.RawMessage, healthy []string) bool {
+	if len(healthy) == 0 {
+		return true
+	}
+
+	var codes []string
+	if err := json.Unmarshal(stored, &codes); err != nil || len(codes) == 0 {
+		return false
+	}
+
+	for _, code := range codes {
+		if !slices.Contains(healthy, code) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // Drop is a tier that Filter dropped.

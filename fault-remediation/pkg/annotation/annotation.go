@@ -481,34 +481,22 @@ func (m *NodeAnnotationManager) RemoveGroupsFromState(ctx context.Context, nodeN
 }
 
 // setEscalationTier records the tier as the current tier of its fault, with crName as its maintenance CR and group as
-// the equivalence group of the CR.
+// the equivalence group of the CR. It replaces the pending request of the fault.
 func setEscalationTier(state *RemediationStateAnnotation, tier EscalationTier, crName, group string) {
 	if state.Escalations == nil {
 		state.Escalations = make(map[string]EscalationState)
 	}
 
-	escalation := state.Escalations[tier.Key]
-	if escalation.Tier == 0 {
-		escalation.Ladder = slices.Clone(tier.Ladder)
-	}
-
-	escalation.Tier = tier.Tier
-
-	for len(escalation.Requests) < tier.Tier {
-		escalation.Requests = append(escalation.Requests, "")
-	}
-
-	escalation.Requests[tier.Tier-1] = crName
-	escalation.Group = group
-	state.Escalations[tier.Key] = escalation
+	state.Escalations[tier.Key] = state.Escalations[tier.Key].WithRequest(tier.Ladder,
+		EscalationRequest{Tier: tier.Tier, Request: crName, Group: group})
 }
 
-// RecordEscalationTier records the tier as the current tier of its fault, with crName as its maintenance CR. A
-// CONTACT_SUPPORT tier has no CR, and crName is empty.
+// RecordEscalationTier records the tier as the current tier of its fault, with crName as its maintenance CR and group
+// as the equivalence group of the CR. A CONTACT_SUPPORT tier has no CR, and crName is empty.
 func (m *NodeAnnotationManager) RecordEscalationTier(ctx context.Context, nodeName string, tier EscalationTier,
-	crName string) error {
+	crName, group string) error {
 	err := m.updateState(ctx, nodeName, func(state *RemediationStateAnnotation) bool {
-		setEscalationTier(state, tier, crName, "")
+		setEscalationTier(state, tier, crName, group)
 		return true
 	})
 	if err != nil {
@@ -517,6 +505,28 @@ func (m *NodeAnnotationManager) RecordEscalationTier(ctx context.Context, nodeNa
 
 	slog.InfoContext(ctx, "Recorded escalation tier", "node", nodeName, "fault", tier.Key, "tier", tier.Tier,
 		"action", tier.Action(), "crName", crName)
+
+	return nil
+}
+
+// RecordPendingRequest records crName as the pending request of the fault of the tier, before the CR is created.
+func (m *NodeAnnotationManager) RecordPendingRequest(ctx context.Context, nodeName string, tier EscalationTier,
+	crName, group string) error {
+	err := m.updateState(ctx, nodeName, func(state *RemediationStateAnnotation) bool {
+		escalation, ok := state.Escalations[tier.Key]
+		if !ok {
+			return false
+		}
+
+		escalation.Pending = &EscalationRequest{Tier: tier.Tier, Request: crName, Group: group}
+		state.Escalations[tier.Key] = escalation
+
+		return true
+	})
+	if err != nil {
+		return fmt.Errorf("failed to record the pending request of escalation tier %d of node %s: %w", tier.Tier,
+			nodeName, err)
+	}
 
 	return nil
 }

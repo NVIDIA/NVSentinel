@@ -140,6 +140,11 @@ func (r *FaultRemediationReconciler) continueLadder(ctx context.Context, e ladde
 	current annotation.EscalationState) (ctrl.Result, error, bool) {
 	nodeName := e.doc.HealthEvent.GetNodeName()
 
+	current, err := r.resolvePending(ctx, nodeName, key, current)
+	if err != nil {
+		return ctrl.Result{}, err, true
+	}
+
 	// A tier with no CR is CONTACT_SUPPORT, which hands the node to the operator.
 	if current.Request() == "" {
 		res, err := r.endLadder(ctx, e, key, metrics.EscalationHeldHandoff)
@@ -167,7 +172,7 @@ func (r *FaultRemediationReconciler) continueLadder(ctx context.Context, e ladde
 	next := annotation.EscalationTier{Key: key, Ladder: current.Ladder, Tier: current.Tier + 1, Follows: current.Request()}
 
 	if next.Action() == protos.RecommendedAction_CONTACT_SUPPORT.String() {
-		if err := r.annotationManager.RecordEscalationTier(ctx, nodeName, next, ""); err != nil {
+		if err := r.annotationManager.RecordEscalationTier(ctx, nodeName, next, "", ""); err != nil {
 			return ctrl.Result{}, err, true
 		}
 
@@ -311,22 +316,69 @@ func (r *FaultRemediationReconciler) tryClearEscalation(ctx context.Context,
 			continue
 		}
 
-		if request := current.Request(); request != "" {
-			crState, _, err := r.Config.RemediationClient.GetStatusChecker().GetCRResult(ctx, current.Action(),
-				request, current.Group)
-			if err != nil {
-				return ctrl.Result{}, fmt.Errorf("failed to read the CR of escalation tier %d: %w", current.Tier, err)
-			}
-
-			if crState == crstatus.CRStateInProgress {
-				return r.handleExistingCRInProgress(ctx, nodeName, request)
-			}
-		}
-
-		if err := r.annotationManager.ClearEscalation(ctx, nodeName, key); err != nil {
-			return ctrl.Result{}, err
+		if res, err := r.clearFault(ctx, nodeName, key, current); err != nil || !res.IsZero() {
+			return res, err
 		}
 	}
 
 	return ctrl.Result{}, nil
+}
+
+// clearFault clears the escalation of the fault with the key, or returns a result to requeue the event with while the
+// CR of the current tier of the fault runs.
+func (r *FaultRemediationReconciler) clearFault(ctx context.Context, nodeName, key string,
+	current annotation.EscalationState) (ctrl.Result, error) {
+	current, err := r.resolvePending(ctx, nodeName, key, current)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	if request := current.Request(); request != "" {
+		crState, _, err := r.Config.RemediationClient.GetStatusChecker().GetCRResult(ctx, current.Action(),
+			request, current.Group)
+		if err != nil {
+			return ctrl.Result{}, fmt.Errorf("failed to read the CR of escalation tier %d: %w", current.Tier, err)
+		}
+
+		if crState == crstatus.CRStateInProgress {
+			return r.handleExistingCRInProgress(ctx, nodeName, request)
+		}
+	}
+
+	return ctrl.Result{}, r.annotationManager.ClearEscalation(ctx, nodeName, key)
+}
+
+// resolvePending returns the state of the fault with its pending request resolved. A pending CR that exists becomes
+// the CR of its tier, and the record of the tier is written again: the earlier write failed after the CR was created.
+// A pending CR that does not exist was never created, so the state stays on its tier, and the next request gets the
+// same name.
+func (r *FaultRemediationReconciler) resolvePending(ctx context.Context, nodeName, key string,
+	current annotation.EscalationState) (annotation.EscalationState, error) {
+	pending := current.Pending
+	if pending == nil {
+		return current, nil
+	}
+
+	state, _, err := r.Config.RemediationClient.GetStatusChecker().GetCRResult(ctx, current.Ladder[pending.Tier-1],
+		pending.Request, pending.Group)
+	if err != nil {
+		return current, fmt.Errorf("failed to read the pending CR of escalation tier %d: %w", pending.Tier, err)
+	}
+
+	if state == crstatus.CRStateNotFound {
+		current.Pending = nil
+
+		return current, nil
+	}
+
+	slog.InfoContext(ctx, "Recording the CR of an escalation tier that was created without its record",
+		"node", nodeName, "fault", key, "tier", pending.Tier, "crName", pending.Request)
+
+	tier := annotation.EscalationTier{Key: key, Ladder: current.Ladder, Tier: pending.Tier}
+	if err := r.annotationManager.RecordEscalationTier(ctx, nodeName, tier, pending.Request,
+		pending.Group); err != nil {
+		return current, err
+	}
+
+	return current.WithRequest(current.Ladder, *pending), nil
 }

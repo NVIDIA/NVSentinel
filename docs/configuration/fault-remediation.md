@@ -338,7 +338,7 @@ A handoff tier is the last tier of a ladder. `CONTACT_SUPPORT` gives the node to
 
 Each tier runs on the drain of the fault. If node-drainer drained only the device of the fault and the next tier repairs the full node, fault-remediation runs the current tier again. It then increments `fault_remediation_escalations_held_total` with the reason `narrow_drain`.
 
-When the health monitor reports the fault healthy, fault-remediation clears the ladder of the fault after the CR of the current tier finishes. A healthy health event without an error code clears the fault for every error code. A healthy health event without entities clears the fault for every entity of the check. When the node returns to service, fault-remediation clears the ladders of all faults. It keeps the ladders in the `latestFaultRemediationState` annotation of the node.
+When the health monitor reports the fault healthy, fault-remediation clears the ladder of the fault after the CR of the current tier finishes. A healthy health event without an error code clears the fault for every error code. A healthy health event with error codes clears the fault only when it lists every error code of the fault. A healthy health event without entities clears the fault for every entity of the check. When the node returns to service, fault-remediation clears the ladders of all faults. It keeps the ladders in the `latestFaultRemediationState` annotation of the node.
 
 Only database mode escalates. In [Kubernetes mode](./kubernetes-mode.md), fault-remediation runs the first tier of each ladder.
 

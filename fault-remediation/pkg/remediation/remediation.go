@@ -209,6 +209,16 @@ func (c *FaultRemediationClient) CreateMaintenanceResource(ctx context.Context, 
 	templateData := templateDataFromEvent(healthEvent, healthEventID, traceID, tracing.SpanIDFromSpan(span),
 		recommendedActionName, groupConfig.ImpactedEntityScopeValue, maintenanceResource)
 
+	if err := c.recordPendingRequest(ctx, healthEventData, groupConfig); err != nil {
+		tracing.RecordError(span, err)
+		span.SetAttributes(
+			attribute.String("fault_remediation.error.type", "record_pending_request_error"),
+			attribute.String("fault_remediation.error.message", err.Error()),
+		)
+
+		return "", err
+	}
+
 	actualCRName, err := c.createMaintenanceCR(ctx, selectedTemplate, templateData, actionKey, node, healthEventData)
 	if err != nil {
 		tracing.RecordError(span, err)
@@ -345,6 +355,22 @@ func (c *FaultRemediationClient) createMaintenanceCR(ctx context.Context, select
 		"crName", maintenance.GetName(), "node", healthEventData.HealthEvent.NodeName, "template", actionKey)
 
 	return maintenance.GetName(), nil
+}
+
+// recordPendingRequest records the CR of a request that follows another CR of its ladder as the pending request of the
+// fault, before the CR is created. The name of such a CR does not depend on the event, so it is known before the
+// create. If the record of the tier fails after the create, a later event still finds the CR through this record.
+func (c *FaultRemediationClient) recordPendingRequest(ctx context.Context, healthEventData *events.HealthEventData,
+	groupConfig *common.EquivalenceGroupConfig) error {
+	follows := requestFollows(healthEventData)
+	if follows == "" || c.annotationManager == nil {
+		return nil
+	}
+
+	crName := tierRequestCRName(follows, groupConfig.ImpactedEntityScopeValue, healthEventData.Escalation.Tier)
+
+	return c.annotationManager.RecordPendingRequest(ctx, healthEventData.HealthEvent.GetNodeName(),
+		*healthEventData.Escalation, crName, groupConfig.EffectiveEquivalenceGroup)
 }
 
 // nameRequest sets the name of the maintenance CR of the request. It reports true when a CR that an earlier version

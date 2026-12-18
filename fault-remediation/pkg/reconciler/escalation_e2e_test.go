@@ -17,6 +17,9 @@ package reconciler
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
@@ -31,6 +35,7 @@ import (
 	fqannotation "github.com/nvidia/nvsentinel/fault-quarantine/pkg/healthEventsAnnotation"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/annotation"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/config"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/crstatus"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/escalation"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/remediation"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
@@ -53,7 +58,15 @@ var ladderFault = &protos.HealthEvent{Agent: ladderAgent, ComponentClass: ladder
 func newEscalationReconciler(t *testing.T, enabled bool, maxAttempts int) *FaultRemediationReconciler {
 	t.Helper()
 
-	remediationClient, err := remediation.NewRemediationClient(ctrlRuntimeClient, false, config.TomlConfig{
+	return newEscalationReconcilerWith(t, ctrlRuntimeClient, enabled, maxAttempts)
+}
+
+// newEscalationReconcilerWith is newEscalationReconciler with the client of the remediation client.
+func newEscalationReconcilerWith(t *testing.T, c ctrlclient.Client, enabled bool,
+	maxAttempts int) *FaultRemediationReconciler {
+	t.Helper()
+
+	remediationClient, err := remediation.NewRemediationClient(c, false, config.TomlConfig{
 		Template:               config.Template{MountPath: "./templates"},
 		RemediationActions:     restartRemediationActions,
 		MaxRemediationAttempts: maxAttempts,
@@ -118,6 +131,31 @@ func reconcileCheckEvent(ctx context.Context, t *testing.T, r *FaultRemediationR
 	check string, ladder []string, storedAt time.Time, healthy bool) {
 	t.Helper()
 
+	require.NoError(t, tryReconcileCheckEvent(ctx, r, nodeName, eventID, check, ladder, storedAt, healthy))
+	syncRemediationState(ctx, t, r, nodeName)
+}
+
+// syncRemediationState waits until the reconciler reads the remediation state annotation of the node that the API
+// server holds. The reconciler reads the node through the cache, which can lag a write.
+func syncRemediationState(ctx context.Context, t *testing.T, r *FaultRemediationReconciler, nodeName string) {
+	t.Helper()
+
+	node, err := testClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	require.NoError(t, err)
+
+	want := node.Annotations[annotation.AnnotationKey]
+
+	require.Eventually(t, func() bool {
+		_, cached, err := r.annotationManager.GetRemediationState(ctx, nodeName)
+
+		return err == nil && cached != nil && cached.Annotations[annotation.AnnotationKey] == want
+	}, 10*time.Second, 50*time.Millisecond, "the cache must hold the remediation state of node %s", nodeName)
+}
+
+// tryReconcileCheckEvent is reconcileCheckEvent that returns the error of the reconcile.
+func tryReconcileCheckEvent(ctx context.Context, r *FaultRemediationReconciler, nodeName, eventID, check string,
+	ladder []string, storedAt time.Time, healthy bool) error {
+
 	action := protos.RecommendedAction_RESTART_VM
 	if ladder != nil {
 		action = protos.RecommendedAction_USE_ESCALATION_LADDER
@@ -133,7 +171,8 @@ func reconcileCheckEvent(ctx context.Context, t *testing.T, r *FaultRemediationR
 	}
 
 	_, err := r.reconcileEvent(ctx, &datastore.EventWithToken{Event: map[string]any(event), ResumeToken: []byte(eventID)})
-	require.NoError(t, err)
+
+	return err
 }
 
 func escalationState(ctx context.Context, t *testing.T, r *FaultRemediationReconciler,
@@ -200,7 +239,7 @@ func TestEscalation_FailedTier_StartsNextTierThenEndsLadder(t *testing.T) {
 	require.NotEmpty(t, first.Request())
 	assert.Equal(t, "RESTART_VM", restartAction(ctx, t, r, nodeName))
 
-	updateRebootNodeStatus(ctx, t, first.Request(), "Failed")
+	setTierCRStatus(ctx, t, r, first.Request(), "Failed")
 	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-failed-2", testLadder, time.Now(), false)
 
 	second, ok := escalationState(ctx, t, r, nodeName)
@@ -211,7 +250,7 @@ func TestEscalation_FailedTier_StartsNextTierThenEndsLadder(t *testing.T) {
 	assert.Equal(t, "RESTART_BM", restartAction(ctx, t, r, nodeName), "the CR must run the action of the tier")
 	assert.Len(t, rebootNodesOf(ctx, t, nodeName), 2)
 
-	updateRebootNodeStatus(ctx, t, second.Request(), "Failed")
+	setTierCRStatus(ctx, t, r, second.Request(), "Failed")
 	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-failed-3", testLadder, time.Now(), false)
 
 	assert.Len(t, rebootNodesOf(ctx, t, nodeName), 2, "no tier may follow the last tier")
@@ -232,7 +271,7 @@ func TestEscalation_SucceededTier_OnlyAnEventAfterTheRepairEscalates(t *testing.
 	first, ok := escalationState(ctx, t, r, nodeName)
 	require.True(t, ok)
 
-	updateRebootNodeStatus(ctx, t, first.Request(), "Succeeded")
+	setTierCRStatus(ctx, t, r, first.Request(), "Succeeded")
 
 	// An event stored within the margin after the repair finished comes from the repair.
 	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-back-2", testLadder, time.Now().Add(10*time.Second), false)
@@ -261,13 +300,13 @@ func TestEscalation_HealthyEvent_ClearsTheFaultAfterItsCRFinishes(t *testing.T) 
 	first, ok := escalationState(ctx, t, r, nodeName)
 	require.True(t, ok)
 
-	updateRebootNodeStatus(ctx, t, first.Request(), "InProgress")
+	setTierCRStatus(ctx, t, r, first.Request(), "InProgress")
 	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-healthy-2", nil, time.Now(), true)
 
 	_, ok = escalationState(ctx, t, r, nodeName)
 	assert.True(t, ok, "the state must stay while the CR of the tier runs")
 
-	updateRebootNodeStatus(ctx, t, first.Request(), "Succeeded")
+	setTierCRStatus(ctx, t, r, first.Request(), "Succeeded")
 	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-healthy-3", nil, time.Now(), true)
 
 	_, ok = escalationState(ctx, t, r, nodeName)
@@ -299,7 +338,7 @@ func TestEscalation_WithoutEscalation_RepeatsTheAction(t *testing.T) {
 
 			crName1 := currentCR(ctx, t, r, nodeName)
 			require.NotEmpty(t, crName1)
-			updateRebootNodeStatus(ctx, t, crName1, "Failed")
+			setTierCRStatus(ctx, t, r, crName1, "Failed")
 
 			reconcileFaultEvent(ctx, t, r, nodeName, nodeName+"-2", tt.ladder, time.Now(), false)
 
@@ -315,7 +354,8 @@ func TestEscalation_WithoutEscalation_RepeatsTheAction(t *testing.T) {
 
 // setRemediationAnnotation writes the remediation state annotation of the node back to value. It stands in for a
 // write of the annotation that failed.
-func setRemediationAnnotation(ctx context.Context, t *testing.T, nodeName, value string) {
+func setRemediationAnnotation(ctx context.Context, t *testing.T, r *FaultRemediationReconciler, nodeName,
+	value string) {
 	t.Helper()
 
 	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
@@ -330,6 +370,7 @@ func setRemediationAnnotation(ctx context.Context, t *testing.T, nodeName, value
 		return err
 	})
 	require.NoError(t, err)
+	syncRemediationState(ctx, t, r, nodeName)
 }
 
 // TestEscalation_LostRecordOfATier_DoesNotCreateASecondCR shows that when the record of a tier on the node is lost
@@ -346,7 +387,7 @@ func TestEscalation_LostRecordOfATier_DoesNotCreateASecondCR(t *testing.T) {
 
 	first, ok := escalationState(ctx, t, r, nodeName)
 	require.True(t, ok)
-	updateRebootNodeStatus(ctx, t, first.Request(), "Failed")
+	setTierCRStatus(ctx, t, r, first.Request(), "Failed")
 
 	node, err := testClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 	require.NoError(t, err)
@@ -358,7 +399,7 @@ func TestEscalation_LostRecordOfATier_DoesNotCreateASecondCR(t *testing.T) {
 	second, _ := escalationState(ctx, t, r, nodeName)
 	require.Equal(t, 2, second.Tier)
 
-	setRemediationAnnotation(ctx, t, nodeName, beforeSecondTier)
+	setRemediationAnnotation(ctx, t, r, nodeName, beforeSecondTier)
 
 	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-lost-3", testLadder, time.Now(), false)
 
@@ -389,7 +430,7 @@ func TestEscalation_EndedLadder_StaysFailedWhenAnotherFaultRecovers(t *testing.T
 		current, ok := escalationState(ctx, t, r, nodeName)
 		require.True(t, ok)
 		require.Equal(t, tier, current.Tier)
-		updateRebootNodeStatus(ctx, t, current.Request(), "Failed")
+		setTierCRStatus(ctx, t, r, current.Request(), "Failed")
 		reconcileFaultEvent(ctx, t, r, nodeName, firstEventID+"-again-"+string(rune('a'+i)), testLadder, time.Now(),
 			false)
 	}
@@ -410,4 +451,92 @@ func TestEscalation_EndedLadder_StaysFailedWhenAnotherFaultRecovers(t *testing.T
 
 	assert.Equal(t, string(statemanager.RemediationFailedLabelValue), nodeStateLabel(ctx, t, nodeName),
 		"the ended ladder must keep the node remediation-failed")
+}
+
+// setTierCRStatus sets the status of the RebootNode CR, then waits until the status checker of the reconciler reads
+// it. The checker reads through the cache, which can lag the write.
+func setTierCRStatus(ctx context.Context, t *testing.T, r *FaultRemediationReconciler, crName, status string) {
+	t.Helper()
+
+	updateRebootNodeStatus(ctx, t, crName, status)
+
+	want := map[string]crstatus.CRState{
+		"Succeeded":  crstatus.CRStateSucceeded,
+		"Failed":     crstatus.CRStateFailed,
+		"InProgress": crstatus.CRStateInProgress,
+	}[status]
+
+	require.Eventually(t, func() bool {
+		state, _, err := r.Config.RemediationClient.GetStatusChecker().GetCRResult(ctx, "RESTART_VM", crName, "")
+
+		return err == nil && state == want
+	}, 10*time.Second, 50*time.Millisecond, "the status checker must read status %s of CR %s", status, crName)
+}
+
+// failingUpdateClient fails each update for which fail returns true.
+type failingUpdateClient struct {
+	ctrlclient.Client
+	fail func(obj ctrlclient.Object) bool
+}
+
+func (c *failingUpdateClient) Update(ctx context.Context, obj ctrlclient.Object,
+	opts ...ctrlclient.UpdateOption) error {
+	if c.fail(obj) {
+		return errors.New("injected failure of the update")
+	}
+
+	return c.Client.Update(ctx, obj, opts...)
+}
+
+// TestEscalation_LostRecordOfATier_HealthyEventWaitsForItsCR shows that when the record of the second tier fails after
+// its CR was created, a healthy event of the fault still waits for that CR before it clears the ladder.
+func TestEscalation_LostRecordOfATier_HealthyEventWaitsForItsCR(t *testing.T) {
+	ctx, cancel := context.WithTimeout(testContext, 60*time.Second)
+	defer cancel()
+
+	// While armed, the write that records the second tier on the node fails. The second tier runs RESTART_BM.
+	var failTierRecord atomic.Bool
+
+	c := &failingUpdateClient{Client: ctrlRuntimeClient, fail: func(obj ctrlclient.Object) bool {
+		return failTierRecord.Load() && strings.Contains(obj.GetAnnotations()[annotation.AnnotationKey],
+			`"actionName":"RESTART_BM"`)
+	}}
+
+	r := newEscalationReconcilerWith(t, c, true, 0)
+	nodeName := "test-node-escalation-lost-record-healthy"
+	prepareLadderNode(ctx, t, r, nodeName)
+
+	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-lost-healthy-1", testLadder, time.Now(), false)
+
+	first, ok := escalationState(ctx, t, r, nodeName)
+	require.True(t, ok)
+	setTierCRStatus(ctx, t, r, first.Request(), "Failed")
+
+	failTierRecord.Store(true)
+	require.Error(t, tryReconcileCheckEvent(ctx, r, nodeName, "ladder-lost-healthy-2", ladderCheck, testLadder,
+		time.Now(), false))
+	failTierRecord.Store(false)
+	syncRemediationState(ctx, t, r, nodeName)
+
+	recorded, _ := escalationState(ctx, t, r, nodeName)
+	require.Equal(t, 1, recorded.Tier, "the record of the second tier must have failed")
+	require.NotNil(t, recorded.Pending)
+
+	crs := rebootNodesOf(ctx, t, nodeName)
+	require.Len(t, crs, 2, "the CR of the second tier must exist")
+	setTierCRStatus(ctx, t, r, recorded.Pending.Request, "InProgress")
+
+	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-lost-healthy-3", nil, time.Now(), true)
+
+	current, ok := escalationState(ctx, t, r, nodeName)
+	require.True(t, ok, "the ladder must stay while the CR of the second tier runs")
+	assert.Equal(t, 2, current.Tier, "the CR of the second tier must be recorded")
+	assert.Equal(t, recorded.Pending.Request, current.Request())
+	assert.Nil(t, current.Pending)
+
+	setTierCRStatus(ctx, t, r, current.Request(), "Succeeded")
+	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-lost-healthy-4", nil, time.Now(), true)
+
+	_, ok = escalationState(ctx, t, r, nodeName)
+	assert.False(t, ok, "the healthy event must clear the ladder once the CR finished")
 }

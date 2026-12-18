@@ -16,6 +16,7 @@ package annotation
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -31,7 +32,8 @@ type NodeAnnotationManagerInterface interface {
 	GetRemediationState(ctx context.Context, nodeName string) (*RemediationStateAnnotation, *corev1.Node, error)
 	UpdateRemediationState(ctx context.Context, nodeName string, group string, crName string, actionName string,
 		tier *EscalationTier) error
-	RecordEscalationTier(ctx context.Context, nodeName string, tier EscalationTier, crName string) error
+	RecordEscalationTier(ctx context.Context, nodeName string, tier EscalationTier, crName, group string) error
+	RecordPendingRequest(ctx context.Context, nodeName string, tier EscalationTier, crName, group string) error
 	EndEscalation(ctx context.Context, nodeName string, key string) error
 	ClearEscalation(ctx context.Context, nodeName string, key string) error
 	RecordRemediationAttempt(ctx context.Context, nodeName string, group string) (int, error)
@@ -85,6 +87,44 @@ type EscalationState struct {
 	// Ended is true when the ladder ended: its last tier failed, or it reached CONTACT_SUPPORT. The fault then stays
 	// remediation-failed until a healthy event clears it.
 	Ended bool `json:"ended,omitempty"`
+
+	// Pending is the CR of the next request of the ladder, recorded before the CR is created. Until the record of
+	// the tier replaces it, the CR can exist although the tier above does not name it: the write of the record
+	// failed after the CR was created.
+	Pending *EscalationRequest `json:"pending,omitempty"`
+}
+
+// EscalationRequest is a maintenance CR of a tier of a ladder.
+type EscalationRequest struct {
+	// Tier is the tier of the CR, from 1.
+	Tier int `json:"tier"`
+
+	// Request is the name of the CR.
+	Request string `json:"request"`
+
+	// Group is the equivalence group of the CR.
+	Group string `json:"group,omitempty"`
+}
+
+// WithRequest returns the state with the request as the CR of the current tier. It keeps the ladder of the state
+// when the state has one.
+func (s EscalationState) WithRequest(ladder []string, request EscalationRequest) EscalationState {
+	if s.Tier == 0 {
+		s.Ladder = slices.Clone(ladder)
+	}
+
+	s.Tier = request.Tier
+	s.Requests = slices.Clone(s.Requests)
+
+	for len(s.Requests) < request.Tier {
+		s.Requests = append(s.Requests, "")
+	}
+
+	s.Requests[request.Tier-1] = request.Request
+	s.Group = request.Group
+	s.Pending = nil
+
+	return s
 }
 
 // Action returns the action of the current tier.
