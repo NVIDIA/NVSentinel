@@ -155,11 +155,6 @@ counterDetection:
       thresholdType: delta
       threshold: 0
 
-    - name: rnr_nak_retry_err
-      enabled: true
-      thresholdType: delta
-      threshold: 0
-
     #--------------------------------------------------------------------------
     # NON-FATAL COUNTER PROFILES (severity/action owned by code)
     #--------------------------------------------------------------------------
@@ -195,6 +190,11 @@ counterDetection:
       thresholdType: velocity
       threshold: 1.0
       velocityUnit: second
+
+    - name: rnr_nak_retry_err
+      enabled: true
+      thresholdType: delta
+      threshold: 0
 
     # Congestion Indicators
     - name: port_xmit_discards

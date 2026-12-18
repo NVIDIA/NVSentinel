@@ -27,6 +27,7 @@ import ctypes
 import hashlib
 from contextlib import AbstractContextManager
 import os
+import re
 import time
 
 DELAY, MULTIPLIER, MAX_DELAY = 2, 1.5, 120
@@ -68,6 +69,14 @@ THERMAL_HISTORY_SAMPLE_LIMIT = 1024
 
 # Error code of the uptime limit check. dcgmerrorsmapping.csv maps it to a reboot.
 UPTIME_LIMIT_ERROR_CODE = "GPU_UPTIME_LIMIT_EXCEEDED"
+# DCGM reports each incident of DCGM_FI_DEV_FABRIC_HEALTH_MASK as its own DCGM_FR_FIELD_VIOLATION on the NVLink
+# watch: "Detected <mask> Fabric Health: <incident> for GPU <id>", followed by remediation text. NVML documents Route
+# Recovery and Access Timeout Recovery as recoveries in progress, not faults, so they get this code, which
+# dcgmerrorsmapping.csv maps to NONE. Route Unhealthy, Bandwidth Degraded and Incorrect Configuration keep
+# DCGM_FR_FIELD_VIOLATION and its action.
+FABRIC_RECOVERY_ERROR_CODE = "GPU_FABRIC_RECOVERY_IN_PROGRESS"
+_FABRIC_HEALTH_INCIDENT = re.compile(r"Detected -?\d+ Fabric Health: (?P<incident>[A-Za-z ]+?) for GPU \d+")
+_FABRIC_RECOVERY_INCIDENTS = frozenset({"Route Recovery", "Access Timeout Recovery"})
 # How long GpuUptimeLimitWatch waits before it reads the vBIOS version of a GPU
 # again when DCGM did not return it.
 GPU_VERSIONS_RETRY_SECONDS = 600.0
@@ -88,6 +97,14 @@ def _incident_severity(health: int) -> types.HealthStatus | None:
         return types.HealthStatus(int(health))
     except (TypeError, ValueError):
         return None
+
+
+def _is_fabric_recovery_in_progress(watch_name: str, error_code: str, message: str) -> bool:
+    """True when an incident is a fabric health recovery in progress (see FABRIC_RECOVERY_ERROR_CODE)."""
+    if watch_name != "DCGM_HEALTH_WATCH_NVLINK" or error_code != "DCGM_FR_FIELD_VIOLATION":
+        return False
+    match = _FABRIC_HEALTH_INCIDENT.match(message)
+    return match is not None and match.group("incident") in _FABRIC_RECOVERY_INCIDENTS
 
 
 def _normalize_pci_address(pci: str) -> str:
@@ -555,7 +572,8 @@ class DCGMWatcher:
         GPU_TEMP_HW_SLOWDOWN_VIOLATION) suppresses nothing. This is a warning and not a
         startup failure, because the set of codes differs between DCGM versions.
         """
-        known_codes = set(self._error_codes.values())
+        # The fabric recovery code is assigned to health check incidents before suppression.
+        known_codes = set(self._error_codes.values()) | {FABRIC_RECOVERY_ERROR_CODE}
         for code, severity in sorted(self._suppressed_error_code_severities, key=lambda pair: pair[0]):
             if code not in known_codes:
                 log.warning(
@@ -1026,6 +1044,17 @@ class DCGMWatcher:
                 error_msg = incident.error.msg
 
                 log.debug(f"incident.error.code is {incident.error.code} and error msg is {error_msg}")
+
+                # Before suppression, debounce and grouping, so each of them sees the recovery under its own code
+                # and a fault on the same GPU keeps DCGM_FR_FIELD_VIOLATION. Only on a complete response: at
+                # incident capacity DCGM may have dropped a concurrent fault on the same GPU. Capacity counts
+                # incidents from every watch, so a flood on another watch also keeps the recovery's code.
+                if (
+                    response_is_complete
+                    and entity_group_id == dcgm_fields.DCGM_FE_GPU
+                    and _is_fabric_recovery_in_progress(watch_name, error_code, error_msg)
+                ):
+                    error_code = FABRIC_RECOVERY_ERROR_CODE
 
                 # Per-incident suppression: a suppressed incident must neither
                 # degrade the watch status nor land in the accumulator, while

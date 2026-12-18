@@ -28,7 +28,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/kubeclient"
-	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/informer"
+)
+
+// testManagedNodeLabelKey and testManagedNodeLabelValue form the managed node label that the
+// tests give fault-quarantine. Production code has no default: the chart sets the label.
+const (
+	testManagedNodeLabelKey   = "nvidia.com/gpu.present"
+	testManagedNodeLabelValue = "true"
 )
 
 // InitializeAll reads only the settings of the datastore provider. Kubernetes mode runs with no database (ADR-067), so
@@ -96,8 +102,8 @@ func TestInitializeAll_DatastoreProviders_ReadOnlyTheirSettings(t *testing.T) {
 			components, err := InitializeAll(ctx, InitializationParams{
 				KubeconfigPath:             kubeconfigPath,
 				TomlConfigPath:             tomlPath,
-				GPUNodeLabelKey:            informer.GPUNodeLabel,
-				GPUNodeLabelValue:          informer.GPUNodeLabelValue,
+				ManagedNodeLabelKey:        testManagedNodeLabelKey,
+				ManagedNodeLabelValue:      testManagedNodeLabelValue,
 				KubernetesClientRateLimits: rateLimits,
 			})
 			if tt.wantErr != "" {

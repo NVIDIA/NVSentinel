@@ -236,7 +236,7 @@ func gateTestEvents() []datamodels.HealthEventWithStatus {
 	}
 	errorCodes := [][]string{
 		nil, {}, {"74"}, {"13"}, {"31"}, {"45"}, {"48"}, {"13", "31"}, {"31", "74"}, {"74", "13"},
-		{"netdev_watchdog"}, {"mlx5_rx_timeout_detected"}, {"unknown"},
+		{"netdev_watchdog"}, {"mlx5_rx_timeout_detected"}, {"rnr_nak_retry_err"}, {"unknown"},
 	}
 	flags := []bool{false, true}
 

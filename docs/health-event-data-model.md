@@ -58,6 +58,7 @@ message HealthEvent {
   ProcessingStrategy processingStrategy = 16;
   string id = 17;
   string customRecommendedAction = 18;
+  repeated string escalationActions = 19;
 }
 ```
 
@@ -87,6 +88,7 @@ If you build a custom health monitor, use the table below. It shows what happens
 | 16 | `processingStrategy` | `ProcessingStrategy` | Controls whether downstream modules are allowed to modify cluster state. See [ProcessingStrategy Enum](#processingstrategy-enum). | The platform connector normalizes `UNSPECIFIED` to `EXECUTE_REMEDIATION` at ingestion. The full remediation pipeline runs. |
 | 17 | `id` | `string` | ID that the producer of the event can set. Health monitors leave it empty, and the platform connector stores it as received. lifecycle-manager sets a UUID when the MaintenanceRequest gives none, and sets `clear-<MaintenanceRequest UID>` on the healthy event that it sends when the MaintenanceRequest is deleted. health-events-analyzer copies the `id` into the events that it derives, so it is not unique. It is not the record ID of the stored event (the MongoDB `_id` or the PostgreSQL `id`). fault-quarantine and node-drainer replace it in memory with the record ID. The quarantine annotation entries and the custom drain CR names use the record ID. | The platform connector stores the event with an empty `id`. No action needed from the monitor. |
 | 18 | `customRecommendedAction` | `string` | Free-form action name when `recommendedAction == CUSTOM`. It must not be empty, and the platform connector validates it at ingestion. It maps to a Helm-configured remediation action. | If `recommendedAction == CUSTOM` and this field is empty, the platform connector **rejects the event at ingestion**. |
+| 19 | `escalationActions` | `repeated string` | An escalation ladder: the actions to try, in order, from the first tier. Each entry is the name of a `RecommendedAction` value, such as `"COMPONENT_RESET"`, or of a custom action. Set it only with `recommendedAction == USE_ESCALATION_LADDER`. Every component that reads the action of the event reads the first entry. | Required with `USE_ESCALATION_LADDER`. The platform connector **rejects the event at ingestion** when the list is empty, when an entry is empty or is `NONE`, `CUSTOM`, `UNKNOWN` or `USE_ESCALATION_LADDER`, or when the list is set with another action. |
 
 ---
 
@@ -119,19 +121,16 @@ Tells the fault-remediation module which repair action to trigger.
 | `REPLACE_VM` | 25 | Terminate and replace VM | CSP terminate through janitor-provider |
 | `RUN_DCGMEUD` | 26 | Run DCGM End-User Diagnostics | Diagnostic pod |
 | `CUSTOM` | 27 | Action that you define | Resolved through `customRecommendedAction` → Helm `maintenance.actions` map |
+| `USE_ESCALATION_LADDER` | 28 | The actions are in `escalationActions` | The first entry of `escalationActions` |
 | `UNKNOWN` | 99 | Unrecognized action | Logged and skipped |
 
 **Routing logic** (in `fault-remediation`):
 
-```go
-// data-models/pkg/model/health_event_extentions.go
-func GetEffectiveActionName(he *protos.HealthEvent) string {
-    if he.RecommendedAction == protos.RecommendedAction_CUSTOM {
-        return he.CustomRecommendedAction
-    }
-    return he.RecommendedAction.String()
-}
-```
+`model.GetEffectiveActionName` in `data-models/pkg/model/health_event_extentions.go` returns the effective action name of an event:
+
+- For `CUSTOM`, the value of `customRecommendedAction`.
+- For `USE_ESCALATION_LADDER`, the first entry of `escalationActions`.
+- For any other value, the name of the value, for example `RESTART_BM`.
 
 The fault-remediation module finds the effective action name in the Helm-configured `maintenance.actions` map. From that entry, it gets the CR template, the API group, the kind, and the completion condition of the CR to create.
 

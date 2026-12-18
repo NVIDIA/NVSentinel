@@ -611,11 +611,45 @@ func scenarioSession(t *testing.T, s *remediationScenario, node string) int64 {
 }
 
 // scenarioRequestName returns the name of the maintenance CR for the fault seq of node. The templates of the package
-// tests name it from the event ID of the fault.
+// tests name it from the event ID of the fault, and fault-remediation adds the hash of the request's target: the
+// GPU of a reset, and none for a reboot.
 func scenarioRequestName(t *testing.T, s *remediationScenario, node string, seq datastore.OrderKey) string {
 	t.Helper()
 
-	return "maintenance-" + node + "-" + scenarioEventID(t, s, node, seq)
+	return remediation.RequestCRName("maintenance-"+node+"-"+scenarioEventID(t, s, node, seq),
+		scenarioTarget(t, s, node, seq))
+}
+
+// scenarioTarget returns the target of the fault seq of node: the GPU_UUID of its device for a reset, and none
+// otherwise.
+func scenarioTarget(t *testing.T, s *remediationScenario, node string, seq datastore.OrderKey) string {
+	t.Helper()
+
+	for _, check := range scenarioObject(t, s, node).Spec.Checks {
+		for _, device := range check.Devices {
+			for _, fault := range device.Faults {
+				if datastore.OrderKey(fault.Seq) != seq {
+					continue
+				}
+
+				if fault.RecommendedAction != protos.RecommendedAction_COMPONENT_RESET.String() {
+					return ""
+				}
+
+				for _, entity := range device.Entities {
+					if entity.Type == scenarioGPUEntity {
+						return entity.Value
+					}
+				}
+
+				require.Failf(t, "no GPU", "the reset fault %d of node %s has no %s entity", seq, node, scenarioGPUEntity)
+			}
+		}
+	}
+
+	require.Failf(t, "no fault", "node %s has no fault with seq %d", node, seq)
+
+	return ""
 }
 
 // scenarioEventID returns the event ID of the fault seq of node: the UID of the NodeHealth object, a dash and the seq.

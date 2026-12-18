@@ -36,10 +36,13 @@ type CRStatusChecker struct {
 type CRState string
 
 // EquivalenceGroupAnnotationKey is the maintenance CR annotation that names the equivalence group the CR remediates.
+// Earlier versions wrote it on each Janitor GPUReset, because they named a CR after the node and the event only, so a
+// later GPUReset could take the name of a deleted one for another device. The name of a CR now includes the hash of
+// its target, and fault-remediation writes no marker. It still reads the marker of a GPUReset that an earlier version
+// created. Remove this reading in a later release.
 const EquivalenceGroupAnnotationKey = "nvsentinel.nvidia.com/equivalence-group"
 
-// JanitorGPUReset is the Janitor GPUReset, the only kind that carries the equivalence group marker. It targets one
-// device of the node, so a later GPUReset can take the name of a deleted one for another device.
+// JanitorGPUReset is the Janitor GPUReset, the only kind that earlier versions marked with the equivalence group.
 var JanitorGPUReset = schema.GroupKind{Group: "janitor.dgxc.nvidia.com", Kind: "GPUReset"}
 
 const (
@@ -63,8 +66,9 @@ func NewCRStatusChecker(
 
 // GetCRState returns the state of the maintenance CR that the node annotation records for group. A CR that does not
 // exist is CRStateNotFound. A Janitor GPUReset whose equivalence group marker names another group is also
-// CRStateNotFound: the CR name comes from the node and the event ID only, so the recorded CR was deleted and a CR for
-// another group took its name. A GPUReset without a marker, and a CR of any other kind, is accepted for any group.
+// CRStateNotFound: an earlier version named the CR after the node and the event ID only, so the recorded CR was deleted
+// and a CR for another group took its name. A GPUReset without a marker, and a CR of any other kind, is accepted for
+// any group.
 // Any other read error is returned, because it says nothing about the CR: treating it as missing would let a second
 // CR be created for the node, and treating it as in progress would report the node as remediated.
 func (c *CRStatusChecker) GetCRState(ctx context.Context, actionName, crName, group string) (CRState, error) {
