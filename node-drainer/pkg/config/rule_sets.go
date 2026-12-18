@@ -20,6 +20,7 @@ import (
 	"slices"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/ruleset"
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 )
 
 // drainOutcomeKey is the only outcome key node-drainer accepts.
@@ -34,11 +35,13 @@ type DrainRuleSet struct {
 	Drain *DrainOutcome `toml:"drain" json:"drain,omitempty"`
 }
 
-// DrainOutcome is the drain result of a rule set. The only accepted outcome is stop.
-// method is absent on purpose: a method key stays undecoded, and startup rejects it
-// until a later change adds the field.
+// DrainOutcome is the drain result of a rule set. It sets stop, or method.
+// method is BuiltIn or Custom. Startup still rejects method after it validates
+// the field, until a later change turns that outcome on.
 type DrainOutcome struct {
 	ruleset.Stop
+
+	Method string `toml:"method" json:"method,omitempty"`
 }
 
 var (
@@ -47,12 +50,17 @@ var (
 )
 
 var (
-	// ErrDrainOutcome means the drain outcome is not stop: true.
+	// ErrDrainOutcome means the drain outcome is not exactly one of stop and a known method.
 	ErrDrainOutcome = errors.New("invalid drain outcome")
 	// ErrStopWithHealthEventRule means a stop rule set has a HealthEvent rule.
 	// Every event of a quarantine session reads the same Node, so only a Node rule
-	// gives those events the same stop decision.
+	// gives those events the same stop decision. A method rule set can use a HealthEvent rule.
 	ErrStopWithHealthEventRule = errors.New("stop rule set must use only Node rules")
+	// ErrCustomMethodWithoutCustomDrain means a rule set selects Custom while custom drain is off.
+	ErrCustomMethodWithoutCustomDrain = errors.New("drain method Custom requires customDrain.enabled")
+	// ErrDrainMethodNotSupported means a rule set selects a method. The field is validated,
+	// then refused, so a method rule set cannot be ignored. A later change removes this gate.
+	ErrDrainMethodNotSupported = errors.New("drain method is not supported in this release")
 )
 
 // Outcome returns the drain outcome. ok is false when the drain key is absent.
@@ -64,13 +72,28 @@ func (r DrainRuleSet) Outcome() (ruleset.Outcome, bool) {
 	return r.Drain, true
 }
 
-// Validate accepts only a stop. There is no other drain outcome yet.
+// Validate accepts exactly one of stop and a known method.
 func (o DrainOutcome) Validate() error {
-	if o.Stopped() {
+	switch {
+	case o.Stopped() && o.IsMethod():
+		return fmt.Errorf("%w: drain sets both stop and method", ErrDrainOutcome)
+	case o.Stopped():
 		return nil
+	case o.Method == model.DrainMethodBuiltIn || o.Method == model.DrainMethodCustom:
+		return nil
+	case o.IsMethod():
+		return fmt.Errorf("%w: drain.method must be %s or %s", ErrDrainOutcome,
+			model.DrainMethodBuiltIn, model.DrainMethodCustom)
+	default:
+		return fmt.Errorf("%w: drain must set stop or method", ErrDrainOutcome)
 	}
+}
 
-	return fmt.Errorf("%w: drain.stop must be true", ErrDrainOutcome)
+// IsMethod reports whether the outcome selects a drain method.
+// An unknown value still counts, so startup reports that value instead of treating
+// the rule set as a stop.
+func (o DrainOutcome) IsMethod() bool {
+	return o.Method != ""
 }
 
 // validateRuleSets checks the shared rule set fields and the drain outcome.
@@ -80,9 +103,14 @@ func validateRuleSets(ruleSets []DrainRuleSet) error {
 	return ruleset.Validate(ruleSets, drainOutcomeKey, checkDrainRuleSet)
 }
 
-// checkDrainRuleSet rejects a HealthEvent rule. A stop rule set can use only Node
-// rules. The check runs even when stop is false, so one startup reports both problems.
+// checkDrainRuleSet rejects a HealthEvent rule in a rule set that does not select a method.
+// A stop rule set can use only Node rules. A method rule set can select by fault type.
+// The check runs even when the outcome is invalid, so one startup reports both problems.
 func checkDrainRuleSet(ruleSet DrainRuleSet) error {
+	if ruleSet.Drain != nil && ruleSet.Drain.IsMethod() && !ruleSet.Drain.Stopped() {
+		return nil
+	}
+
 	if len(rulesOfKind(ruleSet.Match, ruleset.KindHealthEvent)) > 0 {
 		return ErrStopWithHealthEventRule
 	}

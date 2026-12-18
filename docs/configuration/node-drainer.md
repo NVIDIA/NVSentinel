@@ -387,11 +387,13 @@ With an empty or omitted `nodeSelector`, every node uses custom drain. If you al
 
 Node-drainer also rejects at startup a `nodeSelector` with neither `userNamespaces` nor `podDrainPolicies`. Without this check, node-drainer marks the unmatched nodes drained while their pods continue to run, because no namespace and no policy select their pods. Node-drainer also rejects an invalid selector at startup.
 
-Node-drainer chooses the drain method one time for each health event, and records it on the health event. For a partial drain, the record also holds the entity that node-drainer drains, for example a GPU UUID. Later passes drain the recorded entity. Thus, a change to `partialDrainEnabled` during the drain does not change what node-drainer drains.
+Node-drainer records the drain method on each health event. For a partial drain, the record also holds the entity that node-drainer drains, for example a GPU UUID. Later passes drain the recorded entity. Thus, a change to `partialDrainEnabled` during the drain does not change what node-drainer drains.
 
 The already-drained check reads that recorded scope for each earlier health event. A record with no scope is a full drain. A health event with no record still uses `partialDrainEnabled`.
 
-Node-drainer stores the record before it reads, evicts or deletes a pod, and before it creates a custom drain CR. Every drain action then follows the stored record. If two node-drainer passes choose at the same time, node-drainer keeps only the first record, and the other pass follows it. A label change during the drain does not change the method. Node-drainer chooses the method of a new health event from the labels at the time that health event starts.
+Node-drainer stores the record before it reads, evicts or deletes a pod, and before it creates a custom drain CR. Every drain action then follows the stored record. If two node-drainer passes choose at the same time, node-drainer keeps only the first record, and the other pass follows it. A label change during the drain does not change the method.
+
+Node-drainer chooses the method one time for each quarantine session. The first health event of the session that records a method chooses it from the labels and the configuration at that time. Each later health event of the same session uses that method, also after a label change or a configuration change. The first health event of the next quarantine session chooses the method again.
 
 Sometimes the method is `Custom`, and the CR of another health event already drained the node. In that case, node-drainer marks the health event drained and records only the scope. It records no method, because this health event did not drain the node.
 
@@ -399,7 +401,7 @@ Node-drainer can mark a health event `AlreadyDrained` because an earlier drain c
 
 If the cache cannot resolve a node, node-drainer retries the node, and does not assign a path to it. The node cache keeps the label keys that the selector references.
 
-Node-drainer keeps a recorded method when the current configuration cannot apply it. In these cases, node-drainer logs an error, increments `node_drainer_processing_errors_total`, and retries:
+Node-drainer keeps a recorded method when the current configuration cannot apply it. This also applies to the method of the quarantine session for a later health event. Until the method can run, node-drainer records nothing on that later health event. In these cases, node-drainer logs an error, increments `node_drainer_processing_errors_total`, and retries:
 
 - The record says `Custom`, but custom drain is off. While custom drain is off, node-drainer does not delete the DrainRequest CR of the health event. Thus, the plugin can continue to drain the node. The name of the CR is `drain-<node name>-<record ID>`, and the CR is in the custom drain namespace. The record ID is the ID of the health event in the datastore (the MongoDB `_id` or the PostgreSQL `id`). Do one of these steps:
   - Enable custom drain again.

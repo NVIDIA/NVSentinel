@@ -91,7 +91,7 @@ In [Kubernetes mode](kubernetes-mode.md), fault-quarantine does not emit `fault_
 
 ## Node Drainer Module
 
-In [Kubernetes mode](kubernetes-mode.md), node-drainer does not emit `node_drainer_events_received_total`, `node_drainer_event_handling_duration_seconds`, `node_drainer_queue_items_assigned_total` and `node_drainer_cancelled_event_total`. `node_drainer_queue_depth` stays `0`. `node_drainer_pod_eviction_duration_seconds` and `node_drainer_awaiting_completion_event_timestamp_seconds` count from the start of the drain. For the queue of node-drainer, see [Node Queue Metrics](#node-queue-metrics).
+In [Kubernetes mode](kubernetes-mode.md), node-drainer does not emit `node_drainer_events_received_total`, `node_drainer_event_handling_duration_seconds`, `node_drainer_queue_items_assigned_total`, `node_drainer_cancelled_event_total` and `node_drainer_session_method_reused_total`. `node_drainer_queue_depth` stays `0`. `node_drainer_pod_eviction_duration_seconds` and `node_drainer_awaiting_completion_event_timestamp_seconds` count from the start of the drain. For the queue of node-drainer, see [Node Queue Metrics](#node-queue-metrics).
 
 ### Event Processing Metrics
 
@@ -101,7 +101,8 @@ In [Kubernetes mode](kubernetes-mode.md), node-drainer does not emit `node_drain
 | `node_drainer_events_replayed_total` | Counter | - | Total number of in-progress health events replayed at startup |
 | `node_drainer_events_processed_total` | Counter | `drain_status`, `node`, `drain_scope` | Total number of health events processed, by drain status outcome and drain scope. Drain status values: `drained`, `cancelled`, `skipped`, `stopped` |
 | `node_drainer_cancelled_event_total` | Counter | `node`, `check_name` | Total number of cancelled drain events (because of a manual uncordon or a healthy recovery) |
-| `node_drainer_processing_errors_total` | Counter | `error_type`, `node` | Total number of errors during event processing and node draining |
+| `node_drainer_processing_errors_total` | Counter | `error_type`, `node` | Total number of errors during event processing and node draining. The `quarantine_session_lookup_error` type means that node-drainer could not read the quarantine session of the node from the datastore. node-drainer does not drain for that health event, and tries the health event again |
+| `node_drainer_session_method_reused_total` | Counter | `method` | Total number of health events that use the drain method of an earlier health event in the same quarantine session. The values of `method` are `BuiltIn` and `Custom` |
 | `node_drainer_queue_items_assigned_total` | Counter | `priority`, `reason` | Total number of ready queue items assigned, by priority and reason |
 | `node_drainer_custom_drain_crd_not_found_total` | Counter | `node` | Total number of custom drain operations that failed because the CRD did not exist in the cluster |
 | `node_drainer_event_handling_duration_seconds` | Histogram | - | Histogram of event handling durations |

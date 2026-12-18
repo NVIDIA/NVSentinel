@@ -90,7 +90,7 @@ expression = "true"
 stop = false
 `,
 			want:     []error{ErrDrainOutcome},
-			contains: []string{"drain.stop must be true"},
+			contains: []string{"drain must set stop or method"},
 		},
 		{
 			name: "EmptyDrain_ReturnsErrDrainOutcome",
@@ -171,6 +171,97 @@ stop = false
 `,
 			want:     []error{ErrDrainOutcome, ErrStopWithHealthEventRule},
 			contains: []string{`ruleSets[0] "both"`},
+		},
+		{
+			name: "BuiltIn_Accepted",
+			doc: `
+[[ruleSets]]
+name = "inference"
+
+[[ruleSets.match.all]]
+kind = "Node"
+expression = "true"
+
+[ruleSets.drain]
+method = "BuiltIn"
+`,
+		},
+		{
+			name: "Custom_Accepted",
+			doc: `
+[[ruleSets]]
+name = "slurm"
+
+[[ruleSets.match.all]]
+kind = "Node"
+expression = "true"
+
+[ruleSets.drain]
+method = "Custom"
+`,
+		},
+		{
+			name: "HealthEventMethod_Accepted",
+			doc: `
+[[ruleSets]]
+name = "gpu-fault"
+
+[[ruleSets.match.all]]
+kind = "HealthEvent"
+expression = "true"
+
+[ruleSets.drain]
+method = "BuiltIn"
+`,
+		},
+		{
+			name: "UnknownMethod_ReturnsErrDrainOutcome",
+			doc: `
+[[ruleSets]]
+name = "other"
+
+[[ruleSets.match.all]]
+kind = "Node"
+expression = "true"
+
+[ruleSets.drain]
+method = "Evict"
+`,
+			want:     []error{ErrDrainOutcome},
+			contains: []string{"drain.method must be BuiltIn or Custom"},
+		},
+		{
+			name: "StopAndMethod_ReturnsErrDrainOutcome",
+			doc: `
+[[ruleSets]]
+name = "both"
+
+[[ruleSets.match.all]]
+kind = "Node"
+expression = "true"
+
+[ruleSets.drain]
+stop = true
+method = "BuiltIn"
+`,
+			want:     []error{ErrDrainOutcome},
+			contains: []string{"drain sets both stop and method"},
+		},
+		{
+			name: "StopAndMethodWithHealthEvent_ReturnsBothErrors",
+			doc: `
+[[ruleSets]]
+name = "both"
+
+[[ruleSets.match.any]]
+kind = "HealthEvent"
+expression = "true"
+
+[ruleSets.drain]
+stop = true
+method = "BuiltIn"
+`,
+			want: []error{ErrDrainOutcome, ErrStopWithHealthEventRule},
 		},
 		{
 			name: "MissingDrain_ReturnsErrMissingOutcome",
@@ -297,9 +388,9 @@ stop = true
 `,
 		},
 		{
-			name:     "MethodKey_ReturnsErrUnknownKey",
-			want:     ruleset.ErrUnknownKey,
-			contains: "method",
+			name:     "MethodWithStop_ReturnsOutcomeAndSupportErrors",
+			want:     ErrDrainMethodNotSupported,
+			contains: "drain sets both stop and method",
 			doc: `
 [[ruleSets]]
 name = "slurm"
@@ -311,6 +402,21 @@ expression = "true"
 [ruleSets.drain]
 stop = true
 method = "Custom"
+`,
+		},
+		{
+			name: "BuiltIn_ReturnsErrDrainMethodNotSupported",
+			want: ErrDrainMethodNotSupported,
+			doc: `
+[[ruleSets]]
+name = "inference"
+
+[[ruleSets.match.all]]
+kind = "Node"
+expression = "true"
+
+[ruleSets.drain]
+method = "BuiltIn"
 `,
 		},
 		{
@@ -455,6 +561,102 @@ func TestLoadTomlConfigFromString_NoRuleSets_KeepsDefaults(t *testing.T) {
 	require.Empty(t, cfg.RuleSets)
 	require.Equal(t, 15, cfg.DeleteAfterTimeoutMinutes)
 	require.Equal(t, 5, cfg.NotReadyTimeoutMinutes)
+}
+
+func TestLoadTomlConfigFromString_DrainMethodGate(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		toml    string
+		want    []error
+		notWant []error
+	}{
+		{
+			name: "StopAndCustomWithoutCustomDrain_ReportsEveryError",
+			toml: `
+[[ruleSets]]
+name = "slurm"
+
+[[ruleSets.match.all]]
+kind = "Node"
+expression = "true"
+
+[ruleSets.drain]
+stop = true
+method = "Custom"
+`,
+			want:    []error{ErrDrainOutcome, ErrCustomMethodWithoutCustomDrain, ErrDrainMethodNotSupported},
+			notWant: []error{ruleset.ErrUnknownKey},
+		},
+		{
+			name: "DisabledCustomWithCustomDrain_ReturnsOnlyTheGate",
+			toml: validCustomDrain + `
+[[ruleSets]]
+name = "slurm"
+enabled = false
+
+[[ruleSets.match.all]]
+kind = "HealthEvent"
+expression = "true"
+
+[ruleSets.drain]
+method = "Custom"
+`,
+			want:    []error{ErrDrainMethodNotSupported},
+			notWant: []error{ErrCustomMethodWithoutCustomDrain, ErrDrainOutcome},
+		},
+		{
+			// A disabled rule set is checked too, so enabling it later cannot select a method that the
+			// process cannot run.
+			name: "DisabledCustomWithoutCustomDrain_ReportsCustomDrainOff",
+			toml: `
+[[ruleSets]]
+name = "slurm"
+enabled = false
+
+[[ruleSets.match.all]]
+kind = "Node"
+expression = "true"
+
+[ruleSets.drain]
+method = "Custom"
+`,
+			want:    []error{ErrCustomMethodWithoutCustomDrain, ErrDrainMethodNotSupported},
+			notWant: []error{ErrDrainOutcome},
+		},
+		{
+			name: "UnknownMethod_ReturnsOutcomeAndGate",
+			toml: `
+[[ruleSets]]
+name = "other"
+
+[[ruleSets.match.all]]
+kind = "Node"
+expression = "true"
+
+[ruleSets.drain]
+method = "Evict"
+`,
+			want:    []error{ErrDrainOutcome, ErrDrainMethodNotSupported},
+			notWant: []error{ErrCustomMethodWithoutCustomDrain},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := loadTestConfig(tt.toml)
+			for _, want := range tt.want {
+				require.ErrorIs(t, err, want)
+			}
+
+			for _, notWant := range tt.notWant {
+				require.NotErrorIs(t, err, notWant)
+			}
+		})
+	}
 }
 
 func decodeTomlConfig(t *testing.T, doc string) TomlConfig {
