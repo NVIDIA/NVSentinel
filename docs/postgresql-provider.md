@@ -310,7 +310,7 @@ Key indexes for performance:
 
 A history query of the health events analyzer counts the events of one node in a time window. Each analyzer index starts with `node_name` and ends with the event's `generatedTimestamp` in seconds. Between them, `idx_health_events_analyzer_healthy` holds `isHealthy`, and `idx_health_events_analyzer_remediated` holds `fault_remediated` and `isFatal`. `idx_health_events_analyzer_time` serves the queries that filter on neither. Without them, each history query reads every event of the node.
 
-A new database gets these indexes from its schema. The components do not build them at start.
+`docs/postgresql-schema.sql` defines these indexes. The components do not build them at start.
 
 ### Changelog Resume Index
 
