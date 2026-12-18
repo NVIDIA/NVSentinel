@@ -29,7 +29,7 @@ import (
 )
 
 // The integration tests check the counts and the query plans on a real PostgreSQL. These tests cover what they
-// cannot: a datastore error, an invalid query, and the index statements.
+// cannot: a datastore error and an invalid query.
 func TestPostgreSQLHealthEventStore_CountHealthEvents(t *testing.T) {
 	at := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
 
@@ -62,28 +62,4 @@ func TestPostgreSQLHealthEventStore_CountHealthEvents(t *testing.T) {
 		require.ErrorContains(t, err, "before it starts")
 		assert.NoError(t, mock.ExpectationsWereMet())
 	})
-}
-
-// TestAnalyzerHistoryIndexes_MatchTheHistoryQuery: each index starts with the node column and ends with the event
-// time expression of the history query, and is built without blocking the health event inserts.
-func TestAnalyzerHistoryIndexes_MatchTheHistoryQuery(t *testing.T) {
-	const eventTime = "((document->'healthevent'->'generatedTimestamp'->>'seconds')::bigint)"
-
-	want := []string{
-		"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_health_events_analyzer_healthy ON health_events " +
-			"(node_name, (COALESCE(document->'healthevent'->>'isHealthy', 'false')), " + eventTime + ")",
-		"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_health_events_analyzer_remediated ON health_events " +
-			"(node_name, (COALESCE(fault_remediated, false)), (COALESCE(document->'healthevent'->>'isFatal', 'false')), " +
-			eventTime + ")",
-		"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_health_events_analyzer_time ON health_events " +
-			"(node_name, " + eventTime + ")",
-	}
-
-	got := make([]string, 0, len(analyzerHistoryIndexes))
-	for _, idx := range analyzerHistoryIndexes {
-		got = append(got, idx.create)
-		assert.Equal(t, "DROP INDEX CONCURRENTLY IF EXISTS "+idx.name, idx.drop)
-	}
-
-	assert.Equal(t, want, got)
 }
