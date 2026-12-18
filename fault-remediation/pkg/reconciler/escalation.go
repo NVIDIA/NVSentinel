@@ -265,12 +265,27 @@ func (r *FaultRemediationReconciler) drainCoversTier(doc *events.HealthEventDoc,
 }
 
 // endLadder records that the ladder of the fault ended, labels the node remediation-failed and closes the event
-// without remediation: the node stays with the operator. The record keeps the label remediation-failed when the label
-// is computed again after another fault recovers. The label is written again on each event, because fault-quarantine
-// and node-drainer write the label again as new events arrive.
+// without remediation: the node stays with the operator. It does so only while fault-quarantine still holds the fault
+// of the event. The record keeps the label remediation-failed when the label is computed again after another fault
+// recovers. The label is written again on each event, because fault-quarantine and node-drainer write the label again
+// as new events arrive.
 func (r *FaultRemediationReconciler) endLadder(ctx context.Context, e ladderEvent, key,
 	reason string) (ctrl.Result, error) {
 	nodeName := e.doc.HealthEvent.GetNodeName()
+
+	// As before a CR is created: an event of a fault that fault-quarantine no longer holds does not act on the node,
+	// which can be held for another fault.
+	active, err := r.nodeHasActiveQuarantine(ctx, e.doc.HealthEvent, e.doc.ID)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	if !active {
+		slog.InfoContext(ctx, "The fault of the event is no longer quarantined, closing the event without ending "+
+			"its escalation ladder", "node", nodeName, "fault", key)
+
+		return r.markEventTerminalAndProcessed(ctx, e.store, e.eventWithToken, e.watcher, nodeName, false)
+	}
 
 	if err := r.annotationManager.EndEscalation(ctx, nodeName, key); err != nil {
 		return ctrl.Result{}, err
@@ -374,11 +389,23 @@ func (r *FaultRemediationReconciler) resolvePending(ctx context.Context, nodeNam
 	slog.InfoContext(ctx, "Recording the CR of an escalation tier that was created without its record",
 		"node", nodeName, "fault", key, "tier", pending.Tier, "crName", pending.Request)
 
-	tier := annotation.EscalationTier{Key: key, Ladder: current.Ladder, Tier: pending.Tier}
-	if err := r.annotationManager.RecordEscalationTier(ctx, nodeName, tier, pending.Request,
-		pending.Group); err != nil {
+	if err := r.recordAdoptedRequest(ctx, nodeName, key, current.Ladder, *pending); err != nil {
 		return current, err
 	}
 
 	return current.WithRequest(current.Ladder, *pending), nil
+}
+
+// recordAdoptedRequest writes the records that the failed write left out: the tier of the fault and, as for any CR,
+// the CR of its equivalence group, which events of other faults in the group check before they create a CR.
+func (r *FaultRemediationReconciler) recordAdoptedRequest(ctx context.Context, nodeName, key string, ladder []string,
+	pending annotation.EscalationRequest) error {
+	tier := annotation.EscalationTier{Key: key, Ladder: ladder, Tier: pending.Tier}
+
+	if pending.Group == "" {
+		return r.annotationManager.RecordEscalationTier(ctx, nodeName, tier, pending.Request, "")
+	}
+
+	return r.annotationManager.UpdateRemediationState(ctx, nodeName, pending.Group, pending.Request, tier.Action(),
+		&tier)
 }

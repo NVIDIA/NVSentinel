@@ -534,9 +534,68 @@ func TestEscalation_LostRecordOfATier_HealthyEventWaitsForItsCR(t *testing.T) {
 	assert.Equal(t, recorded.Pending.Request, current.Request())
 	assert.Nil(t, current.Pending)
 
+	state, _, err := r.annotationManager.GetRemediationState(ctx, nodeName)
+	require.NoError(t, err)
+	assert.Equal(t, recorded.Pending.Request, state.EquivalenceGroups["restart"].MaintenanceCR,
+		"the equivalence group must name the CR, so events of other faults in the group find it")
+	assert.Equal(t, "RESTART_BM", state.EquivalenceGroups["restart"].ActionName)
+
 	setTierCRStatus(ctx, t, r, current.Request(), "Succeeded")
 	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-lost-healthy-4", nil, time.Now(), true)
 
 	_, ok = escalationState(ctx, t, r, nodeName)
 	assert.False(t, ok, "the healthy event must clear the ladder once the CR finished")
+}
+
+// TestEscalation_FaultNoLongerQuarantined_DoesNotEndTheLadder shows that a late event of a fault that fault-quarantine
+// no longer holds does not end its ladder or label the node remediation-failed, while another fault holds the node.
+func TestEscalation_FaultNoLongerQuarantined_DoesNotEndTheLadder(t *testing.T) {
+	ctx, cancel := context.WithTimeout(testContext, 60*time.Second)
+	defer cancel()
+
+	r := newEscalationReconciler(t, true, 0)
+	nodeName := "test-node-escalation-not-quarantined"
+	prepareLadderNode(ctx, t, r, nodeName)
+
+	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-gone-1", testLadder, time.Now(), false)
+
+	first, _ := escalationState(ctx, t, r, nodeName)
+	setTierCRStatus(ctx, t, r, first.Request(), "Failed")
+	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-gone-2", testLadder, time.Now(), false)
+
+	second, _ := escalationState(ctx, t, r, nodeName)
+	require.Equal(t, 2, second.Tier)
+	setTierCRStatus(ctx, t, r, second.Request(), "Failed")
+
+	// fault-quarantine now holds the node only for another fault.
+	quarantined := fqannotation.NewHealthEventsAnnotationMap()
+	quarantined.AddOrUpdateEvent(&protos.HealthEvent{Agent: ladderAgent, ComponentClass: ladderClass,
+		CheckName: "OtherCheck", NodeName: nodeName, IsFatal: true})
+
+	value, err := json.Marshal(quarantined)
+	require.NoError(t, err)
+
+	err = retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		node, err := testClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+
+		node.Annotations[fqcommon.QuarantineHealthEventAnnotationKey] = string(value)
+		_, err = testClient.CoreV1().Nodes().Update(ctx, node, metav1.UpdateOptions{})
+
+		return err
+	})
+	require.NoError(t, err)
+
+	before := nodeStateLabel(ctx, t, nodeName)
+	require.NotEqual(t, string(statemanager.RemediationFailedLabelValue), before)
+
+	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-gone-3", testLadder, time.Now(), false)
+
+	assert.Equal(t, before, nodeStateLabel(ctx, t, nodeName), "the label must not change")
+
+	current, ok := escalationState(ctx, t, r, nodeName)
+	require.True(t, ok)
+	assert.False(t, current.Ended, "the ladder must not end")
 }
