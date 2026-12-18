@@ -141,7 +141,7 @@ func trackRecovery(ctx context.Context, n *corev1.Node, e *a.Handoff, id, remain
 	}
 
 	if previous := e.CurrentRecovery(); previous != id {
-		later, err := coldstart.RecoveryAfter(ctx, id, previous)
+		later, err := coldstart.RecoveryAfter(ctx, id, previous, e.Position)
 		if err != nil {
 			return err
 		}
@@ -152,6 +152,7 @@ func trackRecovery(ctx context.Context, n *corev1.Node, e *a.Handoff, id, remain
 
 		if remaining == "" && e.State == a.Creating {
 			e.Resumed = append(e.Resumed, id)
+			e.Position = coldstart.RecoveryPosition(ctx, id)
 		}
 	}
 
@@ -218,7 +219,7 @@ func (c *ValidationClient) PrepareHandoff(ctx context.Context, n *corev1.Node, e
 	}
 
 	next := a.Handoff{NodeUID: n.UID, RequestName: obj.GetName(), RecoveryID: id, Session: session,
-		Tests: tests, State: a.Creating,
+		Tests: tests, State: a.Creating, Position: coldstart.RecoveryPosition(ctx, id),
 		Snapshot: a.Snapshot(expected[common.QuarantineHealthEventAnnotationKey])}
 
 	var pending []a.Handoff
@@ -283,6 +284,7 @@ func resume(e *a.Handoff, next a.Handoff) error {
 		}
 
 		e.Resumed = append(e.Resumed, next.RecoveryID)
+		e.Position = next.Position
 		e.State = a.Creating
 		e.Snapshot = next.Snapshot
 	}
@@ -367,6 +369,7 @@ func confirm(n *corev1.Node, expected map[string]string, pending []a.Handoff) er
 		e.RequestUID = p.RequestUID
 		e.State = a.Confirmed
 		e.Snapshot = ""
+		e.Position = nil
 	}
 
 	return h.Store(n.Annotations)

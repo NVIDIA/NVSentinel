@@ -1698,6 +1698,7 @@ func TestE2E_ValidationRequestCreatedWhenComponentResetEventFullyDrained(t *test
 	t.Run("newer recovery covers all codes", func(t *testing.T) { checkValidationHandoff(t, "covered") })
 	t.Run("live recovery before request creation", func(t *testing.T) { checkValidationHandoff(t, "live-before") })
 	t.Run("live recovery after request creation", func(t *testing.T) { checkValidationHandoff(t, "live-after") })
+	t.Run("recovery after the original event expired", func(t *testing.T) { checkValidationHandoff(t, "expired") })
 	t.Run("newer recovery covers one code", func(t *testing.T) { checkValidationHandoff(t, "partial") })
 	t.Run("new fault after partial replay", func(t *testing.T) { checkValidationHandoff(t, "refault") })
 	t.Run("earlier drain covers new tests", func(t *testing.T) { checkValidationHandoff(t, "prior-drain") })
@@ -1767,7 +1768,7 @@ func checkValidationHandoff(t *testing.T, scenario string) {
 	unhealthyBSON["fullDocument"].(datastore.Event)["healthevent"].(datastore.Event)["recommendedaction"] =
 		float64(protos.RecommendedAction_COMPONENT_RESET)
 	switch scenario {
-	case "covered", "partial", "original", "refault", "missing-tests", "live-before", "live-after":
+	case "covered", "partial", "original", "refault", "missing-tests", "live-before", "live-after", "expired":
 		unhealthyBSON["fullDocument"].(datastore.Event)["healthevent"].(datastore.Event)["errorcode"] = []string{"X", "Y"}
 	}
 	mockWatcher.EventsChan <- &TestEvent{Data: unhealthyBSON}
@@ -1806,7 +1807,14 @@ func checkValidationHandoff(t *testing.T, scenario string) {
 			return
 		default:
 			// Stop after create, before the confirmation patch and database status write.
-			_, err = r.validationClient.PrepareHandoff(ctx, n, n.Annotations, tests, session, eventID2, "", "")
+			prepareCtx := ctx
+			if scenario == "expired" {
+				doc := directStoredHealthEvent(eventID2, nodeName, "GpuXidError", true, false)
+				event, err := eventutil.ParseHealthEventFromEvent(doc)
+				require.NoError(t, err)
+				prepareCtx = coldstart.WithRecoveryPosition(ctx, store, event.HealthEvent, time.Now().Add(-time.Hour), eventID2)
+			}
+			_, err = r.validationClient.PrepareHandoff(prepareCtx, n, n.Annotations, tests, session, eventID2, "", "")
 			require.NoError(t, err)
 			if scenario == "prior-drain" || scenario == "late-drain" {
 				checkExpandedDrain(t, ctx, r, store, nodeName, eventID1, scenario == "prior-drain")
@@ -1971,6 +1979,12 @@ func checkInterruptedReplay(t *testing.T, ctx context.Context, r *Reconciler, na
 	db := &coldStartDatabaseClient{statuses: make(map[string]string)}
 	store := &coldStartHealthEventStore{findBatched: func(_ context.Context, q datastore.QueryBuilder,
 		_ int, fn func([]datastore.HealthEventWithStatus) error) error {
+		if scenario == "expired" {
+			if _, lookup := q.ToMongo()["_id"]; lookup {
+				return nil
+			}
+			return fn(records[1:])
+		}
 		if _, lookup := q.ToMongo()["_id"]; lookup {
 			return fn(records[:1])
 		}

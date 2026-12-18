@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nvidia/nvsentinel/commons/pkg/annotation"
 	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
@@ -229,14 +230,45 @@ func WithRecoveryPosition(ctx context.Context, store datastore.HealthEventStore,
 	return context.WithValue(ctx, recoveryPositionKey{}, recoverySource{store, eventPosition{at, id}, identityFor(event)})
 }
 
-// RecoveryAfter compares a recovery with the one already recorded on the Node.
-// The earlier event may have been completed in a previous batch or startup.
-func RecoveryAfter(ctx context.Context, id, previous string) (bool, error) {
+func (i eventIdentity) position(id string, at time.Time) annotation.RecoveryPosition {
+	return annotation.RecoveryPosition{
+		ID: id, CreatedAt: at, Agent: i.agent, ComponentClass: i.componentClass,
+		CheckName: i.checkName, NodeName: i.nodeName, Version: i.version,
+	}
+}
+
+// RecoveryPosition returns the watcher or replay position for this event only.
+func RecoveryPosition(ctx context.Context, id string) *annotation.RecoveryPosition {
+	src, ok := ctx.Value(recoveryPositionKey{}).(recoverySource)
+	if !ok || src.position.id != id {
+		return nil
+	}
+
+	position := src.identity.position(id, src.position.createdAt)
+
+	return &position
+}
+
+// RecoveryAfter uses the position stored with the handoff. Only older entries
+// without a position need to look up the previous event in the database.
+func RecoveryAfter(ctx context.Context, id, previous string, saved *annotation.RecoveryPosition) (bool, error) {
 	src, ok := ctx.Value(recoveryPositionKey{}).(recoverySource)
 	if !ok || src.position.id != id {
 		return false, fmt.Errorf("no database position for recovery %q", id)
 	}
 
+	if saved == nil {
+		return src.afterStored(ctx, previous)
+	}
+
+	if saved.CreatedAt.IsZero() || *saved != src.identity.position(previous, saved.CreatedAt) {
+		return false, fmt.Errorf("cannot verify previous recovery %q", previous)
+	}
+
+	return eventAfter(src.position, saved.CreatedAt, previous), nil
+}
+
+func (src recoverySource) afterStored(ctx context.Context, previous string) (bool, error) {
 	var at time.Time
 
 	read := func(batch []datastore.HealthEventWithStatus) error {

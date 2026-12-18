@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -35,6 +36,18 @@ type Handoffs struct {
 	Entries []Handoff `json:"entries"`
 }
 
+// RecoveryPosition preserves the database order and check identity of the
+// current recovery even after the event store expires its record.
+type RecoveryPosition struct {
+	ID             string    `json:"id"`
+	CreatedAt      time.Time `json:"createdAt"`
+	Agent          string    `json:"agent"`
+	ComponentClass string    `json:"componentClass"`
+	CheckName      string    `json:"checkName"`
+	NodeName       string    `json:"nodeName"`
+	Version        uint32    `json:"version"`
+}
+
 // RecoveryID identifies the request across retries. A later recovery can
 // authorize cleanup, but must not change the identity of an in-flight create.
 type Handoff struct {
@@ -47,6 +60,9 @@ type Handoff struct {
 	State       string    `json:"state"`
 	Tests       []string  `json:"tests"`
 	Snapshot    string    `json:"snapshot,omitempty"`
+
+	// Position follows CurrentRecovery, not the immutable request identity.
+	Position *RecoveryPosition `json:"recoveryPosition,omitempty"`
 }
 
 func (e Handoff) CurrentRecovery() string {

@@ -140,6 +140,8 @@ Labels use the configured `{labelPrefix}` (default `k8saas.nvidia.com/`):
 
 With MongoDB or PostgreSQL and the built-in `ValidationRequest`, fault-quarantine records each pending request in the Node annotation `nvsentinel.nvidia.com/pending-validation-handoff`. The entry starts as `creating`. A new fault or partial recovery changes it to `suspended`. Remaining faults still block the default readiness check. Once all faults recover, fault-quarantine can resume the original request without changing its identity.
 
+The entry stores the recovery event ID, database timestamp and check identity in `recoveryPosition` until confirmation. This lets fault-quarantine compare later recoveries even after the original event expires. Without this field, fault-quarantine checks the original event in the database. If it cannot verify the event order, the node stays isolated.
+
 Fault-quarantine confirms the request and clears the recovered fault in one Node update. Lifecycle-manager checks the request identity before removing the confirmed entry. Confirmation does not mean the tests passed.
 
 If a confirmed request is missing, lifecycle-manager retains the scheduling restrictions and logs the node name, request name, and expected request UID. Check the request and the Node annotation before intervening. A replacement with the same name does not prove that the original request passed.

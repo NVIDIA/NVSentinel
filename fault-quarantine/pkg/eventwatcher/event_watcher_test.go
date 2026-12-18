@@ -420,7 +420,7 @@ func TestLiveRecoveryOrder(t *testing.T) {
 	for _, offset := range []time.Duration{-time.Second, time.Second} {
 		w.SetProcessEventCallback(func(ctx context.Context, event *model.HealthEventWithStatus) (*model.Status, error) {
 			require.False(t, coldstart.IsRecoveryContext(ctx))
-			later, err := coldstart.RecoveryAfter(ctx, event.HealthEvent.Id, "first")
+			later, err := coldstart.RecoveryAfter(ctx, event.HealthEvent.Id, "first", nil)
 			require.NoError(t, err)
 			require.Equal(t, offset > 0, later)
 			status := model.AlreadyQuarantined

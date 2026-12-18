@@ -19,6 +19,7 @@ import (
 	"maps"
 	"testing"
 	"text/template"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -167,6 +168,7 @@ func TestSuspendedHandoff(t *testing.T) {
 			_, err = stage(n, expected, entry)
 			require.Error(t, err)
 			entry.RecoveryID = "h2"
+			entry.Position = &a.RecoveryPosition{ID: "h2", CreatedAt: time.Now().UTC(), CheckName: "check"}
 			count := 1
 			if additional {
 				entry.Session = "s2"
@@ -181,6 +183,7 @@ func TestSuspendedHandoff(t *testing.T) {
 			require.Len(t, resumed, count)
 			require.Equal(t, "h", resumed[0].RecoveryID)
 			require.Equal(t, "h2", resumed[0].CurrentRecovery())
+			require.Equal(t, entry.Position, resumed[0].Position)
 			require.Error(t, confirm(n, expected, first))
 			for i := range resumed {
 				resumed[i].RequestUID = types.UID("uid-" + resumed[i].RequestName)
@@ -197,6 +200,7 @@ func TestSuspendedHandoff(t *testing.T) {
 			require.Len(t, h.Entries, count)
 			for _, e := range h.Entries {
 				require.Equal(t, a.Confirmed, e.State)
+				require.Nil(t, e.Position)
 			}
 		})
 	}
