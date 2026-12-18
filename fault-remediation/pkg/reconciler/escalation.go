@@ -1,0 +1,326 @@
+// Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package reconciler
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	ctrl "sigs.k8s.io/controller-runtime"
+
+	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
+	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/annotation"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/common"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/crstatus"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/escalation"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/events"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/metrics"
+	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
+)
+
+// cameBackMargin absorbs clock skew between the datastore and the controller of a maintenance CR (ADR-083). A health
+// event stored less than this long after the CR finished counts as stored during the repair.
+const cameBackMargin = 30 * time.Second
+
+// ladderEvent holds what tryEscalation needs to finish an event.
+type ladderEvent struct {
+	doc            *events.HealthEventDoc
+	eventWithToken datastore.EventWithToken
+	watcher        datastore.ChangeStreamWatcher
+	store          datastore.HealthEventStore
+}
+
+// selectAction sets the action of the event. An event on an escalation ladder gets the action of its tier (see
+// tryEscalation), and any other event its recorded or own action. It returns (result, err, true) when the escalation
+// finishes the event.
+func (r *FaultRemediationReconciler) selectAction(ctx context.Context, e ladderEvent) (ctrl.Result, error, bool) {
+	if res, err, done := r.tryEscalation(ctx, e); done {
+		return res, err, true
+	}
+
+	if e.doc.Action == "" {
+		e.doc.Action = events.SelectedAction(e.doc.HealthEvent, e.doc.HealthEventStatus.GetRemediationDecision().GetAction())
+	}
+
+	return ctrl.Result{}, nil, false
+}
+
+// handleRecoveredFault handles a healthy event that leaves the node quarantined. It clears the escalation of the fault
+// first, and requeues the event while the CR of the current tier of the fault runs.
+func (r *FaultRemediationReconciler) handleRecoveredFault(ctx context.Context, doc *events.HealthEventDoc,
+	watcher datastore.ChangeStreamWatcher, eventWithToken datastore.EventWithToken,
+	store datastore.HealthEventStore) (ctrl.Result, error) {
+	if res, err := r.tryClearEscalation(ctx, doc); err != nil || !res.IsZero() {
+		return res, err
+	}
+
+	return r.handlePartialRecoveryEvent(ctx, doc.HealthEvent.GetNodeName(), watcher, eventWithToken, store)
+}
+
+// tryEscalation moves the fault of the event along its escalation ladder in database mode (ADR-083). It returns
+// (result, err, true) when it finishes the event itself: the current tier of the fault is still running or covers the
+// event, or the ladder has ended. Otherwise it returns false. When the event starts or repeats a tier, it then sets
+// the action and the tier of the event, and the rest of the reconcile creates the CR of the tier.
+//
+// It does nothing with escalation off, and for a fault without a ladder that has no escalation state.
+func (r *FaultRemediationReconciler) tryEscalation(ctx context.Context, e ladderEvent) (ctrl.Result, error, bool) {
+	if !r.Config.RemediationClient.GetConfig().Escalation.Enabled {
+		return ctrl.Result{}, nil, false
+	}
+
+	nodeName := e.doc.HealthEvent.GetNodeName()
+
+	state, _, err := r.annotationManager.GetRemediationState(ctx, nodeName)
+	if apierrors.IsNotFound(err) {
+		slog.WarnContext(ctx, "Node no longer exists, marking remediation event as stale", "node", nodeName)
+
+		res, err := r.markEventTerminalAndProcessed(ctx, e.store, e.eventWithToken, e.watcher, nodeName, false)
+
+		return res, err, true
+	}
+
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("failed to read the escalation state of node %s: %w", nodeName, err), true
+	}
+
+	key := escalation.Key(e.doc.HealthEvent)
+
+	current, ok := state.Escalations[key]
+	if !ok {
+		r.startLadder(ctx, e.doc, key)
+
+		return ctrl.Result{}, nil, false
+	}
+
+	return r.continueLadder(ctx, e, key, current)
+}
+
+// startLadder sets the first tier on an event with a ladder. A ladder from which every tier was dropped leaves the
+// event as it is, so its action takes the path of an unsupported action.
+func (r *FaultRemediationReconciler) startLadder(ctx context.Context, doc *events.HealthEventDoc, key string) {
+	ladder := escalation.Ladder(doc.HealthEvent)
+	if len(ladder) == 0 {
+		return
+	}
+
+	tiers, drops := escalation.Filter(ladder, r.Config.RemediationClient.GetConfig().RemediationActions)
+	for _, drop := range drops {
+		slog.WarnContext(ctx, "Dropped a tier of the escalation ladder",
+			"node", doc.HealthEvent.GetNodeName(), "fault", key, "action", drop.Action, "reason", drop.Reason)
+		metrics.EscalationTiersDropped.WithLabelValues(drop.Action, drop.Reason).Inc()
+	}
+
+	if len(tiers) == 0 {
+		return
+	}
+
+	doc.Action = tiers[0]
+	doc.Escalation = &annotation.EscalationTier{Key: key, Ladder: tiers, Tier: 1}
+}
+
+// continueLadder handles an event of a fault that is on its ladder. The event does not start a repair of its own. It
+// only shows that the fault is still there.
+func (r *FaultRemediationReconciler) continueLadder(ctx context.Context, e ladderEvent, key string,
+	current annotation.EscalationState) (ctrl.Result, error, bool) {
+	nodeName := e.doc.HealthEvent.GetNodeName()
+
+	// A tier with no CR is CONTACT_SUPPORT, which hands the node to the operator.
+	if current.Request() == "" {
+		res, err := r.endLadder(ctx, e, key, metrics.EscalationHeldHandoff)
+
+		return res, err, true
+	}
+
+	failed, res, err, done := r.tierFailed(ctx, e, current)
+	if done || !failed {
+		return res, err, done
+	}
+
+	if current.Tier == len(current.Ladder) {
+		res, err := r.endLadder(ctx, e, key, metrics.EscalationHeldLastTier)
+
+		return res, err, true
+	}
+
+	next := annotation.EscalationTier{Key: key, Ladder: current.Ladder, Tier: current.Tier + 1}
+
+	if next.Action() == protos.RecommendedAction_CONTACT_SUPPORT.String() {
+		if err := r.annotationManager.RecordEscalationTier(ctx, nodeName, next, ""); err != nil {
+			return ctrl.Result{}, err, true
+		}
+
+		metrics.EscalationTiersStarted.WithLabelValues(next.Action()).Inc()
+
+		res, err := r.endLadder(ctx, e, key, metrics.EscalationHeldHandoff)
+
+		return res, err, true
+	}
+
+	if !r.drainCoversTier(e.doc, next.Action()) {
+		slog.WarnContext(ctx, "The drain of the fault does not cover its next tier, repeating the current tier",
+			"node", nodeName, "fault", key, "tier", current.Tier, "action", current.Action(),
+			"nextAction", next.Action())
+		metrics.EscalationsHeld.WithLabelValues(metrics.EscalationHeldNarrowDrain).Inc()
+
+		e.doc.Action = current.Action()
+		e.doc.Escalation = &annotation.EscalationTier{Key: key, Ladder: current.Ladder, Tier: current.Tier}
+
+		return ctrl.Result{}, nil, false
+	}
+
+	slog.InfoContext(ctx, "Moving the fault to the next tier of its escalation ladder",
+		"node", nodeName, "fault", key, "tier", next.Tier, "action", next.Action(), "failedAction", current.Action())
+
+	e.doc.Action = next.Action()
+	e.doc.Escalation = &next
+	e.doc.Escalated = true
+
+	return ctrl.Result{}, nil, false
+}
+
+// tierFailed reports whether the current tier of the fault failed: its CR failed or is gone, or the CR succeeded and
+// the event was stored after the CR finished. It returns (false, result, err, true) when it finishes the event: the CR
+// is still running, or it succeeded and the event was stored during the repair.
+func (r *FaultRemediationReconciler) tierFailed(ctx context.Context, e ladderEvent,
+	current annotation.EscalationState) (bool, ctrl.Result, error, bool) {
+	nodeName := e.doc.HealthEvent.GetNodeName()
+	request := current.Request()
+
+	statusChecker := r.Config.RemediationClient.GetStatusChecker()
+
+	state, finishedAt, err := statusChecker.GetCRResult(ctx, current.Action(), request,
+		r.tierGroup(e.doc, current.Action()))
+	if err != nil {
+		return false, ctrl.Result{}, fmt.Errorf("failed to read the CR of escalation tier %d: %w", current.Tier, err),
+			true
+	}
+
+	switch state {
+	case crstatus.CRStateInProgress:
+		res, err := r.handleExistingCRInProgress(ctx, nodeName, request)
+
+		return false, res, err, true
+	case crstatus.CRStateSucceeded:
+		if !cameBack(e.doc.CreatedAt, finishedAt) {
+			res, err := r.handleExistingCRSkip(ctx, e.eventWithToken, e.watcher, e.store, nodeName, request, true)
+
+			return false, res, err, true
+		}
+	case crstatus.CRStateFailed, crstatus.CRStateNotFound:
+	}
+
+	return true, ctrl.Result{}, nil, false
+}
+
+// cameBack reports whether an event stored at storedAt shows that the fault came back after a repair that finished
+// at finishedAt. An event stored during the repair, or less than cameBackMargin after it, does not. Nor does any event
+// when the CR has no finish time, so that no wider action starts without proof that the repair is over.
+func cameBack(storedAt, finishedAt time.Time) bool {
+	if storedAt.IsZero() || finishedAt.IsZero() {
+		return false
+	}
+
+	return storedAt.After(finishedAt.Add(cameBackMargin))
+}
+
+// tierGroup returns the effective equivalence group of the action for the event, or empty when it has none.
+func (r *FaultRemediationReconciler) tierGroup(doc *events.HealthEventDoc, action string) string {
+	groupConfig, err := common.GetGroupConfigForAction(r.Config.RemediationClient.GetConfig().RemediationActions,
+		action, doc.HealthEvent)
+	if err != nil || groupConfig == nil {
+		return ""
+	}
+
+	return groupConfig.EffectiveEquivalenceGroup
+}
+
+// drainCoversTier reports whether the drain of the event covers the action. An action whose group cannot be computed
+// counts as covered, so that the rest of the reconcile handles it as for any other action.
+func (r *FaultRemediationReconciler) drainCoversTier(doc *events.HealthEventDoc, action string) bool {
+	groupConfig, err := common.GetGroupConfigForAction(r.Config.RemediationClient.GetConfig().RemediationActions,
+		action, doc.HealthEvent)
+	if err != nil || groupConfig == nil {
+		return true
+	}
+
+	return drainCoversAction(doc.HealthEventStatus.GetDrainDecision(), groupConfig)
+}
+
+// endLadder labels the node remediation-failed and closes the event without remediation: the ladder of the fault
+// ended, and the node stays with the operator. The label is written again on each event, because fault-quarantine and
+// node-drainer write the label again as new events arrive.
+func (r *FaultRemediationReconciler) endLadder(ctx context.Context, e ladderEvent, key,
+	reason string) (ctrl.Result, error) {
+	nodeName := e.doc.HealthEvent.GetNodeName()
+
+	slog.WarnContext(ctx, "The escalation ladder of the fault ended, leaving the node to the operator",
+		"node", nodeName, "fault", key, "reason", reason)
+	metrics.EscalationsHeld.WithLabelValues(reason).Inc()
+	metrics.EventsProcessed.WithLabelValues(metrics.CRStatusSkipped, nodeName).Inc()
+
+	if _, err := r.Config.StateManager.UpdateNVSentinelStateNodeLabel(ctx, nodeName,
+		statemanager.RemediationFailedLabelValue, false); err != nil {
+		metrics.ProcessingErrors.WithLabelValues("label_update_error", nodeName).Inc()
+
+		return ctrl.Result{}, fmt.Errorf("failed to label node %s as remediation-failed: %w", nodeName, err)
+	}
+
+	return r.markEventTerminalAndProcessed(ctx, e.store, e.eventWithToken, e.watcher, nodeName, false)
+}
+
+// tryClearEscalation clears the escalation of each fault that a healthy event clears. It returns a result to requeue
+// the event with while the CR of the current tier of such a fault still runs, so that the state is cleared after the
+// CR finishes.
+func (r *FaultRemediationReconciler) tryClearEscalation(ctx context.Context,
+	doc *events.HealthEventDoc) (ctrl.Result, error) {
+	if !r.Config.RemediationClient.GetConfig().Escalation.Enabled {
+		return ctrl.Result{}, nil
+	}
+
+	nodeName := doc.HealthEvent.GetNodeName()
+
+	state, _, err := r.annotationManager.GetRemediationState(ctx, nodeName)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("failed to read the escalation state of node %s: %w", nodeName, err)
+	}
+
+	for key, current := range state.Escalations {
+		if !escalation.Clears(key, doc.HealthEvent) {
+			continue
+		}
+
+		if request := current.Request(); request != "" {
+			crState, _, err := r.Config.RemediationClient.GetStatusChecker().GetCRResult(ctx, current.Action(),
+				request, r.tierGroup(doc, current.Action()))
+			if err != nil {
+				return ctrl.Result{}, fmt.Errorf("failed to read the CR of escalation tier %d: %w", current.Tier, err)
+			}
+
+			if crState == crstatus.CRStateInProgress {
+				return r.handleExistingCRInProgress(ctx, nodeName, request)
+			}
+		}
+
+		if err := r.annotationManager.ClearEscalation(ctx, nodeName, key); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
+	return ctrl.Result{}, nil
+}

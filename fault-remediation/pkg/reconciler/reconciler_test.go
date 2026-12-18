@@ -132,6 +132,7 @@ type mockStatusChecker struct {
 	states     []crstatus.CRState
 	stateByCR  map[string]crstatus.CRState
 	errByCR    map[string]error
+	finishedAt map[string]time.Time
 	callCount  int
 }
 
@@ -141,6 +142,13 @@ func (statusChecker *mockStatusChecker) GetCRState(_ context.Context, _, crName,
 	}
 
 	return statusChecker.crState(crName), nil
+}
+
+func (statusChecker *mockStatusChecker) GetCRResult(ctx context.Context, actionName, crName,
+	group string) (crstatus.CRState, time.Time, error) {
+	state, err := statusChecker.GetCRState(ctx, actionName, crName, group)
+
+	return state, statusChecker.finishedAt[crName], err
 }
 
 func (statusChecker *mockStatusChecker) crState(crName string) crstatus.CRState {
@@ -284,13 +292,22 @@ func (m *MockNodeAnnotationManager) PrepareRemediationAttempt(ctx context.Contex
 }
 
 func (m *MockNodeAnnotationManager) UpdateRemediationState(ctx context.Context, nodeName string,
-	group string, crName string, actionName string) error {
+	group string, crName string, actionName string, _ *annotation.EscalationTier) error {
 	if m.existingCRs == nil {
 		m.existingCRs = make(map[string]string)
 	}
 
 	m.existingCRs[group] = crName
 
+	return nil
+}
+
+func (m *MockNodeAnnotationManager) RecordEscalationTier(context.Context, string, annotation.EscalationTier,
+	string) error {
+	return nil
+}
+
+func (m *MockNodeAnnotationManager) ClearEscalation(context.Context, string, string) error {
 	return nil
 }
 

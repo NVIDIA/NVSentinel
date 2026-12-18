@@ -462,6 +462,7 @@ func (r *FaultRemediationReconciler) performRemediation(ctx context.Context,
 		HealthEventWithStatus: healthEventWithStatus.HealthEventWithStatus,
 		RequestName:           healthEventWithStatus.RequestName,
 		Action:                healthEventWithStatus.ActionName(),
+		Escalation:            healthEventWithStatus.Escalation,
 	}
 
 	remediationLabelValue := statemanager.RemediationSucceededLabelValue
@@ -502,6 +503,10 @@ func (r *FaultRemediationReconciler) performRemediation(ctx context.Context,
 
 	if createMaintenanceResourceError != nil {
 		return "", fmt.Errorf("error creating maintenance resource: %w", createMaintenanceResourceError)
+	}
+
+	if healthEventWithStatus.Escalated {
+		metrics.EscalationTiersStarted.WithLabelValues(healthEventWithStatus.ActionName()).Inc()
 	}
 
 	return crName, nil
@@ -1244,7 +1249,7 @@ func (r *FaultRemediationReconciler) handleRemediationEvent(
 	nodeName := healthEvent.NodeName
 
 	if isPartialRecoveryRemediationEvent(healthEventWithStatus.HealthEventWithStatus) {
-		return r.handlePartialRecoveryEvent(ctx, nodeName, watcherInstance, eventWithToken, healthEventStore)
+		return r.handleRecoveredFault(ctx, healthEventWithStatus, watcherInstance, eventWithToken, healthEventStore)
 	}
 
 	res, err, done := r.trySkipNoRemediationNeeded(ctx, healthEventWithStatus, eventWithToken, watcherInstance,
@@ -1265,9 +1270,6 @@ func (r *FaultRemediationReconciler) handleRemediationEvent(
 
 	// The checks above do not read the event's action. Everything below reads the selected action, starting with
 	// the equivalence group.
-	healthEventWithStatus.Action = events.SelectedAction(healthEvent,
-		healthEventWithStatus.HealthEventStatus.GetRemediationDecision().GetAction())
-
 	groupConfig, res, err, done := r.groupConfigOrSkip(ctx, healthEventWithStatus, eventWithToken, watcherInstance,
 		healthEventStore, nodeName)
 	if done {
@@ -1416,9 +1418,10 @@ func (r *FaultRemediationReconciler) groupConfigForEvent(ctx context.Context,
 	return groupConfig, nil
 }
 
-// groupConfigOrSkip returns the event's equivalence group. It returns (nil, result, err, true)
-// when the event goes no further: it has no entity of its scoped type, so handleGroupConfigError
-// acknowledges or retries it, or its action is unsupported and trySkipUnsupportedAction skips it.
+// groupConfigOrSkip selects the event's action (see selectAction) and returns its equivalence group. It returns
+// (nil, result, err, true) when the event goes no further: its escalation ladder finished it, it has no entity of its
+// scoped type, so handleGroupConfigError acknowledges or retries it, or its action is unsupported and
+// trySkipUnsupportedAction skips it.
 func (r *FaultRemediationReconciler) groupConfigOrSkip(
 	ctx context.Context,
 	healthEventWithStatus *events.HealthEventDoc,
@@ -1427,6 +1430,11 @@ func (r *FaultRemediationReconciler) groupConfigOrSkip(
 	healthEventStore datastore.HealthEventStore,
 	nodeName string,
 ) (*common.EquivalenceGroupConfig, ctrl.Result, error, bool) {
+	if res, err, done := r.selectAction(ctx, ladderEvent{doc: healthEventWithStatus, eventWithToken: eventWithToken,
+		watcher: watcherInstance, store: healthEventStore}); done {
+		return nil, res, err, true
+	}
+
 	groupConfig, err := r.groupConfigForEvent(ctx, healthEventWithStatus)
 	if err != nil {
 		res, err := r.handleGroupConfigError(ctx, err, healthEventWithStatus, eventWithToken, watcherInstance,
@@ -2028,8 +2036,13 @@ func (r *FaultRemediationReconciler) runLogCollectorAndRemediate(
 ) (ctrl.Result, error) {
 	span := tracing.SpanFromContext(ctx)
 
-	// Give up before log collection when the group is already capped; see tryStopIfAlreadyCapped.
+	// Give up before log collection when the group is already capped; see tryStopIfAlreadyCapped. The cap does not
+	// count a tier past the first of an escalation ladder.
 	maxAttempts := r.Config.RemediationClient.GetConfig().MaxRemediationAttempts
+	if healthEventWithStatus.Escalated {
+		maxAttempts = 0
+	}
+
 	if maxAttempts > 0 {
 		result, err, done := r.tryStopIfAlreadyCapped(ctx, nodeName, groupConfig.EffectiveEquivalenceGroup,
 			maxAttempts, eventWithToken, watcherInstance, healthEventStore)
@@ -2231,8 +2244,17 @@ func (r *FaultRemediationReconciler) recordRemediationDecision(
 	eventWithToken datastore.EventWithToken,
 	healthEventWithStatus *events.HealthEventDoc,
 ) error {
-	return r.storeRemediationDecision(ctx, healthEventStore, eventWithToken, healthEventWithStatus,
-		&protos.RemediationDecision{Action: healthEventWithStatus.ActionName()})
+	decision := &protos.RemediationDecision{Action: healthEventWithStatus.ActionName()}
+
+	// The event of a fault that moves to its next tier can have the decision of the tier before, recorded while that
+	// tier still ran. The decision of the new tier replaces it.
+	recorded := healthEventWithStatus.HealthEventStatus.GetRemediationDecision()
+	if healthEventWithStatus.Escalation != nil && recorded != nil && !recorded.GetStopped() &&
+		recorded.GetAction() != decision.GetAction() {
+		healthEventWithStatus.HealthEventStatus.RemediationDecision = nil
+	}
+
+	return r.storeRemediationDecision(ctx, healthEventStore, eventWithToken, healthEventWithStatus, decision)
 }
 
 // storeRemediationDecision writes decision to the status of the event: an action, or a stop.

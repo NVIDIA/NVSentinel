@@ -141,7 +141,7 @@ func TestUpdateRemediationState(t *testing.T) {
 	annotationManager := NodeAnnotationManager{
 		client: client,
 	}
-	err := annotationManager.UpdateRemediationState(context.TODO(), nodeName, group, crName, actionName)
+	err := annotationManager.UpdateRemediationState(context.TODO(), nodeName, group, crName, actionName, nil)
 	assert.NoError(t, err)
 
 	state, _, err := annotationManager.GetRemediationState(context.TODO(), nodeName)
@@ -273,9 +273,9 @@ func TestConcurrentUpdateAndRemoveGroupsFromState(t *testing.T) {
 	const iterations = 100
 	for i := range iterations {
 		// Reset state each iteration
-		err := annotationManager.UpdateRemediationState(context.TODO(), nodeName, "existing-group-1", "old-cr-1", "RESTART_BM")
+		err := annotationManager.UpdateRemediationState(context.TODO(), nodeName, "existing-group-1", "old-cr-1", "RESTART_BM", nil)
 		require.NoError(t, err)
-		err = annotationManager.UpdateRemediationState(context.TODO(), nodeName, "existing-group-2", "old-cr-2", "COMPONENT_RESET")
+		err = annotationManager.UpdateRemediationState(context.TODO(), nodeName, "existing-group-2", "old-cr-2", "COMPONENT_RESET", nil)
 		require.NoError(t, err)
 
 		var wg sync.WaitGroup
@@ -288,7 +288,7 @@ func TestConcurrentUpdateAndRemoveGroupsFromState(t *testing.T) {
 
 		go func() {
 			defer wg.Done()
-			_ = annotationManager.UpdateRemediationState(context.TODO(), nodeName, "new-group", "new-cr", "COMPONENT_RESET")
+			_ = annotationManager.UpdateRemediationState(context.TODO(), nodeName, "new-group", "new-cr", "COMPONENT_RESET", nil)
 		}()
 
 		wg.Wait()

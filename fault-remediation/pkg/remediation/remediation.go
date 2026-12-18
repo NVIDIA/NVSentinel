@@ -48,6 +48,7 @@ import (
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/common"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/config"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/crstatus"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/escalation"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/events"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/metrics"
 	"go.opentelemetry.io/otel/attribute"
@@ -173,6 +174,11 @@ func (c *FaultRemediationClient) CreateMaintenanceResource(ctx context.Context, 
 		recommendedActionName = model.GetEffectiveActionName(healthEvent)
 	}
 
+	// The template of a tier sees the action of the tier, not the ladder.
+	if healthEventData.Escalation != nil {
+		healthEvent = escalation.TierEvent(healthEvent, recommendedActionName)
+	}
+
 	maintenanceResource, selectedTemplate, actionKey, err :=
 		c.selectRemediationActionAndTemplate(ctx, recommendedActionName, healthEvent.NodeName)
 	if err != nil {
@@ -215,7 +221,7 @@ func (c *FaultRemediationClient) CreateMaintenanceResource(ctx context.Context, 
 	}
 
 	if err := c.updateRemediationAnnotationIfNeeded(ctx, healthEvent.NodeName, groupConfig.EffectiveEquivalenceGroup,
-		actualCRName, recommendedActionName); err != nil {
+		actualCRName, recommendedActionName, healthEventData.Escalation); err != nil {
 		tracing.RecordError(span, err)
 		span.SetAttributes(
 			attribute.String("fault_remediation.error.type", "update_remediation_annotation_error"),
@@ -280,11 +286,13 @@ func (c *FaultRemediationClient) createMaintenanceCR(ctx context.Context, select
 
 	slog.DebugContext(ctx, "Generated YAML from template", "template", actionKey, "yaml", yamlStr)
 
+	tier := requestTier(healthEventData)
+
 	// Kubernetes mode creates each maintenance CR under the name of its record, so the next pass finds it by that name.
 	if healthEventData.RequestName != "" {
 		maintenance.SetName(healthEventData.RequestName)
 	} else {
-		legacy, err := c.legacyCRExists(ctx, maintenance)
+		legacy, err := c.legacyCRExists(ctx, maintenance, tier)
 		if err != nil {
 			tracing.RecordError(span, err)
 			span.SetAttributes(
@@ -302,7 +310,7 @@ func (c *FaultRemediationClient) createMaintenanceCR(ctx context.Context, select
 			return maintenance.GetName(), nil
 		}
 
-		maintenance.SetName(RequestCRName(maintenance.GetName(), templateData.ImpactedEntityScopeValue))
+		maintenance.SetName(tierRequestCRName(maintenance.GetName(), templateData.ImpactedEntityScopeValue, tier))
 	}
 
 	crdtemplates.SetNodeOwnerRef(maintenance, node)
@@ -353,9 +361,15 @@ func (c *FaultRemediationClient) createMaintenanceCR(ctx context.Context, select
 // create. If that record failed before an upgrade, the retry of the event finds no recorded CR. It then reuses the CR
 // under the rendered name, as earlier versions did, so the request does not get a second CR. Remove this in a later
 // release.
+//
+// Earlier versions ran no tier of an escalation ladder past the first, so a CR of a later tier never has that name.
 func (c *FaultRemediationClient) legacyCRExists(ctx context.Context,
-	maintenance *unstructured.Unstructured,
+	maintenance *unstructured.Unstructured, tier int,
 ) (bool, error) {
+	if tier != firstEscalationTier {
+		return false, nil
+	}
+
 	existing := &unstructured.Unstructured{}
 	existing.SetGroupVersionKind(maintenance.GroupVersionKind())
 
@@ -376,7 +390,7 @@ func (c *FaultRemediationClient) legacyCRExists(ctx context.Context,
 // updateRemediationAnnotationIfNeeded updates node remediation state when equivalence group
 // and annotation manager are set.
 func (c *FaultRemediationClient) updateRemediationAnnotationIfNeeded(ctx context.Context, nodeName string,
-	effectiveEquivalenceGroup string, actualCRName, recommendedActionName string,
+	effectiveEquivalenceGroup string, actualCRName, recommendedActionName string, tier *annotation.EscalationTier,
 ) error {
 	if effectiveEquivalenceGroup == "" || c.annotationManager == nil {
 		return nil
@@ -392,7 +406,7 @@ func (c *FaultRemediationClient) updateRemediationAnnotationIfNeeded(ctx context
 	)
 
 	err := c.annotationManager.UpdateRemediationState(ctx, nodeName, effectiveEquivalenceGroup,
-		actualCRName, recommendedActionName)
+		actualCRName, recommendedActionName, tier)
 	if err != nil {
 		slog.WarnContext(ctx, "Failed to update node annotation", "node", nodeName, "error", err)
 		tracing.RecordError(span, err)
@@ -516,6 +530,15 @@ func boundName(name string, limit int) string {
 // firstEscalationTier is the tier of a fault without an escalation ladder, and of the first tier of a ladder.
 const firstEscalationTier = 1
 
+// requestTier returns the tier of the escalation ladder that the request is for.
+func requestTier(healthEventData *events.HealthEventData) int {
+	if healthEventData.Escalation == nil {
+		return firstEscalationTier
+	}
+
+	return healthEventData.Escalation.Tier
+}
+
 // requestSuffixLength is the number of hex characters of the hash that RequestCRName appends.
 const requestSuffixLength = 8
 
@@ -527,7 +550,12 @@ const requestSuffixLength = 8
 // (see boundName) and the hash is kept. The hash covers the whole rendered name, so two rendered names never share a
 // CR name.
 func RequestCRName(rendered, target string) string {
-	sum := sha256.Sum256([]byte(rendered + "\x00" + target + "\x00" + strconv.Itoa(firstEscalationTier)))
+	return tierRequestCRName(rendered, target, firstEscalationTier)
+}
+
+// tierRequestCRName is RequestCRName for a tier of an escalation ladder.
+func tierRequestCRName(rendered, target string, tier int) string {
+	sum := sha256.Sum256([]byte(rendered + "\x00" + target + "\x00" + strconv.Itoa(tier)))
 	suffix := hex.EncodeToString(sum[:])[:requestSuffixLength]
 
 	return boundName(rendered, validation.DNS1123SubdomainMaxLength-len(suffix)-1) + "-" + suffix

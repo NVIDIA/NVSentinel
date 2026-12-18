@@ -29,7 +29,10 @@ const (
 // NodeAnnotationManagerInterface defines the interface for managing node annotations
 type NodeAnnotationManagerInterface interface {
 	GetRemediationState(ctx context.Context, nodeName string) (*RemediationStateAnnotation, *corev1.Node, error)
-	UpdateRemediationState(ctx context.Context, nodeName string, group string, crName string, actionName string) error
+	UpdateRemediationState(ctx context.Context, nodeName string, group string, crName string, actionName string,
+		tier *EscalationTier) error
+	RecordEscalationTier(ctx context.Context, nodeName string, tier EscalationTier, crName string) error
+	ClearEscalation(ctx context.Context, nodeName string, key string) error
 	RecordRemediationAttempt(ctx context.Context, nodeName string, group string) (int, error)
 	ClearRemediationState(ctx context.Context, nodeName string) error
 	KeepAttemptsForValidation(ctx context.Context, nodeName string) error
@@ -47,6 +50,63 @@ type RemediationStateAnnotation struct {
 	// ValidationRequests names the ValidationRequests in the node's validation session at the
 	// hand-off. The counts continue only while one of them is still in the session.
 	ValidationRequests []string `json:"validationRequests,omitempty"`
+
+	// Escalations holds the escalation of each fault along its ladder (ADR-083), keyed by the key of the fault.
+	Escalations map[string]EscalationState `json:"escalations,omitempty"`
+}
+
+// hasSession reports whether the state holds the CR of a group or the escalation of a fault.
+func (s *RemediationStateAnnotation) hasSession() bool {
+	return len(s.EquivalenceGroups) > 0 || len(s.Escalations) > 0
+}
+
+// empty reports whether the state holds nothing, so that the annotation can be removed.
+func (s *RemediationStateAnnotation) empty() bool {
+	return len(s.EquivalenceGroups) == 0 && len(s.ValidationAttempts) == 0 && len(s.Escalations) == 0
+}
+
+// EscalationState is the escalation of one fault along its ladder.
+type EscalationState struct {
+	// Ladder is the tiers that fault-remediation runs, after it dropped the tiers it cannot run. fault-remediation
+	// reads it once, from the event of the first tier, so a later event with another ladder does not change it.
+	Ladder []string `json:"ladder"`
+
+	// Tier is the current tier, from 1.
+	Tier int `json:"tier"`
+
+	// Requests are the maintenance CRs of the tiers, in order. The entry of a CONTACT_SUPPORT tier is empty.
+	Requests []string `json:"requests,omitempty"`
+}
+
+// Action returns the action of the current tier.
+func (s EscalationState) Action() string {
+	return s.Ladder[s.Tier-1]
+}
+
+// Request returns the maintenance CR of the current tier, empty when the tier has none.
+func (s EscalationState) Request() string {
+	if s.Tier > len(s.Requests) {
+		return ""
+	}
+
+	return s.Requests[s.Tier-1]
+}
+
+// EscalationTier is a tier of a fault that fault-remediation starts.
+type EscalationTier struct {
+	// Key is the key of the fault.
+	Key string
+
+	// Ladder is the ladder of the fault, after the tiers that fault-remediation cannot run were dropped.
+	Ladder []string
+
+	// Tier is the tier, from 1.
+	Tier int
+}
+
+// Action returns the action of the tier.
+func (t EscalationTier) Action() string {
+	return t.Ladder[t.Tier-1]
 }
 
 // EquivalenceGroupState represents the state of a single equivalence group

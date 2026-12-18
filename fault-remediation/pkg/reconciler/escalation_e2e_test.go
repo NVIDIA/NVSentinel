@@ -1,0 +1,297 @@
+// Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package reconciler
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
+	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	fqcommon "github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
+	fqannotation "github.com/nvidia/nvsentinel/fault-quarantine/pkg/healthEventsAnnotation"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/annotation"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/config"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/escalation"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/remediation"
+	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
+)
+
+// These tests drive escalation ladders through the reconciler of database mode against envtest. Both tiers of the
+// ladder are RebootNode actions on the full node, so every tier runs on the drain of the fault.
+
+const (
+	ladderAgent = "gpu-health-monitor"
+	ladderClass = "GPU"
+	ladderCheck = "GpuXidError"
+)
+
+var testLadder = []string{"RESTART_VM", "RESTART_BM"}
+
+// ladderFault is the fault of the events of these tests.
+var ladderFault = &protos.HealthEvent{Agent: ladderAgent, ComponentClass: ladderClass, CheckName: ladderCheck}
+
+func newEscalationReconciler(t *testing.T, enabled bool, maxAttempts int) *FaultRemediationReconciler {
+	t.Helper()
+
+	remediationClient, err := remediation.NewRemediationClient(ctrlRuntimeClient, false, config.TomlConfig{
+		Template:               config.Template{MountPath: "./templates"},
+		RemediationActions:     restartRemediationActions,
+		MaxRemediationAttempts: maxAttempts,
+		Escalation:             config.Escalation{Enabled: enabled},
+	})
+	require.NoError(t, err)
+
+	store := &MockHealthEventStore{}
+	store.UpdateHealthEventStatusFn = func(context.Context, string, datastore.HealthEventStatus) error {
+		return nil
+	}
+
+	return NewFaultRemediationReconciler(nil, NewMockChangeStreamWatcher(), store, ReconcilerConfig{
+		RemediationClient: remediationClient,
+		StateManager:      statemanager.NewStateManager(testClient),
+		NodeReader:        ctrlRuntimeAPIReader,
+		UpdateMaxRetries:  3,
+		UpdateRetryDelay:  100 * time.Millisecond,
+	}, false)
+}
+
+// prepareLadderNode creates a node that fault-quarantine quarantined for the fault of these tests.
+func prepareLadderNode(ctx context.Context, t *testing.T, r *FaultRemediationReconciler, nodeName string) {
+	t.Helper()
+
+	quarantined := fqannotation.NewHealthEventsAnnotationMap()
+	quarantined.AddOrUpdateEvent(&protos.HealthEvent{Agent: ladderAgent, ComponentClass: ladderClass,
+		CheckName: ladderCheck, NodeName: nodeName, IsFatal: true})
+
+	value, err := json.Marshal(quarantined)
+	require.NoError(t, err)
+
+	createTestNode(ctx, nodeName, map[string]string{fqcommon.QuarantineHealthEventAnnotationKey: string(value)},
+		map[string]string{"test": "label"})
+	cleanupNodeAnnotations(ctx, t, nodeName)
+	applyQuarantineLabels(ctx, t, r, nodeName)
+
+	t.Cleanup(func() {
+		_ = testClient.CoreV1().Nodes().Delete(context.Background(), nodeName, metav1.DeleteOptions{})
+	})
+}
+
+// reconcileFaultEvent feeds one event of the fault through the reconciler. A nil ladder sends the single action
+// RESTART_VM.
+func reconcileFaultEvent(ctx context.Context, t *testing.T, r *FaultRemediationReconciler, nodeName, eventID string,
+	ladder []string, storedAt time.Time, healthy bool) {
+	t.Helper()
+
+	action := protos.RecommendedAction_RESTART_VM
+	if ladder != nil {
+		action = protos.RecommendedAction_USE_ESCALATION_LADDER
+	}
+
+	event := createQuarantineEventCreatedAt(eventID, nodeName, action, storedAt)
+	he := event["fullDocument"].(map[string]any)["healthevent"].(map[string]any)
+	he["agent"], he["componentclass"], he["checkname"] = ladderAgent, ladderClass, ladderCheck
+	he["isfatal"], he["ishealthy"] = !healthy, healthy
+
+	if ladder != nil {
+		he["escalationactions"] = ladder
+	}
+
+	_, err := r.reconcileEvent(ctx, &datastore.EventWithToken{Event: map[string]any(event), ResumeToken: []byte(eventID)})
+	require.NoError(t, err)
+}
+
+func escalationState(ctx context.Context, t *testing.T, r *FaultRemediationReconciler,
+	nodeName string) (annotation.EscalationState, bool) {
+	t.Helper()
+
+	state, _, err := r.annotationManager.GetRemediationState(ctx, nodeName)
+	require.NoError(t, err)
+
+	current, ok := state.Escalations[escalation.Key(ladderFault)]
+
+	return current, ok
+}
+
+// rebootNodesOf returns the names of the RebootNode CRs of the node.
+func rebootNodesOf(ctx context.Context, t *testing.T, nodeName string) []string {
+	t.Helper()
+
+	list, err := testDynamic.Resource(rebootNodeGVR).List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+
+	var names []string
+
+	for _, cr := range list.Items {
+		if spec, ok := cr.Object["spec"].(map[string]any); ok && spec["nodeName"] == nodeName {
+			names = append(names, cr.GetName())
+		}
+	}
+
+	t.Cleanup(func() {
+		for _, name := range names {
+			_ = testDynamic.Resource(rebootNodeGVR).Delete(context.Background(), name, metav1.DeleteOptions{})
+		}
+	})
+
+	return names
+}
+
+// restartAction returns the action of the CR that the node annotation records for the restart group.
+func restartAction(ctx context.Context, t *testing.T, r *FaultRemediationReconciler, nodeName string) string {
+	t.Helper()
+
+	state, _, err := r.annotationManager.GetRemediationState(ctx, nodeName)
+	require.NoError(t, err)
+
+	return state.EquivalenceGroups["restart"].ActionName
+}
+
+func TestEscalation_FailedTier_StartsNextTierThenEndsLadder(t *testing.T) {
+	ctx, cancel := context.WithTimeout(testContext, 60*time.Second)
+	defer cancel()
+
+	// A cap of one attempt shows that the second tier is not counted against it.
+	r := newEscalationReconciler(t, true, 1)
+	nodeName := "test-node-escalation-failed"
+	prepareLadderNode(ctx, t, r, nodeName)
+
+	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-failed-1", testLadder, time.Now(), false)
+
+	first, ok := escalationState(ctx, t, r, nodeName)
+	require.True(t, ok, "the first tier must record the ladder")
+	assert.Equal(t, 1, first.Tier)
+	assert.Equal(t, testLadder, first.Ladder)
+	require.NotEmpty(t, first.Request())
+	assert.Equal(t, "RESTART_VM", restartAction(ctx, t, r, nodeName))
+
+	updateRebootNodeStatus(ctx, t, first.Request(), "Failed")
+	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-failed-2", testLadder, time.Now(), false)
+
+	second, ok := escalationState(ctx, t, r, nodeName)
+	require.True(t, ok)
+	assert.Equal(t, 2, second.Tier, "a failed tier must start the next tier")
+	require.NotEmpty(t, second.Request())
+	assert.NotEqual(t, first.Request(), second.Request(), "each tier must get its own CR")
+	assert.Equal(t, "RESTART_BM", restartAction(ctx, t, r, nodeName), "the CR must run the action of the tier")
+	assert.Len(t, rebootNodesOf(ctx, t, nodeName), 2)
+
+	updateRebootNodeStatus(ctx, t, second.Request(), "Failed")
+	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-failed-3", testLadder, time.Now(), false)
+
+	assert.Len(t, rebootNodesOf(ctx, t, nodeName), 2, "no tier may follow the last tier")
+	assert.Equal(t, string(statemanager.RemediationFailedLabelValue), nodeStateLabel(ctx, t, nodeName),
+		"a failed last tier must leave the node to the operator")
+}
+
+func TestEscalation_SucceededTier_OnlyAnEventAfterTheRepairEscalates(t *testing.T) {
+	ctx, cancel := context.WithTimeout(testContext, 60*time.Second)
+	defer cancel()
+
+	r := newEscalationReconciler(t, true, 0)
+	nodeName := "test-node-escalation-came-back"
+	prepareLadderNode(ctx, t, r, nodeName)
+
+	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-back-1", testLadder, time.Now(), false)
+
+	first, ok := escalationState(ctx, t, r, nodeName)
+	require.True(t, ok)
+
+	updateRebootNodeStatus(ctx, t, first.Request(), "Succeeded")
+
+	// An event stored within the margin after the repair finished comes from the repair.
+	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-back-2", testLadder, time.Now().Add(10*time.Second), false)
+
+	current, _ := escalationState(ctx, t, r, nodeName)
+	assert.Equal(t, 1, current.Tier, "an event from the repair must not start the next tier")
+	assert.Len(t, rebootNodesOf(ctx, t, nodeName), 1)
+
+	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-back-3", testLadder, time.Now().Add(time.Minute), false)
+
+	current, _ = escalationState(ctx, t, r, nodeName)
+	assert.Equal(t, 2, current.Tier, "the fault came back, so the next tier must start")
+	assert.Len(t, rebootNodesOf(ctx, t, nodeName), 2)
+}
+
+func TestEscalation_HealthyEvent_ClearsTheFaultAfterItsCRFinishes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(testContext, 60*time.Second)
+	defer cancel()
+
+	r := newEscalationReconciler(t, true, 0)
+	nodeName := "test-node-escalation-healthy"
+	prepareLadderNode(ctx, t, r, nodeName)
+
+	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-healthy-1", testLadder, time.Now(), false)
+
+	first, ok := escalationState(ctx, t, r, nodeName)
+	require.True(t, ok)
+
+	updateRebootNodeStatus(ctx, t, first.Request(), "InProgress")
+	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-healthy-2", nil, time.Now(), true)
+
+	_, ok = escalationState(ctx, t, r, nodeName)
+	assert.True(t, ok, "the state must stay while the CR of the tier runs")
+
+	updateRebootNodeStatus(ctx, t, first.Request(), "Succeeded")
+	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-healthy-3", nil, time.Now(), true)
+
+	_, ok = escalationState(ctx, t, r, nodeName)
+	assert.False(t, ok, "a healthy event must clear the fault once its CR finished")
+}
+
+// TestEscalation_WithoutEscalation_RepeatsTheAction shows that a fault is repaired as before when escalation is off,
+// and when the fault has no ladder: a failed CR is followed by a CR for the same action.
+func TestEscalation_WithoutEscalation_RepeatsTheAction(t *testing.T) {
+	tests := []struct {
+		name    string
+		enabled bool
+		ladder  []string
+	}{
+		{name: "escalation off", enabled: false, ladder: testLadder},
+		{name: "no ladder", enabled: true, ladder: nil},
+	}
+
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(testContext, 60*time.Second)
+			defer cancel()
+
+			r := newEscalationReconciler(t, tt.enabled, 0)
+			nodeName := []string{"test-node-escalation-off", "test-node-escalation-no-ladder"}[i]
+			prepareLadderNode(ctx, t, r, nodeName)
+
+			reconcileFaultEvent(ctx, t, r, nodeName, nodeName+"-1", tt.ladder, time.Now(), false)
+
+			crName1 := currentCR(ctx, t, r, nodeName)
+			require.NotEmpty(t, crName1)
+			updateRebootNodeStatus(ctx, t, crName1, "Failed")
+
+			reconcileFaultEvent(ctx, t, r, nodeName, nodeName+"-2", tt.ladder, time.Now(), false)
+
+			_, ok := escalationState(ctx, t, r, nodeName)
+			assert.False(t, ok, "no escalation state may be recorded")
+
+			assert.Len(t, rebootNodesOf(ctx, t, nodeName), 2)
+			assert.Equal(t, "RESTART_VM", restartAction(ctx, t, r, nodeName),
+				"the fault must repeat the first action of its ladder")
+		})
+	}
+}
