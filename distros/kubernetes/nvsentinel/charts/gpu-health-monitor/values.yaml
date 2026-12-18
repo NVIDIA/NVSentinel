@@ -156,9 +156,9 @@ dcgmHealthCheck:
   # DCGM checks in operator-service mode) while keeping DCGM field watches
   # (GpuThermalMarginWatch, GpuPowerBrakeWatch, GpuUptimeLimitWatch) and DCGM
   # connectivity monitoring running. The probe watchdog (GpuDcgmUnresponsive)
-  # still wraps every remaining DCGM connect, initialization, poll, and cleanup
-  # call; however, because disabled passive watches skip synchronous NVML watch
-  # checks, a steady-state driver hang in embedded-mode triggers
+  # still wraps every remaining DCGM connect, initialization, poll, and mid-loop
+  # cleanup call; however, because disabled passive watches skip synchronous
+  # NVML watch checks, a steady-state driver hang in embedded-mode triggers
   # GpuDcgmUnresponsive only when a remaining DCGM call blocks.
   healthWatchesEnabled: true
   # Enable DCGM IMEX health monitoring. Off by default because DRA can remove
