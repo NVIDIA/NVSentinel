@@ -315,7 +315,21 @@ The monitor records a pending clear before it sends the healthy health event. If
 
 The monitor keeps the previous match until the connector confirms the replacement fault and the monitor saves the new match. If the policy sets `recoveryPredicate`, the monitor keeps both matches until recovery or resource deletion.
 
-The Helm chart sets `DATASTORE_PROVIDER=kubernetes` on the monitor in Kubernetes mode. If you deploy the monitor without Helm in this mode, set the same environment variable.
+In Kubernetes mode, the Helm chart creates the `kubernetes-object-monitor-recovery` ConfigMap in the release namespace. If a pending record exceeds the Node annotation limit, the monitor saves the record in this ConfigMap. The record survives deletion of the original Node.
+
+For the same protection without Helm, configure the monitor before you start it.
+
+1. Create a dedicated ConfigMap in the monitor namespace.
+2. Grant the monitor service account `get` and `update` access to that ConfigMap.
+3. Set `DATASTORE_PROVIDER=kubernetes`.
+4. Set `KOM_RECOVERY_NAMESPACE` to the ConfigMap namespace.
+5. Set `KOM_RECOVERY_CONFIGMAP` to the ConfigMap name.
+
+If you set one recovery variable, set both. If you omit both settings, a pending move can depend on the original Node. If that Node disappears, a restart can leave the new Node quarantined after recovery.
+
+The monitor reads the configured ConfigMap at every startup. If the ConfigMap is missing, terminating or unreadable, the monitor cannot start. Restore the ConfigMap with its saved data and verify the service account permissions. An empty replacement cannot recover lost records.
+
+Use one active monitor during a transfer. If two monitors overlap, one can miss a record that moves from the ConfigMap to a Node during startup. If a match remains after recovery, preserve the Node annotations and the ConfigMap. Restart one monitor after the other stops.
 
 ### Extensible
 

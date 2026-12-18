@@ -318,7 +318,7 @@ var _ = Describe("ValidationRequest provider cleanup", func() {
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, req.NamespacedName, &vr))).To(BeTrue())
 	})
 
-	DescribeTable("cancellation before recording an owned provider", func(attempt int, remap bool) {
+	DescribeTable("cancellation before recording an owned provider", func(attempt int, remap, deleteNode bool) {
 		suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 		nodeName := "node-conflict-" + suffix
 		config := defaultTestConfig()
@@ -392,30 +392,44 @@ var _ = Describe("ValidationRequest provider cleanup", func() {
 		direct, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
 		Expect(err).NotTo(HaveOccurred())
 		r.Client, r.APIReader = direct, direct
+		if deleteNode {
+			node := getNode(ctx, nodeName)
+			Expect(node.Annotations[annotationActiveValidationRequest]).To(Equal(vr.Name))
+			Expect(vr.Annotations).To(HaveKey(v1alpha1.ValidationProvidersAnnotation))
+			Expect(direct.Delete(ctx, &node)).To(Succeed())
+			Expect(apierrors.IsNotFound(direct.Get(ctx, client.ObjectKey{Name: nodeName}, &node))).To(BeTrue())
+		}
+
 		reconcileForIterations(ctx, r, req, 2)
 		Expect(direct.Get(ctx, key, job)).To(Succeed())
 		Expect(job.GetDeletionTimestamp()).NotTo(BeNil())
 		Expect(job.GetFinalizers()).To(ConsistOf("foregroundDeletion"))
 		Expect(direct.Get(ctx, req.NamespacedName, &vr)).To(Succeed())
 		Expect(vr.Finalizers).To(ContainElement(finalizerName))
-		checkNodeValidationState(ctx, req.Name, []string{nodeName}, v1alpha1.PhaseRunning)
-		Expect(getNode(ctx, nodeName).Spec.Unschedulable).To(BeTrue())
+		if !deleteNode {
+			checkNodeValidationState(ctx, req.Name, []string{nodeName}, v1alpha1.PhaseRunning)
+			Expect(getNode(ctx, nodeName).Spec.Unschedulable).To(BeTrue())
+		}
 
 		job.SetFinalizers(nil)
 		Expect(direct.Update(ctx, job)).To(Succeed())
 		_, err = r.Reconcile(ctx, req)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(apierrors.IsNotFound(direct.Get(ctx, req.NamespacedName, &vr))).To(BeTrue())
-		Expect(getNode(ctx, nodeName).Spec.Unschedulable).To(BeFalse())
+		Expect(apierrors.IsNotFound(direct.Get(ctx, key, job))).To(BeTrue())
+		if !deleteNode {
+			Expect(getNode(ctx, nodeName).Spec.Unschedulable).To(BeFalse())
+		}
 		for _, obj := range controls {
 			Expect(direct.Get(ctx, client.ObjectKeyFromObject(obj), obj)).To(Succeed())
 			Expect(obj.GetDeletionTimestamp()).To(BeNil())
 		}
 	},
-		Entry("first attempt", 1, false),
-		Entry("retry", 2, false),
-		Entry("test remapped after first create", 1, true),
-		Entry("provider remapped after retry", 2, true),
+		Entry("first attempt", 1, false, false),
+		Entry("all target nodes deleted after first create", 1, false, true),
+		Entry("retry", 2, false, false),
+		Entry("test remapped after first create", 1, true, false),
+		Entry("provider remapped after retry", 2, true, false),
 	)
 
 	It("does not scan providers when cancelling a request pending without a claim", func() {
@@ -426,6 +440,7 @@ var _ = Describe("ValidationRequest provider cleanup", func() {
 			spec:      v1alpha1.ValidationRequestSpec{Nodes: []v1alpha1.NodeSpec{{Name: node}}},
 		})
 		vr := reconcileUntilPhase(ctx, r, req, v1alpha1.PhasePending, maxReconcileIterations)
+		Expect(vr.Annotations).NotTo(HaveKey(v1alpha1.ValidationProvidersAnnotation))
 		r.APIReader = interceptor.NewClient(k8sClient.(client.WithWatch), interceptor.Funcs{
 			List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
 				return fmt.Errorf("unexpected list without a claim")

@@ -48,6 +48,8 @@ A failed request holds its nodes. The controller releases such a node in one of 
 
 With post-remediation validation, fault-quarantine creates this new ValidationRequest when the new fault matches `validation.ruleSets`.
 
+A ValidationRequest without the `nvsentinel.nvidia.com/validation-providers` annotation depends on the configured test and provider names. Until the request completes or cancellation finishes, keep each test mapped to its original provider. Keep each provider key and its API group, version and kind unchanged. Otherwise, the controller can miss a test resource during cancellation.
+
 If you delete a running ValidationRequest, the controller requests deletion of its test resources. It keeps the request and its node claims until the provider resources disappear. If deletion stalls, check the provider resources and their finalizers before you return the node to service.
 
 The controller removes the session entry when it finishes deletion. If this is the last entry, either condition can prevent node release.

@@ -166,10 +166,14 @@ func cancellationObjectNames(vr *v1alpha1.ValidationRequest, group *v1alpha1.Tes
 	return names
 }
 
-// cancelInitialProviders only needs discovery if the controller had already claimed a node.
-// Rebuilding group names from today's nodes can miss work when a batch member has disappeared.
+// A provider can outlive every target node after CREATE succeeds but the first status update fails.
+// Only requests without recorded providers need a surviving node claim to identify the tests.
 func (r *ValidationRequestReconciler) cancelInitialProviders(ctx context.Context,
 	vr *v1alpha1.ValidationRequest, providers map[string]schema.GroupVersionKind) (bool, error) {
+	if providers != nil {
+		return r.cancelProviderKinds(ctx, vr, providers)
+	}
+
 	for _, target := range vr.Spec.Nodes {
 		var node corev1.Node
 		if err := r.APIReader.Get(ctx, client.ObjectKey{Name: target.Name}, &node); err != nil {
@@ -181,11 +185,6 @@ func (r *ValidationRequestReconciler) cancelInitialProviders(ctx context.Context
 		}
 
 		if node.Annotations[annotationActiveValidationRequest] == vr.Name {
-			if providers != nil {
-				return r.cancelProviderKinds(ctx, vr, providers)
-			}
-
-			// Legacy requests only have the session's test names.
 			entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
 			if err != nil {
 				return false, fmt.Errorf("read validation session on node %q: %w", target.Name, err)
