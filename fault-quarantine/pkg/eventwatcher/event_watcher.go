@@ -304,6 +304,9 @@ func (w *EventWatcher) processEvent(ctx context.Context, event client.Event) err
 		return nil
 	}
 
+	ctx = coldstart.WithRecoveryPosition(ctx, w.healthEventStore, healthEventWithStatus.HealthEvent,
+		healthEventWithStatus.CreatedAt, recordUUID)
+
 	processed, err := w.processHealthEvent(ctx, &healthEventWithStatus, recordUUID, eventID)
 	if err != nil {
 		return err

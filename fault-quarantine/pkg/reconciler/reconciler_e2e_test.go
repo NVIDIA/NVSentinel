@@ -929,13 +929,19 @@ func newColdStartEventProcessor(
 	dbClient client.DatabaseClient,
 ) *eventwatcher.EventWatcher {
 	t.Helper()
+	return newTestEventProcessor(t, r, dbClient, nil)
+}
+
+func newTestEventProcessor(t *testing.T, r *Reconciler, dbClient client.DatabaseClient,
+	stream client.ChangeStreamWatcher) *eventwatcher.EventWatcher {
+	t.Helper()
 
 	ruleSetEvals, err := evaluator.InitializeRuleSetEvaluators(quarantineRuleSetMetas(r.config.TomlConfig.RuleSets),
 		r.k8sClient.NodeInformer)
 	require.NoError(t, err)
 	rulesets := r.buildRulesetsConfig()
 
-	processor := eventwatcher.NewEventWatcher(nil, dbClient, time.Minute, r)
+	processor := eventwatcher.NewEventWatcher(stream, dbClient, time.Minute, r)
 	processor.SetProcessEventCallback(
 		func(ctx context.Context, event *model.HealthEventWithStatus) (*model.Status, error) {
 			return r.ProcessEvent(ctx, event, ruleSetEvals, rulesets)
@@ -1690,6 +1696,8 @@ func TestE2E_ValidationRequestCreatedWhenComponentResetEventFullyDrained(t *test
 	t.Run("restart before confirmation", func(t *testing.T) { checkValidationHandoff(t, annotationutil.Creating) })
 	t.Run("replay original recovery", func(t *testing.T) { checkValidationHandoff(t, "original") })
 	t.Run("newer recovery covers all codes", func(t *testing.T) { checkValidationHandoff(t, "covered") })
+	t.Run("live recovery before request creation", func(t *testing.T) { checkValidationHandoff(t, "live-before") })
+	t.Run("live recovery after request creation", func(t *testing.T) { checkValidationHandoff(t, "live-after") })
 	t.Run("newer recovery covers one code", func(t *testing.T) { checkValidationHandoff(t, "partial") })
 	t.Run("new fault after partial replay", func(t *testing.T) { checkValidationHandoff(t, "refault") })
 	t.Run("earlier drain covers new tests", func(t *testing.T) { checkValidationHandoff(t, "prior-drain") })
@@ -1737,7 +1745,7 @@ func checkValidationHandoff(t *testing.T, scenario string) {
 		}),
 	}
 
-	if scenario == "prior-drain" || scenario == "late-drain" {
+	if scenario == "prior-drain" || scenario == "late-drain" || scenario == "refault" {
 		tomlConfig.RuleSets[0].Match.Any = append(tomlConfig.RuleSets[0].Match.Any,
 			config.Rule{Kind: "HealthEvent", Expression: "event.checkName == 'GpuMemoryError' && event.isFatal"})
 		tomlConfig.Validation.RuleSets = append(tomlConfig.Validation.RuleSets, config.ValidationRuleSet{
@@ -1759,7 +1767,7 @@ func checkValidationHandoff(t *testing.T, scenario string) {
 	unhealthyBSON["fullDocument"].(datastore.Event)["healthevent"].(datastore.Event)["recommendedaction"] =
 		float64(protos.RecommendedAction_COMPONENT_RESET)
 	switch scenario {
-	case "covered", "partial", "original", "refault", "missing-tests":
+	case "covered", "partial", "original", "refault", "missing-tests", "live-before", "live-after":
 		unhealthyBSON["fullDocument"].(datastore.Event)["healthevent"].(datastore.Event)["errorcode"] = []string{"X", "Y"}
 	}
 	mockWatcher.EventsChan <- &TestEvent{Data: unhealthyBSON}
@@ -1784,7 +1792,7 @@ func checkValidationHandoff(t *testing.T, scenario string) {
 		case "legacy":
 			require.NoError(t, r.validationClient.CreateValidationRequest(ctx, n, tests, session, "", ""))
 			wantRequests++
-		case "covered":
+		case "covered", "live-before":
 			// Restart between staging the Node and creating the request.
 			h := annotationutil.Handoffs{Entries: []annotationutil.Handoff{{
 				NodeUID: n.UID, Session: session, RecoveryID: eventID2, RequestName: "vr-h" + session,
@@ -1932,7 +1940,7 @@ func checkInterruptedReplay(t *testing.T, ctx context.Context, r *Reconciler, na
 	_, before := read()
 	requests := e2eTestDynamicClient.Resource(validationRequestGVR)
 	vr, err := requests.Get(ctx, before.RequestName, metav1.GetOptions{})
-	if scenario == "covered" {
+	if scenario == "covered" || scenario == "live-before" {
 		require.True(t, apierrors.IsNotFound(err))
 	} else {
 		require.NoError(t, err)
@@ -1977,6 +1985,7 @@ func checkInterruptedReplay(t *testing.T, ctx context.Context, r *Reconciler, na
 			raw := n.Annotations[common.QuarantineHealthEventAnnotationKey]
 			assert.Contains(t, raw, `"X"`)
 			assert.NotContains(t, raw, `"Y"`)
+			assert.Equal(t, annotationutil.Suspended, entry.State)
 			assert.Equal(t, annotationutil.Snapshot(raw), entry.Snapshot)
 			if scenario == "refault" {
 				return stop
@@ -1984,20 +1993,52 @@ func checkInterruptedReplay(t *testing.T, ctx context.Context, r *Reconciler, na
 		}
 		return fn(records[1:])
 	}}
-	completed, err := coldstart.Handle(ctx, coldstart.Dependencies{
-		HealthEventStore: store, EventProcessor: newColdStartEventProcessor(t, r, db),
-	})
+	if scenario == "live-before" || scenario == "live-after" {
+		// Only the second event reaches the watcher. The first is still in the
+		// store, but outside the replay window.
+		stream := testutils.NewMockChangeStreamWatcher()
+		processor := newTestEventProcessor(t, r, db, stream)
+		processor.SetHealthEventStore(store, datastore.ProviderMongoDB)
+		watchCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- processor.Start(watchCtx) }()
+		doc := records[1].RawEvent
+		doc["createdAt"] = now.Add(time.Minute) // beyond the watcher's startup cutoff
+		stream.EventsChan <- &TestEvent{Data: datastore.Event{"fullDocument": doc}}
+		require.Eventually(t, func() bool { return db.status(last) != "" }, eventuallyTimeout, statusCheckPollInterval)
+		cancel()
+		require.NoError(t, <-done)
+		require.Equal(t, string(model.UnQuarantined), db.status(last))
+	} else {
+		var completed bool
+		completed, err = coldstart.Handle(ctx, coldstart.Dependencies{
+			HealthEventStore: store, EventProcessor: newColdStartEventProcessor(t, r, db),
+		})
+		if scenario != "refault" {
+			require.NoError(t, err)
+			require.True(t, completed)
+		}
+	}
 	if partial {
 		require.Equal(t, string(model.AlreadyQuarantined), db.status(first))
 	}
 	if scenario == "refault" {
 		require.ErrorIs(t, err, stop)
+		// A different check must join X, not replace the remaining fault.
+		doc := directStoredHealthEvent(generateTestID(), name, "GpuMemoryError", false, true)
+		event, err := eventutil.ParseHealthEventFromEvent(doc)
+		require.NoError(t, err)
+		_, err = newColdStartEventProcessor(t, r, db).ProcessStoredEvent(ctx, event, doc["_id"].(string))
+		require.NoError(t, err)
 		n, _ := read()
+		raw := n.Annotations[common.QuarantineHealthEventAnnotationKey]
+		require.Contains(t, raw, "GpuMemoryError")
+		require.Contains(t, raw, `"X"`)
+		require.NotContains(t, raw, `"Y"`)
 		checkRecoveryReplay(t, ctx, r, n, first, annotationutil.Suspended)
 		return
 	}
-	require.NoError(t, err)
-	require.True(t, completed)
 	n, entry := read()
 	if scenario == "missing-tests" {
 		require.Equal(t, before, entry)

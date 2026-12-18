@@ -76,8 +76,6 @@ func (r *supersessionResolver) resolve(
 	}
 
 	coverage := newEventCoverage(candidate.HealthEvent)
-	coverage.source = &replaySource{r.store, eventPosition{createdAt, documentID}, identityFor(candidate.HealthEvent)}
-
 	resolved := false
 
 	err := r.scanNewerEvents(ctx, identityFor(candidate.HealthEvent), createdAt,
@@ -181,7 +179,6 @@ type eventEffect struct {
 }
 
 type eventCoverage struct {
-	source                *replaySource
 	checkWide             bool
 	candidateHealthy      bool
 	candidateCodeWildcard bool
@@ -213,24 +210,33 @@ func newShadow(event *protos.HealthEvent) shadow {
 
 type recoveryEffectsContextKey struct{}
 
-type replaySource struct {
+type recoveryPositionKey struct{}
+
+type recoverySource struct {
 	store    datastore.HealthEventStore
 	position eventPosition
 	identity eventIdentity
 }
 
-// RecoveryAfter compares a replay with a recovery already recorded on the Node.
-// The earlier event may have been completed in a previous batch or startup.
-func RecoveryAfter(ctx context.Context, id, previous string) (bool, error) {
-	coverage, _ := ctx.Value(recoveryEffectsContextKey{}).(*eventCoverage)
-	if coverage == nil || !coverage.candidateHealthy || coverage.source == nil || coverage.source.position.id != id {
-		return false, fmt.Errorf("no replay position for recovery %q", id)
+// WithRecoveryPosition gives live and replayed recoveries the same database
+// ordering without applying cold-start filtering to live events.
+func WithRecoveryPosition(ctx context.Context, store datastore.HealthEventStore, event *protos.HealthEvent,
+	at time.Time, id string) context.Context {
+	if !event.GetIsHealthy() || store == nil || at.IsZero() || id == "" {
+		return ctx
 	}
 
-	return coverage.source.after(ctx, previous)
+	return context.WithValue(ctx, recoveryPositionKey{}, recoverySource{store, eventPosition{at, id}, identityFor(event)})
 }
 
-func (src *replaySource) after(ctx context.Context, previous string) (bool, error) {
+// RecoveryAfter compares a recovery with the one already recorded on the Node.
+// The earlier event may have been completed in a previous batch or startup.
+func RecoveryAfter(ctx context.Context, id, previous string) (bool, error) {
+	src, ok := ctx.Value(recoveryPositionKey{}).(recoverySource)
+	if !ok || src.position.id != id {
+		return false, fmt.Errorf("no database position for recovery %q", id)
+	}
+
 	var at time.Time
 
 	read := func(batch []datastore.HealthEventWithStatus) error {

@@ -667,7 +667,7 @@ var _ = Describe("Validation release readiness check", func() {
 		expectGateReleased(nodeName)
 	})
 
-	It("releases no node of a batch when one member is quarantined before release", func() {
+	DescribeTable("batch release with a quarantined member", func(partial bool) {
 		nodeA, nodeB := "release-batch-a", "release-batch-b"
 		fixture := newReleaseFixture("release-batch", releaseFixtureOptions{}, nodeA, nodeB)
 		vr := fixture.running()
@@ -675,7 +675,17 @@ var _ = Describe("Validation release readiness check", func() {
 		Expect(vr.Status.TestGroups[0].Nodes).To(ConsistOf(nodeA, nodeB))
 		Expect(updateObjectStatusForAllTestGroups(ctx, &vr, testSuccessCondType)).To(Succeed())
 		fired := fixture.afterTestRead(0, func(ctx context.Context) error {
-			return setQuarantine(ctx, nodeB, releaseQuarantineEvent)
+			if !partial {
+				return setQuarantine(ctx, nodeB, releaseQuarantineEvent)
+			}
+			n := getNode(ctx, nodeB)
+			n.Annotations[quarantineRecord] = releaseQuarantineEvent
+			pending := annotationutil.Handoffs{Entries: []annotationutil.Handoff{{
+				NodeUID: n.UID, Session: "s", RecoveryID: "first", RequestName: "pending-b",
+				State: annotationutil.Suspended, Tests: []string{"basic"}, Snapshot: annotationutil.Snapshot(releaseQuarantineEvent),
+			}}}
+			Expect(pending.Store(n.Annotations)).To(Succeed())
+			return k8sClient.Update(ctx, &n)
 		})
 
 		vr = fixture.reconcile()
@@ -685,7 +695,10 @@ var _ = Describe("Validation release readiness check", func() {
 		expectGateRetained(nodeA)
 		expectGateRetained(nodeB)
 		checkNodeValidationState(ctx, vr.Name, []string{nodeA, nodeB}, v1alpha1.PhaseFailed)
-	})
+	},
+		Entry("releases no node of a batch when one member is quarantined before release", false),
+		Entry("retains both gates after a partial recovery", true),
+	)
 
 	It("keeps an already released node released when a later node fails its check", func() {
 		nodeA, nodeB := "release-partial-a", "release-partial-b"

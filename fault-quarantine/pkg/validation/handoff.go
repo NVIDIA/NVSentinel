@@ -43,11 +43,11 @@ func Suspend(n *corev1.Node) error {
 		return err
 	}
 
-	changed := false
+	changed, partial := false, false
 	q := n.Annotations[common.QuarantineHealthEventAnnotationKey]
 
 	for i, e := range h.Entries {
-		if e.State != a.Creating {
+		if !tracksSnapshot(e) {
 			continue
 		}
 
@@ -55,6 +55,7 @@ func Suspend(n *corev1.Node) error {
 			return fmt.Errorf("quarantine changed during %q", e.RequestName)
 		}
 
+		partial = partial || e.State == a.Suspended
 		h.Entries[i].State = a.Suspended
 		h.Entries[i].Snapshot = ""
 		changed = true
@@ -64,9 +65,17 @@ func Suspend(n *corev1.Node) error {
 		return nil
 	}
 
-	delete(n.Annotations, common.QuarantineHealthEventAnnotationKey)
+	if !partial {
+		delete(n.Annotations, common.QuarantineHealthEventAnnotationKey)
+	}
 
 	return h.Store(n.Annotations)
+}
+
+// A suspended entry keeps its snapshot only while replay is clearing part
+// of the original record. A new fault joins that remainder and ends replay.
+func tracksSnapshot(e a.Handoff) bool {
+	return e.State == a.Creating || (e.State == a.Suspended && e.Snapshot != "")
 }
 
 // ErrObsoleteRecovery stops a confirmed or superseded recovery from clearing a later fault.
@@ -114,11 +123,11 @@ func (c *ValidationClient) TrackRecovery(ctx context.Context, n *corev1.Node, id
 
 	for i := range h.Entries {
 		e := &h.Entries[i]
-		if e.State != a.Creating {
+		if !tracksSnapshot(*e) {
 			continue
 		}
 
-		if err := trackCreating(ctx, n, e, id, remaining); err != nil {
+		if err := trackRecovery(ctx, n, e, id, remaining); err != nil {
 			return err
 		}
 	}
@@ -126,7 +135,7 @@ func (c *ValidationClient) TrackRecovery(ctx context.Context, n *corev1.Node, id
 	return h.Store(n.Annotations)
 }
 
-func trackCreating(ctx context.Context, n *corev1.Node, e *a.Handoff, id, remaining string) error {
+func trackRecovery(ctx context.Context, n *corev1.Node, e *a.Handoff, id, remaining string) error {
 	if e.NodeUID != n.UID || e.Snapshot != a.Snapshot(n.Annotations[common.QuarantineHealthEventAnnotationKey]) {
 		return fmt.Errorf("quarantine changed during %q", e.RequestName)
 	}
@@ -141,12 +150,14 @@ func trackCreating(ctx context.Context, n *corev1.Node, e *a.Handoff, id, remain
 			return ErrObsoleteRecovery
 		}
 
-		if remaining == "" {
+		if remaining == "" && e.State == a.Creating {
 			e.Resumed = append(e.Resumed, id)
 		}
 	}
 
 	if remaining != "" {
+		// Only a fully recovered placeholder may bypass the quarantine check.
+		e.State = a.Suspended
 		e.Snapshot = a.Snapshot(remaining)
 	}
 

@@ -119,9 +119,8 @@ func TestRecoveryAfter(t *testing.T) {
 	current, err := parseStoredRecord(previous)
 	require.NoError(t, err)
 	check := func(at time.Time, id string, want bool) {
-		_, effects, err := newSupersessionResolver(store, now).resolve(t.Context(), current, at, id)
-		require.NoError(t, err)
-		later, err := RecoveryAfter(withRecoveryEffects(t.Context(), effects), id, "event-id")
+		ctx := WithRecoveryPosition(t.Context(), store, current.HealthEvent, at, id)
+		later, err := RecoveryAfter(ctx, id, "event-id")
 		require.NoError(t, err)
 		require.Equal(t, want, later)
 	}
@@ -131,9 +130,7 @@ func TestRecoveryAfter(t *testing.T) {
 	check(now.Add(time.Second), "a", true)
 
 	store.events = nil
-	_, effects, err := newSupersessionResolver(store, now).resolve(t.Context(), current, now, "z")
-	require.NoError(t, err)
-	ctx := withRecoveryEffects(t.Context(), effects)
+	ctx := WithRecoveryPosition(t.Context(), store, current.HealthEvent, now, "z")
 	_, err = RecoveryAfter(ctx, "z", "event-id")
 	require.ErrorContains(t, err, "cannot verify")
 	previous.RawEvent["healthevent"].(map[string]any)["nodeName"] = "node-b"

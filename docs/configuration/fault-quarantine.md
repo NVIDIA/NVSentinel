@@ -138,7 +138,9 @@ Labels use the configured `{labelPrefix}` (default `k8saas.nvidia.com/`):
 
 ### Validation Handoff
 
-With MongoDB or PostgreSQL and the built-in `ValidationRequest`, fault-quarantine records each pending request in the Node annotation `nvsentinel.nvidia.com/pending-validation-handoff`. The entry starts as `creating`. A new fault suspends the handoff until all faults recover. Fault-quarantine confirms the request and clears the recovered fault in one Node update. Lifecycle-manager checks the request identity before removing the confirmed entry. Confirmation does not mean the tests passed.
+With MongoDB or PostgreSQL and the built-in `ValidationRequest`, fault-quarantine records each pending request in the Node annotation `nvsentinel.nvidia.com/pending-validation-handoff`. The entry starts as `creating`. A new fault or partial recovery changes it to `suspended`. Remaining faults still block the default readiness check. Once all faults recover, fault-quarantine can resume the original request without changing its identity.
+
+Fault-quarantine confirms the request and clears the recovered fault in one Node update. Lifecycle-manager checks the request identity before removing the confirmed entry. Confirmation does not mean the tests passed.
 
 If a confirmed request is missing, lifecycle-manager retains the scheduling restrictions and logs the node name, request name, and expected request UID. Check the request and the Node annotation before intervening. A replacement with the same name does not prove that the original request passed.
 
@@ -146,11 +148,11 @@ Keep `{{ .SessionID }}` in the request name when customizing the template. A han
 
 For this handoff, `spec.nodes` must contain only the recovering node (`{{ .NodeName }}`). Fault-quarantine rejects other targets before recording the handoff or creating the request.
 
-The template may omit `spec.tests` or leave it empty. Fault-quarantine fills in the tests selected by the rules before creating the request. Define each selected test in lifecycle-manager's `ValidationConfiguration`.
+For custom templates, omit `spec.tests`, leave it empty, or render the tests from `.Tests`. Fault-quarantine fills in omitted or empty lists and rejects an explicit list that differs from the rule selection. A fixed list can match the original request but fail when another fault adds tests. Define each selected test in lifecycle-manager's `ValidationConfiguration`.
 
-Before confirming a handoff, fault-quarantine checks that the stored request explicitly lists the required tests, in any order. Missing, extra or different tests leave the quarantine in place for operator review. Fault-quarantine cannot verify lifecycle-manager's `defaultTests` and does not replace the request.
+Before confirming a handoff, fault-quarantine checks that the stored request explicitly lists the required tests, in any order. It cannot rely on lifecycle-manager's `defaultTests`. Missing, extra or different tests leave the quarantine in place for operator review. The validation webhook makes `spec.tests` immutable. Fault-quarantine neither replaces the request nor retries on configuration changes alone.
 
-If a new fault changes the contributing events or required tests, fault-quarantine checks for a full drain again. A full drain recorded for an earlier contributing event in the same session is sufficient. Without proof of a full drain, the node stays isolated. A later drain status update alone does not retry the handoff. A fresh matching healthy event triggers another check.
+Without an unconfirmed handoff, a missing full drain causes fault-quarantine to skip validation and proceed with normal unquarantine. If a new fault changes the contributing events or tests of an unconfirmed handoff, fault-quarantine checks the drain again. A full drain recorded for any contributing event in the session is sufficient. Otherwise the node stays isolated until a fresh matching recovery triggers another check. A drain status update alone does not retry the handoff.
 
 Manual uncordon or taint removal cancels unconfirmed handoffs for that quarantine. If a request already exists but was never registered, it stays `Pending` and does not run tests. Check the node's handoff and validation session before deleting a cancelled request. Confirmed handoffs and registered requests are not cancelled.
 
