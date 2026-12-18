@@ -131,14 +131,20 @@ def _entities(identity: EntityIdentity) -> list[platformconnector_pb2.Entity]:
     return [platformconnector_pb2.Entity(entityType=entity_type, entityValue=value) for entity_type, value in identity]
 
 
-def _names_same_gpu(identity: EntityIdentity, published: EntityIdentity) -> bool:
-    """True when no entity type has one value in identity and another in published.
+def _names_every_entity(published: EntityIdentity, identity: EntityIdentity) -> bool:
+    """True when published names every entity of identity.
 
-    A PCI address or UUID that the metadata lookup did not find, now or when
-    the fault was published, does not count as another GPU.
+    A PCI address or UUID that the metadata lookup does not find now does not
+    count as another GPU. One that it did not find when the fault was published
+    makes published name fewer entities than identity.
     """
-    published_values = dict(published)
-    return all(published_values.get(entity_type, value) == value for entity_type, value in identity)
+    return set(identity) <= set(published)
+
+
+def _names_pci_and_uuid(identity: EntityIdentity) -> bool:
+    """True when identity names the PCI address and the UUID of its GPU, as COMPONENT_RESET requires."""
+    entity_types = {entity_type for entity_type, _ in identity}
+    return "PCI" in entity_types and "GPU_UUID" in entity_types
 
 
 @dataclasses.dataclass
@@ -828,11 +834,14 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                             entry = pending_cache_updates.get(key, self.entity_cache.get(key))
                             active = entry is not None and failure_details.code in entry.active_errors
                             published = entry.error_entities.get(failure_details.code, []) if active else []
-                            # An active fault is published again when another GPU is now at this index,
-                            # so remediation acts on the GPU that is there. The events published before
-                            # stay active until the fault clears, and then all of them recover.
+                            # An active fault is published again when no event published for it names every
+                            # entity known now. Either another GPU is at this index, so remediation acts on the
+                            # GPU that is there, or the GPU's PCI address or UUID became known. A recovery that
+                            # names another GPU in this slot, such as the held recovery of a replaced GPU, clears
+                            # a fault that names only the index, so the fault must also name this GPU. The events
+                            # published before stay active until the fault clears, and then all of them recover.
                             if not active or (
-                                published and not any(_names_same_gpu(identity, before) for before in published)
+                                published and not any(_names_every_entity(before, identity) for before in published)
                             ):
                                 existing_errors = set(entry.active_errors) if entry else set()
                                 existing_errors.add(failure_details.code)
@@ -849,13 +858,14 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                                 # is known, from DCGM or the GPU metadata file, and are falling back to the RESTART_VM
                                 # action if it is not present on the event.
 
-                                # A healthy event clears a fault in fault-quarantine only when every entity that it
-                                # names belongs to the fault. To keep the entities of healthy and unhealthy events the
+                                # A healthy event clears a fault in fault-quarantine when it names every entity of
+                                # the fault. To keep the entities of healthy and unhealthy events the
                                 # same, we only send unhealthy HealthEvents for COMPONENT_RESET which include the GPU
                                 # index, PCI, and GPU_UUID, and the healthy event names the same entities.
-                                if (
-                                    recommended_action == platformconnector_pb2.COMPONENT_RESET
-                                    and not entities_impacted_supports_component_reset
+                                # A fault published again keeps RESTART_VM when it was published without them.
+                                if recommended_action == platformconnector_pb2.COMPONENT_RESET and (
+                                    not entities_impacted_supports_component_reset
+                                    or not all(_names_pci_and_uuid(before) for before in published)
                                 ):
                                     log.info(
                                         f"Overriding action from COMPONENT_RESET to RESTART_VM for {self._node_name}"
