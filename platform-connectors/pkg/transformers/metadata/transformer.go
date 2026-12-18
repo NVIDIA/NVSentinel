@@ -27,6 +27,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
@@ -80,16 +81,14 @@ func New(ctx context.Context, config *Config, clientset kubernetes.Interface) (*
 	}, nil
 }
 
-// withoutReservedLabels drops from the allowed labels the one named like the
-// event's idempotency key. That metadata field belongs to the platform
-// connector, which stamps it before the pipeline runs so the store can refuse
-// a resend; a node label of the same name must not overwrite it.
+// A node label cannot supply or replace the connector's idempotency key
+// or the publisher's target Node UID.
 func withoutReservedLabels(ctx context.Context, allowed []string) []string {
 	kept := make([]string, 0, len(allowed))
 
 	for _, label := range allowed {
-		if label == datastore.HealthEventIdempotencyKeyMetadataField {
-			slog.WarnContext(ctx, "Ignoring allowed label named like the reserved idempotency key metadata field",
+		if label == datastore.HealthEventIdempotencyKeyMetadataField || label == model.MetadataTargetNodeUID {
+			slog.WarnContext(ctx, "Ignoring allowed label named like a reserved event metadata field",
 				"label", label)
 
 			continue

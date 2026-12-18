@@ -169,6 +169,7 @@ protos-generate: vendor-proto protos-clean compile-crd-server
 		--go_out=pkg/protos/ --go_opt=paths=source_relative \
 		--go-grpc_out=pkg/protos/ --go-grpc_opt=paths=source_relative \
 		protobufs/health_event.proto \
+		protobufs/node_health_publisher.proto \
 		protobufs/external_remediation.proto \
 		protobufs/maintenance_request.proto
 

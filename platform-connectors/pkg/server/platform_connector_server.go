@@ -36,9 +36,11 @@ import (
 
 	"github.com/nvidia/nvsentinel/commons/pkg/healthpub"
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/connectors"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/pipeline"
+	"github.com/nvidia/nvsentinel/platform-connectors/pkg/ringbuffer"
 )
 
 // Outcomes of one request, the label of requestDuration.
@@ -102,12 +104,14 @@ func init() {
 // PlatformConnectorServer serves the PlatformConnector gRPC service for both
 // roles of the binary. A batch is validated, run through the pipeline and
 // handed to the connectors, whose result is the reply. The node-local DaemonSet
-// wires a set of ring buffers, so the reply is immediate and the connectors
-// process the batch later with their own retries; the deployment platform
+// wires a set of ring buffers, so the reply follows admission and the connectors
+// process ordinary batches later with their own retries. UID-bound reports
+// wait for the NodeHealth worker; the deployment platform
 // connector wires the connectors themselves, so the reply waits for the
 // datastore write.
 type PlatformConnectorServer struct {
 	pb.UnimplementedPlatformConnectorServer
+	pb.UnimplementedNodeHealthPublisherServer
 	Pipeline  *pipeline.Pipeline
 	Connector connectors.Connector
 	// BeforeDedup, if set, gets its own batch: each event with the changes of
@@ -115,6 +119,8 @@ type PlatformConnectorServer struct {
 	// Kubernetes store connector, or its ring buffer. The reply waits for it
 	// and for Connector. Without it, the pipeline copies no event.
 	BeforeDedup connectors.Connector
+	// Limits is empty except on a DaemonSet in Kubernetes mode.
+	Limits ringbuffer.Limits
 }
 
 // ApplyEventDefaultsAndValidate fills per-event defaults in place and rejects
@@ -144,9 +150,31 @@ func ApplyEventDefaultsAndValidate(events []*pb.HealthEvent) error {
 				"recommendedAction is CUSTOM but customRecommendedAction is empty (node=%s, agent=%s)",
 				event.NodeName, event.Agent)
 		}
+
+		if err := model.ValidateEscalationActions(event); err != nil {
+			return status.Errorf(codes.InvalidArgument, "%v (node=%s, agent=%s)", err, event.NodeName, event.Agent)
+		}
 	}
 
 	return nil
+}
+
+// PublishNodeHealthV1 accepts only a UID-bound report. The separate RPC
+// prevents a legacy server from applying a report by node name alone.
+func (p *PlatformConnectorServer) PublishNodeHealthV1(ctx context.Context, he *pb.HealthEvents) (*empty.Empty, error) {
+	if p.BeforeDedup == nil {
+		return nil, status.Error(codes.FailedPrecondition, "NodeHealth storage is disabled")
+	}
+
+	if len(he.GetEvents()) != 1 {
+		return nil, status.Error(codes.InvalidArgument, "expected one event with a target Node UID")
+	}
+
+	if _, marked := he.GetEvents()[0].GetMetadata()[model.MetadataTargetNodeUID]; !marked {
+		return nil, status.Error(codes.InvalidArgument, "expected one event with a target Node UID")
+	}
+
+	return p.HealthEventOccurredV1(ctx, he)
 }
 
 // HealthEventOccurredV1 receives one batch of health events and answers once
@@ -188,7 +216,26 @@ func (p *PlatformConnectorServer) handle(ctx context.Context, he *pb.HealthEvent
 		return outcomeRejected, err
 	}
 
-	beforeDedup := p.runPipeline(ctx, he)
+	intents, err := p.nodeHealthIntents(he.GetEvents())
+	if err != nil {
+		return outcomeRejected, err
+	}
+
+	ctx, err = p.Limits.Reserve(ctx)
+	if err != nil {
+		return outcomeFailed, batchFailure(ctx, err, eventCount)
+	}
+
+	beforeDedup, err := p.transform(ctx, he)
+	if err == nil && len(intents) != 0 {
+		beforeDedup, err = checkNodeHealthIntents(intents, he, beforeDedup)
+	}
+
+	if err != nil {
+		p.Limits.Release()
+
+		return outcomeFailed, batchFailure(ctx, err, eventCount)
+	}
 
 	// Counted after the pipeline so processing_strategy reflects the final stored
 	// value: a transformer can move an event to STORE_ONLY, and the label should name
@@ -211,24 +258,115 @@ func (p *PlatformConnectorServer) handle(ctx context.Context, he *pb.HealthEvent
 	return outcomeOK, nil
 }
 
-// runPipeline runs the batch through the pipeline and returns the batch for
-// BeforeDedup. Without a pipeline, that batch is he. Without BeforeDedup, the
-// pipeline copies no event and runPipeline returns nil.
-func (p *PlatformConnectorServer) runPipeline(ctx context.Context, he *pb.HealthEvents) *pb.HealthEvents {
+// Keep a snapshot because the pipeline changes events in place. A UID-bound
+// confirmation must reflect the requested fault or recovery on the same Node.
+type nodeHealthIntent struct {
+	index             int
+	node, uid         string
+	healthy, required bool
+}
+
+func affectsNodeHealth(event *pb.HealthEvent) bool {
+	return event.GetIsHealthy() || event.GetIsFatal() || event.GetQuarantineOverrides().GetForce()
+}
+
+func (intent nodeHealthIntent) matches(event *pb.HealthEvent) bool {
+	return event.GetNodeName() == intent.node && event.GetMetadata()[model.MetadataTargetNodeUID] == intent.uid &&
+		event.GetIsHealthy() == intent.healthy
+}
+
+// Validate the original request before taking queue slots. A transformer can later
+// exclude an eligible report, but that failure must remain retryable.
+func (p *PlatformConnectorServer) nodeHealthIntents(events []*pb.HealthEvent) ([]nodeHealthIntent, error) {
+	if p.BeforeDedup == nil {
+		return nil, nil
+	}
+
+	var intents []nodeHealthIntent
+
+	for i, event := range events {
+		uid, guarded := event.GetMetadata()[model.MetadataTargetNodeUID]
+		if !guarded {
+			continue
+		}
+
+		if uid == "" || event.GetProcessingStrategy() != pb.ProcessingStrategy_EXECUTE_REMEDIATION {
+			return nil, status.Error(codes.InvalidArgument, "expected a target Node UID and EXECUTE_REMEDIATION")
+		}
+
+		intents = append(intents, nodeHealthIntent{
+			index: i, node: event.GetNodeName(), uid: uid,
+			healthy: event.GetIsHealthy(), required: affectsNodeHealth(event),
+		})
+	}
+
+	return intents, nil
+}
+
+func checkNodeHealthIntents(intents []nodeHealthIntent, outgoing, stored *pb.HealthEvents) (*pb.HealthEvents, error) {
+	var filtered []*pb.HealthEvent
+
+	start := 0
+
+	for _, intent := range intents {
+		event, write := outgoing.Events[intent.index], stored.Events[intent.index]
+		if !intent.matches(event) || !intent.matches(write) ||
+			write.GetProcessingStrategy() != pb.ProcessingStrategy_EXECUTE_REMEDIATION {
+			return nil, errors.New("pipeline changed the target, direction or eligibility of a UID-bound report")
+		}
+
+		if affectsNodeHealth(write) {
+			continue
+		}
+
+		if intent.required || affectsNodeHealth(event) {
+			return nil, errors.New("pipeline excluded a requested NodeHealth write")
+		}
+
+		// A report that stayed informational has no NodeHealth write. Keep the
+		// original guarded Event and send an empty batch if needed so the store
+		// queue still releases its reservation. The two batches can alias.
+		filtered = append(filtered, stored.Events[start:intent.index]...)
+		start = intent.index + 1
+	}
+
+	if start == 0 {
+		return stored, nil
+	}
+
+	return &pb.HealthEvents{Version: stored.Version, Events: append(filtered, stored.Events[start:]...)}, nil
+}
+
+// transform returns a separate batch for the NodeHealth connector when the
+// pipeline has a Deduplicator. Otherwise that connector gets the same events.
+func (p *PlatformConnectorServer) transform(ctx context.Context, he *pb.HealthEvents) (*pb.HealthEvents, error) {
 	if p.Pipeline == nil {
-		return he
+		if len(p.Limits) > 0 {
+			return he, ctx.Err()
+		}
+
+		return he, nil
 	}
 
 	if p.BeforeDedup == nil {
 		p.Pipeline.ProcessBatch(ctx, he.GetEvents())
 
-		return nil
+		return nil, nil
+	}
+
+	if len(p.Limits) > 0 {
+		events, err := p.Pipeline.ProcessQueuedBatch(ctx, he.GetEvents())
+		if err != nil {
+			return nil, err
+		}
+
+		return &pb.HealthEvents{Version: he.GetVersion(), Events: events}, nil
 	}
 
 	return &pb.HealthEvents{
 		Version: he.GetVersion(),
 		Events:  p.Pipeline.ProcessBatchAndKeepBeforeDedup(ctx, he.GetEvents()),
-	}
+	}, nil
 }
 
 // dispatch hands he to Connector and beforeDedup to BeforeDedup at the same

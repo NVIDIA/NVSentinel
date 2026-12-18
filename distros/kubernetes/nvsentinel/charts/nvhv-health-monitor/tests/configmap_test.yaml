@@ -21,21 +21,182 @@ set:
   global.dcgm.service.endpoint: nvidia-dcgm.gpu-operator.svc
   global.dcgm.service.port: 5555
 tests:
-  - it: renders no NVHV config while NVHV has a hostengine
-    asserts:
-      - hasDocuments:
-          count: 0
-
-  - it: disables NVHV's DCGM checks when it has no hostengine
+  - it: disables continuous DCGM metrics and ignores unused DCGM policy by default
     set:
-      global.dcgm.mode: embedded-mode
+      dcgm.suppressedErrorCodes: not-a-list
+      dcgm.actionOverrides:
+        DCGM_FR_NVLINK_DOWN: UNKNOWN
     asserts:
       - hasDocuments:
           count: 1
       - equal:
           path: data["config.yaml"]
           value: |
+            collection_timeout_seconds: 60
             disabled_checks:
               - gpu_average_power_draw
               - gpu_performance_state
               - nvlink_fabric
+      - notExists:
+          path: data["dcgm-config.yaml"]
+
+  - it: enables experimental DCGM health checks, disables ib_port_state, and renders dcgm-config.yaml when dcgm.enabled is true
+    set:
+      dcgm.enabled: true
+      pollInterval: 30s
+      dcgm.actionOverrides:
+        DCGM_FR_NVLINK_ERROR_CRITICAL: NONE
+        "DCGM_FR_CORRUPT_INFOROM:WARN": COMPONENT_RESET
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: data["config.yaml"]
+          value: |
+            collection_timeout_seconds: 60
+            disabled_checks:
+              - gpu_average_power_draw
+              - gpu_performance_state
+              - nvlink_fabric
+              - ib_port_state
+            dcgm_health:
+              update_interval_seconds: 30
+              max_keep_age_seconds: 300
+            experimental:
+              enabled: true
+      - equal:
+          path: data["dcgm-config.yaml"]
+          value: |
+            actionOverrides:
+              DCGM_FR_CORRUPT_INFOROM:WARN: COMPONENT_RESET
+              DCGM_FR_NVLINK_ERROR_CRITICAL: NONE
+            suppressedErrorCodes:
+            - DCGM_FR_CLOCK_THROTTLE_POWER
+            - DCGM_FR_CLOCKS_EVENT_POWER
+            - DCGM_FR_CLOCK_THROTTLE_THERMAL
+            - DCGM_FR_CLOCKS_EVENT_THERMAL
+            - DCGM_FR_NVLINK_EFFECTIVE_BER_THRESHOLD
+            - DCGM_FR_NVLINK_SYMBOL_BER_THRESHOLD
+
+  - it: accepts an empty suppression list and distinct WARN and FAIL overrides for one code
+    set:
+      dcgm.enabled: true
+      dcgm.suppressedErrorCodes: []
+      dcgm.actionOverrides:
+        "DCGM_FR_NVLINK_DOWN:warn": NONE
+        "DCGM_FR_NVLINK_DOWN:FAIL": COMPONENT_RESET
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: data["dcgm-config.yaml"]
+          value: |
+            actionOverrides:
+              DCGM_FR_NVLINK_DOWN:FAIL: COMPONENT_RESET
+              DCGM_FR_NVLINK_DOWN:warn: NONE
+            suppressedErrorCodes: []
+
+  - it: converts compound pollInterval to seconds for dcgm_health.update_interval_seconds
+    set:
+      dcgm.enabled: true
+      pollInterval: 1m30s
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "update_interval_seconds: 90"
+
+  - it: rejects sub-second pollInterval when dcgm.enabled is true
+    set:
+      dcgm.enabled: true
+      pollInterval: 500ms
+    asserts:
+      - failedTemplate:
+          errorPattern: must be a positive whole-second duration
+
+  - it: rejects zero pollInterval when dcgm.enabled is true
+    set:
+      dcgm.enabled: true
+      pollInterval: 0
+    asserts:
+      - failedTemplate:
+          errorPattern: must be a positive whole-second duration
+
+  - it: rejects a zero duration even when it has a valid unit
+    set:
+      dcgm.enabled: true
+      pollInterval: 0s
+    asserts:
+      - failedTemplate:
+          errorPattern: must be greater than 0s
+
+  - it: rejects invalid dcgm.suppressedErrorCodes entries
+    set:
+      dcgm.enabled: true
+      dcgm.suppressedErrorCodes:
+        - DCGM_FR_NVLINK_DOWN:WRN
+    asserts:
+      - failedTemplate:
+          errorPattern: suppressedErrorCodes entry .* is invalid
+
+  - it: rejects invalid dcgm.actionOverrides keys
+    set:
+      dcgm.enabled: true
+      dcgm.actionOverrides:
+        NVLINK_DOWN: NONE
+    asserts:
+      - failedTemplate:
+          errorPattern: actionOverrides key "NVLINK_DOWN" is invalid
+
+  - it: rejects invalid dcgm.actionOverrides actions
+    set:
+      dcgm.enabled: true
+      dcgm.actionOverrides:
+        DCGM_FR_NVLINK_DOWN: UNKNOWN
+    asserts:
+      - failedTemplate:
+          errorPattern: actionOverrides action "UNKNOWN" for key "DCGM_FR_NVLINK_DOWN" is invalid
+
+  - it: rejects duplicate canonical alias keys in dcgm.actionOverrides
+    set:
+      dcgm.enabled: true
+      dcgm.actionOverrides:
+        DCGM_FR_CLOCK_THROTTLE_POWER: NONE
+        "DCGM_FR_CLOCKS_EVENT_POWER:fail": CONTACT_SUPPORT
+    asserts:
+      - failedTemplate:
+          errorPattern: actionOverrides has duplicate entries targeting DCGM_FR_CLOCKS_EVENT_POWER:FAIL
+
+  - it: accepts severity-scoped WARN and FAIL entries in dcgm.suppressedErrorCodes
+    set:
+      dcgm.enabled: true
+      dcgm.suppressedErrorCodes:
+        - "DCGM_FR_NVLINK_ERROR_CRITICAL:WARN"
+        - "DCGM_FR_PCI_REPLAY_RATE:fail"
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: data["dcgm-config.yaml"]
+          value: |
+            actionOverrides: {}
+            suppressedErrorCodes:
+            - DCGM_FR_NVLINK_ERROR_CRITICAL:WARN
+            - DCGM_FR_PCI_REPLAY_RATE:fail
+
+  - it: rejects non-list dcgm.suppressedErrorCodes when dcgm.enabled is true
+    set:
+      dcgm.enabled: true
+      dcgm.suppressedErrorCodes:
+        code: DCGM_FR_NVLINK_DOWN
+    asserts:
+      - failedTemplate:
+          errorPattern: suppressedErrorCodes must be a list
+
+  - it: rejects non-map dcgm.actionOverrides when dcgm.enabled is true
+    set:
+      dcgm.enabled: true
+      dcgm.actionOverrides:
+        - DCGM_FR_NVLINK_DOWN
+    asserts:
+      - failedTemplate:
+          errorPattern: actionOverrides must be a map

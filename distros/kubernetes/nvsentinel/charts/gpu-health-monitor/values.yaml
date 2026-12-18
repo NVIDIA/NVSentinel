@@ -146,8 +146,21 @@ uptimeLimit:
   # With --set, use --set-json for a value with a fraction.
   staggerHours: 0
 
-# DCGM health check incident suppression
+# DCGM passive health watch configuration
 dcgmHealthCheck:
+  # Enable passive DCGM health watches (PCIe, NVLink, Memory, InfoROM, Thermal,
+  # Power, Driver, NVSwitch, IMEX). True by default; must be a YAML boolean.
+  # When true, imexMonitoringEnabled, nvswitchStoreOnly, suppressedErrorCodes,
+  # and minConsecutivePolls apply as configured. Set to false to disable all
+  # passive DCGM health watches (for example while running nvhv-health-monitor
+  # DCGM checks in operator-service mode) while keeping DCGM field watches
+  # (GpuThermalMarginWatch, GpuPowerBrakeWatch, GpuUptimeLimitWatch) and DCGM
+  # connectivity monitoring running. The probe watchdog (GpuDcgmUnresponsive)
+  # still wraps every remaining DCGM connect, initialization, poll, and mid-loop
+  # cleanup call; however, because disabled passive watches skip synchronous
+  # NVML watch checks, a steady-state driver hang in embedded-mode triggers
+  # GpuDcgmUnresponsive only when a remaining DCGM call blocks.
+  healthWatchesEnabled: true
   # Enable DCGM IMEX health monitoring. Off by default because DRA can remove
   # IMEX when idle; the monitor filters IMEX incidents from older hostengines.
   imexMonitoringEnabled: false

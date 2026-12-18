@@ -82,8 +82,13 @@ func (d *Deduplicator) Transform(ctx context.Context, event *pb.HealthEvent) err
 		return nil
 	}
 
+	tracker := d.tracker
+	if batch, ok := pipeline.PendingDedup(ctx, d, d.beginBatch).(*queuedDedup); ok {
+		tracker = batch.forEvent(event)
+	}
+
 	if event.GetIsHealthy() {
-		clearedUnhealthy := d.tracker.clearUnhealthyCounterpart(event)
+		clearedUnhealthy := tracker.clearUnhealthyCounterpart(event)
 		if clearedUnhealthy {
 			slog.InfoContext(ctx, "Healthy event cleared unhealthy dedup counterpart",
 				"node", event.GetNodeName(),
@@ -94,7 +99,7 @@ func (d *Deduplicator) Transform(ctx context.Context, event *pb.HealthEvent) err
 		return nil
 	}
 
-	if d.tracker.checkAndMark(event) {
+	if tracker.checkAndMark(event) {
 		dedupStoreAndAnalyseCounter.WithLabelValues(
 			event.GetCheckName(),
 			errCodeLabel(event),

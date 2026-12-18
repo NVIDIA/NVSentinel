@@ -110,7 +110,7 @@ func (m *MockK8sClient) CreateMaintenanceResource(ctx context.Context, healthEve
 }
 
 // RequestName returns the name that the shipped templates render.
-func (m *MockK8sClient) RequestName(_ context.Context, healthEvent *protos.HealthEvent, healthEventID string,
+func (m *MockK8sClient) RequestName(_ context.Context, _ string, healthEvent *protos.HealthEvent, healthEventID string,
 	_ *common.EquivalenceGroupConfig) (string, error) {
 	return "maintenance-" + healthEvent.GetNodeName() + "-" + healthEventID, nil
 }

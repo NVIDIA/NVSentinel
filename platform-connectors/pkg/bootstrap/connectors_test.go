@@ -96,6 +96,7 @@ func TestBuildConnectors_QueuedAndDirect(t *testing.T) {
 	queued, err := BuildConnectors(ctx, raw, k8sSettings, Options{KubeconfigPath: stubKubeconfig(t)}, ConnectorOptions{Queued: true})
 	require.NoError(t, err)
 	require.Len(t, queued.Set, 2)
+	require.Empty(t, queued.limits, "no Kubernetes store")
 	require.Nil(t, queued.Store, "no store enabled")
 
 	for _, member := range queued.Set {
@@ -247,6 +248,11 @@ func TestBuildConnectors_KubernetesStore_QueuedAndDirect(t *testing.T) {
 
 			require.Empty(t, built.Set)
 			require.IsType(t, tt.beforeDedup, built.BeforeDedup)
+			if tt.mode.Queued {
+				require.Len(t, built.limits, 1)
+			} else {
+				require.Empty(t, built.limits)
+			}
 		})
 	}
 }
