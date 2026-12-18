@@ -352,51 +352,6 @@ func remediated(e Event) Event {
 	return e
 }
 
-// boolCondition is a condition on a boolean field in the form that the health-events-analyzer celquery package
-// compiles: false also matches a missing field, as the writers omit a false value in PostgreSQL.
-type boolCondition struct {
-	mongo string
-	sql   string
-	value bool
-	// column reads a boolean column instead of a text key of the document.
-	column bool
-}
-
-// IsHealthy is e.isHealthy == value.
-func IsHealthy(value bool) query.Condition {
-	return boolCondition{
-		mongo: "healthevent.ishealthy", sql: "document->'healthevent'->>'isHealthy'", value: value,
-	}
-}
-
-// IsFatal is e.isFatal == value.
-func IsFatal(value bool) query.Condition {
-	return boolCondition{mongo: "healthevent.isfatal", sql: "document->'healthevent'->>'isFatal'", value: value}
-}
-
-// Remediated is e.status.faultRemediated == value.
-func Remediated(value bool) query.Condition {
-	return boolCondition{
-		mongo: "healtheventstatus.faultremediated.value", sql: "fault_remediated", value: value, column: true,
-	}
-}
-
-func (c boolCondition) ToMongo() map[string]any {
-	if c.value {
-		return map[string]any{c.mongo: true}
-	}
-
-	return map[string]any{c.mongo: map[string]any{"$in": []any{false, nil}}}
-}
-
-func (c boolCondition) ToSQL(paramNum int) (string, []any, int) {
-	if c.column {
-		return fmt.Sprintf("COALESCE(%s, false) = $%d", c.sql, paramNum), []any{c.value}, paramNum + 1
-	}
-
-	return fmt.Sprintf("COALESCE(%s, 'false') = $%d", c.sql, paramNum), []any{fmt.Sprint(c.value)}, paramNum + 1
-}
-
 // testCondition is a condition in the form that the health-events-analyzer celquery package compiles.
 type testCondition struct {
 	mongo map[string]any
@@ -408,6 +363,34 @@ func (c testCondition) ToMongo() map[string]any { return c.mongo }
 
 func (c testCondition) ToSQL(paramNum int) (string, []any, int) {
 	return fmt.Sprintf(c.sql, paramNum), []any{c.value}, paramNum + 1
+}
+
+// boolField is field == value on a boolean that the writers omit when it is false, so false also matches a
+// missing field.
+func boolField(mongo, sql string, value bool, sqlValue any) query.Condition {
+	var match any = value
+	if !value {
+		match = map[string]any{"$in": []any{false, nil}}
+	}
+
+	return testCondition{mongo: map[string]any{mongo: match}, sql: sql + " = $%d", value: sqlValue}
+}
+
+// IsHealthy is e.isHealthy == value.
+func IsHealthy(value bool) query.Condition {
+	return boolField("healthevent.ishealthy", "COALESCE(document->'healthevent'->>'isHealthy', 'false')",
+		value, fmt.Sprint(value))
+}
+
+// IsFatal is e.isFatal == value.
+func IsFatal(value bool) query.Condition {
+	return boolField("healthevent.isfatal", "COALESCE(document->'healthevent'->>'isFatal', 'false')",
+		value, fmt.Sprint(value))
+}
+
+// Remediated is e.status.faultRemediated == value.
+func Remediated(value bool) query.Condition {
+	return boolField("healtheventstatus.faultremediated.value", "COALESCE(fault_remediated, false)", value, value)
 }
 
 // ErrorCode0 is e.errorCode[0] == code.
