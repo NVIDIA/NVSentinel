@@ -21,13 +21,15 @@ db = db.getSiblingDB('$MONGODB_DATABASE_NAME');
   }
 });
 
-// createIndex if missing; collMod if expireAfterSeconds changed
-function ensureTTL(collName, field) {
+// createIndex if missing; collMod if expireAfterSeconds changed.
+// multiple scales the expiry, up to the largest expireAfterSeconds that MongoDB accepts.
+function ensureTTL(collName, field, multiple) {
   var raw = '$MONGODB_COLLECTION_EXPIRY_SECONDS';
   var secs = Number(raw);
   if (raw === '' || !Number.isInteger(secs) || secs < 0) {
     throw new Error('MONGODB_COLLECTION_EXPIRY_SECONDS must be a non-negative integer, got ' + JSON.stringify(raw));
   }
+  secs = Math.min(secs * (multiple || 1), 2147483647);
   var key = {};
   key[field] = 1;
   var existing = db.getCollection(collName).getIndexes().find(function(idx) {
@@ -49,7 +51,20 @@ function ensureTTL(collName, field) {
     print('TTL index ' + collName + '.' + field + ' already ' + secs);
   }
 }
+{{- if dig "faultQuarantine" "enabled" false .Values.global }}
+// The fault-quarantine pod removes expired health events and keeps the events of active work.
+// The TTL index cannot make that distinction. It stays at four times the expiry, so events
+// still expire when no fault-quarantine pod runs the cleanup.
+ensureTTL('$MONGODB_COLLECTION_NAME', 'createdAt', 4);
+// The cleanup looks up the event that ended a node's quarantine.
+db.$MONGODB_COLLECTION_NAME.createIndex({
+  'healthevent.nodename': 1,
+  'healtheventstatus.nodequarantined': 1,
+  'createdAt': 1
+});
+{{- else }}
 ensureTTL('$MONGODB_COLLECTION_NAME', 'createdAt');
+{{- end }}
 ensureTTL('$MONGODB_MAINTENANCE_EVENT_COLLECTION_NAME', 'actualEndTime');
 db.$MONGODB_COLLECTION_NAME.createIndex({ 'createdAt': 1, '_id': 1 });
 // Derived state and recovery history lookups, scoped to one rule and node.
