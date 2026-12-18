@@ -438,6 +438,50 @@ class TestProcessorInventory(unittest.TestCase):
         self.assertEqual(self._thermal_events(self.sent[-1]), failed)
         self.assertFalse(self._thermal_held())
 
+    def _thermal_events_since(self, sends: int) -> list[tuple[bool, Any]]:
+        return [event for batch in self.sent[sends:] for event in self._thermal_events(batch)]
+
+    def test_held_recovery_after_a_restart_waits_for_a_poll_that_reports_the_gpu_at_its_index(self) -> None:
+        """The fault cache starts empty after a restart, so the monitor no longer knows B's index-only fault.
+        A's recovery waits until the watch reports B, so B's state goes out first in the same send."""
+        b_fault, b_healthy, a_recovery = (False, self.B0.entities()), (True, self.B0.entities()), (True, A0.entities())
+        for name, polls, want in (
+            ("B still failing", [({0, 1}, {0})], [b_fault, a_recovery]),
+            ("B healthy", [({0, 1}, set())], [b_healthy, a_recovery]),
+            ("B healthy in an earlier poll", [({0}, set()), ({1}, set())], [b_healthy, a_recovery]),
+        ):
+            with self.subTest(name):
+                self.sent.clear()
+                self._moved_gpu_with_index_only_fault_at_its_old_index()
+                self.assertTrue(self._thermal_held())
+
+                processor = self._processor([self.B0, self.MOVED_A])
+                sends = len(self.sent)
+                processor.health_event_occurred(self._thermal_poll({1}), [0, 1])
+                self.assertEqual(self._thermal_events_since(sends), [])
+                self.assertTrue(self._thermal_held())
+
+                sends = len(self.sent)
+                for evaluated, failing in polls:
+                    processor.health_event_occurred(self._thermal_poll(evaluated, frozenset(failing)), [0, 1])
+                self.assertEqual(self._thermal_events_since(sends), want)
+                self.assertFalse(self._thermal_held())
+
+    def test_held_recovery_for_an_index_that_no_gpu_has_goes_out(self) -> None:
+        """B is gone and no GPU is at index 0, so no current fault can be cleared there."""
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                self.sent.clear()
+                processor = self._moved_gpu_with_index_only_fault_at_its_old_index()
+                self.assertTrue(self._thermal_held())
+
+                if restart:
+                    processor = self._processor([self.MOVED_A])
+                sends = len(self.sent)
+                processor.health_event_occurred(self._thermal_poll({1}), [1])
+                self.assertEqual(self._thermal_events_since(sends), [(True, A0.entities())])
+                self.assertFalse(self._thermal_held())
+
     def test_recovery_waits_until_its_check_reports_the_gpu(self) -> None:
         device_inventory.save(self.inventory_path, {A0.uuid: A0})
         new_gpu = GpuRecord(uuid="GPU-cccc", index="0", pci="0000:17:00.0")
