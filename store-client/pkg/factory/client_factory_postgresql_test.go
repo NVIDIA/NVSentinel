@@ -17,6 +17,7 @@ package factory
 import (
 	"context"
 	"database/sql"
+	"net"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -152,6 +153,42 @@ func TestCreatePostgreSQLDatabaseClient_PauseLongerThanTheTimeLeft_PingsOnceMore
 		require.NoError(t, c.Close(t.Context()))
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
+}
+
+// TestCreatePostgreSQLDatabaseClient_ServerTakesTheConnectionAndSaysNothing_FailsAtThePingTimeout
+// checks that a server that takes the connection and then never answers does
+// not hold the start past the ping timeout. The driver follows the context
+// only while it dials, so the ping itself would wait for as long as the server
+// keeps the connection open.
+func TestCreatePostgreSQLDatabaseClient_ServerTakesTheConnectionAndSaysNothing_FailsAtThePingTimeout(t *testing.T) {
+	// A listener that never accepts still completes the TCP handshake.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	t.Cleanup(func() { listener.Close() })
+
+	_, port, err := net.SplitHostPort(listener.Addr().String())
+	require.NoError(t, err)
+
+	t.Setenv("DATASTORE_PORT", port)
+	t.Setenv("DATASTORE_SSLMODE", "disable")
+
+	f := newPostgreSQLFactory(t, "1", "2")
+	result := make(chan error, 1)
+
+	go func() {
+		_, err := f.createPostgreSQLDatabaseClient(t.Context(), func(uri string) (*sql.DB, error) {
+			return sql.Open("postgres", uri)
+		})
+		result <- err
+	}()
+
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the start still waits 10 s after a ping timeout of 2 s")
+	}
 }
 
 // TestCreatePostgreSQLDatabaseClient_ContextEndsWhileWaiting_StopsAtOnce checks

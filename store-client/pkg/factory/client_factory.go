@@ -173,7 +173,7 @@ func pingUntilConnected(ctx context.Context, db *sql.DB, timeouts config.Timeout
 	defer cancel()
 
 	for attempt := 1; ; attempt++ {
-		err := db.PingContext(pingCtx)
+		err := pingWithin(pingCtx, db)
 		if err == nil {
 			if attempt > 1 {
 				slog.InfoContext(ctx, "Connected to PostgreSQL after retrying", "attempts", attempt)
@@ -201,6 +201,23 @@ func pingUntilConnected(ctx context.Context, db *sql.DB, timeouts config.Timeout
 			return fmt.Errorf("stopped waiting for PostgreSQL after %d attempts: %w", attempt, errors.Join(err, ctx.Err()))
 		case <-timer.C:
 		}
+	}
+}
+
+// pingWithin pings PostgreSQL and stops waiting for the answer when ctx ends.
+// lib/pq follows ctx only while it dials. A server that takes the connection
+// and then says nothing would otherwise hold the ping, and the start with it,
+// for as long as it keeps the connection open.
+func pingWithin(ctx context.Context, db *sql.DB) error {
+	answer := make(chan error, 1)
+
+	go func() { answer <- db.PingContext(ctx) }()
+
+	select {
+	case err := <-answer:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
