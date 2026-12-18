@@ -2,6 +2,10 @@
 
 Status: Proposed (tracking issue [#2698](https://github.com/NVIDIA/NVSentinel/issues/2698)). Supersedes in part [ADR-079](079-device-neutral-recovery.md): the rules that fault-quarantine and the node-condition sink of platform-connectors use to match a healthy event to a fault.
 
+## Context
+
+ADR-079 clears a fault only when every entity of the healthy event belongs to the fault. Monitors send extra entities in normal operation (the first four rows of the table in [Decision](#decision)), and the node stays cordoned until a reboot or manual uncordon ([#2698](https://github.com/NVIDIA/NVSentinel/issues/2698)).
+
 ## Decision
 
 In database mode, a healthy event with entities clears a stored fault when it names every entity of that fault. Extra entities in the event do not matter. fault-quarantine applies the rule live and in the cold-start replay. In both datastore modes, platform-connectors applies it to node-condition messages: a healthy event removes a message when it names every entity in the message, within the existing error-code scoping ([#2779](https://github.com/NVIDIA/NVSentinel/issues/2779)). A healthy event with no entities still clears every fault of its check in the datastore; when it supplies error codes, the datastore fault matchers clear only faults with those codes, while the node-condition sink clears the whole condition.
@@ -18,15 +22,12 @@ This is the same set rule as Kubernetes mode ([ADR-067](067-nodehealth-remediati
 | `GPU:0, PCI:p, GPU_UUID:A` | `PCI:p, GPU_UUID:A` (fewer entities) | partly clears | stays |
 | `GPU:0, GPU:1` | `GPU:0` | clears `GPU:0` | stays |
 
-## Context
-
-ADR-079 clears a fault only when every entity of the healthy event belongs to the fault. Monitors send extra entities in normal operation (the first four rows), and the node stays cordoned until a reboot or manual uncordon ([#2698](https://github.com/NVIDIA/NVSentinel/issues/2698)).
-
 ## Implementation
 
 - `entityMatches` (`healthEventsAnnotation`) matches a stored key when the healthy event names the key's entity and every entity of its fault (`faultEntitiesOf`).
 - `entitiesMatchMessage` (platform-connectors) matches the identity kept in the message text, including shortened tokens such as `GPU_UUID:GPU-8614...`. An entry cut at the message length limit, which has lost its Recommended Action and possibly entities, keeps the earlier rule: it must contain every entity of the healthy event. A message with no entities is not removed by a healthy event with entities.
 - The cold-start replay uses the same rule. Known limitation: cold start does not re-derive how per-device faults replaced a stored multi-device fault, so after a restart such a fault can stay until its own recovery; no current monitor publishes multi-device faults.
+- gpu-health-monitor publishes an active fault again when no event published for it names every entity it knows now. Otherwise a fault published as `GPU:0`, before the GPU's PCI address and UUID were known, would be cleared by the held recovery of the GPU that it replaced (ADR-079). The new event goes out in the same batch, before that recovery, and keeps the `RESTART_VM` of the first event; the node stays cordoned until the new GPU recovers.
 
 ## Rationale
 
@@ -53,9 +54,21 @@ ADR-079 clears a fault only when every entity of the healthy event belongs to th
 
 ## Alternatives Considered
 
-- **Keep the ADR-079 rule:** rejected, nodes stay cordoned.
-- **Remove every key a healthy event names (before #2607):** rejected, a recovery for another device at the same index releases a faulty one.
-- **Also apply `detailEntities`:** rejected for now, it lets a smaller healthy event clear a fault.
+### Keep the ADR-079 rule
+
+**Rejected** because: nodes stay cordoned.
+
+### Remove every key a healthy event names (before #2607)
+
+**Rejected** because: a recovery for another device at the same index releases a faulty one.
+
+### Also apply `detailEntities`
+
+**Rejected** because: it lets a smaller healthy event clear a fault.
+
+## Notes
+
+- fault-quarantine cannot tell such a `GPU:0` fault from the monitor-restart row of the table, so the monitor, which knows the device, handles it.
 
 ## References
 
