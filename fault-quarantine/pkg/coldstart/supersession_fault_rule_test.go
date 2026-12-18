@@ -186,6 +186,12 @@ func TestColdStartReplay_MatchesLiveReplay(t *testing.T) {
 			appliedBeforeRestart: 1,
 		},
 		{
+			name:                 "XID 13 repeat with detail entities refreshes a fault stored by an older release",
+			previousRelease:      []*protos.HealthEvent{withCode(storedFault(xid13Protos("P0", "A")...), "13")},
+			events:               []event{xid13("P0", "A", "0"), gpuReset("P0", "A")},
+			appliedBeforeRestart: 1,
+		},
+		{
 			name: "recovery after a monitor restart names the GPU identity and clears the fault",
 			events: []event{
 				{entities: []any{typedEntity("GPU", "0")}},
@@ -464,6 +470,20 @@ func storedFault(entities ...*protos.Entity) *protos.HealthEvent {
 	return &protos.HealthEvent{
 		Version: 1, Agent: "gpu-health-monitor", ComponentClass: "GPU", CheckName: "GpuNvlinkWatch",
 		NodeName: "node-a", IsFatal: true, EntitiesImpacted: entities,
+	}
+}
+
+func withCode(fault *protos.HealthEvent, code string) *protos.HealthEvent {
+	fault.ErrorCode = []string{code}
+
+	return fault
+}
+
+// xid13Protos returns the entities of xid13 with GPC 0.
+func xid13Protos(pci, uuid string) []*protos.Entity {
+	return []*protos.Entity{
+		typedProto("PCI", pci), typedProto("GPU_UUID", uuid),
+		typedProto("GPC", "0"), typedProto("TPC", "1"), typedProto("SM", "0"),
 	}
 }
 

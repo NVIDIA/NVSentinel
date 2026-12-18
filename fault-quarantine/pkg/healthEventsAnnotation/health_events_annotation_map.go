@@ -190,9 +190,11 @@ func (he *HealthEventsAnnotationMap) AddOrUpdateEventFiltered(
 }
 
 // addEventKeys stores event under keys that are missing, that carry a different
-// RecommendedAction, or that belong to a fault with other entities. Matching
-// ignores RecommendedAction, so an escalated remediation must overwrite the
-// stored event or consumers keep the stale action. A key that a new fault shares
+// RecommendedAction, or that belong to a fault with other entities or other
+// identity entities. Matching ignores RecommendedAction, so an escalated
+// remediation must overwrite the stored event or consumers keep the stale
+// action. A repeat that lists detailEntities, of a fault stored without them,
+// overwrites it so that its recovery can clear it. A key that a new fault shares
 // with an older fault, such as the PCI address of a GPU that moved to another
 // index, moves to the new fault, so that a recovery for the older fault's
 // entities cannot remove it. replaced reports whether an existing entry was
@@ -203,7 +205,8 @@ func (he *HealthEventsAnnotationMap) addEventKeys(
 ) (updated, replaced bool) {
 	for _, key := range keys {
 		existing, exists := he.Events[key]
-		if !exists || existing.RecommendedAction != event.RecommendedAction || !sameFaultEntities(existing, event) {
+		if !exists || existing.RecommendedAction != event.RecommendedAction || !sameFaultEntities(existing, event) ||
+			!sameIdentityEntities(existing, event) {
 			he.Events[key] = event
 			updated = true
 			replaced = replaced || exists
@@ -532,6 +535,13 @@ func sameFaultEntities(a, b *protos.HealthEvent) bool {
 	aEntities, bEntities := faultEntitiesOf(a), faultEntitiesOf(b)
 
 	return containsAllEntities(aEntities, bEntities) && containsAllEntities(bEntities, aEntities)
+}
+
+// sameIdentityEntities reports whether two stored faults have the same identity entities, in any order.
+func sameIdentityEntities(a, b *protos.HealthEvent) bool {
+	aIdentity, bIdentity := identityEntities(a), identityEntities(b)
+
+	return containsAllEntities(aIdentity, bIdentity) && containsAllEntities(bIdentity, aIdentity)
 }
 
 // containsAllEntities reports whether entities names every entity of others.

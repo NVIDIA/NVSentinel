@@ -9346,13 +9346,24 @@ func TestE2E_HealthyEventWithExtraEntities(t *testing.T) {
 	}
 
 	tests := []struct {
-		name    string
-		check   string
-		fault   []*protos.Entity
-		detail  string // detailEntities metadata of the fault
+		name   string
+		check  string
+		fault  []*protos.Entity
+		detail string // detailEntities metadata of the fault
+		// repeat: an older monitor sends the fault without detailEntities, then the upgraded monitor
+		// repeats it with them.
+		repeat  bool
 		healthy []*protos.Entity
 		keep    bool // the healthy event must not clear the fault
 	}{
+		{
+			name:    "xid13 repeat with detail entities after an older monitor",
+			check:   "NVHVXIDError",
+			fault:   xid13,
+			detail:  "GPC,TPC,SM",
+			repeat:  true,
+			healthy: []*protos.Entity{e("PCI", "0000:18:00"), e("GPU_UUID", "GPU-A")},
+		},
 		{
 			// nvhv-health-monitor and syslog-health-monitor: XID 13, then the recovery after a GPU reset.
 			name:    "xid13 recovery after gpu reset",
@@ -9423,13 +9434,13 @@ func TestE2E_HealthyEventWithExtraEntities(t *testing.T) {
 
 			_, mockWatcher, _, _ := setupE2EReconciler(t, ctx, tomlConfig, nil)
 
-			send := func(healthy bool, entities []*protos.Entity) {
+			send := func(healthy bool, entities []*protos.Entity, detail string) {
 				data := createHealthEventBSON(
 					generateTestID(), nodeName, tt.check, healthy, !healthy, entities, model.StatusInProgress,
 				)
-				if !healthy && tt.detail != "" {
+				if detail != "" {
 					data["fullDocument"].(datastore.Event)["healthevent"].(datastore.Event)["metadata"] =
-						map[string]any{model.MetadataDetailEntities: tt.detail}
+						map[string]any{model.MetadataDetailEntities: detail}
 				}
 
 				mockWatcher.EventsChan <- &TestEvent{Data: data}
@@ -9440,10 +9451,15 @@ func TestE2E_HealthyEventWithExtraEntities(t *testing.T) {
 				return err == nil && node.Spec.Unschedulable
 			}
 
-			send(false, tt.fault)
+			if tt.repeat {
+				send(false, tt.fault, "")
+				require.Eventually(t, cordoned, eventuallyTimeout, eventuallyPollInterval, "fault should cordon")
+			}
+
+			send(false, tt.fault, tt.detail)
 			require.Eventually(t, cordoned, eventuallyTimeout, eventuallyPollInterval, "fault should cordon")
 
-			send(true, tt.healthy)
+			send(true, tt.healthy, "")
 			if tt.keep {
 				require.Never(t, func() bool { return !cordoned() }, neverTimeout, eventuallyPollInterval,
 					"a healthy event that misses an identity entity of the fault must not uncordon")

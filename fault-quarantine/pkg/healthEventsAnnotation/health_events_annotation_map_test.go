@@ -1900,6 +1900,30 @@ func TestRemoveEventFiltered_DetailKeysFollowTheFaultIdentity(t *testing.T) {
 	}
 }
 
+// TestAddOrUpdateEvent_RepeatWithDetailEntitiesRefreshesOlderFault (#2780): a monitor release before detail
+// entities sent XID 13 without detailEntities, so the stored fault names GPC, TPC and SM as identity entities.
+// A repeat with detailEntities refreshes it, and the recovery after a GPU reset then clears it.
+func TestAddOrUpdateEvent_RepeatWithDetailEntitiesRefreshesOlderFault(t *testing.T) {
+	older := gpuEvent(false, "13", xid13Entities("0000:18:00", "GPU-A")...)
+	encoded, err := json.Marshal([]*protos.HealthEvent{older})
+	require.NoError(t, err)
+
+	hem := NewHealthEventsAnnotationMap()
+	require.NoError(t, json.Unmarshal(encoded, hem))
+
+	healthy := gpuEvent(true, "", &protos.Entity{EntityType: "PCI", EntityValue: "0000:18:00"},
+		&protos.Entity{EntityType: "GPU_UUID", EntityValue: "GPU-A"})
+	assert.False(t, hem.HasMatchingEntities(healthy), "a fault stored without detailEntities needs GPC, TPC and SM")
+
+	repeat := gpuEvent(false, "13", xid13Entities("0000:18:00", "GPU-A")...)
+	repeat.Metadata = map[string]string{model.MetadataDetailEntities: "GPC,TPC,SM"}
+	assert.True(t, hem.AddOrUpdateEvent(repeat), "the repeat refreshes the stored fault")
+	assert.False(t, hem.AddOrUpdateEvent(repeat), "a second repeat changes nothing")
+
+	assert.Equal(t, 5, hem.RemoveEvent(healthy))
+	assert.True(t, hem.IsEmpty())
+}
+
 // TestRemoveEvent_CutDownNICFaultFromReleaseBefore2607_Clears: the release before #2607 removed every key that a
 // healthy event named and cut each stored fault down to the keys it still held, without recording its
 // entities. A NIC port fault cut down to its NIC key clears when its own healthy event arrives after the upgrade.
