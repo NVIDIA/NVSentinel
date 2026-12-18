@@ -968,7 +968,7 @@ func (w *EventWatcher) cancelSession(ctx context.Context, nodeName string, sessi
 	for _, status := range []model.Status{model.AlreadyQuarantined, model.Quarantined} {
 		for _, events := range session {
 			updateResult, err := w.cancelEvents(ctx, query.And(
-				query.Eq("healthevent.nodename", nodeName),
+				query.HealthEventNodeName(nodeName),
 				query.Eq("healtheventstatus.nodequarantined", string(status)),
 				events,
 			))
@@ -995,7 +995,7 @@ func (w *EventWatcher) findOpenSession(
 	}
 
 	filter := query.New().Build(query.And(
-		query.Eq("healthevent.nodename", nodeName),
+		query.HealthEventNodeName(nodeName),
 		query.In("healtheventstatus.nodequarantined",
 			[]any{string(model.Quarantined), string(model.UnQuarantined)}),
 	))

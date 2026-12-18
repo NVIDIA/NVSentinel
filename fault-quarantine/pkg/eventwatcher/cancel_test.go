@@ -48,6 +48,13 @@ type cancelStore struct {
 	updateErrs []error
 	// updates holds the status that each update call cancelled, failed calls included.
 	updates []model.Status
+	// sqlFilters holds each filter the store was given, as PostgreSQL renders it.
+	sqlFilters []sqlFilter
+}
+
+type sqlFilter struct {
+	where string
+	args  []any
 }
 
 type storedEvent struct {
@@ -115,6 +122,9 @@ func (s *cancelStore) matching(filter any) ([]*storedEvent, error) {
 	if !ok {
 		return nil, fmt.Errorf("unexpected filter %T", filter)
 	}
+
+	where, args := builder.ToSQL()
+	s.sqlFilters = append(s.sqlFilters, sqlFilter{where: where, args: args})
 
 	rendered := builder.ToMongo()
 
@@ -614,4 +624,23 @@ func TestCancelLatestQuarantiningEvents_NeedsTheHealthEventStore(t *testing.T) {
 
 	err := watcher.CancelLatestQuarantiningEvents(context.Background(), cancelTestNode, nil, "test")
 	require.ErrorContains(t, err, "health event store is not configured")
+}
+
+// On PostgreSQL the cancel finds and updates the node's events through the indexed node_name
+// column. Comparing the node name inside each document read the whole health_events table, which
+// made the lookup miss the 10 second budget of a cancel that a new event waits for.
+func TestCancelLatestQuarantiningEvents_PostgreSQL_ScopesTheNodeByNodeNameColumn(t *testing.T) {
+	store := newCancelStore()
+
+	err := newCancelWatcher(store).CancelLatestQuarantiningEvents(
+		context.Background(), cancelTestNode, []string{firstEventID, secondEventID, thirdEventID}, "test")
+	require.NoError(t, err)
+
+	// The lookup of the open session and the updates of each status.
+	require.Len(t, store.sqlFilters, 1+len(store.updates))
+
+	for _, filter := range store.sqlFilters {
+		assert.True(t, strings.HasPrefix(filter.where, "(node_name = $1) AND ("), filter.where)
+		assert.Equal(t, cancelTestNode, filter.args[0])
+	}
 }
