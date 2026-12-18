@@ -589,6 +589,48 @@ func TestRegisterControllers_Restart_RecoversMatchesFromEarlierRun(t *testing.T)
 	}
 }
 
+func TestRegisterControllers_DatabaseMode_RecoversOriginalNodeAfterMove(t *testing.T) {
+	t.Setenv("DATASTORE_PROVIDER", "mongodb")
+	restConfig := startEnvtest(t)
+	c, err := client.New(restConfig, client.Options{})
+	require.NoError(t, err)
+	createRestartTestObjects(t, c)
+
+	p := restartTestPodPolicy()
+	p.HealthEvent.IsFatal = true
+	p.NodeAssociation.Expression = `resource.metadata.labels['target']`
+	pod := &corev1.Pod{}
+	require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: restartTestNamespace, Name: restartTestPod}, pod))
+	pod.Labels = map[string]string{"target": restartTestNode}
+	require.NoError(t, c.Update(t.Context(), pod))
+
+	first := startRegisteredMonitor(t, restConfig, []config.Policy{p})
+	require.Eventually(t, func() bool { return policyMatchAnnotation(t, c) != "" }, restartTestWait, restartTestTick)
+	first.stop()
+	require.Len(t, first.publisher.events, 1)
+	require.Equal(t, restartTestNode, first.publisher.events[0].nodeName)
+	require.False(t, first.publisher.events[0].isHealthy)
+
+	// The association changes while the predicate still matches. The database
+	// connector cannot bind a new fault to the destination Node UID.
+	const destination = "other-node"
+	require.NoError(t, c.Create(t.Context(), &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: destination}}))
+	pod.Labels["target"] = destination
+	require.NoError(t, c.Update(t.Context(), pod))
+	second := startRegisteredMonitor(t, restConfig, []config.Policy{p})
+	require.Never(t, func() bool {
+		return second.publisher.count(false) != 0 || second.publisher.count(true) != 0
+	}, 3*time.Second, restartTestTick)
+	require.NotEmpty(t, policyMatchAnnotation(t, c))
+
+	setRestartTestPodPhase(t, c, corev1.PodRunning)
+	require.Eventually(t, func() bool { return policyMatchAnnotation(t, c) == "" }, restartTestWait, restartTestTick)
+	second.stop()
+	require.Len(t, second.publisher.events, 1)
+	require.Equal(t, restartTestNode, second.publisher.events[0].nodeName)
+	require.True(t, second.publisher.events[0].isHealthy)
+}
+
 type registeredMonitor struct {
 	publisher *recordingPublisher
 	stop      func()

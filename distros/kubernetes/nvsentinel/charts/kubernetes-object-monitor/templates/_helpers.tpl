@@ -12,6 +12,10 @@ Create a default fully qualified app name.
 {{- "kubernetes-object-monitor" | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
+{{- define "kubernetes-object-monitor.recoveryName" -}}
+{{- printf "%s-recovery" (include "kubernetes-object-monitor.fullname" .) -}}
+{{- end }}
+
 {{/*
 Create chart name and version as used by the chart label.
 */}}
