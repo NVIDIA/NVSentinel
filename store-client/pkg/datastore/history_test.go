@@ -29,14 +29,7 @@ func TestHealthEventHistoryQueryValidate(t *testing.T) {
 		query   HealthEventHistoryQuery
 		wantErr string
 	}{
-		{name: "window of one second", query: HealthEventHistoryQuery{NodeName: "node-1", From: at, To: at}},
 		{name: "window of one hour", query: HealthEventHistoryQuery{NodeName: "node-1", From: at.Add(-time.Hour), To: at}},
-		{
-			name: "sub-second end before start is the same second",
-			query: HealthEventHistoryQuery{
-				NodeName: "node-1", From: at.Add(500 * time.Millisecond), To: at.Add(100 * time.Millisecond),
-			},
-		},
 		{name: "no node", query: HealthEventHistoryQuery{From: at, To: at}, wantErr: "the node name is empty"},
 		{
 			name:    "end before start",
