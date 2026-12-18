@@ -99,10 +99,10 @@ type baseStateCheck struct {
 	// reconciliation replays marked latches — their evidence is current —
 	// and drops unmarked ones with the clear. Seeded from the persisted
 	// ObservedThisBoot flag so provenance survives pod restarts; the
-	// boot-change load zeroes it. Kept as a side map (not cloned per
-	// poll) deliberately: a stale marker after a Discard is harmless
-	// because the latch itself reverts and re-latches through the normal
-	// path.
+	// boot-change load zeroes it. Staged with disappearedLatch: the
+	// re-report to a recreated Node skips unmarked latches, so a poll that
+	// is discarded must not keep a marker change that its latch change
+	// does not keep.
 	windowLatchedDisappearances map[string]bool
 
 	// exemptionLogged de-duplicates the informational management-sibling
@@ -164,6 +164,7 @@ type statePollCommit struct {
 	disappearedPortLatch map[string]statefile.DisappearedPortFlag
 	deviceMissCounts     map[string]int
 	suppressedSince      map[string]time.Time
+	windowLatched        map[string]bool
 	book                 reportBook
 	linkLayer            string
 

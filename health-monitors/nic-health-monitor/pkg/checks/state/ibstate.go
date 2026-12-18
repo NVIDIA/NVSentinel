@@ -213,11 +213,13 @@ func (c *InfiniBandStateCheck) Prepare() ([]*pb.HealthEvent, error) {
 	committedPortLatch := c.disappearedPortLatch
 	committedMisses := c.deviceMissCounts
 	committedSuppressed := c.suppressedSince
+	committedWindow := c.windowLatchedDisappearances
 	c.anomalousLatch = maps.Clone(committedAnomalous)
 	c.disappearedLatch = maps.Clone(committedDisappeared)
 	c.disappearedPortLatch = maps.Clone(committedPortLatch)
 	c.deviceMissCounts = maps.Clone(committedMisses)
 	c.suppressedSince = maps.Clone(committedSuppressed)
+	c.windowLatchedDisappearances = maps.Clone(committedWindow)
 	committedBook := c.beginReportBook()
 
 	c.collectDevicesAndPorts(result.Devices, st)
@@ -238,6 +240,7 @@ func (c *InfiniBandStateCheck) Prepare() ([]*pb.HealthEvent, error) {
 		disappearedPortLatch: c.disappearedPortLatch,
 		deviceMissCounts:     c.deviceMissCounts,
 		suppressedSince:      c.suppressedSince,
+		windowLatched:        c.windowLatchedDisappearances,
 		book:                 c.book,
 		linkLayer:            ibLinkLayer,
 		baselineRan:          baselineRun,
@@ -248,6 +251,7 @@ func (c *InfiniBandStateCheck) Prepare() ([]*pb.HealthEvent, error) {
 	c.disappearedPortLatch = committedPortLatch
 	c.deviceMissCounts = committedMisses
 	c.suppressedSince = committedSuppressed
+	c.windowLatchedDisappearances = committedWindow
 	c.book = committedBook
 
 	return events, nil
@@ -268,6 +272,7 @@ func (c *InfiniBandStateCheck) Commit() {
 	c.disappearedPortLatch = pending.disappearedPortLatch
 	c.deviceMissCounts = pending.deviceMissCounts
 	c.suppressedSince = pending.suppressedSince
+	c.windowLatchedDisappearances = pending.windowLatched
 	c.book = pending.book
 
 	if pending.baselineRan {

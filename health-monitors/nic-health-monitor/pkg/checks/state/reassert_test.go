@@ -147,17 +147,20 @@ func assertReasserted(t *testing.T, events []*pb.HealthEvent) {
 	card := cardEvents(events, card0)
 	require.Len(t, card, 1)
 	assert.True(t, card[0].IsFatal)
+	assert.False(t, card[0].IsHealthy)
 
 	assertForcePublished(t, events)
 }
 
-// assertForcePublished checks that every re-report asks the platform
-// connector to write it, so that a copy of the NodeHealth object that still
-// belongs to the replaced Node cannot absorb it as a repeat.
+// assertForcePublished checks that every re-report is unhealthy and asks the
+// platform connector to write it, so that a copy of the NodeHealth object
+// that still belongs to the replaced Node cannot absorb it as a repeat. A
+// re-report marked healthy would clear the fault it is meant to restore.
 func assertForcePublished(t *testing.T, events []*pb.HealthEvent) {
 	t.Helper()
 
 	for _, e := range events {
+		assert.False(t, e.GetIsHealthy(), "re-report %q", e.GetMessage())
 		assert.Equal(t, "true", e.GetMetadata()[model.MetadataForcePublish], "re-report %q", e.GetMessage())
 	}
 }
@@ -494,7 +497,12 @@ func TestEthState_NodeRecreatedAcrossRestart_ReassertsOnce(t *testing.T) {
 	port := eventsMentioning(events, "RoCE port mlx5_0 port 1")
 	require.Len(t, port, 1)
 	assert.True(t, port[0].IsFatal)
-	require.Len(t, cardEvents(events, card0), 1)
+	assert.False(t, port[0].IsHealthy)
+
+	card := cardEvents(events, card0)
+	require.Len(t, card, 1)
+	assert.True(t, card[0].IsFatal)
+	assert.False(t, card[0].IsHealthy)
 	assertForcePublished(t, events)
 
 	runSilent(t, recreated, 2, "re-asserted once")
@@ -1122,4 +1130,122 @@ func TestIBState_NodeRecreated_ThisBootDisappearanceReassertedWhileBaselineOwed(
 			assertForcePublished(t, gone)
 		})
 	}
+}
+
+// stagedCheck is a state check that the test drives one poll at a time.
+type stagedCheck interface {
+	Run() ([]*pb.HealthEvent, error)
+	Prepare() ([]*pb.HealthEvent, error)
+	Commit()
+	Discard()
+}
+
+// A recovery poll that is discarded keeps the device latch and its this-boot
+// marker together, so the disappearance is still reported to a recreated
+// Node when the device is missing again.
+func TestState_NodeRecreated_DiscardedRecoveryKeepsDisappearanceReplay(t *testing.T) {
+	cases := []struct {
+		name     string
+		node     func() *stubNode
+		newCheck func(t *testing.T, reader sysfs.Reader, mgr *statefile.Manager, src *fakeNodeUID) stagedCheck
+	}{
+		{
+			name: "InfiniBand",
+			node: threeIBCardNode,
+			newCheck: func(t *testing.T, reader sysfs.Reader, mgr *statefile.Manager, src *fakeNodeUID) stagedCheck {
+				return newIBCheck(t, nil, reader, mgr, src)
+			},
+		},
+		{
+			name: "Ethernet",
+			node: func() *stubNode { return threeCardNode("ACTIVE", "LinkUp") },
+			newCheck: func(t *testing.T, reader sysfs.Reader, mgr *statefile.Manager, src *fakeNodeUID) stagedCheck {
+				c := NewEthernetStateCheck("node1", reader, &config.Config{},
+					threeCardClassifier(t, reader), pb.ProcessingStrategy_EXECUTE_REMEDIATION, mgr, mgr.BootIDChanged())
+				c.SetNodeUIDSource(src)
+
+				return c
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, _, _ := newStateManagerForTest(t, "boot-1")
+			node := tc.node()
+			src := &fakeNodeUID{uid: "uid-1"}
+
+			check := tc.newCheck(t, node.reader(), mgr, src)
+			settle(t, check)
+
+			gone := node.ib["mlx5_2"]
+			delete(node.ib, "mlx5_2")
+
+			var reported []*pb.HealthEvent
+
+			for range deviceMissThreshold {
+				events, err := check.Run()
+				require.NoError(t, err)
+
+				reported = append(reported, eventsMentioning(events, "mlx5_2 disappeared")...)
+			}
+
+			require.Len(t, reported, 1)
+
+			node.addIB("mlx5_2", gone)
+
+			events, err := check.Prepare()
+			require.NoError(t, err)
+			require.NotEmpty(t, healthyFor(events, "mlx5_2"), "the recovery of mlx5_2")
+			check.Discard()
+
+			delete(node.ib, "mlx5_2")
+			src.uid = "uid-2"
+
+			events, err = check.Run()
+			require.NoError(t, err)
+
+			again := eventsMentioning(events, "mlx5_2 disappeared")
+			require.Len(t, again, 1, "the discarded recovery did not release the fault")
+			assert.True(t, again[0].IsFatal)
+			assertForcePublished(t, again)
+
+			runSilent(t, check, 2, "reported once")
+		})
+	}
+}
+
+// The peer vote does not run while any device is unreadable, so a card
+// anomaly waits for a complete poll even when its own card is readable. A
+// port fault on a readable device does not wait.
+func TestIBState_NodeRecreated_CardAnomalyWaitsWhileAnyDeviceUnreadable(t *testing.T) {
+	mgr, _, _ := newStateManagerForTest(t, "boot-1")
+	node := threeIBCardNode()
+	reader := node.reader()
+	src := &fakeNodeUID{uid: "uid-1"}
+
+	check := newIBCheck(t, node, reader, mgr, src)
+	reportPortLoss(t, node, check)
+
+	node.ib["mlx5_2"].attrReadsFail = true
+	src.uid = "uid-2"
+
+	events, err := check.Run()
+	require.NoError(t, err)
+	require.Len(t, eventsMentioning(events, "Port mlx5_0 port 1"), 1, "the port on readable mlx5_0 is reported again")
+	assert.Empty(t, cardEvents(events, card0), "no peer vote while mlx5_2 is unreadable")
+
+	node.ib["mlx5_2"].attrReadsFail = false
+
+	events, err = check.Run()
+	require.NoError(t, err)
+	assert.Empty(t, checkScopedClears(events))
+	require.Len(t, events, 1, "only the card anomaly is still owed")
+
+	card := cardEvents(events, card0)
+	require.Len(t, card, 1)
+	assert.True(t, card[0].IsFatal)
+	assertForcePublished(t, card)
+
+	runSilent(t, check, 2, "each fault reported again once")
 }
