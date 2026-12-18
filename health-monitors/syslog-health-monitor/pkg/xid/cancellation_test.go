@@ -58,19 +58,19 @@ func newHandlerWithMetadata(t *testing.T) *XIDHandler {
 
 func TestProcessLine_NoCancellationsConfiguredEmitsOnlySource(t *testing.T) {
 	h := newHandlerWithMetadata(t)
-	h.parser = &mockParser{parseFunc: func(string) (*parser.Response, error) { return xid162Mock(), nil }}
 
-	events, err := h.ProcessLine("ignored")
+	events, err := h.ProcessLine("NVRM: Xid (PCI:0000:00:08.0): 162")
 	require.NoError(t, err)
 	require.NotNil(t, events)
 	require.Len(t, events.Events, 1)
 	assert.Equal(t, []string{"162"}, events.Events[0].ErrorCode)
 	assert.False(t, events.Events[0].IsHealthy)
+	assert.False(t, events.Events[0].IsFatal)
+	assert.Equal(t, pb.RecommendedAction_NONE, events.Events[0].RecommendedAction)
 }
 
 func TestProcessLine_EmitsCancellationEventForMatchingRule(t *testing.T) {
 	h := newHandlerWithMetadata(t)
-	h.parser = &mockParser{parseFunc: func(string) (*parser.Response, error) { return xid162Mock(), nil }}
 
 	h.SetCancellationResolver(cancellation.NewResolver(&cancellation.CheckCancellations{
 		Name:    "SysLogsXIDError",
@@ -80,7 +80,13 @@ func TestProcessLine_EmitsCancellationEventForMatchingRule(t *testing.T) {
 		},
 	}))
 
-	events, err := h.ProcessLine("ignored")
+	disengaged, err := h.ProcessLine("NVRM: Xid (PCI:0000:00:08.0): 163")
+	require.NoError(t, err)
+	require.NotNil(t, disengaged)
+	require.Len(t, disengaged.Events, 1)
+	require.True(t, disengaged.Events[0].IsFatal)
+
+	events, err := h.ProcessLine("NVRM: Xid (PCI:0000:00:08.0): 162")
 	require.NoError(t, err)
 	require.NotNil(t, events)
 	require.Len(t, events.Events, 2)

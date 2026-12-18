@@ -76,6 +76,32 @@ func TestClientGetSuccess(t *testing.T) {
 	assert.Equal(t, "i-1", out.Data.ID)
 }
 
+// TestClient_WithoutCredential_SendsNoAuthorizationEvenWhenConfigured checks a
+// client for an endpoint override neither sends nor mints a credential, even
+// with both credentials in the environment.
+func TestClient_WithoutCredential_SendsNoAuthorizationEvenWhenConfigured(t *testing.T) {
+	var requests atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		assert.Empty(t, r.Header.Get("Authorization"))
+		assert.Equal(t, "/api/v1/things", r.URL.Path)
+		fmt.Fprint(w, `{"data":{}}`)
+	}))
+	defer srv.Close()
+
+	t.Setenv(APIKeyEnvVar, "test-key")
+	t.Setenv(IdentityLRNEnvVar, "lrn:iam:identity:test")
+
+	c := NewClient(srv.URL, WithHTTPClient(srv.Client()), WithoutCredential())
+
+	var out struct{}
+
+	require.NoError(t, c.Get(context.Background(), "/api/v1/things", nil, &out))
+	// A token exchange would be a second request, to /api/v1/oidc/token.
+	assert.Equal(t, int32(1), requests.Load())
+}
+
 // TestClientGetMissingAPIKey checks an unset key fails before any request is
 // built, and that the error names the env var an operator has to set.
 func TestClientGetMissingAPIKey(t *testing.T) {

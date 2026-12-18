@@ -41,6 +41,7 @@ import (
 	"github.com/nvidia/nvsentinel/health-monitors/nic-health-monitor/pkg/checks/state"
 	"github.com/nvidia/nvsentinel/health-monitors/nic-health-monitor/pkg/config"
 	"github.com/nvidia/nvsentinel/health-monitors/nic-health-monitor/pkg/monitor"
+	"github.com/nvidia/nvsentinel/health-monitors/nic-health-monitor/pkg/nodeuid"
 	"github.com/nvidia/nvsentinel/health-monitors/nic-health-monitor/pkg/statefile"
 	"github.com/nvidia/nvsentinel/health-monitors/nic-health-monitor/pkg/sysfs"
 	"github.com/nvidia/nvsentinel/health-monitors/nic-health-monitor/pkg/topology"
@@ -135,6 +136,7 @@ func run() error {
 	}
 
 	stateManager, rebooted, scopeChanged := loadStateManager(rc.cfg)
+	nodeUIDWatcher := newNodeUIDWatcher(rc.nodeName)
 
 	client, pubOpt, err := dialPlatformConnector(ctx, *platformConnectorSocket, *platformConnectorTokenPath)
 	if err != nil {
@@ -168,7 +170,36 @@ func run() error {
 	// that every late publish draws on (see defaultPublishDrain).
 	nicMonitor.ArmPublishDrain(ctx)
 
-	return runServerAndLoops(ctx, rc, nicMonitor, stateManager)
+	if nodeUIDWatcher != nil {
+		setNodeUIDSource(enabledChecks, nodeUIDWatcher)
+	}
+
+	return runServerAndLoops(ctx, rc, nicMonitor, stateManager, nodeUIDWatcher)
+}
+
+// newNodeUIDWatcher builds the watcher of this Node's UID, or returns nil
+// when the monitor does not run in a cluster. Without it, outstanding faults
+// are not reported again after the Node object is recreated.
+func newNodeUIDWatcher(nodeName string) *nodeuid.Watcher {
+	client, err := nodeuid.NewInClusterClient()
+	if err != nil {
+		slog.Warn("Node UID tracking disabled: outstanding faults are not re-reported "+
+			"if the Node object is recreated", "error", err)
+
+		return nil
+	}
+
+	return nodeuid.NewWatcher(nodeName, client)
+}
+
+// setNodeUIDSource hands the Node UID source to every check that reports
+// latched faults.
+func setNodeUIDSource(enabled []checks.TransactionalCheck, src checks.NodeUIDSource) {
+	for _, chk := range enabled {
+		if s, ok := chk.(checks.NodeUIDTracker); ok {
+			s.SetNodeUIDSource(src)
+		}
+	}
 }
 
 // dialPlatformConnector routes the dial through the shared healthpub
@@ -347,6 +378,7 @@ func loadClassifier(reader sysfs.Reader, cfg *config.Config) (*topology.Classifi
 // committed counter state on graceful shutdown.
 func runServerAndLoops(
 	ctx context.Context, rc *runtimeConfig, nicMonitor *monitor.NICHealthMonitor, stateManager *statefile.Manager,
+	nodeUIDWatcher *nodeuid.Watcher,
 ) error {
 	// Health checker reports unhealthy if the state polling loop has not
 	// completed an iteration within 3x the state polling interval. The
@@ -386,6 +418,12 @@ func runServerAndLoops(
 	g.Go(func() error {
 		return nicMonitor.RunPollStallWatchdog(gCtx)
 	})
+
+	if nodeUIDWatcher != nil {
+		g.Go(func() error {
+			return nodeUIDWatcher.Run(gCtx)
+		})
+	}
 
 	if err := g.Wait(); err != nil {
 		return err

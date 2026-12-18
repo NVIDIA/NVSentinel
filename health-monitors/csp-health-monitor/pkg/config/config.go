@@ -73,8 +73,8 @@ type AWSConfig struct {
 type LambdaConfig struct {
 	Enabled                bool   `toml:"enabled"`
 	APIEndpoint            string `toml:"apiEndpoint"`
-	WorkspaceID            string `toml:"workspaceId"`        // optional; defaults to the API key's own workspace
-	MockEventsFilePath     string `toml:"mockEventsFilePath"` // dev/test only; if set, skips real API
+	WorkspaceID            string `toml:"workspaceId"`      // optional; defaults to the API key's own workspace
+	EndpointOverride       string `toml:"endpointOverride"` // dev/test only; a fake API that is sent no credential
 	PollingIntervalSeconds int    `toml:"pollingIntervalSeconds"`
 }
 
@@ -197,8 +197,8 @@ func validateGeneralConfig(cfg *Config) error {
 	return nil
 }
 
-// validateCSPConfig checks per-CSP polling intervals, Lambda event-source
-// exclusivity, the Akamai endpoint, and that at most one CSP is enabled.
+// validateCSPConfig checks per-CSP polling intervals, the Lambda event source,
+// the Akamai endpoint, and that at most one CSP is enabled.
 func validateCSPConfig(cfg *Config) error {
 	if err := validateCSPPollingIntervals(cfg); err != nil {
 		return err
@@ -272,19 +272,16 @@ func validateAkamaiEndpoint(cfg *Config) error {
 	return nil
 }
 
-// validateLambdaEventSource ensures exactly one of apiEndpoint or
-// mockEventsFilePath is set when Lambda is enabled.
+// validateLambdaEventSource ensures apiEndpoint or endpointOverride is set when
+// Lambda is enabled. Both can be set, because the chart always renders
+// apiEndpoint, and the override wins.
 func validateLambdaEventSource(cfg *Config) error {
 	if !cfg.Lambda.Enabled {
 		return nil
 	}
 
-	if cfg.Lambda.APIEndpoint == "" && cfg.Lambda.MockEventsFilePath == "" {
-		return fmt.Errorf("lambda: one of apiEndpoint or mockEventsFilePath must be set")
-	}
-
-	if cfg.Lambda.APIEndpoint != "" && cfg.Lambda.MockEventsFilePath != "" {
-		return fmt.Errorf("lambda: apiEndpoint and mockEventsFilePath are mutually exclusive")
+	if cfg.Lambda.APIEndpoint == "" && cfg.Lambda.EndpointOverride == "" {
+		return fmt.Errorf("lambda: one of apiEndpoint or endpointOverride must be set")
 	}
 
 	return nil

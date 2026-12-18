@@ -188,6 +188,7 @@ func faultOf(e *protos.HealthEvent, code string, now time.Time) v1alpha1.Fault {
 		IsFatal:                 e.GetIsFatal(),
 		RecommendedAction:       e.GetRecommendedAction().String(),
 		CustomRecommendedAction: e.GetCustomRecommendedAction(),
+		EscalationActions:       slices.Clone(e.GetEscalationActions()),
 		QuarantineOverrides:     overridesOf(e.GetQuarantineOverrides()),
 		DrainOverrides:          overridesOf(e.GetDrainOverrides()),
 		Attributes:              keptMetadata(e),
@@ -220,12 +221,13 @@ func keptMetadata(e *protos.HealthEvent) map[string]string {
 	return kept
 }
 
-// changes reports whether next changes open fault: it makes the fault fatal, or it changes its action or
-// its override flags. A change of only the kept metadata or the time is no change.
+// changes reports whether next changes open fault: it makes the fault fatal, or it changes its action, its
+// escalation ladder or its override flags. A change of only the kept metadata or the time is no change.
 func changes(open, next v1alpha1.Fault) bool {
 	return (next.IsFatal && !open.IsFatal) ||
 		next.RecommendedAction != open.RecommendedAction ||
 		next.CustomRecommendedAction != open.CustomRecommendedAction ||
+		!slices.Equal(next.EscalationActions, open.EscalationActions) ||
 		!equalOverrides(next.QuarantineOverrides, open.QuarantineOverrides) ||
 		!equalOverrides(next.DrainOverrides, open.DrainOverrides)
 }

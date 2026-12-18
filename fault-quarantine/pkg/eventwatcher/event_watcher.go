@@ -894,7 +894,10 @@ func (w *EventWatcher) emitRemediationDurationFromDocIDs(ctx context.Context, do
 
 		EmitRemediationDuration(
 			doc.HealthEvent.NodeName,
-			protos.RecommendedAction(doc.HealthEvent.RecommendedAction).String(),
+			model.GetEffectiveAction(&protos.HealthEvent{
+				RecommendedAction: protos.RecommendedAction(doc.HealthEvent.RecommendedAction),
+				EscalationActions: doc.HealthEvent.EscalationActions,
+			}).String(),
 			genTs,
 			qft,
 			dft,
@@ -911,6 +914,7 @@ type remediationDoc struct {
 		NodeName           string       `bson:"nodename" json:"nodeName"`
 		GeneratedTimestamp *dbTimestamp `bson:"generatedtimestamp" json:"generatedTimestamp"`
 		RecommendedAction  int32        `bson:"recommendedaction" json:"recommendedAction"`
+		EscalationActions  []string     `bson:"escalationactions" json:"escalationActions"`
 	} `bson:"healthevent" json:"healthEvent"`
 	HealthEventStatus struct {
 		QuarantineFinishTimestamp *dbTimestamp `bson:"quarantinefinishtimestamp,omitempty" json:"quarantineFinishTimestamp"`
@@ -1283,7 +1287,7 @@ func emitCancelledRemediationDuration(nodeName string, first model.HealthEventWi
 
 	EmitRemediationDuration(
 		nodeName,
-		first.HealthEvent.GetRecommendedAction().String(),
+		model.GetEffectiveAction(first.HealthEvent).String(),
 		first.HealthEvent.GetGeneratedTimestamp().AsTime(),
 		timestampToTimePtr(first.HealthEventStatus.GetQuarantineFinishTimestamp()),
 		timestampToTimePtr(first.HealthEventStatus.GetDrainFinishTimestamp()),

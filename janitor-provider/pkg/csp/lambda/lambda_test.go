@@ -17,6 +17,9 @@ package lambda
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -564,6 +567,29 @@ func TestNewClientFromEnv_ValidEnv_ReturnsClient(t *testing.T) {
 	c, err := NewClientFromEnv(context.Background())
 	require.NoError(t, err)
 	assert.NotNil(t, c)
+}
+
+// TestNewClientFromEnv_EndpointOverride_SendsNoCredential checks the override
+// wires up a client that calls the fake API without a credential.
+func TestNewClientFromEnv_EndpointOverride_SendsNoCredential(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Empty(t, r.Header.Get("Authorization"))
+		assert.Equal(t, "/api/v1/instances/i-1", r.URL.Path)
+		fmt.Fprint(w, `{"data":{"id":"i-1","status":"active"}}`)
+	}))
+	defer srv.Close()
+
+	t.Setenv(commonslambda.APIKeyEnvVar, "")
+	t.Setenv(commonslambda.IdentityLRNEnvVar, "")
+	t.Setenv(APIEndpointEnvVar, commonslambda.DefaultAPIEndpoint)
+	t.Setenv(APIEndpointOverrideEnvVar, srv.URL)
+
+	c, err := NewClientFromEnv(context.Background())
+	require.NoError(t, err)
+
+	instance, err := c.api.GetInstance(context.Background(), "i-1")
+	require.NoError(t, err)
+	assert.Equal(t, "i-1", instance.ID)
 }
 
 // TestNewClientFromEnv_UnapprovedHost_ReturnsError checks the allowlist is

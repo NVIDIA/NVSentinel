@@ -69,6 +69,8 @@ spec:
                         - "RUN_DCGMEUD"
                         - 27
                         - "CUSTOM"
+                        - 28
+                        - "USE_ESCALATION_LADDER"
                         - 99
                         - "UNKNOWN"
                       format: enum
@@ -129,6 +131,12 @@ spec:
                       description: ID that the producer of the event may set. Health monitors leave it empty, and the platform connector stores it as received. lifecycle-manager sets a UUID when the MaintenanceRequest gives none, and sets clear-<MaintenanceRequest UID> on the healthy event that it sends when the MaintenanceRequest is deleted. health-events-analyzer copies the id into the events it derives, so it is not unique. It is not the record ID of the stored event (the MongoDB _id or the PostgreSQL id). fault-quarantine and node-drainer replace it in memory with the record ID, which the quarantine annotation entries and the custom drain CR names use.
                     customRecommendedAction:
                       type: string
+                    escalationActions:
+                      type: array
+                      items:
+                        type: string
+                        description: The actions to try, in order, from the first tier. Each entry is the name of a RecommendedAction value or of a custom action. Set only when recommendedAction is USE_ESCALATION_LADDER, and then not empty. Components that read the action of an event read the first entry. fault-remediation sets the escalationTier metadata key on the event of a tier after the first.
+                      description: The actions to try, in order, from the first tier. Each entry is the name of a RecommendedAction value or of a custom action. Set only when recommendedAction is USE_ESCALATION_LADDER, and then not empty. Components that read the action of an event read the first entry. fault-remediation sets the escalationTier metadata key on the event of a tier after the first.
                   description: healthEvent is a full copy of the triaged HealthEvent that produced this ExtRR. Reuses the existing HealthEvent message by reference; adding a field to HealthEvent propagates here automatically.
             status:
               nullable: true

@@ -39,7 +39,9 @@ import (
 	"k8s.io/client-go/util/retry"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	k8sstore "github.com/nvidia/nvsentinel/store-client/pkg/datastore/providers/kubernetes"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -49,6 +51,48 @@ const (
 	truncationSuffix        = "..."
 	recommendedActionMarker = "Recommended Action="
 )
+
+// A nil target preserves the name-only contract for unmarked reports and database mode.
+func (r *K8sConnector) targetUID(event *protos.HealthEvent) *types.UID {
+	target, marked := event.GetMetadata()[model.MetadataTargetNodeUID]
+	if !r.guardTargetUID || !marked {
+		return nil
+	}
+
+	uid := types.UID(target)
+
+	return &uid
+}
+
+func (r *K8sConnector) readTargetNode(ctx context.Context, name string, target *types.UID) (*corev1.Node, error) {
+	node, err := r.clientset.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+	if target != nil && (apierrors.IsNotFound(err) ||
+		(err == nil && (*target == "" || node.UID != *target || node.DeletionTimestamp != nil))) {
+		return nil, k8sstore.ErrTargetNodeUIDMismatch
+	}
+
+	return node, err
+}
+
+// A single status patch cannot target two incarnations of the same Node.
+func (r *K8sConnector) conditionTarget(events []*protos.HealthEvent) (*types.UID, error) {
+	var target *types.UID
+
+	for _, event := range events {
+		uid := r.targetUID(event)
+		if uid == nil {
+			continue
+		}
+
+		if target != nil && *target != *uid {
+			return nil, k8sstore.ErrTargetNodeUIDMismatch
+		}
+
+		target = uid
+	}
+
+	return target, nil
+}
 
 // updateNodeConditions updates node conditions for a single node.
 // All healthEvents must belong to the same node; callers must partition by NodeName.
@@ -66,6 +110,11 @@ func (r *K8sConnector) updateNodeConditions(ctx context.Context, healthEvents []
 		return false, nil
 	}
 
+	target, err := r.conditionTarget(healthEvents)
+	if err != nil {
+		return false, err
+	}
+
 	ctx, span := tracing.StartSpan(ctx, "platform_connector.k8s.update_node_condition")
 	defer span.End()
 
@@ -75,8 +124,8 @@ func (r *K8sConnector) updateNodeConditions(ctx context.Context, healthEvents []
 
 	skipped := false
 
-	err := retryKubernetesAPIWrite(ctx, func(err error) bool {
-		isRetriable := apierrors.IsConflict(err) || isTemporaryError(err)
+	err = retryKubernetesAPIWrite(ctx, func(err error) bool {
+		isRetriable := isKubernetesConnectorRetryableError(err)
 		if isRetriable {
 			span.AddEvent("platform_connector.k8s.update_node_conditions_failed",
 				trace.WithAttributes(
@@ -90,7 +139,7 @@ func (r *K8sConnector) updateNodeConditions(ctx context.Context, healthEvents []
 	}, func() error {
 		var err error
 
-		skipped, err = r.readAndUpdateNode(ctx, nodeName, conditionEventsMap)
+		skipped, err = r.readAndUpdateNode(ctx, nodeName, conditionEventsMap, target)
 
 		return err
 	})
@@ -132,9 +181,9 @@ func (r *K8sConnector) updateNodeConditions(ctx context.Context, healthEvents []
 // then costs no update call.
 func (r *K8sConnector) readAndUpdateNode(
 	ctx context.Context, nodeName string,
-	conditionEventsMap map[corev1.NodeConditionType][]*protos.HealthEvent,
+	conditionEventsMap map[corev1.NodeConditionType][]*protos.HealthEvent, target *types.UID,
 ) (bool, error) {
-	node, err := r.clientset.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	node, err := r.readTargetNode(ctx, nodeName, target)
 	if err != nil {
 		return false, err
 	}
@@ -161,7 +210,7 @@ func (r *K8sConnector) readAndUpdateNode(
 		return false, err
 	}
 
-	patch, err := conditionsPatch(read, node.Status.Conditions)
+	patch, err := conditionsPatch(read, node.Status.Conditions, target)
 	if err != nil {
 		return false, err
 	}
@@ -178,11 +227,23 @@ func (r *K8sConnector) readAndUpdateNode(
 // quarantine, the node drainer and fault remediation make for the same event,
 // in the same second. Another writer's change to any condition still fails the
 // test, so the fold is retried on what that writer wrote.
-func conditionsPatch(read, updated []corev1.NodeCondition) ([]byte, error) {
-	return json.Marshal([]map[string]any{
-		{"op": "test", "path": "/status/conditions", "value": read},
-		{"op": "add", "path": "/status/conditions", "value": updated},
-	})
+func conditionsPatch(read, updated []corev1.NodeCondition, target *types.UID) ([]byte, error) {
+	type operation struct {
+		Op    string `json:"op"`
+		Path  string `json:"path"`
+		Value any    `json:"value"`
+	}
+
+	// A replacement Node can have exactly the same conditions.
+	var ops []operation
+	if target != nil {
+		ops = append(ops, operation{"test", "/metadata/uid", *target})
+	}
+
+	return json.Marshal(append(ops,
+		operation{"test", "/status/conditions", read},
+		operation{"add", "/status/conditions", updated},
+	))
 }
 
 // conditionTestFailedAsConflict reports a failed conditions test as the
@@ -616,6 +677,7 @@ const nodeEventRefreshInterval = 10 * time.Minute
 // Event's name is not kept: it is derived from the fault (nodeEventName), so
 // the Event being written carries it.
 type rememberedEvent struct {
+	uid       types.UID
 	entities  []string
 	writtenAt time.Time
 }
@@ -673,7 +735,7 @@ func (r *K8sConnector) rememberedNodeEvent(nodeName string, event *corev1.Event)
 
 	remembered, ok := written[event.Message]
 
-	return remembered, ok
+	return remembered, ok && remembered.uid == event.InvolvedObject.UID
 }
 
 // rememberNodeEvent records that this fault's Event, named after the fault,
@@ -700,7 +762,7 @@ func (r *K8sConnector) rememberNodeEvent(nodeName string, event *corev1.Event, e
 		}
 	}
 
-	written[event.Message] = rememberedEvent{entities: entities, writtenAt: now}
+	written[event.Message] = rememberedEvent{uid: event.InvolvedObject.UID, entities: entities, writtenAt: now}
 
 	// Added again so the entry's expiry follows its last write; a check that
 	// stops reporting leaves the memory by itself.
@@ -715,7 +777,7 @@ func (r *K8sConnector) forgetNodeEvent(nodeName string, event *corev1.Event) {
 
 	key := nodeCheckKey(nodeName, event.Type)
 
-	if written, ok := r.nodeEventMemory().Get(key); ok {
+	if written, ok := r.nodeEventMemory().Get(key); ok && written[event.Message].uid == event.InvolvedObject.UID {
 		delete(written, event.Message)
 
 		if len(written) == 0 {
@@ -728,17 +790,34 @@ func (r *K8sConnector) forgetNodeEvent(nodeName string, event *corev1.Event) {
 // node: those naming one of the recovered entities, or all of them when the
 // healthy report names no entity. Called on a healthy report, so the fault's
 // next occurrence is announced again instead of skipped as a repeat.
-func (r *K8sConnector) forgetNodeCheck(nodeName, checkName string, recovered []string) {
+func (r *K8sConnector) forgetNodeCheck(ctx context.Context, event *protos.HealthEvent) error {
+	key := nodeCheckKey(event.NodeName, event.CheckName)
+	target := r.targetUID(event)
+
+	if target != nil {
+		// The initial report can lack a UID. Verify the recovery before
+		// releasing its memory. No cached Event means no extra Node read.
+		r.nodeEventMu.Lock()
+		_, known := r.nodeEventMemory().Get(key)
+		r.nodeEventMu.Unlock()
+
+		if !known {
+			return nil
+		}
+
+		if _, err := r.readTargetNode(ctx, event.NodeName, target); err != nil {
+			return err
+		}
+	}
+
+	r.forgetMatchingEvents(key, event.NodeName, target, entityKeys(event))
+
+	return nil
+}
+
+func (r *K8sConnector) forgetMatchingEvents(key, nodeName string, target *types.UID, recovered []string) {
 	r.nodeEventMu.Lock()
 	defer r.nodeEventMu.Unlock()
-
-	key := nodeCheckKey(nodeName, checkName)
-
-	if len(recovered) == 0 {
-		r.nodeEventMemory().Remove(key)
-
-		return
-	}
 
 	written, ok := r.nodeEventMemory().Get(key)
 	if !ok {
@@ -746,7 +825,11 @@ func (r *K8sConnector) forgetNodeCheck(nodeName, checkName string, recovered []s
 	}
 
 	for message, remembered := range written {
-		if sharesEntity(remembered.entities, recovered) {
+		if target != nil && remembered.uid != *target && remembered.uid != types.UID(nodeName) {
+			continue
+		}
+
+		if len(recovered) == 0 || sharesEntity(remembered.entities, recovered) {
 			delete(written, message)
 		}
 	}
@@ -773,6 +856,7 @@ func (r *K8sConnector) refreshNodeEvent(
 
 // nodeEventWrite retains one occurrence across both client and connector retries.
 type nodeEventWrite struct {
+	target          *types.UID
 	event           *corev1.Event
 	entities        []string
 	createAttempted bool
@@ -791,15 +875,21 @@ func (r *K8sConnector) writeNodeEvent(ctx context.Context, write *nodeEventWrite
 	)
 
 	remembered, known := r.rememberedNodeEvent(nodeName, event)
-	if known && time.Since(remembered.writtenAt) < nodeEventRefreshInterval {
-		nodeEventOperationsCounter.WithLabelValues(OperationUpdate, StatusSkipped).Inc()
+	skipped := false
 
-		return true, nil
-	}
+	err := retryKubernetesAPIWrite(ctx, isKubernetesConnectorRetryableError, func() error {
+		if write.target != nil {
+			if _, err := r.readTargetNode(ctx, nodeName, write.target); err != nil {
+				return err
+			}
+		}
 
-	err := retryKubernetesAPIWrite(ctx, func(err error) bool {
-		return apierrors.IsConflict(err) || isTemporaryError(err)
-	}, func() error {
+		if known && time.Since(remembered.writtenAt) < nodeEventRefreshInterval {
+			skipped = true
+
+			return nil
+		}
+
 		if known {
 			refreshed, err := r.refreshNodeEvent(ctx, event, nodeName)
 			if refreshed {
@@ -817,6 +907,12 @@ func (r *K8sConnector) writeNodeEvent(ctx context.Context, write *nodeEventWrite
 		tracing.RecordError(span, err)
 
 		return false, fmt.Errorf("failed to write event for node %s: %w", nodeName, err)
+	}
+
+	if skipped {
+		nodeEventOperationsCounter.WithLabelValues(OperationUpdate, StatusSkipped).Inc()
+
+		return true, nil
 	}
 
 	r.rememberNodeEvent(nodeName, event, write.entities)
@@ -945,7 +1041,7 @@ func (r *K8sConnector) constructHealthEventMessage(healthEvent *protos.HealthEve
 		fmt.Fprintf(&message, "%s ", sanitizedMessage)
 	}
 
-	fmt.Fprintf(&message, "Recommended Action=%s;", healthEvent.RecommendedAction.String())
+	fmt.Fprintf(&message, "Recommended Action=%s;", model.GetEffectiveAction(healthEvent).String())
 
 	return message.String()
 }
@@ -993,13 +1089,21 @@ func (r *K8sConnector) createK8sEvent(ctx context.Context, healthEvent *protos.H
 	reason := r.updateHealthEventReason(healthEvent.CheckName, healthEvent.IsHealthy)
 	message := r.fetchHealthEventMessage(healthEvent)
 
+	uid := types.UID(healthEvent.NodeName)
+	check := healthEvent.CheckName
+
+	if target := r.targetUID(healthEvent); target != nil {
+		uid = *target
+		check += "#" + string(uid)
+	}
+
 	return &corev1.Event{
-		Name:      nodeEventName(healthEvent.NodeName, healthEvent.CheckName, reason, message),
+		Name:      nodeEventName(healthEvent.NodeName, check, reason, message),
 		Namespace: DefaultNamespace,
 		InvolvedObject: corev1.ObjectReference{
 			Kind: "Node",
 			Name: healthEvent.NodeName,
-			UID:  types.UID(healthEvent.NodeName),
+			UID:  uid,
 		},
 		Reason:              reason,
 		ReportingController: healthEvent.Agent,
@@ -1069,10 +1173,8 @@ func (r *K8sConnector) prepareHealthEventWrites(
 			writes = append(writes, kubernetesWrite{
 				operation: WriteNodeEvent, nodeName: healthEvent.NodeName,
 				isHealthy: true,
-				run: func(context.Context) error {
-					r.forgetNodeCheck(healthEvent.NodeName, healthEvent.CheckName, entityKeys(healthEvent))
-
-					return nil
+				run: func(ctx context.Context) error {
+					return r.forgetNodeCheck(ctx, healthEvent)
 				},
 			})
 
@@ -1083,7 +1185,9 @@ func (r *K8sConnector) prepareHealthEventWrites(
 			continue
 		}
 
-		write := &nodeEventWrite{event: r.createK8sEvent(ctx, healthEvent), entities: entityKeys(healthEvent)}
+		write := &nodeEventWrite{
+			target: r.targetUID(healthEvent), event: r.createK8sEvent(ctx, healthEvent), entities: entityKeys(healthEvent),
+		}
 		writes = append(writes, kubernetesWrite{
 			operation: WriteNodeEvent, nodeName: healthEvent.NodeName,
 			isHealthy: false,

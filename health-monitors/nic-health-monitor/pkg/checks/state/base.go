@@ -40,6 +40,16 @@ type linkLayerStrategy interface {
 	linkLayer() string
 	formatDeviceDisappearance(device string) string
 	formatPortDisappearance(device string, port int) string
+
+	// outstandingPortEvent rebuilds the unhealthy event for a port reported
+	// earlier and still unhealthy, with the severity it was reported with,
+	// so reassertOutstanding can deliver it to a recreated Node.
+	outstandingPortEvent(current portSnapshot, fatal bool) *pb.HealthEvent
+
+	// confirmsOutstandingPort reports whether the port's current unhealthy
+	// state is one the check reports with the recorded severity. A state
+	// the check ignores or reports less severely does not confirm it.
+	confirmsOutstandingPort(current portSnapshot, fatal bool) bool
 }
 
 // baseStateCheck holds the fields and methods shared by both
@@ -89,10 +99,10 @@ type baseStateCheck struct {
 	// reconciliation replays marked latches — their evidence is current —
 	// and drops unmarked ones with the clear. Seeded from the persisted
 	// ObservedThisBoot flag so provenance survives pod restarts; the
-	// boot-change load zeroes it. Kept as a side map (not cloned per
-	// poll) deliberately: a stale marker after a Discard is harmless
-	// because the latch itself reverts and re-latches through the normal
-	// path.
+	// boot-change load zeroes it. Staged with disappearedLatch: the
+	// re-report to a recreated Node skips unmarked latches, so a poll that
+	// is discarded must not keep a marker change that its latch change
+	// does not keep.
 	windowLatchedDisappearances map[string]bool
 
 	// exemptionLogged de-duplicates the informational management-sibling
@@ -131,6 +141,14 @@ type baseStateCheck struct {
 	// report yet because discovery is uncertain. See waitingSuppressions.
 	suppressionWaiting map[string]bool
 
+	// book records the outstanding reported faults and the Node UID each
+	// was delivered to (see reportBook). Transactional like the latches and
+	// persisted with them. nodeUIDs is where the current Node UID is read,
+	// once per poll into pollNodeUID.
+	book        reportBook
+	nodeUIDs    checks.NodeUIDSource
+	pollNodeUID string
+
 	pending *statePollCommit
 
 	strategy linkLayerStrategy
@@ -146,6 +164,8 @@ type statePollCommit struct {
 	disappearedPortLatch map[string]statefile.DisappearedPortFlag
 	deviceMissCounts     map[string]int
 	suppressedSince      map[string]time.Time
+	windowLatched        map[string]bool
+	book                 reportBook
 	linkLayer            string
 
 	// baselineRan records that this poll performed the baseline
@@ -167,25 +187,7 @@ func (b *baseStateCheck) seedFromPersistedState() {
 	// FATAL downstream doesn't stop being outstanding because the node
 	// rebooted or the discovery scope changed), so the recovery event
 	// can be emitted whenever positive evidence finally arrives.
-	b.anomalousLatch = make(map[string]bool)
-	for card := range b.state.AnomalousCardsFor(b.strategy.linkLayer()) {
-		b.anomalousLatch[card] = true
-	}
-
-	b.disappearedLatch = make(map[string]bool)
-	b.windowLatchedDisappearances = make(map[string]bool)
-
-	for device, flag := range b.state.DisappearedDevicesFor(b.strategy.linkLayer()) {
-		b.disappearedLatch[device] = true
-		if flag.ObservedThisBoot {
-			b.windowLatchedDisappearances[device] = true
-		}
-	}
-
-	b.disappearedPortLatch = make(map[string]statefile.DisappearedPortFlag)
-	for _, flag := range b.state.DisappearedPortsFor(b.strategy.linkLayer()) {
-		b.disappearedPortLatch[portKey(flag.Device, flag.Port)] = flag
-	}
+	b.seedLatches()
 
 	b.deviceMissCounts = b.state.DeviceMissCountsFor(b.strategy.linkLayer())
 	b.exemptionLogged = make(map[string]bool)
@@ -197,6 +199,8 @@ func (b *baseStateCheck) seedFromPersistedState() {
 	// left here are from this boot. While a baseline is owed (a device stayed
 	// unreadable), a pod restart must not restart the wait.
 	b.suppressedSince = persistedSuppressionTimes(persisted)
+
+	b.seedReportedPorts(persisted)
 
 	if b.emitHealthyBaselines || len(persisted) == 0 {
 		return
@@ -223,6 +227,40 @@ func (b *baseStateCheck) seedFromPersistedState() {
 		"port_states", len(b.previousPorts),
 		"known_devices", len(b.previousDevices),
 	)
+}
+
+// seedLatches loads the persisted outstanding-fault latches and the Node UID
+// each was reported to.
+func (b *baseStateCheck) seedLatches() {
+	b.book = newReportBook()
+
+	b.anomalousLatch = make(map[string]bool)
+	for card, flag := range b.state.AnomalousCardsFor(b.strategy.linkLayer()) {
+		b.anomalousLatch[card] = true
+		b.book.nodeUIDs[cardFault(card)] = flag.ReportedNodeUID
+	}
+
+	b.disappearedLatch = make(map[string]bool)
+	b.windowLatchedDisappearances = make(map[string]bool)
+
+	for device, flag := range b.state.DisappearedDevicesFor(b.strategy.linkLayer()) {
+		b.disappearedLatch[device] = true
+		b.book.nodeUIDs[deviceFault(device)] = flag.ReportedNodeUID
+
+		if flag.ObservedThisBoot {
+			b.windowLatchedDisappearances[device] = true
+		}
+	}
+
+	b.disappearedPortLatch = make(map[string]statefile.DisappearedPortFlag)
+	for _, flag := range b.state.DisappearedPortsFor(b.strategy.linkLayer()) {
+		key := portKey(flag.Device, flag.Port)
+		b.book.nodeUIDs[portGoneFault(key)] = flag.ReportedNodeUID
+
+		// The UID lives in the report book; persistState writes it back.
+		flag.ReportedNodeUID = ""
+		b.disappearedPortLatch[key] = flag
+	}
 }
 
 // applyPortHoldDown holds back a port that has just turned unhealthy until it
@@ -529,6 +567,10 @@ func (b *baseStateCheck) buildEvents(
 	var clearEvents []*pb.HealthEvent
 
 	if baselineRun {
+		// The clear voids every fault this check reported; whatever this
+		// poll reports again is recorded afresh.
+		b.book = newReportBook()
+
 		clearEvents = append(clearEvents, b.baselineClearEvent())
 		clearEvents = append(clearEvents, b.reconcileDisappearanceLatches(agg)...)
 		clear(b.anomalousLatch)
@@ -581,6 +623,12 @@ func (b *baseStateCheck) buildEvents(
 			agg.cardActive, agg.cardRole, anomalousCards, evaluatedCards, baselineRun)...)
 		events = append(events, b.releaseStaleFallbackLatches(agg, anomalousCards, evaluatedCards)...)
 	}
+
+	if !baselineRun {
+		events = append(events, b.reassertOutstanding(agg, anomalousCards)...)
+	}
+
+	b.settleReportBook(agg.currentPorts)
 
 	if baselineRun {
 		// Each event stamps its own time.Now(); guard the clear-first
@@ -830,12 +878,7 @@ func (b *baseStateCheck) reconcileDisappearanceLatches(agg pollAggregates) []*pb
 		slog.Info("Baseline run: re-asserting window-latched device disappearance",
 			"device", device, "linkLayer", b.strategy.linkLayer())
 
-		events = append(events, checks.NewHealthEvent(
-			b.nodeName, b.strategy.checkName(),
-			b.strategy.formatDeviceDisappearance(device),
-			checks.DeviceEntities(device),
-			true, false, pb.RecommendedAction_REPLACE_VM, b.processingStrategy,
-		))
+		events = append(events, b.deviceDisappearanceEvent(device))
 	}
 
 	for key, flag := range b.disappearedPortLatch {
@@ -965,13 +1008,7 @@ func (b *baseStateCheck) cardHomogeneityEvents(
 			"active_ports", a.ActiveSeen, "expected_mode", a.ExpectedModeCount,
 		)
 
-		events = append(events, checks.NewHealthEvent(
-			b.nodeName, b.strategy.checkName(),
-			fmt.Sprintf("Card %s (%s) has %d active ports, expected %d (peer mode)",
-				card, a.Role.String(), a.ActiveSeen, a.ExpectedModeCount),
-			checks.DeviceEntities(card),
-			true, false, pb.RecommendedAction_REPLACE_VM, b.processingStrategy,
-		))
+		events = append(events, b.cardAnomalyEvent(card, a))
 	}
 
 	healthyEmitted := make(map[string]bool)
@@ -1078,6 +1115,29 @@ func deviceCardsOf(agg pollAggregates) (map[string]string, map[string]bool) {
 	return deviceCard, liveCards
 }
 
+// cardAnomalyEvent builds the FATAL card event for a card below its role
+// group's decisive mode.
+func (b *baseStateCheck) cardAnomalyEvent(card string, a topology.CardAnomaly) *pb.HealthEvent {
+	return checks.NewHealthEvent(
+		b.nodeName, b.strategy.checkName(),
+		fmt.Sprintf("Card %s (%s) has %d active ports, expected %d (peer mode)",
+			card, a.Role.String(), a.ActiveSeen, a.ExpectedModeCount),
+		checks.DeviceEntities(card),
+		true, false, pb.RecommendedAction_REPLACE_VM, b.processingStrategy,
+	)
+}
+
+// deviceDisappearanceEvent builds the device-scoped FATAL for a device gone
+// from sysfs.
+func (b *baseStateCheck) deviceDisappearanceEvent(device string) *pb.HealthEvent {
+	return checks.NewHealthEvent(
+		b.nodeName, b.strategy.checkName(),
+		b.strategy.formatDeviceDisappearance(device),
+		checks.DeviceEntities(device),
+		true, false, pb.RecommendedAction_REPLACE_VM, b.processingStrategy,
+	)
+}
+
 // cardHealthyEvent builds the IsHealthy card event used for both latch
 // recoveries and baseline runs. Like port recoveries, downstream
 // consumers treat any healthy event as "clear the stale FATAL on this
@@ -1143,6 +1203,11 @@ func (b *baseStateCheck) detectDeviceDisappearance(
 		delete(b.deviceMissCounts, device)
 		b.disappearedLatch[device] = true
 		b.windowLatchedDisappearances[device] = true
+		// Reported to the current Node now: the latch can predate this
+		// report (an unhealthy reappearance keeps it), and its old UID
+		// would make the re-assertion pass report it a second time.
+		elsewhere := b.reportedElsewhere(deviceFault(device))
+		b.book.nodeUIDs[deviceFault(device)] = b.pollNodeUID
 
 		slog.Warn("Device disappeared from sysfs",
 			"device", device, "linkLayer", b.strategy.linkLayer())
@@ -1151,12 +1216,7 @@ func (b *baseStateCheck) detectDeviceDisappearance(
 			b.nodeName, b.strategy.checkName(), device, "",
 		).Inc()
 
-		events = append(events, checks.NewHealthEvent(
-			b.nodeName, b.strategy.checkName(),
-			b.strategy.formatDeviceDisappearance(device),
-			checks.DeviceEntities(device),
-			true, false, pb.RecommendedAction_REPLACE_VM, b.processingStrategy,
-		))
+		events = append(events, forcePublishIf(b.deviceDisappearanceEvent(device), elsewhere))
 	}
 
 	return events, heldMissingState
@@ -1194,6 +1254,10 @@ func (b *baseStateCheck) detectPortDisappearance(
 			LinkLayer:        b.strategy.linkLayer(),
 			ObservedThisBoot: true,
 		}
+		// As for devices: the latch can predate this report. The port's
+		// state fault has the same entities in the platform connector.
+		elsewhere := b.reportedElsewhere(portGoneFault(key), portStateFault(key))
+		b.book.nodeUIDs[portGoneFault(key)] = b.pollNodeUID
 
 		slog.Warn("Port disappeared from sysfs",
 			"device", prev.Device, "port", prev.Port, "linkLayer", b.strategy.linkLayer())
@@ -1202,11 +1266,11 @@ func (b *baseStateCheck) detectPortDisappearance(
 			b.nodeName, b.strategy.checkName(), prev.Device, discovery.PortEntityValue(prev.Port),
 		).Inc()
 
-		events = append(events, b.portEvent(
+		events = append(events, forcePublishIf(b.portEvent(
 			prev.Device, prev.Port,
 			b.strategy.formatPortDisappearance(prev.Device, prev.Port),
 			true, false, pb.RecommendedAction_REPLACE_VM,
-		))
+		), elsewhere))
 	}
 
 	return events
@@ -1220,17 +1284,7 @@ func (b *baseStateCheck) persistState(
 	currentDevices map[string]bool,
 	currentPorts map[string]portSnapshot,
 ) {
-	snapshots := make(map[string]statefile.PortStateSnapshot, len(currentPorts))
-	for k, v := range currentPorts {
-		snapshots[k] = statefile.PortStateSnapshot{
-			Device:          v.Device,
-			Port:            v.Port,
-			State:           v.State,
-			PhysicalState:   v.PhysicalState,
-			LinkLayer:       linkLayer,
-			SuppressedSince: b.suppressedSince[k],
-		}
-	}
+	snapshots := b.portSnapshotsToSave(linkLayer, currentPorts)
 
 	devices := make([]string, 0, len(currentDevices))
 	for d := range currentDevices {
@@ -1239,7 +1293,10 @@ func (b *baseStateCheck) persistState(
 
 	latch := make(map[string]statefile.AnomalousCardFlag, len(b.anomalousLatch))
 	for card := range b.anomalousLatch {
-		latch[card] = statefile.AnomalousCardFlag{LinkLayer: linkLayer}
+		latch[card] = statefile.AnomalousCardFlag{
+			LinkLayer:       linkLayer,
+			ReportedNodeUID: b.book.nodeUIDs[cardFault(card)],
+		}
 	}
 
 	portsChanged := b.state.UpdatePortStates(snapshots, devices, linkLayer)
@@ -1250,19 +1307,62 @@ func (b *baseStateCheck) persistState(
 		disappeared[device] = statefile.DisappearedDeviceFlag{
 			LinkLayer:        linkLayer,
 			ObservedThisBoot: b.windowLatchedDisappearances[device],
+			ReportedNodeUID:  b.book.nodeUIDs[deviceFault(device)],
 		}
 	}
 
 	disappearedChanged := b.state.UpdateDisappearedDevices(disappeared, linkLayer)
 
-	portLatch := make(map[string]statefile.DisappearedPortFlag, len(b.disappearedPortLatch))
-	maps.Copy(portLatch, b.disappearedPortLatch)
-	portLatchChanged := b.state.UpdateDisappearedPorts(portLatch, linkLayer)
+	portLatchChanged := b.state.UpdateDisappearedPorts(b.portLatchToSave(), linkLayer)
 
 	missesChanged := b.state.UpdateDeviceMissCounts(b.deviceMissCounts, linkLayer)
 
 	b.saveState(linkLayer,
 		portsChanged || latchChanged || disappearedChanged || portLatchChanged || missesChanged)
+}
+
+// portSnapshotsToSave converts the committed port snapshots to their
+// persisted form, with the first-poll suppression times and the report book.
+func (b *baseStateCheck) portSnapshotsToSave(
+	linkLayer string, currentPorts map[string]portSnapshot,
+) map[string]statefile.PortStateSnapshot {
+	snapshots := make(map[string]statefile.PortStateSnapshot, len(currentPorts))
+
+	for k, v := range currentPorts {
+		fatal, reported := b.book.ports[k]
+
+		snap := statefile.PortStateSnapshot{
+			Device:            v.Device,
+			Port:              v.Port,
+			State:             v.State,
+			PhysicalState:     v.PhysicalState,
+			LinkLayer:         linkLayer,
+			SuppressedSince:   b.suppressedSince[k],
+			ReportedUnhealthy: reported,
+			ReportedFatal:     fatal,
+		}
+
+		if reported {
+			snap.ReportedNodeUID = b.book.nodeUIDs[portStateFault(k)]
+		}
+
+		snapshots[k] = snap
+	}
+
+	return snapshots
+}
+
+// portLatchToSave returns the port-disappearance latch with the Node UID
+// each entry was reported to.
+func (b *baseStateCheck) portLatchToSave() map[string]statefile.DisappearedPortFlag {
+	portLatch := make(map[string]statefile.DisappearedPortFlag, len(b.disappearedPortLatch))
+
+	for key, flag := range b.disappearedPortLatch {
+		flag.ReportedNodeUID = b.book.nodeUIDs[portGoneFault(key)]
+		portLatch[key] = flag
+	}
+
+	return portLatch
 }
 
 // saveState writes the shared state file when something changed or when

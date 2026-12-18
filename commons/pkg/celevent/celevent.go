@@ -31,6 +31,7 @@ import (
 	"cel.dev/cel-go/common/types/traits"
 	"cel.dev/cel-go/ext"
 
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 )
 
@@ -117,6 +118,9 @@ func (f *Filter) Matches(event *pb.HealthEvent) (bool, error) {
 // errorCode and metadata are both cloned. CEL evaluation cannot mutate them, but this is
 // exported, and handing a caller the event's own slice and map would let it mutate the
 // event through the returned map.
+//
+// For an escalation ladder, recommendedAction and customRecommendedAction show the first tier, as every component
+// that reads the action does, and escalationActions holds the whole ladder.
 func BuildEventMap(event *pb.HealthEvent) map[string]any {
 	return map[string]any{
 		"agent":             event.GetAgent(),
@@ -125,13 +129,14 @@ func BuildEventMap(event *pb.HealthEvent) map[string]any {
 		"errorCode":         slices.Clone(event.GetErrorCode()),
 		"isFatal":           event.GetIsFatal(),
 		"isHealthy":         event.GetIsHealthy(),
-		"recommendedAction": event.GetRecommendedAction().String(),
+		"recommendedAction": model.GetEffectiveAction(event).String(),
 		"nodeName":          event.GetNodeName(),
 		"metadata":          maps.Clone(event.GetMetadata()),
 		"message":           event.GetMessage(),
 		// Bound as sent. Ingress does not clear it for a built-in action, so match it
 		// together with recommendedAction == 'CUSTOM'.
-		"customRecommendedAction": event.GetCustomRecommendedAction(),
+		"customRecommendedAction": model.GetEffectiveCustomAction(event),
+		"escalationActions":       slices.Clone(event.GetEscalationActions()),
 		"generatedTimestamp":      event.GetGeneratedTimestamp().AsTime(),
 		"processingStrategy":      event.GetProcessingStrategy().String(),
 		"entitiesImpacted":        entityMaps(event.GetEntitiesImpacted()),
