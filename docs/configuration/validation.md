@@ -127,6 +127,8 @@ lifecycle-manager:
 
 With this setting, each rack gets its own ValidationRequest. As a result, the release of the nodes in one rack does not wait for a slow or failed node in a different rack. maxConcurrentGroups applies to each ValidationRequest, so with groupByLabel each label value has its own budget.
 
+The controller checks the criteria again when a batch closes. With groupByLabel, a node that becomes eligible late can start its own rack's batch instead of joining one that closes sooner, so it is more likely to age out of a time-based criterion such as recently-joined before its batch closes. Keep that age limit longer than batchPeriodSeconds plus the time a node takes to become eligible.
+
 Use a label that does not change during the life of a node, such as a topology label. A node stays in the batch that it joined when it became eligible, even if its label value changes later.
 
 ## Enabling Post-Remediation Validation
