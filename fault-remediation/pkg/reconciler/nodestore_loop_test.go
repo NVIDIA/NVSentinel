@@ -298,6 +298,10 @@ func TestRemediationLabel_Outcomes_MapToDatabaseLabels(t *testing.T) {
 		statemanager.RemediationFailedLabelValue, statemanager.RemediationStoppedLabelValue,
 	}
 	failedFrom := append([]statemanager.NVSentinelStateLabelValue{statemanager.DrainSucceededLabelValue}, ownValues...)
+	stoppedFrom := []statemanager.NVSentinelStateLabelValue{
+		statemanager.DrainSucceededLabelValue, statemanager.RemediationSucceededLabelValue,
+		statemanager.RemediationFailedLabelValue, statemanager.RemediationStoppedLabelValue,
+	}
 
 	tests := []struct {
 		name     string
@@ -313,9 +317,6 @@ func TestRemediationLabel_Outcomes_MapToDatabaseLabels(t *testing.T) {
 	}{
 		{name: "unsupported action", faults: []datastore.NodeFault{unsupported},
 			want: statemanager.RemediationFailedLabelValue, wantFrom: failedFrom, wantUnsupported: 1},
-		{name: "scoped action without its entity", faults: []datastore.NodeFault{resetWithoutGPU},
-			want: statemanager.RemediationFailedLabelValue, wantFrom: failedFrom, wantUnsupported: 1,
-			unsupportedAction: "COMPONENT_RESET"},
 		{name: "group with no attempts left and no record", faults: []datastore.NodeFault{reset}, spent: true,
 			want: statemanager.RemediationFailedLabelValue, wantFrom: failedFrom, wantSkipped: 1},
 		{name: "covering Running record", faults: []datastore.NodeFault{reset},
@@ -336,6 +337,12 @@ func TestRemediationLabel_Outcomes_MapToDatabaseLabels(t *testing.T) {
 			records: []datastore.RemediationRecord{record(datastore.RecordStateRunning)},
 			stopped: []datastore.OrderKey{unsupported.Order},
 			want:    statemanager.RemediationSucceededLabelValue, wantFrom: ownValues},
+		{name: "stopped fault alone", faults: []datastore.NodeFault{unsupported},
+			stopped: []datastore.OrderKey{unsupported.Order},
+			want:    statemanager.RemediationStoppedLabelValue, wantFrom: stoppedFrom},
+		// As in database mode (ADR-064), remediation-stopped needs every active fault stopped.
+		{name: "a fault waiting for its entity blocks a stop", faults: []datastore.NodeFault{unsupported, resetWithoutGPU},
+			stopped: []datastore.OrderKey{unsupported.Order}},
 		{name: "failed wins over succeeded", faults: []datastore.NodeFault{reset, unsupported},
 			records: []datastore.RemediationRecord{record(datastore.RecordStateSucceeded)},
 			want:    statemanager.RemediationFailedLabelValue, wantFrom: failedFrom, wantUnsupported: 1},
@@ -383,6 +390,59 @@ func TestRemediationLabel_Outcomes_MapToDatabaseLabels(t *testing.T) {
 			assert.Equal(t, tt.wantSkipped,
 				getCounterVecValue(t, metrics.EventsProcessed, metrics.CRStatusSkipped, node)-skippedBefore,
 				"a fault of a group with no attempts left counts once")
+		})
+	}
+}
+
+// A scoped fault without its entity waits, as in database mode (#2507): no record, no attempt, no failed label, and
+// no pass error, so the other records of the node keep their own delay. Each pass counts it. An action with no
+// configuration still fails.
+func TestDecideCandidates_ScopedFaultWithoutItsEntity_WaitsWithoutFailing(t *testing.T) {
+	tests := []struct {
+		name          string
+		fault         datastore.NodeFault
+		action        string
+		wantLabel     statemanager.NVSentinelStateLabelValue
+		wantSelection float64 // the impacted_entity_selection_error count after two passes
+		wantFailed    float64 // the unsupported count after two passes
+	}{
+		{name: "COMPONENT_RESET without a GPU_UUID entity", fault: unitReset(13, "48", ""),
+			action: "COMPONENT_RESET", wantSelection: 2},
+		{name: "action with no configuration", fault: unitFault(12, protos.RecommendedAction_CONTACT_SUPPORT, "79", unitGPU1),
+			action: "CONTACT_SUPPORT", wantLabel: statemanager.RemediationFailedLabelValue, wantFailed: 1},
+	}
+
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node := "unit-no-entity-" + strconv.Itoa(i)
+			annotations := &MockNodeAnnotationManager{}
+			r := unitReconciler(restartAndResetRemediationActions, 2, annotations)
+			v := unitView([]datastore.NodeFault{tt.fault}, unitDrained(nil, tt.fault))
+			v.Node = node
+
+			unsupportedBefore := getCounterVecValue(t, metrics.TotalUnsupportedRemediationActions, tt.action, node)
+			selectionBefore := getCounterVecValue(t, metrics.ProcessingErrors, "impacted_entity_selection_error", node)
+
+			for range 2 {
+				state, _, err := annotations.GetRemediationState(t.Context(), node)
+				require.NoError(t, err)
+
+				p := &nodePass{name: node, v: v, node: &corev1.Node{}, held: unitHeld(tt.fault), state: state}
+
+				// The NodeStore of unitReconciler refuses every write, so no error here means no record was written.
+				label, _, err := r.decideCandidates(t.Context(), p)
+				require.NoError(t, err)
+				assert.Equal(t, tt.wantLabel, label)
+				assert.Empty(t, p.errs, "no pass error")
+				assert.Zero(t, p.requeue, "no requeue of its own")
+			}
+
+			assert.Empty(t, v.Remediation.Remediations, "no record")
+			assert.Empty(t, annotations.attemptCounts, "no attempt")
+			assert.Equal(t, tt.wantFailed,
+				getCounterVecValue(t, metrics.TotalUnsupportedRemediationActions, tt.action, node)-unsupportedBefore)
+			assert.Equal(t, tt.wantSelection,
+				getCounterVecValue(t, metrics.ProcessingErrors, "impacted_entity_selection_error", node)-selectionBefore)
 		})
 	}
 }
