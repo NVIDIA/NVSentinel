@@ -140,18 +140,23 @@ func (f *ClientFactory) createPostgreSQLDatabaseClient(
 // the connection.
 const pingRetryMaxDelay = 30 * time.Second
 
+// pingLastAttemptLead is how long before the ping timeout the last ping goes
+// out, so that PostgreSQL still has time to answer it.
+const pingLastAttemptLead = time.Second
+
 // pingUntilConnected pings PostgreSQL until a ping succeeds, as the MongoDB
 // client does at start, and gives up once the ping timeout passes
 // (MONGODB_PING_TIMEOUT_TOTAL_SECONDS, 300 seconds by default). The first
 // pause is the ping interval (MONGODB_PING_INTERVAL_SECONDS, 5 seconds by
 // default), and each pause after it is twice as long, up to
-// pingRetryMaxDelay, with jitter. Every node's platform connector connects
-// here when its pod starts, and PostgreSQL refuses connections for a while
-// when all its connection slots are taken or while it restarts. A start that
-// ended on the first refusal would restart the pod, and kubelet waits longer
-// after each restart. Every refused attempt costs PostgreSQL a new backend, so
-// the growing, jittered pauses keep a fleet that starts together from
-// flooding it with attempts.
+// pingRetryMaxDelay, with jitter. A pause that would end past the timeout is
+// cut short, so the last ping goes out pingLastAttemptLead before the timeout.
+// Every node's platform connector connects here when its pod starts, and
+// PostgreSQL refuses connections for a while when all its connection slots
+// are taken or while it restarts. A start that ended on the first refusal
+// would restart the pod, and kubelet waits longer after each restart. Every
+// refused attempt costs PostgreSQL a new backend, so the growing, jittered
+// pauses keep a fleet that starts together from flooding it with attempts.
 func pingUntilConnected(ctx context.Context, db *sql.DB, timeouts config.TimeoutConfig) error {
 	if timeouts == nil {
 		return db.PingContext(ctx)
@@ -177,10 +182,12 @@ func pingUntilConnected(ctx context.Context, db *sql.DB, timeouts config.Timeout
 			return nil
 		}
 
-		delay := nextDelay()
-		if ctx.Err() != nil || interval <= 0 || time.Now().Add(delay).After(deadline) {
+		remaining := time.Until(deadline) - pingLastAttemptLead
+		if ctx.Err() != nil || interval <= 0 || remaining <= 0 {
 			return fmt.Errorf("gave up after %d attempts in %s: %w", attempt, timeout, err)
 		}
+
+		delay := min(nextDelay(), remaining)
 
 		slog.WarnContext(ctx, "Could not connect to PostgreSQL, retrying",
 			"error", err, "attempt", attempt, "retryDelay", delay, "timeout", timeout)

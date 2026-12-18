@@ -127,6 +127,33 @@ func TestCreatePostgreSQLDatabaseClient_NoAnswerWithinPingTimeout_Fails(t *testi
 	require.NoError(t, mock.ExpectationsWereMet(), "pinged within the timeout, then closed the pool")
 }
 
+// TestCreatePostgreSQLDatabaseClient_PauseLongerThanTheTimeLeft_PingsOnceMore
+// checks that the retries use the whole ping timeout. With an interval one
+// second under the timeout, the first pause of 299 to 448 seconds would nearly
+// always end past the timeout. The pause is cut short, and one more ping goes
+// out a second before the timeout.
+func TestCreatePostgreSQLDatabaseClient_PauseLongerThanTheTimeLeft_PingsOnceMore(t *testing.T) {
+	f := newPostgreSQLFactory(t, "299", "300")
+
+	synctest.Test(t, func(t *testing.T) {
+		db, mock, err := sqlmock.New(sqlmock.MonitorPingsOption(true))
+		require.NoError(t, err)
+
+		mock.ExpectPing().WillReturnError(tooManyClients)
+		mock.ExpectPing()
+		mock.ExpectClose()
+
+		start := time.Now()
+
+		c, err := f.createPostgreSQLDatabaseClient(t.Context(), func(string) (*sql.DB, error) { return db, nil })
+		require.NoError(t, err, "the time left before the timeout is used for one more ping")
+		assert.Equal(t, 299*time.Second, time.Since(start))
+
+		require.NoError(t, c.Close(t.Context()))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
 // TestCreatePostgreSQLDatabaseClient_ContextEndsWhileWaiting_StopsAtOnce checks
 // that a start that is canceled while it waits for the next attempt returns at
 // once instead of waiting out the interval.
