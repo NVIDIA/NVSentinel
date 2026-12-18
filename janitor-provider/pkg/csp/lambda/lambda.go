@@ -44,6 +44,10 @@ const (
 	// APIEndpointEnvVar overrides the Lambda Cloud API base URL.
 	APIEndpointEnvVar = "LAMBDA_API_ENDPOINT"
 
+	// APIEndpointOverrideEnvVar points the provider at a fake Lambda API, which
+	// is sent no credential.
+	APIEndpointOverrideEnvVar = "LAMBDA_API_ENDPOINT_OVERRIDE"
+
 	providerIDPrefix = "lambda://"
 
 	// requestRefSeparator joins the requestRef fields below.
@@ -83,8 +87,25 @@ func NewClient(api InstanceAPI) *Client {
 }
 
 // NewClientFromEnv creates a Lambda client from LAMBDA_API_ENDPOINT (optional)
-// and LAMBDA_API_KEY.
+// and LAMBDA_API_KEY, or from LAMBDA_API_ENDPOINT_OVERRIDE with no credential.
 func NewClientFromEnv(_ context.Context) (*Client, error) {
+	httpClient := &http.Client{
+		Timeout:   apiTimeout,
+		Transport: auditlogger.NewAuditingRoundTripper(http.DefaultTransport),
+	}
+
+	if override := os.Getenv(APIEndpointOverrideEnvVar); override != "" {
+		endpoint, err := commonslambda.NormalizeEndpointOverride(APIEndpointOverrideEnvVar, override)
+		if err != nil {
+			return nil, fmt.Errorf("resolve Lambda API endpoint override: %w", err)
+		}
+
+		slog.Warn("Using a Lambda API endpoint override, no credential is sent", "endpoint", endpoint)
+
+		return NewClient(commonslambda.NewClient(endpoint,
+			commonslambda.WithHTTPClient(httpClient), commonslambda.WithoutCredential())), nil
+	}
+
 	endpoint, err := endpointFromEnv()
 	if err != nil {
 		return nil, err
@@ -96,11 +117,6 @@ func NewClientFromEnv(_ context.Context) (*Client, error) {
 			"no Lambda credential: set %s, or annotate the ServiceAccount with lambda.ai/identity-lrn so the "+
 				"pod-identity webhook injects %s",
 			commonslambda.APIKeyEnvVar, commonslambda.IdentityLRNEnvVar)
-	}
-
-	httpClient := &http.Client{
-		Timeout:   apiTimeout,
-		Transport: auditlogger.NewAuditingRoundTripper(http.DefaultTransport),
 	}
 
 	slog.Info("Using Lambda Cloud API", "authMode", mode)
