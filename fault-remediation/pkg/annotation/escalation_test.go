@@ -43,6 +43,7 @@ func TestEscalationState_RecordsEachTierAndClears(t *testing.T) {
 	assert.Equal(t, 2, current.Tier)
 	assert.Equal(t, []string{"cr-1", "cr-2"}, current.Requests)
 	assert.Equal(t, "RESTART_BM", current.Action())
+	assert.Equal(t, "restart", current.Group, "the CR of the current tier must be read with the group it was created for")
 
 	// Ending the session of the groups keeps the escalation, so the annotation must stay.
 	require.NoError(t, m.RemoveGroupsFromState(ctx, nodeName, []string{"reset", "restart"}))
@@ -53,6 +54,7 @@ func TestEscalationState_RecordsEachTierAndClears(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 3, state.Escalations["fault"].Tier)
 	assert.Empty(t, state.Escalations["fault"].Request(), "a CONTACT_SUPPORT tier has no CR")
+	assert.Empty(t, state.Escalations["fault"].Group)
 
 	require.NoError(t, m.ClearEscalation(ctx, nodeName, "fault"))
 

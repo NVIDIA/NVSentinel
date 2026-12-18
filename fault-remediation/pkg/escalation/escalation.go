@@ -23,6 +23,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
 	"github.com/nvidia/nvsentinel/commons/pkg/managed"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/config"
@@ -107,12 +108,12 @@ type Drop struct {
 
 // Filter returns the tiers of the ladder that fault-remediation can run, in order, and the tiers that it drops:
 //   - a tier whose action has no maintenance.actions entry, except CONTACT_SUPPORT;
-//   - a device tier that repairs another kind of device than the tier before it, because every tier keeps the
-//     entities of the fault;
+//   - a device tier that repairs another kind of device than the tier before it, or a kind of device that the fault
+//     has no entity of, because every tier keeps the entities of the fault;
 //   - each tier after a handoff tier.
 //
 // A full-node tier can follow any tier, and any tier can follow a full-node tier.
-func Filter(ladder []string, actions map[string]config.MaintenanceResource) ([]string, []Drop) {
+func Filter(he *protos.HealthEvent, ladder []string, actions map[string]config.MaintenanceResource) ([]string, []Drop) {
 	var (
 		tiers   []string
 		drops   []Drop
@@ -131,7 +132,8 @@ func Filter(ladder []string, actions map[string]config.MaintenanceResource) ([]s
 		case !supported:
 			drops = append(drops, Drop{Action: action, Reason: DropUnsupported})
 			continue
-		case resource.ImpactedEntityScope != "" && device != "" && resource.ImpactedEntityScope != device:
+		case resource.ImpactedEntityScope != "" && device != "" && resource.ImpactedEntityScope != device,
+			!hasEntity(he, resource.ImpactedEntityScope):
 			drops = append(drops, Drop{Action: action, Reason: DropOtherDevice})
 			continue
 		}
@@ -142,6 +144,18 @@ func Filter(ladder []string, actions map[string]config.MaintenanceResource) ([]s
 	}
 
 	return tiers, drops
+}
+
+// hasEntity reports whether the event has an entity of the scope. An empty scope is the full node, which every event
+// has.
+func hasEntity(he *protos.HealthEvent, scope string) bool {
+	if scope == "" {
+		return true
+	}
+
+	_, err := eventutil.FirstImpactedEntity(he, scope)
+
+	return err == nil
 }
 
 // IsHandoff reports whether the action hands the node to someone else, so that no tier follows it: CONTACT_SUPPORT

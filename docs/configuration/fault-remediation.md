@@ -329,6 +329,7 @@ fault-remediation reads the ladder once, from the health event that starts the f
 
 - A tier whose action has no entry in `maintenance.actions`, except `CONTACT_SUPPORT`.
 - A tier that repairs another kind of device than the tier before it, for example a NIC tier after a GPU tier. Every tier repairs the entities of the original fault.
+- A tier that repairs a kind of device that the fault has no entity of, for example a NIC tier for a GPU fault.
 - Each tier after a handoff tier.
 
 A handoff tier is the last tier of a ladder. `CONTACT_SUPPORT` gives the node to the operator. An action that creates an ExternalRemediationRequest gives the node to an external system. When a ladder ends at `CONTACT_SUPPORT`, or its last tier fails, fault-remediation sets the node state label to `remediation-failed`. The node stays cordoned.

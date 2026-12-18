@@ -76,6 +76,10 @@ type EscalationState struct {
 
 	// Requests are the maintenance CRs of the tiers, in order. The entry of a CONTACT_SUPPORT tier is empty.
 	Requests []string `json:"requests,omitempty"`
+
+	// Group is the equivalence group of the CR of the current tier. The CR is read with this group, not with a group
+	// computed again from a later event, which can list the entities of the fault in another order.
+	Group string `json:"group,omitempty"`
 }
 
 // Action returns the action of the current tier.

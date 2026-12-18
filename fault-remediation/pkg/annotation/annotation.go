@@ -120,7 +120,7 @@ func (m *NodeAnnotationManager) UpdateRemediationState(ctx context.Context, node
 		}
 
 		if tier != nil {
-			setEscalationTier(state, *tier, crName)
+			setEscalationTier(state, *tier, crName, group)
 		}
 
 		// Marshal to JSON
@@ -480,8 +480,9 @@ func (m *NodeAnnotationManager) RemoveGroupsFromState(ctx context.Context, nodeN
 	return nil
 }
 
-// setEscalationTier records the tier as the current tier of its fault, with crName as its maintenance CR.
-func setEscalationTier(state *RemediationStateAnnotation, tier EscalationTier, crName string) {
+// setEscalationTier records the tier as the current tier of its fault, with crName as its maintenance CR and group as
+// the equivalence group of the CR.
+func setEscalationTier(state *RemediationStateAnnotation, tier EscalationTier, crName, group string) {
 	if state.Escalations == nil {
 		state.Escalations = make(map[string]EscalationState)
 	}
@@ -498,6 +499,7 @@ func setEscalationTier(state *RemediationStateAnnotation, tier EscalationTier, c
 	}
 
 	escalation.Requests[tier.Tier-1] = crName
+	escalation.Group = group
 	state.Escalations[tier.Key] = escalation
 }
 
@@ -506,7 +508,7 @@ func setEscalationTier(state *RemediationStateAnnotation, tier EscalationTier, c
 func (m *NodeAnnotationManager) RecordEscalationTier(ctx context.Context, nodeName string, tier EscalationTier,
 	crName string) error {
 	err := m.updateState(ctx, nodeName, func(state *RemediationStateAnnotation) bool {
-		setEscalationTier(state, tier, crName)
+		setEscalationTier(state, tier, crName, "")
 		return true
 	})
 	if err != nil {

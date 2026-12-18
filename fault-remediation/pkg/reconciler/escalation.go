@@ -119,7 +119,7 @@ func (r *FaultRemediationReconciler) startLadder(ctx context.Context, doc *event
 		return
 	}
 
-	tiers, drops := escalation.Filter(ladder, r.Config.RemediationClient.GetConfig().RemediationActions)
+	tiers, drops := escalation.Filter(doc.HealthEvent, ladder, r.Config.RemediationClient.GetConfig().RemediationActions)
 	for _, drop := range drops {
 		slog.WarnContext(ctx, "Dropped a tier of the escalation ladder",
 			"node", doc.HealthEvent.GetNodeName(), "fault", key, "action", drop.Action, "reason", drop.Reason)
@@ -204,8 +204,7 @@ func (r *FaultRemediationReconciler) tierFailed(ctx context.Context, e ladderEve
 
 	statusChecker := r.Config.RemediationClient.GetStatusChecker()
 
-	state, finishedAt, err := statusChecker.GetCRResult(ctx, current.Action(), request,
-		r.tierGroup(e.doc, current.Action()))
+	state, finishedAt, err := statusChecker.GetCRResult(ctx, current.Action(), request, current.Group)
 	if err != nil {
 		return false, ctrl.Result{}, fmt.Errorf("failed to read the CR of escalation tier %d: %w", current.Tier, err),
 			true
@@ -237,17 +236,6 @@ func cameBack(storedAt, finishedAt time.Time) bool {
 	}
 
 	return storedAt.After(finishedAt.Add(cameBackMargin))
-}
-
-// tierGroup returns the effective equivalence group of the action for the event, or empty when it has none.
-func (r *FaultRemediationReconciler) tierGroup(doc *events.HealthEventDoc, action string) string {
-	groupConfig, err := common.GetGroupConfigForAction(r.Config.RemediationClient.GetConfig().RemediationActions,
-		action, doc.HealthEvent)
-	if err != nil || groupConfig == nil {
-		return ""
-	}
-
-	return groupConfig.EffectiveEquivalenceGroup
 }
 
 // drainCoversTier reports whether the drain of the event covers the action. An action whose group cannot be computed
@@ -286,7 +274,7 @@ func (r *FaultRemediationReconciler) endLadder(ctx context.Context, e ladderEven
 
 // tryClearEscalation clears the escalation of each fault that a healthy event clears. It returns a result to requeue
 // the event with while the CR of the current tier of such a fault still runs, so that the state is cleared after the
-// CR finishes.
+// CR finishes. A deleted node has nothing to clear, and the recovery handler closes the event.
 func (r *FaultRemediationReconciler) tryClearEscalation(ctx context.Context,
 	doc *events.HealthEventDoc) (ctrl.Result, error) {
 	if !r.Config.RemediationClient.GetConfig().Escalation.Enabled {
@@ -296,6 +284,10 @@ func (r *FaultRemediationReconciler) tryClearEscalation(ctx context.Context,
 	nodeName := doc.HealthEvent.GetNodeName()
 
 	state, _, err := r.annotationManager.GetRemediationState(ctx, nodeName)
+	if apierrors.IsNotFound(err) {
+		return ctrl.Result{}, nil
+	}
+
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to read the escalation state of node %s: %w", nodeName, err)
 	}
@@ -307,7 +299,7 @@ func (r *FaultRemediationReconciler) tryClearEscalation(ctx context.Context,
 
 		if request := current.Request(); request != "" {
 			crState, _, err := r.Config.RemediationClient.GetStatusChecker().GetCRResult(ctx, current.Action(),
-				request, r.tierGroup(doc, current.Action()))
+				request, current.Group)
 			if err != nil {
 				return ctrl.Result{}, fmt.Errorf("failed to read the CR of escalation tier %d: %w", current.Tier, err)
 			}

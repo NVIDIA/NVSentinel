@@ -38,6 +38,7 @@ var (
 	gpu0 = &protos.Entity{EntityType: "GPU", EntityValue: "0"}
 	gpu1 = &protos.Entity{EntityType: "GPU", EntityValue: "1"}
 	uuid = &protos.Entity{EntityType: "GPU_UUID", EntityValue: "GPU-aaaa"}
+	nic  = &protos.Entity{EntityType: "NIC", EntityValue: "mlx5_0"}
 )
 
 func TestKey(t *testing.T) {
@@ -84,6 +85,7 @@ func TestFilter(t *testing.T) {
 
 	tests := []struct {
 		name      string
+		event     *protos.HealthEvent
 		ladder    []string
 		wantTiers []string
 		wantDrops []Drop
@@ -106,6 +108,13 @@ func TestFilter(t *testing.T) {
 			wantDrops: []Drop{{Action: "NIC_RESET", Reason: DropOtherDevice}},
 		},
 		{
+			name:      "device tier for a device that the fault has no entity of",
+			event:     gpuFault(nil, gpu0, uuid),
+			ladder:    []string{"RESTART_BM", "NIC_RESET", "CONTACT_SUPPORT"},
+			wantTiers: []string{"RESTART_BM", "CONTACT_SUPPORT"},
+			wantDrops: []Drop{{Action: "NIC_RESET", Reason: DropOtherDevice}},
+		},
+		{
 			name:      "tiers after a handoff",
 			ladder:    []string{"EXTERNAL", "RESTART_BM", "CONTACT_SUPPORT"},
 			wantTiers: []string{"EXTERNAL"},
@@ -118,7 +127,12 @@ func TestFilter(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tiers, drops := Filter(tt.ladder, actions)
+			event := tt.event
+			if event == nil {
+				event = gpuFault(nil, gpu0, uuid, nic)
+			}
+
+			tiers, drops := Filter(event, tt.ladder, actions)
 			assert.Equal(t, tt.wantTiers, tiers)
 			assert.Equal(t, tt.wantDrops, drops)
 		})
