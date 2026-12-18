@@ -63,6 +63,10 @@ type HealthEventStore interface {
 		ctx context.Context, builder QueryBuilder, batchSize int,
 		fn func([]HealthEventWithStatus) error,
 	) error
+
+	// CountHealthEvents returns the number of events in the history that q selects. It returns the error of
+	// q.Validate for a query that it cannot run.
+	CountHealthEvents(ctx context.Context, q HealthEventHistoryQuery) (int64, error)
 }
 
 // QueryBuilder interface for database-agnostic queries

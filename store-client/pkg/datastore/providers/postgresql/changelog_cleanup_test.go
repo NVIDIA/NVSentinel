@@ -543,8 +543,10 @@ func TestNewPostgreSQLStore_Cleanup_StartsOnlyAfterSetup(t *testing.T) {
 	predicate := "((document #>> '{healthevent,metadata,idempotencyKey}'::text[]) IS NOT NULL)"
 	mock.ExpectQuery("SELECT i.indisunique").WithArgs(datastore.HealthEventIdempotencyIndexName, healthEventsTable).
 		WillReturnRows(sqlmock.NewRows([]string{"indisunique", "indisvalid", "indnatts", "indexdef", "predicate"}).AddRow(true, true, 1, definition, predicate))
-	mock.ExpectQuery("SELECT i.indisvalid").WithArgs(changelogResumeIndexName, changelogTable).
-		WillReturnRows(sqlmock.NewRows([]string{"indisvalid"}).AddRow(true))
+	for _, idx := range append([]concurrentIndex{changelogResumeIndex}, analyzerHistoryIndexes...) {
+		mock.ExpectQuery("SELECT i.indisvalid").WithArgs(idx.name, idx.table).
+			WillReturnRows(sqlmock.NewRows([]string{"indisvalid"}).AddRow(true))
+	}
 	mock.ExpectExec("CREATE OR REPLACE FUNCTION").WillReturnResult(sqlmock.NewResult(0, 0))
 	for range 2 {
 		mock.ExpectExec("DO").WillReturnResult(sqlmock.NewResult(0, 0))

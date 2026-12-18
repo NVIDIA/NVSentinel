@@ -312,6 +312,10 @@ func (m *MockHealthEventStore) FindLatestHealthEventByQuery(_ context.Context, _
 	return nil, nil
 }
 
+func (m *MockHealthEventStore) CountHealthEvents(_ context.Context, _ datastore.HealthEventHistoryQuery) (int64, error) {
+	return 0, nil
+}
+
 func (m *MockHealthEventStore) FindHealthEventsByQueryBatched(ctx context.Context, builder datastore.QueryBuilder, batchSize int, fn func([]datastore.HealthEventWithStatus) error) error {
 	if m.FindHealthEventsByQueryBatchedFn != nil {
 		return m.FindHealthEventsByQueryBatchedFn(ctx, builder, batchSize, fn)

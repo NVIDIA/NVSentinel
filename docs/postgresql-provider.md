@@ -304,6 +304,13 @@ Key indexes for performance:
 - `agent` / `csp` - Event source filtering
 - `is_fatal` - Fatal event queries
 - `idx_changelog_resume_all` on `datastore_changelog(table_name, changed_at, id)` - The change stream poll
+- `idx_health_events_analyzer_healthy`, `idx_health_events_analyzer_remediated` and `idx_health_events_analyzer_time` - The history queries of the health events analyzer
+
+### Analyzer History Indexes
+
+A history query of the health events analyzer counts the events of one node in a time window. Each analyzer index starts with `node_name` and ends with the event's `generatedTimestamp` in seconds. Between them, `idx_health_events_analyzer_healthy` holds `isHealthy`, and `idx_health_events_analyzer_remediated` holds `fault_remediated` and `isFatal`. `idx_health_events_analyzer_time` serves the queries that filter on neither. Without them, each history query reads every event of the node.
+
+The components build these indexes at start in the same way as the changelog resume index below.
 
 ### Changelog Resume Index
 

@@ -1,0 +1,141 @@
+// Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build integration
+
+package postgresql
+
+import (
+	"database/sql"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
+	"github.com/nvidia/nvsentinel/store-client/pkg/datastore/historytest"
+	"github.com/nvidia/nvsentinel/store-client/pkg/query"
+)
+
+// CountHealthEvents on the real PostgreSQL store: the base predicate, the window ends, and the conditions in the
+// form that the analyzer compiles, on events stored as platform-connectors and fault-remediation store them.
+func TestCountHealthEvents_Integration_CountsTheHistory(t *testing.T) {
+	db, _ := openEventsCleanupIntegrationDB(t, "history_count")
+	store := NewPostgreSQLHealthEventStore(db)
+
+	historytest.Run(t, store, func(t *testing.T, events []historytest.Event) {
+		saveHistoryEvents(t, db, store, events)
+	})
+}
+
+// Each history query shape uses the analyzer index made for it. The planner prefers a sequential scan on a small
+// table, so the test turns sequential scans off: then a plan that reads the analyzer index shows that the index
+// expressions match the query's.
+func TestCountHealthEvents_Integration_UsesTheAnalyzerIndexes(t *testing.T) {
+	db, _ := openEventsCleanupIntegrationDB(t, "history_plan")
+	store := NewPostgreSQLHealthEventStore(db)
+
+	tests := []struct {
+		name      string
+		condition query.Condition
+		wantIndex string
+	}{
+		{name: "isHealthy", condition: historytest.IsHealthy(false), wantIndex: "idx_health_events_analyzer_healthy"},
+		{
+			name:      "faultRemediated and isFatal",
+			condition: query.And(historytest.Remediated(true), historytest.IsFatal(true)),
+			wantIndex: "idx_health_events_analyzer_remediated",
+		},
+		{name: "no equality field", wantIndex: "idx_health_events_analyzer_time"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+
+			conn, err := db.Conn(ctx)
+			require.NoError(t, err)
+			t.Cleanup(func() { conn.Close() })
+
+			_, err = conn.ExecContext(ctx, "SET enable_seqscan = off")
+			require.NoError(t, err)
+
+			where, args := historyWhere(datastore.HealthEventHistoryQuery{
+				NodeName: "node-1", From: historytest.Trigger.Add(-time.Hour), To: historytest.Trigger,
+				Condition: tt.condition,
+			})
+
+			plan := explain(t, conn, "SELECT COUNT(*) FROM health_events WHERE "+where, args)
+			require.Contains(t, plan, tt.wantIndex, "plan:\n%s", plan)
+
+			// The count runs on the same plan.
+			_, err = store.CountHealthEvents(ctx, datastore.HealthEventHistoryQuery{
+				NodeName: "node-1", From: historytest.Trigger.Add(-time.Hour), To: historytest.Trigger,
+				Condition: tt.condition,
+			})
+			require.NoError(t, err)
+		})
+	}
+}
+
+func explain(t *testing.T, conn *sql.Conn, statement string, args []any) string {
+	t.Helper()
+
+	rows, err := conn.QueryContext(t.Context(), "EXPLAIN "+statement, args...)
+	require.NoError(t, err)
+
+	defer rows.Close()
+
+	var plan []string
+
+	for rows.Next() {
+		var line string
+		require.NoError(t, rows.Scan(&line))
+
+		plan = append(plan, line)
+	}
+
+	require.NoError(t, rows.Err())
+
+	return strings.Join(plan, "\n")
+}
+
+// saveHistoryEvents stores each event as platform-connectors does, and writes faultRemediated as
+// fault-remediation does.
+func saveHistoryEvents(t *testing.T, db *sql.DB, store *PostgreSQLHealthEventStore, events []historytest.Event) {
+	t.Helper()
+
+	ctx := t.Context()
+
+	for _, event := range events {
+		require.NoError(t, store.InsertHealthEvents(ctx, &datastore.HealthEventWithStatus{
+			HealthEvent: event.HealthEvent(),
+		}))
+
+		if !event.Remediated {
+			continue
+		}
+
+		var id string
+		require.NoError(t, db.QueryRowContext(ctx,
+			`SELECT id::text FROM health_events WHERE node_name = $1 AND event_type = $2`,
+			event.Node, event.Check).Scan(&id), fmt.Sprintf("event %s on %s", event.Check, event.Node))
+
+		remediated := true
+		require.NoError(t, store.UpdateHealthEventStatus(ctx, id,
+			datastore.HealthEventStatus{FaultRemediated: &remediated}))
+	}
+}
