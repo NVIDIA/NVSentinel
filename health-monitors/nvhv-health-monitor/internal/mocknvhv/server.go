@@ -20,19 +20,24 @@ package mocknvhv
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/reflection"
 	reflectionv1 "google.golang.org/grpc/reflection/grpc_reflection_v1"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/dynamicpb"
+	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/verdict"
 )
@@ -162,16 +167,22 @@ func readRequest(m *dynamicpb.Message) verdict.Request {
 
 	fields := m.Descriptor().Fields()
 	if fd := fields.ByName("xid_from"); fd != nil && m.Has(fd) {
-		v := m.Get(fd).Int()
-		r.XidFrom = &v
+		t := readTimestamp(m.Get(fd).Message())
+		r.XidFrom = &t
 	}
 
 	if fd := fields.ByName("xid_to"); fd != nil && m.Has(fd) {
-		v := m.Get(fd).Int()
-		r.XidTo = &v
+		t := readTimestamp(m.Get(fd).Message())
+		r.XidTo = &t
 	}
 
 	return r
+}
+
+func readTimestamp(m protoreflect.Message) time.Time {
+	f := m.Descriptor().Fields()
+
+	return time.Unix(m.Get(f.ByName("seconds")).Int(), m.Get(f.ByName("nanos")).Int())
 }
 
 // encode writes a verdict into a dynamic message of the served schema.
@@ -186,6 +197,13 @@ func encode(md protoreflect.MessageDescriptor, v *verdict.Verdict) *dynamicpb.Me
 		results.Append(protoreflect.ValueOfMessage(encodeResult(fields.ByName("check_results").Message(), r)))
 	}
 
+	if skippedFD := fields.ByName("skipped_checks"); skippedFD != nil {
+		skipped := m.Mutable(skippedFD).List()
+		for _, r := range v.Skipped {
+			skipped.Append(protoreflect.ValueOfMessage(encodeResult(skippedFD.Message(), r)))
+		}
+	}
+
 	return m
 }
 
@@ -197,6 +215,11 @@ func encodeResult(md protoreflect.MessageDescriptor, r verdict.Result) protorefl
 	m.Set(f.ByName("severity"), enumValue(f.ByName("severity"), string(r.Severity)))
 	m.Set(f.ByName("category"), enumValue(f.ByName("category"), r.Category))
 	m.Set(f.ByName("skipped"), protoreflect.ValueOfBool(r.Skipped))
+
+	if skipReasonFD := f.ByName("skip_reason"); skipReasonFD != nil && r.SkipReason != "" {
+		m.Set(skipReasonFD, enumValue(skipReasonFD, r.SkipReason))
+	}
+
 	appendStrings(m, f.ByName("messages"), r.Messages)
 	appendStrings(m, f.ByName("affected_entities"), r.AffectedEntities)
 
@@ -208,8 +231,14 @@ func encodeResult(md protoreflect.MessageDescriptor, r verdict.Result) protorefl
 		m.Set(f.ByName("recommended_action"), protoreflect.ValueOfMessage(am))
 	}
 
-	observed := m.Mutable(f.ByName("observed_values")).Map()
-	valueDesc := f.ByName("observed_values").MapValue().Message()
+	encodeObservedValues(m, f.ByName("observed_values"), r)
+
+	return m
+}
+
+func encodeObservedValues(m *dynamicpb.Message, observedFD protoreflect.FieldDescriptor, r verdict.Result) {
+	observed := m.Mutable(observedFD).Map()
+	valueDesc := observedFD.MapValue().Message()
 
 	for k, s := range r.ObservedStrings {
 		vm := dynamicpb.NewMessage(valueDesc)
@@ -217,7 +246,41 @@ func encodeResult(md protoreflect.MessageDescriptor, r verdict.Result) protorefl
 		observed.Set(protoreflect.ValueOfString(k).MapKey(), protoreflect.ValueOfMessage(vm))
 	}
 
-	return m
+	if r.DCGMUnknownCodes != nil {
+		observed.Set(protoreflect.ValueOfString("dcgm_unknown_codes").MapKey(),
+			protoreflect.ValueOfMessage(encodeValue(valueDesc, r.DCGMUnknownCodes)))
+	}
+
+	if r.XidEvents != nil {
+		observed.Set(protoreflect.ValueOfString("events").MapKey(),
+			protoreflect.ValueOfMessage(encodeValue(valueDesc, r.XidEvents)))
+	}
+}
+
+// Encode Xid lists and DCGM maps as google.protobuf.Value on the wire, even
+// when the test schema declares a different observed value type.
+func encodeValue(valueDesc protoreflect.MessageDescriptor, value any) *dynamicpb.Message {
+	data, err := json.Marshal(value)
+	if err != nil {
+		panic(err)
+	}
+
+	v := &structpb.Value{}
+	if err := protojson.Unmarshal(data, v); err != nil {
+		panic(err)
+	}
+
+	raw, err := proto.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+
+	vm := dynamicpb.NewMessage(valueDesc)
+	if err := proto.Unmarshal(raw, vm); err != nil {
+		panic(err)
+	}
+
+	return vm
 }
 
 func enumValue(fd protoreflect.FieldDescriptor, name string) protoreflect.Value {

@@ -36,10 +36,14 @@ use_postgresql = os.getenv('USE_POSTGRESQL', '0') == '1'
 disable_tls = os.getenv('DISABLE_TLS', '0') == '1'
 use_percona_env = os.getenv('USE_PERCONA', '0') == '1'
 use_pc_deployment = os.getenv('USE_DEPLOYMENT_PLATFORM_CONNECTOR', '0') == '1'
+use_kubernetes_datastore = os.getenv('USE_KUBERNETES_DATASTORE', '0') == '1'
+use_mongodb = not use_postgresql and not use_kubernetes_datastore
 user_values_file = os.getenv('NVSENTINEL_VALUES_FILE', '')
 print_values = os.getenv('PRINT_HELM_VALUES', '0') == '1'
 
-if use_postgresql:
+if use_kubernetes_datastore:
+    print("Using Kubernetes mode, with NodeHealth objects and no database (USE_KUBERNETES_DATASTORE=1)")
+elif use_postgresql:
     print("Using PostgreSQL as datastore (USE_POSTGRESQL=1)")
 elif disable_tls and use_percona_env:
     print("Using Percona MongoDB without TLS (DISABLE_TLS=1, USE_PERCONA=1)")
@@ -231,7 +235,9 @@ values_files = [
 ]
 
 # Add datastore-specific values
-if use_postgresql:
+if use_kubernetes_datastore:
+    values_files.append('../distros/kubernetes/nvsentinel/values-tilt-kubernetes.yaml')
+elif use_postgresql:
     values_files.append('../distros/kubernetes/nvsentinel/values-tilt-postgresql.yaml')
 elif disable_tls and use_percona_env:
     values_files.append('../distros/kubernetes/nvsentinel/values-tilt-mongodb-tls-disabled-percona.yaml')
@@ -293,7 +299,7 @@ local_resource(
 k8s_yaml(yaml)
 
 # Check if using Percona operator (only relevant when using MongoDB)
-use_percona = effective_values.get('mongodb-store', {}).get('usePerconaOperator', False) if not use_postgresql else False
+use_percona = effective_values.get('mongodb-store', {}).get('usePerconaOperator', False) if use_mongodb else False
 # Job name is create-mongodb-database-<ttl>-<hash>; read it from the render.
 mongodb_init_job = None
 for obj in decode_yaml_stream(yaml):
@@ -303,15 +309,23 @@ for obj in decode_yaml_stream(yaml):
     if obj.get('kind') == 'Job' and labels.get('app.kubernetes.io/name') == 'create-mongodb-database':
         mongodb_init_job = obj['metadata']['name']
         break
-if not mongodb_init_job and not use_postgresql:
+if not mongodb_init_job and use_mongodb:
     fail('could not find create-mongodb-database Job in the rendered chart')
 if use_percona:
     print("Using Percona MongoDB Operator for MongoDB installation.")
-else:
+elif use_mongodb:
     print("Using bitnami MongoDB installation.")
 
 # Determine datastore resource name
-if use_postgresql:
+if use_kubernetes_datastore:
+    # The modules of Kubernetes mode need the NodeHealth CRD at start, so the CRD takes the place of the database.
+    k8s_resource(
+        new_name='nodehealth-crd',
+        objects=['nodehealths.healthevents.dgxc.nvidia.com:customresourcedefinition'],
+    )
+    datastore_resource = 'nodehealth-crd'
+    k8s_resource('nvsentinel-ttl-controller', resource_deps=[datastore_resource])
+elif use_postgresql:
     datastore_resource = 'nvsentinel-postgresql'
 else:
     datastore_resource = 'mongodb' if not use_percona else mongodb_init_job
@@ -324,9 +338,20 @@ cert_manager_objects = [
     'janitor-webhook-cert:certificate',
     'janitor-selfsigned-issuer:issuer',
     'janitor-provider-grpc-cert:certificate',
+]
+# lifecycle-manager renders these only with webhook.certProvider cert-manager,
+# and Tilt fails on a missing object.
+rendered_cert_manager = {}
+for obj in decode_yaml_stream(yaml):
+    if obj and obj.get('kind') in ('Certificate', 'Issuer'):
+        rendered_cert_manager['%s:%s' % (obj['metadata']['name'], obj['kind'].lower())] = True
+lifecycle_manager_cert = 'lifecycle-manager-webhook-cert:certificate' in rendered_cert_manager
+for name in [
     'lifecycle-manager-webhook-cert:certificate',
     'lifecycle-manager-selfsigned-issuer:issuer',
-]
+]:
+    if name in rendered_cert_manager:
+        cert_manager_objects.append(name)
 if preflight_enabled:
     # Only the cert-manager provider renders these; other webhook.certProvider
     # values render none of them, and Tilt fails on a missing object.
@@ -343,21 +368,30 @@ if preflight_enabled:
         if name in rendered_cert_manager:
             cert_manager_objects.append(name)
 if use_pc_deployment:
-    cert_manager_objects.extend([
+    # Only the cert-manager provider renders these; with tls.certProvider
+    # user-supplied, Tilt would fail on the missing objects.
+    for name in [
         'platform-connector-deployment-selfsigned-issuer:issuer',
         'platform-connector-deployment-ca:certificate',
         'platform-connector-deployment-ca-issuer:issuer',
         'platform-connector-deployment-grpc-cert:certificate',
-    ])
+    ]:
+        if name in rendered_cert_manager:
+            cert_manager_objects.append(name)
 if use_postgresql:
-    cert_manager_objects.extend([
+    # The chart renders these only without
+    # global.datastore.auth.clientCertSecretName; with it, Tilt would fail on
+    # the missing objects.
+    for name in [
         'postgresql-root-ca:certificate',
         'postgresql-ca-issuer:issuer',
         'selfsigned-ca-issuer:issuer',
         'postgresql-server-cert:certificate',
-        'postgresql-client-cert:certificate'
-    ])
-elif not disable_tls:
+        'postgresql-client-cert:certificate',
+    ]:
+        if name in rendered_cert_manager:
+            cert_manager_objects.append(name)
+elif not disable_tls and use_mongodb:
     # MongoDB cert-manager resources only needed when TLS is enabled
     if use_percona:
         cert_manager_objects.append('mongo-app-client-cert:certificate')
@@ -400,16 +434,19 @@ k8s_resource(
     resource_deps=['janitor', 'wait-for-janitor-provider-cert'],
 )
 
-local_resource(
-    'wait-for-lifecycle-manager-cert',
-    cmd='kubectl wait --for=condition=Ready --timeout=300s certificate/lifecycle-manager-webhook-cert -n nvsentinel',
-    resource_deps=['cert-manager-resources'],
-    allow_parallel=True,
-)
+lifecycle_manager_deps = ['nvcre-certification-crd']
+if lifecycle_manager_cert:
+    local_resource(
+        'wait-for-lifecycle-manager-cert',
+        cmd='kubectl wait --for=condition=Ready --timeout=300s certificate/lifecycle-manager-webhook-cert -n nvsentinel',
+        resource_deps=['cert-manager-resources'],
+        allow_parallel=True,
+    )
+    lifecycle_manager_deps.insert(0, 'wait-for-lifecycle-manager-cert')
 
 k8s_resource(
     'lifecycle-manager',
-    resource_deps=['wait-for-lifecycle-manager-cert', 'nvcre-certification-crd'],
+    resource_deps=lifecycle_manager_deps,
 )
 
 if use_percona:
@@ -425,8 +462,8 @@ if use_percona:
         resource_deps=['nvsentinel-psmdb-operator'],
     )
 
-# MongoDB database creation (only for MongoDB, not PostgreSQL)
-if not use_postgresql:
+# MongoDB database creation (only for MongoDB, not PostgreSQL or Kubernetes mode)
+if use_mongodb:
     k8s_resource(
         mongodb_init_job,
         resource_deps=['wait-for-cert-manager-crds', 'nvsentinel-psmdb-operator', 'mongodb-percona-cluster'] if use_percona else ['wait-for-cert-manager-crds'],
@@ -531,12 +568,15 @@ k8s_resource(
     resource_deps=['platform-connectors']
 )
 
-k8s_resource(
-    'event-exporter',
-    port_forwards='2112:2112',
-    labels=['event-exporter'],
-    resource_deps=['event-exporter-mock', datastore_resource]
-)
+# Kubernetes mode refuses event-exporter, health-events-analyzer and csp-health-monitor, and Tilt fails on a resource
+# that the chart does not render.
+if not use_kubernetes_datastore:
+    k8s_resource(
+        'event-exporter',
+        port_forwards='2112:2112',
+        labels=['event-exporter'],
+        resource_deps=['event-exporter-mock', datastore_resource]
+    )
 
 k8s_resource(
     'platform-connectors',
@@ -559,10 +599,11 @@ k8s_resource(
 # The analyzer reads the datastore with the datastore client certificate, and publishes to
 # platform-connectors. If it starts before them, it restarts with an increasing back-off and can
 # miss the readiness timeout of tilt ci.
-k8s_resource(
-    'health-events-analyzer',
-    resource_deps=[datastore_resource, 'platform-connector-deployment' if use_pc_deployment else 'platform-connectors']
-)
+if not use_kubernetes_datastore:
+    k8s_resource(
+        'health-events-analyzer',
+        resource_deps=[datastore_resource, 'platform-connector-deployment' if use_pc_deployment else 'platform-connectors']
+    )
 
 # The node-drainer pod mounts the drain template, so the ConfigMap is applied with the node-drainer
 # Deployment. node-drainer also checks at startup that the DrainRequest CRD exists.
@@ -577,10 +618,11 @@ k8s_resource(
     resource_deps=[datastore_resource]
 )
 
-k8s_resource(
-    'csp-health-monitor',
-    resource_deps=[datastore_resource, 'csp-api-mock']
-)
+if not use_kubernetes_datastore:
+    k8s_resource(
+        'csp-health-monitor',
+        resource_deps=[datastore_resource, 'csp-api-mock']
+    )
 
 k8s_resource(
     new_name='kwok-stage-fast',

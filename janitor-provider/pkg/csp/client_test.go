@@ -37,6 +37,7 @@ func TestProvider_String(t *testing.T) {
 		{"nebius provider", ProviderNebius, "nebius"},
 		{"lambda provider", ProviderLambda, "lambda"},
 		{"akamai provider", ProviderAkamai, "akamai"},
+		{"verda provider", ProviderVerda, "verda"},
 		{"generic provider", ProviderGeneric, "generic"},
 		{"label provider", ProviderLabel, "label"},
 	}
@@ -72,6 +73,7 @@ func TestGetProviderFromEnv_Valid(t *testing.T) {
 		{"nebius", "nebius", ProviderNebius},
 		{"lambda", "lambda", ProviderLambda},
 		{"akamai", "akamai", ProviderAkamai},
+		{"verda", "verda", ProviderVerda},
 		{"generic", "generic", ProviderGeneric},
 		{"label", "label", ProviderLabel},
 	}
@@ -201,6 +203,7 @@ func TestProviderConstants(t *testing.T) {
 	assert.Equal(t, Provider("nebius"), ProviderNebius)
 	assert.Equal(t, Provider("lambda"), ProviderLambda)
 	assert.Equal(t, Provider("akamai"), ProviderAkamai)
+	assert.Equal(t, Provider("verda"), ProviderVerda)
 	assert.Equal(t, Provider("generic"), ProviderGeneric)
 	assert.Equal(t, Provider("label"), ProviderLabel)
 }
@@ -261,6 +264,17 @@ func TestNewWithProvider_AllProviders(t *testing.T) {
 			shouldSucceed: true,
 			// A fake token is enough: construction reads it but makes no API call.
 			env: map[string]string{"LINODE_TOKEN": "fake-token-for-test", "AKAMAI_API_ENDPOINT": ""},
+		},
+		{
+			name:          "verda provider",
+			provider:      ProviderVerda,
+			shouldSucceed: true,
+			env: map[string]string{
+				"VERDA_CLUSTER_ID":    "0d4f3c2b-1a2b-4c3d-8e9f-0a1b2c3d4e5f",
+				"VERDA_CLIENT_ID":     "fake-client-id",
+				"VERDA_CLIENT_SECRET": "fake-client-secret",
+				"VERDA_API_ENDPOINT":  "",
+			},
 		},
 		{
 			name:          "label provider",

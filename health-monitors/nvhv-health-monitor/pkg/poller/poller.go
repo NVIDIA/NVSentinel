@@ -12,41 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package poller calls NVHV's verdict API on a fixed interval.
+// Package poller runs the monitor's polls on a fixed interval.
 package poller
 
 import (
 	"context"
-	"log/slog"
 	"time"
-
-	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/verdict"
 )
 
-// Evaluator returns one verdict for the node; nvhvclient.Client is the
-// production implementation.
-type Evaluator interface {
-	Evaluate(ctx context.Context, r verdict.Request) (*verdict.Verdict, error)
-}
-
-// Handler receives the result of one poll: exactly one of v and err is
-// set.
-type Handler func(ctx context.Context, v *verdict.Verdict, err error)
-
-// Poller calls Evaluate every Interval and hands the result to Handle.
+// Poller calls Poll every Interval; a slow poll delays the next one.
 type Poller struct {
-	Evaluator Evaluator
-	Handle    Handler
-	// Request returns what to ask of NVHV in each poll; nil asks for the
-	// defaults.
-	Request  func() verdict.Request
+	Poll     func(ctx context.Context)
 	Interval time.Duration
-	// Timeout bounds one Evaluate call. Polls do not overlap: a call that
-	// outlasts Interval delays the next poll.
-	Timeout time.Duration
 }
 
-// Run polls immediately and then every Interval until ctx is done.
+// Run polls until ctx is done, starting at once.
 func (p *Poller) Run(ctx context.Context) {
 	ticker := time.NewTicker(p.Interval)
 	defer ticker.Stop()
@@ -56,7 +36,7 @@ func (p *Poller) Run(ctx context.Context) {
 			return
 		}
 
-		p.pollOnce(ctx)
+		p.Poll(ctx)
 
 		select {
 		case <-ctx.Done():
@@ -64,26 +44,4 @@ func (p *Poller) Run(ctx context.Context) {
 		case <-ticker.C:
 		}
 	}
-}
-
-func (p *Poller) pollOnce(ctx context.Context) {
-	callCtx, cancel := context.WithTimeout(ctx, p.Timeout)
-	defer cancel()
-
-	var r verdict.Request
-	if p.Request != nil {
-		r = p.Request()
-	}
-
-	v, err := p.Evaluator.Evaluate(callCtx, r)
-
-	if ctx.Err() != nil {
-		return // shutting down; not an NVHV failure
-	}
-
-	if err != nil {
-		slog.Warn("NVHV Evaluate failed", "error", err)
-	}
-
-	p.Handle(ctx, v, err)
 }

@@ -33,7 +33,7 @@ const (
 type Event struct {
 	ID                string     `json:"id"`
 	EntityLRNs        []string   `json:"entity_lrns"`
-	MaintenanceType   *string    `json:"maintenance_type"` // null in current API
+	MaintenanceType   string     `json:"maintenance_type"`
 	WorkspaceID       string     `json:"workspace_id"`
 	Detail            string     `json:"detail"`
 	Urgency           string     `json:"urgency"`

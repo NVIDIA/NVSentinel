@@ -22,7 +22,7 @@ This value sets the shell image for the helper init containers that NVSentinel m
 
 - `fix-audit-log-permissions` sets the ownership of the audit log directory.
 - `fix-cert-permissions` copies the PostgreSQL client certificates with the permissions that the client needs.
-- `fix-state-permissions` hands the state directory of the NIC health monitor and of the NVHV health monitor to UID 65532.
+- `fix-state-permissions` hands the state directory of the NIC health monitor and of the NVHV health monitor to UID 65532. With [Xid detection](./nvhv-health-monitor.md#xid-detection) on, the NVHV health monitor runs as root, so its state directory goes to UID 0.
 
 A module runs the first two init containers only when [audit logging](../audit-logging.md) is enabled or when a client certificate is mounted. The NIC and NVHV health monitors always run `fix-state-permissions`.
 
@@ -163,7 +163,7 @@ kubectl -n nvsentinel wait configmap/resume-control \
 kubectl -n nvsentinel rollout status deployment/node-drainer --timeout=180s
 ```
 
-This procedure applies to `fault-quarantine`, `node-drainer`, `fault-remediation`, and `health-events-analyzer`.
+This procedure applies to `fault-quarantine`, `node-drainer`, `fault-remediation`, and `health-events-analyzer`. [Kubernetes mode](./kubernetes-mode.md) keeps no resume token, so the modules do not read the resume-control ConfigMap in that mode.
 
 ### Node Scheduling
 
@@ -255,7 +255,7 @@ This value sets the SELinux options for the pods that share host directories and
 
 - platform-connectors, gpu-health-monitor, syslog-health-monitor, nic-health-monitor, nvhv-health-monitor and pod-device-mapper. In `embedded-mode`, gpu-health-monitor runs privileged and does not need this value.
 - The modules that publish through the platform-connector socket: csp-health-monitor, health-events-analyzer, kubernetes-object-monitor, lifecycle-manager, nvcre-certification-monitor and slurm-drain-monitor.
-- When `global.auditLogging.enabled` is `true`, the modules that write audit logs to `/var/log/nvsentinel` on the node: fault-quarantine, fault-remediation, janitor, janitor-provider, labeler, nvidia-labeler, node-drainer and the platform-connector Deployment.
+- When `global.auditLogging.enabled` is `true`, the modules that write audit logs to `/var/log/nvsentinel` on the node: fault-quarantine, fault-remediation, janitor, janitor-provider, labeler, nvidia-labeler, node-drainer and the platform-connector Deployment. In [Kubernetes mode](./kubernetes-mode.md), nvsentinel-ttl-controller also writes audit logs on the node.
 
 Privileged pods already run as `spc_t`.
 
@@ -342,7 +342,9 @@ global:
 
 ### Kubernetes Datastore CRDs
 
-This value installs the `HealthEvent` custom resource definition that the Kubernetes datastore backend uses. The value also installs the `NodeHealth` custom resource definition, `nodehealths.healthevents.dgxc.nvidia.com`. If you run that backend instead of MongoDB or PostgreSQL, enable it. Do not enable it in other cases.
+This value installs the `NodeHealth` custom resource definition, `nodehealths.healthevents.dgxc.nvidia.com`, which [Kubernetes mode](./kubernetes-mode.md) needs. The value also installs the `HealthEventResource` custom resource definition, `healtheventresources.healthevents.dgxc.nvidia.com`, which no component reads. Enable it for Kubernetes mode. An install with a datastore does not need it.
+
+Helm installs CRDs only at install. Before each upgrade that enables or keeps Kubernetes mode, apply the NodeHealth CRD of the target release. See [CRDs](./kubernetes-mode.md#crds).
 
 ```yaml
 global:
@@ -407,7 +409,7 @@ Several modules expose the same Kubernetes settings. These settings behave the s
 | `replicaCount` | Every Deployment-based module | Number of pod replicas. Every module defaults to `1`. `fault-remediation`, `janitor` and `lifecycle-manager` elect a leader, so the other replicas stand by. The datastore consumers have no such guard. If a datastore consumer has more than one replica, each replica processes the same health events. If the guide of a module says that more replicas are safe, you can increase the count. Do not increase it in other cases |
 | `resources` | All | CPU and memory requests and limits |
 | `logLevel` | All | `debug`, `info`, `warn`, or `error` |
-| `nodeSelector`, `tolerations`, `affinity` | All | Pod placement. `global.nodeSelector` and `global.systemNodeSelector` set the defaults. See [Node Scheduling](#node-scheduling) |
+| `nodeSelector`, `tolerations`, `affinity` | All | Pod placement. `global.nodeSelector` and `global.systemNodeSelector` set the defaults. See [Node Scheduling](#node-scheduling). nvsentinel-ttl-controller of Kubernetes mode has no such values and uses only the `global` values. See [nvsentinel-ttl-controller](./kubernetes-mode.md#nvsentinel-ttl-controller) |
 | `livenessProbe`, `readinessProbe` | `gpu-health-monitor`, `janitor-provider`, `preflight` | Standard Kubernetes probe fields. If a component starts slowly on a loaded node, increase `initialDelaySeconds`. The janitor chart has these keys but does not apply them. See [Inactive Values](./janitor.md#inactive-values) |
 | `updateStrategy` | The DaemonSets: `gpu-health-monitor`, `metadata-collector`, `nic-health-monitor`, `nvhv-health-monitor`, `syslog-health-monitor` | Rolling update behavior, same shape as [Platform Connectors Update Strategy](#platform-connectors-update-strategy) |
 | `extraEnv` | `janitor`, `janitor-provider`, `lifecycle-manager`, `metadata-collector` | Extra environment variables on the module container, as a standard `env` list |
@@ -432,6 +434,7 @@ The dedicated guide of each module documents its additional configuration option
 - [Lifecycle Manager](./lifecycle-manager.md)
 - [Validation](./validation.md)
 - [Node Drainer](./node-drainer.md)
+- [Stop a Drain with Rule Sets](./node-drainer-rule-sets.md)
 - [Fault Remediation](./fault-remediation.md)
 - [Preflight](./preflight.md)
 - [Event Exporter](./event-exporter.md)

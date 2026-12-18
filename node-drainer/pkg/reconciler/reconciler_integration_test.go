@@ -45,6 +45,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
+	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model/modeltest"
@@ -729,11 +730,24 @@ func TestReconciler_ProcessEvent(t *testing.T) {
 				},
 			},
 			recommendedAction: protos.RecommendedAction_COMPONENT_RESET,
+			expectedNodeLabel: ptr.To(""),
 			expectError:       true,
-			numReconciles:     1,
+			numReconciles:     2,
 			validateFunc: func(t *testing.T, client kubernetes.Interface, ctx context.Context, nodeName string, err error) {
-				require.ErrorContains(t, err, "no supported entities for a partial drain")
-
+				require.ErrorContains(t, err, "no supported entities for a partial drain found")
+				require.ErrorIs(t, err, eventutil.ErrNoImpactedEntity)
+				// Each retry is counted as a selection failure, not a generic evaluation error.
+				require.GreaterOrEqual(t, getCounterVecValue(t, metrics.ProcessingErrors,
+					"impacted_entity_selection_error", nodeName), float64(2))
+				pod, getErr := client.CoreV1().Pods("completion-test").Get(ctx, "running-pod-1", metav1.GetOptions{})
+				require.NoError(t, getErr)
+				require.Nil(t, pod.DeletionTimestamp, "a missing GPU identity must not evict any pod")
+				require.Equal(t, v1.PodRunning, pod.Status.Phase)
+				nodeEvents, listErr := client.CoreV1().Events("").List(ctx, metav1.ListOptions{
+					FieldSelector: "involvedObject.name=" + nodeName,
+				})
+				require.NoError(t, listErr)
+				require.Empty(t, nodeEvents.Items, "selection failure must not start a drain")
 				node, getErr := client.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 				require.NoError(t, getErr)
 				assert.NotEqual(t, string(statemanager.DrainFailedLabelValue),
@@ -979,6 +993,9 @@ func TestReconciler_ProcessEvent(t *testing.T) {
 				nodeLabels = map[string]string{"test-label": "test-value"}
 			}
 			nodeAnnotations := tt.nodeAnnotations
+			if tt.nodeQuarantined == model.Quarantined && nodeAnnotations == nil {
+				nodeAnnotations = quarantineAnnotations(t, tt.nodeName)
+			}
 			if nodeAnnotations == nil && tt.annotationHealthEvents != nil {
 				annotationValue, err := createHealthEventAnnotationsMap(tt.annotationHealthEvents)
 				require.NoError(t, err)
@@ -1081,6 +1098,141 @@ func TestReconciler_DryRunMode(t *testing.T) {
 		}
 		return len(pods.Items) == 1
 	}, 30*time.Second, 1*time.Second)
+}
+
+// TestReconciler_DryRunStateLabel runs each event once outside dry run and once in dry run. The run outside dry run
+// is the guard that the event changes the label. Dry run sets no node state label, with a plain set or with a set
+// that checks the current value, and leaves the outcome of the pass as it is outside dry run. A removal still clears
+// a label left on the node.
+func TestReconciler_DryRunStateLabel(t *testing.T) {
+	tomlConfig := config.TomlConfig{
+		EvictionTimeoutInSeconds:      config.Duration{Duration: 30 * time.Second},
+		SystemNamespaces:              "kube-*",
+		DeleteAfterTimeoutMinutes:     5,
+		NotReadyTimeoutMinutes:        2,
+		UserNamespaces:                []config.UserNamespace{{Name: "immediate-*", Mode: config.ModeImmediateEvict}},
+		RuleSets:                      []config.DrainRuleSet{stopRuleSet("dry-run-stop", stopPoolExpression)},
+		PartialDrainEnabled:           true,
+		PartialRemediationEntityTypes: modeltest.GPUEntityTypes(),
+	}
+	dryRun := setupConfiguredTest(t, tomlConfig, true)
+	live := setupConfiguredTest(t, tomlConfig, false)
+
+	tests := []struct {
+		name            string
+		nodeQuarantined model.Status
+		label           statemanager.NVSentinelStateLabelValue
+		userPod         bool
+		skip            bool // the event carries DrainOverrides.Skip
+		stopPool        bool // the node matches the stop rule set
+		wantErr         string
+		wantLiveLabel   statemanager.NVSentinelStateLabelValue
+		wantDryRunLabel statemanager.NVSentinelStateLabelValue
+	}{
+		{
+			name:            "drain with a user pod",
+			nodeQuarantined: model.Quarantined,
+			userPod:         true,
+			wantErr:         "immediate eviction completed, requeuing for status verification",
+			wantLiveLabel:   statemanager.DrainingLabelValue,
+		},
+		{
+			name:            "drain without user pods",
+			nodeQuarantined: model.Quarantined,
+			wantLiveLabel:   statemanager.DrainSucceededLabelValue,
+		},
+		{
+			name:            "drain of a quarantined node",
+			nodeQuarantined: model.Quarantined,
+			label:           statemanager.QuarantinedLabelValue,
+			wantLiveLabel:   statemanager.DrainSucceededLabelValue,
+			wantDryRunLabel: statemanager.QuarantinedLabelValue,
+		},
+		{
+			name:            "skip of a quarantined node",
+			nodeQuarantined: model.Quarantined,
+			label:           statemanager.QuarantinedLabelValue,
+			skip:            true,
+			wantLiveLabel:   statemanager.DrainSucceededLabelValue,
+			wantDryRunLabel: statemanager.QuarantinedLabelValue,
+		},
+		{
+			name:            "stop of a quarantined node",
+			nodeQuarantined: model.Quarantined,
+			label:           statemanager.QuarantinedLabelValue,
+			stopPool:        true,
+			wantLiveLabel:   statemanager.DrainStoppedLabelValue,
+			wantDryRunLabel: statemanager.QuarantinedLabelValue,
+		},
+		{
+			name:            "unquarantine removes a draining label",
+			nodeQuarantined: model.UnQuarantined,
+			label:           statemanager.DrainingLabelValue,
+		},
+	}
+
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, mode := range []struct {
+				name      string
+				setup     *testSetup
+				wantLabel statemanager.NVSentinelStateLabelValue
+			}{
+				{name: "live", setup: live, wantLabel: tt.wantLiveLabel},
+				{name: "dry-run", setup: dryRun, wantLabel: tt.wantDryRunLabel},
+			} {
+				setup := mode.setup
+				nodeName := fmt.Sprintf("state-label-%s-%d", mode.name, i)
+				namespace := "immediate-" + nodeName
+
+				labels := map[string]string{"test": "true"}
+				if tt.label != "" {
+					labels[statemanager.NVSentinelStateLabelKey] = string(tt.label)
+				}
+
+				if tt.stopPool {
+					labels["pool"] = "quarantine-only"
+				}
+
+				createNodeWithLabelsAndAnnotations(setup.ctx, t, setup.client, nodeName, labels, quarantineAnnotations(t, nodeName))
+				waitForNodeInInformer(t, setup.informersInstance, nodeName)
+
+				if tt.stopPool {
+					waitForCachedNodeLabel(t, setup.informersInstance, nodeName, "pool", "quarantine-only")
+				}
+
+				if tt.userPod {
+					createNamespace(setup.ctx, t, setup.client, namespace)
+					createPod(setup.ctx, t, setup.client, namespace, "user-pod", nodeName, v1.PodRunning, nil, nil, nil)
+					require.Eventually(t, func() bool {
+						pods, err := setup.informersInstance.FindEvictablePodsInNamespaceAndNode(setup.ctx, namespace,
+							nodeName, nil)
+						return err == nil && len(pods) == 1
+					}, 10*time.Second, 50*time.Millisecond)
+				}
+
+				event := createHealthEvent(healthEventOptions{nodeName: nodeName, nodeQuarantined: tt.nodeQuarantined})
+				if tt.skip {
+					event["healthevent"].(*protos.HealthEvent).DrainOverrides = &protos.BehaviourOverrides{Skip: true}
+				}
+
+				err := setup.reconciler.ProcessEventGeneric(setup.ctx, event, newRecordingStore(), setup.healthEventStore,
+					nodeName)
+				if tt.wantErr != "" {
+					require.ErrorContains(t, err, tt.wantErr, mode.name)
+				} else {
+					require.NoError(t, err, mode.name)
+				}
+
+				// The state manager writes the label before the pass returns.
+				if mode.wantLabel == "" {
+					requireNoNodeStateLabel(t, setup, nodeName)
+				} else {
+					require.Equal(t, mode.wantLabel, nodeStateLabel(t, setup, nodeName), mode.name)
+				}
+			}
+		})
+	}
 }
 
 // TestReconciler_RequeueMechanism validates that the queue requeues events for multi-step workflows.
@@ -1521,7 +1673,7 @@ func setupDirectTest(t *testing.T, userNamespaces []config.UserNamespace, dryRun
 		SystemNamespaces:              "kube-*",
 		DeleteAfterTimeoutMinutes:     5,
 		NotReadyTimeoutMinutes:        2,
-		DrainGPUPods:                  enableDrainGPUPods,
+		DrainOnlyConfiguredDevicePods: enableDrainGPUPods,
 		UserNamespaces:                userNamespaces,
 		PartialDrainEnabled:           true,
 		PartialRemediationEntityTypes: modeltest.GPUEntityTypes(),
@@ -1565,7 +1717,7 @@ func setupConfiguredTest(t *testing.T, tomlConfig config.TomlConfig, dryRun bool
 		client,
 		1*time.Minute,
 		new(2),
-		tomlConfig.DrainGPUPods,
+		tomlConfig.DrainOnlyConfiguredDevicePods,
 		tomlConfig.PartialRemediationEntityTypes,
 		dryRun,
 		tomlConfig.SystemNamespaces,
@@ -1655,7 +1807,7 @@ func setupCustomDrain(t *testing.T, customDrainConfig config.CustomDrainConfig,
 		SystemNamespaces:              "kube-*",
 		DeleteAfterTimeoutMinutes:     5,
 		NotReadyTimeoutMinutes:        2,
-		DrainGPUPods:                  false,
+		DrainOnlyConfiguredDevicePods: false,
 		UserNamespaces:                userNamespaces,
 		CustomDrain:                   customDrainConfig,
 		PartialDrainEnabled:           true,
@@ -1711,9 +1863,19 @@ func setupCustomDrain(t *testing.T, customDrainConfig config.CustomDrainConfig,
 	}
 }
 
+// quarantineAnnotations returns the annotation that fault-quarantine writes before it records Quarantined.
+func quarantineAnnotations(t *testing.T, nodeName string) map[string]string {
+	t.Helper()
+
+	raw, err := createHealthEventAnnotationsMap([]*protos.HealthEvent{{Id: nodeName + "-event", NodeName: nodeName}})
+	require.NoError(t, err)
+
+	return map[string]string{common.QuarantineHealthEventAnnotationKey: raw}
+}
+
 func createNode(ctx context.Context, t *testing.T, client kubernetes.Interface, nodeName string) {
 	t.Helper()
-	createNodeWithLabelsAndAnnotations(ctx, t, client, nodeName, map[string]string{"test": "true"}, nil)
+	createNodeWithLabelsAndAnnotations(ctx, t, client, nodeName, map[string]string{"test": "true"}, quarantineAnnotations(t, nodeName))
 }
 
 // waitForNodeInInformer blocks until the node created through the API server
@@ -2402,6 +2564,32 @@ func TestReconciler_CancelledEventWithOngoingDrain(t *testing.T) {
 	assert.Nil(t, pod.DeletionTimestamp, "pod should not be deleted after cancellation")
 }
 
+// On cold start the original node can already be gone. The informer only sees its
+// replacement and the datastore still reports the original event as Quarantined.
+func TestReconciler_QuarantinedEventAfterReplacement_LeavesPodsAndNodeAlone(t *testing.T) {
+	setup := setupDirectTest(t, []config.UserNamespace{{Name: "*", Mode: config.ModeImmediateEvict}}, false)
+	const nodeName = "replacement"
+	createNodeWithLabelsAndAnnotations(setup.ctx, t, setup.client, nodeName, map[string]string{v1.LabelHostname: nodeName}, nil)
+	createNamespace(setup.ctx, t, setup.client, "workloads")
+	createPod(setup.ctx, t, setup.client, "workloads", "replacement-pod", nodeName, v1.PodRunning, nil, nil, nil)
+	waitForNodeInInformer(t, setup.informersInstance, nodeName)
+	require.Eventually(t, func() bool {
+		pods, err := setup.informersInstance.FindEvictablePodsInNamespaceAndNode(setup.ctx, "workloads", nodeName, nil)
+		return err == nil && len(pods) == 1
+	}, 10*time.Second, 50*time.Millisecond)
+
+	updates := recordStatusUpdates(setup.mockCollection, 1)
+	err := processHealthEvent(setup.ctx, t, setup.reconciler, setup.mockCollection, setup.healthEventStore,
+		healthEventOptions{nodeName: nodeName, nodeQuarantined: model.Quarantined})
+	require.NoError(t, err)
+	require.Len(t, updates.writes, 1)
+	assertEvictionStatus(t, updates.writes[0], model.Cancelled)
+	requireNoNodeStateLabel(t, setup, nodeName)
+	pod, err := setup.client.CoreV1().Pods("workloads").Get(setup.ctx, "replacement-pod", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Nil(t, pod.DeletionTimestamp)
+}
+
 // TestReconciler_StoredCancelledEventAfterRestart_DoesNotDrain covers a restart of node-drainer
 // after fault-quarantine marked a session Cancelled and before the drain wrote its terminal
 // status. The startup scan queues the event with its stored Cancelled status, and the new
@@ -2875,7 +3063,7 @@ func TestReconciler_CustomDrainHappyPath(t *testing.T) {
 			nodeName := testutils.GenerateTestNodeName("custom-drain")
 			createNodeWithLabelsAndAnnotations(setup.ctx, t, setup.client, nodeName, map[string]string{
 				statemanager.NVSentinelStateLabelKey: string(statemanager.QuarantinedLabelValue),
-			}, nil)
+			}, quarantineAnnotations(t, nodeName))
 			createPod(setup.ctx, t, setup.client, "default", nodeName+"-pod", nodeName, v1.PodRunning, nil, nil, nil)
 			createPod(setup.ctx, t, setup.client, "app-ns", nodeName+"-app-pod", nodeName, v1.PodRunning, nil, nil, nil)
 
@@ -2964,7 +3152,7 @@ func (d *deletedNodeTest) crExists() bool {
 
 // newDeletedNodeTest creates a node with a running pod, makes its event create a DrainRequest, and
 // deletes the node. The node is then missing from the cache, and the API server reports it deleted.
-func newDeletedNodeTest(t *testing.T, nodeName string) *deletedNodeTest {
+func newDeletedNodeTest(t *testing.T, nodeName string, status model.Status) *deletedNodeTest {
 	t.Helper()
 
 	customDrainCfg := config.CustomDrainConfig{
@@ -2981,6 +3169,7 @@ func newDeletedNodeTest(t *testing.T, nodeName string) *deletedNodeTest {
 
 	setup := setupCustomDrainTest(t, customDrainCfg)
 	createNode(setup.ctx, t, setup.client, nodeName)
+	waitForNodeInInformer(t, setup.informersInstance, nodeName)
 	createNamespace(setup.ctx, t, setup.client, "default")
 	createPod(setup.ctx, t, setup.client, "default", "pod-1", nodeName, v1.PodRunning, nil, nil, nil)
 
@@ -2988,7 +3177,7 @@ func newDeletedNodeTest(t *testing.T, nodeName string) *deletedNodeTest {
 		setup:       setup,
 		customDrain: customDrainCfg,
 		nodeName:    nodeName,
-		event:       createHealthEvent(healthEventOptions{nodeName: nodeName, nodeQuarantined: model.Quarantined}),
+		event:       createHealthEvent(healthEventOptions{nodeName: nodeName, nodeQuarantined: status}),
 		gvr:         schema.GroupVersionResource{Group: "drain.example.com", Version: "v1alpha1", Resource: "drainrequests"},
 		crName:      customdrain.GenerateCRName(nodeName, nodeName+"-event"),
 	}
@@ -3017,14 +3206,38 @@ func newDeletedNodeTest(t *testing.T, nodeName string) *deletedNodeTest {
 }
 
 // A node deleted while its custom drain runs cannot complete the DrainRequest: no plugin can
-// drain a missing node. The event is cancelled and its DrainRequest deleted with it.
+// drain a missing node. The event is cancelled and its DrainRequest deleted with it. A new node
+// that took the name before node-drainer saw the deletion ends the event in the same way, whether
+// the event started the quarantine or joined it, and a plugin does not drain the new node for it.
 func TestReconciler_CustomDrainDeletedNode_CancelsEventAndDeletesItsCR(t *testing.T) {
-	d := newDeletedNodeTest(t, "custom-drain-deleted-node")
+	for _, tt := range []struct {
+		name     string
+		status   model.Status
+		replaced bool
+	}{
+		{name: "deleted", status: model.Quarantined},
+		{name: "replaced by a node of the same name", status: model.Quarantined, replaced: true},
+		{name: "AlreadyQuarantined event, replaced by a node of the same name", status: model.AlreadyQuarantined,
+			replaced: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d := newDeletedNodeTest(t, "custom-drain-deleted-node", tt.status)
 
-	err := d.setup.reconciler.ProcessEventGeneric(d.setup.ctx, d.event, d.setup.mockDB, d.setup.healthEventStore, d.nodeName)
-	require.NoError(t, err, "the event of a deleted node ends instead of waiting for its CR")
-	require.Eventually(t, func() bool { return !d.crExists() }, 10*time.Second, 500*time.Millisecond,
-		"the DrainRequest CR of the cancelled event should be deleted")
+			if tt.replaced {
+				createNodeWithLabelsAndAnnotations(d.setup.ctx, t, d.setup.client, d.nodeName, nil, nil)
+				waitForNodeInInformer(t, d.setup.informersInstance, d.nodeName)
+			}
+
+			err := d.setup.reconciler.ProcessEventGeneric(d.setup.ctx, d.event, d.setup.mockDB, d.setup.healthEventStore, d.nodeName)
+			require.NoError(t, err, "the event of a deleted node ends instead of waiting for its CR")
+			require.Eventually(t, func() bool { return !d.crExists() }, 10*time.Second, 500*time.Millisecond,
+				"the DrainRequest CR of the cancelled event should be deleted")
+
+			if tt.replaced {
+				requireNoNodeStateLabel(t, d.setup, d.nodeName)
+			}
+		})
+	}
 }
 
 // deleteFailingDynamicClient fails every Delete while fail is set, as a transient API server error
@@ -3114,7 +3327,7 @@ func TestReconciler_CustomDrainDeletedNode_FailedCleanupIsRetried(t *testing.T) 
 		{
 			name: "a node of the same name registers",
 			between: func(t *testing.T, d *deletedNodeTest, _ *reconciler.Reconciler) {
-				createNode(d.setup.ctx, t, d.setup.client, d.nodeName)
+				createNodeWithLabelsAndAnnotations(d.setup.ctx, t, d.setup.client, d.nodeName, nil, nil)
 				waitForNodeInInformer(t, d.setup.informersInstance, d.nodeName)
 			},
 		},
@@ -3126,7 +3339,7 @@ func TestReconciler_CustomDrainDeletedNode_FailedCleanupIsRetried(t *testing.T) 
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			d := newDeletedNodeTest(t, "custom-drain-retried-node")
+			d := newDeletedNodeTest(t, "custom-drain-retried-node", model.Quarantined)
 
 			var failDeletes, sawDeadline atomic.Bool
 
@@ -3169,7 +3382,7 @@ func TestReconciler_CustomDrainDeletedNode_FailedCleanupIsRetried(t *testing.T) 
 // A DrainRequest kind the API server stopped serving, as after its CRD is removed, leaves nothing to
 // delete: the event of a deleted node ends although discovery no longer finds the kind.
 func TestReconciler_CustomDrainDeletedNode_KindNoLongerServed_EventEnds(t *testing.T) {
-	d := newDeletedNodeTest(t, "custom-drain-unserved-node")
+	d := newDeletedNodeTest(t, "custom-drain-unserved-node", model.Quarantined)
 
 	// Built while the kind is served, as at startup.
 	r, restMapper := newCustomDrainReconciler(t, d.setup, d.customDrain, d.setup.dynamicClient, nil)
@@ -3266,7 +3479,7 @@ func TestReconciler_CustomDrainMultipleEventsOnSameNode(t *testing.T) {
 	nodeName := "multi-event-node"
 	createNodeWithLabelsAndAnnotations(setup.ctx, t, setup.client, nodeName, map[string]string{
 		statemanager.NVSentinelStateLabelKey: string(statemanager.QuarantinedLabelValue),
-	}, nil)
+	}, quarantineAnnotations(t, nodeName))
 	createNamespace(setup.ctx, t, setup.client, "default")
 
 	gvr := schema.GroupVersionResource{
@@ -3371,7 +3584,7 @@ func TestReconciler_CustomDrainProducerIDFindsOwnCR(t *testing.T) {
 			createNodeWithLabelsAndAnnotations(setup.ctx, t, setup.client, nodeName, map[string]string{
 				"scheduler":                          "slurm",
 				statemanager.NVSentinelStateLabelKey: string(statemanager.QuarantinedLabelValue),
-			}, nil)
+			}, quarantineAnnotations(t, nodeName))
 			waitForCachedNodeLabel(t, setup.informersInstance, nodeName, "scheduler", "slurm")
 
 			// The record key stays the fixture _id, nodeName-event. Only the id that the producer set differs.
@@ -3471,12 +3684,12 @@ func TestReconciler_CustomDrainCRDNotFound(t *testing.T) {
 	restMapper := restmapper.NewDeferredDiscoveryRESTMapper(cachedClient)
 
 	tomlConfig := config.TomlConfig{
-		EvictionTimeoutInSeconds:  config.Duration{Duration: 30 * time.Second},
-		SystemNamespaces:          "kube-*",
-		DeleteAfterTimeoutMinutes: 5,
-		NotReadyTimeoutMinutes:    2,
-		DrainGPUPods:              false,
-		CustomDrain:               customDrainCfg,
+		EvictionTimeoutInSeconds:      config.Duration{Duration: 30 * time.Second},
+		SystemNamespaces:              "kube-*",
+		DeleteAfterTimeoutMinutes:     5,
+		NotReadyTimeoutMinutes:        2,
+		DrainOnlyConfiguredDevicePods: false,
+		CustomDrain:                   customDrainCfg,
 		UserNamespaces: []config.UserNamespace{
 			{Name: "*", Mode: config.ModeImmediateEvict},
 		},
@@ -3540,7 +3753,7 @@ func TestMetrics_PodEvictionDuration(t *testing.T) {
 		statemanager.NVSentinelStateLabelKey: string(statemanager.QuarantinedLabelValue),
 	}
 
-	createNodeWithLabelsAndAnnotations(setup.ctx, t, setup.client, nodeName, nodeLabels, nil)
+	createNodeWithLabelsAndAnnotations(setup.ctx, t, setup.client, nodeName, nodeLabels, quarantineAnnotations(t, nodeName))
 	createNamespace(setup.ctx, t, setup.client, "immediate-test")
 	createPod(setup.ctx, t, setup.client, "immediate-test", "test-pod", nodeName, v1.PodRunning, nil, nil, nil)
 
@@ -3949,7 +4162,7 @@ func startScopedCustomDrain(t *testing.T, nodeName string) *testSetup {
 	})
 
 	createNodeWithLabelsAndAnnotations(setup.ctx, t, setup.client, nodeName,
-		map[string]string{"scheduler": "slurm"}, nil)
+		map[string]string{"scheduler": "slurm"}, quarantineAnnotations(t, nodeName))
 	createNamespace(setup.ctx, t, setup.client, "app-ns")
 	createPod(setup.ctx, t, setup.client, "app-ns", "app-pod", nodeName, v1.PodRunning, nil, nil, nil)
 	waitForCachedNodeLabel(t, setup.informersInstance, nodeName, "scheduler", "slurm")

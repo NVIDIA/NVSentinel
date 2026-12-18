@@ -48,13 +48,8 @@ var (
 	_ ruleset.Outcome = RemediationOutcome{}
 )
 
-var (
-	// ErrRemediationOutcome means the remediation outcome is not stop: true.
-	ErrRemediationOutcome = errors.New("invalid remediation outcome")
-	// ErrRuleSetsNotSupported means ruleSets is configured. This release validates
-	// the field and then refuses it, so a rule set cannot be ignored silently.
-	ErrRuleSetsNotSupported = errors.New("ruleSets is not supported in this release")
-)
+// ErrRemediationOutcome means the remediation outcome is not stop: true.
+var ErrRemediationOutcome = errors.New("invalid remediation outcome")
 
 // Outcome returns the remediation outcome. ok is false when the remediation key is absent.
 func (r RemediationRuleSet) Outcome() (ruleset.Outcome, bool) {
@@ -102,20 +97,9 @@ func Load(path string) (*TomlConfig, error) {
 // A rule set with enabled set to false is checked too, so it fails at startup rather than when
 // an operator enables it. A HealthEvent rule is allowed: fault-remediation decides for each
 // event, so a stop can depend on the fault.
-//
-// The remediation decision does not read the list yet, so a valid, non-empty list fails
-// with ErrRuleSetsNotSupported instead of being ignored.
 func (c *TomlConfig) ValidateRuleSets(md toml.MetaData) error {
-	if err := errors.Join(
+	return errors.Join(
 		ruleset.CheckUndecoded(md, remediationOutcomeKey),
 		ruleset.Validate(c.RuleSets, remediationOutcomeKey, nil),
-	); err != nil {
-		return err
-	}
-
-	if len(c.RuleSets) > 0 {
-		return ErrRuleSetsNotSupported
-	}
-
-	return nil
+	)
 }

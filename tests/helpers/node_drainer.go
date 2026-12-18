@@ -74,6 +74,24 @@ func SetupNodeDrainerTest(
 ) (context.Context, *NodeDrainerTestContext) {
 	t.Helper()
 
+	return setupNodeDrainerTest(ctx, t, nil, c, configMapPath, testNamespace)
+}
+
+// SetupNodeDrainerTestWithCleanup registers teardown on the parent test before changing shared state.
+// Callers must not also register TeardownNodeDrainer as feature teardown.
+func SetupNodeDrainerTestWithCleanup(
+	ctx context.Context, t, parent *testing.T, c *envconf.Config, configMapPath, testNamespace string,
+) (context.Context, *NodeDrainerTestContext) {
+	t.Helper()
+
+	return setupNodeDrainerTest(ctx, t, parent, c, configMapPath, testNamespace)
+}
+
+func setupNodeDrainerTest(
+	ctx context.Context, t, parent *testing.T, c *envconf.Config, configMapPath, testNamespace string,
+) (context.Context, *NodeDrainerTestContext) {
+	t.Helper()
+
 	client, err := c.NewClient()
 	require.NoError(t, err)
 
@@ -88,6 +106,16 @@ func SetupNodeDrainerTest(
 	t.Log("Backup created in memory")
 
 	testCtx.ConfigMapBackup = backupData
+	ctx = context.WithValue(ctx, NDKeyConfigMapBackup, backupData)
+
+	if parent != nil {
+		parent.Cleanup(func() {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), EventuallyWaitTimeout)
+			defer cancel()
+
+			TeardownNodeDrainer(cleanupCtx, parent, c)
+		})
+	}
 
 	err = applyNodeDrainerConfigAndRestart(ctx, t, client, configMapPath)
 	require.NoError(t, err)
@@ -96,7 +124,6 @@ func SetupNodeDrainerTest(
 
 	testCtx.NodeName = nodeName
 	ctx = context.WithValue(ctx, NDKeyNodeName, nodeName)
-	ctx = context.WithValue(ctx, NDKeyConfigMapBackup, testCtx.ConfigMapBackup)
 	ctx = context.WithValue(ctx, NDKeyTestNamespace, testNamespace)
 
 	t.Logf("Creating test namespace: %s", testNamespace)
@@ -133,9 +160,11 @@ func TeardownNodeDrainer(ctx context.Context, t *testing.T, c *envconf.Config) c
 	client, err := c.NewClient()
 	require.NoError(t, err)
 
+	defer restoreNodeDrainerTestConfig(ctx, t, client)
+
 	nodeNameVal := ctx.Value(NDKeyNodeName)
 	if nodeNameVal == nil {
-		t.Log("Skipping teardown: nodeName not set (setup likely failed early)")
+		t.Log("Skipping node cleanup: nodeName not set (setup likely failed early)")
 		return ctx
 	}
 
@@ -163,21 +192,23 @@ func TeardownNodeDrainer(ctx context.Context, t *testing.T, c *envconf.Config) c
 		require.Fail(t, "failed to uncordon node", "nodeName", nodeName)
 	}
 
+	return ctx
+}
+
+func restoreNodeDrainerTestConfig(ctx context.Context, t *testing.T, client klient.Client) {
+	t.Helper()
+
 	backupDataVal := ctx.Value(NDKeyConfigMapBackup)
-	if backupDataVal != nil {
-		backupData := backupDataVal.([]byte)
-
-		t.Log("Restoring node-drainer configmap from memory")
-
-		err = createConfigMapFromBytes(ctx, client, backupData, "node-drainer", NVSentinelNamespace)
-		if err == nil {
-			err = RestartDeployment(ctx, t, client, "node-drainer", NVSentinelNamespace)
-		}
-
-		assert.NoError(t, err)
+	if backupDataVal == nil {
+		return
 	}
 
-	return ctx
+	// Node cleanup can use the whole deadline of ctx. Later tests share the node-drainer config, so the
+	// restore must not start with no time left.
+	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), EventuallyWaitTimeout)
+	defer cancel()
+
+	assert.NoError(t, restoreNodeDrainerConfigMap(restoreCtx, t, client, backupDataVal.([]byte)))
 }
 
 func CreatePodsFromTemplate(
@@ -241,21 +272,35 @@ func RestoreNodeDrainerConfig(ctx context.Context, t *testing.T, c *envconf.Conf
 		return
 	}
 
-	backupData := backupDataVal.([]byte)
+	require.NoError(t, restoreNodeDrainerConfigMap(ctx, t, client, backupDataVal.([]byte)))
+}
 
+func restoreNodeDrainerConfigMap(ctx context.Context, t *testing.T, client klient.Client, backupData []byte) error {
+	t.Helper()
 	t.Log("Restoring node-drainer configmap from memory")
 
-	err = createConfigMapFromBytes(ctx, client, backupData, "node-drainer", NVSentinelNamespace)
-	require.NoError(t, err)
+	err := createConfigMapFromBytes(ctx, client, backupData, "node-drainer", NVSentinelNamespace)
+	if err != nil {
+		return err
+	}
 
-	err = RestartDeployment(ctx, t, client, "node-drainer", NVSentinelNamespace)
-	require.NoError(t, err)
+	return RestartDeployment(ctx, t, client, "node-drainer", NVSentinelNamespace)
 }
 
 // NodeDrainerMetric adds the sample described by name and labels over every node-drainer replica. It returns an error
 // if no replica exposes metrics or one cannot be scraped, so a caller never mistakes a failed scrape for a zero count.
 func NodeDrainerMetric(
 	ctx context.Context, t *testing.T, c *envconf.Config, name string, labels map[string]string,
+) (float64, error) {
+	t.Helper()
+
+	return ComponentMetric(ctx, t, c, "node-drainer", name, labels)
+}
+
+// ComponentMetric adds the sample described by name and labels over every pod with the label
+// app.kubernetes.io/name=component, as NodeDrainerMetric does for node-drainer.
+func ComponentMetric(
+	ctx context.Context, t *testing.T, c *envconf.Config, component, name string, labels map[string]string,
 ) (float64, error) {
 	t.Helper()
 
@@ -267,10 +312,10 @@ func NodeDrainerMetric(
 	pods := &v1.PodList{}
 
 	err = client.Resources(NVSentinelNamespace).List(ctx, pods, func(opts *metav1.ListOptions) {
-		opts.LabelSelector = "app.kubernetes.io/name=node-drainer"
+		opts.LabelSelector = "app.kubernetes.io/name=" + component
 	})
 	if err != nil {
-		return 0, fmt.Errorf("failed to list node-drainer pods: %w", err)
+		return 0, fmt.Errorf("failed to list %s pods: %w", component, err)
 	}
 
 	total := 0.0
@@ -292,7 +337,7 @@ func NodeDrainerMetric(
 	}
 
 	if scraped == 0 {
-		return 0, fmt.Errorf("no node-drainer replica exposes a metrics port")
+		return 0, fmt.Errorf("no %s replica exposes a metrics port", component)
 	}
 
 	return total, nil

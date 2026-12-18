@@ -15,6 +15,8 @@
 package model
 
 import (
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
@@ -74,10 +76,97 @@ type HealthEventWithStatus struct {
 // GetEffectiveActionName returns the action name to use for remediation routing.
 // For built-in actions, returns the enum string (e.g., "RESTART_BM").
 // For CUSTOM actions, returns the customRecommendedAction string.
+// For USE_ESCALATION_LADDER, returns the first entry of escalationActions.
 func GetEffectiveActionName(he *protos.HealthEvent) string {
-	if he.RecommendedAction == protos.RecommendedAction_CUSTOM {
-		return he.CustomRecommendedAction
+	action := he.GetRecommendedAction()
+	if action == protos.RecommendedAction_CUSTOM {
+		return he.GetCustomRecommendedAction()
 	}
 
-	return he.RecommendedAction.String()
+	if action == protos.RecommendedAction_USE_ESCALATION_LADDER {
+		if first, ok := firstEscalationAction(he); ok {
+			return first
+		}
+	}
+
+	return action.String()
+}
+
+// GetEffectiveCustomAction returns the customRecommendedAction of the event's action. For an escalation ladder whose
+// first tier is a custom action, it is the name of that action. Otherwise it is customRecommendedAction as sent.
+func GetEffectiveCustomAction(he *protos.HealthEvent) string {
+	if he.GetRecommendedAction() == protos.RecommendedAction_USE_ESCALATION_LADDER &&
+		GetEffectiveAction(he) == protos.RecommendedAction_CUSTOM {
+		return GetEffectiveActionName(he)
+	}
+
+	return he.GetCustomRecommendedAction()
+}
+
+// GetEffectiveAction returns the action of the event as a RecommendedAction. For USE_ESCALATION_LADDER, it
+// is the first entry of escalationActions: its RecommendedAction value, or CUSTOM for the name of a custom
+// action. An event with USE_ESCALATION_LADDER and no entries keeps USE_ESCALATION_LADDER, which no component
+// has an action for.
+func GetEffectiveAction(he *protos.HealthEvent) protos.RecommendedAction {
+	if he.GetRecommendedAction() != protos.RecommendedAction_USE_ESCALATION_LADDER {
+		return he.GetRecommendedAction()
+	}
+
+	first, ok := firstEscalationAction(he)
+	if !ok {
+		return protos.RecommendedAction_USE_ESCALATION_LADDER
+	}
+
+	if value, ok := protos.RecommendedAction_value[first]; ok {
+		return protos.RecommendedAction(value)
+	}
+
+	return protos.RecommendedAction_CUSTOM
+}
+
+// ValidateEscalationActions checks that recommendedAction and escalationActions agree. USE_ESCALATION_LADDER needs
+// at least one entry, and any other action needs none. ValidateEscalationLadder checks the entries.
+func ValidateEscalationActions(he *protos.HealthEvent) error {
+	actions := he.GetEscalationActions()
+
+	if he.GetRecommendedAction() != protos.RecommendedAction_USE_ESCALATION_LADDER {
+		if len(actions) > 0 {
+			return fmt.Errorf("escalationActions is set but recommendedAction is %s, not USE_ESCALATION_LADDER",
+				he.GetRecommendedAction())
+		}
+
+		return nil
+	}
+
+	return ValidateEscalationLadder(actions)
+}
+
+// ValidateEscalationLadder checks the entries of a ladder. It needs at least one entry. Each entry names a
+// RecommendedAction value that is an action, or a custom action. NONE, CUSTOM, UNKNOWN and USE_ESCALATION_LADDER
+// are not actions, so they cannot be entries.
+func ValidateEscalationLadder(actions []string) error {
+	if len(actions) == 0 {
+		return errors.New("recommendedAction is USE_ESCALATION_LADDER but escalationActions is empty")
+	}
+
+	for i, action := range actions {
+		switch action {
+		case "":
+			return fmt.Errorf("escalationActions entry %d is empty", i)
+		case protos.RecommendedAction_NONE.String(), protos.RecommendedAction_CUSTOM.String(),
+			protos.RecommendedAction_UNKNOWN.String(), protos.RecommendedAction_USE_ESCALATION_LADDER.String():
+			return fmt.Errorf("escalationActions entry %d is %s, which is not an action", i, action)
+		}
+	}
+
+	return nil
+}
+
+func firstEscalationAction(he *protos.HealthEvent) (string, bool) {
+	actions := he.GetEscalationActions()
+	if len(actions) == 0 {
+		return "", false
+	}
+
+	return actions[0], true
 }

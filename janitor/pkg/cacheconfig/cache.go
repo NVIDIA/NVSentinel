@@ -16,8 +16,10 @@
 package cacheconfig
 
 import (
+	"errors"
 	"fmt"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -47,7 +49,8 @@ func NodeOutOfService(node *corev1.Node) bool {
 
 // Build returns cache options that retain only Node and Pod fields read by
 // Janitor. When GPU reset is enabled, the Pod cache is also limited to the
-// configured GPU service manager's namespace and the pods of its apps.
+// configured GPU service manager's namespace and the pods of its apps, and
+// the Job cache to the namespace of the reset Jobs.
 func Build(cfg *config.Config) (cache.Options, error) {
 	byObject := map[client.Object]cache.ByObject{
 		&corev1.Node{}: {
@@ -56,6 +59,18 @@ func Build(cfg *config.Config) (cache.Options, error) {
 	}
 
 	if cfg.GPUReset.Enabled {
+		jobTemplate := cfg.GPUReset.ResolvedJobTemplate
+		// The cache reads an empty namespace as cache.AllNamespaces, which would cache every Job in the cluster.
+		if jobTemplate == nil || jobTemplate.Namespace == "" {
+			return cache.Options{}, errors.New("GPU reset is enabled but its Job template has no namespace")
+		}
+
+		byObject[&batchv1.Job{}] = cache.ByObject{
+			Namespaces: map[string]cache.Config{
+				jobTemplate.Namespace: {},
+			},
+		}
+
 		serviceManager, err := gpuservices.ResolveManager(cfg.GPUReset.ServiceManager)
 		if err != nil {
 			return cache.Options{}, fmt.Errorf("resolve GPU service manager for Pod cache: %w", err)

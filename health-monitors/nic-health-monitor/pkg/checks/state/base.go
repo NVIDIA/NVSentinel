@@ -579,6 +579,7 @@ func (b *baseStateCheck) buildEvents(
 	if !b.overrideActive() && !discoveryUncertain {
 		events = append(events, b.cardHomogeneityEvents(
 			agg.cardActive, agg.cardRole, anomalousCards, evaluatedCards, baselineRun)...)
+		events = append(events, b.releaseStaleFallbackLatches(agg, anomalousCards, evaluatedCards)...)
 	}
 
 	if baselineRun {
@@ -1003,6 +1004,78 @@ func (b *baseStateCheck) cardHomogeneityEvents(
 	}
 
 	return events
+}
+
+// releaseStaleFallbackLatches clears card-anomaly latches that are no longer
+// the card key of their device. A device whose PCI address could not be read
+// is latched under a fallback key: the device name before the fallback had
+// its own form, or "pci-unknown/<device>" now. After a pod restart the device
+// can get another key, so its old latch would never be judged again and its
+// fault would never clear. The old latch clears when the device's current
+// card is judged healthy or is exempt. While the current card is anomalous,
+// its own latch holds the fault and the old latch waits.
+func (b *baseStateCheck) releaseStaleFallbackLatches(
+	agg pollAggregates, anomalies map[string]topology.CardAnomaly, evaluated map[string]int,
+) []*pb.HealthEvent {
+	deviceCard, liveCards := deviceCardsOf(agg)
+
+	var events []*pb.HealthEvent
+
+	for latched := range b.anomalousLatch {
+		// A latch under a live card key is judged by the homogeneity pass,
+		// even when a device happens to be named like that key.
+		if liveCards[latched] {
+			continue
+		}
+
+		device, ok := topology.UnresolvedCardDevice(latched)
+		if !ok {
+			device = latched // the fallback key before it had its own form
+		}
+
+		card, ok := deviceCard[device]
+		if !ok || card == latched {
+			continue
+		}
+
+		_, judged := evaluated[card]
+		_, anomalous := anomalies[card]
+
+		if !agg.managementCards[card] && (!judged || anomalous) {
+			continue
+		}
+
+		delete(b.anomalousLatch, latched)
+
+		slog.Info("Clearing card-anomaly latch: device has a new card key",
+			"latched_card", latched, "device", device, "card", card,
+			"linkLayer", b.strategy.linkLayer())
+
+		events = append(events, checks.NewHealthEvent(
+			b.nodeName, b.strategy.checkName(),
+			fmt.Sprintf("Card %s of device %s is now tracked as card %s; clearing anomaly", latched, device, card),
+			checks.DeviceEntities(latched),
+			false, true, pb.RecommendedAction_NONE, b.processingStrategy,
+		))
+	}
+
+	return events
+}
+
+// deviceCardsOf returns the card key of each current device, and the set of
+// those keys.
+func deviceCardsOf(agg pollAggregates) (map[string]string, map[string]bool) {
+	deviceCard := make(map[string]string)
+	liveCards := make(map[string]bool)
+
+	for key, snap := range agg.currentPorts {
+		if card, ok := agg.portCard[key]; ok {
+			deviceCard[snap.Device] = card
+			liveCards[card] = true
+		}
+	}
+
+	return deviceCard, liveCards
 }
 
 // cardHealthyEvent builds the IsHealthy card event used for both latch

@@ -148,6 +148,8 @@ func (p *PublisherConfig) publish(ctx context.Context, event *protos.HealthEvent
 	newEvent.Agent = agentName
 	newEvent.CheckName = ruleName
 	newEvent.RecommendedAction = recommendedAction
+	// The rule names one action, so the derived event carries no escalation ladder of the source.
+	newEvent.EscalationActions = nil
 
 	newEvent.IsHealthy = healthy
 	if healthy {

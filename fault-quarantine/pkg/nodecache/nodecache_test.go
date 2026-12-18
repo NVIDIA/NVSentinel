@@ -46,7 +46,7 @@ const shippedPredicate = `
 `
 
 func testOperational() Operational {
-	return Operational{GPUNodeLabelKey: testGPULabelKey}
+	return Operational{ManagedNodeLabelKey: testGPULabelKey}
 }
 
 // nodeRuleConfig returns a config carrying one Node rule with expression.

@@ -46,6 +46,8 @@ platformConnector:
 
 Authentication still needs `create` on `tokenreviews`. The Metadata Augmentor needs `get` on `nodes`. The node-local role keeps its read permissions for node and pod discovery. Other components, including labeler, nvidia-labeler, metadata-collector and the enabled action controllers, have separate permissions. A disabled Kubernetes sink does not make the whole installation read-only. It also does not remove host access.
 
+In [Kubernetes mode](./kubernetes-mode.md#permissions), both ClusterRoles also get `get`, `create` and `patch` on `nodehealths`, and `get` on the NodeHealth CRD. They give no access to `nodehealths/status`, and no `list` or `watch` on `nodehealths`.
+
 ## Event Processing Pipeline
 
 Configures the event processing pipeline. This pipeline processes health events before platform-connectors stores them and propagates them to Kubernetes. Transformers change the health events in order, before the fan-out to the connectors.
@@ -67,6 +69,7 @@ platformConnector:
     includeChecks:
       - SysLogsXIDError
       - SysLogsSXIDError
+      - NVHVXIDError
 
   transformers:
     MetadataAugmentor:
@@ -168,7 +171,7 @@ platformConnector:
 
 ## Override Transformer Configuration
 
-Applies CEL-based rules to change the properties of health events (isFatal, isHealthy, recommendedAction, customRecommendedAction).
+Applies CEL-based rules to change the properties of health events (isFatal, isHealthy, recommendedAction, customRecommendedAction, escalationActions).
 
 ```yaml
 platformConnector:
@@ -190,9 +193,11 @@ Array of override rules that the transformer evaluates in order (the first match
 
 - **name**: Human-readable rule name for logging
 - **when**: CEL expression that evaluates to a boolean
-- **override**: Properties to change (isFatal, isHealthy, recommendedAction, customRecommendedAction)
+- **override**: Properties to change (isFatal, isHealthy, recommendedAction, customRecommendedAction, escalationActions)
 
 To send a fault to a custom remediation action, set `recommendedAction: "CUSTOM"` and set `customRecommendedAction` to the action name. Each of the two needs the other: platform-connectors does not start if a rule sets only one of them, or sets an empty name. An override to a built-in action clears the `customRecommendedAction` of the health event.
+
+To set an escalation ladder, set `recommendedAction: "USE_ESCALATION_LADDER"` and set `escalationActions` to the actions to try, in order, from the first tier. Each of the two needs the other, as for a custom action. An override to any other action clears the `escalationActions` of the health event. fault-remediation acts on the first entry only.
 
 ### CEL Expression Context
 
@@ -209,14 +214,23 @@ CEL expressions can use the `event` object, which has these fields:
 | `event.entitiesImpacted` | []Entity | Affected entities (for example, GPUs and NICs) |
 | `event.isFatal` | bool | Whether the error is fatal |
 | `event.isHealthy` | bool | Overall health status |
-| `event.recommendedAction` | string | Recommended remediation action |
-| `event.customRecommendedAction` | string | Custom action name, as sent. Also check `event.recommendedAction == 'CUSTOM'`, because a health event with a built-in action can also carry a name |
+| `event.recommendedAction` | string | Recommended remediation action. For an escalation ladder, the first tier: its name, or `CUSTOM` for a custom action |
+| `event.customRecommendedAction` | string | Custom action name, as sent. For an escalation ladder whose first tier is a custom action, the name of that action. Also check `event.recommendedAction == 'CUSTOM'`, because a health event with a built-in action can also carry a name |
+| `event.escalationActions` | []string | The escalation ladder, in order from the first tier. Empty for a health event without a ladder |
 | `event.metadata` | map | Node metadata from MetadataAugmentor |
+| `event.generatedTimestamp` | timestamp | Time when the health monitor generated the health event |
+| `event.processingStrategy` | string | Processing strategy, the enum name such as `EXECUTE_REMEDIATION` or `UNSPECIFIED` |
 
 **Entity fields:** Each entity in `entitiesImpacted` has:
 
 - `entityType` - Type of entity (for example, "GPU" or "NIC")
 - `entityValue` - Entity identifier (for example, a GPU UUID or a PCI address)
+
+You can also use these functions on `event`:
+
+- `event.entities('GPU_UUID')` returns the values of all entities of a type, in event order, or an empty list.
+- `event.entity('NVLINK')` returns the value of the first entity of a type, or `null`.
+- `sets.intersects(list1, list2)` is true when the lists have a value in common.
 
 ### Examples
 
@@ -248,15 +262,30 @@ transformers:
 
 fault-remediation must have an entry for the action name in `maintenance.actions`. See [Custom remediation plugin](../tutorials/plugin-custom-remediation.md).
 
+**Set an escalation ladder:**
+
+```yaml
+transformers:
+  OverrideTransformer:
+    rules:
+      - name: "nvlink-reset-then-reboot"
+        when: 'event.checkName == "GpuNvlinkWatch" && event.isFatal == true'
+        override:
+          recommendedAction: "USE_ESCALATION_LADDER"
+          escalationActions: ["COMPONENT_RESET", "RESTART_BM", "CONTACT_SUPPORT"]
+```
+
 ## Deduplication Transformer Configuration
 
 Downgrades repeated unhealthy health events within a burst window to `STORE_AND_ANALYSE`. The downgraded health events still reach the datastore, so deduplication does not reduce the datastore writes. For these health events, platform-connectors creates no node conditions and no Kubernetes Events. The deduplicator derives the dedup key from:
 
 ```text
-(nodeName, checkName, canonical entitiesImpacted, canonical errorCode, processingStrategy, isHealthy)
+(nodeName, checkName, canonical entitiesImpacted, canonical errorCode, processingStrategy, isHealthy, recommendedAction, customRecommendedAction, escalationActions)
 ```
 
-`message`, `pid`, timestamps, and other fields outside the key do not distinguish health events. If a producer needs those fields to create distinct faults, it must include them in `entitiesImpacted` or `errorCode`. The key includes `processingStrategy`, so that a `STORE_ONLY` observation cannot suppress a later `EXECUTE_REMEDIATION` health event for the same fault identity.
+`customRecommendedAction` is part of the key only when `recommendedAction` is `CUSTOM`. `escalationActions` is part of the key, in order, only when `recommendedAction` is `USE_ESCALATION_LADDER`.
+
+`message`, `pid`, timestamps, and other fields outside the key do not distinguish health events. If a producer needs those fields to create distinct faults, it must include them in `entitiesImpacted` or `errorCode`. The key includes `processingStrategy`, so that a `STORE_ONLY` observation cannot suppress a later `EXECUTE_REMEDIATION` health event for the same fault identity. The key includes `recommendedAction`, so that a health event that asks for a different action, a different custom action or a different escalation ladder is not suppressed. A healthy event clears the matching entries regardless of the action fields.
 
 ```yaml
 platformConnector:
@@ -267,6 +296,7 @@ platformConnector:
     includeChecks:
       - SysLogsXIDError
       - SysLogsSXIDError
+      - NVHVXIDError
 ```
 
 ### Parameters
@@ -285,7 +315,7 @@ Go duration string that controls how often the in-memory tracker removes expired
 
 #### includeChecks
 
-List of `checkName` values that platform-connectors can deduplicate. Keep this list focused on high-volume repeated signal streams, such as `SysLogsXIDError` and `SysLogsSXIDError`. If the list has entries, every other check passes through unchanged. If the list is empty, platform-connectors can deduplicate every check.
+List of `checkName` values that platform-connectors can deduplicate. Keep this list focused on high-volume repeated signal streams, such as `SysLogsXIDError`, `SysLogsSXIDError` and `NVHVXIDError`. If the list has entries, every other check passes through unchanged. If the list is empty, platform-connectors can deduplicate every check.
 
 ### Healthy Event Behavior
 
@@ -397,6 +427,10 @@ At shutdown, the loops get up to 10 seconds to finish before the datastore clien
 
 The deployment platform connector does not use this queue. It writes each batch one time per request, so the retries above, `mongodbStore.maxRetries` and `postgresqlStore.retryWindow` do not apply there.
 
+In [Kubernetes mode](./kubernetes-mode.md), the store connector writes NodeHealth objects in place of a datastore. The DaemonSet keeps a failed write until it used the `mongodbStore.maxRetries` retries and the `postgresqlStore.retryWindow` passed, as for PostgreSQL. A new fault that finds no room in a full NodeHealth object gets only the retries. When the DaemonSet drops a batch, it logs `Max retries exceeded before the batch was written to NodeHealth objects` at Error.
+
+In Kubernetes mode, `platform_connector_workqueue_retries_total_nodeHealth` counts each retry. `global.datastore.kubernetes.copyIdleTime` sets how long the store connector keeps its copy of the object of a node. See [Helm Values](./kubernetes-mode.md#helm-values).
+
 To rotate certificates without a restart of the pods, see [Client Certificate Rotation](./README.md#client-certificate-rotation).
 
 ## Kubernetes Connector
@@ -484,7 +518,7 @@ If the result still does not fit, the connector removes diagnostic text. It also
 
 A healthy event with entities clears an entry when the entry's entities are a superset of the event's entities. If the event has error codes, the entry must also have one of them. A healthy event with no entities clears every entry, whatever its error codes. A shortened UUID in an entry matches the full UUID of the event by its prefix, and every other entity of the event must also be in the entry.
 
-If the list still exceeds the limit, a byte-level cut is the final fallback. Lower this value to fit more health events into one condition. Raise it to keep more of the original text of each health event.
+If the list still exceeds the limit, the connector keeps the entries that fit whole, in order, and appends `;...` to mark that others were omitted. An omitted entry does not hold the condition `True`: once the kept entries recover, the condition clears. Only when no single entry fits does the connector cut the first entry at the byte level. Lower this value to fit more health events into one condition. Raise it to keep more of the original text of each health event.
 
 #### qps
 
@@ -515,7 +549,7 @@ The deployment platform connector is disabled by default. To move to it, do thes
 2. Move the publishers to the deployment platform connector. Then disable the DaemonSet:
    1. Set `publishTo: deployment` on each enabled monitor subchart: `gpu-health-monitor`, `syslog-health-monitor`, `nic-health-monitor`, `nvhv-health-monitor`, `kubernetes-object-monitor`, `slurm-drain-monitor`, `csp-health-monitor`, `nvcre-certification-monitor` and `health-events-analyzer`.
    2. If the MaintenanceRequest controller of lifecycle-manager is enabled, set `lifecycle-manager.publishTo: deployment`. See [Lifecycle Manager](lifecycle-manager.md#maintenancerequest-controller).
-   3. If preflight is enabled, set `preflight.publishTo: deployment`. The webhook then gives each injected check the target, the token path and the CA bundle. It also puts the publisher label on the tenant pod. The preflight controller keeps a copy of the CA bundle in a ConfigMap named `nvsentinel-platform-connector-ca`, in each namespace that it injects into. It updates the copies when cert-manager rotates the CA. See [Preflight](preflight.md#publishing-to-the-deployment-platform-connector).
+   3. If preflight is enabled, set `preflight.publishTo: deployment`. The webhook then gives each injected check the target, the token path and the CA bundle. It also puts the publisher label on the tenant pod. The preflight controller keeps a copy of the CA bundle in a ConfigMap named `nvsentinel-platform-connector-ca`, in each namespace that it injects into. It updates the copies when the CA changes. See [Preflight](preflight.md#publishing-to-the-deployment-platform-connector).
    4. Set `platformConnector.daemonset.enabled: false` last. This removes the DaemonSet and its RBAC. The chart refuses this value while an enabled publisher still uses `publishTo: socket`. Also, gpu-health-monitor still mounts the socket directory `/var/run/nvsentinel` of the node, and this directory must exist. The DaemonSet creates it. After a node restart, the directory is gone, because `/var/run` is not persistent. Thus, while gpu-health-monitor runs, keep the DaemonSet or create the directory on each node in another way.
 
 A publisher on `publishTo: deployment` gets its connection settings from the chart as `HEALTH_PUBLISH_*` environment variables: the target, the token path and the CA bundle. With `global.platformConnectorDeployment.tls.mode: insecureDevelopmentMode`, the publisher gets `HEALTH_PUBLISH_INSECURE=true` instead of the CA bundle. The token is the same projected token that the publisher uses on the socket path. See [Authentication](authentication.md#deployment-platform-connector). The client in the publisher works as follows:
@@ -571,6 +605,147 @@ The replicas verify the idempotency index one time, before they become ready. To
 4. Run the datastore setup again, so that the index exists. On MongoDB, delete the completed setup Job. Then run a Helm upgrade, or a manual sync of the GitOps application. On PostgreSQL, restart a component that creates the tables.
 5. Scale the Deployment up again. The replicas verify the index again when they start.
 6. If you stopped the reconciliation in step 1, start it again.
+
+### Server Certificate
+
+With `global.platformConnectorDeployment.tls.mode: required`, the deployment platform connector serves TLS with a certificate from a Secret. Each component that sends health events to it checks this certificate against the CA in the `ca.crt` key of the same Secret.
+
+```yaml
+global:
+  platformConnectorDeployment:
+    tls:
+      mode: required
+      certProvider: cert-manager # or user-supplied
+      userSuppliedCert:
+        secretName: ""
+```
+
+- `cert-manager` (default): the chart creates a CA and the server certificate with cert-manager, and cert-manager renews them.
+- `user-supplied`: you create the Secret. The chart creates no cert-manager objects for the deployment platform connector. Other NVSentinel components can still need cert-manager.
+
+#### Use your own certificate
+
+The steps below are for a new install, or for a release where the deployment platform connector is off. If it already runs with cert-manager, follow [Switch an existing install to user-supplied](#switch-an-existing-install-to-user-supplied) instead.
+
+1. Create a certificate for the Service. Publishers connect to `platform-connector-deployment.<namespace>.svc.<cluster domain>` and check that name, so the certificate must list it in its subject alternative names. With the release namespace `nvsentinel` and the default cluster domain, use these names:
+   - `platform-connector-deployment.nvsentinel.svc.cluster.local` (required)
+   - `platform-connector-deployment` and `platform-connector-deployment.nvsentinel.svc` (optional, the short forms that the cert-manager certificate also contains)
+2. Check the certificate against the CA, check its names, and check that the key belongs to the certificate:
+
+   ```bash
+   openssl verify -partial_chain -purpose sslserver -trusted ca.crt -untrusted tls.crt tls.crt
+   openssl x509 -in tls.crt -noout -ext subjectAltName
+   openssl x509 -in tls.crt -noout -pubkey | openssl sha256
+   openssl pkey -in tls.key -pubout | openssl sha256
+   ```
+
+   The first command must print `tls.crt: OK`. The second must list the required name. The last two must print the same hash.
+3. Put the certificate, its key and the CA in a Secret in the release namespace. Do not use the name `platform-connector-deployment-grpc-cert`, because the cert-manager provider uses it:
+
+   ```bash
+   kubectl create secret generic platform-connector-deployment-user-tls -n nvsentinel \
+     --from-file=tls.crt --from-file=tls.key --from-file=ca.crt
+   ```
+
+4. Give the chart the Secret name. On a new install, also pass the values that you install with:
+
+   ```bash
+   helm upgrade --install nvsentinel <chart> -n nvsentinel --reset-then-reuse-values \
+     --set global.platformConnectorDeployment.tls.certProvider=user-supplied \
+     --set global.platformConnectorDeployment.tls.userSuppliedCert.secretName=platform-connector-deployment-user-tls
+   ```
+
+The chart fails to render if the Secret name is missing. It cannot check the Secret itself. If the Secret has no `ca.crt` key, the publisher pods do not start. This includes preflight and lifecycle-manager, whose webhooks then reject new pods or requests.
+
+#### Renew the certificate
+
+You renew the certificate yourself. The deployment platform connector loads a new certificate and key from the Secret without a restart. The publishers read `ca.crt` again when they open a new connection. Check each new certificate as in step 2 above before you put it in the Secret.
+
+If the new certificate has the same CA, replace `tls.crt` and `tls.key` in the Secret. Nothing else changes:
+
+```bash
+kubectl create secret generic platform-connector-deployment-user-tls -n nvsentinel \
+  --from-file=tls.crt --from-file=tls.key --from-file=ca.crt \
+  --dry-run=client -o yaml | kubectl apply -f -
+```
+
+If the new certificate has a different CA, change the Secret three times, so that the publishers trust the new CA before the server uses it:
+
+1. Put both the old and the new CA in `ca.crt`. Leave `tls.crt` and `tls.key` as they are. The commands below expect the new CA in `new-ca.crt`:
+
+   ```bash
+   kubectl get secret platform-connector-deployment-user-tls -n nvsentinel -o jsonpath='{.data.ca\.crt}' | base64 -d > old-ca.crt
+   if grep -q "BEGIN CERTIFICATE" old-ca.crt && grep -q "BEGIN CERTIFICATE" new-ca.crt; then
+     { cat old-ca.crt; echo; cat new-ca.crt; } > both-ca.crt
+     kubectl patch secret platform-connector-deployment-user-tls -n nvsentinel --type merge \
+       -p "{\"data\":{\"ca.crt\":\"$(base64 < both-ca.crt | tr -d '\n')\"}}"
+   else
+     echo "Could not read old-ca.crt or new-ca.crt. The Secret is unchanged."
+   fi
+   ```
+
+2. Wait at least 4 minutes. With the default kubelet settings, a running pod sees a change to a mounted Secret or ConfigMap within about 90 seconds. Tenant pods of preflight take up to twice as long, because the preflight controller copies the CA into a ConfigMap in their namespace after its own pod sees the change. Then put the new `tls.crt` and `tls.key` in the Secret, and keep both CAs:
+
+   ```bash
+   kubectl create secret generic platform-connector-deployment-user-tls -n nvsentinel \
+     --from-file=tls.crt --from-file=tls.key --from-file=ca.crt=both-ca.crt \
+     --dry-run=client -o yaml | kubectl apply -f -
+   ```
+
+3. Check that every replica serves the new certificate. The loop below prints the fingerprint that each replica serves, and then the fingerprint of the new certificate:
+
+   ```bash
+   for pod in $(kubectl get pods -n nvsentinel -l app.kubernetes.io/name=platform-connector-deployment --field-selector=status.phase=Running -o name); do
+     kubectl port-forward -n nvsentinel --address 127.0.0.1 "$pod" :50051 > pf.log 2>&1 & pf=$!
+     sleep 3
+     port=$(sed -n 's/^Forwarding from 127.0.0.1:\([0-9]*\) .*/\1/p' pf.log)
+     if [ -z "$port" ]; then echo "$pod: port-forward failed"; cat pf.log; kill "$pf" 2>/dev/null; break; fi
+     echo "$pod $(openssl s_client -connect "127.0.0.1:$port" </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256)"
+     kill "$pf"; wait "$pf" 2>/dev/null
+   done
+   openssl x509 -in tls.crt -noout -fingerprint -sha256
+   ```
+
+   Continue only when every replica shows the fingerprint of `tls.crt`. If a replica still shows the old fingerprint after a few minutes, run `kubectl rollout restart deployment/platform-connector-deployment -n nvsentinel`, wait for `kubectl rollout status`, and check again. If the loop fails for a pod that no longer exists, run it again.
+4. Put only the new CA in `ca.crt`:
+
+   ```bash
+   kubectl create secret generic platform-connector-deployment-user-tls -n nvsentinel \
+     --from-file=tls.crt --from-file=tls.key --from-file=ca.crt=new-ca.crt \
+     --dry-run=client -o yaml | kubectl apply -f -
+   ```
+
+Publishers that this chart does not ship need the same CA changes in their own copy of the CA.
+
+If a publisher does not trust the server certificate yet, its connection fails. The publisher retries for up to 5 minutes. Then it drops the batch, and the monitor sends the health event again on its next cycle.
+
+#### Switch an existing install to user-supplied
+
+To switch from cert-manager without failed connections, first move the deployment platform connector to a Secret that you own, with the certificate and CA that it uses now. Then change the certificate as in [Renew the certificate](#renew-the-certificate).
+
+1. Copy the current certificate, key and CA into a Secret that you own:
+
+   ```bash
+   src=platform-connector-deployment-grpc-cert
+   kubectl create secret generic platform-connector-deployment-user-tls -n nvsentinel \
+     --from-file=tls.crt=<(kubectl get secret $src -n nvsentinel -o jsonpath='{.data.tls\.crt}' | base64 -d) \
+     --from-file=tls.key=<(kubectl get secret $src -n nvsentinel -o jsonpath='{.data.tls\.key}' | base64 -d) \
+     --from-file=ca.crt=<(kubectl get secret $src -n nvsentinel -o jsonpath='{.data.ca\.crt}' | base64 -d)
+   ```
+
+2. Switch to `user-supplied` with that Secret, as in step 4 of [Use your own certificate](#use-your-own-certificate). The server and the publishers restart, because they mount a different Secret. They still use the same certificate and CA. Then list the pods that still mount the old Secret:
+
+   ```bash
+   kubectl get pods -n nvsentinel -o json | jq -r '.items[]
+     | select(.status.phase != "Failed" and .status.phase != "Succeeded")
+     | select(any(.spec.volumes[]?; .secret.secretName == "platform-connector-deployment-grpc-cert"))
+     | .metadata.name'
+   ```
+
+   Continue only when the list is empty. Delete any pod that remains, for example one of a DaemonSet with the `OnDelete` update strategy.
+3. Replace the certificate with yours. If your CA is different, use the steps for a different CA in [Renew the certificate](#renew-the-certificate).
+
+cert-manager stops renewing the copied certificate after step 2, so finish the switch before it expires. After the switch, you can delete the old `platform-connector-deployment-grpc-cert` and `platform-connector-deployment-ca` Secrets.
 
 ## Kubernetes Authentication
 

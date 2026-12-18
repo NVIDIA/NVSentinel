@@ -71,13 +71,16 @@ type Connector struct {
 	// ringBuffer is the queue that the DaemonSet loop drains, nil in the deployment role.
 	ringBuffer *ringbuffer.RingBuffer
 	maxRetries int
+	// retryWindow keeps a failed batch in the DaemonSet loop, once maxRetries are used, until this time has passed
+	// since its first attempt.
+	retryWindow time.Duration
 }
 
 // Initialize returns a Connector that writes with a Kubernetes client rate limited to qps and burst. It checks
 // that the installed NodeHealth CRD has each field of spec, because helm upgrade does not update CRDs.
 func Initialize(
 	ctx context.Context, ringBuffer *ringbuffer.RingBuffer, kubeconfigPath string, qps float32, burst int,
-	copyIdleTime time.Duration, maxRetries int,
+	copyIdleTime time.Duration, maxRetries int, retryWindow time.Duration,
 ) (*Connector, error) {
 	cfg, err := kubeconfig.Load(kubeconfigPath)
 	if err != nil {
@@ -99,9 +102,12 @@ func Initialize(
 	}
 
 	slog.InfoContext(ctx, "Initialized the Kubernetes store connector", "copyIdleTime", copyIdleTime,
-		"maxRetries", maxRetries)
+		"maxRetries", maxRetries, "retryWindow", retryWindow)
 
-	return New(k8sstore.NewWriter(c, copyIdleTime), ringBuffer, maxRetries), nil
+	connector := New(k8sstore.NewWriter(c, copyIdleTime), ringBuffer, maxRetries)
+	connector.retryWindow = retryWindow
+
+	return connector, nil
 }
 
 // New returns a Connector that writes with writer. ringBuffer is nil in the deployment role.
@@ -195,13 +201,16 @@ func (c *Connector) FetchAndProcessHealthMetric(ctx context.Context) {
 	}
 }
 
-// writeWithRetry writes one queued batch. After a failure, it tries the batch again in place with
-// exponential backoff, up to maxRetries times. The loop holds the batch meanwhile, so the batches of a
-// monitor are written in the order that it sent them. After the last retry, or when ctx ends, it drops the
-// batch. It counts the new faults that found no room at the last attempt. The events of the batch that it
-// wrote stay written.
+// writeWithRetry writes one queued batch. After a failure, it tries the batch again in place with exponential
+// backoff: maxRetries times, and until retryWindow after its first attempt. A batch that fails only because a new
+// fault finds no room gets only the maxRetries retries.
+//
+// The loop holds the batch while it retries, so the batches of a monitor are written in the order that it sent
+// them. After the last retry, or when ctx ends, it drops the batch. It counts the new faults that found no room at
+// the last attempt. The events of the batch that it wrote stay written.
 func (c *Connector) writeWithRetry(ctx context.Context, item *ringbuffer.QueuedHealthEvents) error {
 	delay, maxDelay := c.ringBuffer.RetryDelays()
+	first := time.Now()
 
 	for retries := 0; ; retries++ {
 		result, err := c.apply(ctx, item.Connection, item.Events.GetEvents())
@@ -209,9 +218,12 @@ func (c *Connector) writeWithRetry(ctx context.Context, item *ringbuffer.QueuedH
 			return nil
 		}
 
-		if retries < c.maxRetries && ctx.Err() == nil {
+		// A new fault that finds no room fails until a clear makes room, and the clears of the node wait behind this
+		// batch. So for ErrNoRoom only the retry count applies.
+		window := time.Since(first) < c.retryWindow && !errors.Is(err, k8sstore.ErrNoRoom)
+		if (retries < c.maxRetries || window) && ctx.Err() == nil {
 			slog.WarnContext(ctx, "Batch not written to NodeHealth objects, retrying it in place", "error", err,
-				"retryCount", retries+1, "maxRetries", c.maxRetries, "retryDelay", delay)
+				"retryCount", retries+1, "maxRetries", c.maxRetries, "retryWindow", c.retryWindow, "retryDelay", delay)
 			c.ringBuffer.CountRetry()
 
 			timer := time.NewTimer(delay)
@@ -230,7 +242,7 @@ func (c *Connector) writeWithRetry(ctx context.Context, item *ringbuffer.QueuedH
 		droppedFaults.Add(float64(result.NoRoom))
 
 		slog.ErrorContext(ctx, dropMessage(ctx), "error", err, "retryCount", retries, "maxRetries", c.maxRetries,
-			"eventCount", len(item.Events.GetEvents()))
+			"retryWindow", c.retryWindow, "eventCount", len(item.Events.GetEvents()))
 
 		return fmt.Errorf("drop the batch after %d retries: %w", retries, err)
 	}

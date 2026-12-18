@@ -498,7 +498,7 @@ func coveredSeq(
 	var covered datastore.OrderKey
 
 	for _, fault := range v.Faults {
-		if held.Holds(fault.Event, atLeastAsNew(v, fault.Order)) {
+		if held.HoldsOpenFault(v.ID, int64(fault.Order), fault.Event) {
 			covered = max(covered, fault.Order)
 		}
 	}
@@ -620,12 +620,25 @@ type stepTwo struct {
 // quarantineFaults runs step 2 for the faults that a rule matches (ADR-067 step 2). It applies them to the Node in one
 // update. Then it records the start of a session when the update started one, as ADR-067 orders: Node first, record
 // second. A failed update ends the pass, so this pass releases nothing (ADR-067 safety rules).
+//
+// Before the update, it reads the object again, as step 3 does before a release. Thus a view whose faults cleared
+// quarantines nothing. The TTL controller deletes an object only after it stays unchanged for the idle time, at least
+// one minute, and the pass ends within cancelAttemptTimeout. So the delete cannot come between the update and the
+// record.
 func (r *Reconciler) quarantineFaults(
 	ctx context.Context, v *datastore.NodeView, name string, faults []*protos.HealthEvent,
 ) error {
 	matches, err := r.matchActions(ctx, v, faults)
 	if err != nil {
 		return err
+	}
+
+	if err := r.nodeStore.Recheck(ctx, v); err != nil {
+		if !errors.Is(err, datastore.ErrViewChanged) {
+			metrics.ProcessingErrors.WithLabelValues("unmarshal_error").Inc() // as a failed View
+		}
+
+		return fmt.Errorf("failed to read the NodeHealth object of node %s before the quarantine: %w", name, err)
 	}
 
 	res, err := r.applyMatches(ctx, name, matches)
@@ -664,7 +677,7 @@ func (r *Reconciler) matchActions(
 
 		m := match{event: event, actions: actions}
 		if seq, ok := ownSeq(event.GetId(), v.ID); ok {
-			m.newer = atLeastAsNew(v, seq)
+			m.newer = healthEventsAnnotation.AtLeastAsNew(v.ID, int64(seq))
 		}
 
 		matches = append(matches, m)
@@ -1132,7 +1145,7 @@ func candidatesOf(
 		}
 
 		forced := forceCordons && fault.Event.GetQuarantineOverrides().GetForce()
-		if forced || held == nil || !held.Holds(fault.Event, atLeastAsNew(v, fault.Order)) {
+		if forced || !held.HoldsOpenFault(v.ID, int64(fault.Order), fault.Event) {
 			found = append(found, fault.Event)
 		}
 	}
@@ -1151,15 +1164,6 @@ func (r *Reconciler) forceAddsCordon(node *corev1.Node) bool {
 		common.QuarantineHealthEventIsCordonedAnnotationValueTrue
 
 	return !cordoned && (!r.config.DryRun || dryRunSession)
-}
-
-// atLeastAsNew returns whether an entry of the annotation is an entry of the object of v with a seq at or above seq.
-func atLeastAsNew(v *datastore.NodeView, seq datastore.OrderKey) func(entry *protos.HealthEvent) bool {
-	return func(entry *protos.HealthEvent) bool {
-		entrySeq, ok := ownSeq(entry.GetId(), v.ID)
-
-		return ok && entrySeq >= seq
-	}
 }
 
 // releasable reports whether a key of held has evidence that its fault cleared (ADR-067 step 3).

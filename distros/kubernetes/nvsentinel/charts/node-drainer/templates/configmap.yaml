@@ -28,7 +28,7 @@ data:
     systemNamespaces = {{ .Values.systemNamespaces | quote }}
     deleteAfterTimeoutMinutes = {{ .Values.deleteAfterTimeoutMinutes }}
     notReadyTimeoutMinutes = {{ .Values.notReadyTimeoutMinutes }}
-    drainGPUPods = {{ .Values.drainGPUPods }}
+    drainGPUPods = {{ or .Values.drainOnlyConfiguredDevicePods .Values.drainGPUPods false }}
     {{- $global := .Values.global | default dict }}
     partialDrainEnabled = {{ if and (hasKey $global "partialDrainEnabled") (not (kindIs "invalid" (index $global "partialDrainEnabled"))) }}{{ $global.partialDrainEnabled }}{{ else }}{{ .Values.partialDrainEnabled }}{{ end }}
     partialDrainEntityMetricEnabled = {{ .Values.partialDrainEntityMetricEnabled | default false }}
@@ -66,6 +66,34 @@ data:
       kind = {{ .Values.customDrain.kind | quote }}
       statusConditionType = {{ .Values.customDrain.statusConditionType | quote }}
       statusConditionStatus = {{ .Values.customDrain.statusConditionStatus | quote }}
+    {{- end }}
+
+    {{- $ruleSets := .Values.ruleSets }}
+    {{- if and (hasKey .Values "ruleSets") (not (and (kindIs "slice" $ruleSets) (eq (len $ruleSets) 0))) }}
+    {{- /* The parent helper checks the shared fields. This chart checks the drain outcome.
+    Both print nothing. The default empty list does not need the parent helper. */}}
+    {{- include "nvsentinel.ruleSets.validate" (dict "ruleSets" $ruleSets "path" "node-drainer.ruleSets" "outcomeKey" "drain" "selectionField" "method") }}
+    {{- include "node-drainer.ruleSets.validate" (dict "ruleSets" $ruleSets "path" "node-drainer.ruleSets") }}
+    {{- range $ruleSets }}
+    [[ruleSets]]
+    name = {{ .name | quote }}
+    {{- if hasKey . "enabled" }}
+    enabled = {{ .enabled }}
+    {{- end }}
+    {{- if hasKey . "priority" }}
+    priority = {{ .priority | int64 }}
+    {{- end }}
+    {{- $which := ternary "all" "any" (hasKey .match "all") }}
+    {{- range index .match $which }}
+
+    [[ruleSets.match.{{ $which }}]]
+    kind = {{ .kind | quote }}
+    {{- dict "expression" .expression | toToml | trim | nindent 4 }}
+    {{- end }}
+
+    [ruleSets.drain]
+    stop = true
+    {{- end }}
     {{- end }}
 
     {{- /* Tables must follow every top-level key, so this block stays last. node-drainer fails to

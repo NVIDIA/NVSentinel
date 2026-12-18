@@ -23,7 +23,7 @@ The labeler automatically manages these node labels:
 | `nvsentinel.dgxc.nvidia.com/nic.count.current` | non-negative integer | `labeler` | Current NIC count from the configured class expression |
 | `nvsentinel.dgxc.nvidia.com/nic.count.expected` | non-negative integer | `labeler` | Expected NIC count from override or learned hardware-class baseline |
 
-`nvidia-labeler` also writes the `nvsentinel.dgxc.nvidia.com/dcgm-bootstrap-completed` node annotation. See [DCGM Bootstrap Gating](#dcgm-bootstrap-gating).
+`nvidia-labeler` also writes the `nvsentinel.dgxc.nvidia.com/dcgm-bootstrap-completed` node annotation. See [DCGM Bootstrap Gating](#dcgm-bootstrap-gating). In the `external-hostengine` and `embedded-mode` DCGM modes, it also writes `nvsentinel.dgxc.nvidia.com/opted-out-dcgm-version` on an opted-out node. The annotation keeps the `dcgm.version` label that it removed, and `nvidia-labeler` sets the label again from it when the opt-out is cleared. See [DCGM Version Node Label](gpu-health-monitor.md#dcgm-version-node-label).
 
 ## Configuration Reference
 

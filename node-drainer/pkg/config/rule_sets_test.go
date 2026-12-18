@@ -242,7 +242,6 @@ func TestLoadTomlConfigFromString_RuleSets(t *testing.T) {
 		name     string
 		doc      string
 		want     error
-		absent   error
 		contains string
 	}{
 		{
@@ -251,7 +250,6 @@ func TestLoadTomlConfigFromString_RuleSets(t *testing.T) {
 		},
 		{
 			name:     "ValidStopWithBadTimeout_ReturnsTimeoutError",
-			absent:   ErrRuleSetsNotSupported,
 			contains: "deleteAfterTimeout must be a positive integer",
 			doc: `
 deleteAfterTimeoutMinutes = -1
@@ -268,25 +266,8 @@ stop = true
 `,
 		},
 		{
-			name:     "ValidStop_ReturnsErrRuleSetsNotSupported",
-			want:     ErrRuleSetsNotSupported,
-			contains: "not supported in this release",
-			doc: `
-[[ruleSets]]
-name = "quarantine-only"
-
-[[ruleSets.match.all]]
-kind = "Node"
-expression = "true"
-
-[ruleSets.drain]
-stop = true
-`,
-		},
-		{
-			name:   "InvalidName_ReturnsValidationError",
-			want:   ruleset.ErrInvalidName,
-			absent: ErrRuleSetsNotSupported,
+			name: "InvalidName_ReturnsValidationError",
+			want: ruleset.ErrInvalidName,
 			doc: `
 [[ruleSets]]
 name = "Bad_Name"
@@ -302,7 +283,6 @@ stop = true
 		{
 			name:     "RemediationKey_ReturnsErrUnknownKey",
 			want:     ruleset.ErrUnknownKey,
-			absent:   ErrRuleSetsNotSupported,
 			contains: "remediation",
 			doc: `
 [[ruleSets]]
@@ -319,7 +299,6 @@ stop = true
 		{
 			name:     "MethodKey_ReturnsErrUnknownKey",
 			want:     ruleset.ErrUnknownKey,
-			absent:   ErrRuleSetsNotSupported,
 			contains: "method",
 			doc: `
 [[ruleSets]]
@@ -337,7 +316,6 @@ method = "Custom"
 		{
 			name:     "MisspelledPriority_ReturnsErrUnknownKey",
 			want:     ruleset.ErrUnknownKey,
-			absent:   ErrRuleSetsNotSupported,
 			contains: "priorty",
 			doc: `
 [[ruleSets]]
@@ -370,15 +348,81 @@ stop = true
 				require.ErrorIs(t, err, tt.want)
 			}
 
-			if tt.absent != nil {
-				require.NotErrorIs(t, err, tt.absent)
-			}
-
 			if tt.contains != "" {
 				require.ErrorContains(t, err, tt.contains)
 			}
 		})
 	}
+}
+
+func TestLoadTomlConfigFromString_ValidStopLoads(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := loadTestConfig(`
+[[ruleSets]]
+name = "quarantine-only"
+priority = 10
+
+[[ruleSets.match.all]]
+kind = "Node"
+expression = "true"
+
+[ruleSets.drain]
+stop = true
+`)
+	require.NoError(t, err)
+	require.Len(t, cfg.RuleSets, 1)
+
+	ruleSet := cfg.RuleSets[0]
+	require.Equal(t, "quarantine-only", ruleSet.Name)
+	require.Nil(t, ruleSet.Enabled)
+	require.True(t, ruleSet.IsEnabled())
+	require.Equal(t, 10, ruleSet.Priority)
+	require.Len(t, ruleSet.Match.All, 1)
+	require.Equal(t, ruleset.KindNode, ruleSet.Match.All[0].Kind)
+	require.Equal(t, "true", ruleSet.Match.All[0].Expression)
+	require.NotNil(t, ruleSet.Drain)
+	require.True(t, ruleSet.Drain.Stopped())
+}
+
+// TestLoadTomlConfigFromString_ChartRenderedStopLoads reads the TOML shape the
+// Helm chart writes: enabled is omitted, priority is an integer, and the TOML
+// string preserves the CEL expression's quotes, backslashes, and newlines.
+func TestLoadTomlConfigFromString_ChartRenderedStopLoads(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := loadTestConfig(`
+[[ruleSets]]
+name = "quarantine-only"
+priority = 10
+
+[[ruleSets.match.all]]
+kind = "Node"
+expression = "\"example.com/pool\" in node.metadata.labels &&\nnode.metadata.labels[\"example.com/pool\"] == \"quarantine-only\"\n"
+
+[[ruleSets.match.all]]
+kind = "Node"
+expression = "node.metadata.annotations[\"example.com/hold\"] == \"\\\\u0026\""
+
+[ruleSets.drain]
+stop = true
+`)
+	require.NoError(t, err)
+	require.Len(t, cfg.RuleSets, 1)
+
+	ruleSet := cfg.RuleSets[0]
+	require.Equal(t, "quarantine-only", ruleSet.Name)
+	require.Nil(t, ruleSet.Enabled)
+	require.True(t, ruleSet.IsEnabled())
+	require.Equal(t, 10, ruleSet.Priority)
+	require.Len(t, ruleSet.Match.All, 2)
+	require.Equal(t, ruleset.KindNode, ruleSet.Match.All[0].Kind)
+	require.Equal(t,
+		"\"example.com/pool\" in node.metadata.labels &&\n"+
+			"node.metadata.labels[\"example.com/pool\"] == \"quarantine-only\"\n",
+		ruleSet.Match.All[0].Expression)
+	require.Equal(t, `node.metadata.annotations["example.com/hold"] == "\\u0026"`, ruleSet.Match.All[1].Expression)
+	require.True(t, ruleSet.Drain.Stopped())
 }
 
 func TestLoadTomlConfigFromString_UnknownKeyAndInvalidFields_ReportsAll(t *testing.T) {
@@ -401,7 +445,6 @@ stop = false
 	require.ErrorContains(t, err, "priorty")
 	require.ErrorIs(t, err, ruleset.ErrInvalidName)
 	require.ErrorIs(t, err, ErrDrainOutcome)
-	require.NotErrorIs(t, err, ErrRuleSetsNotSupported)
 }
 
 func TestLoadTomlConfigFromString_NoRuleSets_KeepsDefaults(t *testing.T) {

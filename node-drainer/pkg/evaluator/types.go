@@ -35,6 +35,11 @@ type DrainEvaluator interface {
 	// Database-agnostic method
 	EvaluateEventWithDatabase(context.Context, model.HealthEventWithStatus, queue.DataStore,
 		datastore.HealthEventStore, RecordDrainDecisionFunc) (*DrainActionResult, error)
+	// EvaluateFault and EvaluateRecordedDrain serve the NodeStore loop of Kubernetes mode (ADR-067).
+	EvaluateFault(ctx context.Context, event *protos.HealthEvent, node *v1.Node, method string,
+		joins func(scope *protos.Entity) bool) (*protos.DrainDecision, *DrainActionResult, error)
+	EvaluateRecordedDrain(ctx context.Context, event *protos.HealthEvent,
+		decision *protos.DrainDecision) (*DrainActionResult, error)
 }
 
 // RecordDrainDecisionFunc stores the drain decision that a pass chooses for an event with no
@@ -62,6 +67,7 @@ type InformersInterface interface {
 	FindEvictablePodsInNamespaceAndNode(context.Context, string, string, *protos.Entity,
 		...informers.PodFilter) ([]*v1.Pod, error)
 	GetNode(string) (*v1.Node, error)
+	GetLiveNode(context.Context, string) (*v1.Node, error)
 	NodeDeleted(context.Context, string) (bool, error)
 }
 
@@ -98,9 +104,9 @@ type DrainActionResult struct {
 	// AlreadyDrained result carries a decision with only Scope set. A nil Scope is a drain of
 	// the full node.
 	DrainDecision *protos.DrainDecision
-	// NodeDeleted marks the cancellation of an event whose node was deleted. A DrainRequest the
-	// event created can no longer complete, so the cancellation also deletes it and ends the
-	// node's drain.
+	// NodeDeleted marks the cancellation of an event whose node was deleted or has no quarantine
+	// annotation. A DrainRequest the event created can no longer complete for the node it was made
+	// for, so the cancellation also deletes it and ends the node's drain.
 	NodeDeleted bool
 	// DrainSucceededFrom lists the node state label values that move to drain-succeeded.
 	// It is set for completed drains and DrainOverrides.Skip.

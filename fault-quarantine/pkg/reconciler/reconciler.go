@@ -459,7 +459,7 @@ func (r *Reconciler) SetupNodeInformerCallbacks() {
 		slog.Info("Set currentQuarantinedNodes to 0 for deleted quarantined node", "node", nodeName)
 	})
 
-	r.k8sClient.NodeInformer.SetOnLastGPUNodeDeletedCallback(func() {
+	r.k8sClient.NodeInformer.SetOnLastManagedNodeDeletedCallback(func() {
 		if r.breakerActive() {
 			r.forgetDeletedNodes()
 		}
@@ -2125,7 +2125,7 @@ func joinFilter(
 
 	return func(key healthEventsAnnotation.HealthEventKey) bool {
 		entry, ok := held.Events[key]
-		kept := ok && entry.GetRecommendedAction() != event.GetRecommendedAction() && newer(entry)
+		kept := ok && !healthEventsAnnotation.SameAction(entry, event) && newer(entry)
 
 		return recovered(key) && !kept
 	}

@@ -223,6 +223,39 @@ func TestHealthEventsAnnotationMap_AddOrUpdateEvent_RefreshesRecommendedAction(t
 	require.Equal(t, 1, hem.Count())
 }
 
+// TestHealthEventsAnnotationMap_AddOrUpdateEvent_RefreshesEscalationLadder: a ladder is part of the action. A
+// fault that moves from one action to a ladder with that action first, or to another ladder, replaces the stored
+// event. The same ladder again does not.
+func TestHealthEventsAnnotationMap_AddOrUpdateEvent_RefreshesEscalationLadder(t *testing.T) {
+	fault := func(action protos.RecommendedAction, ladder ...string) *protos.HealthEvent {
+		event := gpuEvent(false, "NVLINK_DOWN", &protos.Entity{EntityType: "GPU", EntityValue: "0"})
+		event.RecommendedAction, event.EscalationActions = action, ladder
+
+		return event
+	}
+	ladder := protos.RecommendedAction_USE_ESCALATION_LADDER
+	never := func(*protos.HealthEvent) bool { return false }
+
+	hem := NewHealthEventsAnnotationMap()
+	require.True(t, hem.AddOrUpdateEvent(fault(protos.RecommendedAction_COMPONENT_RESET)))
+
+	first := fault(ladder, "COMPONENT_RESET", "RESTART_BM")
+	require.False(t, hem.Holds(first, never), "a plain action does not hold a ladder that starts with it")
+	require.True(t, hem.AddOrUpdateEvent(first), "a ladder that starts with the stored action replaces it")
+	require.True(t, hem.Holds(first, never))
+
+	require.False(t, hem.AddOrUpdateEvent(fault(ladder, "COMPONENT_RESET", "RESTART_BM")), "the same ladder")
+
+	second := fault(ladder, "COMPONENT_RESET", "RESTART_VM")
+	require.False(t, hem.Holds(second, never), "an older entry with another ladder does not hold the key")
+	require.True(t, hem.AddOrUpdateEvent(second), "another ladder replaces the stored one")
+
+	stored, found := hem.GetEvent(second)
+	require.True(t, found)
+	require.Equal(t, []string{"COMPONENT_RESET", "RESTART_VM"}, stored.EscalationActions)
+	require.Equal(t, 1, hem.Count())
+}
+
 // TestHealthEventsAnnotationMap_GetEvent tests retrieving events
 func TestHealthEventsAnnotationMap_GetEvent(t *testing.T) {
 	hem := NewHealthEventsAnnotationMap()
@@ -1345,9 +1378,7 @@ func TestRemoveEvent_ReplacedGPU_ClearsOnlyTheOldGPU(t *testing.T) {
 
 // TestRemoveEvent_AnnotationFromOlderVersion_StillMatches: an annotation written by an older
 // fault-quarantine, without the recorded entities or with the GPU slot metadata it used to write,
-// still loads, and its faults clear only through their own entities. A fault that the older
-// version compacted down to its GPU UUID gets its GPU index and PCI address back from the slot
-// metadata, so the GPU's full healthy event clears it.
+// still loads, and its faults clear only through their own entities.
 func TestRemoveEvent_AnnotationFromOlderVersion_StillMatches(t *testing.T) {
 	slotMetadata := map[string]string{
 		"nvsentinel.dgxc.nvidia.com/gpu-recovery-slot": `[{"entityType":"GPU","entityValue":"0"},` +
@@ -1361,11 +1392,6 @@ func TestRemoveEvent_AnnotationFromOlderVersion_StillMatches(t *testing.T) {
 	}{
 		{name: "no metadata", entities: gpuSlot("0", "0000:04:00", "GPU-0")},
 		{name: "GPU slot metadata", entities: gpuSlot("0", "0000:04:00", "GPU-0"), metadata: slotMetadata},
-		{
-			name:     "compacted to the GPU UUID, with GPU slot metadata",
-			entities: []*protos.Entity{{EntityType: "GPU_UUID", EntityValue: "GPU-0"}},
-			metadata: slotMetadata,
-		},
 	}
 
 	for _, tt := range tests {
@@ -1387,6 +1413,28 @@ func TestRemoveEvent_AnnotationFromOlderVersion_StillMatches(t *testing.T) {
 			assert.True(t, hem.IsEmpty())
 		})
 	}
+}
+
+// TestRemoveEvent_OlderCompactedFault_StaysQuarantined: an older fault-quarantine could compact a fault down
+// to its GPU UUID and keep the GPU index and PCI address only in its GPU slot metadata, which is no longer
+// read. The GPU's full healthy event then names entities that the fault does not have, so it does not clear
+// the fault, and the node stays quarantined until an operator clears it.
+func TestRemoveEvent_OlderCompactedFault_StaysQuarantined(t *testing.T) {
+	fault := gpuEvent(false, "NVLINK_DOWN", &protos.Entity{EntityType: "GPU_UUID", EntityValue: "GPU-0"})
+	fault.Metadata = map[string]string{
+		"nvsentinel.dgxc.nvidia.com/gpu-recovery-slot": `[{"entityType":"GPU","entityValue":"0"},` +
+			`{"entityType":"PCI","entityValue":"0000:04:00"}]`,
+	}
+
+	data, err := json.Marshal([]*protos.HealthEvent{fault})
+	require.NoError(t, err)
+
+	hem := NewHealthEventsAnnotationMap()
+	require.NoError(t, json.Unmarshal(data, hem))
+	require.Equal(t, 1, hem.Count())
+
+	assert.Zero(t, hem.RemoveEvent(gpuEvent(true, "", gpuSlot("0", "0000:04:00", "GPU-0")...)))
+	assert.False(t, hem.IsEmpty())
 }
 
 // TestRemoveEvent_FaultWithoutUUID_ClearsOnlyThroughItsOwnEntities: a fault that names no GPU UUID is not

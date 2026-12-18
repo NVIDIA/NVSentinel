@@ -49,11 +49,11 @@ const nodeRuleKind = "Node"
 // Operational are the keys fault-quarantine reads or removes on its own
 // account, which no expression mentions and so nothing can derive.
 type Operational struct {
-	// GPUNodeLabelKey is the label GetNodeCounts selects on to size the
+	// ManagedNodeLabelKey is the label GetNodeCounts selects on to size the
 	// circuit breaker's denominator. It is a label selector against the
 	// lister, so the key has to be present on the cached object or the
 	// selector matches nothing and the breaker sees an empty fleet.
-	GPUNodeLabelKey string
+	ManagedNodeLabelKey string
 }
 
 // Keys names the label and annotation keys a cached node retains.
@@ -119,8 +119,8 @@ func (k *Keys) addOperational(cfg config.TomlConfig, operational Operational) {
 
 	k.inner.AddLabel(statemanager.NVSentinelStateLabelKey)
 
-	if operational.GPUNodeLabelKey != "" {
-		k.inner.AddLabel(operational.GPUNodeLabelKey)
+	if operational.ManagedNodeLabelKey != "" {
+		k.inner.AddLabel(operational.ManagedNodeLabelKey)
 	}
 
 	// The prefix comes from cfg because that is what the reconciler builds these
