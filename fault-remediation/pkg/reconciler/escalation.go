@@ -275,16 +275,8 @@ func (r *FaultRemediationReconciler) endLadder(ctx context.Context, e ladderEven
 
 	// As before a CR is created: an event of a fault that fault-quarantine no longer holds does not act on the node,
 	// which can be held for another fault.
-	active, err := r.nodeHasActiveQuarantine(ctx, e.doc.HealthEvent, e.doc.ID)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-
-	if !active {
-		slog.InfoContext(ctx, "The fault of the event is no longer quarantined, closing the event without ending "+
-			"its escalation ladder", "node", nodeName, "fault", key)
-
-		return r.markEventTerminalAndProcessed(ctx, e.store, e.eventWithToken, e.watcher, nodeName, false)
+	if res, err, done := r.tryCloseEventOutsideQuarantine(ctx, e.doc, e.eventWithToken, e.watcher, e.store); done {
+		return res, err
 	}
 
 	if err := r.annotationManager.EndEscalation(ctx, nodeName, key); err != nil {
