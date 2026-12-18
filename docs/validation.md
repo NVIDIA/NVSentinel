@@ -48,7 +48,9 @@ A failed request holds its nodes. The controller releases such a node in one of 
 
 With post-remediation validation, fault-quarantine creates this new ValidationRequest when the new fault matches `validation.ruleSets`.
 
-The deletion of a ValidationRequest removes its session entry. If it was the last entry, one of these conditions can stop the release of the node:
+If you delete a running ValidationRequest, the controller requests deletion of its test resources. It keeps the request and its node claims until the provider resources disappear. If deletion stalls, check the provider resources and their finalizers before you return the node to service.
+
+The controller removes the session entry when it finishes deletion. If this is the last entry, either condition can prevent node release.
 
 - The node fails a readiness criterion.
 - The controller cannot evaluate a criterion against the node.

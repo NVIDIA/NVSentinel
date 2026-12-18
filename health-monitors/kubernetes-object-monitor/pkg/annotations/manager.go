@@ -17,9 +17,9 @@ package annotations
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -38,18 +38,49 @@ const (
 
 type PolicyMatchState map[string]string
 
+// ErrTargetChanged means that the node selected before publication is gone or terminating.
+var ErrTargetChanged = errors.New("target node changed")
+
 type Manager struct {
 	client client.Client
+	live   client.Reader
 }
 
 func NewManager(c client.Client) *Manager {
-	return &Manager{client: c}
+	return NewManagerWithReader(c, c)
+}
+
+// NewManagerWithReader uses an uncached reader for a change of node association.
+func NewManagerWithReader(c client.Client, live client.Reader) *Manager {
+	return &Manager{client: c, live: live}
+}
+
+// LiveTarget returns the node that can receive a replacement match.
+func (m *Manager) LiveTarget(ctx context.Context, nodeName string) (*v1.Node, error) {
+	node := &v1.Node{}
+	if err := m.live.Get(ctx, client.ObjectKey{Name: nodeName}, node); err != nil {
+		return nil, fmt.Errorf("read target node %s: %w", nodeName, err)
+	}
+
+	if !node.DeletionTimestamp.IsZero() {
+		return nil, fmt.Errorf("node %s is terminating: %w", nodeName, ErrTargetChanged)
+	}
+
+	return node, nil
 }
 
 func (m *Manager) AddMatch(ctx context.Context, nodeName, stateKey, targetNode string) error {
+	return m.AddMatchForUID(ctx, nodeName, stateKey, targetNode, "")
+}
+
+// AddMatchForUID checks the target UID on every attempt. An empty UID preserves
+// the usual handling of a node deleted before its annotation update.
+func (m *Manager) AddMatchForUID(
+	ctx context.Context, nodeName, stateKey, targetNode string, uid types.UID,
+) error {
 	slog.Debug("Adding match state to annotation", "node", nodeName, "stateKey", stateKey, "targetNode", targetNode)
 
-	return m.updateAnnotation(ctx, nodeName, func(state PolicyMatchState) (PolicyMatchState, bool) {
+	return m.updateAnnotation(ctx, nodeName, uid, func(state PolicyMatchState) (PolicyMatchState, bool) {
 		if _, exists := state[stateKey]; exists {
 			return state, false
 		}
@@ -63,7 +94,7 @@ func (m *Manager) AddMatch(ctx context.Context, nodeName, stateKey, targetNode s
 func (m *Manager) RemoveMatch(ctx context.Context, nodeName, stateKey string) error {
 	slog.Debug("Removing match state from annotation", "node", nodeName, "stateKey", stateKey)
 
-	err := m.updateAnnotation(ctx, nodeName, func(state PolicyMatchState) (PolicyMatchState, bool) {
+	err := m.updateAnnotation(ctx, nodeName, "", func(state PolicyMatchState) (PolicyMatchState, bool) {
 		if _, exists := state[stateKey]; !exists {
 			return state, false
 		}
@@ -92,12 +123,26 @@ func (m *Manager) GetMatches(ctx context.Context, nodeName string) (PolicyMatchS
 	return parseMatches(node.Annotations[AnnotationKey])
 }
 
-// LoadAllMatches reads the match state from the annotations of every node. It runs at
-// startup, before the manager cache starts, so reader must not be the cached client.
-// It lists only node metadata, one page at a time, so that the load stays small on
-// large clusters.
+// LoadAllMatches returns the last node seen per resource for single-target callers.
+// Use LoadMatchesByResource to retain pending recoveries after a node change.
 func (m *Manager) LoadAllMatches(ctx context.Context, reader client.Reader) (map[string]string, error) {
-	allMatches := make(map[string]string)
+	matches, err := m.LoadMatchesByResource(ctx, reader)
+	if err != nil {
+		return nil, err
+	}
+
+	result := make(map[string]string, len(matches))
+	for key, nodes := range matches {
+		result[key] = nodes[len(nodes)-1]
+	}
+
+	return result, nil
+}
+
+// LoadMatchesByResource reads the match state from each node before the cache
+// starts. Use the uncached reader. Read only node metadata, one page at a time.
+func (m *Manager) LoadMatchesByResource(ctx context.Context, reader client.Reader) (map[string][]string, error) {
+	allMatches := make(map[string][]string)
 	continueToken := ""
 
 	for {
@@ -117,7 +162,10 @@ func (m *Manager) LoadAllMatches(ctx context.Context, reader client.Reader) (map
 				continue
 			}
 
-			maps.Copy(allMatches, matches)
+			// A resource can have an outstanding match on more than one node.
+			for key, target := range matches {
+				allMatches[key] = append(allMatches[key], target)
+			}
 		}
 
 		continueToken = nodeList.GetContinue()
@@ -140,21 +188,43 @@ func parseMatches(annotationStr string) (PolicyMatchState, error) {
 	return state, nil
 }
 
+func (m *Manager) nodeForUpdate(ctx context.Context, nodeName string, uid types.UID) (*v1.Node, error) {
+	if uid != "" {
+		node, err := m.LiveTarget(ctx, nodeName)
+		if err != nil {
+			return nil, err
+		}
+
+		if node.UID != uid {
+			return nil, fmt.Errorf("node %s was replaced: %w", nodeName, ErrTargetChanged)
+		}
+
+		return node, nil
+	}
+
+	node := &v1.Node{}
+	if err := m.client.Get(ctx, types.NamespacedName{Name: nodeName}, node); err != nil {
+		if apierrors.IsNotFound(err) {
+			slog.Warn("Node not found, assuming deleted", "node", nodeName)
+			return nil, nil
+		}
+
+		return nil, fmt.Errorf("failed to get node: %w", err)
+	}
+
+	return node, nil
+}
+
 func (m *Manager) updateAnnotation(ctx context.Context,
-	nodeName string,
+	nodeName string, uid types.UID,
 	updateFn func(PolicyMatchState) (PolicyMatchState, bool),
 ) error {
 	slog.Debug("Updating annotation", "node", nodeName)
 
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		node := &v1.Node{}
-		if err := m.client.Get(ctx, types.NamespacedName{Name: nodeName}, node); err != nil {
-			if apierrors.IsNotFound(err) {
-				slog.Warn("Node not found, assuming deleted", "node", nodeName)
-				return nil
-			}
-
-			return fmt.Errorf("failed to get node: %w", err)
+		node, err := m.nodeForUpdate(ctx, nodeName, uid)
+		if err != nil || node == nil {
+			return err
 		}
 
 		if node.Annotations == nil {

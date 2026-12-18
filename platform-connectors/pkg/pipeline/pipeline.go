@@ -19,6 +19,7 @@ package pipeline
 import (
 	"context"
 	"log/slog"
+	"slices"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -76,15 +77,47 @@ func (p *Pipeline) ProcessBatchAndKeepBeforeDedup(ctx context.Context, events []
 	beforeDedup := make([]*pb.HealthEvent, len(events))
 
 	for i, event := range events {
-		beforeDedup[i] = p.process(ctx, event, true)
+		beforeDedup[i] = p.process(ctx, event, true, false)
 	}
 
 	return beforeDedup
 }
 
+// ProcessQueuedBatch prepares the whole batch before a final Deduplicator changes
+// its tracker. After that point both reserved queues must receive every event.
+// A custom pipeline with an earlier Deduplicator keeps its configured order.
+func (p *Pipeline) ProcessQueuedBatch(ctx context.Context, events []*pb.HealthEvent) ([]*pb.HealthEvent, error) {
+	prepare := p
+
+	var final *Pipeline
+
+	first := slices.IndexFunc(p.transformers, func(t Transformer) bool { return t.Name() == DeduplicatorStage })
+	if first >= 0 && first == len(p.transformers)-1 {
+		prepare = New(p.transformers[:first]...)
+		final = New(p.transformers[first])
+	}
+
+	beforeDedup := make([]*pb.HealthEvent, len(events))
+	for i, event := range events {
+		beforeDedup[i] = prepare.process(ctx, event, true, true)
+		if err := ctx.Err(); err != nil {
+			// A cancelled metadata lookup can leave an event without its managed-label gate.
+			return nil, err
+		}
+	}
+
+	if final != nil {
+		for i, event := range events {
+			beforeDedup[i] = final.process(ctx, event, true, false)
+		}
+	}
+
+	return beforeDedup, nil
+}
+
 // Process applies the pipeline to the event.
 func (p *Pipeline) Process(ctx context.Context, event *pb.HealthEvent) {
-	p.process(ctx, event, false)
+	p.process(ctx, event, false, false)
 }
 
 // process applies the pipeline to event. If keep is true, it copies event right before the deduplication
@@ -93,7 +126,7 @@ func (p *Pipeline) Process(ctx context.Context, event *pb.HealthEvent) {
 //
 // Known limit: with a copy, each stage after the deduplication stage runs twice for the event, so its metrics
 // count the event twice. The chart puts the deduplication stage last.
-func (p *Pipeline) process(ctx context.Context, event *pb.HealthEvent, keep bool) *pb.HealthEvent {
+func (p *Pipeline) process(ctx context.Context, event *pb.HealthEvent, keep, stopOnCancel bool) *pb.HealthEvent {
 	ctx, span := tracing.StartSpan(ctx, "platform_connector.pipeline.process")
 	defer span.End()
 
@@ -119,6 +152,10 @@ func (p *Pipeline) process(ctx context.Context, event *pb.HealthEvent, keep bool
 	kept := event
 
 	for _, t := range p.transformers {
+		if stopOnCancel && ctx.Err() != nil {
+			break
+		}
+
 		if keep && kept == event && t.Name() == DeduplicatorStage {
 			kept = proto.Clone(event).(*pb.HealthEvent)
 		}

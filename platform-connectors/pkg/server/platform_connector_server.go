@@ -40,6 +40,7 @@ import (
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/connectors"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/pipeline"
+	"github.com/nvidia/nvsentinel/platform-connectors/pkg/ringbuffer"
 )
 
 // Outcomes of one request, the label of requestDuration.
@@ -103,7 +104,7 @@ func init() {
 // PlatformConnectorServer serves the PlatformConnector gRPC service for both
 // roles of the binary. A batch is validated, run through the pipeline and
 // handed to the connectors, whose result is the reply. The node-local DaemonSet
-// wires a set of ring buffers, so the reply is immediate and the connectors
+// wires a set of ring buffers, so the reply follows admission and the connectors
 // process the batch later with their own retries; the deployment platform
 // connector wires the connectors themselves, so the reply waits for the
 // datastore write.
@@ -116,6 +117,8 @@ type PlatformConnectorServer struct {
 	// Kubernetes store connector, or its ring buffer. The reply waits for it
 	// and for Connector. Without it, the pipeline copies no event.
 	BeforeDedup connectors.Connector
+	// Limits is empty except on a DaemonSet in Kubernetes mode.
+	Limits ringbuffer.Limits
 }
 
 // ApplyEventDefaultsAndValidate fills per-event defaults in place and rejects
@@ -193,7 +196,17 @@ func (p *PlatformConnectorServer) handle(ctx context.Context, he *pb.HealthEvent
 		return outcomeRejected, err
 	}
 
-	beforeDedup := p.runPipeline(ctx, he)
+	ctx, err := p.Limits.Reserve(ctx)
+	if err != nil {
+		return outcomeFailed, batchFailure(ctx, err, eventCount)
+	}
+
+	beforeDedup, err := p.runPipeline(ctx, he)
+	if err != nil {
+		p.Limits.Release()
+
+		return outcomeFailed, batchFailure(ctx, err, eventCount)
+	}
 
 	// Counted after the pipeline so processing_strategy reflects the final stored
 	// value: a transformer can move an event to STORE_ONLY, and the label should name
@@ -219,21 +232,34 @@ func (p *PlatformConnectorServer) handle(ctx context.Context, he *pb.HealthEvent
 // runPipeline runs the batch through the pipeline and returns the batch for
 // BeforeDedup. Without a pipeline, that batch is he. Without BeforeDedup, the
 // pipeline copies no event and runPipeline returns nil.
-func (p *PlatformConnectorServer) runPipeline(ctx context.Context, he *pb.HealthEvents) *pb.HealthEvents {
+func (p *PlatformConnectorServer) runPipeline(ctx context.Context, he *pb.HealthEvents) (*pb.HealthEvents, error) {
 	if p.Pipeline == nil {
-		return he
+		if len(p.Limits) > 0 {
+			return he, ctx.Err()
+		}
+
+		return he, nil
 	}
 
 	if p.BeforeDedup == nil {
 		p.Pipeline.ProcessBatch(ctx, he.GetEvents())
 
-		return nil
+		return nil, nil
+	}
+
+	if len(p.Limits) > 0 {
+		events, err := p.Pipeline.ProcessQueuedBatch(ctx, he.GetEvents())
+		if err != nil {
+			return nil, err
+		}
+
+		return &pb.HealthEvents{Version: he.GetVersion(), Events: events}, nil
 	}
 
 	return &pb.HealthEvents{
 		Version: he.GetVersion(),
 		Events:  p.Pipeline.ProcessBatchAndKeepBeforeDedup(ctx, he.GetEvents()),
-	}
+	}, nil
 }
 
 // dispatch hands he to Connector and beforeDedup to BeforeDedup at the same

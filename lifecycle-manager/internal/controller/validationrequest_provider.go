@@ -101,6 +101,70 @@ func (r *ValidationRequestReconciler) deleteTestGroupObject(ctx context.Context,
 	return nil
 }
 
+// cancelProviderAttempt returns true once the request no longer owns a provider object for this attempt.
+func (r *ValidationRequestReconciler) cancelProviderAttempt(ctx context.Context, vr *v1alpha1.ValidationRequest,
+	provider string, attempt *v1alpha1.AttemptStatus) (bool, error) {
+	if attempt.ObjectName == "" {
+		return true, nil
+	}
+
+	cfg, ok := r.Config.Validation.Spec.Providers[provider]
+	if !ok {
+		if attempt.Phase == v1alpha1.PhaseRunning {
+			return false, fmt.Errorf("cannot cancel running attempt %q: provider %q is not configured",
+				attempt.ObjectName, provider)
+		}
+
+		// A removed provider has no GVK. Leave finished objects to owner garbage collection.
+		return true, nil
+	}
+
+	key := client.ObjectKey{Namespace: r.Namespace, Name: attempt.ObjectName}
+	gvk := providerGVK(cfg)
+
+	obj, err := r.ownedProviderObject(ctx, vr, key, gvk)
+	if err != nil || obj == nil {
+		return obj == nil, err
+	}
+
+	if obj.GetDeletionTimestamp() != nil {
+		return false, nil
+	}
+
+	uid, version := obj.GetUID(), obj.GetResourceVersion()
+	preconditions := client.Preconditions{UID: &uid, ResourceVersion: &version}
+	foreground := client.PropagationPolicy(metav1.DeletePropagationForeground)
+
+	if err := r.Delete(ctx, obj, foreground, preconditions); client.IgnoreNotFound(err) != nil {
+		return false, fmt.Errorf("delete provider resource %q: %w", key.Name, err)
+	}
+
+	remaining, err := r.ownedProviderObject(ctx, vr, key, gvk)
+
+	return remaining == nil, err
+}
+
+// A cache miss cannot confirm deletion. The name can also belong to a different request after replacement.
+func (r *ValidationRequestReconciler) ownedProviderObject(ctx context.Context, vr *v1alpha1.ValidationRequest,
+	key client.ObjectKey, gvk schema.GroupVersionKind) (*unstructured.Unstructured, error) {
+	obj := &unstructured.Unstructured{}
+	obj.SetGroupVersionKind(gvk)
+
+	if err := r.APIReader.Get(ctx, key, obj); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+
+		return nil, fmt.Errorf("get provider resource %q during cancellation: %w", key.Name, err)
+	}
+
+	if !metav1.IsControlledBy(obj, vr) {
+		return nil, nil
+	}
+
+	return obj, nil
+}
+
 func (r *ValidationRequestReconciler) checkTestGroupObjectDeleted(ctx context.Context, group *v1alpha1.TestGroupStatus,
 	objectName string) (bool, error) {
 	providerCfg := r.Config.Validation.Spec.Providers[group.Provider]

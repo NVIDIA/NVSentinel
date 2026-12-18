@@ -172,8 +172,7 @@ this is the only signal that drives reconciling a ValidationRequest after one of
 - ResourceSlice CREATE, UPDATE, and DELETE events, only if a readinessCriteria expression references
 resourceSlices. These fire the reconciler for each ValidationRequest in the session annotation of the slice's node.
 
-The only place where we rely on a level-based signal to trigger reconciling is to detect test provider
-timeouts where we specify an explicit RequeueAfter time that is after the configured test provider timeout.
+We also requeue for provider timeouts and as a fallback while cancellation waits for foreground deletion.
 
 ValidationRequest phase transitions:
 1. Init -> Pending -> Succeeded/Failed
@@ -471,7 +470,7 @@ func (r *ValidationRequestReconciler) reconcileRunning(ctx context.Context,
 		return ctrl.Result{}, err
 	}
 
-	// This is our only level-based re-queue which allows us to catch TestTimeout failures for TestGroups.
+	// Requeue at the next provider timeout to detect TestTimeout failures.
 	if next := r.getNextTestGroupTimeout(validationRequest); next > 0 {
 		return ctrl.Result{RequeueAfter: next}, nil
 	}
@@ -500,39 +499,36 @@ func (r *ValidationRequestReconciler) persistAndCleanup(ctx context.Context,
 	return r.cleanupFinishedTestGroupObjects(ctx, validationRequest)
 }
 
-/*
-The reconcileDelete function for ValidationRequest will ensure that any running TestGroup, and any finished attempt
-whose resource still exists, will have its test provider resource cleaned up prior to finalizer removal and
-ValidationRequest deletion. Additionally, the given request will be removed from the validation-session for the given
-node (and uncordoned or untainted if it was the last request in the session). If the ValidationRequest was running,
-the active-validation-request annotation will also be removed for the given node.
-
-Note that this function will not wait for any existing TestGroup resource to be fully deleted prior to removing the
-finalizer for current ValidationRequest. If we want to change this behavior in the future, we should check
-checkTestGroupObjectDeleted on each call to reconcileDelete prior to removing the finalizer.
-*/
+// A foreground DELETE can succeed while the provider still runs. Keep the active claim, scheduling gate
+// and request finalizer until the last provider object disappears (ADR-049).
 func (r *ValidationRequestReconciler) reconcileDelete(ctx context.Context,
 	validationRequest *v1alpha1.ValidationRequest) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(validationRequest, finalizerName) {
 		return ctrl.Result{}, nil
 	}
 
+	pending := false
+
 	for i := range validationRequest.Status.TestGroups {
-		g := &validationRequest.Status.TestGroups[i]
-		if len(g.Attempts) > 0 {
-			a := g.Attempts[len(g.Attempts)-1]
-			if a.Phase == v1alpha1.PhaseRunning {
-				if err := r.deleteTestGroupObject(ctx, g, a.ObjectName); err != nil {
-					return ctrl.Result{}, err
-				}
-			}
+		group := &validationRequest.Status.TestGroups[i]
+		if len(group.Attempts) == 0 {
+			continue
 		}
+
+		// A retry cannot start until the previous attempt's provider object is gone.
+		attempt := &group.Attempts[len(group.Attempts)-1]
+
+		gone, err := r.cancelProviderAttempt(ctx, validationRequest, group.Provider, attempt)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+
+		pending = pending || !gone
 	}
 
-	// A finished attempt keeps its provider object when the earlier cleanup failed, so the nodes stay claimed until
-	// that delete is accepted too.
-	if err := r.cleanupFinishedTestGroupObjects(ctx, validationRequest); err != nil {
-		return ctrl.Result{}, err
+	if pending && validationRequest.Status.Phase == v1alpha1.PhaseRunning {
+		// The provider watch normally wakes us. Recheck if the deletion event was missed.
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 
 	if err := r.releaseNodesFromDeletedRequest(ctx, validationRequest); err != nil {

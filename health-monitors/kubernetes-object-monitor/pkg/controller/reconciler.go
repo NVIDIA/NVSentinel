@@ -18,11 +18,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -44,6 +48,11 @@ type HealthEventPublisher interface {
 	) error
 }
 
+type annotationUpdate struct {
+	matched   bool
+	targetUID types.UID
+}
+
 type ResourceReconciler struct {
 	client.Client
 	evaluator     *policy.Evaluator
@@ -51,9 +60,11 @@ type ResourceReconciler struct {
 	annotationMgr *annotations.Manager
 	policies      []config.Policy
 	gvk           schema.GroupVersionKind
-	// matchStates maps stateKey -> nodeName
-	matchStates   map[string]string
-	matchStatesMu sync.RWMutex
+	// A resource can move before its previous node recovers.
+	matchStates map[string][]string
+	// Retry annotation failures without publishing an accepted event again.
+	pendingAnnotations map[string]map[string]annotationUpdate
+	matchStatesMu      sync.RWMutex
 }
 
 func NewResourceReconciler(
@@ -65,35 +76,46 @@ func NewResourceReconciler(
 	gvk schema.GroupVersionKind,
 ) *ResourceReconciler {
 	return &ResourceReconciler{
-		Client:        c,
-		evaluator:     evaluator,
-		publisher:     pub,
-		annotationMgr: annotationMgr,
-		policies:      policies,
-		gvk:           gvk,
-		matchStates:   make(map[string]string),
+		Client:             c,
+		evaluator:          evaluator,
+		publisher:          pub,
+		annotationMgr:      annotationMgr,
+		policies:           policies,
+		gvk:                gvk,
+		matchStates:        make(map[string][]string),
+		pendingAnnotations: make(map[string]map[string]annotationUpdate),
 	}
 }
 
-// RestoreState restores the match state that an earlier run saved in node annotations.
+// RestoreState restores matches from a single-target caller.
+func (r *ResourceReconciler) RestoreState(allMatches map[string]string) []event.GenericEvent {
+	matches := make(map[string][]string, len(allMatches))
+	for key, node := range allMatches {
+		matches[key] = []string{node}
+	}
+
+	return r.RestoreMatches(matches)
+}
+
+// RestoreMatches restores all nodes that an earlier run saved in node annotations.
 // It keeps only the matches of the enabled policies of this reconciler, and returns one
 // event for each of them. The caller sends the events to the controller, so that each
 // restored resource is reconciled once after the cache syncs. A resource that was
 // deleted while the monitor was stopped produces no delete event, and this reconcile is
 // what publishes its healthy event.
-func (r *ResourceReconciler) RestoreState(allMatches map[string]string) []event.GenericEvent {
+func (r *ResourceReconciler) RestoreMatches(allMatches map[string][]string) []event.GenericEvent {
 	r.matchStatesMu.Lock()
 	defer r.matchStatesMu.Unlock()
 
 	var events []event.GenericEvent
 
-	for stateKey, nodeName := range allMatches {
+	for stateKey, nodes := range allMatches {
 		obj, ok := r.objectForStateKey(stateKey)
 		if !ok {
 			continue
 		}
 
-		r.matchStates[stateKey] = nodeName
+		r.matchStates[stateKey] = slices.Clone(nodes)
 
 		events = append(events, event.GenericEvent{Object: obj})
 	}
@@ -141,6 +163,8 @@ func (r *ResourceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return r.handleGetError(ctx, err, req)
 	}
 
+	var retryErr error
+
 	for _, p := range r.policies {
 		if !p.Enabled {
 			continue
@@ -150,19 +174,27 @@ func (r *ResourceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			continue
 		}
 
+		// A failed annotation write must not block a later resource transition.
+		retryErr = errors.Join(retryErr, r.retryAnnotations(ctx, r.getStateKey(&p, obj)))
+
 		if err := r.reconcilePolicy(ctx, &p, obj); err != nil {
 			slog.Error("Failed to reconcile policy", "policy", p.Name, "resource", req.NamespacedName, "error", err)
 			metrics.ReconciliationErrors.WithLabelValues(r.gvk.Kind, "policy_reconcile_error").Inc()
+
+			// CEL errors need a resource change. Requeue failed deliveries and annotation writes.
+			if !errors.Is(err, policy.ErrPredicate) && !errors.Is(err, policy.ErrNodeAssociation) &&
+				!errors.Is(err, healthpub.ErrPublishRejected) {
+				retryErr = errors.Join(retryErr, err)
+			}
 		}
 	}
 
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, retryErr
 }
 
 func (r *ResourceReconciler) handleGetError(ctx context.Context, err error, req ctrl.Request) (ctrl.Result, error) {
 	if client.IgnoreNotFound(err) == nil {
-		r.cleanupDeletedResource(ctx, req)
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.cleanupDeletedResource(ctx, req)
 	}
 
 	metrics.ReconciliationErrors.WithLabelValues(r.gvk.Kind, "get_resource_error").Inc()
@@ -170,77 +202,60 @@ func (r *ResourceReconciler) handleGetError(ctx context.Context, err error, req 
 	return ctrl.Result{}, fmt.Errorf("failed to get resource: %w", err)
 }
 
-// cleanupDeletedResource handles cleanup when a resource is deleted.
-// when a pod is deleted, we uncordon the node immediately.
-// This means if a replacement pod comes up unhealthy, it will be re-cordoned.
-func (r *ResourceReconciler) cleanupDeletedResource(ctx context.Context, req ctrl.Request) {
-	slog.Info("Cleaning up deleted resource", "resource", req.NamespacedName)
+func (r *ResourceReconciler) matchedNodes(stateKey string) []string {
+	r.matchStatesMu.RLock()
+	defer r.matchStatesMu.RUnlock()
+
+	return slices.Clone(r.matchStates[stateKey])
+}
+
+func (r *ResourceReconciler) forgetMatch(stateKey, nodeName string) {
+	r.matchStatesMu.Lock()
+	defer r.matchStatesMu.Unlock()
+
+	nodes := slices.DeleteFunc(r.matchStates[stateKey], func(node string) bool { return node == nodeName })
+	if len(nodes) == 0 {
+		delete(r.matchStates, stateKey)
+	} else {
+		r.matchStates[stateKey] = nodes
+	}
+}
+
+// Deletion releases every match for this resource, even with a recovery predicate.
+func (r *ResourceReconciler) cleanupDeletedResource(ctx context.Context, req ctrl.Request) error {
+	obj := &unstructured.Unstructured{}
+	obj.SetGroupVersionKind(r.gvk)
+	obj.SetNamespace(req.Namespace)
+	obj.SetName(req.Name)
+
+	var retryErr error
 
 	for _, p := range r.policies {
-		if !p.Enabled {
+		if !p.Enabled || !p.Resource.MatchesNamespace(req.Namespace) {
 			continue
 		}
-
-		if !p.Resource.MatchesNamespace(req.Namespace) {
-			continue
-		}
-
-		obj := &unstructured.Unstructured{}
-		obj.SetGroupVersionKind(r.gvk)
-		obj.SetNamespace(req.Namespace)
-		obj.SetName(req.Name)
 
 		stateKey := r.getStateKey(&p, obj)
-
-		r.matchStatesMu.RLock()
-		nodeName, wasMatched := r.matchStates[stateKey]
-		r.matchStatesMu.RUnlock()
-
-		if wasMatched {
-			// For Node resources, the deleted resource is the node itself.
-			// In this case, there's no point publishing a healthy event or trying to
-			// remove annotations - the node is gone.
-			isNodeResource := r.gvk.Kind == "Node" && nodeName == req.Name
-			if isNodeResource {
-				slog.Info("Node deleted, cleaning up internal state without publishing",
-					"policy", p.Name, "node", nodeName)
-
-				r.matchStatesMu.Lock()
-				delete(r.matchStates, stateKey)
-				r.matchStatesMu.Unlock()
-
-				continue
-			}
-
-			resourceInfo := &config.ResourceInfo{
-				Group:     r.gvk.Group,
-				Version:   r.gvk.Version,
-				Kind:      r.gvk.Kind,
-				Namespace: req.Namespace,
-				Name:      req.Name,
-			}
-
-			// Pod deleted - publish healthy event to uncordon the node
-			slog.Info("Resource deleted, publishing healthy event to uncordon node",
-				"policy", p.Name, "resource", req.NamespacedName, "node", nodeName)
-
-			if err := r.publisher.PublishHealthEvent(ctx, &p, nodeName, true, resourceInfo); err != nil {
-				slog.Error("Failed to publish healthy event for deleted resource",
-					"policy", p.Name,
-					"resource", req.NamespacedName,
-					"node", nodeName,
-					"error", err)
-				metrics.HealthEventsPublishErrors.WithLabelValues(p.Name, "grpc_error").Inc()
-			}
-
-			r.matchStatesMu.Lock()
-			delete(r.matchStates, stateKey)
-			r.matchStatesMu.Unlock()
-
-			if err := r.annotationMgr.RemoveMatch(ctx, nodeName, stateKey); err != nil {
-				slog.Error("Failed to remove match state from annotation", "node", nodeName, "stateKey", stateKey, "error", err)
-			}
+		if r.gvk.Kind == "Node" {
+			// The deleted node cannot receive a healthy event or an annotation update.
+			r.forgetMatch(stateKey, req.Name)
 		}
+
+		retryErr = errors.Join(retryErr, r.retryAnnotations(ctx, stateKey))
+		err := r.releaseMatches(ctx, &p, obj, r.matchedNodes(stateKey))
+		retryErr = errors.Join(retryErr, err)
+	}
+
+	return retryErr
+}
+
+func (r *ResourceReconciler) resourceInfo(obj *unstructured.Unstructured) *config.ResourceInfo {
+	return &config.ResourceInfo{
+		Group:     r.gvk.Group,
+		Version:   r.gvk.Version,
+		Kind:      r.gvk.Kind,
+		Namespace: obj.GetNamespace(),
+		Name:      obj.GetName(),
 	}
 }
 
@@ -262,56 +277,69 @@ func (r *ResourceReconciler) reconcilePolicy(
 	}
 
 	stateKey := r.getStateKey(p, obj)
+	nodes := r.matchedNodes(stateKey)
 
-	r.matchStatesMu.RLock()
-	storedNodeName, wasMatched := r.matchStates[stateKey]
-	r.matchStatesMu.RUnlock()
-
-	resourceInfo := &config.ResourceInfo{
-		Group:     r.gvk.Group,
-		Version:   r.gvk.Version,
-		Kind:      r.gvk.Kind,
-		Namespace: obj.GetNamespace(),
-		Name:      obj.GetName(),
+	if !matched {
+		return r.handlePredicateCleared(ctx, p, obj, nodes)
 	}
 
-	if matched && !wasMatched {
-		return r.handleUnhealthyTransition(ctx, p, nodeName, stateKey, resourceInfo)
+	// Deliver the new fault before releasing any previous node. If the release
+	// fails, both annotations survive a restart and only the release is retried.
+	if !slices.Contains(nodes, nodeName) {
+		if err := r.handleUnhealthyTransition(ctx, p, nodeName, stateKey, r.resourceInfo(obj)); err != nil {
+			return err
+		}
 	}
 
-	if !matched && wasMatched {
-		return r.handlePredicateCleared(ctx, p, obj, storedNodeName, stateKey, resourceInfo)
+	// Never release a previous match while the replacement is not durable.
+	// A change of association alone does not satisfy a recovery predicate.
+	if p.RecoveryPredicate != nil || (len(nodes) > 1 && r.pendingReplacement(stateKey, nodeName)) {
+		return nil
 	}
 
-	return nil
+	previous := slices.DeleteFunc(nodes, func(node string) bool { return node == nodeName })
+
+	return r.releaseMatches(ctx, p, obj, previous)
 }
 
-// handlePredicateCleared handles a matched resource whose predicate no longer
-// matches. It reports the resource healthy unless the policy's recovery
-// predicate holds the match.
 func (r *ResourceReconciler) handlePredicateCleared(
 	ctx context.Context,
 	p *config.Policy,
 	obj *unstructured.Unstructured,
-	nodeName string,
-	stateKey string,
-	resourceInfo *config.ResourceInfo,
+	nodes []string,
 ) error {
+	if len(nodes) == 0 {
+		return nil
+	}
+
 	recovered, err := r.evaluator.EvaluateRecoveryPredicate(ctx, p.Name, obj)
 	if err != nil {
 		metrics.PolicyEvaluationErrors.WithLabelValues(p.Name, "recovery_predicate_error").Inc()
 
-		return fmt.Errorf("recovery predicate evaluation failed: %w", err)
+		return fmt.Errorf("%w: recovery predicate evaluation failed: %w", policy.ErrPredicate, err)
 	}
 
 	if !recovered {
-		slog.Debug("Predicate no longer matches; keeping the match until the recovery predicate matches",
-			"policy", p.Name, "node", nodeName, "stateKey", stateKey)
-
 		return nil
 	}
 
-	return r.handleHealthyTransition(ctx, p, nodeName, stateKey, resourceInfo)
+	return r.releaseMatches(ctx, p, obj, nodes)
+}
+
+func (r *ResourceReconciler) releaseMatches(
+	ctx context.Context,
+	p *config.Policy,
+	obj *unstructured.Unstructured,
+	nodes []string,
+) error {
+	var retryErr error
+
+	for _, node := range nodes {
+		err := r.handleHealthyTransition(ctx, p, node, r.getStateKey(p, obj), r.resourceInfo(obj))
+		retryErr = errors.Join(retryErr, err)
+	}
+
+	return retryErr
 }
 
 func (r *ResourceReconciler) handleUnhealthyTransition(
@@ -321,23 +349,33 @@ func (r *ResourceReconciler) handleUnhealthyTransition(
 	stateKey string,
 	resourceInfo *config.ResourceInfo,
 ) error {
+	update := annotationUpdate{matched: true}
+
+	if len(r.matchedNodes(stateKey)) > 0 {
+		// The connector can accept a report for a missing node without storing it.
+		// Require the same live node before publication and at the annotation write.
+		target, err := r.annotationMgr.LiveTarget(ctx, nodeName)
+		if err != nil {
+			return err
+		}
+
+		update.targetUID = target.UID
+	}
+
 	if err := r.publisher.PublishHealthEvent(ctx, p, nodeName, false, resourceInfo); err != nil {
-		if !rejectedForGood(err, p, nodeName, "unhealthy") {
+		// A rejected replacement must not release an existing match.
+		if !rejectedForGood(err, p, nodeName, "unhealthy") || update.targetUID != "" {
 			return fmt.Errorf("failed to publish unhealthy event: %w", err)
 		}
 	}
 
 	r.matchStatesMu.Lock()
-	r.matchStates[stateKey] = nodeName
+	r.matchStates[stateKey] = append(r.matchStates[stateKey], nodeName)
 	r.matchStatesMu.Unlock()
-
-	if err := r.annotationMgr.AddMatch(ctx, nodeName, stateKey, nodeName); err != nil {
-		slog.Error("Failed to persist match state to annotation", "node", nodeName, "stateKey", stateKey, "error", err)
-	}
 
 	metrics.PolicyMatches.WithLabelValues(p.Name, nodeName, r.gvk.Kind).Inc()
 
-	return nil
+	return r.saveAnnotation(ctx, stateKey, nodeName, update)
 }
 
 // rejectedForGood reports whether the platform connector refused the events
@@ -371,15 +409,79 @@ func (r *ResourceReconciler) handleHealthyTransition(
 		}
 	}
 
-	r.matchStatesMu.Lock()
-	delete(r.matchStates, stateKey)
-	r.matchStatesMu.Unlock()
+	r.forgetMatch(stateKey, nodeName)
 
-	if err := r.annotationMgr.RemoveMatch(ctx, nodeName, stateKey); err != nil {
-		slog.Error("Failed to remove match state from annotation", "node", nodeName, "stateKey", stateKey, "error", err)
+	return r.saveAnnotation(ctx, stateKey, nodeName, annotationUpdate{})
+}
+
+func (r *ResourceReconciler) pendingReplacement(stateKey, nodeName string) bool {
+	r.matchStatesMu.RLock()
+	defer r.matchStatesMu.RUnlock()
+
+	return r.pendingAnnotations[stateKey][nodeName].targetUID != ""
+}
+
+// Retry the annotation alone after a successful publish, unless a replacement
+// target vanished. A new node with the same name needs its own report.
+func (r *ResourceReconciler) saveAnnotation(
+	ctx context.Context, stateKey, nodeName string, update annotationUpdate,
+) error {
+	err := r.writeAnnotation(ctx, stateKey, nodeName, update)
+
+	gone := update.targetUID != "" && (apierrors.IsNotFound(err) || errors.Is(err, annotations.ErrTargetChanged))
+	if gone {
+		r.forgetMatch(stateKey, nodeName)
+	}
+
+	r.matchStatesMu.Lock()
+	defer r.matchStatesMu.Unlock()
+
+	if err != nil && !gone {
+		if r.pendingAnnotations[stateKey] == nil {
+			r.pendingAnnotations[stateKey] = make(map[string]annotationUpdate)
+		}
+
+		r.pendingAnnotations[stateKey][nodeName] = update
+	} else {
+		delete(r.pendingAnnotations[stateKey], nodeName)
+
+		if len(r.pendingAnnotations[stateKey]) == 0 {
+			delete(r.pendingAnnotations, stateKey)
+		}
+	}
+
+	if err != nil {
+		return fmt.Errorf("failed to persist policy match on node %s: %w", nodeName, err)
 	}
 
 	return nil
+}
+
+func (r *ResourceReconciler) writeAnnotation(
+	ctx context.Context, stateKey, nodeName string, update annotationUpdate,
+) error {
+	switch {
+	case update.targetUID != "":
+		return r.annotationMgr.AddMatchForUID(ctx, nodeName, stateKey, nodeName, update.targetUID)
+	case update.matched:
+		return r.annotationMgr.AddMatch(ctx, nodeName, stateKey, nodeName)
+	default:
+		return r.annotationMgr.RemoveMatch(ctx, nodeName, stateKey)
+	}
+}
+
+func (r *ResourceReconciler) retryAnnotations(ctx context.Context, stateKey string) error {
+	r.matchStatesMu.RLock()
+	pending := maps.Clone(r.pendingAnnotations[stateKey])
+	r.matchStatesMu.RUnlock()
+
+	var retryErr error
+
+	for node, update := range pending {
+		retryErr = errors.Join(retryErr, r.saveAnnotation(ctx, stateKey, node, update))
+	}
+
+	return retryErr
 }
 
 // getStateKey generates the state key for tracking: policyName/namespace/resourceName

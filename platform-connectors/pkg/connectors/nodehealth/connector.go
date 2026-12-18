@@ -125,7 +125,7 @@ func New(writer *k8sstore.Writer, ringBuffer *ringbuffer.RingBuffer, maxRetries 
 //
 // The monitor sends the batch again after each of these codes.
 func (c *Connector) ProcessBatch(ctx context.Context, he *pb.HealthEvents) error {
-	_, err := c.apply(ctx, connectors.Connection(ctx), he.GetEvents())
+	_, err := c.apply(ctx, connectors.Connection(ctx), he.GetEvents(), time.Time{})
 
 	switch {
 	case err == nil:
@@ -138,8 +138,10 @@ func (c *Connector) ProcessBatch(ctx context.Context, he *pb.HealthEvents) error
 }
 
 // apply writes the events that can change the cluster, and counts what it wrote.
-func (c *Connector) apply(ctx context.Context, conn uint64, events []*pb.HealthEvent) (k8sstore.Result, error) {
-	result, err := c.writer.ApplyHealthEvents(ctx, conn, remediable(events))
+func (c *Connector) apply(
+	ctx context.Context, conn uint64, events []*pb.HealthEvent, enqueuedAt time.Time,
+) (k8sstore.Result, error) {
+	result, err := c.writer.ApplyQueuedHealthEvents(ctx, conn, remediable(events), enqueuedAt)
 
 	for _, write := range result.Writes {
 		for _, reason := range write.Reasons {
@@ -213,7 +215,7 @@ func (c *Connector) writeWithRetry(ctx context.Context, item *ringbuffer.QueuedH
 	first := time.Now()
 
 	for retries := 0; ; retries++ {
-		result, err := c.apply(ctx, item.Connection, item.Events.GetEvents())
+		result, err := c.apply(ctx, item.Connection, item.Events.GetEvents(), item.EnqueuedAt)
 		if err == nil {
 			return nil
 		}

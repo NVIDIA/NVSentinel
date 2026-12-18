@@ -109,6 +109,9 @@ type nodeCopy struct {
 	object  *v1alpha1.NodeHealth
 	nodeUID types.UID
 	readAt  time.Time
+	// checkedAt is the start of the first request that verified the Node and the spec. Only ordinary
+	// repeats already queued at that time can share the result. Metadata reads do not refresh readAt for status.
+	checkedAt time.Time
 	// usedAt is the time of the last batch for the node. Writer.mu guards it.
 	usedAt time.Time
 }
@@ -154,6 +157,18 @@ func NewWriter(c client.Client, copyIdleTime time.Duration) *Writer {
 //
 // Result tells what the batch wrote, also when it returns an error.
 func (w *Writer) ApplyHealthEvents(ctx context.Context, conn uint64, events []*protos.HealthEvent) (Result, error) {
+	return w.ApplyQueuedHealthEvents(ctx, conn, events, w.now())
+}
+
+// ApplyQueuedHealthEvents applies a batch like ApplyHealthEvents. enqueuedAt must come from time.Now in
+// this process at queue admission, never from a monitor's event timestamp. Zero means delivery now.
+func (w *Writer) ApplyQueuedHealthEvents(
+	ctx context.Context, conn uint64, events []*protos.HealthEvent, enqueuedAt time.Time,
+) (Result, error) {
+	if enqueuedAt.IsZero() {
+		enqueuedAt = w.now()
+	}
+
 	w.sweep()
 
 	var (
@@ -168,7 +183,7 @@ func (w *Writer) ApplyHealthEvents(ctx context.Context, conn uint64, events []*p
 			return result, fmt.Errorf("batch stopped: %w", err)
 		}
 
-		write, noRoom, err := w.applyNode(ctx, conn, group.node, group.events)
+		write, noRoom, err := w.applyNode(ctx, conn, group.node, group.events, enqueuedAt)
 		result.NoRoom += noRoom
 
 		if write != nil {
@@ -226,14 +241,14 @@ func byNode(events []*protos.HealthEvent) []nodeEvents {
 
 // applyNode applies the events of one node, and writes the object when they change it.
 func (w *Writer) applyNode(
-	ctx context.Context, conn uint64, node string, events []*protos.HealthEvent,
+	ctx context.Context, conn uint64, node string, events []*protos.HealthEvent, enqueuedAt time.Time,
 ) (*NodeWrite, int, error) {
 	c, first := w.copyFor(conn, node)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	b, err := w.current(ctx, conn, node, c, first, events)
+	b, err := w.current(ctx, conn, node, c, first, events, enqueuedAt)
 	if err != nil || b == nil {
 		return nil, 0, err
 	}
@@ -261,15 +276,11 @@ func (w *Writer) applyNode(
 //     makes the same read if a new fault finds no room. Another writer can have opened the fault or made room.
 //     A monitor can send a clear only once, so this read does not wait for the copy to be old. It costs two
 //     reads for each such batch. A write needs no such read, because it fails when another writer changed spec.
-//   - When the batch writes nothing and a repeat sets forcePublish that the connection already used for the
-//     fault, it reads the Node again. A monitor sets the key when it must reach the Node as it is now, for
-//     example after a Node with the same name replaced the Node of the copy. So such a repeat is not accepted
-//     for a replaced Node.
-//
-// Until the copy is repeatReadAge old, a repeat without forcePublish that writes nothing reads nothing. So the
-// writer accepts it for a replaced Node with no ErrEarlierNode.
+//   - Before suppressing a repeat, it verifies that the Node still owns the same object and that no
+//     other writer cleared the fault. A batch that writes already checks the Node, UID and generation.
 func (w *Writer) current(
-	ctx context.Context, conn uint64, node string, c *nodeCopy, first bool, events []*protos.HealthEvent,
+	ctx context.Context, conn uint64, node string, c *nodeCopy, first bool,
+	events []*protos.HealthEvent, enqueuedAt time.Time,
 ) (*batch, error) {
 	if first || !c.valid {
 		return w.readAndPlan(ctx, conn, node, c, events)
@@ -283,13 +294,11 @@ func (w *Writer) current(
 	case w.repeatOfOldCopy(b, c):
 		return w.readAndPlan(ctx, conn, node, c, events)
 	case b.changed():
-		return w.checkNode(ctx, conn, node, c, b, events)
+		return w.checkNode(ctx, conn, node, c, b, events, w.now())
 	case b.unmatchedClear, b.noRoom() > 0:
 		return w.readAndPlan(ctx, conn, node, c, events)
-	case b.forcedRepeat:
-		return w.checkNode(ctx, conn, node, c, b, events)
 	default:
-		return b, nil
+		return w.checkRepeat(ctx, conn, node, c, b, events, enqueuedAt)
 	}
 }
 
@@ -298,11 +307,43 @@ func (w *Writer) repeatOfOldCopy(b *batch, c *nodeCopy) bool {
 	return b.quietRepeat && w.now().Sub(c.readAt) >= repeatReadAge
 }
 
-// checkNode reads the Node before a write of b, or before it accepts a forced repeat that writes nothing. When
-// the Node is not the Node of the copy, it reads the object again and applies the events once more. So the owner
-// check sees the Node as it is now.
+// checkRepeat reads only metadata. The generation changes with spec, not with consumer status writes.
+// The old NodeHealth can outlive its Node until garbage collection, so also check the live Node UID.
+func (w *Writer) checkRepeat(
+	ctx context.Context, conn uint64, node string, c *nodeCopy, b *batch,
+	events []*protos.HealthEvent, enqueuedAt time.Time,
+) (*batch, error) {
+	// A monitor can set forcePublish after a Node replacement. Even if the connection already
+	// used its forced write, check the current Node and object before accepting this repeat.
+	if !b.quietRepeat || (!b.forcedRepeat && enqueuedAt.Before(c.checkedAt)) {
+		return b, nil
+	}
+
+	meta := &metav1.PartialObjectMetadata{}
+	meta.SetGroupVersionKind(v1alpha1.GroupVersion.WithKind("NodeHealth"))
+
+	start := w.now()
+	err := w.client.Get(ctx, client.ObjectKey{Name: node}, meta)
+
+	switch {
+	case apierrors.IsNotFound(err):
+		return w.readAndPlan(ctx, conn, node, c, events)
+	case err != nil:
+		c.valid = false
+
+		return nil, fmt.Errorf("read NodeHealth metadata for node %s: %w", node, err)
+	case meta.UID != c.object.UID, meta.Generation != c.object.Generation, !ownedBy(meta, c.nodeUID):
+		return w.readAndPlan(ctx, conn, node, c, events)
+	default:
+		return w.checkNode(ctx, conn, node, c, b, events, start)
+	}
+}
+
+// checkNode reads the Node before a write or a decision to suppress a repeat. If the Node changed,
+// read the new pair and plan again. A repeat queued during either read must check both again.
 func (w *Writer) checkNode(
-	ctx context.Context, conn uint64, node string, c *nodeCopy, b *batch, events []*protos.HealthEvent,
+	ctx context.Context, conn uint64, node string, c *nodeCopy, b *batch,
+	events []*protos.HealthEvent, start time.Time,
 ) (*batch, error) {
 	uid, err := w.nodeUID(ctx, node)
 	if err != nil {
@@ -312,6 +353,8 @@ func (w *Writer) checkNode(
 	}
 
 	if uid == c.nodeUID {
+		c.checkedAt = start
+
 		return b, nil
 	}
 
@@ -521,6 +564,7 @@ func (w *Writer) sweep() {
 // so that the next batch reads it again.
 func (w *Writer) read(ctx context.Context, node string, c *nodeCopy) error {
 	c.valid = false
+	c.checkedAt = w.now()
 
 	uid, err := w.nodeUID(ctx, node)
 	if err != nil {
@@ -600,6 +644,7 @@ func (w *Writer) write(ctx context.Context, node string, c *nodeCopy, b *batch) 
 	}
 
 	object := c.object.DeepCopy()
+
 	if err := w.client.Patch(ctx, object, client.RawPatch(types.JSONPatchType, data)); err != nil {
 		c.valid = false
 
@@ -625,8 +670,8 @@ func ownerError(node string, object *v1alpha1.NodeHealth) error {
 }
 
 // ownedBy reports whether the object belongs to the Node with UID uid.
-func ownedBy(object *v1alpha1.NodeHealth, uid types.UID) bool {
-	for _, ref := range object.OwnerReferences {
+func ownedBy(object metav1.Object, uid types.UID) bool {
+	for _, ref := range object.GetOwnerReferences() {
 		if ref.Kind == nodeKind && ref.UID == uid {
 			return true
 		}

@@ -102,6 +102,143 @@ var _ = Describe("ValidationRequest provider cleanup", func() {
 		Entry("terminal request with deletion failure", true, false),
 	)
 
+	DescribeTable("cancellation waits for foreground cleanup before releasing the node", func(queued bool) {
+		// Unlike the suite client, this client leaves the foreground finalizer for the test to release.
+		direct, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+		Expect(err).NotTo(HaveOccurred())
+
+		suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+		nodeName := "node-cancel-" + suffix
+		spec := v1alpha1.ValidationRequestSpec{Nodes: []v1alpha1.NodeSpec{{Name: nodeName}}}
+		config := defaultTestConfig()
+		config.Validation.Spec.SchedulingGate = &v1alpha1.SchedulingGateConfig{
+			Cordon: v1alpha1.CordonConfig{Remove: true},
+		}
+		r, req := newValidationRequestTestSetup(ctx, "vr-cancel-"+suffix, validationRequestTestCase{
+			client: direct, config: config, nodeNames: []string{nodeName}, spec: spec,
+		})
+		Expect(cordonNode(ctx, nodeName)).To(Succeed())
+		vr := reconcileUntilPhase(ctx, r, req, v1alpha1.PhaseRunning, maxReconcileIterations)
+
+		next := req
+		if queued {
+			_, next = newValidationRequestTestSetup(ctx, "vr-next-"+suffix, validationRequestTestCase{spec: spec})
+			Expect(reconcileForIterations(ctx, r, next, 2).Status.Phase).To(Equal(v1alpha1.PhasePending))
+		}
+
+		Expect(direct.Delete(ctx, &vr)).To(Succeed())
+		result, err := r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		key := client.ObjectKey{Namespace: testNamespace, Name: vr.Status.TestGroups[0].Attempts[0].ObjectName}
+		provider := &unstructured.Unstructured{}
+		provider.SetGroupVersionKind(testJobGVK)
+		Expect(direct.Get(ctx, key, provider)).To(Succeed())
+		Expect(provider.GetDeletionTimestamp()).NotTo(BeNil())
+		Expect(provider.GetFinalizers()).To(ConsistOf("foregroundDeletion"))
+		Expect(direct.Get(ctx, req.NamespacedName, &vr)).To(Succeed())
+		Expect(vr.Finalizers).To(ContainElement(finalizerName))
+		Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+
+		reconcileForIterations(ctx, r, req, 2)
+		checkNodeValidationState(ctx, req.Name, []string{nodeName}, v1alpha1.PhaseRunning)
+		Expect(getNode(ctx, nodeName).Spec.Unschedulable).To(BeTrue())
+		if queued {
+			waiting := reconcileForIterations(ctx, r, next, 2)
+			Expect(waiting.Status.Phase).To(Equal(v1alpha1.PhasePending))
+			Expect(waiting.Status.TestGroups).To(BeEmpty())
+		}
+
+		provider.SetFinalizers(nil)
+		Expect(direct.Update(ctx, provider)).To(Succeed())
+		_, err = r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apierrors.IsNotFound(direct.Get(ctx, req.NamespacedName, &vr))).To(BeTrue())
+		Expect(getNode(ctx, nodeName).Spec.Unschedulable).To(Equal(queued))
+
+		if queued {
+			reconcileUntilPhase(ctx, r, next, v1alpha1.PhaseRunning, maxReconcileIterations)
+			checkNodeValidationState(ctx, next.Name, []string{nodeName}, v1alpha1.PhaseRunning)
+		} else {
+			checkNodeValidationState(ctx, req.Name, []string{nodeName}, v1alpha1.PhaseSucceeded)
+		}
+	},
+		Entry("last request", false),
+		Entry("another request pending", true),
+	)
+
+	It("cancellation preserves a same-name replacement owned by another request UID", func() {
+		suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+		nodeName := "node-replaced-" + suffix
+		// Replace the object after the controller reads it but before its DELETE reaches the API server.
+		var replacement *unstructured.Unstructured
+
+		intercepted := interceptor.NewClient(k8sClient.(client.WithWatch), interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if replacement == nil {
+					previous := &unstructured.Unstructured{}
+					previous.SetGroupVersionKind(testJobGVK)
+					Expect(c.Get(ctx, client.ObjectKeyFromObject(obj), previous)).To(Succeed())
+					Expect(c.Delete(ctx, previous)).To(Succeed())
+
+					owners := previous.GetOwnerReferences()
+					owners[0].UID = "other-request"
+					replacement = &unstructured.Unstructured{}
+					replacement.SetGroupVersionKind(testJobGVK)
+					replacement.SetName(previous.GetName())
+					replacement.SetNamespace(previous.GetNamespace())
+					replacement.SetOwnerReferences(owners)
+					Expect(c.Create(ctx, replacement)).To(Succeed())
+					DeferCleanup(func() {
+						Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, replacement))).To(Succeed())
+					})
+				}
+
+				return c.Delete(ctx, obj, opts...)
+			},
+		})
+		r, req := newValidationRequestTestSetup(ctx, "vr-replaced-"+suffix, validationRequestTestCase{
+			client: intercepted, nodeNames: []string{nodeName},
+			spec: v1alpha1.ValidationRequestSpec{Nodes: []v1alpha1.NodeSpec{{Name: nodeName}}},
+		})
+		vr := reconcileUntilPhase(ctx, r, req, v1alpha1.PhaseRunning, maxReconcileIterations)
+		Expect(k8sClient.Delete(ctx, &vr)).To(Succeed())
+		_, err := r.Reconcile(ctx, req)
+		Expect(apierrors.IsConflict(err)).To(BeTrue(), "the precondition must reject a different provider UID")
+		checkNodeValidationState(ctx, req.Name, []string{nodeName}, v1alpha1.PhaseRunning)
+
+		_, err = r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, req.NamespacedName, &vr))).To(BeTrue())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(replacement), replacement)).To(Succeed())
+		Expect(replacement.GetDeletionTimestamp()).To(BeNil())
+	})
+
+	It("cancellation retains the claim when a running provider is missing from the configuration", func() {
+		suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+		nodeName := "node-unconfigured-" + suffix
+		r, req := newValidationRequestTestSetup(ctx, "vr-unconfigured-"+suffix, validationRequestTestCase{
+			nodeNames: []string{nodeName},
+			spec:      v1alpha1.ValidationRequestSpec{Nodes: []v1alpha1.NodeSpec{{Name: nodeName}}},
+		})
+		vr := reconcileUntilPhase(ctx, r, req, v1alpha1.PhaseRunning, maxReconcileIterations)
+		Expect(k8sClient.Delete(ctx, &vr)).To(Succeed())
+		providers := r.Config.Validation.Spec.Providers
+		name := vr.Status.TestGroups[0].Provider
+		saved := providers[name]
+		delete(providers, name)
+		_, err := r.Reconcile(ctx, req)
+		Expect(err).To(MatchError(ContainSubstring(name)))
+		checkNodeValidationState(ctx, req.Name, []string{nodeName}, v1alpha1.PhaseRunning)
+		Expect(k8sClient.Get(ctx, req.NamespacedName, &vr)).To(Succeed())
+		Expect(vr.Finalizers).To(ContainElement(finalizerName))
+
+		providers[name] = saved
+		_, err = r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, req.NamespacedName, &vr))).To(BeTrue())
+	})
+
 	It("does not retry a passed attempt when reconciling a stale ValidationRequest", func() {
 		suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 		vrName, nodeName := "vr-cleanup-stale-"+suffix, "node-cleanup-stale-"+suffix
@@ -164,6 +301,11 @@ var _ = Describe("ValidationRequest provider cleanup", func() {
 
 		_, err := r.Reconcile(ctx, req)
 		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Delete(ctx, &vr)).To(Succeed())
+		_, err = r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, req.NamespacedName, &vr))).To(BeTrue())
 	})
 
 	It("cleans up a finished attempt when the next TestGroup cannot be created", func() {

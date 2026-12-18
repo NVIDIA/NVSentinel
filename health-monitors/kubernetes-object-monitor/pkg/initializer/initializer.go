@@ -374,12 +374,12 @@ func registerControllers(
 	policies []config.Policy,
 	maxConcurrentReconciles int,
 ) error {
-	annotationMgr := annotations.NewManager(mgr.GetClient())
+	annotationMgr := annotations.NewManagerWithReader(mgr.GetClient(), mgr.GetAPIReader())
 
 	// The manager cache has not started yet, so the saved match state is read through
 	// the API reader. Without this state, a resource that recovers or is deleted while
 	// the monitor is stopped never gets a healthy event, and its node stays cordoned.
-	allMatches, err := annotationMgr.LoadAllMatches(ctx, mgr.GetAPIReader())
+	allMatches, err := annotationMgr.LoadMatchesByResource(ctx, mgr.GetAPIReader())
 	if err != nil {
 		return fmt.Errorf("failed to load policy match state from node annotations: %w", err)
 	}
@@ -388,7 +388,7 @@ func registerControllers(
 
 	for gvk, policies := range gvkPolicies {
 		reconciler := controller.NewResourceReconciler(mgr.GetClient(), evaluator, pub, annotationMgr, policies, gvk)
-		restored := restoredEventSource(reconciler.RestoreState(allMatches))
+		restored := restoredEventSource(reconciler.RestoreMatches(allMatches))
 
 		if err := ctrl.NewControllerManagedBy(mgr).
 			For(newUnstructuredForGVK(gvk)).
