@@ -23,6 +23,7 @@ import (
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -239,6 +240,114 @@ var _ = Describe("ValidationRequest provider cleanup", func() {
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, req.NamespacedName, &vr))).To(BeTrue())
 	})
 
+	DescribeTable("cancellation before recording an owned provider", func(attempt int) {
+		suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+		nodeName := "node-conflict-" + suffix
+		config := defaultTestConfig()
+		config.Validation.Spec.SchedulingGate = &v1alpha1.SchedulingGateConfig{Cordon: v1alpha1.CordonConfig{Remove: true}}
+		provider := config.Validation.Spec.Providers["test-provider"]
+		provider.Retries = 1
+		config.Validation.Spec.Providers["test-provider"] = provider
+
+		// Delete the request between the provider CREATE and the status write. The API server rejects
+		// the stale write, so cancellation has to find the object without its attempt record.
+		var key client.ObjectKey
+
+		intercepted := interceptor.NewClient(k8sClient.(client.WithWatch), interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, subresource string,
+				obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				vr, ok := obj.(*v1alpha1.ValidationRequest)
+				if ok && len(vr.Status.TestGroups) == 1 && len(vr.Status.TestGroups[0].Attempts) == attempt {
+					key = client.ObjectKey{Namespace: testNamespace, Name: vr.Status.TestGroups[0].Attempts[attempt-1].ObjectName}
+					Expect(c.Delete(ctx, vr)).To(Succeed())
+				}
+
+				return c.SubResource(subresource).Update(ctx, obj, opts...)
+			},
+		})
+		r, req := newValidationRequestTestSetup(ctx, "vr-conflict-"+suffix, validationRequestTestCase{
+			client: intercepted, config: config, nodeNames: []string{nodeName},
+			spec: v1alpha1.ValidationRequestSpec{Nodes: []v1alpha1.NodeSpec{{Name: nodeName}}},
+		})
+		Expect(cordonNode(ctx, nodeName)).To(Succeed())
+		reconcileUntilPhase(ctx, r, req, v1alpha1.PhasePending, maxReconcileIterations)
+		if attempt == 2 {
+			vr := reconcileUntilPhase(ctx, r, req, v1alpha1.PhaseRunning, maxReconcileIterations)
+			Expect(updateObjectStatusForAllTestGroups(ctx, &vr, testFailedCondType)).To(Succeed())
+			reconcileForIterations(ctx, r, req, 1)
+		}
+
+		_, err := r.Reconcile(ctx, req)
+		Expect(apierrors.IsConflict(err)).To(BeTrue())
+		var vr v1alpha1.ValidationRequest
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, &vr)).To(Succeed())
+		if attempt == 1 {
+			Expect(vr.Status.Phase).To(Equal(v1alpha1.PhasePending))
+			Expect(vr.Status.TestGroups).To(BeEmpty())
+		} else {
+			Expect(vr.Status.Phase).To(Equal(v1alpha1.PhaseRunning))
+			Expect(vr.Status.TestGroups[0].Attempts).To(HaveLen(1))
+		}
+
+		job := &unstructured.Unstructured{}
+		job.SetGroupVersionKind(testJobGVK)
+		Expect(k8sClient.Get(ctx, key, job)).To(Succeed())
+		Expect(metav1.IsControlledBy(job, &vr)).To(BeTrue())
+		controls := createCancellationControls(ctx, job)
+
+		// A restart can load new defaults. Only the original session's provider owns this test.
+		config.Validation.Spec.DefaultTests = []string{"unrelated"}
+		config.Validation.Spec.Tests["unrelated"] = v1alpha1.TestConfig{Provider: "unrelated"}
+		config.Validation.Spec.Providers["unrelated"] = v1alpha1.ProviderConfig{Version: "v1", Kind: "Pod"}
+
+		// Use the API directly so the suite's simulated garbage collector does not finish deletion.
+		direct, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+		Expect(err).NotTo(HaveOccurred())
+		r.Client, r.APIReader = direct, direct
+		reconcileForIterations(ctx, r, req, 2)
+		Expect(direct.Get(ctx, key, job)).To(Succeed())
+		Expect(job.GetDeletionTimestamp()).NotTo(BeNil())
+		Expect(job.GetFinalizers()).To(ConsistOf("foregroundDeletion"))
+		Expect(direct.Get(ctx, req.NamespacedName, &vr)).To(Succeed())
+		Expect(vr.Finalizers).To(ContainElement(finalizerName))
+		checkNodeValidationState(ctx, req.Name, []string{nodeName}, v1alpha1.PhaseRunning)
+		Expect(getNode(ctx, nodeName).Spec.Unschedulable).To(BeTrue())
+
+		job.SetFinalizers(nil)
+		Expect(direct.Update(ctx, job)).To(Succeed())
+		_, err = r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apierrors.IsNotFound(direct.Get(ctx, req.NamespacedName, &vr))).To(BeTrue())
+		Expect(getNode(ctx, nodeName).Spec.Unschedulable).To(BeFalse())
+		for _, obj := range controls {
+			Expect(direct.Get(ctx, client.ObjectKeyFromObject(obj), obj)).To(Succeed())
+			Expect(obj.GetDeletionTimestamp()).To(BeNil())
+		}
+	},
+		Entry("first attempt", 1),
+		Entry("retry", 2),
+	)
+
+	It("does not scan providers when cancelling a request pending without a claim", func() {
+		suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+		node := "node-unclaimed-" + suffix
+		r, req := newValidationRequestTestSetup(ctx, "vr-unclaimed-"+suffix, validationRequestTestCase{
+			nodeNames: []string{node},
+			spec:      v1alpha1.ValidationRequestSpec{Nodes: []v1alpha1.NodeSpec{{Name: node}}},
+		})
+		vr := reconcileUntilPhase(ctx, r, req, v1alpha1.PhasePending, maxReconcileIterations)
+		r.APIReader = interceptor.NewClient(k8sClient.(client.WithWatch), interceptor.Funcs{
+			List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+				return fmt.Errorf("unexpected list without a claim")
+			},
+		})
+		Expect(k8sClient.Delete(ctx, &vr)).To(Succeed())
+		_, err := r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, req.NamespacedName, &vr))).To(BeTrue())
+	})
+
 	It("does not retry a passed attempt when reconciling a stale ValidationRequest", func() {
 		suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 		vrName, nodeName := "vr-cleanup-stale-"+suffix, "node-cleanup-stale-"+suffix
@@ -393,6 +502,17 @@ var _ = Describe("ValidationRequest provider cleanup", func() {
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: nodeName}, node)).To(Succeed())
 		Expect(node.Annotations).To(HaveKeyWithValue(annotationActiveValidationRequest, vrName))
 
+		// The timeout is durable but the provider is still working. A config change cannot release this request.
+		Expect(vr.Status.Phase).To(Equal(v1alpha1.PhaseRunning))
+		Expect(vr.Status.TestGroups[0].Attempts[0].FailureReason).To(Equal(v1alpha1.FailureReasonTestTimeout))
+		delete(testConfig.Validation.Spec.Providers, "test-provider")
+		_, err = r.Reconcile(ctx, req)
+		Expect(err).To(MatchError(ContainSubstring("test-provider")))
+		Expect(k8sClient.Get(ctx, req.NamespacedName, &vr)).To(Succeed())
+		Expect(vr.Finalizers).To(ContainElement(finalizerName))
+		checkNodeValidationState(ctx, vrName, []string{nodeName}, v1alpha1.PhaseRunning)
+		testConfig.Validation.Spec.Providers["test-provider"] = providerConfig
+
 		failDelete = false
 		_, err = r.Reconcile(ctx, req)
 		Expect(err).NotTo(HaveOccurred())
@@ -512,6 +632,38 @@ var _ = Describe("ValidationRequest provider cleanup", func() {
 			"the persisted attempt is cleaned up even though the other group could not be read")
 	})
 })
+
+// Scope guards for a different request, a different namespace, and a non-provider resource.
+func createCancellationControls(ctx context.Context, job *unstructured.Unstructured) []client.Object {
+	other := &unstructured.Unstructured{}
+	other.SetGroupVersionKind(testJobGVK)
+	other.SetNamespace(job.GetNamespace())
+	other.SetName("other-" + job.GetName())
+	owners := job.GetOwnerReferences()
+	owners[0].UID = "different-request"
+	other.SetOwnerReferences(owners)
+
+	outside := &unstructured.Unstructured{}
+	outside.SetGroupVersionKind(testJobGVK)
+	outside.SetName(job.GetName())
+	outside.SetNamespace("kube-system")
+	outside.SetOwnerReferences(job.GetOwnerReferences())
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: job.GetName(), Namespace: testNamespace, OwnerReferences: job.GetOwnerReferences()},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "hold", Image: "example.invalid/unused"}}},
+	}
+
+	controls := []client.Object{other, outside, pod}
+	for _, obj := range controls {
+		Expect(k8sClient.Create(ctx, obj)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, obj))).To(Succeed())
+		})
+	}
+
+	return controls
+}
 
 func attemptPhaseOf(vr *v1alpha1.ValidationRequest, objectName string) v1alpha1.Phase {
 	for _, g := range vr.Status.TestGroups {

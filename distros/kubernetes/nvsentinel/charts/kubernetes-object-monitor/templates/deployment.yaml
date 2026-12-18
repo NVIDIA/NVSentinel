@@ -93,6 +93,10 @@ spec:
             timeoutSeconds: 3
             failureThreshold: 3
           env:
+            {{- if eq (((.Values.global).datastore).provider | default "") "kubernetes" }}
+            - name: DATASTORE_PROVIDER
+              value: "kubernetes"
+            {{- end }}
             - name: LOG_LEVEL
               value: "{{ .Values.logLevel }}"
             {{- with include "kubernetes-object-monitor.publish.envVars" . }}

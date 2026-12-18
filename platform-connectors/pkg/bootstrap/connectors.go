@@ -245,6 +245,10 @@ func (c *Connectors) addKubernetes(ctx context.Context, raw map[string]any) erro
 		return fmt.Errorf("failed to initialize Kubernetes connector: %w", err)
 	}
 
+	if c.BeforeDedup != nil {
+		connector.EnableTargetUIDGuard()
+	}
+
 	c.add(ctx, queue, "kubernetes", connector, true)
 
 	return nil

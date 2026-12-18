@@ -18,6 +18,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"slices"
 
@@ -83,18 +84,72 @@ func (p *Pipeline) ProcessBatchAndKeepBeforeDedup(ctx context.Context, events []
 	return beforeDedup
 }
 
+// QueuedDedup keeps marks and clears private while the caller can still
+// cancel a socket batch. Each batch visits its stages sequentially.
+type QueuedDedup interface {
+	LockUnchanged(wait bool) bool
+	Commit()
+	Unlock()
+}
+
+type queuedDedupKey struct{}
+type dedupBatch map[Transformer]QueuedDedup
+
+// PendingDedup returns a stage's private tracker only for a socket pipeline
+// with further stages after the first Deduplicator.
+func PendingDedup(ctx context.Context, stage Transformer, begin func() QueuedDedup) QueuedDedup {
+	batch, ok := ctx.Value(queuedDedupKey{}).(dedupBatch)
+	if !ok {
+		return nil
+	}
+
+	if batch[stage] == nil {
+		batch[stage] = begin()
+	}
+
+	return batch[stage]
+}
+
+// Hold each tracker from validation through commit, never across a lookup.
+// With multiple trackers, do not wait for locks in an arbitrary order.
+func commitDedup(ctx context.Context, pending dedupBatch) error {
+	for _, d := range pending {
+		if !d.LockUnchanged(len(pending) == 1) {
+			return errors.New("concurrent batch conflicts with deduplication state")
+		}
+
+		defer d.Unlock()
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	for _, d := range pending {
+		d.Commit()
+	}
+
+	return nil
+}
+
 // ProcessQueuedBatch prepares the whole batch before a final Deduplicator changes
 // its tracker. After that point both reserved queues must receive every event.
 // A custom pipeline with an earlier Deduplicator keeps its configured order.
 func (p *Pipeline) ProcessQueuedBatch(ctx context.Context, events []*pb.HealthEvent) ([]*pb.HealthEvent, error) {
 	prepare := p
 
-	var final *Pipeline
+	var (
+		final   *Pipeline
+		pending dedupBatch
+	)
 
 	first := slices.IndexFunc(p.transformers, func(t Transformer) bool { return t.Name() == DeduplicatorStage })
 	if first >= 0 && first == len(p.transformers)-1 {
 		prepare = New(p.transformers[:first]...)
 		final = New(p.transformers[first])
+	} else if first >= 0 {
+		pending = make(dedupBatch)
+		ctx = context.WithValue(ctx, queuedDedupKey{}, pending)
 	}
 
 	beforeDedup := make([]*pb.HealthEvent, len(events))
@@ -109,6 +164,12 @@ func (p *Pipeline) ProcessQueuedBatch(ctx context.Context, events []*pb.HealthEv
 	if final != nil {
 		for i, event := range events {
 			beforeDedup[i] = final.process(ctx, event, true, false)
+		}
+	}
+
+	if len(pending) > 0 {
+		if err := commitDedup(ctx, pending); err != nil {
+			return nil, err
 		}
 	}
 

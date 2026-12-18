@@ -33,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	sigsyaml "sigs.k8s.io/yaml"
 
+	annotationutil "github.com/nvidia/nvsentinel/commons/pkg/annotation"
 	"github.com/nvidia/nvsentinel/lifecycle-manager/api/v1alpha1"
 )
 
@@ -101,26 +102,162 @@ func (r *ValidationRequestReconciler) deleteTestGroupObject(ctx context.Context,
 	return nil
 }
 
-// cancelProviderAttempt returns true once the request no longer owns a provider object for this attempt.
-func (r *ValidationRequestReconciler) cancelProviderAttempt(ctx context.Context, vr *v1alpha1.ValidationRequest,
-	provider string, attempt *v1alpha1.AttemptStatus) (bool, error) {
-	if attempt.ObjectName == "" {
-		return true, nil
+// Provider creation precedes the status update. A failed write can leave one unrecorded attempt
+// per group. The first such write also persists the groups, so a Pending request has no names yet.
+func (r *ValidationRequestReconciler) cancelProviders(ctx context.Context,
+	vr *v1alpha1.ValidationRequest) (bool, error) {
+	if vr.Status.Phase == v1alpha1.PhasePending {
+		return r.cancelInitialProviders(ctx, vr)
 	}
 
-	cfg, ok := r.Config.Validation.Spec.Providers[provider]
-	if !ok {
-		if attempt.Phase == v1alpha1.PhaseRunning {
-			return false, fmt.Errorf("cannot cancel running attempt %q: provider %q is not configured",
-				attempt.ObjectName, provider)
+	pending := false
+
+	for i := range vr.Status.TestGroups {
+		group := &vr.Status.TestGroups[i]
+
+		cfg, ok := r.Config.Validation.Spec.Providers[group.Provider]
+		if !ok {
+			if vr.Status.Phase == v1alpha1.PhaseRunning {
+				return false, fmt.Errorf("cannot cancel running request %q: provider %q is not configured",
+					vr.Name, group.Provider)
+			}
+
+			// A removed provider has no GVK. Leave terminal requests' objects to owner garbage collection.
+			continue
 		}
 
-		// A removed provider has no GVK. Leave finished objects to owner garbage collection.
-		return true, nil
+		for _, name := range cancellationObjectNames(vr, group) {
+			gone, err := r.cancelProviderObject(ctx, vr, providerGVK(cfg), name)
+			if err != nil {
+				return false, err
+			}
+
+			pending = pending || !gone
+		}
 	}
 
-	key := client.ObjectKey{Namespace: r.Namespace, Name: attempt.ObjectName}
-	gvk := providerGVK(cfg)
+	return pending, nil
+}
+
+func cancellationObjectNames(vr *v1alpha1.ValidationRequest, group *v1alpha1.TestGroupStatus) []string {
+	var names []string
+
+	// A retry cannot start until the previous attempt's provider object is gone.
+	count := len(group.Attempts)
+	if count > 0 && group.Attempts[count-1].ObjectName != "" {
+		names = append(names, group.Attempts[count-1].ObjectName)
+	}
+
+	if vr.Status.Phase == v1alpha1.PhaseRunning && (group.Phase == v1alpha1.PhasePending ||
+		group.Phase == v1alpha1.PhaseRunning) {
+		names = append(names, attemptObjectName(vr.Name, group.Name, count+1))
+	}
+
+	return names
+}
+
+// cancelInitialProviders only needs discovery if the controller had already claimed a node.
+// Rebuilding group names from today's nodes can miss work when a batch member has disappeared.
+func (r *ValidationRequestReconciler) cancelInitialProviders(ctx context.Context,
+	vr *v1alpha1.ValidationRequest) (bool, error) {
+	for _, target := range vr.Spec.Nodes {
+		var node corev1.Node
+		if err := r.APIReader.Get(ctx, client.ObjectKey{Name: target.Name}, &node); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+
+			return false, fmt.Errorf("check validation claim on node %q: %w", target.Name, err)
+		}
+
+		if node.Annotations[annotationActiveValidationRequest] == vr.Name {
+			// The session records the resolved tests even if the controller restarts with new defaults.
+			entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
+			if err != nil {
+				return false, fmt.Errorf("read validation session on node %q: %w", target.Name, err)
+			}
+
+			for _, entry := range entries {
+				if entry.Name == vr.Name {
+					return r.cancelClaimedProviders(ctx, vr, entry.Tests)
+				}
+			}
+
+			return false, fmt.Errorf("node %q has an active claim for %q without a session", target.Name, vr.Name)
+		}
+	}
+
+	return false, nil
+}
+
+func (r *ValidationRequestReconciler) cancelClaimedProviders(ctx context.Context,
+	vr *v1alpha1.ValidationRequest, tests []string) (bool, error) {
+	pending := false
+	visited := make(map[schema.GroupVersionKind]bool)
+
+	for _, test := range tests {
+		provider := r.Config.Validation.Spec.Tests[test].Provider
+
+		cfg, ok := r.Config.Validation.Spec.Providers[provider]
+		if !ok {
+			return false, fmt.Errorf("cannot cancel claimed request %q: provider %q for test %q is not configured",
+				vr.Name, provider, test)
+		}
+
+		gvk := providerGVK(cfg)
+		if visited[gvk] {
+			continue
+		}
+
+		visited[gvk] = true
+
+		wait, err := r.cancelOwnedProviders(ctx, vr, gvk)
+		if err != nil {
+			return false, err
+		}
+
+		pending = pending || wait
+	}
+
+	return pending, nil
+}
+
+func (r *ValidationRequestReconciler) cancelOwnedProviders(ctx context.Context, vr *v1alpha1.ValidationRequest,
+	gvk schema.GroupVersionKind) (bool, error) {
+	pending := false
+	page := &metav1.PartialObjectMetadataList{}
+	page.SetGroupVersionKind(gvk.GroupVersion().WithKind(gvk.Kind + "List"))
+
+	for {
+		if err := r.APIReader.List(ctx, page, client.InNamespace(r.Namespace), client.Limit(100),
+			client.Continue(page.GetContinue())); err != nil {
+			return false, fmt.Errorf("list %s during validation cancellation: %w", gvk, err)
+		}
+
+		for i := range page.Items {
+			obj := &page.Items[i]
+			if !metav1.IsControlledBy(obj, vr) {
+				continue
+			}
+
+			gone, err := r.cancelProviderObject(ctx, vr, gvk, obj.Name)
+			if err != nil {
+				return false, err
+			}
+
+			pending = pending || !gone
+		}
+
+		if page.GetContinue() == "" {
+			return pending, nil
+		}
+	}
+}
+
+// cancelProviderObject returns true once the request no longer owns the named provider object.
+func (r *ValidationRequestReconciler) cancelProviderObject(ctx context.Context, vr *v1alpha1.ValidationRequest,
+	gvk schema.GroupVersionKind, name string) (bool, error) {
+	key := client.ObjectKey{Namespace: r.Namespace, Name: name}
 
 	obj, err := r.ownedProviderObject(ctx, vr, key, gvk)
 	if err != nil || obj == nil {

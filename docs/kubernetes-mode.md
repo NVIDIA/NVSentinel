@@ -51,7 +51,7 @@ An object with one fault is about 1.7 KB. An object holds at most 256 faults in 
 A clear, a repeat and a change of an open fault need no room. A new fault needs room for one fault, and for one device entry when its device is new. When a new fault finds no room, platform-connectors does these actions:
 
 - The deployment platform connector rejects the health event with the gRPC code `RESOURCE_EXHAUSTED`. The monitor sends the health event again for up to 5 minutes, and its later health events wait.
-- The platform-connectors DaemonSet tries the write again `platformConnector.mongodbStore.maxRetries` times, with no retry window. Then it drops the new fault, and `platform_connector_nodehealth_dropped_faults_total` counts it.
+- For ordinary batches, the platform-connectors DaemonSet tries the write again `platformConnector.mongodbStore.maxRetries` times, with no retry window. Then it drops the new fault, and `platform_connector_nodehealth_dropped_faults_total` counts it.
 
 Each stored fault is fatal or forces a quarantine. Thus, a full object usually holds its node in quarantine already.
 
@@ -94,13 +94,14 @@ gpu-health-monitor cannot find a GPU that someone replaced before the monitor st
 
 ## Metadata Keys
 
-A health monitor can set three metadata keys on a health event that needs other treatment. A key that lists items separates them with commas. With a datastore, no component acts on these keys, and the datastore keeps them with the other metadata.
+A health monitor can set four metadata keys on a health event that needs other treatment. A key that lists items separates them with commas. A datastore saves these keys with the other metadata. The deduplication check distinguishes different values of `targetNodeUID`.
 
 | Key | What platform-connectors does in Kubernetes mode | Shipped components that set it |
 |---|---|---|
 | `forcePublish` | With the value `"true"`, it writes this repeat of an open fault. It does this one time for each fault on each connection of the monitor. A later repeat with the key writes nothing, but platform-connectors first checks that a Node with the same name has not replaced the Node of the object | gpu-health-monitor, on each unhealthy health event. The monitor sends each fault one time until the fault clears. After a start, it sends its open faults again, except the DCGM checks `GpuDcgmUnresponsive` and `GpuDcgmConnectivityFailure`. nic-health-monitor, on each fault that it reports again because the Node object was recreated under the same name |
 | `detailEntities` | It removes the listed entity types from the identity of the fault, and it does not store their entities | syslog-health-monitor: `NVLINK` on SXID health events, `REG0` to `REG6` on XID 74, and `GPC`, `TPC` and `SM` on XID 13. nvhv-health-monitor: `GPC`, `TPC` and `SM` on XID 13 |
 | `keepMetadata` | It stores the listed metadata keys with the fault. A change of only these values does not change the fault | lifecycle-manager: `maintenanceRequestName`, which the bundled `MaintenanceRequest ruleset` of fault-quarantine reads |
+| `targetNodeUID` | platform-connectors checks the UID of the live Node before it applies a fault or a clear. A different UID fails the request. | kubernetes-object-monitor, for changes of node association and recovery |
 
 platform-connectors checks the current object before it ignores a repeat. If another connector cleared the fault, the new report opens it again.
 
@@ -158,7 +159,7 @@ platformConnector:
 - **Health events without the scoped entity.** A health event can have no entity of the `impactedEntityScope` of its action. For such a fault, fault-remediation creates no maintenance CR and sets no label, and the node does not become `remediation-stopped`. It counts `fault_remediation_processing_errors_total` with `error_type="impacted_entity_selection_error"` in each pass, as with a datastore. node-drainer retries the drain and counts `node_drainer_processing_errors_total` with `error_type="evaluate_event_error"`. With a datastore, node-drainer counts `error_type="impacted_entity_selection_error"`.
 - **`resume-control`.** Kubernetes mode keeps no resume token, so the consumers do not read the `resume-control` ConfigMap.
 - **The end of a quarantine.** To end a quarantine, uncordon the node. Do not remove the fault-quarantine annotations from the Node. If you remove them, fault-quarantine quarantines the node again at once for its open faults.
-- **Queued writes.** The platform-connectors DaemonSet acknowledges a batch when it queues the batch. When the NodeHealth or Node condition queue is full, the request waits for space for up to five seconds. If the queue stays full, platform-connectors returns `UNAVAILABLE` so the monitor can retry. A crash or an API outage that exceeds the shutdown timeout can still cause data loss.
+- **Queued writes.** The platform-connectors DaemonSet acknowledges an ordinary batch when it queues the batch. For health events with `targetNodeUID`, it waits for each required NodeHealth write. When the NodeHealth or Node condition queue is full, the request waits for space for up to five seconds. If the queue stays full, platform-connectors returns `UNAVAILABLE` so the monitor can retry. A crash or an API outage that exceeds the shutdown timeout can still cause data loss.
 - **Rollouts.** During a rollout, two pods of a module can run for a short time, as with a datastore. Each write is conditional on the version that the pod read. Thus, the second pod fails its write and reads the object again.
 - **Metrics.** The consumers do not emit some metrics of a datastore install. The [Metrics Reference](METRICS.md) names them.
 

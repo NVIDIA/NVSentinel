@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/store-client/api/v1alpha1"
 )
@@ -56,6 +57,10 @@ var (
 	// ErrNoRoom means that a new fault waits for room in a full NodeHealth object: 256 faults, or 128 device
 	// entries for a new device. The deployment platform connector rejects it with RESOURCE_EXHAUSTED.
 	ErrNoRoom = errors.New("a new fault waits for room in a full NodeHealth object")
+
+	// ErrTargetNodeUIDMismatch means the target Node of a UID-bound report is no longer live.
+	// Retrying the same report against a replacement Node cannot succeed.
+	ErrTargetNodeUIDMismatch = errors.New("the target Node UID does not match a live Node")
 
 	// ErrEarlierNode means that the NodeHealth object of the node belongs to an earlier Node with the same
 	// name. The garbage collector deletes it. After the delete, the first event that opens a fault creates a
@@ -151,7 +156,8 @@ func NewWriter(c client.Client, copyIdleTime time.Duration) *Writer {
 //   - The error of ctx, when ctx ends before the last node starts. The writer then stops, so that it does
 //     not apply an old event after the monitor sent it again.
 //   - The joined errors of the nodes that failed. A node fails when a read or a write fails, or when its
-//     object belongs to an earlier Node (ErrEarlierNode) or to no Node (ErrNoNodeOwner).
+//     object belongs to an earlier Node (ErrEarlierNode) or to no Node (ErrNoNodeOwner). A report with
+//     targetNodeUID for a missing, terminating or replaced Node fails with ErrTargetNodeUIDMismatch.
 //   - The joined ErrNoRoom errors, one for each node where a new fault found no room.
 //   - nil.
 //
@@ -183,7 +189,7 @@ func (w *Writer) ApplyQueuedHealthEvents(
 			return result, fmt.Errorf("batch stopped: %w", err)
 		}
 
-		write, noRoom, err := w.applyNode(ctx, conn, group.node, group.events, enqueuedAt)
+		write, noRoom, err := w.applyNode(ctx, conn, group, enqueuedAt)
 		result.NoRoom += noRoom
 
 		if write != nil {
@@ -207,14 +213,14 @@ func (w *Writer) ApplyQueuedHealthEvents(
 }
 
 type nodeEvents struct {
-	node   string
-	events []*protos.HealthEvent
+	guarded bool
+	node    string
+	events  []*protos.HealthEvent
 }
 
 // byNode groups the events by node, in the order of the batch. The API server accepts a Node only when its
-// name is a DNS subdomain. So byNode skips each event whose node name is not a DNS subdomain, such as an empty
-// name. The writer accepts such an event and writes nothing, as for a Node that does not exist. A read by such
-// a name can get another resource, such as the list of Nodes.
+// name is a DNS subdomain. Skip other names unless a target UID requires an explicit rejection.
+// A read by an invalid name can get another resource, such as the list of Nodes.
 func byNode(events []*protos.HealthEvent) []nodeEvents {
 	var groups []nodeEvents
 
@@ -222,7 +228,9 @@ func byNode(events []*protos.HealthEvent) []nodeEvents {
 
 	for _, e := range events {
 		node := e.GetNodeName()
-		if len(validation.IsDNS1123Subdomain(node)) > 0 {
+
+		_, guarded := e.GetMetadata()[model.MetadataTargetNodeUID]
+		if !guarded && len(validation.IsDNS1123Subdomain(node)) > 0 {
 			continue
 		}
 
@@ -233,6 +241,7 @@ func byNode(events []*protos.HealthEvent) []nodeEvents {
 			groups = append(groups, nodeEvents{node: node})
 		}
 
+		groups[i].guarded = groups[i].guarded || guarded
 		groups[i].events = append(groups[i].events, e)
 	}
 
@@ -241,20 +250,32 @@ func byNode(events []*protos.HealthEvent) []nodeEvents {
 
 // applyNode applies the events of one node, and writes the object when they change it.
 func (w *Writer) applyNode(
-	ctx context.Context, conn uint64, node string, events []*protos.HealthEvent, enqueuedAt time.Time,
+	ctx context.Context, conn uint64, group nodeEvents, enqueuedAt time.Time,
 ) (*NodeWrite, int, error) {
+	node, events := group.node, group.events
 	c, first := w.copyFor(conn, node)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	b, err := w.current(ctx, conn, node, c, first, events, enqueuedAt)
+	// A guarded report must check the live Node even for a previously verified repeat.
+	b, err := w.current(ctx, conn, node, c, first || group.guarded, events, enqueuedAt)
 	if err != nil || b == nil {
 		return nil, 0, err
 	}
 
 	if b.changed() {
-		if b, err = w.writeOrRetry(ctx, conn, node, c, b, events); err != nil || b == nil {
+		if b, err = w.writeOrRetry(ctx, conn, group, c, b); err != nil || b == nil {
+			return nil, 0, err
+		}
+	}
+
+	// Node and NodeHealth are different resources. A replacement during the write
+	// leaves the old object bound to its old owner, but cannot count as delivery.
+	if group.guarded {
+		if _, err := w.nodeUID(ctx, node, events); err != nil {
+			c.valid = false
+
 			return nil, 0, err
 		}
 	}
@@ -345,7 +366,7 @@ func (w *Writer) checkNode(
 	ctx context.Context, conn uint64, node string, c *nodeCopy, b *batch,
 	events []*protos.HealthEvent, start time.Time,
 ) (*batch, error) {
-	uid, err := w.nodeUID(ctx, node)
+	uid, err := w.nodeUID(ctx, node, events)
 	if err != nil {
 		c.valid = false
 
@@ -377,16 +398,17 @@ func (w *Writer) checkNode(
 // then rejects the write. So the batch fails: with ErrEarlierNode when the stored write is the first write, or
 // with the error of the second write.
 func (w *Writer) writeOrRetry(
-	ctx context.Context, conn uint64, node string, c *nodeCopy, b *batch, events []*protos.HealthEvent,
+	ctx context.Context, conn uint64, group nodeEvents, c *nodeCopy, b *batch,
 ) (*batch, error) {
-	err := w.write(ctx, node, c, b)
+	node, events := group.node, group.events
+	err := w.write(ctx, node, c, b, group.guarded)
 
 	for failures := 1; err != nil; failures++ {
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("write the NodeHealth object of node %s: %w", node, err)
 		}
 
-		if err := w.read(ctx, node, c); err != nil {
+		if err := w.read(ctx, node, c, events); err != nil {
 			return nil, err
 		}
 
@@ -405,7 +427,7 @@ func (w *Writer) writeOrRetry(
 			return b, err
 		}
 
-		err = w.write(ctx, node, c, b)
+		err = w.write(ctx, node, c, b, group.guarded)
 	}
 
 	return b, nil
@@ -459,7 +481,7 @@ func withoutEmptyOverrides(spec v1alpha1.NodeHealthSpec) *v1alpha1.NodeHealthSpe
 func (w *Writer) readAndPlan(
 	ctx context.Context, conn uint64, node string, c *nodeCopy, events []*protos.HealthEvent,
 ) (*batch, error) {
-	if err := w.read(ctx, node, c); err != nil {
+	if err := w.read(ctx, node, c, events); err != nil {
 		return nil, err
 	}
 
@@ -562,11 +584,11 @@ func (w *Writer) sweep() {
 
 // read reads the Node and the NodeHealth object of node by name. A missing Node leaves the copy not valid,
 // so that the next batch reads it again.
-func (w *Writer) read(ctx context.Context, node string, c *nodeCopy) error {
+func (w *Writer) read(ctx context.Context, node string, c *nodeCopy, events []*protos.HealthEvent) error {
 	c.valid = false
 	c.checkedAt = w.now()
 
-	uid, err := w.nodeUID(ctx, node)
+	uid, err := w.nodeUID(ctx, node, events)
 	if err != nil {
 		return err
 	}
@@ -591,16 +613,26 @@ func (w *Writer) read(ctx context.Context, node string, c *nodeCopy) error {
 	return nil
 }
 
-// nodeUID reads the metadata of the Node by name and returns its UID, or "" when the Node does not exist.
-func (w *Writer) nodeUID(ctx context.Context, node string) (types.UID, error) {
+// nodeUID checks every guard on each live read, including reads that decide
+// whether a failed write actually landed. Unmarked reports still tolerate a missing Node.
+func (w *Writer) nodeUID(ctx context.Context, node string, events []*protos.HealthEvent) (types.UID, error) {
+	if len(validation.IsDNS1123Subdomain(node)) > 0 {
+		return "", ErrTargetNodeUIDMismatch
+	}
+
 	meta := &metav1.PartialObjectMetadata{}
 	meta.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind(nodeKind))
 
-	switch err := w.client.Get(ctx, client.ObjectKey{Name: node}, meta); {
-	case apierrors.IsNotFound(err):
-		return "", nil
-	case err != nil:
+	err := w.client.Get(ctx, client.ObjectKey{Name: node}, meta)
+	if client.IgnoreNotFound(err) != nil {
 		return "", fmt.Errorf("read Node %s: %w", node, err)
+	}
+
+	for _, event := range events {
+		target, guarded := event.GetMetadata()[model.MetadataTargetNodeUID]
+		if guarded && (meta.UID == "" || types.UID(target) != meta.UID || meta.DeletionTimestamp != nil) {
+			return "", fmt.Errorf("node %s: %w", node, ErrTargetNodeUIDMismatch)
+		}
 	}
 
 	return meta.UID, nil
@@ -610,7 +642,7 @@ func (w *Writer) nodeUID(ctx context.Context, node string) (types.UID, error) {
 // generation of the copy. The API server changes the generation only when spec changes, so the writes of
 // the consumers to status never make it fail. The UID test stops a patch with the indexes of a deleted
 // object, because a new object can have the same generation.
-func (w *Writer) write(ctx context.Context, node string, c *nodeCopy, b *batch) error {
+func (w *Writer) write(ctx context.Context, node string, c *nodeCopy, b *batch, guarded bool) error {
 	if c.object == nil {
 		object := &v1alpha1.NodeHealth{
 			ObjectMeta: metav1.ObjectMeta{
@@ -633,10 +665,16 @@ func (w *Writer) write(ctx context.Context, node string, c *nodeCopy, b *batch) 
 		return nil
 	}
 
-	ops := append([]patchOp{
+	ops := []patchOp{
 		{Op: opTest, Path: "/metadata/uid", Value: c.object.UID},
 		{Op: opTest, Path: "/metadata/generation", Value: c.object.Generation},
-	}, b.ops()...)
+	}
+	if guarded {
+		// Owner references can change without a generation change.
+		ops = append(ops, patchOp{Op: opTest, Path: "/metadata/ownerReferences", Value: c.object.OwnerReferences})
+	}
+
+	ops = append(ops, b.ops()...)
 
 	data, err := json.Marshal(ops)
 	if err != nil {

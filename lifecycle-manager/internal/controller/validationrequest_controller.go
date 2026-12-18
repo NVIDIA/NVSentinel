@@ -507,26 +507,13 @@ func (r *ValidationRequestReconciler) reconcileDelete(ctx context.Context,
 		return ctrl.Result{}, nil
 	}
 
-	pending := false
-
-	for i := range validationRequest.Status.TestGroups {
-		group := &validationRequest.Status.TestGroups[i]
-		if len(group.Attempts) == 0 {
-			continue
-		}
-
-		// A retry cannot start until the previous attempt's provider object is gone.
-		attempt := &group.Attempts[len(group.Attempts)-1]
-
-		gone, err := r.cancelProviderAttempt(ctx, validationRequest, group.Provider, attempt)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-
-		pending = pending || !gone
+	pending, err := r.cancelProviders(ctx, validationRequest)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 
-	if pending && validationRequest.Status.Phase == v1alpha1.PhaseRunning {
+	if pending && (validationRequest.Status.Phase == v1alpha1.PhaseRunning ||
+		validationRequest.Status.Phase == v1alpha1.PhasePending) {
 		// The provider watch normally wakes us. Recheck if the deletion event was missed.
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}

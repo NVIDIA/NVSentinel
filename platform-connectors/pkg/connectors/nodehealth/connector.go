@@ -14,7 +14,8 @@
 
 // Package nodehealth is the store connector of Kubernetes mode (ADR-067). It writes each batch to the
 // NodeHealth objects of its nodes through the kubernetes datastore provider. The deployment platform
-// connector writes before it replies. The DaemonSet replies first and writes from its queue, with retries.
+// connector writes before it replies. The DaemonSet writes from its queue and
+// replies first unless the report specifies a target Node UID.
 package nodehealth
 
 import (
@@ -32,6 +33,7 @@ import (
 
 	"github.com/nvidia/nvsentinel/commons/pkg/auditlogger"
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/connectors"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/kubeconfig"
@@ -40,6 +42,8 @@ import (
 )
 
 var (
+	errGuardExcluded = errors.New("UID-bound health event is excluded from NodeHealth storage")
+
 	writes = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "platform_connector_nodehealth_writes_total",
 		Help: "Writes of NodeHealth objects, by node and reason (open, change, clear, report_again, " +
@@ -114,6 +118,10 @@ func Initialize(
 func New(writer *k8sstore.Writer, ringBuffer *ringbuffer.RingBuffer, maxRetries int) *Connector {
 	registerMetrics.Do(func() { prometheus.MustRegister(writes, rejectedFaults, droppedFaults) })
 
+	if ringBuffer != nil {
+		ringBuffer.EnableTargetUIDCompletion()
+	}
+
 	return &Connector{writer: writer, ringBuffer: ringBuffer, maxRetries: maxRetries}
 }
 
@@ -141,7 +149,12 @@ func (c *Connector) ProcessBatch(ctx context.Context, he *pb.HealthEvents) error
 func (c *Connector) apply(
 	ctx context.Context, conn uint64, events []*pb.HealthEvent, enqueuedAt time.Time,
 ) (k8sstore.Result, error) {
-	result, err := c.writer.ApplyQueuedHealthEvents(ctx, conn, remediable(events), enqueuedAt)
+	selected, err := remediable(events)
+	if err != nil {
+		return k8sstore.Result{}, err
+	}
+
+	result, err := c.writer.ApplyQueuedHealthEvents(ctx, conn, selected, enqueuedAt)
 
 	for _, write := range result.Writes {
 		for _, reason := range write.Reasons {
@@ -158,21 +171,31 @@ func (c *Connector) apply(
 // STORE_AND_ANALYSE events must not change the cluster, and Kubernetes mode keeps no record of them. The
 // server gives this connector the events as they are before the deduplication stage. So a wrong repeat mark
 // of that stage cannot hide a fault.
-func remediable(events []*pb.HealthEvent) []*pb.HealthEvent {
+func remediable(events []*pb.HealthEvent) ([]*pb.HealthEvent, error) {
 	var selected []*pb.HealthEvent
 
 	for _, event := range events {
-		if event.GetProcessingStrategy() == pb.ProcessingStrategy_EXECUTE_REMEDIATION {
+		execute := event.GetProcessingStrategy() == pb.ProcessingStrategy_EXECUTE_REMEDIATION
+		if _, guarded := event.GetMetadata()[model.MetadataTargetNodeUID]; guarded &&
+			(!execute || (!event.GetIsHealthy() && !event.GetIsFatal() && !event.GetQuarantineOverrides().GetForce())) {
+			return nil, errGuardExcluded
+		}
+
+		if execute {
 			selected = append(selected, event)
 		}
 	}
 
-	return selected
+	return selected, nil
 }
 
 // FetchAndProcessHealthMetric is the DaemonSet loop: it writes the queued batches in order until its queue
 // is shut down and empty, or ctx ends.
 func (c *Connector) FetchAndProcessHealthMetric(ctx context.Context) {
+	stop := context.AfterFunc(ctx, c.ringBuffer.ShutDownHealthMetricQueue)
+	defer stop()
+	defer c.ringBuffer.DiscardRemaining()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -193,12 +216,17 @@ func (c *Connector) FetchAndProcessHealthMetric(ctx context.Context) {
 			batchCtx, span := tracing.StartSpanWithLinkFromSpanContext(
 				ctx, item.ParentSpanContext, "platform_connector.nodehealth.write_queued_batch")
 
-			if err := c.writeWithRetry(batchCtx, item); err != nil {
+			writeCtx, cancel := item.ProcessingContext(batchCtx)
+			err := c.writeWithRetry(writeCtx, item)
+
+			cancel()
+
+			if err != nil {
 				tracing.RecordError(span, err)
 			}
 
 			span.End()
-			c.ringBuffer.HealthMetricEleProcessingCompleted(item)
+			c.ringBuffer.Complete(item, err)
 		}
 	}
 }
@@ -216,8 +244,8 @@ func (c *Connector) writeWithRetry(ctx context.Context, item *ringbuffer.QueuedH
 
 	for retries := 0; ; retries++ {
 		result, err := c.apply(ctx, item.Connection, item.Events.GetEvents(), item.EnqueuedAt)
-		if err == nil {
-			return nil
+		if err == nil || permanentGuardError(err) {
+			return err
 		}
 
 		// A new fault that finds no room fails until a clear makes room, and the clears of the node wait behind this
@@ -248,6 +276,11 @@ func (c *Connector) writeWithRetry(ctx context.Context, item *ringbuffer.QueuedH
 
 		return fmt.Errorf("drop the batch after %d retries: %w", retries, err)
 	}
+}
+
+// Replaying the same stale or ineligible report in place cannot deliver it.
+func permanentGuardError(err error) bool {
+	return errors.Is(err, k8sstore.ErrTargetNodeUIDMismatch) || errors.Is(err, errGuardExcluded)
 }
 
 // dropMessage says why the loop drops a batch: the loop stopped first, or the retries ran out.

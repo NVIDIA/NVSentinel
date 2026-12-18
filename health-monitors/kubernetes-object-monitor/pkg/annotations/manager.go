@@ -94,7 +94,11 @@ func (m *Manager) AddMatchForUID(
 func (m *Manager) RemoveMatch(ctx context.Context, nodeName, stateKey string) error {
 	slog.Debug("Removing match state from annotation", "node", nodeName, "stateKey", stateKey)
 
-	err := m.updateAnnotation(ctx, nodeName, "", func(state PolicyMatchState) (PolicyMatchState, bool) {
+	return m.RemoveMatchForUID(ctx, nodeName, stateKey, "")
+}
+
+func (m *Manager) RemoveMatchForUID(ctx context.Context, nodeName, stateKey string, uid types.UID) error {
+	err := m.updateAnnotation(ctx, nodeName, uid, func(state PolicyMatchState) (PolicyMatchState, bool) {
 		if _, exists := state[stateKey]; !exists {
 			return state, false
 		}
@@ -103,7 +107,7 @@ func (m *Manager) RemoveMatch(ctx context.Context, nodeName, stateKey string) er
 
 		return state, true
 	})
-	if apierrors.IsNotFound(err) {
+	if apierrors.IsNotFound(err) || errors.Is(err, ErrTargetChanged) {
 		return nil
 	}
 
@@ -133,7 +137,11 @@ func (m *Manager) LoadAllMatches(ctx context.Context, reader client.Reader) (map
 
 	result := make(map[string]string, len(matches))
 	for key, nodes := range matches {
-		result[key] = nodes[len(nodes)-1]
+		for _, node := range nodes {
+			if node.PendingOn == "" {
+				result[key] = node.Name
+			}
+		}
 	}
 
 	return result, nil
@@ -141,8 +149,8 @@ func (m *Manager) LoadAllMatches(ctx context.Context, reader client.Reader) (map
 
 // LoadMatchesByResource reads the match state from each node before the cache
 // starts. Use the uncached reader. Read only node metadata, one page at a time.
-func (m *Manager) LoadMatchesByResource(ctx context.Context, reader client.Reader) (map[string][]string, error) {
-	allMatches := make(map[string][]string)
+func (m *Manager) LoadMatchesByResource(ctx context.Context, reader client.Reader) (map[string][]Match, error) {
+	allMatches := make(map[string][]Match)
 	continueToken := ""
 
 	for {
@@ -156,15 +164,8 @@ func (m *Manager) LoadMatchesByResource(ctx context.Context, reader client.Reade
 		for i := range nodeList.Items {
 			node := &nodeList.Items[i]
 
-			matches, err := parseMatches(node.Annotations[AnnotationKey])
-			if err != nil {
-				slog.Warn("Failed to load matches from node", "node", node.Name, "error", err)
-				continue
-			}
-
-			// A resource can have an outstanding match on more than one node.
-			for key, target := range matches {
-				allMatches[key] = append(allMatches[key], target)
+			if err := loadNodeMatches(node, allMatches); err != nil {
+				return nil, err
 			}
 		}
 

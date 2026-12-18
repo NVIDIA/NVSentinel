@@ -19,6 +19,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -26,6 +28,7 @@ import (
 	"golang.org/x/sync/semaphore"
 	"k8s.io/client-go/util/workqueue"
 
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/connectors"
 )
@@ -54,13 +57,39 @@ type QueuedHealthEvents struct {
 	// that were already queued when the read started.
 	EnqueuedAt time.Time
 	slot       *semaphore.Weighted
+
+	// Only UID-bound NodeHealth reports wait for an individual write receipt.
+	request    context.Context
+	completion chan error
 }
 
 func NewQueuedHealthEvents(events *protos.HealthEvents) *QueuedHealthEvents {
 	return &QueuedHealthEvents{Events: events, ParentSpanContext: trace.SpanContext{}}
 }
 
+// ProcessingContext lets cancellation stop a write or retry without releasing
+// this item's place in the ordered queue until its worker has actually returned.
+func (item *QueuedHealthEvents) ProcessingContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if item.request == nil {
+		return parent, func() {}
+	}
+
+	ctx, cancel := context.WithCancel(parent)
+	stop := context.AfterFunc(item.request, cancel)
+
+	if item.request.Err() != nil {
+		cancel()
+	}
+
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
 type RingBuffer struct {
+	waitForTargetUID     bool
+	shutdownMu           sync.Mutex
 	ringBufferIdentifier string
 	healthMetricQueue    workqueue.TypedRateLimitingInterface[*QueuedHealthEvents]
 	ctx                  context.Context
@@ -180,22 +209,70 @@ func (l Limits) Release() {
 	}
 }
 
-// ProcessBatch queues the batch and returns at once. The connector draining
-// this buffer processes it later, with its own retries; the caller's span
-// travels with the batch so that processing joins the same trace. It lets a
-// buffer stand in for its connector in the server.
+// EnableTargetUIDCompletion configures a NodeHealth queue before it starts.
+func (rb *RingBuffer) EnableTargetUIDCompletion() {
+	rb.waitForTargetUID = true
+}
+
+// ProcessBatch queues the batch with its trace context. Only UID-bound reports
+// on a NodeHealth queue require confirmation of the actual write.
 func (rb *RingBuffer) ProcessBatch(ctx context.Context, he *protos.HealthEvents) error {
 	slot, _ := ctx.Value(rb).(*semaphore.Weighted)
 
-	rb.Enqueue(&QueuedHealthEvents{
+	item := &QueuedHealthEvents{
 		EnqueuedAt:        time.Now(),
 		slot:              slot,
 		Events:            he,
 		ParentSpanContext: trace.SpanContextFromContext(ctx),
 		Connection:        connectors.Connection(ctx),
-	})
+	}
+	if rb.waitForTargetUID && slices.ContainsFunc(he.GetEvents(), hasTargetUID) {
+		return rb.enqueueAndWait(ctx, item)
+	}
+
+	rb.Enqueue(item)
 
 	return nil
+}
+
+func hasTargetUID(event *protos.HealthEvent) bool {
+	_, marked := event.GetMetadata()[model.MetadataTargetNodeUID]
+
+	return marked
+}
+
+func (rb *RingBuffer) enqueueAndWait(ctx context.Context, item *QueuedHealthEvents) error {
+	// A client without a deadline must not hold the queue indefinitely.
+	wait, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	item.request = wait
+	item.completion = make(chan error, 1)
+
+	// Add silently ignores items after shutdown. Serialize the check and Add
+	// so each reservation has exactly one owner, even as the queue stops.
+	rb.shutdownMu.Lock()
+	if rb.healthMetricQueue.ShuttingDown() {
+		rb.shutdownMu.Unlock()
+
+		if item.slot != nil {
+			item.slot.Release(1)
+		}
+
+		return errors.New("NodeHealth queue stopped")
+	}
+
+	rb.Enqueue(item)
+	rb.shutdownMu.Unlock()
+
+	select {
+	case err := <-item.completion:
+		return err
+	case <-wait.Done():
+		return wait.Err()
+	case <-rb.ctx.Done():
+		return rb.ctx.Err()
+	}
 }
 
 func (rb *RingBuffer) Dequeue() (*QueuedHealthEvents, bool) {
@@ -218,17 +295,41 @@ func (rb *RingBuffer) Dequeue() (*QueuedHealthEvents, bool) {
 }
 
 func (rb *RingBuffer) HealthMetricEleProcessingCompleted(data *QueuedHealthEvents) {
+	rb.Complete(data, nil)
+}
+
+// Complete releases the reservation and reports the terminal outcome. The
+// buffered send cannot stall the worker if the caller has already left.
+func (rb *RingBuffer) Complete(data *QueuedHealthEvents, err error) {
 	rb.healthMetricQueue.Forget(data)
 	rb.healthMetricQueue.Done(data)
 
 	if data.slot != nil {
 		data.slot.Release(1)
 	}
+
+	if data.completion != nil {
+		data.completion <- err
+	}
 }
 
 // Discard releases an unsuccessful item permanently. It does not requeue it.
 func (rb *RingBuffer) Discard(data *QueuedHealthEvents) {
-	rb.HealthMetricEleProcessingCompleted(data)
+	rb.Complete(data, context.Canceled)
+}
+
+// DiscardRemaining releases receipts and slots when the NodeHealth worker exits early.
+func (rb *RingBuffer) DiscardRemaining() {
+	rb.ShutDownHealthMetricQueue()
+
+	for {
+		data, quit := rb.healthMetricQueue.Get()
+		if quit {
+			return
+		}
+
+		rb.Discard(data)
+	}
 }
 
 func (rb *RingBuffer) AddRateLimited(data *QueuedHealthEvents) {
@@ -247,6 +348,9 @@ func (rb *RingBuffer) NumRequeues(data *QueuedHealthEvents) int {
 // It does not wait itself, because a batch the loop holds while it retries a
 // write would keep ShutDownWithDrain waiting with no bound.
 func (rb *RingBuffer) ShutDownHealthMetricQueue() {
+	rb.shutdownMu.Lock()
+	defer rb.shutdownMu.Unlock()
+
 	rb.healthMetricQueue.ShutDown()
 }
 

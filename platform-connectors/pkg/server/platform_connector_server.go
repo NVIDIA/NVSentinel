@@ -105,11 +105,13 @@ func init() {
 // roles of the binary. A batch is validated, run through the pipeline and
 // handed to the connectors, whose result is the reply. The node-local DaemonSet
 // wires a set of ring buffers, so the reply follows admission and the connectors
-// process the batch later with their own retries; the deployment platform
+// process ordinary batches later with their own retries. UID-bound reports
+// wait for the NodeHealth worker; the deployment platform
 // connector wires the connectors themselves, so the reply waits for the
 // datastore write.
 type PlatformConnectorServer struct {
 	pb.UnimplementedPlatformConnectorServer
+	pb.UnimplementedNodeHealthPublisherServer
 	Pipeline  *pipeline.Pipeline
 	Connector connectors.Connector
 	// BeforeDedup, if set, gets its own batch: each event with the changes of
@@ -155,6 +157,20 @@ func ApplyEventDefaultsAndValidate(events []*pb.HealthEvent) error {
 	}
 
 	return nil
+}
+
+// PublishNodeHealthV1 accepts only a UID-bound report. The separate RPC
+// prevents a legacy server from applying a report by node name alone.
+func (p *PlatformConnectorServer) PublishNodeHealthV1(ctx context.Context, he *pb.HealthEvents) (*empty.Empty, error) {
+	if p.BeforeDedup == nil {
+		return nil, status.Error(codes.FailedPrecondition, "NodeHealth storage is disabled")
+	}
+
+	if len(he.GetEvents()) != 1 || he.GetEvents()[0].GetMetadata()[model.MetadataTargetNodeUID] == "" {
+		return nil, status.Error(codes.InvalidArgument, "expected one event with a target Node UID")
+	}
+
+	return p.HealthEventOccurredV1(ctx, he)
 }
 
 // HealthEventOccurredV1 receives one batch of health events and answers once
@@ -229,10 +245,91 @@ func (p *PlatformConnectorServer) handle(ctx context.Context, he *pb.HealthEvent
 	return outcomeOK, nil
 }
 
-// runPipeline runs the batch through the pipeline and returns the batch for
-// BeforeDedup. Without a pipeline, that batch is he. Without BeforeDedup, the
-// pipeline copies no event and runPipeline returns nil.
+// Keep a snapshot because the pipeline changes events in place. A UID-bound
+// confirmation must reflect the requested fault or recovery on the same Node.
+type nodeHealthIntent struct {
+	index             int
+	node, uid         string
+	healthy, required bool
+}
+
+func affectsNodeHealth(event *pb.HealthEvent) bool {
+	return event.GetIsHealthy() || event.GetIsFatal() || event.GetQuarantineOverrides().GetForce()
+}
+
+func (intent nodeHealthIntent) matches(event *pb.HealthEvent) bool {
+	return event.GetNodeName() == intent.node && event.GetMetadata()[model.MetadataTargetNodeUID] == intent.uid &&
+		event.GetIsHealthy() == intent.healthy
+}
+
 func (p *PlatformConnectorServer) runPipeline(ctx context.Context, he *pb.HealthEvents) (*pb.HealthEvents, error) {
+	if p.BeforeDedup == nil {
+		return p.transform(ctx, he)
+	}
+
+	var intents []nodeHealthIntent
+
+	for i, event := range he.GetEvents() {
+		uid, guarded := event.GetMetadata()[model.MetadataTargetNodeUID]
+		if !guarded {
+			continue
+		}
+
+		if uid == "" || event.GetProcessingStrategy() != pb.ProcessingStrategy_EXECUTE_REMEDIATION {
+			return nil, errors.New("expected a target Node UID and EXECUTE_REMEDIATION")
+		}
+
+		intents = append(intents, nodeHealthIntent{
+			index: i, node: event.GetNodeName(), uid: uid,
+			healthy: event.GetIsHealthy(), required: affectsNodeHealth(event),
+		})
+	}
+
+	stored, err := p.transform(ctx, he)
+	if err != nil || len(intents) == 0 {
+		return stored, err
+	}
+
+	return checkNodeHealthIntents(intents, he, stored)
+}
+
+func checkNodeHealthIntents(intents []nodeHealthIntent, outgoing, stored *pb.HealthEvents) (*pb.HealthEvents, error) {
+	var filtered []*pb.HealthEvent
+
+	start := 0
+
+	for _, intent := range intents {
+		event, write := outgoing.Events[intent.index], stored.Events[intent.index]
+		if !intent.matches(event) || !intent.matches(write) ||
+			write.GetProcessingStrategy() != pb.ProcessingStrategy_EXECUTE_REMEDIATION {
+			return nil, errors.New("pipeline changed the target, direction or eligibility of a UID-bound report")
+		}
+
+		if affectsNodeHealth(write) {
+			continue
+		}
+
+		if intent.required || affectsNodeHealth(event) {
+			return nil, errors.New("pipeline excluded a requested NodeHealth write")
+		}
+
+		// A report that stayed informational has no NodeHealth write. Keep the
+		// original guarded Event and send an empty batch if needed so the store
+		// queue still releases its reservation. The two batches can alias.
+		filtered = append(filtered, stored.Events[start:intent.index]...)
+		start = intent.index + 1
+	}
+
+	if start == 0 {
+		return stored, nil
+	}
+
+	return &pb.HealthEvents{Version: stored.Version, Events: append(filtered, stored.Events[start:]...)}, nil
+}
+
+// transform returns a separate batch for the NodeHealth connector when the
+// pipeline has a Deduplicator. Otherwise that connector gets the same events.
+func (p *PlatformConnectorServer) transform(ctx context.Context, he *pb.HealthEvents) (*pb.HealthEvents, error) {
 	if p.Pipeline == nil {
 		if len(p.Limits) > 0 {
 			return he, ctx.Err()

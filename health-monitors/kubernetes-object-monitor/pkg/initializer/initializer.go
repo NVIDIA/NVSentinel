@@ -101,11 +101,15 @@ func InitializeAll(ctx context.Context, params Params) (*Components, error) {
 	// platform connector directly; otherwise the legacy socket dial runs, with
 	// its bounded wait for the socket file. The option hands the connection to
 	// the publisher, which closes it in Close.
-	_, pcClient, pubOpt, err := healthpub.DialFromEnvOr(func() (*grpc.ClientConn, error) {
+	conn, pcClient, pubOpt, err := healthpub.DialFromEnvOr(func() (*grpc.ClientConn, error) {
 		return dialPlatformConnectorSocket(params.PlatformConnectorSocket, params.PlatformConnectorToken)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to platform connector: %w", err)
+	}
+
+	if os.Getenv("DATASTORE_PROVIDER") == "kubernetes" {
+		pcClient = publisher.WithNodeHealth(pcClient, pb.NewNodeHealthPublisherClient(conn))
 	}
 
 	pub := publisher.New(pcClient, params.PlatformConnectorSocket, pb.ProcessingStrategy(strategyValue), pubOpt)
