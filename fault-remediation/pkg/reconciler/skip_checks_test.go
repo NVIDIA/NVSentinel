@@ -40,7 +40,8 @@ func (r *FaultRemediationReconciler) shouldSkipEvent(ctx context.Context,
 		return false, nil
 	}
 
-	return true, r.handleUnsupportedAction(ctx, healthEventWithStatus, recordID)
+	return true, r.handleUnsupportedAction(ctx, healthEventWithStatus, recordID,
+		model.GetEffectiveActionName(healthEventWithStatus.HealthEvent))
 }
 
 // trySkipEvent runs trySkipNoRemediationNeeded, then trySkipUnsupportedAction. It returns
