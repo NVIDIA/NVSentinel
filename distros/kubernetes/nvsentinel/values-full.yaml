@@ -1534,6 +1534,14 @@ gpu-health-monitor:
   # event, so they are never persisted or acted on. Useful for high-frequency,
   # non-actionable flaps (e.g. normal power-cap boost-clock behavior).
   dcgmHealthCheck:
+    # Enable passive DCGM health watches (PCIe, NVLink, Memory, InfoROM, Thermal,
+    # Power, Driver, NVSwitch, IMEX). True by default; must be a YAML boolean.
+    # Set to false to disable all passive DCGM health watches (for example while
+    # running nvhv-health-monitor DCGM checks in operator-service mode with
+    # EXECUTE_REMEDIATION) while keeping field watches and DCGM connectivity
+    # monitoring active.
+    healthWatchesEnabled: true
+
     # Enable DCGM IMEX health monitoring. Off by default because DRA can remove
     # IMEX when idle; older hostengines filter its legacy incident instead.
     imexMonitoringEnabled: false

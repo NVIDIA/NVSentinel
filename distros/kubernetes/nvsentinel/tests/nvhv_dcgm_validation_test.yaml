@@ -141,3 +141,51 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: Both gpu-health-monitor and nvhv-health-monitor .* EXECUTE_REMEDIATION
+
+  - it: allows both monitors in EXECUTE_REMEDIATION when gpu-health-monitor disables passive DCGM health watches
+    set:
+      global.gpuHealthMonitor.enabled: true
+      global.nvhvHealthMonitor.enabled: true
+      gpu-health-monitor.processingStrategy: EXECUTE_REMEDIATION
+      gpu-health-monitor.dcgmHealthCheck.healthWatchesEnabled: false
+      nvhv-health-monitor.dcgm.enabled: true
+      nvhv-health-monitor.dcgm.processingStrategy: EXECUTE_REMEDIATION
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: rejects a non-boolean gpu-health-monitor.dcgmHealthCheck.healthWatchesEnabled value
+    set:
+      global.gpuHealthMonitor.enabled: true
+      global.nvhvHealthMonitor.enabled: true
+      gpu-health-monitor.processingStrategy: EXECUTE_REMEDIATION
+      gpu-health-monitor.dcgmHealthCheck.healthWatchesEnabled: "false"
+      nvhv-health-monitor.dcgm.enabled: true
+      nvhv-health-monitor.dcgm.processingStrategy: EXECUTE_REMEDIATION
+    asserts:
+      - failedTemplate:
+          errorPattern: gpu-health-monitor\.dcgmHealthCheck\.healthWatchesEnabled must be a boolean
+
+  - it: fails when gpu-health-monitor.dcgmHealthCheck.healthWatchesEnabled is null (reuse-values default true)
+    set:
+      global.gpuHealthMonitor.enabled: true
+      global.nvhvHealthMonitor.enabled: true
+      gpu-health-monitor.processingStrategy: EXECUTE_REMEDIATION
+      gpu-health-monitor.dcgmHealthCheck.healthWatchesEnabled: null
+      nvhv-health-monitor.dcgm.enabled: true
+      nvhv-health-monitor.dcgm.processingStrategy: EXECUTE_REMEDIATION
+    asserts:
+      - failedTemplate:
+          errorPattern: Both gpu-health-monitor and nvhv-health-monitor .* EXECUTE_REMEDIATION
+
+  - it: rejects a numeric gpu-health-monitor.dcgmHealthCheck.healthWatchesEnabled value
+    set:
+      global.gpuHealthMonitor.enabled: true
+      global.nvhvHealthMonitor.enabled: true
+      gpu-health-monitor.processingStrategy: EXECUTE_REMEDIATION
+      gpu-health-monitor.dcgmHealthCheck.healthWatchesEnabled: 0
+      nvhv-health-monitor.dcgm.enabled: true
+      nvhv-health-monitor.dcgm.processingStrategy: EXECUTE_REMEDIATION
+    asserts:
+      - failedTemplate:
+          errorPattern: gpu-health-monitor\.dcgmHealthCheck\.healthWatchesEnabled must be a boolean

@@ -64,6 +64,10 @@ class DCGMWatcherConfig:
     # Name of the node that the monitor runs on. GpuUptimeLimitWatch derives the
     # stagger offset of the node from it.
     node_name: str = ""
+    # Enable passive DCGM health watches (PCIe, NVLink, Memory, InfoROM,
+    # Thermal, Power, Driver, NVSwitch, IMEX). When False, only DCGM field
+    # watches and connectivity/watchdog monitoring run.
+    health_watches_enabled: bool = True
 
 
 @dataclasses.dataclass

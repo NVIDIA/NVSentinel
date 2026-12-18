@@ -33,6 +33,15 @@
 {{- /* The platform connector treats UNSPECIFIED as EXECUTE_REMEDIATION. */}}
 {{- $actionable := list "EXECUTE_REMEDIATION" "UNSPECIFIED" }}
 {{- if and (has $gpuStrategy $actionable) (has $dcgmStrategy $actionable) }}
-{{- fail "Both gpu-health-monitor and nvhv-health-monitor (with dcgm.enabled true) resolve DCGM health checks to EXECUTE_REMEDIATION. Running both in EXECUTE_REMEDIATION causes duplicate quarantine and remediation under separate check names. Set one monitor's DCGM processingStrategy to STORE_ONLY or disable one monitor." }}
+{{- $gpuHc := $gpu.dcgmHealthCheck | default dict }}
+{{- $gpuWatchesEnabled := index $gpuHc "healthWatchesEnabled" }}
+{{- if kindIs "invalid" $gpuWatchesEnabled }}
+{{- $gpuWatchesEnabled = true }}
+{{- else }}
+{{- $gpuWatchesEnabled = include "nvsentinel.strictBool" (list "gpu-health-monitor.dcgmHealthCheck.healthWatchesEnabled" $gpuWatchesEnabled "bypass the DCGM remediation check") }}
+{{- end }}
+{{- if $gpuWatchesEnabled }}
+{{- fail "Both gpu-health-monitor and nvhv-health-monitor (with dcgm.enabled true) resolve DCGM health checks to EXECUTE_REMEDIATION. Running both in EXECUTE_REMEDIATION causes duplicate quarantine and remediation under separate check names. Set gpu-health-monitor.dcgmHealthCheck.healthWatchesEnabled to false, set one monitor's DCGM processingStrategy to STORE_ONLY, or disable one monitor." }}
+{{- end }}
 {{- end }}
 {{- end }}
