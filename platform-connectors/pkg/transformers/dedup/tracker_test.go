@@ -153,6 +153,46 @@ func TestKey(t *testing.T) {
 			equal: true,
 		},
 		{
+			name: "includes escalation ladder",
+			left: &pb.HealthEvent{
+				NodeName:          "node-a",
+				CheckName:         "SysLogsXIDError",
+				ErrorCode:         []string{"154"},
+				RecommendedAction: pb.RecommendedAction_USE_ESCALATION_LADDER,
+				EscalationActions: []string{"COMPONENT_RESET", "RESTART_BM"},
+				EntitiesImpacted:  []*pb.Entity{{EntityType: "gpu", EntityValue: "GPU-1"}},
+			},
+			right: &pb.HealthEvent{
+				NodeName:          "node-a",
+				CheckName:         "SysLogsXIDError",
+				ErrorCode:         []string{"154"},
+				RecommendedAction: pb.RecommendedAction_USE_ESCALATION_LADDER,
+				EscalationActions: []string{"RESTART_BM", "COMPONENT_RESET"},
+				EntitiesImpacted:  []*pb.Entity{{EntityType: "gpu", EntityValue: "GPU-1"}},
+			},
+			equal: false,
+		},
+		{
+			name: "matches repeated escalation ladder",
+			left: &pb.HealthEvent{
+				NodeName:          "node-a",
+				CheckName:         "SysLogsXIDError",
+				ErrorCode:         []string{"154"},
+				RecommendedAction: pb.RecommendedAction_USE_ESCALATION_LADDER,
+				EscalationActions: []string{"COMPONENT_RESET", "RESTART_BM"},
+				EntitiesImpacted:  []*pb.Entity{{EntityType: "gpu", EntityValue: "GPU-1"}},
+			},
+			right: &pb.HealthEvent{
+				NodeName:          "node-a",
+				CheckName:         "SysLogsXIDError",
+				ErrorCode:         []string{"154"},
+				RecommendedAction: pb.RecommendedAction_USE_ESCALATION_LADDER,
+				EscalationActions: []string{"COMPONENT_RESET", "RESTART_BM"},
+				EntitiesImpacted:  []*pb.Entity{{EntityType: "gpu", EntityValue: "GPU-1"}},
+			},
+			equal: true,
+		},
+		{
 			name: "includes processing strategy",
 			left: &pb.HealthEvent{
 				NodeName:           "node-a",

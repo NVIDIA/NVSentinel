@@ -24,6 +24,7 @@ import (
 	"log/slog"
 	"strconv"
 
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/ringbuffer"
 )
@@ -88,7 +89,7 @@ func recordEvent(event *protos.HealthEvent) {
 		event.GetNodeName(),
 		event.GetAgent(),
 		event.GetCheckName(),
-		event.GetRecommendedAction().String(),
+		model.GetEffectiveAction(event).String(),
 		strconv.FormatBool(event.GetIsFatal()),
 		strconv.FormatBool(event.GetIsHealthy()),
 	).Inc()

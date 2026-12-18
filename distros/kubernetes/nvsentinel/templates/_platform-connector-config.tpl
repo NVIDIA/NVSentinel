@@ -123,6 +123,13 @@ overrides.toml: |
     {{- if hasKey .override "customRecommendedAction" -}}
       {{- $pairs = append $pairs (printf "customRecommendedAction = %q" .override.customRecommendedAction) -}}
     {{- end -}}
+    {{- if hasKey .override "escalationActions" -}}
+      {{- $actions := list -}}
+      {{- range .override.escalationActions -}}
+        {{- $actions = append $actions (printf "%q" .) -}}
+      {{- end -}}
+      {{- $pairs = append $pairs (printf "escalationActions = [%s]" ($actions | join ", ")) -}}
+    {{- end -}}
     {{- $pairs | join ", " -}}
   }
   {{- end }}

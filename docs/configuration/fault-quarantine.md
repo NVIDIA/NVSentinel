@@ -363,6 +363,8 @@ Specifies the object type to evaluate in the CEL expression. Valid values: `Heal
 
 CEL (Common Expression Language) expression that evaluates to true or false. For `HealthEvent` kind, access fields through the `event` variable. For `Node` kind, access `node.metadata` and `node.spec`. Fault-quarantine does not cache `node.status`, and the expression cannot read it.
 
+`event.recommendedAction` is a number, for example `24` for `RESTART_BM`. For a health event with an escalation ladder, it is the first tier, so `event.recommendedAction in [15, 24]` also matches a ladder that starts with `RESTART_BM`. `event.escalationActions` holds the whole ladder by name, and it is an empty list for a health event without a ladder.
+
 #### cordon
 
 Specifies whether to mark the node as unschedulable when the rule matches. A later health event that matches this rule set on a node that is already quarantined also cordons the node. If someone else already cordoned the node, fault-quarantine records the cordon as pre-existing. Thus, it does not uncordon the node when the session ends.

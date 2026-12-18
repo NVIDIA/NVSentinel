@@ -70,6 +70,7 @@ func TestHealthEvent_EachProtoField_HasAPlaceInNodeHealth(t *testing.T) {
 		"processingStrategy":           rebuiltField, // always EXECUTE_REMEDIATION: other events never change the object
 		"id":                           rebuiltField, // the UID of the object, a dash and the seq of the fault
 		"customRecommendedAction":      storedField,  // fault
+		"escalationActions":            storedField,  // fault
 	}
 
 	paths := fieldPaths((&protos.HealthEvent{}).ProtoReflect().Descriptor(), "")
