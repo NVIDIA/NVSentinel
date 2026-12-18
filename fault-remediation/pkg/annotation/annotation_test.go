@@ -141,7 +141,7 @@ func TestUpdateRemediationState(t *testing.T) {
 	annotationManager := NodeAnnotationManager{
 		client: client,
 	}
-	err := annotationManager.UpdateRemediationState(context.TODO(), nodeName, group, crName, actionName)
+	err := annotationManager.UpdateRemediationState(context.TODO(), nodeName, group, crName, actionName, nil)
 	assert.NoError(t, err)
 
 	state, _, err := annotationManager.GetRemediationState(context.TODO(), nodeName)
@@ -273,9 +273,9 @@ func TestConcurrentUpdateAndRemoveGroupsFromState(t *testing.T) {
 	const iterations = 100
 	for i := range iterations {
 		// Reset state each iteration
-		err := annotationManager.UpdateRemediationState(context.TODO(), nodeName, "existing-group-1", "old-cr-1", "RESTART_BM")
+		err := annotationManager.UpdateRemediationState(context.TODO(), nodeName, "existing-group-1", "old-cr-1", "RESTART_BM", nil)
 		require.NoError(t, err)
-		err = annotationManager.UpdateRemediationState(context.TODO(), nodeName, "existing-group-2", "old-cr-2", "COMPONENT_RESET")
+		err = annotationManager.UpdateRemediationState(context.TODO(), nodeName, "existing-group-2", "old-cr-2", "COMPONENT_RESET", nil)
 		require.NoError(t, err)
 
 		var wg sync.WaitGroup
@@ -288,7 +288,7 @@ func TestConcurrentUpdateAndRemoveGroupsFromState(t *testing.T) {
 
 		go func() {
 			defer wg.Done()
-			_ = annotationManager.UpdateRemediationState(context.TODO(), nodeName, "new-group", "new-cr", "COMPONENT_RESET")
+			_ = annotationManager.UpdateRemediationState(context.TODO(), nodeName, "new-group", "new-cr", "COMPONENT_RESET", nil)
 		}()
 
 		wg.Wait()
@@ -309,4 +309,51 @@ func TestConcurrentUpdateAndRemoveGroupsFromState(t *testing.T) {
 		// Cleanup for next iteration
 		_ = annotationManager.RemoveGroupsFromState(context.TODO(), nodeName, []string{"existing-group-1", "existing-group-2", "new-group"})
 	}
+}
+
+func TestEscalationState_RecordsEachTierAndClears(t *testing.T) {
+	ctx := context.Background()
+	nodeName := "test-node"
+	ladder := []string{"COMPONENT_RESET", "RESTART_BM", "CONTACT_SUPPORT"}
+
+	m := newAttemptCountTestManager(t, nodeName)
+
+	first := EscalationTier{Key: "fault", Ladder: ladder, Tier: 1}
+	require.NoError(t, m.UpdateRemediationState(ctx, nodeName, "reset", "cr-1", "COMPONENT_RESET", &first))
+
+	second := EscalationTier{Key: "fault", Ladder: []string{"another ladder"}, Tier: 2}
+	require.NoError(t, m.UpdateRemediationState(ctx, nodeName, "restart", "cr-2", "RESTART_BM", &second))
+
+	state, _, err := m.GetRemediationState(ctx, nodeName)
+	require.NoError(t, err)
+
+	current := state.Escalations["fault"]
+	assert.Equal(t, ladder, current.Ladder, "a later tier must keep the ladder of the first tier")
+	assert.Equal(t, 2, current.Tier)
+	assert.Equal(t, []string{"cr-1", "cr-2"}, current.Requests)
+	assert.Equal(t, "RESTART_BM", current.Action())
+	assert.Equal(t, "restart", current.Group, "the CR of the current tier must be read with the group it was created for")
+
+	// Ending the session of the groups keeps the escalation, so the annotation must stay.
+	require.NoError(t, m.RemoveGroupsFromState(ctx, nodeName, []string{"reset", "restart"}))
+
+	require.NoError(t, m.RecordEscalationTier(ctx, nodeName, EscalationTier{Key: "fault", Ladder: ladder, Tier: 3}, "", ""))
+
+	state, _, err = m.GetRemediationState(ctx, nodeName)
+	require.NoError(t, err)
+	assert.Equal(t, 3, state.Escalations["fault"].Tier)
+	assert.Empty(t, state.Escalations["fault"].Request(), "a CONTACT_SUPPORT tier has no CR")
+	assert.Empty(t, state.Escalations["fault"].Group)
+
+	require.NoError(t, m.EndEscalation(ctx, nodeName, "fault"))
+
+	state, _, err = m.GetRemediationState(ctx, nodeName)
+	require.NoError(t, err)
+	assert.True(t, state.Escalations["fault"].Ended)
+
+	require.NoError(t, m.ClearEscalation(ctx, nodeName, "fault"))
+
+	_, node, err := m.GetRemediationState(ctx, nodeName)
+	require.NoError(t, err)
+	assert.NotContains(t, node.Annotations, AnnotationKey, "a state that holds nothing must remove the annotation")
 }
