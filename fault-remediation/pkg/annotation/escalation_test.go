@@ -56,6 +56,12 @@ func TestEscalationState_RecordsEachTierAndClears(t *testing.T) {
 	assert.Empty(t, state.Escalations["fault"].Request(), "a CONTACT_SUPPORT tier has no CR")
 	assert.Empty(t, state.Escalations["fault"].Group)
 
+	require.NoError(t, m.EndEscalation(ctx, nodeName, "fault"))
+
+	state, _, err = m.GetRemediationState(ctx, nodeName)
+	require.NoError(t, err)
+	assert.True(t, state.Escalations["fault"].Ended)
+
 	require.NoError(t, m.ClearEscalation(ctx, nodeName, "fault"))
 
 	_, node, err := m.GetRemediationState(ctx, nodeName)

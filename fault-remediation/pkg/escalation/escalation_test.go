@@ -66,6 +66,9 @@ func TestClears(t *testing.T) {
 		{name: "no code", healthy: gpuFault(nil, gpu0), want: true},
 		{name: "another code", healthy: gpuFault([]string{"48"}, gpu0), want: false},
 		{name: "another entity", healthy: gpuFault(nil, gpu1), want: false},
+		{name: "no entity", healthy: gpuFault(nil), want: true},
+		{name: "no entity of another check", healthy: &protos.HealthEvent{ComponentClass: "GPU", CheckName: "Other"},
+			want: false},
 	}
 
 	for _, tt := range tests {

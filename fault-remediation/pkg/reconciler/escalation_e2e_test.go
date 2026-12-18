@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
@@ -78,9 +79,17 @@ func newEscalationReconciler(t *testing.T, enabled bool, maxAttempts int) *Fault
 func prepareLadderNode(ctx context.Context, t *testing.T, r *FaultRemediationReconciler, nodeName string) {
 	t.Helper()
 
-	quarantined := fqannotation.NewHealthEventsAnnotationMap()
-	quarantined.AddOrUpdateEvent(&protos.HealthEvent{Agent: ladderAgent, ComponentClass: ladderClass,
+	prepareLadderNodeFor(ctx, t, r, &protos.HealthEvent{Agent: ladderAgent, ComponentClass: ladderClass,
 		CheckName: ladderCheck, NodeName: nodeName, IsFatal: true})
+}
+
+// prepareLadderNodeFor creates the node of the event, which fault-quarantine quarantined for the event.
+func prepareLadderNodeFor(ctx context.Context, t *testing.T, r *FaultRemediationReconciler, he *protos.HealthEvent) {
+	t.Helper()
+
+	nodeName := he.GetNodeName()
+	quarantined := fqannotation.NewHealthEventsAnnotationMap()
+	quarantined.AddOrUpdateEvent(he)
 
 	value, err := json.Marshal(quarantined)
 	require.NoError(t, err)
@@ -101,6 +110,14 @@ func reconcileFaultEvent(ctx context.Context, t *testing.T, r *FaultRemediationR
 	ladder []string, storedAt time.Time, healthy bool) {
 	t.Helper()
 
+	reconcileCheckEvent(ctx, t, r, nodeName, eventID, ladderCheck, ladder, storedAt, healthy)
+}
+
+// reconcileCheckEvent is reconcileFaultEvent for an event of the check.
+func reconcileCheckEvent(ctx context.Context, t *testing.T, r *FaultRemediationReconciler, nodeName, eventID,
+	check string, ladder []string, storedAt time.Time, healthy bool) {
+	t.Helper()
+
 	action := protos.RecommendedAction_RESTART_VM
 	if ladder != nil {
 		action = protos.RecommendedAction_USE_ESCALATION_LADDER
@@ -108,7 +125,7 @@ func reconcileFaultEvent(ctx context.Context, t *testing.T, r *FaultRemediationR
 
 	event := createQuarantineEventCreatedAt(eventID, nodeName, action, storedAt)
 	he := event["fullDocument"].(map[string]any)["healthevent"].(map[string]any)
-	he["agent"], he["componentclass"], he["checkname"] = ladderAgent, ladderClass, ladderCheck
+	he["agent"], he["componentclass"], he["checkname"] = ladderAgent, ladderClass, check
 	he["isfatal"], he["ishealthy"] = !healthy, healthy
 
 	if ladder != nil {
@@ -294,4 +311,103 @@ func TestEscalation_WithoutEscalation_RepeatsTheAction(t *testing.T) {
 				"the fault must repeat the first action of its ladder")
 		})
 	}
+}
+
+// setRemediationAnnotation writes the remediation state annotation of the node back to value. It stands in for a
+// write of the annotation that failed.
+func setRemediationAnnotation(ctx context.Context, t *testing.T, nodeName, value string) {
+	t.Helper()
+
+	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		node, err := testClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+
+		node.Annotations[annotation.AnnotationKey] = value
+		_, err = testClient.CoreV1().Nodes().Update(ctx, node, metav1.UpdateOptions{})
+
+		return err
+	})
+	require.NoError(t, err)
+}
+
+// TestEscalation_LostRecordOfATier_DoesNotCreateASecondCR shows that when the record of a tier on the node is lost
+// after its CR was created, the next health event of the fault finds that CR and does not create another.
+func TestEscalation_LostRecordOfATier_DoesNotCreateASecondCR(t *testing.T) {
+	ctx, cancel := context.WithTimeout(testContext, 60*time.Second)
+	defer cancel()
+
+	r := newEscalationReconciler(t, true, 0)
+	nodeName := "test-node-escalation-lost-record"
+	prepareLadderNode(ctx, t, r, nodeName)
+
+	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-lost-1", testLadder, time.Now(), false)
+
+	first, ok := escalationState(ctx, t, r, nodeName)
+	require.True(t, ok)
+	updateRebootNodeStatus(ctx, t, first.Request(), "Failed")
+
+	node, err := testClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	require.NoError(t, err)
+
+	beforeSecondTier := node.Annotations[annotation.AnnotationKey]
+
+	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-lost-2", testLadder, time.Now(), false)
+
+	second, _ := escalationState(ctx, t, r, nodeName)
+	require.Equal(t, 2, second.Tier)
+
+	setRemediationAnnotation(ctx, t, nodeName, beforeSecondTier)
+
+	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-lost-3", testLadder, time.Now(), false)
+
+	assert.Len(t, rebootNodesOf(ctx, t, nodeName), 2, "the second tier must keep one CR")
+
+	again, _ := escalationState(ctx, t, r, nodeName)
+	assert.Equal(t, 2, again.Tier)
+	assert.Equal(t, second.Request(), again.Request(), "the record must name the CR that the second tier created")
+}
+
+// TestEscalation_EndedLadder_StaysFailedWhenAnotherFaultRecovers shows that the recovery of another fault on the node
+// keeps the label remediation-failed of a fault whose ladder ended, although its first health event was remediated.
+func TestEscalation_EndedLadder_StaysFailedWhenAnotherFaultRecovers(t *testing.T) {
+	ctx, cancel := context.WithTimeout(testContext, 60*time.Second)
+	defer cancel()
+
+	r := newEscalationReconciler(t, true, 0)
+	nodeName := "test-node-escalation-ended"
+	firstEventID := "ladder-ended-1"
+
+	prepareLadderNodeFor(ctx, t, r, &protos.HealthEvent{Id: firstEventID, Agent: ladderAgent,
+		ComponentClass: ladderClass, CheckName: ladderCheck, NodeName: nodeName, IsFatal: true,
+		RecommendedAction: protos.RecommendedAction_USE_ESCALATION_LADDER, EscalationActions: testLadder})
+
+	reconcileFaultEvent(ctx, t, r, nodeName, firstEventID, testLadder, time.Now(), false)
+
+	for i, tier := range []int{1, 2} {
+		current, ok := escalationState(ctx, t, r, nodeName)
+		require.True(t, ok)
+		require.Equal(t, tier, current.Tier)
+		updateRebootNodeStatus(ctx, t, current.Request(), "Failed")
+		reconcileFaultEvent(ctx, t, r, nodeName, firstEventID+"-again-"+string(rune('a'+i)), testLadder, time.Now(),
+			false)
+	}
+
+	require.Equal(t, string(statemanager.RemediationFailedLabelValue), nodeStateLabel(ctx, t, nodeName))
+
+	// The store holds the first health event of the fault as remediated: its first tier created a CR.
+	remediated := true
+	r.healthEventStore.(*MockHealthEventStore).FindHealthEventsByQueryFn = func(context.Context,
+		datastore.QueryBuilder) ([]datastore.HealthEventWithStatus, error) {
+		return []datastore.HealthEventWithStatus{{HealthEventStatus: datastore.HealthEventStatus{
+			FaultRemediated:     &remediated,
+			RemediationDecision: &datastore.RemediationDecision{Action: testLadder[0]},
+		}}}, nil
+	}
+
+	reconcileCheckEvent(ctx, t, r, nodeName, "other-fault-recovered", "OtherCheck", nil, time.Now(), true)
+
+	assert.Equal(t, string(statemanager.RemediationFailedLabelValue), nodeStateLabel(ctx, t, nodeName),
+		"the ended ladder must keep the node remediation-failed")
 }

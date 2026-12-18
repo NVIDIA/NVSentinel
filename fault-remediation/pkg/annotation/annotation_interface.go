@@ -32,6 +32,7 @@ type NodeAnnotationManagerInterface interface {
 	UpdateRemediationState(ctx context.Context, nodeName string, group string, crName string, actionName string,
 		tier *EscalationTier) error
 	RecordEscalationTier(ctx context.Context, nodeName string, tier EscalationTier, crName string) error
+	EndEscalation(ctx context.Context, nodeName string, key string) error
 	ClearEscalation(ctx context.Context, nodeName string, key string) error
 	RecordRemediationAttempt(ctx context.Context, nodeName string, group string) (int, error)
 	ClearRemediationState(ctx context.Context, nodeName string) error
@@ -80,6 +81,10 @@ type EscalationState struct {
 	// Group is the equivalence group of the CR of the current tier. The CR is read with this group, not with a group
 	// computed again from a later event, which can list the entities of the fault in another order.
 	Group string `json:"group,omitempty"`
+
+	// Ended is true when the ladder ended: its last tier failed, or it reached CONTACT_SUPPORT. The fault then stays
+	// remediation-failed until a healthy event clears it.
+	Ended bool `json:"ended,omitempty"`
 }
 
 // Action returns the action of the current tier.
@@ -106,6 +111,11 @@ type EscalationTier struct {
 
 	// Tier is the tier, from 1.
 	Tier int
+
+	// Follows is the maintenance CR of the tier before this request, or of the same tier when the tier runs again. It
+	// is empty for the first request of the first tier. The CR of the request is named after it, so every health event
+	// that reaches the same step of the ladder gives the CR the same name.
+	Follows string
 }
 
 // Action returns the action of the tier.

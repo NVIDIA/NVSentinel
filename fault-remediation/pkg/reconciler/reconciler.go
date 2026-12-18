@@ -49,6 +49,7 @@ import (
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/common"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/config"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/crstatus"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/escalation"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/events"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/metrics"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/remediation"
@@ -894,6 +895,10 @@ func (r *FaultRemediationReconciler) activeEventForcesRemediationFailed(
 		return false, nil
 	}
 
+	if ladderEnded(remediationState, activeEvent) {
+		return true, nil
+	}
+
 	groupConfig, supported := r.partialRecoveryGroupConfig(activeEvent,
 		events.SelectedAction(activeEvent, recordedAction(status)))
 	if !supported {
@@ -920,6 +925,12 @@ func (r *FaultRemediationReconciler) activeEventForcesRemediationFailed(
 	}
 
 	return false, nil
+}
+
+// ladderEnded reports whether the escalation ladder of the fault of the event ended, so the fault stays
+// remediation-failed although its first health event was remediated.
+func ladderEnded(remediationState *annotation.RemediationStateAnnotation, he *protos.HealthEvent) bool {
+	return remediationState != nil && remediationState.Escalations[escalation.Key(he)].Ended
 }
 
 // recordedAction returns the action of the recorded remediation decision of the event, or "" for none.

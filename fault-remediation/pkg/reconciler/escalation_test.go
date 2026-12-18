@@ -17,13 +17,19 @@ package reconciler
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/nvidia/nvsentinel/commons/pkg/managed"
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/annotation"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/config"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/crstatus"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/events"
+	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
 
 func TestTryClearEscalation_DeletedNode_LeavesTheEventToTheRecoveryHandler(t *testing.T) {
@@ -39,4 +45,61 @@ func TestTryClearEscalation_DeletedNode_LeavesTheEventToTheRecoveryHandler(t *te
 	result, err := r.tryClearEscalation(context.Background(), doc)
 	require.NoError(t, err)
 	assert.True(t, result.IsZero())
+}
+
+// TestTierFailed_SucceededTier_HandoffIsNotJudged shows that after an ExternalRemediationRequest tier succeeded, a
+// later health event of the fault does not count as a failed tier, while it does after an automated tier.
+func TestTierFailed_SucceededTier_HandoffIsNotJudged(t *testing.T) {
+	tests := []struct {
+		name       string
+		action     string
+		wantFailed bool
+	}{
+		{name: "external request", action: "EXTERNAL", wantFailed: false},
+		{name: "automated repair", action: "RESTART_BM", wantFailed: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			const crName = "tier-2-cr"
+
+			r := NewFaultRemediationReconciler(nil, nil, nil, ReconcilerConfig{RemediationClient: &MockK8sClient{
+				configOverride: &config.TomlConfig{
+					Escalation: config.Escalation{Enabled: true},
+					RemediationActions: map[string]config.MaintenanceResource{
+						"RESTART_VM": {EquivalenceGroup: "restart"},
+						"RESTART_BM": {EquivalenceGroup: "restart"},
+						"EXTERNAL": {EquivalenceGroup: "restart", ApiGroup: managed.ExtRRApiGroup,
+							Kind: managed.ExtRRKind},
+					},
+				},
+				mockStatusChecker: &mockStatusChecker{
+					stateByCR:  map[string]crstatus.CRState{crName: crstatus.CRStateSucceeded},
+					finishedAt: map[string]time.Time{crName: time.Now().Add(-time.Hour)},
+				},
+			}}, false)
+
+			store := &MockHealthEventStore{
+				UpdateHealthEventStatusFn: func(context.Context, string, datastore.HealthEventStatus) error { return nil },
+			}
+			e := ladderEvent{
+				doc: &events.HealthEventDoc{HealthEventWithStatus: model.HealthEventWithStatus{
+					CreatedAt:   time.Now(),
+					HealthEvent: &protos.HealthEvent{NodeName: "node-a"},
+				}},
+				eventWithToken: datastore.EventWithToken{
+					Event:       testRawHealthEvent("event-id", "node-a", protos.RecommendedAction_USE_ESCALATION_LADDER),
+					ResumeToken: []byte("token"),
+				},
+				watcher:        NewMockChangeStreamWatcher(),
+				store:          store,
+			}
+			current := annotation.EscalationState{Ladder: []string{"RESTART_VM", tt.action}, Tier: 2,
+				Requests: []string{"tier-1-cr", crName}}
+
+			failed, _, err, _ := r.tierFailed(context.Background(), e, current)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantFailed, failed)
+		})
+	}
 }

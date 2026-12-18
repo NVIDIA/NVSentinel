@@ -321,7 +321,7 @@ When `escalation.enabled` is `false`, fault-remediation runs the first action of
 When it is `true`, fault-remediation does not repeat an action that did not fix a fault. It runs the next tier in these cases:
 
 - The maintenance CR of the current tier failed, or the CR was deleted.
-- The CR succeeded, and the datastore stored an unhealthy health event for the same fault more than 30 seconds after the complete condition of the CR changed. A health event that the datastore stored during the repair does not count.
+- The CR succeeded, and the datastore stored an unhealthy health event for the same fault more than 30 seconds after the complete condition of the CR changed. A health event that the datastore stored during the repair does not count. This case does not apply after a handoff tier.
 
 Two health events are for the same fault when they have the same component class, check, entities and error codes.
 
@@ -332,13 +332,13 @@ fault-remediation reads the ladder once, from the health event that starts the f
 - A tier that repairs a kind of device that the fault has no entity of, for example a NIC tier for a GPU fault.
 - Each tier after a handoff tier.
 
-A handoff tier is the last tier of a ladder. `CONTACT_SUPPORT` gives the node to the operator. An action that creates an ExternalRemediationRequest gives the node to an external system. When a ladder ends at `CONTACT_SUPPORT`, or its last tier fails, fault-remediation sets the node state label to `remediation-failed`. The node stays cordoned.
+A handoff tier is the last tier of a ladder. `CONTACT_SUPPORT` gives the node to the operator. An action that creates an ExternalRemediationRequest gives the node to an external system. When a ladder ends at `CONTACT_SUPPORT`, or its last tier fails, fault-remediation sets the node state label to `remediation-failed`. The node stays cordoned. The label stays `remediation-failed` when another fault on the node recovers.
 
 `maxRemediationAttempts` counts only the first tier.
 
 Each tier runs on the drain of the fault. If node-drainer drained only the device of the fault and the next tier repairs the full node, fault-remediation runs the current tier again. It then increments `fault_remediation_escalations_held_total` with the reason `narrow_drain`.
 
-When the health monitor reports the fault healthy, fault-remediation clears the ladder of the fault after the CR of the current tier finishes. When the node returns to service, fault-remediation clears the ladders of all faults. It keeps the ladders in the `latestFaultRemediationState` annotation of the node.
+When the health monitor reports the fault healthy, fault-remediation clears the ladder of the fault after the CR of the current tier finishes. A healthy health event without an error code clears the fault for every error code. A healthy health event without entities clears the fault for every entity of the check. When the node returns to service, fault-remediation clears the ladders of all faults. It keeps the ladders in the `latestFaultRemediationState` annotation of the node.
 
 Only database mode escalates. In [Kubernetes mode](./kubernetes-mode.md), fault-remediation runs the first tier of each ladder.
 

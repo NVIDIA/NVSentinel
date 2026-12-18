@@ -521,6 +521,26 @@ func (m *NodeAnnotationManager) RecordEscalationTier(ctx context.Context, nodeNa
 	return nil
 }
 
+// EndEscalation records that the ladder of the fault with the key ended.
+func (m *NodeAnnotationManager) EndEscalation(ctx context.Context, nodeName string, key string) error {
+	err := m.updateState(ctx, nodeName, func(state *RemediationStateAnnotation) bool {
+		escalation, ok := state.Escalations[key]
+		if !ok || escalation.Ended {
+			return false
+		}
+
+		escalation.Ended = true
+		state.Escalations[key] = escalation
+
+		return true
+	})
+	if err != nil {
+		return fmt.Errorf("failed to end an escalation of node %s: %w", nodeName, err)
+	}
+
+	return nil
+}
+
 // ClearEscalation removes the escalation of the fault with the key.
 func (m *NodeAnnotationManager) ClearEscalation(ctx context.Context, nodeName string, key string) error {
 	err := m.updateState(ctx, nodeName, func(state *RemediationStateAnnotation) bool {

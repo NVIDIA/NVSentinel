@@ -307,6 +307,10 @@ func (m *MockNodeAnnotationManager) RecordEscalationTier(context.Context, string
 	return nil
 }
 
+func (m *MockNodeAnnotationManager) EndEscalation(context.Context, string, string) error {
+	return nil
+}
+
 func (m *MockNodeAnnotationManager) ClearEscalation(context.Context, string, string) error {
 	return nil
 }

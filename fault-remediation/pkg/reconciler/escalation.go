@@ -147,6 +147,12 @@ func (r *FaultRemediationReconciler) continueLadder(ctx context.Context, e ladde
 		return res, err, true
 	}
 
+	if current.Ended {
+		res, err := r.endLadder(ctx, e, key, metrics.EscalationHeldLastTier)
+
+		return res, err, true
+	}
+
 	failed, res, err, done := r.tierFailed(ctx, e, current)
 	if done || !failed {
 		return res, err, done
@@ -158,7 +164,7 @@ func (r *FaultRemediationReconciler) continueLadder(ctx context.Context, e ladde
 		return res, err, true
 	}
 
-	next := annotation.EscalationTier{Key: key, Ladder: current.Ladder, Tier: current.Tier + 1}
+	next := annotation.EscalationTier{Key: key, Ladder: current.Ladder, Tier: current.Tier + 1, Follows: current.Request()}
 
 	if next.Action() == protos.RecommendedAction_CONTACT_SUPPORT.String() {
 		if err := r.annotationManager.RecordEscalationTier(ctx, nodeName, next, ""); err != nil {
@@ -179,7 +185,8 @@ func (r *FaultRemediationReconciler) continueLadder(ctx context.Context, e ladde
 		metrics.EscalationsHeld.WithLabelValues(metrics.EscalationHeldNarrowDrain).Inc()
 
 		e.doc.Action = current.Action()
-		e.doc.Escalation = &annotation.EscalationTier{Key: key, Ladder: current.Ladder, Tier: current.Tier}
+		e.doc.Escalation = &annotation.EscalationTier{Key: key, Ladder: current.Ladder, Tier: current.Tier,
+			Follows: current.Request()}
 
 		return ctrl.Result{}, nil, false
 	}
@@ -196,7 +203,8 @@ func (r *FaultRemediationReconciler) continueLadder(ctx context.Context, e ladde
 
 // tierFailed reports whether the current tier of the fault failed: its CR failed or is gone, or the CR succeeded and
 // the event was stored after the CR finished. It returns (false, result, err, true) when it finishes the event: the CR
-// is still running, or it succeeded and the event was stored during the repair.
+// is still running, or it succeeded and the event was stored during the repair. After a handoff tier that succeeded,
+// the external system owns the node, so each later event is finished the same way.
 func (r *FaultRemediationReconciler) tierFailed(ctx context.Context, e ladderEvent,
 	current annotation.EscalationState) (bool, ctrl.Result, error, bool) {
 	nodeName := e.doc.HealthEvent.GetNodeName()
@@ -216,7 +224,8 @@ func (r *FaultRemediationReconciler) tierFailed(ctx context.Context, e ladderEve
 
 		return false, res, err, true
 	case crstatus.CRStateSucceeded:
-		if !cameBack(e.doc.CreatedAt, finishedAt) {
+		handoff := escalation.IsHandoff(current.Action(), r.Config.RemediationClient.GetConfig().RemediationActions)
+		if handoff || !cameBack(e.doc.CreatedAt, finishedAt) {
 			res, err := r.handleExistingCRSkip(ctx, e.eventWithToken, e.watcher, e.store, nodeName, request, true)
 
 			return false, res, err, true
@@ -250,12 +259,17 @@ func (r *FaultRemediationReconciler) drainCoversTier(doc *events.HealthEventDoc,
 	return drainCoversAction(doc.HealthEventStatus.GetDrainDecision(), groupConfig)
 }
 
-// endLadder labels the node remediation-failed and closes the event without remediation: the ladder of the fault
-// ended, and the node stays with the operator. The label is written again on each event, because fault-quarantine and
-// node-drainer write the label again as new events arrive.
+// endLadder records that the ladder of the fault ended, labels the node remediation-failed and closes the event
+// without remediation: the node stays with the operator. The record keeps the label remediation-failed when the label
+// is computed again after another fault recovers. The label is written again on each event, because fault-quarantine
+// and node-drainer write the label again as new events arrive.
 func (r *FaultRemediationReconciler) endLadder(ctx context.Context, e ladderEvent, key,
 	reason string) (ctrl.Result, error) {
 	nodeName := e.doc.HealthEvent.GetNodeName()
+
+	if err := r.annotationManager.EndEscalation(ctx, nodeName, key); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	slog.WarnContext(ctx, "The escalation ladder of the fault ended, leaving the node to the operator",
 		"node", nodeName, "fault", key, "reason", reason)

@@ -78,7 +78,8 @@ func keyParts(he *protos.HealthEvent) []any {
 
 // Clears reports whether the healthy event clears the fault with the key: it has the same component class, check and
 // entities, and the same error codes or none. A healthy event often has no error code, and then clears the fault for
-// every code, as it clears the entry of fault-quarantine.
+// every code. A healthy event with no entities clears the fault for every entity of the check. fault-quarantine
+// clears its entries in the same way.
 func Clears(key string, healthy *protos.HealthEvent) bool {
 	if Key(healthy) == key {
 		return true
@@ -93,11 +94,16 @@ func Clears(key string, healthy *protos.HealthEvent) bool {
 		return false
 	}
 
-	// Marshalling strings and slices of strings does not fail.
-	withoutCodes, _ := json.Marshal(keyParts(healthy)[:3])
-	storedWithoutCodes, _ := json.Marshal(stored[:3])
+	compared := 3
+	if len(healthy.GetEntitiesImpacted()) == 0 {
+		compared = 2
+	}
 
-	return string(withoutCodes) == string(storedWithoutCodes)
+	// Marshalling strings and slices of strings does not fail.
+	healthyParts, _ := json.Marshal(keyParts(healthy)[:compared])
+	storedParts, _ := json.Marshal(stored[:compared])
+
+	return string(healthyParts) == string(storedParts)
 }
 
 // Drop is a tier that Filter dropped.
