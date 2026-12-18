@@ -26,8 +26,12 @@ import (
 // for a query that spells the expression in the same way, so the query and the index definitions both use these.
 // isHealthy and isFatal are spelled as the health-events-analyzer celquery package compiles them. The writer
 // omits a false boolean, which reads as 'false'.
+//
+// The event time is numeric, not bigint. An index expression runs on every insert, and the writer stores every
+// number as a float, so seconds near the int64 limit come out above the bigint range. A bigint cast would then
+// reject an event that the datastore accepts without the index. Every JSON number converts to numeric.
 const (
-	sqlEventTime  = "((document->'healthevent'->'generatedTimestamp'->>'seconds')::bigint)"
+	sqlEventTime  = "((document->'healthevent'->'generatedTimestamp'->>'seconds')::numeric)"
 	sqlIsHealthy  = "(COALESCE(document->'healthevent'->>'isHealthy', 'false'))"
 	sqlIsFatal    = "(COALESCE(document->'healthevent'->>'isFatal', 'false'))"
 	sqlRemediated = "(COALESCE(fault_remediated, false))"

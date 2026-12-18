@@ -19,12 +19,16 @@ package postgresql
 import (
 	"database/sql"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
+	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore/historytest"
 	"github.com/nvidia/nvsentinel/store-client/pkg/query"
@@ -89,6 +93,41 @@ func TestCountHealthEvents_Integration_UsesTheAnalyzerIndexes(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+// The analyzer indexes run on every insert, so they must take every event that the datastore takes without them.
+// The writer stores seconds near the int64 limit as 9223372036854776000, which is above the bigint range.
+func TestCountHealthEvents_Integration_IndexesTakeAnyTimestamp(t *testing.T) {
+	db, _ := openEventsCleanupIntegrationDB(t, "history_timestamp")
+	ctx := t.Context()
+
+	var indexes int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pg_indexes
+		WHERE schemaname = current_schema() AND indexname LIKE 'idx_health_events_analyzer_%'`).Scan(&indexes))
+	require.Equal(t, 3, indexes)
+
+	// The platform-connectors write path.
+	result, err := NewPostgreSQLDatabaseClient(db, "HealthEvents").InsertManyIdempotent(ctx, []any{
+		model.HealthEventWithStatus{
+			CreatedAt: time.Now().UTC(),
+			HealthEvent: &protos.HealthEvent{
+				NodeName:           "node-1",
+				Agent:              "syslog-health-monitor",
+				CheckName:          "SysLogsXIDError",
+				GeneratedTimestamp: &timestamppb.Timestamp{Seconds: math.MaxInt64},
+				ProcessingStrategy: protos.ProcessingStrategy_EXECUTE_REMEDIATION,
+			},
+			HealthEventStatus: &protos.HealthEventStatus{UserPodsEvictionStatus: &protos.OperationStatus{}},
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, result.InsertedIDs, 1)
+
+	count, err := NewPostgreSQLHealthEventStore(db).CountHealthEvents(ctx, datastore.HealthEventHistoryQuery{
+		NodeName: "node-1", From: historytest.Trigger.Add(-time.Hour), To: historytest.Trigger,
+	})
+	require.NoError(t, err)
+	require.Zero(t, count)
 }
 
 func explain(t *testing.T, conn *sql.Conn, statement string, args []any) string {

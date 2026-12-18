@@ -255,17 +255,17 @@ postgresql:
           CREATE INDEX IF NOT EXISTS idx_health_events_analyzer_healthy ON health_events (
               node_name,
               (COALESCE(document->'healthevent'->>'isHealthy', 'false')),
-              ((document->'healthevent'->'generatedTimestamp'->>'seconds')::bigint)
+              ((document->'healthevent'->'generatedTimestamp'->>'seconds')::numeric)
           );
           CREATE INDEX IF NOT EXISTS idx_health_events_analyzer_remediated ON health_events (
               node_name,
               (COALESCE(fault_remediated, false)),
               (COALESCE(document->'healthevent'->>'isFatal', 'false')),
-              ((document->'healthevent'->'generatedTimestamp'->>'seconds')::bigint)
+              ((document->'healthevent'->'generatedTimestamp'->>'seconds')::numeric)
           );
           CREATE INDEX IF NOT EXISTS idx_health_events_analyzer_time ON health_events (
               node_name,
-              ((document->'healthevent'->'generatedTimestamp'->>'seconds')::bigint)
+              ((document->'healthevent'->'generatedTimestamp'->>'seconds')::numeric)
           );
 
           -- Unique partial index behind the idempotency keys the platform connectors write
