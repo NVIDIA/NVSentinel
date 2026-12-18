@@ -261,9 +261,13 @@ func (w *Writer) applyNode(
 //     makes the same read if a new fault finds no room. Another writer can have opened the fault or made room.
 //     A monitor can send a clear only once, so this read does not wait for the copy to be old. It costs two
 //     reads for each such batch. A write needs no such read, because it fails when another writer changed spec.
+//   - When the batch writes nothing and a repeat sets forcePublish that the connection already used for the
+//     fault, it reads the Node again. A monitor sets the key when it must reach the Node as it is now, for
+//     example after a Node with the same name replaced the Node of the copy. So such a repeat is not accepted
+//     for a replaced Node.
 //
-// Until the copy is repeatReadAge old, a repeat that writes nothing reads nothing. So the writer accepts it
-// for a replaced Node with no ErrEarlierNode.
+// Until the copy is repeatReadAge old, a repeat without forcePublish that writes nothing reads nothing. So the
+// writer accepts it for a replaced Node with no ErrEarlierNode.
 func (w *Writer) current(
 	ctx context.Context, conn uint64, node string, c *nodeCopy, first bool, events []*protos.HealthEvent,
 ) (*batch, error) {
@@ -276,19 +280,27 @@ func (w *Writer) current(
 	switch {
 	case err != nil || b == nil:
 		return b, err
-	case b.quietRepeat && w.now().Sub(c.readAt) >= repeatReadAge:
+	case w.repeatOfOldCopy(b, c):
 		return w.readAndPlan(ctx, conn, node, c, events)
 	case b.changed():
 		return w.checkNode(ctx, conn, node, c, b, events)
 	case b.unmatchedClear, b.noRoom() > 0:
 		return w.readAndPlan(ctx, conn, node, c, events)
+	case b.forcedRepeat:
+		return w.checkNode(ctx, conn, node, c, b, events)
 	default:
 		return b, nil
 	}
 }
 
-// checkNode reads the Node before a write of b. When the Node is not the Node of the copy, it reads the
-// object again and applies the events once more. So the owner check sees the Node as it is now.
+// repeatOfOldCopy is true when b repeats an open fault without a write and the copy is repeatReadAge old.
+func (w *Writer) repeatOfOldCopy(b *batch, c *nodeCopy) bool {
+	return b.quietRepeat && w.now().Sub(c.readAt) >= repeatReadAge
+}
+
+// checkNode reads the Node before a write of b, or before it accepts a forced repeat that writes nothing. When
+// the Node is not the Node of the copy, it reads the object again and applies the events once more. So the owner
+// check sees the Node as it is now.
 func (w *Writer) checkNode(
 	ctx context.Context, conn uint64, node string, c *nodeCopy, b *batch, events []*protos.HealthEvent,
 ) (*batch, error) {

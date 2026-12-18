@@ -778,6 +778,36 @@ func TestApplyHealthEvents_ForcePublish_OnceForEachConnection(t *testing.T) {
 	assert.Empty(t, result.Writes, "an open or a change with forcePublish counts as the forced write of the fault")
 }
 
+// A monitor that keeps its connection while its Node is replaced twice sends the same fault with forcePublish
+// after each replacement. The connection used the key for the fault after the first replacement, so the second
+// repeat writes nothing. The writer must still check the Node before it accepts that repeat, also when its copy
+// is fresh: the object of the earlier Node must not absorb it.
+func TestApplyHealthEvents_ForcePublish_RepeatAfterSecondReplacementChecksNode(t *testing.T) {
+	node, _ := newNode(t)
+	w, _ := newTestWriter()
+	force := metadata("forcePublish", "true")
+
+	apply(t, w, 1, unhealthy(node))
+
+	for replacement := 1; replacement <= 2; replacement++ {
+		uid := replaceNode(t, node)
+
+		_, err := w.ApplyHealthEvents(t.Context(), 1, []*protos.HealthEvent{unhealthy(node, force)})
+		require.ErrorIs(t, err, ErrEarlierNode, "replacement %d", replacement)
+
+		// The garbage collector deletes the object of the earlier Node; envtest runs no collector.
+		require.NoError(t, testClient.Delete(t.Context(), &v1alpha1.NodeHealth{ObjectMeta: metav1.ObjectMeta{Name: node}}))
+
+		result := apply(t, w, 1, unhealthy(node, force))
+		assert.Equal(t, []NodeWrite{{Node: node, Reasons: []WriteReason{ReasonOpen}}}, result.Writes,
+			"replacement %d", replacement)
+		assert.True(t, ownedBy(get(t, node), uid), "replacement %d", replacement)
+	}
+
+	result := apply(t, w, 1, unhealthy(node, force))
+	assert.Empty(t, result.Writes, "the same Node: the forced repeat writes nothing")
+}
+
 // A fault that one batch writes twice takes one number and has one reason. A new fault stays an open, and a
 // change wins over a repeat.
 func TestApplyHealthEvents_FaultWrittenTwice_OneNumberAndReason(t *testing.T) {
