@@ -307,6 +307,38 @@ Maintains state for each resource to detect transitions between healthy and unhe
 
 The monitor saves each unhealthy match in the `nvsentinel.nvidia.com/k8s-object-monitor-policy-matches` annotation on the node. When the monitor starts, it reads these annotations and checks each saved resource again. If a resource became healthy or was deleted while the monitor was stopped, the monitor sends a healthy health event for it. Thus, its node can recover. If the monitor cannot read the node annotations at startup, it does not start, and Kubernetes restarts it.
 
+With MongoDB or PostgreSQL, the monitor keeps the original node association until it confirms recovery or resource deletion. If the policy matches again before that confirmation, the monitor checks the original Node UID before it reports the fault again. This check also applies if the resource now names another node.
+
+Database reports identify nodes by name. If you reuse a node name, a queued report can reach the replacement node.
+
+The monitor records a pending clear before it sends the healthy health event. With MongoDB or PostgreSQL, this record needs space in the original Node annotations. If the annotations reach the size limit, the monitor retries the clear. Ask the owners of other annotations to remove unused entries. Preserve the monitor annotations.
+
+In Kubernetes mode, if a matching resource changes nodes, the monitor first records the new Node UID in `nvsentinel.nvidia.com/k8s-object-monitor-pending-matches`. This annotation lets the monitor retry an interrupted report or clear the fault after resource deletion.
+
+In Kubernetes mode, the monitor uses `NodeHealthPublisher.PublishNodeHealthV1` for a change of node association, recovery and reports about the Node object itself. The connector checks the Node UID and confirms each required NodeHealth write. A nonfatal report that stays informational needs no NodeHealth write.
+
+In Kubernetes mode, if the policy matches the same node again before the monitor confirms recovery, the monitor reports the fault again.
+
+In Kubernetes mode, the monitor keeps the previous match until the connector confirms the replacement fault and the monitor saves the new match. If the policy sets `recoveryPredicate`, the monitor keeps both matches until recovery or resource deletion.
+
+In Kubernetes mode, the Helm chart creates the `kubernetes-object-monitor-recovery` ConfigMap in the release namespace. If a pending record exceeds the Node annotation limit, the monitor saves the record in this ConfigMap. The record survives deletion of the original Node.
+
+For the same protection without Helm, configure the monitor before you start it.
+
+1. Create a dedicated ConfigMap in the monitor namespace.
+2. Grant the monitor service account `get` and `update` access to that ConfigMap.
+3. Set `DATASTORE_PROVIDER=kubernetes`.
+4. Set `KOM_RECOVERY_NAMESPACE` to the ConfigMap namespace.
+5. Set `KOM_RECOVERY_CONFIGMAP` to the ConfigMap name.
+
+If you set one recovery variable, set both. If you omit both settings, a pending move can depend on the original Node. If that Node disappears, a restart can leave the new Node quarantined after recovery.
+
+The monitor reads the configured ConfigMap at every startup. If the ConfigMap is missing, terminating or unreadable, the monitor cannot start. Restore the ConfigMap with its saved data and verify the service account permissions. An empty replacement cannot recover lost records.
+
+In Kubernetes mode, keep `kubernetes-object-monitor.replicaCount` at `1`. Set it to `0` only to pause monitoring. The chart rejects other values. The Deployment uses the `Recreate` strategy. During a rollout, Kubernetes stops the old Pod before it starts the new Pod. Monitoring pauses until the new Pod synchronizes its cache.
+
+Run only one active monitor, including deployments outside Helm. If two monitors overlap, one can miss a record that moves from the ConfigMap to a Node during startup. If a match remains after recovery, preserve the Node annotations and the ConfigMap. Restart one monitor after the other stops.
+
 ### Extensible
 
 Monitor any resource: core resources (Nodes, Pods), namespaced resources, cluster-scoped resources, or CRDs.

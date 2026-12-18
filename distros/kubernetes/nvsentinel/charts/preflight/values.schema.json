@@ -8,9 +8,24 @@
         "certProvider": {
           "type": "string",
           "title": "Certificate provider for webhook TLS",
-          "description": "Use \"cert-manager\" for cert-manager CRDs or \"openshift-service-ca\" for OpenShift service-ca-operator",
+          "description": "Use \"cert-manager\" for cert-manager CRDs, \"openshift-service-ca\" for OpenShift service-ca-operator, or \"user-supplied\" for a certificate that you create",
           "default": "cert-manager",
-          "enum": ["cert-manager", "openshift-service-ca"]
+          "enum": ["cert-manager", "openshift-service-ca", "user-supplied"]
+        },
+        "userSuppliedCert": {
+          "type": "object",
+          "title": "User-supplied webhook certificate",
+          "description": "Used only when certProvider is \"user-supplied\"",
+          "properties": {
+            "secretName": {
+              "type": "string",
+              "description": "Name of a Secret in the release namespace with the keys tls.crt and tls.key"
+            },
+            "caCert": {
+              "type": "string",
+              "description": "PEM certificate of the CA that signed tls.crt"
+            }
+          }
         }
       }
     }

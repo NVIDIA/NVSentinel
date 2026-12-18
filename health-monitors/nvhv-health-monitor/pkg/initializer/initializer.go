@@ -30,25 +30,39 @@ import (
 	"github.com/nvidia/nvsentinel/commons/pkg/healthpub"
 	"github.com/nvidia/nvsentinel/commons/pkg/server"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/boot"
+	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/gpumetadata"
+	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/gpureset"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/monitor"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/nvhvclient"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/poller"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/publisher"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/statefile"
-	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/verdict"
 )
 
 // Params holds the command-line parameters.
 type Params struct {
-	NVHVAddress             string
-	NodeName                string
-	PollInterval            time.Duration
-	RequestTimeout          time.Duration
-	UnreachableAfter        time.Duration
-	CollectionFailureAfter  time.Duration
-	MetricsPort             int
-	StateFile               string
-	ProcessingStrategy      string
+	NVHVAddress            string
+	NodeName               string
+	PollInterval           time.Duration
+	RequestTimeout         time.Duration
+	UnreachableAfter       time.Duration
+	CollectionFailureAfter time.Duration
+	MetricsPort            int
+	StateFile              string
+	ProcessingStrategy     string
+	// XidEnabled turns on NVHVXIDError events.
+	XidEnabled bool
+	// XidProcessingStrategy applies to NVHVXIDError events; empty uses ProcessingStrategy.
+	XidProcessingStrategy string
+	// DCGMEnabled turns on DCGM passive health-watch handling.
+	DCGMEnabled bool
+	// DCGMProcessingStrategy applies to DCGM events; empty uses ProcessingStrategy.
+	DCGMProcessingStrategy string
+	// DCGMConfigPath points to the YAML file with DCGM suppression and action overrides.
+	DCGMConfigPath string
+	// MetadataPath is the GPU metadata file from NVSentinel's metadata collector.
+	MetadataPath            string
 	PlatformConnectorSocket string
 	PlatformConnectorToken  string
 }
@@ -71,16 +85,40 @@ func (c *Components) Close() {
 	}
 }
 
+var bootIDPath = boot.DefaultIDPath
+
 // InitializeAll validates the parameters and builds every component.
 func InitializeAll(params Params) (*Components, error) {
-	strategy, err := validate(params)
+	validated, err := validate(params)
 	if err != nil {
 		return nil, err
 	}
 
-	slog.Info("Event handling strategy configured", "processingStrategy", params.ProcessingStrategy)
+	slog.Info("Event handling strategy configured",
+		"processingStrategy", params.ProcessingStrategy,
+		"xidEnabled", params.XidEnabled,
+		"xidProcessingStrategy", params.XidProcessingStrategy,
+		"dcgmEnabled", params.DCGMEnabled,
+		"dcgmProcessingStrategy", validated.dcgmStrategy.String())
 
-	nvhvConn, err := grpc.NewClient(params.NVHVAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	bootID, err := boot.ReadID(bootIDPath)
+	if err != nil {
+		return nil, err
+	}
+
+	resets := &gpureset.Reader{BootID: bootID}
+
+	// Fail at once on a build or mount that cannot read the host journal.
+	if params.XidEnabled {
+		now := time.Now()
+		if _, err := resets.Resets(context.Background(), now, now); err != nil {
+			return nil, fmt.Errorf("failed to read the GPU reset lines that Xid detection needs: %w", err)
+		}
+	}
+
+	// A long Xid window can exceed gRPC's default 4 MiB reply.
+	nvhvConn, err := grpc.NewClient(params.NVHVAddress, grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxNVHVReply)))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create the gRPC client for NVHV at %s: %w", params.NVHVAddress, err)
 	}
@@ -107,34 +145,46 @@ func InitializeAll(params Params) (*Components, error) {
 		slog.Warn("Read state file; starting without it", "path", params.StateFile, "error", err)
 	}
 
-	m := monitor.New(monitor.Config{
-		Agent:                  publisher.AgentName,
-		NodeName:               params.NodeName,
-		UnreachableAfter:       params.UnreachableAfter,
-		CollectionFailureAfter: params.CollectionFailureAfter,
-		Publish:                pub.Publish,
-		ProcessingStrategy:     strategy,
-		SavedState:             saved,
-		Save:                   stateFile.WriteState,
-	})
+	meta := gpumetadata.NewReader(params.MetadataPath)
 
-	// Healthy while polls keep completing. A failed call to NVHV still counts:
-	// NVHV being down is reported by the NVHVUnreachable event and the
-	// unreachable metric, and restarting this container would not help. A poll
-	// blocked on the central platform connector is waiting, not hung.
+	// Healthy while polls complete, even failed NVHV calls: a restart would not
+	// fix NVHV. Waiting on the platform connector is not hung.
 	healthChecker := server.NewPollingHealthChecker(3*params.PollInterval + params.RequestTimeout)
 	healthChecker.AllowWaitingOn(pub.WaitingOnServer)
 
+	m := monitor.New(monitor.Config{
+		Agent:                  publisher.AgentName,
+		NodeName:               params.NodeName,
+		Evaluate:               nvhvclient.New(nvhvConn).Evaluate,
+		RequestTimeout:         params.RequestTimeout,
+		UnreachableAfter:       params.UnreachableAfter,
+		CollectionFailureAfter: params.CollectionFailureAfter,
+		Publish:                pub.Publish,
+		ProcessingStrategy:     validated.strategy,
+		SavedState:             saved,
+		Save:                   stateFile.WriteState,
+		Xid: monitor.XidConfig{
+			Enabled:            params.XidEnabled,
+			ProcessingStrategy: validated.xidStrategy,
+			Metadata:           meta,
+			Resets:             resets,
+		},
+		DCGM: monitor.DCGMConfig{
+			Enabled:            params.DCGMEnabled,
+			ProcessingStrategy: validated.dcgmStrategy,
+			Policy:             validated.dcgmPolicy,
+			ChassisSerial:      meta.ChassisSerial,
+		},
+		BootID: bootID,
+	})
+
 	return &Components{
 		Poller: &poller.Poller{
-			Evaluator: nvhvclient.New(nvhvConn),
-			Handle: func(ctx context.Context, v *verdict.Verdict, err error) {
-				m.Handle(ctx, v, err)
+			Poll: func(ctx context.Context) {
+				m.Poll(ctx)
 				healthChecker.MarkAlive()
 			},
-			Request:  m.Request,
 			Interval: params.PollInterval,
-			Timeout:  params.RequestTimeout,
 		},
 		Server: server.NewServer(
 			server.WithPort(params.MetricsPort),
@@ -146,24 +196,84 @@ func InitializeAll(params Params) (*Components, error) {
 	}, nil
 }
 
-// validate checks the parameters and returns the processing strategy.
-func validate(params Params) (pb.ProcessingStrategy, error) {
+type validatedConfig struct {
+	strategy     pb.ProcessingStrategy
+	xidStrategy  pb.ProcessingStrategy
+	dcgmStrategy pb.ProcessingStrategy
+	dcgmPolicy   *monitor.DCGMPolicy
+}
+
+// validate checks the parameters and returns the resolved strategies and DCGM
+// policy configuration. xidStrategy is UNSPECIFIED when unset; dcgmStrategy
+// inherits strategy when unset.
+func validate(params Params) (validatedConfig, error) {
 	if params.NodeName == "" {
-		return 0, errors.New("node name is required (--node-name or NODE_NAME)")
+		return validatedConfig{}, errors.New("node name is required (--node-name or NODE_NAME)")
 	}
 
 	if params.PollInterval <= 0 {
-		return 0, errors.New("poll-interval must be positive")
+		return validatedConfig{}, errors.New("poll-interval must be positive")
 	}
 
 	if params.RequestTimeout <= 0 {
-		return 0, errors.New("request-timeout must be positive")
+		return validatedConfig{}, errors.New("request-timeout must be positive")
 	}
 
-	strategy, ok := pb.ProcessingStrategy_value[params.ProcessingStrategy]
-	if !ok {
-		return 0, fmt.Errorf("unexpected processingStrategy value: %q", params.ProcessingStrategy)
+	strategy, err := parseStrategy("processingStrategy", params.ProcessingStrategy)
+	if err != nil {
+		return validatedConfig{}, err
 	}
 
-	return pb.ProcessingStrategy(strategy), nil
+	var xidStrategy pb.ProcessingStrategy
+	if params.XidProcessingStrategy != "" {
+		if xidStrategy, err = parseStrategy("xidProcessingStrategy", params.XidProcessingStrategy); err != nil {
+			return validatedConfig{}, err
+		}
+	}
+
+	dcgmStrategy, dcgmPolicy, err := validateDCGM(params, strategy)
+	if err != nil {
+		return validatedConfig{}, err
+	}
+
+	return validatedConfig{
+		strategy:     strategy,
+		xidStrategy:  xidStrategy,
+		dcgmStrategy: dcgmStrategy,
+		dcgmPolicy:   dcgmPolicy,
+	}, nil
 }
+
+func validateDCGM(params Params, fallback pb.ProcessingStrategy) (pb.ProcessingStrategy, *monitor.DCGMPolicy, error) {
+	if !params.DCGMEnabled {
+		return fallback, nil, nil
+	}
+
+	dcgmStrategy := fallback
+
+	if params.DCGMProcessingStrategy != "" {
+		var err error
+
+		if dcgmStrategy, err = parseStrategy("dcgm-processing-strategy", params.DCGMProcessingStrategy); err != nil {
+			return 0, nil, err
+		}
+	}
+
+	dcgmPolicy, err := monitor.LoadDCGMPolicy(params.DCGMConfigPath)
+	if err != nil {
+		return 0, nil, err
+	}
+
+	return dcgmStrategy, dcgmPolicy, nil
+}
+
+func parseStrategy(name, value string) (pb.ProcessingStrategy, error) {
+	v, ok := pb.ProcessingStrategy_value[value]
+	if !ok || pb.ProcessingStrategy(v) == pb.ProcessingStrategy_UNSPECIFIED {
+		return 0, fmt.Errorf("unexpected %s value: %q", name, value)
+	}
+
+	return pb.ProcessingStrategy(v), nil
+}
+
+const maxNVHVReply = 64 << 20

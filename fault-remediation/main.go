@@ -31,10 +31,12 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/metadata"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/go-logr/logr"
@@ -44,6 +46,7 @@ import (
 	"github.com/nvidia/nvsentinel/commons/pkg/server"
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/initializer"
+	frmetrics "github.com/nvidia/nvsentinel/fault-remediation/pkg/metrics"
 	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
@@ -229,6 +232,17 @@ func createManager(readinessChecker *server.DatastoreReadinessChecker) (ctrl.Man
 		return nil, err
 	}
 
+	metadataClient, err := metadata.NewForConfig(mgr.GetConfig())
+	if err != nil {
+		slog.Error("Unable to create metadata client", "error", err)
+		return nil, err
+	}
+
+	if err := mgr.Add(frmetrics.RemediationStoppedNodesGauge(metadataClient)); err != nil {
+		slog.Error("Unable to add the remediation-stopped nodes gauge", "error", err)
+		return nil, err
+	}
+
 	return mgr, nil
 }
 
@@ -264,6 +278,11 @@ func initializeAndWatch(
 		}
 	}
 
+	// Kubernetes mode has no watcher, so SetWatcher above changed nothing.
+	if components.NodeStore != nil {
+		return cleanup, runNodeStore(ctx, mgr, components, readinessChecker)
+	}
+
 	watcherDone, setupErr := reconciler.SetupWithManager(ctx, mgr)
 	if setupErr != nil {
 		return cleanup, fmt.Errorf("SetupWithManager failed: %w", setupErr)
@@ -283,6 +302,43 @@ func initializeAndWatch(
 
 		return cleanup, nil
 	}
+}
+
+// runNodeStore runs fault-remediation in Kubernetes mode (ADR-067) until ctx ends. Every replica watches the NodeHealth
+// objects and reports ready, so a rollout does not wait for the lease. The manager runs the loop only on the leader,
+// and a loop error stops the manager, so the process exits.
+func runNodeStore(
+	ctx context.Context,
+	mgr ctrl.Manager,
+	components *initializer.Components,
+	readinessChecker *server.DatastoreReadinessChecker,
+) error {
+	run, err := components.FaultRemediationReconciler.WatchNodeStore(ctx, components.NodeStore, crmetrics.Registry)
+	if err != nil {
+		return err
+	}
+
+	if readinessChecker != nil {
+		readinessChecker.SetLagProvider(nodeStoreReady{})
+	}
+
+	if err := mgr.Add(manager.RunnableFunc(run)); err != nil {
+		return fmt.Errorf("failed to add the NodeStore loop to the manager: %w", err)
+	}
+
+	slog.InfoContext(ctx, "Kubernetes mode keeps no resume token, so it does not read resume-control")
+
+	<-ctx.Done()
+
+	return nil
+}
+
+// nodeStoreReady is the readiness of Kubernetes mode. runNodeStore sets it after the NodeHealth cache syncs.
+type nodeStoreReady struct{}
+
+// LagState returns zero times, because a watch of NodeHealth objects has no lag to report.
+func (nodeStoreReady) LagState() (lastEmptyBatch, lastEventRead time.Time) {
+	return time.Time{}, time.Time{}
 }
 
 func parseFlags() {
@@ -314,10 +370,12 @@ func parseFlags() {
 			"Requires controller-runtime enabled.",
 	)
 
+	// The timing matches janitor and lifecycle-manager. fault-remediation is not sensitive to a slow
+	// leader transition, and it must not lose the lease on a short API server stall.
 	flag.DurationVar(
 		&leaderElectionLeaseDuration,
 		"leader-elect-lease-duration",
-		15*time.Second,
+		90*time.Second,
 		"Interval at which non-leader candidates will wait to force acquire leadership (duration string). "+
 			"Requires controller-runtime enabled.",
 	)
@@ -325,7 +383,7 @@ func parseFlags() {
 	flag.DurationVar(
 		&leaderElectionRenewDeadline,
 		"leader-elect-renew-deadline",
-		10*time.Second,
+		60*time.Second,
 		"Duration that the leading controller manager will retry refreshing leadership "+
 			"before giving up (duration string). Requires controller-runtime enabled.",
 	)
@@ -333,7 +391,7 @@ func parseFlags() {
 	flag.DurationVar(
 		&leaderElectionRetryPeriod,
 		"leader-elect-retry-period",
-		2*time.Second,
+		5*time.Second,
 		"Duration the LeaderElector clients should wait between tries of actions (duration string). "+
 			"Requires controller-runtime enabled.",
 	)
@@ -351,4 +409,31 @@ func parseFlags() {
 		"enable log collector feature for gathering logs from affected nodes")
 
 	flag.Parse()
+
+	keepEarlierLeaderElectionDefaults()
+}
+
+// keepEarlierLeaderElectionDefaults sets each leader election timing flag that is not set to its earlier
+// default, 15s, 10s or 2s, when any of the three is set. Every combination of these flags that started
+// with the earlier defaults then starts with the same timing.
+func keepEarlierLeaderElectionDefaults() {
+	unset := map[string]struct {
+		value   *time.Duration
+		earlier time.Duration
+	}{
+		"leader-elect-lease-duration": {&leaderElectionLeaseDuration, 15 * time.Second},
+		"leader-elect-renew-deadline": {&leaderElectionRenewDeadline, 10 * time.Second},
+		"leader-elect-retry-period":   {&leaderElectionRetryPeriod, 2 * time.Second},
+	}
+	timingFlags := len(unset)
+
+	flag.Visit(func(f *flag.Flag) { delete(unset, f.Name) })
+
+	if len(unset) == timingFlags {
+		return
+	}
+
+	for _, d := range unset {
+		*d.value = d.earlier
+	}
 }

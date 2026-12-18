@@ -16,6 +16,7 @@ package transformer
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -68,6 +69,10 @@ func ToCloudEvent(event *pb.HealthEvent, metadata map[string]string) (*CloudEven
 
 	if event.CustomRecommendedAction != "" {
 		healthEventData["customRecommendedAction"] = event.CustomRecommendedAction
+	}
+
+	if len(event.EscalationActions) > 0 {
+		healthEventData["escalationActions"] = slices.Clone(event.EscalationActions)
 	}
 
 	if len(event.Metadata) > 0 {

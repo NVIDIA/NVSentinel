@@ -154,6 +154,17 @@ type PortStateSnapshot struct {
 	// report it across pod restarts. It is discarded with the port state on
 	// a reboot or scope change, where the next first poll decides again.
 	SuppressedSince time.Time `json:"suppressed_since,omitzero"`
+
+	// ReportedUnhealthy is true when the last event the state check emitted
+	// for this port was unhealthy, so a condition is outstanding downstream.
+	// A saved DOWN port without it was never reported (for example the
+	// first-poll peer-evidence gate suppressed it, or the port is unused).
+	// ReportedFatal is that event's severity, and ReportedNodeUID the UID of
+	// the Node object it was last delivered to (empty when the UID was not
+	// known yet). A port is reported again only when the Node UID changes.
+	ReportedUnhealthy bool   `json:"reported_unhealthy,omitempty"`
+	ReportedFatal     bool   `json:"reported_fatal,omitempty"`
+	ReportedNodeUID   string `json:"reported_node_uid,omitempty"`
 }
 
 // AnomalousCardFlag marks one latched card-homogeneity anomaly. The
@@ -163,6 +174,12 @@ type PortStateSnapshot struct {
 type AnomalousCardFlag struct {
 	Card      string `json:"card,omitempty"`
 	LinkLayer string `json:"link_layer,omitempty"`
+
+	// ReportedNodeUID is the UID of the Node object the card FATAL was last
+	// delivered to, empty when it was not known (see
+	// PortStateSnapshot.ReportedNodeUID). The same field on the other latch
+	// types has the same meaning.
+	ReportedNodeUID string `json:"reported_node_uid,omitempty"`
 }
 
 // DisappearedDeviceFlag marks a device-level disappearance FATAL that needs
@@ -178,6 +195,8 @@ type DisappearedDeviceFlag struct {
 	// previous-boot ones with it. Load zeroes the marker when the boot
 	// ID changes so provenance survives pod restarts but never a reboot.
 	ObservedThisBoot bool `json:"observed_this_boot,omitempty"`
+
+	ReportedNodeUID string `json:"reported_node_uid,omitempty"`
 }
 
 // DisappearedPortFlag marks a port-level disappearance FATAL (port gone
@@ -189,6 +208,7 @@ type DisappearedPortFlag struct {
 	Port             int    `json:"port,omitempty"`
 	LinkLayer        string `json:"link_layer,omitempty"`
 	ObservedThisBoot bool   `json:"observed_this_boot,omitempty"`
+	ReportedNodeUID  string `json:"reported_node_uid,omitempty"`
 }
 
 // DeviceMissCount stores consecutive complete-enumeration polls in which a
@@ -203,9 +223,10 @@ type DeviceMissCount struct {
 // node (issm/umad/uverbs) with a FATAL outstanding downstream. Port is
 // zero for the device-level uverbs kind.
 type MissingCharDeviceFlag struct {
-	Kind   string `json:"kind,omitempty"`
-	Device string `json:"device,omitempty"`
-	Port   int    `json:"port,omitempty"`
+	Kind            string `json:"kind,omitempty"`
+	Device          string `json:"device,omitempty"`
+	Port            int    `json:"port,omitempty"`
+	ReportedNodeUID string `json:"reported_node_uid,omitempty"`
 }
 
 // CounterSnapshot stores the value and wall-clock timestamp of a counter

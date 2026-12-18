@@ -199,11 +199,14 @@ func (c *EthernetStateCheck) Prepare() ([]*pb.HealthEvent, error) {
 	committedPortLatch := c.disappearedPortLatch
 	committedMisses := c.deviceMissCounts
 	committedSuppressed := c.suppressedSince
+	committedWindow := c.windowLatchedDisappearances
 	c.anomalousLatch = maps.Clone(committedAnomalous)
 	c.disappearedLatch = maps.Clone(committedDisappeared)
 	c.disappearedPortLatch = maps.Clone(committedPortLatch)
 	c.deviceMissCounts = maps.Clone(committedMisses)
 	c.suppressedSince = maps.Clone(committedSuppressed)
+	c.windowLatchedDisappearances = maps.Clone(committedWindow)
+	committedBook := c.beginReportBook()
 
 	c.collectDevicesAndPorts(result.Devices, st)
 	c.retainUnreadableDevices(
@@ -232,6 +235,8 @@ func (c *EthernetStateCheck) Prepare() ([]*pb.HealthEvent, error) {
 		disappearedPortLatch: c.disappearedPortLatch,
 		deviceMissCounts:     c.deviceMissCounts,
 		suppressedSince:      c.suppressedSince,
+		windowLatched:        c.windowLatchedDisappearances,
+		book:                 c.book,
 		linkLayer:            ethLinkLayer,
 		baselineRan:          baselineRun,
 	}
@@ -241,6 +246,8 @@ func (c *EthernetStateCheck) Prepare() ([]*pb.HealthEvent, error) {
 	c.disappearedPortLatch = committedPortLatch
 	c.deviceMissCounts = committedMisses
 	c.suppressedSince = committedSuppressed
+	c.windowLatchedDisappearances = committedWindow
+	c.book = committedBook
 
 	return events, nil
 }
@@ -260,6 +267,8 @@ func (c *EthernetStateCheck) Commit() {
 	c.disappearedPortLatch = pending.disappearedPortLatch
 	c.deviceMissCounts = pending.deviceMissCounts
 	c.suppressedSince = pending.suppressedSince
+	c.windowLatchedDisappearances = pending.windowLatched
+	c.book = pending.book
 
 	if pending.baselineRan {
 		c.emitHealthyBaselines = false
@@ -486,6 +495,8 @@ func (c *EthernetStateCheck) healthyRecoveryEvent(
 	msg := fmt.Sprintf("RoCE port %s port %d: healthy (%s, %s)",
 		pi.snap.Device, pi.snap.Port, pi.snap.State, pi.snap.PhysicalState)
 
+	c.forgetPortReport(pi.key)
+
 	slog.Info(msg,
 		"prevState", prev.State, "newState", pi.snap.State,
 		"prevPhysState", prev.PhysicalState, "newPhysState", pi.snap.PhysicalState,
@@ -493,6 +504,26 @@ func (c *EthernetStateCheck) healthyRecoveryEvent(
 	)
 
 	return c.portEvent(pi.snap.Device, pi.snap.Port, msg, false, true, pb.RecommendedAction_NONE)
+}
+
+// outstandingPortEvent implements linkLayerStrategy. Only DOWN is reported on
+// Ethernet, always fatal, so the recorded severity is not needed. The message
+// omits operstate, which needs the port's net device.
+func (c *EthernetStateCheck) outstandingPortEvent(current portSnapshot, _ bool) *pb.HealthEvent {
+	metrics.StateCheckErrors.WithLabelValues(
+		c.nodeName, c.Name(), current.Device, discovery.PortEntityValue(current.Port),
+	).Inc()
+
+	msg := fmt.Sprintf("RoCE port %s port %d: state %s, phys_state %s",
+		current.Device, current.Port, current.State, current.PhysicalState)
+
+	return c.portEvent(current.Device, current.Port, msg, true, false, pb.RecommendedAction_REPLACE_VM)
+}
+
+// confirmsOutstandingPort implements linkLayerStrategy. Ethernet reports
+// only DOWN; INIT and ARMED are ignored.
+func (c *EthernetStateCheck) confirmsOutstandingPort(current portSnapshot, _ bool) bool {
+	return ethernetPortIsFatal(current)
 }
 
 func ethernetPortIsFatal(snap portSnapshot) bool {
@@ -547,6 +578,7 @@ func (c *EthernetStateCheck) unhealthyEvent(
 	).Inc()
 
 	msg := c.buildDownMessage(pi)
+	elsewhere := c.recordPortReport(pi.key, true)
 
 	slog.Warn("RoCE port DOWN detected",
 		"device", pi.snap.Device, "port", pi.snap.Port,
@@ -554,7 +586,8 @@ func (c *EthernetStateCheck) unhealthyEvent(
 		"prevPhysState", prev.PhysicalState, "newPhysState", pi.snap.PhysicalState,
 	)
 
-	return c.portEvent(pi.snap.Device, pi.snap.Port, msg, true, false, pb.RecommendedAction_REPLACE_VM)
+	return forcePublishIf(
+		c.portEvent(pi.snap.Device, pi.snap.Port, msg, true, false, pb.RecommendedAction_REPLACE_VM), elsewhere)
 }
 
 // logDiscoverySummaryIfChanged emits a one-line summary whenever the

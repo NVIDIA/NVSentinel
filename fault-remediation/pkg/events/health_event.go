@@ -16,16 +16,51 @@ package events
 
 import (
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
+	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 )
 
 // HealthEventDoc represents health event data with JSON "_id" tag for document-based storage.
 type HealthEventDoc struct {
 	ID                          string `json:"_id"`
 	model.HealthEventWithStatus `json:",inline"`
+
+	// RequestName, when set, replaces the metadata.name that the maintenance template renders. Only Kubernetes mode
+	// sets it, to the name that the remediation record keeps (ADR-067).
+	RequestName string `json:"-"`
+
+	// Action is the remediation action that the reconciler selected for the event. Everything that acts on the
+	// event reads it through ActionName.
+	Action string `json:"-"`
+}
+
+// ActionName returns Action, or SelectedAction of the event when Action is empty.
+func (d *HealthEventDoc) ActionName() string {
+	if d.Action != "" {
+		return d.Action
+	}
+
+	return SelectedAction(d.HealthEvent, d.HealthEventStatus.GetRemediationDecision().GetAction())
+}
+
+// SelectedAction returns the remediation action of an event. A recorded action always wins, so a decided event keeps
+// its action. With no recorded action, it is the action of the event.
+func SelectedAction(healthEvent *protos.HealthEvent, recordedAction string) string {
+	if recordedAction != "" {
+		return recordedAction
+	}
+
+	return model.GetEffectiveActionName(healthEvent)
 }
 
 // HealthEventData represents health event data with string ID for compatibility
 type HealthEventData struct {
 	ID                          string `bson:"_id,omitempty"`
 	model.HealthEventWithStatus `bson:",inline"`
+
+	// RequestName is the RequestName of HealthEventDoc.
+	RequestName string `bson:"-"`
+
+	// Action is the remediation action of the event (HealthEventDoc.ActionName). Empty means the action of
+	// the event.
+	Action string `bson:"-"`
 }

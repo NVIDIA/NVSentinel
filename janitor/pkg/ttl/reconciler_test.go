@@ -39,14 +39,16 @@ import (
 
 	protos "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	janitorv1alpha1 "github.com/nvidia/nvsentinel/janitor/api/v1alpha1"
+	nhv1alpha1 "github.com/nvidia/nvsentinel/store-client/api/v1alpha1"
 )
 
 // Shared envtest environment and client used by all reconciler tests.
 // TestMain starts the environment once and tears it down at the end of the
 // package run, matching the pattern in janitor/pkg/controller/suite_test.go.
 var (
-	testEnv   *envtest.Environment
-	k8sClient client.Client
+	testEnv    *envtest.Environment
+	k8sClient  client.WithWatch
+	testScheme *runtime.Scheme
 )
 
 // TestMain bootstraps an envtest.Environment with the janitor CRDs registered,
@@ -76,10 +78,19 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 
+	if err := nhv1alpha1.AddToScheme(scheme); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to add NodeHealth scheme: %v\n", err)
+		os.Exit(1)
+	}
+
+	testScheme = scheme
+
 	testEnv = &envtest.Environment{
 		CRDDirectoryPaths: []string{
 			filepath.Join("..", "..", "..", "distros", "kubernetes", "nvsentinel",
 				"charts", "janitor", "crds"),
+			filepath.Join("..", "..", "..", "distros", "kubernetes", "nvsentinel",
+				"charts", "k8s-datastore", "crds", "healthevents.dgxc.nvidia.com_nodehealths.yaml"),
 		},
 		ErrorIfCRDPathMissing: true,
 	}
@@ -94,7 +105,8 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 
-	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme})
+	// A client with watch, so that a test can wrap it with interceptor.NewClient.
+	k8sClient, err = client.NewWithWatch(cfg, client.Options{Scheme: scheme})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to create client: %v\n", err)
 		_ = testEnv.Stop()

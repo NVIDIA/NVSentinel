@@ -90,7 +90,7 @@ spec:
       {{- if $pgClientCert }}
       - name: postgresql-client-cert-original
         secret:
-          secretName: postgresql-client-cert
+          secretName: {{ include "nvsentinel.datastore.postgresClientCertSecretName" . | quote }}
           optional: false
       - name: client-certs-fixed
         emptyDir: {}
@@ -170,7 +170,7 @@ spec:
             - name: APP_NAME
               value: {{ .Chart.Name | quote }}
             {{- if eq .Values.cspName "lambda" }}
-            {{- if not ((.Values.lambdaWorkloadIdentity).identityLRN) }}
+            {{- if not (or ((.Values.lambdaWorkloadIdentity).identityLRN) (.Values.configToml.lambda).endpointOverride) }}
             - name: LAMBDA_API_KEY
               valueFrom:
                 secretKeyRef:

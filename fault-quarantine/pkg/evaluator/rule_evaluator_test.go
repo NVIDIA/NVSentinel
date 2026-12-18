@@ -33,6 +33,13 @@ import (
 	"github.com/nvidia/nvsentinel/store-client/pkg/testutils"
 )
 
+// testManagedNodeLabelKey and testManagedNodeLabelValue form the managed node label that the
+// tests give fault-quarantine. Production code has no default: the chart sets the label.
+const (
+	testManagedNodeLabelKey   = "nvidia.com/gpu.present"
+	testManagedNodeLabelValue = "true"
+)
+
 var (
 	testClient *kubernetes.Clientset
 	testEnv    *envtest.Environment
@@ -67,7 +74,7 @@ func createTestNode(ctx context.Context, t *testing.T, name string, labels map[s
 	if labels == nil {
 		labels = make(map[string]string)
 	}
-	labels[informer.GPUNodeLabel] = "true"
+	labels[testManagedNodeLabelKey] = "true"
 
 	node := &corev1.Node{
 		Name:   name,
@@ -195,7 +202,7 @@ func TestNodeToSkipLabelRuleEvaluator(t *testing.T) {
 				_ = testClient.CoreV1().Nodes().Delete(ctx, nodeName, metav1.DeleteOptions{})
 			}()
 
-			nodeInformer, err := informer.NewNodeInformer(testClient, 0, informer.GPUNodeLabel, informer.GPUNodeLabelValue, nodecache.Keys{})
+			nodeInformer, err := informer.NewNodeInformer(testClient, 0, testManagedNodeLabelKey, testManagedNodeLabelValue, nodecache.Keys{})
 			if err != nil {
 				t.Fatalf("Failed to create NodeInformer: %v", err)
 			}

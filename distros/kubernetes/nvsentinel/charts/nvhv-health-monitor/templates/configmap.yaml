@@ -12,11 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-{{- if (include "nvhv-health-monitor.dcgm" . | fromYaml).disabled }}
-# NVHV configuration when it has no DCGM hostengine to reach (embedded-mode, or
-# operator-service with global.dcgm.enabled false): its continuous DCGM checks
-# are disabled, so they are skipped instead of failing to collect on every
-# node.
+# NVHV sidecar configuration (config.yaml) and nvhv-health-monitor DCGM policy
+# (dcgm-config.yaml). Always mounted so NVHV's three unrelated continuous DCGM
+# metric checks stay disabled and NVHV never opens a DCGM connection while
+# dcgm.enabled is false.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -24,9 +23,4 @@ metadata:
   labels:
     {{- include "nvhv-health-monitor.labels" . | nindent 4 }}
 data:
-  config.yaml: |
-    disabled_checks:
-      - gpu_average_power_draw
-      - gpu_performance_state
-      - nvlink_fabric
-{{- end }}
+  {{- include "nvhv-health-monitor.configData" . | nindent 2 }}

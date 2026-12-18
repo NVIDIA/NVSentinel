@@ -72,6 +72,7 @@ type Connectors struct {
 	k8s    kubernetes.Settings
 	sink   *grpcsink.GRPCSinkConnector
 	queues []*ringbuffer.RingBuffer
+	limits ringbuffer.Limits
 	// stopCh, on the queued path, ends the Kubernetes connector's loop and
 	// the retries of the batch it is on. Shutdown closes it, once, when the
 	// loops are stopped: at the drain timeout, or after they have returned.
@@ -100,8 +101,8 @@ type queueLoop struct {
 // queueDrainTimeout bounds the wait at shutdown for the queue loops to process
 // the batches their queues still hold, which were acknowledged when they were
 // queued. Counting from SIGTERM on the node-local DaemonSet, requests in flight
-// take up to 10 s and this wait ends by 20 s, so the queued events are safe by
-// then. Loops still running then are stopped and get up to queueStopTimeout to
+// take up to 10 s and this wait ends by 20 s, so a slow or failed write can
+// still leave queued events at risk. Loops still running then are stopped and get up to queueStopTimeout to
 // return, and the datastore disconnect, the metrics server and the trace
 // exporter take up to 5 s each after that, 40 s in all, which the pod's
 // termination grace period has to cover.
@@ -167,9 +168,14 @@ func (c *Connectors) addStore(ctx context.Context, raw map[string]any) error {
 		return fmt.Errorf("store connector settings: %w", err)
 	}
 
+	retryWindow, err := storeRetryWindow(raw)
+	if err != nil {
+		return fmt.Errorf("store connector settings: %w", err)
+	}
+
 	queue := c.queue(ctx, "databaseStore")
 
-	c.Store, err = store.InitializeDatabaseStoreConnector(ctx, queue, c.opts.CertMountPath, int(maxRetries))
+	c.Store, err = store.InitializeDatabaseStoreConnector(ctx, queue, c.opts.CertMountPath, int(maxRetries), retryWindow)
 	if err != nil {
 		return fmt.Errorf("failed to initialize database store connector: %w", err)
 	}
@@ -204,10 +210,18 @@ func (c *Connectors) addNodeHealth(ctx context.Context, raw map[string]any) erro
 		return fmt.Errorf("kubernetes store connector settings: %w", err)
 	}
 
-	queue := c.queue(ctx, "nodeHealth")
+	// The DaemonSet keeps a failed write for the retry window of the store connector, as it does for PostgreSQL. An
+	// API server that restarts refuses each attempt at once. With the retry count alone, the DaemonSet drops the write
+	// after about 3.5 s, and it already replied to the monitor.
+	retryWindow, err := retryWindowSetting(raw)
+	if err != nil {
+		return fmt.Errorf("kubernetes store connector settings: %w", err)
+	}
+
+	queue := c.kubernetesQueue(ctx, "nodeHealth")
 
 	connector, err := nodehealth.Initialize(ctx, queue, c.opts.KubeconfigPath, c.k8s.QPS, c.k8s.Burst,
-		copyIdleTime, int(maxRetries))
+		copyIdleTime, int(maxRetries), retryWindow)
 	if err != nil {
 		return fmt.Errorf("failed to initialize Kubernetes store connector: %w", err)
 	}
@@ -223,12 +237,16 @@ func (c *Connectors) addKubernetes(ctx context.Context, raw map[string]any) erro
 		return nil
 	}
 
-	queue := c.queue(ctx, "kubernetes")
+	queue := c.kubernetesQueue(ctx, "kubernetes")
 
 	connector, _, err := kubernetes.InitializeK8sConnector(
 		ctx, queue, c.k8s.QPS, c.k8s.Burst, c.stopCh, c.k8s.K8sConnectorConfig, c.opts.KubeconfigPath)
 	if err != nil {
 		return fmt.Errorf("failed to initialize Kubernetes connector: %w", err)
+	}
+
+	if c.BeforeDedup != nil {
+		connector.EnableTargetUIDGuard()
 	}
 
 	c.add(ctx, queue, "kubernetes", connector, true)
@@ -285,6 +303,20 @@ func (c *Connectors) addProm(ctx context.Context, raw map[string]any) {
 	// Counting cannot fail, so there is nothing to bound: health_events_total
 	// counts every batch the handler accepted, in both roles.
 	c.add(ctx, queue, "prom", prom.InitializePromConnector(queue), false)
+}
+
+// kubernetesQueue bounds the backlog of both NodeHealth and Node condition writes
+// in Kubernetes mode. Allow one client burst, at most two seconds of sustained QPS.
+// A normal single-node update takes several API calls. Leave the rest of the ten
+// second drain window for those calls. An outage can still outlast the window.
+func (c *Connectors) kubernetesQueue(ctx context.Context, name string) *ringbuffer.RingBuffer {
+	queue := c.queue(ctx, name)
+	if queue != nil && (name == "nodeHealth" || c.BeforeDedup != nil) {
+		capacity := max(1, min(c.k8s.Burst, int(2*c.k8s.QPS)))
+		c.limits.Add(queue, capacity)
+	}
+
+	return queue
 }
 
 // queue returns a new ring buffer on the queued path, nil otherwise.
@@ -453,5 +485,42 @@ func (c *Connectors) stopLoops() {
 
 	for _, loop := range c.loops {
 		loop.stop()
+	}
+}
+
+// storeRetryWindow reads StoreConnectorRetryWindow, how long the store
+// connector keeps retrying a failed PostgreSQL write. A MongoDB write waits
+// for a reachable server itself, so MongoDB keeps no window and its retries
+// stay as StoreConnectorMaxRetries sets them. An absent or zero value selects
+// store.DefaultPostgreSQLRetryWindow, as a chart that predates the key renders
+// none, and a negative or unreadable one is refused.
+func storeRetryWindow(raw map[string]any) (time.Duration, error) {
+	if !configfile.Bool(raw, "enablePostgresDBStorePlatformConnector") {
+		return 0, nil
+	}
+
+	return retryWindowSetting(raw)
+}
+
+// retryWindowSetting reads StoreConnectorRetryWindow, how long a store connector keeps a failed write of the DaemonSet
+// once its retries are used. An absent or zero value selects store.DefaultPostgreSQLRetryWindow, as a chart that
+// predates the key renders none, and a negative or unreadable one is refused.
+func retryWindowSetting(raw map[string]any) (time.Duration, error) {
+	if _, ok := raw["StoreConnectorRetryWindow"]; !ok {
+		return store.DefaultPostgreSQLRetryWindow, nil
+	}
+
+	window, err := configfile.Duration(raw, "StoreConnectorRetryWindow")
+	if err != nil {
+		return 0, err
+	}
+
+	switch {
+	case window < 0:
+		return 0, fmt.Errorf("StoreConnectorRetryWindow must not be negative, got %s", window)
+	case window == 0:
+		return store.DefaultPostgreSQLRetryWindow, nil
+	default:
+		return window, nil
 	}
 }

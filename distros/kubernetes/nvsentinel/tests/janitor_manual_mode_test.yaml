@@ -32,7 +32,7 @@ tests:
       # No controller emits the key, so janitor applies config.manualMode to each of them.
       - matchRegex:
           path: data["config.yaml"]
-          pattern: 'rebootNodeController:\n  enabled: true\n  timeout: 25m\n\nterminateNodeController:\n  enabled: true\n  timeout: 25m\n\ngpuResetController:\n  enabled: true\n  timeout: 25m\n  resetJob:'
+          pattern: 'rebootNodeController:\n  enabled: true\n  timeout: 25m\n\nterminateNodeController:\n  enabled: true\n  timeout: 25m\n  rateLimit:\n    maxTerminations: 0\n    window: "1m"\n\ngpuResetController:\n  enabled: true\n  timeout: 25m\n  resetJob:'
 
   - it: leaves every controller inheriting when only the global value is set
     set:
@@ -43,7 +43,7 @@ tests:
           pattern: 'global:\n  timeout: 25m\n  manualMode: true\n'
       - matchRegex:
           path: data["config.yaml"]
-          pattern: 'rebootNodeController:\n  enabled: true\n  timeout: 25m\n\nterminateNodeController:\n  enabled: true\n  timeout: 25m\n\ngpuResetController:\n  enabled: true\n  timeout: 25m\n  resetJob:'
+          pattern: 'rebootNodeController:\n  enabled: true\n  timeout: 25m\n\nterminateNodeController:\n  enabled: true\n  timeout: 25m\n  rateLimit:\n    maxTerminations: 0\n    window: "1m"\n\ngpuResetController:\n  enabled: true\n  timeout: 25m\n  resetJob:'
 
   - it: lets one controller opt out of a global manual mode
     set:
@@ -56,7 +56,7 @@ tests:
       # Reboot and terminate still inherit the global true.
       - matchRegex:
           path: data["config.yaml"]
-          pattern: 'rebootNodeController:\n  enabled: true\n  timeout: 25m\n\nterminateNodeController:\n  enabled: true\n  timeout: 25m\n\ngpuResetController:'
+          pattern: 'rebootNodeController:\n  enabled: true\n  timeout: 25m\n\nterminateNodeController:\n  enabled: true\n  timeout: 25m\n  rateLimit:\n    maxTerminations: 0\n    window: "1m"\n\ngpuResetController:'
       - matchRegex:
           path: data["config.yaml"]
           pattern: 'gpuResetController:\n  enabled: true\n  timeout: 25m\n  manualMode: false\n'

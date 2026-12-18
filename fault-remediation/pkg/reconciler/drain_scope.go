@@ -25,7 +25,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
-	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/common"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/events"
@@ -115,7 +114,7 @@ func (r *FaultRemediationReconciler) tryRejectUncoveredEvent(
 func recordDrainScopeMismatch(ctx context.Context, span oteltrace.Span, healthEventWithStatus *events.HealthEventDoc,
 	groupConfig *common.EquivalenceGroupConfig) error {
 	nodeName := healthEventWithStatus.HealthEvent.GetNodeName()
-	action := model.GetEffectiveActionName(healthEventWithStatus.HealthEvent)
+	action := healthEventWithStatus.ActionName()
 	drained := healthEventWithStatus.HealthEventStatus.GetDrainDecision().GetScope()
 
 	err := fmt.Errorf("%w: event %s drained only %s %s, and action %s acts on %s",

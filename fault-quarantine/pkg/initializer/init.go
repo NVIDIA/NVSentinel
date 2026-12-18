@@ -40,8 +40,8 @@ type InitializationParams struct {
 	DryRun                      bool
 	CircuitBreakerEnabled       bool
 	DatabaseClientCertMountPath string
-	GPUNodeLabelKey             string
-	GPUNodeLabelValue           string
+	ManagedNodeLabelKey         string
+	ManagedNodeLabelValue       string
 	KubernetesClientRateLimits  kubeclient.RateLimitConfig
 }
 
@@ -57,15 +57,20 @@ type Components struct {
 func InitializeAll(ctx context.Context, params InitializationParams) (*Components, error) {
 	slog.InfoContext(ctx, "Starting fault quarantine module initialization")
 
-	tokenConfig, err := storeconfig.TokenConfigFromEnv("fault-quarantine")
-	if err != nil {
-		return nil, fmt.Errorf("failed to load token configuration: %w", err)
-	}
-
 	// Load datastore configuration using new pattern
 	datastoreConfig, err := datastore.LoadDatastoreConfig()
 	if err != nil {
 		return nil, fmt.Errorf("failed to load datastore configuration: %w", err)
+	}
+
+	// Kubernetes mode keeps no resume token, so it needs no MongoDB settings (ADR-067).
+	var tokenConfig storeconfig.TokenConfig
+
+	if datastoreConfig.Provider != datastore.ProviderKubernetes {
+		tokenConfig, err = storeconfig.TokenConfigFromEnv("fault-quarantine")
+		if err != nil {
+			return nil, fmt.Errorf("failed to load token configuration: %w", err)
+		}
 	}
 
 	builder := client.GetPipelineBuilder()
@@ -85,12 +90,12 @@ func InitializeAll(ctx context.Context, params InitializationParams) (*Component
 	// evaluators compile the same expressions later, after the cache has
 	// synced, which is far too late to decide what the cache keeps.
 	retained := nodecache.Derive(tomlCfg, nodecache.Operational{
-		GPUNodeLabelKey: params.GPUNodeLabelKey,
+		ManagedNodeLabelKey: params.ManagedNodeLabelKey,
 	})
 
 	k8sClient, err := informer.NewFaultQuarantineClient(
 		params.KubeconfigPath, params.DryRun, 30*time.Minute,
-		params.GPUNodeLabelKey, params.GPUNodeLabelValue, params.KubernetesClientRateLimits,
+		params.ManagedNodeLabelKey, params.ManagedNodeLabelValue, params.KubernetesClientRateLimits,
 		retained,
 	)
 	if err != nil {
@@ -98,6 +103,12 @@ func InitializeAll(ctx context.Context, params InitializationParams) (*Component
 	}
 
 	slog.InfoContext(ctx, "Successfully initialized kubernetes client with embedded node informer")
+
+	if datastoreConfig.Provider == datastore.ProviderKubernetes {
+		// The kubernetes provider builds its NodeHealth client from the client configuration of the module (ADR-067).
+		datastoreConfig.RESTConfig = k8sClient.RESTConfig()
+		tomlCfg.CircuitBreaker.StandingFloor = 2
+	}
 
 	circuitBreaker, err := setupCircuitBreaker(ctx, params, tomlCfg, k8sClient)
 	if err != nil {
@@ -218,6 +229,7 @@ func initializeCircuitBreaker(
 		TripMaxNodes:              cbConfig.MaxNodes,
 		TripMaxCordonedNodes:      cbConfig.MaxCordonedNodes,
 		TripMaxCordonedPercentage: float64(cbConfig.MaxCordonedPercentage),
+		StandingFloor:             cbConfig.StandingFloor,
 		K8sClient:                 k8sClient,
 		ConfigMapName:             circuitBreakerName,
 		ConfigMapNamespace:        namespace,

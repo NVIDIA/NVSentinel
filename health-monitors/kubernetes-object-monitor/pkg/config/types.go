@@ -90,6 +90,9 @@ type ResourceInfo struct {
 	Kind      string
 	Namespace string
 	Name      string
+
+	// TargetNodeUID pins a reassignment or its recovery to one Node instance.
+	TargetNodeUID string
 }
 
 // GVK returns a string representation of the Group/Version/Kind.

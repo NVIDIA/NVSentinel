@@ -2969,6 +2969,46 @@ class TestPlatformConnectors(unittest.TestCase):
             assert event.metadata["dcgm_mode"] == "remote"
             assert event.processingStrategy == platformconnector_pb2.EXECUTE_REMEDIATION
 
+    def test_only_unhealthy_events_set_force_publish(self) -> None:
+        """Each unhealthy event sets forcePublish, so that Kubernetes mode also writes the first report of an open
+        fault after a restart. No healthy event sets it."""
+        with self._running_connector(nvswitch_store_only=False) as (servicer, processor):
+            events: list[platformconnector_pb2.HealthEvent] = []
+            processor.health_event_occurred(
+                {
+                    "DCGM_HEALTH_WATCH_PCIE": dcgmtypes.HealthDetails(
+                        status=dcgmtypes.HealthStatus.FAIL,
+                        entity_failures={
+                            0: [dcgmtypes.ErrorDetails(code="GPU_ERROR", message="GPU 0 failed")],
+                            (dcgm_fields.DCGM_FE_SWITCH, 0): [
+                                dcgmtypes.ErrorDetails(code="SWITCH_ERROR", message="NVSwitch 0 failed")
+                            ],
+                        },
+                    )
+                },
+                [0, 1],
+                [0, 1],
+            )
+            events.extend(servicer.health_events)
+            assert processor.dcgm_connectivity_failed() is True
+            events.extend(servicer.health_events)
+            assert processor.dcgm_probe_unresponsive("dcgm_health_check", 42.5, "local-managed") is True
+            events.extend(servicer.health_events)
+
+        unhealthy = [event for event in events if not event.isHealthy]
+        assert sorted((event.componentClass, event.checkName) for event in unhealthy) == [
+            ("GPU", "GpuDcgmConnectivityFailure"),
+            ("GPU", "GpuDcgmUnresponsive"),
+            ("GPU", "GpuPcieWatch"),
+            ("NVSWITCH", "GpuPcieWatch"),
+        ]
+        for event in unhealthy:
+            assert event.metadata.get("forcePublish") == "true", event
+        healthy = [event for event in events if event.isHealthy]
+        assert {event.componentClass for event in healthy} == {"GPU", "NVSWITCH"}
+        for event in healthy:
+            assert "forcePublish" not in event.metadata, event
+
     def test_remote_probe_hang_respects_probe_store_only_and_clears_with_same_strategy(self):
         """Remote probe hangs honor the probe setting across recovery and restart."""
         with self._running_connector(store_only_checks=frozenset({"GpuDcgmUnresponsive"})) as (
@@ -4338,3 +4378,80 @@ class TestPlatformConnectorTokenAuth(unittest.TestCase):
                 assert result is False
                 assert stub.HealthEventOccurredV1.call_count > 1
                 assert processor.entity_cache == {}
+
+
+class TestDisabledPassiveWatchInventory(unittest.TestCase):
+    def test_held_recoveries_for_disabled_passive_watches_are_dropped_on_startup(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ghm_disabled_watch_inv_") as tmpdir:
+            state_path = os.path.join(tmpdir, "state")
+            with open(state_path, "w") as f:
+                f.write("boot-1")
+            inv_path = os.path.join(tmpdir, "gpu-inventory.json")
+            gpu_entities = (("GPU", "0"), ("PCI", "0000:01:00.0"), ("GPU_UUID", "GPU-old"))
+            platform_connector.device_inventory.save(
+                inv_path,
+                {
+                    "GPU-new": platform_connector.device_inventory.GpuRecord(
+                        uuid="GPU-new", index="0", pci="0000:01:00.0"
+                    )
+                },
+                held=[
+                    platform_connector.device_inventory.HeldRecovery(
+                        watch="DCGM_HEALTH_WATCH_PCIE", gpu_uuid="GPU-new", entities=gpu_entities
+                    ),
+                    platform_connector.device_inventory.HeldRecovery(
+                        watch="DCGM_HEALTH_WATCH_THERMAL_MARGIN", gpu_uuid="GPU-new", entities=gpu_entities
+                    ),
+                ],
+            )
+            processor = platform_connector.PlatformConnectorEventProcessor(
+                config=platform_connector.PlatformConnectorConfig(
+                    socket_path=os.path.join(tmpdir, "nvsentinel.sock"),
+                    node_name=node_name,
+                    dcgm_errors_info_dict={},
+                    state_file_path=state_path,
+                    metadata_path=os.path.join(tmpdir, "metadata.json"),
+                    processing_strategy=platformconnector_pb2.EXECUTE_REMEDIATION,
+                    inventory_file_path=inv_path,
+                    enabled_field_watches=frozenset({"DCGM_HEALTH_WATCH_THERMAL_MARGIN"}),
+                    health_watches_enabled=False,
+                ),
+                exit=Event(),
+            )
+            assert [h.watch for h in processor._held_recoveries] == ["DCGM_HEALTH_WATCH_THERMAL_MARGIN"]
+
+    def test_connectivity_failure_recovers_when_health_details_is_empty(self) -> None:
+        """Even with passive watches disabled and no field watches enabled, connectivity recovery clears."""
+        with tempfile.TemporaryDirectory(prefix="ghm_empty_snapshot_conn_") as tmpdir:
+            state_path = os.path.join(tmpdir, "state")
+            with open(state_path, "w") as f:
+                f.write("boot-1")
+            processor = platform_connector.PlatformConnectorEventProcessor(
+                config=platform_connector.PlatformConnectorConfig(
+                    socket_path=os.path.join(tmpdir, "nvsentinel.sock"),
+                    node_name=node_name,
+                    dcgm_errors_info_dict={},
+                    state_file_path=state_path,
+                    metadata_path=os.path.join(tmpdir, "metadata.json"),
+                    processing_strategy=platformconnector_pb2.EXECUTE_REMEDIATION,
+                    enabled_field_watches=frozenset(),
+                    health_watches_enabled=False,
+                ),
+                exit=Event(),
+            )
+            published: list[platformconnector_pb2.HealthEvent] = []
+            with unittest.mock.patch.object(
+                processor,
+                "send_health_event_with_retries",
+                side_effect=lambda events, **kw: (published.extend(events) or True),
+            ):
+                assert processor.dcgm_connectivity_failed() is True
+                assert len(published) == 1
+                assert published[0].checkName == "GpuDcgmConnectivityFailure"
+                assert published[0].isHealthy is False
+
+                processor.health_event_occurred({}, [0], [])
+
+                assert len(published) == 2
+                assert published[1].checkName == "GpuDcgmConnectivityFailure"
+                assert published[1].isHealthy is True

@@ -395,7 +395,7 @@ This code is a complete health monitor that obeys the contract. The remaining wo
 Package the monitor as a container image with a small multi-stage `Dockerfile` in the monitor directory. The build gets the dependencies from the module proxy, not from local paths. As a result, the build context is only the monitor directory:
 
 ```dockerfile
-FROM public.ecr.aws/docker/library/golang:1.27.3-trixie AS builder
+FROM public.ecr.aws/docker/library/golang:1.27.5-trixie AS builder
 WORKDIR /src
 
 # Manifests first for better layer caching. go.mod/go.sum already pin the

@@ -723,6 +723,61 @@ func TestInformerTransformsIntegrateWithIndexes(t *testing.T) {
 	assert.Equal(t, node.Annotations, cachedNode.Annotations)
 }
 
+// A stop rule reads the live node. It must see the same fields as the cache, so a rule gives
+// the same result whichever copy it reads.
+func TestGetLiveNode_KeepsTheFieldsOfTheCache(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	testEnv := envtest.Environment{}
+	cfg, err := testEnv.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, testEnv.Stop()) })
+
+	client, err := kubernetes.NewForConfig(cfg)
+	require.NoError(t, err)
+
+	node, err := client.CoreV1().Nodes().Create(ctx, &v1.Node{
+		Name:   "node-a",
+		Labels: map[string]string{"pool": "quarantine-only", "unread": "value"},
+		Annotations: map[string]string{
+			common.QuarantineHealthEventAnnotationKey: `{"events":[]}`,
+			"unread": "value",
+		},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	node.Status.Conditions = []v1.NodeCondition{{Type: v1.NodeReady, Status: v1.ConditionTrue}}
+	_, err = client.CoreV1().Nodes().UpdateStatus(ctx, node, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	fields := pruningFields(nil, `"pool" in node.metadata.labels && node.metadata.labels["pool"] == "quarantine-only"`)
+	informers, err := NewInformers(client, 0, new(5), false, modeltest.GPUEntityTypes(), false, "", fields)
+	require.NoError(t, err)
+	require.NoError(t, informers.Run(ctx))
+
+	live, err := informers.GetLiveNode(ctx, node.Name)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"pool": "quarantine-only"}, live.Labels)
+	assert.Equal(t, map[string]string{common.QuarantineHealthEventAnnotationKey: `{"events":[]}`}, live.Annotations)
+	assert.Empty(t, live.Status.Conditions, "the cache drops status, so the live node drops it too")
+
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		cached, cacheErr := informers.GetNode(node.Name)
+		if !assert.NoError(collect, cacheErr) {
+			return
+		}
+
+		assert.Equal(collect, live.ResourceVersion, cached.ResourceVersion)
+		assert.Equal(collect, live.Labels, cached.Labels)
+		assert.Equal(collect, live.Annotations, cached.Annotations)
+		assert.Equal(collect, live.Status, cached.Status)
+	}, 10*time.Second, 100*time.Millisecond)
+
+	_, err = informers.GetLiveNode(ctx, "absent-node")
+	require.Error(t, err)
+}
+
 func TestEventRecorderAggregatesNodeEvents(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

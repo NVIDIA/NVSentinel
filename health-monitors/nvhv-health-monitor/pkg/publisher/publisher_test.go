@@ -19,6 +19,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -59,7 +60,13 @@ func TestPublishSendsOneBatchAndCountsEvents(t *testing.T) {
 	p := New(client, testTarget, "pub-node")
 
 	published := func(check string) float64 {
-		return testutil.ToFloat64(metrics.EventsPublished.WithLabelValues("pub-node", check, "true", "false"))
+		// Labels by name, so a renamed label fails here instead of drifting from METRICS.md.
+		c, err := metrics.EventsPublished.GetMetricWith(prometheus.Labels{
+			"node": "pub-node", "check_name": check, "is_fatal": "true", "is_healthy": "false",
+		})
+		require.NoError(t, err)
+
+		return testutil.ToFloat64(c)
 	}
 	before := published("NVHVa")
 

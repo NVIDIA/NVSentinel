@@ -4,6 +4,8 @@
 
 NVSentinel uses OpenTelemetry distributed tracing to provide end-to-end visibility into the lifecycle of every health event as it moves through the break-fix workflow. A single trace follows one health event from detection through quarantine, drain, and remediation across all NVSentinel modules. These modules are platform-connector, fault-quarantine, node-drainer, fault-remediation, health-events-analyzer, janitor, janitor-provider, and event-exporter.
 
+In [Kubernetes mode](kubernetes-mode.md), no single trace follows a health event. See [Trace Context Propagation](#trace-context-propagation).
+
 To debug an issue, you do not need to correlate logs across multiple services manually. Instead, you can find a single trace and see the complete journey, timing, and outcome of any health event in one view. This works for issues such as "Why was a node not remediated?" and "Why did fault-quarantine take longer than expected to handle an event?".
 
 ### Why Do You Need This?
@@ -108,6 +110,8 @@ NVSentinel modules do not communicate with each other through HTTP or gRPC (exce
 | janitor → janitor-provider | Synchronous gRPC | W3C `traceparent` header (automatic with `otelgrpc`) |
 
 Each module reads the upstream trace context, creates a linked span in the same trace, and writes its own span ID for the next module. The result is a single trace that spans all modules.
+
+In Kubernetes mode, the NodeHealth objects keep no trace ID. Thus, each pass of fault-quarantine, node-drainer and fault-remediation on a node starts a new trace. The maintenance CRs get an empty trace ID, so janitor also starts a new trace for each maintenance CR.
 
 ### Log-Trace Correlation
 

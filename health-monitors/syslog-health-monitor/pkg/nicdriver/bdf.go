@@ -14,11 +14,15 @@
 
 package nicdriver
 
-import "regexp"
+import (
+	"regexp"
+
+	"github.com/nvidia/nvsentinel/health-monitors/syslog-health-monitor/pkg/patterns"
+)
 
 // reBDF matches a PCI Bus:Device.Function address like "0000:3b:00.0".
 // Case-insensitive hex to handle test fixtures and out-of-tree log sources.
-var reBDF = regexp.MustCompile(`\b([0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F])\b`)
+var reBDF = regexp.MustCompile(`\b(` + patterns.PCIDeviceAddress + patterns.PCIFunction + `)\b`)
 
 // extractBDF returns the first PCI BDF address found in the log line.
 func extractBDF(line string) (string, bool) {

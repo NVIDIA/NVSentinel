@@ -268,11 +268,7 @@ func initActiveMonitor(
 			return nil
 		}
 
-		if cfg.Lambda.MockEventsFilePath != "" {
-			slog.Info("Lambda mock monitor initialized", "eventsFile", cfg.Lambda.MockEventsFilePath)
-		} else {
-			slog.Info("Lambda monitor initialized", "endpoint", cfg.Lambda.APIEndpoint)
-		}
+		slog.Info("Lambda monitor initialized")
 
 		return lambdaMonitor
 	}

@@ -22,6 +22,15 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
 spec:
   replicas: {{ .Values.replicaCount }}
+  {{- $kubernetes := eq (((.Values.global).datastore).provider | default "") "kubernetes" }}
+  {{- if $kubernetes }}
+  {{- /* A second monitor can miss a record that moves from the ConfigMap to a Node during startup. */}}
+  {{- if not (has (toString .Values.replicaCount) (list "0" "1")) }}
+  {{- fail "kubernetes-object-monitor.replicaCount must be 0 or 1 in Kubernetes mode" }}
+  {{- end }}
+  strategy:
+    type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       {{- include "kubernetes-object-monitor.selectorLabels" . | nindent 6 }}
@@ -93,6 +102,14 @@ spec:
             timeoutSeconds: 3
             failureThreshold: 3
           env:
+            {{- if $kubernetes }}
+            - name: DATASTORE_PROVIDER
+              value: "kubernetes"
+            - name: KOM_RECOVERY_NAMESPACE
+              value: {{ .Release.Namespace | quote }}
+            - name: KOM_RECOVERY_CONFIGMAP
+              value: {{ include "kubernetes-object-monitor.recoveryName" . | quote }}
+            {{- end }}
             - name: LOG_LEVEL
               value: "{{ .Values.logLevel }}"
             {{- with include "kubernetes-object-monitor.publish.envVars" . }}

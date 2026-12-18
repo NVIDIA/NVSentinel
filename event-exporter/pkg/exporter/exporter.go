@@ -502,7 +502,9 @@ func (e *HealthEventsExporter) publishWithRetry(ctx context.Context, event *pb.H
 		Cap:      e.cfg.Exporter.FailureHandling.GetMaxBackoff(),
 	}
 
-	err := wait.ExponentialBackoffWithContext(ctx, backoffConfig, func(ctx context.Context) (bool, error) {
+	// DelayFunc keeps returning the jittered Cap once it is reached, while ExponentialBackoff
+	// would stop retrying there. The condition below enforces MaxRetries.
+	err := backoffConfig.DelayFunc().Until(ctx, true, true, func(ctx context.Context) (bool, error) {
 		if attempt > 0 {
 			slog.InfoContext(ctx, "Publish failed, retrying", "attempt", attempt)
 		}
@@ -521,6 +523,10 @@ func (e *HealthEventsExporter) publishWithRetry(ctx context.Context, event *pb.H
 			"attempt", attempt,
 			"maxRetries", e.cfg.Exporter.FailureHandling.MaxRetries,
 			"error", publishErr)
+
+		if attempt > e.cfg.Exporter.FailureHandling.MaxRetries {
+			return false, wait.ErrorInterrupted(nil)
+		}
 
 		return false, nil
 	})

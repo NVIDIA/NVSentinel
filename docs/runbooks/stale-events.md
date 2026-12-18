@@ -2,7 +2,7 @@
 
 ## Overview
 
-NVSentinel uses MongoDB change streams to watch for new health events. These change streams use resume tokens to track their position in the stream. In some cases, these tokens can become stale. Then the fault handling modules cannot resume the change stream. This runbook tells you how to make the fault handling modules skip the health events that accumulated.
+NVSentinel uses MongoDB change streams to watch for new health events. These change streams use resume tokens to track their position in the stream. In some cases, these tokens can become stale. Then the fault handling modules cannot resume the change stream. This runbook tells you how to make the fault handling modules skip the health events that accumulated. It applies only with a datastore, because [Kubernetes mode](../kubernetes-mode.md) has no change stream and no resume token.
 
 **Prerequisites:**
 
