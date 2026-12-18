@@ -96,13 +96,17 @@ func prepareLadderNode(ctx context.Context, t *testing.T, r *FaultRemediationRec
 		CheckName: ladderCheck, NodeName: nodeName, IsFatal: true})
 }
 
-// prepareLadderNodeFor creates the node of the event, which fault-quarantine quarantined for the event.
-func prepareLadderNodeFor(ctx context.Context, t *testing.T, r *FaultRemediationReconciler, he *protos.HealthEvent) {
+// prepareLadderNodeFor creates the node of the event, which fault-quarantine quarantined for the event and the others.
+func prepareLadderNodeFor(ctx context.Context, t *testing.T, r *FaultRemediationReconciler, he *protos.HealthEvent,
+	others ...*protos.HealthEvent) {
 	t.Helper()
 
 	nodeName := he.GetNodeName()
 	quarantined := fqannotation.NewHealthEventsAnnotationMap()
-	quarantined.AddOrUpdateEvent(he)
+
+	for _, event := range append([]*protos.HealthEvent{he}, others...) {
+		quarantined.AddOrUpdateEvent(event)
+	}
 
 	value, err := json.Marshal(quarantined)
 	require.NoError(t, err)
@@ -545,6 +549,70 @@ func TestEscalation_LostRecordOfATier_HealthyEventWaitsForItsCR(t *testing.T) {
 
 	_, ok = escalationState(ctx, t, r, nodeName)
 	assert.False(t, ok, "the healthy event must clear the ladder once the CR finished")
+}
+
+// TestEscalation_LostRecordOfATier_KeepsTheRunningCROfAnotherFault shows that when the record of the second tier fails
+// after its CR was created, and another fault then creates a CR in the same equivalence group, the later adoption of
+// the second tier keeps the group on the CR of the other fault while that CR runs.
+func TestEscalation_LostRecordOfATier_KeepsTheRunningCROfAnotherFault(t *testing.T) {
+	ctx, cancel := context.WithTimeout(testContext, 60*time.Second)
+	defer cancel()
+
+	// While armed, the write that records the second tier on the node fails. The second tier runs RESTART_BM.
+	var failTierRecord atomic.Bool
+
+	c := &failingUpdateClient{Client: ctrlRuntimeClient, fail: func(obj ctrlclient.Object) bool {
+		return failTierRecord.Load() && strings.Contains(obj.GetAnnotations()[annotation.AnnotationKey],
+			`"actionName":"RESTART_BM"`)
+	}}
+
+	r := newEscalationReconcilerWith(t, c, true, 0)
+	nodeName := "test-node-escalation-lost-record-other-fault"
+	prepareLadderNodeFor(ctx, t, r, &protos.HealthEvent{Agent: ladderAgent, ComponentClass: ladderClass,
+		CheckName: ladderCheck, NodeName: nodeName, IsFatal: true},
+		&protos.HealthEvent{Agent: ladderAgent, ComponentClass: ladderClass, CheckName: "OtherCheck",
+			NodeName: nodeName, IsFatal: true})
+
+	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-lost-other-1", testLadder, time.Now(), false)
+
+	first, ok := escalationState(ctx, t, r, nodeName)
+	require.True(t, ok)
+	setTierCRStatus(ctx, t, r, first.Request(), "Failed")
+
+	failTierRecord.Store(true)
+	require.Error(t, tryReconcileCheckEvent(ctx, r, nodeName, "ladder-lost-other-2", ladderCheck, testLadder,
+		time.Now(), false))
+	failTierRecord.Store(false)
+	syncRemediationState(ctx, t, r, nodeName)
+
+	recorded, _ := escalationState(ctx, t, r, nodeName)
+	require.NotNil(t, recorded.Pending, "the record of the second tier must have failed")
+
+	// The group no longer records the failed CR of the first tier, so another fault of the group creates its own CR.
+	reconcileCheckEvent(ctx, t, r, nodeName, "other-fault-1", "OtherCheck", nil, time.Now(), false)
+
+	state, _, err := r.annotationManager.GetRemediationState(ctx, nodeName)
+	require.NoError(t, err)
+
+	other := state.EquivalenceGroups["restart"].MaintenanceCR
+	require.NotEqual(t, first.Request(), other, "the other fault must have created a CR")
+	require.NotEqual(t, recorded.Pending.Request, other)
+	setTierCRStatus(ctx, t, r, other, "InProgress")
+	setTierCRStatus(ctx, t, r, recorded.Pending.Request, "InProgress")
+
+	reconcileFaultEvent(ctx, t, r, nodeName, "ladder-lost-other-3", testLadder, time.Now(), false)
+
+	current, _ := escalationState(ctx, t, r, nodeName)
+	assert.Equal(t, 2, current.Tier, "the CR of the second tier must be recorded")
+	assert.Equal(t, recorded.Pending.Request, current.Request())
+	assert.Equal(t, "restart", current.Group)
+
+	state, _, err = r.annotationManager.GetRemediationState(ctx, nodeName)
+	require.NoError(t, err)
+	assert.Equal(t, other, state.EquivalenceGroups["restart"].MaintenanceCR,
+		"the equivalence group must keep the running CR of the other fault")
+
+	assert.Len(t, rebootNodesOf(ctx, t, nodeName), 3, "the adoption must not create a CR")
 }
 
 // TestEscalation_FaultNoLongerQuarantined_DoesNotEndTheLadder shows that a late event of a fault that fault-quarantine

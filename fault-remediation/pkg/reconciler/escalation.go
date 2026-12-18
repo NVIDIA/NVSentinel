@@ -389,15 +389,49 @@ func (r *FaultRemediationReconciler) resolvePending(ctx context.Context, nodeNam
 }
 
 // recordAdoptedRequest writes the records that the failed write left out: the tier of the fault and, as for any CR,
-// the CR of its equivalence group, which events of other faults in the group check before they create a CR.
+// the CR of its equivalence group, which events of other faults in the group check before they create a CR. If
+// another fault created a CR in the group meanwhile and that CR still runs, the group keeps that CR, so that the
+// events of other faults keep waiting for it.
 func (r *FaultRemediationReconciler) recordAdoptedRequest(ctx context.Context, nodeName, key string, ladder []string,
 	pending annotation.EscalationRequest) error {
 	tier := annotation.EscalationTier{Key: key, Ladder: ladder, Tier: pending.Tier}
 
-	if pending.Group == "" {
-		return r.annotationManager.RecordEscalationTier(ctx, nodeName, tier, pending.Request, "")
+	held, err := r.groupHeldByAnotherCR(ctx, nodeName, pending)
+	if err != nil {
+		return err
+	}
+
+	if pending.Group == "" || held {
+		return r.annotationManager.RecordEscalationTier(ctx, nodeName, tier, pending.Request, pending.Group)
 	}
 
 	return r.annotationManager.UpdateRemediationState(ctx, nodeName, pending.Group, pending.Request, tier.Action(),
 		&tier)
+}
+
+// groupHeldByAnotherCR reports whether the equivalence group of the pending request records another CR that is still
+// in progress.
+func (r *FaultRemediationReconciler) groupHeldByAnotherCR(ctx context.Context, nodeName string,
+	pending annotation.EscalationRequest) (bool, error) {
+	if pending.Group == "" {
+		return false, nil
+	}
+
+	state, _, err := r.annotationManager.GetRemediationState(ctx, nodeName)
+	if err != nil {
+		return false, fmt.Errorf("failed to read the remediation state of node %s: %w", nodeName, err)
+	}
+
+	owner := state.EquivalenceGroups[pending.Group]
+	if owner.MaintenanceCR == "" || owner.MaintenanceCR == pending.Request {
+		return false, nil
+	}
+
+	crState, _, err := r.Config.RemediationClient.GetStatusChecker().GetCRResult(ctx, owner.ActionName,
+		owner.MaintenanceCR, pending.Group)
+	if err != nil {
+		return false, fmt.Errorf("failed to read the CR of equivalence group %s: %w", pending.Group, err)
+	}
+
+	return crState == crstatus.CRStateInProgress, nil
 }
