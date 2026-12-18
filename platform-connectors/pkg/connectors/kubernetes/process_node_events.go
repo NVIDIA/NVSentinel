@@ -389,9 +389,9 @@ func isNoHealthFailureMessage(msg string) bool {
 }
 
 func (r *K8sConnector) addMessageIfNotExist(messages []string, healthEvent *protos.HealthEvent) []string {
-	newMessage := r.constructHealthEventMessage(healthEvent)
+	newMessage := r.constructConditionMessage(healthEvent)
 
-	for _, msg := range messages {
+	for i, msg := range messages {
 		if fmt.Sprintf("%s;", msg) == newMessage {
 			return messages
 		}
@@ -401,6 +401,13 @@ func (r *K8sConnector) addMessageIfNotExist(messages []string, healthEvent *prot
 		// the text, so without this a saturated message would gain the fault
 		// again, move it, and count as a change on every repeat.
 		if messagesMatchByIdentity(msg, newMessage[:len(newMessage)-1]) {
+			// An entry written before detail entities had their own form names
+			// them as TYPE:VALUE. A repeat with detailEntities replaces it, so
+			// that a recovery can clear it without naming them.
+			if detailEntityTokens(newMessage) > detailEntityTokens(msg) {
+				messages[i] = newMessage[:len(newMessage)-1]
+			}
+
 			return messages
 		}
 	}
@@ -445,6 +452,12 @@ func messagesMatchByIdentity(a, b string) bool {
 
 	if aRA != bRA || !slices.Equal(aErr, bErr) || len(aEnt) != len(bEnt) {
 		return false
+	}
+
+	// A detail entity names the same entity as TYPE=VALUE and as TYPE:VALUE,
+	// the form of entries written before detail entities had their own.
+	for i := range aEnt {
+		aEnt[i], bEnt[i] = colonForm(aEnt[i]), colonForm(bEnt[i])
 	}
 
 	slices.Sort(aEnt)
@@ -996,18 +1009,29 @@ func (r *K8sConnector) fetchHealthEventMessage(healthEvent *protos.HealthEvent) 
 	return message
 }
 
+// constructHealthEventMessage returns the message of a Kubernetes Event for
+// healthEvent. Every entity is written as TYPE:VALUE.
 func (r *K8sConnector) constructHealthEventMessage(healthEvent *protos.HealthEvent) string {
+	return buildHealthEventMessage(healthEvent, nil)
+}
+
+// constructConditionMessage returns the node condition entry for healthEvent.
+// A detail entity is written as TYPE=VALUE, so that recovery matching can leave
+// it out of the identity of the entry (entitiesMatchMessage).
+func (r *K8sConnector) constructConditionMessage(healthEvent *protos.HealthEvent) string {
+	return buildHealthEventMessage(healthEvent, detailEntityTypes(healthEvent))
+}
+
+// buildHealthEventMessage writes the entities whose type is in detail as
+// TYPE=VALUE, and the others as TYPE:VALUE.
+func buildHealthEventMessage(healthEvent *protos.HealthEvent, detail []string) string {
 	var message strings.Builder
 
 	for _, errorCode := range healthEvent.ErrorCode {
 		fmt.Fprintf(&message, "ErrorCode:%s ", errorCode)
 	}
 
-	detail := detailEntityTypes(healthEvent)
-
 	for _, entity := range healthEvent.EntitiesImpacted {
-		// A detail entity is written as TYPE=VALUE, so that recovery matching can
-		// leave it out of the identity of the entry (entitiesMatchMessage).
 		separator := ":"
 		if slices.Contains(detail, entity.EntityType) {
 			separator = detailEntitySeparator
@@ -1409,6 +1433,32 @@ func isDetailEntityToken(token string) bool {
 	colon := strings.Index(token, ":")
 
 	return eq > 0 && eq < len(token)-1 && (colon < 0 || eq < colon)
+}
+
+// colonForm returns a detail entity token as TYPE:VALUE, and any other token
+// unchanged.
+func colonForm(token string) string {
+	if !isDetailEntityToken(token) {
+		return token
+	}
+
+	return strings.Replace(token, detailEntitySeparator, ":", 1)
+}
+
+// detailEntityTokens returns how many detail entity tokens the identity of msg
+// has.
+func detailEntityTokens(msg string) int {
+	_, entities, _ := extractMessageIdentity(msg)
+
+	count := 0
+
+	for _, entity := range entities {
+		if isDetailEntityToken(entity) {
+			count++
+		}
+	}
+
+	return count
 }
 
 // detailEntityTypes returns the entity types that event lists in its

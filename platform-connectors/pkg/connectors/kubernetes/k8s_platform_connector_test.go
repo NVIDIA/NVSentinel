@@ -1225,6 +1225,93 @@ func TestUpdateNodeConditions_XID13DetailEntities(t *testing.T) {
 	assert.Equal(t, NoHealthFailureMsg, condition.Message)
 }
 
+// TestUpdateNodeConditions_XID13RepeatReplacesEarlierEntry (#2780): an XID 13 entry written before detail
+// entities had their own form names GPC, TPC and SM as TYPE:VALUE. A repeat of the fault with detailEntities
+// replaces it, so the recovery after a GPU reset clears the condition. The Kubernetes Event of the fault keeps
+// the TYPE:VALUE form.
+func TestUpdateNodeConditions_XID13RepeatReplacesEarlierEntry(t *testing.T) {
+	const (
+		nodeName  = "testnode-2780-xid13-upgrade"
+		checkName = "NVHVXIDError"
+	)
+
+	entity := func(typ, value string) *protos.Entity { return &protos.Entity{EntityType: typ, EntityValue: value} }
+
+	_, err := clientSet.CoreV1().Nodes().Create(ctx, &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: nodeName},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = clientSet.CoreV1().Nodes().Delete(ctx, nodeName, metav1.DeleteOptions{}) })
+
+	now := time.Now()
+	send := func(offset time.Duration, event *protos.HealthEvent) corev1.NodeCondition {
+		event.NodeName = nodeName
+		event.CheckName = checkName
+		event.GeneratedTimestamp = timestamppb.New(now.Add(offset))
+
+		_, err := k8sConnector.updateNodeConditions(ctx, []*protos.HealthEvent{event})
+		require.NoError(t, err)
+
+		node, err := clientSet.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+		require.NoError(t, err)
+
+		condition, _, found := findNodeCondition(node, checkName)
+		require.True(t, found)
+
+		return condition
+	}
+
+	fault := func(metadata map[string]string) *protos.HealthEvent {
+		return &protos.HealthEvent{
+			IsFatal:   true,
+			ErrorCode: []string{"13"},
+			EntitiesImpacted: []*protos.Entity{
+				entity("PCI", "0000:18:00"), entity("GPU_UUID", "GPU-A"),
+				entity("GPC", "0"), entity("TPC", "1"), entity("SM", "0"),
+			},
+			Metadata:          metadata,
+			Message:           "Graphics Exception",
+			RecommendedAction: protos.RecommendedAction_RESTART_VM,
+		}
+	}
+
+	// The entry that a connector without detail entities wrote.
+	condition := send(0, fault(nil))
+	require.Equal(t,
+		"ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC:0 TPC:1 SM:0 Graphics Exception Recommended Action=RESTART_VM;",
+		condition.Message)
+
+	repeat := fault(map[string]string{model.MetadataDetailEntities: "GPC,TPC,SM"})
+	assert.Equal(t,
+		"ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC:0 TPC:1 SM:0 Graphics Exception Recommended Action=RESTART_VM;",
+		k8sConnector.fetchHealthEventMessage(repeat), "the Event message keeps TYPE:VALUE")
+
+	condition = send(time.Second, repeat)
+	require.Equal(t,
+		"ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC=0 TPC=1 SM=0 Graphics Exception Recommended Action=RESTART_VM;",
+		condition.Message)
+
+	condition = send(2*time.Second, &protos.HealthEvent{
+		IsHealthy:        true,
+		EntitiesImpacted: []*protos.Entity{entity("PCI", "0000:18:00"), entity("GPU_UUID", "GPU-A")},
+	})
+	assert.Equal(t, corev1.ConditionFalse, condition.Status)
+	assert.Equal(t, NoHealthFailureMsg, condition.Message)
+}
+
+// TestDeduplicateMessagesByIdentity_DetailEntityForms: an entry that names a detail entity as TYPE:VALUE and one
+// that names it as TYPE=VALUE are the same fault. Deduplication keeps the later one.
+func TestDeduplicateMessagesByIdentity_DetailEntityForms(t *testing.T) {
+	const (
+		earlier = "ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC:0 TPC:1 SM:0 Graphics Exception Recommended Action=NONE"
+		later   = "ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC=0 TPC=1 SM=0 Graphics Exception Recommended Action=NONE"
+		other   = "ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC=1 TPC=1 SM=0 Graphics Exception Recommended Action=NONE"
+	)
+
+	assert.Equal(t, []string{later, other}, deduplicateMessagesByIdentity([]string{earlier, later, other}))
+}
+
 // TestDetailEntitiesStayInTheIdentityOfACompactedEntry: compaction keeps the detail entities with the identity
 // of an entry, so the identity match and the recovery rule work as on the full entry.
 func TestDetailEntitiesStayInTheIdentityOfACompactedEntry(t *testing.T) {
