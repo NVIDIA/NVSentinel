@@ -383,7 +383,8 @@ mongodb-store:
 # Step 1: Apply the values with your normal Helm upgrade or Argo CD sync.
 # Without the expansion settings, a changed size does not grow an existing PVC.
 
-# Step 2: Watch the PVCs grow. The CAPACITY column shows the new size on every PVC
+# Step 2: Watch the PVCs grow. The CAPACITY column shows the new size on every PVC.
+# If a PVC keeps its old size, stop the watch and go to Step 3 to check its FileSystemResizePending condition
 kubectl -n nvsentinel get pvc -w | grep mongodb
 
 # Step 3: Check that the filesystem of each member grew. A PVC can show the new size before the
@@ -438,7 +439,7 @@ kubectl -n nvsentinel wait --for=condition=Ready pod/mongodb-2 --timeout=10m
 
 After the volumes grow, the crashed members restart, rejoin the replica set and elect a primary. No manual step is usually needed. Check that every MongoDB pod is `Running` and ready, and that the Percona resource shows `ready` or the Bitnami StatefulSet shows `3/3`.
 
-A member that stays in `RECOVERING` is too far behind to catch up from the oplog. Connect with `mongosh` to a member that is running and run `rs.status()` to find it. The helper script in [Datastore Connection](datastore-connection.md) always connects to `mongodb-0` with the Bitnami client certificate. If `mongodb-0` is down, change `POD_NAME` in `scripts/mongodb-shell.sh` to a member that is running. The script does not support the Percona Operator. Connect to a running `mongodb-rs0-*` pod with the credentials of your deployment. Resync that member only while the other members are healthy and one of them is the primary. Delete its PVC and pod, so that it does an initial sync from the primary:
+A member can be in `RECOVERING` while it starts, finishes a rollback or catches up, so do not resync it at once. A resync is only for a member that cannot catch up from the oplog. Connect with `mongosh` to a member that is running and run `rs.status()` to find it. The helper script in [Datastore Connection](datastore-connection.md) always connects to `mongodb-0` with the Bitnami client certificate. If `mongodb-0` is down, change `POD_NAME` in `scripts/mongodb-shell.sh` to a member that is running. The script does not support the Percona Operator. Connect to a running `mongodb-rs0-*` pod with the credentials of your deployment. To decide, compare the member with the primary. Run `rs.printSecondaryReplicationInfo()` on the primary and read the log of the member. If its lag shrinks between two checks a few minutes apart, it is catching up, so wait. Resync it only if the lag does not shrink while it stays in `RECOVERING`, or if its log says that it is too stale to sync from any member. Resync it only while the other members are healthy and one of them is the primary. A resync copies all data from the primary and leaves the replica set with less redundancy until it finishes. Delete its PVC and pod, so that it does an initial sync from the primary:
 
 ```bash
 # Example for the Percona Operator member mongodb-rs0-2. For Bitnami, use mongodb-2 and its datadir PVC
