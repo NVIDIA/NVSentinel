@@ -209,6 +209,21 @@ func (l Limits) Release() {
 	}
 }
 
+// ReleaseQueue gives back the reservation for a single queue when its batch is
+// skipped before dispatch.
+func (l Limits) ReleaseQueue(queue connectors.Connector) {
+	rb, ok := queue.(*RingBuffer)
+	if !ok || rb == nil {
+		return
+	}
+
+	for _, limit := range l {
+		if limit.queue == rb {
+			limit.slots.Release(1)
+		}
+	}
+}
+
 // EnableTargetUIDCompletion configures a NodeHealth queue before it starts.
 func (rb *RingBuffer) EnableTargetUIDCompletion() {
 	rb.waitForTargetUID = true
