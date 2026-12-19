@@ -368,7 +368,9 @@ func (r *Reconciler) endSession(
 
 	result.removed, err = r.cleanEndedSession(ctx, nodeName, result.annotations, change)
 	if err != nil {
-		return result, err
+		// A refused cleanup is refused again for the fault that waits for it, so that fault is not tried again. The
+		// worker still tries the cleanup again.
+		return result, permanentIfRefused(err)
 	}
 
 	r.pendingCancels.remove(nodeName)

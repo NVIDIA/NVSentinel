@@ -31,11 +31,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/coldstart"
+	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/config"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/evaluator"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/eventwatcher"
@@ -660,4 +662,81 @@ func TestE2E_LaterEventIsRefused_WatcherGoesOn(t *testing.T) {
 			f.requireStillRunning(t)
 		})
 	}
+}
+
+// The start of a quarantine can make two more node updates, and each can be refused the same way. One removes the
+// marker of an earlier manual uncordon. The other cleans the node of a quarantine that a manual uncordon ended. The
+// event watcher must not try the event again or stop on it.
+func TestE2E_CleanupBeforeTheQuarantineIsRefused_WatcherGoesOn(t *testing.T) {
+	tests := []struct {
+		name string
+		// arrange brings the node to the state in which the fault needs the cleanup. It returns the checkpoints so far.
+		arrange func(t *testing.T, ctx context.Context, f *liveWatcherFixture) int32
+	}{
+		{
+			name: "the removal of the manual uncordon marker is refused",
+			arrange: func(t *testing.T, ctx context.Context, f *liveWatcherFixture) int32 {
+				f.patchNode(t, ctx, fmt.Sprintf(`{"metadata":{"annotations":{%q:%q}}}`,
+					common.QuarantinedNodeUncordonedManuallyAnnotationKey,
+					common.QuarantinedNodeUncordonedManuallyAnnotationValue))
+
+				require.Eventually(t, func() bool {
+					node, err := f.reconciler.k8sClient.NodeInformer.GetNode(f.nodeName)
+
+					return err == nil && node.Annotations[common.QuarantinedNodeUncordonedManuallyAnnotationKey] != ""
+				}, eventuallyTimeout, statusCheckPollInterval, "the node cache did not get the marker")
+
+				return 0
+			},
+		},
+		{
+			name: "the cleanup after a manual uncordon is refused",
+			arrange: func(t *testing.T, ctx context.Context, f *liveWatcherFixture) int32 {
+				f.quarantineWithFirstEvent(t)
+				f.patchNode(t, ctx, `{"spec":{"unschedulable":false}}`)
+
+				require.Eventually(t, func() bool {
+					return f.transport.refused.Load() > 0
+				}, eventuallyTimeout, statusCheckPollInterval, "the cleanup of the uncordoned node was not refused")
+
+				return 1
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(e2eTestContext, 60*time.Second)
+			defer cancel()
+
+			f := startLiveWatcher(t, ctx, failedQuarantineTestConfig(), shortRetryWindow)
+
+			// Both cleanups write the marker key, and the update that quarantines the node does not.
+			f.transport.refusal.Store(&cordonRefusal{
+				code: http.StatusForbidden, only: common.QuarantinedNodeUncordonedManuallyAnnotationKey,
+			})
+
+			checkpoints := tt.arrange(t, ctx, f)
+
+			eventID := generateTestID()
+			f.sendLiveEvent(eventID, "GpuNvlinkWatch")
+
+			require.Eventually(t, func() bool {
+				return f.changeStream.checkpoints.Load() == checkpoints+1
+			}, eventuallyTimeout, statusCheckPollInterval, "the event watcher did not go on past the refused event")
+			assert.Empty(t, f.dbClient.status(eventID))
+			assert.False(t, f.node(t, ctx).Spec.Unschedulable)
+
+			f.requireStillRunning(t)
+		})
+	}
+}
+
+// patchNode changes the node the way an operator does, not through the transport that refuses updates.
+func (f *liveWatcherFixture) patchNode(t *testing.T, ctx context.Context, mergePatch string) {
+	t.Helper()
+
+	_, err := e2eTestClient.CoreV1().Nodes().Patch(
+		ctx, f.nodeName, types.MergePatchType, []byte(mergePatch), metav1.PatchOptions{})
+	require.NoError(t, err)
 }

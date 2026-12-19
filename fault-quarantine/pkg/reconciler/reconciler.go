@@ -1391,7 +1391,7 @@ func (r *Reconciler) applyQuarantine(
 				attribute.String("fault_quarantine.error.message", err.Error()),
 			)
 
-			return nil, err
+			return nil, permanentIfRefused(err)
 		}
 	}
 
