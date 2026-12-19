@@ -581,6 +581,19 @@ func waitForSidecarIfEnabled(ctx context.Context, nodeName string) error {
 	return nil
 }
 
+// sleepWithContext sleeps for d or returns ctx.Err() if the context is canceled first.
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 // dialWithRetry dials a gRPC target with bounded retries and per-attempt timeout.
 // It also verifies a unix domain socket path exists when scheme unix:// is used.
 func dialWithRetry(ctx context.Context, target string, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
@@ -590,6 +603,10 @@ func dialWithRetry(ctx context.Context, target string, opts ...grpc.DialOption) 
 	)
 
 	for attempt := 1; attempt <= maxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("context canceled before dial attempt %d: %w", attempt, err)
+		}
+
 		slog.Info("Checking platform connector socket availability",
 			"attempt", attempt,
 			"maxRetries", maxRetries,
@@ -604,7 +621,10 @@ func dialWithRetry(ctx context.Context, target string, opts ...grpc.DialOption) 
 					"attempt", attempt, "maxRetries", maxRetries, "error", statErr)
 
 				if attempt < maxRetries {
-					time.Sleep(time.Duration(attempt) * time.Second)
+					if sleepErr := sleepWithContext(ctx, time.Duration(attempt)*time.Second); sleepErr != nil {
+						return nil, fmt.Errorf("platform connector socket wait canceled: %w", sleepErr)
+					}
+
 					continue
 				}
 
@@ -618,7 +638,10 @@ func dialWithRetry(ctx context.Context, target string, opts ...grpc.DialOption) 
 			slog.Warn("Error creating gRPC client", "attempt", attempt, "maxRetries", maxRetries, "error", err)
 
 			if attempt < maxRetries {
-				time.Sleep(time.Duration(attempt) * time.Second)
+				if sleepErr := sleepWithContext(ctx, time.Duration(attempt)*time.Second); sleepErr != nil {
+					return nil, fmt.Errorf("gRPC client dial retry canceled: %w", sleepErr)
+				}
+
 				continue
 			}
 
@@ -629,6 +652,10 @@ func dialWithRetry(ctx context.Context, target string, opts ...grpc.DialOption) 
 		if err := waitUntilReady(ctx, conn, perAttemptTimeout); err != nil {
 			_ = conn.Close()
 
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("gRPC dial canceled while waiting for ready: %w", ctx.Err())
+			}
+
 			slog.Warn("gRPC client not ready before timeout",
 				"attempt", attempt,
 				"maxRetries", maxRetries,
@@ -636,7 +663,10 @@ func dialWithRetry(ctx context.Context, target string, opts ...grpc.DialOption) 
 			)
 
 			if attempt < maxRetries {
-				time.Sleep(time.Duration(attempt) * time.Second)
+				if sleepErr := sleepWithContext(ctx, time.Duration(attempt)*time.Second); sleepErr != nil {
+					return nil, fmt.Errorf("gRPC client ready retry canceled: %w", sleepErr)
+				}
+
 				continue
 			}
 
