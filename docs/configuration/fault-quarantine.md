@@ -95,7 +95,11 @@ For each replayed health event, recovery uses one current snapshot of the node f
 
 A live health event can also end with no quarantine status. This occurs when fault-quarantine cannot update the node, for example because the API server returns an error, or cannot store the status. Fault-quarantine then retries the health event for the time window of the circuit breaker, which [`duration`](#duration) sets. The default is 5 minutes. It waits 1 second before the first retry and doubles the wait after each retry, up to 30 seconds. During this time, fault-quarantine does not process later health events.
 
-If the health event still has no quarantine status at the end of this time, fault-quarantine stops, and Kubernetes restarts the pod. The log of the stopped container contains the message `live event requires replay before checkpointing`. Each startup replays the health event before it processes live health events. While the failure continues, the replay fails, and fault-quarantine stops again with the message `cold-start recovery failed`. A startup in which the replay of a fault fails does not replay healthy health events, so it does not uncordon nodes. Fault-quarantine processes live health events only after a startup completes. To find these stops, examine the restart count of the fault-quarantine pod.
+If the health event still has no quarantine status at the end of this time, fault-quarantine stops, and Kubernetes restarts the pod. The log of the stopped container contains the message `live event requires replay before checkpointing`.
+
+Each startup replays the health event before it processes live health events. While the failure continues, the replay fails, and fault-quarantine stops again with the message `cold-start recovery failed`. A startup in which the replay of a fault fails does not replay healthy health events, so it does not uncordon nodes. Fault-quarantine processes live health events only after a startup completes. To find these stops, examine the restart count of the fault-quarantine pod.
+
+The replay can cordon other nodes before the startup fails. In that case, fault-quarantine stops only when the time window of the circuit breaker has passed since the last cordon. The circuit breaker counts cordons only in memory, so an earlier stop removes these cordons from its count.
 
 Fault-quarantine does not retry a live health event in two cases. In the first case, the node of the health event is not in the cluster. In the second case, the API server or an admission webhook refuses the node update with the HTTP status 400, 403, or 422. In these cases, the health event keeps no quarantine status, and fault-quarantine continues with the next health event. A later startup replays the health event one time.
 
@@ -218,7 +222,7 @@ The denominator is the managed node count, the same one that `percentage` uses. 
 
 #### duration
 
-Time window for tracking cordon events. The circuit breaker counts unique node cordons within this sliding window. Fault-quarantine also uses this time to retry a live health event that has no quarantine status. For more information, see [Change Stream Resume Token](#change-stream-resume-token).
+Time window for tracking cordon events. The circuit breaker counts unique node cordons within this sliding window. Fault-quarantine also uses this time to retry a live health event that has no quarantine status. A startup that fails after a cordon also waits for this time before it stops. For more information, see [Change Stream Resume Token](#change-stream-resume-token).
 
 ### Observability
 

@@ -133,6 +133,10 @@ type Reconciler struct {
 	// pendingCancels tracks the queued nodes that aren't finished yet.
 	pendingCancels pendingCancellations
 
+	// lastCountedCordon is the time of the last node update of this start that applied a cordon which the circuit
+	// breaker counted, in Unix nanoseconds. It is zero until there is one.
+	lastCountedCordon atomic.Int64
+
 	// Kubernetes mode (ADR-067, nodestore_loop.go). All four are zero with a database.
 	nodeStore    datastore.NodeStore
 	loop         *nodeloop.Loop
@@ -380,7 +384,7 @@ func (r *Reconciler) configureColdStart(
 		effectiveColdStartAfter = time.Now().UTC()
 	}
 
-	r.eventWatcher.SetColdStartCallback(func(ctx context.Context) error {
+	recoverEvents := func(ctx context.Context) error {
 		coldStartUntil := time.Now().UTC()
 
 		completed, err := coldstart.Handle(ctx, coldstart.Dependencies{
@@ -416,7 +420,52 @@ func (r *Reconciler) configureColdStart(
 		}
 
 		return nil
+	}
+
+	r.eventWatcher.SetColdStartCallback(func(ctx context.Context) error {
+		err := recoverEvents(ctx)
+		if err != nil {
+			r.waitOutBreakerWindow(ctx)
+		}
+
+		return err
 	})
+}
+
+// waitOutBreakerWindow waits until the window of the circuit breaker has passed since the last cordon that a node got
+// in this start and that the breaker counted (noteAppliedCordon). A start that fails stops after it, and the next
+// start has an empty window. So the stop drops no such cordon that the breaker still counts, as for the stop after a
+// live health event (breakerWindow). Without the wait, each start cordons into an empty window, and the breaker never
+// counts the cordons of two starts together.
+//
+// It returns at once when no node got such a cordon in this start, which includes dry run, a disabled breaker and a
+// start whose only cordon failed, and when fault-quarantine shuts down.
+func (r *Reconciler) waitOutBreakerWindow(ctx context.Context) {
+	last := r.lastCountedCordon.Load()
+	if last == 0 {
+		return
+	}
+
+	window, ok := r.breakerWindow()
+	if !ok {
+		return
+	}
+
+	wait := time.Until(time.Unix(0, last).Add(window))
+	if wait <= 0 {
+		return
+	}
+
+	slog.WarnContext(ctx, "Startup failed after it cordoned a node; waiting for the circuit breaker window before "+
+		"the stop", "wait", wait)
+
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
 }
 
 // setupChangeStreamWatcher creates and unwraps the change stream watcher
@@ -1422,6 +1471,7 @@ func (r *Reconciler) applyQuarantine(
 
 	slog.DebugContext(ctx, "QuarantineNodeAndSetAnnotations completed successfully", "node", event.HealthEvent.NodeName)
 
+	r.noteAppliedCordon(event)
 	r.updateQuarantineMetrics(event.HealthEvent.NodeName, start.taints, start.appliedLabels, start.cordon)
 
 	status := model.Quarantined
@@ -1524,9 +1574,24 @@ func (r *Reconciler) breakerWindow() (time.Duration, bool) {
 
 // recordCordonEventInCircuitBreaker records a cordon event in the circuit breaker if enabled
 func (r *Reconciler) recordCordonEventInCircuitBreaker(event *model.HealthEventWithStatus) {
-	if r.breakerActive() &&
-		(event.HealthEvent.QuarantineOverrides == nil || !event.HealthEvent.QuarantineOverrides.Force) {
+	if r.countsInCircuitBreaker(event) {
 		r.cb.AddCordonEvent(event.HealthEvent.NodeName)
+	}
+}
+
+// countsInCircuitBreaker reports whether the circuit breaker counts the cordon of the event. It does not in dry run,
+// with the breaker off, or for an event with the force override.
+func (r *Reconciler) countsInCircuitBreaker(event *model.HealthEventWithStatus) bool {
+	return r.breakerActive() &&
+		(event.HealthEvent.QuarantineOverrides == nil || !event.HealthEvent.QuarantineOverrides.Force)
+}
+
+// noteAppliedCordon notes the time at which the node got a cordon that the circuit breaker counted. The breaker counts
+// the cordon before the node update, so a cordon that fails is counted too, and it is not noted here. A failed start
+// waits only for the cordons that nodes got (waitOutBreakerWindow).
+func (r *Reconciler) noteAppliedCordon(event *model.HealthEventWithStatus) {
+	if r.countsInCircuitBreaker(event) {
+		r.lastCountedCordon.Store(time.Now().UnixNano())
 	}
 }
 
@@ -1710,6 +1775,10 @@ func (r *Reconciler) applyRuleActionsForEvent(
 	); err != nil {
 		return errors.Join(evaluationErr, permanentIfRefused(fmt.Errorf("%w: apply session actions to node %s: %w",
 			errQuarantinedNodeNotUpdated, event.NodeName, err)))
+	}
+
+	if update.cordon {
+		r.noteAppliedCordon(&model.HealthEventWithStatus{HealthEvent: event})
 	}
 
 	r.updateSessionActionMetrics(update)

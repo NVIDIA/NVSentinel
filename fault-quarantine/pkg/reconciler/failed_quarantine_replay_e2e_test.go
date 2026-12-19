@@ -36,6 +36,7 @@ import (
 	"k8s.io/client-go/rest"
 
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
+	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/breaker"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/coldstart"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/config"
@@ -739,4 +740,137 @@ func (f *liveWatcherFixture) patchNode(t *testing.T, ctx context.Context, mergeP
 	_, err := e2eTestClient.CoreV1().Nodes().Patch(
 		ctx, f.nodeName, types.MergePatchType, []byte(mergePatch), metav1.PatchOptions{})
 	require.NoError(t, err)
+}
+
+// A start replays a fault whose cordon keeps failing, so the start fails. When the same start cordons another node,
+// the circuit breaker counted that cordon, and the event watcher must stop only when the window of the breaker has
+// passed since it. The next start has an empty window, so an earlier stop drops a cordon that the breaker still counts.
+// A start that cordons no node must stop at once. The breaker counts the failed cordon too, but no node got it.
+func TestE2E_StartFails_WatcherStopsWhenTheBreakerWindowHasNoCordonOfTheStart(t *testing.T) {
+	const window = 4 * time.Second
+
+	tests := []struct {
+		name string
+		// otherFault is whether the start also replays a fault for a second node, whose cordon works.
+		otherFault bool
+	}{
+		{name: "the start cordons another node", otherFault: true},
+		{name: "the start cordons no node"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(e2eTestContext, 60*time.Second)
+			defer cancel()
+
+			tomlConfig := failedQuarantineTestConfig()
+			tomlConfig.CircuitBreaker = config.CircuitBreaker{Duration: window.String()}
+
+			// The third node keeps one cordon below the threshold of the breaker.
+			prefix := "e2e-start-wait-" + generateShortTestID()
+			cordoned, failing := prefix+"-cordoned", prefix+"-failing"
+
+			for _, name := range []string{cordoned, failing, prefix + "-spare"} {
+				createE2ETestNode(ctx, t, name, nil, nil, nil, false)
+				t.Cleanup(func() {
+					_ = e2eTestClient.CoreV1().Nodes().Delete(context.Background(), name, metav1.DeleteOptions{})
+				})
+			}
+
+			transport := &internalErrorTransport{path: "/nodes/" + failing}
+			transport.remaining.Store(math.MaxInt32)
+
+			restConfig := rest.CopyConfig(e2eTestEnv.Config)
+			restConfig.WrapTransport = func(next http.RoundTripper) http.RoundTripper {
+				transport.next = next
+
+				return transport
+			}
+
+			clientset, err := kubernetes.NewForConfig(restConfig)
+			require.NoError(t, err)
+
+			r, _, _, cb := setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{
+				TomlConfig: tomlConfig,
+				Clientset:  clientset,
+				CircuitBreakerConfig: &breaker.CircuitBreakerConfig{
+					Namespace: "default", Percentage: 100, Duration: window,
+				},
+			})
+
+			require.Eventually(t, func() bool {
+				totalNodes, _, err := r.k8sClient.NodeInformer.GetNodeCounts()
+
+				return err == nil && totalNodes >= 3
+			}, eventuallyTimeout, statusCheckPollInterval, "the node cache did not get the three nodes")
+
+			ruleSetEvals, err := evaluator.InitializeRuleSetEvaluators(
+				quarantineRuleSetMetas(r.config.TomlConfig.RuleSets), r.k8sClient.NodeInformer)
+			require.NoError(t, err)
+
+			rulesets := r.buildRulesetsConfig()
+
+			dbClient := &liveEventDatabaseClient{&coldStartDatabaseClient{statuses: make(map[string]string)}}
+			watcher := eventwatcher.NewEventWatcher(testutils.NewMockChangeStreamWatcher(), dbClient, time.Minute, r)
+			watcher.SetProcessEventCallback(
+				func(ctx context.Context, event *model.HealthEventWithStatus) (*model.Status, error) {
+					return r.ProcessEvent(ctx, event, ruleSetEvals, rulesets)
+				},
+			)
+			r.eventWatcher = watcher
+
+			cordonedEventID, failingEventID := generateTestID(), generateTestID()
+			unresolved := map[string]string{failingEventID: failing}
+
+			if tt.otherFault {
+				unresolved[cordonedEventID] = cordoned
+			}
+
+			r.configureColdStart(ctx, false, false, time.Now().Add(-time.Hour), &coldStartHealthEventStore{
+				findBatched: func(
+					_ context.Context, _ datastore.QueryBuilder, _ int, fn func([]datastore.HealthEventWithStatus) error,
+				) error {
+					var events []datastore.HealthEventWithStatus
+
+					for eventID, nodeName := range unresolved {
+						if dbClient.status(eventID) == "" {
+							events = append(events, datastore.HealthEventWithStatus{
+								RawEvent: directStoredHealthEvent(eventID, nodeName, "GpuNvlinkWatch", false, true),
+							})
+						}
+					}
+
+					return fn(events)
+				},
+			})
+
+			started := time.Now()
+			stopErr := watcher.Start(ctx)
+			stopped := time.Since(started)
+
+			require.ErrorContains(t, stopErr, "cold-start recovery failed")
+			assert.Positive(t, transport.failed.Load(), "the cordon of the failing node must fail")
+			assert.Empty(t, dbClient.status(failingEventID))
+
+			for nodeName, wantCordon := range map[string]bool{cordoned: tt.otherFault, failing: false} {
+				node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+				require.NoError(t, err)
+				assert.Equal(t, wantCordon, node.Spec.Unschedulable, nodeName)
+			}
+
+			tripped, err := cb.IsTripped(ctx)
+			require.NoError(t, err)
+			assert.False(t, tripped, "the cordons are below the threshold")
+
+			if !tt.otherFault {
+				assert.Less(t, stopped, window/2, "the start waited although no node got a cordon")
+
+				return
+			}
+
+			assert.Equal(t, string(model.Quarantined), dbClient.status(cordonedEventID))
+			assert.GreaterOrEqual(t, stopped, window,
+				"the start stopped while the circuit breaker still counted its cordon, so the next start loses it")
+		})
+	}
 }
