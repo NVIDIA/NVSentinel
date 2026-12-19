@@ -386,8 +386,13 @@ mongodb-store:
 # Step 2: Watch the PVCs grow. The CAPACITY column shows the new size on every PVC
 kubectl -n nvsentinel get pvc -w | grep mongodb
 
-# Step 3: Watch the replica set recover. The crashed pods restart on the larger volume
-# and STATUS must show ready
+# Step 3: Check that the filesystem of each member grew. A PVC can show the new size before the
+# filesystem does. A FileSystemResizePending condition means that the pod must restart to finish
+kubectl -n nvsentinel get pvc mongod-data-mongodb-rs0-0 -o jsonpath='{.status.conditions}'
+kubectl -n nvsentinel exec mongodb-rs0-0 -c mongod -- df -h /data/db
+# If a filesystem did not grow, restart the pods as described in "Restarting the pods" below
+
+# Step 4: Watch the replica set recover. STATUS must show ready
 kubectl -n nvsentinel get perconaservermongodb
 kubectl -n nvsentinel get pods -l app.kubernetes.io/component=mongod
 ```
@@ -405,16 +410,35 @@ done
 # but keep its pods and PVCs, then apply the values with your normal Helm upgrade or Argo CD sync
 kubectl -n nvsentinel delete statefulset mongodb --cascade=orphan
 
-# Step 3: Verify that every pod is ready and the volumes have the new size
+# Step 3: Verify that every pod is ready and the PVCs request the new size
 kubectl -n nvsentinel get statefulset mongodb
 kubectl -n nvsentinel get pvc -l app.kubernetes.io/name=mongodb
+
+# Step 4: Check that the filesystem of each member grew. The pods kept running, so a pod can still
+# have the old filesystem size. A FileSystemResizePending condition means that the pod must restart
+kubectl -n nvsentinel get pvc datadir-mongodb-0 -o jsonpath='{.status.conditions}'
+kubectl -n nvsentinel exec mongodb-0 -c mongodb -- df -h /bitnami/mongodb
+# If a filesystem did not grow, restart the pods as described in "Restarting the pods" below
+```
+
+**Restarting the pods:**
+
+Restart the MongoDB pods one at a time, so that the replica set keeps a majority. A pod that shows `Ready` can still be rejoining the replica set, so also wait until `rs.status()` shows the member as `PRIMARY` or `SECONDARY` before you restart the next pod. Start with the highest number. Example for Bitnami (for the Percona Operator, use `mongodb-rs0-2`, `mongodb-rs0-1`, `mongodb-rs0-0` and `-c mongod`):
+
+```bash
+kubectl -n nvsentinel delete pod mongodb-2
+kubectl -n nvsentinel wait --for=create pod/mongodb-2 --timeout=10m
+kubectl -n nvsentinel wait --for=condition=Ready pod/mongodb-2 --timeout=10m
+# In mongosh, connected to a member that is still running:
+#   rs.status().members.map(m => m.name + " " + m.stateStr)
+# mongodb-2 must show SECONDARY (or PRIMARY) before you continue with mongodb-1, then mongodb-0
 ```
 
 **Recovering the replica set:**
 
 After the volumes grow, the crashed members restart, rejoin the replica set and elect a primary. No manual step is usually needed. Check that every MongoDB pod is `Running` and ready, and that the Percona resource shows `ready` or the Bitnami StatefulSet shows `3/3`.
 
-A member that stays in `RECOVERING` is too far behind to catch up from the oplog. Connect to the primary with `mongosh` (refer to [Datastore Connection](datastore-connection.md)) and run `rs.status()` to find it. Resync that member only while the other members are healthy and one of them is the primary. Delete its PVC and pod, so that it does an initial sync from the primary:
+A member that stays in `RECOVERING` is too far behind to catch up from the oplog. Connect with `mongosh` to a member that is running and run `rs.status()` to find it. The helper script in [Datastore Connection](datastore-connection.md) always connects to `mongodb-0` with the Bitnami client certificate. If `mongodb-0` is down, change `POD_NAME` in `scripts/mongodb-shell.sh` to a member that is running. The script does not support the Percona Operator. Connect to a running `mongodb-rs0-*` pod with the credentials of your deployment. Resync that member only while the other members are healthy and one of them is the primary. Delete its PVC and pod, so that it does an initial sync from the primary:
 
 ```bash
 # Example for the Percona Operator member mongodb-rs0-2. For Bitnami, use mongodb-2 and its datadir PVC
@@ -424,7 +448,15 @@ kubectl -n nvsentinel delete pod mongodb-rs0-2
 
 **Check the init Job and the TTL index:**
 
-A failed `create-mongodb-database` Job does not run again by itself. If the Job failed while the volume was full, refer to [Issue 2](#issue-2-initialization-job-failed): delete the Job and re-sync. Then connect with `mongosh` and check that the TTL index exists:
+A failed `create-mongodb-database` Job does not run again by itself. If the Job failed while the volume was full, delete only the Job and apply the chart again. Do not delete the StatefulSet. That step in [Issue 2](#issue-2-initialization-job-failed) restarts the MongoDB pods that you just recovered.
+
+```bash
+kubectl -n nvsentinel get job -l app.kubernetes.io/name=create-mongodb-database
+kubectl -n nvsentinel delete job -l app.kubernetes.io/name=create-mongodb-database
+# Re-sync the nvsentinel application with Argo CD, or run a Helm upgrade. The Job is created again
+```
+
+Then connect with `mongosh` and check that the TTL index exists:
 
 ```javascript
 db.HealthEvents.getIndexes()
