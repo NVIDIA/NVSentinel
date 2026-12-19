@@ -324,8 +324,8 @@ func checkNodeHealthIntents(intents []nodeHealthIntent, outgoing, stored *pb.Hea
 		}
 
 		// A report that stayed informational has no NodeHealth write. Keep the
-		// original guarded Event and send an empty batch if needed so the store
-		// queue still releases its reservation. The two batches can alias.
+		// original guarded Event and let dispatch skip an empty store batch and
+		// release its reservation. The two batches can alias.
 		filtered = append(filtered, stored.Events[start:intent.index]...)
 		start = intent.index + 1
 	}
@@ -375,6 +375,12 @@ func (p *PlatformConnectorServer) transform(ctx context.Context, he *pb.HealthEv
 // batchFailure).
 func (p *PlatformConnectorServer) dispatch(ctx context.Context, he, beforeDedup *pb.HealthEvents) error {
 	if p.BeforeDedup == nil {
+		return processBatch(ctx, p.Connector, he)
+	}
+
+	if len(beforeDedup.GetEvents()) == 0 {
+		p.Limits.ReleaseQueue(p.BeforeDedup)
+
 		return processBatch(ctx, p.Connector, he)
 	}
 
