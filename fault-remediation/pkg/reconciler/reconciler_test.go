@@ -55,7 +55,7 @@ import (
 func TestUnresolvedRemediationReadyEventsQuery_OnlyCompletedDrains(t *testing.T) {
 	t.Parallel()
 
-	filter := unresolvedRemediationReadyEventsQuery("").ToMongo()
+	filter := unresolvedRemediationReadyEventsQueryUpTo("", time.Time{}).ToMongo()
 	assert.Equal(t, map[string]any{
 		"$in": []any{string(model.StatusSucceeded), string(model.AlreadyDrained)},
 	}, filter["healtheventstatus.userpodsevictionstatus.status"])
@@ -340,6 +340,30 @@ func (m *MockNodeAnnotationManager) RecordRemediationAttempt(ctx context.Context
 func (m *MockNodeAnnotationManager) ClearRemediationState(ctx context.Context, nodeName string) error {
 	m.existingCRs = nil
 	m.attemptCounts = nil
+
+	return nil
+}
+
+func (m *MockNodeAnnotationManager) ClearRemediationStateBefore(
+	ctx context.Context,
+	nodeName string,
+	cutoff time.Time,
+) error {
+	if cutoff.IsZero() {
+		return m.ClearRemediationState(ctx, nodeName)
+	}
+
+	for group := range m.existingCRs {
+		createdAt := m.existingCRCreated
+		if groupCreatedAt, ok := m.createdByGroup[group]; ok {
+			createdAt = groupCreatedAt
+		}
+
+		if !createdAt.IsZero() && !createdAt.After(cutoff) {
+			delete(m.existingCRs, group)
+			delete(m.attemptCounts, group)
+		}
+	}
 
 	return nil
 }
@@ -2146,7 +2170,7 @@ func TestCloseStaleEquivalentEvents(t *testing.T) {
 			cfg := ReconcilerConfig{RemediationClient: mockK8sClient}
 			r := NewFaultRemediationReconciler(nil, nil, mockStore, cfg, false)
 
-			err := r.closeStaleEquivalentEvents(ctx, nodeName, tt.status, tt.state, mockStore)
+			err := r.closeStaleEquivalentEvents(ctx, nodeName, tt.status, time.Time{}, tt.state, mockStore)
 			assert.NoError(t, err)
 
 			assert.Len(t, updates, len(tt.expectedUpdates))
@@ -2537,8 +2561,18 @@ func TestHandleCancellationEvent_StateLabelOwnership_ClearsOnlyFaultRemediationL
 				ResumeToken: []byte("resume-token"),
 			}
 
+			cancelDoc := &events.HealthEventDoc{
+				ID: eventID,
+				HealthEventWithStatus: model.HealthEventWithStatus{
+					HealthEvent: &protos.HealthEvent{NodeName: nodeName},
+					HealthEventStatus: &protos.HealthEventStatus{
+						NodeQuarantined: string(model.UnQuarantined),
+					},
+				},
+			}
+
 			result, err := r.handleCancellationEvent(
-				ctx, nodeName, model.UnQuarantined, mockWatcher, eventWithToken, mockStore, false)
+				ctx, cancelDoc, mockWatcher, eventWithToken, mockStore)
 
 			assert.NoError(t, err)
 			assert.True(t, result.IsZero())
@@ -3628,8 +3662,18 @@ func TestDeletedNodeCancellationEventMarkedTerminal(t *testing.T) {
 		ResumeToken: []byte("resume-token"),
 	}
 
+	cancelDoc := &events.HealthEventDoc{
+		ID: eventID,
+		HealthEventWithStatus: model.HealthEventWithStatus{
+			HealthEvent: &protos.HealthEvent{NodeName: nodeName},
+			HealthEventStatus: &protos.HealthEventStatus{
+				NodeQuarantined: string(model.Cancelled),
+			},
+		},
+	}
+
 	result, err := r.handleCancellationEvent(
-		ctx, nodeName, model.Cancelled, mockWatcher, eventWithToken, mockStore, false)
+		ctx, cancelDoc, mockWatcher, eventWithToken, mockStore)
 	assert.NoError(t, err)
 	assert.True(t, result.IsZero())
 	assert.True(t, updated, "expected faultRemediated=true to be written")
@@ -4071,4 +4115,313 @@ func TestPartialRecoveryDoesNotFailRemediationForEventWithoutScopedEntity(t *tes
 	assert.Empty(t, requestedLabels, "an event that is retried leaves the label to the normal remediation flow")
 	_, markProcessedCount, _, _ := mockWatcher.GetCallCounts()
 	assert.Equal(t, 1, markProcessedCount)
+}
+
+func TestCloseStaleEquivalentEvents_TimeScoped(t *testing.T) {
+	ctx := context.Background()
+	nodeName := "node-scoped"
+	cancelCreatedAt := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("query includes createdAt <= cancelCreatedAt and ignores newer UnQuarantined CRs", func(t *testing.T) {
+		var capturedMongo map[string]any
+		batchedCalled := false
+
+		mockStore := &MockHealthEventStore{
+			FindHealthEventsByQueryBatchedFn: func(_ context.Context, q datastore.QueryBuilder, _ int,
+				fn func([]datastore.HealthEventWithStatus) error) error {
+				batchedCalled = true
+				capturedMongo = q.ToMongo()
+				return fn(nil)
+			},
+		}
+
+		r := NewFaultRemediationReconciler(nil, nil, mockStore, ReconcilerConfig{
+			RemediationClient: &MockK8sClient{},
+		}, false)
+
+		// CR created after UnQuarantined belongs to a newer session, so coveredGroups is empty
+		// and no datastore query is needed.
+		newerOnlyState := &annotation.RemediationStateAnnotation{
+			EquivalenceGroups: map[string]annotation.EquivalenceGroupState{
+				"restart": {
+					MaintenanceCR: "cr-new",
+					CreatedAt:     cancelCreatedAt.Add(time.Minute),
+					ActionName:    "RESTART_BM",
+				},
+			},
+		}
+		require.NoError(t, r.closeStaleEquivalentEvents(
+			ctx, nodeName, model.UnQuarantined, cancelCreatedAt, newerOnlyState, mockStore))
+		assert.False(t, batchedCalled, "should not query store when only newer-session CRs exist")
+
+		// CR created before UnQuarantined triggers a time-bounded query (createdAt <= cancelCreatedAt).
+		olderState := &annotation.RemediationStateAnnotation{
+			EquivalenceGroups: map[string]annotation.EquivalenceGroupState{
+				"restart": {
+					MaintenanceCR: "cr-old",
+					CreatedAt:     cancelCreatedAt.Add(-time.Minute),
+					ActionName:    "RESTART_BM",
+				},
+			},
+		}
+		require.NoError(t, r.closeStaleEquivalentEvents(
+			ctx, nodeName, model.UnQuarantined, cancelCreatedAt, olderState, mockStore))
+		require.True(t, batchedCalled)
+
+		andClauses, ok := capturedMongo["$and"].([]map[string]any)
+		if !ok {
+			if anyClauses, ok2 := capturedMongo["$and"].([]any); ok2 {
+				for _, item := range anyClauses {
+					if m, ok3 := item.(map[string]any); ok3 {
+						andClauses = append(andClauses, m)
+					}
+				}
+			}
+		}
+		assert.Contains(t, andClauses, map[string]any{"createdAt": map[string]any{"$lte": cancelCreatedAt}})
+	})
+
+	t.Run("Cancelled still uses CR created after fault CreatedAt", func(t *testing.T) {
+		var updatedIDs []string
+		oldEvent := testRawHealthEvent("old-event", nodeName, protos.RecommendedAction_RESTART_BM)
+
+		mockStore := &MockHealthEventStore{
+			FindHealthEventsByQueryBatchedFn: func(_ context.Context, _ datastore.QueryBuilder, _ int,
+				fn func([]datastore.HealthEventWithStatus) error) error {
+				return fn([]datastore.HealthEventWithStatus{{RawEvent: oldEvent}})
+			},
+			UpdateHealthEventStatusFn: func(_ context.Context, id string, status datastore.HealthEventStatus) error {
+				updatedIDs = append(updatedIDs, id)
+				require.NotNil(t, status.FaultRemediated)
+				assert.False(t, *status.FaultRemediated)
+				return nil
+			},
+		}
+
+		r := NewFaultRemediationReconciler(nil, nil, mockStore, ReconcilerConfig{
+			RemediationClient: &MockK8sClient{},
+		}, false)
+
+		// For Cancelled, cancelCreatedAt is the fault's CreatedAt (T0), which is earlier than CR1's CreatedAt (T1).
+		state := &annotation.RemediationStateAnnotation{
+			EquivalenceGroups: map[string]annotation.EquivalenceGroupState{
+				"restart": {
+					MaintenanceCR: "cr-session-1",
+					CreatedAt:     cancelCreatedAt.Add(time.Minute),
+					ActionName:    "RESTART_BM",
+				},
+			},
+		}
+		require.NoError(t, r.closeStaleEquivalentEvents(
+			ctx, nodeName, model.Cancelled, cancelCreatedAt, state, mockStore))
+		assert.Equal(t, []string{"old-event"}, updatedIDs)
+	})
+}
+
+func TestHandleCancellationEvent_PreservesNewerSessionStateAndLabels(t *testing.T) {
+	ctx := context.Background()
+	nodeName := "node-session-guard"
+	tCancel := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("UnQuarantined with newer active quarantine clears only old CR and preserves label", func(t *testing.T) {
+		cancelID := "unq-1"
+		newFault := testAnnotationHealthEvent("fault-2", nodeName, protos.RecommendedAction_RESTART_BM, "GPU-2")
+		newFault.GeneratedTimestamp = timestamppb.New(tCancel.Add(time.Minute))
+
+		nodeAnnotations := quarantineAnnotationForTest(t, newFault)
+		clearedBefore := time.Time{}
+		clearAllCalled := false
+		labelRemoved := false
+		cancelMarkedRemediated := false
+
+		mockAnnotationManager := &MockNodeAnnotationManager{
+			existingCRs: map[string]string{
+				"restart": "cr-old",
+				"reset":   "cr-new",
+			},
+			createdByGroup: map[string]time.Time{
+				"restart": tCancel.Add(-time.Minute),
+				"reset":   tCancel.Add(2 * time.Minute),
+			},
+		}
+
+		// Wrap MockNodeAnnotationManager via a local struct? MockNodeAnnotationManager already implements
+		// ClearRemediationStateBefore; verify existingCRs after the call.
+		_ = clearedBefore
+		_ = clearAllCalled
+
+		cfg := ReconcilerConfig{
+			RemediationClient: &MockK8sClient{annotationManagerOverride: mockAnnotationManager},
+			NodeReader:        newMockNodeReader(nodeAnnotations),
+			StateManager: &statemanager.MockStateManager{
+				RemoveNVSentinelStateNodeLabelIfMatchFn: func(_ context.Context, _ string,
+					_ ...statemanager.NVSentinelStateLabelValue) (bool, error) {
+					labelRemoved = true
+					return true, nil
+				},
+			},
+		}
+		mockStore := &MockHealthEventStore{
+			UpdateHealthEventStatusFn: func(_ context.Context, id string, status datastore.HealthEventStatus) error {
+				assert.Equal(t, cancelID, id)
+				require.NotNil(t, status.FaultRemediated)
+				assert.True(t, *status.FaultRemediated)
+				cancelMarkedRemediated = true
+				return nil
+			},
+		}
+		mockWatcher := &MockChangeStreamWatcher{}
+		r := NewFaultRemediationReconciler(nil, mockWatcher, mockStore, cfg, false)
+
+		cancelDoc := &events.HealthEventDoc{
+			ID: cancelID,
+			HealthEventWithStatus: model.HealthEventWithStatus{
+				CreatedAt:   tCancel,
+				HealthEvent: &protos.HealthEvent{NodeName: nodeName},
+				HealthEventStatus: &protos.HealthEventStatus{
+					NodeQuarantined: string(model.UnQuarantined),
+				},
+			},
+		}
+		eventWithToken := datastore.EventWithToken{
+			Event:       testRawHealthEvent(cancelID, nodeName, protos.RecommendedAction_NONE),
+			ResumeToken: []byte("tok-1"),
+		}
+
+		res, err := r.handleCancellationEvent(ctx, cancelDoc, mockWatcher, eventWithToken, mockStore)
+		require.NoError(t, err)
+		assert.True(t, res.IsZero())
+		assert.False(t, labelRemoved, "must not remove nvsentinel-state label of newer quarantine")
+		assert.NotContains(t, mockAnnotationManager.existingCRs, "restart", "old CR should be cleared")
+		assert.Equal(t, "cr-new", mockAnnotationManager.existingCRs["reset"], "new CR must be preserved")
+		assert.True(t, cancelMarkedRemediated)
+		_, markProcessedCount, _, _ := mockWatcher.GetCallCounts()
+		assert.Equal(t, 1, markProcessedCount)
+	})
+
+	t.Run("Cancelled with newer active quarantine preserves newer session", func(t *testing.T) {
+		cancelID := "fault-1"
+		newFault := testAnnotationHealthEvent("fault-2", nodeName, protos.RecommendedAction_RESTART_BM, "GPU-2")
+		newFault.GeneratedTimestamp = timestamppb.New(tCancel.Add(time.Minute))
+
+		nodeAnnotations := quarantineAnnotationForTest(t, newFault)
+		labelRemoved := false
+		cancelMarkedRemediated := false
+
+		mockAnnotationManager := &MockNodeAnnotationManager{
+			existingCRs: map[string]string{
+				"restart": "cr-new",
+			},
+			existingCRCreated: tCancel.Add(2 * time.Minute),
+		}
+
+		cfg := ReconcilerConfig{
+			RemediationClient: &MockK8sClient{annotationManagerOverride: mockAnnotationManager},
+			NodeReader:        newMockNodeReader(nodeAnnotations),
+			StateManager: &statemanager.MockStateManager{
+				RemoveNVSentinelStateNodeLabelIfMatchFn: func(_ context.Context, _ string,
+					_ ...statemanager.NVSentinelStateLabelValue) (bool, error) {
+					labelRemoved = true
+					return true, nil
+				},
+			},
+		}
+		mockStore := &MockHealthEventStore{
+			UpdateHealthEventStatusFn: func(_ context.Context, id string, status datastore.HealthEventStatus) error {
+				assert.Equal(t, cancelID, id)
+				require.NotNil(t, status.FaultRemediated)
+				assert.True(t, *status.FaultRemediated)
+				cancelMarkedRemediated = true
+				return nil
+			},
+		}
+		mockWatcher := &MockChangeStreamWatcher{}
+		r := NewFaultRemediationReconciler(nil, mockWatcher, mockStore, cfg, false)
+
+		cancelDoc := &events.HealthEventDoc{
+			ID: cancelID,
+			HealthEventWithStatus: model.HealthEventWithStatus{
+				CreatedAt: tCancel,
+				HealthEvent: &protos.HealthEvent{
+					Id:                 cancelID,
+					NodeName:           nodeName,
+					GeneratedTimestamp: timestamppb.New(tCancel),
+				},
+				HealthEventStatus: &protos.HealthEventStatus{
+					NodeQuarantined: string(model.Cancelled),
+				},
+			},
+		}
+		eventWithToken := datastore.EventWithToken{
+			Event:       testRawHealthEvent(cancelID, nodeName, protos.RecommendedAction_RESTART_BM),
+			ResumeToken: []byte("tok-cancel-1"),
+		}
+
+		res, err := r.handleCancellationEvent(ctx, cancelDoc, mockWatcher, eventWithToken, mockStore)
+		require.NoError(t, err)
+		assert.True(t, res.IsZero())
+		assert.False(t, labelRemoved)
+		assert.Equal(t, "cr-new", mockAnnotationManager.existingCRs["restart"])
+		assert.True(t, cancelMarkedRemediated)
+	})
+
+	t.Run("Cancelled with its own event still in quarantineHealthEvent clears session", func(t *testing.T) {
+		cancelID := "fault-1"
+		sameFault := testAnnotationHealthEvent(cancelID, nodeName, protos.RecommendedAction_RESTART_BM, "GPU-1")
+		sameFault.GeneratedTimestamp = timestamppb.New(tCancel)
+
+		nodeAnnotations := quarantineAnnotationForTest(t, sameFault)
+		labelRemoved := false
+
+		mockAnnotationManager := &MockNodeAnnotationManager{
+			existingCRs: map[string]string{
+				"restart": "cr-session-1",
+			},
+			existingCRCreated: tCancel.Add(10 * time.Second),
+		}
+
+		cfg := ReconcilerConfig{
+			RemediationClient: &MockK8sClient{annotationManagerOverride: mockAnnotationManager},
+			NodeReader:        newMockNodeReader(nodeAnnotations),
+			StateManager: &statemanager.MockStateManager{
+				RemoveNVSentinelStateNodeLabelIfMatchFn: func(_ context.Context, _ string,
+					_ ...statemanager.NVSentinelStateLabelValue) (bool, error) {
+					labelRemoved = true
+					return true, nil
+				},
+			},
+		}
+		mockStore := &MockHealthEventStore{
+			UpdateHealthEventStatusFn: func(_ context.Context, _ string, _ datastore.HealthEventStatus) error {
+				return nil
+			},
+		}
+		mockWatcher := &MockChangeStreamWatcher{}
+		r := NewFaultRemediationReconciler(nil, mockWatcher, mockStore, cfg, false)
+
+		cancelDoc := &events.HealthEventDoc{
+			ID: cancelID,
+			HealthEventWithStatus: model.HealthEventWithStatus{
+				CreatedAt: tCancel,
+				HealthEvent: &protos.HealthEvent{
+					Id:                 cancelID,
+					NodeName:           nodeName,
+					GeneratedTimestamp: timestamppb.New(tCancel),
+				},
+				HealthEventStatus: &protos.HealthEventStatus{
+					NodeQuarantined: string(model.Cancelled),
+				},
+			},
+		}
+		eventWithToken := datastore.EventWithToken{
+			Event:       testRawHealthEvent(cancelID, nodeName, protos.RecommendedAction_RESTART_BM),
+			ResumeToken: []byte("tok-cancel-self"),
+		}
+
+		res, err := r.handleCancellationEvent(ctx, cancelDoc, mockWatcher, eventWithToken, mockStore)
+		require.NoError(t, err)
+		assert.True(t, res.IsZero())
+		assert.True(t, labelRemoved)
+		assert.Empty(t, mockAnnotationManager.existingCRs)
+	})
 }

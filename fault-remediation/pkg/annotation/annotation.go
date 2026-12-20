@@ -227,6 +227,90 @@ func (m *NodeAnnotationManager) ClearRemediationState(ctx context.Context, nodeN
 	return nil
 }
 
+// ClearRemediationStateBefore removes equivalence group entries created at or before cutoff,
+// preserving any entries created after cutoff for a newer quarantine session.
+func (m *NodeAnnotationManager) ClearRemediationStateBefore(
+	ctx context.Context,
+	nodeName string,
+	cutoff time.Time,
+) error {
+	if cutoff.IsZero() {
+		return m.ClearRemediationState(ctx, nodeName)
+	}
+
+	err := retry.RetryOnConflict(conflictBackoff, func() error {
+		state, node, err := m.GetRemediationState(ctx, nodeName)
+		if err != nil {
+			return err
+		}
+
+		if !hasRemediationAnnotation(node) || !removeGroupsAtOrBefore(state, cutoff) {
+			return nil
+		}
+
+		return m.persistRemediationStateUpdate(ctx, nodeName, node, state, cutoff)
+	})
+	if err != nil {
+		return fmt.Errorf("failed to clear remediation state before %s for node %s: %w", cutoff, nodeName, err)
+	}
+
+	return nil
+}
+
+func hasRemediationAnnotation(node *corev1.Node) bool {
+	if node == nil || node.Annotations == nil {
+		return false
+	}
+
+	_, exists := node.Annotations[AnnotationKey]
+
+	return exists
+}
+
+func removeGroupsAtOrBefore(state *RemediationStateAnnotation, cutoff time.Time) bool {
+	removed := false
+
+	for group, groupState := range state.EquivalenceGroups {
+		if !groupState.CreatedAt.IsZero() && !groupState.CreatedAt.After(cutoff) {
+			delete(state.EquivalenceGroups, group)
+
+			removed = true
+		}
+	}
+
+	return removed
+}
+
+func (m *NodeAnnotationManager) persistRemediationStateUpdate(
+	ctx context.Context,
+	nodeName string,
+	node *corev1.Node,
+	state *RemediationStateAnnotation,
+	cutoff time.Time,
+) error {
+	updatedNode := node.DeepCopy()
+
+	if len(state.EquivalenceGroups) == 0 && len(state.ValidationAttempts) == 0 {
+		delete(updatedNode.Annotations, AnnotationKey)
+	} else {
+		stateJSON, err := json.Marshal(state)
+		if err != nil {
+			return err
+		}
+
+		updatedNode.Annotations[AnnotationKey] = string(stateJSON)
+	}
+
+	if err := m.client.Update(ctx, updatedNode); err != nil {
+		return err
+	}
+
+	slog.InfoContext(ctx, "Cleared remediation state entries at or before cutoff for node",
+		"node", nodeName, "cutoff", cutoff)
+
+	return nil
+}
+
 // removeStateAnnotation drops the remediation state from the Node, which ends its quarantine session.
 func (m *NodeAnnotationManager) removeStateAnnotation(ctx context.Context, node *corev1.Node) error {
 	if node.Annotations == nil {

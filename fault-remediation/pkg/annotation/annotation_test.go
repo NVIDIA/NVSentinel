@@ -16,10 +16,12 @@ package annotation
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sync"
@@ -373,4 +375,97 @@ func TestEscalationState_WithRequest_ReopensAnEndedLadder(t *testing.T) {
 	assert.False(t, again.Ended, "a new request of the tier must reopen the ladder")
 	assert.Equal(t, "cr-3", again.Request())
 	assert.True(t, ended.Ended, "the state itself must not change")
+}
+
+func TestClearRemediationStateBefore(t *testing.T) {
+	ctx := context.Background()
+	cutoff := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("clears entries at or before cutoff and preserves newer entries", func(t *testing.T) {
+		nodeName := "node-mixed"
+		initialState := RemediationStateAnnotation{
+			EquivalenceGroups: map[string]EquivalenceGroupState{
+				"restart": {
+					MaintenanceCR: "cr-old",
+					CreatedAt:     cutoff.Add(-time.Minute),
+					ActionName:    "RESTART_BM",
+					AttemptCount:  1,
+				},
+				"reset": {
+					MaintenanceCR: "cr-new",
+					CreatedAt:     cutoff.Add(time.Minute),
+					ActionName:    "COMPONENT_RESET",
+					AttemptCount:  1,
+				},
+			},
+		}
+		raw, err := json.Marshal(initialState)
+		require.NoError(t, err)
+
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        nodeName,
+				Annotations: map[string]string{AnnotationKey: string(raw)},
+			},
+		}
+		c := fake.NewClientBuilder().WithObjects(node).Build()
+		m := NodeAnnotationManager{client: c}
+
+		require.NoError(t, m.ClearRemediationStateBefore(ctx, nodeName, cutoff))
+
+		state, updatedNode, err := m.GetRemediationState(ctx, nodeName)
+		require.NoError(t, err)
+		_, hasOld := state.EquivalenceGroups["restart"]
+		assert.False(t, hasOld)
+		assert.Equal(t, "cr-new", state.EquivalenceGroups["reset"].MaintenanceCR)
+		assert.Contains(t, updatedNode.Annotations, AnnotationKey)
+	})
+
+	t.Run("removes annotation when all entries are at or before cutoff", func(t *testing.T) {
+		nodeName := "node-all-old"
+		initialState := RemediationStateAnnotation{
+			EquivalenceGroups: map[string]EquivalenceGroupState{
+				"restart": {
+					MaintenanceCR: "cr-old",
+					CreatedAt:     cutoff,
+					ActionName:    "RESTART_BM",
+				},
+			},
+		}
+		raw, err := json.Marshal(initialState)
+		require.NoError(t, err)
+
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        nodeName,
+				Annotations: map[string]string{AnnotationKey: string(raw)},
+			},
+		}
+		c := fake.NewClientBuilder().WithObjects(node).Build()
+		m := NodeAnnotationManager{client: c}
+
+		require.NoError(t, m.ClearRemediationStateBefore(ctx, nodeName, cutoff))
+
+		_, updatedNode, err := m.GetRemediationState(ctx, nodeName)
+		require.NoError(t, err)
+		assert.NotContains(t, updatedNode.Annotations, AnnotationKey)
+	})
+
+	t.Run("zero cutoff falls back to clearing entire annotation", func(t *testing.T) {
+		nodeName := "node-zero-cutoff"
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        nodeName,
+				Annotations: map[string]string{AnnotationKey: `{"equivalenceGroups":{"restart":{"maintenanceCR":"cr-1"}}}`},
+			},
+		}
+		c := fake.NewClientBuilder().WithObjects(node).Build()
+		m := NodeAnnotationManager{client: c}
+
+		require.NoError(t, m.ClearRemediationStateBefore(ctx, nodeName, time.Time{}))
+
+		_, updatedNode, err := m.GetRemediationState(ctx, nodeName)
+		require.NoError(t, err)
+		assert.NotContains(t, updatedNode.Annotations, AnnotationKey)
+	})
 }

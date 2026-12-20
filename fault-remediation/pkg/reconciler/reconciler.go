@@ -162,7 +162,6 @@ func (r *FaultRemediationReconciler) reconcileEvent(
 		return ctrl.Result{}, nil
 	}
 
-	nodeName := healthEventWithStatus.HealthEvent.NodeName
 	traceID := tracing.TraceIDFromMetadata(healthEventWithStatus.HealthEvent.GetMetadata())
 	parentSpanID := tracing.ParentSpanID(healthEventWithStatus.HealthEventStatus.SpanIds, tracing.ServiceNodeDrainer)
 	sessionCtx, session := r.startOrReuseEventSession(ctx,
@@ -186,8 +185,7 @@ func (r *FaultRemediationReconciler) reconcileEvent(
 
 	if nodeQuarantined == string(model.UnQuarantined) || nodeQuarantined == string(model.Cancelled) {
 		return r.handleCancellationEvent(
-			ctx, nodeName, model.Status(nodeQuarantined), r.Watcher, *event, r.healthEventStore,
-			healthEventWithStatus.HealthEventStatus.GetRemediationDecision().GetStopped())
+			ctx, &healthEventWithStatus, r.Watcher, *event, r.healthEventStore)
 	}
 
 	return r.handleRemediationEvent(ctx, &healthEventWithStatus, *event, r.Watcher, r.healthEventStore)
@@ -556,24 +554,28 @@ func (r *FaultRemediationReconciler) writeRemediatingLabel(ctx context.Context, 
 
 // handleCancellationEvent handles node unquarantine and cancellation events by clearing
 // annotations and writing a completion marker so the event is excluded from cold start
-// queries on future restarts. stopped reports whether a rule set stopped the event.
+// queries on future restarts. Cleanup is scoped to the quarantine session that the event
+// ended so an old UnQuarantined or Cancelled event cannot close events or clear state
+// belonging to a newer quarantine session.
 func (r *FaultRemediationReconciler) handleCancellationEvent(
 	ctx context.Context,
-	nodeName string,
-	status model.Status,
+	healthEventWithStatus *events.HealthEventDoc,
 	watcherInstance datastore.ChangeStreamWatcher,
 	eventWithToken datastore.EventWithToken,
 	healthEventStore datastore.HealthEventStore,
-	stopped bool,
 ) (ctrl.Result, error) {
 	ctx, span := tracing.StartSpan(ctx, "fault_remediation.cancellation_event")
 	defer span.End()
 
-	slog.InfoContext(ctx, "Cancellation event received, clearing all remediation state",
+	nodeName := healthEventWithStatus.HealthEvent.NodeName
+	status := model.Status(healthEventWithStatus.HealthEventStatus.NodeQuarantined)
+	stopped := healthEventWithStatus.HealthEventStatus.GetRemediationDecision().GetStopped()
+
+	slog.InfoContext(ctx, "Cancellation event received, clearing remediation state for ended session",
 		"node", nodeName,
 		"status", status)
 
-	remediationState, _, err := r.annotationManager.GetRemediationState(ctx, nodeName)
+	remediationState, node, err := r.readCancellationNodeState(ctx, nodeName)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			slog.WarnContext(ctx, "Node no longer exists, marking cancellation event as terminal", "node", nodeName)
@@ -594,11 +596,12 @@ func (r *FaultRemediationReconciler) handleCancellationEvent(
 		return ctrl.Result{}, fmt.Errorf("failed to get remediation state for node: %w", err)
 	}
 
-	if err := r.closeStaleEquivalentEvents(ctx, nodeName, status, remediationState, healthEventStore); err != nil {
+	if err := r.closeStaleEquivalentEvents(ctx, nodeName, status, healthEventWithStatus.CreatedAt,
+		remediationState, healthEventStore); err != nil {
 		return ctrl.Result{}, err
 	}
 
-	if err := r.endRemediationSession(ctx, nodeName, status == model.UnQuarantined); err != nil {
+	if err := r.endCancellationRemediationSession(ctx, healthEventWithStatus, status, remediationState, node); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -618,6 +621,206 @@ func (r *FaultRemediationReconciler) handleCancellationEvent(
 	}
 
 	return ctrl.Result{}, nil
+}
+
+// readCancellationNodeState reads the live node and its remediation state annotation when
+// NodeReader is configured, bypassing the informer cache so a newer quarantine annotation
+// written after the cancellation event is never missed.
+func (r *FaultRemediationReconciler) readCancellationNodeState(
+	ctx context.Context,
+	nodeName string,
+) (*annotation.RemediationStateAnnotation, *corev1.Node, error) {
+	if r.Config.NodeReader == nil {
+		return r.annotationManager.GetRemediationState(ctx, nodeName)
+	}
+
+	node, err := r.readLiveNode(ctx, nodeName)
+	if err != nil {
+		return nil, node, err
+	}
+
+	return parseRemediationStateFromNode(ctx, node), node, nil
+}
+
+func parseRemediationStateFromNode(
+	ctx context.Context,
+	node *corev1.Node,
+) *annotation.RemediationStateAnnotation {
+	empty := &annotation.RemediationStateAnnotation{
+		EquivalenceGroups: make(map[string]annotation.EquivalenceGroupState),
+	}
+
+	if node == nil || node.Annotations == nil {
+		return empty
+	}
+
+	annotationValue, exists := node.Annotations[annotation.AnnotationKey]
+	if !exists || annotationValue == "" {
+		return empty
+	}
+
+	var state annotation.RemediationStateAnnotation
+	if err := json.Unmarshal([]byte(annotationValue), &state); err != nil {
+		slog.ErrorContext(ctx, "Failed to unmarshal remediation state annotation",
+			"node", node.Name, "error", err)
+
+		return empty
+	}
+
+	if state.EquivalenceGroups == nil {
+		state.EquivalenceGroups = make(map[string]annotation.EquivalenceGroupState)
+	}
+
+	return &state
+}
+
+// endCancellationRemediationSession clears only the remediation state belonging to the ended
+// quarantine session. If a newer quarantine is already active on the node or the annotation
+// already holds CRs created after an UnQuarantined event, the newer session's state and
+// nvsentinel-state label are preserved.
+func (r *FaultRemediationReconciler) endCancellationRemediationSession(
+	ctx context.Context,
+	cancelEvent *events.HealthEventDoc,
+	status model.Status,
+	remediationState *annotation.RemediationStateAnnotation,
+	node *corev1.Node,
+) error {
+	nodeName := cancelEvent.HealthEvent.NodeName
+	cancelCreatedAt := cancelEvent.CreatedAt
+
+	newerQuarantineActive, err := hasNewerActiveQuarantine(node, cancelEvent, status)
+	if err != nil {
+		return fmt.Errorf("failed to check active quarantine for node %s: %w", nodeName, err)
+	}
+
+	hasNewerCR := status == model.UnQuarantined &&
+		hasRemediationStateAfter(remediationState, cancelCreatedAt)
+
+	if newerQuarantineActive || hasNewerCR {
+		slog.InfoContext(ctx, "Newer quarantine session detected while handling cancellation event; "+
+			"preserving newer session state and node label",
+			"node", nodeName,
+			"status", status,
+			"newerQuarantineActive", newerQuarantineActive,
+			"hasNewerCR", hasNewerCR)
+
+		if status == model.UnQuarantined && !cancelCreatedAt.IsZero() {
+			return r.annotationManager.ClearRemediationStateBefore(ctx, nodeName, cancelCreatedAt)
+		}
+
+		return nil
+	}
+
+	return r.endRemediationSession(ctx, nodeName, status == model.UnQuarantined)
+}
+
+func hasRemediationStateAfter(
+	remediationState *annotation.RemediationStateAnnotation,
+	cutoff time.Time,
+) bool {
+	if remediationState == nil || cutoff.IsZero() {
+		return false
+	}
+
+	for _, groupState := range remediationState.EquivalenceGroups {
+		if !groupState.CreatedAt.IsZero() && groupState.CreatedAt.After(cutoff) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// hasNewerActiveQuarantine reports whether the live node currently holds an active
+// quarantine belonging to a session newer than cancelEvent.
+//
+// For UnQuarantined, fault-quarantine removes quarantineHealthEvent before writing
+// UnQuarantined to the datastore, so any active event on the node is a newer quarantine.
+// For Cancelled, fault-quarantine writes Cancelled to the datastore before removing
+// quarantineHealthEvent, so an active entry matching cancelEvent (or a placeholder without
+// an ID/timestamp) may belong to the cancelled session itself.
+func hasNewerActiveQuarantine(
+	node *corev1.Node,
+	cancelEvent *events.HealthEventDoc,
+	status model.Status,
+) (bool, error) {
+	if node == nil {
+		return false, nil
+	}
+
+	activeEvents, err := activeQuarantineEvents(node.GetAnnotations())
+	if err != nil {
+		return false, err
+	}
+
+	if len(activeEvents) == 0 {
+		return false, nil
+	}
+
+	if status == model.UnQuarantined {
+		return hasRealActiveEvent(activeEvents), nil
+	}
+
+	return hasNewerCancelledActiveEvent(activeEvents, cancelEvent), nil
+}
+
+func hasRealActiveEvent(activeEvents []*protos.HealthEvent) bool {
+	for _, activeEvent := range activeEvents {
+		// Real fault-quarantine entries carry a record Id (or GeneratedTimestamp).
+		// Synthetic test placeholders without either do not represent a newer session.
+		if activeEvent.Id != "" || activeEvent.GetGeneratedTimestamp() != nil {
+			return true
+		}
+	}
+
+	return false
+}
+
+func hasNewerCancelledActiveEvent(
+	activeEvents []*protos.HealthEvent,
+	cancelEvent *events.HealthEventDoc,
+) bool {
+	for _, activeEvent := range activeEvents {
+		if activeEvent.Id == "" || matchesCancelEventID(activeEvent.Id, cancelEvent) {
+			continue
+		}
+
+		if activeEventGeneratedAfterCancellation(activeEvent, cancelEvent) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func matchesCancelEventID(activeID string, cancelEvent *events.HealthEventDoc) bool {
+	if activeID == cancelEvent.ID {
+		return true
+	}
+
+	return cancelEvent.HealthEvent != nil &&
+		cancelEvent.HealthEvent.Id != "" &&
+		activeID == cancelEvent.HealthEvent.Id
+}
+
+func activeEventGeneratedAfterCancellation(
+	activeEvent *protos.HealthEvent,
+	cancelEvent *events.HealthEventDoc,
+) bool {
+	activeTS := activeEvent.GetGeneratedTimestamp()
+	if activeTS == nil {
+		return false
+	}
+
+	if cancelEvent.HealthEvent != nil && cancelEvent.HealthEvent.GetGeneratedTimestamp() != nil {
+		return activeTS.AsTime().After(cancelEvent.HealthEvent.GetGeneratedTimestamp().AsTime())
+	}
+
+	if !cancelEvent.CreatedAt.IsZero() {
+		return activeTS.AsTime().After(cancelEvent.CreatedAt)
+	}
+
+	return false
 }
 
 // clearFaultRemediationNodeLabel removes terminal or in-progress labels owned by this controller.
@@ -1811,10 +2014,37 @@ func (r *FaultRemediationReconciler) closeStaleEquivalentEvents(
 	ctx context.Context,
 	nodeName string,
 	status model.Status,
+	cancelCreatedAt time.Time,
 	remediationState *annotation.RemediationStateAnnotation,
 	healthEventStore datastore.HealthEventStore,
 ) error {
-	if healthEventStore == nil || remediationState == nil || len(remediationState.EquivalenceGroups) == 0 {
+	if healthEventStore == nil {
+		return nil
+	}
+
+	coveredGroups := coveredEquivalenceGroups(status, cancelCreatedAt, remediationState)
+	if len(coveredGroups) == 0 {
+		return nil
+	}
+
+	remediated := status == model.UnQuarantined
+	q := unresolvedRemediationReadyEventsQueryUpTo(nodeName, cancelCreatedAt)
+
+	now := time.Now().UTC()
+
+	closeBatch := func(batch []datastore.HealthEventWithStatus) error {
+		return r.closeStaleEquivalentEventBatch(ctx, healthEventStore, nodeName, coveredGroups, remediated, now, batch)
+	}
+
+	return healthEventStore.FindHealthEventsByQueryBatched(ctx, q, coldStartBatchSize, closeBatch)
+}
+
+func coveredEquivalenceGroups(
+	status model.Status,
+	cancelCreatedAt time.Time,
+	remediationState *annotation.RemediationStateAnnotation,
+) map[string]struct{} {
+	if remediationState == nil || len(remediationState.EquivalenceGroups) == 0 {
 		return nil
 	}
 
@@ -1827,19 +2057,17 @@ func (r *FaultRemediationReconciler) closeStaleEquivalentEvents(
 			continue
 		}
 
+		// For UnQuarantined, a CR created after the UnQuarantined event belongs to a later
+		// quarantine session and must not be treated as coverage for earlier events.
+		if status == model.UnQuarantined && !cancelCreatedAt.IsZero() &&
+			!groupState.CreatedAt.IsZero() && groupState.CreatedAt.After(cancelCreatedAt) {
+			continue
+		}
+
 		coveredGroups[groupName] = struct{}{}
 	}
 
-	remediated := status == model.UnQuarantined
-	q := unresolvedRemediationReadyEventsQuery(nodeName)
-
-	now := time.Now().UTC()
-
-	closeBatch := func(batch []datastore.HealthEventWithStatus) error {
-		return r.closeStaleEquivalentEventBatch(ctx, healthEventStore, nodeName, coveredGroups, remediated, now, batch)
-	}
-
-	return healthEventStore.FindHealthEventsByQueryBatched(ctx, q, coldStartBatchSize, closeBatch)
+	return coveredGroups
 }
 
 // closeStaleEquivalentEventBatch evaluates one datastore batch from
@@ -1935,11 +2163,16 @@ func groupConfigMatchesAny(groupConfig *common.EquivalenceGroupConfig, groups ma
 	return false
 }
 
-// unresolvedRemediationReadyEventsQuery returns the cold-start-style query for
-// events that are drained/quarantined and still lack a fault-remediation terminal
-// status. When nodeName is non-empty, it scopes the query to that node.
-func unresolvedRemediationReadyEventsQuery(nodeName string) datastore.QueryBuilder {
-	return query.New().Build(unresolvedRemediationReadyEventsCondition(nodeName))
+// unresolvedRemediationReadyEventsQueryUpTo returns the cold-start-style query for
+// events that are drained/quarantined and still lack a fault-remediation terminal status,
+// bounded to events created at or before maxCreatedAt when maxCreatedAt is non-zero.
+func unresolvedRemediationReadyEventsQueryUpTo(nodeName string, maxCreatedAt time.Time) datastore.QueryBuilder {
+	cond := unresolvedRemediationReadyEventsCondition(nodeName)
+	if !maxCreatedAt.IsZero() {
+		cond = query.And(cond, query.Lte("createdAt", maxCreatedAt))
+	}
+
+	return query.New().Build(cond)
 }
 
 // unresolvedRemediationReadyEventsCondition is the reusable condition form of

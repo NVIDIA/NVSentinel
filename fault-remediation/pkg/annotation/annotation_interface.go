@@ -38,6 +38,7 @@ type NodeAnnotationManagerInterface interface {
 	ClearEscalation(ctx context.Context, nodeName string, key string) error
 	RecordRemediationAttempt(ctx context.Context, nodeName string, group string) (int, error)
 	ClearRemediationState(ctx context.Context, nodeName string) error
+	ClearRemediationStateBefore(ctx context.Context, nodeName string, cutoff time.Time) error
 	KeepAttemptsForValidation(ctx context.Context, nodeName string) error
 	PrepareRemediationAttempt(ctx context.Context, nodeName string) (*RemediationStateAnnotation, error)
 	RemoveGroupsFromState(ctx context.Context, nodeName string, groups []string) error
