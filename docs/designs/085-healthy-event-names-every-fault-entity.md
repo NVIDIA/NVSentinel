@@ -51,7 +51,7 @@ This is the same set rule as Kubernetes mode ([ADR-067](067-nodehealth-remediati
 
 ### Mitigations
 
-- nic-health-monitor gives card faults a card key that a port event cannot name, a PCI address or `pci-unknown/<device>` ([#2778](https://github.com/NVIDIA/NVSentinel/pull/2778)).
+- nic-health-monitor gives card faults a card key that a port event cannot name, a PCI address or `pci-unknown/<device>` ([#2778](https://github.com/NVIDIA/NVSentinel/pull/2778)). Known limitation: a card fault stored as `{NIC:mlx5_0}` before #2778 can still be cleared by a port recovery until the upgraded monitor publishes the card again.
 - A monitor that needs a smaller recovery to clear a fault keeps its published entities across restarts.
 
 ## Alternatives Considered
