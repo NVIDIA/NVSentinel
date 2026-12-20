@@ -24,7 +24,7 @@ require (
 )
 
 require (
-	cel.dev/cel-go v0.33.4 // indirect
+	cel.dev/cel-go v0.33.5 // indirect
 	cel.dev/expr v0.27.0 // indirect
 	github.com/XSAM/otelsql v0.44.0 // indirect
 	github.com/antlr4-go/antlr/v4 v4.13.1 // indirect
