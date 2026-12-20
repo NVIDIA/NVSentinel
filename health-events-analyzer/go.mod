@@ -3,7 +3,7 @@ module github.com/nvidia/nvsentinel/health-events-analyzer
 go 1.27.5
 
 require (
-	cel.dev/cel-go v0.33.4
+	cel.dev/cel-go v0.33.5
 	github.com/BurntSushi/toml v1.6.0
 	github.com/nvidia/nvsentinel/commons v0.0.0
 	github.com/nvidia/nvsentinel/data-models v0.0.0
