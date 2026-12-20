@@ -772,3 +772,48 @@ func TestResetResumeTokenOnStartWithStore_CreateResetsToHeadWhenSupported(t *tes
 		t.Fatal("StartFresh = false, want true")
 	}
 }
+
+type stubChangeStreamWatcher struct{}
+
+func (s *stubChangeStreamWatcher) Start(context.Context) {}
+
+func (s *stubChangeStreamWatcher) Events() <-chan Event { return nil }
+
+func (s *stubChangeStreamWatcher) MarkProcessed(context.Context, []byte) error { return nil }
+
+func (s *stubChangeStreamWatcher) Close(context.Context) error { return nil }
+
+type stubReporterWatcher struct {
+	stubChangeStreamWatcher
+	confirmed bool
+	known     bool
+}
+
+func (s *stubReporterWatcher) HasConfirmedResumeToken() (bool, bool) {
+	return s.confirmed, s.known
+}
+
+func TestResumeControlWatcher_HasConfirmedResumeToken(t *testing.T) {
+	t.Run("returns false,false when wrapped watcher does not implement ResumePositionReporter", func(t *testing.T) {
+		wrapped := NewChangeStreamWatcherWithResumeControl(&stubChangeStreamWatcher{}, ResumeControlDecision{})
+
+		reporter, ok := wrapped.(ResumePositionReporter)
+		require.True(t, ok)
+
+		confirmed, known := reporter.HasConfirmedResumeToken()
+		assert.False(t, confirmed)
+		assert.False(t, known)
+	})
+
+	t.Run("forwards confirmed and known when wrapped watcher implements ResumePositionReporter", func(t *testing.T) {
+		inner := &stubReporterWatcher{confirmed: true, known: true}
+		wrapped := NewChangeStreamWatcherWithResumeControl(inner, ResumeControlDecision{})
+
+		reporter, ok := wrapped.(ResumePositionReporter)
+		require.True(t, ok)
+
+		confirmed, known := reporter.HasConfirmedResumeToken()
+		assert.True(t, confirmed)
+		assert.True(t, known)
+	})
+}

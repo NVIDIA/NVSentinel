@@ -933,7 +933,7 @@ func (c *PostgreSQLDatabaseClient) findOneResumeToken(
 	var (
 		storedClientName string
 		resumeToken      json.RawMessage
-		lastUpdated      time.Time
+		lastUpdated      sql.NullTime
 	)
 
 	err := c.db.QueryRowContext(ctx, sqlQuery, clientName).Scan(&storedClientName, &resumeToken, &lastUpdated)
@@ -947,14 +947,20 @@ func (c *PostgreSQLDatabaseClient) findOneResumeToken(
 		return nil, fmt.Errorf("failed to query resume token: %w", err)
 	}
 
+	var lastUpdatedPtr *time.Time
+	if lastUpdated.Valid {
+		t := lastUpdated.Time
+		lastUpdatedPtr = &t
+	}
+
 	doc := struct {
 		ClientName  string          `json:"clientName"`
 		ResumeToken json.RawMessage `json:"resumeToken"`
-		LastUpdated time.Time       `json:"lastUpdated"`
+		LastUpdated *time.Time      `json:"lastUpdated,omitempty"`
 	}{
 		ClientName:  storedClientName,
 		ResumeToken: resumeToken,
-		LastUpdated: lastUpdated,
+		LastUpdated: lastUpdatedPtr,
 	}
 
 	jsonData, err := json.Marshal(doc)

@@ -16,7 +16,6 @@ package initializer
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
@@ -153,7 +152,7 @@ func initializeDatastore(ctx context.Context) (*helper.DatastoreClientBundle, bo
 
 	slog.Info("Datastore client initialized", "provider", datastoreConfig.Provider)
 
-	hasResumeToken, err := checkResumeTokenExists(ctx)
+	hasResumeToken, err := resolveHasResumeToken(ctx, bundle.ChangeStreamWatcher, checkResumeTokenExists)
 	if err != nil {
 		slog.Warn("Failed to check resume token, assuming false", "error", err)
 
@@ -161,6 +160,26 @@ func initializeDatastore(ctx context.Context) (*helper.DatastoreClientBundle, bo
 	}
 
 	return bundle, hasResumeToken, nil
+}
+
+func resolveHasResumeToken(
+	ctx context.Context,
+	watcher client.ChangeStreamWatcher,
+	fallbackCheck func(context.Context) (bool, error),
+) (bool, error) {
+	if reporter, ok := watcher.(client.ResumePositionReporter); ok {
+		if confirmed, known := reporter.HasConfirmedResumeToken(); known {
+			if confirmed {
+				slog.Info("Confirmed resume token reported by watcher - skipping backfill on this restart")
+			} else {
+				slog.Info("No confirmed resume token reported by watcher - backfill will run if enabled")
+			}
+
+			return confirmed, nil
+		}
+	}
+
+	return fallbackCheck(ctx)
 }
 
 func tokenDatabaseCertMountPath(datastoreConfig *datastore.DataStoreConfig) string {
@@ -246,42 +265,10 @@ func checkResumeTokenExistsWithClient(
 		return false, fmt.Errorf("failed to decode token document: %w", err)
 	}
 
-	hasToken := hasConfirmedResumeToken(tokenDoc.ResumeToken)
+	hasToken := tokenDoc.ResumeToken != nil
 	if hasToken {
 		slog.Info("Resume token exists - skipping backfill on this restart")
 	}
 
 	return hasToken, nil
-}
-
-// hasConfirmedResumeToken distinguishes a confirmed checkpoint from the initial
-// PostgreSQL position marker (eventID == 0) inserted by initializeResumePosition.
-func hasConfirmedResumeToken(resumeToken any) bool {
-	if resumeToken == nil {
-		return false
-	}
-
-	tokenMap, ok := resumeToken.(map[string]any)
-	if !ok {
-		return true
-	}
-
-	rawEventID, hasEventID := tokenMap["eventID"]
-	if !hasEventID {
-		return true
-	}
-
-	switch v := rawEventID.(type) {
-	case float64:
-		return v > 0
-	case int:
-		return v > 0
-	case int64:
-		return v > 0
-	case json.Number:
-		id, err := v.Int64()
-		return err == nil && id > 0
-	default:
-		return false
-	}
 }

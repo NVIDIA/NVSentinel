@@ -270,6 +270,49 @@ func TestFindOneResumeTokens(t *testing.T) {
 		}
 	})
 
+	t.Run("handles NULL last_updated column", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatalf("failed to create sqlmock: %v", err)
+		}
+		defer db.Close()
+
+		rows := sqlmock.NewRows([]string{"client_name", "resume_token", "last_updated"}).
+			AddRow("event-exporter", []byte(`{"eventID":42,"timestamp":"2026-11-24T18:00:00Z"}`), nil)
+
+		mock.ExpectQuery(`SELECT client_name, resume_token, last_updated FROM resume_tokens WHERE client_name = \$1 LIMIT 1`).
+			WithArgs("event-exporter").
+			WillReturnRows(rows)
+
+		pgClient := NewPostgreSQLDatabaseClient(db, "resume_tokens")
+
+		res, err := pgClient.FindOne(context.Background(), map[string]any{"clientName": "event-exporter"}, nil)
+		if err != nil {
+			t.Fatalf("FindOne returned unexpected error: %v", err)
+		}
+
+		var tokenDoc struct {
+			ClientName  string     `json:"clientName"`
+			ResumeToken any        `json:"resumeToken"`
+			LastUpdated *time.Time `json:"lastUpdated"`
+		}
+		if err := res.Decode(&tokenDoc); err != nil {
+			t.Fatalf("Decode returned unexpected error: %v", err)
+		}
+
+		if tokenDoc.ResumeToken == nil {
+			t.Fatalf("expected non-nil ResumeToken, got nil")
+		}
+
+		if tokenDoc.LastUpdated != nil {
+			t.Fatalf("expected nil LastUpdated when column is NULL, got %v", tokenDoc.LastUpdated)
+		}
+
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatalf("unmet sqlmock expectations: %v", err)
+		}
+	})
+
 	t.Run("returns ErrNoDocuments when row does not exist", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		if err != nil {

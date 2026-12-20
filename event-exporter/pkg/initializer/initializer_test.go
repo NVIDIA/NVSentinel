@@ -89,20 +89,6 @@ func TestCheckResumeTokenExistsWithClient(t *testing.T) {
 			want:   false,
 		},
 		{
-			name: "postgresql initial position eventID 0 returns false",
-			result: &fakeTokenSingleResult{
-				data: []byte(`{"clientName":"event-exporter","resumeToken":{"timestamp":"2026-12-20T00:00:00Z","eventID":0}}`),
-			},
-			want: false,
-		},
-		{
-			name: "postgresql confirmed checkpoint eventID > 0 returns true",
-			result: &fakeTokenSingleResult{
-				data: []byte(`{"clientName":"event-exporter","resumeToken":{"timestamp":"2026-12-20T00:00:00Z","eventID":42}}`),
-			},
-			want: true,
-		},
-		{
 			name: "mongodb resume token returns true",
 			result: &fakeTokenSingleResult{
 				data: []byte(`{"clientName":"event-exporter","resumeToken":{"_data":"8265A1B2C3"}}`),
@@ -132,4 +118,118 @@ func TestCheckResumeTokenExistsWithClient(t *testing.T) {
 			}
 		})
 	}
+}
+
+type fakeChangeStreamWatcher struct{}
+
+func (f *fakeChangeStreamWatcher) Start(context.Context) {}
+
+func (f *fakeChangeStreamWatcher) Events() <-chan client.Event { return nil }
+
+func (f *fakeChangeStreamWatcher) MarkProcessed(context.Context, []byte) error { return nil }
+
+func (f *fakeChangeStreamWatcher) Close(context.Context) error { return nil }
+
+type fakeReporterWatcher struct {
+	fakeChangeStreamWatcher
+	confirmed bool
+	known     bool
+}
+
+func (f *fakeReporterWatcher) HasConfirmedResumeToken() (bool, bool) {
+	return f.confirmed, f.known
+}
+
+func TestResolveHasResumeToken(t *testing.T) {
+	t.Run("uses confirmed=true from watcher without calling fallback", func(t *testing.T) {
+		fallbackCalled := false
+		got, err := resolveHasResumeToken(
+			context.Background(),
+			&fakeReporterWatcher{confirmed: true, known: true},
+			func(context.Context) (bool, error) {
+				fallbackCalled = true
+				return false, nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if !got {
+			t.Fatalf("got false, want true")
+		}
+
+		if fallbackCalled {
+			t.Fatalf("expected fallback not to be called when watcher reports known=true")
+		}
+	})
+
+	t.Run("uses confirmed=false from watcher without calling fallback", func(t *testing.T) {
+		fallbackCalled := false
+		got, err := resolveHasResumeToken(
+			context.Background(),
+			&fakeReporterWatcher{confirmed: false, known: true},
+			func(context.Context) (bool, error) {
+				fallbackCalled = true
+				return true, nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if got {
+			t.Fatalf("got true, want false")
+		}
+
+		if fallbackCalled {
+			t.Fatalf("expected fallback not to be called when watcher reports known=true")
+		}
+	})
+
+	t.Run("falls back to token lookup when watcher reports known=false", func(t *testing.T) {
+		fallbackCalled := false
+		got, err := resolveHasResumeToken(
+			context.Background(),
+			&fakeReporterWatcher{confirmed: false, known: false},
+			func(context.Context) (bool, error) {
+				fallbackCalled = true
+				return true, nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if !got {
+			t.Fatalf("got false, want true")
+		}
+
+		if !fallbackCalled {
+			t.Fatalf("expected fallback to be called when watcher reports known=false")
+		}
+	})
+
+	t.Run("falls back to token lookup when watcher does not implement ResumePositionReporter", func(t *testing.T) {
+		fallbackCalled := false
+		got, err := resolveHasResumeToken(
+			context.Background(),
+			&fakeChangeStreamWatcher{},
+			func(context.Context) (bool, error) {
+				fallbackCalled = true
+				return true, nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if !got {
+			t.Fatalf("got false, want true")
+		}
+
+		if !fallbackCalled {
+			t.Fatalf("expected fallback to be called when watcher does not implement ResumePositionReporter")
+		}
+	})
 }
