@@ -1006,59 +1006,25 @@ func TestLegacyGPURecoveryKeepsTruncatedModernEntries(t *testing.T) {
 	}
 }
 
-// TestCutEntryAtDefaultCapKeepsEarlierRule: an entry cut at the byte limit can
-// lose entities, so a recovery that names the entities left in it, plus others,
-// must not clear it. The entry keeps the earlier rule: it must contain every
-// entity of the recovery.
+// TestCutEntryAtDefaultCapKeepsEarlierRule: a connector before #2758 cut the
+// last entry at the byte limit, so a stored entry can have lost entities. A
+// recovery that names the entities left in it, plus others, must not clear it.
+// The entry keeps the earlier rule: it must contain every entity of the
+// recovery.
 func TestCutEntryAtDefaultCapKeepsEarlierRule(t *testing.T) {
 	const checkName = "SysLogsXIDError"
 
 	zeros := strings.Repeat("0", 32)
+	other := "ErrorCode:154 PCI:0000:01:00 GPU_UUID:GPU-0000... ... Recommended Action=RESTART_VM"
+	cut := "ErrorCode:74 PCI:0000:3f:00 GPU_UUID:GPU-7474... NVLINK:14 REG0:" + zeros
 
-	var faults []*protos.HealthEvent
-
-	for i := range 11 {
-		faults = append(faults, &protos.HealthEvent{
-			CheckName: checkName,
-			IsFatal:   true,
-			ErrorCode: []string{"154"},
-			EntitiesImpacted: []*protos.Entity{
-				{EntityType: "PCI", EntityValue: fmt.Sprintf("0000:%02x:00", i+1)},
-				{EntityType: "GPU_UUID", EntityValue: fmt.Sprintf("GPU-%08d-1111-1111-1111-111111111111", i)},
-			},
-			Message:           "GPU reset required",
-			RecommendedAction: protos.RecommendedAction_RESTART_VM,
-		})
-	}
-
-	xid74 := []*protos.Entity{
-		{EntityType: "PCI", EntityValue: "0000:3f:00"},
-		{EntityType: "GPU_UUID", EntityValue: "GPU-74747474-1111-1111-1111-111111111111"},
-		{EntityType: "NVLINK", EntityValue: "14"},
-	}
-	for r := range 7 {
-		xid74 = append(xid74, &protos.Entity{EntityType: fmt.Sprintf("REG%d", r), EntityValue: zeros})
-	}
-
-	faults = append(faults, &protos.HealthEvent{
-		CheckName:         checkName,
-		IsFatal:           true,
-		ErrorCode:         []string{"74"},
-		EntitiesImpacted:  xid74,
-		Message:           "NVLink error",
-		RecommendedAction: protos.RecommendedAction_CONTACT_SUPPORT,
-	})
-
-	node := &corev1.Node{}
-	require.True(t, k8sConnector.processNodeCondition(ctx, node, checkName, faults))
-
-	written := node.Status.Conditions[0].Message
-	require.Len(t, written, int(k8sConnector.config.MaxNodeConditionMessageLength))
-
-	stored := parseMessages(written)
-	cut := stored[len(stored)-1]
-	require.Equal(t, "ErrorCode:74 PCI:0000:3f:00 GPU_UUID:GPU-7474... NVLINK:14 REG0:"+zeros, cut,
-		"the XID 74 entry is cut after REG0 and lost REG1 to REG6")
+	// The condition that the earlier connector wrote: the XID 74 entry is cut
+	// after REG0 and lost REG1 to REG6.
+	node := &corev1.Node{Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{
+		Type:    corev1.NodeConditionType(checkName),
+		Status:  corev1.ConditionTrue,
+		Message: other + ";" + cut + ";" + truncationSuffix,
+	}}}}
 
 	// The recovery names every entity left in the cut entry, and GPC, TPC and
 	// SM from another fault, but not the registers that were cut.
@@ -1066,7 +1032,10 @@ func TestCutEntryAtDefaultCapKeepsEarlierRule(t *testing.T) {
 		CheckName: checkName,
 		IsHealthy: true,
 		EntitiesImpacted: []*protos.Entity{
-			xid74[0], xid74[1], xid74[2], xid74[3],
+			{EntityType: "PCI", EntityValue: "0000:3f:00"},
+			{EntityType: "GPU_UUID", EntityValue: "GPU-74747474-1111-1111-1111-111111111111"},
+			{EntityType: "NVLINK", EntityValue: "14"},
+			{EntityType: "REG0", EntityValue: zeros},
 			{EntityType: "GPC", EntityValue: "0"},
 			{EntityType: "TPC", EntityValue: "1"},
 			{EntityType: "SM", EntityValue: "0"},
