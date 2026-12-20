@@ -16,6 +16,7 @@ package initializer
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
@@ -214,12 +215,20 @@ func checkResumeTokenExists(ctx context.Context) (bool, error) {
 		tokenClient.Close(closeCtx)
 	}()
 
+	return checkResumeTokenExistsWithClient(ctx, tokenClient, tokenConfig.ClientName)
+}
+
+func checkResumeTokenExistsWithClient(
+	ctx context.Context,
+	tokenClient client.DatabaseClient,
+	clientName string,
+) (bool, error) {
 	filter := map[string]any{
-		"clientName": tokenConfig.ClientName,
+		"clientName": clientName,
 	}
 
 	var tokenDoc struct {
-		ResumeToken any `bson:"resumeToken"`
+		ResumeToken any `bson:"resumeToken" json:"resumeToken"`
 	}
 
 	result, err := tokenClient.FindOne(ctx, filter, nil)
@@ -237,10 +246,42 @@ func checkResumeTokenExists(ctx context.Context) (bool, error) {
 		return false, fmt.Errorf("failed to decode token document: %w", err)
 	}
 
-	hasToken := tokenDoc.ResumeToken != nil
+	hasToken := hasConfirmedResumeToken(tokenDoc.ResumeToken)
 	if hasToken {
 		slog.Info("Resume token exists - skipping backfill on this restart")
 	}
 
 	return hasToken, nil
+}
+
+// hasConfirmedResumeToken distinguishes a confirmed checkpoint from the initial
+// PostgreSQL position marker (eventID == 0) inserted by initializeResumePosition.
+func hasConfirmedResumeToken(resumeToken any) bool {
+	if resumeToken == nil {
+		return false
+	}
+
+	tokenMap, ok := resumeToken.(map[string]any)
+	if !ok {
+		return true
+	}
+
+	rawEventID, hasEventID := tokenMap["eventID"]
+	if !hasEventID {
+		return true
+	}
+
+	switch v := rawEventID.(type) {
+	case float64:
+		return v > 0
+	case int:
+		return v > 0
+	case int64:
+		return v > 0
+	case json.Number:
+		id, err := v.Int64()
+		return err == nil && id > 0
+	default:
+		return false
+	}
 }

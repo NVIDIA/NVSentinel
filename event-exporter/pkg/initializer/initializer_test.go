@@ -15,10 +15,42 @@
 package initializer
 
 import (
+	"context"
+	"encoding/json"
 	"testing"
 
+	"github.com/nvidia/nvsentinel/store-client/pkg/client"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
+
+type fakeTokenSingleResult struct {
+	data []byte
+	err  error
+}
+
+func (r *fakeTokenSingleResult) Decode(v any) error {
+	if r.err != nil {
+		return r.err
+	}
+
+	return json.Unmarshal(r.data, v)
+}
+
+func (r *fakeTokenSingleResult) Err() error {
+	return r.err
+}
+
+type fakeTokenDatabaseClient struct {
+	client.DatabaseClient
+	result client.SingleResult
+	err    error
+}
+
+func (c *fakeTokenDatabaseClient) FindOne(
+	_ context.Context, _ any, _ *client.FindOneOptions,
+) (client.SingleResult, error) {
+	return c.result, c.err
+}
 
 func TestTokenDatabaseCertMountPath_NoTLSReturnsEmptyPath(t *testing.T) {
 	dsConfig := &datastore.DataStoreConfig{
@@ -42,5 +74,62 @@ func TestTokenDatabaseCertMountPath_TLSConfigReturnsCADirectory(t *testing.T) {
 
 	if got := tokenDatabaseCertMountPath(dsConfig); got != "/tmp/mongo-certs" {
 		t.Fatalf("expected CA cert directory, got %q", got)
+	}
+}
+
+func TestCheckResumeTokenExistsWithClient(t *testing.T) {
+	tests := []struct {
+		name   string
+		result client.SingleResult
+		want   bool
+	}{
+		{
+			name:   "no documents returns false",
+			result: &fakeTokenSingleResult{err: client.ErrNoDocuments},
+			want:   false,
+		},
+		{
+			name: "postgresql initial position eventID 0 returns false",
+			result: &fakeTokenSingleResult{
+				data: []byte(`{"clientName":"event-exporter","resumeToken":{"timestamp":"2026-12-20T00:00:00Z","eventID":0}}`),
+			},
+			want: false,
+		},
+		{
+			name: "postgresql confirmed checkpoint eventID > 0 returns true",
+			result: &fakeTokenSingleResult{
+				data: []byte(`{"clientName":"event-exporter","resumeToken":{"timestamp":"2026-12-20T00:00:00Z","eventID":42}}`),
+			},
+			want: true,
+		},
+		{
+			name: "mongodb resume token returns true",
+			result: &fakeTokenSingleResult{
+				data: []byte(`{"clientName":"event-exporter","resumeToken":{"_data":"8265A1B2C3"}}`),
+			},
+			want: true,
+		},
+		{
+			name: "nil resume token returns false",
+			result: &fakeTokenSingleResult{
+				data: []byte(`{"clientName":"event-exporter","resumeToken":null}`),
+			},
+			want: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeClient := &fakeTokenDatabaseClient{result: tc.result}
+
+			got, err := checkResumeTokenExistsWithClient(context.Background(), fakeClient, "event-exporter")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if got != tc.want {
+				t.Fatalf("checkResumeTokenExistsWithClient() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

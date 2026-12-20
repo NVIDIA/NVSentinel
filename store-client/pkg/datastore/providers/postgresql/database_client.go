@@ -18,12 +18,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
@@ -35,6 +37,7 @@ import (
 // MongoDB operator constants
 const (
 	maintenanceEventTableName = "maintenance_events"
+	resumeTokensTableName     = "resume_tokens"
 	trueString                = "TRUE"
 	nodeQuarantinedStatusPath = "healtheventstatus.nodequarantined"
 )
@@ -858,6 +861,10 @@ func (c *PostgreSQLDatabaseClient) processLogicalOperator(operator string, value
 func (c *PostgreSQLDatabaseClient) FindOne(
 	ctx context.Context, filter any, options *client.FindOneOptions,
 ) (client.SingleResult, error) {
+	if c.tableName == resumeTokensTableName {
+		return c.findOneResumeToken(ctx, filter)
+	}
+
 	var whereClause string
 
 	var args []any
@@ -895,6 +902,64 @@ func (c *PostgreSQLDatabaseClient) FindOne(
 		slog.Error("Query execution failed", "error", err)
 
 		return nil, fmt.Errorf("failed to query document: %w", err)
+	}
+
+	return &postgresqlSingleResult{data: jsonData}, nil
+}
+
+func (c *PostgreSQLDatabaseClient) findOneResumeToken(
+	ctx context.Context, filter any,
+) (client.SingleResult, error) {
+	filterMap, ok := filter.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("resume_tokens FindOne requires a map[string]any filter, got %T", filter)
+	}
+
+	var clientName string
+	if v, exists := filterMap["clientName"]; exists {
+		clientName, ok = v.(string)
+	} else if v, exists := filterMap["client_name"]; exists {
+		clientName, ok = v.(string)
+	} else {
+		return nil, fmt.Errorf("resume_tokens FindOne filter requires clientName or client_name")
+	}
+
+	if !ok || clientName == "" {
+		return nil, fmt.Errorf("resume_tokens FindOne clientName must be a non-empty string")
+	}
+
+	const sqlQuery = `SELECT client_name, resume_token, last_updated FROM resume_tokens WHERE client_name = $1 LIMIT 1`
+
+	var (
+		storedClientName string
+		resumeToken      json.RawMessage
+		lastUpdated      time.Time
+	)
+
+	err := c.db.QueryRowContext(ctx, sqlQuery, clientName).Scan(&storedClientName, &resumeToken, &lastUpdated)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return &postgresqlSingleResult{err: client.ErrNoDocuments}, nil
+		}
+
+		slog.Error("Query execution failed", "error", err)
+
+		return nil, fmt.Errorf("failed to query resume token: %w", err)
+	}
+
+	doc := struct {
+		ClientName  string          `json:"clientName"`
+		ResumeToken json.RawMessage `json:"resumeToken"`
+		LastUpdated time.Time       `json:"lastUpdated"`
+	}{
+		ClientName:  storedClientName,
+		ResumeToken: resumeToken,
+		LastUpdated: lastUpdated,
+	}
+
+	jsonData, err := json.Marshal(doc)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal resume token document: %w", err)
 	}
 
 	return &postgresqlSingleResult{data: jsonData}, nil

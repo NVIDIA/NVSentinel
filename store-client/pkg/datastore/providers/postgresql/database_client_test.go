@@ -15,10 +15,15 @@
 package postgresql
 
 import (
+	"context"
+	"database/sql"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
+
+	"github.com/nvidia/nvsentinel/store-client/pkg/client"
 	"github.com/nvidia/nvsentinel/store-client/pkg/query"
 )
 
@@ -224,4 +229,74 @@ func TestFindOneFilterGeneration(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFindOneResumeTokens(t *testing.T) {
+	t.Run("returns decoded resume token when row exists", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatalf("failed to create sqlmock: %v", err)
+		}
+		defer db.Close()
+
+		ts := time.Date(2026, 11, 24, 18, 0, 0, 0, time.UTC)
+		rows := sqlmock.NewRows([]string{"client_name", "resume_token", "last_updated"}).
+			AddRow("event-exporter", []byte(`{"eventID":42,"timestamp":"2026-11-24T18:00:00Z"}`), ts)
+
+		mock.ExpectQuery(`SELECT client_name, resume_token, last_updated FROM resume_tokens WHERE client_name = \$1 LIMIT 1`).
+			WithArgs("event-exporter").
+			WillReturnRows(rows)
+
+		pgClient := NewPostgreSQLDatabaseClient(db, "resume_tokens")
+
+		res, err := pgClient.FindOne(context.Background(), map[string]any{"clientName": "event-exporter"}, nil)
+		if err != nil {
+			t.Fatalf("FindOne returned unexpected error: %v", err)
+		}
+
+		var tokenDoc struct {
+			ResumeToken any `bson:"resumeToken"`
+		}
+		if err := res.Decode(&tokenDoc); err != nil {
+			t.Fatalf("Decode returned unexpected error: %v", err)
+		}
+
+		if tokenDoc.ResumeToken == nil {
+			t.Fatalf("expected non-nil ResumeToken, got nil")
+		}
+
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatalf("unmet sqlmock expectations: %v", err)
+		}
+	})
+
+	t.Run("returns ErrNoDocuments when row does not exist", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatalf("failed to create sqlmock: %v", err)
+		}
+		defer db.Close()
+
+		mock.ExpectQuery(`SELECT client_name, resume_token, last_updated FROM resume_tokens WHERE client_name = \$1 LIMIT 1`).
+			WithArgs("event-exporter").
+			WillReturnError(sql.ErrNoRows)
+
+		pgClient := NewPostgreSQLDatabaseClient(db, "resume_tokens")
+
+		res, err := pgClient.FindOne(context.Background(), map[string]any{"clientName": "event-exporter"}, nil)
+		if err != nil {
+			t.Fatalf("FindOne returned unexpected error: %v", err)
+		}
+
+		var tokenDoc struct {
+			ResumeToken any `bson:"resumeToken"`
+		}
+		if err := res.Decode(&tokenDoc); !client.IsNoDocumentsError(err) {
+			t.Fatalf("expected ErrNoDocuments, got %v", err)
+		}
+
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatalf("unmet sqlmock expectations: %v", err)
+		}
+	})
 }
