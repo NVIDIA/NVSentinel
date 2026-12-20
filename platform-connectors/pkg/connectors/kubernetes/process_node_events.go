@@ -461,10 +461,10 @@ func (r *K8sConnector) addMessageIfNotExist(messages []string, healthEvent *prot
 		// the text, so without this a saturated message would gain the fault
 		// again, move it, and count as a change on every repeat.
 		if messagesMatchByIdentity(msg, newMessage[:len(newMessage)-1]) {
-			// An entry written before detail entities had their own form names
-			// them as TYPE:VALUE. A repeat with detailEntities replaces it, so
-			// that a recovery can clear it without naming them.
-			if detailEntityTokens(newMessage) > detailEntityTokens(msg) {
+			// A repeat whose detailEntities differ from the entry's replaces it,
+			// such as one for an entry written before detail entities had their
+			// own form, so that a recovery clears it by the repeat's identity.
+			if !slices.Equal(detailEntityTokens(newMessage), detailEntityTokens(msg)) {
 				messages[i] = newMessage[:len(newMessage)-1]
 			}
 
@@ -601,6 +601,8 @@ func entityMatchesMessage(msg string, entity *protos.Entity) bool {
 	tokens := strings.Fields(prefix)
 
 	for i, tok := range tokens {
+		tok = colonForm(tok) // a detail entity, TYPE=VALUE, also ends a cut entry
+
 		if !strings.HasPrefix(tok, typePrefix) {
 			continue
 		}
@@ -1548,20 +1550,15 @@ func colonForm(token string) string {
 	return strings.Replace(token, detailEntitySeparator, ":", 1)
 }
 
-// detailEntityTokens returns how many detail entity tokens the identity of msg
-// has.
-func detailEntityTokens(msg string) int {
+// detailEntityTokens returns the detail entity tokens of the identity of msg,
+// sorted.
+func detailEntityTokens(msg string) []string {
 	_, entities, _ := extractMessageIdentity(msg)
 
-	count := 0
+	detail := slices.DeleteFunc(entities, func(entity string) bool { return !isDetailEntityToken(entity) })
+	slices.Sort(detail)
 
-	for _, entity := range entities {
-		if isDetailEntityToken(entity) {
-			count++
-		}
-	}
-
-	return count
+	return detail
 }
 
 // detailEntityTypes returns the entity types that event lists in its

@@ -1312,6 +1312,57 @@ func TestDeduplicateMessagesByIdentity_DetailEntityForms(t *testing.T) {
 	assert.Equal(t, []string{later, other}, deduplicateMessagesByIdentity([]string{earlier, later, other}))
 }
 
+// TestAggregateEventMessages_RepeatWithOtherDetailEntitiesReplacesEntry: a repeat whose detailEntities differ
+// from the entry's, here TPC in place of GPC, replaces the entry, so a recovery clears it by the repeat's
+// identity. An identical repeat leaves the entry as it is.
+func TestAggregateEventMessages_RepeatWithOtherDetailEntitiesReplacesEntry(t *testing.T) {
+	const (
+		gpcDetail = "ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC=0 TPC:1 Graphics Exception Recommended Action=NONE"
+		tpcDetail = "ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC:0 TPC=1 Graphics Exception Recommended Action=NONE"
+	)
+
+	entity := func(typ, value string) *protos.Entity { return &protos.Entity{EntityType: typ, EntityValue: value} }
+	fault := func(detail string) *protos.HealthEvent {
+		return &protos.HealthEvent{
+			ErrorCode: []string{"13"},
+			EntitiesImpacted: []*protos.Entity{
+				entity("PCI", "0000:18:00"), entity("GPU_UUID", "GPU-A"), entity("GPC", "0"), entity("TPC", "1"),
+			},
+			Metadata: map[string]string{model.MetadataDetailEntities: detail},
+			Message:  "Graphics Exception",
+		}
+	}
+
+	messages := k8sConnector.aggregateEventMessages([]string{gpcDetail}, []*protos.HealthEvent{fault("GPC")})
+	assert.Equal(t, []string{gpcDetail}, messages, "an identical repeat keeps the entry")
+
+	messages = k8sConnector.aggregateEventMessages(messages, []*protos.HealthEvent{fault("TPC")})
+	assert.Equal(t, []string{tpcDetail}, messages)
+
+	messages = k8sConnector.aggregateEventMessages(messages, []*protos.HealthEvent{{
+		IsHealthy:        true,
+		EntitiesImpacted: []*protos.Entity{entity("PCI", "0000:18:00"), entity("GPU_UUID", "GPU-A"), entity("GPC", "0")},
+	}})
+	assert.Empty(t, messages)
+}
+
+// TestEntitiesMatchMessage_CutEntryEndingInDetailEntity: an entry cut at the byte level right after a detail
+// entity keeps the earlier rule, and its last token matches as TYPE:VALUE does.
+func TestEntitiesMatchMessage_CutEntryEndingInDetailEntity(t *testing.T) {
+	entity := func(typ, value string) *protos.Entity { return &protos.Entity{EntityType: typ, EntityValue: value} }
+	all := []*protos.Entity{
+		entity("PCI", "0000:18:00"), entity("GPU_UUID", "GPU-A"), entity("GPC", "0"), entity("TPC", "1"), entity("SM", "0"),
+	}
+
+	for _, cut := range []string{
+		"ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC=0 TPC=1 SM=0",
+		"ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC:0 TPC:1 SM:0",
+	} {
+		assert.True(t, entitiesMatchMessage(cut, all), cut)
+		assert.False(t, entitiesMatchMessage(cut, append(all[:4:4], entity("SM", "1"))), cut)
+	}
+}
+
 // TestDetailEntitiesStayInTheIdentityOfACompactedEntry: compaction keeps the detail entities with the identity
 // of an entry, so the identity match and the recovery rule work as on the full entry.
 func TestDetailEntitiesStayInTheIdentityOfACompactedEntry(t *testing.T) {
