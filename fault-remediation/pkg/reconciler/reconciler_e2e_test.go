@@ -16,11 +16,13 @@ package reconciler
 
 import (
 	"context"
+	"encoding/json"
 	"log"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -48,6 +50,7 @@ import (
 
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
+	fqcommon "github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/annotation"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/common"
@@ -2863,4 +2866,163 @@ func TestReconcile_AlreadyDrainedEventWithStaleStateLabel_RemediatesOnlyActiveUn
 				"the event should be checkpointed")
 		})
 	}
+}
+
+// TestHandleColdStart_OldUnQuarantinedDoesNotCloseNextQuarantine reproduces issue #2732:
+//  1. Session 1 creates CR1 on the node.
+//  2. While fault-remediation is down, Session 1 ends (UnQuarantined) and Session 2
+//     quarantines and drains the node (F2, createdAt > UnQuarantined.createdAt).
+//  3. Cold start replays UnQuarantined before F2.
+//  4. Verify UnQuarantined does NOT mark F2 as faultremediated=true, and F2 creates CR2.
+func TestHandleColdStart_OldUnQuarantinedDoesNotCloseNextQuarantine(t *testing.T) {
+	ctx, cancel := context.WithTimeout(testContext, 30*time.Second)
+	defer cancel()
+
+	nodeName := testutils.GenerateTestNodeName("cold-start-issue-2732")
+	t1 := time.Now().UTC().Add(-time.Second)
+	// tUnq and t2 are after CR1 is created during Step 1 (which records time.Now()).
+	tUnq := time.Now().UTC().Add(5 * time.Second)
+	t2 := tUnq.Add(5 * time.Second)
+
+	// Start with Session 1's fault active on the node.
+	f1ID := "issue-2732-fault-1"
+	f1Anno := testAnnotationHealthEvent(f1ID, nodeName, protos.RecommendedAction_RESTART_BM, "GPU-1")
+	createTestNode(ctx, nodeName, quarantineAnnotationForTest(t, f1Anno), map[string]string{
+		statemanager.NVSentinelStateLabelKey: string(statemanager.DrainSucceededLabelValue),
+	})
+	defer func() {
+		_ = testClient.CoreV1().Nodes().Delete(ctx, nodeName, metav1.DeleteOptions{})
+	}()
+
+	gvr := schema.GroupVersionResource{
+		Group:    "janitor.dgxc.nvidia.com",
+		Version:  "v1alpha1",
+		Resource: "rebootnodes",
+	}
+
+	remediationClient, err := createTestRemediationClient(false, restartRemediationActions)
+	require.NoError(t, err)
+
+	unqID := "issue-2732-unquarantined-1"
+	f2ID := "issue-2732-fault-2"
+
+	f1Doc := createQuarantineEvent(f1ID, nodeName, protos.RecommendedAction_RESTART_BM)
+	f1Doc["createdAt"] = t1
+
+	unqDoc := map[string]any{
+		"_id":       unqID,
+		"createdAt": tUnq,
+		"healthevent": map[string]any{
+			"version":           1,
+			"agent":             "gpu-health-monitor",
+			"componentclass":    "GPU",
+			"checkname":         "GpuXidError",
+			"isfatal":           false,
+			"ishealthy":         true,
+			"recommendedaction": int32(protos.RecommendedAction_NONE),
+			"nodename":          nodeName,
+		},
+		"healtheventstatus": map[string]any{
+			"nodequarantined": string(model.UnQuarantined),
+		},
+	}
+
+	f2Doc := createQuarantineEvent(f2ID, nodeName, protos.RecommendedAction_RESTART_BM)
+	f2Doc["createdAt"] = t2
+
+	var mu sync.Mutex
+	faultRemediatedWrites := make(map[string]bool)
+
+	localStore := &MockHealthEventStore{
+		FindHealthEventsByQueryFn: func(_ context.Context, q datastore.QueryBuilder) ([]datastore.HealthEventWithStatus, error) {
+			raw := q.ToMongo()
+			if id, ok := raw["_id"].(string); ok {
+				switch id {
+				case f1ID:
+					return []datastore.HealthEventWithStatus{{RawEvent: f1Doc}}, nil
+				case unqID:
+					return []datastore.HealthEventWithStatus{{RawEvent: unqDoc}}, nil
+				case f2ID:
+					return []datastore.HealthEventWithStatus{{RawEvent: f2Doc}}, nil
+				}
+			}
+			return nil, nil
+		},
+		FindHealthEventsByQueryBatchedFn: func(_ context.Context, q datastore.QueryBuilder, _ int,
+			fn func([]datastore.HealthEventWithStatus) error) error {
+			// Simulate MongoDB filtering createdAt <= tUnq when closeStaleEquivalentEvents runs.
+			raw := q.ToMongo()
+			rawBytes, _ := json.Marshal(raw)
+			if strings.Contains(string(rawBytes), "$lte") {
+				return fn(nil)
+			}
+			return fn([]datastore.HealthEventWithStatus{{RawEvent: f2Doc}})
+		},
+		UpdateHealthEventStatusFn: func(_ context.Context, id string, status datastore.HealthEventStatus) error {
+			mu.Lock()
+			if status.FaultRemediated != nil {
+				faultRemediatedWrites[id] = *status.FaultRemediated
+			}
+			mu.Unlock()
+			return nil
+		},
+	}
+
+	localWatcher := NewMockChangeStreamWatcher()
+	cfg := ReconcilerConfig{
+		RemediationClient: remediationClient,
+		StateManager:      statemanager.NewStateManager(testClient),
+		NodeReader:        ctrlRuntimeAPIReader,
+		UpdateMaxRetries:  3,
+		UpdateRetryDelay:  100 * time.Millisecond,
+	}
+	localReconciler := NewFaultRemediationReconciler(nil, localWatcher, localStore, cfg, false)
+
+	// Step 1: Session 1 creates CR1.
+	_, err = localReconciler.Reconcile(ctx, reconcileRequest{documentID: f1ID, resumeToken: "tok-f1"})
+	require.NoError(t, err)
+
+	state1, _, err := localReconciler.annotationManager.GetRemediationState(ctx, nodeName)
+	require.NoError(t, err)
+	cr1Name := state1.EquivalenceGroups["restart"].MaintenanceCR
+	require.NotEmpty(t, cr1Name)
+	defer func() {
+		_ = testDynamic.Resource(gvr).Delete(ctx, cr1Name, metav1.DeleteOptions{})
+	}()
+
+	// Step 2: While FR is down, Session 1 unquarantines (annotation removed) and Session 2 quarantines F2.
+	f2Anno := testAnnotationHealthEvent(f2ID, nodeName, protos.RecommendedAction_RESTART_BM, "GPU-2")
+	f2Anno.GeneratedTimestamp = timestamppb.New(t2)
+	node, err := testClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	require.NoError(t, err)
+	node.Annotations[fqcommon.QuarantineHealthEventAnnotationKey] = quarantineAnnotationForTest(t, f2Anno)[fqcommon.QuarantineHealthEventAnnotationKey]
+	_, err = testClient.CoreV1().Nodes().Update(ctx, node, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	// Step 3: Cold start replays UnQuarantined from Session 1 before F2 from Session 2.
+	_, err = localReconciler.Reconcile(ctx, reconcileRequest{documentID: unqID})
+	require.NoError(t, err)
+
+	mu.Lock()
+	_, f2ClosedByUnq := faultRemediatedWrites[f2ID]
+	assert.False(t, f2ClosedByUnq, "old UnQuarantined must not mark Session 2 event F2 as faultremediated")
+	assert.True(t, faultRemediatedWrites[unqID], "UnQuarantined event itself should be marked terminal")
+	mu.Unlock()
+
+	// Wait for the informer cache to sync the cleared annotation before reconciling F2.
+	require.Eventually(t, func() bool {
+		state, _, err := localReconciler.annotationManager.GetRemediationState(ctx, nodeName)
+		return err == nil && len(state.EquivalenceGroups) == 0
+	}, 5*time.Second, 50*time.Millisecond, "informer cache should observe CR1 cleared")
+
+	// Step 4: F2 is reconciled and must create a new RebootNode CR2.
+	_, err = localReconciler.Reconcile(ctx, reconcileRequest{documentID: f2ID})
+	require.NoError(t, err)
+
+	state2, _, err := localReconciler.annotationManager.GetRemediationState(ctx, nodeName)
+	require.NoError(t, err)
+	cr2Name := state2.EquivalenceGroups["restart"].MaintenanceCR
+	require.NotEmpty(t, cr2Name, "Session 2 event F2 must create a new RebootNode CR")
+	assert.NotEqual(t, cr1Name, cr2Name, "Session 2 must create a distinct CR from Session 1")
+	_ = testDynamic.Resource(gvr).Delete(ctx, cr2Name, metav1.DeleteOptions{})
 }
