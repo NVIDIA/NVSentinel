@@ -38,14 +38,14 @@ Polls InfiniBand hardware counters every second for error rate violations:
 - `link_downed` — port training failure; active QPs cannot recover
 - `excessive_buffer_overrun_errors` — lossless fabric contract violated
 - `local_link_integrity_errors` — physical errors exceed hardware cap
-- `rnr_nak_retry_err` — connection severed by retry exhaustion
 - `symbol_error_fatal` > 120/hour — IBTA BER spec violation (10E-12 threshold)
 
-**Non-fatal degradation** (monitored; 3 health events in 1 hour escalate to `CONTACT_SUPPORT`):
+**Non-fatal degradation** (monitored; 3 health events in 1 hour escalate to `CONTACT_SUPPORT`, except for `rnr_nak_retry_err`):
 
 - `symbol_error` > 10/sec — dirty fiber / PHY degradation
 - `link_error_recovery` > 5/min — link flapping
 - `roce_slow_restart` > 10/sec — grey failure straggler indicator
+- `rnr_nak_retry_err` (any increment) — RNR NAK received; the remote responder was not ready (e.g., no receive buffer posted)
 - `carrier_changes`, `port_rcv_errors`, and others
 
 The monitor keeps the counter breach state across pod restarts. The monitor automatically sends recovery health events when an administrator resets the counters, for example with `perfquery -r` or `perfquery -R`. It also sends them when the node reboots.
@@ -93,7 +93,7 @@ The monitors use the NVSentinel **"Report Raw, Correlate Centrally"** pattern. E
 | Detection Layer | Data Source | Fatal Condition | Non-Fatal (Degradation) |
 |----------------|-------------|-----------------|-------------------------|
 | **Link State** | `/sys/class/infiniband/*/ports/*/state` | Port DOWN, device disappeared, uncabled anomaly | INIT/ARMED/Polling states (transient) |
-| **Link Counter** | `/sys/class/infiniband/*/ports/*/counters/` | `link_downed`, `rnr_nak_retry_err`, buffer overrun, BER >120/hour | Symbol errors, link recovery, congestion |
+| **Link Counter** | `/sys/class/infiniband/*/ports/*/counters/`, `/sys/class/infiniband/*/ports/*/hw_counters/` | `link_downed`, buffer overrun, BER >120/hour | Symbol errors, link recovery, congestion, RNR NAKs |
 | **Syslog** | journald / dmesg | `cmd_exec timeout`, health poll failed, unrecoverable, NAPI soft lockup | TX/RX timeouts, thermal, power, SFP events |
 
 ## Supported Hardware
@@ -142,6 +142,8 @@ The monitor tracks InfiniBand symbol error rates against the IBTA 10E-12 BER spe
 The NIC Health Monitor saves counter snapshots, breach flags, and port state to a hostPath-backed file. Timestamp-only counter updates can wait until a poll runs at least one minute after the last successful save. Any earlier save includes the latest counter snapshots. At a graceful shutdown, the monitor tries to save any pending counter updates. A pod that restarts on the same host boot resumes from the last saved counter snapshots.
 
 The monitor sends a recovery health event when an administrator clears a breached counter. After a host reboot, the monitor first completes device discovery. Then it clears the counter conditions of the previous boot and reports fresh baselines.
+
+If the Node object is deleted and registered again under the same name while the host keeps running, the monitor reports its outstanding port, card, device and character-device faults again, once, to the new Node object. Latched counter breaches are not reported again. See [Node Objects Recreated Under the Same Name](configuration/nic-health-monitor.md#node-objects-recreated-under-the-same-name).
 
 ### Uncabled Port Detection
 

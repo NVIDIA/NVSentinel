@@ -33,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	sigsyaml "sigs.k8s.io/yaml"
 
+	annotationutil "github.com/nvidia/nvsentinel/commons/pkg/annotation"
 	"github.com/nvidia/nvsentinel/lifecycle-manager/api/v1alpha1"
 )
 
@@ -84,39 +85,249 @@ func (r *ValidationRequestReconciler) createTestGroupObject(ctx context.Context,
 	return nil
 }
 
-func (r *ValidationRequestReconciler) deleteTestGroupObject(ctx context.Context, group *v1alpha1.TestGroupStatus,
-	objectName string) error {
-	providerCfg := r.Config.Validation.Spec.Providers[group.Provider]
-
-	u := &unstructured.Unstructured{}
-	u.SetGroupVersionKind(providerGVK(providerCfg))
-	u.SetName(objectName)
-	u.SetNamespace(r.Namespace)
-
-	deleteOpt := client.PropagationPolicy(metav1.DeletePropagationForeground)
-	if err := r.Delete(ctx, u, deleteOpt); client.IgnoreNotFound(err) != nil {
-		return fmt.Errorf("delete provider resource %q: %w", objectName, err)
+// Provider creation precedes the status update. A failed write can leave one unrecorded attempt
+// per group. The first such write also persists the groups, so a Pending request has no names yet.
+func (r *ValidationRequestReconciler) cancelProviders(ctx context.Context,
+	vr *v1alpha1.ValidationRequest) (bool, error) {
+	providers, err := r.originalProviders(vr)
+	if err != nil {
+		return false, err
 	}
 
-	return nil
-}
+	if vr.Status.Phase == v1alpha1.PhasePending {
+		return r.cancelInitialProviders(ctx, vr, providers)
+	}
 
-func (r *ValidationRequestReconciler) checkTestGroupObjectDeleted(ctx context.Context, group *v1alpha1.TestGroupStatus,
-	objectName string) (bool, error) {
-	providerCfg := r.Config.Validation.Spec.Providers[group.Provider]
+	pending := false
 
-	u := &unstructured.Unstructured{}
-	u.SetGroupVersionKind(providerGVK(providerCfg))
+	for i := range vr.Status.TestGroups {
+		group := &vr.Status.TestGroups[i]
 
-	if err := r.Get(ctx, types.NamespacedName{Name: objectName, Namespace: r.Namespace}, u); err != nil {
-		if apierrors.IsNotFound(err) {
-			return true, nil
+		gvk, ok := providers[group.Provider]
+		if providers == nil {
+			cfg, configured := r.Config.Validation.Spec.Providers[group.Provider]
+			gvk, ok = providerGVK(cfg), configured
 		}
 
-		return false, fmt.Errorf("checking provider resource %q is deleted: %w", objectName, err)
+		for _, name := range cancellationObjectNames(vr, group) {
+			if !ok {
+				if vr.Status.Phase == v1alpha1.PhaseSucceeded {
+					continue
+				}
+
+				return false, fmt.Errorf("cannot cancel request %q: provider %q is not configured",
+					vr.Name, group.Provider)
+			}
+
+			gone, err := r.cancelProviderObject(ctx, vr, gvk, name)
+			if err != nil {
+				return false, err
+			}
+
+			pending = pending || !gone
+		}
+	}
+
+	return pending, nil
+}
+
+func cancellationObjectNames(vr *v1alpha1.ValidationRequest, group *v1alpha1.TestGroupStatus) []string {
+	var names []string
+
+	// A retry cannot start until the previous attempt's provider object is gone.
+	count := len(group.Attempts)
+	if count > 0 && group.Attempts[count-1].ObjectName != "" {
+		names = append(names, group.Attempts[count-1].ObjectName)
+	}
+
+	if vr.Status.Phase == v1alpha1.PhaseRunning && (group.Phase == v1alpha1.PhasePending ||
+		group.Phase == v1alpha1.PhaseRunning) {
+		names = append(names, attemptObjectName(vr.Name, group.Name, count+1))
+	}
+
+	return names
+}
+
+// A provider can outlive every target node after CREATE succeeds but the first status update fails.
+// Only requests without recorded providers need a surviving node claim to identify the tests.
+func (r *ValidationRequestReconciler) cancelInitialProviders(ctx context.Context,
+	vr *v1alpha1.ValidationRequest, providers map[string]schema.GroupVersionKind) (bool, error) {
+	if providers != nil {
+		return r.cancelProviderKinds(ctx, vr, providers)
+	}
+
+	for _, target := range vr.Spec.Nodes {
+		var node corev1.Node
+		if err := r.APIReader.Get(ctx, client.ObjectKey{Name: target.Name}, &node); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+
+			return false, fmt.Errorf("check validation claim on node %q: %w", target.Name, err)
+		}
+
+		if node.Annotations[annotationActiveValidationRequest] == vr.Name {
+			entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
+			if err != nil {
+				return false, fmt.Errorf("read validation session on node %q: %w", target.Name, err)
+			}
+
+			for _, entry := range entries {
+				if entry.Name == vr.Name {
+					return r.cancelClaimedProviders(ctx, vr, entry.Tests)
+				}
+			}
+
+			return false, fmt.Errorf("node %q has an active claim for %q without a session", target.Name, vr.Name)
+		}
 	}
 
 	return false, nil
+}
+
+func (r *ValidationRequestReconciler) cancelClaimedProviders(ctx context.Context,
+	vr *v1alpha1.ValidationRequest, tests []string) (bool, error) {
+	providers := make(map[string]schema.GroupVersionKind)
+
+	for _, test := range tests {
+		provider := r.Config.Validation.Spec.Tests[test].Provider
+
+		cfg, ok := r.Config.Validation.Spec.Providers[provider]
+		if !ok {
+			return false, fmt.Errorf("cannot cancel claimed request %q: provider %q for test %q is not configured",
+				vr.Name, provider, test)
+		}
+
+		providers[provider] = providerGVK(cfg)
+	}
+
+	return r.cancelProviderKinds(ctx, vr, providers)
+}
+
+func (r *ValidationRequestReconciler) cancelProviderKinds(ctx context.Context, vr *v1alpha1.ValidationRequest,
+	providers map[string]schema.GroupVersionKind) (bool, error) {
+	pending := false
+	visited := make(map[schema.GroupVersionKind]bool)
+
+	for _, gvk := range providers {
+		if visited[gvk] {
+			continue
+		}
+
+		visited[gvk] = true
+
+		wait, err := r.cancelOwnedProviders(ctx, vr, gvk)
+		if err != nil {
+			return false, err
+		}
+
+		pending = pending || wait
+	}
+
+	return pending, nil
+}
+
+func (r *ValidationRequestReconciler) cancelOwnedProviders(ctx context.Context, vr *v1alpha1.ValidationRequest,
+	gvk schema.GroupVersionKind) (bool, error) {
+	pending := false
+	page := &metav1.PartialObjectMetadataList{}
+	page.SetGroupVersionKind(gvk.GroupVersion().WithKind(gvk.Kind + "List"))
+
+	for {
+		if err := r.APIReader.List(ctx, page, client.InNamespace(r.Namespace), client.Limit(100),
+			client.Continue(page.GetContinue())); err != nil {
+			return false, fmt.Errorf("list %s during validation cancellation: %w", gvk, err)
+		}
+
+		for i := range page.Items {
+			obj := &page.Items[i]
+			if !metav1.IsControlledBy(obj, vr) {
+				continue
+			}
+
+			gone, err := r.cancelProviderObject(ctx, vr, gvk, obj.Name)
+			if err != nil {
+				return false, err
+			}
+
+			pending = pending || !gone
+		}
+
+		if page.GetContinue() == "" {
+			return pending, nil
+		}
+	}
+}
+
+// cancelProviderObject returns true once the request no longer owns the named provider object.
+func (r *ValidationRequestReconciler) cancelProviderObject(ctx context.Context, vr *v1alpha1.ValidationRequest,
+	gvk schema.GroupVersionKind, name string) (bool, error) {
+	key := client.ObjectKey{Namespace: r.Namespace, Name: name}
+
+	obj, err := r.ownedProviderObject(ctx, vr, key, gvk)
+	if err != nil || obj == nil {
+		return obj == nil, err
+	}
+
+	if obj.GetDeletionTimestamp() != nil {
+		return false, nil
+	}
+
+	uid, version := obj.GetUID(), obj.GetResourceVersion()
+	preconditions := client.Preconditions{UID: &uid, ResourceVersion: &version}
+	foreground := client.PropagationPolicy(metav1.DeletePropagationForeground)
+
+	if err := r.Delete(ctx, obj, foreground, preconditions); client.IgnoreNotFound(err) != nil {
+		return false, fmt.Errorf("delete provider resource %q: %w", key.Name, err)
+	}
+
+	remaining, err := r.ownedProviderObject(ctx, vr, key, gvk)
+
+	return remaining == nil, err
+}
+
+// A cache miss cannot confirm deletion. The name can also belong to a different request after replacement.
+func (r *ValidationRequestReconciler) ownedProviderObject(ctx context.Context, vr *v1alpha1.ValidationRequest,
+	key client.ObjectKey, gvk schema.GroupVersionKind) (*unstructured.Unstructured, error) {
+	obj := &unstructured.Unstructured{}
+	obj.SetGroupVersionKind(gvk)
+
+	if err := r.APIReader.Get(ctx, key, obj); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+
+		return nil, fmt.Errorf("get provider resource %q during cleanup: %w", key.Name, err)
+	}
+
+	if !metav1.IsControlledBy(obj, vr) {
+		return nil, nil
+	}
+
+	return obj, nil
+}
+
+func (r *ValidationRequestReconciler) awaitingProviderDeletion(ctx context.Context,
+	vr *v1alpha1.ValidationRequest, group *v1alpha1.TestGroupStatus) (bool, error) {
+	if len(group.Attempts) == 0 {
+		return false, nil
+	}
+
+	// Losing a node can skip the whole group even while its provider still uses the remaining nodes.
+	previous := group.Attempts[len(group.Attempts)-1]
+	if group.Phase != v1alpha1.PhasePending && !providerInterrupted(previous.FailureReason) {
+		return false, nil
+	}
+
+	provider, ok := r.Config.Validation.Spec.Providers[group.Provider]
+	if !ok {
+		return false, fmt.Errorf("provider %q for group %q is not configured", group.Provider, group.Name)
+	}
+
+	key := client.ObjectKey{Namespace: r.Namespace, Name: previous.ObjectName}
+	obj, err := r.ownedProviderObject(ctx, vr, key, providerGVK(provider))
+
+	return obj != nil, err
 }
 
 func (r *ValidationRequestReconciler) checkTestGroupObjectStatus(ctx context.Context, group *v1alpha1.TestGroupStatus,
@@ -268,6 +479,10 @@ func (r *ValidationRequestReconciler) renderTestGroupObject(vr *v1alpha1.Validat
 	}
 
 	u := &unstructured.Unstructured{Object: obj}
+	if expected := providerGVK(providerCfg); u.GroupVersionKind() != expected {
+		return nil, fmt.Errorf("provider %q rendered %s, expected %s", group.Provider, u.GroupVersionKind(), expected)
+	}
+
 	u.SetName(objectName)
 	u.SetNamespace(r.Namespace)
 

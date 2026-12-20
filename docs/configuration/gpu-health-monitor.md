@@ -245,6 +245,7 @@ Incident suppression drops the DCGM health check incidents that match specific e
 ```yaml
 gpu-health-monitor:
   dcgmHealthCheck:
+    healthWatchesEnabled: true
     imexMonitoringEnabled: false
     suppressedErrorCodes:
       - DCGM_FR_CLOCK_THROTTLE_POWER
@@ -254,6 +255,18 @@ gpu-health-monitor:
       - DCGM_FR_NVLINK_EFFECTIVE_BER_THRESHOLD
       - DCGM_FR_NVLINK_SYMBOL_BER_THRESHOLD
 ```
+
+### healthWatchesEnabled
+
+This value controls whether the GPU Health Monitor runs passive DCGM health watches. The default is `true`, and the value must be a YAML boolean (`true` or `false`). Passive watches cover `GpuPcieWatch`, `GpuNvlinkWatch`, `GpuMemWatch`, `GpuInforomWatch`, `GpuThermalWatch`, `GpuPowerWatch`, `GpuDriverWatch`, `GpuAllWatch`, `GpuPmuWatch`, `GpuMcuWatch`, `GpuSmWatch`, `GpuNvswitchNonfatalWatch`, `GpuNvswitchFatalWatch`, and `GpuImexWatch`.
+
+When `healthWatchesEnabled` is `true`, [`imexMonitoringEnabled`](#imexmonitoringenabled), `dcgm.nvswitchStoreOnly`, and [`minConsecutivePolls`](#minconsecutivepolls) apply to passive watches. Plain entries in [`suppressedErrorCodes`](#suppressederrorcodes) still apply to field watches when `healthWatchesEnabled` is `false`.
+
+Set `healthWatchesEnabled` to `false` to disable all passive DCGM health watches. DCGM field watches (`GpuThermalMarginWatch`, `GpuPowerBrakeWatch`, `GpuUptimeLimitWatch`) and DCGM connectivity monitoring (`GpuDcgmConnectivityFailure`) keep running. The probe watchdog (`GpuDcgmUnresponsive`) still wraps every remaining DCGM connect, initialization, poll, and mid-loop cleanup call. Because disabled passive watches skip synchronous NVML watch checks, a steady-state driver hang in `embedded-mode` triggers `GpuDcgmUnresponsive` only when a remaining DCGM call blocks.
+
+In `operator-service` mode with `global.dcgm.enabled: true`, setting `healthWatchesEnabled` to `false` allows `nvhv-health-monitor` DCGM watches to run in `EXECUTE_REMEDIATION` on the same cluster. In this setup, neither monitor remediates NVSwitch watches, NVLink fabric recovery handling, or passive watch codes outside NVHV's dedicated checks (`DCGM_FR_FIELD_VIOLATION`, `DCGM_FR_FABRIC_PROBE_STATE`, and `DCGM_FR_FAULTY_MEMORY`, which NVHV reports only as non-fatal catch-alls). Both monitors still publish their own connectivity checks (`GpuDcgmConnectivityFailure` and `NVHVDcgmConnectivityFailure`). `external-hostengine` mode fails rendering when both monitors are enabled (host-network `global.metricsPort` conflict), and `embedded-mode` does not support `nvhv-health-monitor` DCGM watches.
+
+**Warning:** Wait for active passive-watch faults to clear before you set `dcgmHealthCheck.healthWatchesEnabled` to `false`. While `healthWatchesEnabled` is `false`, the GPU Health Monitor publishes no recovery event for passive watches. Open passive-watch node conditions, `NodeHealth` faults, and node quarantines stay active until you clear them manually.
 
 ### imexMonitoringEnabled
 
@@ -268,6 +281,8 @@ If you do not expect the IMEX daemon to be continuously available, keep this val
 This value is the list of DCGM error code names to suppress, as DCGM reports them (for example, `DCGM_FR_CLOCK_THROTTLE_POWER`). Suppression applies only to the listed error codes. The GPU Health Monitor still reports other incidents on the same health watch, for example other `GpuPowerWatch` error codes.
 
 An entry can also name a DCGM severity, as `CODE:WARN` or `CODE:FAIL`. Such an entry drops only the health check incidents that DCGM reports at that severity, and the GPU Health Monitor still reports the code at the other severity. An entry without a severity drops the code at every severity. The severity is case-insensitive. Any other suffix stops the GPU Health Monitor at startup with a configuration error. The field watches of the GPU Health Monitor, for example `GpuThermalMarginWatch` and `GpuPowerBrakeWatch`, have no DCGM severity, so entries with a severity do not apply to them.
+
+The GPU Health Monitor assigns `GPU_FABRIC_RECOVERY_IN_PROGRESS` to NVLink fabric health recoveries in progress before suppression. An entry for `DCGM_FR_FIELD_VIOLATION` therefore does not suppress them. To suppress them, list `GPU_FABRIC_RECOVERY_IN_PROGRESS`.
 
 The defaults include throttling. Of the errors that these two watches raise, throttling is the only one that tracks load and not a fault. It maps to `NONE`, so it produces only node events.
 
@@ -635,7 +650,7 @@ The default is `0`, which disables escalation and keeps every connectivity failu
 
 ### minConsecutivePolls
 
-This value is the number of consecutive polls that a health check incident must persist before the GPU Health Monitor publishes it. The GPU Health Monitor counts the polls separately for each error code and GPU. Codes that are not in the map publish on their first observation, which is the default behavior.
+This value is the number of consecutive polls that a health check incident must persist before the GPU Health Monitor publishes it. The GPU Health Monitor counts the polls separately for each error code and GPU. Codes that are not in the map publish on their first observation. The chart default sets only `GPU_FABRIC_RECOVERY_IN_PROGRESS: 4`, described below.
 
 ```yaml
 gpu-health-monitor:
@@ -643,6 +658,8 @@ gpu-health-monitor:
     minConsecutivePolls:
       DCGM_FR_NVLINK_DOWN: 2
 ```
+
+Helm merges this map with the chart default, so the example keeps the default entry. An empty map (`{}`) also keeps it. To remove the default entry, set `GPU_FABRIC_RECOVERY_IN_PROGRESS: null`.
 
 Use this value for a code whose single-poll occurrences are transients and not faults. `DCGM_FR_NVLINK_DOWN` is the main use case. On SXM systems, the NVLink links are down for a short time after every node boot, while they train. Without a threshold, a routine maintenance reboot produces a FATAL health event with `RESTART_VM`.
 
@@ -655,6 +672,15 @@ An incident that [`suppressedErrorCodes`](#suppressederrorcodes) drops does not 
 The key is the code and the GPU, not the individual link. A GPU can report one down link on one poll and a different down link on the next poll. That GPU keeps its streak, because it has had a link down continuously. A streak also survives a failed poll, because a DCGM timeout observes nothing and must not clear the streak.
 
 **Tradeoff**: a threshold of `N` delays a truly sustained fault by up to `N-1` poll intervals. At the default `pollIntervalSeconds: 15`, a threshold of `2` costs at most 15 seconds of detection latency. Use the smallest threshold that suppresses the transient. A permanent suppression of the code through `suppressedErrorCodes` also hides real failures, and the threshold avoids this problem.
+
+The GPU Health Monitor also assigns `GPU_FABRIC_RECOVERY_IN_PROGRESS` before the debounce. A threshold for `DCGM_FR_FIELD_VIOLATION` applies only to the fabric health faults and to the other field violations. On GB200 NVL72, `Access Timeout Recovery` and `Route Recovery` can appear for one or two polls while a job's GPU contexts close. They are non-fatal. To avoid a health event for each one, the chart default sets `GPU_FABRIC_RECOVERY_IN_PROGRESS: 4`, which is about one minute at the default poll interval. Set it to `1` to publish every recovery. In a poll at DCGM incident capacity, the recovery keeps `DCGM_FR_FIELD_VIOLATION` whatever this threshold is, because DCGM can have dropped a concurrent fault on the same GPU. If you map `GPU_FABRIC_RECOVERY_IN_PROGRESS` to a fatal action, also set its threshold to `1`. Otherwise, when a poll at DCGM incident capacity reported the recovery as `DCGM_FR_FIELD_VIOLATION`, the next complete poll can clear that fatal health event before the recovery is published. A threshold for the fabric health faults is a separate entry:
+
+```yaml
+gpu-health-monitor:
+  dcgmHealthCheck:
+    minConsecutivePolls:
+      DCGM_FR_FIELD_VIOLATION: 4
+```
 
 `dcgm_health_check_debounced_incidents{error_code, gpu_id}` counts the withheld incidents, so you can observe the suppression for each GPU. It increments one time for each poll and each `(error code, GPU)`, not one time for each incident record.
 

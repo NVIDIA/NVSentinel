@@ -262,7 +262,7 @@ when = "size(event.errorCode) > 0 && event.errorCode[0] == '74'"
 stage = [ ... ]
 ```
 
-The expression can read these fields of the incoming event: `agent`, `checkName`, `componentClass`, `errorCode`, `isFatal`, `isHealthy`, `recommendedAction`, `customRecommendedAction`, `nodeName`, `metadata`, and `message`. `errorCode` is a list and `metadata` is a map. The platform connector overrides and the event exporter filter use the same fields.
+The expression can read these fields of the incoming event: `agent`, `checkName`, `componentClass`, `errorCode`, `isFatal`, `isHealthy`, `recommendedAction`, `customRecommendedAction`, `escalationActions`, `nodeName`, `metadata`, `message`, `generatedTimestamp`, `processingStrategy` and `entitiesImpacted`. `errorCode` and `escalationActions` are lists and `metadata` is a map. The entity functions, such as `event.entity('GPU_UUID')`, also work ([list](platform-connectors.md#override-transformer-configuration)). The platform connector overrides and the event exporter filter use the same fields.
 
 **The expression must be true for every event that the stages can match.** If it is false for such an event, the analyzer misses that match. To write it safely, copy the stage of the rule that compares `this.` fields to constants. For example, the stage `{"$match": {"$expr": {"$eq": ["this.healthevent.errorcode.0", "74"]}}}` becomes the `when` in the example above. If the event has no error code, the analyzer resolves `this.healthevent.errorcode.0` to null. Thus, check `size(event.errorCode) > 0` before you read `event.errorCode[0]`.
 
@@ -317,6 +317,6 @@ Two NIC rules complement the NIC Health Monitor module:
 
 `enableRepeatedNICDriverErrorRule` — correlates `SysLogsNICDriverError` events from the Syslog Health Monitor. It matches when the same kernel-log error pattern (for example, `mlx5_tx_timeout_detected` or `netdev_watchdog`) occurs three or more times on the same node in one hour. This shows that automatic driver recovery does not work.
 
-`enableRepeatedNICDegradationRule` — correlates `InfiniBandDegradationCheck` and `EthernetDegradationCheck` events from the NIC Health Monitor. It matches when a non-fatal counter degradation occurs three or more times on the same NIC port in one hour. This can indicate a persistent physical-layer problem.
+`enableRepeatedNICDegradationRule` — correlates `InfiniBandDegradationCheck` and `EthernetDegradationCheck` events from the NIC Health Monitor. It matches when a non-fatal counter degradation occurs three or more times on the same NIC port in one hour. This can indicate a persistent physical-layer problem. Events with the `rnr_nak_retry_err` error code are not counted, because an RNR NAK does not, by itself, indicate degradation of the requester NIC.
 
 For the related check and detection configuration, see the [NIC Health Monitor configuration](nic-health-monitor.md).

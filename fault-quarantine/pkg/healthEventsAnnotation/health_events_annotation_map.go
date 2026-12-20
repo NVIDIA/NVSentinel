@@ -178,7 +178,7 @@ func (he *HealthEventsAnnotationMap) AddOrUpdateEventFiltered(
 		keys = kept
 	}
 
-	updated, replaced := he.addEventKeys(withFaultEntitiesMetadata(event), keys)
+	updated, replaced := he.addEventKeys(event, keys)
 	if updated && (partial || replaced) && len(he.Events) > 0 {
 		// The keys that still point at an older compound event must no longer
 		// serialize effects now owned by the replacement, or the last event
@@ -190,11 +190,12 @@ func (he *HealthEventsAnnotationMap) AddOrUpdateEventFiltered(
 }
 
 // addEventKeys stores event under keys that are missing, that carry a different
-// RecommendedAction, or that belong to a fault with other entities or other
-// identity entities. Matching ignores RecommendedAction, so an escalated
-// remediation must overwrite the stored event or consumers keep the stale
-// action. A repeat that lists detailEntities, of a fault stored without them,
-// overwrites it so that its recovery can clear it. A key that a new fault shares
+// RecommendedAction or escalation ladder (SameAction), or that belong to a fault
+// with other entities or other identity entities. Matching ignores
+// RecommendedAction, so an escalated remediation must overwrite the stored event
+// or consumers keep the stale action. A repeat that lists detailEntities, of a
+// fault stored without them, overwrites it so that its recovery can clear it. A
+// key that a new fault shares
 // with an older fault, such as the PCI address of a GPU that moved to another
 // index, moves to the new fault, so that a recovery for the older fault's
 // entities cannot remove it. replaced reports whether an existing entry was
@@ -205,7 +206,7 @@ func (he *HealthEventsAnnotationMap) addEventKeys(
 ) (updated, replaced bool) {
 	for _, key := range keys {
 		existing, exists := he.Events[key]
-		if !exists || existing.RecommendedAction != event.RecommendedAction || !sameFaultEntities(existing, event) ||
+		if !exists || !SameAction(existing, event) || !sameFaultEntities(existing, event) ||
 			!sameIdentityEntities(existing, event) {
 			he.Events[key] = event
 			updated = true
@@ -222,12 +223,19 @@ func (he *HealthEventsAnnotationMap) addEventKeys(
 func (he *HealthEventsAnnotationMap) Holds(event *protos.HealthEvent, newer func(entry *protos.HealthEvent) bool) bool {
 	for _, key := range createEventKeys(event) {
 		entry, ok := he.Events[key]
-		if !ok || (entry.RecommendedAction != event.RecommendedAction && !newer(entry)) {
+		if !ok || (!SameAction(entry, event) && !newer(entry)) {
 			return false
 		}
 	}
 
 	return true
+}
+
+// SameAction reports whether two events have the same recommended action and the same escalation ladder. A
+// changed ladder, like a changed action, replaces the stored entry.
+func SameAction(a, b *protos.HealthEvent) bool {
+	return a.GetRecommendedAction() == b.GetRecommendedAction() &&
+		slices.Equal(a.GetEscalationActions(), b.GetEscalationActions())
 }
 
 type annotationRectangle struct {
@@ -241,6 +249,11 @@ func projectEventForRectangle(
 	rectangle annotationRectangle,
 ) *protos.HealthEvent {
 	projected := proto.Clone(event).(*protos.HealthEvent)
+	if len(rectangle.entities) < len(event.EntitiesImpacted) {
+		// Only a projection that drops entities needs a second copy of the original identity.
+		recordFaultEntities(projected)
+	}
+
 	if len(rectangle.entities) == 1 &&
 		rectangle.entities[0].EntityType == "" && rectangle.entities[0].EntityValue == "" {
 		projected.EntitiesImpacted = nil
@@ -270,10 +283,6 @@ func (he *HealthEventsAnnotationMap) compactStoredValues() {
 	}
 
 	for event, keys := range keysByEvent {
-		// A fault stored by the previous release has no fault entities in its metadata.
-		// Record them before the projection cuts the fault down to its keys.
-		event = withFaultEntitiesMetadata(event)
-
 		for _, rectangle := range compactAnnotationRectangles(keys) {
 			projected := projectEventForRectangle(event, rectangle)
 			for _, key := range rectangle.keys {
@@ -578,41 +587,28 @@ type storedEntity struct {
 	EntityValue string `json:"entityValue"`
 }
 
-// withFaultEntitiesMetadata returns the event to store: for a fault with more than one entity, a clone
-// with its entities recorded in metadata so that matching still uses them after compaction. Other
-// events, and events that already carry the entities, are returned unchanged.
-func withFaultEntitiesMetadata(event *protos.HealthEvent) *protos.HealthEvent {
-	if event.IsHealthy {
-		return event
+// recordFaultEntities saves the original entities on the private copy that compaction is about to
+// narrow. A previous projection can already have recorded the full identity.
+func recordFaultEntities(event *protos.HealthEvent) {
+	if _, ok := event.GetMetadata()[faultEntitiesKey]; ok || event.IsHealthy {
+		return
 	}
 
-	if _, ok := event.GetMetadata()[faultEntitiesKey]; ok {
-		return event
-	}
-
-	impacted := event.EntitiesImpacted
-	if len(impacted) < 2 {
-		return event
-	}
-
-	entities := make([]storedEntity, 0, len(impacted))
-	for _, e := range impacted {
+	entities := make([]storedEntity, 0, len(event.EntitiesImpacted))
+	for _, e := range event.EntitiesImpacted {
 		entities = append(entities, storedEntity{EntityType: e.GetEntityType(), EntityValue: e.GetEntityValue()})
 	}
 
 	encoded, err := json.Marshal(entities)
 	if err != nil {
-		return event
+		return
 	}
 
-	clone := proto.Clone(event).(*protos.HealthEvent)
-	if clone.Metadata == nil {
-		clone.Metadata = make(map[string]string, 1)
+	if event.Metadata == nil {
+		event.Metadata = make(map[string]string, 1)
 	}
 
-	clone.Metadata[faultEntitiesKey] = string(encoded)
-
-	return clone
+	event.Metadata[faultEntitiesKey] = string(encoded)
 }
 
 // faultEntitiesOf returns the entities that the monitor reported for a stored fault. It reads the

@@ -146,8 +146,21 @@ uptimeLimit:
   # With --set, use --set-json for a value with a fraction.
   staggerHours: 0
 
-# DCGM health check incident suppression
+# DCGM passive health watch configuration
 dcgmHealthCheck:
+  # Enable passive DCGM health watches (PCIe, NVLink, Memory, InfoROM, Thermal,
+  # Power, Driver, NVSwitch, IMEX). True by default; must be a YAML boolean.
+  # When true, imexMonitoringEnabled, nvswitchStoreOnly, suppressedErrorCodes,
+  # and minConsecutivePolls apply as configured. Set to false to disable all
+  # passive DCGM health watches (for example while running nvhv-health-monitor
+  # DCGM checks in operator-service mode) while keeping DCGM field watches
+  # (GpuThermalMarginWatch, GpuPowerBrakeWatch, GpuUptimeLimitWatch) and DCGM
+  # connectivity monitoring running. The probe watchdog (GpuDcgmUnresponsive)
+  # still wraps every remaining DCGM connect, initialization, poll, and mid-loop
+  # cleanup call; however, because disabled passive watches skip synchronous
+  # NVML watch checks, a steady-state driver hang in embedded-mode triggers
+  # GpuDcgmUnresponsive only when a remaining DCGM call blocks.
+  healthWatchesEnabled: true
   # Enable DCGM IMEX health monitoring. Off by default because DRA can remove
   # IMEX when idle; the monitor filters IMEX incidents from older hostengines.
   imexMonitoringEnabled: false
@@ -180,10 +193,16 @@ dcgmHealthCheck:
   # Consecutive polls an incident must persist, per error code and GPU, before it is
   # published. Codes left out publish on first observation. Motivating case: SXM
   # DCGM_FR_NVLINK_DOWN is briefly asserted after every boot while links train.
+  # GPU_FABRIC_RECOVERY_IN_PROGRESS (NVLink fabric Route Recovery and Access
+  # Timeout Recovery, non-fatal) waits 4 polls, so a recovery that completes
+  # within about a minute publishes no health event. Set it to 1 to publish
+  # every recovery. Helm merges an override map with this default, so {} keeps
+  # it; set the key to null to remove it.
   # Example:
   #   minConsecutivePolls:
   #     DCGM_FR_NVLINK_DOWN: 2
-  minConsecutivePolls: {}
+  minConsecutivePolls:
+    GPU_FABRIC_RECOVERY_IN_PROGRESS: 4
 
 # Use host networking for GPU health monitor pods. external-hostengine mode
 # enables host networking automatically because the configured endpoint is

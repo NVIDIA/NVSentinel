@@ -170,7 +170,7 @@ spec:
             - name: APP_NAME
               value: {{ .Chart.Name | quote }}
             {{- if eq .Values.cspName "lambda" }}
-            {{- if not ((.Values.lambdaWorkloadIdentity).identityLRN) }}
+            {{- if not (or ((.Values.lambdaWorkloadIdentity).identityLRN) (.Values.configToml.lambda).endpointOverride) }}
             - name: LAMBDA_API_KEY
               valueFrom:
                 secretKeyRef:

@@ -66,6 +66,13 @@ import (
 	"github.com/nvidia/nvsentinel/store-client/pkg/testutils"
 )
 
+// testManagedNodeLabelKey and testManagedNodeLabelValue form the managed node label that the
+// tests give fault-quarantine. Production code has no default: the chart sets the label.
+const (
+	testManagedNodeLabelKey   = "nvidia.com/gpu.present"
+	testManagedNodeLabelValue = "true"
+)
+
 var (
 	e2eTestClient        *kubernetes.Clientset
 	e2eTestDynamicClient dynamic.Interface
@@ -196,7 +203,7 @@ func createE2ETestNode(ctx context.Context, t *testing.T, name string, annotatio
 	if labels == nil {
 		labels = make(map[string]string)
 	}
-	labels[informer.GPUNodeLabel] = "true"
+	labels[testManagedNodeLabelKey] = "true"
 
 	node := &corev1.Node{
 		Name:        name,
@@ -310,11 +317,11 @@ func setupE2EReconcilerWithOptions(t *testing.T, ctx context.Context, cfg E2ERec
 	// one. A read or a removal this suite covers that the retained set misses
 	// fails here.
 	retained := nodecache.Derive(cfg.TomlConfig, nodecache.Operational{
-		GPUNodeLabelKey: informer.GPUNodeLabel,
+		ManagedNodeLabelKey: testManagedNodeLabelKey,
 	})
 
 	nodeInformer, err := informer.NewNodeInformer(
-		e2eTestClient, 0, informer.GPUNodeLabel, informer.GPUNodeLabelValue, retained,
+		e2eTestClient, 0, testManagedNodeLabelKey, testManagedNodeLabelValue, retained,
 	)
 	require.NoError(t, err)
 
@@ -592,7 +599,7 @@ func runReconcilerAndQuarantineNode(
 
 	// Create a sub-test context so we can control cleanup separately
 	func() {
-		nodeInformer, err := informer.NewNodeInformer(e2eTestClient, 0, informer.GPUNodeLabel, informer.GPUNodeLabelValue, nodecache.Keys{})
+		nodeInformer, err := informer.NewNodeInformer(e2eTestClient, 0, testManagedNodeLabelKey, testManagedNodeLabelValue, nodecache.Keys{})
 		require.NoError(t, err)
 
 		fqClient := &informer.FaultQuarantineClient{
@@ -6678,7 +6685,7 @@ func TestE2E_ConcurrentUnhealthyEvents_WithDelayedInformer(t *testing.T) {
 	nodeName := "concurrent-unhealthy-" + generateShortTestID()
 	node := &corev1.Node{
 		Name:   nodeName,
-		Labels: map[string]string{informer.GPUNodeLabel: "true"},
+		Labels: map[string]string{testManagedNodeLabelKey: "true"},
 		Spec:   corev1.NodeSpec{Unschedulable: false},
 		Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
 	}
@@ -6709,7 +6716,7 @@ func TestE2E_ConcurrentUnhealthyEvents_WithDelayedInformer(t *testing.T) {
 		},
 	}
 
-	nodeInformer, err := informer.NewNodeInformer(k8sClient, 0, informer.GPUNodeLabel, informer.GPUNodeLabelValue, nodecache.Keys{})
+	nodeInformer, err := informer.NewNodeInformer(k8sClient, 0, testManagedNodeLabelKey, testManagedNodeLabelValue, nodecache.Keys{})
 	require.NoError(t, err)
 
 	fqClient := &informer.FaultQuarantineClient{
@@ -6953,7 +6960,7 @@ func TestE2E_ConcurrentHealthyEvents_WithDelayedInformer(t *testing.T) {
 	nodeName := "concurrent-recovery-" + generateShortTestID()
 	node := &corev1.Node{
 		Name:   nodeName,
-		Labels: map[string]string{informer.GPUNodeLabel: "true"},
+		Labels: map[string]string{testManagedNodeLabelKey: "true"},
 		Spec:   corev1.NodeSpec{Unschedulable: false},
 		Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
 	}
@@ -6979,7 +6986,7 @@ func TestE2E_ConcurrentHealthyEvents_WithDelayedInformer(t *testing.T) {
 	// Resync period of 0 disables periodic re-listing. The informer only updates via watch
 	// events, not by periodically fetching all nodes. This ensures cache staleness is controlled
 	// solely by our delayed watch transport.
-	nodeInformer, err := informer.NewNodeInformer(k8sClient, 0, informer.GPUNodeLabel, informer.GPUNodeLabelValue, nodecache.Keys{})
+	nodeInformer, err := informer.NewNodeInformer(k8sClient, 0, testManagedNodeLabelKey, testManagedNodeLabelValue, nodecache.Keys{})
 	require.NoError(t, err)
 
 	fqClient := &informer.FaultQuarantineClient{

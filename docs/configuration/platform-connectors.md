@@ -69,6 +69,7 @@ platformConnector:
     includeChecks:
       - SysLogsXIDError
       - SysLogsSXIDError
+      - NVHVXIDError
 
   transformers:
     MetadataAugmentor:
@@ -170,7 +171,7 @@ platformConnector:
 
 ## Override Transformer Configuration
 
-Applies CEL-based rules to change the properties of health events (isFatal, isHealthy, recommendedAction, customRecommendedAction).
+Applies CEL-based rules to change the properties of health events (isFatal, isHealthy, recommendedAction, customRecommendedAction, escalationActions).
 
 ```yaml
 platformConnector:
@@ -192,9 +193,11 @@ Array of override rules that the transformer evaluates in order (the first match
 
 - **name**: Human-readable rule name for logging
 - **when**: CEL expression that evaluates to a boolean
-- **override**: Properties to change (isFatal, isHealthy, recommendedAction, customRecommendedAction)
+- **override**: Properties to change (isFatal, isHealthy, recommendedAction, customRecommendedAction, escalationActions)
 
 To send a fault to a custom remediation action, set `recommendedAction: "CUSTOM"` and set `customRecommendedAction` to the action name. Each of the two needs the other: platform-connectors does not start if a rule sets only one of them, or sets an empty name. An override to a built-in action clears the `customRecommendedAction` of the health event.
+
+To set an escalation ladder, set `recommendedAction: "USE_ESCALATION_LADDER"` and set `escalationActions` to the actions to try, in order, from the first tier. Each of the two needs the other, as for a custom action. An override to any other action clears the `escalationActions` of the health event. fault-remediation acts on the first entry only.
 
 ### CEL Expression Context
 
@@ -211,14 +214,23 @@ CEL expressions can use the `event` object, which has these fields:
 | `event.entitiesImpacted` | []Entity | Affected entities (for example, GPUs and NICs) |
 | `event.isFatal` | bool | Whether the error is fatal |
 | `event.isHealthy` | bool | Overall health status |
-| `event.recommendedAction` | string | Recommended remediation action |
-| `event.customRecommendedAction` | string | Custom action name, as sent. Also check `event.recommendedAction == 'CUSTOM'`, because a health event with a built-in action can also carry a name |
+| `event.recommendedAction` | string | Recommended remediation action. For an escalation ladder, the first tier: its name, or `CUSTOM` for a custom action |
+| `event.customRecommendedAction` | string | Custom action name, as sent. For an escalation ladder whose first tier is a custom action, the name of that action. Also check `event.recommendedAction == 'CUSTOM'`, because a health event with a built-in action can also carry a name |
+| `event.escalationActions` | []string | The escalation ladder, in order from the first tier. Empty for a health event without a ladder |
 | `event.metadata` | map | Node metadata from MetadataAugmentor |
+| `event.generatedTimestamp` | timestamp | Time when the health monitor generated the health event |
+| `event.processingStrategy` | string | Processing strategy, the enum name such as `EXECUTE_REMEDIATION` or `UNSPECIFIED` |
 
 **Entity fields:** Each entity in `entitiesImpacted` has:
 
 - `entityType` - Type of entity (for example, "GPU" or "NIC")
 - `entityValue` - Entity identifier (for example, a GPU UUID or a PCI address)
+
+You can also use these functions on `event`:
+
+- `event.entities('GPU_UUID')` returns the values of all entities of a type, in event order, or an empty list.
+- `event.entity('NVLINK')` returns the value of the first entity of a type, or `null`.
+- `sets.intersects(list1, list2)` is true when the lists have a value in common.
 
 ### Examples
 
@@ -250,15 +262,30 @@ transformers:
 
 fault-remediation must have an entry for the action name in `maintenance.actions`. See [Custom remediation plugin](../tutorials/plugin-custom-remediation.md).
 
+**Set an escalation ladder:**
+
+```yaml
+transformers:
+  OverrideTransformer:
+    rules:
+      - name: "nvlink-reset-then-reboot"
+        when: 'event.checkName == "GpuNvlinkWatch" && event.isFatal == true'
+        override:
+          recommendedAction: "USE_ESCALATION_LADDER"
+          escalationActions: ["COMPONENT_RESET", "RESTART_BM", "CONTACT_SUPPORT"]
+```
+
 ## Deduplication Transformer Configuration
 
 Downgrades repeated unhealthy health events within a burst window to `STORE_AND_ANALYSE`. The downgraded health events still reach the datastore, so deduplication does not reduce the datastore writes. For these health events, platform-connectors creates no node conditions and no Kubernetes Events. The deduplicator derives the dedup key from:
 
 ```text
-(nodeName, checkName, canonical entitiesImpacted, canonical errorCode, processingStrategy, isHealthy)
+(nodeName, checkName, canonical entitiesImpacted, canonical errorCode, processingStrategy, isHealthy, recommendedAction, customRecommendedAction, escalationActions)
 ```
 
-`message`, `pid`, timestamps, and other fields outside the key do not distinguish health events. If a producer needs those fields to create distinct faults, it must include them in `entitiesImpacted` or `errorCode`. The key includes `processingStrategy`, so that a `STORE_ONLY` observation cannot suppress a later `EXECUTE_REMEDIATION` health event for the same fault identity.
+`customRecommendedAction` is part of the key only when `recommendedAction` is `CUSTOM`. `escalationActions` is part of the key, in order, only when `recommendedAction` is `USE_ESCALATION_LADDER`.
+
+`message`, `pid`, timestamps, and other fields outside the key do not distinguish health events. If a producer needs those fields to create distinct faults, it must include them in `entitiesImpacted` or `errorCode`. The key includes `processingStrategy`, so that a `STORE_ONLY` observation cannot suppress a later `EXECUTE_REMEDIATION` health event for the same fault identity. The key includes `recommendedAction`, so that a health event that asks for a different action, a different custom action or a different escalation ladder is not suppressed. A healthy event clears the matching entries regardless of the action fields.
 
 ```yaml
 platformConnector:
@@ -269,6 +296,7 @@ platformConnector:
     includeChecks:
       - SysLogsXIDError
       - SysLogsSXIDError
+      - NVHVXIDError
 ```
 
 ### Parameters
@@ -287,7 +315,7 @@ Go duration string that controls how often the in-memory tracker removes expired
 
 #### includeChecks
 
-List of `checkName` values that platform-connectors can deduplicate. Keep this list focused on high-volume repeated signal streams, such as `SysLogsXIDError` and `SysLogsSXIDError`. If the list has entries, every other check passes through unchanged. If the list is empty, platform-connectors can deduplicate every check.
+List of `checkName` values that platform-connectors can deduplicate. Keep this list focused on high-volume repeated signal streams, such as `SysLogsXIDError`, `SysLogsSXIDError` and `NVHVXIDError`. If the list has entries, every other check passes through unchanged. If the list is empty, platform-connectors can deduplicate every check.
 
 ### Healthy Event Behavior
 
@@ -490,7 +518,7 @@ If the result still does not fit, the connector removes diagnostic text. It also
 
 A healthy event with entities clears an entry when it names every identity entity of the entry. Other entities in the event do not matter. The identity entities are the entity tokens of the entry, except the detail entities: the entity types that the health event listed in its `detailEntities` metadata, which the entry writes as `TYPE=VALUE`, such as `GPC=0 TPC=1 SM=0` for an XID 13. Kubernetes Events keep `TYPE:VALUE`. So a recovery that names only `PCI` and `GPU_UUID` clears an XID 13 entry that recorded its detail entities, and a recovery for another GPU, or without the GPU UUID, does not. A repeat of the fault with `detailEntities` replaces an entry written earlier as `GPC:0 TPC:1 SM:0`. Such an entry that never repeats still needs every entity named. If the event has error codes, the entry must also have one of them. A healthy event with no entities clears every entry, whatever its error codes. A shortened UUID in an entry matches the full UUID of the event by its prefix. An entry cut at the byte level, which has lost its recommended action, keeps the earlier rule: it clears when it contains every entity of the healthy event.
 
-If the list still exceeds the limit, a byte-level cut is the final fallback. Lower this value to fit more health events into one condition. Raise it to keep more of the original text of each health event.
+If the list still exceeds the limit, the connector keeps the entries that fit whole, in order, and appends `;...` to mark that others were omitted. An omitted entry does not hold the condition `True`: once the kept entries recover, the condition clears. Only when no single entry fits does the connector cut the first entry at the byte level. Lower this value to fit more health events into one condition. Raise it to keep more of the original text of each health event.
 
 #### qps
 
@@ -545,7 +573,7 @@ The deployment platform connector has its own network policy for the gRPC port. 
 Three publishers can run on the host network:
 
 - gpu-health-monitor, when `useHostNetworking` is set or the DCGM mode (`global.dcgm.mode`) is `external-hostengine`.
-- nvhv-health-monitor, when the DCGM mode is `external-hostengine`.
+- nvhv-health-monitor, when `nvhv-health-monitor.dcgm.enabled` is `true` and the DCGM mode is `external-hostengine`.
 - The preflight checks, when their workload pods use the host network (`preflight.hostNetworkWorkloads: true`).
 
 A CNI that enforces network policies identifies such a pod by its node, not by its labels. Thus, while such a publisher uses the deployment platform connector, the chart opens the gRPC rule to every source. The chart annotates the policy to say so. It also prints the same note at install and upgrade time. In all cases, the token of the caller decides who can publish. On a CNI that does not enforce network policies, the policy has no effect.

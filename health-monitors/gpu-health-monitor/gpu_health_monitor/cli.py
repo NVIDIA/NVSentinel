@@ -30,6 +30,25 @@ from gpu_health_monitor.protos import health_event_pb2 as platformconnector_pb2
 from gpu_health_monitor.logger import set_default_structured_logger_with_level
 
 
+def _load_dcgm_error_mapping(path: str) -> dict[str, str]:
+    """Read the error code to recommended action map.
+
+    A code missing from the map publishes as CONTACT_SUPPORT, which is fatal. A
+    mapping file from before GPU_FABRIC_RECOVERY_IN_PROGRESS existed, such as an
+    operator's own copy, would then turn every fabric health recovery in progress
+    into a fatal event, so that code defaults to NONE. A row in the file wins.
+    """
+    mapping: dict[str, str] = {}
+    with open(path, mode="r") as file:
+        for row in csv.reader(file):
+            mapping[row[0]] = row[1]
+            log.debug(f"dcgm error {row[0]} dcgm_error_recommended_action {row[1]}")
+    if dcgm.FABRIC_RECOVERY_ERROR_CODE not in mapping:
+        log.warning(f"{path} has no row for {dcgm.FABRIC_RECOVERY_ERROR_CODE}; mapping it to NONE")
+        mapping[dcgm.FABRIC_RECOVERY_ERROR_CODE] = "NONE"
+    return mapping
+
+
 def _parse_min_consecutive_polls(raw: str) -> dict[str, int]:
     """Parse ``CODE=N`` pairs from the INI value into a per-error-code threshold map.
 
@@ -300,21 +319,13 @@ def cli(
         log.fatal("Failed to fetch nodename from environment variable 'NODE_NAME'")
         sys.exit(1)
 
-    dcgm_errors_info_dict: dict[str, str] = {}
-
     # Initialize structured JSON logging
     # Version is read from package metadata (set at build time via poetry version)
     version = get_package_version("gpu-health-monitor")
     log_level = "debug" if verbose else os.getenv("LOG_LEVEL", "info")
     set_default_structured_logger_with_level("gpu-health-monitor", version, log_level)
 
-    with open(dcgm_error_mapping_config_file, mode="r") as file:
-        csv_reader = csv.reader(file)
-        for row in csv_reader:
-            dcgm_errors_info_dict[row[0]] = row[1]
-            log.debug(
-                f"dcgm error {row[0]} dcgm_error_name {dcgm_errors_info_dict[row[0]]} dcgm_error_recommended_action {row[1]}"
-            )
+    dcgm_errors_info_dict = _load_dcgm_error_mapping(dcgm_error_mapping_config_file)
 
     try:
         processing_strategy_value = platformconnector_pb2.ProcessingStrategy.Value(processing_strategy)
@@ -406,7 +417,14 @@ def cli(
     health_check_min_consecutive_polls: dict[str, int] = {}
     connectivity_failure_threshold = 1
     connectivity_success_threshold = 1
+    health_watches_enabled = config.getboolean("dcgmhealthcheck", "HealthWatchesEnabled", fallback=True)
     imex_monitoring_enabled = config.getboolean("dcgmhealthcheck", "ImexMonitoringEnabled", fallback=False)
+    log.info("DCGM passive health watches: enabled=%s", health_watches_enabled)
+    if not health_watches_enabled and imex_monitoring_enabled:
+        log.warning(
+            "ImexMonitoringEnabled is true, but dcgmhealthcheck.HealthWatchesEnabled is false; "
+            "all passive DCGM health watches including IMEX are disabled"
+        )
     if config.has_section("dcgmhealthcheck"):
         health_check_config = config["dcgmhealthcheck"]
         suppressed_error_codes_raw = health_check_config.get("SuppressedErrorCodes", fallback="")
@@ -480,6 +498,7 @@ def cli(
         connectivity_failure_window_seconds=connectivity_failure_window_seconds,
         token_path=platform_connector_token_path or None,
         enabled_field_watches=_enabled_field_watches(thermal_margin_enabled, power_brake_enabled, uptime_limit.enabled),
+        health_watches_enabled=health_watches_enabled,
     )
     enabled_event_processor_names = cli_config["EnabledEventProcessors"].split(",")
     enabled_event_processors = []
@@ -543,6 +562,7 @@ def cli(
         uptime_limit_max_uptime_hours=uptime_limit.max_uptime_hours,
         uptime_limit_stagger_hours=uptime_limit.stagger_hours,
         node_name=node_name or "",
+        health_watches_enabled=health_watches_enabled,
     )
     dcgm_watcher = dcgm.DCGMWatcher(
         config=watcher_config,
