@@ -45,14 +45,13 @@ This is the same set rule as Kubernetes mode ([ADR-067](067-nodehealth-remediati
 
 ### Negative
 
-- When nic-health-monitor cannot read a card's PCI address, a card fault is `{NIC:mlx5_0}`, and a port healthy event `{NIC:mlx5_0, NICPort:1}` clears it while the anomaly remains.
 - A fault that names several devices clears only when one healthy event names all of them; no current monitor sends one.
 - A healthy event with fewer identity entities than the fault still does not clear it, such as an XID 154 recovery after a pod restart against an XID 74 fault.
 - Known limitation: like the existing republish for another GPU at the same index, the republished fault can add drain or remediation work.
 
 ### Mitigations
 
-- nic-health-monitor gives card faults an entity that a port event cannot name, in a separate change that ships first.
+- nic-health-monitor gives card faults a card key that a port event cannot name, a PCI address or `pci-unknown/<device>` ([#2778](https://github.com/NVIDIA/NVSentinel/pull/2778)).
 - A monitor that needs a smaller recovery to clear a fault keeps its published entities across restarts.
 
 ## Alternatives Considered
