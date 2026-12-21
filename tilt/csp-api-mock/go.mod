@@ -17,7 +17,7 @@ module csp-api-mock
 go 1.27.5
 
 require (
-	cloud.google.com/go/logging v1.21.1
+	cloud.google.com/go/logging v1.22.0
 	google.golang.org/genproto v0.0.0-20261208174415-ec42e8b014cb
 	google.golang.org/genproto/googleapis/api v0.0.0-20261208174415-ec42e8b014cb
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261208174415-ec42e8b014cb
