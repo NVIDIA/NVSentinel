@@ -591,6 +591,7 @@ health-events-analyzer:
       {
         "$match": {
           "healtheventstatus.faultremediated.value": true,
+          "healthevent.ishealthy": false,
           "healthevent.nodename": "this.healthevent.nodename",
           "healthevent.isfatal": "this.healthevent.isfatal"
         }
