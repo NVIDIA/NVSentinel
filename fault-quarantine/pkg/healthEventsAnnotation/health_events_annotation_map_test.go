@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
+	"k8s.io/apimachinery/pkg/api/validation"
 )
 
 // TestHealthEventsAnnotationMap_AddOrUpdateEvent tests adding and updating events
@@ -1123,6 +1124,44 @@ func TestAddOrUpdateEventFiltered_CompoundEventsRemainCompact(t *testing.T) {
 			assert.Equal(t, protos.RecommendedAction_NONE, event.GetRecommendedAction())
 		}
 	}
+}
+
+// A full NodeHealth object can contain 256 faults on 128 devices. Each fault here has eight entity keys.
+// A partial clear on one device must not duplicate the entities of every other fault in metadata.
+func TestAddOrUpdateEvent_FullCompoundFaults_FitNodeAnnotation(t *testing.T) {
+	held := NewHealthEventsAnnotationMap()
+
+	for device := range 128 {
+		var entities []*protos.Entity
+		for index := range 8 {
+			entities = append(entities, &protos.Entity{
+				EntityType: fmt.Sprintf("DEV%d", index), EntityValue: fmt.Sprintf("%03d", device),
+			})
+		}
+
+		for index, code := range []string{"48", "79"} {
+			event := gpuEvent(false, code, entities...)
+			event.Id = fmt.Sprintf("00000000-0000-4000-8000-000000000000-%d", 2*device+index+1)
+			event.RecommendedAction = protos.RecommendedAction_CONTACT_SUPPORT
+			require.True(t, held.AddOrUpdateEvent(event))
+		}
+	}
+
+	roundTrip := func(count int) {
+		t.Helper()
+
+		data, err := json.Marshal(held)
+		require.NoError(t, err)
+		require.NoError(t, validation.ValidateAnnotationsSize(map[string]string{"quarantineHealthEvent": string(data)}))
+		require.NoError(t, json.Unmarshal(data, held))
+		require.Equal(t, count, held.Count())
+	}
+
+	roundTrip(256 * 8)
+
+	entity := &protos.Entity{EntityType: "DEV0", EntityValue: "000"}
+	require.Equal(t, 1, held.RemoveEvent(gpuEvent(true, "48", entity)))
+	roundTrip(256*8 - 1)
 }
 
 func TestRemoveEventFiltered_CheckWideRecoveryPreservesShadowedEntity(t *testing.T) {

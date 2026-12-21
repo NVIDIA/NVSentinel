@@ -16,10 +16,8 @@ package lambda
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
-	"os"
 	"strings"
 	"time"
 
@@ -34,42 +32,18 @@ import (
 	"github.com/nvidia/nvsentinel/health-monitors/csp-health-monitor/pkg/model"
 )
 
-// mockEventsFile is the top-level structure of the mock events JSON file (dev/test only).
-type mockEventsFile struct {
-	Events []lambdaapi.Event `json:"events"`
-}
-
-// eventsSource abstracts fetching maintenance events from either the real API or a local file.
+// eventsSource abstracts fetching maintenance events, so tests can swap the API for a fake.
 type eventsSource interface {
 	fetchEvents(ctx context.Context) ([]lambdaapi.Event, error)
 }
 
-// apiSource fetches events from the real Lambda maintenance API.
+// apiSource fetches events from the Lambda maintenance API.
 type apiSource struct {
 	client *lambdaapi.Client
 }
 
 func (s *apiSource) fetchEvents(ctx context.Context) ([]lambdaapi.Event, error) {
 	return s.client.ListMaintenanceEvents(ctx)
-}
-
-// fileSource fetches events from a local JSON file (dev/test only).
-type fileSource struct {
-	path string
-}
-
-func (s *fileSource) fetchEvents(_ context.Context) ([]lambdaapi.Event, error) {
-	data, err := os.ReadFile(s.path)
-	if err != nil {
-		return nil, fmt.Errorf("read file %s: %w", s.path, err)
-	}
-
-	var f mockEventsFile
-	if err := json.Unmarshal(data, &f); err != nil {
-		return nil, fmt.Errorf("unmarshal: %w", err)
-	}
-
-	return f.Events, nil
 }
 
 // Client implements csp.Monitor for Lambda.
@@ -85,7 +59,7 @@ type Client struct {
 }
 
 // NewClient constructs a Lambda Client and starts the node informer.
-// If cfg.MockEventsFilePath is set, a file-based source is used (dev/test).
+// If cfg.EndpointOverride is set, that fake API is polled with no credential (dev/test).
 // Otherwise, the real Lambda API is used with the LAMBDA_API_KEY env var.
 func NewClient(
 	ctx context.Context,
@@ -111,9 +85,18 @@ func NewClient(
 
 	var source eventsSource
 
-	if cfg.MockEventsFilePath != "" {
-		slog.Info("Lambda client: using mock events file (dev/test mode)", "path", cfg.MockEventsFilePath)
-		source = &fileSource{path: cfg.MockEventsFilePath}
+	if cfg.EndpointOverride != "" {
+		endpoint, err := lambdaapi.NormalizeEndpointOverride("lambda.endpointOverride", cfg.EndpointOverride)
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve Lambda API endpoint override: %w", err)
+		}
+
+		slog.Warn("Lambda client: using an endpoint override, no credential is sent", "endpoint", endpoint)
+
+		source = &apiSource{
+			client: lambdaapi.NewClient(endpoint,
+				lambdaapi.WithoutCredential(), lambdaapi.WithWorkspaceID(cfg.WorkspaceID)),
+		}
 	} else {
 		mode := lambdaapi.DetectAuthMode()
 		if mode == lambdaapi.AuthNone {

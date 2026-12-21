@@ -79,6 +79,22 @@ type TransactionalCheck interface {
 	Discard()
 }
 
+// NodeUIDSource reports the UID of the Kubernetes Node object the monitor
+// reports to. Outstanding faults were delivered to the Node that existed when
+// they were reported: a Node deleted and re-registered under the same name
+// while the host keeps running starts without them, and the state checks use
+// a UID change to report them again. NodeUID returns "" while the UID is not
+// known yet, and the checks then behave as if it had not changed.
+type NodeUIDSource interface {
+	NodeUID() string
+}
+
+// NodeUIDTracker is a check that reports its outstanding faults again when
+// the Node UID changes. The monitor gives each such check its NodeUIDSource.
+type NodeUIDTracker interface {
+	SetNodeUIDSource(src NodeUIDSource)
+}
+
 // CheckCategory indicates whether a check monitors port/device state or
 // counters. The orchestrator runs each category on its own polling loop
 // so counter checks can run on a fixed fast cadence regardless of the

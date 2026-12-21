@@ -101,11 +101,15 @@ func InitializeAll(ctx context.Context, params Params) (*Components, error) {
 	// platform connector directly; otherwise the legacy socket dial runs, with
 	// its bounded wait for the socket file. The option hands the connection to
 	// the publisher, which closes it in Close.
-	_, pcClient, pubOpt, err := healthpub.DialFromEnvOr(func() (*grpc.ClientConn, error) {
+	conn, pcClient, pubOpt, err := healthpub.DialFromEnvOr(func() (*grpc.ClientConn, error) {
 		return dialPlatformConnectorSocket(params.PlatformConnectorSocket, params.PlatformConnectorToken)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to platform connector: %w", err)
+	}
+
+	if os.Getenv("DATASTORE_PROVIDER") == "kubernetes" {
+		pcClient = publisher.WithNodeHealth(pcClient, pb.NewNodeHealthPublisherClient(conn))
 	}
 
 	pub := publisher.New(pcClient, params.PlatformConnectorSocket, pb.ProcessingStrategy(strategyValue), pubOpt)
@@ -374,12 +378,22 @@ func registerControllers(
 	policies []config.Policy,
 	maxConcurrentReconciles int,
 ) error {
-	annotationMgr := annotations.NewManager(mgr.GetClient())
+	annotationMgr := annotations.NewManagerWithReader(mgr.GetClient(), mgr.GetAPIReader())
+
+	kubernetesMode := os.Getenv("DATASTORE_PROVIDER") == "kubernetes"
+	if kubernetesMode {
+		key := client.ObjectKey{Namespace: os.Getenv("KOM_RECOVERY_NAMESPACE"), Name: os.Getenv("KOM_RECOVERY_CONFIGMAP")}
+		if key.Name != "" || key.Namespace != "" {
+			if err := annotationMgr.SetRecoveryConfigMap(key); err != nil {
+				return fmt.Errorf("configure recovery: %w", err)
+			}
+		}
+	}
 
 	// The manager cache has not started yet, so the saved match state is read through
 	// the API reader. Without this state, a resource that recovers or is deleted while
 	// the monitor is stopped never gets a healthy event, and its node stays cordoned.
-	allMatches, err := annotationMgr.LoadAllMatches(ctx, mgr.GetAPIReader())
+	allMatches, err := annotationMgr.LoadMatchesByResource(ctx, mgr.GetAPIReader())
 	if err != nil {
 		return fmt.Errorf("failed to load policy match state from node annotations: %w", err)
 	}
@@ -388,7 +402,8 @@ func registerControllers(
 
 	for gvk, policies := range gvkPolicies {
 		reconciler := controller.NewResourceReconciler(mgr.GetClient(), evaluator, pub, annotationMgr, policies, gvk)
-		restored := restoredEventSource(reconciler.RestoreState(allMatches))
+		reconciler.KeepInitialNode = !kubernetesMode
+		restored := restoredEventSource(reconciler.RestoreMatches(allMatches))
 
 		if err := ctrl.NewControllerManagedBy(mgr).
 			For(newUnstructuredForGVK(gvk)).
