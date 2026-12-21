@@ -529,7 +529,7 @@ Your maintenance operator must:
 - Watch for CRs that match your configured `apiGroup`, `version`, and `kind`
 - Update the CR status with a condition that matches `completeConditionType`
 - Set the condition status to `True` on success and to `False` on failure
-- Set `lastTransitionTime` on the condition when its status changes. With escalation enabled, fault-remediation compares it with the time of a later health event. Without it, fault-remediation marks each later health event of the fault as remediated.
+- Set `lastTransitionTime` on the condition when its status changes. With escalation enabled, fault-remediation compares it with the time of a later health event. If a `True` condition has no valid RFC 3339 `lastTransitionTime`, fault-remediation marks each later health event of the fault as remediated.
 - Handle node reboots, terminations, or other remediation actions
 
 ### Example Operator Status Update
