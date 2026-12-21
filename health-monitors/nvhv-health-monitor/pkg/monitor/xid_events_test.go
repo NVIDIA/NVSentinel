@@ -210,54 +210,34 @@ func TestXid13Entities(t *testing.T) {
 	assert.Equal(t, map[string]string{model.MetadataDetailEntities: "GPC,TPC,SM"}, events[0].Metadata)
 }
 
-// nvlinkLine is an Xid 149 line of GPU 1 that the driver marked Fatal or Nonfatal.
-func nvlinkLine(fatal bool, sequence int64) verdict.XidEvent {
+// nvlinkLine is an Xid 149 line of GPU 1.
+func nvlinkLine(sequence int64) verdict.XidEvent {
 	e := xidLine(149, sequence)
-	e.NVLink5 = &verdict.NVLink5Detail{SubComponent: "NETIR_LINK_EVT", Fatal: fatal}
+	e.NVLink5 = &verdict.NVLink5Detail{SubComponent: "NETIR_LINK_EVT"}
 
 	return e
 }
 
-// The Xid 144-150 code check is CRITICAL when any line is Fatal; each line
-// keeps its own severity. The per-subtype checks keep their result's.
-func TestNVLinkLinesKeepTheirOwnSeverity(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		results []verdict.Result
-		want    []string
-		fatal   []bool
-	}{
-		{
-			name: "Nonfatal line after Xid 154 None",
-			results: []verdict.Result{
-				xidResult("gpu_xid_149", verdict.Critical, nvlinkLine(true, 1), nvlinkLine(false, 3)),
-				xidResult("gpu_xid_154", verdict.Info, recoveryLine("0x0", 2)),
-			},
-			want:  []string{"149.NETIR_LINK_EVT COMPONENT_RESET", "HEALTHY", "149.NETIR_LINK_EVT NONE"},
-			fatal: []bool{true, false, false},
-		},
-		{
-			name:    "per-subtype check",
-			results: []verdict.Result{xidResult("gpu_xid_149_25", verdict.Critical, nvlinkLine(false, 1))},
-			want:    []string{"149.NETIR_LINK_EVT COMPONENT_RESET"},
-			fatal:   []bool{true},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newHarness()
-			h.pollXid(tc.results...)
+// NVHV resolves each Xid 144-150 line through NVIDIA's decode table, but its
+// events do not say which line resolved to the reset. So every line of a
+// CRITICAL result is fatal, even one logged after an Xid 154 back to None.
+func TestNVLinkLinesFollowTheirResult(t *testing.T) {
+	h := newHarness()
+	h.pollXid(
+		xidResult("gpu_xid_149", verdict.Critical, nvlinkLine(1), nvlinkLine(3)),
+		xidResult("gpu_xid_154", verdict.Info, recoveryLine("0x0", 2)),
+	)
 
-			events := h.events()
-			assert.Equal(t, tc.want, summaries(events))
+	events := h.events()
+	assert.Equal(t, []string{"149.NETIR_LINK_EVT COMPONENT_RESET", "HEALTHY", "149.NETIR_LINK_EVT COMPONENT_RESET"},
+		summaries(events))
 
-			fatal := make([]bool, 0, len(events))
-			for _, e := range events {
-				fatal = append(fatal, e.IsFatal)
-			}
-
-			assert.Equal(t, tc.fatal, fatal)
-		})
+	fatal := make([]bool, 0, len(events))
+	for _, e := range events {
+		fatal = append(fatal, e.IsFatal)
 	}
+
+	assert.Equal(t, []bool{true, false, true}, fatal)
 }
 
 // Each line is in exactly one window, so a repeat in the next window is new.
