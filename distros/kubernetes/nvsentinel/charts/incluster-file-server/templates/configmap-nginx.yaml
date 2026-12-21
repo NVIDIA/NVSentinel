@@ -18,6 +18,34 @@ metadata:
   labels:
     {{- include "incluster-file-server.labels" . | nindent 4 }}
 data:
+  # Replaces the image's nginx.conf. The logs emptyDir hides the image's
+  # /var/log/nginx symlinks to stdout and stderr, so the main error log goes
+  # to stderr here, and the server block below writes the access log file.
+  nginx.conf: |
+    worker_processes auto;
+
+    error_log /dev/stderr notice;
+    pid /tmp/nginx.pid;
+
+    events {
+      worker_connections 1024;
+    }
+
+    http {
+      client_body_temp_path /tmp/client_temp;
+      proxy_temp_path /tmp/proxy_temp;
+      fastcgi_temp_path /tmp/fastcgi_temp;
+      uwsgi_temp_path /tmp/uwsgi_temp;
+      scgi_temp_path /tmp/scgi_temp;
+
+      include /etc/nginx/mime.types;
+      default_type application/octet-stream;
+
+      sendfile on;
+      keepalive_timeout 65;
+
+      include /etc/nginx/conf.d/*.conf;
+    }
   default.conf: |
     log_format fileserver_format '$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent" $request_time';
     
