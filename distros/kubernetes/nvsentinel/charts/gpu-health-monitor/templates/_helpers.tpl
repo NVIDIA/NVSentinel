@@ -486,6 +486,22 @@ IPv6 section in docs/configuration/README.md.
 {{- end }}
 
 {{/*
+Whether passive DCGM health watches are enabled. Defaults to true when omitted
+or null (for --reuse-values upgrades). Must be a real YAML boolean so a quoted
+"false" cannot silently keep passive watches active.
+*/}}
+{{- define "gpu-health-monitor.healthWatchesEnabled" -}}
+{{- $hc := .Values.dcgmHealthCheck | default dict -}}
+{{- $enabled := index $hc "healthWatchesEnabled" -}}
+{{- if kindIs "invalid" $enabled -}}
+{{- $enabled = true -}}
+{{- else if not (kindIs "bool" $enabled) -}}
+{{- fail (printf "gpu-health-monitor.dcgmHealthCheck.healthWatchesEnabled must be a boolean (true or false), got %s %#v" (kindOf $enabled) $enabled) -}}
+{{- end -}}
+{{- $enabled -}}
+{{- end }}
+
+{{/*
 SuppressedErrorCodes, joined for the INI config. An entry with a severity suffix
 must be CODE:WARN or CODE:FAIL (any case), the only form the monitor accepts.
 Without this check a typo such as CODE:WRN renders fine and then stops every

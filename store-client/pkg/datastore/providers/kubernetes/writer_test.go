@@ -734,20 +734,189 @@ func TestApplyHealthEvents_ClearOfFaultThatOtherWriterOpened_ReadsAgainWhenCopyI
 	}
 }
 
-func TestApplyHealthEvents_NewConnection_ReadsObjectAgain(t *testing.T) {
+// A different connector can clear the fault even when the original connection stays open. A monitor can
+// report the recurrence just once, so the first writer must not suppress it as a repeat of its stale copy.
+func TestApplyHealthEvents_OtherWriterCleared_ReopensFault(t *testing.T) {
+	tests := []struct {
+		name  string
+		conn  uint64
+		force bool
+	}{
+		{name: "same connection", conn: 1},
+		{name: "same connection with forcePublish", conn: 1, force: true},
+		{name: "new connection", conn: 2},
+		{name: "new connection with forcePublish", conn: 2, force: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node, _ := newNode(t)
+			first, _ := newTestWriter()
+			other, _ := newTestWriter()
+			report := unhealthy(node, metadata("forcePublish", strconv.FormatBool(tt.force)))
+
+			apply(t, first, 1, report)
+			assert.Empty(t, apply(t, first, 1, report).Writes, "a true repeat writes nothing")
+
+			apply(t, other, 1, healthy(node))
+			cleared := get(t, node)
+			require.Equal(t, int64(2), cleared.Spec.Seq)
+			require.Empty(t, cleared.Spec.Checks)
+
+			result := apply(t, first, tt.conn, report)
+			assert.Equal(t, []NodeWrite{{Node: node, Reasons: []WriteReason{ReasonOpen}}}, result.Writes)
+
+			reopened := get(t, node)
+			assert.Equal(t, cleared.UID, reopened.UID)
+			assert.Equal(t, int64(3), faults(t, reopened)["48"].Seq)
+			assert.Empty(t, apply(t, first, tt.conn, report).Writes)
+			assert.Equal(t, reopened.ResourceVersion, get(t, node).ResourceVersion)
+		})
+	}
+}
+
+func TestApplyHealthEvents_RepeatAfterDeletion_ChecksObjectIdentity(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replace=%t", replace), func(t *testing.T) {
+			node, _ := newNode(t)
+			first, _ := newTestWriter()
+			other, _ := newTestWriter()
+
+			apply(t, first, 1, unhealthy(node))
+			old := get(t, node)
+			require.NoError(t, testClient.Delete(t.Context(), old))
+
+			if replace {
+				apply(t, other, 1, unhealthy(node, codes("64")))
+				require.Equal(t, old.Generation, get(t, node).Generation)
+			}
+
+			result := apply(t, first, 1, unhealthy(node))
+			assert.Equal(t, []NodeWrite{{Node: node, Reasons: []WriteReason{ReasonOpen}}}, result.Writes)
+
+			current := get(t, node)
+			assert.NotEqual(t, old.UID, current.UID)
+			assert.Contains(t, faults(t, current), "48")
+
+			if replace {
+				assert.Contains(t, faults(t, current), "64")
+			}
+		})
+	}
+}
+
+// repeatReader observes the writer's reads against envtest. afterGet runs after the server has answered,
+// before the writer can use the response.
+type repeatReader struct {
+	client.Client
+	reads    []string
+	afterGet func()
+	fail     error
+}
+
+func (r *repeatReader) Get(
+	ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption,
+) error {
+	r.reads = append(r.reads, obj.GetObjectKind().GroupVersionKind().Kind)
+	if r.fail != nil {
+		return r.fail
+	}
+
+	err := r.Client.Get(ctx, key, obj, opts...)
+	if r.afterGet != nil {
+		r.afterGet()
+	}
+
+	return err
+}
+
+func TestApplyQueuedHealthEvents_QueuedRepeats_ShareMetadataReads(t *testing.T) {
 	node, _ := newNode(t)
-	first, _ := newTestWriter()
+	w, clock := newTestWriter()
+	report := unhealthy(node)
+
+	apply(t, w, 1, report)
+	before := get(t, node)
+	reader := &repeatReader{Client: testClient}
+	w.client = reader
+
+	clock.Add(time.Second)
+	queued := clock.Now()
+	clock.Add(time.Second)
+
+	for range 600 {
+		result, err := w.ApplyQueuedHealthEvents(t.Context(), 1, []*protos.HealthEvent{report}, queued)
+		require.NoError(t, err)
+		require.Empty(t, result.Writes)
+	}
+
+	assert.Equal(t, []string{"NodeHealth", "Node"}, reader.reads, "one metadata GET per object for all queued repeats")
+	assert.Equal(t, before.ResourceVersion, get(t, node).ResourceVersion)
+}
+
+func TestApplyQueuedHealthEvents_ForcedRepeatAfterReplacement_ChecksLiveNode(t *testing.T) {
+	node, _ := newNode(t)
+	w, clock := newTestWriter()
+	report := unhealthy(node, metadata("forcePublish", "true"))
+	apply(t, w, 1, report)
+
+	// Another batch checks the old Node after both repeats entered the queue.
+	clock.Add(time.Second)
+	queued := clock.Now()
+	clock.Add(time.Second)
+
+	result, err := w.ApplyQueuedHealthEvents(t.Context(), 1, []*protos.HealthEvent{report}, queued)
+	require.NoError(t, err)
+	require.Empty(t, result.Writes)
+
+	replaceNode(t, node)
+
+	result, err = w.ApplyQueuedHealthEvents(t.Context(), 1, []*protos.HealthEvent{report}, queued)
+	require.ErrorIs(t, err, ErrEarlierNode)
+	assert.Empty(t, result.Writes)
+}
+
+// A repeat enqueued while the metadata GET is in flight can follow another writer's clear. The GET
+// cannot cover that repeat, even if its reply arrives after the repeat was queued.
+func TestApplyQueuedHealthEvents_ClearDuringRead_RechecksLaterReport(t *testing.T) {
+	node, _ := newNode(t)
+	first, clock := newTestWriter()
 	other, _ := newTestWriter()
+	report := unhealthy(node)
+	apply(t, first, 1, report)
 
-	apply(t, first, 1, unhealthy(node))
-	apply(t, other, 1, healthy(node))
+	var queued time.Time
 
-	result := apply(t, first, 1, unhealthy(node))
-	assert.Empty(t, result.Writes, "an old copy on the same connection still shows the fault")
+	clock.Add(time.Second)
+	reader := &repeatReader{Client: testClient}
+	first.client = reader
+	reader.afterGet = func() {
+		reader.afterGet = nil
+		apply(t, other, 1, healthy(node))
+		clock.Add(time.Second)
+		queued = clock.Now()
+		clock.Add(time.Second)
+	}
+	require.Empty(t, apply(t, first, 1, report).Writes)
+	require.False(t, queued.IsZero())
 
-	result = apply(t, first, 2, unhealthy(node))
-	assert.Equal(t, []NodeWrite{{Node: node, Reasons: []WriteReason{ReasonOpen}}}, result.Writes,
-		"the first event on a new connection reads the object again")
+	result, err := first.ApplyQueuedHealthEvents(t.Context(), 1, []*protos.HealthEvent{report}, queued)
+	require.NoError(t, err)
+	assert.Equal(t, []NodeWrite{{Node: node, Reasons: []WriteReason{ReasonOpen}}}, result.Writes)
+	assert.Equal(t, int64(3), faults(t, get(t, node))["48"].Seq)
+}
+
+func TestApplyQueuedHealthEvents_MetadataReadFails_ReturnsError(t *testing.T) {
+	node, _ := newNode(t)
+	w, clock := newTestWriter()
+	apply(t, w, 1, unhealthy(node))
+	clock.Add(time.Second)
+
+	failure := errors.New("metadata read failed")
+	w.client = &repeatReader{Client: testClient, fail: failure}
+	result, err := w.ApplyQueuedHealthEvents(t.Context(), 1, []*protos.HealthEvent{unhealthy(node)}, time.Time{})
+	require.ErrorIs(t, err, failure)
+	assert.Empty(t, result.Writes)
+	assert.Equal(t, int64(1), get(t, node).Generation)
 }
 
 func TestApplyHealthEvents_ForcePublish_OnceForEachConnection(t *testing.T) {
@@ -776,6 +945,36 @@ func TestApplyHealthEvents_ForcePublish_OnceForEachConnection(t *testing.T) {
 
 	result = apply(t, w, 4, events...)
 	assert.Empty(t, result.Writes, "an open or a change with forcePublish counts as the forced write of the fault")
+}
+
+// A monitor that keeps its connection while its Node is replaced twice sends the same fault with forcePublish
+// after each replacement. The connection used the key for the fault after the first replacement, so the second
+// repeat writes nothing. The writer must still check the Node before it accepts that repeat, also when its copy
+// is fresh: the object of the earlier Node must not absorb it.
+func TestApplyHealthEvents_ForcePublish_RepeatAfterSecondReplacementChecksNode(t *testing.T) {
+	node, _ := newNode(t)
+	w, _ := newTestWriter()
+	force := metadata("forcePublish", "true")
+
+	apply(t, w, 1, unhealthy(node))
+
+	for replacement := 1; replacement <= 2; replacement++ {
+		uid := replaceNode(t, node)
+
+		_, err := w.ApplyHealthEvents(t.Context(), 1, []*protos.HealthEvent{unhealthy(node, force)})
+		require.ErrorIs(t, err, ErrEarlierNode, "replacement %d", replacement)
+
+		// The garbage collector deletes the object of the earlier Node; envtest runs no collector.
+		require.NoError(t, testClient.Delete(t.Context(), &v1alpha1.NodeHealth{ObjectMeta: metav1.ObjectMeta{Name: node}}))
+
+		result := apply(t, w, 1, unhealthy(node, force))
+		assert.Equal(t, []NodeWrite{{Node: node, Reasons: []WriteReason{ReasonOpen}}}, result.Writes,
+			"replacement %d", replacement)
+		assert.True(t, ownedBy(get(t, node), uid), "replacement %d", replacement)
+	}
+
+	result := apply(t, w, 1, unhealthy(node, force))
+	assert.Empty(t, result.Writes, "the same Node: the forced repeat writes nothing")
 }
 
 // A fault that one batch writes twice takes one number and has one reason. A new fault stays an open, and a
@@ -1468,6 +1667,29 @@ func replaceNode(t *testing.T, node string) types.UID {
 	require.NoError(t, testClient.Create(t.Context(), replacement))
 
 	return replacement.UID
+}
+
+// A new Node can report the same fault before the garbage collector removes the earlier NodeHealth.
+// The connector must reply UNAVAILABLE so that the monitor retries the report after garbage collection.
+func TestApplyHealthEvents_NodeReplacedBeforeRepeat_ReturnsErrEarlierNode(t *testing.T) {
+	node, oldUID := newNode(t)
+	w, _ := newTestWriter()
+	report := unhealthy(node)
+
+	apply(t, w, 1, report)
+	old := get(t, node)
+	newUID := replaceNode(t, node)
+	require.NotEqual(t, oldUID, newUID)
+
+	result, err := w.ApplyHealthEvents(t.Context(), 1, []*protos.HealthEvent{report})
+	require.ErrorIs(t, err, ErrEarlierNode)
+	assert.Empty(t, result.Writes)
+	assert.Equal(t, old.ResourceVersion, get(t, node).ResourceVersion)
+
+	require.NoError(t, testClient.Delete(t.Context(), old))
+	result = apply(t, w, 1, report)
+	assert.Equal(t, []NodeWrite{{Node: node, Reasons: []WriteReason{ReasonOpen}}}, result.Writes)
+	assert.Equal(t, newUID, get(t, node).OwnerReferences[0].UID)
 }
 
 // A connection can already have sent events for a node, for example from a monitor that reports about other

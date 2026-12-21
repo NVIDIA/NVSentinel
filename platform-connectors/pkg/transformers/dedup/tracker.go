@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
@@ -160,7 +161,13 @@ func (t *tracker) checkAndMark(event *pb.HealthEvent) bool {
 		return idempotencyKey == "" || idempotencyKey != seen.idempotencyKey
 	}
 
-	t.add(k, seenEvent{at: now, idempotencyKey: idempotencyKey})
+	t.mark(k, seenEvent{at: now, idempotencyKey: idempotencyKey})
+
+	return false
+}
+
+func (t *tracker) mark(k eventKey, seen seenEvent) {
+	t.add(k, seen)
 
 	// Bounded: over capacity, one other entry goes. Losing an entry only lets
 	// one repeat through to remediation once more, which beats unbounded
@@ -168,8 +175,6 @@ func (t *tracker) checkAndMark(event *pb.HealthEvent) bool {
 	if t.count > t.maxEntries {
 		t.evictOneOther(k)
 	}
-
-	return false
 }
 
 // clearUnhealthyCounterpart removes the prior unhealthy entry that a healthy
@@ -219,6 +224,7 @@ func (t *tracker) evictExpired() {
 // evaluate the same event as healthy or unhealthy. Recovery handling uses this
 // to clear the unhealthy key that corresponds to an incoming healthy event.
 func keyWithHealthState(event *pb.HealthEvent, isHealthy bool) eventKey {
+	targetUID, guarded := event.GetMetadata()[model.MetadataTargetNodeUID]
 	entities := canonicalEntities(event.GetEntitiesImpacted())
 	errorCodes := append([]string(nil), event.GetErrorCode()...)
 	sort.Strings(errorCodes)
@@ -235,6 +241,8 @@ func keyWithHealthState(event *pb.HealthEvent, isHealthy bool) eventKey {
 	}
 
 	return eventKey{
+		targetUID:               targetUID,
+		guarded:                 guarded,
 		nodeName:                event.GetNodeName(),
 		checkName:               event.GetCheckName(),
 		entities:                encodeEntities(entities),
@@ -248,6 +256,8 @@ func keyWithHealthState(event *pb.HealthEvent, isHealthy bool) eventKey {
 }
 
 type eventKey struct {
+	guarded            bool
+	targetUID          string
 	nodeName           string
 	checkName          string
 	entities           string
@@ -263,10 +273,13 @@ type eventKey struct {
 }
 
 func (k eventKey) matchesUnhealthyCounterpart(clearKey eventKey, event *pb.HealthEvent) bool {
-	if k.isHealthy ||
-		k.nodeName != clearKey.nodeName ||
-		k.checkName != clearKey.checkName ||
-		k.processingStrategy != clearKey.processingStrategy {
+	if k.isHealthy || k.check() != clearKey.check() {
+		return false
+	}
+
+	// An initial fault or recovery can have only a node name. Keep it in
+	// the same check bucket, but never clear a different explicit UID.
+	if k.guarded && clearKey.guarded && k.targetUID != clearKey.targetUID {
 		return false
 	}
 

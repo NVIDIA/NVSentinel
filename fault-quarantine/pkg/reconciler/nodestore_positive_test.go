@@ -21,6 +21,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -33,6 +34,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -255,6 +257,63 @@ func TestNodeStoreLoop_RefusedFault_DoesNotHoldBackOtherFaults(t *testing.T) {
 			assert.True(t, scenarioAnnotated(n, other))
 		})
 	}
+}
+
+// The Node has room for either fault but not both. The join must not discard an open fault to fit.
+// Once the first fault clears, the second must replace it without ending the session.
+func TestNodeStoreLoop_AnnotationLimit_ClearedFaultMakesRoomForJoin(t *testing.T) {
+	node := scenarioNode(t, "annotation-limit")
+
+	var refused atomic.Bool
+
+	wrap := func(next http.RoundTripper) http.RoundTripper {
+		return scenarioRoundTripper(func(req *http.Request) (*http.Response, error) {
+			resp, err := next.RoundTrip(req)
+			if req.URL.Path == scenarioNodePath(node) && resp != nil && resp.StatusCode == http.StatusUnprocessableEntity {
+				refused.Store(true)
+			}
+
+			return resp, err
+		})
+	}
+
+	s := startNodeStore(t, nodeStoreOptions{TomlConfig: scenarioRules(), Wrap: wrap})
+	first := scenarioUnhealthy(node, scenarioGPU("0"))
+	second := scenarioUnhealthy(node, scenarioGPU("1"))
+	s.apply(t, first)
+	scenarioWaitQuarantined(t, s, node)
+
+	// Reserve space for the first entry and a little variation in the timestamp of its replacement.
+	const other = "example.com/other"
+
+	n := getTestNode(t.Context(), t, node)
+	space := validation.TotalAnnotationSizeLimitB - len(other) - 32
+	for key, value := range n.Annotations {
+		space -= len(key) + len(value)
+	}
+
+	require.Positive(t, space)
+
+	padding := strings.Repeat("x", space)
+	n.Annotations[other] = padding
+	_, err := e2eTestClient.CoreV1().Nodes().Update(t.Context(), n, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	s.apply(t, second)
+	require.Eventually(t, refused.Load, eventuallyTimeout, eventuallyPollInterval, "the API server must refuse the join")
+	require.Equal(t, 2, scenarioOpenFaults(t, s, node))
+	require.True(t, scenarioInSession(s, node, 1))
+	require.True(t, scenarioAnnotated(getTestNode(t.Context(), t, node), first))
+
+	s.apply(t, scenarioHealthy(node, scenarioGPU("0")))
+	require.Eventually(t, scenarioNodeIs(node, func(n *corev1.Node) bool {
+		return n.Spec.Unschedulable && scenarioAnnotated(n, second) && !scenarioAnnotated(n, first)
+	}), eventuallyTimeout, eventuallyPollInterval, "only the open fault must remain in the annotation")
+	assert.Equal(t, new(scenarioQuarantined(1, 0)), s.section(node))
+	assert.Equal(t, padding, getTestNode(t.Context(), t, node).Annotations[other])
+
+	s.apply(t, scenarioHealthy(node, scenarioGPU("1")))
+	scenarioWaitReleased(t, s, node)
 }
 
 // A clear removes only the key of its fault. Another open fault keeps the node quarantined. The last clear releases

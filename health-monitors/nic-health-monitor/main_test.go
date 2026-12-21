@@ -85,7 +85,7 @@ func TestRunServerAndLoops_ShutdownFlushesLastCommittedPoll(t *testing.T) {
 		cfg.statePollingInterval)
 	defer nicMonitor.Close()
 
-	require.NoError(t, runServerAndLoops(ctx, cfg, nicMonitor, manager))
+	require.NoError(t, runServerAndLoops(ctx, cfg, nicMonitor, manager, nil))
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
 	require.NoError(t, commitErr)
 

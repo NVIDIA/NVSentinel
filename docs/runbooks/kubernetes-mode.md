@@ -113,7 +113,7 @@ Before you start, set `NVSENTINEL_VERSION` to the chart version that you deploy.
 
 When a node has no NodeHealth object, fault-quarantine does not release it. Thus, each node that was quarantined before the switch stays quarantined until you release it.
 
-> **Warning:** Do not release a node that has the node condition `GpuDcgmUnresponsive` or `GpuDcgmConnectivityFailure` with the status `True`. Keep such a node quarantined until it reboots. After the reboot, gpu-health-monitor reports the check again if the check still fails.
+> **Warning:** Do not release a node with `True` condition `GpuDcgmUnresponsive`, `GpuDcgmConnectivityFailure`, `NVHVDcgmConnectivityFailure` or `NVHVGpuDcgmCollectionFailure`. For gpu-health-monitor, keep the node quarantined until it reboots. After the reboot, gpu-health-monitor reports the check again if it still fails. For nvhv-health-monitor, saved DCGM outages survive a reboot. Keep the node quarantined until the outage recovers or you verify node health.
 
 1. List the nodes that are still quarantined, with the command of item 7 of [Step 1](#step-1-prepare-the-install).
 2. For each node, make sure that the node is healthy. For the node conditions, see [Node Conditions](node-conditions.md).
@@ -176,11 +176,11 @@ The datastore workload is gone, but its PersistentVolumeClaims stay. If you do n
 
    If the command fails before the list exists, run it again. The command stops if the list exists, so it does not overwrite a saved list. If only the delete failed, run `kubectl delete nodehealths --all` again. If an earlier switch back saved the list, move the file away, and run the command again.
 
-6. Restart gpu-health-monitor, as in step 1 of [Report Lost Faults Again](#report-lost-faults-again).
-7. The datastore does not get the other faults of the file again. This command lists them: the faults of the other monitors, and the faults of `GpuDcgmUnresponsive` and `GpuDcgmConnectivityFailure`. If a rule of fault-quarantine matches such a fault, taint its node until the node reboots. Use the commands of step 4 of [Report Lost Faults Again](#report-lost-faults-again).
+6. Restart each GPU monitor that runs on the cluster, as in step 1 of [Report Lost Faults Again](#report-lost-faults-again). If both gpu-health-monitor and nvhv-health-monitor with DCGM checks run, restart both before step 7.
+7. The datastore does not get the other faults of the file again. This command lists them: the faults of the other monitors, `GpuDcgmUnresponsive`, `GpuDcgmConnectivityFailure`, and non-watch nvhv-health-monitor faults such as DCGM outages and XID errors. Run this command only after you restart each GPU monitor whose watch faults the command excludes. If a fault-quarantine rule matches a listed fault, taint its node. Follow step 4 of [Report Lost Faults Again](#report-lost-faults-again).
 
    ```bash
-   awk -F'\t' '$2 != "gpu-health-monitor" || $3 == "GpuDcgmUnresponsive" || $3 == "GpuDcgmConnectivityFailure"' nodehealth-faults-at-switch-back.txt
+   awk -F'\t' '($2 != "gpu-health-monitor" && !($2 == "nvhv-health-monitor" && $3 ~ /^NVHVGpu.*Watch$/)) || $3 == "GpuDcgmUnresponsive" || $3 == "GpuDcgmConnectivityFailure"' nodehealth-faults-at-switch-back.txt
    ```
 
 8. Do [Step 3](#step-3-release-the-nodes-that-stay-quarantined) of the switch to Kubernetes mode.
@@ -270,7 +270,9 @@ A restore of etcd brings back older NodeHealth objects. It also opens again each
 
 platform-connectors can lose a health event. For example, a platform-connectors pod that uses a datastore replies OK during the switch to Kubernetes mode. platform-connectors also drops a health event after its retries, for example for a full object or an object with no Node owner. An etcd restore removes the faults that opened after the backup. A monitor sends each fault one time, so it does not send a lost fault again.
 
-1. Restart gpu-health-monitor, so that it reports each open GPU fault again:
+1. Restart each running GPU monitor so that it reports each open GPU watch fault again. If both gpu-health-monitor and nvhv-health-monitor with DCGM checks run, restart both.
+
+   If you run gpu-health-monitor, restart it:
 
    ```bash
    kubectl -n nvsentinel rollout restart daemonset/gpu-health-monitor-dcgm-4.x
@@ -283,7 +285,20 @@ platform-connectors can lose a health event. For example, a platform-connectors 
    kubectl -n nvsentinel delete pod -l app.kubernetes.io/name=gpu-health-monitor --field-selector spec.nodeName=gpu-node-17
    ```
 
-2. Find the faults that the monitors do not report again. gpu-health-monitor does not report `GpuDcgmUnresponsive` and `GpuDcgmConnectivityFailure` again. syslog-health-monitor does not report its XID and SXID errors again. Other monitors also do not always report a fault again. platform-connectors sets a node condition for each fatal health event, also when it cannot write the NodeHealth object. The message of the condition names the error code of each fault of its check. These commands list each node, check and error code that a node condition shows and the NodeHealth object of the node does not keep. A dash is a fault with no error code:
+   If you run nvhv-health-monitor with DCGM checks, restart it:
+
+   ```bash
+   kubectl -n nvsentinel rollout restart daemonset/nvhv-health-monitor
+   kubectl -n nvsentinel rollout status daemonset/nvhv-health-monitor
+   ```
+
+   For one node, delete only the nvhv-health-monitor pod of that node:
+
+   ```bash
+   kubectl -n nvsentinel delete pod -l app.kubernetes.io/name=nvhv-health-monitor --field-selector spec.nodeName=gpu-node-17
+   ```
+
+2. Find the faults that the monitors do not report again. gpu-health-monitor does not report `GpuDcgmUnresponsive` and `GpuDcgmConnectivityFailure` again. nvhv-health-monitor does not report saved `NVHVDcgmConnectivityFailure` and `NVHVGpuDcgmCollectionFailure` outages or `NVHVXIDError` faults again. syslog-health-monitor does not report its XID and SXID errors again. Other monitors also do not always report a fault again. platform-connectors sets a node condition for each fatal health event, also when it cannot write the NodeHealth object. The message of the condition names the error code of each fault of its check. These commands list each node, check and error code that a node condition shows and the NodeHealth object of the node does not keep. A dash is a fault with no error code:
 
    ```bash
    kubectl get nodes -o json > nodes.json &&
@@ -300,7 +315,7 @@ platform-connectors can lose a health event. For example, a platform-connectors 
 
    The list does not show a lost fault with the same check and error code as a kept fault, for example on another GPU. platform-connectors also cuts the message of a condition at `maxNodeConditionMessageLength`, 1024 characters by default. If a node has more than one fault of a check, compare the message of the condition with the faults of the object. List these faults as in step 1 of [Remove a Stale Fault](#remove-a-stale-fault). If you are not sure that the object keeps each fault, taint the node as in step 4.
 
-3. After an etcd restore, the node conditions are also from the backup, so step 2 does not show the faults that opened after the backup. Find these faults in two other places:
+3. After an etcd restore, the node conditions are also from the backup, so step 2 does not show the faults that opened after the backup. Find these faults in three other places:
    - gpu-health-monitor keeps its `GpuDcgmUnresponsive` and `GpuDcgmConnectivityFailure` faults in a file of its pod until the node reboots. This command lists each node, check and error code in these files, with the strategy of the error code. A line with `EXECUTE_REMEDIATION` is a fault that fault-quarantine acts on. A line with `STORE_ONLY` is a fault that NVSentinel only records. A node with no file has no such fault.
 
      ```bash
@@ -316,6 +331,8 @@ platform-connectors can lose a health event. For example, a platform-connectors 
 
      A line with `READ FAILED` is a node whose file the command cannot read. Examine such a node, or taint it as in step 4.
 
+   - If you run nvhv-health-monitor with DCGM checks, it saves raised `EXECUTE_REMEDIATION` outages (`dcgmConnectivity` and `dcgmGpuCollection`) in `state.json`. The file lives under `stateHostPath` (`/var/lib/nvsentinel/nvhv-health-monitor` by default) and survives a node reboot. Check `nvhv_health_monitor_dcgm_active_faults` for `NVHVDcgmConnectivityFailure` or `NVHVGpuDcgmCollectionFailure`, or inspect `state.json` on the node.
+
    - Examine the kernel log of each node for XID and SXID errors after the time of the backup.
 
 4. If a rule of fault-quarantine matches such a fault, taint its node until the node reboots. Use a taint key that NVSentinel does not use. NVSentinel removes only the taints that it adds, so this taint stays. A cordon is not enough. If fault-quarantine quarantines the node, it uncordons the node when its own faults clear.
@@ -324,7 +341,9 @@ platform-connectors can lose a health event. For example, a platform-connectors 
    kubectl taint nodes gpu-node-17 lost-fault=true:NoSchedule
    ```
 
-   After the reboot, remove the taint:
+   For a saved nvhv-health-monitor DCGM outage, a reboot does not clear `state.json`. If the outage still fails after the reboot, nvhv-health-monitor keeps `nvhv_health_monitor_dcgm_active_faults` at `1` and does not report the outage again. Keep the taint until the outage recovers (`nvhv_health_monitor_dcgm_active_faults` returns to `0`) or you verify node health.
+
+   After the reboot (and, for a saved nvhv-health-monitor DCGM outage, after recovery or health verification), remove the taint:
 
    ```bash
    kubectl taint nodes gpu-node-17 lost-fault=true:NoSchedule-
