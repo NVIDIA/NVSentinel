@@ -158,9 +158,17 @@ func (r *FaultRemediationReconciler) continueLadder(ctx context.Context, e ladde
 		return res, err, true
 	}
 
-	failed, res, err, done := r.tierFailed(ctx, e, current)
-	if done || !failed {
-		return res, err, done
+	state, res, err, done := r.tierFailed(ctx, e, current)
+	if done {
+		return res, err, true
+	}
+
+	if r.returnedByExternalSystem(current.Action(), state) {
+		slog.InfoContext(ctx, "The external system returned the node and the fault is still there, repeating its tier",
+			"node", nodeName, "fault", key, "tier", current.Tier, "action", current.Action(), "crState", state)
+		repeatTier(e.doc, key, current)
+
+		return ctrl.Result{}, nil, false
 	}
 
 	if current.Tier == len(current.Ladder) {
@@ -188,10 +196,7 @@ func (r *FaultRemediationReconciler) continueLadder(ctx context.Context, e ladde
 			"node", nodeName, "fault", key, "tier", current.Tier, "action", current.Action(),
 			"nextAction", next.Action())
 		metrics.EscalationsHeld.WithLabelValues(metrics.EscalationHeldNarrowDrain).Inc()
-
-		e.doc.Action = current.Action()
-		e.doc.Escalation = &annotation.EscalationTier{Key: key, Ladder: current.Ladder, Tier: current.Tier,
-			Follows: current.Request()}
+		repeatTier(e.doc, key, current)
 
 		return ctrl.Result{}, nil, false
 	}
@@ -206,12 +211,33 @@ func (r *FaultRemediationReconciler) continueLadder(ctx context.Context, e ladde
 	return ctrl.Result{}, nil, false
 }
 
-// tierFailed reports whether the current tier of the fault failed: its CR failed or is gone, or the CR succeeded and
-// the event was stored after the CR finished. It returns (false, result, err, true) when it finishes the event: the CR
-// is still running, or it succeeded and the event was stored during the repair. After a handoff tier that succeeded,
-// the external system owns the node, so each later event is finished the same way.
+// repeatTier sets the current tier of the fault on the event, so that the rest of the reconcile creates a new CR of
+// the tier. The attempt cap counts the repeat.
+func repeatTier(doc *events.HealthEventDoc, key string,
+	current annotation.EscalationState) {
+	doc.Action = current.Action()
+	doc.Escalation = &annotation.EscalationTier{Key: key, Ladder: current.Ladder, Tier: current.Tier,
+		Follows: current.Request()}
+}
+
+// returnedByExternalSystem reports whether the tier is an ExternalRemediationRequest that gave the node back to
+// NVSentinel: the request succeeded, or someone deleted it. As without a ladder, a fault that is still there then gets
+// a new request. A request that failed leaves the node with the external system.
+func (r *FaultRemediationReconciler) returnedByExternalSystem(action string, state crstatus.CRState) bool {
+	if action == protos.RecommendedAction_CONTACT_SUPPORT.String() ||
+		!escalation.IsHandoff(action, r.Config.RemediationClient.GetConfig().RemediationActions) {
+		return false
+	}
+
+	return state == crstatus.CRStateSucceeded || state == crstatus.CRStateNotFound
+}
+
+// tierFailed reads the CR of the current tier of the fault. It returns the state of the CR when the event shows that
+// the tier did not fix the fault: the CR failed or is gone, or the CR succeeded and the event was stored after the CR
+// finished. It returns (state, result, err, true) when it finishes the event: the CR is still running, or it
+// succeeded and the event was stored during the repair.
 func (r *FaultRemediationReconciler) tierFailed(ctx context.Context, e ladderEvent,
-	current annotation.EscalationState) (bool, ctrl.Result, error, bool) {
+	current annotation.EscalationState) (crstatus.CRState, ctrl.Result, error, bool) {
 	nodeName := e.doc.HealthEvent.GetNodeName()
 	request := current.Request()
 
@@ -219,7 +245,7 @@ func (r *FaultRemediationReconciler) tierFailed(ctx context.Context, e ladderEve
 
 	state, finishedAt, err := statusChecker.GetCRResult(ctx, current.Action(), request, current.Group)
 	if err != nil {
-		return false, ctrl.Result{}, fmt.Errorf("failed to read the CR of escalation tier %d: %w", current.Tier, err),
+		return state, ctrl.Result{}, fmt.Errorf("failed to read the CR of escalation tier %d: %w", current.Tier, err),
 			true
 	}
 
@@ -227,18 +253,17 @@ func (r *FaultRemediationReconciler) tierFailed(ctx context.Context, e ladderEve
 	case crstatus.CRStateInProgress:
 		res, err := r.handleExistingCRInProgress(ctx, nodeName, request)
 
-		return false, res, err, true
+		return state, res, err, true
 	case crstatus.CRStateSucceeded:
-		handoff := escalation.IsHandoff(current.Action(), r.Config.RemediationClient.GetConfig().RemediationActions)
-		if handoff || !cameBack(e.doc.CreatedAt, finishedAt) {
+		if !cameBack(e.doc.CreatedAt, finishedAt) {
 			res, err := r.handleExistingCRSkip(ctx, e.eventWithToken, e.watcher, e.store, nodeName, request, true)
 
-			return false, res, err, true
+			return state, res, err, true
 		}
 	case crstatus.CRStateFailed, crstatus.CRStateNotFound:
 	}
 
-	return true, ctrl.Result{}, nil, false
+	return state, ctrl.Result{}, nil, false
 }
 
 // cameBack reports whether an event stored at storedAt shows that the fault came back after a repair that finished

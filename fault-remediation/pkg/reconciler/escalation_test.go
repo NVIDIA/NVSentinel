@@ -47,59 +47,109 @@ func TestTryClearEscalation_DeletedNode_LeavesTheEventToTheRecoveryHandler(t *te
 	assert.True(t, result.IsZero())
 }
 
-// TestTierFailed_SucceededTier_HandoffIsNotJudged shows that after an ExternalRemediationRequest tier succeeded, a
-// later health event of the fault does not count as a failed tier, while it does after an automated tier.
-func TestTierFailed_SucceededTier_HandoffIsNotJudged(t *testing.T) {
+// TestContinueLadder_ExternalRequestTier_RepeatsAfterTheNodeReturns shows that a fault that is still there after an
+// ExternalRemediationRequest tier gave the node back gets a new request, as without a ladder, and that an event
+// stored during the request is marked remediated.
+func TestContinueLadder_ExternalRequestTier_RepeatsAfterTheNodeReturns(t *testing.T) {
+	const crName = "tier-2-cr"
+
+	finishedAt := time.Now().Add(-time.Hour)
+
 	tests := []struct {
 		name       string
-		action     string
-		wantFailed bool
+		state      crstatus.CRState
+		storedAt   time.Time
+		wantRepeat bool
 	}{
-		{name: "external request", action: "EXTERNAL", wantFailed: false},
-		{name: "automated repair", action: "RESTART_BM", wantFailed: true},
+		{name: "succeeded, fault came back", state: crstatus.CRStateSucceeded, storedAt: time.Now(), wantRepeat: true},
+		{name: "succeeded, event stored during the request", state: crstatus.CRStateSucceeded,
+			storedAt: finishedAt.Add(10 * time.Second), wantRepeat: false},
+		{name: "deleted", state: crstatus.CRStateNotFound, storedAt: time.Now(), wantRepeat: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			const crName = "tier-2-cr"
-
 			r := NewFaultRemediationReconciler(nil, nil, nil, ReconcilerConfig{RemediationClient: &MockK8sClient{
 				configOverride: &config.TomlConfig{
-					Escalation: config.Escalation{Enabled: true},
-					RemediationActions: map[string]config.MaintenanceResource{
-						"RESTART_VM": {EquivalenceGroup: "restart"},
-						"RESTART_BM": {EquivalenceGroup: "restart"},
-						"EXTERNAL": {EquivalenceGroup: "restart", ApiGroup: managed.ExtRRApiGroup,
-							Kind: managed.ExtRRKind},
-					},
+					Escalation:         config.Escalation{Enabled: true},
+					RemediationActions: externalLadderActions,
 				},
 				mockStatusChecker: &mockStatusChecker{
-					stateByCR:  map[string]crstatus.CRState{crName: crstatus.CRStateSucceeded},
-					finishedAt: map[string]time.Time{crName: time.Now().Add(-time.Hour)},
+					stateByCR:  map[string]crstatus.CRState{crName: tt.state},
+					finishedAt: map[string]time.Time{crName: finishedAt},
 				},
 			}}, false)
 
-			store := &MockHealthEventStore{
-				UpdateHealthEventStatusFn: func(context.Context, string, datastore.HealthEventStatus) error { return nil },
-			}
-			e := ladderEvent{
-				doc: &events.HealthEventDoc{HealthEventWithStatus: model.HealthEventWithStatus{
-					CreatedAt:   time.Now(),
-					HealthEvent: &protos.HealthEvent{NodeName: "node-a"},
-				}},
-				eventWithToken: datastore.EventWithToken{
-					Event:       testRawHealthEvent("event-id", "node-a", protos.RecommendedAction_USE_ESCALATION_LADDER),
-					ResumeToken: []byte("token"),
-				},
-				watcher:        NewMockChangeStreamWatcher(),
-				store:          store,
-			}
-			current := annotation.EscalationState{Ladder: []string{"RESTART_VM", tt.action}, Tier: 2,
+			e := externalLadderEvent(tt.storedAt)
+			current := annotation.EscalationState{Ladder: []string{"RESTART_VM", "EXTERNAL"}, Tier: 2,
 				Requests: []string{"tier-1-cr", crName}}
 
-			failed, _, err, _ := r.tierFailed(context.Background(), e, current)
+			_, err, done := r.continueLadder(context.Background(), e, "fault", current)
 			require.NoError(t, err)
-			assert.Equal(t, tt.wantFailed, failed)
+			assert.Equal(t, !tt.wantRepeat, done)
+
+			if !tt.wantRepeat {
+				assert.Nil(t, e.doc.Escalation, "an event stored during the request must not start a request")
+
+				return
+			}
+
+			assert.Equal(t, "EXTERNAL", e.doc.Action)
+			require.NotNil(t, e.doc.Escalation)
+			assert.Equal(t, 2, e.doc.Escalation.Tier, "the request must repeat the handoff tier")
+			assert.Equal(t, crName, e.doc.Escalation.Follows, "the new request must get its own name")
+			assert.False(t, e.doc.Escalated, "the attempt cap must count the new request")
 		})
+	}
+}
+
+// TestReturnedByExternalSystem_OnlyASucceededOrDeletedRequest shows which tiers return the node to NVSentinel. A
+// failed request leaves the node with the external system, and an automated tier or CONTACT_SUPPORT never does.
+func TestReturnedByExternalSystem_OnlyASucceededOrDeletedRequest(t *testing.T) {
+	r := NewFaultRemediationReconciler(nil, nil, nil, ReconcilerConfig{RemediationClient: &MockK8sClient{
+		configOverride: &config.TomlConfig{RemediationActions: externalLadderActions},
+	}}, false)
+
+	tests := []struct {
+		action string
+		state  crstatus.CRState
+		want   bool
+	}{
+		{action: "EXTERNAL", state: crstatus.CRStateSucceeded, want: true},
+		{action: "EXTERNAL", state: crstatus.CRStateNotFound, want: true},
+		{action: "EXTERNAL", state: crstatus.CRStateFailed, want: false},
+		{action: "EXTERNAL", state: crstatus.CRStateInProgress, want: false},
+		{action: "RESTART_BM", state: crstatus.CRStateSucceeded, want: false},
+		{action: "RESTART_BM", state: crstatus.CRStateNotFound, want: false},
+		{action: "CONTACT_SUPPORT", state: crstatus.CRStateNotFound, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.action+"/"+string(tt.state), func(t *testing.T) {
+			assert.Equal(t, tt.want, r.returnedByExternalSystem(tt.action, tt.state))
+		})
+	}
+}
+
+var externalLadderActions = map[string]config.MaintenanceResource{
+	"RESTART_VM": {EquivalenceGroup: "restart"},
+	"RESTART_BM": {EquivalenceGroup: "restart"},
+	"EXTERNAL":   {EquivalenceGroup: "restart", ApiGroup: managed.ExtRRApiGroup, Kind: managed.ExtRRKind},
+}
+
+func externalLadderEvent(storedAt time.Time) ladderEvent {
+	return ladderEvent{
+		doc: &events.HealthEventDoc{HealthEventWithStatus: model.HealthEventWithStatus{
+			CreatedAt:   storedAt,
+			HealthEvent: &protos.HealthEvent{NodeName: "node-a"},
+		}},
+		eventWithToken: datastore.EventWithToken{
+			Event:       testRawHealthEvent("event-id", "node-a", protos.RecommendedAction_USE_ESCALATION_LADDER),
+			ResumeToken: []byte("token"),
+		},
+		watcher: NewMockChangeStreamWatcher(),
+		store: &MockHealthEventStore{
+			UpdateHealthEventStatusFn: func(context.Context, string, datastore.HealthEventStatus) error { return nil },
+		},
 	}
 }
