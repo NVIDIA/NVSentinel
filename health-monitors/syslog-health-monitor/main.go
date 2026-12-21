@@ -603,10 +603,6 @@ func dialWithRetry(ctx context.Context, target string, opts ...grpc.DialOption) 
 	)
 
 	for attempt := 1; attempt <= maxRetries; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return nil, fmt.Errorf("context canceled before dial attempt %d: %w", attempt, err)
-		}
-
 		slog.Info("Checking platform connector socket availability",
 			"attempt", attempt,
 			"maxRetries", maxRetries,
