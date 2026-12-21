@@ -62,6 +62,35 @@ func TestBuildWhereClause(t *testing.T) {
 			expectedArgs:   1,
 			expectError:    false,
 		},
+		{
+			// The document omits a false bool of the health event, so a missing key reads as false.
+			name: "health event bool equal to false",
+			filter: map[string]any{
+				"healthevent.ishealthy": false,
+			},
+			expectedClause: "COALESCE(document->'healthevent'->>'isHealthy', 'false') = $1",
+			expectedArgs:   1,
+			expectError:    false,
+		},
+		{
+			name: "health event bool equal to true",
+			filter: map[string]any{
+				"healthevent.isfatal": true,
+			},
+			expectedClause: "document->'healthevent'->>'isFatal' = $1",
+			expectedArgs:   1,
+			expectError:    false,
+		},
+		{
+			// Only the bools of the health event read as false when missing.
+			name: "status bool equal to false",
+			filter: map[string]any{
+				"healtheventstatus.faultremediated.value": false,
+			},
+			expectedClause: "document->'healtheventstatus'->'faultremediated'->>'value' = $1",
+			expectedArgs:   1,
+			expectError:    false,
+		},
 	}
 
 	for _, tt := range tests {
