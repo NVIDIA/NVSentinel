@@ -227,17 +227,28 @@ func (p *CSVParser) parseStandardXID(message string) (*Response, error) {
 	}, nil
 }
 
-func (p *CSVParser) getRecommendedActionForXid(xidCode int, message string) pb.RecommendedAction {
-	var recommendedAction = pb.RecommendedAction_CONTACT_SUPPORT
+func (p *CSVParser) catalogAction(xidCode int) pb.RecommendedAction {
 	if errRes, found := p.errorResolutionMap[xidCode]; found {
-		recommendedAction = errRes.RecommendedAction
 		slog.Info("Found action for XID code",
 			"xidCode", xidCode,
-			"action", recommendedAction.String())
-	} else {
-		slog.Info("No action found for XID code, defaulting to CONTACT_SUPPORT",
-			"xidCode", xidCode)
+			"action", errRes.RecommendedAction.String())
+
+		return errRes.RecommendedAction
 	}
+
+	// PSHC_REENGAGED reports recovery. Its empty catalog bucket must not open
+	// a new fatal fault when the configured cancellation clears XID 163.
+	if xidCode == 162 {
+		return pb.RecommendedAction_NONE
+	}
+
+	slog.Info("No action found for XID code, defaulting to CONTACT_SUPPORT", "xidCode", xidCode)
+
+	return pb.RecommendedAction_CONTACT_SUPPORT
+}
+
+func (p *CSVParser) getRecommendedActionForXid(xidCode int, message string) pb.RecommendedAction {
+	recommendedAction := p.catalogAction(xidCode)
 
 	if xidCode == 154 {
 		// format is NVRM: Xid (PCI:0008:01:00): 154, GPU recovery action changed from 0x0 (None) to 0x1 (GPU Reset Required)
