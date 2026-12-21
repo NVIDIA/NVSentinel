@@ -146,7 +146,7 @@ Each Xid result becomes health events by its severity:
 - **`WARNING`:** one non-fatal health event per distinct line, with `NONE`. NVSentinel records it, and does not act on it.
 - **`INFO`, `PASS` or skipped:** nothing. A `PASS` only means that the window has no new line.
 - **Xid 154:** one health event per line, by the recovery action of the line, whatever the severity of the result ([Recovery](#recovery)).
-- **NVLink (Xid 144–150):** NVHV resolves each line through NVIDIA's Xid 144–150 decode table. Its events do not say which line resolved to the action, so every line of a `CRITICAL` result gives a fatal health event. NVHV also reports each NVLink line in a check of its sub-code (for example `gpu_xid_149_25`), where one exists. That check gives a second health event for the line, with its own severity.
+- **NVLink (Xid 144–150):** NVHV resolves each line through NVIDIA's Xid 144–150 decode table. Its events do not say which line resolved to the action, so every line of a `CRITICAL` result gives a fatal health event. NVHV also reports each NVLink line in a check of its sub-code (for example `gpu_xid_149_25`), where one exists. That check gives a second, fatal health event for the line only when it reports `CRITICAL`. An `INFO` sub-code check, for example `gpu_xid_149_26`, gives none.
 
 ### Recovery
 
@@ -243,7 +243,7 @@ Before you enable the module, read [Known Limitations](#known-limitations).
 - **Xid detection does not cover SXid, a GPU fallen off the bus or NIC driver errors.** Keep the syslog health monitor for `SysLogsSXIDError`, `SysLogsGPUFallenOff` and `SysLogsNICDriverError`.
 - **Xid health events differ from those of the syslog health monitor:**
   - identical lines of one window are one health event, and an NVLink line can give two health events ([Xid Health Events](#xid-health-events)).
-  - for Xid 144–150, every line of a `CRITICAL` result gives a fatal health event, even a line that NVIDIA's decode table resolves to no action. The syslog health monitor resolves each line by itself, so it gives no fatal event for such a line.
+  - for Xid 144–150, every line of a `CRITICAL` result gives a fatal health event, even a line that NVIDIA's decode table resolves to no action. The syslog health monitor resolves each line by itself, so it gives no fatal event for such a line. When every line of an Xid 144–150 window resolves to no action or waits for Xid 154 (for example a lone Xid 145 line that waits for Xid 154), NVHV reports `INFO` and the monitor publishes nothing. The syslog health monitor publishes such a line with `NONE`.
   - NVHV reports some Xids as `INFO`, for example 157, 161, 162 and 163, so the monitor publishes nothing for them. The syslog health monitor publishes them, and treats Xid 163 as fatal. With its default [cancellation rule](./configuration/syslog-health-monitor.md#cancellation-rules), an Xid 162 also gives a healthy event for error code `163` on the same GPU. The Xid 162 event itself is still published.
   - an Xid code that NVHV has no check for gives a non-fatal health event with `NONE`. The syslog health monitor treats a code that is missing from its catalog as fatal, with `CONTACT_SUPPORT`.
   - the Xid rules of the health events analyzer match only `SysLogsXIDError`, so they do not see `NVHVXIDError`.
