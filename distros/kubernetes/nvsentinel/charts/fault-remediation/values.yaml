@@ -168,12 +168,6 @@ maxRemediationAttempts: 0
 # the first tier.
 escalation:
   enabled: false
-  # maxConcurrentNodes is the number of nodes that can have a fault past the first tier of its
-  # ladder at the same time. A fault whose next tier would add a node past the limit runs its
-  # current tier again. A node that already has a fault past the first tier can still move to its
-  # next tier. A CONTACT_SUPPORT or ExternalRemediationRequest tier does not count. It must be at
-  # least 1 when escalation is enabled.
-  maxConcurrentNodes: 10
 
 # ruleSets stops the remediation of the health events that match. fault-remediation creates no
 # maintenance CR for that health event, sets the node state label to remediation-stopped, and

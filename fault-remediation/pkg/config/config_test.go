@@ -134,16 +134,6 @@ func TestTomlConfig_Validate(t *testing.T) {
 			errorSubstr: "maxRemediationAttempts must be non-negative",
 		},
 		{
-			name: "escalation without a fleet limit should be rejected",
-			config: TomlConfig{
-				Template:           Template{MountPath: tempDir},
-				Escalation:         Escalation{Enabled: true},
-				RemediationActions: map[string]MaintenanceResource{},
-			},
-			expectError: true,
-			errorSubstr: "escalation.maxConcurrentNodes must be at least 1",
-		},
-		{
 			name: "zero maxRemediationAttempts should be accepted (cap disabled)",
 			config: TomlConfig{
 				Template:               Template{MountPath: tempDir},

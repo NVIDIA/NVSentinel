@@ -85,15 +85,6 @@ type ReconcilerConfig struct {
 	InProgressRequeueDelay time.Duration
 	// RuleSets are the compiled ruleSets of the configuration. nil or empty stops nothing.
 	RuleSets *ruleset.Evaluator[config.RemediationRuleSet]
-	// FleetLimit admits a node to a tier past the first of an escalation ladder. With escalation enabled, nil admits
-	// no node, so that no fault escalates without the limit.
-	FleetLimit FleetLimit
-}
-
-// FleetLimit bounds the nodes with a fault past the first tier of its escalation ladder (ADR-083).
-type FleetLimit interface {
-	// Admit reports whether the node can run a tier past the first.
-	Admit(nodeName string) (bool, error)
 }
 
 // FaultRemediationReconciler reconciles health events from a datastore change stream

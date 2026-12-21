@@ -314,7 +314,6 @@ A health event can have an escalation ladder. Its `recommendedAction` is then `U
 fault-remediation:
   escalation:
     enabled: false
-    maxConcurrentNodes: 10
 ```
 
 When `escalation.enabled` is `false`, fault-remediation runs the first action of the ladder, as for a health event with that single action.
@@ -340,8 +339,6 @@ When an ExternalRemediationRequest tier succeeds, or someone deletes the request
 `maxRemediationAttempts` counts only the first tier and each tier that runs again.
 
 Each tier runs on the drain of the fault. If node-drainer drained only the device of the fault and the next tier repairs the full node, fault-remediation runs the current tier again. It then increments `fault_remediation_escalations_held_total` with the reason `narrow_drain`.
-
-`maxConcurrentNodes` limits how many nodes can have a fault past its first tier at the same time. The fault-quarantine circuit breaker counts only the nodes that it cordons, and a ladder moves to its next tier on a node that is already cordoned. If the next tier of a fault would add a node past the limit, fault-remediation runs the current tier again. It then increments `fault_remediation_escalations_held_total` with the reason `fleet_limit`. A node that already has a fault past its first tier can still move to its next tier. A fault whose ladder ended, or that reached a `CONTACT_SUPPORT` or ExternalRemediationRequest tier, no longer counts. The value must be at least 1 when escalation is enabled.
 
 When the health monitor reports the fault healthy, fault-remediation clears the ladder of the fault after the CR of the current tier finishes. A healthy health event without an error code clears the fault for every error code. A healthy health event with error codes clears the fault only when it lists every error code of the fault. A healthy health event without entities clears the fault for every entity of the check. When the node returns to service, fault-remediation clears the ladders of all faults. It keeps the ladders in the `latestFaultRemediationState` annotation of the node.
 

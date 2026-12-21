@@ -193,31 +193,3 @@ func externalLadderEvent(storedAt time.Time, statuses *[]datastore.HealthEventSt
 		},
 	}
 }
-
-func TestCountsAgainstFleetLimit_OnlyARepairPastTheFirstTier(t *testing.T) {
-	counts := CountsAgainstFleetLimit(externalLadderActions)
-	ladder := []string{"RESTART_VM", "RESTART_BM", "EXTERNAL", "CONTACT_SUPPORT"}
-
-	tests := []struct {
-		name  string
-		state annotation.EscalationState
-		want  bool
-	}{
-		{name: "first tier", state: annotation.EscalationState{Ladder: ladder, Tier: 1}, want: false},
-		{name: "repair past the first tier", state: annotation.EscalationState{Ladder: ladder, Tier: 2}, want: true},
-		{name: "ended ladder", state: annotation.EscalationState{Ladder: ladder, Tier: 2, Ended: true}, want: false},
-		{name: "external request", state: annotation.EscalationState{Ladder: ladder, Tier: 3}, want: false},
-		{name: "contact support", state: annotation.EscalationState{Ladder: ladder, Tier: 4}, want: false},
-		{name: "tier past its ladder", state: annotation.EscalationState{Ladder: ladder[:1], Tier: 2}, want: false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			state := &annotation.RemediationStateAnnotation{Escalations: map[string]annotation.EscalationState{
-				"first":  {Ladder: ladder, Tier: 1},
-				"second": tt.state,
-			}}
-			assert.Equal(t, tt.want, counts(state))
-		})
-	}
-}

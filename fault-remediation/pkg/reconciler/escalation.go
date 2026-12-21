@@ -27,7 +27,6 @@ import (
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/annotation"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/common"
-	"github.com/nvidia/nvsentinel/fault-remediation/pkg/config"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/crstatus"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/escalation"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/events"
@@ -190,37 +189,11 @@ func (r *FaultRemediationReconciler) continueLadder(ctx context.Context, e ladde
 		return res, err, true
 	}
 
-	return r.startNextTier(ctx, e, key, current, next)
-}
-
-// startNextTier sets the next tier of the fault on the event, so that the rest of the reconcile creates its CR. When
-// the drain of the fault does not cover the tier, or the tier would add the node past the fleet limit, it sets the
-// current tier again instead.
-func (r *FaultRemediationReconciler) startNextTier(ctx context.Context, e ladderEvent, key string,
-	current annotation.EscalationState, next annotation.EscalationTier) (ctrl.Result, error, bool) {
-	nodeName := e.doc.HealthEvent.GetNodeName()
-
 	if !r.drainCoversTier(e.doc, next.Action()) {
 		slog.WarnContext(ctx, "The drain of the fault does not cover its next tier, repeating the current tier",
 			"node", nodeName, "fault", key, "tier", current.Tier, "action", current.Action(),
 			"nextAction", next.Action())
 		metrics.EscalationsHeld.WithLabelValues(metrics.EscalationHeldNarrowDrain).Inc()
-		repeatTier(e.doc, key, current)
-
-		return ctrl.Result{}, nil, false
-	}
-
-	admitted, err := r.admitToFleet(next.Action(), nodeName)
-	if err != nil {
-		return ctrl.Result{}, err, true
-	}
-
-	if !admitted {
-		slog.WarnContext(ctx, "The fleet limit holds the fault on its current tier",
-			"node", nodeName, "fault", key, "tier", current.Tier, "action", current.Action(),
-			"nextAction", next.Action(), "maxConcurrentNodes",
-			r.Config.RemediationClient.GetConfig().Escalation.MaxConcurrentNodes)
-		metrics.EscalationsHeld.WithLabelValues(metrics.EscalationHeldFleetLimit).Inc()
 		repeatTier(e.doc, key, current)
 
 		return ctrl.Result{}, nil, false
@@ -260,45 +233,6 @@ func (r *FaultRemediationReconciler) continueEndedLadder(ctx context.Context, e 
 	res, err := r.endLadder(ctx, e, key, metrics.EscalationHeldLastTier)
 
 	return res, err, true
-}
-
-// admitToFleet reports whether the node can run the next tier. A handoff tier hands the node over and runs no repair,
-// so the fleet limit does not apply to it.
-func (r *FaultRemediationReconciler) admitToFleet(action, nodeName string) (bool, error) {
-	if escalation.IsHandoff(action, r.Config.RemediationClient.GetConfig().RemediationActions) {
-		return true, nil
-	}
-
-	if r.Config.FleetLimit == nil {
-		return false, nil
-	}
-
-	admitted, err := r.Config.FleetLimit.Admit(nodeName)
-	if err != nil {
-		return false, fmt.Errorf("failed to check the fleet limit of escalations for node %s: %w", nodeName, err)
-	}
-
-	return admitted, nil
-}
-
-// CountsAgainstFleetLimit reports whether a node with the state counts against escalation.maxConcurrentNodes: it has a
-// fault past the first tier of its ladder that runs a repair. A fault whose ladder ended, or that reached a handoff
-// tier, no longer counts.
-func CountsAgainstFleetLimit(actions map[string]config.MaintenanceResource) func(
-	*annotation.RemediationStateAnnotation) bool {
-	return func(state *annotation.RemediationStateAnnotation) bool {
-		for _, current := range state.Escalations {
-			if current.Tier < 2 || current.Ended || len(current.Ladder) < current.Tier {
-				continue
-			}
-
-			if !escalation.IsHandoff(current.Action(), actions) {
-				return true
-			}
-		}
-
-		return false
-	}
 }
 
 // repeatTier sets the current tier of the fault on the event, so that the rest of the reconcile creates a new CR of

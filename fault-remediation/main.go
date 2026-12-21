@@ -258,9 +258,9 @@ func initializeAndWatch(
 	mgr ctrl.Manager,
 	readinessChecker *server.DatastoreReadinessChecker,
 ) (cleanup func(), err error) {
-	components, err := initializeComponents(ctx, params, mgr)
+	components, err := initializer.InitializeAll(ctx, params, mgr.GetClient(), mgr.GetAPIReader())
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("initialization failed: %w", err)
 	}
 
 	reconciler := components.FaultRemediationReconciler
@@ -302,28 +302,6 @@ func initializeAndWatch(
 
 		return cleanup, nil
 	}
-}
-
-// initializeComponents builds the components of fault-remediation and adds the fleet limit of escalations to the
-// manager. The fleet limit runs on the leader, which is the only replica that escalates. Until it has read the nodes,
-// an escalation fails and its event is retried.
-func initializeComponents(
-	ctx context.Context,
-	params initializer.InitializationParams,
-	mgr ctrl.Manager,
-) (*initializer.Components, error) {
-	components, err := initializer.InitializeAll(ctx, params, mgr.GetClient(), mgr.GetAPIReader())
-	if err != nil {
-		return nil, fmt.Errorf("initialization failed: %w", err)
-	}
-
-	if components.FleetLimit != nil {
-		if err := mgr.Add(manager.RunnableFunc(components.FleetLimit.Run)); err != nil {
-			return nil, fmt.Errorf("failed to add the fleet limit of escalations: %w", err)
-		}
-	}
-
-	return components, nil
 }
 
 // runNodeStore runs fault-remediation in Kubernetes mode (ADR-067) until ctx ends. Every replica watches the NodeHealth
