@@ -42,6 +42,8 @@ incluster-file-server:
 
 If you mirror images into a private registry, change this value. The chart mounts its own `/etc/nginx/nginx.conf` and `/etc/nginx/conf.d/default.conf`, so a replacement image needs an nginx built with `ngx_http_dav_module`, and images for every node architecture you run.
 
+**Upgrading:** earlier releases defaulted to `docker.io/bitnamilegacy/nginx`. A Bitnami nginx image reads its configuration from `/opt/bitnami/nginx/conf`, so with this chart it does not serve the file server. If you pin `image` to a Bitnami nginx image or a mirror of one, change it to `nginx/nginx-unprivileged` or a mirror of it before you upgrade.
+
 ### Persistence
 
 Configures the PersistentVolumeClaim that stores the diagnostic log bundles.

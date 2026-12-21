@@ -179,6 +179,28 @@ tests:
           path: data["nginx.conf"]
           pattern: "(?m)^\\s*(user|access_log) "
 
+  - it: sends relative redirects, so they work through the Service port
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: data["nginx.conf"]
+          pattern: "(?m)^  absolute_redirect off;$"
+
+  - it: sets X-Frame-Options on every response and hides the nginx version
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: data["nginx.conf"]
+          pattern: "(?m)^  add_header X-Frame-Options SAMEORIGIN always;$"
+      - matchRegex:
+          path: data["nginx.conf"]
+          pattern: "(?m)^  server_tokens off;$"
+      # An add_header in the server block or a location would drop the
+      # inherited X-Frame-Options header there.
+      - notMatchRegex:
+          path: data["default.conf"]
+          pattern: "add_header"
+
   - it: writes the access log file the exporter reads, in fileserver_format
     documentIndex: 0
     asserts:
