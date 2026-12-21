@@ -68,7 +68,7 @@ NVSentinel is designed to work with any GPU that the NVIDIA GPU Operator support
 
 ```bash
 helm install nvsentinel oci://ghcr.io/nvidia/nvsentinel \
-  --version v1.36.0 \
+  --version v1.37.0 \
   --namespace nvsentinel \
   --create-namespace
 ```
