@@ -288,3 +288,63 @@ func TestLookupRulesGroupByGPUBeforeJoin(t *testing.T) {
 		})
 	}
 }
+
+// TestMultipleRemediationsCountsOnlyUnhealthyEvents guards the stage of MultipleRemediations
+// that selects the remediated events. fault-remediation also sets faultremediated on the
+// healthy event that ends a quarantine or clears part of one, to close it for cold start.
+// No remediation ran for those, so the rule must select unhealthy events only. Without it,
+// five cleared faults make the next event on the node a CONTACT_SUPPORT for a week.
+func TestMultipleRemediationsCountsOnlyUnhealthyEvents(t *testing.T) {
+	repoRoot := findRepoRoot(t)
+
+	sampleEvent := datamodels.HealthEventWithStatus{
+		HealthEvent: &protos.HealthEvent{
+			NodeName:           "test-gpu-node",
+			Agent:              "syslog-health-monitor",
+			ErrorCode:          []string{"13"},
+			GeneratedTimestamp: &timestamppb.Timestamp{Seconds: 1700000000},
+		},
+	}
+
+	for _, source := range configSources(repoRoot) {
+		t.Run(source.name, func(t *testing.T) {
+			cfg := loadRulesFromValuesYAML(t, source.path)
+
+			var rule *config.HealthEventsAnalyzerRule
+
+			for i := range cfg.Rules {
+				if cfg.Rules[i].Name == "MultipleRemediations" {
+					rule = &cfg.Rules[i]
+
+					break
+				}
+			}
+
+			require.NotNil(t, rule, "MultipleRemediations rule not found in %s", source.name)
+
+			matches := 0
+
+			for i, stage := range rule.Stage {
+				if !strings.Contains(stage, "healtheventstatus.faultremediated.value") {
+					continue
+				}
+
+				matches++
+
+				parsed, err := parser.ParseSequenceStage(stage, sampleEvent)
+				require.NoError(t, err, "failed to parse stage %d in %s", i, source.name)
+
+				match, ok := parsed["$match"].(map[string]any)
+				require.True(t, ok, "stage %d in %s must be a $match, got %s", i, source.name, stage)
+
+				assert.Equal(t, true, match["healtheventstatus.faultremediated.value"],
+					"stage %d in %s must select remediated events", i, source.name)
+				assert.Equal(t, false, match["healthevent.ishealthy"],
+					"stage %d in %s must not count the completion markers of healthy events", i, source.name)
+			}
+
+			assert.Equal(t, 1, matches,
+				"expected exactly one stage of MultipleRemediations in %s to read faultremediated", source.name)
+		})
+	}
+}
