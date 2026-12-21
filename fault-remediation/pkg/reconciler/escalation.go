@@ -153,9 +153,7 @@ func (r *FaultRemediationReconciler) continueLadder(ctx context.Context, e ladde
 	}
 
 	if current.Ended {
-		res, err := r.endLadder(ctx, e, key, metrics.EscalationHeldLastTier)
-
-		return res, err, true
+		return r.continueEndedLadder(ctx, e, key, current)
 	}
 
 	state, res, err, done := r.tierFailed(ctx, e, current)
@@ -209,6 +207,32 @@ func (r *FaultRemediationReconciler) continueLadder(ctx context.Context, e ladde
 	e.doc.Escalated = true
 
 	return ctrl.Result{}, nil, false
+}
+
+// continueEndedLadder handles an event of a fault whose ladder ended. The fault stays with the operator, except after
+// an ExternalRemediationRequest that failed and was then deleted: the deletion gives the node back to NVSentinel, so
+// the fault gets a new request, as without a ladder.
+func (r *FaultRemediationReconciler) continueEndedLadder(ctx context.Context, e ladderEvent, key string,
+	current annotation.EscalationState) (ctrl.Result, error, bool) {
+	if escalation.IsHandoff(current.Action(), r.Config.RemediationClient.GetConfig().RemediationActions) {
+		state, _, err := r.Config.RemediationClient.GetStatusChecker().GetCRResult(ctx, current.Action(),
+			current.Request(), current.Group)
+		if err != nil {
+			return ctrl.Result{}, fmt.Errorf("failed to read the CR of escalation tier %d: %w", current.Tier, err), true
+		}
+
+		if r.returnedByExternalSystem(current.Action(), state) {
+			slog.InfoContext(ctx, "The failed external request was deleted and the fault is still there, repeating its tier",
+				"node", e.doc.HealthEvent.GetNodeName(), "fault", key, "tier", current.Tier, "action", current.Action())
+			repeatTier(e.doc, key, current)
+
+			return ctrl.Result{}, nil, false
+		}
+	}
+
+	res, err := r.endLadder(ctx, e, key, metrics.EscalationHeldLastTier)
+
+	return res, err, true
 }
 
 // repeatTier sets the current tier of the fault on the event, so that the rest of the reconcile creates a new CR of

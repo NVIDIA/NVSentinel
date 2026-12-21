@@ -363,3 +363,14 @@ func TestEscalationState_RecordsEachTierAndClears(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, node.Annotations, AnnotationKey, "a state that holds nothing must remove the annotation")
 }
+
+func TestEscalationState_WithRequest_ReopensAnEndedLadder(t *testing.T) {
+	ended := EscalationState{Ladder: []string{"RESTART_VM", "EXTERNAL"}, Tier: 2, Requests: []string{"cr-1", "cr-2"},
+		Ended: true}
+
+	again := ended.WithRequest(ended.Ladder, EscalationRequest{Tier: 2, Request: "cr-3", Group: "restart"})
+
+	assert.False(t, again.Ended, "a new request of the tier must reopen the ladder")
+	assert.Equal(t, "cr-3", again.Request())
+	assert.True(t, ended.Ended, "the state itself must not change")
+}

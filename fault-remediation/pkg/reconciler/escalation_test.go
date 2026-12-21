@@ -80,16 +80,22 @@ func TestContinueLadder_ExternalRequestTier_RepeatsAfterTheNodeReturns(t *testin
 				},
 			}}, false)
 
-			e := externalLadderEvent(tt.storedAt)
+			var statuses []datastore.HealthEventStatus
+
+			e := externalLadderEvent(tt.storedAt, &statuses)
 			current := annotation.EscalationState{Ladder: []string{"RESTART_VM", "EXTERNAL"}, Tier: 2,
 				Requests: []string{"tier-1-cr", crName}}
 
-			_, err, done := r.continueLadder(context.Background(), e, "fault", current)
+			res, err, done := r.continueLadder(context.Background(), e, "fault", current)
 			require.NoError(t, err)
 			assert.Equal(t, !tt.wantRepeat, done)
 
 			if !tt.wantRepeat {
+				assert.True(t, res.IsZero(), "the event must be finished, not requeued")
 				assert.Nil(t, e.doc.Escalation, "an event stored during the request must not start a request")
+				require.Len(t, statuses, 1)
+				require.NotNil(t, statuses[0].FaultRemediated)
+				assert.True(t, *statuses[0].FaultRemediated, "the event must be marked remediated")
 
 				return
 			}
@@ -101,6 +107,32 @@ func TestContinueLadder_ExternalRequestTier_RepeatsAfterTheNodeReturns(t *testin
 			assert.False(t, e.doc.Escalated, "the attempt cap must count the new request")
 		})
 	}
+}
+
+// TestContinueLadder_EndedLadder_DeletedExternalRequestRepeatsItsTier shows that deleting a failed
+// ExternalRemediationRequest gives the node back to NVSentinel after the ladder ended: the fault gets a new request.
+func TestContinueLadder_EndedLadder_DeletedExternalRequestRepeatsItsTier(t *testing.T) {
+	const crName = "tier-2-cr"
+
+	r := NewFaultRemediationReconciler(nil, nil, nil, ReconcilerConfig{RemediationClient: &MockK8sClient{
+		configOverride: &config.TomlConfig{
+			Escalation:         config.Escalation{Enabled: true},
+			RemediationActions: externalLadderActions,
+		},
+		mockStatusChecker: &mockStatusChecker{stateByCR: map[string]crstatus.CRState{crName: crstatus.CRStateNotFound}},
+	}}, false)
+
+	e := externalLadderEvent(time.Now(), nil)
+	current := annotation.EscalationState{Ladder: []string{"RESTART_VM", "EXTERNAL"}, Tier: 2,
+		Requests: []string{"tier-1-cr", crName}, Ended: true}
+
+	_, err, done := r.continueLadder(context.Background(), e, "fault", current)
+	require.NoError(t, err)
+	assert.False(t, done, "the event must go on to create the new request")
+	assert.Equal(t, "EXTERNAL", e.doc.Action)
+	require.NotNil(t, e.doc.Escalation)
+	assert.Equal(t, 2, e.doc.Escalation.Tier)
+	assert.Equal(t, crName, e.doc.Escalation.Follows)
 }
 
 // TestReturnedByExternalSystem_OnlyASucceededOrDeletedRequest shows which tiers return the node to NVSentinel. A
@@ -137,7 +169,9 @@ var externalLadderActions = map[string]config.MaintenanceResource{
 	"EXTERNAL":   {EquivalenceGroup: "restart", ApiGroup: managed.ExtRRApiGroup, Kind: managed.ExtRRKind},
 }
 
-func externalLadderEvent(storedAt time.Time) ladderEvent {
+// externalLadderEvent returns an event of the fault, stored at storedAt. The status updates of the event are appended
+// to statuses when it is not nil.
+func externalLadderEvent(storedAt time.Time, statuses *[]datastore.HealthEventStatus) ladderEvent {
 	return ladderEvent{
 		doc: &events.HealthEventDoc{HealthEventWithStatus: model.HealthEventWithStatus{
 			CreatedAt:   storedAt,
@@ -149,7 +183,13 @@ func externalLadderEvent(storedAt time.Time) ladderEvent {
 		},
 		watcher: NewMockChangeStreamWatcher(),
 		store: &MockHealthEventStore{
-			UpdateHealthEventStatusFn: func(context.Context, string, datastore.HealthEventStatus) error { return nil },
+			UpdateHealthEventStatusFn: func(_ context.Context, _ string, status datastore.HealthEventStatus) error {
+				if statuses != nil {
+					*statuses = append(*statuses, status)
+				}
+
+				return nil
+			},
 		},
 	}
 }

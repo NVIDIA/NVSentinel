@@ -85,7 +85,8 @@ type EscalationState struct {
 	Group string `json:"group,omitempty"`
 
 	// Ended is true when the ladder ended: its last tier failed, or it reached CONTACT_SUPPORT. The fault then stays
-	// remediation-failed until a healthy event clears it.
+	// remediation-failed until a healthy event clears it, or until a deleted ExternalRemediationRequest starts its tier
+	// again.
 	Ended bool `json:"ended,omitempty"`
 
 	// Pending is the CR of the next request of the ladder, recorded before the CR is created. Until the record of
@@ -123,6 +124,8 @@ func (s EscalationState) WithRequest(ladder []string, request EscalationRequest)
 	s.Requests[request.Tier-1] = request.Request
 	s.Group = request.Group
 	s.Pending = nil
+	// A new request means that the ladder runs again, for example after a failed external request was deleted.
+	s.Ended = false
 
 	return s
 }
