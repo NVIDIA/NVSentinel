@@ -230,7 +230,7 @@ func (c *PostgreSQLClient) buildWhereClause(filter any) (string, []any, error) {
 		// Example: {"nodeName": "node-1"} → document->>'nodeName' = $1
 		// Example: {"healthevent.nodename": "node-1"} → document->'healthevent'->>'nodename' = $1
 		jsonPath := c.buildJSONPath(key)
-		conditions = append(conditions, fmt.Sprintf("%s = $%d", jsonPath, paramCount))
+		conditions = append(conditions, equalityCondition(key, jsonPath, value, paramCount))
 		args = append(args, value)
 		paramCount++
 	}
@@ -238,6 +238,18 @@ func (c *PostgreSQLClient) buildWhereClause(filter any) (string, []any, error) {
 	whereClause := strings.Join(conditions, " AND ")
 
 	return whereClause, args, nil
+}
+
+// equalityCondition compares a JSONB field with a value. The document is written with encoding/json, and
+// the bools of the health event carry omitempty, so a false isFatal or isHealthy is missing from it, where
+// MongoDB stores false. A missing bool of the health event reads as false here, as it does in the CEL
+// history filters of health-events-analyzer.
+func equalityCondition(key, jsonPath string, value any, param int) string {
+	if b, ok := value.(bool); ok && !b && strings.HasPrefix(key, "healthevent.") {
+		return fmt.Sprintf("COALESCE(%s, 'false') = $%d", jsonPath, param)
+	}
+
+	return fmt.Sprintf("%s = $%d", jsonPath, param)
 }
 
 // buildFieldComparison builds a comparison condition for a field with operators
