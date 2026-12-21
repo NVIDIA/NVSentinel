@@ -60,6 +60,7 @@ data:
 
     [escalation]
     enabled = {{ .Values.escalation.enabled }}
+    maxConcurrentNodes = {{ .Values.escalation.maxConcurrentNodes | int }}
 
     {{- $ruleSets := .Values.ruleSets }}
     {{- if and (hasKey .Values "ruleSets") (not (and (kindIs "slice" $ruleSets) (eq (len $ruleSets) 0))) }}

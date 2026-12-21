@@ -41,6 +41,9 @@ const (
 	EscalationHeldLastTier = "last_tier"
 	// EscalationHeldHandoff is a fault whose tier handed the node to the operator.
 	EscalationHeldHandoff = "handoff"
+	// EscalationHeldFleetLimit is a next tier that would add a node past escalation.maxConcurrentNodes. The fault
+	// repeats its tier.
+	EscalationHeldFleetLimit = "fleet_limit"
 )
 
 var (

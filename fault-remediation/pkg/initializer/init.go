@@ -22,11 +22,13 @@ import (
 	"time"
 
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/metadata"
 	"k8s.io/client-go/rest"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/ruleset"
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/config"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/fleetlimit"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/metrics"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/reconciler"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/remediation"
@@ -51,6 +53,9 @@ type Components struct {
 	// NodeStore is the NodeStore of fault-remediation in Kubernetes mode (ADR-067), and nil with a database. main.go
 	// runs the NodeStore loop when it is set.
 	NodeStore datastore.NodeStore
+	// FleetLimit counts the nodes with a fault past the first tier of its escalation ladder. It is set only when
+	// escalation is enabled with a database, and main.go runs it.
+	FleetLimit *fleetlimit.Limiter
 }
 
 func InitializeAll(
@@ -129,12 +134,39 @@ func InitializeAll(
 		RuleSets:           ruleSets,
 	}
 
+	limiter, fleetLimit, err := newFleetLimit(params.Config, tomlConfig)
+	if err != nil {
+		return nil, err
+	}
+
+	reconcilerCfg.FleetLimit = fleetLimit
+
 	slog.Info("Initialization completed successfully")
 
 	return &Components{
 		FaultRemediationReconciler: reconciler.NewFaultRemediationReconciler(
 			ds, watcherInstance, healthEventStore, reconcilerCfg, params.DryRun),
+		FleetLimit: limiter,
 	}, nil
+}
+
+// newFleetLimit returns the limiter of escalation.maxConcurrentNodes, twice: as the limiter that main.go runs and as
+// the fleet limit of the reconciler. Both are nil when escalation is disabled.
+func newFleetLimit(restConfig *rest.Config,
+	tomlConfig *config.TomlConfig) (*fleetlimit.Limiter, reconciler.FleetLimit, error) {
+	if !tomlConfig.Escalation.Enabled {
+		return nil, nil, nil
+	}
+
+	metadataClient, err := metadata.NewForConfig(restConfig)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to create the metadata client of the fleet limit: %w", err)
+	}
+
+	limiter := fleetlimit.New(metadataClient, tomlConfig.Escalation.MaxConcurrentNodes,
+		reconciler.CountsAgainstFleetLimit(tomlConfig.RemediationActions))
+
+	return limiter, limiter, nil
 }
 
 // initializeNodeStore builds the components of Kubernetes mode (ADR-067). This mode keeps no resume token, so it reads

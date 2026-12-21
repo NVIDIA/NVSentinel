@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/metadata"
 	"k8s.io/client-go/util/retry"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -37,6 +38,7 @@ import (
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/config"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/crstatus"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/escalation"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/fleetlimit"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/remediation"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
@@ -55,6 +57,9 @@ var testLadder = []string{"RESTART_VM", "RESTART_BM"}
 // ladderFault is the fault of the events of these tests.
 var ladderFault = &protos.HealthEvent{Agent: ladderAgent, ComponentClass: ladderClass, CheckName: ladderCheck}
 
+// testFleetLimit is a fleet limit that no test reaches, except the tests of the limit.
+const testFleetLimit = 1000
+
 func newEscalationReconciler(t *testing.T, enabled bool, maxAttempts int) *FaultRemediationReconciler {
 	t.Helper()
 
@@ -66,13 +71,35 @@ func newEscalationReconcilerWith(t *testing.T, c ctrlclient.Client, enabled bool
 	maxAttempts int) *FaultRemediationReconciler {
 	t.Helper()
 
-	remediationClient, err := remediation.NewRemediationClient(c, false, config.TomlConfig{
+	return newLimitedEscalationReconciler(t, c, enabled, maxAttempts, testFleetLimit)
+}
+
+// newLimitedEscalationReconciler is newEscalationReconcilerWith with a fleet limit of maxNodes, which watches the
+// nodes of envtest until the test ends.
+func newLimitedEscalationReconciler(t *testing.T, c ctrlclient.Client, enabled bool,
+	maxAttempts, maxNodes int) *FaultRemediationReconciler {
+	t.Helper()
+
+	tomlConfig := config.TomlConfig{
 		Template:               config.Template{MountPath: "./templates"},
 		RemediationActions:     restartRemediationActions,
 		MaxRemediationAttempts: maxAttempts,
-		Escalation:             config.Escalation{Enabled: enabled},
-	})
+		Escalation:             config.Escalation{Enabled: enabled, MaxConcurrentNodes: maxNodes},
+	}
+
+	remediationClient, err := remediation.NewRemediationClient(c, false, tomlConfig)
 	require.NoError(t, err)
+
+	metadataClient, err := metadata.NewForConfig(testRestConfig)
+	require.NoError(t, err)
+
+	limiter := fleetlimit.New(metadataClient, maxNodes, CountsAgainstFleetLimit(tomlConfig.RemediationActions))
+	limiterCtx, stopLimiter := context.WithCancel(testContext)
+	t.Cleanup(stopLimiter)
+
+	go func() { _ = limiter.Run(limiterCtx) }()
+
+	require.Eventually(t, limiter.HasSynced, 10*time.Second, 20*time.Millisecond, "the fleet limit must read the nodes")
 
 	store := &MockHealthEventStore{}
 	store.UpdateHealthEventStatusFn = func(context.Context, string, datastore.HealthEventStatus) error {
@@ -85,6 +112,7 @@ func newEscalationReconcilerWith(t *testing.T, c ctrlclient.Client, enabled bool
 		NodeReader:        ctrlRuntimeAPIReader,
 		UpdateMaxRetries:  3,
 		UpdateRetryDelay:  100 * time.Millisecond,
+		FleetLimit:        limiter,
 	}, false)
 }
 
@@ -666,4 +694,59 @@ func TestEscalation_FaultNoLongerQuarantined_DoesNotEndTheLadder(t *testing.T) {
 	current, ok := escalationState(ctx, t, r, nodeName)
 	require.True(t, ok)
 	assert.False(t, current.Ended, "the ladder must not end")
+}
+
+// TestEscalation_FleetLimit_HoldsANewNodeUntilAPlaceIsFree shows that a fault on a node past the limit repeats its
+// tier, and that it moves to the next tier once the ladder of the counted node ended.
+func TestEscalation_FleetLimit_HoldsANewNodeUntilAPlaceIsFree(t *testing.T) {
+	ctx, cancel := context.WithTimeout(testContext, 60*time.Second)
+	defer cancel()
+
+	r := newLimitedEscalationReconciler(t, ctrlRuntimeClient, true, 0, 1)
+	limiter, ok := r.Config.FleetLimit.(*fleetlimit.Limiter)
+	require.True(t, ok)
+
+	first, second := "test-node-fleet-limit-a", "test-node-fleet-limit-b"
+	prepareLadderNode(ctx, t, r, first)
+	prepareLadderNode(ctx, t, r, second)
+
+	failFirstTier := func(nodeName, eventID string) {
+		t.Helper()
+
+		reconcileFaultEvent(ctx, t, r, nodeName, eventID+"-1", testLadder, time.Now(), false)
+
+		current, ok := escalationState(ctx, t, r, nodeName)
+		require.True(t, ok)
+		setTierCRStatus(ctx, t, r, current.Request(), "Failed")
+	}
+
+	failFirstTier(first, "fleet-a")
+	reconcileFaultEvent(ctx, t, r, first, "fleet-a-2", testLadder, time.Now(), false)
+
+	current, _ := escalationState(ctx, t, r, first)
+	require.Equal(t, 2, current.Tier, "the first node is under the limit")
+
+	failFirstTier(second, "fleet-b")
+	reconcileFaultEvent(ctx, t, r, second, "fleet-b-2", testLadder, time.Now(), false)
+
+	held, _ := escalationState(ctx, t, r, second)
+	assert.Equal(t, 1, held.Tier, "the second node is past the limit, so its fault must stay on its tier")
+	assert.Equal(t, "RESTART_VM", restartAction(ctx, t, r, second), "the fault must repeat its current tier")
+	assert.Len(t, rebootNodesOf(ctx, t, second), 2)
+
+	// The last tier of the first node fails, so its ladder ends and its place is free.
+	setTierCRStatus(ctx, t, r, current.Request(), "Failed")
+	reconcileFaultEvent(ctx, t, r, first, "fleet-a-3", testLadder, time.Now(), false)
+
+	require.Eventually(t, func() bool {
+		admitted, err := limiter.Admit(second)
+
+		return err == nil && admitted
+	}, 10*time.Second, 50*time.Millisecond, "the ended ladder must free its place")
+
+	setTierCRStatus(ctx, t, r, held.Request(), "Failed")
+	reconcileFaultEvent(ctx, t, r, second, "fleet-b-3", testLadder, time.Now(), false)
+
+	current, _ = escalationState(ctx, t, r, second)
+	assert.Equal(t, 2, current.Tier, "the second node must move to its next tier once a place is free")
 }

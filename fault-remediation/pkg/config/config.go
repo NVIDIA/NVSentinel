@@ -114,6 +114,20 @@ type Escalation struct {
 	// Enabled moves a fault to the next tier of its ladder when a tier fails or the fault comes back. When it is
 	// false, fault-remediation runs only the first tier of a ladder.
 	Enabled bool `toml:"enabled"`
+
+	// MaxConcurrentNodes is the number of nodes that can have a fault past the first tier of its ladder at the same
+	// time. A fault whose next tier would add a node past the limit repeats its current tier. It must be at least 1
+	// when escalation is enabled.
+	MaxConcurrentNodes int `toml:"maxConcurrentNodes"`
+}
+
+func (e Escalation) validate() error {
+	if e.Enabled && e.MaxConcurrentNodes < 1 {
+		return fmt.Errorf("escalation.maxConcurrentNodes must be at least 1 when escalation is enabled (got %d)",
+			e.MaxConcurrentNodes)
+	}
+
+	return nil
 }
 
 // ErrPartialRemediationEntityTypesMissing means the configuration has no partialRemediationEntityTypes key.
@@ -138,6 +152,10 @@ func (c *TomlConfig) Validate() error {
 	if c.MaxRemediationAttempts < 0 {
 		return fmt.Errorf("maxRemediationAttempts must be non-negative (got %d); use 0 to disable the cap",
 			c.MaxRemediationAttempts)
+	}
+
+	if err := c.Escalation.validate(); err != nil {
+		return err
 	}
 
 	if err := c.validateTemplate(); err != nil {
