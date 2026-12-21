@@ -337,6 +337,12 @@ func TestEscalationState_RecordsEachTierAndClears(t *testing.T) {
 	// Ending the session of the groups keeps the escalation, so the annotation must stay.
 	require.NoError(t, m.RemoveGroupsFromState(ctx, nodeName, []string{"reset", "restart"}))
 
+	state, _, err = m.GetRemediationState(ctx, nodeName)
+	require.NoError(t, err)
+	require.Contains(t, state.Escalations, "fault")
+	assert.Equal(t, 2, state.Escalations["fault"].Tier)
+	assert.Equal(t, ladder, state.Escalations["fault"].Ladder)
+
 	require.NoError(t, m.RecordEscalationTier(ctx, nodeName, EscalationTier{Key: "fault", Ladder: ladder, Tier: 3}, "", ""))
 
 	state, _, err = m.GetRemediationState(ctx, nodeName)
