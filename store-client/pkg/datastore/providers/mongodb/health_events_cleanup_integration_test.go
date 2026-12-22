@@ -49,15 +49,15 @@ func (d *hookedDeleter) DeleteManyDocuments(ctx context.Context, filter any) (in
 	return d.DocumentDeleter.DeleteManyDocuments(ctx, filter)
 }
 
-// newCleanupClient returns the client that the adapter gives the cleaner in production, and its
+// newIntegrationClient returns the client that the adapter gives the store in production, and its
 // collection for the test's own reads and writes. NVSENTINEL_TEST_MONGODB_URI must point to a
 // disposable MongoDB. The test uses its own database and drops it.
-func newCleanupClient(t *testing.T) (*client.MongoDBClient, *mongo.Collection) {
+func newIntegrationClient(t *testing.T) (*client.MongoDBClient, *mongo.Collection) {
 	t.Helper()
 
 	uri := os.Getenv("NVSENTINEL_TEST_MONGODB_URI")
 	if uri == "" {
-		t.Skip("set NVSENTINEL_TEST_MONGODB_URI to run the MongoDB health events cleanup test")
+		t.Skip("set NVSENTINEL_TEST_MONGODB_URI to run the MongoDB integration tests")
 	}
 
 	mongoClient, err := mongo.Connect(options.Client().ApplyURI(uri))
@@ -95,7 +95,7 @@ func newCleanupClient(t *testing.T) (*client.MongoDBClient, *mongo.Collection) {
 
 // The adapter starts the cleaner with the same call.
 func TestHealthEventsCleaner_Integration_StartedCleanerDeletesExpiredEvents(t *testing.T) {
-	db, collection := newCleanupClient(t)
+	db, collection := newIntegrationClient(t)
 	ctx := t.Context()
 
 	_, err := collection.InsertMany(ctx, []any{
@@ -119,7 +119,7 @@ func TestHealthEventsCleaner_Integration_StartedCleanerDeletesExpiredEvents(t *t
 }
 
 func TestHealthEventsCleaner_Integration_KeepsDrainsInProgressAndOpenQuarantines(t *testing.T) {
-	db, collection := newCleanupClient(t)
+	db, collection := newIntegrationClient(t)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 
@@ -240,7 +240,7 @@ func TestHealthEventsCleaner_Integration_KeepsDrainsInProgressAndOpenQuarantines
 }
 
 func TestHealthEventsCleaner_Integration_StateChangesKeepTheEventAndItsEnd(t *testing.T) {
-	db, collection := newCleanupClient(t)
+	db, collection := newIntegrationClient(t)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 
@@ -284,7 +284,7 @@ func TestHealthEventsCleaner_Integration_StateChangesKeepTheEventAndItsEnd(t *te
 }
 
 func TestHealthEventsCleaner_Integration_PagesPastProtectedEventsWithEqualTimestamps(t *testing.T) {
-	db, collection := newCleanupClient(t)
+	db, collection := newIntegrationClient(t)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 
