@@ -334,7 +334,12 @@ func checkNodeHealthIntents(intents []nodeHealthIntent, outgoing, stored *pb.Hea
 		return stored, nil
 	}
 
-	return &pb.HealthEvents{Version: stored.Version, Events: append(filtered, stored.Events[start:]...)}, nil
+	remaining := append(filtered, stored.Events[start:]...)
+	if len(remaining) == 0 {
+		return nil, nil
+	}
+
+	return &pb.HealthEvents{Version: stored.Version, Events: remaining}, nil
 }
 
 // transform returns a separate batch for the NodeHealth connector when the
@@ -378,7 +383,7 @@ func (p *PlatformConnectorServer) dispatch(ctx context.Context, he, beforeDedup 
 		return processBatch(ctx, p.Connector, he)
 	}
 
-	if len(beforeDedup.GetEvents()) == 0 {
+	if beforeDedup == nil {
 		p.Limits.ReleaseQueue(p.BeforeDedup)
 
 		return processBatch(ctx, p.Connector, he)
