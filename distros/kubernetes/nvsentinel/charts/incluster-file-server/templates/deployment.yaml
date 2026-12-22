@@ -33,6 +33,9 @@ spec:
       labels:
         {{- include "incluster-file-server.selectorLabels" . | nindent 8 }}
     spec:
+      serviceAccountName: {{ include "incluster-file-server.fullname" . }}
+      # The file server and its sidecars do not call the Kubernetes API.
+      automountServiceAccountToken: false
 {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
 {{ toYaml . | nindent 8 }}
