@@ -412,10 +412,11 @@ done
 kubectl -n nvsentinel get pvc datadir-mongodb-0 datadir-mongodb-1 datadir-mongodb-2 \
   -o custom-columns=NAME:.metadata.name,REQUEST:.spec.resources.requests.storage,CAPACITY:.status.capacity.storage
 
-# Step 3: If Argo CD syncs nvsentinel automatically, turn off automated sync. With self-heal, Argo CD can
-# create the StatefulSet again from the old values, and the next sync fails with the same volumeClaimTemplates
-# error. If a parent application manages this Application, turn off automated sync on the parent as well
-argocd app set <application> --sync-policy none
+# Step 3: If Argo CD syncs nvsentinel automatically, turn off automated sync (or use the Argo CD UI).
+# With self-heal, Argo CD creates the StatefulSet again from the old values within seconds, and the next
+# sync fails with the same volumeClaimTemplates error. If a parent application manages this Application,
+# turn off automated sync on the parent as well, so that it does not turn it on again
+kubectl -n argocd patch application <application> --type merge -p '{"spec":{"syncPolicy":{"automated":null}}}'
 
 # Step 4: Set the same size in the Helm values: mongodb-store.mongodb.persistence.size: "32Gi".
 # The StatefulSet does not allow changes to its volume claim templates. Delete the StatefulSet
@@ -423,7 +424,8 @@ argocd app set <application> --sync-policy none
 kubectl -n nvsentinel delete statefulset mongodb --cascade=orphan
 
 # Step 5: Verify that every pod is ready. Then turn automated sync on again with your previous settings,
-# for example: argocd app set <application> --sync-policy automated --self-heal
+# for example: kubectl -n argocd patch application <application> --type merge \
+#   -p '{"spec":{"syncPolicy":{"automated":{"selfHeal":true}}}}'
 kubectl -n nvsentinel get statefulset mongodb
 
 # Step 6: Check that the filesystem of each member grew. The pods kept running, so a pod can still
@@ -438,14 +440,13 @@ kubectl -n nvsentinel exec mongodb-0 -c mongodb -- df -h /bitnami/mongodb
 The steps below use `mongosh`. The helper script in [Datastore Connection](datastore-connection.md) is not enough here. It connects only to `mongodb-0`, and its application certificate has `readWrite` access only to the NVSentinel database, so `rs.status()` and the oplog checks fail with `Unauthorized`. Instead, run `mongosh` inside a member that is running, as a user that can read the replica set status:
 
 ```bash
-# Bitnami: the root user. The password stays inside the pod. Use any member that is running
+# Bitnami: the root user. The chart creates no read-only user that can read the replica set status
+# (the metrics exporter also uses root). The password stays inside the pod. Use any member that is running
 kubectl -n nvsentinel exec -it mongodb-1 -c mongodb -- bash -c 'mongosh "mongodb://localhost:27017/admin?directConnection=true" --tls --tlsCAFile /certs/mongodb-ca-cert --tlsCertificateKeyFile /certs/mongodb.pem --tlsAllowInvalidHostnames -u "$MONGODB_ROOT_USER" -p "$MONGODB_ROOT_PASSWORD" --authenticationDatabase admin'
 
-# Percona Operator: the read-only clusterMonitor user that the operator creates.
-# Print its password first, because mongosh asks for it. Use any member that is running
-kubectl -n nvsentinel get secret internal-mongodb-users -o jsonpath='{.data.MONGODB_CLUSTER_MONITOR_PASSWORD}' | base64 -d; echo
-MONITOR_USER=$(kubectl -n nvsentinel get secret internal-mongodb-users -o jsonpath='{.data.MONGODB_CLUSTER_MONITOR_USER}' | base64 -d)
-kubectl -n nvsentinel exec -it mongodb-rs0-1 -c mongod -- bash -c 'cat /etc/mongodb-ssl/tls.crt /etc/mongodb-ssl/tls.key > /tmp/client.pem && mongosh "mongodb://localhost:27017/admin?directConnection=true" --tls --tlsCAFile /etc/mongodb-ssl/ca.crt --tlsCertificateKeyFile /tmp/client.pem --tlsAllowInvalidHostnames -u "$1" --authenticationDatabase admin' _ "$MONITOR_USER"
+# Percona Operator: the read-only clusterMonitor user that the operator creates. The operator mounts its
+# credentials in the pod, so they stay inside the pod. Use any member that is running
+kubectl -n nvsentinel exec -it mongodb-rs0-1 -c mongod -- bash -c 'cat /etc/mongodb-ssl/tls.crt /etc/mongodb-ssl/tls.key > /tmp/client.pem && mongosh "mongodb://localhost:27017/admin?directConnection=true" --tls --tlsCAFile /etc/mongodb-ssl/ca.crt --tlsCertificateKeyFile /tmp/client.pem --tlsAllowInvalidHostnames -u "$(cat /etc/users-secret/MONGODB_CLUSTER_MONITOR_USER)" -p "$(cat /etc/users-secret/MONGODB_CLUSTER_MONITOR_PASSWORD)" --authenticationDatabase admin'
 ```
 
 The server certificate is issued for the DNS name of the pod, not for `localhost`, so `--tlsAllowInvalidHostnames` is needed. The certificate is still checked against the CA. Both users can run every `mongosh` check in this section. The Bitnami root user can also change data, so use it only to read.
@@ -454,7 +455,7 @@ The server certificate is issued for the DNS name of the pod, not for `localhost
 
 Restart the MongoDB pods one at a time, in the same order as in [Issue 4](#issue-4-open-file-limit-too-low), so that the replica set keeps a majority:
 
-1. First restart the pods that are crashing, one at a time, lowest number first. With the OrderedReady policy (the Bitnami default), the StatefulSet does not create a pod again while a pod with a lower number is not ready. If you delete a healthy `mongodb-2` while `mongodb-0` is still crashing, `mongodb-2` does not come back, and the replica set can lose its majority.
+1. First restart the pods that are crashing, one at a time, lowest number first. Both Bitnami and the Percona Operator use the OrderedReady policy, so the StatefulSet does not create a pod again while a pod with a lower number is not ready. If you delete a healthy `mongodb-2` while `mongodb-0` is still crashing, `mongodb-2` does not come back, and the replica set can lose its primary.
 2. Before you restart a healthy pod, check in `mongosh` that one member is `PRIMARY` and the other members are `SECONDARY`. A pod that shows `Ready` can still be rejoining the replica set.
 3. Then restart the healthy pods, one at a time, highest number first.
 
@@ -473,14 +474,14 @@ kubectl -n nvsentinel wait --for=condition=Ready pod/mongodb-2 --timeout=10m
 
 After the volumes grow, the crashed members restart, rejoin the replica set and elect a primary. No manual step is usually needed. Check that every MongoDB pod is `Running` and ready, and that the Percona resource shows `ready` or the Bitnami StatefulSet shows `3/3`.
 
-A member can be in `RECOVERING` while it starts, finishes a rollback or catches up, so do not resync it at once. A resync is only for a member that cannot catch up from the oplog. The lag alone does not show this: it can stay flat while the member applies writes as fast as the primary receives them. Run `rs.status()` and `rs.printSecondaryReplicationInfo()` in `mongosh` (refer to "Connecting to a running member" above), and search the log of the member:
+A member can be in `RECOVERING` while it starts, finishes a rollback or catches up, so do not resync it at once. A resync is only for a member that cannot catch up from the oplog. The lag alone does not show this: it can stay flat while the member applies writes as fast as the primary receives them, and for a member that cannot sync it can show a meaningless value, such as a negative number. Run `rs.status()` and `rs.printSecondaryReplicationInfo()` in `mongosh` (refer to "Connecting to a running member" above), and search the log of the member:
 
 ```bash
 kubectl -n nvsentinel logs mongodb-rs0-2 -c mongod | grep -i "too stale"
 # For Bitnami: kubectl -n nvsentinel logs mongodb-2 -c mongodb | grep -i "too stale"
 ```
 
-Resync a member only when its log shows that it cannot sync from any member, for example `too stale to catch up`. A message about one sync source, such as `We are too stale to use candidate as a sync source`, is not enough, because the member can still sync from another member. If the evidence is not clear, keep the PVC and investigate further. Resync it only while the other members are healthy and one of them is the primary. A resync copies all data from the primary and leaves the replica set with less redundancy until it finishes. Delete its PVC and pod, so that it does an initial sync from the primary:
+Resync a member only when its log shows that it cannot sync from any member: `Too stale to catch up. Entering maintenance mode.` Such a member stays in `RECOVERING` and its pod is not ready. A message about one sync source, such as `We are too stale to use candidate as a sync source`, is not enough, because the member can still sync from another member. If the evidence is not clear, keep the PVC and investigate further. Resync it only while the other members are healthy and one of them is the primary. A resync copies all data from the primary and leaves the replica set with less redundancy until it finishes. Delete its PVC and pod, so that it does an initial sync from the primary:
 
 ```bash
 # Example for the Percona Operator member mongodb-rs0-2. For Bitnami, use mongodb-2 and its datadir PVC
