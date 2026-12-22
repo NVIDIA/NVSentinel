@@ -284,7 +284,7 @@ func TestReconcile_DeletedLegacyCR_GivesNoCoverageToStaleGroup(t *testing.T) {
 	g := newGPUResetReplay(ctx, t, "stale-group", 0, eventForB)
 	g.createLegacyCR(ctx, t, replayGPUB)
 	require.NoError(t, g.r.annotationManager.UpdateRemediationState(ctx, g.nodeName, "reset-"+replayGPUB, g.crName,
-		protos.RecommendedAction_COMPONENT_RESET.String()))
+		protos.RecommendedAction_COMPONENT_RESET.String(), nil))
 	g.deleteCR(ctx, t, g.crName)
 
 	_, err := g.reconcile(ctx, g.eventID)
