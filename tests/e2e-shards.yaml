@@ -63,7 +63,9 @@
 # remediations. The analyzer tests take nodes from the node pool, but other tests use the same nodes
 # without the pool. When the earlier analyzer tests run first, they take those nodes, as on main.
 # The tests in health_events_analyzer_test.go also run in the amd64 PostgreSQL job, which runs the
-# portable rules. Annotation recovery needs MongoDB, so its test is not in that job.
+# portable rules. Annotation recovery needs MongoDB, so its test is not in that job. In that job,
+# the fault remediation tests run first and remediate non-fatal health events on the pool nodes, so
+# TestMultipleRemediationsNotTriggered is not in that job.
 #
 # To balance the jobs, use the test durations in results/e2e-tests.json of each job.
 
@@ -225,7 +227,6 @@ amd64-postgresql:
   - TestHealthEventsAnalyzerProcessingStrategyRuleOverride
   - TestHealthEventsAnalyzerStoreOnlyStrategy
   - TestMultipleRemediationsCompleted
-  - TestMultipleRemediationsNotTriggered
   - TestRepeatedNICRules_RepeatedNonFatalSignals_TriggersExpectedEscalations
   - TestRepeatedXID31OnSameGPU
   - TestRepeatedXIDOnSameGPU
