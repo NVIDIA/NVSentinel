@@ -289,7 +289,7 @@ func TestStopCandidate_Records_KeepTheirDecision(t *testing.T) {
 			p := &nodePass{name: "unit-stop", v: v, node: &corev1.Node{}, held: unitHeld(reset)}
 			d := &decisions{next: copySection(v.Remediation)}
 
-			outcome, decided := r.stopCandidate(t.Context(), p, d, reset)
+			outcome, decided, _ := r.ruleSetCandidate(t.Context(), p, d, reset)
 			assert.Equal(t, tt.want, decided && outcome == outcomeStopped)
 			assert.Equal(t, tt.want, slices.Contains(d.next.Stopped, reset.Order), "a stop lists the fault in stopped")
 		})
