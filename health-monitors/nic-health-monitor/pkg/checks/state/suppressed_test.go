@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/health-monitors/nic-health-monitor/pkg/checks"
 	"github.com/nvidia/nvsentinel/health-monitors/nic-health-monitor/pkg/config"
@@ -379,8 +380,19 @@ func newLayerCheckWithTopology(
 ) (checks.TransactionalCheck, *fakeClock) {
 	t.Helper()
 
+	meta := &model.GPUMetadata{GPUs: []model.GPUInfo{{PCIAddress: "0000:0f:00.0"}}, NICTopology: topo}
+
+	return newLayerCheckWithMetadata(t, layer, node, meta, reportAfter, mgr, start, bootIDChanged)
+}
+
+func newLayerCheckWithMetadata(
+	t *testing.T, layer string, node *stubNode, meta *model.GPUMetadata, reportAfter time.Duration,
+	mgr *statefile.Manager, start time.Time, bootIDChanged bool,
+) (checks.TransactionalCheck, *fakeClock) {
+	t.Helper()
+
 	reader := node.reader()
-	classifier := buildClassifier(t, reader, []string{"0000:0f:00.0"}, topo)
+	classifier := loadClassifier(t, reader, meta)
 	cfg := &config.Config{StateCheck: config.StateCheckConfig{ReportSuppressedAfter: reportAfter}}
 	clock := &fakeClock{now: start}
 
