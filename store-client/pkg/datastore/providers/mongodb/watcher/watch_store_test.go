@@ -770,7 +770,9 @@ func TestNewChangeStreamWatcher_ValidationErrors(t *testing.T) {
 func TestMarkProcessed_ContextCanceledDuringRetrySleep(t *testing.T) {
 	client, err := mongo.Connect(options.Client().ApplyURI("mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=50"))
 	require.NoError(t, err)
-	defer func() { _ = client.Disconnect(context.Background()) }()
+	defer func() {
+		require.NoError(t, client.Disconnect(context.Background()))
+	}()
 
 	token, err := bson.Marshal(bson.M{"_data": "test-token"})
 	require.NoError(t, err)
@@ -796,7 +798,9 @@ func TestMarkProcessed_ContextCanceledDuringRetrySleep(t *testing.T) {
 func TestConfirmConnectivityWithDBAndCollection_ContextCanceledDuringRetrySleep(t *testing.T) {
 	client, err := mongo.Connect(options.Client().ApplyURI("mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=50"))
 	require.NoError(t, err)
-	defer func() { _ = client.Disconnect(context.Background()) }()
+	defer func() {
+		require.NoError(t, client.Disconnect(context.Background()))
+	}()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
