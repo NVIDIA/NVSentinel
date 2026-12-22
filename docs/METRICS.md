@@ -135,6 +135,9 @@ In [Kubernetes mode](kubernetes-mode.md), fault-remediation does not emit `fault
 | `fault_remediation_unsupported_actions_total` | Counter | `action`, `node_name` | Total number of health events with unsupported remediation actions |
 | `fault_remediation_event_handling_duration_seconds` | Histogram | - | Histogram of event handling durations |
 | `fault_remediation_cr_generate_duration_seconds` | Histogram | - | Time from drain completion (or quarantine completion, if the drain timestamp is not available) to maintenance CR creation. Buckets: Prometheus DefBuckets |
+| `fault_remediation_escalation_tiers_dropped_total` | Counter | `action`, `reason` | Tiers of escalation ladders that fault-remediation cannot run. Reason values: `unsupported_action`, `other_device`, `after_handoff` |
+| `fault_remediation_escalation_tiers_started_total` | Counter | `action` | Tiers after the first tier of escalation ladders that fault-remediation started |
+| `fault_remediation_escalations_held_total` | Counter | `reason` | Health events of faults on an escalation ladder that did not start the next tier. Reason values: `narrow_drain` (the drain does not cover the next tier, so the current tier runs again), `last_tier` (the last tier failed), `handoff` (the ladder ended at `CONTACT_SUPPORT`) |
 | `fault_remediation_current_remediation_stopped_nodes` | Gauge | `node_name` | Nodes whose state label is `remediation-stopped`. The value is 1. The series is absent when the label has another value or when the node is deleted. fault-remediation watches only the nodes with this label, so a restart rebuilds the gauge. With leader election, only the leader reports it. In dry run, fault-remediation does not set the label, so a stop in dry run adds no series. A `remediation-stopped` label written outside dry run is still reported until it is removed |
 
 ### Log Collector Metrics
