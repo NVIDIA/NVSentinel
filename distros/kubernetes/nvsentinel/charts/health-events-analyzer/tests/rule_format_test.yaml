@@ -50,3 +50,23 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: health-events-analyzer.ruleFormat must be stage or portable, not "sql"
+  - it: rejects a RepeatedXidError rule in config on PostgreSQL
+    set:
+      global.datastore.provider: postgresql
+      config: |
+        [[rules]]
+        name = "RepeatedXidError"
+        evaluate_rule = true
+    asserts:
+      - failedTemplate:
+          errorMessage: health-events-analyzer.config has a rule named RepeatedXidError. On PostgreSQL, the analyzer runs portableConfig and ignores config. Move the thresholds of RepeatedXidError to the RepeatedXIDErrorOnSameGPU rule of portableConfig, and remove RepeatedXidError from config.
+  - it: accepts a RepeatedXidError rule in config on MongoDB
+    set:
+      config: |
+        [[rules]]
+        name = "RepeatedXidError"
+        evaluate_rule = true
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: name = "RepeatedXidError"

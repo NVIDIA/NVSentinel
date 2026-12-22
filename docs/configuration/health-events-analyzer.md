@@ -226,6 +226,8 @@ This table summarises each flag, the XID or event type that it covers, and the r
 | `enableRepeatedNICDriverErrorRule` | RepeatedNICDriverError | `CONTACT_SUPPORT` | Non-fatal NIC driver kernel-log pattern (for example, TX/RX timeout or NAPI lockup) three or more times on the same node within 1 hour |
 | `enableRepeatedNICDegradationRule` | RepeatedNICDegradation | `CONTACT_SUPPORT` | Non-fatal NIC counter degradation three or more times on the same NIC port within 1 hour |
 
+The XID rules that compare GPUs identify a GPU by its `GPU_UUID` entity. If syslog-health-monitor cannot find the UUID of the GPU, the XID health event has only a `PCI` entity. These rules do not count that health event.
+
 ## Rule Configuration
 
 ### Rule Structure
