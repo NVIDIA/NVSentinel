@@ -60,7 +60,8 @@ type defaultNICTopoCollector struct {
 // any time, so the device names are read before and after the run. If
 // they differ, Collect waits until two reads in a row agree and runs the
 // command again. If the names do not settle, it returns the last matrix
-// without PCI addresses.
+// without PCI addresses. Renames that are undone within one run leave the
+// two reads equal and are not detected.
 func (d *defaultNICTopoCollector) Collect(ctx context.Context) (*nic.TopoMatrix, error) {
 	var unsettled *nic.TopoMatrix
 
@@ -69,7 +70,7 @@ func (d *defaultNICTopoCollector) Collect(ctx context.Context) (*nic.TopoMatrix,
 
 		matrix, err := d.collectMatrix(ctx)
 		if err != nil {
-			if unsettled != nil {
+			if unsettled != nil && ctx.Err() == nil {
 				slog.Warn("nvidia-smi topo -m failed after RDMA devices were renamed, "+
 					"publishing the previous NIC topology without PCI addresses", "error", err)
 

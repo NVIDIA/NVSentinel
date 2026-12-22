@@ -546,6 +546,7 @@ func TestDefaultNICTopoCollectorCollect_PairsNICsWithPCIAddresses(t *testing.T) 
 		reads         []map[string]string // nil fails the read
 		readErr       error
 		sleepErr      error
+		cancelOnFail  bool // a failed run cancels the context first
 		wantNICs      []string
 		wantAddresses map[string]string
 		wantErr       error
@@ -598,6 +599,14 @@ func TestDefaultNICTopoCollectorCollect_PairsNICsWithPCIAddresses(t *testing.T) 
 			wantRuns: 2,
 		},
 		{
+			name:         "cancelled during the run after a rename",
+			outputs:      []string{temporaryOutput, ""},
+			reads:        []map[string]string{boot, temporary, final, final, final},
+			cancelOnFail: true,
+			wantErr:      context.Canceled,
+			wantRuns:     2,
+		},
+		{
 			name:     "nvidia-smi fails",
 			outputs:  []string{""},
 			reads:    []map[string]string{final},
@@ -623,14 +632,22 @@ func TestDefaultNICTopoCollectorCollect_PairsNICsWithPCIAddresses(t *testing.T) 
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
 			runs, reads := 0, 0
 			topo := &defaultNICTopoCollector{
-				runTopo: func(context.Context) (string, error) {
+				runTopo: func(ctx context.Context) (string, error) {
 					require.Less(t, runs, len(tt.outputs), "unexpected nvidia-smi run")
 					runs++
 
 					if out := tt.outputs[runs-1]; out != "" {
 						return out, nil
+					}
+
+					if tt.cancelOnFail {
+						cancel()
+						return "", ctx.Err()
 					}
 
 					return "", topoErr
@@ -655,7 +672,7 @@ func TestDefaultNICTopoCollectorCollect_PairsNICsWithPCIAddresses(t *testing.T) 
 				},
 			}
 
-			matrix, err := topo.Collect(context.Background())
+			matrix, err := topo.Collect(ctx)
 			assert.Equal(t, tt.wantRuns, runs)
 
 			if tt.wantErr != nil {
