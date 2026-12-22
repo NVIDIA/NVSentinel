@@ -31,6 +31,14 @@ type GPUMetadata struct {
 	// "PIX", "PXB", "PHB", "NODE", "SYS", or "NV<n>" for NVLink bonds.
 	NICTopology map[string][]string `json:"nic_topology,omitempty"`
 
+	// NICTopologyPCIAddresses maps each NICTopology key to the PCI address
+	// (e.g., "0000:9a:00.0") the device had when the matrix was collected.
+	// RDMA devices can be renamed after collection, so consumers find a
+	// device's row by its current PCI address. Absent when the addresses
+	// could not be read, or the names changed while the matrix was
+	// collected; consumers then use the NICTopology keys.
+	NICTopologyPCIAddresses map[string]string `json:"nic_topology_pci_addresses,omitempty"`
+
 	// UnidentifiedGPUs lists GPUs that NVML reports but whose identity (handle, UUID, PCI address or
 	// name) could not be read, so they are missing from GPUs. Each keeps the topology data that does
 	// not need the identity, so a consumer that classifies NICs, such as the NIC Health Monitor, still

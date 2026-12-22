@@ -65,6 +65,13 @@ type Classifier struct {
 	// device name. Each slice has one entry per GPU in `gpus[]` order.
 	topology map[string][]string
 
+	// topologyByPCI holds the rows of topology by the PCI address each
+	// device had when the matrix was collected, and recordedPCI the address
+	// recorded for each name. Both are empty when the file has no
+	// nic_topology_pci_addresses.
+	topologyByPCI map[string][]string
+	recordedPCI   map[string]string
+
 	// defaultRouteDevice is the IB device name (e.g., "mlx5_8") whose
 	// associated net interface carries the host's default IP route. If
 	// non-empty, classify() treats it as Management. Resolved once at
@@ -128,6 +135,7 @@ func LoadFromMetadata(metadataPath string, reader sysfs.Reader, procNetRoutePath
 
 	c.populateGPUNUMASet(meta.GPUs)
 	c.mergeUnidentifiedGPUs(meta.UnidentifiedGPUs)
+	c.indexTopologyByPCI(meta.NICTopologyPCIAddresses)
 
 	if len(c.gpuNUMASet) == 0 {
 		return nil, fmt.Errorf("gpu metadata at %s has no GPUs with valid NUMA nodes — "+
@@ -147,6 +155,7 @@ func LoadFromMetadata(metadataPath string, reader sysfs.Reader, procNetRoutePath
 		"gpu_count", len(meta.GPUs),
 		"gpu_numa_nodes", formatIntSet(c.gpuNUMASet),
 		"nic_topology_entries", len(c.topology),
+		"nic_topology_pci_entries", len(c.topologyByPCI),
 		"default_route_device", c.defaultRouteDevice,
 	)
 
@@ -215,6 +224,50 @@ func (c *Classifier) mergeUnidentifiedGPUs(gpus []model.UnidentifiedGPU) {
 	}
 
 	c.topology = merged
+}
+
+// indexTopologyByPCI indexes the topology rows by the PCI address recorded
+// for each name.
+func (c *Classifier) indexTopologyByPCI(addresses map[string]string) {
+	c.topologyByPCI = make(map[string][]string, len(addresses))
+	c.recordedPCI = make(map[string]string, len(addresses))
+
+	for name, addr := range addresses {
+		levels, ok := c.topology[name]
+		if !ok || addr == "" {
+			continue
+		}
+
+		c.topologyByPCI[addr] = levels
+		c.recordedPCI[name] = addr
+	}
+}
+
+// topologyLevels returns the row of a device. RDMA devices can be renamed
+// after the matrix was collected, so the row is found by the device's
+// current PCI address. The row recorded under the device's name is used
+// only when the file has no addresses, the address cannot be read, or the
+// file recorded no address for that name.
+func (c *Classifier) topologyLevels(device string) []string {
+	if len(c.topologyByPCI) == 0 {
+		return c.topology[device]
+	}
+
+	addr, err := c.reader.ReadPCIAddress(device)
+	if err != nil || addr == "" {
+		return c.topology[device]
+	}
+
+	if levels, ok := c.topologyByPCI[addr]; ok {
+		return levels
+	}
+
+	if _, ok := c.recordedPCI[device]; ok {
+		// The name belonged to another device when the matrix was collected.
+		return nil
+	}
+
+	return c.topology[device]
 }
 
 // populateGPUNUMASet reads each GPU's NUMA node from the metadata file
@@ -305,7 +358,7 @@ func (c *Classifier) classify(device string) Role {
 
 	numaOnGPUSocket := c.nicOnGPUNUMA(device)
 
-	levels := c.topology[device]
+	levels := c.topologyLevels(device)
 	hasCompute, hasStorage, allSYS := summarizeLevels(levels)
 
 	switch {
