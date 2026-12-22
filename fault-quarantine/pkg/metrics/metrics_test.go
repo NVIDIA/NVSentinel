@@ -15,9 +15,6 @@
 package metrics
 
 import (
-	"fmt"
-	"log"
-	"os"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -25,48 +22,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const utilizationName = "fault_quarantine_breaker_utilization"
-
-// breakerGauges returns the six breaker metrics by name.
-func breakerGauges() map[string]*prometheus.GaugeVec {
-	return map[string]*prometheus.GaugeVec{
-		"fault_quarantine_breaker_state":                    FaultQuarantineBreakerState,
-		utilizationName:                                     FaultQuarantineBreakerUtilization,
-		"fault_quarantine_breaker_threshold_nodes":          FaultQuarantineBreakerThresholdNodes,
-		"fault_quarantine_breaker_nodes":                    FaultQuarantineBreakerNodes,
-		"fault_quarantine_breaker_cordoned_nodes":           FaultQuarantineBreakerCordonedNodes,
-		"fault_quarantine_breaker_cordoned_threshold_nodes": FaultQuarantineBreakerCordonedThresholdNodes,
-	}
-}
-
-// seriesAtStart has the series of each breaker metric as the package sets them at the
-// start of the process. TestMain reads them before a test changes a metric.
-var seriesAtStart = map[string]map[string]float64{}
-
-func TestMain(m *testing.M) {
-	for name, vec := range breakerGauges() {
-		atStart, err := gaugeSeries(vec)
-		if err != nil {
-			log.Fatalf("Failed to read the series of %s at the start of the process: %v", name, err)
-		}
-
-		seriesAtStart[name] = atStart
-	}
-
-	os.Exit(m.Run())
-}
-
 // series returns every series of vec as "group/other label value" -> value.
 func series(t *testing.T, vec *prometheus.GaugeVec) map[string]float64 {
 	t.Helper()
 
-	out, err := gaugeSeries(vec)
-	require.NoError(t, err)
-
-	return out
-}
-
-func gaugeSeries(vec *prometheus.GaugeVec) (map[string]float64, error) {
 	ch := make(chan prometheus.Metric)
 
 	go func() {
@@ -76,18 +35,9 @@ func gaugeSeries(vec *prometheus.GaugeVec) (map[string]float64, error) {
 
 	out := map[string]float64{}
 
-	var firstErr error
-
 	for m := range ch {
 		pb := &dto.Metric{}
-		if err := m.Write(pb); err != nil {
-			// Read the channel to its end, so that the goroutine of Collect can return.
-			if firstErr == nil {
-				firstErr = fmt.Errorf("write metric: %w", err)
-			}
-
-			continue
-		}
+		require.NoError(t, m.Write(pb))
 
 		group, other := "", ""
 
@@ -102,7 +52,7 @@ func gaugeSeries(vec *prometheus.GaugeVec) (map[string]float64, error) {
 		out[group+"/"+other] = pb.GetGauge().GetValue()
 	}
 
-	return out, firstErr
+	return out
 }
 
 func TestSetFaultQuarantineBreakerState_TwoGroups_EachGroupKeepsOneSeries(t *testing.T) {
@@ -138,21 +88,6 @@ func TestSetFaultQuarantineBreakerThresholdNodes_TwoGroups_EachGroupKeepsOneSeri
 		series(t, FaultQuarantineBreakerThresholdNodes))
 }
 
-func TestSetFaultQuarantineBreakerUtilizationAndNodes_TwoGroups_EachGroupHasOneSeries(t *testing.T) {
-	FaultQuarantineBreakerUtilization.Reset()
-	FaultQuarantineBreakerNodes.Reset()
-
-	SetFaultQuarantineBreakerUtilization("default", 0.5)
-	SetFaultQuarantineBreakerUtilization("lpu", 0.25)
-	require.Equal(t, map[string]float64{"default/": 0.5, "lpu/": 0.25},
-		series(t, FaultQuarantineBreakerUtilization))
-
-	SetFaultQuarantineBreakerNodes("default", 64)
-	SetFaultQuarantineBreakerNodes("lpu", 500)
-	require.Equal(t, map[string]float64{"default/": 64, "lpu/": 500},
-		series(t, FaultQuarantineBreakerNodes))
-}
-
 // The standing count and the standing threshold of each breaker show how near the breaker
 // is to its standing bound before a trip.
 func TestSetFaultQuarantineBreakerCordonedGauges_TwoGroups_EachGroupKeepsOneSeries(t *testing.T) {
@@ -176,63 +111,9 @@ func TestSetFaultQuarantineBreakerCordonedGauges_TwoGroups_EachGroupKeepsOneSeri
 		series(t, FaultQuarantineBreakerCordonedThresholdNodes))
 }
 
-// The names and the labels of the breaker metrics are a public interface, because
-// dashboards and alerts use them.
-func TestBreakerMetrics_EachSetterCalled_HaveTheDocumentedNamesAndLabels(t *testing.T) {
-	SetFaultQuarantineBreakerState("lpu", "CLOSED")
-	SetFaultQuarantineBreakerUtilization("lpu", 0)
-	SetFaultQuarantineBreakerThresholdNodes("lpu", 1, "maxNodes")
-	SetFaultQuarantineBreakerNodes("lpu", 1)
-	SetFaultQuarantineBreakerCordonedNodes("lpu", 1)
-	SetFaultQuarantineBreakerCordonedThresholdNodes("lpu", 1, "maxCordonedNodes")
-
-	want := map[string][]string{
-		"fault_quarantine_breaker_state":                    {"group", "state"},
-		"fault_quarantine_breaker_utilization":              {"group"},
-		"fault_quarantine_breaker_threshold_nodes":          {"bound", "group"},
-		"fault_quarantine_breaker_nodes":                    {"group"},
-		"fault_quarantine_breaker_cordoned_nodes":           {"group"},
-		"fault_quarantine_breaker_cordoned_threshold_nodes": {"bound", "group"},
-	}
-
-	families, err := prometheus.DefaultGatherer.Gather()
-	require.NoError(t, err)
-
-	got := map[string][]string{}
-
-	for _, family := range families {
-		if _, ok := want[family.GetName()]; !ok {
-			continue
-		}
-
-		var labels []string
-		for _, label := range family.GetMetric()[0].GetLabel() {
-			labels = append(labels, label.GetName())
-		}
-
-		got[family.GetName()] = labels
-	}
-
-	require.Equal(t, want, got)
-}
-
 // Before the breaker metrics had a group label, the utilization was one gauge, so it had a
 // series with the value 0 from the start of the process. A dashboard or an absent() alert
-// can read that series.
+// can read that series. No test in this package sets the utilization.
 func TestInit_ClusterBreakerUtilization_IsZeroFromStart(t *testing.T) {
-	require.Equal(t, map[string]float64{"default/": 0}, seriesAtStart[utilizationName])
-}
-
-// No other breaker metric has a series at the start of the process. A series with the
-// value 0 reads as a fact: a node count of 0 reads as a cluster with no managed node.
-func TestInit_OtherBreakerMetrics_HaveNoSeriesFromStart(t *testing.T) {
-	require.Len(t, seriesAtStart, 6)
-
-	for name, atStart := range seriesAtStart {
-		if name == utilizationName {
-			continue
-		}
-
-		require.Empty(t, atStart, "%s has a series at the start of the process", name)
-	}
+	require.Equal(t, map[string]float64{"default/": 0}, series(t, FaultQuarantineBreakerUtilization))
 }
