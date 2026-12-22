@@ -30,7 +30,7 @@ nvhv-health-monitor:
     command: ["/health-validation"]
 ```
 
-Neither NVSentinel nor NVHV publishes an NVHV image. Build one from NVHV commit [`93e111e`](https://github.com/dsx-ai-factory/health-validation/commit/93e111e) or later, and push it to a registry that your nodes can pull from. The image must run `health-validation serve`. On top of the image that NVHV's own build produces (see NVHV's [integration guide](https://github.com/dsx-ai-factory/health-validation/blob/main/docs/integration.md)), add:
+Neither NVSentinel nor NVHV publishes an NVHV image. Build one from NVHV commit [`ca684b6`](https://github.com/dsx-ai-factory/health-validation/commit/ca684b6) or later, and push it to a registry that your nodes can pull from. The image must run `health-validation serve`. On top of the image that NVHV's own build produces (see NVHV's [integration guide](https://github.com/dsx-ai-factory/health-validation/blob/main/docs/integration.md)), add:
 
 - `journalctl` from systemd 236 or later, built on a base OS compatible with your nodes.
 - `curl` if you use the default [NVHV liveness probe](#nvhv-liveness-probe).
