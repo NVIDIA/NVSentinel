@@ -314,3 +314,42 @@ func TestPortableRule_InvalidRules_FailAtLoad(t *testing.T) {
 		})
 	}
 }
+
+// TestLoadTomlConfig_UnknownKey_FailsWithAPortableRule checks that a misspelt key fails the load when the
+// configuration has a portable rule. Without the check, fliter leaves the rule without a filter, so it counts every
+// health event in its window. A configuration of stage rules still loads.
+func TestLoadTomlConfig_UnknownKey_FailsWithAPortableRule(t *testing.T) {
+	const (
+		stage      = "[[rules]]\nname = \"stage\"\nevaluate_rule = true\nstage = ['{}']\n"
+		stageTypo  = "[[rules]]\nname = \"stage\"\nevaluate_rule = true\nstage = ['{}']\nstages = ['{}']\n"
+		portable   = "[[rules]]\nname = \"portable\"\nevaluate_rule = true\nmatch = \"count >= 2\"\n"
+		history    = "[rules.history]\nwindow = \"1h\"\naggregate = \"count\"\n"
+		filterTypo = "fliter = \"e.isFatal\"\n"
+	)
+
+	tests := []struct {
+		name, toml, wantErr string
+	}{
+		{"misspelt filter", portable + history + filterTypo, "rules.history.fliter"},
+		{"misspelt rule key", portable + "recommended_actoin = \"NONE\"\n" + history, "rules.recommended_actoin"},
+		{"a stage rule next to a portable rule", stageTypo + portable + history, "rules.stages"},
+		{"stage rules only", stageTypo, ""},
+		{"no unknown key", stage + portable + history, ""},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := config.LoadTomlConfig(writeTOML(t, tc.toml))
+
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+
+				return
+			}
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "unknown analyzer configuration keys")
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}

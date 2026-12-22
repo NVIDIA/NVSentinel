@@ -40,6 +40,8 @@ If the gate or `match` fails for an event, the rule does not match. The analyzer
 
 The analyzer checks each portable rule when it starts: the CEL syntax, the types, the field names, the filter language and the aggregate parameters. If a rule fails a check, the analyzer does not start, and the error names the rule.
 
+If the configuration has a portable rule, the analyzer also does not start when the configuration has an unknown key. For example, `fliter` in place of `filter` would otherwise leave the rule without a filter.
+
 ## History
 
 `[rules.history]` has these fields:

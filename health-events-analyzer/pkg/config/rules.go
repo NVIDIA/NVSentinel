@@ -133,8 +133,8 @@ func LoadTomlConfig(path string) (*TomlConfig, error) {
 		return nil, fmt.Errorf("failed to decode TOML config from %s: %w", path, err)
 	}
 
-	for _, key := range metadata.Undecoded() {
-		slog.Warn("Ignoring unknown analyzer configuration key", "key", key.String(), "path", path)
+	if err := checkUnknownKeys(cfg, metadata.Undecoded(), path); err != nil {
+		return nil, err
 	}
 
 	if err := cfg.Validate(); err != nil {
@@ -146,6 +146,41 @@ func LoadTomlConfig(path string) (*TomlConfig, error) {
 	}
 
 	return &cfg, nil
+}
+
+// checkUnknownKeys rejects unknown keys in a configuration with a portable rule. A misspelt key must not change a
+// portable rule: with fliter for filter, the rule would count every health event in its window. TOML does not say
+// which rule holds the key, so the whole configuration is checked. A configuration of stage rules only logs the
+// unknown keys.
+func checkUnknownKeys(cfg TomlConfig, keys []toml.Key, path string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+
+	portable := false
+
+	for _, rule := range cfg.Rules {
+		if rule.IsPortable() {
+			portable = true
+
+			break
+		}
+	}
+
+	names := make([]string, len(keys))
+	for i, key := range keys {
+		names[i] = key.String()
+	}
+
+	if portable {
+		return fmt.Errorf("unknown analyzer configuration keys in %s: %s", path, strings.Join(names, ", "))
+	}
+
+	for _, name := range names {
+		slog.Warn("Ignoring unknown analyzer configuration key", "key", name, "path", path)
+	}
+
+	return nil
 }
 
 func (c *TomlConfig) HasAnnotationRecovery() bool {
