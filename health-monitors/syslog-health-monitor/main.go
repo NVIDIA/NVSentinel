@@ -15,6 +15,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -594,6 +595,52 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// dialAttempt performs a single attempt to dial a gRPC target and wait until it is ready.
+func dialAttempt(
+	ctx context.Context,
+	target string,
+	attempt, maxRetries int,
+	perAttemptTimeout time.Duration,
+	opts ...grpc.DialOption,
+) (*grpc.ClientConn, error) {
+	// For unix:// ensure the socket path exists before dialing.
+	if socketPath, ok := strings.CutPrefix(target, "unix://"); ok {
+		if _, statErr := os.Stat(socketPath); statErr != nil {
+			slog.Warn("Platform connector socket file does not exist",
+				"attempt", attempt, "maxRetries", maxRetries, "error", statErr)
+
+			return nil, fmt.Errorf("platform connector socket file not found after retries: %w", statErr)
+		}
+	}
+
+	// Create client connection (non-blocking).
+	conn, err := grpc.NewClient(target, opts...)
+	if err != nil {
+		slog.Warn("Error creating gRPC client", "attempt", attempt, "maxRetries", maxRetries, "error", err)
+
+		return nil, fmt.Errorf("failed to create gRPC client after retries: %w", err)
+	}
+
+	// Actively connect and wait until Ready (or timeout/cancel).
+	if err := waitUntilReady(ctx, conn, perAttemptTimeout); err != nil {
+		_ = conn.Close()
+
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("gRPC dial canceled while waiting for ready: %w", ctx.Err())
+		}
+
+		slog.Warn("gRPC client not ready before timeout",
+			"attempt", attempt,
+			"maxRetries", maxRetries,
+			"error", err,
+		)
+
+		return nil, fmt.Errorf("gRPC client not ready after retries: %w", err)
+	}
+
+	return conn, nil
+}
+
 // dialWithRetry dials a gRPC target with bounded retries and per-attempt timeout.
 // It also verifies a unix domain socket path exists when scheme unix:// is used.
 func dialWithRetry(ctx context.Context, target string, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
@@ -609,69 +656,26 @@ func dialWithRetry(ctx context.Context, target string, opts ...grpc.DialOption) 
 			"target", target,
 		)
 
-		// For unix:// ensure the socket path exists before dialing.
-		if after, ok := strings.CutPrefix(target, "unix://"); ok {
-			socketPath := after
-			if _, statErr := os.Stat(socketPath); statErr != nil {
-				slog.Warn("Platform connector socket file does not exist",
-					"attempt", attempt, "maxRetries", maxRetries, "error", statErr)
+		conn, err := dialAttempt(ctx, target, attempt, maxRetries, perAttemptTimeout, opts...)
+		if err == nil {
+			slog.Info("Successfully connected to platform connector", "attempt", attempt)
 
-				if attempt < maxRetries {
-					if sleepErr := sleepWithContext(ctx, time.Duration(attempt)*time.Second); sleepErr != nil {
-						return nil, fmt.Errorf("platform connector socket wait canceled: %w", sleepErr)
-					}
-
-					continue
-				}
-
-				return nil, fmt.Errorf("platform connector socket file not found after retries: %w", statErr)
-			}
+			return conn, nil
 		}
 
-		// Create client connection (non-blocking).
-		conn, err := grpc.NewClient(target, opts...)
-		if err != nil {
-			slog.Warn("Error creating gRPC client", "attempt", attempt, "maxRetries", maxRetries, "error", err)
-
-			if attempt < maxRetries {
-				if sleepErr := sleepWithContext(ctx, time.Duration(attempt)*time.Second); sleepErr != nil {
-					return nil, fmt.Errorf("gRPC client dial retry canceled: %w", sleepErr)
-				}
-
-				continue
-			}
-
-			return nil, fmt.Errorf("failed to create gRPC client after retries: %w", err)
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			return nil, err
 		}
 
-		// Actively connect and wait until Ready (or timeout/cancel).
-		if err := waitUntilReady(ctx, conn, perAttemptTimeout); err != nil {
-			_ = conn.Close()
-
-			if ctx.Err() != nil {
-				return nil, fmt.Errorf("gRPC dial canceled while waiting for ready: %w", ctx.Err())
+		if attempt < maxRetries {
+			if sleepErr := sleepWithContext(ctx, time.Duration(attempt)*time.Second); sleepErr != nil {
+				return nil, fmt.Errorf("gRPC dial retry canceled: %w", sleepErr)
 			}
 
-			slog.Warn("gRPC client not ready before timeout",
-				"attempt", attempt,
-				"maxRetries", maxRetries,
-				"error", err,
-			)
-
-			if attempt < maxRetries {
-				if sleepErr := sleepWithContext(ctx, time.Duration(attempt)*time.Second); sleepErr != nil {
-					return nil, fmt.Errorf("gRPC client ready retry canceled: %w", sleepErr)
-				}
-
-				continue
-			}
-
-			return nil, fmt.Errorf("gRPC client not ready after retries: %w", err)
+			continue
 		}
 
-		slog.Info("Successfully connected to platform connector", "attempt", attempt)
-
-		return conn, nil
+		return nil, err
 	}
 
 	// Unreachable, but keeps compiler happy.
