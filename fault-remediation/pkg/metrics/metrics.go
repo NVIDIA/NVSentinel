@@ -26,12 +26,21 @@ import (
 const (
 	// labelNodeName is the node-name label shared by the metrics below.
 	labelNodeName = "node_name"
+	// labelAction is the action label shared by the metrics below.
+	labelAction = "action"
 
 	CRStatusCreated = "created"
 	CRStatusSkipped = "skipped"
 	CRStatusWaiting = "waiting"
 	// CRStatusStopped counts events that a stop rule set matched. They get no CR.
 	CRStatusStopped = "stopped"
+
+	// EscalationHeldNarrowDrain is a next tier that the drain of the fault does not cover. The fault repeats its tier.
+	EscalationHeldNarrowDrain = "narrow_drain"
+	// EscalationHeldLastTier is a fault whose last tier failed or came back. The node stays with the operator.
+	EscalationHeldLastTier = "last_tier"
+	// EscalationHeldHandoff is a fault whose tier handed the node to the operator.
+	EscalationHeldHandoff = "handoff"
 )
 
 var (
@@ -63,7 +72,7 @@ var (
 			Name: "fault_remediation_unsupported_actions_total",
 			Help: "Total number of health events with currently unsupported remediation actions.",
 		},
-		[]string{"action", labelNodeName},
+		[]string{labelAction, labelNodeName},
 	)
 
 	// CurrentRemediationStoppedNodes is 1 while a node's state label is remediation-stopped.
@@ -117,6 +126,32 @@ var (
 			Help: "Total number of errors encountered in log collector operations.",
 		},
 		[]string{"error_type", labelNodeName},
+	)
+
+	// EscalationTiersDropped counts the tiers of escalation ladders that fault-remediation cannot run, by action and
+	// reason.
+	EscalationTiersDropped = promauto.With(crmetrics.Registry).NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "fault_remediation_escalation_tiers_dropped_total",
+			Help: "Tiers of escalation ladders that fault-remediation dropped because it cannot run them.",
+		},
+		[]string{labelAction, "reason"},
+	)
+	// EscalationTiersStarted counts the tiers past the first that fault-remediation started, by action.
+	EscalationTiersStarted = promauto.With(crmetrics.Registry).NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "fault_remediation_escalation_tiers_started_total",
+			Help: "Tiers past the first of escalation ladders that fault-remediation started.",
+		},
+		[]string{labelAction},
+	)
+	// EscalationsHeld counts the faults that did not move to their next tier, by reason.
+	EscalationsHeld = promauto.With(crmetrics.Registry).NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "fault_remediation_escalations_held_total",
+			Help: "Faults on an escalation ladder that did not move to their next tier.",
+		},
+		[]string{"reason"},
 	)
 
 	// RuleSets counts the wins and the evaluation errors of each stop rule set.
