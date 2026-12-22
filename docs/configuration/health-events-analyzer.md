@@ -248,6 +248,8 @@ stage = [
 
 The full default ruleset, with all the definitions of the aggregation pipeline stages, is in the `values.yaml` file of the chart at `distros/kubernetes/nvsentinel/charts/health-events-analyzer/values.yaml`. When you write or review custom rules, refer to that file.
 
+A `stage` rule runs only on MongoDB. A portable rule runs on MongoDB and on PostgreSQL. Refer to [Health Events Analyzer Portable Rules](health-events-analyzer-portable-rules.md).
+
 ### Skip Rules That Cannot Match
 
 Each enabled rule sends one query to the datastore for each event. Most rules apply to only one XID or one check. For all other events the query cannot match, but the datastore still reads the events of the node to answer it.

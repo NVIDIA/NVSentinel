@@ -152,6 +152,8 @@ navigation:
         path: configuration/fault-remediation.md
       - page: Health Events Analyzer
         path: configuration/health-events-analyzer.md
+      - page: Health Events Analyzer Portable Rules
+        path: configuration/health-events-analyzer-portable-rules.md
       - page: Janitor
         path: configuration/janitor.md
       - page: Janitor Provider

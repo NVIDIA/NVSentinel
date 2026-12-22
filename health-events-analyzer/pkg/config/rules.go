@@ -53,8 +53,13 @@ type HealthEventsAnalyzerRule struct {
 	// stages only for events on which it is true, so it must be true for every event the stages
 	// can match. See commons/pkg/celevent for the fields it can read.
 	When string `toml:"when"`
+	// Match and History give a portable rule, which runs on every datastore (ADR-066). Match is a CEL expression
+	// over the trigger and the result of the aggregate that History runs. A rule has either Stage or Match.
+	Match   string         `toml:"match"`
+	History *HistoryConfig `toml:"history"`
 
-	when *celevent.Filter
+	when     *celevent.Filter
+	portable *portableRule
 }
 
 // Applies reports whether the rule's stages must run for event. A rule without a when
@@ -104,10 +109,14 @@ type TomlConfig struct {
 	Rules                          []HealthEventsAnalyzerRule `toml:"rules"`
 }
 
-// Compile compiles the when expression of every rule. LoadTomlConfig calls it, so a malformed
-// expression stops the analyzer at startup instead of failing on every event.
+// Compile compiles the when expression of every stage rule and every portable rule. LoadTomlConfig calls it, so
+// a malformed rule stops the analyzer at startup instead of failing on every event.
 func (c *TomlConfig) Compile() error {
 	for i := range c.Rules {
+		if err := c.Rules[i].compilePortable(); err != nil {
+			return fmt.Errorf("rule %q: %w", c.Rules[i].Name, err)
+		}
+
 		if err := c.Rules[i].compileWhen(); err != nil {
 			return fmt.Errorf("rule %q: %w", c.Rules[i].Name, err)
 		}

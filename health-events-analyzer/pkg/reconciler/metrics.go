@@ -90,12 +90,34 @@ var (
 		[]string{labelRuleName},
 	)
 
+	// ruleQueryDuration times the history query of a portable rule.
+	ruleQueryDuration = promauto.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name:    "health_event_analyzer_rule_query_duration_seconds",
+			Help:    "Histogram of the durations of the history queries of portable rules.",
+			Buckets: prometheus.DefBuckets,
+		},
+		[]string{labelRuleName, "datastore"},
+	)
+
 	// ruleSkippedTotal counts events for which a rule ran no query because its when
-	// expression was false.
+	// expression or the gate of its match was false.
 	ruleSkippedTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "health_event_analyzer_rule_skipped_total",
-			Help: "Total number of rule evaluations skipped because the rule's when expression was false.",
+			Help: "Total number of rule evaluations skipped because the rule's when expression, " +
+				"or the gate of its match, was false.",
+		},
+		[]string{labelRuleName},
+	)
+
+	// ruleMatchErrorsTotal counts failed evaluations of the match of a portable rule, or of its gate. The rule
+	// does not match the event.
+	ruleMatchErrorsTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "health_event_analyzer_rule_match_errors_total",
+			Help: "Total number of times the match of a portable rule, or its gate, failed to evaluate. " +
+				"The rule did not match.",
 		},
 		[]string{labelRuleName},
 	)

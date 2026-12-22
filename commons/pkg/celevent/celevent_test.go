@@ -185,12 +185,16 @@ func TestEvaluateBool_EntityHelpersAndNewFields_ReadTheEvent(t *testing.T) {
 		{EntityType: "GPU_UUID", EntityValue: "GPU-A"},
 		{EntityType: "PCI", EntityValue: "0000:18:00"},
 		{EntityType: "GPU_UUID", EntityValue: "GPU-B"},
+		{EntityType: "REG0", EntityValue: "00000000000000000000000000000001"},
+		{EntityType: "REG0", EntityValue: "00000000000000000000000000000010"},
 	}
 
 	tests := []struct {
 		name       string
 		expression string
 	}{
+		{"register is the last value of the type", `event.register('REG0') == '00000000000000000000000000000010'`},
+		{"register of a missing type is null", `event.register('REG1') == null`},
 		{"entities lists every value of the type in order", `event.entities('GPU_UUID') == ['GPU-A', 'GPU-B']`},
 		{"entities of a missing type is empty", `size(event.entities('NVLINK')) == 0`},
 		{"entity is the first value", `event.entity('GPU_UUID') == 'GPU-A'`},

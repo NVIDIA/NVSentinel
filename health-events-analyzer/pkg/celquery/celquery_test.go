@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
 
 // sqlEntities in the expected SQL below.
@@ -128,6 +129,33 @@ func TestBind_SupportedConstructs_RenderMongoAndSQL(t *testing.T) {
 			sql: "COALESCE((SELECT COALESCE(x->>'entityValue', '') FROM jsonb_array_elements(" + ents + ") WITH ORDINALITY AS t(x, i) " +
 				"WHERE x->>'entityType' = $1 ORDER BY i LIMIT 1) IN ($2, $3), false)",
 			args: []any{"REG2", "01", "10"},
+		},
+		{
+			name:   "a register is the last value of its type",
+			filter: `e.register('REG0') in ['01', '10']`,
+			mongo: `{"$expr":{"$in":[{"$arrayElemAt":[{"$map":{"in":"$$this.entityvalue","input":{"$filter":{"cond":` +
+				`{"$eq":["$$this.entitytype",{"$literal":"REG0"}]},"input":{"$ifNull":["$healthevent.entitiesimpacted",[]]}}}}},-1]},{"$literal":["01","10"]}]}}`,
+			sql: "COALESCE((SELECT COALESCE(x->>'entityValue', '') FROM jsonb_array_elements(" + ents + ") WITH ORDINALITY AS t(x, i) " +
+				"WHERE x->>'entityType' = $1 ORDER BY i DESC LIMIT 1) IN ($2, $3), false)",
+			args: []any{"REG0", "01", "10"},
+		},
+		{
+			name: "a missing register is null", filter: `e.register('REG1') == null`,
+			mongo: `{"$expr":{"$eq":[{"$size":{"$filter":{"cond":{"$eq":["$$this.entitytype",{"$literal":"REG1"}]},` +
+				`"input":{"$ifNull":["$healthevent.entitiesimpacted",[]]}}}},0]}}`,
+			sql:  "NOT EXISTS (SELECT 1 FROM jsonb_array_elements(" + ents + ") AS t(x) WHERE x->>'entityType' = $1)",
+			args: []any{"REG1"},
+		},
+		{
+			name: "the trigger's register is its last value", filter: `event.register('REG0') == 'y' && e.isFatal`,
+			trigger: func() *protos.HealthEvent {
+				ev := xid74Trigger()
+				ev.EntitiesImpacted = append(ev.EntitiesImpacted, &protos.Entity{EntityType: "REG0", EntityValue: "y"})
+
+				return ev
+			}(),
+			mongo: `{"healthevent.isfatal":true}`,
+			sql:   "COALESCE(document->'healthevent'->>'isFatal', 'false') = $1", args: []any{"true"},
 		},
 		{
 			name:   "all() over a list literal unrolls",
@@ -389,6 +417,7 @@ func TestCompile_UnsupportedConstructs_FailAtLoad(t *testing.T) {
 		{"an empty entity type on the trigger", `e.agent == event.entity('')`, "empty entity type"},
 		{"nested all() past the size bound", nestedAll(), "more than 256 terms"},
 		{"exists() shadows the all() variable", `['31'].all(c, e.errorCode.exists(c, c == c))`, "exists() variable c shadows"},
+		{"a register compared with a stored field", `e.register('REG0') == e.agent`, "two fields of e"},
 	}
 
 	for _, tc := range tests {
@@ -415,4 +444,44 @@ func TestCompile_InvalidCEL_FailsAtLoad(t *testing.T) {
 	require.Error(t, err)
 	assert.False(t, errors.Is(err, ErrUnsupported))
 	assert.Contains(t, err.Error(), "CEL compilation failed")
+}
+
+func TestCompile_GroupOutsideOthers_FailsAtLoad(t *testing.T) {
+	_, err := Compile(`group in e.entities('GPU_UUID')`)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "undeclared reference to 'group'")
+}
+
+func TestBindGroup_Others_BindsTheKeyOfTheGroup(t *testing.T) {
+	f, err := CompileOthers(`e.errorCode[0] != '74' && group in e.entities('GPU_UUID')`)
+	require.NoError(t, err)
+
+	cond := f.BindGroup(xid74Trigger(), "GPU-B")
+
+	m, err := json.Marshal(cond.ToMongo())
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"$nor":[{"healthevent.errorcode.0":"74"}],`+
+		`"healthevent.entitiesimpacted":{"$elemMatch":{"entitytype":"GPU_UUID","entityvalue":"GPU-B"}}}`, string(m))
+
+	sql, args, _ := cond.ToSQL(1)
+	assert.Equal(t, "(NOT (COALESCE(document->'healthevent'->'errorCode'->>0 = $1, false))) AND (document @> $2::jsonb)", sql)
+	assert.Equal(t, []any{"74", entityDoc("GPU_UUID", "GPU-B")}, args)
+}
+
+func TestCompileKey_ReadsTheKeyOfAnAggregate(t *testing.T) {
+	key, err := CompileKey(`e.errorCode[0]`)
+	require.NoError(t, err)
+	assert.Equal(t, datastore.HistoryKey{Kind: datastore.KeyErrorCode0}, key)
+
+	key, err = CompileKey(` e.entity('GPU_UUID') `)
+	require.NoError(t, err)
+	assert.Equal(t, datastore.HistoryKey{Kind: datastore.KeyEntity, EntityType: "GPU_UUID"}, key)
+
+	for _, expression := range []string{`e.agent`, `e.register('REG0')`, `event.errorCode[0]`, `e.entities('GPU_UUID')`} {
+		_, err := CompileKey(expression)
+
+		require.Error(t, err, expression)
+		assert.True(t, errors.Is(err, ErrUnsupported), "error %q is not ErrUnsupported", err)
+	}
 }

@@ -329,6 +329,10 @@ func (r *Reconciler) handleEvent(ctx context.Context, event *datamodels.HealthEv
 // so a broken expression costs a query but cannot hide a match.
 func ruleApplies(ctx context.Context, rule config.HealthEventsAnalyzerRule,
 	event *datamodels.HealthEventWithStatus) bool {
+	if rule.IsPortable() {
+		return gateApplies(ctx, rule, event)
+	}
+
 	applies, err := rule.Applies(event.HealthEvent)
 	if err != nil {
 		ruleWhenErrorsTotal.WithLabelValues(rule.Name).Inc()
@@ -344,6 +348,26 @@ func ruleApplies(ctx context.Context, rule config.HealthEventsAnalyzerRule,
 	}
 
 	return applies
+}
+
+// gateApplies reports whether a portable rule's query must run for event: whether its gate is true. A gate that
+// fails means no match, so the query does not run either.
+func gateApplies(ctx context.Context, rule config.HealthEventsAnalyzerRule,
+	event *datamodels.HealthEventWithStatus) bool {
+	open, err := rule.Gate(event.HealthEvent)
+	if err != nil {
+		ruleMatchErrorsTotal.WithLabelValues(rule.Name).Inc()
+		slog.WarnContext(ctx, "Rule gate failed, the rule does not match", "rule_name", rule.Name, "error", err)
+
+		return false
+	}
+
+	if !open {
+		ruleSkippedTotal.WithLabelValues(rule.Name).Inc()
+		slog.DebugContext(ctx, "Skipping rule, its gate is false", "rule_name", rule.Name)
+	}
+
+	return open
 }
 
 // handleXidDetector handles XID burst detection and history clearing
@@ -487,6 +511,10 @@ func (r *Reconciler) evaluateRule(ctx context.Context, span trace.Span,
 		attribute.String("health_events_analyzer.rule.recommended_action", rule.RecommendedAction),
 	)
 
+	if rule.IsPortable() {
+		return r.evaluatePortableRule(ctx, span, rule, event)
+	}
+
 	startTime := time.Now()
 
 	// Validate all sequences from DB docs
@@ -510,6 +538,47 @@ func (r *Reconciler) evaluateRule(ctx context.Context, span trace.Span,
 	))
 
 	return matchedSequences, nil
+}
+
+// evaluatePortableRule runs the aggregate of a portable rule, then its match. A datastore error is an error of
+// the event, as for a stage rule. A match that fails to evaluate means no match.
+func (r *Reconciler) evaluatePortableRule(ctx context.Context, span trace.Span,
+	rule config.HealthEventsAnalyzerRule,
+	event *datamodels.HealthEventWithStatus) (bool, error) {
+	results := config.Results{}
+
+	if rule.HasHistory() {
+		startTime := time.Now()
+
+		var err error
+
+		results, err = rule.QueryHistory(ctx, r.datastore.HealthEventStore(), event.HealthEvent, event.RecordID)
+		if err != nil {
+			totalEventProcessingError.WithLabelValues("rule_query_error").Inc()
+			tracing.RecordError(span, err)
+
+			return false, fmt.Errorf("query the history of rule %q: %w", rule.Name, err)
+		}
+
+		duration := time.Since(startTime).Seconds()
+		ruleQueryDuration.WithLabelValues(rule.Name, string(r.datastore.Provider())).Observe(duration)
+		span.AddEvent("rule_evaluation_duration_seconds", trace.WithAttributes(
+			attribute.Float64("rule_evaluation_duration_seconds", duration),
+		))
+	}
+
+	matched, err := rule.Matches(event.HealthEvent, results)
+	if err != nil {
+		ruleMatchErrorsTotal.WithLabelValues(rule.Name).Inc()
+		slog.WarnContext(ctx, "Rule match failed, the rule does not match", "rule_name", rule.Name, "error", err)
+
+		return false, nil
+	}
+
+	slog.DebugContext(ctx, "Evaluated portable rule", "rule_name", rule.Name,
+		"node", event.HealthEvent.GetNodeName(), "matched", matched, "results", results)
+
+	return matched, nil
 }
 
 // publishRuleMatch publishes the event for a matched rule, recording a failure on span.

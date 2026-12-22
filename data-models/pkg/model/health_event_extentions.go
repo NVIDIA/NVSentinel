@@ -74,6 +74,9 @@ type HealthEventWithStatus struct {
 	CreatedAt         time.Time                 `bson:"createdAt"`
 	HealthEvent       *protos.HealthEvent       `bson:"healthevent,omitempty"`
 	HealthEventStatus *protos.HealthEventStatus `bson:"healtheventstatus"`
+	// RecordID is the ID of the stored record: the MongoDB _id as hex, or the PostgreSQL id. The event processors
+	// of store-client set it. It is not part of the document.
+	RecordID string `bson:"-" json:"-"`
 }
 
 // GetEffectiveActionName returns the action name to use for remediation routing.
