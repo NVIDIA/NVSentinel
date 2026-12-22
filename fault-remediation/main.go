@@ -313,6 +313,11 @@ func runNodeStore(
 	components *initializer.Components,
 	readinessChecker *server.DatastoreReadinessChecker,
 ) error {
+	if components.FaultRemediationReconciler.Config.RemediationClient.GetConfig().Escalation.Enabled {
+		slog.WarnContext(ctx, "Kubernetes mode does not escalate, so fault-remediation runs only the first tier of "+
+			"each escalation ladder")
+	}
+
 	run, err := components.FaultRemediationReconciler.WatchNodeStore(ctx, components.NodeStore, crmetrics.Registry)
 	if err != nil {
 		return err

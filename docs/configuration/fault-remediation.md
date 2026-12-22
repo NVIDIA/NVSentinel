@@ -200,8 +200,8 @@ The maintenance template is a Go template that generates the Kubernetes CR YAML 
 - `.NodeName` (string) - Name of the node that needs maintenance
 - `.HealthEventID` (string) - Unique ID of the triggering health event
 - `.HealthEvent` (HealthEvent) - The entire content of the triggering health event
-- `.RecommendedAction` (int) - Numeric action code from the health event (see [RecommendedAction Enum](../health-event-data-model.md#recommendedaction-enum)). For an escalation ladder, the code of the first tier, or `27` (`CUSTOM`) for a custom action
-- `.RecommendedActionName` (string) - Action name from the health event. For an escalation ladder, the first tier
+- `.RecommendedAction` (int) - Numeric action code from the health event (see [RecommendedAction Enum](../health-event-data-model.md#recommendedaction-enum)). For an escalation ladder, the code of the tier that the CR runs, or `27` (`CUSTOM`) for a custom action
+- `.RecommendedActionName` (string) - Action name from the health event. For an escalation ladder, the tier that the CR runs
 - `.ImpactedEntityScopeValue` (string) - The GPU_UUID used in COMPONENT_RESET remediation actions
 - `.TraceID` (string) - Trace ID from the health event metadata
 - `.SpanID` (string) - Span ID of the fault-remediation span
@@ -305,6 +305,44 @@ After the cap, the health monitors can send more health events for the same faul
 If an unattended loop is worse than an unremediated node in your cluster, set a cap. With `0`, fault-remediation never sets `remediation-failed` because of a loop. Thus, an operator who watches only that state does not see the loop. If an operator detects remediation loops by other means, you can keep the value at `0`. Otherwise, set a cap.
 
 In [Kubernetes mode](./kubernetes-mode.md), a quarantine session keeps at most 256 remediation records. When the list is full, fault-remediation sets `remediation-failed`, also with `0`.
+
+## Escalation Ladders
+
+A health event can have an escalation ladder. Its `recommendedAction` is then `USE_ESCALATION_LADDER`, and `escalationActions` lists the actions to try, in order. Each action is a tier of the ladder.
+
+```yaml
+fault-remediation:
+  escalation:
+    enabled: false
+```
+
+When `escalation.enabled` is `false`, fault-remediation runs the first action of the ladder, as for a health event with that single action.
+
+When it is `true`, fault-remediation does not repeat an action that did not fix a fault. It runs the next tier in these cases:
+
+- The maintenance CR of the current tier failed, or the CR was deleted.
+- The CR succeeded, and the datastore stored an unhealthy health event for the same fault more than 30 seconds after the complete condition of the CR changed. A health event that the datastore stored during the repair does not count.
+
+Two health events are for the same fault when they have the same component class, check, entities and error codes.
+
+fault-remediation reads the ladder once, from the health event that starts the first tier. A later health event with another ladder does not change it. fault-remediation drops each tier that it cannot run, logs it, and increments `fault_remediation_escalation_tiers_dropped_total`:
+
+- A tier whose action has no entry in `maintenance.actions`, except `CONTACT_SUPPORT`.
+- A tier that repairs another kind of device than the tier before it, for example a NIC tier after a GPU tier. Every tier repairs the entities of the original fault.
+- A tier that repairs a kind of device that the fault has no entity of, for example a NIC tier for a GPU fault.
+- Each tier after a handoff tier.
+
+A handoff tier is the last tier of a ladder. `CONTACT_SUPPORT` gives the node to the operator. An action that creates an ExternalRemediationRequest gives the node to an external system. When a ladder ends at `CONTACT_SUPPORT`, or its last tier fails, fault-remediation sets the node state label to `remediation-failed`. The node stays cordoned. The label stays `remediation-failed` when another fault on the node recovers.
+
+When an ExternalRemediationRequest tier succeeds, or someone deletes the request, the external system gives the node back. If the fault is still there, fault-remediation creates a new ExternalRemediationRequest, as for a health event without a ladder. After a request that succeeded, a health event that the datastore stored while the request was open does not count.
+
+`maxRemediationAttempts` counts only the first tier and each tier that runs again.
+
+Each tier runs on the drain of the fault. If node-drainer drained only the device of the fault and the next tier repairs the full node, fault-remediation runs the current tier again. It then increments `fault_remediation_escalations_held_total` with the reason `narrow_drain`.
+
+When the health monitor reports the fault healthy, fault-remediation clears the ladder of the fault after the CR of the current tier finishes. A healthy health event without an error code clears the fault for every error code. A healthy health event with error codes clears the fault only when it lists every error code of the fault. A healthy health event without entities clears the fault for every entity of the check. When the node returns to service, fault-remediation clears the ladders of all faults. It keeps the ladders in the `latestFaultRemediationState` annotation of the node.
+
+Only database mode escalates. In [Kubernetes mode](./kubernetes-mode.md), fault-remediation runs the first tier of each ladder.
 
 ## Rule Sets
 
@@ -491,6 +529,7 @@ Your maintenance operator must:
 - Watch for CRs that match your configured `apiGroup`, `version`, and `kind`
 - Update the CR status with a condition that matches `completeConditionType`
 - Set the condition status to `True` on success and to `False` on failure
+- Set `lastTransitionTime` on the condition when its status changes. With escalation enabled, fault-remediation compares it with the time of a later health event. If a `True` condition has no valid RFC 3339 `lastTransitionTime`, fault-remediation marks each later health event of the fault as remediated.
 - Handle node reboots, terminations, or other remediation actions
 
 ### Example Operator Status Update
