@@ -19,6 +19,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/nvidia/nvsentinel/health-events-analyzer/pkg/config/configtest"
 )
 
 // TestShippedPortableRules_PairTheStageRules checks that portableConfig holds, for every stage rule of config,
@@ -27,8 +29,8 @@ import (
 func TestShippedPortableRules_PairTheStageRules(t *testing.T) {
 	for _, source := range configSources(findRepoRoot(t)) {
 		t.Run(source.name, func(t *testing.T) {
-			stage := loadRulesBlock(t, source.path, "config")
-			portable := loadRulesBlock(t, source.path, "portableConfig")
+			stage := configtest.LoadValuesRules(t, source.path, "config")
+			portable := configtest.LoadValuesRules(t, source.path, "portableConfig")
 
 			require.Len(t, portable.Rules, len(stage.Rules))
 			require.True(t, portable.AllPortable())

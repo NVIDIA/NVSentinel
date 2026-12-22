@@ -17,7 +17,6 @@ package config_test
 import (
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 
@@ -28,6 +27,7 @@ import (
 	datamodels "github.com/nvidia/nvsentinel/data-models/pkg/model"
 	protos "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/health-events-analyzer/pkg/config"
+	"github.com/nvidia/nvsentinel/health-events-analyzer/pkg/config/configtest"
 	"github.com/nvidia/nvsentinel/health-events-analyzer/pkg/parser"
 )
 
@@ -54,34 +54,7 @@ func findRepoRoot(t *testing.T) string {
 func loadRulesFromValuesYAML(t *testing.T, path string) *config.TomlConfig {
 	t.Helper()
 
-	return loadRulesBlock(t, path, "config")
-}
-
-// loadRulesBlock loads the rules of the block key of a values file, with every Helm expression replaced by true.
-func loadRulesBlock(t *testing.T, path, key string) *config.TomlConfig {
-	t.Helper()
-
-	data, err := os.ReadFile(path)
-	require.NoError(t, err, "failed to read %s", path)
-
-	tomlSection := valuesBlock(t, string(data), key)
-
-	// Replace Helm template expressions like {{ .Values.foo }} with true so TOML parses cleanly.
-	templateRegex := regexp.MustCompile(`\{\{[^}]*\}\}`)
-	cleanTOML := templateRegex.ReplaceAllString(tomlSection, "true")
-
-	tmpFile, err := os.CreateTemp("", "rules-*.toml")
-	require.NoError(t, err)
-	defer os.Remove(tmpFile.Name())
-
-	_, err = tmpFile.WriteString(cleanTOML)
-	require.NoError(t, err)
-	require.NoError(t, tmpFile.Close())
-
-	cfg, err := config.LoadTomlConfig(tmpFile.Name())
-	require.NoError(t, err, "failed to load TOML config from %s", path)
-
-	return cfg
+	return configtest.LoadValuesRules(t, path, "config")
 }
 
 func configSources(repoRoot string) []struct {
@@ -277,27 +250,4 @@ func TestLookupRulesGroupByGPUBeforeJoin(t *testing.T) {
 			assert.NotZero(t, lookupRules, "expected at least one $lookup rule in %s", source.name)
 		})
 	}
-}
-
-// valuesBlock returns the lines of the literal block of key in a values file: the lines after "key: |" that are
-// indented deeper than key, or blank.
-func valuesBlock(t *testing.T, content, key string) string {
-	t.Helper()
-
-	loc := regexp.MustCompile(`(?m)^( *)`+regexp.QuoteMeta(key)+`: \|[ \t]*$`).FindStringSubmatchIndex(content)
-	require.NotNil(t, loc, "%s: | not found", key)
-
-	keyIndent := loc[3] - loc[2]
-
-	var lines []string
-
-	for _, line := range strings.Split(content[loc[1]:], "\n")[1:] {
-		if strings.TrimSpace(line) != "" && len(line)-len(strings.TrimLeft(line, " ")) <= keyIndent {
-			break
-		}
-
-		lines = append(lines, line)
-	}
-
-	return strings.Join(lines, "\n")
 }
