@@ -248,11 +248,11 @@ func (c *Classifier) indexTopologyByPCI(addresses map[string]string) {
 
 // topologyLevels returns the row of a device. RDMA devices can be renamed
 // after the matrix was collected, so a device gets the row recorded for its
-// PCI address under another name when that name is now on another address.
-// A device that shares its function with the recorded name, like an SMI
-// alias, does not. withheld is true when the device's name was recorded for
-// another address and no row was found for its current one.
-func (c *Classifier) topologyLevels(device string) (levels []string, withheld bool) {
+// PCI address under another name with the same prefix when that name is now
+// on another address. An SMI alias, which shares its function with the
+// recorded name and has its own prefix, does not. renamed is true when the
+// row was not recorded under the device's name for its current address.
+func (c *Classifier) topologyLevels(device string) (levels []string, renamed bool) {
 	if len(c.recordedPCI) == 0 {
 		return c.topology[device], false
 	}
@@ -267,8 +267,8 @@ func (c *Classifier) topologyLevels(device string) (levels []string, withheld bo
 		return c.topology[device], false
 	}
 
-	if owner, moved := c.movedOwner(addr); moved {
-		return c.topology[owner], false
+	if owner, moved := c.movedOwner(addr); moved && namePrefix(owner) == namePrefix(device) {
+		return c.topology[owner], true
 	}
 
 	if ok {
@@ -289,6 +289,11 @@ func (c *Classifier) movedOwner(addr string) (string, bool) {
 	ownerAddr, err := c.reader.ReadPCIAddress(owner)
 
 	return owner, err == nil && ownerAddr != "" && ownerAddr != addr
+}
+
+// namePrefix returns name without its index, like "mlx5_" for "mlx5_7".
+func namePrefix(name string) string {
+	return strings.TrimRight(name, "0123456789")
 }
 
 // populateGPUNUMASet reads each GPU's NUMA node from the metadata file
@@ -379,7 +384,13 @@ func (c *Classifier) classify(device string) Role {
 
 	numaOnGPUSocket := c.nicOnGPUNUMA(device)
 
-	levels, withheld := c.topologyLevels(device)
+	levels, renamed := c.topologyLevels(device)
+
+	// A BlueField DPU would skip the all-SYS exclusion with another name's row or none.
+	if renamed && c.isBlueFieldDPU(device) {
+		return RoleManagement
+	}
+
 	hasCompute, hasStorage, allSYS := summarizeLevels(levels)
 
 	switch {
@@ -391,11 +402,6 @@ func (c *Classifier) classify(device string) Role {
 		return c.classifyNonCompute(device, numaOnGPUSocket, true)
 	default:
 		if !numaOnGPUSocket {
-			return RoleManagement
-		}
-
-		// Without its row, a BlueField DPU would skip the all-SYS exclusion.
-		if withheld && c.isBlueFieldDPU(device) {
 			return RoleManagement
 		}
 
@@ -447,7 +453,7 @@ func (c *Classifier) nicOnGPUNUMA(device string) bool {
 
 // isBlueFieldDPU returns true if the NIC's HCA type matches a known
 // BlueField DPU. Only consulted in the all-SYS branch and for devices
-// whose row was withheld.
+// whose row was not recorded under their name for their address.
 func (c *Classifier) isBlueFieldDPU(device string) bool {
 	hcaType, err := c.reader.ReadIBDeviceField(device, "hca_type")
 	if err != nil {

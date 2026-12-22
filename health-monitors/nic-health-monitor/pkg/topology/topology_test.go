@@ -832,16 +832,15 @@ func TestClassify_AliasOnRecordedFunction_GetsNoRow(t *testing.T) {
 		NICTopologyPCIAddresses: map[string]string{"mlx5_0": "0000:03:00.0"},
 	})
 
-	for name, devices := range map[string][]string{
-		"compute member present": {"mlx5_0", "smi0"},
-		"compute member missing": {"smi0"},
+	for name, addrs := range map[string]map[string]string{
+		"compute member present": {"mlx5_0": "0000:03:00.0", "smi0": "0000:03:00.0"},
+		"compute member missing": {"smi0": "0000:03:00.0"},
+		"compute member moved":   {"mlx5_0": "0000:04:00.0", "smi0": "0000:03:00.0"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			numa := make(map[string]int, len(devices))
-			addrs := make(map[string]string, len(devices))
-			for _, device := range devices {
+			numa := make(map[string]int, len(addrs))
+			for device := range addrs {
 				numa[device] = 0
-				addrs[device] = "0000:03:00.0"
 			}
 
 			c, err := LoadFromMetadata(path, readerForTest(numa, addrs))
@@ -862,6 +861,33 @@ func TestClassify_BlueFieldWithWithheldRow_StaysExcluded(t *testing.T) {
 		ReadPCIAddressFunc:   func(string) (string, error) { return "0000:b0:00.0", nil },
 		ReadIBDeviceFieldFunc: func(_, field string) (string, error) {
 			if field == "hca_type" {
+				return "MT41692", nil
+			}
+
+			return "", nil
+		},
+	}
+
+	c, err := LoadFromMetadata(path, reader)
+	require.NoError(t, err)
+	assert.Equal(t, RoleManagement, c.RoleOf("mlx5_2"))
+}
+
+func TestClassify_BlueFieldOnMovedComputeAddress_StaysExcluded(t *testing.T) {
+	path := writeMetadata(t, &model.GPUMetadata{
+		GPUs:        []model.GPUInfo{{PCIAddress: "0000:0f:00.0", NUMANode: 0}},
+		NICTopology: map[string][]string{"mlx5_0": {"PIX"}, "mlx5_2": {"SYS"}},
+		NICTopologyPCIAddresses: map[string]string{
+			"mlx5_0": "0000:03:00.0", "mlx5_2": "0000:a0:00.0",
+		},
+	})
+	reader := &sysfs.MockReader{
+		ReadIBDeviceNUMAFunc: func(string) (int, error) { return 0, nil },
+		ReadPCIAddressFunc: func(device string) (string, error) {
+			return map[string]string{"mlx5_0": "0000:b0:00.0", "mlx5_2": "0000:03:00.0"}[device], nil
+		},
+		ReadIBDeviceFieldFunc: func(device, field string) (string, error) {
+			if device == "mlx5_2" && field == "hca_type" {
 				return "MT41692", nil
 			}
 
