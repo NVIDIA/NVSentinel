@@ -948,6 +948,7 @@ func (c *PostgreSQLDatabaseClient) findOneResumeToken(
 	}
 
 	var lastUpdatedPtr *time.Time
+
 	if lastUpdated.Valid {
 		t := lastUpdated.Time
 		lastUpdatedPtr = &t
