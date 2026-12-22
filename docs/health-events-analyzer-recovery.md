@@ -27,7 +27,7 @@ Keep the existing stages and other settings of the rule. Set `entity_types` to t
 
 The default fault-quarantine configuration has an enabled ruleset that cordons the node for each fatal derived event. A derived event is fatal if its rule recommends an action other than `NONE`. All default rules emit fatal derived events, except `RepeatedXID31OnDifferentGPU`, `RepeatedXID13OnDifferentGPCAndTPC`, `XIDErrorSoloNoBurst`, and `XID74Reg4ECCError`. For a non-fatal derived event, or for a different quarantine, configure your own fault-quarantine rule. The rule must match the `health-events-analyzer` agent and the name of the analyzer rule (`checkName`). Recovery releases the quarantine through the normal healthy-event handling of fault-quarantine.
 
-Rules without a recovery block do not get automatic recovery behavior. There is no healthy-source trigger. Specifically, if XID error logs stop, this is not an explicit healthy transition. The built-in XID burst detector is not part of these configurable mappings.
+Rules without a recovery block do not get automatic recovery behavior. There is no healthy-source trigger. Specifically, if XID error logs stop, this is not an explicit healthy transition.
 
 ## Request recovery
 

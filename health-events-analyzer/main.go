@@ -188,6 +188,8 @@ func run() error {
 		ff.Set(rule.Name, rule.EvaluateRule)
 	}
 
+	ff.Set("portable_rules", tomlConfig.AllPortable())
+
 	reconcilerCfg := reconciler.HealthEventsAnalyzerReconcilerConfig{
 		DataStoreConfig:           databaseConfig,
 		Pipeline:                  pipeline,

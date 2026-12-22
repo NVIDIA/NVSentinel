@@ -21,4 +21,13 @@ metadata:
 data:
   config.toml: |
     ruleMatchedEntityMetricEnabled = {{ .Values.ruleMatchedEntityMetricEnabled | default false }}
+    {{- $datastore := (.Values.global | default dict).datastore | default dict }}
+    {{- $postgresql := eq ($datastore.provider | default "") "postgresql" }}
+    {{- if not (has .Values.ruleFormat (list "stage" "portable")) }}
+    {{- fail (printf "health-events-analyzer.ruleFormat must be stage or portable, not %q" .Values.ruleFormat) }}
+    {{- end }}
+    {{- if or $postgresql (eq .Values.ruleFormat "portable") }}
+    {{ tpl .Values.portableConfig . | nindent 4 }}
+    {{- else }}
     {{ tpl .Values.config . | nindent 4 }}
+    {{- end }}

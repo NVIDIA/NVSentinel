@@ -94,6 +94,11 @@ nodeRecovery:
 # deployment (the deployment platform connector; needs platformConnector.deployment.enabled).
 publishTo: socket
 
+# The rules that the analyzer runs: stage (config, MongoDB aggregation stages) or portable (portableConfig, which
+# runs on MongoDB and PostgreSQL). With PostgreSQL as the datastore, the analyzer always runs portableConfig.
+ruleFormat: stage
+
+# The default rules in the stage form, which runs only on MongoDB.
 config: |
   # Default rules do not enable annotation recovery. Without a recovery block, clear conditions manually.
   # Please run the command below to remove the node condition:
@@ -3936,3 +3941,320 @@ config: |
       '{"$count": "count"}',
       '{"$match": {"count": {"$gte": 2}}}'
     ]
+
+# The default rules in the portable form, which runs on MongoDB and PostgreSQL. It gives the same results as
+# config. Keep the two in sync.
+portableConfig: |
+  [[rules]]
+  name = "MultipleRemediations"
+  description = "Detect if multiple remediations are performed within 7 days on a node"
+  recommended_action = "CONTACT_SUPPORT"
+  evaluate_rule = {{ .Values.enableMultipleRemediationsRule }}
+  match = "count >= 5"
+
+  [rules.history]
+  window = "168h"
+  filter = "e.status.faultRemediated && e.isFatal == event.isFatal"
+  aggregate = "count"
+
+  [[rules]]
+  name = "RepeatedXIDErrorOnSameGPU"
+  description = "Detect occurrence of XID errors (any XID except 45 and those the Xid catalogue resolves as IGNORE or RESTART_APP, other than 157 and 161) on the same GPU 5 times within 24 hours where the burst window is 3 minutes and sticky XIDs window is 3 hours"
+  recommended_action = "CONTACT_SUPPORT"
+  evaluate_rule = {{ .Values.enableRepeatedXIDErrorOnSameGPURule }}
+  match = "event.checkName == 'SysLogsXIDError' && (size(event.errorCode) == 0 || !(event.errorCode[0] in ['8', '11', '13', '14', '25', '31', '32', '37', '38', '39', '40', '41', '43', '44', '45', '60', '63', '66', '67', '68', '69', '70', '71', '72', '75', '76', '77', '80', '82', '83', '84', '85', '86', '88', '89', '92', '93', '94', '96', '97', '98', '99', '100', '101', '102', '103', '104', '105', '106', '107', '108', '121', '126', '127', '128', '129', '130', '131', '132', '133', '134', '135', '137', '139', '141', '152', '153', '160'])) && bursts - (latestTargets > 1 ? 1 : 0) >= 5"
+
+  [rules.history]
+  window = "24h"
+  filter = "e.checkName == 'SysLogsXIDError' && !e.isHealthy && !(e.errorCode[0] in ['8', '11', '13', '14', '25', '31', '32', '37', '38', '39', '40', '41', '43', '44', '45', '60', '63', '66', '67', '68', '69', '70', '71', '72', '75', '76', '77', '80', '82', '83', '84', '85', '86', '88', '89', '92', '93', '94', '96', '97', '98', '99', '100', '101', '102', '103', '104', '105', '106', '107', '108', '121', '126', '127', '128', '129', '130', '131', '132', '133', '134', '135', '137', '139', '141', '152', '153', '160']) && sets.intersects(e.entities('GPU_UUID'), event.entities('GPU_UUID'))"
+  aggregate = "bursts"
+  gap = "3m"
+  sticky_codes = ["74", "79", "95", "109", "119"]
+  sticky_window = "3h"
+  split_sticky_runs = true
+  target = "e.errorCode[0] == event.errorCode[0]"
+
+  [[rules]]
+  name = "RepeatedXID31OnSameGPU"
+  description = "Detect if XID 31 occurred 2 or more times on the same GPU within 24 hours where the burst window is 3 minutes and sticky XIDs window is 3 hours"
+  recommended_action = "RUN_DCGMEUD"
+  message = "if DCGM EUD tests pass, run field diagnostics"
+  evaluate_rule = {{ .Values.enableRepeatedXID31OnSameGPURule }}
+  match = "size(event.errorCode) > 0 && event.errorCode[0] == '31' && bursts - (latestTargets > 1 ? 1 : 0) >= 2"
+
+  [rules.history]
+  window = "24h"
+  filter = "!e.isHealthy && sets.intersects(e.entities('GPU_UUID'), event.entities('GPU_UUID'))"
+  aggregate = "bursts"
+  gap = "3m"
+  sticky_codes = ["74", "79", "95", "109", "119"]
+  sticky_window = "3h"
+  target = "e.errorCode[0] == event.errorCode[0]"
+
+  [[rules]]
+  name = "RepeatedXID31OnDifferentGPU"
+  description = "Detect if XID 31 occurred 2 or more times on different GPUs within 24 hours"
+  message = "App passing bad data or using incorrect GPU methods; check error PID to identify source of the problem, if application is known good and problem persists, then contact support"
+  recommended_action = "NONE"
+  evaluate_rule = {{ .Values.enableRepeatedXID31OnDifferentGPURule }}
+  match = "size(event.errorCode) > 0 && event.errorCode[0] == '31' && distinct >= 2"
+
+  [rules.history]
+  window = "24h"
+  filter = "!e.isHealthy && e.errorCode.exists(c, c == event.errorCode[0])"
+  aggregate = "distinct"
+  keys = ["e.entity('GPU_UUID')"]
+
+  [[rules]]
+  name = "RepeatedXID13OnSameGPCAndTPC"
+  description = "Detect if XID 13 occurred 2 or more times on the same GPC and TPC within 24 hours"
+  message = "if DCGM EUD tests pass, run field diagnostics"
+  recommended_action = "RUN_DCGMEUD"
+  evaluate_rule = {{ .Values.enableRepeatedXID13OnSameGPCAndTPCRule }}
+  match = "size(event.errorCode) > 0 && event.errorCode[0] == '13' && bursts >= 2"
+
+  [rules.history]
+  window = "24h"
+  filter = "!e.isHealthy && sets.intersects(e.entities('GPU_UUID'), event.entities('GPU_UUID'))"
+  aggregate = "bursts"
+  gap = "15s"
+  sticky_codes = ["74", "79", "95", "109", "119"]
+  sticky_window = "3h"
+  target = "e.errorCode[0] == event.errorCode[0] && e.entity('GPC') == event.entity('GPC') && e.entity('TPC') == event.entity('TPC')"
+
+  [[rules]]
+  name = "RepeatedXID13OnDifferentGPCAndTPC"
+  description = "Detect if XID 13 occurred 2 or more times on different GPC and TPC combinations within 24 hours"
+  message = "App passing bad data or using incorrect GPU methods; check error PID to identify source of the problem, if application is known good and problem persists, then contact support"
+  recommended_action = "NONE"
+  evaluate_rule = {{ .Values.enableRepeatedXID13OnDifferentGPCAndTPCRule }}
+  match = "size(event.errorCode) > 0 && event.errorCode[0] == '13' && distinct >= 2"
+
+  [rules.history]
+  window = "24h"
+  filter = "!e.isHealthy && e.errorCode.exists(c, c == event.errorCode[0]) && sets.intersects(e.entities('GPU_UUID'), event.entities('GPU_UUID'))"
+  aggregate = "distinct"
+  keys = ["e.entity('GPC')", "e.entity('TPC')"]
+
+  [[rules]]
+  name = "XIDErrorSoloNoBurst"
+  description = "Detect if XID error occurred only once in the last burst within 24 hours time window"
+  message = "App passing bad data or using incorrect GPU methods; check error PID to identify source of the problem, if application is known good and problem persists, then contact support"
+  recommended_action = "NONE"
+  evaluate_rule = {{ .Values.enableXIDErrorSoloNoBurstRule }}
+  match = "size(event.errorCode) > 0 && event.errorCode[0] in ['13', '31'] && latestTargets == 1"
+
+  [rules.history]
+  window = "24h"
+  filter = "!e.isHealthy && sets.intersects(e.entities('GPU_UUID'), event.entities('GPU_UUID'))"
+  aggregate = "bursts"
+  gap = "3m"
+  sticky_codes = ["74", "79", "95", "109", "119"]
+  sticky_window = "3h"
+  target = "e.errorCode[0] == event.errorCode[0]"
+
+  [[rules]]
+  name = "XID74Reg0SoloNVLinkError"
+  description = "Detect if XID 74 occurred with register 0 bits 1 or 20 set with no other active errors in the last 24 hours"
+  recommended_action = "CONTACT_SUPPORT"
+  message = "one of the bits (1 or 20) is set in register 0, unexpected error please open an NVBug"
+  evaluate_rule = {{.Values.enableXID74Reg0SoloNVLinkErrorRule}}
+  match = "size(event.errorCode) > 0 && event.errorCode[0] == '74' && event.register('REG0') in ['00000000000000000000000000000010', '00000000000100000000000000000000'] && ['REG1', 'REG2', 'REG3', 'REG4', 'REG5', 'REG6'].all(r, event.register(r) == '00000000000000000000000000000000') && soloGroups >= 1"
+
+  [rules.history]
+  window = "24h"
+  filter = "e.entity('GPU_UUID') == event.entity('GPU_UUID')"
+  aggregate = "solo"
+  group_by = "e.entity('GPU_UUID')"
+  others = "e.errorCode[0] != '74' && group in e.entities('GPU_UUID')"
+  state_key = "e.errorCode[0]"
+  active = "!e.isHealthy"
+
+  [[rules]]
+  name = "XID74Reg0ECCParityError"
+  description = "Detect if XID 74 with bits 4 or 5 set occurred 2 or more times on the same NVLink and GPU within last 24 hours"
+  recommended_action = "CONTACT_SUPPORT"
+  message = "one of the bits (4 or 5) is set in register 0 and its repeating on same NVLink and GPU, likely a HW issue with ECC/Parity"
+  evaluate_rule = {{.Values.enableXID74Reg0ECCParityErrorRule}}
+  match = "size(event.errorCode) > 0 && event.errorCode[0] == '74' && count >= 2"
+
+  [rules.history]
+  window = "24h"
+  filter = "!e.isHealthy && sets.intersects(e.entities('GPU_UUID'), event.entities('GPU_UUID')) && e.register('REG0') in ['00000000000000000000000000010000', '00000000000000000000000000100000'] && ['REG1', 'REG2', 'REG3', 'REG4', 'REG5', 'REG6'].all(r, e.register(r) == '00000000000000000000000000000000') && e.entity('NVLINK') == event.entity('NVLINK')"
+  aggregate = "count"
+
+  [[rules]]
+  name = "RepeatedNICDriverError"
+  description = "Detect if a selected non-fatal NIC driver kernel-log pattern occurs 3 or more times on the same node within 1 hour"
+  recommended_action = "CONTACT_SUPPORT"
+  message = "Repeated non-fatal NIC driver kernel-log error of the same type on this node - auto-recovery is failing or hardware is unstable; investigate driver, firmware, cooling, power, or cabling"
+  evaluate_rule = {{ .Values.enableRepeatedNICDriverErrorRule }}
+  match = "event.agent == 'syslog-health-monitor' && event.checkName == 'SysLogsNICDriverError' && event.isFatal == false && event.isHealthy == false && size(event.errorCode) > 0 && event.errorCode[0] in ['netdev_watchdog', 'port_module_high_temp', 'pci_power_insufficient', 'module_unplugged', 'mlx5_tx_timeout_detected', 'mlx5_rx_timeout_detected'] && count >= 3"
+
+  [rules.history]
+  window = "1h"
+  filter = "e.agent == 'syslog-health-monitor' && e.checkName == 'SysLogsNICDriverError' && !e.isFatal && !e.isHealthy && e.errorCode[0] == event.errorCode[0]"
+  aggregate = "count"
+
+  [[rules]]
+  name = "RepeatedNICDegradation"
+  description = "Detect if non-fatal NIC counter degradation events occur 3 or more times on the same NIC port within 1 hour"
+  recommended_action = "CONTACT_SUPPORT"
+  message = "Repeated non-fatal NIC port degradation on the same port - counter has cleared and re-tripped, or multiple non-fatal counters are degrading; investigate physical layer, cable, optics, or adapter"
+  evaluate_rule = {{ .Values.enableRepeatedNICDegradationRule }}
+  match = "event.agent == 'nic-health-monitor' && event.isFatal == false && event.isHealthy == false && event.checkName in ['InfiniBandDegradationCheck', 'EthernetDegradationCheck'] && (size(event.errorCode) == 0 || event.errorCode[0] != 'rnr_nak_retry_err') && count >= 3"
+
+  [rules.history]
+  window = "1h"
+  filter = "e.agent == 'nic-health-monitor' && e.checkName in ['InfiniBandDegradationCheck', 'EthernetDegradationCheck'] && !e.isFatal && !e.isHealthy && e.errorCode[0] != 'rnr_nak_retry_err' && e.entity('NIC') == event.entity('NIC') && e.entity('NICPort') == event.entity('NICPort')"
+  aggregate = "count"
+
+  [[rules]]
+  name = "RepeatedXID74Reg0HardwareIssue"
+  description = "Detect if XID 74 with register 0 bits (8, 9, 12, 16, 17, 24 or 28) set occurred 2 or more times on same GPU within last 24 hours"
+  recommended_action = "CONTACT_SUPPORT"
+  message = "one of the bits (8, 9, 12, 16, 17, 24 or 28) is set in register 0 and its repeating on same GPU, could be a hardware issue, request to check link mechanical connections and run field diagnosis if issue persists"
+  evaluate_rule = {{.Values.enableRepeatedXID74Reg0HardwareIssueRule}}
+  match = "size(event.errorCode) > 0 && event.errorCode[0] == '74' && count >= 2"
+
+  [rules.history]
+  window = "24h"
+  filter = "!e.isHealthy && sets.intersects(e.entities('GPU_UUID'), event.entities('GPU_UUID')) && e.register('REG0') in ['00000000000000000000000100000000', '00000000000000000000001000000000', '00000000000000000001000000000000', '00000000000000010000000000000000', '00000000000000100000000000000000', '00000001000000000000000000000000', '00010000000000000000000000000000'] && ['REG1', 'REG2', 'REG3', 'REG4', 'REG5', 'REG6'].all(r, e.register(r) == '00000000000000000000000000000000')"
+  aggregate = "count"
+
+  [[rules]]
+  name = "XID74Reg0SignalIntegrityError"
+  description = "Detect if XID 74 with register 0 bits (21 or 22) set occurred with no other active errors in the last 24 hours"
+  recommended_action = "CONTACT_SUPPORT"
+  message = "one of the bits (21 or 22) is set in register 0, could be a marginal SI (signal integrity) issue, request to check link mechanical connections and run field diagnosis if issue persists"
+  evaluate_rule = {{.Values.enableXID74Reg0SignalIntegrityErrorRule}}
+  match = "size(event.errorCode) > 0 && event.errorCode[0] == '74' && event.register('REG0') in ['00000000001000000000000000000000', '00000000010000000000000000000000'] && ['REG1', 'REG2', 'REG3', 'REG4', 'REG5', 'REG6'].all(r, event.register(r) == '00000000000000000000000000000000') && soloGroups >= 1"
+
+  [rules.history]
+  window = "24h"
+  filter = "e.entity('GPU_UUID') == event.entity('GPU_UUID')"
+  aggregate = "solo"
+  group_by = "e.entity('GPU_UUID')"
+  others = "e.errorCode[0] != '74' && group in e.entities('GPU_UUID')"
+  state_key = "e.errorCode[0]"
+  active = "!e.isHealthy"
+
+  [[rules]]
+  name = "XID74Reg0Bit27Or29Set"
+  description = "Detect if XID 74 with register 0 bits (27 or 29) set occurred 2 or more times on same GPU within last 24 hours"
+  recommended_action = "CONTACT_SUPPORT"
+  message = "one of the bits (27 or 29) is set in register 0 and its repeating on same GPU, unexpected error please open NVBug"
+  evaluate_rule = {{.Values.enableXID74Reg0Bit27Or29SetRule}}
+  match = "size(event.errorCode) > 0 && event.errorCode[0] == '74' && count >= 2"
+
+  [rules.history]
+  window = "24h"
+  filter = "!e.isHealthy && sets.intersects(e.entities('GPU_UUID'), event.entities('GPU_UUID')) && e.register('REG0') in ['00001000000000000000000000000000', '00100000000000000000000000000000'] && ['REG1', 'REG2', 'REG3', 'REG4', 'REG5', 'REG6'].all(r, e.register(r) == '00000000000000000000000000000000')"
+  aggregate = "count"
+
+  [[rules]]
+  name = "RepeatedXID74Reg2HardwareIssue"
+  description = "Detect if XID 74 with register 2 bits (0, 1, 2 or 6) set occurred 2 or more times on same NVLink and same GPU within last 24 hours"
+  recommended_action = "CONTACT_SUPPORT"
+  message = "one of the bits (0, 1, 2 or 6) is set in register 2 and its repeating on same NVLink and GPU, likely a HW issue with ECC/Parity"
+  evaluate_rule = {{.Values.enableRepeatedXID74Reg2HardwareIssueRule}}
+  match = "size(event.errorCode) > 0 && event.errorCode[0] == '74' && count >= 2"
+
+  [rules.history]
+  window = "24h"
+  filter = "!e.isHealthy && sets.intersects(e.entities('GPU_UUID'), event.entities('GPU_UUID')) && e.register('REG2') in ['00000000000000000000000000000001', '00000000000000000000000000000010', '00000000000000000000000000000100', '00000000000000000000000001000000'] && ['REG0', 'REG1', 'REG3', 'REG4', 'REG5', 'REG6'].all(r, e.register(r) == '00000000000000000000000000000000') && e.entity('NVLINK') == event.entity('NVLINK')"
+  aggregate = "count"
+
+  [[rules]]
+  name = "XID74Reg2Bit13Set"
+  description = "Detect if XID 74 with register 2 and bit 13 set occurred"
+  recommended_action = "CONTACT_SUPPORT"
+  message = "bit 13 is set in register 2, its an unexpected error please open an NVBug"
+  evaluate_rule = {{.Values.enableXID74Reg2Bit13SetRule}}
+  match = "size(event.errorCode) > 0 && event.errorCode[0] == '74' && event.register('REG2') == '00000000000000000010000000000000' && ['REG0', 'REG1', 'REG3', 'REG4', 'REG5', 'REG6'].all(r, event.register(r) == '00000000000000000000000000000000')"
+
+  [[rules]]
+  name = "RepeatedXID74Reg2Bit16Or19Set"
+  description = "Detect if XID 74 with register 2 and bits (16 or 19) set occurred 2 or more times on same GPU within last 24 hours"
+  recommended_action = "CONTACT_SUPPORT"
+  message = "one of the bits (16 or 19) is set in register 2 and its repeating on same GPU, request for field diagnosis"
+  evaluate_rule = {{.Values.enableRepeatedXID74Reg2Bit16Or19SetRule}}
+  match = "size(event.errorCode) > 0 && event.errorCode[0] == '74' && count >= 2"
+
+  [rules.history]
+  window = "24h"
+  filter = "!e.isHealthy && sets.intersects(e.entities('GPU_UUID'), event.entities('GPU_UUID')) && e.register('REG2') in ['00000000000000010000000000000000', '00000000000010000000000000000000'] && ['REG0', 'REG1', 'REG3', 'REG4', 'REG5', 'REG6'].all(r, e.register(r) == '00000000000000000000000000000000')"
+  aggregate = "count"
+
+  [[rules]]
+  name = "RepeatedXID74Reg2Bit17Or18Set"
+  description = "Detect if XID 74 with register 2 and bits (17 or 18) set occurred 2 or more times on same GPU within last 24 hours"
+  recommended_action = "CONTACT_SUPPORT"
+  message = "one of the bits (17 or 18) is set in register 2 and its repeating on same GPU, request for field diagnosis"
+  evaluate_rule = {{.Values.enableRepeatedXID74Reg2Bit17Or18SetRule}}
+  match = "size(event.errorCode) > 0 && event.errorCode[0] == '74' && count >= 2"
+
+  [rules.history]
+  window = "24h"
+  filter = "!e.isHealthy && sets.intersects(e.entities('GPU_UUID'), event.entities('GPU_UUID')) && e.register('REG2') in ['00000000000000100000000000000000', '00000000000001000000000000000000'] && ['REG0', 'REG1', 'REG3', 'REG4', 'REG5', 'REG6'].all(r, e.register(r) == '00000000000000000000000000000000')"
+  aggregate = "count"
+
+  [[rules]]
+  name = "XID74Reg3UnexpectedError"
+  description = "Detect if XID 74 with register 3 and bits (16 or 17) set occurred with no other active errors in the last 24 hours"
+  recommended_action = "CONTACT_SUPPORT"
+  message = "one of the bits (16 or 17) is set in register 3, unexpected error please open an NVBug"
+  evaluate_rule = {{.Values.enableXID74Reg3UnexpectedErrorRule}}
+  match = "size(event.errorCode) > 0 && event.errorCode[0] == '74' && event.register('REG3') in ['00000000000000010000000000000000', '00000000000000100000000000000000'] && ['REG0', 'REG1', 'REG2', 'REG4', 'REG5', 'REG6'].all(r, event.register(r) == '00000000000000000000000000000000') && soloGroups >= 1"
+
+  [rules.history]
+  window = "24h"
+  filter = "e.entity('GPU_UUID') == event.entity('GPU_UUID')"
+  aggregate = "solo"
+  group_by = "e.entity('GPU_UUID')"
+  others = "e.errorCode[0] != '74' && group in e.entities('GPU_UUID')"
+  state_key = "e.errorCode[0]"
+  active = "!e.isHealthy"
+
+  [[rules]]
+  name = "XID74Reg3Bit18Set"
+  description = "Detect if XID 74 with bit 18 set on register 3 is occurred without any presence of any other error within last 24 hours"
+  recommended_action = "CONTACT_SUPPORT"
+  message = "bit 18 is set in register 3, reset of fabric is required"
+  evaluate_rule = {{.Values.enableXID74Reg3Bit18SetRule}}
+  match = "size(event.errorCode) > 0 && event.errorCode[0] == '74' && event.register('REG3') == '00000000000001000000000000000000' && ['REG0', 'REG1', 'REG2', 'REG4', 'REG5', 'REG6'].all(r, event.register(r) == '00000000000000000000000000000000') && soloGroups >= 1"
+
+  [rules.history]
+  window = "24h"
+  filter = "e.entity('GPU_UUID') == event.entity('GPU_UUID')"
+  aggregate = "solo"
+  group_by = "e.entity('GPU_UUID')"
+  others = "e.errorCode[0] != '74' && group in e.entities('GPU_UUID')"
+  state_key = "e.errorCode[0]"
+  active = "!e.isHealthy"
+
+  [[rules]]
+  name = "XID74Reg4HardwareIssue"
+  description = "Detect if XID 74 with register 4 bits (18, 19, 21, 22, 24, 25, 27, 28) set occurred 2 or more times on same NVLink and GPU within last 24 hours"
+  recommended_action = "CONTACT_SUPPORT"
+  message = "one of the bits (18, 19, 21, 22, 24, 25, 27, 28) is set in register 4 and its repeating on same NVLink, likely a HW issue with ECC/Parity"
+  evaluate_rule = {{.Values.enableXID74Reg4HardwareIssueRule}}
+  match = "size(event.errorCode) > 0 && event.errorCode[0] == '74' && count >= 2"
+
+  [rules.history]
+  window = "24h"
+  filter = "!e.isHealthy && sets.intersects(e.entities('GPU_UUID'), event.entities('GPU_UUID')) && e.register('REG4') in ['00000000000001000000000000000000', '00000000000010000000000000000000', '00000000001000000000000000000000', '00000000010000000000000000000000', '00000001000000000000000000000000', '00000010000000000000000000000000', '00001000000000000000000000000000', '00010000000000000000000000000000'] && ['REG0', 'REG1', 'REG2', 'REG3', 'REG5', 'REG6'].all(r, e.register(r) == '00000000000000000000000000000000') && e.entity('NVLINK') == event.entity('NVLINK')"
+  aggregate = "count"
+
+  [[rules]]
+  name = "XID74Reg4ECCError"
+  description = "Detect if XID 74 with register 4 bits (20, 23, 26, 29) set occurred 2 or more times on same NVLink and GPU within last 24 hours"
+  recommended_action = "NONE"
+  message = "one of the bits (20, 23, 26, 29) is set in register 4, request for field diagnosis if user jobs are interrupted or error occurs repeatedly"
+  evaluate_rule = {{.Values.enableXID74Reg4ECCErrorRule}}
+  match = "size(event.errorCode) > 0 && event.errorCode[0] == '74' && count >= 2"
+
+  [rules.history]
+  window = "24h"
+  filter = "!e.isHealthy && sets.intersects(e.entities('GPU_UUID'), event.entities('GPU_UUID')) && e.register('REG4') in ['00000000000100000000000000000000', '00000000100000000000000000000000', '00000100000000000000000000000000', '00100000000000000000000000000000'] && ['REG0', 'REG1', 'REG2', 'REG3', 'REG5', 'REG6'].all(r, e.register(r) == '00000000000000000000000000000000') && e.entity('NVLINK') == event.entity('NVLINK')"
+  aggregate = "count"

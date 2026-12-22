@@ -54,27 +54,17 @@ func findRepoRoot(t *testing.T) string {
 func loadRulesFromValuesYAML(t *testing.T, path string) *config.TomlConfig {
 	t.Helper()
 
+	return loadRulesBlock(t, path, "config")
+}
+
+// loadRulesBlock loads the rules of the block key of a values file, with every Helm expression replaced by true.
+func loadRulesBlock(t *testing.T, path, key string) *config.TomlConfig {
+	t.Helper()
+
 	data, err := os.ReadFile(path)
 	require.NoError(t, err, "failed to read %s", path)
 
-	content := string(data)
-	const configMarker = "config: |"
-	idx := strings.Index(content, configMarker)
-	require.NotEqual(t, -1, idx, "config: | not found in %s", path)
-
-	tomlSection := content[idx+len(configMarker):]
-
-	// If this is a multisection values file (like values-tilt.yaml), truncate at the
-	// next top-level unindented key.
-	var tomlLines []string
-	for _, line := range strings.Split(tomlSection, "\n") {
-		if len(line) > 0 && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") && !strings.HasPrefix(line, "#") {
-			break
-		}
-
-		tomlLines = append(tomlLines, line)
-	}
-	tomlSection = strings.Join(tomlLines, "\n")
+	tomlSection := valuesBlock(t, string(data), key)
 
 	// Replace Helm template expressions like {{ .Values.foo }} with true so TOML parses cleanly.
 	templateRegex := regexp.MustCompile(`\{\{[^}]*\}\}`)
@@ -287,4 +277,27 @@ func TestLookupRulesGroupByGPUBeforeJoin(t *testing.T) {
 			assert.NotZero(t, lookupRules, "expected at least one $lookup rule in %s", source.name)
 		})
 	}
+}
+
+// valuesBlock returns the lines of the literal block of key in a values file: the lines after "key: |" that are
+// indented deeper than key, or blank.
+func valuesBlock(t *testing.T, content, key string) string {
+	t.Helper()
+
+	loc := regexp.MustCompile(`(?m)^( *)`+regexp.QuoteMeta(key)+`: \|[ \t]*$`).FindStringSubmatchIndex(content)
+	require.NotNil(t, loc, "%s: | not found", key)
+
+	keyIndent := loc[3] - loc[2]
+
+	var lines []string
+
+	for _, line := range strings.Split(content[loc[1]:], "\n")[1:] {
+		if strings.TrimSpace(line) != "" && len(line)-len(strings.TrimLeft(line, " ")) <= keyIndent {
+			break
+		}
+
+		lines = append(lines, line)
+	}
+
+	return strings.Join(lines, "\n")
 }

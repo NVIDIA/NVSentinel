@@ -272,29 +272,19 @@ func shippedRuleSources(t *testing.T) []ruleSource {
 func loadShippedRules(t *testing.T, path string) map[string]config.HealthEventsAnalyzerRule {
 	t.Helper()
 
+	return loadShippedRulesBlock(t, path, "config")
+}
+
+// loadShippedRulesBlock is loadShippedRules for the block key, such as portableConfig.
+func loadShippedRulesBlock(t *testing.T, path, key string) map[string]config.HealthEventsAnalyzerRule {
+	t.Helper()
+
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 
-	const configMarker = "config: |"
+	block := valuesBlock(t, string(data), key)
 
-	content := string(data)
-	idx := strings.Index(content, configMarker)
-	require.NotEqual(t, -1, idx, "config: | not found in %s", path)
-
-	var tomlLines []string
-
-	// values-tilt.yaml holds other sections after the config block, so stop at the next
-	// unindented key.
-	for _, line := range strings.Split(content[idx+len(configMarker):], "\n") {
-		if line != "" && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") &&
-			!strings.HasPrefix(line, "#") {
-			break
-		}
-
-		tomlLines = append(tomlLines, line)
-	}
-
-	toml := regexp.MustCompile(`\{\{[^}]*\}\}`).ReplaceAllString(strings.Join(tomlLines, "\n"), "true")
+	toml := regexp.MustCompile(`\{\{[^}]*\}\}`).ReplaceAllString(block, "true")
 
 	tomlPath := filepath.Join(t.TempDir(), "rules.toml")
 	require.NoError(t, os.WriteFile(tomlPath, []byte(toml), 0o600))
@@ -308,4 +298,27 @@ func loadShippedRules(t *testing.T, path string) map[string]config.HealthEventsA
 	}
 
 	return rules
+}
+
+// valuesBlock returns the lines of the literal block of key in a values file: the lines after "key: |" that are
+// indented deeper than key, or blank.
+func valuesBlock(t *testing.T, content, key string) string {
+	t.Helper()
+
+	loc := regexp.MustCompile(`(?m)^( *)`+regexp.QuoteMeta(key)+`: \|[ \t]*$`).FindStringSubmatchIndex(content)
+	require.NotNil(t, loc, "%s: | not found", key)
+
+	keyIndent := loc[3] - loc[2]
+
+	var lines []string
+
+	for _, line := range strings.Split(content[loc[1]:], "\n")[1:] {
+		if strings.TrimSpace(line) != "" && len(line)-len(strings.TrimLeft(line, " ")) <= keyIndent {
+			break
+		}
+
+		lines = append(lines, line)
+	}
+
+	return strings.Join(lines, "\n")
 }

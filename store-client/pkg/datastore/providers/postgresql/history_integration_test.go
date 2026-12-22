@@ -20,8 +20,6 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
-	"os"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -148,24 +146,14 @@ func TestCountHealthEvents_Integration_IndexesTakeAnyDocument(t *testing.T) {
 	require.Equal(t, int64(1), count, "only the event whose seconds is a number in the window")
 }
 
-// analyzerIndexStatement is the definition of one analyzer index in the schema file.
-var analyzerIndexStatement = regexp.MustCompile(
-	`(?s)CREATE INDEX IF NOT EXISTS idx_health_events_analyzer_\w+ ON health_events \(.*?\n\);`)
-
-// createAnalyzerHistoryIndexes builds the analyzer indexes from docs/postgresql-schema.sql, which is where a
-// database gets them, so the tests check the definitions that ship.
+// createAnalyzerHistoryIndexes builds the analyzer indexes as the analyzer does at start. Building them a
+// second time leaves them as they are.
 func createAnalyzerHistoryIndexes(t *testing.T, db *sql.DB) {
 	t.Helper()
 
-	schema, err := os.ReadFile("../../../../../docs/postgresql-schema.sql")
-	require.NoError(t, err)
-
-	statements := analyzerIndexStatement.FindAllString(string(schema), -1)
-	require.Len(t, statements, 3)
-
-	for _, statement := range statements {
-		_, err := db.ExecContext(t.Context(), statement)
-		require.NoError(t, err, statement)
+	store := &PostgreSQLDataStore{db: db}
+	for range 2 {
+		require.NoError(t, store.EnsureAnalyzerHistoryIndexes(t.Context()))
 	}
 }
 

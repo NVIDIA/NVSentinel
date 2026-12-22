@@ -93,3 +93,36 @@ func historyWhere(q datastore.HealthEventHistoryQuery) (string, []any) {
 
 	return strings.Join(terms, " AND "), args
 }
+
+// analyzerHistoryIndexes serve the history queries of health-events-analyzer. Each starts with the node and ends
+// with the event time, as the MongoDB analyzer indexes do. The expressions are the ones that the queries spell,
+// because PostgreSQL uses an expression index only for the same expression. docs/postgresql-schema.sql holds the
+// same definitions.
+var analyzerHistoryIndexes = []concurrentIndex{
+	analyzerHistoryIndex("idx_health_events_analyzer_healthy", "node_name", sqlIsHealthy, sqlEventTime),
+	analyzerHistoryIndex("idx_health_events_analyzer_remediated", "node_name", sqlRemediated, sqlIsFatal, sqlEventTime),
+	analyzerHistoryIndex("idx_health_events_analyzer_time", "node_name", sqlEventTime),
+}
+
+func analyzerHistoryIndex(name string, columns ...string) concurrentIndex {
+	return concurrentIndex{
+		name: name, table: healthEventsTable, what: "analyzer history index " + name,
+		create: fmt.Sprintf("CREATE INDEX CONCURRENTLY IF NOT EXISTS %s ON %s (%s)", name, healthEventsTable,
+			strings.Join(columns, ", ")),
+		drop: "DROP INDEX CONCURRENTLY IF EXISTS " + name,
+	}
+}
+
+// EnsureAnalyzerHistoryIndexes builds the indexes of the history queries of health-events-analyzer, or repairs
+// them. It builds each CONCURRENTLY and outside the setup lock that every component takes at start, so health
+// event inserts continue and no other component waits for it. The analyzer calls it after it starts, and its
+// queries work without the indexes until the build ends.
+func (p *PostgreSQLDataStore) EnsureAnalyzerHistoryIndexes(ctx context.Context) error {
+	for _, index := range analyzerHistoryIndexes {
+		if err := ensureConcurrentIndex(ctx, p.db, index); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
