@@ -701,6 +701,42 @@ func HealthEventRemediationStopped(
 ) bool {
 	t.Helper()
 
+	d, ok := healthEventRemediationDecision(ctx, t, restConfig, client, nodeName, message)
+
+	return ok && d.closed && d.ruleSet == ruleSet && d.stopped && !d.remediated
+}
+
+// HealthEventRemediationSelected reports whether the newest event of the node with the message has a recorded
+// decision in which ruleSet selected action, and is closed as remediated.
+func HealthEventRemediationSelected(
+	ctx context.Context, t *testing.T, restConfig *rest.Config, client klient.Client,
+	nodeName, message, ruleSet, action string,
+) bool {
+	t.Helper()
+
+	d, ok := healthEventRemediationDecision(ctx, t, restConfig, client, nodeName, message)
+
+	return ok && d.closed && d.ruleSet == ruleSet && d.action == action && !d.stopped && d.remediated
+}
+
+// remediationDecision is the recorded remediation decision of an event, with its faultremediated value. closed is
+// false while faultremediated is not a boolean, which it is not until fault-remediation closes the event.
+type remediationDecision struct {
+	ruleSet    string
+	action     string
+	stopped    bool
+	closed     bool
+	remediated bool
+}
+
+// healthEventRemediationDecision reads the remediation decision of the newest event of the node with the message. The
+// event document is stored only in the datastore, so it reads MongoDB or PostgreSQL. ok is false until the decision
+// is recorded.
+func healthEventRemediationDecision(
+	ctx context.Context, t *testing.T, restConfig *rest.Config, client klient.Client, nodeName, message string,
+) (remediationDecision, bool) {
+	t.Helper()
+
 	var (
 		stdout string
 		found  bool
@@ -715,15 +751,15 @@ func HealthEventRemediationStopped(
 	if !found {
 		t.Logf("No MongoDB or PostgreSQL pod found for remediation decision lookup")
 
-		return false
+		return remediationDecision{}, false
 	}
 
-	return parseRemediationStop(stdout, ruleSet)
+	return parseRemediationDecision(stdout)
 }
 
-// parseRemediationStop reads the REMEDIATION_STOP line that mongoRemediationStop and
-// postgresRemediationStop print: the rule set, the stopped flag, and faultremediated.
-func parseRemediationStop(stdout, ruleSet string) bool {
+// parseRemediationDecision reads the REMEDIATION_STOP line that mongoRemediationStop and
+// postgresRemediationStop print: the rule set, the stopped flag, faultremediated, and the action.
+func parseRemediationDecision(stdout string) (remediationDecision, bool) {
 	for _, line := range strings.Split(stdout, "\n") {
 		fields, ok := strings.CutPrefix(strings.TrimSpace(line), "REMEDIATION_STOP\t")
 		if !ok {
@@ -731,26 +767,27 @@ func parseRemediationStop(stdout, ruleSet string) bool {
 		}
 
 		parts := strings.Split(fields, "\t")
-		if len(parts) != 3 {
-			return false
+		if len(parts) != 4 {
+			return remediationDecision{}, false
 		}
 
-		// faultremediated is not a boolean until fault-remediation closes the event.
-		stopped, stoppedErr := strconv.ParseBool(parts[1])
-		remediated, remediatedErr := strconv.ParseBool(parts[2])
-
-		if stoppedErr != nil || remediatedErr != nil {
-			return false
+		stopped, err := strconv.ParseBool(parts[1])
+		if err != nil {
+			return remediationDecision{}, false
 		}
 
-		return parts[0] == ruleSet && stopped && !remediated
+		remediated, err := strconv.ParseBool(parts[2])
+
+		return remediationDecision{
+			ruleSet: parts[0], action: parts[3], stopped: stopped, closed: err == nil, remediated: remediated,
+		}, true
 	}
 
-	return false
+	return remediationDecision{}, false
 }
 
-// mongoRemediationStop prints the rule set, the stopped flag, and faultremediated of the newest
-// matching event. MongoDB stores faultremediated as {value: bool}.
+// mongoRemediationStop prints the rule set, the stopped flag, faultremediated, and the action of the
+// newest matching event. MongoDB stores faultremediated as {value: bool}.
 func mongoRemediationStop(
 	ctx context.Context, t *testing.T, restConfig *rest.Config, client klient.Client,
 	mongoPod, nodeName, message string,
@@ -771,7 +808,8 @@ func mongoRemediationStop(
 			const fr = status.faultremediated;
 			const remediated = (fr !== null && typeof fr === "object") ? fr.value : fr;
 			print("REMEDIATION_STOP\t" + (decision.ruleset || "") + "\t" +
-				(decision.stopped === true ? "true" : "false") + "\t" + String(remediated));
+				(decision.stopped === true ? "true" : "false") + "\t" + String(remediated) + "\t" +
+				(decision.action || ""));
 		}
 	`, MongoDBDatabase, nodeName, message)
 
@@ -794,6 +832,7 @@ func postgresRemediationStop(
 				|| E'\t' || COALESCE(document #>> '{healtheventstatus,remediationdecision,stopped}', 'false')
 				|| E'\t' || COALESCE(document #>> '{healtheventstatus,faultremediated,value}',
 					document #>> '{healtheventstatus,faultremediated}', 'undefined')
+				|| E'\t' || COALESCE(document #>> '{healtheventstatus,remediationdecision,action}', '')
 			END
 		FROM health_events
 		WHERE node_name = '%s'

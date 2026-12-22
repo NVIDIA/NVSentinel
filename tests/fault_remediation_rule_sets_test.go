@@ -36,8 +36,10 @@ import (
 )
 
 const (
-	remediationStopLabelKey = "e2e.nvsentinel.nvidia.com/remediation-stop"
-	remediationStopRuleSet  = "e2e-remediation-stop"
+	remediationStopLabelKey   = "e2e.nvsentinel.nvidia.com/remediation-stop"
+	remediationStopRuleSet    = "e2e-remediation-stop"
+	remediationActionLabelKey = "e2e.nvsentinel.nvidia.com/remediation-action"
+	remediationActionRuleSet  = "e2e-remediation-action"
 )
 
 // TestFaultRemediationStopRuleSet checks a stop rule set that matches a node label. The node is
@@ -115,6 +117,71 @@ func TestFaultRemediationStopRuleSet(t *testing.T) {
 		require.True(t, node.Spec.Unschedulable, "a stopped node stays cordoned")
 		require.Equal(t, string(statemanager.RemediationStoppedLabelValue),
 			node.Labels[statemanager.NVSentinelStateLabelKey])
+
+		return ctx
+	})
+
+	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		return helpers.TeardownFaultRemediation(ctx, t, c)
+	})
+
+	testEnv.Test(t, feature.Feature())
+}
+
+// TestFaultRemediationActionRuleSet checks a rule set that selects the action for a matched node. The event recommends
+// CONTACT_SUPPORT, which has no entry in the deployed maintenance actions, so without the rule set the node reads
+// remediation-failed and gets no CR. The rule set sends it to RESTART_BM: fault-remediation creates a RebootNode CR,
+// records the rule set and the action on the event, and closes it as remediated.
+func TestFaultRemediationActionRuleSet(t *testing.T) {
+	feature := features.New("TestFaultRemediationActionRuleSet").WithLabel("suite", "fault-remediation")
+
+	var testCtx *helpers.RemediationTestContext
+
+	feature.Setup(func(ctx context.Context, setupT *testing.T, c *envconf.Config) context.Context {
+		client, err := c.NewClient()
+		require.NoError(setupT, err)
+
+		ctx, testCtx = helpers.SetupFaultRemediationTest(ctx, setupT, c, "")
+
+		// Registered on the parent test, so it runs after the feature teardown has released the node.
+		labelCtx := context.WithoutCancel(ctx)
+		t.Cleanup(func() {
+			cleanupCtx, cancel := context.WithTimeout(labelCtx, helpers.EventuallyWaitTimeout)
+			defer cancel()
+
+			assert.NoError(t, helpers.SetNodeLabel(cleanupCtx, client, testCtx.NodeName, remediationActionLabelKey, ""))
+		})
+
+		helpers.ApplyFaultRemediationRuleSets(ctx, setupT, t, c, "data/fr-action-rule-set.toml")
+
+		require.NoError(setupT,
+			helpers.SetNodeLabel(ctx, client, testCtx.NodeName, remediationActionLabelKey, "restart"))
+
+		return ctx
+	})
+
+	feature.Assess("a matched node is remediated with the selected action", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		client, err := c.NewClient()
+		require.NoError(t, err)
+
+		message := "action rule set remediation integration test " + string(uuid.NewUUID())
+		helpers.SendHealthEvent(ctx, t, helpers.NewHealthEvent(testCtx.NodeName).
+			WithErrorCode("79").
+			WithRecommendedAction(int(protos.RecommendedAction_CONTACT_SUPPORT)).
+			WithMessage(message))
+		helpers.WaitForNodesCordonState(ctx, t, client, []string{testCtx.NodeName}, true)
+
+		helpers.WaitForCR(ctx, t, client, testCtx.NodeName, helpers.RebootNodeGVK)
+		helpers.WaitForNodeLabel(ctx, t, client, testCtx.NodeName,
+			statemanager.NVSentinelStateLabelKey, string(statemanager.RemediationSucceededLabelValue))
+
+		err = wait.PollUntilContextTimeout(ctx, helpers.WaitInterval, helpers.EventuallyWaitTimeout, true,
+			func(ctx context.Context) (bool, error) {
+				return helpers.HealthEventRemediationSelected(ctx, t, client.RESTConfig(), client, testCtx.NodeName,
+					message, remediationActionRuleSet, "RESTART_BM"), nil
+			})
+		require.NoError(t, err,
+			"the health event must record RESTART_BM selected by "+remediationActionRuleSet+" and be closed as remediated")
 
 		return ctx
 	})
