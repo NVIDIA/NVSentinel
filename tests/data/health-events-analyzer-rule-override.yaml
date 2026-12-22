@@ -4,6 +4,7 @@ metadata:
   name: health-events-analyzer-config
   namespace: nvsentinel
 data:
+  # A portable rule, so that the same file runs on MongoDB and on PostgreSQL.
   config.toml: |
     [[rules]]
     name = "MultipleRemediations"
@@ -11,38 +12,9 @@ data:
     recommended_action = "CONTACT_SUPPORT"
     evaluate_rule = true
     processing_strategy = "STORE_ONLY"
-    stage = [
-      '''
-      {
-        "$match": {
-          "$expr": {
-            "$and": [
-              {
-                "$gte": [
-                  "$healthevent.generatedtimestamp.seconds",
-                  {"$subtract": ["this.healthevent.generatedtimestamp.seconds", 120]}
-                ]
-              },
-              {
-                "$lte": [
-                  "$healthevent.generatedtimestamp.seconds",
-                  "this.healthevent.generatedtimestamp.seconds"
-                ]
-              }
-            ]
-          }
-        }
-      }
-      ''',
-      '''
-      {
-        "$match": {
-          "healtheventstatus.faultremediated.value": true,
-          "healthevent.nodename": "this.healthevent.nodename",
-          "healthevent.isfatal": "this.healthevent.isfatal"
-        }
-      }
-      ''',
-      '{"$count": "count"}',
-      '{"$match": {"count": {"$gte": 2}}}'
-    ]
+    match = "count >= 2"
+
+    [rules.history]
+    window = "2m"
+    filter = "e.status.faultRemediated && e.isFatal == event.isFatal"
+    aggregate = "count"
