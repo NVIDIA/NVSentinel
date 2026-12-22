@@ -469,6 +469,18 @@ func TestBindGroup_Others_BindsTheKeyOfTheGroup(t *testing.T) {
 	assert.Equal(t, []any{"74", entityDoc("GPU_UUID", "GPU-B")}, args)
 }
 
+func TestCompileOthers_GroupAsAMacroVariable_FailsAtLoad(t *testing.T) {
+	for _, others := range []string{"e.errorCode.exists(group, group == '74')", "['a'].all(group, group in e.entities('X'))"} {
+		_, err := CompileOthers(others)
+
+		require.Error(t, err, others)
+		assert.Contains(t, err.Error(), "variable group shadows")
+	}
+
+	_, err := CompileOthers("e.errorCode.exists(c, c == group)")
+	require.NoError(t, err)
+}
+
 func TestCompileKey_ReadsTheKeyOfAnAggregate(t *testing.T) {
 	key, err := CompileKey(`e.errorCode[0]`)
 	require.NoError(t, err)

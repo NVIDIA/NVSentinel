@@ -485,6 +485,10 @@ func (r *Reconciler) evaluatePortableRule(ctx context.Context, span trace.Span,
 		var err error
 
 		results, err = rule.QueryHistory(ctx, r.datastore.HealthEventStore(), event.HealthEvent, event.RecordID)
+
+		duration := time.Since(startTime).Seconds()
+		ruleQueryDuration.WithLabelValues(rule.Name, string(r.datastore.Provider())).Observe(duration)
+
 		if err != nil {
 			totalEventProcessingError.WithLabelValues("rule_query_error").Inc()
 			tracing.RecordError(span, err)
@@ -492,8 +496,6 @@ func (r *Reconciler) evaluatePortableRule(ctx context.Context, span trace.Span,
 			return false, fmt.Errorf("query the history of rule %q: %w", rule.Name, err)
 		}
 
-		duration := time.Since(startTime).Seconds()
-		ruleQueryDuration.WithLabelValues(rule.Name, string(r.datastore.Provider())).Observe(duration)
 		span.AddEvent("rule_evaluation_duration_seconds", trace.WithAttributes(
 			attribute.Float64("rule_evaluation_duration_seconds", duration),
 		))

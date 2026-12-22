@@ -116,7 +116,8 @@ func analyzerHistoryIndex(name string, columns ...string) concurrentIndex {
 // EnsureAnalyzerHistoryIndexes builds the indexes of the history queries of health-events-analyzer, or repairs
 // them. It builds each CONCURRENTLY and outside the setup lock that every component takes at start, so health
 // event inserts continue and no other component waits for it. The analyzer calls it after it starts, and its
-// queries work without the indexes until the build ends.
+// queries work without the indexes until the build ends. It returns an error while another session builds an
+// index, so that the caller checks again: if that build fails, it leaves an invalid index.
 func (p *PostgreSQLDataStore) EnsureAnalyzerHistoryIndexes(ctx context.Context) error {
 	for _, index := range analyzerHistoryIndexes {
 		if err := ensureConcurrentIndex(ctx, p.db, index); err != nil {

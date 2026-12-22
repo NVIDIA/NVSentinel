@@ -28,7 +28,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.mongodb.org/mongo-driver/v2/bson"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
@@ -159,7 +158,9 @@ func portableResult(t *testing.T, ctx context.Context, rule config.HealthEventsA
 
 	if gated {
 		open, err := rule.Gate(event.HealthEvent)
-		if err != nil || !open {
+		require.NoError(t, err, rule.Name)
+
+		if !open {
 			return false
 		}
 	}
@@ -168,8 +169,9 @@ func portableResult(t *testing.T, ctx context.Context, rule config.HealthEventsA
 	require.NoError(t, err, rule.Name)
 
 	matched, err := rule.Matches(event.HealthEvent, results)
+	require.NoError(t, err, rule.Name)
 
-	return err == nil && matched
+	return matched
 }
 
 func (e replayEvent) describe() string {
@@ -230,7 +232,8 @@ func (s *mongoReplayStore) insert(t *testing.T, event datamodels.HealthEventWith
 	require.NoError(t, err)
 	require.Len(t, result.InsertedIDs, 1)
 
-	id, ok := result.InsertedIDs[0].(bson.ObjectID)
+	// The ID is a MongoDB ObjectID. Only store-client depends on the MongoDB driver, so read its hex form.
+	id, ok := result.InsertedIDs[0].(interface{ Hex() string })
 	require.True(t, ok, "inserted ID %T", result.InsertedIDs[0])
 
 	return id.Hex()

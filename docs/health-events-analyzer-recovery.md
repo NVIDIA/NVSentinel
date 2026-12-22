@@ -14,7 +14,7 @@ health-events-analyzer:
     enabled: true
 ```
 
-Add a recovery block to each rule that you want to recover. Use a different annotation key for each rule. This example is for a rule that detects repeated failures on one GPU:
+Recovery works only with `stage` rules on MongoDB. A portable rule with a recovery block stops the analyzer at start, so keep `health-events-analyzer.ruleFormat` at `stage`. Add a recovery block to each rule that you want to recover. Use a different annotation key for each rule. This example is for a rule that detects repeated failures on one GPU:
 
 ```toml
 [rules.recovery]

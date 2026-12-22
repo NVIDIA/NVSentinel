@@ -873,9 +873,14 @@ var changelogResumeIndex = concurrentIndex{
 }
 
 // ensureChangelogResumeIndex creates the changelog resume index, or repairs it, in the same way as
-// ensureIdempotencyIndex.
+// ensureIdempotencyIndex. A build that another session runs is left alone.
 func ensureChangelogResumeIndex(ctx context.Context, db *sql.DB) error {
-	return ensureConcurrentIndex(ctx, db, changelogResumeIndex)
+	err := ensureConcurrentIndex(ctx, db, changelogResumeIndex)
+	if errors.Is(err, datastore.ErrIndexBuildInProgress) {
+		return nil
+	}
+
+	return err
 }
 
 // ensureConcurrentIndex creates an index CONCURRENTLY, or repairs it: a build in progress is left alone, an
@@ -919,7 +924,7 @@ func ensureConcurrentIndexOnce(ctx context.Context, db *sql.DB, index concurrent
 		if building {
 			slog.Info("Index is being built by another session; leaving it alone", "index", index.name)
 
-			return nil
+			return fmt.Errorf("%s %s: %w", index.what, index.name, datastore.ErrIndexBuildInProgress)
 		}
 
 		if _, err := db.ExecContext(ctx, index.drop); err != nil {

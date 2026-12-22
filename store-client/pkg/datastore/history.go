@@ -62,6 +62,10 @@ func (q HealthEventHistoryQuery) Validate() error {
 	return nil
 }
 
+// ErrIndexBuildInProgress reports that another session builds an index of the history queries now, so the index
+// is not valid yet. If that build fails, it leaves an invalid index, so the caller checks again later.
+var ErrIndexBuildInProgress = errors.New("another session is building the index")
+
 // HistoryKeyKind is the field of a stored event that a HistoryKey reads.
 type HistoryKeyKind int
 

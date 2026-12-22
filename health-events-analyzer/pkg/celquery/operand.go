@@ -288,7 +288,7 @@ func (c *compiler) unrollAll(target ast.Expr, iterVar string, body ast.Expr) (no
 		return nil, err
 	}
 
-	if _, shadows := c.vars[iterVar]; shadows || iterVar == StoredVar || iterVar == TriggerVar {
+	if c.shadows(iterVar) {
 		return nil, unsupported("all() variable %s shadows another name", iterVar)
 	}
 
@@ -322,7 +322,7 @@ func (c *compiler) errorCodeExists(target ast.Expr, iterVar string, body ast.Exp
 		return nil, unsupported("exists() on %s; only e.errorCode.exists(c, c == v) is supported", describe(target))
 	}
 
-	if _, shadows := c.vars[iterVar]; shadows || iterVar == StoredVar || iterVar == TriggerVar {
+	if c.shadows(iterVar) {
 		return nil, unsupported("exists() variable %s shadows another name", iterVar)
 	}
 
@@ -376,6 +376,13 @@ func (c *compiler) errorCodeIn(e ast.Expr, list bool) (node, error) {
 
 		return nil
 	}), nil
+}
+
+// shadows reports whether a macro variable hides another name of the expression.
+func (c *compiler) shadows(iterVar string) bool {
+	_, bound := c.vars[iterVar]
+
+	return bound || iterVar == StoredVar || iterVar == TriggerVar || (c.group && iterVar == GroupVar)
 }
 
 func isIdent(e ast.Expr, name string) bool {

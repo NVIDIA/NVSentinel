@@ -16,6 +16,7 @@ package reconciler
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 
@@ -33,7 +34,7 @@ var analyzerIndexRetryDelay = time.Minute
 // startAnalyzerIndexBuild builds the indexes of the history queries in the background, when the datastore builds
 // them. The analyzer is their only reader, so it builds them, and no other component waits for the build. The
 // queries work without the indexes, so events are processed during the build. A failed build is logged and
-// tried again.
+// tried again, and so is a build that another session runs, until every index is valid.
 func (r *Reconciler) startAnalyzerIndexBuild(ctx context.Context, ds datastore.DataStore) {
 	builder, ok := ds.(analyzerIndexBuilder)
 	if !ok {
@@ -55,8 +56,13 @@ func (r *Reconciler) startAnalyzerIndexBuild(ctx context.Context, ds datastore.D
 				return
 			}
 
-			slog.ErrorContext(ctx, "Building the analyzer history indexes failed; trying again",
-				"error", err, "retry_in", analyzerIndexRetryDelay)
+			if errors.Is(err, datastore.ErrIndexBuildInProgress) {
+				slog.InfoContext(ctx, "Another session is building an analyzer history index; checking again",
+					"error", err, "retry_in", analyzerIndexRetryDelay)
+			} else {
+				slog.ErrorContext(ctx, "Building the analyzer history indexes failed; trying again",
+					"error", err, "retry_in", analyzerIndexRetryDelay)
+			}
 
 			select {
 			case <-ctx.Done():
