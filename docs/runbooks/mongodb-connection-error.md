@@ -381,6 +381,8 @@ mongodb-store:
 ```bash
 # Step 1: Apply the values with your normal Helm upgrade or Argo CD sync.
 # Without storageScaling.enableVolumeScaling, a changed size does not grow an existing PVC.
+# The operator grows the PVCs and recreates its StatefulSet by itself, so this path has no step
+# that deletes a StatefulSet.
 
 # Step 2: Watch the PVCs grow. The CAPACITY column shows the new size on every PVC.
 # If a PVC keeps its old size, stop the watch and go to Step 3 to check its FileSystemResizePending condition
@@ -403,13 +405,16 @@ For Bitnami:
 # Step 1: Grow the data PVC of every member. Name the PVCs, one per member: a label selector also
 # matches the mongodb-mongodump PVC when backups are enabled. The loop stops at the first error.
 # The size must not be smaller than the current size
-for i in 0 1 2; do
-  kubectl -n nvsentinel patch pvc "datadir-mongodb-$i" -p '{"spec":{"resources":{"requests":{"storage":"32Gi"}}}}' || break
+REPLICAS=$(kubectl -n nvsentinel get statefulset mongodb -o jsonpath='{.spec.replicas}')
+PVCS=$(for i in $(seq 0 $((REPLICAS - 1))); do echo "datadir-mongodb-$i"; done)
+for pvc in $PVCS; do
+  kubectl -n nvsentinel patch pvc "$pvc" -p '{"spec":{"resources":{"requests":{"storage":"32Gi"}}}}' || break
 done
 
 # Step 2: Check that every PVC accepted the new size. REQUEST must show 32Gi on every PVC.
-# If a patch failed, fix the cause and run Step 1 again. Do not continue until every PVC shows the new size
-kubectl -n nvsentinel get pvc datadir-mongodb-0 datadir-mongodb-1 datadir-mongodb-2 \
+# CAPACITY can take a minute longer. If a patch failed, fix the cause and run Step 1 again.
+# Do not continue until every PVC requests the new size
+kubectl -n nvsentinel get pvc $PVCS \
   -o custom-columns=NAME:.metadata.name,REQUEST:.spec.resources.requests.storage,CAPACITY:.status.capacity.storage
 
 # Step 3: If Argo CD syncs nvsentinel automatically, turn off automated sync (or use the Argo CD UI).
@@ -430,26 +435,14 @@ kubectl -n nvsentinel get statefulset mongodb
 
 # Step 6: Check that the filesystem of each member grew. The pods kept running, so a pod can still
 # have the old filesystem size. A FileSystemResizePending condition means that the pod must restart
-kubectl -n nvsentinel get pvc datadir-mongodb-0 -o jsonpath='{.status.conditions}'
+for pvc in $PVCS; do kubectl -n nvsentinel get pvc "$pvc" -o jsonpath='{.metadata.name}: {.status.conditions}{"\n"}'; done
 kubectl -n nvsentinel exec mongodb-0 -c mongodb -- df -h /bitnami/mongodb
 # If a filesystem did not grow, restart the pods as described in "Restarting the pods" below
 ```
 
 **Connecting to a running member:**
 
-The steps below use `mongosh`. The helper script in [Datastore Connection](datastore-connection.md) is not enough here. It connects only to `mongodb-0`, and its application certificate has `readWrite` access only to the NVSentinel database, so `rs.status()` and the oplog checks fail with `Unauthorized`. Instead, run `mongosh` inside a member that is running, as a user that can read the replica set status:
-
-```bash
-# Bitnami: the root user. The chart creates no read-only user that can read the replica set status
-# (the metrics exporter also uses root). The password stays inside the pod. Use any member that is running
-kubectl -n nvsentinel exec -it mongodb-1 -c mongodb -- bash -c 'mongosh "mongodb://localhost:27017/admin?directConnection=true" --tls --tlsCAFile /certs/mongodb-ca-cert --tlsCertificateKeyFile /certs/mongodb.pem --tlsAllowInvalidHostnames -u "$MONGODB_ROOT_USER" -p "$MONGODB_ROOT_PASSWORD" --authenticationDatabase admin'
-
-# Percona Operator: the read-only clusterMonitor user that the operator creates. The operator mounts its
-# credentials in the pod, so they stay inside the pod. Use any member that is running
-kubectl -n nvsentinel exec -it mongodb-rs0-1 -c mongod -- bash -c 'cat /etc/mongodb-ssl/tls.crt /etc/mongodb-ssl/tls.key > /tmp/client.pem && mongosh "mongodb://localhost:27017/admin?directConnection=true" --tls --tlsCAFile /etc/mongodb-ssl/ca.crt --tlsCertificateKeyFile /tmp/client.pem --tlsAllowInvalidHostnames -u "$(cat /etc/users-secret/MONGODB_CLUSTER_MONITOR_USER)" -p "$(cat /etc/users-secret/MONGODB_CLUSTER_MONITOR_PASSWORD)" --authenticationDatabase admin'
-```
-
-The server certificate is issued for the DNS name of the pod, not for `localhost`, so `--tlsAllowInvalidHostnames` is needed. The certificate is still checked against the CA. Both users can run every `mongosh` check in this section. The Bitnami root user can also change data, so use it only to read.
+The steps below use `mongosh`. The helper script in [Datastore Connection](datastore-connection.md) is not enough here, because its application certificate cannot run `rs.status()` or read the oplog statistics. Connect inside a member that is ready, as described in "Connect for Replica Set Checks" in [Datastore Connection](datastore-connection.md).
 
 **Restarting the pods:**
 
