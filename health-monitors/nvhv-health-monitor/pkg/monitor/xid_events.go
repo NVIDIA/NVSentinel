@@ -87,7 +87,7 @@ func (m *Monitor) xidEvents(results []verdict.Result) []*pb.HealthEvent {
 
 func (m *Monitor) xidFaultEvent(r verdict.Result, e verdict.XidEvent) *pb.HealthEvent {
 	gpu := m.xidGPU(r, e)
-	critical := r.Severity == verdict.Critical && !nonfatalNVLinkLine(r, e)
+	critical := r.Severity == verdict.Critical
 
 	action := pb.RecommendedAction_NONE
 	if critical {
@@ -110,17 +110,6 @@ func (m *Monitor) xidFaultEvent(r verdict.Result, e verdict.XidEvent) *pb.Health
 	}
 
 	return event
-}
-
-// nonfatalNVLinkLine reports an NVLink line (Xid 144-150) the driver marked
-// Nonfatal, in the check of its own Xid code. That check is CRITICAL when any
-// of the GPU's lines in the window is Fatal, so each line keeps its own
-// severity: a Nonfatal line logged after a Xid 154 None does not raise a fatal
-// fault again. The per-subtype checks (such as gpu_xid_149_25) keep their
-// result's severity.
-func nonfatalNVLinkLine(r verdict.Result, e verdict.XidEvent) bool {
-	return e.NVLink5 != nil && !e.NVLink5.Fatal &&
-		r.CheckID == "gpu_xid_"+strconv.FormatInt(e.XidCode, 10)
 }
 
 // xidAction maps the first remediation step. A GPU reset is asked for only
