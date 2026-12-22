@@ -46,10 +46,14 @@ type ladderEvent struct {
 	store          datastore.HealthEventStore
 }
 
-// selectAction sets the action of the event. An event on an escalation ladder gets the action of its tier (see
-// tryEscalation), and any other event its recorded or own action. It returns (result, err, true) when the escalation
-// finishes the event.
+// selectAction sets the action of the event. A rule set's action wins: the event does not start or move a ladder. An
+// event on an escalation ladder gets the action of its tier (see tryEscalation), and any other event its recorded or
+// own action. It returns (result, err, true) when the escalation finishes the event.
 func (r *FaultRemediationReconciler) selectAction(ctx context.Context, e ladderEvent) (ctrl.Result, error, bool) {
+	if e.doc.RuleSet != "" {
+		return ctrl.Result{}, nil, false
+	}
+
 	if res, err, done := r.tryEscalation(ctx, e); done {
 		return res, err, true
 	}

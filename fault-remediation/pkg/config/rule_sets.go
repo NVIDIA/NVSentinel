@@ -36,11 +36,12 @@ type RemediationRuleSet struct {
 	Remediation *RemediationOutcome `toml:"remediation" json:"remediation,omitempty"`
 }
 
-// RemediationOutcome is the remediation result of a rule set. This release accepts only stop.
-// action is absent on purpose: an action key stays undecoded, and startup rejects it until a
-// later change adds the field.
+// RemediationOutcome is the remediation result of a rule set: a stop, or the entry of
+// remediationActions that replaces the action of the event.
 type RemediationOutcome struct {
 	ruleset.Stop
+
+	Action string `toml:"action" json:"action,omitempty"`
 }
 
 var (
@@ -48,8 +49,12 @@ var (
 	_ ruleset.Outcome = RemediationOutcome{}
 )
 
-// ErrRemediationOutcome means the remediation outcome is not stop: true.
-var ErrRemediationOutcome = errors.New("invalid remediation outcome")
+var (
+	// ErrRemediationOutcome means the remediation outcome does not set exactly one of stop: true and action.
+	ErrRemediationOutcome = errors.New("invalid remediation outcome")
+	// ErrUnknownAction means a remediation action is not an entry of remediationActions.
+	ErrUnknownAction = errors.New("unknown remediation action")
+)
 
 // Outcome returns the remediation outcome. ok is false when the remediation key is absent.
 func (r RemediationRuleSet) Outcome() (ruleset.Outcome, bool) {
@@ -60,13 +65,13 @@ func (r RemediationRuleSet) Outcome() (ruleset.Outcome, bool) {
 	return r.Remediation, true
 }
 
-// Validate accepts only a stop. There is no other remediation outcome in this release.
+// Validate accepts exactly one of stop: true and action.
 func (o RemediationOutcome) Validate() error {
-	if o.Stopped() {
-		return nil
+	if o.Stopped() == (o.Action != "") {
+		return fmt.Errorf("%w: remediation must set exactly one of stop: true or action", ErrRemediationOutcome)
 	}
 
-	return fmt.Errorf("%w: remediation.stop must be true", ErrRemediationOutcome)
+	return nil
 }
 
 // Load reads the TOML configuration at path and validates it: Validate first, then
@@ -96,10 +101,25 @@ func Load(path string) (*TomlConfig, error) {
 //
 // A rule set with enabled set to false is checked too, so it fails at startup rather than when
 // an operator enables it. A HealthEvent rule is allowed: fault-remediation decides for each
-// event, so a stop can depend on the fault.
+// event, so a stop or an action can depend on the fault. An action must be an entry of
+// remediationActions.
 func (c *TomlConfig) ValidateRuleSets(md toml.MetaData) error {
 	return errors.Join(
 		ruleset.CheckUndecoded(md, remediationOutcomeKey),
-		ruleset.Validate(c.RuleSets, remediationOutcomeKey, nil),
+		ruleset.Validate(c.RuleSets, remediationOutcomeKey, c.checkAction),
 	)
+}
+
+// checkAction rejects an action that is not an entry of remediationActions.
+func (c *TomlConfig) checkAction(r RemediationRuleSet) error {
+	action := r.Remediation.Action
+	if action == "" {
+		return nil
+	}
+
+	if _, ok := c.RemediationActions[action]; !ok {
+		return fmt.Errorf("%w: remediation.action %q is not an entry of remediationActions", ErrUnknownAction, action)
+	}
+
+	return nil
 }

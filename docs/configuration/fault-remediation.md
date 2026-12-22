@@ -200,8 +200,8 @@ The maintenance template is a Go template that generates the Kubernetes CR YAML 
 - `.NodeName` (string) - Name of the node that needs maintenance
 - `.HealthEventID` (string) - Unique ID of the triggering health event
 - `.HealthEvent` (HealthEvent) - The entire content of the triggering health event
-- `.RecommendedAction` (int) - Numeric action code from the health event (see [RecommendedAction Enum](../health-event-data-model.md#recommendedaction-enum)). For an escalation ladder, the code of the tier that the CR runs, or `27` (`CUSTOM`) for a custom action
-- `.RecommendedActionName` (string) - Action name from the health event. For an escalation ladder, the tier that the CR runs
+- `.RecommendedAction` (int) - Numeric code of the action that the CR runs (see [RecommendedAction Enum](../health-event-data-model.md#recommendedaction-enum)), or `27` (`CUSTOM`) for a custom action. This is the action of the health event, the tier of an escalation ladder, or the action that a [rule set](#rule-sets) selects
+- `.RecommendedActionName` (string) - Name of the action that the CR runs: the action of the health event, the tier of an escalation ladder, or the action that a rule set selects. The action of the health event itself is in `.HealthEvent`
 - `.ImpactedEntityScopeValue` (string) - The GPU_UUID used in COMPONENT_RESET remediation actions
 - `.TraceID` (string) - Trace ID from the health event metadata
 - `.SpanID` (string) - Span ID of the fault-remediation span
@@ -344,9 +344,14 @@ When the health monitor reports the fault healthy, fault-remediation clears the 
 
 Only database mode escalates. In [Kubernetes mode](./kubernetes-mode.md), fault-remediation runs the first tier of each ladder.
 
+A [rule set](#rule-sets) that selects an action takes precedence over the ladder of the health event.
+
 ## Rule Sets
 
-A rule set selects health events. When a health event matches a stop rule set, fault-remediation does not remediate the node for that health event. It creates no maintenance CR. The node stays cordoned. Use a stop rule set to turn off remediation for a group of nodes, or for a type of fault.
+A rule set selects health events, and it either stops the remediation or selects the action.
+
+- When a health event matches a stop rule set, fault-remediation does not remediate the node for that health event. It creates no maintenance CR. The node stays cordoned. Use a stop rule set to turn off remediation for a group of nodes, or for a type of fault.
+- When a health event matches a rule set with `action`, fault-remediation uses that entry of `maintenance.actions` in place of the action of the health event. Use an action rule set to repair a group of nodes in a different way, for example to replace a VM where other nodes reset the GPU.
 
 ```yaml
 fault-remediation:
@@ -368,9 +373,18 @@ fault-remediation:
             expression: "event.errorCode != null && '79' in event.errorCode"
       remediation:
         stop: true
+    - name: partner-repair
+      match:
+        all:
+          - kind: Node
+            expression: >-
+              "example.com/repair" in node.metadata.labels &&
+              node.metadata.labels["example.com/repair"] == "partner"
+      remediation:
+        action: EXTERNAL_REPAIR
 ```
 
-The first rule set stops remediation for a node with the label `example.com/hold=investigate`. The second stops remediation for every health event with XID 79. A health event without an error code has a null `errorCode`, so the rule tests for null first. Other health events use the configured `maintenance.actions`.
+The first rule set stops remediation for a node with the label `example.com/hold=investigate`. The second stops remediation for every health event with XID 79. A health event without an error code has a null `errorCode`, so the rule tests for null first. The third sends each health event of a node with the label `example.com/repair=partner` to the `EXTERNAL_REPAIR` entry of `maintenance.actions`. Other health events use the entry for their own action.
 
 `ruleSets: []` is the default.
 
@@ -382,7 +396,8 @@ The first rule set stops remediation for a node with the label `example.com/hold
 | `enabled` | No | Set this to `false` to skip the rule set. The default is `true`. |
 | `priority` | No | The highest number wins. The default is `0`. Equal numbers keep the list order. |
 | `match` | Yes | Set `all` or `any`. Do not set both. Each list needs at least one rule. |
-| `remediation.stop` | Yes | Set this to `true`. This stops the remediation. |
+| `remediation.stop` | One of `stop` and `action` | Set this to `true` to stop the remediation. |
+| `remediation.action` | One of `stop` and `action` | A key of `maintenance.actions`. Fault-remediation uses this entry in place of the action of the health event. |
 
 `match.all` matches when every rule matches. `match.any` matches when one rule matches.
 
@@ -395,7 +410,7 @@ Test for a label key before you read the value. A missing key makes the rule fai
 
 In an `all` list, a rule that returns `false` decides the result, even if another rule fails. In an `any` list, a rule that returns `true` decides the result. Refer to [Evaluation errors](#evaluation-errors).
 
-Helm checks the structure of each rule set and fails the install or upgrade on an error. Fault-remediation checks the syntax of each expression at startup and does not start on an error. Use `helm upgrade --wait` to wait for the new pod to become ready.
+Helm checks the structure of each rule set, and that each `action` is a key of `maintenance.actions`. It fails the install or upgrade on an error. Fault-remediation checks the same at startup, and also checks the syntax of each expression at startup and does not start on an error. Use `helm upgrade --wait` to wait for the new pod to become ready.
 
 ### What a stop does
 
@@ -410,6 +425,20 @@ For a match, fault-remediation:
 - Closes the health event as not remediated. A stop does not count against `maxRemediationAttempts`, and a health-events-analyzer rule that counts remediations does not count it.
 
 A health event that already has a recorded action keeps it. A rule set that you add later does not stop it.
+
+### What an action does
+
+Fault-remediation evaluates the rule sets at the same point as for a stop. For a match, the entry that the rule set selects replaces the action of the health event in each later step:
+
+- The check for an action that has no entry. A rule set can select an entry for a health event whose own action has no entry, so the node is remediated and does not read `remediation-failed`.
+- The equivalence group, the check for an existing maintenance CR, and the `maxRemediationAttempts` count of the entry.
+- The maintenance CR and its template. `.RecommendedAction` and `.RecommendedActionName` in the template are the selected entry. Refer to [Available Template Variables](#available-template-variables).
+
+Fault-remediation records the name of the rule set and the selected entry on the health event, before it runs the log collector. A retry of the same health event keeps the entry, and it does not evaluate the rule sets again. So if you change a node label or a rule set while a maintenance CR runs, that CR continues.
+
+A rule set takes precedence over an [escalation ladder](#escalation-ladders). When a health event with a ladder matches a rule set with `action`, fault-remediation runs the selected entry and does not start the ladder for that health event.
+
+**Partial drains.** With `partialDrainEnabled`, node-drainer evicts only the pods that use the failed GPU for a `COMPONENT_RESET` health event. If a rule set selects an entry that acts on the full node for such a health event, for example a reboot or a VM replacement, the drain does not cover the action. Fault-remediation does not create the maintenance CR, because it would stop pods that were not evicted. It retries the health event until the configuration changes or the quarantine ends. Select an entry with the same `impactedEntityScope` for these health events, or match a rule only on health events that get a full drain.
 
 A health event that a [node-drainer stop rule set](./node-drainer-rule-sets.md) stopped never reaches fault-remediation, because node-drainer does not drain the node.
 
