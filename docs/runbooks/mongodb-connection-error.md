@@ -390,8 +390,10 @@ kubectl -n nvsentinel get pvc -w | grep mongodb
 
 # Step 3: Check that the filesystem of each member grew. A PVC can show the new size before the
 # filesystem does. A FileSystemResizePending condition means that the pod must restart to finish
-kubectl -n nvsentinel get pvc mongod-data-mongodb-rs0-0 -o jsonpath='{.status.conditions}'
-kubectl -n nvsentinel exec mongodb-rs0-0 -c mongod -- df -h /data/db
+for pod in $(kubectl -n nvsentinel get pods -l app.kubernetes.io/component=mongod -o jsonpath='{.items[*].metadata.name}'); do
+  kubectl -n nvsentinel get pvc "mongod-data-$pod" -o jsonpath='{.metadata.name}: {.status.conditions}{"\n"}'
+  kubectl -n nvsentinel exec "$pod" -c mongod -- df -h /data/db
+done
 # If a filesystem did not grow, restart the pods as described in "Restarting the pods" below
 
 # Step 4: Watch the replica set recover. STATUS must show ready
@@ -435,8 +437,10 @@ kubectl -n nvsentinel get statefulset mongodb
 
 # Step 6: Check that the filesystem of each member grew. The pods kept running, so a pod can still
 # have the old filesystem size. A FileSystemResizePending condition means that the pod must restart
-for pvc in $PVCS; do kubectl -n nvsentinel get pvc "$pvc" -o jsonpath='{.metadata.name}: {.status.conditions}{"\n"}'; done
-kubectl -n nvsentinel exec mongodb-0 -c mongodb -- df -h /bitnami/mongodb
+for i in $(seq 0 $((REPLICAS - 1))); do
+  kubectl -n nvsentinel get pvc "datadir-mongodb-$i" -o jsonpath='{.metadata.name}: {.status.conditions}{"\n"}'
+  kubectl -n nvsentinel exec "mongodb-$i" -c mongodb -- df -h /bitnami/mongodb
+done
 # If a filesystem did not grow, restart the pods as described in "Restarting the pods" below
 ```
 
@@ -495,6 +499,7 @@ kubectl -n nvsentinel delete job -l app.kubernetes.io/name=create-mongodb-databa
 Then connect with `mongosh` as described in "Connecting to a running member" and check that the TTL index exists:
 
 ```javascript
+use HealthEventsDatabase
 db.HealthEvents.getIndexes()
 // An index on createdAt must show expireAfterSeconds.
 // With fault-quarantine enabled, the value is four times collectionExpirySeconds.
@@ -505,6 +510,7 @@ db.HealthEvents.getIndexes()
 Find what uses the space, then lower the retention or grow the volume. Run this in `mongosh`:
 
 ```javascript
+use HealthEventsDatabase
 db.stats()
 db.HealthEvents.stats()                              // storageSize shows what HealthEvents uses
 db.getSiblingDB("local").oplog.rs.stats()            // the oplog size is also part of the volume

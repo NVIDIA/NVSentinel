@@ -89,7 +89,7 @@ kubectl -n nvsentinel exec -it "$POD" -c mongodb -- mongosh "mongodb://localhost
 
 ### 4. Query Health Events
 
-After you connect, you can query the datastore:
+After you connect, you can query the datastore. The helper script selects `HealthEventsDatabase`. The sessions in section 3 start in `admin`, so run `use HealthEventsDatabase` first:
 
 **Count total health events:**
 

@@ -77,7 +77,7 @@ if [ -z "$KUBE_CONTEXT" ]; then
     exit 1
 fi
 
-CERT_DIR="$HOME/.nvsentinel/certs/$KUBE_CONTEXT"
+CERT_DIR="$HOME/.nvsentinel/certs/$KUBE_CONTEXT/$NAMESPACE"
 
 if command -v mongosh &> /dev/null; then
     MONGOSH_CMD="mongosh"
@@ -135,7 +135,7 @@ print_success "MongoDB pod is running"
 if [ ! -d "$CERT_DIR" ]; then
     mkdir -p "$CERT_DIR"
     chmod 700 "$CERT_DIR"
-    print_status "Created certificate directory for context '$KUBE_CONTEXT': $CERT_DIR"
+    print_status "Created certificate directory for context '$KUBE_CONTEXT' and namespace '$NAMESPACE': $CERT_DIR"
 fi
 
 print_status "Fetching MongoDB certificates from Kubernetes secret..."
