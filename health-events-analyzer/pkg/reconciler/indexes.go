@@ -23,7 +23,8 @@ import (
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
 
-// analyzerIndexBuilder is a datastore that builds the indexes of the analyzer's history queries: PostgreSQL.
+// analyzerIndexBuilder is implemented by a datastore whose history-query indexes the analyzer builds itself. Only
+// PostgreSQL implements it; the MongoDB index comes from the chart's init script.
 type analyzerIndexBuilder interface {
 	EnsureAnalyzerHistoryIndexes(ctx context.Context) error
 }
