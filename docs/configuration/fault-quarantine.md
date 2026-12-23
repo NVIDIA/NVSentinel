@@ -227,6 +227,16 @@ Time window for tracking cordon events. The circuit breaker counts unique node c
 
 `fault_quarantine_breaker_utilization` reports the recent cordon count as a fraction of managed nodes.
 
+`fault_quarantine_breaker_nodes` reports the managed node count that the breaker measures its percentages against. When the breaker has a standing bound, `fault_quarantine_breaker_cordoned_nodes` reports the number of nodes that NVSentinel holds quarantined. `fault_quarantine_breaker_cordoned_threshold_nodes{bound}` then reports the threshold of the standing bound in nodes. In [Kubernetes mode](./kubernetes-mode.md#circuit-breaker), the breaker has a standing bound by default. In that mode, a threshold that `maxCordonedPercentage` gives is at least 2 nodes.
+
+Each `fault_quarantine_breaker_*` metric has a `group` label that names the breaker. The value is `default`.
+
+The breaker sets each of these metrics, except the state, only when it evaluates its bounds. With a datastore, it evaluates its bounds before fault-quarantine acts on a health event. In [Kubernetes mode](./kubernetes-mode.md#circuit-breaker), it evaluates its bounds in each pass that has a node to quarantine or to release. Thus, each of these metrics shows the value at the last evaluation that set it. After fault-quarantine quarantines or releases a node, the metrics show that change only from the next evaluation. Between two evaluations, the metrics do not change.
+
+The breaker sets `fault_quarantine_breaker_cordoned_nodes` and `fault_quarantine_breaker_cordoned_threshold_nodes` only when it reads the number of quarantined nodes. It does not read that number when the managed node count is zero. It also does not read that number when a window bound trips the breaker in the same evaluation. The two metrics then keep their last values. If the breaker did not read that number since the pod started, the two metrics have no series.
+
+While the breaker is `TRIPPED`, it does not evaluate its bounds. Thus, each of these metrics except the state keeps its last value. After a restart, only the state and the utilization have a series until the first evaluation.
+
 ### Configuration Examples
 
 Aggressive:
