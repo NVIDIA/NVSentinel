@@ -33,6 +33,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
+	annotationutil "github.com/nvidia/nvsentinel/commons/pkg/annotation"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/coldstart"
@@ -42,6 +43,7 @@ import (
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/eventwatcher"
 	healthEventsAnnotation "github.com/nvidia/nvsentinel/fault-quarantine/pkg/healthEventsAnnotation"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/informer"
+	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/validation"
 	"github.com/nvidia/nvsentinel/store-client/pkg/client"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
@@ -363,13 +365,21 @@ func TestRemoveFinalRecoveredEventRetainsAnnotationUntilUnquarantineSucceeds(t *
 
 	clientset := fake.NewSimpleClientset(&corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "node-a",
+			Name:            "node-a",
+			ResourceVersion: "42",
 			Annotations: map[string]string{
 				common.QuarantineHealthEventAnnotationKey: string(annotationJSON),
 			},
 		},
 	})
 	r := &Reconciler{k8sClient: &informer.FaultQuarantineClient{Clientset: clientset}}
+	r.validationClient, err = validation.NewValidationClient(config.TomlConfig{}, r.k8sClient, nil)
+	require.NoError(t, err)
+	// Even without validation, a metadata-only cleanup must conflict with a concurrent handoff.
+	clientset.PrependReactor("patch", "nodes", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		require.Contains(t, string(action.(k8stesting.PatchAction).GetPatch()), `"resourceVersion":"42"`)
+		return false, nil, nil
+	})
 
 	updated, err := r.removeEventFromAnnotation(ctx, event)
 	require.NoError(t, err)
@@ -389,6 +399,60 @@ func TestRemoveFinalRecoveredEventRetainsAnnotationUntilUnquarantineSucceeds(t *
 	require.NoError(t, err)
 	assert.NotContains(t, node.Annotations, common.QuarantineHealthEventAnnotationKey,
 		"the successful atomic unquarantine must consume the retained retry marker")
+}
+
+func TestRecoveryWithValidationDisabledPreservesUnconfirmedHandoff(t *testing.T) {
+	for _, state := range []string{annotationutil.Creating, annotationutil.Suspended, annotationutil.Confirmed} {
+		t.Run(state, func(t *testing.T) {
+			ctx := coldstart.WithRecoveryContext(t.Context())
+			event := &protos.HealthEvent{NodeName: "node-a", CheckName: "GpuXidError", Agent: "gpu-health-monitor",
+				EntitiesImpacted: []*protos.Entity{{EntityType: "GPU", EntityValue: "0"}}}
+			faults := healthEventsAnnotation.NewHealthEventsAnnotationMap()
+			require.True(t, faults.AddOrUpdateEvent(event))
+			raw, err := json.Marshal(faults)
+			require.NoError(t, err)
+			annotations := map[string]string{
+				common.QuarantineHealthEventAnnotationKey:           string(raw),
+				common.QuarantineHealthEventIsCordonedAnnotationKey: common.QuarantineHealthEventIsCordonedAnnotationValueTrue,
+			}
+
+			// An earlier confirmed request must not mask an interrupted one.
+			confirmed := annotationutil.Handoff{NodeUID: "uid", Session: "s1", RecoveryID: "h1", RequestName: "vr1",
+				Tests: []string{"basic"}, State: annotationutil.Confirmed, RequestUID: "uid1"}
+			h := annotationutil.Handoffs{Entries: []annotationutil.Handoff{confirmed}}
+			if state != annotationutil.Confirmed {
+				pending := annotationutil.Handoff{NodeUID: "uid", Session: "s2", RecoveryID: "h2", RequestName: "vr2",
+					Tests: []string{"basic"}, State: state}
+				if state == annotationutil.Creating {
+					pending.Snapshot = annotationutil.Snapshot(string(raw))
+				}
+				h.Entries = append(h.Entries, pending)
+			}
+			require.NoError(t, h.Store(annotations))
+			clientset := fake.NewSimpleClientset(&corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: event.NodeName, UID: "uid", Annotations: annotations},
+				Spec:       corev1.NodeSpec{Unschedulable: true},
+			})
+			r := NewReconciler(ReconcilerConfig{}, &informer.FaultQuarantineClient{Clientset: clientset}, nil)
+			r.SetLabelKeys("nvsentinel.nvidia.com/")
+			event.IsHealthy, event.Id = true, "h2"
+			status, err := r.handleAlreadyQuarantinedNode(ctx, event, nil, rulesetsConfig{})
+			require.NoError(t, err)
+			require.NotNil(t, status)
+			node, err := clientset.CoreV1().Nodes().Get(ctx, event.NodeName, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Equal(t, annotations[annotationutil.HandoffKey], node.Annotations[annotationutil.HandoffKey])
+			if state == annotationutil.Confirmed {
+				require.Equal(t, model.UnQuarantined, *status)
+				require.False(t, node.Spec.Unschedulable)
+				require.NotContains(t, node.Annotations, common.QuarantineHealthEventAnnotationKey)
+				return
+			}
+			require.Equal(t, model.AlreadyQuarantined, *status)
+			require.True(t, node.Spec.Unschedulable)
+			require.Equal(t, annotations, node.Annotations)
+		})
+	}
 }
 
 func TestRecoveryTransientRuleEvaluationAppliesNoPartialActionsBeforeRetry(t *testing.T) {

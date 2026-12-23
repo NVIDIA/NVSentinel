@@ -147,6 +147,7 @@ var (
 
 	// Sentinel errors for better error handling
 	errNoQuarantineAnnotation = fmt.Errorf("no quarantine annotation")
+	errUnconfirmedHandoff     = errors.New("unconfirmed validation handoff")
 	// errQuarantinedNodeNotUpdated marks an event on an already-quarantined node whose node update did not happen.
 	errQuarantinedNodeNotUpdated = errors.New("quarantined node was not updated")
 
@@ -2355,6 +2356,8 @@ func (r *Reconciler) performUncordon(
 		isUnCordon = false
 
 		span.SetAttributes(attribute.Bool("fault_quarantine.validation_request.created", true))
+	} else {
+		cleanup = r.checkUnconfirmedHandoffs
 	}
 
 	if !r.breakerActive() {
@@ -2374,6 +2377,13 @@ func (r *Reconciler) performUncordon(
 		labelsMap,
 		cleanup,
 	); err != nil {
+		if errors.Is(err, errUnconfirmedHandoff) {
+			slog.WarnContext(ctx, "Keeping quarantine for an unfinished validation handoff",
+				"node", event.NodeName, "error", err)
+
+			return true, nil
+		}
+
 		slog.ErrorContext(ctx, "Failed to untaint and uncordon node", "node", event.NodeName, "error", err)
 		countProcessingError(err, "untaint_and_uncordon_error")
 		tracing.RecordError(span, err)
@@ -2395,6 +2405,27 @@ func (r *Reconciler) performUncordon(
 	)
 
 	return false, nil
+}
+
+// A restart can disable validation after a request was sent but before its
+// creation was confirmed. Do not remove the quarantine that protects the retry.
+func (r *Reconciler) checkUnconfirmedHandoffs(node *corev1.Node) error {
+	if r.nodeStore != nil {
+		return nil // NodeHealth does not use the database handoff.
+	}
+
+	h, err := annotationutil.ReadHandoffs(node.Annotations[annotationutil.HandoffKey])
+	if err != nil {
+		return fmt.Errorf("%w: %w", errUnconfirmedHandoff, err)
+	}
+
+	for _, entry := range h.Entries {
+		if entry.State != annotationutil.Confirmed {
+			return fmt.Errorf("%w: request %q is %s", errUnconfirmedHandoff, entry.RequestName, entry.State)
+		}
+	}
+
+	return nil
 }
 
 func (r *Reconciler) buildUncordonLabelsToRemove(ruleLabelsToRemove []config.Label,
