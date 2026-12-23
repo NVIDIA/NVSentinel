@@ -596,7 +596,7 @@ A completed Job is immutable. A change of `oplogSizeMB` (or of the replica-membe
 
 With the default probe periods, the liveness and readiness probes open 45 connections to each member in a minute. mongod logs six lines for each connection, so the probes write most of the log of a member.
 
-The chart sets `mongodb.disableSystemLog: true`, and the Bitnami image writes it as `systemLog.quiet: true`. mongod then does not log `Connection accepted`, `Accepted TLS connection from peer`, `client metadata` and `Connection ended`, for the probes and for all other clients. It also does not log the `CMD:` line of a `collMod`, `drop`, `dropIndexes` or `validate` command, and the `Wrote oplog entry` line of a DDL command. Thus, a `collMod` leaves no line in the log.
+The chart sets `mongodb.disableSystemLog: true`, and the Bitnami image writes it as `systemLog.quiet: true`. mongod then does not log `Connection accepted`, `Accepted TLS connection from peer`, `client metadata` and `Connection ended`, for the probes and for all other clients. It also does not log the `CMD:` line of a `collMod`, `drop`, `dropIndexes` or `validate` command, and the `Wrote oplog entry` line of a DDL command. Thus, a `collMod` leaves no line in the log unless it is a slow query.
 
 For each probe connection, mongod still logs `Ingress TLS handshake complete` and `Client connecting with server's own TLS certificate`. It also still logs the result of each authentication, slow queries, elections, and each collection and index that it creates or drops.
 
