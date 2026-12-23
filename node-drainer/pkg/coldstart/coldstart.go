@@ -42,6 +42,9 @@ type Dependencies struct {
 	DatabaseClient     client.DatabaseClient
 	HealthEventStore   datastore.HealthEventStore
 	ColdStartAfterTime time.Time
+	// DeleteCustomDrainCR deletes the DrainRequest of an event. Cold start calls it for a record that it
+	// tombstones, because no pass processes that event again.
+	DeleteCustomDrainCR func(ctx context.Context, nodeName string, event datastore.Event) error
 }
 
 // Handle re-processes events that were in-progress or quarantined during a restart.
@@ -56,7 +59,8 @@ type Dependencies struct {
 // uncordoned node drain-succeeded, which fault-remediation then turns into an orphaned
 // remediation-failed label. To avoid that, each quarantine record is checked against
 // later UnQuarantined/Cancelled events for the same node; stale records are tombstoned
-// instead of re-queued.
+// instead of re-queued. The DrainRequest of a stale record is deleted first, as a pass
+// does when it cancels the event.
 func Handle(ctx context.Context, deps Dependencies) error {
 	slog.InfoContext(ctx, "Querying for events requiring processing")
 
@@ -132,7 +136,12 @@ func processColdStartEvent(
 		return
 	}
 
-	if skipStaleColdStartEvent(ctx, resolver, dbAdapter, parsed, nodeName, documentID, he.CreatedAt) {
+	deleteCustomDrainCR := func(ctx context.Context) error {
+		return deps.DeleteCustomDrainCR(ctx, nodeName, he.RawEvent)
+	}
+
+	if skipStaleColdStartEvent(ctx, resolver, dbAdapter, parsed, nodeName, documentID, he.CreatedAt,
+		deleteCustomDrainCR) {
 		return
 	}
 
@@ -187,10 +196,10 @@ func parseColdStartEvent(
 }
 
 // skipStaleColdStartEvent reports whether a quarantine record should be skipped because
-// its quarantine session has already ended. When it decides to skip, it also tombstones
-// the record so future restarts do not replay it. It returns false (do not skip) for
-// non-quarantine records and when session state cannot be determined, so genuine drains
-// are never silently dropped.
+// its quarantine session has already ended. When it decides to skip, it also deletes the
+// DrainRequest of the record and tombstones the record so future restarts do not replay
+// it. It returns false (do not skip) for non-quarantine records and when session state
+// cannot be determined, so genuine drains are never silently dropped.
 func skipStaleColdStartEvent(
 	ctx context.Context,
 	resolver *quarantineSessionResolver,
@@ -199,6 +208,7 @@ func skipStaleColdStartEvent(
 	nodeName string,
 	documentID any,
 	eventCreatedAt time.Time,
+	deleteCustomDrainCR func(ctx context.Context) error,
 ) bool {
 	// Staleness only applies to active quarantine records. UnQuarantined/Cancelled are
 	// the session-end signals we compare against, so they must never be tombstoned.
@@ -220,6 +230,15 @@ func skipStaleColdStartEvent(
 
 	slog.InfoContext(ctx, "Skipping stale cold start event from an ended quarantine session",
 		"nodeName", nodeName, "eventCreatedAt", eventCreatedAt)
+
+	// A tombstoned record does not match the cold start query again. The record stays as it is after a
+	// failed deletion, so the next start deletes the DrainRequest.
+	if deleteErr := deleteCustomDrainCR(ctx); deleteErr != nil {
+		slog.ErrorContext(ctx, "Failed to delete the custom drain CR of a stale cold start event",
+			"error", deleteErr, "nodeName", nodeName)
+
+		return true
+	}
 
 	if markErr := tombstoneStaleQuarantineEvent(ctx, dbAdapter, documentID); markErr != nil {
 		slog.ErrorContext(ctx, "Failed to tombstone stale cold start event",
