@@ -1,4 +1,4 @@
-// Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+// Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,9 +17,57 @@ package client
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
+
+func TestIsNoDocumentsError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "nil error",
+			err:  nil,
+			want: false,
+		},
+		{
+			name: "ErrNoDocuments sentinel",
+			err:  ErrNoDocuments,
+			want: true,
+		},
+		{
+			name: "wrapped ErrNoDocuments",
+			err:  fmt.Errorf("query failed: %w", ErrNoDocuments),
+			want: true,
+		},
+		{
+			name: "mongo no documents message",
+			err:  errors.New("mongo: no documents in result"),
+			want: true,
+		},
+		{
+			name: "generic no documents message",
+			err:  errors.New("no documents in result"),
+			want: true,
+		},
+		{
+			name: "unrelated error",
+			err:  errors.New("connection refused"),
+			want: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsNoDocumentsError(tc.err); got != tc.want {
+				t.Fatalf("IsNoDocumentsError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
 
 type stubDatabaseClient struct {
 	DatabaseClient

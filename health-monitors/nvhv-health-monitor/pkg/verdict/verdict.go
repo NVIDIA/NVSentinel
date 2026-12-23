@@ -116,8 +116,6 @@ func (e XidEvent) Position() int64 {
 // NVLink5Detail is the decoded part of an NVLink5 line (Xid 144-150).
 type NVLink5Detail struct {
 	SubComponent string `json:"sub_component"`
-	// Fatal is true when the driver marked the line Fatal, false for Nonfatal.
-	Fatal bool `json:"fatal"`
 }
 
 // RecoveryAction is the change an Xid 154 line reports, as hex codes such as

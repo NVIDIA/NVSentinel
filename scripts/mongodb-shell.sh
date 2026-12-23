@@ -23,8 +23,9 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
-NAMESPACE="nvsentinel"
-POD_NAME="mongodb-0"
+NAMESPACE="${NAMESPACE:-nvsentinel}"
+# Empty: connect to the first ready member (Bitnami mongodb-*, Percona mongodb-rs0-*)
+POD_NAME="${POD_NAME:-}"
 LOCAL_PORT="27017"
 REMOTE_PORT="27017"
 SECRET_NAME="mongo-app-client-cert-secret"
@@ -76,7 +77,7 @@ if [ -z "$KUBE_CONTEXT" ]; then
     exit 1
 fi
 
-CERT_DIR="$HOME/.nvsentinel/certs/$KUBE_CONTEXT"
+CERT_DIR="$HOME/.nvsentinel/certs/$KUBE_CONTEXT/$NAMESPACE"
 
 if command -v mongosh &> /dev/null; then
     MONGOSH_CMD="mongosh"
@@ -88,19 +89,42 @@ fi
 
 print_status "Starting MongoDB connection setup..."
 
-if ! kubectl get namespace $NAMESPACE &> /dev/null; then
+if ! kubectl get namespace "$NAMESPACE" &> /dev/null; then
     print_error "Namespace '$NAMESPACE' not found"
     exit 1
 fi
 
-if ! kubectl get pod $POD_NAME -n $NAMESPACE &> /dev/null; then
+# Print the first ready pod that matches a label selector
+first_ready_pod() {
+    kubectl get pods -n "$NAMESPACE" -l "$1" \
+        -o jsonpath='{range .items[*]}{.metadata.name} {.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' \
+        2>/dev/null | awk '$2 == "True" {print $1; exit}'
+}
+
+if [ -z "$POD_NAME" ]; then
+    # Percona Operator members, then Bitnami members
+    POD_NAME=$(first_ready_pod "app.kubernetes.io/component=mongod")
+    if [ -z "$POD_NAME" ]; then
+        POD_NAME=$(first_ready_pod "app.kubernetes.io/name=mongodb,app.kubernetes.io/component=mongodb")
+    fi
+    if [ -z "$POD_NAME" ]; then
+        print_error "No ready MongoDB pod found in namespace '$NAMESPACE'"
+        print_status "MongoDB pods:"
+        kubectl get pods -n "$NAMESPACE" -l app.kubernetes.io/component=mongod -o name
+        kubectl get pods -n "$NAMESPACE" -l app.kubernetes.io/name=mongodb -o name
+        exit 1
+    fi
+    print_status "Selected ready MongoDB pod '$POD_NAME' (set POD_NAME to choose another)"
+fi
+
+if ! kubectl get pod "$POD_NAME" -n "$NAMESPACE" &> /dev/null; then
     print_error "Pod '$POD_NAME' not found in namespace '$NAMESPACE'"
     print_status "Available MongoDB pods:"
-    kubectl get pods -n $NAMESPACE -l app.kubernetes.io/name=mongodb -o name
+    kubectl get pods -n "$NAMESPACE" -l app.kubernetes.io/name=mongodb -o name
     exit 1
 fi
 
-POD_STATUS=$(kubectl get pod $POD_NAME -n $NAMESPACE -o jsonpath='{.status.phase}')
+POD_STATUS=$(kubectl get pod "$POD_NAME" -n "$NAMESPACE" -o jsonpath='{.status.phase}')
 if [ "$POD_STATUS" != "Running" ]; then
     print_error "Pod '$POD_NAME' is not running (status: $POD_STATUS)"
     exit 1
@@ -111,21 +135,21 @@ print_success "MongoDB pod is running"
 if [ ! -d "$CERT_DIR" ]; then
     mkdir -p "$CERT_DIR"
     chmod 700 "$CERT_DIR"
-    print_status "Created certificate directory for context '$KUBE_CONTEXT': $CERT_DIR"
+    print_status "Created certificate directory for context '$KUBE_CONTEXT' and namespace '$NAMESPACE': $CERT_DIR"
 fi
 
 print_status "Fetching MongoDB certificates from Kubernetes secret..."
 
-if ! kubectl get secret $SECRET_NAME -n $NAMESPACE &> /dev/null; then
+if ! kubectl get secret $SECRET_NAME -n "$NAMESPACE" &> /dev/null; then
     print_error "Secret '$SECRET_NAME' not found in namespace '$NAMESPACE'"
     exit 1
 fi
 
-kubectl get secret $SECRET_NAME -n $NAMESPACE -o jsonpath='{.data.ca\.crt}' | base64 -d > "$CERT_DIR/ca.crt"
+kubectl get secret $SECRET_NAME -n "$NAMESPACE" -o jsonpath='{.data.ca\.crt}' | base64 -d > "$CERT_DIR/ca.crt"
 chmod 600 "$CERT_DIR/ca.crt"
 
-kubectl get secret $SECRET_NAME -n $NAMESPACE -o jsonpath='{.data.tls\.crt}' | base64 -d > "$CERT_DIR/tls.crt"
-kubectl get secret $SECRET_NAME -n $NAMESPACE -o jsonpath='{.data.tls\.key}' | base64 -d > "$CERT_DIR/tls.key"
+kubectl get secret $SECRET_NAME -n "$NAMESPACE" -o jsonpath='{.data.tls\.crt}' | base64 -d > "$CERT_DIR/tls.crt"
+kubectl get secret $SECRET_NAME -n "$NAMESPACE" -o jsonpath='{.data.tls\.key}' | base64 -d > "$CERT_DIR/tls.key"
 
 cat "$CERT_DIR/tls.crt" "$CERT_DIR/tls.key" > "$CERT_DIR/creds.pem"
 chmod 600 "$CERT_DIR/creds.pem"
@@ -134,7 +158,7 @@ print_success "MongoDB certificates extracted to $CERT_DIR"
 
 print_status "Starting port forward from localhost:$LOCAL_PORT to $POD_NAME:$REMOTE_PORT"
 
-kubectl port-forward $POD_NAME $LOCAL_PORT:$REMOTE_PORT -n $NAMESPACE &>/dev/null &
+kubectl port-forward "$POD_NAME" $LOCAL_PORT:$REMOTE_PORT -n "$NAMESPACE" &>/dev/null &
 PF_PID=$!
 
 sleep 3

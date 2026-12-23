@@ -16,6 +16,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -61,6 +62,10 @@ const (
 func IsNoDocumentsError(err error) bool {
 	if err == nil {
 		return false
+	}
+
+	if errors.Is(err, ErrNoDocuments) {
+		return true
 	}
 
 	errMsg := err.Error()
