@@ -324,6 +324,8 @@ Deduplication does not downgrade healthy events. Before they continue downstream
 ### Operational Notes
 
 - Dedup state is in memory only. A restart of the platform-connectors pod clears it.
+- A healthy event that matches one error code of an entry with several codes clears the whole entry, while fault-quarantine keeps the other codes active. The next repeat of that fault is then not suppressed.
+- Each platform-connectors replica keeps its own tracker. A healthy event clears entries only on the replica that receives it.
 - platform-connectors exposes the dedup counter as `nvsentinel_platform_connector_dedup_store_and_analyse_total{check,err_code}`. It carries no node label, because the deployment platform connector runs the transformer for the whole fleet. The node is in the log line.
 - For the key, the deduplicator canonicalizes `entitiesImpacted` and `errorCode` as sets. Differences in order do not create distinct health events.
 
