@@ -99,6 +99,7 @@ When the drain of the node is complete, your reconcile must set that condition. 
 1. **Make Reconcile idempotent.** controller-runtime can call it many times for the same `DrainRequest`. If the `DrainRequest` already has `DrainComplete=True`, make Reconcile a no-op.
 2. **Set `DrainComplete=True` only when the drain is complete.** Until then, requeue and check again.
 3. **One `DrainRequest` for each health event.** node-drainer deletes it after completion.
+4. **A `DrainRequest` that is deleted before completion is a cancelled drain.** node-drainer deletes it when it cancels the health event, for example when the fault clears during the drain. Stop the drain of that `DrainRequest`. node-drainer does not wait for a finalizer on it. It can create the `DrainRequest` of another health event for the same node while the finalizer is there.
 
 ---
 
