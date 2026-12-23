@@ -853,8 +853,7 @@ func (r *Reconciler) readCustomDrains(ctx context.Context, p *pass, drains []dat
 // Known limit: a custom drain of an earlier session with the same name that still terminates reads as found, and as
 // complete when it completed. A name repeats only when one fault starts a custom record in two sessions with one seq,
 // for example after someone removes the quarantine annotation while the fault stays open. The node stays cordoned in
-// between, so the earlier drain still holds. Database mode also marks a new event AlreadyDrained from any complete
-// custom drain of the node, also one of an earlier session.
+// between, so the earlier drain still holds.
 func (r *Reconciler) runCustomDrain(ctx context.Context, p *pass, rec datastore.DrainRecord,
 	action *evaluator.DrainActionResult) (datastore.RecordState, error) {
 	read := p.customDrains[rec.Request]
