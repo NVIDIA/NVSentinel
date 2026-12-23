@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -935,7 +936,7 @@ func (e *NodeDrainEvaluator) evaluateCustomDrain(ctx context.Context, healthEven
 
 	crName := customdrain.GenerateCRName(nodeName, eventID)
 
-	nodeHasCR, nodeDrainComplete, err := e.customDrainClient.ExistsForNode(ctx, nodeName)
+	drainInProgress, completedCRs, err := e.customDrainClient.DrainsForNode(ctx, nodeName)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to check if any drain CR exists for node",
 			"node", nodeName,
@@ -947,23 +948,8 @@ func (e *NodeDrainEvaluator) evaluateCustomDrain(ctx context.Context, healthEven
 		}, nil
 	}
 
-	if !nodeHasCR {
-		systemNamespaces := e.config.SystemNamespaces
-
-		namespaces, err := e.informers.GetNamespacesMatchingPattern(ctx, "*", systemNamespaces, nodeName)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get user namespaces: %w", err)
-		}
-
-		slog.InfoContext(ctx, "Creating custom drain CR",
-			"node", nodeName,
-			"crName", crName)
-
-		return &DrainActionResult{
-			Action:             ActionCreateCR,
-			Namespaces:         namespaces,
-			PartialDrainEntity: partialDrainEntity,
-		}, nil
+	if !drainInProgress && len(completedCRs) == 0 {
+		return e.createCRResult(ctx, nodeName, crName, partialDrainEntity)
 	}
 
 	crExists, isComplete, err := e.customDrainClient.GetCRStatus(ctx, crName)
@@ -986,25 +972,7 @@ func (e *NodeDrainEvaluator) evaluateCustomDrain(ctx context.Context, healthEven
 	}
 
 	if !crExists {
-		if nodeDrainComplete {
-			slog.InfoContext(ctx, "Another drain CR completed for this node, marking as already drained",
-				"node", nodeName)
-
-			return &DrainActionResult{
-				Action:             ActionMarkAlreadyDrained,
-				Status:             model.AlreadyDrained,
-				DrainSucceededFrom: customDrainCompletedFrom,
-				drainedByOtherCR:   true,
-			}, nil
-		}
-
-		slog.InfoContext(ctx, "Another drain CR is in progress for this node, waiting",
-			"node", nodeName)
-
-		return &DrainActionResult{
-			Action:    ActionWait,
-			WaitDelay: customDrainPollInterval,
-		}, nil
+		return e.evaluateOtherCustomDrains(ctx, nodeName, crName, partialDrainEntity, drainInProgress, completedCRs)
 	}
 
 	span := tracing.SpanFromContext(ctx)
@@ -1036,6 +1004,86 @@ func (e *NodeDrainEvaluator) evaluateCustomDrain(ctx context.Context, healthEven
 		Action:             ActionMarkAlreadyDrained,
 		Status:             model.AlreadyDrained,
 		DrainSucceededFrom: customDrainCompletedFrom,
+	}, nil
+}
+
+// evaluateOtherCustomDrains decides for an event that has no drain CR of its own, from the drain CRs that other
+// events have for the node. The event waits while one of them is in progress. A completed one covers the event only
+// when it belongs to an event of the node's quarantine. Otherwise it is left from an earlier quarantine and says
+// nothing about the pods that run on the node now, so the event creates its own CR.
+func (e *NodeDrainEvaluator) evaluateOtherCustomDrains(ctx context.Context, nodeName, crName string,
+	partialDrainEntity *protos.Entity, drainInProgress bool, completedCRs []string) (*DrainActionResult, error) {
+	if drainInProgress {
+		slog.InfoContext(ctx, "Another drain CR is in progress for this node, waiting",
+			"node", nodeName)
+
+		return &DrainActionResult{
+			Action:    ActionWait,
+			WaitDelay: customDrainPollInterval,
+		}, nil
+	}
+
+	covered, err := e.quarantineHasDrainCR(ctx, nodeName, completedCRs)
+	if err != nil {
+		slog.ErrorContext(ctx, "Failed to check if a completed drain CR belongs to the quarantine of the node",
+			"node", nodeName,
+			"error", err)
+
+		return &DrainActionResult{
+			Action:    ActionWait,
+			WaitDelay: customDrainPollInterval,
+		}, nil
+	}
+
+	if !covered {
+		return e.createCRResult(ctx, nodeName, crName, partialDrainEntity)
+	}
+
+	slog.InfoContext(ctx, "Another drain CR completed for this node, marking as already drained",
+		"node", nodeName)
+
+	return &DrainActionResult{
+		Action:             ActionMarkAlreadyDrained,
+		Status:             model.AlreadyDrained,
+		DrainSucceededFrom: customDrainCompletedFrom,
+		drainedByOtherCR:   true,
+	}, nil
+}
+
+// quarantineHasDrainCR reports whether one of crNames is the drain CR of an event of the node's quarantine. As in
+// isNodeAlreadyDrained, these are the events in the quarantineHealthEvent annotation (ADR-064, "Already drained").
+func (e *NodeDrainEvaluator) quarantineHasDrainCR(ctx context.Context, nodeName string,
+	crNames []string) (bool, error) {
+	events, _, err := e.quarantineEvents(ctx, nodeName)
+	if err != nil {
+		return false, err
+	}
+
+	for _, event := range events {
+		if slices.Contains(crNames, customdrain.GenerateCRName(nodeName, event.GetId())) {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+// createCRResult is the result that creates the drain CR of the event.
+func (e *NodeDrainEvaluator) createCRResult(ctx context.Context, nodeName, crName string,
+	partialDrainEntity *protos.Entity) (*DrainActionResult, error) {
+	namespaces, err := e.informers.GetNamespacesMatchingPattern(ctx, "*", e.config.SystemNamespaces, nodeName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get user namespaces: %w", err)
+	}
+
+	slog.InfoContext(ctx, "Creating custom drain CR",
+		"node", nodeName,
+		"crName", crName)
+
+	return &DrainActionResult{
+		Action:             ActionCreateCR,
+		Namespaces:         namespaces,
+		PartialDrainEntity: partialDrainEntity,
 	}, nil
 }
 
@@ -1118,38 +1166,9 @@ skip draining for the current event 70bd4fc9ffa9f5eca91c340c and update its stat
 func (e *NodeDrainEvaluator) isNodeAlreadyDrained(ctx context.Context, currentEventId string,
 	currentPartialDrainEntity *protos.Entity, nodeName string,
 	healthEventStore datastore.HealthEventStore) (bool, bool, error) {
-	node, err := e.informers.GetNode(nodeName)
-	if err != nil {
-		return false, false, fmt.Errorf("failed to get node %s: %w", nodeName, err)
-	}
-
-	quarantineHealthEventAnnotationStr, ok := node.Annotations[common.QuarantineHealthEventAnnotationKey]
-	if !ok {
-		slog.InfoContext(ctx, "No quarantine annotation found for node", "node", nodeName)
-
-		return false, false, nil
-	}
-
-	var healthEventsMap annotation.HealthEventsAnnotationMap
-
-	err = healthEventsMap.UnmarshalJSON([]byte(quarantineHealthEventAnnotationStr))
-	if err != nil {
-		return false, true, fmt.Errorf("failed to unmarshal quarantine annotation for node %s: %w", nodeName, err)
-	}
-
-	slog.InfoContext(ctx, "HealthEvents which are part of quarantineHealthEvent annotation",
-		"eventCount", len(healthEventsMap.Events))
-
-	events := make([]*protos.HealthEvent, 0, len(healthEventsMap.Events))
-	for _, healthEventFromAnnotation := range healthEventsMap.Events {
-		if len(healthEventFromAnnotation.Id) == 0 {
-			slog.ErrorContext(ctx, "HealthEvent is missing ID for database lookup, expected for old events",
-				"message", healthEventFromAnnotation.Message)
-
-			continue
-		}
-
-		events = append(events, healthEventFromAnnotation)
+	events, hasQuarantineAnnotation, err := e.quarantineEvents(ctx, nodeName)
+	if err != nil || !hasQuarantineAnnotation {
+		return false, hasQuarantineAnnotation, err
 	}
 
 	alreadyDrained, err := drain.IsNodeDrained(ctx, healthEventStore, nodeName, events, currentEventId,
@@ -1167,6 +1186,47 @@ func (e *NodeDrainEvaluator) isNodeAlreadyDrained(ctx context.Context, currentEv
 	}
 
 	return alreadyDrained, true, nil
+}
+
+// quarantineEvents returns the events in the quarantineHealthEvent annotation of the node that have an ID. The
+// second result is false when the node has no annotation.
+func (e *NodeDrainEvaluator) quarantineEvents(ctx context.Context,
+	nodeName string) ([]*protos.HealthEvent, bool, error) {
+	node, err := e.informers.GetNode(nodeName)
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to get node %s: %w", nodeName, err)
+	}
+
+	quarantineHealthEventAnnotationStr, ok := node.Annotations[common.QuarantineHealthEventAnnotationKey]
+	if !ok {
+		slog.InfoContext(ctx, "No quarantine annotation found for node", "node", nodeName)
+
+		return nil, false, nil
+	}
+
+	var healthEventsMap annotation.HealthEventsAnnotationMap
+
+	err = healthEventsMap.UnmarshalJSON([]byte(quarantineHealthEventAnnotationStr))
+	if err != nil {
+		return nil, true, fmt.Errorf("failed to unmarshal quarantine annotation for node %s: %w", nodeName, err)
+	}
+
+	slog.InfoContext(ctx, "HealthEvents which are part of quarantineHealthEvent annotation",
+		"eventCount", len(healthEventsMap.Events))
+
+	events := make([]*protos.HealthEvent, 0, len(healthEventsMap.Events))
+	for _, healthEventFromAnnotation := range healthEventsMap.Events {
+		if len(healthEventFromAnnotation.Id) == 0 {
+			slog.ErrorContext(ctx, "HealthEvent is missing ID for database lookup, expected for old events",
+				"message", healthEventFromAnnotation.Message)
+
+			continue
+		}
+
+		events = append(events, healthEventFromAnnotation)
+	}
+
+	return events, true, nil
 }
 
 // ScopeForEvent reports the drain scope for a metric label. A recorded decision wins, so a change

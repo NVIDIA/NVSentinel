@@ -408,7 +408,7 @@ func TestEvaluateEventWithDatabase_StopRule_DecidedEventReadsTheCache(t *testing
 				liveNodes: map[string]*v1.Node{nodeName: tt.live},
 				liveErr:   tt.liveErr,
 			}
-			client := &countingCustomDrainClient{nodeHasCR: true, eventCRExists: true}
+			client := &countingCustomDrainClient{drainInProgress: true, eventCRExists: true}
 			evaluator := newCustomStopEvaluator(t, "decided-"+strconv.Itoa(i), nodeInformers, client)
 			recorder := &decisionRecorder{}
 

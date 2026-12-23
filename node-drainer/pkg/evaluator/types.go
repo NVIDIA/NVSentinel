@@ -72,7 +72,7 @@ type InformersInterface interface {
 }
 
 type CustomDrainClientInterface interface {
-	ExistsForNode(ctx context.Context, nodeName string) (exists bool, drainComplete bool, err error)
+	DrainsForNode(ctx context.Context, nodeName string) (inProgress bool, completed []string, err error)
 	GetCRStatus(ctx context.Context, crName string) (found bool, complete bool, err error)
 }
 
