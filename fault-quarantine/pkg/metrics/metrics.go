@@ -23,10 +23,17 @@ import (
 const (
 	// labelNode is the node-name label shared by the metrics below.
 	labelNode = "node"
+	// labelGroup is the label that names a circuit breaker. ADR-073 gives each node group a
+	// circuit breaker of its own, so each series of a breaker metric names its breaker.
+	labelGroup = "group"
 
 	StatusPassed = "passed"
 	StatusFailed = "failed"
 )
+
+// ClusterBreakerGroup is the value of the group label for the cluster breaker, which
+// covers the nodes that are in no node group. With no node groups, it is the only breaker.
+const ClusterBreakerGroup = "default"
 
 var (
 	// Event Processing Metrics
@@ -219,22 +226,52 @@ var (
 	FaultQuarantineBreakerState = promauto.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "fault_quarantine_breaker_state",
-			Help: "State of the fault quarantine breaker.",
+			Help: "State of the fault quarantine breaker, by breaker.",
 		},
-		[]string{"state"},
+		[]string{labelGroup, "state"},
 	)
-	FaultQuarantineBreakerUtilization = promauto.NewGauge(
+	FaultQuarantineBreakerUtilization = promauto.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "fault_quarantine_breaker_utilization",
-			Help: "Utilization of the fault quarantine breaker.",
+			Help: "Utilization of the fault quarantine breaker, by breaker.",
 		},
+		[]string{labelGroup},
+	)
+	// FaultQuarantineBreakerNodes is the node count that each breaker measures its percentages
+	// against.
+	FaultQuarantineBreakerNodes = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "fault_quarantine_breaker_nodes",
+			Help: "Number of nodes that the fault quarantine breaker measures its percentages against, by breaker.",
+		},
+		[]string{labelGroup},
 	)
 	FaultQuarantineBreakerThresholdNodes = promauto.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "fault_quarantine_breaker_threshold_nodes",
-			Help: "Effective trip threshold of the fault quarantine breaker in nodes, by binding bound.",
+			Help: "Effective trip threshold of the fault quarantine breaker in nodes, by breaker and binding bound.",
 		},
-		[]string{"bound"},
+		[]string{labelGroup, "bound"},
+	)
+	// FaultQuarantineBreakerCordonedNodes is the standing count of each breaker that has
+	// a standing bound: the nodes of the breaker that NVSentinel holds quarantined.
+	FaultQuarantineBreakerCordonedNodes = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "fault_quarantine_breaker_cordoned_nodes",
+			Help: "Number of nodes that NVSentinel held quarantined when the fault quarantine breaker last read that number, " +
+				"by breaker. Reported for a breaker that has a standing bound.",
+		},
+		[]string{labelGroup},
+	)
+	// FaultQuarantineBreakerCordonedThresholdNodes is the standing threshold of each
+	// breaker that has a standing bound.
+	FaultQuarantineBreakerCordonedThresholdNodes = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "fault_quarantine_breaker_cordoned_threshold_nodes",
+			Help: "Standing trip threshold of the fault quarantine breaker in nodes, by breaker and binding bound. " +
+				"Reported for a breaker that has a standing bound.",
+		},
+		[]string{labelGroup, "bound"},
 	)
 	FaultQuarantineGetTotalNodesDuration = promauto.NewHistogramVec(
 		prometheus.HistogramOpts{
@@ -272,18 +309,51 @@ func init() {
 	DryRunActions.WithLabelValues(DryRunActionUnquarantine)
 }
 
-func SetFaultQuarantineBreakerUtilization(utilization float64) {
-	FaultQuarantineBreakerUtilization.Set(utilization)
+// The utilization of the cluster breaker is present at zero from startup. It was one gauge
+// with no label before the breaker metrics had the group label, so it had a series from
+// the start of the process, also with the circuit breaker off. A dashboard or an absent()
+// alert can read that series.
+func init() {
+	FaultQuarantineBreakerUtilization.WithLabelValues(ClusterBreakerGroup)
+}
+
+// The setters below take the name of the breaker, which is the value of the group label.
+// Each breaker sets and deletes only its own series. A setter that deletes before it sets
+// is not atomic. Thus, do not call such a setter for one name from two goroutines at the
+// same time.
+
+func SetFaultQuarantineBreakerUtilization(group string, utilization float64) {
+	FaultQuarantineBreakerUtilization.WithLabelValues(group).Set(utilization)
+}
+
+// SetFaultQuarantineBreakerNodes reports the node count that the breaker measures its
+// percentages against.
+func SetFaultQuarantineBreakerNodes(group string, nodes float64) {
+	FaultQuarantineBreakerNodes.WithLabelValues(group).Set(nodes)
 }
 
 // SetFaultQuarantineBreakerThresholdNodes reports the effective threshold and which bound
-// produced it. Reset first so a change of binding bound leaves no stale series behind.
-func SetFaultQuarantineBreakerThresholdNodes(threshold float64, bound string) {
-	FaultQuarantineBreakerThresholdNodes.Reset()
-	FaultQuarantineBreakerThresholdNodes.WithLabelValues(bound).Set(threshold)
+// produced it. The series of this breaker are deleted first, so a change of binding bound
+// leaves no stale series behind.
+func SetFaultQuarantineBreakerThresholdNodes(group string, threshold float64, bound string) {
+	FaultQuarantineBreakerThresholdNodes.DeletePartialMatch(prometheus.Labels{labelGroup: group})
+	FaultQuarantineBreakerThresholdNodes.WithLabelValues(group, bound).Set(threshold)
 }
 
-func SetFaultQuarantineBreakerState(state string) {
-	FaultQuarantineBreakerState.Reset()
-	FaultQuarantineBreakerState.WithLabelValues(state).Set(1)
+// SetFaultQuarantineBreakerCordonedNodes reports the standing count of the breaker.
+func SetFaultQuarantineBreakerCordonedNodes(group string, nodes float64) {
+	FaultQuarantineBreakerCordonedNodes.WithLabelValues(group).Set(nodes)
+}
+
+// SetFaultQuarantineBreakerCordonedThresholdNodes reports the standing threshold and which
+// bound produced it. The series of this breaker are deleted first, so a change of binding
+// bound leaves no stale series behind.
+func SetFaultQuarantineBreakerCordonedThresholdNodes(group string, threshold float64, bound string) {
+	FaultQuarantineBreakerCordonedThresholdNodes.DeletePartialMatch(prometheus.Labels{labelGroup: group})
+	FaultQuarantineBreakerCordonedThresholdNodes.WithLabelValues(group, bound).Set(threshold)
+}
+
+func SetFaultQuarantineBreakerState(group, state string) {
+	FaultQuarantineBreakerState.DeletePartialMatch(prometheus.Labels{labelGroup: group})
+	FaultQuarantineBreakerState.WithLabelValues(group, state).Set(1)
 }
