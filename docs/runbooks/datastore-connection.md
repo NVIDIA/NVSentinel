@@ -55,7 +55,7 @@ POD=$(kubectl -n nvsentinel get pods -l app.kubernetes.io/name=mongodb,app.kuber
 kubectl -n nvsentinel exec -it "$POD" -c mongodb -- bash -c 'mongosh "mongodb://localhost:27017/admin?directConnection=true" --tls --tlsCAFile /certs/mongodb-ca-cert --tlsCertificateKeyFile /certs/mongodb.pem --tlsAllowInvalidHostnames -u "$MONGODB_ROOT_USER" -p "$MONGODB_ROOT_PASSWORD" --authenticationDatabase admin'
 ```
 
-The Bitnami chart creates no read-only user that can read the replica set status. Its metrics exporter also uses `root`. The root user can also change data, so use it only to read, or create the read-only user described below.
+The Bitnami chart creates no read-only user that can read the replica set status. Its metrics exporter also uses `root`. The root user can also change data, so use it only to read.
 
 **Percona Operator:**
 
@@ -68,24 +68,6 @@ kubectl -n nvsentinel exec -it "$POD" -c mongod -- bash -c 'cat /etc/mongodb-ssl
 This uses the read-only `clusterMonitor` user that the operator creates. The operator mounts its credentials in the pod.
 
 The server certificate is issued for the DNS name of the pod, not for `localhost`, so `--tlsAllowInvalidHostnames` is needed. The certificate is still checked against the CA.
-
-**Optional: a read-only user for Bitnami**
-
-To avoid `root`, create a read-only user once, before you need it. The user can read the replica set status, the oplog statistics and the NVSentinel database, but cannot change data. It is stored in the database, so create it again if you install with new volumes.
-
-```bash
-# 1. Store a password for the user
-kubectl -n nvsentinel create secret generic mongodb-monitor --from-literal=password="$(openssl rand -hex 24)"
-
-# 2. Create the user as root. The replica set URI sends the command to the primary.
-#    If your cluster domain is not cluster.local, change it in the URI
-kubectl -n nvsentinel get secret mongodb-monitor -o jsonpath='{.data.password}' | base64 -d | \
-  kubectl -n nvsentinel exec -i "$POD" -c mongodb -- bash -c 'IFS= read -r PW; mongosh "mongodb://mongodb-headless.nvsentinel.svc.cluster.local:27017/admin?replicaSet=rs0" --quiet --tls --tlsCAFile /certs/mongodb-ca-cert --tlsCertificateKeyFile /certs/mongodb.pem -u "$MONGODB_ROOT_USER" -p "$MONGODB_ROOT_PASSWORD" --authenticationDatabase admin --eval "db.createUser({user: \"nvsentinel-monitor\", pwd: \"$PW\", roles: [{role: \"clusterMonitor\", db: \"admin\"}, {role: \"read\", db: \"HealthEventsDatabase\"}]})"'
-
-# 3. Connect as that user. mongosh asks for the password, which this command prints:
-#    kubectl -n nvsentinel get secret mongodb-monitor -o jsonpath='{.data.password}' | base64 -d; echo
-kubectl -n nvsentinel exec -it "$POD" -c mongodb -- mongosh "mongodb://localhost:27017/admin?directConnection=true" --tls --tlsCAFile /certs/mongodb-ca-cert --tlsCertificateKeyFile /certs/mongodb.pem --tlsAllowInvalidHostnames -u nvsentinel-monitor --authenticationDatabase admin
-```
 
 ### 4. Query Health Events
 

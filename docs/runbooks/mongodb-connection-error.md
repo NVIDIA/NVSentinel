@@ -353,14 +353,13 @@ kubectl -n nvsentinel exec mongodb-rs0-0 -c mongod -- df -h /data/db
 
 # Step 4: Check that the storage class allows volume expansion. The EXPANSION column must show true
 kubectl get storageclass -o custom-columns=NAME:.metadata.name,EXPANSION:.allowVolumeExpansion
-kubectl -n nvsentinel get pvc -l app.kubernetes.io/name=mongodb -o jsonpath='{.items[*].spec.storageClassName}'
 ```
 
 If the storage class does not allow expansion, you cannot grow the existing volumes in place. Set `allowVolumeExpansion: true` on the storage class if your storage provider supports it. Otherwise, refer to [Volume size](../configuration/mongodb-store.md#volume-size) and restore the data to larger volumes.
 
 **Solution:**
 
-Set the new size in the Helm values and let the operator apply it. Do not edit the PerconaServerMongoDB resource or the PVCs by hand. The next sync puts the old size back, and the operator stops reconciling with `requested storage is less than actual storage`. Size the volume as described in [PVC and oplog](../configuration/mongodb-store.md#pvc-and-oplog). Never choose a size smaller than the current one.
+For the Percona Operator, set the new size in the Helm values and let the operator apply it. Do not edit the PerconaServerMongoDB resource or the PVCs by hand. The next sync puts the old size back, and the operator stops reconciling with `requested storage is less than actual storage`. Size the volume as described in [PVC and oplog](../configuration/mongodb-store.md#pvc-and-oplog). Never choose a size smaller than the current one.
 
 For the Percona Operator:
 
