@@ -104,6 +104,16 @@ type TomlConfig struct {
 	// RuleSets stops the remediation of the events that match. An empty list keeps the
 	// current remediation for every event.
 	RuleSets []RemediationRuleSet `toml:"ruleSets"`
+
+	// Escalation configures the escalation ladders of health events (ADR-083).
+	Escalation Escalation `toml:"escalation"`
+}
+
+// Escalation configures the escalation ladders of health events.
+type Escalation struct {
+	// Enabled moves a fault to the next tier of its ladder when a tier fails or the fault comes back. When it is
+	// false, fault-remediation runs only the first tier of a ladder.
+	Enabled bool `toml:"enabled"`
 }
 
 // ErrPartialRemediationEntityTypesMissing means the configuration has no partialRemediationEntityTypes key.

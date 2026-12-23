@@ -45,6 +45,7 @@ spec:
       labels:
         {{- include "metadata-collector.discoverySelectorLabels" . | nindent 8 }}
     spec:
+      serviceAccountName: {{ include "metadata-collector.discoveryName" . }}
       # The discovery does not call the Kubernetes API.
       automountServiceAccountToken: false
       {{- with .Values.global.imagePullSecrets }}

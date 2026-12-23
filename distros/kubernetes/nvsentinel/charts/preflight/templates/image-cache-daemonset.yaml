@@ -40,6 +40,9 @@ spec:
       labels:
         {{- include "preflight.imageCacheSelectorLabels" . | nindent 8 }}
     spec:
+      serviceAccountName: {{ include "preflight.imageCacheName" . }}
+      # The image cache does not call the Kubernetes API.
+      automountServiceAccountToken: false
       {{- with ($global.imagePullSecrets | default .Values.imagePullSecrets) }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
