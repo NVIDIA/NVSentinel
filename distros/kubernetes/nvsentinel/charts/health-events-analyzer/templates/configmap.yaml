@@ -26,7 +26,7 @@ data:
     {{- if not (has .Values.ruleFormat (list "stage" "portable")) }}
     {{- fail (printf "health-events-analyzer.ruleFormat must be stage or portable, not %q" .Values.ruleFormat) }}
     {{- end }}
-    {{- if and $postgresql (regexMatch "(?m)^\\s*name\\s*=\\s*\"RepeatedXidError\"" .Values.config) }}
+    {{- if and $postgresql (regexMatch "(?m)^\\s*name\\s*=\\s*[\"']RepeatedXidError[\"']" .Values.config) }}
     {{- fail "health-events-analyzer.config has a rule named RepeatedXidError. On PostgreSQL, the analyzer runs portableConfig and ignores config. Move the thresholds of RepeatedXidError to the RepeatedXIDErrorOnSameGPU rule of portableConfig, and remove RepeatedXidError from config." }}
     {{- end }}
     {{- if or $postgresql (eq .Values.ruleFormat "portable") }}
