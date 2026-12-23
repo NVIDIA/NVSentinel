@@ -232,7 +232,7 @@ func skipStaleColdStartEvent(
 		"nodeName", nodeName, "eventCreatedAt", eventCreatedAt)
 
 	// A tombstoned record does not match the cold start query again. The record stays as it is after a
-	// failed deletion, so the next start deletes the DrainRequest.
+	// failed deletion, so the next cold start that reads it deletes the DrainRequest.
 	if deleteErr := deleteCustomDrainCR(ctx); deleteErr != nil {
 		slog.ErrorContext(ctx, "Failed to delete the custom drain CR of a stale cold start event",
 			"error", deleteErr, "nodeName", nodeName)
