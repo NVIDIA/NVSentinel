@@ -134,6 +134,7 @@ amd64-mongodb:
   - TestPreCordonedNodeHandling
 
   # fault_remediation_rule_sets_test.go
+  - TestFaultRemediationActionRuleSet
   - TestFaultRemediationStopRuleSet
 
   # node_drainer_rule_sets_test.go
@@ -223,6 +224,7 @@ amd64-postgresql:
   - TestEventDuringInProgressCRIsRetriedAfterCompletion
 
   # fault_remediation_rule_sets_test.go
+  - TestFaultRemediationActionRuleSet
   - TestFaultRemediationStopRuleSet
 
   # fault_remediation_test.go
