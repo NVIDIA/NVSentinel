@@ -16,6 +16,7 @@
 package dedup
 
 import (
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -226,6 +227,7 @@ func (t *tracker) evictExpired() {
 func keyWithHealthState(event *pb.HealthEvent, isHealthy bool) eventKey {
 	targetUID, guarded := event.GetMetadata()[model.MetadataTargetNodeUID]
 	entities := canonicalEntities(event.GetEntitiesImpacted())
+	identity := canonicalEntities(model.IdentityEntities(event.GetEntitiesImpacted(), model.DetailEntityTypes(event)))
 	errorCodes := append([]string(nil), event.GetErrorCode()...)
 	sort.Strings(errorCodes)
 
@@ -246,6 +248,7 @@ func keyWithHealthState(event *pb.HealthEvent, isHealthy bool) eventKey {
 		nodeName:                event.GetNodeName(),
 		checkName:               event.GetCheckName(),
 		entities:                encodeEntities(entities),
+		identity:                encodeEntities(identity),
 		errorCodes:              encodeStrings(errorCodes),
 		processingStrategy:      event.GetProcessingStrategy().String(),
 		recommendedAction:       event.GetRecommendedAction().String(),
@@ -256,11 +259,14 @@ func keyWithHealthState(event *pb.HealthEvent, isHealthy bool) eventKey {
 }
 
 type eventKey struct {
-	guarded            bool
-	targetUID          string
-	nodeName           string
-	checkName          string
-	entities           string
+	guarded   bool
+	targetUID string
+	nodeName  string
+	checkName string
+	entities  string
+	// identity holds the entities except the types that the event lists in
+	// detailEntities. A recovery clears the key when it names all of them.
+	identity           string
 	errorCodes         string
 	processingStrategy string
 	// recommendedAction, customRecommendedAction and escalationActions keep a
@@ -283,11 +289,18 @@ func (k eventKey) matchesUnhealthyCounterpart(clearKey eventKey, event *pb.Healt
 		return false
 	}
 
-	if len(event.GetEntitiesImpacted()) > 0 && k.entities != clearKey.entities {
+	// The rule of fault-quarantine (ADR-085): a recovery with entities clears
+	// a fault when it names every identity entity of the fault, and a recovery
+	// with error codes clears a fault that has one of them.
+	entities := event.GetEntitiesImpacted()
+	if len(entities) > 0 && !model.NamesIdentity(entities, decodeEntities(k.identity)) {
 		return false
 	}
 
-	if len(event.GetErrorCode()) > 0 && k.errorCodes != clearKey.errorCodes {
+	codes := event.GetErrorCode()
+	if len(codes) > 0 && !slices.ContainsFunc(decodeStrings(k.errorCodes), func(code string) bool {
+		return slices.Contains(codes, code)
+	}) {
 		return false
 	}
 
@@ -338,6 +351,40 @@ func encodeStrings(values []string) string {
 	}
 
 	return b.String()
+}
+
+// decodeStrings returns the values that encodeStrings wrote.
+func decodeStrings(encoded string) []string {
+	var values []string
+
+	for encoded != "" {
+		colon := strings.IndexByte(encoded, ':')
+		if colon < 0 {
+			break
+		}
+
+		n, err := strconv.Atoi(encoded[:colon])
+		if err != nil || colon+1+n >= len(encoded) {
+			break
+		}
+
+		values = append(values, encoded[colon+1:colon+1+n])
+		encoded = encoded[colon+1+n+1:] // the value and its ';'
+	}
+
+	return values
+}
+
+// decodeEntities returns the entities that encodeEntities wrote.
+func decodeEntities(encoded string) []*pb.Entity {
+	values := decodeStrings(encoded)
+	entities := make([]*pb.Entity, 0, len(values)/2)
+
+	for i := 0; i+1 < len(values); i += 2 {
+		entities = append(entities, &pb.Entity{EntityType: values[i], EntityValue: values[i+1]})
+	}
+
+	return entities
 }
 
 func writeCanonicalString(b *strings.Builder, value string) {

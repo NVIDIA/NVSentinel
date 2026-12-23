@@ -319,7 +319,7 @@ List of `checkName` values that platform-connectors can deduplicate. Keep this l
 
 ### Healthy Event Behavior
 
-Deduplication does not downgrade healthy events. Before they continue downstream, they clear any matching unhealthy entries from the in-memory tracker. This keeps recovery and baseline events reliable, even when a previous healthy event did not update every downstream consumer. The deduplicator still deduplicates repeated unhealthy fault observations.
+Deduplication does not downgrade healthy events. Before they continue downstream, they clear unhealthy entries from the in-memory tracker of the same node and check by the rule of fault-quarantine. A healthy event with entities clears an entry when it names every entity of the entry, except the entity types in the `detailEntities` metadata of the entry. It can name more entities. A healthy event with error codes clears only entries with one of those codes. A healthy event with neither clears every entry of its check. A repeat of a cleared fault then quarantines the node again, even within the suppression window. This keeps recovery and baseline events reliable, even when a previous healthy event did not update every downstream consumer. The deduplicator still deduplicates repeated unhealthy fault observations.
 
 ### Operational Notes
 

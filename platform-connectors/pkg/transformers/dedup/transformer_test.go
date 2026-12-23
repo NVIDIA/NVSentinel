@@ -16,6 +16,7 @@ package dedup
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -259,4 +260,41 @@ func TestErrCodeLabelCanonicalizesErrorCodes(t *testing.T) {
 
 	assert.Equal(t, "79,95", errCodeLabel(event))
 	assert.Equal(t, noErrorCodeLabel, errCodeLabel(&pb.HealthEvent{}))
+}
+
+// A recovery that names more entities than the fault still clears it (ADR-085),
+// so the next repeat of the fault within the window must quarantine again.
+func TestDeduplicatorRecoveryWithExtraEntitiesForgetsTheFault(t *testing.T) {
+	now := time.Date(2026, 5, 14, 9, 0, 0, 0, time.UTC)
+	transformer := NewDeduplicator(newTracker(3*time.Minute, withNow(func() time.Time { return now })), nil)
+	gpu := []*pb.Entity{{EntityType: "PCI", EntityValue: "0000:01:00"}, {EntityType: "GPU_UUID", EntityValue: "GPU-1"}}
+	fatal := func() *pb.HealthEvent {
+		return &pb.HealthEvent{
+			NodeName:           "node-a",
+			CheckName:          "SysLogsXIDError",
+			ErrorCode:          []string{"154"},
+			IsFatal:            true,
+			ProcessingStrategy: pb.ProcessingStrategy_EXECUTE_REMEDIATION,
+			EntitiesImpacted:   gpu,
+		}
+	}
+	recovery := &pb.HealthEvent{
+		NodeName:           "node-a",
+		CheckName:          "SysLogsXIDError",
+		IsHealthy:          true,
+		ProcessingStrategy: pb.ProcessingStrategy_EXECUTE_REMEDIATION,
+		EntitiesImpacted: append(slices.Clone(gpu),
+			&pb.Entity{EntityType: "GPC", EntityValue: "0"}, &pb.Entity{EntityType: "TPC", EntityValue: "1"}),
+	}
+
+	first := fatal()
+	require.NoError(t, transformer.Transform(context.Background(), first))
+	require.Equal(t, pb.ProcessingStrategy_EXECUTE_REMEDIATION, first.ProcessingStrategy)
+
+	require.NoError(t, transformer.Transform(context.Background(), recovery))
+
+	now = now.Add(time.Minute)
+	again := fatal()
+	require.NoError(t, transformer.Transform(context.Background(), again))
+	assert.Equal(t, pb.ProcessingStrategy_EXECUTE_REMEDIATION, again.ProcessingStrategy)
 }

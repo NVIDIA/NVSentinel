@@ -16,6 +16,7 @@ package dedup
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,6 +25,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
@@ -468,4 +470,86 @@ func TestCheckAndMark_RecoveriesEvictionsExpiry_CountStaysInStep(t *testing.T) {
 	tr.evictExpired()
 	require.Zero(t, tr.count)
 	require.Empty(t, tr.seen)
+}
+
+// The rule of fault-quarantine (ADR-085): a recovery clears an entry when it
+// names every entity of the entry that is not a detail entity, and, when it has
+// error codes, when the entry has one of them.
+func TestClearUnhealthyCounterpart_RecoveryNamesTheIdentity(t *testing.T) {
+	gpu1 := []*pb.Entity{{EntityType: "PCI", EntityValue: "0000:01:00"}, {EntityType: "GPU_UUID", EntityValue: "GPU-1"}}
+	xid13 := append(slices.Clone(gpu1), &pb.Entity{EntityType: "GPC", EntityValue: "0"})
+	with := func(entities []*pb.Entity, extra ...*pb.Entity) []*pb.Entity {
+		return append(slices.Clone(entities), extra...)
+	}
+
+	tests := []struct {
+		name          string
+		faultCodes    []string
+		faultEntities []*pb.Entity
+		detail        string
+		recCodes      []string
+		recEntities   []*pb.Entity
+		cleared       bool
+	}{
+		{name: "same entities", faultCodes: []string{"154"}, faultEntities: gpu1, recEntities: gpu1, cleared: true},
+		{name: "extra entities", faultCodes: []string{"154"}, faultEntities: gpu1,
+			recEntities: with(gpu1, &pb.Entity{EntityType: "SM", EntityValue: "3"}), cleared: true},
+		{name: "another GPU", faultCodes: []string{"154"}, faultEntities: gpu1,
+			recEntities: []*pb.Entity{
+				{EntityType: "PCI", EntityValue: "0000:02:00"}, {EntityType: "GPU_UUID", EntityValue: "GPU-2"},
+			}},
+		{name: "fewer entities", faultCodes: []string{"154"}, faultEntities: gpu1, recEntities: gpu1[:1]},
+		{name: "detail entity left out", faultCodes: []string{"13"}, faultEntities: xid13, detail: "GPC",
+			recEntities: gpu1, cleared: true},
+		{name: "other detail entity", faultCodes: []string{"13"}, faultEntities: xid13, detail: "GPC",
+			recEntities: with(gpu1, &pb.Entity{EntityType: "GPC", EntityValue: "7"}), cleared: true},
+		{name: "not a detail entity", faultCodes: []string{"13"}, faultEntities: xid13, recEntities: gpu1},
+		{name: "one of the codes", faultCodes: []string{"48", "63"}, faultEntities: gpu1,
+			recCodes: []string{"63", "94"}, recEntities: gpu1, cleared: true},
+		{name: "none of the codes", faultCodes: []string{"48"}, faultEntities: gpu1,
+			recCodes: []string{"63"}, recEntities: gpu1},
+		{name: "recovery with codes, fault without", faultEntities: gpu1, recCodes: []string{"63"}, recEntities: gpu1},
+		{name: "no entities, same code", faultCodes: []string{"154"}, faultEntities: gpu1,
+			recCodes: []string{"154"}, cleared: true},
+		{name: "no entities, no codes", faultCodes: []string{"154"}, faultEntities: gpu1, cleared: true},
+		{name: "fault without entities", faultCodes: []string{"154"}, recEntities: gpu1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tr := newTracker(time.Minute)
+			fault := &pb.HealthEvent{
+				NodeName:         "node-a",
+				CheckName:        "SysLogsXIDError",
+				ErrorCode:        tt.faultCodes,
+				EntitiesImpacted: tt.faultEntities,
+			}
+			if tt.detail != "" {
+				fault.Metadata = map[string]string{model.MetadataDetailEntities: tt.detail}
+			}
+
+			require.False(t, tr.checkAndMark(fault))
+
+			cleared := tr.clearUnhealthyCounterpart(&pb.HealthEvent{
+				NodeName:         "node-a",
+				CheckName:        "SysLogsXIDError",
+				IsHealthy:        true,
+				ErrorCode:        tt.recCodes,
+				EntitiesImpacted: tt.recEntities,
+			})
+			assert.Equal(t, tt.cleared, cleared)
+			assert.Equal(t, !tt.cleared, tr.checkAndMark(fault), "a repeat is suppressed only while the entry is kept")
+		})
+	}
+}
+
+func TestDecodeEntitiesReadsWhatEncodeWrote(t *testing.T) {
+	entities := []*pb.Entity{{EntityType: "PCI", EntityValue: "0000:01:00;x"}, {EntityType: "a:b", EntityValue: ""}}
+	decoded := decodeEntities(encodeEntities(canonicalEntities(entities)))
+	require.Len(t, decoded, 2)
+
+	for i := range entities {
+		assert.Equal(t, entities[i].GetEntityType(), decoded[i].GetEntityType())
+		assert.Equal(t, entities[i].GetEntityValue(), decoded[i].GetEntityValue())
+	}
 }
