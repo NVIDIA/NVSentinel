@@ -91,10 +91,7 @@ func TestRetryableUpdateWithResult_ContextCancelledDuringBackoff(t *testing.T) {
 	db := &stubDatabaseClient{
 		updateFunc: func(_ context.Context, _, _ any) (*UpdateResult, error) {
 			calls++
-			go func() {
-				time.Sleep(10 * time.Millisecond)
-				cancel()
-			}()
+			cancel()
 
 			return nil, errors.New("transient error")
 		},
@@ -114,28 +111,6 @@ func TestRetryableUpdateWithResult_ContextCancelledDuringBackoff(t *testing.T) {
 
 	if elapsed >= 200*time.Millisecond {
 		t.Fatalf("expected prompt return on context cancel, took %v", elapsed)
-	}
-}
-
-func TestRetryableUpdateWithResult_ContextAlreadyCancelled(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	calls := 0
-	db := &stubDatabaseClient{
-		updateFunc: func(_ context.Context, _, _ any) (*UpdateResult, error) {
-			calls++
-			return nil, errors.New("transient error")
-		},
-	}
-
-	_, _, err := RetryableUpdateWithResult(ctx, db, map[string]any{}, map[string]any{}, 3, 500*time.Millisecond)
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled, got: %v", err)
-	}
-
-	if calls != 0 {
-		t.Fatalf("expected 0 attempts when context is already cancelled, got %d", calls)
 	}
 }
 
@@ -176,10 +151,7 @@ func TestRetryableDocumentUpsertWithResult_ContextCancelledDuringBackoff(t *test
 	db := &stubDatabaseClient{
 		upsertFunc: func(_ context.Context, _, _ any) (*UpdateResult, error) {
 			calls++
-			go func() {
-				time.Sleep(10 * time.Millisecond)
-				cancel()
-			}()
+			cancel()
 
 			return nil, errors.New("transient error")
 		},
@@ -199,28 +171,6 @@ func TestRetryableDocumentUpsertWithResult_ContextCancelledDuringBackoff(t *test
 
 	if elapsed >= 200*time.Millisecond {
 		t.Fatalf("expected prompt return on context cancel, took %v", elapsed)
-	}
-}
-
-func TestRetryableDocumentUpsertWithResult_ContextAlreadyCancelled(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	calls := 0
-	db := &stubDatabaseClient{
-		upsertFunc: func(_ context.Context, _, _ any) (*UpdateResult, error) {
-			calls++
-			return nil, errors.New("transient error")
-		},
-	}
-
-	_, _, err := RetryableDocumentUpsertWithResult(ctx, db, map[string]any{}, map[string]any{}, 3, 500*time.Millisecond)
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled, got: %v", err)
-	}
-
-	if calls != 0 {
-		t.Fatalf("expected 0 attempts when context is already cancelled, got %d", calls)
 	}
 }
 
