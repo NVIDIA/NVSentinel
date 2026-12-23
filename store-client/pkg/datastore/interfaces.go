@@ -63,6 +63,20 @@ type HealthEventStore interface {
 		ctx context.Context, builder QueryBuilder, batchSize int,
 		fn func([]HealthEventWithStatus) error,
 	) error
+
+	// CountHealthEvents returns the number of events in the history that q selects. It returns the error of
+	// q.Validate for a query that it cannot run.
+	CountHealthEvents(ctx context.Context, q HealthEventHistoryQuery) (int64, error)
+
+	// CountDistinctHealthEvents returns the number of distinct values of keys in the history that q selects. A
+	// candidate with a null key value is not counted.
+	CountDistinctHealthEvents(ctx context.Context, q HealthEventHistoryQuery, keys []HistoryKey) (int64, error)
+
+	// CountHealthEventBursts groups the history that q selects into bursts, as b sets.
+	CountHealthEventBursts(ctx context.Context, q HealthEventHistoryQuery, b BurstsQuery) (BurstsResult, error)
+
+	// CountSoloGroups returns the number of solo groups in the history that q selects, as s sets.
+	CountSoloGroups(ctx context.Context, q HealthEventHistoryQuery, s SoloQuery) (int64, error)
 }
 
 // QueryBuilder interface for database-agnostic queries
