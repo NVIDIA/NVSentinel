@@ -17,6 +17,7 @@ package events
 import (
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/annotation"
 )
 
 // HealthEventDoc represents health event data with JSON "_id" tag for document-based storage.
@@ -31,6 +32,14 @@ type HealthEventDoc struct {
 	// Action is the remediation action that the reconciler selected for the event. Everything that acts on the
 	// event reads it through ActionName.
 	Action string `json:"-"`
+
+	// Escalation is the tier of the fault's escalation ladder that the event starts or repeats, nil for an event that
+	// is not on a ladder.
+	Escalation *annotation.EscalationTier `json:"-"`
+
+	// Escalated is true when the event moves its fault to the next tier of its ladder. The attempt cap does not count
+	// such a tier.
+	Escalated bool `json:"-"`
 }
 
 // ActionName returns Action, or SelectedAction of the event when Action is empty.
@@ -63,4 +72,7 @@ type HealthEventData struct {
 	// Action is the remediation action of the event (HealthEventDoc.ActionName). Empty means the action of
 	// the event.
 	Action string `bson:"-"`
+
+	// Escalation is HealthEventDoc.Escalation.
+	Escalation *annotation.EscalationTier `bson:"-"`
 }

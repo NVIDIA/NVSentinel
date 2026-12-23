@@ -91,6 +91,8 @@ kubectl -n nvsentinel rollout status deployment/fault-quarantine --timeout=180s
 
 On a normal `RESUME` startup, fault-quarantine queries the datastore for processable health events that do not have a quarantine status. It replays these health events before it consumes live health events. Fault-quarantine suppresses a health event only when later health events together cover every check, entity, and error-code scope that the health event can change. Thus, only a later check-wide health event can suppress a check-wide health event. This conservative rule prevents old failures or recoveries from temporarily overwriting a newer node state.
 
+A health event gets no quarantine status if fault-quarantine cannot update the node for it, for example after an API server error. This includes a healthy health event when the node update that removes its check or ends the quarantine fails. The node stays quarantined until the next startup replays the health event. The API server or an admission webhook can refuse the node update of a healthy health event with the HTTP status 400, 403, or 422. A replay is refused in the same way, so the health event gets the status `AlreadyQuarantined`, and no startup replays it. The node stays quarantined until a later healthy health event for the check succeeds, or until you uncordon the node, as [Cancelling Break-Fix Workflows](../cancelling-breakfix.md) describes.
+
 For each replayed health event, recovery uses one current snapshot of the node from the API server. It does not use the informer cache. The live watcher opens first, so health events inserted during recovery stay queued for normal processing.
 
 Skipped, invalid, and superseded documents receive a terminal fault-quarantine recovery marker in their status. The detailed result stays available through the recovery metric. Successful quarantine updates already carry a terminal quarantine status. Later scans exclude both forms. Normal recovery does not advance a wall-clock checkpoint, because event creation time and datastore insertion order can differ.
@@ -224,6 +226,16 @@ Time window for tracking cordon events. The circuit breaker counts unique node c
 - `noGPUNodes`, when the managed node count is zero. The metric then reports `1`, because one node cordoned in the window that is still in the cluster trips the breaker
 
 `fault_quarantine_breaker_utilization` reports the recent cordon count as a fraction of managed nodes.
+
+`fault_quarantine_breaker_nodes` reports the managed node count that the breaker measures its percentages against. When the breaker has a standing bound, `fault_quarantine_breaker_cordoned_nodes` reports the number of nodes that NVSentinel holds quarantined. `fault_quarantine_breaker_cordoned_threshold_nodes{bound}` then reports the threshold of the standing bound in nodes. In [Kubernetes mode](./kubernetes-mode.md#circuit-breaker), the breaker has a standing bound by default. In that mode, a threshold that `maxCordonedPercentage` gives is at least 2 nodes.
+
+Each `fault_quarantine_breaker_*` metric has a `group` label that names the breaker. The value is `default`.
+
+The breaker sets each of these metrics, except the state, only when it evaluates its bounds. With a datastore, it evaluates its bounds before fault-quarantine acts on a health event. In [Kubernetes mode](./kubernetes-mode.md#circuit-breaker), it evaluates its bounds in each pass that has a node to quarantine or to release. Thus, each of these metrics shows the value at the last evaluation that set it. After fault-quarantine quarantines or releases a node, the metrics show that change only from the next evaluation. Between two evaluations, the metrics do not change.
+
+The breaker sets `fault_quarantine_breaker_cordoned_nodes` and `fault_quarantine_breaker_cordoned_threshold_nodes` only when it reads the number of quarantined nodes. It does not read that number when the managed node count is zero. It also does not read that number when a window bound trips the breaker in the same evaluation. The two metrics then keep their last values. If the breaker did not read that number since the pod started, the two metrics have no series.
+
+While the breaker is `TRIPPED`, it does not evaluate its bounds. Thus, each of these metrics except the state keeps its last value. After a restart, only the state and the utilization have a series until the first evaluation.
 
 ### Configuration Examples
 

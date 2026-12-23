@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -72,15 +73,23 @@ func NewCRStatusChecker(
 // Any other read error is returned, because it says nothing about the CR: treating it as missing would let a second
 // CR be created for the node, and treating it as in progress would report the node as remediated.
 func (c *CRStatusChecker) GetCRState(ctx context.Context, actionName, crName, group string) (CRState, error) {
+	state, _, err := c.GetCRResult(ctx, actionName, crName, group)
+
+	return state, err
+}
+
+// GetCRResult is GetCRState that also returns the lastTransitionTime of the complete condition of a CR that finished.
+func (c *CRStatusChecker) GetCRResult(ctx context.Context, actionName, crName, group string) (CRState, time.Time,
+	error) {
 	resource, exists := c.remediationActions[actionName]
 	if !exists {
 		slog.ErrorContext(ctx, "No remediation configuration found for action", "action", actionName)
-		return CRStateNotFound, nil
+		return CRStateNotFound, time.Time{}, nil
 	}
 
 	if c.dryRun {
 		slog.InfoContext(ctx, "DRY-RUN: CR doesn't exist (dry-run mode)", "crName", crName, "action", actionName)
-		return CRStateNotFound, nil
+		return CRStateNotFound, time.Time{}, nil
 	}
 
 	gvk := schema.GroupVersionKind{
@@ -97,10 +106,10 @@ func (c *CRStatusChecker) GetCRState(ctx context.Context, actionName, crName, gr
 	if err := c.client.Get(ctx, key, obj); err != nil {
 		if apierrors.IsNotFound(err) {
 			slog.InfoContext(ctx, "CR not found, allowing create", "crName", crName, "gvk", gvk.String())
-			return CRStateNotFound, nil
+			return CRStateNotFound, time.Time{}, nil
 		}
 
-		return "", fmt.Errorf("failed to get %s %s: %w", gvk.Kind, crName, err)
+		return "", time.Time{}, fmt.Errorf("failed to get %s %s: %w", gvk.Kind, crName, err)
 	}
 
 	markedGroup := obj.GetAnnotations()[EquivalenceGroupAnnotationKey]
@@ -108,36 +117,41 @@ func (c *CRStatusChecker) GetCRState(ctx context.Context, actionName, crName, gr
 		slog.InfoContext(ctx, "CR now serves another equivalence group, ignoring the recorded reference",
 			"crName", crName, "group", group, "crGroup", markedGroup)
 
-		return CRStateNotFound, nil
+		return CRStateNotFound, time.Time{}, nil
 	}
 
-	return c.checkCondition(obj, resource), nil
+	state, finishedAt := c.checkCondition(obj, resource)
+
+	return state, finishedAt, nil
 }
 
-func (c *CRStatusChecker) checkCondition(obj *unstructured.Unstructured, resource config.MaintenanceResource) CRState {
+func (c *CRStatusChecker) checkCondition(obj *unstructured.Unstructured,
+	resource config.MaintenanceResource) (CRState, time.Time) {
 	status, found, err := unstructured.NestedMap(obj.Object, "status")
 	if err != nil || !found {
-		return CRStateInProgress
+		return CRStateInProgress, time.Time{}
 	}
 
 	conditions, found, err := unstructured.NestedSlice(status, "conditions")
 	if err != nil || !found {
-		return CRStateInProgress
+		return CRStateInProgress, time.Time{}
 	}
 
-	conditionStatus := c.findConditionStatus(conditions, resource.CompleteConditionType)
+	conditionStatus, transitionedAt := c.findCondition(conditions, resource.CompleteConditionType)
 
 	switch conditionStatus {
 	case "True":
-		return CRStateSucceeded
+		return CRStateSucceeded, transitionedAt
 	case "False":
-		return CRStateFailed
+		return CRStateFailed, transitionedAt
 	default:
-		return CRStateInProgress
+		return CRStateInProgress, time.Time{}
 	}
 }
 
-func (c *CRStatusChecker) findConditionStatus(conditions []any, completeConditionType string) string {
+// findCondition returns the status and the lastTransitionTime of the condition of the type. The time is zero when the
+// condition has none, or one that is not RFC 3339.
+func (c *CRStatusChecker) findCondition(conditions []any, completeConditionType string) (string, time.Time) {
 	for _, cond := range conditions {
 		condition, ok := cond.(map[string]any)
 		if !ok {
@@ -147,9 +161,12 @@ func (c *CRStatusChecker) findConditionStatus(conditions []any, completeConditio
 		condType, _ := condition["type"].(string)
 		if condType == completeConditionType {
 			condStatus, _ := condition["status"].(string)
-			return condStatus
+			transition, _ := condition["lastTransitionTime"].(string)
+			transitionedAt, _ := time.Parse(time.RFC3339, transition)
+
+			return condStatus, transitionedAt
 		}
 	}
 
-	return ""
+	return "", time.Time{}
 }
