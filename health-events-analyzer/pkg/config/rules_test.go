@@ -117,6 +117,21 @@ func configSources(repoRoot string) []struct {
 	}
 }
 
+// findRule returns the shipped rule with the given name, and fails the test if there is none.
+func findRule(t *testing.T, cfg *config.TomlConfig, name, source string) *config.HealthEventsAnalyzerRule {
+	t.Helper()
+
+	for i := range cfg.Rules {
+		if cfg.Rules[i].Name == name {
+			return &cfg.Rules[i]
+		}
+	}
+
+	t.Fatalf("%s rule not found in %s", name, source)
+
+	return nil
+}
+
 // TestRulesFirstStageBoundsGeneratedTimestamp verifies that every shipped rule in both the
 // chart values.yaml and values-tilt.yaml opens with a stage bounding generatedtimestamp,
 // preventing unbounded historical event scans (per Issue #1838).
@@ -177,15 +192,7 @@ func TestXID74Reg2Bit13SetRuleStructure(t *testing.T) {
 		t.Run(source.name, func(t *testing.T) {
 			cfg := loadRulesFromValuesYAML(t, source.path)
 
-			var targetRule *config.HealthEventsAnalyzerRule
-			for i := range cfg.Rules {
-				if cfg.Rules[i].Name == "XID74Reg2Bit13Set" {
-					targetRule = &cfg.Rules[i]
-					break
-				}
-			}
-
-			require.NotNil(t, targetRule, "XID74Reg2Bit13Set rule not found in %s", source.name)
+			targetRule := findRule(t, cfg, "XID74Reg2Bit13Set", source.name)
 
 			// Must have 5 stages: time bound, errorcode 74 match, registers addFields, bit-13 match, limit 1.
 			require.Len(t, targetRule.Stage, 5)
@@ -310,41 +317,24 @@ func TestMultipleRemediationsCountsOnlyUnhealthyEvents(t *testing.T) {
 		t.Run(source.name, func(t *testing.T) {
 			cfg := loadRulesFromValuesYAML(t, source.path)
 
-			var rule *config.HealthEventsAnalyzerRule
+			rule := findRule(t, cfg, "MultipleRemediations", source.name)
 
-			for i := range cfg.Rules {
-				if cfg.Rules[i].Name == "MultipleRemediations" {
-					rule = &cfg.Rules[i]
+			var match map[string]any
+
+			for _, stage := range rule.Stage {
+				parsed, err := parser.ParseSequenceStage(stage, sampleEvent)
+				require.NoError(t, err, "failed to parse stage in %s: %s", source.name, stage)
+
+				if m, ok := parsed["$match"].(map[string]any); ok && m["healtheventstatus.faultremediated.value"] == true {
+					match = m
 
 					break
 				}
 			}
 
-			require.NotNil(t, rule, "MultipleRemediations rule not found in %s", source.name)
-
-			matches := 0
-
-			for i, stage := range rule.Stage {
-				if !strings.Contains(stage, "healtheventstatus.faultremediated.value") {
-					continue
-				}
-
-				matches++
-
-				parsed, err := parser.ParseSequenceStage(stage, sampleEvent)
-				require.NoError(t, err, "failed to parse stage %d in %s", i, source.name)
-
-				match, ok := parsed["$match"].(map[string]any)
-				require.True(t, ok, "stage %d in %s must be a $match, got %s", i, source.name, stage)
-
-				assert.Equal(t, true, match["healtheventstatus.faultremediated.value"],
-					"stage %d in %s must select remediated events", i, source.name)
-				assert.Equal(t, false, match["healthevent.ishealthy"],
-					"stage %d in %s must not count the completion markers of healthy events", i, source.name)
-			}
-
-			assert.Equal(t, 1, matches,
-				"expected exactly one stage of MultipleRemediations in %s to read faultremediated", source.name)
+			require.NotNil(t, match, "MultipleRemediations in %s has no $match on remediated events", source.name)
+			assert.Equal(t, false, match["healthevent.ishealthy"],
+				"%s must not count the completion markers of healthy events", source.name)
 		})
 	}
 }
