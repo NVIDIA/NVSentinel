@@ -479,36 +479,20 @@ func entityMatches(storedKey HealthEventKey, storedEvent, event *protos.HealthEv
 }
 
 // NamesFaultIdentity reports whether entities, the entities of a healthy event, name each identity
-// entity of fault, and at least one. The identity entities of a fault are its entities except the
-// types that its detailEntities metadata key lists (ADR-067), as in Kubernetes mode.
+// entity of fault, and at least one (model.NamesIdentity). The identity entities of a fault are its
+// entities except the types that its detailEntities metadata key lists (ADR-067), as in Kubernetes mode.
 func NamesFaultIdentity(entities []*protos.Entity, fault *protos.HealthEvent) bool {
-	identity := identityEntities(fault)
-
-	return len(identity) > 0 && containsAllEntities(entities, identity)
+	return model.NamesIdentity(entities, identityEntities(fault))
 }
 
 // IsDetailEntityType reports whether fault lists entityType in its detailEntities metadata key.
 func IsDetailEntityType(fault *protos.HealthEvent, entityType string) bool {
-	for item := range strings.SplitSeq(fault.GetMetadata()[model.MetadataDetailEntities], ",") {
-		if item = strings.TrimSpace(item); item != "" && item == entityType {
-			return true
-		}
-	}
-
-	return false
+	return slices.Contains(model.DetailEntityTypes(fault), entityType)
 }
 
 // identityEntities returns the entities of fault (faultEntitiesOf) except its detail entities.
 func identityEntities(fault *protos.HealthEvent) []*protos.Entity {
-	var identity []*protos.Entity
-
-	for _, entity := range faultEntitiesOf(fault) {
-		if !IsDetailEntityType(fault, entity.GetEntityType()) {
-			identity = append(identity, entity)
-		}
-	}
-
-	return identity
+	return model.IdentityEntities(faultEntitiesOf(fault), model.DetailEntityTypes(fault))
 }
 
 func isDetailKey(key HealthEventKey, storedEvent *protos.HealthEvent) bool {

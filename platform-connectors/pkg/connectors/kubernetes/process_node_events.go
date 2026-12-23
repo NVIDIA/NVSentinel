@@ -1116,7 +1116,7 @@ func (r *K8sConnector) constructHealthEventMessage(healthEvent *protos.HealthEve
 // A detail entity is written as TYPE=VALUE, so that recovery matching can leave
 // it out of the identity of the entry (entitiesMatchMessage).
 func (r *K8sConnector) constructConditionMessage(healthEvent *protos.HealthEvent) string {
-	return buildHealthEventMessage(healthEvent, detailEntityTypes(healthEvent))
+	return buildHealthEventMessage(healthEvent, model.DetailEntityTypes(healthEvent))
 }
 
 // buildHealthEventMessage writes the entities whose type is in detail as
@@ -1559,21 +1559,6 @@ func detailEntityTokens(msg string) []string {
 	slices.Sort(detail)
 
 	return detail
-}
-
-// detailEntityTypes returns the entity types that event lists in its
-// detailEntities metadata key (ADR-067). They are not part of the identity of
-// its fault.
-func detailEntityTypes(event *protos.HealthEvent) []string {
-	var types []string
-
-	for item := range strings.SplitSeq(event.GetMetadata()[model.MetadataDetailEntities], ",") {
-		if item = strings.TrimSpace(item); item != "" {
-			types = append(types, item)
-		}
-	}
-
-	return types
 }
 
 func splitIdentityAndDiagnostic(beforeRA string) (string, string) {
