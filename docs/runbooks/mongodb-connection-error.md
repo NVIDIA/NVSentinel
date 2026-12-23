@@ -442,6 +442,7 @@ done
 # for example: kubectl -n argocd patch application <application> --type merge \
 #   -p '{"spec":{"syncPolicy":{"automated":{"selfHeal":true}}}}'
 kubectl -n nvsentinel get statefulset mongodb
+# If a pod does not become ready, restart it as described in "Restarting the pods" below
 ```
 
 **Connecting to a running member:**
