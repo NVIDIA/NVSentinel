@@ -557,6 +557,8 @@ mongodb-store:
     extraFlags:
       - "--setParameter"
       - "authenticationMechanisms=MONGODB-X509,SCRAM-SHA-256"
+      - "--setParameter"
+      - "enableDetailedConnectionHealthMetricLogLines=false"   # see Connection log lines
       - "--oplogSize=15120"   # must match oplogSizeMB
     persistence:
       size: "32Gi"     # 2× oplog half-volume floor; raise further for 30d TTL data
@@ -591,6 +593,19 @@ The Job **never shrinks** an existing oplog unless you set `mongodb-store.oplogA
 NVSentinel does not resize an external MongoDB. The Job also skips the resize when there is no PVC: Bitnami `mongodb.persistence.enabled=false` (emptyDir), or Percona `volumeSpec.hostPath` / `emptyDir`.
 
 A completed Job is immutable. A change of `oplogSizeMB` (or of the replica-member list) creates a new Job. The Job skips one unreachable replica after 12 tries (~60s), so that a TTL update is not blocked. If the Job skips two or more members, the Job fails.
+
+### Connection log lines (Bitnami)
+
+With the default probe periods, the liveness and readiness probes open 45 connections to each member in a minute. mongod logs six lines for each connection, so the probes write most of the log of a member. The chart turns five of the six lines off:
+
+- `mongodb.disableSystemLog: true`. The Bitnami image writes it as `systemLog.quiet: true`. mongod then does not log `Connection accepted`, `Accepted TLS connection from peer`, `client metadata` and `Connection ended`, for the probes and for all other clients.
+- `--setParameter enableDetailedConnectionHealthMetricLogLines=false` in `mongodb.extraFlags`. mongod then does not log `Ingress TLS handshake complete` and `Received first command on ingress connection`.
+
+mongod still logs `Client connecting with server's own TLS certificate` for each probe connection, and it still logs slow queries and elections.
+
+To trace the connections of one client, set `mongodb.disableSystemLog: false` and remove the two parameter lines from `mongodb.extraFlags`. The StatefulSet then rolls.
+
+An override of `mongodb.extraFlags` replaces the whole list. Keep the two parameter lines in the list, as the [oplog example](#worked-example-production) does. mongod 6.0 and older do not know the parameter and do not start with it. Remove the two lines if you set `mongodb.image.tag` to such a version.
 
 ### HealthEvents TTL
 
