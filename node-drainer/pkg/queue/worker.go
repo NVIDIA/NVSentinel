@@ -16,6 +16,7 @@ package queue
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -134,10 +135,7 @@ func (m *eventQueueManager) processNextWorkItem(ctx context.Context) bool {
 
 	err := m.processEventGeneric(processCtx, event, nodeEvent.Database, nodeEvent.HealthEventStore, nodeEvent.NodeName)
 	if err != nil {
-		slog.WarnContext(processCtx, "Error processing event for node (will retry)",
-			"node", nodeEvent.NodeName,
-			"attempt", m.queue.NumRequeues(nodeEvent)+1,
-			"error", err)
+		m.logFailure(processCtx, nodeEvent, err)
 		m.queue.AddRateLimited(nodeEvent)
 	} else {
 		if session.DrainSessionSpan != nil {
@@ -151,6 +149,18 @@ func (m *eventQueueManager) processNextWorkItem(ctx context.Context) bool {
 	metrics.QueueDepth.Set(float64(m.queue.Len()))
 
 	return true
+}
+
+// logFailure warns about a failed pass. A drain in progress is not a failure.
+func (m *eventQueueManager) logFailure(ctx context.Context, nodeEvent NodeEvent, err error) {
+	if errors.Is(err, ErrDrainInProgress) {
+		return
+	}
+
+	slog.WarnContext(ctx, "Error processing event for node (will retry)",
+		"node", nodeEvent.NodeName,
+		"attempt", m.queue.NumRequeues(nodeEvent)+1,
+		"error", err)
 }
 
 func (m *eventQueueManager) processEventGeneric(ctx context.Context,

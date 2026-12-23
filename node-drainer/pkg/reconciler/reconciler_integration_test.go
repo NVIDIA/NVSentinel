@@ -289,7 +289,7 @@ func TestReconciler_ProcessEvent(t *testing.T) {
 			expectError:       true,
 			expectedNodeLabel: ptr.To(string(statemanager.DrainingLabelValue)),
 			validateFunc: func(t *testing.T, client kubernetes.Interface, ctx context.Context, nodeName string, err error) {
-				assert.Error(t, err)
+				require.ErrorIs(t, err, queue.ErrDrainInProgress)
 				assert.Contains(t, err.Error(), "immediate eviction completed, requeuing for status verification")
 				require.Eventually(t, func() bool {
 					pods, _ := client.CoreV1().Pods("immediate-test").List(ctx, metav1.ListOptions{})
@@ -541,7 +541,7 @@ func TestReconciler_ProcessEvent(t *testing.T) {
 			expectedNodeLabel: ptr.To(string(statemanager.DrainingLabelValue)),
 			numReconciles:     5,
 			validateFunc: func(t *testing.T, client kubernetes.Interface, ctx context.Context, nodeName string, err error) {
-				assert.Error(t, err)
+				require.ErrorIs(t, err, queue.ErrDrainInProgress)
 				assert.Contains(t, err.Error(), "waiting for pods to complete")
 
 				nodeEvent := requireSingleNodeEvent(t, client, ctx, nodeName, 5)
@@ -697,8 +697,10 @@ func TestReconciler_ProcessEvent(t *testing.T) {
 			expectError:       true,
 			expectedNodeLabel: ptr.To(string(statemanager.DrainingLabelValue)),
 			validateFunc: func(t *testing.T, client kubernetes.Interface, ctx context.Context, nodeName string, err error) {
-				assert.Error(t, err)
-				assert.Contains(t, err.Error(), "failed timeout eviction for node test-node: waiting for 1 pods to complete or timeout")
+				require.ErrorIs(t, err, queue.ErrDrainInProgress)
+				assert.Contains(t, err.Error(), "waiting for 1 pods to complete or timeout")
+				assert.Zero(t, getCounterVecValue(t, metrics.ProcessingErrors, "timeout_eviction_error", nodeName),
+					"a pod with time left is no eviction error")
 
 				nodeEvent := requireSingleNodeEvent(t, client, ctx, nodeName, 1)
 				require.Equal(t, v1.EventTypeNormal, nodeEvent.Type)
@@ -736,6 +738,7 @@ func TestReconciler_ProcessEvent(t *testing.T) {
 			validateFunc: func(t *testing.T, client kubernetes.Interface, ctx context.Context, nodeName string, err error) {
 				require.ErrorContains(t, err, "no supported entities for a partial drain found")
 				require.ErrorIs(t, err, eventutil.ErrNoImpactedEntity)
+				require.NotErrorIs(t, err, queue.ErrDrainInProgress)
 				// Each retry is counted as a selection failure, not a generic evaluation error.
 				require.GreaterOrEqual(t, getCounterVecValue(t, metrics.ProcessingErrors,
 					"impacted_entity_selection_error", nodeName), float64(2))
@@ -950,7 +953,7 @@ func TestReconciler_ProcessEvent(t *testing.T) {
 			expectedNodeLabel: ptr.To(string(statemanager.DrainingLabelValue)),
 			numReconciles:     5,
 			validateFunc: func(t *testing.T, client kubernetes.Interface, ctx context.Context, nodeName string, err error) {
-				assert.Error(t, err)
+				require.ErrorIs(t, err, queue.ErrDrainInProgress)
 				assert.Contains(t, err.Error(), "waiting for pods to complete")
 
 				nodeEvent := requireSingleNodeEvent(t, client, ctx, nodeName, 5)
@@ -3071,6 +3074,7 @@ func TestReconciler_CustomDrainHappyPath(t *testing.T) {
 			setup.mockDB.storeEvent(nodeName, event)
 
 			err := setup.reconciler.ProcessEventGeneric(setup.ctx, event, setup.mockDB, setup.healthEventStore, nodeName)
+			require.ErrorIs(t, err, queue.ErrDrainInProgress)
 			require.ErrorContains(t, err, "waiting for custom drain CR to complete",
 				"the first pass creates the CR and requeues")
 			requireCustomDrainCR(t, setup, nodeName)
@@ -3087,6 +3091,7 @@ func TestReconciler_CustomDrainHappyPath(t *testing.T) {
 				"creating the CR marks the node draining")
 
 			err = setup.reconciler.ProcessEventGeneric(setup.ctx, event, setup.mockDB, setup.healthEventStore, nodeName)
+			require.ErrorIs(t, err, queue.ErrDrainInProgress)
 			require.ErrorContains(t, err, "waiting for retry delay", "the event waits while the CR runs")
 
 			if tt.laterEventWaits {
@@ -4045,7 +4050,7 @@ func TestReconciler_DrainDecision_LostRaceFollowsStoredDecision(t *testing.T) {
 	beforeEvaluateErrors := getCounterVecValue(t, metrics.ProcessingErrors, "evaluate_event_error", nodeName)
 
 	err := setup.reconciler.ProcessEventGeneric(setup.ctx, event, store, setup.healthEventStore, nodeName)
-	require.Error(t, err)
+	require.ErrorIs(t, err, queue.ErrDrainInProgress)
 	assert.Contains(t, err.Error(), "already recorded")
 	assert.Equal(t, beforeEvaluateErrors,
 		getCounterVecValue(t, metrics.ProcessingErrors, "evaluate_event_error", nodeName),

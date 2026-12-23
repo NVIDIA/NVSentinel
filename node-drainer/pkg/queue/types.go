@@ -16,6 +16,7 @@ package queue
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"k8s.io/client-go/util/workqueue"
@@ -37,6 +38,11 @@ type DataStore interface {
 	UpdateDocument(ctx context.Context, filter any, update any) (*client.UpdateResult, error)
 	FindDocument(ctx context.Context, filter any, options *client.FindOneOptions) (client.SingleResult, error)
 }
+
+// ErrDrainInProgress is the error of a pass that leaves the drain unfinished and has no failure to report. Pods still
+// run on the node, for example, or the evaluator logged a read that failed and asked for a later pass. The event
+// returns to the queue with the same backoff as after a failure.
+var ErrDrainInProgress = errors.New("drain in progress")
 
 // DataStoreEventProcessor provides database-agnostic event processing
 type DataStoreEventProcessor interface {

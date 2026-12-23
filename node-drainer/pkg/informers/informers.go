@@ -49,6 +49,7 @@ import (
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
 	"github.com/nvidia/nvsentinel/node-drainer/pkg/metrics"
+	"github.com/nvidia/nvsentinel/node-drainer/pkg/queue"
 )
 
 const (
@@ -1448,6 +1449,7 @@ func (i *Informers) NodeDeleted(ctx context.Context, nodeName string) (bool, err
 
 // DeletePodsAfterTimeout waits for selected pods until timeout minutes after event creation,
 // then requests force deletion. It returns an error until a later observation finds no pods.
+// While pods remain and nothing failed, the error wraps queue.ErrDrainInProgress.
 func (i *Informers) DeletePodsAfterTimeout(ctx context.Context, nodeName string, namespaces []string,
 	timeout int, event *model.HealthEventWithStatus, partialDrainEntity *protos.Entity, podFilters ...PodFilter) error {
 	drainTimeout, err := i.getNodeDrainTimeout(timeout, event)
@@ -1492,7 +1494,8 @@ func (i *Informers) DeletePodsAfterTimeout(ctx context.Context, nodeName string,
 		}
 
 		// After force deleting, requeue to verify pods are gone
-		return fmt.Errorf("force deleted %d pods, requeuing to verify deletion on node %s", len(remainingPods), nodeName)
+		return fmt.Errorf("%w: force deleted %d pods, requeuing to verify deletion on node %s",
+			queue.ErrDrainInProgress, len(remainingPods), nodeName)
 	}
 
 	metrics.NodeDrainTimeout.WithLabelValues(nodeName).Set(1)
@@ -1523,8 +1526,8 @@ func (i *Informers) DeletePodsAfterTimeout(ctx context.Context, nodeName string,
 		"node", nodeName,
 		"timeout", drainTimeout)
 
-	return fmt.Errorf("waiting for %d pods to complete or timeout (%v remaining) on node %s",
-		len(remainingPods), drainTimeout, nodeName)
+	return fmt.Errorf("%w: waiting for %d pods to complete or timeout (%v remaining) on node %s",
+		queue.ErrDrainInProgress, len(remainingPods), drainTimeout, nodeName)
 }
 
 // recordTimeoutNamespaces increments the timeout metric once per namespace in the selected pods.

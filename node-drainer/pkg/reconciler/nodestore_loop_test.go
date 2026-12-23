@@ -45,6 +45,29 @@ func unitGPU(uuid string) *datastore.Entity {
 	return &datastore.Entity{EntityType: "GPU_UUID", EntityValue: uuid}
 }
 
+// A pass of Kubernetes mode records its error on the span unless each error that it joins is a wait.
+func TestOnlyWaits(t *testing.T) {
+	failure := errors.New("failed to read the custom drain")
+
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "custom drain runs", err: waitForCustomDrain("drain-node-1"), want: true},
+		{name: "timeout eviction stopped at its cancel check", err: errStoppedAtCancelCheck, want: true},
+		{name: "two waits", err: errors.Join(waitForCustomDrain("drain-node-1"), errStoppedAtCancelCheck), want: true},
+		{name: "failure", err: failure},
+		{name: "wait and failure", err: errors.Join(waitForCustomDrain("drain-node-1"), failure)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, onlyWaits(tt.err))
+		})
+	}
+}
+
 // A fault joins the drain record of its scope, else a drain of the whole node (ADR-067, "Drain decision"). So a
 // rewritten fault never starts a second drain. node-drainer never joins a Failed record or a record of the other mode.
 // A forced fault does not join a Running drain of the whole node, so its force does not reach the pods of other scopes.

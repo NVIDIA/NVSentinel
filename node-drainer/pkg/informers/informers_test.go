@@ -39,6 +39,7 @@ import (
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
 	"github.com/nvidia/nvsentinel/node-drainer/pkg/metrics"
+	"github.com/nvidia/nvsentinel/node-drainer/pkg/queue"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
@@ -1136,6 +1137,7 @@ func TestFindEvictablePodsInNamespaceAndNode_DRAClaims_DetectsGPURequests(t *tes
 				err = informers.DeletePodsAfterTimeout(ctx, nodeName, []string{namespace}, 1, event, nil)
 				require.ErrorContains(t, err, "could not check every namespace",
 					"timeout path must requeue instead of force deleting nothing")
+				require.NotErrorIs(t, err, queue.ErrDrainInProgress, "a failed check is a failure")
 			} else {
 				require.NoError(t, err)
 				assert.Len(t, pods, tt.wantGPUOnlyPods)

@@ -15,7 +15,11 @@
 package queue
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -474,6 +478,10 @@ func (m *mockDataStore) FindDocument(ctx context.Context, filter any, options *c
 type mockSingleResult struct{}
 
 func (m mockSingleResult) Decode(v any) error {
+	if event, ok := v.(*datastore.Event); ok {
+		*event = datastore.Event{}
+	}
+
 	return nil
 }
 
@@ -487,6 +495,54 @@ type MockHealthEventStore struct {
 
 func (m *MockHealthEventStore) FindHealthEventsByQueryBatched(_ context.Context, _ datastore.QueryBuilder, _ int, _ func([]datastore.HealthEventWithStatus) error) error {
 	return nil
+}
+
+type processorFunc func() error
+
+func (f processorFunc) ProcessEventGeneric(context.Context, datastore.Event, DataStore, datastore.HealthEventStore,
+	string) error {
+	return f()
+}
+
+// Both events return to the queue with the backoff, and only the failure is warned about.
+func TestProcessNextWorkItem_WarnsOnlyForFailure(t *testing.T) {
+	tests := []struct {
+		name        string
+		err         error
+		wantWarning bool
+	}{
+		{name: "drain in progress", err: fmt.Errorf("%w: waiting for pods to complete: 1 pods remaining", ErrDrainInProgress)},
+		{name: "failure", err: errors.New("failed to check pods"), wantWarning: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+
+			previous := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(previous) })
+
+			mgr := NewEventQueueManager(time.Hour).(*eventQueueManager)
+			defer mgr.Shutdown()
+
+			mgr.SetDataStoreEventProcessor(processorFunc(func() error { return tc.err }))
+
+			item := NodeEvent{
+				NodeName:         "node-1",
+				EventID:          "event-1",
+				DocumentID:       "event-1",
+				Database:         &mockDataStore{},
+				HealthEventStore: &MockHealthEventStore{},
+			}
+			mgr.queue.Add(item)
+
+			require.True(t, mgr.processNextWorkItem(context.Background()))
+
+			assert.Equal(t, 1, mgr.queue.NumRequeues(item))
+			assert.Equal(t, tc.wantWarning, bytes.Contains(logs.Bytes(), []byte("Error processing event for node (will retry)")))
+		})
+	}
 }
 
 func TestNewEventQueueManager_RequeueBackoffBase_CustomValue(t *testing.T) {
