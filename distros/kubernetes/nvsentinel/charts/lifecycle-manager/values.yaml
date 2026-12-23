@@ -160,6 +160,11 @@ config:
   newNodeValidation:
     condition: NewNodeValidationRequested
     batchPeriodSeconds: 600
+    # Optional node label key. If set, the controller batches eligible nodes separately for each value
+    # of this label and creates one ValidationRequest per value. Nodes without the label form their own
+    # batch. Use a label that does not change, because a node stays in the batch that it joined. For
+    # example, set cloud.google.com/gce-topology-subblock to batch GKE NVL72 racks separately.
+    # groupByLabel: cloud.google.com/gce-topology-subblock
     criteria:
       - name: recently-joined
         expression: >-

@@ -49,6 +49,8 @@ import (
 const (
 	annotationActiveValidationRequest = "nvsentinel.nvidia.com/active-validation-request"
 	finalizerName                     = "nvsentinel.nvidia.com/validation-request"
+	// Provider watches usually wake the request sooner.
+	providerCleanupRequeue = 30 * time.Second
 )
 
 type ValidationRequestReconciler struct {
@@ -181,8 +183,7 @@ this is the only signal that drives reconciling a ValidationRequest after one of
 - ResourceSlice CREATE, UPDATE, and DELETE events, only if a readinessCriteria expression references
 resourceSlices. These fire the reconciler for each ValidationRequest in the session annotation of the slice's node.
 
-The only place where we rely on a level-based signal to trigger reconciling is to detect test provider
-timeouts where we specify an explicit RequeueAfter time that is after the configured test provider timeout.
+We also requeue for provider timeouts and as a fallback while cancellation waits for foreground deletion.
 
 ValidationRequest phase transitions:
 1. Init -> Pending -> Succeeded/Failed
@@ -235,6 +236,11 @@ func (r *ValidationRequestReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		return ctrl.Result{}, err
 	}
 
+	// Compare providers against the registered tests, not a new set of defaults.
+	if _, err := r.originalProviders(&validationRequest); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	switch validationRequest.Status.Phase {
 	case v1alpha1.PhasePending:
 		if wait {
@@ -244,19 +250,31 @@ func (r *ValidationRequestReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		return r.reconcilePending(ctx, &validationRequest)
 	case v1alpha1.PhaseRunning:
 		return r.reconcileRunning(ctx, &validationRequest, wait)
-	case v1alpha1.PhaseSucceeded:
-		return ctrl.Result{}, errors.Join(r.retryDeferredRelease(ctx, &validationRequest),
-			r.cleanupFinishedTestGroupObjects(ctx, &validationRequest))
-	case v1alpha1.PhaseFailed:
-		return ctrl.Result{}, r.cleanupFinishedTestGroupObjects(ctx, &validationRequest)
+	case v1alpha1.PhaseSucceeded, v1alpha1.PhaseFailed:
+		return ctrl.Result{}, r.reconcileTerminal(ctx, &validationRequest)
 	}
 
 	return ctrl.Result{}, nil
 }
 
+func (r *ValidationRequestReconciler) reconcileTerminal(ctx context.Context, vr *v1alpha1.ValidationRequest) error {
+	var releaseErr error
+	if vr.Status.Phase == v1alpha1.PhaseSucceeded {
+		releaseErr = r.retryDeferredRelease(ctx, vr)
+	}
+
+	_, cleanupErr := r.cleanupFinishedTestGroupObjects(ctx, vr)
+
+	return errors.Join(releaseErr, cleanupErr)
+}
+
 func (r *ValidationRequestReconciler) reconcileInit(ctx context.Context,
 	validationRequest *v1alpha1.ValidationRequest) (ctrl.Result, error) {
-	if controllerutil.AddFinalizer(validationRequest, finalizerName) {
+	// Provider bindings come from the controller, never from a newly submitted request.
+	_, supplied := validationRequest.Annotations[v1alpha1.ValidationProvidersAnnotation]
+	delete(validationRequest.Annotations, v1alpha1.ValidationProvidersAnnotation)
+
+	if controllerutil.AddFinalizer(validationRequest, finalizerName) || supplied {
 		if err := r.Update(ctx, validationRequest); err != nil {
 			return ctrl.Result{}, fmt.Errorf("add finalizer to ValidationRequest %q: %w", validationRequest.Name, err)
 		}
@@ -468,7 +486,9 @@ func (r *ValidationRequestReconciler) reconcileRunning(ctx context.Context,
 		if err := r.startPendingTestGroups(ctx, validationRequest); err != nil {
 			// Finished attempts must still be persisted and cleaned up, since their provider objects may be the
 			// reason a new one cannot be created (for example an object count quota).
-			return ctrl.Result{}, errors.Join(err, r.persistAndCleanup(ctx, validationRequest, "after start failure"))
+			_, cleanupErr := r.persistAndCleanup(ctx, validationRequest, "after start failure")
+
+			return ctrl.Result{}, errors.Join(err, cleanupErr)
 		}
 	}
 
@@ -477,32 +497,22 @@ func (r *ValidationRequestReconciler) reconcileRunning(ctx context.Context,
 	// 2. It has pending TestGroups but there's at least 1 failed TestGroup
 	// Note that if we discover a failed TestGroup, we'll allow any running test group to complete before marking the
 	// ValidationRequest with a terminal status.
-	if groupsFinished(hasRunningTestGroups, hasPendingTestGroups, hasFailedTestGroups) {
-		// Persist the attempt results and delete the provider objects before releasing the nodes. If a provider
-		// object cannot be deleted, the nodes stay claimed so another request cannot create a second object on them.
-		if err := r.persistAndCleanup(ctx, validationRequest, "before completion"); err != nil {
-			return ctrl.Result{}, err
-		}
+	allTerminal := !hasRunningTestGroups && (!hasPendingTestGroups || hasFailedTestGroups)
 
+	// Persist attempt results before deleting the provider objects. An interrupted provider can
+	// still be running after DELETE, so do not release its nodes until it disappears.
+	pending, err := r.persistAndCleanup(ctx, validationRequest, "while running")
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	if allTerminal && !pending {
 		phase := terminalPhase(hasFailedTestGroups, validationRequest)
 
 		return r.completeValidationRequest(ctx, validationRequest, phase, nil, nil)
 	}
 
-	if err := r.persistAndCleanup(ctx, validationRequest, "while running"); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	// This is our only level-based re-queue which allows us to catch TestTimeout failures for TestGroups.
-	if next := r.getNextTestGroupTimeout(validationRequest); next > 0 {
-		return ctrl.Result{RequeueAfter: next}, nil
-	}
-
-	return ctrl.Result{}, nil
-}
-
-func groupsFinished(running, pending, failed bool) bool {
-	return !running && (!pending || failed)
+	return ctrl.Result{RequeueAfter: r.nextRequeueAfter(validationRequest, pending)}, nil
 }
 
 // cleanupAfterReconcileFailure cleans up attempts that an earlier reconcile already persisted, so that a failure while
@@ -518,47 +528,31 @@ func (r *ValidationRequestReconciler) cleanupAfterReconcileFailure(ctx context.C
 // persistAndCleanup persists the attempt results before deleting the provider objects of finished attempts. Nothing is
 // deleted if the status update fails.
 func (r *ValidationRequestReconciler) persistAndCleanup(ctx context.Context,
-	validationRequest *v1alpha1.ValidationRequest, stage string) error {
+	validationRequest *v1alpha1.ValidationRequest, stage string) (bool, error) {
 	if err := r.Status().Update(ctx, validationRequest); err != nil {
-		return fmt.Errorf("update ValidationRequest %q status %s: %w", validationRequest.Name, stage, err)
+		return false, fmt.Errorf("update ValidationRequest %q status %s: %w", validationRequest.Name, stage, err)
 	}
 
 	return r.cleanupFinishedTestGroupObjects(ctx, validationRequest)
 }
 
-/*
-The reconcileDelete function for ValidationRequest will ensure that any running TestGroup, and any finished attempt
-whose resource still exists, will have its test provider resource cleaned up prior to finalizer removal and
-ValidationRequest deletion. Additionally, the given request will be removed from the validation-session for the given
-node (and uncordoned or untainted if it was the last request in the session). If the ValidationRequest was running,
-the active-validation-request annotation will also be removed for the given node.
-
-Note that this function will not wait for any existing TestGroup resource to be fully deleted prior to removing the
-finalizer for current ValidationRequest. If we want to change this behavior in the future, we should check
-checkTestGroupObjectDeleted on each call to reconcileDelete prior to removing the finalizer.
-*/
+// A foreground DELETE can succeed while the provider still runs. Keep the request finalizer
+// and any remaining node claims and scheduling gates until provider cleanup finishes (ADR-049).
 func (r *ValidationRequestReconciler) reconcileDelete(ctx context.Context,
 	validationRequest *v1alpha1.ValidationRequest) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(validationRequest, finalizerName) {
 		return ctrl.Result{}, nil
 	}
 
-	for i := range validationRequest.Status.TestGroups {
-		g := &validationRequest.Status.TestGroups[i]
-		if len(g.Attempts) > 0 {
-			a := g.Attempts[len(g.Attempts)-1]
-			if a.Phase == v1alpha1.PhaseRunning {
-				if err := r.deleteTestGroupObject(ctx, g, a.ObjectName); err != nil {
-					return ctrl.Result{}, err
-				}
-			}
-		}
+	pending, err := r.cancelProviders(ctx, validationRequest)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 
-	// A finished attempt keeps its provider object when the earlier cleanup failed, so the nodes stay claimed until
-	// that delete is accepted too.
-	if err := r.cleanupFinishedTestGroupObjects(ctx, validationRequest); err != nil {
-		return ctrl.Result{}, err
+	// A timeout can leave a failed request in the validation session while its Job terminates.
+	// Only successful requests have already released their nodes.
+	if pending && validationRequest.Status.Phase != v1alpha1.PhaseSucceeded {
+		return ctrl.Result{RequeueAfter: providerCleanupRequeue}, nil
 	}
 
 	if err := r.releaseNodesFromDeletedRequest(ctx, validationRequest); err != nil {
@@ -577,6 +571,24 @@ func (r *ValidationRequestReconciler) reconcileDelete(ctx context.Context,
 func (r *ValidationRequestReconciler) completeValidationRequest(ctx context.Context,
 	validationRequest *v1alpha1.ValidationRequest, phase v1alpha1.Phase,
 	skippedNodes, skippedTests []string) (ctrl.Result, error) {
+	// A first CREATE can outlive its status write. A Pending retry with no remaining work
+	// must clean up those objects before losing the Pending cancellation path.
+	if _, recorded := validationRequest.Annotations[v1alpha1.ValidationProvidersAnnotation]; recorded &&
+		validationRequest.Status.Phase == v1alpha1.PhasePending {
+		if err := r.checkValidationRequestIsCurrent(ctx, validationRequest); err != nil {
+			return ctrl.Result{}, err
+		}
+
+		pending, err := r.cancelProviders(ctx, validationRequest)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+
+		if pending {
+			return ctrl.Result{RequeueAfter: providerCleanupRequeue}, nil
+		}
+	}
+
 	phase, err := r.releaseNodesOnCompletion(ctx, validationRequest, phase)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -612,7 +624,9 @@ func (r *ValidationRequestReconciler) completeValidationRequest(ctx context.Cont
 	duration := now.Sub(validationRequest.Status.StartTime.Time)
 	metrics.ValidationRequestsDurationSeconds.WithLabelValues(metricStatus).Observe(duration.Seconds())
 
-	return ctrl.Result{}, r.cleanupFinishedTestGroupObjects(ctx, validationRequest)
+	_, err = r.cleanupFinishedTestGroupObjects(ctx, validationRequest)
+
+	return ctrl.Result{}, err
 }
 
 /*
@@ -657,6 +671,10 @@ func setReleaseBlockedCondition(validationRequest *v1alpha1.ValidationRequest, v
 func (r *ValidationRequestReconciler) transitionValidationRequestToRunning(ctx context.Context,
 	validationRequest *v1alpha1.ValidationRequest, existingNodes map[string]bool, deletedNodes []string,
 	skippedTests []string) (ctrl.Result, error) {
+	if err := r.saveProviders(ctx, validationRequest); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	for n := range existingNodes {
 		if err := r.setActiveValidationRequest(ctx, n, validationRequest.Name); err != nil {
 			return ctrl.Result{}, fmt.Errorf("set active annotation on node %q: %w", n, err)
@@ -847,13 +865,17 @@ func (r *ValidationRequestReconciler) cleanupPersistedTestGroupObjects(ctx conte
 		return client.IgnoreNotFound(fmt.Errorf("get ValidationRequest %q: %w", name, err))
 	}
 
-	return r.cleanupFinishedTestGroupObjects(ctx, &persisted)
+	_, err := r.cleanupFinishedTestGroupObjects(ctx, &persisted)
+
+	return err
 }
 
 // cleanupFinishedTestGroupObjects runs only after attempt status has been persisted. Keeping the
 // provider object until then lets a reconcile retry recover its result after a status conflict.
 func (r *ValidationRequestReconciler) cleanupFinishedTestGroupObjects(ctx context.Context,
-	validationRequest *v1alpha1.ValidationRequest) error {
+	validationRequest *v1alpha1.ValidationRequest) (bool, error) {
+	pending := false
+
 	for i := range validationRequest.Status.TestGroups {
 		group := &validationRequest.Status.TestGroups[i]
 		if len(group.Attempts) == 0 {
@@ -868,53 +890,77 @@ func (r *ValidationRequestReconciler) cleanupFinishedTestGroupObjects(ctx contex
 
 		// A provider removed from the configuration has no GVK to look the object up with. The ValidationRequest owns
 		// the object, so owner garbage collection removes it.
-		if _, ok := r.Config.Validation.Spec.Providers[group.Provider]; !ok {
+		cfg, ok := r.Config.Validation.Spec.Providers[group.Provider]
+		if !ok {
 			continue
 		}
 
-		deleted, err := r.checkTestGroupObjectDeleted(ctx, group, attempt.ObjectName)
+		// The attempt name can now belong to another request. Only delete a resource we still own.
+		gone, err := r.cancelProviderObject(ctx, validationRequest, providerGVK(cfg), attempt.ObjectName)
 		if err != nil {
-			return err
+			return false, err
 		}
 
-		if !deleted {
-			if err := r.deleteTestGroupObject(ctx, group, attempt.ObjectName); err != nil {
-				return err
-			}
+		if !gone && providerInterrupted(attempt.FailureReason) {
+			pending = true
 		}
 	}
 
-	return nil
+	return pending, nil
+}
+
+// These failures come from the controller, so the provider can still have running work.
+func providerInterrupted(reason v1alpha1.FailureReason) bool {
+	return reason == v1alpha1.FailureReasonTestTimeout || reason == v1alpha1.FailureReasonNodeReadinessViolation ||
+		reason == v1alpha1.FailureReasonNodeDeleted
+}
+
+// Reserve nodes before starting any group, including earlier groups in the list.
+// A provider awaiting deletion blocks overlapping groups without consuming a running slot.
+func (r *ValidationRequestReconciler) occupiedNodes(ctx context.Context,
+	vr *v1alpha1.ValidationRequest) (map[string]bool, int, error) {
+	nodes := make(map[string]bool)
+	running := 0
+
+	for i := range vr.Status.TestGroups {
+		group := &vr.Status.TestGroups[i]
+		if group.Phase == v1alpha1.PhaseRunning {
+			running++
+		} else {
+			held, err := r.awaitingProviderDeletion(ctx, vr, group)
+			if err != nil {
+				return nil, 0, err
+			}
+
+			if !held {
+				continue
+			}
+		}
+
+		for _, node := range group.Nodes {
+			nodes[node] = true
+		}
+	}
+
+	return nodes, running, nil
 }
 
 func (r *ValidationRequestReconciler) startPendingTestGroups(ctx context.Context,
 	validationRequest *v1alpha1.ValidationRequest) error {
-	maxConcurrentRunningTestGroups := r.Config.Validation.Spec.MaxConcurrentGroups
-	runningTestGroupsCount := 0
-	runningTestGroupNodes := make(map[string]bool)
-
-	var pendingTestGroups []int
-
-	for i, currentTestGroup := range validationRequest.Status.TestGroups {
-		switch currentTestGroup.Phase {
-		case v1alpha1.PhaseRunning:
-			runningTestGroupsCount++
-
-			for _, n := range currentTestGroup.Nodes {
-				runningTestGroupNodes[n] = true
-			}
-		case v1alpha1.PhasePending:
-			pendingTestGroups = append(pendingTestGroups, i)
-		case v1alpha1.PhaseSucceeded, v1alpha1.PhaseFailed:
-		}
+	runningTestGroupNodes, runningTestGroupsCount, err := r.occupiedNodes(ctx, validationRequest)
+	if err != nil {
+		return err
 	}
 
-	for _, pendingGroupIndex := range pendingTestGroups {
-		if runningTestGroupsCount >= maxConcurrentRunningTestGroups {
+	for i := range validationRequest.Status.TestGroups {
+		if runningTestGroupsCount >= r.Config.Validation.Spec.MaxConcurrentGroups {
 			return nil
 		}
 
-		currentPendingTestGroup := &validationRequest.Status.TestGroups[pendingGroupIndex]
+		currentPendingTestGroup := &validationRequest.Status.TestGroups[i]
+		if currentPendingTestGroup.Phase != v1alpha1.PhasePending {
+			continue
+		}
 
 		started, err := r.startPendingTestGroup(ctx, validationRequest, currentPendingTestGroup, runningTestGroupNodes)
 		if err != nil {
@@ -938,20 +984,9 @@ func (r *ValidationRequestReconciler) startPendingTestGroup(ctx context.Context,
 		}
 	}
 
-	isBlocked, blockedByPendingDeletion, err := r.checkPendingTestGroupBlocked(ctx, validationRequest,
-		currentPendingTestGroup)
-	if err != nil {
+	isBlocked, err := r.checkPendingTestGroupBlocked(ctx, validationRequest, currentPendingTestGroup)
+	if err != nil || isBlocked {
 		return false, err
-	}
-
-	if isBlocked {
-		if blockedByPendingDeletion {
-			for _, n := range currentPendingTestGroup.Nodes {
-				runningTestGroupNodes[n] = true
-			}
-		}
-
-		return false, nil
 	}
 
 	objectName := attemptObjectName(validationRequest.Name, currentPendingTestGroup.Name,
@@ -982,37 +1017,20 @@ func (r *ValidationRequestReconciler) startPendingTestGroup(ctx context.Context,
 
 func (r *ValidationRequestReconciler) checkPendingTestGroupBlocked(ctx context.Context,
 	validationRequest *v1alpha1.ValidationRequest,
-	currentPendingTestGroup *v1alpha1.TestGroupStatus) (blocked, blockedByPendingDeletion bool, err error) {
+	currentPendingTestGroup *v1alpha1.TestGroupStatus) (bool, error) {
 	deletedNodes, nodesFailingReadiness, err := r.fetchDeletedAndNotReadyNodes(ctx, currentPendingTestGroup)
 	if err != nil {
-		return false, false, fmt.Errorf("checking group nodes for %q: %w", currentPendingTestGroup.Name, err)
+		return false, fmt.Errorf("checking group nodes for %q: %w", currentPendingTestGroup.Name, err)
 	}
 
 	if len(deletedNodes) > 0 {
 		nextPhase := removeDeletedNodesFromTestGroup(ctx, validationRequest, currentPendingTestGroup, deletedNodes, r.Config)
 		if nextPhase != v1alpha1.PhasePending {
-			return true, false, nil
+			return true, nil
 		}
 	}
 
-	if len(currentPendingTestGroup.Attempts) > 0 {
-		previousAttempt := currentPendingTestGroup.Attempts[len(currentPendingTestGroup.Attempts)-1]
-
-		deleted, err := r.checkTestGroupObjectDeleted(ctx, currentPendingTestGroup, previousAttempt.ObjectName)
-		if err != nil {
-			return false, false, fmt.Errorf("checking previous attempt %q is deleted: %w", previousAttempt.ObjectName, err)
-		}
-
-		blockedByPendingDeletion = !deleted
-	}
-
-	// If the current TestGroup has both a test object stuck deleting and a NodeReadinessViolation, we will still
-	// include all nodes in runningTestGroupNodes.
-	if len(nodesFailingReadiness) > 0 {
-		return true, blockedByPendingDeletion, nil
-	}
-
-	return blockedByPendingDeletion, blockedByPendingDeletion, nil
+	return len(nodesFailingReadiness) > 0, nil
 }
 
 func terminalPhase(hasFailedTestGroups bool, validationRequest *v1alpha1.ValidationRequest) v1alpha1.Phase {
@@ -1023,9 +1041,13 @@ func terminalPhase(hasFailedTestGroups bool, validationRequest *v1alpha1.Validat
 	return v1alpha1.PhaseSucceeded
 }
 
-func (r *ValidationRequestReconciler) getNextTestGroupTimeout(
-	validationRequest *v1alpha1.ValidationRequest) time.Duration {
+// A cleanup wait must not delay another group's timeout.
+func (r *ValidationRequestReconciler) nextRequeueAfter(
+	validationRequest *v1alpha1.ValidationRequest, pendingCleanup bool) time.Duration {
 	var nextTestGroupTimeout time.Duration
+	if pendingCleanup {
+		nextTestGroupTimeout = providerCleanupRequeue
+	}
 
 	for _, currentTestGroup := range validationRequest.Status.TestGroups {
 		remaining := r.testGroupTimeoutRemaining(currentTestGroup)

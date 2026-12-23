@@ -53,7 +53,7 @@ func TestAttemptCountSurvivesGroupRemoval(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, attempts, "first attempt should be counted as 1")
 
-	require.NoError(t, m.UpdateRemediationState(ctx, nodeName, groupName, "cr-1", "RESTART_BM"))
+	require.NoError(t, m.UpdateRemediationState(ctx, nodeName, groupName, "cr-1", "RESTART_BM", nil))
 
 	state, _, err := m.GetRemediationState(ctx, nodeName)
 	require.NoError(t, err)

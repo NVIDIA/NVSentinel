@@ -134,6 +134,9 @@ In [Kubernetes mode](kubernetes-mode.md), fault-remediation does not emit `fault
 | `fault_remediation_unsupported_actions_total` | Counter | `action`, `node_name` | Total number of health events with unsupported remediation actions |
 | `fault_remediation_event_handling_duration_seconds` | Histogram | - | Histogram of event handling durations |
 | `fault_remediation_cr_generate_duration_seconds` | Histogram | - | Time from drain completion (or quarantine completion, if the drain timestamp is not available) to maintenance CR creation. Buckets: Prometheus DefBuckets |
+| `fault_remediation_escalation_tiers_dropped_total` | Counter | `action`, `reason` | Tiers of escalation ladders that fault-remediation cannot run. Reason values: `unsupported_action`, `other_device`, `after_handoff` |
+| `fault_remediation_escalation_tiers_started_total` | Counter | `action` | Tiers after the first tier of escalation ladders that fault-remediation started |
+| `fault_remediation_escalations_held_total` | Counter | `reason` | Health events of faults on an escalation ladder that did not start the next tier. Reason values: `narrow_drain` (the drain does not cover the next tier, so the current tier runs again), `last_tier` (the last tier failed), `handoff` (the ladder ended at `CONTACT_SUPPORT`) |
 | `fault_remediation_current_remediation_stopped_nodes` | Gauge | `node_name` | Nodes whose state label is `remediation-stopped`. The value is 1. The series is absent when the label has another value or when the node is deleted. fault-remediation watches only the nodes with this label, so a restart rebuilds the gauge. With leader election, only the leader reports it. In dry run, fault-remediation does not set the label, so a stop in dry run adds no series. A `remediation-stopped` label written outside dry run is still reported until it is removed |
 
 ### Log Collector Metrics
@@ -655,6 +658,9 @@ The CSP health monitor tracks cloud provider maintenance events and node health 
 | `nvhv_health_monitor_events_published_total` | Counter | `node`, `check_name`, `is_fatal`, `is_healthy` | Health events that the platform connector accepted. |
 | `nvhv_health_monitor_publish_failures_total` | Counter | `node` | Batches that the platform connector did not accept. This includes batches that it rejected permanently. The monitor does not send a batch again: the next poll computes the events again from its own verdict. So a rejected batch is dropped, and a fault that passes before the next poll is not sent |
 | `nvhv_health_monitor_xid_processing_errors_total` | Counter | `node`, `reason` | Xid results and GPU resets that the monitor could not turn into a health event. `reason` is `events_unreadable` (the Xid lines of a result could not be read), `insufficient_data` (a `CRITICAL` or `WARNING` Xid result lists no Xid line), `reset_lines_unreadable` (the GPU reset lines could not be read) or `reset_gpu_unknown` (a reset GPU is not in the GPU metadata file) |
+| `nvhv_health_monitor_dcgm_active_faults` | Gauge | `node`, `check_name`, `gpu_uuid`, `error_code`, `is_fatal`, `processing_strategy` | Active DCGM faults (`1` active, `0` cleared). `gpu_uuid` is `unknown` for node-level collection failures and empty for connectivity outages. |
+| `nvhv_health_monitor_dcgm_suppressed_incidents_total` | Counter | `node`, `error_code` | Total number of DCGM error codes dropped by `dcgm.suppressedErrorCodes`, plus legacy non-GPU `DCGM_FR_IMEX_UNHEALTHY` incidents filtered on DCGM hostengines older than 4.7. |
+| `nvhv_health_monitor_dcgm_gpu_collection_errors_total` | Counter | `node`, `gpu_uuid` | Total number of polls where NVHV failed to read DCGM health for one GPU (`unknown` when the GPU UUID is unavailable or an error is unowned). |
 
 ---
 

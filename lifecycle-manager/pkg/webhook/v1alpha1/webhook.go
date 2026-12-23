@@ -84,6 +84,10 @@ func (v *ValidationRequestValidator) ValidateCreate(_ context.Context,
 		return nil, fmt.Errorf("ValidationRequest controller is disabled")
 	}
 
+	if _, supplied := obj.Annotations[v1alpha1.ValidationProvidersAnnotation]; supplied {
+		return nil, fmt.Errorf("%s is reserved for lifecycle-manager", v1alpha1.ValidationProvidersAnnotation)
+	}
+
 	if err := v.validateSpec(obj); err != nil {
 		return nil, err
 	}
@@ -97,6 +101,16 @@ func (v *ValidationRequestValidator) ValidateUpdate(_ context.Context,
 
 	if !v.Enabled {
 		return nil, fmt.Errorf("ValidationRequest controller is disabled")
+	}
+
+	// Only a pending request can acquire its first provider binding. Restarts must not retarget cleanup.
+	key := v1alpha1.ValidationProvidersAnnotation
+	previous, recorded := oldObj.Annotations[key]
+	next, present := newObj.Annotations[key]
+
+	if oldObj.Status.Phase != "" && (recorded || oldObj.Status.Phase != v1alpha1.PhasePending) &&
+		(previous != next || recorded != present) {
+		return nil, fmt.Errorf("%s is immutable after the provider assignment", key)
 	}
 
 	nodesChanged := !slices.EqualFunc(oldObj.Spec.Nodes, newObj.Spec.Nodes,

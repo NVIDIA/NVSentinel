@@ -53,6 +53,9 @@ const (
 // way in Kubernetes mode (ADR-067). In database mode, no component acts on these keys. The datastore keeps
 // them with the other metadata. A key that lists items separates them with commas.
 const (
+	// MetadataTargetNodeUID restricts a report to the selected Node instance. A different
+	// Node with the same name must not receive the fault or clear.
+	MetadataTargetNodeUID = "targetNodeUID"
 	// MetadataForcePublish set to "true" makes the platform connector write this repeat of an open fault,
 	// once for each fault on each monitor connection.
 	MetadataForcePublish = "forcePublish"

@@ -232,7 +232,7 @@ csp-health-monitor:
     clusterName: "my-cluster"
 
     lambda:
-      apiEndpoint: "https://cloud.lambda.ai"
+      apiEndpoint: "https://cloud.lambda.com"
       workspaceId: "c4d291f47f9d436fa39f58493ce3b50d"
       pollingIntervalSeconds: 30
 ```
@@ -240,6 +240,12 @@ csp-health-monitor:
 ### apiEndpoint
 
 The base URL of the Lambda API. The default is the production endpoint, so a normal installation does not need to change it.
+
+### endpointOverride
+
+Optional. The base URL of a fake Lambda API for tests. If you set it, the monitor uses this URL and ignores `apiEndpoint`.
+
+The monitor sends no credential to this URL, so the URL can use http and any host. The URL must not carry userinfo, a query string, or a fragment. The monitor logs a warning at startup while this value is set.
 
 ### workspaceId
 
@@ -255,7 +261,7 @@ How often the monitor polls the maintenance-events API. The minimum is 30.
 
 ### lambdaApiKeySecret
 
-The Secret that holds the Lambda API key. The chart injects the key into the pod as `LAMBDA_API_KEY`. If `cspName` is `lambda` and you do not set `lambdaWorkloadIdentity.identityLRN`, you must set `name`. If you set neither of the two, the install fails. You can use the same Secret for the Janitor Provider, which reads the key in the same way. The key must have permission to read maintenance events in the target workspace.
+The Secret that holds the Lambda API key. The chart injects the key into the pod as `LAMBDA_API_KEY`. If `cspName` is `lambda` and you set neither `lambdaWorkloadIdentity.identityLRN` nor `configToml.lambda.endpointOverride`, you must set `name`. If you set none of the three, the install fails. You can use the same Secret for the Janitor Provider, which reads the key in the same way. The key must have permission to read maintenance events in the target workspace.
 
 ### lambdaWorkloadIdentity.identityLRN
 

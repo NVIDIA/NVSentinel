@@ -19,6 +19,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
+// ValidationProvidersAnnotation records the controller's resolved provider identities before the first attempt.
+const ValidationProvidersAnnotation = "nvsentinel.nvidia.com/validation-providers"
+
 // Phase represents the lifecycle state of a ValidationRequest or test group.
 // +kubebuilder:validation:Enum=Pending;Running;Succeeded;Failed
 type Phase string

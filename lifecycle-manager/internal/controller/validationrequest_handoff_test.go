@@ -158,6 +158,12 @@ var _ = It("uses the registered handoff tests after a restart changes defaults",
 	Expect(err).To(MatchError(ContainSubstring("no longer configured")))
 	expectGateRetained(name)
 	f.config.Validation.Spec.Tests["basic"] = f.config.Validation.Spec.Tests["quick"]
+
+	// Retry after the provider binding was saved but before Running was persisted.
+	wait, err = f.reconciler.acceptHandoff(ctx, &vr)
+	Expect(err).NotTo(HaveOccurred())
+	Expect(wait).To(BeFalse())
+	Expect(f.reconciler.saveProviders(ctx, &vr)).To(Succeed())
 	running := f.running()
 	Expect(running.Spec.Tests).To(BeEmpty())
 	Expect(running.Status.TestGroups).To(HaveLen(1))

@@ -245,18 +245,18 @@ node-drainer:
   evictionTimeoutInSeconds: "60"
 ```
 
-Node-drainer passes this timeout as the `GracePeriodSeconds` in the Kubernetes eviction API call. Node-drainer uses this timeout only for the `Immediate` eviction mode. The other modes do not evict pods. `AllowCompletion` waits until the pods exit by themselves. At its deadline, `DeleteAfterTimeout` force deletes the remaining pods with a grace period of `0`.
+Node-drainer passes this timeout as the `GracePeriodSeconds` in the Kubernetes eviction API call. Node-drainer uses this timeout only for the `Immediate` eviction mode. The other modes do not evict pods. `AllowCompletion` waits until the pods exit by themselves. After its deadline, `DeleteAfterTimeout` requests deletion of the selected pods with a grace period of `0`.
 
 ### Requeue Backoff Base
 
-Base duration for exponential backoff on drain requeues in `Immediate` mode.
+Base duration for exponential backoff between drain retries.
 
 ```yaml
 node-drainer:
   requeueBackoffBase: 10s
 ```
 
-If node-drainer cannot evict pods immediately, it requeues the health event. Retries use exponential backoff. The backoff starts at `requeueBackoffBase` and doubles up to a two-minute maximum.
+If the drain must wait, node-drainer schedules another check. Retries use exponential backoff. The backoff starts at `requeueBackoffBase` and doubles up to a two-minute maximum.
 
 Configure this setting based on the termination time of the workload pods:
 
@@ -276,14 +276,14 @@ During drain operations, node-drainer does not evict pods in namespaces that mat
 
 ### Delete After Timeout
 
-Time in minutes, from the creation of the health event, after which node-drainer force deletes the pods that still run. In [Kubernetes mode](../kubernetes-mode.md), the time counts from the start of the drain.
+Minimum wait in minutes before node-drainer requests force deletion in `DeleteAfterTimeout` mode. In database mode, the time counts from the creation of the health event. In [Kubernetes mode](../kubernetes-mode.md), the time counts from the start of the drain.
 
 ```yaml
 node-drainer:
   deleteAfterTimeoutMinutes: 60
 ```
 
-Node-drainer uses this timeout with the `DeleteAfterTimeout` eviction mode. When the timeout expires, node-drainer force deletes the remaining pods, regardless of their state.
+Node-drainer checks the deadline when it processes the selected pods. It processes `Immediate` pods first. These evictions and [retry backoff](#requeue-backoff-base) can delay the deletion request.
 
 ### Not Ready Timeout
 
@@ -464,7 +464,7 @@ userNamespaces:
 
 #### DeleteAfterTimeout
 
-Waits up to `deleteAfterTimeoutMinutes` (from the creation of the health event), then force deletes the remaining pods. In Kubernetes mode, the wait counts from the start of the drain.
+Waits at least `deleteAfterTimeoutMinutes` before it requests force deletion of the remaining selected pods. See [Delete After Timeout](#delete-after-timeout) for the start time and retry behavior.
 
 Best for: Long-running training jobs that need time to checkpoint and save state.
 
@@ -533,7 +533,7 @@ Node-drainer evicts pods through the Eviction API. It does not emit a Kubernetes
 NAMESPACE   NAME              READY   STATUS        RESTARTS   AGE
 frontend    inference-api-0   1/1     Terminating   0          2h
 
-# (pod disappears within evictionTimeoutInSeconds)
+# A finalizer can keep the pod in Terminating after the grace period.
 
 # kubectl get node gpu-node-42 -L dgxc.nvidia.com/nvsentinel-state
 NAME         STATUS                     ROLES    AGE   VERSION   NVSENTINEL-STATE
@@ -564,7 +564,9 @@ LAST SEEN   TYPE          REASON                    OBJECT           MESSAGE
 1m          Normal        WaitingBeforeForceDelete  Node/gpu-node-42 Waiting for following pods to finish: [training-job-0] in namespace: [batch-jobs] or they will be force deleted on: 2026-07-01 18:30:00 +0000 UTC
 ```
 
-After the deadline, node-drainer force-deletes the pod. Then `kubectl get pods` does not show the pod.
+After the deadline, node-drainer requests force deletion if the pod still matches the policy. A finalizer can keep the pod in `Terminating` after Kubernetes accepts the request.
+
+A full drain can finish while the pod remains in `Terminating`. Node-drainer skips the pod after `metadata.deletionTimestamp` plus `spec.terminationGracePeriodSeconds`. It uses 30 seconds if the pod omits that field. A partial drain does not skip a pod on this basis.
 
 ### One-shot AI prompt (per-namespace drain modes)
 

@@ -158,6 +158,17 @@ maintenance:
 # 0 (default) disables the cap and preserves the previous unlimited behavior.
 maxRemediationAttempts: 0
 
+# escalation moves a fault along the escalation ladder of its health event. When a tier fails, or
+# the fault comes back after the tier finished, fault-remediation runs the next tier in place of
+# the same action again. A health event has a ladder when its recommendedAction is
+# USE_ESCALATION_LADDER. fault-remediation drops a tier whose action has no entry in
+# maintenance.actions, except CONTACT_SUPPORT. maxRemediationAttempts counts only the first tier.
+# When escalation is off, fault-remediation runs only the first tier of a ladder.
+# Only database mode escalates. In Kubernetes mode, fault-remediation runs only
+# the first tier.
+escalation:
+  enabled: false
+
 # ruleSets stops the remediation of the health events that match. fault-remediation creates no
 # maintenance CR for that health event, sets the node state label to remediation-stopped, and
 # records the stop on the health event. The node stays cordoned. A stop does not count against

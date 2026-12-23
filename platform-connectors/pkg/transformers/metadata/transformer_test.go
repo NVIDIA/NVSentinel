@@ -38,6 +38,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
@@ -1176,4 +1177,30 @@ func TestNew_IgnoresTheLabelNamedLikeTheIdempotencyKey(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"topology.kubernetes.io/zone", "nvidia.com/gpu.product"}, augmentor.config.AllowedLabels)
 	require.Len(t, cfg.AllowedLabels, 3, "the caller's config is left alone")
+}
+
+func TestTransform_TargetNodeUIDLabel_CannotSetOrReplacePublisherGuard(t *testing.T) {
+	const uid = model.MetadataTargetNodeUID
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name: "target-uid-label", Labels: map[string]string{uid: "from-label", "zone": "east"},
+	}}
+	createTestNode(t, node)
+	t.Cleanup(func() { deleteTestNode(t, node.Name) })
+
+	cfg := DefaultConfig()
+	cfg.AllowedLabels = []string{uid, "zone"}
+	augmentor := createTestAugmentor(t, cfg)
+	for _, want := range []string{"", "publisher-uid"} {
+		event := &pb.HealthEvent{NodeName: node.Name}
+		if want != "" {
+			event.Metadata = map[string]string{uid: want}
+		}
+		require.NoError(t, augmentor.Transform(t.Context(), event))
+		require.Equal(t, "east", event.Metadata["zone"])
+		if want == "" {
+			require.NotContains(t, event.Metadata, uid)
+		} else {
+			require.Equal(t, want, event.Metadata[uid])
+		}
+	}
 }
