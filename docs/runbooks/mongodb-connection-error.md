@@ -429,18 +429,19 @@ kubectl -n argocd patch application <application> --type merge -p '{"spec":{"syn
 # but keep its pods and PVCs, then apply the values with your normal Helm upgrade or Argo CD sync
 kubectl -n nvsentinel delete statefulset mongodb --cascade=orphan
 
-# Step 5: Verify that every pod is ready. Then turn automated sync on again with your previous settings,
-# for example: kubectl -n argocd patch application <application> --type merge \
-#   -p '{"spec":{"syncPolicy":{"automated":{"selfHeal":true}}}}'
-kubectl -n nvsentinel get statefulset mongodb
-
-# Step 6: Check that the filesystem of each member grew. The pods kept running, so a pod can still
-# have the old filesystem size. A FileSystemResizePending condition means that the pod must restart
+# Step 5: Check that the filesystem of each member grew. The pods kept running, so a pod can still
+# have the old filesystem size. A FileSystemResizePending condition means that the pod must restart.
+# A crashing pod cannot run df; its PVC condition still shows whether the resize is pending
 for i in $(seq 0 $((REPLICAS - 1))); do
   kubectl -n nvsentinel get pvc "datadir-mongodb-$i" -o jsonpath='{.metadata.name}: {.status.conditions}{"\n"}'
   kubectl -n nvsentinel exec "mongodb-$i" -c mongodb -- df -h /bitnami/mongodb
 done
 # If a filesystem did not grow, restart the pods as described in "Restarting the pods" below
+
+# Step 6: Verify that every pod is ready. Then turn automated sync on again with your previous settings,
+# for example: kubectl -n argocd patch application <application> --type merge \
+#   -p '{"spec":{"syncPolicy":{"automated":{"selfHeal":true}}}}'
+kubectl -n nvsentinel get statefulset mongodb
 ```
 
 **Connecting to a running member:**

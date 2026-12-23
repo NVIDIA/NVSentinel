@@ -52,7 +52,10 @@ The script connects with the application certificate. That identity has `readWri
 ```bash
 POD=$(kubectl -n nvsentinel get pods -l app.kubernetes.io/name=mongodb,app.kubernetes.io/component=mongodb \
   -o jsonpath='{range .items[*]}{.metadata.name} {.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' | awk '$2 == "True" {print $1; exit}')
+# With TLS (the default)
 kubectl -n nvsentinel exec -it "$POD" -c mongodb -- bash -c 'mongosh "mongodb://localhost:27017/admin?directConnection=true" --tls --tlsCAFile /certs/mongodb-ca-cert --tlsCertificateKeyFile /certs/mongodb.pem --tlsAllowInvalidHostnames -u "$MONGODB_ROOT_USER" -p "$MONGODB_ROOT_PASSWORD" --authenticationDatabase admin'
+# With mongodb.tls.enabled: false. The pod has no /certs mount
+kubectl -n nvsentinel exec -it "$POD" -c mongodb -- bash -c 'mongosh "mongodb://localhost:27017/admin?directConnection=true" -u "$MONGODB_ROOT_USER" -p "$MONGODB_ROOT_PASSWORD" --authenticationDatabase admin'
 ```
 
 The Bitnami chart creates no read-only user that can read the replica set status. Its metrics exporter also uses `root`. The root user can also change data, so use it only to read.
@@ -62,10 +65,10 @@ The Bitnami chart creates no read-only user that can read the replica set status
 ```bash
 POD=$(kubectl -n nvsentinel get pods -l app.kubernetes.io/component=mongod \
   -o jsonpath='{range .items[*]}{.metadata.name} {.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' | awk '$2 == "True" {print $1; exit}')
-kubectl -n nvsentinel exec -it "$POD" -c mongod -- bash -c 'cat /etc/mongodb-ssl/tls.crt /etc/mongodb-ssl/tls.key > /tmp/client.pem && mongosh "mongodb://localhost:27017/admin?directConnection=true" --tls --tlsCAFile /etc/mongodb-ssl/ca.crt --tlsCertificateKeyFile /tmp/client.pem --tlsAllowInvalidHostnames -u "$(cat /etc/users-secret/MONGODB_CLUSTER_MONITOR_USER)" -p "$(cat /etc/users-secret/MONGODB_CLUSTER_MONITOR_PASSWORD)" --authenticationDatabase admin'
+kubectl -n nvsentinel exec -it "$POD" -c mongod -- bash -c 'umask 077; PEM=$(mktemp); trap "rm -f $PEM" EXIT; cat /etc/mongodb-ssl/tls.crt /etc/mongodb-ssl/tls.key > "$PEM" && mongosh "mongodb://localhost:27017/admin?directConnection=true" --tls --tlsCAFile /etc/mongodb-ssl/ca.crt --tlsCertificateKeyFile "$PEM" --tlsAllowInvalidHostnames -u "$(cat /etc/users-secret/MONGODB_CLUSTER_MONITOR_USER)" -p "$(cat /etc/users-secret/MONGODB_CLUSTER_MONITOR_PASSWORD)" --authenticationDatabase admin'
 ```
 
-This uses the read-only `clusterMonitor` user that the operator creates. The operator mounts its credentials in the pod.
+This uses the read-only `clusterMonitor` user that the operator creates. The operator mounts its credentials in the pod. `mongosh` needs the certificate and key in one file, so the command writes them to a private temporary file and removes it when `mongosh` exits.
 
 The server certificate is issued for the DNS name of the pod, not for `localhost`, so `--tlsAllowInvalidHostnames` is needed. The certificate is still checked against the CA.
 
