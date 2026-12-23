@@ -398,6 +398,7 @@ done
 # Step 4: Watch the replica set recover. STATUS must show ready
 kubectl -n nvsentinel get perconaservermongodb
 kubectl -n nvsentinel get pods -l app.kubernetes.io/component=mongod
+# If a pod does not become ready, restart it as described in "Restarting the pods" below
 ```
 
 For Bitnami:
