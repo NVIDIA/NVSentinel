@@ -1954,7 +1954,7 @@ func unresolvedRemediationReadyEventsCondition(nodeName string) query.Condition 
 	}
 
 	if nodeName != "" {
-		conditions = append([]query.Condition{query.Eq("healthevent.nodename", nodeName)}, conditions...)
+		conditions = append([]query.Condition{query.HealthEventNodeName(nodeName)}, conditions...)
 	}
 
 	return query.And(conditions...)

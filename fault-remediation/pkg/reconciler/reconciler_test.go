@@ -2170,6 +2170,51 @@ func TestCloseStaleEquivalentEvents(t *testing.T) {
 	}
 }
 
+// On PostgreSQL closeStaleEquivalentEvents reads the node's unresolved events through the indexed
+// node_name column. Comparing the node name inside each document read the whole health_events table.
+func TestCloseStaleEquivalentEvents_PostgreSQL_ScopesTheNodeByNodeNameColumn(t *testing.T) {
+	var lookup datastore.QueryBuilder
+
+	mockStore := &MockHealthEventStore{
+		FindHealthEventsByQueryBatchedFn: func(_ context.Context, builder datastore.QueryBuilder, _ int,
+			_ func([]datastore.HealthEventWithStatus) error) error {
+			lookup = builder
+
+			return nil
+		},
+	}
+	state := &annotation.RemediationStateAnnotation{
+		EquivalenceGroups: map[string]annotation.EquivalenceGroupState{
+			"restart": {MaintenanceCR: "maintenance-test-node-event-a", ActionName: "RESTART_BM"},
+		},
+	}
+	r := NewFaultRemediationReconciler(nil, nil, mockStore, ReconcilerConfig{RemediationClient: &MockK8sClient{}}, false)
+
+	require.NoError(t, r.closeStaleEquivalentEvents(context.Background(), "test-node", model.UnQuarantined, state,
+		mockStore))
+	require.NotNil(t, lookup)
+
+	sql, args := lookup.ToSQL()
+	assert.Equal(t, "(node_name = $1) AND (COALESCE(document->'healtheventstatus'->>'nodequarantined', "+
+		"document->'healtheventstatus'->>'nodeQuarantined') IN ($2, $3)) AND "+
+		"(document->'healtheventstatus'->'userpodsevictionstatus'->>'status' IN ($4, $5)) AND "+
+		"(document->'healtheventstatus'->>'faultremediated' IS NULL)", sql)
+	assert.Equal(t, []any{"test-node", string(model.Quarantined), string(model.AlreadyQuarantined),
+		string(model.StatusSucceeded), string(model.AlreadyDrained)}, args)
+
+	// MongoDB keeps the filter on the document field.
+	assert.Equal(t, map[string]any{
+		"healthevent.nodename": "test-node",
+		"healtheventstatus.nodequarantined": map[string]any{
+			"$in": []any{string(model.Quarantined), string(model.AlreadyQuarantined)},
+		},
+		"healtheventstatus.userpodsevictionstatus.status": map[string]any{
+			"$in": []any{string(model.StatusSucceeded), string(model.AlreadyDrained)},
+		},
+		"healtheventstatus.faultremediated": nil,
+	}, lookup.ToMongo())
+}
+
 func TestUnsupportedActionSkipMarksEventTerminal(t *testing.T) {
 	ctx := context.Background()
 	nodeName := "test-node"

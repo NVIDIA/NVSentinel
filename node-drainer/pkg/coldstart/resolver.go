@@ -91,7 +91,7 @@ func (r *quarantineSessionResolver) lookupLatestSessionEnd(
 ) (sessionEndInfo, error) {
 	q := query.New().Build(
 		query.And(
-			query.Eq("healthevent.nodename", nodeName),
+			query.HealthEventNodeName(nodeName),
 			query.In("healtheventstatus.nodequarantined",
 				[]any{string(model.UnQuarantined), string(model.Cancelled)}),
 		),
