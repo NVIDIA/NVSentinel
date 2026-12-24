@@ -33,6 +33,10 @@ type HealthEventDoc struct {
 	// event reads it through ActionName.
 	Action string `json:"-"`
 
+	// RuleSet is the rule set that selected Action, empty when no rule set selected it. A rule set's action wins over
+	// an escalation ladder.
+	RuleSet string `json:"-"`
+
 	// Escalation is the tier of the fault's escalation ladder that the event starts or repeats, nil for an event that
 	// is not on a ladder.
 	Escalation *annotation.EscalationTier `json:"-"`

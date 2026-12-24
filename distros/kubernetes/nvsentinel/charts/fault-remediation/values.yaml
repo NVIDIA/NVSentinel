@@ -169,11 +169,13 @@ maxRemediationAttempts: 0
 escalation:
   enabled: false
 
-# ruleSets stops the remediation of the health events that match. fault-remediation creates no
-# maintenance CR for that health event, sets the node state label to remediation-stopped, and
-# records the stop on the health event. The node stays cordoned. A stop does not count against
-# maxRemediationAttempts. The log collector still runs when it is enabled.
-# This release accepts only remediation.stop: true. A rule can read the Node or the HealthEvent.
+# ruleSets stops the remediation of the health events that match, or selects their action.
+# remediation.stop: true creates no maintenance CR for that health event, sets the node state
+# label to remediation-stopped, and records the stop on the health event. The node stays cordoned.
+# A stop does not count against maxRemediationAttempts. The log collector still runs when it is
+# enabled. remediation.action names a key of maintenance.actions, which fault-remediation uses in
+# place of the action of the health event. Set exactly one of stop and action.
+# A rule can read the Node or the HealthEvent.
 # Test for a label key before you read it. A missing key makes the rule fail.
 # The highest priority wins. Equal priorities keep the order of this list.
 # enabled defaults to true. Set enabled: false to keep the rule set without using it.
@@ -197,6 +199,15 @@ ruleSets: []
 #          expression: "event.errorCode != null && '79' in event.errorCode"
 #    remediation:
 #      stop: true
+#  - name: vm-replace
+#    match:
+#      all:
+#        - kind: Node
+#          expression: >-
+#            "example.com/platform" in node.metadata.labels &&
+#            node.metadata.labels["example.com/platform"] == "vm"
+#    remediation:
+#      action: REPLACE_VM
 
 # Retry configuration for maintenance resource updates
 # Used when updating annotations on nodes after creating maintenance resources

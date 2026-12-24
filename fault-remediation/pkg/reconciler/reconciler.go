@@ -2248,14 +2248,17 @@ func (r *FaultRemediationReconciler) updateNodeRemediatedStatus(
 
 // recordRemediationDecision records the entry of maintenance.actions that fault-remediation
 // uses for the event, before the existing CR check, the log collector and the CR. With no stop,
-// the entry is the selected action of the event.
+// the entry is the selected action of the event, with the rule set that selected it.
 func (r *FaultRemediationReconciler) recordRemediationDecision(
 	ctx context.Context,
 	healthEventStore datastore.HealthEventStore,
 	eventWithToken datastore.EventWithToken,
 	healthEventWithStatus *events.HealthEventDoc,
 ) error {
-	decision := &protos.RemediationDecision{Action: healthEventWithStatus.ActionName()}
+	decision := &protos.RemediationDecision{
+		RuleSet: healthEventWithStatus.RuleSet,
+		Action:  healthEventWithStatus.ActionName(),
+	}
 
 	// The event of a fault that moves to its next tier can have the decision of the tier before, recorded while that
 	// tier still ran. The decision of the new tier replaces it.

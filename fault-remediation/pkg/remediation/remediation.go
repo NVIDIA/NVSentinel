@@ -258,7 +258,7 @@ func templateDataFromEvent(healthEvent *protos.HealthEvent, healthEventID, trace
 		HealthEventID:            healthEventID,
 		TraceID:                  traceID,
 		SpanID:                   spanID,
-		RecommendedAction:        model.GetEffectiveAction(healthEvent),
+		RecommendedAction:        actionCode(recommendedActionName),
 		RecommendedActionName:    recommendedActionName,
 		ImpactedEntityScopeValue: impactedEntityScopeValue,
 		HealthEvent:              healthEvent,
@@ -267,6 +267,17 @@ func templateDataFromEvent(healthEvent *protos.HealthEvent, healthEventID, trace
 		Kind:                     maintenanceResource.Kind,
 		Namespace:                maintenanceResource.Namespace,
 	}
+}
+
+// actionCode returns the RecommendedAction value of the selected action, for templates that branch on
+// .RecommendedAction. A rule set or an escalation tier can select an action other than the action of the event, so
+// the code comes from the name, not from the event. A custom action is CUSTOM.
+func actionCode(actionName string) protos.RecommendedAction {
+	if value, ok := protos.RecommendedAction_value[actionName]; ok {
+		return protos.RecommendedAction(value)
+	}
+
+	return protos.RecommendedAction_CUSTOM
 }
 
 // createMaintenanceCR renders the template, sets owner ref, and creates the maintenance CR.

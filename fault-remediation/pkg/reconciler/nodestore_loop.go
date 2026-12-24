@@ -469,9 +469,10 @@ func (r *FaultRemediationReconciler) advancePending(ctx context.Context, p *node
 // With no qualifying fault, gc is nil. Then wait is true while node-drainer has not decided a fault that can take the
 // place of the record. A remediation needs that drain anyway.
 //
-// Another fault qualifies only when no stop rule set matches it (see stopMatches). Step 5 decides the stops after step
-// 4, so such a fault has no stop decision yet. A fault that a rule set stops does not qualify, and step 5 then records
-// its stop. An evaluation error also keeps the fault out, and wait is true while no other fault qualifies. Step 5
+// Another fault qualifies only when no stop rule set matches it (see ruleSetMatch), and its action is the action that a
+// rule set selects for it, if any. Step 5 decides the rule sets after step 4, so such a fault has no decision yet. A
+// fault that a rule set stops does not qualify, and step 5 then records its stop. An evaluation error also keeps the
+// fault out, and wait is true while no other fault qualifies. Step 5
 // reports the error, so the node backs off. The own fault keeps the decision of the pass that added the record, as in
 // database mode.
 func (r *FaultRemediationReconciler) qualifyingFault(p *nodePass, rec *datastore.RemediationRecord,
@@ -497,11 +498,26 @@ func (r *FaultRemediationReconciler) qualifyingFault(p *nodePass, rec *datastore
 }
 
 // qualifies returns the group config of the open fault f when f qualifies for the Pending record rec, or nil. later is
-// true when f can qualify later: node-drainer has not decided it, or the evaluation of the stop rule sets failed for
-// it.
+// true when f can qualify later: node-drainer has not decided it, or the evaluation of the rule sets failed for it.
+//
+// The own fault keeps the decision of the pass that added the record. For another fault, the rule sets run first: a
+// stop keeps it out, and a selected action replaces the action of its event.
 func (r *FaultRemediationReconciler) qualifies(p *nodePass, rec *datastore.RemediationRecord,
 	next *datastore.RemediationStatus, f datastore.NodeFault) (fgc *common.EquivalenceGroupConfig, later bool) {
-	fgc = r.substituteConfig(p.v, p.held, rec, next, f)
+	action := r.faultAction(next, f)
+
+	if f.Order != rec.Fault {
+		sel, failed := r.ruleSetMatch(p.node, f)
+		if sel.stop || failed {
+			return nil, failed
+		}
+
+		if sel.action != "" {
+			action = sel.action
+		}
+	}
+
+	fgc = r.substituteConfig(p.v, p.held, rec, next, f, action)
 	if fgc == nil {
 		return nil, false
 	}
@@ -511,48 +527,61 @@ func (r *FaultRemediationReconciler) qualifies(p *nodePass, rec *datastore.Remed
 		return nil, drainPending(p.v, f.Order, r.dryRun)
 	}
 
-	if f.Order == rec.Fault {
-		return fgc, false // the own fault keeps the stop decision of the pass that added the record
-	}
-
-	if stop, failed := r.stopMatches(p.node, f); stop || failed {
-		return nil, failed
-	}
-
 	return fgc, false
 }
 
-// stopMatches reports whether a stop rule set of ADR-064 stops the fault f on node, and whether the evaluation failed.
-// It evaluates the rule sets as stopCandidate does, but it records, counts and logs nothing. Step 5 does that for the
-// fault.
-func (r *FaultRemediationReconciler) stopMatches(node *corev1.Node, f datastore.NodeFault) (stop, failed bool) {
+// ruleSetSelection is the outcome of the rule set that wins for a fault. It is empty when no rule set matches.
+type ruleSetSelection struct {
+	winner  config.RemediationRuleSet
+	ruleSet string // the name of the winner
+	stop    bool
+	action  string // the entry of remediationActions that replaces the action of the event, empty for a stop
+}
+
+// ruleSetMatch returns the outcome of the rule sets of ADR-064 for the fault f on node, and whether the evaluation
+// failed. It evaluates the rule sets as ruleSetCandidate does, but it records, counts and logs nothing. Step 5 does
+// that for the fault.
+func (r *FaultRemediationReconciler) ruleSetMatch(node *corev1.Node, f datastore.NodeFault) (
+	sel ruleSetSelection, failed bool) {
 	if r.Config.RuleSets == nil {
-		return false, false
+		return ruleSetSelection{}, false
 	}
 
 	winner, matched, err := r.Config.RuleSets.Evaluate(ruleset.Input{Event: f.Event, Node: node})
 	if err != nil {
-		return false, true
+		return ruleSetSelection{}, true
 	}
 
-	outcome, ok := winner.Outcome()
+	return selectionOf(winner, matched), false
+}
 
-	return matched && ok && outcome.Stopped(), false
+// selectionOf returns the outcome of winner, or an empty selection when no rule set matched.
+func selectionOf(winner config.RemediationRuleSet, matched bool) ruleSetSelection {
+	if !matched || winner.Remediation == nil {
+		return ruleSetSelection{}
+	}
+
+	return ruleSetSelection{
+		winner:  winner,
+		ruleSet: winner.Common().Name,
+		stop:    winner.Remediation.Stopped(),
+		action:  winner.Remediation.Action,
+	}
 }
 
 // substituteConfig returns the group config of an open fault that can take the place of a Pending record, or nil
-// (ADR-067 step 4). fault-quarantine must hold the fault. The action of the fault (see faultAction) must be the action
-// of the record, because the create renders the template of the action of the record. Its group must be the group of
-// the record, which for a scoped action names the target. fault-remediation must not have stopped it, and no other
-// counting record can cover it. So a reboot that covers the fault of a Pending reset ends the reset with no
+// (ADR-067 step 4). fault-quarantine must hold the fault. action, the action of the fault (see qualifies), must be the
+// action of the record, because the create renders the template of the action of the record. Its group must be the
+// group of the record, which for a scoped action names the target. fault-remediation must not have stopped it, and no
+// other counting record can cover it. So a reboot that covers the fault of a Pending reset ends the reset with no
 // maintenance CR.
 func (r *FaultRemediationReconciler) substituteConfig(v *datastore.NodeView,
 	held *fqannotation.HealthEventsAnnotationMap, rec *datastore.RemediationRecord, next *datastore.RemediationStatus,
-	f datastore.NodeFault) *common.EquivalenceGroupConfig {
+	f datastore.NodeFault, action string) *common.EquivalenceGroupConfig {
 	actions := r.actions()
 
 	group := recordGroup(actions, *rec)
-	if group == "" || r.faultAction(next, f) != rec.Action || stopped(next, f.Order) ||
+	if group == "" || action != rec.Action || stopped(next, f.Order) ||
 		!held.HoldsOpenFault(v.ID, int64(f.Order), f.Event) {
 		return nil
 	}
@@ -953,20 +982,25 @@ func (r *FaultRemediationReconciler) candidate(p *nodePass, f datastore.NodeFaul
 	return drainOf(p.v, f.Order, r.dryRun)
 }
 
-// decideCandidate decides one candidate (ADR-067 step 5) and returns its outcome for the state label. The stop rule
-// sets decide first. An action with no remediation configuration is unsupported, as in database mode. A scoped action
-// without its entity waits, as in database mode: it gets no record and no label, and it counts
-// impacted_entity_selection_error in each pass. It adds no pass error, because the stored fault keeps its entities and
-// the configuration does not change, so a retry with backoff cannot succeed. A candidate that a record covers gets no
-// new record.
+// decideCandidate decides one candidate (ADR-067 step 5) and returns its outcome for the state label. The rule sets
+// decide first: a stop, or the action that replaces the action of the fault. An action with no remediation
+// configuration is unsupported, as in database mode. A scoped action without its entity waits, as in database mode: it
+// gets no record and no label, and it counts impacted_entity_selection_error in each pass. It adds no pass error,
+// because the stored fault keeps its entities and the configuration does not change, so a retry with backoff cannot
+// succeed. A candidate that a record covers gets no new record.
 func (r *FaultRemediationReconciler) decideCandidate(ctx context.Context, p *nodePass, d *decisions,
 	f datastore.NodeFault, drain *datastore.DrainRecord) candidateOutcome {
-	if outcome, decided := r.stopCandidate(ctx, p, d, f); decided {
+	outcome, decided, sel := r.ruleSetCandidate(ctx, p, d, f)
+	if decided {
 		return outcome
 	}
 
 	actions := r.actions()
+
 	action := r.faultAction(d.next, f)
+	if sel.action != "" {
+		action = sel.action // a rule set selected the action of the fault
+	}
 
 	if _, ok := actions[action]; !ok {
 		d.once(f, func() { r.countUnsupported(ctx, p.name, action, nil) })
@@ -991,7 +1025,7 @@ func (r *FaultRemediationReconciler) decideCandidate(ctx context.Context, p *nod
 		return outcomeFailed
 	}
 
-	return r.newRecord(ctx, p, d, f, drain, gc, action)
+	return r.newRecord(ctx, p, d, f, drain, gc, sel, action)
 }
 
 // faultAction returns the remediation action of the open fault f. The action of its own counting record always wins, so
@@ -1008,22 +1042,24 @@ func (r *FaultRemediationReconciler) faultAction(s *datastore.RemediationStatus,
 	return events.SelectedAction(f.Event, recorded)
 }
 
-// stopCandidate runs the stop rule sets for a candidate that has no own record (ADR-067 step 5). The rule sets read
-// the event of the fault and the Node of the pass. As in database mode, they run before the pass reads the action, so
-// a stop also applies to an action that has no remediation configuration. A match adds the fault to stopped in the
-// write of the pass. An evaluation error keeps the error and decides nothing for the fault, so the node backs off.
-// decided is false when the action of the fault decides.
+// ruleSetCandidate runs the rule sets for a candidate that has no own record (ADR-067 step 5). The rule sets read the
+// event of the fault and the Node of the pass. As in database mode, they run before the pass reads the action, so a
+// stop or a selected action also applies to an action that has no remediation configuration. A stop adds the fault to
+// stopped in the write of the pass. A selected action returns in sel, and the record of the fault keeps it. An
+// evaluation error keeps the error and decides nothing for the fault, so the node backs off. decided is false when an
+// action decides: the selected action, or else the action of the fault.
 //
 // Known limit: a fault that the record of another fault covers or blocks has no own record. So each pass evaluates
 // the rule sets for it again. The same applies to a fault with an unsupported action and to a fault of a group with no
-// attempts left. A rule set that matches later stops the fault and starts its log collector. Database mode keeps the
-// decision of the first pass of such an event.
-func (r *FaultRemediationReconciler) stopCandidate(ctx context.Context, p *nodePass, d *decisions,
-	f datastore.NodeFault) (outcome candidateOutcome, decided bool) {
+// attempts left. A rule set that matches later stops the fault and starts its log collector, or selects its action.
+// Database mode keeps the decision of the first pass of such an event. A selected action acts only through a record,
+// so a change between passes before the record changes nothing.
+func (r *FaultRemediationReconciler) ruleSetCandidate(ctx context.Context, p *nodePass, d *decisions,
+	f datastore.NodeFault) (outcome candidateOutcome, decided bool, sel ruleSetSelection) {
 	if r.Config.RuleSets == nil || slices.ContainsFunc(d.next.Remediations, func(rec datastore.RemediationRecord) bool {
 		return rec.Fault == f.Order && counts(rec.DryRun, r.dryRun) // an own record keeps its decision, as in database mode
 	}) {
-		return outcomeNone, false
+		return outcomeNone, false, ruleSetSelection{}
 	}
 
 	winner, matched, err := r.Config.RuleSets.Evaluate(ruleset.Input{Event: f.Event, Node: p.node})
@@ -1032,15 +1068,16 @@ func (r *FaultRemediationReconciler) stopCandidate(ctx context.Context, p *nodeP
 		metrics.ProcessingErrors.WithLabelValues("rule_set_evaluation_error", p.name).Inc()
 		p.errs = append(p.errs, fmt.Errorf("failed to evaluate the rule sets for fault %s: %w", f.Event.GetId(), err))
 
-		return outcomeNone, true
+		return outcomeNone, true, ruleSetSelection{}
 	}
 
-	if stop, ok := winner.Outcome(); !matched || !ok || !stop.Stopped() {
-		return outcomeNone, false
+	sel = selectionOf(winner, matched)
+	if !sel.stop {
+		return outcomeNone, false, sel // newRecord counts the match of a selected action when it adds the record
 	}
 
 	if r.collectBeforeStop(ctx, p, f) {
-		return outcomeNone, true
+		return outcomeNone, true, sel
 	}
 
 	// The match counts in the pass that records the stop, so a pass that waits for the log collector does not count it.
@@ -1050,7 +1087,7 @@ func (r *FaultRemediationReconciler) stopCandidate(ctx context.Context, p *nodeP
 
 	d.next.Stopped = append(d.next.Stopped, f.Order)
 
-	return outcomeStopped, true
+	return outcomeStopped, true, sel
 }
 
 // collectBeforeStop runs the log collector of a stop before the pass records the stop, as database mode does. A node
@@ -1107,9 +1144,11 @@ func (r *FaultRemediationReconciler) coveredOutcome(p *nodePass, next *datastore
 // that name. So a pass after a crash or a lost Running write finds the maintenance CR. It returns failed for a group
 // with no attempts left or for a full record list. It also returns failed for a maintenance template that fails to
 // render, renders no metadata.name, or renders the name from the trace ID or the span ID, as a failed create does in
-// database mode. Else it returns no label. action is the action of the candidate, and gc its group config.
+// database mode. Else it returns no label. action is the action of the candidate, and gc its group config. sel is the
+// rule set that selected action, empty when the action is the action of the fault. The record keeps its name.
 func (r *FaultRemediationReconciler) newRecord(ctx context.Context, p *nodePass, d *decisions, f datastore.NodeFault,
-	drain *datastore.DrainRecord, gc *common.EquivalenceGroupConfig, action string) candidateOutcome {
+	drain *datastore.DrainRecord, gc *common.EquivalenceGroupConfig, sel ruleSetSelection,
+	action string) candidateOutcome {
 	if !drainCoversAction(drainDecision(drain), gc) {
 		doc := faultDoc(f.Event.GetId(), f, drain)
 		doc.Action = action
@@ -1152,9 +1191,16 @@ func (r *FaultRemediationReconciler) newRecord(ctx context.Context, p *nodePass,
 	}
 
 	d.next.Remediations = append(d.next.Remediations, datastore.RemediationRecord{
-		Target: targetOf(gc), Action: action, Fault: f.Order, Started: p.v.Latest,
+		Target: targetOf(gc), Action: action, RuleSet: sel.ruleSet, Fault: f.Order, Started: p.v.Latest,
 		State: datastore.RecordStatePending, Request: request, DryRun: r.dryRun,
 	})
+
+	if sel.ruleSet != "" {
+		// The match counts in the pass that adds the record, as a stop counts in the pass that records it.
+		ruleset.Observe(metrics.RuleSets, sel.winner, true, nil)
+		slog.InfoContext(ctx, "Rule set selected the remediation action", "node", p.name, "fault", f.Event.GetId(),
+			"ruleSet", sel.ruleSet, "action", action, "eventAction", model.GetEffectiveActionName(f.Event))
+	}
 
 	return outcomeNone
 }

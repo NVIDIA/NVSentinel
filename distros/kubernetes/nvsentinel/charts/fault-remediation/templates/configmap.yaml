@@ -67,7 +67,7 @@ data:
     Both print nothing. The default empty list does not need the parent helper, so the chart still
     renders on its own. */}}
     {{- include "nvsentinel.ruleSets.validate" (dict "ruleSets" $ruleSets "path" "fault-remediation.ruleSets" "outcomeKey" "remediation" "selectionField" "action") }}
-    {{- include "fault-remediation.ruleSets.validate" (dict "ruleSets" $ruleSets "path" "fault-remediation.ruleSets") }}
+    {{- include "fault-remediation.ruleSets.validate" (dict "ruleSets" $ruleSets "path" "fault-remediation.ruleSets" "actions" .Values.maintenance.actions) }}
     {{- range $ruleSets }}
 
     [[ruleSets]]
@@ -87,7 +87,11 @@ data:
     {{- end }}
 
     [ruleSets.remediation]
+    {{- if hasKey .remediation "action" }}
+    action = {{ .remediation.action | quote }}
+    {{- else }}
     stop = true
+    {{- end }}
     {{- end }}
     {{- end }}
 

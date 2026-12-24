@@ -108,7 +108,7 @@ expression = "true"
 stop = false
 `,
 			want:     []error{ErrRemediationOutcome},
-			contains: []string{"remediation.stop must be true"},
+			contains: []string{"exactly one of stop: true or action"},
 		},
 		{
 			name: "EmptyRemediation_ReturnsErrRemediationOutcome",
@@ -138,8 +138,11 @@ expression = "true"
 			contains: []string{`"remediation"`},
 		},
 		{
-			name: "ActionKey_ReturnsErrUnknownKey",
+			name: "Action_Accepted",
 			doc: `
+[remediationActions.EXTERNAL_REPAIR]
+kind = "ExternalRemediationRequest"
+
 [[ruleSets]]
 name = "partner-repair"
 
@@ -150,8 +153,60 @@ expression = "true"
 [ruleSets.remediation]
 action = "EXTERNAL_REPAIR"
 `,
-			want:     []error{ruleset.ErrUnknownKey, ErrRemediationOutcome},
-			contains: []string{"action"},
+		},
+		{
+			name: "UnknownAction_ReturnsErrUnknownAction",
+			doc: `
+[remediationActions.RESTART_BM]
+kind = "RebootNode"
+
+[[ruleSets]]
+name = "partner-repair"
+
+[[ruleSets.match.all]]
+kind = "Node"
+expression = "true"
+
+[ruleSets.remediation]
+action = "EXTERNAL_REPAIR"
+`,
+			want:     []error{ErrUnknownAction},
+			contains: []string{`ruleSets[0] "partner-repair"`, `"EXTERNAL_REPAIR"`},
+		},
+		{
+			name: "DisabledUnknownAction_ReturnsErrUnknownAction",
+			doc: `
+[[ruleSets]]
+name = "partner-repair"
+enabled = false
+
+[[ruleSets.match.all]]
+kind = "Node"
+expression = "true"
+
+[ruleSets.remediation]
+action = "EXTERNAL_REPAIR"
+`,
+			want: []error{ErrUnknownAction},
+		},
+		{
+			name: "StopAndAction_ReturnsErrRemediationOutcome",
+			doc: `
+[remediationActions.EXTERNAL_REPAIR]
+kind = "ExternalRemediationRequest"
+
+[[ruleSets]]
+name = "both"
+
+[[ruleSets.match.all]]
+kind = "Node"
+expression = "true"
+
+[ruleSets.remediation]
+stop = true
+action = "EXTERNAL_REPAIR"
+`,
+			want: []error{ErrRemediationOutcome},
 		},
 		{
 			name: "DrainKey_ReturnsErrUnknownKey",
@@ -337,7 +392,7 @@ expression = "true"
 [ruleSets.remediation]
 action = "EXTERNAL_REPAIR"
 `,
-			want:     ruleset.ErrUnknownKey,
+			want:     ErrUnknownAction,
 			contains: "configuration validation failed",
 		},
 	}

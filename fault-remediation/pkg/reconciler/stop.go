@@ -27,7 +27,9 @@ import (
 	"github.com/nvidia/nvsentinel/commons/pkg/ruleset"
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/config"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/events"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/metrics"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
@@ -37,7 +39,7 @@ import (
 // recorded on an earlier pass, or a stop that the rule sets select now. A rule set that cannot be
 // evaluated also returns true with the error, so the event is retried with backoff and nothing
 // changes. Otherwise it returns (zero, nil, false), and the event goes on to the checks that read
-// its action.
+// its action. A rule set that selects an action sets the action of the event first.
 func (r *FaultRemediationReconciler) tryStopRemediation(
 	ctx context.Context,
 	healthEventWithStatus *events.HealthEventDoc,
@@ -45,12 +47,12 @@ func (r *FaultRemediationReconciler) tryStopRemediation(
 	watcherInstance datastore.ChangeStreamWatcher,
 	healthEventStore datastore.HealthEventStore,
 ) (ctrl.Result, error, bool) {
-	decision, err := r.evaluateOrRestoreStop(ctx, healthEventWithStatus, eventWithToken, healthEventStore)
+	decision, err := r.evaluateOrRestoreDecision(ctx, healthEventWithStatus, eventWithToken, healthEventStore)
 	if err != nil {
 		return ctrl.Result{}, err, true
 	}
 
-	if decision == nil {
+	if !decision.GetStopped() {
 		return ctrl.Result{}, nil, false
 	}
 
@@ -60,11 +62,11 @@ func (r *FaultRemediationReconciler) tryStopRemediation(
 	return res, err, true
 }
 
-// evaluateOrRestoreStop returns the stop decision of the event, or nil when the event is not
-// stopped. A recorded decision is kept: a recorded stop is restored, and a recorded action is not
-// replaced by a rule set that matches later. Only an event with no recorded decision evaluates
-// the rule sets.
-func (r *FaultRemediationReconciler) evaluateOrRestoreStop(
+// evaluateOrRestoreDecision returns the rule set decision of the event, or nil when no rule set
+// decides it. A recorded decision is kept: a recorded stop is restored, a recorded action stays
+// the action of the event, and a rule set that matches later does not replace either.
+// Only an event with no recorded decision evaluates the rule sets.
+func (r *FaultRemediationReconciler) evaluateOrRestoreDecision(
 	ctx context.Context,
 	healthEventWithStatus *events.HealthEventDoc,
 	eventWithToken datastore.EventWithToken,
@@ -76,17 +78,23 @@ func (r *FaultRemediationReconciler) evaluateOrRestoreStop(
 	}
 
 	if recorded != nil {
+		// ActionName reads the recorded action. The rule set name keeps an escalation ladder from replacing it.
+		healthEventWithStatus.RuleSet = recorded.GetRuleSet()
+
 		return nil, nil
 	}
 
-	return r.evaluateStop(ctx, healthEventWithStatus, eventWithToken, healthEventStore)
+	return r.evaluateRuleSets(ctx, healthEventWithStatus, eventWithToken, healthEventStore)
 }
 
-// evaluateStop runs the rule sets for an event with no recorded decision. With no rule sets there
-// is nothing to stop, and the node is not read. A rule set that cannot be evaluated returns an
-// error, so the event is retried and nothing is recorded. A match records the stop before anything
-// acts on it, so a retry restores the stop and does not evaluate the rule sets again.
-func (r *FaultRemediationReconciler) evaluateStop(
+// evaluateRuleSets runs the rule sets for an event with no recorded decision. With no rule sets
+// there is nothing to decide, and the node is not read. A rule set that cannot be evaluated
+// returns an error, so the event is retried and nothing is recorded.
+//
+// A stop is recorded before anything acts on it, so a retry restores the stop and does not
+// evaluate the rule sets again. An action is set on the event and returned. recordRemediationDecision
+// records it with the rest of the decision, before the log collector and the CR.
+func (r *FaultRemediationReconciler) evaluateRuleSets(
 	ctx context.Context,
 	healthEventWithStatus *events.HealthEventDoc,
 	eventWithToken datastore.EventWithToken,
@@ -115,12 +123,12 @@ func (r *FaultRemediationReconciler) evaluateStop(
 		return nil, fmt.Errorf("evaluate rule sets for node %s: %w", nodeName, evalErr)
 	}
 
-	if !matched {
+	if !matched || winner.Remediation == nil {
 		return nil, nil
 	}
 
-	if outcome, ok := winner.Outcome(); !ok || !outcome.Stopped() {
-		return nil, nil
+	if !winner.Remediation.Stopped() {
+		return selectRuleSetAction(ctx, healthEventWithStatus, winner), nil
 	}
 
 	decision := &protos.RemediationDecision{RuleSet: winner.Common().Name, Stopped: true}
@@ -137,6 +145,21 @@ func (r *FaultRemediationReconciler) evaluateStop(
 		"ruleSet", decision.GetRuleSet())
 
 	return decision, nil
+}
+
+// selectRuleSetAction sets the action of the winner on the event and returns the decision.
+func selectRuleSetAction(ctx context.Context, healthEventWithStatus *events.HealthEventDoc,
+	winner config.RemediationRuleSet) *protos.RemediationDecision {
+	healthEventWithStatus.RuleSet = winner.Common().Name
+	healthEventWithStatus.Action = winner.Remediation.Action
+
+	slog.InfoContext(ctx, "Rule set selected the remediation action",
+		"node", healthEventWithStatus.HealthEvent.NodeName,
+		"ruleSet", healthEventWithStatus.RuleSet,
+		"action", healthEventWithStatus.Action,
+		"eventAction", model.GetEffectiveActionName(healthEventWithStatus.HealthEvent))
+
+	return &protos.RemediationDecision{RuleSet: healthEventWithStatus.RuleSet, Action: healthEventWithStatus.Action}
 }
 
 // readNodeForRuleSets reads the live Node that the rule sets evaluate. It returns a nil Node when

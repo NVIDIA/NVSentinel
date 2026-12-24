@@ -101,8 +101,8 @@ type TomlConfig struct {
 	// one of its entity types. Validation fails without the key; an empty table configures no entity type.
 	PartialRemediationEntityTypes model.PartialRemediationEntityTypes `toml:"partialRemediationEntityTypes"`
 
-	// RuleSets stops the remediation of the events that match. An empty list keeps the
-	// current remediation for every event.
+	// RuleSets stops the remediation of the events that match, or selects the entry of
+	// RemediationActions for them. An empty list keeps the action of each event.
 	RuleSets []RemediationRuleSet `toml:"ruleSets"`
 
 	// Escalation configures the escalation ladders of health events (ADR-083).

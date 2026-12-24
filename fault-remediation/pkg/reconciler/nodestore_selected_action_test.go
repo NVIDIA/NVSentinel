@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/nvidia/nvsentinel/commons/pkg/ruleset"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/config"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
@@ -118,6 +119,100 @@ func TestDecideCandidate_Records_UseTheActionOfTheOwnRecord(t *testing.T) {
 			drain, _ := drainOf(v, reboot.Order, false)
 			assert.Equal(t, tt.want, r.decideCandidate(context.Background(), p, d, reboot, drain))
 			assert.Len(t, d.next.Remediations, 1, "a decided fault gets no new record")
+		})
+	}
+}
+
+// unitRepairRuleSets compiles a rule set that sends every fault to EXTERNAL_REPAIR.
+func unitRepairRuleSets(t *testing.T) *ruleset.Evaluator[config.RemediationRuleSet] {
+	t.Helper()
+
+	evaluator, err := ruleset.Compile([]config.RemediationRuleSet{
+		actionRuleSet("partner-repair", ruleset.KindNode, "true", "EXTERNAL_REPAIR"),
+	})
+	require.NoError(t, err)
+
+	return evaluator
+}
+
+// TestDecideCandidate_RuleSets_RecordTheSelectedAction checks that a rule set's action replaces the action of the
+// event of a new candidate. The record keeps the action and the name of the rule set, so later passes keep both.
+func TestDecideCandidate_RuleSets_RecordTheSelectedAction(t *testing.T) {
+	reboot := unitReboot(10, "79")
+
+	tests := []struct {
+		name        string
+		ruleSets    bool
+		wantAction  string
+		wantRuleSet string
+	}{
+		{name: "a matching rule set selects the action", ruleSets: true, wantAction: "EXTERNAL_REPAIR",
+			wantRuleSet: "partner-repair"},
+		{name: "no rule set keeps the action of the event", wantAction: "RESTART_BM"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := unitReconciler(unitRepairActions(), 0, &MockNodeAnnotationManager{})
+			if tt.ruleSets {
+				r.Config.RuleSets = unitRepairRuleSets(t)
+			}
+
+			v := unitView([]datastore.NodeFault{reboot}, unitDrained(nil, reboot))
+			p := &nodePass{name: "unit-node", v: v, node: unitNode(), held: unitHeld(reboot)}
+			d := &decisions{next: copySection(v.Remediation), seen: map[string]bool{}, counted: map[string]bool{}}
+
+			drain, _ := drainOf(v, reboot.Order, false)
+			assert.Equal(t, outcomeNone, r.decideCandidate(context.Background(), p, d, reboot, drain))
+			require.Len(t, d.next.Remediations, 1)
+
+			rec := d.next.Remediations[0]
+			assert.Equal(t, tt.wantAction, rec.Action)
+			assert.Equal(t, tt.wantRuleSet, rec.RuleSet)
+			assert.Equal(t, tt.wantAction, r.faultAction(d.next, reboot), "a later pass reads the recorded action")
+		})
+	}
+}
+
+// TestQualifyingFault_RuleSets_AnotherFaultUsesTheSelectedAction checks that another fault can take the place of a
+// Pending record when a rule set selects the action of the record for it, though its event recommends another action.
+func TestQualifyingFault_RuleSets_AnotherFaultUsesTheSelectedAction(t *testing.T) {
+	other := unitReboot(20, "48")
+	pendingRepair := datastore.RemediationRecord{
+		Action: "EXTERNAL_REPAIR", RuleSet: "partner-repair", Fault: 10, Started: other.Order,
+		State: datastore.RecordStatePending,
+	}
+
+	tests := []struct {
+		name      string
+		ruleSets  bool
+		qualifies bool
+	}{
+		{name: "the rule set selects the action of the record", ruleSets: true, qualifies: true},
+		{name: "the action of the event is not the action of the record", qualifies: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := unitReconciler(unitRepairActions(), 0, &MockNodeAnnotationManager{})
+			if tt.ruleSets {
+				r.Config.RuleSets = unitRepairRuleSets(t)
+			}
+
+			v := unitView([]datastore.NodeFault{other}, unitDrained(nil, other), pendingRepair)
+			next := copySection(v.Remediation)
+			p := &nodePass{name: "unit-node", v: v, node: unitNode(), held: unitHeld(other)}
+
+			q, gc, _ := r.qualifyingFault(p, &next.Remediations[0], next)
+			if !tt.qualifies {
+				assert.Nil(t, gc)
+
+				return
+			}
+
+			require.NotNil(t, gc)
+			assert.Equal(t, other.Order, q.Order)
+			assert.Equal(t, "repair", gc.EffectiveEquivalenceGroup)
 		})
 	}
 }
