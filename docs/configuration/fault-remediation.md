@@ -35,7 +35,7 @@ fault-remediation:
 
 ### Scheduling
 
-The fault-remediation pod is placed like the other control-plane components. `global.systemNodeSelector` and `global.systemNodeTolerations` take precedence when they are set. Otherwise the pod uses its own values:
+The fault-remediation pod is placed like the other control-plane components. `global.systemNodeSelector` and `global.systemNodeTolerations` take precedence when they are not empty. Otherwise the pod uses its own values:
 
 ```yaml
 fault-remediation:
@@ -46,7 +46,7 @@ fault-remediation:
 
 With no tolerations, the pod does not schedule onto tainted nodes, such as GPU nodes with a `nvidia.com/gpu` taint. It also gets the API server's default tolerations for `node.kubernetes.io/not-ready` and `node.kubernetes.io/unreachable`, 300 seconds each. When its node goes down, for example for a reboot that fault-remediation requested, Kubernetes evicts the pod after 300 seconds and the Deployment starts a new one on another node.
 
-These values do not apply to the log-collector Job. That Job runs on the faulty node and has its own tolerations. See [tolerations](#tolerations) under Log Collector Configuration.
+The log-collector Job runs on the faulty node and has its own tolerations. It uses `fault-remediation.tolerations` only when `logCollector.tolerations` is unset. See [tolerations](#tolerations) under Log Collector Configuration.
 
 ### Logging
 
@@ -481,8 +481,7 @@ fault-remediation:
     image:
       repository: ghcr.io/nvidia/nvsentinel/log-collector
       pullPolicy: IfNotPresent
-    tolerations:
-      - operator: Exists
+    # tolerations: unset by default, see below
     uploadURL: "http://nvsentinel-incluster-file-server.nvsentinel.svc.cluster.local/upload"
     gpuOperatorNamespaces: "gpu-operator"
     enableGcpSosCollection: false
@@ -507,7 +506,13 @@ Pull policy for the log collector image.
 
 #### tolerations
 
-Tolerations of the log-collector Job. The Job runs on the faulty node, which can carry any taint, for example the taints that fault-quarantine sets. The default tolerates every taint. Before this value existed, the Job used `fault-remediation.tolerations`. If you set that value to change the tolerations of the Job, set `logCollector.tolerations` instead.
+Tolerations of the log-collector Job. The Job runs on the faulty node, which can carry any taint, for example the taints that fault-quarantine sets. The value is unset by default:
+
+- Set, the Job uses it as it is. An empty list gives the Job no tolerations.
+- Unset, the Job uses `fault-remediation.tolerations` when that is not empty, as it did before this value existed. Thus a Job toleration set there keeps working.
+- Unset, and `fault-remediation.tolerations` is empty (the default), the Job tolerates every taint.
+
+To give the Deployment and the Job different tolerations, set both `fault-remediation.tolerations` and `logCollector.tolerations`.
 
 #### uploadURL
 

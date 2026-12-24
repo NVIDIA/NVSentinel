@@ -32,7 +32,16 @@ spec:
       serviceAccountName: log-collector-job
 
       restartPolicy: Never
-      {{- with .Values.logCollector.tolerations }}
+      {{- /* logCollector.tolerations when set, even to an empty list. Otherwise the
+      top-level tolerations when not empty, which the Job used before logCollector.tolerations
+      existed and which an upgrade with --reuse-values still carries. Otherwise every taint. */}}
+      {{- $tolerations := list (dict "operator" "Exists") }}
+      {{- if hasKey .Values.logCollector "tolerations" }}
+      {{- $tolerations = .Values.logCollector.tolerations }}
+      {{- else if .Values.tolerations }}
+      {{- $tolerations = .Values.tolerations }}
+      {{- end }}
+      {{- with $tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}

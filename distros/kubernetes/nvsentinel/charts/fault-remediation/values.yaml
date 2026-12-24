@@ -43,10 +43,11 @@ podAnnotations: {}
 priorityClassName: ""
 
 # Tolerations of the fault-remediation Deployment. global.systemNodeTolerations takes
-# precedence when it is set, as for the other control-plane components. Empty, the pod
-# tolerates no taint and gets the API server's default 300 s not-ready/unreachable
+# precedence when it is not empty, as for the other control-plane components. Empty, the
+# pod tolerates no taint and gets the API server's default 300 s not-ready/unreachable
 # tolerations, so it moves to another node when its node goes down. The log-collector
-# Job has its own value, logCollector.tolerations.
+# Job uses logCollector.tolerations, and this value only when that one is unset and this
+# one is not empty.
 tolerations: []
 
 # Multi-template remediation configuration
@@ -219,9 +220,11 @@ logCollector:
     # tag: latest  # Optional: Override global.image.tag for log-collector
     pullPolicy: IfNotPresent
   # Tolerations of the log-collector Job. The Job runs on the faulty node, which can carry
-  # any taint, so it tolerates every taint by default.
-  tolerations:
-    - operator: "Exists"
+  # any taint. Unset, the Job uses the top-level tolerations when they are not empty, as
+  # before this value existed, and otherwise tolerates every taint. An empty list renders
+  # no tolerations.
+  # tolerations:
+  #   - operator: "Exists"
   # HTTP endpoint where collected logs will be uploaded
   uploadURL: "http://nvsentinel-incluster-file-server.nvsentinel.svc.cluster.local/upload"
   # Comma-separated list of namespaces where GPU operator components run (for collecting GPU operator logs)
