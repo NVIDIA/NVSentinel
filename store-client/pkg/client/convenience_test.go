@@ -15,9 +15,11 @@
 package client
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 )
 
 func TestIsNoDocumentsError(t *testing.T) {
@@ -64,5 +66,139 @@ func TestIsNoDocumentsError(t *testing.T) {
 				t.Fatalf("IsNoDocumentsError(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
+	}
+}
+
+type stubDatabaseClient struct {
+	DatabaseClient
+	updateFunc func(ctx context.Context, filter, update any) (*UpdateResult, error)
+	upsertFunc func(ctx context.Context, filter, document any) (*UpdateResult, error)
+}
+
+func (s *stubDatabaseClient) UpdateDocument(ctx context.Context, filter, update any) (*UpdateResult, error) {
+	return s.updateFunc(ctx, filter, update)
+}
+
+func (s *stubDatabaseClient) UpsertDocument(ctx context.Context, filter, document any) (*UpdateResult, error) {
+	return s.upsertFunc(ctx, filter, document)
+}
+
+func TestRetryableUpdateWithResult_ContextCancelledDuringBackoff(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	calls := 0
+	db := &stubDatabaseClient{
+		updateFunc: func(_ context.Context, _, _ any) (*UpdateResult, error) {
+			calls++
+			cancel()
+
+			return nil, errors.New("transient error")
+		},
+	}
+
+	start := time.Now()
+	_, _, err := RetryableUpdateWithResult(ctx, db, map[string]any{}, map[string]any{}, 3, 500*time.Millisecond)
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got: %v", err)
+	}
+
+	if calls != 1 {
+		t.Fatalf("expected 1 attempt, got %d", calls)
+	}
+
+	if elapsed >= 200*time.Millisecond {
+		t.Fatalf("expected prompt return on context cancel, took %v", elapsed)
+	}
+}
+
+func TestRetryableUpdateWithResult_RetriesThenSucceeds(t *testing.T) {
+	calls := 0
+	db := &stubDatabaseClient{
+		updateFunc: func(_ context.Context, _, _ any) (*UpdateResult, error) {
+			calls++
+			if calls == 1 {
+				return nil, errors.New("transient error")
+			}
+
+			return &UpdateResult{MatchedCount: 2, ModifiedCount: 1}, nil
+		},
+	}
+
+	matched, modified, err := RetryableUpdateWithResult(
+		context.Background(), db, map[string]any{}, map[string]any{}, 3, time.Millisecond,
+	)
+	if err != nil {
+		t.Fatalf("expected nil error, got: %v", err)
+	}
+
+	if matched != 2 || modified != 1 {
+		t.Fatalf("expected (2, 1), got (%d, %d)", matched, modified)
+	}
+
+	if calls != 2 {
+		t.Fatalf("expected 2 attempts, got %d", calls)
+	}
+}
+
+func TestRetryableDocumentUpsertWithResult_ContextCancelledDuringBackoff(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	calls := 0
+	db := &stubDatabaseClient{
+		upsertFunc: func(_ context.Context, _, _ any) (*UpdateResult, error) {
+			calls++
+			cancel()
+
+			return nil, errors.New("transient error")
+		},
+	}
+
+	start := time.Now()
+	_, _, err := RetryableDocumentUpsertWithResult(ctx, db, map[string]any{}, map[string]any{}, 3, 500*time.Millisecond)
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got: %v", err)
+	}
+
+	if calls != 1 {
+		t.Fatalf("expected 1 attempt, got %d", calls)
+	}
+
+	if elapsed >= 200*time.Millisecond {
+		t.Fatalf("expected prompt return on context cancel, took %v", elapsed)
+	}
+}
+
+func TestRetryableDocumentUpsertWithResult_RetriesThenSucceeds(t *testing.T) {
+	calls := 0
+	db := &stubDatabaseClient{
+		upsertFunc: func(_ context.Context, _, _ any) (*UpdateResult, error) {
+			calls++
+			if calls == 1 {
+				return nil, errors.New("transient error")
+			}
+
+			return &UpdateResult{UpsertedCount: 1}, nil
+		},
+	}
+
+	inserted, updated, err := RetryableDocumentUpsertWithResult(
+		context.Background(), db, map[string]any{}, map[string]any{}, 3, time.Millisecond,
+	)
+	if err != nil {
+		t.Fatalf("expected nil error, got: %v", err)
+	}
+
+	if inserted != 1 || updated != 0 {
+		t.Fatalf("expected (1, 0), got (%d, %d)", inserted, updated)
+	}
+
+	if calls != 2 {
+		t.Fatalf("expected 2 attempts, got %d", calls)
 	}
 }

@@ -181,7 +181,13 @@ func RetryableUpdateWithResult(
 		lastErr = err
 
 		if i < maxRetries {
-			time.Sleep(retryDelay)
+			timer := time.NewTimer(retryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return 0, 0, fmt.Errorf("update cancelled: %w", ctx.Err())
+			case <-timer.C:
+			}
 		}
 	}
 
@@ -214,7 +220,13 @@ func RetryableDocumentUpsertWithResult(
 		lastErr = err
 
 		if i < maxRetries {
-			time.Sleep(retryDelay)
+			timer := time.NewTimer(retryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return 0, 0, fmt.Errorf("document upsert cancelled: %w", ctx.Err())
+			case <-timer.C:
+			}
 		}
 	}
 
