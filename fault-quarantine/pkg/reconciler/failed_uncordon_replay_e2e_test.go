@@ -146,6 +146,7 @@ func (f *nodePatchErrorTransport) RoundTrip(req *http.Request) (*http.Response, 
 type replayDatabaseClient struct {
 	*coldStartDatabaseClient
 	failNextWrite atomic.Bool
+	blockRecovery atomic.Bool
 }
 
 func (c *replayDatabaseClient) UpdateDocumentStatusFields(
@@ -157,7 +158,8 @@ func (c *replayDatabaseClient) UpdateDocumentStatusFields(
 		return err
 	}
 
-	if c.failNextWrite.Swap(false) {
+	if c.failNextWrite.Swap(false) || (c.blockRecovery.Load() &&
+		fields["healtheventstatus.nodequarantined"] == string(model.UnQuarantined)) {
 		return fmt.Errorf("injected status write failure")
 	}
 
@@ -228,6 +230,7 @@ type replayFixture struct {
 	clientset  kubernetes.Interface
 	requests   dynamic.Interface
 	db         *replayDatabaseClient
+	fresh      bool
 
 	mu     sync.Mutex
 	stored []replayStoredEvent
@@ -306,6 +309,11 @@ func (f *replayFixture) start(t *testing.T, ctx context.Context) *replayInstance
 	watcher := newTestEventProcessor(t, r, f.db, inst.changeStream)
 	inst.recorder = &replayRecorder{EventWatcher: watcher}
 	watcher.SetColdStartCallback(func(ctx context.Context) error {
+		if f.fresh {
+			close(inst.coldStartDone)
+			return nil
+		}
+
 		_, err := coldstart.Handle(ctx, coldstart.Dependencies{
 			HealthEventStore: &coldStartHealthEventStore{findBatched: f.findUnresolved},
 			EventProcessor:   inst.recorder,
@@ -317,7 +325,7 @@ func (f *replayFixture) start(t *testing.T, ctx context.Context) *replayInstance
 	})
 
 	go func() {
-		inst.stopErr = r.watchWithHandoffRetries(instanceCtx, watcher, true)
+		inst.stopErr = r.watchWithHandoffRetries(instanceCtx, watcher)
 		close(inst.done)
 	}()
 
@@ -899,6 +907,46 @@ func TestHandoffRetry_RestartDuringOutage(t *testing.T) {
 	require.Len(t, listValidationRequestTests(ctx, t, f.nodeName), 1)
 }
 
+func TestHandoffRetry_FreshCursorResumesStagedRecovery(t *testing.T) {
+	ctx := t.Context()
+	f, inst := newHandoffFixture(t)
+	recovery := f.send(t, inst, replayXidCheck, true)
+	require.NoError(t, inst.stop(t))
+
+	f.fresh = true
+	f.transport.webhookDown.Store(false)
+	inst = f.start(t, ctx)
+	require.Empty(t, inst.replayedIDs())
+	require.Eventually(t, func() bool {
+		return f.db.status(recovery) == string(model.UnQuarantined)
+	}, eventuallyTimeout, statusCheckPollInterval)
+	require.NoError(t, inst.stop(t))
+	require.Contains(t, f.node(t, ctx).Annotations[annotation.HandoffKey], annotation.Confirmed)
+	require.Len(t, listValidationRequestTests(ctx, t, f.nodeName), 1)
+}
+
+func TestHandoffRetry_DelayedStatusDoesNotBlockNewFault(t *testing.T) {
+	ctx := t.Context()
+	f, inst := newHandoffFixture(t)
+	recovery := f.send(t, inst, replayXidCheck, true)
+	f.db.blockRecovery.Store(true)
+	f.transport.webhookDown.Store(false)
+	require.Eventually(t, func() bool {
+		return strings.Contains(f.node(t, ctx).Annotations[annotation.HandoffKey], annotation.Confirmed)
+	}, eventuallyTimeout, statusCheckPollInterval)
+	f.waitForCache(t, ctx, inst)
+	next := f.send(t, inst, replayXidCheck, false)
+	require.False(t, inst.stoppedOnError(), "failed status update stopped the shared watcher")
+	require.Equal(t, string(model.Quarantined), f.db.status(next))
+	require.Empty(t, f.db.status(recovery))
+	f.db.blockRecovery.Store(false)
+	require.Eventually(t, func() bool {
+		return f.db.status(recovery) == string(model.UnQuarantined)
+	}, eventuallyTimeout, statusCheckPollInterval)
+	require.NoError(t, inst.stop(t))
+	require.Equal(t, []string{replayXidCheck}, trackedChecks(t, f.node(t, ctx)))
+}
+
 func TestHandoffRetry_NewFaultSuspendsRetry(t *testing.T) {
 	ctx := t.Context()
 	f, inst := newHandoffFixture(t)
@@ -907,12 +955,12 @@ func TestHandoffRetry_NewFaultSuspendsRetry(t *testing.T) {
 	f.send(t, inst, replayXidCheck, false)
 	node := f.node(t, ctx)
 	require.Contains(t, node.Annotations[annotation.HandoffKey], annotation.Suspended)
+	require.NoError(t, inst.stop(t))
 
 	f.transport.webhookDown.Store(false)
 	done, err := inst.reconciler.retryHandoff(ctx, handoffRetry{node: node.Name, uid: node.UID, recovery: recovery})
 	require.NoError(t, err)
 	require.False(t, done)
-	require.NoError(t, inst.stop(t))
 	require.Empty(t, f.db.status(recovery))
 	require.Empty(t, listValidationRequestTests(ctx, t, f.nodeName))
 	require.Equal(t, []string{replayXidCheck}, trackedChecks(t, f.node(t, ctx)))

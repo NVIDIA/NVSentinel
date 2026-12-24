@@ -314,8 +314,7 @@ func (r *Reconciler) runDatabaseLoop(ctx context.Context, ds datastore.DataStore
 		ds.HealthEventStore(),
 	)
 
-	resume := !startFreshFromBreaker && !resumeControlDecision.StartFresh
-	if err := r.watchWithHandoffRetries(ctx, eventWatcher, resume); err != nil {
+	if err := r.watchWithHandoffRetries(ctx, eventWatcher); err != nil {
 		return fmt.Errorf("event watcher failed: %w", err)
 	}
 

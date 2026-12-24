@@ -39,7 +39,7 @@ type handoffRetry struct {
 	statusOnly bool
 }
 
-func (r *Reconciler) watchWithHandoffRetries(ctx context.Context, w *eventwatcher.EventWatcher, resume bool) error {
+func (r *Reconciler) watchWithHandoffRetries(ctx context.Context, w *eventwatcher.EventWatcher) error {
 	if !r.validationClient.UsesHandoff() {
 		return w.Start(ctx)
 	}
@@ -48,15 +48,14 @@ func (r *Reconciler) watchWithHandoffRetries(ctx context.Context, w *eventwatche
 	defer r.handoffQueue.ShutDown() // also covers a failed cold start
 
 	return w.StartWithWorker(ctx, func(ctx context.Context) {
-		if resume {
-			nodes, err := r.k8sClient.NodeInformer.ListNodes()
-			if err != nil {
-				slog.ErrorContext(ctx, "Cannot list pending validation handoffs", "error", err)
-			}
+		// CREATE skips the event backlog, not work already staged on a Node.
+		nodes, err := r.k8sClient.NodeInformer.ListNodes()
+		if err != nil {
+			slog.ErrorContext(ctx, "Cannot list pending validation handoffs", "error", err)
+		}
 
-			for _, node := range nodes {
-				r.enqueueHandoff(node, "")
-			}
+		for _, node := range nodes {
+			r.enqueueHandoff(node, "")
 		}
 
 		runRetryQueue(ctx, r.handoffQueue, "validation handoff", func(ctx context.Context, key handoffRetry) error {

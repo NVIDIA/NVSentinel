@@ -554,6 +554,23 @@ func (r *FaultRemediationReconciler) writeRemediatingLabel(ctx context.Context, 
 	return nil
 }
 
+// A retried handoff can publish UnQuarantined after the next quarantine.
+// Use the store's creation order, not the order of status updates.
+func newerQuarantine(ctx context.Context, store datastore.HealthEventStore, nodeName string) (bool, error) {
+	latest, err := store.FindLatestHealthEventByQuery(ctx, query.New().Build(query.And(
+		query.Eq("healthevent.nodename", nodeName),
+		query.In("healtheventstatus.nodequarantined", []any{
+			string(model.Quarantined), string(model.AlreadyQuarantined), string(model.UnQuarantined),
+		}),
+	)))
+	if err != nil {
+		return false, fmt.Errorf("check for a newer quarantine on %s: %w", nodeName, err)
+	}
+
+	return latest != nil && latest.HealthEventStatus.NodeQuarantined != nil &&
+		*latest.HealthEventStatus.NodeQuarantined != datastore.UnQuarantined, nil
+}
+
 // handleCancellationEvent handles node unquarantine and cancellation events by clearing
 // annotations and writing a completion marker so the event is excluded from cold start
 // queries on future restarts. stopped reports whether a rule set stopped the event.
@@ -568,6 +585,17 @@ func (r *FaultRemediationReconciler) handleCancellationEvent(
 ) (ctrl.Result, error) {
 	ctx, span := tracing.StartSpan(ctx, "fault_remediation.cancellation_event")
 	defer span.End()
+
+	if status == model.UnQuarantined {
+		newer, err := newerQuarantine(ctx, healthEventStore, nodeName)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+
+		if newer {
+			return r.markEventTerminalAndProcessed(ctx, healthEventStore, eventWithToken, watcherInstance, nodeName, !stopped)
+		}
+	}
 
 	slog.InfoContext(ctx, "Cancellation event received, clearing all remediation state",
 		"node", nodeName,
