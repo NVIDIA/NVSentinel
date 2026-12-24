@@ -94,12 +94,12 @@ container_tools:
   # Self-hosted Renovate image as tag@digest. Used by .github/workflows/renovate.yaml and make renovate-lint.
   renovate: '43@sha256:00185c0d63462acec8331cc9a94dcd74a763f2765fca0edcc3ff568af1dc8104'
   # renovate: datasource=github-releases depName=ko-build/ko depType=container_tools
-  ko: 'v0.19.1'
+  ko: 'v0.19.2'
   # renovate: datasource=github-releases depName=sigstore/cosign depType=container_tools
-  cosign: 'v3.1.6'
+  cosign: 'v3.1.7'
   # Used by .github/actions/security-scan and scripts/openvex/scan.sh, so both report the same findings.
   # renovate: datasource=github-releases depName=anchore/grype depType=container_tools
-  grype: 'v0.122.1'
+  grype: 'v0.124.0'
 
 # Testing & E2E Tools
 testing_tools:
