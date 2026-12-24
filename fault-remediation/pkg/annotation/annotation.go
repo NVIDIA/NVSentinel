@@ -173,6 +173,10 @@ func (m *NodeAnnotationManager) RecordRemediationAttempt(ctx context.Context, no
 
 		// A missing key yields the zero struct, so this also covers the first attempt.
 		groupState := state.EquivalenceGroups[group]
+		if groupState.MaintenanceCR == "" {
+			groupState.CreatedAt = time.Now().UTC()
+		}
+
 		groupState.AttemptCount++
 		attemptCount = groupState.AttemptCount
 		state.EquivalenceGroups[group] = groupState
@@ -311,12 +315,41 @@ func (m *NodeAnnotationManager) KeepAttemptsForValidation(ctx context.Context, n
 	return nil
 }
 
+// A new quarantine can arrive before the previous release. Retire only older
+// counts, not the CR references. Validation carries the budget into this session.
+func (state *RemediationStateAnnotation) releaseAttemptsBefore(startedAt time.Time, held bool) bool {
+	changed := false
+
+	for name, group := range state.EquivalenceGroups {
+		if group.AttemptCount == 0 || group.CreatedAt.IsZero() || !group.CreatedAt.Before(startedAt) {
+			continue
+		}
+
+		switch {
+		case held && group.MaintenanceCR != "":
+			continue
+		case held:
+			group.CreatedAt = startedAt
+			state.EquivalenceGroups[name] = group
+		case group.MaintenanceCR != "":
+			group.AttemptCount = 0
+			state.EquivalenceGroups[name] = group
+		default:
+			delete(state.EquivalenceGroups, name)
+		}
+
+		changed = true
+	}
+
+	return changed
+}
+
 // PrepareRemediationAttempt resolves the counts kept by KeepAttemptsForValidation before the cap is
 // checked, and returns the resulting state. The decision is persisted, so the Node's
 // resourceVersion rejects a decision made from a stale cache, and a quarantine that resumed the
 // counts stays capped when validation finishes later.
 func (m *NodeAnnotationManager) PrepareRemediationAttempt(ctx context.Context,
-	nodeName string) (*RemediationStateAnnotation, error) {
+	nodeName string, startedAt time.Time) (*RemediationStateAnnotation, error) {
 	var state *RemediationStateAnnotation
 
 	err := retry.RetryOnConflict(conflictBackoff, func() error {
@@ -326,8 +359,13 @@ func (m *NodeAnnotationManager) PrepareRemediationAttempt(ctx context.Context,
 		)
 
 		state, node, err = m.GetRemediationState(ctx, nodeName)
-		if err != nil || len(state.ValidationAttempts) == 0 {
+		if err != nil {
 			return err
+		}
+
+		changed := !startedAt.IsZero() && state.releaseAttemptsBefore(startedAt, len(validationSessionRequests(node)) > 0)
+		if !changed && len(state.ValidationAttempts) == 0 {
+			return nil
 		}
 
 		resumeValidationAttempts(state, node)
@@ -371,6 +409,10 @@ func resumeValidationAttempts(state *RemediationStateAnnotation, node *corev1.No
 	if held {
 		for group, count := range state.ValidationAttempts {
 			groupState := state.EquivalenceGroups[group]
+			if groupState.MaintenanceCR == "" {
+				groupState.CreatedAt = time.Now().UTC()
+			}
+
 			groupState.AttemptCount = max(groupState.AttemptCount, count)
 			state.EquivalenceGroups[group] = groupState
 		}
@@ -415,7 +457,9 @@ func endGroupSessions(state *RemediationStateAnnotation, groups []string) {
 			continue
 		}
 
-		state.EquivalenceGroups[group] = EquivalenceGroupState{AttemptCount: groupState.AttemptCount}
+		state.EquivalenceGroups[group] = EquivalenceGroupState{
+			AttemptCount: groupState.AttemptCount, CreatedAt: groupState.CreatedAt,
+		}
 	}
 }
 

@@ -300,6 +300,113 @@ func TestMaxAttempts_UnquarantineWithoutValidationClearsState(t *testing.T) {
 	assert.NotEqual(t, crName1, crName2)
 }
 
+func TestMaxAttempts_DelayedRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		validation string
+		faultFirst bool
+		noAction   bool
+	}{
+		{name: "released"},
+		{name: "held", validation: "validating"},
+		{name: "fault-first", faultFirst: true},
+		{name: "held-fault-first", validation: "validating", faultFirst: true},
+		{name: "no-action-opener", noAction: true},
+		{name: "held-no-action-opener", validation: "validating", noAction: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			node := "delayed-budget-" + tc.name
+			r, _, store := newCappedReconciler(t, 1)
+			prepareQuarantinedNode(ctx, t, r, node)
+			cleanupValidationBudgetNode(t, node)
+
+			// The first repair spent its attempt even though it never created a CR.
+			_, err := r.annotationManager.RecordRemediationAttempt(ctx, node, "restart")
+			require.NoError(t, err)
+			released := time.Now().UTC()
+			setValidationState(ctx, t, node, tc.validation, statemanager.NVSentinelStateLabelKey)
+			applyQuarantineLabels(ctx, t, r, node)
+
+			// The store already has the new quarantine. Delivery order can vary.
+			next := time.Now().UTC()
+			store.FindLatestHealthEventByQueryFn = func(context.Context,
+				datastore.QueryBuilder) (*datastore.HealthEventWithStatus, error) {
+				status := datastore.Quarantined
+				return &datastore.HealthEventWithStatus{CreatedAt: next,
+					HealthEventStatus: datastore.HealthEventStatus{NodeQuarantined: &status}}, nil
+			}
+
+			recovery := createUnquarantineEvent(node)
+			recovery["fullDocument"].(map[string]any)["createdAt"] = released.Format(time.RFC3339Nano)
+			faultAt := next
+			if tc.noAction {
+				opener := createQuarantineEventCreatedAt("no-action", node, protos.RecommendedAction_NONE, next)
+				_, err = r.reconcileEvent(ctx, &datastore.EventWithToken{Event: opener})
+				require.NoError(t, err)
+				require.Empty(t, currentCR(ctx, t, r, node))
+				faultAt = time.Now().UTC()
+			}
+
+			fault := createQuarantineEventCreatedAt("next-fault", node, protos.RecommendedAction_RESTART_BM, faultAt)
+			if tc.noAction {
+				doc := fault["fullDocument"].(map[string]any)
+				doc["healtheventstatus"].(map[string]any)["nodequarantined"] = datastore.AlreadyQuarantined
+			}
+
+			first, second := recovery, fault
+			if tc.faultFirst {
+				first, second = fault, recovery
+			}
+
+			for _, event := range []datastore.Event{first, second} {
+				_, err = r.reconcileEvent(ctx, &datastore.EventWithToken{Event: event})
+				require.NoError(t, err)
+			}
+
+			if tc.validation != "" {
+				require.Empty(t, currentCR(ctx, t, r, node))
+				require.Equal(t, string(statemanager.RemediationFailedLabelValue), nodeStateLabel(ctx, t, node))
+			} else {
+				require.NotEmpty(t, currentCR(ctx, t, r, node), "a new quarantine must have its first attempt")
+				state, _, err := r.annotationManager.GetRemediationState(ctx, node)
+				require.NoError(t, err)
+				require.Equal(t, 1, state.EquivalenceGroups["restart"].AttemptCount)
+			}
+		})
+	}
+}
+
+func TestMaxAttempts_AdditionalFaultDoesNotRenewBudget(t *testing.T) {
+	ctx := t.Context()
+	node := "additional-fault-budget"
+	r, cr := prepareValidationRepair(t, node, 1)
+	at := time.Now().UTC()
+	fault := createQuarantineEventCreatedAt("additional-fault", node, protos.RecommendedAction_RESTART_BM, at)
+	doc := fault["fullDocument"].(map[string]any)
+	doc["healtheventstatus"].(map[string]any)["nodequarantined"] = datastore.AlreadyQuarantined
+
+	store := r.healthEventStore.(*MockHealthEventStore)
+	store.FindLatestHealthEventByQueryFn = func(_ context.Context,
+		q datastore.QueryBuilder) (*datastore.HealthEventWithStatus, error) {
+		filter := q.ToMongo()
+		require.Equal(t, node, filter["healthevent.nodename"])
+		require.Equal(t, string(datastore.Quarantined), filter["healtheventstatus.nodequarantined"])
+		require.Equal(t, map[string]any{"$lte": at}, filter["createdAt"])
+		return nil, context.DeadlineExceeded
+	}
+	event := &datastore.EventWithToken{Event: fault}
+	_, err := r.reconcileEvent(ctx, event)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	// If history has expired, the retry must still respect the spent budget.
+	store.FindLatestHealthEventByQueryFn = nil
+	_, err = r.reconcileEvent(ctx, event)
+	require.NoError(t, err)
+	require.Empty(t, currentCR(ctx, t, r, node), "no CR can replace %s after the cap", cr)
+	require.Equal(t, string(statemanager.RemediationFailedLabelValue), nodeStateLabel(ctx, t, node))
+}
+
 // TestMaxAttempts_IndependentValidationAfterReleaseStartsFreshBudget covers a node that validation
 // released before a later, unrelated request started validating it. The later request holds the
 // node, but it does not carry the budget of the repair that was already released.
@@ -364,7 +471,7 @@ func TestMaxAttempts_StaleCacheDoesNotRejectFaultAfterRelease(t *testing.T) {
 		Event:       createQuarantineEvent(nodeName+"-fault-2", nodeName, protos.RecommendedAction_RESTART_BM),
 		ResumeToken: []byte(nodeName + "-fault-2"),
 	}
-	_, err, done := r.tryStopIfAlreadyCapped(ctx, nodeName, "restart", 1, event, r.Watcher, r.healthEventStore)
+	_, err, done := r.tryStopIfAlreadyCapped(ctx, nodeName, "restart", 1, time.Time{}, event, r.Watcher, r.healthEventStore)
 	require.NoError(t, err)
 	assert.False(t, done, "validation already released the node")
 	assert.NotEqual(t, string(statemanager.RemediationFailedLabelValue), nodeStateLabel(ctx, t, nodeName))

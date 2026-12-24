@@ -17,6 +17,7 @@ package annotation
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -24,6 +25,24 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
+
+func TestReleaseAttemptsBefore_MixedGroups(t *testing.T) {
+	cutoff := time.Now().UTC()
+	state := RemediationStateAnnotation{EquivalenceGroups: map[string]EquivalenceGroupState{
+		"old":     {CreatedAt: cutoff.Add(-time.Second), AttemptCount: 1, MaintenanceCR: "existing"},
+		"current": {CreatedAt: cutoff.Add(time.Second), AttemptCount: 2},
+		"equal":   {CreatedAt: cutoff, AttemptCount: 1},
+		"legacy":  {AttemptCount: 1},
+	}}
+
+	require.True(t, state.releaseAttemptsBefore(cutoff, false))
+	assert.Equal(t, 0, state.EquivalenceGroups["old"].AttemptCount)
+	assert.Equal(t, "existing", state.EquivalenceGroups["old"].MaintenanceCR)
+	assert.Equal(t, 2, state.EquivalenceGroups["current"].AttemptCount)
+	assert.Equal(t, 1, state.EquivalenceGroups["equal"].AttemptCount)
+	assert.Equal(t, 1, state.EquivalenceGroups["legacy"].AttemptCount)
+	assert.False(t, state.releaseAttemptsBefore(cutoff, false), "replaying the release changes nothing")
+}
 
 func newAttemptCountTestManager(t *testing.T, nodeName string) NodeAnnotationManager {
 	t.Helper()

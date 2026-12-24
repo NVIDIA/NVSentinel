@@ -286,7 +286,7 @@ func (m *MockNodeAnnotationManager) GetRemediationState(ctx context.Context, nod
 }
 
 func (m *MockNodeAnnotationManager) PrepareRemediationAttempt(ctx context.Context,
-	nodeName string) (*annotation.RemediationStateAnnotation, error) {
+	nodeName string, _ time.Time) (*annotation.RemediationStateAnnotation, error) {
 	state, _, err := m.GetRemediationState(ctx, nodeName)
 	return state, err
 }
@@ -3595,6 +3595,16 @@ func TestDeletedNodeRemediationEventMarkedTerminal(t *testing.T) {
 	assert.True(t, updated, "expected faultRemediated=false to be written")
 	_, markProcessedCount, _, _ := mockWatcher.GetCallCounts()
 	assert.Equal(t, 1, markProcessedCount, "expected resume token to be marked processed")
+}
+
+func TestMaxAttempts_NewQuarantineRetriesFailedPreparation(t *testing.T) {
+	r := FaultRemediationReconciler{
+		annotationManager: &MockNodeAnnotationManager{getRemediationStateErr: context.DeadlineExceeded},
+	}
+	_, err, stop := r.tryStopIfAlreadyCapped(t.Context(), "node", "restart", 1, time.Now(),
+		datastore.EventWithToken{}, nil, nil)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.True(t, stop, "do not charge an attempt against the old session")
 }
 
 func TestDeletedNodeCancellationEventMarkedTerminal(t *testing.T) {

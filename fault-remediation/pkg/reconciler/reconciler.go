@@ -1726,26 +1726,60 @@ func (r *FaultRemediationReconciler) tryStopAtMaxAttempts(
 	return res, err, true
 }
 
+// The first fault that needs remediation may not be the one that opened the
+// quarantine. Never use an additional fault's own timestamp to renew the budget.
+func remediationSessionStart(ctx context.Context, store datastore.HealthEventStore,
+	event *events.HealthEventDoc) (time.Time, error) {
+	status := event.HealthEventStatus.GetNodeQuarantined()
+	if status == string(model.Quarantined) {
+		return event.CreatedAt, nil
+	}
+
+	if status != string(model.AlreadyQuarantined) || event.CreatedAt.IsZero() {
+		return time.Time{}, nil
+	}
+
+	opener, err := store.FindLatestHealthEventByQuery(ctx, query.New().Build(query.And(
+		query.Eq("healthevent.nodename", event.HealthEvent.NodeName),
+		query.Eq("healtheventstatus.nodequarantined", string(model.Quarantined)),
+		query.Lte("createdAt", event.CreatedAt),
+	)))
+	if err != nil {
+		return time.Time{}, fmt.Errorf("find quarantine start for event %s: %w", event.ID, err)
+	}
+
+	if opener == nil {
+		return time.Time{}, nil
+	}
+
+	return opener.CreatedAt, nil
+}
+
 // tryStopIfAlreadyCapped returns (result, err, true) when the equivalence group spent its attempt
 // budget before this event arrived. It reads the counter without recording an attempt, so the
 // caller can give up before launching a log collector: a capped event never reaches
 // performRemediation, so collecting logs for it only adds one Job per event for as long as the
 // fault keeps firing.
 //
-// A failed read falls through (false) rather than failing the event: tryStopAtMaxAttempts records
-// the attempt after log collection and enforces the cap on its own, so the worst case is the
-// collector run this check exists to avoid.
+// Only this check knows when a new quarantine started. Retry a failed reset
+// rather than charging the previous session. Otherwise tryStopAtMaxAttempts
+// can still enforce the cap or finalize an event for a deleted node.
 func (r *FaultRemediationReconciler) tryStopIfAlreadyCapped(
 	ctx context.Context,
 	nodeName string,
 	effectiveEquivalenceGroup string,
 	maxAttempts int,
+	startedAt time.Time,
 	eventWithToken datastore.EventWithToken,
 	watcherInstance datastore.ChangeStreamWatcher,
 	healthEventStore datastore.HealthEventStore,
 ) (ctrl.Result, error, bool) {
-	state, err := r.annotationManager.PrepareRemediationAttempt(ctx, nodeName)
+	state, err := r.annotationManager.PrepareRemediationAttempt(ctx, nodeName, startedAt)
 	if err != nil {
+		if !startedAt.IsZero() && !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, err, true
+		}
+
 		slog.WarnContext(ctx, "Failed to read remediation state before log collection; "+
 			"the attempt cap is still enforced after collection",
 			"node", nodeName,
@@ -2083,8 +2117,13 @@ func (r *FaultRemediationReconciler) runLogCollectorAndRemediate(
 	}
 
 	if maxAttempts > 0 {
+		startedAt, err := remediationSessionStart(ctx, healthEventStore, healthEventWithStatus)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+
 		result, err, done := r.tryStopIfAlreadyCapped(ctx, nodeName, groupConfig.EffectiveEquivalenceGroup,
-			maxAttempts, eventWithToken, watcherInstance, healthEventStore)
+			maxAttempts, startedAt, eventWithToken, watcherInstance, healthEventStore)
 		if done {
 			span.SetAttributes(attribute.String("fault_remediation.status", "max_attempts_reached"))
 
