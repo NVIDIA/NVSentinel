@@ -252,11 +252,33 @@ func (c *ValidationClient) PrepareHandoff(ctx context.Context, n *corev1.Node, e
 		return nil, err
 	}
 
+	return c.ensureHandoffs(ctx, n, expected, pending, requests)
+}
+
+// RetryHandoff uses only staged requests. Never start or resume a session from a retry.
+func (c *ValidationClient) RetryHandoff(ctx context.Context, n *corev1.Node, pending []a.Handoff) (Cleanup, error) {
+	requests := make([]*unstructured.Unstructured, len(pending))
 	for i, e := range pending {
-		pending[i].RequestUID, err = c.ensureRequest(ctx, n, e, requests[i])
+		obj, err := c.renderHandoff(n, e.Tests, e.Session, "", "")
 		if err != nil {
 			return nil, err
 		}
+
+		requests[i] = obj
+	}
+
+	return c.ensureHandoffs(ctx, n, n.Annotations, pending, requests)
+}
+
+func (c *ValidationClient) ensureHandoffs(ctx context.Context, n *corev1.Node, expected map[string]string,
+	pending []a.Handoff, requests []*unstructured.Unstructured) (Cleanup, error) {
+	for i, e := range pending {
+		uid, err := c.ensureRequest(ctx, n, e, requests[i])
+		if err != nil {
+			return nil, err
+		}
+
+		pending[i].RequestUID = uid
 	}
 
 	return func(live *corev1.Node) error { return confirm(live, expected, pending) }, nil

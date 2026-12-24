@@ -193,6 +193,7 @@ type ProcessResult string
 
 const (
 	ProcessResultProcessed  ProcessResult = "processed"
+	ProcessResultDeferred   ProcessResult = "deferred"
 	ProcessResultSkipped    ProcessResult = "skipped"
 	ProcessResultSuperseded ProcessResult = "superseded"
 	ProcessResultInvalid    ProcessResult = "invalid"

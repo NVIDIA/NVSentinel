@@ -128,6 +128,9 @@ type Reconciler struct {
 	// cancelQueue holds the nodes whose quarantine was ended by hand and still has to be
 	// cancelled in the datastore and cleaned (cancel_retry.go).
 	cancelQueue workqueue.TypedRateLimitingInterface[string]
+	// Database mode only: retry staged native validation requests independently of the event stream.
+	handoffQueue workqueue.TypedRateLimitingInterface[handoffRetry]
+	handoffLocks sync.Map
 	// sessionEndLocks has one lock per node, because the worker of cancelQueue and the event
 	// path can both handle the same node.
 	sessionEndLocks sync.Map
@@ -172,7 +175,7 @@ func NewReconciler(
 		cb:                        circuitBreaker,
 		resetResumeTokenForCreate: client.ResetResumeTokenForCreate,
 		setColdStartCutoff:        client.SetColdStartCutoff,
-		cancelQueue:               newCancelQueue(),
+		cancelQueue:               newRetryQueue[string](),
 	}
 
 	return r
@@ -311,7 +314,8 @@ func (r *Reconciler) runDatabaseLoop(ctx context.Context, ds datastore.DataStore
 		ds.HealthEventStore(),
 	)
 
-	if err := r.eventWatcher.Start(ctx); err != nil {
+	resume := !startFreshFromBreaker && !resumeControlDecision.StartFresh
+	if err := r.watchWithHandoffRetries(ctx, eventWatcher, resume); err != nil {
 		return fmt.Errorf("event watcher failed: %w", err)
 	}
 
@@ -629,6 +633,11 @@ func (r *Reconciler) ProcessEvent(
 	}
 
 	slog.DebugContext(ctx, "Processing event", "checkName", event.HealthEvent.CheckName)
+
+	if r.handoffQueue != nil {
+		unlock := r.lockHandoff(event.HealthEvent.NodeName)
+		defer unlock()
+	}
 
 	isNodeQuarantined, err := r.handleEvent(ctx, event, ruleSetEvals, rulesetsConfig)
 
@@ -1996,7 +2005,7 @@ func (r *Reconciler) handleQuarantinedNode(
 			)
 		}
 
-		return isUncordoned, r.handoffError(annotations, err)
+		return isUncordoned, r.handoffError(ctx, event, annotations, err)
 	}
 
 	slog.InfoContext(ctx, "Node remains quarantined with failing checks",
@@ -2275,13 +2284,21 @@ func (r *Reconciler) removeEventFromAnnotation(
 	return updatedMap, err
 }
 
-func (r *Reconciler) handoffError(annotations map[string]string, err error) error {
+func (r *Reconciler) handoffError(ctx context.Context, event *protos.HealthEvent,
+	annotations map[string]string, err error) error {
 	if err == nil || !r.validationClient.UsesHandoff() ||
 		annotations[common.QuarantineValidationHealthEventAnnotationKey] == "" {
 		return err
 	}
 
 	if transientHandoffError(err) {
+		if r.handoffQueue != nil {
+			node, readErr := r.k8sClient.NodeInformer.GetNodeDirect(ctx, event.NodeName)
+			if readErr == nil && r.enqueueHandoff(node, event.GetId()) {
+				return errors.Join(eventwatcher.ErrHandoffQueued, errQuarantinedNodeNotUpdated, err)
+			}
+		}
+
 		return errors.Join(eventwatcher.ErrRetryHandoff, errQuarantinedNodeNotUpdated, err)
 	}
 
@@ -2300,6 +2317,17 @@ func (r *Reconciler) performUncordon(
 	ctx context.Context,
 	event *protos.HealthEvent,
 	annotations map[string]string,
+) (bool, error) {
+	return r.finishRecovery(ctx, event, annotations, func() (bool, validation.Cleanup, error) {
+		return r.createValidationRequestIfRequested(ctx, event, annotations)
+	})
+}
+
+func (r *Reconciler) finishRecovery(
+	ctx context.Context,
+	event *protos.HealthEvent,
+	annotations map[string]string,
+	prepare func() (bool, validation.Cleanup, error),
 ) (bool, error) {
 	ctx, span := tracing.StartSpan(ctx, "fault_quarantine.perform_uncordon")
 	defer span.End()
@@ -2334,7 +2362,7 @@ func (r *Reconciler) performUncordon(
 		return false, nil
 	}
 
-	validationRequestCreated, cleanup, err := r.createValidationRequestIfRequested(ctx, event, annotations)
+	validationRequestCreated, cleanup, err := prepare()
 	if errors.Is(err, validation.ErrHandoffNotDrained) {
 		slog.WarnContext(ctx, "Keeping quarantine until the validation session has a full drain", "node", event.NodeName)
 

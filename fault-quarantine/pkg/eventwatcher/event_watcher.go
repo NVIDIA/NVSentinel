@@ -63,6 +63,10 @@ func (e *recoveryOverlapLookupError) withholdCheckpoint() {}
 // durably transferred the hold. Waiting for LM is never a reason to replay.
 var ErrRetryHandoff = errors.New("retry validation handoff")
 
+// ErrHandoffQueued means the Node already carries the retry intent. Advance
+// the stream without recording either a quarantine status or a terminal skip.
+var ErrHandoffQueued = errors.New("validation handoff queued")
+
 type checkpointWithholdingError interface {
 	error
 	withholdCheckpoint()
@@ -143,6 +147,11 @@ func (w *EventWatcher) SetColdStartCallback(callback func(ctx context.Context) e
 }
 
 func (w *EventWatcher) Start(ctx context.Context) error {
+	return w.StartWithWorker(ctx, nil)
+}
+
+// StartWithWorker starts retries only after cold start has restored newer faults.
+func (w *EventWatcher) StartWithWorker(ctx context.Context, worker func(context.Context)) error {
 	slog.InfoContext(ctx, "Starting event watcher")
 
 	if w.changeStreamWatcher != nil {
@@ -155,10 +164,13 @@ func (w *EventWatcher) Start(ctx context.Context) error {
 		return nil
 	}
 
-	metricCtx, stopMetric := context.WithCancel(ctx)
-	defer stopMetric()
+	var workers sync.WaitGroup
+	defer workers.Wait()
 
-	go w.updateUnprocessedEventsMetric(metricCtx)
+	workerCtx, stopWorkers := context.WithCancel(ctx)
+	defer stopWorkers()
+
+	go w.updateUnprocessedEventsMetric(workerCtx)
 
 	if err := w.runColdStart(ctx); err != nil {
 		w.closeAfterColdStart(ctx)
@@ -174,6 +186,10 @@ func (w *EventWatcher) Start(ctx context.Context) error {
 
 	w.armRecoveredEventExpiry(time.Now())
 	go w.expireRecoveredEventIDs(ctx)
+
+	if worker != nil {
+		workers.Go(func() { worker(workerCtx) })
+	}
 
 	watchDoneCh := make(chan error, 1)
 
@@ -308,6 +324,10 @@ func (w *EventWatcher) processEvent(ctx context.Context, event client.Event) err
 		healthEventWithStatus.CreatedAt, recordUUID)
 
 	processed, err := w.processHealthEvent(ctx, &healthEventWithStatus, recordUUID, eventID)
+	if errors.Is(err, ErrHandoffQueued) {
+		return nil
+	}
+
 	if err != nil {
 		return err
 	}
@@ -458,6 +478,12 @@ func (w *EventWatcher) ProcessStoredEvent(
 
 	processed, err := w.processHealthEvent(
 		recoveryCtx, &healthEventWithStatus, recordUUID, recordUUID)
+	if errors.Is(err, ErrHandoffQueued) {
+		w.rememberRecoveredEvent(recordUUID)
+
+		return coldstart.ProcessResultDeferred, nil
+	}
+
 	if err != nil {
 		if !coldstart.IsPermanentError(err) {
 			return coldstart.ProcessResultFailed, fmt.Errorf("recovered event processing failed: %w", err)
@@ -649,7 +675,7 @@ func (w *EventWatcher) processHealthEvent(
 }
 
 func withholdTransientRecoveryStatus(ctx context.Context, err error) bool {
-	return errors.Is(err, ErrRetryHandoff) ||
+	return errors.Is(err, ErrRetryHandoff) || errors.Is(err, ErrHandoffQueued) ||
 		(coldstart.IsRecoveryContext(ctx) && err != nil && !coldstart.IsPermanentError(err))
 }
 
@@ -833,6 +859,13 @@ func (w *EventWatcher) updateUnprocessedEventsMetric(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// CompleteHandoff records the original recovery, not a new event or a stream checkpoint.
+func (w *EventWatcher) CompleteHandoff(ctx context.Context, recordUUID string) error {
+	status := model.UnQuarantined
+
+	return w.updateNodeQuarantineStatus(ctx, recordUUID, &status)
 }
 
 func (w *EventWatcher) updateNodeQuarantineStatus(
