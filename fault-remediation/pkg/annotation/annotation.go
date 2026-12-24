@@ -253,7 +253,7 @@ func (m *NodeAnnotationManager) removeStateAnnotation(ctx context.Context, node 
 // attempt counts bound to the ValidationRequests that hold the node at this point: fault-quarantine
 // also ends the session when it hands the node to post-remediation validation, and the node stays
 // out of service until validation releases it. resumeValidationAttempts decides at the next fault
-// whether the counts carry over. With no request in the session, the state is cleared as before.
+// whether the counts carry over. With no pending or registered request, the state is cleared.
 func (m *NodeAnnotationManager) KeepAttemptsForValidation(ctx context.Context, nodeName string) error {
 	err := retry.RetryOnConflict(conflictBackoff, func() error {
 		state, node, err := m.GetRemediationState(ctx, nodeName)
@@ -397,7 +397,7 @@ func (m *NodeAnnotationManager) PrepareRemediationAttempt(ctx context.Context,
 
 // resumeValidationAttempts moves the counts kept by KeepAttemptsForValidation back into the
 // session while validation still holds the node for the same hand-off: one of the requests
-// recorded at the hand-off is still in the node's validation session. Otherwise validation has
+// recorded at the hand-off is still pending or registered. Otherwise validation has
 // released the node, and the counts are dropped.
 func resumeValidationAttempts(state *RemediationStateAnnotation, node *corev1.Node) {
 	if len(state.ValidationAttempts) == 0 {
@@ -429,10 +429,7 @@ func resumeValidationAttempts(state *RemediationStateAnnotation, node *corev1.No
 func validationSessionRequests(node *corev1.Node) []string {
 	entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
 	if err != nil {
-		slog.Warn("Cannot read validation session; treating the node as released by validation",
-			"node", node.Name, "error", err)
-
-		return nil
+		slog.Warn("Cannot read validation session", "node", node.Name, "error", err)
 	}
 
 	var names []string
@@ -440,6 +437,19 @@ func validationSessionRequests(node *corev1.Node) []string {
 	for _, entry := range entries {
 		if entry.Name != "" {
 			names = append(names, entry.Name)
+		}
+	}
+
+	// Lifecycle-manager moves each pending request into the session in one Node update.
+	pending, err := annotationutil.ReadHandoffs(node.Annotations[annotationutil.HandoffKey])
+	if err != nil {
+		slog.Warn("Cannot read validation handoffs", "node", node.Name, "error", err)
+		return names
+	}
+
+	for _, entry := range pending.Entries {
+		if entry.NodeUID == node.UID && !slices.Contains(names, entry.RequestName) {
+			names = append(names, entry.RequestName)
 		}
 	}
 
