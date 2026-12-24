@@ -138,6 +138,30 @@ Labels use the configured `{labelPrefix}` (default `k8saas.nvidia.com/`):
 - `{labelPrefix}uncordon-reason` — Reason for uncordoning
 - `{labelPrefix}uncordon-timestamp` — Uncordon timestamp (format: 2006-01-02T15-04-05Z)
 
+### Validation Handoff
+
+With MongoDB or PostgreSQL and the built-in `ValidationRequest`, fault-quarantine records each pending request in the Node annotation `nvsentinel.nvidia.com/pending-validation-handoff`. The entry starts as `creating`. A new fault or partial recovery changes it to `suspended`. Remaining faults still block the default readiness check. Once all faults recover, fault-quarantine can resume the original request without changing its identity.
+
+The entry stores the recovery event ID, database timestamp and check identity in `recoveryPosition` until confirmation. This lets fault-quarantine compare later recoveries even after the original event expires. Without this field, fault-quarantine checks the original event in the database. If it cannot verify the event order, the node stays isolated.
+
+Fault-quarantine confirms the request and clears the recovered fault in one Node update. Lifecycle-manager checks the request identity before removing the confirmed entry. Confirmation does not mean the tests passed.
+
+If a confirmed request is missing, lifecycle-manager retains the scheduling restrictions and logs the node name, request name, and expected request UID. Check the request and the Node annotation before intervening. A replacement with the same name does not prove that the original request passed.
+
+Keep `{{ .SessionID }}` in the request name when customizing the template. A handoff uses a distinct session suffix so that retries reuse the same request without adopting a request that lacks a recovery ID. An upgrade interrupted during request creation can therefore cause an additional validation run.
+
+For this handoff, `spec.nodes` must contain only the recovering node (`{{ .NodeName }}`). Fault-quarantine rejects other targets before recording the handoff or creating the request.
+
+For custom templates, omit `spec.tests`, leave it empty, or render the tests from `.Tests`. Fault-quarantine fills in omitted or empty lists and rejects an explicit list that differs from the rule selection. A fixed list can match the original request but fail when another fault adds tests. Define each selected test in lifecycle-manager's `ValidationConfiguration`.
+
+Before confirming a handoff, fault-quarantine checks that the stored request explicitly lists the required tests, in any order. It cannot rely on lifecycle-manager's `defaultTests`. Missing, extra or different tests leave the quarantine in place for operator review. The validation webhook makes `spec.tests` immutable. Fault-quarantine neither replaces the request nor retries on configuration changes alone.
+
+Without an unconfirmed handoff, a missing full drain causes fault-quarantine to skip validation and proceed with normal unquarantine. If a new fault changes the contributing events or tests of an unconfirmed handoff, fault-quarantine checks the drain again. A full drain recorded for any contributing event in the session is sufficient. Otherwise the node stays isolated until a fresh matching recovery triggers another check. A drain status update alone does not retry the handoff.
+
+Manual uncordon or taint removal cancels unconfirmed handoffs for that quarantine. If a request already exists but was never registered, it stays `Pending` and does not run tests. Check the node's handoff and validation session before deleting a cancelled request. Confirmed handoffs and registered requests are not cancelled.
+
+If an earlier validation already succeeded and left the session, cancelling the next handoff does not make the earlier validation release other restrictions. Manual uncordon leaves taints in place, and manual taint removal leaves the cordon in place. Both preserve rule labels.
+
 ## Circuit Breaker
 
 Prevents fault-quarantine from quarantining too many nodes at the same time. This protects against cluster-wide cascading failures.

@@ -22,13 +22,16 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"text/template"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	"github.com/nvidia/nvsentinel/commons/pkg/annotation"
 	"github.com/nvidia/nvsentinel/commons/pkg/drain"
 	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/commons/pkg/templates"
@@ -49,6 +52,7 @@ const maxQuarantineValidationHealthEvents = 10
 type FullyDrained func(ctx context.Context, nodeName string, events []*protos.HealthEvent) (bool, error)
 
 type ValidationClient struct {
+	eventHandoff bool
 	k8sClient    *informer.FaultQuarantineClient
 	fullyDrained FullyDrained
 
@@ -76,7 +80,19 @@ func NewValidationClient(cfg config.TomlConfig, k8sClient *informer.FaultQuarant
 		partialDrainEnabled: cfg.Validation.PartialDrainEnabled,
 	}
 
-	return NewValidationClientWithDrainCheck(cfg, k8sClient, check.isSessionDrained)
+	c, err := NewValidationClientWithDrainCheck(cfg, k8sClient, check.isSessionDrained)
+	if c != nil && c.resourceGVR.Group == "nvsentinel.nvidia.com" && c.resourceGVR.Resource == "validationrequests" &&
+		!k8sClient.DryRunMode {
+		c.eventHandoff = true
+	}
+
+	// An older pod can still stage a handoff after validation is disabled.
+	// Retry metadata-only cleanup if the Node changed after the handoff check.
+	if k8sClient != nil && (c == nil || c.eventHandoff) {
+		k8sClient.VersionEachPatch()
+	}
+
+	return c, err
 }
 
 // datastoreDrainCheck is the drain check of database mode. It reads the drain history of the events from the
@@ -245,8 +261,10 @@ Resulting ValidationRequest:
 	  }
 	}
 */
-func (c *ValidationClient) FetchValidationTestsFromQuarantineSession(ctx context.Context, nodeName,
+func (c *ValidationClient) FetchValidationTestsFromQuarantineSession(ctx context.Context, node *corev1.Node,
 	quarantineValidationAnnotation string) ([]string, string, error) {
+	nodeName := node.Name
+
 	if len(quarantineValidationAnnotation) == 0 {
 		return nil, "", nil
 	}
@@ -282,7 +300,12 @@ func (c *ValidationClient) FetchValidationTestsFromQuarantineSession(ctx context
 		}
 	}
 
-	isDrained, err := c.fullyDrained(ctx, nodeName, events)
+	sort.Strings(tests)
+	sort.Strings(eventIDs)
+
+	session := sessionID(eventIDs)
+
+	isDrained, err := c.admitted(ctx, node, events, session, tests)
 	if err != nil {
 		return nil, "", err
 	}
@@ -293,10 +316,37 @@ func (c *ValidationClient) FetchValidationTestsFromQuarantineSession(ctx context
 		return nil, "", nil
 	}
 
-	sort.Strings(tests)
-	sort.Strings(eventIDs)
+	return tests, session, nil
+}
 
-	return tests, sessionID(eventIDs), nil
+// ErrHandoffNotDrained keeps an interrupted validation from falling through to normal uncordon.
+var ErrHandoffNotDrained = errors.New("no full drain for the changed validation session")
+
+func (c *ValidationClient) admitted(ctx context.Context, node *corev1.Node,
+	events []*protos.HealthEvent, session string, tests []string) (bool, error) {
+	if !c.UsesHandoff() {
+		return c.fullyDrained(ctx, node.Name, events)
+	}
+
+	h, err := annotation.ReadHandoffs(node.Annotations[annotation.HandoffKey])
+	if err != nil {
+		return false, err
+	}
+
+	// Only the original request may outlive its drain records.
+	pending := slices.DeleteFunc(h.Entries, func(e annotation.Handoff) bool { return e.State == annotation.Confirmed })
+	for _, e := range pending {
+		if e.NodeUID == node.UID && e.Session == session && slices.Equal(e.Tests, tests) {
+			return true, nil
+		}
+	}
+
+	drained, err := c.fullyDrained(ctx, node.Name, events)
+	if err == nil && !drained && len(pending) > 0 {
+		return false, ErrHandoffNotDrained
+	}
+
+	return drained, err
 }
 
 // drainFinishedStates are the node states that follow a completed drain.
@@ -378,6 +428,16 @@ func (c datastoreDrainCheck) nodeStateShowsDrainFinished(ctx context.Context, no
 
 func (c *ValidationClient) CreateValidationRequest(ctx context.Context, node *corev1.Node, tests []string, sessionID,
 	traceID, spanID string) error {
+	obj, err := c.renderRequest(node, tests, sessionID, traceID, spanID)
+	if err != nil {
+		return err
+	}
+
+	return c.k8sClient.CreateValidationRequestResource(ctx, c.resourceGVR, obj)
+}
+
+func (c *ValidationClient) renderRequest(node *corev1.Node, tests []string,
+	sessionID, traceID, spanID string) (*unstructured.Unstructured, error) {
 	data := templateData{
 		NodeName:  node.Name,
 		SessionID: sessionID,
@@ -388,12 +448,12 @@ func (c *ValidationClient) CreateValidationRequest(ctx context.Context, node *co
 
 	validationObject, _, err := templates.Render(c.resourceTemplate, data)
 	if err != nil {
-		return fmt.Errorf("failed to render ValidationRequest for node %s: %w", node.Name, err)
+		return nil, fmt.Errorf("failed to render ValidationRequest for node %s: %w", node.Name, err)
 	}
 
 	templates.SetNodeOwnerRef(validationObject, node)
 
-	return c.k8sClient.CreateValidationRequestResource(ctx, c.resourceGVR, validationObject)
+	return validationObject, nil
 }
 
 func (c *ValidationClient) getTestsForHealthEvent(ctx context.Context, event *protos.HealthEvent) []string {

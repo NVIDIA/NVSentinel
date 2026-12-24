@@ -1171,7 +1171,7 @@ func (r *FaultRemediationReconciler) attemptsSpent(ctx context.Context, p *nodeP
 	if !p.prepared {
 		p.prepared = true
 
-		state, err := r.annotationManager.PrepareRemediationAttempt(ctx, p.name)
+		state, err := r.annotationManager.PrepareRemediationAttempt(ctx, p.name, time.Time{})
 		if err != nil {
 			slog.WarnContext(ctx, "Failed to read remediation state before log collection; "+
 				"the attempt cap is still enforced after collection",

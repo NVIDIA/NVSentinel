@@ -112,6 +112,47 @@ func resolveSupersession(
 	return resolved, err
 }
 
+func TestRecoveryAfter(t *testing.T) {
+	now := time.Now()
+	previous := recoveryRecord(now, true, nil)
+	store := &latestEventStoreStub{events: []datastore.HealthEventWithStatus{previous}}
+	current, err := parseStoredRecord(previous)
+	require.NoError(t, err)
+	first := WithRecoveryPosition(t.Context(), store, current.HealthEvent, now, "event-id")
+	saved := RecoveryPosition(first, "event-id")
+	require.NotNil(t, saved)
+	require.Nil(t, RecoveryPosition(first, "different-id"))
+	check := func(at time.Time, id string, want bool) {
+		ctx := WithRecoveryPosition(t.Context(), store, current.HealthEvent, at, id)
+		later, err := RecoveryAfter(ctx, id, "event-id", nil)
+		require.NoError(t, err)
+		require.Equal(t, want, later)
+		calls := store.findCalls
+		later, err = RecoveryAfter(ctx, id, "event-id", saved)
+		require.NoError(t, err)
+		require.Equal(t, want, later)
+		require.Equal(t, calls, store.findCalls)
+	}
+	check(now.Add(-time.Second), "z", false)
+	check(now, "a", false)
+	check(now, "z", true)
+	check(now.Add(time.Second), "a", true)
+
+	store.events = nil
+	ctx := WithRecoveryPosition(t.Context(), store, current.HealthEvent, now, "z")
+	_, err = RecoveryAfter(ctx, "z", "event-id", nil)
+	require.ErrorContains(t, err, "cannot verify")
+	_, err = RecoveryAfter(ctx, "z", "different-id", saved)
+	require.ErrorContains(t, err, "cannot verify")
+	saved.CheckName = "different-check"
+	_, err = RecoveryAfter(ctx, "z", "event-id", saved)
+	require.ErrorContains(t, err, "cannot verify")
+	previous.RawEvent["healthevent"].(map[string]any)["nodeName"] = "node-b"
+	store.events = []datastore.HealthEventWithStatus{previous}
+	_, err = RecoveryAfter(ctx, "z", "event-id", nil)
+	require.ErrorContains(t, err, "cannot verify")
+}
+
 func TestSupersessionResolver_FullyClearedFailure_SkipsEvent(t *testing.T) {
 	base := time.Date(2026, 8, 28, 12, 0, 0, 0, time.UTC)
 	failure := recoveryRecord(base, false, []any{impactedEntity("0"), impactedEntity("1")})

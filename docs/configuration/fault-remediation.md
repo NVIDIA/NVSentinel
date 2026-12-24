@@ -308,12 +308,9 @@ Fault-remediation counts attempts, not retries:
 
 When a node reaches the cap, fault-remediation sets the state label of the node to `remediation-failed` and stops. It leaves the node for an operator. This stops the remediation loop of a node when remediation never fixes the underlying fault.
 
-With post-remediation validation, the quarantine ends when fault-quarantine gives the node to validation. But the node stays out of service until validation passes. At the hand-off, fault-remediation keeps the spent counts and binds them to the ValidationRequests in the validation session of the node. If NVSentinel finds a fault while one of those requests is still in the session, the count continues. The quarantine that this fault starts keeps that count, even if validation finishes later.
+With post-remediation validation, the quarantine ends when fault-quarantine gives the node to validation. But the node stays out of service until validation passes. Fault-remediation keeps the spent counts for requests in a pending hand-off or in the node's validation session. If a new fault starts a quarantine while one of those requests still holds the node, that quarantine keeps the count even if validation finishes later.
 
-When the quarantine ends with no request in the session, fault-remediation clears its state. Then the count for the next fault starts from zero. This occurs in these cases:
-
-- After a quarantine without validation.
-- After a hand-off that fault-remediation processes before lifecycle-manager registers the request.
+If the quarantine ends with no pending or registered request, fault-remediation clears its state. The count for the next fault starts from zero.
 
 After validation releases the node, the count for the next fault also starts from zero. Fault-remediation drops the kept counts when that fault occurs. Thus, the `latestFaultRemediationState` annotation stays on the node until then. A cancellation of the quarantine resets the count immediately.
 

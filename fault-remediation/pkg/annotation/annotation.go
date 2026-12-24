@@ -173,6 +173,10 @@ func (m *NodeAnnotationManager) RecordRemediationAttempt(ctx context.Context, no
 
 		// A missing key yields the zero struct, so this also covers the first attempt.
 		groupState := state.EquivalenceGroups[group]
+		if groupState.MaintenanceCR == "" {
+			groupState.CreatedAt = time.Now().UTC()
+		}
+
 		groupState.AttemptCount++
 		attemptCount = groupState.AttemptCount
 		state.EquivalenceGroups[group] = groupState
@@ -249,7 +253,7 @@ func (m *NodeAnnotationManager) removeStateAnnotation(ctx context.Context, node 
 // attempt counts bound to the ValidationRequests that hold the node at this point: fault-quarantine
 // also ends the session when it hands the node to post-remediation validation, and the node stays
 // out of service until validation releases it. resumeValidationAttempts decides at the next fault
-// whether the counts carry over. With no request in the session, the state is cleared as before.
+// whether the counts carry over. With no pending or registered request, the state is cleared.
 func (m *NodeAnnotationManager) KeepAttemptsForValidation(ctx context.Context, nodeName string) error {
 	err := retry.RetryOnConflict(conflictBackoff, func() error {
 		state, node, err := m.GetRemediationState(ctx, nodeName)
@@ -311,12 +315,44 @@ func (m *NodeAnnotationManager) KeepAttemptsForValidation(ctx context.Context, n
 	return nil
 }
 
+// A new quarantine can arrive before the previous release. Ladders always
+// end at the boundary. Validation can carry the budget, but the CR's time
+// must stay unchanged for the coverage check.
+func (state *RemediationStateAnnotation) releaseAttemptsBefore(startedAt time.Time, held bool) bool {
+	changed := len(state.Escalations) > 0
+	state.Escalations = nil
+
+	for name, group := range state.EquivalenceGroups {
+		if group.AttemptCount == 0 || group.CreatedAt.IsZero() || !group.CreatedAt.Before(startedAt) {
+			continue
+		}
+
+		switch {
+		case held:
+			// Even with a CR, check the hold against the Node's resourceVersion.
+			if group.MaintenanceCR == "" {
+				group.CreatedAt = startedAt
+				state.EquivalenceGroups[name] = group
+			}
+		case group.MaintenanceCR != "":
+			group.AttemptCount = 0
+			state.EquivalenceGroups[name] = group
+		default:
+			delete(state.EquivalenceGroups, name)
+		}
+
+		changed = true
+	}
+
+	return changed
+}
+
 // PrepareRemediationAttempt resolves the counts kept by KeepAttemptsForValidation before the cap is
 // checked, and returns the resulting state. The decision is persisted, so the Node's
 // resourceVersion rejects a decision made from a stale cache, and a quarantine that resumed the
 // counts stays capped when validation finishes later.
 func (m *NodeAnnotationManager) PrepareRemediationAttempt(ctx context.Context,
-	nodeName string) (*RemediationStateAnnotation, error) {
+	nodeName string, startedAt time.Time) (*RemediationStateAnnotation, error) {
 	var state *RemediationStateAnnotation
 
 	err := retry.RetryOnConflict(conflictBackoff, func() error {
@@ -326,8 +362,13 @@ func (m *NodeAnnotationManager) PrepareRemediationAttempt(ctx context.Context,
 		)
 
 		state, node, err = m.GetRemediationState(ctx, nodeName)
-		if err != nil || len(state.ValidationAttempts) == 0 {
+		if err != nil {
 			return err
+		}
+
+		changed := !startedAt.IsZero() && state.releaseAttemptsBefore(startedAt, len(validationSessionRequests(node)) > 0)
+		if !changed && len(state.ValidationAttempts) == 0 {
+			return nil
 		}
 
 		resumeValidationAttempts(state, node)
@@ -356,7 +397,7 @@ func (m *NodeAnnotationManager) PrepareRemediationAttempt(ctx context.Context,
 
 // resumeValidationAttempts moves the counts kept by KeepAttemptsForValidation back into the
 // session while validation still holds the node for the same hand-off: one of the requests
-// recorded at the hand-off is still in the node's validation session. Otherwise validation has
+// recorded at the hand-off is still pending or registered. Otherwise validation has
 // released the node, and the counts are dropped.
 func resumeValidationAttempts(state *RemediationStateAnnotation, node *corev1.Node) {
 	if len(state.ValidationAttempts) == 0 {
@@ -371,6 +412,10 @@ func resumeValidationAttempts(state *RemediationStateAnnotation, node *corev1.No
 	if held {
 		for group, count := range state.ValidationAttempts {
 			groupState := state.EquivalenceGroups[group]
+			if groupState.MaintenanceCR == "" {
+				groupState.CreatedAt = time.Now().UTC()
+			}
+
 			groupState.AttemptCount = max(groupState.AttemptCount, count)
 			state.EquivalenceGroups[group] = groupState
 		}
@@ -384,10 +429,7 @@ func resumeValidationAttempts(state *RemediationStateAnnotation, node *corev1.No
 func validationSessionRequests(node *corev1.Node) []string {
 	entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
 	if err != nil {
-		slog.Warn("Cannot read validation session; treating the node as released by validation",
-			"node", node.Name, "error", err)
-
-		return nil
+		slog.Warn("Cannot read validation session", "node", node.Name, "error", err)
 	}
 
 	var names []string
@@ -395,6 +437,19 @@ func validationSessionRequests(node *corev1.Node) []string {
 	for _, entry := range entries {
 		if entry.Name != "" {
 			names = append(names, entry.Name)
+		}
+	}
+
+	// Lifecycle-manager moves each pending request into the session in one Node update.
+	pending, err := annotationutil.ReadHandoffs(node.Annotations[annotationutil.HandoffKey])
+	if err != nil {
+		slog.Warn("Cannot read validation handoffs", "node", node.Name, "error", err)
+		return names
+	}
+
+	for _, entry := range pending.Entries {
+		if entry.NodeUID == node.UID && !slices.Contains(names, entry.RequestName) {
+			names = append(names, entry.RequestName)
 		}
 	}
 
@@ -415,7 +470,9 @@ func endGroupSessions(state *RemediationStateAnnotation, groups []string) {
 			continue
 		}
 
-		state.EquivalenceGroups[group] = EquivalenceGroupState{AttemptCount: groupState.AttemptCount}
+		state.EquivalenceGroups[group] = EquivalenceGroupState{
+			AttemptCount: groupState.AttemptCount, CreatedAt: groupState.CreatedAt,
+		}
 	}
 }
 

@@ -554,6 +554,23 @@ func (r *FaultRemediationReconciler) writeRemediatingLabel(ctx context.Context, 
 	return nil
 }
 
+// A retried handoff can publish UnQuarantined after the next quarantine.
+// Use the store's creation order, not the order of status updates.
+func newerQuarantine(ctx context.Context, store datastore.HealthEventStore, nodeName string) (bool, error) {
+	latest, err := store.FindLatestHealthEventByQuery(ctx, query.New().Build(query.And(
+		query.Eq("healthevent.nodename", nodeName),
+		query.In("healtheventstatus.nodequarantined", []any{
+			string(model.Quarantined), string(model.AlreadyQuarantined), string(model.UnQuarantined),
+		}),
+	)))
+	if err != nil {
+		return false, fmt.Errorf("check for a newer quarantine on %s: %w", nodeName, err)
+	}
+
+	return latest != nil && latest.HealthEventStatus.NodeQuarantined != nil &&
+		*latest.HealthEventStatus.NodeQuarantined != datastore.UnQuarantined, nil
+}
+
 // handleCancellationEvent handles node unquarantine and cancellation events by clearing
 // annotations and writing a completion marker so the event is excluded from cold start
 // queries on future restarts. stopped reports whether a rule set stopped the event.
@@ -568,6 +585,17 @@ func (r *FaultRemediationReconciler) handleCancellationEvent(
 ) (ctrl.Result, error) {
 	ctx, span := tracing.StartSpan(ctx, "fault_remediation.cancellation_event")
 	defer span.End()
+
+	if status == model.UnQuarantined {
+		newer, err := newerQuarantine(ctx, healthEventStore, nodeName)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+
+		if newer {
+			return r.markEventTerminalAndProcessed(ctx, healthEventStore, eventWithToken, watcherInstance, nodeName, !stopped)
+		}
+	}
 
 	slog.InfoContext(ctx, "Cancellation event received, clearing all remediation state",
 		"node", nodeName,
@@ -1279,10 +1307,10 @@ func (r *FaultRemediationReconciler) handleRemediationEvent(
 		return res, err
 	}
 
-	// The checks above do not read the event's action. Everything below reads the selected action, starting with
-	// the equivalence group.
-	groupConfig, res, err, done := r.groupConfigOrSkip(ctx, healthEventWithStatus, eventWithToken, watcherInstance,
-		healthEventStore, nodeName)
+	e := ladderEvent{doc: healthEventWithStatus, eventWithToken: eventWithToken,
+		watcher: watcherInstance, store: healthEventStore}
+
+	groupConfig, res, err, done := r.groupConfigOrSkip(ctx, &e)
 	if done {
 		return res, err
 	}
@@ -1313,7 +1341,7 @@ func (r *FaultRemediationReconciler) handleRemediationEvent(
 	}
 
 	result, err := r.runLogCollectorAndRemediate(ctx, healthEvent, healthEventWithStatus, eventWithToken,
-		watcherInstance, healthEventStore, groupConfig, nodeName)
+		watcherInstance, healthEventStore, groupConfig, e.prepared)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -1435,27 +1463,28 @@ func (r *FaultRemediationReconciler) groupConfigForEvent(ctx context.Context,
 // trySkipUnsupportedAction skips it.
 func (r *FaultRemediationReconciler) groupConfigOrSkip(
 	ctx context.Context,
-	healthEventWithStatus *events.HealthEventDoc,
-	eventWithToken datastore.EventWithToken,
-	watcherInstance datastore.ChangeStreamWatcher,
-	healthEventStore datastore.HealthEventStore,
-	nodeName string,
+	e *ladderEvent,
 ) (*common.EquivalenceGroupConfig, ctrl.Result, error, bool) {
-	if res, err, done := r.selectAction(ctx, ladderEvent{doc: healthEventWithStatus, eventWithToken: eventWithToken,
-		watcher: watcherInstance, store: healthEventStore}); done {
-		return nil, res, err, true
-	}
-
-	groupConfig, err := r.groupConfigForEvent(ctx, healthEventWithStatus)
+	prepared, err := r.prepareNewQuarantine(ctx, e.store, e.doc)
 	if err != nil {
-		res, err := r.handleGroupConfigError(ctx, err, healthEventWithStatus, eventWithToken, watcherInstance,
-			healthEventStore)
+		return nil, ctrl.Result{}, err, true
+	}
+
+	e.prepared = prepared
+
+	if res, err, done := r.selectAction(ctx, *e); done {
+		return nil, res, err, true
+	}
+
+	groupConfig, err := r.groupConfigForEvent(ctx, e.doc)
+	if err != nil {
+		res, err := r.handleGroupConfigError(ctx, err, e.doc, e.eventWithToken, e.watcher, e.store)
 
 		return nil, res, err, true
 	}
 
-	res, err, done := r.trySkipUnsupportedAction(ctx, healthEventWithStatus, groupConfig, eventWithToken,
-		watcherInstance, healthEventStore, nodeName)
+	res, err, done := r.trySkipUnsupportedAction(ctx, e.doc, groupConfig, e.eventWithToken,
+		e.watcher, e.store, e.doc.HealthEvent.GetNodeName())
 	if done {
 		tracing.SpanFromContext(ctx).SetAttributes(
 			attribute.String("fault_remediation.status", "skipped"),
@@ -1698,33 +1727,90 @@ func (r *FaultRemediationReconciler) tryStopAtMaxAttempts(
 	return res, err, true
 }
 
+func (r *FaultRemediationReconciler) prepareNewQuarantine(ctx context.Context, store datastore.HealthEventStore,
+	event *events.HealthEventDoc) (*annotation.RemediationStateAnnotation, error) {
+	cfg := r.Config.RemediationClient.GetConfig()
+	if (cfg.MaxRemediationAttempts <= 0 && !cfg.Escalation.Enabled) ||
+		event.HealthEventStatus.GetRemediationDecision().GetAction() != "" {
+		return nil, nil
+	}
+
+	start, err := remediationSessionStart(ctx, store, event)
+	if err != nil || start.IsZero() {
+		return nil, err
+	}
+
+	state, err := r.annotationManager.PrepareRemediationAttempt(ctx, event.HealthEvent.GetNodeName(), start)
+	if apierrors.IsNotFound(err) {
+		// The existing CR and escalation checks finalize deleted nodes.
+		return nil, nil
+	}
+
+	return state, err
+}
+
+// Prepare the node before recording the first action of a quarantine. That
+// persisted decision marks the boundary as handled, even after a restart or
+// when the opening fault needed no action. A stop is not an action.
+func remediationSessionStart(ctx context.Context, store datastore.HealthEventStore,
+	event *events.HealthEventDoc) (time.Time, error) {
+	status := event.HealthEventStatus.GetNodeQuarantined()
+	if event.CreatedAt.IsZero() || (status != string(model.Quarantined) && status != string(model.AlreadyQuarantined)) {
+		return time.Time{}, nil
+	}
+
+	latest, err := store.FindLatestHealthEventByQuery(ctx, query.New().Build(query.And(
+		query.Eq("healthevent.nodename", event.HealthEvent.NodeName),
+		query.Or(
+			query.In("healtheventstatus.nodequarantined", []any{string(model.Quarantined), string(model.UnQuarantined)}),
+			query.Gt("healtheventstatus.remediationdecision.action", ""),
+		),
+	)))
+	if err != nil {
+		return time.Time{}, fmt.Errorf("find quarantine start for event %s: %w", event.ID, err)
+	}
+
+	// Never reset a later quarantine for an old, delayed event.
+	if latest == nil || latest.CreatedAt.After(event.CreatedAt) || recordedAction(&latest.HealthEventStatus) != "" ||
+		latest.HealthEventStatus.NodeQuarantined == nil ||
+		*latest.HealthEventStatus.NodeQuarantined != datastore.Quarantined {
+		return time.Time{}, nil
+	}
+
+	return latest.CreatedAt, nil
+}
+
 // tryStopIfAlreadyCapped returns (result, err, true) when the equivalence group spent its attempt
 // budget before this event arrived. It reads the counter without recording an attempt, so the
 // caller can give up before launching a log collector: a capped event never reaches
 // performRemediation, so collecting logs for it only adds one Job per event for as long as the
 // fault keeps firing.
 //
-// A failed read falls through (false) rather than failing the event: tryStopAtMaxAttempts records
-// the attempt after log collection and enforces the cap on its own, so the worst case is the
-// collector run this check exists to avoid.
+// A fresh session uses the counts prepared before action selection, even when
+// the informer has not observed that write yet.
 func (r *FaultRemediationReconciler) tryStopIfAlreadyCapped(
 	ctx context.Context,
 	nodeName string,
 	effectiveEquivalenceGroup string,
 	maxAttempts int,
+	state *annotation.RemediationStateAnnotation,
 	eventWithToken datastore.EventWithToken,
 	watcherInstance datastore.ChangeStreamWatcher,
 	healthEventStore datastore.HealthEventStore,
 ) (ctrl.Result, error, bool) {
-	state, err := r.annotationManager.PrepareRemediationAttempt(ctx, nodeName)
-	if err != nil {
-		slog.WarnContext(ctx, "Failed to read remediation state before log collection; "+
-			"the attempt cap is still enforced after collection",
-			"node", nodeName,
-			"group", effectiveEquivalenceGroup,
-			"error", err)
+	if state == nil {
+		var err error
 
-		return ctrl.Result{}, nil, false
+		state, err = r.annotationManager.PrepareRemediationAttempt(ctx, nodeName, time.Time{})
+		if err != nil {
+			slog.WarnContext(ctx, "Failed to read remediation state before log collection; "+
+				"the attempt cap is still enforced after collection",
+				"node", nodeName,
+				"group", effectiveEquivalenceGroup,
+				"error", err)
+
+			return ctrl.Result{}, nil, false
+		}
 	}
 
 	attemptCount := state.EquivalenceGroups[effectiveEquivalenceGroup].AttemptCount
@@ -2043,9 +2129,10 @@ func (r *FaultRemediationReconciler) runLogCollectorAndRemediate(
 	watcherInstance datastore.ChangeStreamWatcher,
 	healthEventStore datastore.HealthEventStore,
 	groupConfig *common.EquivalenceGroupConfig,
-	nodeName string,
+	prepared *annotation.RemediationStateAnnotation,
 ) (ctrl.Result, error) {
 	span := tracing.SpanFromContext(ctx)
+	nodeName := healthEvent.GetNodeName()
 
 	// Give up before log collection when the group is already capped; see tryStopIfAlreadyCapped. The cap does not
 	// count a tier past the first of an escalation ladder.
@@ -2056,7 +2143,7 @@ func (r *FaultRemediationReconciler) runLogCollectorAndRemediate(
 
 	if maxAttempts > 0 {
 		result, err, done := r.tryStopIfAlreadyCapped(ctx, nodeName, groupConfig.EffectiveEquivalenceGroup,
-			maxAttempts, eventWithToken, watcherInstance, healthEventStore)
+			maxAttempts, prepared, eventWithToken, watcherInstance, healthEventStore)
 		if done {
 			span.SetAttributes(attribute.String("fault_remediation.status", "max_attempts_reached"))
 

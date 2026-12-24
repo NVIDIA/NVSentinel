@@ -17,6 +17,7 @@ package reconciler
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"testing"
 	"time"
 
@@ -300,6 +301,187 @@ func TestMaxAttempts_UnquarantineWithoutValidationClearsState(t *testing.T) {
 	assert.NotEqual(t, crName1, crName2)
 }
 
+func TestMaxAttempts_DelayedRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		validation string
+		faultFirst bool
+		noAction   bool
+	}{
+		{name: "released"},
+		{name: "held", validation: "validating"},
+		{name: "fault-first", faultFirst: true},
+		{name: "held-fault-first", validation: "validating", faultFirst: true},
+		{name: "no-action-opener", noAction: true},
+		{name: "held-no-action-opener", validation: "validating", noAction: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			node := "delayed-budget-" + tc.name
+			r, _, store := newCappedReconciler(t, 1)
+			prepareQuarantinedNode(ctx, t, r, node)
+			cleanupValidationBudgetNode(t, node)
+
+			// The first repair spent its attempt even though it never created a CR.
+			_, err := r.annotationManager.RecordRemediationAttempt(ctx, node, "restart")
+			require.NoError(t, err)
+			released := time.Now().UTC()
+			setValidationState(ctx, t, node, tc.validation, statemanager.NVSentinelStateLabelKey)
+			applyQuarantineLabels(ctx, t, r, node)
+
+			// The store already has the new quarantine. Delivery order can vary.
+			next := time.Now().UTC()
+			store.FindLatestHealthEventByQueryFn = func(context.Context,
+				datastore.QueryBuilder) (*datastore.HealthEventWithStatus, error) {
+				status := datastore.Quarantined
+				return &datastore.HealthEventWithStatus{CreatedAt: next,
+					HealthEventStatus: datastore.HealthEventStatus{NodeQuarantined: &status}}, nil
+			}
+
+			recovery := createUnquarantineEvent(node)
+			recovery["fullDocument"].(map[string]any)["createdAt"] = released.Format(time.RFC3339Nano)
+			faultAt := next
+			if tc.noAction {
+				opener := createQuarantineEventCreatedAt("no-action", node, protos.RecommendedAction_NONE, next)
+				_, err = r.reconcileEvent(ctx, &datastore.EventWithToken{Event: opener})
+				require.NoError(t, err)
+				require.Empty(t, currentCR(ctx, t, r, node))
+				faultAt = time.Now().UTC()
+			}
+
+			fault := createQuarantineEventCreatedAt("next-fault", node, protos.RecommendedAction_RESTART_BM, faultAt)
+			if tc.noAction {
+				doc := fault["fullDocument"].(map[string]any)
+				doc["healtheventstatus"].(map[string]any)["nodequarantined"] = datastore.AlreadyQuarantined
+			}
+
+			first, second := recovery, fault
+			if tc.faultFirst {
+				first, second = fault, recovery
+			}
+
+			for _, event := range []datastore.Event{first, second} {
+				_, err = r.reconcileEvent(ctx, &datastore.EventWithToken{Event: event})
+				require.NoError(t, err)
+			}
+
+			if tc.validation != "" {
+				require.Empty(t, currentCR(ctx, t, r, node))
+				require.Equal(t, string(statemanager.RemediationFailedLabelValue), nodeStateLabel(ctx, t, node))
+			} else {
+				require.NotEmpty(t, currentCR(ctx, t, r, node), "a new quarantine must have its first attempt")
+				state, _, err := r.annotationManager.GetRemediationState(ctx, node)
+				require.NoError(t, err)
+				require.Equal(t, 1, state.EquivalenceGroups["restart"].AttemptCount)
+			}
+		})
+	}
+}
+
+// trackQuarantine returns the stored opener and keeps its decision across reconciles.
+func (m *MockHealthEventStore) trackQuarantine(start time.Time) *datastore.HealthEventWithStatus {
+	status := datastore.Quarantined
+	latest := &datastore.HealthEventWithStatus{CreatedAt: start,
+		HealthEventStatus: datastore.HealthEventStatus{NodeQuarantined: &status}}
+	m.FindLatestHealthEventByQueryFn = func(context.Context,
+		datastore.QueryBuilder) (*datastore.HealthEventWithStatus, error) {
+		return latest, nil
+	}
+	m.UpdateHealthEventStatusFn = func(_ context.Context, _ string, s datastore.HealthEventStatus) error {
+		if s.RemediationDecision != nil {
+			latest.HealthEventStatus.RemediationDecision = s.RemediationDecision
+		}
+		return nil
+	}
+	return latest
+}
+
+func TestMaxAttempts_ValidationCarriesCRCountOnce(t *testing.T) {
+	ctx := t.Context()
+	node := "validation-cr-budget"
+	r, _, store := newCappedReconciler(t, 1)
+	prepareQuarantinedNode(ctx, t, r, node)
+	cleanupValidationBudgetNode(t, node)
+	require.NoError(t, reconcileQuarantineEvent(ctx, t, r, node, "original"))
+	cr := currentCR(ctx, t, r, node)
+	require.NotEmpty(t, cr)
+	setValidationState(ctx, t, node, "validating", statemanager.NVSentinelStateLabelKey)
+	applyQuarantineLabels(ctx, t, r, node)
+	before, _, err := r.annotationManager.GetRemediationState(ctx, node)
+	require.NoError(t, err)
+
+	// An independent repair starts while validation carries the restart count.
+	cfg := r.Config.RemediationClient.GetConfig()
+	cfg.RemediationActions = maps.Clone(cfg.RemediationActions)
+	other := cfg.RemediationActions["RESTART_VM"]
+	other.EquivalenceGroup = "other"
+	cfg.RemediationActions["RESTART_VM"] = other
+	start := time.Now().UTC()
+	latest := store.trackQuarantine(start)
+	event := createQuarantineEventCreatedAt("carried", node, protos.RecommendedAction_RESTART_VM, start)
+	_, err = r.reconcileEvent(ctx, &datastore.EventWithToken{Event: event})
+	require.NoError(t, err)
+	syncRemediationState(ctx, t, r, node)
+	require.NotEmpty(t, recordedAction(&latest.HealthEventStatus))
+	require.Equal(t, cr, currentCR(ctx, t, r, node))
+	setValidationState(ctx, t, node, "")
+	updateRebootNodeStatus(ctx, t, cr, "Succeeded")
+
+	// A fresh reconciler only has the persisted decision and the Node.
+	r, _, _ = newCappedReconciler(t, 1)
+	r.healthEventStore = store
+	next := createQuarantineEventCreatedAt("later", node, protos.RecommendedAction_RESTART_BM, time.Now())
+	doc := next["fullDocument"].(map[string]any)
+	doc["healtheventstatus"].(map[string]any)["nodequarantined"] = datastore.AlreadyQuarantined
+	_, err = r.reconcileEvent(ctx, &datastore.EventWithToken{Event: next})
+	require.NoError(t, err)
+	syncRemediationState(ctx, t, r, node)
+	after, _, err := r.annotationManager.GetRemediationState(ctx, node)
+	require.NoError(t, err)
+	require.Equal(t, 1, after.EquivalenceGroups["restart"].AttemptCount)
+	require.Equal(t, 1, after.EquivalenceGroups["other"].AttemptCount)
+	require.Empty(t, after.EquivalenceGroups["restart"].MaintenanceCR)
+	require.Equal(t, before.EquivalenceGroups["restart"].CreatedAt, after.EquivalenceGroups["restart"].CreatedAt)
+	require.Equal(t, string(statemanager.RemediationFailedLabelValue), nodeStateLabel(ctx, t, node))
+}
+
+func TestMaxAttempts_AdditionalFaultDoesNotRenewBudget(t *testing.T) {
+	ctx := t.Context()
+	node := "additional-fault-budget"
+	r, cr := prepareValidationRepair(t, node, 1)
+	at := time.Now().UTC()
+	fault := createQuarantineEventCreatedAt("additional-fault", node, protos.RecommendedAction_RESTART_BM, at)
+	doc := fault["fullDocument"].(map[string]any)
+	doc["healtheventstatus"].(map[string]any)["nodequarantined"] = datastore.AlreadyQuarantined
+
+	store := r.healthEventStore.(*MockHealthEventStore)
+	store.FindLatestHealthEventByQueryFn = func(_ context.Context,
+		q datastore.QueryBuilder) (*datastore.HealthEventWithStatus, error) {
+		filter := q.ToMongo()
+		require.Equal(t, node, filter["healthevent.nodename"])
+		require.Equal(t, []any{
+			map[string]any{"healtheventstatus.nodequarantined": map[string]any{"$in": []any{
+				string(datastore.Quarantined), string(datastore.UnQuarantined),
+			}}},
+			map[string]any{"healtheventstatus.remediationdecision.action": map[string]any{"$gt": ""}},
+		}, filter["$or"])
+		sql, args := q.ToSQL()
+		require.Contains(t, sql, "->'remediationdecision'->>'action' >")
+		require.Equal(t, []any{node, string(datastore.Quarantined), string(datastore.UnQuarantined), ""}, args)
+		return nil, context.DeadlineExceeded
+	}
+	event := &datastore.EventWithToken{Event: fault}
+	_, err := r.reconcileEvent(ctx, event)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	// If history has expired, the retry must still respect the spent budget.
+	store.FindLatestHealthEventByQueryFn = nil
+	_, err = r.reconcileEvent(ctx, event)
+	require.NoError(t, err)
+	require.Empty(t, currentCR(ctx, t, r, node), "no CR can replace %s after the cap", cr)
+	require.Equal(t, string(statemanager.RemediationFailedLabelValue), nodeStateLabel(ctx, t, node))
+}
+
 // TestMaxAttempts_IndependentValidationAfterReleaseStartsFreshBudget covers a node that validation
 // released before a later, unrelated request started validating it. The later request holds the
 // node, but it does not carry the budget of the repair that was already released.
@@ -364,7 +546,7 @@ func TestMaxAttempts_StaleCacheDoesNotRejectFaultAfterRelease(t *testing.T) {
 		Event:       createQuarantineEvent(nodeName+"-fault-2", nodeName, protos.RecommendedAction_RESTART_BM),
 		ResumeToken: []byte(nodeName + "-fault-2"),
 	}
-	_, err, done := r.tryStopIfAlreadyCapped(ctx, nodeName, "restart", 1, event, r.Watcher, r.healthEventStore)
+	_, err, done := r.tryStopIfAlreadyCapped(ctx, nodeName, "restart", 1, nil, event, r.Watcher, r.healthEventStore)
 	require.NoError(t, err)
 	assert.False(t, done, "validation already released the node")
 	assert.NotEqual(t, string(statemanager.RemediationFailedLabelValue), nodeStateLabel(ctx, t, nodeName))

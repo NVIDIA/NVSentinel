@@ -19,8 +19,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
+	"net"
 	"regexp"
 	"strings"
 	"sync"
@@ -28,7 +30,6 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -127,6 +128,9 @@ type Reconciler struct {
 	// cancelQueue holds the nodes whose quarantine was ended by hand and still has to be
 	// cancelled in the datastore and cleaned (cancel_retry.go).
 	cancelQueue workqueue.TypedRateLimitingInterface[string]
+	// Database mode only: retry staged native validation requests independently of the event stream.
+	handoffQueue workqueue.TypedRateLimitingInterface[handoffRetry]
+	handoffLocks sync.Map
 	// sessionEndLocks has one lock per node, because the worker of cancelQueue and the event
 	// path can both handle the same node.
 	sessionEndLocks sync.Map
@@ -146,6 +150,7 @@ var (
 
 	// Sentinel errors for better error handling
 	errNoQuarantineAnnotation = fmt.Errorf("no quarantine annotation")
+	errUnconfirmedHandoff     = errors.New("unconfirmed validation handoff")
 	// errQuarantinedNodeNotUpdated marks an event on an already-quarantined node whose node update did not happen.
 	errQuarantinedNodeNotUpdated = errors.New("quarantined node was not updated")
 
@@ -170,7 +175,7 @@ func NewReconciler(
 		cb:                        circuitBreaker,
 		resetResumeTokenForCreate: client.ResetResumeTokenForCreate,
 		setColdStartCutoff:        client.SetColdStartCutoff,
-		cancelQueue:               newCancelQueue(),
+		cancelQueue:               newRetryQueue[string](),
 	}
 
 	return r
@@ -309,7 +314,7 @@ func (r *Reconciler) runDatabaseLoop(ctx context.Context, ds datastore.DataStore
 		ds.HealthEventStore(),
 	)
 
-	if err := r.eventWatcher.Start(ctx); err != nil {
+	if err := r.watchWithHandoffRetries(ctx, eventWatcher); err != nil {
 		return fmt.Errorf("event watcher failed: %w", err)
 	}
 
@@ -628,6 +633,11 @@ func (r *Reconciler) ProcessEvent(
 
 	slog.DebugContext(ctx, "Processing event", "checkName", event.HealthEvent.CheckName)
 
+	if r.handoffQueue != nil {
+		unlock := r.lockHandoff(event.HealthEvent.NodeName)
+		defer unlock()
+	}
+
 	isNodeQuarantined, err := r.handleEvent(ctx, event, ruleSetEvals, rulesetsConfig)
 
 	if isNodeQuarantined == nil {
@@ -895,6 +905,10 @@ func (r *Reconciler) handleAlreadyQuarantinedNode(
 
 	// Event will modify FQ annotations, proceed with quarantine handling
 	stayQuarantined, processingErr := r.handleQuarantinedNode(ctx, event, ruleSetEvals, rulesetsConfig)
+	if errors.Is(processingErr, validation.ErrObsoleteRecovery) {
+		// Complete the replay without changing the new quarantine or publishing a recovery.
+		return nil, eligibilityErr
+	}
 
 	// As when the first quarantine fails, write no status, so that cold start replays the event and applies it
 	// again. A replay is safe: the event is skipped where it is already tracked or its actions already applied.
@@ -1597,8 +1611,8 @@ func (r *Reconciler) handleUnhealthyEventOnQuarantinedNode(
 
 	added := healthEventsAnnotationMap.AddOrUpdateEventFiltered(event, recoveryEffectFilter(ctx))
 
-	if added {
-		slog.InfoContext(ctx, "Added entity failures for check on node",
+	if added || r.validationClient.UsesHandoff() {
+		slog.DebugContext(ctx, "Checking entity failures for node",
 			"checkName", event.CheckName, "node", event.NodeName, "totalTrackedEntities", healthEventsAnnotationMap.Count())
 
 		if err := r.addEventToAnnotation(ctx, event); err != nil {
@@ -1960,6 +1974,10 @@ func (r *Reconciler) handleQuarantinedNode(
 	}
 
 	updatedHealthEventsMap, err := r.removeEventFromAnnotation(ctx, event)
+	if errors.Is(err, validation.ErrObsoleteRecovery) {
+		return true, err
+	}
+
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to update health events annotation after recovery", "error", err)
 		tracing.RecordError(span, err)
@@ -1986,7 +2004,7 @@ func (r *Reconciler) handleQuarantinedNode(
 			)
 		}
 
-		return isUncordoned, err
+		return isUncordoned, r.handoffError(ctx, event, annotations, err)
 	}
 
 	slog.InfoContext(ctx, "Node remains quarantined with failing checks",
@@ -2058,6 +2076,20 @@ func (r *Reconciler) getHealthEventsFromAnnotation(
 	return &healthEventsMap, annotations, nil
 }
 
+// decodeQuarantine also accepts the legacy single-event format.
+func decodeQuarantine(raw string, events *healthEventsAnnotation.HealthEventsAnnotationMap) error {
+	if err := json.Unmarshal([]byte(raw), events); err != nil {
+		var single protos.HealthEvent
+		if err2 := json.Unmarshal([]byte(raw), &single); err2 != nil {
+			return fmt.Errorf("failed to parse existing annotation (tried both formats): %w", err)
+		}
+
+		events.AddOrUpdateEvent(&single)
+	}
+
+	return nil
+}
+
 // addEventToAnnotation adds or updates a health event in the node's quarantine annotation
 func (r *Reconciler) addEventToAnnotation(
 	ctx context.Context,
@@ -2087,17 +2119,18 @@ func (r *Reconciler) addEventToNodeAnnotation(
 		delete(node.Annotations, common.QuarantineHealthEventDryRunAnnotationKey)
 	}
 
+	if r.validationClient.UsesHandoff() {
+		if err := validation.Suspend(node); err != nil {
+			return err
+		}
+	}
+
 	healthEventsMap := healthEventsAnnotation.NewHealthEventsAnnotationMap()
 	existingAnnotation := node.Annotations[common.QuarantineHealthEventAnnotationKey]
 
 	if existingAnnotation != "" {
-		if err := json.Unmarshal([]byte(existingAnnotation), healthEventsMap); err != nil {
-			var singleEvent protos.HealthEvent
-			if err2 := json.Unmarshal([]byte(existingAnnotation), &singleEvent); err2 == nil {
-				healthEventsMap.AddOrUpdateEvent(&singleEvent)
-			} else {
-				return fmt.Errorf("failed to parse existing annotation (tried both formats): %w", err)
-			}
+		if err := decodeQuarantine(existingAnnotation, healthEventsMap); err != nil {
+			return err
 		}
 	}
 
@@ -2182,27 +2215,20 @@ func (r *Reconciler) removeEventFromAnnotation(
 	updatedMap := healthEventsAnnotation.NewHealthEventsAnnotationMap()
 
 	updateFn := func(node *corev1.Node) error {
-		if node.Annotations == nil {
-			updatedMap = healthEventsAnnotation.NewHealthEventsAnnotationMap()
-
-			return nil
-		}
-
-		existingAnnotation, exists := node.Annotations[common.QuarantineHealthEventAnnotationKey]
-		if !exists || existingAnnotation == "" {
+		existingAnnotation := node.Annotations[common.QuarantineHealthEventAnnotationKey]
+		if existingAnnotation == "" {
 			updatedMap = healthEventsAnnotation.NewHealthEventsAnnotationMap()
 
 			return nil
 		}
 
 		healthEventsMap := healthEventsAnnotation.NewHealthEventsAnnotationMap()
-		if err := json.Unmarshal([]byte(existingAnnotation), healthEventsMap); err != nil {
-			var singleEvent protos.HealthEvent
-			if err2 := json.Unmarshal([]byte(existingAnnotation), &singleEvent); err2 == nil {
-				healthEventsMap.AddOrUpdateEvent(&singleEvent)
-			} else {
-				return fmt.Errorf("failed to parse existing annotation (tried both formats): %w", err)
-			}
+		if err := decodeQuarantine(existingAnnotation, healthEventsMap); err != nil {
+			return err
+		}
+
+		if err := r.validationClient.CheckRecovery(node, event.GetId()); err != nil {
+			return err
 		}
 
 		removed := healthEventsMap.RemoveEventFiltered(event, recoveryEffectFilter(ctx))
@@ -2222,7 +2248,7 @@ func (r *Reconciler) removeEventFromAnnotation(
 			// the event off while the node remains cordoned or tainted.
 			updatedMap = healthEventsMap
 
-			return nil
+			return r.validationClient.TrackRecovery(ctx, node, event.GetId(), "")
 		}
 
 		annotationBytes, err := json.Marshal(healthEventsMap)
@@ -2230,7 +2256,12 @@ func (r *Reconciler) removeEventFromAnnotation(
 			return fmt.Errorf("failed to marshal health events after removal: %w", err)
 		}
 
-		node.Annotations[common.QuarantineHealthEventAnnotationKey] = string(annotationBytes)
+		remaining := string(annotationBytes)
+		if err := r.validationClient.TrackRecovery(ctx, node, event.GetId(), remaining); err != nil {
+			return err
+		}
+
+		node.Annotations[common.QuarantineHealthEventAnnotationKey] = remaining
 
 		slog.DebugContext(ctx, "Removed entities for node",
 			"node", event.NodeName, "remainingEntityLevelEvents", healthEventsMap.Count())
@@ -2241,7 +2272,7 @@ func (r *Reconciler) removeEventFromAnnotation(
 	}
 
 	err := r.k8sClient.UpdateNode(ctx, event.NodeName, updateFn)
-	if err != nil {
+	if err != nil && !errors.Is(err, validation.ErrObsoleteRecovery) {
 		tracing.RecordError(span, err)
 		span.SetAttributes(
 			attribute.String("fault_quarantine.error.type", "update_node_error"),
@@ -2252,10 +2283,50 @@ func (r *Reconciler) removeEventFromAnnotation(
 	return updatedMap, err
 }
 
+func (r *Reconciler) handoffError(ctx context.Context, event *protos.HealthEvent,
+	annotations map[string]string, err error) error {
+	if err == nil || !r.validationClient.UsesHandoff() ||
+		annotations[common.QuarantineValidationHealthEventAnnotationKey] == "" {
+		return err
+	}
+
+	if transientHandoffError(err) {
+		if r.handoffQueue != nil {
+			node, readErr := r.k8sClient.NodeInformer.GetNodeDirect(ctx, event.NodeName)
+			if readErr == nil && r.enqueueHandoff(node, event.GetId()) {
+				return errors.Join(eventwatcher.ErrHandoffQueued, errQuarantinedNodeNotUpdated, err)
+			}
+		}
+
+		return errors.Join(eventwatcher.ErrRetryHandoff, errQuarantinedNodeNotUpdated, err)
+	}
+
+	return err
+}
+
+func transientHandoffError(err error) bool {
+	var networkError net.Error
+
+	return apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) || apierrors.IsServiceUnavailable(err) ||
+		apierrors.IsInternalError(err) || apierrors.IsTooManyRequests(err) || apierrors.IsConflict(err) ||
+		errors.As(err, &networkError) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
 func (r *Reconciler) performUncordon(
 	ctx context.Context,
 	event *protos.HealthEvent,
 	annotations map[string]string,
+) (bool, error) {
+	return r.finishRecovery(ctx, event, annotations, func() (bool, validation.Cleanup, error) {
+		return r.createValidationRequestIfRequested(ctx, event, annotations)
+	})
+}
+
+func (r *Reconciler) finishRecovery(
+	ctx context.Context,
+	event *protos.HealthEvent,
+	annotations map[string]string,
+	prepare func() (bool, validation.Cleanup, error),
 ) (bool, error) {
 	ctx, span := tracing.StartSpan(ctx, "fault_quarantine.perform_uncordon")
 	defer span.End()
@@ -2282,7 +2353,7 @@ func (r *Reconciler) performUncordon(
 	annotationsToBeRemoved = appendIfPresent(annotations, annotationsToBeRemoved,
 		common.QuarantineHealthEventAnnotationKey, common.QuarantineHealthEventDryRunAnnotationKey)
 
-	if len(taintsToBeRemoved) == 0 && len(ruleLabelsToRemove) == 0 && !isUnCordon && len(annotationsToBeRemoved) == 0 {
+	if !isUnCordon && len(taintsToBeRemoved)+len(ruleLabelsToRemove)+len(annotationsToBeRemoved) == 0 {
 		span.SetAttributes(attribute.String("fault_quarantine.event.processing_status", EventProcessingStatusSkipped),
 			attribute.String("fault_quarantine.skip.reason", "No quarantine taints or annotations present to remove"),
 		)
@@ -2290,11 +2361,30 @@ func (r *Reconciler) performUncordon(
 		return false, nil
 	}
 
-	annotationsToBeRemoved, taintsToBeRemoved, isUnCordon, validationRequestCreated, err :=
-		r.triggerValidationOnUnquarantine(ctx, span, event, annotations, annotationsToBeRemoved, taintsToBeRemoved,
-			isUnCordon)
+	validationRequestCreated, cleanup, err := prepare()
+	if errors.Is(err, validation.ErrHandoffNotDrained) {
+		slog.WarnContext(ctx, "Keeping quarantine until the validation session has a full drain", "node", event.NodeName)
+
+		return true, nil
+	}
+
 	if err != nil {
+		metrics.ProcessingErrors.WithLabelValues("create_validation_request_error").Inc()
+		tracing.RecordError(span, err)
+
 		return true, err
+	}
+
+	annotationsToBeRemoved = appendIfPresent(annotations, annotationsToBeRemoved,
+		common.QuarantineValidationHealthEventAnnotationKey)
+
+	if validationRequestCreated {
+		taintsToBeRemoved = nil
+		isUnCordon = false
+
+		span.SetAttributes(attribute.Bool("fault_quarantine.validation_request.created", true))
+	} else {
+		cleanup = r.checkUnconfirmedHandoffs
 	}
 
 	if !r.breakerActive() {
@@ -2312,7 +2402,15 @@ func (r *Reconciler) performUncordon(
 		annotationsToBeRemoved,
 		labelsToRemove,
 		labelsMap,
+		cleanup,
 	); err != nil {
+		if errors.Is(err, errUnconfirmedHandoff) {
+			slog.WarnContext(ctx, "Keeping quarantine for an unfinished validation handoff",
+				"node", event.NodeName, "error", err)
+
+			return true, nil
+		}
+
 		slog.ErrorContext(ctx, "Failed to untaint and uncordon node", "node", event.NodeName, "error", err)
 		countProcessingError(err, "untaint_and_uncordon_error")
 		tracing.RecordError(span, err)
@@ -2336,6 +2434,27 @@ func (r *Reconciler) performUncordon(
 	return false, nil
 }
 
+// A restart can disable validation after a request was sent but before its
+// creation was confirmed. Do not remove the quarantine that protects the retry.
+func (r *Reconciler) checkUnconfirmedHandoffs(node *corev1.Node) error {
+	if r.nodeStore != nil {
+		return nil // NodeHealth does not use the database handoff.
+	}
+
+	h, err := annotationutil.ReadHandoffs(node.Annotations[annotationutil.HandoffKey])
+	if err != nil {
+		return fmt.Errorf("%w: %w", errUnconfirmedHandoff, err)
+	}
+
+	for _, entry := range h.Entries {
+		if entry.State != annotationutil.Confirmed {
+			return fmt.Errorf("%w: request %q is %s", errUnconfirmedHandoff, entry.RequestName, entry.State)
+		}
+	}
+
+	return nil
+}
+
 func (r *Reconciler) buildUncordonLabelsToRemove(ruleLabelsToRemove []config.Label,
 	validationRequestCreated bool) []string {
 	labelsToRemove := []string{statemanager.NVSentinelStateLabelKey}
@@ -2350,83 +2469,38 @@ func (r *Reconciler) buildUncordonLabelsToRemove(ruleLabelsToRemove []config.Lab
 	return labelsToRemove
 }
 
-// triggerValidationOnUnquarantine will create a ValidationRequest if the node has a quarantineValidationHealthEvent
-// annotation present when it is being unquarantined. Note that we also require that the node was fully drained
-// as part of its quarantine session so it's possible that ValidationRequest creation is skipped even if the
-// annotation present. If a ValidationRequest is created, we will skip removing the cordon, skip removing the
-// taints fault-quarantine applied, skip removing the cordon-by labels, and skip adding the uncordon-by labels.
-// lifecycle-manager removes the cordon and the taints listed in schedulingGate.taints when validation succeeds.
-//
-// If a ValidationRequest creation fails, the node will not be uncordoned or untainted and all fault-quarantine labels
-// and annotations will be preserved.
-func (r *Reconciler) triggerValidationOnUnquarantine(ctx context.Context, span trace.Span, event *protos.HealthEvent,
-	annotations map[string]string, annotationsToBeRemoved []string, taintsToBeRemoved []config.Taint,
-	isUnCordon bool) ([]string, []config.Taint, bool, bool, error) {
-	if _, exists := annotations[common.QuarantineValidationHealthEventAnnotationKey]; !exists {
-		return annotationsToBeRemoved, taintsToBeRemoved, isUnCordon, false, nil
-	}
-
-	validationRequestCreated, err := r.createValidationRequestIfRequested(ctx, event, annotations)
-	if err != nil {
-		slog.ErrorContext(ctx, "Failed to create ValidationRequest for node, keeping node quarantined",
-			"node", event.NodeName, "error", err)
-		metrics.ProcessingErrors.WithLabelValues("create_validation_request_error").Inc()
-		tracing.RecordError(span, err)
-		span.SetAttributes(
-			attribute.String("fault_quarantine.error.type", "create_validation_request_error"),
-			attribute.String("fault_quarantine.error.message", err.Error()),
-		)
-
-		return annotationsToBeRemoved, taintsToBeRemoved, isUnCordon, false, err
-	}
-
-	annotationsToBeRemoved = append(annotationsToBeRemoved, common.QuarantineValidationHealthEventAnnotationKey)
-
-	if validationRequestCreated {
-		taintsToBeRemoved = nil
-		isUnCordon = false
-
-		span.SetAttributes(attribute.Bool("fault_quarantine.validation_request.created", true))
-	}
-
-	return annotationsToBeRemoved, taintsToBeRemoved, isUnCordon, validationRequestCreated, nil
-}
-
 func (r *Reconciler) createValidationRequestIfRequested(ctx context.Context, event *protos.HealthEvent,
-	annotations map[string]string) (created bool, err error) {
-	// This check is present if a stale validationHealthEvent annotation exists on a node before the feature was
-	// disabled (validation.enabled is false or validation.ruleSets is empty)
-	if r.validationClient == nil {
-		return false, nil
+	annotations map[string]string) (bool, validation.Cleanup, error) {
+	sources := annotations[common.QuarantineValidationHealthEventAnnotationKey]
+	if r.validationClient == nil || sources == "" {
+		return false, nil, nil
 	}
 
-	nodeName := event.NodeName
-
-	tests, sessionID, err := r.validationClient.FetchValidationTestsFromQuarantineSession(
-		ctx, nodeName, annotations[common.QuarantineValidationHealthEventAnnotationKey])
+	node, err := r.getNode(ctx, event.NodeName)
 	if err != nil {
-		return false, fmt.Errorf("failed to aggregate validation session for node %s: %w", nodeName, err)
+		return false, nil, err
+	}
+
+	tests, session, err := r.validationClient.FetchValidationTestsFromQuarantineSession(ctx, node, sources)
+	if err != nil {
+		return false, nil, fmt.Errorf("aggregate validation session: %w", err)
 	}
 
 	if len(tests) == 0 {
-		return false, nil
-	}
-
-	node, err := r.k8sClient.NodeInformer.GetNode(nodeName)
-	if err != nil {
-		return false, fmt.Errorf("failed to get node %s: %w", nodeName, err)
+		return false, nil, nil
 	}
 
 	traceID := tracing.TraceIDFromMetadata(event.GetMetadata())
-	spanID := tracing.SpanIDFromSpan(tracing.SpanFromContext(ctx))
 
-	if err := r.validationClient.CreateValidationRequest(ctx, node, tests, sessionID, traceID, spanID); err != nil {
-		return false, err
+	spanID := tracing.SpanIDFromSpan(tracing.SpanFromContext(ctx))
+	if r.validationClient.UsesHandoff() {
+		cleanup, err := r.validationClient.PrepareHandoff(ctx, node, annotations, tests, session,
+			event.GetId(), traceID, spanID)
+
+		return true, cleanup, err
 	}
 
-	slog.InfoContext(ctx, "Created ValidationRequest", "node", nodeName, "tests", tests)
-
-	return true, nil
+	return true, nil, r.validationClient.CreateValidationRequest(ctx, node, tests, session, traceID, spanID)
 }
 
 // prepareUncordonParams prepares parameters for uncordoning a node
