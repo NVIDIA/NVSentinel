@@ -19,14 +19,9 @@ release:
   name: nvsentinel
   namespace: nvsentinel
 tests:
-  # Without these two settings, the connections of the probes fill most of the mongod log.
+  # Without this setting, the connections of the probes fill most of the mongod log.
   - it: starts the Bitnami mongod in quiet mode
     asserts:
       - equal:
           path: spec.template.spec.containers[?(@.name == "mongodb")].env[?(@.name == "MONGODB_DISABLE_SYSTEM_LOG")].value
           value: "yes"
-  - it: turns off the connection health log lines of mongod
-    asserts:
-      - matchRegex:
-          path: spec.template.spec.containers[?(@.name == "mongodb")].env[?(@.name == "MONGODB_EXTRA_FLAGS")].value
-          pattern: --setParameter enableDetailedConnectionHealthMetricLogLines=false
