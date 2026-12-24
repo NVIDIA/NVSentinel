@@ -1015,10 +1015,9 @@ fault-remediation:
   nodeSelector: {}
   affinity: {}
   # Tolerations of the fault-remediation Deployment. global.systemNodeTolerations
-  # takes precedence when it is not empty. Empty, the pod tolerates no taint and gets
-  # the API server's default 300 s not-ready/unreachable tolerations. The log-collector
-  # Job uses logCollector.tolerations, and this value only when that one is unset and
-  # this one is not empty.
+  # takes precedence when it is not empty. Empty, the pod tolerates no taint and gets the
+  # API server's default 300 s not-ready/unreachable tolerations. The log-collector
+  # Job has its own value, logCollector.tolerations.
   tolerations: []
   podAnnotations: {}
 
@@ -1171,11 +1170,9 @@ fault-remediation:
       pullPolicy: IfNotPresent
     
     # Tolerations of the log-collector Job. The Job runs on the faulty node,
-    # which can carry any taint. Unset, the Job uses the top-level tolerations
-    # when they are not empty, and otherwise tolerates every taint. An empty
-    # list renders no tolerations.
-    # tolerations:
-    #   - operator: "Exists"
+    # which can carry any taint, so it tolerates every taint by default.
+    tolerations:
+      - operator: "Exists"
 
     # HTTP endpoint where logs will be uploaded
     # Should be the incluster-file-server or external storage

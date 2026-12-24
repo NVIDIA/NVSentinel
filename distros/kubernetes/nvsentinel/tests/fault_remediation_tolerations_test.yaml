@@ -14,10 +14,7 @@
 
 # The fault-remediation Deployment and the log-collector Job have separate tolerations: the
 # Deployment is a cluster-wide controller that should stay off tainted nodes, while the Job
-# runs on the faulty node and has to tolerate its taints. The Job falls back to the top-level
-# tolerations when logCollector.tolerations is unset and they are not empty, which keeps a Job
-# toleration set before logCollector.tolerations existed, and the old tolerate-all default
-# that an upgrade with --reuse-values carries.
+# runs on the faulty node and has to tolerate its taints.
 suite: fault-remediation tolerations
 release:
   name: nvsentinel
@@ -97,31 +94,29 @@ tests:
           path: data["log-collector-job.yaml"]
           pattern: '(?m)^\s+tolerations:\n\s+- effect: NoExecute\n\s+key: example.com/quarantined\n\s+operator: Exists\n\s+containers:'
 
-  - it: falls back to the component tolerations for the log-collector Job when logCollector.tolerations is unset
+  - it: keeps the Deployment tolerations out of the log-collector Job
     template: charts/fault-remediation/templates/configmap.yaml
     set:
       fault-remediation.logCollector.enabled: true
       fault-remediation.tolerations:
         - key: example.com/system
           operator: Exists
-    asserts:
-      - matchRegex:
-          path: data["log-collector-job.yaml"]
-          pattern: '(?m)^\s+tolerations:\n\s+- key: example.com/system\n\s+operator: Exists\n\s+containers:'
-
-  - it: prefers logCollector.tolerations over the component tolerations for the log-collector Job
-    template: charts/fault-remediation/templates/configmap.yaml
-    set:
-      fault-remediation.logCollector.enabled: true
-      fault-remediation.tolerations:
-        - key: example.com/system
-          operator: Exists
-      fault-remediation.logCollector.tolerations:
-        - operator: Exists
     asserts:
       - notMatchRegex:
           path: data["log-collector-job.yaml"]
           pattern: 'example.com/system'
+      - matchRegex:
+          path: data["log-collector-job.yaml"]
+          pattern: '(?m)^\s+tolerations:\n\s+- operator: Exists\n\s+containers:'
+
+  # Clearing the Deployment's tolerations must not clear the Job's, which it did when both
+  # read the same value.
+  - it: keeps the log-collector Job tolerating every taint when the component tolerations are empty
+    template: charts/fault-remediation/templates/configmap.yaml
+    set:
+      fault-remediation.logCollector.enabled: true
+      fault-remediation.tolerations: []
+    asserts:
       - matchRegex:
           path: data["log-collector-job.yaml"]
           pattern: '(?m)^\s+tolerations:\n\s+- operator: Exists\n\s+containers:'
@@ -147,9 +142,6 @@ tests:
     set:
       fault-remediation.logCollector.enabled: true
       fault-remediation.logCollector.tolerations: []
-      fault-remediation.tolerations:
-        - key: example.com/system
-          operator: Exists
     asserts:
       - notMatchRegex:
           path: data["log-collector-job.yaml"]
