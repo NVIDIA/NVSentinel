@@ -22,7 +22,6 @@ import (
 	"cel.dev/cel-go/common/operators"
 	"cel.dev/cel-go/common/types"
 
-	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/store-client/pkg/query"
 )
 
@@ -33,14 +32,14 @@ type bound struct {
 }
 
 // node is a compiled part of a filter.
-type node func(trigger *protos.HealthEvent) bound
+type node func(trigger *input) bound
 
 func constant(v bool) node {
-	return func(*protos.HealthEvent) bound { return bound{value: v} }
+	return func(*input) bound { return bound{value: v} }
 }
 
-func leaf(make func(trigger *protos.HealthEvent) query.Condition) node {
-	return func(trigger *protos.HealthEvent) bound {
+func leaf(make func(trigger *input) query.Condition) node {
+	return func(trigger *input) bound {
 		if c := make(trigger); c != nil {
 			return bound{cond: c}
 		}
@@ -51,7 +50,7 @@ func leaf(make func(trigger *protos.HealthEvent) query.Condition) node {
 
 // and folds constants: a false part makes the whole false, and a true part drops out.
 func and(parts []node) node {
-	return func(trigger *protos.HealthEvent) bound {
+	return func(trigger *input) bound {
 		var conds []query.Condition
 
 		for _, part := range parts {
@@ -73,7 +72,7 @@ func and(parts []node) node {
 
 // or folds constants: a true part makes the whole true, and a false part drops out.
 func or(parts []node) node {
-	return func(trigger *protos.HealthEvent) bound {
+	return func(trigger *input) bound {
 		var conds []query.Condition
 
 		for _, part := range parts {
@@ -105,7 +104,7 @@ func combine(conds []query.Condition, empty bool, join func(...query.Condition) 
 }
 
 func not(inner node) node {
-	return func(trigger *protos.HealthEvent) bound {
+	return func(trigger *input) bound {
 		b := inner(trigger)
 		if b.cond == nil {
 			return bound{value: !b.value}
@@ -146,7 +145,7 @@ type operand struct {
 	kind      valueKind
 	isLiteral bool // the value is a literal, not a read of event
 	nullable  bool // a read of event that can be null: event.errorCode[0] and event.entity(T)
-	value     func(trigger *protos.HealthEvent) any
+	value     func(trigger *input) any
 	text      string // the source, for errors
 }
 
@@ -155,7 +154,7 @@ func (o operand) stored() bool {
 }
 
 func literal(v any, kind valueKind, text string) operand {
-	return operand{kind: kind, text: text, isLiteral: true, value: func(*protos.HealthEvent) any { return v }}
+	return operand{kind: kind, text: text, isLiteral: true, value: func(*input) any { return v }}
 }
 
 // condition compiles a boolean expression.
@@ -207,7 +206,7 @@ func (c *compiler) boolField(e ast.Expr) (node, error) {
 	}
 
 	if !o.stored() && o.kind == valBool {
-		return func(trigger *protos.HealthEvent) bound { return bound{value: o.value(trigger) == true} }, nil
+		return func(trigger *input) bound { return bound{value: o.value(trigger) == true} }, nil
 	}
 
 	return nil, unsupported("%s is not a condition", describe(e))
@@ -302,7 +301,7 @@ func (c *compiler) compare(l, r operand) (node, error) {
 		return nil, err
 	}
 
-	return leaf(func(trigger *protos.HealthEvent) query.Condition {
+	return leaf(func(trigger *input) query.Condition {
 		v := r.value(trigger)
 		if v == nil {
 			return nil // a null equals nothing
@@ -317,7 +316,7 @@ func nullCompare(f *storedField) (node, error) {
 		return nil, unsupported("e.%s compared with null; it is never null", f.cel)
 	}
 
-	return leaf(func(*protos.HealthEvent) query.Condition { return nullCondition{field: f} }), nil
+	return leaf(func(*input) query.Condition { return nullCondition{field: f} }), nil
 }
 
 // in compiles l in r.
@@ -344,7 +343,7 @@ func constantIn(l, r operand) (node, error) {
 		return nil, unsupported("%s in %s; the left side must be a string", l.text, r.text)
 	}
 
-	return func(trigger *protos.HealthEvent) bound {
+	return func(trigger *input) bound {
 		v, ok := l.value(trigger).(string)
 		list, _ := r.value(trigger).([]string)
 
@@ -358,7 +357,7 @@ func inStoredList(l, r operand) (node, error) {
 		return nil, unsupported("%s in %s; the left side must be a string constant", l.text, r.text)
 	}
 
-	return leaf(func(trigger *protos.HealthEvent) query.Condition {
+	return leaf(func(trigger *input) query.Condition {
 		v, ok := l.value(trigger).(string)
 		if !ok {
 			return nil
@@ -378,7 +377,7 @@ func inList(f *storedField, r operand) (node, error) {
 		return nil, unsupported("e.%s in a list", f.cel)
 	}
 
-	return leaf(func(trigger *protos.HealthEvent) query.Condition {
+	return leaf(func(trigger *input) query.Condition {
 		list, _ := r.value(trigger).([]string)
 		if len(list) == 0 {
 			return nil
@@ -404,7 +403,7 @@ func (c *compiler) intersects(l, r operand) (node, error) {
 			l.text, r.text)
 	}
 
-	return leaf(func(trigger *protos.HealthEvent) query.Condition {
+	return leaf(func(trigger *input) query.Condition {
 		list, _ := r.value(trigger).([]string)
 		if len(list) == 0 {
 			return nil
@@ -430,14 +429,14 @@ func constantCompare(l, r operand) (node, error) {
 			return nil, unsupported("%s compared with null; it is never null", l.text)
 		}
 
-		return func(trigger *protos.HealthEvent) bound { return bound{value: l.value(trigger) == nil} }, nil
+		return func(trigger *input) bound { return bound{value: l.value(trigger) == nil} }, nil
 	}
 
 	if err := checkConstants(l, r); err != nil {
 		return nil, err
 	}
 
-	return func(trigger *protos.HealthEvent) bound {
+	return func(trigger *input) bound {
 		lv, rv := l.value(trigger), r.value(trigger)
 
 		return bound{value: lv != nil && rv != nil && reflect.DeepEqual(lv, rv)}

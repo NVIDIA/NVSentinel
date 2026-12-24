@@ -358,7 +358,9 @@ In Kubernetes mode, the DaemonSet adds the workqueue `nodeHealth`, for example `
 | `recovery_events_published_total` | Counter | `rule_name`, `node_name` | Total number of recovery health events that the platform connector accepted, including republishes that wait for storage |
 | `rule_matched_total` | Counter | `rule_name`, `node_name` | Total number of times a rule matched for a node |
 | `rule_matched_entity_total` | Counter | `rule_name`, `node_name`, `entity_type`, `entity_value` | Total number of times a rule matched, labeled by the entity that it selected on. The analyzer records it when ruleMatchedEntityMetricEnabled is set |
-| `health_event_analyzer_rule_skipped_total` | Counter | `rule_name` | Total number of rule evaluations skipped because the when expression of the rule was false |
+| `health_event_analyzer_rule_skipped_total` | Counter | `rule_name` | Total number of rule evaluations skipped because the when expression of the rule, or the gate of its match, was false |
+| `health_event_analyzer_rule_match_errors_total` | Counter | `rule_name` | Total number of times the match of a portable rule, or its gate, failed to evaluate. The rule did not match |
+| `health_event_analyzer_rule_query_duration_seconds` | Histogram | `rule_name`, `datastore` | Histogram of the durations of the history queries of portable rules |
 | `health_event_analyzer_rule_when_errors_total` | Counter | `rule_name` | Total number of times the when expression of a rule failed to evaluate. The analyzer evaluated the rule anyway |
 | `mongo_query_execution_duration_seconds` | Histogram | `rule_name` | Histogram of the execution durations of MongoDB pipelines |
 | `health_event_analyzer_event_handling_duration_seconds` | Histogram | - | Histogram of event handling durations |

@@ -17,7 +17,6 @@ package config_test
 import (
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 
@@ -28,6 +27,7 @@ import (
 	datamodels "github.com/nvidia/nvsentinel/data-models/pkg/model"
 	protos "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/health-events-analyzer/pkg/config"
+	"github.com/nvidia/nvsentinel/health-events-analyzer/pkg/config/configtest"
 	"github.com/nvidia/nvsentinel/health-events-analyzer/pkg/parser"
 )
 
@@ -54,44 +54,7 @@ func findRepoRoot(t *testing.T) string {
 func loadRulesFromValuesYAML(t *testing.T, path string) *config.TomlConfig {
 	t.Helper()
 
-	data, err := os.ReadFile(path)
-	require.NoError(t, err, "failed to read %s", path)
-
-	content := string(data)
-	const configMarker = "config: |"
-	idx := strings.Index(content, configMarker)
-	require.NotEqual(t, -1, idx, "config: | not found in %s", path)
-
-	tomlSection := content[idx+len(configMarker):]
-
-	// If this is a multisection values file (like values-tilt.yaml), truncate at the
-	// next top-level unindented key.
-	var tomlLines []string
-	for _, line := range strings.Split(tomlSection, "\n") {
-		if len(line) > 0 && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") && !strings.HasPrefix(line, "#") {
-			break
-		}
-
-		tomlLines = append(tomlLines, line)
-	}
-	tomlSection = strings.Join(tomlLines, "\n")
-
-	// Replace Helm template expressions like {{ .Values.foo }} with true so TOML parses cleanly.
-	templateRegex := regexp.MustCompile(`\{\{[^}]*\}\}`)
-	cleanTOML := templateRegex.ReplaceAllString(tomlSection, "true")
-
-	tmpFile, err := os.CreateTemp("", "rules-*.toml")
-	require.NoError(t, err)
-	defer os.Remove(tmpFile.Name())
-
-	_, err = tmpFile.WriteString(cleanTOML)
-	require.NoError(t, err)
-	require.NoError(t, tmpFile.Close())
-
-	cfg, err := config.LoadTomlConfig(tmpFile.Name())
-	require.NoError(t, err, "failed to load TOML config from %s", path)
-
-	return cfg
+	return configtest.LoadValuesRules(t, path, "config")
 }
 
 func configSources(repoRoot string) []struct {

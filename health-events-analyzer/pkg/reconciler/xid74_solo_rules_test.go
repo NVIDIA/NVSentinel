@@ -18,9 +18,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -30,6 +28,7 @@ import (
 	datamodels "github.com/nvidia/nvsentinel/data-models/pkg/model"
 	protos "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/health-events-analyzer/pkg/config"
+	"github.com/nvidia/nvsentinel/health-events-analyzer/pkg/config/configtest"
 	"github.com/nvidia/nvsentinel/store-client/pkg/client"
 	storeconfig "github.com/nvidia/nvsentinel/store-client/pkg/config"
 )
@@ -272,35 +271,14 @@ func shippedRuleSources(t *testing.T) []ruleSource {
 func loadShippedRules(t *testing.T, path string) map[string]config.HealthEventsAnalyzerRule {
 	t.Helper()
 
-	data, err := os.ReadFile(path)
-	require.NoError(t, err)
+	return loadShippedRulesBlock(t, path, "config")
+}
 
-	const configMarker = "config: |"
+// loadShippedRulesBlock is loadShippedRules for the block key, such as portableConfig.
+func loadShippedRulesBlock(t *testing.T, path, key string) map[string]config.HealthEventsAnalyzerRule {
+	t.Helper()
 
-	content := string(data)
-	idx := strings.Index(content, configMarker)
-	require.NotEqual(t, -1, idx, "config: | not found in %s", path)
-
-	var tomlLines []string
-
-	// values-tilt.yaml holds other sections after the config block, so stop at the next
-	// unindented key.
-	for _, line := range strings.Split(content[idx+len(configMarker):], "\n") {
-		if line != "" && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") &&
-			!strings.HasPrefix(line, "#") {
-			break
-		}
-
-		tomlLines = append(tomlLines, line)
-	}
-
-	toml := regexp.MustCompile(`\{\{[^}]*\}\}`).ReplaceAllString(strings.Join(tomlLines, "\n"), "true")
-
-	tomlPath := filepath.Join(t.TempDir(), "rules.toml")
-	require.NoError(t, os.WriteFile(tomlPath, []byte(toml), 0o600))
-
-	cfg, err := config.LoadTomlConfig(tomlPath)
-	require.NoError(t, err)
+	cfg := configtest.LoadValuesRules(t, path, key)
 
 	rules := make(map[string]config.HealthEventsAnalyzerRule, len(cfg.Rules))
 	for _, rule := range cfg.Rules {
