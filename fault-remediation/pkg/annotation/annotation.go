@@ -315,10 +315,12 @@ func (m *NodeAnnotationManager) KeepAttemptsForValidation(ctx context.Context, n
 	return nil
 }
 
-// A new quarantine can arrive before the previous release. Retire only older
-// counts, not the CR references. Validation carries the budget into this session.
+// A new quarantine can arrive before the previous release. Ladders always
+// end at the boundary. Validation can carry the budget, but the CR's time
+// must stay unchanged for the coverage check.
 func (state *RemediationStateAnnotation) releaseAttemptsBefore(startedAt time.Time, held bool) bool {
-	changed := false
+	changed := len(state.Escalations) > 0
+	state.Escalations = nil
 
 	for name, group := range state.EquivalenceGroups {
 		if group.AttemptCount == 0 || group.CreatedAt.IsZero() || !group.CreatedAt.Before(startedAt) {
@@ -326,11 +328,12 @@ func (state *RemediationStateAnnotation) releaseAttemptsBefore(startedAt time.Ti
 		}
 
 		switch {
-		case held && group.MaintenanceCR != "":
-			continue
 		case held:
-			group.CreatedAt = startedAt
-			state.EquivalenceGroups[name] = group
+			// Even with a CR, check the hold against the Node's resourceVersion.
+			if group.MaintenanceCR == "" {
+				group.CreatedAt = startedAt
+				state.EquivalenceGroups[name] = group
+			}
 		case group.MaintenanceCR != "":
 			group.AttemptCount = 0
 			state.EquivalenceGroups[name] = group

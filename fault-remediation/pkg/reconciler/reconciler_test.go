@@ -3598,13 +3598,26 @@ func TestDeletedNodeRemediationEventMarkedTerminal(t *testing.T) {
 }
 
 func TestMaxAttempts_NewQuarantineRetriesFailedPreparation(t *testing.T) {
+	start := time.Now()
+	store := &MockHealthEventStore{}
+	stored := store.trackQuarantine(start)
+	client := &MockK8sClient{configOverride: &config.TomlConfig{MaxRemediationAttempts: 1}}
 	r := FaultRemediationReconciler{
+		Config:            ReconcilerConfig{RemediationClient: client},
 		annotationManager: &MockNodeAnnotationManager{getRemediationStateErr: context.DeadlineExceeded},
 	}
-	_, err, stop := r.tryStopIfAlreadyCapped(t.Context(), "node", "restart", 1, time.Now(),
-		datastore.EventWithToken{}, nil, nil)
+	event := &events.HealthEventDoc{HealthEvent: &protos.HealthEvent{NodeName: "node"},
+		HealthEventStatus: &protos.HealthEventStatus{NodeQuarantined: string(datastore.Quarantined)}, CreatedAt: start}
+	_, _, err, stop := r.groupConfigOrSkip(t.Context(), &ladderEvent{doc: event, store: store})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.True(t, stop, "do not charge an attempt against the old session")
+	require.Nil(t, stored.HealthEventStatus.RemediationDecision)
+
+	// A delayed event must not prepare the newer quarantine.
+	event.CreatedAt = start.Add(-time.Minute)
+	state, err := r.prepareNewQuarantine(t.Context(), store, event)
+	require.NoError(t, err)
+	require.Nil(t, state)
 }
 
 func TestDeletedNodeCancellationEventMarkedTerminal(t *testing.T) {

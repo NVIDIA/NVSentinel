@@ -225,6 +225,44 @@ func restartAction(ctx context.Context, t *testing.T, r *FaultRemediationReconci
 	return state.EquivalenceGroups["restart"].ActionName
 }
 
+func TestEscalation_DelayedReleaseStartsFreshLadder(t *testing.T) {
+	ctx := t.Context()
+	r := newEscalationReconciler(t, true, 0)
+	node := "ladder-delayed-release"
+	prepareLadderNode(ctx, t, r, node)
+	ladder := []string{"RESTART_VM", "CONTACT_SUPPORT"}
+	reconcileFaultEvent(ctx, t, r, node, "first", ladder, time.Now(), false)
+	first, ok := escalationState(ctx, t, r, node)
+	require.True(t, ok)
+	setTierCRStatus(ctx, t, r, first.Request(), "Failed")
+	reconcileFaultEvent(ctx, t, r, node, "again", ladder, time.Now(), false)
+	ended, _ := escalationState(ctx, t, r, node)
+	require.True(t, ended.Ended)
+
+	recovery := createUnquarantineEvent(node)
+	recovery["fullDocument"].(map[string]any)["createdAt"] = time.Now().UTC().Format(time.RFC3339Nano)
+	start := time.Now().UTC()
+	r.healthEventStore.(*MockHealthEventStore).trackQuarantine(start)
+	_, err := r.reconcileEvent(ctx, &datastore.EventWithToken{Event: recovery})
+	require.NoError(t, err)
+	reconcileFaultEvent(ctx, t, r, node, "next", ladder, start, false)
+	current, ok := escalationState(ctx, t, r, node)
+	require.True(t, ok)
+	require.Equal(t, 1, current.Tier)
+	require.NotEmpty(t, current.Request())
+	require.NotEqual(t, first.Request(), current.Request())
+
+	// A replay of the old release must not reset the new ladder.
+	_, err = r.reconcileEvent(ctx, &datastore.EventWithToken{Event: recovery})
+	require.NoError(t, err)
+	setTierCRStatus(ctx, t, r, current.Request(), "Failed")
+	reconcileFaultEvent(ctx, t, r, node, "repeat", ladder, time.Now(), false)
+	last, ok := escalationState(ctx, t, r, node)
+	require.True(t, ok)
+	require.Equal(t, 2, last.Tier)
+	require.True(t, last.Ended)
+}
+
 func TestEscalation_FailedTier_StartsNextTierThenEndsLadder(t *testing.T) {
 	ctx, cancel := context.WithTimeout(testContext, 60*time.Second)
 	defer cancel()
