@@ -42,6 +42,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/ringbuffer"
 )
@@ -836,6 +837,521 @@ func TestAggregateEventMessages_MovedGPU(t *testing.T) {
 			assert.Equal(t, tc.expected, k8sConnector.aggregateEventMessages(slices.Clone(tc.messages), events))
 		})
 	}
+}
+
+// TestAggregateEventMessages_HealthyEventNamesEveryEntity: a healthy event
+// clears a message when it names every entity of the message, as in
+// fault-quarantine and Kubernetes mode (#2779, ADR-085).
+func TestAggregateEventMessages_HealthyEventNamesEveryEntity(t *testing.T) {
+	const (
+		xid13Fault = "ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A Graphics engine exception Recommended Action=NONE"
+		// An XID 13 fault whose GPC, TPC and SM are detail entities (detailEntities metadata).
+		xid13Detail = "ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC=0 TPC=1 SM=0 Graphics engine exception Recommended Action=NONE"
+		// The same fault without detailEntities, or written before the detail entities had their own form.
+		xid13Plain = "ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC:0 TPC:1 SM:0 Graphics engine exception Recommended Action=NONE"
+		gpu0Fault  = "ErrorCode:DCGM_FR_POWER_UN GPU:0 Recommended Action=CONTACT_SUPPORT"
+		fullFault  = "ErrorCode:DCGM_FR_POWER_UN GPU:0 PCI:0000:18:00.0 GPU_UUID:GPU-A Recommended Action=CONTACT_SUPPORT"
+		portFault  = "ErrorCode:NIC_PORT_DOWN NIC:mlx5_0 NICPort:1 link down Recommended Action=CONTACT_SUPPORT"
+	)
+
+	entity := func(typ, value string) *protos.Entity {
+		return &protos.Entity{EntityType: typ, EntityValue: value}
+	}
+
+	tests := []struct {
+		name       string
+		errorCodes []string
+		entities   []*protos.Entity
+		messages   []string
+		expected   []string
+	}{
+		{
+			name:       "XID 154 recovery with GPC, TPC and SM clears the XID 13 message",
+			errorCodes: []string{"13"},
+			entities: []*protos.Entity{
+				entity("PCI", "0000:18:00"), entity("GPU_UUID", "GPU-A"),
+				entity("GPC", "0"), entity("TPC", "1"), entity("SM", "0"),
+			},
+			messages: []string{xid13Fault},
+		},
+		{
+			name:     "GPU reset recovery clears an XID 13 message without naming its detail entities",
+			entities: []*protos.Entity{entity("PCI", "0000:18:00"), entity("GPU_UUID", "GPU-A")},
+			messages: []string{xid13Detail},
+		},
+		{
+			name:     "GPU reset recovery for another GPU keeps the XID 13 message",
+			entities: []*protos.Entity{entity("PCI", "0000:3b:00"), entity("GPU_UUID", "GPU-B")},
+			messages: []string{xid13Detail},
+			expected: []string{xid13Detail},
+		},
+		{
+			name:     "recovery without the GPU UUID keeps the XID 13 message",
+			entities: []*protos.Entity{entity("PCI", "0000:18:00")},
+			messages: []string{xid13Detail},
+			expected: []string{xid13Detail},
+		},
+		{
+			name:     "GPU reset recovery keeps an XID 13 message whose GPC, TPC and SM are identity entities",
+			entities: []*protos.Entity{entity("PCI", "0000:18:00"), entity("GPU_UUID", "GPU-A")},
+			messages: []string{xid13Plain},
+			expected: []string{xid13Plain},
+		},
+		{
+			name:       "recovery with GPU, PCI and UUID clears a GPU-only message",
+			errorCodes: []string{"DCGM_FR_POWER_UN"},
+			entities: []*protos.Entity{
+				entity("GPU", "0"), entity("PCI", "0000:18:00.0"), entity("GPU_UUID", "GPU-A"),
+			},
+			messages: []string{gpu0Fault},
+		},
+		{
+			name:       "recovery for another GPU at the same index keeps the message",
+			errorCodes: []string{"DCGM_FR_POWER_UN"},
+			entities: []*protos.Entity{
+				entity("GPU", "0"), entity("PCI", "0000:3b:00.0"), entity("GPU_UUID", "GPU-B"),
+			},
+			messages: []string{fullFault},
+			expected: []string{fullFault},
+		},
+		{
+			name:       "recovery for another GPU at the same PCI address keeps the message",
+			errorCodes: []string{"DCGM_FR_POWER_UN"},
+			entities: []*protos.Entity{
+				entity("GPU", "1"), entity("PCI", "0000:18:00.0"), entity("GPU_UUID", "GPU-B"),
+			},
+			messages: []string{fullFault},
+			expected: []string{fullFault},
+		},
+		{
+			name:       "recovery for the same UUID at another index keeps the message",
+			errorCodes: []string{"DCGM_FR_POWER_UN"},
+			entities: []*protos.Entity{
+				entity("GPU", "1"), entity("PCI", "0000:18:00.0"), entity("GPU_UUID", "GPU-A"),
+			},
+			messages: []string{fullFault},
+			expected: []string{fullFault},
+		},
+		{
+			name:       "recovery with fewer entities keeps the message",
+			errorCodes: []string{"DCGM_FR_POWER_UN"},
+			entities:   []*protos.Entity{entity("PCI", "0000:18:00.0"), entity("GPU_UUID", "GPU-A")},
+			messages:   []string{fullFault},
+			expected:   []string{fullFault},
+		},
+		{
+			name:       "card-only recovery keeps a NIC port message",
+			errorCodes: []string{"NIC_PORT_DOWN"},
+			entities:   []*protos.Entity{entity("NIC", "mlx5_0")},
+			messages:   []string{portFault},
+			expected:   []string{portFault},
+		},
+		{
+			name:       "recovery for the port clears the NIC port message",
+			errorCodes: []string{"NIC_PORT_DOWN"},
+			entities:   []*protos.Entity{entity("NIC", "mlx5_0"), entity("NICPort", "1")},
+			messages:   []string{portFault},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			events := []*protos.HealthEvent{{
+				IsHealthy:        true,
+				ErrorCode:        tc.errorCodes,
+				EntitiesImpacted: tc.entities,
+			}}
+
+			assert.Equal(t, tc.expected, k8sConnector.aggregateEventMessages(slices.Clone(tc.messages), events))
+		})
+	}
+}
+
+// Entries cut inside their identity were written by earlier versions of the
+// connector (the writer no longer stores them), so the matcher must still
+// refuse to clear them on a recovery for another GPU.
+func TestLegacyGPURecoveryKeepsTruncatedModernEntries(t *testing.T) {
+	tests := []struct {
+		name     string
+		fragment string
+		gpu      string
+	}{
+		{name: "cut inside the GPU index", fragment: "ErrorCode:48 GPU:1", gpu: "1"},
+		{name: "cut before the PCI colon", fragment: "ErrorCode:48 GPU:0 PCI", gpu: "0"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var stored []string
+
+			for i := range 17 {
+				stored = append(stored,
+					fmt.Sprintf("ErrorCode:%d GPU:7 fault Recommended Action=RESTART_VM", 100+i))
+			}
+
+			stored = append(stored, tc.fragment)
+			require.Len(t, stored, 18)
+
+			event := &protos.HealthEvent{
+				ComponentClass: "GPU",
+				IsHealthy:      true,
+				EntitiesImpacted: []*protos.Entity{
+					{EntityType: "GPU", EntityValue: tc.gpu},
+					{EntityType: "PCI", EntityValue: "0000:01:00.0"},
+				},
+			}
+
+			assert.Equal(t, stored, k8sConnector.aggregateEventMessages(slices.Clone(stored), []*protos.HealthEvent{event}))
+		})
+	}
+}
+
+// TestCutEntryAtDefaultCapKeepsEarlierRule: a connector before #2758 cut the
+// last entry at the byte limit, so a stored entry can have lost entities. A
+// recovery that names the entities left in it, plus others, must not clear it.
+// The entry keeps the earlier rule: it must contain every entity of the
+// recovery.
+func TestCutEntryAtDefaultCapKeepsEarlierRule(t *testing.T) {
+	const checkName = "SysLogsXIDError"
+
+	zeros := strings.Repeat("0", 32)
+	other := "ErrorCode:154 PCI:0000:01:00 GPU_UUID:GPU-0000... ... Recommended Action=RESTART_VM"
+	cut := "ErrorCode:74 PCI:0000:3f:00 GPU_UUID:GPU-7474... NVLINK:14 REG0:" + zeros
+
+	// The condition that the earlier connector wrote: the XID 74 entry is cut
+	// after REG0 and lost REG1 to REG6.
+	node := &corev1.Node{Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{
+		Type:    corev1.NodeConditionType(checkName),
+		Status:  corev1.ConditionTrue,
+		Message: other + ";" + cut + ";" + truncationSuffix,
+	}}}}
+
+	// The recovery names every entity left in the cut entry, and GPC, TPC and
+	// SM from another fault, but not the registers that were cut.
+	recovery := &protos.HealthEvent{
+		CheckName: checkName,
+		IsHealthy: true,
+		EntitiesImpacted: []*protos.Entity{
+			{EntityType: "PCI", EntityValue: "0000:3f:00"},
+			{EntityType: "GPU_UUID", EntityValue: "GPU-74747474-1111-1111-1111-111111111111"},
+			{EntityType: "NVLINK", EntityValue: "14"},
+			{EntityType: "REG0", EntityValue: zeros},
+			{EntityType: "GPC", EntityValue: "0"},
+			{EntityType: "TPC", EntityValue: "1"},
+			{EntityType: "SM", EntityValue: "0"},
+		},
+	}
+
+	k8sConnector.processNodeCondition(ctx, node, checkName, []*protos.HealthEvent{recovery})
+
+	assert.Equal(t, corev1.ConditionTrue, node.Status.Conditions[0].Status)
+	assert.Contains(t, parseMessages(node.Status.Conditions[0].Message), cut)
+}
+
+// TestUpdateNodeConditions_RecoveryWithExtraEntitiesClearsOnlyItsFault: two
+// faults under one check. A recovery that names more entities than its fault
+// clears only that fault, and the condition turns False only after the last
+// fault clears.
+func TestUpdateNodeConditions_RecoveryWithExtraEntitiesClearsOnlyItsFault(t *testing.T) {
+	const (
+		nodeName  = "testnode-2779"
+		checkName = "SysLogsXIDError"
+	)
+
+	gpu := func(pci, uuid string, extra ...*protos.Entity) []*protos.Entity {
+		return append([]*protos.Entity{
+			{EntityType: "PCI", EntityValue: pci},
+			{EntityType: "GPU_UUID", EntityValue: uuid},
+		}, extra...)
+	}
+	sm := []*protos.Entity{
+		{EntityType: "GPC", EntityValue: "0"},
+		{EntityType: "TPC", EntityValue: "1"},
+		{EntityType: "SM", EntityValue: "0"},
+	}
+
+	_, err := clientSet.CoreV1().Nodes().Create(ctx, &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: nodeName},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = clientSet.CoreV1().Nodes().Delete(ctx, nodeName, metav1.DeleteOptions{}) })
+
+	now := time.Now()
+	send := func(offset time.Duration, event *protos.HealthEvent) corev1.NodeCondition {
+		event.NodeName = nodeName
+		event.CheckName = checkName
+		event.GeneratedTimestamp = timestamppb.New(now.Add(offset))
+
+		_, err := k8sConnector.updateNodeConditions(ctx, []*protos.HealthEvent{event})
+		require.NoError(t, err)
+
+		node, err := clientSet.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+		require.NoError(t, err)
+
+		condition, _, found := findNodeCondition(node, checkName)
+		require.True(t, found)
+
+		return condition
+	}
+
+	resetRequired := func(pci, uuid string) *protos.HealthEvent {
+		return &protos.HealthEvent{
+			IsFatal:           true,
+			ErrorCode:         []string{"154"},
+			EntitiesImpacted:  gpu(pci, uuid),
+			Message:           "GPU Reset Required",
+			RecommendedAction: protos.RecommendedAction_COMPONENT_RESET,
+		}
+	}
+
+	send(0, resetRequired("0000:18:00", "GPU-A"))
+	condition := send(time.Second, resetRequired("0000:3b:00", "GPU-B"))
+	require.Equal(t, corev1.ConditionTrue, condition.Status)
+	require.Len(t, parseMessages(condition.Message), 2)
+
+	// XID 154 back to None: an unscoped recovery that also names the GPC, TPC
+	// and SM of a nonfatal XID 13 on the same GPU.
+	condition = send(2*time.Second, &protos.HealthEvent{IsHealthy: true, EntitiesImpacted: gpu("0000:18:00", "GPU-A", sm...)})
+	assert.Equal(t, corev1.ConditionTrue, condition.Status)
+	assert.Equal(t,
+		"ErrorCode:154 PCI:0000:3b:00 GPU_UUID:GPU-B GPU Reset Required Recommended Action=COMPONENT_RESET;",
+		condition.Message)
+
+	condition = send(3*time.Second, &protos.HealthEvent{IsHealthy: true, EntitiesImpacted: gpu("0000:3b:00", "GPU-B", sm...)})
+	assert.Equal(t, corev1.ConditionFalse, condition.Status)
+	assert.Equal(t, NoHealthFailureMsg, condition.Message)
+}
+
+// TestUpdateNodeConditions_XID13DetailEntities (#2780): nvhv-health-monitor and syslog-health-monitor send XID 13
+// with GPC, TPC and SM as detail entities. The condition writes them as TYPE=VALUE, and the recovery after a GPU
+// reset, which names only the PCI address and the GPU UUID, clears the entry. A recovery for another GPU, or one
+// without the GPU UUID, keeps it.
+func TestUpdateNodeConditions_XID13DetailEntities(t *testing.T) {
+	const (
+		nodeName  = "testnode-2780-xid13"
+		checkName = "NVHVXIDError"
+	)
+
+	entity := func(typ, value string) *protos.Entity { return &protos.Entity{EntityType: typ, EntityValue: value} }
+
+	_, err := clientSet.CoreV1().Nodes().Create(ctx, &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: nodeName},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = clientSet.CoreV1().Nodes().Delete(ctx, nodeName, metav1.DeleteOptions{}) })
+
+	now := time.Now()
+	send := func(offset time.Duration, event *protos.HealthEvent) corev1.NodeCondition {
+		event.NodeName = nodeName
+		event.CheckName = checkName
+		event.GeneratedTimestamp = timestamppb.New(now.Add(offset))
+
+		_, err := k8sConnector.updateNodeConditions(ctx, []*protos.HealthEvent{event})
+		require.NoError(t, err)
+
+		node, err := clientSet.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+		require.NoError(t, err)
+
+		condition, _, found := findNodeCondition(node, checkName)
+		require.True(t, found)
+
+		return condition
+	}
+
+	const fault = "ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC=0 TPC=1 SM=0 Graphics Exception " +
+		"Recommended Action=RESTART_VM;"
+
+	condition := send(0, &protos.HealthEvent{
+		IsFatal:   true,
+		ErrorCode: []string{"13"},
+		EntitiesImpacted: []*protos.Entity{
+			entity("PCI", "0000:18:00"), entity("GPU_UUID", "GPU-A"),
+			entity("GPC", "0"), entity("TPC", "1"), entity("SM", "0"),
+		},
+		Metadata:          map[string]string{model.MetadataDetailEntities: "GPC,TPC,SM"},
+		Message:           "Graphics Exception",
+		RecommendedAction: protos.RecommendedAction_RESTART_VM,
+	})
+	require.Equal(t, corev1.ConditionTrue, condition.Status)
+	require.Equal(t, fault, condition.Message)
+
+	for i, recovery := range [][]*protos.Entity{
+		{entity("PCI", "0000:3b:00"), entity("GPU_UUID", "GPU-B")}, // another GPU
+		{entity("PCI", "0000:18:00")},                              // without the GPU UUID
+	} {
+		condition = send(time.Duration(i+1)*time.Second, &protos.HealthEvent{IsHealthy: true, EntitiesImpacted: recovery})
+		assert.Equal(t, corev1.ConditionTrue, condition.Status)
+		assert.Equal(t, fault, condition.Message)
+	}
+
+	condition = send(3*time.Second, &protos.HealthEvent{
+		IsHealthy:        true,
+		EntitiesImpacted: []*protos.Entity{entity("PCI", "0000:18:00"), entity("GPU_UUID", "GPU-A")},
+	})
+	assert.Equal(t, corev1.ConditionFalse, condition.Status)
+	assert.Equal(t, NoHealthFailureMsg, condition.Message)
+}
+
+// TestUpdateNodeConditions_XID13RepeatReplacesEarlierEntry (#2780): an XID 13 entry written before detail
+// entities had their own form names GPC, TPC and SM as TYPE:VALUE. A repeat of the fault with detailEntities
+// replaces it, so the recovery after a GPU reset clears the condition. The Kubernetes Event of the fault keeps
+// the TYPE:VALUE form.
+func TestUpdateNodeConditions_XID13RepeatReplacesEarlierEntry(t *testing.T) {
+	const (
+		nodeName  = "testnode-2780-xid13-upgrade"
+		checkName = "NVHVXIDError"
+	)
+
+	entity := func(typ, value string) *protos.Entity { return &protos.Entity{EntityType: typ, EntityValue: value} }
+
+	_, err := clientSet.CoreV1().Nodes().Create(ctx, &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: nodeName},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = clientSet.CoreV1().Nodes().Delete(ctx, nodeName, metav1.DeleteOptions{}) })
+
+	now := time.Now()
+	send := func(offset time.Duration, event *protos.HealthEvent) corev1.NodeCondition {
+		event.NodeName = nodeName
+		event.CheckName = checkName
+		event.GeneratedTimestamp = timestamppb.New(now.Add(offset))
+
+		_, err := k8sConnector.updateNodeConditions(ctx, []*protos.HealthEvent{event})
+		require.NoError(t, err)
+
+		node, err := clientSet.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+		require.NoError(t, err)
+
+		condition, _, found := findNodeCondition(node, checkName)
+		require.True(t, found)
+
+		return condition
+	}
+
+	fault := func(metadata map[string]string) *protos.HealthEvent {
+		return &protos.HealthEvent{
+			IsFatal:   true,
+			ErrorCode: []string{"13"},
+			EntitiesImpacted: []*protos.Entity{
+				entity("PCI", "0000:18:00"), entity("GPU_UUID", "GPU-A"),
+				entity("GPC", "0"), entity("TPC", "1"), entity("SM", "0"),
+			},
+			Metadata:          metadata,
+			Message:           "Graphics Exception",
+			RecommendedAction: protos.RecommendedAction_RESTART_VM,
+		}
+	}
+
+	// The entry that a connector without detail entities wrote.
+	condition := send(0, fault(nil))
+	require.Equal(t,
+		"ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC:0 TPC:1 SM:0 Graphics Exception Recommended Action=RESTART_VM;",
+		condition.Message)
+
+	repeat := fault(map[string]string{model.MetadataDetailEntities: "GPC,TPC,SM"})
+	assert.Equal(t,
+		"ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC:0 TPC:1 SM:0 Graphics Exception Recommended Action=RESTART_VM;",
+		k8sConnector.fetchHealthEventMessage(repeat), "the Event message keeps TYPE:VALUE")
+
+	condition = send(time.Second, repeat)
+	require.Equal(t,
+		"ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC=0 TPC=1 SM=0 Graphics Exception Recommended Action=RESTART_VM;",
+		condition.Message)
+
+	condition = send(2*time.Second, &protos.HealthEvent{
+		IsHealthy:        true,
+		EntitiesImpacted: []*protos.Entity{entity("PCI", "0000:18:00"), entity("GPU_UUID", "GPU-A")},
+	})
+	assert.Equal(t, corev1.ConditionFalse, condition.Status)
+	assert.Equal(t, NoHealthFailureMsg, condition.Message)
+}
+
+// TestDeduplicateMessagesByIdentity_DetailEntityForms: an entry that names a detail entity as TYPE:VALUE and one
+// that names it as TYPE=VALUE are the same fault. Deduplication keeps the later one.
+func TestDeduplicateMessagesByIdentity_DetailEntityForms(t *testing.T) {
+	const (
+		earlier = "ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC:0 TPC:1 SM:0 Graphics Exception Recommended Action=NONE"
+		later   = "ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC=0 TPC=1 SM=0 Graphics Exception Recommended Action=NONE"
+		other   = "ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC=1 TPC=1 SM=0 Graphics Exception Recommended Action=NONE"
+	)
+
+	assert.Equal(t, []string{later, other}, deduplicateMessagesByIdentity([]string{earlier, later, other}))
+}
+
+// TestAggregateEventMessages_RepeatWithOtherDetailEntitiesReplacesEntry: a repeat whose detailEntities differ
+// from the entry's, here TPC in place of GPC, replaces the entry, so a recovery clears it by the repeat's
+// identity. An identical repeat leaves the entry as it is.
+func TestAggregateEventMessages_RepeatWithOtherDetailEntitiesReplacesEntry(t *testing.T) {
+	const (
+		gpcDetail = "ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC=0 TPC:1 Graphics Exception Recommended Action=NONE"
+		tpcDetail = "ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC:0 TPC=1 Graphics Exception Recommended Action=NONE"
+	)
+
+	entity := func(typ, value string) *protos.Entity { return &protos.Entity{EntityType: typ, EntityValue: value} }
+	fault := func(detail string) *protos.HealthEvent {
+		return &protos.HealthEvent{
+			ErrorCode: []string{"13"},
+			EntitiesImpacted: []*protos.Entity{
+				entity("PCI", "0000:18:00"), entity("GPU_UUID", "GPU-A"), entity("GPC", "0"), entity("TPC", "1"),
+			},
+			Metadata: map[string]string{model.MetadataDetailEntities: detail},
+			Message:  "Graphics Exception",
+		}
+	}
+
+	messages := k8sConnector.aggregateEventMessages([]string{gpcDetail}, []*protos.HealthEvent{fault("GPC")})
+	assert.Equal(t, []string{gpcDetail}, messages, "an identical repeat keeps the entry")
+
+	messages = k8sConnector.aggregateEventMessages(messages, []*protos.HealthEvent{fault("TPC")})
+	assert.Equal(t, []string{tpcDetail}, messages)
+
+	messages = k8sConnector.aggregateEventMessages(messages, []*protos.HealthEvent{{
+		IsHealthy:        true,
+		EntitiesImpacted: []*protos.Entity{entity("PCI", "0000:18:00"), entity("GPU_UUID", "GPU-A"), entity("GPC", "0")},
+	}})
+	assert.Empty(t, messages)
+}
+
+// TestEntitiesMatchMessage_CutEntryEndingInDetailEntity: an entry cut at the byte level right after a detail
+// entity keeps the earlier rule, and its last token matches as TYPE:VALUE does.
+func TestEntitiesMatchMessage_CutEntryEndingInDetailEntity(t *testing.T) {
+	entity := func(typ, value string) *protos.Entity { return &protos.Entity{EntityType: typ, EntityValue: value} }
+	all := []*protos.Entity{
+		entity("PCI", "0000:18:00"), entity("GPU_UUID", "GPU-A"), entity("GPC", "0"), entity("TPC", "1"), entity("SM", "0"),
+	}
+
+	for _, cut := range []string{
+		"ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC=0 TPC=1 SM=0",
+		"ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-A GPC:0 TPC:1 SM:0",
+	} {
+		assert.True(t, entitiesMatchMessage(cut, all), cut)
+		assert.False(t, entitiesMatchMessage(cut, append(all[:4:4], entity("SM", "1"))), cut)
+	}
+}
+
+// TestDetailEntitiesStayInTheIdentityOfACompactedEntry: compaction keeps the detail entities with the identity
+// of an entry, so the identity match and the recovery rule work as on the full entry.
+func TestDetailEntitiesStayInTheIdentityOfACompactedEntry(t *testing.T) {
+	const full = "ErrorCode:13 PCI:0000:18:00 GPU_UUID:GPU-00000000-1111-2222-3333-444444444444 GPC=0 TPC=1 SM=0 " +
+		"Graphics Exception: ESR 0x50a648=0x80000003 0x50a650=0x0 Recommended Action=RESTART_VM"
+
+	for _, compacted := range []string{compactMessageField(full, 10), shortenIdentityForSpace(full)} {
+		assert.Contains(t, compacted, " GPC=0 TPC=1 SM=0 ")
+		assert.True(t, messagesMatchByIdentity(full, compacted), compacted)
+		assert.True(t, entitiesMatchMessage(compacted, []*protos.Entity{
+			{EntityType: "PCI", EntityValue: "0000:18:00"},
+			{EntityType: "GPU_UUID", EntityValue: "GPU-00000000-1111-2222-3333-444444444444"},
+		}), compacted)
+	}
+
+	// The diagnostic text is not part of the identity, even where it has an equals sign.
+	_, entities, _ := extractMessageIdentity(full)
+	assert.Equal(t, []string{
+		"PCI:0000:18:00", "GPU_UUID:GPU-00000000-1111-2222-3333-444444444444", "GPC=0", "TPC=1", "SM=0",
+	}, entities)
 }
 
 func TestUpdateHealthEventReason(t *testing.T) {
@@ -2029,84 +2545,118 @@ func TestIsStructuredEntityToken(t *testing.T) {
 	}
 }
 
-func TestEntityMatchesMessage(t *testing.T) {
+func TestEntitiesMatchMessage(t *testing.T) {
 	tests := []struct {
 		name     string
 		msg      string
-		entity   *protos.Entity
+		entities []*protos.Entity
 		expected bool
 	}{
 		{
 			name:     "Exact match with trailing space",
 			msg:      "ErrorCode:48 GPU:0 Xid error Recommended Action=DRAIN",
-			entity:   &protos.Entity{EntityType: "GPU", EntityValue: "0"},
+			entities: []*protos.Entity{{EntityType: "GPU", EntityValue: "0"}},
 			expected: true,
 		},
 		{
-			name:     "Exact match - PCI address",
-			msg:      "ErrorCode:48 GPU:0 PCI:0000:c1:00.0 Xid error Recommended Action=DRAIN",
-			entity:   &protos.Entity{EntityType: "PCI", EntityValue: "0000:c1:00.0"},
+			name: "Exact match - PCI address",
+			msg:  "ErrorCode:48 GPU:0 PCI:0000:c1:00.0 Xid error Recommended Action=DRAIN",
+			entities: []*protos.Entity{
+				{EntityType: "GPU", EntityValue: "0"},
+				{EntityType: "PCI", EntityValue: "0000:c1:00.0"},
+			},
 			expected: true,
 		},
 		{
 			name:     "No match - different entity value",
 			msg:      "ErrorCode:48 GPU:0 Xid error Recommended Action=DRAIN",
-			entity:   &protos.Entity{EntityType: "GPU", EntityValue: "1"},
+			entities: []*protos.Entity{{EntityType: "GPU", EntityValue: "1"}},
 			expected: false,
 		},
 		{
 			name:     "No match - different entity type",
 			msg:      "ErrorCode:48 GPU:0 Xid error Recommended Action=DRAIN",
-			entity:   &protos.Entity{EntityType: "NIC", EntityValue: "0"},
+			entities: []*protos.Entity{{EntityType: "NIC", EntityValue: "0"}},
 			expected: false,
 		},
 		{
 			name:     "Tier 1 truncated match - entity ends with ...",
 			msg:      "ErrorCode:POD_STUCK v1/Pod:prod/61f345d08c9a432a-134... Recommended Action=RESTART_VM",
-			entity:   &protos.Entity{EntityType: "v1/Pod", EntityValue: "prod/61f345d08c9a432a-134a464884734f90"},
+			entities: []*protos.Entity{{EntityType: "v1/Pod", EntityValue: "prod/61f345d08c9a432a-134a464884734f90"}},
 			expected: true,
 		},
 		{
 			name:     "Tier 2 truncated match - entity is last token (byte-truncated)",
 			msg:      "ErrorCode:POD_STUCK v1/Pod:prod/61f345d08c9a432a-134",
-			entity:   &protos.Entity{EntityType: "v1/Pod", EntityValue: "prod/61f345d08c9a432a-134a464884734f90"},
+			entities: []*protos.Entity{{EntityType: "v1/Pod", EntityValue: "prod/61f345d08c9a432a-134a464884734f90"}},
 			expected: true,
 		},
 		{
 			name:     "False positive guard - complete shorter entity must NOT match longer",
 			msg:      "ErrorCode:48 v1/Pod:prod/app-a Xid error Recommended Action=DRAIN",
-			entity:   &protos.Entity{EntityType: "v1/Pod", EntityValue: "prod/app-abcdef"},
+			entities: []*protos.Entity{{EntityType: "v1/Pod", EntityValue: "prod/app-abcdef"}},
 			expected: false,
 		},
 		{
 			name:     "False positive guard - complete shorter entity before Recommended Action must NOT match longer",
 			msg:      "ErrorCode:48 v1/Pod:prod/app-a Recommended Action=DRAIN",
-			entity:   &protos.Entity{EntityType: "v1/Pod", EntityValue: "prod/app-abcdef"},
+			entities: []*protos.Entity{{EntityType: "v1/Pod", EntityValue: "prod/app-abcdef"}},
 			expected: false,
 		},
 		{
 			name:     "Entity type prefix only with no value - no match",
 			msg:      "ErrorCode:48 GPU: Xid error Recommended Action=DRAIN",
-			entity:   &protos.Entity{EntityType: "GPU", EntityValue: "0"},
+			entities: []*protos.Entity{{EntityType: "GPU", EntityValue: "0"}},
 			expected: false,
 		},
 		{
-			name:     "Truncated PCI address match",
-			msg:      "ErrorCode:48 GPU:3 PCI:0000:c4:00... Recommended Action=RESTART_VM",
-			entity:   &protos.Entity{EntityType: "PCI", EntityValue: "0000:c4:00.0"},
+			name: "Truncated PCI address match",
+			msg:  "ErrorCode:48 GPU:3 PCI:0000:c4:00... Recommended Action=RESTART_VM",
+			entities: []*protos.Entity{
+				{EntityType: "GPU", EntityValue: "3"},
+				{EntityType: "PCI", EntityValue: "0000:c4:00.0"},
+			},
 			expected: true,
 		},
 		{
 			name:     "GPU type should not match GPU_UUID type",
 			msg:      "ErrorCode:48 GPU_UUID:GPU-8614c5d9-371d... Recommended Action=DRAIN",
-			entity:   &protos.Entity{EntityType: "GPU", EntityValue: "UUID:GPU-8614c5d9-371d"},
+			entities: []*protos.Entity{{EntityType: "GPU", EntityValue: "UUID:GPU-8614c5d9-371d"}},
+			expected: false,
+		},
+		{
+			name: "Event names more entities than the message",
+			msg:  "ErrorCode:13 PCI:0000:c1:00 GPU_UUID:GPU-A Xid error Recommended Action=NONE",
+			entities: []*protos.Entity{
+				{EntityType: "PCI", EntityValue: "0000:c1:00"},
+				{EntityType: "GPU_UUID", EntityValue: "GPU-A"},
+				{EntityType: "GPC", EntityValue: "0"},
+			},
+			expected: true,
+		},
+		{
+			name:     "Event names fewer entities than the message",
+			msg:      "ErrorCode:48 GPU:0 PCI:0000:c1:00.0 Xid error Recommended Action=DRAIN",
+			entities: []*protos.Entity{{EntityType: "PCI", EntityValue: "0000:c1:00.0"}},
+			expected: false,
+		},
+		{
+			name:     "Message without entity tokens is not cleared",
+			msg:      "ErrorCode:48 Xid error Recommended Action=DRAIN",
+			entities: []*protos.Entity{{EntityType: "GPU", EntityValue: "0"}},
+			expected: false,
+		},
+		{
+			name:     "Event without entities does not match",
+			msg:      "ErrorCode:48 GPU:0 Xid error Recommended Action=DRAIN",
+			entities: nil,
 			expected: false,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.expected, entityMatchesMessage(tc.msg, tc.entity))
+			assert.Equal(t, tc.expected, entitiesMatchMessage(tc.msg, tc.entities))
 		})
 	}
 }

@@ -51,8 +51,9 @@
 #   drain method of one health event, a message or a rule set name.
 # - TestManualUncordonCancelsEveryEventOfTheSession reads the AlreadyQuarantined status of one
 #   health event.
-# - TestPlatformConnectorDeduplicatesRepeatedHealthEvents checks the deduplication stage of the
-#   platform connector. Kubernetes mode does not use that stage for the NodeHealth objects.
+# - TestPlatformConnectorDeduplicatesRepeatedHealthEvents and
+#   TestPlatformConnectorRecoveryWithExtraEntitiesEndsDeduplication check the deduplication stage
+#   of the platform connector. Kubernetes mode does not use that stage for the NodeHealth objects.
 # - The tests in external_remediation_test.go. They create each ExternalRemediationRequest
 #   directly, and janitor handles it in the same way in both modes.
 # - The csp-health-monitor tests. Kubernetes mode refuses csp-health-monitor.
@@ -246,6 +247,7 @@ amd64-postgresql:
 
   # platform_connector_dedup_test.go
   - TestPlatformConnectorDeduplicatesRepeatedHealthEvents
+  - TestPlatformConnectorRecoveryWithExtraEntitiesEndsDeduplication
 
   # platform_connector_node_condition_test.go
   - TestPlatformConnectorClearsCompactedLongEntityCondition
@@ -319,6 +321,7 @@ amd64-mongodb-deployment-pc:
 
   # platform_connector_dedup_test.go
   - TestPlatformConnectorDeduplicatesRepeatedHealthEvents
+  - TestPlatformConnectorRecoveryWithExtraEntitiesEndsDeduplication
 
 arm64-mongodb:
   # Tests that do not depend on the datastore.

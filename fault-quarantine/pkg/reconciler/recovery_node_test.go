@@ -821,16 +821,23 @@ func TestColdStartComplexProjectionUsesBoundedCoverAndProgresses(t *testing.T) {
 	records := []datastore.HealthEventWithStatus{
 		recoveryStoreRecord(t, "old-failure", base, oldFailure),
 	}
+	// A newer fault takes over each diagonal effect, and its own recovery clears it. A recovery that
+	// names only part of the old fault would not clear it.
 	for index := range dimension {
-		recovery := &protos.HealthEvent{
-			Version: 1, Agent: "agent", ComponentClass: "GPU", CheckName: "check", NodeName: "node-a",
-			IsHealthy: true, ErrorCode: []string{fmt.Sprintf("code-%d", index)},
-			EntitiesImpacted: []*protos.Entity{{
-				EntityType: "GPU", EntityValue: fmt.Sprintf("entity-%d", index),
-			}},
+		newer := func(healthy bool) *protos.HealthEvent {
+			return &protos.HealthEvent{
+				Version: 1, Agent: "agent", ComponentClass: "GPU", CheckName: "check", NodeName: "node-a",
+				IsHealthy: healthy, ErrorCode: []string{fmt.Sprintf("code-%d", index)},
+				EntitiesImpacted: []*protos.Entity{{
+					EntityType: "GPU", EntityValue: fmt.Sprintf("entity-%d", index),
+				}},
+			}
 		}
-		records = append(records, recoveryStoreRecord(
-			t, fmt.Sprintf("recovery-%d", index), base.Add(time.Duration(index+1)*time.Minute), recovery))
+		records = append(records,
+			recoveryStoreRecord(t, fmt.Sprintf("newer-failure-%d", index),
+				base.Add(time.Duration(2*index+1)*time.Minute), newer(false)),
+			recoveryStoreRecord(t, fmt.Sprintf("recovery-%d", index),
+				base.Add(time.Duration(2*index+2)*time.Minute), newer(true)))
 	}
 	clientset := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}})
 	r := NewReconciler(
@@ -1107,10 +1114,13 @@ func TestColdStartProjectionTransientFailureAppliesNoPartialActions(t *testing.T
 		{EntityType: "GPU", EntityValue: "B"},
 	}
 	oldFailure := record("old-failure", base, false, []string{"48", "79"}, entitiesAB)
-	newerRecovery := record("newer-recovery", base.Add(time.Minute), true, []string{"79"},
+	// A newer fault takes over A/79, and its own recovery clears it.
+	newerFailure := record("newer-failure", base.Add(time.Minute), false, []string{"79"},
+		[]*protos.Entity{{EntityType: "GPU", EntityValue: "A"}})
+	newerRecovery := record("newer-recovery", base.Add(2*time.Minute), true, []string{"79"},
 		[]*protos.Entity{{EntityType: "GPU", EntityValue: "A"}})
 	store := &recoveryHistoryStoreStub{events: []datastore.HealthEventWithStatus{
-		oldFailure, newerRecovery,
+		oldFailure, newerFailure, newerRecovery,
 	}}
 	deps := coldstart.Dependencies{
 		HealthEventStore: store, EventProcessor: processor,

@@ -141,6 +141,23 @@ def _names_same_gpu(identity: EntityIdentity, published: EntityIdentity) -> bool
     return all(published_values.get(entity_type, value) == value for entity_type, value in identity)
 
 
+def _names_every_entity(published: EntityIdentity, identity: EntityIdentity) -> bool:
+    """True when published names every entity of identity."""
+    return set(identity) <= set(published)
+
+
+def _named_gpu_index(identity: EntityIdentity) -> int | None:
+    """The GPU index that identity names, or None when it names none."""
+    index = dict(identity).get("GPU")
+    return int(index) if index is not None and index.isdigit() else None
+
+
+def _names_pci_and_uuid(identity: EntityIdentity) -> bool:
+    """True when identity names the PCI address and the UUID of its GPU, as COMPONENT_RESET requires."""
+    entity_types = {entity_type for entity_type, _ in identity}
+    return "PCI" in entity_types and "GPU_UUID" in entity_types
+
+
 @dataclasses.dataclass
 class _InventoryUpdate:
     inventory: dict[str, device_inventory.GpuRecord]
@@ -786,6 +803,10 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
             # (event_type, switch_id, code, value)
             pending_switch_metric_updates: list[tuple[str, int, str, int]] = []
 
+            inventory, held_recoveries = self._inventory_recoveries(health_details, gpu_ids)
+            # The watch and GPU index of each held recovery that goes out in this poll.
+            recovered_slots = {(held.watch, _named_gpu_index(held.entities)) for held in held_recoveries}
+
             for watch_name, details in health_details.items():
                 check_name = self._convert_dcgm_watch_name_to_check_name(watch_name)
                 # Observe-only checks are forced to STORE_ONLY; all others use the
@@ -836,11 +857,23 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                             entry = pending_cache_updates.get(key, self.entity_cache.get(key))
                             active = entry is not None and failure_details.code in entry.active_errors
                             published = entry.error_entities.get(failure_details.code, []) if active else []
-                            # An active fault is published again when another GPU is now at this index,
-                            # so remediation acts on the GPU that is there. The events published before
-                            # stay active until the fault clears, and then all of them recover.
+                            # An active fault is published again when another GPU is now at this index, so
+                            # remediation acts on the GPU that is there. It is also published again before a
+                            # held recovery for this index goes out, when no event published for it names
+                            # every entity known now: the recovery names every entity of a fault published
+                            # before the GPU's PCI address or UUID was known, so it would clear that fault.
+                            # The events published before stay active until the fault clears, and then all
+                            # of them recover.
+                            same_gpu = any(_names_same_gpu(identity, before) for before in published)
                             if not active or (
-                                published and not any(_names_same_gpu(identity, before) for before in published)
+                                published
+                                and (
+                                    not same_gpu
+                                    or (
+                                        (watch_name, gpu_id) in recovered_slots
+                                        and not any(_names_every_entity(before, identity) for before in published)
+                                    )
+                                )
                             ):
                                 existing_errors = set(entry.active_errors) if entry else set()
                                 existing_errors.add(failure_details.code)
@@ -857,13 +890,15 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                                 # is known, from DCGM or the GPU metadata file, and are falling back to the RESTART_VM
                                 # action if it is not present on the event.
 
-                                # A healthy event clears a fault in fault-quarantine only when every entity that it
-                                # names belongs to the fault. To keep the entities of healthy and unhealthy events the
+                                # A healthy event clears a fault in fault-quarantine when it names every entity of
+                                # the fault. To keep the entities of healthy and unhealthy events the
                                 # same, we only send unhealthy HealthEvents for COMPONENT_RESET which include the GPU
                                 # index, PCI, and GPU_UUID, and the healthy event names the same entities.
-                                if (
-                                    recommended_action == platformconnector_pb2.COMPONENT_RESET
-                                    and not entities_impacted_supports_component_reset
+                                # A fault of the same GPU published again keeps RESTART_VM when it was published
+                                # without them.
+                                if recommended_action == platformconnector_pb2.COMPONENT_RESET and (
+                                    not entities_impacted_supports_component_reset
+                                    or (same_gpu and not all(_names_pci_and_uuid(before) for before in published))
                                 ):
                                     log.info(
                                         f"Overriding action from COMPONENT_RESET to RESTART_VM for {self._node_name}"
@@ -1102,7 +1137,7 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                             processingStrategy=switch_strategy,
                         )
                     )
-            inventory = self._inventory_recoveries(health_details, gpu_ids, timestamp, health_events)
+            health_events.extend(self._held_recovery_events(held_recoveries, timestamp))
 
             # Consumers process events individually. Publish replacement faults before
             # recoveries, including when they belong to different entities or watches.
@@ -1174,20 +1209,19 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
         self,
         health_details: dict[str, dcgmtypes.HealthDetails],
         gpu_ids: list[int],
-        timestamp: Timestamp,
-        health_events: list[platformconnector_pb2.HealthEvent],
-    ) -> _InventoryUpdate | None:
-        """Append the healthy events for GPUs that moved or were replaced since the stored inventory.
+    ) -> tuple[_InventoryUpdate | None, list[device_inventory.HeldRecovery]]:
+        """The held recoveries for GPUs that moved or were replaced since the stored inventory, to send in this poll.
 
-        Returns the inventory and held recoveries to store after the events are
+        Also returns the inventory and held recoveries to store after the events are
         sent, or None when there is nothing to store on this poll. The events
         name the entities that the monitor reported for the old GPU, for every
         check, because the monitor does not know which checks have a stored
         fault. A recovery for a check goes out only in a poll where that check
         reports the GPU that is now there, after the current state of every
         GPU, so a GPU that is still faulty keeps the node quarantined while its
-        old fault clears. Until then the recovery is held, and it is stored with
-        the inventory so that a restart does not lose it.
+        old fault clears. It also waits while it could clear a fault of a GPU now
+        at the index it names that the poll skips. Until then the recovery is
+        held, and it is stored with the inventory so that a restart does not lose it.
         """
         new_held: list[device_inventory.HeldRecovery] = []
         inventory = self._stored_inventory
@@ -1199,13 +1233,10 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
 
         candidates = list(dict.fromkeys(self._held_recoveries + new_held))
         if not candidates and not compared:
-            return None
+            return None, []
 
-        event_metadata = {}
-        chassis_serial = self._metadata_reader.get_chassis_serial()
-        if chassis_serial:
-            event_metadata["chassis_serial"] = chassis_serial
         still_held: list[device_inventory.HeldRecovery] = []
+        released: list[device_inventory.HeldRecovery] = []
         # A held recovery waits for the GPU by UUID, because its index can change across a reboot.
         current = self._current_gpus(gpu_ids) or {}
         for held in candidates:
@@ -1234,8 +1265,64 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                     held.watch,
                 )
                 continue
+            if self._clears_unprotected_fault(held, details, current):
+                still_held.append(held)
+                continue
+            released.append(held)
+        if not compared and len(still_held) == len(self._held_recoveries):
+            return None, released
+        return _InventoryUpdate(inventory=inventory or {}, held=still_held, compared=compared), released
+
+    def _clears_unprotected_fault(
+        self,
+        held: device_inventory.HeldRecovery,
+        details: dcgmtypes.HealthDetails,
+        current: dict[str, device_inventory.GpuRecord],
+    ) -> bool:
+        """True when the held recovery could clear a fault of the GPU now at the index it names.
+
+        The recovery clears any fault published with only entities it names, such as a fault published by
+        GPU index before the GPU's PCI address and UUID were known. When this poll reports the GPU at that
+        index, the same send publishes its fault with every entity of the GPU before the recovery, or sends
+        its own recovery. When the poll skips that GPU, the recovery waits until this monitor has published
+        the GPU's state for the check: healthy, or a fault that names every entity of the GPU. The fault
+        cache starts empty on restart, so after a restart the recovery waits for a poll that reports the GPU.
+        Nothing is held for an index that no GPU has now.
+        """
+        index = _named_gpu_index(held.entities)
+        record = next((r for r in current.values() if r.index == str(index)), None)
+        if record is None or details.evaluated_gpu_ids is None or index in details.evaluated_gpu_ids:
+            return False
+        check_name = self._convert_dcgm_watch_name_to_check_name(held.watch)
+        entry = self.entity_cache.get(self._build_cache_key(check_name, self._component_class, record.index))
+        unprotected = entry is None or any(
+            any(set(identity) <= set(held.entities) for identity in published)
+            and not any(_names_every_entity(identity, record.entities()) for identity in published)
+            for published in (entry.error_entities.get(code, []) for code in entry.active_errors)
+        )
+        if unprotected:
+            log.info(
+                "Holding the %s recovery for %s: it could clear a fault of GPU %s, which this poll skips",
+                held.watch,
+                held.entities,
+                index,
+            )
+        return unprotected
+
+    def _held_recovery_events(
+        self, released: list[device_inventory.HeldRecovery], timestamp: Timestamp
+    ) -> list[platformconnector_pb2.HealthEvent]:
+        """The healthy events for the held recoveries that go out in this poll, named with their stored entities."""
+        if not released:
+            return []
+        event_metadata = {}
+        chassis_serial = self._metadata_reader.get_chassis_serial()
+        if chassis_serial:
+            event_metadata["chassis_serial"] = chassis_serial
+        events = []
+        for held in released:
             check_name = self._convert_dcgm_watch_name_to_check_name(held.watch)
-            health_events.append(
+            events.append(
                 platformconnector_pb2.HealthEvent(
                     version=self._version,
                     agent=self._agent,
@@ -1253,9 +1340,7 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                     processingStrategy=self._effective_strategy(check_name),
                 )
             )
-        if not compared and len(still_held) == len(self._held_recoveries):
-            return None
-        return _InventoryUpdate(inventory=inventory or {}, held=still_held, compared=compared)
+        return events
 
     def _compare_inventory(
         self,
