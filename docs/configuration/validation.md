@@ -116,6 +116,21 @@ This configuration batches nodes over a 10-minute period. Each node in the batch
 
 A node that already has the NewNodeValidationRequested condition is not eligible. This rule prevents the inclusion of the same node in multiple batches. The result is a ValidationRequest with newNodeTests that targets all nodes in the batch.
 
+To keep the nodes of different racks in different ValidationRequests, set groupByLabel to a node label that identifies the rack. For example, on GKE the `cloud.google.com/gce-topology-subblock` label identifies an NVL72 NVLink domain:
+
+```yaml
+lifecycle-manager:
+  config:
+    newNodeValidation:
+      groupByLabel: cloud.google.com/gce-topology-subblock
+```
+
+With this setting, each rack gets its own ValidationRequest. As a result, the release of the nodes in one rack does not wait for a slow or failed node in a different rack. maxConcurrentGroups applies to each ValidationRequest, so with groupByLabel each label value has its own budget.
+
+The controller checks the criteria again when a batch closes. With groupByLabel, a node that becomes eligible late can start its own rack's batch instead of joining one that closes sooner, so it is more likely to age out of a time-based criterion such as recently-joined before its batch closes. Keep that age limit longer than batchPeriodSeconds plus the time a node takes to become eligible.
+
+Use a label that does not change during the life of a node, such as a topology label. A node stays in the batch that it joined when it became eligible, even if its label value changes later.
+
 ## Enabling Post-Remediation Validation
 
 You can enable fault-quarantine to create ValidationRequests automatically when a node has an unquarantine event. This ValidationRequest includes the tests from each health event of the node's quarantine session that required validation. The tests come from validation.ruleSets, which map a HealthEvent to a list of tests for the ValidationRequest. To enable post-remediation validation, set fault-quarantine.validation.enabled to true.
@@ -140,13 +155,15 @@ fault-quarantine:
 
 The default ruleset creates a ValidationRequest that runs dcgm-diag-test against an unquarantined node. It does this if the node had an unhealthy health event that required a VM or BM restart remediation during its quarantine session.
 
-fault-quarantine creates a ValidationRequest only if at least one health event of the quarantine session completed a full drain. As a result, validation tests do not run while the node still has workloads that node-drainer evicts. An event of the session can be gone from the datastore: the MongoDB TTL deletes events after `collectionExpirySeconds`, 30 days by default, and the PostgreSQL store deletes them after its retention when that is set. When no remaining event shows a full drain, the node's `dgxc.nvidia.com/nvsentinel-state` label decides: if it shows a finished drain (`drain-succeeded`, or a later `remediating` or `remediation-*` state), fault-quarantine creates the ValidationRequest, so the node is not uncordoned without its tests. Otherwise it creates none, so the tests do not run next to the pods of a node that is still draining. The label counts only when `partialDrainEnabled` is `false` and no event of the session skipped its drain (`drainOverrides.skip`): node-drainer sets `drain-succeeded` after those too, and they do not drain the rest of the node.
+fault-quarantine creates a ValidationRequest only if at least one health event of the quarantine session completed a full drain. As a result, validation tests do not run while the node still has workloads that node-drainer evicts. Session events can expire. [MongoDB health event expiry](mongodb-store.md#expiry-with-fault-quarantine) uses `collectionExpirySeconds`, which defaults to 30 days. PostgreSQL uses its configured retention period, if any. When no remaining event shows a full drain, the node's `dgxc.nvidia.com/nvsentinel-state` label decides: if it shows a finished drain (`drain-succeeded`, or a later `remediating` or `remediation-*` state), fault-quarantine creates the ValidationRequest, so the node is not uncordoned without its tests. Otherwise it creates none, so the tests do not run next to the pods of a node that is still draining. The label counts only when `partialDrainEnabled` is `false` and no event of the session skipped its drain (`drainOverrides.skip`): node-drainer sets `drain-succeeded` after those too, and they do not drain the rest of the node.
 
 `fault-quarantine.validation.partialDrainEnabled` tells fault-quarantine whether node-drainer drains COMPONENT_RESET events partially (only the pods that use the impacted GPU). It defaults to `false`, the same as `node-drainer.partialDrainEnabled`. As a result, a completed drain of a COMPONENT_RESET event counts as a full drain and can trigger validation. A validation ruleset must also match the event, and the default ruleset does not match COMPONENT_RESET.
 
 If partial drain is enabled in node-drainer, also set `fault-quarantine.validation.partialDrainEnabled: true`. As an alternative, set `global.partialDrainEnabled: true`, which overrides both. Then a partial drain never counts as a full drain.
 
 After the open quarantine sessions finish, change this value together with the node-drainer setting. The reason is that fault-quarantine judges each event by the current value. As a result, an event that node-drainer drained partially before the change can count as a full drain after the change. See [Partial Drain](node-drainer.md#partial-drain).
+
+In [Kubernetes mode](../kubernetes-mode.md), fault-quarantine reads the drain records of node-drainer in the NodeHealth object of the node. A drain record of the session that succeeded and has no scope counts as a full drain. A partial drain records a scope, so it does not count. Thus, `fault-quarantine.validation.partialDrainEnabled` and the `dgxc.nvidia.com/nvsentinel-state` label have no effect on validation in that mode.
 
 ## Enabling NVCRE Validation
 
@@ -312,7 +329,7 @@ status:
 |---|---|---|
 | defaultTests | []string | The default set of tests for a ValidationRequest that does not include tests |
 | readinessCriteria | []CriteriaSpec | A set of CEL expressions. All of them must evaluate to true before a validation test can start on a node. The controller evaluates each entry against an environment that contains the node under validation (`node`) and the ResourceSlices whose `spec.nodeName` is that node (`resourceSlices`). When a criterion reads `resourceSlices`, lifecycle-manager watches ResourceSlices, so a slice published after the last node update still unblocks a pending request. The expressions decide which drivers lifecycle-manager watches. It filters the slice events to the `spec.driver` values that the expressions compare with string literals, as in `s.spec.driver == "gpu.nvidia.com"` or `s.spec.driver in [...]`. A criterion can read `spec.driver` in a different way, or read slices without a test of the driver. Such a criterion turns the filter off, and lifecycle-manager processes the slice events of every driver (it logs this at startup). The filter affects only the events that wake the controller. The `resourceSlices` variable always holds all slices of the node. If you apply a node cordon or taint externally, you can block validation until it is present. To do this, add these properties to readinessCriteria. If the criteria are not met, the node cannot start validation. If the criteria were met first and then reverted, validation fails |
-| maxConcurrentGroups | int | The maximum number of test groups that can run at the same time. Node overlap also limits the groups. Two groups that share a node never run at the same time, whatever this setting is |
+| maxConcurrentGroups | int | The maximum number of test groups in one ValidationRequest that can run at the same time. Node overlap also limits the groups. Two groups that share a node never run at the same time, whatever this setting is |
 | templateMountPath | string | The directory from which the controller resolves the templateFile paths |
 | providers | map[string]ProviderConfig | Test provider settings that apply to all tests of this provider. The key is the name that tests[].provider references (see below) |
 | tests | map[string]TestConfig | The set of supported tests that clients can request in ValidationRequests. The key is the test name (see below) |
@@ -354,6 +371,7 @@ status:
 | criteria | []CriteriaSpec | A set of CEL expressions that the controller evaluates against each node to find whether it needs new node validation. All expressions must evaluate to true, and the condition check above must also pass. The CEL environment contains the node under validation (`node`) and its node-local ResourceSlices (`resourceSlices`), the same as readinessCriteria |
 | newNodeTests | []string | The list of tests to run for new nodes. When the controller creates a ValidationRequest for a new node, these tests take precedence over defaultTests |
 | batchPeriodSeconds | int64 | The period in which the controller collects eligible new nodes, before it creates ValidationRequests for them as a batch. Applies only to new node validation |
+| groupByLabel | string | Optional. A node label key. If you set it, the controller keeps a separate batch for each value of this label. Each batch has its own batchPeriodSeconds period and its own ValidationRequest. Nodes without the label go into one separate batch. A node stays in the batch that it joined, so use a label that does not change. If you do not set it, all eligible nodes share one batch |
 
 ### lifecycle-manager.config.schedulingGate
 

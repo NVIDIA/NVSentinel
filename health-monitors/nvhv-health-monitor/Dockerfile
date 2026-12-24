@@ -1,0 +1,66 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+FROM public.ecr.aws/docker/library/golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 AS builder
+
+ARG BUILD_TAGS="systemd"
+ARG VERSION="dev"
+ARG GIT_COMMIT="none"
+ARG BUILD_DATE=$(date -u +%FT%TZ)
+
+WORKDIR /go/src/nvsentinel
+
+COPY health-monitors/nvhv-health-monitor/go.mod health-monitors/nvhv-health-monitor/go.sum health-monitors/nvhv-health-monitor/
+COPY data-models/go.mod data-models/go.sum ./data-models/
+COPY commons/go.mod commons/go.sum ./commons/
+
+# Retry: proxy.golang.org can drop the connection.
+RUN --mount=type=cache,target=/go/pkg/mod \
+    cd health-monitors/nvhv-health-monitor && \
+    for attempt in 1 2 3; do \
+      go mod download && break; \
+      [ "$attempt" -lt 3 ] || exit 1; \
+      sleep $((attempt * 10)); \
+    done
+
+COPY health-monitors/nvhv-health-monitor/ health-monitors/nvhv-health-monitor/
+COPY data-models/ data-models/
+COPY commons/ commons/
+
+# The systemd build tag needs CGO and the libsystemd headers.
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update && apt-get install -y \
+    libsystemd-dev \
+    pkg-config \
+    --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN --mount=type=cache,target=/go/pkg/mod \
+    cd health-monitors/nvhv-health-monitor && \
+    CGO_ENABLED=1 go build -tags "${BUILD_TAGS}" -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${GIT_COMMIT} -X main.date=${BUILD_DATE}" -o nvhv-health-monitor .
+
+# Debian slim for libsystemd, which the journal reader loads at runtime.
+FROM public.ecr.aws/docker/library/debian:trixie-slim@sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747 AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libsystemd0 \
+    liblz4-1 \
+    libzstd1 \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /go/src/nvsentinel/health-monitors/nvhv-health-monitor/nvhv-health-monitor /app/nvhv-health-monitor
+
+ENTRYPOINT ["/app/nvhv-health-monitor"]

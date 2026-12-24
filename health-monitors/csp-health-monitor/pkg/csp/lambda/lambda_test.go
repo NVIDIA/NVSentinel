@@ -190,3 +190,25 @@ func TestPollEvents_LRNFanOut(t *testing.T) {
 		})
 	}
 }
+
+func TestPollEvents_MaintenanceTypeSet_KeptInMetadata(t *testing.T) {
+	c := &Client{
+		nodeInformer: newInformerForTest(map[string]string{"uuid-a": "node-a"}),
+		normalizer:   &eventpkg.LambdaNormalizer{},
+		source: &fakeSource{events: []lambdaapi.Event{{
+			ID:              "evt-1",
+			MaintenanceType: "retirement",
+			Urgency:         "emergency",
+			Status:          "scheduled",
+			EntityLRNs:      []string{"lrn:cloud:instance:uuid-a"},
+		}}},
+	}
+
+	ch := make(chan model.MaintenanceEvent, 1)
+	require.NoError(t, c.pollEvents(context.Background(), ch))
+	close(ch)
+	require.Len(t, ch, 1)
+
+	e := <-ch
+	assert.Equal(t, "retirement", e.Metadata["maintenanceType"])
+}

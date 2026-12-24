@@ -41,6 +41,9 @@ spec:
         {{- include "preflight.imageCacheSelectorLabels" . | nindent 8 }}
         nvsentinel.nvidia.com/managed: "true"
     spec:
+      serviceAccountName: {{ include "preflight.imageCacheName" . }}
+      # The image cache does not call the Kubernetes API.
+      automountServiceAccountToken: false
       {{- with ($global.imagePullSecrets | default .Values.imagePullSecrets) }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}

@@ -255,7 +255,10 @@ def test_cli_passes_configuration_to_watcher_and_processor(
     assert processor._socket_path == socket_path
     assert processor.state_file_path == str(state_file)
     assert processor._metadata_reader._path == str(metadata_file)
-    assert processor.dcgm_errors_info_dict == {"DCGM_FR_NVLINK_DOWN": "CONTACT_SUPPORT"}
+    assert processor.dcgm_errors_info_dict == {
+        "DCGM_FR_NVLINK_DOWN": "CONTACT_SUPPORT",
+        "GPU_FABRIC_RECOVERY_IN_PROGRESS": "NONE",
+    }
     assert processor._token_path == (token_path or None)
     assert processor._processing_strategy == (
         cli_module.platformconnector_pb2.STORE_ONLY
@@ -463,3 +466,113 @@ def test_enabled_field_watches_name_the_watches_the_platform_connector_holds() -
     assert cli_module._enabled_field_watches(True, True, True) == GPU_ONLY_FIELD_HEALTH_WATCHES
     assert cli_module._enabled_field_watches(True, False, False) == {"DCGM_HEALTH_WATCH_THERMAL_MARGIN"}
     assert cli_module._enabled_field_watches(False, False, False) == frozenset()
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        ("DCGM_FR_FIELD_VIOLATION,RESTART_VM\n", "NONE"),
+        ("DCGM_FR_FIELD_VIOLATION,RESTART_VM\nGPU_FABRIC_RECOVERY_IN_PROGRESS,CONTACT_SUPPORT\n", "CONTACT_SUPPORT"),
+    ],
+    ids=["missing-row-defaults-to-none", "row-wins"],
+)
+def test_fabric_recovery_code_is_never_left_unmapped(tmp_path: Path, rows: str, expected: str) -> None:
+    mapping_file = tmp_path / "mapping.csv"
+    mapping_file.write_text(rows)
+    mapping = cli_module._load_dcgm_error_mapping(str(mapping_file))
+    assert mapping["DCGM_FR_FIELD_VIOLATION"] == "RESTART_VM"
+    assert mapping["GPU_FABRIC_RECOVERY_IN_PROGRESS"] == expected
+
+
+@pytest.mark.parametrize(
+    ("section_lines", "expected_enabled"),
+    [
+        ("", True),
+        ("[dcgmhealthcheck]\nHealthWatchesEnabled=true\n", True),
+        ("[dcgmhealthcheck]\nHealthWatchesEnabled=false\nImexMonitoringEnabled=true\n", False),
+    ],
+    ids=["default-enabled", "explicit-true", "explicit-false-overrides-imex"],
+)
+def test_dcgm_health_watches_enabled_wires_into_watcher_and_processor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, section_lines: str, expected_enabled: bool
+) -> None:
+    config_file = tmp_path / "config.ini"
+    config_file.write_text(
+        "[logging]\nLogFormat=%%(message)s\nDateTimeFormat=%%Y\n\n"
+        "[dcgm]\nPollIntervalSeconds=15\n\n"
+        "[dcgmfieldsmonitoring]\ngputemplimitmonitoringenabled=true\n\n"
+        f"{section_lines}\n"
+        "[eventprocessors.platformconnector]\nSocketPath=/tmp/nvsentinel.sock\n\n"
+        "[cli]\nEnabledEventProcessors=PlatformConnectorEventProcessor\n"
+    )
+    mapping_file = tmp_path / "mapping.csv"
+    mapping_file.write_text("DCGM_FR_UNKNOWN,CONTACT_SUPPORT\n")
+    state_file = tmp_path / "state"
+    state_file.write_text("boot-1")
+    inventory_file = tmp_path / "gpu-inventory.json"
+    gpu_entities = (("GPU", "0"), ("PCI", "0000:01:00.0"), ("GPU_UUID", "GPU-old"))
+    cli_module.platform_connector.device_inventory.save(
+        str(inventory_file),
+        {
+            "GPU-new": cli_module.platform_connector.device_inventory.GpuRecord(
+                uuid="GPU-new", index="0", pci="0000:01:00.0"
+            )
+        },
+        held=[
+            cli_module.platform_connector.device_inventory.HeldRecovery(
+                watch="DCGM_HEALTH_WATCH_PCIE", gpu_uuid="GPU-new", entities=gpu_entities
+            ),
+            cli_module.platform_connector.device_inventory.HeldRecovery(
+                watch="DCGM_HEALTH_WATCH_THERMAL_MARGIN", gpu_uuid="GPU-new", entities=gpu_entities
+            ),
+        ],
+    )
+
+    started: list[cli_module.dcgm.DCGMWatcher] = []
+
+    def capture_start(watcher: cli_module.dcgm.DCGMWatcher, fields: list[str], exit: Event) -> None:
+        started.append(watcher)
+        watcher._callback_thread_pool.shutdown()
+
+    monkeypatch.setattr(cli_module.dcgm.DCGMWatcher, "start", capture_start)
+    monkeypatch.setattr(cli_module, "start_health_server", MagicMock(return_value=(MagicMock(), MagicMock())))
+    monkeypatch.setattr(cli_module.signal, "signal", MagicMock())
+    monkeypatch.setattr(cli_module, "set_default_structured_logger_with_level", MagicMock())
+    monkeypatch.setattr(cli_module, "get_package_version", lambda _: "test")
+
+    runner = CliRunner()
+    result = runner.invoke(
+        cli_module.cli,
+        [
+            "--dcgm-addr",
+            "localhost:5555",
+            "--dcgm-error-mapping-config-file",
+            str(mapping_file),
+            "--config-file",
+            str(config_file),
+            "--port",
+            "2112",
+            "--verbose",
+            "False",
+            "--state-file",
+            str(state_file),
+            "--inventory-file",
+            str(inventory_file),
+            "--metadata-path",
+            str(tmp_path / "metadata.json"),
+            "--dcgm-k8s-service-enabled",
+            "False",
+        ],
+        env={"NODE_NAME": "test-node"},
+    )
+    assert result.exit_code == 0, result.output or str(result.exception)
+    (watcher,) = started
+    (processor,) = watcher._callbacks
+    assert watcher._health_watches_enabled is expected_enabled
+    assert bool(watcher._get_health_status_dict()) is expected_enabled
+    expected_held = (
+        ["DCGM_HEALTH_WATCH_PCIE", "DCGM_HEALTH_WATCH_THERMAL_MARGIN"]
+        if expected_enabled
+        else ["DCGM_HEALTH_WATCH_THERMAL_MARGIN"]
+    )
+    assert [h.watch for h in processor._held_recoveries] == expected_held

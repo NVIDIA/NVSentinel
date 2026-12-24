@@ -312,6 +312,28 @@ func (m *MockHealthEventStore) FindLatestHealthEventByQuery(_ context.Context, _
 	return nil, nil
 }
 
+func (m *MockHealthEventStore) CountHealthEvents(_ context.Context, _ datastore.HealthEventHistoryQuery) (int64, error) {
+	return 0, nil
+}
+
+func (m *MockHealthEventStore) CountDistinctHealthEvents(
+	context.Context, datastore.HealthEventHistoryQuery, []datastore.HistoryKey,
+) (int64, error) {
+	return 0, nil
+}
+
+func (m *MockHealthEventStore) CountHealthEventBursts(
+	context.Context, datastore.HealthEventHistoryQuery, datastore.BurstsQuery,
+) (datastore.BurstsResult, error) {
+	return datastore.BurstsResult{}, nil
+}
+
+func (m *MockHealthEventStore) CountSoloGroups(
+	context.Context, datastore.HealthEventHistoryQuery, datastore.SoloQuery,
+) (int64, error) {
+	return 0, nil
+}
+
 func (m *MockHealthEventStore) FindHealthEventsByQueryBatched(ctx context.Context, builder datastore.QueryBuilder, batchSize int, fn func([]datastore.HealthEventWithStatus) error) error {
 	if m.FindHealthEventsByQueryBatchedFn != nil {
 		return m.FindHealthEventsByQueryBatchedFn(ctx, builder, batchSize, fn)
@@ -2727,7 +2749,7 @@ func TestReconcile_AlreadyDrainedEventWithStaleStateLabel_RemediatesOnlyActiveUn
 
 			nodeName := testutils.GenerateTestNodeName("stale-state-label")
 			eventID := "stale-state-label-event"
-			crName := "maintenance-" + nodeName + "-" + eventID
+			crName := remediation.RequestCRName("maintenance-"+nodeName+"-"+eventID, "")
 
 			quarantineStatus, action := model.Quarantined, protos.RecommendedAction_RESTART_BM
 			if tt.healthy {

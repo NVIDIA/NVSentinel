@@ -49,6 +49,7 @@ import (
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/common"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/config"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/crstatus"
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/escalation"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/events"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/metrics"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/remediation"
@@ -242,7 +243,7 @@ func (r *FaultRemediationReconciler) completeEventSession(
 func noRemediationNeeded(ctx context.Context, healthEventWithStatus model.HealthEventWithStatus) bool {
 	span := tracing.SpanFromContext(ctx)
 
-	if healthEventWithStatus.HealthEvent.RecommendedAction == protos.RecommendedAction_NONE {
+	if model.GetEffectiveAction(healthEventWithStatus.HealthEvent) == protos.RecommendedAction_NONE {
 		slog.InfoContext(ctx, "Skipping event for node: recommended action is NONE (no remediation needed)",
 			"node", healthEventWithStatus.HealthEvent.NodeName)
 
@@ -310,11 +311,11 @@ func (r *FaultRemediationReconciler) trySkipFinishedEvent(
 func (r *FaultRemediationReconciler) handleUnsupportedAction(ctx context.Context,
 	healthEventWithStatus model.HealthEventWithStatus,
 	recordID string,
+	actionName string,
 ) error {
 	nodeName := healthEventWithStatus.HealthEvent.NodeName
 	span := tracing.SpanFromContext(ctx)
 
-	actionName := model.GetEffectiveActionName(healthEventWithStatus.HealthEvent)
 	slog.Info("Unsupported recommended action for node",
 		"action", actionName,
 		"node", nodeName)
@@ -418,7 +419,7 @@ func (r *FaultRemediationReconciler) runLogCollector(
 	healthEvent *protos.HealthEvent,
 	eventUID string,
 ) (ctrl.Result, error) {
-	if healthEvent.RecommendedAction == protos.RecommendedAction_NONE || !r.Config.EnableLogCollector {
+	if model.GetEffectiveAction(healthEvent) == protos.RecommendedAction_NONE || !r.Config.EnableLogCollector {
 		return ctrl.Result{}, nil
 	}
 
@@ -461,21 +462,14 @@ func (r *FaultRemediationReconciler) performRemediation(ctx context.Context,
 		ID:                    healthEventWithStatus.ID,
 		HealthEventWithStatus: healthEventWithStatus.HealthEventWithStatus,
 		RequestName:           healthEventWithStatus.RequestName,
+		Action:                healthEventWithStatus.ActionName(),
+		Escalation:            healthEventWithStatus.Escalation,
 	}
 
 	remediationLabelValue := statemanager.RemediationSucceededLabelValue
 
 	crName, createMaintenanceResourceError := r.Config.RemediationClient.CreateMaintenanceResource(ctx,
 		healthEventData, groupConfig)
-	if remediation.IsMaintenanceCRCollision(createMaintenanceResourceError) {
-		// Another CR holds, or may hold, the name. Nothing was created and nothing failed, so keep
-		// the label and leave the event for a retry.
-		metrics.ProcessingErrors.WithLabelValues(collisionErrorType(createMaintenanceResourceError), nodeName).Inc()
-		tracing.RecordError(span, createMaintenanceResourceError)
-
-		return "", createMaintenanceResourceError
-	}
-
 	if createMaintenanceResourceError != nil {
 		metrics.ProcessingErrors.WithLabelValues("cr_creation_failed", nodeName).Inc()
 		tracing.RecordError(span, createMaintenanceResourceError)
@@ -510,6 +504,10 @@ func (r *FaultRemediationReconciler) performRemediation(ctx context.Context,
 
 	if createMaintenanceResourceError != nil {
 		return "", fmt.Errorf("error creating maintenance resource: %w", createMaintenanceResourceError)
+	}
+
+	if healthEventWithStatus.Escalated {
+		metrics.EscalationTiersStarted.WithLabelValues(healthEventWithStatus.ActionName()).Inc()
 	}
 
 	return crName, nil
@@ -897,7 +895,12 @@ func (r *FaultRemediationReconciler) activeEventForcesRemediationFailed(
 		return false, nil
 	}
 
-	groupConfig, supported := r.partialRecoveryGroupConfig(activeEvent)
+	if ladderEnded(remediationState, activeEvent) {
+		return true, nil
+	}
+
+	groupConfig, supported := r.partialRecoveryGroupConfig(activeEvent,
+		events.SelectedAction(activeEvent, recordedAction(status)))
 	if !supported {
 		return true, nil
 	}
@@ -924,20 +927,36 @@ func (r *FaultRemediationReconciler) activeEventForcesRemediationFailed(
 	return false, nil
 }
 
+// ladderEnded reports whether the escalation ladder of the fault of the event ended, so the fault stays
+// remediation-failed although its first health event was remediated.
+func ladderEnded(remediationState *annotation.RemediationStateAnnotation, he *protos.HealthEvent) bool {
+	return remediationState != nil && remediationState.Escalations[escalation.Key(he)].Ended
+}
+
+// recordedAction returns the action of the recorded remediation decision of the event, or "" for none.
+func recordedAction(status *datastore.HealthEventStatus) string {
+	if status == nil || status.RemediationDecision == nil {
+		return ""
+	}
+
+	return status.RemediationDecision.Action
+}
+
 // stoppedByRuleSet reports whether the recorded remediation decision of the event is a stop.
 func stoppedByRuleSet(status *datastore.HealthEventStatus) bool {
 	return status != nil && status.RemediationDecision != nil && status.RemediationDecision.Stopped
 }
 
-// partialRecoveryGroupConfig returns the event's remediation group config and whether the action
+// partialRecoveryGroupConfig returns the remediation group config of actionName and whether the action
 // is supported. A nil config with a non-NONE action means the action is unsupported. An event
 // without its scoped entity is supported with a nil config: handleRemediationEvent retries it
 // rather than failing it, so it must not force the remediation-failed label either.
 func (r *FaultRemediationReconciler) partialRecoveryGroupConfig(
 	healthEvent *protos.HealthEvent,
+	actionName string,
 ) (*common.EquivalenceGroupConfig, bool) {
-	groupConfig, lookupErr := common.GetGroupConfigForEvent(
-		r.Config.RemediationClient.GetConfig().RemediationActions, healthEvent)
+	groupConfig, lookupErr := common.GetGroupConfigForAction(
+		r.Config.RemediationClient.GetConfig().RemediationActions, actionName, healthEvent)
 	if errors.Is(lookupErr, eventutil.ErrNoImpactedEntity) {
 		return nil, true
 	}
@@ -1100,7 +1119,7 @@ func unsupportedRemediationAction(
 	healthEvent *protos.HealthEvent,
 	groupConfig *common.EquivalenceGroupConfig,
 ) bool {
-	return healthEvent.RecommendedAction != protos.RecommendedAction_NONE && groupConfig == nil
+	return model.GetEffectiveAction(healthEvent) != protos.RecommendedAction_NONE && groupConfig == nil
 }
 
 func isPartialRecoveryRemediationEvent(healthEventWithStatus model.HealthEventWithStatus) bool {
@@ -1241,7 +1260,7 @@ func (r *FaultRemediationReconciler) handleRemediationEvent(
 	nodeName := healthEvent.NodeName
 
 	if isPartialRecoveryRemediationEvent(healthEventWithStatus.HealthEventWithStatus) {
-		return r.handlePartialRecoveryEvent(ctx, nodeName, watcherInstance, eventWithToken, healthEventStore)
+		return r.handleRecoveredFault(ctx, healthEventWithStatus, watcherInstance, eventWithToken, healthEventStore)
 	}
 
 	res, err, done := r.trySkipNoRemediationNeeded(ctx, healthEventWithStatus, eventWithToken, watcherInstance,
@@ -1260,7 +1279,7 @@ func (r *FaultRemediationReconciler) handleRemediationEvent(
 		return res, err
 	}
 
-	// The checks above do not read the event's action. Everything below does, starting with
+	// The checks above do not read the event's action. Everything below reads the selected action, starting with
 	// the equivalence group.
 	groupConfig, res, err, done := r.groupConfigOrSkip(ctx, healthEventWithStatus, eventWithToken, watcherInstance,
 		healthEventStore, nodeName)
@@ -1396,8 +1415,8 @@ func recordCRStatusCheckError(ctx context.Context, span oteltrace.Span, nodeName
 func (r *FaultRemediationReconciler) groupConfigForEvent(ctx context.Context,
 	healthEventWithStatus *events.HealthEventDoc,
 ) (*common.EquivalenceGroupConfig, error) {
-	groupConfig, err := common.GetGroupConfigForEvent(r.Config.RemediationClient.GetConfig().RemediationActions,
-		healthEventWithStatus.HealthEvent)
+	groupConfig, err := common.GetGroupConfigForAction(r.Config.RemediationClient.GetConfig().RemediationActions,
+		healthEventWithStatus.ActionName(), healthEventWithStatus.HealthEvent)
 	if errors.Is(err, eventutil.ErrNoImpactedEntity) {
 		return nil, err
 	}
@@ -1410,9 +1429,10 @@ func (r *FaultRemediationReconciler) groupConfigForEvent(ctx context.Context,
 	return groupConfig, nil
 }
 
-// groupConfigOrSkip returns the event's equivalence group. It returns (nil, result, err, true)
-// when the event goes no further: it has no entity of its scoped type, so handleGroupConfigError
-// acknowledges or retries it, or its action is unsupported and trySkipUnsupportedAction skips it.
+// groupConfigOrSkip selects the event's action (see selectAction) and returns its equivalence group. It returns
+// (nil, result, err, true) when the event goes no further: its escalation ladder finished it, it has no entity of its
+// scoped type, so handleGroupConfigError acknowledges or retries it, or its action is unsupported and
+// trySkipUnsupportedAction skips it.
 func (r *FaultRemediationReconciler) groupConfigOrSkip(
 	ctx context.Context,
 	healthEventWithStatus *events.HealthEventDoc,
@@ -1421,6 +1441,11 @@ func (r *FaultRemediationReconciler) groupConfigOrSkip(
 	healthEventStore datastore.HealthEventStore,
 	nodeName string,
 ) (*common.EquivalenceGroupConfig, ctrl.Result, error, bool) {
+	if res, err, done := r.selectAction(ctx, ladderEvent{doc: healthEventWithStatus, eventWithToken: eventWithToken,
+		watcher: watcherInstance, store: healthEventStore}); done {
+		return nil, res, err, true
+	}
+
 	groupConfig, err := r.groupConfigForEvent(ctx, healthEventWithStatus)
 	if err != nil {
 		res, err := r.handleGroupConfigError(ctx, err, healthEventWithStatus, eventWithToken, watcherInstance,
@@ -1482,7 +1507,7 @@ func (r *FaultRemediationReconciler) trySkipUnsupportedAction(
 	}
 
 	if err := r.handleUnsupportedAction(ctx, healthEventWithStatus.HealthEventWithStatus,
-		healthEventWithStatus.ID); err != nil {
+		healthEventWithStatus.ID, healthEventWithStatus.ActionName()); err != nil {
 		return ctrl.Result{}, err, true
 	}
 
@@ -1839,8 +1864,10 @@ func (r *FaultRemediationReconciler) closeStaleEquivalentEventBatch(
 			continue
 		}
 
-		groupConfig, err := common.GetGroupConfigForEvent(
+		groupConfig, err := common.GetGroupConfigForAction(
 			r.Config.RemediationClient.GetConfig().RemediationActions,
+			events.SelectedAction(parsedEvent.HealthEvent,
+				parsedEvent.HealthEventStatus.GetRemediationDecision().GetAction()),
 			parsedEvent.HealthEvent,
 		)
 		if err != nil || groupConfig == nil || !groupConfigMatchesAny(groupConfig, coveredGroups) {
@@ -2020,8 +2047,13 @@ func (r *FaultRemediationReconciler) runLogCollectorAndRemediate(
 ) (ctrl.Result, error) {
 	span := tracing.SpanFromContext(ctx)
 
-	// Give up before log collection when the group is already capped; see tryStopIfAlreadyCapped.
+	// Give up before log collection when the group is already capped; see tryStopIfAlreadyCapped. The cap does not
+	// count a tier past the first of an escalation ladder.
 	maxAttempts := r.Config.RemediationClient.GetConfig().MaxRemediationAttempts
+	if healthEventWithStatus.Escalated {
+		maxAttempts = 0
+	}
+
 	if maxAttempts > 0 {
 		result, err, done := r.tryStopIfAlreadyCapped(ctx, nodeName, groupConfig.EffectiveEquivalenceGroup,
 			maxAttempts, eventWithToken, watcherInstance, healthEventStore)
@@ -2054,43 +2086,8 @@ func (r *FaultRemediationReconciler) runLogCollectorAndRemediate(
 	}
 
 	_, performRemediationErr := r.performRemediation(ctx, healthEventWithStatus, groupConfig)
-	if remediation.IsMaintenanceCRCollision(performRemediationErr) {
-		return r.leaveCollidedEventUnresolved(ctx, span, nodeName, groupConfig.EffectiveEquivalenceGroup,
-			maxAttempts > 0, performRemediationErr)
-	}
 
 	return r.recordRemediationResult(ctx, span, healthEventStore, eventWithToken, nodeName, performRemediationErr)
-}
-
-// leaveCollidedEventUnresolved handles an attempt that found another CR holding the generated name, or could not
-// verify the CR that holds it. The attempt created no CR, so it gives the attempt back to the group's budget. It
-// writes no FaultRemediated status and no checkpoint, and the error retries the event with backoff.
-func (r *FaultRemediationReconciler) leaveCollidedEventUnresolved(ctx context.Context, span oteltrace.Span,
-	nodeName, group string, attemptRecorded bool, collisionErr error,
-) (ctrl.Result, error) {
-	span.SetAttributes(attribute.String("fault_remediation.error.type", collisionErrorType(collisionErr)))
-
-	if !attemptRecorded {
-		return ctrl.Result{}, collisionErr
-	}
-
-	if err := r.annotationManager.ReleaseRemediationAttempt(ctx, nodeName, group); err != nil {
-		slog.ErrorContext(ctx, "Failed to release remediation attempt after a CR name collision",
-			"node", nodeName, "group", group, "error", err)
-
-		return ctrl.Result{}, errors.Join(collisionErr, err)
-	}
-
-	return ctrl.Result{}, collisionErr
-}
-
-// collisionErrorType returns the error_type metric label for a CR name collision.
-func collisionErrorType(err error) string {
-	if errors.Is(err, remediation.ErrMaintenanceCRUnverified) {
-		return "cr_target_unverified"
-	}
-
-	return "cr_target_mismatch"
 }
 
 // recordRemediationResult stores the outcome of a remediation attempt.
@@ -2251,15 +2248,24 @@ func (r *FaultRemediationReconciler) updateNodeRemediatedStatus(
 
 // recordRemediationDecision records the entry of maintenance.actions that fault-remediation
 // uses for the event, before the existing CR check, the log collector and the CR. With no stop,
-// the entry is the recommended action of the event.
+// the entry is the selected action of the event.
 func (r *FaultRemediationReconciler) recordRemediationDecision(
 	ctx context.Context,
 	healthEventStore datastore.HealthEventStore,
 	eventWithToken datastore.EventWithToken,
 	healthEventWithStatus *events.HealthEventDoc,
 ) error {
-	return r.storeRemediationDecision(ctx, healthEventStore, eventWithToken, healthEventWithStatus,
-		&protos.RemediationDecision{Action: model.GetEffectiveActionName(healthEventWithStatus.HealthEvent)})
+	decision := &protos.RemediationDecision{Action: healthEventWithStatus.ActionName()}
+
+	// The event of a fault that moves to its next tier can have the decision of the tier before, recorded while that
+	// tier still ran. The decision of the new tier replaces it.
+	recorded := healthEventWithStatus.HealthEventStatus.GetRemediationDecision()
+	if healthEventWithStatus.Escalation != nil && recorded != nil && !recorded.GetStopped() &&
+		recorded.GetAction() != decision.GetAction() {
+		healthEventWithStatus.HealthEventStatus.RemediationDecision = nil
+	}
+
+	return r.storeRemediationDecision(ctx, healthEventStore, eventWithToken, healthEventWithStatus, decision)
 }
 
 // storeRemediationDecision writes decision to the status of the event: an action, or a stop.

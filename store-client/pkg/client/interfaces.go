@@ -123,6 +123,13 @@ type ChangeStreamMetrics interface {
 	GetUnprocessedEventCount(ctx context.Context, lastProcessedID string) (int64, error)
 }
 
+// ResumePositionReporter reports whether a change stream watcher initialized from
+// a confirmed resume token rather than an initial or fallback starting position.
+// Implementations that cannot determine this return (false, false).
+type ResumePositionReporter interface {
+	HasConfirmedResumeToken() (confirmed bool, known bool)
+}
+
 // TokenConfig holds resume token configuration for change streams
 type TokenConfig struct {
 	ClientName      string
@@ -153,6 +160,12 @@ type UpdateResult struct {
 type SingleResult interface {
 	Decode(v any) error
 	Err() error
+}
+
+// DocumentDeleter deletes the documents that match a filter and reports how many. The MongoDB
+// client implements it for the health events cleanup, the only caller that deletes health events.
+type DocumentDeleter interface {
+	DeleteManyDocuments(ctx context.Context, filter any) (int64, error)
 }
 
 // Cursor represents a query result cursor

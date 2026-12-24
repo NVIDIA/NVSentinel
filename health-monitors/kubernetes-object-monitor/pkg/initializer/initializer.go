@@ -101,11 +101,15 @@ func InitializeAll(ctx context.Context, params Params) (*Components, error) {
 	// platform connector directly; otherwise the legacy socket dial runs, with
 	// its bounded wait for the socket file. The option hands the connection to
 	// the publisher, which closes it in Close.
-	_, pcClient, pubOpt, err := healthpub.DialFromEnvOr(func() (*grpc.ClientConn, error) {
-		return dialPlatformConnectorSocket(params.PlatformConnectorSocket, params.PlatformConnectorToken)
+	conn, pcClient, pubOpt, err := healthpub.DialFromEnvOr(func() (*grpc.ClientConn, error) {
+		return dialPlatformConnectorSocket(ctx, params.PlatformConnectorSocket, params.PlatformConnectorToken)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to platform connector: %w", err)
+	}
+
+	if os.Getenv("DATASTORE_PROVIDER") == "kubernetes" {
+		pcClient = publisher.WithNodeHealth(pcClient, pb.NewNodeHealthPublisherClient(conn))
 	}
 
 	pub := publisher.New(pcClient, params.PlatformConnectorSocket, pb.ProcessingStrategy(strategyValue), pubOpt)
@@ -374,12 +378,22 @@ func registerControllers(
 	policies []config.Policy,
 	maxConcurrentReconciles int,
 ) error {
-	annotationMgr := annotations.NewManager(mgr.GetClient())
+	annotationMgr := annotations.NewManagerWithReader(mgr.GetClient(), mgr.GetAPIReader())
+
+	kubernetesMode := os.Getenv("DATASTORE_PROVIDER") == "kubernetes"
+	if kubernetesMode {
+		key := client.ObjectKey{Namespace: os.Getenv("KOM_RECOVERY_NAMESPACE"), Name: os.Getenv("KOM_RECOVERY_CONFIGMAP")}
+		if key.Name != "" || key.Namespace != "" {
+			if err := annotationMgr.SetRecoveryConfigMap(key); err != nil {
+				return fmt.Errorf("configure recovery: %w", err)
+			}
+		}
+	}
 
 	// The manager cache has not started yet, so the saved match state is read through
 	// the API reader. Without this state, a resource that recovers or is deleted while
 	// the monitor is stopped never gets a healthy event, and its node stays cordoned.
-	allMatches, err := annotationMgr.LoadAllMatches(ctx, mgr.GetAPIReader())
+	allMatches, err := annotationMgr.LoadMatchesByResource(ctx, mgr.GetAPIReader())
 	if err != nil {
 		return fmt.Errorf("failed to load policy match state from node annotations: %w", err)
 	}
@@ -388,7 +402,8 @@ func registerControllers(
 
 	for gvk, policies := range gvkPolicies {
 		reconciler := controller.NewResourceReconciler(mgr.GetClient(), evaluator, pub, annotationMgr, policies, gvk)
-		restored := restoredEventSource(reconciler.RestoreState(allMatches))
+		reconciler.KeepInitialNode = !kubernetesMode
+		restored := restoredEventSource(reconciler.RestoreMatches(allMatches))
 
 		if err := ctrl.NewControllerManagedBy(mgr).
 			For(newUnstructuredForGVK(gvk)).
@@ -420,17 +435,37 @@ func restoredEventSource(events []event.GenericEvent) <-chan event.GenericEvent 
 	return ch
 }
 
-func dialPlatformConnectorSocket(socket, tokenPath string) (*grpc.ClientConn, error) {
+// sleepWithContext sleeps for d or returns ctx.Err() if the context is canceled first.
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func dialPlatformConnectorSocket(ctx context.Context, socket, tokenPath string) (*grpc.ClientConn, error) {
 	socketPath := strings.TrimPrefix(socket, "unix://")
 
 	slog.Info("Dialing platform connector", "socket", socket, "tokenAuthEnabled", tokenPath != "")
 
 	for attempt := 1; attempt <= 10; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("context canceled before dial attempt %d: %w", attempt, err)
+		}
+
 		if _, err := os.Stat(socketPath); err != nil {
 			slog.Warn("Platform connector socket not found", "attempt", attempt, "path", socketPath)
 
 			if attempt < 10 {
-				time.Sleep(time.Duration(attempt) * time.Second)
+				if sleepErr := sleepWithContext(ctx, time.Duration(attempt)*time.Second); sleepErr != nil {
+					return nil, fmt.Errorf("platform connector dial retry canceled: %w", sleepErr)
+				}
+
 				continue
 			}
 
@@ -442,7 +477,10 @@ func dialPlatformConnectorSocket(socket, tokenPath string) (*grpc.ClientConn, er
 			slog.Warn("Failed to create gRPC client", "attempt", attempt, "error", err)
 
 			if attempt < 10 {
-				time.Sleep(time.Duration(attempt) * time.Second)
+				if sleepErr := sleepWithContext(ctx, time.Duration(attempt)*time.Second); sleepErr != nil {
+					return nil, fmt.Errorf("platform connector dial retry canceled: %w", sleepErr)
+				}
+
 				continue
 			}
 

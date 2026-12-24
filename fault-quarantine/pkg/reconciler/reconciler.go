@@ -459,7 +459,7 @@ func (r *Reconciler) SetupNodeInformerCallbacks() {
 		slog.Info("Set currentQuarantinedNodes to 0 for deleted quarantined node", "node", nodeName)
 	})
 
-	r.k8sClient.NodeInformer.SetOnLastGPUNodeDeletedCallback(func() {
+	r.k8sClient.NodeInformer.SetOnLastManagedNodeDeletedCallback(func() {
 		if r.breakerActive() {
 			r.forgetDeletedNodes()
 		}
@@ -1882,6 +1882,21 @@ func (r *Reconciler) updateSessionActionMetrics(update sessionActionUpdate) {
 	}
 }
 
+// recoveryNotUpdated returns the error of a failed node update for a healthy health event. It marks the error with
+// errQuarantinedNodeNotUpdated, so the event gets no status and cold start replays it, as for a failed quarantine.
+// Nothing retries an event that has a status, and the node would keep the check that recovered.
+//
+// The API server or an admission webhook can refuse the content of the update. That is a 422, 400 or 403, as
+// isRefusedContent tells it in Kubernetes mode. A replay sends the same update and is refused the same way. So such an
+// error is permanent. The event keeps its AlreadyQuarantined status, and a cold start that replays it does not stop.
+func recoveryNotUpdated(err error) error {
+	if isRefusedContent(err) {
+		return coldstart.PermanentError(err)
+	}
+
+	return fmt.Errorf("%w: %w", errQuarantinedNodeNotUpdated, err)
+}
+
 func (r *Reconciler) handleQuarantinedNode(
 	ctx context.Context,
 	event *protos.HealthEvent,
@@ -1953,7 +1968,7 @@ func (r *Reconciler) handleQuarantinedNode(
 			attribute.String("fault_quarantine.error.message", err.Error()),
 		)
 
-		return true, err
+		return true, recoveryNotUpdated(err)
 	}
 
 	if updatedHealthEventsMap.IsEmpty() {
@@ -2125,7 +2140,7 @@ func joinFilter(
 
 	return func(key healthEventsAnnotation.HealthEventKey) bool {
 		entry, ok := held.Events[key]
-		kept := ok && entry.GetRecommendedAction() != event.GetRecommendedAction() && newer(entry)
+		kept := ok && !healthEventsAnnotation.SameAction(entry, event) && newer(entry)
 
 		return recovered(key) && !kept
 	}
@@ -2306,7 +2321,9 @@ func (r *Reconciler) performUncordon(
 			attribute.String("fault_quarantine.error.message", err.Error()),
 		)
 
-		return true, fmt.Errorf("failed to untaint and uncordon node %s: %w", event.NodeName, err)
+		// As when the annotation update fails, the event gets no status unless the update was refused, so cold start
+		// replays it. Otherwise the node would stay cordoned although every check recovered.
+		return true, recoveryNotUpdated(fmt.Errorf("failed to untaint and uncordon node %s: %w", event.NodeName, err))
 	}
 
 	r.updateUncordonMetrics(ctx, event.NodeName, taintsToBeRemoved, ruleLabelsToRemove, isUnCordon)

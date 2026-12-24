@@ -245,7 +245,7 @@ func (r *Reconciler) runSteps2And3(ctx context.Context, name string, p *plan) er
 	}
 
 	if len(p.matches) > 0 {
-		if err := r.quarantineFaults(ctx, p.v, name, p.matches); err != nil {
+		if err := r.quarantineFaults(ctx, name, p); err != nil {
 			return err
 		}
 	}
@@ -620,15 +620,26 @@ type stepTwo struct {
 // quarantineFaults runs step 2 for the faults that a rule matches (ADR-067 step 2). It applies them to the Node in one
 // update. Then it records the start of a session when the update started one, as ADR-067 orders: Node first, record
 // second. A failed update ends the pass, so this pass releases nothing (ADR-067 safety rules).
-func (r *Reconciler) quarantineFaults(
-	ctx context.Context, v *datastore.NodeView, name string, faults []*protos.HealthEvent,
-) error {
-	matches, err := r.matchActions(ctx, v, faults)
+//
+// Before the update, it reads the object again, as step 3 does before a release. Thus a view whose faults cleared
+// quarantines nothing. The TTL controller deletes an object only after it stays unchanged for the idle time, at least
+// one minute, and the pass ends within cancelAttemptTimeout. So the delete cannot come between the update and the
+// record.
+func (r *Reconciler) quarantineFaults(ctx context.Context, name string, p *plan) error {
+	matches, err := r.matchActions(ctx, p.v, p.matches)
 	if err != nil {
 		return err
 	}
 
-	res, err := r.applyMatches(ctx, name, matches)
+	if err := r.nodeStore.Recheck(ctx, p.v); err != nil {
+		if !errors.Is(err, datastore.ErrViewChanged) {
+			metrics.ProcessingErrors.WithLabelValues("unmarshal_error").Inc() // as a failed View
+		}
+
+		return fmt.Errorf("failed to read the NodeHealth object of node %s before the quarantine: %w", name, err)
+	}
+
+	res, err := r.applyMatches(ctx, name, matches, p)
 	if isRefusedContent(err) && len(matches) > 1 {
 		res, err = r.applyEachMatch(ctx, name, matches)
 	}
@@ -645,7 +656,7 @@ func (r *Reconciler) quarantineFaults(
 		return nil
 	}
 
-	return recorded(r.nodeStore.RecordQuarantine(ctx, v, datastore.Quarantine{DryRun: r.config.DryRun}),
+	return recorded(r.nodeStore.RecordQuarantine(ctx, p.v, datastore.Quarantine{DryRun: r.config.DryRun}),
 		name, "the quarantine")
 }
 
@@ -684,7 +695,9 @@ func (r *Reconciler) matchActions(
 // Known limit: each join parses and writes the whole annotation. So a pass with n matching faults does JSON work in the
 // order of n squared. A conflict runs the mutator again. A full failure of an HGX node is 235 faults and a 121 KB
 // annotation. If this shows in CPU profiles, parse the annotation once for each run of the mutator.
-func (r *Reconciler) applyMatches(ctx context.Context, name string, matches []match) (stepTwo, error) {
+func (r *Reconciler) applyMatches(
+	ctx context.Context, name string, matches []match, p *plan,
+) (stepTwo, error) {
 	var res stepTwo
 
 	err := r.k8sClient.UpdateNode(ctx, name, func(n *corev1.Node) error {
@@ -712,6 +725,15 @@ func (r *Reconciler) applyMatches(ctx context.Context, name string, matches []ma
 			res.joins = append(res.joins, join)
 		}
 
+		// Old and new keys together can exceed the Node annotation limit, and the cache omits
+		// unrelated annotations. Reclaim proven clears in the same patch as the complete batch.
+		// A failed patch or a per-fault retry clears nothing. Step 3 still owns the last key.
+		if p != nil && p.release {
+			_, err := removeClearedKeys(n, removable(p.v))
+
+			return err
+		}
+
 		return nil
 	})
 	if err != nil {
@@ -731,7 +753,7 @@ func (r *Reconciler) applyEachMatch(ctx context.Context, name string, matches []
 	)
 
 	for _, m := range matches {
-		one, err := r.applyMatches(ctx, name, []match{m})
+		one, err := r.applyMatches(ctx, name, []match{m}, nil)
 		if err != nil {
 			errs = append(errs, err)
 

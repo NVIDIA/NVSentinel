@@ -38,6 +38,9 @@ spec:
         {{- include "gpu-health-monitor.selectorLabels" . | nindent 8 }}
         nvsentinel.nvidia.com/managed: "true"
     spec:
+      serviceAccountName: {{ include "gpu-health-monitor.fullname" . }}
+      # The monitor does not call the Kubernetes API.
+      automountServiceAccountToken: false
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}

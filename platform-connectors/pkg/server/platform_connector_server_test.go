@@ -214,6 +214,178 @@ func newServer(c connectors.Connector, p *pipeline.Pipeline) *PlatformConnectorS
 	return &PlatformConnectorServer{Pipeline: p, Connector: c}
 }
 
+type cancelLookup struct{ cancel context.CancelFunc }
+
+func (c cancelLookup) Name() string { return "cancel-lookup" }
+
+func (c cancelLookup) Transform(_ context.Context, _ *pb.HealthEvent) error {
+	c.cancel()
+
+	return nil
+}
+
+func TestHealthEventOccurredV1_CancelledDuringLookup_DoesNotEnqueue(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	q := ringbuffer.NewRingBuffer("test-lookup-cancel", t.Context())
+	t.Cleanup(q.ShutDownHealthMetricQueue)
+	s := newServer(nil, pipeline.New(cancelLookup{cancel}, &storeOnlyTransformer{checkName: "check"}))
+	s.BeforeDedup = q
+	s.Limits.Add(q, 1)
+	batch := keyedBatch("first", "node-a")
+	_, err := s.HealthEventOccurredV1(ctx, batch)
+	require.Equal(t, codes.Canceled, status.Code(err))
+	require.Zero(t, q.CurrentLength())
+	require.Equal(t, pb.ProcessingStrategy_EXECUTE_REMEDIATION, batch.Events[0].ProcessingStrategy)
+
+	_, err = s.HealthEventOccurredV1(t.Context(), keyedBatch("retry", "node-a"))
+	require.NoError(t, err)
+	require.Equal(t, 1, q.CurrentLength())
+
+	_, err = s.HealthEventOccurredV1(t.Context(), keyedBatch("full", "node-a"))
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	require.Equal(t, 1, q.CurrentLength())
+	item, quit := q.Dequeue()
+	require.False(t, quit)
+	require.Equal(t, pb.ProcessingStrategy_STORE_ONLY, item.Events.Events[0].ProcessingStrategy)
+	q.HealthMetricEleProcessingCompleted(item)
+}
+
+// socketStage wraps a real deduplication pipeline or a lookup so a test
+// can cancel a request at a specific point in the batch.
+type socketStage struct {
+	name string
+	run  func(context.Context, *pb.HealthEvent)
+}
+
+func (s socketStage) Name() string { return s.name }
+
+func (s socketStage) Transform(ctx context.Context, e *pb.HealthEvent) error {
+	s.run(ctx, e)
+
+	return nil
+}
+
+func TestHealthEventOccurredV1_SocketBatch_CancellationAtDedupBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		cancelDuringDedup bool
+	}{
+		{name: "second lookup rejects the batch"},
+		{name: "first dedup accepts the entire batch", cancelDuringDedup: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			dedup := dedupPipeline(t, "check")
+			lookup := socketStage{"lookup", func(_ context.Context, event *pb.HealthEvent) {
+				if !tc.cancelDuringDedup && event.NodeName == "node-b" {
+					cancel()
+				}
+			}}
+			last := socketStage{pipeline.DeduplicatorStage, func(ctx context.Context, event *pb.HealthEvent) {
+				dedup.Process(ctx, event)
+				if tc.cancelDuringDedup && event.NodeName == "node-a" {
+					cancel()
+				}
+			}}
+			store := ringbuffer.NewRingBuffer("socket-store", t.Context())
+			conditions := ringbuffer.NewRingBuffer("socket-conditions", t.Context())
+			t.Cleanup(store.ShutDownHealthMetricQueue)
+			t.Cleanup(conditions.ShutDownHealthMetricQueue)
+			s := newServer(conditions, pipeline.New(lookup, last))
+			s.BeforeDedup = store
+			s.Limits.Add(store, 1)
+			s.Limits.Add(conditions, 1)
+
+			// Socket requests have no idempotency key. Resend a fresh copy.
+			batch := &pb.HealthEvents{Events: []*pb.HealthEvent{
+				{NodeName: "node-a", CheckName: "check"},
+				{NodeName: "node-b", CheckName: "check"},
+			}}
+			execute := pb.ProcessingStrategy_EXECUTE_REMEDIATION
+			retry := execute
+			_, err := s.HealthEventOccurredV1(ctx, cloneBatch(batch))
+			if tc.cancelDuringDedup {
+				require.NoError(t, err)
+				checkQueuedStrategies(t, store, execute)
+				checkQueuedStrategies(t, conditions, execute)
+				retry = pb.ProcessingStrategy_STORE_AND_ANALYSE
+			} else {
+				require.Equal(t, codes.Canceled, status.Code(err))
+				require.Zero(t, store.CurrentLength())
+				require.Zero(t, conditions.CurrentLength())
+			}
+
+			_, err = s.HealthEventOccurredV1(t.Context(), cloneBatch(batch))
+			require.NoError(t, err)
+			checkQueuedStrategies(t, store, execute)
+			checkQueuedStrategies(t, conditions, retry)
+		})
+	}
+}
+
+func checkQueuedStrategies(t *testing.T, queue *ringbuffer.RingBuffer, want pb.ProcessingStrategy) {
+	t.Helper()
+	require.Equal(t, 1, queue.CurrentLength())
+	item, quit := queue.Dequeue()
+	require.False(t, quit)
+	defer queue.HealthMetricEleProcessingCompleted(item)
+
+	require.Equal(t, []pb.ProcessingStrategy{want, want}, strategies(item.Events))
+}
+
+// A slow condition update must not leave half a cancelled batch in the store.
+// Count in-flight writes until the last attempt, including a failed attempt.
+func TestHealthEventOccurredV1_FullQueue_ReservesBothOrNeither(t *testing.T) {
+	ctx := t.Context()
+	store := ringbuffer.NewRingBuffer("test-store-limit", ctx)
+	conditions := ringbuffer.NewRingBuffer("test-condition-limit", ctx)
+	t.Cleanup(store.ShutDownHealthMetricQueue)
+	t.Cleanup(conditions.ShutDownHealthMetricQueue)
+
+	s := newServer(conditions, nil)
+	s.BeforeDedup = store
+	s.Limits.Add(store, 1)
+	s.Limits.Add(conditions, 1)
+
+	start := time.Now()
+	_, err := s.HealthEventOccurredV1(ctx, keyedBatch("open", "node-a"))
+	require.NoError(t, err)
+	item, quit := store.Dequeue()
+	require.False(t, quit)
+	require.False(t, item.EnqueuedAt.Before(start))
+	store.HealthMetricEleProcessingCompleted(item)
+	pending, quit := conditions.Dequeue()
+	require.False(t, quit)
+
+	limited, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+
+	_, err = s.HealthEventOccurredV1(limited, keyedBatch("late", "node-a"))
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	require.Zero(t, store.CurrentLength())
+	require.Zero(t, conditions.CurrentLength())
+	conditions.Discard(pending)
+
+	retry, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
+
+	_, err = s.HealthEventOccurredV1(retry, keyedBatch("retry", "node-a"))
+	require.NoError(t, err)
+	require.Equal(t, 1, store.CurrentLength())
+	require.Equal(t, 1, conditions.CurrentLength())
+
+	for _, q := range []*ringbuffer.RingBuffer{store, conditions} {
+		next, quit := q.Dequeue()
+		require.False(t, quit)
+		require.False(t, next.EnqueuedAt.Before(item.EnqueuedAt))
+		q.HealthMetricEleProcessingCompleted(next)
+	}
+}
+
 // TestDispatch_AcknowledgesWhenTheConnectorAccepts: the happy path applies the
 // defaults, hands the batch to the connector and acknowledges.
 func TestDispatch_AcknowledgesWhenTheConnectorAccepts(t *testing.T) {
@@ -241,6 +413,40 @@ func TestDispatch_ConnectorFailureIsNotAcknowledged(t *testing.T) {
 
 // TestDispatch_RejectsBeforeAnySideEffect: an invalid batch is rejected
 // before the pipeline or the connector see anything.
+// TestDispatch_RejectsAnInvalidEscalationLadder: a batch with a ladder that has no entries, or with entries on
+// another action, is rejected before it reaches the store. A valid ladder is accepted.
+func TestDispatch_RejectsAnInvalidEscalationLadder(t *testing.T) {
+	tests := []struct {
+		name     string
+		action   pb.RecommendedAction
+		entries  []string
+		wantCode codes.Code
+	}{
+		{name: "valid ladder", action: pb.RecommendedAction_USE_ESCALATION_LADDER,
+			entries: []string{"COMPONENT_RESET", "RESTART_BM"}, wantCode: codes.OK},
+		{name: "ladder with no entries", action: pb.RecommendedAction_USE_ESCALATION_LADDER,
+			wantCode: codes.InvalidArgument},
+		{name: "entries on another action", action: pb.RecommendedAction_RESTART_BM,
+			entries: []string{"COMPONENT_RESET"}, wantCode: codes.InvalidArgument},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := &fakeConnector{}
+			he := keyedBatch("batch-1", "node-a")
+			he.Events[0].RecommendedAction = tt.action
+			he.Events[0].EscalationActions = tt.entries
+
+			_, err := newServer(store, nil).HealthEventOccurredV1(context.Background(), he)
+			require.Equal(t, tt.wantCode, status.Code(err))
+
+			if tt.wantCode != codes.OK {
+				require.Zero(t, store.calls.Load())
+			}
+		})
+	}
+}
+
 func TestDispatch_RejectsBeforeAnySideEffect(t *testing.T) {
 	store := &fakeConnector{}
 	he := keyedBatch("batch-1", "node-a")

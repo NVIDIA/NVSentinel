@@ -121,6 +121,58 @@ When Percona is enabled, you configure the replica set under `psmdb-db` instead 
 
 The chart-generated `MONGODB_URI` follows the selected backend automatically (`mongodb-headless` for Bitnami, `mongodb-rs0` for Percona). If you set `global.datastore.connection.host` explicitly in your values, it must match the backend you selected.
 
+### Using an operator from an external catalog
+
+Set `usePerconaOperator: true` and `bundlePerconaOperator: false` together to use the Percona backend without the vendored `psmdb-operator` chart. Use this when an operator from an external catalog, such as the OpenShift OperatorHub, already runs in the cluster and manages the `PerconaServerMongoDB` CRD and controller. Run the external operator in the release namespace. `mongodb-networkpolicy` opens port 27017 only to the release namespace, so an operator in another namespace, such as a cluster-wide OperatorHub install, cannot reach the replica set.
+
+```yaml
+mongodb-store:
+  useBitnami: false
+  usePerconaOperator: true
+  bundlePerconaOperator: false
+```
+
+The `psmdb-db` dependency still deploys. It creates the `PerconaServerMongoDB` custom resource that the external operator reconciles. Install and set up the external operator yourself, with a version that agrees with `crVersion` under the same rules as [Percona versions](#percona-versions).
+
+Also set `psmdb-operator.image.tag` to the external operator's version:
+
+```yaml
+mongodb-store:
+  useBitnami: false
+  usePerconaOperator: true
+  bundlePerconaOperator: false
+  psmdb-operator:
+    image:
+      tag: "1.23.0"
+```
+
+Disabling the bundled chart removes its default values along with its templates, so `psmdb-operator.image.tag` is empty unless you set it. The [Percona versions](#percona-versions) consistency checks compare this value against the other declared versions, and skip silently when it is empty. Set `psmdb-operator.image.tag` to keep those render-time checks active with an external operator.
+
+Setting the tag does not enable [the deployed-resource check](#checking-the-deployed-resource). That check is off by default. Set `mongodb-store.validateDeployedCrVersion: true` as well if you also want the deployed `PerconaServerMongoDB` resource checked against the tag.
+
+If you leave `bundlePerconaOperator` unset, `usePerconaOperator` alone controls the `psmdb-operator` dependency, so existing installations are unaffected.
+
+Percona says ownership is unpredictable when two operators watch the same namespace. Do not let the external operator reconcile the `PerconaServerMongoDB` resource while the bundled operator still runs. Stop the bundled operator first, and confirm it stopped, before you start the external operator.
+
+To move an existing release from the bundled operator to an external one, follow these steps in order:
+
+1. Under Argo CD, pause automated sync for the Application. This stops a sync from running between the steps below.
+2. Annotate each Percona CRD in the cluster with `argocd.argoproj.io/sync-options: Prune=false`: `perconaservermongodbs.psmdb.percona.com`, `perconaservermongodbbackups.psmdb.percona.com`, `perconaservermongodbrestores.psmdb.percona.com` and `perconaservermongodbclustersyncs.psmdb.percona.com`.
+3. Set `psmdb-operator.replicaCount: 0`, with `bundlePerconaOperator` still `true`, and sync or apply the change. This scales down the bundled operator Deployment through the declared Helm value, so an automated sync cannot restart it. The CRDs, the `PerconaServerMongoDB` resource and the replica set keep running; only the operator stops reconciling them.
+4. Confirm the bundled operator stopped: wait until its Deployment has zero ready replicas.
+5. Install the external operator in the release namespace. Confirm it reconciles the `PerconaServerMongoDB` resource, for example through its logs or a rise in the resource's `status.observedGeneration`.
+6. Confirm each Percona CRD still carries the `Prune=false` annotation from step 2, and add the `argocd.argoproj.io/compare-options: IgnoreExtraneous` annotation to each one. An OLM install, or a sync that uses the `Replace=true` sync option, replaces the CRD definition and drops both annotations. Reapply any annotation that a CRD lost.
+7. Set `bundlePerconaOperator: false` and sync that revision by hand, with pruning enabled. `Prune=false` from step 6 stops this sync from deleting the retained CRDs; `IgnoreExtraneous` keeps them out of the sync-status diff, so the Application reaches `Synced`.
+8. Resume automated sync.
+
+Resuming automated sync before step 7 finishes risks self-heal: Argo CD would reconcile against the commit that still tracks the CRDs, and a sync at that point can re-strip the annotations you confirmed in step 6.
+
+The upgrade in step 7 deletes the bundled operator Deployment, which step 3 already scaled to zero, so no operator loses reconciliation at that point. The external operator from step 5 already owns the resource.
+
+Step 2 applies only under Argo CD. Native Helm does not prune CRDs on `helm upgrade`. Under Argo CD, the rendered manifest stops including the CRDs once `bundlePerconaOperator` is `false`, so a sync with pruning enabled deletes them, which deletes the `PerconaServerMongoDB` resource with them. Argo CD reads the `Prune=false` annotation from the live CRD once the CRD leaves the rendered manifest, so annotating the CRD before that sync protects it from every later prune-enabled sync, not only the next one. Disabling pruning for a single sync does not give this protection, because the CRD stays tracked by the Application and a later sync with pruning enabled can still delete it. Pausing automated sync at step 1, checking the annotations again at step 6, and keeping sync paused until step 7 completes, close the window where an external installer, a sync, or a self-heal replaces the CRD and removes that protection.
+
+Without `IgnoreExtraneous`, the Application would show the retained CRDs as `OutOfSync` from step 7 onward, because the rendered manifest no longer declares them, which could tempt someone to remove `Prune=false` just to clear that state. That would remove the only annotation that stops the sync from deleting the CRDs; `IgnoreExtraneous` only changes what counts toward the sync-status diff, not what gets pruned. Setting `IgnoreExtraneous` in step 6 removes the temptation instead: Argo CD excludes the retained CRDs from the sync-status diff, so the Application reaches `Synced`, while `Prune=false` keeps protecting them from deletion.
+
 ### Percona versions
 
 Three values carry the Percona **operator** version and must agree, because the init container runs the operator image:
@@ -552,6 +604,33 @@ They also create a new Job when the Job pod changes, for example `mongodb.nodeSe
 mongodb-store:
   collectionExpirySeconds: 604800  # 7 days
 ```
+
+### Expiry with fault-quarantine
+
+With `AllowCompletion`, a drain can outlast the retention period. node-drainer still needs the original event to finish the drain. fault-remediation needs that event after the drain finishes. A TTL index can delete it while either component waits.
+
+With `global.faultQuarantine.enabled=true`, the bundled MongoDB init Job or the external MongoDB setup Job sets the TTL index on `HealthEvents.createdAt` to four times `collectionExpirySeconds`. Only the fault-quarantine workload runs cleanup. If it stops, or its image has no cleanup, the TTL index deletes events at four times the retention period. The TTL index also deletes an event that cleanup keeps when the event reaches that age. With fault-quarantine disabled, the Job sets the TTL index to `collectionExpirySeconds`. `MaintenanceEvents` keeps its own TTL index in both cases.
+
+For external MongoDB with `global.datastore.setupJob.enabled=false`, the operator manages indexes and retention. The chart does not start cleanup or change the indexes. A setup Job that ran with fault-quarantine enabled left the TTL index at four times the retention period. Before disabling the setup Job, set the TTL index to the retention period you need, or arrange another retention policy. A TTL index on `HealthEvents.createdAt` can delete active work.
+
+Cleanup runs at startup and hourly. It scans up to 100 batches of 1,000 expired events per pass and resumes a backlog after one minute. It applies these rules to events older than `collectionExpirySeconds`:
+
+- Keep every drain with status `InProgress`.
+- Keep `Quarantined` and `AlreadyQuarantined` events if the node has a recent event and no later `UnQuarantined` or `Cancelled` event ended the session. A recent event falls within the retention period.
+- For an open session on a quiet node, keep a pending `Succeeded` or `AlreadyDrained` event for one retention period after `drainfinishtimestamp`. This extra time applies only when the timestamp exists and `faultremediated` is unset. After that interval, a silent node can lose its pending event.
+- Remove expired session records before their end markers. Keep the markers while an earlier drain in progress or quarantine record still needs them.
+
+The chart mounts the retention setting from a ConfigMap. Kubernetes propagates changes asynchronously. The cleaner reads the mounted value for each batch and checks it again before deletion. An invalid or unreadable value stops the pass. No pod restart is required.
+
+Each cleanup query has a time limit of one minute. Cleanup logs and keeps an expired event that it cannot decode. The TTL index deletes that event at four times the retention period.
+
+When increasing retention, the old value still applies until each cleaner observes the change. Check the ConfigMap and each fault-quarantine pod's latest `Using MongoDB health event retention` log entry for the new `seconds` value. This can take another cleanup interval. For a strict cutover, stop the cleaners before the change and start them after verifying the ConfigMap. Pausing fault-quarantine also pauses its fault processing.
+
+**Upgrade and rollback**
+
+After an upgrade, check the Job result. When cleanup is enabled, confirm that the TTL index on `HealthEvents.createdAt` has four times the retention period. The old value can still expire events until the Job updates the index. Cleanup cannot restore deleted events.
+
+Before disabling fault-quarantine or rolling back to a chart that restores the shorter TTL, pause new fault processing. Let outstanding drains, remediations and dependent quarantine sessions finish. Verify that no active task still needs an expired event. Restoring the shorter TTL can delete those records without a grace period.
 
 ### SCRAM Application User
 

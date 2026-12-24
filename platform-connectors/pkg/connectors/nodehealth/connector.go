@@ -14,7 +14,8 @@
 
 // Package nodehealth is the store connector of Kubernetes mode (ADR-067). It writes each batch to the
 // NodeHealth objects of its nodes through the kubernetes datastore provider. The deployment platform
-// connector writes before it replies. The DaemonSet replies first and writes from its queue, with retries.
+// connector writes before it replies. The DaemonSet writes from its queue and
+// replies first unless the report specifies a target Node UID.
 package nodehealth
 
 import (
@@ -23,6 +24,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -32,6 +34,7 @@ import (
 
 	"github.com/nvidia/nvsentinel/commons/pkg/auditlogger"
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/connectors"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/kubeconfig"
@@ -40,6 +43,8 @@ import (
 )
 
 var (
+	errGuardExcluded = errors.New("UID-bound health event is excluded from NodeHealth storage")
+
 	writes = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "platform_connector_nodehealth_writes_total",
 		Help: "Writes of NodeHealth objects, by node and reason (open, change, clear, report_again, " +
@@ -71,13 +76,16 @@ type Connector struct {
 	// ringBuffer is the queue that the DaemonSet loop drains, nil in the deployment role.
 	ringBuffer *ringbuffer.RingBuffer
 	maxRetries int
+	// retryWindow keeps a failed batch in the DaemonSet loop, once maxRetries are used, until this time has passed
+	// since its first attempt.
+	retryWindow time.Duration
 }
 
 // Initialize returns a Connector that writes with a Kubernetes client rate limited to qps and burst. It checks
 // that the installed NodeHealth CRD has each field of spec, because helm upgrade does not update CRDs.
 func Initialize(
 	ctx context.Context, ringBuffer *ringbuffer.RingBuffer, kubeconfigPath string, qps float32, burst int,
-	copyIdleTime time.Duration, maxRetries int,
+	copyIdleTime time.Duration, maxRetries int, retryWindow time.Duration,
 ) (*Connector, error) {
 	cfg, err := kubeconfig.Load(kubeconfigPath)
 	if err != nil {
@@ -99,14 +107,21 @@ func Initialize(
 	}
 
 	slog.InfoContext(ctx, "Initialized the Kubernetes store connector", "copyIdleTime", copyIdleTime,
-		"maxRetries", maxRetries)
+		"maxRetries", maxRetries, "retryWindow", retryWindow)
 
-	return New(k8sstore.NewWriter(c, copyIdleTime), ringBuffer, maxRetries), nil
+	connector := New(k8sstore.NewWriter(c, copyIdleTime), ringBuffer, maxRetries)
+	connector.retryWindow = retryWindow
+
+	return connector, nil
 }
 
 // New returns a Connector that writes with writer. ringBuffer is nil in the deployment role.
 func New(writer *k8sstore.Writer, ringBuffer *ringbuffer.RingBuffer, maxRetries int) *Connector {
 	registerMetrics.Do(func() { prometheus.MustRegister(writes, rejectedFaults, droppedFaults) })
+
+	if ringBuffer != nil {
+		ringBuffer.EnableTargetUIDCompletion()
+	}
 
 	return &Connector{writer: writer, ringBuffer: ringBuffer, maxRetries: maxRetries}
 }
@@ -119,7 +134,10 @@ func New(writer *k8sstore.Writer, ringBuffer *ringbuffer.RingBuffer, maxRetries 
 //
 // The monitor sends the batch again after each of these codes.
 func (c *Connector) ProcessBatch(ctx context.Context, he *pb.HealthEvents) error {
-	_, err := c.apply(ctx, connectors.Connection(ctx), he.GetEvents())
+	events, err := remediable(he.GetEvents())
+	if err == nil {
+		_, err = c.apply(ctx, connectors.Connection(ctx), events, time.Time{})
+	}
 
 	switch {
 	case err == nil:
@@ -132,8 +150,10 @@ func (c *Connector) ProcessBatch(ctx context.Context, he *pb.HealthEvents) error
 }
 
 // apply writes the events that can change the cluster, and counts what it wrote.
-func (c *Connector) apply(ctx context.Context, conn uint64, events []*pb.HealthEvent) (k8sstore.Result, error) {
-	result, err := c.writer.ApplyHealthEvents(ctx, conn, remediable(events))
+func (c *Connector) apply(
+	ctx context.Context, conn uint64, events []*pb.HealthEvent, enqueuedAt time.Time,
+) (k8sstore.Result, error) {
+	result, err := c.writer.ApplyQueuedHealthEvents(ctx, conn, events, enqueuedAt)
 
 	for _, write := range result.Writes {
 		for _, reason := range write.Reasons {
@@ -150,21 +170,32 @@ func (c *Connector) apply(ctx context.Context, conn uint64, events []*pb.HealthE
 // STORE_AND_ANALYSE events must not change the cluster, and Kubernetes mode keeps no record of them. The
 // server gives this connector the events as they are before the deduplication stage. So a wrong repeat mark
 // of that stage cannot hide a fault.
-func remediable(events []*pb.HealthEvent) []*pb.HealthEvent {
+func remediable(events []*pb.HealthEvent) ([]*pb.HealthEvent, error) {
 	var selected []*pb.HealthEvent
 
 	for _, event := range events {
-		if event.GetProcessingStrategy() == pb.ProcessingStrategy_EXECUTE_REMEDIATION {
+		execute := event.GetProcessingStrategy() == pb.ProcessingStrategy_EXECUTE_REMEDIATION
+		if uid, guarded := event.GetMetadata()[model.MetadataTargetNodeUID]; guarded &&
+			(uid == "" || !execute ||
+				(!event.GetIsHealthy() && !event.GetIsFatal() && !event.GetQuarantineOverrides().GetForce())) {
+			return nil, errGuardExcluded
+		}
+
+		if execute {
 			selected = append(selected, event)
 		}
 	}
 
-	return selected
+	return selected, nil
 }
 
 // FetchAndProcessHealthMetric is the DaemonSet loop: it writes the queued batches in order until its queue
 // is shut down and empty, or ctx ends.
 func (c *Connector) FetchAndProcessHealthMetric(ctx context.Context) {
+	stop := context.AfterFunc(ctx, c.ringBuffer.ShutDownHealthMetricQueue)
+	defer stop()
+	defer c.ringBuffer.DiscardRemaining()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -185,33 +216,134 @@ func (c *Connector) FetchAndProcessHealthMetric(ctx context.Context) {
 			batchCtx, span := tracing.StartSpanWithLinkFromSpanContext(
 				ctx, item.ParentSpanContext, "platform_connector.nodehealth.write_queued_batch")
 
-			if err := c.writeWithRetry(batchCtx, item); err != nil {
+			writeCtx, cancel := item.ProcessingContext(batchCtx)
+			err := c.writeWithRetry(writeCtx, item)
+
+			cancel()
+
+			if err != nil {
 				tracing.RecordError(span, err)
 			}
 
 			span.End()
-			c.ringBuffer.HealthMetricEleProcessingCompleted(item)
+			c.ringBuffer.Complete(item, err)
 		}
 	}
 }
 
-// writeWithRetry writes one queued batch. After a failure, it tries the batch again in place with
-// exponential backoff, up to maxRetries times. The loop holds the batch meanwhile, so the batches of a
-// monitor are written in the order that it sent them. After the last retry, or when ctx ends, it drops the
-// batch. It counts the new faults that found no room at the last attempt. The events of the batch that it
-// wrote stay written.
-func (c *Connector) writeWithRetry(ctx context.Context, item *ringbuffer.QueuedHealthEvents) error {
-	delay, maxDelay := c.ringBuffer.RetryDelays()
+// Ordinary batches keep the writer's batch retry policy. A UID mismatch is
+// permanent only for its node. Keep all events for that node together, in
+// order, so a stale guard cannot leave a partial write on the replacement.
+func retryGroups(events []*pb.HealthEvent) [][]*pb.HealthEvent {
+	if len(events) < 2 || !slices.ContainsFunc(events, func(event *pb.HealthEvent) bool {
+		_, guarded := event.GetMetadata()[model.MetadataTargetNodeUID]
 
-	for retries := 0; ; retries++ {
-		result, err := c.apply(ctx, item.Connection, item.Events.GetEvents())
-		if err == nil {
-			return nil
+		return guarded
+	}) {
+		return [][]*pb.HealthEvent{events}
+	}
+
+	var groups [][]*pb.HealthEvent
+
+	index := make(map[string]int)
+
+	for _, event := range events {
+		node := event.GetNodeName()
+
+		i, seen := index[node]
+		if !seen {
+			i = len(groups)
+			index[node] = i
+
+			groups = append(groups, nil)
 		}
 
-		if retries < c.maxRetries && ctx.Err() == nil {
+		groups[i] = append(groups[i], event)
+	}
+
+	return groups
+}
+
+type queuedWrites struct {
+	pending [][]*pb.HealthEvent
+	stale   []error
+}
+
+// Try every pending node before waiting. A stale node still fails the
+// receipt after the other writes finish. As in the writer, a transient
+// error takes precedence over ErrNoRoom for the retry window.
+func (c *Connector) attempt(
+	ctx context.Context, item *ringbuffer.QueuedHealthEvents, batch *queuedWrites,
+) (int, error) {
+	var (
+		failed, full []error
+		noRoom       int
+	)
+
+	retry := batch.pending[:0]
+
+	for _, events := range batch.pending {
+		if err := ctx.Err(); err != nil {
+			return noRoom, fmt.Errorf("batch stopped: %w", err)
+		}
+
+		result, err := c.apply(ctx, item.Connection, events, item.EnqueuedAt)
+		noRoom += result.NoRoom
+
+		switch {
+		case err == nil:
+			continue
+		case errors.Is(err, k8sstore.ErrTargetNodeUIDMismatch):
+			batch.stale = append(batch.stale, err)
+			continue
+		case errors.Is(err, k8sstore.ErrNoRoom):
+			full = append(full, err)
+		default:
+			failed = append(failed, err)
+		}
+
+		retry = append(retry, events)
+	}
+
+	batch.pending = retry
+
+	if len(failed) > 0 {
+		return noRoom, errors.Join(failed...)
+	}
+
+	return noRoom, errors.Join(full...)
+}
+
+// writeWithRetry writes one queued batch. It retries the pending writes in place with exponential
+// backoff: maxRetries times, and until retryWindow after its first attempt. A batch that fails only because a new
+// fault finds no room gets only the maxRetries retries.
+//
+// The loop holds the batch while it retries, so the batches of a monitor are written in the order that it sent
+// them. After the last retry, or when ctx ends, it drops the batch. It counts the new faults that found no room at
+// the last attempt. The events of the batch that it wrote stay written.
+func (c *Connector) writeWithRetry(ctx context.Context, item *ringbuffer.QueuedHealthEvents) error {
+	// Reject the whole batch before any write if a guard is ineligible.
+	events, err := remediable(item.Events.GetEvents())
+	if err != nil {
+		return err
+	}
+
+	batch := queuedWrites{pending: retryGroups(events)}
+	delay, maxDelay := c.ringBuffer.RetryDelays()
+	first := time.Now()
+
+	for retries := 0; ; retries++ {
+		noRoom, err := c.attempt(ctx, item, &batch)
+		if err == nil {
+			return errors.Join(batch.stale...)
+		}
+
+		// A new fault that finds no room fails until a clear makes room, and the clears of the node wait behind this
+		// batch. So for ErrNoRoom only the retry count applies.
+		window := time.Since(first) < c.retryWindow && !errors.Is(err, k8sstore.ErrNoRoom)
+		if (retries < c.maxRetries || window) && ctx.Err() == nil {
 			slog.WarnContext(ctx, "Batch not written to NodeHealth objects, retrying it in place", "error", err,
-				"retryCount", retries+1, "maxRetries", c.maxRetries, "retryDelay", delay)
+				"retryCount", retries+1, "maxRetries", c.maxRetries, "retryWindow", c.retryWindow, "retryDelay", delay)
 			c.ringBuffer.CountRetry()
 
 			timer := time.NewTimer(delay)
@@ -227,10 +359,12 @@ func (c *Connector) writeWithRetry(ctx context.Context, item *ringbuffer.QueuedH
 		}
 
 		// The new faults that found no room are dropped, also when another node of the batch failed.
-		droppedFaults.Add(float64(result.NoRoom))
+		droppedFaults.Add(float64(noRoom))
+
+		err = errors.Join(append(batch.stale, err)...)
 
 		slog.ErrorContext(ctx, dropMessage(ctx), "error", err, "retryCount", retries, "maxRetries", c.maxRetries,
-			"eventCount", len(item.Events.GetEvents()))
+			"retryWindow", c.retryWindow, "eventCount", len(item.Events.GetEvents()))
 
 		return fmt.Errorf("drop the batch after %d retries: %w", retries, err)
 	}

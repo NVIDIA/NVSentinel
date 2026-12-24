@@ -141,6 +141,11 @@ type Fault struct {
 	// +optional
 	CustomRecommendedAction string `json:"customRecommendedAction,omitempty"`
 
+	// EscalationActions is the escalation ladder of the health event: the actions to try, in order, from the
+	// first tier. It is set only when RecommendedAction is USE_ESCALATION_LADDER.
+	// +optional
+	EscalationActions []string `json:"escalationActions,omitempty"`
+
 	// QuarantineOverrides are the quarantine overrides of the health event.
 	// +optional
 	QuarantineOverrides *BehaviourOverrides `json:"quarantineOverrides,omitempty"`

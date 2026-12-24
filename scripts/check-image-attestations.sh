@@ -76,6 +76,7 @@ KO_IMAGES=(
 DOCKER_IMAGES=(
     "nvsentinel/gpu-health-monitor:dcgm-4.x"
     "nvsentinel/syslog-health-monitor"
+    "nvsentinel/nvhv-health-monitor"
     "nvsentinel/log-collector"
     "nvsentinel/file-server-cleanup"
     "nvsentinel/gpu-reset"

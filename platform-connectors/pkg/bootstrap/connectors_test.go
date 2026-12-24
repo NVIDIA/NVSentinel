@@ -96,6 +96,7 @@ func TestBuildConnectors_QueuedAndDirect(t *testing.T) {
 	queued, err := BuildConnectors(ctx, raw, k8sSettings, Options{KubeconfigPath: stubKubeconfig(t)}, ConnectorOptions{Queued: true})
 	require.NoError(t, err)
 	require.Len(t, queued.Set, 2)
+	require.Empty(t, queued.limits, "no Kubernetes store")
 	require.Nil(t, queued.Store, "no store enabled")
 
 	for _, member := range queued.Set {
@@ -154,7 +155,7 @@ func TestBuildConnectors_SinkSettings(t *testing.T) {
 // TestBuildConnectors_InvalidKubernetesStoreSettings_ReturnsError: Kubernetes
 // mode runs without a database, so the Kubernetes store connector next to a
 // database store connector is refused before either connects. The connector
-// needs its retry count and copy idle time.
+// needs its retry count and copy idle time, and refuses a negative retry window.
 func TestBuildConnectors_InvalidKubernetesStoreSettings_ReturnsError(t *testing.T) {
 	const kubernetesStore = "enableKubernetesStorePlatformConnector"
 
@@ -182,6 +183,14 @@ func TestBuildConnectors_InvalidKubernetesStoreSettings_ReturnsError(t *testing.
 			name:    "no copy idle time",
 			raw:     map[string]any{kubernetesStore: "true", "StoreConnectorMaxRetries": json.Number("3")},
 			wantErr: "KubernetesStoreCopyIdleTime",
+		},
+		{
+			name: "a negative retry window",
+			raw: map[string]any{
+				kubernetesStore: "true", "StoreConnectorMaxRetries": json.Number("3"),
+				"KubernetesStoreCopyIdleTime": "10m", "StoreConnectorRetryWindow": "-1s",
+			},
+			wantErr: "StoreConnectorRetryWindow must not be negative",
 		},
 	}
 
@@ -239,6 +248,11 @@ func TestBuildConnectors_KubernetesStore_QueuedAndDirect(t *testing.T) {
 
 			require.Empty(t, built.Set)
 			require.IsType(t, tt.beforeDedup, built.BeforeDedup)
+			if tt.mode.Queued {
+				require.Len(t, built.limits, 1)
+			} else {
+				require.Empty(t, built.limits)
+			}
 		})
 	}
 }

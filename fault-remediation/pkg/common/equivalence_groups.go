@@ -67,8 +67,12 @@ custom resource template.
 */
 func GetGroupConfigForEvent(remediationActions map[string]config.MaintenanceResource,
 	healthEvent *protos.HealthEvent) (*EquivalenceGroupConfig, error) {
-	actionName := model.GetEffectiveActionName(healthEvent)
+	return GetGroupConfigForAction(remediationActions, model.GetEffectiveActionName(healthEvent), healthEvent)
+}
 
+// GetGroupConfigForAction is GetGroupConfigForEvent for the action actionName in place of the action of the event.
+func GetGroupConfigForAction(remediationActions map[string]config.MaintenanceResource, actionName string,
+	healthEvent *protos.HealthEvent) (*EquivalenceGroupConfig, error) {
 	actionConfig, exists := remediationActions[actionName]
 	if !exists {
 		slog.Warn("Action not found in remediation configuration",

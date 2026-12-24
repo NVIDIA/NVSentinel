@@ -36,6 +36,7 @@ import (
 	"github.com/nvidia/nvsentinel/commons/pkg/distributedlock"
 	"github.com/nvidia/nvsentinel/commons/pkg/healthpub"
 	"github.com/nvidia/nvsentinel/commons/pkg/managed"
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/lifecycle-manager/api/v1alpha1"
 )
@@ -450,6 +451,15 @@ func eventForPublishing(mr *v1alpha1.MaintenanceRequest) *pb.HealthEvent {
 
 	healthEvent.Metadata["maintenanceRequestName"] = mr.Name
 	healthEvent.Metadata["maintenanceRequestUID"] = string(mr.UID)
+
+	// In Kubernetes mode (ADR-067), the platform connector keeps only the metadata keys that keepMetadata lists. The
+	// shipped rule set for maintenance requests reads maintenanceRequestName. A key that the request lists stays.
+	keep := healthEvent.Metadata[model.MetadataKeepMetadata]
+	if keep != "" {
+		keep += ","
+	}
+
+	healthEvent.Metadata[model.MetadataKeepMetadata] = keep + "maintenanceRequestName"
 
 	return healthEvent
 }

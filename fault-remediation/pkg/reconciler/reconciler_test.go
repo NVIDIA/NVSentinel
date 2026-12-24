@@ -48,7 +48,6 @@ import (
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/crstatus"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/events"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/metrics"
-	"github.com/nvidia/nvsentinel/fault-remediation/pkg/remediation"
 	"github.com/nvidia/nvsentinel/store-client/pkg/client"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
@@ -111,7 +110,7 @@ func (m *MockK8sClient) CreateMaintenanceResource(ctx context.Context, healthEve
 }
 
 // RequestName returns the name that the shipped templates render.
-func (m *MockK8sClient) RequestName(_ context.Context, healthEvent *protos.HealthEvent, healthEventID string,
+func (m *MockK8sClient) RequestName(_ context.Context, _ string, healthEvent *protos.HealthEvent, healthEventID string,
 	_ *common.EquivalenceGroupConfig) (string, error) {
 	return "maintenance-" + healthEvent.GetNodeName() + "-" + healthEventID, nil
 }
@@ -133,6 +132,7 @@ type mockStatusChecker struct {
 	states     []crstatus.CRState
 	stateByCR  map[string]crstatus.CRState
 	errByCR    map[string]error
+	finishedAt map[string]time.Time
 	callCount  int
 }
 
@@ -142,6 +142,13 @@ func (statusChecker *mockStatusChecker) GetCRState(_ context.Context, _, crName,
 	}
 
 	return statusChecker.crState(crName), nil
+}
+
+func (statusChecker *mockStatusChecker) GetCRResult(ctx context.Context, actionName, crName,
+	group string) (crstatus.CRState, time.Time, error) {
+	state, err := statusChecker.GetCRState(ctx, actionName, crName, group)
+
+	return state, statusChecker.finishedAt[crName], err
 }
 
 func (statusChecker *mockStatusChecker) crState(crName string) crstatus.CRState {
@@ -285,13 +292,31 @@ func (m *MockNodeAnnotationManager) PrepareRemediationAttempt(ctx context.Contex
 }
 
 func (m *MockNodeAnnotationManager) UpdateRemediationState(ctx context.Context, nodeName string,
-	group string, crName string, actionName string) error {
+	group string, crName string, actionName string, _ *annotation.EscalationTier) error {
 	if m.existingCRs == nil {
 		m.existingCRs = make(map[string]string)
 	}
 
 	m.existingCRs[group] = crName
 
+	return nil
+}
+
+func (m *MockNodeAnnotationManager) RecordEscalationTier(context.Context, string, annotation.EscalationTier,
+	string, string) error {
+	return nil
+}
+
+func (m *MockNodeAnnotationManager) RecordPendingRequest(context.Context, string, annotation.EscalationTier,
+	string, string) error {
+	return nil
+}
+
+func (m *MockNodeAnnotationManager) EndEscalation(context.Context, string, string) error {
+	return nil
+}
+
+func (m *MockNodeAnnotationManager) ClearEscalation(context.Context, string, string) error {
 	return nil
 }
 
@@ -310,15 +335,6 @@ func (m *MockNodeAnnotationManager) RecordRemediationAttempt(ctx context.Context
 	m.attemptCounts[group]++
 
 	return m.attemptCounts[group], nil
-}
-
-func (m *MockNodeAnnotationManager) ReleaseRemediationAttempt(ctx context.Context, nodeName string,
-	group string) error {
-	if m.attemptCounts[group] > 0 {
-		m.attemptCounts[group]--
-	}
-
-	return nil
 }
 
 func (m *MockNodeAnnotationManager) ClearRemediationState(ctx context.Context, nodeName string) error {
@@ -4055,66 +4071,4 @@ func TestPartialRecoveryDoesNotFailRemediationForEventWithoutScopedEntity(t *tes
 	assert.Empty(t, requestedLabels, "an event that is retried leaves the label to the normal remediation flow")
 	_, markProcessedCount, _, _ := mockWatcher.GetCallCounts()
 	assert.Equal(t, 1, markProcessedCount)
-}
-
-// A collision that cannot be verified created nothing and observed no failure. The event stays unresolved: only the
-// remediating label, no FaultRemediated status, no checkpoint, and the attempt goes back to the budget.
-// TestCreateMaintenanceResource_UnverifiedCollision covers the causes.
-func TestRunLogCollectorAndRemediate_UnverifiedCollision_LeavesEventUnresolved(t *testing.T) {
-	ctx := context.Background()
-	nodeName := "unverified-" + uuid.NewString()
-
-	annotationManager := &MockNodeAnnotationManager{}
-	k8sClient := &MockK8sClient{
-		createMaintenanceResourceFn: func(context.Context, *events.HealthEventData,
-			*common.EquivalenceGroupConfig) (string, error) {
-			return "", fmt.Errorf("%w: %w", remediation.ErrMaintenanceCRUnverified,
-				apierrors.NewServiceUnavailable("etcd timeout"))
-		},
-		annotationManagerOverride: annotationManager,
-		configOverride:            &config.TomlConfig{MaxRemediationAttempts: 1},
-	}
-
-	var labels []statemanager.NVSentinelStateLabelValue
-
-	stateManager := &statemanager.MockStateManager{
-		UpdateNVSentinelStateNodeLabelFn: func(_ context.Context, _ string,
-			value statemanager.NVSentinelStateLabelValue, _ bool) (bool, error) {
-			labels = append(labels, value)
-			return true, nil
-		},
-	}
-
-	store := &MockHealthEventStore{}
-	statusWrites := 0
-	store.UpdateHealthEventStatusFn = func(context.Context, string, datastore.HealthEventStatus) error {
-		statusWrites++
-		return nil
-	}
-
-	watcher := NewMockChangeStreamWatcher()
-	r := NewFaultRemediationReconciler(nil, watcher, store, ReconcilerConfig{
-		RemediationClient: k8sClient,
-		StateManager:      stateManager,
-		UpdateMaxRetries:  1,
-		UpdateRetryDelay:  time.Microsecond,
-	}, false)
-
-	healthEvent := &protos.HealthEvent{NodeName: nodeName, RecommendedAction: protos.RecommendedAction_RESTART_BM}
-	doc := &events.HealthEventDoc{
-		ID:                    "unverified-event",
-		HealthEventWithStatus: model.HealthEventWithStatus{HealthEvent: healthEvent},
-	}
-	unverifiedBefore := getCounterVecValue(t, metrics.ProcessingErrors, "cr_target_unverified", nodeName)
-
-	_, err := r.runLogCollectorAndRemediate(ctx, healthEvent, doc, datastore.EventWithToken{
-		Event: map[string]any{"_id": doc.ID}, ResumeToken: []byte("unverified-token"),
-	}, watcher, store, getGroupConfig("restart", nil), nodeName)
-
-	assert.ErrorIs(t, err, remediation.ErrMaintenanceCRUnverified, "the event must be retried")
-	assert.Equal(t, []statemanager.NVSentinelStateLabelValue{statemanager.RemediatingLabelValue}, labels)
-	assert.Zero(t, statusWrites, "no FaultRemediated status may be written")
-	assert.Empty(t, watcher.MarkProcessedTokens(), "the event must not be checkpointed")
-	assert.Zero(t, annotationManager.attemptCounts["restart"], "the attempt must go back to the budget")
-	assert.Equal(t, unverifiedBefore+1, getCounterVecValue(t, metrics.ProcessingErrors, "cr_target_unverified", nodeName))
 }

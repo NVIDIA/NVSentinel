@@ -64,6 +64,7 @@ templates:
   - charts/slurm-drain-monitor/templates/deployment.yaml
   - templates/daemonset.yaml
   - templates/platform-connector-deployment-deployment.yaml
+  - templates/ttl-controller.yaml
   - charts/syslog-health-monitor/templates/daemonset-kata.yaml
   - charts/syslog-health-monitor/templates/daemonset-regular.yaml
 set:
@@ -261,6 +262,21 @@ tests:
       matchMany: true
       skipEmptyTemplates: true
     asserts:
+      - notExists:
+          path: spec.selector.matchLabels["nvsentinel.nvidia.com/managed"]
+
+  - it: labels the pods of the TTL controller, which renders only in Kubernetes mode
+    template: templates/ttl-controller.yaml
+    set:
+      global.datastore.provider: kubernetes
+      global.k8sdatastoreCrds.enabled: true
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels["nvsentinel.nvidia.com/managed"]
+          value: "true"
       - notExists:
           path: spec.selector.matchLabels["nvsentinel.nvidia.com/managed"]
 

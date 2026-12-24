@@ -1,0 +1,182 @@
+{{/*
+Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/}}
+{{- /*
+The TTL controller of Kubernetes mode (ADR-067, "Idle objects"): the janitor image in its nvsentinel-ttl-controller mode. It
+deletes each NodeHealth object that holds nothing after the object stays unchanged for
+global.datastore.kubernetes.objectIdleTime, and it exports the open-fault metrics. It renders only in Kubernetes mode,
+with janitor on or off. janitor keeps the TTL of its own maintenance CRs. The license header is a template comment, so
+that this file adds no comment-only document to the renders of a database install.
+*/}}
+{{- if eq ((((.Values.global).datastore).provider) | default "") "kubernetes" }}
+{{- $image := ((.Values.janitor).image) | default dict }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: nvsentinel-ttl-controller
+  labels:
+    {{- include "nvsentinel.labelsWithName" (dict "context" . "name" "nvsentinel-ttl-controller") | nindent 4 }}
+---
+# Exactly the calls of the TTL controller: the watch of NodeHealth objects, the read of an object and of its Node by
+# name before a delete, and the conditional delete. It writes no object and no Node.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: nvsentinel-ttl-controller
+  labels:
+    {{- include "nvsentinel.labelsWithName" (dict "context" . "name" "nvsentinel-ttl-controller") | nindent 4 }}
+rules:
+- apiGroups:
+  - healthevents.dgxc.nvidia.com
+  resources:
+  - nodehealths
+  verbs:
+  - get
+  - list
+  - watch
+  - delete
+- apiGroups:
+  - ""
+  resources:
+  - nodes
+  verbs:
+  - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: nvsentinel-ttl-controller
+  labels:
+    {{- include "nvsentinel.labelsWithName" (dict "context" . "name" "nvsentinel-ttl-controller") | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: nvsentinel-ttl-controller
+subjects:
+  - kind: ServiceAccount
+    name: nvsentinel-ttl-controller
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nvsentinel-ttl-controller
+  labels:
+    {{- include "nvsentinel.labelsWithName" (dict "context" . "name" "nvsentinel-ttl-controller") | nindent 4 }}
+spec:
+  # One pod and no leader election. Each delete is conditional, so a second pod is safe, and the Recreate strategy
+  # keeps a rollout from running two sets of timers and metrics.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nvsentinel-ttl-controller
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      {{- with ((.Values.global).podAnnotations) }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        # Not the labels of janitor: the janitor Service and its webhooks must never select this pod, and the
+        # janitor-provider NetworkPolicy must never admit it.
+        app.kubernetes.io/name: nvsentinel-ttl-controller
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        nvsentinel.nvidia.com/managed: "true"
+    spec:
+      serviceAccountName: nvsentinel-ttl-controller
+      {{- with ((.Values.global).imagePullSecrets | default ((.Values.janitor).imagePullSecrets)) }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.global.auditLogging.enabled }}
+      # The deletes are audited like the writes of janitor.
+      securityContext:
+        fsGroup: 65532
+        {{- with ((.Values.global).seLinuxOptions) }}
+        seLinuxOptions:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      initContainers:
+        {{- include "nvsentinel.auditLogging.initContainer" . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: nvsentinel-ttl-controller
+          # The janitor image. An override of janitor.image moves this pod too, also with janitor off.
+          image: "{{ $image.repository | default "ghcr.io/nvidia/nvsentinel/janitor" }}:{{ $image.tag | default .Values.global.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ $image.pullPolicy | default "IfNotPresent" }}
+          args:
+            - "--mode=ttl-controller"
+            - "--nodehealth-idle-time={{ ((((.Values.global).datastore).kubernetes).objectIdleTime) | default "60m" }}"
+            - "--metrics-bind-address=:{{ ((.Values.global).metricsPort) | default 2112 }}"
+            - "--health-probe-bind-address=:8081"
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: LOG_LEVEL
+              value: {{ ((.Values.janitor).logLevel) | default "info" | quote }}
+            {{- if .Values.global.auditLogging.enabled }}
+            {{- include "nvsentinel.auditLogging.envVars" . | nindent 12 }}
+            {{- end }}
+            {{- if .Values.global.tracing.enabled }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ .Values.global.tracing.endpoint | quote }}
+            - name: OTEL_EXPORTER_OTLP_INSECURE
+              value: {{ .Values.global.tracing.insecure | quote }}
+            {{- end }}
+          {{- with ((.Values.janitor).resources) }}
+          # The resources of janitor. The cache of this pod holds every NodeHealth object.
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: metrics
+              containerPort: {{ ((.Values.global).metricsPort) | default 2112 }}
+            - name: health
+              containerPort: 8081
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          {{- if .Values.global.auditLogging.enabled }}
+          volumeMounts:
+            {{- include "nvsentinel.auditLogging.volumeMount" . | nindent 12 }}
+          {{- end }}
+      {{- if .Values.global.auditLogging.enabled }}
+      volumes:
+        {{- include "nvsentinel.auditLogging.volume" . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.global.systemNodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.global.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.global.systemNodeTolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.global.systemPriorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+{{- end }}

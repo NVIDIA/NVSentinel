@@ -16,9 +16,12 @@ package celevent
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 )
@@ -172,4 +175,67 @@ func TestBuildEventMap_MetadataIsCloned_SoCallersCannotMutateTheEvent(t *testing
 
 	assert.Equal(t, "CHASSIS-1", event.GetMetadata()["chassis_serial"],
 		"the event's own metadata must be unaffected")
+}
+
+func TestEvaluateBool_EntityHelpersAndNewFields_ReadTheEvent(t *testing.T) {
+	event := testEvent()
+	event.ProcessingStrategy = pb.ProcessingStrategy_STORE_AND_ANALYSE
+	event.GeneratedTimestamp = timestamppb.New(time.Unix(1700000000, 0))
+	event.EntitiesImpacted = []*pb.Entity{
+		{EntityType: "GPU_UUID", EntityValue: "GPU-A"},
+		{EntityType: "PCI", EntityValue: "0000:18:00"},
+		{EntityType: "GPU_UUID", EntityValue: "GPU-B"},
+	}
+
+	tests := []struct {
+		name       string
+		expression string
+	}{
+		{"entities lists every value of the type in order", `event.entities('GPU_UUID') == ['GPU-A', 'GPU-B']`},
+		{"entities of a missing type is empty", `size(event.entities('NVLINK')) == 0`},
+		{"entity is the first value", `event.entity('GPU_UUID') == 'GPU-A'`},
+		{"entity of a missing type is null", `event.entity('NVLINK') == null`},
+		{"sets.intersects works on entity lists", `sets.intersects(event.entities('GPU_UUID'), ['GPU-B'])`},
+		{"processingStrategy is the enum name", `event.processingStrategy == 'STORE_AND_ANALYSE'`},
+		{"generatedTimestamp is a timestamp", `event.generatedTimestamp == timestamp('2023-11-14T22:13:20Z')`},
+		{"entitiesImpacted is a list of maps", `event.entitiesImpacted[1].entityType == 'PCI'`},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.True(t, evaluate(t, tc.expression, event))
+		})
+	}
+}
+
+func TestEvaluateBool_EscalationLadder_ShowsTheFirstTierAsTheAction(t *testing.T) {
+	ladder := func(entries ...string) *pb.HealthEvent {
+		event := testEvent()
+		event.RecommendedAction = pb.RecommendedAction_USE_ESCALATION_LADDER
+		event.EscalationActions = entries
+
+		return event
+	}
+
+	tests := []struct {
+		name       string
+		expression string
+		event      *pb.HealthEvent
+		want       bool
+	}{
+		{"built-in first tier", `event.recommendedAction == 'COMPONENT_RESET'`, ladder("COMPONENT_RESET", "RESTART_BM"), true},
+		{
+			"custom first tier",
+			`event.recommendedAction == 'CUSTOM' && event.customRecommendedAction == 'reimage'`,
+			ladder("reimage", "CONTACT_SUPPORT"),
+			true,
+		},
+		{"no ladder", `size(event.escalationActions) == 0`, testEvent(), true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, evaluate(t, tc.expression, tc.event))
+		})
+	}
 }

@@ -121,6 +121,9 @@ func TestErrorCodes_EventErrorCodes_ReturnsOneCodeForEachFault(t *testing.T) {
 // The clear rule of the HealthEvent proto, with the cases of the ADR.
 func TestClears_HealthyEvent_ClearsOnlyWhenTheClearRuleHolds(t *testing.T) {
 	gpu3 := []v1alpha1.Entity{crdEnt("GPU", "3"), crdEnt("PCI", "0002:00:03"), crdEnt("GPU_UUID", "GPU-old")}
+	// A fault from an event that did not list REG0 in detailEntities holds REG0 as an identity entity. Such an event
+	// comes, for example, from a custom monitor or from an earlier monitor build during an upgrade.
+	xid74 := []v1alpha1.Entity{crdEnt("PCI", "0002:00:03"), crdEnt("NVLINK", "2"), crdEnt("REG0", "0x1")}
 
 	tests := []struct {
 		name     string
@@ -148,17 +151,17 @@ func TestClears_HealthyEvent_ClearsOnlyWhenTheClearRuleHolds(t *testing.T) {
 		{name: "another GPU", healthy: &protos.HealthEvent{EntitiesImpacted: []*protos.Entity{
 			ent("GPU", "4"), ent("PCI", "0002:00:04"), ent("GPU_UUID", "GPU-other")}},
 			code: "48", entities: gpu3, want: false},
-		{name: "a replaced GPU with detailEntities", healthy: &protos.HealthEvent{
-			EntitiesImpacted: []*protos.Entity{ent("GPU", "3"), ent("PCI", "0002:00:03"), ent("GPU_UUID", "GPU-new")},
-			Metadata:         withMetadata("detailEntities", "GPU_UUID")},
-			code: "48", entities: gpu3, want: true},
-		{name: "a replaced GPU without detailEntities", healthy: &protos.HealthEvent{
-			EntitiesImpacted: []*protos.Entity{ent("GPU", "3"), ent("PCI", "0002:00:03"), ent("GPU_UUID", "GPU-new")}},
-			code: "48", entities: gpu3, want: false},
+		{name: "another value of a detail type with detailEntities", healthy: &protos.HealthEvent{
+			EntitiesImpacted: []*protos.Entity{ent("PCI", "0002:00:03"), ent("NVLINK", "2"), ent("REG0", "0x9")},
+			Metadata:         withMetadata("detailEntities", "REG0")},
+			code: "74", entities: xid74, want: true},
+		{name: "another value of a detail type without detailEntities", healthy: &protos.HealthEvent{
+			EntitiesImpacted: []*protos.Entity{ent("PCI", "0002:00:03"), ent("NVLINK", "2"), ent("REG0", "0x9")}},
+			code: "74", entities: xid74, want: false},
 		{name: "only detail entities match nothing", healthy: &protos.HealthEvent{
-			EntitiesImpacted: []*protos.Entity{ent("GPU_UUID", "GPU-new")},
-			Metadata:         withMetadata("detailEntities", "GPU_UUID")},
-			code: "48", entities: []v1alpha1.Entity{crdEnt("GPU_UUID", "GPU-old")}, want: false},
+			EntitiesImpacted: []*protos.Entity{ent("REG0", "0x9")},
+			Metadata:         withMetadata("detailEntities", "REG0")},
+			code: "74", entities: []v1alpha1.Entity{crdEnt("REG0", "0x1")}, want: false},
 		{name: "a fault with no entities needs a clear with no entities", healthy: &protos.HealthEvent{
 			EntitiesImpacted: []*protos.Entity{ent("GPU", "3")}}, code: "", want: false},
 		{name: "a clear with no entities clears a fault with no entities", healthy: &protos.HealthEvent{},
@@ -215,6 +218,24 @@ func TestFaultOf_UnhealthyEvent_ReturnsFieldsOfFault(t *testing.T) {
 	}, faultOf(e, "79", now))
 }
 
+func TestFaultOf_EscalationLadder_KeepsTheLadder(t *testing.T) {
+	generated := time.Date(2026, 9, 16, 12, 46, 12, 0, time.UTC)
+
+	e := &protos.HealthEvent{
+		IsFatal:            true,
+		RecommendedAction:  protos.RecommendedAction_USE_ESCALATION_LADDER,
+		EscalationActions:  []string{"COMPONENT_RESET", "RESTART_BM"},
+		GeneratedTimestamp: timestamppb.New(generated),
+	}
+
+	f := faultOf(e, "79", generated)
+	assert.Equal(t, "USE_ESCALATION_LADDER", f.RecommendedAction)
+	assert.Equal(t, []string{"COMPONENT_RESET", "RESTART_BM"}, f.EscalationActions)
+
+	e.EscalationActions[0] = "RESTART_VM"
+	assert.Equal(t, "COMPONENT_RESET", f.EscalationActions[0], "the fault holds its own copy of the ladder")
+}
+
 // The API server rejects the zero time of Go and a time after the year 9999. Each fails the write of the whole node.
 func TestFaultOf_GeneratedTimestamp_NowWhenMissingOrRejected(t *testing.T) {
 	generated := time.Date(2026, 9, 16, 12, 46, 12, 104382000, time.UTC)
@@ -259,6 +280,16 @@ func TestChanges_OpenAndNextFault_ChangeOnlyForFatalActionOrOverrideFlags(t *tes
 		}},
 		{name: "action", want: true, next: func(f *v1alpha1.Fault) { f.RecommendedAction = "RESTART_BM" }},
 		{name: "custom action", want: true, next: func(f *v1alpha1.Fault) { f.CustomRecommendedAction = "x" }},
+		{name: "escalation ladder", want: true, next: func(f *v1alpha1.Fault) {
+			f.RecommendedAction, f.EscalationActions = "USE_ESCALATION_LADDER", []string{"COMPONENT_RESET", "RESTART_BM"}
+		}},
+		{name: "another escalation ladder", want: true,
+			open: func(f *v1alpha1.Fault) {
+				f.RecommendedAction, f.EscalationActions = "USE_ESCALATION_LADDER", []string{"COMPONENT_RESET", "RESTART_BM"}
+			},
+			next: func(f *v1alpha1.Fault) {
+				f.RecommendedAction, f.EscalationActions = "USE_ESCALATION_LADDER", []string{"COMPONENT_RESET", "RESTART_VM"}
+			}},
 		{name: "quarantine override", want: true, next: func(f *v1alpha1.Fault) {
 			f.QuarantineOverrides = &v1alpha1.BehaviourOverrides{Force: true}
 		}},

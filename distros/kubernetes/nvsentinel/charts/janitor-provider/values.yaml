@@ -95,10 +95,28 @@ tls:
 auth:
   # Enable TokenReview-based authentication for incoming gRPC requests
   enabled: true
-  # Audiences to validate in the TokenReview.
+  # The audience to validate in the TokenReview. Exactly one entry: the chart
+  # refuses to render with none, because that would turn authentication off.
   # Must match the audience configured on the janitor's projected SA token volume.
   audiences:
     - "nvsentinel-csp-provider"
+  # Additional callers allowed to use the service, as canonical Kubernetes
+  # usernames: "system:serviceaccount:<namespace>:<name>". The janitor controller
+  # (janitorServiceAccountName, in this release's namespace) is always allowed,
+  # so list only a janitor that this chart does not ship. Entries are matched
+  # verbatim against the username TokenReview reports.
+  #
+  # A valid token for the audience above is not enough on its own: any pod can
+  # project a token for any audience. Only the identities named here, and the
+  # janitor, can reboot or terminate nodes.
+  allowedUsernames: []
+
+# Name of the ServiceAccount the janitor controller runs as, in this release's
+# namespace. It must match the janitor chart: janitor.serviceAccount.name when
+# that is set, otherwise the name the janitor chart generates ("janitor" unless
+# janitor.fullnameOverride changes it). The provider rejects every call from
+# any other identity, so the umbrella chart refuses to render when they differ.
+janitorServiceAccountName: "janitor"
 
 # Cloud Service Provider (CSP) Configuration
 # The janitor-provider module supports multiple cloud providers for node reboot operations
@@ -266,8 +284,13 @@ csp:
     # Must be https, and the host is checked in code against a fixed allowlist,
     # so an unapproved host fails at startup.
     apiEndpoint: ""
+    # endpointOverride points the provider at a fake Lambda API for tests, set
+    # via LAMBDA_API_ENDPOINT_OVERRIDE, and replaces apiEndpoint. It can use http
+    # and any host, because no credential is sent.
+    endpointOverride: ""
     # apiKeySecretRef names the Secret containing the LAMBDA_API_KEY env var.
-    # Required when provider=lambda unless workloadIdentity.identityLRN is set;
+    # Required when provider=lambda unless workloadIdentity.identityLRN or
+    # endpointOverride is set;
     # plaintext key values are not supported. The key needs permission to power
     # cycle and terminate instances.
     # Example:

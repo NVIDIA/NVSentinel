@@ -34,6 +34,7 @@ import (
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/kubeconfig"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/ringbuffer"
+	k8sstore "github.com/nvidia/nvsentinel/store-client/pkg/datastore/providers/kubernetes"
 )
 
 /*
@@ -70,11 +71,12 @@ const MaxAllowedRetryDuration = 5 * time.Minute
 // monitor that reports every cycle, or a resent batch, costs nothing until
 // something changes; the condition's heartbeat time moves with those changes.
 type K8sConnector struct {
-	clientset  kubernetes.Interface
-	ringBuffer *ringbuffer.RingBuffer
-	stopCh     <-chan struct{}
-	ctx        context.Context
-	config     K8sConnectorConfig
+	guardTargetUID bool
+	clientset      kubernetes.Interface
+	ringBuffer     *ringbuffer.RingBuffer
+	stopCh         <-chan struct{}
+	ctx            context.Context
+	config         K8sConnectorConfig
 
 	prepareWrites  func(context.Context, *protos.HealthEvents) []kubernetesWrite
 	retryBaseDelay time.Duration
@@ -114,6 +116,12 @@ func NewK8sConnector(
 	connector.prepareWrites = connector.prepareHealthEventWrites
 
 	return connector
+}
+
+// EnableTargetUIDGuard binds marked condition and Event writes to a Node in Kubernetes mode.
+// Enable the guard before dispatch starts.
+func (r *K8sConnector) EnableTargetUIDGuard() {
+	r.guardTargetUID = true
 }
 
 // InitializeK8sConnector validates configuration and constructs a connector with
@@ -382,6 +390,10 @@ func writeDropReason(parent context.Context, err error) string {
 
 // isKubernetesConnectorRetryableError includes conflicts and transient API or transport failures.
 func isKubernetesConnectorRetryableError(err error) bool {
+	if errors.Is(err, k8sstore.ErrTargetNodeUIDMismatch) {
+		return false
+	}
+
 	return apierrors.IsConflict(err) || isTemporaryError(err)
 }
 

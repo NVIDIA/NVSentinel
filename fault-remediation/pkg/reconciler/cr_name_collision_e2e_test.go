@@ -17,6 +17,7 @@ package reconciler
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,8 +38,6 @@ import (
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/annotation"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/common"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/config"
-	"github.com/nvidia/nvsentinel/fault-remediation/pkg/crstatus"
-	"github.com/nvidia/nvsentinel/fault-remediation/pkg/metrics"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/remediation"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 	"github.com/nvidia/nvsentinel/store-client/pkg/testutils"
@@ -96,9 +95,14 @@ func newGPUResetReplay(ctx context.Context, t *testing.T, prefix string, maxAtte
 
 	createTestNode(ctx, nodeName, quarantineAnnotationForTest(t, healthEvents...), map[string]string{"test": "label"})
 	t.Cleanup(func() {
-		for _, event := range healthEvents {
-			_ = testDynamic.Resource(gpuResetGVR).Delete(context.Background(),
-				"maintenance-"+nodeName+"-"+event.Id, metav1.DeleteOptions{})
+		resets, err := testDynamic.Resource(gpuResetGVR).List(context.Background(), metav1.ListOptions{})
+		if err == nil {
+			for _, reset := range resets.Items {
+				if strings.HasPrefix(reset.GetName(), "maintenance-"+nodeName+"-") {
+					_ = testDynamic.Resource(gpuResetGVR).Delete(context.Background(), reset.GetName(),
+						metav1.DeleteOptions{})
+				}
+			}
 		}
 
 		_ = testClient.CoreV1().Nodes().Delete(context.Background(), nodeName, metav1.DeleteOptions{})
@@ -232,62 +236,45 @@ func getGPUReset(ctx context.Context, t *testing.T, name string) (*unstructured.
 	return cr, uuids
 }
 
-// On replay the selector picks A, and the legacy CR for B holds the name. With one attempt allowed, each pass must
-// keep B's CR and association, leave the event unresolved, and give the attempt back. Once the legacy CR is deleted,
-// the only attempt creates A's CR instead of giving up with remediation-failed.
-func TestReconcile_ReplayWithLegacyCRForAnotherGPU_WaitsWithoutUsingAttempts(t *testing.T) {
+// An earlier version created the CR for A under the name of the node and the event, and its record on the node failed.
+// After the upgrade, the retry finds no recorded CR. It reuses the CR of the earlier version, records it, and creates no
+// second CR.
+func TestReconcile_ReplayWithUnrecordedLegacyCR_ReusesIt(t *testing.T) {
 	ctx, cancel := context.WithTimeout(testContext, 30*time.Second)
 	defer cancel()
 
 	g := newGPUResetReplay(ctx, t, "legacy-gpureset", 1)
-	legacy := g.createLegacyCR(ctx, t, replayGPUB)
-	require.NoError(t, g.r.annotationManager.UpdateRemediationState(ctx, g.nodeName, "reset-"+replayGPUB, g.crName,
-		protos.RecommendedAction_COMPONENT_RESET.String()))
-
-	for pass := range 2 {
-		mismatchesBefore := getCounterVecValue(t, metrics.ProcessingErrors, "cr_target_mismatch", g.nodeName)
-
-		_, err := g.reconcile(ctx, g.eventID)
-		assert.ErrorIs(t, err, remediation.ErrMaintenanceCRTargetMismatch, "pass %d: the event must be retried", pass)
-
-		kept, uuids := getGPUReset(ctx, t, g.crName)
-		assert.Equal(t, legacy.GetUID(), kept.GetUID(), "the legacy CR must not be replaced")
-		assert.Equal(t, []string{replayGPUB}, uuids, "the legacy CR for B must stay intact")
-
-		state := g.state(ctx, t)
-		assert.Equal(t, g.crName, state.EquivalenceGroups["reset-"+replayGPUB].MaintenanceCR, "B keeps its association")
-		assert.NotContains(t, state.EquivalenceGroups, "reset-"+replayGPUA,
-			"A must not be associated with B's CR, and the wait must not use an attempt")
-
-		assert.Empty(t, g.faultRemediated, "the event must stay unresolved")
-		assert.Equal(t, string(statemanager.RemediatingLabelValue), nodeStateLabel(ctx, t, g.nodeName),
-			"the remediating label stays while the event waits")
-		assert.Empty(t, g.watcher.MarkProcessedTokens(), "the event must not be checkpointed")
-		assert.Equal(t, mismatchesBefore+1,
-			getCounterVecValue(t, metrics.ProcessingErrors, "cr_target_mismatch", g.nodeName))
-	}
-
-	g.deleteCR(ctx, t, g.crName)
+	legacy := g.createLegacyCR(ctx, t, replayGPUA)
 
 	_, err := g.reconcile(ctx, g.eventID)
 	require.NoError(t, err)
 
-	created, uuids := getGPUReset(ctx, t, g.crName)
-	assert.NotEqual(t, legacy.GetUID(), created.GetUID())
-	assert.Equal(t, []string{replayGPUA}, uuids, "the event must go on to remediate A")
-	assert.Equal(t, "reset-"+replayGPUA, created.GetAnnotations()[crstatus.EquivalenceGroupAnnotationKey])
-
 	groupA := g.state(ctx, t).EquivalenceGroups["reset-"+replayGPUA]
-	assert.Equal(t, g.crName, groupA.MaintenanceCR)
-	assert.Equal(t, 1, groupA.AttemptCount)
+	assert.Equal(t, g.crName, groupA.MaintenanceCR, "the CR of the earlier version is recorded")
+
+	resets, err := testDynamic.Resource(gpuResetGVR).List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+
+	var names []string
+
+	for _, reset := range resets.Items {
+		if strings.HasPrefix(reset.GetName(), "maintenance-"+g.nodeName+"-") {
+			names = append(names, reset.GetName())
+		}
+	}
+
+	assert.Equal(t, []string{g.crName}, names, "the request gets no second CR")
+
+	kept, uuids := getGPUReset(ctx, t, g.crName)
+	assert.Equal(t, legacy.GetUID(), kept.GetUID())
+	assert.Equal(t, []string{replayGPUA}, uuids)
 	assert.Equal(t, []*bool{new(true)}, g.faultRemediated)
-	assert.Equal(t, string(statemanager.RemediationSucceededLabelValue), nodeStateLabel(ctx, t, g.nodeName))
 }
 
-// The node annotation records B's legacy CR under B's group. After that CR is deleted, the replay creates a CR for
-// A with the same name. A later event for B must get no coverage from A's CR, in the existing CR decision or in
-// the partial recovery check, and must get its own CR.
-func TestReconcile_CRNameTakenByAnotherGroup_GivesNoCoverageToStaleGroup(t *testing.T) {
+// The node annotation records B's legacy CR under B's group, and the CR is then deleted. The replay creates A's CR
+// under a name of its own, so B's stale reference finds no CR: A's CR gives B no coverage, and a later event for B
+// gets its own CR.
+func TestReconcile_DeletedLegacyCR_GivesNoCoverageToStaleGroup(t *testing.T) {
 	ctx, cancel := context.WithTimeout(testContext, 30*time.Second)
 	defer cancel()
 
@@ -297,16 +284,15 @@ func TestReconcile_CRNameTakenByAnotherGroup_GivesNoCoverageToStaleGroup(t *test
 	g := newGPUResetReplay(ctx, t, "stale-group", 0, eventForB)
 	g.createLegacyCR(ctx, t, replayGPUB)
 	require.NoError(t, g.r.annotationManager.UpdateRemediationState(ctx, g.nodeName, "reset-"+replayGPUB, g.crName,
-		protos.RecommendedAction_COMPONENT_RESET.String()))
+		protos.RecommendedAction_COMPONENT_RESET.String(), nil))
 	g.deleteCR(ctx, t, g.crName)
 
 	_, err := g.reconcile(ctx, g.eventID)
 	require.NoError(t, err)
 
-	_, uuids := getGPUReset(ctx, t, g.crName)
-	require.Equal(t, []string{replayGPUA}, uuids, "the replay recreates the name for A")
-
 	state := g.state(ctx, t)
+	crNameA := state.EquivalenceGroups["reset-"+replayGPUA].MaintenanceCR
+	require.NotEqual(t, g.crName, crNameA)
 	require.Equal(t, g.crName, state.EquivalenceGroups["reset-"+replayGPUB].MaintenanceCR,
 		"B's stale reference stays readable")
 
@@ -315,17 +301,17 @@ func TestReconcile_CRNameTakenByAnotherGroup_GivesNoCoverageToStaleGroup(t *test
 
 	covered, err := g.r.coveredByActiveRemediationCR(ctx, groupConfigB, state)
 	require.NoError(t, err)
-	assert.False(t, covered, "partial recovery must not count A's CR for B")
+	assert.False(t, covered, "A's CR gives B no coverage")
 
 	result, err := g.reconcile(ctx, eventForB.Id)
 	require.NoError(t, err)
 	assert.Zero(t, result.RequeueAfter, "B must not wait on A's CR")
 
-	crNameB := "maintenance-" + g.nodeName + "-" + eventForB.Id
-	_, uuids = getGPUReset(ctx, t, crNameB)
+	crNameB := g.state(ctx, t).EquivalenceGroups["reset-"+replayGPUB].MaintenanceCR
+	require.NotEqual(t, g.crName, crNameB)
+	_, uuids := getGPUReset(ctx, t, crNameB)
 	assert.Equal(t, []string{replayGPUB}, uuids, "B gets its own CR")
-	assert.Equal(t, crNameB, g.state(ctx, t).EquivalenceGroups["reset-"+replayGPUB].MaintenanceCR)
 
-	_, uuids = getGPUReset(ctx, t, g.crName)
+	_, uuids = getGPUReset(ctx, t, crNameA)
 	assert.Equal(t, []string{replayGPUA}, uuids, "A's CR stays intact")
 }

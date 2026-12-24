@@ -426,6 +426,14 @@ conditions:
 - `SysLogsSXIDError` - NVSwitch SXID errors detected in system logs
 - `SysLogsGPUFallenOff` - GPU fallen off bus errors detected in system logs
 
+#### NVHV Conditions (from NVHV Health Monitor)
+
+- `NVHVGpuPcieWatch`, `NVHVGpuNvlinkWatch`, `NVHVGpuMemWatch`, `NVHVGpuInforomWatch`, `NVHVGpuThermalWatch`, `NVHVGpuPowerWatch`, `NVHVGpuDriverWatch`, `NVHVGpuAllWatch` - Passive GPU DCGM health-watch faults (`dcgm.enabled: true`)
+- `NVHVDcgmConnectivityFailure` - DCGM connectivity or busy-source outages (`dcgm.enabled: true`)
+- `NVHVGpuDcgmCollectionFailure` - Per-GPU or node-level DCGM health collection failures (`dcgm.enabled: true`)
+- `NVHVXIDError` - GPU Xid faults and failed GPU resets (`xid.enabled: true`)
+- `NVHVUnreachable`, `NVHV<KIND>CollectionFailure`, `NVHVGPUResetUnreadable` - NVHV sidecar and non-DCGM data-collection outages
+
 #### NVSwitch Conditions
 
 - `GpuNvswitchFatalWatch` - Fatal NVSwitch hardware error
