@@ -2147,6 +2147,82 @@ func TestMetrics_NodeDrainTimeout(t *testing.T) {
 	assert.Equal(t, float64(1), timeoutValue, "NodeDrainTimeout should be 1 for node in timeout mode")
 }
 
+// A DeleteAfterTimeout drain counts timeout_eviction_error only for a force delete that fails. A pod with time left
+// is a wait, and so is a pod that was force deleted and is not gone yet.
+func TestMetrics_TimeoutEvictionErrorCountsOnlyAFailedDelete(t *testing.T) {
+	const (
+		nodeName  = "metrics-timeout-error-node"
+		namespace = "timeout-error-test"
+		podName   = "timeout-pod"
+	)
+
+	ctx := t.Context()
+
+	// The API server answers the first DELETE of the pod with an HTTP 500.
+	deletes := &testutils.Faults{Method: "DELETE", Path: "/api/v1/namespaces/" + namespace + "/pods/" + podName}
+	deletes.Fail.Store(1)
+
+	cfg := rest.CopyConfig(scenarioConfig)
+	cfg.Wrap(deletes.Wrap)
+
+	client, err := kubernetes.NewForConfig(cfg)
+	require.NoError(t, err)
+
+	createNodeWithLabelsAndAnnotations(ctx, t, client, nodeName, map[string]string{
+		statemanager.NVSentinelStateLabelKey: string(statemanager.QuarantinedLabelValue),
+	}, quarantineAnnotations(t, nodeName))
+	createNamespace(ctx, t, client, namespace)
+	createPod(ctx, t, client, namespace, podName, nodeName, v1.PodRunning, nil, nil, nil)
+
+	informersInstance, err := informers.NewInformers(client, time.Minute, new(2), false, nil, false, "kube-*",
+		informers.NodeFields(nil))
+	require.NoError(t, err)
+
+	go func() { _ = informersInstance.Run(ctx) }()
+	require.Eventually(t, informersInstance.HasSynced, 30*time.Second, 10*time.Millisecond)
+	waitForNodeInInformer(t, informersInstance, nodeName)
+
+	healthEventStore := newMockHealthEventStore(nil, nil)
+	r, err := reconciler.NewReconciler(config.ReconcilerConfig{
+		TomlConfig: config.TomlConfig{
+			UserNamespaces:            []config.UserNamespace{{Name: namespace, Mode: config.ModeDeleteAfterTimeout}},
+			DeleteAfterTimeoutMinutes: 5,
+			SystemNamespaces:          "kube-*",
+		},
+		DatabaseConfig: &mockDatabaseConfig{},
+		StateManager:   statemanager.NewStateManager(client),
+	}, false, client, informersInstance, &mockDataStore{}, healthEventStore, nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(r.Shutdown)
+
+	for _, pass := range []struct {
+		name string
+		// eventAge is the age of the event. The pods of an event older than 5 minutes are force deleted.
+		eventAge    time.Duration
+		wantErr     string
+		wantDeletes int
+		wantCounted float64
+	}{
+		{name: "the pod has time left", eventAge: time.Minute, wantErr: "waiting for 1 pods"},
+		{name: "the force delete fails", eventAge: 10 * time.Minute, wantErr: "failed to force delete",
+			wantDeletes: 1, wantCounted: 1},
+		{name: "the force delete succeeds", eventAge: 10 * time.Minute, wantErr: "force deleted 1 pods",
+			wantDeletes: 2},
+	} {
+		before := getCounterVecValue(t, metrics.ProcessingErrors, "timeout_eviction_error", nodeName)
+
+		err := processHealthEvent(ctx, t, r, &MockMongoCollection{}, healthEventStore, healthEventOptions{
+			nodeName:        nodeName,
+			nodeQuarantined: model.Quarantined,
+			createdAt:       time.Now().Add(-pass.eventAge),
+		})
+		require.ErrorContains(t, err, pass.wantErr, pass.name)
+		require.Equal(t, pass.wantDeletes, deletes.Count("DELETE"), pass.name)
+		require.Equal(t, pass.wantCounted,
+			getCounterVecValue(t, metrics.ProcessingErrors, "timeout_eviction_error", nodeName)-before, pass.name)
+	}
+}
+
 func createHealthEventAnnotationsMap(healthEvents []*protos.HealthEvent) (string, error) {
 	healthEventsAnnotationsMap := &annotation.HealthEventsAnnotationMap{
 		Events: make(map[annotation.HealthEventKey]*protos.HealthEvent),
