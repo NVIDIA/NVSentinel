@@ -38,6 +38,7 @@ spec:
         checksum/config: {{ include "nvhv-health-monitor.configData" . | sha256sum }}
       labels:
         {{- include "nvhv-health-monitor.selectorLabels" . | nindent 8 }}
+        nvsentinel.nvidia.com/managed: "true"
     spec:
       {{- $xid := eq (include "nvhv-health-monitor.xidEnabled" .) "true" }}
       {{- /* Root only with Xid on, to read the host journal, which root owns. */}}
