@@ -18,14 +18,17 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
+	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/breaker"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/coldstart"
+	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/config"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/eventwatcher"
 	"github.com/nvidia/nvsentinel/store-client/pkg/client"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
@@ -303,4 +306,126 @@ func TestConfigureColdStart_ExistingCutoff_DoesNotAdvanceWatermark(t *testing.T)
 	require.NotEmpty(t, args)
 	assert.Equal(t, existingCutoff, args[0])
 	assert.Zero(t, persistCalls)
+}
+
+// The event watcher tries a live health event that got no status again for the window of the circuit breaker. With no
+// valid window in the configuration, the reconciler leaves the default of the event watcher in place.
+func TestBreakerWindow_IsTheWindowOfTheCircuitBreaker(t *testing.T) {
+	tests := []struct {
+		name       string
+		duration   string
+		wantWindow time.Duration
+		wantOK     bool
+	}{
+		{name: "the default window", duration: "5m", wantWindow: 5 * time.Minute, wantOK: true},
+		{name: "a longer window", duration: "10m", wantWindow: 10 * time.Minute, wantOK: true},
+		{name: "a shorter window", duration: "90s", wantWindow: 90 * time.Second, wantOK: true},
+		{name: "no window", duration: ""},
+		{name: "not a duration", duration: "five minutes"},
+		{name: "a window of zero", duration: "0s"},
+		{name: "a negative window", duration: "-1m"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := NewReconciler(ReconcilerConfig{TomlConfig: config.TomlConfig{
+				CircuitBreaker: config.CircuitBreaker{Duration: tt.duration},
+			}}, nil, nil)
+
+			window, ok := r.breakerWindow()
+			assert.Equal(t, tt.wantOK, ok)
+			assert.Equal(t, tt.wantWindow, window)
+		})
+	}
+}
+
+// A start that fails stops, and the next start has an empty circuit breaker window. So a start that the breaker
+// counted a cordon for must stop only when the window has passed since that cordon. Otherwise each start cordons into
+// an empty window, and the breaker never counts the cordons of two starts together.
+func TestConfigureColdStart_FailedSweep_StopsWhenTheBreakerWindowHasNoCordonOfTheStart(t *testing.T) {
+	sweepErr := errors.New("database unavailable")
+	fault := &model.HealthEventWithStatus{HealthEvent: &protos.HealthEvent{NodeName: "node-a"}}
+	forced := &model.HealthEventWithStatus{HealthEvent: &protos.HealthEvent{
+		NodeName: "node-a", QuarantineOverrides: &protos.BehaviourOverrides{Force: true},
+	}}
+
+	tests := []struct {
+		name string
+		// cordon is the event that a node got a cordon for in the start, if any.
+		cordon *model.HealthEventWithStatus
+		// afterCordon is how long the start runs on after the cordon before the sweep fails.
+		afterCordon time.Duration
+		breakerOff  bool
+		dryRun      bool
+		sweepErr    error
+		wantWait    time.Duration
+	}{
+		{name: "a cordon two minutes before", cordon: fault, afterCordon: 2 * time.Minute, sweepErr: sweepErr,
+			wantWait: 3 * time.Minute},
+		{name: "a cordon right before", cordon: fault, sweepErr: sweepErr, wantWait: 5 * time.Minute},
+		{name: "a cordon longer ago than the window", cordon: fault, afterCordon: 6 * time.Minute, sweepErr: sweepErr},
+		{name: "no cordon", sweepErr: sweepErr},
+		{name: "a cordon that the breaker does not count", cordon: forced, sweepErr: sweepErr},
+		{name: "the breaker is off", cordon: fault, breakerOff: true, sweepErr: sweepErr},
+		{name: "dry run", cordon: fault, dryRun: true, sweepErr: sweepErr},
+		{name: "the sweep does not fail", cordon: fault},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				watcher := &coldStartCallbackWatcherStub{}
+				r := NewReconciler(ReconcilerConfig{
+					TokenConfig:           client.TokenConfig{ClientName: "fault-quarantine"},
+					TomlConfig:            config.TomlConfig{CircuitBreaker: config.CircuitBreaker{Duration: "5m"}},
+					CircuitBreakerEnabled: !tt.breakerOff,
+					DryRun:                tt.dryRun,
+				}, nil, &cursorModeBreakerStub{})
+				defer r.cancelQueue.ShutDown() // the queue has goroutines, and the bubble waits for them
+				r.eventWatcher = watcher
+
+				r.configureColdStart(t.Context(), false, false, time.Now().Add(-time.Hour),
+					&emptyHealthEventStoreStub{findErr: tt.sweepErr})
+				require.NotNil(t, watcher.callback)
+
+				if tt.cordon != nil {
+					r.noteAppliedCordon(tt.cordon)
+					time.Sleep(tt.afterCordon)
+				}
+
+				called := time.Now()
+
+				require.ErrorIs(t, watcher.callback(t.Context()), tt.sweepErr)
+				assert.Equal(t, tt.wantWait, time.Since(called))
+			})
+		})
+	}
+}
+
+// A shutdown ends the wait of a failed start.
+func TestConfigureColdStart_ShutdownDuringTheWait_StopsAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sweepErr := errors.New("database unavailable")
+		watcher := &coldStartCallbackWatcherStub{}
+		r := NewReconciler(ReconcilerConfig{
+			TokenConfig:           client.TokenConfig{ClientName: "fault-quarantine"},
+			TomlConfig:            config.TomlConfig{CircuitBreaker: config.CircuitBreaker{Duration: "5m"}},
+			CircuitBreakerEnabled: true,
+		}, nil, &cursorModeBreakerStub{})
+		defer r.cancelQueue.ShutDown()
+		r.eventWatcher = watcher
+
+		ctx, shutdown := context.WithCancel(t.Context())
+		time.AfterFunc(time.Minute, shutdown)
+
+		r.configureColdStart(ctx, false, false, time.Now().Add(-time.Hour), &emptyHealthEventStoreStub{findErr: sweepErr})
+		r.noteAppliedCordon(&model.HealthEventWithStatus{
+			HealthEvent: &protos.HealthEvent{NodeName: "node-a"},
+		})
+
+		called := time.Now()
+
+		require.ErrorIs(t, watcher.callback(ctx), sweepErr)
+		assert.Equal(t, time.Minute, time.Since(called))
+	})
 }
