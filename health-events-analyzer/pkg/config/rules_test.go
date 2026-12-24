@@ -117,6 +117,21 @@ func configSources(repoRoot string) []struct {
 	}
 }
 
+// findRule returns the shipped rule with the given name, and fails the test if there is none.
+func findRule(t *testing.T, cfg *config.TomlConfig, name, source string) *config.HealthEventsAnalyzerRule {
+	t.Helper()
+
+	for i := range cfg.Rules {
+		if cfg.Rules[i].Name == name {
+			return &cfg.Rules[i]
+		}
+	}
+
+	t.Fatalf("%s rule not found in %s", name, source)
+
+	return nil
+}
+
 // TestRulesFirstStageBoundsGeneratedTimestamp verifies that every shipped rule in both the
 // chart values.yaml and values-tilt.yaml opens with a stage bounding generatedtimestamp,
 // preventing unbounded historical event scans (per Issue #1838).
@@ -177,15 +192,7 @@ func TestXID74Reg2Bit13SetRuleStructure(t *testing.T) {
 		t.Run(source.name, func(t *testing.T) {
 			cfg := loadRulesFromValuesYAML(t, source.path)
 
-			var targetRule *config.HealthEventsAnalyzerRule
-			for i := range cfg.Rules {
-				if cfg.Rules[i].Name == "XID74Reg2Bit13Set" {
-					targetRule = &cfg.Rules[i]
-					break
-				}
-			}
-
-			require.NotNil(t, targetRule, "XID74Reg2Bit13Set rule not found in %s", source.name)
+			targetRule := findRule(t, cfg, "XID74Reg2Bit13Set", source.name)
 
 			// Must have 5 stages: time bound, errorcode 74 match, registers addFields, bit-13 match, limit 1.
 			require.Len(t, targetRule.Stage, 5)
@@ -285,6 +292,49 @@ func TestLookupRulesGroupByGPUBeforeJoin(t *testing.T) {
 			}
 
 			assert.NotZero(t, lookupRules, "expected at least one $lookup rule in %s", source.name)
+		})
+	}
+}
+
+// TestMultipleRemediationsCountsOnlyUnhealthyEvents guards the stage of MultipleRemediations
+// that selects the remediated events. fault-remediation also sets faultremediated on the
+// healthy event that ends a quarantine or clears part of one, to close it for cold start.
+// No remediation ran for those, so the rule must select unhealthy events only. Without it,
+// five cleared faults make the next event on the node a CONTACT_SUPPORT for a week.
+func TestMultipleRemediationsCountsOnlyUnhealthyEvents(t *testing.T) {
+	repoRoot := findRepoRoot(t)
+
+	sampleEvent := datamodels.HealthEventWithStatus{
+		HealthEvent: &protos.HealthEvent{
+			NodeName:           "test-gpu-node",
+			Agent:              "syslog-health-monitor",
+			ErrorCode:          []string{"13"},
+			GeneratedTimestamp: &timestamppb.Timestamp{Seconds: 1700000000},
+		},
+	}
+
+	for _, source := range configSources(repoRoot) {
+		t.Run(source.name, func(t *testing.T) {
+			cfg := loadRulesFromValuesYAML(t, source.path)
+
+			rule := findRule(t, cfg, "MultipleRemediations", source.name)
+
+			var match map[string]any
+
+			for _, stage := range rule.Stage {
+				parsed, err := parser.ParseSequenceStage(stage, sampleEvent)
+				require.NoError(t, err, "failed to parse stage in %s: %s", source.name, stage)
+
+				if m, ok := parsed["$match"].(map[string]any); ok && m["healtheventstatus.faultremediated.value"] == true {
+					match = m
+
+					break
+				}
+			}
+
+			require.NotNil(t, match, "MultipleRemediations in %s has no $match on remediated events", source.name)
+			assert.Equal(t, false, match["healthevent.ishealthy"],
+				"%s must not count the completion markers of healthy events", source.name)
 		})
 	}
 }
