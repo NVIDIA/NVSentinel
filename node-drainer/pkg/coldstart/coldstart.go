@@ -44,7 +44,8 @@ type Dependencies struct {
 	ColdStartAfterTime time.Time
 	// DeleteCustomDrainCR deletes the DrainRequest of an event. Cold start calls it for a record that it
 	// tombstones, because no pass processes that event again.
-	DeleteCustomDrainCR func(ctx context.Context, nodeName string, event datastore.Event) error
+	DeleteCustomDrainCR func(ctx context.Context, healthEvent model.HealthEventWithStatus,
+		event datastore.Event) error
 }
 
 // Handle re-processes events that were in-progress or quarantined during a restart.
@@ -137,7 +138,7 @@ func processColdStartEvent(
 	}
 
 	deleteCustomDrainCR := func(ctx context.Context) error {
-		return deps.DeleteCustomDrainCR(ctx, nodeName, he.RawEvent)
+		return deps.DeleteCustomDrainCR(ctx, parsed, he.RawEvent)
 	}
 
 	if skipStaleColdStartEvent(ctx, resolver, dbAdapter, parsed, nodeName, documentID, he.CreatedAt,
