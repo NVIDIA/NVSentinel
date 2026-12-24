@@ -17,12 +17,16 @@ package factory
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
+	"time"
 
 	"github.com/XSAM/otelsql"
 	_ "github.com/lib/pq" // PostgreSQL driver
 	semconv "go.opentelemetry.io/otel/semconv/v1.24.0"
+	"k8s.io/apimachinery/pkg/util/wait"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
 	"github.com/nvidia/nvsentinel/store-client/pkg/client"
@@ -110,8 +114,8 @@ func (f *ClientFactory) createPostgreSQLDatabaseClient(
 		)
 	}
 
-	// Test the connection
-	if err := db.PingContext(ctx); err != nil {
+	// Test the connection, and wait for a PostgreSQL that refuses it for now
+	if err := pingUntilConnected(ctx, db, f.dbConfig.GetTimeoutConfig()); err != nil {
 		db.Close()
 
 		return nil, datastore.NewConnectionError(
@@ -130,6 +134,91 @@ func (f *ClientFactory) createPostgreSQLDatabaseClient(
 	tableName := f.dbConfig.GetCollectionName() // In PostgreSQL context, collection = table
 
 	return providers_postgresql.NewOwnedPostgreSQLDatabaseClient(ctx, db, tableName), nil
+}
+
+// pingRetryMaxDelay caps the pause between two pings while PostgreSQL refuses
+// the connection.
+const pingRetryMaxDelay = 30 * time.Second
+
+// pingLastAttemptLead is how long before the ping timeout the last ping goes
+// out, so that PostgreSQL still has time to answer it.
+const pingLastAttemptLead = time.Second
+
+// pingUntilConnected pings PostgreSQL until a ping succeeds, as the MongoDB
+// client does at start, and gives up once the ping timeout passes
+// (MONGODB_PING_TIMEOUT_TOTAL_SECONDS, 300 seconds by default). The first
+// pause is the ping interval (MONGODB_PING_INTERVAL_SECONDS, 5 seconds by
+// default), and each pause after it is twice as long, up to
+// pingRetryMaxDelay, with jitter. A pause that would end past the timeout is
+// cut short, so the last ping goes out pingLastAttemptLead before the timeout.
+// Every node's platform connector connects here when its pod starts, and
+// PostgreSQL refuses connections for a while when all its connection slots
+// are taken or while it restarts. A start that ended on the first refusal
+// would restart the pod, and kubelet waits longer after each restart. Every
+// refused attempt costs PostgreSQL a new backend, so the growing, jittered
+// pauses keep a fleet that starts together from flooding it with attempts.
+func pingUntilConnected(ctx context.Context, db *sql.DB, timeouts config.TimeoutConfig) error {
+	if timeouts == nil {
+		return db.PingContext(ctx)
+	}
+
+	interval := time.Duration(timeouts.GetPingIntervalSeconds()) * time.Second
+	timeout := time.Duration(timeouts.GetPingTimeoutSeconds()) * time.Second
+	deadline := time.Now().Add(timeout)
+	nextDelay := wait.Backoff{Duration: interval, Factor: 2, Jitter: 0.5, Steps: 32, Cap: pingRetryMaxDelay}.DelayFunc()
+
+	// The deadline bounds a ping too, so a host that does not answer at all
+	// cannot hold the start past the timeout.
+	pingCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+
+	for attempt := 1; ; attempt++ {
+		err := pingWithin(pingCtx, db)
+		if err == nil {
+			if attempt > 1 {
+				slog.InfoContext(ctx, "Connected to PostgreSQL after retrying", "attempts", attempt)
+			}
+
+			return nil
+		}
+
+		remaining := time.Until(deadline) - pingLastAttemptLead
+		if ctx.Err() != nil || interval <= 0 || remaining <= 0 {
+			return fmt.Errorf("gave up after %d attempts in %s: %w", attempt, timeout, err)
+		}
+
+		delay := min(nextDelay(), remaining)
+
+		slog.WarnContext(ctx, "Could not connect to PostgreSQL, retrying",
+			"error", err, "attempt", attempt, "retryDelay", delay, "timeout", timeout)
+
+		timer := time.NewTimer(delay)
+
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+
+			return fmt.Errorf("stopped waiting for PostgreSQL after %d attempts: %w", attempt, errors.Join(err, ctx.Err()))
+		case <-timer.C:
+		}
+	}
+}
+
+// pingWithin pings PostgreSQL and stops waiting for the answer when ctx ends.
+// lib/pq follows ctx only while it dials. A server that takes the connection
+// and then says nothing would otherwise hold the ping, and the start with it,
+// for as long as it keeps the connection open.
+func pingWithin(ctx context.Context, db *sql.DB) error {
+	answer := make(chan error, 1)
+
+	go func() { answer <- db.PingContext(ctx) }()
+
+	select {
+	case err := <-answer:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // CreateCollectionClient creates a new collection-specific client

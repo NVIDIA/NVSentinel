@@ -16,6 +16,7 @@ package datastore
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -111,4 +112,49 @@ func TestLoadDatastoreConfig_CleanupEnv_PopulatesOptionsWithoutRejectingInvalidV
 			require.Equal(t, "5", config.Options["changelogCleanupMaxBatches"])
 		})
 	}
+}
+
+func TestConnMaxIdleTime_Precedence_OptionThenEnvironmentThenUnset(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     string
+		options map[string]string
+		want    time.Duration
+		wantSet bool
+	}{
+		{name: "nothing configured is unset, the provider default"},
+		{name: "the option wins over the environment", env: "1m", options: map[string]string{"connMaxIdleTime": "30s"},
+			want: 30 * time.Second, wantSet: true},
+		{name: "the environment is the fallback", env: "1m", want: time.Minute, wantSet: true},
+		{name: "zero is a setting, it keeps idle connections open", env: "0", want: 0, wantSet: true},
+		{name: "an invalid option falls through to the environment", env: "20s",
+			options: map[string]string{"connMaxIdleTime": "10"}, want: 20 * time.Second, wantSet: true},
+		{name: "invalid and negative values everywhere leave it unset", env: "-1s",
+			options: map[string]string{"connMaxIdleTime": "soon"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("DATASTORE_CONN_MAX_IDLE_TIME", tt.env)
+
+			got, set := ConnMaxIdleTime(tt.options)
+			assert.Equal(t, tt.wantSet, set)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestLoadDatastoreConfig_ConnMaxIdleTimeEnv_PopulatesOptions(t *testing.T) {
+	t.Setenv("DATASTORE_PROVIDER", "postgresql")
+	t.Setenv("DATASTORE_CONN_MAX_IDLE_TIME", "45s")
+
+	config, err := LoadDatastoreConfig()
+	require.NoError(t, err)
+	assert.Equal(t, "45s", config.Options["connMaxIdleTime"])
+
+	t.Setenv("DATASTORE_CONN_MAX_IDLE_TIME", "")
+
+	config, err = LoadDatastoreConfig()
+	require.NoError(t, err)
+	assert.NotContains(t, config.Options, "connMaxIdleTime")
 }
