@@ -1014,9 +1014,11 @@ fault-remediation:
   # Scheduling configuration
   nodeSelector: {}
   affinity: {}
-  # Special tolerations - allow running on all nodes for log collection
-  tolerations:
-    - operator: "Exists"
+  # Tolerations of the fault-remediation Deployment. global.systemNodeTolerations
+  # takes precedence when it is set. Empty, the pod tolerates no taint and gets the
+  # API server's default 300 s not-ready/unreachable tolerations. The log-collector
+  # Job has its own value, logCollector.tolerations.
+  tolerations: []
   podAnnotations: {}
 
   # Multi-template remediation configuration
@@ -1167,6 +1169,11 @@ fault-remediation:
       repository: ghcr.io/nvidia/nvsentinel/log-collector
       pullPolicy: IfNotPresent
     
+    # Tolerations of the log-collector Job. The Job runs on the faulty node,
+    # which can carry any taint, so it tolerates every taint by default.
+    tolerations:
+      - operator: "Exists"
+
     # HTTP endpoint where logs will be uploaded
     # Should be the incluster-file-server or external storage
     # Logs are uploaded as tar.gz files

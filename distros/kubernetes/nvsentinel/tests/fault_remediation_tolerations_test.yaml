@@ -1,0 +1,120 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# The fault-remediation Deployment and the log-collector Job have separate tolerations: the
+# Deployment is a cluster-wide controller that should stay off tainted nodes, while the Job
+# runs on the faulty node and has to tolerate its taints.
+suite: fault-remediation tolerations
+release:
+  name: nvsentinel
+  namespace: nvsentinel
+templates:
+  - charts/fault-remediation/templates/deployment.yaml
+  - charts/fault-remediation/templates/configmap.yaml
+set:
+  global.faultRemediation.enabled: true
+tests:
+  - it: renders no tolerations on the Deployment by default
+    template: charts/fault-remediation/templates/deployment.yaml
+    asserts:
+      - notExists:
+          path: spec.template.spec.tolerations
+
+  - it: takes the component tolerations on the Deployment
+    template: charts/fault-remediation/templates/deployment.yaml
+    set:
+      fault-remediation.tolerations:
+        - key: example.com/system
+          operator: Exists
+          effect: NoSchedule
+    asserts:
+      - equal:
+          path: spec.template.spec.tolerations
+          value:
+            - key: example.com/system
+              operator: Exists
+              effect: NoSchedule
+
+  - it: prefers global.systemNodeTolerations over the component tolerations on the Deployment
+    template: charts/fault-remediation/templates/deployment.yaml
+    set:
+      global.systemNodeTolerations:
+        - key: example.com/from-global
+          operator: Exists
+      fault-remediation.tolerations:
+        - key: example.com/from-component
+          operator: Exists
+    asserts:
+      - equal:
+          path: spec.template.spec.tolerations
+          value:
+            - key: example.com/from-global
+              operator: Exists
+
+  # global.tolerations places the node-level agents. It must not reach this Deployment.
+  - it: ignores global.tolerations on the Deployment
+    template: charts/fault-remediation/templates/deployment.yaml
+    set:
+      global.tolerations:
+        - operator: Exists
+    asserts:
+      - notExists:
+          path: spec.template.spec.tolerations
+
+  - it: renders the log-collector Job with a toleration of every taint by default
+    template: charts/fault-remediation/templates/configmap.yaml
+    set:
+      fault-remediation.logCollector.enabled: true
+    asserts:
+      - matchRegex:
+          path: data["log-collector-job.yaml"]
+          pattern: '(?m)^\s+tolerations:\n\s+- operator: Exists\n\s+containers:'
+
+  - it: takes logCollector.tolerations for the log-collector Job
+    template: charts/fault-remediation/templates/configmap.yaml
+    set:
+      fault-remediation.logCollector.enabled: true
+      fault-remediation.logCollector.tolerations:
+        - key: example.com/quarantined
+          operator: Exists
+          effect: NoExecute
+    asserts:
+      - matchRegex:
+          path: data["log-collector-job.yaml"]
+          pattern: '(?m)^\s+tolerations:\n\s+- effect: NoExecute\n\s+key: example.com/quarantined\n\s+operator: Exists\n\s+containers:'
+
+  - it: keeps the Deployment tolerations out of the log-collector Job
+    template: charts/fault-remediation/templates/configmap.yaml
+    set:
+      fault-remediation.logCollector.enabled: true
+      fault-remediation.tolerations:
+        - key: example.com/system
+          operator: Exists
+    asserts:
+      - notMatchRegex:
+          path: data["log-collector-job.yaml"]
+          pattern: 'example.com/system'
+      - matchRegex:
+          path: data["log-collector-job.yaml"]
+          pattern: '(?m)^\s+tolerations:\n\s+- operator: Exists\n\s+containers:'
+
+  - it: renders no tolerations on the log-collector Job when logCollector.tolerations is empty
+    template: charts/fault-remediation/templates/configmap.yaml
+    set:
+      fault-remediation.logCollector.enabled: true
+      fault-remediation.logCollector.tolerations: []
+    asserts:
+      - notMatchRegex:
+          path: data["log-collector-job.yaml"]
+          pattern: 'tolerations:'
