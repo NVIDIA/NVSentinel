@@ -977,7 +977,7 @@ func waitForCustomDrain(name string) error {
 // finishDrains records the records that ended (ADR-067, "Drain result"). The state label moves before the write, as in
 // database mode, so a failed write repeats the move. A Failed record raises the report-again request, so node-drainer
 // decides again at the next report of its faults. After the write, it deletes the custom drain of each Succeeded
-// record and counts the record. The session check repeats a delete that failed.
+// record, as database mode does after a drain, and counts each Succeeded record.
 func (r *Reconciler) finishDrains(ctx context.Context, p *pass, ended map[int]datastore.RecordState) error {
 	if err := r.labelEndedDrains(ctx, p, ended); err != nil {
 		return err

@@ -878,7 +878,12 @@ func (r *Reconciler) handleMarkAlreadyDrained(ctx context.Context, eventID, node
 
 	r.clearEventStatus(eventID, nodeName)
 
-	return r.executeMarkAlreadyDrained(ctx, healthEvent, event, database, action)
+	err := r.executeMarkAlreadyDrained(ctx, healthEvent, event, database, action)
+	if err == nil {
+		r.deleteCustomDrainCRIfEnabled(ctx, nodeName, event)
+	}
+
+	return err
 }
 
 func (r *Reconciler) executeSkip(ctx context.Context,
@@ -1106,12 +1111,6 @@ func (r *Reconciler) executeMarkAlreadyDrained(ctx context.Context,
 	var record *protos.DrainDecision
 	if healthEvent.HealthEventStatus.GetDrainDecision() == nil {
 		record = action.DrainDecision
-	}
-
-	// The DrainRequest of the event is also deleted before the status is stored: no pass retries a deletion
-	// after the event is terminal.
-	if err := r.DeleteCustomDrainCR(ctx, nodeName, event); err != nil {
-		return err
 	}
 
 	return r.updateNodeUserPodsEvictedStatus(ctx, database, event, healthEvent, podsEvictionStatus,
@@ -1843,10 +1842,14 @@ func (r *Reconciler) executeCustomDrain(ctx context.Context, action *evaluator.D
 // answer fails the deletion instead of holding the worker.
 const customDrainDeleteTimeout = 10 * time.Second
 
+func (r *Reconciler) deleteCustomDrainCRIfEnabled(ctx context.Context, nodeName string, event datastore.Event) {
+	_ = r.DeleteCustomDrainCR(ctx, nodeName, event)
+}
+
 // DeleteCustomDrainCR deletes the event's DrainRequest when custom drain is enabled. A missing
-// DrainRequest is not an error, so a failed deletion can be retried. Callers delete it before the
-// event turns terminal, because a terminal event is not processed again and its DrainRequest would stay.
-// Cold start is one of them: it ends a stale event with no pass.
+// DrainRequest is not an error, so a failed deletion can be retried. A cancellation deletes it before the
+// event turns terminal, because a terminal event is not processed again and the plugin would go on with
+// the drain. Cold start is one such caller: it ends a stale event with no pass.
 func (r *Reconciler) DeleteCustomDrainCR(ctx context.Context, nodeName string, event datastore.Event) error {
 	if !r.Config.TomlConfig.CustomDrain.Enabled {
 		return nil

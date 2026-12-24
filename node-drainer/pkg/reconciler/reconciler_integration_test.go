@@ -3322,10 +3322,10 @@ func newCustomDrainReconciler(t *testing.T, setup *testSetup, customDrainConfig 
 	return r, restMapper
 }
 
-// A DrainRequest that cannot be deleted keeps its event retryable, however the drain ends: the event
-// is not marked AlreadyDrained or Cancelled until its DrainRequest is gone, so no DrainRequest outlives
-// its event. For a deleted node, a node of the same name that registers before the retry does not take
-// the event back to a drain. A cancellation that ends late keeps the state label of the next quarantine.
+// A DrainRequest that cannot be deleted keeps a cancelled event retryable: the event is not marked
+// Cancelled until its DrainRequest is gone, so the plugin does not go on with a drain that node-drainer
+// ended. For a deleted node, a node of the same name that registers before the retry does not take the
+// event back to a drain. A cancellation that ends late keeps the state label of the next quarantine.
 func TestReconciler_CustomDrain_FailedCleanupIsRetried(t *testing.T) {
 	unquarantine := func(_ *testing.T, d *runningDrainTest, r *reconciler.Reconciler) {
 		r.HandleCancellation(d.setup.ctx, "", d.nodeName, model.UnQuarantined)
@@ -3334,30 +3334,21 @@ func TestReconciler_CustomDrain_FailedCleanupIsRetried(t *testing.T) {
 
 	for _, tt := range []struct {
 		name string
-		// end ends the drain, and between runs after the first failed deletion.
+		// end cancels the event, and between runs after the first failed deletion.
 		end, between func(t *testing.T, d *runningDrainTest, r *reconciler.Reconciler)
-		want         model.Status
 		// wantLabel is the node state label that the retry must keep.
 		wantLabel statemanager.NVSentinelStateLabelValue
 	}{
-		{
-			name: "the drain completes",
-			end: func(t *testing.T, d *runningDrainTest, _ *reconciler.Reconciler) {
-				completeCustomDrainCR(t, d.setup, d.nodeName)
-			},
-			want: model.AlreadyDrained,
-		},
-		{name: "the quarantine ends", end: unquarantine, want: model.Cancelled},
+		{name: "the quarantine ends", end: unquarantine},
 		{
 			name: "the quarantine ends, and fault-quarantine quarantines the node again",
 			end:  unquarantine,
 			between: func(t *testing.T, d *runningDrainTest, _ *reconciler.Reconciler) {
 				setNodeStateLabel(t, d.setup, d.nodeName, statemanager.QuarantinedLabelValue)
 			},
-			want:      model.Cancelled,
 			wantLabel: statemanager.QuarantinedLabelValue,
 		},
-		{name: "the node is deleted", end: deleteNode, want: model.Cancelled},
+		{name: "the node is deleted", end: deleteNode},
 		{
 			name: "the node is deleted, and a node of the same name registers",
 			end:  deleteNode,
@@ -3365,14 +3356,8 @@ func TestReconciler_CustomDrain_FailedCleanupIsRetried(t *testing.T) {
 				createNodeWithLabelsAndAnnotations(d.setup.ctx, t, d.setup.client, d.nodeName, nil, nil)
 				waitForNodeInInformer(t, d.setup.informersInstance, d.nodeName)
 			},
-			want: model.Cancelled,
 		},
-		{
-			name:    "the node is deleted, and the quarantine ends",
-			end:     deleteNode,
-			between: unquarantine,
-			want:    model.Cancelled,
-		},
+		{name: "the node is deleted, and the quarantine ends", end: deleteNode, between: unquarantine},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d := newRunningDrainTest(t, "custom-drain-retried-node", model.Quarantined)
@@ -3407,7 +3392,7 @@ func TestReconciler_CustomDrain_FailedCleanupIsRetried(t *testing.T) {
 
 			statuses := d.setup.mockDB.recordedEvictionStatuses()
 			require.NotEmpty(t, statuses)
-			require.Equal(t, string(tt.want), statuses[len(statuses)-1], "the retry ends the event")
+			require.Equal(t, string(model.Cancelled), statuses[len(statuses)-1], "the retry marks the event Cancelled")
 			require.Eventually(t, func() bool { return !d.crExists() }, 10*time.Second, 500*time.Millisecond,
 				"the retry deletes the DrainRequest CR")
 
@@ -3421,6 +3406,33 @@ func TestReconciler_CustomDrain_FailedCleanupIsRetried(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The DrainRequest of a cancelled event is deleted before the status is stored. When that write fails, the
+// event stays cancelled, so the retry stores Cancelled and creates no DrainRequest.
+func TestReconciler_CustomDrain_CancelledStatusWriteIsRetried(t *testing.T) {
+	d := newRunningDrainTest(t, "custom-drain-write-retried-node", model.Quarantined)
+	r, _ := newCustomDrainReconciler(t, d.setup, d.customDrain, d.setup.dynamicClient, nil)
+	process := func(database queue.DataStore) error {
+		return r.ProcessEventGeneric(d.setup.ctx, d.event, database, d.setup.healthEventStore, d.nodeName)
+	}
+
+	r.HandleCancellation(d.setup.ctx, "", d.nodeName, model.UnQuarantined)
+
+	failingStore := &failEvictionStatusStore{recordingDataStore: &recordingDataStore{mockDataStore: d.setup.mockDB}}
+	require.ErrorContains(t, process(failingStore), "injected eviction status write failure")
+	require.Eventually(t, func() bool { return !d.crExists() }, 10*time.Second, 500*time.Millisecond,
+		"the DrainRequest CR is deleted before the status write")
+
+	require.NoError(t, process(d.setup.mockDB))
+
+	statuses := d.setup.mockDB.recordedEvictionStatuses()
+	require.NotEmpty(t, statuses)
+	require.Equal(t, string(model.Cancelled), statuses[len(statuses)-1], "the retry marks the event Cancelled")
+
+	list, err := d.setup.dynamicClient.Resource(d.gvr).Namespace("default").List(d.setup.ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Empty(t, list.Items, "the retry creates no DrainRequest")
 }
 
 // A DrainRequest kind the API server stopped serving, as after its CRD is removed, leaves nothing to
