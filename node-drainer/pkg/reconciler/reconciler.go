@@ -526,8 +526,12 @@ func (r *Reconciler) evaluateEvent(ctx context.Context, healthEvent model.Health
 		defer span.End()
 
 		errorType := "evaluate_event_error"
-		if errors.Is(err, eventutil.ErrNoImpactedEntity) {
+
+		switch {
+		case errors.Is(err, eventutil.ErrNoImpactedEntity):
 			errorType = "impacted_entity_selection_error"
+		case errors.Is(err, evaluator.ErrQuarantineSessionLookup):
+			errorType = metrics.ErrorTypeQuarantineSessionLookup
 		}
 
 		metrics.ProcessingErrors.WithLabelValues(errorType, nodeName).Inc()

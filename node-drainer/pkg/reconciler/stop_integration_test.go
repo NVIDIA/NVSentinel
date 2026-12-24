@@ -360,12 +360,14 @@ func TestReconciler_StopRule_MatchDoesNotDrain(t *testing.T) {
 		waitForCachedNodeLabel(t, setup.informersInstance, nodeName, "pool", "")
 
 		setup.healthEventStore.healthEvents = []datastore.HealthEventWithStatus{{
+			CreatedAt:   time.Now().Add(-time.Minute),
 			HealthEvent: stopHealthEvent,
 			HealthEventStatus: datastore.HealthEventStatus{
 				NodeQuarantined:        ptrStatus(datastore.Quarantined),
 				UserPodsEvictionStatus: datastore.OperationStatus{Status: datastore.Stopped},
 				DrainDecision:          &datastore.DrainDecision{RuleSet: "stop-match", Stopped: true},
 			},
+			RawEvent: datastore.Event{"_id": firstEventID},
 		}}
 		t.Cleanup(func() {
 			setup.healthEventStore.healthEvents = nil

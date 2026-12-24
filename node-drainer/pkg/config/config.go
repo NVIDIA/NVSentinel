@@ -77,8 +77,9 @@ type TomlConfig struct {
 	UserNamespaces                []UserNamespace   `toml:"userNamespaces"`
 	PodDrainPolicies              []PodDrainPolicy  `toml:"podDrainPolicies"`
 	CustomDrain                   CustomDrainConfig `toml:"customDrain"`
-	// RuleSets stops the drain for nodes that match. An empty list keeps the
-	// current drain for every node.
+	// RuleSets stops the drain for nodes that match, and can select the drain method.
+	// Startup validates a method and then rejects it until that outcome is turned on.
+	// An empty list keeps the current drain for every node.
 	RuleSets            []DrainRuleSet `toml:"ruleSets"`
 	PartialDrainEnabled bool           `toml:"partialDrainEnabled"`
 	// Registers node_drainer_partial_drains_total, which labels partial drains with the
@@ -200,7 +201,7 @@ func validateCustomDrainConfig(config *TomlConfig) error {
 
 // validateAndSetDefaults validates drain policies and fills in omitted timeouts.
 func validateAndSetDefaults(config *TomlConfig, md toml.MetaData) (*TomlConfig, error) {
-	if err := validateRuleSetConfig(md, config.RuleSets); err != nil {
+	if err := validateRuleSetConfig(md, config); err != nil {
 		return nil, err
 	}
 
@@ -232,13 +233,36 @@ func validateAndSetDefaults(config *TomlConfig, md toml.MetaData) (*TomlConfig, 
 }
 
 // validateRuleSetConfig rejects a ruleSets key this config does not decode, such as
-// remediation or a misspelled field, and checks the decoded rule sets. Both checks
-// always run, so one startup reports every problem.
-func validateRuleSetConfig(md toml.MetaData, ruleSets []DrainRuleSet) error {
+// remediation or a misspelled field, and checks the decoded rule sets. The checks
+// all run, so one startup reports every problem. A valid method is still rejected
+// until a later change turns that outcome on.
+func validateRuleSetConfig(md toml.MetaData, config *TomlConfig) error {
 	return errors.Join(
 		ruleset.CheckUndecoded(md, drainOutcomeKey),
-		validateRuleSets(ruleSets),
+		validateRuleSets(config.RuleSets),
+		rejectUnsupportedDrainMethods(config),
 	)
+}
+
+// rejectUnsupportedDrainMethods reports each rule set that selects a method.
+// Custom is also rejected when custom drain is off, including on a disabled rule set,
+// so enabling that rule set later cannot select a method the process cannot run.
+func rejectUnsupportedDrainMethods(config *TomlConfig) error {
+	var errs []error
+
+	for _, ruleSet := range config.RuleSets {
+		if ruleSet.Drain == nil || !ruleSet.Drain.IsMethod() {
+			continue
+		}
+
+		if ruleSet.Drain.Method == model.DrainMethodCustom && !config.CustomDrain.Enabled {
+			errs = append(errs, fmt.Errorf("rule set %q: %w", ruleSet.Name, ErrCustomMethodWithoutCustomDrain))
+		}
+
+		errs = append(errs, fmt.Errorf("rule set %q: %w", ruleSet.Name, ErrDrainMethodNotSupported))
+	}
+
+	return errors.Join(errs...)
 }
 
 // setTimeoutDefaults fills the timeout fields that the config left at zero.
