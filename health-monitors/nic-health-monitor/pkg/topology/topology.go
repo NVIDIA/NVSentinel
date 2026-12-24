@@ -65,6 +65,13 @@ type Classifier struct {
 	// device name. Each slice has one entry per GPU in `gpus[]` order.
 	topology map[string][]string
 
+	// recordedPCI holds the PCI address each name had when the matrix was
+	// collected, and pciOwner the name recorded for each address, or "" when
+	// several names share it. Both are empty when the file has no
+	// nic_topology_pci_addresses.
+	recordedPCI map[string]string
+	pciOwner    map[string]string
+
 	// defaultRouteDevice is the IB device name (e.g., "mlx5_8") whose
 	// associated net interface carries the host's default IP route. If
 	// non-empty, classify() treats it as Management. Resolved once at
@@ -128,6 +135,7 @@ func LoadFromMetadata(metadataPath string, reader sysfs.Reader, procNetRoutePath
 
 	c.populateGPUNUMASet(meta.GPUs)
 	c.mergeUnidentifiedGPUs(meta.UnidentifiedGPUs)
+	c.indexTopologyByPCI(meta.NICTopologyPCIAddresses)
 
 	if len(c.gpuNUMASet) == 0 {
 		return nil, fmt.Errorf("gpu metadata at %s has no GPUs with valid NUMA nodes — "+
@@ -147,6 +155,7 @@ func LoadFromMetadata(metadataPath string, reader sysfs.Reader, procNetRoutePath
 		"gpu_count", len(meta.GPUs),
 		"gpu_numa_nodes", formatIntSet(c.gpuNUMASet),
 		"nic_topology_entries", len(c.topology),
+		"nic_topology_pci_entries", len(c.recordedPCI),
 		"default_route_device", c.defaultRouteDevice,
 	)
 
@@ -215,6 +224,76 @@ func (c *Classifier) mergeUnidentifiedGPUs(gpus []model.UnidentifiedGPU) {
 	}
 
 	c.topology = merged
+}
+
+// indexTopologyByPCI records the PCI address of each name in the topology.
+func (c *Classifier) indexTopologyByPCI(addresses map[string]string) {
+	c.recordedPCI = make(map[string]string, len(addresses))
+	c.pciOwner = make(map[string]string, len(addresses))
+
+	for name, addr := range addresses {
+		if _, ok := c.topology[name]; !ok || addr == "" {
+			continue
+		}
+
+		c.recordedPCI[name] = addr
+
+		if _, seen := c.pciOwner[addr]; seen {
+			c.pciOwner[addr] = ""
+		} else {
+			c.pciOwner[addr] = name
+		}
+	}
+}
+
+// topologyLevels returns the row of a device. RDMA devices can be renamed
+// after the matrix was collected, so a device gets the row recorded for its
+// PCI address under another name with the same prefix when that name is now
+// on another address. An SMI alias, which shares its function with the
+// recorded name and has its own prefix, does not. renamed is true when the
+// row was not recorded under the device's name for its current address.
+func (c *Classifier) topologyLevels(device string) (levels []string, renamed bool) {
+	if len(c.recordedPCI) == 0 {
+		return c.topology[device], false
+	}
+
+	addr, err := c.reader.ReadPCIAddress(device)
+	if err != nil || addr == "" {
+		return c.topology[device], false
+	}
+
+	recorded, ok := c.recordedPCI[device]
+	if ok && recorded == addr {
+		return c.topology[device], false
+	}
+
+	if owner, moved := c.movedOwner(addr); moved && namePrefix(owner) == namePrefix(device) {
+		return c.topology[owner], true
+	}
+
+	if ok {
+		return nil, true
+	}
+
+	return c.topology[device], false
+}
+
+// movedOwner returns the name recorded for addr, and whether that name is
+// now on another address.
+func (c *Classifier) movedOwner(addr string) (string, bool) {
+	owner := c.pciOwner[addr]
+	if owner == "" {
+		return "", false
+	}
+
+	ownerAddr, err := c.reader.ReadPCIAddress(owner)
+
+	return owner, err == nil && ownerAddr != "" && ownerAddr != addr
+}
+
+// namePrefix returns name without its index, like "mlx5_" for "mlx5_7".
+func namePrefix(name string) string {
+	return strings.TrimRight(name, "0123456789")
 }
 
 // populateGPUNUMASet reads each GPU's NUMA node from the metadata file
@@ -305,7 +384,13 @@ func (c *Classifier) classify(device string) Role {
 
 	numaOnGPUSocket := c.nicOnGPUNUMA(device)
 
-	levels := c.topology[device]
+	levels, renamed := c.topologyLevels(device)
+
+	// A BlueField DPU would skip the all-SYS exclusion with another name's row or none.
+	if renamed && c.isBlueFieldDPU(device) {
+		return RoleManagement
+	}
+
 	hasCompute, hasStorage, allSYS := summarizeLevels(levels)
 
 	switch {
@@ -316,11 +401,11 @@ func (c *Classifier) classify(device string) Role {
 	case allSYS:
 		return c.classifyNonCompute(device, numaOnGPUSocket, true)
 	default:
-		if numaOnGPUSocket {
-			return RoleStorage
+		if !numaOnGPUSocket {
+			return RoleManagement
 		}
 
-		return RoleManagement
+		return RoleStorage
 	}
 }
 
@@ -367,7 +452,8 @@ func (c *Classifier) nicOnGPUNUMA(device string) bool {
 }
 
 // isBlueFieldDPU returns true if the NIC's HCA type matches a known
-// BlueField DPU. Only consulted in the all-SYS branch.
+// BlueField DPU. Only consulted in the all-SYS branch and for devices
+// whose row was not recorded under their name for their address.
 func (c *Classifier) isBlueFieldDPU(device string) bool {
 	hcaType, err := c.reader.ReadIBDeviceField(device, "hca_type")
 	if err != nil {

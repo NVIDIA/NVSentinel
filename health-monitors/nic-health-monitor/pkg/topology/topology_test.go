@@ -764,3 +764,138 @@ func TestClassify_UnidentifiedGPUInvalidLevelKeepsBlueFieldExcluded(t *testing.T
 	require.NoError(t, err)
 	assert.Equal(t, RoleManagement, c.RoleOf("roceP6p3s0"))
 }
+
+// renamedNodeMetadata is a file written before the RDMA devices were renamed: 0000:41:00.0 was mlx5_7,
+// 0000:9a:00.0 was mlx5_10 and 0000:bd:00.0 was mlx5_12. mlx5_12 now names a device the matrix did not list.
+func renamedNodeMetadata() *model.GPUMetadata {
+	return &model.GPUMetadata{
+		GPUs: []model.GPUInfo{
+			{PCIAddress: "0000:0f:00.0", NUMANode: 0},
+			{PCIAddress: "0000:8f:00.0", NUMANode: 1},
+		},
+		NICTopology: map[string][]string{
+			"mlx5_7":  {"PXB", "SYS"},
+			"mlx5_10": {"SYS", "NODE"},
+			"mlx5_12": {"SYS", "PXB"},
+		},
+		NICTopologyPCIAddresses: map[string]string{
+			"mlx5_7":  "0000:41:00.0",
+			"mlx5_10": "0000:9a:00.0",
+			"mlx5_12": "0000:bd:00.0",
+		},
+	}
+}
+
+func TestClassify_DevicesRenamedAfterCollection_UsesRowOfPCIAddress(t *testing.T) {
+	reader := readerForTest(
+		map[string]int{"mlx5_4": 0, "mlx5_7": 1, "mlx5_10": 1, "mlx5_12": 0},
+		map[string]string{
+			"mlx5_4": "0000:41:00.0", "mlx5_7": "0000:9a:00.0", "mlx5_10": "0000:bd:00.0", "mlx5_12": "0000:18:00.1",
+		},
+	)
+
+	c, err := LoadFromMetadata(writeMetadata(t, renamedNodeMetadata()), reader)
+	require.NoError(t, err)
+
+	assert.Equal(t, RoleCompute, c.RoleOf("mlx5_4"))
+	assert.Equal(t, RoleStorage, c.RoleOf("mlx5_7"), "0000:9a:00.0 must not get the row recorded for 0000:41:00.0")
+	assert.Equal(t, RoleCompute, c.RoleOf("mlx5_10"))
+}
+
+func TestClassify_NameRowOfAnotherDevice_UsesNUMADefault(t *testing.T) {
+	// mlx5_7 now names a device whose address the file does not record.
+	reader := readerForTest(
+		map[string]int{"mlx5_7": 1},
+		map[string]string{"mlx5_7": "0000:aa:00.0"},
+	)
+
+	c, err := LoadFromMetadata(writeMetadata(t, renamedNodeMetadata()), reader)
+	require.NoError(t, err)
+	assert.Equal(t, RoleStorage, c.RoleOf("mlx5_7"))
+}
+
+func TestClassify_PCIAddressUnreadable_UsesNameRow(t *testing.T) {
+	reader := &sysfs.MockReader{
+		ReadIBDeviceNUMAFunc: func(string) (int, error) { return 0, nil },
+		ReadPCIAddressFunc:   func(string) (string, error) { return "", errors.New("no uevent") },
+	}
+
+	c, err := LoadFromMetadata(writeMetadata(t, renamedNodeMetadata()), reader)
+	require.NoError(t, err)
+	assert.Equal(t, RoleCompute, c.RoleOf("mlx5_7"))
+}
+
+func TestClassify_AliasOnRecordedFunction_GetsNoRow(t *testing.T) {
+	path := writeMetadata(t, &model.GPUMetadata{
+		GPUs:                    []model.GPUInfo{{PCIAddress: "0000:0f:00.0", NUMANode: 0}},
+		NICTopology:             map[string][]string{"mlx5_0": {"PIX"}},
+		NICTopologyPCIAddresses: map[string]string{"mlx5_0": "0000:03:00.0"},
+	})
+
+	for name, addrs := range map[string]map[string]string{
+		"compute member present": {"mlx5_0": "0000:03:00.0", "smi0": "0000:03:00.0"},
+		"compute member missing": {"smi0": "0000:03:00.0"},
+		"compute member moved":   {"mlx5_0": "0000:04:00.0", "smi0": "0000:03:00.0"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			numa := make(map[string]int, len(addrs))
+			for device := range addrs {
+				numa[device] = 0
+			}
+
+			c, err := LoadFromMetadata(path, readerForTest(numa, addrs))
+			require.NoError(t, err)
+			assert.Equal(t, RoleStorage, c.RoleOf("smi0"))
+		})
+	}
+}
+
+func TestClassify_BlueFieldWithWithheldRow_StaysExcluded(t *testing.T) {
+	path := writeMetadata(t, &model.GPUMetadata{
+		GPUs:                    []model.GPUInfo{{PCIAddress: "0000:0f:00.0", NUMANode: 0}},
+		NICTopology:             map[string][]string{"mlx5_2": {"SYS"}},
+		NICTopologyPCIAddresses: map[string]string{"mlx5_2": "0000:a0:00.0"},
+	})
+	reader := &sysfs.MockReader{
+		ReadIBDeviceNUMAFunc: func(string) (int, error) { return 0, nil },
+		ReadPCIAddressFunc:   func(string) (string, error) { return "0000:b0:00.0", nil },
+		ReadIBDeviceFieldFunc: func(_, field string) (string, error) {
+			if field == "hca_type" {
+				return "MT41692", nil
+			}
+
+			return "", nil
+		},
+	}
+
+	c, err := LoadFromMetadata(path, reader)
+	require.NoError(t, err)
+	assert.Equal(t, RoleManagement, c.RoleOf("mlx5_2"))
+}
+
+func TestClassify_BlueFieldOnMovedComputeAddress_StaysExcluded(t *testing.T) {
+	path := writeMetadata(t, &model.GPUMetadata{
+		GPUs:        []model.GPUInfo{{PCIAddress: "0000:0f:00.0", NUMANode: 0}},
+		NICTopology: map[string][]string{"mlx5_0": {"PIX"}, "mlx5_2": {"SYS"}},
+		NICTopologyPCIAddresses: map[string]string{
+			"mlx5_0": "0000:03:00.0", "mlx5_2": "0000:a0:00.0",
+		},
+	})
+	reader := &sysfs.MockReader{
+		ReadIBDeviceNUMAFunc: func(string) (int, error) { return 0, nil },
+		ReadPCIAddressFunc: func(device string) (string, error) {
+			return map[string]string{"mlx5_0": "0000:b0:00.0", "mlx5_2": "0000:03:00.0"}[device], nil
+		},
+		ReadIBDeviceFieldFunc: func(device, field string) (string, error) {
+			if device == "mlx5_2" && field == "hca_type" {
+				return "MT41692", nil
+			}
+
+			return "", nil
+		},
+	}
+
+	c, err := LoadFromMetadata(path, reader)
+	require.NoError(t, err)
+	assert.Equal(t, RoleManagement, c.RoleOf("mlx5_2"))
+}

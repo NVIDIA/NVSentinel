@@ -293,10 +293,13 @@ func buildClassifier(
 		gpus = append(gpus, model.GPUInfo{PCIAddress: pci, NUMANode: 0})
 	}
 
-	meta := &model.GPUMetadata{
-		GPUs:        gpus,
-		NICTopology: topo,
-	}
+	return loadClassifier(t, reader, &model.GPUMetadata{GPUs: gpus, NICTopology: topo}, procNetRoutePath...)
+}
+
+func loadClassifier(
+	t *testing.T, reader sysfs.Reader, meta *model.GPUMetadata, procNetRoutePath ...string,
+) *topology.Classifier {
+	t.Helper()
 
 	dir := t.TempDir()
 	path := filepath.Join(dir, "gpu_metadata.json")

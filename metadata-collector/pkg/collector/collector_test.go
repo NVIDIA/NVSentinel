@@ -17,10 +17,12 @@ package collector
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	gonvml "github.com/NVIDIA/go-nvml/pkg/nvml"
 	"github.com/prometheus/client_golang/prometheus"
@@ -518,4 +520,189 @@ func TestCollect_ZeroGPUs_ReturnsEmptyInventory(t *testing.T) {
 	require.NotNil(t, metadata)
 	assert.Empty(t, metadata.GPUs)
 	assert.Empty(t, fake.gpuInfoCalls)
+}
+
+// topoOutput is nvidia-smi topo -m output for one GPU and two NICs named in the NIC Legend.
+func topoOutput(nic0, nic1 string) string {
+	return "\tGPU0\tNIC0\tNIC1\tCPU Affinity\tNUMA Affinity\n" +
+		"GPU0\t X \tPXB\tSYS\t0-55\t0\n\n" +
+		"NIC Legend:\n\n  NIC0: " + nic0 + "\n  NIC1: " + nic1 + "\n"
+}
+
+func TestDefaultNICTopoCollectorCollect_PairsNICsWithPCIAddresses(t *testing.T) {
+	// The renamer swaps mlx5_0 and mlx5_1 through temporary names. mlx5_2 is not in the matrix.
+	boot := map[string]string{"mlx5_0": "0000:1f:00.0", "mlx5_1": "0000:0c:00.0", "mlx5_2": "0000:18:00.0"}
+	temporary := map[string]string{"mlx5_tmp0": "0000:1f:00.0", "mlx5_tmp1": "0000:0c:00.0", "mlx5_2": "0000:18:00.0"}
+	final := map[string]string{"mlx5_0": "0000:0c:00.0", "mlx5_1": "0000:1f:00.0", "mlx5_2": "0000:18:00.0"}
+
+	finalOutput := topoOutput("mlx5_0", "mlx5_1")
+	temporaryOutput := topoOutput("mlx5_tmp0", "mlx5_tmp1")
+	finalAddresses := map[string]string{"mlx5_0": "0000:0c:00.0", "mlx5_1": "0000:1f:00.0"}
+	topoErr := errors.New("nvidia-smi failed")
+
+	tests := []struct {
+		name          string
+		outputs       []string            // "" fails the run
+		reads         []map[string]string // nil fails the read
+		readErr       error
+		sleepErr      error
+		cancelOnFail  bool // a failed run cancels the context first
+		wantNICs      []string
+		wantAddresses map[string]string
+		wantErr       error
+		wantRuns      int
+	}{
+		{
+			name:          "names stable",
+			outputs:       []string{finalOutput},
+			reads:         []map[string]string{final, final},
+			wantNICs:      []string{"mlx5_0", "mlx5_1"},
+			wantAddresses: finalAddresses,
+			wantRuns:      1,
+		},
+		{
+			name:    "renamed during the run, run again after the names settle",
+			outputs: []string{temporaryOutput, finalOutput},
+			// The run sees the temporary names, which are in neither read.
+			reads:         []map[string]string{boot, temporary, final, final, final, final},
+			wantNICs:      []string{"mlx5_0", "mlx5_1"},
+			wantAddresses: finalAddresses,
+			wantRuns:      2,
+		},
+		{
+			name:          "address read fails while waiting for the names to settle",
+			outputs:       []string{temporaryOutput, finalOutput},
+			reads:         []map[string]string{boot, temporary, nil, final, final, final, final},
+			wantNICs:      []string{"mlx5_0", "mlx5_1"},
+			wantAddresses: finalAddresses,
+			wantRuns:      2,
+		},
+		{
+			name:     "names do not settle",
+			outputs:  []string{temporaryOutput},
+			reads:    []map[string]string{boot, temporary, boot, temporary, boot, temporary, boot},
+			wantNICs: []string{"mlx5_tmp0", "mlx5_tmp1"},
+			wantRuns: 1,
+		},
+		{
+			name:     "renamed during every run",
+			outputs:  []string{temporaryOutput, temporaryOutput, finalOutput},
+			reads:    []map[string]string{boot, temporary, temporary, final, boot, boot, temporary, final},
+			wantNICs: []string{"mlx5_0", "mlx5_1"},
+			wantRuns: 3,
+		},
+		{
+			name:     "nvidia-smi fails on the run after a rename",
+			outputs:  []string{temporaryOutput, ""},
+			reads:    []map[string]string{boot, temporary, final, final, final},
+			wantNICs: []string{"mlx5_tmp0", "mlx5_tmp1"},
+			wantRuns: 2,
+		},
+		{
+			name:         "cancelled during the run after a rename",
+			outputs:      []string{temporaryOutput, ""},
+			reads:        []map[string]string{boot, temporary, final, final, final},
+			cancelOnFail: true,
+			wantErr:      context.Canceled,
+			wantRuns:     2,
+		},
+		{
+			name:     "nvidia-smi fails",
+			outputs:  []string{""},
+			reads:    []map[string]string{final},
+			wantErr:  topoErr,
+			wantRuns: 1,
+		},
+		{
+			name:     "addresses unreadable",
+			outputs:  []string{finalOutput},
+			readErr:  errors.New("permission denied"),
+			wantNICs: []string{"mlx5_0", "mlx5_1"},
+			wantRuns: 1,
+		},
+		{
+			name:     "cancelled while waiting for the names to settle",
+			outputs:  []string{temporaryOutput},
+			reads:    []map[string]string{boot, temporary},
+			sleepErr: context.Canceled,
+			wantErr:  context.Canceled,
+			wantRuns: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			runs, reads := 0, 0
+			topo := &defaultNICTopoCollector{
+				runTopo: func(ctx context.Context) (string, error) {
+					require.Less(t, runs, len(tt.outputs), "unexpected nvidia-smi run")
+					runs++
+
+					if out := tt.outputs[runs-1]; out != "" {
+						return out, nil
+					}
+
+					if tt.cancelOnFail {
+						cancel()
+						return "", ctx.Err()
+					}
+
+					return "", topoErr
+				},
+				readAddresses: func() (map[string]string, error) {
+					if tt.readErr != nil {
+						return nil, tt.readErr
+					}
+
+					require.Less(t, reads, len(tt.reads), "unexpected address read")
+					reads++
+
+					if tt.reads[reads-1] == nil {
+						return nil, errors.New("read failed")
+					}
+
+					return tt.reads[reads-1], nil
+				},
+				sleep: func(_ context.Context, d time.Duration) error {
+					assert.Equal(t, settleInterval, d)
+					return tt.sleepErr
+				},
+			}
+
+			matrix, err := topo.Collect(ctx)
+			assert.Equal(t, tt.wantRuns, runs)
+
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantNICs, matrix.NICs)
+			assert.Equal(t, tt.wantAddresses, matrix.PCIAddresses)
+
+			if tt.readErr == nil {
+				assert.Equal(t, len(tt.reads), reads, "address reads")
+			}
+		})
+	}
+}
+
+func TestCollectPublishesNICPCIAddresses(t *testing.T) {
+	addresses := map[string]string{"mlx5_0": "0000:0c:00.0", "mlx5_1": "0000:1f:00.0"}
+	topo := &fakeNICTopoCollector{matrix: &nic.TopoMatrix{
+		GPUs:          []string{"GPU0"},
+		NICs:          []string{"mlx5_0", "mlx5_1"},
+		GPUNUMANodes:  []int{0},
+		Relationships: map[string][]string{"mlx5_0": {"PIX"}, "mlx5_1": {"SYS"}},
+		PCIAddresses:  addresses,
+	}}
+
+	metadata, err := NewCollector(&fakeNVMLClient{deviceCount: 1, driverVersion: "560.35.03"}, topo).
+		Collect(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, addresses, metadata.NICTopologyPCIAddresses)
 }
