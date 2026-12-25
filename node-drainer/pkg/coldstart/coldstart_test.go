@@ -19,89 +19,149 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
-	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/node-drainer/pkg/queue"
 	"github.com/nvidia/nvsentinel/store-client/pkg/client"
+	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
 
 // tombstoneRecorder is a DatabaseClient that records the documents that cold start tombstones.
 type tombstoneRecorder struct {
 	client.DatabaseClient
 	tombstoned []any
+	failOnce   string
 }
 
 func (r *tombstoneRecorder) UpdateDocument(_ context.Context, filter any, _ any) (*client.UpdateResult, error) {
-	r.tombstoned = append(r.tombstoned, filter.(map[string]any)["_id"])
+	id := filter.(map[string]any)["_id"]
+	if id == r.failOnce {
+		r.failOnce = ""
+
+		return nil, errors.New("database unavailable")
+	}
+
+	r.tombstoned = append(r.tombstoned, id)
 
 	return &client.UpdateResult{}, nil
 }
 
-// TestSkipStaleColdStartEvent checks what cold start does with a quarantine record. For a record whose session has
-// ended, it deletes the DrainRequest of the record and then tombstones the record. A record that is tombstoned does
-// not match the cold start query again, so a record whose DrainRequest could not be deleted is not tombstoned.
-func TestSkipStaleColdStartEvent(t *testing.T) {
-	created := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+type drainQueue struct {
+	queue.EventQueueManager
+	enqueued []any
+}
 
-	tests := []struct {
-		name string
-		// sessionEnd is the time of the UnQuarantined event of the node. The zero time means that there is none.
-		sessionEnd     time.Time
-		deleteErr      error
-		wantSkip       bool
-		wantDeletes    int
-		wantTombstoned []any
-	}{
-		{
-			name:           "session ended: the DrainRequest is deleted and the record is tombstoned",
-			sessionEnd:     created.Add(time.Minute),
-			wantSkip:       true,
-			wantDeletes:    1,
-			wantTombstoned: []any{"record-1"},
-		},
-		{
-			name:        "session ended and the deletion fails: the record is not tombstoned",
-			sessionEnd:  created.Add(time.Minute),
-			deleteErr:   errors.New("the server is currently unable to handle the request"),
-			wantSkip:    true,
-			wantDeletes: 1,
-		},
-		{
-			name: "session still open: the record is queued again and nothing is deleted",
-		},
+func (q *drainQueue) EnqueueEventGeneric(_ context.Context, _ string, _ datastore.Event, _ queue.DataStore,
+	_ datastore.HealthEventStore, id any) error {
+	q.enqueued = append(q.enqueued, id)
+
+	return nil
+}
+
+type coldStartStore struct {
+	datastore.HealthEventStore
+	created time.Time
+}
+
+func (s *coldStartStore) FindHealthEventsByQueryBatched(_ context.Context, _ datastore.QueryBuilder,
+	_ int, visit func([]datastore.HealthEventWithStatus) error) error {
+	event := func(id string, created time.Time) datastore.HealthEventWithStatus {
+		return datastore.HealthEventWithStatus{
+			CreatedAt: created,
+			RawEvent: datastore.Event{
+				"_id":               id,
+				"healthevent":       map[string]any{"nodeName": "node-1"},
+				"healtheventstatus": map[string]any{"nodeQuarantined": string(model.Quarantined)},
+			},
+		}
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			finder := &fakeSessionEndFinder{}
-			if !tt.sessionEnd.IsZero() {
-				finder.events = append(finder.events, sessionEndEvent(model.UnQuarantined, tt.sessionEnd))
-			}
+	return visit([]datastore.HealthEventWithStatus{
+		event("old", s.created),
+		event("other", s.created),
+		event("done", s.created),
+		event("current", s.created.Add(2*time.Minute)),
+	})
+}
 
-			database := &tombstoneRecorder{}
-			deletes := 0
-			parsed := model.HealthEventWithStatus{
-				HealthEvent:       &protos.HealthEvent{NodeName: "node-1"},
-				HealthEventStatus: &protos.HealthEventStatus{NodeQuarantined: string(model.Quarantined)},
-			}
+func (s *coldStartStore) FindLatestHealthEventByQuery(context.Context,
+	datastore.QueryBuilder) (*datastore.HealthEventWithStatus, error) {
+	end := sessionEndEvent(model.UnQuarantined, s.created.Add(time.Minute))
 
-			skip := skipStaleColdStartEvent(t.Context(), newQuarantineSessionResolver(finder),
-				&dataStoreAdapter{DatabaseClient: database}, parsed, "node-1", "record-1", created,
-				func(context.Context) error {
-					deletes++
+	return &end, nil
+}
 
-					return tt.deleteErr
-				})
+func TestHandle_StaleDrainRetriesOnlyCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		database := &tombstoneRecorder{failOnce: "other"}
+		drains := &drainQueue{}
+		start := time.Now()
 
-			assert.Equal(t, tt.wantSkip, skip)
-			assert.Equal(t, tt.wantDeletes, deletes)
-			assert.Equal(t, tt.wantTombstoned, database.tombstoned)
+		var attempts []any
+
+		err := Handle(t.Context(), Dependencies{
+			QueueManager:     drains,
+			DatabaseClient:   database,
+			HealthEventStore: &coldStartStore{created: time.Now()},
+			DeleteCustomDrainCR: func(_ context.Context, _ model.HealthEventWithStatus, event datastore.Event) error {
+				id := event["_id"]
+				attempts = append(attempts, id)
+
+				// The API recovers for one request before the other. A failed status write
+				// for "other" must not repeat its successful delete.
+				if (id == "old" && time.Since(start) < 3*queue.DefaultRequeueBackoffBase) ||
+					(id == "other" && time.Since(start) < queue.DefaultRequeueBackoffBase) {
+					assert.NotContains(t, database.tombstoned, id)
+
+					return errors.New("API unavailable")
+				}
+
+				return nil
+			},
 		})
-	}
+		require.NoError(t, err)
+		require.Equal(t, start, time.Now(), "a failed delete must not hold up the watcher")
+
+		// Let the API recover on the second retry, then allow time for a spurious retry.
+		time.Sleep(2 * queue.MaxRequeueBackoff)
+		synctest.Wait()
+		assert.Equal(t, []any{"old", "other", "done", "old", "other", "old"}, attempts)
+		assert.Equal(t, []any{"done", "old", "other"}, database.tombstoned)
+		assert.Equal(t, []any{"current"}, drains.enqueued)
+	})
+}
+
+func TestHandle_ShutdownStopsCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		database := &tombstoneRecorder{}
+		deletes := 0
+
+		err := Handle(ctx, Dependencies{
+			QueueManager:     &drainQueue{},
+			DatabaseClient:   database,
+			HealthEventStore: &coldStartStore{created: time.Now()},
+			DeleteCustomDrainCR: func(context.Context, model.HealthEventWithStatus, datastore.Event) error {
+				deletes++
+
+				return errors.New("API unavailable")
+			},
+		})
+		require.NoError(t, err)
+		synctest.Wait()
+		cancel()
+		time.Sleep(queue.MaxRequeueBackoff)
+		synctest.Wait()
+		assert.Equal(t, 3, deletes)
+		assert.Empty(t, database.tombstoned)
+	})
 }
 
 func TestIsActiveQuarantineStatus(t *testing.T) {

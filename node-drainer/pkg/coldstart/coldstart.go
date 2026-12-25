@@ -22,6 +22,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
@@ -70,16 +71,30 @@ func Handle(ctx context.Context, deps Dependencies) error {
 	dbAdapter := &dataStoreAdapter{DatabaseClient: deps.DatabaseClient}
 	resolver := newQuarantineSessionResolver(deps.HealthEventStore)
 
+	var pending []*staleCleanup
+
 	err := deps.HealthEventStore.FindHealthEventsByQueryBatched(ctx, q, batchSize,
 		func(batch []datastore.HealthEventWithStatus) error {
 			slog.Info("Processing cold start batch", "count", len(batch))
 
 			for i := range batch {
-				processColdStartEvent(ctx, deps, dbAdapter, resolver, batch[i])
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+
+				if retry := processColdStartEvent(ctx, deps, dbAdapter, resolver, batch[i]); retry != nil {
+					pending = append(pending, retry)
+				}
 			}
 
 			return nil
 		})
+
+	// The watcher starts after Handle returns. Retry only the failed cleanups, even if a later batch failed.
+	if len(pending) > 0 && ctx.Err() == nil {
+		go retryStaleCleanups(ctx, dbAdapter, pending)
+	}
+
 	if err != nil {
 		return fmt.Errorf("failed to process cold start events: %w", err)
 	}
@@ -124,26 +139,35 @@ func coldStartQuery(coldStartAfter time.Time) *query.Builder {
 
 // processColdStartEvent evaluates a single cold-start candidate: it either tombstones a
 // stale quarantine record whose session already ended, or re-queues the event for the
-// normal drain pipeline.
+// normal drain pipeline. Only unfinished cleanups need a retry.
 func processColdStartEvent(
 	ctx context.Context,
 	deps Dependencies,
 	dbAdapter *dataStoreAdapter,
 	resolver *quarantineSessionResolver,
 	he datastore.HealthEventWithStatus,
-) {
+) *staleCleanup {
 	parsed, nodeName, documentID, ok := parseColdStartEvent(ctx, he.RawEvent)
 	if !ok {
-		return
+		return nil
 	}
 
-	deleteCustomDrainCR := func(ctx context.Context) error {
-		return deps.DeleteCustomDrainCR(ctx, parsed, he.RawEvent)
-	}
+	if isStaleColdStartEvent(ctx, resolver, parsed, nodeName, he.CreatedAt) {
+		slog.InfoContext(ctx, "Skipping stale cold start event from an ended quarantine session",
+			"nodeName", nodeName, "eventCreatedAt", he.CreatedAt)
 
-	if skipStaleColdStartEvent(ctx, resolver, dbAdapter, parsed, nodeName, documentID, he.CreatedAt,
-		deleteCustomDrainCR) {
-		return
+		cleanup := &staleCleanup{
+			nodeName:   nodeName,
+			documentID: documentID,
+			deleteCR: func(ctx context.Context) error {
+				return deps.DeleteCustomDrainCR(ctx, parsed, he.RawEvent)
+			},
+		}
+		if !cleanup.run(ctx, dbAdapter) {
+			return cleanup
+		}
+
+		return nil
 	}
 
 	if enqueueErr := deps.QueueManager.EnqueueEventGeneric(
@@ -152,6 +176,8 @@ func processColdStartEvent(
 	} else {
 		slog.InfoContext(ctx, "Re-queued event from cold start", "nodeName", nodeName)
 	}
+
+	return nil
 }
 
 // parseColdStartEvent validates and extracts the fields needed to process a cold-start
@@ -196,21 +222,9 @@ func parseColdStartEvent(
 	return parsed, nodeName, documentID, true
 }
 
-// skipStaleColdStartEvent reports whether a quarantine record should be skipped because
-// its quarantine session has already ended. When it decides to skip, it also deletes the
-// DrainRequest of the record and tombstones the record so future restarts do not replay
-// it. It returns false (do not skip) for non-quarantine records and when session state
-// cannot be determined, so genuine drains are never silently dropped.
-func skipStaleColdStartEvent(
-	ctx context.Context,
-	resolver *quarantineSessionResolver,
-	dbAdapter *dataStoreAdapter,
-	parsed model.HealthEventWithStatus,
-	nodeName string,
-	documentID any,
-	eventCreatedAt time.Time,
-	deleteCustomDrainCR func(ctx context.Context) error,
-) bool {
+// If the session state is unknown, keep the event in the normal drain pipeline.
+func isStaleColdStartEvent(ctx context.Context, resolver *quarantineSessionResolver,
+	parsed model.HealthEventWithStatus, nodeName string, eventCreatedAt time.Time) bool {
 	// Staleness only applies to active quarantine records. UnQuarantined/Cancelled are
 	// the session-end signals we compare against, so they must never be tombstoned.
 	if !isActiveQuarantineStatus(parsed.HealthEventStatus.NodeQuarantined) {
@@ -225,28 +239,55 @@ func skipStaleColdStartEvent(
 		return false
 	}
 
-	if !ended {
+	return ended
+}
+
+type staleCleanup struct {
+	nodeName   string
+	documentID any
+	deleteCR   func(context.Context) error
+}
+
+// A tombstoned record no longer matches the cold start query. Delete its DrainRequest first
+// so a restart can still recover an unfinished cleanup.
+func (c *staleCleanup) run(ctx context.Context, database client.DatabaseClient) bool {
+	if c.deleteCR != nil {
+		if err := c.deleteCR(ctx); err != nil {
+			slog.ErrorContext(ctx, "Failed to delete stale DrainRequest, will retry",
+				"error", err, "nodeName", c.nodeName, "eventID", c.documentID)
+
+			return false
+		}
+
+		c.deleteCR = nil
+	}
+
+	if err := tombstoneStaleQuarantineEvent(ctx, database, c.documentID); err != nil {
+		slog.ErrorContext(ctx, "Failed to tombstone stale cold start event, will retry",
+			"error", err, "nodeName", c.nodeName, "eventID", c.documentID)
+
 		return false
 	}
 
-	slog.InfoContext(ctx, "Skipping stale cold start event from an ended quarantine session",
-		"nodeName", nodeName, "eventCreatedAt", eventCreatedAt)
-
-	// A tombstoned record does not match the cold start query again. The record stays as it is after a
-	// failed deletion, so the next cold start that reads it deletes the DrainRequest.
-	if deleteErr := deleteCustomDrainCR(ctx); deleteErr != nil {
-		slog.ErrorContext(ctx, "Failed to delete the custom drain CR of a stale cold start event",
-			"error", deleteErr, "nodeName", nodeName)
-
-		return true
-	}
-
-	if markErr := tombstoneStaleQuarantineEvent(ctx, dbAdapter, documentID); markErr != nil {
-		slog.ErrorContext(ctx, "Failed to tombstone stale cold start event",
-			"error", markErr, "nodeName", nodeName)
-	}
-
 	return true
+}
+
+// One worker retries a finite set of records without replaying them as drains.
+func retryStaleCleanups(ctx context.Context, database client.DatabaseClient, pending []*staleCleanup) {
+	delay := queue.DefaultRequeueBackoffBase
+
+	for len(pending) > 0 {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+
+		pending = slices.DeleteFunc(pending, func(c *staleCleanup) bool {
+			return ctx.Err() != nil || c.run(ctx, database)
+		})
+		delay = min(2*delay, queue.MaxRequeueBackoff)
+	}
 }
 
 // isActiveQuarantineStatus reports whether the node-quarantined status represents an
