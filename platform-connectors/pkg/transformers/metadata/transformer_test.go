@@ -1159,8 +1159,9 @@ func TestGetOrFetchMetadata_CancelledCallerStartsNoReads(t *testing.T) {
 		require.NoError(t, augmentor.Transform(gone, event), "every event fails open")
 	}
 
-	time.Sleep(50 * time.Millisecond)
-	require.Zero(t, reads.Load(), "no read is started for a caller that will not wait for it")
+	require.Never(t, func() bool {
+		return reads.Load() > 0
+	}, 200*time.Millisecond, 10*time.Millisecond, "no read is started for a caller that will not wait for it")
 }
 
 // TestNew_IgnoresTheLabelNamedLikeTheIdempotencyKey: the platform connector
