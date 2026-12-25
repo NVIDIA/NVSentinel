@@ -372,9 +372,9 @@ func (r *FaultRemediationReconciler) advanceRunning(ctx context.Context, p *node
 
 		return false
 	case crstatus.CRStateSucceeded:
-		rec.State = datastore.RecordStateSucceeded
+		endRecord(p, rec, datastore.RecordStateSucceeded)
 	case crstatus.CRStateFailed, crstatus.CRStateNotFound:
-		rec.State = datastore.RecordStateFailed
+		endRecord(p, rec, datastore.RecordStateFailed)
 	}
 
 	slog.InfoContext(ctx, "The maintenance CR of a remediation record ended",
@@ -453,12 +453,12 @@ func (r *FaultRemediationReconciler) advancePending(ctx context.Context, p *node
 		slog.InfoContext(ctx, "No open fault can take the place of a Pending remediation record; "+
 			"it fails with no maintenance CR", "node", p.name, "request", rec.Request)
 
-		rec.State = datastore.RecordStateFailed
+		endRecord(p, rec, datastore.RecordStateFailed)
 
 		return true
 	}
 
-	return r.createRequest(ctx, p, rec, q, gc)
+	return r.createRequest(ctx, p, next, rec, q, gc)
 }
 
 // qualifyingFault returns the open fault for which a Pending record creates its maintenance CR, with its group config
@@ -598,8 +598,8 @@ func (r *FaultRemediationReconciler) substituteConfig(v *datastore.NodeView,
 // the two Jobs finishes. If neither Job finishes, the record waits until no fault qualifies for it or the session ends.
 // The pods can also count the attempt twice. At the cap, one pod can then record Failed while the other creates the
 // maintenance CR.
-func (r *FaultRemediationReconciler) createRequest(ctx context.Context, p *nodePass, rec *datastore.RemediationRecord,
-	q datastore.NodeFault, gc *common.EquivalenceGroupConfig) bool {
+func (r *FaultRemediationReconciler) createRequest(ctx context.Context, p *nodePass, next *datastore.RemediationStatus,
+	rec *datastore.RemediationRecord, q datastore.NodeFault, gc *common.EquivalenceGroupConfig) bool {
 	eventID := recordEventID(p.v, *rec)
 
 	result, err := r.runLogCollector(ctx, q.Event, eventID)
@@ -619,19 +619,23 @@ func (r *FaultRemediationReconciler) createRequest(ctx context.Context, p *nodeP
 		return false
 	}
 
-	capped, ok := r.countAttempt(ctx, p, gc)
-	if !ok {
-		return false
-	}
+	if !rec.Escalated { // the attempt cap does not count a tier after the first tier of a ladder
+		capped, ok := r.countAttempt(ctx, p, gc)
+		if !ok {
+			return false
+		}
 
-	if capped {
-		rec.State = datastore.RecordStateFailed
+		if capped {
+			endRecord(p, rec, datastore.RecordStateFailed)
+			endCappedTier(next, rec)
 
-		return true
+			return true
+		}
 	}
 
 	drain, _ := drainOf(p.v, q.Order, r.dryRun)
 	doc := faultDoc(eventID, q, drain)
+	doc.HealthEvent = r.tierEvent(q, rec.Action)
 	doc.RequestName = rec.Request
 	doc.Action = rec.Action
 
@@ -795,15 +799,25 @@ func (r *FaultRemediationReconciler) viewChangedSince(ctx context.Context, p *no
 // So the record covers a fault that the connector wrote before the maintenance CR existed. In dry run, no maintenance
 // CR exists, so the record gives Succeeded.
 func (r *FaultRemediationReconciler) recordCreated(p *nodePass, rec *datastore.RemediationRecord) {
-	rec.Started, rec.State = p.v.Latest, datastore.RecordStateSucceeded
+	rec.Started, rec.State = p.v.Latest, datastore.RecordStateRunning
 
-	if !r.dryRun {
-		rec.State = datastore.RecordStateRunning
-
+	if r.dryRun {
+		endRecord(p, rec, datastore.RecordStateSucceeded)
+	} else {
 		p.requeueAfter(r.inProgressRequeueDelay())
 	}
 
 	metrics.EventsProcessed.WithLabelValues(metrics.CRStatusCreated, p.name).Inc()
+
+	if rec.Escalated {
+		metrics.EscalationTiersStarted.WithLabelValues(rec.Action).Inc()
+	}
+}
+
+// endRecord ends a record with the state Succeeded or Failed. It keeps the Latest of the view as the end of the
+// record, so a later write of a fault shows that the fault is still there after the record ended (ADR-083).
+func endRecord(p *nodePass, rec *datastore.RemediationRecord, state datastore.RecordState) {
+	rec.State, rec.Finished = state, p.v.Latest
 }
 
 // countAttempt counts one remediation attempt of the group before the create, as database mode does (ADR-067 step 4).
@@ -916,29 +930,45 @@ func (r *FaultRemediationReconciler) decideCandidates(ctx context.Context, p *no
 	}
 
 	r.counted[p.name] = d.counted // only the faults of this pass stay, so a fault that clears leaves the memory
+	r.clearLadders(p.v, d.next)
 
-	added := len(d.next.Remediations) - len(p.v.Remediation.Remediations)
-	if stops := len(d.next.Stopped) - len(p.v.Remediation.Stopped); added > 0 || stops > 0 {
-		slog.InfoContext(ctx, "Recording remediation records and stops", "node", p.name, "records", added,
-			"stopped", stops)
-
-		if err := r.recordRemediation(ctx, p, *d.next); err != nil {
-			return "", nil, err
-		}
-
-		for range stops {
-			metrics.EventsProcessed.WithLabelValues(metrics.CRStatusStopped, p.name).Inc()
-		}
-
-		if added > 0 {
-			p.requeueAfter(pendingRequeue)
-		}
+	if err := r.recordDecisions(ctx, p, d.next); err != nil {
+		return "", nil, err
 	}
 
 	// As in database mode, remediation-stopped needs every active fault stopped, so a waiting fault blocks it.
 	label, from := remediationLabel(d.failed, d.succeeded, d.stopped && !d.waiting)
 
 	return label, from, nil
+}
+
+// recordDecisions writes the section next of step 5 when the pass added records or stops, or changed the escalations.
+func (r *FaultRemediationReconciler) recordDecisions(ctx context.Context, p *nodePass,
+	next *datastore.RemediationStatus) error {
+	added := len(next.Remediations) - len(p.v.Remediation.Remediations)
+	stops := len(next.Stopped) - len(p.v.Remediation.Stopped)
+	ladders := !sameLadders(next.Escalations, p.v.Remediation.Escalations)
+
+	if added == 0 && stops == 0 && !ladders {
+		return nil
+	}
+
+	slog.InfoContext(ctx, "Recording remediation records, stops and escalations", "node", p.name,
+		"records", added, "stopped", stops, "escalationsChanged", ladders)
+
+	if err := r.recordRemediation(ctx, p, *next); err != nil {
+		return err
+	}
+
+	for range stops {
+		metrics.EventsProcessed.WithLabelValues(metrics.CRStatusStopped, p.name).Inc()
+	}
+
+	if added > 0 {
+		p.requeueAfter(pendingRequeue)
+	}
+
+	return nil
 }
 
 // candidate reports whether an open fault is a remediation candidate (ADR-067 step 5). fault-quarantine holds a
@@ -962,6 +992,10 @@ func (r *FaultRemediationReconciler) candidate(p *nodePass, f datastore.NodeFaul
 func (r *FaultRemediationReconciler) decideCandidate(ctx context.Context, p *nodePass, d *decisions,
 	f datastore.NodeFault, drain *datastore.DrainRecord) candidateOutcome {
 	if outcome, decided := r.stopCandidate(ctx, p, d, f); decided {
+		return outcome
+	}
+
+	if outcome, decided := r.decideLadder(ctx, p, d, f, drain); decided {
 		return outcome
 	}
 
@@ -991,11 +1025,19 @@ func (r *FaultRemediationReconciler) decideCandidate(ctx context.Context, p *nod
 		return outcomeFailed
 	}
 
-	return r.newRecord(ctx, p, d, f, drain, gc, action)
+	added := len(d.next.Remediations)
+	outcome := r.newRecord(ctx, p, d, f, drain, gc, action, false)
+
+	if len(d.next.Remediations) > added {
+		r.recordLadder(ctx, p, d.next, f, d.next.Remediations[added])
+	}
+
+	return outcome
 }
 
 // faultAction returns the remediation action of the open fault f. The action of its own counting record always wins, so
-// a decided fault keeps its action, as in database mode. With no such record, it is the action of the event.
+// a decided fault keeps its action, as in database mode. With no such record, a fault on an escalation ladder takes the
+// action of its tier (see ladderAction). Else it is the action of the event.
 func (r *FaultRemediationReconciler) faultAction(s *datastore.RemediationStatus, f datastore.NodeFault) string {
 	var recorded string
 
@@ -1003,6 +1045,8 @@ func (r *FaultRemediationReconciler) faultAction(s *datastore.RemediationStatus,
 		return rec.Fault == f.Order && counts(rec.DryRun, r.dryRun)
 	}); i >= 0 {
 		recorded = s.Remediations[i].Action
+	} else {
+		recorded = r.ladderAction(s, f)
 	}
 
 	return events.SelectedAction(f.Event, recorded)
@@ -1107,9 +1151,10 @@ func (r *FaultRemediationReconciler) coveredOutcome(p *nodePass, next *datastore
 // that name. So a pass after a crash or a lost Running write finds the maintenance CR. It returns failed for a group
 // with no attempts left or for a full record list. It also returns failed for a maintenance template that fails to
 // render, renders no metadata.name, or renders the name from the trace ID or the span ID, as a failed create does in
-// database mode. Else it returns no label. action is the action of the candidate, and gc its group config.
+// database mode. Else it returns no label. action is the action of the candidate, and gc its group config. An escalated
+// record starts a tier after the first tier of a ladder, so the attempt cap does not count it.
 func (r *FaultRemediationReconciler) newRecord(ctx context.Context, p *nodePass, d *decisions, f datastore.NodeFault,
-	drain *datastore.DrainRecord, gc *common.EquivalenceGroupConfig, action string) candidateOutcome {
+	drain *datastore.DrainRecord, gc *common.EquivalenceGroupConfig, action string, escalated bool) candidateOutcome {
 	if !drainCoversAction(drainDecision(drain), gc) {
 		doc := faultDoc(f.Event.GetId(), f, drain)
 		doc.Action = action
@@ -1122,7 +1167,7 @@ func (r *FaultRemediationReconciler) newRecord(ctx context.Context, p *nodePass,
 		return outcomeNone // the requeue of the blocking record brings the node back
 	}
 
-	if r.attemptsSpent(ctx, p, gc) {
+	if !escalated && r.attemptsSpent(ctx, p, gc) {
 		count := p.state.EquivalenceGroups[gc.EffectiveEquivalenceGroup].AttemptCount
 
 		d.once(f, func() { r.countSpentAttempts(ctx, p.name, gc, count) })
@@ -1143,7 +1188,7 @@ func (r *FaultRemediationReconciler) newRecord(ctx context.Context, p *nodePass,
 		return outcomeFailed
 	}
 
-	request, err := r.Config.RemediationClient.RequestName(ctx, action, f.Event, f.Event.GetId(), gc)
+	request, err := r.Config.RemediationClient.RequestName(ctx, action, r.tierEvent(f, action), f.Event.GetId(), gc)
 	if err != nil {
 		metrics.ProcessingErrors.WithLabelValues("cr_creation_failed", p.name).Inc()
 		p.errs = append(p.errs, fmt.Errorf("failed to name the maintenance CR of fault %s: %w", f.Event.GetId(), err))
@@ -1153,7 +1198,7 @@ func (r *FaultRemediationReconciler) newRecord(ctx context.Context, p *nodePass,
 
 	d.next.Remediations = append(d.next.Remediations, datastore.RemediationRecord{
 		Target: targetOf(gc), Action: action, Fault: f.Order, Started: p.v.Latest,
-		State: datastore.RecordStatePending, Request: request, DryRun: r.dryRun,
+		State: datastore.RecordStatePending, Request: request, DryRun: r.dryRun, Escalated: escalated,
 	})
 
 	return outcomeNone
@@ -1475,6 +1520,7 @@ func copySection(s *datastore.RemediationStatus) *datastore.RemediationStatus {
 	next := *s
 	next.Remediations = slices.Clone(s.Remediations)
 	next.Stopped = slices.Clone(s.Stopped)
+	next.Escalations = slices.Clone(s.Escalations)
 
 	return &next
 }

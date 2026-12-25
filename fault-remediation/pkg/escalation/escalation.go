@@ -217,3 +217,39 @@ func TierEvent(he *protos.HealthEvent, action string) *protos.HealthEvent {
 
 	return tier
 }
+
+// Step is what fault-remediation does with a fault whose current tier did not fix it.
+type Step int
+
+// The steps that NextStep returns.
+const (
+	// StepNext starts the next tier.
+	StepNext Step = iota
+	// StepReturned runs the current tier again, because its external system gave the node back.
+	StepReturned
+	// StepNarrowDrain runs the current tier again, because the drain of the fault does not cover the next tier.
+	StepNarrowDrain
+	// StepHandoff records the next tier, CONTACT_SUPPORT, and ends the ladder.
+	StepHandoff
+	// StepEnd ends the ladder, because the last tier did not fix the fault.
+	StepEnd
+)
+
+// NextStep returns what fault-remediation does with a fault whose tier did not fix it. tier is the current tier of
+// the ladder, from 1. returned is true when the tier is an ExternalRemediationRequest that gave the node back.
+// covers reports whether the drain of the fault covers an action. Both modes take the same steps, so a fault climbs
+// its ladder in the same way with a database and in Kubernetes mode.
+func NextStep(ladder []string, tier int, returned bool, covers func(action string) bool) Step {
+	switch {
+	case returned:
+		return StepReturned
+	case tier >= len(ladder):
+		return StepEnd
+	case ladder[tier] == contactSupport:
+		return StepHandoff
+	case !covers(ladder[tier]):
+		return StepNarrowDrain
+	default:
+		return StepNext
+	}
+}

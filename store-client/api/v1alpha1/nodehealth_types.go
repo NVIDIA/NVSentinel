@@ -372,6 +372,38 @@ type FaultRemediationStatus struct {
 	// +optional
 	// +kubebuilder:validation:MaxItems=256
 	Stopped []int64 `json:"stopped,omitempty"`
+
+	// Escalations are the escalation ladders of the faults of the session, one for each fault key.
+	// +optional
+	// +kubebuilder:validation:MaxItems=256
+	Escalations []Escalation `json:"escalations,omitempty"`
+}
+
+// Escalation is the escalation ladder of one fault: the tiers that fault-remediation runs for the fault, in order,
+// and the tier that it runs now.
+type Escalation struct {
+	// Key is the key of the fault: its component class, check, entities and error code.
+	// +kubebuilder:validation:MinLength=1
+	Key string `json:"key"`
+
+	// Ladder holds the actions of the tiers, from the first tier. It has only the tiers that fault-remediation can
+	// run.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=256
+	Ladder []string `json:"ladder"`
+
+	// Tier is the current tier, from 1.
+	// +kubebuilder:validation:Minimum=1
+	Tier int64 `json:"tier"`
+
+	// Request is the name of the maintenance CR of the current tier. It is empty when the tier has no maintenance CR:
+	// CONTACT_SUPPORT, or a tier that the attempt cap stopped.
+	// +optional
+	Request string `json:"request,omitempty"`
+
+	// Ended is true when the ladder ended and the node stays with the operator.
+	// +optional
+	Ended bool `json:"ended,omitempty"`
 }
 
 // RemediationRecord is one remediation attempt of a quarantine session.
@@ -404,6 +436,17 @@ type RemediationRecord struct {
 	// DryRun is true for a record that fault-remediation wrote in dry run.
 	// +optional
 	DryRun bool `json:"dryRun,omitempty"`
+
+	// Escalated is true for a record that starts a tier after the first tier of an escalation ladder. The attempt cap
+	// does not count it.
+	// +optional
+	Escalated bool `json:"escalated,omitempty"`
+
+	// FinishedSeq is the spec.seq that fault-remediation read when the record ended. A write of the fault with a
+	// higher seq came after the end.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	FinishedSeq int64 `json:"finishedSeq,omitempty"`
 }
 
 // NodeHealthList is a list of NodeHealth objects.

@@ -313,6 +313,29 @@ type RemediationStatus struct {
 
 	// Stopped are the open faults that a remediation stop rule set stopped.
 	Stopped []OrderKey
+
+	// Escalations are the escalation ladders of the faults of the session, one for each fault key.
+	Escalations []Escalation
+}
+
+// Escalation is the escalation ladder of one fault: the tiers that fault-remediation runs for the fault, in order,
+// and the tier that it runs now.
+type Escalation struct {
+	// Key is the key of the fault: its component class, check, entities and error code.
+	Key string
+
+	// Ladder holds the actions of the tiers, from the first tier.
+	Ladder []string
+
+	// Tier is the current tier, from 1.
+	Tier int
+
+	// Request is the name of the maintenance CR of the current tier. It is empty when the tier has no maintenance CR:
+	// CONTACT_SUPPORT, or a tier that the attempt cap stopped.
+	Request string
+
+	// Ended is true when the ladder ended and the node stays with the operator.
+	Ended bool
 }
 
 // RemediationRecord is one remediation attempt of a quarantine session.
@@ -342,6 +365,14 @@ type RemediationRecord struct {
 
 	// DryRun is true for a record that fault-remediation wrote in dry run.
 	DryRun bool
+
+	// Escalated is true for a record that starts a tier after the first tier of an escalation ladder. The attempt cap
+	// does not count it.
+	Escalated bool
+
+	// Finished is the Latest of the view in which fault-remediation recorded the end of the record, zero while the
+	// record has not ended. A write of a fault with a larger key came after the end.
+	Finished OrderKey
 }
 
 // Quarantine is the start of a quarantine session.
