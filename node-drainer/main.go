@@ -216,10 +216,11 @@ func handleColdStart(gCtx context.Context, components *initializer.Components) {
 	slog.InfoContext(gCtx, "Handling cold start")
 
 	if err := coldstart.Handle(gCtx, coldstart.Dependencies{
-		QueueManager:       components.QueueManager,
-		DatabaseClient:     components.DatabaseClient,
-		HealthEventStore:   components.DataStore.HealthEventStore(),
-		ColdStartAfterTime: components.ColdStartAfterTime,
+		QueueManager:        components.QueueManager,
+		DatabaseClient:      components.DatabaseClient,
+		HealthEventStore:    components.DataStore.HealthEventStore(),
+		ColdStartAfterTime:  components.ColdStartAfterTime,
+		DeleteCustomDrainCR: components.Reconciler.DeleteCustomDrainCR,
 	}); err != nil {
 		slog.ErrorContext(gCtx, "Cold start handling failed", "error", err)
 	}
