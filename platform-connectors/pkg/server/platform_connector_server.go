@@ -334,12 +334,12 @@ func checkNodeHealthIntents(intents []nodeHealthIntent, outgoing, stored *pb.Hea
 		return stored, nil
 	}
 
-	remaining := append(filtered, stored.Events[start:]...)
-	if len(remaining) == 0 {
+	filtered = append(filtered, stored.Events[start:]...)
+	if len(filtered) == 0 {
 		return nil, nil
 	}
 
-	return &pb.HealthEvents{Version: stored.Version, Events: remaining}, nil
+	return &pb.HealthEvents{Version: stored.Version, Events: filtered}, nil
 }
 
 // transform returns a separate batch for the NodeHealth connector when the
