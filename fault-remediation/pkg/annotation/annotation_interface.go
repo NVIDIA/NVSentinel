@@ -38,7 +38,9 @@ type NodeAnnotationManagerInterface interface {
 	ClearEscalation(ctx context.Context, nodeName string, key string) error
 	RecordRemediationAttempt(ctx context.Context, nodeName string, group string) (int, error)
 	ClearRemediationState(ctx context.Context, nodeName string) error
+	ClearRemediationStateBefore(ctx context.Context, nodeName string, cutoff time.Time) error
 	KeepAttemptsForValidation(ctx context.Context, nodeName string) error
+	KeepAttemptsForValidationBefore(ctx context.Context, nodeName string, cutoff time.Time) error
 	PrepareRemediationAttempt(ctx context.Context, nodeName string) (*RemediationStateAnnotation, error)
 	RemoveGroupsFromState(ctx context.Context, nodeName string, groups []string) error
 }
@@ -179,4 +181,9 @@ type EquivalenceGroupState struct {
 	// group in the current quarantine session. It is persisted in the node annotation so it
 	// survives pod restarts, and is cleared when the node returns to service.
 	AttemptCount int `json:"attemptCount,omitempty"`
+
+	// SessionTime records the owning quarantine session's fault timestamp (or attempt time)
+	// so cancellation cleanup can distinguish ended sessions from newer ones even for
+	// counter-only entries or CRs recorded after the cancellation event.
+	SessionTime time.Time `json:"sessionTime,omitempty"`
 }
