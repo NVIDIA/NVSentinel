@@ -130,7 +130,7 @@ func TestHandle_StaleDrainRetriesOnlyCleanup(t *testing.T) {
 		// Let the API recover on the second retry, then allow time for a spurious retry.
 		time.Sleep(2 * queue.MaxRequeueBackoff)
 		synctest.Wait()
-		assert.Equal(t, []any{"old", "other", "done", "old", "other", "old"}, attempts)
+		assert.Equal(t, []any{"old", "old", "other", "done", "old"}, attempts)
 		assert.Equal(t, []any{"done", "old", "other"}, database.tombstoned)
 		assert.Equal(t, []any{"current"}, drains.enqueued)
 	})
@@ -143,6 +143,7 @@ func TestHandle_ShutdownStopsCleanup(t *testing.T) {
 
 		database := &tombstoneRecorder{}
 		deletes := 0
+		start := time.Now()
 
 		err := Handle(ctx, Dependencies{
 			QueueManager:     &drainQueue{},
@@ -151,15 +152,18 @@ func TestHandle_ShutdownStopsCleanup(t *testing.T) {
 			DeleteCustomDrainCR: func(context.Context, model.HealthEventWithStatus, datastore.Event) error {
 				deletes++
 
-				return errors.New("API unavailable")
+				time.Sleep(10 * time.Second)
+
+				return errors.New("API timed out")
 			},
 		})
 		require.NoError(t, err)
+		require.Equal(t, 10*time.Second, time.Since(start), "only one timeout can hold up the watcher")
 		synctest.Wait()
 		cancel()
 		time.Sleep(queue.MaxRequeueBackoff)
 		synctest.Wait()
-		assert.Equal(t, 3, deletes)
+		assert.Equal(t, 1, deletes)
 		assert.Empty(t, database.tombstoned)
 	})
 }

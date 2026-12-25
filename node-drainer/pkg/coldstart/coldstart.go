@@ -82,7 +82,10 @@ func Handle(ctx context.Context, deps Dependencies) error {
 					return err
 				}
 
-				if retry := processColdStartEvent(ctx, deps, dbAdapter, resolver, batch[i]); retry != nil {
+				// A delete can take 10 s to time out. After one failure, leave the other cleanups to the worker.
+				deferCleanup := len(pending) > 0
+
+				if retry := processColdStartEvent(ctx, deps, dbAdapter, resolver, batch[i], deferCleanup); retry != nil {
 					pending = append(pending, retry)
 				}
 			}
@@ -90,7 +93,7 @@ func Handle(ctx context.Context, deps Dependencies) error {
 			return nil
 		})
 
-	// The watcher starts after Handle returns. Retry only the failed cleanups, even if a later batch failed.
+	// The watcher starts after Handle returns. Retry only the unfinished cleanups, even if a later batch failed.
 	if len(pending) > 0 && ctx.Err() == nil {
 		go retryStaleCleanups(ctx, dbAdapter, pending)
 	}
@@ -146,6 +149,7 @@ func processColdStartEvent(
 	dbAdapter *dataStoreAdapter,
 	resolver *quarantineSessionResolver,
 	he datastore.HealthEventWithStatus,
+	deferCleanup bool,
 ) *staleCleanup {
 	parsed, nodeName, documentID, ok := parseColdStartEvent(ctx, he.RawEvent)
 	if !ok {
@@ -163,7 +167,7 @@ func processColdStartEvent(
 				return deps.DeleteCustomDrainCR(ctx, parsed, he.RawEvent)
 			},
 		}
-		if !cleanup.run(ctx, dbAdapter) {
+		if deferCleanup || !cleanup.run(ctx, dbAdapter) {
 			return cleanup
 		}
 
