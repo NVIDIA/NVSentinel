@@ -411,6 +411,46 @@ func (r *FaultRemediationReconciler) readLiveNode(ctx context.Context, nodeName 
 	return node, nil
 }
 
+// activeQuarantineSessionTime returns the earliest GeneratedTimestamp among active faults in the
+// live node's quarantineHealthEvent annotation, or fallback if unavailable. Binding CRs and
+// attempt counters to this time ensures a CR recorded in the gap after a healthy report reaches
+// the datastore—but before fault-quarantine processes it—is still owned by the ended quarantine.
+func (r *FaultRemediationReconciler) activeQuarantineSessionTime(
+	ctx context.Context,
+	nodeName string,
+	fallback time.Time,
+) time.Time {
+	if r.Config.NodeReader == nil {
+		return fallback
+	}
+
+	node, err := r.readLiveNode(ctx, nodeName)
+	if err != nil {
+		return fallback
+	}
+
+	activeEvents, err := activeQuarantineEvents(node.GetAnnotations())
+	if err != nil || len(activeEvents) == 0 {
+		return fallback
+	}
+
+	earliest := fallback
+
+	for _, activeEvent := range activeEvents {
+		ts := activeEvent.GetGeneratedTimestamp()
+		if ts == nil {
+			continue
+		}
+
+		t := ts.AsTime().UTC()
+		if earliest.IsZero() || t.Before(earliest) {
+			earliest = t
+		}
+	}
+
+	return earliest
+}
+
 // runLogCollector runs log collector for non-NONE actions if enabled
 func (r *FaultRemediationReconciler) runLogCollector(
 	ctx context.Context,
@@ -1568,6 +1608,9 @@ func (r *FaultRemediationReconciler) handleRemediationEvent(
 	if done {
 		return res, err
 	}
+
+	ctx = annotation.WithSessionTime(ctx,
+		r.activeQuarantineSessionTime(ctx, nodeName, healthEventWithStatus.CreatedAt))
 
 	result, err := r.runLogCollectorAndRemediate(ctx, healthEvent, healthEventWithStatus, eventWithToken,
 		watcherInstance, healthEventStore, groupConfig, nodeName)

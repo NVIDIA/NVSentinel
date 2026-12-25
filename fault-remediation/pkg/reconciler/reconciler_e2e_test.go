@@ -2891,24 +2891,28 @@ func TestReconcile_AlreadyDrainedEventWithStaleStateLabel_RemediatesOnlyActiveUn
 }
 
 // TestHandleColdStart_OldUnQuarantinedDoesNotCloseNextQuarantine reproduces issue #2732:
-//  1. Session 1 creates CR1 on the node.
+//  1. Session 1 creates CR1 on the node after the healthy report's createdAt (tUnq), simulating
+//     the gap where the healthy report reached the datastore before fault-quarantine processed it.
 //  2. While fault-remediation is down, Session 1 ends (UnQuarantined) and Session 2
-//     quarantines and drains the node (F2, createdAt > UnQuarantined.createdAt).
+//     quarantines and drains the node (F2, createdAt > tUnq) with a Session 2 CR in another group.
 //  3. Cold start replays UnQuarantined before F2.
-//  4. Verify UnQuarantined does NOT mark F2 as faultremediated=true, and F2 creates CR2.
+//  4. Verify UnQuarantined removes Session 1's gap-recorded CR1, preserves Session 2's CR,
+//     does NOT mark F2 as faultremediated=true, and F2 creates CR2.
 func TestHandleColdStart_OldUnQuarantinedDoesNotCloseNextQuarantine(t *testing.T) {
 	ctx, cancel := context.WithTimeout(testContext, 30*time.Second)
 	defer cancel()
 
 	nodeName := testutils.GenerateTestNodeName("cold-start-issue-2732")
-	t1 := time.Now().UTC().Add(-time.Second)
-	// tUnq and t2 are after CR1 is created during Step 1 (which records time.Now()).
-	tUnq := time.Now().UTC().Add(5 * time.Second)
-	t2 := tUnq.Add(5 * time.Second)
+	t1 := time.Now().UTC().Add(-10 * time.Second)
+	// tUnq is before CR1 is recorded during Step 1 (time.Now()), reproducing a CR written in the
+	// gap after the healthy report reached the datastore but before fault-quarantine processed it.
+	tUnq := time.Now().UTC().Add(-5 * time.Second)
+	t2 := time.Now().UTC().Add(5 * time.Second)
 
 	// Start with Session 1's fault active on the node.
 	f1ID := "issue-2732-fault-1"
 	f1Anno := testAnnotationHealthEvent(f1ID, nodeName, protos.RecommendedAction_RESTART_BM, "GPU-1")
+	f1Anno.GeneratedTimestamp = timestamppb.New(t1)
 	createTestNode(ctx, nodeName, quarantineAnnotationForTest(t, f1Anno), map[string]string{
 		statemanager.NVSentinelStateLabelKey: string(statemanager.DrainSucceededLabelValue),
 	})
@@ -3019,12 +3023,26 @@ func TestHandleColdStart_OldUnQuarantinedDoesNotCloseNextQuarantine(t *testing.T
 		_ = testDynamic.Resource(gvr).Delete(ctx, cr1Name, metav1.DeleteOptions{})
 	}()
 
-	// Step 2: While FR is down, Session 1 unquarantines (annotation removed) and Session 2 quarantines F2.
+	// Step 2: While FR is down, Session 1 unquarantines (annotation removed), Session 2 quarantines F2,
+	// and Session 2 already has a CR recorded in another equivalence group.
 	f2Anno := testAnnotationHealthEvent(f2ID, nodeName, protos.RecommendedAction_RESTART_BM, "GPU-2")
 	f2Anno.GeneratedTimestamp = timestamppb.New(t2)
 	node, err := testClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 	require.NoError(t, err)
 	node.Annotations[fqcommon.QuarantineHealthEventAnnotationKey] = quarantineAnnotationForTest(t, f2Anno)[fqcommon.QuarantineHealthEventAnnotationKey]
+
+	var curState annotation.RemediationStateAnnotation
+	require.NoError(t, json.Unmarshal([]byte(node.Annotations[annotation.AnnotationKey]), &curState))
+	curState.EquivalenceGroups["reset"] = annotation.EquivalenceGroupState{
+		MaintenanceCR: "cr-session-2-reset",
+		CreatedAt:     t2,
+		SessionTime:   t2,
+		ActionName:    "COMPONENT_RESET",
+	}
+	updatedStateBytes, err := json.Marshal(curState)
+	require.NoError(t, err)
+	node.Annotations[annotation.AnnotationKey] = string(updatedStateBytes)
+
 	_, err = testClient.CoreV1().Nodes().Update(ctx, node, metav1.UpdateOptions{})
 	require.NoError(t, err)
 
@@ -3038,11 +3056,19 @@ func TestHandleColdStart_OldUnQuarantinedDoesNotCloseNextQuarantine(t *testing.T
 	assert.True(t, faultRemediatedWrites[unqID], "UnQuarantined event itself should be marked terminal")
 	mu.Unlock()
 
-	// Wait for the informer cache to sync the cleared annotation before reconciling F2.
+	// Wait for the informer cache to sync: CR1 (recorded after tUnq for Session 1) must be cleared,
+	// while Session 2's CR in "reset" must be preserved.
 	require.Eventually(t, func() bool {
 		state, _, err := localReconciler.annotationManager.GetRemediationState(ctx, nodeName)
-		return err == nil && len(state.EquivalenceGroups) == 0
-	}, 5*time.Second, 50*time.Millisecond, "informer cache should observe CR1 cleared")
+		if err != nil {
+			return false
+		}
+
+		_, hasCR1 := state.EquivalenceGroups["restart"]
+		resetCR := state.EquivalenceGroups["reset"].MaintenanceCR
+
+		return !hasCR1 && resetCR == "cr-session-2-reset"
+	}, 5*time.Second, 50*time.Millisecond, "informer cache should observe CR1 cleared and Session 2 CR preserved")
 
 	// Step 4: F2 is reconciled and must create a new RebootNode CR2.
 	_, err = localReconciler.Reconcile(ctx, reconcileRequest{documentID: f2ID})

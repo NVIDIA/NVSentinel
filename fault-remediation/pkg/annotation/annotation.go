@@ -384,7 +384,7 @@ func (m *NodeAnnotationManager) persistRemediationStateUpdate(
 ) error {
 	updatedNode := node.DeepCopy()
 
-	if len(state.EquivalenceGroups) == 0 && len(state.ValidationAttempts) == 0 {
+	if state.empty() {
 		delete(updatedNode.Annotations, AnnotationKey)
 	} else {
 		stateJSON, err := json.Marshal(state)
