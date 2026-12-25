@@ -49,6 +49,7 @@ import (
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
 	"github.com/nvidia/nvsentinel/node-drainer/pkg/metrics"
+	"github.com/nvidia/nvsentinel/node-drainer/pkg/queue"
 )
 
 const (
@@ -1448,6 +1449,7 @@ func (i *Informers) NodeDeleted(ctx context.Context, nodeName string) (bool, err
 
 // DeletePodsAfterTimeout waits for selected pods until timeout minutes after event creation,
 // then requests force deletion. It returns an error until a later observation finds no pods.
+// While pods remain and nothing failed, the error wraps queue.ErrDrainInProgress.
 func (i *Informers) DeletePodsAfterTimeout(ctx context.Context, nodeName string, namespaces []string,
 	timeout int, event *model.HealthEventWithStatus, partialDrainEntity *protos.Entity, podFilters ...PodFilter) error {
 	drainTimeout, err := i.getNodeDrainTimeout(timeout, event)
@@ -1460,7 +1462,7 @@ func (i *Informers) DeletePodsAfterTimeout(ctx context.Context, nodeName string,
 	deleteDateTimeUTC := timeoutDeadline.UTC().Format(time.RFC3339)
 	timeoutReached := drainTimeout <= 0
 
-	evicted, remainingPods := i.checkIfPodsPresentInNamespaceAndNode(
+	evicted, remainingPods, allChecked := i.checkIfPodsPresentInNamespaceAndNode(
 		ctx, namespaces, nodeName, partialDrainEntity, podFilters...)
 	if evicted {
 		slog.InfoContext(ctx, "All pods on node have been deleted", "node", nodeName)
@@ -1472,6 +1474,12 @@ func (i *Informers) DeletePodsAfterTimeout(ctx context.Context, nodeName string,
 	if len(remainingPods) == 0 {
 		// A namespace could not be checked (already logged); requeue instead of force deleting nothing.
 		return fmt.Errorf("could not check every namespace on node %s, requeuing", nodeName)
+	}
+
+	// A pass that leaves pods is a wait. It is a failure when it could not check every namespace.
+	cause := queue.ErrDrainInProgress
+	if !allChecked {
+		cause = errors.New("could not check every namespace")
 	}
 
 	if timeoutReached {
@@ -1492,7 +1500,8 @@ func (i *Informers) DeletePodsAfterTimeout(ctx context.Context, nodeName string,
 		}
 
 		// After force deleting, requeue to verify pods are gone
-		return fmt.Errorf("force deleted %d pods, requeuing to verify deletion on node %s", len(remainingPods), nodeName)
+		return fmt.Errorf("%w: force deleted %d pods, requeuing to verify deletion on node %s",
+			cause, len(remainingPods), nodeName)
 	}
 
 	metrics.NodeDrainTimeout.WithLabelValues(nodeName).Set(1)
@@ -1523,8 +1532,8 @@ func (i *Informers) DeletePodsAfterTimeout(ctx context.Context, nodeName string,
 		"node", nodeName,
 		"timeout", drainTimeout)
 
-	return fmt.Errorf("waiting for %d pods to complete or timeout (%v remaining) on node %s",
-		len(remainingPods), drainTimeout, nodeName)
+	return fmt.Errorf("%w: waiting for %d pods to complete or timeout (%v remaining) on node %s",
+		cause, len(remainingPods), drainTimeout, nodeName)
 }
 
 // recordTimeoutNamespaces increments the timeout metric once per namespace in the selected pods.
@@ -1699,13 +1708,13 @@ func (i *Informers) convertSetToSlice(namespaceSet map[string]struct{}) []string
 	return namespaceNames
 }
 
-// checkIfPodsPresentInNamespaceAndNode returns whether all selected pods are gone and
-// any remaining pods. A cache lookup error prevents reporting that all pods are gone.
+// checkIfPodsPresentInNamespaceAndNode returns whether all selected pods are gone, any remaining
+// pods, and whether it checked every namespace. A cache lookup error prevents reporting that all
+// pods are gone.
 func (i *Informers) checkIfPodsPresentInNamespaceAndNode(ctx context.Context, namespaces []string, nodeName string,
-	partialDrainEntity *protos.Entity, podFilters ...PodFilter) (bool, []*v1.Pod) {
-	allEvicted := true
-
-	var remainingPods []*v1.Pod
+	partialDrainEntity *protos.Entity, podFilters ...PodFilter) (allEvicted bool, remainingPods []*v1.Pod,
+	allChecked bool) {
+	allEvicted, allChecked = true, true
 
 	for _, namespace := range namespaces {
 		pods, err := i.FindEvictablePodsInNamespaceAndNode(ctx, namespace, nodeName, partialDrainEntity, podFilters...)
@@ -1715,7 +1724,7 @@ func (i *Informers) checkIfPodsPresentInNamespaceAndNode(ctx context.Context, na
 				"node", nodeName,
 				"error", err)
 
-			allEvicted = false
+			allEvicted, allChecked = false, false
 
 			continue
 		}
@@ -1726,7 +1735,7 @@ func (i *Informers) checkIfPodsPresentInNamespaceAndNode(ctx context.Context, na
 		}
 	}
 
-	return allEvicted, remainingPods
+	return allEvicted, remainingPods, allChecked
 }
 
 // CheckIfAllPodsAreEvictedInImmediateMode reports whether the selected drain scope is empty.
@@ -1734,7 +1743,7 @@ func (i *Informers) checkIfPodsPresentInNamespaceAndNode(ctx context.Context, na
 func (i *Informers) CheckIfAllPodsAreEvictedInImmediateMode(ctx context.Context,
 	namespaces []string, nodeName string, timeout time.Duration, partialDrainEntity *protos.Entity,
 	podFilters ...PodFilter) bool {
-	allEvicted, remainingPods := i.checkIfPodsPresentInNamespaceAndNode(
+	allEvicted, remainingPods, _ := i.checkIfPodsPresentInNamespaceAndNode(
 		ctx, namespaces, nodeName, partialDrainEntity, podFilters...)
 
 	if allEvicted {
@@ -1796,7 +1805,7 @@ func (i *Informers) CheckIfObservedPodsAreEvictedInImmediateMode(ctx context.Con
 			return false
 		}
 
-		allEvicted, _ := i.checkIfPodsPresentInNamespaceAndNode(ctx, namespaces, nodeName, partialDrainEntity,
+		allEvicted, _, _ := i.checkIfPodsPresentInNamespaceAndNode(ctx, namespaces, nodeName, partialDrainEntity,
 			podFilters...)
 		if allEvicted {
 			slog.InfoContext(ctx, "All pods evicted after force deletion on node",
