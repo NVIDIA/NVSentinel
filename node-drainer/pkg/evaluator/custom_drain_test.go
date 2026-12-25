@@ -35,6 +35,7 @@ import (
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
 	annotation "github.com/nvidia/nvsentinel/fault-quarantine/pkg/healthEventsAnnotation"
 	"github.com/nvidia/nvsentinel/node-drainer/pkg/config"
+	"github.com/nvidia/nvsentinel/node-drainer/pkg/customdrain"
 	"github.com/nvidia/nvsentinel/node-drainer/pkg/informers"
 	"github.com/nvidia/nvsentinel/node-drainer/pkg/metrics"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
@@ -74,7 +75,7 @@ func (i *nodeSelectorInformers) NodeDeleted(_ context.Context, nodeName string) 
 	return i.deleted[nodeName], nil
 }
 
-// GetLiveNode serves the API server view that the stop rule sets read.
+// GetLiveNode serves the API server view, which can differ from the cache.
 func (i *nodeSelectorInformers) GetLiveNode(ctx context.Context, nodeName string) (*v1.Node, error) {
 	i.liveReads++
 	i.liveDeadline, _ = ctx.Deadline()
@@ -127,22 +128,46 @@ func (i *nodeSelectorInformers) FindEvictablePodsInNamespaceAndNode(context.Cont
 }
 
 type countingCustomDrainClient struct {
-	existsCalls       int
-	nodeHasCR         bool
-	nodeDrainComplete bool
-	eventCRExists     bool
-	eventCRComplete   bool
+	existsCalls     int
+	drainInProgress bool
+	// completedCRs holds the names of the complete drain CRs of the node.
+	completedCRs    []string
+	eventCRExists   bool
+	eventCRComplete bool
 }
 
-// ExistsForNode reports no CR by default, which makes custom drain ask for one to be created.
-func (c *countingCustomDrainClient) ExistsForNode(context.Context, string) (bool, bool, error) {
+// DrainsForNode reports no CR by default, which makes custom drain ask for one to be created.
+func (c *countingCustomDrainClient) DrainsForNode(context.Context, string) (bool, []string, error) {
 	c.existsCalls++
-	return c.nodeHasCR, c.nodeDrainComplete, nil
+	return c.drainInProgress, c.completedCRs, nil
 }
 
 // GetCRStatus reports the CR of the evaluated event.
 func (c *countingCustomDrainClient) GetCRStatus(context.Context, string) (bool, bool, error) {
 	return c.eventCRExists, c.eventCRComplete, nil
+}
+
+// otherEventID is the ID of an event other than the one that quarantinedEvent returns.
+const otherEventID = "event-0"
+
+// nodeQuarantinedFor returns a node whose quarantine annotation holds one event for each ID.
+func nodeQuarantinedFor(t *testing.T, name string, eventIDs ...string) *v1.Node {
+	t.Helper()
+
+	events := annotation.NewHealthEventsAnnotationMap()
+
+	for _, id := range eventIDs {
+		event := &protos.HealthEvent{Id: id, NodeName: name, Agent: "test", CheckName: id}
+		events.Events[annotation.CreateEventKeyForEntity(event, nil)] = event
+	}
+
+	raw, err := events.MarshalJSON()
+	require.NoError(t, err)
+
+	node := labelledNode(name, nil)
+	node.Annotations = map[string]string{common.QuarantineHealthEventAnnotationKey: string(raw)}
+
+	return node
 }
 
 // decisionRecorder stands in for the reconciler write of a new drain decision.
@@ -458,6 +483,10 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 		statemanager.QuarantinedLabelValue, statemanager.DrainStoppedLabelValue,
 	}
 
+	eventB := quarantinedEvent("any-node")
+	unreadableQuarantine := labelledNode("any-node", nil)
+	unreadableQuarantine.Annotations = map[string]string{common.QuarantineHealthEventAnnotationKey: "{"}
+
 	tests := []struct {
 		name           string
 		nodeSelector   string
@@ -468,6 +497,8 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 		eventCRRunning bool
 		namespaces     []config.UserNamespace
 		nodes          map[string]*v1.Node
+		liveNodes      map[string]*v1.Node
+		liveErr        error
 		event          model.HealthEventWithStatus
 		wantAction     DrainAction
 		wantMethod     string
@@ -524,15 +555,66 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 			name:                   "node drained by another custom drain CR records only the scope",
 			customEnabled:          true,
 			otherCRDrained:         true,
+			nodes:                  map[string]*v1.Node{"any-node": nodeQuarantinedFor(t, "any-node", otherEventID)},
 			event:                  quarantinedEvent("any-node"),
 			wantAction:             ActionMarkAlreadyDrained,
 			wantScopeOnly:          true,
 			wantDrainSucceededFrom: fromDrainCompletion,
 		},
 		{
+			name:           "completed custom drain CR of an earlier quarantine creates a CR and records custom",
+			customEnabled:  true,
+			otherCRDrained: true,
+			event:          quarantinedEvent("any-node"),
+			wantAction:     ActionCreateCR,
+			wantMethod:     model.DrainMethodCustom,
+			wantRecord:     true,
+		},
+		{
+			name:           "event B starts its own drain while the cache still shows completed event A",
+			customEnabled:  true,
+			otherCRDrained: true,
+			nodes:          map[string]*v1.Node{"any-node": nodeQuarantinedFor(t, "any-node", otherEventID)},
+			liveNodes:      map[string]*v1.Node{"any-node": nodeQuarantinedFor(t, "any-node", eventB.HealthEvent.Id)},
+			event:          eventB,
+			wantAction:     ActionCreateCR,
+			wantMethod:     model.DrainMethodCustom,
+			wantRecord:     true,
+		},
+		{
+			name:           "event is cancelled when only the cache still shows a quarantine",
+			customEnabled:  true,
+			otherCRDrained: true,
+			nodes:          map[string]*v1.Node{"any-node": nodeQuarantinedFor(t, "any-node", otherEventID)},
+			liveNodes:      map[string]*v1.Node{"any-node": labelledNode("any-node", nil)},
+			event:          quarantinedEvent("any-node"),
+			wantAction:     ActionCancel,
+		},
+		{
+			name:           "completed custom drain CR of another event waits while the API server cannot be read",
+			customEnabled:  true,
+			otherCRDrained: true,
+			nodes:          map[string]*v1.Node{"any-node": nodeQuarantinedFor(t, "any-node", otherEventID)},
+			liveErr:        errors.New("server unavailable"),
+			event:          eventWithDrainDecision("any-node", model.DrainMethodCustom, ""),
+			wantAction:     ActionWait,
+			wantMethod:     model.DrainMethodCustom,
+		},
+		{
+			name:           "completed custom drain CR of another event waits while the quarantine annotation cannot be read",
+			customEnabled:  true,
+			otherCRDrained: true,
+			nodes:          map[string]*v1.Node{"any-node": unreadableQuarantine},
+			event:          quarantinedEvent("any-node"),
+			wantAction:     ActionWait,
+			wantMethod:     model.DrainMethodCustom,
+			wantRecord:     true,
+		},
+		{
 			name:                   "recorded custom drained by another custom drain CR keeps the record",
 			customEnabled:          true,
 			otherCRDrained:         true,
+			nodes:                  map[string]*v1.Node{"any-node": nodeQuarantinedFor(t, "any-node", otherEventID)},
 			event:                  eventWithDrainDecision("any-node", model.DrainMethodCustom, ""),
 			wantAction:             ActionMarkAlreadyDrained,
 			wantMethod:             model.DrainMethodCustom,
@@ -677,19 +759,24 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			evaluator, client := newDecisionEvaluator(t, tt.customEnabled, tt.nodeSelector, tt.namespaces, tt.nodes)
-			if tt.otherCRDrained || tt.eventCRDrained {
-				client.nodeHasCR = true
-				client.nodeDrainComplete = true
+			nodeName := tt.event.HealthEvent.NodeName
+
+			nodes := evaluator.informers.(*nodeSelectorInformers)
+			nodes.liveNodes, nodes.liveErr = tt.liveNodes, tt.liveErr
+
+			if tt.otherCRDrained {
+				client.completedCRs = []string{customdrain.GenerateCRName(nodeName, otherEventID)}
 			}
 
 			if tt.eventCRDrained {
+				client.completedCRs = []string{customdrain.GenerateCRName(nodeName, tt.event.HealthEvent.Id)}
 				client.eventCRExists = true
 				client.eventCRComplete = true
 			}
 
 			// A running CR leaves the drain of the node incomplete.
 			if tt.otherCRRunning || tt.eventCRRunning {
-				client.nodeHasCR = true
+				client.drainInProgress = true
 			}
 
 			if tt.eventCRRunning {
@@ -711,6 +798,12 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), tt.event, nil, nil, recorder.record)
 			require.NoError(t, err)
 			require.Equal(t, tt.wantAction, result.Action)
+
+			if tt.wantAction == ActionCancel {
+				require.Equal(t, model.Cancelled, result.Status)
+				require.True(t, result.NodeDeleted)
+			}
+
 			require.ElementsMatch(t, tt.wantDrainSucceededFrom, result.DrainSucceededFrom,
 				"node state label values the result moves to drain-succeeded")
 

@@ -3477,9 +3477,14 @@ func TestReconciler_CustomDrainMultipleEventsOnSameNode(t *testing.T) {
 	setup := setupCustomDrainTest(t, customDrainCfg)
 
 	nodeName := "multi-event-node"
+
+	// The quarantine annotation holds event A, as fault-quarantine stores the first event of a fault.
+	quarantine, err := createHealthEventAnnotationsMap([]*protos.HealthEvent{{Id: "event-aaa", NodeName: nodeName}})
+	require.NoError(t, err)
+
 	createNodeWithLabelsAndAnnotations(setup.ctx, t, setup.client, nodeName, map[string]string{
 		statemanager.NVSentinelStateLabelKey: string(statemanager.QuarantinedLabelValue),
-	}, quarantineAnnotations(t, nodeName))
+	}, map[string]string{common.QuarantineHealthEventAnnotationKey: quarantine})
 	createNamespace(setup.ctx, t, setup.client, "default")
 
 	gvr := schema.GroupVersionResource{
@@ -3502,7 +3507,7 @@ func TestReconciler_CustomDrainMultipleEventsOnSameNode(t *testing.T) {
 	setup.mockDB.storeEvent(nodeName, eventB)
 
 	// Process Event A — should create its own DrainRequest CR
-	err := setup.reconciler.ProcessEventGeneric(setup.ctx, eventA, setup.mockDB, setup.healthEventStore, nodeName)
+	err = setup.reconciler.ProcessEventGeneric(setup.ctx, eventA, setup.mockDB, setup.healthEventStore, nodeName)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "waiting for custom drain CR to complete")
 
@@ -3558,6 +3563,124 @@ func TestReconciler_CustomDrainMultipleEventsOnSameNode(t *testing.T) {
 		_, err := setup.dynamicClient.Resource(gvr).Namespace("default").Get(setup.ctx, crNameA, metav1.GetOptions{})
 		return errors.IsNotFound(err)
 	}, 10*time.Second, 500*time.Millisecond, "Event A's CR should be cleaned up")
+}
+
+// TestReconciler_CustomDrain_CROfAnotherEvent checks which completed CRs cover an event.
+// A cancelled CR that the plugin finalizer keeps does not block the next drain.
+func TestReconciler_CustomDrain_CROfAnotherEvent(t *testing.T) {
+	setup := setupCustomDrain(t, testCustomDrainConfig("scheduler=slurm"), nil)
+	createNamespace(setup.ctx, t, setup.client, "default")
+
+	type otherCR struct {
+		cancelled bool
+		complete  bool
+		// inQuarantine puts the event of the CR in the quarantine annotation of the node.
+		inQuarantine bool
+	}
+
+	tests := []struct {
+		name string
+		// others are the CRs of other events of the node when the event is processed.
+		others          []otherCR
+		nodeQuarantined model.Status
+		// wantErr is empty when the pass marks the event AlreadyDrained.
+		wantErr   string
+		wantOwnCR bool
+	}{
+		{
+			name:            "event creates its CR beside the CR of a cancelled event",
+			others:          []otherCR{{cancelled: true}},
+			nodeQuarantined: model.Quarantined,
+			wantErr:         "waiting for custom drain CR to complete",
+			wantOwnCR:       true,
+		},
+		{
+			name:            "later event is drained by a completed CR beside the CR of a cancelled event",
+			others:          []otherCR{{cancelled: true}, {complete: true, inQuarantine: true}},
+			nodeQuarantined: model.AlreadyQuarantined,
+		},
+		{
+			name:            "completed CR of an earlier quarantine does not cover the event that starts a quarantine",
+			others:          []otherCR{{complete: true}},
+			nodeQuarantined: model.Quarantined,
+			wantErr:         "waiting for custom drain CR to complete",
+			wantOwnCR:       true,
+		},
+		{
+			name:            "completed CR of an earlier quarantine beside the CR of a cancelled event does not cover the event",
+			others:          []otherCR{{cancelled: true}, {complete: true}},
+			nodeQuarantined: model.Quarantined,
+			wantErr:         "waiting for custom drain CR to complete",
+			wantOwnCR:       true,
+		},
+		{
+			name:            "completed CR of an earlier quarantine does not cover a later event",
+			others:          []otherCR{{complete: true}},
+			nodeQuarantined: model.AlreadyQuarantined,
+			wantErr:         "waiting for custom drain CR to complete",
+			wantOwnCR:       true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			nodeName := testutils.GenerateTestNodeName("other-cr")
+			otherEventID := func(i int) string { return fmt.Sprintf("%s-other-%d", nodeName, i) }
+
+			quarantine := []*protos.HealthEvent{{Id: nodeName + "-event", NodeName: nodeName}}
+
+			for i, other := range tt.others {
+				if other.inQuarantine {
+					quarantine = append(quarantine,
+						&protos.HealthEvent{Id: otherEventID(i), NodeName: nodeName, CheckName: otherEventID(i)})
+				}
+			}
+
+			raw, err := createHealthEventAnnotationsMap(quarantine)
+			require.NoError(t, err)
+
+			createNodeWithLabelsAndAnnotations(setup.ctx, t, setup.client, nodeName, map[string]string{
+				"scheduler":                          "slurm",
+				statemanager.NVSentinelStateLabelKey: string(statemanager.QuarantinedLabelValue),
+			}, map[string]string{common.QuarantineHealthEventAnnotationKey: raw})
+			waitForCachedNodeLabel(t, setup.informersInstance, nodeName, "scheduler", "slurm")
+
+			for i, other := range tt.others {
+				eventID := otherEventID(i)
+				createCustomDrainCRWithoutRecord(t, setup, createHealthEvent(healthEventOptions{
+					nodeName: nodeName, eventID: eventID, nodeQuarantined: model.Quarantined,
+				}))
+
+				crName := customdrain.GenerateCRName(nodeName, eventID)
+				if other.complete {
+					completeCustomDrainCRNamed(t, setup, crName)
+				}
+
+				if other.cancelled {
+					cancelCustomDrainCR(t, setup, crName)
+				}
+			}
+
+			event := createHealthEvent(healthEventOptions{nodeName: nodeName, nodeQuarantined: tt.nodeQuarantined})
+			setup.mockDB.storeEvent(nodeName, event)
+
+			// The datastore has no record of the other events, so only a CR can cover the event.
+			err = setup.reconciler.ProcessEventGeneric(setup.ctx, event, setup.mockDB, &mockHealthEventStore{}, nodeName)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tt.wantErr)
+			}
+
+			_, err = setup.dynamicClient.Resource(drainRequestGVR()).Namespace("default").
+				Get(setup.ctx, customdrain.GenerateCRName(nodeName, nodeName+"-event"), metav1.GetOptions{})
+			if tt.wantOwnCR {
+				require.NoError(t, err)
+			} else {
+				require.True(t, errors.IsNotFound(err), "the event should have no CR: %v", err)
+			}
+		})
+	}
 }
 
 // TestReconciler_CustomDrainProducerIDFindsOwnCR covers an event whose producer set HealthEvent.Id to an id other than
@@ -4231,7 +4354,13 @@ func createCustomDrainCRWithoutRecord(t *testing.T, setup *testSetup, event map[
 func completeCustomDrainCR(t *testing.T, setup *testSetup, nodeName string) {
 	t.Helper()
 
-	crName := customdrain.GenerateCRName(nodeName, nodeName+"-event")
+	completeCustomDrainCRNamed(t, setup, customdrain.GenerateCRName(nodeName, nodeName+"-event"))
+}
+
+// completeCustomDrainCRNamed sets the Complete condition on the CR of any event.
+func completeCustomDrainCRNamed(t *testing.T, setup *testSetup, crName string) {
+	t.Helper()
+
 	resource := setup.dynamicClient.Resource(drainRequestGVR()).Namespace("default")
 
 	cr, err := resource.Get(setup.ctx, crName, metav1.GetOptions{})
@@ -4248,6 +4377,21 @@ func completeCustomDrainCR(t *testing.T, setup *testSetup, nodeName string) {
 
 	_, err = resource.UpdateStatus(setup.ctx, cr, metav1.UpdateOptions{})
 	require.NoError(t, err)
+}
+
+// cancelCustomDrainCR deletes the CR while a finalizer keeps it. node-drainer deletes the CR of a cancelled event, and
+// the CR stays for as long as the drain plugin keeps its finalizer.
+func cancelCustomDrainCR(t *testing.T, setup *testSetup, crName string) {
+	t.Helper()
+
+	resource := setup.dynamicClient.Resource(drainRequestGVR()).Namespace("default")
+
+	cr, err := resource.Get(setup.ctx, crName, metav1.GetOptions{})
+	require.NoError(t, err)
+	cr.SetFinalizers([]string{"drain.example.com/plugin"})
+	_, err = resource.Update(setup.ctx, cr, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	require.NoError(t, resource.Delete(setup.ctx, crName, metav1.DeleteOptions{}))
 }
 
 // removeNodeLabel deletes the label from the node and waits until the cache no longer has it.
