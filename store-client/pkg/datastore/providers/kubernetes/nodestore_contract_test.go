@@ -1044,7 +1044,7 @@ func TestRecordDrain_Sections_WriteTheWholeSection(t *testing.T) {
 }
 
 // RecordRemediation writes the whole section of fault-remediation, as RecordDrain does for node-drainer. Started is
-// stored as startedSeq. The write removes each seq that is not open from stopped only. A record keeps its fault, also
+// stored as startedSeq, and Finished as finishedSeq. The write removes each seq that is not open from stopped only. A record keeps its fault, also
 // when the fault is not open. The CRD refuses a lower report-again request, and the store does not raise the value.
 func TestRecordRemediation_Sections_WriteTheWholeSection(t *testing.T) {
 	gpu, crdGPU := &datastore.Entity{EntityType: "GPU", EntityValue: "3"}, &v1alpha1.Entity{Type: "GPU", Value: "3"}
@@ -1057,20 +1057,24 @@ func TestRecordRemediation_Sections_WriteTheWholeSection(t *testing.T) {
 				Remediations: []datastore.RemediationRecord{
 					{Target: gpu, Action: "COMPONENT_RESET", RuleSet: "gpu", Fault: 1, Started: 3,
 						State: datastore.RecordStateRunning, Request: "maintenance-gpu-node-1", DryRun: true},
-					{Action: "RESTART_BM", Fault: 2, Started: 2, State: datastore.RecordStatePending,
-						Request: "maintenance-gpu-node-2"},
+					{Action: "RESTART_BM", Fault: 2, Started: 2, State: datastore.RecordStateSucceeded,
+						Request: "maintenance-gpu-node-2", Escalated: true, Finished: 3},
 				},
 				Stopped: []datastore.OrderKey{3},
+				Escalations: []datastore.Escalation{{Key: "fault-b", Ladder: []string{"COMPONENT_RESET", "RESTART_BM"},
+					Tier: 2, Request: "maintenance-gpu-node-2", Ended: true}},
 			}),
 			want: &v1alpha1.FaultRemediationStatus{
 				Session: 1, ReportAgainUpTo: 2,
 				Remediations: []v1alpha1.RemediationRecord{
 					{Target: crdGPU, Action: "COMPONENT_RESET", RuleSet: "gpu", Fault: 1, StartedSeq: 3,
 						State: v1alpha1.RecordStateRunning, Request: "maintenance-gpu-node-1", DryRun: true},
-					{Action: "RESTART_BM", Fault: 2, StartedSeq: 2, State: v1alpha1.RecordStatePending,
-						Request: "maintenance-gpu-node-2"},
+					{Action: "RESTART_BM", Fault: 2, StartedSeq: 2, State: v1alpha1.RecordStateSucceeded,
+						Request: "maintenance-gpu-node-2", Escalated: true, FinishedSeq: 3},
 				},
 				Stopped: []int64{3},
+				Escalations: []v1alpha1.Escalation{{Key: "fault-b", Ladder: []string{"COMPONENT_RESET", "RESTART_BM"},
+					Tier: 2, Request: "maintenance-gpu-node-2", Ended: true}},
 			},
 		},
 		{

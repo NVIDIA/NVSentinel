@@ -161,3 +161,31 @@ func TestTierEvent(t *testing.T) {
 	assert.Equal(t, protos.RecommendedAction_USE_ESCALATION_LADDER, ladder.GetRecommendedAction(),
 		"the event itself must not change")
 }
+
+func TestNextStep(t *testing.T) {
+	ladder := []string{"COMPONENT_RESET", "RESTART_BM", "CONTACT_SUPPORT"}
+	all := func(string) bool { return true }
+	gpuOnly := func(action string) bool { return action == "COMPONENT_RESET" }
+
+	tests := []struct {
+		name     string
+		ladder   []string
+		tier     int
+		returned bool
+		covers   func(string) bool
+		want     Step
+	}{
+		{name: "next tier on the same drain", ladder: ladder, tier: 1, covers: all, want: StepNext},
+		{name: "next tier needs a wider drain", ladder: ladder, tier: 1, covers: gpuOnly, want: StepNarrowDrain},
+		{name: "next tier is CONTACT_SUPPORT", ladder: ladder, tier: 2, covers: gpuOnly, want: StepHandoff},
+		{name: "last tier", ladder: []string{"COMPONENT_RESET", "RESTART_BM"}, tier: 2, covers: all, want: StepEnd},
+		{name: "external system returned the node", ladder: []string{"RESTART_VM", "EXTERNAL"}, tier: 2,
+			returned: true, covers: all, want: StepReturned},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, NextStep(tt.ladder, tt.tier, tt.returned, tt.covers))
+		})
+	}
+}

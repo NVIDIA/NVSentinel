@@ -353,6 +353,7 @@ func TestNodeHealth_Schema_BoundsEachStatusList(t *testing.T) {
 	remediation := v1alpha1.RemediationRecord{
 		Action: "RESTART_BM", Fault: 1, StartedSeq: 1, State: v1alpha1.RecordStatePending,
 	}
+	escalation := v1alpha1.Escalation{Key: "fault", Ladder: []string{"RESTART_BM"}, Tier: 1}
 
 	tests := []struct {
 		name string
@@ -385,6 +386,19 @@ func TestNodeHealth_Schema_BoundsEachStatusList(t *testing.T) {
 		{name: "faultRemediation.remediations", status: func(n int) v1alpha1.NodeHealthStatus {
 			return v1alpha1.NodeHealthStatus{FaultRemediation: &v1alpha1.FaultRemediationStatus{
 				Remediations: slices.Repeat([]v1alpha1.RemediationRecord{remediation}, n),
+			}}
+		}},
+		{name: "faultRemediation.escalations", status: func(n int) v1alpha1.NodeHealthStatus {
+			return v1alpha1.NodeHealthStatus{FaultRemediation: &v1alpha1.FaultRemediationStatus{
+				Escalations: slices.Repeat([]v1alpha1.Escalation{escalation}, n),
+			}}
+		}},
+		{name: "faultRemediation.escalations.ladder", status: func(n int) v1alpha1.NodeHealthStatus {
+			ladder := escalation
+			ladder.Ladder = slices.Repeat([]string{"RESTART_BM"}, n)
+
+			return v1alpha1.NodeHealthStatus{FaultRemediation: &v1alpha1.FaultRemediationStatus{
+				Escalations: []v1alpha1.Escalation{ladder},
 			}}
 		}},
 		{name: "faultRemediation.stopped", status: func(n int) v1alpha1.NodeHealthStatus {

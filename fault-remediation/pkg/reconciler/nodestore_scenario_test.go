@@ -176,6 +176,7 @@ func (p *scenarioPasses) read(node, version string) bool {
 type remediationOptions struct {
 	DryRun       bool
 	MaxAttempts  int                 // maxRemediationAttempts; 0 turns off the cap
+	Escalation   bool                // escalation.enabled
 	LogCollector bool                // runs the log collector before each maintenance CR
 	Faults       []*testutils.Faults // fault injection for each request of fault-remediation to the API server
 
@@ -269,6 +270,7 @@ func scenarioLaunch(t *testing.T, s *remediationScenario, opts remediationOption
 		Template:               config.Template{MountPath: "./templates"},
 		RemediationActions:     actions,
 		MaxRemediationAttempts: opts.MaxAttempts,
+		Escalation:             config.Escalation{Enabled: opts.Escalation},
 	})
 	require.NoError(t, err)
 
