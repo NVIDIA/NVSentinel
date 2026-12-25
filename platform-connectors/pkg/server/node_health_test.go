@@ -302,7 +302,7 @@ func TestPublishNodeHealthV1_EmptyBatches_DoNotBlockNotices(t *testing.T) {
 	s := &PlatformConnectorServer{BeforeDedup: q}
 	s.Limits.Add(q, 5)
 
-	send := func(ctx context.Context, key string, fatal bool) error {
+	send := func(key string, fatal bool) error {
 		b := keyedBatch(key, "node-b")
 		b.Events[0].Metadata[model.MetadataTargetNodeUID] = "uid-b"
 		b.Events[0].IsFatal = fatal
@@ -312,33 +312,21 @@ func TestPublishNodeHealthV1_EmptyBatches_DoNotBlockNotices(t *testing.T) {
 	}
 
 	done := make(chan error, 1)
-	go func() { done <- send(ctx, "fatal", true) }()
+	go func() { done <- send("fatal", true) }()
 
 	require.Eventually(t, func() bool { return q.CurrentLength() == 1 }, time.Second, time.Millisecond)
 	active, quit := q.Dequeue()
 	require.False(t, quit)
 
-	for _, key := range []string{"a", "b", "c", "d"} {
-		require.NoError(t, send(ctx, key, false))
+	// The held fatal write leaves four slots, so a fifth notice only gets through
+	// if none of them keeps one.
+	for _, key := range []string{"a", "b", "c", "d", "e"} {
+		require.NoError(t, send(key, false))
+		require.Zero(t, q.CurrentLength())
 	}
-
-	short, stop := context.WithTimeout(ctx, 100*time.Millisecond)
-	defer stop()
-
-	err := send(short, "e", false)
-	t.Logf("queued=%d, fifth notice=%s", q.CurrentLength(), status.Code(err))
 
 	q.Complete(active, nil)
 	require.NoError(t, <-done)
-
-	for q.CurrentLength() > 0 {
-		item, quit := q.Dequeue()
-		require.False(t, quit)
-		require.Empty(t, item.Events.Events)
-		q.Complete(item, nil)
-	}
-
-	require.NoError(t, err)
 }
 
 func TestPublishNodeHealthV1_EmptyBatch_ReleasesOnlyStoreSlot(t *testing.T) {
