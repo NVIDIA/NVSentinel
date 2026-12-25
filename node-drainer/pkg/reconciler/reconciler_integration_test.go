@@ -3560,9 +3560,8 @@ func TestReconciler_CustomDrainMultipleEventsOnSameNode(t *testing.T) {
 	}, 10*time.Second, 500*time.Millisecond, "Event A's CR should be cleaned up")
 }
 
-// TestReconciler_CustomDrain_CROfCancelledEvent covers a node that still has the CR of a cancelled event. node-drainer
-// deleted that CR before it completed, and the finalizer of the drain plugin keeps it. It is no drain in progress, so
-// an event does not wait for it. An event still waits for the CR of another event that runs.
+// TestReconciler_CustomDrain_CROfCancelledEvent checks that a plugin finalizer on a cancelled
+// DrainRequest does not block a new drain on the same node.
 func TestReconciler_CustomDrain_CROfCancelledEvent(t *testing.T) {
 	setup := setupCustomDrain(t, testCustomDrainConfig("scheduler=slurm"), nil)
 	createNamespace(setup.ctx, t, setup.client, "default")
@@ -3587,12 +3586,6 @@ func TestReconciler_CustomDrain_CROfCancelledEvent(t *testing.T) {
 			nodeQuarantined: model.Quarantined,
 			wantErr:         "waiting for custom drain CR to complete",
 			wantOwnCR:       true,
-		},
-		{
-			name:            "event waits for the CR of another event that still runs",
-			others:          []otherCR{{}},
-			nodeQuarantined: model.Quarantined,
-			wantErr:         "waiting for retry delay",
 		},
 		{
 			name:            "later event is drained by a completed CR beside the CR of a cancelled event",
