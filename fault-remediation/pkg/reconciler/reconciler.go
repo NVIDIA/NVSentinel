@@ -704,14 +704,37 @@ func (r *FaultRemediationReconciler) endCancellationRemediationSession(
 			"newerQuarantineActive", newerQuarantineActive,
 			"hasNewerCR", hasNewerCR)
 
-		if status == model.UnQuarantined && !cancelCreatedAt.IsZero() {
-			return r.annotationManager.ClearRemediationStateBefore(ctx, nodeName, cancelCreatedAt)
-		}
-
-		return nil
+		return r.clearEndedSessionWithNewerActive(ctx, cancelEvent, status, node, newerQuarantineActive)
 	}
 
 	return r.endRemediationSession(ctx, nodeName, status == model.UnQuarantined)
+}
+
+func (r *FaultRemediationReconciler) clearEndedSessionWithNewerActive(
+	ctx context.Context,
+	cancelEvent *events.HealthEventDoc,
+	status model.Status,
+	node *corev1.Node,
+	newerQuarantineActive bool,
+) error {
+	nodeName := cancelEvent.HealthEvent.NodeName
+	cancelCreatedAt := cancelEvent.CreatedAt
+
+	if status == model.UnQuarantined && !cancelCreatedAt.IsZero() {
+		if r.Config.RemediationClient.GetConfig().MaxRemediationAttempts > 0 {
+			return r.annotationManager.KeepAttemptsForValidationBefore(ctx, nodeName, cancelCreatedAt)
+		}
+
+		return r.annotationManager.ClearRemediationStateBefore(ctx, nodeName, cancelCreatedAt)
+	}
+
+	if status == model.Cancelled && newerQuarantineActive {
+		if newerStart := earliestNewerActiveEventTime(node, cancelEvent); !newerStart.IsZero() {
+			return r.annotationManager.ClearRemediationStateBefore(ctx, nodeName, newerStart.Add(-time.Nanosecond))
+		}
+	}
+
+	return nil
 }
 
 func hasRemediationStateAfter(
@@ -723,7 +746,8 @@ func hasRemediationStateAfter(
 	}
 
 	for _, groupState := range remediationState.EquivalenceGroups {
-		if !groupState.CreatedAt.IsZero() && groupState.CreatedAt.After(cutoff) {
+		sessionTime := annotation.EffectiveSessionTime(groupState)
+		if !sessionTime.IsZero() && sessionTime.After(cutoff) {
 			return true
 		}
 	}
@@ -780,17 +804,45 @@ func hasNewerCancelledActiveEvent(
 	activeEvents []*protos.HealthEvent,
 	cancelEvent *events.HealthEventDoc,
 ) bool {
+	return !earliestNewerActiveEventTimeFromSlice(activeEvents, cancelEvent).IsZero()
+}
+
+func earliestNewerActiveEventTime(
+	node *corev1.Node,
+	cancelEvent *events.HealthEventDoc,
+) time.Time {
+	if node == nil {
+		return time.Time{}
+	}
+
+	activeEvents, err := activeQuarantineEvents(node.GetAnnotations())
+	if err != nil {
+		return time.Time{}
+	}
+
+	return earliestNewerActiveEventTimeFromSlice(activeEvents, cancelEvent)
+}
+
+func earliestNewerActiveEventTimeFromSlice(
+	activeEvents []*protos.HealthEvent,
+	cancelEvent *events.HealthEventDoc,
+) time.Time {
+	var earliest time.Time
+
 	for _, activeEvent := range activeEvents {
 		if activeEvent.Id == "" || matchesCancelEventID(activeEvent.Id, cancelEvent) {
 			continue
 		}
 
 		if activeEventGeneratedAfterCancellation(activeEvent, cancelEvent) {
-			return true
+			ts := activeEvent.GetGeneratedTimestamp().AsTime().UTC()
+			if earliest.IsZero() || ts.Before(earliest) {
+				earliest = ts
+			}
 		}
 	}
 
-	return false
+	return earliest
 }
 
 func matchesCancelEventID(activeID string, cancelEvent *events.HealthEventDoc) bool {
@@ -1459,6 +1511,8 @@ func (r *FaultRemediationReconciler) handleRemediationEvent(
 	ctx, span := tracing.StartSpan(ctx, "fault_remediation.handle_remediation_event")
 	defer span.End()
 
+	ctx = annotation.WithSessionTime(ctx, healthEventWithStatus.CreatedAt)
+
 	healthEvent := healthEventWithStatus.HealthEvent
 	nodeName := healthEvent.NodeName
 
@@ -2057,10 +2111,11 @@ func coveredEquivalenceGroups(
 			continue
 		}
 
-		// For UnQuarantined, a CR created after the UnQuarantined event belongs to a later
-		// quarantine session and must not be treated as coverage for earlier events.
+		// For UnQuarantined, a CR belonging to a later quarantine session must not be treated as
+		// coverage for earlier events.
+		sessionTime := annotation.EffectiveSessionTime(groupState)
 		if status == model.UnQuarantined && !cancelCreatedAt.IsZero() &&
-			!groupState.CreatedAt.IsZero() && groupState.CreatedAt.After(cancelCreatedAt) {
+			!sessionTime.IsZero() && sessionTime.After(cancelCreatedAt) {
 			continue
 		}
 

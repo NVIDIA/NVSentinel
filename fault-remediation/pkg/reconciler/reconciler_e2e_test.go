@@ -3004,10 +3004,17 @@ func TestHandleColdStart_OldUnQuarantinedDoesNotCloseNextQuarantine(t *testing.T
 	_, err = localReconciler.Reconcile(ctx, reconcileRequest{documentID: f1ID, resumeToken: "tok-f1"})
 	require.NoError(t, err)
 
-	state1, _, err := localReconciler.annotationManager.GetRemediationState(ctx, nodeName)
-	require.NoError(t, err)
-	cr1Name := state1.EquivalenceGroups["restart"].MaintenanceCR
-	require.NotEmpty(t, cr1Name)
+	var cr1Name string
+	require.Eventually(t, func() bool {
+		state1, _, err := localReconciler.annotationManager.GetRemediationState(ctx, nodeName)
+		if err != nil {
+			return false
+		}
+
+		cr1Name = state1.EquivalenceGroups["restart"].MaintenanceCR
+
+		return cr1Name != ""
+	}, 5*time.Second, 50*time.Millisecond, "informer cache should observe CR1 created")
 	defer func() {
 		_ = testDynamic.Resource(gvr).Delete(ctx, cr1Name, metav1.DeleteOptions{})
 	}()
@@ -3041,10 +3048,17 @@ func TestHandleColdStart_OldUnQuarantinedDoesNotCloseNextQuarantine(t *testing.T
 	_, err = localReconciler.Reconcile(ctx, reconcileRequest{documentID: f2ID})
 	require.NoError(t, err)
 
-	state2, _, err := localReconciler.annotationManager.GetRemediationState(ctx, nodeName)
-	require.NoError(t, err)
-	cr2Name := state2.EquivalenceGroups["restart"].MaintenanceCR
-	require.NotEmpty(t, cr2Name, "Session 2 event F2 must create a new RebootNode CR")
+	var cr2Name string
+	require.Eventually(t, func() bool {
+		state2, _, err := localReconciler.annotationManager.GetRemediationState(ctx, nodeName)
+		if err != nil {
+			return false
+		}
+
+		cr2Name = state2.EquivalenceGroups["restart"].MaintenanceCR
+
+		return cr2Name != ""
+	}, 5*time.Second, 50*time.Millisecond, "Session 2 event F2 must create a new RebootNode CR")
 	assert.NotEqual(t, cr1Name, cr2Name, "Session 2 must create a distinct CR from Session 1")
 	_ = testDynamic.Resource(gvr).Delete(ctx, cr2Name, metav1.DeleteOptions{})
 }

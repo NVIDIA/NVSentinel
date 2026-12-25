@@ -96,6 +96,29 @@ func (m *NodeAnnotationManager) GetRemediationState(
 	return &state, node, nil
 }
 
+type sessionTimeContextKey struct{}
+
+// WithSessionTime attaches the owning quarantine session's fault timestamp to ctx so
+// RecordRemediationAttempt and UpdateRemediationState can bind group entries to it.
+func WithSessionTime(ctx context.Context, sessionTime time.Time) context.Context {
+	if sessionTime.IsZero() {
+		return ctx
+	}
+
+	return context.WithValue(ctx, sessionTimeContextKey{}, sessionTime.UTC())
+}
+
+// SessionTimeFromContext returns the quarantine session timestamp from ctx, or zero if unset.
+func SessionTimeFromContext(ctx context.Context) time.Time {
+	if ctx == nil {
+		return time.Time{}
+	}
+
+	sessionTime, _ := ctx.Value(sessionTimeContextKey{}).(time.Time)
+
+	return sessionTime
+}
+
 // UpdateRemediationState updates the node annotation with new remediation state
 //
 // With a tier, the same write records crName as the maintenance CR of that tier of the fault.
@@ -111,12 +134,18 @@ func (m *NodeAnnotationManager) UpdateRemediationState(ctx context.Context, node
 
 		// Preserve the attempt count: it is owned by RecordRemediationAttempt, which runs
 		// before the CR is created so that failed creations are counted too.
+		sessionTime := SessionTimeFromContext(ctx)
+		if sessionTime.IsZero() {
+			sessionTime = state.EquivalenceGroups[group].SessionTime
+		}
+
 		// Update state for the group
 		state.EquivalenceGroups[group] = EquivalenceGroupState{
 			MaintenanceCR: crName,
 			CreatedAt:     time.Now().UTC(),
 			ActionName:    actionName,
 			AttemptCount:  state.EquivalenceGroups[group].AttemptCount,
+			SessionTime:   sessionTime,
 		}
 
 		if tier != nil {
@@ -174,6 +203,15 @@ func (m *NodeAnnotationManager) RecordRemediationAttempt(ctx context.Context, no
 		// A missing key yields the zero struct, so this also covers the first attempt.
 		groupState := state.EquivalenceGroups[group]
 		groupState.AttemptCount++
+
+		if groupState.SessionTime.IsZero() {
+			if sessionTime := SessionTimeFromContext(ctx); !sessionTime.IsZero() {
+				groupState.SessionTime = sessionTime
+			} else {
+				groupState.SessionTime = time.Now().UTC()
+			}
+		}
+
 		attemptCount = groupState.AttemptCount
 		state.EquivalenceGroups[group] = groupState
 
@@ -227,14 +265,37 @@ func (m *NodeAnnotationManager) ClearRemediationState(ctx context.Context, nodeN
 	return nil
 }
 
-// ClearRemediationStateBefore removes equivalence group entries created at or before cutoff,
-// preserving any entries created after cutoff for a newer quarantine session.
+// ClearRemediationStateBefore removes equivalence group entries belonging to a session at or
+// before cutoff, preserving any entries created after cutoff for a newer quarantine session.
 func (m *NodeAnnotationManager) ClearRemediationStateBefore(
 	ctx context.Context,
 	nodeName string,
 	cutoff time.Time,
 ) error {
+	return m.clearRemediationStateBefore(ctx, nodeName, cutoff, false)
+}
+
+// KeepAttemptsForValidationBefore removes equivalence group entries at or before cutoff while
+// preserving their attempt counts in ValidationAttempts if a ValidationRequest still holds the node.
+func (m *NodeAnnotationManager) KeepAttemptsForValidationBefore(
+	ctx context.Context,
+	nodeName string,
+	cutoff time.Time,
+) error {
+	return m.clearRemediationStateBefore(ctx, nodeName, cutoff, true)
+}
+
+func (m *NodeAnnotationManager) clearRemediationStateBefore(
+	ctx context.Context,
+	nodeName string,
+	cutoff time.Time,
+	keepForValidation bool,
+) error {
 	if cutoff.IsZero() {
+		if keepForValidation {
+			return m.KeepAttemptsForValidation(ctx, nodeName)
+		}
+
 		return m.ClearRemediationState(ctx, nodeName)
 	}
 
@@ -244,7 +305,12 @@ func (m *NodeAnnotationManager) ClearRemediationStateBefore(
 			return err
 		}
 
-		if !hasRemediationAnnotation(node) || !removeGroupsAtOrBefore(state, cutoff) {
+		var validationSession []string
+		if keepForValidation {
+			validationSession = validationSessionRequests(node)
+		}
+
+		if !hasRemediationAnnotation(node) || !removeGroupsAtOrBefore(state, cutoff, validationSession) {
 			return nil
 		}
 
@@ -267,15 +333,43 @@ func hasRemediationAnnotation(node *corev1.Node) bool {
 	return exists
 }
 
-func removeGroupsAtOrBefore(state *RemediationStateAnnotation, cutoff time.Time) bool {
+// EffectiveSessionTime returns the group's SessionTime when set, falling back to CreatedAt
+// for entries written before SessionTime was introduced.
+func EffectiveSessionTime(groupState EquivalenceGroupState) time.Time {
+	if !groupState.SessionTime.IsZero() {
+		return groupState.SessionTime
+	}
+
+	return groupState.CreatedAt
+}
+
+func removeGroupsAtOrBefore(
+	state *RemediationStateAnnotation,
+	cutoff time.Time,
+	validationSession []string,
+) bool {
 	removed := false
 
 	for group, groupState := range state.EquivalenceGroups {
-		if !groupState.CreatedAt.IsZero() && !groupState.CreatedAt.After(cutoff) {
-			delete(state.EquivalenceGroups, group)
+		sessionTime := EffectiveSessionTime(groupState)
+		isLegacyCounterOnly := sessionTime.IsZero() && groupState.MaintenanceCR == ""
 
-			removed = true
+		if !isLegacyCounterOnly && (sessionTime.IsZero() || sessionTime.After(cutoff)) {
+			continue
 		}
+
+		if len(validationSession) > 0 && groupState.AttemptCount > 0 {
+			if state.ValidationAttempts == nil {
+				state.ValidationAttempts = make(map[string]int)
+			}
+
+			state.ValidationAttempts[group] = max(state.ValidationAttempts[group], groupState.AttemptCount)
+			state.ValidationRequests = validationSession
+		}
+
+		delete(state.EquivalenceGroups, group)
+
+		removed = true
 	}
 
 	return removed
@@ -456,6 +550,11 @@ func resumeValidationAttempts(state *RemediationStateAnnotation, node *corev1.No
 		for group, count := range state.ValidationAttempts {
 			groupState := state.EquivalenceGroups[group]
 			groupState.AttemptCount = max(groupState.AttemptCount, count)
+
+			if EffectiveSessionTime(groupState).IsZero() {
+				groupState.SessionTime = time.Now().UTC()
+			}
+
 			state.EquivalenceGroups[group] = groupState
 		}
 	}
@@ -499,7 +598,15 @@ func endGroupSessions(state *RemediationStateAnnotation, groups []string) {
 			continue
 		}
 
-		state.EquivalenceGroups[group] = EquivalenceGroupState{AttemptCount: groupState.AttemptCount}
+		sessionTime := EffectiveSessionTime(groupState)
+		if sessionTime.IsZero() {
+			sessionTime = time.Now().UTC()
+		}
+
+		state.EquivalenceGroups[group] = EquivalenceGroupState{
+			AttemptCount: groupState.AttemptCount,
+			SessionTime:  sessionTime,
+		}
 	}
 }
 

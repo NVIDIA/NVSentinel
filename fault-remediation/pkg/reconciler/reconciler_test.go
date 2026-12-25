@@ -374,6 +374,14 @@ func (m *MockNodeAnnotationManager) KeepAttemptsForValidation(ctx context.Contex
 	return m.ClearRemediationState(ctx, nodeName)
 }
 
+func (m *MockNodeAnnotationManager) KeepAttemptsForValidationBefore(
+	ctx context.Context,
+	nodeName string,
+	cutoff time.Time,
+) error {
+	return m.ClearRemediationStateBefore(ctx, nodeName, cutoff)
+}
+
 // RemoveGroupsFromState mirrors the real manager: the CR reference is dropped but the attempt
 // budget is kept, which is what makes the cap survive a failed CR.
 func (m *MockNodeAnnotationManager) RemoveGroupsFromState(ctx context.Context, nodeName string, groups []string) error {
@@ -4299,7 +4307,7 @@ func TestHandleCancellationEvent_PreservesNewerSessionStateAndLabels(t *testing.
 		assert.Equal(t, 1, markProcessedCount)
 	})
 
-	t.Run("Cancelled with newer active quarantine preserves newer session", func(t *testing.T) {
+	t.Run("Cancelled with newer active quarantine clears old CR and preserves newer session", func(t *testing.T) {
 		cancelID := "fault-1"
 		newFault := testAnnotationHealthEvent("fault-2", nodeName, protos.RecommendedAction_RESTART_BM, "GPU-2")
 		newFault.GeneratedTimestamp = timestamppb.New(tCancel.Add(time.Minute))
@@ -4310,9 +4318,13 @@ func TestHandleCancellationEvent_PreservesNewerSessionStateAndLabels(t *testing.
 
 		mockAnnotationManager := &MockNodeAnnotationManager{
 			existingCRs: map[string]string{
-				"restart": "cr-new",
+				"restart": "cr-old-session-1",
+				"reset":   "cr-new",
 			},
-			existingCRCreated: tCancel.Add(2 * time.Minute),
+			createdByGroup: map[string]time.Time{
+				"restart": tCancel.Add(10 * time.Second),
+				"reset":   tCancel.Add(2 * time.Minute),
+			},
 		}
 
 		cfg := ReconcilerConfig{
@@ -4361,7 +4373,8 @@ func TestHandleCancellationEvent_PreservesNewerSessionStateAndLabels(t *testing.
 		require.NoError(t, err)
 		assert.True(t, res.IsZero())
 		assert.False(t, labelRemoved)
-		assert.Equal(t, "cr-new", mockAnnotationManager.existingCRs["restart"])
+		assert.NotContains(t, mockAnnotationManager.existingCRs, "restart", "ended session CR should be cleared")
+		assert.Equal(t, "cr-new", mockAnnotationManager.existingCRs["reset"], "newer session CR must be preserved")
 		assert.True(t, cancelMarkedRemediated)
 	})
 

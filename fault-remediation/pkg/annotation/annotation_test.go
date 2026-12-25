@@ -27,6 +27,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	annotationutil "github.com/nvidia/nvsentinel/commons/pkg/annotation"
 )
 
 func TestGetRemediationState(t *testing.T) {
@@ -467,5 +469,99 @@ func TestClearRemediationStateBefore(t *testing.T) {
 		_, updatedNode, err := m.GetRemediationState(ctx, nodeName)
 		require.NoError(t, err)
 		assert.NotContains(t, updatedNode.Annotations, AnnotationKey)
+	})
+
+	t.Run("clears counter-only entries from ended session while preserving newer counter-only entries", func(t *testing.T) {
+		nodeName := "node-counter-only"
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}
+		c := fake.NewClientBuilder().WithObjects(node).Build()
+		m := NodeAnnotationManager{client: c}
+
+		_, err := m.RecordRemediationAttempt(WithSessionTime(ctx, cutoff.Add(-time.Minute)), nodeName, "restart")
+		require.NoError(t, err)
+		_, err = m.RecordRemediationAttempt(WithSessionTime(ctx, cutoff.Add(time.Minute)), nodeName, "reset")
+		require.NoError(t, err)
+
+		require.NoError(t, m.ClearRemediationStateBefore(ctx, nodeName, cutoff))
+
+		state, _, err := m.GetRemediationState(ctx, nodeName)
+		require.NoError(t, err)
+		assert.NotContains(t, state.EquivalenceGroups, "restart")
+		assert.Equal(t, 1, state.EquivalenceGroups["reset"].AttemptCount)
+	})
+
+	t.Run("clears late-recorded CR whose SessionTime is at or before cutoff", func(t *testing.T) {
+		nodeName := "node-late-cr"
+		initialState := RemediationStateAnnotation{
+			EquivalenceGroups: map[string]EquivalenceGroupState{
+				"restart": {
+					MaintenanceCR: "cr-late-old",
+					CreatedAt:     cutoff.Add(30 * time.Second),
+					SessionTime:   cutoff.Add(-time.Minute),
+					ActionName:    "RESTART_BM",
+					AttemptCount:  1,
+				},
+			},
+		}
+		raw, err := json.Marshal(initialState)
+		require.NoError(t, err)
+
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        nodeName,
+				Annotations: map[string]string{AnnotationKey: string(raw)},
+			},
+		}
+		c := fake.NewClientBuilder().WithObjects(node).Build()
+		m := NodeAnnotationManager{client: c}
+
+		require.NoError(t, m.ClearRemediationStateBefore(ctx, nodeName, cutoff))
+
+		_, updatedNode, err := m.GetRemediationState(ctx, nodeName)
+		require.NoError(t, err)
+		assert.NotContains(t, updatedNode.Annotations, AnnotationKey)
+	})
+
+	t.Run("KeepAttemptsForValidationBefore hands off ended session attempts to active validation", func(t *testing.T) {
+		nodeName := "node-validation-handoff"
+		initialState := RemediationStateAnnotation{
+			EquivalenceGroups: map[string]EquivalenceGroupState{
+				"restart": {
+					MaintenanceCR: "cr-old",
+					CreatedAt:     cutoff.Add(-time.Minute),
+					ActionName:    "RESTART_BM",
+					AttemptCount:  2,
+				},
+				"reset": {
+					MaintenanceCR: "cr-new",
+					CreatedAt:     cutoff.Add(time.Minute),
+					ActionName:    "COMPONENT_RESET",
+					AttemptCount:  1,
+				},
+			},
+		}
+		raw, err := json.Marshal(initialState)
+		require.NoError(t, err)
+
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: nodeName,
+				Annotations: map[string]string{
+					AnnotationKey:                       string(raw),
+					annotationutil.ValidationSessionKey: `[{"name":"val-req-1"}]`,
+				},
+			},
+		}
+		c := fake.NewClientBuilder().WithObjects(node).Build()
+		m := NodeAnnotationManager{client: c}
+
+		require.NoError(t, m.KeepAttemptsForValidationBefore(ctx, nodeName, cutoff))
+
+		state, _, err := m.GetRemediationState(ctx, nodeName)
+		require.NoError(t, err)
+		assert.NotContains(t, state.EquivalenceGroups, "restart")
+		assert.Equal(t, "cr-new", state.EquivalenceGroups["reset"].MaintenanceCR)
+		assert.Equal(t, map[string]int{"restart": 2}, state.ValidationAttempts)
+		assert.Equal(t, []string{"val-req-1"}, state.ValidationRequests)
 	})
 }
