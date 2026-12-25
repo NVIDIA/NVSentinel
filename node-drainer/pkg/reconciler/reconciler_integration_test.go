@@ -3560,6 +3560,86 @@ func TestReconciler_CustomDrainMultipleEventsOnSameNode(t *testing.T) {
 	}, 10*time.Second, 500*time.Millisecond, "Event A's CR should be cleaned up")
 }
 
+// TestReconciler_CustomDrain_CROfCancelledEvent checks that a plugin finalizer on a cancelled
+// DrainRequest does not block a new drain on the same node.
+func TestReconciler_CustomDrain_CROfCancelledEvent(t *testing.T) {
+	setup := setupCustomDrain(t, testCustomDrainConfig("scheduler=slurm"), nil)
+	createNamespace(setup.ctx, t, setup.client, "default")
+
+	type otherCR struct {
+		cancelled bool
+		complete  bool
+	}
+
+	tests := []struct {
+		name string
+		// others are the CRs of other events of the node when the event is processed.
+		others          []otherCR
+		nodeQuarantined model.Status
+		// wantErr is empty when the pass marks the event AlreadyDrained.
+		wantErr   string
+		wantOwnCR bool
+	}{
+		{
+			name:            "event creates its CR beside the CR of a cancelled event",
+			others:          []otherCR{{cancelled: true}},
+			nodeQuarantined: model.Quarantined,
+			wantErr:         "waiting for custom drain CR to complete",
+			wantOwnCR:       true,
+		},
+		{
+			name:            "later event is drained by a completed CR beside the CR of a cancelled event",
+			others:          []otherCR{{cancelled: true}, {complete: true}},
+			nodeQuarantined: model.AlreadyQuarantined,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			nodeName := testutils.GenerateTestNodeName("cancelled-cr")
+			createNodeWithLabelsAndAnnotations(setup.ctx, t, setup.client, nodeName, map[string]string{
+				"scheduler":                          "slurm",
+				statemanager.NVSentinelStateLabelKey: string(statemanager.QuarantinedLabelValue),
+			}, quarantineAnnotations(t, nodeName))
+			waitForCachedNodeLabel(t, setup.informersInstance, nodeName, "scheduler", "slurm")
+
+			for i, other := range tt.others {
+				eventID := fmt.Sprintf("%s-other-%d", nodeName, i)
+				createCustomDrainCRWithoutRecord(t, setup, createHealthEvent(healthEventOptions{
+					nodeName: nodeName, eventID: eventID, nodeQuarantined: model.Quarantined,
+				}))
+
+				crName := customdrain.GenerateCRName(nodeName, eventID)
+				if other.complete {
+					completeCustomDrainCRNamed(t, setup, crName)
+				}
+
+				if other.cancelled {
+					cancelCustomDrainCR(t, setup, crName)
+				}
+			}
+
+			event := createHealthEvent(healthEventOptions{nodeName: nodeName, nodeQuarantined: tt.nodeQuarantined})
+			setup.mockDB.storeEvent(nodeName, event)
+
+			err := setup.reconciler.ProcessEventGeneric(setup.ctx, event, setup.mockDB, setup.healthEventStore, nodeName)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tt.wantErr)
+			}
+
+			_, err = setup.dynamicClient.Resource(drainRequestGVR()).Namespace("default").
+				Get(setup.ctx, customdrain.GenerateCRName(nodeName, nodeName+"-event"), metav1.GetOptions{})
+			if tt.wantOwnCR {
+				require.NoError(t, err)
+			} else {
+				require.True(t, errors.IsNotFound(err), "the event should have no CR: %v", err)
+			}
+		})
+	}
+}
+
 // TestReconciler_CustomDrainProducerIDFindsOwnCR covers an event whose producer set HealthEvent.Id to an id other than
 // the record key, as lifecycle-manager does. node-drainer creates the custom drain CR of the event under the record
 // key. The pass after that CR completes marks the event AlreadyDrained and deletes the CR, while the CR of another
@@ -4231,7 +4311,13 @@ func createCustomDrainCRWithoutRecord(t *testing.T, setup *testSetup, event map[
 func completeCustomDrainCR(t *testing.T, setup *testSetup, nodeName string) {
 	t.Helper()
 
-	crName := customdrain.GenerateCRName(nodeName, nodeName+"-event")
+	completeCustomDrainCRNamed(t, setup, customdrain.GenerateCRName(nodeName, nodeName+"-event"))
+}
+
+// completeCustomDrainCRNamed sets the Complete condition on the CR of any event.
+func completeCustomDrainCRNamed(t *testing.T, setup *testSetup, crName string) {
+	t.Helper()
+
 	resource := setup.dynamicClient.Resource(drainRequestGVR()).Namespace("default")
 
 	cr, err := resource.Get(setup.ctx, crName, metav1.GetOptions{})
@@ -4248,6 +4334,21 @@ func completeCustomDrainCR(t *testing.T, setup *testSetup, nodeName string) {
 
 	_, err = resource.UpdateStatus(setup.ctx, cr, metav1.UpdateOptions{})
 	require.NoError(t, err)
+}
+
+// cancelCustomDrainCR deletes the CR while a finalizer keeps it. node-drainer deletes the CR of a cancelled event, and
+// the CR stays for as long as the drain plugin keeps its finalizer.
+func cancelCustomDrainCR(t *testing.T, setup *testSetup, crName string) {
+	t.Helper()
+
+	resource := setup.dynamicClient.Resource(drainRequestGVR()).Namespace("default")
+
+	cr, err := resource.Get(setup.ctx, crName, metav1.GetOptions{})
+	require.NoError(t, err)
+	cr.SetFinalizers([]string{"drain.example.com/plugin"})
+	_, err = resource.Update(setup.ctx, cr, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	require.NoError(t, resource.Delete(setup.ctx, crName, metav1.DeleteOptions{}))
 }
 
 // removeNodeLabel deletes the label from the node and waits until the cache no longer has it.
