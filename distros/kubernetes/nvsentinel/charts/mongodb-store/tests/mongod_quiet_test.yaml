@@ -1,0 +1,27 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+suite: mongod quiet mode
+templates:
+  - charts/mongodb/templates/replicaset/statefulset.yaml
+release:
+  name: nvsentinel
+  namespace: nvsentinel
+tests:
+  # Without this setting, the connections of the probes fill most of the mongod log.
+  - it: starts the Bitnami mongod in quiet mode
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "mongodb")].env[?(@.name == "MONGODB_DISABLE_SYSTEM_LOG")].value
+          value: "yes"

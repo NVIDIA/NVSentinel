@@ -39,12 +39,15 @@ affinity: {}
 
 podAnnotations: {}
 
-# Special tolerations for fault remediation - allow running on nodes with any taints for log collection
 # Pod priority for this component. Overridden by the matching global when that is set.
 priorityClassName: ""
 
-tolerations:
-  - operator: "Exists"
+# Tolerations of the fault-remediation Deployment. global.systemNodeTolerations takes
+# precedence when it is not empty, as for the other control-plane components. Empty, the pod
+# tolerates no taint and gets the API server's default 300 s not-ready/unreachable
+# tolerations, so it moves to another node when its node goes down. The log-collector
+# Job has its own value, logCollector.tolerations.
+tolerations: []
 
 # Multi-template remediation configuration
 # Allows different remediation actions to use different CRDs and operators
@@ -215,6 +218,10 @@ logCollector:
     repository: ghcr.io/nvidia/nvsentinel/log-collector
     # tag: latest  # Optional: Override global.image.tag for log-collector
     pullPolicy: IfNotPresent
+  # Tolerations of the log-collector Job. The Job runs on the faulty node, which can carry
+  # any taint, so it tolerates every taint by default.
+  tolerations:
+    - operator: "Exists"
   # HTTP endpoint where collected logs will be uploaded
   uploadURL: "http://nvsentinel-incluster-file-server.nvsentinel.svc.cluster.local/upload"
   # Comma-separated list of namespaces where GPU operator components run (for collecting GPU operator logs)
