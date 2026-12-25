@@ -26,6 +26,7 @@ import (
 
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/platform-connectors/pkg/connectors"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/pipeline"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/ringbuffer"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/transformers/overrides"
@@ -147,8 +148,8 @@ func TestPublishNodeHealthV1_InformationalReport_PreservesEventTarget(t *testing
 	batch.Events[0].Metadata[model.MetadataTargetNodeUID] = "uid-b"
 	_, err := s.PublishNodeHealthV1(t.Context(), batch)
 	require.NoError(t, err)
-	require.Zero(t, store.calls.Load())
-	require.Empty(t, store.accepted)
+	require.Len(t, store.accepted, 1)
+	require.Empty(t, store.accepted[0].Events)
 	require.Len(t, conditions.accepted, 1)
 	require.Equal(t, "uid-b", conditions.accepted[0].Events[0].Metadata[model.MetadataTargetNodeUID])
 }
@@ -299,7 +300,8 @@ func TestPublishNodeHealthV1_EmptyBatches_DoNotBlockNotices(t *testing.T) {
 	q := ringbuffer.NewRingBuffer("notice-test", ctx)
 	q.EnableTargetUIDCompletion()
 	t.Cleanup(q.ShutDownHealthMetricQueue)
-	s := &PlatformConnectorServer{BeforeDedup: q}
+	// Wrapped, because the release must not depend on the server seeing a *RingBuffer.
+	s := &PlatformConnectorServer{BeforeDedup: struct{ connectors.Connector }{q}}
 	s.Limits.Add(q, 5)
 
 	send := func(key string, fatal bool) error {

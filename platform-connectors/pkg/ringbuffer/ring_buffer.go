@@ -209,21 +209,6 @@ func (l Limits) Release() {
 	}
 }
 
-// ReleaseQueue gives back the reservation for a single queue when its batch is
-// skipped before dispatch.
-func (l Limits) ReleaseQueue(queue connectors.Connector) {
-	rb, ok := queue.(*RingBuffer)
-	if !ok || rb == nil {
-		return
-	}
-
-	for _, limit := range l {
-		if limit.queue == rb {
-			limit.slots.Release(1)
-		}
-	}
-}
-
 // EnableTargetUIDCompletion configures a NodeHealth queue before it starts.
 func (rb *RingBuffer) EnableTargetUIDCompletion() {
 	rb.waitForTargetUID = true
@@ -233,6 +218,16 @@ func (rb *RingBuffer) EnableTargetUIDCompletion() {
 // on a NodeHealth queue require confirmation of the actual write.
 func (rb *RingBuffer) ProcessBatch(ctx context.Context, he *protos.HealthEvents) error {
 	slot, _ := ctx.Value(rb).(*semaphore.Weighted)
+
+	// An empty batch has no NodeHealth write. In the queue it would hold its slot
+	// behind a slow write.
+	if rb.waitForTargetUID && len(he.GetEvents()) == 0 {
+		if slot != nil {
+			slot.Release(1)
+		}
+
+		return nil
+	}
 
 	item := &QueuedHealthEvents{
 		EnqueuedAt:        time.Now(),
