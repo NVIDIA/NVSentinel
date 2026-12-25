@@ -2127,26 +2127,6 @@ func TestMetrics_ProcessingErrors(t *testing.T) {
 	assert.Greater(t, afterError, beforeError, "ProcessingErrors should increment for unmarshal_error")
 }
 
-// TestMetrics_NodeDrainTimeout tests timeout tracking
-func TestMetrics_NodeDrainTimeout(t *testing.T) {
-	setup := setupDirectTest(t, []config.UserNamespace{
-		{Name: "timeout-*", Mode: config.ModeDeleteAfterTimeout},
-	}, false)
-
-	nodeName := "metrics-timeout-node"
-	createNode(setup.ctx, t, setup.client, nodeName)
-	createNamespace(setup.ctx, t, setup.client, "timeout-test")
-	createPod(setup.ctx, t, setup.client, "timeout-test", "timeout-pod", nodeName, v1.PodRunning, nil, nil, nil)
-
-	_ = processHealthEvent(setup.ctx, t, setup.reconciler, setup.mockCollection, setup.healthEventStore, healthEventOptions{
-		nodeName:        nodeName,
-		nodeQuarantined: model.Quarantined,
-	})
-
-	timeoutValue := getGaugeVecValue(t, metrics.NodeDrainTimeout, nodeName)
-	assert.Equal(t, float64(1), timeoutValue, "NodeDrainTimeout should be 1 for node in timeout mode")
-}
-
 // A DeleteAfterTimeout drain counts timeout_eviction_error only for a force delete that fails. A pod with time left
 // is a wait, and so is a pod that was force deleted and is not gone yet.
 func TestMetrics_TimeoutEvictionErrorCountsOnlyAFailedDelete(t *testing.T) {
@@ -2171,6 +2151,7 @@ func TestMetrics_TimeoutEvictionErrorCountsOnlyAFailedDelete(t *testing.T) {
 	createNodeWithLabelsAndAnnotations(ctx, t, client, nodeName, map[string]string{
 		statemanager.NVSentinelStateLabelKey: string(statemanager.QuarantinedLabelValue),
 	}, quarantineAnnotations(t, nodeName))
+	t.Cleanup(func() { scenarioDeleteNode(t, nodeName) })
 	createNamespace(ctx, t, client, namespace)
 	createPod(ctx, t, client, namespace, podName, nodeName, v1.PodRunning, nil, nil, nil)
 
@@ -2202,8 +2183,9 @@ func TestMetrics_TimeoutEvictionErrorCountsOnlyAFailedDelete(t *testing.T) {
 		wantErr     string
 		wantDeletes int
 		wantCounted float64
+		wantTimeout float64
 	}{
-		{name: "the pod has time left", eventAge: time.Minute, wantErr: "waiting for 1 pods"},
+		{name: "the pod has time left", eventAge: time.Minute, wantErr: "waiting for 1 pods", wantTimeout: 1},
 		{name: "the force delete fails", eventAge: 10 * time.Minute, wantErr: "failed to force delete",
 			wantDeletes: 1, wantCounted: 1},
 		{name: "the force delete succeeds", eventAge: 10 * time.Minute, wantErr: "force deleted 1 pods",
@@ -2220,6 +2202,7 @@ func TestMetrics_TimeoutEvictionErrorCountsOnlyAFailedDelete(t *testing.T) {
 		require.Equal(t, pass.wantDeletes, deletes.Count("DELETE"), pass.name)
 		require.Equal(t, pass.wantCounted,
 			getCounterVecValue(t, metrics.ProcessingErrors, "timeout_eviction_error", nodeName)-before, pass.name)
+		require.Equal(t, pass.wantTimeout, getGaugeVecValue(t, metrics.NodeDrainTimeout, nodeName), pass.name)
 	}
 }
 
