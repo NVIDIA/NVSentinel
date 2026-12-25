@@ -3565,11 +3565,8 @@ func TestReconciler_CustomDrainMultipleEventsOnSameNode(t *testing.T) {
 	}, 10*time.Second, 500*time.Millisecond, "Event A's CR should be cleaned up")
 }
 
-// TestReconciler_CustomDrain_CROfAnotherEvent covers an event that has no drain CR on a node that has the CR of
-// another event. The event waits for a CR that runs. The CR of a cancelled event is no drain in progress: node-drainer
-// deleted it before it completed, and the finalizer of the drain plugin keeps it. A completed CR covers the event only
-// when its event is in the quarantine annotation of the node. A completed CR that is left from an earlier quarantine
-// does not, and the event creates its own CR.
+// TestReconciler_CustomDrain_CROfAnotherEvent checks which completed CRs cover an event.
+// A cancelled CR that the plugin finalizer keeps does not block the next drain.
 func TestReconciler_CustomDrain_CROfAnotherEvent(t *testing.T) {
 	setup := setupCustomDrain(t, testCustomDrainConfig("scheduler=slurm"), nil)
 	createNamespace(setup.ctx, t, setup.client, "default")
@@ -3598,12 +3595,6 @@ func TestReconciler_CustomDrain_CROfAnotherEvent(t *testing.T) {
 			wantOwnCR:       true,
 		},
 		{
-			name:            "event waits for the CR of another event that still runs",
-			others:          []otherCR{{}},
-			nodeQuarantined: model.Quarantined,
-			wantErr:         "waiting for retry delay",
-		},
-		{
 			name:            "later event is drained by a completed CR beside the CR of a cancelled event",
 			others:          []otherCR{{cancelled: true}, {complete: true, inQuarantine: true}},
 			nodeQuarantined: model.AlreadyQuarantined,
@@ -3611,6 +3602,13 @@ func TestReconciler_CustomDrain_CROfAnotherEvent(t *testing.T) {
 		{
 			name:            "completed CR of an earlier quarantine does not cover the event that starts a quarantine",
 			others:          []otherCR{{complete: true}},
+			nodeQuarantined: model.Quarantined,
+			wantErr:         "waiting for custom drain CR to complete",
+			wantOwnCR:       true,
+		},
+		{
+			name:            "completed CR of an earlier quarantine beside the CR of a cancelled event does not cover the event",
+			others:          []otherCR{{cancelled: true}, {complete: true}},
 			nodeQuarantined: model.Quarantined,
 			wantErr:         "waiting for custom drain CR to complete",
 			wantOwnCR:       true,

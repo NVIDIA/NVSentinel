@@ -341,6 +341,10 @@ func (e *NodeDrainEvaluator) cancelStaleQuarantine(ctx context.Context, statusSt
 		"node", nodeName,
 		"nodeQuarantined", statusStr)
 
+	return staleQuarantineResult()
+}
+
+func staleQuarantineResult() *DrainActionResult {
 	return &DrainActionResult{Action: ActionCancel, Status: model.Cancelled, NodeDeleted: true}
 }
 
@@ -544,7 +548,7 @@ func (e *NodeDrainEvaluator) recordAndEvaluateNewDecision(ctx context.Context, d
 	}
 
 	action, err := e.evaluateCustomDrain(ctx, healthEvent, partialDrainEntity)
-	if err != nil || action == nil {
+	if err != nil || action == nil || action.Action == ActionCancel {
 		return action, err
 	}
 
@@ -1023,7 +1027,7 @@ func (e *NodeDrainEvaluator) evaluateOtherCustomDrains(ctx context.Context, node
 		}, nil
 	}
 
-	covered, err := e.quarantineHasDrainCR(ctx, nodeName, completedCRs)
+	covered, hasQuarantine, err := e.quarantineHasDrainCR(ctx, nodeName, completedCRs)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to check if a completed drain CR belongs to the quarantine of the node",
 			"node", nodeName,
@@ -1033,6 +1037,11 @@ func (e *NodeDrainEvaluator) evaluateOtherCustomDrains(ctx context.Context, node
 			Action:    ActionWait,
 			WaitDelay: customDrainPollInterval,
 		}, nil
+	}
+
+	// The cache can still show a quarantine that fault-quarantine has already released.
+	if !hasQuarantine {
+		return staleQuarantineResult(), nil
 	}
 
 	if !covered {
@@ -1050,22 +1059,28 @@ func (e *NodeDrainEvaluator) evaluateOtherCustomDrains(ctx context.Context, node
 	}, nil
 }
 
-// quarantineHasDrainCR reports whether one of crNames is the drain CR of an event of the node's quarantine. As in
-// isNodeAlreadyDrained, these are the events in the quarantineHealthEvent annotation (ADR-064, "Already drained").
+// quarantineHasDrainCR checks the live quarantine annotation before another event's completed CR
+// can mark this event AlreadyDrained. The informer can still show the previous quarantine.
+// The second result reports whether the node is still quarantined.
 func (e *NodeDrainEvaluator) quarantineHasDrainCR(ctx context.Context, nodeName string,
-	crNames []string) (bool, error) {
-	events, _, err := e.quarantineEvents(ctx, nodeName)
+	crNames []string) (bool, bool, error) {
+	node, err := e.liveNode(ctx, nodeName)
 	if err != nil {
-		return false, err
+		return false, false, err
+	}
+
+	events, hasQuarantine, err := e.quarantineEvents(ctx, node)
+	if err != nil || !hasQuarantine {
+		return false, hasQuarantine, err
 	}
 
 	for _, event := range events {
 		if slices.Contains(crNames, customdrain.GenerateCRName(nodeName, event.GetId())) {
-			return true, nil
+			return true, true, nil
 		}
 	}
 
-	return false, nil
+	return false, true, nil
 }
 
 // createCRResult is the result that creates the drain CR of the event.
@@ -1166,7 +1181,12 @@ skip draining for the current event 70bd4fc9ffa9f5eca91c340c and update its stat
 func (e *NodeDrainEvaluator) isNodeAlreadyDrained(ctx context.Context, currentEventId string,
 	currentPartialDrainEntity *protos.Entity, nodeName string,
 	healthEventStore datastore.HealthEventStore) (bool, bool, error) {
-	events, hasQuarantineAnnotation, err := e.quarantineEvents(ctx, nodeName)
+	node, err := e.informers.GetNode(nodeName)
+	if err != nil {
+		return false, false, fmt.Errorf("failed to get node %s: %w", nodeName, err)
+	}
+
+	events, hasQuarantineAnnotation, err := e.quarantineEvents(ctx, node)
 	if err != nil || !hasQuarantineAnnotation {
 		return false, hasQuarantineAnnotation, err
 	}
@@ -1191,24 +1211,19 @@ func (e *NodeDrainEvaluator) isNodeAlreadyDrained(ctx context.Context, currentEv
 // quarantineEvents returns the events in the quarantineHealthEvent annotation of the node that have an ID. The
 // second result is false when the node has no annotation.
 func (e *NodeDrainEvaluator) quarantineEvents(ctx context.Context,
-	nodeName string) ([]*protos.HealthEvent, bool, error) {
-	node, err := e.informers.GetNode(nodeName)
-	if err != nil {
-		return nil, false, fmt.Errorf("failed to get node %s: %w", nodeName, err)
-	}
-
+	node *v1.Node) ([]*protos.HealthEvent, bool, error) {
 	quarantineHealthEventAnnotationStr, ok := node.Annotations[common.QuarantineHealthEventAnnotationKey]
 	if !ok {
-		slog.InfoContext(ctx, "No quarantine annotation found for node", "node", nodeName)
+		slog.InfoContext(ctx, "No quarantine annotation found for node", "node", node.Name)
 
 		return nil, false, nil
 	}
 
 	var healthEventsMap annotation.HealthEventsAnnotationMap
 
-	err = healthEventsMap.UnmarshalJSON([]byte(quarantineHealthEventAnnotationStr))
+	err := healthEventsMap.UnmarshalJSON([]byte(quarantineHealthEventAnnotationStr))
 	if err != nil {
-		return nil, true, fmt.Errorf("failed to unmarshal quarantine annotation for node %s: %w", nodeName, err)
+		return nil, true, fmt.Errorf("failed to unmarshal quarantine annotation for node %s: %w", node.Name, err)
 	}
 
 	slog.InfoContext(ctx, "HealthEvents which are part of quarantineHealthEvent annotation",
