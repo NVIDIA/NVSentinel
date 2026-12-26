@@ -14,6 +14,7 @@
 
 from gpu_health_monitor.dcgm_watcher import dcgm
 from gpu_health_monitor.metadata import MetadataReader
+from gpu_health_monitor.tests.test_dcgm_watcher.field_samples import field_samples
 from gpu_health_monitor.tests.nvlink_fixtures import (
     A100_PCIE_UNBRIDGED,
     H100_SXM_TRAINED,
@@ -94,8 +95,7 @@ class TestDCGMHealthChecks:
 
     @staticmethod
     def _thermal_read_result(margins):
-        timestamp = 1_000_000_000
-        return {gpu_id: dcgm.ThermalMarginSample(timestamp, 0, ord("i"), margin) for gpu_id, margin in margins.items()}
+        return field_samples(margins)
 
     @pytest.fixture
     def field_history_watcher(self):
@@ -152,7 +152,7 @@ class TestDCGMHealthChecks:
 
     @staticmethod
     def _brake_samples(mask_by_gpu: dict[int, int]) -> dict[int, dcgm.ThermalMarginSample]:
-        return {gpu: dcgm.ThermalMarginSample(1_000_000_000, 0, ord("i"), mask) for gpu, mask in mask_by_gpu.items()}
+        return field_samples(mask_by_gpu)
 
     def _get_pcie_incident(self, group_id, entity_id):
         incident = dcgm_structs.c_dcgmIncidentInfo_t()
