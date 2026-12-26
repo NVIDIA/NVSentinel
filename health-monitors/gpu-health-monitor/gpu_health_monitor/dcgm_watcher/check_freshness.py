@@ -39,7 +39,29 @@ REASON_DEPENDENCY_ERROR = "dependency_error"
 REASON_NO_GPUS = "no_gpus"
 REASON_MISSING_METADATA = "missing_metadata"
 REASON_INVALID_SAMPLE = "invalid_sample"
+REASON_STALE_SAMPLE = "stale_sample"
 REASON_INCOMPLETE = "incomplete"
+
+# When one attempt finds several problems, the first reason in this order is
+# reported, so the reason does not depend on the order of the GPUs.
+_REASON_PRIORITY = (
+    REASON_DEPENDENCY_ERROR,
+    REASON_NO_GPUS,
+    REASON_MISSING_METADATA,
+    REASON_INVALID_SAMPLE,
+    REASON_STALE_SAMPLE,
+    REASON_INCOMPLETE,
+)
+
+
+def worse_reason(current: str | None, candidate: str) -> str:
+    """Return the reason to report for an attempt that found both reasons.
+
+    ``current`` is None while the attempt has found no problem yet.
+    """
+    if current is None:
+        return candidate
+    return min(current, candidate, key=_REASON_PRIORITY.index)
 
 
 class CheckFreshness:
@@ -63,10 +85,6 @@ class CheckFreshness:
             metrics.check_last_completed.labels(check).set(now)
             metrics.check_last_success.labels(check).set(0)
 
-    @property
-    def enabled_checks(self) -> frozenset[str]:
-        return self._enabled
-
     def record(self, check: str, failure_reason: str | None) -> None:
         """Record one attempt of ``check``; ``failure_reason`` is None on success."""
         if check not in self._enabled:
@@ -80,5 +98,5 @@ class CheckFreshness:
 
     def record_all_failed(self, failure_reason: str) -> None:
         """Record a failed attempt of every enabled check, for example when DCGM is unreachable."""
-        for check in sorted(self._enabled):
+        for check in self._enabled:
             self.record(check, failure_reason)

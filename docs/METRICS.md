@@ -517,7 +517,7 @@ The `check` label has one of these values:
 
 | Value | Check |
 |-------|-------|
-| `DcgmHealthWatch` | All native DCGM health watches. One DCGM health check covers all of them, so they share one series |
+| `DcgmHealthWatch` | All native DCGM health watches. One DCGM health check covers all of them, so they share one series. The check is `disabled` when `dcgmhealthcheck.HealthWatchesEnabled` is `false` |
 | `GpuThermalMarginWatch` | The thermal margin check |
 | `GpuPowerBrakeWatch` | The hardware power brake check |
 | `GpuUptimeLimitWatch` | The uptime limit check |
@@ -525,6 +525,10 @@ The `check` label has one of these values:
 The monitor creates the timestamp series only for an enabled check.
 
 An attempt is a success only when the monitor has usable inputs for every GPU that DCGM reports. A detected GPU fault is a success, because the check evaluated the data. A GPU that has not yet failed for the configured number of consecutive polls also has usable inputs. One GPU without usable data holds back the success of the check for the node.
+
+For `GpuThermalMarginWatch` and `GpuPowerBrakeWatch`, a usable input is a field sample that DCGM took after the previous sample of the same GPU. The sample must also be at most two poll intervals old. After a restart or a reconnect, DCGM can return a sample that it took before. That sample is not a usable input, so a GPU that stopped producing data does not look covered. The health evaluation of the GPU does not change.
+
+A success means that the check had data for every GPU. It does not mean that the GPUs are healthy. Use `dcgm_health_active_events` to find active GPU faults. The absence of active health events does not mean that the checks cover every GPU.
 
 The `reason` label of `gpu_health_monitor_check_failures_total` has one of these values:
 
@@ -534,11 +538,31 @@ The `reason` label of `gpu_health_monitor_check_failures_total` has one of these
 | `no_gpus` | DCGM reports no GPUs |
 | `missing_metadata` | A GPU has no slowdown threshold in the GPU metadata, or its vBIOS version is not known after the uptime limit |
 | `invalid_sample` | A GPU has no field sample, or its sample is blank or not valid |
+| `stale_sample` | A GPU has a field sample, but DCGM took it before the previous sample, or it is older than two poll intervals |
 | `incomplete` | The DCGM health check response reached the incident capacity, so it can omit incidents |
 
-To measure how long a check has had no completed attempt, use `time() - gpu_health_monitor_check_last_completed_timestamp_seconds`. To measure how long a check has had no success, use the success gauge in the same expression. If the completed gauge advances but the success gauge does not, the check runs but cannot evaluate every GPU. Use `gpu_health_monitor_check_failures_total` to find the reason.
+If one attempt finds more than one reason, the counter counts the attempt once, under the first reason in this table.
 
-These metrics describe the checks that run on the GPUs that DCGM reports. If DCGM does not report a GPU, the check of that GPU is not included. Compare `gpu_health_monitor_gpus_discovered` with `labeler_device_count_expected` to find GPUs that DCGM does not report.
+To measure how long a check has had no completed attempt, use `time() - gpu_health_monitor_check_last_completed_timestamp_seconds`. If the completed gauge advances but the success gauge does not, the check runs but cannot evaluate every GPU. Use `gpu_health_monitor_check_failures_total` to find the reason.
+
+Use the success gauge in two different ways:
+
+- If `gpu_health_monitor_check_last_success_timestamp_seconds` is `0`, the check has had no success since the monitor started. Allow a grace period after startup before you alert on this value.
+- If the value is more than `0`, use `time() - gpu_health_monitor_check_last_success_timestamp_seconds` to measure the age of the last success.
+
+Do not use `time() - gpu_health_monitor_check_last_success_timestamp_seconds` when the value is `0`, because the result is the time since the Unix epoch.
+
+These metrics describe the checks that run on the GPUs that DCGM reports. If DCGM does not report a GPU, the check of that GPU is not included, and the check can succeed. For example, on a node with eight GPUs:
+
+- If DCGM reports eight GPUs and seven GPUs have usable data, the check fails.
+- If DCGM reports seven GPUs and the seven GPUs have usable data, the check succeeds, but the node has a GPU that the checks do not cover.
+
+To find GPUs that DCGM does not report, compare `gpu_health_monitor_gpus_discovered` with the labeler device counts for the same node. Use the device class that counts GPUs:
+
+1. Compare `gpu_health_monitor_gpus_discovered` with `labeler_device_count_current` for the same `node`. A lower DCGM count means that DCGM does not report a GPU that labeler counts.
+2. Compare `labeler_device_count_current` for the node with `labeler_device_count_expected` for the hardware partition of the node. A lower current count means that the node has fewer GPUs than other nodes of its partition.
+
+`labeler_device_count_expected` is a baseline for a partition, not a count of the GPUs that the hardware has. If labeler learns the expected count, it is the highest count among the nodes of the partition, so it is also low when every node of the partition has lost a GPU. If a node has no partition, labeler reports no expected count for it. A missing baseline does not mean that DCGM reports every GPU.
 
 ---
 

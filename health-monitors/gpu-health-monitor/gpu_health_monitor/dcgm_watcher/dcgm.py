@@ -68,6 +68,11 @@ PROBE_WATCHDOG_INTERVAL_SECONDS = 1.0
 # Stay well below that limit so a retained prefix is never treated as latest.
 THERMAL_HISTORY_SAMPLE_LIMIT = 1024
 
+# DCGM samples each monitored field once per poll interval, so a current sample
+# is at most about one interval old when the monitor reads it. Coverage accepts
+# a sample up to this many poll intervals old.
+FIELD_SAMPLE_FRESHNESS_POLL_INTERVALS = 2
+
 # Error code of the uptime limit check. dcgmerrorsmapping.csv maps it to a reboot.
 UPTIME_LIMIT_ERROR_CODE = "GPU_UPTIME_LIMIT_EXCEEDED"
 # DCGM reports each incident of DCGM_FI_DEV_FABRIC_HEALTH_MASK as its own DCGM_FR_FIELD_VIOLATION on the NVLink
@@ -426,7 +431,10 @@ class DCGMWatcher:
         config: types.DCGMWatcherConfig,
         callbacks: list[types.CallbackInterface],
         metadata_reader: MetadataReader | None = None,
+        clock: Callable[[], float] = time.time,
     ) -> None:
+        # Wall clock in seconds, for the check freshness timestamps and the age of field samples.
+        self._clock = clock
         self._addr = config.addr
         self._addrs = types.split_dcgm_addrs(config.addr)
         if not self._addrs:
@@ -444,9 +452,11 @@ class DCGMWatcher:
                 "Suppressing DCGM health check incidents for error codes at one severity: "
                 f"{sorted(f'{code}:{severity.name}' for code, severity in self._suppressed_error_code_severities)}"
             )
-        thermal_margin_supported = "gputemplimitmonitoringenabled" in DCGM_FIELDS_MONITORING
-        self._thermal_margin_enabled = config.thermal_margin_enabled and thermal_margin_supported
-        if config.thermal_margin_enabled and not thermal_margin_supported:
+        thermal_margin_state = _field_monitor_state(
+            config.thermal_margin_enabled, "gputemplimitmonitoringenabled" in DCGM_FIELDS_MONITORING
+        )
+        self._thermal_margin_enabled = thermal_margin_state == check_freshness.STATE_ENABLED
+        if thermal_margin_state == check_freshness.STATE_UNSUPPORTED:
             log.warning(
                 "GpuThermalMarginWatch requested but the thermal margin field (153) is unavailable; "
                 "disabling the optional monitor"
@@ -461,9 +471,11 @@ class DCGMWatcher:
                 "GpuThermalMarginWatch enabled: %d consecutive poll(s) to fail",
                 self._thermal_margin_min_consecutive_polls,
             )
-        power_brake_supported = "gpupowerbrakemonitoringenabled" in DCGM_FIELDS_MONITORING
-        self._power_brake_enabled = config.power_brake_enabled and power_brake_supported
-        if config.power_brake_enabled and not power_brake_supported:
+        power_brake_state = _field_monitor_state(
+            config.power_brake_enabled, "gpupowerbrakemonitoringenabled" in DCGM_FIELDS_MONITORING
+        )
+        self._power_brake_enabled = power_brake_state == check_freshness.STATE_ENABLED
+        if power_brake_state == check_freshness.STATE_UNSUPPORTED:
             log.warning(
                 "GpuPowerBrakeWatch requested but neither DCGM_FI_DEV_CLOCKS_EVENT_REASONS nor "
                 "DCGM_FI_DEV_CLOCK_THROTTLE_REASONS is available; disabling the optional monitor"
@@ -537,6 +549,19 @@ class DCGMWatcher:
         self._field_group = None
         self._thermal_since_timestamp = 0
         self._power_brake_since_timestamp = 0
+        # Coverage uses only samples that DCGM took after the previous read of the
+        # same field. A (re)connect resets the read cursors above to 0, and DCGM
+        # then returns the sample that it retained, which can be old. So for each
+        # GPU, keep the timestamp of the newest sample already seen, across
+        # reconnects, and reject a sample that is not newer. A sample older than
+        # the freshness window is rejected too, for example at startup.
+        self._thermal_query_cutoff = 0
+        self._power_brake_query_cutoff = 0
+        self._thermal_coverage_boundary: dict[int, int] = {}
+        self._power_brake_coverage_boundary: dict[int, int] = {}
+        self._field_sample_max_age_usec = int(
+            FIELD_SAMPLE_FRESHNESS_POLL_INTERVALS * config.poll_interval_seconds * 1_000_000
+        )
         self._dcgm_mode = config.dcgm_mode
         self._health_watches_enabled = config.health_watches_enabled
 
@@ -552,16 +577,13 @@ class DCGMWatcher:
                 check_freshness.DCGM_HEALTH_WATCH: (
                     check_freshness.STATE_ENABLED if self._health_watches_enabled else check_freshness.STATE_DISABLED
                 ),
-                check_freshness.GPU_THERMAL_MARGIN_WATCH: _field_monitor_state(
-                    config.thermal_margin_enabled, thermal_margin_supported
-                ),
-                check_freshness.GPU_POWER_BRAKE_WATCH: _field_monitor_state(
-                    config.power_brake_enabled, power_brake_supported
-                ),
+                check_freshness.GPU_THERMAL_MARGIN_WATCH: thermal_margin_state,
+                check_freshness.GPU_POWER_BRAKE_WATCH: power_brake_state,
                 check_freshness.GPU_UPTIME_LIMIT_WATCH: (
                     check_freshness.STATE_ENABLED if self._uptime_limit_enabled else check_freshness.STATE_DISABLED
                 ),
-            }
+            },
+            clock=self._clock,
         )
 
         self._error_codes = self._get_available_error_codes()
@@ -889,7 +911,12 @@ class DCGMWatcher:
         return delivered
 
     def _report_connectivity_failed(self) -> bool:
-        """Deliver connectivity failure before entering potentially hung cleanup."""
+        """Deliver connectivity failure before entering potentially hung cleanup.
+
+        Every enabled check records a failed attempt first, so a slow callback
+        does not delay the recorded completion time.
+        """
+        self._check_freshness.record_all_failed(check_freshness.REASON_DEPENDENCY_ERROR)
         delivered = self._invoke_callback_funcs_sync(types.CallbackInterface.dcgm_connectivity_failed.__name__, [])
         if not delivered:
             log.warning("Failed to publish DCGM connectivity failure before cleanup; will retry on next cycle")
@@ -1315,6 +1342,7 @@ class DCGMWatcher:
         samples, next_timestamp = self._read_field_samples(
             dcgm_handle, dcgm_group, field_id, self._thermal_since_timestamp
         )
+        self._thermal_query_cutoff = self._thermal_since_timestamp
         self._thermal_since_timestamp = next_timestamp
         return samples
 
@@ -1325,8 +1353,30 @@ class DCGMWatcher:
         samples, next_timestamp = self._read_field_samples(
             dcgm_handle, dcgm_group, field_id, self._power_brake_since_timestamp
         )
+        self._power_brake_query_cutoff = self._power_brake_since_timestamp
         self._power_brake_since_timestamp = next_timestamp
         return samples
+
+    def _is_fresh_for_coverage(
+        self, boundary: dict[int, int], query_cutoff: int, gpu_id: int, sample: ThermalMarginSample
+    ) -> bool:
+        """Return whether a usable sample can count toward coverage of its GPU.
+
+        The sample must be at or after the cutoff of the DCGM query, newer than
+        the newest sample already seen for the GPU, and at most the freshness
+        window old. ``boundary`` keeps the newest sample timestamp per GPU, and
+        this call advances it. The health evaluation of the sample does not
+        depend on the result.
+        """
+        previous = boundary.get(gpu_id)
+        if previous is None or sample.timestamp > previous:
+            boundary[gpu_id] = sample.timestamp
+        now_usec = int(self._clock() * 1_000_000)
+        return (
+            sample.timestamp >= query_cutoff
+            and (previous is None or sample.timestamp > previous)
+            and now_usec - sample.timestamp <= self._field_sample_max_age_usec
+        )
 
     def _evaluate_gpu_thermal_margin(
         self,
@@ -1388,7 +1438,9 @@ class DCGMWatcher:
                     gpu_id,
                 )
                 metrics.gpu_temp_limit_slowdown_threshold_missing.inc()
-                coverage_failure = coverage_failure or check_freshness.REASON_MISSING_METADATA
+                coverage_failure = check_freshness.worse_reason(
+                    coverage_failure, check_freshness.REASON_MISSING_METADATA
+                )
                 continue
 
             sample = samples.get(gpu_id)
@@ -1407,8 +1459,12 @@ class DCGMWatcher:
                 log.warning("GPU %s field 153 unavailable (%s, sample=%s); skipping evaluation", gpu_id, reason, sample)
                 if reason in ("no_sample", "blank"):
                     metrics.gpu_temp_limit_margin_blank.inc()
-                coverage_failure = coverage_failure or check_freshness.REASON_INVALID_SAMPLE
+                coverage_failure = check_freshness.worse_reason(coverage_failure, check_freshness.REASON_INVALID_SAMPLE)
                 continue
+            if not self._is_fresh_for_coverage(
+                self._thermal_coverage_boundary, self._thermal_query_cutoff, gpu_id, sample
+            ):
+                coverage_failure = check_freshness.worse_reason(coverage_failure, check_freshness.REASON_STALE_SAMPLE)
 
             margin_c = sample.value
 
@@ -1524,8 +1580,12 @@ class DCGMWatcher:
                 )
                 if reason in ("no_sample", "blank"):
                     metrics.gpu_power_brake_reasons_blank.inc()
-                coverage_failure = coverage_failure or check_freshness.REASON_INVALID_SAMPLE
+                coverage_failure = check_freshness.worse_reason(coverage_failure, check_freshness.REASON_INVALID_SAMPLE)
                 continue
+            if not self._is_fresh_for_coverage(
+                self._power_brake_coverage_boundary, self._power_brake_query_cutoff, gpu_id, sample
+            ):
+                coverage_failure = check_freshness.worse_reason(coverage_failure, check_freshness.REASON_STALE_SAMPLE)
 
             reasons_mask = sample.value
 
@@ -1898,7 +1958,6 @@ class DCGMWatcher:
                                 dcgm_handle = self._get_dcgm_handle()
                             if dcgm_handle is None:
                                 self._report_connectivity_failed()
-                                self._check_freshness.record_all_failed(check_freshness.REASON_DEPENDENCY_ERROR)
                                 self._cleanup_dcgm_resources(dcgm_group, dcgm_handle)
                                 continue
                             with self._probe("dcgm_initialize_monitoring"):
@@ -1909,7 +1968,6 @@ class DCGMWatcher:
                             log.error(f"Error getting DCGM handle: {e}")
                             metrics.dcgm_api_failures.labels("dcgm_initialize_monitoring").inc()
                             self._report_connectivity_failed()
-                            self._check_freshness.record_all_failed(check_freshness.REASON_DEPENDENCY_ERROR)
                             self._cleanup_dcgm_resources(dcgm_group, dcgm_handle)
                             dcgm_handle = None
                             dcgm_group = None
@@ -1926,7 +1984,6 @@ class DCGMWatcher:
                             # DCGM as well, so an unresponsive driver would block
                             # here and the event would never be sent.
                             self._report_connectivity_failed()
-                            self._check_freshness.record_all_failed(check_freshness.REASON_DEPENDENCY_ERROR)
                             self._cleanup_dcgm_resources(dcgm_group, dcgm_handle)
                             dcgm_handle = None
                             dcgm_group = None

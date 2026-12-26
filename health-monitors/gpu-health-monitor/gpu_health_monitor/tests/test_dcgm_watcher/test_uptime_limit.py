@@ -14,7 +14,6 @@
 
 """Tests for GpuUptimeLimitWatch, the opt-in reboot before a known uptime-limited defect."""
 
-from collections.abc import Iterator
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -55,14 +54,6 @@ def _make_watcher(
         ),
         callbacks=[],
     )
-
-
-@pytest.fixture
-def watchers() -> Iterator[list[dcgm.DCGMWatcher]]:
-    created: list[dcgm.DCGMWatcher] = []
-    yield created
-    for watcher in created:
-        watcher._callback_thread_pool.shutdown()
 
 
 @pytest.fixture
