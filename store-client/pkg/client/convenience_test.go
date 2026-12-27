@@ -143,6 +143,33 @@ func TestRetryableUpdateWithResult_RetriesThenSucceeds(t *testing.T) {
 	}
 }
 
+func TestRetryableUpdateWithResult_CancelledBeforeNextAttempt(t *testing.T) {
+	// Zero retryDelay makes <-timer.C and <-ctx.Done() both ready in select;
+	// a ctx.Err() check before the next attempt ensures no extra call is made.
+	for range 50 {
+		ctx, cancel := context.WithCancel(context.Background())
+
+		calls := 0
+		db := &stubDatabaseClient{
+			updateFunc: func(_ context.Context, _, _ any) (*UpdateResult, error) {
+				calls++
+				cancel()
+
+				return nil, errors.New("transient error")
+			},
+		}
+
+		_, _, err := RetryableUpdateWithResult(ctx, db, map[string]any{}, map[string]any{}, 3, 0)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got: %v", err)
+		}
+
+		if calls != 1 {
+			t.Fatalf("expected 1 attempt, got %d", calls)
+		}
+	}
+}
+
 func TestRetryableDocumentUpsertWithResult_ContextCancelledDuringBackoff(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -200,5 +227,32 @@ func TestRetryableDocumentUpsertWithResult_RetriesThenSucceeds(t *testing.T) {
 
 	if calls != 2 {
 		t.Fatalf("expected 2 attempts, got %d", calls)
+	}
+}
+
+func TestRetryableDocumentUpsertWithResult_CancelledBeforeNextAttempt(t *testing.T) {
+	// Zero retryDelay makes <-timer.C and <-ctx.Done() both ready in select;
+	// a ctx.Err() check before the next attempt ensures no extra call is made.
+	for range 50 {
+		ctx, cancel := context.WithCancel(context.Background())
+
+		calls := 0
+		db := &stubDatabaseClient{
+			upsertFunc: func(_ context.Context, _, _ any) (*UpdateResult, error) {
+				calls++
+				cancel()
+
+				return nil, errors.New("transient error")
+			},
+		}
+
+		_, _, err := RetryableDocumentUpsertWithResult(ctx, db, map[string]any{}, map[string]any{}, 3, 0)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got: %v", err)
+		}
+
+		if calls != 1 {
+			t.Fatalf("expected 1 attempt, got %d", calls)
+		}
 	}
 }
