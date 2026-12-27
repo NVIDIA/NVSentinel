@@ -553,8 +553,9 @@ class DCGMWatcher:
         # same field. A (re)connect resets the read cursors above to 0, and DCGM
         # then returns the sample that it retained, which can be old. So for each
         # GPU, keep the timestamp of the newest sample already seen, across
-        # reconnects, and reject a sample that is not newer. A sample older than
-        # the freshness window is rejected too, for example at startup.
+        # reconnects, and reject a sample that is not newer. A sample outside the
+        # freshness window of the current time is rejected too, for example old
+        # history at startup or a sample dated ahead of the clock.
         self._thermal_query_cutoff = 0
         self._power_brake_query_cutoff = 0
         self._thermal_coverage_boundary: dict[int, int] = {}
@@ -1357,26 +1358,33 @@ class DCGMWatcher:
         self._power_brake_since_timestamp = next_timestamp
         return samples
 
-    def _is_fresh_for_coverage(
-        self, boundary: dict[int, int], query_cutoff: int, gpu_id: int, sample: ThermalMarginSample
-    ) -> bool:
-        """Return whether a usable sample can count toward coverage of its GPU.
+    def _fresh_coverage_gpus(
+        self, boundary: dict[int, int], query_cutoff: int, samples: dict[int, ThermalMarginSample]
+    ) -> set[int]:
+        """Return the GPUs whose sample can count toward coverage.
 
-        The sample must be at or after the cutoff of the DCGM query, newer than
-        the newest sample already seen for the GPU, and at most the freshness
-        window old. ``boundary`` keeps the newest sample timestamp per GPU, and
-        this call advances it. The health evaluation of the sample does not
-        depend on the result.
+        A sample counts if it is at or after the cutoff of the DCGM query, newer
+        than the newest sample already seen for its GPU, and within the freshness
+        window of the current time, in either direction. ``boundary`` keeps the
+        newest sample timestamp per GPU. Every returned sample in the window
+        advances it, also a sample that the evaluator cannot use, so that DCGM
+        cannot return that sample again as a new one after a reconnect. A sample
+        outside the window does not move the boundary, so a sample dated far
+        ahead of the clock does not block later samples. The health evaluation
+        of the samples does not depend on the result.
         """
-        previous = boundary.get(gpu_id)
-        if previous is None or sample.timestamp > previous:
-            boundary[gpu_id] = sample.timestamp
         now_usec = int(self._clock() * 1_000_000)
-        return (
-            sample.timestamp >= query_cutoff
-            and (previous is None or sample.timestamp > previous)
-            and now_usec - sample.timestamp <= self._field_sample_max_age_usec
-        )
+        fresh: set[int] = set()
+        for gpu_id, sample in samples.items():
+            if abs(now_usec - sample.timestamp) > self._field_sample_max_age_usec:
+                continue
+            previous = boundary.get(gpu_id)
+            if previous is not None and sample.timestamp <= previous:
+                continue
+            boundary[gpu_id] = sample.timestamp
+            if sample.timestamp >= query_cutoff:
+                fresh.add(gpu_id)
+        return fresh
 
     def _evaluate_gpu_thermal_margin(
         self,
@@ -1427,6 +1435,7 @@ class DCGMWatcher:
             )
             return None
 
+        fresh_gpus = self._fresh_coverage_gpus(self._thermal_coverage_boundary, self._thermal_query_cutoff, samples)
         # Coverage is decided before the streak checks: a GPU still counting
         # toward the threshold had usable inputs even though it is not evaluated.
         coverage_failure = None if gpu_ids else check_freshness.REASON_NO_GPUS
@@ -1461,9 +1470,7 @@ class DCGMWatcher:
                     metrics.gpu_temp_limit_margin_blank.inc()
                 coverage_failure = check_freshness.worse_reason(coverage_failure, check_freshness.REASON_INVALID_SAMPLE)
                 continue
-            if not self._is_fresh_for_coverage(
-                self._thermal_coverage_boundary, self._thermal_query_cutoff, gpu_id, sample
-            ):
+            if gpu_id not in fresh_gpus:
                 coverage_failure = check_freshness.worse_reason(coverage_failure, check_freshness.REASON_STALE_SAMPLE)
 
             margin_c = sample.value
@@ -1557,6 +1564,9 @@ class DCGMWatcher:
             self._check_freshness.record(check_freshness.GPU_POWER_BRAKE_WATCH, check_freshness.REASON_DEPENDENCY_ERROR)
             return None
 
+        fresh_gpus = self._fresh_coverage_gpus(
+            self._power_brake_coverage_boundary, self._power_brake_query_cutoff, samples
+        )
         # Coverage is decided before the streak checks, as for the thermal margin.
         coverage_failure = None if gpu_ids else check_freshness.REASON_NO_GPUS
         for gpu_id in gpu_ids:
@@ -1582,9 +1592,7 @@ class DCGMWatcher:
                     metrics.gpu_power_brake_reasons_blank.inc()
                 coverage_failure = check_freshness.worse_reason(coverage_failure, check_freshness.REASON_INVALID_SAMPLE)
                 continue
-            if not self._is_fresh_for_coverage(
-                self._power_brake_coverage_boundary, self._power_brake_query_cutoff, gpu_id, sample
-            ):
+            if gpu_id not in fresh_gpus:
                 coverage_failure = check_freshness.worse_reason(coverage_failure, check_freshness.REASON_STALE_SAMPLE)
 
             reasons_mask = sample.value
@@ -1794,7 +1802,6 @@ class DCGMWatcher:
                 log.info("DCGM passive health watches disabled; skipping group health watch registration")
 
             gpu_ids = dcgm_group.GetGpuIds()
-            metrics.gpus_discovered.set(len(gpu_ids))
             gpu_serials, self._gpu_vbios = self._get_gpu_identifiers(dcgm_handle)
             log.info(f"dcgm gpu_id are {gpu_ids}")
             self._gpu_vbios_retry_at = time.monotonic() + GPU_VERSIONS_RETRY_SECONDS
@@ -1859,6 +1866,9 @@ class DCGMWatcher:
                     except Exception as e:
                         log.warning("Cannot update the DCGM fields now; GPU identities follow on a later poll: %s", e)
 
+            # Publish the count only when the setup succeeded, so a setup that is
+            # rolled back keeps the count of the last usable connection.
+            metrics.gpus_discovered.set(len(gpu_ids))
             return dcgm_group, gpu_ids, switch_ids, gpu_serials
         except Exception as e:
             log.warning(f"DCGM monitoring initialization failed, rolling back group: {e}")

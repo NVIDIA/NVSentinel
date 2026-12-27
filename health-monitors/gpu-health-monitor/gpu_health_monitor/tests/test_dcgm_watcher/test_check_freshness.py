@@ -163,6 +163,13 @@ class TestCheckFreshness:
         assert _last_success("TestRecord") == NOW + 20
         assert _failures("TestRecord", "invalid_sample") == 1
 
+        # A failure after a success keeps the time of that success.
+        clock.now = NOW + 30
+        tracker.record("TestRecord", check_freshness.REASON_INVALID_SAMPLE)
+        assert _last_completed("TestRecord") == NOW + 30
+        assert _last_success("TestRecord") == NOW + 20
+        assert _failures("TestRecord", "invalid_sample") == 2
+
     def test_record_all_failed_covers_every_enabled_check_and_skips_disabled_ones(self) -> None:
         clock = FakeClock()
         tracker = check_freshness.CheckFreshness(
@@ -257,6 +264,25 @@ class TestWatcherStartup:
 
         assert _sample("gpu_health_monitor_gpus_discovered", {}) == 3
         dcgm_group.health.Set.assert_called_once_with(dcgm_structs.DCGM_HEALTH_WATCH_ALL & ~0x2000 & ~0x1000)
+
+    def test_failed_setup_keeps_the_gpu_count_of_the_last_successful_connection(
+        self, watchers: list[dcgm.DCGMWatcher], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        watcher = _watcher(watchers, thermal_margin_enabled=True)
+        _reconnect(watcher, monkeypatch, [0, 1, 2])
+        assert _sample("gpu_health_monitor_gpus_discovered", {}) == 3
+
+        # The next connection discovers two GPUs, but the field watch setup fails.
+        dcgm_group = MagicMock()
+        dcgm_group.GetGpuIds.return_value = [0, 1]
+        dcgm_group.samples.WatchFields.side_effect = RuntimeError("WatchFields failed")
+        watcher._create_dcgm_group_with_all_entities = MagicMock(return_value=(dcgm_group, []))
+
+        with pytest.raises(RuntimeError):
+            watcher._initialize_dcgm_monitoring(MagicMock())
+
+        dcgm_group.Delete.assert_called_once()
+        assert _sample("gpu_health_monitor_gpus_discovered", {}) == 3
 
 
 class TestDcgmHealthWatch:
@@ -456,6 +482,57 @@ class TestStaleFieldSamples:
         assert _last_success(THERMAL) == NOW + 10
         assert _failures(THERMAL, "stale_sample") == before + 1
         assert result is not None and result.evaluated_gpu_ids == {0}
+
+    def test_replay_of_a_sample_first_seen_without_a_threshold_is_not_coverage(
+        self, watchers: list[dcgm.DCGMWatcher], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        watcher, clock = self._watcher(watchers)
+        cache = _install_field_cache(monkeypatch, self.MONITOR)
+        threshold: dict[int, int | None] = {0: None}
+        watcher._metadata_reader.get_slowdown_tlimit_c.side_effect = threshold.get
+        clock.now = NOW + 10
+        cache.samples[0] = (_usec(NOW + 9), 20)
+        before_metadata = _failures(THERMAL, "missing_metadata")
+        self._poll(watcher, [0])
+        assert _failures(THERMAL, "missing_metadata") == before_metadata + 1
+
+        # The threshold is known now, but after a reconnect DCGM returns the same
+        # retained sample. It is not new, so it does not count.
+        threshold[0] = THRESHOLD_C
+        _reconnect(watcher, monkeypatch, [0])
+        clock.now = NOW + 20
+        before_stale = _failures(THERMAL, "stale_sample")
+
+        result = self._poll(watcher, [0])
+
+        assert _last_success(THERMAL) == 0
+        assert _failures(THERMAL, "stale_sample") == before_stale + 1
+        assert result is not None and result.evaluated_gpu_ids == {0}
+
+    def test_sample_dated_ahead_of_the_clock_is_not_coverage_and_does_not_block_later_samples(
+        self, watchers: list[dcgm.DCGMWatcher], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        watcher, clock = self._watcher(watchers)
+        cache = _install_field_cache(monkeypatch, self.MONITOR)
+        window = dcgm.FIELD_SAMPLE_FRESHNESS_POLL_INTERVALS * POLL_INTERVAL_SECONDS
+        clock.now = NOW + 10
+        cache.samples[0] = (_usec(clock.now + window + 1), 20)
+        before = _failures(THERMAL, "stale_sample")
+
+        result = self._poll(watcher, [0])
+
+        assert _last_success(THERMAL) == 0
+        assert _failures(THERMAL, "stale_sample") == before + 1
+        assert result is not None and result.evaluated_gpu_ids == {0}
+
+        # The next sample has a correct time. The future sample did not move the
+        # boundary, so this sample counts.
+        _reconnect(watcher, monkeypatch, [0])
+        clock.now = NOW + 20
+        cache.samples[0] = (_usec(NOW + 19), 20)
+        self._poll(watcher, [0])
+
+        assert _last_success(THERMAL) == NOW + 20
 
     def test_new_sample_after_reconnect_is_coverage(
         self, watchers: list[dcgm.DCGMWatcher], monkeypatch: pytest.MonkeyPatch

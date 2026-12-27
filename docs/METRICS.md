@@ -526,7 +526,7 @@ The monitor creates the timestamp series only for an enabled check.
 
 An attempt is a success only when the monitor has usable inputs for every GPU that DCGM reports. A detected GPU fault is a success, because the check evaluated the data. A GPU that has not yet failed for the configured number of consecutive polls also has usable inputs. One GPU without usable data holds back the success of the check for the node.
 
-For `GpuThermalMarginWatch` and `GpuPowerBrakeWatch`, a usable input is a field sample that DCGM took after the previous sample of the same GPU. The sample must also be at most two poll intervals old. After a restart or a reconnect, DCGM can return a sample that it took before. That sample is not a usable input, so a GPU that stopped producing data does not look covered. The health evaluation of the GPU does not change.
+For `GpuThermalMarginWatch` and `GpuPowerBrakeWatch`, a usable input is a field sample that DCGM took after the previous sample of the same GPU. The sample time must also be within two poll intervals of the monitor clock, before or after it. After a restart or a reconnect, DCGM can return a sample that it took before. That sample is not a usable input, so a GPU that stopped producing data does not look covered. The health evaluation of the GPU does not change.
 
 A success means that the check had data for every GPU. It does not mean that the GPUs are healthy. Use `dcgm_health_active_events` to find active GPU faults. The absence of active health events does not mean that the checks cover every GPU.
 
@@ -538,7 +538,7 @@ The `reason` label of `gpu_health_monitor_check_failures_total` has one of these
 | `no_gpus` | DCGM reports no GPUs |
 | `missing_metadata` | A GPU has no slowdown threshold in the GPU metadata, or its vBIOS version is not known after the uptime limit |
 | `invalid_sample` | A GPU has no field sample, or its sample is blank or not valid |
-| `stale_sample` | A GPU has a field sample, but DCGM took it before the previous sample, or it is older than two poll intervals |
+| `stale_sample` | A GPU has a field sample, but DCGM did not take it after the previous sample, or its time is not within two poll intervals of the monitor clock |
 | `incomplete` | The DCGM health check response reached the incident capacity, so it can omit incidents |
 
 If one attempt finds more than one reason, the counter counts the attempt once, under the first reason in this table.
