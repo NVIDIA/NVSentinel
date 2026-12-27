@@ -442,6 +442,50 @@ func TestMultipleAffectedEntities(t *testing.T) {
 	assert.Equal(t, 3, len(affectedNodes), "Should have affected 3 distinct nodes")
 }
 
+// TestPaginatedResponses tests that events and affected entities beyond the
+// first page of the AWS Health API responses are read.
+func TestPaginatedResponses(t *testing.T) {
+	mockAWSClient := new(MockAWSHealthClient)
+	client := &AWSClient{awsClient: mockAWSClient}
+
+	onFirstPage := func(token *string) bool { return token == nil }
+	onSecondPage := func(token *string) bool { return aws.ToString(token) == "page-2" }
+
+	for _, page := range []struct {
+		matches   func(*string) bool
+		arn       string
+		nextToken *string
+	}{
+		{matches: onFirstPage, arn: "arn-1", nextToken: aws.String("page-2")},
+		{matches: onSecondPage, arn: "arn-2"},
+	} {
+		mockAWSClient.On("DescribeEvents", mock.Anything,
+			mock.MatchedBy(func(in *health.DescribeEventsInput) bool { return page.matches(in.NextToken) })).
+			Return(&health.DescribeEventsOutput{
+				Events:    []types.Event{{Arn: aws.String(page.arn)}},
+				NextToken: page.nextToken,
+			}, nil).Once()
+		mockAWSClient.On("DescribeAffectedEntities", mock.Anything,
+			mock.MatchedBy(func(in *health.DescribeAffectedEntitiesInput) bool { return page.matches(in.NextToken) })).
+			Return(&health.DescribeAffectedEntitiesOutput{
+				Entities:  []types.AffectedEntity{{EntityArn: aws.String(page.arn)}},
+				NextToken: page.nextToken,
+			}, nil).Once()
+	}
+
+	events, err := client.pollEventsAPI(context.Background(), pollStartTime)
+	require.NoError(t, err)
+	require.Len(t, events, 2)
+	assert.Equal(t, "arn-1", aws.ToString(events[0].Arn))
+	assert.Equal(t, "arn-2", aws.ToString(events[1].Arn))
+
+	entities, err := client.getAffectedEntities(context.Background(), "event-arn")
+	require.NoError(t, err)
+	require.Len(t, entities, 2)
+	assert.Equal(t, "arn-1", aws.ToString(entities[0].EntityArn))
+	assert.Equal(t, "arn-2", aws.ToString(entities[1].EntityArn))
+}
+
 // TestCompletedEvent tests that completed maintenance events generate recovery health events
 func TestCompletedEvent(t *testing.T) {
 	client, mockAWSClient, _ := createTestClient(t)

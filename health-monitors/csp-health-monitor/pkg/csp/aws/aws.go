@@ -605,30 +605,38 @@ func (c *AWSClient) getAffectedEntities(
 ) ([]types.AffectedEntity, error) {
 	slog.Debug("Fetching affected entities for event", "eventArn", eventARN)
 
-	start := time.Now()
-	detailedEvents, err := c.awsClient.DescribeAffectedEntities(ctx, &health.DescribeAffectedEntitiesInput{
+	paginator := health.NewDescribeAffectedEntitiesPaginator(c.awsClient, &health.DescribeAffectedEntitiesInput{
 		Filter: &types.EntityFilter{
 			EventArns: []string{eventARN},
 		},
 	})
 
-	metrics.CSPAPIDuration.WithLabelValues(string(model.CSPAWS), "describe_affected_entities").
-		Observe(time.Since(start).Seconds())
+	var entities []types.AffectedEntity
 
-	if err != nil {
-		metrics.CSPAPIErrors.WithLabelValues(string(model.CSPAWS), "DescribeAffectedEntities").Inc()
-		return nil, fmt.Errorf("error describing affected entities: %w", err)
+	for paginator.HasMorePages() {
+		start := time.Now()
+		page, err := paginator.NextPage(ctx)
+
+		metrics.CSPAPIDuration.WithLabelValues(string(model.CSPAWS), "describe_affected_entities").
+			Observe(time.Since(start).Seconds())
+
+		if err != nil {
+			metrics.CSPAPIErrors.WithLabelValues(string(model.CSPAWS), "DescribeAffectedEntities").Inc()
+			return nil, fmt.Errorf("error describing affected entities: %w", err)
+		}
+
+		entities = append(entities, page.Entities...)
 	}
 
-	if len(detailedEvents.Entities) == 0 {
+	if len(entities) == 0 {
 		slog.Debug("No affected entities found for event", "eventARN", eventARN)
 	}
 
 	slog.Debug("Found affected entities for event",
-		"count", len(detailedEvents.Entities),
+		"count", len(entities),
 		"eventARN", eventARN)
 
-	return detailedEvents.Entities, nil
+	return entities, nil
 }
 
 func (c *AWSClient) processActiveEvent(
@@ -762,19 +770,27 @@ func (c *AWSClient) pollEventsAPI(ctx context.Context, startTime time.Time) ([]t
 		},
 	}
 
-	events, err := c.awsClient.DescribeEvents(ctx, &health.DescribeEventsInput{
+	paginator := health.NewDescribeEventsPaginator(c.awsClient, &health.DescribeEventsInput{
 		Filter: filter,
 	})
-	if err != nil {
-		metrics.CSPAPIErrors.WithLabelValues(string(model.CSPAWS), "DescribeEvents_api_error").Inc()
 
-		slog.Error("Error while fetching maintenance events", "error", err)
+	var events []types.Event
 
-		return nil, fmt.Errorf("error while fetching maintenance events: %w", err)
+	for paginator.HasMorePages() {
+		page, err := paginator.NextPage(ctx)
+		if err != nil {
+			metrics.CSPAPIErrors.WithLabelValues(string(model.CSPAWS), "DescribeEvents_api_error").Inc()
+
+			slog.Error("Error while fetching maintenance events", "error", err)
+
+			return nil, fmt.Errorf("error while fetching maintenance events: %w", err)
+		}
+
+		events = append(events, page.Events...)
 	}
 
-	if len(events.Events) > 0 {
-		slog.Debug("Found scheduled maintenance events", "count", len(events.Events))
+	if len(events) > 0 {
+		slog.Debug("Found scheduled maintenance events", "count", len(events))
 	} else {
 		slog.Debug("No scheduled maintenance events found")
 	}
@@ -782,7 +798,7 @@ func (c *AWSClient) pollEventsAPI(ctx context.Context, startTime time.Time) ([]t
 	metrics.CSPAPIDuration.WithLabelValues(string(model.CSPAWS), "describe_events").
 		Observe(time.Since(pollStart).Seconds())
 
-	return events.Events, nil
+	return events, nil
 }
 
 func (c *AWSClient) checkStatusOfKnownEvents(ctx context.Context, activeEvent model.MaintenanceEvent) (
