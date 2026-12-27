@@ -377,6 +377,12 @@ type FaultRemediationStatus struct {
 	// +optional
 	// +kubebuilder:validation:MaxItems=256
 	Escalations []Escalation `json:"escalations,omitempty"`
+
+	// EscalationsSession is the quarantine session of the escalations. The escalations count only while it is the
+	// session of this section. A writer that does not know the escalations can start a new session and leave them.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	EscalationsSession int64 `json:"escalationsSession,omitempty"`
 }
 
 // Escalation is the escalation ladder of one fault: the tiers that fault-remediation runs for the fault, in order,
@@ -387,9 +393,8 @@ type Escalation struct {
 	Key string `json:"key"`
 
 	// Ladder holds the actions of the tiers, from the first tier. It has only the tiers that fault-remediation can
-	// run.
+	// run. It has no upper bound, because the escalationActions of a fault have none.
 	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=256
 	Ladder []string `json:"ladder"`
 
 	// Tier is the current tier, from 1.

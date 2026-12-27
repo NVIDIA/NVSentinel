@@ -503,6 +503,10 @@ func remediationOf(s *v1alpha1.FaultRemediationStatus) *datastore.RemediationSta
 		})
 	}
 
+	if s.EscalationsSession != s.Session {
+		return r // an older writer started a new session and left the escalations of an earlier one
+	}
+
 	for _, e := range s.Escalations {
 		r.Escalations = append(r.Escalations, datastore.Escalation{
 			Key: e.Key, Ladder: slices.Clone(e.Ladder), Tier: int(e.Tier), Request: e.Request, Ended: e.Ended,
@@ -756,7 +760,8 @@ func drainSection(d datastore.DrainStatus, open map[datastore.OrderKey]bool) *v1
 }
 
 // remediationSection returns the stored form of r. It keeps in stopped only the order keys that open holds, in their
-// order. It keeps the fault of each record, also when the fault is not open.
+// order. It keeps the fault of each record, also when the fault is not open. It marks the escalations with the session
+// of r.
 func remediationSection(
 	r datastore.RemediationStatus, open map[datastore.OrderKey]bool,
 ) *v1alpha1.FaultRemediationStatus {
@@ -776,6 +781,10 @@ func remediationSection(
 		section.Escalations = append(section.Escalations, v1alpha1.Escalation{
 			Key: e.Key, Ladder: slices.Clone(e.Ladder), Tier: int64(e.Tier), Request: e.Request, Ended: e.Ended,
 		})
+	}
+
+	if len(section.Escalations) > 0 {
+		section.EscalationsSession = r.Session
 	}
 
 	return section

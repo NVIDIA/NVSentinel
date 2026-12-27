@@ -130,13 +130,15 @@ func (r *FaultRemediationReconciler) decideLadder(ctx context.Context, p *nodePa
 		return outcomeNone, true
 	}
 
+	r.keepEnd(ctx, p, d, e, rec)
+
 	switch {
 	case rec.State == datastore.RecordStatePending:
 		return outcomeNone, true
 	case rec.State == datastore.RecordStateRunning:
 		return outcomeSucceeded, true
 	case f.Order <= rec.Finished:
-		return endedTierOutcome(e), true
+		return r.endedTierOutcome(e, rec), true
 	}
 
 	return r.climbLadder(ctx, p, d, f, drain, e, rec)
@@ -154,15 +156,55 @@ func (r *FaultRemediationReconciler) tierRecord(s *datastore.RemediationStatus,
 	return nil
 }
 
-// endedTierOutcome returns the label outcome of a fault whose tier ended and that the connector has not written again
-// since. Only an ended ladder gives remediation-failed (ADR-083): while a later tier can still run, the node does not
-// look like it needs an operator. A tier that the attempt cap stopped ends its ladder (see endCappedTier).
-func endedTierOutcome(e *datastore.Escalation) candidateOutcome {
+// keepEnd sets the end of the ended record rec of the current tier of e when the record has none. An older
+// fault-remediation ends a record with no end, because it does not know the field. Its write also replaces the list of
+// records. With no end, each write of the fault looks like a write after the end, and the fault would take the next
+// step with no new report. So the pass sets the end to the Latest of the pass, and the next write of the fault decides.
+func (r *FaultRemediationReconciler) keepEnd(ctx context.Context, p *nodePass, d *decisions,
+	e *datastore.Escalation, rec *datastore.RemediationRecord) {
+	if rec.Finished != 0 || (rec.State != datastore.RecordStateSucceeded && rec.State != datastore.RecordStateFailed) {
+		return
+	}
+
+	slog.InfoContext(ctx, "The record of the tier of the fault has no end, setting it to now", "node", p.name,
+		"fault", e.Key, "tier", e.Tier, "request", rec.Request, "end", p.v.Latest)
+
+	rec.Finished, d.ended = p.v.Latest, true
+}
+
+// endedTierOutcome returns the label outcome of a fault whose tier ended in the record rec and that the connector has
+// not written again since. An ended ladder gives remediation-failed (ADR-083). A failed maintenance CR that leaves no
+// later maintenance tier also gives remediation-failed: the last tier, or a tier before CONTACT_SUPPORT. A Failed
+// ExternalRemediationRequest record can be a deleted request, which gives the node back, so the next write of the
+// fault decides it. While a later maintenance tier can still run, the node does not look like it needs an operator.
+func (r *FaultRemediationReconciler) endedTierOutcome(e *datastore.Escalation,
+	rec *datastore.RemediationRecord) candidateOutcome {
 	if e.Ended {
 		return outcomeFailed
 	}
 
+	if rec.State == datastore.RecordStateFailed && !escalation.IsHandoff(rec.Action, r.actions()) {
+		switch escalation.NextStep(e.Ladder, e.Tier, false, func(string) bool { return true }) {
+		case escalation.StepEnd, escalation.StepHandoff:
+			return outcomeFailed
+		case escalation.StepNext, escalation.StepReturned, escalation.StepNarrowDrain:
+		}
+	}
+
 	return outcomeSucceeded
+}
+
+// exemptFromCap reports whether the attempt cap skips the record rec when its maintenance CR is created for the fault
+// q. Only a tier after the first tier of a ladder skips it, and only for the fault of that ladder. Another fault that
+// takes the place of the record did not climb a ladder, so the cap counts it.
+func exemptFromCap(next *datastore.RemediationStatus, rec *datastore.RemediationRecord, q datastore.NodeFault) bool {
+	if !rec.Escalated {
+		return false
+	}
+
+	e := ladderOf(next, escalation.Key(q.Event))
+
+	return e != nil && e.Request == rec.Request
 }
 
 // climbLadder takes the next step of a fault that the connector wrote again after the record of its tier ended
@@ -260,7 +302,8 @@ func (r *FaultRemediationReconciler) endNodeLadder(ctx context.Context, node str
 // startTier adds the record of a tier of e for the open fault f: the current tier again, or the next tier. The
 // escalation moves to the tier only when the pass adds the record. Else the fault waits, for example while another
 // record blocks the group of the tier, and a later pass decides it again. A record of the next tier is escalated, so
-// the attempt cap does not count it.
+// the attempt cap does not count it. A new record reopens an ended ladder: an external system that gave the node back
+// gets its tier again, and the result of that tier decides the label.
 func (r *FaultRemediationReconciler) startTier(ctx context.Context, p *nodePass, d *decisions,
 	f datastore.NodeFault, drain *datastore.DrainRecord, e *datastore.Escalation, tier int) candidateOutcome {
 	action := e.Ladder[tier-1]
@@ -286,7 +329,7 @@ func (r *FaultRemediationReconciler) startTier(ctx context.Context, p *nodePass,
 	outcome := r.newRecord(ctx, p, d, f, drain, gc, action, tier > e.Tier)
 
 	if len(d.next.Remediations) > added {
-		e.Tier, e.Request = tier, d.next.Remediations[added].Request
+		e.Tier, e.Request, e.Ended = tier, d.next.Remediations[added].Request, false
 	}
 
 	return outcome

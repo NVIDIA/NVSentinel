@@ -315,10 +315,9 @@ spec:
                         ladder:
                           description: |-
                             Ladder holds the actions of the tiers, from the first tier. It has only the tiers that fault-remediation can
-                            run.
+                            run. It has no upper bound, because the escalationActions of a fault have none.
                           items:
                             type: string
-                          maxItems: 256
                           minItems: 1
                           type: array
                         request:
@@ -338,6 +337,13 @@ spec:
                       type: object
                     maxItems: 256
                     type: array
+                  escalationsSession:
+                    description: |-
+                      EscalationsSession is the quarantine session of the escalations. The escalations count only while it is the
+                      session of this section. A writer that does not know the escalations can start a new session and leave them.
+                    format: int64
+                    minimum: 0
+                    type: integer
                   remediations:
                     description: Remediations are the remediation records of the session.
                     items:

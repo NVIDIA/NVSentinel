@@ -118,6 +118,32 @@ func TestDecideCandidates_EscalationLadder_FollowsTheNextStepOfTheFault(t *testi
 			wantLadder: []datastore.Escalation{{Key: key, Ladder: reboots, Tier: 1, Request: "tier-1"}},
 		},
 		{
+			name:       "write before the end of a failed tier with a later tier does not escalate",
+			fault:      nodeLadderFault(30, reboots...),
+			records:    []datastore.RemediationRecord{ladderTier("RESTART_VM", "tier-1", datastore.RecordStateFailed)},
+			ladders:    []datastore.Escalation{{Key: key, Ladder: reboots, Tier: 1, Request: "tier-1"}},
+			wantLabel:  statemanager.RemediationSucceededLabelValue,
+			wantLadder: []datastore.Escalation{{Key: key, Ladder: reboots, Tier: 1, Request: "tier-1"}},
+		},
+		{
+			name:       "write before the end of a failed last tier gives remediation-failed",
+			fault:      nodeLadderFault(30, reboots...),
+			records:    []datastore.RemediationRecord{ladderTier("RESTART_BM", "tier-2", datastore.RecordStateFailed)},
+			ladders:    []datastore.Escalation{{Key: key, Ladder: reboots, Tier: 2, Request: "tier-2"}},
+			wantLabel:  statemanager.RemediationFailedLabelValue,
+			wantLadder: []datastore.Escalation{{Key: key, Ladder: reboots, Tier: 2, Request: "tier-2"}},
+		},
+		{
+			name:    "write before the end of a failed tier before CONTACT_SUPPORT gives remediation-failed",
+			fault:   nodeLadderFault(30, "RESTART_BM", "CONTACT_SUPPORT"),
+			records: []datastore.RemediationRecord{ladderTier("RESTART_BM", "tier-1", datastore.RecordStateFailed)},
+			ladders: []datastore.Escalation{{Key: key, Ladder: []string{"RESTART_BM", "CONTACT_SUPPORT"}, Tier: 1,
+				Request: "tier-1"}},
+			wantLabel: statemanager.RemediationFailedLabelValue,
+			wantLadder: []datastore.Escalation{{Key: key, Ladder: []string{"RESTART_BM", "CONTACT_SUPPORT"}, Tier: 1,
+				Request: "tier-1"}},
+		},
+		{
 			name:    "write after a succeeded tier starts the next tier",
 			fault:   nodeLadderFault(35, reboots...),
 			records: []datastore.RemediationRecord{ladderTier("RESTART_VM", "tier-1", datastore.RecordStateSucceeded)},
@@ -186,6 +212,19 @@ func TestDecideCandidates_EscalationLadder_FollowsTheNextStepOfTheFault(t *testi
 				Request: ladderRequest(35)}},
 		},
 		{
+			name:    "deleted ExternalRemediationRequest of an ended ladder reopens it",
+			actions: externalLadderActions,
+			fault:   nodeLadderFault(35, "RESTART_VM", "EXTERNAL"),
+			records: []datastore.RemediationRecord{ladderTier("EXTERNAL", "tier-2", datastore.RecordStateFailed)},
+			ladders: []datastore.Escalation{{Key: key, Ladder: []string{"RESTART_VM", "EXTERNAL"}, Tier: 2,
+				Request: "tier-2", Ended: true}},
+			crStates: map[string]crstatus.CRState{"tier-2": crstatus.CRStateNotFound},
+			wantRecord: &datastore.RemediationRecord{Action: "EXTERNAL", Fault: 35, Started: 40,
+				State: datastore.RecordStatePending, Request: ladderRequest(35)},
+			wantLadder: []datastore.Escalation{{Key: key, Ladder: []string{"RESTART_VM", "EXTERNAL"}, Tier: 2,
+				Request: ladderRequest(35)}},
+		},
+		{
 			name:      "failed ExternalRemediationRequest ends the ladder",
 			actions:   externalLadderActions,
 			fault:     nodeLadderFault(35, "RESTART_VM", "EXTERNAL"),
@@ -239,6 +278,67 @@ func TestDecideCandidates_EscalationLadder_FollowsTheNextStepOfTheFault(t *testi
 			if sameLadders(tt.ladders, tt.wantLadder) && tt.wantRecord == nil {
 				assert.Nil(t, store.written, "a pass that changes nothing writes nothing")
 			}
+		})
+	}
+}
+
+// An older fault-remediation ends a record with no end. The pass then sets the end to its Latest and does not take the
+// next step, because no write of the fault after the end is known.
+func TestDecideCandidates_EndedRecordWithNoEnd_WaitsForTheNextWrite(t *testing.T) {
+	reboots := []string{"RESTART_VM", "RESTART_BM"}
+	fault := nodeLadderFault(35, reboots...)
+	key := escalation.Key(fault.Event)
+
+	for i, state := range []datastore.RecordState{datastore.RecordStateSucceeded, datastore.RecordStateFailed} {
+		t.Run(string(state), func(t *testing.T) {
+			r, store := ladderReconciler(restartAndResetRemediationActions, true, nil)
+			rec := ladderTier("RESTART_VM", "tier-1", state)
+			rec.Finished = 0
+
+			v := unitView([]datastore.NodeFault{fault}, unitDrained(nil, fault), rec)
+			v.Node = "unit-ladder-no-end-" + strconv.Itoa(i)
+			v.Remediation.Escalations = []datastore.Escalation{{Key: key, Ladder: reboots, Tier: 1, Request: "tier-1"}}
+
+			p := &nodePass{name: v.Node, v: v, node: unitNode(), held: unitHeld(fault), state: unitAttemptState(t, r)}
+
+			label, _, err := r.decideCandidates(t.Context(), p)
+			require.NoError(t, err)
+			assert.Equal(t, statemanager.RemediationSucceededLabelValue, label)
+
+			require.NotNil(t, store.written, "the pass writes the end of the record")
+			rec.Finished = 40
+			assert.Equal(t, []datastore.RemediationRecord{rec}, store.written.Remediations, "no next tier")
+			assert.Equal(t, []datastore.Escalation{{Key: key, Ladder: reboots, Tier: 1, Request: "tier-1"}},
+				store.written.Escalations)
+		})
+	}
+}
+
+// Only the fault of a ladder takes the exemption of an escalated record from the attempt cap. Another fault that
+// takes the place of the record counts against the cap.
+func TestExemptFromCap_EscalatedRecord_OnlyForTheFaultOfItsLadder(t *testing.T) {
+	own := nodeLadderFault(35, "RESTART_VM", "RESTART_BM")
+	other := unitFault(36, protos.RecommendedAction_RESTART_BM, "48", unitGPU1)
+	next := &datastore.RemediationStatus{Escalations: []datastore.Escalation{{Key: escalation.Key(own.Event),
+		Ladder: []string{"RESTART_VM", "RESTART_BM"}, Tier: 2, Request: "tier-2"}}}
+
+	tests := []struct {
+		name  string
+		rec   datastore.RemediationRecord
+		fault datastore.NodeFault
+		want  bool
+	}{
+		{name: "fault of the ladder", rec: datastore.RemediationRecord{Request: "tier-2", Escalated: true},
+			fault: own, want: true},
+		{name: "fault that takes the place of the record",
+			rec: datastore.RemediationRecord{Request: "tier-2", Escalated: true}, fault: other},
+		{name: "ladder on another tier", rec: datastore.RemediationRecord{Request: "tier-1", Escalated: true},
+			fault: own},
+		{name: "first tier", rec: datastore.RemediationRecord{Request: "tier-2"}, fault: own},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, exemptFromCap(next, &tt.rec, tt.fault))
 		})
 	}
 }

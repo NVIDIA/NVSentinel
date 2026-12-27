@@ -1075,6 +1075,7 @@ func TestRecordRemediation_Sections_WriteTheWholeSection(t *testing.T) {
 				Stopped: []int64{3},
 				Escalations: []v1alpha1.Escalation{{Key: "fault-b", Ladder: []string{"COMPONENT_RESET", "RESTART_BM"},
 					Tier: 2, Request: "maintenance-gpu-node-2", Ended: true}},
+				EscalationsSession: 1,
 			},
 		},
 		{
@@ -1412,6 +1413,39 @@ func TestWrites_FieldsOfANewerRelease_StayAndGenerationDoesNotChange(t *testing.
 		object.Status.FaultQuarantine)
 	assert.Equal(t, &v1alpha1.NodeDrainerStatus{Session: 3, ReportAgainUpTo: 1}, object.Status.NodeDrainer)
 	assert.Equal(t, &v1alpha1.FaultRemediationStatus{Session: 3, ReportAgainUpTo: 1}, object.Status.FaultRemediation)
+}
+
+// An older fault-remediation that starts a new session keeps the escalations of the earlier session, because it does
+// not know them. The view leaves them out, so a ladder does not point at a record that the reset removed.
+func TestView_EscalationsOfAnEarlierSession_AreLeftOut(t *testing.T) {
+	escalations := []v1alpha1.Escalation{{Key: "fault-a", Ladder: []string{"RESTART_BM"}, Tier: 1,
+		Request: "maintenance-1"}}
+
+	tests := []struct {
+		name    string
+		session int64
+		want    []datastore.Escalation
+	}{
+		{name: "escalations of the session", session: 2,
+			want: []datastore.Escalation{{Key: "fault-a", Ladder: []string{"RESTART_BM"}, Tier: 1,
+				Request: "maintenance-1"}}},
+		{name: "escalations of an earlier session", session: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node := contractNode(t, nil)
+			contractPatchStatus(t, node, map[string]any{"faultRemediation": v1alpha1.FaultRemediationStatus{
+				Session: 2, Escalations: escalations, EscalationsSession: tt.session,
+			}})
+
+			store := contractStoreOf(t, testConfig, datastore.ConsumerFaultRemediation)
+			contractWatch(t, store)
+
+			v := contractView(t, store, node)
+			require.NotNil(t, v.Remediation)
+			assert.Equal(t, tt.want, v.Remediation.Escalations)
+		})
+	}
 }
 
 // contractWithFuture returns section as JSON fields, with the field future of a newer release.

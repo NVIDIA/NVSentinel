@@ -619,7 +619,7 @@ func (r *FaultRemediationReconciler) createRequest(ctx context.Context, p *nodeP
 		return false
 	}
 
-	if !rec.Escalated { // the attempt cap does not count a tier after the first tier of a ladder
+	if !exemptFromCap(next, rec, q) {
 		capped, ok := r.countAttempt(ctx, p, gc)
 		if !ok {
 			return false
@@ -889,6 +889,7 @@ type decisions struct {
 	next                       *datastore.RemediationStatus
 	failed, succeeded, stopped bool            // the outcomes of the candidates and of the stopped faults
 	waiting                    bool            // a fault waits for its entity, so not every active fault is stopped
+	ended                      bool            // the pass set the end of a record that had none (see keepEnd)
 	seen, counted              map[string]bool // the faults that earlier passes counted, and the faults of this pass
 }
 
@@ -932,7 +933,7 @@ func (r *FaultRemediationReconciler) decideCandidates(ctx context.Context, p *no
 	r.counted[p.name] = d.counted // only the faults of this pass stay, so a fault that clears leaves the memory
 	r.clearLadders(p.v, d.next)
 
-	if err := r.recordDecisions(ctx, p, d.next); err != nil {
+	if err := r.recordDecisions(ctx, p, d); err != nil {
 		return "", nil, err
 	}
 
@@ -942,12 +943,13 @@ func (r *FaultRemediationReconciler) decideCandidates(ctx context.Context, p *no
 	return label, from, nil
 }
 
-// recordDecisions writes the section next of step 5 when the pass added records or stops, or changed the escalations.
-func (r *FaultRemediationReconciler) recordDecisions(ctx context.Context, p *nodePass,
-	next *datastore.RemediationStatus) error {
+// recordDecisions writes the section of step 5 when the pass added records or stops, changed the escalations, or set
+// the end of a record.
+func (r *FaultRemediationReconciler) recordDecisions(ctx context.Context, p *nodePass, d *decisions) error {
+	next := d.next
 	added := len(next.Remediations) - len(p.v.Remediation.Remediations)
 	stops := len(next.Stopped) - len(p.v.Remediation.Stopped)
-	ladders := !sameLadders(next.Escalations, p.v.Remediation.Escalations)
+	ladders := !sameLadders(next.Escalations, p.v.Remediation.Escalations) || d.ended
 
 	if added == 0 && stops == 0 && !ladders {
 		return nil

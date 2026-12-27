@@ -393,14 +393,6 @@ func TestNodeHealth_Schema_BoundsEachStatusList(t *testing.T) {
 				Escalations: slices.Repeat([]v1alpha1.Escalation{escalation}, n),
 			}}
 		}},
-		{name: "faultRemediation.escalations.ladder", status: func(n int) v1alpha1.NodeHealthStatus {
-			ladder := escalation
-			ladder.Ladder = slices.Repeat([]string{"RESTART_BM"}, n)
-
-			return v1alpha1.NodeHealthStatus{FaultRemediation: &v1alpha1.FaultRemediationStatus{
-				Escalations: []v1alpha1.Escalation{ladder},
-			}}
-		}},
 		{name: "faultRemediation.stopped", status: func(n int) v1alpha1.NodeHealthStatus {
 			return v1alpha1.NodeHealthStatus{FaultRemediation: &v1alpha1.FaultRemediationStatus{
 				Stopped: slices.Repeat([]int64{1}, n),
