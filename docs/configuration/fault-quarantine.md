@@ -138,6 +138,30 @@ Labels use the configured `{labelPrefix}` (default `k8saas.nvidia.com/`):
 - `{labelPrefix}uncordon-reason` — Reason for uncordoning
 - `{labelPrefix}uncordon-timestamp` — Uncordon timestamp (format: 2006-01-02T15-04-05Z)
 
+### Validation Handoff
+
+With MongoDB or PostgreSQL and the built-in `ValidationRequest`, fault-quarantine records each pending request in the Node annotation `nvsentinel.nvidia.com/pending-validation-handoff`. The entry starts as `creating`. A new fault or partial recovery changes it to `suspended`. Remaining faults still block the default readiness check. Once all faults recover, fault-quarantine can resume the original request without changing its identity.
+
+The entry stores the recovery event ID, database timestamp and check identity in `recoveryPosition` until confirmation. This lets fault-quarantine compare later recoveries even after the original event expires. Without this field, fault-quarantine checks the original event in the database. If it cannot verify the event order, the node stays isolated.
+
+Fault-quarantine confirms the request and clears the recovered fault in one Node update. Lifecycle-manager checks the request identity before removing the confirmed entry. Confirmation does not mean the tests passed.
+
+If a confirmed request is missing, lifecycle-manager retains the scheduling restrictions and logs the node name, request name, and expected request UID. Check the request and the Node annotation before intervening. A replacement with the same name does not prove that the original request passed.
+
+Keep `{{ .SessionID }}` in the request name when customizing the template. A handoff uses a distinct session suffix so that retries reuse the same request without adopting a request that lacks a recovery ID. An upgrade interrupted during request creation can therefore cause an additional validation run.
+
+For this handoff, `spec.nodes` must contain only the recovering node (`{{ .NodeName }}`). Fault-quarantine rejects other targets before recording the handoff or creating the request.
+
+For custom templates, omit `spec.tests`, leave it empty, or render the tests from `.Tests`. Fault-quarantine fills in omitted or empty lists and rejects an explicit list that differs from the rule selection. A fixed list can match the original request but fail when another fault adds tests. Define each selected test in lifecycle-manager's `ValidationConfiguration`.
+
+Before confirming a handoff, fault-quarantine checks that the stored request explicitly lists the required tests, in any order. It cannot rely on lifecycle-manager's `defaultTests`. Missing, extra or different tests leave the quarantine in place for operator review. The validation webhook makes `spec.tests` immutable. Fault-quarantine neither replaces the request nor retries on configuration changes alone.
+
+Without an unconfirmed handoff, a missing full drain causes fault-quarantine to skip validation and proceed with normal unquarantine. If a new fault changes the contributing events or tests of an unconfirmed handoff, fault-quarantine checks the drain again. A full drain recorded for any contributing event in the session is sufficient. Otherwise the node stays isolated until a fresh matching recovery triggers another check. A drain status update alone does not retry the handoff.
+
+Manual uncordon or taint removal cancels unconfirmed handoffs for that quarantine. If a request already exists but was never registered, it stays `Pending` and does not run tests. Check the node's handoff and validation session before deleting a cancelled request. Confirmed handoffs and registered requests are not cancelled.
+
+If an earlier validation already succeeded and left the session, cancelling the next handoff does not make the earlier validation release other restrictions. Manual uncordon leaves taints in place, and manual taint removal leaves the cordon in place. Both preserve rule labels.
+
 ## Circuit Breaker
 
 Prevents fault-quarantine from quarantining too many nodes at the same time. This protects against cluster-wide cascading failures.
@@ -226,6 +250,16 @@ Time window for tracking cordon events. The circuit breaker counts unique node c
 - `noGPUNodes`, when the managed node count is zero. The metric then reports `1`, because one node cordoned in the window that is still in the cluster trips the breaker
 
 `fault_quarantine_breaker_utilization` reports the recent cordon count as a fraction of managed nodes.
+
+`fault_quarantine_breaker_nodes` reports the managed node count that the breaker measures its percentages against. When the breaker has a standing bound, `fault_quarantine_breaker_cordoned_nodes` reports the number of nodes that NVSentinel holds quarantined. `fault_quarantine_breaker_cordoned_threshold_nodes{bound}` then reports the threshold of the standing bound in nodes. In [Kubernetes mode](./kubernetes-mode.md#circuit-breaker), the breaker has a standing bound by default. In that mode, a threshold that `maxCordonedPercentage` gives is at least 2 nodes.
+
+Each `fault_quarantine_breaker_*` metric has a `group` label that names the breaker. The value is `default`.
+
+The breaker sets each of these metrics, except the state, only when it evaluates its bounds. With a datastore, it evaluates its bounds before fault-quarantine acts on a health event. In [Kubernetes mode](./kubernetes-mode.md#circuit-breaker), it evaluates its bounds in each pass that has a node to quarantine or to release. Thus, each of these metrics shows the value at the last evaluation that set it. After fault-quarantine quarantines or releases a node, the metrics show that change only from the next evaluation. Between two evaluations, the metrics do not change.
+
+The breaker sets `fault_quarantine_breaker_cordoned_nodes` and `fault_quarantine_breaker_cordoned_threshold_nodes` only when it reads the number of quarantined nodes. It does not read that number when the managed node count is zero. It also does not read that number when a window bound trips the breaker in the same evaluation. The two metrics then keep their last values. If the breaker did not read that number since the pod started, the two metrics have no series.
+
+While the breaker is `TRIPPED`, it does not evaluate its bounds. Thus, each of these metrics except the state keeps its last value. After a restart, only the state and the utilization have a series until the first evaluation.
 
 ### Configuration Examples
 

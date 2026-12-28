@@ -25,7 +25,7 @@ ARG VERSION="0.1.0"
 # =============================================================================
 # Build stage: Install Python dependencies
 # =============================================================================
-FROM public.ecr.aws/docker/library/python:3.15-trixie@sha256:b856c51ddffa0dfb3a25c7351abd0218857495922cf37352959b17ee03c0c938 AS build
+FROM public.ecr.aws/docker/library/python:3.15-trixie@sha256:75ff2c421ef26d5a83ea3bfa5296d8fb66942745325809744f930547dc74067d AS build
 
 ARG VERSION
 
@@ -62,7 +62,7 @@ RUN poetry export --format requirements.txt --output constraints.txt --without-h
 # The PyTorch version sets the CUDA version, which the GPU driver of the cluster must support.
 # See: https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html#id4
 # =============================================================================
-FROM nvcr.io/nvidia/pytorch:26.11-py3@sha256:0d31ce7e80cda1b1f07357004530a2f41d6754a6ddae28af508134c63c59fe0b AS runtime
+FROM nvcr.io/nvidia/pytorch:26.12-py3@sha256:1dc52879a6dcbff812d1b8178576181a2f2ef7fb5680d351ca87791114c0e1c2 AS runtime
 
 ARG VERSION
 

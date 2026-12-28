@@ -123,6 +123,13 @@ type ChangeStreamMetrics interface {
 	GetUnprocessedEventCount(ctx context.Context, lastProcessedID string) (int64, error)
 }
 
+// ResumePositionReporter reports whether a change stream watcher initialized from
+// a confirmed resume token rather than an initial or fallback starting position.
+// Implementations that cannot determine this return (false, false).
+type ResumePositionReporter interface {
+	HasConfirmedResumeToken() (confirmed bool, known bool)
+}
+
 // TokenConfig holds resume token configuration for change streams
 type TokenConfig struct {
 	ClientName      string
