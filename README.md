@@ -172,11 +172,15 @@ graph LR
         ND["Node Drainer<br/>(Workload Eviction)"]
         FR["Fault Remediation<br/>(Trigger Node Maintenance)"]
         JAN["Janitor<br/>(Reset / Reboot)"]
-        JP["Janitor Provider<br/>(CSP Reboot / Terminate)"]
+        JP["Janitor Provider<br/>(Reboot / Terminate)"]
     end
 
     subgraph "Kubernetes Cluster"
         K8S["Kubernetes API<br/>(Nodes, Pods, Events)"]
+    end
+
+    subgraph "Cloud Provider"
+        CLOUD["Cloud Provider API<br/>(Instance Reboot / Terminate)"]
     end
 
     GPU -->|gRPC| PC
@@ -199,9 +203,11 @@ graph LR
     STORE <-->|watch changes, update status| FR
     FR -->|create maintenance CRs| K8S
 
-    JAN -.->|reconcile maintenance CRs| K8S
+    K8S <-->|watch maintenance CRs, update status| JAN
     JAN -->|GPU reset Job| K8S
     JAN -->|gRPC reboot / terminate| JP
+    JP -->|reboot Job / node label| K8S
+    JP -->|reboot / terminate| CLOUD
 ```
 
 
