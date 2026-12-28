@@ -88,6 +88,7 @@ type dcgmPlan struct {
 	events       []*pb.HealthEvent
 	watchUpdates map[dcgmWatchKey]*dcgmWatchState
 	outages      dcgmOutages
+	inventory    dcgmInventory
 	gaugeUpdates []dcgmGaugeUpdate
 	stateChanged bool
 }
@@ -104,6 +105,8 @@ type dcgmTracker struct {
 	watches map[dcgmWatchKey]*dcgmWatchState
 	gpuPCI  map[string]string
 	outages dcgmOutages
+
+	inventory dcgmInventory
 
 	archSkipLogged     bool
 	disabledSkipLogged bool
@@ -144,8 +147,9 @@ type dcgmSnapshot struct {
 	sourceFailureMsg     string
 	suppressedIMEX       bool
 	missingUUID          bool
-	responded            bool // any non-UNKNOWN dcgm_health_* result (including INFO or unnamed)
-	identifiedResponse   bool // any non-UNKNOWN dcgm_health_* result carrying a GPU UUID
+	responded            bool              // any non-UNKNOWN dcgm_health_* result (including INFO or unnamed)
+	identifiedResponse   bool              // any non-UNKNOWN dcgm_health_* result carrying a GPU UUID
+	gpus                 map[string]string // every GPU UUID in the poll -> PCI address, "" if unknown
 	evaluatedGPUs        map[string]bool
 	evaluatedPCI         map[string]string // normalized PCI -> evaluated GPU UUID
 	gpuFailures          map[string]string // first UNKNOWN per UUID; "" is the node-level scope
@@ -155,7 +159,7 @@ type dcgmSnapshot struct {
 
 func (t *dcgmTracker) plan(v *verdict.Verdict) dcgmPlan {
 	snap := t.classify(v)
-	p := dcgmPlan{outages: t.outages}
+	p := dcgmPlan{outages: t.outages, inventory: t.inventory}
 
 	if t.handleSkippedOnly(snap) {
 		return p
@@ -169,6 +173,7 @@ func (t *dcgmTracker) plan(v *verdict.Verdict) dcgmPlan {
 
 	t.recordCollectionErrorMetrics(snap)
 	t.planWatches(snap, &p)
+	t.planOldFaultRecoveries(snap, &p)
 	t.planGPUOutages(snap, &p)
 
 	if snap.identifiedResponse ||
@@ -251,6 +256,7 @@ func (s dcgmSnapshot) onlyDisabledChecks() bool {
 func (t *dcgmTracker) classify(v *verdict.Verdict) dcgmSnapshot {
 	snap := dcgmSnapshot{
 		sourceFailures: map[string]string{},
+		gpus:           map[string]string{},
 		evaluatedGPUs:  map[string]bool{},
 		evaluatedPCI:   map[string]string{},
 		gpuFailures:    map[string]string{},
@@ -308,8 +314,12 @@ func (t *dcgmTracker) classifyResult(r verdict.Result, snap *dcgmSnapshot) {
 	gpuUUID := extractDCGMGPUUUID(r)
 	pci := normalizeDCGMPCI(r.ObservedStrings[dcgmObservedPCIAddress])
 
-	if gpuUUID != "" && pci != "" {
-		t.gpuPCI[gpuUUID] = pci
+	if gpuUUID != "" {
+		if pci != "" {
+			t.gpuPCI[gpuUUID] = pci
+		}
+
+		snap.gpus[gpuUUID] = t.gpuPCI[gpuUUID]
 	}
 
 	if r.Severity == verdict.Unknown || isCollectionFailure(r) {
@@ -542,12 +552,20 @@ func (t *dcgmTracker) planWatches(snap dcgmSnapshot, p *dcgmPlan) {
 	keys := slices.SortedFunc(maps.Keys(snap.watchPolls), compareWatchKey)
 
 	for _, wk := range keys {
-		wp := snap.watchPolls[wk]
-		cat := dcgmWatchCategory(wk.checkName)
-		catFailed := snap.hasSourceFailureFor(cat) || snap.hasGPUFailureFor(wk.gpuUUID, cat)
-		complete := !wp.incomplete && !catFailed && !snap.missingUUID
-		t.reconcileWatch(wk, wp, complete, p)
+		t.reconcileWatch(wk, snap.watchPolls[wk], snap.watchComplete(wk), p)
 	}
+}
+
+// watchComplete reports whether the poll has the full state of a watch on a GPU.
+func (s dcgmSnapshot) watchComplete(wk dcgmWatchKey) bool {
+	wp := s.watchPolls[wk]
+	if wp == nil || wp.incomplete || s.missingUUID {
+		return false
+	}
+
+	cat := dcgmWatchCategory(wk.checkName)
+
+	return !s.hasSourceFailureFor(cat) && !s.hasGPUFailureFor(wk.gpuUUID, cat)
 }
 
 func (t *dcgmTracker) reconcileWatch(
@@ -767,6 +785,7 @@ func (t *dcgmTracker) commit(p dcgmPlan) {
 	maps.Copy(t.watches, p.watchUpdates)
 
 	t.outages = p.outages
+	t.inventory = p.inventory
 
 	for _, g := range p.gaugeUpdates {
 		t.setGauge(g)

@@ -16,8 +16,9 @@
 // outage events it has raised, so it still sends their healthy events and does
 // not send the unhealthy ones again; the end of the last delivered Xid window,
 // so it neither skips nor repeats an Xid line; the latest failed GPU reset
-// delivered, so it is not sent again; and the boot ID, so it can tell a reboot
-// from a restart.
+// delivered, so it is not sent again; the boot ID, so it can tell a reboot from a
+// restart; and the GPU inventory, so it can clear the faults of a GPU that moved
+// or was replaced.
 package statefile
 
 import (
@@ -28,9 +29,20 @@ import (
 	"path/filepath"
 )
 
-// GPUOutageState retains the optional PCI address from the fault event.
+// GPUOutageState is a raised collection failure of one GPU.
 type GPUOutageState struct {
+	// PCI is the PCI address in the fault event, if it had one.
 	PCI string `json:"pci,omitempty"`
+	// ReplacedAt is the PCI address where a new GPU replaced this one.
+	ReplacedAt string `json:"replacedAt,omitempty"`
+}
+
+// HeldRecovery is a healthy event of a moved or replaced GPU, with the entities
+// it had before, that waits for its check to report the GPU that is there now.
+type HeldRecovery struct {
+	CheckName string `json:"checkName"`
+	GPUUUID   string `json:"gpuUUID"`
+	PCI       string `json:"pci"`
 }
 
 // State is what is saved.
@@ -56,6 +68,11 @@ type State struct {
 	// DCGMGPUCollection maps raised actionable collection failures by GPU UUID.
 	// The empty key denotes a node-level failure without entities.
 	DCGMGPUCollection map[string]GPUOutageState `json:"dcgmGpuCollection,omitempty"`
+	// DCGMInventory maps the UUID of each GPU seen to its PCI address, to find
+	// the GPUs that moved or were replaced while the monitor was down.
+	DCGMInventory map[string]string `json:"dcgmInventory,omitempty"`
+	// DCGMHeldRecoveries are the recoveries of such GPUs not sent yet.
+	DCGMHeldRecoveries []HeldRecovery `json:"dcgmHeldRecoveries,omitempty"`
 }
 
 // File is a state file. An empty path disables it: ReadSavedState returns an empty

@@ -38,8 +38,9 @@ type dcgmOutages struct {
 type dcgmOutage struct {
 	since      time.Time
 	raised     bool
-	persist    bool // keep an open actionable scope across checkpoints, even after a strategy change
-	pci        string
+	persist    bool            // keep an open actionable scope across checkpoints, even after a strategy change
+	pci        string          // of the fault event; the recovery must name the same entities
+	replacedAt string          // slot where a new GPU replaced this one; empty if none did
 	failedCats map[string]bool // in-memory categories that failed; empty (e.g. restored) holds on any source failure
 }
 
@@ -63,6 +64,18 @@ func (o *dcgmOutages) keepTimers(next dcgmOutages) {
 	}
 }
 
+// markReplaced records that a new GPU took the slot of a GPU with a raised outage.
+func (o *dcgmOutages) markReplaced(uuid, slot string) {
+	ep := o.collection[uuid]
+	if !ep.raised {
+		return
+	}
+
+	ep.replacedAt = slot
+	o.collection = maps.Clone(o.collection)
+	o.collection[uuid] = ep
+}
+
 func (t *dcgmTracker) raiseIfDue(ep *dcgmOutage) bool {
 	if ep.raised {
 		return false
@@ -84,6 +97,8 @@ func (t *dcgmTracker) raiseIfDue(ep *dcgmOutage) bool {
 }
 
 func (t *dcgmTracker) applySavedState(s statefile.State) {
+	t.inventory = inventoryFromState(s)
+
 	if s.DCGMConnectivity {
 		t.outages.connectivity = dcgmOutage{raised: true, persist: true}
 		t.setGauge(connectivityGauge(1))
@@ -94,6 +109,7 @@ func (t *dcgmTracker) applySavedState(s statefile.State) {
 			raised:     true,
 			persist:    true,
 			pci:        saved.PCI,
+			replacedAt: saved.ReplacedAt,
 			failedCats: map[string]bool{"": true},
 		}
 		t.setGauge(collectionGauge(uuid, 1))
@@ -102,6 +118,8 @@ func (t *dcgmTracker) applySavedState(s statefile.State) {
 
 func (t *dcgmTracker) exportState(s *statefile.State) {
 	s.DCGMConnectivity = t.outages.connectivity.persist
+	s.DCGMInventory = t.inventory.gpus
+	s.DCGMHeldRecoveries = t.inventory.held
 
 	for uuid, ep := range t.outages.collection {
 		if !ep.persist {
@@ -112,7 +130,7 @@ func (t *dcgmTracker) exportState(s *statefile.State) {
 			s.DCGMGPUCollection = map[string]statefile.GPUOutageState{}
 		}
 
-		s.DCGMGPUCollection[uuid] = statefile.GPUOutageState{PCI: ep.pci}
+		s.DCGMGPUCollection[uuid] = statefile.GPUOutageState{PCI: ep.pci, ReplacedAt: ep.replacedAt}
 	}
 }
 
@@ -204,7 +222,7 @@ func (t *dcgmTracker) planGPUOutages(snap dcgmSnapshot, p *dcgmPlan) {
 		return
 	}
 
-	p.outages.collection = maps.Clone(t.outages.collection)
+	p.outages.collection = maps.Clone(p.outages.collection)
 
 	for _, uuid := range slices.Sorted(maps.Keys(snap.gpuFailures)) {
 		t.planGPUOutageFailing(uuid, snap.gpuFailures[uuid], snap.gpuFailureCats[uuid], p)
@@ -224,15 +242,16 @@ func (t *dcgmTracker) planGPUOutageRecovery(uuid string, snap dcgmSnapshot, p *d
 		return
 	}
 
-	ep := t.outages.collection[uuid]
+	ep := p.outages.collection[uuid]
 	if snap.sourceFailureBlocks(ep.failedCats) {
 		return
 	}
 
 	if snap.evaluatedGPUs[uuid] {
 		t.recoverCollection(uuid, "", p)
-	} else if ep.raised && snap.replacedAtPCI(uuid, ep.pci) {
-		t.recoverCollection(uuid, "DCGM health collection recovered for "+uuid+" (GPU replaced at PCI "+ep.pci+")", p)
+	} else if ep.replacedAt != "" && snap.slotCollects(ep.replacedAt) {
+		t.recoverCollection(uuid,
+			"DCGM health collection recovered for "+uuid+" (GPU replaced at PCI "+ep.replacedAt+")", p)
 	}
 }
 
@@ -325,21 +344,12 @@ func (s dcgmSnapshot) sourceFailureBlocks(failedCats map[string]bool) bool {
 	return false
 }
 
-// replacedAtPCI reports whether a different, healthy GPU now occupies pci,
-// clearing a persisted collection outage after a bare-metal board swap.
-func (s dcgmSnapshot) replacedAtPCI(uuid, pci string) bool {
-	if pci == "" {
-		return false
-	}
+// slotCollects reports whether DCGM could read the health of the GPU at pci.
+func (s dcgmSnapshot) slotCollects(pci string) bool {
+	uuid := s.evaluatedPCI[pci]
+	_, failed := s.gpuFailures[uuid]
 
-	replacement := s.evaluatedPCI[pci]
-	if replacement == "" || replacement == uuid {
-		return false
-	}
-
-	_, replacementFailed := s.gpuFailures[replacement]
-
-	return !replacementFailed
+	return uuid != "" && !failed
 }
 
 // A recovery without entities clears the entire check. One poll must cover

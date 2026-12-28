@@ -18,6 +18,7 @@ package initializer
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -138,12 +139,7 @@ func InitializeAll(params Params) (*Components, error) {
 
 	pub := publisher.New(pcClient, params.PlatformConnectorSocket, params.NodeName, pubOpt)
 
-	stateFile := statefile.File{Path: params.StateFile}
-
-	saved, err := stateFile.ReadSavedState()
-	if err != nil {
-		slog.Warn("Read state file; starting without it", "path", params.StateFile, "error", err)
-	}
+	saved, save := loadState(statefile.File{Path: params.StateFile})
 
 	meta := gpumetadata.NewReader(params.MetadataPath)
 
@@ -162,7 +158,7 @@ func InitializeAll(params Params) (*Components, error) {
 		Publish:                pub.Publish,
 		ProcessingStrategy:     validated.strategy,
 		SavedState:             saved,
-		Save:                   stateFile.WriteState,
+		Save:                   save,
 		Xid: monitor.XidConfig{
 			Enabled:            params.XidEnabled,
 			ProcessingStrategy: validated.xidStrategy,
@@ -194,6 +190,28 @@ func InitializeAll(params Params) (*Components, error) {
 		publisher: pub,
 		nvhvConn:  nvhvConn,
 	}, nil
+}
+
+// loadState returns the saved state and the function that saves it, nil when the
+// file must not be overwritten: a file that cannot be read can still hold
+// recoveries that nothing else would send. Broken JSON holds nothing to keep.
+func loadState(f statefile.File) (statefile.State, func(statefile.State) error) {
+	saved, err := f.ReadSavedState()
+
+	var syntaxErr *json.SyntaxError
+
+	switch {
+	case err == nil:
+	case errors.As(err, &syntaxErr):
+		slog.Warn("State file is not valid JSON; starting without it and replacing it", "path", f.Path, "error", err)
+	default:
+		slog.Error("Read state file; starting without it and saving no state until a restart can read it",
+			"path", f.Path, "error", err)
+
+		return saved, nil
+	}
+
+	return saved, f.WriteState
 }
 
 type validatedConfig struct {

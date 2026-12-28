@@ -72,6 +72,13 @@ func newDCGMHarness(t *testing.T, edit func(*Config)) *dcgmHarness {
 	return h
 }
 
+// restart replaces the monitor with one that continues from the saved state.
+func (h *dcgmHarness) restart() {
+	cfg := h.m.cfg
+	cfg.SavedState = h.saved
+	h.m = New(cfg)
+}
+
 func mustDCGMPolicy(t *testing.T, suppressed []string, overrides map[string]string) *DCGMPolicy {
 	t.Helper()
 
@@ -1515,6 +1522,8 @@ func TestDCGMGuardProtection_BusyFilterTruncationAndTimerResets(t *testing.T) {
 			DCGMGPUCollection: map[string]statefile.GPUOutageState{
 				"GPU-1": {PCI: "0000:1a:00.0"},
 			},
+			DCGMInventory:      map[string]string{"GPU-1": "0000:1a:00.0"},
+			DCGMHeldRecoveries: []statefile.HeldRecovery{{CheckName: DCGMWatchMem, GPUUUID: "GPU-0", PCI: "0000:1a:00.0"}},
 		}
 		h := newDCGMHarness(t, func(cfg *Config) {
 			cfg.DCGM.Enabled = false
@@ -1526,6 +1535,8 @@ func TestDCGMGuardProtection_BusyFilterTruncationAndTimerResets(t *testing.T) {
 
 		assert.True(t, h.saved.DCGMConnectivity)
 		assert.Equal(t, savedIn.DCGMGPUCollection, h.saved.DCGMGPUCollection)
+		assert.Equal(t, savedIn.DCGMInventory, h.saved.DCGMInventory)
+		assert.Equal(t, savedIn.DCGMHeldRecoveries, h.saved.DCGMHeldRecoveries)
 	})
 }
 
@@ -1856,12 +1867,11 @@ func TestDCGMGPUCollection_SamePCIReplacementClearsStaleUUIDWhileMissingStaysFau
 		}
 	})
 
-	// Unhealthy replacement at 0000:1a:00.0 (PASS + UNKNOWN) and another empty-PCI GPU must NOT clear
-	// GPU-OLD or GPU-NOPCI.
+	// Unhealthy replacement at 0000:1a:00.0 (PASS + UNKNOWN) and another GPU must NOT clear GPU-OLD or GPU-NOPCI.
 	gpuNewPass := dcgmResult("dcgm_health_row_remap_failure", "gpu", verdict.Pass, "GPU-NEW", "00000000:1A:00.0")
 	gpuNewErr := dcgmUnknownResult("dcgm_health_pci_replay_rate", "pcie", []string{"GPU-NEW"}, "DCGM_ST_NVML_ERROR")
-	otherNoPCI := dcgmResult("dcgm_health_row_remap_failure", "gpu", verdict.Pass, "GPU-OTHER", "")
-	h.poll(gpuNewPass, gpuNewErr, otherNoPCI)
+	other := dcgmResult("dcgm_health_row_remap_failure", "gpu", verdict.Pass, "GPU-OTHER", "00000000:1C:00.0")
+	h.poll(gpuNewPass, gpuNewErr, other)
 	require.Len(t, h.batches, 1) // only connectivity + watch baselines
 
 	for _, e := range h.batches[0] {
@@ -1870,7 +1880,7 @@ func TestDCGMGPUCollection_SamePCIReplacementClearsStaleUUIDWhileMissingStaysFau
 
 	// GPU-NEW is now clean in GPU-OLD's PCI slot; GPU-GONE is absent and GPU-NOPCI has empty PCI.
 	// Only GPU-OLD recovers; GPU-GONE, GPU-NOPCI, and node-level stay faulted.
-	h.poll(gpuNewPass, otherNoPCI)
+	h.poll(gpuNewPass, other)
 	require.Len(t, h.batches, 2)
 
 	var recovered []string
@@ -1891,9 +1901,11 @@ func TestDCGMGPUCollection_SamePCIReplacementClearsStaleUUIDWhileMissingStaysFau
 	assert.Contains(t, h.saved.DCGMGPUCollection, "")
 	assert.NotContains(t, h.saved.DCGMGPUCollection, "GPU-OLD")
 
-	// Once GPU-NEW-2 takes GPU-GONE's slot and GPU-NOPCI itself reports clean, all remaining outages clear.
+	// Once GPU-NEW-2 takes GPU-GONE's slot while the node is down and GPU-NOPCI itself reports clean, all
+	// remaining outages clear.
 	gpuNew2 := dcgmResult("dcgm_health_row_remap_failure", "gpu", verdict.Pass, "GPU-NEW-2", "00000000:1B:00.0")
-	gpuNoPCIPass := dcgmResult("dcgm_health_row_remap_failure", "gpu", verdict.Pass, "GPU-NOPCI", "")
+	gpuNoPCIPass := dcgmResult("dcgm_health_row_remap_failure", "gpu", verdict.Pass, "GPU-NOPCI", "00000000:1D:00.0")
+	h.restart()
 	h.poll(gpuNewPass, gpuNew2, gpuNoPCIPass)
 	require.Len(t, h.batches, 3)
 	assert.Empty(t, h.saved.DCGMGPUCollection)
