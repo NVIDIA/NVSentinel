@@ -99,7 +99,7 @@ db.$MONGODB_COLLECTION_NAME.createIndex({
 // The index above is multikey on entitiesimpacted, so it emits several keys per
 // document. These two are not multikey and emit one key per document, and they
 // put the equality fields the rules filter on ahead of the time range.
-// 16 of the 22 shipped rules filter on ishealthy.
+// 17 of the 22 shipped rules filter on ishealthy.
 db.$MONGODB_COLLECTION_NAME.createIndex({
   'healthevent.nodename': 1,
   'healthevent.ishealthy': 1,
