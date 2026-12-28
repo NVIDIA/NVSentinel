@@ -193,6 +193,7 @@ type ProcessResult string
 
 const (
 	ProcessResultProcessed  ProcessResult = "processed"
+	ProcessResultDeferred   ProcessResult = "deferred"
 	ProcessResultSkipped    ProcessResult = "skipped"
 	ProcessResultSuperseded ProcessResult = "superseded"
 	ProcessResultInvalid    ProcessResult = "invalid"
@@ -489,6 +490,8 @@ func recoverStoredEvent(
 	if superseded {
 		return &StoredEventCompletion{DocumentID: documentID, Result: ProcessResultSuperseded}, nil
 	}
+
+	ctx = WithRecoveryPosition(ctx, resolver.store, event.parsed.HealthEvent, event.record.CreatedAt, documentID.String)
 
 	result, err := processor.ProcessStoredEvent(
 		withRecoveryEffects(ctx, effects), event.parsed, documentID.String)
