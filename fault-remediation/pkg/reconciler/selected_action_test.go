@@ -228,7 +228,7 @@ func TestCloseStaleEquivalentEvents_RecordedAction(t *testing.T) {
 		},
 	}
 
-	err := r.closeStaleEquivalentEvents(context.Background(), nodeName, model.UnQuarantined, state, mockStore)
+	err := r.closeStaleEquivalentEvents(context.Background(), nodeName, model.UnQuarantined, time.Time{}, state, mockStore)
 	require.NoError(t, err)
 
 	require.Contains(t, updates, "decided-restart", "the restart CR covers the event decided as a restart")
