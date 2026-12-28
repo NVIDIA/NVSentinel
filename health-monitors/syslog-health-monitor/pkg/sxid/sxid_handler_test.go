@@ -15,12 +15,15 @@
 package sxid
 
 import (
+	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -286,6 +289,121 @@ func TestProcessLineSwitchScopeFatalSXID(t *testing.T) {
 	assert.Equal(t, "0000:05:00.0", event.EntitiesImpacted[1].EntityValue)
 }
 
+func sxidCount(t *testing.T, errCode, link, nvswitch string) float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	want := map[string]string{"node": "test-node", "err_code": errCode, "link": link, "nvswitch": nvswitch}
+
+	for _, family := range families {
+		if family.GetName() != "syslog_health_monitor_sxid_errors" {
+			continue
+		}
+
+		for _, metric := range family.GetMetric() {
+			got := make(map[string]string)
+			for _, label := range metric.GetLabel() {
+				got[label.GetName()] = label.GetValue()
+			}
+
+			if maps.Equal(want, got) {
+				return metric.GetCounter().GetValue()
+			}
+		}
+	}
+
+	return 0
+}
+
+// The metadata file lists only the NVLinks that were up when the metadata collector ran. A link SXid must still
+// reach the pipeline when the GPU behind the link is unknown.
+func TestProcessLineLinkSXIDWithoutGPU(t *testing.T) {
+	metadataJSON := `{
+		"version": "1.0",
+		"gpus": [
+			{
+				"gpu_id": 1,
+				"uuid": "GPU-aaaabbbb-cccc-dddd-eeee-ffffffffffff",
+				"pci_address": "0000:18:00.0",
+				"nvlinks": [{"link_id": 2, "remote_pci_address": "0000:c3:00.0", "remote_link_id": 28}]
+			}
+		],
+		"nvswitches": ["0000:c3:00.0"]
+	}`
+
+	metadataPath := filepath.Join(t.TempDir(), "gpu_metadata.json")
+	require.NoError(t, os.WriteFile(metadataPath, []byte(metadataJSON), 0o644))
+
+	testCases := []struct {
+		name           string
+		metadataPath   string
+		pci            string
+		severity       string
+		expectedFatal  bool
+		expectedAction pb.RecommendedAction
+	}{
+		{
+			name:           "Link not in the metadata",
+			metadataPath:   metadataPath,
+			pci:            "0000:c3:00.0",
+			severity:       "Fatal",
+			expectedFatal:  true,
+			expectedAction: pb.RecommendedAction_CONTACT_SUPPORT,
+		},
+		{
+			name:           "NVSwitch not in the metadata",
+			metadataPath:   metadataPath,
+			pci:            "0000:c4:00.0",
+			severity:       "Fatal",
+			expectedFatal:  true,
+			expectedAction: pb.RecommendedAction_CONTACT_SUPPORT,
+		},
+		{
+			name:           "No metadata file",
+			metadataPath:   filepath.Join(t.TempDir(), "missing.json"),
+			pci:            "0000:c3:00.0",
+			severity:       "Non-fatal",
+			expectedFatal:  false,
+			expectedAction: pb.RecommendedAction_NONE,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			handler, err := NewSXIDHandler("test-node", "test-agent", "NVSWITCH", "sxid-check", tc.metadataPath,
+				pb.ProcessingStrategy_EXECUTE_REMEDIATION)
+			require.NoError(t, err)
+
+			before := sxidCount(t, "24007", "31", "2")
+
+			message := fmt.Sprintf("nvidia-nvswitch2: SXid (PCI:%s): 24007, %s, Link 31 sourcetrack timeout error (First)",
+				tc.pci, tc.severity)
+			events, err := handler.ProcessLine(message)
+
+			require.NoError(t, err)
+			require.NotNil(t, events)
+			require.Len(t, events.Events, 1)
+
+			event := events.Events[0]
+			assert.Equal(t, message, event.Message)
+			assert.Equal(t, []string{"24007"}, event.ErrorCode)
+			assert.Equal(t, tc.expectedFatal, event.IsFatal)
+			assert.False(t, event.IsHealthy)
+			assert.Equal(t, tc.expectedAction, event.RecommendedAction)
+
+			entities := make([]string, 0, len(event.EntitiesImpacted))
+			for _, entity := range event.EntitiesImpacted {
+				entities = append(entities, entity.EntityType+"="+entity.EntityValue)
+			}
+
+			assert.Equal(t, []string{"NVSWITCH=2", "PCI=" + tc.pci, "NVLINK=31"}, entities)
+			assert.Equal(t, before+1, sxidCount(t, "24007", "31", "2"), "the error must be counted")
+		})
+	}
+}
+
 func TestProcessLine(t *testing.T) {
 	testCases := []struct {
 		name        string
@@ -308,8 +426,8 @@ func TestProcessLine(t *testing.T) {
 		{
 			name:        "Valid SXID but topology unavailable",
 			message:     "[123] nvidia-nvswitch3: SXid (PCI:0000:c1:00.0): 28006, Non-fatal, Link 46 MC TS crumbstore MCTO (First)",
-			expectEvent: false,
-			expectError: true, // getGPUID will fail without topology
+			expectEvent: true,
+			expectError: false,
 		},
 	}
 
