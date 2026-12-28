@@ -144,6 +144,26 @@ func TestDecideCandidates_EscalationLadder_FollowsTheNextStepOfTheFault(t *testi
 				Request: "tier-1"}},
 		},
 		{
+			name:       "write before the end of a failed last ExternalRemediationRequest gives remediation-failed",
+			actions:    externalLadderActions,
+			fault:      nodeLadderFault(30, "RESTART_VM", "EXTERNAL"),
+			records:    []datastore.RemediationRecord{ladderTier("EXTERNAL", "tier-2", datastore.RecordStateFailed)},
+			ladders:    []datastore.Escalation{{Key: key, Ladder: []string{"RESTART_VM", "EXTERNAL"}, Tier: 2, Request: "tier-2"}},
+			crStates:   map[string]crstatus.CRState{"tier-2": crstatus.CRStateFailed},
+			wantLabel:  statemanager.RemediationFailedLabelValue,
+			wantLadder: []datastore.Escalation{{Key: key, Ladder: []string{"RESTART_VM", "EXTERNAL"}, Tier: 2, Request: "tier-2"}},
+		},
+		{
+			name:       "write before the end of a deleted last ExternalRemediationRequest does not fail",
+			actions:    externalLadderActions,
+			fault:      nodeLadderFault(30, "RESTART_VM", "EXTERNAL"),
+			records:    []datastore.RemediationRecord{ladderTier("EXTERNAL", "tier-2", datastore.RecordStateFailed)},
+			ladders:    []datastore.Escalation{{Key: key, Ladder: []string{"RESTART_VM", "EXTERNAL"}, Tier: 2, Request: "tier-2"}},
+			crStates:   map[string]crstatus.CRState{"tier-2": crstatus.CRStateNotFound},
+			wantLabel:  statemanager.RemediationSucceededLabelValue,
+			wantLadder: []datastore.Escalation{{Key: key, Ladder: []string{"RESTART_VM", "EXTERNAL"}, Tier: 2, Request: "tier-2"}},
+		},
+		{
 			name:    "write after a succeeded tier starts the next tier",
 			fault:   nodeLadderFault(35, reboots...),
 			records: []datastore.RemediationRecord{ladderTier("RESTART_VM", "tier-1", datastore.RecordStateSucceeded)},
@@ -308,6 +328,7 @@ func TestDecideCandidates_EndedRecordWithNoEnd_WaitsForTheNextWrite(t *testing.T
 			require.NotNil(t, store.written, "the pass writes the end of the record")
 			rec.Finished = 40
 			assert.Equal(t, []datastore.RemediationRecord{rec}, store.written.Remediations, "no next tier")
+			assert.Equal(t, datastore.OrderKey(40), store.written.ReportAgainUpTo, "the connector reports the fault again")
 			assert.Equal(t, []datastore.Escalation{{Key: key, Ladder: reboots, Tier: 1, Request: "tier-1"}},
 				store.written.Escalations)
 		})

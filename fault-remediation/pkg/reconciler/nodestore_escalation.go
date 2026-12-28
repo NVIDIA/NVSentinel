@@ -138,7 +138,7 @@ func (r *FaultRemediationReconciler) decideLadder(ctx context.Context, p *nodePa
 	case rec.State == datastore.RecordStateRunning:
 		return outcomeSucceeded, true
 	case f.Order <= rec.Finished:
-		return r.endedTierOutcome(e, rec), true
+		return r.endedTierOutcome(ctx, p, e, rec), true
 	}
 
 	return r.climbLadder(ctx, p, d, f, drain, e, rec)
@@ -160,6 +160,8 @@ func (r *FaultRemediationReconciler) tierRecord(s *datastore.RemediationStatus,
 // fault-remediation ends a record with no end, because it does not know the field. Its write also replaces the list of
 // records. With no end, each write of the fault looks like a write after the end, and the fault would take the next
 // step with no new report. So the pass sets the end to the Latest of the pass, and the next write of the fault decides.
+// The connector can have written the repeat that the older release asked for before this end, so the pass also asks
+// for a report again up to its Latest.
 func (r *FaultRemediationReconciler) keepEnd(ctx context.Context, p *nodePass, d *decisions,
 	e *datastore.Escalation, rec *datastore.RemediationRecord) {
 	if rec.Finished != 0 || (rec.State != datastore.RecordStateSucceeded && rec.State != datastore.RecordStateFailed) {
@@ -170,28 +172,46 @@ func (r *FaultRemediationReconciler) keepEnd(ctx context.Context, p *nodePass, d
 		"fault", e.Key, "tier", e.Tier, "request", rec.Request, "end", p.v.Latest)
 
 	rec.Finished, d.ended = p.v.Latest, true
+	d.next.ReportAgainUpTo = max(d.next.ReportAgainUpTo, p.v.Latest)
 }
 
 // endedTierOutcome returns the label outcome of a fault whose tier ended in the record rec and that the connector has
 // not written again since. An ended ladder gives remediation-failed (ADR-083). A failed maintenance CR that leaves no
 // later maintenance tier also gives remediation-failed: the last tier, or a tier before CONTACT_SUPPORT. A Failed
-// ExternalRemediationRequest record can be a deleted request, which gives the node back, so the next write of the
-// fault decides it. While a later maintenance tier can still run, the node does not look like it needs an operator.
-func (r *FaultRemediationReconciler) endedTierOutcome(e *datastore.Escalation,
+// ExternalRemediationRequest record can also be a deleted request, which gives the node back, so the pass reads the
+// request. While a later maintenance tier can still run, the node does not look like it needs an operator.
+func (r *FaultRemediationReconciler) endedTierOutcome(ctx context.Context, p *nodePass, e *datastore.Escalation,
 	rec *datastore.RemediationRecord) candidateOutcome {
 	if e.Ended {
 		return outcomeFailed
 	}
 
-	if rec.State == datastore.RecordStateFailed && !escalation.IsHandoff(rec.Action, r.actions()) {
-		switch escalation.NextStep(e.Ladder, e.Tier, false, func(string) bool { return true }) {
-		case escalation.StepEnd, escalation.StepHandoff:
-			return outcomeFailed
-		case escalation.StepNext, escalation.StepReturned, escalation.StepNarrowDrain:
-		}
+	if rec.State != datastore.RecordStateFailed || !lastMaintenanceTier(e) {
+		return outcomeSucceeded
 	}
 
-	return outcomeSucceeded
+	state, ok := r.tierState(ctx, p, rec)
+
+	switch {
+	case !ok:
+		return outcomeNone // the pass reports the read error, so the node backs off
+	case state == crstatus.CRStateFailed:
+		return outcomeFailed
+	default:
+		return outcomeSucceeded
+	}
+}
+
+// lastMaintenanceTier reports whether no maintenance CR can follow the current tier of e: it is the last tier, or the
+// next tier is CONTACT_SUPPORT.
+func lastMaintenanceTier(e *datastore.Escalation) bool {
+	switch escalation.NextStep(e.Ladder, e.Tier, false, func(string) bool { return true }) {
+	case escalation.StepEnd, escalation.StepHandoff:
+		return true
+	case escalation.StepNext, escalation.StepReturned, escalation.StepNarrowDrain:
+	}
+
+	return false
 }
 
 // exemptFromCap reports whether the attempt cap skips the record rec when its maintenance CR is created for the fault
