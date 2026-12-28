@@ -249,6 +249,8 @@ global:
   imagePullSecrets: []
 ```
 
+Each NVSentinel component runs under its own ServiceAccount, not the namespace's `default` one. If you attached pull secrets to the `default` ServiceAccount, the components no longer inherit them. List the secrets in `global.imagePullSecrets` before you upgrade.
+
 ### SELinux
 
 This value sets the SELinux options for the pods that share host directories and do not run privileged:

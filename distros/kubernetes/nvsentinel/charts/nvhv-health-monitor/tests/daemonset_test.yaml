@@ -43,8 +43,9 @@ tests:
           path: spec.template.spec.initContainers[1].startupProbe
       - notExists:
           path: spec.template.spec.initContainers[1].livenessProbe
-      - notExists:
+      - equal:
           path: spec.template.spec.serviceAccountName
+          value: nvhv-health-monitor
       - equal:
           path: spec.template.spec.automountServiceAccountToken
           value: false
@@ -569,8 +570,9 @@ tests:
       dcgm.enabled: true
       dcgm.processingStrategy: EXECUTE_REMEDIATION
     asserts:
-      - notExists:
+      - equal:
           path: spec.template.spec.serviceAccountName
+          value: nvhv-health-monitor
       - notContains:
           path: spec.template.spec.volumes
           content:

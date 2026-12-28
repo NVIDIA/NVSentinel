@@ -11,9 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# The chart mounts its own /etc/nginx/nginx.conf and conf.d/default.conf. A
+# replacement image needs an nginx built with ngx_http_dav_module, and images
+# for every node architecture you run.
 image:
-  repository: docker.io/bitnamilegacy/nginx
-  tag: 1.27.2-debian-12-r2
+  repository: docker.io/nginx/nginx-unprivileged
+  tag: "1.30.9-alpine"
   pullPolicy: IfNotPresent
 
 initImage:

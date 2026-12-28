@@ -43,10 +43,11 @@ tests:
       - notExists:
           path: spec.template.metadata.annotations["checksum/config"]
 
-  - it: must run without the mapper's ServiceAccount and without a token
+  - it: must run as its own ServiceAccount, not the mapper's, and without a token
     asserts:
-      - notExists:
+      - equal:
           path: spec.template.spec.serviceAccountName
+          value: nvidia-metadata-collector
       - equal:
           path: spec.template.spec.automountServiceAccountToken
           value: false

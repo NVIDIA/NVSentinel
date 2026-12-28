@@ -42,6 +42,8 @@ spec:
       {{- $xid := eq (include "nvhv-health-monitor.xidEnabled" .) "true" }}
       {{- /* Root only with Xid on, to read the host journal, which root owns. */}}
       {{- $monitorUID := ternary 0 65532 $xid }}
+      serviceAccountName: {{ include "nvhv-health-monitor.fullname" . }}
+      # The monitor and the NVHV sidecar do not call the Kubernetes API.
       automountServiceAccountToken: false
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:

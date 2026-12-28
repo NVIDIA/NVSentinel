@@ -21,6 +21,10 @@ FROM public.ecr.aws/docker/library/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe6
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG KUBECTL_VERSION=v1.35.10
+# The registry build cache reuses the apt layer below until the base image or this
+# value changes. Set it to the current date to install the latest Ubuntu security
+# fixes for installed packages (for example curl, tar and sudo).
+ARG APT_REFRESH_DATE=2026-12-21
 
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \

@@ -39,6 +39,7 @@ import (
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
 	"github.com/nvidia/nvsentinel/node-drainer/pkg/metrics"
+	"github.com/nvidia/nvsentinel/node-drainer/pkg/queue"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
@@ -825,12 +826,17 @@ func TestFindEvictablePodsInNamespaceAndNode_DRAClaims_DetectsGPURequests(t *tes
 	client, err := kubernetes.NewForConfig(cfg)
 	require.NoError(t, err)
 
-	const namespace = "workload"
+	const (
+		namespace      = "workload"
+		otherNamespace = "other-workload"
+	)
 
-	_, err = client.CoreV1().Namespaces().Create(ctx, &v1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{Name: namespace},
-	}, metav1.CreateOptions{})
-	require.NoError(t, err)
+	for _, name := range []string{namespace, otherNamespace} {
+		_, err = client.CoreV1().Namespaces().Create(ctx, &v1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+		}, metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
 
 	for claimName, deviceClassName := range map[string]string{
 		"gpu-claim":          "gpu.nvidia.com",
@@ -1108,6 +1114,22 @@ func TestFindEvictablePodsInNamespaceAndNode_DRAClaims_DetectsGPURequests(t *tes
 			_, err = client.CoreV1().Pods(namespace).UpdateStatus(ctx, created, metav1.UpdateOptions{})
 			require.NoError(t, err)
 		}
+
+		if tt.wantGPUOnlyErr != "" {
+			// A GPU pod of another namespace on the node, for a timeout pass that cannot check this namespace.
+			_, err = client.CoreV1().Pods(otherNamespace).Create(ctx, &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: otherNamespace},
+				Spec: v1.PodSpec{
+					NodeName: pod.Spec.NodeName,
+					Containers: []v1.Container{{
+						Name: "workload", Image: "workload:latest", Resources: v1.ResourceRequirements{
+							Limits: v1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")},
+						},
+					}},
+				},
+			}, metav1.CreateOptions{})
+			require.NoError(t, err)
+		}
 	}
 
 	informers, err := NewInformers(client, 0, new(5), true, modeltest.GPUEntityTypes(), false, "", NodeFields(nil))
@@ -1136,6 +1158,17 @@ func TestFindEvictablePodsInNamespaceAndNode_DRAClaims_DetectsGPURequests(t *tes
 				err = informers.DeletePodsAfterTimeout(ctx, nodeName, []string{namespace}, 1, event, nil)
 				require.ErrorContains(t, err, "could not check every namespace",
 					"timeout path must requeue instead of force deleting nothing")
+				require.NotErrorIs(t, err, queue.ErrDrainInProgress, "a failed check is a failure")
+
+				// A pod of the other namespace stays on the node. A pass that leaves it is a wait. It is a failure
+				// when it also could not check a namespace.
+				err = informers.DeletePodsAfterTimeout(ctx, nodeName, []string{otherNamespace}, 120, event, nil)
+				require.ErrorIs(t, err, queue.ErrDrainInProgress)
+
+				err = informers.DeletePodsAfterTimeout(ctx, nodeName, []string{namespace, otherNamespace}, 120,
+					event, nil)
+				require.ErrorContains(t, err, "waiting for 1 pods")
+				require.NotErrorIs(t, err, queue.ErrDrainInProgress, "a failed check is a failure while a pod stays")
 			} else {
 				require.NoError(t, err)
 				assert.Len(t, pods, tt.wantGPUOnlyPods)

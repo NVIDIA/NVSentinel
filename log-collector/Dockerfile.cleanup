@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-FROM public.ecr.aws/docker/library/python:3.15-alpine@sha256:ea999940db7b53a00bca06859e4f9e029f432f6c9a30a5138ef3a6e74925d568 AS build
+FROM public.ecr.aws/docker/library/python:3.15-alpine@sha256:13776e2caf0d34b5e76aedb7cec8682d4912b694e2cfda15ec7391124c1d211b AS build
 
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install poetry==2.5.1 poetry-plugin-export==1.10.1
@@ -31,9 +31,11 @@ RUN --mount=type=cache,target=/tmp/poetry_cache \
     poetry build --format wheel 
 RUN poetry export --format requirements.txt --output constraints.txt --without-hashes
 
-FROM public.ecr.aws/docker/library/python:3.15-alpine@sha256:ea999940db7b53a00bca06859e4f9e029f432f6c9a30a5138ef3a6e74925d568 AS runtime
+FROM public.ecr.aws/docker/library/python:3.15-alpine@sha256:13776e2caf0d34b5e76aedb7cec8682d4912b694e2cfda15ec7391124c1d211b AS runtime
 
 ENV PYTHONUNBUFFERED=1
+
+RUN apk upgrade --no-cache
 
 COPY --from=build /app/dist/*.whl ./
 COPY --from=build /app/constraints.txt ./

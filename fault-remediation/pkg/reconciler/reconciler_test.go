@@ -132,6 +132,7 @@ type mockStatusChecker struct {
 	states     []crstatus.CRState
 	stateByCR  map[string]crstatus.CRState
 	errByCR    map[string]error
+	finishedAt map[string]time.Time
 	callCount  int
 }
 
@@ -141,6 +142,13 @@ func (statusChecker *mockStatusChecker) GetCRState(_ context.Context, _, crName,
 	}
 
 	return statusChecker.crState(crName), nil
+}
+
+func (statusChecker *mockStatusChecker) GetCRResult(ctx context.Context, actionName, crName,
+	group string) (crstatus.CRState, time.Time, error) {
+	state, err := statusChecker.GetCRState(ctx, actionName, crName, group)
+
+	return state, statusChecker.finishedAt[crName], err
 }
 
 func (statusChecker *mockStatusChecker) crState(crName string) crstatus.CRState {
@@ -278,19 +286,37 @@ func (m *MockNodeAnnotationManager) GetRemediationState(ctx context.Context, nod
 }
 
 func (m *MockNodeAnnotationManager) PrepareRemediationAttempt(ctx context.Context,
-	nodeName string) (*annotation.RemediationStateAnnotation, error) {
+	nodeName string, _ time.Time) (*annotation.RemediationStateAnnotation, error) {
 	state, _, err := m.GetRemediationState(ctx, nodeName)
 	return state, err
 }
 
 func (m *MockNodeAnnotationManager) UpdateRemediationState(ctx context.Context, nodeName string,
-	group string, crName string, actionName string) error {
+	group string, crName string, actionName string, _ *annotation.EscalationTier) error {
 	if m.existingCRs == nil {
 		m.existingCRs = make(map[string]string)
 	}
 
 	m.existingCRs[group] = crName
 
+	return nil
+}
+
+func (m *MockNodeAnnotationManager) RecordEscalationTier(context.Context, string, annotation.EscalationTier,
+	string, string) error {
+	return nil
+}
+
+func (m *MockNodeAnnotationManager) RecordPendingRequest(context.Context, string, annotation.EscalationTier,
+	string, string) error {
+	return nil
+}
+
+func (m *MockNodeAnnotationManager) EndEscalation(context.Context, string, string) error {
+	return nil
+}
+
+func (m *MockNodeAnnotationManager) ClearEscalation(context.Context, string, string) error {
 	return nil
 }
 
@@ -3569,6 +3595,29 @@ func TestDeletedNodeRemediationEventMarkedTerminal(t *testing.T) {
 	assert.True(t, updated, "expected faultRemediated=false to be written")
 	_, markProcessedCount, _, _ := mockWatcher.GetCallCounts()
 	assert.Equal(t, 1, markProcessedCount, "expected resume token to be marked processed")
+}
+
+func TestMaxAttempts_NewQuarantineRetriesFailedPreparation(t *testing.T) {
+	start := time.Now()
+	store := &MockHealthEventStore{}
+	stored := store.trackQuarantine(start)
+	client := &MockK8sClient{configOverride: &config.TomlConfig{MaxRemediationAttempts: 1}}
+	r := FaultRemediationReconciler{
+		Config:            ReconcilerConfig{RemediationClient: client},
+		annotationManager: &MockNodeAnnotationManager{getRemediationStateErr: context.DeadlineExceeded},
+	}
+	event := &events.HealthEventDoc{HealthEvent: &protos.HealthEvent{NodeName: "node"},
+		HealthEventStatus: &protos.HealthEventStatus{NodeQuarantined: string(datastore.Quarantined)}, CreatedAt: start}
+	_, _, err, stop := r.groupConfigOrSkip(t.Context(), &ladderEvent{doc: event, store: store})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.True(t, stop, "do not charge an attempt against the old session")
+	require.Nil(t, stored.HealthEventStatus.RemediationDecision)
+
+	// A delayed event must not prepare the newer quarantine.
+	event.CreatedAt = start.Add(-time.Minute)
+	state, err := r.prepareNewQuarantine(t.Context(), store, event)
+	require.NoError(t, err)
+	require.Nil(t, state)
 }
 
 func TestDeletedNodeCancellationEventMarkedTerminal(t *testing.T) {

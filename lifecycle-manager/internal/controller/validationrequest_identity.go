@@ -22,6 +22,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/nvidia/nvsentinel/lifecycle-manager/api/v1alpha1"
 )
@@ -54,7 +55,7 @@ func (r *ValidationRequestReconciler) saveProviders(ctx context.Context, vr *v1a
 		return fmt.Errorf("encode providers for request %q: %w", vr.Name, err)
 	}
 
-	// The update returns the persisted status, without the groups just calculated in memory.
+	// Persist only the annotation, not the handoff tests resolved locally in spec.
 	updated := vr.DeepCopy()
 	if updated.Annotations == nil {
 		updated.Annotations = make(map[string]string)
@@ -62,7 +63,8 @@ func (r *ValidationRequestReconciler) saveProviders(ctx context.Context, vr *v1a
 
 	updated.Annotations[v1alpha1.ValidationProvidersAnnotation] = string(value)
 
-	if err := r.Update(ctx, updated); err != nil {
+	patch := client.MergeFromWithOptions(vr, client.MergeFromWithOptimisticLock{})
+	if err := r.Patch(ctx, updated, patch); err != nil {
 		return fmt.Errorf("record providers for request %q: %w", vr.Name, err)
 	}
 

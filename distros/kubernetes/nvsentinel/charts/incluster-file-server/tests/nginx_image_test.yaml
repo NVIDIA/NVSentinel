@@ -1,0 +1,222 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+suite: nginx image and its layout (deployment)
+templates:
+  - templates/deployment.yaml
+  # deployment.yaml includes this file for its checksum/config annotation.
+  - templates/configmap-nginx.yaml
+set:
+  global.image.tag: test
+tests:
+  - it: defaults to the maintained nginx-unprivileged image
+    template: templates/deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "nginx")].image
+          value: docker.io/nginx/nginx-unprivileged:1.30.9-alpine
+
+  - it: uses an overridden image
+    template: templates/deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    set:
+      image.repository: registry.example.com/mirror/nginx-unprivileged
+      image.tag: "1.30.9-alpine"
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "nginx")].image
+          value: registry.example.com/mirror/nginx-unprivileged:1.30.9-alpine
+
+  - it: runs nginx as UID/GID 1001 without privilege escalation on port 8080
+    template: templates/deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "nginx")].securityContext
+          value:
+            runAsUser: 1001
+            runAsGroup: 1001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "nginx")].ports
+          value:
+            - name: http
+              containerPort: 8080
+
+  - it: mounts the chart's nginx.conf and server block where the image reads them
+    template: templates/deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "nginx")].volumeMounts
+          content:
+            name: nginx-conf
+            mountPath: /etc/nginx/nginx.conf
+            subPath: nginx.conf
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "nginx")].volumeMounts
+          content:
+            name: nginx-conf
+            mountPath: /etc/nginx/conf.d/default.conf
+            subPath: default.conf
+
+  - it: gives nginx writable emptyDirs for temp files, cache and logs
+    template: templates/deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "nginx")].volumeMounts
+          content:
+            name: nginx-tmp
+            mountPath: /tmp
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "nginx")].volumeMounts
+          content:
+            name: nginx-cache
+            mountPath: /var/cache/nginx
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "nginx")].volumeMounts
+          content:
+            name: nginx-logs
+            mountPath: /var/log/nginx
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: nginx-tmp
+            emptyDir: {}
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: nginx-cache
+            emptyDir: {}
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: nginx-logs
+            emptyDir: {}
+
+  - it: shares the access log volume with the exporter sidecar
+    template: templates/deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "nginx-log-exporter")].volumeMounts
+          content:
+            name: nginx-logs
+            mountPath: /var/log/nginx
+
+  - it: keeps no Bitnami paths
+    template: templates/deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - notMatchRegex:
+          path: spec.template.spec.initContainers[?(@.name == "init-perms")].command[2]
+          pattern: bitnami
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name == "init-perms")].volumeMounts
+          value:
+            - name: artifacts
+              mountPath: /usr/share/nginx/html
+      - notContains:
+          path: spec.template.spec.containers[?(@.name == "nginx")].volumeMounts
+          content:
+            name: nginx-conf
+            mountPath: /opt/bitnami/nginx/conf/server_blocks/file-server.conf
+            subPath: default.conf
+      - notContains:
+          path: spec.template.spec.containers[?(@.name == "nginx")].volumeMounts
+          content:
+            name: nginx-tmp
+            mountPath: /opt/bitnami/nginx/tmp
+---
+suite: nginx image and its layout (config)
+templates:
+  - templates/configmap-nginx.yaml
+tests:
+  - it: writes the pid and temp files to /tmp and the main error log to stderr
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: data["nginx.conf"]
+          pattern: "(?m)^pid /tmp/nginx\\.pid;$"
+      - matchRegex:
+          path: data["nginx.conf"]
+          pattern: "(?m)^error_log /dev/stderr notice;$"
+      - matchRegex:
+          path: data["nginx.conf"]
+          pattern: "(?m)^  client_body_temp_path /tmp/client_temp;$"
+      - matchRegex:
+          path: data["nginx.conf"]
+          pattern: "(?m)^  include /etc/nginx/conf\\.d/\\*\\.conf;$"
+      - notMatchRegex:
+          path: data["nginx.conf"]
+          pattern: "(?m)^\\s*(user|access_log) "
+
+  - it: sends relative redirects, so they work through the Service port
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: data["nginx.conf"]
+          pattern: "(?m)^  absolute_redirect off;$"
+
+  - it: sets X-Frame-Options on every response and hides the nginx version
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: data["nginx.conf"]
+          pattern: "(?m)^  add_header X-Frame-Options SAMEORIGIN always;$"
+      - matchRegex:
+          path: data["nginx.conf"]
+          pattern: "(?m)^  server_tokens off;$"
+      # An add_header in the server block or a location would drop the
+      # inherited X-Frame-Options header there.
+      - notMatchRegex:
+          path: data["default.conf"]
+          pattern: "add_header"
+
+  - it: writes the access log file the exporter reads, in fileserver_format
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: data["default.conf"]
+          pattern: "(?m)^  access_log /var/log/nginx/access\\.log fileserver_format;$"
+      - matchRegex:
+          path: data["log-exporter-config.yml"]
+          pattern: "(?m)^        - /var/log/nginx/access\\.log$"
+
+  - it: accepts WebDAV uploads under /upload/ and lists directories
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: data["default.conf"]
+          pattern: "(?ms)location /upload/ \\{.*create_full_put_path on;.*dav_methods PUT DELETE MKCOL;.*autoindex on;.*disable_symlinks if_not_owner from=/usr/share/nginx/html;.*\\}"
+      - matchRegex:
+          path: data["default.conf"]
+          pattern: "(?ms)location / \\{\\s*root /usr/share/nginx/html;\\s*autoindex on;"

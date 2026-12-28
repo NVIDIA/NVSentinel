@@ -176,6 +176,28 @@ func (healthEventStore) FindHealthEventsByQueryBatched(
 	return ErrNoEventHistory
 }
 
+func (healthEventStore) CountHealthEvents(context.Context, datastore.HealthEventHistoryQuery) (int64, error) {
+	return 0, ErrNoEventHistory
+}
+
+func (healthEventStore) CountDistinctHealthEvents(
+	context.Context, datastore.HealthEventHistoryQuery, []datastore.HistoryKey,
+) (int64, error) {
+	return 0, ErrNoEventHistory
+}
+
+func (healthEventStore) CountHealthEventBursts(
+	context.Context, datastore.HealthEventHistoryQuery, datastore.BurstsQuery,
+) (datastore.BurstsResult, error) {
+	return datastore.BurstsResult{}, ErrNoEventHistory
+}
+
+func (healthEventStore) CountSoloGroups(
+	context.Context, datastore.HealthEventHistoryQuery, datastore.SoloQuery,
+) (int64, error) {
+	return 0, ErrNoEventHistory
+}
+
 // CheckCRD checks that the installed NodeHealth CRD has each field of the NodeHealth type under path. Each
 // element of path names an object field, such as "spec" for the platform connector, or "status" and then
 // "faultQuarantine" for fault-quarantine. helm upgrade does not update CRDs, so each component calls it at

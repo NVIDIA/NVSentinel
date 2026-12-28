@@ -18,8 +18,13 @@ package crstatus
 
 import (
 	"context"
+	"time"
 )
 
 type CRStatusCheckerInterface interface {
 	GetCRState(ctx context.Context, actionName, crName, group string) (CRState, error)
+
+	// GetCRResult is GetCRState that also returns the lastTransitionTime of the complete condition of a CR that
+	// finished. The time is zero for a CR that has not finished or does not exist, or that has no such time.
+	GetCRResult(ctx context.Context, actionName, crName, group string) (CRState, time.Time, error)
 }

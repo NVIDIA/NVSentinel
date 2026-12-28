@@ -22,6 +22,13 @@ import (
 	"math"
 	"sync"
 	"time"
+
+	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/metrics"
+)
+
+const (
+	// DefaultGroup is the name of the cluster breaker in the group label of its metrics.
+	DefaultGroup = metrics.ClusterBreakerGroup
 )
 
 type CursorMode string
@@ -126,6 +133,10 @@ type Config struct {
 	// limit of one node on 10 or fewer GPU nodes. With that limit, the first quarantine trips the breaker at the
 	// release of the node.
 	StandingFloor int
+
+	// Group is the name of this breaker in the group label of its metrics. An empty value
+	// is the cluster breaker, which is reported as "default".
+	Group string
 
 	// K8sClient provides operations for node counts and ConfigMap state persistence
 	K8sClient K8sClientOperations

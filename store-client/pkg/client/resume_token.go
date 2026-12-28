@@ -86,6 +86,17 @@ func (w *resumeControlChangeStreamWatcher) LagState() (lastEmptyBatch, lastEvent
 
 var _ lagstate.Provider = (*resumeControlChangeStreamWatcher)(nil)
 
+// HasConfirmedResumeToken forwards resume-position reporting to the wrapped watcher when supported.
+func (w *resumeControlChangeStreamWatcher) HasConfirmedResumeToken() (bool, bool) {
+	if reporter, ok := w.ChangeStreamWatcher.(ResumePositionReporter); ok {
+		return reporter.HasConfirmedResumeToken()
+	}
+
+	return false, false
+}
+
+var _ ResumePositionReporter = (*resumeControlChangeStreamWatcher)(nil)
+
 // GetUnprocessedEventCount forwards backlog metrics to the wrapped watcher when supported.
 func (w *resumeControlChangeStreamWatcher) GetUnprocessedEventCount(
 	ctx context.Context,

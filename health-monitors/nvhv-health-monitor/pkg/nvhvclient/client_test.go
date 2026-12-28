@@ -83,7 +83,7 @@ func sampleVerdict() *verdict.Verdict {
 				RecoveryAction: &verdict.RecoveryAction{ToCode: "0x4"},
 			}, {
 				XidCode: 149, Message: "NVRM: Xid (PCI:0000:1b:00): 149, ...", Sequence: 5,
-				NVLink5: &verdict.NVLink5Detail{SubComponent: "NETIR", Fatal: true}, GPC: new(int64(0)), SM: new(int64(2)),
+				NVLink5: &verdict.NVLink5Detail{SubComponent: "NETIR"}, GPC: new(int64(0)), SM: new(int64(2)),
 			}},
 		}},
 	}
