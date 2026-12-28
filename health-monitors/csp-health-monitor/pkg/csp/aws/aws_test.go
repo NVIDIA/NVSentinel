@@ -37,6 +37,7 @@ import (
 
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/health-monitors/csp-health-monitor/pkg/config"
+	"github.com/nvidia/nvsentinel/health-monitors/csp-health-monitor/pkg/datastore"
 	eventpkg "github.com/nvidia/nvsentinel/health-monitors/csp-health-monitor/pkg/event"
 	"github.com/nvidia/nvsentinel/health-monitors/csp-health-monitor/pkg/model"
 )
@@ -596,6 +597,62 @@ func TestErrorScenario(t *testing.T) {
 	default:
 		// This is expected, no events should be present
 	}
+}
+
+// noActiveEventsStore is a datastore without checkpoints or active events.
+type noActiveEventsStore struct {
+	datastore.Store
+}
+
+func (noActiveEventsStore) GetLastProcessedEventTimestampByCSP(
+	context.Context, string, model.CSP, string,
+) (time.Time, bool, error) {
+	return time.Time{}, false, nil
+}
+
+func (noActiveEventsStore) FindActiveEventsByStatuses(
+	context.Context, model.CSP, []string,
+) ([]model.MaintenanceEvent, error) {
+	return nil, nil
+}
+
+// TestFailedPollIsRetriedFromSameStartTime tests that the time window of a poll
+// that could not list events is read again by the next poll.
+func TestFailedPollIsRetriedFromSameStartTime(t *testing.T) {
+	mockAWSClient := new(MockAWSHealthClient)
+	client := &AWSClient{
+		config:    config.AWSConfig{Region: testRegion, PollingIntervalSeconds: 1},
+		awsClient: mockAWSClient,
+		store:     noActiveEventsStore{},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	var startTimes []time.Time
+
+	recordStartTime := func(args mock.Arguments) {
+		filter := args.Get(1).(*health.DescribeEventsInput).Filter
+		startTimes = append(startTimes, *filter.LastUpdatedTimes[0].From)
+
+		if len(startTimes) == 4 {
+			cancel()
+		}
+	}
+
+	// The initial poll and the first periodic poll fail, the later ones succeed.
+	mockAWSClient.On("DescribeEvents", mock.Anything, mock.Anything).Run(recordStartTime).
+		Return((*health.DescribeEventsOutput)(nil), assert.AnError).Twice()
+	mockAWSClient.On("DescribeEvents", mock.Anything, mock.Anything).Run(recordStartTime).
+		Return(&health.DescribeEventsOutput{}, nil)
+
+	err := client.StartMonitoring(ctx, make(chan model.MaintenanceEvent))
+	require.ErrorIs(t, err, context.Canceled)
+
+	require.Len(t, startTimes, 4)
+	assert.Equal(t, startTimes[0], startTimes[1])
+	assert.Equal(t, startTimes[0], startTimes[2])
+	assert.True(t, startTimes[3].After(startTimes[2]), "window should advance after a successful poll")
 }
 
 // TestTimeWindowFiltering tests that events outside polling window are not processed
