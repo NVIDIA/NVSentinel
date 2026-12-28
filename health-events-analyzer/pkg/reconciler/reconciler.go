@@ -49,6 +49,8 @@ const (
 	// agentName identifies this component in health events it publishes, and is
 	// used to filter out its own events when watching the store.
 	agentName = "health-events-analyzer"
+	// sxidCheckName is the check of syslog-health-monitor for NVSwitch errors.
+	sxidCheckName = "SysLogsSXIDError"
 	// fieldProcessingStrategy is the stored document field holding the
 	// per-event processing strategy.
 	fieldProcessingStrategy = "healthevent.processingstrategy"
@@ -730,13 +732,15 @@ func (r *Reconciler) getPipelineStages(
 	return pipeline, nil
 }
 
-// shouldProcessXidEvent checks if an event should be processed by the XID burst detector
+// shouldProcessXidEvent checks if an event should be processed by the XID burst detector. An SXid also has the
+// component class GPU and an error code, but it is an NVSwitch error and not an XID.
 func (r *Reconciler) shouldProcessXidEvent(event *protos.HealthEvent) bool {
 	// Only process GPU XID errors (unhealthy GPU events with error codes)
 	return event != nil &&
 		event.ComponentClass == "GPU" &&
 		!event.IsHealthy &&
 		len(event.ErrorCode) > 0 &&
+		event.CheckName != sxidCheckName &&
 		event.Agent != agentName // Don't process our own events
 }
 

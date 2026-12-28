@@ -22,12 +22,14 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	datamodels "github.com/nvidia/nvsentinel/data-models/pkg/model"
 	protos "github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/health-events-analyzer/pkg/analyzer"
 	config "github.com/nvidia/nvsentinel/health-events-analyzer/pkg/config"
 	"github.com/nvidia/nvsentinel/health-events-analyzer/pkg/publisher"
 	"github.com/nvidia/nvsentinel/store-client/pkg/client"
@@ -484,6 +486,53 @@ func TestHandleEvent(t *testing.T) {
 		mockClient.AssertNotCalled(t, "Aggregate")
 		mockPublisher.AssertNotCalled(t, "HealthEventOccurredV1")
 	})
+}
+
+func TestHandleXidDetector_CountsXidsButNotSXids(t *testing.T) {
+	tests := map[string]struct {
+		checkName string
+		published bool
+	}{
+		"XID from syslog-health-monitor": {checkName: "SysLogsXIDError", published: true},
+		"XID from nvhv-health-monitor":   {checkName: "NVHVXIDError", published: true},
+		"SXid":                           {checkName: "SysLogsSXIDError", published: false},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			mockPublisher := &mockPublisher{}
+			mockPublisher.On("HealthEventOccurredV1", mock.Anything, mock.Anything).Return(&emptypb.Empty{}, nil).Maybe()
+
+			reconciler := NewReconciler(HealthEventsAnalyzerReconcilerConfig{
+				Publisher: publisher.NewPublisher(mockPublisher, protos.ProcessingStrategy_EXECUTE_REMEDIATION),
+			})
+			reconciler.useXidDetector = true
+			reconciler.xidDetector = analyzer.NewXidBurstDetector()
+
+			start := time.Now().Add(-time.Hour)
+
+			var published bool
+
+			// Five bursts of the same code start the alert.
+			for i := range 5 {
+				var err error
+
+				published, err = reconciler.handleXidDetector(context.Background(), &datamodels.HealthEventWithStatus{
+					HealthEvent: &protos.HealthEvent{
+						Agent:              "test-monitor",
+						CheckName:          tt.checkName,
+						ComponentClass:     "GPU",
+						NodeName:           "node-1",
+						ErrorCode:          []string{"24007"},
+						GeneratedTimestamp: timestamppb.New(start.Add(time.Duration(i) * 10 * time.Minute)),
+					},
+				})
+				require.NoError(t, err)
+			}
+
+			assert.Equal(t, tt.published, published)
+		})
+	}
 }
 
 func TestGetPipelineStages(t *testing.T) {
