@@ -60,8 +60,8 @@ const viewChangedRequeue = time.Second
 
 // errStoppedAtCancelCheck is the wait of a timeout eviction that stopped at its cancel check. The next pass runs the
 // session check, or reads the view again after a failed read.
-var errStoppedAtCancelCheck = errors.New(
-	"waiting for the session check: the timeout eviction stopped at its cancel check")
+var errStoppedAtCancelCheck = fmt.Errorf(
+	"%w: waiting for the session check: the timeout eviction stopped at its cancel check", queue.ErrDrainInProgress)
 
 // nodeStoreReady is the readiness of Kubernetes mode. RunNodeStore sets it after the informers and the NodeHealth cache
 // sync.
@@ -178,7 +178,7 @@ func (r *Reconciler) reconcileNode(ctx context.Context, name string) (time.Durat
 func onlyWaits(err error) bool {
 	var joined interface{ Unwrap() []error }
 	if !errors.As(err, &joined) {
-		return isRequeueSignal(err)
+		return errors.Is(err, queue.ErrDrainInProgress)
 	}
 
 	for _, e := range joined.Unwrap() {
@@ -577,7 +577,8 @@ func (r *Reconciler) decideFault(ctx context.Context, p *pass, next *datastore.D
 	case evaluator.ActionWait, evaluator.ActionSkip, evaluator.ActionCreateCR, evaluator.ActionEvictImmediate,
 		evaluator.ActionEvictWithTimeout, evaluator.ActionCheckCompletion, evaluator.ActionUpdateStatus,
 		evaluator.ActionCancel:
-		p.errs = append(p.errs, fmt.Errorf("waiting for retry delay: %v", early.WaitDelay))
+		p.errs = append(p.errs, fmt.Errorf("%w: waiting for retry delay: %v", queue.ErrDrainInProgress,
+			early.WaitDelay))
 	}
 }
 
@@ -782,7 +783,7 @@ func (r *Reconciler) runDrain(ctx context.Context, p *pass, method string, rec d
 		evaluator.ActionStop:
 	}
 
-	return "", fmt.Errorf("waiting for retry delay: %v", action.WaitDelay)
+	return "", fmt.Errorf("%w: waiting for retry delay: %v", queue.ErrDrainInProgress, action.WaitDelay)
 }
 
 // recordEvent returns the event that the next step of a record evaluates: the node, and drainOverrides.force when the
@@ -971,7 +972,7 @@ func heldFaultOf(p *pass, rec datastore.DrainRecord) *protos.HealthEvent {
 
 // waitForCustomDrain returns the wait of a record whose custom drain runs, with the text of database mode.
 func waitForCustomDrain(name string) error {
-	return fmt.Errorf("waiting for custom drain CR to complete: %s", name)
+	return fmt.Errorf("%w: waiting for custom drain CR to complete: %s", queue.ErrDrainInProgress, name)
 }
 
 // finishDrains records the records that ended (ADR-067, "Drain result"). The state label moves before the write, as in
