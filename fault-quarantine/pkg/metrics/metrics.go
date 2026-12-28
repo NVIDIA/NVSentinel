@@ -353,6 +353,12 @@ func SetFaultQuarantineBreakerCordonedThresholdNodes(group string, threshold flo
 	FaultQuarantineBreakerCordonedThresholdNodes.WithLabelValues(group, bound).Set(threshold)
 }
 
+// DeleteFaultQuarantineBreakerCordonedThresholdNodes removes the standing threshold of a
+// breaker to which no standing threshold applies now.
+func DeleteFaultQuarantineBreakerCordonedThresholdNodes(group string) {
+	FaultQuarantineBreakerCordonedThresholdNodes.DeletePartialMatch(prometheus.Labels{labelGroup: group})
+}
+
 func SetFaultQuarantineBreakerState(group, state string) {
 	FaultQuarantineBreakerState.DeletePartialMatch(prometheus.Labels{labelGroup: group})
 	FaultQuarantineBreakerState.WithLabelValues(group, state).Set(1)

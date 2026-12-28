@@ -29,6 +29,9 @@ import (
 const (
 	// DefaultGroup is the name of the cluster breaker in the group label of its metrics.
 	DefaultGroup = metrics.ClusterBreakerGroup
+	// UnplacedGroup is the name of the fallback breaker (ADR-073). It counts the nodes
+	// that have no placement because a node group rule failed for them.
+	UnplacedGroup = "unplaced"
 )
 
 type CursorMode string
@@ -138,6 +141,17 @@ type Config struct {
 	// is the cluster breaker, which is reported as "default".
 	Group string
 
+	// role selects the rules of ADR-073 that are different between the breakers. The grouped
+	// breaker sets it. The zero value is the cluster breaker with no node groups; its rules
+	// do not change.
+	role role
+
+	// clusterManagedNodes returns the number of nodes of the full cluster that match the
+	// managed node label, whichever breaker counts them. The grouped breaker sets it for
+	// roleClusterWithGroups: when that breaker covers no node, this count selects the rule
+	// that applies.
+	clusterManagedNodes func(ctx context.Context) (int, error)
+
 	// K8sClient provides operations for node counts and ConfigMap state persistence
 	K8sClient K8sClientOperations
 
@@ -146,6 +160,76 @@ type Config struct {
 
 	// ConfigMapNamespace is the namespace of the ConfigMap
 	ConfigMapNamespace string
+}
+
+// role selects the rules of ADR-073 that are different between the breakers.
+type role int
+
+const (
+	// roleCluster is the cluster breaker with no node groups: with no node counted, a
+	// quarantine in the window trips it, and a threshold of 1 stays 1.
+	roleCluster role = iota
+	// roleClusterWithGroups is the cluster breaker when node groups are set. It covers the
+	// nodes that are in no group. With no node counted, the managed node count of the full
+	// cluster selects the rule. With no managed node in the cluster, a quarantine in the
+	// window trips it, as for roleCluster. When the cluster has managed nodes, a different
+	// breaker counts each of them: the percentage bounds then do not apply, and the
+	// absolute bounds apply with no cap.
+	roleClusterWithGroups
+	// roleNodeGroup is the breaker of a node group. With no node counted it does not trip:
+	// a node counts in a group only because it matches the group.
+	roleNodeGroup
+	// roleUnplaced is the fallback breaker. It counts the nodes that have no placement
+	// because a node group rule failed for them. It has only absolute bounds, with no cap,
+	// and it applies them with no node counted.
+	roleUnplaced
+)
+
+// lowestThresholdWithGroups is the lowest threshold of a bound when node groups are set. A
+// threshold of 1 trips at the first quarantine, and that trip halts the event stream for
+// all nodes.
+const lowestThresholdWithGroups = 2
+
+// thresholdKind names the two thresholds of a breaker.
+type thresholdKind string
+
+const (
+	// windowThresholdKind is the threshold for the quarantines in the window.
+	windowThresholdKind thresholdKind = "window"
+	// standingThresholdKind is the threshold for the nodes that are quarantined now.
+	standingThresholdKind thresholdKind = "standing"
+)
+
+// noNodesRule is what a breaker does when it counts no node.
+type noNodesRule int
+
+const (
+	// noNodesTripsOnCordon trips when a node that was quarantined in the window is still
+	// in the cluster. It finds a managed node label that matches no node.
+	noNodesTripsOnCordon noNodesRule = iota
+	// noNodesAbsoluteBounds ignores the percentage bounds and applies the absolute bounds.
+	noNodesAbsoluteBounds
+	// noNodesStaysClosed does not trip.
+	noNodesStaysClosed
+)
+
+// validateRole rejects the bounds that ADR-073 does not give to the role of the breaker.
+func (c Config) validateRole() error {
+	switch c.role {
+	case roleUnplaced:
+		if c.TripPercentage > 0 || c.TripMaxCordonedPercentage > 0 {
+			return errors.New("the fallback breaker has no percentage bounds")
+		}
+	case roleNodeGroup:
+		// resolveThreshold caps a percentage above 100 at the node count. ADR-073 gives the
+		// standing bounds of a node group no cap, so such a value is not valid.
+		if c.TripMaxCordonedPercentage > 100 { //nolint:mnd // 100 percent
+			return errors.New("maxCordonedPercentage of a node group must not be more than 100")
+		}
+	case roleCluster, roleClusterWithGroups:
+	}
+
+	return nil
 }
 
 // validatePercentageBound rejects percentage values that would misbehave inside
@@ -228,4 +312,8 @@ type slidingWindowBreaker struct {
 	// state is the current breaker state (CLOSED or TRIPPED)
 	// Can be manually forced via ForceState() or automatically set by IsTripped()
 	state State
+
+	// lowestApplies records, for each threshold, whether the lowest threshold of ADR-073
+	// applies to it now, so that the warning is logged when the rule starts to apply.
+	lowestApplies map[thresholdKind]bool
 }

@@ -378,6 +378,93 @@ func (c *FaultQuarantineClient) WriteCircuitBreakerState(
 	})
 }
 
+// circuitBreakerTrippedByKey is the key of the circuit breaker ConfigMap that names the
+// breaker and the bound of a trip, for example "lpu/maxNodes" (ADR-073).
+const circuitBreakerTrippedByKey = "trippedBy"
+
+// WriteCircuitBreakerTrip sets status to TRIPPED and records which breaker tripped, and
+// which bound. It writes the two keys in one update of the ConfigMap, so a write that
+// fails cannot leave a trip with no cause. An empty trippedBy removes the key.
+func (c *FaultQuarantineClient) WriteCircuitBreakerTrip(
+	ctx context.Context, name, namespace, trippedBy string,
+) error {
+	return c.updateCircuitBreakerConfigMap(ctx, name, namespace, func(data map[string]string) bool {
+		data["status"] = string(breaker.StateTripped)
+
+		if trippedBy == "" {
+			delete(data, circuitBreakerTrippedByKey)
+		} else {
+			data[circuitBreakerTrippedByKey] = trippedBy
+		}
+
+		return true
+	})
+}
+
+// ReadCircuitBreakerTrippedBy returns the trippedBy key. It returns an empty string when
+// the ConfigMap does not have the key.
+func (c *FaultQuarantineClient) ReadCircuitBreakerTrippedBy(
+	ctx context.Context, name, namespace string,
+) (string, error) {
+	cm, err := c.Clientset.CoreV1().ConfigMaps(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("failed to get config map %s in namespace %s: %w", name, namespace, err)
+	}
+
+	return cm.Data[circuitBreakerTrippedByKey], nil
+}
+
+// ClearStaleCircuitBreakerTrippedBy removes the trippedBy key when status is not TRIPPED.
+// It reads status and removes the key in one update of the ConfigMap, so it cannot remove
+// the cause of a trip that a different pod records at the same time.
+func (c *FaultQuarantineClient) ClearStaleCircuitBreakerTrippedBy(ctx context.Context, name, namespace string) error {
+	return c.updateCircuitBreakerConfigMap(ctx, name, namespace, func(data map[string]string) bool {
+		if data["status"] == string(breaker.StateTripped) {
+			return false
+		}
+
+		delete(data, circuitBreakerTrippedByKey)
+
+		return true
+	})
+}
+
+// updateCircuitBreakerConfigMap applies change to the data of the circuit breaker
+// ConfigMap, and it tries again on a conflict. change returns false when there is nothing
+// to write. WriteCircuitBreakerState does not use it, so that the write of the state does
+// not change.
+func (c *FaultQuarantineClient) updateCircuitBreakerConfigMap(
+	ctx context.Context, name, namespace string, change func(data map[string]string) bool,
+) error {
+	cmClient := c.Clientset.CoreV1().ConfigMaps(namespace)
+
+	return retry.OnError(customBackoff, errors.IsConflict, func() error {
+		cm, err := cmClient.Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			slog.ErrorContext(ctx, "Error getting circuit breaker config map",
+				"name", name, "namespace", namespace, "error", err)
+
+			return err
+		}
+
+		if cm.Data == nil {
+			cm.Data = map[string]string{}
+		}
+
+		if !change(cm.Data) {
+			return nil
+		}
+
+		_, err = cmClient.Update(ctx, cm, metav1.UpdateOptions{})
+		if err != nil {
+			slog.ErrorContext(ctx, "Error updating circuit breaker config map",
+				"name", name, "namespace", namespace, "error", err)
+		}
+
+		return err
+	})
+}
+
 func (c *FaultQuarantineClient) ReadCursorMode(
 	ctx context.Context, name, namespace string,
 ) (breaker.CursorMode, error) {

@@ -44,33 +44,12 @@ const (
 // It prevents cordoning more than a specified percentage of nodes within a time window.
 // The breaker uses a ring buffer with 1-second granularity to track unique cordoned nodes.
 func NewSlidingWindowBreaker(ctx context.Context, cfg Config) (CircuitBreaker, error) {
-	if err := cfg.validateBounds(); err != nil {
-		return nil, fmt.Errorf("validate circuit breaker bounds: %w", err)
+	b, err := newWindowBreaker(cfg)
+	if err != nil {
+		return nil, err
 	}
 
-	// One bucket per second of the window: a non-positive window makes zero or a negative bucket count,
-	// which panics when the ring buffer is allocated or indexed on the first cordon event.
-	if cfg.Window <= 0 {
-		return nil, fmt.Errorf("circuit breaker window must be a positive duration, got %s", cfg.Window)
-	}
-
-	numBuckets := int((cfg.Window + time.Second - 1) / time.Second)
-	b := &slidingWindowBreaker{
-		cfg:          cfg,
-		bucketSize:   time.Second,
-		buckets:      make([]int, numBuckets),
-		startTime:    time.Now(),
-		state:        StateClosed,
-		nodeToIndex:  make(map[string]int),
-		indexToNodes: make(map[int]map[string]bool),
-	}
-
-	// Initialize indexToNodes for all buckets
-	for i := range numBuckets {
-		b.indexToNodes[i] = make(map[string]bool)
-	}
-
-	err := cfg.K8sClient.EnsureCircuitBreakerConfigMap(ctx, cfg.ConfigMapName, cfg.ConfigMapNamespace, StateClosed)
+	err = cfg.K8sClient.EnsureCircuitBreakerConfigMap(ctx, cfg.ConfigMapName, cfg.ConfigMapNamespace, StateClosed)
 	if err != nil {
 		slog.ErrorContext(ctx, "Error ensuring circuit breaker config map", "error", err)
 		return nil, fmt.Errorf("error ensuring circuit breaker config map: %w", err)
@@ -86,6 +65,44 @@ func NewSlidingWindowBreaker(ctx context.Context, cfg Config) (CircuitBreaker, e
 	// A restored trip returns from IsTripped before any evaluation, so report the
 	// state now or a latched breaker exports no series at all.
 	metrics.SetFaultQuarantineBreakerState(b.group(), string(b.state))
+
+	return b, nil
+}
+
+// newWindowBreaker validates the limits and builds the sliding window. It does not read or
+// write the ConfigMap: the grouped breaker keeps one state for all its breakers.
+func newWindowBreaker(cfg Config) (*slidingWindowBreaker, error) {
+	if err := cfg.validateBounds(); err != nil {
+		return nil, fmt.Errorf("validate circuit breaker bounds: %w", err)
+	}
+
+	// One bucket per second of the window: a non-positive window makes zero or a negative bucket count,
+	// which panics when the ring buffer is allocated or indexed on the first cordon event.
+	if cfg.Window <= 0 {
+		return nil, fmt.Errorf("circuit breaker window must be a positive duration, got %s", cfg.Window)
+	}
+
+	if err := cfg.validateRole(); err != nil {
+		return nil, fmt.Errorf("validate circuit breaker role: %w", err)
+	}
+
+	numBuckets := int((cfg.Window + time.Second - 1) / time.Second)
+	b := &slidingWindowBreaker{
+		cfg:          cfg,
+		bucketSize:   time.Second,
+		buckets:      make([]int, numBuckets),
+		startTime:    time.Now(),
+		state:        StateClosed,
+		nodeToIndex:  make(map[string]int),
+		indexToNodes: make(map[int]map[string]bool),
+
+		lowestApplies: make(map[thresholdKind]bool),
+	}
+
+	// Initialize indexToNodes for all buckets
+	for i := range numBuckets {
+		b.indexToNodes[i] = make(map[string]bool)
+	}
 
 	return b, nil
 }
@@ -270,7 +287,10 @@ func resolveThreshold(
 ) (int, Bound) {
 	threshold, bound := 0, boundNone
 
-	if percentage > 0 {
+	// With no node counted, a percentage is not a bound: it would give a threshold of 0,
+	// which each evaluation reaches. Only a breaker that applies its absolute bounds with
+	// no node counted (ADR-073) resolves its thresholds for a node count of 0.
+	if percentage > 0 && totalNodes > 0 {
 		// Compared as a float before converting: a percentage large enough to exceed
 		// math.MaxInt makes the int conversion implementation-defined per the Go spec, and
 		// a negative result would slip past the comparisons above and trip immediately.
@@ -301,12 +321,54 @@ func (b *slidingWindowBreaker) tripThreshold(totalNodes int) (int, Bound) {
 	// instead of "never trip"; the bound label reports when this happens. Safe here because
 	// the window counter only ever counts cordon events this breaker recorded for GPU nodes,
 	// so it cannot exceed the GPU fleet size.
-	if threshold > totalNodes {
+	if b.capsWindowBound(totalNodes) && threshold > totalNodes {
 		threshold = totalNodes
 		bound = boundFleetSize
 	}
 
 	return threshold, bound
+}
+
+// capsWindowBound reports whether the window threshold is capped at the node count.
+//
+// With no node counted, a cap of 0 would trip with no quarantine at all. The fallback
+// breaker has no cap: it usually has very few nodes, and a cap at that number would trip
+// it at the first quarantine (ADR-073).
+func (b *slidingWindowBreaker) capsWindowBound(totalNodes int) bool {
+	return totalNodes > 0 && b.cfg.role != roleUnplaced
+}
+
+// lowestThreshold applies the lowest threshold of ADR-073 to one threshold of the breaker.
+// When node groups are set, a threshold that would be 1 is 2: a threshold of 1 trips at the
+// first quarantine, and that trip halts the event stream for all nodes. The bound keeps its
+// name. With no node groups the threshold does not change.
+//
+// It logs a warning when the rule starts to apply to the threshold, and not again while
+// the rule still applies.
+func (b *slidingWindowBreaker) lowestThreshold(
+	ctx context.Context, kind thresholdKind, threshold int, bound Bound,
+) int {
+	if b.cfg.role == roleCluster {
+		return threshold
+	}
+
+	applies := bound != boundNone && threshold == 1
+
+	b.mu.Lock()
+	started := applies && !b.lowestApplies[kind]
+	b.lowestApplies[kind] = applies
+	b.mu.Unlock()
+
+	if !applies {
+		return threshold
+	}
+
+	if started {
+		slog.WarnContext(ctx, "Circuit breaker: a bound gives a threshold of 1; the lowest threshold applies",
+			"breaker", b.group(), "kind", kind, "bound", bound, "lowestThreshold", lowestThresholdWithGroups)
+	}
+
+	return lowestThresholdWithGroups
 }
 
 // standingThreshold returns the standing quarantined-node count that trips the breaker for the
@@ -371,81 +433,16 @@ func (b *slidingWindowBreaker) standingBoundReached(
 // The threshold is the lower of the configured percentage of GPU nodes and TripMaxNodes,
 // clamped to the fleet size. The breaker trips when the recent-cordon count reaches it.
 func (b *slidingWindowBreaker) IsTripped(ctx context.Context) (bool, error) {
-	b.mu.RLock()
-
-	if b.state == StateTripped {
-		b.mu.RUnlock()
-
+	if b.CurrentState() == StateTripped {
 		return true, nil
 	}
 
-	b.mu.RUnlock()
-
-	totalNodes, err := b.getTotalNodes(ctx)
+	reached, _, err := b.evaluate(ctx)
 	if err != nil {
-		slog.ErrorContext(ctx, "Failed to get total nodes", "error", err)
-
-		return false, fmt.Errorf("failed to get total nodes: %w", err)
+		return false, err
 	}
 
-	metrics.SetFaultQuarantineBreakerNodes(b.group(), float64(totalNodes))
-
-	if totalNodes == 0 {
-		return b.isTrippedByRecentCordons(ctx)
-	}
-
-	now := time.Now()
-
-	b.mu.Lock()
-
-	b.slideWindow(now)
-	recentCordonedNodes := b.sumBuckets()
-	threshold, bindingBound := b.tripThreshold(totalNodes)
-	// A threshold of 0 means no window bound is configured. Comparing against it with >=
-	// would trip on every evaluation with no cordons at all, so the rate check only
-	// applies when a window bound actually exists.
-	shouldTrip := bindingBound != boundNone && recentCordonedNodes >= threshold
-
-	b.mu.Unlock()
-
-	// Only consulted when the window bounds have not already tripped. The standing bound can
-	// add a reason to trip but must never remove one: a lookup failure here would otherwise
-	// return early and leave a breaker unlatched that the window bounds had already earned.
-	cordonedNodes := -1
-
-	if !shouldTrip {
-		standingLimit, standingBound := b.standingThreshold(totalNodes)
-
-		var reached bool
-
-		cordonedNodes, reached, err = b.standingBoundReached(ctx, standingLimit, standingBound)
-		if err != nil {
-			slog.ErrorContext(ctx, "Failed to get cordoned node count", "error", err)
-
-			return false, err
-		}
-
-		if reached {
-			threshold, bindingBound = standingLimit, standingBound
-			shouldTrip = true
-		}
-	}
-
-	slog.DebugContext(ctx, "Recent cordoned nodes status",
-		"recentCordonedNodes", recentCordonedNodes,
-		"cordonedNodes", cordonedNodes,
-		"totalNodes", totalNodes,
-		"tripPercentage", b.cfg.TripPercentage,
-		"tripMaxNodes", b.cfg.TripMaxNodes,
-		"tripMaxCordonedNodes", b.cfg.TripMaxCordonedNodes,
-		"tripMaxCordonedPercentage", b.cfg.TripMaxCordonedPercentage,
-		"threshold", threshold,
-		"bindingBound", bindingBound)
-
-	metrics.SetFaultQuarantineBreakerUtilization(b.group(), float64(recentCordonedNodes)/float64(totalNodes))
-	metrics.SetFaultQuarantineBreakerThresholdNodes(b.group(), float64(threshold), string(bindingBound))
-
-	if shouldTrip {
+	if reached {
 		err := b.ForceState(ctx, StateTripped)
 		if err != nil {
 			slog.ErrorContext(ctx, "Error forcing circuit breaker state to TRIPPED", "error", err)
@@ -458,6 +455,167 @@ func (b *slidingWindowBreaker) IsTripped(ctx context.Context) (bool, error) {
 	metrics.SetFaultQuarantineBreakerState(b.group(), string(StateClosed))
 
 	return false, nil
+}
+
+// evaluate reports whether the counts of the breaker have reached a bound, and which bound.
+// It checks the window bounds before the standing bounds. It does not change the state:
+// IsTripped does that for one breaker, and the grouped breaker does it for its breakers.
+func (b *slidingWindowBreaker) evaluate(ctx context.Context) (bool, Bound, error) {
+	totalNodes, err := b.getTotalNodes(ctx)
+	if err != nil {
+		slog.ErrorContext(ctx, "Failed to get total nodes", "breaker", b.group(), "error", err)
+
+		return false, boundNone, fmt.Errorf("failed to get total nodes: %w", err)
+	}
+
+	metrics.SetFaultQuarantineBreakerNodes(b.group(), float64(totalNodes))
+
+	if totalNodes == 0 {
+		rule, err := b.noNodesRule(ctx)
+		if err != nil {
+			return false, boundNone, err
+		}
+
+		switch rule {
+		case noNodesStaysClosed:
+			b.reportNoNodes()
+
+			return false, boundNone, nil
+		case noNodesTripsOnCordon:
+			return b.noManagedNodesReached(ctx)
+		case noNodesAbsoluteBounds:
+			// The bounds of the breaker apply. resolveThreshold gives no threshold for a
+			// percentage, and the window threshold has no cap.
+		}
+	}
+
+	return b.evaluateBounds(ctx, totalNodes)
+}
+
+// evaluateBounds reports whether the counts have reached a window bound or a standing
+// bound of the breaker, for the given node count.
+func (b *slidingWindowBreaker) evaluateBounds(ctx context.Context, totalNodes int) (bool, Bound, error) {
+	now := time.Now()
+
+	b.mu.Lock()
+
+	b.slideWindow(now)
+	recentCordonedNodes := b.sumBuckets()
+	threshold, bindingBound := b.tripThreshold(totalNodes)
+
+	b.mu.Unlock()
+
+	threshold = b.lowestThreshold(ctx, windowThresholdKind, threshold, bindingBound)
+	// A threshold of 0 means no window bound is configured. Comparing against it with >=
+	// would trip on every evaluation with no cordons at all, so the rate check only
+	// applies when a window bound actually exists.
+	reached := bindingBound != boundNone && recentCordonedNodes >= threshold
+
+	// Only consulted when the window bounds have not already tripped. The standing bound can
+	// add a reason to trip but must never remove one: a lookup failure here would otherwise
+	// return early and leave a breaker unlatched that the window bounds had already earned.
+	cordonedNodes := -1
+
+	if !reached {
+		standingLimit, standingBound := b.standingThreshold(totalNodes)
+		standingLimit = b.lowestThreshold(ctx, standingThresholdKind, standingLimit, standingBound)
+
+		var (
+			standingReached bool
+			err             error
+		)
+
+		cordonedNodes, standingReached, err = b.standingBoundReached(ctx, standingLimit, standingBound)
+		if err != nil {
+			slog.ErrorContext(ctx, "Failed to get cordoned node count", "breaker", b.group(), "error", err)
+
+			return false, boundNone, err
+		}
+
+		if standingReached {
+			threshold, bindingBound = standingLimit, standingBound
+			reached = true
+		}
+	}
+
+	slog.DebugContext(ctx, "Recent cordoned nodes status",
+		"breaker", b.group(),
+		"recentCordonedNodes", recentCordonedNodes,
+		"cordonedNodes", cordonedNodes,
+		"totalNodes", totalNodes,
+		"tripPercentage", b.cfg.TripPercentage,
+		"tripMaxNodes", b.cfg.TripMaxNodes,
+		"tripMaxCordonedNodes", b.cfg.TripMaxCordonedNodes,
+		"tripMaxCordonedPercentage", b.cfg.TripMaxCordonedPercentage,
+		"threshold", threshold,
+		"bindingBound", bindingBound)
+
+	b.reportUtilization(recentCordonedNodes, totalNodes)
+	metrics.SetFaultQuarantineBreakerThresholdNodes(b.group(), float64(threshold), string(bindingBound))
+
+	return reached, bindingBound, nil
+}
+
+// noNodesRule returns what the breaker does when it counts no node.
+func (b *slidingWindowBreaker) noNodesRule(ctx context.Context) (noNodesRule, error) {
+	switch b.cfg.role {
+	case roleNodeGroup:
+		// A node counts in a group only because it matches the group, so a group with no
+		// nodes has no node count to compute a limit from.
+		return noNodesStaysClosed, nil
+	case roleUnplaced:
+		// An entry in the window of the fallback breaker counts until it expires, also
+		// after the node gets a placement or is deleted.
+		return noNodesAbsoluteBounds, nil
+	case roleClusterWithGroups:
+		// The rule of a cluster with no managed nodes reads the count of the full cluster,
+		// whichever breaker counts those nodes. When nodes of the cluster match the managed
+		// node label and other breakers count each of them, the label is correct.
+		clusterManagedNodes, err := b.cfg.clusterManagedNodes(ctx)
+		if err != nil {
+			return noNodesTripsOnCordon, fmt.Errorf("failed to get the managed node count of the cluster: %w", err)
+		}
+
+		if clusterManagedNodes > 0 {
+			return noNodesAbsoluteBounds, nil
+		}
+
+		return noNodesTripsOnCordon, nil
+	case roleCluster:
+		return noNodesTripsOnCordon, nil
+	}
+
+	return noNodesTripsOnCordon, nil
+}
+
+// reportUtilization sets the utilization of the breaker. A breaker with a node count of 0
+// reports 0. The fallback breaker has no percentage bound, and it reports no utilization.
+func (b *slidingWindowBreaker) reportUtilization(recentCordonedNodes, totalNodes int) {
+	if b.cfg.role == roleUnplaced {
+		return
+	}
+
+	utilization := 0.0
+	if totalNodes > 0 {
+		utilization = float64(recentCordonedNodes) / float64(totalNodes)
+	}
+
+	metrics.SetFaultQuarantineBreakerUtilization(b.group(), utilization)
+}
+
+// reportNoNodes reports a node group that counts no node and has nothing to limit.
+func (b *slidingWindowBreaker) reportNoNodes() {
+	metrics.SetFaultQuarantineBreakerUtilization(b.group(), 0)
+	metrics.SetFaultQuarantineBreakerThresholdNodes(b.group(), 0, string(boundNone))
+
+	// The standing gauges must not keep the values of the last check that had nodes. A
+	// group with no nodes holds no quarantined node, and no standing threshold applies to
+	// it. The threshold has no series, and not the value 0, so that a comparison of the
+	// two gauges gives no result for the group.
+	if b.cfg.TripMaxCordonedNodes > 0 || b.cfg.TripMaxCordonedPercentage > 0 {
+		metrics.SetFaultQuarantineBreakerCordonedNodes(b.group(), 0)
+		metrics.DeleteFaultQuarantineBreakerCordonedThresholdNodes(b.group())
+	}
 }
 
 // ForceState manually sets the circuit breaker state to CLOSED or TRIPPED.
@@ -529,12 +687,12 @@ func (b *slidingWindowBreaker) getTotalNodes(ctx context.Context) (int, error) {
 	return totalNodes, nil
 }
 
-// isTrippedByRecentCordons is called when no managed nodes are counted. It trips if a node
+// noManagedNodesReached is called when no managed nodes are counted. It reports a trip if a node
 // cordoned in the window is still in the cluster, since that means the managed node label does
 // not match the nodes being quarantined. A cordoned node that has since been deleted is not
 // evidence of that: replacing the last managed node after quarantining it leaves a cordon in
 // the window and no managed nodes. Otherwise the breaker stays CLOSED.
-func (b *slidingWindowBreaker) isTrippedByRecentCordons(ctx context.Context) (bool, error) {
+func (b *slidingWindowBreaker) noManagedNodesReached(ctx context.Context) (bool, Bound, error) {
 	b.mu.Lock()
 	b.slideWindow(time.Now())
 	recentCordonedNodes := slices.Collect(maps.Keys(b.nodeToIndex))
@@ -549,7 +707,7 @@ func (b *slidingWindowBreaker) isTrippedByRecentCordons(ctx context.Context) (bo
 		if err != nil {
 			slog.ErrorContext(ctx, "Failed to check whether a cordoned node exists", "node", name, "error", err)
 
-			return false, fmt.Errorf("failed to check whether node %s exists: %w", name, err)
+			return false, boundNone, fmt.Errorf("failed to check whether node %s exists: %w", name, err)
 		}
 
 		if exists {
@@ -561,17 +719,12 @@ func (b *slidingWindowBreaker) isTrippedByRecentCordons(ctx context.Context) (bo
 
 	if presentNode == "" {
 		metrics.SetFaultQuarantineBreakerUtilization(b.group(), 0)
-		metrics.SetFaultQuarantineBreakerState(b.group(), string(StateClosed))
 
-		return false, nil
+		return false, boundNone, nil
 	}
 
 	slog.ErrorContext(ctx, "Circuit breaker: nodes were cordoned but no GPU nodes are counted; tripping",
 		"recentCordonedNodes", len(recentCordonedNodes), "node", presentNode)
 
-	if err := b.ForceState(ctx, StateTripped); err != nil {
-		return true, fmt.Errorf("error forcing circuit breaker state to TRIPPED: %w", err)
-	}
-
-	return true, nil
+	return true, boundNoGPUNodes, nil
 }
