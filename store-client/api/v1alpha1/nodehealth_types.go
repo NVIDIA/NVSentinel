@@ -409,6 +409,10 @@ type Escalation struct {
 	// Ended is true when the ladder ended and the node stays with the operator.
 	// +optional
 	Ended bool `json:"ended,omitempty"`
+
+	// DryRun is true when fault-remediation recorded the ladder in dry-run mode.
+	// +optional
+	DryRun bool `json:"dryRun,omitempty"`
 }
 
 // RemediationRecord is one remediation attempt of a quarantine session.
@@ -452,6 +456,11 @@ type RemediationRecord struct {
 	// +optional
 	// +kubebuilder:validation:Minimum=0
 	FinishedSeq int64 `json:"finishedSeq,omitempty"`
+
+	// Abandoned is true for a Failed record that ended before its maintenance CR existed, for example because a record
+	// of a superseding group covered its fault, or because the attempt cap stopped it.
+	// +optional
+	Abandoned bool `json:"abandoned,omitempty"`
 }
 
 // NodeHealthList is a list of NodeHealth objects.

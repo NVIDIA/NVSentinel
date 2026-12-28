@@ -336,6 +336,9 @@ type Escalation struct {
 
 	// Ended is true when the ladder ended and the node stays with the operator.
 	Ended bool
+
+	// DryRun is true when fault-remediation recorded the ladder in dry-run mode.
+	DryRun bool
 }
 
 // RemediationRecord is one remediation attempt of a quarantine session.
@@ -373,6 +376,9 @@ type RemediationRecord struct {
 	// Finished is the Latest of the view in which fault-remediation recorded the end of the record, zero while the
 	// record has not ended. A write of a fault with a larger key came after the end.
 	Finished OrderKey
+
+	// Abandoned is true for a Failed record that ended before its maintenance CR existed.
+	Abandoned bool
 }
 
 // Quarantine is the start of a quarantine session.

@@ -500,6 +500,7 @@ func remediationOf(s *v1alpha1.FaultRemediationStatus) *datastore.RemediationSta
 			DryRun:    rec.DryRun,
 			Escalated: rec.Escalated,
 			Finished:  datastore.OrderKey(rec.FinishedSeq),
+			Abandoned: rec.Abandoned,
 		})
 	}
 
@@ -510,6 +511,7 @@ func remediationOf(s *v1alpha1.FaultRemediationStatus) *datastore.RemediationSta
 	for _, e := range s.Escalations {
 		r.Escalations = append(r.Escalations, datastore.Escalation{
 			Key: e.Key, Ladder: slices.Clone(e.Ladder), Tier: int(e.Tier), Request: e.Request, Ended: e.Ended,
+			DryRun: e.DryRun,
 		})
 	}
 
@@ -773,13 +775,14 @@ func remediationSection(
 		section.Remediations = append(section.Remediations, v1alpha1.RemediationRecord{
 			Target: crdEntity(rec.Target), Action: rec.Action, RuleSet: rec.RuleSet, Fault: int64(rec.Fault),
 			StartedSeq: int64(rec.Started), State: v1alpha1.RecordState(rec.State), Request: rec.Request,
-			DryRun: rec.DryRun, Escalated: rec.Escalated, FinishedSeq: int64(rec.Finished),
+			DryRun: rec.DryRun, Escalated: rec.Escalated, FinishedSeq: int64(rec.Finished), Abandoned: rec.Abandoned,
 		})
 	}
 
 	for _, e := range r.Escalations {
 		section.Escalations = append(section.Escalations, v1alpha1.Escalation{
 			Key: e.Key, Ladder: slices.Clone(e.Ladder), Tier: int64(e.Tier), Request: e.Request, Ended: e.Ended,
+			DryRun: e.DryRun,
 		})
 	}
 

@@ -454,6 +454,7 @@ func (r *FaultRemediationReconciler) advancePending(ctx context.Context, p *node
 			"it fails with no maintenance CR", "node", p.name, "request", rec.Request)
 
 		endRecord(p, rec, datastore.RecordStateFailed)
+		rec.Abandoned = true
 
 		return true
 	}
@@ -619,7 +620,7 @@ func (r *FaultRemediationReconciler) createRequest(ctx context.Context, p *nodeP
 		return false
 	}
 
-	if !exemptFromCap(next, rec, q) {
+	if !r.exemptFromCap(next, rec, q) {
 		capped, ok := r.countAttempt(ctx, p, gc)
 		if !ok {
 			return false
@@ -627,6 +628,7 @@ func (r *FaultRemediationReconciler) createRequest(ctx context.Context, p *nodeP
 
 		if capped {
 			endRecord(p, rec, datastore.RecordStateFailed)
+			rec.Abandoned = true
 			endCappedTier(next, rec)
 
 			return true
