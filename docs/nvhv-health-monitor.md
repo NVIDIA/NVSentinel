@@ -108,16 +108,12 @@ Only active `EXECUTE_REMEDIATION` DCGM outages persist across monitor restarts. 
 
 ### Moved and Replaced GPUs
 
-With `dcgm.enabled: true`, the monitor keeps an inventory of the GPUs it saw in its state file, so that the inventory survives a reboot. The inventory maps each GPU UUID to its PCI address.
+With `dcgm.enabled: true`, the monitor remembers which GPU was in which slot. When it starts, for example after a reboot, it checks for GPUs that moved to another slot or were replaced by a new GPU, and clears their old DCGM faults. It first waits for DCGM results from the GPU that is there now, so that a fault on that GPU is reported before the old ones are cleared.
 
-After a reboot, a GPU can come back at another PCI address, or a new GPU can replace it in the same slot. The faults of the old GPU name entities that the monitor no longer reports, so its normal healthy events do not clear them. On the first poll after a start in which NVHV gives the UUID and PCI address of every GPU, the monitor compares the inventory with the GPUs it sees. For each GPU that moved or that a new GPU replaced, it sends:
+The monitor does not clear old faults when:
 
-- a healthy event for each `NVHVGpu*Watch` check, with the old `PCI` and `GPU_UUID`. The monitor sends it only after that check has a complete result for the GPU that is there now, and after the faults of that GPU. Until then it keeps the healthy event in the state file, so that a restart does not lose it.
-- a healthy `NVHVGpuDcgmCollectionFailure` event for a replaced GPU with a raised collection failure, once the new GPU evaluates without a collection failure.
-
-A GPU that is missing, with no new GPU in its slot, gets nothing, so its fault stays until a new GPU takes its slot or an operator clears it. The monitor saves the new inventory only after the platform connector accepts the health events of that poll. On the first start, the monitor has no inventory, so it cannot detect a GPU that was replaced before that start.
-
-If the monitor cannot read its state file, it starts without it and does not overwrite it, because the file can still hold healthy events that were not sent. A file that is not valid JSON is replaced.
+- a GPU is missing and no new GPU is in its slot. Its faults stay until a new GPU takes the slot or you clear them.
+- the GPU moved or was replaced before the monitor first ran with this feature. Clear those faults manually.
 
 ## Xid Detection
 
