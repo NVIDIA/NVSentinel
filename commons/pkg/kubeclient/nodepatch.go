@@ -190,6 +190,11 @@ func (p *NodePatcher) currentNode(
 	return current, nil
 }
 
+// VersionedNodeMergePatch protects annotation-only changes as well as spec changes.
+func VersionedNodeMergePatch(original, modified *v1.Node) ([]byte, error) {
+	return (&NodePatcher{Versioned: true}).mergePatch(original, modified)
+}
+
 // mergePatch returns NodeMergePatch of original and modified. With Versioned,
 // a patch that is not nil also carries the resourceVersion of original.
 func (p *NodePatcher) mergePatch(original, modified *v1.Node) ([]byte, error) {

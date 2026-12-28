@@ -17,13 +17,58 @@ package annotation
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	annotationutil "github.com/nvidia/nvsentinel/commons/pkg/annotation"
 )
+
+func TestPendingHandoffKeepsAttempts(t *testing.T) {
+	ctx := t.Context()
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node", UID: "uid", Annotations: map[string]string{}}}
+	pending := annotationutil.Handoffs{Entries: []annotationutil.Handoff{{
+		NodeUID: node.UID, Session: "s", RecoveryID: "r", RequestName: "check", RequestUID: "vr",
+		State: annotationutil.Confirmed, Tests: []string{"basic"},
+	}}}
+	require.NoError(t, pending.Store(node.Annotations))
+	m := NewNodeAnnotationManager(fake.NewClientBuilder().WithObjects(node).Build())
+	_, err := m.RecordRemediationAttempt(ctx, node.Name, "restart")
+	require.NoError(t, err)
+	require.NoError(t, m.UpdateRemediationState(ctx, node.Name, "restart", "cr", "RESTART_BM", nil))
+
+	// A new fault arrives before lifecycle-manager registers the request.
+	state, err := m.PrepareRemediationAttempt(ctx, node.Name, time.Now().Add(time.Second))
+	require.NoError(t, err)
+	require.Equal(t, 1, state.EquivalenceGroups["restart"].AttemptCount)
+
+	require.NoError(t, m.KeepAttemptsForValidation(ctx, node.Name))
+	state, err = m.PrepareRemediationAttempt(ctx, node.Name, time.Time{})
+	require.NoError(t, err)
+	require.Equal(t, 1, state.EquivalenceGroups["restart"].AttemptCount)
+}
+
+func TestReleaseAttemptsBefore_MixedGroups(t *testing.T) {
+	cutoff := time.Now().UTC()
+	state := RemediationStateAnnotation{EquivalenceGroups: map[string]EquivalenceGroupState{
+		"old":     {CreatedAt: cutoff.Add(-time.Second), AttemptCount: 1, MaintenanceCR: "existing"},
+		"current": {CreatedAt: cutoff.Add(time.Second), AttemptCount: 2},
+		"equal":   {CreatedAt: cutoff, AttemptCount: 1},
+		"legacy":  {AttemptCount: 1},
+	}}
+
+	require.True(t, state.releaseAttemptsBefore(cutoff, false))
+	assert.Equal(t, 0, state.EquivalenceGroups["old"].AttemptCount)
+	assert.Equal(t, "existing", state.EquivalenceGroups["old"].MaintenanceCR)
+	assert.Equal(t, 2, state.EquivalenceGroups["current"].AttemptCount)
+	assert.Equal(t, 1, state.EquivalenceGroups["equal"].AttemptCount)
+	assert.Equal(t, 1, state.EquivalenceGroups["legacy"].AttemptCount)
+	assert.False(t, state.releaseAttemptsBefore(cutoff, false), "replaying the release changes nothing")
+}
 
 func newAttemptCountTestManager(t *testing.T, nodeName string) NodeAnnotationManager {
 	t.Helper()
