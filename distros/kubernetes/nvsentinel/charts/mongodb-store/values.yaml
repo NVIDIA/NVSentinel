@@ -346,6 +346,13 @@ mongodb:
 
   replicaSetHostnames: true
 
+  # The liveness and readiness probes run mongosh 9 times a minute, and each
+  # run opens 5 connections. The Bitnami image turns this value into
+  # systemLog.quiet, which drops four of the six lines that mongod logs for
+  # each connection, and the CMD lines of DDL commands. mongod still writes
+  # its log, with authentication results, slow queries and elections.
+  disableSystemLog: true
+
   extraFlags:
     - "--setParameter"
     - "authenticationMechanisms=MONGODB-X509,SCRAM-SHA-256"
