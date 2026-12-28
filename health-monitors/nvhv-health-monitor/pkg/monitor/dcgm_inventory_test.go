@@ -161,6 +161,9 @@ func TestDCGMInventory_SwappedGPUWaitsForItselfNotTheGPUInItsOldSlot(t *testing.
 	h.poll(memResult(verdict.Info, "GPU-A", slot2), gpuB)
 	assert.Empty(t, h.recoveriesOf("GPU-A", 0), "GPU-A is still warming up")
 
+	h.poll(gpuB)
+	assert.Empty(t, h.recoveriesOf("GPU-A", 0), "GPU-A is missing from the poll")
+
 	h.poll(memResult(verdict.Critical, "GPU-A", slot2), gpuB)
 	assert.Equal(t, []string{DCGMWatchMem + " GPU-A@" + slot1}, h.recoveriesOf("GPU-A", 0))
 }

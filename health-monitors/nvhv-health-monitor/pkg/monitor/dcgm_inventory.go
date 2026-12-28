@@ -70,9 +70,10 @@ func (t *dcgmTracker) planOldFaultRecoveries(snap dcgmSnapshot, p *dcgmPlan) {
 	var held []statefile.HeldRecovery
 
 	for _, h := range p.inventory.held {
-		// A moved GPU waits for its own result, a replaced one for the GPU now in its slot.
+		// A moved GPU is still in the inventory and waits for its own result. A
+		// replaced one is not, and waits for the GPU now in its slot.
 		waitFor := h.GPUUUID
-		if _, present := snap.gpus[waitFor]; !present {
+		if _, known := p.inventory.gpus[waitFor]; !known {
 			waitFor = gpuInSlot(snap.gpus, h.PCI)
 		}
 

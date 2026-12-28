@@ -113,7 +113,7 @@ With `dcgm.enabled: true`, the monitor remembers which GPU was in which slot. Wh
 The monitor does not clear old faults when:
 
 - a GPU is missing and no new GPU is in its slot. Its faults stay until a new GPU takes the slot or you clear them.
-- the GPU moved or was replaced before the monitor first ran with this feature. Clear those faults manually.
+- the GPU moved or was replaced before the monitor first ran with this feature. Clear any faults that stay open manually.
 
 ## Xid Detection
 
