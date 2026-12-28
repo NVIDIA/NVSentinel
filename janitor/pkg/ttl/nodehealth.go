@@ -246,8 +246,10 @@ func decodeLive(u *unstructured.Unstructured) (*nhv1alpha1.NodeHealth, error) {
 // holds reports whether the object holds work (ADR-067, "A check before the delete"). Work is an open fault, a
 // quarantine session that holds the node, or a record or a decision of node-drainer or fault-remediation. When one of
 // these two modules ends a session, it first removes its custom drains, Node labels and Node annotation. Then it leaves
-// only its session and its report-again request in its section. Any other field holds the object, also a field that a
-// later release adds. fault-remediation can set a state label with no record, so nodeHolds checks that label.
+// only its session and its report-again request in its section. fault-remediation also leaves the session of its
+// escalations: the write that removes the escalations keeps that number, which counts only with escalations. Any other
+// field holds the object, also a field that a later release adds. fault-remediation can set a state label with no
+// record, so nodeHolds checks that label.
 func holds(nh *nhv1alpha1.NodeHealth) bool {
 	fq, nd, fr := nh.Status.FaultQuarantine, nh.Status.NodeDrainer, nh.Status.FaultRemediation
 
@@ -256,7 +258,9 @@ func holds(nh *nhv1alpha1.NodeHealth) bool {
 		(nd != nil && !equality.Semantic.DeepEqual(*nd,
 			nhv1alpha1.NodeDrainerStatus{Session: nd.Session, ReportAgainUpTo: nd.ReportAgainUpTo})) ||
 		(fr != nil && !equality.Semantic.DeepEqual(*fr,
-			nhv1alpha1.FaultRemediationStatus{Session: fr.Session, ReportAgainUpTo: fr.ReportAgainUpTo}))
+			nhv1alpha1.FaultRemediationStatus{
+				Session: fr.Session, ReportAgainUpTo: fr.ReportAgainUpTo, EscalationsSession: fr.EscalationsSession,
+			}))
 }
 
 // nodeHolds reads the metadata of the Node from the API server. The Node holds the object while it has the quarantine
