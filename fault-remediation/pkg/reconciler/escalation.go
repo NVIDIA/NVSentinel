@@ -40,6 +40,7 @@ const cameBackMargin = 30 * time.Second
 
 // ladderEvent holds what tryEscalation needs to finish an event.
 type ladderEvent struct {
+	prepared       *annotation.RemediationStateAnnotation
 	doc            *events.HealthEventDoc
 	eventWithToken datastore.EventWithToken
 	watcher        datastore.ChangeStreamWatcher
@@ -86,7 +87,14 @@ func (r *FaultRemediationReconciler) tryEscalation(ctx context.Context, e ladder
 
 	nodeName := e.doc.HealthEvent.GetNodeName()
 
-	state, _, err := r.annotationManager.GetRemediationState(ctx, nodeName)
+	state := e.prepared
+
+	var err error
+
+	if state == nil {
+		state, _, err = r.annotationManager.GetRemediationState(ctx, nodeName)
+	}
+
 	if apierrors.IsNotFound(err) {
 		slog.WarnContext(ctx, "Node no longer exists, marking remediation event as stale", "node", nodeName)
 
