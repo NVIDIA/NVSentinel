@@ -51,10 +51,10 @@ func ladderOf(s *datastore.RemediationStatus, key string) *datastore.Escalation 
 
 // ladderAction returns the action of the current tier of the open fault f when escalation is on: the tier of its
 // escalation, or the first tier that fault-remediation can run for a fault that has a ladder and no escalation yet. It
-// returns "" for a fault without a ladder, and for a ladder from which every tier was dropped. Such a fault takes the
-// action of its event.
+// returns "" when the latest event of f has no ladder, for example a report with the action NONE, and for a ladder from
+// which every tier was dropped. Such a fault takes the action of its event.
 func (r *FaultRemediationReconciler) ladderAction(s *datastore.RemediationStatus, f datastore.NodeFault) string {
-	if !r.escalating() {
+	if !r.escalating() || escalation.Ladder(f.Event) == nil {
 		return ""
 	}
 
@@ -123,11 +123,9 @@ func (r *FaultRemediationReconciler) decideLadder(ctx context.Context, p *nodePa
 
 	rec := r.tierRecord(d.next, e)
 	if rec == nil {
-		// The same write records a tier and its record, and a record stays until its session ends.
-		slog.WarnContext(ctx, "The escalation of the fault has no record of its tier, leaving the fault as it is",
-			"node", p.name, "fault", e.Key, "tier", e.Tier, "request", e.Request)
+		r.dropLadder(ctx, p, d, e)
 
-		return outcomeNone, true
+		return outcomeNone, false
 	}
 
 	r.keepEnd(ctx, p, d, e, rec)
@@ -142,6 +140,19 @@ func (r *FaultRemediationReconciler) decideLadder(ctx context.Context, p *nodePa
 	}
 
 	return r.climbLadder(ctx, p, d, f, drain, e, rec)
+}
+
+// dropLadder removes the escalation e, whose tier has no counting record, so the pass decides its fault as a new one
+// and starts the ladder again at its first tier. The same write records a tier and its record, and a record stays
+// until its session ends. So only a ladder of the other mode has no counting record: a ladder of dry run after dry run
+// is turned off, or the reverse.
+func (r *FaultRemediationReconciler) dropLadder(ctx context.Context, p *nodePass, d *decisions,
+	e *datastore.Escalation) {
+	slog.InfoContext(ctx, "The escalation of the fault has no record of its tier, starting the ladder again",
+		"node", p.name, "fault", e.Key, "tier", e.Tier, "request", e.Request)
+
+	key := e.Key
+	d.next.Escalations = slices.DeleteFunc(d.next.Escalations, func(x datastore.Escalation) bool { return x.Key == key })
 }
 
 // tierRecord returns the counting record of the maintenance CR of the current tier of e, or nil.
@@ -244,17 +255,21 @@ func (r *FaultRemediationReconciler) climbLadder(ctx context.Context, p *nodePas
 		return outcomeFailed, true
 	}
 
-	covers := func(action string) bool {
-		gc, err := common.GetGroupConfigForAction(r.actions(), action, f.Event)
+	if r.noTierResult(rec, state) {
+		logNoTierResult(ctx, p.name, e)
 
-		return err != nil || gc == nil || drainCoversAction(drainDecision(drain), gc)
+		return r.startTier(ctx, p, d, f, drain, e, e.Tier), true
 	}
 
-	step := escalation.NextStep(e.Ladder, e.Tier, returned, covers)
+	step := escalation.NextStep(e.Ladder, e.Tier, returned, r.drainCovers(f, drain))
 
 	switch step {
-	case escalation.StepReturned, escalation.StepNarrowDrain:
-		r.logRepeat(ctx, p.name, e, step, state)
+	case escalation.StepReturned:
+		logReturnedTier(ctx, p.name, e.Key, e.Tier, e.Ladder[e.Tier-1], state)
+
+		return r.startTier(ctx, p, d, f, drain, e, e.Tier), true
+	case escalation.StepNarrowDrain:
+		holdNarrowDrain(ctx, p.name, e.Key, e.Tier, e.Ladder[e.Tier-1], e.Ladder[e.Tier])
 
 		return r.startTier(ctx, p, d, f, drain, e, e.Tier), true
 	case escalation.StepEnd:
@@ -268,41 +283,53 @@ func (r *FaultRemediationReconciler) climbLadder(ctx context.Context, p *nodePas
 	case escalation.StepNext:
 	}
 
-	slog.InfoContext(ctx, "Moving the fault to the next tier of its escalation ladder", "node", p.name,
-		"fault", e.Key, "tier", e.Tier+1, "action", e.Ladder[e.Tier], "failedAction", rec.Action)
+	logNextTier(ctx, p.name, e.Key, e.Tier+1, e.Ladder[e.Tier], rec.Action)
 
 	return r.startTier(ctx, p, d, f, drain, e, e.Tier+1), true
 }
 
-// tierState returns the state of the maintenance CR of an ended tier. A Succeeded record gives CRStateSucceeded. A
-// Failed record gives CRStateFailed, except for an ExternalRemediationRequest, whose maintenance CR the pass reads:
-// a deleted request gives the node back, and a failed one does not. ok is false when the read failed.
+// drainCovers returns whether the drain of the open fault f covers an action. An action that fault-remediation cannot
+// resolve for f counts as covered, so startTier reports it.
+func (r *FaultRemediationReconciler) drainCovers(f datastore.NodeFault,
+	drain *datastore.DrainRecord) func(action string) bool {
+	return func(action string) bool {
+		gc, err := common.GetGroupConfigForAction(r.actions(), action, f.Event)
+
+		return err != nil || gc == nil || drainCoversAction(drainDecision(drain), gc)
+	}
+}
+
+// tierState returns the state of the maintenance CR of an ended tier. A Succeeded record gives CRStateSucceeded. For a
+// Failed record, the pass reads the maintenance CR. CRStateNotFound means that the tier has no maintenance CR, for
+// example a record that ended with no maintenance CR because a record of a superseding group covered its fault. For
+// an ExternalRemediationRequest, the state read decides: a deleted request gives the node back, and a failed one does
+// not. Any other maintenance CR that exists gives CRStateFailed. ok is false when the read failed.
 func (r *FaultRemediationReconciler) tierState(ctx context.Context, p *nodePass,
 	rec *datastore.RemediationRecord) (crstatus.CRState, bool) {
 	if rec.State == datastore.RecordStateSucceeded {
 		return crstatus.CRStateSucceeded, true
 	}
 
-	if !escalation.IsHandoff(rec.Action, r.actions()) {
-		return crstatus.CRStateFailed, true
+	state, ok := r.requestState(ctx, p, *rec)
+	if !ok || state == crstatus.CRStateNotFound || escalation.IsHandoff(rec.Action, r.actions()) {
+		return state, ok
 	}
 
-	return r.requestState(ctx, p, *rec)
+	return crstatus.CRStateFailed, true
 }
 
-// logRepeat logs a tier that runs again, and counts a repeat for a drain that does not cover the next tier.
-func (r *FaultRemediationReconciler) logRepeat(ctx context.Context, node string, e *datastore.Escalation,
-	step escalation.Step, state crstatus.CRState) {
-	if step == escalation.StepReturned {
-		slog.InfoContext(ctx, "The external system returned the node and the fault is still there, repeating its tier",
-			"node", node, "fault", e.Key, "tier", e.Tier, "action", e.Ladder[e.Tier-1], "crState", state)
+// noTierResult reports whether the ended record rec of a tier has no result of a maintenance CR: it failed and its
+// maintenance CR does not exist. A tier with no result does not escalate (ADR-083), so the fault takes the same tier
+// again. A deleted ExternalRemediationRequest instead gives the node back (see returnedByExternalSystem).
+func (r *FaultRemediationReconciler) noTierResult(rec *datastore.RemediationRecord, state crstatus.CRState) bool {
+	return rec.State == datastore.RecordStateFailed && state == crstatus.CRStateNotFound &&
+		!escalation.IsHandoff(rec.Action, r.actions())
+}
 
-		return
-	}
-
-	slog.WarnContext(ctx, "The drain of the fault does not cover its next tier, repeating the current tier",
-		"node", node, "fault", e.Key, "tier", e.Tier, "action", e.Ladder[e.Tier-1], "nextAction", e.Ladder[e.Tier])
-	metrics.EscalationsHeld.WithLabelValues(metrics.EscalationHeldNarrowDrain).Inc()
+// logNoTierResult logs a tier that runs again because it ended with no maintenance CR.
+func logNoTierResult(ctx context.Context, node string, e *datastore.Escalation) {
+	slog.InfoContext(ctx, "The tier of the fault ended with no maintenance CR, repeating its tier",
+		"node", node, "fault", e.Key, "tier", e.Tier, "action", e.Ladder[e.Tier-1])
 }
 
 // endNodeLadder ends the ladder of e and returns remediation-failed: the node stays with the operator. fault-quarantine
@@ -311,10 +338,7 @@ func (r *FaultRemediationReconciler) endNodeLadder(ctx context.Context, node str
 	reason string) candidateOutcome {
 	e.Ended = true
 
-	slog.WarnContext(ctx, "The escalation ladder of the fault ended, leaving the node to the operator",
-		"node", node, "fault", e.Key, "reason", reason)
-	metrics.EscalationsHeld.WithLabelValues(reason).Inc()
-	metrics.EventsProcessed.WithLabelValues(metrics.CRStatusSkipped, node).Inc()
+	countLadderEnd(ctx, node, e.Key, reason)
 
 	return outcomeFailed
 }

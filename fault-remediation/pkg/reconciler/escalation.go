@@ -183,8 +183,7 @@ func (r *FaultRemediationReconciler) takeStep(ctx context.Context, e ladderEvent
 
 	switch escalation.NextStep(current.Ladder, current.Tier, returned, covers) {
 	case escalation.StepReturned:
-		slog.InfoContext(ctx, "The external system returned the node and the fault is still there, repeating its tier",
-			"node", nodeName, "fault", key, "tier", current.Tier, "action", current.Action(), "crState", state)
+		logReturnedTier(ctx, nodeName, key, current.Tier, current.Action(), state)
 		repeatTier(e.doc, key, current)
 
 		return ctrl.Result{}, nil, false
@@ -203,18 +202,14 @@ func (r *FaultRemediationReconciler) takeStep(ctx context.Context, e ladderEvent
 
 		return res, err, true
 	case escalation.StepNarrowDrain:
-		slog.WarnContext(ctx, "The drain of the fault does not cover its next tier, repeating the current tier",
-			"node", nodeName, "fault", key, "tier", current.Tier, "action", current.Action(),
-			"nextAction", next.Action())
-		metrics.EscalationsHeld.WithLabelValues(metrics.EscalationHeldNarrowDrain).Inc()
+		holdNarrowDrain(ctx, nodeName, key, current.Tier, current.Action(), next.Action())
 		repeatTier(e.doc, key, current)
 
 		return ctrl.Result{}, nil, false
 	case escalation.StepNext:
 	}
 
-	slog.InfoContext(ctx, "Moving the fault to the next tier of its escalation ladder",
-		"node", nodeName, "fault", key, "tier", next.Tier, "action", next.Action(), "failedAction", current.Action())
+	logNextTier(ctx, nodeName, key, next.Tier, next.Action(), current.Action())
 
 	e.doc.Action = next.Action()
 	e.doc.Escalation = &next
@@ -346,10 +341,7 @@ func (r *FaultRemediationReconciler) endLadder(ctx context.Context, e ladderEven
 		return ctrl.Result{}, err
 	}
 
-	slog.WarnContext(ctx, "The escalation ladder of the fault ended, leaving the node to the operator",
-		"node", nodeName, "fault", key, "reason", reason)
-	metrics.EscalationsHeld.WithLabelValues(reason).Inc()
-	metrics.EventsProcessed.WithLabelValues(metrics.CRStatusSkipped, nodeName).Inc()
+	countLadderEnd(ctx, nodeName, key, reason)
 
 	if _, err := r.Config.StateManager.UpdateNVSentinelStateNodeLabel(ctx, nodeName,
 		statemanager.RemediationFailedLabelValue, false); err != nil {
@@ -497,4 +489,33 @@ func (r *FaultRemediationReconciler) groupHeldByAnotherCR(ctx context.Context, n
 	}
 
 	return crState == crstatus.CRStateInProgress, nil
+}
+
+// The helpers below log and count the steps of a ladder in the same way in database mode and Kubernetes mode.
+
+// logReturnedTier logs a tier that runs again because the external system returned the node with the fault still there.
+func logReturnedTier(ctx context.Context, node, key string, tier int, action string, state crstatus.CRState) {
+	slog.InfoContext(ctx, "The external system returned the node and the fault is still there, repeating its tier",
+		"node", node, "fault", key, "tier", tier, "action", action, "crState", state)
+}
+
+// holdNarrowDrain logs and counts a tier that runs again because the drain of the fault does not cover the next tier.
+func holdNarrowDrain(ctx context.Context, node, key string, tier int, action, nextAction string) {
+	slog.WarnContext(ctx, "The drain of the fault does not cover its next tier, repeating the current tier",
+		"node", node, "fault", key, "tier", tier, "action", action, "nextAction", nextAction)
+	metrics.EscalationsHeld.WithLabelValues(metrics.EscalationHeldNarrowDrain).Inc()
+}
+
+// logNextTier logs a fault that moves to the next tier of its ladder.
+func logNextTier(ctx context.Context, node, key string, tier int, action, failedAction string) {
+	slog.InfoContext(ctx, "Moving the fault to the next tier of its escalation ladder",
+		"node", node, "fault", key, "tier", tier, "action", action, "failedAction", failedAction)
+}
+
+// countLadderEnd logs and counts a ladder that ended with the operator.
+func countLadderEnd(ctx context.Context, node, key, reason string) {
+	slog.WarnContext(ctx, "The escalation ladder of the fault ended, leaving the node to the operator",
+		"node", node, "fault", key, "reason", reason)
+	metrics.EscalationsHeld.WithLabelValues(reason).Inc()
+	metrics.EventsProcessed.WithLabelValues(metrics.CRStatusSkipped, node).Inc()
 }
