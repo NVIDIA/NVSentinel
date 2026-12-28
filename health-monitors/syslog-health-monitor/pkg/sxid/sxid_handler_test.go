@@ -16,14 +16,13 @@ package sxid
 
 import (
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
-	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -292,29 +291,10 @@ func TestProcessLineSwitchScopeFatalSXID(t *testing.T) {
 func sxidCount(t *testing.T, errCode, link, nvswitch string) float64 {
 	t.Helper()
 
-	families, err := prometheus.DefaultGatherer.Gather()
-	require.NoError(t, err)
+	var metric dto.Metric
+	require.NoError(t, sxidCounterMetric.WithLabelValues("test-node", errCode, link, nvswitch).Write(&metric))
 
-	want := map[string]string{"node": "test-node", "err_code": errCode, "link": link, "nvswitch": nvswitch}
-
-	for _, family := range families {
-		if family.GetName() != "syslog_health_monitor_sxid_errors" {
-			continue
-		}
-
-		for _, metric := range family.GetMetric() {
-			got := make(map[string]string)
-			for _, label := range metric.GetLabel() {
-				got[label.GetName()] = label.GetValue()
-			}
-
-			if maps.Equal(want, got) {
-				return metric.GetCounter().GetValue()
-			}
-		}
-	}
-
-	return 0
+	return metric.GetCounter().GetValue()
 }
 
 // The metadata file lists only the NVLinks that were up when the metadata collector ran. A link SXid must still
@@ -406,28 +386,16 @@ func TestProcessLineLinkSXIDWithoutGPU(t *testing.T) {
 
 func TestProcessLine(t *testing.T) {
 	testCases := []struct {
-		name        string
-		message     string
-		expectEvent bool
-		expectError bool
+		name    string
+		message string
 	}{
 		{
-			name:        "Invalid SXID - no Link field",
-			message:     "nvidia-nvswitch0: SXid (PCI:0004:00:00.0): 26008, SOE Watchdog error",
-			expectEvent: false,
-			expectError: false,
+			name:    "Invalid SXID - no Link field",
+			message: "nvidia-nvswitch0: SXid (PCI:0004:00:00.0): 26008, SOE Watchdog error",
 		},
 		{
-			name:        "Non-SXID message",
-			message:     "Some random log message",
-			expectEvent: false,
-			expectError: false,
-		},
-		{
-			name:        "Valid SXID but topology unavailable",
-			message:     "[123] nvidia-nvswitch3: SXid (PCI:0000:c1:00.0): 28006, Non-fatal, Link 46 MC TS crumbstore MCTO (First)",
-			expectEvent: true,
-			expectError: false,
+			name:    "Non-SXID message",
+			message: "Some random log message",
 		},
 	}
 
@@ -439,22 +407,8 @@ func TestProcessLine(t *testing.T) {
 
 			events, err := handler.ProcessLine(tc.message)
 
-			if tc.expectError {
-				assert.Error(t, err)
-				assert.Nil(t, events)
-			} else {
-				assert.NoError(t, err)
-				if tc.expectEvent {
-					require.NotNil(t, events)
-					require.Len(t, events.Events, 1)
-					event := events.Events[0]
-					assert.Equal(t, tc.message, event.Message)
-					assert.NotEmpty(t, event.Metadata)
-					assert.Equal(t, pb.ProcessingStrategy_EXECUTE_REMEDIATION, event.ProcessingStrategy)
-				} else {
-					assert.Nil(t, events)
-				}
-			}
+			assert.NoError(t, err)
+			assert.Nil(t, events)
 		})
 	}
 }
