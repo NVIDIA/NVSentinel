@@ -218,6 +218,99 @@ func TestReconciler_SameDrainOnReplacementPod(t *testing.T) {
 	assert.False(t, calls[1].IsHealthy)
 }
 
+// A NodeSet can create the replacement pod on a different node. Each node then has its own drain.
+func TestReconciler_ReplacementPodOnOtherNode(t *testing.T) {
+	const otherNode = "node-2"
+
+	tests := map[string]struct {
+		annotations map[string]string
+		message     string
+		// published lists the events of the first reconcile after the move, as node name and health.
+		published map[string]bool
+	}{
+		"same drain, old node quarantined": {
+			annotations: quarantineAnnotations(t, heldDrain()),
+			message:     testDrain,
+			published:   map[string]bool{otherNode: false},
+		},
+		"different drain, old node quarantined": {
+			annotations: quarantineAnnotations(t, heldDrain()),
+			message:     "[HC] disk",
+			published:   map[string]bool{otherNode: false},
+		},
+		"no drain, old node quarantined": {
+			annotations: quarantineAnnotations(t, heldDrain()),
+			message:     "slurm-operator: node cordoned",
+			published:   map[string]bool{},
+		},
+		"same drain, old node not quarantined": {
+			message:   testDrain,
+			published: map[string]bool{testNode: true, otherNode: false},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			setup, mockPub := setupDrainedPod(t, tt.annotations)
+
+			forceDeletePod(t, setup, testNamespace, testPod)
+			createPodWithDrainCondition(t, setup, testNamespace, testPod, otherNode, tt.message)
+
+			_, err := reconcile(t, setup, testNamespace, testPod)
+			require.NoError(t, err)
+
+			published := map[string]bool{}
+			for _, call := range mockPub.getCalls() {
+				published[call.NodeName] = call.IsHealthy
+			}
+
+			assert.Equal(t, tt.published, published)
+			assert.Len(t, mockPub.getCalls(), len(tt.published))
+			mockPub.reset()
+
+			if tt.annotations == nil {
+				return
+			}
+
+			requireHeld(t, setup, mockPub, "old node still quarantined")
+			releaseNode(t, setup)
+			requireHealthy(t, setup, mockPub)
+
+			res, err := reconcile(t, setup, testNamespace, testPod)
+			require.NoError(t, err)
+			assert.Zero(t, res.RequeueAfter)
+			assert.Empty(t, mockPub.getCalls(), "each drain must be reported once")
+		})
+	}
+}
+
+// fault-quarantine still reads the old format of its annotation, which holds one event in place of an array.
+func TestReconciler_PodDeleted_OldQuarantineFormat(t *testing.T) {
+	oldFormat := func(event *pb.HealthEvent) map[string]string {
+		value, err := json.Marshal(event)
+		require.NoError(t, err)
+
+		return map[string]string{"quarantineHealthEvent": string(value)}
+	}
+
+	t.Run("held for this drain", func(t *testing.T) {
+		setup, mockPub := setupDrainedPod(t, oldFormat(heldDrain()))
+
+		forceDeletePod(t, setup, testNamespace, testPod)
+		requireHeld(t, setup, mockPub, "pod deleted")
+	})
+
+	t.Run("fault of another monitor", func(t *testing.T) {
+		otherAgent := heldDrain()
+		otherAgent.Agent = "gpu-health-monitor"
+
+		setup, mockPub := setupDrainedPod(t, oldFormat(otherAgent))
+
+		forceDeletePod(t, setup, testNamespace, testPod)
+		requireHealthy(t, setup, mockPub)
+	})
+}
+
 func TestReconciler_PodDeleted_NotHeldForThisDrain_PublishesHealthy(t *testing.T) {
 	otherAgent := heldDrain()
 	otherAgent.Agent = "gpu-health-monitor"

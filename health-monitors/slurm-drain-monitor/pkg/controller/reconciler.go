@@ -70,6 +70,13 @@ func (s podState) clearedBy(pod *corev1.Pod) bool {
 	return !s.held && pod.UID == s.podUID && pod.DeletionTimestamp == nil && !hasOperatorDrain(pod)
 }
 
+// drainKey identifies a reported drain. A NodeSet can create a replacement pod with the same name on a different node,
+// and each node then has its own drain.
+type drainKey struct {
+	pod  string
+	node string
+}
+
 // DrainReconciler reconciles NodeSet pods and publishes health events for external Slurm drains.
 type DrainReconciler struct {
 	client.Client
@@ -77,10 +84,10 @@ type DrainReconciler struct {
 	nodeReader client.Reader
 	parser     *parser.Parser
 	publisher  DrainEventPublisher
-	// matchStates: podKey -> last published state (for dedup and healthy transition).
+	// matchStates holds the last published state of each drain (for dedup and healthy transition).
 	// Concurrency safety: controller-runtime's work queue deduplicates by key, so concurrent
 	// reconciles for the same pod key do not occur regardless of MaxConcurrentReconciles.
-	matchStates map[string]podState
+	matchStates map[drainKey]podState
 	mu          sync.RWMutex
 }
 
@@ -93,7 +100,7 @@ func NewDrainReconciler(
 		nodeReader:  nodeReader,
 		parser:      pr,
 		publisher:   pub,
-		matchStates: make(map[string]podState),
+		matchStates: make(map[drainKey]podState),
 	}
 }
 
@@ -111,7 +118,7 @@ func (r *DrainReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 
 	if err := r.Get(ctx, req.NamespacedName, pod); err != nil {
 		if client.IgnoreNotFound(err) == nil {
-			return r.handleDeletedPod(ctx, req.Namespace, req.Name)
+			return r.clearLostDrains(ctx, req, "")
 		}
 
 		metrics.ReconciliationErrors.WithLabelValues("get_pod_error").Inc()
@@ -119,10 +126,20 @@ func (r *DrainReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		return ctrl.Result{}, fmt.Errorf("failed to get pod: %w", err)
 	}
 
-	key := podKey(req.Namespace, req.Name)
-	externalMessage := r.getExternalDrainMessage(pod)
+	result, err := r.handlePod(ctx, podKey(req.Namespace, req.Name), pod)
+	lostResult, lostErr := r.clearLostDrains(ctx, req, pod.Spec.NodeName)
 
-	if externalMessage == "" {
+	if err := errors.Join(err, lostErr); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	return ctrl.Result{RequeueAfter: max(result.RequeueAfter, lostResult.RequeueAfter)}, nil
+}
+
+func (r *DrainReconciler) handlePod(ctx context.Context, key string, pod *corev1.Pod) (ctrl.Result, error) {
+	externalMessage := r.getExternalDrainMessage(pod)
+	// A pod that is not scheduled has no Slurm node to drain.
+	if externalMessage == "" || pod.Spec.NodeName == "" {
 		return r.handleNoExternalDrain(ctx, key, pod)
 	}
 
@@ -156,13 +173,9 @@ func drainMessage(pod *corev1.Pod) string {
 func (r *DrainReconciler) handleNoExternalDrain(
 	ctx context.Context, key string, pod *corev1.Pod,
 ) (ctrl.Result, error) {
-	prev, wasMatched := r.state(key)
+	prev, wasMatched := r.state(key, pod.Spec.NodeName)
 	if !wasMatched {
 		return ctrl.Result{}, nil
-	}
-
-	if prev.nodeName == "" {
-		prev.nodeName = pod.Spec.NodeName
 	}
 
 	if prev.clearedBy(pod) {
@@ -177,7 +190,7 @@ func (r *DrainReconciler) handleExternalDrain(
 ) (ctrl.Result, error) {
 	nodeName, podNamespace, podName := pod.Spec.NodeName, pod.Namespace, pod.Name
 
-	prev, wasMatched := r.state(key)
+	prev, wasMatched := r.state(key, nodeName)
 	if wasMatched && prev.message == externalMessage {
 		reported, err := r.alreadyReported(ctx, key, prev, pod)
 		if err != nil || reported {
@@ -199,7 +212,7 @@ func (r *DrainReconciler) handleExternalDrain(
 			return ctrl.Result{}, err
 		}
 
-		r.clearState(key)
+		r.clearState(key, nodeName)
 		slog.Info("Published healthy event for previous drain before re-match", "pod", key, "node", prev.nodeName)
 	}
 
@@ -246,15 +259,29 @@ func (r *DrainReconciler) alreadyReported(
 	return true, nil
 }
 
-func (r *DrainReconciler) handleDeletedPod(ctx context.Context, namespace, name string) (ctrl.Result, error) {
-	key := podKey(namespace, name)
+// clearLostDrains handles the drains that the pod had on nodes where it no longer runs. currentNode is empty when the
+// pod does not exist.
+func (r *DrainReconciler) clearLostDrains(
+	ctx context.Context, req ctrl.Request, currentNode string,
+) (ctrl.Result, error) {
+	key := podKey(req.Namespace, req.Name)
 
-	prev, wasMatched := r.state(key)
-	if !wasMatched {
-		return ctrl.Result{}, nil
+	var (
+		result ctrl.Result
+		errs   []error
+	)
+
+	for _, lost := range r.statesOnOtherNodes(key, currentNode) {
+		res, err := r.clearUnlessQuarantined(ctx, key, lost, req.Namespace, req.Name)
+		errs = append(errs, err)
+		result.RequeueAfter = max(result.RequeueAfter, res.RequeueAfter)
 	}
 
-	return r.clearUnlessQuarantined(ctx, key, prev, namespace, name)
+	if err := errors.Join(errs...); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	return result, nil
 }
 
 // clearUnlessQuarantined publishes healthy for a drain that has no live evidence, unless the node is quarantined for
@@ -299,33 +326,48 @@ func (r *DrainReconciler) publishHealthyAndClear(
 		return ctrl.Result{}, err
 	}
 
-	r.clearState(key)
+	r.clearState(key, nn)
 	slog.Info("Published healthy event, drain cleared", "pod", key, "node", nn)
 
 	return ctrl.Result{}, nil
 }
 
-func (r *DrainReconciler) state(key string) (podState, bool) {
+func (r *DrainReconciler) state(key, nodeName string) (podState, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	s, ok := r.matchStates[key]
+	s, ok := r.matchStates[drainKey{pod: key, node: nodeName}]
 
 	return s, ok
+}
+
+func (r *DrainReconciler) statesOnOtherNodes(key, currentNode string) []podState {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	var states []podState
+
+	for k, s := range r.matchStates {
+		if k.pod == key && k.node != currentNode {
+			states = append(states, s)
+		}
+	}
+
+	return states
 }
 
 func (r *DrainReconciler) setState(key string, s podState) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	r.matchStates[key] = s
+	r.matchStates[drainKey{pod: key, node: s.nodeName}] = s
 }
 
-func (r *DrainReconciler) clearState(key string) {
+func (r *DrainReconciler) clearState(key, nodeName string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	delete(r.matchStates, key)
+	delete(r.matchStates, drainKey{pod: key, node: nodeName})
 }
 
 // findDrainCondition returns the condition with type SlurmNodeStateDrain and true if found.

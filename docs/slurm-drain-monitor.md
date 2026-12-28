@@ -42,6 +42,8 @@ NVSentinel also changes the drain reason when it drains a quarantined node. Slin
 
 If the monitor emits no event, the node stays quarantined. After the repair, uncordon the node. The monitor reads the annotation again every 30 seconds, and emits the healthy event after Fault Quarantine removes its annotation. A quarantine that Fault Quarantine records in dry run does not hold a drain.
 
+If the NodeSet creates the new pod on a different node, the monitor handles the two nodes separately. It reports a drain of the new node, and applies the table to the old node.
+
 ### Default Pattern
 
 The built-in default pattern matches any drain reason with the prefix `[HC]`. Slurm health check scripts conventionally use this prefix:

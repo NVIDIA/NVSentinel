@@ -61,14 +61,32 @@ func (r *DrainReconciler) quarantineHoldsDrain(
 		return false, nil
 	}
 
-	var held []*pb.HealthEvent
-	if err := json.Unmarshal([]byte(value), &held); err != nil {
+	held, err := parseQuarantine(value)
+	if err != nil {
 		return false, fmt.Errorf("failed to parse the quarantine annotation of node %s: %w", nodeName, err)
 	}
 
 	return slices.ContainsFunc(held, func(event *pb.HealthEvent) bool {
 		return isDrainEvent(event, podKey, reasons)
 	}), nil
+}
+
+// parseQuarantine reads the events of the quarantine annotation. Like fault-quarantine, it also accepts the old format,
+// which holds one event in place of an array.
+func parseQuarantine(value string) ([]*pb.HealthEvent, error) {
+	var events []*pb.HealthEvent
+
+	err := json.Unmarshal([]byte(value), &events)
+	if err == nil {
+		return events, nil
+	}
+
+	event := &pb.HealthEvent{}
+	if json.Unmarshal([]byte(value), event) != nil {
+		return nil, err
+	}
+
+	return []*pb.HealthEvent{event}, nil
 }
 
 // isDrainEvent reports whether this monitor published the event for the pod and one of the reasons.
