@@ -221,8 +221,6 @@ mongodb-store:
         tag: "1.37.2"
         pullPolicy: IfNotPresent
       mongosh:
-        repository: ghcr.io/rtsp/docker-mongosh
-        tag: "2.5.2"
         pullPolicy: IfNotPresent
   
   # Bitnami MongoDB configuration

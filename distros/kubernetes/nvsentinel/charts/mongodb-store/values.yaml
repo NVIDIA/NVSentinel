@@ -132,10 +132,14 @@ mongodb:
       repository: docker.io/alpine/kubectl
       tag: "1.37.2"
       pullPolicy: IfNotPresent
-    # mongosh image for MongoDB shell operations
+    # mongosh image for the mongo-client container of the create-mongodb-database
+    # Job. Its script runs under `sh -c` and uses cat, sleep and mongosh, and
+    # writes to /tmp. Leave repository and tag empty for the default,
+    # docker.io/percona/percona-server-mongodb:8.0.40-17, or set both. If only
+    # one is set, the other comes from ghcr.io/rtsp/docker-mongosh:2.5.2.
     mongosh:
-      repository: ghcr.io/rtsp/docker-mongosh
-      tag: "2.5.2"
+      repository: ""
+      tag: ""
       pullPolicy: IfNotPresent
 
   global:
@@ -529,7 +533,8 @@ psmdb:
       repository: docker.io/alpine/kubectl
       tag: "1.37.2"
       pullPolicy: IfNotPresent
+    # Same default, override rule and requirements as mongodb.helperImages.mongosh.
     mongosh:
-      repository: ghcr.io/rtsp/docker-mongosh
-      tag: "2.5.2"
+      repository: ""
+      tag: ""
       pullPolicy: IfNotPresent
