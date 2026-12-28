@@ -16,6 +16,7 @@ package helpers
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -227,10 +228,40 @@ func ApplyFaultRemediationRuleSets(
 ) {
 	t.Helper()
 
-	client, err := c.NewClient()
+	ruleSets, err := os.ReadFile(ruleSetsPath)
 	require.NoError(t, err)
 
-	ruleSets, err := os.ReadFile(ruleSetsPath)
+	t.Logf("Appending the rule sets in %s to the fault-remediation config", ruleSetsPath)
+
+	updateFaultRemediationConfig(ctx, t, parent, c, func(config string) (string, error) {
+		return config + "\n" + string(ruleSets), nil
+	})
+}
+
+// EnableFaultRemediationEscalation turns on escalation.enabled in the fault-remediation config and restarts
+// fault-remediation. The cleanup of parent restores the config.
+func EnableFaultRemediationEscalation(ctx context.Context, t, parent *testing.T, c *envconf.Config) {
+	t.Helper()
+	t.Log("Turning on escalation in the fault-remediation config")
+
+	updateFaultRemediationConfig(ctx, t, parent, c, func(config string) (string, error) {
+		const off, on = "[escalation]\nenabled = false", "[escalation]\nenabled = true"
+		if !strings.Contains(config, off) {
+			return "", fmt.Errorf("config.toml of %s has no %q", faultRemediationName, off)
+		}
+
+		return strings.Replace(config, off, on, 1), nil
+	})
+}
+
+// updateFaultRemediationConfig changes config.toml of the fault-remediation ConfigMap with change, restarts
+// fault-remediation, and waits until the new pod leads. The cleanup of parent restores the ConfigMap and restarts
+// fault-remediation again.
+func updateFaultRemediationConfig(ctx context.Context, t, parent *testing.T, c *envconf.Config,
+	change func(config string) (string, error)) {
+	t.Helper()
+
+	client, err := c.NewClient()
 	require.NoError(t, err)
 
 	t.Log("Backing up the fault-remediation configmap")
@@ -254,8 +285,6 @@ func ApplyFaultRemediationRuleSets(
 		assert.NoError(parent, err, "restore the fault-remediation configmap")
 	})
 
-	t.Logf("Appending the rule sets in %s to the fault-remediation config", ruleSetsPath)
-
 	err = retry.RetryOnConflict(ConflictBackoff, func() error {
 		cm := &v1.ConfigMap{}
 		if err := client.Resources().Get(ctx, faultRemediationName, NVSentinelNamespace, cm); err != nil {
@@ -267,13 +296,59 @@ func ApplyFaultRemediationRuleSets(
 			return fmt.Errorf("configmap %s has no config.toml", faultRemediationName)
 		}
 
-		cm.Data["config.toml"] = config + "\n" + string(ruleSets)
+		changed, err := change(config)
+		if err != nil {
+			return err
+		}
+
+		cm.Data["config.toml"] = changed
 
 		return client.Resources().Update(ctx, cm)
 	})
 	require.NoError(t, err)
 
 	require.NoError(t, RestartDeployment(ctx, t, client, faultRemediationName, NVSentinelNamespace))
+	WaitForFaultRemediationLeader(ctx, t, client)
+}
+
+// EscalationEnded reports whether fault-remediation ended an escalation ladder of a fault on the node, so the node
+// stays with the operator. Kubernetes mode keeps the ladders in the NodeHealth object, and database mode keeps them
+// in the latestFaultRemediationState annotation of the Node.
+func EscalationEnded(ctx context.Context, t *testing.T, client klient.Client, nodeName string) bool {
+	t.Helper()
+
+	if KubernetesModeDeployed(t, client) {
+		nodeHealth, err := GetNodeHealth(ctx, client, nodeName)
+		if err != nil || nodeHealth.Status.FaultRemediation == nil {
+			return false
+		}
+
+		for _, e := range nodeHealth.Status.FaultRemediation.Escalations {
+			if e.Ended {
+				return true
+			}
+		}
+
+		return false
+	}
+
+	node, err := GetNodeByName(ctx, client, nodeName)
+	if err != nil {
+		return false
+	}
+
+	state := annotation.RemediationStateAnnotation{}
+	if err := json.Unmarshal([]byte(node.Annotations[annotation.AnnotationKey]), &state); err != nil {
+		return false
+	}
+
+	for _, e := range state.Escalations {
+		if e.Ended {
+			return true
+		}
+	}
+
+	return false
 }
 
 func TriggerFullRemediationFlow(

@@ -41,6 +41,7 @@ type HealthEventTemplate struct {
 	IsHealthy           bool                 `json:"isHealthy"`
 	Message             string               `json:"message"`
 	RecommendedAction   int                  `json:"recommendedAction,omitempty"`
+	EscalationActions   []string             `json:"escalationActions,omitempty"`
 	ErrorCode           []string             `json:"errorCode,omitempty"`
 	EntitiesImpacted    []EntityImpacted     `json:"entitiesImpacted,omitempty"`
 	Metadata            map[string]string    `json:"metadata,omitempty"`
@@ -148,6 +149,15 @@ func (h *HealthEventTemplate) WithMetadata(key, value string) *HealthEventTempla
 
 func (h *HealthEventTemplate) WithRecommendedAction(action int) *HealthEventTemplate {
 	h.RecommendedAction = action
+	return h
+}
+
+// WithEscalationLadder sets the escalation ladder of the event: recommendedAction USE_ESCALATION_LADDER, and the
+// actions of the tiers in order.
+func (h *HealthEventTemplate) WithEscalationLadder(actions ...string) *HealthEventTemplate {
+	h.RecommendedAction = int(pb.RecommendedAction_USE_ESCALATION_LADDER)
+	h.EscalationActions = actions
+
 	return h
 }
 
@@ -330,6 +340,28 @@ func SendHealthEvent(ctx context.Context, t *testing.T, event *HealthEventTempla
 	require.NoError(t, err)
 
 	t.Logf("Health event sent successfully")
+}
+
+// SendHealthEventUntil sends the event again at each WaitInterval until done returns true. Use it when a component
+// acts only on a repeat that arrives late enough, for example after a maintenance CR finished. A failed send is
+// logged, and the next interval sends again.
+func SendHealthEventUntil(t *testing.T, event *HealthEventTemplate, done func() bool, msg string) {
+	t.Helper()
+
+	eventData, err := json.MarshalIndent(event, "", "    ")
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		if done() {
+			return true
+		}
+
+		if err := sendHealthEventData([]string{event.NodeName}, eventData); err != nil {
+			t.Logf("Failed to send the health event to node %s again: %v", event.NodeName, err)
+		}
+
+		return done()
+	}, EventuallyWaitTimeout, WaitInterval, msg)
 }
 
 func SendHealthyEvent(ctx context.Context, t *testing.T, nodeName string) {
