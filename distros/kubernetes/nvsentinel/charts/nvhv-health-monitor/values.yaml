@@ -145,6 +145,10 @@ xid:
   # What NVSentinel does with Xid events. "" (default) uses processingStrategy.
   # Changing it to STORE_ONLY does not clear faults that are already raised.
   processingStrategy: ""
+  # How far back the first Xid window after a node reboot starts, so that Xids
+  # logged before the monitor started are not missed. A Go duration, such as
+  # "30m" or "6h". Longer windows are read 30 minutes per poll, oldest first.
+  bootLookbackWindow: "2h"
 
 # "socket" sends events to the node-local platform connector; "deployment"
 # to the central platform connector (HEALTH_PUBLISH_*).

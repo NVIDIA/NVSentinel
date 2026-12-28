@@ -74,6 +74,10 @@ type XidConfig struct {
 	Metadata GPUMetadata
 	// Resets reads the GPU reset lines, at which the window is split.
 	Resets ResetReader
+	// BootLookback is how far back the first window after a reboot starts.
+	// DefaultBootLookback when unset. A longer lookback is read 30 minutes per
+	// poll, oldest first.
+	BootLookback time.Duration
 }
 
 // Config configures a Monitor.
@@ -111,10 +115,11 @@ type Config struct {
 	Now func() time.Time
 }
 
-// rebootLookback is how far back the first window after a reboot starts, so
-// Xids logged before the monitor started are not missed. NVHV and the GPU reset
-// reader read only the current boot, so the window can start before it.
-const rebootLookback = 2 * time.Hour
+// DefaultBootLookback is how far back the first window after a reboot starts
+// when XidConfig.BootLookback is unset, so Xids logged before the monitor
+// started are not missed. NVHV and the GPU reset reader read only the current
+// boot, so the window can start before it.
+const DefaultBootLookback = 2 * time.Hour
 
 // maxXidWindow caps one poll's window. One NVHV call returns every Xid of its
 // window, so a backlog after a long outage could outlast the request timeout or
@@ -186,6 +191,10 @@ func New(cfg Config) *Monitor {
 
 	if cfg.ProcessingStrategy == pb.ProcessingStrategy_UNSPECIFIED {
 		cfg.ProcessingStrategy = pb.ProcessingStrategy_STORE_ONLY
+	}
+
+	if cfg.Xid.BootLookback <= 0 {
+		cfg.Xid.BootLookback = DefaultBootLookback
 	}
 
 	if cfg.Xid.ProcessingStrategy == pb.ProcessingStrategy_UNSPECIFIED {
@@ -403,6 +412,7 @@ func (m *Monitor) evaluate(ctx context.Context, seg segment) bool {
 	// journal lines, not the whole boot.
 	req := verdict.Request{XidFrom: &seg.from, XidTo: &seg.to}
 
+	callStart := time.Now()
 	v, err := m.cfg.Evaluate(callCtx, req)
 
 	cancel()
@@ -410,6 +420,8 @@ func (m *Monitor) evaluate(ctx context.Context, seg segment) bool {
 	if ctx.Err() != nil {
 		return false // shutting down; not an NVHV failure
 	}
+
+	metrics.EvaluateDuration.WithLabelValues(m.cfg.NodeName).Observe(time.Since(callStart).Seconds())
 
 	if err != nil {
 		slog.Warn("NVHV Evaluate failed", "error", err)
@@ -421,6 +433,7 @@ func (m *Monitor) evaluate(ctx context.Context, seg segment) bool {
 	}
 
 	metrics.Unreachable.WithLabelValues(m.cfg.NodeName).Set(0)
+	m.countSkippedChecks(v)
 
 	m.failingSince = time.Time{}
 
@@ -442,9 +455,13 @@ func (m *Monitor) evaluate(ctx context.Context, seg segment) bool {
 			return false
 		}
 
-		if !m.publishXid(ctx, append(m.xidEvents(v.Results), m.resetEvents(seg.resets)...)) {
+		events := m.xidEvents(v.Results)
+
+		if !m.publishXid(ctx, append(events, m.resetEvents(seg.resets)...)) {
 			return false
 		}
+
+		m.countXIDs(events)
 	}
 
 	m.lastTo = seg.to
@@ -705,7 +722,7 @@ func (m *Monitor) applySavedState(s statefile.State) {
 }
 
 // handleReboot clears the previous boot's Xid faults, then reads from
-// rebootLookback back. Until that HEALTHY event is delivered,
+// Xid.BootLookback back. Until that HEALTHY event is delivered,
 // polls stop and the old boot stays saved. It reports whether the poll may go on.
 func (m *Monitor) handleReboot(ctx context.Context) bool {
 	if !m.rebootPending {
@@ -722,7 +739,7 @@ func (m *Monitor) handleReboot(ctx context.Context) bool {
 	m.rebootPending = false
 	m.bootID = m.cfg.BootID
 
-	m.lastTo = m.cfg.Now().Add(-rebootLookback)
+	m.lastTo = m.cfg.Now().Add(-m.cfg.Xid.BootLookback)
 	m.lastFailedReset = 0
 
 	m.saveState()

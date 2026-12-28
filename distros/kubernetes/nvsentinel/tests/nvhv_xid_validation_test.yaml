@@ -1,0 +1,118 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+suite: nvhv-health-monitor XID single-owner validation
+templates:
+  - templates/nvhv-xid-validation.yaml
+tests:
+  - it: renders nothing with defaults (nvhv-health-monitor disabled)
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: allows the default syslog-health-monitor when nvhv xid.enabled is false
+    set:
+      global.nvhvHealthMonitor.enabled: true
+      nvhv-health-monitor.xid.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: allows the default syslog-health-monitor when nvhv xid.enabled is unset
+    set:
+      global.nvhvHealthMonitor.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: fails when both monitors enable XID with the default strategies
+    set:
+      global.nvhvHealthMonitor.enabled: true
+      nvhv-health-monitor.xid.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: SysLogsXIDError in enabledChecks while nvhv-health-monitor has xid.enabled true
+
+  - it: fails when both enable XID even if nvhv xid runs STORE_ONLY
+    set:
+      global.nvhvHealthMonitor.enabled: true
+      nvhv-health-monitor.xid.enabled: true
+      nvhv-health-monitor.xid.processingStrategy: STORE_ONLY
+    asserts:
+      - failedTemplate:
+          errorPattern: SysLogsXIDError in enabledChecks while nvhv-health-monitor has xid.enabled true
+
+  - it: fails when both enable XID even if syslog-health-monitor runs STORE_ONLY
+    set:
+      global.nvhvHealthMonitor.enabled: true
+      nvhv-health-monitor.xid.enabled: true
+      syslog-health-monitor.processingStrategy: STORE_ONLY
+      nvhv-health-monitor.xid.processingStrategy: EXECUTE_REMEDIATION
+    asserts:
+      - failedTemplate:
+          errorPattern: SysLogsXIDError in enabledChecks while nvhv-health-monitor has xid.enabled true
+
+  - it: fails when both enable XID and nvhv inherits top-level EXECUTE_REMEDIATION
+    set:
+      global.nvhvHealthMonitor.enabled: true
+      nvhv-health-monitor.xid.enabled: true
+      nvhv-health-monitor.processingStrategy: EXECUTE_REMEDIATION
+    asserts:
+      - failedTemplate:
+          errorPattern: SysLogsXIDError in enabledChecks while nvhv-health-monitor has xid.enabled true
+
+  - it: allows nvhv xid once SysLogsXIDError leaves enabledChecks
+    set:
+      global.nvhvHealthMonitor.enabled: true
+      nvhv-health-monitor.xid.enabled: true
+      nvhv-health-monitor.xid.processingStrategy: EXECUTE_REMEDIATION
+      syslog-health-monitor.enabledChecks: [SysLogsSXIDError, SysLogsGPUFallenOff]
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: allows an empty enabledChecks list
+    set:
+      global.nvhvHealthMonitor.enabled: true
+      nvhv-health-monitor.xid.enabled: true
+      syslog-health-monitor.enabledChecks: []
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: fails when enabledChecks is null (chart default includes SysLogsXIDError)
+    set:
+      global.nvhvHealthMonitor.enabled: true
+      nvhv-health-monitor.xid.enabled: true
+      syslog-health-monitor.enabledChecks: null
+    asserts:
+      - failedTemplate:
+          errorPattern: SysLogsXIDError in enabledChecks while nvhv-health-monitor has xid.enabled true
+
+  - it: allows nvhv xid when syslog-health-monitor is disabled
+    set:
+      global.nvhvHealthMonitor.enabled: true
+      nvhv-health-monitor.xid.enabled: true
+      global.syslogHealthMonitor.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: allows nvhv xid values when global.nvhvHealthMonitor.enabled is false
+    set:
+      global.nvhvHealthMonitor.enabled: false
+      nvhv-health-monitor.xid.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 0

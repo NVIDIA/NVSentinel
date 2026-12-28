@@ -21,7 +21,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -876,4 +878,48 @@ func TestPascalCase(t *testing.T) {
 	} {
 		assert.Equal(t, want, pascalCase(id), id)
 	}
+}
+
+func TestSkippedChecksFollowTheLatestVerdict(t *testing.T) {
+	gauge := metrics.SkippedChecks
+	skip := func(id, category, reason string) verdict.Result {
+		return verdict.Result{CheckID: id, Category: category, Skipped: true, SkipReason: reason}
+	}
+
+	h := newHarness()
+	h.pollVerdicts(&verdict.Verdict{
+		Results: []verdict.Result{
+			skip("nvlink_capabilities", "nvlink", verdict.SkipReasonArchUnsupported),
+			result("gpu_count", verdict.Pass),
+		},
+		Skipped: []verdict.Result{skip("ib_port_state", "infiniband", verdict.SkipReasonCheckDisabled)},
+	})
+
+	assert.Equal(t, 2, testutil.CollectAndCount(gauge), "the skipped checks only, from both lists")
+	assert.InDelta(t, 1, testutil.ToFloat64(gauge.WithLabelValues(
+		"node-1", "nvlink_capabilities", "nvlink", verdict.SkipReasonArchUnsupported)), 0)
+	assert.InDelta(t, 1, testutil.ToFloat64(gauge.WithLabelValues(
+		"node-1", "ib_port_state", "infiniband", verdict.SkipReasonCheckDisabled)), 0)
+
+	h.poll(result("nvlink_capabilities", verdict.Pass), skip("ib_port_state", "infiniband", verdict.SkipReasonCheckDisabled))
+
+	assert.Equal(t, 1, testutil.CollectAndCount(gauge), "a check that runs again drops out")
+}
+
+func TestEvaluateDurationTimesEveryCall(t *testing.T) {
+	calls := func() uint64 {
+		m := &dto.Metric{}
+		require.NoError(t, metrics.EvaluateDuration.WithLabelValues("node-1").(prometheus.Metric).Write(m))
+
+		return m.GetHistogram().GetSampleCount()
+	}
+
+	h := newHarness()
+	before := calls()
+
+	h.pollXid(result("gpu_count", verdict.Pass))
+	h.now = h.now.Add(15 * time.Second)
+	h.fail()
+
+	assert.Equal(t, before+2, calls(), "a successful and a failed call are both timed")
 }

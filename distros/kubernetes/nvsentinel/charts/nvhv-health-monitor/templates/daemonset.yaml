@@ -198,6 +198,9 @@ spec:
             - "--processing-strategy={{ .Values.processingStrategy }}"
             {{- if $xid }}
             - "--xid-enabled=true"
+            {{- with .Values.xid.bootLookbackWindow }}
+            - "--xid-boot-lookback-window={{ . }}"
+            {{- end }}
             {{- with .Values.xid.processingStrategy }}
             - "--xid-processing-strategy={{ . }}"
             {{- end }}

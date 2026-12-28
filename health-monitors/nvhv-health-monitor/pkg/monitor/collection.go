@@ -19,6 +19,7 @@ import (
 	"maps"
 	"strings"
 
+	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/metrics"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/verdict"
 )
 
@@ -36,6 +37,27 @@ func isCollectionFailure(r verdict.Result) bool {
 	actions := r.RemediationActions
 
 	return len(actions) > 0 && (actions[0] == "retry_collection" || actions[0] == "check_collection")
+}
+
+// countSkippedChecks sets the gauge of the checks that this verdict skipped.
+// The gauge holds only this verdict's checks, so a check that runs again drops
+// out of it.
+func (m *Monitor) countSkippedChecks(v *verdict.Verdict) {
+	metrics.SkippedChecks.Reset()
+
+	set := func(r verdict.Result) {
+		metrics.SkippedChecks.WithLabelValues(m.cfg.NodeName, r.CheckID, r.Category, r.SkipReason).Set(1)
+	}
+
+	for _, r := range v.Skipped {
+		set(r)
+	}
+
+	for _, r := range v.Results {
+		if r.Skipped {
+			set(r)
+		}
+	}
 }
 
 // Track non-DCGM collection failures and evaluations by category. A disabled

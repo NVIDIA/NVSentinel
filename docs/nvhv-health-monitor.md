@@ -6,7 +6,7 @@ The NVHV Health Monitor publishes the results of [NVHV (Health Validation)](http
 
 The monitor runs NVHV as a sidecar in its own pod, one pod on each GPU node. Every poll interval, the monitor calls NVHV for a verdict. It converts changes in the verdict into health events and publishes them to Platform Connectors.
 
-The module, Xid detection and passive DCGM watches are off by default. You can enable Xid detection and DCGM watches independently, and both use `STORE_ONLY` by default. When you turn on Xid detection, the monitor publishes Xid errors as `NVHVXIDError` health events and clears them when the GPU recovers, so you can disable the Xid check of the [Syslog Health Monitor](./syslog-health-monitor.md) (see [Moving from the Syslog Health Monitor](#moving-from-the-syslog-health-monitor)).
+The module, Xid detection and passive DCGM watches are off by default. You can enable Xid detection and DCGM watches independently, and both use `STORE_ONLY` by default. When you turn on Xid detection, the monitor publishes Xid errors as `NVHVXIDError` health events and clears them when the GPU recovers, so you can disable the Xid check of the [Syslog Health Monitor](./syslog-health-monitor.md) (see [Switching from `syslog-health-monitor`](./configuration/nvhv-health-monitor.md#switching-from-syslog-health-monitor-to-nvhv-health-monitor)).
 
 ## How It Works
 
@@ -154,7 +154,7 @@ Each Xid result becomes health events by its severity:
 |---------|--------------|
 | A GPU reset by NVSentinel's GPU reset job, which succeeded | Healthy for the GPU (`PCI` and `GPU_UUID`): clears the Xid faults of the GPU that name both. The GPU must be in the GPU metadata file; otherwise, the monitor sends nothing, and the GPU's faults stay until a reboot or Xid 154 back to None |
 | A GPU reset that failed | A fatal `GPU_RESET_FAILURE` with `RESTART_VM`, sent at once, before the monitor calls NVHV |
-| A node reboot | On the first poll of the new boot, one healthy `NVHVXIDError` without entities: clears every Xid fault of the node. Then the monitor reads the Xids logged up to 2 hours back, from the new boot only |
+| A node reboot | On the first poll of the new boot, one healthy `NVHVXIDError` without entities: clears every Xid fault of the node. Then the monitor reads the XIDs logged up to `xid.bootLookbackWindow` back (default 2 hours), from the new boot only |
 | Xid 154 back to `0x0` (None) | Healthy for the GPU: clears the matching Xid faults of the GPU logged before the line |
 
 A healthy event clears only the faults that name every one of its entities. If neither NVHV nor the GPU metadata file gave the GPU UUID when the fault was published, the fault names only `PCI`. A later healthy event with `PCI` and `GPU_UUID` does not clear it, so it stays until the node reboots.
@@ -172,30 +172,6 @@ Xid 154 is logged each time the recovery action of a GPU changes. The monitor ma
 A request that the driver withdraws within one window is still published. For example, a change to Drain P2P and back to None in one window gives a fatal health event and then a healthy one.
 
 If the monitor cannot read the GPU reset lines, it holds the Xid window for up to `collectionFailureThreshold`, so that the resets are read later. After that, it raises `NVHVGPUResetUnreadable` and publishes the Xids without their resets, until it can read the reset lines again.
-
-### Moving from the Syslog Health Monitor
-
-Use one monitor for Xids in a cluster. Enable the NVHV Health Monitor first ([Configuration](#configuration)). Then, to switch, change these values in the same Helm release:
-
-```yaml
-nvhv-health-monitor:
-  xid:
-    enabled: true
-    processingStrategy: EXECUTE_REMEDIATION  # to act on Xids, as the syslog health monitor does
-
-syslog-health-monitor:
-  enabledChecks:  # SysLogsXIDError removed
-    - SysLogsSXIDError
-    - SysLogsGPUFallenOff
-```
-
-- `enabledChecks` replaces all the checks of the syslog health monitor, so keep every other check that you enabled, such as `SysLogsNICDriverError`.
-- If `SysLogsXIDError` stays enabled, both monitors can report the same Xid, under `SysLogsXIDError` and `NVHVXIDError`, and either one can start remediation. The two monitors do not cover the same Xids with the same actions ([Known Limitations](#known-limitations)).
-- The monitor skips the Xids logged before its last poll with Xid detection off, because its Xid window moves while Xid detection is off. An Xid logged during the switch, after that poll and before the syslog health monitor stops, can be reported by both monitors. With `EXECUTE_REMEDIATION`, both reports can start remediation.
-- The `SysLogsXIDError` node conditions, and the nodes that the syslog health monitor quarantined for an Xid, stay. No healthy event comes under that check name anymore.
-- NVHV is not supported on Kata nodes, and checks no Xid on the GPUs that it does not know, such as L40 ([Known Limitations](#known-limitations)). On a cluster with such nodes, keep `SysLogsXIDError`, and leave Xid detection off.
-
-To go back, set `xid.enabled: false` and add `SysLogsXIDError` back, in the same Helm release. Before that, on each node, stop the syslog health monitor and remove the `SysLogsXIDError` entry from `check_last_cursors` in its state file (`/var/run/nvsentinel/syslog_monitor/state.json` on the host by default). Otherwise, it publishes again every Xid that the NVHV Health Monitor handled meanwhile. The `NVHVXIDError` node conditions, and the nodes quarantined for them, stay: with Xid detection off, the monitor sends no healthy event for them, not even after a reboot.
 
 ## Configuration
 
@@ -240,7 +216,7 @@ Before you enable the module, read [Known Limitations](#known-limitations).
 - **Feature boundary with `gpu-health-monitor`.** `nvhv-health-monitor` covers seven passive GPU DCGM health watches ([29 dedicated codes](#dedicated-dcgm-watch-codes)) plus numeric catch-alls. Keep `gpu-health-monitor` for unsupported GPU models, NVSwitch watches, `GpuThermalMarginWatch`, `GpuPowerBrakeWatch`, `GpuUptimeLimitWatch`, or automatic watch-fault recovery across moved and replaced GPUs. Also keep it if you rely on `dcgmHealthCheck.minConsecutivePolls`, `dcgmHealthCheck.imexMonitoringEnabled`, `suppressNvlinkDownOnUnbridgedPcie`, or remediation of passive watch codes outside the dedicated table (such as NVLink fabric `DCGM_FR_FIELD_VIOLATION`, `DCGM_FR_FABRIC_PROBE_STATE`, and `DCGM_FR_FAULTY_MEMORY`, which emit non-fatal numeric `NONE` catch-alls). In `operator-service` mode, you can keep `gpu-health-monitor` running for `GpuThermalMarginWatch`, `GpuPowerBrakeWatch`, or `GpuUptimeLimitWatch` alongside `nvhv-health-monitor` by setting [`gpu-health-monitor.dcgmHealthCheck.healthWatchesEnabled: false`](./configuration/gpu-health-monitor.md#healthwatchesenabled).
 - **Faults other than Xid and DCGM faults get no healthy event.** The monitor sends an unhealthy event when a fault is new or changes, but never a healthy event for it. When the check passes again, the monitor only drops the fault from its record, so that it publishes the fault again if it comes back. See [Other Checks](#other-checks-except-xid-and-dcgm). Keep top-level `processingStrategy: STORE_ONLY` unless another process uncordons these nodes, and set `xid.processingStrategy` and `dcgm.processingStrategy` separately. See [Cancelling Break-Fix Workflows](./cancelling-breakfix.md).
 - **NVHV is not supported on Kata nodes.** Their Xids are in containerd's logs, which NVHV does not read. Keep the monitor off them with a node affinity (see [Scheduling](./configuration/nvhv-health-monitor.md#scheduling)), and keep the Xid check of the syslog health monitor for them.
-- **Xid detection does not cover SXid, a GPU fallen off the bus or NIC driver errors.** Keep the syslog health monitor for `SysLogsSXIDError`, `SysLogsGPUFallenOff` and `SysLogsNICDriverError`.
+- **XID detection does not cover SXID, a GPU fallen off the bus, NIC driver errors or stop-channel timeouts.** Keep the syslog health monitor for `SysLogsSXIDError`, `SysLogsGPUFallenOff`, `SysLogsNICDriverError` and `SysLogsGPUStopChannelTimeout`.
 - **Xid health events differ from those of the syslog health monitor:**
   - identical lines of one window are one health event, and an NVLink line can give two health events ([Xid Health Events](#xid-health-events)).
   - for Xid 144–150, every line of a `CRITICAL` result gives a fatal health event, even a line that NVIDIA's decode table resolves to no action. The syslog health monitor resolves each line by itself, so it gives no fatal event for such a line. When every line of an Xid 144–150 window resolves to no action, or defers to an Xid 154 recovery request on the same GPU, NVHV reports `INFO` and the monitor publishes nothing for the line. The syslog health monitor publishes such a line with `NONE`.
@@ -250,7 +226,7 @@ Before you enable the module, read [Known Limitations](#known-limitations).
 - **A GPU reset outside NVSentinel's GPU reset job is not seen,** for example a reset that an operator runs by hand. The GPU's Xid faults stay until Xid 154 back to None or a reboot.
 - **Some Xids are not reported:**
   - the Xids logged before the monitor first started on the node, or before an upgrade from an earlier NVSentinel release: the monitor then starts at the end of the journal.
-  - after a reboot, the Xids logged more than 2 hours before the monitor started.
+  - after a reboot, the XIDs logged more than `xid.bootLookbackWindow` (default 2 hours) before the monitor started.
   - after the state file becomes unreadable: the monitor starts at the end of the journal, as on a first start.
   - the Xids of a batch that Platform Connectors rejects for good, for example an invalid batch: the monitor does not send it again.
 

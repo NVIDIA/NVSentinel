@@ -85,6 +85,22 @@ func (m *Monitor) xidEvents(results []verdict.Result) []*pb.HealthEvent {
 	return out
 }
 
+// countXIDs adds the delivered XID events to the counter. It runs after the
+// batch is delivered, so a publish that is retried does not count twice. A
+// healthy event has no error code, so its error_code label is empty.
+func (m *Monitor) countXIDs(events []*pb.HealthEvent) {
+	for _, e := range events {
+		code := ""
+		if codes := e.GetErrorCode(); len(codes) > 0 {
+			code = codes[0]
+		}
+
+		metrics.XIDEvents.WithLabelValues(m.cfg.NodeName, code, entityValue(e, entityGPUUUID),
+			strconv.FormatBool(e.GetIsFatal()), strconv.FormatBool(e.GetIsHealthy()),
+			e.GetProcessingStrategy().String()).Inc()
+	}
+}
+
 func (m *Monitor) xidFaultEvent(r verdict.Result, e verdict.XidEvent) *pb.HealthEvent {
 	gpu := m.xidGPU(r, e)
 	critical := r.Severity == verdict.Critical
@@ -302,6 +318,17 @@ func unitEntities(e verdict.XidEvent) []*pb.Entity {
 	}
 
 	return out
+}
+
+// entityValue is the value of the event's first entity of a type, or "".
+func entityValue(e *pb.HealthEvent, entityType string) string {
+	for _, ent := range e.GetEntitiesImpacted() {
+		if ent.GetEntityType() == entityType {
+			return ent.GetEntityValue()
+		}
+	}
+
+	return ""
 }
 
 func gpuEntities(pci, uuid string) []*pb.Entity {

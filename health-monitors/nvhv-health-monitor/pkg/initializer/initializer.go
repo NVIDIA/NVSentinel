@@ -55,6 +55,9 @@ type Params struct {
 	XidEnabled bool
 	// XidProcessingStrategy applies to NVHVXIDError events; empty uses ProcessingStrategy.
 	XidProcessingStrategy string
+	// XidBootLookback is how far back the first Xid window after a reboot
+	// starts; zero uses the monitor's default.
+	XidBootLookback time.Duration
 	// DCGMEnabled turns on DCGM passive health-watch handling.
 	DCGMEnabled bool
 	// DCGMProcessingStrategy applies to DCGM events; empty uses ProcessingStrategy.
@@ -98,6 +101,7 @@ func InitializeAll(params Params) (*Components, error) {
 		"processingStrategy", params.ProcessingStrategy,
 		"xidEnabled", params.XidEnabled,
 		"xidProcessingStrategy", params.XidProcessingStrategy,
+		"xidBootLookback", params.XidBootLookback,
 		"dcgmEnabled", params.DCGMEnabled,
 		"dcgmProcessingStrategy", validated.dcgmStrategy.String())
 
@@ -165,6 +169,7 @@ func InitializeAll(params Params) (*Components, error) {
 		Save:                   stateFile.WriteState,
 		Xid: monitor.XidConfig{
 			Enabled:            params.XidEnabled,
+			BootLookback:       params.XidBootLookback,
 			ProcessingStrategy: validated.xidStrategy,
 			Metadata:           meta,
 			Resets:             resets,
