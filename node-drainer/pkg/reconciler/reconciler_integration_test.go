@@ -289,7 +289,7 @@ func TestReconciler_ProcessEvent(t *testing.T) {
 			expectError:       true,
 			expectedNodeLabel: ptr.To(string(statemanager.DrainingLabelValue)),
 			validateFunc: func(t *testing.T, client kubernetes.Interface, ctx context.Context, nodeName string, err error) {
-				assert.Error(t, err)
+				require.ErrorIs(t, err, queue.ErrDrainInProgress)
 				assert.Contains(t, err.Error(), "immediate eviction completed, requeuing for status verification")
 				require.Eventually(t, func() bool {
 					pods, _ := client.CoreV1().Pods("immediate-test").List(ctx, metav1.ListOptions{})
@@ -541,7 +541,7 @@ func TestReconciler_ProcessEvent(t *testing.T) {
 			expectedNodeLabel: ptr.To(string(statemanager.DrainingLabelValue)),
 			numReconciles:     5,
 			validateFunc: func(t *testing.T, client kubernetes.Interface, ctx context.Context, nodeName string, err error) {
-				assert.Error(t, err)
+				require.ErrorIs(t, err, queue.ErrDrainInProgress)
 				assert.Contains(t, err.Error(), "waiting for pods to complete")
 
 				nodeEvent := requireSingleNodeEvent(t, client, ctx, nodeName, 5)
@@ -697,8 +697,10 @@ func TestReconciler_ProcessEvent(t *testing.T) {
 			expectError:       true,
 			expectedNodeLabel: ptr.To(string(statemanager.DrainingLabelValue)),
 			validateFunc: func(t *testing.T, client kubernetes.Interface, ctx context.Context, nodeName string, err error) {
-				assert.Error(t, err)
-				assert.Contains(t, err.Error(), "failed timeout eviction for node test-node: waiting for 1 pods to complete or timeout")
+				require.ErrorIs(t, err, queue.ErrDrainInProgress)
+				assert.Contains(t, err.Error(), "waiting for 1 pods to complete or timeout")
+				assert.Zero(t, getCounterVecValue(t, metrics.ProcessingErrors, "timeout_eviction_error", nodeName),
+					"a pod with time left is no eviction error")
 
 				nodeEvent := requireSingleNodeEvent(t, client, ctx, nodeName, 1)
 				require.Equal(t, v1.EventTypeNormal, nodeEvent.Type)
@@ -736,6 +738,7 @@ func TestReconciler_ProcessEvent(t *testing.T) {
 			validateFunc: func(t *testing.T, client kubernetes.Interface, ctx context.Context, nodeName string, err error) {
 				require.ErrorContains(t, err, "no supported entities for a partial drain found")
 				require.ErrorIs(t, err, eventutil.ErrNoImpactedEntity)
+				require.NotErrorIs(t, err, queue.ErrDrainInProgress)
 				// Each retry is counted as a selection failure, not a generic evaluation error.
 				require.GreaterOrEqual(t, getCounterVecValue(t, metrics.ProcessingErrors,
 					"impacted_entity_selection_error", nodeName), float64(2))
@@ -950,7 +953,7 @@ func TestReconciler_ProcessEvent(t *testing.T) {
 			expectedNodeLabel: ptr.To(string(statemanager.DrainingLabelValue)),
 			numReconciles:     5,
 			validateFunc: func(t *testing.T, client kubernetes.Interface, ctx context.Context, nodeName string, err error) {
-				assert.Error(t, err)
+				require.ErrorIs(t, err, queue.ErrDrainInProgress)
 				assert.Contains(t, err.Error(), "waiting for pods to complete")
 
 				nodeEvent := requireSingleNodeEvent(t, client, ctx, nodeName, 5)
@@ -2124,24 +2127,83 @@ func TestMetrics_ProcessingErrors(t *testing.T) {
 	assert.Greater(t, afterError, beforeError, "ProcessingErrors should increment for unmarshal_error")
 }
 
-// TestMetrics_NodeDrainTimeout tests timeout tracking
-func TestMetrics_NodeDrainTimeout(t *testing.T) {
-	setup := setupDirectTest(t, []config.UserNamespace{
-		{Name: "timeout-*", Mode: config.ModeDeleteAfterTimeout},
-	}, false)
+// A DeleteAfterTimeout drain counts timeout_eviction_error only for a force delete that fails. A pod with time left
+// is a wait, and so is a pod that was force deleted and is not gone yet.
+func TestMetrics_TimeoutEvictionErrorCountsOnlyAFailedDelete(t *testing.T) {
+	const (
+		nodeName  = "metrics-timeout-error-node"
+		namespace = "timeout-error-test"
+		podName   = "timeout-pod"
+	)
 
-	nodeName := "metrics-timeout-node"
-	createNode(setup.ctx, t, setup.client, nodeName)
-	createNamespace(setup.ctx, t, setup.client, "timeout-test")
-	createPod(setup.ctx, t, setup.client, "timeout-test", "timeout-pod", nodeName, v1.PodRunning, nil, nil, nil)
+	ctx := t.Context()
 
-	_ = processHealthEvent(setup.ctx, t, setup.reconciler, setup.mockCollection, setup.healthEventStore, healthEventOptions{
-		nodeName:        nodeName,
-		nodeQuarantined: model.Quarantined,
-	})
+	// The API server answers the first DELETE of the pod with an HTTP 500.
+	deletes := &testutils.Faults{Method: "DELETE", Path: "/api/v1/namespaces/" + namespace + "/pods/" + podName}
+	deletes.Fail.Store(1)
 
-	timeoutValue := getGaugeVecValue(t, metrics.NodeDrainTimeout, nodeName)
-	assert.Equal(t, float64(1), timeoutValue, "NodeDrainTimeout should be 1 for node in timeout mode")
+	cfg := rest.CopyConfig(scenarioConfig)
+	cfg.Wrap(deletes.Wrap)
+
+	client, err := kubernetes.NewForConfig(cfg)
+	require.NoError(t, err)
+
+	createNodeWithLabelsAndAnnotations(ctx, t, client, nodeName, map[string]string{
+		statemanager.NVSentinelStateLabelKey: string(statemanager.QuarantinedLabelValue),
+	}, quarantineAnnotations(t, nodeName))
+	t.Cleanup(func() { scenarioDeleteNode(t, nodeName) })
+	createNamespace(ctx, t, client, namespace)
+	createPod(ctx, t, client, namespace, podName, nodeName, v1.PodRunning, nil, nil, nil)
+
+	informersInstance, err := informers.NewInformers(client, time.Minute, new(2), false, nil, false, "kube-*",
+		informers.NodeFields(nil))
+	require.NoError(t, err)
+
+	go func() { _ = informersInstance.Run(ctx) }()
+	require.Eventually(t, informersInstance.HasSynced, 30*time.Second, 10*time.Millisecond)
+	waitForNodeInInformer(t, informersInstance, nodeName)
+
+	healthEventStore := newMockHealthEventStore(nil, nil)
+	r, err := reconciler.NewReconciler(config.ReconcilerConfig{
+		TomlConfig: config.TomlConfig{
+			UserNamespaces:            []config.UserNamespace{{Name: namespace, Mode: config.ModeDeleteAfterTimeout}},
+			DeleteAfterTimeoutMinutes: 5,
+			SystemNamespaces:          "kube-*",
+		},
+		DatabaseConfig: &mockDatabaseConfig{},
+		StateManager:   statemanager.NewStateManager(client),
+	}, false, client, informersInstance, &mockDataStore{}, healthEventStore, nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(r.Shutdown)
+
+	for _, pass := range []struct {
+		name string
+		// eventAge is the age of the event. The pods of an event older than 5 minutes are force deleted.
+		eventAge    time.Duration
+		wantErr     string
+		wantDeletes int
+		wantCounted float64
+		wantTimeout float64
+	}{
+		{name: "the pod has time left", eventAge: time.Minute, wantErr: "waiting for 1 pods", wantTimeout: 1},
+		{name: "the force delete fails", eventAge: 10 * time.Minute, wantErr: "failed to force delete",
+			wantDeletes: 1, wantCounted: 1},
+		{name: "the force delete succeeds", eventAge: 10 * time.Minute, wantErr: "force deleted 1 pods",
+			wantDeletes: 2},
+	} {
+		before := getCounterVecValue(t, metrics.ProcessingErrors, "timeout_eviction_error", nodeName)
+
+		err := processHealthEvent(ctx, t, r, &MockMongoCollection{}, healthEventStore, healthEventOptions{
+			nodeName:        nodeName,
+			nodeQuarantined: model.Quarantined,
+			createdAt:       time.Now().Add(-pass.eventAge),
+		})
+		require.ErrorContains(t, err, pass.wantErr, pass.name)
+		require.Equal(t, pass.wantDeletes, deletes.Count("DELETE"), pass.name)
+		require.Equal(t, pass.wantCounted,
+			getCounterVecValue(t, metrics.ProcessingErrors, "timeout_eviction_error", nodeName)-before, pass.name)
+		require.Equal(t, pass.wantTimeout, getGaugeVecValue(t, metrics.NodeDrainTimeout, nodeName), pass.name)
+	}
 }
 
 func createHealthEventAnnotationsMap(healthEvents []*protos.HealthEvent) (string, error) {
@@ -3071,6 +3133,7 @@ func TestReconciler_CustomDrainHappyPath(t *testing.T) {
 			setup.mockDB.storeEvent(nodeName, event)
 
 			err := setup.reconciler.ProcessEventGeneric(setup.ctx, event, setup.mockDB, setup.healthEventStore, nodeName)
+			require.ErrorIs(t, err, queue.ErrDrainInProgress)
 			require.ErrorContains(t, err, "waiting for custom drain CR to complete",
 				"the first pass creates the CR and requeues")
 			requireCustomDrainCR(t, setup, nodeName)
@@ -3087,6 +3150,7 @@ func TestReconciler_CustomDrainHappyPath(t *testing.T) {
 				"creating the CR marks the node draining")
 
 			err = setup.reconciler.ProcessEventGeneric(setup.ctx, event, setup.mockDB, setup.healthEventStore, nodeName)
+			require.ErrorIs(t, err, queue.ErrDrainInProgress)
 			require.ErrorContains(t, err, "waiting for retry delay", "the event waits while the CR runs")
 
 			if tt.laterEventWaits {
@@ -4045,7 +4109,7 @@ func TestReconciler_DrainDecision_LostRaceFollowsStoredDecision(t *testing.T) {
 	beforeEvaluateErrors := getCounterVecValue(t, metrics.ProcessingErrors, "evaluate_event_error", nodeName)
 
 	err := setup.reconciler.ProcessEventGeneric(setup.ctx, event, store, setup.healthEventStore, nodeName)
-	require.Error(t, err)
+	require.ErrorIs(t, err, queue.ErrDrainInProgress)
 	assert.Contains(t, err.Error(), "already recorded")
 	assert.Equal(t, beforeEvaluateErrors,
 		getCounterVecValue(t, metrics.ProcessingErrors, "evaluate_event_error", nodeName),

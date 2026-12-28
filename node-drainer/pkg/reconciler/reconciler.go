@@ -60,7 +60,7 @@ const (
 
 // errDrainDecisionAlreadyRecorded means another writer stored the decision first.
 // The status update did not match, so the queue retries and follows the stored record.
-var errDrainDecisionAlreadyRecorded = errors.New("drain decision already recorded")
+var errDrainDecisionAlreadyRecorded = fmt.Errorf("%w: drain decision already recorded", queue.ErrDrainInProgress)
 
 // builtInDrainCoveredFrom lists the node state label values that move to drain-succeeded when an event that recorded
 // the built-in drain is covered by the completed drain of another event.
@@ -376,16 +376,6 @@ func isTerminalStatus(status model.Status) bool {
 		status == model.Stopped
 }
 
-func isRequeueSignal(err error) bool {
-	if err == nil {
-		return false
-	}
-
-	message := err.Error()
-
-	return strings.Contains(message, "requeu") || strings.HasPrefix(message, "waiting for")
-}
-
 // unmarshalGenericEvent converts a generic map to a specific struct using JSON marshaling
 func unmarshalGenericEvent(event map[string]any, target any) error {
 	jsonBytes, err := json.Marshal(event)
@@ -473,7 +463,7 @@ func (r *Reconciler) ProcessEventGeneric(ctx context.Context,
 
 	err = r.executeAction(ctx, actionResult, healthEventWithStatus, event, database, eventID)
 	if err != nil {
-		if !isRequeueSignal(err) {
+		if !errors.Is(err, queue.ErrDrainInProgress) {
 			_, span := tracing.StartSpan(ctx, "node_drainer.execute_action")
 			defer span.End()
 
@@ -601,7 +591,8 @@ func (r *Reconciler) recordNewDrainDecision(ctx context.Context, decision *proto
 			"ruleSet", decision.GetRuleSet())
 		span.SetAttributes(attribute.Bool("node_drainer.drain.decision_already_recorded", true))
 
-		return fmt.Errorf("drain decision for node %s already recorded, requeueing to follow it", nodeName)
+		return fmt.Errorf("%w: drain decision for node %s already recorded, requeueing to follow it",
+			queue.ErrDrainInProgress, nodeName)
 	}
 
 	slog.InfoContext(ctx, "Recorded drain decision",
@@ -798,7 +789,7 @@ func (r *Reconciler) executeDrainAction(ctx context.Context, action *evaluator.D
 			"node", nodeName,
 			"delay", action.WaitDelay)
 
-		return fmt.Errorf("waiting for retry delay: %v", action.WaitDelay)
+		return fmt.Errorf("%w: waiting for retry delay: %v", queue.ErrDrainInProgress, action.WaitDelay)
 
 	case evaluator.ActionCreateCR:
 		r.updateNodeDrainStatus(ctx, nodeName, &healthEvent, true)
@@ -956,7 +947,7 @@ func (r *Reconciler) executeImmediateEviction(ctx context.Context, action *evalu
 		}
 	}
 
-	return fmt.Errorf("immediate eviction completed, requeuing for status verification")
+	return fmt.Errorf("%w: immediate eviction completed, requeuing for status verification", queue.ErrDrainInProgress)
 }
 
 // executeTimeoutEviction runs the filtered deadline-based drain, whose timeout starts at startedAt. It calls cancelled
@@ -982,6 +973,10 @@ func (r *Reconciler) executeTimeoutEviction(ctx context.Context, action *evaluat
 			return nil
 		}
 
+		if errors.Is(err, queue.ErrDrainInProgress) {
+			return err
+		}
+
 		metrics.ProcessingErrors.WithLabelValues("timeout_eviction_error", nodeName).Inc()
 		tracing.RecordError(span, err)
 		span.SetAttributes(
@@ -992,7 +987,7 @@ func (r *Reconciler) executeTimeoutEviction(ctx context.Context, action *evaluat
 		return fmt.Errorf("failed timeout eviction for node %s: %w", nodeName, err)
 	}
 
-	return fmt.Errorf("timeout eviction initiated, requeuing for status verification")
+	return fmt.Errorf("%w: timeout eviction initiated, requeuing for status verification", queue.ErrDrainInProgress)
 }
 
 func (r *Reconciler) isTimeoutEvictionCancelled(
@@ -1074,7 +1069,8 @@ func (r *Reconciler) executeCheckCompletion(ctx context.Context, action *evaluat
 			"node", nodeName,
 			"remainingPods", remainingPods)
 
-		return fmt.Errorf("waiting for pods to complete: %d pods remaining", len(remainingPods))
+		return fmt.Errorf("%w: waiting for pods to complete: %d pods remaining", queue.ErrDrainInProgress,
+			len(remainingPods))
 	}
 
 	// Removed as soon as completion is observed, not left to ClearNodeDraining on a later pass:
@@ -1084,7 +1080,7 @@ func (r *Reconciler) executeCheckCompletion(ctx context.Context, action *evaluat
 
 	slog.InfoContext(ctx, "All pods completed on node", "node", nodeName)
 
-	return fmt.Errorf("pod completion verified, requeuing for status update")
+	return fmt.Errorf("%w: pod completion verified, requeuing for status update", queue.ErrDrainInProgress)
 }
 
 func (r *Reconciler) executeMarkAlreadyDrained(ctx context.Context,
@@ -1836,7 +1832,7 @@ func (r *Reconciler) executeCustomDrain(ctx context.Context, action *evaluator.D
 		attribute.Bool("node_drainer.custom_cr.created", true),
 	)
 
-	return fmt.Errorf("waiting for custom drain CR to complete: %s", crName)
+	return fmt.Errorf("%w: waiting for custom drain CR to complete: %s", queue.ErrDrainInProgress, crName)
 }
 
 // deletedNodeCleanupTimeout bounds the DrainRequest cleanup of a deleted node's event, so an API
