@@ -28,6 +28,20 @@ The Slurm Drain Monitor runs as a Deployment (controller) in the cluster:
 
 If no pattern matches the drain reason, the monitor emits no health event and ignores the pod.
 
+### When the Monitor Reports a Drain as Cleared
+
+The monitor emits a healthy event when the drain reason goes away. The healthy event lets Fault Quarantine return the node to service.
+
+NVSentinel also changes the drain reason when it drains a quarantined node. Slinky Drainer deletes the slurmd pod, slurm-operator writes a reason with the prefix `slurm-operator:`, and the NodeSet creates a new pod. These changes do not repair the node. Thus, the monitor reads the quarantine annotation of the node before it emits the healthy event:
+
+| What the monitor sees | Node quarantined for this drain | Node not quarantined for this drain |
+|---|---|---|
+| The external drain reason goes away on the same running pod | Healthy event | Healthy event |
+| The reason changes to a `slurm-operator:` reason | No event | Healthy event |
+| The pod terminates, or a new pod replaces it | No event | Healthy event |
+
+If the monitor emits no event, the node stays quarantined. After the repair, uncordon the node. The monitor reads the annotation again every 30 seconds, and emits the healthy event after Fault Quarantine removes its annotation. A quarantine that Fault Quarantine records in dry run does not hold a drain.
+
 ### Default Pattern
 
 The built-in default pattern matches any drain reason with the prefix `[HC]`. Slurm health check scripts conventionally use this prefix:

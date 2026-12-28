@@ -105,7 +105,7 @@ func InitializeAll(ctx context.Context, params Params) (*Components, error) {
 		return nil, err
 	}
 
-	reconciler := controller.NewDrainReconciler(mgr.GetClient(), pr, pub)
+	reconciler := controller.NewDrainReconciler(mgr.GetClient(), mgr.GetAPIReader(), pr, pub)
 	if err := ctrl.NewControllerManagedBy(mgr).
 		For(&corev1.Pod{}).
 		WithOptions(ctrlcontroller.Options{

@@ -27,7 +27,10 @@ import (
 )
 
 const (
-	agentName = "slurm-drain-monitor"
+	// AgentName is the agent of every health event that this monitor publishes.
+	AgentName = "slurm-drain-monitor"
+	// PodEntityType is the type of the entity that names the slurmd pod.
+	PodEntityType = "v1/Pod"
 )
 
 // Publisher publishes health events to the platform connector via the
@@ -44,7 +47,7 @@ type Publisher struct {
 func New(client pb.PlatformConnectorClient, target string, processingStrategy pb.ProcessingStrategy,
 	opts ...healthpub.Option) *Publisher {
 	return &Publisher{
-		pub:                healthpub.New(client, target, agentName, opts...),
+		pub:                healthpub.New(client, target, AgentName, opts...),
 		processingStrategy: processingStrategy,
 	}
 }
@@ -66,7 +69,7 @@ func (p *Publisher) PublishDrainEvents(
 	}
 
 	entitiesImpacted := []*pb.Entity{
-		{EntityType: "v1/Pod", EntityValue: entityValue},
+		{EntityType: PodEntityType, EntityValue: entityValue},
 	}
 
 	var events []*pb.HealthEvent
@@ -77,8 +80,8 @@ func (p *Publisher) PublishDrainEvents(
 			events = []*pb.HealthEvent{
 				{
 					Version:            1,
-					Agent:              agentName,
-					CheckName:          agentName,
+					Agent:              AgentName,
+					CheckName:          AgentName,
 					ComponentClass:     "NODE",
 					GeneratedTimestamp: timestamppb.New(time.Now()),
 					Message:            "Slurm external drain cleared",
@@ -95,7 +98,7 @@ func (p *Publisher) PublishDrainEvents(
 			for _, r := range reasons {
 				events = append(events, &pb.HealthEvent{
 					Version:            1,
-					Agent:              agentName,
+					Agent:              AgentName,
 					CheckName:          r.CheckName,
 					ComponentClass:     r.ComponentClass,
 					GeneratedTimestamp: now,
@@ -112,7 +115,7 @@ func (p *Publisher) PublishDrainEvents(
 		for _, r := range reasons {
 			events = append(events, &pb.HealthEvent{
 				Version:            1,
-				Agent:              agentName,
+				Agent:              AgentName,
 				CheckName:          r.CheckName,
 				ComponentClass:     r.ComponentClass,
 				GeneratedTimestamp: timestamppb.New(time.Now()),

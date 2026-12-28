@@ -27,3 +27,10 @@ rules:
       - get
       - list
       - watch
+  # The monitor reads the quarantine annotations of a Node before it reports a drain as cleared.
+  - apiGroups:
+      - ""
+    resources:
+      - nodes
+    verbs:
+      - get
