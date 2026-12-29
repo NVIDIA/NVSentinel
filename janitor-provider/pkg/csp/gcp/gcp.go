@@ -167,11 +167,22 @@ func (c *Client) IsNodeReady(ctx context.Context, node corev1.Node, requestID st
 		return false, err
 	}
 
-	if *op.Status == computepb.Operation_DONE {
-		return true, nil
+	return operationSucceeded(op)
+}
+
+// operationSucceeded reports whether op is finished. GCP also marks a failed
+// operation as DONE, so a finished operation that carries errors is an error.
+func operationSucceeded(op *computepb.Operation) (bool, error) {
+	if op.GetStatus() != computepb.Operation_DONE {
+		return false, nil
 	}
 
-	return false, nil
+	if opErrors := op.GetError().GetErrors(); len(opErrors) > 0 {
+		return false, fmt.Errorf("operation %s failed: %s: %s",
+			op.GetName(), opErrors[0].GetCode(), opErrors[0].GetMessage())
+	}
+
+	return true, nil
 }
 
 // SendTerminateSignal deletes a GCE node.
