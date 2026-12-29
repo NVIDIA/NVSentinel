@@ -158,7 +158,7 @@ If you enable it, a match on an entity-keyed rule increments this counter:
 rule_matched_entity_total{rule_name, node_name, entity_type, entity_value}
 ```
 
-`entity_type` and `entity_value` come from the impacted entities of the triggering health event. The counter exports only PCI, GPU, GPC, TPC, SM, NVLINK, NIC, NICPort, and NVSwitch, with the spelling of the producer. It never exports a GPU UUID, and it uses the PCI or GPU index instead. Node-scoped rules (for example, `MultipleRemediations`) do not emit this series. `RepeatedXIDErrorOnSameGPU` does. With PostgreSQL, the built-in XID burst detector also emits this series, with the rule name `RepeatedXidError`.
+`entity_type` and `entity_value` come from the impacted entities of the triggering health event. The counter exports only PCI, GPU, GPC, TPC, SM, NVLINK, NIC, NICPort, and NVSwitch, with the spelling of the producer. It never exports a GPU UUID, and it uses the PCI or GPU index instead. Node-scoped rules (for example, `MultipleRemediations`) do not emit this series. `RepeatedXIDErrorOnSameGPU` does.
 
 ### Client Certificate Mount Path
 
@@ -226,6 +226,8 @@ This table summarises each flag, the XID or event type that it covers, and the r
 | `enableRepeatedNICDriverErrorRule` | RepeatedNICDriverError | `CONTACT_SUPPORT` | Non-fatal NIC driver kernel-log pattern (for example, TX/RX timeout or NAPI lockup) three or more times on the same node within 1 hour |
 | `enableRepeatedNICDegradationRule` | RepeatedNICDegradation | `CONTACT_SUPPORT` | Non-fatal NIC counter degradation three or more times on the same NIC port within 1 hour |
 
+The XID rules that compare GPUs identify a GPU by its `GPU_UUID` entity. If syslog-health-monitor cannot find the UUID of the GPU, the XID health event has only a `PCI` entity. These rules do not count that health event.
+
 ## Rule Configuration
 
 ### Rule Structure
@@ -247,6 +249,15 @@ stage = [
 ```
 
 The full default ruleset, with all the definitions of the aggregation pipeline stages, is in the `values.yaml` file of the chart at `distros/kubernetes/nvsentinel/charts/health-events-analyzer/values.yaml`. When you write or review custom rules, refer to that file.
+
+A `stage` rule runs only on MongoDB. A portable rule runs on MongoDB and on PostgreSQL. Refer to [Health Events Analyzer Portable Rules](health-events-analyzer-portable-rules.md).
+
+The chart holds the default rules in both forms: `config` holds the `stage` rules and `portableConfig` holds the portable rules. Both forms give the same results. The Helm value `health-events-analyzer.ruleFormat` selects the rules that the analyzer runs:
+
+- `stage`, the default: the analyzer runs `config`.
+- `portable`: the analyzer runs `portableConfig`.
+
+With PostgreSQL as the datastore, the analyzer always runs `portableConfig`. If the rules that it loads on PostgreSQL include an enabled `stage` rule, the analyzer does not start, and the error names the rule. The metric `nvsentinel_feature_flag_enabled{service="health-events-analyzer", flag="portable_rules"}` is `1` when every loaded rule is a portable rule. If you change a default rule, change it in `config` and in `portableConfig`.
 
 ### Skip Rules That Cannot Match
 

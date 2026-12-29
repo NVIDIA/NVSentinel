@@ -306,6 +306,62 @@ jobs:
           NVSENTINEL_TEST_MONGODB_URI: mongodb://127.0.0.1:27017
         run: go test -race -count=1 -tags integration -run '_Integration_' -v ./pkg/datastore/providers/mongodb/
 
+  # The analyzer rule tests run the shipped rules against real datastores: the stage rules on MongoDB, and the
+  # replay of the portable rules on MongoDB and PostgreSQL, which must give the stage results. The stage rules
+  # need a replica set and a collection that exists, so the job starts MongoDB itself.
+  health-events-analyzer-rules-test:
+    if: github.repository == 'nvidia/nvsentinel'
+    runs-on: linux-amd64-cpu16
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: nvsentinel-test
+          POSTGRES_DB: nvsentinel_test
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Setup build environment
+        uses: ./.github/actions/setup-ci-env
+
+      - name: Start a MongoDB replica set
+        run: |
+          ${{ github.workspace }}/scripts/retry.sh docker pull mongo:8.0
+          docker run -d --name mongodb -p 127.0.0.1:27017:27017 mongo:8.0 --replSet rs0
+          for _ in $(seq 1 60); do
+            docker exec mongodb mongosh --quiet --eval \
+              'try { rs.status().ok } catch (e) { rs.initiate({_id: "rs0", members: [{_id: 0, host: "localhost:27017"}]}).ok }' \
+              2>/dev/null | grep -q 1 && break
+            sleep 2
+          done
+          for _ in $(seq 1 30); do
+            docker exec mongodb mongosh --quiet --eval \
+              'db.getSiblingDB("hea_rule_tests").createCollection("HealthEvents")' && break
+            sleep 2
+          done
+
+      - name: Download Go modules
+        working-directory: health-events-analyzer
+        run: ${{ github.workspace }}/scripts/retry.sh go mod download
+
+      - name: Run the rule tests
+        working-directory: health-events-analyzer
+        env:
+          NVSENTINEL_TEST_MONGODB_URI: mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnection=true
+          NVSENTINEL_TEST_POSTGRES_URL: postgres://postgres:nvsentinel-test@127.0.0.1:5432/nvsentinel_test?sslmode=disable
+        run: >-
+          go test -race -count=1 -v
+          -run 'TestPortableRules_Replay|TestCompiledFilters_NullValues|TestXID74SoloRules|TestRepeatedXIDErrorOnSameGPU_StickyRuns'
+          ./pkg/reconciler/
+
   plugins-lint-test:
     if: github.repository == 'nvidia/nvsentinel'
     runs-on: linux-amd64-cpu16

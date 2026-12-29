@@ -33,7 +33,6 @@ import (
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
 	datamodels "github.com/nvidia/nvsentinel/data-models/pkg/model"
 	protos "github.com/nvidia/nvsentinel/data-models/pkg/protos"
-	"github.com/nvidia/nvsentinel/health-events-analyzer/pkg/analyzer"
 	config "github.com/nvidia/nvsentinel/health-events-analyzer/pkg/config"
 	"github.com/nvidia/nvsentinel/health-events-analyzer/pkg/parser"
 	"github.com/nvidia/nvsentinel/health-events-analyzer/pkg/publisher"
@@ -80,8 +79,6 @@ type Reconciler struct {
 	datastore         datastore.DataStore
 	databaseClient    client.DatabaseClient // MongoDB-specific client for aggregation
 	eventProcessor    client.EventProcessor
-	xidDetector       *analyzer.XidBurstDetector // PostgreSQL-specific XID burst detection
-	useXidDetector    bool                       // True if using PostgreSQL
 }
 
 func NewReconciler(cfg HealthEventsAnalyzerReconcilerConfig) *Reconciler {
@@ -131,19 +128,13 @@ func (r *Reconciler) Start(ctx context.Context) error {
 
 	r.datastore = ds
 
-	// Check if using PostgreSQL and enable XID burst detector
-	if ds.Provider() == datastore.ProviderPostgreSQL {
-		slog.DebugContext(ctx, "PostgreSQL detected - enabling Go-based XID burst detection")
-
-		// Extract XID burst detector config from the RepeatedXidError rule's pipeline
-		xidConfig := r.extractXidDetectorConfig()
-		r.xidDetector = analyzer.NewXidBurstDetectorWithConfig(xidConfig)
-		r.useXidDetector = true
-	} else {
-		slog.DebugContext(ctx, "MongoDB detected - using pipeline-based XID detection")
-
-		r.useXidDetector = false
+	if ds.Provider() != datastore.ProviderMongoDB {
+		if err := r.config.HealthEventsAnalyzerRules.RequirePortable(); err != nil {
+			return fmt.Errorf("datastore %s runs only portable rules: %w", ds.Provider(), err)
+		}
 	}
+
+	r.startAnalyzerIndexBuild(ctx, ds)
 
 	// Get database client and change stream watcher from datastore
 	datastoreAdapter, ok := ds.(interface {
@@ -281,34 +272,14 @@ func (r *Reconciler) processHealthEvent(ctx context.Context, event *datamodels.H
 	return nil
 }
 
-// handleEvent runs the XID detector and every enabled rule against one event, and publishes a
+// handleEvent runs every enabled rule against one event, and publishes a
 // derived event for each match. It reports whether it published anything, and returns all
 // failures together so that one failing rule does not hide the others.
 func (r *Reconciler) handleEvent(ctx context.Context, event *datamodels.HealthEventWithStatus) (bool, error) {
 	ctx, span := tracing.StartSpan(ctx, "health_events_analyzer.handle_event")
 	defer span.End()
 
-	var errs []error
-
-	publishedNewEvent := false
-
-	// Handle XID detector operations (clear on healthy, detect bursts on unhealthy)
-	published, err := r.handleXidDetector(ctx, event)
-	if err != nil {
-		errs = append(errs, err)
-	}
-
-	if published {
-		publishedNewEvent = true
-	}
-
-	// Process regular rules
-	rulePublished, ruleErrs := r.processRules(ctx, span, event)
-	errs = append(errs, ruleErrs...)
-
-	if rulePublished {
-		publishedNewEvent = true
-	}
+	publishedNewEvent, errs := r.processRules(ctx, span, event)
 
 	if joinedErr := errors.Join(errs...); joinedErr != nil {
 		slog.ErrorContext(ctx, "Error in handling the event", "error", joinedErr)
@@ -329,6 +300,10 @@ func (r *Reconciler) handleEvent(ctx context.Context, event *datamodels.HealthEv
 // so a broken expression costs a query but cannot hide a match.
 func ruleApplies(ctx context.Context, rule config.HealthEventsAnalyzerRule,
 	event *datamodels.HealthEventWithStatus) bool {
+	if rule.IsPortable() {
+		return gateApplies(ctx, rule, event)
+	}
+
 	applies, err := rule.Applies(event.HealthEvent)
 	if err != nil {
 		ruleWhenErrorsTotal.WithLabelValues(rule.Name).Inc()
@@ -346,43 +321,24 @@ func ruleApplies(ctx context.Context, rule config.HealthEventsAnalyzerRule,
 	return applies
 }
 
-// handleXidDetector handles XID burst detection and history clearing
-func (r *Reconciler) handleXidDetector(ctx context.Context, event *datamodels.HealthEventWithStatus) (bool, error) {
-	if !r.useXidDetector {
-		return false, nil
+// gateApplies reports whether a portable rule's query must run for event: whether its gate is true. A gate that
+// fails means no match, so the query does not run either.
+func gateApplies(ctx context.Context, rule config.HealthEventsAnalyzerRule,
+	event *datamodels.HealthEventWithStatus) bool {
+	open, err := rule.Gate(event.HealthEvent)
+	if err != nil {
+		ruleMatchErrorsTotal.WithLabelValues(rule.Name).Inc()
+		slog.WarnContext(ctx, "Rule gate failed, the rule does not match", "rule_name", rule.Name, "error", err)
+
+		return false
 	}
 
-	ctx, span := tracing.StartSpan(ctx, "health_events_analyzer.handle_xid_detector")
-	defer span.End()
-
-	// Clear XID burst history when a healthy GPU event is received
-	if r.shouldClearXidHistory(event.HealthEvent) {
-		r.xidDetector.ClearNodeHistory(event.HealthEvent.NodeName)
-		span.SetAttributes(attribute.Bool("health_events_analyzer.xid.history_cleared", true))
-		slog.InfoContext(ctx, "Cleared XID burst history for node due to healthy GPU event",
-			"node", event.HealthEvent.NodeName)
+	if !open {
+		ruleSkippedTotal.WithLabelValues(rule.Name).Inc()
+		slog.DebugContext(ctx, "Skipping rule, its gate is false", "rule_name", rule.Name)
 	}
 
-	// Check for GPU XID errors and detect burst patterns
-	if r.shouldProcessXidEvent(event.HealthEvent) {
-		published, err := r.processXidBurstDetection(ctx, event.HealthEvent)
-		if err != nil {
-			slog.ErrorContext(ctx, "Error processing XID burst detection", "error", err)
-			span.SetAttributes(
-				attribute.String("health_events_analyzer.error.type", "xid_burst_detection_error"),
-				attribute.String("health_events_analyzer.error.message", err.Error()),
-			)
-			tracing.RecordError(span, err)
-
-			return false, err
-		}
-
-		span.SetAttributes(attribute.Bool("health_events_analyzer.published_event", published))
-
-		return published, nil
-	}
-
-	return false, nil
+	return open
 }
 
 // processRules evaluates every enabled rule against the event and publishes each match. It runs
@@ -487,6 +443,10 @@ func (r *Reconciler) evaluateRule(ctx context.Context, span trace.Span,
 		attribute.String("health_events_analyzer.rule.recommended_action", rule.RecommendedAction),
 	)
 
+	if rule.IsPortable() {
+		return r.evaluatePortableRule(ctx, span, rule, event)
+	}
+
 	startTime := time.Now()
 
 	// Validate all sequences from DB docs
@@ -510,6 +470,49 @@ func (r *Reconciler) evaluateRule(ctx context.Context, span trace.Span,
 	))
 
 	return matchedSequences, nil
+}
+
+// evaluatePortableRule runs the aggregate of a portable rule, then its match. A datastore error is an error of
+// the event, as for a stage rule. A match that fails to evaluate means no match.
+func (r *Reconciler) evaluatePortableRule(ctx context.Context, span trace.Span,
+	rule config.HealthEventsAnalyzerRule,
+	event *datamodels.HealthEventWithStatus) (bool, error) {
+	results := config.Results{}
+
+	if rule.HasHistory() {
+		startTime := time.Now()
+
+		var err error
+
+		results, err = rule.QueryHistory(ctx, r.datastore.HealthEventStore(), event.HealthEvent, event.RecordID)
+
+		duration := time.Since(startTime).Seconds()
+		ruleQueryDuration.WithLabelValues(rule.Name, string(r.datastore.Provider())).Observe(duration)
+
+		if err != nil {
+			totalEventProcessingError.WithLabelValues("rule_query_error").Inc()
+			tracing.RecordError(span, err)
+
+			return false, fmt.Errorf("query the history of rule %q: %w", rule.Name, err)
+		}
+
+		span.AddEvent("rule_evaluation_duration_seconds", trace.WithAttributes(
+			attribute.Float64("rule_evaluation_duration_seconds", duration),
+		))
+	}
+
+	matched, err := rule.Matches(event.HealthEvent, results)
+	if err != nil {
+		ruleMatchErrorsTotal.WithLabelValues(rule.Name).Inc()
+		slog.WarnContext(ctx, "Rule match failed, the rule does not match", "rule_name", rule.Name, "error", err)
+
+		return false, nil
+	}
+
+	slog.DebugContext(ctx, "Evaluated portable rule", "rule_name", rule.Name,
+		"node", event.HealthEvent.GetNodeName(), "matched", matched, "results", results)
+
+	return matched, nil
 }
 
 // publishRuleMatch publishes the event for a matched rule, recording a failure on span.
@@ -728,119 +731,4 @@ func (r *Reconciler) getPipelineStages(
 	}
 
 	return pipeline, nil
-}
-
-// shouldProcessXidEvent checks if an event should be processed by the XID burst detector
-func (r *Reconciler) shouldProcessXidEvent(event *protos.HealthEvent) bool {
-	// Only process GPU XID errors (unhealthy GPU events with error codes)
-	return event != nil &&
-		event.ComponentClass == "GPU" &&
-		!event.IsHealthy &&
-		len(event.ErrorCode) > 0 &&
-		event.Agent != agentName // Don't process our own events
-}
-
-// shouldClearXidHistory checks if a healthy GPU event should clear the XID burst history
-// This ensures that when a GPU is healthy again, we don't keep triggering RepeatedXidError
-// based on stale XID history from before the recovery
-func (r *Reconciler) shouldClearXidHistory(event *protos.HealthEvent) bool {
-	return event != nil &&
-		event.ComponentClass == "GPU" &&
-		event.IsHealthy &&
-		event.Agent != agentName // Don't process our own events
-}
-
-// processXidBurstDetection processes GPU XID events through the burst detector
-// and publishes RepeatedXidError events when burst patterns are detected
-func (r *Reconciler) processXidBurstDetection(ctx context.Context, event *protos.HealthEvent) (bool, error) {
-	ctx, span := tracing.StartSpan(ctx, "health_events_analyzer.xid.burst_detection")
-	defer span.End()
-
-	shouldTrigger, burstCount := r.xidDetector.ProcessEvent(event)
-
-	span.SetAttributes(
-		attribute.Bool("health_events_analyzer.xid.burst_detected", shouldTrigger),
-		attribute.Int("health_events_analyzer.xid.burst_count", burstCount),
-	)
-
-	if !shouldTrigger {
-		slog.DebugContext(ctx, "XID event processed but no burst pattern detected",
-			"node", event.NodeName,
-			"xid", event.ErrorCode[0],
-			"burstCount", burstCount)
-
-		return false, nil
-	}
-
-	// Burst pattern detected - publish RepeatedXidError event
-	xidCode := event.ErrorCode[0]
-	slog.InfoContext(ctx, "RepeatedXidError detected - publishing alert",
-		"node", event.NodeName,
-		"xid", xidCode,
-		"burstCount", burstCount)
-
-	// Use the publisher to create and publish the RepeatedXidError event
-	// The publisher will set agent, checkName, isHealthy, isFatal, and recommendedAction
-	err := r.config.Publisher.Publish(ctx, event, protos.RecommendedAction_CONTACT_SUPPORT, "RepeatedXidError",
-		event.Message, nil)
-	if err != nil {
-		slog.ErrorContext(ctx, "Failed to publish RepeatedXidError event",
-			"error", err,
-			"node", event.NodeName,
-			"xid", xidCode)
-
-		span.SetAttributes(
-			attribute.String("health_events_analyzer.error.type", "xid_publish_error"),
-			attribute.String("health_events_analyzer.error.message", err.Error()),
-		)
-		tracing.RecordError(span, err)
-
-		return false, fmt.Errorf("failed to publish RepeatedXidError event: %w", err)
-	}
-
-	span.SetAttributes(
-		attribute.Bool("health_events_analyzer.event.published", true),
-		attribute.String("health_events_analyzer.event.published_rule", "RepeatedXidError"),
-	)
-
-	slog.InfoContext(ctx, "Successfully published RepeatedXidError event",
-		"node", event.NodeName,
-		"xid", xidCode,
-		"burstCount", burstCount)
-
-	// NOTE: We do NOT clear history here. The MongoDB pipeline is stateless and
-	// queries the DB each time, so multiple XIDs in the same burst can trigger
-	// if they each appear in 2+ bursts. Clearing history here would prevent that.
-	// History is only cleared when a healthy event is received.
-
-	// Track metrics
-	ruleMatchedTotal.WithLabelValues("RepeatedXidError", event.NodeName).Inc()
-	r.recordMatchedEntityMetric("RepeatedXidError", event.NodeName, event, true)
-
-	if len(event.EntitiesImpacted) > 0 {
-		fatalEventsPublishedTotal.WithLabelValues(event.EntitiesImpacted[0].EntityValue).Inc()
-	} else {
-		fatalEventsPublishedTotal.WithLabelValues("unknown").Inc()
-	}
-
-	return true, nil
-}
-
-// extractXidDetectorConfig extracts the XID burst detector configuration from the
-// RepeatedXidError rule's MongoDB aggregation pipeline stages.
-// This ensures the Go-based detector uses the same parameters as configured in the ConfigMap.
-func (r *Reconciler) extractXidDetectorConfig() analyzer.XidBurstDetectorConfig {
-	// Find the RepeatedXidError rule
-	for _, rule := range r.config.HealthEventsAnalyzerRules.Rules {
-		if rule.Name == "RepeatedXidError" {
-			slog.Info("Found RepeatedXidError rule, parsing pipeline for XID detector config")
-
-			return analyzer.ParseXidConfigFromPipeline(rule.Stage)
-		}
-	}
-
-	// If no RepeatedXidError rule found, use defaults
-	slog.Warn("RepeatedXidError rule not found in config, using default XID detector settings")
-
-	return analyzer.DefaultXidBurstDetectorConfig()
 }
