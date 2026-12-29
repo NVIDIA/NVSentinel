@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/managed"
+	"github.com/nvidia/nvsentinel/commons/pkg/statemanager"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/annotation"
@@ -133,6 +134,84 @@ func TestContinueLadder_EndedLadder_DeletedExternalRequestRepeatsItsTier(t *test
 	require.NotNil(t, e.doc.Escalation)
 	assert.Equal(t, 2, e.doc.Escalation.Tier)
 	assert.Equal(t, crName, e.doc.Escalation.Follows)
+}
+
+// TestHoldForTier shows when a tier of the ladder of the fault keeps an event whose action a rule set selected.
+func TestHoldForTier(t *testing.T) {
+	const crName = "tier-cr"
+
+	finishedAt := time.Now().Add(-time.Hour)
+	external := annotation.EscalationState{Ladder: []string{"EXTERNAL"}, Tier: 1, Requests: []string{crName}}
+	ended := external
+	ended.Ended = true
+	reboot := annotation.EscalationState{Ladder: []string{"RESTART_VM"}, Tier: 1, Requests: []string{crName}}
+	endedReboot := reboot
+	endedReboot.Ended = true
+
+	tests := []struct {
+		name     string
+		current  annotation.EscalationState
+		state    crstatus.CRState
+		storedAt time.Time
+		wantHold bool
+		wait     bool
+	}{
+		{name: "running tier", current: reboot, state: crstatus.CRStateInProgress, wantHold: true, wait: true},
+		{name: "running external request", current: external, state: crstatus.CRStateInProgress, wantHold: true, wait: true},
+		{name: "event from the repair", current: reboot, state: crstatus.CRStateSucceeded,
+			storedAt: finishedAt, wantHold: true},
+		{name: "failed external request", current: external, state: crstatus.CRStateFailed, wantHold: true},
+		{name: "failed external request, ended", current: ended, state: crstatus.CRStateFailed, wantHold: true},
+		{name: "contact support", wantHold: true,
+			current: annotation.EscalationState{Ladder: []string{"CONTACT_SUPPORT"}, Tier: 1, Ended: true}},
+		{name: "deleted external request, ended", current: ended, state: crstatus.CRStateNotFound},
+		{name: "external request returned the node", current: external, state: crstatus.CRStateSucceeded},
+		{name: "failed tier", current: reboot, state: crstatus.CRStateFailed},
+		{name: "failed last tier, ended", current: endedReboot, state: crstatus.CRStateFailed},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			storedAt := tt.storedAt
+			if storedAt.IsZero() {
+				storedAt = time.Now()
+			}
+
+			var statuses []datastore.HealthEventStatus
+
+			e := externalLadderEvent(storedAt, &statuses)
+			e.doc.RuleSet, e.doc.Action = "partner-repair", "RESTART_BM"
+
+			r := NewFaultRemediationReconciler(nil, nil, nil, ReconcilerConfig{
+				RemediationClient: &MockK8sClient{
+					annotationManagerOverride: &MockNodeAnnotationManager{},
+					configOverride: &config.TomlConfig{
+						Escalation:         config.Escalation{Enabled: true},
+						RemediationActions: externalLadderActions,
+					},
+					mockStatusChecker: &mockStatusChecker{
+						stateByCR:  map[string]crstatus.CRState{crName: tt.state},
+						finishedAt: map[string]time.Time{crName: finishedAt},
+					},
+				},
+				NodeReader: activeNodeReader(t, e.doc),
+				StateManager: &statemanager.MockStateManager{
+					UpdateNVSentinelStateNodeLabelFn: func(context.Context, string,
+						statemanager.NVSentinelStateLabelValue, bool) (bool, error) {
+						return true, nil
+					},
+				},
+			}, false)
+
+			res, err, done := r.holdForTier(context.Background(), e, "fault", tt.current)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantHold, done)
+			assert.Equal(t, tt.wait, !res.IsZero(), "only a running CR queues the event again")
+			assert.Equal(t, tt.wantHold && !tt.wait, len(statuses) == 1, "a tier that is not running closes the event")
+			assert.Equal(t, "RESTART_BM", e.doc.Action, "the ladder does not replace the action of the rule set")
+			assert.Nil(t, e.doc.Escalation)
+		})
+	}
 }
 
 // TestReturnedByExternalSystem_OnlyASucceededOrDeletedRequest shows which tiers return the node to NVSentinel. A

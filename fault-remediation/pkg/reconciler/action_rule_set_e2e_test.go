@@ -240,3 +240,53 @@ func TestActionRuleSet_RecordedActionWinsOverTheEscalationLadder(t *testing.T) {
 	_, onLadder := escalationState(ctx, t, r, nodeName)
 	assert.False(t, onLadder, "the fault does not start its ladder")
 }
+
+// TestActionRuleSet_WaitsForTheRunningTier covers a rule set that starts to match while a tier of the ladder of the
+// fault runs. The event waits for the CR of the tier. After the CR fails, the action of the rule set runs, not the next
+// tier.
+func TestActionRuleSet_WaitsForTheRunningTier(t *testing.T) {
+	ctx, cancel := context.WithTimeout(testContext, 60*time.Second)
+	defer cancel()
+
+	remediationClient, err := remediation.NewRemediationClient(ctrlRuntimeClient, false, config.TomlConfig{
+		Template:           config.Template{MountPath: "./templates"},
+		RemediationActions: partnerRepairActions(),
+		Escalation:         config.Escalation{Enabled: true},
+	})
+	require.NoError(t, err)
+
+	r := newEscalationReconciler(t, true, 0)
+	r.Config.RemediationClient = remediationClient
+	r.annotationManager = remediationClient.GetAnnotationManager()
+
+	nodeName := "action-rule-set-ladder-running"
+	prepareLadderNode(ctx, t, r, nodeName)
+	reconcileFaultEvent(ctx, t, r, nodeName, "action-rule-set-running-1", testLadder, time.Now(), false)
+
+	first, ok := escalationState(ctx, t, r, nodeName)
+	require.True(t, ok)
+	setTierCRStatus(ctx, t, r, first.Request(), "InProgress")
+
+	evaluator, err := ruleset.Compile([]config.RemediationRuleSet{
+		actionRuleSet("partner-repair", ruleset.KindHealthEvent, `event.checkName == "GpuXidError"`, "EXTERNAL_REPAIR"),
+	})
+	require.NoError(t, err)
+
+	r.Config.RuleSets = evaluator
+
+	reconcileFaultEvent(ctx, t, r, nodeName, "action-rule-set-running-2", testLadder, time.Now(), false)
+
+	repairCR, _ := groupCR(ctx, t, r, nodeName, "repair")
+	assert.Empty(t, repairCR, "no second CR while the tier runs")
+	assert.Len(t, rebootNodesOf(ctx, t, nodeName), 1)
+
+	setTierCRStatus(ctx, t, r, first.Request(), "Failed")
+	reconcileFaultEvent(ctx, t, r, nodeName, "action-rule-set-running-2", testLadder, time.Now(), false)
+
+	repairCR, action := groupCR(ctx, t, r, nodeName, "repair")
+	assert.NotEmpty(t, repairCR, "the action of the rule set runs after the tier")
+	assert.Equal(t, "EXTERNAL_REPAIR", action)
+
+	current, _ := escalationState(ctx, t, r, nodeName)
+	assert.Equal(t, 1, current.Tier, "the ladder does not move")
+}
