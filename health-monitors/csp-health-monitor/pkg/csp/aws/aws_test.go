@@ -16,6 +16,7 @@ package aws
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -484,6 +485,26 @@ func TestPaginatedResponses(t *testing.T) {
 	require.Len(t, entities, 2)
 	assert.Equal(t, "arn-1", aws.ToString(entities[0].EntityArn))
 	assert.Equal(t, "arn-2", aws.ToString(entities[1].EntityArn))
+}
+
+// TestAffectedEntitiesLaterPageFails tests that a failing later page does not
+// discard the entities the earlier pages returned.
+func TestAffectedEntitiesLaterPageFails(t *testing.T) {
+	mockAWSClient := new(MockAWSHealthClient)
+	client := &AWSClient{awsClient: mockAWSClient}
+	throttled := errors.New("throttled")
+
+	mockAWSClient.On("DescribeAffectedEntities", mock.Anything, mock.Anything).
+		Return(&health.DescribeAffectedEntitiesOutput{
+			Entities:  []types.AffectedEntity{{EntityArn: aws.String("arn-1")}},
+			NextToken: aws.String("page-2"),
+		}, nil).Once()
+	mockAWSClient.On("DescribeAffectedEntities", mock.Anything, mock.Anything).
+		Return((*health.DescribeAffectedEntitiesOutput)(nil), throttled).Once()
+
+	entities, err := client.getAffectedEntities(context.Background(), "event-arn")
+	require.ErrorIs(t, err, throttled)
+	require.Len(t, entities, 1)
 }
 
 // TestCompletedEvent tests that completed maintenance events generate recovery health events

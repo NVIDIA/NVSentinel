@@ -546,7 +546,8 @@ func (c *AWSClient) processAWSHealthEvent(
 			"eventArn", eventArn,
 			"error", err)
 
-		return fmt.Errorf("error getting affected entities for event: %w", err)
+		// Entities from the pages already read are still processed below.
+		errs = append(errs, fmt.Errorf("error getting affected entities for event: %w", err))
 	}
 
 	for _, entity := range affectedEntities {
@@ -613,16 +614,18 @@ func (c *AWSClient) getAffectedEntities(
 
 	var entities []types.AffectedEntity
 
-	for paginator.HasMorePages() {
-		start := time.Now()
-		page, err := paginator.NextPage(ctx)
+	start := time.Now()
 
+	defer func() {
 		metrics.CSPAPIDuration.WithLabelValues(string(model.CSPAWS), "describe_affected_entities").
 			Observe(time.Since(start).Seconds())
+	}()
 
+	for paginator.HasMorePages() {
+		page, err := paginator.NextPage(ctx)
 		if err != nil {
 			metrics.CSPAPIErrors.WithLabelValues(string(model.CSPAWS), "DescribeAffectedEntities").Inc()
-			return nil, fmt.Errorf("error describing affected entities: %w", err)
+			return entities, fmt.Errorf("error describing affected entities: %w", err)
 		}
 
 		entities = append(entities, page.Entities...)
