@@ -219,6 +219,16 @@ func (rb *RingBuffer) EnableTargetUIDCompletion() {
 func (rb *RingBuffer) ProcessBatch(ctx context.Context, he *protos.HealthEvents) error {
 	slot, _ := ctx.Value(rb).(*semaphore.Weighted)
 
+	// An empty batch has no NodeHealth write. In the queue it would hold its slot
+	// behind a slow write.
+	if rb.waitForTargetUID && len(he.GetEvents()) == 0 {
+		if slot != nil {
+			slot.Release(1)
+		}
+
+		return nil
+	}
+
 	item := &QueuedHealthEvents{
 		EnqueuedAt:        time.Now(),
 		slot:              slot,

@@ -366,7 +366,7 @@ func TestSQLFilterBuilder_HealthEventsAnalyzerPipeline(t *testing.T) {
 	pipeline := datastore.ToPipeline(
 		datastore.D(
 			datastore.E("$match", datastore.D(
-				datastore.E("operationType", datastore.D(datastore.E("$in", datastore.A("insert", "update")))),
+				datastore.E("operationType", "insert"),
 				datastore.E("fullDocument.healthevent.agent", datastore.D(datastore.E("$ne", "health-events-analyzer"))),
 				datastore.E("fullDocument.healthevent.ishealthy", false),
 				datastore.E("$or", datastore.A(
@@ -405,8 +405,10 @@ func TestSQLFilterBuilder_HealthEventsAnalyzerPipeline(t *testing.T) {
 	// Should filter by agent != "health-events-analyzer"
 	assert.Contains(t, clause, "healthevent'->>'agent'")
 
-	// Should filter by operationType using operation column
-	assert.Contains(t, clause, "operation IN")
+	// Should take only inserts, using the operation column
+	assert.Contains(t, clause, "operation = ")
+	assert.Contains(t, args, "INSERT")
+	assert.NotContains(t, args, "UPDATE")
 
 	// The value "health-events-analyzer" should be in the args (as a parameterized value)
 	found := false
