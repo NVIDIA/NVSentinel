@@ -49,7 +49,7 @@ Without register-level decoding, all XID 74 health events look the same. The Ana
 
 ### MultipleRemediations Rule
 
-The MultipleRemediations rule matches when NVSentinel remediated the same node five or more times in a 7-day window. This shows that the automated repair does not correct the underlying hardware problem. Unlike for a standard quarantine condition, the Analyzer does not emit a matching healthy derived event for this rule. After an investigation, you must clear the node condition manually.
+The MultipleRemediations rule matches when NVSentinel remediated the same node five or more times in a 7-day window. This shows that the automated repair does not correct the underlying hardware problem. Only unhealthy events count. Fault Remediation also marks the healthy event that ends or narrows a quarantine as remediated, but no remediation ran for it. Unlike for a standard quarantine condition, the Analyzer does not emit a matching healthy derived event for this rule. After an investigation, you must clear the node condition manually.
 
 ### NIC Rules
 

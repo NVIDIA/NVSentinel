@@ -33,14 +33,15 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
+	"github.com/nvidia/nvsentinel/commons/pkg/annotation"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/coldstart"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/common"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/config"
-	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/evaluator"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/eventwatcher"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/healthEventsAnnotation"
 	"github.com/nvidia/nvsentinel/store-client/pkg/client"
@@ -96,9 +97,14 @@ type nodePatchErrorTransport struct {
 	refused   atomic.Int32
 	// shutdown, when set, is called on the next PATCH of the node. The PATCH then fails with the cancelled context.
 	shutdown atomic.Pointer[context.CancelFunc]
+	// Only intercept ValidationRequest creation, never the Node response.
+	webhookDown atomic.Bool
 }
 
 func (f *nodePatchErrorTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/validationrequests") && f.webhookDown.Load() {
+		return scenarioErrorResponse(req, http.StatusInternalServerError)
+	}
 	if req.Method != http.MethodPatch || !strings.HasSuffix(req.URL.Path, f.path) {
 		return f.next.RoundTrip(req)
 	}
@@ -139,6 +145,8 @@ func (f *nodePatchErrorTransport) RoundTrip(req *http.Request) (*http.Response, 
 // watcher writes for each health event. A write fails when its context is done, as with a real datastore.
 type replayDatabaseClient struct {
 	*coldStartDatabaseClient
+	failNextWrite atomic.Bool
+	blockRecovery atomic.Bool
 }
 
 func (c *replayDatabaseClient) UpdateDocumentStatusFields(
@@ -148,6 +156,11 @@ func (c *replayDatabaseClient) UpdateDocumentStatusFields(
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+
+	if c.failNextWrite.Swap(false) || (c.blockRecovery.Load() &&
+		fields["healtheventstatus.nodequarantined"] == string(model.UnQuarantined)) {
+		return fmt.Errorf("injected status write failure")
 	}
 
 	return c.coldStartDatabaseClient.UpdateDocumentStatusFields(ctx, documentID, fields)
@@ -215,7 +228,9 @@ type replayFixture struct {
 	tomlConfig config.TomlConfig
 	transport  *nodePatchErrorTransport
 	clientset  kubernetes.Interface
+	requests   dynamic.Interface
 	db         *replayDatabaseClient
+	fresh      bool
 
 	mu     sync.Mutex
 	stored []replayStoredEvent
@@ -251,7 +266,11 @@ func newReplayFixture(t *testing.T, ctx context.Context) *replayFixture {
 		return transport
 	}
 
-	clientset, err := kubernetes.NewForConfig(restConfig)
+	httpClient, err := rest.HTTPClientFor(restConfig)
+	require.NoError(t, err)
+	clientset, err := kubernetes.NewForConfigAndClient(restConfig, httpClient)
+	require.NoError(t, err)
+	requests, err := dynamic.NewForConfigAndClient(restConfig, httpClient)
 	require.NoError(t, err)
 
 	return &replayFixture{
@@ -259,7 +278,8 @@ func newReplayFixture(t *testing.T, ctx context.Context) *replayFixture {
 		tomlConfig: replayTestConfig(),
 		transport:  transport,
 		clientset:  clientset,
-		db:         &replayDatabaseClient{&coldStartDatabaseClient{statuses: make(map[string]string)}},
+		requests:   requests,
+		db:         &replayDatabaseClient{coldStartDatabaseClient: &coldStartDatabaseClient{statuses: make(map[string]string)}},
 	}
 }
 
@@ -272,15 +292,11 @@ func (f *replayFixture) start(t *testing.T, ctx context.Context) *replayInstance
 	t.Cleanup(cancel)
 
 	r, _, _, _ := setupE2EReconcilerWithOptions(t, instanceCtx, E2EReconcilerConfig{
-		TomlConfig: f.tomlConfig,
-		Clientset:  f.clientset,
+		TomlConfig:       f.tomlConfig,
+		Clientset:        f.clientset,
+		HealthEventStore: mockHealthEventStoreWithDrainStatus(t, true),
 	})
-
-	ruleSetEvals, err := evaluator.InitializeRuleSetEvaluators(quarantineRuleSetMetas(f.tomlConfig.RuleSets),
-		r.k8sClient.NodeInformer)
-	require.NoError(t, err)
-
-	rulesets := r.buildRulesetsConfig()
+	r.k8sClient.DynamicClient = f.requests
 
 	inst := &replayInstance{
 		reconciler:    r,
@@ -290,15 +306,14 @@ func (f *replayFixture) start(t *testing.T, ctx context.Context) *replayInstance
 		done:          make(chan struct{}),
 	}
 
-	watcher := eventwatcher.NewEventWatcher(inst.changeStream, f.db, time.Minute, r)
-	watcher.SetProcessEventCallback(
-		func(ctx context.Context, event *model.HealthEventWithStatus) (*model.Status, error) {
-			return r.ProcessEvent(ctx, event, ruleSetEvals, rulesets)
-		},
-	)
-
+	watcher := newTestEventProcessor(t, r, f.db, inst.changeStream)
 	inst.recorder = &replayRecorder{EventWatcher: watcher}
 	watcher.SetColdStartCallback(func(ctx context.Context) error {
+		if f.fresh {
+			close(inst.coldStartDone)
+			return nil
+		}
+
 		_, err := coldstart.Handle(ctx, coldstart.Dependencies{
 			HealthEventStore: &coldStartHealthEventStore{findBatched: f.findUnresolved},
 			EventProcessor:   inst.recorder,
@@ -310,7 +325,7 @@ func (f *replayFixture) start(t *testing.T, ctx context.Context) *replayInstance
 	})
 
 	go func() {
-		inst.stopErr = watcher.Start(instanceCtx)
+		inst.stopErr = r.watchWithHandoffRetries(instanceCtx, watcher)
 		close(inst.done)
 	}()
 
@@ -785,4 +800,168 @@ func TestE2E_ReplayedRecoveryIsRefused_StartDoesNotFail(t *testing.T) {
 
 	third := f.start(t, ctx)
 	assert.Empty(t, third.replayedIDs(), "a refused recovery must not be replayed at every start")
+}
+
+// Use the replay fixture's HTTP transport for both node patches and request creation.
+func newHandoffFixture(t *testing.T) (*replayFixture, *replayInstance) {
+	t.Helper()
+	f := newReplayFixture(t, t.Context())
+	f.tomlConfig.Validation = scenarioValidationRules().Validation
+	f.transport.webhookDown.Store(true)
+	scenarioDeleteValidationRequests(t)
+	return f, f.quarantineWithFaults(t, t.Context(), replayXidCheck)
+}
+
+func TestHandoffRetry_WebhookUnavailable_OtherNodeStillQuarantined(t *testing.T) {
+	ctx := t.Context()
+	f, inst := newHandoffFixture(t)
+	other := scenarioNode(t, "other")
+	recovery := f.send(t, inst, replayXidCheck, true)
+	node := f.node(t, ctx)
+	require.True(t, node.Spec.Unschedulable)
+	require.NotEmpty(t, node.Annotations[common.QuarantineHealthEventAnnotationKey])
+	h, err := annotation.ReadHandoffs(node.Annotations[annotation.HandoffKey])
+	require.NoError(t, err)
+	require.Len(t, h.Entries, 1)
+	require.Equal(t, annotation.Creating, h.Entries[0].State)
+	require.Empty(t, f.db.status(recovery))
+	require.Empty(t, f.db.completion(recovery))
+	require.False(t, inst.stoppedOnError(), "a failed request must not stop the shared watcher")
+
+	id := generateTestID()
+	inst.changeStream.EventsChan <- &TestEvent{Data: createHealthEventBSON(
+		id, other, replayNvlinkCheck, false, true, nil, model.StatusNotStarted)}
+	require.Eventually(t, func() bool {
+		return f.db.status(id) == string(model.Quarantined)
+	}, eventuallyTimeout, statusCheckPollInterval)
+	require.True(t, getTestNode(ctx, t, other).Spec.Unschedulable)
+	require.Empty(t, f.db.status(recovery))
+
+	// Lose the first confirmation patch after creation. Retrying the same
+	// request must adopt its UID rather than create a second request.
+	f.transport.remaining.Store(1)
+	f.transport.webhookDown.Store(false)
+	require.Eventually(t, func() bool {
+		return f.db.status(recovery) == string(model.UnQuarantined)
+	}, eventuallyTimeout, statusCheckPollInterval)
+	require.NoError(t, inst.stop(t))
+	require.Equal(t, int32(1), f.transport.failed.Load())
+	node = f.node(t, ctx)
+	require.True(t, node.Spec.Unschedulable)
+	require.Empty(t, node.Annotations[common.QuarantineHealthEventAnnotationKey])
+	require.Contains(t, node.Annotations[annotation.HandoffKey], annotation.Confirmed)
+	require.Len(t, listValidationRequestTests(ctx, t, node.Name), 1)
+	request, err := f.requests.Resource(validationRequestGVR).Get(ctx, h.Entries[0].RequestName, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, recovery, request.GetAnnotations()[annotation.RecoveryKey])
+	require.Contains(t, node.Annotations[annotation.HandoffKey], string(request.GetUID()))
+}
+
+func TestHandoffRetry_NoCheckpointBeforeStaging(t *testing.T) {
+	ctx := t.Context()
+	f, inst := newHandoffFixture(t)
+	f.transport.webhookDown.Store(false)
+	checkpoints := inst.changeStream.checkpoints.Load()
+	f.transport.remaining.Store(1)
+	recovery := f.send(t, inst, replayXidCheck, true)
+	require.ErrorIs(t, inst.stop(t), eventwatcher.ErrRetryHandoff)
+	require.Equal(t, checkpoints, inst.changeStream.checkpoints.Load())
+	require.Empty(t, f.db.status(recovery))
+	require.Empty(t, f.db.completion(recovery))
+	node := f.node(t, ctx)
+	require.True(t, node.Spec.Unschedulable)
+	require.Empty(t, node.Annotations[annotation.HandoffKey])
+	require.Empty(t, listValidationRequestTests(ctx, t, node.Name))
+}
+
+func TestHandoffRetry_RestartDuringOutage(t *testing.T) {
+	ctx := t.Context()
+	f, inst := newHandoffFixture(t)
+	recovery := f.send(t, inst, replayXidCheck, true)
+	require.NoError(t, inst.stop(t))
+
+	// A failed create during cold start must not prevent the stream from opening.
+	inst = f.start(t, ctx)
+	require.Equal(t, []string{recovery}, inst.replayedIDs())
+	require.Empty(t, f.db.status(recovery))
+	require.Empty(t, f.db.completion(recovery))
+	require.NoError(t, inst.stop(t))
+
+	// The replay window can move past the event. The persisted intent is sufficient.
+	f.stored = nil
+	inst = f.start(t, ctx)
+	require.Empty(t, inst.replayedIDs())
+	// After confirmation there is no quarantine record to replay. Retry
+	// the status write for this recovery, not the Node mutation.
+	f.db.failNextWrite.Store(true)
+	f.transport.webhookDown.Store(false)
+	require.Eventually(t, func() bool { return !f.db.failNextWrite.Load() }, eventuallyTimeout, statusCheckPollInterval)
+	confirmed := f.node(t, ctx)
+	require.Contains(t, confirmed.Annotations[annotation.HandoffKey], annotation.Confirmed)
+	f.transport.webhookDown.Store(true)
+	require.Eventually(t, func() bool {
+		return f.db.status(recovery) == string(model.UnQuarantined)
+	}, eventuallyTimeout, statusCheckPollInterval)
+	require.NoError(t, inst.stop(t))
+	require.Equal(t, confirmed.ResourceVersion, f.node(t, ctx).ResourceVersion)
+	require.Len(t, listValidationRequestTests(ctx, t, f.nodeName), 1)
+}
+
+func TestHandoffRetry_FreshCursorResumesStagedRecovery(t *testing.T) {
+	ctx := t.Context()
+	f, inst := newHandoffFixture(t)
+	recovery := f.send(t, inst, replayXidCheck, true)
+	require.NoError(t, inst.stop(t))
+
+	f.fresh = true
+	f.transport.webhookDown.Store(false)
+	inst = f.start(t, ctx)
+	require.Empty(t, inst.replayedIDs())
+	require.Eventually(t, func() bool {
+		return f.db.status(recovery) == string(model.UnQuarantined)
+	}, eventuallyTimeout, statusCheckPollInterval)
+	require.NoError(t, inst.stop(t))
+	require.Contains(t, f.node(t, ctx).Annotations[annotation.HandoffKey], annotation.Confirmed)
+	require.Len(t, listValidationRequestTests(ctx, t, f.nodeName), 1)
+}
+
+func TestHandoffRetry_DelayedStatusDoesNotBlockNewFault(t *testing.T) {
+	ctx := t.Context()
+	f, inst := newHandoffFixture(t)
+	recovery := f.send(t, inst, replayXidCheck, true)
+	f.db.blockRecovery.Store(true)
+	f.transport.webhookDown.Store(false)
+	require.Eventually(t, func() bool {
+		return strings.Contains(f.node(t, ctx).Annotations[annotation.HandoffKey], annotation.Confirmed)
+	}, eventuallyTimeout, statusCheckPollInterval)
+	f.waitForCache(t, ctx, inst)
+	next := f.send(t, inst, replayXidCheck, false)
+	require.False(t, inst.stoppedOnError(), "failed status update stopped the shared watcher")
+	require.Equal(t, string(model.Quarantined), f.db.status(next))
+	require.Empty(t, f.db.status(recovery))
+	f.db.blockRecovery.Store(false)
+	require.Eventually(t, func() bool {
+		return f.db.status(recovery) == string(model.UnQuarantined)
+	}, eventuallyTimeout, statusCheckPollInterval)
+	require.NoError(t, inst.stop(t))
+	require.Equal(t, []string{replayXidCheck}, trackedChecks(t, f.node(t, ctx)))
+}
+
+func TestHandoffRetry_NewFaultSuspendsRetry(t *testing.T) {
+	ctx := t.Context()
+	f, inst := newHandoffFixture(t)
+	recovery := f.send(t, inst, replayXidCheck, true)
+	f.waitForCache(t, ctx, inst)
+	f.send(t, inst, replayXidCheck, false)
+	node := f.node(t, ctx)
+	require.Contains(t, node.Annotations[annotation.HandoffKey], annotation.Suspended)
+	require.NoError(t, inst.stop(t))
+
+	f.transport.webhookDown.Store(false)
+	done, err := inst.reconciler.retryHandoff(ctx, handoffRetry{node: node.Name, uid: node.UID, recovery: recovery})
+	require.NoError(t, err)
+	require.False(t, done)
+	require.Empty(t, f.db.status(recovery))
+	require.Empty(t, listValidationRequestTests(ctx, t, f.nodeName))
+	require.Equal(t, []string{replayXidCheck}, trackedChecks(t, f.node(t, ctx)))
 }
