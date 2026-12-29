@@ -23,10 +23,14 @@
 IS_GO_MODULE := 1
 TEST_EXTRA_FLAGS := -timeout 75m -count 1 -failfast
 
-# Database-aware test tags:
-# - USE_POSTGRESQL=1 or USE_KUBERNETES_DATASTORE=1: excludes mongodb-only tests (e.g., health_events_analyzer_test.go)
-# - Default (MongoDB): includes all tests
-ifneq ($(filter 1,$(USE_POSTGRESQL) $(USE_KUBERNETES_DATASTORE)),)
+# Database-aware test tags, as CI sets them:
+# - USE_POSTGRESQL=1: the postgresql tag, so tests for MongoDB or PostgreSQL (e.g., health_events_analyzer_test.go) run
+#   and MongoDB-only tests do not
+# - USE_KUBERNETES_DATASTORE=1: no datastore tag, so tests that need a datastore do not run
+# - Default (MongoDB): the mongodb tag
+ifeq ($(USE_POSTGRESQL),1)
+    TEST_TAGS ?= amd64_group,arm64_group,postgresql
+else ifeq ($(USE_KUBERNETES_DATASTORE),1)
     TEST_TAGS ?= amd64_group,arm64_group
 else
     TEST_TAGS ?= amd64_group,arm64_group,mongodb
