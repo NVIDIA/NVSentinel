@@ -15,7 +15,9 @@
 package controller_test
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -24,6 +26,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/health-monitors/slurm-drain-monitor/pkg/config"
+	"github.com/nvidia/nvsentinel/health-monitors/slurm-drain-monitor/pkg/parser"
 )
 
 const (
@@ -62,10 +66,15 @@ func createNode(t *testing.T, setup *testSetup, annotations map[string]string) {
 
 func releaseNode(t *testing.T, setup *testSetup) {
 	t.Helper()
+	quarantineNode(t, setup, nil)
+}
+
+func quarantineNode(t *testing.T, setup *testSetup, annotations map[string]string) {
+	t.Helper()
 
 	node := &corev1.Node{}
 	require.NoError(t, setup.k8sClient.Get(setup.ctx, types.NamespacedName{Name: testNode}, node))
-	node.Annotations = nil
+	node.Annotations = annotations
 	require.NoError(t, setup.k8sClient.Update(setup.ctx, node))
 }
 
@@ -90,8 +99,16 @@ func setDrainReason(t *testing.T, setup *testSetup, message string) {
 func setupDrainedPod(t *testing.T, annotations map[string]string) (*testSetup, *mockDrainPublisher) {
 	t.Helper()
 
+	return setupDrainedPodWithPatterns(t, defaultPatterns(), annotations)
+}
+
+func setupDrainedPodWithPatterns(
+	t *testing.T, patterns []config.Pattern, annotations map[string]string,
+) (*testSetup, *mockDrainPublisher) {
+	t.Helper()
+
 	mockPub := &mockDrainPublisher{}
-	setup := setupTest(t, defaultPatterns(), mockPub)
+	setup := setupTest(t, patterns, mockPub)
 
 	createNode(t, setup, annotations)
 	createPodWithDrainCondition(t, setup, testNamespace, testPod, testNode, testDrain)
@@ -216,6 +233,160 @@ func TestReconciler_SameDrainOnReplacementPod(t *testing.T) {
 	require.Len(t, calls, 2, "a drain after the release is a new fault")
 	assert.True(t, calls[0].IsHealthy)
 	assert.False(t, calls[1].IsHealthy)
+}
+
+// diskPatterns gives the reasons "[HC] GPU" and "[HC] disk" different checks.
+func diskPatterns() []config.Pattern {
+	return []config.Pattern{
+		{Name: "gpu", Regex: `^\[HC\] GPU`, CheckName: "SlurmHealthCheck", ComponentClass: "NODE"},
+		{Name: "disk", Regex: `^\[HC\] disk`, CheckName: "SlurmDiskCheck", ComponentClass: "NODE"},
+	}
+}
+
+// publishedChecks lists the published events in order, as check name and health.
+func publishedChecks(mockPub *mockDrainPublisher) []string {
+	var published []string
+
+	for _, call := range mockPub.getCalls() {
+		for _, reason := range call.Reasons {
+			health := "unhealthy"
+			if call.IsHealthy {
+				health = "healthy"
+			}
+
+			published = append(published, reason.CheckName+" "+health)
+		}
+	}
+
+	mockPub.reset()
+
+	return published
+}
+
+// The new pod on the same node can report a different matching reason. A healthy event for the old drain then releases
+// the node before fault-quarantine processes the new one.
+func TestReconciler_DifferentDrainOnReplacementPod(t *testing.T) {
+	const otherDrain = "[HC] disk"
+
+	tests := map[string]struct {
+		patterns    []config.Pattern
+		annotations map[string]string
+		replaced    []string
+		// cleared lists the events after the reason goes away on the new pod.
+		cleared []string
+		// released lists the events after the release of the node.
+		released []string
+	}{
+		"same check, quarantined": {
+			patterns:    defaultPatterns(),
+			annotations: quarantineAnnotations(t, heldDrain()),
+			replaced:    []string{"SlurmHealthCheck unhealthy"},
+			released:    []string{"SlurmHealthCheck healthy"},
+		},
+		"other check, quarantined": {
+			patterns:    diskPatterns(),
+			annotations: quarantineAnnotations(t, heldDrain()),
+			replaced:    []string{"SlurmDiskCheck unhealthy"},
+			cleared:     []string{"SlurmDiskCheck healthy"},
+			released:    []string{"SlurmHealthCheck healthy"},
+		},
+		"same check, not quarantined": {
+			patterns: defaultPatterns(),
+			replaced: []string{"SlurmHealthCheck healthy", "SlurmHealthCheck unhealthy"},
+			cleared:  []string{"SlurmHealthCheck healthy"},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			setup, mockPub := setupDrainedPodWithPatterns(t, tt.patterns, tt.annotations)
+			quarantined := tt.annotations != nil
+
+			step := func(name string, want []string, wantRequeue bool) {
+				t.Helper()
+
+				res, err := reconcile(t, setup, testNamespace, testPod)
+				require.NoError(t, err, name)
+				assert.Equal(t, want, publishedChecks(mockPub), name)
+				assert.Equal(t, wantRequeue, res.RequeueAfter > 0, "%s: check of the quarantine", name)
+			}
+
+			forceDeletePod(t, setup, testNamespace, testPod)
+			createPodWithDrainCondition(t, setup, testNamespace, testPod, testNode, otherDrain)
+			step("new pod reports another drain", tt.replaced, quarantined)
+			step("nothing changed", nil, quarantined)
+
+			setDrainReason(t, setup, "")
+			step("reason removed from the new pod", tt.cleared, quarantined)
+
+			releaseNode(t, setup)
+			step("node released", tt.released, false)
+			step("nothing left to report", nil, false)
+		})
+	}
+}
+
+func TestReconciler_HeldDrain_ReleasedWhileNewPodIsDrained(t *testing.T) {
+	setup, mockPub := setupDrainedPodWithPatterns(t, diskPatterns(), quarantineAnnotations(t, heldDrain()))
+
+	forceDeletePod(t, setup, testNamespace, testPod)
+	createPodWithDrainCondition(t, setup, testNamespace, testPod, testNode, "[HC] disk")
+
+	_, err := reconcile(t, setup, testNamespace, testPod)
+	require.NoError(t, err)
+	require.Equal(t, []string{"SlurmDiskCheck unhealthy"}, publishedChecks(mockPub))
+
+	releaseNode(t, setup)
+
+	res, err := reconcile(t, setup, testNamespace, testPod)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"SlurmHealthCheck healthy"}, publishedChecks(mockPub), "the new drain is still active")
+	assert.Zero(t, res.RequeueAfter)
+
+	setDrainReason(t, setup, "")
+
+	_, err = reconcile(t, setup, testNamespace, testPod)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"SlurmDiskCheck healthy"}, publishedChecks(mockPub))
+}
+
+// NVSentinel drains the new pod too. A third pod with the reason of the second one takes over that drain only.
+func TestReconciler_HeldDrain_SurvivesMoreReplacementPods(t *testing.T) {
+	setup, mockPub := setupDrainedPodWithPatterns(t, diskPatterns(), quarantineAnnotations(t, heldDrain()))
+
+	forceDeletePod(t, setup, testNamespace, testPod)
+	createPodWithDrainCondition(t, setup, testNamespace, testPod, testNode, "[HC] disk")
+
+	mockPub.publish = func(context.Context, []parser.MatchedReason, string, bool, string, string) error {
+		return errors.New("platform connector is down")
+	}
+	_, err := reconcile(t, setup, testNamespace, testPod)
+	require.Error(t, err)
+	mockPub.reset()
+
+	mockPub.publish = nil
+	_, err = reconcile(t, setup, testNamespace, testPod)
+	require.NoError(t, err)
+	require.Equal(t, []string{"SlurmDiskCheck unhealthy"}, publishedChecks(mockPub), "retry after a failed publish")
+
+	disk := heldDrain()
+	disk.CheckName = "SlurmDiskCheck"
+	quarantineNode(t, setup, quarantineAnnotations(t, heldDrain(), disk))
+
+	forceDeletePod(t, setup, testNamespace, testPod)
+	requireHeld(t, setup, mockPub, "second pod deleted")
+
+	createPodWithDrainCondition(t, setup, testNamespace, testPod, testNode, "[HC] disk")
+	requireHeld(t, setup, mockPub, "third pod with the reason of the second one")
+
+	setDrainReason(t, setup, "")
+
+	_, err = reconcile(t, setup, testNamespace, testPod)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"SlurmDiskCheck healthy"}, publishedChecks(mockPub), "the first drain stays held")
+
+	releaseNode(t, setup)
+	requireHealthy(t, setup, mockPub)
 }
 
 // A NodeSet can create the replacement pod on a different node. Each node then has its own drain.

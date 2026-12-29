@@ -42,6 +42,8 @@ NVSentinel also changes the drain reason when it drains a quarantined node. Slin
 
 If the monitor emits no event, the node stays quarantined. After the repair, uncordon the node. The monitor reads the annotation again every 30 seconds, and emits the healthy event after Fault Quarantine removes its annotation. A quarantine that Fault Quarantine records in dry run does not hold a drain.
 
+If the new pod on the same node reports a different matching reason, the monitor emits an unhealthy event for the new reason. The quarantine continues to hold the old drain until you uncordon the node, also when the new reason goes away.
+
 If the NodeSet creates the new pod on a different node, the monitor handles the two nodes separately. It reports a drain of the new node, and applies the table to the old node.
 
 ### Default Pattern

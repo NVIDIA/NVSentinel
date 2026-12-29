@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -61,13 +62,20 @@ type podState struct {
 	podUID   types.UID
 	// held is true while the drain has no live evidence, but the node stays quarantined for it.
 	held bool
+	// earlier holds the reasons of older pods with the same name on the node, while the node stays quarantined for them.
+	earlier []parser.MatchedReason
+}
+
+// isLiveOn reports whether the pod carries the drain in the state.
+func (s podState) isLiveOn(pod *corev1.Pod) bool {
+	return !s.held && s.podUID == pod.UID
 }
 
 // clearedBy reports whether the pod, which has no matching external drain, shows that the drain in the state is
 // resolved. NVSentinel drains the node after it quarantines it: the drain deletes the pod, the preStop hook of the pod
 // rewrites the reason to an operator reason, and the NodeSet creates a new pod. None of these repairs the node.
 func (s podState) clearedBy(pod *corev1.Pod) bool {
-	return !s.held && pod.UID == s.podUID && pod.DeletionTimestamp == nil && !hasOperatorDrain(pod)
+	return s.isLiveOn(pod) && pod.DeletionTimestamp == nil && !hasOperatorDrain(pod)
 }
 
 // drainKey identifies a reported drain. A NodeSet can create a replacement pod with the same name on a different node,
@@ -178,11 +186,9 @@ func (r *DrainReconciler) handleNoExternalDrain(
 		return ctrl.Result{}, nil
 	}
 
-	if prev.clearedBy(pod) {
-		return r.publishHealthyAndClear(ctx, key, prev, pod.Namespace, pod.Name)
-	}
+	held, err := r.endDrain(ctx, key, prev, prev.clearedBy(pod), pod.Namespace, pod.Name)
 
-	return r.clearUnlessQuarantined(ctx, key, prev, pod.Namespace, pod.Name)
+	return recheckIfHeld(held), err
 }
 
 func (r *DrainReconciler) handleExternalDrain(
@@ -193,8 +199,12 @@ func (r *DrainReconciler) handleExternalDrain(
 	prev, wasMatched := r.state(key, nodeName)
 	if wasMatched && prev.message == externalMessage {
 		reported, err := r.alreadyReported(ctx, key, prev, pod)
-		if err != nil || reported {
+		if err != nil {
 			return ctrl.Result{}, err
+		}
+
+		if reported {
+			return r.endEarlierDrains(ctx, key, pod)
 		}
 	}
 
@@ -204,16 +214,15 @@ func (r *DrainReconciler) handleExternalDrain(
 		return r.handleNoExternalDrain(ctx, key, pod)
 	}
 
-	// If previously matched with a different message, publish healthy for old reasons first
-	// to give the downstream pipeline a clean transition before new unhealthy events.
+	// If previously matched, end the old drain first to give the downstream pipeline a clean transition before new
+	// unhealthy events. The quarantine can still hold the drain of an older pod.
+	var earlier []parser.MatchedReason
+
 	if wasMatched {
-		healthy := r.publisher.PublishDrainEvents(ctx, prev.reasons, prev.nodeName, true, podNamespace, podName)
-		if err := publishOutcome(healthy, "healthy events before the re-match", key, prev.nodeName); err != nil {
+		var err error
+		if earlier, err = r.endDrain(ctx, key, prev, prev.isLiveOn(pod), podNamespace, podName); err != nil {
 			return ctrl.Result{}, err
 		}
-
-		r.clearState(key, nodeName)
-		slog.Info("Published healthy event for previous drain before re-match", "pod", key, "node", prev.nodeName)
 	}
 
 	for _, reason := range reasons {
@@ -231,10 +240,11 @@ func (r *DrainReconciler) handleExternalDrain(
 		reasons:  reasons,
 		nodeName: nodeName,
 		podUID:   pod.UID,
+		earlier:  earlier,
 	})
 	slog.Info("Published unhealthy events for external drain", "pod", key, "node", nodeName, "message", externalMessage)
 
-	return ctrl.Result{}, nil
+	return recheckIfHeld(earlier), nil
 }
 
 // alreadyReported reports whether the drain in the state is still the drain of the pod. When the reason comes back
@@ -243,11 +253,11 @@ func (r *DrainReconciler) handleExternalDrain(
 func (r *DrainReconciler) alreadyReported(
 	ctx context.Context, key string, prev podState, pod *corev1.Pod,
 ) (bool, error) {
-	if !prev.held && prev.podUID == pod.UID {
+	if prev.isLiveOn(pod) {
 		return true, nil
 	}
 
-	quarantined, err := r.checkQuarantine(ctx, key, prev)
+	quarantined, err := r.checkQuarantine(ctx, key, prev.nodeName, prev.reasons)
 	if err != nil || !quarantined {
 		return false, err
 	}
@@ -257,6 +267,34 @@ func (r *DrainReconciler) alreadyReported(
 	r.setState(key, prev)
 
 	return true, nil
+}
+
+// endEarlierDrains publishes healthy for the drains of older pods after the release of the node. The drain that the pod
+// carries stays reported.
+func (r *DrainReconciler) endEarlierDrains(ctx context.Context, key string, pod *corev1.Pod) (ctrl.Result, error) {
+	current, _ := r.state(key, pod.Spec.NodeName)
+	if len(current.earlier) == 0 {
+		return ctrl.Result{}, nil
+	}
+
+	quarantined, err := r.checkQuarantine(ctx, key, current.nodeName, current.earlier)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	if quarantined {
+		return recheckIfHeld(current.earlier), nil
+	}
+
+	ended := withoutChecks(current.earlier, current.reasons)
+	if err := r.publishHealthy(ctx, key, current.nodeName, ended, pod.Namespace, pod.Name); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	current.earlier = nil
+	r.setState(key, current)
+
+	return ctrl.Result{}, nil
 }
 
 // clearLostDrains handles the drains that the pod had on nodes where it no longer runs. currentNode is empty when the
@@ -272,9 +310,9 @@ func (r *DrainReconciler) clearLostDrains(
 	)
 
 	for _, lost := range r.statesOnOtherNodes(key, currentNode) {
-		res, err := r.clearUnlessQuarantined(ctx, key, lost, req.Namespace, req.Name)
+		held, err := r.endDrain(ctx, key, lost, false, req.Namespace, req.Name)
 		errs = append(errs, err)
-		result.RequeueAfter = max(result.RequeueAfter, res.RequeueAfter)
+		result.RequeueAfter = max(result.RequeueAfter, recheckIfHeld(held).RequeueAfter)
 	}
 
 	if err := errors.Join(errs...); err != nil {
@@ -284,32 +322,74 @@ func (r *DrainReconciler) clearLostDrains(
 	return result, nil
 }
 
-// clearUnlessQuarantined publishes healthy for a drain that has no live evidence, unless the node is quarantined for
-// it. In that case the drain that NVSentinel runs is the likely cause, and a healthy event returns the node to service
-// without a repair. The state then stays until the node is released.
-func (r *DrainReconciler) clearUnlessQuarantined(
-	ctx context.Context, key string, prev podState, podNamespace, podName string,
-) (ctrl.Result, error) {
-	quarantined, err := r.checkQuarantine(ctx, key, prev)
-	if err != nil {
-		return ctrl.Result{}, err
+// endDrain publishes healthy for the drain in the state and removes it, unless the node is quarantined for it. In that
+// case the drain that NVSentinel runs is the likely cause, and a healthy event returns the node to service without a
+// repair. The state then stays until the node is released. resolved is true when the pod that carried the drain shows
+// that it is gone: the quarantine then holds only the drains of older pods. endDrain returns the held reasons.
+func (r *DrainReconciler) endDrain(
+	ctx context.Context, key string, prev podState, resolved bool, podNamespace, podName string,
+) ([]parser.MatchedReason, error) {
+	all := slices.Concat(prev.earlier, withoutChecks(prev.reasons, prev.earlier))
+
+	held := all
+	if resolved {
+		held = prev.earlier
 	}
 
-	if !quarantined {
-		return r.publishHealthyAndClear(ctx, key, prev, podNamespace, podName)
+	if len(held) > 0 {
+		quarantined, err := r.checkQuarantine(ctx, key, prev.nodeName, held)
+		if err != nil {
+			return nil, err
+		}
+
+		if !quarantined {
+			held = nil
+		}
 	}
 
-	if !prev.held {
+	if err := r.publishHealthy(
+		ctx, key, prev.nodeName, withoutChecks(all, held), podNamespace, podName,
+	); err != nil {
+		return nil, err
+	}
+
+	switch {
+	case len(held) == 0:
+		r.clearState(key, prev.nodeName)
+	case resolved:
+		r.setState(key, podState{reasons: held, nodeName: prev.nodeName, held: true})
+	case !prev.held:
 		prev.held = true
 		r.setState(key, prev)
 		slog.Info("Node is quarantined for this drain, not publishing a healthy event", "pod", key, "node", prev.nodeName)
 	}
 
-	return ctrl.Result{RequeueAfter: heldDrainRecheckInterval}, nil
+	return held, nil
 }
 
-func (r *DrainReconciler) checkQuarantine(ctx context.Context, key string, prev podState) (bool, error) {
-	quarantined, err := r.quarantineHoldsDrain(ctx, prev.nodeName, key, prev.reasons)
+// withoutChecks returns the reasons whose check is not in other. fault-quarantine keeps one fault for each check of a
+// pod, so a healthy event for a check ends all the drains with that check.
+func withoutChecks(reasons, other []parser.MatchedReason) []parser.MatchedReason {
+	return slices.DeleteFunc(slices.Clone(reasons), func(reason parser.MatchedReason) bool {
+		return slices.ContainsFunc(other, func(o parser.MatchedReason) bool {
+			return o.CheckName == reason.CheckName && o.ComponentClass == reason.ComponentClass
+		})
+	})
+}
+
+// recheckIfHeld requeues the pod while the quarantine holds a drain, because the release of a node is not a pod event.
+func recheckIfHeld(held []parser.MatchedReason) ctrl.Result {
+	if len(held) == 0 {
+		return ctrl.Result{}
+	}
+
+	return ctrl.Result{RequeueAfter: heldDrainRecheckInterval}
+}
+
+func (r *DrainReconciler) checkQuarantine(
+	ctx context.Context, key, nodeName string, reasons []parser.MatchedReason,
+) (bool, error) {
+	quarantined, err := r.quarantineHoldsDrain(ctx, nodeName, key, reasons)
 	if err != nil {
 		metrics.ReconciliationErrors.WithLabelValues("check_quarantine_error").Inc()
 	}
@@ -317,19 +397,21 @@ func (r *DrainReconciler) checkQuarantine(ctx context.Context, key string, prev 
 	return quarantined, err
 }
 
-func (r *DrainReconciler) publishHealthyAndClear(
-	ctx context.Context, key string, prev podState, podNamespace, podName string,
-) (ctrl.Result, error) {
-	nn := prev.nodeName
-	if err := publishOutcome(r.publisher.PublishDrainEvents(ctx, prev.reasons, nn, true, podNamespace, podName),
-		"healthy events", key, nn); err != nil {
-		return ctrl.Result{}, err
+func (r *DrainReconciler) publishHealthy(
+	ctx context.Context, key, nodeName string, reasons []parser.MatchedReason, podNamespace, podName string,
+) error {
+	if len(reasons) == 0 {
+		return nil
 	}
 
-	r.clearState(key, nn)
-	slog.Info("Published healthy event, drain cleared", "pod", key, "node", nn)
+	if err := publishOutcome(r.publisher.PublishDrainEvents(ctx, reasons, nodeName, true, podNamespace, podName),
+		"healthy events", key, nodeName); err != nil {
+		return err
+	}
 
-	return ctrl.Result{}, nil
+	slog.Info("Published healthy event, drain cleared", "pod", key, "node", nodeName)
+
+	return nil
 }
 
 func (r *DrainReconciler) state(key, nodeName string) (podState, bool) {
