@@ -420,6 +420,47 @@ func TestExemptFromCap_EscalatedRecord_OnlyForTheFaultOfItsLadder(t *testing.T) 
 	}
 }
 
+// The rewrite of the fault of a ladder takes the place of its escalated Pending tier before another fault, and the
+// tier waits while node-drainer has not decided that rewrite. So the tier keeps its exemption from the attempt cap.
+func TestQualifyingFault_EscalatedTier_PrefersTheFaultOfItsLadder(t *testing.T) {
+	own := nodeLadderFault(35, "RESTART_VM", "RESTART_BM")
+	rewrite := nodeLadderFault(38, "RESTART_VM", "RESTART_BM")
+	other := unitReboot(36, "48") // first in object order, with the action and group of the tier
+	tier := datastore.RemediationRecord{Action: "RESTART_BM", Fault: own.Order, Started: 35,
+		State: datastore.RecordStatePending, Request: "tier-2", Escalated: true}
+	ladder := datastore.Escalation{Key: escalation.Key(own.Event), Ladder: []string{"RESTART_VM", "RESTART_BM"},
+		Tier: 2, Request: "tier-2"}
+
+	tests := []struct {
+		name     string
+		faults   []datastore.NodeFault
+		drained  []datastore.NodeFault
+		want     datastore.OrderKey // 0 for no qualifying fault
+		wantWait bool
+	}{
+		{name: "drained rewrite", faults: []datastore.NodeFault{other, rewrite},
+			drained: []datastore.NodeFault{other, rewrite}, want: rewrite.Order},
+		{name: "rewrite not drained yet", faults: []datastore.NodeFault{other, rewrite},
+			drained: []datastore.NodeFault{other}, wantWait: true},
+		{name: "fault of the ladder cleared", faults: []datastore.NodeFault{other},
+			drained: []datastore.NodeFault{other}, want: other.Order},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r, _ := ladderReconciler(restartAndResetRemediationActions, true, nil)
+			v := unitView(tt.faults, unitDrained(nil, tt.drained...), tier)
+			v.Remediation.Escalations = []datastore.Escalation{ladder}
+			next := copySection(v.Remediation)
+			p := &nodePass{name: v.Node, v: v, node: unitNode(), held: unitHeld(append(tt.faults, own)...)}
+
+			q, gc, wait := r.qualifyingFault(p, &next.Remediations[0], next)
+			assert.Equal(t, tt.wantWait, wait)
+			assert.Equal(t, tt.want != 0, gc != nil)
+			assert.Equal(t, tt.want, q.Order)
+		})
+	}
+}
+
 // A fault that is no longer open keeps its ladder while the maintenance CR of its tier runs, as in database mode. Once
 // the tier ended, the pass removes the ladder. A partial recovery removes only the fault of its error code, so the
 // ladder of another code stays.

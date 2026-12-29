@@ -464,8 +464,13 @@ func (r *FaultRemediationReconciler) advancePending(ctx context.Context, p *node
 
 // qualifyingFault returns the open fault for which a Pending record creates its maintenance CR, with its group config
 // (ADR-067, "Which faults a record covers"). Such a fault can take the place of the record (see substituteConfig), and
-// node-drainer drained or skipped it with a drain that allows the action. The own fault of the record comes first.
-// Else the first such fault in object order qualifies, for example the own fault that the connector wrote again.
+// node-drainer drained or skipped it with a drain that allows the action. The own fault of the record comes first, and
+// then the fault of the ladder of an escalated record, which the connector wrote again. Else the first such fault in
+// object order qualifies, for example the own fault that the connector wrote again.
+//
+// The fault of the ladder keeps the exemption of the record from the attempt cap (see exemptFromCap), and another
+// fault does not. So while the fault of the ladder can qualify later, wait is true and no other fault qualifies.
+// Else another fault at the cap would end the ladder (see endCappedTier).
 //
 // With no qualifying fault, gc is nil. Then wait is true while node-drainer has not decided a fault that can take the
 // place of the record. A remediation needs that drain anyway.
@@ -479,22 +484,28 @@ func (r *FaultRemediationReconciler) qualifyingFault(p *nodePass, rec *datastore
 	next *datastore.RemediationStatus) (q datastore.NodeFault, gc *common.EquivalenceGroupConfig, wait bool) {
 	for _, f := range p.v.Faults {
 		fgc, later := r.qualifies(p, rec, next, f)
-		if fgc == nil {
-			wait = wait || later
+		owner := r.ownsTier(next, rec, f)
 
-			continue
-		}
-
-		if f.Order == rec.Fault {
+		switch {
+		case fgc != nil && owner:
 			return f, fgc, false
-		}
-
-		if gc == nil {
+		case owner && later:
+			return datastore.NodeFault{}, nil, true // one fault per key, so no other fault of the ladder is open
+		case fgc == nil:
+			wait = wait || later
+		case gc == nil:
 			q, gc = f, fgc
 		}
 	}
 
 	return q, gc, wait && gc == nil
+}
+
+// ownsTier reports whether the open fault f is the own fault of the Pending record rec, or the fault of the ladder
+// whose escalated tier rec is.
+func (r *FaultRemediationReconciler) ownsTier(next *datastore.RemediationStatus, rec *datastore.RemediationRecord,
+	f datastore.NodeFault) bool {
+	return f.Order == rec.Fault || r.exemptFromCap(next, rec, f)
 }
 
 // qualifies returns the group config of the open fault f when f qualifies for the Pending record rec, or nil. later is
