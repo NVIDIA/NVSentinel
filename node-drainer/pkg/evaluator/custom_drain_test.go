@@ -562,13 +562,21 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 			wantDrainSucceededFrom: fromDrainCompletion,
 		},
 		{
-			name:           "completed custom drain CR of an earlier quarantine creates a CR and records custom",
+			name:           "queued event B cannot start a drain after event C starts a new quarantine",
 			customEnabled:  true,
 			otherCRDrained: true,
-			event:          quarantinedEvent("any-node"),
-			wantAction:     ActionCreateCR,
-			wantMethod:     model.DrainMethodCustom,
-			wantRecord:     true,
+			nodes:          map[string]*v1.Node{"any-node": nodeQuarantinedFor(t, "any-node", eventB.HealthEvent.Id)},
+			liveNodes:      map[string]*v1.Node{"any-node": nodeQuarantinedFor(t, "any-node", "event-2")},
+			event:          eventB,
+			wantAction:     ActionCancel,
+		},
+		{
+			name:          "a recorded custom drain cannot create a CR in a new quarantine with no CRs",
+			customEnabled: true,
+			liveNodes:     map[string]*v1.Node{"any-node": nodeQuarantinedFor(t, "any-node", otherEventID)},
+			event:         eventWithDrainDecision("any-node", model.DrainMethodCustom, ""),
+			wantAction:    ActionCancel,
+			wantMethod:    model.DrainMethodCustom,
 		},
 		{
 			name:           "event B starts its own drain while the cache still shows completed event A",
@@ -802,6 +810,7 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 			if tt.wantAction == ActionCancel {
 				require.Equal(t, model.Cancelled, result.Status)
 				require.True(t, result.NodeDeleted)
+				require.Zero(t, nodes.namespaceLists)
 			}
 
 			require.ElementsMatch(t, tt.wantDrainSucceededFrom, result.DrainSucceededFrom,
@@ -840,6 +849,31 @@ func TestEvaluateEventWithDatabase_DrainDecision_KeepsOrWithholdsTheRecord(t *te
 			}
 		})
 	}
+}
+
+func TestEvaluateEventWithDatabase_AlreadyQuarantined_StaleDrainDoesNotCoverRunningDrain(t *testing.T) {
+	const nodeName = "draining-node"
+
+	event := alreadyQuarantinedEvent(nodeName)
+	cached := nodeQuarantinedFor(t, nodeName, otherEventID)
+	live := nodeQuarantinedFor(t, nodeName, event.HealthEvent.Id)
+	store := &completedDrainStore{event: datastore.HealthEventWithStatus{
+		HealthEvent: &protos.HealthEvent{Id: otherEventID, NodeName: nodeName},
+		HealthEventStatus: datastore.HealthEventStatus{
+			UserPodsEvictionStatus: datastore.OperationStatus{Status: datastore.StatusSucceeded},
+		},
+	}}
+
+	evaluator, client := newDecisionEvaluator(t, true, "", nil, map[string]*v1.Node{nodeName: cached})
+	evaluator.informers.(*nodeSelectorInformers).liveNodes = map[string]*v1.Node{nodeName: live}
+	client.drainInProgress = true
+	recorder := &decisionRecorder{}
+
+	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), event, nil, store, recorder.record)
+	require.NoError(t, err)
+	require.Equal(t, ActionWait, result.Action)
+	require.Equal(t, 1, client.existsCalls, "the running CR makes the event wait")
+	require.Equal(t, model.DrainMethodCustom, result.DrainDecision.GetMethod())
 }
 
 // TestEvaluateEventWithDatabase_AlreadyDrained_RecordsScopeOnly
