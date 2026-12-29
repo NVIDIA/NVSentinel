@@ -43,6 +43,8 @@ type dcgmActiveFault struct {
 	action   pb.RecommendedAction
 	// The watch key fixes the UUID. Keep each PCI used for this code, including "" for UUID-only reports.
 	publishedPCI []string
+	// restored is set on a fault from the state file until a poll reports it again.
+	restored bool
 }
 
 type dcgmWatchState struct {
@@ -173,7 +175,7 @@ func (t *dcgmTracker) plan(v *verdict.Verdict) dcgmPlan {
 
 	t.recordCollectionErrorMetrics(snap)
 	t.planWatches(snap, &p)
-	t.planOldFaultRecoveries(snap, &p)
+	t.planReplacedGPUs(snap, &p)
 	t.planGPUOutages(snap, &p)
 
 	if snap.identifiedResponse ||
@@ -588,19 +590,25 @@ func (t *dcgmTracker) reconcileWatch(
 	}
 
 	if changed {
-		if p.watchUpdates == nil {
-			p.watchUpdates = map[dcgmWatchKey]*dcgmWatchState{}
-		}
-
-		p.watchUpdates[wk] = next
+		p.setWatch(wk, next)
 	}
+}
+
+func (p *dcgmPlan) setWatch(wk dcgmWatchKey, next *dcgmWatchState) {
+	if p.watchUpdates == nil {
+		p.watchUpdates = map[dcgmWatchKey]*dcgmWatchState{}
+	}
+
+	p.watchUpdates[wk] = next
+	p.stateChanged = true
 }
 
 func (t *dcgmTracker) applyObservedFault(
 	wk dcgmWatchKey, next *dcgmWatchState, obs dcgmObservedFault, pci string, p *dcgmPlan,
 ) bool {
 	prevFault, exists := next.active[obs.code]
-	if exists {
+	// A restored fault is published again, so that the connector can record it.
+	if exists && !prevFault.restored {
 		// A reported WARN cannot downgrade a fatal FAIL. Suppressed incidents count as absent.
 		if prevFault.isFatal && prevFault.severity == dcgmSeverityFail && obs.severity == dcgmSeverityWarn {
 			return false
@@ -744,6 +752,11 @@ func collectClearedWatchFaults(
 		cleared = append(cleared, cf)
 
 		delete(next.active, code)
+
+		// The gauge of a restored fault was not set since the start.
+		if cf.restored {
+			continue
+		}
 
 		p.gaugeUpdates = append(p.gaugeUpdates, dcgmGaugeUpdate{
 			checkName: wk.checkName, gpuUUID: wk.gpuUUID, errorCode: code,

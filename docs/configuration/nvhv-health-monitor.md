@@ -213,7 +213,7 @@ nvhv-health-monitor:
   stateHostPath: /var/lib/nvsentinel/nvhv-health-monitor
 ```
 
-The file keeps the position of the Xid window, the boot ID and the outage events that are raised. Thus, a restarted monitor misses no Xid, notices a reboot, and still clears its outage events. For DCGM, the monitor saves only active `EXECUTE_REMEDIATION` outage scopes, including the original GPU identities, and uses the configured strategy for every recovery. It also saves the GPU inventory and the healthy events that still wait to be sent for [moved and replaced GPUs](../nvhv-health-monitor.md#moved-and-replaced-gpus). Outage timers survive an NVHV sidecar restart but start again when the monitor restarts. Keep the default unless `/var/lib` is not persistent on your nodes.
+The file keeps the position of the Xid window, the boot ID and the outage events that are raised. Thus, a restarted monitor misses no Xid, notices a reboot, and still clears its outage events. For DCGM, the monitor saves only active `EXECUTE_REMEDIATION` outage scopes, including the original GPU identities, and uses the configured strategy for every recovery. It also saves the open DCGM watch faults with the GPU identities they were sent with, and the GPU inventory, to clear the faults of [moved and replaced GPUs](../nvhv-health-monitor.md#moved-and-replaced-gpus). Outage timers survive an NVHV sidecar restart but start again when the monitor restarts. Keep the default unless `/var/lib` is not persistent on your nodes.
 
 ### Scheduling
 

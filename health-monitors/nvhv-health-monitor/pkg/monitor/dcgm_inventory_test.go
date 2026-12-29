@@ -36,15 +36,27 @@ func memResult(sev verdict.Severity, uuid, pci string) verdict.Result {
 	return dcgmResult("dcgm_health_row_remap_failure", "gpu", sev, uuid, pci)
 }
 
-// recoveriesOf returns the "check uuid@pci" of every healthy event of a GPU
-// after the first skip events.
+func pcieResult(sev verdict.Severity, uuid, pci string) verdict.Result {
+	return dcgmResult("dcgm_health_pci_replay_rate", "pcie", sev, uuid, pci)
+}
+
+// recoveriesOf returns the "check uuid@pci" of every healthy watch event of a GPU
+// after the first skip events. The PCI address is empty when the event has none.
 func (h *dcgmHarness) recoveriesOf(uuid string, skip int) []string {
 	var out []string
 
 	for _, e := range h.events()[skip:] {
-		if n := len(e.EntitiesImpacted); e.IsHealthy && n == 2 && e.EntitiesImpacted[1].EntityValue == uuid {
-			out = append(out, e.CheckName+" "+uuid+"@"+e.EntitiesImpacted[0].EntityValue)
+		n := len(e.EntitiesImpacted)
+		if !e.IsHealthy || n == 0 || e.EntitiesImpacted[n-1].EntityValue != uuid {
+			continue
 		}
+
+		pci := ""
+		if n == 2 {
+			pci = e.EntitiesImpacted[0].EntityValue
+		}
+
+		out = append(out, e.CheckName+" "+uuid+"@"+pci)
 	}
 
 	return out
@@ -52,8 +64,9 @@ func (h *dcgmHarness) recoveriesOf(uuid string, skip int) []string {
 
 func TestDCGMInventory_ReplacedGPURecoversAfterTheNewGPUReports(t *testing.T) {
 	h := newDCGMHarness(t, nil)
-	h.poll(memResult(verdict.Critical, "GPU-OLD", slot1))
+	h.poll(memResult(verdict.Critical, "GPU-OLD", slot1), pcieResult(verdict.Critical, "GPU-OLD", slot1))
 	require.Equal(t, map[string]string{"GPU-OLD": slot1}, h.saved.DCGMInventory)
+	require.Len(t, h.saved.DCGMWatchFaults["GPU-OLD"], 2)
 
 	// The new GPU is identified but still warming up, so nothing clears yet.
 	h.restart()
@@ -61,13 +74,14 @@ func TestDCGMInventory_ReplacedGPURecoversAfterTheNewGPUReports(t *testing.T) {
 	h.poll(memResult(verdict.Info, "GPU-NEW", slot1))
 	assert.Empty(t, h.recoveriesOf("GPU-OLD", before))
 	require.Equal(t, map[string]string{"GPU-NEW": slot1}, h.saved.DCGMInventory)
-	require.Len(t, h.saved.DCGMHeldRecoveries, len(dcgmWatchChecks))
+	require.Equal(t, map[string]string{"GPU-OLD": slot1}, h.saved.DCGMReplacedGPUs)
+	require.Len(t, h.saved.DCGMWatchFaults["GPU-OLD"], 2)
 
-	// The held recoveries survive a restart and a failed publish.
+	// The faults to clear survive a restart and a failed publish.
 	h.restart()
 	h.failing = true
 	h.poll(memResult(verdict.Critical, "GPU-NEW", slot1))
-	require.Len(t, h.saved.DCGMHeldRecoveries, len(dcgmWatchChecks))
+	require.Len(t, h.saved.DCGMWatchFaults["GPU-OLD"], 2)
 
 	h.failing = false
 	h.poll(memResult(verdict.Critical, "GPU-NEW", slot1))
@@ -76,15 +90,16 @@ func TestDCGMInventory_ReplacedGPURecoversAfterTheNewGPUReports(t *testing.T) {
 	require.False(t, last[0].IsHealthy, "the new GPU's fault goes out before the old GPU's recovery")
 	assert.Equal(t, gpuEntities(slot1, "GPU-NEW"), last[0].EntitiesImpacted)
 	assert.Equal(t, []string{DCGMWatchMem + " GPU-OLD@" + slot1}, h.recoveriesOf("GPU-OLD", before))
-	assert.Len(t, h.saved.DCGMHeldRecoveries, len(dcgmWatchChecks)-1, "checks with no result stay held")
 
 	// A check that reports later releases its own recovery, once.
-	pcie := dcgmResult("dcgm_health_pci_replay_rate", "pcie", verdict.Pass, "GPU-NEW", slot1)
+	pcie := pcieResult(verdict.Pass, "GPU-NEW", slot1)
 	h.poll(memResult(verdict.Critical, "GPU-NEW", slot1), pcie)
 	h.poll(memResult(verdict.Critical, "GPU-NEW", slot1), pcie)
 	assert.Equal(t, []string{
 		DCGMWatchMem + " GPU-OLD@" + slot1, DCGMWatchPcie + " GPU-OLD@" + slot1,
 	}, h.recoveriesOf("GPU-OLD", before))
+	assert.Empty(t, h.saved.DCGMReplacedGPUs)
+	assert.Equal(t, memFaultOf("GPU-NEW", slot1), h.saved.DCGMWatchFaults, "only the new GPU's fault is open")
 }
 
 func TestDCGMInventory_Compare(t *testing.T) {
@@ -93,16 +108,22 @@ func TestDCGMInventory_Compare(t *testing.T) {
 
 	for _, tc := range []struct {
 		name      string
-		held      []statefile.HeldRecovery
+		replaced  map[string]string
 		results   []verdict.Result
-		recovered []string // of GPU-A, besides its own baseline
+		recovered []string // of GPU-A, which has an open fault from slot 1
 		inventory map[string]string
 	}{
 		{
 			name:      "moved GPU recovers at its old slot",
 			results:   []verdict.Result{pass("GPU-A", slot3), pass("GPU-B", slot2)},
-			recovered: []string{DCGMWatchMem + " GPU-A@" + slot1},
+			recovered: []string{DCGMWatchMem + " GPU-A@" + slot1, DCGMWatchMem + " GPU-A@" + slot3},
 			inventory: map[string]string{"GPU-A": slot3, "GPU-B": slot2},
+		},
+		{
+			name:      "replaced GPU recovers",
+			results:   []verdict.Result{pass("GPU-C", slot1), pass("GPU-B", slot2)},
+			recovered: []string{DCGMWatchMem + " GPU-A@" + slot1},
+			inventory: map[string]string{"GPU-B": slot2, "GPU-C": slot1},
 		},
 		{
 			name:      "missing GPU keeps its faults",
@@ -115,9 +136,10 @@ func TestDCGMInventory_Compare(t *testing.T) {
 			inventory: map[string]string{"GPU-A": slot1, "GPU-B": slot1},
 		},
 		{
-			name:      "waits until every GPU has a PCI address",
+			name:      "a GPU without a PCI address does not hold back the others",
 			results:   []verdict.Result{pass("GPU-C", slot1), pass("GPU-B", "")},
-			inventory: stored,
+			recovered: []string{DCGMWatchMem + " GPU-A@" + slot1},
+			inventory: map[string]string{"GPU-B": slot2, "GPU-C": slot1},
 		},
 		{
 			name:      "waits until every GPU has a UUID",
@@ -125,36 +147,60 @@ func TestDCGMInventory_Compare(t *testing.T) {
 			inventory: stored,
 		},
 		{
-			name:      "a GPU put back in its slot drops its held recovery",
-			held:      []statefile.HeldRecovery{{CheckName: DCGMWatchMem, GPUUUID: "GPU-A", PCI: slot1}},
-			results:   []verdict.Result{memResult(verdict.Critical, "GPU-A", slot1), pass("GPU-B", slot2)},
+			name:      "a replaced GPU put back keeps its fault until it passes",
+			replaced:  map[string]string{"GPU-A": slot1},
+			results:   []verdict.Result{memResult(verdict.Critical, "GPU-A", slot1), pass("GPU-B", "")},
 			inventory: stored,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newDCGMHarness(t, func(cfg *Config) {
-				cfg.SavedState = statefile.State{DCGMInventory: stored, DCGMHeldRecoveries: tc.held}
+				cfg.SavedState = statefile.State{
+					DCGMInventory: stored, DCGMReplacedGPUs: tc.replaced, DCGMWatchFaults: memFaultOf("GPU-A", slot1),
+				}
 			})
 
 			h.now = h.now.Add(15 * time.Second)
 			h.poll(tc.results...)
 
-			var recovered []string
-			for _, r := range h.recoveriesOf("GPU-A", 0) {
-				if r != DCGMWatchMem+" GPU-A@"+slot3 {
-					recovered = append(recovered, r)
-				}
-			}
-
-			assert.Equal(t, tc.recovered, recovered)
+			assert.Equal(t, tc.recovered, h.recoveriesOf("GPU-A", 0))
 			assert.Equal(t, tc.inventory, h.saved.DCGMInventory)
 		})
 	}
 }
 
+// memFaultOf returns the saved memory fault of a GPU, sent with each PCI address.
+func memFaultOf(uuid string, pcis ...string) map[string][]statefile.WatchFault {
+	saved := map[string][]statefile.WatchFault{}
+	for _, pci := range pcis {
+		saved[uuid] = append(saved[uuid],
+			statefile.WatchFault{CheckName: DCGMWatchMem, ErrorCode: "DCGM_FR_ROW_REMAP_FAILURE", PCI: pci})
+	}
+
+	return saved
+}
+
+// DCGM can report the new GPU, or the GPU with the fault, only some polls after a start.
+func TestDCGMInventory_FindsGPUsThatReportLate(t *testing.T) {
+	h := newDCGMHarness(t, nil)
+	other := memResult(verdict.Pass, "GPU-B", slot2)
+
+	h.poll(other)
+	h.poll(memResult(verdict.Critical, "GPU-OLD", slot1), other)
+
+	h.restart()
+	h.poll(other)
+	assert.Empty(t, h.recoveriesOf("GPU-OLD", 0), "GPU-OLD is missing")
+
+	h.poll(memResult(verdict.Pass, "GPU-NEW", slot1), other)
+	assert.Equal(t, []string{DCGMWatchMem + " GPU-OLD@" + slot1}, h.recoveriesOf("GPU-OLD", 0))
+}
+
 func TestDCGMInventory_SwappedGPUWaitsForItselfNotTheGPUInItsOldSlot(t *testing.T) {
 	h := newDCGMHarness(t, func(cfg *Config) {
-		cfg.SavedState = statefile.State{DCGMInventory: map[string]string{"GPU-A": slot1, "GPU-B": slot2}}
+		cfg.SavedState = statefile.State{
+			DCGMInventory: map[string]string{"GPU-A": slot1, "GPU-B": slot2}, DCGMWatchFaults: memFaultOf("GPU-A", slot1),
+		}
 	})
 	gpuB := memResult(verdict.Pass, "GPU-B", slot1)
 
@@ -165,7 +211,46 @@ func TestDCGMInventory_SwappedGPUWaitsForItselfNotTheGPUInItsOldSlot(t *testing.
 	assert.Empty(t, h.recoveriesOf("GPU-A", 0), "GPU-A is missing from the poll")
 
 	h.poll(memResult(verdict.Critical, "GPU-A", slot2), gpuB)
-	assert.Equal(t, []string{DCGMWatchMem + " GPU-A@" + slot1}, h.recoveriesOf("GPU-A", 0))
+	assert.Empty(t, h.recoveriesOf("GPU-A", 0), "GPU-A still has the fault")
+	assert.Equal(t, memFaultOf("GPU-A", slot1, slot2), h.saved.DCGMWatchFaults)
+
+	h.restart()
+	h.poll(memResult(verdict.Pass, "GPU-A", slot2), gpuB)
+	assert.Equal(t, []string{
+		DCGMWatchMem + " GPU-A@" + slot1, DCGMWatchMem + " GPU-A@" + slot2,
+	}, h.recoveriesOf("GPU-A", 0))
+	assert.Empty(t, h.saved.DCGMWatchFaults)
+}
+
+// A fault sent before the PCI address was known names only the UUID, so its
+// healthy event must name only the UUID too.
+func TestDCGMWatchFaults_RecoverWithTheEntitiesTheyWereSentWith(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		after     verdict.Result
+		recovered []string
+	}{
+		{
+			"the GPU was replaced", memResult(verdict.Pass, "GPU-NEW", slot1),
+			[]string{DCGMWatchMem + " GPU-OLD@"},
+		},
+		{
+			"the fault cleared during a restart", memResult(verdict.Pass, "GPU-OLD", slot1),
+			[]string{DCGMWatchMem + " GPU-OLD@", DCGMWatchMem + " GPU-OLD@" + slot1},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDCGMHarness(t, nil)
+			h.poll(memResult(verdict.Critical, "GPU-OLD", ""))
+			h.poll(memResult(verdict.Critical, "GPU-OLD", slot1))
+			require.Equal(t, memFaultOf("GPU-OLD", ""), h.saved.DCGMWatchFaults)
+
+			h.restart()
+			h.poll(tc.after)
+			assert.Equal(t, tc.recovered, h.recoveriesOf("GPU-OLD", 0))
+			assert.Empty(t, h.saved.DCGMWatchFaults)
+		})
+	}
 }
 
 // The outage was raised before any result named the GPU's PCI address. Its
@@ -185,7 +270,8 @@ func TestDCGMInventory_ReplacedGPUCollectionOutageRecoversWithItsPublishedEntiti
 
 	h.restart()
 	h.poll(newLost, memResult(verdict.Pass, "GPU-NEW", slot1))
-	require.Equal(t, statefile.GPUOutageState{ReplacedAt: slot1}, h.saved.DCGMGPUCollection["GPU-OLD"])
+	require.Contains(t, h.saved.DCGMGPUCollection, "GPU-OLD")
+	require.Equal(t, map[string]string{"GPU-OLD": slot1}, h.saved.DCGMReplacedGPUs)
 
 	h.restart()
 	h.poll(memResult(verdict.Pass, "GPU-NEW", slot1))

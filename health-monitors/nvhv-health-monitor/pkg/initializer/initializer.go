@@ -194,7 +194,7 @@ func InitializeAll(params Params) (*Components, error) {
 
 // loadState returns the saved state and the function that saves it, nil when the
 // file must not be overwritten: a file that cannot be read can still hold
-// recoveries that nothing else would send. Broken JSON holds nothing to keep.
+// open faults that nothing else would clear. Broken JSON holds nothing to keep.
 func loadState(f statefile.File) (statefile.State, func(statefile.State) error) {
 	saved, err := f.ReadSavedState()
 

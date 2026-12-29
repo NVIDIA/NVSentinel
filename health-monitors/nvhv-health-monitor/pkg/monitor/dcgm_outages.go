@@ -38,9 +38,8 @@ type dcgmOutages struct {
 type dcgmOutage struct {
 	since      time.Time
 	raised     bool
-	persist    bool            // keep an open actionable scope across checkpoints, even after a strategy change
-	pci        string          // of the fault event; the recovery must name the same entities
-	replacedAt string          // slot where a new GPU replaced this one; empty if none did
+	persist    bool // keep an open actionable scope across checkpoints, even after a strategy change
+	pci        string
 	failedCats map[string]bool // in-memory categories that failed; empty (e.g. restored) holds on any source failure
 }
 
@@ -62,18 +61,6 @@ func (o *dcgmOutages) keepTimers(next dcgmOutages) {
 			o.collection[uuid] = dcgmOutage{since: ep.since, failedCats: maps.Clone(ep.failedCats)}
 		}
 	}
-}
-
-// markReplaced records that a new GPU took the slot of a GPU with a raised outage.
-func (o *dcgmOutages) markReplaced(uuid, slot string) {
-	ep := o.collection[uuid]
-	if !ep.raised {
-		return
-	}
-
-	ep.replacedAt = slot
-	o.collection = maps.Clone(o.collection)
-	o.collection[uuid] = ep
 }
 
 func (t *dcgmTracker) raiseIfDue(ep *dcgmOutage) bool {
@@ -98,6 +85,7 @@ func (t *dcgmTracker) raiseIfDue(ep *dcgmOutage) bool {
 
 func (t *dcgmTracker) applySavedState(s statefile.State) {
 	t.inventory = inventoryFromState(s)
+	t.restoreWatchFaults(s.DCGMWatchFaults)
 
 	if s.DCGMConnectivity {
 		t.outages.connectivity = dcgmOutage{raised: true, persist: true}
@@ -109,7 +97,6 @@ func (t *dcgmTracker) applySavedState(s statefile.State) {
 			raised:     true,
 			persist:    true,
 			pci:        saved.PCI,
-			replacedAt: saved.ReplacedAt,
 			failedCats: map[string]bool{"": true},
 		}
 		t.setGauge(collectionGauge(uuid, 1))
@@ -119,7 +106,8 @@ func (t *dcgmTracker) applySavedState(s statefile.State) {
 func (t *dcgmTracker) exportState(s *statefile.State) {
 	s.DCGMConnectivity = t.outages.connectivity.persist
 	s.DCGMInventory = t.inventory.gpus
-	s.DCGMHeldRecoveries = t.inventory.held
+	s.DCGMReplacedGPUs = t.replacedGPUsWithFaults()
+	s.DCGMWatchFaults = t.openWatchFaults()
 
 	for uuid, ep := range t.outages.collection {
 		if !ep.persist {
@@ -130,7 +118,7 @@ func (t *dcgmTracker) exportState(s *statefile.State) {
 			s.DCGMGPUCollection = map[string]statefile.GPUOutageState{}
 		}
 
-		s.DCGMGPUCollection[uuid] = statefile.GPUOutageState{PCI: ep.pci, ReplacedAt: ep.replacedAt}
+		s.DCGMGPUCollection[uuid] = statefile.GPUOutageState{PCI: ep.pci}
 	}
 }
 
@@ -222,7 +210,7 @@ func (t *dcgmTracker) planGPUOutages(snap dcgmSnapshot, p *dcgmPlan) {
 		return
 	}
 
-	p.outages.collection = maps.Clone(p.outages.collection)
+	p.outages.collection = maps.Clone(t.outages.collection)
 
 	for _, uuid := range slices.Sorted(maps.Keys(snap.gpuFailures)) {
 		t.planGPUOutageFailing(uuid, snap.gpuFailures[uuid], snap.gpuFailureCats[uuid], p)
@@ -242,16 +230,20 @@ func (t *dcgmTracker) planGPUOutageRecovery(uuid string, snap dcgmSnapshot, p *d
 		return
 	}
 
-	ep := p.outages.collection[uuid]
+	ep := t.outages.collection[uuid]
 	if snap.sourceFailureBlocks(ep.failedCats) {
 		return
 	}
 
+	slot := ep.pci
+	if !snap.slotCollects(slot) {
+		slot = p.inventory.replaced[uuid]
+	}
+
 	if snap.evaluatedGPUs[uuid] {
 		t.recoverCollection(uuid, "", p)
-	} else if ep.replacedAt != "" && snap.slotCollects(ep.replacedAt) {
-		t.recoverCollection(uuid,
-			"DCGM health collection recovered for "+uuid+" (GPU replaced at PCI "+ep.replacedAt+")", p)
+	} else if snap.slotCollects(slot) {
+		t.recoverCollection(uuid, "DCGM health collection recovered for "+uuid+" (GPU replaced at PCI "+slot+")", p)
 	}
 }
 

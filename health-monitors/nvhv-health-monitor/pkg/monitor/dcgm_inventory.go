@@ -15,38 +15,28 @@
 package monitor
 
 import (
+	"cmp"
 	"log/slog"
 	"maps"
 	"slices"
 
-	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/statefile"
 )
 
-// dcgmWatchChecks are the checks whose old faults are cleared when a GPU moves or is replaced.
-var dcgmWatchChecks = []string{
-	DCGMWatchAll, DCGMWatchDriver, DCGMWatchInforom, DCGMWatchMem,
-	DCGMWatchNvlink, DCGMWatchPcie, DCGMWatchPower, DCGMWatchThermal,
-}
-
 // dcgmInventory remembers which GPU was in which slot, to find the GPUs that
-// moved or were replaced while the monitor was down. Their old faults name a
-// UUID and PCI address that no later result has, so nothing else clears them.
+// were replaced, mostly while the monitor was down. No later result names such a GPU, so
+// its faults clear once the GPU that is there now reports.
 type dcgmInventory struct {
-	gpus map[string]string // GPU UUID -> PCI address
-	// held are the healthy events for those old faults that are not sent yet.
-	// Each waits for a full result of its check on the GPU that is there now, so
-	// the node is not released before that GPU's own faults are known.
-	held     []statefile.HeldRecovery
-	compared bool // the saved inventory was compared since this start
+	gpus     map[string]string // GPU UUID -> PCI address, "" if unknown
+	replaced map[string]string // UUID of a replaced GPU -> PCI address where the new GPU is
 }
 
 func inventoryFromState(s statefile.State) dcgmInventory {
-	inv := dcgmInventory{gpus: map[string]string{}, held: s.DCGMHeldRecoveries}
+	inv := dcgmInventory{gpus: map[string]string{}, replaced: s.DCGMReplacedGPUs}
 
 	// v1.37.0 saved no inventory, but it saved the slot of each GPU with a collection failure.
 	for uuid, outage := range s.DCGMGPUCollection {
-		if outage.PCI != "" && outage.ReplacedAt == "" {
+		if _, replaced := s.DCGMReplacedGPUs[uuid]; outage.PCI != "" && !replaced {
 			inv.gpus[uuid] = outage.PCI
 		}
 	}
@@ -56,104 +46,144 @@ func inventoryFromState(s statefile.State) dcgmInventory {
 	return inv
 }
 
-// planOldFaultRecoveries clears the old faults of moved and replaced GPUs. It
-// looks for such GPUs once per start, then sends each healthy event when ready.
-func (t *dcgmTracker) planOldFaultRecoveries(snap dcgmSnapshot, p *dcgmPlan) {
-	if !p.inventory.compared {
-		if !snap.identifiesEveryGPU() {
-			return
-		}
-
-		t.findMovedAndReplacedGPUs(snap.gpus, p)
-	}
-
-	var held []statefile.HeldRecovery
-
-	for _, h := range p.inventory.held {
-		// A moved GPU is still in the inventory and waits for its own result. A
-		// replaced one is not, and waits for the GPU now in its slot.
-		waitFor := h.GPUUUID
-		if _, known := p.inventory.gpus[waitFor]; !known {
-			waitFor = gpuInSlot(snap.gpus, h.PCI)
-		}
-
-		if !snap.watchComplete(dcgmWatchKey{gpuUUID: waitFor, checkName: h.CheckName}) {
-			held = append(held, h)
-
-			continue
-		}
-
-		p.events = append(p.events, t.buildEvent(
-			h.CheckName, true, false, pb.RecommendedAction_NONE, nil, gpuEntities(h.PCI, h.GPUUUID),
-			"GPU moved or was replaced; "+h.CheckName+" faults cleared",
-		))
-		p.stateChanged = true
-	}
-
-	p.inventory.held = held
-}
-
-// findMovedAndReplacedGPUs compares the saved inventory with the current GPUs
-// and saves the current GPUs:
-//
-//	Saved        Now                        Result
-//	A in slot 1  A in slot 1                nothing
-//	A in slot 1  A in another slot          A moved: clear its faults in slot 1
-//	A in slot 1  no A, new GPU in slot 1    A was replaced: clear its faults
-//	A in slot 1  no A, no new GPU there     A is missing: keep it and its faults
-func (t *dcgmTracker) findMovedAndReplacedGPUs(current map[string]string, p *dcgmPlan) {
-	saved := p.inventory.gpus
-	next := dcgmInventory{gpus: maps.Clone(current), compared: true}
-
-	// A GPU put back in its old slot has the same entities again, so the held
-	// event would clear its current faults. Its own results clear the old ones.
-	for _, h := range p.inventory.held {
-		if current[h.GPUUUID] != h.PCI {
-			next.held = append(next.held, h)
-		}
-	}
-
-	for _, uuid := range slices.Sorted(maps.Keys(saved)) {
-		oldPCI := saved[uuid]
-
-		newPCI, present := current[uuid]
-		if newPCI == oldPCI {
-			continue
-		}
-
-		if !present {
-			successor := gpuInSlot(current, oldPCI)
-			if _, known := saved[successor]; successor == "" || known {
-				next.gpus[uuid] = oldPCI
-
-				continue
+// restoreWatchFaults loads the open faults of the last run. The first complete
+// result of a check then clears those that are gone, with the entities they were
+// sent with, also when the GPU moved.
+func (t *dcgmTracker) restoreWatchFaults(saved map[string][]statefile.WatchFault) {
+	for uuid, faults := range saved {
+		for _, f := range faults {
+			wk := dcgmWatchKey{gpuUUID: uuid, checkName: f.CheckName}
+			if t.watches[wk] == nil {
+				t.watches[wk] = &dcgmWatchState{active: map[string]dcgmActiveFault{}}
 			}
 
-			p.outages.markReplaced(uuid, oldPCI)
+			active := t.watches[wk].active
+			active[f.ErrorCode] = dcgmActiveFault{
+				code: f.ErrorCode, publishedPCI: append(active[f.ErrorCode].publishedPCI, f.PCI), restored: true,
+			}
+		}
+	}
+}
+
+// openWatchFaults returns the open faults to save. Faults without a UUID are
+// left out, because no healthy event is sent for them.
+func (t *dcgmTracker) openWatchFaults() map[string][]statefile.WatchFault {
+	faults := map[string][]statefile.WatchFault{}
+
+	for _, wk := range slices.SortedFunc(maps.Keys(t.watches), compareWatchKey) {
+		if wk.gpuUUID == "" {
+			continue
 		}
 
-		slog.Info("GPU moved or was replaced; clearing its old faults",
-			"node", t.nodeName, "gpu", uuid, "oldPCI", oldPCI, "newPCI", newPCI)
-
-		for _, check := range dcgmWatchChecks {
-			next.held = append(next.held, statefile.HeldRecovery{CheckName: check, GPUUUID: uuid, PCI: oldPCI})
+		active := t.watches[wk].active
+		for _, code := range slices.Sorted(maps.Keys(active)) {
+			for _, pci := range active[code].publishedPCI {
+				faults[wk.gpuUUID] = append(faults[wk.gpuUUID],
+					statefile.WatchFault{CheckName: wk.checkName, ErrorCode: code, PCI: pci})
+			}
 		}
 	}
 
-	p.inventory = next
-	p.stateChanged = true
+	return faults
 }
 
-// identifiesEveryGPU reports whether each GPU in the poll has a UUID and a PCI address.
-func (s dcgmSnapshot) identifiesEveryGPU() bool {
-	// A GPU in slot "" has no known address.
-	return len(s.gpus) > 0 && !s.missingUUID && gpuInSlot(s.gpus, "") == ""
+// planReplacedGPUs clears the watch faults of replaced GPUs. Each check waits for
+// a complete result of the new GPU, so the node is not released before that GPU's
+// own faults are known.
+func (t *dcgmTracker) planReplacedGPUs(snap dcgmSnapshot, p *dcgmPlan) {
+	// A GPU without a UUID can be one that looks missing.
+	if !snap.missingUUID {
+		t.findReplacedGPUs(snap.gpus, p)
+	}
+
+	for _, wk := range slices.SortedFunc(maps.Keys(t.watches), compareWatchKey) {
+		slot, replaced := p.inventory.replaced[wk.gpuUUID]
+		if !replaced || len(t.watches[wk].active) == 0 {
+			continue
+		}
+
+		if !snap.watchComplete(dcgmWatchKey{gpuUUID: gpuInSlot(snap.gpus, slot), checkName: wk.checkName}) {
+			continue
+		}
+
+		next := t.watches[wk].clone()
+		t.appendWatchRecoveries(wk, collectClearedWatchFaults(wk, next, &dcgmWatchPoll{}, p), true, p)
+		p.setWatch(wk, next)
+	}
+}
+
+// findReplacedGPUs compares the saved inventory with the current GPUs and
+// updates it:
+//
+//	Saved        Now                        Result
+//	A in slot 1  A in any slot              nothing: its own results clear its faults
+//	A in slot 1  no A, new GPU in slot 1    A was replaced: clear its faults
+//	A in slot 1  no A, no new GPU there     A is missing: keep it and its faults
+func (t *dcgmTracker) findReplacedGPUs(current map[string]string, p *dcgmPlan) {
+	saved := p.inventory
+	next := dcgmInventory{gpus: maps.Clone(current), replaced: maps.Clone(saved.replaced)}
+
+	maps.DeleteFunc(next.replaced, func(uuid, _ string) bool {
+		_, back := current[uuid]
+
+		return back
+	})
+
+	for _, uuid := range slices.Sorted(maps.Keys(saved.gpus)) {
+		slot := saved.gpus[uuid]
+
+		if now, present := current[uuid]; present {
+			next.gpus[uuid] = cmp.Or(now, slot)
+
+			continue
+		}
+
+		successor := gpuInSlot(current, slot)
+		if _, known := saved.gpus[successor]; successor == "" || known {
+			next.gpus[uuid] = slot
+
+			continue
+		}
+
+		slog.Info("GPU was replaced; clearing its faults once the new GPU reports",
+			"node", t.nodeName, "gpu", uuid, "pci", slot, "newGPU", successor)
+
+		if next.replaced == nil {
+			next.replaced = map[string]string{}
+		}
+
+		next.replaced[uuid] = slot
+	}
+
+	if !maps.Equal(next.gpus, saved.gpus) || !maps.Equal(next.replaced, saved.replaced) {
+		p.inventory = next
+		p.stateChanged = true
+	}
+}
+
+// replacedGPUsWithFaults returns the replaced GPUs that still have a fault to clear.
+func (t *dcgmTracker) replacedGPUsWithFaults() map[string]string {
+	open := map[string]string{}
+
+	for uuid, slot := range t.inventory.replaced {
+		if t.outages.collection[uuid].raised {
+			open[uuid] = slot
+		}
+	}
+
+	for wk, w := range t.watches {
+		if slot, replaced := t.inventory.replaced[wk.gpuUUID]; replaced && len(w.active) > 0 {
+			open[wk.gpuUUID] = slot
+		}
+	}
+
+	return open
 }
 
 // gpuInSlot returns the UUID of the GPU at a PCI address, or "" when there is none.
 func gpuInSlot(gpus map[string]string, pci string) string {
 	for uuid, at := range gpus {
-		if at == pci {
+		if at == pci && pci != "" {
 			return uuid
 		}
 	}

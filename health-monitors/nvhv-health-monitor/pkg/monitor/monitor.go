@@ -761,7 +761,8 @@ func (m *Monitor) saveState() {
 		s.DCGMConnectivity = m.cfg.SavedState.DCGMConnectivity
 		s.DCGMGPUCollection = m.cfg.SavedState.DCGMGPUCollection
 		s.DCGMInventory = m.cfg.SavedState.DCGMInventory
-		s.DCGMHeldRecoveries = m.cfg.SavedState.DCGMHeldRecoveries
+		s.DCGMWatchFaults = m.cfg.SavedState.DCGMWatchFaults
+		s.DCGMReplacedGPUs = m.cfg.SavedState.DCGMReplacedGPUs
 	}
 
 	if err := m.cfg.Save(s); err != nil {
