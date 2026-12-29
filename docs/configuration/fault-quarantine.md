@@ -423,7 +423,9 @@ After every health event in the session recovers, fault-quarantine removes the t
 
 Optional Kubernetes label to apply during quarantine. If the key already exists, fault-quarantine overwrites its value. Fault-quarantine records the label, priority, and configuration order in the `quarantineHealthEventAppliedLabels` node annotation. Thus, later health events use the same conflict policy.
 
-With the built-in [validation handoff](#validation-handoff), fault-quarantine also records the original label state before the first write. Otherwise, fault-quarantine removes the label when all health events in the quarantine recover.
+With the built-in [validation handoff](#validation-handoff), fault-quarantine also records the original label state before the first write.
+
+Without this handoff, fault-quarantine normally removes the label when all health events in the quarantine recover. With MongoDB or PostgreSQL and validation disabled, it removes the label only if the current value matches the value it applied.
 
 Manual uncordon, manual untaint, and stale-state cleanup remove the tracking annotation, but keep the label itself. This is the same as the behavior for applied taints. In dry-run mode, fault-quarantine records the intended label in annotations for observability. It does not add, overwrite, or remove Kubernetes Node labels.
 
