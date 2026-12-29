@@ -887,29 +887,32 @@ func TestPascalCase(t *testing.T) {
 }
 
 func TestSkippedChecksFollowTheLatestVerdict(t *testing.T) {
-	gauge := metrics.SkippedChecks
 	skip := func(id, category, reason string) verdict.Result {
 		return verdict.Result{CheckID: id, Category: category, Skipped: true, SkipReason: reason}
 	}
+	count := func(category, reason string) float64 {
+		return testutil.ToFloat64(metrics.SkippedChecks.WithLabelValues("node-1", category, reason))
+	}
+	disabled := skip("ib_port_state", "infiniband", verdict.SkipReasonCheckDisabled)
 
 	h := newHarness()
 	h.pollVerdicts(&verdict.Verdict{
 		Results: []verdict.Result{
-			skip("nvlink_capabilities", "nvlink", verdict.SkipReasonArchUnsupported),
+			skip("gpu_xid_54", "xid", verdict.SkipReasonArchUnsupported),
+			skip("gpu_xid_54", "xid", verdict.SkipReasonArchUnsupported), // of a second GPU
 			result("gpu_count", verdict.Pass),
 		},
-		Skipped: []verdict.Result{skip("ib_port_state", "infiniband", verdict.SkipReasonCheckDisabled)},
+		Skipped: []verdict.Result{skip("gpu_xid_74", "xid", verdict.SkipReasonArchUnsupported), disabled},
 	})
 
-	assert.Equal(t, 2, testutil.CollectAndCount(gauge), "the skipped checks only, from both lists")
-	assert.InDelta(t, 1, testutil.ToFloat64(gauge.WithLabelValues(
-		"node-1", "nvlink_capabilities", "nvlink", verdict.SkipReasonArchUnsupported)), 0)
-	assert.InDelta(t, 1, testutil.ToFloat64(gauge.WithLabelValues(
-		"node-1", "ib_port_state", "infiniband", verdict.SkipReasonCheckDisabled)), 0)
+	assert.Equal(t, 2, testutil.CollectAndCount(metrics.SkippedChecks), "one series per category and reason")
+	assert.InDelta(t, 2, count("xid", verdict.SkipReasonArchUnsupported), 0, "each check once, from both lists")
+	assert.InDelta(t, 1, count("infiniband", verdict.SkipReasonCheckDisabled), 0)
 
-	h.poll(result("nvlink_capabilities", verdict.Pass), skip("ib_port_state", "infiniband", verdict.SkipReasonCheckDisabled))
+	h.poll(result("gpu_xid_54", verdict.Pass), disabled)
 
-	assert.Equal(t, 1, testutil.CollectAndCount(gauge), "a check that runs again drops out")
+	assert.Equal(t, 1, testutil.CollectAndCount(metrics.SkippedChecks), "checks that run again drop out")
+	assert.InDelta(t, 1, count("infiniband", verdict.SkipReasonCheckDisabled), 0)
 }
 
 func TestEvaluateDurationTimesEveryCall(t *testing.T) {

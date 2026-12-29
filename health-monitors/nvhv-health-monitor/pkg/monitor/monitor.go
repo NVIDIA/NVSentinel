@@ -168,6 +168,9 @@ type Monitor struct {
 	// check; a kind is absent while none of its checks fails to collect.
 	collection map[string]*collectionEpisode
 
+	// skipped holds the checks that NVHV's latest verdict skipped.
+	skipped map[skippedCheck]bool
+
 	// dcgm handles dcgm_health_* watches and DCGM outages when cfg.DCGM.Enabled
 	// is true; nil when DCGM support is disabled.
 	dcgm *dcgmTracker
@@ -433,7 +436,7 @@ func (m *Monitor) evaluate(ctx context.Context, seg segment) bool {
 	}
 
 	metrics.Unreachable.WithLabelValues(m.cfg.NodeName).Set(0)
-	m.countSkippedChecks(v)
+	m.updateSkippedChecks(v)
 
 	m.failingSince = time.Time{}
 

@@ -30,7 +30,6 @@ const (
 	labelGPUUUID   = "gpu_uuid"
 	labelErrorCode = "error_code"
 	labelStrategy  = "processing_strategy"
-	labelCheckID   = "check_id"
 	labelCategory  = "category"
 )
 
@@ -102,13 +101,13 @@ var (
 		Buckets: []float64{0.1, 0.5, 1, 2, 5, 10, 30, 60, 120},
 	}, []string{labelNode})
 
-	// SkippedChecks is 1 for each check that NVHV's latest verdict skipped.
-	// reason is NVHV's skip reason, such as SIGNAL_UNAVAILABLE_ARCHITECTURE or
-	// CHECK_DISABLED.
+	// SkippedChecks counts the checks that NVHV's latest verdict skipped. reason
+	// is NVHV's skip reason, such as SIGNAL_UNAVAILABLE_ARCHITECTURE or
+	// CHECK_DISABLED. The monitor logs the names of the checks.
 	SkippedChecks = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "nvhv_health_monitor_skipped_checks",
-		Help: "1 for each check that NVHV skipped in its latest verdict, by skip reason",
-	}, []string{labelNode, labelCheckID, labelCategory, labelReason})
+		Help: "Number of checks that NVHV skipped in its latest verdict, by category and skip reason",
+	}, []string{labelNode, labelCategory, labelReason})
 
 	// DCGMSuppressedIncidents counts DCGM error codes dropped by suppression.
 	DCGMSuppressedIncidents = promauto.NewCounterVec(prometheus.CounterOpts{

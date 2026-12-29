@@ -16,7 +16,9 @@ package monitor
 
 import (
 	"context"
+	"log/slog"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/metrics"
@@ -39,25 +41,43 @@ func isCollectionFailure(r verdict.Result) bool {
 	return len(actions) > 0 && (actions[0] == "retry_collection" || actions[0] == "check_collection")
 }
 
-// countSkippedChecks sets the gauge of the checks that this verdict skipped.
-// The gauge holds only this verdict's checks, so a check that runs again drops
-// out of it.
-func (m *Monitor) countSkippedChecks(v *verdict.Verdict) {
-	metrics.SkippedChecks.Reset()
+// skippedCheck is a check that NVHV skipped, and why.
+type skippedCheck struct {
+	id, category, reason string
+}
 
-	set := func(r verdict.Result) {
-		metrics.SkippedChecks.WithLabelValues(m.cfg.NodeName, r.CheckID, r.Category, r.SkipReason).Set(1)
-	}
+// updateSkippedChecks counts the checks that this verdict skipped, by category
+// and reason, and logs their names when they change.
+func (m *Monitor) updateSkippedChecks(v *verdict.Verdict) {
+	skipped := map[skippedCheck]bool{}
 
 	for _, r := range v.Skipped {
-		set(r)
+		skipped[skippedCheck{r.CheckID, r.Category, r.SkipReason}] = true
 	}
 
 	for _, r := range v.Results {
 		if r.Skipped {
-			set(r)
+			skipped[skippedCheck{r.CheckID, r.Category, r.SkipReason}] = true
 		}
 	}
+
+	if maps.Equal(skipped, m.skipped) {
+		return
+	}
+
+	m.skipped = skipped
+
+	metrics.SkippedChecks.Reset()
+
+	names := make([]string, 0, len(skipped))
+	for c := range skipped {
+		metrics.SkippedChecks.WithLabelValues(m.cfg.NodeName, c.category, c.reason).Inc()
+
+		names = append(names, c.id+"="+c.reason)
+	}
+
+	slices.Sort(names)
+	slog.Info("The checks that NVHV skips changed", "count", len(names), "checks", names)
 }
 
 // Track non-DCGM collection failures and evaluations by category. A disabled
