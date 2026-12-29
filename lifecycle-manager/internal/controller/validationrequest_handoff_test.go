@@ -58,7 +58,9 @@ var _ = DescribeTable("Validation handoff after upgrade", func(checkGate func(st
 	Expect(k8sClient.Status().Update(ctx, &vr)).To(Succeed())
 
 	entry := a.Handoff{NodeUID: n.UID, RequestUID: vr.UID, RecoveryID: "h", Session: "s",
-		RequestName: vr.Name, State: a.Confirmed, Tests: []string{"basic"}}
+		RequestName: vr.Name, State: a.Confirmed, Tests: []string{"basic"},
+		Labels: a.RuleLabels{"fault": {Value: "blocked", Revision: 1}}}
+	n.Labels["fault"] = "blocked"
 	n.Annotations = map[string]string{}
 	if tc.setup != nil {
 		tc.setup(f, &n, &vr)
@@ -79,18 +81,25 @@ var _ = DescribeTable("Validation handoff after upgrade", func(checkGate func(st
 		if tc.failed {
 			Expect(n.Annotations[a.ValidationSessionKey]).To(ContainSubstring(`"failed":true`))
 		}
+		if n.Spec.Unschedulable {
+			Expect(n.Labels).To(HaveKeyWithValue("fault", "blocked"))
+		} else {
+			Expect(n.Labels).NotTo(HaveKey("fault"))
+			Expect(n.Annotations).NotTo(HaveKey(a.ValidationLabelsKey))
+		}
 	}
 	if tc.after != nil {
 		tc.after(f, entry)
 	}
 	if tc.retry {
-		n.Labels = map[string]string{"ready": "true"}
+		n.Labels["ready"] = "true"
 		delete(n.Annotations, quarantineRecord)
 		Expect(k8sClient.Update(ctx, &n)).To(Succeed())
 		Expect(f.reconciler.nodeToValidationRequest(ctx, &n)).To(ContainElement(f.request))
 		Expect(f.reconcile().Status.Phase).To(Equal(v1alpha1.PhaseSucceeded))
 		expectGateReleased(name)
 		Expect(getNode(ctx, name).Annotations).NotTo(HaveKey(a.HandoffKey))
+		Expect(getNode(ctx, name).Labels).NotTo(HaveKey("fault"))
 	}
 },
 	Entry("releases a matching success only once", expectGateReleased, upgradeCase{}),
@@ -130,6 +139,64 @@ var _ = DescribeTable("Validation handoff after upgrade", func(checkGate func(st
 			Expect(err).NotTo(HaveOccurred())
 		}}),
 )
+
+var _ = It("restores only the handed-off labels when no scheduling gate is configured", func() {
+	const name = "label-only"
+	f := newReleaseFixture("label-only-release", releaseFixtureOptions{}, name)
+	f.config.Validation.Spec.SchedulingGate = nil
+	vr := f.running()
+	n := getNode(ctx, name)
+	n.Labels["fault"] = "held"
+	labels := a.RuleLabels{"fault": {Value: "held", Revision: 1}}
+	Expect(labels.Store(n.Annotations)).To(Succeed())
+	Expect(k8sClient.Update(ctx, &n)).To(Succeed())
+	Expect(updateObjectStatusForAllTestGroups(ctx, &vr, testSuccessCondType)).To(Succeed())
+	Expect(f.reconcile().Status.Phase).To(Equal(v1alpha1.PhaseSucceeded))
+	n = getNode(ctx, name)
+	Expect(n.Labels).NotTo(HaveKey("fault"))
+	Expect(n.Annotations).NotTo(HaveKey(a.ValidationLabelsKey))
+	expectGateRetained(name)
+})
+
+var _ = It("rechecks rule labels on a conflict at final release", func() {
+	const name = "label-conflict"
+	f := newReleaseFixture("label-release", releaseFixtureOptions{}, name)
+	vr := f.running()
+	n := getNode(ctx, name)
+	empty, original, same := "", "normal", "blocked"
+	labels := a.RuleLabels{
+		"introduced": {Value: "blocked", Revision: 1},
+		"original":   {Value: "blocked", Revision: 1, Original: &original},
+		"same":       {Value: "blocked", Revision: 1, Original: &same},
+		"empty":      {Value: "blocked", Revision: 1, Original: &empty},
+		"edited":     {Value: "blocked", Revision: 1},
+		"deleted":    {Value: "blocked", Revision: 1, Original: &original},
+	}
+	for key := range labels {
+		n.Labels[key] = "blocked"
+	}
+	Expect(labels.Store(n.Annotations)).To(Succeed())
+	Expect(k8sClient.Update(ctx, &n)).To(Succeed())
+	fired := f.beforeReleasePatch(name, func(ctx context.Context) error {
+		live := getNode(ctx, name)
+		live.Labels["edited"] = "maintenance"
+		delete(live.Labels, "deleted")
+		return k8sClient.Update(ctx, &live)
+	})
+	Expect(updateObjectStatusForAllTestGroups(ctx, &vr, testSuccessCondType)).To(Succeed())
+	Expect(f.reconcile().Status.Phase).To(Equal(v1alpha1.PhaseSucceeded))
+	Expect(*fired).To(BeTrue())
+	Expect(f.client.conflicts).To(BeNumerically(">", 0))
+	n = getNode(ctx, name)
+	Expect(n.Labels).NotTo(HaveKey("introduced"))
+	Expect(n.Labels).To(HaveKeyWithValue("original", original))
+	Expect(n.Labels).To(HaveKeyWithValue("same", same))
+	Expect(n.Labels).To(HaveKeyWithValue("empty", ""))
+	Expect(n.Labels).To(HaveKeyWithValue("edited", "maintenance"))
+	Expect(n.Labels).NotTo(HaveKey("deleted"))
+	Expect(n.Annotations).NotTo(HaveKey(a.ValidationLabelsKey))
+	expectGateReleased(name)
+})
 
 var _ = It("uses the registered handoff tests after a restart changes defaults", func() {
 	const name = "handoff-defaults"

@@ -146,6 +146,10 @@ The entry stores the recovery event ID, database timestamp and check identity in
 
 Fault-quarantine confirms the request and clears the recovered fault in one Node update. Lifecycle-manager checks the request identity before removing the confirmed entry. Confirmation does not mean the tests passed.
 
+Rule labels remain on the node during validation. Lifecycle-manager saves their original and applied values in `nvsentinel.nvidia.com/validation-rule-labels` when it registers the request. It restores the original values and removes introduced keys only at final release. A second quarantine that needs no validation restores the label value it found at the start of that quarantine.
+
+Both components skip labels that another controller changes or deletes before release. Use dedicated label keys. An identical rewrite cannot be distinguished from the original write. If the quarantine record lacks the original state, inspect the retained label before removing it.
+
 If a confirmed request is missing, lifecycle-manager retains the scheduling restrictions and logs the node name, request name, and expected request UID. Check the request and the Node annotation before intervening. A replacement with the same name does not prove that the original request passed.
 
 Keep `{{ .SessionID }}` in the request name when customizing the template. A handoff uses a distinct session suffix so that retries reuse the same request without adopting a request that lacks a recovery ID. An upgrade interrupted during request creation can therefore cause an additional validation run.
@@ -417,7 +421,9 @@ After every health event in the session recovers, fault-quarantine removes the t
 
 #### label
 
-Optional Kubernetes label to apply for the lifetime of the quarantine session. If the key already exists, fault-quarantine overwrites its value. Fault-quarantine records the label, priority, and configuration order in the `quarantineHealthEventAppliedLabels` node annotation. Thus, later health events use the same conflict policy. Fault-quarantine removes the label after every health event tracked in `quarantineHealthEvent` recovers.
+Optional Kubernetes label to apply during quarantine. If the key already exists, fault-quarantine overwrites its value. Fault-quarantine records the label, priority, and configuration order in the `quarantineHealthEventAppliedLabels` node annotation. Thus, later health events use the same conflict policy.
+
+With the built-in [validation handoff](#validation-handoff), fault-quarantine also records the original label state before the first write. Otherwise, fault-quarantine removes the label when all health events in the quarantine recover.
 
 Manual uncordon, manual untaint, and stale-state cleanup remove the tracking annotation, but keep the label itself. This is the same as the behavior for applied taints. In dry-run mode, fault-quarantine records the intended label in annotations for observability. It does not add, overwrite, or remove Kubernetes Node labels.
 

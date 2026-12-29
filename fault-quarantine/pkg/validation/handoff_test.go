@@ -139,6 +139,35 @@ func TestHandoffDrainAdmission(t *testing.T) {
 	require.Equal(t, []string{"basic", "extended"}, tests)
 }
 
+func TestHandoffLabels_OutOfOrderRegistration(t *testing.T) {
+	const key = common.QuarantineHealthEventAppliedLabelsAnnotationKey
+	n := &corev1.Node{}
+	n.Annotations = map[string]string{key: `[{"key":"fault","value":"X","original":"normal"}]`}
+	first, err := handoffLabels(n, a.Handoffs{})
+	require.NoError(t, err)
+	require.Equal(t, "normal", *first["fault"].Original)
+
+	// The second quarantine ends while the first request is still pending.
+	pending := a.Handoffs{Entries: []a.Handoff{{State: a.Confirmed, Labels: first}}}
+	n.Annotations[key] = `[{"key":"fault","value":"Y","original":"X"},{"key":"legacy","value":"unknown"}]`
+	second, err := handoffLabels(n, pending)
+	require.NoError(t, err)
+	require.NotContains(t, second, "legacy")
+	require.Greater(t, second["fault"].Revision, first["fault"].Revision)
+
+	// Registration in reverse order, with a restart in between.
+	require.NoError(t, second.Store(n.Annotations))
+	held, err := a.ReadRuleLabels(n.Annotations)
+	require.NoError(t, err)
+	held.Merge(first)
+	require.Equal(t, "Y", held["fault"].Value)
+	require.Equal(t, "normal", *held["fault"].Original)
+	third, err := handoffLabels(n, a.Handoffs{})
+	require.NoError(t, err)
+	require.Greater(t, third["fault"].Revision, second["fault"].Revision)
+	require.Equal(t, "normal", *third["fault"].Original)
+}
+
 func TestSuspendedHandoff(t *testing.T) {
 	c := &ValidationClient{eventHandoff: true}
 	for _, additional := range []bool{false, true} {

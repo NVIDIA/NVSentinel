@@ -240,7 +240,7 @@ func (r *ValidationRequestReconciler) acceptHandoff(ctx context.Context, vr *v1a
 
 			h.Entries = slices.Delete(h.Entries, i, i+1)
 
-			return r.finishHandoff(ctx, n, vr, h)
+			return r.finishHandoff(ctx, n, vr, h, e.Labels)
 		}
 
 		// Manual cancellation can remove an unconfirmed entry after create.
@@ -319,10 +319,23 @@ func (r *ValidationRequestReconciler) verifyHandoff(ctx context.Context, n *core
 }
 
 func (r *ValidationRequestReconciler) finishHandoff(ctx context.Context, n *corev1.Node,
-	vr *v1alpha1.ValidationRequest, remaining a.Handoffs) (bool, error) {
+	vr *v1alpha1.ValidationRequest, remaining a.Handoffs, incoming a.RuleLabels) (bool, error) {
 	tests := resolveValidationRequestTests(vr, r.Config)
 	if entry := registeredRequest(n, vr.Name); entry != nil && !sameTests(entry.Tests, tests) {
 		return false, fmt.Errorf("validation request %q already registered with different tests %v", vr.Name, entry.Tests)
+	}
+
+	if len(incoming) != 0 {
+		labels, err := a.ReadRuleLabels(n.Annotations)
+		if err != nil {
+			return false, err
+		}
+
+		labels.Merge(incoming)
+
+		if err := labels.Store(n.Annotations); err != nil {
+			return false, err
+		}
 	}
 
 	if vr.Status.Phase == v1alpha1.PhaseSucceeded {
@@ -369,7 +382,7 @@ func (r *ValidationRequestReconciler) releaseSucceeded(ctx context.Context, n *c
 	}
 
 	if canRelease(n) {
-		applySchedulingGateRelease(n, gate)
+		return true, applySchedulingGateRelease(n, gate)
 	}
 
 	return true, nil

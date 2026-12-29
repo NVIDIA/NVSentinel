@@ -226,7 +226,7 @@ func (r *ValidationRequestReconciler) releaseNodesFromSuccessfulRequest(ctx cont
 
 			tests := testsForRelease(node, validationRequest, supersedeTests)
 
-			return releaseNodeFromSession(node, validationRequest.Name, tests, r.Config.Validation.Spec.SchedulingGate)
+			return releaseNodeFromSession(node, validationRequest.Name, tests, r.releaseGate())
 		})
 		if err != nil {
 			return nil, fmt.Errorf("release node %q from successful request: %w", ns.Name, err)
@@ -320,7 +320,17 @@ func (r *ValidationRequestReconciler) schedulingGateForRelease(ctx context.Conte
 		return nil, criterion, nil
 	}
 
-	return r.Config.Validation.Spec.SchedulingGate, "", nil
+	return r.releaseGate(), "", nil
+}
+
+// A nil gate in releaseNodeFromSession means release was withheld. An omitted
+// cordon/taint policy still permits restoring labels from a verified handoff.
+func (r *ValidationRequestReconciler) releaseGate() *v1alpha1.SchedulingGateConfig {
+	if gate := r.Config.Validation.Spec.SchedulingGate; gate != nil {
+		return gate
+	}
+
+	return &v1alpha1.SchedulingGateConfig{}
 }
 
 func releaseNodeFromSession(node *corev1.Node, validationRequestName string, supersedeTests []string,
@@ -358,8 +368,8 @@ func releaseNodeFromSession(node *corev1.Node, validationRequestName string, sup
 		changed = true
 	}
 
-	if sessionBecameEmpty && !hasReleaseHold(node) && applySchedulingGateRelease(node, schedulingGate) {
-		changed = true
+	if sessionBecameEmpty && schedulingGate != nil && canRelease(node) {
+		return true, applySchedulingGateRelease(node, schedulingGate)
 	}
 
 	return changed, nil
@@ -542,27 +552,29 @@ func removeSessionEntry(entries []annotationutil.ValidationSessionEntry, validat
 	return remaining, len(entries) > 0 && len(remaining) == 0
 }
 
-func applySchedulingGateRelease(node *corev1.Node, schedulingGate *v1alpha1.SchedulingGateConfig) bool {
-	if schedulingGate == nil {
-		return false
+func applySchedulingGateRelease(node *corev1.Node, schedulingGate *v1alpha1.SchedulingGateConfig) error {
+	labels, err := annotationutil.ReadRuleLabels(node.Annotations)
+	if err != nil {
+		return err
 	}
 
-	changed := false
+	for key, label := range labels {
+		label.Restore(node.Labels, key)
+	}
+
+	delete(node.Annotations, annotationutil.ValidationLabelsKey)
 
 	if schedulingGate.Cordon.Remove && node.Spec.Unschedulable {
 		node.Spec.Unschedulable = false
-		changed = true
 
 		if len(schedulingGate.Cordon.LabelPrefix) != 0 {
 			releaseCordonLabels(node, schedulingGate.Cordon.LabelPrefix)
 		}
 	}
 
-	remainingTaints, taintsChanged := removeConfiguredTaints(node.Spec.Taints, schedulingGate.Taints)
-	node.Spec.Taints = remainingTaints
-	changed = changed || taintsChanged
+	node.Spec.Taints, _ = removeConfiguredTaints(node.Spec.Taints, schedulingGate.Taints)
 
-	return changed
+	return nil
 }
 
 func releaseCordonLabels(node *corev1.Node, prefix string) {

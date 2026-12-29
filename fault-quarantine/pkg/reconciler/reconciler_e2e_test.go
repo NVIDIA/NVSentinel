@@ -2630,12 +2630,15 @@ func TestE2E_ValidationWhenNoEventIsLeftInStoreFollowsTheNodeState(t *testing.T)
 }
 
 func TestE2E_ValidationRequestCreationKeepsTaints(t *testing.T) {
+	const label = "example.com/quarantine"
 	tests := []struct {
 		name    string
 		drained bool
+		held    bool
 	}{
 		{name: "ValidationRequest created keeps taints", drained: true},
 		{name: "ValidationRequest skipped removes taints", drained: false},
+		{name: "second quarantine without validation restores the held label", held: true},
 	}
 
 	for _, tc := range tests {
@@ -2644,7 +2647,13 @@ func TestE2E_ValidationRequestCreationKeepsTaints(t *testing.T) {
 			defer cancel()
 
 			nodeName := "e2e-validation-taints-" + generateShortTestID()
-			createE2ETestNode(ctx, t, nodeName, nil, nil, nil, false)
+			annotations, labels := map[string]string{}, map[string]string{}
+			if tc.held {
+				labels[label] = "earlier"
+				held := annotationutil.RuleLabels{label: {Value: "earlier", Revision: 1}}
+				require.NoError(t, held.Store(annotations))
+			}
+			createE2ETestNode(ctx, t, nodeName, annotations, labels, nil, false)
 			defer func() {
 				_ = e2eTestClient.CoreV1().Nodes().Delete(ctx, nodeName, metav1.DeleteOptions{})
 			}()
@@ -2673,6 +2682,7 @@ func TestE2E_ValidationRequestCreationKeepsTaints(t *testing.T) {
 							{Kind: "HealthEvent", Expression: "event.checkName == 'GpuXidError' && event.isFatal == true"},
 						}},
 						Taint: config.Taint{Key: "nvidia.com/gpu-xid-error", Value: "true", Effect: "NoSchedule"},
+						Label: config.Label{Key: label, Value: "blocked"},
 					},
 				},
 				Validation: validation,
@@ -2689,7 +2699,8 @@ func TestE2E_ValidationRequestCreationKeepsTaints(t *testing.T) {
 			)}
 			require.Eventually(t, func() bool {
 				node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
-				return err == nil && node.Annotations[common.QuarantineHealthEventAppliedTaintsAnnotationKey] != ""
+				return err == nil && node.Annotations[common.QuarantineHealthEventAppliedTaintsAnnotationKey] != "" &&
+					node.Labels[label] == "blocked"
 			}, eventuallyTimeout, eventuallyPollInterval, "Node should be quarantined with a taint")
 
 			mockWatcher.EventsChan <- &TestEvent{Data: createHealthEventBSON(
@@ -2709,9 +2720,20 @@ func TestE2E_ValidationRequestCreationKeepsTaints(t *testing.T) {
 			if tc.drained {
 				assert.Len(t, listValidationRequestTests(ctx, t, nodeName), 1)
 				verifyFQTaintPresent(t, node, "nvidia.com/gpu-xid-error")
+				assert.Equal(t, "blocked", node.Labels[label])
+				h, err := annotationutil.ReadHandoffs(node.Annotations[annotationutil.HandoffKey])
+				require.NoError(t, err)
+				require.Len(t, h.Entries, 1)
+				assert.Equal(t, annotationutil.RuleLabel{Value: "blocked", Revision: 1}, h.Entries[0].Labels[label])
 			} else {
 				assert.Empty(t, listValidationRequestTests(ctx, t, nodeName))
 				verifyFQTaintAbsent(t, node, "nvidia.com/gpu-xid-error")
+				if tc.held {
+					assert.Equal(t, "earlier", node.Labels[label])
+					assert.Equal(t, annotations[annotationutil.ValidationLabelsKey], node.Annotations[annotationutil.ValidationLabelsKey])
+				} else {
+					assert.NotContains(t, node.Labels, label)
+				}
 			}
 		})
 	}

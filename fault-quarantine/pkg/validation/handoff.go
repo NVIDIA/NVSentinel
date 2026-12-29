@@ -377,6 +377,11 @@ func confirm(n *corev1.Node, expected map[string]string, pending []a.Handoff) er
 		return err
 	}
 
+	labels, err := handoffLabels(n, h)
+	if err != nil {
+		return err
+	}
+
 	for _, p := range pending {
 		i := slices.IndexFunc(h.Entries, func(e a.Handoff) bool { return e.RequestName == p.RequestName })
 		if i < 0 || p.NodeUID != n.UID || p.RequestUID == "" {
@@ -389,12 +394,54 @@ func confirm(n *corev1.Node, expected map[string]string, pending []a.Handoff) er
 		}
 
 		e.RequestUID = p.RequestUID
+		e.Labels = labels
 		e.State = a.Confirmed
 		e.Snapshot = ""
 		e.Position = nil
 	}
 
 	return h.Store(n.Annotations)
+}
+
+// A new validation inherits the earliest baseline and advances the revision
+// per key, even if the previous request is still waiting for registration.
+func handoffLabels(n *corev1.Node, h a.Handoffs) (a.RuleLabels, error) {
+	raw := n.Annotations[common.QuarantineHealthEventAppliedLabelsAnnotationKey]
+
+	applied, err := informer.ParseAppliedLabelsAnnotation(raw)
+	if err != nil || len(applied) == 0 {
+		return nil, err
+	}
+
+	held, err := a.ReadRuleLabels(n.Annotations)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, entry := range h.Entries {
+		if entry.State == a.Confirmed {
+			held.Merge(entry.Labels)
+		}
+	}
+
+	labels := a.RuleLabels{}
+
+	for _, label := range applied {
+		if label.Original == nil && !label.Introduced {
+			continue // No ownership information in a legacy quarantine.
+		}
+
+		previous, exists := held[label.Key]
+		original := label.Original
+
+		if exists {
+			original = previous.Original
+		}
+
+		labels[label.Key] = a.RuleLabel{Value: label.Value, Original: original, Revision: previous.Revision + 1}
+	}
+
+	return labels, nil
 }
 
 func (c *ValidationClient) ensureRequest(ctx context.Context, n *corev1.Node, e a.Handoff,

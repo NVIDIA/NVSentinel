@@ -23,7 +23,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
-	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -63,6 +63,7 @@ type FaultQuarantineClient struct {
 	Clientset                kubernetes.Interface
 	DynamicClient            dynamic.Interface
 	DryRunMode               bool
+	TrackRuleLabels          bool
 	NodeInformer             *NodeInformer
 	cordonedReasonLabelKey   string
 	uncordonedReasonLabelKey string
@@ -482,37 +483,30 @@ func (c *FaultQuarantineClient) QuarantineNode(
 		}
 	}
 
-	if len(labels) > 0 {
-		labelsToApply, err := labelsWithSessionWinners(node, labels)
-		if err != nil {
-			return alreadyQuarantined, fmt.Errorf("failed to get merged applied labels on node %s: %w", node.Name, err)
-		}
+	incoming := annotations[common.QuarantineHealthEventAppliedLabelsAnnotationKey]
 
-		c.applyLabels(ctx, node, labelsToApply, node.Name)
-	}
-
-	return alreadyQuarantined, nil
+	return alreadyQuarantined, c.applySessionLabels(ctx, node, labels, incoming)
 }
 
-func labelsWithSessionWinners(node *v1.Node, labels map[string]string) (map[string]string, error) {
-	labelsToApply := make(map[string]string, len(labels))
-	maps.Copy(labelsToApply, labels)
-
-	appliedLabelsJSON := node.Annotations[common.QuarantineHealthEventAppliedLabelsAnnotationKey]
-	if annotationutil.IsEmptyValue(appliedLabelsJSON) {
-		return labelsToApply, nil
+func (c *FaultQuarantineClient) applySessionLabels(ctx context.Context, node *v1.Node, labels map[string]string,
+	incoming string) error {
+	if len(labels) == 0 && incoming == "" {
+		return nil
 	}
 
-	appliedLabels, err := parseAppliedLabelsAnnotation(appliedLabelsJSON)
-	if err != nil {
-		return nil, err
+	appliedLabels, err := c.mergeAppliedLabelsAnnotation(node, incoming)
+	if err != nil || len(labels) == 0 {
+		return err
 	}
 
+	labelsToApply := maps.Clone(labels)
 	for _, label := range appliedLabels {
 		labelsToApply[label.Key] = label.Value
 	}
 
-	return labelsToApply, nil
+	c.applyLabels(ctx, node, labelsToApply, node.Name)
+
+	return nil
 }
 
 type taintIdentity struct {
@@ -592,7 +586,6 @@ func (c *FaultQuarantineClient) handleCordon(ctx context.Context, node *v1.Node,
 var annotationMergers = map[string]func(existingValue, incomingValue string) (string, error){
 	common.QuarantineHealthEventAnnotationKey:              mergeQuarantineHealthEventAnnotation,
 	common.QuarantineHealthEventAppliedTaintsAnnotationKey: mergeAppliedTaintsAnnotation,
-	common.QuarantineHealthEventAppliedLabelsAnnotationKey: mergeAppliedLabelsAnnotation,
 	common.QuarantineValidationHealthEventAnnotationKey:    mergeQuarantineValidationHealthEventAnnotation,
 }
 
@@ -606,6 +599,10 @@ func (c *FaultQuarantineClient) applyAnnotations(
 	slog.InfoContext(ctx, "Setting annotations on node", "node", nodename, "annotations", annotations)
 
 	for annotationKey, annotationValue := range annotations {
+		if annotationKey == common.QuarantineHealthEventAppliedLabelsAnnotationKey {
+			continue // Merge once with the live labels in QuarantineNode.
+		}
+
 		if merge, ok := annotationMergers[annotationKey]; ok {
 			mergedValue, err := merge(node.Annotations[annotationKey], annotationValue)
 			if err != nil {
@@ -619,6 +616,12 @@ func (c *FaultQuarantineClient) applyAnnotations(
 	}
 
 	return nil
+}
+
+// TracksRuleLabels also protects a validation still in progress after validation is disabled.
+func (c *FaultQuarantineClient) TracksRuleLabels(node *v1.Node) bool {
+	return !c.DryRunMode && (c.TrackRuleLabels || node.Annotations[annotationutil.HandoffKey] != "" ||
+		node.Annotations[annotationutil.ValidationLabelsKey] != "")
 }
 
 func hasNonEmptyQuarantineHealthEvent(node *v1.Node) bool {
@@ -646,16 +649,6 @@ func mergeAppliedTaintsAnnotation(existingValue, incomingValue string) (string, 
 		"applied taints",
 		parseAppliedTaintsAnnotation,
 		mergeAppliedTaints,
-	)
-}
-
-func mergeAppliedLabelsAnnotation(existingValue, incomingValue string) (string, error) {
-	return mergeAnnotation(
-		existingValue,
-		incomingValue,
-		"applied labels",
-		parseAppliedLabelsAnnotation,
-		mergeAppliedLabels,
 	)
 }
 
@@ -757,16 +750,47 @@ func mergeAppliedTaints(existingTaints, incomingTaints []config.Taint) []config.
 	return mergedTaints
 }
 
-func parseAppliedLabelsAnnotation(value string) ([]config.AppliedLabel, error) {
+func ParseAppliedLabelsAnnotation(value string) ([]config.AppliedLabel, error) {
+	if value == "" {
+		return nil, nil
+	}
+
 	var labels []config.AppliedLabel
 	if err := json.Unmarshal([]byte(value), &labels); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("decode applied labels: %w", err)
 	}
 
 	return labels, nil
 }
 
-func mergeAppliedLabels(existingLabels, incomingLabels []config.AppliedLabel) []config.AppliedLabel {
+func (c *FaultQuarantineClient) mergeAppliedLabelsAnnotation(node *v1.Node,
+	incomingValue string) ([]config.AppliedLabel, error) {
+	const key = common.QuarantineHealthEventAppliedLabelsAnnotationKey
+
+	existingLabels, err := ParseAppliedLabelsAnnotation(node.Annotations[key])
+	if err != nil || annotationutil.IsEmptyValue(incomingValue) {
+		return existingLabels, err
+	}
+
+	incomingLabels, err := ParseAppliedLabelsAnnotation(incomingValue)
+	if err != nil {
+		return nil, err
+	}
+
+	merged := c.mergeAppliedLabels(node, existingLabels, incomingLabels)
+
+	raw, err := json.Marshal(merged)
+	if err != nil {
+		return nil, fmt.Errorf("encode applied labels: %w", err)
+	}
+
+	node.Annotations[key] = string(raw)
+
+	return merged, nil
+}
+
+func (c *FaultQuarantineClient) mergeAppliedLabels(node *v1.Node,
+	existingLabels, incomingLabels []config.AppliedLabel) []config.AppliedLabel {
 	mergedByKey := make(map[string]config.AppliedLabel, len(existingLabels)+len(incomingLabels))
 	for _, label := range existingLabels {
 		mergedByKey[label.Key] = label
@@ -779,22 +803,24 @@ func mergeAppliedLabels(existingLabels, incomingLabels []config.AppliedLabel) []
 			continue
 		}
 
+		if ok {
+			incoming.Original = existing.Original
+			incoming.Introduced = existing.Introduced
+		} else if c.TracksRuleLabels(node) {
+			// Read the baseline from this patch attempt, never from a previous retry.
+			if value, present := node.Labels[incoming.Key]; present {
+				incoming.Original = &value
+			} else {
+				incoming.Introduced = true
+			}
+		}
+
 		mergedByKey[incoming.Key] = incoming
 	}
 
-	keys := make([]string, 0, len(mergedByKey))
-	for key := range mergedByKey {
-		keys = append(keys, key)
-	}
-
-	sort.Strings(keys)
-
-	mergedLabels := make([]config.AppliedLabel, 0, len(keys))
-	for _, key := range keys {
-		mergedLabels = append(mergedLabels, mergedByKey[key])
-	}
-
-	return mergedLabels
+	return slices.SortedFunc(maps.Values(mergedByKey), func(a, b config.AppliedLabel) int {
+		return strings.Compare(a.Key, b.Key)
+	})
 }
 
 // ParseHealthEventsAnnotation parses the value of the quarantineHealthEvent annotation. It also accepts the old

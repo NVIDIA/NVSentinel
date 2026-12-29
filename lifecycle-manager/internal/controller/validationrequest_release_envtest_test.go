@@ -374,21 +374,31 @@ var _ = Describe("Validation release readiness check", func() {
 			Expect(k8sClient.Update(ctx, &n)).To(Succeed())
 		}
 		n.Annotations[quarantineRecord] = releaseQuarantineEvent
+		n.Labels["fault"] = "held"
+		snapshot := annotationutil.RuleLabels{"fault": {Value: "held", Revision: 1}}
+		Expect(snapshot.Store(n.Annotations)).To(Succeed())
 		updateNode("older")
 		Expect(updateObjectStatusForAllTestGroups(ctx, &vr, testSuccessCondType)).To(Succeed())
 		Expect(f.reconcile().Status.Phase).To(Equal(v1alpha1.PhaseSucceeded))
 		expectGateRetained(name)
 		n = getNode(ctx, name)
 		Expect(n.Annotations[annotationutil.ValidationSessionKey]).NotTo(ContainSubstring("older"))
+		Expect(n.Annotations).To(HaveKey(annotationutil.ValidationLabelsKey))
+		Expect(n.Labels).To(HaveKeyWithValue("fault", "held"))
 		delete(n.Annotations, quarantineRecord)
 		updateNode("newer")
 		Expect(f.reconciler.nodeToValidationRequest(ctx, &n)).To(ContainElement(f.request))
 		Expect(f.reconcile().Status.Phase).To(Equal(v1alpha1.PhaseSucceeded))
 		if !withFailures {
 			expectGateReleased(name)
+			n = getNode(ctx, name)
+			Expect(n.Annotations).NotTo(HaveKey(annotationutil.ValidationLabelsKey))
+			Expect(n.Labels).NotTo(HaveKey("fault"))
 			return
 		}
 		n = getNode(ctx, name)
+		Expect(n.Annotations).To(HaveKey(annotationutil.ValidationLabelsKey))
+		Expect(n.Labels).To(HaveKeyWithValue("fault", "held"))
 		Expect(n.Annotations[annotationutil.ValidationSessionKey]).To(ContainSubstring("newer"))
 		Expect(n.Annotations[annotationutil.ValidationSessionKey]).NotTo(ContainSubstring(vr.Name))
 		expectGateRetained(name)

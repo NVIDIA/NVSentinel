@@ -116,6 +116,7 @@ func nodeRuleExpressions(cfg config.TomlConfig) []string {
 func (k *Keys) addOperational(cfg config.TomlConfig, operational Operational) {
 	// Manual cleanup still cancels pending handoffs after validation is disabled.
 	k.inner.AddAnnotation(annotation.HandoffKey)
+	k.inner.AddAnnotation(annotation.ValidationLabelsKey)
 
 	for _, key := range common.QuarantineAnnotationKeys {
 		k.inner.AddAnnotation(key)
