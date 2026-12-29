@@ -444,7 +444,8 @@ Use one monitor for XIDs in a cluster. The umbrella chart enforces it: `helm tem
 Before switching, check the [known limitations](../nvhv-health-monitor.md#known-limitations). NVHV is not supported on Kata nodes, and checks no XID on the GPUs that it does not know, such as L40. On a cluster with such nodes, keep `SysLogsXIDError`, and leave XID detection off.
 
 1. Wait for the active `SysLogsXIDError` faults to clear. If a fault persists, repair the node and verify its health before you continue.
-2. Switch in one Helm upgrade:
+2. If the NVHV Health Monitor ran on these nodes before and is now off, first turn it on with `xid.enabled: false` and wait for one poll. Otherwise, it reads XIDs from the end of its old window and can publish again the XIDs that the syslog health monitor already reported.
+3. Switch in one Helm upgrade:
 
    ```yaml
    nvhv-health-monitor:
@@ -459,10 +460,10 @@ Before switching, check the [known limitations](../nvhv-health-monitor.md#known-
      cancellations: []  # the default rule is for SysLogsXIDError
    ```
 
-   **Note:** The NVHV Health Monitor reads XIDs from the end of its saved XID window, or from its start time when it has none, so it does not replay the XIDs that the syslog health monitor already reported. While the upgrade rolls out, both monitors can read XIDs on a node for a short time, so an XID logged then can be reported by both. `enabledChecks` replaces all the checks of the syslog health monitor, so keep every other check that you enabled, such as `SysLogsNICDriverError` or `SysLogsGPUStopChannelTimeout`. Remove every `cancellations` rule for `SysLogsXIDError`: the syslog health monitor does not start when a rule names a check that is not in `enabledChecks`, and the default has one for XID 162 and 163. Wait for `kubectl rollout status daemonset/syslog-health-monitor-regular -n nvsentinel` and `kubectl rollout status daemonset/nvhv-health-monitor -n nvsentinel` to complete.
-3. Verify on a node: an XID gives one `NVHVXIDError` event and no new `SysLogsXIDError` event, and the other checks of the syslog health monitor still publish.
-4. [Check for late faults](#check-for-late-faults) from `agent: syslog-health-monitor` and `checkName: SysLogsXIDError` before you remove their conditions in step 5.
-5. Remove the retired `SysLogsXIDError` node conditions from `Node.status.conditions` in a follow-up Helm upgrade with `nodeConditionCleanup`:
+   **Note:** The NVHV Health Monitor reads XIDs from the end of its saved XID window, or from its start time when it has none, so it does not replay the XIDs that the syslog health monitor already reported. While the upgrade rolls out, both monitors can read XIDs on a node for a short time, so an XID logged then can be reported by both, or by neither if one monitor stops before the other starts. Switch in a quiet period. `enabledChecks` replaces all the checks of the syslog health monitor, so keep every other check that you enabled, such as `SysLogsNICDriverError` or `SysLogsGPUStopChannelTimeout`. Remove every `cancellations` rule for `SysLogsXIDError`: the syslog health monitor does not start when a rule names a check that is not in `enabledChecks`, and the default has one for XID 162 and 163. Wait for `kubectl rollout status daemonset/syslog-health-monitor-regular -n nvsentinel` and `kubectl rollout status daemonset/nvhv-health-monitor -n nvsentinel` to complete.
+4. Verify on a node: an XID gives one `NVHVXIDError` event and no new `SysLogsXIDError` event, and the other checks of the syslog health monitor still publish.
+5. [Check for late faults](#check-for-late-faults) from `agent: syslog-health-monitor` and `checkName: SysLogsXIDError` before you remove their conditions in step 6.
+6. Remove the retired `SysLogsXIDError` node conditions from `Node.status.conditions` in a follow-up Helm upgrade with `nodeConditionCleanup`:
 
    ```yaml
    nodeConditionCleanup:
@@ -502,7 +503,7 @@ Before switching, check the [known limitations](../nvhv-health-monitor.md#known-
         -p '[{"op":"remove","path":"/spec/template/spec/nodeSelector/nvsentinel-paused"}]'
       ```
 
-3. In one Helm upgrade, set `nvhv-health-monitor.xid.enabled: false`, add `SysLogsXIDError` back to `syslog-health-monitor.enabledChecks`, together with the checks that stayed, and remove the `cancellations: []` override, so that the default rule for `SysLogsXIDError` applies again. Wait for both rollouts. The NVHV Health Monitor keeps moving its XID window with XID detection off, so a later switch publishes no old XID.
+3. In one Helm upgrade, set `nvhv-health-monitor.xid.enabled: false`, add `SysLogsXIDError` back to `syslog-health-monitor.enabledChecks`, together with the checks that stayed, and remove the `cancellations: []` override, so that the default rule for `SysLogsXIDError` applies again. Wait for both rollouts. The NVHV Health Monitor keeps moving its XID window with XID detection off, so a later switch publishes no old XID. An XID logged during the rollout can be missed, so roll back in a quiet period.
 
    ```yaml
    nvhv-health-monitor:

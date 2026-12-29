@@ -82,6 +82,15 @@ tests:
       - hasDocuments:
           count: 0
 
+  - it: fails when SysLogsXIDError has spaces around it, which the monitor trims
+    set:
+      global.nvhvHealthMonitor.enabled: true
+      nvhv-health-monitor.xid.enabled: true
+      syslog-health-monitor.enabledChecks: [SysLogsSXIDError, " SysLogsXIDError "]
+    asserts:
+      - failedTemplate:
+          errorPattern: SysLogsXIDError in enabledChecks while nvhv-health-monitor has xid.enabled true
+
   - it: allows an empty enabledChecks list
     set:
       global.nvhvHealthMonitor.enabled: true

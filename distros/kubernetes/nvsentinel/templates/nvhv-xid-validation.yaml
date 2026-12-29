@@ -31,7 +31,8 @@
 {{- $checks := $shm.enabledChecks }}
 {{- $shmXID := true }}
 {{- if kindIs "slice" $checks }}
-{{- $shmXID = has "SysLogsXIDError" $checks }}
+{{- /* The monitor gets the list joined with commas, and trims each name. */}}
+{{- $shmXID = has "SysLogsXIDError" (splitList "," (join "," $checks | nospace)) }}
 {{- end }}
 {{- if $shmXID }}
 {{- fail "syslog-health-monitor has SysLogsXIDError in enabledChecks while nvhv-health-monitor has xid.enabled true. Both would report every XID under separate check names, which causes duplicate node conditions and can start remediation twice. Remove SysLogsXIDError from syslog-health-monitor.enabledChecks, set nvhv-health-monitor.xid.enabled to false, or disable one monitor." }}
