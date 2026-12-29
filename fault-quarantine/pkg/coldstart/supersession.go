@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nvidia/nvsentinel/commons/pkg/annotation"
 	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
@@ -209,6 +210,95 @@ func newShadow(event *protos.HealthEvent) shadow {
 }
 
 type recoveryEffectsContextKey struct{}
+
+type recoveryPositionKey struct{}
+
+type recoverySource struct {
+	store    datastore.HealthEventStore
+	position eventPosition
+	identity eventIdentity
+}
+
+// WithRecoveryPosition gives live and replayed recoveries the same database
+// ordering without applying cold-start filtering to live events.
+func WithRecoveryPosition(ctx context.Context, store datastore.HealthEventStore, event *protos.HealthEvent,
+	at time.Time, id string) context.Context {
+	if !event.GetIsHealthy() || store == nil || at.IsZero() || id == "" {
+		return ctx
+	}
+
+	return context.WithValue(ctx, recoveryPositionKey{}, recoverySource{store, eventPosition{at, id}, identityFor(event)})
+}
+
+func (i eventIdentity) position(id string, at time.Time) annotation.RecoveryPosition {
+	return annotation.RecoveryPosition{
+		ID: id, CreatedAt: at, Agent: i.agent, ComponentClass: i.componentClass,
+		CheckName: i.checkName, NodeName: i.nodeName, Version: i.version,
+	}
+}
+
+// RecoveryPosition returns the watcher or replay position for this event only.
+func RecoveryPosition(ctx context.Context, id string) *annotation.RecoveryPosition {
+	src, ok := ctx.Value(recoveryPositionKey{}).(recoverySource)
+	if !ok || src.position.id != id {
+		return nil
+	}
+
+	position := src.identity.position(id, src.position.createdAt)
+
+	return &position
+}
+
+// RecoveryAfter uses the position stored with the handoff. Only older entries
+// without a position need to look up the previous event in the database.
+func RecoveryAfter(ctx context.Context, id, previous string, saved *annotation.RecoveryPosition) (bool, error) {
+	src, ok := ctx.Value(recoveryPositionKey{}).(recoverySource)
+	if !ok || src.position.id != id {
+		return false, fmt.Errorf("no database position for recovery %q", id)
+	}
+
+	if saved == nil {
+		return src.afterStored(ctx, previous)
+	}
+
+	if saved.CreatedAt.IsZero() || *saved != src.identity.position(previous, saved.CreatedAt) {
+		return false, fmt.Errorf("cannot verify previous recovery %q", previous)
+	}
+
+	return eventAfter(src.position, saved.CreatedAt, previous), nil
+}
+
+func (src recoverySource) afterStored(ctx context.Context, previous string) (bool, error) {
+	var at time.Time
+
+	read := func(batch []datastore.HealthEventWithStatus) error {
+		for _, record := range batch {
+			event, err := parseStoredRecord(record)
+			if err != nil {
+				return err
+			}
+
+			if event.HealthEvent.GetIsHealthy() && identityFor(event.HealthEvent) == src.identity {
+				at = record.CreatedAt
+			}
+		}
+
+		return nil
+	}
+
+	filter := query.New().Build(query.Eq("_id", previous))
+
+	err := src.store.FindHealthEventsByQueryBatched(ctx, filter, batchSize, read)
+	if err != nil {
+		return false, fmt.Errorf("look up previous recovery %q: %w", previous, err)
+	}
+
+	if at.IsZero() {
+		return false, fmt.Errorf("cannot verify previous recovery %q", previous)
+	}
+
+	return eventAfter(src.position, at, previous), nil
+}
 
 func withRecoveryEffects(ctx context.Context, coverage *eventCoverage) context.Context {
 	if coverage == nil {

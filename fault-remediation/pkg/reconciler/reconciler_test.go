@@ -286,7 +286,7 @@ func (m *MockNodeAnnotationManager) GetRemediationState(ctx context.Context, nod
 }
 
 func (m *MockNodeAnnotationManager) PrepareRemediationAttempt(ctx context.Context,
-	nodeName string) (*annotation.RemediationStateAnnotation, error) {
+	nodeName string, _ time.Time) (*annotation.RemediationStateAnnotation, error) {
 	state, _, err := m.GetRemediationState(ctx, nodeName)
 	return state, err
 }
@@ -3595,6 +3595,29 @@ func TestDeletedNodeRemediationEventMarkedTerminal(t *testing.T) {
 	assert.True(t, updated, "expected faultRemediated=false to be written")
 	_, markProcessedCount, _, _ := mockWatcher.GetCallCounts()
 	assert.Equal(t, 1, markProcessedCount, "expected resume token to be marked processed")
+}
+
+func TestMaxAttempts_NewQuarantineRetriesFailedPreparation(t *testing.T) {
+	start := time.Now()
+	store := &MockHealthEventStore{}
+	stored := store.trackQuarantine(start)
+	client := &MockK8sClient{configOverride: &config.TomlConfig{MaxRemediationAttempts: 1}}
+	r := FaultRemediationReconciler{
+		Config:            ReconcilerConfig{RemediationClient: client},
+		annotationManager: &MockNodeAnnotationManager{getRemediationStateErr: context.DeadlineExceeded},
+	}
+	event := &events.HealthEventDoc{HealthEvent: &protos.HealthEvent{NodeName: "node"},
+		HealthEventStatus: &protos.HealthEventStatus{NodeQuarantined: string(datastore.Quarantined)}, CreatedAt: start}
+	_, _, err, stop := r.groupConfigOrSkip(t.Context(), &ladderEvent{doc: event, store: store})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.True(t, stop, "do not charge an attempt against the old session")
+	require.Nil(t, stored.HealthEventStatus.RemediationDecision)
+
+	// A delayed event must not prepare the newer quarantine.
+	event.CreatedAt = start.Add(-time.Minute)
+	state, err := r.prepareNewQuarantine(t.Context(), store, event)
+	require.NoError(t, err)
+	require.Nil(t, state)
 }
 
 func TestDeletedNodeCancellationEventMarkedTerminal(t *testing.T) {

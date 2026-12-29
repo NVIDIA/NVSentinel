@@ -26,6 +26,7 @@ import (
 
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/platform-connectors/pkg/connectors"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/pipeline"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/ringbuffer"
 	"github.com/nvidia/nvsentinel/platform-connectors/pkg/transformers/overrides"
@@ -290,4 +291,99 @@ func TestHealthEventOccurredV1_DatabaseMode_DoesNotInterpretTargetUID(t *testing
 	require.NoError(t, err)
 	require.Len(t, store.accepted, 1)
 	require.Equal(t, pb.ProcessingStrategy_STORE_ONLY, store.accepted[0].GetEvents()[0].GetProcessingStrategy())
+}
+
+func TestPublishNodeHealthV1_EmptyBatches_DoNotBlockNotices(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	q := ringbuffer.NewRingBuffer("notice-test", ctx)
+	q.EnableTargetUIDCompletion()
+	t.Cleanup(q.ShutDownHealthMetricQueue)
+	// Wrapped, because the release must not depend on the server seeing a *RingBuffer.
+	s := &PlatformConnectorServer{BeforeDedup: struct{ connectors.Connector }{q}}
+	s.Limits.Add(q, 5)
+
+	send := func(key string, fatal bool) error {
+		b := keyedBatch(key, "node-b")
+		b.Events[0].Metadata[model.MetadataTargetNodeUID] = "uid-b"
+		b.Events[0].IsFatal = fatal
+		_, err := s.PublishNodeHealthV1(ctx, b)
+
+		return err
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- send("fatal", true) }()
+
+	require.Eventually(t, func() bool { return q.CurrentLength() == 1 }, time.Second, time.Millisecond)
+	active, quit := q.Dequeue()
+	require.False(t, quit)
+
+	// The held fatal write leaves four slots, so a fifth notice only gets through
+	// if none of them keeps one.
+	for _, key := range []string{"a", "b", "c", "d", "e"} {
+		require.NoError(t, send(key, false))
+		require.Zero(t, q.CurrentLength())
+	}
+
+	q.Complete(active, nil)
+	require.NoError(t, <-done)
+}
+
+func TestPublishNodeHealthV1_EmptyBatch_ReleasesOnlyStoreSlot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	store := ringbuffer.NewRingBuffer("empty-store", ctx)
+	store.EnableTargetUIDCompletion()
+	conditions := ringbuffer.NewRingBuffer("empty-conditions", ctx)
+	t.Cleanup(store.ShutDownHealthMetricQueue)
+	t.Cleanup(conditions.ShutDownHealthMetricQueue)
+
+	s := &PlatformConnectorServer{BeforeDedup: store, Connector: conditions}
+	s.Limits.Add(store, 1)
+	s.Limits.Add(conditions, 1)
+
+	notice := keyedBatch("notice", "node-b")
+	notice.Events[0].Metadata[model.MetadataTargetNodeUID] = "uid-b"
+	_, err := s.PublishNodeHealthV1(ctx, notice)
+	require.NoError(t, err)
+	require.Zero(t, store.CurrentLength())
+	require.Equal(t, 1, conditions.CurrentLength())
+
+	// Store slot was released, but conditions slot is still held until drained.
+	short, stop := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer stop()
+	_, err = s.Limits.Reserve(short)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	condItem, quit := conditions.Dequeue()
+	require.False(t, quit)
+	require.Len(t, condItem.Events.Events, 1)
+	require.Equal(t, "uid-b", condItem.Events.Events[0].Metadata[model.MetadataTargetNodeUID])
+	conditions.Complete(condItem, nil)
+
+	// A healthy clear still enqueues to store and waits for write confirmation.
+	clearBatch := keyedBatch("clear", "node-b")
+	clearBatch.Events[0].Metadata[model.MetadataTargetNodeUID] = "uid-b"
+	clearBatch.Events[0].IsHealthy = true
+	clearDone := make(chan error, 1)
+	go func() {
+		_, callErr := s.PublishNodeHealthV1(ctx, clearBatch)
+		clearDone <- callErr
+	}()
+
+	require.Eventually(t, func() bool { return store.CurrentLength() == 1 }, time.Second, time.Millisecond)
+	storeItem, quit := store.Dequeue()
+	require.False(t, quit)
+	require.Len(t, storeItem.Events.Events, 1)
+	require.True(t, storeItem.Events.Events[0].IsHealthy)
+	store.Complete(storeItem, nil)
+
+	condItem, quit = conditions.Dequeue()
+	require.False(t, quit)
+	conditions.Complete(condItem, nil)
+
+	require.NoError(t, <-clearDone)
 }
