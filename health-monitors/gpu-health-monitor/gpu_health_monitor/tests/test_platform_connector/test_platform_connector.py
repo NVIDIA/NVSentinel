@@ -3349,6 +3349,41 @@ class TestPlatformConnectors(unittest.TestCase):
             assert restarted._connectivity_failing_since is None
             assert restarted._consecutive_connectivity_failures == 0
 
+    def test_restored_streak_ends_when_the_next_failure_is_past_the_gap(self):
+        """Restored just inside the gap limit, but the next failure comes after it: that failure is the first."""
+        gap = platform_connector.DCGM_CONNECTIVITY_WINDOW_MAX_GAP_SECONDS
+        config = {"connectivity_failure_threshold": 3, "connectivity_failure_window_seconds": 45}
+        with self._running_connector(**config) as (servicer, first):
+            first.dcgm_connectivity_failed()
+            first.dcgm_connectivity_failed()
+            self._age_window(first, gap - 10)
+
+            restarted = self._restart(first, **config)
+            assert restarted._consecutive_connectivity_failures == 2
+            restarted._connectivity_last_failure -= 21
+            restarted.dcgm_connectivity_failed()
+            assert restarted._consecutive_connectivity_failures == 1
+            window = self._dcgm_state(restarted)["GpuDcgmConnectivityFailure"]["connectivity_window"]
+            assert window["failures"] == 1
+            restarted.dcgm_connectivity_failed()
+            assert servicer.health_events is None
+
+            restarted.dcgm_connectivity_failed()
+            assert servicer.health_events[0].errorCode == ["DCGM_CONNECTIVITY_ERROR"]
+
+    def test_failures_far_apart_in_one_process_still_add_up(self):
+        """The gap limit is for time without a monitor; a poll interval above it must not end the streak."""
+        gap = platform_connector.DCGM_CONNECTIVITY_WINDOW_MAX_GAP_SECONDS
+        config = {"connectivity_failure_threshold": 3, "connectivity_failure_window_seconds": 3 * (gap + 300)}
+        with self._running_connector(**config) as (servicer, processor):
+            for _ in range(2):
+                processor.dcgm_connectivity_failed()
+                assert servicer.health_events is None
+                processor._connectivity_last_failure -= gap + 300
+
+            processor.dcgm_connectivity_failed()
+            assert servicer.health_events[0].errorCode == ["DCGM_CONNECTIVITY_ERROR"]
+
     def test_counted_failure_is_written_inside_the_persist_interval(self):
         """The throttle is for the watchdog's retries; a new failure must reach the file before cleanup."""
         with self._running_connector(connectivity_failure_threshold=3, connectivity_failure_window_seconds=45) as (

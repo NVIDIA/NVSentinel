@@ -253,6 +253,9 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
         self._connectivity_failing_since: float | None = None
         self._connectivity_last_failure: float | None = None
         self._connectivity_window_persisted_at: float | None = None
+        # The part of the streak that a previous process counted, until this
+        # process observes its first failure.
+        self._restored_connectivity_failures = 0
         metrics.dcgm_connectivity_consecutive_observations.labels(result="failure").set(0)
         metrics.dcgm_connectivity_consecutive_observations.labels(result="success").set(0)
         # Persisted strategies are keyed by check because embedded probe hangs
@@ -555,6 +558,11 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
         ):
             self._connectivity_failing_since = failed_at
             self._connectivity_window_persisted_at = None
+            # Nobody watched DCGM while the process was down, so a restored count does
+            # not carry over the gap. Failures of one process are consecutive however
+            # far apart they are, for example with a long poll interval.
+            self._consecutive_connectivity_failures -= self._restored_connectivity_failures
+        self._restored_connectivity_failures = 0
         self._connectivity_last_failure = now
 
         # The watchdog retries every second during a hang; the record only needs
@@ -595,6 +603,7 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
         failures = window.get("failures")
         if isinstance(failures, int) and not isinstance(failures, bool) and failures > 0:
             self._consecutive_connectivity_failures = failures
+            self._restored_connectivity_failures = failures
         metrics.dcgm_connectivity_consecutive_observations.labels(result="failure").set(
             self._consecutive_connectivity_failures
         )
@@ -608,6 +617,7 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
         self._connectivity_failing_since = None
         self._connectivity_last_failure = None
         self._connectivity_window_persisted_at = None
+        self._restored_connectivity_failures = 0
         record = self._dcgm_state_records.get(DCGM_CONNECTIVITY_CHECK_NAME)
         if record is None or "connectivity_window" not in record:
             return
