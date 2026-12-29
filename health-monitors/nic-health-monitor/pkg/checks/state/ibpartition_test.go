@@ -164,16 +164,29 @@ func (f *partitionFixture) portFile(path, name string) (string, bool) {
 func (f *partitionFixture) check(t *testing.T) *InfiniBandPartitionCheck {
 	t.Helper()
 
-	reader := f.reader()
-	topo := make(map[string][]string, len(f.ports))
-
+	compute := make([]string, 0, len(f.ports))
 	for dev := range f.ports {
+		compute = append(compute, dev)
+	}
+
+	return f.checkWith(t, &config.Config{}, compute)
+}
+
+// checkWith builds the check with GPU metadata that places only the compute
+// devices next to a GPU (PIX); every other device is classified from its NUMA
+// node alone.
+func (f *partitionFixture) checkWith(t *testing.T, cfg *config.Config, compute []string) *InfiniBandPartitionCheck {
+	t.Helper()
+
+	reader := f.reader()
+	topo := make(map[string][]string, len(compute))
+
+	for _, dev := range compute {
 		topo[dev] = []string{"PIX"}
 	}
 
 	classifier := buildClassifier(t, reader, []string{"0000:0f:00.0"}, topo)
-	c := NewInfiniBandPartitionCheck("node1", reader, &config.Config{}, classifier,
-		pb.ProcessingStrategy_EXECUTE_REMEDIATION)
+	c := NewInfiniBandPartitionCheck("node1", reader, cfg, classifier, pb.ProcessingStrategy_EXECUTE_REMEDIATION)
 	c.now = func() time.Time { return f.now }
 
 	return c
@@ -423,6 +436,60 @@ func TestPartitionCheck_ShrunkPeerGroupHoldsFinding(t *testing.T) {
 	f.setState("mlx5_0", "ACTIVE")
 	f.setState("mlx5_1", "ACTIVE")
 	assert.Empty(t, f.read(t, c), "still missing: the finding was held, not re-reported")
+}
+
+// A device pinned by the inclusion override is in scope whatever its role,
+// but with GPU metadata loaded its role keeps it out of the compute rails'
+// peer group.
+func TestPartitionCheck_PinnedDeviceOfAnotherRoleIsNotARailPeer(t *testing.T) {
+	f := newRailFixture(4)
+	f.ports["mlx5_3"].pkeys = []string{"0x7fff"}
+
+	c := f.checkWith(t, &config.Config{NicInclusionRegexOverride: "mlx5_.*"}, []string{"mlx5_0", "mlx5_1", "mlx5_2"})
+
+	for range 3 {
+		assert.Empty(t, f.read(t, c))
+	}
+}
+
+func TestPartitionCheck_LostMajorityDoesNotRecover(t *testing.T) {
+	f := newRailFixture(4)
+	f.ports["mlx5_3"].pkeys = []string{"0x7fff"}
+
+	c := f.check(t)
+	f.read(t, c)
+	requirePartitionEvent(t, f.read(t, c), "mlx5_3", false)
+
+	// A holder leaves the partition: 2 of 4 is no longer a majority, but
+	// mlx5_3 is still not a member, so its finding stays.
+	f.ports["mlx5_0"].pkeys = []string{"0x7fff"}
+	assert.Empty(t, f.read(t, c))
+	assert.Empty(t, f.read(t, c))
+
+	f.ports["mlx5_0"].pkeys = []string{"0x9100", "0x7fff"}
+	assert.Empty(t, f.read(t, c), "majority back, same finding")
+
+	f.ports["mlx5_3"].pkeys = []string{"0x9100", "0x7fff"}
+	requirePartitionEvent(t, f.read(t, c), "mlx5_3", true)
+}
+
+func TestPartitionCheck_CarriedPartitionTracksMembership(t *testing.T) {
+	f := newRailFixture(4)
+	f.ports["mlx5_3"].pkeys = []string{"0x7fff"}
+
+	c := f.check(t)
+	f.read(t, c)
+	requirePartitionEvent(t, f.read(t, c), "mlx5_3", false)
+
+	// Without a majority, the reported partition is carried. When the port
+	// becomes a limited member, that is a changed finding, reported once
+	// confirmed with the peer counts it was first reported with.
+	f.ports["mlx5_0"].pkeys = []string{"0x7fff"}
+	f.ports["mlx5_3"].pkeys = []string{"0x1100", "0x7fff"}
+	assert.Empty(t, f.read(t, c))
+
+	evt := requirePartitionEvent(t, f.read(t, c), "mlx5_3", false)
+	assert.Contains(t, evt.Message, "0x1100 (limited member only; full member on 3 of the 4 ports")
 }
 
 func TestPartitionCheck_DiscardedReadDoesNotAdvance(t *testing.T) {

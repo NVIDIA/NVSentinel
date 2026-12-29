@@ -82,8 +82,11 @@ type partitionPort struct {
 // membership: same role, same link rate, same subnet manager. Rate and SM
 // LID keep apart a port the classifier puts in the compute role but that
 // belongs to another fabric or another speed class, whose P_Key table
-// legitimately differs.
+// legitimately differs. Role keeps a device pinned by the inclusion override
+// apart from the compute rails when the classifier has GPU metadata and
+// places it in another role.
 type peerKey struct {
+	role  topology.Role
 	rate  string
 	smLID string
 }
@@ -300,8 +303,9 @@ func (c *InfiniBandPartitionCheck) collectPorts() ([]partitionPort, bool, error)
 }
 
 // inScope reports whether a device's ports are compared. A device pinned by
-// the inclusion override is in scope whatever its role, since the classifier
-// has no GPU metadata to place it in that mode.
+// the inclusion override is in scope whatever its role, since without GPU
+// metadata the classifier cannot place it; its role is still part of its
+// peer key.
 func (c *InfiniBandPartitionCheck) inScope(dev *discovery.IBDevice) bool {
 	if !checks.EligibleDevice(dev, c.classifier) {
 		return false
@@ -328,6 +332,7 @@ func (c *InfiniBandPartitionCheck) readDevicePorts(dev *discovery.IBDevice) ([]p
 			return nil, false
 		}
 
+		pp.peer.role = c.classifier.RoleOf(dev.Name)
 		out = append(out, pp)
 	}
 
@@ -393,16 +398,16 @@ func (c *InfiniBandPartitionCheck) readPkeyTable(dir string) (pkeyTable, error) 
 }
 
 // evaluatePartitions groups the ports by peer key and returns, per port, the
-// partitions the port is missing. evaluated holds every port that was
-// compared, including those with no finding.
-func evaluatePartitions(ports []partitionPort) (map[portID]partitionFinding, map[portID]bool) {
+// partitions the port is missing. evaluated holds the P_Key table of every
+// port that was compared, including those with no finding.
+func evaluatePartitions(ports []partitionPort) (map[portID]partitionFinding, map[portID]pkeyTable) {
 	groups := make(map[peerKey][]partitionPort)
 	for _, p := range ports {
 		groups[p.peer] = append(groups[p.peer], p)
 	}
 
 	findings := make(map[portID]partitionFinding)
-	evaluated := make(map[portID]bool)
+	evaluated := make(map[portID]pkeyTable)
 
 	for _, group := range groups {
 		if len(group) < partitionMinPeers {
@@ -412,7 +417,7 @@ func evaluatePartitions(ports []partitionPort) (map[portID]partitionFinding, map
 		majority := majorityPartitions(group)
 
 		for _, p := range group {
-			evaluated[p.id] = true
+			evaluated[p.id] = p.pkeys
 
 			if f := findMissing(p, majority, len(group)); len(f) > 0 {
 				findings[p.id] = f
@@ -467,9 +472,14 @@ func findMissing(p partitionPort, majority map[uint16]int, peers int) partitionF
 // transition compares this read's findings with what was reported and
 // returns the events plus the candidate state.
 //
+//   - a reported partition stays in the port's finding until the port holds
+//     it as a full member, even when it is no longer a majority partition
+//     (a holder left it): losing the majority is not evidence that the port
+//     was fixed.
 //   - finding unchanged from the reported one (or none, and none reported):
 //     silent.
-//   - no finding, one reported: recovery.
+//   - no finding, one reported: recovery, since the port is now a full member
+//     of every partition it was reported for.
 //   - new or changed finding: reported once the same finding has been read
 //     partitionConfirmReads times in a row.
 //   - port not compared this read (no longer ACTIVE, its peer group fell
@@ -477,7 +487,7 @@ func findMissing(p partitionPort, majority map[uint16]int, peers int) partitionF
 //     since absence is not evidence that membership was fixed; its candidate
 //     is dropped.
 func (c *InfiniBandPartitionCheck) transition(
-	findings map[portID]partitionFinding, evaluated map[portID]bool,
+	findings map[portID]partitionFinding, evaluated map[portID]pkeyTable,
 ) ([]*pb.HealthEvent, map[portID]partitionFinding, map[portID]partitionCandidate) {
 	var events []*pb.HealthEvent
 
@@ -485,13 +495,14 @@ func (c *InfiniBandPartitionCheck) transition(
 	candidates := make(map[portID]partitionCandidate)
 
 	for key, f := range c.reported {
-		if !evaluated[key] {
+		if _, compared := evaluated[key]; !compared {
 			reported[key] = f
 		}
 	}
 
-	for key := range evaluated {
-		if evt := c.transitionPort(key, findings[key], reported, candidates); evt != nil {
+	for key, pkeys := range evaluated {
+		finding := carryReported(c.reported[key], findings[key], pkeys)
+		if evt := c.transitionPort(key, finding, reported, candidates); evt != nil {
 			events = append(events, evt)
 		}
 	}
@@ -535,6 +546,39 @@ func (c *InfiniBandPartitionCheck) transitionPort(
 	reported[key] = finding
 
 	return c.missingEvent(key, finding)
+}
+
+// carryReported adds to the current finding every partition of the reported
+// finding that the port still does not hold as a full member. A carried entry
+// keeps the peer counts it was reported with and takes the port's current
+// membership (absent or limited).
+func carryReported(reported, current partitionFinding, pkeys pkeyTable) partitionFinding {
+	out := append(partitionFinding(nil), current...)
+
+	for _, m := range reported {
+		full, held := pkeys[m.partition]
+		if full || current.has(m.partition) {
+			continue
+		}
+
+		m.limited = held
+		out = append(out, m)
+	}
+
+	sort.Slice(out, func(i, j int) bool { return out[i].partition < out[j].partition })
+
+	return out
+}
+
+// has reports whether the finding lists the partition.
+func (f partitionFinding) has(partition uint16) bool {
+	for _, m := range f {
+		if m.partition == partition {
+			return true
+		}
+	}
+
+	return false
 }
 
 // missingEvent builds the non-fatal event for a port missing partitions.
