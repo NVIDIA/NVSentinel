@@ -54,8 +54,22 @@ func NewNodeInformer(k8sClient kubernetes.Interface) (*NodeInformer, error) {
 			node := obj.(*v1.Node)
 			ni.handleNodeAdd(node)
 		},
+		UpdateFunc: func(oldObj, newObj any) {
+			oldNode, oldOK := oldObj.(*v1.Node)
+			newNode, newOK := newObj.(*v1.Node)
+
+			if oldOK && newOK {
+				ni.handleNodeUpdate(oldNode, newNode)
+			}
+		},
 		DeleteFunc: func(obj any) {
-			node := obj.(*v1.Node)
+			node, ok := nodeFromDeleteEvent(obj)
+			if !ok {
+				slog.Error("AWS node informer: unexpected delete object", "type", fmt.Sprintf("%T", obj))
+
+				return
+			}
+
 			ni.handleNodeDelete(node)
 		},
 	})
@@ -133,6 +147,16 @@ func (ni *NodeInformer) handleNodeAdd(node *v1.Node) {
 		"instanceID", instanceID)
 }
 
+func (ni *NodeInformer) handleNodeUpdate(oldNode, newNode *v1.Node) {
+	replaced := oldNode.UID != newNode.UID
+	if !replaced && oldNode.Spec.ProviderID == newNode.Spec.ProviderID {
+		return
+	}
+
+	ni.handleNodeDelete(oldNode)
+	ni.handleNodeAdd(newNode)
+}
+
 func (ni *NodeInformer) handleNodeDelete(node *v1.Node) {
 	instanceID := extractInstanceID(node)
 	if instanceID == "" {
@@ -140,12 +164,24 @@ func (ni *NodeInformer) handleNodeDelete(node *v1.Node) {
 	}
 
 	ni.mu.Lock()
-	delete(ni.nodeNameToInstanceIDMap, instanceID)
+	if ni.nodeNameToInstanceIDMap[instanceID] == node.Name {
+		delete(ni.nodeNameToInstanceIDMap, instanceID)
+	}
 	ni.mu.Unlock()
 
 	slog.Info("Node removed from AWS instance map",
 		"node", node.Name,
 		"instanceID", instanceID)
+}
+
+func nodeFromDeleteEvent(obj any) (*v1.Node, bool) {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
+
+	node, ok := obj.(*v1.Node)
+
+	return node, ok && node != nil
 }
 
 func extractInstanceID(node *v1.Node) string {
