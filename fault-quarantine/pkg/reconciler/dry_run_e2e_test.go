@@ -60,22 +60,13 @@ func dryRunEvent(nodeName string, healthy bool) (string, *TestEvent) {
 		[]*protos.Entity{{EntityType: "GPU", EntityValue: "0"}}, model.StatusInProgress)}
 }
 
-func readCounterValue(c prometheus.Counter) (float64, error) {
-	m := &dto.Metric{}
-	if err := c.Write(m); err != nil {
-		return 0, err
-	}
-
-	return m.GetCounter().GetValue(), nil
-}
-
 func counterValue(t *testing.T, c prometheus.Counter) float64 {
 	t.Helper()
 
-	v, err := readCounterValue(c)
-	require.NoError(t, err)
+	m := &dto.Metric{}
+	require.NoError(t, c.Write(m))
 
-	return v
+	return m.GetCounter().GetValue()
 }
 
 func newDryRunTestNode(ctx context.Context, t *testing.T, prefix string) string {
@@ -140,8 +131,14 @@ func requireNodeNever(
 	}, window, statusCheckPollInterval, msg)
 
 	mu.Lock()
-	defer mu.Unlock()
-	require.NoError(t, getErr)
+	err := getErr
+	mu.Unlock()
+	require.NoError(t, err)
+
+	// Perform one final synchronous read in case require.Never returned while a poll was in flight.
+	node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.False(t, violated(node), msg)
 }
 
 func requireDryRunRecordKept(ctx context.Context, t *testing.T, nodeName string) {
@@ -251,7 +248,7 @@ func TestE2E_DryRunExternalCordonChangeKeepsQuarantineRecord(t *testing.T) {
 	defer cancel()
 
 	nodeName := newDryRunTestNode(ctx, t, "e2e-dryrun-external-")
-	_, watcher, getStatus, _ := setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{
+	r, watcher, getStatus, _ := setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{
 		TomlConfig: dryRunRules(true, false),
 		DryRun:     true,
 	})
@@ -266,32 +263,15 @@ func TestE2E_DryRunExternalCordonChangeKeepsQuarantineRecord(t *testing.T) {
 	before := counterValue(t, metrics.TotalNodesManuallyUncordoned.WithLabelValues(nodeName))
 
 	// Something other than fault-quarantine cordons and then uncordons the node.
-	var (
-		metricMu  sync.Mutex
-		metricErr error
-	)
-
 	for _, unschedulable := range []bool{true, false} {
 		patch := fmt.Sprintf(`{"spec":{"unschedulable":%t}}`, unschedulable)
 		_, err := e2eTestClient.CoreV1().Nodes().Patch(ctx, nodeName, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
 		require.NoError(t, err)
-		require.Never(t, func() bool {
-			v, err := readCounterValue(metrics.TotalNodesManuallyUncordoned.WithLabelValues(nodeName))
-			if err != nil {
-				metricMu.Lock()
-				metricErr = err
-				metricMu.Unlock()
-
-				return true
-			}
-
-			return v != before
-		}, time.Second, statusCheckPollInterval, "external cordon change in dry run must not increment manual uncordon metric")
+		require.Eventually(t, func() bool {
+			n, err := r.k8sClient.NodeInformer.GetNode(nodeName)
+			return err == nil && n.Spec.Unschedulable == unschedulable
+		}, statusCheckTimeout, statusCheckPollInterval, "informer cache should observe unschedulable=%t", unschedulable)
 	}
-
-	metricMu.Lock()
-	require.NoError(t, metricErr)
-	metricMu.Unlock()
 
 	requireDryRunRecordKept(ctx, t, nodeName)
 	assert.Equal(t, before, counterValue(t, metrics.TotalNodesManuallyUncordoned.WithLabelValues(nodeName)))
