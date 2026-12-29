@@ -592,6 +592,18 @@ NVSentinel does not resize an external MongoDB. The Job also skips the resize wh
 
 A completed Job is immutable. A change of `oplogSizeMB` (or of the replica-member list) creates a new Job. The Job skips one unreachable replica after 12 tries (~60s), so that a TTL update is not blocked. If the Job skips two or more members, the Job fails.
 
+### Connection log lines (Bitnami)
+
+With the default probe periods, the liveness and readiness probes open 45 connections to each member in a minute. mongod logs six lines for each connection, so the probes write most of the log of a member.
+
+The chart sets `mongodb.disableSystemLog: true`, and the Bitnami image writes it as `systemLog.quiet: true`. mongod then does not log `Connection accepted`, `Accepted TLS connection from peer`, `client metadata` and `Connection ended`, for the probes and for all other clients. It also does not log the `CMD:` line of a `collMod`, `drop`, `dropIndexes` or `validate` command, and the `Wrote oplog entry` line of a DDL command. Thus, a `collMod` leaves no line in the log unless it is a slow query.
+
+For each probe connection, mongod still logs `Ingress TLS handshake complete` and `Client connecting with server's own TLS certificate`. It also still logs the result of each authentication, slow queries, elections, and each collection and index that it creates or drops.
+
+To trace the connections of one client, set `mongodb.disableSystemLog: false`. The StatefulSet then rolls.
+
+The mongod parameter `enableDetailedConnectionHealthMetricLogLines=false` turns off `Ingress TLS handshake complete`. The chart does not set it, because mongod then also does not log `Successfully authenticated` and `Failed to authenticate`.
+
 ### HealthEvents TTL
 
 `collectionExpirySeconds` (default `2592000` / 30d). External MongoDB uses the same key. The init Job is `create-mongodb-database-<seconds>-<hash>` (`-l app.kubernetes.io/name=create-mongodb-database`).
