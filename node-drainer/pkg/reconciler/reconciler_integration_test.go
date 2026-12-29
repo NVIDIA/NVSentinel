@@ -1920,7 +1920,6 @@ func setupCustomDrain(t *testing.T, customDrainConfig config.CustomDrainConfig,
 		restConfig:        cfg,
 		dynamicClient:     dynamicClient,
 		mockDB:            mockDB,
-		healthEventStore:  healthEventStore,
 	}
 }
 
