@@ -157,6 +157,8 @@ const (
 //
 //   - x.entities(type) returns all values of the entities of type, in event order, or an empty list.
 //   - x.entity(type) returns the first value of type, or null.
+//   - x.register(name) returns the value of the register entity name, such as REG0, or null. When an event holds
+//     the register more than once, the last value wins.
 func EnvOptions() []cel.EnvOption {
 	return []cel.EnvOption{
 		ext.Sets(),
@@ -166,6 +168,9 @@ func EnvOptions() []cel.EnvOption {
 		cel.Function("entity",
 			cel.MemberOverload("event_entity_string", []*cel.Type{EventType, cel.StringType},
 				cel.DynType, cel.BinaryBinding(firstValue))),
+		cel.Function("register",
+			cel.MemberOverload("event_register_string", []*cel.Type{EventType, cel.StringType},
+				cel.DynType, cel.BinaryBinding(lastValue))),
 	}
 }
 
@@ -199,6 +204,20 @@ func firstValue(recv, entityType ref.Val) ref.Val {
 	}
 
 	return types.String(values[0])
+}
+
+// lastValue returns the last value of the entities of the type, or null.
+func lastValue(recv, entityType ref.Val) ref.Val {
+	values, err := entityValues(recv, entityType)
+	if err != nil {
+		return types.WrapErr(err)
+	}
+
+	if len(values) == 0 {
+		return types.NullValue
+	}
+
+	return types.String(values[len(values)-1])
 }
 
 // entityValues reads the values of the entities of a type from the entitiesImpacted list of a bound event. A
