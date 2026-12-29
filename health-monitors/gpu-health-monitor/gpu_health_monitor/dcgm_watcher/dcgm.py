@@ -556,8 +556,6 @@ class DCGMWatcher:
         # reconnects, and reject a sample that is not newer. A sample outside the
         # freshness window of the current time is rejected too, for example old
         # history at startup or a sample dated ahead of the clock.
-        self._thermal_query_cutoff = 0
-        self._power_brake_query_cutoff = 0
         self._thermal_coverage_boundary: dict[int, int] = {}
         self._power_brake_coverage_boundary: dict[int, int] = {}
         self._field_sample_max_age_usec = int(
@@ -1343,7 +1341,6 @@ class DCGMWatcher:
         samples, next_timestamp = self._read_field_samples(
             dcgm_handle, dcgm_group, field_id, self._thermal_since_timestamp
         )
-        self._thermal_query_cutoff = self._thermal_since_timestamp
         self._thermal_since_timestamp = next_timestamp
         return samples
 
@@ -1354,7 +1351,6 @@ class DCGMWatcher:
         samples, next_timestamp = self._read_field_samples(
             dcgm_handle, dcgm_group, field_id, self._power_brake_since_timestamp
         )
-        self._power_brake_query_cutoff = self._power_brake_since_timestamp
         self._power_brake_since_timestamp = next_timestamp
         return samples
 
@@ -1424,6 +1420,8 @@ class DCGMWatcher:
             status=types.HealthStatus.PASS, entity_failures={}, evaluated_gpu_ids=set()
         )
 
+        # The read advances the cursor, so the cutoff of this query is its value before the read.
+        query_cutoff = self._thermal_since_timestamp
         try:
             with metrics.dcgm_api_latency.labels("dcgm_field_153_get_since").time():
                 samples = self._read_thermal_margin_samples(dcgm_handle, dcgm_group)
@@ -1435,7 +1433,7 @@ class DCGMWatcher:
             )
             return None
 
-        fresh_gpus = self._fresh_coverage_gpus(self._thermal_coverage_boundary, self._thermal_query_cutoff, samples)
+        fresh_gpus = self._fresh_coverage_gpus(self._thermal_coverage_boundary, query_cutoff, samples)
         # Coverage is decided before the streak checks: a GPU still counting
         # toward the threshold had usable inputs even though it is not evaluated.
         coverage_failure = None if gpu_ids else check_freshness.REASON_NO_GPUS
@@ -1555,6 +1553,7 @@ class DCGMWatcher:
         monitor = DCGM_FIELDS_MONITORING["gpupowerbrakemonitoringenabled"]
         brake_details = types.HealthDetails(status=types.HealthStatus.PASS, entity_failures={}, evaluated_gpu_ids=set())
 
+        query_cutoff = self._power_brake_since_timestamp
         try:
             with metrics.dcgm_api_latency.labels("dcgm_clocks_event_reasons_get_latest").time():
                 samples = self._read_power_brake_samples(dcgm_handle, dcgm_group)
@@ -1564,9 +1563,7 @@ class DCGMWatcher:
             self._check_freshness.record(check_freshness.GPU_POWER_BRAKE_WATCH, check_freshness.REASON_DEPENDENCY_ERROR)
             return None
 
-        fresh_gpus = self._fresh_coverage_gpus(
-            self._power_brake_coverage_boundary, self._power_brake_query_cutoff, samples
-        )
+        fresh_gpus = self._fresh_coverage_gpus(self._power_brake_coverage_boundary, query_cutoff, samples)
         # Coverage is decided before the streak checks, as for the thermal margin.
         coverage_failure = None if gpu_ids else check_freshness.REASON_NO_GPUS
         for gpu_id in gpu_ids:
