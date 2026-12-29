@@ -152,7 +152,7 @@ func initializeDatastore(ctx context.Context) (*helper.DatastoreClientBundle, bo
 
 	slog.Info("Datastore client initialized", "provider", datastoreConfig.Provider)
 
-	hasResumeToken, err := checkResumeTokenExists(ctx)
+	hasResumeToken, err := resolveHasResumeToken(ctx, bundle.ChangeStreamWatcher, checkResumeTokenExists)
 	if err != nil {
 		slog.Warn("Failed to check resume token, assuming false", "error", err)
 
@@ -160,6 +160,26 @@ func initializeDatastore(ctx context.Context) (*helper.DatastoreClientBundle, bo
 	}
 
 	return bundle, hasResumeToken, nil
+}
+
+func resolveHasResumeToken(
+	ctx context.Context,
+	watcher client.ChangeStreamWatcher,
+	fallbackCheck func(context.Context) (bool, error),
+) (bool, error) {
+	if reporter, ok := watcher.(client.ResumePositionReporter); ok {
+		if confirmed, known := reporter.HasConfirmedResumeToken(); known {
+			if confirmed {
+				slog.Info("Confirmed resume token reported by watcher - skipping backfill on this restart")
+			} else {
+				slog.Info("No confirmed resume token reported by watcher - backfill will run if enabled")
+			}
+
+			return confirmed, nil
+		}
+	}
+
+	return fallbackCheck(ctx)
 }
 
 func tokenDatabaseCertMountPath(datastoreConfig *datastore.DataStoreConfig) string {
@@ -214,12 +234,20 @@ func checkResumeTokenExists(ctx context.Context) (bool, error) {
 		tokenClient.Close(closeCtx)
 	}()
 
+	return checkResumeTokenExistsWithClient(ctx, tokenClient, tokenConfig.ClientName)
+}
+
+func checkResumeTokenExistsWithClient(
+	ctx context.Context,
+	tokenClient client.DatabaseClient,
+	clientName string,
+) (bool, error) {
 	filter := map[string]any{
-		"clientName": tokenConfig.ClientName,
+		"clientName": clientName,
 	}
 
 	var tokenDoc struct {
-		ResumeToken any `bson:"resumeToken"`
+		ResumeToken any `bson:"resumeToken" json:"resumeToken"`
 	}
 
 	result, err := tokenClient.FindOne(ctx, filter, nil)

@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/nvidia/nvsentinel/store-client/pkg/client"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
 
@@ -1678,4 +1679,157 @@ func buildCIHealthEvent(id, errorCode string) map[string]any {
 			},
 		},
 	}
+}
+
+func TestHasConfirmedResumeToken(t *testing.T) {
+	ctx := context.Background()
+	clientName := "event-exporter"
+	tableName := "health_events"
+
+	t.Run("legacy intact token returns confirmed true through all wrappers", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+
+		ts := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+		mock.ExpectQuery("SELECT resume_token FROM resume_tokens").
+			WithArgs(clientName).
+			WillReturnRows(sqlmock.NewRows([]string{"resume_token"}).
+				AddRow(`{"eventID":42}`))
+
+		mock.ExpectQuery("SELECT changed_at FROM datastore_changelog WHERE id = \\$1").
+			WithArgs(int64(42)).
+			WillReturnRows(sqlmock.NewRows([]string{"changed_at"}).AddRow(ts))
+
+		watcher := &PostgreSQLChangeStreamWatcher{
+			db:         db,
+			clientName: clientName,
+			tableName:  tableName,
+			events:     make(chan datastore.EventWithToken, 1),
+			stopCh:     make(chan struct{}),
+		}
+
+		require.NoError(t, watcher.initializeResumePosition(ctx))
+
+		confirmed, known := watcher.HasConfirmedResumeToken()
+		assert.True(t, known)
+		assert.True(t, confirmed)
+
+		adapter := NewPostgreSQLChangeStreamAdapter(watcher)
+		confirmed, known = adapter.HasConfirmedResumeToken()
+		assert.True(t, known)
+		assert.True(t, confirmed)
+
+		unwrap := NewPostgreSQLChangeStreamWatcherWithUnwrap(watcher)
+		confirmed, known = unwrap.HasConfirmedResumeToken()
+		assert.True(t, known)
+		assert.True(t, confirmed)
+
+		wrapped := client.NewChangeStreamWatcherWithResumeControl(adapter, client.ResumeControlDecision{})
+		reporter, ok := wrapped.(client.ResumePositionReporter)
+		require.True(t, ok)
+
+		confirmed, known = reporter.HasConfirmedResumeToken()
+		assert.True(t, known)
+		assert.True(t, confirmed)
+
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("legacy pruned token falls back to time.Now and returns confirmed false", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+
+		mock.ExpectQuery("SELECT resume_token FROM resume_tokens").
+			WithArgs(clientName).
+			WillReturnRows(sqlmock.NewRows([]string{"resume_token"}).
+				AddRow(`{"eventID":42}`))
+
+		mock.ExpectQuery("SELECT changed_at FROM datastore_changelog WHERE id = \\$1").
+			WithArgs(int64(42)).
+			WillReturnError(sql.ErrNoRows)
+
+		mock.ExpectQuery("SELECT MIN\\(changed_at\\) FROM datastore_changelog WHERE id > \\$1").
+			WithArgs(int64(42)).
+			WillReturnRows(sqlmock.NewRows([]string{"min"}).AddRow(nil))
+
+		watcher := &PostgreSQLChangeStreamWatcher{
+			db:         db,
+			clientName: clientName,
+			tableName:  tableName,
+			events:     make(chan datastore.EventWithToken, 1),
+			stopCh:     make(chan struct{}),
+		}
+
+		require.NoError(t, watcher.initializeResumePosition(ctx))
+
+		confirmed, known := watcher.HasConfirmedResumeToken()
+		assert.True(t, known)
+		assert.False(t, confirmed)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("malformed tokens return confirmed false", func(t *testing.T) {
+		for _, rawToken := range []string{`{"timestamp":"bad","eventID":42}`, `{}`} {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+
+			mock.ExpectQuery("SELECT resume_token FROM resume_tokens").
+				WithArgs(clientName).
+				WillReturnRows(sqlmock.NewRows([]string{"resume_token"}).
+					AddRow(rawToken))
+
+			watcher := &PostgreSQLChangeStreamWatcher{
+				db:         db,
+				clientName: clientName,
+				tableName:  tableName,
+				events:     make(chan datastore.EventWithToken, 1),
+				stopCh:     make(chan struct{}),
+			}
+
+			require.NoError(t, watcher.initializeResumePosition(ctx))
+
+			confirmed, known := watcher.HasConfirmedResumeToken()
+			assert.True(t, known, "token=%s", rawToken)
+			assert.False(t, confirmed, "token=%s", rawToken)
+			assert.NoError(t, mock.ExpectationsWereMet())
+			db.Close()
+		}
+	})
+
+	t.Run("initial startup eventID 0 returns confirmed false", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+
+		mock.ExpectQuery("SELECT resume_token FROM resume_tokens").
+			WithArgs(clientName).
+			WillReturnError(sql.ErrNoRows)
+
+		mock.ExpectExec("INSERT INTO resume_tokens").
+			WithArgs(clientName).
+			WillReturnResult(sqlmock.NewResult(1, 1))
+
+		mock.ExpectQuery("SELECT resume_token FROM resume_tokens").
+			WithArgs(clientName).
+			WillReturnRows(sqlmock.NewRows([]string{"resume_token"}).
+				AddRow(`{"eventID":0,"timestamp":"2026-12-20T00:00:00Z"}`))
+
+		watcher := &PostgreSQLChangeStreamWatcher{
+			db:         db,
+			clientName: clientName,
+			tableName:  tableName,
+			events:     make(chan datastore.EventWithToken, 1),
+			stopCh:     make(chan struct{}),
+		}
+
+		require.NoError(t, watcher.initializeResumePosition(ctx))
+
+		confirmed, known := watcher.HasConfirmedResumeToken()
+		assert.True(t, known)
+		assert.False(t, confirmed)
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
 }

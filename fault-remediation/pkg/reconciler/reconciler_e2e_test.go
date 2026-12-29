@@ -184,6 +184,7 @@ func (m *MockChangeStreamWatcher) GetCallCounts() (int, int, int, int) {
 
 // MockHealthEventStore provides a mock implementation of datastore.HealthEventStore for testing
 type MockHealthEventStore struct {
+	FindLatestHealthEventByQueryFn   func(context.Context, datastore.QueryBuilder) (*datastore.HealthEventWithStatus, error)
 	UpdateHealthEventStatusFn        func(ctx context.Context, id string, status datastore.HealthEventStatus) error
 	FindHealthEventsByQueryFn        func(ctx context.Context, builder datastore.QueryBuilder) ([]datastore.HealthEventWithStatus, error)
 	FindHealthEventsByQueryBatchedFn func(ctx context.Context, builder datastore.QueryBuilder, batchSize int, fn func([]datastore.HealthEventWithStatus) error) error
@@ -308,7 +309,10 @@ func (m *MockHealthEventStore) FindHealthEventsByQuery(ctx context.Context, buil
 	return nil, nil
 }
 
-func (m *MockHealthEventStore) FindLatestHealthEventByQuery(_ context.Context, _ datastore.QueryBuilder) (*datastore.HealthEventWithStatus, error) {
+func (m *MockHealthEventStore) FindLatestHealthEventByQuery(ctx context.Context, q datastore.QueryBuilder) (*datastore.HealthEventWithStatus, error) {
+	if m.FindLatestHealthEventByQueryFn != nil {
+		return m.FindLatestHealthEventByQueryFn(ctx, q)
+	}
 	return nil, nil
 }
 
@@ -1639,6 +1643,71 @@ func createCancelledEvent(eventID string, nodeName string, action protos.Recomme
 			},
 		},
 	}
+}
+
+func TestReconciler_DelayedUnquarantinePreservesNextRemediation(t *testing.T) {
+	ctx := t.Context()
+	nodeName := testutils.GenerateTestNodeName("delayed-recovery")
+	r, watcher, store := newCappedReconciler(t, 2)
+	prepareQuarantinedNode(ctx, t, r, nodeName)
+	cleanupValidationBudgetNode(t, nodeName)
+	start := time.Now().UTC().Truncate(time.Millisecond)
+	fault := createQuarantineEventCreatedAt("next-fault", nodeName, protos.RecommendedAction_RESTART_BM, start)
+	_, err := r.reconcileEvent(ctx, &datastore.EventWithToken{Event: fault})
+	require.NoError(t, err)
+	require.NotEmpty(t, currentCR(ctx, t, r, nodeName))
+	before, err := testClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	require.NoError(t, err)
+
+	// The previous recovery was stored earlier, but its status write was retried.
+	recovery := createUnquarantineEvent(nodeName)
+	recovered := start.Add(-time.Minute)
+	recovery["fullDocument"].(map[string]any)["createdAt"] = recovered.Format(time.RFC3339Nano)
+	token := []byte("old-recovery")
+	delayed := &datastore.EventWithToken{Event: recovery, ResumeToken: token}
+	store.FindLatestHealthEventByQueryFn = func(context.Context, datastore.QueryBuilder) (*datastore.HealthEventWithStatus, error) {
+		return nil, context.DeadlineExceeded
+	}
+	_, err = r.reconcileEvent(ctx, delayed)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NotContains(t, watcher.MarkProcessedTokens(), token)
+
+	var completed []string
+	store.UpdateHealthEventStatusFn = func(_ context.Context, id string, status datastore.HealthEventStatus) error {
+		require.NotNil(t, status.FaultRemediated)
+		require.True(t, *status.FaultRemediated)
+		completed = append(completed, id)
+		return nil
+	}
+	status := datastore.Quarantined
+	store.FindLatestHealthEventByQueryFn = func(_ context.Context, q datastore.QueryBuilder) (*datastore.HealthEventWithStatus, error) {
+		filter := q.ToMongo()
+		require.Equal(t, nodeName, filter["healthevent.nodename"])
+		require.Equal(t, map[string]any{"$in": []any{
+			string(model.Quarantined), string(model.AlreadyQuarantined), string(model.UnQuarantined),
+		}}, filter["healtheventstatus.nodequarantined"])
+		return &datastore.HealthEventWithStatus{CreatedAt: start, RawEvent: fault,
+			HealthEventStatus: datastore.HealthEventStatus{NodeQuarantined: &status}}, nil
+	}
+	_, err = r.reconcileEvent(ctx, delayed)
+	require.NoError(t, err)
+	require.Equal(t, []string{"test-doc-id"}, completed)
+	require.Contains(t, watcher.MarkProcessedTokens(), token)
+	after, err := testClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, before.Annotations[annotation.AnnotationKey], after.Annotations[annotation.AnnotationKey])
+	require.Equal(t, before.Labels, after.Labels)
+
+	// The current session's own recovery must still release its state.
+	status = datastore.UnQuarantined
+	current := createUnquarantineEvent(nodeName)
+	current["fullDocument"].(map[string]any)["_id"] = "current-recovery"
+	_, err = r.reconcileEvent(ctx, &datastore.EventWithToken{Event: current})
+	require.NoError(t, err)
+	require.Equal(t, []string{"test-doc-id", "current-recovery"}, completed)
+	after, err = testClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.NotContains(t, after.Annotations, annotation.AnnotationKey)
 }
 
 // TestReconciler_CancelledEventCleansAnnotation tests that a cancelled event removes the equivalence group from the annotation

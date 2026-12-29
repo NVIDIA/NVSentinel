@@ -80,6 +80,9 @@ var SupportedEventTypeCodesList = []string{
 	ULTRASERVER_MAINTENANCE_COMPLETED,
 }
 
+// errListEvents marks a poll that could not list events, so nothing in its time window was read.
+var errListEvents = errors.New("failed to list AWS Health events")
+
 func isSupportedEventTypeCode(code string) bool {
 	_, ok := SupportedEventTypeCodes[code]
 	return ok
@@ -220,12 +223,17 @@ func (c *AWSClient) StartMonitoring(ctx context.Context, eventChan chan<- model.
 	ticker := time.NewTicker(time.Duration(c.config.PollingIntervalSeconds) * time.Second)
 	defer ticker.Stop()
 
-	lastEventProcessedTime := c.getInitialPollStartTime(ctx)
-	slog.Debug("Starting first poll", "from", lastEventProcessedTime)
+	pollStartTime := c.getInitialPollStartTime(ctx)
+	slog.Debug("Starting first poll", "from", pollStartTime)
 
-	if err := c.pollNewEvents(ctx, eventChan, lastEventProcessedTime); err != nil {
+	pollTime := time.Now().UTC()
+
+	err := c.pollNewEvents(ctx, eventChan, pollStartTime)
+	if err != nil {
 		slog.Error("Initial error polling AWS Health events", "error", err)
 	}
+
+	pollStartTime = nextPollStartTime(pollStartTime, pollTime, err)
 
 	for {
 		select {
@@ -249,16 +257,32 @@ func (c *AWSClient) StartMonitoring(ctx context.Context, eventChan chan<- model.
 			go func() {
 				defer wg.Done()
 
-				pollStartTime := time.Now().UTC().Add(-time.Duration(c.config.PollingIntervalSeconds) * time.Second)
-				if err := c.pollNewEvents(ctx, eventChan, pollStartTime); err != nil {
+				pollTime := time.Now().UTC()
+
+				err := c.pollNewEvents(ctx, eventChan, pollStartTime)
+				if err != nil {
 					metrics.CSPMonitorErrors.WithLabelValues(string(model.CSPAWS), "poll_events_error").Inc()
 					slog.Error("Error polling AWS Health events", "error", err)
 				}
+
+				pollStartTime = nextPollStartTime(pollStartTime, pollTime, err)
 			}()
 
 			wg.Wait()
 		}
 	}
+}
+
+// nextPollStartTime returns where the next poll window starts: at the time of the
+// last poll, or at the same place again when that poll could not list events.
+// Errors for single events do not hold the window back, because an instance that
+// is not in this cluster fails on every poll.
+func nextPollStartTime(pollStartTime, pollTime time.Time, pollErr error) time.Time {
+	if errors.Is(pollErr, errListEvents) {
+		return pollStartTime
+	}
+
+	return pollTime
 }
 
 // getInitialPollStartTime determines the starting point for polling events.
@@ -338,7 +362,7 @@ func (c *AWSClient) handleMaintenanceEvents(
 	events, err := c.pollEventsAPI(ctx, pollStartTime)
 	if err != nil {
 		slog.Error("Error polling AWS Health events", "error", err)
-		return err
+		return fmt.Errorf("%w: %w", errListEvents, err)
 	}
 
 	if len(events) == 0 {

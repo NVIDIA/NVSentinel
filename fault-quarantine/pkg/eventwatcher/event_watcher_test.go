@@ -403,6 +403,49 @@ func TestProcessEvent_IntentionallySkippedMarksRecoveryComplete(t *testing.T) {
 	assert.Equal(t, 1, dbClient.completionCalls)
 }
 
+func TestLiveRecoveryOrder(t *testing.T) {
+	now := time.Now().UTC()
+	healthy := func(id string, at time.Time) datastore.Event {
+		doc := storedHealthEvent(id)
+		doc["createdAt"] = at
+		doc["healthevent"].(datastore.Event)["isHealthy"] = true
+		doc["healthevent"].(datastore.Event)["isFatal"] = false
+		return doc
+	}
+	db := &databaseClientStub{}
+	store := &completionFilteringHealthStoreStub{db: db,
+		record: datastore.HealthEventWithStatus{RawEvent: healthy("first", now), CreatedAt: now}}
+	w := NewEventWatcher(nil, db, time.Minute, &objectIDStoreStub{})
+	w.SetHealthEventStore(store, datastore.ProviderPostgreSQL)
+	for _, offset := range []time.Duration{-time.Second, time.Second} {
+		w.SetProcessEventCallback(func(ctx context.Context, event *model.HealthEventWithStatus) (*model.Status, error) {
+			require.False(t, coldstart.IsRecoveryContext(ctx))
+			later, err := coldstart.RecoveryAfter(ctx, event.HealthEvent.Id, "first", nil)
+			require.NoError(t, err)
+			require.Equal(t, offset > 0, later)
+			status := model.AlreadyQuarantined
+			return &status, nil
+		})
+		require.NoError(t, w.processEvent(t.Context(), &clientEventStub{
+			document: healthy("producer", now.Add(offset)), eventID: "47", recordUUID: "live",
+		}))
+	}
+	require.Equal(t, 2, store.scanned)
+}
+
+func TestRetryHandoffDoesNotPersistPartialStatus(t *testing.T) {
+	db := &databaseClientStub{}
+	w := NewEventWatcher(nil, db, time.Minute, &objectIDStoreStub{})
+	w.SetProcessEventCallback(func(context.Context, *model.HealthEventWithStatus) (*model.Status, error) {
+		status := model.AlreadyQuarantined
+		return &status, ErrRetryHandoff
+	})
+	err := w.processEvent(context.Background(), &clientEventStub{document: storedHealthEvent("id"), eventID: "47", recordUUID: "id"})
+	require.ErrorIs(t, err, ErrRetryHandoff)
+	require.Zero(t, db.updateCalls)
+	require.Zero(t, db.completionCalls)
+}
+
 func TestProcessEvent_SkippedCompletionFailureIsReplayable(t *testing.T) {
 	completionErr := errors.New("database unavailable")
 	dbClient := &databaseClientStub{completionErr: completionErr}
