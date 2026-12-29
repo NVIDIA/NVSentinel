@@ -14,6 +14,8 @@
 
 package config
 
+import "github.com/nvidia/nvsentinel/commons/pkg/ruleset"
+
 type Rule struct {
 	Kind       string `toml:"kind"`
 	Expression string `toml:"expression"`
@@ -100,9 +102,39 @@ type ValidationConfig struct {
 	PartialDrainEnabled bool `toml:"partialDrainEnabled"`
 }
 
+// NodeGroup is a set of nodes with its own circuit breaker limits (ADR-073). It has the
+// common part of the ADR-064 rule set schema (name, enabled, priority, match), accepts only
+// Node rules, and has one outcome key, circuitBreaker.
+type NodeGroup struct {
+	ruleset.RuleSet
+
+	// CircuitBreaker holds the limits of the group. The keys have the meaning that they
+	// have for the cluster breaker. An omitted bound is 0, which turns it off. The field
+	// is a pointer so that an omitted key is reported as a missing outcome.
+	CircuitBreaker *CircuitBreaker `toml:"circuitBreaker"`
+}
+
+// UnplacedCircuitBreaker holds the limit keys of the fallback breaker (ADR-073), which is
+// for the nodes that have no placement because a node group rule failed for them. It has
+// only the two absolute bounds and the window.
+type UnplacedCircuitBreaker struct {
+	// MaxNodes is a pointer so that an omitted key gets the default, and a 0 is rejected.
+	MaxNodes *int `toml:"maxNodes"`
+	// MaxCordonedNodes is the standing bound. The default, 0, turns it off.
+	MaxCordonedNodes int `toml:"maxCordonedNodes"`
+	// Duration is the window. The default is the duration of the cluster breaker.
+	Duration string `toml:"duration"`
+}
+
 type TomlConfig struct {
-	LabelPrefix    string              `toml:"label-prefix"`
-	CircuitBreaker CircuitBreaker      `toml:"circuitBreaker"`
-	RuleSets       []QuarantineRuleSet `toml:"rule-sets"`
-	Validation     ValidationConfig    `toml:"validation"`
+	LabelPrefix    string         `toml:"label-prefix"`
+	CircuitBreaker CircuitBreaker `toml:"circuitBreaker"`
+	// NodeGroups has the node groups (ADR-073). fault-quarantine does not use them yet:
+	// the initializer rejects a configuration that has this key.
+	NodeGroups []NodeGroup `toml:"nodeGroups"`
+	// UnplacedCircuitBreaker is for a configuration with node groups. A nil value means
+	// that the key is omitted. With no node groups, the key has no use.
+	UnplacedCircuitBreaker *UnplacedCircuitBreaker `toml:"unplacedCircuitBreaker"`
+	RuleSets               []QuarantineRuleSet     `toml:"rule-sets"`
+	Validation             ValidationConfig        `toml:"validation"`
 }

@@ -16,9 +16,11 @@ package initializer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/configmanager"
@@ -27,6 +29,7 @@ import (
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/config"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/informer"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/nodecache"
+	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/nodegroup"
 	"github.com/nvidia/nvsentinel/fault-quarantine/pkg/reconciler"
 	"github.com/nvidia/nvsentinel/store-client/pkg/client"
 	storeconfig "github.com/nvidia/nvsentinel/store-client/pkg/config"
@@ -76,9 +79,9 @@ func InitializeAll(ctx context.Context, params InitializationParams) (*Component
 	builder := client.GetPipelineBuilder()
 	pipeline := builder.BuildProcessableHealthEventInsertsPipeline()
 
-	var tomlCfg config.TomlConfig
-	if err := configmanager.LoadTOMLConfig(params.TomlConfigPath, &tomlCfg); err != nil {
-		return nil, fmt.Errorf("error while loading the toml config: %w", err)
+	tomlCfg, err := loadTomlConfig(ctx, params.TomlConfigPath)
+	if err != nil {
+		return nil, err
 	}
 
 	if params.DryRun {
@@ -140,6 +143,50 @@ func InitializeAll(ctx context.Context, params InitializationParams) (*Component
 		Pipeline:        pipeline,
 		TomlConfig:      tomlCfg,
 	}, nil
+}
+
+// loadTomlConfig reads the configuration file. It returns an error for a file that has the
+// nodeGroups key, and it logs the warnings of the node group configuration.
+func loadTomlConfig(ctx context.Context, path string) (config.TomlConfig, error) {
+	var tomlCfg config.TomlConfig
+
+	tomlMetadata, err := configmanager.LoadTOMLConfigWithMetadata(path, &tomlCfg)
+	if err != nil {
+		return config.TomlConfig{}, fmt.Errorf("error while loading the toml config: %w", err)
+	}
+
+	if err := rejectNodeGroupsKey(tomlMetadata.Keys()); err != nil {
+		return config.TomlConfig{}, err
+	}
+
+	// With no node groups, the only warning is for a key of the fallback breaker, which
+	// has no use (ADR-073).
+	for _, warning := range nodegroup.Warnings(tomlCfg) {
+		slog.WarnContext(ctx, "Node group configuration", "warning", warning)
+	}
+
+	return tomlCfg, nil
+}
+
+// errNodeGroupsNotActive is the error of a configuration that has the nodeGroups key.
+var errNodeGroupsNotActive = errors.New("node groups are not active in this version of fault-quarantine")
+
+// rejectNodeGroupsKey returns an error when the configuration has the nodeGroups key, in
+// any spelling of case and with any value (ADR-073). fault-quarantine does not build the
+// breaker for node groups yet, so the key would have no effect. A start with it would let
+// the operator read the limits of the node groups as active. The change that builds the
+// breaker for node groups replaces this check with the validation of the node groups.
+//
+// keys has the keys of the configuration file, each as the parts of its path. The type
+// parameter lets the caller give the key list of the decoder with no conversion.
+func rejectNodeGroupsKey[K ~[]string](keys []K) error {
+	for _, key := range keys {
+		if len(key) > 0 && strings.EqualFold(key[0], "nodeGroups") {
+			return fmt.Errorf("%w: remove the %s key from the configuration", errNodeGroupsNotActive, key[0])
+		}
+	}
+
+	return nil
 }
 
 func createReconcilerConfig(

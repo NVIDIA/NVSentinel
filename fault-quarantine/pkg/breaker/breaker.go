@@ -44,14 +44,8 @@ const (
 // It prevents cordoning more than a specified percentage of nodes within a time window.
 // The breaker uses a ring buffer with 1-second granularity to track unique cordoned nodes.
 func NewSlidingWindowBreaker(ctx context.Context, cfg Config) (CircuitBreaker, error) {
-	if err := cfg.validateBounds(); err != nil {
+	if err := cfg.ValidateLimits(); err != nil {
 		return nil, fmt.Errorf("validate circuit breaker bounds: %w", err)
-	}
-
-	// One bucket per second of the window: a non-positive window makes zero or a negative bucket count,
-	// which panics when the ring buffer is allocated or indexed on the first cordon event.
-	if cfg.Window <= 0 {
-		return nil, fmt.Errorf("circuit breaker window must be a positive duration, got %s", cfg.Window)
 	}
 
 	numBuckets := int((cfg.Window + time.Second - 1) / time.Second)

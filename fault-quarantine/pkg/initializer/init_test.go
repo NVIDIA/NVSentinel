@@ -15,7 +15,9 @@
 package initializer
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
@@ -135,4 +137,118 @@ func TestInitializeAll_DatastoreProviders_ReadOnlyTheirSettings(t *testing.T) {
 			assert.NoError(t, err, "the configuration reaches the API server of the kubeconfig")
 		})
 	}
+}
+
+// The nodeGroups key has no effect until fault-quarantine builds the breaker for node groups. A configuration that
+// has the key must not start: the operator would read the limits of the node groups as active. InitializeAll returns
+// the error before it makes a Kubernetes client.
+func TestInitializeAll_NodeGroupsKeySet_ReturnsError(t *testing.T) {
+	const group = `
+name = "lpu"
+
+  [[nodeGroups.match.all]]
+  expression = '"example.com/accelerator" in node.metadata.labels'
+
+  [nodeGroups.circuitBreaker]
+  maxNodes = 5
+`
+
+	tests := []struct {
+		name string
+		toml string
+		// wantKey is the spelling of the key that the error names.
+		wantKey string
+	}{
+		{name: "one node group", toml: "[[nodeGroups]]" + group, wantKey: "nodeGroups"},
+		{name: "an empty list", toml: "nodeGroups = []\n", wantKey: "nodeGroups"},
+		{name: "a different spelling of case", toml: "[[NodeGroups]]\nname = \"lpu\"\n", wantKey: "NodeGroups"},
+		{
+			name:    "two spellings, the first with an empty list",
+			toml:    "NODEGROUPS = []\n\n[[nodeGroups]]\nname = \"lpu\"\n",
+			wantKey: "NODEGROUPS",
+		},
+		{
+			name:    "with the key of the fallback breaker",
+			toml:    "[unplacedCircuitBreaker]\nmaxNodes = 3\n\n[[nodeGroups]]\nname = \"lpu\"\n",
+			wantKey: "nodeGroups",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := initializeWithNoCluster(t, tt.toml)
+			require.ErrorIs(t, err, errNodeGroupsNotActive)
+			require.EqualError(t, err,
+				"node groups are not active in this version of fault-quarantine: remove the "+tt.wantKey+
+					" key from the configuration")
+		})
+	}
+}
+
+// With no node groups, the key of the fallback breaker has no use, and fault-quarantine does not stop for it
+// (ADR-073). InitializeAll goes on to the Kubernetes client.
+func TestInitializeAll_FallbackBreakerKeyWithNoNodeGroups_DoesNotStopTheStart(t *testing.T) {
+	_, err := initializeWithNoCluster(t, "[unplacedCircuitBreaker]\nmaxNodes = 3\n")
+	require.NotErrorIs(t, err, errNodeGroupsNotActive)
+	require.ErrorContains(t, err, "error while initializing kubernetes client")
+}
+
+func TestLoadTomlConfig_FallbackBreakerKeyWithNoNodeGroups_LogsOneWarning(t *testing.T) {
+	logs := captureLogs(t)
+
+	_, err := loadTomlConfig(context.Background(), writeTomlConfig(t, "[unplacedCircuitBreaker]\nmaxNodes = 3\n"))
+	require.NoError(t, err)
+
+	assert.Equal(t, 1, bytes.Count(logs.Bytes(), []byte("level=WARN")))
+	assert.Contains(t, logs.String(), `msg="Node group configuration"`)
+	assert.Contains(t, logs.String(),
+		`warning="unplacedCircuitBreaker is ignored: the fallback breaker is used only when nodeGroups are set"`)
+}
+
+func TestLoadTomlConfig_NoNodeGroupKeys_LogsNoWarning(t *testing.T) {
+	logs := captureLogs(t)
+
+	_, err := loadTomlConfig(context.Background(), writeTomlConfig(t, ""))
+	require.NoError(t, err)
+
+	assert.NotContains(t, logs.String(), "level=WARN")
+}
+
+// captureLogs sets a default logger that writes to the buffer it returns. It sets the logger of before again at the
+// end of the test.
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+
+	logs := &bytes.Buffer{}
+	before := slog.Default()
+
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(before) })
+
+	return logs
+}
+
+// writeTomlConfig writes a configuration file that has the given keys, and returns its path.
+func writeTomlConfig(t *testing.T, keys string) string {
+	t.Helper()
+
+	tomlPath := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, os.WriteFile(tomlPath, []byte("label-prefix = \"k8s.nvidia.com/\"\n"+keys), 0o600))
+
+	return tomlPath
+}
+
+// initializeWithNoCluster calls InitializeAll with a configuration file that has the given keys and with a kubeconfig
+// that does not exist. InitializeAll returns the error of the Kubernetes client when it reads the configuration with
+// no error.
+func initializeWithNoCluster(t *testing.T, keys string) (*Components, error) {
+	t.Helper()
+	t.Setenv("DATASTORE_PROVIDER", "kubernetes")
+
+	return InitializeAll(context.Background(), InitializationParams{
+		KubeconfigPath:        filepath.Join(t.TempDir(), "no-kubeconfig"),
+		TomlConfigPath:        writeTomlConfig(t, keys),
+		ManagedNodeLabelKey:   testManagedNodeLabelKey,
+		ManagedNodeLabelValue: testManagedNodeLabelValue,
+	})
 }
