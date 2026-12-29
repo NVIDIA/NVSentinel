@@ -33,6 +33,23 @@ fault-remediation:
       memory: "300Mi"
 ```
 
+### Scheduling
+
+The fault-remediation pod is placed like the other control-plane components. `global.systemNodeSelector` and `global.systemNodeTolerations` take precedence when they are not empty. Otherwise the pod uses its own values:
+
+```yaml
+fault-remediation:
+  nodeSelector: {}
+  affinity: {}
+  tolerations: []
+```
+
+With no tolerations, the pod does not schedule onto tainted nodes, such as GPU nodes with a `nvidia.com/gpu` taint. It also gets the API server's default tolerations for `node.kubernetes.io/not-ready` and `node.kubernetes.io/unreachable`, 300 seconds each. When its node goes down, for example for a reboot that fault-remediation requested, Kubernetes evicts the pod after 300 seconds and the Deployment starts a new one on another node.
+
+If every node that its node selector and affinity allow is tainted, the pod stays `Pending`: give it tolerations for those taints, in `global.systemNodeTolerations` or `fault-remediation.tolerations`, rather than a key-less `operator: Exists`, which also tolerates `not-ready` and `unreachable` without a time limit.
+
+These values do not apply to the log-collector Job. That Job runs on the faulty node and has its own tolerations. See [tolerations](#tolerations) under Log Collector Configuration.
+
 ### Logging
 
 Sets the verbosity level for fault-remediation logs.
@@ -291,12 +308,9 @@ Fault-remediation counts attempts, not retries:
 
 When a node reaches the cap, fault-remediation sets the state label of the node to `remediation-failed` and stops. It leaves the node for an operator. This stops the remediation loop of a node when remediation never fixes the underlying fault.
 
-With post-remediation validation, the quarantine ends when fault-quarantine gives the node to validation. But the node stays out of service until validation passes. At the hand-off, fault-remediation keeps the spent counts and binds them to the ValidationRequests in the validation session of the node. If NVSentinel finds a fault while one of those requests is still in the session, the count continues. The quarantine that this fault starts keeps that count, even if validation finishes later.
+With post-remediation validation, the quarantine ends when fault-quarantine gives the node to validation. But the node stays out of service until validation passes. Fault-remediation keeps the spent counts for requests in a pending hand-off or in the node's validation session. If a new fault starts a quarantine while one of those requests still holds the node, that quarantine keeps the count even if validation finishes later.
 
-When the quarantine ends with no request in the session, fault-remediation clears its state. Then the count for the next fault starts from zero. This occurs in these cases:
-
-- After a quarantine without validation.
-- After a hand-off that fault-remediation processes before lifecycle-manager registers the request.
+If the quarantine ends with no pending or registered request, fault-remediation clears its state. The count for the next fault starts from zero.
 
 After validation releases the node, the count for the next fault also starts from zero. Fault-remediation drops the kept counts when that fault occurs. Thus, the `latestFaultRemediationState` annotation stays on the node until then. A cancellation of the quarantine resets the count immediately.
 
@@ -495,6 +509,8 @@ fault-remediation:
     image:
       repository: ghcr.io/nvidia/nvsentinel/log-collector
       pullPolicy: IfNotPresent
+    tolerations:
+      - operator: Exists
     uploadURL: "http://nvsentinel-incluster-file-server.nvsentinel.svc.cluster.local/upload"
     gpuOperatorNamespaces: "gpu-operator"
     enableGcpSosCollection: false
@@ -516,6 +532,10 @@ Container image for the log collector.
 #### image.pullPolicy
 
 Pull policy for the log collector image.
+
+#### tolerations
+
+Tolerations of the log-collector Job. The Job runs on the faulty node, which can carry any taint, for example the taints that fault-quarantine sets. The default tolerates every taint. Before this value existed, the Job used `fault-remediation.tolerations`. If you set that value to change the tolerations of the Job, set `logCollector.tolerations` instead.
 
 #### uploadURL
 

@@ -196,6 +196,15 @@ func (w *PostgreSQLChangeStreamWatcher) IsReady() bool {
 	return !w.readFailed && ((w.listenerConnected && w.listenerSubscribed) || w.pollReady)
 }
 
+// HasConfirmedResumeToken reports whether the watcher resumed from a confirmed
+// checkpoint (lastEventID > 0) rather than an initial or fallback position.
+func (w *PostgreSQLChangeStreamWatcher) HasConfirmedResumeToken() (bool, bool) {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+
+	return w.lastEventID > 0, true
+}
+
 func (w *PostgreSQLChangeStreamWatcher) listenerIsActive() bool {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
@@ -2723,6 +2732,11 @@ func (a *PostgreSQLChangeStreamAdapter) IsReady() bool {
 	return a.watcher.IsReady()
 }
 
+// HasConfirmedResumeToken delegates resume-position reporting to the underlying PostgreSQL watcher.
+func (a *PostgreSQLChangeStreamAdapter) HasConfirmedResumeToken() (bool, bool) {
+	return a.watcher.HasConfirmedResumeToken()
+}
+
 // PostgreSQLChangeStreamWatcherWithUnwrap wraps PostgreSQLChangeStreamWatcher
 // and provides the Unwrap() method without creating interface conflicts.
 // This wrapper implements datastore.ChangeStreamWatcher and can be unwrapped to client.ChangeStreamWatcher.
@@ -2778,6 +2792,17 @@ func (w *PostgreSQLChangeStreamWatcherWithUnwrap) LagState() (lastEmptyBatch, la
 func (w *PostgreSQLChangeStreamWatcherWithUnwrap) IsReady() bool {
 	return w.watcher.IsReady()
 }
+
+// HasConfirmedResumeToken delegates resume-position reporting to the underlying PostgreSQL watcher.
+func (w *PostgreSQLChangeStreamWatcherWithUnwrap) HasConfirmedResumeToken() (bool, bool) {
+	return w.watcher.HasConfirmedResumeToken()
+}
+
+var (
+	_ client.ResumePositionReporter = (*PostgreSQLChangeStreamWatcher)(nil)
+	_ client.ResumePositionReporter = (*PostgreSQLChangeStreamAdapter)(nil)
+	_ client.ResumePositionReporter = (*PostgreSQLChangeStreamWatcherWithUnwrap)(nil)
+)
 
 // Every type a consumer can be handed must report lag, or the assertion that looks for it
 // answers for the wrapper instead of the watcher underneath. Asserted here so adding a wrapper

@@ -81,9 +81,12 @@ In [Kubernetes mode](kubernetes-mode.md), fault-quarantine does not emit `fault_
 
 | Metric Name | Type | Labels | Description |
 |------------|------|--------|-------------|
-| `fault_quarantine_breaker_state` | Gauge | `state` | State of the fault quarantine breaker |
-| `fault_quarantine_breaker_utilization` | Gauge | - | Fraction of GPU nodes cordoned in the sliding window of the circuit breaker |
-| `fault_quarantine_breaker_threshold_nodes` | Gauge | `bound` | Cordoned-node count that trips the circuit breaker. The label shows which configured bound produced this count: `percentage`, `maxNodes`, `fleetSize` when clamped, or `noGPUNodes` when the circuit breaker counts no GPU nodes. In that last case, a node cordoned in the window that is still in the cluster trips the breaker. When the standing bound trips the breaker, the label is `maxCordonedNodes` or `maxCordonedPercentage`. With no window bound, the label is empty and the value is `0` until the standing bound trips the breaker. In [Kubernetes mode](kubernetes-mode.md), a `maxCordonedPercentage` count is at least 2 |
+| `fault_quarantine_breaker_state` | Gauge | `group`, `state` | State of the fault quarantine breaker. The `group` label names the breaker. The value of the label is `default` |
+| `fault_quarantine_breaker_utilization` | Gauge | `group` | Fraction of GPU nodes cordoned in the sliding window of the circuit breaker |
+| `fault_quarantine_breaker_threshold_nodes` | Gauge | `group`, `bound` | Cordoned-node count that trips the circuit breaker. The `bound` label shows which configured bound produced this count: `percentage`, `maxNodes`, `fleetSize` when clamped, or `noGPUNodes` when the circuit breaker counts no GPU nodes. In that last case, a node cordoned in the window that is still in the cluster trips the breaker. When the standing bound trips the breaker, the `bound` label is `maxCordonedNodes` or `maxCordonedPercentage`, or `fleetSize` for a `maxCordonedPercentage` above `100`. The metric then has the value and the `bound` label of `fault_quarantine_breaker_cordoned_threshold_nodes`. With no window bound, the `bound` label is empty and the value is `0` until the standing bound trips the breaker. In [Kubernetes mode](kubernetes-mode.md), a `maxCordonedPercentage` count is at least 2 |
+| `fault_quarantine_breaker_nodes` | Gauge | `group` | Number of nodes that match the [managed node label](configuration/fault-quarantine.md#managed-node-label). The circuit breaker measures its percentages against this count |
+| `fault_quarantine_breaker_cordoned_nodes` | Gauge | `group` | Number of nodes that NVSentinel held quarantined when the breaker last read that number. The breaker reports this metric only when it has a standing bound |
+| `fault_quarantine_breaker_cordoned_threshold_nodes` | Gauge | `group`, `bound` | Quarantined-node count at which a standing bound trips the breaker. The `bound` label is `maxCordonedNodes` or `maxCordonedPercentage`, or `fleetSize` for a `maxCordonedPercentage` above `100`. In [Kubernetes mode](kubernetes-mode.md), a `maxCordonedPercentage` count is at least 2. A count that this minimum raises has the `bound` label `maxCordonedPercentage`. The breaker reports this metric only when it has a standing bound |
 | `fault_quarantine_get_total_nodes_duration_seconds` | Histogram | `result` | Duration in seconds of each read of the GPU node count for the circuit breaker |
 | `fault_quarantine_get_total_nodes_errors_total` | Counter | `error_type` | Total number of errors when fault quarantine reads the GPU node count for the circuit breaker |
 
@@ -355,9 +358,11 @@ In Kubernetes mode, the DaemonSet adds the workqueue `nodeHealth`, for example `
 | `recovery_events_published_total` | Counter | `rule_name`, `node_name` | Total number of recovery health events that the platform connector accepted, including republishes that wait for storage |
 | `rule_matched_total` | Counter | `rule_name`, `node_name` | Total number of times a rule matched for a node |
 | `rule_matched_entity_total` | Counter | `rule_name`, `node_name`, `entity_type`, `entity_value` | Total number of times a rule matched, labeled by the entity that it selected on. The analyzer records it when ruleMatchedEntityMetricEnabled is set |
-| `health_event_analyzer_rule_skipped_total` | Counter | `rule_name` | Total number of rule evaluations skipped because the when expression of the rule was false |
-| `health_event_analyzer_rule_when_errors_total` | Counter | `rule_name` | Total number of times the when expression of a rule failed to evaluate. The analyzer evaluated the rule anyway |
-| `mongo_query_execution_duration_seconds` | Histogram | `rule_name` | Histogram of the execution durations of MongoDB pipelines |
+| `health_event_analyzer_rule_skipped_total` | Counter | `rule_name` | Total number of rule evaluations skipped because the when expression of the rule, or the gate of its match, was false |
+| `health_event_analyzer_rule_match_errors_total` | Counter | `rule_name` | Total number of times the match of a portable rule, or its gate, failed to evaluate. The rule did not match |
+| `health_event_analyzer_rule_query_duration_seconds` | Histogram | `rule_name`, `datastore` | Histogram of the durations of the history queries of portable rules. `datastore` is `mongodb` or `postgresql` |
+| `health_event_analyzer_rule_when_errors_total` | Counter | `rule_name` | Total number of times the when expression of a `stage` rule failed to evaluate. The analyzer evaluated the rule anyway |
+| `mongo_query_execution_duration_seconds` | Histogram | `rule_name` | Histogram of the execution durations of the MongoDB pipelines of `stage` rules |
 | `health_event_analyzer_event_handling_duration_seconds` | Histogram | - | Histogram of event handling durations |
 
 ---

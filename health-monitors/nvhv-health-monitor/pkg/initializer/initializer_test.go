@@ -32,6 +32,7 @@ import (
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/internal/mocknvhv"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/monitor"
+	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/statefile"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/verdict"
 )
 
@@ -286,4 +287,22 @@ func TestInitializeAll_DCGMPolicyWiring(t *testing.T) {
 	assert.Empty(t, recovery.GetErrorCode())
 	assert.Equal(t, nvlinkFault.GetEntitiesImpacted(), recovery.GetEntitiesImpacted())
 	assert.Equal(t, pb.ProcessingStrategy_EXECUTE_REMEDIATION, recovery.GetProcessingStrategy())
+}
+
+func TestLoadStateOverwritesOnlyAFileWithNothingToKeep(t *testing.T) {
+	for _, tc := range []struct {
+		name, content string
+		saves         bool
+	}{
+		{"broken JSON", `{"xidLastToMicros":`, true},
+		{"unknown format", `{"dcgmInventory":[]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "state.json")
+			require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600))
+
+			_, save := loadState(statefile.File{Path: path})
+			assert.Equal(t, tc.saves, save != nil)
+		})
+	}
 }

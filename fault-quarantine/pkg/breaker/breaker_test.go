@@ -310,6 +310,7 @@ func newTestBreaker(t *testing.T, ctx context.Context, totalNodes int, tripPerce
 
 func TestDoesNotTripBelowThreshold(t *testing.T) {
 	ctx := context.Background()
+	metrics.FaultQuarantineBreakerState.Reset()
 	b := newTestBreaker(t, ctx, 10, 50, 1*time.Second, "")
 
 	t.Log("Adding 3 cordon events (below threshold of 5)")
@@ -325,9 +326,17 @@ func TestDoesNotTripBelowThreshold(t *testing.T) {
 	}
 
 	// Verify utilization metric (30% for 3 out of 10 nodes)
-	utilization := getGaugeValue(t, metrics.FaultQuarantineBreakerUtilization)
+	utilization := getGaugeValue(t, metrics.FaultQuarantineBreakerUtilization.WithLabelValues(DefaultGroup))
 	assert.GreaterOrEqual(t, utilization, float64(0.25), "Utilization should be at least 25%")
 	assert.LessOrEqual(t, utilization, float64(0.35), "Utilization should be at most 35%")
+
+	assert.Equal(t, float64(10),
+		getGaugeValue(t, metrics.FaultQuarantineBreakerNodes.WithLabelValues(DefaultGroup)))
+	assert.Equal(t, map[string]float64{string(boundPercentage): 5},
+		gaugeSeries(t, metrics.FaultQuarantineBreakerThresholdNodes))
+	assert.Equal(t, map[string]float64{string(StateClosed): 1}, breakerStateSeries(t))
+	assert.Len(t, collectMetrics(metrics.FaultQuarantineBreakerState.Collect), 1,
+		"the evaluation sets the state of this breaker only")
 }
 
 func TestTripsWhenAboveThreshold(t *testing.T) {
@@ -476,6 +485,25 @@ func TestFlappingNodeDoesNotMultiplyCount(t *testing.T) {
 
 // Helper functions for reading Prometheus metrics
 
+// collectMetrics returns each series of a metric vector. Collect blocks when its channel is
+// full, and a vector can have a series for each breaker. So a goroutine sends, and this
+// function reads until Collect has sent each series.
+func collectMetrics(collect func(chan<- prometheus.Metric)) []prometheus.Metric {
+	ch := make(chan prometheus.Metric)
+
+	go func() {
+		collect(ch)
+		close(ch)
+	}()
+
+	var collected []prometheus.Metric
+	for metric := range ch {
+		collected = append(collected, metric)
+	}
+
+	return collected
+}
+
 func getGaugeValue(t *testing.T, gauge prometheus.Gauge) float64 {
 	t.Helper()
 	metric := &dto.Metric{}
@@ -487,11 +515,7 @@ func getGaugeValue(t *testing.T, gauge prometheus.Gauge) float64 {
 func getHistogramVecCount(t *testing.T, histogramVec *prometheus.HistogramVec, labelValues ...string) uint64 {
 	t.Helper()
 
-	metricCh := make(chan prometheus.Metric, 1)
-	histogramVec.Collect(metricCh)
-	close(metricCh)
-
-	for metric := range metricCh {
+	for _, metric := range collectMetrics(histogramVec.Collect) {
 		dtoMetric := &dto.Metric{}
 		if err := metric.Write(dtoMetric); err != nil {
 			continue
@@ -781,6 +805,13 @@ func TestIsTripped_StandingBoundReached_Trips(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, tripped, "standing bound reached should trip the breaker")
 	require.Equal(t, StateTripped, b.CurrentState())
+
+	// The breaker has no window bound, so the threshold gauge reports the standing threshold.
+	want := map[string]float64{string(boundMaxCordonedNodes): 3}
+	assert.Equal(t, want, gaugeSeries(t, metrics.FaultQuarantineBreakerThresholdNodes))
+	assert.Equal(t, want, gaugeSeries(t, metrics.FaultQuarantineBreakerCordonedThresholdNodes))
+	assert.Equal(t, float64(3),
+		getGaugeValue(t, metrics.FaultQuarantineBreakerCordonedNodes.WithLabelValues(DefaultGroup)))
 }
 
 func TestIsTripped_StandingBoundNotReached_DoesNotTrip(t *testing.T) {
@@ -791,6 +822,10 @@ func TestIsTripped_StandingBoundNotReached_DoesNotTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, tripped, "one below the standing bound should not trip")
 	require.Equal(t, StateClosed, b.CurrentState())
+	assert.Equal(t, float64(4),
+		getGaugeValue(t, metrics.FaultQuarantineBreakerCordonedNodes.WithLabelValues(DefaultGroup)))
+	assert.Equal(t, map[string]float64{string(boundMaxCordonedNodes): 5},
+		gaugeSeries(t, metrics.FaultQuarantineBreakerCordonedThresholdNodes))
 }
 
 func TestIsTripped_StandingBoundDisabled_IgnoresCordonedCount(t *testing.T) {
@@ -828,9 +863,15 @@ func TestIsTripped_StandingBoundDisabled_IgnoresCordonedCount(t *testing.T) {
 			context.Background(), configMapName, metav1.DeleteOptions{})
 	})
 
+	metrics.FaultQuarantineBreakerCordonedNodes.Reset()
+	metrics.FaultQuarantineBreakerCordonedThresholdNodes.Reset()
+
 	tripped, err := b.IsTripped(ctx)
 	require.NoError(t, err)
 	require.False(t, tripped, "a zero standing bound must not act on the cordoned count")
+	assert.Empty(t, collectMetrics(metrics.FaultQuarantineBreakerCordonedNodes.Collect),
+		"a breaker with no standing bound reports no standing count")
+	assert.Empty(t, collectMetrics(metrics.FaultQuarantineBreakerCordonedThresholdNodes.Collect))
 }
 
 func TestIsTripped_CordonedNodeLookupFails_ReturnsError(t *testing.T) {
@@ -839,9 +880,15 @@ func TestIsTripped_CordonedNodeLookupFails_ReturnsError(t *testing.T) {
 
 	// A failed lookup must surface rather than being read as "under the bound", which
 	// would silently disable the guard exactly when the cluster state is unknown.
+	metrics.FaultQuarantineBreakerCordonedNodes.Reset()
+	metrics.FaultQuarantineBreakerCordonedThresholdNodes.Reset()
+
 	_, err := b.IsTripped(ctx)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "cordoned node count")
+	assert.Empty(t, collectMetrics(metrics.FaultQuarantineBreakerCordonedNodes.Collect),
+		"a count that the breaker cannot read must not be reported as a count")
+	assert.Empty(t, collectMetrics(metrics.FaultQuarantineBreakerCordonedThresholdNodes.Collect))
 }
 
 func TestValidateBounds_StandingBoundOnly_IsAccepted(t *testing.T) {
@@ -1094,6 +1141,8 @@ func TestIsTripped_StandingPercentageNotReached_DoesNotTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, tripped, "no cordoned nodes should not reach the standing percentage")
 	require.Equal(t, StateClosed, b.CurrentState())
+	assert.Equal(t, map[string]float64{string(boundMaxCordonedPercentage): 1},
+		gaugeSeries(t, metrics.FaultQuarantineBreakerCordonedThresholdNodes))
 }
 
 // breakerStateSeries returns every exported fault_quarantine_breaker_state series by its state label.
@@ -1103,19 +1152,22 @@ func breakerStateSeries(t *testing.T) map[string]float64 {
 	return gaugeSeries(t, metrics.FaultQuarantineBreakerState)
 }
 
-// gaugeSeries returns every series of a single-label gauge vector by its label value.
+// gaugeSeries returns every series of a breaker gauge vector by the value of its label
+// that is not the group label.
 func gaugeSeries(t *testing.T, vec *prometheus.GaugeVec) map[string]float64 {
 	t.Helper()
 
-	ch := make(chan prometheus.Metric, 8)
-	vec.Collect(ch)
-	close(ch)
-
 	series := map[string]float64{}
-	for m := range ch {
+	for _, m := range collectMetrics(vec.Collect) {
 		pb := &dto.Metric{}
 		require.NoError(t, m.Write(pb))
-		series[pb.GetLabel()[0].GetValue()] = pb.GetGauge().GetValue()
+		// The group label names the breaker. These tests have one breaker, so the key is
+		// the value of the other label.
+		for _, label := range pb.GetLabel() {
+			if label.GetName() != "group" {
+				series[label.GetValue()] = pb.GetGauge().GetValue()
+			}
+		}
 	}
 
 	return series
@@ -1150,6 +1202,12 @@ func TestBreakerStateGauge_FollowsTripAndForceState(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, tripped)
 	assert.Equal(t, map[string]float64{string(StateTripped): 1}, breakerStateSeries(t))
+	assert.Equal(t, float64(10),
+		getGaugeValue(t, metrics.FaultQuarantineBreakerNodes.WithLabelValues(DefaultGroup)),
+		"the evaluation that trips the breaker sets the node count")
+	assert.Equal(t, 0.5,
+		getGaugeValue(t, metrics.FaultQuarantineBreakerUtilization.WithLabelValues(DefaultGroup)),
+		"the evaluation that trips the breaker sets the utilization")
 
 	require.NoError(t, b.ForceState(ctx, StateClosed))
 	assert.Equal(t, map[string]float64{string(StateClosed): 1}, breakerStateSeries(t))
@@ -1157,6 +1215,10 @@ func TestBreakerStateGauge_FollowsTripAndForceState(t *testing.T) {
 
 func newNoGPUNodeBreaker(t *testing.T, ctx context.Context) *slidingWindowBreaker {
 	t.Helper()
+
+	// Each breaker sets only its own series of the threshold gauge, so a series of a
+	// breaker of an earlier test stays until a reset.
+	metrics.FaultQuarantineBreakerThresholdNodes.Reset()
 
 	k8sClient := setupTestClient(t)
 
@@ -1185,9 +1247,12 @@ func newNoGPUNodeBreaker(t *testing.T, ctx context.Context) *slidingWindowBreake
 
 func TestIsTripped_NoGPUNodes_StaysClosed(t *testing.T) {
 	ctx := context.Background()
+	metrics.FaultQuarantineBreakerState.Reset()
 	b := newNoGPUNodeBreaker(t, ctx)
 
-	metrics.SetFaultQuarantineBreakerThresholdNodes(5, string(boundMaxNodes))
+	metrics.SetFaultQuarantineBreakerThresholdNodes(DefaultGroup, 5, string(boundMaxNodes))
+	metrics.SetFaultQuarantineBreakerNodes(DefaultGroup, 10)
+	metrics.SetFaultQuarantineBreakerUtilization(DefaultGroup, 0.3)
 
 	for range 2 {
 		tripped, err := b.IsTripped(ctx)
@@ -1199,6 +1264,11 @@ func TestIsTripped_NoGPUNodes_StaysClosed(t *testing.T) {
 	assert.Equal(t, map[string]float64{string(boundNoGPUNodes): 1},
 		gaugeSeries(t, metrics.FaultQuarantineBreakerThresholdNodes),
 		"the threshold gauge must not keep a value from a nonzero node count")
+	assert.Zero(t, getGaugeValue(t, metrics.FaultQuarantineBreakerNodes.WithLabelValues(DefaultGroup)))
+	assert.Zero(t, getGaugeValue(t, metrics.FaultQuarantineBreakerUtilization.WithLabelValues(DefaultGroup)))
+	assert.Equal(t, map[string]float64{string(StateClosed): 1}, breakerStateSeries(t))
+	assert.Len(t, collectMetrics(metrics.FaultQuarantineBreakerState.Collect), 1,
+		"the evaluation sets the state of this breaker only")
 }
 
 func TestIsTripped_NoGPUNodesWithCordon_Trips(t *testing.T) {
@@ -1341,8 +1411,130 @@ func TestIsTripped_NodeCountError_ReturnsError(t *testing.T) {
 	b := newNoGPUNodeBreaker(t, ctx)
 	b.cfg.K8sClient = &failingTotalNodesClient{K8sClientOperations: b.cfg.K8sClient}
 
+	metrics.FaultQuarantineBreakerNodes.Reset()
+
 	tripped, err := b.IsTripped(ctx)
 	require.Error(t, err)
 	require.False(t, tripped)
 	require.Equal(t, StateClosed, b.CurrentState())
+	assert.Empty(t, collectMetrics(metrics.FaultQuarantineBreakerNodes.Collect),
+		"a node count that the breaker cannot read must not be reported as a count")
+}
+
+// TestIsTripped_GroupConfigured_ReportsEachGaugeWithThatGroup has the one breaker with a name
+// in its configuration. The standing bound trips it, so the evaluation sets each gauge.
+func TestIsTripped_GroupConfigured_ReportsEachGaugeWithThatGroup(t *testing.T) {
+	ctx := context.Background()
+
+	k8sClient := setupTestClient(t)
+	k8sClient.cordonedNodes = 2
+
+	nodeName := fmt.Sprintf("group-node-%s", generateTestID()[:6])
+	createTestNode(ctx, t, nodeName)
+
+	t.Cleanup(func() {
+		_ = testClient.CoreV1().Nodes().Delete(context.Background(), nodeName, metav1.DeleteOptions{})
+	})
+
+	require.Eventually(t, func() bool {
+		n, err := k8sClient.GetTotalNodes(ctx)
+		return err == nil && n == 1
+	}, 5*time.Second, 50*time.Millisecond, "NodeInformer should see the test node")
+
+	configMapName := "test-group-" + generateTestID()[:8]
+
+	b, err := NewSlidingWindowBreaker(ctx, Config{
+		Window:               time.Minute,
+		TripMaxCordonedNodes: 2,
+		Group:                "lpu",
+		K8sClient:            k8sClient,
+		ConfigMapName:        configMapName,
+		ConfigMapNamespace:   "default",
+	})
+	require.NoError(t, err)
+
+	t.Cleanup(func() {
+		_ = testClient.CoreV1().ConfigMaps("default").Delete(
+			context.Background(), configMapName, metav1.DeleteOptions{})
+
+		// The other tests read the series of the default breaker only.
+		metrics.FaultQuarantineBreakerState.Reset()
+		metrics.FaultQuarantineBreakerUtilization.Reset()
+		metrics.FaultQuarantineBreakerThresholdNodes.Reset()
+		metrics.FaultQuarantineBreakerNodes.Reset()
+		metrics.FaultQuarantineBreakerCordonedNodes.Reset()
+		metrics.FaultQuarantineBreakerCordonedThresholdNodes.Reset()
+	})
+
+	assert.Equal(t, float64(1),
+		getGaugeValue(t, metrics.FaultQuarantineBreakerState.WithLabelValues("lpu", string(StateClosed))),
+		"the breaker reports its state before the first evaluation")
+
+	b.AddCordonEvent("node0")
+
+	tripped, err := b.IsTripped(ctx)
+	require.NoError(t, err)
+	require.True(t, tripped)
+
+	bound := string(boundMaxCordonedNodes)
+
+	assert.Equal(t, float64(1),
+		getGaugeValue(t, metrics.FaultQuarantineBreakerState.WithLabelValues("lpu", string(StateTripped))))
+	assert.Equal(t, float64(1), getGaugeValue(t, metrics.FaultQuarantineBreakerNodes.WithLabelValues("lpu")))
+	assert.Equal(t, float64(1), getGaugeValue(t, metrics.FaultQuarantineBreakerUtilization.WithLabelValues("lpu")))
+	assert.Equal(t, float64(2),
+		getGaugeValue(t, metrics.FaultQuarantineBreakerThresholdNodes.WithLabelValues("lpu", bound)))
+	assert.Equal(t, float64(2), getGaugeValue(t, metrics.FaultQuarantineBreakerCordonedNodes.WithLabelValues("lpu")))
+	assert.Equal(t, float64(2),
+		getGaugeValue(t, metrics.FaultQuarantineBreakerCordonedThresholdNodes.WithLabelValues("lpu", bound)))
+}
+
+// A TRIPPED breaker does not evaluate its bounds, so it keeps the last standing count.
+func TestIsTripped_AlreadyTripped_KeepsTheLastStandingCount(t *testing.T) {
+	ctx := context.Background()
+	b, k8sClient := newStandingBoundBreaker(t, ctx, 3, 0, 3, nil)
+
+	tripped, err := b.IsTripped(ctx)
+	require.NoError(t, err)
+	require.True(t, tripped)
+
+	k8sClient.cordonedNodes = 7
+
+	tripped, err = b.IsTripped(ctx)
+	require.NoError(t, err)
+	require.True(t, tripped)
+	assert.Equal(t, float64(3),
+		getGaugeValue(t, metrics.FaultQuarantineBreakerCordonedNodes.WithLabelValues(DefaultGroup)))
+}
+
+// One node and 100% give a limit of one node, which the floor raises to 2. The standing
+// threshold gauge reports the limit after the floor.
+func TestIsTripped_StandingFloor_ReportsTheStandingThresholdAfterTheFloor(t *testing.T) {
+	ctx := context.Background()
+	b, _ := newStandingBoundBreaker(t, ctx, 0, 100, 1, nil)
+	b.(*slidingWindowBreaker).cfg.StandingFloor = 2
+
+	tripped, err := b.IsTripped(ctx)
+	require.NoError(t, err)
+	require.False(t, tripped)
+	assert.Equal(t, map[string]float64{string(boundMaxCordonedPercentage): 2},
+		gaugeSeries(t, metrics.FaultQuarantineBreakerCordonedThresholdNodes))
+}
+
+// A breaker with no managed node does not read the number of quarantined nodes, so it
+// reports no standing gauge.
+func TestIsTripped_NoManagedNodes_ReportsNoStandingGauges(t *testing.T) {
+	ctx := context.Background()
+	b := newNoGPUNodeBreaker(t, ctx)
+	b.cfg.TripMaxCordonedNodes = 2
+	b.cfg.K8sClient.(*testK8sClient).cordonedNodes = 3
+
+	metrics.FaultQuarantineBreakerCordonedNodes.Reset()
+	metrics.FaultQuarantineBreakerCordonedThresholdNodes.Reset()
+
+	tripped, err := b.IsTripped(ctx)
+	require.NoError(t, err)
+	require.False(t, tripped)
+	assert.Empty(t, collectMetrics(metrics.FaultQuarantineBreakerCordonedNodes.Collect))
+	assert.Empty(t, collectMetrics(metrics.FaultQuarantineBreakerCordonedThresholdNodes.Collect))
 }

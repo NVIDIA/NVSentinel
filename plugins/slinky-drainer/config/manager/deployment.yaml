@@ -18,6 +18,8 @@ spec:
         app: slinky-drainer
         app.kubernetes.io/name: slinky-drainer
         app.kubernetes.io/component: controller
+        # Selected by the chart's metrics-access NetworkPolicy in this namespace.
+        nvsentinel.nvidia.com/managed: "true"
       annotations:
         kubectl.kubernetes.io/default-container: controller
     spec:

@@ -344,8 +344,8 @@ Its local variables are set inside the define, which cannot see the caller's.
 {{- end }}
       containers:
       - name: mongo-client
-        image: "{{ $helperImages.mongosh.repository }}:{{ $helperImages.mongosh.tag }}"
-        imagePullPolicy: {{ $helperImages.mongosh.pullPolicy }}
+        image: {{ include "nvsentinel.mongoshImage" $helperImages.mongosh | quote }}
+        imagePullPolicy: {{ ($helperImages.mongosh).pullPolicy | default "IfNotPresent" }}
         command:
           - sh
           - -c
@@ -450,6 +450,9 @@ Its local variables are set inside the define, which cannot see the caller's.
             echo "mongodb user creation completed."
             echo "=============================="
         env:
+          # mongosh writes its runtime state under $HOME. /tmp is writable for any UID.
+          - name: HOME
+            value: /tmp
 {{- if .Values.usePerconaOperator }}
           - name: MONGODB_CLUSTER_MONITOR_USER
             valueFrom:

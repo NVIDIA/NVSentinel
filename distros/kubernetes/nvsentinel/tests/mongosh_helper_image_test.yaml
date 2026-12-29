@@ -1,0 +1,630 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Three consumers pick a mongosh helper image: mongodb.helperImages.mongosh and
+# psmdb.helperImages.mongosh in mongodb-store, and the external MongoDB setup Job
+# through global.datastore.setupJob.image. These cases pin:
+#   - the default of all three, a maintained multi-arch image
+#   - the override rule: both halves set wins; if only one of repository and tag
+#     is set, the other comes from ghcr.io/rtsp/docker-mongosh:2.5.2, so values
+#     written against that default keep the image they name
+#   - what the Jobs need from the image: sh -c, cat to /tmp, HOME=/tmp, and
+#     mongosh with TLS, SCRAM-SHA-256 and MONGODB-X509
+#
+# Lives in the umbrella suite because the mongodb-store Job calls umbrella
+# helpers, so it cannot render with the subchart alone.
+suite: mongosh helper images
+release:
+  name: nvsentinel
+  namespace: nvsentinel
+tests:
+  - it: uses the default image and a writable HOME for the Bitnami init Job
+    template: charts/mongodb-store/templates/jobs.yaml
+    set:
+      global.mongodbStore.enabled: true
+      mongodb-store.useBitnami: true
+      mongodb-store.usePerconaOperator: false
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].name
+          value: mongo-client
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: docker.io/percona/percona-server-mongodb:8.0.40-17
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: IfNotPresent
+      - equal:
+          path: spec.template.spec.containers[0].command[0]
+          value: sh
+      - equal:
+          path: spec.template.spec.containers[0].command[1]
+          value: -c
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: HOME
+            value: /tmp
+
+  - it: uses a full image override for the Bitnami init Job
+    template: charts/mongodb-store/templates/jobs.yaml
+    set:
+      global.mongodbStore.enabled: true
+      mongodb-store.useBitnami: true
+      mongodb-store.usePerconaOperator: false
+      mongodb-store.mongodb.helperImages.mongosh.repository: registry.example.com/mirror/mongosh
+      mongodb-store.mongodb.helperImages.mongosh.tag: "1.2.3"
+      mongodb-store.mongodb.helperImages.mongosh.pullPolicy: Always
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: registry.example.com/mirror/mongosh:1.2.3
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: Always
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: HOME
+            value: /tmp
+
+  - it: pairs a tag set alone with the docker-mongosh repository for the Bitnami init Job
+    template: charts/mongodb-store/templates/jobs.yaml
+    set:
+      global.mongodbStore.enabled: true
+      mongodb-store.useBitnami: true
+      mongodb-store.usePerconaOperator: false
+      mongodb-store.mongodb.helperImages.mongosh.tag: "2.5.0"
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/rtsp/docker-mongosh:2.5.0
+
+  - it: treats an unquoted numeric tag 0 as set for the Bitnami init Job
+    template: charts/mongodb-store/templates/jobs.yaml
+    set:
+      global.mongodbStore.enabled: true
+      mongodb-store.useBitnami: true
+      mongodb-store.usePerconaOperator: false
+      mongodb-store.mongodb.helperImages.mongosh.tag: 0
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/rtsp/docker-mongosh:0
+
+  - it: pairs a repository set alone with the docker-mongosh tag for the Bitnami init Job
+    template: charts/mongodb-store/templates/jobs.yaml
+    set:
+      global.mongodbStore.enabled: true
+      mongodb-store.useBitnami: true
+      mongodb-store.usePerconaOperator: false
+      mongodb-store.mongodb.helperImages.mongosh.repository: registry.example.com/mirror/mongosh
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: registry.example.com/mirror/mongosh:2.5.2
+
+  - it: keeps the default image when only pullPolicy is set for the Bitnami init Job
+    template: charts/mongodb-store/templates/jobs.yaml
+    set:
+      global.mongodbStore.enabled: true
+      mongodb-store.useBitnami: true
+      mongodb-store.usePerconaOperator: false
+      mongodb-store.mongodb.helperImages.mongosh.pullPolicy: Always
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: docker.io/percona/percona-server-mongodb:8.0.40-17
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: Always
+
+  - it: treats null and blank values as unset for the Bitnami init Job
+    template: charts/mongodb-store/templates/jobs.yaml
+    set:
+      global.mongodbStore.enabled: true
+      mongodb-store.useBitnami: true
+      mongodb-store.usePerconaOperator: false
+      mongodb-store.mongodb.helperImages.mongosh.repository: null
+      mongodb-store.mongodb.helperImages.mongosh.tag: "  "
+      mongodb-store.mongodb.helperImages.mongosh.pullPolicy: null
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: docker.io/percona/percona-server-mongodb:8.0.40-17
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: IfNotPresent
+
+  - it: uses the default image when the image map is null for the Bitnami init Job
+    template: charts/mongodb-store/templates/jobs.yaml
+    set:
+      global.mongodbStore.enabled: true
+      mongodb-store.useBitnami: true
+      mongodb-store.usePerconaOperator: false
+      mongodb-store.mongodb.helperImages.mongosh: null
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: docker.io/percona/percona-server-mongodb:8.0.40-17
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: IfNotPresent
+
+  - it: uses the default image and a writable HOME for the Percona init Job
+    template: charts/mongodb-store/templates/jobs.yaml
+    set:
+      global.mongodbStore.enabled: true
+      mongodb-store.useBitnami: false
+      mongodb-store.usePerconaOperator: true
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].name
+          value: mongo-client
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: docker.io/percona/percona-server-mongodb:8.0.40-17
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: IfNotPresent
+      - equal:
+          path: spec.template.spec.containers[0].command[0]
+          value: sh
+      - equal:
+          path: spec.template.spec.containers[0].command[1]
+          value: -c
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: HOME
+            value: /tmp
+
+  - it: uses a full image override for the Percona init Job
+    template: charts/mongodb-store/templates/jobs.yaml
+    set:
+      global.mongodbStore.enabled: true
+      mongodb-store.useBitnami: false
+      mongodb-store.usePerconaOperator: true
+      mongodb-store.psmdb.helperImages.mongosh.repository: registry.example.com/mirror/mongosh
+      mongodb-store.psmdb.helperImages.mongosh.tag: "1.2.3"
+      mongodb-store.psmdb.helperImages.mongosh.pullPolicy: Always
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: registry.example.com/mirror/mongosh:1.2.3
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: Always
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: HOME
+            value: /tmp
+
+  - it: pairs a tag set alone with the docker-mongosh repository for the Percona init Job
+    template: charts/mongodb-store/templates/jobs.yaml
+    set:
+      global.mongodbStore.enabled: true
+      mongodb-store.useBitnami: false
+      mongodb-store.usePerconaOperator: true
+      mongodb-store.psmdb.helperImages.mongosh.tag: "2.5.0"
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/rtsp/docker-mongosh:2.5.0
+
+  - it: treats an unquoted numeric tag 0 as set for the Percona init Job
+    template: charts/mongodb-store/templates/jobs.yaml
+    set:
+      global.mongodbStore.enabled: true
+      mongodb-store.useBitnami: false
+      mongodb-store.usePerconaOperator: true
+      mongodb-store.psmdb.helperImages.mongosh.tag: 0
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/rtsp/docker-mongosh:0
+
+  - it: pairs a repository set alone with the docker-mongosh tag for the Percona init Job
+    template: charts/mongodb-store/templates/jobs.yaml
+    set:
+      global.mongodbStore.enabled: true
+      mongodb-store.useBitnami: false
+      mongodb-store.usePerconaOperator: true
+      mongodb-store.psmdb.helperImages.mongosh.repository: registry.example.com/mirror/mongosh
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: registry.example.com/mirror/mongosh:2.5.2
+
+  - it: keeps the default image when only pullPolicy is set for the Percona init Job
+    template: charts/mongodb-store/templates/jobs.yaml
+    set:
+      global.mongodbStore.enabled: true
+      mongodb-store.useBitnami: false
+      mongodb-store.usePerconaOperator: true
+      mongodb-store.psmdb.helperImages.mongosh.pullPolicy: Always
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: docker.io/percona/percona-server-mongodb:8.0.40-17
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: Always
+
+  - it: treats null and blank values as unset for the Percona init Job
+    template: charts/mongodb-store/templates/jobs.yaml
+    set:
+      global.mongodbStore.enabled: true
+      mongodb-store.useBitnami: false
+      mongodb-store.usePerconaOperator: true
+      mongodb-store.psmdb.helperImages.mongosh.repository: null
+      mongodb-store.psmdb.helperImages.mongosh.tag: "  "
+      mongodb-store.psmdb.helperImages.mongosh.pullPolicy: null
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: docker.io/percona/percona-server-mongodb:8.0.40-17
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: IfNotPresent
+
+  - it: uses the default image when the image map is null for the Percona init Job
+    template: charts/mongodb-store/templates/jobs.yaml
+    set:
+      global.mongodbStore.enabled: true
+      mongodb-store.useBitnami: false
+      mongodb-store.usePerconaOperator: true
+      mongodb-store.psmdb.helperImages.mongosh: null
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: docker.io/percona/percona-server-mongodb:8.0.40-17
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: IfNotPresent
+
+  - it: uses the default image and a writable HOME for the external setup Job
+    template: templates/job-external-mongodb-setup.yaml
+    set:
+      global.mongodbStore.enabled: false
+      global.datastore.provider: mongodb
+      global.datastore.credentialsFromSecret.name: external-mongodb
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].name
+          value: mongo-setup
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: docker.io/percona/percona-server-mongodb:8.0.40-17
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: IfNotPresent
+      - equal:
+          path: spec.template.spec.containers[0].command[0]
+          value: sh
+      - equal:
+          path: spec.template.spec.containers[0].command[1]
+          value: -c
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: HOME
+            value: /tmp
+
+  - it: uses a full image override for the external setup Job
+    template: templates/job-external-mongodb-setup.yaml
+    set:
+      global.mongodbStore.enabled: false
+      global.datastore.provider: mongodb
+      global.datastore.credentialsFromSecret.name: external-mongodb
+      global.datastore.setupJob.image.repository: registry.example.com/mirror/mongosh
+      global.datastore.setupJob.image.tag: "1.2.3"
+      global.datastore.setupJob.image.pullPolicy: Always
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: registry.example.com/mirror/mongosh:1.2.3
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: Always
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: HOME
+            value: /tmp
+
+  - it: pairs a tag set alone with the docker-mongosh repository for the external setup Job
+    template: templates/job-external-mongodb-setup.yaml
+    set:
+      global.mongodbStore.enabled: false
+      global.datastore.provider: mongodb
+      global.datastore.credentialsFromSecret.name: external-mongodb
+      global.datastore.setupJob.image.tag: "2.5.0"
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/rtsp/docker-mongosh:2.5.0
+
+  - it: treats an unquoted numeric tag 0 as set for the external setup Job
+    template: templates/job-external-mongodb-setup.yaml
+    set:
+      global.mongodbStore.enabled: false
+      global.datastore.provider: mongodb
+      global.datastore.credentialsFromSecret.name: external-mongodb
+      global.datastore.setupJob.image.tag: 0
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/rtsp/docker-mongosh:0
+
+  - it: pairs a repository set alone with the docker-mongosh tag for the external setup Job
+    template: templates/job-external-mongodb-setup.yaml
+    set:
+      global.mongodbStore.enabled: false
+      global.datastore.provider: mongodb
+      global.datastore.credentialsFromSecret.name: external-mongodb
+      global.datastore.setupJob.image.repository: registry.example.com/mirror/mongosh
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: registry.example.com/mirror/mongosh:2.5.2
+
+  - it: keeps the default image when only pullPolicy is set for the external setup Job
+    template: templates/job-external-mongodb-setup.yaml
+    set:
+      global.mongodbStore.enabled: false
+      global.datastore.provider: mongodb
+      global.datastore.credentialsFromSecret.name: external-mongodb
+      global.datastore.setupJob.image.pullPolicy: Always
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: docker.io/percona/percona-server-mongodb:8.0.40-17
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: Always
+
+  - it: treats null and blank values as unset for the external setup Job
+    template: templates/job-external-mongodb-setup.yaml
+    set:
+      global.mongodbStore.enabled: false
+      global.datastore.provider: mongodb
+      global.datastore.credentialsFromSecret.name: external-mongodb
+      global.datastore.setupJob.image.repository: null
+      global.datastore.setupJob.image.tag: "  "
+      global.datastore.setupJob.image.pullPolicy: null
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: docker.io/percona/percona-server-mongodb:8.0.40-17
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: IfNotPresent
+
+  - it: uses the default image when the image map is null for the external setup Job
+    template: templates/job-external-mongodb-setup.yaml
+    set:
+      global.mongodbStore.enabled: false
+      global.datastore.provider: mongodb
+      global.datastore.credentialsFromSecret.name: external-mongodb
+      global.datastore.setupJob.image: null
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: docker.io/percona/percona-server-mongodb:8.0.40-17
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: IfNotPresent
+
+  - it: ignores the Bitnami image values with the Percona operator
+    template: charts/mongodb-store/templates/jobs.yaml
+    set:
+      global.mongodbStore.enabled: true
+      mongodb-store.useBitnami: false
+      mongodb-store.usePerconaOperator: true
+      mongodb-store.mongodb.helperImages.mongosh.repository: registry.example.com/unused
+      mongodb-store.mongodb.helperImages.mongosh.tag: "0.0.0"
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: docker.io/percona/percona-server-mongodb:8.0.40-17
+
+  - it: authenticates with SCRAM-SHA-256 over TLS in the Bitnami init Job
+    template: charts/mongodb-store/templates/jobs.yaml
+    set:
+      global.mongodbStore.enabled: true
+      mongodb-store.useBitnami: true
+      mongodb-store.usePerconaOperator: false
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'cat /certs/tls\.crt /certs/tls\.key > /tmp/tls\.pem'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '--authenticationMechanism SCRAM-SHA-256'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '--tls \\\n\s+--tlsCAFile /certs/ca\.crt \\\n\s+--tlsCertificateKeyFile /tmp/tls\.pem'
+
+  - it: passes no TLS flags in the Bitnami init Job when TLS is off
+    template: charts/mongodb-store/templates/jobs.yaml
+    set:
+      global.mongodbStore.enabled: true
+      mongodb-store.useBitnami: true
+      mongodb-store.usePerconaOperator: false
+      mongodb-store.mongodb.tls.enabled: false
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '--tls'
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '/tmp/tls\.pem'
+
+  - it: authenticates with SCRAM-SHA-256 over TLS in the Percona init Job
+    template: charts/mongodb-store/templates/jobs.yaml
+    set:
+      global.mongodbStore.enabled: true
+      mongodb-store.useBitnami: false
+      mongodb-store.usePerconaOperator: true
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'cat /certs/tls\.crt /certs/tls\.key > /tmp/tls\.pem'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '--authenticationMechanism SCRAM-SHA-256'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '--tls \\\n\s+--tlsCAFile /certs/ca\.crt \\\n\s+--tlsCertificateKeyFile /tmp/tls\.pem'
+
+  # Without a CA Secret nothing is mounted, so mongosh verifies the server against
+  # the CA certificates of the image.
+  - it: authenticates with SCRAM-SHA-256 and the system CA bundle in the external setup Job
+    template: templates/job-external-mongodb-setup.yaml
+    set:
+      global.mongodbStore.enabled: false
+      global.datastore.provider: mongodb
+      global.datastore.credentialsFromSecret.name: external-mongodb
+      global.datastore.setupJob.adminSecret: mongo-admin
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: MONGODB_TLS_ENABLED
+            value: "true"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: MONGODB_AUTH_MECHANISM
+            value: scram
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: MONGODB_ADMIN_USERNAME
+            valueFrom:
+              secretKeyRef:
+                name: mongo-admin
+                key: username
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '--authenticationMechanism SCRAM-SHA-256'
+      - notExists:
+          path: spec.template.spec.containers[0].volumeMounts
+
+  - it: authenticates with MONGODB-X509 in the external setup Job
+    template: templates/job-external-mongodb-setup.yaml
+    set:
+      global.mongodbStore.enabled: false
+      global.datastore.provider: mongodb
+      global.datastore.credentialsFromSecret.name: external-mongodb
+      global.datastore.auth.mechanism: x509
+      global.datastore.auth.clientCertSecretName: mongo-client-cert
+      global.datastore.tls.caSecretName: mongo-ca
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: MONGODB_AUTH_MECHANISM
+            value: x509
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: HOME
+            value: /tmp
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'cat /client-certs/tls\.crt /client-certs/tls\.key > /tmp/client\.pem'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '--tlsCertificateKeyFile /tmp/client\.pem'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '--authenticationMechanism MONGODB-X509'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '--tlsCAFile /ca-certs/ca\.crt'
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: mongo-client-certs
+            mountPath: /client-certs
+            readOnly: true
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: mongo-ca-certs
+            mountPath: /ca-certs
+            readOnly: true
