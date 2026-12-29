@@ -490,7 +490,7 @@ func (r *FaultRemediationReconciler) qualifyingFault(p *nodePass, rec *datastore
 		case fgc != nil && owner:
 			return f, fgc, false
 		case owner && later:
-			return datastore.NodeFault{}, nil, true // one fault per key, so no other fault of the ladder is open
+			return datastore.NodeFault{}, nil, true // the fault of the ladder can qualify later, so no other fault takes it
 		case fgc == nil:
 			wait = wait || later
 		case gc == nil:
