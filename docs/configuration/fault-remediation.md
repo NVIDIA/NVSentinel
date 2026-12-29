@@ -450,9 +450,16 @@ Fault-remediation evaluates the rule sets at the same point as for a stop. For a
 
 Fault-remediation records the name of the rule set and the selected entry on the health event, before it runs the log collector. A retry of the same health event keeps the entry, and it does not evaluate the rule sets again. So if you change a node label or a rule set while a maintenance CR runs, that CR continues.
 
-A rule set takes precedence over an [escalation ladder](#escalation-ladders). When a health event with a ladder matches a rule set with `action`, fault-remediation runs the selected entry and does not start the ladder for that health event.
+A rule set takes precedence over an [escalation ladder](#escalation-ladders). When a health event with a ladder matches a rule set with `action`, fault-remediation runs the selected entry and does not start the ladder for that health event. If the fault is already on its ladder, the rule set does not interrupt a repair that has the node:
+
+- While the maintenance CR of the current tier runs, the health event waits. A health event from the time of a successful repair is closed as remediated.
+- After `CONTACT_SUPPORT`, or after a failed `ExternalRemediationRequest` that nobody deleted, the node stays with the operator or the external system. Fault-remediation does not run the selected entry.
 
 **Partial drains.** With `partialDrainEnabled`, node-drainer evicts only the pods that use the failed GPU for a `COMPONENT_RESET` health event. If a rule set selects an entry that acts on the full node for such a health event, for example a reboot or a VM replacement, the drain does not cover the action. Fault-remediation does not create the maintenance CR, because it would stop pods that were not evicted. It retries the health event until the configuration changes or the quarantine ends. Select an entry with the same `impactedEntityScope` for these health events, or match a rule only on health events that get a full drain.
+
+A health event that an older node-drainer drained has no record of the drain scope. If the action of such a health event can get a partial drain, fault-remediation treats the drain as partial when a rule set selects the entry.
+
+**Rollback.** A fault-remediation version without action rule sets ignores the recorded rule set name. If a health event with a ladder has a recorded entry but no maintenance CR yet, the older version can run a tier of the ladder instead. Before you roll back, remove the action rule sets, and wait until the health events that they matched have their maintenance CRs.
 
 A health event that a [node-drainer stop rule set](./node-drainer-rule-sets.md) stopped never reaches fault-remediation, because node-drainer does not drain the node.
 

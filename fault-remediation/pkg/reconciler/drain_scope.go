@@ -24,6 +24,7 @@ import (
 	oteltrace "go.opentelemetry.io/otel/trace"
 	ctrl "sigs.k8s.io/controller-runtime"
 
+	"github.com/nvidia/nvsentinel/commons/pkg/drain"
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/common"
@@ -54,6 +55,25 @@ func drainCoversAction(decision *protos.DrainDecision, groupConfig *common.Equiv
 		groupConfig.ImpactedEntityScopeValue == drained.GetEntityValue()
 }
 
+// eventDrain returns the drain decision that the action of the event is checked against. A rule set can replace a
+// scoped action with an action on the full node. An event without a drain decision does not show whether its drain was
+// partial, so for a rule set's action the drain counts as partial when the event's own action is scoped.
+func (r *FaultRemediationReconciler) eventDrain(doc *events.HealthEventDoc) *protos.DrainDecision {
+	recorded := doc.HealthEventStatus.GetDrainDecision()
+	if recorded != nil || doc.RuleSet == "" {
+		return recorded
+	}
+
+	// An error means that the event has no entity of the scoped type. node-drainer does not drain such an event.
+	scope, err := drain.PartialDrainEntity(doc.HealthEvent, true,
+		r.Config.RemediationClient.GetConfig().PartialRemediationEntityTypes)
+	if err != nil || scope == nil {
+		return nil
+	}
+
+	return &protos.DrainDecision{Scope: scope}
+}
+
 // tryRejectUncoveredEvent returns (result, err, true) when the event's partial drain does not cover its
 // action. The event is retried with ErrDrainDoesNotCoverAction and gets no CR and no decision, so a fix to
 // the configuration lets it continue while the quarantine holds the event. Once the node is deleted, or its
@@ -69,7 +89,8 @@ func (r *FaultRemediationReconciler) tryRejectUncoveredEvent(
 	watcherInstance datastore.ChangeStreamWatcher,
 	healthEventStore datastore.HealthEventStore,
 ) (ctrl.Result, error, bool) {
-	if drainCoversAction(healthEventWithStatus.HealthEventStatus.GetDrainDecision(), groupConfig) {
+	drained := r.eventDrain(healthEventWithStatus)
+	if drainCoversAction(drained, groupConfig) {
 		return ctrl.Result{}, nil, false
 	}
 
@@ -106,16 +127,15 @@ func (r *FaultRemediationReconciler) tryRejectUncoveredEvent(
 		return res, err, true
 	}
 
-	return ctrl.Result{}, recordDrainScopeMismatch(ctx, span, healthEventWithStatus, groupConfig), true
+	return ctrl.Result{}, recordDrainScopeMismatch(ctx, span, healthEventWithStatus, drained.GetScope(), groupConfig), true
 }
 
 // recordDrainScopeMismatch logs and counts an event whose partial drain does not cover its action, and
 // returns ErrDrainDoesNotCoverAction.
 func recordDrainScopeMismatch(ctx context.Context, span oteltrace.Span, healthEventWithStatus *events.HealthEventDoc,
-	groupConfig *common.EquivalenceGroupConfig) error {
+	drained *protos.Entity, groupConfig *common.EquivalenceGroupConfig) error {
 	nodeName := healthEventWithStatus.HealthEvent.GetNodeName()
 	action := healthEventWithStatus.ActionName()
-	drained := healthEventWithStatus.HealthEventStatus.GetDrainDecision().GetScope()
 
 	err := fmt.Errorf("%w: event %s drained only %s %s, and action %s acts on %s",
 		ErrDrainDoesNotCoverAction, healthEventWithStatus.ID, drained.GetEntityType(), drained.GetEntityValue(),

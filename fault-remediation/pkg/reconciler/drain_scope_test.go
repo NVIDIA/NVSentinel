@@ -392,3 +392,41 @@ func TestHandleRemediationEvent_DrainCoversAction_Continues(t *testing.T) {
 		})
 	}
 }
+
+// An event without a drain decision does not show whether its drain was partial. When a rule set replaces its scoped
+// action, the drain covers only an action on the same entity. Without a rule set, the event is not checked.
+func TestEventDrain_NoDrainDecision_IsPartialForTheActionOfARuleSet(t *testing.T) {
+	fullNode := &common.EquivalenceGroupConfig{EffectiveEquivalenceGroup: "restart"}
+	sameGPU := &common.EquivalenceGroupConfig{ImpactedEntityScope: "GPU_UUID", ImpactedEntityScopeValue: "GPU-1"}
+
+	tests := []struct {
+		name     string
+		action   protos.RecommendedAction
+		ruleSet  string
+		decision *protos.DrainDecision
+		group    *common.EquivalenceGroupConfig
+		want     bool
+	}{
+		{name: "a rule set widens a scoped action", action: protos.RecommendedAction_COMPONENT_RESET,
+			ruleSet: "partner-repair", group: fullNode, want: false},
+		{name: "a rule set keeps the entity", action: protos.RecommendedAction_COMPONENT_RESET,
+			ruleSet: "partner-repair", group: sameGPU, want: true},
+		{name: "a recorded full drain", action: protos.RecommendedAction_COMPONENT_RESET, ruleSet: "partner-repair",
+			decision: &protos.DrainDecision{Method: model.DrainMethodBuiltIn}, group: fullNode, want: true},
+		{name: "the own action acts on the full node", action: protos.RecommendedAction_RESTART_BM,
+			ruleSet: "partner-repair", group: fullNode, want: true},
+		{name: "no rule set", action: protos.RecommendedAction_COMPONENT_RESET, group: fullNode, want: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := NewFaultRemediationReconciler(nil, nil, nil, ReconcilerConfig{
+				RemediationClient: &MockK8sClient{configOverride: scopedResetConfig()}}, false)
+			doc := componentResetDoc("event", "node-a", "GPU-1", tt.decision)
+			doc.HealthEvent.RecommendedAction = tt.action
+			doc.RuleSet = tt.ruleSet
+
+			assert.Equal(t, tt.want, drainCoversAction(r.eventDrain(doc), tt.group))
+		})
+	}
+}
