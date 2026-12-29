@@ -139,7 +139,7 @@ func (t *dcgmTracker) findReplacedGPUs(current map[string]string, p *dcgmPlan) {
 		}
 
 		successor := gpuInSlot(current, slot)
-		if _, known := saved.gpus[successor]; successor == "" || known {
+		if successor == "" || saved.gpus[successor] != "" { // none there, or a GPU from another slot
 			next.gpus[uuid] = slot
 
 			continue

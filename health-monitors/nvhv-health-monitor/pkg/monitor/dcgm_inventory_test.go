@@ -288,3 +288,20 @@ func TestDCGMInventory_ReplacedGPUCollectionOutageRecoversWithItsPublishedEntiti
 	require.Len(t, recoveries, 1)
 	assert.Equal(t, gpuEntities("", "GPU-OLD"), recoveries[0].EntitiesImpacted)
 }
+
+// The new GPU first fails to collect and names only its UUID. It is found as the
+// replacement once a result names its slot.
+func TestDCGMInventory_ReplacementFirstReportsWithoutItsPCIAddress(t *testing.T) {
+	h := newDCGMHarness(t, nil)
+	h.poll(memResult(verdict.Critical, "GPU-OLD", slot1))
+
+	h.restart()
+	h.poll(dcgmUnknownResult("dcgm_health_row_remap_failure", "gpu", []string{"GPU-NEW"}, "GPU is lost"))
+	assert.Empty(t, h.recoveriesOf("GPU-OLD", 0), "the slot of the new GPU is not known yet")
+	require.Equal(t, map[string]string{"GPU-OLD": slot1, "GPU-NEW": ""}, h.saved.DCGMInventory)
+
+	h.poll(memResult(verdict.Pass, "GPU-NEW", slot1))
+	assert.Equal(t, []string{DCGMWatchMem + " GPU-OLD@" + slot1}, h.recoveriesOf("GPU-OLD", 0))
+	assert.Equal(t, map[string]string{"GPU-NEW": slot1}, h.saved.DCGMInventory)
+	assert.Empty(t, h.saved.DCGMWatchFaults)
+}
