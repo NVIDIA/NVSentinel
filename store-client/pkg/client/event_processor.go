@@ -197,6 +197,19 @@ func (p *DefaultEventProcessor) processEvents(ctx context.Context) error {
 	}
 }
 
+// recordID returns the record ID of the event's document, or an empty string when the event has none. A handler
+// that needs it reports the empty string itself.
+func recordID(event Event) string {
+	id, err := event.GetRecordUUID()
+	if err != nil {
+		slog.Debug("Event has no record ID", "error", err)
+
+		return ""
+	}
+
+	return id
+}
+
 // handleSingleEvent processes a single event.
 // IMPORTANT: Does NOT retry internally - handler is responsible for its own retries if needed.
 // This prevents retry-induced blocking of the event stream.
@@ -240,6 +253,8 @@ func (p *DefaultEventProcessor) handleSingleEvent(ctx context.Context, event Eve
 
 		return fmt.Errorf("failed to get document ID: %w", err)
 	}
+
+	healthEventWithStatus.RecordID = recordID(event)
 
 	slog.Debug("Processing event", "eventID", eventID, "event", healthEventWithStatus)
 

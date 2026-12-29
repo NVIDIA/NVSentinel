@@ -176,9 +176,18 @@ func TestMatchesEvent_BuilderPipelinesWithExists_FilterByProcessingStrategy(t *t
 		{
 			name:     "health-events-analyzer: STORE_AND_ANALYSE is processed",
 			pipeline: builder.BuildProcessableNonFatalUnhealthyInsertsPipeline(),
-			op:       "update",
+			op:       "insert",
 			event:    healthEventDoc(strategy(protos.ProcessingStrategy_STORE_AND_ANALYSE)),
 			expected: true,
+		},
+		{
+			// A status write of fault-quarantine, node-drainer or fault-remediation must not deliver the event to
+			// the analyzer again, or a rule that matched on the insert publishes its derived event again.
+			name:     "health-events-analyzer: update is not processed",
+			pipeline: builder.BuildProcessableNonFatalUnhealthyInsertsPipeline(),
+			op:       "update",
+			event:    healthEventDoc(nil),
+			expected: false,
 		},
 		{
 			name:     "health-events-analyzer: STORE_ONLY is not processed",
