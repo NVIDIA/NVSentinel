@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
@@ -67,7 +68,10 @@ func createInformerTestNode(t *testing.T, name, providerID string) {
 	require.NoError(t, err)
 
 	t.Cleanup(func() {
-		_ = nodes.Delete(context.Background(), name, metav1.DeleteOptions{})
+		err := nodes.Delete(context.Background(), name, metav1.DeleteOptions{})
+		if err != nil && !apierrors.IsNotFound(err) {
+			t.Errorf("failed to delete node %s: %v", name, err)
+		}
 	})
 }
 
@@ -106,8 +110,11 @@ func TestNodeInformer_UnrelatedUpdate_KeepsMapping(t *testing.T) {
 
 	ni := startInformerForTest(t, testK8sClient)
 
-	_, mapped := ni.GetNodeName(instanceID)
-	require.True(t, mapped)
+	require.Eventually(t, func() bool {
+		got, ok := ni.GetNodeName(instanceID)
+
+		return ok && got == nodeName
+	}, informerTestTimeout, informerTestTick)
 
 	patch := []byte(`{"metadata":{"labels":{"pool":"gpu"}}}`)
 	_, err := testK8sClient.CoreV1().Nodes().Patch(t.Context(), nodeName, types.MergePatchType, patch,

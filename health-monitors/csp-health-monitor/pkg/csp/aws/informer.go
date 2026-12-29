@@ -164,10 +164,18 @@ func (ni *NodeInformer) handleNodeDelete(node *v1.Node) {
 	}
 
 	ni.mu.Lock()
-	if ni.nodeNameToInstanceIDMap[instanceID] == node.Name {
+
+	mappedNode, ok := ni.nodeNameToInstanceIDMap[instanceID]
+	removed := ok && mappedNode == node.Name
+
+	if removed {
 		delete(ni.nodeNameToInstanceIDMap, instanceID)
 	}
 	ni.mu.Unlock()
+
+	if !removed {
+		return
+	}
 
 	slog.Info("Node removed from AWS instance map",
 		"node", node.Name,
