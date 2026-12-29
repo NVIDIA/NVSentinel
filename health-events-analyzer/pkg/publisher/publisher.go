@@ -33,7 +33,7 @@ import (
 )
 
 const (
-	agentName = "health-events-analyzer"
+	agentName = datastore.HealthEventsAnalyzerAgent
 
 	maxRetries int           = 5
 	delay      time.Duration = 5 * time.Second

@@ -21,7 +21,6 @@ import (
 	"cel.dev/cel-go/common/operators"
 	"cel.dev/cel-go/common/types"
 
-	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/store-client/pkg/query"
 )
 
@@ -33,6 +32,10 @@ func (c *compiler) operand(e ast.Expr) (operand, error) {
 	case ast.IdentKind:
 		if v, ok := c.vars[e.AsIdent()]; ok {
 			return literal(v, valString, fmt.Sprintf("%q", v)), nil
+		}
+
+		if c.group && e.AsIdent() == GroupVar {
+			return operand{kind: valString, text: GroupVar, value: func(trigger *input) any { return trigger.group }}, nil
 		}
 	case ast.ListKind:
 		return c.listLiteral(e)
@@ -123,16 +126,19 @@ func triggerSelect(name string) (operand, error) {
 		return operand{}, unsupported("field event.%s", name)
 	}
 
-	return operand{kind: ef.kind, text: "event." + name, value: ef.read}, nil
+	return operand{kind: ef.kind, text: "event." + name, value: func(trigger *input) any {
+		return ef.read(trigger.HealthEvent)
+	}}, nil
 }
 
 // Entity helpers of the vocabulary (see celevent.EnvOptions).
 const (
 	fnEntities = "entities"
 	fnEntity   = "entity"
+	fnRegister = "register"
 )
 
-var helpers = map[string]bool{fnEntities: true, fnEntity: true}
+var helpers = map[string]bool{fnEntities: true, fnEntity: true, fnRegister: true}
 
 // callOperand reads errorCode[0], and the entity helpers of e and event.
 func (c *compiler) callOperand(e ast.Expr) (operand, error) {
@@ -183,8 +189,11 @@ func (c *compiler) helperArg(call ast.CallExpr) (string, error) {
 }
 
 func storedEntityOperand(fn, name, text string) operand {
-	if fn == fnEntities {
+	switch fn {
+	case fnEntities:
 		return operand{isEntity: true, entities: name, text: text}
+	case fnRegister:
+		return operand{field: registerField(name), text: text}
 	}
 
 	return operand{field: entityField(name), text: text}
@@ -192,17 +201,22 @@ func storedEntityOperand(fn, name, text string) operand {
 
 func triggerEntityOperand(fn, name, text string) operand {
 	if fn == fnEntities {
-		return operand{kind: valList, text: text, value: func(trigger *protos.HealthEvent) any {
-			return entityValues(trigger, name)
+		return operand{kind: valList, text: text, value: func(trigger *input) any {
+			return entityValues(trigger.HealthEvent, name)
 		}}
 	}
 
-	return operand{kind: valString, nullable: true, text: text, value: func(trigger *protos.HealthEvent) any {
-		if values := entityValues(trigger, name); len(values) > 0 {
-			return values[0]
+	return operand{kind: valString, nullable: true, text: text, value: func(trigger *input) any {
+		values := entityValues(trigger.HealthEvent, name)
+
+		switch {
+		case len(values) == 0:
+			return nil
+		case fn == fnRegister:
+			return values[len(values)-1]
 		}
 
-		return nil
+		return values[0]
 	}}
 }
 
@@ -225,7 +239,7 @@ func (c *compiler) indexOperand(call ast.CallExpr) (operand, error) {
 	return operand{}, unsupported("index of %s", describe(list))
 }
 
-func triggerErrorCode0(trigger *protos.HealthEvent) any {
+func triggerErrorCode0(trigger *input) any {
 	if codes := trigger.GetErrorCode(); len(codes) > 0 {
 		return codes[0]
 	}
@@ -274,7 +288,7 @@ func (c *compiler) unrollAll(target ast.Expr, iterVar string, body ast.Expr) (no
 		return nil, err
 	}
 
-	if _, shadows := c.vars[iterVar]; shadows || iterVar == StoredVar || iterVar == TriggerVar {
+	if c.shadows(iterVar) {
 		return nil, unsupported("all() variable %s shadows another name", iterVar)
 	}
 
@@ -308,7 +322,7 @@ func (c *compiler) errorCodeExists(target ast.Expr, iterVar string, body ast.Exp
 		return nil, unsupported("exists() on %s; only e.errorCode.exists(c, c == v) is supported", describe(target))
 	}
 
-	if _, shadows := c.vars[iterVar]; shadows || iterVar == StoredVar || iterVar == TriggerVar {
+	if c.shadows(iterVar) {
 		return nil, unsupported("exists() variable %s shadows another name", iterVar)
 	}
 
@@ -350,7 +364,7 @@ func (c *compiler) errorCodeIn(e ast.Expr, list bool) (node, error) {
 		return nil, unsupported("e.errorCode.exists() with %s", o.text)
 	}
 
-	return leaf(func(trigger *protos.HealthEvent) query.Condition {
+	return leaf(func(trigger *input) query.Condition {
 		switch v := o.value(trigger).(type) {
 		case string:
 			return errorCodeCondition{values: []string{v}}
@@ -362,6 +376,13 @@ func (c *compiler) errorCodeIn(e ast.Expr, list bool) (node, error) {
 
 		return nil
 	}), nil
+}
+
+// shadows reports whether a macro variable hides another name of the expression.
+func (c *compiler) shadows(iterVar string) bool {
+	_, bound := c.vars[iterVar]
+
+	return bound || iterVar == StoredVar || iterVar == TriggerVar || (c.group && iterVar == GroupVar)
 }
 
 func isIdent(e ast.Expr, name string) bool {

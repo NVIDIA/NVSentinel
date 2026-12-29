@@ -60,16 +60,44 @@ Nil/empty -> default. Strings must be base-10 digits and numbers must be whole
 {{- end }}
 
 {{/*
-<release>-external-mongodb-setup-<ttl>-<scriptHash> so a TTL or init-script
-change is a new Job, not a patch on a completed one.
+"repository:tag" of a mongosh helper image. Takes the image values map, which may
+be nil: mongodb.helperImages.mongosh and psmdb.helperImages.mongosh in
+mongodb-store, and global.datastore.setupJob.image.
+
+The default applies only when both repository and tag are unset. Values that set
+just one were written against ghcr.io/rtsp/docker-mongosh:2.5.2, the default they
+were paired with, so the other half still comes from there: a tag such as 2.5.2
+does not exist in the Percona repository, and a mirror of docker-mongosh does not
+have the Percona tag. The default is here and not in values.yaml because a merged
+default would hide which half the user set.
+
+Lives in the umbrella chart because the external setup Job renders with the
+mongodb-store subchart disabled.
+*/}}
+{{- define "nvsentinel.mongoshImage" -}}
+{{- $image := . | default dict -}}
+{{- /* Only nil counts as unset here: default "" would also drop a numeric tag 0. */ -}}
+{{- $repository := kindIs "invalid" $image.repository | ternary "" $image.repository | toString | trim -}}
+{{- $tag := kindIs "invalid" $image.tag | ternary "" $image.tag | toString | trim -}}
+{{- if or $repository $tag -}}
+{{- printf "%s:%s" ($repository | default "ghcr.io/rtsp/docker-mongosh") ($tag | default "2.5.2") -}}
+{{- else -}}
+{{- print "docker.io/percona/percona-server-mongodb:8.0.40-17" -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+<release>-external-mongodb-setup-<ttl>-<hash> so a TTL, init-script or pod
+template change is a new Job, not a patch on a completed one.
 */}}
 {{- define "nvsentinel.externalMongoInitJobName" -}}
 {{- $ttl := include "nvsentinel.collectionExpirySeconds" . | toString -}}
 {{- /* A completed Job is immutable, so every value that shapes its pod (the
      script, the datastore settings behind image, TLS and auth, pull secrets
      and placement) is part of the name: a change renders a new Job instead of
-     patching the old one. */ -}}
-{{- $hash := print (include "nvsentinel.externalMongoInitEval" .) (toJson .Values.global.datastore) (toJson .Values.global.imagePullSecrets) (toJson .Values.global.systemNodeSelector) (toJson .Values.global.systemNodeTolerations) | sha256sum | trunc 8 -}}
+     patching the old one. The rendered pod template covers what no value
+     controls, such as the default image and the container env. */ -}}
+{{- $hash := print (include "nvsentinel.externalMongoInitEval" .) (toJson .Values.global.datastore) (toJson .Values.global.imagePullSecrets) (toJson .Values.global.systemNodeSelector) (toJson .Values.global.systemNodeTolerations) (include "nvsentinel.externalMongoInitPodTemplate" .) | sha256sum | trunc 8 -}}
 {{- /* The suffix carries the hash, so it is the release name that gives way
      to the 63-character limit, never the hash. */ -}}
 {{- $suffix := printf "-external-mongodb-setup-%s-%s" $ttl $hash -}}
