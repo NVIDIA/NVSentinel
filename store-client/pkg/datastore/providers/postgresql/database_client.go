@@ -1073,19 +1073,11 @@ func (c *PostgreSQLDatabaseClient) CountDocuments(
 	return count, nil
 }
 
-// Aggregate performs aggregation operations (limited support for PostgreSQL)
-func (c *PostgreSQLDatabaseClient) Aggregate(
-	ctx context.Context, pipeline any,
-) (client.Cursor, error) {
-	slog.Debug("Aggregate called on PostgreSQL database client",
-		"tableName", c.tableName)
-
-	// Create a PostgreSQLClient to handle the aggregation
-	// This reuses the existing db connection
-	postgresClient := client.NewPostgreSQLClientFromDB(c.db, c.tableName)
-
-	// Delegate to the PostgreSQLClient implementation
-	return postgresClient.Aggregate(ctx, pipeline)
+// Aggregate is not supported on PostgreSQL. MongoDB aggregation pipelines run only on MongoDB; on PostgreSQL,
+// health-events-analyzer runs portable rules through the HealthEventStore history queries.
+func (c *PostgreSQLDatabaseClient) Aggregate(_ context.Context, _ any) (client.Cursor, error) {
+	return nil, datastore.NewQueryError(datastore.ProviderPostgreSQL,
+		"aggregation pipelines are not supported on PostgreSQL", nil)
 }
 
 // Ping checks the database connection
