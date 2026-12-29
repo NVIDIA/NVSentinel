@@ -29,6 +29,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/health/schemas"
 	"github.com/aws/aws-sdk-go-v2/service/health/types"
 	"github.com/aws/smithy-go/transport/http/protocol/awsjson"
+	"golang.org/x/sync/errgroup"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -40,6 +41,10 @@ import (
 	"github.com/nvidia/nvsentinel/health-monitors/csp-health-monitor/pkg/metrics"
 	"github.com/nvidia/nvsentinel/health-monitors/csp-health-monitor/pkg/model"
 )
+
+// maxConcurrentEvents limits how many events are processed at once, so that a
+// large maintenance wave does not run into AWS Health API throttling.
+const maxConcurrentEvents = 10
 
 const (
 	INSTANCE_NETWORK_MAINTENANCE_SCHEDULED       = "AWS_EC2_INSTANCE_NETWORK_MAINTENANCE_SCHEDULED"
@@ -404,24 +409,22 @@ func (c *AWSClient) handleMaintenanceEvents(
 
 	slog.Info("Found AWS maintenance scheduled events", "count", len(eventArnsMap))
 
-	var wg sync.WaitGroup
+	var wg errgroup.Group
+
+	wg.SetLimit(maxConcurrentEvents)
 
 	var mu sync.Mutex
 
 	var errs []error
 
-	for eventID, event := range eventArnsMap {
-		wg.Add(1)
-
-		go func(eventID string, eventData types.Event) {
+	for eventID, eventData := range eventArnsMap {
+		wg.Go(func() error {
 			defer func() {
 				if r := recover(); r != nil {
 					slog.Error("Panic recovered while processing AWS Health event",
 						"eventID", eventID,
 						"panic", r)
 				}
-
-				wg.Done()
 			}()
 
 			instanceIDs := c.nodeInformer.GetInstanceIDs()
@@ -438,10 +441,12 @@ func (c *AWSClient) handleMaintenanceEvents(
 
 				mu.Unlock()
 			}
-		}(eventID, event)
+
+			return nil
+		})
 	}
 
-	wg.Wait()
+	_ = wg.Wait() // errors are collected in errs
 
 	return errors.Join(errs...)
 }
