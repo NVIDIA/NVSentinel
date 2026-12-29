@@ -3167,6 +3167,13 @@ class TestPlatformConnectors(unittest.TestCase):
                 {"GpuDcgmConnectivityFailure": {"connectivity_window": {"since": since, "last": last}}}, state_file
             )
 
+    def _age_window(self, processor: platform_connector.PlatformConnectorEventProcessor, seconds: float) -> None:
+        state = self._dcgm_state(processor)
+        for bound in ("since", "last"):
+            state["GpuDcgmConnectivityFailure"]["connectivity_window"][bound] -= seconds
+        with open(f"{processor.state_file_path}.dcgm-state", "w") as state_file:
+            json.dump(state, state_file)
+
     def _restart(
         self, processor: platform_connector.PlatformConnectorEventProcessor, **kwargs: Any
     ) -> platform_connector.PlatformConnectorEventProcessor:
@@ -3267,6 +3274,108 @@ class TestPlatformConnectors(unittest.TestCase):
             assert not os.path.exists(f"{first.state_file_path}.dcgm-state")
             assert restarted.dcgm_probe_unresponsive("dcgm_health_check", 45.6, "remote") is False
             assert servicer.health_events is None
+
+    def test_connectivity_failure_streak_survives_process_restart(self):
+        """DCGM calls that time out get the process restarted after each failure; the streak must still add up."""
+        config = {"connectivity_failure_threshold": 3, "connectivity_failure_window_seconds": 45}
+        with self._running_connector(**config) as (servicer, processor):
+            for failures in (1, 2):
+                assert processor.dcgm_connectivity_failed() is True
+                assert servicer.health_events is None
+                processor = self._restart(processor, **config)
+                assert processor._consecutive_connectivity_failures == failures
+
+            assert processor.dcgm_connectivity_failed() is True
+            assert servicer.health_events[0].errorCode == ["DCGM_CONNECTIVITY_ERROR"]
+
+            # Published once: a later restart restores the fault and does not repeat it.
+            servicer.health_events = None
+            processor = self._restart(processor, **config)
+            assert processor.dcgm_connectivity_failed() is True
+            assert servicer.health_events is None
+
+    def test_published_hang_that_keeps_blocking_does_not_age_out_the_streak(self):
+        """Restarts that end in a hung call count no failure, but DCGM is still unreachable."""
+        config = {
+            "connectivity_failure_threshold": 3,
+            "connectivity_failure_window_seconds": 45,
+            "store_only_checks": frozenset({"GpuDcgmUnresponsive"}),
+        }
+        with self._running_connector(**config) as (servicer, processor):
+            assert processor.dcgm_probe_unresponsive("dcgm_health_check", 45.6, "remote") is True
+            processor.dcgm_connectivity_failed()
+            processor.dcgm_connectivity_failed()
+
+            servicer.health_events = None
+            for _ in range(3):
+                self._age_window(processor, 330)
+                processor = self._restart(processor, **config)
+                assert processor.dcgm_probe_unresponsive("dcgm_health_check", 45.6, "remote") is True
+            assert servicer.health_events is None
+
+            assert processor.dcgm_connectivity_failed() is True
+            assert servicer.health_events[0].errorCode == ["DCGM_CONNECTIVITY_ERROR"]
+
+    def test_success_after_a_restart_ends_the_failure_streak(self):
+        """One successful cycle ends a restored streak, in memory and in the state file."""
+        config = {"connectivity_failure_threshold": 3, "connectivity_failure_window_seconds": 45}
+        with self._running_connector(**config) as (servicer, first):
+            first.dcgm_connectivity_failed()
+            first.dcgm_connectivity_failed()
+
+            restarted = self._restart(first, **config)
+            timestamp = Timestamp()
+            timestamp.GetCurrentTime()
+            restarted.clear_dcgm_connectivity_failure(timestamp)
+            assert restarted._consecutive_connectivity_failures == 0
+            assert not os.path.exists(f"{first.state_file_path}.dcgm-state")
+
+            servicer.health_events = None
+            again = self._restart(restarted, **config)
+            again.dcgm_connectivity_failed()
+            assert again._consecutive_connectivity_failures == 1
+            assert servicer.health_events is None
+
+    def test_stale_failure_streak_is_not_resumed(self):
+        """A streak whose last failure is older than the gap limit starts over with its window."""
+        gap = platform_connector.DCGM_CONNECTIVITY_WINDOW_MAX_GAP_SECONDS
+        config = {"connectivity_failure_threshold": 3, "connectivity_failure_window_seconds": 45}
+        with self._running_connector(**config) as (_, first):
+            first.dcgm_connectivity_failed()
+            first.dcgm_connectivity_failed()
+            self._age_window(first, gap + 100)
+
+            restarted = self._restart(first, **config)
+            assert restarted._connectivity_failing_since is None
+            assert restarted._consecutive_connectivity_failures == 0
+
+    def test_counted_failure_is_written_inside_the_persist_interval(self):
+        """The throttle is for the watchdog's retries; a new failure must reach the file before cleanup."""
+        with self._running_connector(connectivity_failure_threshold=3, connectivity_failure_window_seconds=45) as (
+            _,
+            processor,
+        ):
+            # The watchdog reports the hang, then the same call returns with a timeout.
+            processor._note_connectivity_failure(time.time())
+            processor.dcgm_connectivity_failed()
+            assert self._dcgm_state(processor)["GpuDcgmConnectivityFailure"]["connectivity_window"]["failures"] == 1
+            processor.dcgm_connectivity_failed()
+            assert self._dcgm_state(processor)["GpuDcgmConnectivityFailure"]["connectivity_window"]["failures"] == 2
+
+    def test_window_without_a_usable_streak_starts_from_zero(self):
+        """A record from an older release has no streak, and a malformed one is ignored."""
+        config = {"connectivity_failure_threshold": 3, "connectivity_failure_window_seconds": 45}
+        with self._running_connector(**config) as (_, first):
+            now = time.time()
+            for extra in ({}, {"failures": "2"}, {"failures": True}, {"failures": -1}):
+                with self.subTest(extra=extra):
+                    with open(f"{first.state_file_path}.dcgm-state", "w") as state_file:
+                        window = {"since": now - 60, "last": now - 10, **extra}
+                        json.dump({"GpuDcgmConnectivityFailure": {"connectivity_window": window}}, state_file)
+
+                    restarted = self._restart(first, **config)
+                    assert restarted._connectivity_failing_since == now - 60
+                    assert restarted._consecutive_connectivity_failures == 0
 
     def test_connectivity_window_resets_on_success(self):
         """A successful cycle ends the window, so the next hang starts counting again."""
@@ -3535,8 +3644,11 @@ class TestPlatformConnectors(unittest.TestCase):
             assert escalation.recommendedAction == platformconnector_pb2.RESTART_BM
             assert escalation.processingStrategy == platformconnector_pb2.EXECUTE_REMEDIATION
             with open(marker) as marker_file:
-                assert json.load(marker_file) == {
+                state = json.load(marker_file)
+                assert state["GpuDcgmConnectivityFailure"].pop("connectivity_window")["failures"] == 2
+                assert state == {
                     "GpuDcgmConnectivityFailure": {
+                        "escalated": True,
                         "error_codes": ["DCGM_CONNECTIVITY_ERROR", "DCGM_PROBE_HANG"],
                         "error_strategies": {
                             "DCGM_CONNECTIVITY_ERROR": "EXECUTE_REMEDIATION",
@@ -4128,6 +4240,56 @@ class TestPlatformConnectors(unittest.TestCase):
             servicer.health_events = None
             processor.dcgm_connectivity_failed()
             assert servicer.health_events is None
+
+    def test_escalation_counts_across_restarts_and_is_published_once(self):
+        """Escalation needs the streak too, also with failureThreshold 1, and a restart must not repeat it."""
+        config = {"connectivity_failure_escalation_threshold": 3}
+        with self._running_connector(**config) as (servicer, processor):
+            processor.dcgm_connectivity_failed()
+            assert servicer.health_events[0].recommendedAction == platformconnector_pb2.CONTACT_SUPPORT
+
+            servicer.health_events = None
+            processor = self._restart(processor, **config)
+            processor.dcgm_connectivity_failed()
+            assert servicer.health_events is None
+
+            processor = self._restart(processor, **config)
+            processor.dcgm_connectivity_failed()
+            assert servicer.health_events[0].recommendedAction == platformconnector_pb2.RESTART_BM
+
+            servicer.health_events = None
+            for _ in range(2):
+                processor = self._restart(processor, **config)
+                processor.dcgm_connectivity_failed()
+            assert servicer.health_events is None
+
+    def test_escalation_is_not_repeated_before_recovery_is_delivered(self):
+        """A success below successThreshold ends the streak, but the escalated fault is still active."""
+        config = {"connectivity_failure_escalation_threshold": 2, "connectivity_success_threshold": 2}
+        with self._running_connector(**config) as (servicer, first):
+            first.dcgm_connectivity_failed()
+            first.dcgm_connectivity_failed()
+            assert servicer.health_events[0].recommendedAction == platformconnector_pb2.RESTART_BM
+
+            servicer.health_events = None
+            timestamp = Timestamp()
+            timestamp.GetCurrentTime()
+            first.clear_dcgm_connectivity_failure(timestamp)
+
+            restarted = self._restart(first, **config)
+            assert restarted._consecutive_connectivity_failures == 0
+            restarted.dcgm_connectivity_failed()
+            restarted.dcgm_connectivity_failed()
+            assert servicer.health_events is None
+
+            # Delivered recovery ends the episode, so the next one can escalate.
+            restarted.clear_dcgm_connectivity_failure(timestamp)
+            restarted.clear_dcgm_connectivity_failure(timestamp)
+            assert servicer.health_events[0].isHealthy is True
+            again = self._restart(restarted, **config)
+            again.dcgm_connectivity_failed()
+            again.dcgm_connectivity_failed()
+            assert servicer.health_events[0].recommendedAction == platformconnector_pb2.RESTART_BM
 
     def test_connectivity_failure_never_escalates_when_disabled(self):
         """Escalation is opt-in; the default must preserve CONTACT_SUPPORT."""

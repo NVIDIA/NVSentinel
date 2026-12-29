@@ -241,8 +241,15 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
         self._consecutive_connectivity_successes = 0
         self._connectivity_escalated = False
         self._connectivity_failure_window_seconds = config.connectivity_failure_window_seconds
-        # Wall-clock bounds of the current unreachability window, persisted so a
-        # liveness restart during a hang does not restart the debounce.
+        # The failure streak and the hang debounce both span liveness restarts, so
+        # the window is persisted when either has a threshold to reach.
+        self._persist_connectivity_window = (
+            config.connectivity_failure_window_seconds > 0
+            or config.connectivity_failure_threshold > 1
+            or config.connectivity_failure_escalation_threshold > 0
+        )
+        # Wall-clock bounds of the current unreachability window, persisted with the
+        # failure streak so a liveness restart does not restart the debounce.
         self._connectivity_failing_since: float | None = None
         self._connectivity_last_failure: float | None = None
         self._connectivity_window_persisted_at: float | None = None
@@ -432,6 +439,8 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                                     and not isinstance(value.get(bound), bool)
                                     for bound in ("since", "last")
                                 )
+                                or key == "escalated"
+                                and isinstance(value, bool)
                             }
             except (OSError, json.JSONDecodeError) as e:
                 log.error("Failed to read DCGM state at %s: %s", self._dcgm_state_path, e)
@@ -505,6 +514,8 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                 ).set(1)
             self._dcgm_state_strategies[check_name] = strategy
 
+        connectivity_record = self._dcgm_state_records.get(DCGM_CONNECTIVITY_CHECK_NAME, {})
+        self._connectivity_escalated = connectivity_record.get("escalated", False)
         self._restore_connectivity_window()
 
         if found_legacy_state and self._write_dcgm_state():
@@ -535,7 +546,7 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
 
     def _note_connectivity_failure(self, failed_at: float) -> None:
         """Extend the unreachability window with a failure observed at failed_at."""
-        if self._connectivity_failure_window_seconds <= 0:
+        if not self._persist_connectivity_window:
             return
         now = time.time()
         if self._connectivity_failing_since is None or (
@@ -547,36 +558,51 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
         self._connectivity_last_failure = now
 
         # The watchdog retries every second during a hang; the record only needs
-        # to be fresh enough for the restore gap check.
+        # to be fresh enough for the restore gap check. A newly counted failure is
+        # written at once: liveness can end the process during the cleanup that follows.
+        recorded = self._dcgm_state_records.get(DCGM_CONNECTIVITY_CHECK_NAME, {}).get("connectivity_window")
         if (
             self._connectivity_window_persisted_at is not None
             and now - self._connectivity_window_persisted_at < DCGM_CONNECTIVITY_WINDOW_PERSIST_INTERVAL_SECONDS
+            and isinstance(recorded, dict)
+            and recorded.get("failures") == self._consecutive_connectivity_failures
         ):
             return
         record = self._dcgm_state_records.setdefault(DCGM_CONNECTIVITY_CHECK_NAME, {})
         record["connectivity_window"] = {
             "since": self._connectivity_failing_since,
             "last": self._connectivity_last_failure,
+            "failures": self._consecutive_connectivity_failures,
         }
         # Throttle only after a successful write, so a failed one is retried at once.
-        if self._write_dcgm_state():
-            self._connectivity_window_persisted_at = now
+        self._connectivity_window_persisted_at = now if self._write_dcgm_state() else None
 
     def _restore_connectivity_window(self) -> None:
-        """Resume an unreachability window left by a previous process, unless it went stale."""
+        """Resume the window and failure streak left by a previous process, unless they went stale."""
         record = self._dcgm_state_records.get(DCGM_CONNECTIVITY_CHECK_NAME, {})
         window = record.get("connectivity_window")
         if not isinstance(window, dict):
             return
         if (
-            self._connectivity_failure_window_seconds <= 0
+            not self._persist_connectivity_window
             or time.time() - window["last"] > DCGM_CONNECTIVITY_WINDOW_MAX_GAP_SECONDS
         ):
             self._clear_connectivity_window()
             return
         self._connectivity_failing_since = float(window["since"])
         self._connectivity_last_failure = float(window["last"])
-        log.info("Resumed DCGM connectivity window: unreachable since %.0f", self._connectivity_failing_since)
+        # Records written before the streak was persisted have no count.
+        failures = window.get("failures")
+        if isinstance(failures, int) and not isinstance(failures, bool) and failures > 0:
+            self._consecutive_connectivity_failures = failures
+        metrics.dcgm_connectivity_consecutive_observations.labels(result="failure").set(
+            self._consecutive_connectivity_failures
+        )
+        log.info(
+            "Resumed DCGM connectivity window: unreachable since %.0f, %d consecutive failed cycle(s)",
+            self._connectivity_failing_since,
+            self._consecutive_connectivity_failures,
+        )
 
     def _clear_connectivity_window(self) -> None:
         self._connectivity_failing_since = None
@@ -1560,7 +1586,10 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                         error_strategies=error_strategies,
                     )
                     if escalate:
+                        # Kept with the fault, not with the window: a restarted process
+                        # must not publish the escalation again until recovery is delivered.
                         self._connectivity_escalated = True
+                        self._dcgm_state_records.setdefault(check_name, {})["escalated"] = True
                     # Persist every delivered connectivity fault, including
                     # when no probe-hang marker existed before this event.
                     self._persist_dcgm_unresponsive_state(
@@ -1626,7 +1655,10 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
             key = self._build_cache_key(check_name, "DCGM", "ALL")
             entry = self.entity_cache.get(key)
             if entry is not None and not entry.is_healthy:
-                # Already recorded for this episode.
+                # Already recorded for this episode. DCGM is still unreachable, so keep
+                # the window fresh: a stale one would drop the failure streak on restart.
+                if not local_managed:
+                    self._note_connectivity_failure(time.time() - elapsed_seconds)
                 return True
 
             if not local_managed and self._connectivity_failure_window_seconds > 0:
