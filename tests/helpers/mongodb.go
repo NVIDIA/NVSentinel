@@ -759,9 +759,10 @@ func healthEventRemediationDecision(
 
 // parseRemediationDecision reads the REMEDIATION_STOP line that mongoRemediationStop and
 // postgresRemediationStop print: the rule set, the stopped flag, faultremediated, and the action.
+// The action of a stop is empty, so the line keeps its trailing tab.
 func parseRemediationDecision(stdout string) (remediationDecision, bool) {
 	for _, line := range strings.Split(stdout, "\n") {
-		fields, ok := strings.CutPrefix(strings.TrimSpace(line), "REMEDIATION_STOP\t")
+		fields, ok := strings.CutPrefix(strings.Trim(line, " \r"), "REMEDIATION_STOP\t")
 		if !ok {
 			continue
 		}
