@@ -4,7 +4,7 @@ For operator-verified recovery of configured derived conditions, see the [recove
 
 ## Overview
 
-The Health Events Analyzer runs MongoDB aggregation pipelines on the health events collection. These pipelines detect failure patterns that one raw health event cannot show alone:
+The Health Events Analyzer evaluates rules over the stored health events, on MongoDB or on PostgreSQL. The rules detect failure patterns that one raw health event cannot show alone:
 
 - Repeated hardware failures on the same node
 - Errors that cluster on a specific GPU die
@@ -24,17 +24,17 @@ Individual health events record what happened at a specific time. Many hardware 
 
 ## How It Works
 
-The Health Events Analyzer reads MongoDB change stream events from the health events collection. It does these steps:
+The Health Events Analyzer reads each new health event from the change stream of the datastore. It does these steps:
 
 1. **Ingests raw events** from any other health monitor registered in the cluster. Examples are the GPU Health Monitor, Syslog Health Monitor, NIC Health Monitor and CSP Health Monitor. Platform Connectors stores these events in the collection
-2. **Runs aggregation pipelines** over configurable time windows (hours to days) to find patterns across health events on the same node or GPU
-3. **Evaluates rules** that the Helm `config:` block supplies as TOML-encoded MongoDB aggregation stages. Each rule targets a specific pattern, for example repeated failures, die-level clustering, XID 74 register decoding or multiple remediations
+2. **Queries the history** of the node over configurable time windows (hours to days) to find patterns across health events on the same node or GPU
+3. **Evaluates rules** that the Helm values supply as TOML. Each rule targets a specific pattern, for example repeated failures, die-level clustering, XID 74 register decoding or multiple remediations. On PostgreSQL, the Analyzer runs the portable rules of the `portableConfig:` block. On MongoDB, it runs the MongoDB aggregation stages of the `config:` block, or the portable rules if `ruleFormat` is `portable`
 4. **Emits derived events** when a rule matches. Each derived event has its own `checkName` (the rule name). It follows the standard Fault Quarantine → Node Drainer → Fault Remediation pipeline, the same as a health event from any other health monitor
 5. **Applies the configured processing strategy** — `EXECUTE_REMEDIATION` for live operation or `STORE_ONLY` for shadow-mode observation with no side effects
 
 The Analyzer does not change or delete raw events. It only publishes new derived events to platform-connectors over gRPC, the same as any other health monitor.
 
-**Loop prevention**: The Analyzer excludes its own events at two layers. First, the change-stream ingestion filter drops each event where `agent == "health-events-analyzer"`, so the Analyzer never ingests its derived events again. Second, the aggregation pipeline of each rule starts with a guard `$match` stage. This stage also removes the events that `health-events-analyzer` produced. Thus, the Analyzer never counts its own derived events when it evaluates rules.
+**Loop prevention**: The Analyzer excludes its own events at two layers. First, the change-stream ingestion filter drops each event where `agent == "health-events-analyzer"`, so the Analyzer never ingests its derived events again. Second, each rule leaves out the events that `health-events-analyzer` produced. A stage rule starts with a guard `$match` stage, and the history query of a portable rule never reads these events. Thus, the Analyzer never counts its own derived events when it evaluates rules.
 
 ### XID 74 Register Decoding
 
@@ -78,13 +78,13 @@ health-events-analyzer:
   enableRepeatedNICDriverErrorRule: true
 ```
 
-Most operators use the default aggregation pipeline stages and only enable or disable individual rules. You can supply custom aggregation stages in the Helm `config:` block as TOML-encoded MongoDB pipeline documents.
+Most operators use the default rules and only enable or disable individual rules. To write a custom rule, see [Health Events Analyzer Portable Rules](configuration/health-events-analyzer-portable-rules.md). A portable rule runs on MongoDB and on PostgreSQL. On MongoDB, you can also supply custom aggregation stages in the Helm `config:` block as TOML-encoded MongoDB pipeline documents.
 
 ## Key Features
 
 ### Time-Window Correlation
 
-Aggregation pipelines operate over configurable windows of hours to days. Thus, the Analyzer can detect slow hardware degradation that instantaneous monitoring cannot show.
+Rules read the history over configurable windows of hours to days. Thus, the Analyzer can detect slow hardware degradation that instantaneous monitoring cannot show.
 
 ### Die-Level Failure Clustering
 
