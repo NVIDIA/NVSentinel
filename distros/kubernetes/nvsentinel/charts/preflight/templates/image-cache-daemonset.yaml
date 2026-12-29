@@ -39,6 +39,7 @@ spec:
         {{- end }}
       labels:
         {{- include "preflight.imageCacheSelectorLabels" . | nindent 8 }}
+        nvsentinel.nvidia.com/managed: "true"
     spec:
       serviceAccountName: {{ include "preflight.imageCacheName" . }}
       # The image cache does not call the Kubernetes API.
