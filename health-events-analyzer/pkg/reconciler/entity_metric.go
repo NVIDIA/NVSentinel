@@ -88,6 +88,11 @@ func canonicalMetricEntityValue(entityType, entityValue string) (string, bool) {
 }
 
 func ruleSelectsOnEntity(rule config.HealthEventsAnalyzerRule) bool {
+	if h := rule.History; h != nil {
+		return strings.Contains(strings.Join(append([]string{h.Filter, h.Target, h.GroupBy, h.Others}, h.Keys...), " "),
+			".entit")
+	}
+
 	for _, stage := range rule.Stage {
 		if strings.Contains(strings.ToLower(stage), "entitiesimpacted") {
 			return true
