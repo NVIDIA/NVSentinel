@@ -165,7 +165,8 @@ func (c *Client) CreateDrainCR(ctx context.Context, data TemplateData,
 
 // ExistsForNode checks if any drain CR exists for the given node.
 // Returns (exists, drainComplete, error). A CR that is deleted before it completes does not count: node-drainer
-// deletes it when it cancels the event, and it stays for as long as the plugin keeps a finalizer on it.
+// deletes it when it cancels the event, and it stays for as long as the plugin keeps a finalizer on it. A complete CR
+// beside such a CR does not count either: it can be from an earlier quarantine, and the list does not show that.
 func (c *Client) ExistsForNode(ctx context.Context, nodeName string) (bool, bool, error) {
 	gvk := schema.GroupVersionKind{
 		Group:   c.config.ApiGroup,
@@ -188,18 +189,22 @@ func (c *Client) ExistsForNode(ctx context.Context, nodeName string) (bool, bool
 		return false, false, fmt.Errorf("failed to list drain CRs for node %s: %w", nodeName, err)
 	}
 
-	complete := false
+	complete, cancelled := false, false
 
 	for _, item := range list.Items {
 		switch {
 		case c.isCRComplete(item):
 			complete = true
-		case item.GetDeletionTimestamp() == nil:
+		case item.GetDeletionTimestamp() != nil:
+			cancelled = true
+		default:
 			return true, false, nil
 		}
 	}
 
-	return complete, complete, nil
+	drained := complete && !cancelled
+
+	return drained, drained, nil
 }
 
 func (c *Client) isCRComplete(cr unstructured.Unstructured) bool {

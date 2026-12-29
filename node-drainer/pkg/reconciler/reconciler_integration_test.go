@@ -3561,20 +3561,23 @@ func TestReconciler_CustomDrainMultipleEventsOnSameNode(t *testing.T) {
 }
 
 // TestReconciler_CustomDrain_CROfCancelledEvent checks that a plugin finalizer on a cancelled
-// DrainRequest does not block a new drain on the same node.
+// DrainRequest does not block a new drain on the same node, and does not make a new event AlreadyDrained.
 func TestReconciler_CustomDrain_CROfCancelledEvent(t *testing.T) {
 	setup := setupCustomDrain(t, testCustomDrainConfig("scheduler=slurm"), nil)
 	createNamespace(setup.ctx, t, setup.client, "default")
 
-	type otherCR struct {
-		cancelled bool
-		complete  bool
+	type existingCR struct {
+		// own is true for the CR of the event that is processed, and false for the CR of another event.
+		own bool
+		// deleted CRs stay, because a finalizer of the plugin keeps them.
+		deleted  bool
+		complete bool
 	}
 
 	tests := []struct {
 		name string
-		// others are the CRs of other events of the node when the event is processed.
-		others          []otherCR
+		// crs are the CRs of the node when the event is processed.
+		crs             []existingCR
 		nodeQuarantined model.Status
 		// wantErr is empty when the pass marks the event AlreadyDrained.
 		wantErr   string
@@ -3582,15 +3585,29 @@ func TestReconciler_CustomDrain_CROfCancelledEvent(t *testing.T) {
 	}{
 		{
 			name:            "event creates its CR beside the CR of a cancelled event",
-			others:          []otherCR{{cancelled: true}},
+			crs:             []existingCR{{deleted: true}},
 			nodeQuarantined: model.Quarantined,
 			wantErr:         "waiting for custom drain CR to complete",
 			wantOwnCR:       true,
 		},
 		{
-			name:            "later event is drained by a completed CR beside the CR of a cancelled event",
-			others:          []otherCR{{cancelled: true}, {complete: true}},
+			name:            "completed CR beside the CR of a cancelled event does not cover the event",
+			crs:             []existingCR{{deleted: true}, {deleted: true, complete: true}},
+			nodeQuarantined: model.Quarantined,
+			wantErr:         "waiting for custom drain CR to complete",
+			wantOwnCR:       true,
+		},
+		{
+			name:            "later event is drained by a completed CR that is deleted",
+			crs:             []existingCR{{deleted: true, complete: true}},
 			nodeQuarantined: model.AlreadyQuarantined,
+		},
+		{
+			name:            "event waits while its own CR is deleted and not complete",
+			crs:             []existingCR{{own: true, deleted: true}},
+			nodeQuarantined: model.Quarantined,
+			wantErr:         "waiting for retry delay",
+			wantOwnCR:       true,
 		},
 	}
 
@@ -3603,18 +3620,22 @@ func TestReconciler_CustomDrain_CROfCancelledEvent(t *testing.T) {
 			}, quarantineAnnotations(t, nodeName))
 			waitForCachedNodeLabel(t, setup.informersInstance, nodeName, "scheduler", "slurm")
 
-			for i, other := range tt.others {
+			for i, cr := range tt.crs {
 				eventID := fmt.Sprintf("%s-other-%d", nodeName, i)
+				if cr.own {
+					eventID = nodeName + "-event"
+				}
+
 				createCustomDrainCRWithoutRecord(t, setup, createHealthEvent(healthEventOptions{
 					nodeName: nodeName, eventID: eventID, nodeQuarantined: model.Quarantined,
 				}))
 
 				crName := customdrain.GenerateCRName(nodeName, eventID)
-				if other.complete {
+				if cr.complete {
 					completeCustomDrainCRNamed(t, setup, crName)
 				}
 
-				if other.cancelled {
+				if cr.deleted {
 					cancelCustomDrainCR(t, setup, crName)
 				}
 			}

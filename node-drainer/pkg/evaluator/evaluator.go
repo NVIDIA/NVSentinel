@@ -947,25 +947,6 @@ func (e *NodeDrainEvaluator) evaluateCustomDrain(ctx context.Context, healthEven
 		}, nil
 	}
 
-	if !nodeHasCR {
-		systemNamespaces := e.config.SystemNamespaces
-
-		namespaces, err := e.informers.GetNamespacesMatchingPattern(ctx, "*", systemNamespaces, nodeName)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get user namespaces: %w", err)
-		}
-
-		slog.InfoContext(ctx, "Creating custom drain CR",
-			"node", nodeName,
-			"crName", crName)
-
-		return &DrainActionResult{
-			Action:             ActionCreateCR,
-			Namespaces:         namespaces,
-			PartialDrainEntity: partialDrainEntity,
-		}, nil
-	}
-
 	crExists, isComplete, err := e.customDrainClient.GetCRStatus(ctx, crName)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to get drain CR status",
@@ -982,6 +963,27 @@ func (e *NodeDrainEvaluator) evaluateCustomDrain(ctx context.Context, healthEven
 		return &DrainActionResult{
 			Action:    ActionWait,
 			WaitDelay: customDrainPollInterval,
+		}, nil
+	}
+
+	// nodeHasCR leaves out a CR of this event that is deleted before it completes. The event waits until that CR is
+	// gone, because its new CR has the same name.
+	if !nodeHasCR && !crExists {
+		systemNamespaces := e.config.SystemNamespaces
+
+		namespaces, err := e.informers.GetNamespacesMatchingPattern(ctx, "*", systemNamespaces, nodeName)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get user namespaces: %w", err)
+		}
+
+		slog.InfoContext(ctx, "Creating custom drain CR",
+			"node", nodeName,
+			"crName", crName)
+
+		return &DrainActionResult{
+			Action:             ActionCreateCR,
+			Namespaces:         namespaces,
+			PartialDrainEntity: partialDrainEntity,
 		}, nil
 	}
 
