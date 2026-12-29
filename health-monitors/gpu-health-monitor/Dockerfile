@@ -45,6 +45,11 @@ RUN poetry export --format requirements.txt --output constraints.txt --without-h
 # and the digest together by hand.
 FROM nvcr.io/nvidia/cloud-native/dcgm:${DCGM_VERSION} AS runtime
 
+# The registry build cache reuses the apt layer below until the base image or this
+# value changes. Set it to the current date to install the latest Ubuntu security
+# fixes for the packages below, for example libexpat1.
+ARG APT_REFRESH_DATE=2026-12-28
+
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     echo 'Acquire::Retries "3";' > /etc/apt/apt.conf.d/80-retries && \
