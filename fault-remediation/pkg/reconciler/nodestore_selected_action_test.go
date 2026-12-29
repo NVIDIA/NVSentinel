@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/ruleset"
+	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/fault-remediation/pkg/config"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
@@ -214,5 +215,61 @@ func TestQualifyingFault_RuleSets_AnotherFaultUsesTheSelectedAction(t *testing.T
 			assert.Equal(t, other.Order, q.Order)
 			assert.Equal(t, "repair", gc.EffectiveEquivalenceGroup)
 		})
+	}
+}
+
+// TestQualifies_AnotherFault_IsACandidateBeforeTheRuleSets checks that the rule sets do not run for a fault that needs
+// no remediation: a fault with the action NONE, a stopped fault, and a fault that fault-quarantine does not hold. A
+// rule set does not make such a fault qualify, and a broken rule does not keep the record Pending for it.
+func TestQualifies_AnotherFault_IsACandidateBeforeTheRuleSets(t *testing.T) {
+	none := unitFault(20, protos.RecommendedAction_NONE, "48", "")
+	reboot := unitReboot(20, "48")
+
+	faults := []struct {
+		name    string
+		fault   datastore.NodeFault
+		stopped bool
+		held    bool
+	}{
+		{name: "action NONE", fault: none, held: true},
+		{name: "stopped", fault: reboot, stopped: true, held: true},
+		{name: "not held", fault: reboot},
+	}
+
+	rules := map[string]string{"matching rule": "true", "broken rule": unitBrokenRule}
+
+	for _, tt := range faults {
+		for ruleName, rule := range rules {
+			t.Run(tt.name+"/"+ruleName, func(t *testing.T) {
+				r := unitReconciler(unitRepairActions(), 0, &MockNodeAnnotationManager{})
+
+				evaluator, err := ruleset.Compile([]config.RemediationRuleSet{
+					actionRuleSet("partner-repair", ruleset.KindNode, rule, "EXTERNAL_REPAIR"),
+				})
+				require.NoError(t, err)
+
+				r.Config.RuleSets = evaluator
+
+				v := unitView([]datastore.NodeFault{tt.fault}, unitDrained(nil, tt.fault), datastore.RemediationRecord{
+					Action: "EXTERNAL_REPAIR", RuleSet: "partner-repair", Fault: 10, Started: tt.fault.Order,
+					State: datastore.RecordStatePending,
+				})
+				if tt.stopped {
+					v.Remediation.Stopped = append(v.Remediation.Stopped, tt.fault.Order)
+				}
+
+				held := unitHeld()
+				if tt.held {
+					held = unitHeld(tt.fault)
+				}
+
+				next := copySection(v.Remediation)
+				p := &nodePass{name: "unit-node", v: v, node: unitNode(), held: held}
+
+				_, gc, wait := r.qualifyingFault(p, &next.Remediations[0], next)
+				assert.Nil(t, gc, "the fault does not take the place of the record")
+				assert.False(t, wait, "the record does not wait for the fault")
+			})
+		}
 	}
 }

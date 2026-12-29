@@ -500,13 +500,19 @@ func (r *FaultRemediationReconciler) qualifyingFault(p *nodePass, rec *datastore
 // qualifies returns the group config of the open fault f when f qualifies for the Pending record rec, or nil. later is
 // true when f can qualify later: node-drainer has not decided it, or the evaluation of the rule sets failed for it.
 //
-// The own fault keeps the decision of the pass that added the record. For another fault, the rule sets run first: a
-// stop keeps it out, and a selected action replaces the action of its event.
+// The own fault keeps the decision of the pass that added the record. Another fault must be a candidate of step 5, so a
+// rule set gives no action to a fault with the action NONE, and an evaluation error of a stopped fault does not keep
+// the record Pending. Then the rule sets run: a stop keeps the fault out, and a selected action replaces the action of
+// its event.
 func (r *FaultRemediationReconciler) qualifies(p *nodePass, rec *datastore.RemediationRecord,
 	next *datastore.RemediationStatus, f datastore.NodeFault) (fgc *common.EquivalenceGroupConfig, later bool) {
 	action := r.faultAction(next, f)
 
 	if f.Order != rec.Fault {
+		if !needsDecision(p, next, f) {
+			return nil, false
+		}
+
 		sel, failed := r.ruleSetMatch(p.node, f)
 		if sel.stop || failed {
 			return nil, failed
@@ -974,12 +980,18 @@ func (r *FaultRemediationReconciler) decideCandidates(ctx context.Context, p *no
 // candidate, and node-drainer drained or skipped it in the session. fault-remediation did not stop it, and its action
 // is not NONE. It also returns the drain record of the fault, nil for a fault that node-drainer skipped.
 func (r *FaultRemediationReconciler) candidate(p *nodePass, f datastore.NodeFault) (*datastore.DrainRecord, bool) {
-	if model.GetEffectiveAction(f.Event) == protos.RecommendedAction_NONE || stopped(p.v.Remediation, f.Order) ||
-		!p.held.HoldsOpenFault(p.v.ID, int64(f.Order), f.Event) {
+	if !needsDecision(p, p.v.Remediation, f) {
 		return nil, false
 	}
 
 	return drainOf(p.v, f.Order, r.dryRun)
+}
+
+// needsDecision reports whether the rule sets can decide the open fault f: its action is not NONE, fault-remediation
+// did not stop it in s, and fault-quarantine holds it.
+func needsDecision(p *nodePass, s *datastore.RemediationStatus, f datastore.NodeFault) bool {
+	return model.GetEffectiveAction(f.Event) != protos.RecommendedAction_NONE && !stopped(s, f.Order) &&
+		p.held.HoldsOpenFault(p.v.ID, int64(f.Order), f.Event)
 }
 
 // decideCandidate decides one candidate (ADR-067 step 5) and returns its outcome for the state label. The rule sets
