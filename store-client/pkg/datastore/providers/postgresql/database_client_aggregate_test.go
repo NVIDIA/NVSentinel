@@ -18,19 +18,14 @@ import (
 	"context"
 	"testing"
 
-	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
 
 func TestAggregate_PostgreSQL_ReturnsErrorWithoutQuery(t *testing.T) {
-	db, mock, err := sqlmock.New()
-	require.NoError(t, err)
-
-	defer db.Close()
-
-	c := &PostgreSQLDatabaseClient{db: db, tableName: healthEventsTable}
+	// The client has no connection, so an attempted query panics and fails the test.
+	c := &PostgreSQLDatabaseClient{tableName: healthEventsTable}
 	pipeline := []map[string]any{{"$match": map[string]any{"healthevent.nodename": "node-1"}}}
 
 	cursor, err := c.Aggregate(context.Background(), pipeline)
@@ -40,7 +35,4 @@ func TestAggregate_PostgreSQL_ReturnsErrorWithoutQuery(t *testing.T) {
 	var dsErr *datastore.DatastoreError
 	require.ErrorAs(t, err, &dsErr)
 	require.Equal(t, datastore.ProviderPostgreSQL, dsErr.Provider)
-
-	// No expectations are set, so a query would fail this check.
-	require.NoError(t, mock.ExpectationsWereMet())
 }
