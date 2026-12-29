@@ -275,7 +275,7 @@ The analyzer handles `when` as follows:
 
 ### MultipleRemediations Rule
 
-The `MultipleRemediations` rule matches when NVSentinel performed five or more remediations on the same node in the last 7 days. Unlike other rules, **it applies a node condition that NVSentinel does not automatically clear**, because the rule does not emit healthy derived events.
+The `MultipleRemediations` rule matches when NVSentinel performed five or more remediations on the same node in the last 7 days. It counts unhealthy events that Fault Remediation marked as remediated. Healthy events that end or narrow a quarantine carry the same mark, to close them for cold start, and are not counted. Unlike other rules, **it applies a node condition that NVSentinel does not automatically clear**, because the rule does not emit healthy derived events.
 
 After you correct the underlying hardware issue, remove the condition manually:
 
