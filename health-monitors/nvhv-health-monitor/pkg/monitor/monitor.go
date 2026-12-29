@@ -42,10 +42,10 @@ const UnreachableCheckName = "NVHVUnreachable"
 // lines stay unreadable for longer than CollectionFailureAfter.
 const GPUResetUnreadableCheckName = "NVHVGPUResetUnreadable"
 
-// PublishFunc delivers one batch of events. It returns nil once the batch was
-// delivered or was refused for good (sending it again would get the same
-// answer); an error means it is offered again on the next poll.
-type PublishFunc func(ctx context.Context, events []*pb.HealthEvent) error
+// PublishFunc delivers one batch of events and reports whether it was accepted.
+// A batch refused for good is not accepted and gives no error (sending it again
+// would get the same answer); an error means it is offered again on the next poll.
+type PublishFunc func(ctx context.Context, events []*pb.HealthEvent) (accepted bool, err error)
 
 // EvaluateFunc asks NVHV for a verdict.
 type EvaluateFunc func(ctx context.Context, r verdict.Request) (*verdict.Verdict, error)
@@ -367,7 +367,7 @@ func (m *Monitor) publishFailedResets(ctx context.Context, failed []gpureset.Res
 		return true
 	}
 
-	if !m.publishXid(ctx, m.resetEvents(failed)) {
+	if _, ok := m.publishXid(ctx, m.resetEvents(failed)); !ok {
 		return false
 	}
 
@@ -457,11 +457,12 @@ func (m *Monitor) evaluate(ctx context.Context, seg segment) bool {
 
 		events := m.xidEvents(v.Results)
 
-		if !m.publishXid(ctx, append(events, m.resetEvents(seg.resets)...)) {
+		rejected, ok := m.publishXid(ctx, append(events, m.resetEvents(seg.resets)...))
+		if !ok {
 			return false
 		}
 
-		m.countXIDs(events)
+		m.countXIDs(events, rejected)
 	}
 
 	m.lastTo = seg.to
@@ -478,19 +479,27 @@ func (m *Monitor) stampBatch(events []*pb.HealthEvent) {
 	}
 }
 
-// publishXid publishes Xid events in order, in batches.
-func (m *Monitor) publishXid(ctx context.Context, events []*pb.HealthEvent) bool {
+// publishXid publishes Xid events in order, in batches. It returns the events
+// that the platform connector refused for good, and whether the poll may go on.
+func (m *Monitor) publishXid(ctx context.Context, events []*pb.HealthEvent) ([]*pb.HealthEvent, bool) {
 	m.stampBatch(events)
 
+	var rejected []*pb.HealthEvent
+
 	for batch := range slices.Chunk(events, xidBatchSize) {
-		if err := m.cfg.Publish(ctx, batch); err != nil {
+		accepted, err := m.cfg.Publish(ctx, batch)
+		if err != nil {
 			slog.Warn("Publish failed; the Xid window is read again next poll", "events", len(events), "error", err)
 
-			return false
+			return nil, false
+		}
+
+		if !accepted {
+			rejected = append(rejected, batch...)
 		}
 	}
 
-	return true
+	return rejected, true
 }
 
 // handleReachable sends the healthy NVHVUnreachable event, once, after NVHV
@@ -510,7 +519,7 @@ func (m *Monitor) handleReachable(ctx context.Context) {
 // publishOne sends a single outage event and reports whether it was delivered;
 // a failure is logged and the caller retries on the next poll.
 func (m *Monitor) publishOne(ctx context.Context, e *pb.HealthEvent) bool {
-	if err := m.cfg.Publish(ctx, []*pb.HealthEvent{e}); err != nil {
+	if _, err := m.cfg.Publish(ctx, []*pb.HealthEvent{e}); err != nil {
 		slog.Warn("Publish failed; retrying next poll", "check", e.GetCheckName(), "error", err)
 
 		return false
@@ -591,7 +600,7 @@ func (m *Monitor) handleVerdict(ctx context.Context, v *verdict.Verdict) bool {
 		sortUnhealthyFirst(events)
 		m.stampBatch(events)
 
-		if err := m.cfg.Publish(ctx, events); err != nil {
+		if _, err := m.cfg.Publish(ctx, events); err != nil {
 			if m.dcgm != nil {
 				m.dcgm.outages.keepTimers(dp.outages)
 			}

@@ -56,10 +56,11 @@ func (p *Publisher) WaitingOnServer() bool {
 	return p.pub.WaitingOnServer()
 }
 
-// Publish sends the events as one batch. It returns nil once the batch is
-// delivered, or when the platform connector refuses it for good, because
-// retrying would get the same answer; any other error is to be retried.
-func (p *Publisher) Publish(ctx context.Context, events []*pb.HealthEvent) error {
+// Publish sends the events as one batch and reports whether the platform
+// connector accepted it. A batch that the connector refuses for good is not
+// accepted and gives no error, because retrying would get the same answer; an
+// error is to be retried.
+func (p *Publisher) Publish(ctx context.Context, events []*pb.HealthEvent) (bool, error) {
 	if err := p.pub.Publish(ctx, &pb.HealthEvents{Version: 1, Events: events}); err != nil {
 		metrics.PublishFailures.WithLabelValues(p.nodeName).Inc()
 
@@ -67,10 +68,10 @@ func (p *Publisher) Publish(ctx context.Context, events []*pb.HealthEvent) error
 			slog.Error("Platform connector rejected the health events for good; not retrying them",
 				"events", len(events), "error", err)
 
-			return nil
+			return false, nil
 		}
 
-		return fmt.Errorf("failed to publish %d health events to the platform connector: %w", len(events), err)
+		return false, fmt.Errorf("failed to publish %d health events to the platform connector: %w", len(events), err)
 	}
 
 	for _, e := range events {
@@ -80,5 +81,5 @@ func (p *Publisher) Publish(ctx context.Context, events []*pb.HealthEvent) error
 			"healthy", e.GetIsHealthy(), "action", e.GetRecommendedAction().String(), "message", e.GetMessage())
 	}
 
-	return nil
+	return true, nil
 }

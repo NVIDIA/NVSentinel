@@ -42,6 +42,8 @@ type harness struct {
 	m       *Monitor
 	batches [][]*pb.HealthEvent
 	failing bool
+	// rejects says which batches the platform connector refuses for good.
+	rejects func([]*pb.HealthEvent) bool
 	now     time.Time
 
 	// verdicts answer Evaluate calls in turn; the last one repeats. evalErr
@@ -65,14 +67,18 @@ func (h *harness) config() Config {
 		RequestTimeout:         time.Minute,
 		Now:                    func() time.Time { return h.now },
 		Evaluate:               h.evaluate,
-		Publish: func(_ context.Context, events []*pb.HealthEvent) error {
+		Publish: func(_ context.Context, events []*pb.HealthEvent) (bool, error) {
 			if h.failing {
-				return errors.New("publish failed")
+				return false, errors.New("publish failed")
+			}
+
+			if h.rejects != nil && h.rejects(events) {
+				return false, nil
 			}
 
 			h.batches = append(h.batches, events)
 
-			return nil
+			return true, nil
 		},
 		Xid:    XidConfig{Enabled: true, Metadata: h, Resets: h},
 		BootID: "boot-1",

@@ -85,11 +85,15 @@ func (m *Monitor) xidEvents(results []verdict.Result) []*pb.HealthEvent {
 	return out
 }
 
-// countXIDs adds the delivered XID events to the counter. It runs after the
-// batch is delivered, so a publish that is retried does not count twice. A
-// healthy event has no error code, so its error_code label is empty.
-func (m *Monitor) countXIDs(events []*pb.HealthEvent) {
+// countXIDs adds the XID events that were not rejected to the counter. It runs
+// after the whole window is delivered, so a publish that is retried does not
+// count twice. A healthy event has no error code, so its error_code label is empty.
+func (m *Monitor) countXIDs(events, rejected []*pb.HealthEvent) {
 	for _, e := range events {
+		if slices.Contains(rejected, e) {
+			continue
+		}
+
 		code := ""
 		if codes := e.GetErrorCode(); len(codes) > 0 {
 			code = codes[0]

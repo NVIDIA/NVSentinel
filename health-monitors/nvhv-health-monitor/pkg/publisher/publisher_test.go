@@ -24,6 +24,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/healthpub"
@@ -70,7 +72,9 @@ func TestPublishSendsOneBatchAndCountsEvents(t *testing.T) {
 	}
 	before := published("NVHVa")
 
-	require.NoError(t, p.Publish(context.Background(), []*pb.HealthEvent{event("NVHVa", true), event("NVHVb", true)}))
+	accepted, err := p.Publish(context.Background(), []*pb.HealthEvent{event("NVHVa", true), event("NVHVb", true)})
+	require.NoError(t, err)
+	assert.True(t, accepted)
 
 	require.Len(t, client.sent, 1)
 	assert.Len(t, client.sent[0].Events, 2)
@@ -83,7 +87,16 @@ func TestPublishFailureIsCountedAndReturned(t *testing.T) {
 
 	failures := testutil.ToFloat64(metrics.PublishFailures.WithLabelValues("pub-fail-node"))
 
-	err := p.Publish(context.Background(), []*pb.HealthEvent{event("NVHVa", true)})
+	_, err := p.Publish(context.Background(), []*pb.HealthEvent{event("NVHVa", true)})
 	require.Error(t, err)
 	assert.InDelta(t, failures+1, testutil.ToFloat64(metrics.PublishFailures.WithLabelValues("pub-fail-node")), 0)
+}
+
+func TestPublishRejectionIsNotAcceptedAndNotRetried(t *testing.T) {
+	client := &mockClient{err: status.Error(codes.InvalidArgument, "invalid batch")}
+	p := New(client, testTarget, "pub-reject-node")
+
+	accepted, err := p.Publish(context.Background(), []*pb.HealthEvent{event("NVHVa", true)})
+	require.NoError(t, err, "an error would make the monitor send the batch again")
+	assert.False(t, accepted)
 }

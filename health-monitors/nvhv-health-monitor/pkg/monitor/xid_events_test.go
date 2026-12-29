@@ -897,6 +897,30 @@ func TestXIDEventsNotCountedWhenPublishFailsThenOnceOnRetry(t *testing.T) {
 	assert.InDelta(t, 1, xidCount("64", true, false)-before, 0)
 }
 
+// A window of two batches, of which the platform connector refuses the full one
+// for good: only the event of the other batch is counted, and nothing is sent again.
+func TestXIDEventsNotCountedWhenRejected(t *testing.T) {
+	h := newHarness()
+	h.rejects = func(events []*pb.HealthEvent) bool { return len(events) == xidBatchSize }
+	before := xidCount("64", true, false)
+
+	lines := make([]verdict.XidEvent, xidBatchSize+1)
+	for i := range lines {
+		lines[i] = xidLine(64, int64(i+1))
+		lines[i].Message += strconv.Itoa(i)
+	}
+
+	h.pollXid(xidResult("gpu_xid_64", verdict.Critical, lines...))
+	assert.InDelta(t, 1, xidCount("64", true, false)-before, 0)
+
+	_, end := h.lastWindow(t)
+	h.now = h.now.Add(15 * time.Second)
+	h.poll(xidPass)
+
+	from, _ := h.lastWindow(t)
+	assert.Equal(t, end, from, "the rejected window is not read again")
+}
+
 func TestXIDEventsNotCountedForInfoOrWhenXIDDisabled(t *testing.T) {
 	h := newHarness()
 	info := xidCount("157", false, false)
