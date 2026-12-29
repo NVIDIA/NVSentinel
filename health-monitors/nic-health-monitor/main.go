@@ -151,7 +151,7 @@ func run() error {
 	if len(enabledChecks) == 0 {
 		return fmt.Errorf("no checks enabled — set --checks to include at least one of: " +
 			"InfiniBandStateCheck, InfiniBandDegradationCheck, InfiniBandCharDeviceCheck, " +
-			"EthernetStateCheck, EthernetDegradationCheck")
+			"InfiniBandPartitionCheck, EthernetStateCheck, EthernetDegradationCheck")
 	}
 
 	nicMonitor := monitor.NewNICHealthMonitor(rc.nodeName, client, *platformConnectorSocket,
@@ -491,6 +491,8 @@ func buildCheck(
 	case checks.InfiniBandCharDeviceCheckName:
 		return state.NewInfiniBandCharDeviceCheck(
 			nodeName, reader, cfg, classifier, processingStrategy, stateManager, stateBaselines)
+	case checks.InfiniBandPartitionCheckName:
+		return state.NewInfiniBandPartitionCheck(nodeName, reader, cfg, classifier, processingStrategy)
 	case checks.EthernetStateCheckName:
 		return state.NewEthernetStateCheck(
 			nodeName, reader, cfg, classifier, processingStrategy, stateManager, stateBaselines)

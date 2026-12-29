@@ -28,6 +28,7 @@ const (
 	InfiniBandStateCheckName       = "InfiniBandStateCheck"
 	InfiniBandDegradationCheckName = "InfiniBandDegradationCheck"
 	InfiniBandCharDeviceCheckName  = "InfiniBandCharDeviceCheck"
+	InfiniBandPartitionCheckName   = "InfiniBandPartitionCheck"
 	EthernetStateCheckName         = "EthernetStateCheck"
 	EthernetDegradationCheckName   = "EthernetDegradationCheck"
 

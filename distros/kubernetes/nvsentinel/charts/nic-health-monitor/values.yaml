@@ -35,6 +35,10 @@ resources:
 #   - InfiniBandCharDeviceCheck: Detects missing IB character-device nodes (issm/umad/uverbs)
 #       via /sys/class/infiniband_mad and /sys/class/infiniband_verbs — a device whose ports
 #       read ACTIVE/LinkUp but whose /dev/infiniband/* nodes are missing (pods fail to start)
+#   - InfiniBandPartitionCheck: Not enabled by default. Reports (non-fatal) an ACTIVE IB compute
+#       port that is not a full member of a partition (P_Key) which most of its peer ports
+#       (same link rate, same SM LID) hold as full members — a subnet-manager partition gap
+#       that leaves the port ACTIVE/LinkUp but unable to reach that partition's members
 #   - EthernetStateCheck: Monitors Ethernet/RoCE interface state (operstate), device disappearance,
 #       card homogeneity anomalies; auto-excludes management NICs via NUMA topology
 #   - EthernetDegradationCheck: Monitors Ethernet/RoCE counter thresholds
