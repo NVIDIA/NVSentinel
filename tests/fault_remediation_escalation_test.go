@@ -19,14 +19,11 @@ package tests
 
 import (
 	"context"
-	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/uuid"
-	"sigs.k8s.io/e2e-framework/klient"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/features"
 
@@ -67,27 +64,29 @@ func TestEscalationLadderClimbsThenHandsOff(t *testing.T) {
 			WithMessage("escalation ladder E2E test "+string(uuid.NewUUID())).
 			WithEscalationLadder("RESTART_VM", "RESTART_BM", "CONTACT_SUPPORT")
 
+		completed := func() int { return helpers.CountCompletedNewRebootNodeCRs(ctx, t, client, node, existing) }
+
 		helpers.SendHealthEvent(ctx, t, fault)
 		helpers.WaitForNodesCordonState(ctx, t, client, []string{node}, true)
-		require.Eventually(t, func() bool { return completedCRs(ctx, t, client, node, existing) == 1 },
+		require.Eventually(t, func() bool { return completed() == 1 },
 			helpers.EventuallyWaitTimeout, helpers.WaitInterval, "the first tier gets a maintenance CR that completes")
 
-		helpers.SendHealthEventUntil(t, fault, func() bool { return completedCRs(ctx, t, client, node, existing) == 2 },
+		helpers.SendHealthEventUntil(t, fault, func() bool { return completed() == 2 },
 			"the fault coming back after the first tier starts the second tier")
 
 		helpers.SendHealthEventUntil(t, fault, func() bool {
 			return helpers.EscalationEnded(ctx, t, client, node) &&
-				nodeStateLabel(ctx, client, node) == string(statemanager.RemediationFailedLabelValue)
+				helpers.NodeStateLabel(ctx, client, node) == string(statemanager.RemediationFailedLabelValue)
 		}, "the fault coming back after the second tier hands the node to the operator")
 
 		helpers.SendHealthEvent(ctx, t, fault)
 		require.Never(t, func() bool {
 			crs, err := helpers.ListRebootNodeCRsForNode(ctx, client, node)
 
-			return !assert.NoError(t, err) || len(newCRs(crs, existing)) > 2
+			return !assert.NoError(t, err) || len(helpers.NewCRNames(crs, existing)) > 2
 		}, helpers.NeverWaitTimeout, helpers.WaitInterval, "an ended ladder creates no third maintenance CR")
 
-		require.Equal(t, string(statemanager.RemediationFailedLabelValue), nodeStateLabel(ctx, client, node))
+		require.Equal(t, string(statemanager.RemediationFailedLabelValue), helpers.NodeStateLabel(ctx, client, node))
 
 		return ctx
 	})
@@ -97,52 +96,4 @@ func TestEscalationLadderClimbsThenHandsOff(t *testing.T) {
 	})
 
 	testEnv.Test(t, feature.Feature())
-}
-
-// completedCRs returns how many RebootNode CRs of the node, other than existing, have a completion time.
-func completedCRs(ctx context.Context, t *testing.T, client klient.Client, node string, existing []string) int {
-	t.Helper()
-
-	crs, err := helpers.ListAllCRs(ctx, client, helpers.RebootNodeGVK)
-	if err != nil {
-		t.Logf("Failed to list RebootNode CRs: %v", err)
-
-		return -1
-	}
-
-	count := 0
-
-	for _, cr := range crs.Items {
-		nodeName, _, _ := unstructured.NestedString(cr.Object, "spec", "nodeName")
-		completion, _, _ := unstructured.NestedString(cr.Object, "status", "completionTime")
-
-		if nodeName == node && completion != "" && !slices.Contains(existing, cr.GetName()) {
-			count++
-		}
-	}
-
-	return count
-}
-
-// newCRs returns the names in crs that are not in existing.
-func newCRs(crs, existing []string) []string {
-	var added []string
-
-	for _, cr := range crs {
-		if !slices.Contains(existing, cr) {
-			added = append(added, cr)
-		}
-	}
-
-	return added
-}
-
-// nodeStateLabel returns the NVSentinel state label of the node, or "" when the read fails.
-func nodeStateLabel(ctx context.Context, client klient.Client, nodeName string) string {
-	node, err := helpers.GetNodeByName(ctx, client, nodeName)
-	if err != nil {
-		return ""
-	}
-
-	return node.Labels[statemanager.NVSentinelStateLabelKey]
 }

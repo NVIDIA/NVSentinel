@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -349,6 +350,46 @@ func EscalationEnded(ctx context.Context, t *testing.T, client klient.Client, no
 	}
 
 	return false
+}
+
+// CountCompletedNewRebootNodeCRs returns how many RebootNode CRs of the node, other than existing, have a completion
+// time. It returns -1 when the list fails.
+func CountCompletedNewRebootNodeCRs(
+	ctx context.Context, t *testing.T, client klient.Client, nodeName string, existing []string,
+) int {
+	t.Helper()
+
+	crs, err := GetRebootNodeCRsForNode(ctx, client, nodeName)
+	if err != nil {
+		t.Logf("Failed to list RebootNode CRs: %v", err)
+
+		return -1
+	}
+
+	return len(NewCRNames(crs, existing))
+}
+
+// NewCRNames returns the names in crs that are not in existing.
+func NewCRNames(crs, existing []string) []string {
+	var added []string
+
+	for _, cr := range crs {
+		if !slices.Contains(existing, cr) {
+			added = append(added, cr)
+		}
+	}
+
+	return added
+}
+
+// NodeStateLabel returns the NVSentinel state label of the node, or "" when the read fails.
+func NodeStateLabel(ctx context.Context, client klient.Client, nodeName string) string {
+	node, err := GetNodeByName(ctx, client, nodeName)
+	if err != nil {
+		return ""
+	}
+
+	return node.Labels[statemanager.NVSentinelStateLabelKey]
 }
 
 func TriggerFullRemediationFlow(
