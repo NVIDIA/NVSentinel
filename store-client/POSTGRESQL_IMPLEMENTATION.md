@@ -589,16 +589,15 @@ Via the query builder, PostgreSQL now supports all common MongoDB operators:
 
 ## Known Limitations
 
-### 1. Complex Aggregation Pipelines
+### 1. Aggregation Pipelines
 
-**Limitation**: Complex MongoDB aggregation operators (`$group`, `$setWindowFields`, `$facet`, `$project`, `$lookup`) are not supported via the DatabaseClient API.
+**Limitation**: `DatabaseClient.Aggregate` returns an error on PostgreSQL. MongoDB aggregation pipelines run only on MongoDB.
 
-**Impact**: Only the `stage` rules of health-events-analyzer use such pipelines, and they run only on MongoDB. On PostgreSQL, the analyzer runs portable rules, which use the history queries of `HealthEventStore`.
+**Impact**: Only the `stage` rules of health-events-analyzer use aggregation pipelines, and they run only on MongoDB. On PostgreSQL, the analyzer runs portable rules, which use the history queries of `HealthEventStore`.
 
 **Workarounds**:
 - Use query builder for simple queries (works with both databases)
 - Implement complex analytics as native SQL for PostgreSQL
-- Keep MongoDB for components requiring complex aggregation
 
 ### 2. Change Stream Latency
 
