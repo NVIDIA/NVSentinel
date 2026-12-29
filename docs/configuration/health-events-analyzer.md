@@ -2,7 +2,7 @@
 
 ## Overview
 
-The Health Events Analyzer evaluates MongoDB aggregation pipeline rules on incoming health events. When a rule matches, the analyzer emits a derived event with a recommended action. For example, repeated XID 48 errors on the same GPU in 24 hours cause a `CONTACT_SUPPORT` recommendation. This document describes the main Helm configuration options for system administrators.
+The Health Events Analyzer evaluates rules on incoming health events, with MongoDB or PostgreSQL as the datastore. When a rule matches, the analyzer emits a derived event with a recommended action. For example, repeated XID 48 errors on the same GPU in 24 hours cause a `CONTACT_SUPPORT` recommendation. This document describes the main Helm configuration options for system administrators.
 
 ## Configuration Reference
 
@@ -76,7 +76,7 @@ The observability-only mode. NVSentinel persists and exports derived events, but
 
 ### Operator Recovery
 
-Recovery is disabled by default. To use it with MongoDB, enable Node watches and namespaced Event reporting. Then add a `[rules.recovery]` mapping to each configured aggregation rule that needs operator recovery:
+Recovery is disabled by default. Recovery works only with MongoDB and `stage` rules. A portable rule with `[rules.recovery]` stops the analyzer at startup. To use recovery, enable Node watches and namespaced Event reporting. Then add a `[rules.recovery]` mapping to each `stage` rule that needs operator recovery:
 
 ```yaml
 health-events-analyzer:
@@ -91,7 +91,7 @@ scope = "entity"
 entity_types = ["GPU_UUID"]
 ```
 
-For node-wide rules, use `scope = "node"` without `entity_types`. Each annotation key must be unique. In the annotation, write the time when the hardware verification completed. The analyzer keeps the annotation and reports the result as a Kubernetes Event. NVSentinel does not support healthy-source triggers or recovery with PostgreSQL. For commands, entity selection, timestamps, and result handling, see the [operator guide](../health-events-analyzer-recovery.md).
+For node-wide rules, use `scope = "node"` without `entity_types`. Each annotation key must be unique. In the annotation, write the time when the hardware verification completed. The analyzer keeps the annotation and reports the result as a Kubernetes Event. NVSentinel does not support healthy-source triggers. For commands, entity selection, timestamps, and result handling, see the [operator guide](../health-events-analyzer-recovery.md).
 
 ### Concurrent Event Processing
 
@@ -106,7 +106,7 @@ health-events-analyzer:
 
 #### Scaling Workers by Datastore Event Rate
 
-For each health event, the analyzer runs rule aggregation queries on the datastore. The I/O round trips for one health event take approximately 17.5 ms on average. One worker can process a maximum of approximately 57 events/second. Throughput increases linearly with the number of workers ($\approx \text{Workers} \times 57\text{ events/s}$).
+For each health event, the analyzer runs the queries of its rules on the datastore. The I/O round trips for one health event take approximately 17.5 ms on average. One worker can process a maximum of approximately 57 events/second. Throughput increases linearly with the number of workers ($\approx \text{Workers} \times 57\text{ events/s}$).
 
 Use this reference table to configure `workers` and `maxInFlight` for the cluster size and the expected event rate:
 

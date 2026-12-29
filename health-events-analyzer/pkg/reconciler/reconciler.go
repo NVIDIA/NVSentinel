@@ -47,7 +47,7 @@ var errEventProcessingStopped = errors.New("event processing stopped unexpectedl
 const (
 	// agentName identifies this component in health events it publishes, and is
 	// used to filter out its own events when watching the store.
-	agentName = "health-events-analyzer"
+	agentName = datastore.HealthEventsAnalyzerAgent
 	// fieldProcessingStrategy is the stored document field holding the
 	// per-event processing strategy.
 	fieldProcessingStrategy = "healthevent.processingstrategy"
@@ -123,7 +123,7 @@ func (r *Reconciler) Start(ctx context.Context) error {
 	defer ds.Close(ctx)
 
 	if r.config.HealthEventsAnalyzerRules.HasAnnotationRecovery() && ds.Provider() != datastore.ProviderMongoDB {
-		return fmt.Errorf("annotation recovery currently requires MongoDB; PostgreSQL rule support is tracked in issue #606")
+		return fmt.Errorf("annotation recovery requires MongoDB and stage rules; the datastore is %s", ds.Provider())
 	}
 
 	r.datastore = ds
@@ -299,9 +299,9 @@ func (r *Reconciler) handleEvent(ctx context.Context, event *datamodels.HealthEv
 // the query, which cannot match. A when expression that fails falls back to running the query,
 // so a broken expression costs a query but cannot hide a match.
 func ruleApplies(ctx context.Context, rule config.HealthEventsAnalyzerRule,
-	event *datamodels.HealthEventWithStatus) bool {
+	event *datamodels.HealthEventWithStatus, trigger config.Trigger) bool {
 	if rule.IsPortable() {
-		return gateApplies(ctx, rule, event)
+		return gateApplies(ctx, rule, trigger)
 	}
 
 	applies, err := rule.Applies(event.HealthEvent)
@@ -323,9 +323,8 @@ func ruleApplies(ctx context.Context, rule config.HealthEventsAnalyzerRule,
 
 // gateApplies reports whether a portable rule's query must run for event: whether its gate is true. A gate that
 // fails means no match, so the query does not run either.
-func gateApplies(ctx context.Context, rule config.HealthEventsAnalyzerRule,
-	event *datamodels.HealthEventWithStatus) bool {
-	open, err := rule.Gate(event.HealthEvent)
+func gateApplies(ctx context.Context, rule config.HealthEventsAnalyzerRule, trigger config.Trigger) bool {
+	open, err := rule.Gate(trigger)
 	if err != nil {
 		ruleMatchErrorsTotal.WithLabelValues(rule.Name).Inc()
 		slog.WarnContext(ctx, "Rule gate failed, the rule does not match", "rule_name", rule.Name, "error", err)
@@ -361,6 +360,7 @@ func (r *Reconciler) processRules(ctx context.Context, span trace.Span,
 	evalErrs := make([]error, len(rules))
 
 	limit := max(r.config.RuleConcurrency, 1)
+	trigger := config.NewTrigger(event.HealthEvent)
 
 	var group errgroup.Group
 
@@ -372,7 +372,7 @@ func (r *Reconciler) processRules(ctx context.Context, span trace.Span,
 			continue
 		}
 
-		if !ruleApplies(ctx, rule, event) {
+		if !ruleApplies(ctx, rule, event, trigger) {
 			continue
 		}
 
@@ -380,7 +380,7 @@ func (r *Reconciler) processRules(ctx context.Context, span trace.Span,
 			ruleCtx, ruleSpan := tracing.StartSpan(ctx, "health_events_analyzer.evaluate_rule")
 			defer ruleSpan.End()
 
-			matched[i], evalErrs[i] = r.evaluateRule(ruleCtx, ruleSpan, rule, event)
+			matched[i], evalErrs[i] = r.evaluateRule(ruleCtx, ruleSpan, rule, event, trigger)
 
 			return nil
 		})
@@ -437,14 +437,14 @@ func recordRuleError(span trace.Span, err error) {
 // what makes running several rules at once safe.
 func (r *Reconciler) evaluateRule(ctx context.Context, span trace.Span,
 	rule config.HealthEventsAnalyzerRule,
-	event *datamodels.HealthEventWithStatus) (bool, error) {
+	event *datamodels.HealthEventWithStatus, trigger config.Trigger) (bool, error) {
 	span.SetAttributes(
 		attribute.String("health_events_analyzer.rule.name", rule.Name),
 		attribute.String("health_events_analyzer.rule.recommended_action", rule.RecommendedAction),
 	)
 
 	if rule.IsPortable() {
-		return r.evaluatePortableRule(ctx, span, rule, event)
+		return r.evaluatePortableRule(ctx, span, rule, event, trigger)
 	}
 
 	startTime := time.Now()
@@ -476,7 +476,7 @@ func (r *Reconciler) evaluateRule(ctx context.Context, span trace.Span,
 // the event, as for a stage rule. A match that fails to evaluate means no match.
 func (r *Reconciler) evaluatePortableRule(ctx context.Context, span trace.Span,
 	rule config.HealthEventsAnalyzerRule,
-	event *datamodels.HealthEventWithStatus) (bool, error) {
+	event *datamodels.HealthEventWithStatus, trigger config.Trigger) (bool, error) {
 	results := config.Results{}
 
 	if rule.HasHistory() {
@@ -501,7 +501,7 @@ func (r *Reconciler) evaluatePortableRule(ctx context.Context, span trace.Span,
 		))
 	}
 
-	matched, err := rule.Matches(event.HealthEvent, results)
+	matched, err := rule.Matches(trigger, results)
 	if err != nil {
 		ruleMatchErrorsTotal.WithLabelValues(rule.Name).Inc()
 		slog.WarnContext(ctx, "Rule match failed, the rule does not match", "rule_name", rule.Name, "error", err)

@@ -116,9 +116,20 @@ func (r HealthEventsAnalyzerRule) HasHistory() bool {
 	return r.portable != nil && r.portable.history != nil
 }
 
+// Trigger is the incoming health event as the expressions of a portable rule read it. Build it once for each
+// event, and pass it to Gate and Matches of every rule. The expressions only read it, so the rules can share it.
+type Trigger struct {
+	event map[string]any
+}
+
+// NewTrigger builds the Trigger of event.
+func NewTrigger(event *protos.HealthEvent) Trigger {
+	return Trigger{event: celevent.BuildEventMap(event)}
+}
+
 // Gate evaluates the terms of match that read only the trigger. A false gate means that match is false whatever
 // the history holds, so the rule runs no query. An error means no match.
-func (r HealthEventsAnalyzerRule) Gate(event *protos.HealthEvent) (bool, error) {
+func (r HealthEventsAnalyzerRule) Gate(trigger Trigger) (bool, error) {
 	if r.portable == nil {
 		return false, fmt.Errorf("rule %q is not a compiled portable rule", r.Name)
 	}
@@ -127,16 +138,16 @@ func (r HealthEventsAnalyzerRule) Gate(event *protos.HealthEvent) (bool, error) 
 		return true, nil
 	}
 
-	return evalBool(r.portable.gate, map[string]any{celquery.TriggerVar: celevent.BuildEventMap(event)})
+	return evalBool(r.portable.gate, map[string]any{celquery.TriggerVar: trigger.event})
 }
 
 // Matches evaluates match on the trigger and the results of the aggregate. An error means no match.
-func (r HealthEventsAnalyzerRule) Matches(event *protos.HealthEvent, results Results) (bool, error) {
+func (r HealthEventsAnalyzerRule) Matches(trigger Trigger, results Results) (bool, error) {
 	if r.portable == nil {
 		return false, fmt.Errorf("rule %q is not a compiled portable rule", r.Name)
 	}
 
-	vars := map[string]any{celquery.TriggerVar: celevent.BuildEventMap(event)}
+	vars := map[string]any{celquery.TriggerVar: trigger.event}
 	for name, value := range results {
 		vars[name] = value
 	}

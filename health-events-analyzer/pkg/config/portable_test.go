@@ -121,12 +121,12 @@ aggregate = "count"
 	require.True(t, rule.HasHistory())
 
 	for code, want := range map[string]bool{"48": true, "31": false} {
-		open, err := rule.Gate(xid(code))
+		open, err := rule.Gate(config.NewTrigger(xid(code)))
 		require.NoError(t, err)
 		assert.Equal(t, want, open, code)
 	}
 
-	open, err := rule.Gate(&protos.HealthEvent{})
+	open, err := rule.Gate(config.NewTrigger(&protos.HealthEvent{}))
 	require.NoError(t, err)
 	assert.False(t, open, "the size guard closes the gate for a trigger without an error code")
 
@@ -143,7 +143,7 @@ aggregate = "count"
 	assert.Equal(t, config.Results{"count": 3}, results)
 
 	for n, want := range map[int64]bool{3: true, 2: false} {
-		matched, err := rule.Matches(xid("48"), config.Results{"count": n})
+		matched, err := rule.Matches(config.NewTrigger(xid("48")), config.Results{"count": n})
 		require.NoError(t, err)
 		assert.Equal(t, want, matched, n)
 	}
@@ -194,7 +194,7 @@ target = "e.errorCode[0] == event.errorCode[0]"
 		assert.JSONEq(t, `{"healthevent.errorcode.0":"109"}`, mongoJSON(t, store.bursts.Target))
 		assert.Equal(t, config.Results{"bursts": 5, "latestTargets": 1}, results)
 
-		matched, err := rule.Matches(xid("109"), results)
+		matched, err := rule.Matches(config.NewTrigger(xid("109")), results)
 		require.NoError(t, err)
 		assert.True(t, matched)
 	})
@@ -235,14 +235,14 @@ func TestPortableRule_WithoutHistory_DecidesOnTheTrigger(t *testing.T) {
 
 	ev := &protos.HealthEvent{IsFatal: true, EntitiesImpacted: []*protos.Entity{{EntityType: "REG2", EntityValue: "1"}}}
 
-	open, err := rule.Gate(ev)
+	open, err := rule.Gate(config.NewTrigger(ev))
 	require.NoError(t, err)
 	assert.True(t, open)
 
 	results, err := rule.QueryHistory(t.Context(), &recordingStore{err: errors.New("no query expected")}, ev, "")
 	require.NoError(t, err)
 
-	matched, err := rule.Matches(ev, results)
+	matched, err := rule.Matches(config.NewTrigger(ev), results)
 	require.NoError(t, err)
 	assert.True(t, matched)
 }
@@ -257,10 +257,10 @@ window = "1h"
 aggregate = "count"
 `)
 
-	_, err := rule.Gate(&protos.HealthEvent{})
+	_, err := rule.Gate(config.NewTrigger(&protos.HealthEvent{}))
 	require.Error(t, err, "errorCode[0] of an empty list fails in match, which is plain CEL")
 
-	matched, err := rule.Matches(&protos.HealthEvent{}, config.Results{"count": 1})
+	matched, err := rule.Matches(config.NewTrigger(&protos.HealthEvent{}), config.Results{"count": 1})
 	require.Error(t, err)
 	assert.False(t, matched)
 }

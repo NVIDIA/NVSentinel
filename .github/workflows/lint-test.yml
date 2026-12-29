@@ -359,7 +359,7 @@ jobs:
           NVSENTINEL_TEST_POSTGRES_URL: postgres://postgres:nvsentinel-test@127.0.0.1:5432/nvsentinel_test?sslmode=disable
         run: >-
           go test -race -count=1 -v
-          -run 'TestPortableRules_Replay|TestCompiledFilters_NullValues|TestXID74SoloRules|TestRepeatedXIDErrorOnSameGPU_StickyRuns'
+          -run 'TestPortableRules_Replay|TestPortableMultipleRemediations|TestCompiledFilters_NullValues|TestXID74SoloRules|TestRepeatedXIDErrorOnSameGPU_StickyRuns'
           ./pkg/reconciler/
 
   plugins-lint-test:

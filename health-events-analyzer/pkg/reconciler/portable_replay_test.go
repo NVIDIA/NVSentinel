@@ -207,7 +207,7 @@ func portableResult(t *testing.T, ctx context.Context, rule config.HealthEventsA
 	t.Helper()
 
 	if gated {
-		open, err := rule.Gate(event.HealthEvent)
+		open, err := rule.Gate(config.NewTrigger(event.HealthEvent))
 		require.NoError(t, err, rule.Name)
 
 		if !open {
@@ -218,7 +218,7 @@ func portableResult(t *testing.T, ctx context.Context, rule config.HealthEventsA
 	results, err := rule.QueryHistory(ctx, store, event.HealthEvent, recordID)
 	require.NoError(t, err, rule.Name)
 
-	matched, err := rule.Matches(event.HealthEvent, results)
+	matched, err := rule.Matches(config.NewTrigger(event.HealthEvent), results)
 	require.NoError(t, err, rule.Name)
 
 	return matched
