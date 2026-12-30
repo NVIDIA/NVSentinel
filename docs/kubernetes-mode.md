@@ -92,7 +92,7 @@ A new GPU can take the place of a GPU in the same slot. The faults of the old GP
 
 gpu-health-monitor cannot find a GPU that someone replaced before the monitor stored its first inventory. The fault of such a GPU stays open until you remove it, as in [Remove a Stale Fault](runbooks/kubernetes-mode.md#remove-a-stale-fault). A datastore install has the same limit.
 
-nvhv-health-monitor keeps no persistent GPU inventory for `NVHVGpu*Watch` checks. When a new GPU replaces an old GPU at the same PCI address, nvhv-health-monitor clears only a raised `NVHVGpuDcgmCollectionFailure` that recorded that PCI address. Open `NVHVGpu*Watch` faults and UUID-only collection failures on the old GPU stay open until you remove them, as in [Remove a Stale Fault](runbooks/kubernetes-mode.md#remove-a-stale-fault).
+nvhv-health-monitor also keeps an inventory of its GPUs on the node. After a start, it clears the `NVHVGpu*Watch` and `NVHVGpuDcgmCollectionFailure` faults of a replaced GPU, once the new GPU reports. For more information, see [Moved and Replaced GPUs](nvhv-health-monitor.md#moved-and-replaced-gpus). If the GPU was replaced before the monitor stored its first inventory, remove the faults that stay open, as in [Remove a Stale Fault](runbooks/kubernetes-mode.md#remove-a-stale-fault).
 
 ## Metadata Keys
 

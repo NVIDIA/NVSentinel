@@ -156,7 +156,7 @@ func TestEvaluateEventWithDatabase_StopRule(t *testing.T) {
 			matchesBefore := ruleSetCounter(t, "nvsentinel_rule_set_matches_total", ruleName)
 			errorsBefore := ruleSetCounter(t, "nvsentinel_rule_set_errors_total", ruleName)
 
-			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), tt.event, nil, nil, recorder.record)
+			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), tt.event, nil, &sessionStore{}, recorder.record)
 			if tt.wantErr {
 				require.Error(t, err)
 				require.Nil(t, result)
@@ -250,7 +250,7 @@ func TestEvaluateEventWithDatabase_StopRule_ReadsLiveNode(t *testing.T) {
 			matchesBefore := ruleSetCounter(t, "nvsentinel_rule_set_matches_total", ruleName)
 			errorsBefore := ruleSetCounter(t, "nvsentinel_rule_set_errors_total", ruleName)
 
-			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), quarantinedEvent(nodeName), nil, nil,
+			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), quarantinedEvent(nodeName), nil, &sessionStore{},
 				recorder.record)
 			require.NoError(t, err)
 			require.Equal(t, tt.wantAction, result.Action)
@@ -326,7 +326,7 @@ func TestEvaluateEventWithDatabase_StopRule_QuarantineCheckReadsTheSameNode(t *t
 			evaluator := newPassNodeEvaluator(t, "same-node-"+strconv.Itoa(i), tt.withStopRules, nodeInformers)
 			recorder := &decisionRecorder{}
 
-			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), alreadyQuarantinedEvent(nodeName), nil, nil,
+			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), alreadyQuarantinedEvent(nodeName), nil, &sessionStore{},
 				recorder.record)
 			require.NoError(t, err)
 			require.Equal(t, tt.wantAction, result.Action)
@@ -415,7 +415,7 @@ func TestEvaluateEventWithDatabase_StopRule_DecidedEventReadsTheCache(t *testing
 			event := alreadyQuarantinedEvent(nodeName)
 			event.HealthEventStatus.DrainDecision = tt.decision
 
-			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), event, nil, nil, recorder.record)
+			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), event, nil, &sessionStore{}, recorder.record)
 			require.NoError(t, err)
 			require.Equal(t, tt.wantAction, result.Action)
 			require.Equal(t, tt.wantStatus, result.Status)
@@ -475,7 +475,7 @@ func TestEvaluateEventWithDatabase_StopRule_LiveReadTimesOut(t *testing.T) {
 
 			parentDeadline, _ := ctx.Deadline()
 
-			result, err := evaluator.EvaluateEventWithDatabase(ctx, tt.event, nil, nil, recorder.record)
+			result, err := evaluator.EvaluateEventWithDatabase(ctx, tt.event, nil, &sessionStore{}, recorder.record)
 			require.NoError(t, err)
 			require.Equal(t, ActionWait, result.Action)
 			require.False(t, nodeInformers.liveDeadline.IsZero(), "the live read has a deadline")
@@ -523,7 +523,7 @@ func TestEvaluateEventWithDatabase_StopRule_KeepsPartialScope(t *testing.T) {
 
 	recorder := &decisionRecorder{}
 
-	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), event, nil, nil, recorder.record)
+	result, err := evaluator.EvaluateEventWithDatabase(t.Context(), event, nil, &sessionStore{}, recorder.record)
 	require.NoError(t, err)
 	require.Equal(t, ActionStop, result.Action)
 	require.Equal(t, event.HealthEvent.EntitiesImpacted[0], result.PartialDrainEntity)
@@ -550,7 +550,7 @@ func TestEvaluateEventWithDatabase_StopRule_StoreFailureReturnsNoAction(t *testi
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), quarantinedEvent(nodeName), nil, nil,
+			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), quarantinedEvent(nodeName), nil, &sessionStore{},
 				tt.recorder)
 			require.ErrorIs(t, err, ErrDrainDecisionNotRecorded)
 			require.Nil(t, result)
