@@ -28,16 +28,19 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	datamodels "github.com/nvidia/nvsentinel/data-models/pkg/model"
 	protos "github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/health-events-analyzer/pkg/celquery"
 	"github.com/nvidia/nvsentinel/health-events-analyzer/pkg/config"
 	"github.com/nvidia/nvsentinel/store-client/pkg/client"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore/providers/mongodb"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore/providers/postgresql"
+	"github.com/nvidia/nvsentinel/store-client/pkg/query"
 )
 
 // envTestPostgresURL names a PostgreSQL database for the replay test, as a URL such as
@@ -54,6 +57,9 @@ type replayEvent struct {
 	healthy, fatal     bool
 	remediated         bool
 	age                int64
+	// storedLate is how many seconds after its generatedTimestamp the event is stored. It is negative for an
+	// event that is stored before its generatedTimestamp, as with a clock skew.
+	storedLate int64
 }
 
 // TestPortableRules_Replay_GiveTheStageResults replays one dataset through the stage and the portable form of
@@ -63,6 +69,10 @@ type replayEvent struct {
 //   - the stage rule on MongoDB, as the analyzer does with ruleFormat stage;
 //   - the portable rule on MongoDB, and with its gate turned off;
 //   - the portable rule on PostgreSQL, when NVSENTINEL_TEST_POSTGRES_URL is set.
+//
+// It then evaluates both forms again with the history boundary of an annotation recovery: the trigger's GPU, and a
+// recovery verified 6 hours before the start of the replay. The stage rule gets it in its first $match, and the
+// portable rule as a condition on the events that its filter selects, as the analyzer adds them.
 //
 // Every result must be the same, and every rule must match at least once and miss at least once, so that the
 // dataset exercises it. The dataset stays within the last 20 hours, so the look-up of the stage solo rules, which
@@ -94,7 +104,7 @@ func TestPortableRules_Replay_GiveTheStageResults(t *testing.T) {
 	now := time.Now().Unix()
 	run := strconv.FormatInt(time.Now().UnixNano(), 36)
 	fired := map[string]int{}
-	evaluated := 0
+	evaluated, changed := 0, 0
 
 	for _, ev := range replayDataset() {
 		ev.node = "replay-" + run + "-" + ev.node
@@ -111,23 +121,36 @@ func TestPortableRules_Replay_GiveTheStageResults(t *testing.T) {
 
 		evaluated++
 
+		boundary := replayBoundary(stored, now)
+
 		for _, name := range names {
-			want := stageResult(t, r, stage[name], stored)
+			want := stageResult(t, r, stage[name], stored, nil)
 			if want {
 				fired[name]++
 			}
 
-			for storeName, store := range stores {
-				got := portableResult(t, ctx, portable[name], store.history(), stored, ids[storeName], true)
-				assert.Equal(t, want, got, "%s on %s for %s", name, storeName, ev.describe())
+			bounded := stageResult(t, r, stage[name], stored, &boundary)
+			if bounded != want {
+				changed++
 			}
 
-			ungated := portableResult(t, ctx, portable[name], stores["mongodb"].history(), stored, ids["mongodb"], false)
+			for storeName, store := range stores {
+				got := portableResult(t, ctx, portable[name], store.history(), stored, ids[storeName], true, nil)
+				assert.Equal(t, want, got, "%s on %s for %s", name, storeName, ev.describe())
+
+				got = portableResult(t, ctx, portable[name], store.history(), stored, ids[storeName], true, &boundary)
+				assert.Equal(t, bounded, got, "%s on %s with a recovery boundary for %s", name, storeName, ev.describe())
+			}
+
+			ungated := portableResult(t, ctx, portable[name], stores["mongodb"].history(), stored, ids["mongodb"], false,
+				nil)
 			assert.Equal(t, want, ungated, "%s without its gate for %s", name, ev.describe())
 		}
 	}
 
-	t.Logf("evaluated %d triggers on %d datastores; matches by rule: %v", evaluated, len(stores), fired)
+	t.Logf("evaluated %d triggers on %d datastores; matches by rule: %v; results that the recovery boundary changes: %d",
+		evaluated, len(stores), fired, changed)
+	assert.Positive(t, changed, "the recovery boundary never changes a result")
 
 	for _, name := range names {
 		assert.Positive(t, fired[name], "the dataset never matches %s", name)
@@ -177,7 +200,7 @@ func TestPortableMultipleRemediations_HealthyMarkers_DoNotCount(t *testing.T) {
 					stored := trigger.withStatus(now)
 					id := store.insert(t, stored)
 
-					got := portableResult(t, context.Background(), rule, store.history(), stored, id, true)
+					got := portableResult(t, context.Background(), rule, store.history(), stored, id, true, nil)
 					assert.Equal(t, tc.want, got, name)
 				}
 			})
@@ -185,8 +208,31 @@ func TestPortableMultipleRemediations_HealthyMarkers_DoNotCount(t *testing.T) {
 	}
 }
 
+// recoveryBoundary is the history boundary of an annotation recovery: the recovered entities and the verification
+// time.
+type recoveryBoundary struct {
+	entities []*protos.Entity
+	verified time.Time
+}
+
+// replayBoundary is the boundary of a recovery of the trigger's GPU, verified 6 hours before now. A trigger without a
+// GPU gets a node recovery.
+func replayBoundary(event datamodels.HealthEventWithStatus, now int64) recoveryBoundary {
+	b := recoveryBoundary{verified: time.Unix(now-6*hour, 0)}
+
+	for _, e := range event.HealthEvent.EntitiesImpacted {
+		if e.EntityType == "GPU_UUID" {
+			b.entities = []*protos.Entity{e}
+
+			break
+		}
+	}
+
+	return b
+}
+
 func stageResult(t *testing.T, r *Reconciler, rule config.HealthEventsAnalyzerRule,
-	event datamodels.HealthEventWithStatus) bool {
+	event datamodels.HealthEventWithStatus, boundary *recoveryBoundary) bool {
 	t.Helper()
 
 	applies, err := rule.Applies(event.HealthEvent)
@@ -196,14 +242,25 @@ func stageResult(t *testing.T, r *Reconciler, rule config.HealthEventsAnalyzerRu
 		return false
 	}
 
-	matched, err := r.validateAllSequenceCriteria(context.Background(), rule, event)
+	ctx := context.Background()
+
+	pipeline, err := r.getPipelineStages(rule, event)
+	require.NoError(t, err)
+
+	if boundary != nil {
+		addStageRecoveryBoundary(pipeline, boundary.entities, boundary.verified)
+	}
+
+	matched, err := r.runStagePipeline(ctx, trace.SpanFromContext(ctx), rule, event, pipeline)
 	require.NoError(t, err)
 
 	return matched
 }
 
 func portableResult(t *testing.T, ctx context.Context, rule config.HealthEventsAnalyzerRule,
-	store datastore.HealthEventStore, event datamodels.HealthEventWithStatus, recordID string, gated bool) bool {
+	store datastore.HealthEventStore, event datamodels.HealthEventWithStatus, recordID string, gated bool,
+	boundary *recoveryBoundary,
+) bool {
 	t.Helper()
 
 	if gated {
@@ -215,7 +272,17 @@ func portableResult(t *testing.T, ctx context.Context, rule config.HealthEventsA
 		}
 	}
 
-	results, err := rule.QueryHistory(ctx, store, event.HealthEvent, recordID)
+	var condition query.Condition
+	if boundary != nil {
+		// The boundary is of the trigger's own identity, so the trigger itself is cut off as the analyzer does.
+		if triggerRecovered(event.HealthEvent, boundary.verified) {
+			return false
+		}
+
+		condition = celquery.RecoveryBoundary(boundary.entities, boundary.verified)
+	}
+
+	results, err := rule.QueryHistory(ctx, store, event.HealthEvent, recordID, condition)
 	require.NoError(t, err, rule.Name)
 
 	matched, err := rule.Matches(config.NewTrigger(event.HealthEvent), results)
@@ -242,7 +309,7 @@ func (e replayEvent) withStatus(now int64) datamodels.HealthEventWithStatus {
 	}
 
 	return datamodels.HealthEventWithStatus{
-		CreatedAt: time.Unix(generated, 0).UTC(),
+		CreatedAt: time.Unix(generated+e.storedLate, 0).UTC(),
 		HealthEvent: &protos.HealthEvent{
 			Version:            1,
 			Agent:              e.agent,
@@ -347,6 +414,10 @@ func (s *postgresReplayStore) insert(t *testing.T, event datamodels.HealthEventW
 	var id string
 	require.NoError(t, s.db.QueryRowContext(ctx, `SELECT id::text FROM health_events
 		WHERE node_name = $1 ORDER BY created_at DESC, id DESC LIMIT 1`, event.HealthEvent.NodeName).Scan(&id))
+
+	// The replay stores events of the past. Store them at their createdAt, as on MongoDB, for the recovery boundary.
+	_, err := s.db.ExecContext(ctx, `UPDATE health_events SET created_at = $1 WHERE id::text = $2`, event.CreatedAt, id)
+	require.NoError(t, err)
 
 	if event.HealthEventStatus.GetFaultRemediated().GetValue() {
 		remediated := true
@@ -504,6 +575,22 @@ func replayDataset() []replayEvent {
 
 	add(nic("InfiniBandDegradationCheck", "nic-health-monitor", "symbol_error", 2*hour-5*60, "2"),
 		nic("InfiniBandDegradationCheck", "nic-health-monitor", "rnr_nak_retry_err", 2*hour-15*60, "1"))
+
+	// The recovery boundary keeps the events that were stored and generated after the recovery, 6 hours ago. An
+	// event that was generated before it but stored after it, and an event that was stored before it but generated
+	// after it, are both out of the boundary, so the trigger of each node does not match with the boundary.
+	lateRegs := map[string]string{"REG0": bit(8)}
+	late := xid74("stored-late", gpuA, "14", 7*hour, lateRegs)
+	late.storedLate = 2 * hour
+	early := xid74("stored-early", gpuA, "14", 5*hour, lateRegs)
+	early.storedLate = -2 * hour
+
+	add(late, xid74("stored-late", gpuA, "14", hour, lateRegs),
+		early, xid74("stored-early", gpuA, "14", hour, lateRegs))
+
+	// A rule that decides on the trigger alone must not match a trigger from before the recovery: the stage rule
+	// cannot, because the boundary leaves the trigger out of its history.
+	add(xid74("before-recovery", gpuA, "14", 8*hour, map[string]string{"REG2": bit(13)}))
 
 	// Oldest first. A stable sort keeps the order of events of the same second.
 	sort.SliceStable(events, func(i, j int) bool { return events[i].age > events[j].age })

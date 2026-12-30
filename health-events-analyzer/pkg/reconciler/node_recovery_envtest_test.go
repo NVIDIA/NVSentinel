@@ -17,7 +17,7 @@ package reconciler
 import (
 	"context"
 	"fmt"
-	"strings"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -42,11 +42,12 @@ import (
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/health-events-analyzer/pkg/config"
 	"github.com/nvidia/nvsentinel/health-events-analyzer/pkg/publisher"
-	"github.com/nvidia/nvsentinel/store-client/pkg/client"
+	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
 
+// recoveryTestDB is a HealthEventStore that keeps the derived events in memory.
 type recoveryTestDB struct {
-	client.DatabaseClient
+	datastore.HealthEventStore
 	mu            sync.Mutex
 	events        []datamodels.HealthEventWithStatus
 	failure       error
@@ -61,61 +62,50 @@ func (d *recoveryTestDB) append(event *protos.HealthEvent) {
 		HealthEvent: proto.Clone(event).(*protos.HealthEvent), HealthEventStatus: &protos.HealthEventStatus{}})
 }
 
-func (d *recoveryTestDB) Find(_ context.Context, filter any, _ *client.FindOptions) (client.Cursor, error) {
+func (d *recoveryTestDB) ScanAnalyzerHealthEvents(_ context.Context, q datastore.AnalyzerEventQuery,
+	fn func(datastore.AnalyzerHealthEvent) error) error {
 	d.finds.Add(1)
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.failure != nil {
-		return nil, d.failure
+	events := slices.Clone(d.events)
+	failure, decodeFailure := d.failure, d.decodeFailure
+	d.mu.Unlock()
+	if failure != nil {
+		return failure
 	}
-	cursor := &recoveryTestCursor{decodeFailure: d.decodeFailure}
-	for _, event := range d.events {
-		if matchesRecoveryFilter(event.HealthEvent, filter.(map[string]any)) {
-			cursor.events = append(cursor.events, event)
+	for _, event := range events {
+		if !matchesRecoveryQuery(event.HealthEvent, q) {
+			continue
+		}
+		if decodeFailure != nil {
+			return decodeFailure
+		}
+		if err := fn(datastore.AnalyzerHealthEvent{HealthEvent: event.HealthEvent, CreatedAt: event.CreatedAt}); err != nil {
+			return err
 		}
 	}
-	return cursor, nil
+	return nil
 }
 
-func matchesRecoveryFilter(event *protos.HealthEvent, filter map[string]any) bool {
-	fields := map[string]any{"healthevent.agent": event.Agent, "healthevent.checkname": event.CheckName,
-		fieldNodeName: event.NodeName, "healthevent.ishealthy": event.IsHealthy}
-	for key, value := range filter {
-		var got any
-		if strings.HasPrefix(key, "healthevent.metadata.") {
-			got = event.Metadata[strings.TrimPrefix(key, "healthevent.metadata.")]
-		} else {
-			got = fields[key]
-		}
-		if got != value {
+func matchesRecoveryQuery(event *protos.HealthEvent, q datastore.AnalyzerEventQuery) bool {
+	if event.Agent != datastore.HealthEventsAnalyzerAgent || event.CheckName != q.CheckName ||
+		event.NodeName != q.NodeName || (q.HealthyOnly && !event.IsHealthy) {
+		return false
+	}
+	for key, value := range q.Metadata {
+		if event.Metadata[key] != value {
 			return false
 		}
 	}
 	return true
 }
 
-type recoveryTestCursor struct {
-	events        []datamodels.HealthEventWithStatus
-	position      int
-	decodeFailure error
+// recoveryTestDataStore is a DataStore whose HealthEventStore is a recoveryTestDB.
+type recoveryTestDataStore struct {
+	datastore.DataStore
+	db *recoveryTestDB
 }
 
-func (c *recoveryTestCursor) Next(context.Context) bool {
-	c.position++
-	return c.position <= len(c.events)
-}
-func (c *recoveryTestCursor) Decode(out any) error {
-	if c.decodeFailure != nil {
-		return c.decodeFailure
-	}
-	*out.(*datamodels.HealthEventWithStatus) = c.events[c.position-1]
-	return nil
-}
-func (c *recoveryTestCursor) Close(context.Context) error { return nil }
-func (c *recoveryTestCursor) Err() error                  { return nil }
-func (c *recoveryTestCursor) All(context.Context, any) error {
-	return fmt.Errorf("unused cursor operation")
-}
+func (d recoveryTestDataStore) HealthEventStore() datastore.HealthEventStore { return d.db }
 
 type recoveryTestSink struct {
 	database *recoveryTestDB
@@ -152,7 +142,7 @@ func newRecoveryReconciler(db *recoveryTestDB, sink *recoveryTestSink, opts ...h
 	return &Reconciler{config: HealthEventsAnalyzerReconcilerConfig{
 		HealthEventsAnalyzerRules: &config.TomlConfig{Rules: []config.HealthEventsAnalyzerRule{annotationRule()}},
 		Publisher:                 publisher.NewPublisher(sink, protos.ProcessingStrategy_EXECUTE_REMEDIATION, opts...),
-	}, databaseClient: db, recoveryPoll: time.Millisecond, recoveryRepublish: 100 * time.Millisecond}
+	}, datastore: recoveryTestDataStore{db: db}, recoveryPoll: time.Millisecond, recoveryRepublish: 100 * time.Millisecond}
 }
 
 func startRecoveryController(t *testing.T, kube kubernetes.Interface, r *Reconciler) func() {
@@ -295,6 +285,48 @@ func TestAnnotationRecovery_RealAPIServer_RetainsRequestsAndReportsResults(t *te
 		boundary, err = restarted.latestRecoveryTime(t.Context(), annotationRule(), identity)
 		require.NoError(t, err)
 		require.True(t, boundary.IsZero())
+	})
+
+	t.Run("an event from before the recovery does not raise the fault again", func(t *testing.T) {
+		node := createRecoveryNode(t, kube, "recovery-delayed")
+		db := &recoveryTestDB{}
+		db.append(testRecoveryFault(node.Name, "GPU-a"))
+		sink := &recoveryTestSink{database: db, captured: make(chan *protos.HealthEvent, 20)}
+		r := newRecoveryReconciler(db, sink)
+
+		// A portable rule that decides on the incoming event alone, so no history query cuts the event off.
+		rule := annotationRule()
+		rule.Match = "event.isFatal == true"
+		cfg := &config.TomlConfig{Rules: []config.HealthEventsAnalyzerRule{rule}}
+		require.NoError(t, cfg.Compile())
+		r.config.HealthEventsAnalyzerRules = cfg
+
+		startRecoveryController(t, kube, r)
+		verified := time.Now().UTC()
+		annotateRecoveryNode(t, kube, node, fmt.Sprintf(
+			`{"recoveredAt":%q,"entities":[{"entityType":"GPU_UUID","entityValue":"GPU-a"}]}`,
+			verified.Format(time.RFC3339Nano)))
+		requireRecoveryEvent(t, kube, node, "RecoveryCompleted")
+
+		source := func(generated time.Time) *datamodels.HealthEventWithStatus {
+			return &datamodels.HealthEventWithStatus{HealthEvent: &protos.HealthEvent{
+				Version: 1, Agent: "syslog-health-monitor", CheckName: "SysLogsXIDError", NodeName: node.Name,
+				ComponentClass: "GPU", IsFatal: true, ErrorCode: []string{"94"},
+				EntitiesImpacted:   []*protos.Entity{{EntityType: "GPU_UUID", EntityValue: "GPU-a"}},
+				GeneratedTimestamp: timestamppb.New(generated),
+				ProcessingStrategy: protos.ProcessingStrategy_EXECUTE_REMEDIATION,
+			}, HealthEventStatus: &protos.HealthEventStatus{}}
+		}
+
+		calls := sink.calls.Load()
+		published, err := r.handleEvent(t.Context(), source(verified.Add(-time.Second)))
+		require.NoError(t, err)
+		require.False(t, published, "an event generated before the verified recovery must not match")
+		require.Equal(t, calls, sink.calls.Load())
+
+		published, err = r.handleEvent(t.Context(), source(verified.Add(time.Second)))
+		require.NoError(t, err)
+		require.True(t, published, "an event generated after the verified recovery still matches")
 	})
 
 	t.Run("node-wide request retries store failure", func(t *testing.T) {

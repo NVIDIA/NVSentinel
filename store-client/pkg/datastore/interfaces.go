@@ -77,6 +77,10 @@ type HealthEventStore interface {
 
 	// CountSoloGroups returns the number of solo groups in the history that q selects, as s sets.
 	CountSoloGroups(ctx context.Context, q HealthEventHistoryQuery, s SoloQuery) (int64, error)
+
+	// ScanAnalyzerHealthEvents calls fn for each health event that q selects, in no defined order. An error from
+	// fn stops the scan and is returned. It returns the error of q.Validate for a query that it cannot run.
+	ScanAnalyzerHealthEvents(ctx context.Context, q AnalyzerEventQuery, fn func(AnalyzerHealthEvent) error) error
 }
 
 // QueryBuilder interface for database-agnostic queries

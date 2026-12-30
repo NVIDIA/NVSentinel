@@ -1,6 +1,6 @@
 # Recovering an analyzer condition
 
-Annotation recovery is opt-in for configured aggregation rules, and it requires MongoDB. It does not verify hardware health for you. After you repair and check the affected hardware, record that verification on the Kubernetes Node. An approved automation can also record it.
+Annotation recovery is opt-in for configured aggregation rules. It works on MongoDB and PostgreSQL. It does not verify hardware health for you. After you repair and check the affected hardware, record that verification on the Kubernetes Node. An approved automation can also record it.
 
 The analyzer publishes the healthy derived event. Then platform-connectors updates the node condition. If fault-quarantine quarantined the node for this fault, fault-quarantine releases that quarantine.
 
@@ -14,7 +14,7 @@ health-events-analyzer:
     enabled: true
 ```
 
-Recovery works only with `stage` rules on MongoDB. A portable rule with a recovery block stops the analyzer at start, so keep `health-events-analyzer.ruleFormat` at `stage`. Add a recovery block to each rule that you want to recover. Use a different annotation key for each rule. This example is for a rule that detects repeated failures on one GPU:
+Recovery works with `stage` rules and portable rules. Add a recovery block to each rule that you want to recover. Use a different annotation key for each rule. This example is for a rule that detects repeated failures on one GPU:
 
 ```toml
 [rules.recovery]
@@ -23,7 +23,7 @@ scope = "entity"
 entity_types = ["GPU_UUID"]
 ```
 
-Keep the existing stages and other settings of the rule. Set `entity_types` to the identity that the rule uses. For example, a GPC/TPC rule can require `GPU_UUID`, `GPC`, and `TPC`. A NIC rule needs the entity type that its monitor supplies. A node-wide or cross-GPU rule uses `scope = "node"` and does not set `entity_types`. Health events that do not have the required identity fields stay on the existing manual recovery path.
+Keep the other settings of the rule. Set `entity_types` to the identity that the rule uses. For example, a GPC/TPC rule can require `GPU_UUID`, `GPC`, and `TPC`. A NIC rule needs the entity type that its monitor supplies. A node-wide or cross-GPU rule uses `scope = "node"` and does not set `entity_types`. Health events that do not have the required identity fields stay on the existing manual recovery path.
 
 The default fault-quarantine configuration has an enabled ruleset that cordons the node for each fatal derived event. A derived event is fatal if its rule recommends an action other than `NONE`. All default rules emit fatal derived events, except `RepeatedXID31OnDifferentGPU`, `RepeatedXID13OnDifferentGPCAndTPC`, `XIDErrorSoloNoBurst`, and `XID74Reg4ECCError`. For a non-fatal derived event, or for a different quarantine, configure your own fault-quarantine rule. The rule must match the `health-events-analyzer` agent and the name of the analyzer rule (`checkName`). Recovery releases the quarantine through the normal healthy-event handling of fault-quarantine.
 

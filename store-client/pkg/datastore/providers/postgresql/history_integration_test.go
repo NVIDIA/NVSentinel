@@ -48,6 +48,16 @@ func TestCountHealthEvents_Integration_CountsTheHistory(t *testing.T) {
 // Each history query shape uses the analyzer index made for it. The planner prefers a sequential scan on a small
 // table, so the test turns sequential scans off: then a plan that reads the analyzer index shows that the index
 // expressions match the query's.
+// ScanAnalyzerHealthEvents on a real PostgreSQL, on events stored as platform-connectors stores them.
+func TestScanAnalyzerHealthEvents_Integration_SelectsTheDerivedEvents(t *testing.T) {
+	db, _ := openEventsCleanupIntegrationDB(t, "analyzer_events")
+	store := NewPostgreSQLHealthEventStore(db)
+
+	historytest.RunAnalyzerEvents(t, store, func(t *testing.T, events []historytest.Event) []string {
+		return saveHistoryEvents(t, db, store, events)
+	})
+}
+
 func TestCountHealthEvents_Integration_UsesTheAnalyzerIndexes(t *testing.T) {
 	db, _ := openEventsCleanupIntegrationDB(t, "history_plan")
 
