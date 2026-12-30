@@ -2873,6 +2873,7 @@ func VerifyEventsMatchPatterns(t *testing.T, ctx context.Context,
 
 // ApplyKwokStageFromFile applies a KWOK Stage YAML for testing (e.g., failure injection).
 // If nodeName is provided, replaces NODE_NAME_PLACEHOLDER in the YAML with the actual node name.
+// It does not wait until KWOK uses the Stage. For a Stage that fails pods, call WaitForKwokPodFailureStage next.
 func ApplyKwokStageFromFile(
 	ctx context.Context, t *testing.T, c klient.Client, stageFilePath string, nodeName ...string,
 ) {

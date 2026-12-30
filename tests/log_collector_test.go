@@ -20,6 +20,7 @@ package tests
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -58,13 +59,25 @@ func TestLogCollectorFailure(t *testing.T) {
 		t.Logf("Cleaning up old log-collector jobs from previous tests")
 		helpers.DeleteAllLogCollectorJobs(ctx, t, client)
 
-		// Apply KWOK Stage FIRST to ensure it's active before any pods are created
-		helpers.ApplyKwokStageFromFile(ctx, t, client, "data/log-collector-failure-stage.yaml")
-		t.Logf("KWOK Stage applied - ALL log-collector pods will fail during this test")
-
 		// Use a KWOK node for negative test
 		nodeName := helpers.SelectTestNodeFromUnusedPool(ctx, t, client)
 		t.Logf("Selected KWOK node for log-collector failure test: %s", nodeName)
+
+		// Apply the KWOK Stage and wait until KWOK uses it, before the health event starts a log-collector job.
+		// Until then, KWOK uses its default stages, and the log-collector pod succeeds.
+		helpers.ApplyKwokStageFromFile(ctx, t, client, "data/log-collector-failure-stage.yaml")
+
+		// Teardown does not run after a failed Setup, and the Stage affects the whole cluster.
+		t.Cleanup(func() {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+
+			helpers.DeleteKwokStage(cleanupCtx, t, client, "log-collector-failure")
+		})
+
+		err = helpers.WaitForKwokPodFailureStage(ctx, t, client, nodeName, map[string]string{"app": "log-collector"})
+		require.NoError(t, err, "KWOK does not use the log-collector failure stage")
+		t.Logf("KWOK Stage active - ALL log-collector pods will fail during this test")
 
 		err = helpers.CreateNamespace(ctx, client, workloadNamespace)
 		require.NoError(t, err, "failed to create workloads namespace")
