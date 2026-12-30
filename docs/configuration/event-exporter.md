@@ -439,7 +439,7 @@ If the sink answers with a listed code, the exporter skips the event. Earlier at
 2. It writes the error log line `Sink rejected event, skipping it` with the status, the record ID, the node and the check name.
 3. It completes the event, so the resume token advances.
 
-> **Warning:** A skipped event does not reach the sink. After the resume token advances past the event, the live stream does not send it again. The health event stays in the datastore until it expires there. Create an alert for when the counter increases.
+> **Warning:** A skipped event does not reach the sink. After the resume token advances past the event, the live stream does not send it again. The health event stays in the datastore until it expires there. Create an alert for when the counter increases. The counter has the value `0` for each listed code from the start of the exporter. An alert on an increase does not see a skip before the first scrape of a new pod.
 
 **List a code only if your sink uses it for a problem with the event itself.** The exporter does not know why the sink answered with a listed code. The sink can reject all events with a listed code, for example after a schema change. A proxy or a wrong endpoint can do the same. In these cases, the exporter skips all events. Then the counter increases and `health_events_exporter_events_published_total` with the status `success` does not.
 

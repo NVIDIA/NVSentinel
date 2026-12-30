@@ -63,6 +63,8 @@ func New(
 		return nil, fmt.Errorf("compile filter expression: %w", err)
 	}
 
+	metrics.PreInitialize(cfg.Exporter.FailureHandling.SkipStatusCodes)
+
 	return &HealthEventsExporter{
 		cfg:            cfg,
 		dbClient:       dbClient,

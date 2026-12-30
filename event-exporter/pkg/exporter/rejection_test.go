@@ -34,6 +34,7 @@ import (
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/event-exporter/pkg/config"
+	"github.com/nvidia/nvsentinel/event-exporter/pkg/metrics"
 	"github.com/nvidia/nvsentinel/event-exporter/pkg/sink"
 	"github.com/nvidia/nvsentinel/event-exporter/pkg/transformer"
 )
@@ -308,4 +309,35 @@ func TestProcessBackfillCursor_RejectedEvents_KeepRateLimit(t *testing.T) {
 	require.NoError(t, err)
 	// A ticker keeps at most one tick, so at least all but one of the waits take a full interval.
 	assert.GreaterOrEqual(t, time.Since(start), (events-1)*time.Second/rateLimit)
+}
+
+// A series that does not exist before the first skip cannot show that skip as an increase.
+func TestNew_SkipStatusCodes_RejectedCounterStartsAtZero(t *testing.T) {
+	// No test of this package runs in parallel, so the reset does not disturb another test.
+	metrics.EventsRejected.Reset()
+
+	cfg := &config.Config{}
+	cfg.Exporter.FailureHandling.SkipStatusCodes = []int{
+		http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity,
+	}
+
+	_, err := New(cfg, nil, nil, stubTransformer{}, &scriptedSink{}, false, 1)
+	require.NoError(t, err)
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	series := map[string]float64{}
+
+	for _, family := range families {
+		if family.GetName() != rejectedMetric {
+			continue
+		}
+
+		for _, m := range family.GetMetric() {
+			series[m.GetLabel()[0].GetValue()] = m.GetCounter().GetValue()
+		}
+	}
+
+	assert.Equal(t, map[string]float64{"413": 0, "422": 0}, series, "only the listed codes have a series")
 }
