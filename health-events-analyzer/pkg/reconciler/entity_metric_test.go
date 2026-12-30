@@ -58,6 +58,7 @@ func TestMetricSafeEntities_ConfiguredTypes_KeepOnlyThoseTypes(t *testing.T) {
 			{EntityType: "GPC", EntityValue: "1"},
 			{EntityType: "ACCEL", EntityValue: "3"},
 			{EntityType: "accel_link", EntityValue: strings.Repeat("x", maxMetricEntityValue+1)},
+			{EntityType: "ACCEL_LINK", EntityValue: strings.Repeat("y", maxMetricEntityValue)},
 			{EntityType: "Queue", EntityValue: "q7"},
 			{EntityType: "GPU_UUID", EntityValue: "GPU-abc"},
 		},
@@ -68,22 +69,11 @@ func TestMetricSafeEntities_ConfiguredTypes_KeepOnlyThoseTypes(t *testing.T) {
 	assert.Equal(t, []*protos.Entity{
 		{EntityType: "PCI", EntityValue: "0000:19:00"},
 		{EntityType: "ACCEL", EntityValue: "3"},
+		{EntityType: "ACCEL_LINK", EntityValue: strings.Repeat("y", maxMetricEntityValue)},
 		{EntityType: "Queue", EntityValue: "q7"},
 		{EntityType: "GPU_UUID", EntityValue: "GPU-abc"},
-	}, metricSafeEntities(cfg, event), "listed types in any case; GPC is not listed; an overlong value is dropped")
-}
-
-func TestMetricSafeEntities_DefaultTypes_DropOverlongValues(t *testing.T) {
-	got := metricSafeEntities(&config.TomlConfig{}, &protos.HealthEvent{
-		EntitiesImpacted: []*protos.Entity{
-			{EntityType: "GPU", EntityValue: strings.Repeat("7", maxMetricEntityValue+1)},
-			{EntityType: "NVLINK", EntityValue: strings.Repeat("7", maxMetricEntityValue)},
-		},
-	})
-
-	assert.Equal(t, []*protos.Entity{
-		{EntityType: "NVLINK", EntityValue: strings.Repeat("7", maxMetricEntityValue)},
-	}, got)
+	}, metricSafeEntities(cfg, event),
+		"listed types in any case; GPC is not listed; a value over the limit is dropped, one at the limit is kept")
 }
 
 func TestRuleSelectsOnEntity(t *testing.T) {

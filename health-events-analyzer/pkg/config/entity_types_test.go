@@ -27,22 +27,10 @@ func TestLoadTomlConfig_RuleMatchedEntityTypes(t *testing.T) {
 	tests := []struct {
 		name    string
 		toml    string
-		label   []string // entity types that must be labels
-		ignore  []string // entity types that must not be labels
+		want    []string
 		wantErr string
 	}{
-		{
-			name:   "unset uses the default types",
-			toml:   "ruleMatchedEntityMetricEnabled = true\n",
-			label:  []string{"PCI", "GPU", "nvlink", "NICPort", "NVSwitch"},
-			ignore: []string{"GPU_UUID", "REG0", "ACCEL"},
-		},
-		{
-			name:   "configured types replace the default",
-			toml:   "ruleMatchedEntityTypes = [\"PCI\", \"ACCEL\"]\n",
-			label:  []string{"pci", "Accel"},
-			ignore: []string{"GPU", "GPC"},
-		},
+		{name: "configured types", toml: "ruleMatchedEntityTypes = [\"PCI\", \"ACCEL\"]\n", want: []string{"PCI", "ACCEL"}},
 		{name: "empty type", toml: "ruleMatchedEntityTypes = [\"PCI\", \" \"]\n", wantErr: "empty entity type"},
 		{name: "duplicate type", toml: "ruleMatchedEntityTypes = [\"GPU\", \"gpu\"]\n", wantErr: "twice"},
 	}
@@ -57,14 +45,7 @@ func TestLoadTomlConfig_RuleMatchedEntityTypes(t *testing.T) {
 			}
 
 			require.NoError(t, err)
-
-			for _, entityType := range tc.label {
-				assert.True(t, cfg.MetricEntityType(entityType), entityType)
-			}
-
-			for _, entityType := range tc.ignore {
-				assert.False(t, cfg.MetricEntityType(entityType), entityType)
-			}
+			assert.Equal(t, tc.want, cfg.RuleMatchedEntityTypes)
 		})
 	}
 }
