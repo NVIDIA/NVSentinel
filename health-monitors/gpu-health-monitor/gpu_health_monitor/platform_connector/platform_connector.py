@@ -188,6 +188,9 @@ class PlatformConnectorConfig:
     # How long DCGM must stay unreachable before a remote probe hang is
     # published, measured across liveness restarts. 0 publishes at once.
     connectivity_failure_window_seconds: float = 0.0
+    # Connection mode and address of the monitored DCGM. A persisted failure
+    # streak only continues for the source that produced it.
+    dcgm_source: str = ""
     # NVSwitch events are STORE_ONLY unless a fleet opts in. When false they
     # follow the same per-check strategy as GPU events.
     nvswitch_store_only: bool = True
@@ -239,7 +242,9 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
         self._connectivity_success_threshold = config.connectivity_success_threshold
         self._consecutive_connectivity_failures = 0
         self._consecutive_connectivity_successes = 0
-        self._connectivity_escalated = False
+        # Strategy of the delivered RESTART_BM escalation of the active fault, if any.
+        self._connectivity_escalation_strategy: platformconnector_pb2.ProcessingStrategy | None = None
+        self._dcgm_source = config.dcgm_source
         self._connectivity_failure_window_seconds = config.connectivity_failure_window_seconds
         # The failure streak and the hang debounce both span liveness restarts, so
         # the window is persisted when either has a threshold to reach.
@@ -363,7 +368,12 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
         error_code: str = "DCGM_PROBE_HANG",
     ) -> None:
         """Remember a delivered DCGM fault across liveness restarts."""
-        self._dcgm_state_strategies[check_name] = processing_strategy
+        # The check strategy is the one recovery is published with. While an actionable
+        # event is outstanding, a STORE_ONLY one must not take its place.
+        check_strategy = processing_strategy
+        if processing_strategy == platformconnector_pb2.STORE_ONLY:
+            check_strategy = self._dcgm_state_strategies.get(check_name, processing_strategy)
+        self._dcgm_state_strategies[check_name] = check_strategy
         records = self._dcgm_state_records.setdefault(check_name, {})
         error_codes = records.get("error_codes", [])
         if not isinstance(error_codes, list):
@@ -379,7 +389,7 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
         if len(records["error_codes"]) > 1 or error_strategies:
             error_strategies[error_code] = platformconnector_pb2.ProcessingStrategy.Name(processing_strategy)
             records["error_strategies"] = error_strategies
-        records["strategy"] = platformconnector_pb2.ProcessingStrategy.Name(processing_strategy)
+        records["strategy"] = platformconnector_pb2.ProcessingStrategy.Name(check_strategy)
         self._write_dcgm_state()
 
     def _write_dcgm_state(self) -> bool:
@@ -442,8 +452,8 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                                     and not isinstance(value.get(bound), bool)
                                     for bound in ("since", "last")
                                 )
-                                or key == "escalated"
-                                and isinstance(value, bool)
+                                or key == "escalation_strategy"
+                                and isinstance(value, str)
                             }
             except (OSError, json.JSONDecodeError) as e:
                 log.error("Failed to read DCGM state at %s: %s", self._dcgm_state_path, e)
@@ -517,8 +527,18 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                 ).set(1)
             self._dcgm_state_strategies[check_name] = strategy
 
-        connectivity_record = self._dcgm_state_records.get(DCGM_CONNECTIVITY_CHECK_NAME, {})
-        self._connectivity_escalated = connectivity_record.get("escalated", False)
+        escalation_strategy = self._dcgm_state_records.get(DCGM_CONNECTIVITY_CHECK_NAME, {}).get("escalation_strategy")
+        if escalation_strategy is not None:
+            try:
+                self._connectivity_escalation_strategy = platformconnector_pb2.ProcessingStrategy.Value(
+                    escalation_strategy
+                )
+            except ValueError:
+                log.warning(
+                    "Unknown escalation strategy %r in %s; the escalation can be published again",
+                    escalation_strategy,
+                    self._dcgm_state_path,
+                )
         self._restore_connectivity_window()
 
         if found_legacy_state and self._write_dcgm_state():
@@ -562,6 +582,9 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
             # not carry over the gap. Failures of one process are consecutive however
             # far apart they are, for example with a long poll interval.
             self._consecutive_connectivity_failures -= self._restored_connectivity_failures
+            metrics.dcgm_connectivity_consecutive_observations.labels(result="failure").set(
+                self._consecutive_connectivity_failures
+            )
         self._restored_connectivity_failures = 0
         self._connectivity_last_failure = now
 
@@ -581,6 +604,7 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
             "since": self._connectivity_failing_since,
             "last": self._connectivity_last_failure,
             "failures": self._consecutive_connectivity_failures,
+            "source": self._dcgm_source,
         }
         # Throttle only after a successful write, so a failed one is retried at once.
         self._connectivity_window_persisted_at = now if self._write_dcgm_state() else None
@@ -597,9 +621,13 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
         ):
             self._clear_connectivity_window()
             return
+        # Records written before the streak was persisted have no source and no count.
+        if window.get("source", self._dcgm_source) != self._dcgm_source:
+            log.info("DCGM source changed; dropping the connectivity window of the previous source")
+            self._clear_connectivity_window()
+            return
         self._connectivity_failing_since = float(window["since"])
         self._connectivity_last_failure = float(window["last"])
-        # Records written before the streak was persisted have no count.
         failures = window.get("failures")
         if isinstance(failures, int) and not isinstance(failures, bool) and failures > 0:
             self._consecutive_connectivity_failures = failures
@@ -695,7 +723,7 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                     self.entity_cache[key] = EntityCacheEntry()
                     self._clear_dcgm_unresponsive_state(check_name)
                     self._consecutive_connectivity_successes = 0
-                    self._connectivity_escalated = False
+                    self._connectivity_escalation_strategy = None
                     metrics.dcgm_connectivity_consecutive_observations.labels(result="success").set(0)
                     log.info(f"Updated cache for key {key} with value {self.entity_cache[key]} after successful send")
             except Exception as e:
@@ -1540,7 +1568,15 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                 self._connectivity_failure_escalation_threshold > 0
                 and self._consecutive_connectivity_failures >= self._connectivity_failure_escalation_threshold
             )
-            newly_escalated = escalate and not self._connectivity_escalated
+            # Remediation ignores a STORE_ONLY escalation, so it does not stand in for
+            # an actionable one.
+            newly_escalated = escalate and (
+                self._connectivity_escalation_strategy is None
+                or (
+                    self._connectivity_escalation_strategy == platformconnector_pb2.STORE_ONLY
+                    and self._processing_strategy != platformconnector_pb2.STORE_ONLY
+                )
+            )
             upgrades_observe_only = (
                 self._dcgm_state_strategies.get(check_name) == platformconnector_pb2.STORE_ONLY
                 and self._processing_strategy != platformconnector_pb2.STORE_ONLY
@@ -1590,7 +1626,15 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                 ):
                     latched_errors = entry.active_errors if entry is not None else set()
                     error_strategies = dict(entry.error_strategies) if entry is not None else {}
-                    error_strategies["DCGM_CONNECTIVITY_ERROR"] = self._processing_strategy
+                    # Recovery must reach the consumers that acted on the fault, so a
+                    # STORE_ONLY escalation does not replace an actionable strategy.
+                    recorded_strategy = self._processing_strategy
+                    if (
+                        self._processing_strategy == platformconnector_pb2.STORE_ONLY
+                        and "DCGM_CONNECTIVITY_ERROR" in error_strategies
+                    ):
+                        recorded_strategy = error_strategies["DCGM_CONNECTIVITY_ERROR"]
+                    error_strategies["DCGM_CONNECTIVITY_ERROR"] = recorded_strategy
                     self.entity_cache[key] = EntityCacheEntry(
                         active_errors=latched_errors | {"DCGM_CONNECTIVITY_ERROR"},
                         error_strategies=error_strategies,
@@ -1598,12 +1642,14 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                     if escalate:
                         # Kept with the fault, not with the window: a restarted process
                         # must not publish the escalation again until recovery is delivered.
-                        self._connectivity_escalated = True
-                        self._dcgm_state_records.setdefault(check_name, {})["escalated"] = True
+                        self._connectivity_escalation_strategy = self._processing_strategy
+                        self._dcgm_state_records.setdefault(check_name, {})["escalation_strategy"] = (
+                            platformconnector_pb2.ProcessingStrategy.Name(self._processing_strategy)
+                        )
                     # Persist every delivered connectivity fault, including
                     # when no probe-hang marker existed before this event.
                     self._persist_dcgm_unresponsive_state(
-                        self._processing_strategy,
+                        recorded_strategy,
                         check_name,
                         error_code="DCGM_CONNECTIVITY_ERROR",
                     )
@@ -1613,7 +1659,7 @@ class PlatformConnectorEventProcessor(dcgmtypes.CallbackInterface):
                         gpu_id="",
                         error_code="DCGM_CONNECTIVITY_ERROR",
                         is_fatal="true",
-                        processing_strategy=platformconnector_pb2.ProcessingStrategy.Name(self._processing_strategy),
+                        processing_strategy=platformconnector_pb2.ProcessingStrategy.Name(recorded_strategy),
                     ).set(1)
                     return True
                 return False

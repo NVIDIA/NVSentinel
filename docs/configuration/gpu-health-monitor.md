@@ -540,7 +540,7 @@ gpu-health-monitor:
 
 Both values must be integers greater than or equal to `1`. They default to `1`, which gives fail-once and recover-once behavior. A higher `failureThreshold` filters shorter connectivity interruptions. The cost is up to `failureThreshold - 1` additional failed cycles of detection latency. A cycle that fails at once takes about one poll interval. When DCGM calls time out, a cycle can take several minutes, because it includes the timeouts and a container restart.
 
-The failure streak continues across restarts of the GPU Health Monitor. When DCGM calls time out, a failed cycle can take longer than the liveness budget, and then kubelet restarts the container before the next cycle. Thus, the GPU Health Monitor persists the streak under its state directory, and the replacement process resumes it. A successful cycle ends the streak. The failures that an earlier process counted do not count when the first failure of the replacement process comes more than ten minutes after the last of them.
+The failure streak continues across restarts of the GPU Health Monitor. When DCGM calls time out, a failed cycle can take longer than the liveness budget, and then kubelet restarts the container before the next cycle. Thus, the GPU Health Monitor persists the streak under its state directory, and the replacement process resumes it. A successful cycle ends the streak. The failures that an earlier process counted do not count when the first failure of the replacement process comes more than ten minutes after the last of them. They also do not count after a change of the DCGM mode or address, because they say nothing about the new DCGM source.
 
 The success streak belongs to the running process, and a restart resets it. The replacement process emits its normal initial healthy baseline as soon as a complete health check succeeds. Thus, the platform state from the previous process can converge without a wait for `successThreshold`.
 
@@ -646,7 +646,7 @@ Before you enable the escalation, make sure that both of these conditions are tr
 
 A node reboot is not a valid remediation for a shared service, a service failure, a DNS issue or a network policy.
 
-The default is `0`, which disables escalation and keeps every connectivity failure at `CONTACT_SUPPORT`. The counter continues across restarts of the GPU Health Monitor, as the debounce failure streak does, and it resets when connectivity is restored. The GPU Health Monitor publishes the escalated event one time, not on every later cycle.
+The default is `0`, which disables escalation and keeps every connectivity failure at `CONTACT_SUPPORT`. The counter continues across restarts of the GPU Health Monitor, as the debounce failure streak does, and it resets when connectivity is restored. The GPU Health Monitor publishes the escalated event one time, not on every later cycle. If it published that event with `STORE_ONLY` and you then change `processingStrategy` to `EXECUTE_REMEDIATION`, it publishes the event one more time, because remediation ignored the first one.
 
 > **Note**: Probe-hang health events can recommend `RESTART_BM`, which fault-remediation maps to a `RebootNode` CR. `probeStoreOnly` gates these health events in local and remote modes. `connectivityFailureEscalationThreshold` is a separate opt-in for the escalation of repeated connectivity failures, and its default is `0`.
 
