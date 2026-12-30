@@ -1,0 +1,58 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+suite: janitor GPU services manager
+release:
+  name: nvsentinel
+  namespace: nvsentinel
+templates:
+  - charts/janitor/templates/configmap.yaml
+set:
+  global.janitor.enabled: true
+tests:
+  # A janitor image older than the namespace key exits on it, so an empty namespace is not written.
+  - it: renders the manager name and no namespace by default
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\n  serviceManager:\n    name: gpu-operator\n'
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: '\n  serviceManager:\n(    .*\n)*    namespace:'
+
+  - it: renders the namespace when it is set
+    set:
+      janitor.config.controllers.gpuReset.serviceManager.namespace: nvidia-gpu-operator
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\n  serviceManager:\n    name: gpu-operator\n    namespace: nvidia-gpu-operator\n'
+
+  - it: renders a custom spec unchanged
+    set:
+      janitor.config.controllers.gpuReset.serviceManager:
+        name: custom
+        spec:
+          namespace: custom-operator
+          apps:
+            - appSelector:
+                app: custom-device-plugin
+              nodeLabel: example.com/deploy.device-plugin
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\n  serviceManager:\n    name: custom\n    spec:\n      apps:\n      - appSelector:\n          app: custom-device-plugin\n        nodeLabel: example.com/deploy.device-plugin\n      namespace: custom-operator\n'
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: '\n  serviceManager:\n(    .*\n)*    namespace:'

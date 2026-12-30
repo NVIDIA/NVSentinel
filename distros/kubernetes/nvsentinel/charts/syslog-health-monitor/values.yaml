@@ -1,0 +1,141 @@
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+image:
+  repository: ghcr.io/nvidia/nvsentinel/syslog-health-monitor
+  pullPolicy: IfNotPresent
+  tag: ""
+
+podAnnotations: {}
+
+resources: 
+  limits:
+    cpu: 500m
+    memory: 512Mi
+  requests:
+    cpu: 100m
+    memory: 128Mi
+
+# Optional checks, off by default: SysLogsNICDriverError, and SysLogsGPUStopChannelTimeout
+# (a non-fatal GPU event when the driver times out stopping a channel, as on a wedged GPU).
+enabledChecks: 
+  - SysLogsXIDError
+  - SysLogsSXIDError
+  - SysLogsGPUFallenOff
+
+# XID (GPU error) analyzer sidecar configuration
+xidSideCar:
+  # Enable XID analyzer sidecar for enhanced GPU error analysis
+  enabled: false
+  image:
+    repository: ""
+    tag: ""
+    pullPolicy: IfNotPresent
+
+# Scheduling configuration
+nodeSelector: {}
+affinity: {}
+# Pod priority for this component. Overridden by the matching global when that is set.
+priorityClassName: ""
+
+tolerations: []
+
+# Customize this if your journal is stored in a non-standard location.
+# This is the directory that contains the journal/ directory, not the journal
+# directory itself: it is mounted at /nvsentinel/var/log and the monitor reads
+# /nvsentinel/var/log/journal/.
+journalHostPath: /var/log
+
+# The journal directory itself (e.g. /var/log/journal). When set, only this
+# directory is mounted, directly where the monitor reads it, and
+# journalHostPath is ignored. Use it where the parent directory cannot be
+# mounted as-is, e.g. under a vcluster syncer, which rewrites a hostPath of
+# exactly /var/log to a per-tenant directory. The directory must exist on every
+# node (the volume is type Directory), so only set this where the journal is
+# persistent. Regular mode only; kata mode always mounts /var/log/journal.
+journalDirectoryHostPath: ""
+
+# How far back to scan the journal after a reboot (e.g. 30m, 1h).
+# Entries older than this window are skipped to avoid re-processing
+# ancient XIDs that may have already been manually remediated.
+# Set to "0" for unlimited lookback (scan from journal head, no clipping).
+# The scan also runs when the monitor starts with no saved boot ID, as on a
+# first install or a new node.
+bootLookbackWindow: "2h"
+
+logLevel: info
+
+# Processing strategy for health events
+# valid values: EXECUTE_REMEDIATION, STORE_ONLY
+# default: EXECUTE_REMEDIATION
+# EXECUTE_REMEDIATION: normal behavior; downstream modules may update cluster state.
+# STORE_ONLY: observability-only behavior; event should be persisted/exported but should not modify cluster resources (i.e., no node conditions, no quarantine, no drain, no remediation).
+processingStrategy: EXECUTE_REMEDIATION
+
+# NIC driver syslog pattern detection configuration.
+# Pattern definitions (regex, severity, recommended action, description) are
+# owned by code. Operators may enable/disable supported names and optionally
+# set per-pattern processingStrategy.
+# Only consumed when SysLogsNICDriverError is added to enabledChecks.
+nicDriverDetection:
+  patterns:
+    - name: cmd_exec_timeout
+      enabled: false
+    - name: health_poll_failed
+      enabled: false
+    - name: unrecoverable_err
+      enabled: false
+    - name: netdev_watchdog
+      enabled: false
+    - name: pci_power_insufficient
+      enabled: false
+    - name: port_module_high_temp
+      enabled: false
+    - name: access_reg_failed
+      enabled: false
+    - name: module_unplugged
+      enabled: false
+    - name: mlx5_tx_timeout_detected
+      enabled: false
+    - name: mlx5_rx_timeout_detected
+      enabled: false
+    - name: mlx5_napi_soft_lockup
+      enabled: false
+
+# Per-check cancellation rules: when the check observes `onErrorCode`, emit
+# synthetic healthy events for each `cancelErrorCodes` entry on the same
+# entities. Override or extend per-cluster as needed.
+cancellations:
+  - name: SysLogsXIDError
+    enabled: true
+    rules:
+      # XID 162 (PSHC re-engaged) implies recovery from XID 163 (PSHC disengaged).
+      - onErrorCode: "162"
+        cancelErrorCodes: ["163"]
+
+# DaemonSet rolling update strategy. Shared by both generated DaemonSet variants,
+# syslog-health-monitor-regular and syslog-health-monitor-kata.
+# type: RollingUpdate or OnDelete. rollingUpdate is only rendered for RollingUpdate.
+# maxUnavailable counts pods stranded on unreachable nodes as well, so a cluster with
+# many nodes down for service may need it raised or the rollout cannot start.
+# Example, absolute count instead of a percentage:
+#   updateStrategy: {type: RollingUpdate, rollingUpdate: {maxUnavailable: 34}}
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 5%
+
+# Where health events go: socket (the node-local platform connector, default) or
+# deployment (the deployment platform connector; needs platformConnector.deployment.enabled).
+publishTo: socket

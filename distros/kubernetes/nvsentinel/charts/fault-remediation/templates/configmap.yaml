@@ -1,0 +1,112 @@
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "fault-remediation.fullname" . }}
+  labels:
+    {{- include "fault-remediation.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+data:
+  config.toml: |
+    # Top-level keys must stay above the first [section] header, otherwise the TOML
+    # parser reads them as sub-keys of that section and the loader silently ignores them.
+    {{- if .Values.maxRemediationAttempts }}
+    maxRemediationAttempts = {{ .Values.maxRemediationAttempts }}
+    {{- end }}
+
+    [template]
+    mountPath = "/etc/config"
+    
+    # Multi-template remediation configuration
+    {{- range $actionName, $config := .Values.maintenance.actions }}
+    [remediationActions.{{ $actionName | quote }}]
+    apiGroup = {{ $config.apiGroup | quote }}
+    version = {{ $config.version | quote }}
+    kind = {{ $config.kind | quote }}
+    scope = {{ $config.scope | default "Cluster" | quote }}
+    {{- if $config.namespace }}
+    namespace = {{ $config.namespace | quote }}
+    {{- end }}
+    completeConditionType = {{ $config.completeConditionType | default "NodeReady" | quote }}
+    templateFileName = {{ $config.templateFileName | quote }}
+    {{- if $config.equivalenceGroup }}
+    equivalenceGroup = {{ $config.equivalenceGroup | quote }}
+    {{- end }}
+    {{- if $config.impactedEntityScope }}
+    impactedEntityScope = {{ $config.impactedEntityScope | quote }}
+    {{- end }}
+    {{- if $config.supersedingEquivalenceGroups }}
+    supersedingEquivalenceGroups = {{ $config.supersedingEquivalenceGroups | toJson }}
+    {{- end }}
+    {{- end }}
+    
+    [updateRetry]
+    maxRetries = {{ .Values.updateRetry.maxRetries }}
+    retryDelaySeconds = {{ .Values.updateRetry.retryDelaySeconds }}
+
+    [escalation]
+    enabled = {{ .Values.escalation.enabled }}
+
+    {{- $ruleSets := .Values.ruleSets }}
+    {{- if and (hasKey .Values "ruleSets") (not (and (kindIs "slice" $ruleSets) (eq (len $ruleSets) 0))) }}
+    {{- /* The parent helper checks the shared fields. This chart checks the remediation outcome.
+    Both print nothing. The default empty list does not need the parent helper, so the chart still
+    renders on its own. */}}
+    {{- include "nvsentinel.ruleSets.validate" (dict "ruleSets" $ruleSets "path" "fault-remediation.ruleSets" "outcomeKey" "remediation" "selectionField" "action") }}
+    {{- include "fault-remediation.ruleSets.validate" (dict "ruleSets" $ruleSets "path" "fault-remediation.ruleSets") }}
+    {{- range $ruleSets }}
+
+    [[ruleSets]]
+    name = {{ .name | quote }}
+    {{- if hasKey . "enabled" }}
+    enabled = {{ .enabled }}
+    {{- end }}
+    {{- if hasKey . "priority" }}
+    priority = {{ .priority | int64 }}
+    {{- end }}
+    {{- $which := ternary "all" "any" (hasKey .match "all") }}
+    {{- range index .match $which }}
+
+    [[ruleSets.match.{{ $which }}]]
+    kind = {{ .kind | quote }}
+    {{- dict "expression" .expression | toToml | trim | nindent 4 }}
+    {{- end }}
+
+    [ruleSets.remediation]
+    stop = true
+    {{- end }}
+    {{- end }}
+
+    {{- /* fault-remediation fails to start without the key, so the chart fails first. */}}
+    {{- $global := .Values.global | default dict }}
+    {{- if not (hasKey $global "partialRemediationEntityTypes") }}
+    {{- fail "global.partialRemediationEntityTypes is missing. The chart default holds the GPU_UUID entry. An upgrade with --reuse-values keeps the values of the previous chart, which has no such key, so upgrade with --reset-then-reuse-values." }}
+    {{- end }}
+    {{- dict "partialRemediationEntityTypes" ($global.partialRemediationEntityTypes | default dict) | toToml | nindent 4 }}
+    
+  {{- if .Values.maintenance.templates }}
+  # Multi-template files
+  {{- range $templateName, $templateContent := .Values.maintenance.templates }}
+  {{ $templateName }}: |
+{{- $templateContent | nindent 4 }}
+  {{- end }}
+  {{- end }}
+
+  {{- if .Values.logCollector.enabled }}
+  log-collector-job.yaml: |
+    {{- tpl (.Files.Get "files/log-collector-job.yaml") . | nindent 4 }}
+  {{- end }}

@@ -1,0 +1,62 @@
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Values file for PostgreSQL deployment
+# Use this file to deploy NVSentinel with PostgreSQL as the datastore
+# Example: helm install nvsentinel . -f values-postgresql.yaml
+
+global:
+  # Datastore configuration for PostgreSQL
+  datastore:
+    provider: "postgresql"
+    connection:
+      host: "nvsentinel-postgresql"
+      port: 5432
+      database: "nvsentinel"
+      username: "postgres"
+      # SSL/TLS configuration
+      sslmode: "verify-full"
+      sslcert: "/etc/ssl/client-certs/tls.crt"
+      sslkey: "/etc/ssl/client-certs/tls.key"
+      sslrootcert: "/etc/ssl/client-certs/ca.crt"
+    # Delete health events older than the retention, as MongoDB's collectionExpirySeconds does.
+    # Off unless set. See docs/configuration/postgresql-store.md#health-event-retention.
+    # healthEventsCleanup:
+    #   retention: "720h"
+
+# PostgreSQL subchart configuration (from Bitnami)
+postgresql:
+  enabled: true
+  auth:
+    # PostgreSQL superuser password
+    # In production, use a secure password or enable existingSecret
+    postgresPassword: "changeme"
+    database: "nvsentinel"
+  # Enable TLS for PostgreSQL server
+  tls:
+    enabled: true
+    certificatesSecret: "postgresql-server-cert"
+    certFilename: "tls.crt"
+    certKeyFilename: "tls.key"
+    certCAFilename: "ca.crt"
+  primary:
+    # Require client certificates
+    pgHbaConfiguration: |-
+      # TYPE  DATABASE        USER            ADDRESS                 METHOD
+      hostssl all             all             0.0.0.0/0               cert
+      hostssl all             all             ::/0                    cert
+      local   all             all                                     trust
+      host    all             all             127.0.0.1/32            trust
+      host    all             all             ::1/128                 trust
+    # No init script: the modules create the tables, indexes and triggers when they start.

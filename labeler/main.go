@@ -1,0 +1,201 @@
+// Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"slices"
+	"strconv"
+	"syscall"
+
+	"golang.org/x/sync/errgroup"
+
+	"github.com/nvidia/nvsentinel/commons/pkg/auditlogger"
+	"github.com/nvidia/nvsentinel/commons/pkg/kubeclient"
+	"github.com/nvidia/nvsentinel/commons/pkg/logger"
+	"github.com/nvidia/nvsentinel/commons/pkg/server"
+	"github.com/nvidia/nvsentinel/labeler/pkg/devicecounts"
+	"github.com/nvidia/nvsentinel/labeler/pkg/initializer"
+	"github.com/nvidia/nvsentinel/labeler/pkg/labeler"
+)
+
+var (
+	// These variables will be populated during the build process
+	version = "dev"
+	commit  = "none"
+	date    = "unknown"
+)
+
+func main() {
+	logger.SetDefaultStructuredLogger("labeler", version)
+	slog.Info("Starting labeler", "version", version, "commit", commit, "date", date)
+
+	if err := auditlogger.InitAuditLogger("labeler"); err != nil {
+		slog.Warn("Failed to initialize audit logger", "error", err)
+	}
+
+	if err := run(); err != nil {
+		slog.Error("Application encountered a fatal error", "error", err)
+
+		if closeErr := auditlogger.CloseAuditLogger(); closeErr != nil {
+			slog.Warn("Failed to close audit logger", "error", closeErr)
+		}
+
+		os.Exit(1)
+	}
+
+	if err := auditlogger.CloseAuditLogger(); err != nil {
+		slog.Warn("Failed to close audit logger", "error", err)
+	}
+}
+
+func run() error {
+	options := parseFlags()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	portInt, err := strconv.Atoi(options.metricsPort)
+	if err != nil {
+		return fmt.Errorf("invalid metrics port: %w", err)
+	}
+
+	expectedDeviceCounts, err := loadExpectedDeviceCountsConfig(options.expectedDeviceCountsConfigFile)
+	if err != nil {
+		return fmt.Errorf("load expected device counts config: %w", err)
+	}
+
+	srv := server.NewServer(
+		server.WithPort(portInt),
+		server.WithPrometheusMetrics(),
+		server.WithSimpleHealth(),
+	)
+
+	params := options.initializationParams(expectedDeviceCounts)
+
+	components, err := initializer.InitializeAll(params)
+	if err != nil {
+		return fmt.Errorf("initialization failed: %w", err)
+	}
+
+	g, gCtx := errgroup.WithContext(ctx)
+
+	g.Go(func() error {
+		slog.Info("Starting metrics server", "port", portInt)
+
+		if err := srv.Serve(gCtx); err != nil {
+			slog.Error("Metrics server failed - continuing without metrics", "error", err)
+		}
+
+		return nil
+	})
+
+	g.Go(func() error {
+		return components.Labeler.Run(gCtx)
+	})
+
+	return g.Wait()
+}
+
+type cliOptions struct {
+	kubeconfig                     string
+	metricsPort                    string
+	kataLabel                      string
+	expectedDeviceCountsConfigFile string
+	kubernetesClientRateLimits     kubeclient.RateLimitConfig
+}
+
+func (o cliOptions) initializationParams(expectedDeviceCounts devicecounts.Config) initializer.InitializationParams {
+	return initializer.InitializationParams{
+		KubeconfigPath:             o.kubeconfig,
+		KataLabel:                  o.kataLabel,
+		ExpectedDeviceCounts:       expectedDeviceCounts,
+		KubernetesClientRateLimits: o.kubernetesClientRateLimits,
+	}
+}
+
+// These flags moved to nvidia-labeler (ADR-077). The labeler still accepts them, so
+// that a pod spec from an older chart keeps starting, and ignores them.
+var (
+	movedStringFlags = []string{"dcgm-app-label", "driver-app-label", "gke-installer-app-label"}
+	movedBoolFlags   = []string{"assume-dcgm-available", "assume-driver-installed", "require-dcgm-ready-for-bootstrap"}
+)
+
+func registerMovedFlags(fs *flag.FlagSet) {
+	for _, name := range movedStringFlags {
+		fs.String(name, "", "Ignored. Moved to nvidia-labeler.")
+	}
+
+	for _, name := range movedBoolFlags {
+		fs.Bool(name, false, "Ignored. Moved to nvidia-labeler.")
+	}
+}
+
+// ignoredFlags returns the moved flags that were set.
+func ignoredFlags(fs *flag.FlagSet) []string {
+	var ignored []string
+
+	fs.Visit(func(f *flag.Flag) {
+		if slices.Contains(movedStringFlags, f.Name) || slices.Contains(movedBoolFlags, f.Name) {
+			ignored = append(ignored, f.Name)
+		}
+	})
+
+	return ignored
+}
+
+func parseFlags() cliOptions {
+	kubeconfig := flag.String("kubeconfig", "", "Path to a kubeconfig. Only required if out-of-cluster.")
+	metricsPort := flag.String("metrics-port", "2112", "Port to expose Prometheus metrics on")
+	kataLabel := flag.String("kata-label", "",
+		fmt.Sprintf("Custom node label to check for Kata Containers support. If empty, uses default '%s'",
+			labeler.KataRuntimeDefaultLabel))
+	expectedDeviceCountsConfigFile := flag.String("expected-device-counts-config-file", "",
+		"Path to a TOML expected-device-count configuration file. Empty disables expected device count labels.")
+	rateLimits := kubeclient.RegisterRateLimitFlags()
+
+	registerMovedFlags(flag.CommandLine)
+	flag.Parse()
+
+	for _, name := range ignoredFlags(flag.CommandLine) {
+		slog.Warn("Ignoring a flag that moved to nvidia-labeler", "flag", name)
+	}
+
+	return cliOptions{
+		kubeconfig:                     *kubeconfig,
+		metricsPort:                    *metricsPort,
+		kataLabel:                      *kataLabel,
+		expectedDeviceCountsConfigFile: *expectedDeviceCountsConfigFile,
+		kubernetesClientRateLimits:     *rateLimits,
+	}
+}
+
+func loadExpectedDeviceCountsConfig(configFile string) (devicecounts.Config, error) {
+	if configFile == "" {
+		return devicecounts.Config{}, nil
+	}
+
+	config, err := devicecounts.LoadConfig(configFile)
+	if err != nil {
+		return devicecounts.Config{}, fmt.Errorf("load expected device counts config %q: %w", configFile, err)
+	}
+
+	return config, nil
+}

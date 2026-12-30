@@ -1,0 +1,156 @@
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# This chart runs two DaemonSets: nvidia-metadata-collector, the NVIDIA discovery that writes
+# gpu_metadata.json, and pod-device-mapper, which writes the dgxc.nvidia.com/devices annotation that partial
+# drains read. Unless a comment says otherwise, a value applies to both.
+
+# Log level (debug, info, warn or error). Defaults to info; any other value falls back to info.
+logLevel: info
+
+# Image of the NVIDIA discovery. The pod device mapper uses podMapper.image.
+image:
+  repository: ghcr.io/nvidia/nvsentinel/metadata-collector
+  pullPolicy: IfNotPresent
+  tag: ""
+
+podAnnotations: {}
+
+# Resources of the NVIDIA discovery, and of the pod device mapper when podMapper.resources is empty.
+resources: 
+  limits:
+    cpu: 500m
+    memory: 256Mi
+  requests:
+    cpu: 100m
+    memory: 128Mi
+
+# Runtime class name of the NVIDIA discovery pod. The default "nvidia" is rendered on the
+# DaemonSet. Set runtimeClassName: "" to omit the field (CRI-O, and NRI-mode
+# clusters with no matching RuntimeClass). On GPU Operator NRI-mode clusters,
+# prefer nriPlugin below; with a host-installed driver you can instead mount
+# the host driver libraries via additionalHostVolumes / additionalVolumeMounts
+# (and extraEnv if LD_LIBRARY_PATH is needed).
+# Ignored when global.gpuDraEnabled is true: GPUCluster (DRA)
+# mode has no RuntimeClass, and the DaemonSet instead holds a DRA admin-access
+# claim on the node's GPUs so the DRA driver injects the driver libraries via CDI.
+# Also ignored when nriPlugin.enabled is true.
+runtimeClassName: "nvidia"
+
+# GPU Operator NRI plugin mode (GPU Operator cdi.nriPluginEnabled: true). That
+# mode has no "nvidia" RuntimeClass. When enabled, the discovery DaemonSet omits
+# runtimeClassName and requests a management CDI device from the Container
+# Toolkit's NRI plugin with the pod annotation
+# nvidia.cdi.k8s.io/container.metadata-collector. This works with both the
+# driver container and a host-installed driver, and does not consume a GPU.
+#
+# Prerequisite: the toolkit honours management devices only in the GPU
+# Operator namespace unless the release namespace is listed in the toolkit
+# env NRI_MANAGEMENT_CDI_DEVICE_NAMESPACES (comma-separated). Otherwise it
+# skips injection silently and the pod crash-loops with
+# NVML ERROR_LIBRARY_NOT_FOUND.
+# Cannot be combined with global.gpuDraEnabled.
+nriPlugin:
+  # Unquoted boolean only; a quoted "false" is refused by the render.
+  enabled: false
+  cdiDevice: management.nvidia.com/gpu=all
+
+# Extra environment variables for the NVIDIA discovery container (optional).
+# extraEnv:
+#   - name: LD_LIBRARY_PATH
+#     value: /usr/local/nvidia/lib
+extraEnv: []
+
+# Additional volume mounts for the NVIDIA discovery (optional).
+# Use with additionalHostVolumes to mount host driver libraries when
+# RuntimeClass-based injection is unavailable (NRI-mode clusters).
+# additionalVolumeMounts:
+#   - name: nvidia-driver-libs
+#     mountPath: /usr/local/nvidia/lib
+#     readOnly: true
+additionalVolumeMounts: []
+
+# Additional host volumes for the NVIDIA discovery (optional).
+# additionalHostVolumes:
+#   - name: nvidia-driver-libs
+#     hostPath:
+#       path: /usr/lib/x86_64-linux-gnu   # amd64; use /usr/lib/aarch64-linux-gnu on arm64
+#       type: Directory
+additionalHostVolumes: []
+
+# Kubelet host used by the pod device mapper. By default, the Downward API
+# resolves the node's primary IP, which works whether kubelet binds to
+# 0.0.0.0 or to the node IP specifically.
+#
+# The mapper runs on the pod network, where localhost is the pod itself, so
+# kubeletHost: {} and a loopback value (localhost, 127.0.0.1, ::1) also give
+# the node IP.
+#
+# A static value also works:
+#   kubeletHost:
+#     value: "10.0.0.1"
+kubeletHost:
+  valueFrom:
+    fieldRef:
+      fieldPath: status.hostIP
+
+# Pod priority for this component. Overridden by the matching global when that is set.
+priorityClassName: ""
+
+# Prometheus metrics endpoints. enabled applies to both DaemonSets. port applies only to the
+# NVIDIA discovery, which runs on the host network, so its port binds on the node and can collide
+# with a host service (kube-vip also uses 2112). The pod device mapper runs on the pod network and
+# uses global.metricsPort, which the namespace NetworkPolicy allows.
+metrics:
+  # Unquoted boolean only; a quoted "false" is truthy and the render refuses it.
+  enabled: true
+  # Keep this distinct from the GPU health monitor's default port (2112)
+  # when it also uses host networking, such as in external-hostengine mode.
+  port: 2113
+
+podMapper:
+  # Runs the pod-device-mapper DaemonSet, which writes the dgxc.nvidia.com/devices annotation that
+  # partial drains need. Set false only where the mapper cannot work, for example when the kubelet
+  # reports pods that the mapper cannot see through the Kubernetes API. The GPU metadata file is
+  # still written, and partial drains then wait. The value is compared as a string, so a quoted
+  # "false" also turns the mapper off.
+  enabled: true
+  # Consecutive failed poll cycles tolerated before the container exits non-zero. The poll
+  # period is 30s, so the default rides out 5 minutes of failures, enough to outlast a
+  # credential rotation or a kubelet restart while still failing loudly if the mapper is
+  # genuinely broken. Minimum 1, which restores exiting on the first failure.
+  maxConsecutiveFailures: 10
+  image:
+    repository: ghcr.io/nvidia/nvsentinel/pod-device-mapper
+    pullPolicy: IfNotPresent
+    # Defaults to global.image.tag, then to the chart appVersion.
+    tag: ""
+  # Resources of the mapper. When empty, the mapper uses resources.
+  resources: {}
+  # Nodes that run the mapper, together with global.nodeSelector or nodeSelector. The mapper does
+  # not need the GPU driver. To record other devices, select the nodes that have them. Helm adds
+  # your labels to this default, so set nvidia.com/gpu.present: null to remove it.
+  nodeSelector:
+    nvidia.com/gpu.present: "true"
+
+# DaemonSet rolling update strategy.
+# type: RollingUpdate or OnDelete. rollingUpdate is only rendered for RollingUpdate.
+# maxUnavailable counts pods stranded on unreachable nodes as well, so a cluster with
+# many nodes down for service may need it raised or the rollout cannot start.
+# Example, absolute count instead of a percentage:
+#   updateStrategy: {type: RollingUpdate, rollingUpdate: {maxUnavailable: 34}}
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 5%

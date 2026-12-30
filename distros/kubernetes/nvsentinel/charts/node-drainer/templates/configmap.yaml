@@ -1,0 +1,104 @@
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+{{- if and .Values.userNamespaces .Values.podDrainPolicies }}
+{{- fail "userNamespaces and podDrainPolicies are mutually exclusive; set userNamespaces: [] when using podDrainPolicies" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "node-drainer.fullname" . }}
+  labels:
+    {{- include "node-drainer.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+data:
+  config.toml: |
+    evictionTimeoutInSeconds = {{ .Values.evictionTimeoutInSeconds | quote }}
+    systemNamespaces = {{ .Values.systemNamespaces | quote }}
+    deleteAfterTimeoutMinutes = {{ .Values.deleteAfterTimeoutMinutes }}
+    notReadyTimeoutMinutes = {{ .Values.notReadyTimeoutMinutes }}
+    drainGPUPods = {{ or .Values.drainOnlyConfiguredDevicePods .Values.drainGPUPods false }}
+    {{- $global := .Values.global | default dict }}
+    partialDrainEnabled = {{ if and (hasKey $global "partialDrainEnabled") (not (kindIs "invalid" (index $global "partialDrainEnabled"))) }}{{ $global.partialDrainEnabled }}{{ else }}{{ .Values.partialDrainEnabled }}{{ end }}
+    partialDrainEntityMetricEnabled = {{ .Values.partialDrainEntityMetricEnabled | default false }}
+    
+    {{- range .Values.userNamespaces }}
+    [[userNamespaces]]
+    name = {{ .name | quote }}
+    mode = {{ .mode | quote }}
+    {{- end }}
+
+    {{- range .Values.podDrainPolicies }}
+    [[podDrainPolicies]]
+    name = {{ .name | quote }}
+    namespace = {{ .namespace | default "*" | quote }}
+    {{- with .podSelector }}
+    podSelector = {{ . | quote }}
+    {{- end }}
+    {{- with .ownerKinds }}
+    ownerKinds = [{{ range $index, $kind := . }}{{ if $index }}, {{ end }}{{ $kind | quote }}{{ end }}]
+    {{- end }}
+    mode = {{ .mode | quote }}
+    {{- end }}
+
+    {{- if .Values.customDrain.enabled }}
+    [customDrain]
+      enabled = true
+      {{- with .Values.customDrain.nodeSelector }}
+      nodeSelector = {{ . | quote }}
+      {{- end }}
+      templateMountPath = {{ .Values.customDrain.templateMountPath | quote }}
+      templateFileName = {{ .Values.customDrain.templateFileName | quote }}
+      namespace = {{ .Values.customDrain.namespace | quote }}
+      apiGroup = {{ .Values.customDrain.apiGroup | quote }}
+      version = {{ .Values.customDrain.version | quote }}
+      kind = {{ .Values.customDrain.kind | quote }}
+      statusConditionType = {{ .Values.customDrain.statusConditionType | quote }}
+      statusConditionStatus = {{ .Values.customDrain.statusConditionStatus | quote }}
+    {{- end }}
+
+    {{- $ruleSets := .Values.ruleSets }}
+    {{- if and (hasKey .Values "ruleSets") (not (and (kindIs "slice" $ruleSets) (eq (len $ruleSets) 0))) }}
+    {{- /* The parent helper checks the shared fields. This chart checks the drain outcome.
+    Both print nothing. The default empty list does not need the parent helper. */}}
+    {{- include "nvsentinel.ruleSets.validate" (dict "ruleSets" $ruleSets "path" "node-drainer.ruleSets" "outcomeKey" "drain" "selectionField" "method") }}
+    {{- include "node-drainer.ruleSets.validate" (dict "ruleSets" $ruleSets "path" "node-drainer.ruleSets") }}
+    {{- range $ruleSets }}
+    [[ruleSets]]
+    name = {{ .name | quote }}
+    {{- if hasKey . "enabled" }}
+    enabled = {{ .enabled }}
+    {{- end }}
+    {{- if hasKey . "priority" }}
+    priority = {{ .priority | int64 }}
+    {{- end }}
+    {{- $which := ternary "all" "any" (hasKey .match "all") }}
+    {{- range index .match $which }}
+
+    [[ruleSets.match.{{ $which }}]]
+    kind = {{ .kind | quote }}
+    {{- dict "expression" .expression | toToml | trim | nindent 4 }}
+    {{- end }}
+
+    [ruleSets.drain]
+    stop = true
+    {{- end }}
+    {{- end }}
+
+    {{- /* Tables must follow every top-level key, so this block stays last. node-drainer fails to
+    start without the key, so the chart fails first. */}}
+    {{- if not (hasKey $global "partialRemediationEntityTypes") }}
+    {{- fail "global.partialRemediationEntityTypes is missing. The chart default holds the GPU_UUID entry. An upgrade with --reuse-values keeps the values of the previous chart, which has no such key, so upgrade with --reset-then-reuse-values." }}
+    {{- end }}
+    {{- dict "partialRemediationEntityTypes" ($global.partialRemediationEntityTypes | default dict) | toToml | nindent 4 }}

@@ -1,0 +1,163 @@
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+{{- $global := .Values.global | default dict }}
+{{- $inclusterFileServer := get $global "inclusterFileServer" | default dict }}
+{{- $defaultGPUResetUploadURL := "" }}
+{{- if get $inclusterFileServer "enabled" }}
+{{- $defaultGPUResetUploadURL = printf "http://%s-incluster-file-server.%s.svc.%s/upload" .Release.Name .Release.Namespace (get $global "clusterDomain" | default "cluster.local") }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "janitor.fullname" . }}
+  labels:
+    {{- include "janitor.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+data:
+  config.yaml: |
+    global:
+      timeout: {{ .Values.config.timeout | default "25m" }}
+      manualMode: {{ .Values.config.manualMode | default false }}
+      {{- if hasKey .Values.config "requireNodeOutOfService" }}
+      requireNodeOutOfService: {{ .Values.config.requireNodeOutOfService }}
+      {{- end }}
+      {{- if .Values.config.nodes.exclusions }}
+      nodes:
+        exclusions:
+        {{- range .Values.config.nodes.exclusions }}
+          - {{- if .matchLabels }}
+            matchLabels:
+            {{- range $key, $value := .matchLabels }}
+              {{ $key }}: {{ $value | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .matchExpressions }}
+            matchExpressions:
+            {{- range .matchExpressions }}
+              - key: {{ .key }}
+                operator: {{ .operator }}
+                {{- if .values }}
+                values:
+                {{- range .values }}
+                  - {{ . | quote }}
+                {{- end }}
+                {{- end }}
+            {{- end }}
+            {{- end }}
+        {{- end }}
+      {{- end }}
+      cspProviderHost: {{ .Values.config.cspProviderHost }}
+      {{- if and .Values.config.cspProvider .Values.config.cspProvider.tls .Values.config.cspProvider.tls.enabled }}
+      cspProviderCAPath: /etc/nvsentinel/janitor/csp-ca/ca.crt
+      {{- end }}
+      {{- if and .Values.config.cspProvider .Values.config.cspProvider.tls .Values.config.cspProvider.tls.insecure }}
+      cspProviderInsecure: true
+      {{- end }}
+      {{- if and .Values.config.cspProvider .Values.config.cspProvider.auth .Values.config.cspProvider.auth.enabled }}
+      cspProviderTokenPath: /var/run/secrets/nvsentinel/csp-provider/token
+      {{- end }}
+
+    rebootNodeController:
+      enabled: {{ if (hasKey .Values.config.controllers.rebootNode "enabled") }}{{ .Values.config.controllers.rebootNode.enabled }}{{ else }}true{{ end }}
+      timeout: {{ .Values.config.controllers.rebootNode.timeout | default .Values.config.timeout | default "25m" }}
+      {{- if hasKey .Values.config.controllers.rebootNode "manualMode" }}
+      manualMode: {{ .Values.config.controllers.rebootNode.manualMode }}
+      {{- end }}
+      {{- if hasKey .Values.config.controllers.rebootNode "requireNodeOutOfService" }}
+      requireNodeOutOfService: {{ .Values.config.controllers.rebootNode.requireNodeOutOfService }}
+      {{- end }}
+      {{- if .Values.config.controllers.rebootNode.cspProviderHost }}
+      cspProviderHost: {{ .Values.config.controllers.rebootNode.cspProviderHost }}
+      {{- end }}
+
+    terminateNodeController:
+      enabled: {{ if (hasKey .Values.config.controllers.terminateNode "enabled") }}{{ .Values.config.controllers.terminateNode.enabled }}{{ else }}true{{ end }}
+      timeout: {{ .Values.config.controllers.terminateNode.timeout | default .Values.config.timeout | default "25m" }}
+      {{- if hasKey .Values.config.controllers.terminateNode "manualMode" }}
+      manualMode: {{ .Values.config.controllers.terminateNode.manualMode }}
+      {{- end }}
+      {{- if hasKey .Values.config.controllers.terminateNode "requireNodeOutOfService" }}
+      requireNodeOutOfService: {{ .Values.config.controllers.terminateNode.requireNodeOutOfService }}
+      {{- end }}
+      {{- if .Values.config.controllers.terminateNode.cspProviderHost }}
+      cspProviderHost: {{ .Values.config.controllers.terminateNode.cspProviderHost }}
+      {{- end }}
+      {{- with .Values.config.controllers.terminateNode.rateLimit }}
+      rateLimit:
+        maxTerminations: {{ .maxTerminations | default 0 }}
+        window: {{ .window | default "1m" | quote }}
+      {{- end }}
+
+    gpuResetController:
+      enabled: {{ if (hasKey .Values.config.controllers.gpuReset "enabled") }}{{ .Values.config.controllers.gpuReset.enabled }}{{ else }}true{{ end }}
+      timeout: {{ .Values.config.controllers.gpuReset.timeout | default .Values.config.timeout | default "25m" }}
+      {{- if hasKey .Values.config.controllers.gpuReset "manualMode" }}
+      manualMode: {{ .Values.config.controllers.gpuReset.manualMode }}
+      {{- end }}
+      {{- if hasKey .Values.config.controllers.gpuReset "requireNodeOutOfService" }}
+      requireNodeOutOfService: {{ .Values.config.controllers.gpuReset.requireNodeOutOfService }}
+      {{- end }}
+      {{- if .Values.config.controllers.gpuReset.cspProviderHost }}
+      cspProviderHost: {{ .Values.config.controllers.gpuReset.cspProviderHost }}
+      {{- end }}
+      {{- if .Values.config.controllers.gpuReset.resetJob }}
+      {{- $gpuResetUploadURL := .Values.config.controllers.gpuReset.resetJob.uploadURL | default $defaultGPUResetUploadURL }}
+      resetJob:
+        writeSysLogEvent: "{{ .Values.config.controllers.gpuReset.resetJob.writeSysLogEvent }}"
+        {{- /* GPU Operator GPUCluster (DRA) mode creates no nvidia RuntimeClass, so a reset Job that
+             names one fails admission. The privileged Job reaches the driver through the
+             hostDriverRootPath hostPath and needs no RuntimeClass. */}}
+        {{- $runtimeClassName := .Values.config.controllers.gpuReset.resetJob.runtimeClassName }}
+        {{- if and $global.gpuDraEnabled $runtimeClassName }}
+        {{- fail (printf "janitor: config.controllers.gpuReset.resetJob.runtimeClassName must be \"\" when global.gpuDraEnabled is true (GPUCluster/DRA mode has no %q RuntimeClass)" $runtimeClassName) }}
+        {{- end }}
+        runtimeClassName: "{{ $runtimeClassName }}"
+        hostDriverRootPath: "{{ .Values.config.controllers.gpuReset.resetJob.hostDriverRootPath }}"
+        {{- with .Values.config.controllers.gpuReset.resetJob.driverRoot }}
+        driverRoot: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.config.controllers.gpuReset.resetJob.driverBinPath }}
+        driverBinPath: {{ . | quote }}
+        {{- end }}
+        {{- if $gpuResetUploadURL }}
+        uploadURL: {{ $gpuResetUploadURL | quote }}
+        {{- end }}
+        {{- /* Render the patch as a string. Janitor's config loader lowercases map keys, which would
+             break the case-sensitive Job field names. */}}
+        {{- with .Values.config.controllers.gpuReset.resetJob.jobTemplatePatch }}
+        jobTemplatePatch: |
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        imageConfig:
+          image: "{{ .Values.config.controllers.gpuReset.resetJob.image.repository }}:{{ .Values.config.controllers.gpuReset.resetJob.image.tag | default ((.Values.global).image).tag | default .Chart.AppVersion }}"
+          {{- with (.Values.config.controllers.gpuReset.resetJob.image.imagePullSecrets | default  (.Values.global).imagePullSecrets) }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 10 }}
+          {{- end }}
+        resources:
+          {{- toYaml .Values.config.controllers.gpuReset.resetJob.resources | nindent 10 }}
+      {{- end }}
+      {{- /* The namespace is written only when it is set. An empty namespace selects the built-in one, and a
+           janitor image older than this key exits at startup on a key that it does not know. */}}
+      {{- with .Values.config.controllers.gpuReset.serviceManager }}
+      {{- $serviceManager := omit . "namespace" }}
+      {{- with .namespace }}
+      {{- $_ := set $serviceManager "namespace" . }}
+      {{- end }}
+      {{- with $serviceManager }}
+      serviceManager:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- end }}

@@ -1,0 +1,229 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "nic-health-monitor.fullname" . }}
+  labels:
+    {{- include "nic-health-monitor.labels" . | nindent 4 }}
+spec:
+  updateStrategy:
+    type: {{ .Values.updateStrategy.type }}
+    {{- if eq .Values.updateStrategy.type "RollingUpdate" }}
+    rollingUpdate:
+      maxUnavailable: {{ .Values.updateStrategy.rollingUpdate.maxUnavailable }}
+    {{- end }}
+  selector:
+    matchLabels:
+      {{- include "nic-health-monitor.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "nic-health-monitor.selectorLabels" . | nindent 8 }}
+        nvsentinel.nvidia.com/managed: "true"
+    spec:
+      # Reads this pod's own Node UID; see templates/clusterrole.yaml.
+      serviceAccountName: {{ include "nic-health-monitor.fullname" . }}
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with ((.Values.global).seLinuxOptions) }}
+      securityContext:
+        seLinuxOptions:
+          {{- toYaml . | nindent 10 }}
+      {{- end }}
+      # Shutdown spends this budget: the metrics server closes within its
+      # own 5s grace in parallel with the final polls, and every publish
+      # those polls still owe draws on one shared 10s window armed at
+      # SIGTERM (defaultPublishDrain in pkg/monitor/publishdrain.go).
+      # 30s is the Kubernetes default, rendered explicitly because it is
+      # the drain window's outer bound; lowering it trades away delivery —
+      # a publish still retrying when SIGKILL lands loses its events.
+      terminationGracePeriodSeconds: 30
+      initContainers:
+        # The state hostPath is created root-owned by the kubelet
+        # (DirectoryOrCreate), and Kubernetes does not apply fsGroup to
+        # hostPath volumes — so ownership is handed to the monitor's
+        # non-root UID here. Root with every capability dropped except
+        # the CHOWN this container exists to perform.
+        - name: fix-state-permissions
+          image: "{{ .Values.global.initContainerImage.repository }}:{{ .Values.global.initContainerImage.tag }}"
+          imagePullPolicy: {{ .Values.global.initContainerImage.pullPolicy }}
+          command:
+            - sh
+            - -c
+            - chown -R 65532:65532 /var/run/nic_health_monitor
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN"]
+          volumeMounts:
+            - name: nic-state-vol
+              mountPath: /var/run/nic_health_monitor
+      containers:
+        - name: nic-health-monitor
+          # The monitor only reads sysfs/procfs (mounted read-only),
+          # writes its state file into a hostPath volume (ownership
+          # fixed by the init container above), and dials the
+          # platform-connector Unix socket (chmod 0666 by
+          # platform-connectors). No capability and no root required;
+          # 65532 is the ko/chainguard-static "nonroot" user.
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
+            capabilities:
+              drop: ["ALL"]
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default ((.Values.global).image).tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "--state-polling-interval"
+            - "{{ .Values.statePollingInterval }}"
+            - "--metrics-port"
+            - "{{ .Values.global.metricsPort }}"
+            - "--checks"
+            - "{{ join "," .Values.enabledChecks }}"
+            - "--metadata-path"
+            - "{{ .Values.global.metadataPath }}"
+            - "--processing-strategy"
+            - "{{ .Values.processingStrategy }}"
+            - "--poll-stall-deadline={{ .Values.pollStallDeadline }}"
+            - "--poll-stall-store-only={{ .Values.pollStallStoreOnly }}"
+            - "--config"
+            - "/etc/nic-health-monitor/config.toml"
+            - "--state-file"
+            - "/var/run/nic_health_monitor/state.json"
+            - "--boot-id-path"
+            - "/nvsentinel/proc/sys/kernel/random/boot_id"
+            {{- if include "nic-health-monitor.pcAuth.enabled" . }}
+            {{- /* Node-local monitor: it reports only its own node, and the token
+                 lets platform-connector confirm that placement. */}}
+            - "--platform-connector-token-path={{ include "nic-health-monitor.pcAuth.tokenPath" . }}"
+            {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.global.metricsPort }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ .Values.global.metricsPort }}
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: {{ .Values.global.metricsPort }}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: spec.nodeName
+            - name: LOG_LEVEL
+              value: "{{ .Values.logLevel }}"
+            {{- with include "nic-health-monitor.publish.envVars" . }}
+            {{- . | nindent 12 }}
+            {{- end }}
+          volumeMounts:
+            - name: var-run-vol
+              mountPath: /var/run/
+            - name: nic-state-vol
+              mountPath: /var/run/nic_health_monitor
+            - name: metadata-vol
+              mountPath: /var/lib/nvsentinel
+              readOnly: true
+            - name: config-vol
+              mountPath: /etc/nic-health-monitor
+              readOnly: true
+            - name: sys-vol
+              mountPath: /nvsentinel/sys
+              readOnly: true
+            - name: proc-vol
+              mountPath: /nvsentinel/proc
+              readOnly: true
+            {{- if include "nic-health-monitor.pcAuth.enabled" . }}
+            {{- include "nic-health-monitor.pcAuth.volumeMount" . | nindent 12 }}
+            {{- end }}
+            {{- with include "nic-health-monitor.publish.volumeMounts" . }}
+            {{- . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: var-run-vol
+          hostPath:
+            path: /var/run/nvsentinel
+            type: DirectoryOrCreate
+        - name: nic-state-vol
+          hostPath:
+            path: /var/run/nic_health_monitor
+            type: DirectoryOrCreate
+        - name: metadata-vol
+          hostPath:
+            path: /var/lib/nvsentinel
+            type: DirectoryOrCreate
+        - name: config-vol
+          configMap:
+            name: {{ include "nic-health-monitor.fullname" . }}
+        - name: sys-vol
+          hostPath:
+            path: /sys
+            type: Directory
+        - name: proc-vol
+          hostPath:
+            path: /proc
+            type: Directory
+        {{- if include "nic-health-monitor.pcAuth.enabled" . }}
+        {{- include "nic-health-monitor.pcAuth.volume" . | nindent 8 }}
+        {{- end }}
+        {{- with include "nic-health-monitor.publish.volumes" . }}
+        {{- . | nindent 8 }}
+        {{- end }}
+      nodeSelector:
+        nvsentinel.dgxc.nvidia.com/driver.installed: "true"
+        {{- with (.Values.global.nodeSelector | default .Values.nodeSelector) }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with (.Values.global.affinity | default .Values.affinity) }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (.Values.global.tolerations | default .Values.tolerations) }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (.Values.global.priorityClassName | default .Values.priorityClassName) }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}

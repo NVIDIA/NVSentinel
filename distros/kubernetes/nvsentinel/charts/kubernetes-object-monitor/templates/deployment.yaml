@@ -1,0 +1,160 @@
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "kubernetes-object-monitor.fullname" . }}
+  labels:
+    {{- include "kubernetes-object-monitor.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  replicas: {{ .Values.replicaCount }}
+  {{- $kubernetes := eq (((.Values.global).datastore).provider | default "") "kubernetes" }}
+  {{- if $kubernetes }}
+  {{- /* A second monitor can miss a record that moves from the ConfigMap to a Node during startup. */}}
+  {{- if not (has (toString .Values.replicaCount) (list "0" "1")) }}
+  {{- fail "kubernetes-object-monitor.replicaCount must be 0 or 1 in Kubernetes mode" }}
+  {{- end }}
+  strategy:
+    type: Recreate
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "kubernetes-object-monitor.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "kubernetes-object-monitor.labels" . | nindent 8 }}
+        {{- /* Fixed: the metrics-access NetworkPolicy selects on it. A podLabels entry for the same key is dropped so the key renders once. */}}
+        nvsentinel.nvidia.com/managed: "true"
+        {{- with omit (default (dict) .Values.podLabels) "nvsentinel.nvidia.com/managed" }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- if .Values.global }}
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- end }}
+      {{- with ((.Values.global).seLinuxOptions) }}
+      securityContext:
+        seLinuxOptions:
+          {{- toYaml . | nindent 10 }}
+      {{- end }}
+      serviceAccountName: {{ include "kubernetes-object-monitor.fullname" . }}
+      containers:
+        - name: {{ .Chart.Name }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default ((.Values.global).image).tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "--policy-config-path=/config/config.toml"
+            - "--platform-connector-socket=unix://{{ ((.Values.global).socketPath) | default "/var/run/nvsentinel.sock" }}"
+            {{- if include "kubernetes-object-monitor.pcAuth.enabled" . }}
+            {{- /* Watches cluster-wide Kubernetes objects, so it reports on nodes other
+                 than its own and must present an allowlisted token to
+                 platform-connector. */}}
+            - "--platform-connector-token-path={{ include "kubernetes-object-monitor.pcAuth.tokenPath" . }}"
+            {{- end }}
+            - "--metrics-bind-address=:{{ ((.Values.global).metricsPort) | default 2112 }}"
+            - "--health-probe-bind-address=:8081"
+            - "--max-concurrent-reconciles={{ .Values.maxConcurrentReconciles }}"
+            - "--resync-period={{ .Values.resyncPeriod }}"
+            - "--cache-sync-timeout={{ .Values.cacheSyncTimeout }}"
+            - "--processing-strategy={{ .Values.processingStrategy }}"
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          ports:
+            - name: metrics
+              containerPort: {{ ((.Values.global).metricsPort) | default 2112 }}
+            - name: health
+              containerPort: 8081
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          env:
+            {{- if $kubernetes }}
+            - name: DATASTORE_PROVIDER
+              value: "kubernetes"
+            - name: KOM_RECOVERY_NAMESPACE
+              value: {{ .Release.Namespace | quote }}
+            - name: KOM_RECOVERY_CONFIGMAP
+              value: {{ include "kubernetes-object-monitor.recoveryName" . | quote }}
+            {{- end }}
+            - name: LOG_LEVEL
+              value: "{{ .Values.logLevel }}"
+            {{- with include "kubernetes-object-monitor.publish.envVars" . }}
+            {{- . | nindent 12 }}
+            {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: socket
+              mountPath: /var/run
+            {{- if include "kubernetes-object-monitor.pcAuth.enabled" . }}
+            {{- include "kubernetes-object-monitor.pcAuth.volumeMount" . | nindent 12 }}
+            {{- end }}
+            {{- with include "kubernetes-object-monitor.publish.volumeMounts" . }}
+            {{- . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "kubernetes-object-monitor.fullname" . }}
+        {{- if include "kubernetes-object-monitor.pcAuth.enabled" . }}
+        {{- include "kubernetes-object-monitor.pcAuth.volume" . | nindent 8 }}
+        {{- end }}
+        {{- with include "kubernetes-object-monitor.publish.volumes" . }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        {{- range .Values.volumes }}
+        - {{- toYaml . | nindent 10 }}
+        {{- end }}
+      {{- with ((.Values.global).systemNodeSelector | default .Values.nodeSelector) }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with ((.Values.global).affinity | default .Values.affinity) }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with ((.Values.global).systemNodeTolerations | default .Values.tolerations) }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with ((.Values.global).systemPriorityClassName | default .Values.priorityClassName) }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+

@@ -1,0 +1,298 @@
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "csp-health-monitor.fullname" . }}
+  labels:
+    {{- include "csp-health-monitor.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "csp-health-monitor.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        # Force pod restart when configmap changes
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if and (eq .Values.cspName "lambda") ((.Values.lambdaWorkloadIdentity).identityLRN) }}
+        # Force pod restart when identityLRN changes; it lives on the
+        # ServiceAccount annotation, which the pod template doesn't reference.
+        checksum/lambda-workload-identity: {{ .Values.lambdaWorkloadIdentity.identityLRN | sha256sum }}
+        {{- end }}
+        {{- with ((.Values.global).podAnnotations | default .Values.podAnnotations) }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "csp-health-monitor.selectorLabels" . | nindent 8 }}
+        nvsentinel.nvidia.com/managed: "true"
+    spec:
+      {{- $pgClientCert := eq (include "nvsentinel.datastore.postgresClientCertEnabled" .) "true" }}
+      {{- with ((.Values.global).imagePullSecrets | default .Values.imagePullSecrets) }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with ((.Values.global).seLinuxOptions) }}
+      securityContext:
+        seLinuxOptions:
+          {{- toYaml . | nindent 10 }}
+      {{- end }}
+      serviceAccountName: {{ include "csp-health-monitor.fullname" . }}
+      {{- if $pgClientCert }}
+      initContainers:
+        - name: fix-cert-permissions
+          image: "{{ .Values.global.initContainerImage.repository }}:{{ .Values.global.initContainerImage.tag }}"
+          imagePullPolicy: {{ .Values.global.initContainerImage.pullPolicy }}
+          securityContext:
+            runAsUser: 1001
+            runAsGroup: 1001
+          command:
+            - sh
+            - -c
+            - |
+              echo "Copying PostgreSQL client certificates with correct permissions..."
+              cp /etc/ssl/client-certs-original/tls.crt /etc/ssl/client-certs-fixed/
+              cp /etc/ssl/client-certs-original/ca.crt /etc/ssl/client-certs-fixed/
+              cp /etc/ssl/client-certs-original/tls.key /etc/ssl/client-certs-fixed/
+              chmod 644 /etc/ssl/client-certs-fixed/tls.crt
+              chmod 644 /etc/ssl/client-certs-fixed/ca.crt
+              chmod 600 /etc/ssl/client-certs-fixed/tls.key
+              echo "Certificate permissions fixed:"
+              ls -la /etc/ssl/client-certs-fixed/
+          volumeMounts:
+            - name: postgresql-client-cert-original
+              mountPath: /etc/ssl/client-certs-original
+              readOnly: true
+            - name: client-certs-fixed
+              mountPath: /etc/ssl/client-certs-fixed
+      {{- end }}
+      volumes:
+      - name: config-volume
+        configMap:
+          name: {{ include "csp-health-monitor.fullname" . }}
+          items:
+          - key: config.toml
+            path: config.toml
+      {{- if and .Values.global.datastore (eq .Values.global.datastore.provider "postgresql") }}
+      {{- if $pgClientCert }}
+      - name: postgresql-client-cert-original
+        secret:
+          secretName: {{ include "nvsentinel.datastore.postgresClientCertSecretName" . | quote }}
+          optional: false
+      - name: client-certs-fixed
+        emptyDir: {}
+      {{- end }}
+      {{- else }}
+      {{- include "nvsentinel.mongodb.certVolume" . | nindent 6 }}
+      {{- end }}
+      - name: platform-connector-uds
+        hostPath:
+          path: /var/run/nvsentinel
+          type: DirectoryOrCreate
+      {{- if include "nvsentinel.pcAuth.enabled" . }}
+      {{- include "nvsentinel.pcAuth.volume" . | nindent 6 }}
+      {{- end }}
+      {{- with include "nvsentinel.publish.volumes" . }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      containers:
+        - name: {{ .Chart.Name }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default ((.Values.global).image).tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if and .Values.global.datastore (eq .Values.global.datastore.provider "postgresql") }}
+          securityContext:
+            runAsUser: 1001
+            runAsGroup: 1001
+          {{- end }}
+          {{- $certMountPath := include "nvsentinel.mongodb.certMountPath" . }}
+          args:
+          - "--config=/etc/config/config.toml"
+          - "--metrics-port={{ ((.Values.global).metricsPort) | default 2112 }}"
+          {{- if $certMountPath }}
+          - "--database-client-cert-mount-path={{ $certMountPath }}"
+          {{- else }}
+          # csp-health-monitor does not register --tls-enabled; empty mount path disables TLS (see store-client env_loader).
+          - "--database-client-cert-mount-path="
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          ports:
+            - name: metrics
+              containerPort: {{ ((.Values.global).metricsPort) | default 2112 }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+          - name: config-volume
+            mountPath: /etc/config/
+          {{- if $certMountPath }}
+          {{- if and .Values.global.datastore (eq .Values.global.datastore.provider "postgresql") }}
+          - name: client-certs-fixed
+            mountPath: {{ $certMountPath }}
+            readOnly: true
+          {{- else if eq (include "nvsentinel.mongodb.hasCertVolume" .) "true" }}
+          - name: mongo-app-client-cert
+            mountPath: {{ $certMountPath }}
+            readOnly: true
+          {{- end }}
+          {{- end }}
+          env:
+            - name: LOG_LEVEL
+              value: "{{ .Values.logLevel }}"
+            # App name for connection identification in logs and currentOp
+            - name: APP_NAME
+              value: {{ .Chart.Name | quote }}
+            {{- if eq .Values.cspName "lambda" }}
+            {{- if not (or ((.Values.lambdaWorkloadIdentity).identityLRN) (.Values.configToml.lambda).endpointOverride) }}
+            - name: LAMBDA_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "lambdaApiKeySecret.name must be set when cspName=lambda and lambdaWorkloadIdentity.identityLRN is empty" .Values.lambdaApiKeySecret.name }}
+                  key: {{ required "lambdaApiKeySecret.key must be set when cspName=lambda and lambdaWorkloadIdentity.identityLRN is empty" .Values.lambdaApiKeySecret.key }}
+            {{- end }}
+            {{- /* With workload identity the credential env vars and the token
+                   volume are injected by lambda-pod-identity-webhook, keyed off
+                   the ServiceAccount annotation, so nothing is declared here. */}}
+            {{- end }}
+            {{- if eq .Values.cspName "akamai" }}
+            - name: LINODE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "akamaiApiTokenSecret.name must be set when cspName=akamai" (.Values.akamaiApiTokenSecret).name }}
+                  key: {{ (.Values.akamaiApiTokenSecret).key | default "LINODE_TOKEN" }}
+            {{- end }}
+          envFrom:
+            - configMapRef:
+                name: {{ if .Values.global.datastore }}{{ .Release.Name }}-datastore-config{{ else }}mongodb-config{{ end }}
+                optional: true
+            {{- include "nvsentinel.datastore.secretEnvFrom" . | nindent 12 }}
+
+        - name: maintenance-notifier
+          image: "{{ .Values.quarantineTriggerEngine.image.repository }}:{{ .Values.image.tag | default ((.Values.global).image).tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.quarantineTriggerEngine.image.pullPolicy | default .Values.image.pullPolicy }}
+          securityContext:
+            {{- if and .Values.global.datastore (eq .Values.global.datastore.provider "postgresql") }}
+            runAsUser: 1001
+            runAsGroup: 1001
+            {{- else }}
+            runAsUser: 0
+            {{- end }}
+          {{- $certMountPath := include "nvsentinel.mongodb.certMountPath" . }}
+          args:
+          - "--config=/etc/config/config.toml"
+          {{- if $certMountPath }}
+          - "--database-client-cert-mount-path={{ $certMountPath }}"
+          {{- else }}
+          - "--database-client-cert-mount-path="
+          {{- end }}
+          - "--uds-path=/run/nvsentinel/nvsentinel.sock"
+          {{- if include "nvsentinel.pcAuth.enabled" . }}
+          {{- /* Polls a central cloud-provider API and maps instance IDs to node
+                 names, so it reports on nodes other than its own and must present
+                 an allowlisted token to platform-connector. */}}
+          - "--uds-token-path={{ include "nvsentinel.pcAuth.tokenPath" . }}"
+          {{- end }}
+          - "--metrics-port=2113"
+          - "--processing-strategy={{ .Values.processingStrategy }}"
+          resources:
+            {{- toYaml .Values.quarantineTriggerEngine.resources | default .Values.resources | nindent 12 }}
+          ports:
+            - name: metrics-sidecar
+              containerPort: 2113
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics-sidecar
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics-sidecar
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+          - name: config-volume
+            mountPath: /etc/config/
+          {{- if $certMountPath }}
+          {{- if and .Values.global.datastore (eq .Values.global.datastore.provider "postgresql") }}
+          - name: client-certs-fixed
+            mountPath: {{ $certMountPath }}
+            readOnly: true
+          {{- else if eq (include "nvsentinel.mongodb.hasCertVolume" .) "true" }}
+          - name: mongo-app-client-cert
+            mountPath: {{ $certMountPath }}
+            readOnly: true
+          {{- end }}
+          {{- end }}
+          - name: platform-connector-uds
+            mountPath: /run/nvsentinel
+          {{- if include "nvsentinel.pcAuth.enabled" . }}
+          {{- include "nvsentinel.pcAuth.volumeMount" . | nindent 10 }}
+          {{- end }}
+          {{- with include "nvsentinel.publish.volumeMounts" . }}
+          {{- . | nindent 10 }}
+          {{- end }}
+          env:
+            - name: LOG_LEVEL
+              value: "{{ .Values.quarantineTriggerEngine.logLevel | default .Values.logLevel }}"
+            # App name for connection identification in logs and currentOp
+            - name: APP_NAME
+              value: "maintenance-notifier"
+            {{- with include "nvsentinel.publish.envVars" . }}
+            {{- . | nindent 12 }}
+            {{- end }}
+          envFrom:
+            - configMapRef:
+                name: {{ if .Values.global.datastore }}{{ .Release.Name }}-datastore-config{{ else }}mongodb-config{{ end }}
+                optional: true
+            {{- include "nvsentinel.datastore.secretEnvFrom" . | nindent 12 }}
+      restartPolicy: Always
+      {{- with (((.Values.global).systemNodeSelector) | default .Values.nodeSelector) }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (((.Values.global).affinity) | default .Values.affinity) }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (((.Values.global).systemNodeTolerations) | default .Values.tolerations) }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (((.Values.global).systemPriorityClassName) | default .Values.priorityClassName) }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}

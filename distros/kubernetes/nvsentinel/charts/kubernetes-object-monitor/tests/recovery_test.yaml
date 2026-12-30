@@ -1,0 +1,167 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+suite: Recovery state in Kubernetes mode
+release:
+  namespace: monitoring
+templates:
+  - templates/recovery.yaml
+  - templates/deployment.yaml
+  - templates/configmap.yaml
+set:
+  global.platformConnectorAuth.enabled: false
+  global.datastore.provider: kubernetes
+tests:
+  - it: stops the previous monitor before a replacement loads recovery records
+    template: templates/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 1
+      - equal:
+          path: spec.strategy
+          value:
+            type: Recreate
+
+  - it: allows the operator to pause the monitor
+    template: templates/deployment.yaml
+    set:
+      replicaCount: 0
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 0
+
+  - it: rejects concurrent writers of the recovery records
+    template: templates/deployment.yaml
+    set:
+      replicaCount: 2
+    asserts: &invalidReplicas
+      - failedTemplate:
+          errorPattern: replicaCount must be 0 or 1 in Kubernetes mode
+
+  - it: rejects a fractional replica count without rounding it down
+    template: templates/deployment.yaml
+    set:
+      replicaCount: 1.5
+    asserts: *invalidReplicas
+
+  - it: leaves recovery data to the monitor
+    template: templates/recovery.yaml
+    asserts:
+      - hasDocuments:
+          count: 3
+      - equal:
+          path: metadata.namespace
+          value: monitoring
+      - equal:
+          path: metadata.name
+          value: kubernetes-object-monitor-recovery
+      - isKind:
+          of: ConfigMap
+        documentIndex: 0
+      - notExists:
+          path: data
+        documentIndex: 0
+      - notExists:
+          path: immutable
+        documentIndex: 0
+
+  - it: allows only the monitor to read and update the named ConfigMap through this Role
+    template: templates/recovery.yaml
+    asserts:
+      - isKind:
+          of: Role
+        documentIndex: 1
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: [configmaps]
+              resourceNames: [kubernetes-object-monitor-recovery]
+              verbs: [get, update]
+        documentIndex: 1
+      - isKind:
+          of: RoleBinding
+        documentIndex: 2
+      - equal:
+          path: roleRef
+          value:
+            apiGroup: rbac.authorization.k8s.io
+            kind: Role
+            name: kubernetes-object-monitor-recovery
+        documentIndex: 2
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: kubernetes-object-monitor
+              namespace: monitoring
+        documentIndex: 2
+
+  - it: uses the same ServiceAccount, namespace and ConfigMap in the Deployment
+    template: templates/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: kubernetes-object-monitor
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: DATASTORE_PROVIDER
+            value: kubernetes
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: KOM_RECOVERY_NAMESPACE
+            value: monitoring
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: KOM_RECOVERY_CONFIGMAP
+            value: kubernetes-object-monitor-recovery
+
+  - it: omits recovery resources and settings for MongoDB
+    set:
+      global.datastore.provider: mongodb
+      replicaCount: 2
+    asserts: &database
+      - equal:
+          path: spec.replicas
+          value: 2
+        template: templates/deployment.yaml
+      - notExists:
+          path: spec.strategy
+        template: templates/deployment.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/recovery.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: KOM_RECOVERY_NAMESPACE
+          any: true
+        template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: KOM_RECOVERY_CONFIGMAP
+          any: true
+        template: templates/deployment.yaml
+
+  - it: omits recovery resources and settings for PostgreSQL
+    set:
+      global.datastore.provider: postgresql
+      replicaCount: 2
+    asserts: *database

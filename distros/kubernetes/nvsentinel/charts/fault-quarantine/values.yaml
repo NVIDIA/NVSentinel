@@ -1,0 +1,370 @@
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+replicaCount: 1
+
+image:
+  repository: ghcr.io/nvidia/nvsentinel/fault-quarantine
+  pullPolicy: IfNotPresent
+  tag: ""
+
+resources: 
+  limits:
+    cpu: "1"
+    memory: "1Gi"
+  requests:
+    cpu: "1"
+    memory: "1Gi"
+
+# Scheduling configuration
+nodeSelector: {}
+affinity: {}
+# Pod priority for this component. Overridden by the matching global when that is set.
+priorityClassName: ""
+
+tolerations: []
+
+podAnnotations: {}
+
+# Log level for the fault quarantine module (e.g. "debug", "info", "warn", "error")
+logLevel: info
+
+# Client certificate mount path for database connections
+clientCertMountPath: /etc/ssl/client-certs
+
+# Label prefix for node labels and annotations
+# Used to generate label keys like: <labelPrefix>cordon-by, <labelPrefix>cordon-reason, <labelPrefix>cordon-timestamp
+# Also used for uncordon labels: <labelPrefix>uncordon-by, <labelPrefix>uncordon-reason, <labelPrefix>uncordon-timestamp
+# These labels track the quarantine/uncordon lifecycle and help with debugging and auditing
+labelPrefix: "k8saas.nvidia.com/"
+
+# Circuit breaker configuration to prevent cascading failures
+# The circuit breaker prevents quarantining too many GPU nodes in the cluster at once
+# If the percentage threshold is exceeded, the circuit breaker trips and new quarantine actions are blocked
+# The circuit breaker state is stored in a ConfigMap and persists across restarts
+# Label (key=value) that selects the nodes the circuit breaker counts. fault-quarantine
+# watches all nodes; the circuit breaker measures its percentages against the nodes that
+# match this label. Required.
+managedNodeLabel: "nvidia.com/gpu.present=true"
+
+# Deprecated: use managedNodeLabel. If you change managedNodeLabel from its default,
+# managedNodeLabel is used and this key is ignored.
+gpuNodeLabel: ""
+
+circuitBreaker:
+  # Enable/disable circuit breaker protection (passed as command-line arg to the deployment)
+  enabled: true
+  # Maximum percentage of the nodes that match managedNodeLabel that can be quarantined
+  # before the circuit breaker trips.
+  # Example: 50 means if 50% or more of these nodes are cordoned, no new quarantines will be allowed
+  percentage: 50
+  # Optional absolute cap on cordoned nodes within the window, independent of fleet size.
+  # 0 disables it. When both are set the lower bound binds, so "percentage: 5, maxNodes: 10"
+  # means 5% but never more than 10 nodes.
+  #
+  # Prefer this when the blast radius you care about is a number of machines rather than a
+  # share of the fleet, since a percentage silently changes meaning as the fleet grows. Note
+  # it is per cluster by nature: an operator running many clusters of differing size will
+  # need to tune it per cluster, or leave it 0 and rely on percentage alone.
+  maxNodes: 0
+  # Standing cap on how many nodes NVSentinel holds quarantined at once, counting
+  # only its own cordons. 0 disables it, and it is off by default.
+  #
+  # The two bounds above limit the rate of cordoning inside the window, not the
+  # total, so a rate that stays under the threshold still cordons a whole fleet
+  # given enough windows. This is the only bound that caps that.
+  maxCordonedNodes: 0
+  # Percentage form of maxCordonedNodes: trip when this share of the GPU fleet is held
+  # quarantined at once. 0 disables it. When both are set the lower one binds, exactly as
+  # percentage and maxNodes pair above.
+  #
+  # Prefer this when the blast radius you care about is a share of the fleet rather than a
+  # number of machines, since an absolute count silently changes meaning when the fleet is
+  # resized: maxCordonedNodes: 3 is a quarter of a 12 node cluster, and 19% once it grows
+  # to 16.
+  #
+  # Unset by default: 0 (off) with a database, and 10 in Kubernetes mode (global.datastore.provider "kubernetes").
+  # In Kubernetes mode, a limit that this percentage gives is at least 2 nodes. A value that you set, 0 included,
+  # applies in every mode.
+  # maxCordonedPercentage: 0
+  # Time window for the sliding window circuit breaker
+  # The circuit breaker counts cordon events within this time window
+  # Example: "5m" means if 50% of GPU nodes are cordoned within any 5-minute window, the circuit breaker trips
+  duration: "5m"
+
+# Rule sets for node quarantine actions
+# Each ruleset defines conditions (match) and actions (taint, label, cordon) to apply when conditions are met
+# Rules are evaluated using CEL (Common Expression Language) expressions
+# Multiple rulesets can be defined and are evaluated in order
+#
+# The node cache keeps only the label and annotation keys these expressions read,
+# so how a Node rule is written decides how much memory it costs. Two rules that
+# select the same nodes can prune differently.
+# See docs/fault-quarantine.md#cached-node-fields before editing a Node rule.
+ruleSets:
+  - # Enable or disable this ruleset; disabled rulesets are skipped entirely
+    enabled: true
+    # Ruleset version (for future compatibility and migration)
+    version: "1"
+    # Human-readable name for the ruleset (used in logs and metrics)
+    name: "GPU fatal error ruleset"
+    # Match conditions - defines when this ruleset should trigger
+    match:
+      # All conditions must be true (AND logic)
+      # Use 'any' for OR logic - at least one condition must be true
+      all:
+        # Match health events from gpu-health-monitor with fatal GPU errors
+        - kind: "HealthEvent"
+          # CEL expression with access to 'event' object containing HealthEvent fields
+          # Available fields: agent, componentClass, isFatal, nodeName, etc.
+          expression: "event.agent == 'gpu-health-monitor' && event.componentClass == 'GPU' && event.isFatal == true"
+        # Ensure the node is not explicitly excluded from NVSentinel management
+        - kind: "Node"
+          # CEL expression with access to 'node' object containing Node spec and metadata
+          # This checks if the node has a label preventing automated management
+          expression: >-
+            !('k8saas.nvidia.com/ManagedByNVSentinel' in node.metadata.labels && node.metadata.labels['k8saas.nvidia.com/ManagedByNVSentinel'] == "false") &&
+            !('nvsentinel.dgxc.nvidia.com/managed' in node.metadata.labels && node.metadata.labels['nvsentinel.dgxc.nvidia.com/managed'] == "false")
+    # Cordon action - marks node as unschedulable when ruleset triggers
+    cordon:
+      # Set to true to cordon (mark unschedulable) the node
+      # When true, node.spec.unschedulable is set, preventing new pod scheduling
+      shouldCordon: true
+    # Optional: Taint configuration for this ruleset
+    # Taints are applied to nodes to repel pods without matching tolerations
+    # Uncomment to enable tainting for this ruleset
+    # taint:
+    #   # Taint key (used to identify the taint)
+    #   key: "nvidia.com/gpu-error"
+    #   # Taint value (additional information about the taint)
+    #   value: "fatal"
+    #   # Taint effect determines how it affects pod scheduling
+    #   # NoSchedule: New pods without toleration won't be scheduled
+    #   # PreferNoSchedule: Soft version of NoSchedule (scheduler tries to avoid)
+    #   # NoExecute: Existing pods without toleration are evicted
+    #   effect: "NoSchedule"
+    # Optional: Label configuration for this ruleset
+    # Labels are applied for the lifetime of the quarantine session and removed
+    # only after all tracked health events on the node recover.
+    # label:
+    #   key: "nvidia.com/gpu-fault"
+    #   value: "active"
+
+  - enabled: true
+    version: "1"
+    name: "CSP health monitor fatal error ruleset"
+    match:
+      all:
+        - kind: "HealthEvent"
+          expression: "event.agent == 'csp-health-monitor' && event.checkName == 'CSPMaintenance' && event.isFatal == true"
+        - kind: "Node"
+          expression: >-
+            !('k8saas.nvidia.com/ManagedByNVSentinel' in node.metadata.labels && node.metadata.labels['k8saas.nvidia.com/ManagedByNVSentinel'] == "false") &&
+            !('nvsentinel.dgxc.nvidia.com/managed' in node.metadata.labels && node.metadata.labels['nvsentinel.dgxc.nvidia.com/managed'] == "false")
+    cordon:
+      shouldCordon: true
+
+  - enabled: true
+    version: "1"
+    name: "Syslog fatal error ruleset"
+    match:
+      all:
+        - kind: "HealthEvent"
+          expression: "event.agent == 'syslog-health-monitor' && (event.componentClass == 'GPU' || event.componentClass == 'NIC') && event.isFatal == true"
+        - kind: "Node"
+          expression: >-
+            !('k8saas.nvidia.com/ManagedByNVSentinel' in node.metadata.labels && node.metadata.labels['k8saas.nvidia.com/ManagedByNVSentinel'] == "false") &&
+            !('nvsentinel.dgxc.nvidia.com/managed' in node.metadata.labels && node.metadata.labels['nvsentinel.dgxc.nvidia.com/managed'] == "false")
+    cordon:
+      shouldCordon: true
+
+  - enabled: true
+    version: "1"
+    name: "NIC health monitor fatal error ruleset"
+    match:
+      all:
+        - kind: "HealthEvent"
+          expression: "event.agent == 'nic-health-monitor' && event.isFatal == true"
+        - kind: "Node"
+          expression: >-
+            !('k8saas.nvidia.com/ManagedByNVSentinel' in node.metadata.labels && node.metadata.labels['k8saas.nvidia.com/ManagedByNVSentinel'] == "false") &&
+            !('nvsentinel.dgxc.nvidia.com/managed' in node.metadata.labels && node.metadata.labels['nvsentinel.dgxc.nvidia.com/managed'] == "false")
+    cordon:
+      shouldCordon: true
+
+  - enabled: true
+    version: "1"
+    name: "NVHV health monitor fatal error ruleset"
+    match:
+      all:
+        - kind: "HealthEvent"
+          expression: "event.agent == 'nvhv-health-monitor' && event.isFatal == true"
+        - kind: "Node"
+          expression: >-
+            !('k8saas.nvidia.com/ManagedByNVSentinel' in node.metadata.labels && node.metadata.labels['k8saas.nvidia.com/ManagedByNVSentinel'] == "false") &&
+            !('nvsentinel.dgxc.nvidia.com/managed' in node.metadata.labels && node.metadata.labels['nvsentinel.dgxc.nvidia.com/managed'] == "false")
+    cordon:
+      shouldCordon: true
+
+  - enabled: true
+    version: "1"
+    name: "Kubernetes object monitor fatal error ruleset"
+    match:
+      all:
+        - kind: "HealthEvent"
+          expression: "event.agent == 'kubernetes-object-monitor' && event.isFatal == true"
+        - kind: "Node"
+          expression: >-
+            !('k8saas.nvidia.com/ManagedByNVSentinel' in node.metadata.labels && node.metadata.labels['k8saas.nvidia.com/ManagedByNVSentinel'] == "false") &&
+            !('nvsentinel.dgxc.nvidia.com/managed' in node.metadata.labels && node.metadata.labels['nvsentinel.dgxc.nvidia.com/managed'] == "false")
+    cordon:
+      shouldCordon: true
+
+  - enabled: true
+    version: "1"
+    name: "NVCRE certification monitor failure ruleset"
+    # Certification failures taint the node instead of cordoning it. NVCRE
+    # reports a cordoned node as HardwareFailureDetected and skips it, so a
+    # cordoned node could never be re-certified. A dedicated taint keeps
+    # ordinary workloads off while certification pods tolerate it and rerun.
+    match:
+      all:
+        - kind: "HealthEvent"
+          expression: "event.agent == 'nvcre-certification-monitor' && event.checkName == 'NVCRECertFailed' && event.isFatal == true"
+        - kind: "Node"
+          expression: >-
+            !('k8saas.nvidia.com/ManagedByNVSentinel' in node.metadata.labels && node.metadata.labels['k8saas.nvidia.com/ManagedByNVSentinel'] == "false") &&
+            !('nvsentinel.dgxc.nvidia.com/managed' in node.metadata.labels && node.metadata.labels['nvsentinel.dgxc.nvidia.com/managed'] == "false")
+    cordon:
+      shouldCordon: false
+    taint:
+      key: "nvsentinel.dgxc.nvidia.com/nvcre-cert-failed"
+      value: "true"
+      effect: "NoSchedule"
+
+  - enabled: true
+    version: "1"
+    name: "Preflight check fatal error ruleset"
+    # Preflight checks (dcgm-diag, nccl-loopback, nccl-allreduce) emit HealthEvents
+    # under agent names prefixed with "preflight-". Non-hardware failures such as
+    # gang-coordination timeouts and NCCL config errors are reported with
+    # isFatal=false, so gating on isFatal avoids cordoning on those.
+    match:
+      all:
+        - kind: "HealthEvent"
+          expression: "event.agent.startsWith('preflight-') && event.isFatal == true"
+        - kind: "Node"
+          expression: >-
+            !('k8saas.nvidia.com/ManagedByNVSentinel' in node.metadata.labels && node.metadata.labels['k8saas.nvidia.com/ManagedByNVSentinel'] == "false") &&
+            !('nvsentinel.dgxc.nvidia.com/managed' in node.metadata.labels && node.metadata.labels['nvsentinel.dgxc.nvidia.com/managed'] == "false")
+    cordon:
+      shouldCordon: true
+
+  - enabled: true
+    version: "1"
+    name: "Health events analyzer fatal error ruleset"
+    # Health events analyzer emits synthetic events when failure patterns match
+    # configured correlation rules (such as repeated XID failures, multiple
+    # remediations, or die-level clustering).
+    match:
+      all:
+        - kind: "HealthEvent"
+          expression: "event.agent == 'health-events-analyzer' && event.isFatal == true"
+        - kind: "Node"
+          expression: >-
+            !('k8saas.nvidia.com/ManagedByNVSentinel' in node.metadata.labels && node.metadata.labels['k8saas.nvidia.com/ManagedByNVSentinel'] == "false") &&
+            !('nvsentinel.dgxc.nvidia.com/managed' in node.metadata.labels && node.metadata.labels['nvsentinel.dgxc.nvidia.com/managed'] == "false")
+    cordon:
+      shouldCordon: true
+
+  - enabled: true
+    version: "1"
+    name: "MaintenanceRequest ruleset"
+    # A MaintenanceRequest lets an external system tell NVSentinel that
+    # maintenance is incoming for a node, so the node is cordoned and drained
+    # before the work starts. lifecycle-manager sets a static agent before
+    # publishing. The maintenanceRequestName metadata key distinguishes these
+    # events from other event types lifecycle-manager might publish in the future.
+    #
+    # The metadata != null guard is required, not defensive. An event with no
+    # metadata reaches CEL with metadata set to null, and the "in" operator errors
+    # on null, which would fail evaluation for every metadata-free event any
+    # monitor publishes.
+    #
+    # isHealthy is deliberately not matched. Recovery evaluates the clearing event
+    # against these rulesets too, so excluding healthy events would stop the node
+    # un-cordoning when the requester deletes the MR.
+    match:
+      all:
+        - kind: "HealthEvent"
+          expression: "event.agent == 'lifecycle-manager' && event.metadata != null && 'maintenanceRequestName' in event.metadata"
+        - kind: "Node"
+          expression: >-
+            !('k8saas.nvidia.com/ManagedByNVSentinel' in node.metadata.labels && node.metadata.labels['k8saas.nvidia.com/ManagedByNVSentinel'] == "false") &&
+            !('nvsentinel.dgxc.nvidia.com/managed' in node.metadata.labels && node.metadata.labels['nvsentinel.dgxc.nvidia.com/managed'] == "false")
+    cordon:
+      shouldCordon: true
+
+# The validation section configures post-remediation validation from the fault-quarantine
+# module. If enabled, fault-quarantine will create the given validation resource for the
+# requested tests when an unquarantine event occurs. When it creates one, it preserves the
+# scheduling gate on the node (the cordon and the taints it applied), so every taint a
+# ruleSet above applies must be listed in lifecycle-manager config.schedulingGate.taints
+# with remove set to true. The list of test is derived from the unhealthy events which
+# occurred during the quarantine session and these tests are derived from the ruleSets
+# section below.
+validation:
+  enabled: false
+  # Whether node-drainer drains COMPONENT_RESET events partially. Must match
+  # node-drainer.partialDrainEnabled. While true, a COMPONENT_RESET event's drain never counts as a
+  # full drain, so it never triggers validation on its own. Set global.partialDrainEnabled to
+  # override both values at once.
+  partialDrainEnabled: false
+  apiGroup: "nvsentinel.nvidia.com"
+  version: "v1alpha1"
+  kind: "ValidationRequest"
+  templateFileName: "validation-request-template.yaml"
+  templates:
+    "validation-request-template.yaml": |
+      apiVersion: nvsentinel.nvidia.com/v1alpha1
+      kind: ValidationRequest
+      metadata:
+        name: {{ .NodeName }}-validation-{{ .SessionID }}
+        labels:
+          app.kubernetes.io/managed-by: nvsentinel
+          nvsentinel.nvidia.com/created-by: fault-quarantine
+        annotations:
+          nvsentinel.nvidia.com/trace-id: "{{ .TraceID }}"
+          nvsentinel.nvidia.com/span-id: "{{ .SpanID }}"
+      spec:
+        nodes:
+          - name: "{{ .NodeName }}"
+        tests:
+          {{- range .Tests }}
+          - "{{ . }}"
+          {{- end }}
+  # We will require a dcgm-diag-test for any unhealthy HealthEvent which
+  # required a RESTART_VM or RESTART_BM remediation action.
+  ruleSets:
+    - enabled: true
+      version: "1"
+      name: "Post-reboot validation"
+      match:
+        all:
+          - kind: "HealthEvent"
+            expression: >-
+              event.componentClass == 'GPU' && event.isFatal == true &&
+              event.recommendedAction in [15, 24]
+      tests:
+        - dcgm-diag-test

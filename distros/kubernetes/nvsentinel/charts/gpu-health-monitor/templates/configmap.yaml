@@ -1,0 +1,77 @@
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "gpu-health-monitor.fullname" . }}
+  labels:
+    {{- include "gpu-health-monitor.labels" . | nindent 4 }}
+data:
+  config.ini: |
+    [logging]
+    LogFormat = %%(asctime)s,%%(msecs)03d %%(levelname)-8s [%%(filename)s:%%(lineno)d] %%(message)s
+    DateTimeFormat = %%Y-%%m-%%d:%%H:%%M:%%S
+
+    [dcgm]
+    {{- $poll := .Values.dcgm.pollIntervalSeconds | default 15 }}
+    {{- /* Only nil falls back; 0 is a valid override that disables the watchdog. */}}
+    {{- $deadline := .Values.dcgm.probeDeadlineSeconds }}
+    {{- if kindIs "invalid" $deadline }}
+    {{- $deadline = mul $poll 3 }}
+    {{- end }}
+    PollIntervalSeconds = {{ $poll }}
+    ProbeDeadlineSeconds = {{ $deadline }}
+    ProbeStoreOnly = {{ .Values.dcgm.probeStoreOnly }}
+    NvswitchStoreOnly = {{ .Values.dcgm.nvswitchStoreOnly }}
+
+    [dcgmfieldsmonitoring]
+    gputemplimitmonitoringenabled = {{ .Values.dcgmFieldsMonitoring.gpuTempLimitMonitoringEnabled }}
+    gputemplimitstoreonly = {{ .Values.dcgmFieldsMonitoring.gpuTempLimitStoreOnly }}
+    gputemplimitminconsecutivepolls = {{ .Values.dcgmFieldsMonitoring.gpuTempLimitMinConsecutivePolls }}
+    gpupowerbrakemonitoringenabled = {{ .Values.dcgmFieldsMonitoring.gpuPowerBrakeMonitoringEnabled }}
+    gpupowerbrakestoreonly = {{ .Values.dcgmFieldsMonitoring.gpuPowerBrakeStoreOnly }}
+    gpupowerbrakeminconsecutivepolls = {{ .Values.dcgmFieldsMonitoring.gpuPowerBrakeMinConsecutivePolls }}
+
+    [uptimelimit]
+    Enabled = {{ .Values.uptimeLimit.enabled }}
+    StoreOnly = {{ .Values.uptimeLimit.storeOnly }}
+    AffectedVbiosVersions = {{ .Values.uptimeLimit.affectedVbiosVersions | join "," }}
+    MaxUptimeHours = {{ include "gpu-health-monitor.uptimeLimitMaxUptimeHours" . }}
+    StaggerHours = {{ include "gpu-health-monitor.uptimeLimitStaggerHours" . }}
+
+    [dcgmhealthcheck]
+    HealthWatchesEnabled = {{ include "gpu-health-monitor.healthWatchesEnabled" . }}
+    ImexMonitoringEnabled = {{ .Values.dcgmHealthCheck.imexMonitoringEnabled }}
+    SuppressedErrorCodes = {{ include "gpu-health-monitor.suppressedErrorCodes" . }}
+    ConnectivityFailureEscalationThreshold = {{ .Values.dcgmHealthCheck.connectivityFailureEscalationThreshold }}
+{{- $debounce := list }}
+{{- range $code, $polls := .Values.dcgmHealthCheck.minConsecutivePolls }}
+{{- $debounce = append $debounce (printf "%s=%d" $code (int $polls)) }}
+{{- end }}
+    MinConsecutivePolls = {{ join "," $debounce }}
+
+    [dcgmconnectivity]
+    FailureThreshold = {{ include "gpu-health-monitor.dcgmConnectivityFailureThreshold" . }}
+    SuccessThreshold = {{ include "gpu-health-monitor.dcgmConnectivitySuccessThreshold" . }}
+
+    [eventprocessors.kubernetes]
+    ConflictRetryCount = 10
+
+    [eventprocessors.platformconnector]
+    SocketPath = /var/run/nvsentinel.sock
+
+    [cli]
+    EnabledEventProcessors = PlatformConnectorEventProcessor
+
+{{ (.Files.Glob "files/dcgmerrorsmapping.csv").AsConfig | indent 2 }}

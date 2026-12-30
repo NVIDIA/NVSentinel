@@ -1,0 +1,12 @@
+dependencies:
+- name: mongodb
+  repository: ""
+  version: 16.2.2
+- name: psmdb-operator
+  repository: ""
+  version: 1.23.0
+- name: psmdb-db
+  repository: ""
+  version: 1.23.0
+digest: sha256:81d545be505eb2557abc9d74570633343231c74bc18a265a28dd7c4b171b3dc5
+generated: "2026-12-09T16:11:57.292194+02:00"

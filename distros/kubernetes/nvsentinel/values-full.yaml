@@ -1,0 +1,2854 @@
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+################################################################################
+# NVSentinel Complete Configuration Reference
+#
+# This file documents every possible configuration option for NVSentinel.
+# All options are set to their default values unless otherwise noted.
+#
+# NVSentinel is a Kubernetes-native system for detecting, quarantining,
+# and remediating node failures in GPU clusters. It consists of:
+#
+# - Health Monitors: Detect hardware and software failures
+# - Fault Quarantine: Cordon and taint nodes with detected faults  
+# - Node Drainer: Gracefully evict workloads from failing nodes
+# - Fault Remediation: Create maintenance resources to trigger node recovery
+# - Janitor: Execute node reboots and terminations via cloud provider APIs
+#
+# For production use, enable the core modules and configure them for your
+# specific environment.
+################################################################################
+
+################################################################################
+# GLOBAL CONFIGURATION
+#
+# Settings that apply to all NVSentinel components.
+# These can be overridden per-module in their individual sections.
+################################################################################
+global:
+  # ---------------------------------------------------------------------------
+  # Platform-connector authentication.
+  #
+  # Publishers present a projected ServiceAccount token; platform-connector
+  # verifies it with TokenReview and binds each event to the node the caller
+  # actually runs on. See docs/platform-connectors.md.
+  # ---------------------------------------------------------------------------
+  platformConnectorAuth:
+    # Must be a real boolean. A quoted "false" is refused rather than read as
+    # true. Disabling lets any caller that reaches the socket name any node.
+    enabled: true
+    # "enforce" (default) rejects a violating request. "audit" records the
+    # same violation counters by reason but lets the request through.
+    mode: enforce
+    # When true, a validator that never reached a verdict (API server
+    # unreachable or timed out) falls back to node-local scope instead of
+    # rejecting the request. A rejected credential is always rejected.
+    failOpenOnUnavailable: false
+    # Audience the tokens are minted for and TokenReview must echo back.
+    audience: "platform-connector.nvsentinel.nvidia.com"
+    # Token lifetime. Kubernetes requires 600 <= x <= 2^32, and the chart
+    # enforces that range and whole-number values at render time.
+    tokenExpirationSeconds: 3600
+    # Directory each publisher mounts the token at.
+    tokenMountPath: "/var/run/secrets/nvsentinel/platform-connector"
+    # ADDITIONAL callers permitted to report about nodes other than their own.
+    # The bundled cluster-scoped monitors are derived from the release namespace
+    # for whichever are enabled, so they do not belong here — list only
+    # publishers this chart does not ship. Absent means none; null is refused.
+    crossNodeServiceAccounts: []
+
+  # Connection facts of the deployment platform connector, shared with the
+  # publishers. See docs/configuration/platform-connectors.md.
+  platformConnectorDeployment:
+    grpcPort: 50051
+    tls:
+      # "required" or "insecureDevelopmentMode" (development only).
+      mode: required
+      # "cert-manager" or "user-supplied". With "user-supplied", create a Secret
+      # with tls.crt, tls.key and ca.crt, and set userSuppliedCert.secretName.
+      certProvider: cert-manager
+      userSuppliedCert:
+        secretName: ""
+
+  # DNS domain of the cluster (kubeadm networking.dnsDomain), used wherever the
+  # chart builds a service hostname or a certificate DNS name. Change it only on
+  # a cluster whose domain is not cluster.local, and then set the same domain
+  # where a subchart or value carries its own: mongodb-store.mongodb.clusterDomain,
+  # postgresql.clusterDomain, mongodb-store.psmdb-db.clusterServiceDNSSuffix
+  # (Percona, as svc.<domain>), and the full hostnames in
+  # janitor.config.cspProviderHost and fault-remediation.logCollector.uploadURL.
+  # See docs/configuration/README.md#cluster-domain.
+  clusterDomain: cluster.local
+  # IPv6 switch for NVSentinel's own charts. Set enabled: true on an IPv6-only
+  # or dual-stack cluster. It binds the GPU health monitor metrics server to "::"
+  # (unless metricsAddress is set to something other than "0.0.0.0"), turns on
+  # IPv6 in Bitnami and Percona MongoDB, and adds an IPv6 listener to the
+  # in-cluster file server. Every node must boot with IPv6 on. The GPU Operator
+  # needs its own setting. See docs/configuration/README.md#ipv6.
+  ipv6:
+    enabled: false
+
+  # Docker image configuration
+  image:
+    # Image tag to use for all NVSentinel containers
+    # Examples: "main" (latest development), "v1.0.0" (specific release)
+    # Leave empty to use the appVersion from Chart.yaml
+    tag: "main"
+
+  # Metrics port for Prometheus scraping
+  # All components expose health and metrics endpoints on this port unless using ctrl-runtime mgmt
+  # Prometheus should scrape these endpoints to monitor NVSentinel
+  metricsPort: 2112
+
+  # Default Kubernetes API client rate limits for core controllers
+  # Individual fault-quarantine, node-drainer, labeler, and preflight values
+  # override these defaults when configured.
+  # Positive qps values throttle requests; a negative value disables
+  # client-side throttling. Zero qps or burst uses the client-go default.
+  qps: 5
+  burst: 10
+
+  # Health Check port for healthz and readyz scraping
+  # This port is only used when using ctrl-runtime
+  # components expose health and metrics endpoints on this port
+  # Prometheus should scrape these endpoints to monitor NVSentinel
+  healthPort: 9440
+
+  # Dry-run mode - when enabled, all actions are logged but not executed
+  # Useful for:
+  # - Testing configuration changes safely
+  # - Validating rule behavior before production use
+  # - Debugging without affecting the cluster
+  # Components will log what they WOULD do but won't actually:
+  # - Cordon or taint nodes (fault-quarantine)
+  # - Evict or delete pods (node-drainer)
+  # - Create maintenance resources (fault-remediation)
+  # - Reboot or terminate nodes (janitor)
+  dryRun: false
+
+  # Image pull secrets for private container registries
+  # Create these secrets in Kubernetes before installing NVSentinel:
+  # kubectl create secret docker-registry my-registry-secret \
+  #   --docker-server=myregistry.com \
+  #   --docker-username=myuser \
+  #   --docker-password=mypassword
+  # Then reference them here:
+  # imagePullSecrets:
+  #   - name: my-registry-secret
+  imagePullSecrets: []
+  
+  # Node selector for all NVSentinel workloads
+  # Used to constrain pods to nodes with specific labels
+  # Example - run only on nodes with label "nvsentinel=enabled":
+  # nodeSelector:
+  #   nvsentinel: "enabled"
+  # Leave empty to allow scheduling on any node
+  nodeSelector: {}
+  
+  # Tolerations for all NVSentinel workloads
+  # Allows pods to schedule on nodes with matching taints
+  # Example - tolerate GPU nodes:
+  # tolerations:
+  #   - key: "nvidia.com/gpu"
+  #     operator: "Exists"
+  #     effect: "NoSchedule"
+  # Leave empty for no tolerations
+  tolerations: []
+  
+  # Affinity rules for all NVSentinel workloads
+  # Controls pod placement based on node properties or other pods
+  # Example - spread pods across availability zones:
+  # affinity:
+  #   podAntiAffinity:
+  #     preferredDuringSchedulingIgnoredDuringExecution:
+  #       - weight: 100
+  #         podAffinityTerm:
+  #           topologyKey: topology.kubernetes.io/zone
+  # Leave empty for no affinity rules
+  affinity: {}
+  
+  # Node selector for system components
+  # System components include: platform-connectors, fault-quarantine,
+  # node-drainer, fault-remediation (control plane workloads)
+  # Example - run system components on control plane nodes:
+  # systemNodeSelector:
+  #   node-role.kubernetes.io/control-plane: ""
+  # Leave empty to use same as global nodeSelector
+  systemNodeSelector: {}
+  
+  # Tolerations for system components
+  # Allows system pods to run on tainted nodes (like control plane)
+  # Example - tolerate control plane taint:
+  # systemNodeTolerations:
+  #   - key: "node-role.kubernetes.io/control-plane"
+  #     operator: "Exists"
+  #     effect: "NoSchedule"
+  # Leave empty to use same as global tolerations
+  systemNodeTolerations: []
+
+  # Kubelet's --root-dir. metadata-collector mounts <kubeletRootDir>/pod-resources
+  # from the host. Set this when kubelet runs with a non-default --root-dir.
+  kubeletRootDir: /var/lib/kubelet
+
+  ################################################################################
+  # MODULE ENABLE/DISABLE FLAGS
+  #
+  # Control which NVSentinel components are deployed.
+  # For production, typically enable all modules except healthEventsAnalyzer.
+  ################################################################################
+  
+  # Set true when GPUs are managed through DRA (GPU Operator GPUCluster mode).
+  # metadata-collector, nvhv-health-monitor, and gpu-health-monitor in
+  # embedded-mode then hold a DRA admin-access GPU claim instead of using the
+  # nvidia RuntimeClass. Must be a YAML boolean.
+  gpuDraEnabled: false
+
+  # SELinux options for the pods that share host directories without running
+  # privileged: platform-connectors, gpu-health-monitor, syslog-health-monitor,
+  # nic-health-monitor and pod-device-mapper; the modules that publish through
+  # the platform-connector socket (csp-health-monitor, health-events-analyzer,
+  # kubernetes-object-monitor, lifecycle-manager, nvcre-certification-monitor,
+  # slurm-drain-monitor); and, when auditLogging is enabled, the modules that
+  # write audit logs to the node. Privileged pods already run as spc_t.
+  # On SELinux-enforcing nodes with RKE2 SELinux support (the default for RKE2
+  # RPM installs on SLES 16 and RHEL), container_t is denied the shared host
+  # paths (/var/run/nvsentinel, /var/log/nvsentinel, the NIC monitor state
+  # directories, the kubelet pod-resources socket), so the platform-connector
+  # socket is never created or cannot be reached, the audit log directory
+  # cannot be prepared, and pod-device-mapper exits.
+  # Set {type: spc_t} on those nodes. Empty (default) renders nothing.
+  seLinuxOptions: {}
+
+  # GPU Health Monitor - monitors GPU hardware health via DCGM
+  # Detects: XID errors, thermal issues, ECC errors, memory errors, NVLink failures
+  # Requires: NVIDIA GPU Operator with DCGM installed
+  gpuHealthMonitor:
+    enabled: true
+
+  # Health Events Analyzer - analyzes patterns in health events
+  # Provides insights and recommendations based on historical data
+  # Requires: MongoDB store enabled
+  healthEventsAnalyzer:
+    enabled: false
+
+  # Fault Quarantine Module - cordons/taints nodes with detected faults
+  # Prevents new workloads from scheduling on failing nodes
+  # Uses rule-based evaluation to determine when to quarantine
+  # Requires: MongoDB store enabled
+  faultQuarantine:
+    enabled: false
+
+  # Node Drainer Module - evicts workloads from quarantined nodes
+  # Gracefully terminates pods before node maintenance
+  # Supports multiple eviction strategies per namespace
+  # Requires: MongoDB store enabled, fault-quarantine enabled
+  nodeDrainer:
+    enabled: false
+
+  # Fault Remediation Module - creates maintenance resources for node recovery
+  # Triggers janitor to reboot or terminate failing nodes
+  # Uses configurable templates for different remediation actions
+  # Requires: MongoDB store enabled, janitor enabled
+  faultRemediation:
+    enabled: false
+
+  # Janitor Module - executes node reboots and terminations
+  # Integrates with cloud provider APIs to perform actual maintenance
+  # Supports: AWS, GCP, Azure, OCI, Akamai (LKE), Verda (Instant Clusters), kind (for testing)
+  # Requires: Cloud provider credentials configured
+  janitor:
+    enabled: false
+
+  # Lifecycle Manager - manages node validation and maintenance requests
+  # Requires: cert-manager, OpenShift service CA, or a certificate that you supply
+  lifecycleManager:
+    enabled: false
+
+  # CSP Health Monitor - monitors cloud provider maintenance events
+  # Detects scheduled maintenance windows from cloud provider APIs
+  # Supports: GCP (Compute Engine), AWS (EC2), Akamai (LKE)
+  # Requires: Cloud provider credentials configured
+  cspHealthMonitor:
+    enabled: false
+
+  # Syslog Health Monitor - analyzes system logs for fault patterns
+  # Reads journalctl logs to detect kernel errors, driver issues
+  # Runs as DaemonSet on all nodes
+  # Requires: Access to host journalctl
+  syslogHealthMonitor:
+    enabled: true
+    # XID sidecar - parses NVIDIA XID errors from dmesg
+    # Extracts detailed XID error information
+    xidSideCar:
+      enabled: false
+
+  # Labeler Module - applies labels to nodes based on capabilities
+  # Detects: Kata Containers support, node features
+  # Runs as Deployment to label all nodes in the cluster
+  labeler:
+    enabled: true
+
+  # In-cluster File Server - HTTP server for log uploads
+  # Used by log-collector jobs to upload diagnostic bundles
+  # Only needed if fault-remediation log collection is enabled
+  inclusterFileServer:
+    enabled: false
+    # Metrics port for file server
+    metricsPort: 9001
+    # Metrics port for cleanup job
+    cleanupMetricsPort: 9002
+
+  # MongoDB Store - database for health events
+  # Stores all health events from monitors
+  # Required by: fault-quarantine, node-drainer, fault-remediation
+  # Uses Bitnami MongoDB chart with TLS enabled
+  mongodbStore:
+    enabled: false
+
+  # Event Exporter - exports health events to a remote endpoint
+  # Requires: MongoDB store enabled
+  eventExporter:
+    enabled: false
+
+  # Preflight - mutating admission webhook for GPU diagnostic init containers
+  # Does not use MongoDB. Requires cert-manager (or OpenShift service CA), DCGM,
+  # and labeled namespaces. Subchart values: top-level preflight: key and
+  # charts/preflight/values.yaml. See docs/configuration/preflight.md
+  preflight:
+    enabled: false
+
+  # NVCRE Certification Monitor - publishes health events for nodes that failed
+  # an NVCRE Certification, one per (node, variant, reason)
+  # Requires: cluster-readiness-engine installed (Certification CRD present),
+  # fault-quarantine enabled for the taint to be applied
+  nvcreCertificationMonitor:
+    enabled: false
+
+  # NVHV Health Monitor - runs NVHV (Health Validation) as a sidecar on each GPU
+  # node and publishes the faults in its verdicts as health events
+  # Requires: an NVHV image that you build (see nvhv-health-monitor.nvhv.image)
+  nvhvHealthMonitor:
+    enabled: false
+
+################################################################################
+# PLATFORM CONNECTOR CONFIGURATION
+#
+# Central communication hub that receives health events from all monitors.
+# Persists events to MongoDB and updates Kubernetes node status.
+# This is the core component that connects health monitors to the remediation
+# pipeline.
+################################################################################
+platformConnector:
+  # Container image configuration
+  image:
+    repository: ghcr.io/nvidia/nvsentinel/platform-connectors
+    # Image pull policy - when to pull the image
+    # IfNotPresent: Only pull if not already present (recommended)
+    # Always: Always pull the latest image
+    # Never: Never pull, use local image only
+    pullPolicy: IfNotPresent
+    # Image tag override - leave empty to use global.image.tag
+    tag: ""
+
+  # Resource limits and requests
+  # Limits: Maximum resources the pod can use
+  # Requests: Resources guaranteed to be available
+  resources:
+    limits:
+      cpu: 200m
+      memory: 512Mi
+    requests:
+      cpu: 200m
+      memory: 512Mi
+
+  # Additional pod annotations
+  # Example - for Istio service mesh:
+  # podAnnotations:
+  #   sidecar.istio.io/inject: "false"
+  podAnnotations: {}
+
+  # Tolerations for platform-connector pods
+  # Used when global.tolerations is not specified
+  tolerations: []
+
+  # Affinity rules for platform-connector pods
+  affinity: {}
+
+  # Kubernetes connector configuration
+  # Handles updating Kubernetes node status and conditions
+  k8sConnector:
+    # Retry each failed Kubernetes write in place; completed writes are not repeated.
+    # Zero or omission selects 25 retries per write. Negative values are invalid.
+    # The batch deadline below can stop retries before the count is reached.
+    maxRetries: 25
+    # Whole-batch deadline, including API calls and backoff. Maximum: 5m.
+    # Zero or omission selects 1m. Later batches wait; permanent errors are skipped.
+    # For a 5m window, also increase maxRetries to 200.
+    maxRetryDuration: 1m
+    # Maximum length of the node condition message
+    # This is the maximum length of the node condition message that will be stored in the Kubernetes node status
+    # If the node condition message is longer than this value, it will be truncated
+    # This is to prevent the node condition message from being too long and causing the Kubernetes node status to be too large
+    maxNodeConditionMessageLength: 1024
+    # Maximum length of the compacted message prefix (before Recommended Action) per health event.
+    # Controls how much of the ErrorCode and entity identifiers (GPU, PCI, etc.) are preserved
+    # when messages are compacted to fit within maxNodeConditionMessageLength.
+    compactedHealthEventMsgLen: 72
+    # Enable Kubernetes status updates
+    enabled: true
+    # Rate limiting for Kubernetes API calls
+    # QPS: Maximum queries per second to API server
+    qps: 5.0
+    # Burst: Maximum burst size above QPS
+    burst: 10
+
+  # Health event deduplication transformer
+  # Marks repeated events for configured high-volume checks as STORE_AND_ANALYSE.
+  dedup:
+    enabled: false
+    suppressionWindow: "3m"
+    cleanupInterval: "60s"
+    includeChecks:
+      - SysLogsXIDError
+      - SysLogsSXIDError
+      - NVHVXIDError
+
+  # Health event transformers pipeline
+  # Transformers process health events before storage and propagation
+  # They execute in the order specified in the pipeline
+  pipeline:
+    # Metadata augmentor - enriches events with node labels and provider info
+    - name: MetadataAugmentor
+      enabled: true
+      config: /etc/config/metadata.toml
+    
+    # Property overrides - uses CEL expressions to override event properties
+    - name: OverrideTransformer
+      enabled: false  # Disabled by default
+      config: /etc/config/overrides.toml
+  
+  # Transformer-specific configurations
+  transformers:
+    # Metadata augmentor configuration
+    # Adds node labels and provider information to health events
+    MetadataAugmentor:
+      # LRU cache size for node metadata
+      # Higher values use more memory but reduce API calls
+      cacheSize: 50
+      # Cache TTL in seconds (supports duration strings like "1h", "30m")
+      # How long to cache node metadata before refreshing
+      cacheTTLSeconds: 60
+      # Managed-label gate: when a node carries this label, its events are set
+      # to STORE_ONLY (stored for audit but no remediation or Kubernetes side
+      # effects). Format is "key=value". Leave empty to disable.
+      # Must match commons/pkg/managed.ManagedLabelKey and ManagedLabelValueFalse.
+      skipNodeLabel: "nvsentinel.dgxc.nvidia.com/managed=false"
+      # Node labels to include in health event metadata
+      # Only these labels will be copied from nodes to events
+      # This allows CEL rules to match on topology, instance type, etc.
+      allowedLabels:
+        - "topology.kubernetes.io/zone"
+        - "topology.kubernetes.io/region"
+        - "node.kubernetes.io/instance-type"
+        - "nvidia.com/cuda.driver-version.major"
+        - "nvidia.com/cuda.driver-version.minor"
+        - "nvidia.com/cuda.driver-version.revision"
+        - "nvidia.com/cuda.driver-version.full"
+        - "nvidia.com/cuda.runtime-version.major"
+        - "nvidia.com/cuda.runtime-version.minor"
+        - "nvidia.com/cuda.runtime-version.full"
+        - "topology.k8s.aws/capacity-block-id"
+        - "topology.k8s.aws/network-node-layer-1"
+        - "topology.k8s.aws/network-node-layer-2"
+        - "topology.k8s.aws/network-node-layer-3"
+        - "oci.oraclecloud.com/host.id"
+        - "oci.oraclecloud.com/host.network_block_id"
+        - "oci.oraclecloud.com/host.rack_id"
+        - "oci.oraclecloud.com/host.serial_number"
+        - "cloud.google.com/gce-topology-block"
+        - "cloud.google.com/gce-topology-host"
+        - "cloud.google.com/gce-topology-subblock"
+        # Topograph-applied topology labels (present when Topograph is deployed in the cluster;
+        # see https://github.com/NVIDIA/topograph/blob/main/docs/reference/node-labels.md)
+        - "accelerator.topograph.run/domain"
+        - "fabric.topograph.run/tier-0"
+        - "fabric.topograph.run/tier-1"
+        - "fabric.topograph.run/tier-2"
+
+    # Property overrides configuration
+    # Uses CEL expressions to modify health event properties
+    # Allows operators to suppress errors or change recommended actions
+    OverrideTransformer:
+      # List of override rules (evaluated in order, first match wins)
+      rules: []
+      # Example rule - suppress XID 109 errors:
+      # - name: "suppress-xid-109"
+      #   when: 'event.agent == "syslog-health-monitor" && "109" in event.errorCode'
+      #   override:
+      #     isFatal: false
+      #     recommendedAction: "NONE"
+      #
+      # Example rule - zone-specific override:
+      # - name: "zone-specific-override"
+      #   when: 'event.metadata["topology.kubernetes.io/zone"] == "us-west1-a" && event.componentClass == "GPU"'
+      #   override:
+      #     isFatal: false
+      #     recommendedAction: "CONTACT_SUPPORT"
+      #
+      # Example rule - send a fault to a custom action. Set both fields; the name must have an
+      # entry in fault-remediation's maintenance.actions:
+      # - name: "nvlink-to-hardware-repair"
+      #   when: 'event.checkName == "GpuNvlinkWatch" && event.isFatal == true'
+      #   override:
+      #     recommendedAction: "CUSTOM"
+      #     customRecommendedAction: "hardware-repair"
+
+  # The deployment platform connector (central Deployment, experimental). See
+  # docs/configuration/platform-connectors.md#deployment-platform-connector.
+  deployment:
+    enabled: false
+    replicas: 3
+    nodeSelector: {}
+    tolerations: []
+    resources:
+      requests:
+        cpu: "1"
+        memory: 2Gi
+      limits:
+        cpu: "2"
+        memory: 4Gi
+    auth:
+      tokenCacheSize: 500000
+      tokenReviewQps: 1000
+      tokenReviewBurst: 2000
+    datastore:
+      maxPoolSize: 10
+    conditionUpdateTimeout: "10s"
+    connections:
+      maxAge: "10m"
+      maxIdle: "5m"
+      readBufferBytes: 8192
+      writeBufferBytes: 8192
+    kubernetes:
+      qps: 1000
+      burst: 2000
+      nodeMetadataCacheSize: 200000
+      nodeMetadataCacheTtl: "10m"
+
+  # The node-local DaemonSet; turn off only once every publisher publishes to
+  # the deployment. See docs/configuration/platform-connectors.md.
+  daemonset:
+    enabled: true
+
+# Unix socket path for inter-process communication
+# Health monitors connect to platform-connectors via this socket
+# Must be accessible by both monitors and platform-connectors
+socketPath: "/var/run/nvsentinel.sock"
+
+################################################################################
+# LIFECYCLE-MANAGER MODULE CONFIGURATION
+#
+# Controls the independent validation and maintenance request controllers.
+################################################################################
+lifecycle-manager:
+  controllers:
+    # Runs configured validation tests before returning nodes to service.
+    validationRequest:
+      enabled: true
+    # Publishes opening and clearing health events for MaintenanceRequests.
+    # Disabled by default because this is an opt-in API.
+    maintenanceRequest:
+      enabled: false
+
+  # Where the MaintenanceRequest controller's health events go: socket or
+  # deployment. See docs/configuration/platform-connectors.md.
+  publishTo: socket
+
+  webhook:
+    # Certificate provider: "cert-manager", "openshift-service-ca" or "user-supplied"
+    # Use "user-supplied" to use a certificate that you create, without cert-manager
+    certProvider: cert-manager
+    # Used only when certProvider is "user-supplied"
+    userSuppliedCert:
+      # Secret in the release namespace with the keys tls.crt and tls.key
+      secretName: ""
+      # PEM certificate of the CA that signed tls.crt
+      caCert: ""
+
+################################################################################
+# FAULT-QUARANTINE MODULE CONFIGURATION
+#
+# Watches MongoDB for health events and applies quarantine actions to nodes.
+# Quarantine actions include: cordoning (preventing new pods) and tainting
+# (repelling pods without tolerations). Also adds labels and annotations
+# for tracking quarantine state.
+################################################################################
+fault-quarantine:
+  # Number of pod replicas (recommend 1 for consistency)
+  replicaCount: 1
+
+  # Log level - controls verbosity of logging
+  # Options: debug, info, warn, error
+  # debug: Very verbose, includes all details
+  # info: Normal operations and important events
+  # warn: Warning conditions
+  # error: Error conditions only
+  logLevel: info
+
+  # Optional Kubernetes API client rate-limit overrides.
+  # Omit these values to inherit global.qps and global.burst.
+  # qps: 5
+  # burst: 10
+
+  # Container image configuration
+  image:
+    repository: ghcr.io/nvidia/nvsentinel/fault-quarantine
+    pullPolicy: IfNotPresent
+    tag: ""
+
+  # Pod resource limits and requests
+  resources: 
+    limits:
+      cpu: "1"
+      memory: "1Gi"
+    requests:
+      cpu: "1"
+      memory: "1Gi"
+
+  # Scheduling configuration
+  # These override global values if set
+  nodeSelector: {}
+  affinity: {}
+  tolerations: []
+  podAnnotations: {}
+
+  # Label prefix for node labels and annotations
+  # Used to create labels like: <labelPrefix>cordon-by, <labelPrefix>cordon-reason
+  # These labels track when and why nodes were quarantined
+  # Also used for uncordon tracking
+  labelPrefix: "k8saas.nvidia.com/"
+
+  # Label (key=value) that selects the nodes the circuit breaker counts. Required.
+  managedNodeLabel: "nvidia.com/gpu.present=true"
+
+  # Deprecated: use managedNodeLabel. If you change managedNodeLabel from its default,
+  # managedNodeLabel is used and this key is ignored.
+  gpuNodeLabel: ""
+
+  # Circuit breaker prevents quarantining too many GPU nodes at once
+  # If the threshold is exceeded, new quarantines are blocked
+  # This prevents cascading failures from taking down the entire cluster
+  # State is persisted in a ConfigMap and survives restarts
+  circuitBreaker:
+    # Enable circuit breaker protection
+    enabled: true
+    # Maximum percentage of nvidia.com/gpu.present=true nodes that can be cordoned
+    # Example: 50 means if 50% or more GPU nodes are already cordoned,
+    # no new quarantines will be allowed
+    # Range: 1-100
+    # Set to 0 to bound by maxNodes alone.
+    percentage: 50
+    # Absolute ceiling on cordoned nodes within the window, independent of cluster size.
+    # 0 disables this bound. When both are set the lower one binds, so percentage: 5 with
+    # maxNodes: 10 means 5% but never more than 10 nodes. Prefer it when the blast radius
+    # you care about is a number of machines rather than a share of the fleet, since a
+    # percentage silently changes meaning as the fleet grows. At least one of percentage,
+    # maxNodes, maxCordonedNodes and maxCordonedPercentage must be positive.
+    maxNodes: 0
+    # Standing cap on how many nodes NVSentinel holds quarantined at once, counting only
+    # its own cordons. 0 disables it, and it is off by default.
+    #
+    # The two bounds above limit the rate of cordoning inside the window, not the total,
+    # so a rate that stays under the threshold still cordons a whole fleet given enough
+    # windows. This is the only bound that caps that.
+    maxCordonedNodes: 0
+    # Percentage form of maxCordonedNodes: trip when this share of the GPU fleet is held
+    # quarantined at once. 0 disables it. When both are set the lower one binds, exactly as
+    # percentage and maxNodes pair above. Prefer it when the blast radius you care about is
+    # a share of the fleet rather than a number of machines, since an absolute count
+    # silently changes meaning when the fleet is resized.
+    #
+    # Unset by default: 0 (off) with a database, and 10 in Kubernetes mode (global.datastore.provider "kubernetes").
+    # In Kubernetes mode, a limit that this percentage gives is at least 2 nodes. A value that you set, 0 included,
+    # applies in every mode.
+    # maxCordonedPercentage: 0
+    # Cooldown period after circuit breaker trips
+    # Circuit breaker waits this long before attempting to close again
+    # Even if node count drops below threshold during cooldown, it stays open
+    # Examples: "5m", "10m", "1h"
+    duration: "5m"
+
+  # Quarantine rules define when and how to quarantine nodes
+  # Each rule has:
+  # - Match conditions: When the rule should trigger
+  # - Actions: What to do when conditions match (cordon, taint, label)
+  # Rules are evaluated in order for each health event
+  #
+  # The node cache keeps only the label and annotation keys these expressions
+  # read, so how a Node rule is written decides how much memory it costs. Two
+  # rules that select the same nodes can prune differently.
+  # See docs/fault-quarantine.md#cached-node-fields before editing a Node rule.
+  ruleSets:
+    # Example rule 1: Quarantine nodes with fatal GPU errors
+    # Enable or disable this ruleset; disabled rulesets are skipped entirely
+    - enabled: true
+      version: "1"
+      name: "GPU fatal error ruleset"
+      
+      # Match conditions - all must be true
+      match:
+        # Use 'all' for AND logic (all conditions must match)
+        # Use 'any' for OR logic (at least one condition must match)
+        all:
+          # Check health event properties
+          - kind: "HealthEvent"
+            # CEL expression with access to 'event' object
+            # Available fields: agent, componentClass, isFatal, nodeName, severity, etc.
+            expression: "event.agent == 'gpu-health-monitor' && event.componentClass == 'GPU' && event.isFatal == true"
+          
+          # Check node properties
+          - kind: "Node"
+            # CEL expression with access to 'node' object
+            # Available fields: node.metadata.labels, node.metadata.annotations, node.spec, etc.
+            # This checks if node is explicitly excluded from management
+            expression: |
+              !('k8saas.nvidia.com/ManagedByNVSentinel' in node.metadata.labels && node.metadata.labels['k8saas.nvidia.com/ManagedByNVSentinel'] == "false")
+      
+      # Actions to take when rule matches
+      # Cordon action - mark node as unschedulable
+      cordon:
+        # When true, sets node.spec.unschedulable=true
+        # Prevents new pods from being scheduled on the node
+        # Existing pods continue running
+        shouldCordon: true
+      
+      # Optional: Taint action - repel pods without matching tolerations
+      # Uncomment to enable tainting
+      # taint:
+      #   # Taint key identifier
+      #   key: "nvidia.com/gpu-error"
+      #   # Taint value (additional context)
+      #   value: "fatal"
+      #   # Effect determines pod behavior:
+      #   # NoSchedule: New pods without toleration won't schedule
+      #   # PreferNoSchedule: Scheduler tries to avoid (soft version)
+      #   # NoExecute: Existing pods without toleration are evicted
+      #   effect: "NoSchedule"
+
+    # Example rule 2: Quarantine nodes with CSP maintenance events
+    - enabled: true
+      version: "1"
+      name: "CSP health monitor fatal error ruleset"
+      match:
+        all:
+          - kind: "HealthEvent"
+            expression: "event.agent == 'csp-health-monitor' && event.checkName == 'CSPMaintenance' && event.isFatal == true"
+          - kind: "Node"
+            expression: |
+              !('k8saas.nvidia.com/ManagedByNVSentinel' in node.metadata.labels && node.metadata.labels['k8saas.nvidia.com/ManagedByNVSentinel'] == "false")
+      cordon:
+        shouldCordon: true
+
+    # Example rule 3: Quarantine nodes with syslog errors
+    - enabled: true
+      version: "1"
+      name: "Syslog fatal error ruleset"
+      match:
+        all:
+          - kind: "HealthEvent"
+            expression: "event.agent == 'syslog-health-monitor' && (event.componentClass == 'GPU' || event.componentClass == 'NIC') && event.isFatal == true"
+          - kind: "Node"
+            expression: |
+              !('k8saas.nvidia.com/ManagedByNVSentinel' in node.metadata.labels && node.metadata.labels['k8saas.nvidia.com/ManagedByNVSentinel'] == "false")
+      cordon:
+        shouldCordon: true
+
+    # Example rule 4: Quarantine nodes with NIC health monitor fatal errors
+    - enabled: true
+      version: "1"
+      name: "NIC health monitor fatal error ruleset"
+      match:
+        all:
+          - kind: "HealthEvent"
+            expression: "event.agent == 'nic-health-monitor' && event.isFatal == true"
+          - kind: "Node"
+            expression: |
+              !('k8saas.nvidia.com/ManagedByNVSentinel' in node.metadata.labels && node.metadata.labels['k8saas.nvidia.com/ManagedByNVSentinel'] == "false")
+      cordon:
+        shouldCordon: true
+
+    # Example rule 5: Quarantine nodes that fail preflight checks
+    # Preflight checks (dcgm-diag, nccl-loopback, nccl-allreduce) emit HealthEvents
+    # under agent names prefixed with "preflight-". Non-hardware failures such as
+    # gang-coordination timeouts and NCCL config errors are reported with
+    # isFatal=false, so gating on isFatal avoids cordoning on those.
+    - enabled: true
+      version: "1"
+      name: "Preflight check fatal error ruleset"
+      match:
+        all:
+          - kind: "HealthEvent"
+            expression: "event.agent.startsWith('preflight-') && event.isFatal == true"
+          - kind: "Node"
+            expression: |
+              !('k8saas.nvidia.com/ManagedByNVSentinel' in node.metadata.labels && node.metadata.labels['k8saas.nvidia.com/ManagedByNVSentinel'] == "false")
+      cordon:
+        shouldCordon: true
+
+    # Example rule 6: Taint nodes that failed an NVCRE certification
+    # NVCRE does not run on cordoned nodes (it reports them as
+    # HardwareFailureDetected and skips them), so a cordoned node could never be
+    # re-certified. Taint instead: ordinary workloads stay off the node while
+    # certification pods tolerate the taint and can rerun.
+    - enabled: true
+      version: "1"
+      name: "NVCRE certification monitor failure ruleset"
+      match:
+        all:
+          - kind: "HealthEvent"
+            expression: "event.agent == 'nvcre-certification-monitor' && event.checkName == 'NVCRECertFailed' && event.isFatal == true"
+          - kind: "Node"
+            expression: |
+              !('k8saas.nvidia.com/ManagedByNVSentinel' in node.metadata.labels && node.metadata.labels['k8saas.nvidia.com/ManagedByNVSentinel'] == "false")
+      cordon:
+        shouldCordon: false
+      taint:
+        key: "nvsentinel.dgxc.nvidia.com/nvcre-cert-failed"
+        value: "true"
+        effect: "NoSchedule"
+
+    # Example rule 7: Quarantine nodes with fatal health events analyzer errors
+    - enabled: true
+      version: "1"
+      name: "Health events analyzer fatal error ruleset"
+      match:
+        all:
+          - kind: "HealthEvent"
+            expression: "event.agent == 'health-events-analyzer' && event.isFatal == true"
+          - kind: "Node"
+            expression: |
+              !('k8saas.nvidia.com/ManagedByNVSentinel' in node.metadata.labels && node.metadata.labels['k8saas.nvidia.com/ManagedByNVSentinel'] == "false") &&
+              !('nvsentinel.dgxc.nvidia.com/managed' in node.metadata.labels && node.metadata.labels['nvsentinel.dgxc.nvidia.com/managed'] == "false")
+      cordon:
+        shouldCordon: true
+
+    # Example rule 8: Quarantine nodes with fatal NVHV health monitor events.
+    - enabled: true
+      version: "1"
+      name: "NVHV health monitor fatal error ruleset"
+      match:
+        all:
+          - kind: "HealthEvent"
+            expression: "event.agent == 'nvhv-health-monitor' && event.isFatal == true"
+          - kind: "Node"
+            expression: |
+              !('k8saas.nvidia.com/ManagedByNVSentinel' in node.metadata.labels && node.metadata.labels['k8saas.nvidia.com/ManagedByNVSentinel'] == "false") &&
+              !('nvsentinel.dgxc.nvidia.com/managed' in node.metadata.labels && node.metadata.labels['nvsentinel.dgxc.nvidia.com/managed'] == "false")
+      cordon:
+        shouldCordon: true
+
+################################################################################
+# NODE-DRAINER MODULE CONFIGURATION
+#
+# Evicts workloads from quarantined nodes to prepare for maintenance.
+# Supports different eviction strategies per namespace:
+# - Immediate: Evict right away
+# - AllowCompletion: Wait for graceful termination
+# - DeleteAfterTimeout: Wait for timeout, then force delete
+################################################################################
+node-drainer:
+  # Number of pod replicas (recommend 1 for consistency)
+  replicaCount: 1
+
+  # Log level for debugging and monitoring
+  logLevel: info
+
+  # Optional Kubernetes API client rate-limit overrides.
+  # Omit these values to inherit global.qps and global.burst.
+  # qps: 5
+  # burst: 10
+
+  # Container image configuration
+  image:
+    repository: ghcr.io/nvidia/nvsentinel/node-drainer
+    pullPolicy: IfNotPresent
+    tag: ""
+
+  # Pod resource limits and requests
+  resources:
+    limits:
+      cpu: "200m"
+      memory: "300Mi"
+    requests:
+      cpu: "200m"
+      memory: "300Mi"
+
+  podAnnotations: {}
+
+  # Eviction timeout in seconds
+  # Maximum time to wait for a pod to terminate gracefully
+  # After this timeout, pod may be force deleted (depends on eviction mode)
+  # Must be a positive integer
+  evictionTimeoutInSeconds: "60"
+
+  # Base duration for exponential backoff on drain requeues (e.g., 10s, 2s).
+  # Controls the delay before the first retry when a node cannot be drained immediately.
+  # Subsequent retries double up to a 2-minute ceiling.
+  # Set according to workload termination times (~1s for zero-grace pods, >= 30s for 30s grace).
+  # Default: 10s
+  requeueBackoffBase: 10s
+
+  # System namespaces regex pattern
+  # Pods in these namespaces are skipped during drain
+  # This protects critical infrastructure pods from eviction
+  # The pattern matches namespace names
+  systemNamespaces: "^(nvsentinel|kube-system|gpu-operator|gmp-system|network-operator|skyhook)$"
+
+  # Delete timeout in minutes for DeleteAfterTimeout mode
+  # Calculated from health event creation time
+  # When timeout is reached, remaining pods are force deleted
+  # Used to prevent drains from waiting indefinitely
+  # Default: 60 minutes
+  deleteAfterTimeoutMinutes: 60
+
+  # NotReady timeout in minutes
+  # Time after which a pod in NotReady state is considered stuck
+  # Stuck pods are candidates for force deletion
+  # Helps identify and handle unhealthy pods that won't complete gracefully
+  # Default: 5 minutes
+  notReadyTimeoutMinutes: 5
+
+  # Restrict full drains to the pods that use a device listed in
+  # global.partialRemediationEntityTypes (NVIDIA GPUs by default).
+  # A pod is eligible if it has the dgxc.nvidia.com/devices annotation from the
+  # pod device mapper, or requests one of the devices through a container limit
+  # or a DRA ResourceClaim. Other pods stay on the node.
+  drainOnlyConfiguredDevicePods: false
+
+  # Deprecated: use drainOnlyConfiguredDevicePods. The chart turns the option on when either
+  # value is true.
+  drainGPUPods: false
+
+  # Pod-label and owner-kind eviction strategies, evaluated in order; the first matching policy wins.
+  # Set userNamespaces: [] before adding policies; both lists cannot be non-empty.
+  # Unmatched pods are outside the drain scope. Cannot be combined with customDrain.
+  # See docs/configuration/node-drainer.md#pod-drain-policies for examples.
+  podDrainPolicies: []
+
+  # Namespace-specific eviction strategies (alternative to podDrainPolicies)
+  # Define how pods in different namespaces should be evicted
+  # Multiple rules can be defined with namespace patterns
+  userNamespaces:
+    # Match all user namespaces (not matched by systemNamespaces)
+    - name: "*"
+      # Eviction mode options:
+      # "Immediate": Evict pod immediately, don't wait for graceful termination
+      #              Use for: Stateless apps, batch jobs
+      # "AllowCompletion": Wait for pod to complete gracefully
+      #                   Respects pod's terminationGracePeriodSeconds
+      #                   Use for: Long-running jobs, stateful apps
+      # "DeleteAfterTimeout": Wait for deleteAfterTimeoutMinutes
+      #                       Then force delete if still running
+      #                       Use for: Jobs that should complete but might hang
+      mode: "AllowCompletion"
+    
+    # Example: Immediate eviction for a specific namespace
+    # - name: "batch-jobs"
+    #   mode: "Immediate"
+    
+    # Example: Delete after timeout for another namespace
+    # - name: "training-jobs"
+    #   mode: "DeleteAfterTimeout"
+
+  # If enabled, the node-drainer will only drain pods which are leveraging the GPU_UUID impacted entity in
+  # COMPONENT_RESET HealthEvents. If disabled, the node-drainer will drain all eligible pods
+  # on the impacted node for the configured namespaces regardless of the remediation action.
+  # HealthEvents with the COMPONENT_RESET remediation action must include an impacted entity for the
+  # unhealthy GPU_UUID or else the drain will fail. IMPORTANT: If this setting is enabled, the COMPONENT_RESET
+  # action in fault-remediation must map to a custom resource which takes action only against the GPU_UUID.
+  # If partial drain was enabled in node-drainer but fault-remediation mapped COMPONENT_RESET to a reboot
+  # action, pods which weren't drained would be restarted as part of the reboot.
+  partialDrainEnabled: false
+
+################################################################################
+# FAULT-REMEDIATION MODULE CONFIGURATION
+#
+# Creates maintenance CRDs (Custom Resource Definitions) to trigger node recovery.
+# The janitor module watches these CRDs and performs actual cloud provider API
+# calls to reboot or terminate nodes.
+################################################################################
+fault-remediation:
+  # Number of pod replicas (recommend 1 for consistency)
+  replicaCount: 1
+
+  # Log level for debugging and monitoring
+  logLevel: info
+
+  # Container image configuration
+  image:
+    repository: ghcr.io/nvidia/nvsentinel/fault-remediation
+    pullPolicy: IfNotPresent
+    tag: ""
+
+  # Pod resource limits and requests
+  resources: 
+    limits:
+      cpu: "200m"
+      memory: "300Mi"
+    requests:
+      cpu: "200m"
+      memory: "300Mi"
+
+  # Scheduling configuration
+  nodeSelector: {}
+  affinity: {}
+  # Tolerations of the fault-remediation Deployment. global.systemNodeTolerations
+  # takes precedence when it is not empty. Empty, the pod tolerates no taint and gets the
+  # API server's default 300 s not-ready/unreachable tolerations. The log-collector
+  # Job has its own value, logCollector.tolerations.
+  tolerations: []
+  podAnnotations: {}
+
+  # Multi-template remediation configuration
+  # Allows different remediation actions to use different CRDs and operators
+  maintenance:
+    # Per-action remediation definitions
+    # Key is the RecommendedAction string (e.g., "COMPONENT_RESET", "RESTART_BM")
+    actions:
+      COMPONENT_RESET:
+        apiGroup: "janitor.dgxc.nvidia.com"
+        version: "v1alpha1"
+        kind: "RebootNode"
+        scope: "Cluster"
+        completeConditionType: "NodeReady"
+        templateFileName: "nvidia-reboot.yaml"
+        equivalenceGroup: "restart"
+
+      # RESTART_VM is used as a fallback when GPU UUID is not available from metadata-collector.
+      RESTART_VM:
+        apiGroup: "janitor.dgxc.nvidia.com"
+        version: "v1alpha1"
+        kind: "RebootNode"
+        scope: "Cluster"
+        completeConditionType: "NodeReady"
+        templateFileName: "nvidia-reboot.yaml"
+        equivalenceGroup: "restart"
+
+      # RESTART_BM is used for bare-metal node restarts.
+      RESTART_BM:
+        apiGroup: "janitor.dgxc.nvidia.com"
+        version: "v1alpha1"
+        kind: "RebootNode"
+        scope: "Cluster"
+        completeConditionType: "NodeReady"
+        templateFileName: "nvidia-reboot.yaml"
+        equivalenceGroup: "restart"
+
+      # REPLACE_VM is used when the VM needs to be terminated and replaced.
+      REPLACE_VM:
+        apiGroup: "janitor.dgxc.nvidia.com"
+        version: "v1alpha1"
+        kind: "TerminateNode"
+        scope: "Cluster"
+        completeConditionType: "NodeTerminated"
+        templateFileName: "terminate-node.yaml"
+        equivalenceGroup: "terminate"
+
+      # NOTE: Resource names for RBAC are generated by appending 's' to lowercase kind.
+      # This works for regular nouns but may fail for irregular plurals:
+      #   RebootNode → rebootnodes (✓ correct)
+      #   Policy → policys (✗ should be policies)
+      # Use CRD kinds that follow regular pluralization rules.
+
+    # Template content for each remediation action
+    # Key matches the templateFileName name from actions above
+    templates:
+      "nvidia-reboot.yaml": |
+        apiVersion: janitor.dgxc.nvidia.com/v1alpha1
+        kind: RebootNode
+        metadata:
+          name: maintenance-{{ .HealthEvent.NodeName }}-{{ .HealthEventID }}
+          labels:
+            app.kubernetes.io/managed-by: nvsentinel
+          annotations:
+            nvsentinel.nvidia.com/ttl: "336h"
+        spec:
+          nodeName: {{ .HealthEvent.NodeName }}
+          force: false
+      "terminate-node.yaml": |
+        apiVersion: janitor.dgxc.nvidia.com/v1alpha1
+        kind: TerminateNode
+        metadata:
+          name: maintenance-{{ .HealthEvent.NodeName }}-{{ .HealthEventID }}
+          labels:
+            app.kubernetes.io/managed-by: nvsentinel
+          annotations:
+            nvsentinel.nvidia.com/ttl: "336h"
+        spec:
+          nodeName: {{ .HealthEvent.NodeName }}
+          force: false
+      # Additional template examples:
+      # "namespaced-restart.yaml": |
+      #   apiVersion: remediation.example.com/v1alpha1
+      #   kind: RestartNode
+      #   metadata:
+      #     name: maintenance-{{ .NodeName }}-{{ .HealthEventID }}
+      #     namespace: remediation
+      #     labels:
+      #       app.kubernetes.io/managed-by: nvsentinel
+      #   spec:
+      #     nodeName: {{ .NodeName }}
+      #     ttlSecondsAfterFinished: 60
+
+  # Stop rule sets
+  # A health event that matches a stop rule set gets no maintenance CR. The node stays
+  # cordoned, and its state label becomes remediation-stopped. The stop is recorded on the
+  # health event and does not count against maxRemediationAttempts.
+  # Rules are CEL expressions. kind Node reads the Node as node. kind HealthEvent reads the
+  # health event as event. Test for a label key before you read it.
+  # Only remediation.stop: true is accepted. The highest priority wins.
+  # Add ruleSets in a separate Helm upgrade after upgrading fault-remediation.
+  # See docs/configuration/fault-remediation.md.
+  ruleSets: []
+  #  - name: hold-for-investigation
+  #    priority: 100
+  #    match:
+  #      all:
+  #        - kind: Node
+  #          expression: >-
+  #            "example.com/hold" in node.metadata.labels &&
+  #            node.metadata.labels["example.com/hold"] == "investigate"
+  #    remediation:
+  #      stop: true
+  #  - name: no-reboot-for-xid-79
+  #    match:
+  #      any:
+  #        - kind: HealthEvent
+  #          expression: "event.errorCode != null && '79' in event.errorCode"
+  #    remediation:
+  #      stop: true
+
+  # Retry configuration for node annotation updates
+  # After creating maintenance resource, module updates node annotations
+  # These settings control retry behavior on failures (conflicts, network issues)
+  updateRetry:
+    # Maximum retry attempts
+    # After this many failures, the update is abandoned
+    maxRetries: 5
+    
+    # Delay between retries in seconds
+    # Uses exponential backoff (delay increases each retry)
+    # First retry: retryDelaySeconds
+    # Second retry: retryDelaySeconds * 2
+    # Third retry: retryDelaySeconds * 4, etc.
+    retryDelaySeconds: 10
+
+  # Log collector configuration
+  # When enabled, creates Kubernetes Jobs to collect diagnostic logs
+  # from failing nodes before they are rebooted or terminated
+  logCollector:
+    # Enable log collection feature
+    # When true, a log collector job is created for each node failure
+    # Logs are uploaded to the configured upload URL
+    enabled: false
+    
+    # Container image for log collector
+    image:
+      repository: ghcr.io/nvidia/nvsentinel/log-collector
+      pullPolicy: IfNotPresent
+    
+    # Tolerations of the log-collector Job. The Job runs on the faulty node,
+    # which can carry any taint, so it tolerates every taint by default.
+    tolerations:
+      - operator: "Exists"
+
+    # HTTP endpoint where logs will be uploaded
+    # Should be the incluster-file-server or external storage
+    # Logs are uploaded as tar.gz files
+    uploadURL: "http://nvsentinel-incluster-file-server.nvsentinel.svc.cluster.local/upload"
+    
+    # Namespaces where GPU operator components run
+    # Log collector will gather logs from these namespaces
+    # Can be multiple namespaces separated by commas
+    gpuOperatorNamespaces: "gpu-operator"
+    
+    # Enable GPU Operator must-gather collection (disabled by default)
+    # WARNING: must-gather collects logs from ALL nodes in the cluster, which can be very
+    # time-consuming for large clusters
+    # If enabling this, you MUST increase the timeout accordingly.
+    # Recommended timeout: ~2-3 minutes per node 
+    enableGpuOperatorMustGather: false
+    
+    # Timeout for log collection job (default: 10m)
+    # If enableGpuOperatorMustGather is true, increase to: ~2-3 min per node in cluster
+    timeout: "10m"
+    
+    # Enable GCP-specific SOS report collection
+    # Requires running on GCP and appropriate permissions
+    enableGcpSosCollection: false
+    
+    # Enable AWS-specific SOS report collection  
+    # Requires running on AWS and appropriate permissions
+    enableAwsSosCollection: false
+
+################################################################################
+# HEALTH-EVENTS-ANALYZER CONFIGURATION
+#
+# Evaluates rule-based aggregation pipelines against health events from the
+# datastore and publishes derived fatal health events for automated remediation.
+# Events are partitioned across concurrent workers by node name.
+################################################################################
+health-events-analyzer:
+  # Number of concurrent workers for event processing partitioned by node (default: 1)
+  # Scale this parameter based on the event ingestion rate in the datastore.
+  # Because each rule evaluation performs datastore aggregation queries (~17.5ms),
+  # each worker handles ~57 events/s. Increasing workers scales throughput linearly:
+  #   - 1 worker:   ~57 events/s  (default, clusters up to ~500 nodes)
+  #   - 4 workers:  ~220 events/s (clusters up to ~2,000 nodes)
+  #   - 8 workers:  ~440 events/s (clusters up to ~4,000 nodes)
+  #   - 16 workers: ~860 events/s (clusters up to ~8,000 nodes)
+  #   - 32 workers: ~1,680 events/s (clusters up to ~15,000 nodes)
+  workers: 1
+
+  # Maximum number of uncheckpointed in-flight events before backpressure is applied (default: 1000)
+  # When uncheckpointed events in memory reach this limit, ingestion from the watcher pauses.
+  # Increase proportionally when running with 16+ workers (e.g. 2000-4000) to avoid false stalls.
+  maxInFlight: 1000
+
+  # Maximum number of rule queries that run at the same time for one event (default: 1)
+  # The analyzer runs one query for each enabled rule. At 1 they run one at a time.
+  # A higher value shortens event handling, and it also speeds up a burst of events
+  # from one node, which more workers cannot do because events for one node stay in order.
+  ruleConcurrency: 1
+
+  # Registers rule_matched_entity_total{rule_name, node_name, entity_type, entity_value}.
+  # Off by default: entity labels add a series per GPU/GPC/TPC/SM on each node.
+  # rule_matched_total already reports that a rule fired without this.
+  # GPU UUID is never used as entity_value; PCI or GPU index is exported instead.
+  ruleMatchedEntityMetricEnabled: false
+
+  # Processing strategy for health events (default: EXECUTE_REMEDIATION)
+  # Valid values: EXECUTE_REMEDIATION, STORE_ONLY
+  processingStrategy: EXECUTE_REMEDIATION
+
+  # Where health events go: socket or deployment. See docs/configuration/platform-connectors.md.
+  publishTo: socket
+
+################################################################################
+# KUBERNETES-OBJECT-MONITOR CONFIGURATION
+#
+# Watches configured Kubernetes resources and generates health events when
+# policy predicates identify unhealthy objects.
+################################################################################
+kubernetes-object-monitor:
+  # Maximum time to wait for informer caches to synchronize on startup.
+  # Large clusters may require a longer timeout while caches are populated.
+  cacheSyncTimeout: 10m
+
+  # Where health events go: socket or deployment. See docs/configuration/platform-connectors.md.
+  publishTo: socket
+
+  # Policies are defined in charts/kubernetes-object-monitor/values.yaml and
+  # values-npd-remediation.yaml. Setting this list replaces the defaults. Each
+  # policy may set recoveryPredicate: when its predicate stops matching, the
+  # resource is reported healthy only once this CEL expression is also true;
+  # until then the match is kept. See docs/configuration/kubernetes-object-monitor.md.
+  # policies:
+  #   - name: NPDXfsShutdown
+  #     ...
+  #     predicate:
+  #       expression: |
+  #         resource.status.conditions.exists(c,
+  #           c.type == "XfsShutdown" && c.status != "False")
+  #     recoveryPredicate:
+  #       expression: |
+  #         "recovery.nvsentinel.nvidia.com/npd-xfs-shutdown" in resource.metadata.annotations &&
+  #         resource.status.conditions.exists(c,
+  #           c.type == "XfsShutdown" && c.status == "False" &&
+  #           timestamp(string(resource.metadata.annotations["recovery.nvsentinel.nvidia.com/npd-xfs-shutdown"])) ==
+  #             timestamp(c.lastTransitionTime))
+
+################################################################################
+# NVCRE-CERTIFICATION-MONITOR CONFIGURATION
+#
+# Watches NVIDIA Cluster Readiness Engine (NVCRE) Certification CRs and
+# publishes one health event per (node, variant, reason) failure. Requires the
+# cluster-readiness-engine operator and its Certification CRD to be installed.
+################################################################################
+nvcre-certification-monitor:
+  # How often a full reconciliation of all Certification CRs runs.
+  resyncInterval: 15m
+
+  # CEL policies evaluated against every (category, failedNode) entry of a
+  # failed Certification; a true result publishes an unhealthy event.
+  policies:
+    - name: certification-failures
+      match: "(failedNode.reason == 'ThresholdViolation') || (failedNode.reason == 'WorkloadFailed')"
+
+  # Where health events go: socket or deployment. See docs/configuration/platform-connectors.md.
+  publishTo: socket
+
+################################################################################
+# NVHV-HEALTH-MONITOR CONFIGURATION
+#
+# Runs NVHV (`health-validation serve`, loopback only) as a sidecar on each GPU
+# node, polls its verdict and publishes each fault as a health event. Enabled
+# with global.nvhvHealthMonitor.enabled. The DCGM hostengine address comes from
+# global.dcgm.
+################################################################################
+nvhv-health-monitor:
+  # Monitor image
+  image:
+    repository: ghcr.io/nvidia/nvsentinel/nvhv-health-monitor
+    pullPolicy: IfNotPresent
+    tag: ""
+
+  nvhv:
+    # Build the required NVHV image with these tools and libraries:
+    # - journalctl (systemd 236 or later), to read Xid and link-flap events from
+    #   the host journal
+    # - the DCGM 4 client library (libdcgm.so.4), needed when dcgm.enabled is
+    #   true. NVHV loads libdcgm.so.4 dynamically, so package it from the same
+    #   DCGM release as the cluster's nv-hostengine where practical
+    # - curl for the default DCGM liveness probe.
+    image:
+      repository: ""
+      tag: ""
+      pullPolicy: IfNotPresent
+    command: ["/health-validation"]
+    # Loopback port of NVHV's verdict API. When dcgm.enabled is true with
+    # global.dcgm.mode external-hostengine, the pod uses host networking, so
+    # this port must be free on the node.
+    port: 8080
+    # Root without capabilities: the host journal files are owned by root
+    securityContext:
+      runAsUser: 0
+      allowPrivilegeEscalation: false
+      seccompProfile:
+        type: RuntimeDefault
+      capabilities:
+        drop: ["ALL"]
+    # Host directories that hold the journal, mounted read-only at the same path
+    # (type Directory, never created). /etc/machine-id is mounted too.
+    journalHostPaths:
+      - /var/log
+      - /run/log
+    # {} enables the loopback /healthz probe on nvhv.port only with DCGM.
+    # Set {enabled: false} to disable it or supply a complete Kubernetes probe.
+    livenessProbe: {}
+    resources:
+      limits:
+        cpu: "1"
+        memory: 1Gi
+      requests:
+        cpu: 100m
+        memory: 256Mi
+
+  # DCGM passive health-watch checks (dcgm_health_*), opt-in.
+  dcgm:
+    # Mounts the parent of global.metadataPath read-only for the chassis serial.
+    # The file path must be absolute and inside a subdirectory of /.
+    enabled: false
+    # Applies to faults and recoveries. Empty inherits processingStrategy (default STORE_ONLY).
+    processingStrategy: ""
+    suppressedErrorCodes:
+      - DCGM_FR_CLOCK_THROTTLE_POWER
+      - DCGM_FR_CLOCKS_EVENT_POWER
+      - DCGM_FR_CLOCK_THROTTLE_THERMAL
+      - DCGM_FR_CLOCKS_EVENT_THERMAL
+      - DCGM_FR_NVLINK_EFFECTIVE_BER_THRESHOLD
+      - DCGM_FR_NVLINK_SYMBOL_BER_THRESHOLD
+    # Optional map overriding NVHV actions per code and severity (dedicated
+    # per-code dcgm_health_* checks only). Catch-all (dcgm_health_unknown_*)
+    # WARN and FAIL incidents always emit numeric codes as non-fatal NONE and
+    # cannot be overridden or suppressed.
+    # "DCGM_FR_<NAME>" (targets FAIL), "DCGM_FR_<NAME>:FAIL", or "DCGM_FR_<NAME>:WARN".
+    actionOverrides: {}
+
+  # How often the monitor asks NVHV for a verdict
+  pollInterval: 15s
+
+  # Timeout of one NVHV Evaluate gRPC call; keep above NVHV's 120s request timeout
+  requestTimeout: 160s
+
+  # How long NVHV may stay unreachable before NVHVUnreachable is sent
+  unreachableThreshold: 5m
+
+  # How long DCGM connectivity, GPU health collection, or a non-DCGM kind
+  # of check may keep failing while NVHV answers before
+  # NVHVDcgmConnectivityFailure, NVHVGpuDcgmCollectionFailure, or
+  # NVHV<KIND>CollectionFailure is sent
+  collectionFailureThreshold: 5m
+
+  # How NVSentinel handles this monitor's events. Xid events use
+  # xid.processingStrategy and DCGM events use dcgm.processingStrategy instead
+  # when set.
+  # - STORE_ONLY (default): only records them.
+  # - EXECUTE_REMEDIATION: acts on them, for example cordons the node.
+  processingStrategy: STORE_ONLY
+
+  xid:
+    # Sends the Xid errors that NVHV finds as NVHVXIDError events. A GPU reset, a
+    # reboot, or Xid 154 going back to None clears the fault.
+    # When on, the monitor runs as root to read the host journal. It also reads
+    # the GPU metadata file (global.metadataPath).
+    # Needs the metadata collector and an NVHV version with Xid support.
+    enabled: false
+    # What NVSentinel does with Xid events. "" (default) uses processingStrategy.
+    # Changing it to STORE_ONLY does not clear faults that are already raised.
+    processingStrategy: ""
+
+  # Where health events go: socket or deployment. See docs/configuration/platform-connectors.md.
+  publishTo: socket
+
+  # Host directory where the monitor saves its progress (the Xid window position
+  # and raised outages; for DCGM, only active EXECUTE_REMEDIATION outage scopes),
+  # so a restart continues from there.
+  stateHostPath: /var/lib/nvsentinel/nvhv-health-monitor
+
+  logLevel: info
+
+  resources:
+    limits:
+      cpu: 500m
+      memory: 512Mi
+    requests:
+      cpu: 50m
+      memory: 128Mi
+
+  # NVIDIA runtime class for NVML. Ignored when global.gpuDraEnabled is true:
+  # NVHV then holds a DRA admin-access claim on the node's GPUs.
+  runtimeClassName: nvidia
+
+  podAnnotations: {}
+  nodeSelector: {}
+  # {} uses the default: a required rule on nvidia.com/gpu.deploy.client, so the
+  # pod leaves the node while the GPU Operator pauses GPU clients
+  affinity: {}
+  tolerations: []
+  priorityClassName: ""
+
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 5%
+
+################################################################################
+# GPU-HEALTH-MONITOR CONFIGURATION
+#
+# Monitors GPU hardware health using NVIDIA DCGM (Data Center GPU Manager).
+# Detects: XID errors, thermal throttling, ECC errors, memory errors, NVLink
+# failures, and other GPU hardware faults.
+#
+# Requires: NVIDIA GPU Operator with DCGM deployed in the cluster
+################################################################################
+gpu-health-monitor:
+  # Container image configuration
+  image:
+    repository: ghcr.io/nvidia/nvsentinel/gpu-health-monitor
+    pullPolicy: IfNotPresent
+    tag: ""
+
+  # DCGM integration configuration
+  # DCGM must be running in the cluster (typically via GPU Operator)
+  dcgm:
+    # Enable DCGM Kubernetes service discovery
+    # When true, monitor connects to DCGM via Kubernetes service
+    # When false, must use host networking to connect to local DCGM
+    dcgmK8sServiceEnabled: true
+    
+    # DCGM service endpoint
+    service:
+      # Service endpoint in format: servicename.namespace.svc. Comma-separated hosts are
+      # tried in order; only one exists per cluster (nvidia-dcgm-dra in GPU Operator
+      # GPUCluster/DRA mode, nvidia-dcgm otherwise).
+      endpoint: "nvidia-dcgm-dra.gpu-operator.svc,nvidia-dcgm.gpu-operator.svc"
+      
+      # DCGM service port
+      # Default DCGM port is 5555
+      port: 5555
+
+    # DCGM poll interval (also drives /healthz staleness and the default
+    # probe deadline via pollIntervalSeconds * 3).
+    pollIntervalSeconds: 15
+
+    # Seconds a single DCGM probe may run before the watchdog reports
+    # GpuDcgmUnresponsive (RESTART_BM) in embedded mode. A hung probe never
+    # errors and never times out; without this the poll loop blocks and the hang
+    # is never published. When null/omitted, defaults to pollIntervalSeconds * 3.
+    # Set to 0 to disable (0 is not treated as unset).
+    probeDeadlineSeconds: null
+
+    # Dry-run for the embedded-mode GpuDcgmUnresponsive event. While true the
+    # check is persisted/exported but kept out of remediation. Remote modes emit
+    # GpuDcgmConnectivityFailure with CONTACT_SUPPORT regardless of this setting.
+    # Set to false only after validating embedded-mode detections on your fleet.
+    probeStoreOnly: true
+
+    # Dry-run for NVSwitch health events. While true every event whose entity is
+    # an NVSwitch is persisted/exported but kept out of remediation, whichever
+    # DCGM watch reported it. Set to false to give NVSwitch events the same
+    # processing strategy as GPU events from the same check.
+    nvswitchStoreOnly: true
+
+  # DCGM connection lifecycle configuration
+  dcgmConnectivity:
+    # Optional startup gate for remote DCGM modes. The init container waits
+    # indefinitely until a functional DCGM API request succeeds. It is disabled
+    # by default for backward compatibility and cannot be used in embedded-mode.
+    startupGate:
+      # Enables the startup gate. This value must be a YAML boolean.
+      enabled: false
+      # Seconds to wait between failed readiness attempts.
+      retryIntervalSeconds: 5
+      # Maximum seconds allowed for one DCGM connection and discovery attempt.
+      # A timed-out attempt is terminated before the next retry begins.
+      connectTimeoutSeconds: 10
+    # Debounce runtime connectivity transitions after the monitor has started.
+    # Defaults preserve the existing fail-once, recover-once behavior.
+    runtimeDebounce:
+      # Example: failureThreshold: 4 and successThreshold: 2 publishes failure
+      # after four failed cycles and recovery after two successful cycles.
+      # Consecutive failed cycles required to publish an unhealthy event.
+      failureThreshold: 1
+      # Consecutive successful cycles required to clear a published failure.
+      successThreshold: 1
+
+
+
+  # Use host networking for GPU health monitor pods
+  # Required when:
+  # - DCGM is running as hostProcess (not as service)
+  # - Need direct access to host-level GPU metrics
+  # - dcgmK8sServiceEnabled is false
+  # Most deployments should use service-based access (false)
+  useHostNetworking: false
+
+  # DCGM health check incident suppression
+  # Drops incidents matching specific error codes before they generate a health
+  # event, so they are never persisted or acted on. Useful for high-frequency,
+  # non-actionable flaps (e.g. normal power-cap boost-clock behavior).
+  dcgmHealthCheck:
+    # Enable passive DCGM health watches (PCIe, NVLink, Memory, InfoROM, Thermal,
+    # Power, Driver, NVSwitch, IMEX). True by default; must be a YAML boolean.
+    # Set to false to disable all passive DCGM health watches (for example while
+    # running nvhv-health-monitor DCGM checks in operator-service mode with
+    # EXECUTE_REMEDIATION) while keeping field watches and DCGM connectivity
+    # monitoring active.
+    healthWatchesEnabled: true
+
+    # Enable DCGM IMEX health monitoring. Off by default because DRA can remove
+    # IMEX when idle; older hostengines filter its legacy incident instead.
+    imexMonitoringEnabled: false
+
+    # List of error code names to suppress (native DCGM codes like
+    # DCGM_FR_CLOCK_THROTTLE_POWER, or custom field-monitor codes like
+    # GPU_TEMP_HW_SLOWDOWN_VIOLATION). Defaults include POWER/THERMAL watch
+    # throttling, under both its canonical and deprecated alias names, and the
+    # NVLink BER codes that DCGM 4.7.0 removed because they failed healthy GPUs.
+    # Set to [] to report all codes. A native DCGM code can add a severity, as
+    # CODE:WARN or CODE:FAIL, to drop only the health check incidents at that
+    # severity. An entry without a severity drops the code at every severity.
+    suppressedErrorCodes:
+      - DCGM_FR_CLOCK_THROTTLE_POWER
+      - DCGM_FR_CLOCKS_EVENT_POWER
+      - DCGM_FR_CLOCK_THROTTLE_THERMAL
+      - DCGM_FR_CLOCKS_EVENT_THERMAL
+      - DCGM_FR_NVLINK_EFFECTIVE_BER_THRESHOLD
+      - DCGM_FR_NVLINK_SYMBOL_BER_THRESHOLD
+
+    # Consecutive GpuDcgmConnectivityFailure cycles after which the recommended
+    # action escalates from CONTACT_SUPPORT to RESTART_BM. Enable only for a
+    # node-local endpoint where repeated unreachability is known to indicate a
+    # driver wedge; shared-service and network failures are not fixed by reboot.
+    # 0 disables escalation.
+    connectivityFailureEscalationThreshold: 0
+
+    # Consecutive polls an incident must persist, per error code and GPU, before it
+    # is published. Codes left out publish on first observation. Motivating case:
+    # SXM DCGM_FR_NVLINK_DOWN is briefly asserted after every boot while links train.
+    # GPU_FABRIC_RECOVERY_IN_PROGRESS (NVLink fabric Route Recovery and Access
+    # Timeout Recovery, non-fatal) waits 4 polls, so a recovery that completes
+    # within about a minute publishes no health event. Set it to 1 to publish
+    # every recovery. Helm merges an override map with this default, so {} keeps
+    # it; set the key to null to remove it.
+    # Example:
+    #   minConsecutivePolls:
+    #     DCGM_FR_NVLINK_DOWN: 2
+    minConsecutivePolls:
+      GPU_FABRIC_RECOVERY_IN_PROGRESS: 4
+
+  # Additional volume mounts for GPU health monitor
+  # Use when monitor needs access to host files
+  # Example:
+  # additionalVolumeMounts:
+  #   - name: custom-config
+  #     mountPath: /etc/custom
+  #     readOnly: true
+  additionalVolumeMounts: []
+
+  # Additional host volumes for GPU health monitor
+  # Use with additionalVolumeMounts to mount host paths
+  # Example:
+  # additionalHostVolumes:
+  #   - name: custom-config
+  #     hostPath:
+  #       path: /etc/custom
+  #       type: Directory
+  additionalHostVolumes: []
+
+  # Pod resource limits and requests
+  resources:
+    limits:
+      cpu: 500m
+      memory: 512Mi
+    requests:
+      cpu: 100m
+      memory: 128Mi
+
+  # Keep enough liveness budget after /healthz becomes stale for bounded
+  # critical-event delivery to complete.
+  livenessProbe:
+    initialDelaySeconds: 30
+    periodSeconds: 30
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+  readinessProbe:
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+  # Scheduling configuration
+  nodeSelector: {}
+  affinity: {}
+  tolerations: []
+  podAnnotations: {}
+
+  # Where health events go: socket or deployment. See docs/configuration/platform-connectors.md.
+  publishTo: socket
+
+################################################################################
+# LABELER CONFIGURATION
+#
+# Labels nodes based on their capabilities and features.
+# Runs two Deployments that label all nodes in the cluster:
+#   - labeler: Kata Containers support and device counts.
+#   - nvidia-labeler: DCGM version and NVIDIA driver, from the DCGM and driver pods.
+################################################################################
+labeler:
+  # Number of replicas for the labeler deployment
+  replicaCount: 1
+
+  # Log level for debugging
+  logLevel: info
+
+  # Optional Kubernetes API client rate-limit overrides.
+  # Omit these values to inherit global.qps and global.burst.
+  # qps: 5
+  # burst: 10
+
+  # Container image configuration
+  image:
+    repository: ghcr.io/nvidia/nvsentinel/labeler
+    pullPolicy: IfNotPresent
+    tag: ""
+
+  # The NVIDIA labeler. The GPU, syslog and NIC health monitors and metadata-collector
+  # select nodes on its labels, so the chart refuses enabled: false while one of them
+  # is enabled.
+  nvidiaLabeler:
+    enabled: true
+    image:
+      repository: ghcr.io/nvidia/nvsentinel/nvidia-labeler
+      pullPolicy: IfNotPresent
+      tag: ""
+
+  podAnnotations: {}
+
+  # Kata Containers detection configuration
+  # Labeler checks node labels to determine Kata support
+  # Sets output label: nvsentinel.dgxc.nvidia.com/kata.enabled
+  #
+  # Detection logic:
+  # 1. Check default label: katacontainers.io/kata-runtime
+  # 2. If kataLabelOverride is set, also check that label
+  # 3. Label value must be truthy: "true", "enabled", "1", or "yes" (case-insensitive)
+  # 4. Set output label to "true" if detected, "false" otherwise
+  #
+  # Use kataLabelOverride when:
+  # - Your cluster uses custom labels for Kata detection
+  # - You have additional Kata runtime indicators
+  #
+  # Example: 'io.katacontainers.config.runtime.oci_runtime'
+  # Leave empty to only check default label
+  kataLabelOverride: ""
+
+  # Pre-installed driver configuration (nvidia-labeler)
+  # When enabled, nvidia-labeler sets nvsentinel.dgxc.nvidia.com/driver.installed=true
+  # on all nodes with nvidia.com/gpu.present=true, skipping driver pod detection.
+  assumeDriverInstalled: false
+
+  # DCGM pod discovery (nvidia-labeler)
+  # Comma-separated values of the `app` pod label used to find the DCGM pod on each node.
+  # The default matches both the classic GPU Operator DCGM DaemonSet (nvidia-dcgm) and the
+  # GPUCluster/DRA-mode one (nvidia-dcgm-dra).
+  dcgmAppLabel: "nvidia-dcgm,nvidia-dcgm-dra"
+
+  # Driver pod discovery (nvidia-labeler)
+  # Value of the `app` pod label used to find the GPU Operator driver pod on each node.
+  driverAppLabel: "nvidia-driver-daemonset"
+
+  # GKE driver installer discovery (nvidia-labeler)
+  # Value of the `k8s-app` pod label used to find the GKE driver installer pod on each node.
+  gkeInstallerAppLabel: "nvidia-driver-installer"
+
+  # Expected device count labels
+  # Writes current/expected device-count labels from node labels or DRA ResourceSlice data.
+  # A class defines either one currentExpression with groupingLabels, or an ordered list of
+  # sources. For each node, the labeler uses the first source that applies. A source with
+  # resourceSliceDriver applies when the node has ResourceSlices from that driver. All sources
+  # of a class must count the same unit. See the labeler chart values.yaml for details.
+  expectedDeviceCounts:
+    enabled: true
+    classes:
+      # Counts physical GPUs in both GPU Operator modes: from gpu.nvidia.com ResourceSlices in
+      # GPUCluster (DRA) mode, and from the GFD nvidia.com/gpu.count label in ClusterPolicy mode.
+      - name: gpu
+        enabled: true
+        labels:
+          current: nvsentinel.dgxc.nvidia.com/gpu.count.current
+          expected: nvsentinel.dgxc.nvidia.com/gpu.count.expected
+        expectedCountOverrides: []
+        sources:
+          - name: dra
+            resourceSliceDriver: gpu.nvidia.com
+            groupingLabels:
+              - node.kubernetes.io/instance-type
+            currentExpression: |
+              sum(resourceSlices
+                .filter(rs, has(rs.spec.devices))
+                .map(rs, rs.spec.devices
+                  .filter(d,
+                    has(d.attributes) &&
+                    'type' in d.attributes &&
+                    has(d.attributes['type'].string) &&
+                    d.attributes['type'].string == 'gpu'
+                  )
+                  .size()
+                ))
+            groupingExpression: |
+              resourceSlices
+                .map(rs, has(rs.spec.devices) ? rs.spec.devices : [])
+                .flatten()
+                .filter(d,
+                  has(d.attributes) &&
+                  'type' in d.attributes &&
+                  has(d.attributes['type'].string) &&
+                  d.attributes['type'].string == 'gpu' &&
+                  'productName' in d.attributes &&
+                  has(d.attributes['productName'].string)
+                )
+                .map(d, d.attributes['productName'].string)
+          - name: gfd
+            groupingLabels:
+              - node.kubernetes.io/instance-type
+              - nvidia.com/gpu.product
+            # Count the GFD label only while the device plugin advertises GPUs. GPUCluster
+            # (DRA) mode has no device plugin, so a nvidia.com/gpu.count label left from
+            # ClusterPolicy mode is not counted when the DRA slices are gone. -1 means
+            # that the source does not apply, so the class is skipped.
+            currentExpression: |
+              has(node.status.allocatable) &&
+              node.status.allocatable.exists(r,
+                (r == 'nvidia.com/gpu' || r == 'nvidia.com/gpu.shared' || r.startsWith('nvidia.com/mig-')) &&
+                int(node.status.allocatable[r]) > 0)
+                ? int(node.metadata.labels['nvidia.com/gpu.count'])
+                : -1
+      - name: nic
+        enabled: true
+        labels:
+          current: nvsentinel.dgxc.nvidia.com/nic.count.current
+          expected: nvsentinel.dgxc.nvidia.com/nic.count.expected
+        groupingLabels:
+          - node.kubernetes.io/instance-type
+        expectedCountOverrides: []
+        currentExpression: |
+          int(node.status.allocatable['nvidia.com/mlnxnics'])
+      # Example AWS RoCE DRA NIC class. Uncomment and adapt per environment.
+      # - name: nic
+      #   enabled: false
+      #   labels:
+      #     current: nvsentinel.dgxc.nvidia.com/nic.count.current
+      #     expected: nvsentinel.dgxc.nvidia.com/nic.count.expected
+      #   groupingLabels:
+      #     - node.kubernetes.io/instance-type
+      #   expectedCountOverrides: []
+      #   currentExpression: |
+      #     sum(resourceSlices
+      #       .filter(rs,
+      #         has(rs.spec.driver) &&
+      #         rs.spec.driver == 'dra.networking.k8s.aws' &&
+      #         has(rs.spec.devices)
+      #       )
+      #       .map(rs, rs.spec.devices
+      #         .filter(d,
+      #           has(d.attributes) &&
+      #           'dra.vpc.amazonaws.com/deviceType' in d.attributes &&
+      #           has(d.attributes['dra.vpc.amazonaws.com/deviceType'].string) &&
+      #           d.attributes['dra.vpc.amazonaws.com/deviceType'].string == 'roce'
+      #         )
+      #         .size()
+      #       ))
+
+  # Pod resource limits and requests
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+################################################################################
+# JANITOR CONFIGURATION
+#
+# Executes node reboots and terminations by calling cloud provider APIs.
+# Watches maintenance CRDs created by fault-remediation and performs the
+# actual infrastructure operations.
+#
+# Supports: AWS, GCP, Azure, OCI, generic, label, kind (for testing), kwok (for testing)
+################################################################################
+janitor:
+  # Number of pod replicas (recommend 1 for consistency)
+  replicaCount: 1
+
+  # Container image configuration
+  image:
+    repository: ghcr.io/nvidia/nvsentinel/janitor
+    pullPolicy: IfNotPresent
+    tag: ""
+
+  # Kubernetes service account configuration
+  serviceAccount:
+    # Create service account
+    # Set to false if using an existing service account
+    create: true
+    
+    # Automatically mount service account token
+    automount: true
+    
+    # Annotations for service account
+    # Used for cloud provider identity (IRSA, Workload Identity, etc.)
+    # Examples:
+    # AWS IRSA:
+    #   eks.amazonaws.com/role-arn: arn:aws:iam::ACCOUNT_ID:role/nvsentinel-janitor
+    # GCP Workload Identity:
+    #   iam.gke.io/gcp-service-account: nvsentinel-janitor@PROJECT_ID.iam.gserviceaccount.com
+    # Azure Workload Identity:
+    #   azure.workload.identity/client-id: "12345678-1234-1234-1234-123456789012"
+    annotations: {}
+    
+    # Service account name
+    # Leave empty to use generated name from chart
+    name: ""
+
+  podAnnotations: {}
+  podLabels: {}
+  podSecurityContext: {}
+  securityContext: {}
+
+  # Pod resource limits
+  # Default is no limits - set based on cluster size
+  resources: {}
+  #   limits:
+  #     cpu: 100m
+  #     memory: 128Mi
+  #   requests:
+  #     cpu: 100m
+  #     memory: 128Mi
+
+  # Scheduling configuration
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+  # Autoscaling configuration
+  # Not typically needed for janitor (low request rate)
+  autoscaling:
+    enabled: false
+    minReplicas: 1
+    maxReplicas: 100
+    targetCPUUtilizationPercentage: 80
+
+  # Janitor controller configuration
+  config:
+    # Global timeout for all operations
+    # Used as default for controllers that don't specify their own
+    # Should account for cloud provider API call time + node boot time
+    # Format: duration string like "25m", "1h", "30s"
+    timeout: "25m"
+    
+    # Manual mode - when true, controllers don't send actual reboot/terminate signals
+    # Useful for testing without affecting infrastructure
+    # Controllers will create/update resources but won't call cloud provider APIs
+    # A controller inherits this unless it sets its own manualMode under
+    # controllers.<name>.manualMode, which overrides it for that controller alone
+    manualMode: false
+    
+    # HTTP port for runtime configuration endpoint
+    # Exposes configuration and status information
+    httpPort: 8082
+    
+    # Node exclusions - nodes matching these selectors are never rebooted/terminated
+    # Use to protect critical nodes from automated maintenance
+    # Supports both matchLabels and matchExpressions
+    nodes:
+      exclusions: []
+      # Examples:
+      # Exclude control plane nodes:
+      # - matchLabels:
+      #     node-role.kubernetes.io/control-plane: ""
+      # Exclude nodes with specific labels:
+      # - matchExpressions:
+      #   - key: critical-workload
+      #     operator: In
+      #     values:
+      #       - "true"
+      #   - key: app
+      #     operator: In
+      #     values:
+      #       - database
+      #       - cache
+    
+    # Controller-specific configuration
+    controllers:
+      # Reboot node controller - handles RebootNode CRDs
+      rebootNode:
+        # Enable reboot node controller
+        enabled: true
+        
+        # Timeout for reboot operations
+        # Should account for:
+        # 1. Cloud provider API call time
+        # 2. Node shutdown time
+        # 3. Node boot time
+        # 4. Kubernetes node ready time
+        # Leave empty to use config.timeout
+        # 
+        # Recommended values by platform:
+        # - AWS/Azure/OCI: "25m" (includes 5min API cooldown)
+        # - GCP: "20m" (faster API, tracks operation status)
+        # - kind/kwok: "5m" (for testing)
+        timeout: "25m"
+      
+      # Terminate node controller - handles TerminateNode CRDs
+      terminateNode:
+        # Enable terminate node controller
+        enabled: true
+        
+        # Timeout for terminate operations
+        # Should account for cloud provider API call time
+        # Termination is typically faster than reboot
+        # Leave empty to use config.timeout
+        timeout: "25m"
+
+  # Cloud Service Provider (CSP) configuration
+  # Configure the provider that matches your Kubernetes cluster
+  csp:
+    # Provider type - select one:
+    # - kind: Local development with kind clusters (simulated operations)
+    # - kwok: Testing with kwok (simulated nodes)
+    # - aws: Amazon Web Services EKS clusters
+    # - gcp: Google Cloud Platform GKE clusters
+    # - azure: Microsoft Azure AKS clusters
+    # - oci: Oracle Cloud Infrastructure OKE clusters
+    # - generic: Bare-metal / on-premises clusters using privileged reboot Jobs
+    provider: "kind"
+    
+    # Generic provider configuration (only needed when provider=generic)
+    generic:
+      # Container image used for the reboot Job
+      rebootImage: "public.ecr.aws/docker/library/busybox:1.37.0"
+      
+      # Use Linux Magic SysRq for an immediate kernel reboot instead of
+      # running chroot /host reboot. Only enable this when target nodes support
+      # Linux Magic SysRq and their kernel/config permissions allow an immediate
+      # reboot through /proc/sysrq-trigger.
+      useSysrqReboot: false
+      
+      # Namespace for reboot Jobs
+      # Leave empty to use the janitor-provider release namespace
+      rebootJobNamespace: ""
+      
+      # TTL in seconds for completed reboot Jobs
+      rebootJobTTLSeconds: 3600
+      
+      # Comma-separated image pull secret names for the reboot Job
+      imagePullSecrets: ""
+      
+      # Write a reboot attribution message to the node's syslog before rebooting
+      writeSyslog: false
+      
+      # PriorityClass for the reboot Job's pod (optional), e.g. system-node-critical so the
+      # kubelet admits the pod on a node under DiskPressure. Empty sets no priority class.
+      rebootJobPriorityClassName: ""
+    
+    # AWS-specific configuration (only needed when provider=aws)
+    aws:
+      # AWS region where EKS cluster is running
+      # Required for EC2 API calls
+      # Examples: us-east-1, us-west-2, eu-west-1, ap-southeast-1
+      region: ""
+      
+      # AWS Account ID (12-digit number)
+      # Required for IRSA (IAM Roles for Service Accounts)
+      # Example: "123456789012"
+      # Find with: aws sts get-caller-identity --query Account --output text
+      accountId: ""
+      
+      # IAM Role name for janitor service account
+      # Role must have ec2:RebootInstances and ec2:TerminateInstances permissions
+      # Example: "nvsentinel-janitor-role"
+      # Create with: aws iam create-role --role-name nvsentinel-janitor-role
+      # Attach policy: AmazonEC2FullAccess (or custom policy with reboot/terminate)
+      iamRoleName: ""
+      
+      # Setup steps for AWS:
+      # 1. Create IAM role with trust relationship to OIDC provider
+      # 2. Attach policy with ec2:RebootInstances and ec2:TerminateInstances permissions
+      # 3. Annotate service account with role ARN
+      # 4. Janitor pods will use IRSA to assume the role
+    
+    # GCP-specific configuration (only needed when provider=gcp)
+    gcp:
+      # GCP project ID where GKE cluster is running
+      # Required for Compute Engine API calls
+      # Example: "my-gcp-project"
+      # Find with: gcloud config get-value project
+      project: ""
+      
+      # GCP zone where cluster nodes are located
+      # Required for instance operations
+      # Examples: us-central1-a, us-west1-b, europe-west1-c
+      # Find with: gcloud container clusters describe CLUSTER_NAME --region REGION
+      zone: ""
+      
+      # GCP Service Account email for Workload Identity
+      # Provide just the name (without @project.iam.gserviceaccount.com)
+      # Example: "nvsentinel-janitor"
+      # Full email will be: nvsentinel-janitor@PROJECT_ID.iam.gserviceaccount.com
+      # Service account must have compute.instances.reset permission
+      serviceAccount: ""
+      
+      # Setup steps for GCP:
+      # 1. Create GCP service account: gcloud iam service-accounts create nvsentinel-janitor
+      # 2. Grant role: gcloud projects add-iam-policy-binding PROJECT_ID \
+      #      --member serviceAccount:nvsentinel-janitor@PROJECT_ID.iam.gserviceaccount.com \
+      #      --role roles/compute.instanceAdmin.v1
+      # 3. Bind Kubernetes SA to GCP SA:
+      #    gcloud iam service-accounts add-iam-policy-binding \
+      #      nvsentinel-janitor@PROJECT_ID.iam.gserviceaccount.com \
+      #      --member "serviceAccount:PROJECT_ID.svc.id.goog[NAMESPACE/janitor]" \
+      #      --role roles/iam.workloadIdentityUser
+      # 4. Annotate Kubernetes service account with GCP SA email
+    
+    # Azure-specific configuration (only needed when provider=azure)
+    azure:
+      # Azure subscription ID
+      # Required for Azure Resource Manager API calls
+      # Format: 8-4-4-4-12 UUID
+      # Find with: az account show --query id --output tsv
+      subscriptionId: ""
+      
+      # Azure resource group containing the AKS cluster
+      # Often auto-detected from node provider IDs
+      # If not auto-detected, specify manually
+      # Find with: az aks show --name CLUSTER_NAME --resource-group RG_NAME --query nodeResourceGroup
+      resourceGroup: ""
+      
+      # Azure region where AKS cluster is deployed
+      # Examples: eastus, westus2, westeurope, southeastasia
+      # Find with: az aks show --name CLUSTER_NAME --resource-group RG_NAME --query location
+      location: ""
+      
+      # Managed Identity Client ID for Workload Identity
+      # Format: 8-4-4-4-12 UUID
+      # Managed identity must have Virtual Machine Contributor role
+      # Find with: az identity show --name IDENTITY_NAME --resource-group RG_NAME --query clientId
+      clientId: ""
+      
+      # Setup steps for Azure:
+      # 1. Create managed identity: az identity create --name nvsentinel-janitor
+      # 2. Grant role: az role assignment create \
+      #      --assignee CLIENT_ID \
+      #      --role "Virtual Machine Contributor" \
+      #      --scope /subscriptions/SUBSCRIPTION_ID/resourceGroups/RESOURCE_GROUP
+      # 3. Create federated identity credential:
+      #    az identity federated-credential create \
+      #      --name nvsentinel-janitor-credential \
+      #      --identity-name nvsentinel-janitor \
+      #      --resource-group RG_NAME \
+      #      --issuer "https://oidc.prod-aks.azure.com/TENANT_ID/" \
+      #      --subject "system:serviceaccount:NAMESPACE:janitor"
+      # 4. Annotate service account with client ID
+    
+    # OCI-specific configuration (only needed when provider=oci)
+    oci:
+      # OCI region where OKE cluster is running
+      # Examples: us-ashburn-1, us-phoenix-1, uk-london-1, ap-mumbai-1
+      # Find with: oci iam region list
+      region: ""
+      
+      # OCI compartment OCID containing cluster resources
+      # Format: ocid1.compartment.oc1..aaa...
+      # Find with: oci iam compartment list
+      compartment: ""
+      
+      # Path to OCI credentials file (optional)
+      # Only needed if not using workload identity
+      # Default location: ~/.oci/config
+      # Leave empty to use workload identity
+      credentialsFile: ""
+      
+      # OCI profile name in credentials file
+      # Default profile name in config file
+      profile: "DEFAULT"
+      
+      # OCI Principal OCID for Workload Identity
+      # Format: ocid1.principal.oc1..aaa...
+      # This is the OCID of the dynamic group or service principal
+      # Required for OKE Workload Identity
+      principalId: ""
+      
+      # Setup steps for OCI:
+      # 1. Create dynamic group with matching rule for the pod
+      # 2. Create policy granting dynamic group manage instance-family permission
+      # 3. Configure workload identity for the service account
+      # 4. Janitor pods will use workload identity to call OCI APIs
+
+  # Webhook configuration
+  # Janitor uses admission webhooks to validate CRDs
+  webhook:
+    # Port for webhook server
+    port: 9443
+    
+    # Directory containing webhook TLS certificates
+    # Certificates should be mounted via cert-manager
+    certDir: "/tmp/k8s-webhook-server/serving-certs"
+    
+    # Cert-manager issuer for webhook certificate
+    # This issuer must exist in the same namespace
+    # Create with: kubectl apply -f - <<EOF
+    # apiVersion: cert-manager.io/v1
+    # kind: Issuer
+    # metadata:
+    #   name: selfsigned-ca-issuer
+    # spec:
+    #   selfSigned: {}
+    # EOF
+    certIssuer: "selfsigned-ca-issuer"
+
+  # Metrics configuration
+  # Janitor exposes Prometheus metrics
+  metrics:
+    tls:
+      # Enable TLS for metrics endpoint
+      # Recommended for production
+      enabled: false
+      
+      # Directory containing metrics server TLS certificates
+      certDir: "/tmp/k8s-metrics-server/metrics-certs"
+      
+      # Cert-manager issuer for metrics certificate
+      # Defaults to webhook.certIssuer if not set
+      issuerName: ""
+      
+      # Cert-manager issuer kind
+      # Options: Issuer (namespace-scoped), ClusterIssuer (cluster-scoped)
+      issuerKind: "Issuer"
+      
+      # Cert-manager issuer group (usually cert-manager.io)
+      issuerGroup: ""
+      
+      # Certificate validity duration
+      # Example: "2160h" = 90 days
+      duration: "2160h"
+      
+      # Certificate renewal time before expiry
+      # Example: "720h" = 30 days before expiry
+      renewBefore: "720h"
+      
+      # Organization name in certificate subject
+      organization: "NVIDIA"
+
+################################################################################
+# MONGODB-STORE CONFIGURATION
+#
+# MongoDB database for storing health events.
+# Uses Bitnami MongoDB chart with TLS enabled by default.
+# Required by: fault-quarantine, node-drainer, fault-remediation
+################################################################################
+mongodb-store:
+  # TTL expireAfterSeconds. Default 2592000 (30d); production often 604800 (7d).
+  # When NVSentinel manages MongoDB indexes and global.faultQuarantine.enabled is true,
+  # the fault-quarantine pod reads this value from a mounted ConfigMap before each cleanup batch.
+  # For external MongoDB with global.datastore.setupJob.enabled=false, you manage expiry.
+  collectionExpirySeconds: 2592000
+
+  # Oplog size in MiB (MongoDB minimum 990). Set this from the sizing
+  # guidance in docs/configuration/mongodb-store.md; the chart does not
+  # derive it from the PVC. In-cluster init Job only.
+  # Never shrinks a live oplog unless oplogAllowShrink is true.
+  # Must match mongodb.extraFlags --oplogSize= (Bitnami) and, when Percona
+  # is on, psmdb-db.replsets.rs0.configuration replication.oplogSizeMB.
+  oplogSizeMB: 990
+  oplogAllowShrink: false
+
+  # MongoDB replica configuration
+  mongodb:
+    # Bitnami PVC size (default 8Gi). Percona: psmdb-db.replsets.rs0.volumeSpec.pvc.resources.requests.storage
+    # Existing Bound PVCs do not grow on upgrade.
+    persistence:
+      size: "8Gi"
+
+    # Number of MongoDB replicas
+    # Recommend 1 for development, 3 for production
+    replicaCount: 1
+
+    # Node selector for MongoDB pods
+    # Example - run on control plane:
+    # nodeSelector:
+    #   node-role.kubernetes.io/control-plane: ""
+    nodeSelector: {}
+    
+    # Tolerations for MongoDB pods
+    tolerations: []
+    
+    # Tolerations for MongoDB job pods (init jobs, backup jobs)
+    jobTolerations: []
+    
+    # Container image configuration
+    image:
+      registry: "docker.io"
+      repository: "bitnamilegacy/mongodb"
+      tag: "8.0.3-debian-12-r1"
+      pullPolicy: "IfNotPresent"
+    
+    # TLS configuration for MongoDB
+    # Required for secure communication
+    tls:
+      replicaset:
+        # Existing TLS secrets for each replica
+        # Must be created before installing chart
+        # See: distros/kubernetes/mongodb-certs/README.md
+        existingSecrets:
+          - "mongo-server-cert-0"
+      
+      # NGINX image for TLS sidecar
+      image:
+        registry: "docker.io"
+        repository: "bitnamilegacy/nginx"
+        tag: "1.27.2-debian-12-r2"
+        pullPolicy: "IfNotPresent"
+    
+    # MongoDB metrics exporter
+    # Exposes MongoDB metrics for Prometheus
+    metrics:
+      enabled: true
+      image:
+        registry: docker.io
+        repository: bitnamilegacy/mongodb-exporter
+        tag: 0.41.2-debian-12-r1
+
+  # NetworkPolicy configuration
+  networkPolicy:
+    # Additional namespaces permitted to scrape the mongodb_exporter metrics endpoint (port 9216).
+    # Applied only when usePerconaOperator=true. The release namespace is always permitted.
+    additionalScrapeNamespaces: []
+    # Additional ingress rules for the metrics endpoint (port 9216).
+    # Applied only when usePerconaOperator=true.
+    # Each entry is rendered directly under 'from:' in the port 9216 ingress rule.
+    # Example:
+    # additionalScrapeRules:
+    #   - namespaceSelector:
+    #       matchLabels:
+    #         kubernetes.io/metadata.name: monitoring
+    #     podSelector:
+    #       matchLabels:
+    #         app.kubernetes.io/name: prometheus
+    additionalScrapeRules: []
+
+################################################################################
+# EVENT-EXPORTER CONFIGURATION
+#
+# Exports health events from MongoDB to external endpoints in CloudEvents format.
+# Streams events in real-time with automatic backfill and resume capability.
+# Supports OIDC authentication for secure communication.
+#
+# Requires: MongoDB store enabled
+################################################################################
+event-exporter:
+  # Number of pod replicas (recommend 1 for ordered event delivery)
+  replicaCount: 1
+
+  # Container image configuration
+  image:
+    repository: ghcr.io/nvidia/nvsentinel/event-exporter
+    pullPolicy: IfNotPresent
+    tag: ""
+
+  # Pod annotations
+  # Example - for Istio service mesh:
+  # podAnnotations:
+  #   sidecar.istio.io/inject: "false"
+  podAnnotations: {}
+
+  # Pod resource limits and requests
+  # Adjust based on event volume
+  resources:
+    limits:
+      cpu: "1"
+      memory: "1Gi"
+    requests:
+      cpu: "500m"
+      memory: "512Mi"
+
+  # OIDC secret configuration
+  # The secret must contain a key named 'oidc-client-secret' with the OAuth2 client secret
+  # Create the secret before deploying:
+  # kubectl create secret generic event-exporter-oidc-secret \
+  #   --from-literal=oidc-client-secret='YOUR_CLIENT_SECRET' \
+  #   -n nvsentinel
+  oidcSecretName: "event-exporter-oidc-secret"
+
+  # Extra environment variables to add to the event-exporter container.
+  # Use this to route sink and OIDC token requests through an HTTP proxy.
+  # Example:
+  # extraEnv:
+  #   - name: HTTPS_PROXY
+  #     value: "http://proxy.example.com:3128"
+  #   - name: NO_PROXY
+  #     value: ".svc,.cluster.local"
+  extraEnv: []
+
+  # Event exporter configuration
+  # Structured YAML configuration that gets converted to TOML format in the ConfigMap
+  exporter:
+    # Metadata configuration
+    # Custom fields included in every CloudEvent's data.metadata section
+    metadata:
+      cluster: "my-cluster"
+      environment: "production"
+      # Add any custom metadata fields here - they will be included in CloudEvents data.metadata
+      # Examples:
+      # region: "us-west-2"
+      # datacenter: "dc01"
+      # tenant: "acme-corp"
+      # zone: "zone-a"
+
+    # Sink configuration - where events are sent
+    sink:
+      # HTTP endpoint URL that accepts CloudEvents 1.0 format
+      # Must support POST requests with Content-Type: application/cloudevents+json
+      endpoint: "https://events.example.com/api/v1/events"
+      
+      # Timeout for HTTP requests to sink
+      # Format: duration string like "30s", "1m", "5m"
+      timeout: "30s"
+      
+      # Skip TLS certificate verification (dev/testing only)
+      # Set to true to skip verification of the sink's TLS certificate
+      # WARNING: Only use in development/testing environments
+      # Default: false
+      insecureSkipVerify: false
+
+    # OIDC authentication configuration
+    oidc:
+      # OAuth2 token endpoint URL
+      # Used to obtain bearer tokens for authenticating with the sink
+      tokenUrl: "https://auth.example.com/oauth2/token"
+      
+      # OAuth2 client ID
+      # The client secret is loaded from the Kubernetes secret specified by oidcSecretName
+      clientId: "nvsentinel-exporter"
+      
+      # OAuth2 scope
+      # Requested scopes for the access token
+      # Example: "events:write events:read"
+      scope: "events:write"
+      
+      # Skip TLS certificate verification for OIDC endpoint (dev/testing only)
+      # WARNING: Only use in development/testing environments
+      # Default: false
+      insecureSkipVerify: false
+
+    # Backfill configuration - export historical events on startup
+    backfill:
+      # Enable backfill of historical events
+      # When true, exports existing events from MongoDB on startup
+      # When false, only exports new events from current time
+      enabled: true
+      
+      # Maximum age of events to backfill
+      # Only events newer than this duration are exported
+      # Format: duration string like "24h", "168h" (7 days), "720h" (30 days)
+      # Example: "720h" = export events from last 30 days
+      maxAge: "720h"
+      
+      # Maximum number of events to backfill
+      # Limits the total number of historical events exported
+      # Useful to prevent overwhelming the sink on first startup
+      maxEvents: 1000000
+      
+      # Batch size for backfill operations
+      # Number of events to fetch from MongoDB in each query
+      # Higher values = more memory, fewer queries
+      # Lower values = less memory, more queries
+      # Recommended: 100-1000
+      batchSize: 500
+      
+      # Rate limit for backfill operations (events per second)
+      # Controls how fast historical events are sent to sink
+      # Prevents overwhelming the sink endpoint
+      # Example: 1000 = send up to 1000 events per second
+      rateLimit: 1000
+
+    # Resume token configuration - enables resuming from last position
+    resumeToken:
+      # MongoDB database name for storing resume tokens
+      # Resume tokens track the last processed MongoDB change stream position
+      # Enables the exporter to resume from where it left off after restart
+      database: "nvsentinel"
+      
+      # MongoDB collection name for storing resume tokens
+      # Only one resume token is stored (upserted on updates)
+      collection: "resumetokens"
+
+    # Failure handling configuration - retry and backoff behavior
+    failureHandling:
+      # Maximum retry attempts for failed event publishing
+      # After this many failures, the event is logged and skipped
+      # Recommended: 17 retries = ~48 minutes with exponential backoff
+      maxRetries: 17
+      
+      # Initial backoff duration before first retry
+      # Format: duration string like "1s", "5s", "10s"
+      initialBackoff: "1s"
+      
+      # Maximum backoff duration between retries
+      # Backoff increases exponentially but caps at this value
+      # Format: duration string like "1m", "5m", "10m"
+      # Example: "5m" = wait at most 5 minutes between retries
+      maxBackoff: "5m"
+      
+      # Backoff multiplier for exponential backoff
+      # Each retry waits: previous_wait * backoff_multiplier
+      # Example with multiplier=2.0:
+      #   Retry 1: 1s, Retry 2: 2s, Retry 3: 4s, Retry 4: 8s, etc.
+      # Recommended: 2.0 for standard exponential backoff
+      backoffMultiplier: 2.0
+
+    # Selects which events reach the sink. Empty exports everything, which is the
+    # default and matches previous behaviour.
+    filter:
+      # CEL over the health event, and must evaluate to a boolean. Compiled at
+      # startup, so a syntax error or a non-boolean expression stops the exporter
+      # rather than silently dropping events. Write a comparison, not a bare field:
+      # `event.isFatal == true`, not `event.isFatal`.
+      #
+      # Note errorCode is a list, so match it with membership:
+      #   expression: "event.recommendedAction != 'NONE' && !('45' in event.errorCode)"
+      #
+      # Filtered events still advance the resume token, so the stream keeps progressing.
+      # See docs/configuration/event-exporter.md for the available fields.
+      expression: ""
+
+################################################################################
+# PREFLIGHT CONFIGURATION
+#
+# Mutating admission webhook that injects GPU diagnostic init containers
+# (DCGM diagnostics, NCCL loopback, NCCL all-reduce) into GPU pods in
+# labeled namespaces. Catches hardware issues before workloads start.
+#
+# Requires: cert-manager (or OpenShift service CA), DCGM hostengine
+# See: docs/configuration/preflight.md
+################################################################################
+preflight:
+  replicaCount: 1
+
+  # Optional Kubernetes API client rate-limit overrides.
+  # Omit these values to inherit global.qps and global.burst.
+  # qps: 5
+  # burst: 10
+
+  # Container image configuration for the webhook server
+  image:
+    repository: ghcr.io/nvidia/nvsentinel/preflight
+    pullPolicy: IfNotPresent
+    tag: ""
+
+  imagePullSecrets: []
+
+  imageCache:
+    # Enables a DaemonSet that keeps all configured preflight check images
+    # running on matching nodes so kubelet considers them in use.
+    enabled: false
+    resources:
+      requests:
+        cpu: 10m
+        memory: 16Mi
+      limits:
+        cpu: 50m
+        memory: 64Mi
+    podAnnotations: {}
+
+  # Service account for the preflight webhook (needs ClusterRole for
+  # pods, configmaps, and scheduler CRDs when gang coordination is enabled)
+  serviceAccount:
+    create: true
+    annotations: {}
+    name: ""
+
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    capabilities:
+      drop: ["ALL"]
+
+  # Webhook Kubernetes Service
+  service:
+    type: ClusterIP
+    port: 443
+    targetPort: 8443
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 500m
+      memory: 1024Mi
+
+  livenessProbe:
+    httpGet:
+      scheme: HTTPS
+      path: /healthz
+      port: 8443
+    initialDelaySeconds: 5
+    periodSeconds: 10
+
+  readinessProbe:
+    httpGet:
+      scheme: HTTPS
+      path: /healthz
+      port: 8443
+    initialDelaySeconds: 2
+    periodSeconds: 5
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+  ##############################################################################
+  # WEBHOOK TLS CONFIGURATION
+  ##############################################################################
+  webhook:
+    # HTTPS port for the webhook server
+    port: 8443
+    # failurePolicy: Fail blocks pod creation if the webhook is down
+    # failurePolicy: Ignore allows pods through (graceful degradation)
+    failurePolicy: Fail
+    # Timeout for the admission review call
+    timeoutSeconds: 10
+    # Set to true to create a self-signed CA + certificate chain
+    # Set to false to use an existing CA issuer (set certIssuer)
+    createIssuer: true
+    # Only used when createIssuer=false - name of existing cert-manager Issuer
+    certIssuer: ""
+    caCertificateName: ""
+    # Certificate provider: "cert-manager", "openshift-service-ca" or "user-supplied"
+    # Use "openshift-service-ca" on OpenShift to avoid requiring cert-manager
+    # Use "user-supplied" to use a certificate that you create, without cert-manager
+    certProvider: cert-manager
+    # Used only when certProvider is "user-supplied"
+    userSuppliedCert:
+      # Secret in the release namespace with the keys tls.crt and tls.key
+      secretName: ""
+      # PEM certificate of the CA that signed tls.crt
+      caCert: ""
+
+  ##############################################################################
+  # INIT CONTAINERS (PREFLIGHT CHECKS)
+  #
+  # Each entry becomes an init container injected into GPU pods.
+  # Standard corev1.Container fields are supported (image, env, resources,
+  # securityContext, volumeMounts, etc.).
+  #
+  # The webhook automatically injects these env vars on every init container:
+  #   NODE_NAME, PLATFORM_CONNECTOR_SOCKET, PROCESSING_STRATEGY
+  # And for gang-aware containers:
+  #   GANG_ID, GANG_CONFIG_DIR, GANG_TIMEOUT_SECONDS, POD_NAME
+  ##############################################################################
+  initContainers:
+    # DCGM diagnostic - runs DCGM diag against allocated GPUs
+    # Env vars:
+    #   DCGM_DIAG_LEVEL       - diagnostic depth 1-4 (default 2)
+    #   DCGM_HOSTENGINE_ADDR  - comma-separated hostengine gRPC endpoints tried in order
+    #                           (default nvidia-dcgm-dra.gpu-operator.svc:5555,nvidia-dcgm.gpu-operator.svc:5555)
+    - name: preflight-dcgm-diag
+      inheritUserEnv: false
+      inheritUserVolumeMounts: false
+      image:
+        repository: ghcr.io/nvidia/nvsentinel/preflight-dcgm-diag
+        tag: ""
+      volumeMounts:
+        - name: nvsentinel-socket
+          mountPath: /var/run
+      # resources:
+      #   limits:
+      #     memory: 512Mi
+
+    # NCCL loopback - intra-node GPU-to-GPU all-reduce (NVLink/PCIe)
+    # Env vars:
+    #   BW_THRESHOLD_GBPS  - minimum bus bandwidth in GB/s (default 150)
+    #                        Set ~15 for PCIe interconnect
+    #   TEST_SIZE_MB       - message size in MB (default 256)
+    #   SKIP_BANDWIDTH_CHECK - "true" to pass if benchmark completes (default false)
+    - name: preflight-nccl-loopback
+      inheritUserEnv: false
+      inheritUserVolumeMounts: false
+      image:
+        repository: ghcr.io/nvidia/nvsentinel/preflight-nccl-loopback
+        tag: ""
+      env:
+        - name: BW_THRESHOLD_GBPS
+          value: "150"
+        - name: TEST_SIZE_MB
+          value: "256"
+      volumeMounts:
+        - name: nvsentinel-socket
+          mountPath: /var/run
+
+    # NCCL all-reduce - multi-node GPU communication test
+    # Requires gangCoordination.enabled=true and a gang-aware scheduler
+    # Env vars:
+    #   BW_THRESHOLD_GBPS    - minimum bus bandwidth in GB/s (default 100)
+    #   MESSAGE_SIZES        - comma-separated sizes e.g. "4G,8G" (default "4G,8G")
+    #   BENCHMARK_ITERS      - timed iterations per size (default 20)
+    #   WARMUP_ITERS         - warmup iterations (default 5)
+    #   NCCL_REDUCE_OP       - reduction op: sum/prod/min/max/avg (default sum)
+    #   SKIP_BANDWIDTH_CHECK - "true" to pass if benchmark completes (default false)
+    #   NCCL_DEBUG           - NCCL log verbosity (e.g. INFO, WARN)
+    #   NCCL_DEBUG_SUBSYS    - NCCL subsystems to log (e.g. INIT,NET)
+    - name: preflight-nccl-allreduce
+      # Keep the default all-reduce environment curated by the preflight chart.
+      # Set these to true only when a deployment intentionally wants to inherit
+      # matching workload NCCL/fabric env or mounts via the patterns below.
+      inheritUserEnv: false
+      inheritUserVolumeMounts: false
+      image:
+        repository: ghcr.io/nvidia/nvsentinel/preflight-nccl-allreduce
+        tag: ""
+      securityContext:
+        capabilities:
+          add: ["IPC_LOCK"]  # Required for RDMA memory registration
+      env:
+        - name: BW_THRESHOLD_GBPS
+          value: "100"
+        - name: MESSAGE_SIZES
+          value: "4G"
+        - name: NCCL_DEBUG
+          value: "INFO"
+        - name: NCCL_DEBUG_SUBSYS
+          value: "INIT,NET"
+      volumeMounts:
+        - name: nvsentinel-socket
+          mountPath: /var/run
+
+  ##############################################################################
+  # NCCL FABRIC CONFIGURATION
+  #
+  # The webhook can copy NCCL env vars and volume mounts from the pod's main
+  # container using glob patterns below. This is controlled per check with
+  # inheritUserEnv and inheritUserVolumeMounts; the built-in checks default to
+  # curated environments. For standalone testing, use ncclAllreduceExtraEnv and
+  # gangCoordination.extraHostPathMounts instead.
+  ##############################################################################
+
+  # Glob patterns for env var names to copy from user containers
+  ncclEnvPatterns:
+    - "NCCL_*"
+    - "FI_*"
+    - "LD_LIBRARY_PATH"
+    - "UCX_*"
+    - "TORCH_NCCL_*"
+    - "CUDA_DEVICE_ORDER"
+
+  # Glob patterns for volume mount names to copy from user containers
+  volumeMountPatterns:
+    - "host-opt-amazon*"
+    - "host-libefa*"
+    - "host-libibverbs*"
+    - "amazon-efa*"
+    - "nvtcpxo-*"
+    - "nccl-*"
+    - "dev-shm"
+
+  # Extra env vars appended to preflight-nccl-allreduce. These are
+  # preflight-defined env vars, so they take precedence over inherited user env
+  # vars with the same name when inheritUserEnv is enabled.
+  ncclAllreduceExtraEnv: []
+
+  ##############################################################################
+  # GPU AND NETWORK RESOURCE DETECTION
+  ##############################################################################
+
+  # Extended resource names that identify GPU pods for injection
+  gpuResourceNames:
+    - "nvidia.com/gpu"
+
+  # Network resource names copied to init containers (RDMA, InfiniBand, etc.)
+  networkResourceNames:
+    - "nvidia.com/mlnxnics"
+    - "vpc.amazonaws.com/efa"
+    # GCP multi-network resources (TCPXO)
+    - "networking.gke.io.networks/gpu-nic0"
+    - "networking.gke.io.networks/gpu-nic0.IP"
+    - "networking.gke.io.networks/gpu-nic1"
+    - "networking.gke.io.networks/gpu-nic1.IP"
+    - "networking.gke.io.networks/gpu-nic2"
+    - "networking.gke.io.networks/gpu-nic2.IP"
+    - "networking.gke.io.networks/gpu-nic3"
+    - "networking.gke.io.networks/gpu-nic3.IP"
+    - "networking.gke.io.networks/gpu-nic4"
+    - "networking.gke.io.networks/gpu-nic4.IP"
+    - "networking.gke.io.networks/gpu-nic5"
+    - "networking.gke.io.networks/gpu-nic5.IP"
+    - "networking.gke.io.networks/gpu-nic6"
+    - "networking.gke.io.networks/gpu-nic6.IP"
+    - "networking.gke.io.networks/gpu-nic7"
+    - "networking.gke.io.networks/gpu-nic7.IP"
+
+  ##############################################################################
+  # GANG DISCOVERY
+  #
+  # Identifies pods belonging to the same scheduling group for multi-node checks.
+  # Default (empty): native Kubernetes gang discovery. Preflight prefers the
+  # K8s 1.36+ PodGroup/schedulingGroup API and falls back to the K8s 1.35
+  # Workload/workloadRef API when PodGroup is unavailable.
+  # Default chart RBAC grants read access to both scheduling.k8s.io/podgroups
+  # and scheduling.k8s.io/workloads for this native mode.
+  # For PodGroup-based schedulers, set name and other fields.
+  # See: docs/configuration/preflight.md#gang-discovery
+  ##############################################################################
+  gangDiscovery: {}
+    # name: "volcano"
+    # annotationKeys: ["scheduling.k8s.io/group-name"]
+    # labelKeys: []
+    # podGroupGVR:
+    #   group: "scheduling.volcano.sh"
+    #   version: "v1beta1"
+    #   resource: "podgroups"
+    # minCountExpr: "podGroup.spec.minMember"
+
+  ##############################################################################
+  # PER-NAMESPACE GANG DISCOVERY (PreflightConfig CRD)
+  #
+  # Per-namespace overrides are runtime objects, not Helm values. Create a
+  # PreflightConfig (preflight.nvsentinel.nvidia.com/v1alpha1) with a
+  # spec.gangDiscovery block in a namespace to override the cluster-wide
+  # gangDiscovery above for that namespace. The
+  # controller reads scheduler PodGroup CRs via an aggregated ClusterRole; grant
+  # access to additional scheduler CRDs with a ClusterRole labeled
+  # preflight.nvsentinel.nvidia.com/aggregate-to-gang-discovery: "true".
+  # See: docs/configuration/preflight.md#gang-discovery
+  ##############################################################################
+
+  ##############################################################################
+  # GANG COORDINATION
+  #
+  # Manages ConfigMaps for multi-node init container coordination.
+  # Required for nccl-allreduce. See: docs/configuration/preflight.md
+  ##############################################################################
+  gangCoordination:
+    # Enable gang coordination (required for gang-wide checks)
+    enabled: true
+    # Maximum time to wait for all gang members to register
+    timeout: "10m"
+    # Port for PyTorch distributed TCP bootstrap (torchrun)
+    masterPort: 29500
+    # Path where gang ConfigMap is mounted in init containers
+    configMapMountPath: "/etc/preflight"
+    # NCCL topology ConfigMap name - required for Azure InfiniBand (NDv4/v5)
+    # Without this, NCCL cannot map GPUs to IB HCAs and falls back to TCP.
+    # Set explicitly for a pre-existing ConfigMap, or use ncclTopoShape below.
+    ncclTopoConfigMap: ""
+    # VM shape for auto-creating NCCL topology ConfigMap from bundled XML.
+    # Supported: "ndv4", "ndv5" (files in charts/preflight/files/).
+    ncclTopoShape: ""
+    # Optional hostPath mounts for NCCL/OFI/CUDA libs on the host.
+    # Fabric-specific; set via overlay files (e.g. values-mnnvl-efa.yaml).
+    extraHostPathMounts: []
+    # Mount pre-existing pod volumes (e.g. GCP TCPXO plugin emptyDir).
+    # Does NOT create new volumes, only adds volumeMounts.
+    extraVolumeMounts: []
+    # Mirror pod-level DRA resource claims to init containers.
+    # Ensures init containers get same device access (GPUs, RDMA NICs,
+    # IMEX channels). Defaults to true when omitted.
+    # DRA GPU pods (claims for gpu.nvidia.com) always get their claims mirrored.
+    # mirrorResourceClaims: true
+
+  ##############################################################################
+  # NAMESPACE SELECTION
+  ##############################################################################
+
+  # Webhook only injects into namespaces matching this selector.
+  # Enable a namespace: kubectl label namespace <name> nvsentinel.nvidia.com/preflight=enabled
+  namespaceSelector:
+    matchLabels:
+      nvsentinel.nvidia.com/preflight: "enabled"
+
+  # Network policy to allow API server -> webhook traffic
+  networkPolicy:
+    enabled: true
+
+  # Where the injected checks publish: socket or deployment. See docs/configuration/platform-connectors.md.
+  publishTo: socket
+
+  # True when the workload pods run on the host network; the deployment
+  # platform connector's gRPC rule then admits every source. See docs/configuration/platform-connectors.md.
+  hostNetworkWorkloads: false
+
+################################################################################
+# END OF CONFIGURATION
+################################################################################
+
+janitor-provider:
+  auth:
+    audience: "nvsentinel-csp-provider"
+    allowedUsernames: []
+  janitorServiceAccountName: "janitor"
+  csp:
+    # Set provider to "label" on Forge/NKE (or any platform that remediates from node labels).
+    # After reboot completion, the external controller MUST remove the reboot label.
+    # provider: "label"
+    label:
+      rebootKey: "nke.nvidia.com/reboot=requested-by-nvsentinel"
+      terminateKey: "nke.nvidia.com/terminate=requested-by-nvsentinel"

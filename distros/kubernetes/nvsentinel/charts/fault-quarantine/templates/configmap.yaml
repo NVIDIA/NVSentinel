@@ -1,0 +1,130 @@
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "fault-quarantine.fullname" . }}
+  labels:
+    {{- include "fault-quarantine.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+data:
+  config.toml: |
+    label-prefix = {{ .Values.labelPrefix | quote }}
+    
+    [circuitBreaker]
+    percentage = {{ .Values.circuitBreaker.percentage }}
+    maxNodes = {{ .Values.circuitBreaker.maxNodes | default 0 }}
+    maxCordonedNodes = {{ .Values.circuitBreaker.maxCordonedNodes | default 0 }}
+    {{- /* With no value, the standing percentage is 10 in Kubernetes mode (ADR-067) and 0, off, with a database. A
+    value that you set, 0 included, wins. */}}
+    {{- $standing := .Values.circuitBreaker.maxCordonedPercentage }}
+    {{- if and (kindIs "invalid" $standing) (eq ((((.Values.global).datastore).provider) | default "") "kubernetes") }}
+    {{- $standing = 10 }}
+    {{- end }}
+    maxCordonedPercentage = {{ $standing | default 0 }}
+    duration = {{ .Values.circuitBreaker.duration | quote }}
+    
+    {{- range .Values.ruleSets }}
+    [[rule-sets]]
+      enabled = {{ if hasKey . "enabled" }}{{ .enabled }}{{ else }}true{{ end }}
+      version = {{ .version | quote }}
+      name = {{ .name | quote }}
+      priority = {{ .priority | default 0 }}
+      {{- if .match.all }}
+      {{- range .match.all }}
+    
+      [[rule-sets.match.all]]
+        kind = {{ .kind | quote }}
+        expression = {{ if contains "\n" .expression }}'''
+            {{ .expression | trim }}
+        '''{{ else }}{{ .expression | quote }}{{ end }}
+      {{- end }}
+      {{- end }}
+      {{- if .match.any }}
+      {{- range .match.any }}
+    
+      [[rule-sets.match.any]]
+        kind = {{ .kind | quote }}
+        expression = {{ if contains "\n" .expression }}'''
+            {{ .expression | trim }}
+        '''{{ else }}{{ .expression | quote }}{{ end }}
+      {{- end }}
+      {{- end }}
+    
+      {{- if .taint }}
+      [rule-sets.taint]
+        key = {{ .taint.key | quote }}
+        value = {{ .taint.value | quote }}
+        effect = {{ .taint.effect | quote }}
+      {{- end }}
+
+      {{- if .label }}
+      [rule-sets.label]
+        key = {{ .label.key | quote }}
+        value = {{ .label.value | quote }}
+      {{- end }}
+    
+      [rule-sets.cordon]
+        shouldCordon = {{ .cordon.shouldCordon }}
+    {{- end }}
+
+    {{- if .Values.validation.enabled }}
+    [validation]
+      enabled = {{ .Values.validation.enabled }}
+      apiGroup = {{ .Values.validation.apiGroup | quote }}
+      version = {{ .Values.validation.version | quote }}
+      kind = {{ .Values.validation.kind | quote }}
+      resource = {{ printf "%ss" (.Values.validation.kind | lower) | quote }}
+      templateFileName = {{ .Values.validation.templateFileName | quote }}
+      templateMountPath = "/etc/config"
+      {{- $global := .Values.global | default dict }}
+      partialDrainEnabled = {{ if and (hasKey $global "partialDrainEnabled") (not (kindIs "invalid" (index $global "partialDrainEnabled"))) }}{{ $global.partialDrainEnabled }}{{ else if and (hasKey .Values.validation "partialDrainEnabled") (not (kindIs "invalid" (index .Values.validation "partialDrainEnabled"))) }}{{ .Values.validation.partialDrainEnabled }}{{ else }}false{{ end }}
+
+    {{- range .Values.validation.ruleSets }}
+    [[validation.ruleSets]]
+      enabled = {{ if hasKey . "enabled" }}{{ .enabled }}{{ else }}true{{ end }}
+      version = {{ .version | quote }}
+      name = {{ .name | quote }}
+      priority = {{ .priority | default 0 }}
+      tests = {{ .tests | default list | toJson }}
+      {{- if .match.all }}
+      {{- range .match.all }}
+
+      [[validation.ruleSets.match.all]]
+        kind = {{ .kind | quote }}
+        expression = {{ if contains "\n" .expression }}'''
+            {{ .expression | trim }}
+        '''{{ else }}{{ .expression | quote }}{{ end }}
+      {{- end }}
+      {{- end }}
+      {{- if .match.any }}
+      {{- range .match.any }}
+
+      [[validation.ruleSets.match.any]]
+        kind = {{ .kind | quote }}
+        expression = {{ if contains "\n" .expression }}'''
+            {{ .expression | trim }}
+        '''{{ else }}{{ .expression | quote }}{{ end }}
+      {{- end }}
+      {{- end }}
+    {{- end }}
+    {{- end }}
+
+  {{- if and .Values.validation.enabled .Values.validation.templates }}
+  {{- range $templateName, $templateContent := .Values.validation.templates }}
+  {{ $templateName }}: |
+{{- $templateContent | nindent 4 }}
+  {{- end }}
+  {{- end }}

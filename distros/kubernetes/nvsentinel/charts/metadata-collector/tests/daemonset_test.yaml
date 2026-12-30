@@ -1,0 +1,225 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+suite: daemonset
+templates:
+  - templates/daemonset.yaml
+set:
+  global.metadataPath: /var/lib/nvsentinel/gpu_metadata.json
+  global.partialRemediationEntityTypes: {}
+tests:
+  # ADR-072: this DaemonSet runs only the NVIDIA discovery. The pod device mapper has its own DaemonSet.
+  - it: must run only the NVIDIA discovery, as nvidia-metadata-collector
+    asserts:
+      - equal:
+          path: metadata.name
+          value: nvidia-metadata-collector
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app.kubernetes.io/name: nvidia-metadata-collector
+            app.kubernetes.io/instance: RELEASE-NAME
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value:
+            - --output-path=/var/lib/nvsentinel/gpu_metadata.json
+            - --metrics-port=2113
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: KUBELET_HOST
+          any: true
+      - notExists:
+          path: spec.template.metadata.annotations["checksum/config"]
+
+  - it: must run as its own ServiceAccount, not the mapper's, and without a token
+    asserts:
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: nvidia-metadata-collector
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+
+  - it: must emit runtimeClassName nvidia by default
+    asserts:
+      - equal:
+          path: spec.template.spec.runtimeClassName
+          value: nvidia
+
+  - it: must omit runtimeClassName when it is empty
+    set:
+      runtimeClassName: ""
+    asserts:
+      - notExists:
+          path: spec.template.spec.runtimeClassName
+
+  - it: must not add extra volumes or env by default
+    asserts:
+      # output and sys
+      - lengthEqual:
+          path: spec.template.spec.volumes
+          count: 2
+      - lengthEqual:
+          path: spec.template.spec.containers[0].volumeMounts
+          count: 2
+      - notExists:
+          path: spec.template.spec.resourceClaims
+      - notExists:
+          path: spec.template.spec.containers[0].resources.claims
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: LD_LIBRARY_PATH
+          any: true
+
+  - it: must render additional host volumes, mounts, and extra env
+    set:
+      runtimeClassName: ""
+      extraEnv:
+        - name: LD_LIBRARY_PATH
+          value: /usr/local/nvidia/lib
+      additionalVolumeMounts:
+        - name: nvidia-driver-libs
+          mountPath: /usr/local/nvidia/lib
+          readOnly: true
+      additionalHostVolumes:
+        - name: nvidia-driver-libs
+          hostPath:
+            path: /usr/lib/aarch64-linux-gnu
+            type: Directory
+    asserts:
+      - notExists:
+          path: spec.template.spec.runtimeClassName
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: nvidia-driver-libs
+            mountPath: /usr/local/nvidia/lib
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: nvidia-driver-libs
+            hostPath:
+              path: /usr/lib/aarch64-linux-gnu
+              type: Directory
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: LD_LIBRARY_PATH
+            value: /usr/local/nvidia/lib
+
+  - it: must hold a DRA admin-access claim and omit runtimeClassName in GPUCluster mode
+    set:
+      global.gpuDraEnabled: true
+    asserts:
+      - notExists:
+          path: spec.template.spec.runtimeClassName
+      - equal:
+          path: spec.template.spec.resourceClaims
+          value:
+            - name: gpus
+              resourceClaimTemplateName: metadata-collector-admin-gpus
+      - equal:
+          path: spec.template.spec.containers[0].resources.claims
+          value:
+            - name: gpus
+      - lengthEqual:
+          path: spec.template.spec.volumes
+          count: 2
+
+  - it: must fail on a quoted global.gpuDraEnabled
+    set:
+      global.gpuDraEnabled: "false"
+    asserts:
+      - failedTemplate:
+          errorPattern: global.gpuDraEnabled must be a boolean
+
+  - it: must not add the NRI CDI annotation by default
+    asserts:
+      - notExists:
+          path: spec.template.metadata.annotations["nvidia.cdi.k8s.io/container.metadata-collector"]
+      - equal:
+          path: spec.template.spec.runtimeClassName
+          value: nvidia
+
+  - it: must request the management CDI device and omit runtimeClassName in NRI plugin mode
+    set:
+      nriPlugin.enabled: true
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["nvidia.cdi.k8s.io/container.metadata-collector"]
+          value: management.nvidia.com/gpu=all
+      - equal:
+          path: spec.template.spec.containers[0].name
+          value: metadata-collector
+      - notExists:
+          path: spec.template.spec.runtimeClassName
+      - notExists:
+          path: spec.template.spec.resourceClaims
+      - lengthEqual:
+          path: spec.template.spec.volumes
+          count: 2
+
+  - it: must keep user pod annotations alongside the NRI CDI annotation
+    set:
+      nriPlugin.enabled: true
+      nriPlugin.cdiDevice: management.nvidia.com/gpu=all,k8s.device-plugin.nvidia.com/gpu=GPU-0
+      podAnnotations:
+        example.com/team: gpu
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations
+          value:
+            example.com/team: gpu
+            nvidia.cdi.k8s.io/container.metadata-collector: management.nvidia.com/gpu=all,k8s.device-plugin.nvidia.com/gpu=GPU-0
+
+  - it: must fail on a quoted nriPlugin.enabled
+    set:
+      nriPlugin.enabled: "false"
+    asserts:
+      - failedTemplate:
+          errorPattern: metadata-collector.nriPlugin.enabled must be a boolean
+
+  - it: must fail when NRI plugin mode is combined with GPUCluster mode
+    set:
+      nriPlugin.enabled: true
+      global.gpuDraEnabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: mutually exclusive
+
+  - it: must fail when NRI plugin mode has no CDI device
+    set:
+      nriPlugin.enabled: true
+      nriPlugin.cdiDevice: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: metadata-collector.nriPlugin.cdiDevice must be set
+
+  - it: must fail on a numeric nriPlugin.enabled instead of defaulting it
+    set:
+      nriPlugin.enabled: 0
+    asserts:
+      - failedTemplate:
+          errorPattern: metadata-collector.nriPlugin.enabled must be a boolean
+
+  - it: must fail on a non-string nriPlugin.cdiDevice
+    set:
+      nriPlugin.enabled: true
+      nriPlugin.cdiDevice: 123
+    asserts:
+      - failedTemplate:
+          errorPattern: metadata-collector.nriPlugin.cdiDevice must be a string

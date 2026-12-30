@@ -1,0 +1,832 @@
+{
+  "@context": "https://openvex.dev/ns/v0.2.0",
+  "@id": "https://github.com/NVIDIA/NVSentinel/.openvex.json",
+  "author": "NVIDIA NVSentinel maintainers",
+  "role": "Document Creator",
+  "timestamp": "2026-12-28T18:35:47Z",
+  "version": 9,
+  "statements": [
+    {
+      "vulnerability": {"name": "CVE-2025-1352"},
+      "timestamp": "2026-12-04T09:23:22Z",
+      "products": [
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/libelf1t64@0.190-1.1ubuntu0.1?arch=amd64&distro=ubuntu-24.04&upstream=elfutils"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/libelf1t64@0.190-1.1ubuntu0.1?arch=amd64&distro=ubuntu-24.04&upstream=elfutils"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The vulnerable code is in libdw of elfutils, which the image does not install. libelf1t64 holds only libelf."
+    },
+    {
+      "vulnerability": {"name": "CVE-2025-5222"},
+      "timestamp": "2026-12-07T11:03:47Z",
+      "products": [
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/libicu74@74.2-1ubuntu3.1?arch=amd64&distro=ubuntu-24.04&upstream=icu"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/libicu74@74.2-1ubuntu3.1?arch=amd64&distro=ubuntu-24.04&upstream=icu"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The vulnerable code is in the genrb tool of icu-devtools, not in the ICU libraries."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-102010"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libstdc%2B%2B-13-dev@13.4.0-10ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-13"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libstdc%2B%2B-13-dev@13.4.0-10ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-13"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The package contains the affected GNU PBDS binary heap header. Neither supplied NCCL benchmark uses its erase_if template or compiles code with that header at runtime."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-102010"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/gcc-14-base@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libatomic1@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libgcc-s1@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libstdc%2B%2B6@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}]},
+        {"@id": "pkg:oci/gpu-reset", "subcomponents": [{"@id": "pkg:deb/ubuntu/gcc-14-base@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libgcc-s1@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libstdc%2B%2B6@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}]},
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/gcc-16-base@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libgcc-s1@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libstdc%2B%2B6@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}]},
+        {"@id": "pkg:oci/metadata-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/gcc-12-base@12.3.0-1ubuntu1~22.04.3?arch=amd64&distro=ubuntu-22.04&upstream=gcc-12"}, {"@id": "pkg:deb/ubuntu/libgcc-s1@12.3.0-1ubuntu1~22.04.3?arch=amd64&distro=ubuntu-22.04&upstream=gcc-12"}, {"@id": "pkg:deb/ubuntu/libstdc%2B%2B6@12.3.0-1ubuntu1~22.04.3?arch=amd64&distro=ubuntu-22.04&upstream=gcc-12"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/gcc-14-base@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libatomic1@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libgcc-s1@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}, {"@id": "pkg:deb/ubuntu/libstdc%2B%2B6@14.2.0-4ubuntu2~24.04.1?arch=amd64&distro=ubuntu-24.04&upstream=gcc-14"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/cpp-13-x86-64-linux-gnu@13.4.0-10ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/cpp-13@13.4.0-10ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/g%2B%2B-13-x86-64-linux-gnu@13.4.0-10ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/g%2B%2B-13@13.4.0-10ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/gcc-13-base@13.4.0-10ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/gcc-13-x86-64-linux-gnu@13.4.0-10ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/gcc-13@13.4.0-10ubuntu1?arch=amd64&distro=ubuntu-26.04"}, {"@id": "pkg:deb/ubuntu/gcc-16-base@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libasan8@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libatomic1@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libcc1-0@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libgcc-13-dev@13.4.0-10ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/libgcc-s1@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libgfortran5@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libgomp1@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libhwasan0@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libitm1@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/liblsan0@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libquadmath0@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libstdc%2B%2B6@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libtsan2@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libubsan1@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/cpp-13-x86-64-linux-gnu@13.4.0-10ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/cpp-13@13.4.0-10ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/g%2B%2B-13-x86-64-linux-gnu@13.4.0-10ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/g%2B%2B-13@13.4.0-10ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/gcc-13-base@13.4.0-10ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/gcc-13-x86-64-linux-gnu@13.4.0-10ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/gcc-13@13.4.0-10ubuntu1?arch=amd64&distro=ubuntu-26.04"}, {"@id": "pkg:deb/ubuntu/gcc-16-base@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libasan8@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libatomic1@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libcc1-0@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libgcc-13-dev@13.4.0-10ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-13"}, {"@id": "pkg:deb/ubuntu/libgcc-s1@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libgfortran5@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libgomp1@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libhwasan0@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libitm1@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/liblsan0@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libquadmath0@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libstdc%2B%2B6@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libtsan2@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}, {"@id": "pkg:deb/ubuntu/libubsan1@16-20260322-1ubuntu1?arch=amd64&distro=ubuntu-26.04&upstream=gcc-16"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The affected erase_if template is in the GNU PBDS binary heap header. These packages do not contain that header or provide the affected function as a runtime library symbol."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-103111"},
+      "timestamp": "2026-11-16T00:00:00Z",
+      "products": [
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/libpcre2-8-0@10.42-4ubuntu2.1?arch=amd64&distro=ubuntu-24.04&upstream=pcre2"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/libpcre2-8-0@10.42-4ubuntu2.1?arch=amd64&distro=ubuntu-24.04&upstream=pcre2"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "libpcre2-8 is a library of the base image that no NVSentinel process loads."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-107161"},
+      "timestamp": "2026-12-07T11:03:47Z",
+      "products": [
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/libsasl2-2@2.1.28%2Bdfsg1-5ubuntu3.1?arch=amd64&distro=ubuntu-24.04&upstream=cyrus-sasl2"}, {"@id": "pkg:deb/ubuntu/libsasl2-modules-db@2.1.28%2Bdfsg1-5ubuntu3.1?arch=amd64&distro=ubuntu-24.04&upstream=cyrus-sasl2"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/libsasl2-2@2.1.28%2Bdfsg1-5ubuntu3.1?arch=amd64&distro=ubuntu-24.04&upstream=cyrus-sasl2"}, {"@id": "pkg:deb/ubuntu/libsasl2-modules-db@2.1.28%2Bdfsg1-5ubuntu3.1?arch=amd64&distro=ubuntu-24.04&upstream=cyrus-sasl2"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The vulnerable code is in the DIGEST-MD5 plugin of Cyrus SASL, which is in libsasl2-modules. The image does not install libsasl2-modules."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-107493"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl-provider-legacy@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl-provider-legacy@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "OpenSSL is loaded only by the ssl and hashlib modules of Python in preflight-nccl-allreduce, which do not use PEM_X509_INFO_read_bio_ex. No process of preflight-nccl-loopback loads OpenSSL."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-107494"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl-provider-legacy@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl-provider-legacy@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "OpenSSL is loaded only by the ssl and hashlib modules of Python in preflight-nccl-allreduce, which do not use QUIC. No process of preflight-nccl-loopback loads OpenSSL."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-107496"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl-provider-legacy@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl-provider-legacy@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "OpenSSL is loaded only by the ssl and hashlib modules of Python in preflight-nccl-allreduce, which do not use the CMS or PKCS#7 functions. No process of preflight-nccl-loopback loads OpenSSL."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-111878"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/curl@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04"}, {"@id": "pkg:deb/ubuntu/libcurl3t64-gnutls@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}, {"@id": "pkg:deb/ubuntu/libcurl4t64@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/curl@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04"}, {"@id": "pkg:deb/ubuntu/libcurl3t64-gnutls@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}, {"@id": "pkg:deb/ubuntu/libcurl4t64@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "curl and libcurl are in the PyTorch base image, and neither NCCL check runs curl or loads libcurl."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-111950"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/curl@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04"}, {"@id": "pkg:deb/ubuntu/libcurl3t64-gnutls@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}, {"@id": "pkg:deb/ubuntu/libcurl4t64@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/curl@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04"}, {"@id": "pkg:deb/ubuntu/libcurl3t64-gnutls@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}, {"@id": "pkg:deb/ubuntu/libcurl4t64@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "curl and libcurl are in the PyTorch base image, and neither NCCL check runs curl or loads libcurl."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-111951"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/curl@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04"}, {"@id": "pkg:deb/ubuntu/libcurl3t64-gnutls@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}, {"@id": "pkg:deb/ubuntu/libcurl4t64@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/curl@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04"}, {"@id": "pkg:deb/ubuntu/libcurl3t64-gnutls@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}, {"@id": "pkg:deb/ubuntu/libcurl4t64@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "curl and libcurl are in the PyTorch base image, and neither NCCL check runs curl or loads libcurl."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-111952"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/curl@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04"}, {"@id": "pkg:deb/ubuntu/libcurl3t64-gnutls@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}, {"@id": "pkg:deb/ubuntu/libcurl4t64@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/curl@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04"}, {"@id": "pkg:deb/ubuntu/libcurl3t64-gnutls@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}, {"@id": "pkg:deb/ubuntu/libcurl4t64@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "curl and libcurl are in the PyTorch base image, and neither NCCL check runs curl or loads libcurl."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-111954"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/curl@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04"}, {"@id": "pkg:deb/ubuntu/libcurl3t64-gnutls@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}, {"@id": "pkg:deb/ubuntu/libcurl4t64@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/curl@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04"}, {"@id": "pkg:deb/ubuntu/libcurl3t64-gnutls@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}, {"@id": "pkg:deb/ubuntu/libcurl4t64@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "curl and libcurl are in the PyTorch base image, and neither NCCL check runs curl or loads libcurl."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-119252"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/liberror-perl@0.17030-1?arch=all&distro=ubuntu-26.04"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/liberror-perl@0.17030-1?arch=all&distro=ubuntu-26.04"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "liberror-perl is in the PyTorch base image, and neither NCCL check runs perl."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-119373"},
+      "timestamp": "2026-12-07T11:03:47Z",
+      "products": [
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/libsqlite3-0@3.45.1-1ubuntu2.8?arch=amd64&distro=ubuntu-24.04&upstream=sqlite3"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/libsqlite3-0@3.45.1-1ubuntu2.8?arch=amd64&distro=ubuntu-24.04&upstream=sqlite3"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Only gpg, keyboxd and the Python sqlite3 module link libsqlite3, and no process of the image runs or imports them."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-119374"},
+      "timestamp": "2026-12-07T11:03:47Z",
+      "products": [
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/libsqlite3-0@3.45.1-1ubuntu2.8?arch=amd64&distro=ubuntu-24.04&upstream=sqlite3"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/libsqlite3-0@3.45.1-1ubuntu2.8?arch=amd64&distro=ubuntu-24.04&upstream=sqlite3"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Only gpg, keyboxd and the Python sqlite3 module link libsqlite3, and no process of the image runs or imports them."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-119379"},
+      "timestamp": "2026-12-07T11:03:47Z",
+      "products": [
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/libsqlite3-0@3.45.1-1ubuntu2.8?arch=amd64&distro=ubuntu-24.04&upstream=sqlite3"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/libsqlite3-0@3.45.1-1ubuntu2.8?arch=amd64&distro=ubuntu-24.04&upstream=sqlite3"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Only gpg, keyboxd and the Python sqlite3 module link libsqlite3, and no process of the image runs or imports them."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-121482"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl-provider-legacy@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl-provider-legacy@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "OpenSSL is loaded only by the ssl and hashlib modules of Python in preflight-nccl-allreduce, which do not use the CMS or PKCS#7 functions. No process of preflight-nccl-loopback loads OpenSSL."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-124334"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/curl@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04"}, {"@id": "pkg:deb/ubuntu/libcurl3t64-gnutls@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}, {"@id": "pkg:deb/ubuntu/libcurl4t64@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/curl@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04"}, {"@id": "pkg:deb/ubuntu/libcurl3t64-gnutls@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}, {"@id": "pkg:deb/ubuntu/libcurl4t64@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "curl and libcurl are in the PyTorch base image, and neither NCCL check runs curl or loads libcurl."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-124709"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl-provider-legacy@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl-provider-legacy@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "OpenSSL is loaded only by the ssl and hashlib modules of Python in preflight-nccl-allreduce, which do not use QUIC. No process of preflight-nccl-loopback loads OpenSSL."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-125700"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/curl@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04"}, {"@id": "pkg:deb/ubuntu/libcurl3t64-gnutls@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}, {"@id": "pkg:deb/ubuntu/libcurl4t64@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/curl@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04"}, {"@id": "pkg:deb/ubuntu/libcurl3t64-gnutls@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}, {"@id": "pkg:deb/ubuntu/libcurl4t64@8.18.0-1ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=curl"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "curl and libcurl are in the PyTorch base image, and neither NCCL check runs curl or loads libcurl."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-136270"},
+      "timestamp": "2026-12-15T06:46:51Z",
+      "products": [
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/libc-bin@2.39-0ubuntu8.9?arch=amd64&distro=ubuntu-24.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc6@2.39-0ubuntu8.9?arch=amd64&distro=ubuntu-24.04&upstream=glibc"}]},
+        {"@id": "pkg:oci/gpu-reset", "subcomponents": [{"@id": "pkg:deb/ubuntu/libc-bin@2.39-0ubuntu8.12?arch=amd64&distro=ubuntu-24.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc6@2.39-0ubuntu8.12?arch=amd64&distro=ubuntu-24.04&upstream=glibc"}]},
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/libc-bin@2.43-2ubuntu2.7?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc-gconv-modules-extra@2.43-2ubuntu2.7?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc6@2.43-2ubuntu2.7?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}]},
+        {"@id": "pkg:oci/metadata-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/libc-bin@2.35-0ubuntu3.18?arch=amd64&distro=ubuntu-22.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc6@2.35-0ubuntu3.18?arch=amd64&distro=ubuntu-22.04&upstream=glibc"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/libc-bin@2.39-0ubuntu8.9?arch=amd64&distro=ubuntu-24.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc6@2.39-0ubuntu8.9?arch=amd64&distro=ubuntu-24.04&upstream=glibc"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_cannot_be_controlled_by_adversary",
+      "impact_statement": "The glibc issue requires an attacker to set OUTPUT_CHARSET for a program that gains privileges. The default NVSentinel pod specifications do not take OUTPUT_CHARSET from workloads."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-137717"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/metadata-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/libgssapi-krb5-2@1.19.2-2ubuntu0.12?arch=amd64&distro=ubuntu-22.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libk5crypto3@1.19.2-2ubuntu0.12?arch=amd64&distro=ubuntu-22.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5-3@1.19.2-2ubuntu0.12?arch=amd64&distro=ubuntu-22.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5support0@1.19.2-2ubuntu0.12?arch=amd64&distro=ubuntu-22.04&upstream=krb5"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libgssapi-krb5-2@1.22.1-2ubuntu4.3?arch=amd64&distro=ubuntu-26.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libk5crypto3@1.22.1-2ubuntu4.3?arch=amd64&distro=ubuntu-26.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5-3@1.22.1-2ubuntu4.3?arch=amd64&distro=ubuntu-26.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5support0@1.22.1-2ubuntu4.3?arch=amd64&distro=ubuntu-26.04&upstream=krb5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libgssapi-krb5-2@1.22.1-2ubuntu4.3?arch=amd64&distro=ubuntu-26.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libk5crypto3@1.22.1-2ubuntu4.3?arch=amd64&distro=ubuntu-26.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5-3@1.22.1-2ubuntu4.3?arch=amd64&distro=ubuntu-26.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5support0@1.22.1-2ubuntu4.3?arch=amd64&distro=ubuntu-26.04&upstream=krb5"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The krb5 libraries are in the CUDA base image, and metadata-collector neither links them nor runs a program that does. The krb5 libraries are in the PyTorch base image. Only curl and ssh use them, and neither NCCL check runs those programs or loads krb5."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-144713"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/metadata-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/libgssapi-krb5-2@1.19.2-2ubuntu0.12?arch=amd64&distro=ubuntu-22.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libk5crypto3@1.19.2-2ubuntu0.12?arch=amd64&distro=ubuntu-22.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5-3@1.19.2-2ubuntu0.12?arch=amd64&distro=ubuntu-22.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5support0@1.19.2-2ubuntu0.12?arch=amd64&distro=ubuntu-22.04&upstream=krb5"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libgssapi-krb5-2@1.22.1-2ubuntu4.3?arch=amd64&distro=ubuntu-26.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libk5crypto3@1.22.1-2ubuntu4.3?arch=amd64&distro=ubuntu-26.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5-3@1.22.1-2ubuntu4.3?arch=amd64&distro=ubuntu-26.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5support0@1.22.1-2ubuntu4.3?arch=amd64&distro=ubuntu-26.04&upstream=krb5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libgssapi-krb5-2@1.22.1-2ubuntu4.3?arch=amd64&distro=ubuntu-26.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libk5crypto3@1.22.1-2ubuntu4.3?arch=amd64&distro=ubuntu-26.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5-3@1.22.1-2ubuntu4.3?arch=amd64&distro=ubuntu-26.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5support0@1.22.1-2ubuntu4.3?arch=amd64&distro=ubuntu-26.04&upstream=krb5"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The krb5 libraries are in the CUDA base image, and metadata-collector neither links them nor runs a program that does. The krb5 libraries are in the PyTorch base image. Only curl and ssh use them, and neither NCCL check runs those programs or loads krb5."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-144714"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/metadata-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/libgssapi-krb5-2@1.19.2-2ubuntu0.12?arch=amd64&distro=ubuntu-22.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libk5crypto3@1.19.2-2ubuntu0.12?arch=amd64&distro=ubuntu-22.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5-3@1.19.2-2ubuntu0.12?arch=amd64&distro=ubuntu-22.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5support0@1.19.2-2ubuntu0.12?arch=amd64&distro=ubuntu-22.04&upstream=krb5"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libgssapi-krb5-2@1.22.1-2ubuntu4.3?arch=amd64&distro=ubuntu-26.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libk5crypto3@1.22.1-2ubuntu4.3?arch=amd64&distro=ubuntu-26.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5-3@1.22.1-2ubuntu4.3?arch=amd64&distro=ubuntu-26.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5support0@1.22.1-2ubuntu4.3?arch=amd64&distro=ubuntu-26.04&upstream=krb5"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libgssapi-krb5-2@1.22.1-2ubuntu4.3?arch=amd64&distro=ubuntu-26.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libk5crypto3@1.22.1-2ubuntu4.3?arch=amd64&distro=ubuntu-26.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5-3@1.22.1-2ubuntu4.3?arch=amd64&distro=ubuntu-26.04&upstream=krb5"}, {"@id": "pkg:deb/ubuntu/libkrb5support0@1.22.1-2ubuntu4.3?arch=amd64&distro=ubuntu-26.04&upstream=krb5"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The krb5 libraries are in the CUDA base image, and metadata-collector neither links them nor runs a program that does. The krb5 libraries are in the PyTorch base image. Only curl and ssh use them, and neither NCCL check runs those programs or loads krb5."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-146837"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/libc-bin@2.39-0ubuntu8.9?arch=amd64&distro=ubuntu-24.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc6@2.39-0ubuntu8.9?arch=amd64&distro=ubuntu-24.04&upstream=glibc"}]},
+        {"@id": "pkg:oci/gpu-reset", "subcomponents": [{"@id": "pkg:deb/ubuntu/libc-bin@2.39-0ubuntu8.12?arch=amd64&distro=ubuntu-24.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc6@2.39-0ubuntu8.12?arch=amd64&distro=ubuntu-24.04&upstream=glibc"}]},
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/libc-bin@2.43-2ubuntu2.7?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc-gconv-modules-extra@2.43-2ubuntu2.7?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc6@2.43-2ubuntu2.7?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}]},
+        {"@id": "pkg:oci/metadata-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/libc-bin@2.35-0ubuntu3.18?arch=amd64&distro=ubuntu-22.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc6@2.35-0ubuntu3.18?arch=amd64&distro=ubuntu-22.04&upstream=glibc"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/libc-bin@2.39-0ubuntu8.9?arch=amd64&distro=ubuntu-24.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc6@2.39-0ubuntu8.9?arch=amd64&distro=ubuntu-24.04&upstream=glibc"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libc-bin@2.43-2ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc-dev-bin@2.43-2ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc-gconv-modules-extra@2.43-2ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc6-dev@2.43-2ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc6@2.43-2ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libc-bin@2.43-2ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc-dev-bin@2.43-2ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc-gconv-modules-extra@2.43-2ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc6-dev@2.43-2ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc6@2.43-2ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_cannot_be_controlled_by_adversary",
+      "impact_statement": "The glibc issue requires an attacker to set LANG for a program that calls catopen. The default NVSentinel pod specifications do not take LANG from workloads."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-146838"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/libc-bin@2.39-0ubuntu8.9?arch=amd64&distro=ubuntu-24.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc6@2.39-0ubuntu8.9?arch=amd64&distro=ubuntu-24.04&upstream=glibc"}]},
+        {"@id": "pkg:oci/gpu-reset", "subcomponents": [{"@id": "pkg:deb/ubuntu/libc-bin@2.39-0ubuntu8.12?arch=amd64&distro=ubuntu-24.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc6@2.39-0ubuntu8.12?arch=amd64&distro=ubuntu-24.04&upstream=glibc"}]},
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/libc-bin@2.43-2ubuntu2.7?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc-gconv-modules-extra@2.43-2ubuntu2.7?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc6@2.43-2ubuntu2.7?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}]},
+        {"@id": "pkg:oci/metadata-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/libc-bin@2.35-0ubuntu3.18?arch=amd64&distro=ubuntu-22.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc6@2.35-0ubuntu3.18?arch=amd64&distro=ubuntu-22.04&upstream=glibc"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/libc-bin@2.39-0ubuntu8.9?arch=amd64&distro=ubuntu-24.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc6@2.39-0ubuntu8.9?arch=amd64&distro=ubuntu-24.04&upstream=glibc"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libc-bin@2.43-2ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc-dev-bin@2.43-2ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc-gconv-modules-extra@2.43-2ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc6-dev@2.43-2ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc6@2.43-2ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libc-bin@2.43-2ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc-dev-bin@2.43-2ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc-gconv-modules-extra@2.43-2ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc6-dev@2.43-2ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc6@2.43-2ubuntu2.8?arch=amd64&distro=ubuntu-26.04&upstream=glibc"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The overflow needs a locale that uses the CP1255 or CP1258 character set. The image installs only the C, C.utf8 and POSIX locales."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-148636"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-modules-5.40@5.40.1-7ubuntu0.5?arch=all&distro=ubuntu-26.04&upstream=perl"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-modules-5.40@5.40.1-7ubuntu0.5?arch=all&distro=ubuntu-26.04&upstream=perl"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "perl-modules-5.40 is in the PyTorch base image, and neither NCCL check runs perl or uses CPAN::Meta::YAML."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-148636"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.38.2-3.2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=perl"}]},
+        {"@id": "pkg:oci/gpu-reset", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.38.2-3.2ubuntu0.7?arch=amd64&distro=ubuntu-24.04&upstream=perl"}]},
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.40.1-7ubuntu0.4?arch=amd64&distro=ubuntu-26.04&upstream=perl"}]},
+        {"@id": "pkg:oci/metadata-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.34.0-3ubuntu1.11?arch=amd64&distro=ubuntu-22.04&upstream=perl"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.38.2-3.2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=perl"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libperl5.40@5.40.1-7ubuntu0.5?arch=amd64&distro=ubuntu-26.04&upstream=perl"}, {"@id": "pkg:deb/ubuntu/perl-base@5.40.1-7ubuntu0.5?arch=amd64&distro=ubuntu-26.04&upstream=perl"}, {"@id": "pkg:deb/ubuntu/perl@5.40.1-7ubuntu0.5?arch=amd64&distro=ubuntu-26.04"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libperl5.40@5.40.1-7ubuntu0.5?arch=amd64&distro=ubuntu-26.04&upstream=perl"}, {"@id": "pkg:deb/ubuntu/perl-base@5.40.1-7ubuntu0.5?arch=amd64&distro=ubuntu-26.04&upstream=perl"}, {"@id": "pkg:deb/ubuntu/perl@5.40.1-7ubuntu0.5?arch=amd64&distro=ubuntu-26.04"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The vulnerable CPAN::Meta::YAML module is in perl-modules, not in perl-base, perl or libperl5.40."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-150246"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/login@1%3A4.13%2Bdfsg1-4ubuntu3.2?arch=amd64&distro=ubuntu-24.04&upstream=shadow"}, {"@id": "pkg:deb/ubuntu/passwd@1%3A4.13%2Bdfsg1-4ubuntu3.2?arch=amd64&distro=ubuntu-24.04&upstream=shadow"}]},
+        {"@id": "pkg:oci/gpu-reset", "subcomponents": [{"@id": "pkg:deb/ubuntu/login@1%3A4.13%2Bdfsg1-4ubuntu3.2?arch=amd64&distro=ubuntu-24.04&upstream=shadow"}, {"@id": "pkg:deb/ubuntu/passwd@1%3A4.13%2Bdfsg1-4ubuntu3.2?arch=amd64&distro=ubuntu-24.04&upstream=shadow"}]},
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/passwd@1%3A4.17.4-2ubuntu3?arch=amd64&distro=ubuntu-26.04&upstream=shadow"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/login@1%3A4.13%2Bdfsg1-4ubuntu3.2?arch=amd64&distro=ubuntu-24.04&upstream=shadow"}, {"@id": "pkg:deb/ubuntu/passwd@1%3A4.13%2Bdfsg1-4ubuntu3.2?arch=amd64&distro=ubuntu-24.04&upstream=shadow"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/passwd@1%3A4.17.4-2ubuntu3?arch=amd64&distro=ubuntu-26.04&upstream=shadow"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/passwd@1%3A4.17.4-2ubuntu3?arch=amd64&distro=ubuntu-26.04&upstream=shadow"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The shadow-utils account management utilities in login and passwd are part of the base image, and no NVSentinel process runs them. The shadow-utils account management utilities in passwd are part of the base image, and no NVSentinel process runs them."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-150246"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/login.defs@1%3A4.17.4-2ubuntu3?arch=all&distro=ubuntu-26.04&upstream=shadow"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/login.defs@1%3A4.17.4-2ubuntu3?arch=all&distro=ubuntu-26.04&upstream=shadow"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/login.defs@1%3A4.17.4-2ubuntu3?arch=all&distro=ubuntu-26.04&upstream=shadow"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "login.defs contains only /etc/login.defs, documentation and man pages; it ships none of the shadow-utils account management binaries. login.defs holds only a configuration file, not the vulnerable shadow-utils programs."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-151128"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-modules-5.40@5.40.1-7ubuntu0.5?arch=all&distro=ubuntu-26.04&upstream=perl"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-modules-5.40@5.40.1-7ubuntu0.5?arch=all&distro=ubuntu-26.04&upstream=perl"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "perl-modules-5.40 is in the PyTorch base image, and neither NCCL check runs perl or uses Module::Load."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-151128"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.38.2-3.2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=perl"}]},
+        {"@id": "pkg:oci/gpu-reset", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.38.2-3.2ubuntu0.7?arch=amd64&distro=ubuntu-24.04&upstream=perl"}]},
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.40.1-7ubuntu0.4?arch=amd64&distro=ubuntu-26.04&upstream=perl"}]},
+        {"@id": "pkg:oci/metadata-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.34.0-3ubuntu1.11?arch=amd64&distro=ubuntu-22.04&upstream=perl"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.38.2-3.2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=perl"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libperl5.40@5.40.1-7ubuntu0.5?arch=amd64&distro=ubuntu-26.04&upstream=perl"}, {"@id": "pkg:deb/ubuntu/perl-base@5.40.1-7ubuntu0.5?arch=amd64&distro=ubuntu-26.04&upstream=perl"}, {"@id": "pkg:deb/ubuntu/perl@5.40.1-7ubuntu0.5?arch=amd64&distro=ubuntu-26.04"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libperl5.40@5.40.1-7ubuntu0.5?arch=amd64&distro=ubuntu-26.04&upstream=perl"}, {"@id": "pkg:deb/ubuntu/perl-base@5.40.1-7ubuntu0.5?arch=amd64&distro=ubuntu-26.04&upstream=perl"}, {"@id": "pkg:deb/ubuntu/perl@5.40.1-7ubuntu0.5?arch=amd64&distro=ubuntu-26.04"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The vulnerable Module::Load module is in perl-modules, not in perl-base, perl or libperl5.40."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-151129"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-modules-5.40@5.40.1-7ubuntu0.5?arch=all&distro=ubuntu-26.04&upstream=perl"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-modules-5.40@5.40.1-7ubuntu0.5?arch=all&distro=ubuntu-26.04&upstream=perl"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "perl-modules-5.40 is in the PyTorch base image, and neither NCCL check runs perl or uses Module::Load."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-151129"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.38.2-3.2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=perl"}]},
+        {"@id": "pkg:oci/gpu-reset", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.38.2-3.2ubuntu0.7?arch=amd64&distro=ubuntu-24.04&upstream=perl"}]},
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.40.1-7ubuntu0.4?arch=amd64&distro=ubuntu-26.04&upstream=perl"}]},
+        {"@id": "pkg:oci/metadata-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.34.0-3ubuntu1.11?arch=amd64&distro=ubuntu-22.04&upstream=perl"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.38.2-3.2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=perl"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libperl5.40@5.40.1-7ubuntu0.5?arch=amd64&distro=ubuntu-26.04&upstream=perl"}, {"@id": "pkg:deb/ubuntu/perl-base@5.40.1-7ubuntu0.5?arch=amd64&distro=ubuntu-26.04&upstream=perl"}, {"@id": "pkg:deb/ubuntu/perl@5.40.1-7ubuntu0.5?arch=amd64&distro=ubuntu-26.04"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libperl5.40@5.40.1-7ubuntu0.5?arch=amd64&distro=ubuntu-26.04&upstream=perl"}, {"@id": "pkg:deb/ubuntu/perl-base@5.40.1-7ubuntu0.5?arch=amd64&distro=ubuntu-26.04&upstream=perl"}, {"@id": "pkg:deb/ubuntu/perl@5.40.1-7ubuntu0.5?arch=amd64&distro=ubuntu-26.04"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The vulnerable Module::Load module is in perl-modules, not in perl-base, perl or libperl5.40."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-151185"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/vim-common@2%3A9.1.2141-1ubuntu4.10?arch=all&distro=ubuntu-26.04&upstream=vim"}, {"@id": "pkg:deb/ubuntu/vim-runtime@2%3A9.1.2141-1ubuntu4.10?arch=all&distro=ubuntu-26.04&upstream=vim"}, {"@id": "pkg:deb/ubuntu/vim-tiny@2%3A9.1.2141-1ubuntu4.10?arch=amd64&distro=ubuntu-26.04&upstream=vim"}, {"@id": "pkg:deb/ubuntu/vim@2%3A9.1.2141-1ubuntu4.10?arch=amd64&distro=ubuntu-26.04"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/vim-common@2%3A9.1.2141-1ubuntu4.10?arch=all&distro=ubuntu-26.04&upstream=vim"}, {"@id": "pkg:deb/ubuntu/vim-runtime@2%3A9.1.2141-1ubuntu4.10?arch=all&distro=ubuntu-26.04&upstream=vim"}, {"@id": "pkg:deb/ubuntu/vim-tiny@2%3A9.1.2141-1ubuntu4.10?arch=amd64&distro=ubuntu-26.04&upstream=vim"}, {"@id": "pkg:deb/ubuntu/vim@2%3A9.1.2141-1ubuntu4.10?arch=amd64&distro=ubuntu-26.04"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "vim is in the PyTorch base image, and neither NCCL check runs vim."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-154165"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.7.4-1ubuntu0.5?arch=amd64&distro=ubuntu-26.04&upstream=expat"}, {"@id": "pkg:deb/ubuntu/libexpat1@2.7.4-1ubuntu0.5?arch=amd64&distro=ubuntu-26.04&upstream=expat"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libexpat1-dev@2.7.4-1ubuntu0.5?arch=amd64&distro=ubuntu-26.04&upstream=expat"}, {"@id": "pkg:deb/ubuntu/libexpat1@2.7.4-1ubuntu0.5?arch=amd64&distro=ubuntu-26.04&upstream=expat"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Python links libexpat, but neither NCCL check uses Expat to parse XML. The checks do not use the headers or static library in libexpat1-dev."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-48959"},
+      "timestamp": "2026-12-15T06:21:13Z",
+      "products": [
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.40.1-7ubuntu0.4?arch=amd64&distro=ubuntu-26.04&upstream=perl"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The perl-base package in log-collector does not include the IO::Uncompress::Unzip module."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-48961"},
+      "timestamp": "2026-12-15T06:21:13Z",
+      "products": [
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.40.1-7ubuntu0.4?arch=amd64&distro=ubuntu-26.04&upstream=perl"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The perl-base package in log-collector does not include the zipdetails program."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-48962"},
+      "timestamp": "2026-12-15T06:21:13Z",
+      "products": [
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.40.1-7ubuntu0.4?arch=amd64&distro=ubuntu-26.04&upstream=perl"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The perl-base package in log-collector does not include the File::GlobMapper module."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-7017"},
+      "timestamp": "2026-12-15T06:21:13Z",
+      "products": [
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.40.1-7ubuntu0.4?arch=amd64&distro=ubuntu-26.04&upstream=perl"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The perl-base package in log-collector does not include the HTTP::Tiny module."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-76642"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/libmount1@2.39.3-9ubuntu6.6?arch=amd64&distro=ubuntu-24.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/mount@2.39.3-9ubuntu6.6?arch=amd64&distro=ubuntu-24.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/util-linux@2.39.3-9ubuntu6.6?arch=amd64&distro=ubuntu-24.04"}]},
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/libmount1@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/mount@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/util-linux@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/libmount1@2.39.3-9ubuntu6.6?arch=amd64&distro=ubuntu-24.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/mount@2.39.3-9ubuntu6.6?arch=amd64&distro=ubuntu-24.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/util-linux@2.39.3-9ubuntu6.6?arch=amd64&distro=ubuntu-24.04"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libmount1@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/mount@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/util-linux@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libmount1@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/mount@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/util-linux@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "No process of the image runs mount or loads libmount, which have the vulnerable post-mount hooks."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-76642"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/bsdutils@1%3A2.39.3-9ubuntu6.6?arch=amd64&distro=ubuntu-24.04&upstream=util-linux%402.39.3-9ubuntu6.6"}, {"@id": "pkg:deb/ubuntu/libblkid1@2.39.3-9ubuntu6.6?arch=amd64&distro=ubuntu-24.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/libsmartcols1@2.39.3-9ubuntu6.6?arch=amd64&distro=ubuntu-24.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/libuuid1@2.39.3-9ubuntu6.6?arch=amd64&distro=ubuntu-24.04&upstream=util-linux"}]},
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/bsdutils@1%3A2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux%402.41.3-3ubuntu2.2"}, {"@id": "pkg:deb/ubuntu/libblkid1@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/libsmartcols1@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/libuuid1@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/login@1%3A4.16.0-2%2Breally2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux%402.41.3-3ubuntu2.2"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/bsdutils@1%3A2.39.3-9ubuntu6.6?arch=amd64&distro=ubuntu-24.04&upstream=util-linux%402.39.3-9ubuntu6.6"}, {"@id": "pkg:deb/ubuntu/libblkid1@2.39.3-9ubuntu6.6?arch=amd64&distro=ubuntu-24.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/libsmartcols1@2.39.3-9ubuntu6.6?arch=amd64&distro=ubuntu-24.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/libuuid1@2.39.3-9ubuntu6.6?arch=amd64&distro=ubuntu-24.04&upstream=util-linux"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/bsdutils@1%3A2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux%402.41.3-3ubuntu2.2"}, {"@id": "pkg:deb/ubuntu/libblkid1@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/libsmartcols1@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/libuuid1@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/login@1%3A4.16.0-2%2Breally2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux%402.41.3-3ubuntu2.2"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/bsdutils@1%3A2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux%402.41.3-3ubuntu2.2"}, {"@id": "pkg:deb/ubuntu/libblkid1@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/libsmartcols1@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/libuuid1@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/login@1%3A4.16.0-2%2Breally2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux%402.41.3-3ubuntu2.2"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The vulnerable post-mount hooks are in libmount and mount, not in this package."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-78408"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/util-linux@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/util-linux@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/util-linux@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "log-collector does not run nsenter. nsenter is in util-linux of the PyTorch base image, and neither NCCL check runs nsenter."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-78408"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/bsdutils@1%3A2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux%402.41.3-3ubuntu2.2"}, {"@id": "pkg:deb/ubuntu/libblkid1@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/libmount1@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/libsmartcols1@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/libuuid1@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/login@1%3A4.16.0-2%2Breally2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux%402.41.3-3ubuntu2.2"}, {"@id": "pkg:deb/ubuntu/mount@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/bsdutils@1%3A2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux%402.41.3-3ubuntu2.2"}, {"@id": "pkg:deb/ubuntu/libblkid1@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/libmount1@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/libsmartcols1@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/libuuid1@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/login@1%3A4.16.0-2%2Breally2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux%402.41.3-3ubuntu2.2"}, {"@id": "pkg:deb/ubuntu/mount@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/bsdutils@1%3A2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux%402.41.3-3ubuntu2.2"}, {"@id": "pkg:deb/ubuntu/libblkid1@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/libmount1@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/libsmartcols1@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/libuuid1@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}, {"@id": "pkg:deb/ubuntu/login@1%3A4.16.0-2%2Breally2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux%402.41.3-3ubuntu2.2"}, {"@id": "pkg:deb/ubuntu/mount@2.41.3-3ubuntu2.2?arch=amd64&distro=ubuntu-26.04&upstream=util-linux"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The vulnerable nsenter option is in the util-linux package, not in this package. The vulnerable nsenter program is in util-linux, not in this package."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-82560"},
+      "timestamp": "2026-12-07T04:50:33Z",
+      "products": [
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.38.2-3.2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=perl"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.38.2-3.2ubuntu0.6?arch=amd64&distro=ubuntu-24.04&upstream=perl"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The vulnerable code is in the Pod::Text module of perl and needs a crafted POD document. No NVSentinel process formats POD documentation."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-84243"},
+      "timestamp": "2026-12-15T06:24:01Z",
+      "products": [
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/libc-bin@2.39-0ubuntu8.9?arch=amd64&distro=ubuntu-24.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc6@2.39-0ubuntu8.9?arch=amd64&distro=ubuntu-24.04&upstream=glibc"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/libc-bin@2.39-0ubuntu8.9?arch=amd64&distro=ubuntu-24.04&upstream=glibc"}, {"@id": "pkg:deb/ubuntu/libc6@2.39-0ubuntu8.9?arch=amd64&distro=ubuntu-24.04&upstream=glibc"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_cannot_be_controlled_by_adversary",
+      "impact_statement": "The gettext issue requires control of LANGUAGE and a message catalog that the process can read. The default NVSentinel pod specifications do not take LANGUAGE from workloads."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-84786"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl-provider-legacy@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl-provider-legacy@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "OpenSSL is loaded only by the ssl and hashlib modules of Python in preflight-nccl-allreduce, which do not use DANE. No process of preflight-nccl-loopback loads OpenSSL."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-85091"},
+      "timestamp": "2026-11-16T00:00:00Z",
+      "products": [
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/zlib1g@1%3A1.3.dfsg-3.1ubuntu2.2?arch=amd64&distro=ubuntu-24.04&upstream=zlib"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/zlib1g@1%3A1.3.dfsg-3.1ubuntu2.2?arch=amd64&distro=ubuntu-24.04&upstream=zlib"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The vulnerable code is in the gz* file functions of zlib, which no NVSentinel process calls. zlib1g-dev holds only headers and a static library."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-86145"},
+      "timestamp": "2026-11-16T00:00:00Z",
+      "products": [
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/libpcre2-8-0@10.42-4ubuntu2.1?arch=amd64&distro=ubuntu-24.04&upstream=pcre2"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/libpcre2-8-0@10.42-4ubuntu2.1?arch=amd64&distro=ubuntu-24.04&upstream=pcre2"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "libpcre2-8 is a library of the base image that no NVSentinel process loads."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-88823"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl-provider-legacy@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl-provider-legacy@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "OpenSSL is loaded only by the ssl and hashlib modules of Python in preflight-nccl-allreduce, which do not use AES-GCM-SIV. No process of preflight-nccl-loopback loads OpenSSL."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-89157"},
+      "timestamp": "2026-11-16T00:00:00Z",
+      "products": [
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/libpcre2-8-0@10.42-4ubuntu2.1?arch=amd64&distro=ubuntu-24.04&upstream=pcre2"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/libpcre2-8-0@10.42-4ubuntu2.1?arch=amd64&distro=ubuntu-24.04&upstream=pcre2"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "libpcre2-8 is a library of the base image that no NVSentinel process loads."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-89161"},
+      "timestamp": "2026-11-16T00:00:00Z",
+      "products": [
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:deb/ubuntu/libpcre2-8-0@10.42-4ubuntu2.1?arch=amd64&distro=ubuntu-24.04&upstream=pcre2"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:deb/ubuntu/libpcre2-8-0@10.42-4ubuntu2.1?arch=amd64&distro=ubuntu-24.04&upstream=pcre2"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "libpcre2-8 is a library of the base image that no NVSentinel process loads."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-9538"},
+      "timestamp": "2026-12-15T06:21:13Z",
+      "products": [
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/perl-base@5.40.1-7ubuntu0.4?arch=amd64&distro=ubuntu-26.04&upstream=perl"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The perl-base package in log-collector does not include the Archive::Tar module. The collector uses GNU tar."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-95619"},
+      "timestamp": "2026-12-21T10:47:09Z",
+      "products": [
+        {"@id": "pkg:oci/metadata-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/libstdc%2B%2B6@12.3.0-1ubuntu1~22.04.3?arch=amd64&distro=ubuntu-22.04&upstream=gcc-12"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "No process of metadata-collector loads libstdc++6: its Go binary links only libc, and only the apt utilities in the base image link libstdc++.so.6."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-95619"},
+      "timestamp": "2026-12-21T10:47:09Z",
+      "products": [
+        {"@id": "pkg:oci/metadata-collector", "subcomponents": [{"@id": "pkg:deb/ubuntu/gcc-12-base@12.3.0-1ubuntu1~22.04.3?arch=amd64&distro=ubuntu-22.04&upstream=gcc-12"}, {"@id": "pkg:deb/ubuntu/libgcc-s1@12.3.0-1ubuntu1~22.04.3?arch=amd64&distro=ubuntu-22.04&upstream=gcc-12"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The vulnerable aligned operator new code is in libstdc++, not in gcc-12-base (documentation only) or libgcc-s1."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-95691"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl-provider-legacy@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl-provider-legacy@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "OpenSSL is loaded only by the ssl and hashlib modules of Python in preflight-nccl-allreduce, which do not use QUIC. No process of preflight-nccl-loopback loads OpenSSL."
+    },
+    {
+      "vulnerability": {"name": "CVE-2026-95692"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl-provider-legacy@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:deb/ubuntu/libssl3t64@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl-provider-legacy@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04&upstream=openssl"}, {"@id": "pkg:deb/ubuntu/openssl@3.5.5-1ubuntu3.7?arch=amd64&distro=ubuntu-26.04"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "OpenSSL is loaded only by the ssl and hashlib modules of Python in preflight-nccl-allreduce, which do not use AES-GCM-SIV. No process of preflight-nccl-loopback loads OpenSSL."
+    },
+    {
+      "vulnerability": {"name": "GHSA-wf93-45jw-7689"},
+      "timestamp": "2026-12-04T09:23:22Z",
+      "products": [
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:pypi/pip@26.0.1"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:pypi/pip@26.0.1"}]},
+        {"@id": "pkg:oci/gpu-health-monitor", "subcomponents": [{"@id": "pkg:pypi/pip@24.0"}]},
+        {"@id": "pkg:oci/preflight-dcgm-diag", "subcomponents": [{"@id": "pkg:pypi/pip@24.0"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "pip is in the base image, inside Nsight Systems and in /opt/venv, where python3 -m venv installs it. No NVSentinel process runs or imports it."
+    },
+    {
+      "vulnerability": {"name": "GO-2026-5026"},
+      "timestamp": "2026-12-07T11:03:47Z",
+      "products": [
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:golang/golang.org/x/net@v0.56.0"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_cannot_be_controlled_by_adversary",
+      "impact_statement": "kubectl connects only to the API server of its in-cluster configuration, and does not make access decisions from host names."
+    },
+    {
+      "vulnerability": {"name": "GO-2026-6603"},
+      "timestamp": "2026-12-04T09:23:22Z",
+      "products": [
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:golang/golang.org/x/net@v0.56.0"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "In log-collector, the vulnerable code is the HTTP/2 server code in kubectl, which log-collector runs only as a client."
+    },
+    {
+      "vulnerability": {"name": "GO-2026-6610"},
+      "timestamp": "2026-12-04T09:23:22Z",
+      "products": [
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:golang/golang.org/x/net@v0.56.0"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "In log-collector, the problem affects kubectl only as a reverse proxy, and log-collector never runs kubectl proxy or port-forward."
+    },
+    {
+      "vulnerability": {"name": "GO-2026-6611"},
+      "timestamp": "2026-11-16T00:00:00Z",
+      "products": [
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:golang/golang.org/x/net@v0.56.0"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_cannot_be_controlled_by_adversary",
+      "impact_statement": "The vulnerable code in kubectl needs a malicious HTTP/2 peer. In log-collector, the only peer is the Kubernetes API server, which kubectl authenticates with TLS."
+    },
+    {
+      "vulnerability": {"name": "GO-2026-6612"},
+      "timestamp": "2026-12-04T09:23:22Z",
+      "products": [
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:golang/golang.org/x/net@v0.56.0"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "In log-collector, the vulnerable code is the HTTP/2 server code in kubectl, which log-collector runs only as a client."
+    },
+    {
+      "vulnerability": {"name": "GO-2026-6617"},
+      "timestamp": "2026-12-04T09:23:22Z",
+      "products": [
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:golang/golang.org/x/net@v0.56.0"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "In log-collector, the vulnerable code is the HTTP/2 server code in kubectl, which log-collector runs only as a client."
+    },
+    {
+      "vulnerability": {"name": "GO-2026-7037"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.10"}, {"@id": "pkg:golang/stdlib@1.27.3"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:golang/stdlib@1.27.4"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:golang/stdlib@1.27.4"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "In log-collector, kubectl runs only as a client for get pods and exec (not as a proxy or multipart form parser), and /usr/bin/pebble from the Ubuntu base image is never run. wandb-core is in the PyTorch base image. Only the wandb Python package starts it, and neither NCCL check uses wandb."
+    },
+    {
+      "vulnerability": {"name": "GO-2026-7038"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:golang/stdlib@1.27.3"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:golang/stdlib@1.27.4"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:golang/stdlib@1.27.4"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Go 1.27.3 is in /usr/bin/pebble of the Ubuntu base image, which log-collector never runs. wandb-core is in the PyTorch base image. Only the wandb Python package starts it, and neither NCCL check uses wandb."
+    },
+    {
+      "vulnerability": {"name": "GO-2026-7051"},
+      "timestamp": "2026-12-21T10:47:09Z",
+      "products": [
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:golang/golang.org/x/net@v0.56.0"}, {"@id": "pkg:golang/stdlib@1.26.10"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_cannot_be_controlled_by_adversary",
+      "impact_statement": "In log-collector, kubectl connects only to the Kubernetes API server from its in-cluster configuration, so an attacker cannot supply a long invalid Unicode hostname."
+    },
+    {
+      "vulnerability": {"name": "GO-2026-7051"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:golang/stdlib@1.27.3"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:golang/golang.org/x/net@v0.63.0"}, {"@id": "pkg:golang/stdlib@1.27.4"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:golang/golang.org/x/net@v0.63.0"}, {"@id": "pkg:golang/stdlib@1.27.4"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Go 1.27.3 is in /usr/bin/pebble of the Ubuntu base image, which log-collector never runs. wandb-core is in the PyTorch base image. Only the wandb Python package starts it, and neither NCCL check uses wandb."
+    },
+    {
+      "vulnerability": {"name": "GO-2026-7052"},
+      "timestamp": "2026-12-28T18:35:47Z",
+      "products": [
+        {"@id": "pkg:oci/log-collector", "subcomponents": [{"@id": "pkg:golang/stdlib@1.26.10"}, {"@id": "pkg:golang/stdlib@1.27.3"}]},
+        {"@id": "pkg:oci/preflight-nccl-allreduce", "subcomponents": [{"@id": "pkg:golang/stdlib@1.27.4"}]},
+        {"@id": "pkg:oci/preflight-nccl-loopback", "subcomponents": [{"@id": "pkg:golang/stdlib@1.27.4"}]}
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "In log-collector, kubectl runs only as a client and never runs kubectl proxy or port-forward, and /usr/bin/pebble from the Ubuntu base image is never run. wandb-core is in the PyTorch base image. Only the wandb Python package starts it, and neither NCCL check uses wandb."
+    }
+  ]
+}

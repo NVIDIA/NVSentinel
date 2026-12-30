@@ -1,0 +1,350 @@
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+replicaCount: 1
+
+# Log level for the janitor-provider (debug, info, warn or error). Defaults to info; any other value falls back to info.
+logLevel: info
+
+# Image configuration
+image:
+  repository: ghcr.io/nvidia/nvsentinel/janitor-provider
+  pullPolicy: IfNotPresent
+  tag: ""
+
+nameOverride: ""
+fullnameOverride: "janitor-provider"
+
+serviceAccount:
+  # Specifies whether a service account should be created
+  create: true
+  # Automatically mount a ServiceAccount's API credentials?
+  automount: true
+  # Annotations to add to the service account
+  annotations: {}
+  # The name of the service account to use.
+  # If not set and create is true, a name is generated using the fullname template
+  name: ""
+
+podAnnotations: {}
+podLabels: {}
+
+resources: {}
+  # We usually recommend not to specify default resources and to leave this as a conscious
+  # choice for the user. This also increases chances charts run on environments with little
+  # resources, such as Minikube. If you do want to specify resources, uncomment the following
+  # lines, adjust them as necessary, and remove the curly braces after 'resources:'.
+  # limits:
+  #   cpu: 100m
+  #   memory: 128Mi
+  # requests:
+  #   cpu: 100m
+  #   memory: 128Mi
+
+readinessProbe:
+  httpGet:
+    path: /healthz
+    port: metrics
+  initialDelaySeconds: 5
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+nodeSelector: {}
+
+# Pod priority for this component. Overridden by the matching global when that is set.
+priorityClassName: ""
+
+tolerations: []
+
+affinity: {}
+
+service:
+  port: 50051
+
+extraEnv: []
+
+# gRPC TLS configuration for the provider server
+tls:
+  # Enable TLS for the gRPC server
+  enabled: true
+  # Directory where the TLS cert and key are mounted
+  certDir: "/etc/nvsentinel/janitor-provider/tls"
+  # cert-manager Issuer name (uses the janitor's self-signed issuer by default)
+  issuerName: "janitor-selfsigned-issuer"
+  # Name of the TLS Secret created by the Certificate resource.
+  # Defaults to "<fullname>-grpc-cert" if empty. Override this when using
+  # externally managed certificates to keep the secret name in sync with
+  # the janitor client's caSecretName.
+  secretName: ""
+
+# gRPC authentication configuration
+# When enabled, the provider validates incoming requests using
+# Kubernetes TokenReview API against projected SA tokens.
+auth:
+  # Enable TokenReview-based authentication for incoming gRPC requests
+  enabled: true
+  # The audience to validate in the TokenReview. Exactly one entry: the chart
+  # refuses to render with none, because that would turn authentication off.
+  # Must match the audience configured on the janitor's projected SA token volume.
+  audiences:
+    - "nvsentinel-csp-provider"
+  # Additional callers allowed to use the service, as canonical Kubernetes
+  # usernames: "system:serviceaccount:<namespace>:<name>". The janitor controller
+  # (janitorServiceAccountName, in this release's namespace) is always allowed,
+  # so list only a janitor that this chart does not ship. Entries are matched
+  # verbatim against the username TokenReview reports.
+  #
+  # A valid token for the audience above is not enough on its own: any pod can
+  # project a token for any audience. Only the identities named here, and the
+  # janitor, can reboot or terminate nodes.
+  allowedUsernames: []
+
+# Name of the ServiceAccount the janitor controller runs as, in this release's
+# namespace. It must match the janitor chart: janitor.serviceAccount.name when
+# that is set, otherwise the name the janitor chart generates ("janitor" unless
+# janitor.fullnameOverride changes it). The provider rejects every call from
+# any other identity, so the umbrella chart refuses to render when they differ.
+janitorServiceAccountName: "janitor"
+
+# Cloud Service Provider (CSP) Configuration
+# The janitor-provider module supports multiple cloud providers for node reboot operations
+# Configure the appropriate CSP for your environment
+csp:
+  # CSP provider type (kind, kwok, aws, gcp, azure, oci, nebius, lambda, akamai, verda, generic, label)
+  # - kind: For local development with kind clusters (simulated reboots)
+  # - kwok: For testing with kwok (simulated nodes)
+  # - aws: For AWS EKS clusters
+  # - gcp: For Google Cloud GKE clusters
+  # - azure: For Microsoft Azure AKS clusters
+  # - oci: For Oracle Cloud Infrastructure OKE clusters
+  # - nebius: For Nebius Managed Kubernetes (MK8s) clusters
+  # - lambda: For Lambda Cloud clusters (reboot = power cycle, terminate = terminate instance)
+  # - akamai: For Akamai Cloud (LKE) clusters (reboot = instance reboot, terminate = recycle the LKE node)
+  # - verda: For Verda Cloud Instant Clusters (reboot = force shutdown, then boot of the node's VM; no terminate)
+  # - generic: For bare-metal / on-premises clusters (reboots via privileged Job)
+  # - label: Request reboot/terminate by labeling the Node (default keys are NKE)
+  provider: "kind"
+
+  # Generic provider configuration (only used when provider=generic)
+  generic:
+    # Container image used for the reboot Job
+    rebootImage: "public.ecr.aws/docker/library/busybox:1.37.0"
+    # Use the Linux Magic SysRq trigger for an immediate kernel reboot instead of
+    # running chroot /host reboot. Only enable this when target nodes support
+    # Linux Magic SysRq and their kernel/config permissions allow an immediate
+    # reboot through /proc/sysrq-trigger.
+    useSysrqReboot: false
+    # Namespace for reboot Jobs (defaults to the janitor-provider's namespace)
+    rebootJobNamespace: ""
+    # TTL in seconds for completed reboot Jobs (auto-cleanup)
+    rebootJobTTLSeconds: 3600
+    # Comma-separated image pull secret names for the reboot Job (optional)
+    imagePullSecrets: ""
+    # Write a reboot attribution message to the node's syslog before rebooting
+    writeSyslog: false
+    # PriorityClass for the reboot Job's pod (optional), e.g. system-node-critical so the
+    # kubelet admits the pod on a node under DiskPressure. Empty sets no priority class.
+    rebootJobPriorityClassName: ""
+
+  # Label provider configuration (only used when provider=label)
+  # Requests reboot/terminate by labeling the Node. An external controller
+  # running on the Kubernetes control plane watches the labels and performs
+  # the action. After reboot completion, that controller MUST remove the
+  # reboot label. The node is ready once the reboot label is gone and the
+  # node's boot ID has changed.
+  label:
+    # Node label spec used to request a reboot (key=value)
+    rebootKey: "nke.nvidia.com/reboot=requested-by-nvsentinel"
+    # Node label spec used to request termination (key=value)
+    terminateKey: "nke.nvidia.com/terminate=requested-by-nvsentinel"
+
+  # AWS-specific configuration (only required when provider=aws)
+  aws:
+    # AWS region where the EKS cluster is running
+    # This is required for EC2 API calls to reboot nodes
+    # Example: us-east-1, us-west-2, eu-west-1
+    region: ""
+    # AWS Account ID (required for IRSA - IAM Roles for Service Accounts)
+    # Example: "123456789012"
+    accountId: ""
+    # IAM Role name for the janitor service account (IRSA)
+    # This role should have permissions to call EC2 RebootInstances and TerminateInstances
+    # Example: "eks-cluster-name-janitor" or "nvsentinel-janitor-role"
+    iamRoleName: ""
+    # Note: AWS credentials are typically provided via:
+    # - IAM roles for service accounts (IRSA) - RECOMMENDED for EKS
+    #   Requires accountId and iamRoleName to be set
+    #   The IAM role must have ec2:RebootInstances and ec2:TerminateInstances permissions
+
+  # Google Cloud Platform (GCP) specific configuration (only required when provider=gcp)
+  gcp:
+    # GCP project ID where the GKE cluster is running
+    # This is used for Compute Engine API calls
+    project: ""
+    # GCP zone where the GKE cluster nodes are located
+    # Example: us-central1-a, us-west1-b, europe-west1-c
+    zone: ""
+    # GCP Service Account email for Workload Identity (without @project.iam.gserviceaccount.com)
+    # Example: "nvsentinel-janitor" (will be formatted as nvsentinel-janitor@project-id.iam.gserviceaccount.com)
+    # This service account must have compute.instances.reset permission
+    serviceAccount: ""
+    # Note: GCP credentials are typically provided via:
+    # - Workload Identity - RECOMMENDED for GKE
+    #   Requires project and serviceAccount to be set
+    #   The GCP SA must have roles/compute.instanceAdmin.v1 or compute.instances.reset permission
+    #   Must bind Kubernetes SA to GCP SA: gcloud iam service-accounts add-iam-policy-binding
+
+  # Microsoft Azure specific configuration (only required when provider=azure)
+  azure:
+    # Azure subscription ID containing the AKS cluster
+    # Required for Azure Resource Manager API calls
+    subscriptionId: ""
+    # Azure resource group name containing the AKS cluster
+    # This can often be auto-detected from node provider IDs
+    resourceGroup: ""
+    # Azure region/location where the AKS cluster is deployed
+    # Example: eastus, westus2, westeurope
+    location: ""
+    # Azure Managed Identity Client ID for Workload Identity
+    # Example: "12345678-1234-1234-1234-123456789012"
+    # This managed identity must have Virtual Machine Contributor role or restart permission
+    clientId: ""
+    # Note: Azure credentials are typically provided via:
+    # - Managed Identity (Workload Identity) - RECOMMENDED for AKS
+    #   Requires clientId to be set
+    #   The managed identity must have Microsoft.Compute/virtualMachines/restart/action permission
+    #   Must create federated identity credential for the Kubernetes service account
+
+  # Oracle Cloud Infrastructure (OCI) specific configuration (only required when provider=oci)
+  oci:
+    # OCI region where the OKE cluster is running
+    # Example: us-ashburn-1, us-phoenix-1, uk-london-1
+    region: ""
+    # OCI compartment OCID containing the cluster resources
+    # Format: ocid1.compartment.oc1..aaa...
+    compartment: ""
+    # Path to OCI credentials file (optional, uses workload identity by default)
+    credentialsFile: ""
+    # OCI profile name in credentials file (default: DEFAULT)
+    profile: "DEFAULT"
+    # OCI Principal OCID for Workload Identity
+    # Format: ocid1.principal.oc1..aaa...
+    # This is the OCID of the dynamic group or service principal
+    principalId: ""
+    # Note: OCI credentials are typically provided via:
+    # - OKE Workload Identity - RECOMMENDED for OKE (default)
+    #   Requires compartment and principalId to be set
+    #   The principal must have manage instance-family permission in compartment
+    #   Must create dynamic group with matching rule for the pod
+
+  # Nebius Managed Kubernetes (MK8s) specific configuration (only required when provider=nebius)
+  # Uses official Nebius Go SDK: github.com/nebius/gosdk
+  nebius:
+    # Path to service account key file (recommended for production)
+    # JSON format as documented at: https://github.com/nebius/gosdk#using-a-json-credentials-file
+    # Example: "/etc/nebius/sa-credentials.json"
+    # Set via NEBIUS_SA_KEY_FILE environment variable
+    serviceAccountKeyFile: ""
+    # Secret containing service account key (recommended for production with Kubernetes)
+    # The secret should contain the key file as 'sa-credentials.json'
+    # When set, automatically mounts at /etc/nebius and sets NEBIUS_SA_KEY_FILE
+    serviceAccountKeySecret: ""
+    # Direct IAM token (for testing only)
+    # Tokens expire and require manual refresh - not recommended for production
+    # Set via NEBIUS_IAM_TOKEN environment variable
+    # Obtain token: nebius iam get-access-token
+    iamToken: ""
+    # Reference to secret containing IAM token (alternative to iamToken value)
+    # Example:
+    #   iamTokenSecretRef:
+    #     name: nebius-janitor-token
+    #     key: token
+    iamTokenSecretRef: {}
+    # Note: Nebius credentials are provided via environment variables:
+    # - NEBIUS_SA_KEY_FILE: Path to service account credentials JSON file (recommended)
+    #   The service account must have compute.instances.stop and compute.instances.start permissions
+    # - NEBIUS_IAM_TOKEN: Direct IAM token (for testing only)
+
+  # Lambda Cloud specific configuration (only required when provider=lambda)
+  # Reboot maps to the power-cycle operation, terminate to the terminate operation.
+  lambda:
+    # apiEndpoint overrides the Lambda Cloud API base URL, set via LAMBDA_API_ENDPOINT.
+    # Must be https, and the host is checked in code against a fixed allowlist,
+    # so an unapproved host fails at startup.
+    apiEndpoint: ""
+    # endpointOverride points the provider at a fake Lambda API for tests, set
+    # via LAMBDA_API_ENDPOINT_OVERRIDE, and replaces apiEndpoint. It can use http
+    # and any host, because no credential is sent.
+    endpointOverride: ""
+    # apiKeySecretRef names the Secret containing the LAMBDA_API_KEY env var.
+    # Required when provider=lambda unless workloadIdentity.identityLRN or
+    # endpointOverride is set;
+    # plaintext key values are not supported. The key needs permission to power
+    # cycle and terminate instances.
+    # Example:
+    #   apiKeySecretRef:
+    #     name: lambda-api-key
+    #     key: LAMBDA_API_KEY
+    apiKeySecretRef:
+      name: ""
+      key: "LAMBDA_API_KEY"
+
+    # workloadIdentity authenticates with a short-lived token instead of a
+    # static key, so no Lambda credential is stored in the cluster. Setting
+    # identityLRN annotates the ServiceAccount and apiKeySecretRef is no longer
+    # required. See docs/configuration/janitor-provider.md.
+    workloadIdentity:
+      # identityLRN is the service identity to assume, in the form
+      # lrn:iam:identity:<id>, e.g. "lrn:iam:identity:3cd2d107c6a347eeb0ef9498820d637d".
+      # It needs permission to power cycle and terminate instances, and must
+      # trust this cluster's ServiceAccount.
+      identityLRN: ""
+
+  # Akamai Cloud specific configuration (only required when provider=akamai)
+  # Reboot maps to the instance reboot operation. Terminate recycles the LKE node,
+  # which deletes it and provisions a replacement, or deletes a standalone instance.
+  akamai:
+    # apiEndpoint overrides the Akamai Cloud API base URL, set via AKAMAI_API_ENDPOINT.
+    # Must be https, and the host is checked in code against a fixed host
+    # allowlist (api.linode.com) with the /v4 path, so any other host or path
+    # fails at startup.
+    apiEndpoint: ""
+    # apiTokenSecretRef names the Secret containing the LINODE_TOKEN env var.
+    # Required when provider=akamai; plaintext token values are not supported.
+    # The token needs the linodes:read_write scope (reboot, delete) and the lke:read_write scope (LKE recycle).
+    # Example:
+    #   apiTokenSecretRef:
+    #     name: akamai-api-token
+    #     key: LINODE_TOKEN
+    apiTokenSecretRef:
+      name: ""
+      key: "LINODE_TOKEN"
+
+  verda:
+    # clusterId is the UUID of the Verda Instant Cluster that runs NVSentinel,
+    # set via VERDA_CLUSTER_ID. Required when provider=verda.
+    clusterId: ""
+    # credentialsSecretRef names the Secret that holds the client ID and secret
+    # of the project's Verda Cloud API credentials. Required when provider=verda.
+    # Example:
+    #   credentialsSecretRef:
+    #     name: verda-api-credentials
+    #     clientIdKey: client_id
+    #     clientSecretKey: client_secret
+    credentialsSecretRef:
+      name: ""
+      clientIdKey: "client_id"
+      clientSecretKey: "client_secret"
+

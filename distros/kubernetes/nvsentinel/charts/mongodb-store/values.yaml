@@ -1,0 +1,569 @@
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Feature flags to switch between Bitnami MongoDB and Percona MongoDB Operator
+# Due to Helm limitations, both flags must be explicitly set when switching modes
+# 
+# Default (Bitnami MongoDB - backward compatible):
+#   global.mongodbStore.enabled: true
+#   mongodb-store.useBitnami: true           # Default
+#   mongodb-store.usePerconaOperator: false  # Default
+# 
+# Percona MongoDB Operator:
+#   global.mongodbStore.enabled: true
+#   mongodb-store.useBitnami: false          # Must explicitly disable
+#   mongodb-store.usePerconaOperator: true   # Must explicitly enable
+#
+# IMPORTANT: These flags control which chart dependencies are loaded.
+# Both must be set correctly to avoid loading unnecessary charts.
+
+useBitnami: true
+usePerconaOperator: false
+
+# bundlePerconaOperator: set to false to skip deploying the vendored psmdb-operator
+# chart while still enabling the Percona backend (usePerconaOperator: true). Use this
+# when an operator from an external catalog, such as the OpenShift OperatorHub,
+# already manages the PerconaServerMongoDB CRD and controller in the cluster.
+# Left unset, usePerconaOperator alone keeps controlling the operator dependency, so
+# existing installations are unaffected. Do not set this key to true: it overrides
+# usePerconaOperator and force-enables the operator dependency even when the
+# Bitnami backend is selected, deploying an operator with no CR for it to manage.
+# Must be a boolean (true/false), not a quoted string: the chart dependency
+# condition cannot parse a quoted value and silently falls back to
+# usePerconaOperator instead of failing. See
+# docs/configuration/mongodb-store.md#using-an-operator-from-an-external-catalog
+# for the namespace requirement, psmdb-operator.image.tag, and upgrade order.
+
+# TTL expireAfterSeconds. Default 2592000 (30d); production often 604800 (7d).
+# Also used for external Mongo. Unset/null → 2592000 (int(nil) is 0, immediate expiry).
+# Job name is create-mongodb-database-<seconds>-<hash> (-l app.kubernetes.io/name=create-mongodb-database).
+# When NVSentinel manages MongoDB indexes and global.faultQuarantine.enabled is true,
+# the fault-quarantine pod applies this expiry, and the HealthEvents TTL index is four times it. See
+# docs/configuration/mongodb-store.md#expiry-with-fault-quarantine.
+collectionExpirySeconds: 2592000
+
+# PVC size. Default 8Gi is for development.
+# Bitnami: mongodb.persistence.size
+# Percona: psmdb-db.replsets.rs0.volumeSpec.pvc.resources.requests.storage
+# Existing Bound PVCs do not grow on helm upgrade (StatefulSet VCT is immutable).
+
+# Oplog size in MiB (MongoDB minimum 990). The operator computes this from
+# event rate, TTL, and the desired change-stream window; the chart does not
+# derive it from the PVC. See docs/configuration/mongodb-store.md#oplog-size.
+# Written into mongod startup so a new empty member starts at this size.
+# Keep the same integer in mongodb.extraFlags (--oplogSize=) and, when Percona
+# is on, in psmdb-db.replsets.rs0.configuration (replication.oplogSizeMB).
+# Helm fails if they differ. Do not mount a snippet mongodb.conf and do not
+# edit vendored Bitnami/Percona templates. Init Job still runs
+# replSetResizeOplog on live members. Not applied to external Mongo. The job
+# never shrinks an existing oplog unless oplogAllowShrink is true (truncating
+# the window drops change-stream resume tokens; see issue 1594).
+oplogSizeMB: 990
+oplogAllowShrink: false
+
+# SCRAM application user (created when mongodb.tls.enabled is false).
+# Instead of X.509 cert-based users, the Job creates a SCRAM-SHA-256 user
+# with readWrite access to the NVSentinel database.
+# NOTE: This only provisions the user in MongoDB. To use it, configure
+# MONGODB_URI with the SCRAM credentials (build the URL from this user, the resolved password, and host/db).
+scramAppUser:
+  username: nvsentinel
+  # Secret and key containing the application user password.
+  # Defaults to the MongoDB root password for out-of-the-box functionality.
+  # For production, set a dedicated secret with a separate password.
+  existingSecret: ""
+  passwordKey: "mongodb-root-password"
+
+# Common Job configuration (applies to both Bitnami and Percona)
+# If not set, falls back to mongodb.jobTolerations and mongodb.nodeSelector for backward compatibility
+job:
+  nodeSelector: {}
+  tolerations: []
+  # Deadline for the create-mongodb-database Job. A Job that exceeds it ends
+  # Failed and is not re-created by Helm, so keep it long enough for cold nodes
+  # where image pulls queue up before MongoDB can start.
+  # Set to 0 to omit the deadline.
+  # Raising the value does not restart a Job that already failed: delete the
+  # Job (kubectl delete job -l app.kubernetes.io/name=create-mongodb-database)
+  # and run helm upgrade again.
+  activeDeadlineSeconds: 1800
+
+# NetworkPolicy configuration
+networkPolicy:
+  # Additional namespaces permitted to scrape the mongodb_exporter metrics endpoint (port 9216).
+  # Applied only when usePerconaOperator=true. The release namespace is always permitted.
+  additionalScrapeNamespaces: []
+  # Additional ingress rules for the metrics endpoint (port 9216).
+  # Applied only when usePerconaOperator=true.
+  # Each entry is rendered directly under 'from:' in the port 9216 ingress rule.
+  # Example:
+  # additionalScrapeRules:
+  #   - namespaceSelector:
+  #       matchLabels:
+  #         kubernetes.io/metadata.name: monitoring
+  #     podSelector:
+  #       matchLabels:
+  #         app.kubernetes.io/name: prometheus
+  additionalScrapeRules: []
+
+# =============================================================================
+# Bitnami MongoDB Configuration (used when usePerconaOperator=false)
+# =============================================================================
+mongodb:
+  # Helper images for MongoDB operations
+  helperImages:
+    # kubectl image for the init containers below and the create-mongodb-database
+    # Job. Their scripts run under `sh -c` and use kubectl, head, base64, tr, cut,
+    # sed, grep and sleep, and write to /tmp. alpine/kubectl is Alpine with
+    # kubectl and busybox, published for amd64 and arm64. The image sets no
+    # user, so the containers set runAsUser themselves.
+    kubectl:
+      repository: docker.io/alpine/kubectl
+      tag: "1.37.2"
+      pullPolicy: IfNotPresent
+    # mongosh image for the mongo-client container of the create-mongodb-database
+    # Job. Its script runs under `sh -c` and uses cat, sleep and mongosh, and
+    # writes to /tmp. Leave repository and tag empty for the default,
+    # docker.io/percona/percona-server-mongodb:8.0.40-17, or set both. If only
+    # one is set, the other comes from ghcr.io/rtsp/docker-mongosh:2.5.2.
+    mongosh:
+      repository: ""
+      tag: ""
+      pullPolicy: IfNotPresent
+
+  # Selected by the metrics-access NetworkPolicy, which matches on this label.
+  podLabels:
+    nvsentinel.nvidia.com/managed: "true"
+  global:
+    imagePullSecrets: []
+  image:
+    registry: docker.io
+    repository: bitnamilegacy/mongodb
+    tag: 8.0.3-debian-12-r0
+    pullPolicy: IfNotPresent
+  
+  commonAnnotations:
+    dgxc.nvidia.com/resource-category: management
+
+  architecture: replicaset
+  replicaCount: 3
+
+  readinessProbe:
+    timeoutSeconds: 10
+    initialDelaySeconds: 60
+
+  replicaSetName: rs0
+
+  resources:
+    requests:
+      cpu: 1
+      memory: 1.5Gi
+    limits:
+      cpu: 1.5
+      memory: 2Gi
+
+  serviceAccount: 
+    name: "mongodb-sa"
+
+  networkPolicy:
+    enabled: false
+
+  persistentVolumeClaimRetentionPolicy:
+    enabled: true
+    whenDeleted: Retain
+    whenScaled: Retain
+  
+  persistence:
+    resourcePolicy: "keep"
+    size: &persistenceSize "8Gi"
+  
+  automountServiceAccountToken: true
+  
+  pdb:
+    # BOTH EMPTY ON PURPOSE. The subchart template then renders
+    # `maxUnavailable: 1`, which is Bitnami's documented behaviour for this
+    # case: "Defaults to 1 if both pdb.minAvailable and pdb.maxUnavailable are
+    # empty" (charts/mongodb/values.yaml, pdb.maxUnavailable).
+    #
+    # That default bounds VOLUNTARY DISRUPTIONS to one member at a time. It is
+    # not a quorum guarantee, and it is worth being exact about that:
+    #
+    #   replicaCount >= 3  evicting one leaves a majority, so quorum survives
+    #   replicaCount == 2  the majority of 2 is 2, so evicting one leaves no
+    #                      majority and the set loses its primary - one member
+    #                      away is already too many at this size
+    #   replicaCount == 1  the eviction IS the outage; there is no quorum to
+    #                      preserve, and permitting it is the deliberate trade -
+    #                      a drain that completes, against a budget that can
+    #                      never be satisfied
+    #
+    # It is still the right default because it is the tightest bound that
+    # permits any voluntary disruption at all, which is what a drain needs.
+    # Sizes where one eviction is unacceptable want their own value, not a
+    # budget that forbids every eviction.
+    #
+    # This block previously set `minAvailable: 2`, which is correct only at
+    # exactly replicaCount 3. Below 3 it can never be met, so disruptionsAllowed
+    # is 0 and any drain of the node hosting a member blocks indefinitely.
+    # Above 3 it is too permissive: at 5 members it allows 3 to go away, leaving
+    # 2, which loses quorum and makes the replica set read-only.
+    #
+    # DO NOT set maxUnavailable to a literal here. The template emits
+    # minAvailable whenever it is truthy AND maxUnavailable whenever that is
+    # truthy, so a literal here combines with an operator's own
+    # `pdb.minAvailable` into a PodDisruptionBudget carrying both fields, which
+    # the API server rejects as mutually exclusive. Leaving it empty keeps an
+    # explicit operator override working and still yields 1 by default.
+    minAvailable: ""
+    maxUnavailable: ""
+
+  # A string, not a list, so that each securityContext can be rendered by
+  # mongodb-store.bitnamiInitSecurityContext: the subchart renders this value
+  # as a template. The kubectl helper image sets no user, so the containers set
+  # runAsUser and runAsGroup themselves: the ones in podSecurityContext when it
+  # is enabled and sets them, otherwise 1001, the user the earlier Bitnami
+  # kubectl image ran them as. On OpenShift
+  # (global.compatibility.openshift.adaptSecurityContext) both are removed and
+  # the platform assigns them from the namespace's range. A list still works to
+  # replace these containers.
+  initContainers: |
+    - name: create-mongodb-credentials
+      image: "{{ .Values.helperImages.kubectl.repository }}:{{ .Values.helperImages.kubectl.tag }}"
+      imagePullPolicy: "{{ .Values.helperImages.kubectl.pullPolicy }}"
+      securityContext: {{- include "mongodb-store.bitnamiInitSecurityContext" $ | nindent 4 }}
+      command:
+        - sh
+        - -c
+        - |
+          set -e
+          
+          # Check if MongoDB credentials secret exists
+          secret=$(kubectl get secret mongodb -n {{ .Release.Namespace }} --ignore-not-found)
+          if [ -z "$secret" ]; then
+            echo "Secret mongodb does not exist, creating it with random values..."
+            
+            # Generate random passwords (32 chars, alphanumeric)
+            ROOT_PASSWORD=$(head -c 24 /dev/urandom | base64 | tr -d '+/=' | cut -c1-32)
+            REPLICA_SET_KEY=$(head -c 24 /dev/urandom | base64 | tr -d '+/=' | cut -c1-32)
+            
+            # Create the secret with annotation in a single command
+            kubectl create secret generic mongodb \
+              -n {{ .Release.Namespace }} \
+              --from-literal=mongodb-root-password="$ROOT_PASSWORD" \
+              --from-literal=mongodb-replica-set-key="$REPLICA_SET_KEY" \
+              --from-literal=mongodb-passwords="" \
+              --from-literal=mongodb-metrics-password="" \
+              --dry-run=client -o yaml | \
+              sed '/^metadata:/a\  annotations:\n    helm.sh/resource-policy: keep' | \
+              kubectl apply -f -
+            
+            echo "Secret mongodb created with random credentials."
+            echo "NOTE: These credentials will be preserved for data retention."
+          else
+            echo "Secret mongodb already exists, will reuse existing credentials..."
+            echo "This ensures data retention across reinstalls."
+          fi
+          
+          echo "MongoDB credentials initialization completed."
+          echo "=============================="
+
+    - name: create-certmanager-resources
+      image: "{{ .Values.helperImages.kubectl.repository }}:{{ .Values.helperImages.kubectl.tag }}"
+      imagePullPolicy: "{{ .Values.helperImages.kubectl.pullPolicy }}"
+      securityContext: {{- include "mongodb-store.bitnamiInitSecurityContext" $ | nindent 4 }}
+      command:
+        - sh
+        - -c
+        - |
+          set -e
+          {{- if not .Values.tls.enabled }}
+          echo "TLS is disabled, skipping cert-manager resource creation."
+          exit 0
+          {{- end }}
+          secret=$(kubectl get secret mongo-ca-secret -n {{ .Release.Namespace }} --ignore-not-found)
+          if [ -z "$secret" ]; then
+            echo "Secret mongo-ca-secret does not exist, creating it..."
+            SKIP_SECRET_CREATION=false
+          else
+            echo "Secret mongo-ca-secret already exists, skipping creation..."
+            SKIP_SECRET_CREATION=true
+          fi
+
+          if [ "$SKIP_SECRET_CREATION" = "false" ]; then
+            echo "Waiting for CA certificate to be ready..."
+            kubectl wait --for=condition=Ready certificate/mongo-root-ca -n {{ .Release.Namespace }} --timeout=300s
+
+            echo "Extracting CA certificate and key..."
+            kubectl get secret mongo-root-ca-secret -n {{ .Release.Namespace }} \
+              -o jsonpath="{.data.tls\.crt}" | base64 -d > /tmp/mongodb-ca-cert
+            kubectl get secret mongo-root-ca-secret -n {{ .Release.Namespace }} \
+              -o jsonpath="{.data.tls\.key}" | base64 -d > /tmp/mongodb-ca-key
+
+            echo "Creating mongo-ca-secret..."
+            kubectl create secret generic mongo-ca-secret -n {{ .Release.Namespace }} \
+              --from-file=mongodb-ca-cert=/tmp/mongodb-ca-cert \
+              --from-file=mongodb-ca-key=/tmp/mongodb-ca-key \
+              --dry-run=client -o yaml | kubectl apply -f -
+            echo "Secret mongo-ca-secret created."
+          fi
+          
+          echo "Waiting for mongo client cert to be ready..."
+          kubectl wait --for=condition=Ready certificate/mongo-app-client-cert -n {{ .Release.Namespace }} --timeout=300s
+
+          echo "=============================="
+          echo "cert-manager resources creation completed."
+          echo "=============================="
+
+  auth:
+    enabled: true
+    rootUser: root
+    # The initContainer will create this secret if it doesn't exist with
+    # random credentials, or reuse it if it exists (for data retention)
+    existingSecret: "mongodb"
+
+  tls:
+    enabled: true
+    mTLS:
+      enabled: true
+    mode: requireTLS
+    autoGenerated: false
+    existingSecret: "mongo-ca-secret"
+    replicaset:
+      existingSecrets:
+        - "mongo-server-cert-0"
+        - "mongo-server-cert-1"
+        - "mongo-server-cert-2"
+    
+    image:
+      registry: docker.io
+      repository: bitnamilegacy/nginx
+      tag: 1.27.2-debian-12-r2
+      pullPolicy: IfNotPresent
+
+  replicaSetHostnames: true
+
+  # The liveness and readiness probes run mongosh 9 times a minute, and each
+  # run opens 5 connections. The Bitnami image turns this value into
+  # systemLog.quiet, which drops four of the six lines that mongod logs for
+  # each connection, and the CMD lines of DDL commands. mongod still writes
+  # its log, with authentication results, slow queries and elections.
+  disableSystemLog: true
+
+  extraFlags:
+    - "--setParameter"
+    - "authenticationMechanisms=MONGODB-X509,SCRAM-SHA-256"
+    # Must match oplogSizeMB. Flags are appended after Bitnami's generated
+    # mongodb.conf, so dbPath/logpath stay intact. Do not set
+    # mongodb.existingConfigmap to a snippet file: the image then skips those
+    # settings and crashloops (--fork without --logpath).
+    - "--oplogSize=990"
+
+  tolerations: []
+  
+  nodeSelector: {}
+      
+  jobTolerations: []
+
+  arbiter:
+    enabled: false
+    # Selected by the metrics-access NetworkPolicy, which matches on this label.
+    podLabels:
+      nvsentinel.nvidia.com/managed: "true"
+
+  hidden:
+    # Selected by the metrics-access NetworkPolicy, which matches on this label.
+    podLabels:
+      nvsentinel.nvidia.com/managed: "true"
+
+  metrics:
+    enabled: true
+    image:
+      registry: docker.io
+      repository: bitnamilegacy/mongodb-exporter
+      tag: 0.41.2-debian-12-r1
+      pullSecrets: []
+    resources:
+      requests:
+        cpu: 200m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 192Mi
+    command:
+      - /bin/bash
+      - -ec
+    args:
+      - |
+        export HOSTNAME=$(hostname)
+        {{- if .Values.tls.enabled }}
+        /bin/mongodb_exporter --collector.diagnosticdata --collector.replicasetstatus --compatible-mode --mongodb.direct-connect --mongodb.global-conn-pool --web.listen-address ":9216" --mongodb.uri "mongodb://$MONGODB_ROOT_USER:$(echo $MONGODB_ROOT_PASSWORD | sed -r "s/@/%40/g;s/:/%3A/g")@${HOSTNAME}.mongodb-headless.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:27017/admin?tls=true&tlsCertificateKeyFile=/certs/mongodb.pem&tlsCAFile=/certs/mongodb-ca-cert&authMechanism=SCRAM-SHA-256&connectTimeoutMS=30000&serverSelectionTimeoutMS=30000"
+        {{- else }}
+        /bin/mongodb_exporter --collector.diagnosticdata --collector.replicasetstatus --compatible-mode --mongodb.direct-connect --mongodb.global-conn-pool --web.listen-address ":9216" --mongodb.uri "mongodb://$MONGODB_ROOT_USER:$(echo $MONGODB_ROOT_PASSWORD | sed -r "s/@/%40/g;s/:/%3A/g")@${HOSTNAME}.mongodb-headless.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:27017/admin?authMechanism=SCRAM-SHA-256&connectTimeoutMS=30000&serverSelectionTimeoutMS=30000"
+        {{- end }}
+
+# =============================================================================
+# Percona MongoDB Operator Configuration (used when usePerconaOperator=true)
+# =============================================================================
+
+# The operator version you intend to run, which is also crVersion and the init
+# image tag. This ASSERTS, it does not set: Helm resolves subchart values before
+# templates run, so set the three below as usual and set this to match. A render
+# that disagrees fails, which is what catches a partial edit. Empty disables the
+# assertion. Does not cover mongod: different version line, and the certified
+# pairing is only published at check.percona.com.
+psmdbVersion: ""
+
+# Also check the DEPLOYED crVersion from the bootstrap Job, which the render
+# cannot see. Off by default: grants the Job `get` on perconaservermongodbs.
+validateDeployedCrVersion: false
+
+psmdb-operator:
+  # Selected by the metrics-access NetworkPolicy, which matches on this label.
+  podLabels:
+    nvsentinel.nvidia.com/managed: "true"
+  nodeSelector: {}
+  tolerations: []
+
+psmdb-db:
+  nameOverride: mongodb
+  fullnameOverride: mongodb
+  replsets:
+    rs0:
+      name: rs0
+      size: 3
+      # Selected by the metrics-access NetworkPolicy, which matches on this label.
+      # The operator adds a label here only if its own labels lack the key, so
+      # this must not be a key it sets, such as app.kubernetes.io/part-of.
+      labels:
+        nvsentinel.nvidia.com/managed: "true"
+      # Off by default; labelled so that enabling one keeps it in the policy.
+      arbiter:
+        labels:
+          nvsentinel.nvidia.com/managed: "true"
+      hidden:
+        labels:
+          nvsentinel.nvidia.com/managed: "true"
+      nonvoting:
+        labels:
+          nvsentinel.nvidia.com/managed: "true"
+      # Must match mongodb-store.oplogSizeMB. The operator merges this into
+      # mongod.conf. Overriding this block replaces the whole string; on an
+      # IPv6 cluster, a custom string must also set net.ipv6: true.
+      # global.ipv6.enabled adds net.ipv6 here.
+      configuration: |
+        replication:
+          oplogSizeMB: 990
+        setParameter:
+          authenticationMechanisms: "MONGODB-X509,SCRAM-SHA-256,SCRAM-SHA-1"
+        {{- if eq (toString (dig "ipv6" "enabled" false (.Values.global | default dict))) "true" }}
+        net:
+          ipv6: true
+        {{- end }}
+      replsetOverrides:
+        mongodb-rs0-0:
+          priority: 3  # Preferred primary
+        mongodb-rs0-1:
+          priority: 1
+        mongodb-rs0-2:
+          priority: 1
+      resources:
+        requests:
+          cpu: "1"
+          memory: "1.5Gi"
+        limits:
+          cpu: "1.5"
+          memory: "2Gi"
+      volumeSpec:
+        pvc:
+          resources:
+            requests:
+              storage: *persistenceSize
+      nodeSelector: {}
+      tolerations: []
+      podDisruptionBudget:
+        maxUnavailable: 1
+      sidecars:
+        - name: mongodb-exporter
+          image: percona/mongodb_exporter:0.40.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - --discovering-mode
+            - --compatible-mode
+            - --collect-all
+            - --web.listen-address=:9216
+            - --mongodb.direct-connect
+            - --collector.replicasetstatus
+            - --collector.dbstats
+            - --collector.dbstatsfreestorage
+            - --collector.collstats
+            - --collector.topmetrics
+            - --collector.indexstats
+          env:
+            - name: MONGODB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: internal-mongodb-users
+                  key: MONGODB_CLUSTER_MONITOR_USER
+            - name: MONGODB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: internal-mongodb-users
+                  key: MONGODB_CLUSTER_MONITOR_PASSWORD
+            # mongod has a CA file and doesn't allow connections without a
+            # certificate, so present the member's own certificate from the
+            # operator's "ssl" volume (secret <cluster>-ssl), mounted below.
+            - name: MONGODB_URI
+              value: "mongodb://localhost:27017/admin?directConnection=true&tls=true&tlsInsecure=true&tlsCertificateFile=/etc/mongodb-ssl/tls.crt&tlsPrivateKeyFile=/etc/mongodb-ssl/tls.key&authMechanism=SCRAM-SHA-256"
+          volumeMounts:
+            - name: ssl
+              mountPath: /etc/mongodb-ssl
+              readOnly: true
+          ports:
+            - name: metrics
+              containerPort: 9216
+              protocol: TCP
+  
+  sharding:
+    enabled: false
+    
+  logcollector:
+    enabled: false
+  
+  tls:
+    mode: requireTLS
+
+  secrets:
+    keyFile: mongodb-keyfile
+    encryptionKey: mongodb-encryption-key
+  
+  backup:
+    enabled: false
+    storages: {}
+    tasks: []
+    volumeMounts: []
+  
+  finalizers: []
+
+psmdb:
+  helperImages:
+    # Same image and requirements as mongodb.helperImages.kubectl.
+    kubectl:
+      repository: docker.io/alpine/kubectl
+      tag: "1.37.2"
+      pullPolicy: IfNotPresent
+    # Same default, override rule and requirements as mongodb.helperImages.mongosh.
+    mongosh:
+      repository: ""
+      tag: ""
+      pullPolicy: IfNotPresent

@@ -1,0 +1,200 @@
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+replicaCount: 1
+
+logLevel: info
+
+# Client certificate mount path for database connections
+clientCertMountPath: /etc/ssl/client-certs
+
+image:
+  repository: ghcr.io/nvidia/nvsentinel/node-drainer
+  pullPolicy: IfNotPresent
+  tag: ""
+
+podAnnotations: {}
+
+resources:
+  limits:
+    cpu: "200m"
+    memory: "300Mi"
+  requests:
+    cpu: "200m"
+    memory: "300Mi"
+
+# Eviction timeout in seconds for pod eviction operations
+# Maximum time to wait for a pod to gracefully terminate before force deletion
+# Must be a positive integer, converted to time.Duration in the code
+evictionTimeoutInSeconds: "60"
+
+# Base duration for exponential backoff on drain requeues
+# Controls the delay before the first retry when a node cannot be drained immediately.
+# Subsequent retries double up to a 2-minute ceiling.
+# Useful floor is the workload's pod termination time:
+# ~1s for zero-grace pods, or >= 30s when terminationGracePeriodSeconds is 30s.
+requeueBackoffBase: 10s
+
+# Regular expression pattern matching system namespaces
+# Pods in these namespaces are skipped during the drain process
+systemNamespaces: "^(nvsentinel|kube-system|gpu-operator|gmp-system|network-operator|skyhook)$"
+
+# Time in minutes after which pods in DeleteAfterTimeout mode will be force deleted
+# This timeout is calculated from the health event's createdAt timestamp
+# When the timeout is reached, remaining pods are force deleted regardless of their state
+# Default: 60 minutes if not specified (validated in config.go)
+deleteAfterTimeoutMinutes: 60
+
+# Time in minutes after which a pod in NotReady state is considered stuck
+# Used to detect pods that are unhealthy and unlikely to complete gracefully
+# Stuck pods may be force deleted to unblock the node drain process
+# Default: 5 minutes if not specified (validated in config.go)
+notReadyTimeoutMinutes: 5
+
+# Restrict full drains to the pods that use a device listed in
+# global.partialRemediationEntityTypes (NVIDIA GPUs by default).
+# A pod is eligible if it has the dgxc.nvidia.com/devices annotation from the
+# pod device mapper, or requests one of the devices through a container limit
+# or a DRA ResourceClaim. Other pods stay on the node.
+drainOnlyConfiguredDevicePods: false
+
+# Deprecated: use drainOnlyConfiguredDevicePods. The chart turns the option on when either
+# value is true.
+drainGPUPods: false
+
+# User namespace configuration with eviction modes
+# Defines how pods in different namespaces should be evicted during node drain
+# Each entry specifies a namespace pattern and its corresponding eviction mode
+# Mutually exclusive with podDrainPolicies; set userNamespaces: [] to use pod policies.
+userNamespaces:
+  # Namespace name or pattern (* matches all user namespaces)
+  - name: "*"
+    # Eviction mode determines how pods are evicted:
+    # - "Immediate": Pod is evicted immediately without waiting for graceful termination
+    # - "AllowCompletion": Do not evict. Poll until the pods exit on their own, with no
+    #   deadline -- deleteAfterTimeoutMinutes does not apply to this mode. Suitable for
+    #   workloads that terminate by themselves (Jobs, batch); a Deployment or StatefulSet
+    #   pod never will, so each event requeues with exponential backoff (requeueBackoffBase,
+    #   doubling, capped at 2m) for the life of the process. Alert on
+    #   node_drainer_awaiting_completion_event_timestamp_seconds to catch that.
+    # - "DeleteAfterTimeout": Wait for deleteAfterTimeoutMinutes, then force delete if still running
+    mode: "AllowCompletion"
+
+# Ordered pod-label policies are mutually exclusive with userNamespaces, and with customDrain
+# unless customDrain.nodeSelector scopes it to part of the cluster -- the unmatched nodes are
+# then drained by these policies.
+# Set userNamespaces: [] above when enabling policies.
+# The first matching policy wins; unmatched pods are outside the drain scope.
+# podSelector uses Kubernetes label selector syntax; namespace is an optional glob.
+# ownerKinds lists controller kinds as they appear in pod owner references (e.g. StatefulSet,
+# ReplicaSet, Job). Each policy needs podSelector, ownerKinds or both; with both, a pod must match both.
+podDrainPolicies: []
+#  - name: replaceable-workers
+#    namespace: training-*
+#    podSelector: "example.com/drain-mode=immediate"
+#    mode: Immediate
+#  - name: stateful-workloads
+#    ownerKinds: ["StatefulSet"]
+#    mode: AllowCompletion
+
+# If enabled, the node-drainer will only drain pods which are leveraging the GPU_UUID impacted entity in
+# COMPONENT_RESET HealthEvents. If disabled, the node-drainer will drain all eligible pods
+# on the impacted node for the configured namespaces regardless of the remediation action.
+# HealthEvents with the COMPONENT_RESET remediation action must include an impacted entity for the
+# unhealthy GPU_UUID or else the drain will fail. IMPORTANT: If this setting is enabled, the COMPONENT_RESET
+# action in fault-remediation must map to a custom resource which takes action only against the GPU_UUID.
+# If partial drain was enabled in node-drainer but fault-remediation mapped COMPONENT_RESET to a reboot
+# action, pods which weren't drained would be restarted as part of the reboot.
+# With post-remediation validation, keep fault-quarantine.validation.partialDrainEnabled in sync with
+# this value, or set global.partialDrainEnabled, which overrides both.
+partialDrainEnabled: false
+
+# Registers node_drainer_partial_drains_total{node, entity_type, entity_value}. Off by default:
+# entity_value is a GPU UUID, so it adds a series per GPU. The drain_scope label on
+# node_drainer_events_processed_total already separates partial from full without it.
+partialDrainEntityMetricEnabled: false
+
+# ruleSets stops the drain for the nodes that match. node-drainer does not evict
+# pods for that health event, and fault-remediation does not create a maintenance
+# CR for it. node-drainer does not change the cordon or taints of fault-quarantine.
+# This release accepts only drain.stop: true. A stop rule set can use only Node rules.
+# Test for a label key before you read it. A missing key makes the rule fail.
+# The highest priority wins. Equal priorities keep the order of this list.
+# enabled defaults to true. Set enabled: false to keep the rule set without using it.
+# Add ruleSets in a separate Helm upgrade after upgrading node-drainer.
+# If an in-progress drain has no stored decision, a new stop rule can stop it.
+ruleSets: []
+#  - name: quarantine-only
+#    priority: 100
+#    match:
+#      all:
+#        - kind: Node
+#          expression: >-
+#            "example.com/pool" in node.metadata.labels &&
+#            node.metadata.labels["example.com/pool"] == "quarantine-only"
+#    drain:
+#      stop: true
+
+# Custom drain configuration for extensible drain handling
+# When enabled, node-drainer creates a customer-defined CR from a template instead of evicting pods directly
+# The customer controller is responsible for draining pods and updating the CR status
+# Mutually exclusive with userNamespaces and podDrainPolicies, unless nodeSelector scopes
+# custom drain to part of the cluster
+customDrain:
+  # Enable custom drain mechanism
+  enabled: false
+
+  # Restrict custom drain to the nodes matching this label selector, using standard
+  # label selector syntax (e.g. "scheduler=slurm", "scheduler in (slurm,lsf)").
+  # Nodes that do not match keep the built-in eviction path, so userNamespaces or
+  # podDrainPolicies must stay configured for them -- a selector with neither is
+  # rejected at startup, because those nodes would be marked drained without evicting
+  # any pod.
+  # Empty sends every node through custom drain.
+  nodeSelector: ""
+
+  # Name of the ConfigMap containing the drain template
+  # Customer must create this ConfigMap with the drain template file
+  templateConfigMapName: "drain-template"
+
+  # Path where the drain template ConfigMap is mounted
+  templateMountPath: "/etc/drain-template"
+
+  # Name of the template file to use for rendering custom drain CRs
+  templateFileName: "drain-template.yaml"
+
+  # Namespace where custom drain CRs will be created
+  namespace: "nvsentinel"
+
+  # API group of the custom drain CRD (e.g., "drain.example.com")
+  apiGroup: ""
+
+  # API version of the custom drain CRD (e.g., "v1alpha1")
+  version: ""
+
+  # Kind of the custom drain CRD (e.g., "DrainRequest")
+  kind: ""
+
+  # Plural resource name for the custom drain CRD (e.g., "drainrequests")
+  # Must match the CRD's spec.names.plural field exactly
+  resource: ""
+
+  # Condition type to check in CR status.conditions for completion (e.g., "Complete")
+  statusConditionType: ""
+
+  # Expected condition status value indicating completion (e.g., "True")
+  statusConditionStatus: ""
+
+# Pod priority for this component. Overridden by the matching global when that is set.
+priorityClassName: ""

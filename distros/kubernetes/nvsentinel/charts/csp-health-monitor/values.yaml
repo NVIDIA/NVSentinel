@@ -1,0 +1,159 @@
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+replicaCount: 1
+
+image:
+  repository: ghcr.io/nvidia/nvsentinel/csp-health-monitor
+  pullPolicy: IfNotPresent
+  tag: ""
+
+resources:
+  limits:
+    cpu: "1"
+    memory: "1Gi"
+  requests:
+    cpu: "200m"
+    memory: "256Mi"
+
+# Configuration for the Quarantine Trigger Engine sidecar
+quarantineTriggerEngine:
+  image:
+    repository: ghcr.io/nvidia/nvsentinel/maintenance-notifier
+    pullPolicy: IfNotPresent
+  resources:
+    limits:
+      cpu: "500m"
+      memory: "512Mi"
+    requests:
+      cpu: "100m"
+      memory: "128Mi"
+  # Log verbosity for the sidecar, defaults to main container's logLevel if not set
+  logLevel: info
+
+# Scheduling configuration
+nodeSelector: {}
+affinity: {}
+# Pod priority for this component. Overridden by the matching global when that is set.
+priorityClassName: ""
+
+tolerations: []
+
+podAnnotations: {}
+
+# Processing strategy for health events
+# valid values: EXECUTE_REMEDIATION, STORE_ONLY
+# default: EXECUTE_REMEDIATION
+# EXECUTE_REMEDIATION: normal behavior; downstream modules may update cluster state.
+# STORE_ONLY: observability-only behavior; event should be persisted/exported but should not modify cluster resources (i.e., no node conditions, no quarantine, no drain, no remediation).
+processingStrategy: EXECUTE_REMEDIATION
+
+# Log verbosity level for the main CSP health monitor container (e.g. "debug", "info", "warn", "error")
+logLevel: info
+
+# Client certificate mount path for database connections.
+# Set to an empty string to disable MongoDB TLS client certificate mounts.
+clientCertMountPath: /etc/ssl/client-certs
+
+# cspName specifies the active cloud service provider. Can be "gcp", "aws", "lambda", or "akamai".
+cspName: ""
+
+# config.toml content will be generated from the fields below using the configmap template.
+# Both main container and sidecar will mount and use this.
+configToml:
+  # Global settings
+  maintenanceEventPollIntervalSeconds: 60 # Used by Quarantine Trigger Engine sidecar
+  triggerQuarantineWorkflowTimeLimitMinutes: 30 # Used by Quarantine Trigger Engine sidecar
+  postMaintenanceHealthyDelayMinutes: 15 # Used by Quarantine Trigger Engine sidecar
+  nodeReadinessTimeoutMinutes: 60 # Used to monitor node readiness after maintenance
+  clusterName: "" # Used by main monitor and potentially sidecar if needed
+  kubeconfigPath: ""  # Optional, only set if running out-of-cluster against a tenant. Set to non-empty string to enable.
+
+  gcp:
+    targetProjectId: "" # Used by main monitor
+    apiPollingIntervalSeconds: 60 # Used by main monitor (GCP poller)
+    gcpServiceAccountName: "" # GCP service account name for workload identity
+    logFilter: "" # example: 'logName="projects/{PROJECT_ID}/logs/csp-health-monitor-test-log" AND operation.producer="compute.instances.upcomingMaintenance"'
+
+  aws:
+    accountId: "" # Used by main monitor
+    # How often to poll the AWS Health API for events in seconds
+    pollingIntervalSeconds: 60 # Used by main monitor (AWS poller)
+    # AWS region of the tenant cluster.
+    region: "" # Used by main monitor
+    # Custom IAM role name for IRSA (IAM Roles for Service Accounts).
+    # If empty, defaults to "<clusterName>-nvsentinel-health-monitor-assume-role-policy".
+    # Set this if your cluster name exceeds 19 characters (AWS IAM role names max 64 chars).
+    iamRoleName: ""
+
+  lambda:
+    # apiEndpoint is the base URL of the Lambda maintenance API.
+    # Defaulted to the production endpoint so the happy path works out of the
+    # box; override for staging (cloud.lambdastaging.com).
+    apiEndpoint: "https://cloud.lambda.com"
+    # endpointOverride points the monitor at a fake Lambda API for tests, and
+    # replaces apiEndpoint. It can use http and any host, because no credential
+    # is sent.
+    endpointOverride: ""
+    # workspaceId scopes the maintenance-events query to one Lambda workspace,
+    # in dashed or undashed UUID form, e.g. "c4d291f47f9d436fa39f58493ce3b50d"
+    # or "c4d291f4-7f9d-436f-a39f-58493ce3b50d". Leave it empty to use the
+    # default workspace; set it when that is not the workspace running this
+    # cluster, otherwise the poller reads the wrong workspace's events and no
+    # maintenance is ever seen for these nodes.
+    workspaceId: ""
+    # pollingIntervalSeconds controls how often the Lambda maintenance-events
+    # API is polled for new / updated events. Lower values reduce trigger
+    # latency at the cost of more API traffic.
+    pollingIntervalSeconds: 30
+
+  akamai:
+    # apiEndpoint is the base URL of the Akamai Cloud API, version included.
+    # Leave it empty to use the production API (https://api.linode.com/v4). The
+    # host is checked in code against a fixed host allowlist (api.linode.com)
+    # and the path must be /v4, so any other host or path fails at startup.
+    apiEndpoint: ""
+    # pollingIntervalSeconds controls how often the account maintenance API is
+    # polled for new / updated events. Lower values reduce trigger latency.
+    # Must be at least 30.
+    pollingIntervalSeconds: 60
+
+# lambdaApiKeySecret names the Secret containing the LAMBDA_API_KEY env var.
+# Required when cspName=lambda unless lambdaWorkloadIdentity.identityLRN or
+# configToml.lambda.endpointOverride is set.
+lambdaApiKeySecret:
+  name: ""
+  key: "LAMBDA_API_KEY"
+
+# lambdaWorkloadIdentity authenticates with a short-lived token instead of a
+# static key, so no Lambda credential is stored in the cluster. Setting
+# identityLRN annotates the ServiceAccount and lambdaApiKeySecret is no longer
+# required. See docs/configuration/csp-health-monitor.md.
+lambdaWorkloadIdentity:
+  # identityLRN is the service identity to assume, in the form
+  # lrn:iam:identity:<id>, e.g. "lrn:iam:identity:3cd2d107c6a347eeb0ef9498820d637d".
+  # It needs permission to read maintenance events in the workspace named by
+  # configToml.lambda.workspaceId, and must trust this cluster's ServiceAccount.
+  identityLRN: ""
+
+# akamaiApiTokenSecret names the Secret containing the LINODE_TOKEN env var.
+# Required when cspName=akamai; plaintext token values are not supported. The
+# monitor only lists maintenance events, so give it a read-only token.
+akamaiApiTokenSecret:
+  name: ""
+  key: "LINODE_TOKEN"
+
+# Where health events go: socket (the node-local platform connector, default) or
+# deployment (the deployment platform connector; needs platformConnector.deployment.enabled).
+publishTo: socket

@@ -1,0 +1,123 @@
+// Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package reconciler
+
+import (
+	"context"
+	"maps"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/nvidia/nvsentinel/fault-remediation/pkg/config"
+	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
+)
+
+// unitRepairActions returns restartAndResetRemediationActions with EXTERNAL_REPAIR in the group repair, so a test can
+// tell which action decided a fault.
+func unitRepairActions() map[string]config.MaintenanceResource {
+	actions := maps.Clone(restartAndResetRemediationActions)
+	actions["EXTERNAL_REPAIR"] = config.MaintenanceResource{EquivalenceGroup: "repair"}
+
+	return actions
+}
+
+func TestFaultAction_Records_TheOwnRecordWins(t *testing.T) {
+	reboot := unitReboot(10, "79")
+
+	tests := []struct {
+		name    string
+		records []datastore.RemediationRecord
+		want    string
+	}{
+		{name: "no record uses the action of the event", want: "RESTART_BM"},
+		{name: "the own record wins over the action of the event",
+			records: []datastore.RemediationRecord{{Action: "EXTERNAL_REPAIR", Fault: reboot.Order,
+				State: datastore.RecordStateRunning}},
+			want: "EXTERNAL_REPAIR"},
+		{name: "a record of another fault does not decide the fault",
+			records: []datastore.RemediationRecord{{Action: "EXTERNAL_REPAIR", Fault: 20,
+				State: datastore.RecordStateRunning}},
+			want: "RESTART_BM"},
+		{name: "a record of the other mode does not decide the fault",
+			records: []datastore.RemediationRecord{{Action: "EXTERNAL_REPAIR", Fault: reboot.Order,
+				State: datastore.RecordStateRunning, DryRun: true}},
+			want: "RESTART_BM"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := unitReconciler(unitRepairActions(), 0, &MockNodeAnnotationManager{})
+			s := &datastore.RemediationStatus{Session: unitSession, Remediations: tt.records}
+
+			assert.Equal(t, tt.want, r.faultAction(s, reboot))
+		})
+	}
+}
+
+// TestQualifyingFault_Records_UseTheActionOfTheRecord checks that a Pending record creates its maintenance CR for the
+// action of the record, though the event of its fault recommends another action.
+func TestQualifyingFault_Records_UseTheActionOfTheRecord(t *testing.T) {
+	reboot := unitReboot(10, "79")
+	pendingRepair := datastore.RemediationRecord{
+		Action: "EXTERNAL_REPAIR", Fault: reboot.Order, Started: reboot.Order, State: datastore.RecordStatePending,
+	}
+
+	r := unitReconciler(unitRepairActions(), 0, &MockNodeAnnotationManager{})
+	v := unitView([]datastore.NodeFault{reboot}, unitDrained(nil, reboot), pendingRepair)
+	next := copySection(v.Remediation)
+	p := &nodePass{name: "unit-node", v: v, node: unitNode(), held: unitHeld(reboot)}
+
+	q, gc, wait := r.qualifyingFault(p, &next.Remediations[0], next)
+	assert.False(t, wait)
+	require.NotNil(t, gc, "the own fault qualifies for the record that decided it")
+	assert.Equal(t, reboot.Order, q.Order)
+	assert.Equal(t, "repair", gc.EffectiveEquivalenceGroup, "the group is the group of the action of the record")
+}
+
+// TestDecideCandidate_Records_UseTheActionOfTheOwnRecord checks that a fault with its own record is decided by the
+// action of that record. A record whose action lost its remediation configuration is unsupported, though the action of
+// the event is configured.
+func TestDecideCandidate_Records_UseTheActionOfTheOwnRecord(t *testing.T) {
+	reboot := unitReboot(10, "79")
+
+	tests := []struct {
+		name   string
+		action string
+		want   candidateOutcome
+	}{
+		{name: "a configured action of a Failed record covers its fault", action: "EXTERNAL_REPAIR",
+			want: outcomeSucceeded},
+		{name: "an unconfigured action of the record is unsupported", action: "UNCONFIGURED_ACTION",
+			want: outcomeFailed},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := unitReconciler(unitRepairActions(), 0, &MockNodeAnnotationManager{})
+			failed := datastore.RemediationRecord{
+				Action: tt.action, Fault: reboot.Order, Started: reboot.Order, State: datastore.RecordStateFailed,
+			}
+			v := unitView([]datastore.NodeFault{reboot}, unitDrained(nil, reboot), failed)
+			p := &nodePass{name: "unit-node", v: v, node: unitNode(), held: unitHeld(reboot)}
+			d := &decisions{next: copySection(v.Remediation), seen: map[string]bool{}, counted: map[string]bool{}}
+
+			drain, _ := drainOf(v, reboot.Order, false)
+			assert.Equal(t, tt.want, r.decideCandidate(context.Background(), p, d, reboot, drain))
+			assert.Len(t, d.next.Remediations, 1, "a decided fault gets no new record")
+		})
+	}
+}

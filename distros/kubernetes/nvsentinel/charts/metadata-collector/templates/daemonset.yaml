@@ -1,0 +1,141 @@
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+{{- $gpuCluster := include "metadata-collector.gpuDraEnabled" . }}
+{{- $nriPlugin := include "metadata-collector.nriPluginEnabled" . }}
+{{- $podAnnotations := deepCopy (.Values.podAnnotations | default dict) }}
+{{- if $nriPlugin }}
+{{- /* The NRI plugin matches the suffix against the container name below. */}}
+{{- $_ := set $podAnnotations "nvidia.cdi.k8s.io/container.metadata-collector" .Values.nriPlugin.cdiDevice }}
+{{- end }}
+{{- /* The NVIDIA discovery (ADR-072). The pod device mapper runs in pod-device-mapper-daemonset.yaml. */}}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "metadata-collector.discoveryName" . }}
+  labels:
+    {{- include "metadata-collector.discoveryLabels" . | nindent 4 }}
+spec:
+  updateStrategy:
+    type: {{ .Values.updateStrategy.type }}
+    {{- if eq .Values.updateStrategy.type "RollingUpdate" }}
+    rollingUpdate:
+      maxUnavailable: {{ .Values.updateStrategy.rollingUpdate.maxUnavailable }}
+    {{- end }}
+  selector:
+    matchLabels:
+      {{- include "metadata-collector.discoverySelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- with $podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "metadata-collector.discoverySelectorLabels" . | nindent 8 }}
+        nvsentinel.nvidia.com/managed: "true"
+    spec:
+      serviceAccountName: {{ include "metadata-collector.discoveryName" . }}
+      # The discovery does not call the Kubernetes API.
+      automountServiceAccountToken: false
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      hostNetwork: true
+      hostPID: true
+      {{- if $gpuCluster }}
+      resourceClaims:
+        - name: gpus
+          resourceClaimTemplateName: {{ include "metadata-collector.fullname" . }}-admin-gpus
+      {{- end }}
+      containers:
+        - name: metadata-collector
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            privileged: true
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default ((.Values.global).image).tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --output-path={{ .Values.global.metadataPath }}
+            {{- if include "metadata-collector.metricsEnabled" . }}
+            - --metrics-port={{ .Values.metrics.port }}
+            {{- else }}
+            # 0 disables the endpoint. Omitting the flag would leave the binary on its default.
+            - --metrics-port=0
+            {{- end }}
+          {{- if include "metadata-collector.metricsEnabled" . }}
+          ports:
+            # The chart's PodMonitor selects on the release instance label and scrapes a port
+            # named "metrics", so this name is what gets these pods scraped.
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+          {{- end }}
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: spec.nodeName
+            - name: LOG_LEVEL
+              value: "{{ .Values.logLevel }}"
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+            {{- if $gpuCluster }}
+            claims:
+              - name: gpus
+            {{- end }}
+          volumeMounts:
+            - name: output
+              mountPath: /var/lib/nvsentinel
+            - name: sys
+              mountPath: /sys
+              readOnly: true
+            {{- with .Values.additionalVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: output
+          hostPath:
+            path: /var/lib/nvsentinel
+            type: DirectoryOrCreate
+        - name: sys
+          hostPath:
+            path: /sys
+            type: Directory
+        {{- with .Values.additionalHostVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      nodeSelector:
+        nvidia.com/gpu.present: "true"
+        nvsentinel.dgxc.nvidia.com/driver.installed: "true"
+        {{- with (.Values.global.nodeSelector | default .Values.nodeSelector) }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      affinity:
+        {{- include "metadata-collector.affinity" . | nindent 8 }}
+      {{- with (.Values.global.tolerations | default .Values.tolerations) }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (.Values.global.priorityClassName | default .Values.priorityClassName) }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- if and .Values.runtimeClassName (not $gpuCluster) (not $nriPlugin) }}
+      runtimeClassName: {{ .Values.runtimeClassName }}
+      {{- end }}

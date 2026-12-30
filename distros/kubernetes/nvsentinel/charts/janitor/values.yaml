@@ -1,0 +1,310 @@
+
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+replicaCount: 1
+
+logLevel: info
+
+# Image configuration
+image:
+  repository: ghcr.io/nvidia/nvsentinel/janitor
+  pullPolicy: IfNotPresent
+  tag: ""
+
+nameOverride: ""
+fullnameOverride: "janitor"
+
+serviceAccount:
+  # Specifies whether a service account should be created
+  create: true
+  # Automatically mount a ServiceAccount's API credentials?
+  automount: true
+  # Annotations to add to the service account
+  annotations: {}
+  # The name of the service account to use.
+  # If not set and create is true, a name is generated using the fullname template
+  name: ""
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext: {}
+  # fsGroup: 2000
+
+securityContext: {}
+  # capabilities:
+  #   drop:
+  #   - ALL
+  # readOnlyRootFilesystem: true
+  # runAsNonRoot: true
+  # runAsUser: 1000
+
+
+resources: {}
+  # We usually recommend not to specify default resources and to leave this as a conscious
+  # choice for the user. This also increases chances charts run on environments with little
+  # resources, such as Minikube. If you do want to specify resources, uncomment the following
+  # lines, adjust them as necessary, and remove the curly braces after 'resources:'.
+  # limits:
+  #   cpu: 100m
+  #   memory: 128Mi
+  # requests:
+  #   cpu: 100m
+  #   memory: 128Mi
+
+# No template reads livenessProbe or readinessProbe. The janitor pod has a fixed
+# readiness probe on /readyz at port 8081 and no liveness probe.
+livenessProbe:
+  httpGet:
+    path: /
+    port: http
+readinessProbe:
+  httpGet:
+    path: /
+    port: http
+
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 100
+  targetCPUUtilizationPercentage: 80
+  # targetMemoryUtilizationPercentage: 80
+
+nodeSelector: {}
+
+# Pod priority for this component. Overridden by the matching global when that is set.
+priorityClassName: ""
+
+tolerations: []
+
+affinity: {}
+
+# Extra environment variables to add to the janitor container
+# Example:
+# extraEnv:
+#   - name: MY_VAR
+#     value: "my-value"
+#   - name: SECRET_VAR
+#     valueFrom:
+#       secretKeyRef:
+#         name: my-secret
+#         key: secret-key
+extraEnv: []
+
+config:
+  # Global timeout - used as default for controllers that don't specify their own timeout
+  # Should be set to a reasonable default that works for most operations
+  timeout: "25m"
+  # host where the provider is running
+  cspProviderHost: "janitor-provider.nvsentinel.svc.cluster.local:50051"
+  # CSP provider gRPC connection settings
+  cspProvider:
+    tls:
+      # Enable TLS for gRPC connection to CSP provider
+      enabled: true
+      # Name of the Secret containing the CA certificate (key: ca.crt).
+      # Defaults to the janitor-provider's cert secret name.
+      caSecretName: "janitor-provider-grpc-cert"
+      # Skip TLS verification (for local development only)
+      insecure: false
+    auth:
+      # Enable SA token authentication for gRPC connection to CSP provider
+      enabled: true
+      # Audience for the projected service account token.
+      # The provider validates this audience in TokenReview.
+      audience: "nvsentinel-csp-provider"
+      # Token expiration in seconds (default: 1 hour, K8s auto-rotates before expiry)
+      expirationSeconds: 3600
+  # Manual mode - if true, controllers won't send actual reboot/terminate signals
+  # and the GPU reset controller waits instead of stopping services.
+  # A controller inherits this unless it sets its own manualMode below.
+  manualMode: false
+  # Refuse a reboot, terminate or GPU reset on a node that is neither cordoned
+  # nor quarantined by NVSentinel, for example a request that outlived the
+  # quarantine of its node. Janitor defaults to true when this is not set.
+  # Set to false for requests on schedulable nodes.
+  # requireNodeOutOfService: true
+  # HTTP endpoint port for exposing runtime configuration
+  httpPort: 8082
+  # Node exclusions - nodes matching these label selectors will be excluded from janitor operations
+  nodes:
+    exclusions: []
+    # Example:
+    # - matchLabels:
+    #     node-role.kubernetes.io/control-plane: ""
+    # - matchExpressions:
+    #   - key: app
+    #     operator: In
+    #     values:
+    #       - critical
+  
+  # Controller-specific configuration
+  controllers:
+    # Reboot node controller configuration
+    rebootNode:
+      # Enable/disable the reboot node controller (default: true)
+      enabled: true
+      # Timeout for reboot operations (includes CSP API call + node recovery time)
+      # If not set or set to empty, defaults to config.timeout (25m)
+      # AWS/Azure/OCI: Typically 25m (includes 5min cooldown period)
+      # GCP: Can be shorter as operation status is tracked directly
+      # Akamai (LKE): About 3m for a GPU node in testing
+      # Verda (Instant Cluster): About 8m for a GPU VM in testing
+      # kind/kwok: Can be much shorter for testing (5m)
+      timeout: "25m"
+      # Manual mode for this controller alone. Inherits config.manualMode when not set,
+      # so set it only to differ from the global value.
+      # manualMode: true
+      # Inherits config.requireNodeOutOfService when not set.
+      # requireNodeOutOfService: false
+    
+    # Terminate node controller configuration
+    terminateNode:
+      # Enable/disable the terminate node controller (default: true)
+      enabled: true
+      # Timeout for terminate operations, counted from the terminate signal
+      # If not set or set to empty, defaults to config.timeout (25m)
+      timeout: "25m"
+      # Manual mode for this controller alone. Inherits config.manualMode when not set,
+      # so set it only to differ from the global value.
+      # manualMode: true
+      # Inherits config.requireNodeOutOfService when not set.
+      # requireNodeOutOfService: false
+      # Paces the terminate signals the janitor sends across the cluster: at most
+      # maxTerminations in any window. A request over the limit waits with the
+      # SignalSent condition Unknown and the reason RateLimited; it does not fail.
+      # maxTerminations 0, the default, is no limit.
+      rateLimit:
+        maxTerminations: 0
+        window: "1m"
+
+    # GPU reset controller configuration
+    gpuReset:
+      # Enable/disable the GPU reset controller (default: true)
+      enabled: true
+      timeout: "25m"
+      # Manual mode for this controller alone. Inherits config.manualMode when not set,
+      # so set it only to differ from the global value.
+      # manualMode: true
+      # Inherits config.requireNodeOutOfService when not set.
+      # requireNodeOutOfService: false
+      serviceManager:
+        name: "gpu-operator"
+        # Namespace of the GPU Operator operands. Empty uses the built-in
+        # namespace, gpu-operator. Set it when the GPU Operator runs in another
+        # namespace, for example nvidia-gpu-operator.
+        namespace: ""
+      resetJob:
+        writeSysLogEvent: true
+        # RuntimeClass for the reset Job. Must be "" when global.gpuDraEnabled is
+        # true (the chart fails to render otherwise): GPU Operator GPUCluster (DRA)
+        # mode creates no nvidia RuntimeClass. The privileged Job reaches the driver
+        # through the hostDriverRootPath hostPath and does not need one.
+        runtimeClassName: "nvidia"
+        # Host path that contains the NVIDIA driver filesystem. Containerized
+        # driver installations commonly use /run/nvidia/driver. Set this to /
+        # when the NVIDIA driver is installed directly on the host.
+        hostDriverRootPath: "/run/nvidia/driver"
+        # Path inside the reset container that the reset command chroots into.
+        # hostDriverRootPath is mounted here, so this path must hold a complete
+        # filesystem that can run nvidia-smi. Set this to / to run nvidia-smi
+        # from the reset container image instead. With /, hostDriverRootPath is
+        # not mounted and is not used.
+        driverRoot: "/run/nvidia/driver"
+        # Directory inside driverRoot that holds nvidia-smi and nvidia-bug-report.sh.
+        # Set this when the driver is installed outside the default PATH, for example
+        # /home/kubernetes/bin/nvidia/bin for the GKE driver installer with
+        # hostDriverRootPath: "/". Empty uses the default PATH.
+        driverBinPath: ""
+        # Optional upload endpoint for nvidia-bug-report artifacts collected after failed GPU resets.
+        # When empty and global.inclusterFileServer.enabled is true, this defaults to the
+        # release's incluster-file-server /upload endpoint.
+        uploadURL: ""
+        # A strategic merge patch for the GPU reset Job, applied on top of the
+        # built-in Job and the keys above. Use it to add host mounts, init
+        # containers or a service account, for example. Containers, init
+        # containers, volumes and env vars match built-in items by name, and
+        # volume mounts match by mountPath. A patch that sets tolerations replaces
+        # the whole list, so include operator: Exists to keep the built-in one.
+        # Janitor always sets the Job name, namespace and owner labels, nodeName
+        # and NVIDIA_GPU_RESETS itself. A misspelled field stops janitor at
+        # startup. Empty leaves the Job unchanged. See docs/configuration/janitor.md.
+        jobTemplatePatch: {}
+        # imagePullSecrets can be specified under image.imagePullSecrets, otherwise we will
+        # fall back to global.imagePullSecrets.
+        image:
+          repository: ghcr.io/nvidia/nvsentinel/gpu-reset
+          tag: ""
+        resources:
+          requests:
+            cpu: "50m"
+            memory: "64Mi"
+          limits:
+            cpu: "100m"
+            memory: "128Mi"
+
+# TTL-based cleanup of maintenance CRs (RebootNode / GPUReset / TerminateNode /
+# ExternalRemediationRequest). An ExternalRemediationRequest is never deleted
+# while it is open; its TTL starts at status.completionTime. See
+# docs/designs/037-janitor-cr-ttl-cleanup.md for details.
+ttl:
+  # Enable the TTL reconcilers. When false, the reconcilers are not registered
+  # at all; maintenance CRs persist indefinitely and any
+  # nvsentinel.nvidia.com/ttl annotations are ignored. Intended for dev/test
+  # environments where CRs should remain for manual inspection.
+  enabled: true
+
+  # System-wide default TTL applied to CRs that don't carry an explicit
+  # nvsentinel.nvidia.com/ttl annotation. Only consulted when ttl.enabled is
+  # true. Set to "0" to disable the default while still honoring per-CR
+  # annotations.
+  defaultTTL: "336h"  # 14 days
+
+# Webhook Configuration
+webhook:
+  # Port for the webhook server
+  port: 9443
+  # Directory containing webhook TLS certs
+  certDir: "/tmp/k8s-webhook-server/serving-certs"
+  # Cert-manager issuer to use for webhook certificate
+  # Janitor creates its own self-signed issuer
+  certIssuer: "janitor-selfsigned-issuer"
+  # Certificate provider: "cert-manager" or "openshift-service-ca"
+  # Use "openshift-service-ca" on OpenShift to use the built-in service-ca-operator
+  # instead of cert-manager for webhook TLS certificate management.
+  # Example:
+  # certProvider: openshift-service-ca
+  certProvider: cert-manager
+
+# Metrics Configuration
+metrics:
+  # TLS configuration for metrics server
+  tls:
+    # Enable TLS for metrics endpoint
+    enabled: false
+    # Directory containing metrics server TLS certs
+    certDir: "/tmp/k8s-metrics-server/metrics-certs"
+    # Cert-manager issuer name (defaults to webhook.certIssuer if not set)
+    issuerName: ""
+    # Cert-manager issuer kind (Issuer or ClusterIssuer)
+    issuerKind: "Issuer"
+    # Cert-manager issuer group (optional)
+    issuerGroup: ""
+    # Certificate duration (default: 90 days)
+    duration: "2160h"
+    # Certificate renewal time before expiry (default: 30 days)
+    renewBefore: "720h"
+    # Organization name for certificate subject
+    organization: "NVIDIA"

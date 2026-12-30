@@ -1,0 +1,88 @@
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+{{- if include "nvsentinel.pcDaemonset.enabled" . }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "nvsentinel.fullname" . }}
+  labels:
+    {{- include "nvsentinel.labels" . | nindent 4 }}
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - nodes
+  verbs:
+  - get
+  - list
+{{- if .Values.platformConnector.k8sConnector.enabled }}
+- apiGroups:
+  - ""
+  resources:
+  - nodes/status
+  verbs:
+  - get
+  - patch
+  - update
+  - list
+- apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - create
+  - get
+  - update
+  - list
+{{- end }}
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - get
+  - list
+  - watch
+{{- if include "nvsentinel.pcAuth.enabled" . }}
+# Validates the projected tokens presented by cross-node health-event
+# publishers. See global.platformConnectorAuth.
+- apiGroups:
+  - authentication.k8s.io
+  resources:
+  - tokenreviews
+  verbs:
+  - create
+{{- end }}
+{{- if eq ((((.Values.global).datastore).provider) | default "") "kubernetes" }}
+# Kubernetes mode: the store connector writes the open faults in spec of the NodeHealth object of a node, and it
+# reads the NodeHealth CRD at start to check the fields of spec. It never lists or watches these objects, and it
+# never writes their status.
+- apiGroups:
+  - healthevents.dgxc.nvidia.com
+  resources:
+  - nodehealths
+  verbs:
+  - get
+  - create
+  - patch
+- apiGroups:
+  - apiextensions.k8s.io
+  resources:
+  - customresourcedefinitions
+  resourceNames:
+  - nodehealths.healthevents.dgxc.nvidia.com
+  verbs:
+  - get
+{{- end }}
+{{- end }}

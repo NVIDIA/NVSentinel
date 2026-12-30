@@ -1,0 +1,71 @@
+[tool.poetry]
+name = "gpu-health-monitor"
+version = "0.1.0"
+description = ""
+authors = ["Lalit Adithya V <ladithyav@nvidia.com>"]
+readme = "README.md"
+
+[tool.poetry.dependencies]
+python = "^3.10"
+grpcio = "^1.84.0"
+click = "^8.3.2"
+prometheus-client = ">=0.25,<0.28"
+protobuf = ">=7.35.1,<8.0.0"
+googleapis-common-protos = ">=1.56.0"
+structlog = ">=25.1,<27.0"
+
+[tool.poetry.group.dev.dependencies]
+grpcio-tools = "1.86.1"
+black = "^26.3.1"
+coverage = "^7.13.5"
+pytest = "^9.0.3"
+
+[build-system]
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"
+
+[tool.poetry.scripts]
+gpu_health_monitor = "gpu_health_monitor.cli:cli"
+gpu_health_monitor_wait_for_dcgm = "gpu_health_monitor.wait_for_dcgm:cli"
+
+[tool.black]
+line-length = 120
+include = '\.pyi?$'
+exclude = '''
+
+(
+  /(
+      \.eggs         # exclude a few common directories in the
+    | \.git          # root of the project
+    | \.hg
+    | \.mypy_cache
+    | \.tox
+    | \.venv
+    | _build
+    | buck-out
+    | build
+    | dist
+  )/
+  | gpu_health_monitor/protos
+
+)
+'''
+
+[tool.coverage.report]
+exclude_also = [
+    "def __repr__",
+    "if self.debug:",
+    "if settings.DEBUG",
+    "raise AssertionError",
+    "raise NotImplementedError",
+    "if 0:",
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+    "class .*\\bProtocol\\):",
+    "@(abc\\.)?abstractmethod",
+]
+omit = [
+    "tests/*",
+    "/usr/local/dcgm/*",
+    "gpu_health_monitor/platform_connector/protos/*"
+]

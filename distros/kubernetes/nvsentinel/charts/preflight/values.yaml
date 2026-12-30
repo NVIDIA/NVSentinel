@@ -1,0 +1,435 @@
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+replicaCount: 1
+
+# Log level for the preflight webhook (debug, info, warn or error). Defaults to info; any other value falls back to info.
+logLevel: info
+
+image:
+  repository: ghcr.io/nvidia/nvsentinel/preflight
+  pullPolicy: IfNotPresent
+  tag: ""
+
+imagePullSecrets: []
+
+imageCache:
+  # Enables a DaemonSet that keeps all configured preflight check images
+  # running on matching nodes so kubelet considers them in use.
+  enabled: false
+  resources:
+    requests:
+      cpu: 10m
+      memory: 16Mi
+    limits:
+      cpu: 50m
+      memory: 64Mi
+  podAnnotations: {}
+
+serviceAccount:
+  create: true
+  annotations: {}
+  name: ""
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  capabilities:
+    drop: ["ALL"]
+
+service:
+  type: ClusterIP
+  port: 443
+  targetPort: 8443
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    cpu: 500m
+    memory: 1024Mi
+
+livenessProbe:
+  httpGet:
+    scheme: HTTPS
+    path: /healthz
+    port: 8443
+  initialDelaySeconds: 5
+  periodSeconds: 10
+
+readinessProbe:
+  httpGet:
+    scheme: HTTPS
+    path: /healthz
+    port: 8443
+  initialDelaySeconds: 2
+  periodSeconds: 5
+
+nodeSelector: {}
+# Pod priority for this component. Overridden by the matching global when that is set.
+priorityClassName: ""
+
+tolerations: []
+affinity: {}
+
+webhook:
+  port: 8443
+  failurePolicy: Fail
+  timeoutSeconds: 10
+  # Set to true to create the two-tier CA
+  # Set to false to use an existing CA issuer
+  createIssuer: true
+  # Only used when createIssuer=false
+  certIssuer: ""
+  caCertificateName: ""
+  # Certificate provider: "cert-manager", "openshift-service-ca" or "user-supplied"
+  # Use "openshift-service-ca" on OpenShift to use the built-in service-ca-operator
+  # instead of cert-manager for webhook TLS certificate management.
+  # Use "user-supplied" to use a certificate that you create, without cert-manager.
+  # Example:
+  # certProvider: openshift-service-ca
+  certProvider: cert-manager
+  # Used only when certProvider is "user-supplied".
+  userSuppliedCert:
+    # Name of a Secret in the release namespace with the keys tls.crt and
+    # tls.key. The API server connects to <service>.<namespace>.svc, so the
+    # certificate must list that name, for example preflight.nvsentinel.svc.
+    secretName: ""
+    # PEM certificate of the CA that signed tls.crt. The API server uses it to
+    # verify the webhook.
+    caCert: ""
+
+# Event processing strategy: EXECUTE_REMEDIATION or STORE_ONLY
+processingStrategy: "EXECUTE_REMEDIATION"
+
+# Where the injected checks publish their health events:
+#   socket     - the node-local platform connector DaemonSet Unix socket
+#                (the default)
+#   deployment - directly to the central platform-connector-deployment gRPC
+#                service (requires platformConnector.deployment.enabled on
+#                the umbrella chart). The webhook then gives every injected
+#                check the target, the token path and the CA bundle, labels
+#                the pod for the connector's network policy, and the
+#                controller keeps a copy of the CA bundle in every namespace
+#                it injects into (ConfigMap nvsentinel-platform-connector-ca).
+publishTo: socket
+
+# Set to true when the workload pods that receive preflight checks run on the
+# host network and publishTo is deployment. A CNI that enforces NetworkPolicy
+# sees such a pod as its node, not as its labels, so the deployment platform
+# connector's gRPC rule cannot select it; the umbrella chart then admits every
+# source on that port and the caller token alone decides who may publish.
+hostNetworkWorkloads: false
+
+# Controls where preflight init containers are placed relative to existing
+# init containers in the pod spec.
+# "append" (default): add after existing init containers — ensures
+#   provider-injected setup (e.g., GCP TCPXO daemon) completes first.
+# "prepend": add before existing init containers — runs GPU health
+#   checks before any other init containers.
+initContainerPlacement: "append"
+
+# ImagePullSecrets injected into target pods when init containers are added.
+# Use this when init container images are in a private registry.
+# These are added to the pod's spec.imagePullSecrets (not the webhook deployment).
+# Example:
+#   injectedImagePullSecrets:
+#     - name: gcr-image-pull
+injectedImagePullSecrets: []
+
+# Per-pod check selection: annotate pods with a comma-separated list of
+# init container names to override which checks run:
+#
+#   nvsentinel.nvidia.com/preflight-checks: "preflight-dcgm-diag,preflight-nccl-loopback"
+#
+# When the annotation is absent, all containers with defaultEnabled: true
+# (or omitted, which defaults to true) are injected.
+
+initContainers:
+  # defaultEnabled: true  # (default when omitted)
+  - name: preflight-dcgm-diag
+    # Boolean: true copies workload env vars matching ncclEnvPatterns.
+    # Chart-defined env wins on name conflicts; set false for a clean env.
+    inheritUserEnv: true
+    # Boolean: true copies workload mounts matching volumeMountPatterns.
+    # Set false to avoid mounting workload-provided paths into this check.
+    inheritUserVolumeMounts: true
+    image:
+      repository: ghcr.io/nvidia/nvsentinel/preflight-dcgm-diag
+      tag: ""
+    env:
+      # Comma-separated hostengine addresses tried in order; only one DCGM Service exists
+      # per cluster (nvidia-dcgm-dra in GPU Operator GPUCluster mode, nvidia-dcgm otherwise).
+      - name: DCGM_HOSTENGINE_ADDR
+        value: "nvidia-dcgm-dra.gpu-operator.svc:5555,nvidia-dcgm.gpu-operator.svc:5555"
+      # Diagnostic level (maps to dcgmi diag -r <level>):
+      #   1 = Short  (~30 s)   - software deployment checks only
+      #   2 = Medium (~2 min)  - adds PCIe bandwidth and basic GPU stress tests
+      #   3 = Long   (~15 min) - adds targeted stress (Diagnostic plugin)
+      #   4 = XLong  (~1-2 hr) - extended stress
+      - name: DCGM_DIAG_LEVEL
+        value: "2"
+      # If DCGM still returns a DCGM_ST_* status after retries, emit a non-fatal
+      # unhealthy event with RecommendedAction=NONE and exit 0 so the workload proceeds.
+      - name: DCGM_DIAG_STATUS_RETRY_MAX_ATTEMPTS
+        value: "10"
+      - name: DCGM_DIAG_STATUS_RETRY_INTERVAL_SECONDS
+        value: "10"
+    volumeMounts:
+      - name: nvsentinel-socket
+        mountPath: /var/run
+    # Full corev1.Container fields supported:
+    # resources:
+    #   limits:
+    #     memory: 512Mi
+
+  # NCCL loopback test - validates intra-node GPU-to-GPU communication (NVLink/PCIe)
+  - name: preflight-nccl-loopback
+    # Boolean: true copies workload env vars matching ncclEnvPatterns.
+    # Chart-defined env wins on name conflicts; set false to isolate loopback.
+    inheritUserEnv: true
+    # Boolean: true copies workload mounts matching volumeMountPatterns.
+    # Set false to avoid workload-provided paths affecting local GPU checks.
+    inheritUserVolumeMounts: true
+    image:
+      repository: ghcr.io/nvidia/nvsentinel/preflight-nccl-loopback
+      tag: ""
+    env:
+      - name: BW_THRESHOLD_GBPS
+      # Minimum acceptable bus bandwidth
+      # Valid for NVLink GPU-to-GPU interconnect
+      # If using PCIe GPU-interconnect, this threshold should be set to ~15 GB/s
+        value: "150"  # Minimum acceptable bus bandwidth in GB/s
+      - name: TEST_SIZE_MB
+        value: "256"  # Message size for all-reduce test
+      # To skip the bandwidth check, set SKIP_BANDWIDTH_CHECK to true
+      # By default, the bandwidth check is enabled
+      # Checks if the loopback test passes without checking the bandwidth
+      # - name: SKIP_BANDWIDTH_CHECK
+      #   value: "true" 
+    volumeMounts:
+      - name: nvsentinel-socket
+        mountPath: /var/run
+
+  # NCCL all-reduce test - validates multi-node GPU communication
+  # Requires gangCoordination.enabled=true and gang-aware scheduler (Volcano, Kueue, etc.)
+  - name: preflight-nccl-allreduce
+    # Boolean: true intentionally inherits workload NCCL/fabric env matched by
+    # ncclEnvPatterns; chart-defined env wins. Set false to use only chart env.
+    inheritUserEnv: true
+    # Boolean: true intentionally inherits workload fabric mounts matched by
+    # volumeMountPatterns. Set false to use only chart-defined mounts.
+    inheritUserVolumeMounts: true
+    image:
+      repository: ghcr.io/nvidia/nvsentinel/preflight-nccl-allreduce
+      tag: ""
+    securityContext:
+      capabilities:
+        add: ["IPC_LOCK"]  # Required for RDMA memory registration
+    env:
+      # Benchmark configuration (fabric-agnostic defaults)
+      - name: BW_THRESHOLD_GBPS
+        value: "100"  # Minimum acceptable bus bandwidth in GB/s
+      - name: MESSAGE_SIZES
+        value: "4G"  # Message size for bandwidth test
+      - name: NCCL_DEBUG
+        value: "INFO"  # Set to WARN after transport selection is validated
+      - name: NCCL_DEBUG_SUBSYS
+        value: "INIT,NET"
+    volumeMounts:
+      - name: nvsentinel-socket
+        mountPath: /var/run
+
+# Fabric-specific NCCL configuration.
+#
+# The webhook can copy NCCL env vars and volume mounts from the user's main
+# container to preflight init containers using ncclEnvPatterns and
+# volumeMountPatterns. This is controlled per check with inheritUserEnv and
+# inheritUserVolumeMounts; set either boolean false on a check to opt out.
+#
+# For standalone testing (busybox main container), use ncclAllreduceExtraEnv
+# and gangCoordination.extraHostPathMounts to provide fabric config explicitly.
+#
+# Tested fabric configurations (for reference):
+#
+#   InfiniBand (Azure NDv4/v5, 166 GB/s):
+#     Env: NCCL_TOPO_FILE=/etc/nccl/topo.xml, NCCL_IB_PCI_RELAXED_ORDERING=1,
+#          NCCL_SOCKET_IFNAME=eth0
+#     Mounts: ncclTopoShape=ndv4 (auto-creates topo ConfigMap)
+#
+#   EFA (AWS H100, 346 GB/s):
+#     Env: FI_EFA_USE_DEVICE_RDMA=1, FI_PROVIDER=efa, NCCL_SOCKET_IFNAME=eth0,
+#          LD_LIBRARY_PATH=/opt/amazon/ofi-nccl/lib:/opt/amazon/efa/lib:...
+#     Mounts: /opt/amazon from host; libefa.so.1 + libibverbs.so.1 bind-mounts
+#     Note: Dockerfile removes /opt/amazon to avoid ABI mismatch with host EFA
+#
+#   MNNVL + EFA (AWS GB200, 689 GB/s):
+#     Env: FI_EFA_USE_DEVICE_RDMA=1, NCCL_MNNVL_ENABLE=1, NCCL_NVLS_ENABLE=0,
+#          NCCL_NET_GDR_LEVEL=PHB, NCCL_P2P_NET_CHUNKSIZE=2097152
+#     Mounts: /opt/amazon-efa-ofi from host
+#     Requires: ComputeDomain DRA claim, Volcano DRA feature gate
+#
+#   TCPXO (GCP H100 A3+, 331 GB/s):
+#     Env: NCCL_SOCKET_IFNAME=eth1-8, NCCL_FASTRAK_*, NCCL_BUFFSIZE=8388608,
+#          NCCL_SHIMNET_GUEST_CONFIG_CHECKER_CONFIG_FILE, NCCL_TUNER_PLUGIN, etc.
+#     Mounts: nvtcpxo-libraries → /usr/local/nvidia,
+#             nvtcpxo-aperture-devices → /dev/aperture_devices (from GKE webhook)
+
+# Glob patterns for environment variable names to copy from the user's main
+# containers to preflight init containers. Allows automatic inheritance of
+# fabric-specific NCCL config without manual configuration.
+ncclEnvPatterns:
+  - "NCCL_*"
+  - "FI_*"
+  - "LD_LIBRARY_PATH"
+  - "UCX_*"
+  - "TORCH_NCCL_*"
+  - "CUDA_DEVICE_ORDER"
+
+# Glob patterns for volume mount names to copy from the user's main
+# containers to preflight init containers. Allows automatic inheritance of
+# fabric-specific host mounts (EFA libs, TCPXO plugins, etc.).
+volumeMountPatterns:
+  - "host-opt-amazon*"
+  - "host-libefa*"
+  - "host-libibverbs*"
+  - "amazon-efa*"
+  - "nvtcpxo-*"
+  - "nccl-*"
+  - "dev-shm"
+
+# Additional env vars appended to the preflight-nccl-allreduce init container.
+# These are preflight-defined env vars, so they take precedence over inherited
+# user env vars with the same name when inheritUserEnv is enabled.
+ncclAllreduceExtraEnv: []
+
+gpuResourceNames:
+  - "nvidia.com/gpu"
+
+# Network resource names to copy to init containers (RDMA, InfiniBand, etc.)
+networkResourceNames:
+  - "nvidia.com/mlnxnics"
+  - "vpc.amazonaws.com/efa"
+  # GCP multi-network resources (TCPXO)
+  - "networking.gke.io.networks/gpu-nic0"
+  - "networking.gke.io.networks/gpu-nic0.IP"
+  - "networking.gke.io.networks/gpu-nic1"
+  - "networking.gke.io.networks/gpu-nic1.IP"
+  - "networking.gke.io.networks/gpu-nic2"
+  - "networking.gke.io.networks/gpu-nic2.IP"
+  - "networking.gke.io.networks/gpu-nic3"
+  - "networking.gke.io.networks/gpu-nic3.IP"
+  - "networking.gke.io.networks/gpu-nic4"
+  - "networking.gke.io.networks/gpu-nic4.IP"
+  - "networking.gke.io.networks/gpu-nic5"
+  - "networking.gke.io.networks/gpu-nic5.IP"
+  - "networking.gke.io.networks/gpu-nic6"
+  - "networking.gke.io.networks/gpu-nic6.IP"
+  - "networking.gke.io.networks/gpu-nic7"
+  - "networking.gke.io.networks/gpu-nic7.IP"
+
+# Gang discovery configuration for multi-node preflight checks.
+# Default (empty): native Kubernetes gang discovery. Preflight prefers the
+# K8s 1.36+ PodGroup/schedulingGroup API and falls back to the K8s 1.35
+# Workload/workloadRef API when PodGroup is unavailable.
+# Default chart RBAC grants read access to both scheduling.k8s.io/podgroups
+# and scheduling.k8s.io/workloads for this native mode.
+# For PodGroup-based schedulers, set name and other fields:
+gangDiscovery: {}
+  # name: "volcano"
+  # annotationKeys: ["scheduling.k8s.io/group-name"]
+  # labelKeys: []  # optional fallback
+  # podGroupGVR:
+  #   group: "scheduling.volcano.sh"
+  #   version: "v1beta1"
+  #   resource: "podgroups"
+  # minCountExpr: "podGroup.spec.minMember"  # CEL expression
+
+# Per-namespace gang discovery is configured at runtime via PreflightConfig
+# custom resources (preflight.nvsentinel.nvidia.com/v1alpha1), not Helm values.
+# Create one PreflightConfig in a namespace to override the cluster-wide
+# gangDiscovery above for pods in that namespace, e.g.:
+#
+#   apiVersion: preflight.nvsentinel.nvidia.com/v1alpha1
+#   kind: PreflightConfig
+#   metadata: {name: default, namespace: team-a}
+#   spec:
+#     gangDiscovery:
+#       name: volcano
+#       annotationKeys: ["scheduling.k8s.io/group-name"]
+#       podGroupGVR: {group: scheduling.volcano.sh, version: v1beta1, resource: podgroups}
+#       minCountExpr: podGroup.spec.minMember
+#
+# The controller reads PodGroup CRs via an aggregated ClusterRole. To let it read
+# a scheduler CRD not covered by the built-in role, apply a ClusterRole labeled
+# preflight.nvsentinel.nvidia.com/aggregate-to-gang-discovery: "true".
+
+# Gang coordination configuration for multi-node checks (e.g., nccl-allreduce)
+gangCoordination:
+  # Enable gang coordination (required for gang-wide checks)
+  enabled: true
+  # Maximum time to wait for all gang members to register
+  timeout: "10m"
+  # Port for PyTorch distributed TCP bootstrap (torchrun)
+  masterPort: 29500
+  # Path where gang ConfigMap is mounted in init containers
+  configMapMountPath: "/etc/preflight"
+  # NCCL topology ConfigMap name — required for Azure InfiniBand.
+  # Without this, NCCL cannot map GPUs to IB HCAs and falls back to TCP.
+  # Set explicitly to use a pre-existing ConfigMap, or use ncclTopoShape
+  # to auto-create one from the chart's bundled topology files.
+  ncclTopoConfigMap: ""
+  # VM shape for auto-creating the NCCL topology ConfigMap (IB only).
+  # Supported: "ndv4", "ndv5" (files shipped in charts/preflight/files/).
+  # When set, a ConfigMap is created from files/<shape>-topo.xml and
+  # ncclTopoConfigMap is auto-resolved to its name.
+  ncclTopoShape: ""
+
+  # Optional hostPath mounts injected into gang-aware preflight init containers.
+  # Fabric-specific; set via overlay files (e.g. values-mnnvl-efa.yaml).
+  extraHostPathMounts: []
+
+  # Mount pre-existing pod volumes into preflight init containers.
+  # Does NOT create new volumes — only adds volumeMounts for volumes already
+  # present in the pod (e.g. injected by a platform webhook).
+  # Fabric-specific; set via overlay files (e.g. values-tcpxo.yaml).
+  extraVolumeMounts: []
+
+  # Automatically mirror pod-level DRA resource claims (spec.resourceClaims)
+  # to preflight init containers' resources.claims. This ensures init
+  # containers get the same device access as main containers: GPUs, RDMA
+  # NICs, IMEX channels (GB200 MNNVL), etc. See ADR-026 §DRA Integration.
+  # Defaults to true when omitted.
+  # DRA GPU pods (claims for gpu.nvidia.com) always get their claims mirrored.
+  # mirrorResourceClaims: true
+
+# Label-based namespace selection
+# Enable preflight in a namespace: kubectl label namespace <name> nvsentinel.nvidia.com/preflight=enabled
+namespaceSelector:
+  matchLabels:
+    nvsentinel.nvidia.com/preflight: "enabled"
+
+# Pod-level opt-in filtering (empty = no objectSelector emitted, all pods matched)
+# Example: target only pods with a specific label:
+#   objectSelector:
+#     matchLabels:
+#       nvsentinel.nvidia.com/preflight: "enabled"
+objectSelector: {}
+
+networkPolicy:
+  enabled: true

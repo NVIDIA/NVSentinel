@@ -1,0 +1,44 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# A janitor pod that exits at startup must not count as ready, or a rolling update replaces the working pod
+# with it and helm upgrade --wait reports success.
+suite: janitor readiness probe
+release:
+  name: nvsentinel
+  namespace: nvsentinel
+templates:
+  - charts/janitor/templates/deployment.yaml
+  - charts/janitor/templates/configmap.yaml
+set:
+  global.janitor.enabled: true
+tests:
+  # values.yaml still has an unused readinessProbe on port "http" (and --reuse-values keeps it
+  # from older charts). The template must ignore it.
+  - it: probes /readyz on the health port
+    template: charts/janitor/templates/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe
+          value:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            name: health
+            containerPort: 8081

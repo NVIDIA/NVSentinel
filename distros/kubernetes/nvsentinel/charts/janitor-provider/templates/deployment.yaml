@@ -1,0 +1,325 @@
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "provider.fullname" . }}
+  labels:
+    {{- include "provider.labels" . | nindent 4}}
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "provider.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- $lambdaIdentityLRN := "" }}
+      {{- if eq (lower (.Values.csp.provider | default "kind")) "lambda" }}
+      {{- $lambdaIdentityLRN = ((.Values.csp.lambda).workloadIdentity).identityLRN }}
+      {{- end }}
+      {{- if or ((.Values.global).podAnnotations | default .Values.podAnnotations) $lambdaIdentityLRN }}
+      annotations:
+        {{- if $lambdaIdentityLRN }}
+        # Force pod restart when identityLRN changes; it lives on the
+        # ServiceAccount annotation, which the pod template doesn't reference.
+        checksum/lambda-workload-identity: {{ $lambdaIdentityLRN | sha256sum }}
+        {{- end }}
+        {{- with ((.Values.global).podAnnotations | default .Values.podAnnotations) }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      labels:
+        {{- include "provider.selectorLabels" . | nindent 8 }}
+        nvsentinel.nvidia.com/managed: "true"
+        {{- if eq (.Values.csp.provider | default "kind") "azure" }}
+        {{- if .Values.csp.azure.clientId }}
+        # Azure Workload Identity label (required for pod identity)
+        azure.workload.identity/use: "true"
+        {{- end }}
+        {{- end }}
+    spec:
+      {{- with ((.Values.global).imagePullSecrets | default .Values.imagePullSecrets) }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "provider.serviceAccountName" . }}
+      {{- if .Values.global.auditLogging.enabled }}
+      securityContext:
+        fsGroup: 65532
+        {{- with ((.Values.global).seLinuxOptions) }}
+        seLinuxOptions:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      {{- end }}
+      {{- if .Values.global.auditLogging.enabled }}
+      initContainers:
+        {{- include "nvsentinel.auditLogging.initContainer" . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: janitor-provider
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default ((.Values.global).image).tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          ports:
+            - name: metrics
+              containerPort: {{ ((.Values.global).metricsPort) | default "2112" }}
+            - name: service
+              containerPort: {{ .Values.service.port | default "50051" }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: JANITOR_PROVIDER_PORT
+              value: {{ .Values.service.port | default 50051 | quote }}
+            - name: LOG_LEVEL
+              value: "{{ .Values.logLevel }}"
+            {{- if .Values.global.auditLogging.enabled }}
+            {{- include "nvsentinel.auditLogging.envVars" . | nindent 12 }}
+            {{- end }}
+            - name: METRICS_PORT
+              value: {{ ((.Values.global).metricsPort) | default 2112 | quote }}
+            # Cloud Service Provider configuration
+            - name: CSP
+              value: {{ .Values.csp.provider | default "kind" | quote }}
+            {{- if eq (.Values.csp.provider | default "kind") "generic" }}
+            # Generic provider environment variables
+            - name: GENERIC_REBOOT_IMAGE
+              value: {{ .Values.csp.generic.rebootImage | quote }}
+            - name: GENERIC_REBOOT_USE_SYSRQ
+              value: {{ .Values.csp.generic.useSysrqReboot | default false | quote }}
+            - name: GENERIC_REBOOT_JOB_NAMESPACE
+              value: {{ .Values.csp.generic.rebootJobNamespace | default .Release.Namespace | quote }}
+            - name: GENERIC_REBOOT_JOB_TTL
+              value: {{ .Values.csp.generic.rebootJobTTLSeconds | quote }}
+            - name: GENERIC_REBOOT_WRITE_SYSLOG
+              value: {{ if hasKey .Values.csp.generic "writeSyslog" }}{{ .Values.csp.generic.writeSyslog | quote }}{{ else }}"false"{{ end }}
+            {{- if .Values.csp.generic.imagePullSecrets }}
+            - name: GENERIC_REBOOT_IMAGE_PULL_SECRETS
+              value: {{ .Values.csp.generic.imagePullSecrets | quote }}
+            {{- end }}
+            {{- if .Values.csp.generic.rebootJobPriorityClassName }}
+            - name: GENERIC_REBOOT_JOB_PRIORITY_CLASS_NAME
+              value: {{ .Values.csp.generic.rebootJobPriorityClassName | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if eq (lower (.Values.csp.provider | default "kind")) "label" }}
+            # Label provider environment variables (key=value specs)
+            - name: LABEL_REBOOT_KEY
+              value: {{ ((.Values.csp.label).rebootKey) | default "nke.nvidia.com/reboot=requested-by-nvsentinel" | quote }}
+            - name: LABEL_TERMINATE_KEY
+              value: {{ ((.Values.csp.label).terminateKey) | default "nke.nvidia.com/terminate=requested-by-nvsentinel" | quote }}
+            {{- end }}
+            {{- if eq (.Values.csp.provider | default "kind") "aws" }}
+            # AWS-specific environment variables
+            {{- if .Values.csp.aws.region }}
+            - name: AWS_REGION
+              value: {{ .Values.csp.aws.region | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if eq (.Values.csp.provider | default "kind") "gcp" }}
+            # GCP-specific environment variables
+            {{- if .Values.csp.gcp.project }}
+            - name: GCP_PROJECT
+              value: {{ .Values.csp.gcp.project | quote }}
+            {{- end }}
+            {{- if .Values.csp.gcp.zone }}
+            - name: GCP_ZONE
+              value: {{ .Values.csp.gcp.zone | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if eq (.Values.csp.provider | default "kind") "azure" }}
+            # Azure-specific environment variables
+            {{- if .Values.csp.azure.subscriptionId }}
+            - name: AZURE_SUBSCRIPTION_ID
+              value: {{ .Values.csp.azure.subscriptionId | quote }}
+            {{- end }}
+            {{- if .Values.csp.azure.resourceGroup }}
+            - name: AZURE_RESOURCE_GROUP
+              value: {{ .Values.csp.azure.resourceGroup | quote }}
+            {{- end }}
+            {{- if .Values.csp.azure.location }}
+            - name: AZURE_LOCATION
+              value: {{ .Values.csp.azure.location | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if eq (.Values.csp.provider | default "kind") "oci" }}
+            # OCI-specific environment variables
+            {{- if .Values.csp.oci.region }}
+            - name: OCI_REGION
+              value: {{ .Values.csp.oci.region | quote }}
+            {{- end }}
+            {{- if .Values.csp.oci.compartment }}
+            - name: OCI_COMPARTMENT
+              value: {{ .Values.csp.oci.compartment | quote }}
+            {{- end }}
+            {{- if .Values.csp.oci.credentialsFile }}
+            - name: OCI_CREDENTIALS_FILE
+              value: {{ .Values.csp.oci.credentialsFile | quote }}
+            {{- end }}
+            {{- if .Values.csp.oci.profile }}
+            - name: OCI_PROFILE
+              value: {{ .Values.csp.oci.profile | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if eq (.Values.csp.provider | default "kind") "nebius" }}
+            # Nebius-specific environment variables
+            {{- if .Values.csp.nebius.serviceAccountKeySecret }}
+            # When using serviceAccountKeySecret, the key is mounted at /etc/nebius/sa-credentials.json
+            - name: NEBIUS_SA_KEY_FILE
+              value: "/etc/nebius/sa-credentials.json"
+            {{- else if .Values.csp.nebius.serviceAccountKeyFile }}
+            - name: NEBIUS_SA_KEY_FILE
+              value: {{ .Values.csp.nebius.serviceAccountKeyFile | quote }}
+            {{- end }}
+            {{- /* iamTokenSecretRef takes precedence over iamToken if both are set */}}
+            {{- if .Values.csp.nebius.iamTokenSecretRef }}
+            - name: NEBIUS_IAM_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.csp.nebius.iamTokenSecretRef.name }}
+                  key: {{ .Values.csp.nebius.iamTokenSecretRef.key | default "token" }}
+            {{- else if .Values.csp.nebius.iamToken }}
+            - name: NEBIUS_IAM_TOKEN
+              value: {{ .Values.csp.nebius.iamToken | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if eq (lower (.Values.csp.provider | default "kind")) "lambda" }}
+            # Lambda-specific environment variables
+            {{- if .Values.csp.lambda.apiEndpoint }}
+            # Validated in code against a fixed host allowlist, an unapproved
+            # host fails at startup rather than on the first remediation.
+            - name: LAMBDA_API_ENDPOINT
+              value: {{ .Values.csp.lambda.apiEndpoint | quote }}
+            {{- end }}
+            {{- if .Values.csp.lambda.endpointOverride }}
+            - name: LAMBDA_API_ENDPOINT_OVERRIDE
+              value: {{ .Values.csp.lambda.endpointOverride | quote }}
+            {{- end }}
+            {{- if not (or $lambdaIdentityLRN .Values.csp.lambda.endpointOverride) }}
+            - name: LAMBDA_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "csp.lambda.apiKeySecretRef.name must be set when csp.provider=lambda and csp.lambda.workloadIdentity.identityLRN is empty" .Values.csp.lambda.apiKeySecretRef.name }}
+                  key: {{ .Values.csp.lambda.apiKeySecretRef.key | default "LAMBDA_API_KEY" }}
+            {{- end }}
+            {{- /* With workload identity the credential env vars and the token
+                   volume are injected by lambda-pod-identity-webhook, keyed off
+                   the ServiceAccount annotation, so nothing is declared here. */}}
+            {{- end }}
+            {{- if eq (lower (.Values.csp.provider | default "kind")) "akamai" }}
+            # Akamai-specific environment variables
+            {{- if .Values.csp.akamai.apiEndpoint }}
+            # Validated in code against a fixed host allowlist, an unapproved
+            # host fails at startup rather than on the first remediation.
+            - name: AKAMAI_API_ENDPOINT
+              value: {{ .Values.csp.akamai.apiEndpoint | quote }}
+            {{- end }}
+            - name: LINODE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "csp.akamai.apiTokenSecretRef.name must be set when csp.provider=akamai" .Values.csp.akamai.apiTokenSecretRef.name }}
+                  key: {{ .Values.csp.akamai.apiTokenSecretRef.key | default "LINODE_TOKEN" }}
+            {{- end }}
+            {{- if eq (lower (.Values.csp.provider | default "kind")) "verda" }}
+            # Verda-specific environment variables
+            - name: VERDA_CLUSTER_ID
+              value: {{ required "csp.verda.clusterId must be set when csp.provider=verda" .Values.csp.verda.clusterId | quote }}
+            - name: VERDA_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "csp.verda.credentialsSecretRef.name must be set when csp.provider=verda" .Values.csp.verda.credentialsSecretRef.name }}
+                  key: {{ .Values.csp.verda.credentialsSecretRef.clientIdKey | default "client_id" }}
+            - name: VERDA_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.csp.verda.credentialsSecretRef.name }}
+                  key: {{ .Values.csp.verda.credentialsSecretRef.clientSecretKey | default "client_secret" }}
+            {{- end }}
+            {{- if .Values.tls.enabled }}
+            - name: TLS_CERT_PATH
+              value: "{{ .Values.tls.certDir }}/tls.crt"
+            - name: TLS_KEY_PATH
+              value: "{{ .Values.tls.certDir }}/tls.key"
+            {{- end }}
+            {{- if .Values.auth.enabled }}
+            - name: AUTH_AUDIENCES
+              value: {{ include "provider.audience" . | quote }}
+            - name: AUTH_ALLOWED_SERVICE_ACCOUNTS
+              value: {{ include "provider.allowedUsernames" . | quote }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- if .Values.global.tracing.enabled }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ .Values.global.tracing.endpoint | quote }}
+            - name: OTEL_EXPORTER_OTLP_INSECURE
+              value: {{ .Values.global.tracing.insecure | quote }}
+            {{- end }}
+          readinessProbe:
+            {{- toYaml .Values.readinessProbe | nindent 12 }}
+          {{- if or .Values.global.auditLogging.enabled .Values.tls.enabled (and (eq (.Values.csp.provider | default "kind") "nebius") .Values.csp.nebius.serviceAccountKeySecret) }}
+          volumeMounts:
+            {{- if .Values.global.auditLogging.enabled }}
+            {{- include "nvsentinel.auditLogging.volumeMount" . | nindent 12 }}
+            {{- end }}
+            {{- if .Values.tls.enabled }}
+            - name: tls-cert
+              mountPath: {{ .Values.tls.certDir }}
+              readOnly: true
+            {{- end }}
+            {{- if and (eq (.Values.csp.provider | default "kind") "nebius") .Values.csp.nebius.serviceAccountKeySecret }}
+            - name: nebius-sa-key
+              mountPath: /etc/nebius
+              readOnly: true
+            {{- end }}
+          {{- end }}
+      {{- if or .Values.global.auditLogging.enabled .Values.tls.enabled (and (eq (.Values.csp.provider | default "kind") "nebius") .Values.csp.nebius.serviceAccountKeySecret) }}
+      volumes:
+        {{- if .Values.global.auditLogging.enabled }}
+        {{- include "nvsentinel.auditLogging.volume" . | nindent 8 }}
+        {{- end }}
+        {{- if .Values.tls.enabled }}
+        - name: tls-cert
+          secret:
+            secretName: {{ .Values.tls.secretName | default (printf "%s-grpc-cert" (include "provider.fullname" .)) }}
+            defaultMode: 420
+        {{- end }}
+        {{- if and (eq (.Values.csp.provider | default "kind") "nebius") .Values.csp.nebius.serviceAccountKeySecret }}
+        - name: nebius-sa-key
+          secret:
+            secretName: {{ .Values.csp.nebius.serviceAccountKeySecret }}
+            defaultMode: 420
+        {{- end }}
+      {{- end }}
+      restartPolicy: Always
+      {{- with (((.Values.global).systemNodeSelector) | default .Values.nodeSelector) }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (((.Values.global).affinity) | default .Values.affinity) }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (((.Values.global).systemNodeTolerations) | default .Values.tolerations) }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (((.Values.global).systemPriorityClassName) | default .Values.priorityClassName) }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}

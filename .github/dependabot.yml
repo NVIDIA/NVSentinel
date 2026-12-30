@@ -1,0 +1,143 @@
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+version: 2
+updates:
+  # GitHub Actions
+  # "/" covers .github/workflows; the composite actions under .github/actions
+  # are only updated when their directories are listed too.
+  - package-ecosystem: "github-actions"
+    directories:
+      - "/"
+      - "/.github/actions/*"
+    target-branch: "main"
+    schedule:
+      interval: "weekly"
+    labels: ["dependencies"]
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  # Go modules
+  - package-ecosystem: "gomod"
+    directories:
+      - "/api"
+      - "/commons"
+      - "/data-models"
+      - "/event-exporter"
+      - "/fault-quarantine"
+      - "/fault-remediation"
+      - "/health-events-analyzer"
+      - "/health-monitors/csp-health-monitor"
+      - "/health-monitors/kubernetes-object-monitor"
+      - "/health-monitors/nvcre-certification-monitor"
+      - "/health-monitors/nic-health-monitor"
+      - "/health-monitors/nvhv-health-monitor"
+      - "/health-monitors/slurm-drain-monitor"
+      - "/health-monitors/syslog-health-monitor"
+      - "/janitor"
+      - "/lifecycle-manager"
+      - "/janitor-provider"
+      - "/labeler"
+      - "/metadata-collector"
+      - "/node-drainer"
+      - "/nvidia-labeler"
+      - "/pod-device-mapper"
+      - "/platform-connectors"
+      - "/plugins/mock-slurm-operator"
+      - "/plugins/slinky-drainer"
+      - "/preflight"
+      - "/preflight-checks/nccl-loopback"
+      - "/store-client"
+      - "/tests"
+      - "/tests/scale-tests/cmd/fqm-scale-test"
+      - "/tests/scale-tests/event-generator"
+      - "/tilt/csp-api-mock"
+      - "/tilt/event-exporter-mock"
+      - "/tilt/simple-health-client"
+    target-branch: "main"
+    schedule:
+      interval: "weekly"
+    labels: ["dependencies"]
+    groups:
+      kubernetes:
+        patterns:
+          - "k8s.io/*"
+          - "sigs.k8s.io/*"
+      grpc-protobuf:
+        patterns:
+          - "google.golang.org/grpc*"
+          - "google.golang.org/protobuf*"
+          - "google.golang.org/genproto*"
+      go-dependencies:
+        update-types:
+          - "minor"
+          - "patch"
+        exclude-patterns:
+          - "k8s.io/*"
+          - "sigs.k8s.io/*"
+          - "google.golang.org/grpc*"
+          - "google.golang.org/protobuf*"
+          - "google.golang.org/genproto*"
+
+  # Python packages
+  - package-ecosystem: "pip"
+    directories:
+      - "/health-monitors/gpu-health-monitor"
+      - "/log-collector"
+      - "/preflight-checks/dcgm-diag"
+      - "/preflight-checks/nccl-allreduce"
+    target-branch: "main"
+    schedule:
+      interval: "weekly"
+    labels: ["dependencies"]
+    groups:
+      python-dependencies:
+        patterns: ["*"]
+
+  # Docker
+  # Base images with a static tag are pinned to digests, so these updates are
+  # what refresh the digests when upstream rebuilds a tag — keep the interval at
+  # weekly so base image CVE fixes are picked up promptly.
+  # Exception: the DCGM images (gpu-health-monitor, dcgm-diag, tilt/dcgm-fake)
+  # are selected by a build ARG that the Makefile overrides to produce image
+  # variants. They are digest-pinned inside the ARG value (tag@sha256), which
+  # Dependabot cannot update, so their tags and digests are updated by hand.
+  # Every other base image is pinned on its FROM line.
+  - package-ecosystem: "docker"
+    directories:
+      - "/demos/local-custom-remediation-demo/memory-pressure-monitor"
+      - "/demos/local-custom-remediation-demo/memory-reclaim-controller"
+      - "/gpu-reset"
+      - "/health-monitors/gpu-health-monitor"
+      - "/health-monitors/nvhv-health-monitor"
+      - "/health-monitors/syslog-health-monitor"
+      - "/log-collector"
+      - "/metadata-collector"
+      - "/preflight-checks/dcgm-diag"
+      - "/preflight-checks/nccl-allreduce"
+      - "/preflight-checks/nccl-loopback"
+      - "/tests/scale-tests/event-generator"
+      - "/tilt/csp-api-mock"
+      - "/tilt/dcgm-fake"
+      - "/tilt/event-exporter-mock"
+      - "/tilt/simple-health-client"
+    target-branch: "main"
+    schedule:
+      interval: "weekly"
+    labels: ["dependencies"]
+    groups:
+      docker-dependencies:
+        patterns: ["*"]
+

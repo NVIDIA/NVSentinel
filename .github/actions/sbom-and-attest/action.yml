@@ -1,0 +1,105 @@
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: 'Generate SBOM and Attest'
+description: 'Generates SBOM, OpenVEX and build provenance attestations for container images'
+
+inputs:
+  image_name:
+    description: 'Full image name (without tag or digest)'
+    required: true
+  image_digest:
+    description: 'Image digest (sha256:...)'
+    required: true
+  registry_password:
+    description: 'Registry password for authentication'
+    required: true
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Authenticate to GHCR
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ inputs.registry_password }}
+
+    - name: Derive safe filename
+      id: name
+      shell: bash
+      run: |
+        IMAGE="${{ inputs.image_name }}"
+        SAFE="$(basename "${IMAGE%%:*}")"  # strip tag if present, then basename
+        echo "safe=$SAFE" >> "$GITHUB_OUTPUT"
+
+    - name: Generate SBOM
+      uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56  # v0.24.4
+      with:
+        image: "${{ inputs.image_name }}@${{ inputs.image_digest }}"
+        format: cyclonedx-json
+        output-file: sbom-${{ steps.name.outputs.safe }}.cdx.json
+        upload-artifact: true
+        upload-release-assets: auto
+    
+    - name: Verify SBOM file
+      id: find-sbom
+      shell: bash
+      run: |
+        SBOM_FILE="sbom-${{ steps.name.outputs.safe }}.cdx.json"
+        if [ ! -f "$SBOM_FILE" ]; then
+          echo "::error::SBOM file not found: $SBOM_FILE"
+          exit 1
+        fi
+        echo "sbom_file=$SBOM_FILE" >> "$GITHUB_OUTPUT"
+
+    - name: Load Cosign version from .versions.yaml
+      id: cosign-version
+      shell: bash
+      run: |
+        COSIGN_VERSION=$(yq eval '.container_tools.cosign' .versions.yaml)
+        echo "cosign_version=${COSIGN_VERSION}" >> $GITHUB_OUTPUT
+
+    - name: Install Cosign
+      uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
+      with:
+        cosign-release: ${{ steps.cosign-version.outputs.cosign_version }}
+
+    - name: Cosign SBOM attestation
+      shell: bash
+      env:
+        COSIGN_EXPERIMENTAL: "1"
+      run: |
+        cosign attest \
+          --yes \
+          --predicate "${{ steps.find-sbom.outputs.sbom_file }}" \
+          --type cyclonedx \
+          "${{ inputs.image_name }}@${{ inputs.image_digest }}"
+
+    # .openvex.json lists the vulnerabilities that do not affect NVSentinel. With it attached, a user
+    # can get our assessment from the image and pass it to a scanner.
+    - name: Cosign OpenVEX attestation
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image_name }}@${{ inputs.image_digest }}
+      run: |
+        set -euo pipefail
+        cosign attest --yes --predicate .openvex.json --type openvex "${IMAGE}"
+
+    - name: Attest build provenance
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+      with:
+        subject-name: ${{ inputs.image_name }}
+        subject-digest: ${{ inputs.image_digest }}
+        push-to-registry: true
