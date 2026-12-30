@@ -17,6 +17,7 @@ package annotation
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 )
 
 const ValidationLabelsKey = "nvsentinel.nvidia.com/validation-rule-labels"
@@ -31,15 +32,61 @@ type RuleLabel struct {
 	Revision uint64  `json:"revision"`
 }
 
-func ReadRuleLabels(annotations map[string]string) (RuleLabels, error) {
-	labels := RuleLabels{}
+// LabelSnapshot outlives individual requests. Pending retains the identity of
+// confirmed requests until a label-aware lifecycle-manager accepts them.
+type LabelSnapshot struct {
+	Labels         RuleLabels `json:"labels"`
+	Pending        []Handoff  `json:"pending,omitempty"`
+	CleanupPending bool       `json:"cleanupPending,omitempty"`
+}
+
+func ReadLabelSnapshot(annotations map[string]string) (LabelSnapshot, error) {
+	s := LabelSnapshot{Labels: RuleLabels{}}
 	if raw, ok := annotations[ValidationLabelsKey]; ok {
-		if err := json.Unmarshal([]byte(raw), &labels); err != nil || len(labels) == 0 {
-			return nil, fmt.Errorf("invalid %s annotation", ValidationLabelsKey)
+		if err := json.Unmarshal([]byte(raw), &s); err != nil || len(s.Labels) == 0 {
+			return LabelSnapshot{}, fmt.Errorf("invalid %s annotation", ValidationLabelsKey)
+		}
+
+		seen := make(map[string]bool, len(s.Pending))
+		for _, e := range s.Pending {
+			if e.State != Confirmed || !e.validIdentity() || !e.validState() || seen[e.RequestName] {
+				return LabelSnapshot{}, fmt.Errorf("invalid label handoff for %q", e.RequestName)
+			}
+
+			seen[e.RequestName] = true
 		}
 	}
 
-	return labels, nil
+	return s, nil
+}
+
+// A v1.38 controller can rewrite the handoff list without the label records,
+// or consume a confirmed entry entirely. Keep its identity, not a second copy
+// of the labels, so the new controller can verify the same request.
+func (s *LabelSnapshot) Track(entry Handoff) {
+	entry.Labels = nil
+	s.Pending = append(s.Pending, entry)
+	s.CleanupPending = false
+}
+
+func (s *LabelSnapshot) Accept(name string) {
+	s.Pending = slices.DeleteFunc(s.Pending, func(e Handoff) bool { return e.RequestName == name })
+}
+
+// SetLabelCleanup changes only the retry marker, never the baseline.
+func SetLabelCleanup(annotations map[string]string, pending bool) error {
+	if annotations[ValidationLabelsKey] == "" {
+		return nil
+	}
+
+	s, err := ReadLabelSnapshot(annotations)
+	if err != nil || s.CleanupPending == pending {
+		return err
+	}
+
+	s.CleanupPending = pending
+
+	return s.Store(annotations)
 }
 
 func (labels RuleLabels) Merge(other RuleLabels) {
@@ -50,8 +97,13 @@ func (labels RuleLabels) Merge(other RuleLabels) {
 	}
 }
 
-func (labels RuleLabels) Store(annotations map[string]string) error {
-	raw, err := json.Marshal(labels)
+func (s LabelSnapshot) Store(annotations map[string]string) error {
+	if len(s.Labels) == 0 {
+		delete(annotations, ValidationLabelsKey)
+		return nil
+	}
+
+	raw, err := json.Marshal(s)
 	if err != nil {
 		return fmt.Errorf("encode validation rule labels: %w", err)
 	}

@@ -183,6 +183,12 @@ func registerSession(node *corev1.Node, validationRequestName string, tests []st
 
 	entries = append(entries, annotationutil.ValidationSessionEntry{Name: validationRequestName, Tests: tests})
 
+	// A new session takes responsibility for the snapshot, including after
+	// an earlier success delegated cleanup to the Node watch.
+	if err := annotationutil.SetLabelCleanup(node.Annotations, false); err != nil {
+		return false, err
+	}
+
 	if node.Annotations == nil {
 		node.Annotations = make(map[string]string)
 	}
@@ -284,7 +290,17 @@ func (r *ValidationRequestReconciler) releaseNodesFromDeletedRequest(ctx context
 
 			retainedCriterion = criterion
 
-			return releaseNodeFromSession(node, validationRequest.Name, nil, schedulingGate)
+			// Only a successful request retained for this quarantine can
+			// delegate cleanup. Deleting a running or failed request cannot.
+			deferred := validationRequest.Status.Phase == v1alpha1.PhaseSucceeded && deferRelease(node) &&
+				registeredRequest(node, validationRequest.Name) != nil
+
+			changed, err := releaseNodeFromSession(node, validationRequest.Name, nil, schedulingGate)
+			if err == nil && deferred && node.Annotations[annotationutil.ValidationSessionKey] == "" {
+				err = annotationutil.SetLabelCleanup(node.Annotations, true)
+			}
+
+			return changed, err
 		})
 		if err != nil {
 			return fmt.Errorf("remove deleted request %q from node %q: %w", validationRequest.Name, ns.Name, err)
@@ -552,17 +568,41 @@ func removeSessionEntry(entries []annotationutil.ValidationSessionEntry, validat
 	return remaining, len(entries) > 0 && len(remaining) == 0
 }
 
-func applySchedulingGateRelease(node *corev1.Node, schedulingGate *v1alpha1.SchedulingGateConfig) error {
-	labels, err := annotationutil.ReadRuleLabels(node.Annotations)
-	if err != nil {
-		return err
-	}
+// A deleted request no longer owns the cordon or taints. Only finish the
+// deferred label restoration, after rechecking the live node on each retry.
+func (r *ValidationRequestReconciler) retryLabelCleanup(ctx context.Context, name string) error {
+	return r.patchNodeWithRetry(ctx, name, func(n *corev1.Node) (bool, error) {
+		snapshot, err := annotationutil.ReadLabelSnapshot(n.Annotations)
+		if err != nil || !snapshot.CleanupPending || !canRelease(n) {
+			return false, err
+		}
 
+		_, criterion, err := r.schedulingGateForRelease(ctx, n, "")
+		if err != nil || criterion != "" {
+			return false, err
+		}
+
+		restoreRuleLabels(n, snapshot.Labels)
+
+		return true, nil
+	})
+}
+
+func restoreRuleLabels(node *corev1.Node, labels annotationutil.RuleLabels) {
 	for key, label := range labels {
 		label.Restore(node.Labels, key)
 	}
 
 	delete(node.Annotations, annotationutil.ValidationLabelsKey)
+}
+
+func applySchedulingGateRelease(node *corev1.Node, schedulingGate *v1alpha1.SchedulingGateConfig) error {
+	snapshot, err := annotationutil.ReadLabelSnapshot(node.Annotations)
+	if err != nil {
+		return err
+	}
+
+	restoreRuleLabels(node, snapshot.Labels)
 
 	if schedulingGate.Cordon.Remove && node.Spec.Unschedulable {
 		node.Spec.Unschedulable = false

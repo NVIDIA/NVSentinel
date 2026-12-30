@@ -109,9 +109,10 @@ Only a fresh recovery covering all outstanding faults can resume the handoff. FQ
 FQ rules are the only source of rule labels.
 
 1. Before first applying a key, FQ records whether it existed and its original value alongside the winning rule value in `quarantineHealthEventAppliedLabels`. Capture this in the same version-checked Node update as the label. Retries and later rule matches must not replace the original value.
-2. Move the applied records into the pending entry with the hold. LM persists a per-node snapshot in the same patch as registration. Its lifetime is independent of individual requests, even when the session list becomes empty. Preserve the earliest baseline and latest applied value in quarantine order, even if requests reconcile out of order. Never recompute them from current rules.
+2. When FQ confirms a handoff, it saves the label records and request identity in `nvsentinel.nvidia.com/validation-rule-labels` in the same patch. This snapshot survives removal of the pending entry by an older LM. At registration, LM verifies the identity, merges the records and retires only that request's saved identity. Preserve the earliest baseline and latest applied value in quarantine order, even if requests reconcile out of order. Never recompute them from current rules.
 3. If a later quarantine changes a held value and recovers without validation, FQ restores the held value only if the key still has the value that quarantine wrote. Preserve external edits and deletions. Guard the patch with the Node's `resourceVersion` and repeat the comparison after a conflict. If the later quarantine requires validation, transfer the new winning value while preserving the original baseline. Finishing one request must not discard the snapshot while another hold remains.
 4. At final release, LM removes keys that FQ introduced and restores pre-existing values. Skip keys whose current value no longer matches the handed-off value. Remove the snapshot in the same `resourceVersion`-guarded Node patch as the permitted taint and cordon changes. If quarantine still blocks release, retain the snapshot and recheck on Node updates, even if no further request is created.
+5. If an operator deletes the last successful request while it waits for a new quarantine to end, LM sets `cleanupPending` in the snapshot as it removes the session entry. Node updates then trigger label cleanup without that request. Recheck readiness and all holds before restoring only the labels. A new registration or manual quarantine cancellation clears the retry flag.
 
 ## Rationale and alternatives considered
 
@@ -127,7 +128,7 @@ Before new FQ confirms B, an older LM can also mistake the retained `quarantineH
 
 The exposure lasts until both controllers are upgraded, including if the rollout stalls. Operators who need to avoid running new FQ with old LM should finish upgrading LM first.
 
-When a new LM finds a `confirmed` marker, verify the Node and request UIDs and recovery identity before acting. Handle terminal requests before the usual test-object cleanup:
+LM v1.38.0 consumes the marker without saving label records. On upgrade, use the confirmed marker or the pending identity in the label snapshot. Verify the Node and request UIDs, recovery identity and tests before acting. If the old LM already removed both the marker and the successful request's session entry, restore only eligible labels. Do not undo a later cordon or taint. Handle terminal requests before the usual test-object cleanup:
 
 - **Pending or running:** complete the normal transfer, even if the older LM already registered the request.
 - **Succeeded:** do not rerun or re-register B. Merge its label records, retire any stale registration for B and clear its marker in one guarded patch. Apply normal release checks in that patch. If another hold remains, keep the snapshot until final release.
@@ -148,15 +149,15 @@ sequenceDiagram
     FQ->>N: Record B's recovery as creating
     FQ->>VR: Create B
     FQ->>N: Confirm B and save label records, clear recovered fault
-    Old->>N: Register B without reading the marker
-    Note over N,VR: B Running<br/>fault=none, pending=[B confirmed], session=[B]<br/>quarantined=true, cordoned, taint present
+    Old->>N: Register B and consume the marker
+    Note over N,VR: B Running<br/>fault=none, pending=none, session=[B]<br/>label snapshot retains B's identity
     Old->>N: B passes, remove B and release cordon and taint
     Old->>VR: Mark B Succeeded
-    Note over N,VR: fault=none, pending=[B confirmed], session=empty<br/>quarantined=true, uncordoned, taint absent
-    New->>N: Find B's marker on startup
+    Note over N,VR: fault=none, pending=none, session=empty<br/>quarantined=true, uncordoned, taint absent
+    New->>N: Find B in the label snapshot on startup
     New->>VR: Check identity and result
     VR-->>New: Matching B already Succeeded
-    New->>N: Recheck holds, clear marker and remove unchanged label
+    New->>N: Recheck holds, clear snapshot and remove unchanged label
     Note over N,VR: B stays Succeeded, no rerun<br/>fault=none, pending=none, session=empty<br/>label absent, uncordoned, taint absent
 ```
 

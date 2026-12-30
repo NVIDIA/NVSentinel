@@ -2651,7 +2651,7 @@ func TestE2E_ValidationRequestCreationKeepsTaints(t *testing.T) {
 			if tc.held {
 				labels[label] = "earlier"
 				held := annotationutil.RuleLabels{label: {Value: "earlier", Revision: 1}}
-				require.NoError(t, held.Store(annotations))
+				require.NoError(t, (annotationutil.LabelSnapshot{Labels: held}).Store(annotations))
 			}
 			createE2ETestNode(ctx, t, nodeName, annotations, labels, nil, false)
 			defer func() {
@@ -2725,6 +2725,13 @@ func TestE2E_ValidationRequestCreationKeepsTaints(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, h.Entries, 1)
 				assert.Equal(t, annotationutil.RuleLabel{Value: "blocked", Revision: 1}, h.Entries[0].Labels[label])
+				// v1.38.0 consumes the handoff without copying its label records.
+				delete(node.Annotations, annotationutil.HandoffKey)
+				saved, err := annotationutil.ReadLabelSnapshot(node.Annotations)
+				require.NoError(t, err)
+				assert.Equal(t, h.Entries[0].Labels, saved.Labels)
+				require.Len(t, saved.Pending, 1)
+				assert.Equal(t, h.Entries[0].RequestUID, saved.Pending[0].RequestUID)
 			} else {
 				assert.Empty(t, listValidationRequestTests(ctx, t, nodeName))
 				verifyFQTaintAbsent(t, node, "nvidia.com/gpu-xid-error")

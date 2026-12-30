@@ -61,7 +61,7 @@ type Handoff struct {
 	Tests       []string  `json:"tests"`
 	Snapshot    string    `json:"snapshot,omitempty"`
 
-	// Labels move into the node snapshot when lifecycle-manager registers the request.
+	// Labels are also saved on the Node before an older controller can consume this entry.
 	Labels RuleLabels `json:"labels,omitempty"`
 
 	// Position follows CurrentRecovery, not the immutable request identity.

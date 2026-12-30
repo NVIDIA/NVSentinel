@@ -75,3 +75,39 @@ func TestRejectInvalidHandoffs(t *testing.T) {
 		})
 	}
 }
+
+func TestValidationLabelSnapshot(t *testing.T) {
+	annotations := map[string]string{}
+	original := "normal"
+	labels := RuleLabels{"fault": {Value: "held", Original: &original, Revision: 1}}
+	entry := Handoff{NodeUID: "node", Session: "s", RecoveryID: "h", RequestName: "vr", RequestUID: "uid",
+		State: Confirmed, Tests: []string{"basic"}, Labels: labels}
+	s := LabelSnapshot{Labels: labels}
+	s.Track(entry)
+	require.NoError(t, s.Store(annotations))
+	got, err := ReadLabelSnapshot(annotations)
+	require.NoError(t, err)
+	require.Len(t, got.Pending, 1)
+	require.Empty(t, got.Pending[0].Labels)
+	got.Accept(entry.RequestName)
+	require.NoError(t, got.Store(annotations))
+	require.NoError(t, SetLabelCleanup(annotations, true))
+	got, err = ReadLabelSnapshot(annotations)
+	require.NoError(t, err)
+	require.Empty(t, got.Pending)
+	require.True(t, got.CleanupPending)
+
+	node := map[string]string{"fault": "held"}
+	got.Labels["fault"].Restore(node, "fault")
+	assert.Equal(t, original, node["fault"])
+	node["fault"] = "maintenance"
+	got.Labels["fault"].Restore(node, "fault")
+	assert.Equal(t, "maintenance", node["fault"])
+	require.NoError(t, LabelSnapshot{}.Store(annotations))
+	assert.NotContains(t, annotations, ValidationLabelsKey)
+
+	s.Track(entry)
+	require.NoError(t, s.Store(annotations))
+	_, err = ReadLabelSnapshot(annotations)
+	require.Error(t, err, "duplicate request identity must block cleanup")
+}

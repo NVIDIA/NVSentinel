@@ -35,6 +35,7 @@ type upgradeCase struct {
 	setup                   func(*releaseFixture, *corev1.Node, *v1alpha1.ValidationRequest)
 	after                   func(*releaseFixture, a.Handoff)
 	failed, mismatch, retry bool
+	consumed, labelsOnly    bool
 }
 
 var _ = DescribeTable("Validation handoff after upgrade", func(checkGate func(string), tc upgradeCase) {
@@ -65,8 +66,15 @@ var _ = DescribeTable("Validation handoff after upgrade", func(checkGate func(st
 	if tc.setup != nil {
 		tc.setup(f, &n, &vr)
 	}
-	pending := a.Handoffs{Entries: []a.Handoff{entry}}
-	Expect(pending.Store(n.Annotations)).To(Succeed())
+	if tc.consumed {
+		snapshot := a.LabelSnapshot{Labels: entry.Labels}
+		snapshot.Track(entry)
+		Expect(snapshot.Store(n.Annotations)).To(Succeed())
+		Expect(confirmedRequests(&n)).To(ContainElement(vr.Name))
+	} else {
+		pending := a.Handoffs{Entries: []a.Handoff{entry}}
+		Expect(pending.Store(n.Annotations)).To(Succeed())
+	}
 	Expect(k8sClient.Update(ctx, &n)).To(Succeed())
 	for range 2 {
 		_, err := f.reconciler.acceptHandoff(ctx, &vr)
@@ -77,11 +85,12 @@ var _ = DescribeTable("Validation handoff after upgrade", func(checkGate func(st
 		}
 		checkGate(name)
 		n = getNode(ctx, name)
-		Expect(n.Annotations[a.HandoffKey] != "").To(Equal(tc.mismatch || tc.retry))
+		Expect(n.Annotations[a.HandoffKey] != "").To(Equal(!tc.consumed && (tc.mismatch || tc.retry)))
+		Expect(len(confirmedRequests(&n)) != 0).To(Equal(tc.mismatch || tc.retry))
 		if tc.failed {
 			Expect(n.Annotations[a.ValidationSessionKey]).To(ContainSubstring(`"failed":true`))
 		}
-		if n.Spec.Unschedulable {
+		if n.Spec.Unschedulable && !tc.labelsOnly {
 			Expect(n.Labels).To(HaveKeyWithValue("fault", "blocked"))
 		} else {
 			Expect(n.Labels).NotTo(HaveKey("fault"))
@@ -103,6 +112,13 @@ var _ = DescribeTable("Validation handoff after upgrade", func(checkGate func(st
 	}
 },
 	Entry("releases a matching success only once", expectGateReleased, upgradeCase{}),
+	Entry("restores only labels after v1.38 already released the node", expectGateRetained, upgradeCase{
+		consumed: true, labelsOnly: true}),
+	Entry("retains a failure after v1.38 removed the marker", expectGateRetained, upgradeCase{consumed: true, failed: true}),
+	Entry("rejects the wrong request UID after v1.38 removed the marker", expectGateRetained, upgradeCase{
+		consumed: true, mismatch: true, setup: func(_ *releaseFixture, _ *corev1.Node, vr *v1alpha1.ValidationRequest) {
+			vr.UID = "replacement"
+		}}),
 	Entry("accepts matching default tests", expectGateReleased, upgradeCase{defaults: []string{"basic"}}),
 	Entry("rejects different default tests", expectGateRetained, upgradeCase{mismatch: true, defaults: []string{"other"}}),
 	Entry("rejects a conflicting registration from an older controller", expectGateRetained, upgradeCase{mismatch: true,
@@ -148,7 +164,7 @@ var _ = It("restores only the handed-off labels when no scheduling gate is confi
 	n := getNode(ctx, name)
 	n.Labels["fault"] = "held"
 	labels := a.RuleLabels{"fault": {Value: "held", Revision: 1}}
-	Expect(labels.Store(n.Annotations)).To(Succeed())
+	Expect((a.LabelSnapshot{Labels: labels}).Store(n.Annotations)).To(Succeed())
 	Expect(k8sClient.Update(ctx, &n)).To(Succeed())
 	Expect(updateObjectStatusForAllTestGroups(ctx, &vr, testSuccessCondType)).To(Succeed())
 	Expect(f.reconcile().Status.Phase).To(Equal(v1alpha1.PhaseSucceeded))
@@ -175,7 +191,7 @@ var _ = It("rechecks rule labels on a conflict at final release", func() {
 	for key := range labels {
 		n.Labels[key] = "blocked"
 	}
-	Expect(labels.Store(n.Annotations)).To(Succeed())
+	Expect((a.LabelSnapshot{Labels: labels}).Store(n.Annotations)).To(Succeed())
 	Expect(k8sClient.Update(ctx, &n)).To(Succeed())
 	fired := f.beforeReleasePatch(name, func(ctx context.Context) error {
 		live := getNode(ctx, name)

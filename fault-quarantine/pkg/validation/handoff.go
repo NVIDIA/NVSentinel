@@ -363,7 +363,8 @@ func stage(n *corev1.Node, expected map[string]string, next a.Handoff) ([]a.Hand
 }
 
 func sameAttempt(e, p a.Handoff) bool {
-	return e.State == a.Creating && e.CurrentRecovery() == p.CurrentRecovery() && e.Session == p.Session &&
+	return p.RequestUID != "" && e.State == a.Creating && e.CurrentRecovery() == p.CurrentRecovery() &&
+		e.Session == p.Session &&
 		e.RecoveryID == p.RecoveryID && e.Snapshot == p.Snapshot && e.NodeUID == p.NodeUID && slices.Equal(e.Tests, p.Tests)
 }
 
@@ -377,14 +378,21 @@ func confirm(n *corev1.Node, expected map[string]string, pending []a.Handoff) er
 		return err
 	}
 
-	labels, err := handoffLabels(n, h)
+	snapshot, err := a.ReadLabelSnapshot(n.Annotations)
 	if err != nil {
 		return err
 	}
 
+	labels, err := handoffLabels(n, snapshot.Labels)
+	if err != nil {
+		return err
+	}
+
+	snapshot.Labels.Merge(labels)
+
 	for _, p := range pending {
 		i := slices.IndexFunc(h.Entries, func(e a.Handoff) bool { return e.RequestName == p.RequestName })
-		if i < 0 || p.NodeUID != n.UID || p.RequestUID == "" {
+		if i < 0 || p.NodeUID != n.UID {
 			return fmt.Errorf("lost handoff for %q", p.RequestName)
 		}
 
@@ -398,30 +406,25 @@ func confirm(n *corev1.Node, expected map[string]string, pending []a.Handoff) er
 		e.State = a.Confirmed
 		e.Snapshot = ""
 		e.Position = nil
+
+		snapshot.Track(*e)
 	}
 
-	return h.Store(n.Annotations)
+	if err := h.Store(n.Annotations); err != nil {
+		return err
+	}
+
+	return snapshot.Store(n.Annotations)
 }
 
 // A new validation inherits the earliest baseline and advances the revision
 // per key, even if the previous request is still waiting for registration.
-func handoffLabels(n *corev1.Node, h a.Handoffs) (a.RuleLabels, error) {
+func handoffLabels(n *corev1.Node, held a.RuleLabels) (a.RuleLabels, error) {
 	raw := n.Annotations[common.QuarantineHealthEventAppliedLabelsAnnotationKey]
 
 	applied, err := informer.ParseAppliedLabelsAnnotation(raw)
 	if err != nil || len(applied) == 0 {
 		return nil, err
-	}
-
-	held, err := a.ReadRuleLabels(n.Annotations)
-	if err != nil {
-		return nil, err
-	}
-
-	for _, entry := range h.Entries {
-		if entry.State == a.Confirmed {
-			held.Merge(entry.Labels)
-		}
 	}
 
 	labels := a.RuleLabels{}

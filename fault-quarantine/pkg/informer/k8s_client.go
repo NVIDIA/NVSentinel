@@ -1099,6 +1099,12 @@ func (c *FaultQuarantineClient) updateNodeAnnotationsForManualUncordon(
 // Only unconfirmed entries belong to the quarantine being cancelled.
 // Confirmed requests and validation-session belong to lifecycle-manager.
 func cancelUnconfirmedHandoffs(node *v1.Node) error {
+	// Manual intervention is not a recovery. Do not let a deleted request
+	// restore labels after the operator takes over this quarantine.
+	if err := annotationutil.SetLabelCleanup(node.Annotations, false); err != nil {
+		return err
+	}
+
 	raw := node.Annotations[common.QuarantineHealthEventAnnotationKey]
 	if raw == "" || node.Annotations[annotationutil.HandoffKey] == "" {
 		return nil

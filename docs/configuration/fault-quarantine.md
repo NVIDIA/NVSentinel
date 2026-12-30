@@ -146,7 +146,9 @@ The entry stores the recovery event ID, database timestamp and check identity in
 
 Fault-quarantine confirms the request and clears the recovered fault in one Node update. Lifecycle-manager checks the request identity before removing the confirmed entry. Confirmation does not mean the tests passed.
 
-Rule labels remain on the node during validation. Lifecycle-manager saves their original and applied values in `nvsentinel.nvidia.com/validation-rule-labels` when it registers the request. It restores the original values and removes introduced keys only at final release. A second quarantine that needs no validation restores the label value it found at the start of that quarantine.
+Rule labels remain on the node during validation. When fault-quarantine confirms the request, it saves the original and applied values and the request identity in `nvsentinel.nvidia.com/validation-rule-labels`. This preserves the values even if lifecycle-manager v1.38.0 registers the request before you upgrade it. After the upgrade, lifecycle-manager verifies the request identity and result before release.
+
+At final release, lifecycle-manager restores the original values and removes introduced keys. A second quarantine that needs no validation restores the label value it found at the start of that quarantine. If you delete a successful request while it waits for this quarantine to end, lifecycle-manager retries label cleanup on node updates. This retry does not remove taints or uncordon the node.
 
 Both components skip labels that another controller changes or deletes before release. Use dedicated label keys. An identical rewrite cannot be distinguished from the original write. If the quarantine record lacks the original state, inspect the retained label before removing it.
 
