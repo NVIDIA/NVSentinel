@@ -443,6 +443,8 @@ If the sink answers with a listed code, the exporter skips the event. Earlier at
 
 **List a code only if your sink uses it for a problem with the event itself.** The exporter does not know why the sink answered with a listed code. The sink can reject all events with a listed code, for example after a schema change. A proxy or a wrong endpoint can do the same. In these cases, the exporter skips all events. Then the counter increases and `health_events_exporter_events_published_total` with the status `success` does not.
 
+**A redirect to a GET request does not cause a skip.** After a `301`, `302` or `303` redirect, the next request is a GET without the event. If the response to that request has a listed code, the exporter does not skip the event. It handles the response like every other failed export.
+
 **It applies to backfill too.** Backfill does not count a skipped event as processed. The log line is `Sink rejected backfill event, skipping it`, and it has no record ID. If a backfill runs again, it sends the event again, and the counter increases again.
 
 ### Retry Examples
