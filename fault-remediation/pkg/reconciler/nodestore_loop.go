@@ -1164,8 +1164,7 @@ func (r *FaultRemediationReconciler) newRecord(ctx context.Context, p *nodePass,
 	if !drainCoversAction(drainDecision(drain), gc) {
 		doc := faultDoc(f.Event.GetId(), f, drain)
 		doc.Action = action
-		p.errs = append(p.errs, recordDrainScopeMismatch(ctx, tracing.SpanFromContext(ctx), doc,
-			drainDecision(drain).GetScope(), gc))
+		p.errs = append(p.errs, recordDrainScopeMismatch(ctx, tracing.SpanFromContext(ctx), doc, gc))
 
 		return outcomeNone // the other candidates go on
 	}

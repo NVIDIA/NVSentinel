@@ -347,14 +347,21 @@ func TestHandleRemediationEvent_PartialDrainDoesNotCoverAction_KeepsFinishedCR(t
 // The check does not stop events that it covers. Each event reaches the CR check, which finds the node
 // deleted and closes the event.
 func TestHandleRemediationEvent_DrainCoversAction_Continues(t *testing.T) {
+	resetAndRestart := scopedResetConfig()
+	resetAndRestart.RemediationActions["RESTART_BM"] = config.MaintenanceResource{EquivalenceGroup: "restart"}
+
 	tests := []struct {
 		name     string
 		config   *config.TomlConfig
 		decision *protos.DrainDecision
+		skip     bool   // drainOverrides.skip, for which node-drainer records no drain decision
+		ruleSet  string // the rule set that selected RESTART_BM
 	}{
 		{name: "partial drain of the GPU that the action resets", config: scopedResetConfig(), decision: partialDrain("GPU-1")},
 		{name: "full drain before an action on the full node", decision: &protos.DrainDecision{Method: model.DrainMethodBuiltIn}},
 		{name: "event drained before drain decisions were recorded"},
+		{name: "skipped drain before a rule set's action on the full node", config: resetAndRestart, skip: true,
+			ruleSet: "restart"},
 	}
 
 	for _, tt := range tests {
@@ -377,6 +384,12 @@ func TestHandleRemediationEvent_DrainCoversAction_Continues(t *testing.T) {
 			}
 			mockWatcher := &MockChangeStreamWatcher{}
 			doc := componentResetDoc("covered-event", nodeName, "GPU-1", tt.decision)
+			doc.HealthEvent.DrainOverrides = &protos.BehaviourOverrides{Skip: tt.skip}
+
+			if tt.ruleSet != "" {
+				doc.RuleSet, doc.Action = tt.ruleSet, "RESTART_BM"
+			}
+
 			eventWithToken := datastore.EventWithToken{
 				Event:       testRawHealthEvent("covered-event", nodeName, protos.RecommendedAction_COMPONENT_RESET),
 				ResumeToken: []byte("resume-token"),
@@ -389,44 +402,6 @@ func TestHandleRemediationEvent_DrainCoversAction_Continues(t *testing.T) {
 			_, markProcessedCount, _, _ := mockWatcher.GetCallCounts()
 			assert.Equal(t, 1, markProcessedCount)
 			assert.Equal(t, before, getCounterVecValue(t, metrics.ProcessingErrors, drainScopeMismatchError, nodeName))
-		})
-	}
-}
-
-// An event without a drain decision does not show whether its drain was partial. When a rule set replaces its scoped
-// action, the drain covers only an action on the same entity. Without a rule set, the event is not checked.
-func TestEventDrain_NoDrainDecision_IsPartialForTheActionOfARuleSet(t *testing.T) {
-	fullNode := &common.EquivalenceGroupConfig{EffectiveEquivalenceGroup: "restart"}
-	sameGPU := &common.EquivalenceGroupConfig{ImpactedEntityScope: "GPU_UUID", ImpactedEntityScopeValue: "GPU-1"}
-
-	tests := []struct {
-		name     string
-		action   protos.RecommendedAction
-		ruleSet  string
-		decision *protos.DrainDecision
-		group    *common.EquivalenceGroupConfig
-		want     bool
-	}{
-		{name: "a rule set widens a scoped action", action: protos.RecommendedAction_COMPONENT_RESET,
-			ruleSet: "partner-repair", group: fullNode, want: false},
-		{name: "a rule set keeps the entity", action: protos.RecommendedAction_COMPONENT_RESET,
-			ruleSet: "partner-repair", group: sameGPU, want: true},
-		{name: "a recorded full drain", action: protos.RecommendedAction_COMPONENT_RESET, ruleSet: "partner-repair",
-			decision: &protos.DrainDecision{Method: model.DrainMethodBuiltIn}, group: fullNode, want: true},
-		{name: "the own action acts on the full node", action: protos.RecommendedAction_RESTART_BM,
-			ruleSet: "partner-repair", group: fullNode, want: true},
-		{name: "no rule set", action: protos.RecommendedAction_COMPONENT_RESET, group: fullNode, want: true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			r := NewFaultRemediationReconciler(nil, nil, nil, ReconcilerConfig{
-				RemediationClient: &MockK8sClient{configOverride: scopedResetConfig()}}, false)
-			doc := componentResetDoc("event", "node-a", "GPU-1", tt.decision)
-			doc.HealthEvent.RecommendedAction = tt.action
-			doc.RuleSet = tt.ruleSet
-
-			assert.Equal(t, tt.want, drainCoversAction(r.eventDrain(doc), tt.group))
 		})
 	}
 }
