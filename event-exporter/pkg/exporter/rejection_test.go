@@ -15,10 +15,15 @@
 package exporter
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,8 +44,9 @@ const (
 	backfillMetric = "health_events_exporter_backfill_events_processed_total"
 )
 
-// counterValue returns the sum over all labels of a registered counter, or 0 before its first use.
-func counterValue(t *testing.T, name string) float64 {
+// counterValue returns the sum of a registered counter over the series with all given label
+// values, or 0 before its first use.
+func counterValue(t *testing.T, name string, labelValues ...string) float64 {
 	t.Helper()
 
 	families, err := prometheus.DefaultGatherer.Gather()
@@ -54,7 +60,14 @@ func counterValue(t *testing.T, name string) float64 {
 		}
 
 		for _, m := range family.GetMetric() {
-			sum += m.GetCounter().GetValue()
+			var got []string
+			for _, label := range m.GetLabel() {
+				got = append(got, label.GetValue())
+			}
+
+			if len(labelValues) == 0 || slices.Equal(got, labelValues) {
+				sum += m.GetCounter().GetValue()
+			}
 		}
 	}
 
@@ -125,7 +138,7 @@ func TestPublishWithRetry_SinkStatus(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &scriptedSink{answers: repeat(tc.answer, testMaxRetries+1)}
-			before := counterValue(t, rejectedMetric)
+			before, beforeAll := counterValue(t, rejectedMetric, "413"), counterValue(t, rejectedMetric)
 
 			err := exporterWithSink(s, tc.skip...).publishWithRetry(t.Context(), &pb.HealthEvent{})
 			require.Error(t, err)
@@ -136,9 +149,9 @@ func TestPublishWithRetry_SinkStatus(t *testing.T) {
 			assert.Equal(t, tc.wantCalls, s.calls)
 
 			if tc.wantRejected {
-				assert.InDelta(t, 1, counterValue(t, rejectedMetric)-before, 0)
+				assert.InDelta(t, 1, counterValue(t, rejectedMetric, "413")-before, 0)
 			} else {
-				assert.InDelta(t, 0, counterValue(t, rejectedMetric)-before, 0)
+				assert.InDelta(t, 0, counterValue(t, rejectedMetric)-beforeAll, 0)
 			}
 		})
 	}
@@ -183,6 +196,72 @@ func TestProcessEvent_SinkRejectsEverything_FailsAfterLimit(t *testing.T) {
 
 	require.Error(t, exp.processEvent(t.Context(), event), "the next rejection must count as an outage")
 	assert.Equal(t, maxSkipsInARow+testMaxRetries+1, s.calls)
+}
+
+// captureLogs returns the log records of fn with the given message.
+func captureLogs(t *testing.T, message string, fn func()) []map[string]any {
+	t.Helper()
+
+	var buf bytes.Buffer
+
+	previous := slog.Default()
+
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	defer slog.SetDefault(previous)
+
+	fn()
+
+	var records []map[string]any
+
+	for line := range strings.Lines(buf.String()) {
+		var record map[string]any
+
+		require.NoError(t, json.Unmarshal([]byte(line), &record))
+
+		if record["msg"] == message {
+			records = append(records, record)
+		}
+	}
+
+	return records
+}
+
+func TestProcessEvent_RejectedEvent_LogsWhichEventWasSkipped(t *testing.T) {
+	s := &scriptedSink{answers: []error{status(http.StatusRequestEntityTooLarge)}}
+	exp := exporterWithSink(s, http.StatusRequestEntityTooLarge)
+
+	records := captureLogs(t, "Sink rejected event, skipping it", func() {
+		event := &pb.HealthEvent{NodeName: "node-1", CheckName: "check-1"}
+		require.NoError(t, exp.processEvent(t.Context(), fakeEvent{healthEvent: event}))
+	})
+
+	require.Len(t, records, 1)
+	assert.Equal(t, "ERROR", records[0]["level"])
+	assert.InDelta(t, 413, records[0]["status"], 0)
+	assert.Equal(t, "uuid-1", records[0]["recordID"])
+	assert.Equal(t, "node-1", records[0]["node"])
+	assert.Equal(t, "check-1", records[0]["checkName"])
+}
+
+func TestAsRejection_SkipLimitReached_LogsOnce(t *testing.T) {
+	exp := exporterWithSink(&scriptedSink{}, http.StatusBadRequest)
+
+	reject := func(times int) []map[string]any {
+		return captureLogs(t, "Skip limit reached, retrying the rejected event", func() {
+			for range times {
+				exp.asRejection(t.Context(), status(http.StatusBadRequest))
+			}
+		})
+	}
+
+	assert.Empty(t, reject(maxSkipsInARow))
+
+	records := reject(1)
+	require.Len(t, records, 1)
+	assert.Equal(t, "WARN", records[0]["level"])
+	assert.InDelta(t, 400, records[0]["status"], 0)
+
+	assert.Empty(t, reject(testMaxRetries))
 }
 
 func TestProcessEvent_AcceptedEvent_ResetsSkipLimit(t *testing.T) {
@@ -246,6 +325,17 @@ func TestProcessBackfillCursor_UnlistedStatus_StopsBackfill(t *testing.T) {
 	require.Error(t, err)
 	assert.Zero(t, count)
 	assert.Equal(t, testMaxRetries+1, s.calls)
+}
+
+func TestProcessBackfillCursor_SinkRejectsEverything_StopsBackfill(t *testing.T) {
+	s := &scriptedSink{answers: repeat(status(http.StatusBadRequest), 100)}
+
+	count, err := exporterWithSink(s, http.StatusBadRequest).
+		processBackfillCursor(t.Context(), &fakeCursor{remaining: 2 * maxSkipsInARow})
+
+	require.Error(t, err)
+	assert.Zero(t, count)
+	assert.Equal(t, maxSkipsInARow+testMaxRetries+1, s.calls)
 }
 
 // A rejected event is a request to the sink too, so it must wait for the rate limit.

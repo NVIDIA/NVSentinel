@@ -532,7 +532,7 @@ func (e *HealthEventsExporter) publishWithRetry(ctx context.Context, event *pb.H
 			return true, nil
 		}
 
-		if rejected := e.asRejection(publishErr); rejected != nil {
+		if rejected := e.asRejection(ctx, publishErr); rejected != nil {
 			return false, rejected
 		}
 

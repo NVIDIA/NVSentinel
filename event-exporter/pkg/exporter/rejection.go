@@ -41,7 +41,7 @@ func (r *rejectedError) Error() string {
 }
 
 // asRejection returns nil if the publish error must be retried.
-func (e *HealthEventsExporter) asRejection(publishErr error) *rejectedError {
+func (e *HealthEventsExporter) asRejection(ctx context.Context, publishErr error) *rejectedError {
 	var statusErr *sink.StatusError
 	if !errors.As(publishErr, &statusErr) {
 		return nil
@@ -51,7 +51,14 @@ func (e *HealthEventsExporter) asRejection(publishErr error) *rejectedError {
 		return nil
 	}
 
-	if e.skipsInARow.Add(1) > maxSkipsInARow {
+	if skips := e.skipsInARow.Add(1); skips > maxSkipsInARow {
+		// Each retry of the event comes here again, so log only the first time.
+		if skips == maxSkipsInARow+1 {
+			slog.WarnContext(ctx, "Skip limit reached, retrying the rejected event",
+				"status", statusErr.Code,
+				"maxSkipsInARow", maxSkipsInARow)
+		}
+
 		return nil
 	}
 
