@@ -2202,7 +2202,9 @@ func (r *Reconciler) getHealthEventsFromAnnotation(
 				attribute.String("fault_quarantine.error.message", err.Error()),
 			)
 
-			return nil, nil, fmt.Errorf("failed to unmarshal annotation for node %s: %w", event.NodeName, err)
+			// The annotation fails in the same way on each try and on each replay.
+			return nil, nil, coldstart.PermanentError(
+				fmt.Errorf("failed to unmarshal annotation for node %s: %w", event.NodeName, err))
 		}
 	}
 

@@ -103,7 +103,7 @@ Each startup replays the health event before it processes live health events. Wh
 
 The replay can cordon other nodes before the startup fails. In that case, fault-quarantine stops only when the time window of the circuit breaker has passed since the last cordon. The circuit breaker counts cordons only in memory, so an earlier stop removes these cordons from its count.
 
-Fault-quarantine does not retry a live health event in two cases. In the first case, the node of the health event is not in the cluster. In the second case, the API server or an admission webhook refuses the node update with the HTTP status 400, 403, or 422. In these cases, the health event keeps no quarantine status, and fault-quarantine continues with the next health event. A later startup replays the health event one time.
+Fault-quarantine does not retry a live health event in three cases. In the first case, the node of the health event is not in the cluster. In the second case, the API server or an admission webhook refuses the node update with the HTTP status 400, 403, or 422. In the third case, fault-quarantine cannot parse the `quarantineHealthEvent` annotation of the node. In these cases, the health event keeps no quarantine status, and fault-quarantine continues with the next health event. A later startup replays the health event one time.
 
 Skipped, invalid, and superseded documents receive a terminal fault-quarantine recovery marker in their status. The detailed result stays available through the recovery metric. Successful quarantine updates already carry a terminal quarantine status. Later scans exclude both forms. Normal recovery does not advance a wall-clock checkpoint, because event creation time and datastore insertion order can differ.
 

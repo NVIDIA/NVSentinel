@@ -321,17 +321,27 @@ func (f *liveWatcherFixture) requireStillRunning(t *testing.T) {
 func (f *liveWatcherFixture) restart(t *testing.T, ctx context.Context, unresolved map[string]string) {
 	t.Helper()
 
+	stored := make(map[string]datastore.Event, len(unresolved))
+	for eventID, checkName := range unresolved {
+		stored[eventID] = directStoredHealthEvent(eventID, f.nodeName, checkName, false, true)
+	}
+
+	f.restartWithStored(t, ctx, stored)
+}
+
+// restartWithStored is restart with the stored health events as the datastore has them, by event ID.
+func (f *liveWatcherFixture) restartWithStored(t *testing.T, ctx context.Context, stored map[string]datastore.Event) {
+	t.Helper()
+
 	store := &coldStartHealthEventStore{
 		findBatched: func(
 			_ context.Context, _ datastore.QueryBuilder, _ int, fn func([]datastore.HealthEventWithStatus) error,
 		) error {
 			var events []datastore.HealthEventWithStatus
 
-			for eventID, checkName := range unresolved {
+			for eventID, event := range stored {
 				if f.dbClient.status(eventID) == "" {
-					events = append(events, datastore.HealthEventWithStatus{
-						RawEvent: directStoredHealthEvent(eventID, f.nodeName, checkName, false, true),
-					})
+					events = append(events, datastore.HealthEventWithStatus{RawEvent: event})
 				}
 			}
 
@@ -813,6 +823,64 @@ func TestE2E_CleanupBeforeTheQuarantineIsRefused_WatcherGoesOn(t *testing.T) {
 }
 
 // patchNode changes the node the way an operator does, not through the transport that refuses updates.
+// A quarantine annotation that fault-quarantine cannot parse fails in the same way on each try and on each replay. The
+// event watcher must not try the health event again and must not stop on it, or one node with such an annotation
+// stops the health events of every node. The next start ends the event and does not fail on it.
+func TestE2E_QuarantineAnnotationCannotBeParsed_WatcherGoesOnAndTheNextStartEndsTheEvent(t *testing.T) {
+	const unparsable = "{not json"
+
+	tests := []struct {
+		name      string
+		checkName string
+		isHealthy bool
+	}{
+		{name: "a later fault of the node", checkName: "GpuXidError"},
+		{name: "the recovery of the node", checkName: "GpuNvlinkWatch", isHealthy: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(e2eTestContext, 60*time.Second)
+			defer cancel()
+
+			f := startLiveWatcher(t, ctx, laterEventTestConfig(), shortRetryWindow)
+			f.quarantineWithFirstEvent(t)
+
+			f.patchNode(t, ctx, fmt.Sprintf(`{"metadata":{"annotations":{%q:%q}}}`,
+				common.QuarantineHealthEventAnnotationKey, unparsable))
+			require.Eventually(t, func() bool {
+				annotations, err := f.reconciler.getNodeQuarantineAnnotations(ctx, f.nodeName)
+
+				return err == nil && annotations[common.QuarantineHealthEventAnnotationKey] == unparsable
+			}, eventuallyTimeout, statusCheckPollInterval, "the node cache did not get the annotation")
+
+			// The completion marker of the test datastore is kept by this ID only when it is not in the ObjectID form.
+			eventID := "unparsable-annotation-" + generateShortTestID()
+			f.changeStream.EventsChan <- &TestEvent{
+				Data: createHealthEventBSON(eventID, f.nodeName, tt.checkName, tt.isHealthy, !tt.isHealthy, nil,
+					model.StatusInProgress),
+			}
+
+			require.Eventually(t, func() bool { return f.changeStream.checkpoints.Load() == 2 },
+				eventuallyTimeout, statusCheckPollInterval, "the event watcher did not go on past the health event")
+			f.requireStillRunning(t)
+			assert.Empty(t, f.dbClient.status(eventID))
+			assert.Zero(t, f.transport.failed.Load())
+
+			node := f.node(t, ctx)
+			assert.True(t, node.Spec.Unschedulable)
+			assert.Equal(t, unparsable, node.Annotations[common.QuarantineHealthEventAnnotationKey])
+
+			f.restartWithStored(t, ctx, map[string]datastore.Event{
+				eventID: directStoredHealthEvent(eventID, f.nodeName, tt.checkName, tt.isHealthy, !tt.isHealthy),
+			})
+			assert.Equal(t, coldstart.RecoveryCompletionValue, f.dbClient.completion(eventID),
+				"the replay must end the health event, so that no later start replays it")
+			assert.True(t, f.node(t, ctx).Spec.Unschedulable)
+		})
+	}
+}
+
 func (f *liveWatcherFixture) patchNode(t *testing.T, ctx context.Context, mergePatch string) {
 	t.Helper()
 
