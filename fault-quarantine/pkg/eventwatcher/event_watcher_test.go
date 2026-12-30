@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -58,6 +59,8 @@ type databaseClientStub struct {
 	countResult     int64
 	countErr        error
 	countErrs       []error
+	// countHolds makes CountDocuments return only when its context ends.
+	countHolds bool
 }
 
 func (s *databaseClientStub) UpdateDocumentStatus(
@@ -107,12 +110,19 @@ func (s *databaseClientStub) UpdateManyDocuments(
 }
 
 func (s *databaseClientStub) CountDocuments(
-	_ context.Context,
+	ctx context.Context,
 	filter any,
 	_ *client.CountOptions,
 ) (int64, error) {
 	s.countCalls++
 	s.countFilter = filter
+
+	if s.countHolds {
+		<-ctx.Done()
+
+		return 0, ctx.Err()
+	}
+
 	if index := s.countCalls - 1; index < len(s.countErrs) {
 		if err := s.countErrs[index]; err != nil {
 			return 0, err
@@ -787,6 +797,162 @@ func TestWatchEvents_RetryWindowOfZero_StopsOnTheFirstFailure(t *testing.T) {
 
 	require.ErrorAs(t, watcher.watchEvents(context.Background()), &withheld)
 	assert.Equal(t, 1, callbacks)
+}
+
+// A try after the first one ends with the retry window, so the event watcher stops at the end of the window also when
+// a try does not return. The tripped circuit breaker holds a health event until its context ends and then returns no
+// status and no error. That must stop the event watcher too, and must not be recorded as a skipped health event.
+func TestWatchEvents_TryDoesNotReturn_EndsWithTheRetryWindow(t *testing.T) {
+	tests := []struct {
+		name string
+		// heldErr is what the try that does not return gives back once its context has ended.
+		heldErr func(ctx context.Context) error
+	}{
+		{name: "the node update does not return", heldErr: func(ctx context.Context) error { return ctx.Err() }},
+		{name: "the circuit breaker holds the health event", heldErr: func(context.Context) error { return nil }},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			events := make(chan client.Event, 1)
+			events <- &clientEventStub{
+				document: storedHealthEvent("event-uuid"), eventID: "56", recordUUID: "event-uuid",
+				token: []byte("resume-token"),
+			}
+			close(events)
+
+			changeStream := &changeStreamWatcherStub{events: events}
+			dbClient := &databaseClientStub{}
+			watcher := NewEventWatcher(changeStream, dbClient, time.Minute, &objectIDStoreStub{})
+			watcher.liveEventRetry = testLiveEventRetry
+
+			var callbacks atomic.Int32
+
+			watcher.SetProcessEventCallback(
+				func(tryCtx context.Context, _ *model.HealthEventWithStatus) (*model.Status, error) {
+					if callbacks.Add(1) == 1 {
+						return nil, errors.New("Internal error occurred: failed calling webhook")
+					}
+
+					<-tryCtx.Done()
+
+					return nil, tt.heldErr(tryCtx)
+				})
+
+			stopped := make(chan error, 1)
+
+			go func() { stopped <- watcher.watchEvents(ctx) }()
+
+			var stopErr error
+
+			require.Eventually(t, func() bool {
+				select {
+				case stopErr = <-stopped:
+					return true
+				default:
+					return false
+				}
+			}, 5*time.Second, 10*time.Millisecond, "a try ran past the retry window")
+
+			var withheld checkpointWithholdingError
+
+			require.ErrorAs(t, stopErr, &withheld)
+			require.ErrorIs(t, stopErr, context.DeadlineExceeded)
+			assert.Equal(t, int32(2), callbacks.Load())
+			assert.Zero(t, changeStream.markCalls, "an event with no status must stay ahead of the checkpoint")
+			assert.Zero(t, dbClient.completionCalls, "a health event that was held is not a skipped one")
+		})
+	}
+}
+
+// The status write of a later try ends with the retry window too. The event watcher reads the health event before it
+// writes the status again, and that read does not return here.
+func TestWatchEvents_RepeatedStatusWriteDoesNotReturn_EndsWithTheRetryWindow(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	events := make(chan client.Event, 1)
+	events <- &clientEventStub{
+		document: storedHealthEvent("event-uuid"), eventID: "58", recordUUID: "event-uuid", token: []byte("resume-token"),
+	}
+	close(events)
+
+	changeStream := &changeStreamWatcherStub{events: events}
+	dbClient := &databaseClientStub{updateErrs: []error{errors.New("database unavailable")}, countHolds: true}
+	watcher := NewEventWatcher(changeStream, dbClient, time.Minute, &objectIDStoreStub{})
+	watcher.liveEventRetry = testLiveEventRetry
+
+	watcher.SetProcessEventCallback(func(context.Context, *model.HealthEventWithStatus) (*model.Status, error) {
+		status := model.Quarantined
+
+		return &status, nil
+	})
+
+	stopped := make(chan error, 1)
+
+	go func() { stopped <- watcher.watchEvents(ctx) }()
+
+	var stopErr error
+
+	require.Eventually(t, func() bool {
+		select {
+		case stopErr = <-stopped:
+			return true
+		default:
+			return false
+		}
+	}, 5*time.Second, 10*time.Millisecond, "a status write ran past the retry window")
+
+	var withheld checkpointWithholdingError
+
+	require.ErrorAs(t, stopErr, &withheld)
+	require.ErrorIs(t, stopErr, context.DeadlineExceeded)
+	assert.Equal(t, 1, dbClient.updateCalls, "the status must not be written again after the read did not return")
+	assert.Zero(t, changeStream.markCalls, "an event with no status must stay ahead of the checkpoint")
+}
+
+// A try that starts at the end of the retry window cannot do anything, because it ends with the window. So the event
+// watcher waits for the end of the window and starts no try there.
+func TestWatchEvents_NoTryStartsAtTheEndOfTheRetryWindow(t *testing.T) {
+	events := make(chan client.Event, 1)
+	events <- &clientEventStub{
+		document: storedHealthEvent("event-uuid"), eventID: "57", recordUUID: "event-uuid", token: []byte("resume-token"),
+	}
+	close(events)
+
+	watcher := NewEventWatcher(&changeStreamWatcherStub{events: events}, &databaseClientStub{}, time.Minute,
+		&objectIDStoreStub{})
+	watcher.liveEventRetry = testLiveEventRetry
+
+	var (
+		firstFailure time.Time
+		lateTries    int
+		expiredTries int
+	)
+
+	watcher.SetProcessEventCallback(func(tryCtx context.Context, _ *model.HealthEventWithStatus) (*model.Status, error) {
+		switch {
+		case firstFailure.IsZero():
+			firstFailure = time.Now()
+		case tryCtx.Err() != nil:
+			expiredTries++
+		case time.Since(firstFailure) >= testLiveEventRetry.window:
+			lateTries++
+		}
+
+		return nil, errors.New("Internal error occurred: failed calling webhook")
+	})
+
+	var withheld checkpointWithholdingError
+
+	require.ErrorAs(t, watcher.watchEvents(context.Background()), &withheld)
+	assert.GreaterOrEqual(t, time.Since(firstFailure), testLiveEventRetry.window,
+		"the event watcher must not stop before the end of the retry window")
+	assert.Zero(t, lateTries, "a try started at or after the end of the retry window")
+	assert.Zero(t, expiredTries, "a try started with a context that had ended")
 }
 
 // A callback that fails because fault-quarantine shuts down says nothing about the event.

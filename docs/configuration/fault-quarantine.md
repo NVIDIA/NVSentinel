@@ -95,7 +95,7 @@ A health event gets no quarantine status if fault-quarantine cannot update the n
 
 For each replayed health event, recovery uses one current snapshot of the node from the API server. It does not use the informer cache. The live watcher opens first, so health events inserted during recovery stay queued for normal processing.
 
-A live health event can also end with no quarantine status. This occurs when fault-quarantine cannot update the node, for example because the API server returns an error, or cannot store the status. Fault-quarantine then retries the health event for the time window of the circuit breaker, which [`duration`](#duration) sets. The default is 5 minutes. It waits 1 second before the first retry and doubles the wait after each retry, up to 30 seconds. During this time, fault-quarantine does not process later health events.
+A live health event can also end with no quarantine status. This occurs when fault-quarantine cannot update the node, for example because the API server returns an error, or cannot store the status. Fault-quarantine then retries the health event for the time window of the circuit breaker, which [`duration`](#duration) sets. The default is 5 minutes. It waits 1 second before the first retry and doubles the wait after each retry, up to 30 seconds. Fault-quarantine cancels a retry that is still running at the end of this time. During this time, fault-quarantine does not process later health events.
 
 If the health event still has no quarantine status at the end of this time, fault-quarantine stops, and Kubernetes restarts the pod. The log of the stopped container contains the message `live event requires replay before checkpointing`.
 

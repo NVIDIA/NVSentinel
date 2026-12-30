@@ -105,6 +105,9 @@ type liveEventRetry struct {
 
 // next waits before the next try and logs the failure of the last one. It reports false when the
 // window is over or fault-quarantine shuts down, so the caller keeps the last error.
+//
+// A try ends with the window (tryContext). So when the wait reaches the end of the window, next waits
+// for the end and reports false, because a try that starts there cannot do anything.
 func (r *liveEventRetry) next(ctx context.Context, lastErr error) bool {
 	if r == nil || ctx.Err() != nil {
 		return false
@@ -123,11 +126,18 @@ func (r *liveEventRetry) next(ctx context.Context, lastErr error) bool {
 	}
 
 	delay := min(r.wait, remaining)
+	windowEnds := delay == remaining
 	r.wait = min(r.wait*2, r.policy.maxWait)
-	r.tries++
 
-	slog.WarnContext(ctx, "Live health event got no status, trying it again",
-		"retry", r.tries, "wait", delay, "error", lastErr)
+	if windowEnds {
+		slog.WarnContext(ctx, "Live health event got no status, waiting for the end of the retry window",
+			"wait", delay, "error", lastErr)
+	} else {
+		r.tries++
+
+		slog.WarnContext(ctx, "Live health event got no status, trying it again",
+			"retry", r.tries, "wait", delay, "error", lastErr)
+	}
 
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
@@ -136,8 +146,14 @@ func (r *liveEventRetry) next(ctx context.Context, lastErr error) bool {
 	case <-ctx.Done():
 		return false
 	case <-timer.C:
-		return true
+		return !windowEnds
 	}
+}
+
+// tryContext returns the context of a try after the first one. It ends with the retry window, so a try that
+// starts late in the window cannot run past it.
+func (r *liveEventRetry) tryContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithDeadline(ctx, r.deadline)
 }
 
 type EventWatcher struct {
@@ -799,7 +815,28 @@ func (w *EventWatcher) callbackWithLiveRetry(
 	status, err := w.processEventCallback(ctx, healthEventWithStatus)
 
 	for status == nil && triedAgain(err) && retry.next(ctx, err) {
-		status, err = w.processEventCallback(ctx, healthEventWithStatus)
+		status, err = w.callbackInRetryWindow(ctx, retry, healthEventWithStatus)
+	}
+
+	return status, err
+}
+
+// callbackInRetryWindow runs the callback for a try after the first one. The try ends with the retry window.
+//
+// The callback can return no status and no error because the window ended. It does so when the circuit breaker
+// trips, because it then holds the health event until its context ends. The health event is not processed, so
+// that is an error here. With no error, the event watcher would record the health event as skipped for good.
+func (w *EventWatcher) callbackInRetryWindow(
+	ctx context.Context,
+	retry *liveEventRetry,
+	healthEventWithStatus *model.HealthEventWithStatus,
+) (*model.Status, error) {
+	tryCtx, cancel := retry.tryContext(ctx)
+	defer cancel()
+
+	status, err := w.processEventCallback(tryCtx, healthEventWithStatus)
+	if status == nil && err == nil && tryCtx.Err() != nil && ctx.Err() == nil {
+		return nil, fmt.Errorf("the retry window ended before the health event was processed: %w", tryCtx.Err())
 	}
 
 	return status, err
@@ -828,7 +865,10 @@ func (w *EventWatcher) updateStatusWithLiveRetry(
 			return err
 		}
 
-		err = w.repeatStatusWrite(ctx, recordUUID, status)
+		tryCtx, cancel := retry.tryContext(ctx)
+		err = w.repeatStatusWrite(tryCtx, recordUUID, status)
+
+		cancel()
 	}
 
 	return nil
