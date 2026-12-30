@@ -510,12 +510,14 @@ func (r *FaultRemediationReconciler) ownsTier(next *datastore.RemediationStatus,
 
 // qualifies returns the group config of the open fault f when f qualifies for the Pending record rec, or nil. later is
 // true when f can qualify later: node-drainer has not decided it, or the evaluation of the stop rule sets failed for
-// it.
+// it. It is also true for the fault of the ladder of an escalated record that fault-quarantine does not hold yet, for
+// example a fault that cleared and opened again before the annotation caught up. If the record ended then, the ladder
+// would wait for a write after its end, and a monitor that repeats the same event gives none.
 func (r *FaultRemediationReconciler) qualifies(p *nodePass, rec *datastore.RemediationRecord,
 	next *datastore.RemediationStatus, f datastore.NodeFault) (fgc *common.EquivalenceGroupConfig, later bool) {
 	fgc = r.substituteConfig(p.v, p.held, rec, next, f)
 	if fgc == nil {
-		return nil, false
+		return nil, r.ownsTier(next, rec, f) && !p.held.HoldsOpenFault(p.v.ID, int64(f.Order), f.Event)
 	}
 
 	drain, drained := drainOf(p.v, f.Order, r.dryRun)

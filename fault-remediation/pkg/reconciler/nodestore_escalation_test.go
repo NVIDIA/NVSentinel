@@ -421,7 +421,8 @@ func TestExemptFromCap_EscalatedRecord_OnlyForTheFaultOfItsLadder(t *testing.T) 
 }
 
 // The rewrite of the fault of a ladder takes the place of its escalated Pending tier before another fault, and the
-// tier waits while node-drainer has not decided that rewrite. So the tier keeps its exemption from the attempt cap.
+// tier waits while node-drainer or fault-quarantine has not caught up with that rewrite. So the tier keeps its
+// exemption from the attempt cap, and it does not end with no maintenance CR.
 func TestQualifyingFault_EscalatedTier_PrefersTheFaultOfItsLadder(t *testing.T) {
 	own := nodeLadderFault(35, "RESTART_VM", "RESTART_BM")
 	rewrite := nodeLadderFault(38, "RESTART_VM", "RESTART_BM")
@@ -435,6 +436,7 @@ func TestQualifyingFault_EscalatedTier_PrefersTheFaultOfItsLadder(t *testing.T) 
 		name     string
 		faults   []datastore.NodeFault
 		drained  []datastore.NodeFault
+		unheld   bool               // fault-quarantine cleared the fault of the ladder and has not held it again yet
 		want     datastore.OrderKey // 0 for no qualifying fault
 		wantWait bool
 	}{
@@ -442,6 +444,8 @@ func TestQualifyingFault_EscalatedTier_PrefersTheFaultOfItsLadder(t *testing.T) 
 			drained: []datastore.NodeFault{other, rewrite}, want: rewrite.Order},
 		{name: "rewrite not drained yet", faults: []datastore.NodeFault{other, rewrite},
 			drained: []datastore.NodeFault{other}, wantWait: true},
+		{name: "reopened fault not held yet", faults: []datastore.NodeFault{other, rewrite},
+			drained: []datastore.NodeFault{other, rewrite}, unheld: true, wantWait: true},
 		{name: "fault of the ladder cleared", faults: []datastore.NodeFault{other},
 			drained: []datastore.NodeFault{other}, want: other.Order},
 	}
@@ -451,7 +455,12 @@ func TestQualifyingFault_EscalatedTier_PrefersTheFaultOfItsLadder(t *testing.T) 
 			v := unitView(tt.faults, unitDrained(nil, tt.drained...), tier)
 			v.Remediation.Escalations = []datastore.Escalation{ladder}
 			next := copySection(v.Remediation)
-			p := &nodePass{name: v.Node, v: v, node: unitNode(), held: unitHeld(append(tt.faults, own)...)}
+			held := unitHeld(append(tt.faults, own)...)
+			if tt.unheld {
+				held = unitHeld(other)
+			}
+
+			p := &nodePass{name: v.Node, v: v, node: unitNode(), held: held}
 
 			q, gc, wait := r.qualifyingFault(p, &next.Remediations[0], next)
 			assert.Equal(t, tt.wantWait, wait)
