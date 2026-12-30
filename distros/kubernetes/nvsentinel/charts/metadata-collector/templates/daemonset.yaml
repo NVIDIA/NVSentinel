@@ -44,7 +44,9 @@ spec:
       {{- end }}
       labels:
         {{- include "metadata-collector.discoverySelectorLabels" . | nindent 8 }}
+        nvsentinel.nvidia.com/managed: "true"
     spec:
+      serviceAccountName: {{ include "metadata-collector.discoveryName" . }}
       # The discovery does not call the Kubernetes API.
       automountServiceAccountToken: false
       {{- with .Values.global.imagePullSecrets }}

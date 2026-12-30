@@ -88,6 +88,17 @@ func (p *TokenProvider) GetToken(ctx context.Context) (string, error) {
 	return p.fetchNewToken(ctx)
 }
 
+// DiscardToken makes the next GetToken call request a new token. It does nothing if another worker already
+// replaced the token.
+func (p *TokenProvider) DiscardToken(token string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.cachedToken == token {
+		p.cachedToken = ""
+	}
+}
+
 func (p *TokenProvider) fetchNewToken(ctx context.Context) (string, error) {
 	var tokenResp *tokenResponse
 

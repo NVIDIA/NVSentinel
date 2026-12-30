@@ -81,9 +81,12 @@ In [Kubernetes mode](kubernetes-mode.md), fault-quarantine does not emit `fault_
 
 | Metric Name | Type | Labels | Description |
 |------------|------|--------|-------------|
-| `fault_quarantine_breaker_state` | Gauge | `state` | State of the fault quarantine breaker |
-| `fault_quarantine_breaker_utilization` | Gauge | - | Fraction of GPU nodes cordoned in the sliding window of the circuit breaker |
-| `fault_quarantine_breaker_threshold_nodes` | Gauge | `bound` | Cordoned-node count that trips the circuit breaker. The label shows which configured bound produced this count: `percentage`, `maxNodes`, `fleetSize` when clamped, or `noGPUNodes` when the circuit breaker counts no GPU nodes. In that last case, a node cordoned in the window that is still in the cluster trips the breaker. When the standing bound trips the breaker, the label is `maxCordonedNodes` or `maxCordonedPercentage`. With no window bound, the label is empty and the value is `0` until the standing bound trips the breaker. In [Kubernetes mode](kubernetes-mode.md), a `maxCordonedPercentage` count is at least 2 |
+| `fault_quarantine_breaker_state` | Gauge | `group`, `state` | State of the fault quarantine breaker. The `group` label names the breaker. The value of the label is `default` |
+| `fault_quarantine_breaker_utilization` | Gauge | `group` | Fraction of GPU nodes cordoned in the sliding window of the circuit breaker |
+| `fault_quarantine_breaker_threshold_nodes` | Gauge | `group`, `bound` | Cordoned-node count that trips the circuit breaker. The `bound` label shows which configured bound produced this count: `percentage`, `maxNodes`, `fleetSize` when clamped, or `noGPUNodes` when the circuit breaker counts no GPU nodes. In that last case, a node cordoned in the window that is still in the cluster trips the breaker. When the standing bound trips the breaker, the `bound` label is `maxCordonedNodes` or `maxCordonedPercentage`, or `fleetSize` for a `maxCordonedPercentage` above `100`. The metric then has the value and the `bound` label of `fault_quarantine_breaker_cordoned_threshold_nodes`. With no window bound, the `bound` label is empty and the value is `0` until the standing bound trips the breaker. In [Kubernetes mode](kubernetes-mode.md), a `maxCordonedPercentage` count is at least 2 |
+| `fault_quarantine_breaker_nodes` | Gauge | `group` | Number of nodes that match the [managed node label](configuration/fault-quarantine.md#managed-node-label). The circuit breaker measures its percentages against this count |
+| `fault_quarantine_breaker_cordoned_nodes` | Gauge | `group` | Number of nodes that NVSentinel held quarantined when the breaker last read that number. The breaker reports this metric only when it has a standing bound |
+| `fault_quarantine_breaker_cordoned_threshold_nodes` | Gauge | `group`, `bound` | Quarantined-node count at which a standing bound trips the breaker. The `bound` label is `maxCordonedNodes` or `maxCordonedPercentage`, or `fleetSize` for a `maxCordonedPercentage` above `100`. In [Kubernetes mode](kubernetes-mode.md), a `maxCordonedPercentage` count is at least 2. A count that this minimum raises has the `bound` label `maxCordonedPercentage`. The breaker reports this metric only when it has a standing bound |
 | `fault_quarantine_get_total_nodes_duration_seconds` | Histogram | `result` | Duration in seconds of each read of the GPU node count for the circuit breaker |
 | `fault_quarantine_get_total_nodes_errors_total` | Counter | `error_type` | Total number of errors when fault quarantine reads the GPU node count for the circuit breaker |
 
@@ -91,7 +94,7 @@ In [Kubernetes mode](kubernetes-mode.md), fault-quarantine does not emit `fault_
 
 ## Node Drainer Module
 
-In [Kubernetes mode](kubernetes-mode.md), node-drainer does not emit `node_drainer_events_received_total`, `node_drainer_event_handling_duration_seconds`, `node_drainer_queue_items_assigned_total` and `node_drainer_cancelled_event_total`. `node_drainer_queue_depth` stays `0`. `node_drainer_pod_eviction_duration_seconds` and `node_drainer_awaiting_completion_event_timestamp_seconds` count from the start of the drain. For the queue of node-drainer, see [Node Queue Metrics](#node-queue-metrics).
+In [Kubernetes mode](kubernetes-mode.md), node-drainer does not emit `node_drainer_events_received_total`, `node_drainer_event_handling_duration_seconds`, `node_drainer_queue_items_assigned_total`, `node_drainer_cancelled_event_total` and `node_drainer_session_method_reused_total`. `node_drainer_queue_depth` stays `0`. `node_drainer_pod_eviction_duration_seconds` and `node_drainer_awaiting_completion_event_timestamp_seconds` count from the start of the drain. For the queue of node-drainer, see [Node Queue Metrics](#node-queue-metrics).
 
 ### Event Processing Metrics
 
@@ -101,7 +104,8 @@ In [Kubernetes mode](kubernetes-mode.md), node-drainer does not emit `node_drain
 | `node_drainer_events_replayed_total` | Counter | - | Total number of in-progress health events replayed at startup |
 | `node_drainer_events_processed_total` | Counter | `drain_status`, `node`, `drain_scope` | Total number of health events processed, by drain status outcome and drain scope. Drain status values: `drained`, `cancelled`, `skipped`, `stopped` |
 | `node_drainer_cancelled_event_total` | Counter | `node`, `check_name` | Total number of cancelled drain events (because of a manual uncordon or a healthy recovery) |
-| `node_drainer_processing_errors_total` | Counter | `error_type`, `node` | Total number of errors during event processing and node draining |
+| `node_drainer_processing_errors_total` | Counter | `error_type`, `node` | Total number of errors during event processing and node draining. The `quarantine_session_lookup_error` type means that node-drainer could not read the quarantine session of the node from the datastore. node-drainer does not drain for that health event, and tries the health event again |
+| `node_drainer_session_method_reused_total` | Counter | `method` | Total number of health events that use the drain method of an earlier health event in the same quarantine session. The values of `method` are `BuiltIn` and `Custom` |
 | `node_drainer_queue_items_assigned_total` | Counter | `priority`, `reason` | Total number of ready queue items assigned, by priority and reason |
 | `node_drainer_custom_drain_crd_not_found_total` | Counter | `node` | Total number of custom drain operations that failed because the CRD did not exist in the cluster |
 | `node_drainer_event_handling_duration_seconds` | Histogram | - | Histogram of event handling durations |
@@ -134,6 +138,9 @@ In [Kubernetes mode](kubernetes-mode.md), fault-remediation does not emit `fault
 | `fault_remediation_unsupported_actions_total` | Counter | `action`, `node_name` | Total number of health events with unsupported remediation actions |
 | `fault_remediation_event_handling_duration_seconds` | Histogram | - | Histogram of event handling durations |
 | `fault_remediation_cr_generate_duration_seconds` | Histogram | - | Time from drain completion (or quarantine completion, if the drain timestamp is not available) to maintenance CR creation. Buckets: Prometheus DefBuckets |
+| `fault_remediation_escalation_tiers_dropped_total` | Counter | `action`, `reason` | Tiers of escalation ladders that fault-remediation cannot run. Reason values: `unsupported_action`, `other_device`, `after_handoff` |
+| `fault_remediation_escalation_tiers_started_total` | Counter | `action` | Tiers after the first tier of escalation ladders that fault-remediation started |
+| `fault_remediation_escalations_held_total` | Counter | `reason` | Health events of faults on an escalation ladder that did not start the next tier. Reason values: `narrow_drain` (the drain does not cover the next tier, so the current tier runs again), `last_tier` (the last tier failed), `handoff` (the ladder ended at `CONTACT_SUPPORT`) |
 | `fault_remediation_current_remediation_stopped_nodes` | Gauge | `node_name` | Nodes whose state label is `remediation-stopped`. The value is 1. The series is absent when the label has another value or when the node is deleted. fault-remediation watches only the nodes with this label, so a restart rebuilds the gauge. With leader election, only the leader reports it. In dry run, fault-remediation does not set the label, so a stop in dry run adds no series. A `remediation-stopped` label written outside dry run is still reported until it is removed |
 
 ### Log Collector Metrics
@@ -351,10 +358,12 @@ In Kubernetes mode, the DaemonSet adds the workqueue `nodeHealth`, for example `
 | `fatal_events_published_total` | Counter | `entity_value` | Total number of times the analyzer published a fatal health event for an entity |
 | `recovery_events_published_total` | Counter | `rule_name`, `node_name` | Total number of recovery health events that the platform connector accepted, including republishes that wait for storage |
 | `rule_matched_total` | Counter | `rule_name`, `node_name` | Total number of times a rule matched for a node |
-| `rule_matched_entity_total` | Counter | `rule_name`, `node_name`, `entity_type`, `entity_value` | Total number of times a rule matched, labeled by the entity that it selected on. The analyzer records it when ruleMatchedEntityMetricEnabled is set |
-| `health_event_analyzer_rule_skipped_total` | Counter | `rule_name` | Total number of rule evaluations skipped because the when expression of the rule was false |
-| `health_event_analyzer_rule_when_errors_total` | Counter | `rule_name` | Total number of times the when expression of a rule failed to evaluate. The analyzer evaluated the rule anyway |
-| `mongo_query_execution_duration_seconds` | Histogram | `rule_name` | Histogram of the execution durations of MongoDB pipelines |
+| `rule_matched_entity_total` | Counter | `rule_name`, `node_name`, `entity_type`, `entity_value` | Total number of times a rule matched, labeled by the entity that it selected on. The analyzer records it when ruleMatchedEntityMetricEnabled is set, for the entity types in ruleMatchedEntityTypes |
+| `health_event_analyzer_rule_skipped_total` | Counter | `rule_name` | Total number of rule evaluations skipped because the when expression of the rule, or the gate of its match, was false |
+| `health_event_analyzer_rule_match_errors_total` | Counter | `rule_name` | Total number of times the match of a portable rule, or its gate, failed to evaluate. The rule did not match |
+| `health_event_analyzer_rule_query_duration_seconds` | Histogram | `rule_name`, `datastore` | Histogram of the durations of the history queries of portable rules. `datastore` is `mongodb` or `postgresql` |
+| `health_event_analyzer_rule_when_errors_total` | Counter | `rule_name` | Total number of times the when expression of a `stage` rule failed to evaluate. The analyzer evaluated the rule anyway |
+| `mongo_query_execution_duration_seconds` | Histogram | `rule_name` | Histogram of the execution durations of the MongoDB pipelines of `stage` rules |
 | `health_event_analyzer_event_handling_duration_seconds` | Histogram | - | Histogram of event handling durations |
 
 ---

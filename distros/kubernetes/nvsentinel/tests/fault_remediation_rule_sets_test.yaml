@@ -51,7 +51,7 @@ tests:
           pattern: '(?s)maxRemediationAttempts = 3\n.*\[updateRetry\].*\[\[ruleSets\]\].*\[partialRemediationEntityTypes'
       - notMatchRegex:
           path: data["config.toml"]
-          pattern: 'enabled ='
+          pattern: 'name = "hold"\s+enabled ='
 
   - it: renders a HealthEvent rule with any, enabled false, and priority zero
     set:

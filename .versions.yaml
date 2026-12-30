@@ -67,13 +67,13 @@ go_tools:
 # Protocol Buffers / gRPC
 protobuf:
   # renovate: datasource=github-releases depName=protocolbuffers/protobuf depType=protobuf
-  protobuf: 'v37.0'
+  protobuf: 'v37.1'
   # renovate: datasource=go depName=google.golang.org/protobuf depType=protobuf
   protoc_gen_go: 'v1.36.12'
   # renovate: datasource=go depName=google.golang.org/grpc/cmd/protoc-gen-go-grpc depType=protobuf
   protoc_gen_go_grpc: 'v1.6.2'
   # renovate: datasource=pypi depName=grpcio-tools depType=protobuf
-  grpcio_tools: '1.86.0'
+  grpcio_tools: '1.86.1'
   # CRD/Protoc-gen-crd
   # renovate: datasource=github-tags depName=yandex/protoc-gen-crd depType=protobuf
   protoc_gen_crd: 'v1.1.0'
@@ -94,12 +94,12 @@ container_tools:
   # Self-hosted Renovate image as tag@digest. Used by .github/workflows/renovate.yaml and make renovate-lint.
   renovate: '43@sha256:00185c0d63462acec8331cc9a94dcd74a763f2765fca0edcc3ff568af1dc8104'
   # renovate: datasource=github-releases depName=ko-build/ko depType=container_tools
-  ko: 'v0.19.1'
+  ko: 'v0.19.2'
   # renovate: datasource=github-releases depName=sigstore/cosign depType=container_tools
-  cosign: 'v3.1.6'
+  cosign: 'v3.1.7'
   # Used by .github/actions/security-scan and scripts/openvex/scan.sh, so both report the same findings.
   # renovate: datasource=github-releases depName=anchore/grype depType=container_tools
-  grype: 'v0.122.1'
+  grype: 'v0.124.0'
 
 # Testing & E2E Tools
 testing_tools:
@@ -121,10 +121,10 @@ testing_tools:
 # Cluster Dependencies
 cluster:
   # renovate: datasource=helm depName=kube-prometheus-stack depType=cluster
-  prometheus_operator: '96.2.1'
+  prometheus_operator: '96.9.1'
   # renovate: datasource=helm depName=gpu-operator depType=cluster
   gpu_operator: 'v26.7.3'
   # renovate: datasource=helm depName=cert-manager depType=cluster
-  cert_manager: '1.21.3'
+  cert_manager: '1.22.0'
   # renovate: datasource=helm depName=policy-controller depType=cluster
   policy_controller: '0.10.8'  # Sigstore Policy Controller Helm chart version

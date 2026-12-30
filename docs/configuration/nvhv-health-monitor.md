@@ -30,7 +30,7 @@ nvhv-health-monitor:
     command: ["/health-validation"]
 ```
 
-Neither NVSentinel nor NVHV publishes an NVHV image. Build one from NVHV commit [`93e111e`](https://github.com/dsx-ai-factory/health-validation/commit/93e111e) or later, and push it to a registry that your nodes can pull from. The image must run `health-validation serve`. On top of the image that NVHV's own build produces (see NVHV's [integration guide](https://github.com/dsx-ai-factory/health-validation/blob/main/docs/integration.md)), add:
+Neither NVSentinel nor NVHV publishes an NVHV image. Build one from NVHV commit [`ca684b6`](https://github.com/dsx-ai-factory/health-validation/commit/ca684b6) or later, and push it to a registry that your nodes can pull from. The image must run `health-validation serve`. On top of the image that NVHV's own build produces (see NVHV's [integration guide](https://github.com/dsx-ai-factory/health-validation/blob/main/docs/integration.md)), add:
 
 - `journalctl` from systemd 236 or later, built on a base OS compatible with your nodes.
 - `curl` if you use the default [NVHV liveness probe](#nvhv-liveness-probe).
@@ -213,7 +213,7 @@ nvhv-health-monitor:
   stateHostPath: /var/lib/nvsentinel/nvhv-health-monitor
 ```
 
-The file keeps the position of the Xid window, the boot ID and the outage events that are raised. Thus, a restarted monitor misses no Xid, notices a reboot, and still clears its outage events. For DCGM, the monitor saves only active `EXECUTE_REMEDIATION` outage scopes, including the original GPU identities, and uses the configured strategy for every recovery. Outage timers survive an NVHV sidecar restart but start again when the monitor restarts. Keep the default unless `/var/lib` is not persistent on your nodes.
+The file keeps the position of the Xid window, the boot ID and the outage events that are raised. Thus, a restarted monitor misses no Xid, notices a reboot, and still clears its outage events. For DCGM, the monitor saves only active `EXECUTE_REMEDIATION` outage scopes, including the original GPU identities, and uses the configured strategy for every recovery. It also saves the open DCGM watch faults with the GPU identities they were sent with, and the GPU inventory, to clear the faults of [moved and replaced GPUs](../nvhv-health-monitor.md#moved-and-replaced-gpus). Outage timers survive an NVHV sidecar restart but start again when the monitor restarts. Keep the default unless `/var/lib` is not persistent on your nodes.
 
 ### Scheduling
 
@@ -372,7 +372,7 @@ Use these steps in either direction after all pods that publish the retired chec
 
 ## Switching from `gpu-health-monitor` to `nvhv-health-monitor`
 
-Before switching, check the [known limitations](../nvhv-health-monitor.md#known-limitations), including GPU models and `dcgmHealthCheck.minConsecutivePolls`. If your cluster depends on `gpu-health-monitor`-only passive watches or features (such as NVSwitch watches, moved/replaced GPU watch recovery, or remediation of non-dedicated codes), keep `gpu-health-monitor` passive watches enabled. In `operator-service` mode, if you only need to keep `gpu-health-monitor` field watches (`GpuThermalMarginWatch`, `GpuPowerBrakeWatch`, or `GpuUptimeLimitWatch`), you can disable passive watches alone with [`gpu-health-monitor.dcgmHealthCheck.healthWatchesEnabled: false`](./gpu-health-monitor.md#healthwatchesenabled).
+Before switching, check the [known limitations](../nvhv-health-monitor.md#known-limitations), including GPU models and `dcgmHealthCheck.minConsecutivePolls`. If your cluster depends on `gpu-health-monitor`-only passive watches or features (such as NVSwitch watches or remediation of non-dedicated codes), keep `gpu-health-monitor` passive watches enabled. In `operator-service` mode, if you only need to keep `gpu-health-monitor` field watches (`GpuThermalMarginWatch`, `GpuPowerBrakeWatch`, or `GpuUptimeLimitWatch`), you can disable passive watches alone with [`gpu-health-monitor.dcgmHealthCheck.healthWatchesEnabled: false`](./gpu-health-monitor.md#healthwatchesenabled).
 
 1. Wait for active `gpu-health-monitor` faults to clear (or active passive-watch faults if keeping field watches). If a fault persists, repair the node and verify its health before you continue.
 2. Copy custom entries for the [dedicated DCGM watch codes](../nvhv-health-monitor.md#dedicated-dcgm-watch-codes) from `gpu-health-monitor.dcgmHealthCheck.suppressedErrorCodes` into `nvhv-health-monitor.dcgm.suppressedErrorCodes`, formatted as uppercase `DCGM_FR_<NAME>` (with optional `:WARN` or `:FAIL` suffixes). Omit `gpu-health-monitor`'s four custom non-DCGM codes (`GPU_FABRIC_RECOVERY_IN_PROGRESS`, `GPU_TEMP_HW_SLOWDOWN_VIOLATION`, `GPU_HW_POWER_BRAKE_VIOLATION`, `GPU_UPTIME_LIMIT_EXCEEDED`), which `nvhv-health-monitor` does not emit and `helm template` rejects. Any `DCGM_FR_*` code outside the dedicated table is published as a numeric catch-all event and is not suppressed. Include `[]` if you disabled default suppression.

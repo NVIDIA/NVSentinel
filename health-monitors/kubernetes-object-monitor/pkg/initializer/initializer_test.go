@@ -14,6 +14,8 @@
 package initializer
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -201,5 +203,58 @@ func testPolicy(name, group, version, kind, namespace string) config.Policy {
 			ComponentClass: "Software",
 			Message:        "test",
 		},
+	}
+}
+
+func TestDialPlatformConnectorSocket_AlreadyCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	errCh := make(chan error, 1)
+
+	go func() {
+		conn, err := dialPlatformConnectorSocket(ctx, "unix:///nonexistent/nvsentinel-test.sock", "")
+		if conn != nil {
+			_ = conn.Close()
+		}
+
+		errCh <- err
+	}()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("dialPlatformConnectorSocket did not return promptly on canceled context")
+	}
+}
+
+func TestDialPlatformConnectorSocket_CancelDuringBackoff(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+
+	go func() {
+		conn, err := dialPlatformConnectorSocket(ctx, "unix:///nonexistent/nvsentinel-test.sock", "")
+		if conn != nil {
+			_ = conn.Close()
+		}
+
+		errCh <- err
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("dialPlatformConnectorSocket did not abort backoff sleep on cancellation")
 	}
 }

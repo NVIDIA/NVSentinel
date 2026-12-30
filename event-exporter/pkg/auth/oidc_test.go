@@ -294,6 +294,24 @@ func TestGetToken_Caching(t *testing.T) {
 	}
 }
 
+func TestDiscardToken_KeepsNewerToken(t *testing.T) {
+	provider := NewTokenProvider("http://unused.invalid", "test-client", "test-secret", "test-scope", false)
+	provider.cachedToken = "token-2"
+	provider.tokenExpiresAt = time.Now().Add(time.Hour)
+
+	provider.DiscardToken("token-1")
+
+	if provider.cachedToken != "token-2" {
+		t.Errorf("cached token = %q, want token-2", provider.cachedToken)
+	}
+
+	provider.DiscardToken("token-2")
+
+	if provider.cachedToken != "" {
+		t.Errorf("cached token = %q, want no token", provider.cachedToken)
+	}
+}
+
 func TestExecuteTokenRequest_ReusesConnection(t *testing.T) {
 	var newConns atomic.Int32
 

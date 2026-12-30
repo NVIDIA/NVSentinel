@@ -165,6 +165,8 @@ fault_quarantine_breaker_state{state="TRIPPED"}
 fault_quarantine_breaker_utilization
 ```
 
+Each of these metrics has a `group` label that names the breaker. The value is `default`.
+
 `fault_quarantine_breaker_state` exports only the current state. Thus, while the breaker is `CLOSED`, the `state="TRIPPED"` series is absent, and not 0. Alert on `fault_quarantine_breaker_state{state="TRIPPED"} == 1`. In dry run, fault quarantine does not create the breaker. Thus, it exports no `fault_quarantine_breaker_state` series.
 
 Use these metrics to:

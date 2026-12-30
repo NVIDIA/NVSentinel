@@ -39,12 +39,15 @@ affinity: {}
 
 podAnnotations: {}
 
-# Special tolerations for fault remediation - allow running on nodes with any taints for log collection
 # Pod priority for this component. Overridden by the matching global when that is set.
 priorityClassName: ""
 
-tolerations:
-  - operator: "Exists"
+# Tolerations of the fault-remediation Deployment. global.systemNodeTolerations takes
+# precedence when it is not empty, as for the other control-plane components. Empty, the pod
+# tolerates no taint and gets the API server's default 300 s not-ready/unreachable
+# tolerations, so it moves to another node when its node goes down. The log-collector
+# Job has its own value, logCollector.tolerations.
+tolerations: []
 
 # Multi-template remediation configuration
 # Allows different remediation actions to use different CRDs and operators
@@ -158,6 +161,17 @@ maintenance:
 # 0 (default) disables the cap and preserves the previous unlimited behavior.
 maxRemediationAttempts: 0
 
+# escalation moves a fault along the escalation ladder of its health event. When a tier fails, or
+# the fault comes back after the tier finished, fault-remediation runs the next tier in place of
+# the same action again. A health event has a ladder when its recommendedAction is
+# USE_ESCALATION_LADDER. fault-remediation drops a tier whose action has no entry in
+# maintenance.actions, except CONTACT_SUPPORT. maxRemediationAttempts counts only the first tier.
+# When escalation is off, fault-remediation runs only the first tier of a ladder.
+# Only database mode escalates. In Kubernetes mode, fault-remediation runs only
+# the first tier.
+escalation:
+  enabled: false
+
 # ruleSets stops the remediation of the health events that match. fault-remediation creates no
 # maintenance CR for that health event, sets the node state label to remediation-stopped, and
 # records the stop on the health event. The node stays cordoned. A stop does not count against
@@ -204,6 +218,10 @@ logCollector:
     repository: ghcr.io/nvidia/nvsentinel/log-collector
     # tag: latest  # Optional: Override global.image.tag for log-collector
     pullPolicy: IfNotPresent
+  # Tolerations of the log-collector Job. The Job runs on the faulty node, which can carry
+  # any taint, so it tolerates every taint by default.
+  tolerations:
+    - operator: "Exists"
   # HTTP endpoint where collected logs will be uploaded
   uploadURL: "http://nvsentinel-incluster-file-server.nvsentinel.svc.cluster.local/upload"
   # Comma-separated list of namespaces where GPU operator components run (for collecting GPU operator logs)

@@ -97,8 +97,10 @@ func (m *NodeAnnotationManager) GetRemediationState(
 }
 
 // UpdateRemediationState updates the node annotation with new remediation state
+//
+// With a tier, the same write records crName as the maintenance CR of that tier of the fault.
 func (m *NodeAnnotationManager) UpdateRemediationState(ctx context.Context, nodeName string,
-	group string, crName string, actionName string) error {
+	group string, crName string, actionName string, tier *EscalationTier) error {
 	err := retry.RetryOnConflict(conflictBackoff, func() error {
 		// Get current state
 		state, node, err := m.GetRemediationState(ctx, nodeName)
@@ -115,6 +117,10 @@ func (m *NodeAnnotationManager) UpdateRemediationState(ctx context.Context, node
 			CreatedAt:     time.Now().UTC(),
 			ActionName:    actionName,
 			AttemptCount:  state.EquivalenceGroups[group].AttemptCount,
+		}
+
+		if tier != nil {
+			setEscalationTier(state, *tier, crName, group)
 		}
 
 		// Marshal to JSON
@@ -167,6 +173,10 @@ func (m *NodeAnnotationManager) RecordRemediationAttempt(ctx context.Context, no
 
 		// A missing key yields the zero struct, so this also covers the first attempt.
 		groupState := state.EquivalenceGroups[group]
+		if groupState.MaintenanceCR == "" {
+			groupState.CreatedAt = time.Now().UTC()
+		}
+
 		groupState.AttemptCount++
 		attemptCount = groupState.AttemptCount
 		state.EquivalenceGroups[group] = groupState
@@ -243,7 +253,7 @@ func (m *NodeAnnotationManager) removeStateAnnotation(ctx context.Context, node 
 // attempt counts bound to the ValidationRequests that hold the node at this point: fault-quarantine
 // also ends the session when it hands the node to post-remediation validation, and the node stays
 // out of service until validation releases it. resumeValidationAttempts decides at the next fault
-// whether the counts carry over. With no request in the session, the state is cleared as before.
+// whether the counts carry over. With no pending or registered request, the state is cleared.
 func (m *NodeAnnotationManager) KeepAttemptsForValidation(ctx context.Context, nodeName string) error {
 	err := retry.RetryOnConflict(conflictBackoff, func() error {
 		state, node, err := m.GetRemediationState(ctx, nodeName)
@@ -257,8 +267,8 @@ func (m *NodeAnnotationManager) KeepAttemptsForValidation(ctx context.Context, n
 		}
 
 		// Without new attempts, keep the counts bound to the requests of the earlier hand-off,
-		// so a later, independent validation does not take them over.
-		if len(state.EquivalenceGroups) == 0 {
+		// so a later, independent validation does not take them over. The escalations end with the session.
+		if !state.hasSession() {
 			return nil
 		}
 
@@ -305,12 +315,44 @@ func (m *NodeAnnotationManager) KeepAttemptsForValidation(ctx context.Context, n
 	return nil
 }
 
+// A new quarantine can arrive before the previous release. Ladders always
+// end at the boundary. Validation can carry the budget, but the CR's time
+// must stay unchanged for the coverage check.
+func (state *RemediationStateAnnotation) releaseAttemptsBefore(startedAt time.Time, held bool) bool {
+	changed := len(state.Escalations) > 0
+	state.Escalations = nil
+
+	for name, group := range state.EquivalenceGroups {
+		if group.AttemptCount == 0 || group.CreatedAt.IsZero() || !group.CreatedAt.Before(startedAt) {
+			continue
+		}
+
+		switch {
+		case held:
+			// Even with a CR, check the hold against the Node's resourceVersion.
+			if group.MaintenanceCR == "" {
+				group.CreatedAt = startedAt
+				state.EquivalenceGroups[name] = group
+			}
+		case group.MaintenanceCR != "":
+			group.AttemptCount = 0
+			state.EquivalenceGroups[name] = group
+		default:
+			delete(state.EquivalenceGroups, name)
+		}
+
+		changed = true
+	}
+
+	return changed
+}
+
 // PrepareRemediationAttempt resolves the counts kept by KeepAttemptsForValidation before the cap is
 // checked, and returns the resulting state. The decision is persisted, so the Node's
 // resourceVersion rejects a decision made from a stale cache, and a quarantine that resumed the
 // counts stays capped when validation finishes later.
 func (m *NodeAnnotationManager) PrepareRemediationAttempt(ctx context.Context,
-	nodeName string) (*RemediationStateAnnotation, error) {
+	nodeName string, startedAt time.Time) (*RemediationStateAnnotation, error) {
 	var state *RemediationStateAnnotation
 
 	err := retry.RetryOnConflict(conflictBackoff, func() error {
@@ -320,15 +362,20 @@ func (m *NodeAnnotationManager) PrepareRemediationAttempt(ctx context.Context,
 		)
 
 		state, node, err = m.GetRemediationState(ctx, nodeName)
-		if err != nil || len(state.ValidationAttempts) == 0 {
+		if err != nil {
 			return err
+		}
+
+		changed := !startedAt.IsZero() && state.releaseAttemptsBefore(startedAt, len(validationSessionRequests(node)) > 0)
+		if !changed && len(state.ValidationAttempts) == 0 {
+			return nil
 		}
 
 		resumeValidationAttempts(state, node)
 
 		updatedNode := node.DeepCopy()
 
-		if len(state.EquivalenceGroups) == 0 {
+		if state.empty() {
 			delete(updatedNode.Annotations, AnnotationKey)
 		} else {
 			stateJSON, err := json.Marshal(state)
@@ -350,7 +397,7 @@ func (m *NodeAnnotationManager) PrepareRemediationAttempt(ctx context.Context,
 
 // resumeValidationAttempts moves the counts kept by KeepAttemptsForValidation back into the
 // session while validation still holds the node for the same hand-off: one of the requests
-// recorded at the hand-off is still in the node's validation session. Otherwise validation has
+// recorded at the hand-off is still pending or registered. Otherwise validation has
 // released the node, and the counts are dropped.
 func resumeValidationAttempts(state *RemediationStateAnnotation, node *corev1.Node) {
 	if len(state.ValidationAttempts) == 0 {
@@ -365,6 +412,10 @@ func resumeValidationAttempts(state *RemediationStateAnnotation, node *corev1.No
 	if held {
 		for group, count := range state.ValidationAttempts {
 			groupState := state.EquivalenceGroups[group]
+			if groupState.MaintenanceCR == "" {
+				groupState.CreatedAt = time.Now().UTC()
+			}
+
 			groupState.AttemptCount = max(groupState.AttemptCount, count)
 			state.EquivalenceGroups[group] = groupState
 		}
@@ -378,10 +429,7 @@ func resumeValidationAttempts(state *RemediationStateAnnotation, node *corev1.No
 func validationSessionRequests(node *corev1.Node) []string {
 	entries, err := annotationutil.ParseValidationSession(node.Annotations[annotationutil.ValidationSessionKey])
 	if err != nil {
-		slog.Warn("Cannot read validation session; treating the node as released by validation",
-			"node", node.Name, "error", err)
-
-		return nil
+		slog.Warn("Cannot read validation session", "node", node.Name, "error", err)
 	}
 
 	var names []string
@@ -389,6 +437,19 @@ func validationSessionRequests(node *corev1.Node) []string {
 	for _, entry := range entries {
 		if entry.Name != "" {
 			names = append(names, entry.Name)
+		}
+	}
+
+	// Lifecycle-manager moves each pending request into the session in one Node update.
+	pending, err := annotationutil.ReadHandoffs(node.Annotations[annotationutil.HandoffKey])
+	if err != nil {
+		slog.Warn("Cannot read validation handoffs", "node", node.Name, "error", err)
+		return names
+	}
+
+	for _, entry := range pending.Entries {
+		if entry.NodeUID == node.UID && !slices.Contains(names, entry.RequestName) {
+			names = append(names, entry.RequestName)
 		}
 	}
 
@@ -409,7 +470,9 @@ func endGroupSessions(state *RemediationStateAnnotation, groups []string) {
 			continue
 		}
 
-		state.EquivalenceGroups[group] = EquivalenceGroupState{AttemptCount: groupState.AttemptCount}
+		state.EquivalenceGroups[group] = EquivalenceGroupState{
+			AttemptCount: groupState.AttemptCount, CreatedAt: groupState.CreatedAt,
+		}
 	}
 }
 
@@ -431,8 +494,8 @@ func (m *NodeAnnotationManager) RemoveGroupsFromState(ctx context.Context, nodeN
 		// Drop the CR reference but keep the attempt budget for this session.
 		endGroupSessions(state, groups)
 
-		// If no groups remain, clear the entire annotation
-		if len(state.EquivalenceGroups) == 0 && len(state.ValidationAttempts) == 0 {
+		// If nothing remains, clear the entire annotation
+		if state.empty() {
 			updatedNode := node.DeepCopy()
 			if updatedNode.Annotations != nil {
 				delete(updatedNode.Annotations, AnnotationKey)
@@ -472,4 +535,129 @@ func (m *NodeAnnotationManager) RemoveGroupsFromState(ctx context.Context, nodeN
 	}
 
 	return nil
+}
+
+// setEscalationTier records the tier as the current tier of its fault, with crName as its maintenance CR and group as
+// the equivalence group of the CR. It replaces the pending request of the fault.
+func setEscalationTier(state *RemediationStateAnnotation, tier EscalationTier, crName, group string) {
+	if state.Escalations == nil {
+		state.Escalations = make(map[string]EscalationState)
+	}
+
+	state.Escalations[tier.Key] = state.Escalations[tier.Key].WithRequest(tier.Ladder,
+		EscalationRequest{Tier: tier.Tier, Request: crName, Group: group})
+}
+
+// RecordEscalationTier records the tier as the current tier of its fault, with crName as its maintenance CR and group
+// as the equivalence group of the CR. A CONTACT_SUPPORT tier has no CR, and crName is empty.
+func (m *NodeAnnotationManager) RecordEscalationTier(ctx context.Context, nodeName string, tier EscalationTier,
+	crName, group string) error {
+	err := m.updateState(ctx, nodeName, func(state *RemediationStateAnnotation) bool {
+		setEscalationTier(state, tier, crName, group)
+		return true
+	})
+	if err != nil {
+		return fmt.Errorf("failed to record escalation tier %d of node %s: %w", tier.Tier, nodeName, err)
+	}
+
+	slog.InfoContext(ctx, "Recorded escalation tier", "node", nodeName, "fault", tier.Key, "tier", tier.Tier,
+		"action", tier.Action(), "crName", crName)
+
+	return nil
+}
+
+// RecordPendingRequest records crName as the pending request of the fault of the tier, before the CR is created.
+func (m *NodeAnnotationManager) RecordPendingRequest(ctx context.Context, nodeName string, tier EscalationTier,
+	crName, group string) error {
+	err := m.updateState(ctx, nodeName, func(state *RemediationStateAnnotation) bool {
+		escalation, ok := state.Escalations[tier.Key]
+		if !ok {
+			return false
+		}
+
+		escalation.Pending = &EscalationRequest{Tier: tier.Tier, Request: crName, Group: group}
+		state.Escalations[tier.Key] = escalation
+
+		return true
+	})
+	if err != nil {
+		return fmt.Errorf("failed to record the pending request of escalation tier %d of node %s: %w", tier.Tier,
+			nodeName, err)
+	}
+
+	return nil
+}
+
+// EndEscalation records that the ladder of the fault with the key ended.
+func (m *NodeAnnotationManager) EndEscalation(ctx context.Context, nodeName string, key string) error {
+	err := m.updateState(ctx, nodeName, func(state *RemediationStateAnnotation) bool {
+		escalation, ok := state.Escalations[key]
+		if !ok || escalation.Ended {
+			return false
+		}
+
+		escalation.Ended = true
+		state.Escalations[key] = escalation
+
+		return true
+	})
+	if err != nil {
+		return fmt.Errorf("failed to end an escalation of node %s: %w", nodeName, err)
+	}
+
+	return nil
+}
+
+// ClearEscalation removes the escalation of the fault with the key.
+func (m *NodeAnnotationManager) ClearEscalation(ctx context.Context, nodeName string, key string) error {
+	err := m.updateState(ctx, nodeName, func(state *RemediationStateAnnotation) bool {
+		if _, ok := state.Escalations[key]; !ok {
+			return false
+		}
+
+		delete(state.Escalations, key)
+
+		return true
+	})
+	if err != nil {
+		return fmt.Errorf("failed to clear an escalation of node %s: %w", nodeName, err)
+	}
+
+	slog.InfoContext(ctx, "Cleared escalation", "node", nodeName, "fault", key)
+
+	return nil
+}
+
+// updateState applies change to the state of the node and writes it, unless change reports no change. A state that
+// holds nothing removes the annotation.
+func (m *NodeAnnotationManager) updateState(ctx context.Context, nodeName string,
+	change func(*RemediationStateAnnotation) bool) error {
+	return retry.RetryOnConflict(conflictBackoff, func() error {
+		state, node, err := m.GetRemediationState(ctx, nodeName)
+		if err != nil {
+			return err
+		}
+
+		if !change(state) {
+			return nil
+		}
+
+		updatedNode := node.DeepCopy()
+		if updatedNode.Annotations == nil {
+			updatedNode.Annotations = map[string]string{}
+		}
+
+		if state.empty() {
+			delete(updatedNode.Annotations, AnnotationKey)
+		} else {
+			stateJSON, err := json.Marshal(state)
+			if err != nil {
+				return err
+			}
+
+			updatedNode.Annotations[AnnotationKey] = string(stateJSON)
+		}
+
+		return m.client.Update(ctx, updatedNode)
+	})
 }

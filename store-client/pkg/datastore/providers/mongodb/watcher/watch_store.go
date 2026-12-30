@@ -931,7 +931,14 @@ func (w *ChangeStreamWatcher) MarkProcessed(ctx context.Context, token []byte) e
 
 		slog.Warn("Failed to store resume token for client, retrying",
 			"client", w.clientName, "error", err)
-		time.Sleep(w.resumeTokenUpdateInterval)
+
+		timer := time.NewTimer(w.resumeTokenUpdateInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("storing resume token for client %s cancelled: %w", w.clientName, ctx.Err())
+		case <-timer.C:
+		}
 	}
 }
 
@@ -1040,7 +1047,13 @@ func confirmConnectivityWithDBAndCollection(ctx context.Context, client *mongo.C
 			break
 		}
 
-		time.Sleep(pingInterval)
+		timer := time.NewTimer(pingInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("ping to database %s cancelled: %w", mongoDbName, ctx.Err())
+		case <-timer.C:
+		}
 	}
 
 	coll, err := client.Database(mongoDbName).ListCollectionNames(ctx, bson.D{{Key: "name", Value: mongoDbCollection}})

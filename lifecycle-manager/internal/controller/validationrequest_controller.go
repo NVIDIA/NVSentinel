@@ -62,6 +62,8 @@ type ValidationRequestReconciler struct {
 	ReadinessPrograms map[string]cel.Program
 	// ResourceSliceWatch is derived from the readiness criteria: whether they read resourceSlices and which drivers.
 	ResourceSliceWatch resourceSliceWatch
+	// Only the manager cache supports the confirmed request index.
+	handoffCache client.Reader
 }
 
 func NewValidationRequestReconciler(cl client.Client, apiReader client.Reader, scheme *runtime.Scheme,
@@ -88,12 +90,19 @@ func NewValidationRequestReconciler(cl client.Client, apiReader client.Reader, s
 }
 
 func (r *ValidationRequestReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &corev1.Node{},
+		confirmedRequestField, confirmedRequests); err != nil {
+		return fmt.Errorf("index confirmed handoffs: %w", err)
+	}
+
+	r.handoffCache = mgr.GetCache()
+
 	controllerManager := ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.ValidationRequest{}).
 		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.nodeToValidationRequest),
 			builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool {
 				_, ok := obj.GetAnnotations()[annotationutil.ValidationSessionKey]
-				return ok
+				return ok || obj.GetAnnotations()[annotationutil.HandoffKey] != ""
 			}))).
 		Named("validationrequest")
 
@@ -130,13 +139,13 @@ func (r *ValidationRequestReconciler) nodeToValidationRequest(ctx context.Contex
 		return nil
 	}
 
-	if len(entries) == 0 {
-		return nil
+	var requests []reconcile.Request
+	for _, e := range entries {
+		requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Name: e.Name}})
 	}
 
-	requests := make([]reconcile.Request, len(entries))
-	for i, e := range entries {
-		requests[i] = reconcile.Request{NamespacedName: types.NamespacedName{Name: e.Name}}
+	for _, name := range confirmedRequests(obj) {
+		requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Name: name}})
 	}
 
 	return requests
@@ -211,31 +220,52 @@ is marked failed.
 func (r *ValidationRequestReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var validationRequest v1alpha1.ValidationRequest
 	if err := r.Get(ctx, req.NamespacedName, &validationRequest); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(fmt.Errorf("get ValidationRequest %q: %w", req.Name, err))
+		return ctrl.Result{}, r.handleRequestReadError(ctx, req.Name, err)
 	}
 
 	if !validationRequest.DeletionTimestamp.IsZero() {
 		return r.reconcileDelete(ctx, &validationRequest)
 	}
 
+	if validationRequest.Status.Phase == "" {
+		return r.reconcileInit(ctx, &validationRequest)
+	}
+
+	wait, err := r.acceptHandoff(ctx, &validationRequest)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	// Compare providers against the registered tests, not a new set of defaults.
 	if _, err := r.originalProviders(&validationRequest); err != nil {
 		return ctrl.Result{}, err
 	}
 
 	switch validationRequest.Status.Phase {
-	case "":
-		return r.reconcileInit(ctx, &validationRequest)
 	case v1alpha1.PhasePending:
+		if wait {
+			return ctrl.Result{}, nil
+		}
+
 		return r.reconcilePending(ctx, &validationRequest)
 	case v1alpha1.PhaseRunning:
-		return r.reconcileRunning(ctx, &validationRequest)
+		return r.reconcileRunning(ctx, &validationRequest, wait)
 	case v1alpha1.PhaseSucceeded, v1alpha1.PhaseFailed:
-		_, err := r.cleanupFinishedTestGroupObjects(ctx, &validationRequest)
-
-		return ctrl.Result{}, err
+		return ctrl.Result{}, r.reconcileTerminal(ctx, &validationRequest)
 	}
 
 	return ctrl.Result{}, nil
+}
+
+func (r *ValidationRequestReconciler) reconcileTerminal(ctx context.Context, vr *v1alpha1.ValidationRequest) error {
+	var releaseErr error
+	if vr.Status.Phase == v1alpha1.PhaseSucceeded {
+		releaseErr = r.retryDeferredRelease(ctx, vr)
+	}
+
+	_, cleanupErr := r.cleanupFinishedTestGroupObjects(ctx, vr)
+
+	return errors.Join(releaseErr, cleanupErr)
 }
 
 func (r *ValidationRequestReconciler) reconcileInit(ctx context.Context,
@@ -442,7 +472,7 @@ BatchFailurePolicy of fail. As a result, we do a final check if all nodes were d
 ValidationRequest as failed or successful.
 */
 func (r *ValidationRequestReconciler) reconcileRunning(ctx context.Context,
-	validationRequest *v1alpha1.ValidationRequest) (ctrl.Result, error) {
+	validationRequest *v1alpha1.ValidationRequest, waitingForHandoff bool) (ctrl.Result, error) {
 	hasFailedTestGroups, hasRunningTestGroups, hasPendingTestGroups, err := r.reconcileTestGroups(ctx, validationRequest)
 	if err != nil {
 		r.cleanupAfterReconcileFailure(ctx, validationRequest.Name)
@@ -450,8 +480,9 @@ func (r *ValidationRequestReconciler) reconcileRunning(ctx context.Context,
 		return ctrl.Result{}, err
 	}
 
-	// Only start new TestGroups if we don't have failed TestGroups
-	if !hasFailedTestGroups {
+	// During upgrades a previous controller may already have started an attempt.
+	// Process its result and timeout, but do not start new work before confirmation.
+	if !hasFailedTestGroups && !waitingForHandoff {
 		if err := r.startPendingTestGroups(ctx, validationRequest); err != nil {
 			// Finished attempts must still be persisted and cleaned up, since their provider objects may be the
 			// reason a new one cannot be created (for example an object count quota).

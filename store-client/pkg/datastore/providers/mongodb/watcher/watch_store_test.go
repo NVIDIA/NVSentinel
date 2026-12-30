@@ -33,6 +33,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
 )
 
@@ -764,4 +765,50 @@ func TestNewChangeStreamWatcher_ValidationErrors(t *testing.T) {
 		require.Nil(t, watcher)
 		require.Contains(t, err.Error(), "invalid ping interval value, value must be less than ping timeout")
 	})
+}
+
+func TestMarkProcessed_ContextCanceledDuringRetrySleep(t *testing.T) {
+	client, err := mongo.Connect(options.Client().ApplyURI("mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=50"))
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, client.Disconnect(context.Background()))
+	}()
+
+	token, err := bson.Marshal(bson.M{"_data": "test-token"})
+	require.NoError(t, err)
+
+	w := &ChangeStreamWatcher{
+		clientName:                "test-client",
+		resumeTokenCol:            client.Database("testdb").Collection("tokens"),
+		resumeTokenUpdateTimeout:  5 * time.Second,
+		resumeTokenUpdateInterval: 2 * time.Second,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	err = w.MarkProcessed(ctx, token)
+	elapsed := time.Since(start)
+
+	require.ErrorIs(t, err, context.Canceled)
+	require.Less(t, elapsed, 500*time.Millisecond)
+}
+
+func TestConfirmConnectivityWithDBAndCollection_ContextCanceledDuringRetrySleep(t *testing.T) {
+	client, err := mongo.Connect(options.Client().ApplyURI("mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=50"))
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, client.Disconnect(context.Background()))
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	err = confirmConnectivityWithDBAndCollection(ctx, client, "testdb", "testcoll", 5*time.Second, 2*time.Second)
+	elapsed := time.Since(start)
+
+	require.ErrorIs(t, err, context.Canceled)
+	require.Less(t, elapsed, 500*time.Millisecond)
 }

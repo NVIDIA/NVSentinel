@@ -134,6 +134,27 @@ AND (
 );
 CREATE INDEX IF NOT EXISTS idx_health_events_updated_desc ON health_events(updated_at DESC);
 
+-- Indexes behind the history queries of health-events-analyzer. Each starts with
+-- the node and ends with the event time, as the MongoDB analyzer indexes do. The
+-- expressions must match the store's history query exactly, or PostgreSQL does
+-- not use them. health-events-analyzer builds them CONCURRENTLY after it starts,
+-- as the store-client defines them; a test checks that both definitions match.
+CREATE INDEX IF NOT EXISTS idx_health_events_analyzer_healthy ON health_events (
+    node_name,
+    (COALESCE(document->'healthevent'->>'isHealthy', 'false')),
+    (CASE WHEN jsonb_typeof(document->'healthevent'->'generatedTimestamp'->'seconds') = 'number' THEN (document->'healthevent'->'generatedTimestamp'->>'seconds')::numeric END)
+);
+CREATE INDEX IF NOT EXISTS idx_health_events_analyzer_remediated ON health_events (
+    node_name,
+    (COALESCE(fault_remediated, false)),
+    (COALESCE(document->'healthevent'->>'isFatal', 'false')),
+    (CASE WHEN jsonb_typeof(document->'healthevent'->'generatedTimestamp'->'seconds') = 'number' THEN (document->'healthevent'->'generatedTimestamp'->>'seconds')::numeric END)
+);
+CREATE INDEX IF NOT EXISTS idx_health_events_analyzer_time ON health_events (
+    node_name,
+    (CASE WHEN jsonb_typeof(document->'healthevent'->'generatedTimestamp'->'seconds') = 'number' THEN (document->'healthevent'->'generatedTimestamp'->>'seconds')::numeric END)
+);
+
 -- Unique partial index behind the idempotency keys the platform connectors write
 -- (ADR 052). This script creates it without CONCURRENTLY, which cannot run inside
 -- a transaction; the components verify it at start and build or rebuild it

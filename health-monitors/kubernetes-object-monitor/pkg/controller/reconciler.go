@@ -503,14 +503,27 @@ func (r *ResourceReconciler) releaseMatches(
 		}
 	}
 
-	var retryErr error
+	var retryErr, rejectedErr error
 
 	for _, node := range nodes {
 		err := r.handleHealthyTransition(ctx, p, node, guard, key, r.resourceInfo(obj))
+		if err == nil {
+			continue
+		}
+
+		if errors.Is(err, healthpub.ErrPublishRejected) {
+			rejectedErr = errors.Join(rejectedErr, err)
+			continue
+		}
+
 		retryErr = errors.Join(retryErr, err)
 	}
 
-	return retryErr
+	if retryErr != nil {
+		return retryErr
+	}
+
+	return rejectedErr
 }
 
 func (r *ResourceReconciler) handleUnhealthyTransition(

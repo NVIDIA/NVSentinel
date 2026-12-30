@@ -489,18 +489,13 @@ events, err := healthStore.FindHealthEventsByQuery(ctx, q)
 | **platform-connectors** | ✅ | ✅ | Basic CRUD operations |
 | **labeler** | ✅ | ✅ | Basic CRUD operations |
 | **janitor** | ✅ | ✅ | Basic CRUD operations |
+| **health-events-analyzer** | ✅ | ✅ | Portable rules run the history queries of `HealthEventStore` (`CountHealthEvents`, `CountDistinctHealthEvents`, `CountHealthEventBursts`, `CountSoloGroups`). On PostgreSQL, it refuses `stage` rules |
 
 ### ⏳ Pending Migration
 
 | Component | MongoDB | PostgreSQL | Migration Needed |
 |-----------|---------|------------|------------------|
 | **fault-quarantine** | ✅ | ✅ | Uses datastore abstraction |
-
-### ⚠️ MongoDB-Only (Complex Aggregation)
-
-| Component | MongoDB | PostgreSQL | Notes |
-|-----------|---------|------------|-------|
-| **health-events-analyzer** | ✅ | ⚠️ | Uses complex aggregation pipelines (`$setWindowFields`, `$facet`) - requires SQL rewrites or remains MongoDB-only |
 
 ## PostgreSQL Schema
 
@@ -594,16 +589,15 @@ Via the query builder, PostgreSQL now supports all common MongoDB operators:
 
 ## Known Limitations
 
-### 1. Complex Aggregation Pipelines
+### 1. Aggregation Pipelines
 
-**Limitation**: Complex MongoDB aggregation operators (`$group`, `$setWindowFields`, `$facet`, `$project`, `$lookup`) are not supported via the DatabaseClient API.
+**Limitation**: `DatabaseClient.Aggregate` returns an error on PostgreSQL. MongoDB aggregation pipelines run only on MongoDB.
 
-**Impact**: health-events-analyzer with complex analytics pipelines requires SQL rewrites or remains MongoDB-only.
+**Impact**: Only the `stage` rules of health-events-analyzer use aggregation pipelines, and they run only on MongoDB. On PostgreSQL, the analyzer runs portable rules, which use the history queries of `HealthEventStore`.
 
 **Workarounds**:
 - Use query builder for simple queries (works with both databases)
 - Implement complex analytics as native SQL for PostgreSQL
-- Keep MongoDB for components requiring complex aggregation
 
 ### 2. Change Stream Latency
 
@@ -772,16 +766,15 @@ The PostgreSQL implementation provides **full database-agnostic support** throug
 - ✅ **Query Builder**: 33 tests passing, supports all common operators
 - ✅ **MongoDB Preservation**: Uses existing code, zero changes, no performance impact
 - ✅ **PostgreSQL Performance**: Native SQL with JSONB optimization
-- ✅ **Service Compatibility**: 6/7 services work without modifications
+- ✅ **Service Compatibility**: 7/7 services
 - ✅ **Production Ready**: Tested and deployed
 
 **Service Support**:
-- **Fully Compatible**: fault-remediation, node-drainer, platform-connectors, labeler, janitor, fault-quarantine
-- **MongoDB-Only**: health-events-analyzer (complex aggregation pipelines)
+- **Fully Compatible**: fault-remediation, node-drainer, platform-connectors, labeler, janitor, fault-quarantine, health-events-analyzer (portable rules)
 
 **Success Rate**:
 - **Basic Operations**: 100% compatible
-- **Component Compatibility**: 86% (6/7 modules work out-of-the-box)
+- **Component Compatibility**: 100% (7/7 modules)
 - **Overall**: Production-ready for most use cases
 
 For questions or issues, refer to:

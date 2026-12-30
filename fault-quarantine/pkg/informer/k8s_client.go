@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -846,8 +847,17 @@ func (c *FaultQuarantineClient) UnQuarantineNodeAndRemoveAnnotations(
 	annotationKeys []string,
 	labelsToRemove []string,
 	labels map[string]string,
+	beforeCleanup ...func(*v1.Node) error,
 ) error {
 	updateFn := func(node *v1.Node) error {
+		for _, fn := range beforeCleanup {
+			if fn != nil {
+				if err := fn(node); err != nil {
+					return err
+				}
+			}
+		}
+
 		if len(taints) > 0 {
 			c.removeTaints(ctx, node, taints, nodename)
 		}
@@ -979,8 +989,8 @@ func (c *FaultQuarantineClient) HandleManualUncordonCleanup(
 	conditionalLabels *ConditionalLabelRemoval,
 ) error {
 	updateFn := func(node *v1.Node) error {
-		if len(annotationsToRemove) > 0 || len(annotationsToAdd) > 0 {
-			c.updateNodeAnnotationsForManualUncordon(node, annotationsToRemove, annotationsToAdd)
+		if err := c.updateNodeAnnotationsForManualUncordon(node, annotationsToRemove, annotationsToAdd); err != nil {
+			return err
 		}
 
 		c.removeLabels(ctx, node, labelsToRemove, nodename)
@@ -1009,8 +1019,8 @@ func (c *FaultQuarantineClient) HandleManualUntaintCleanup(
 	labelsToRemove []string,
 ) error {
 	updateFn := func(node *v1.Node) error {
-		if len(annotationsToRemove) > 0 || len(annotationsToAdd) > 0 {
-			c.updateNodeAnnotationsForManualUncordon(node, annotationsToRemove, annotationsToAdd)
+		if err := c.updateNodeAnnotationsForManualUncordon(node, annotationsToRemove, annotationsToAdd); err != nil {
+			return err
 		}
 
 		c.removeLabels(ctx, node, labelsToRemove, nodename)
@@ -1047,7 +1057,13 @@ func (c *FaultQuarantineClient) updateNodeAnnotationsForManualUncordon(
 	node *v1.Node,
 	annotationsToRemove []string,
 	annotationsToAdd map[string]string,
-) {
+) error {
+	if !c.DryRunMode && slices.Contains(annotationsToRemove, common.QuarantineHealthEventAnnotationKey) {
+		if err := cancelUnconfirmedHandoffs(node); err != nil {
+			return err
+		}
+	}
+
 	if node.Annotations == nil {
 		node.Annotations = make(map[string]string)
 	}
@@ -1057,4 +1073,28 @@ func (c *FaultQuarantineClient) updateNodeAnnotationsForManualUncordon(
 	}
 
 	maps.Copy(node.Annotations, annotationsToAdd)
+
+	return nil
+}
+
+// Only unconfirmed entries belong to the quarantine being cancelled.
+// Confirmed requests and validation-session belong to lifecycle-manager.
+func cancelUnconfirmedHandoffs(node *v1.Node) error {
+	raw := node.Annotations[common.QuarantineHealthEventAnnotationKey]
+	if raw == "" || node.Annotations[annotationutil.HandoffKey] == "" {
+		return nil
+	}
+
+	h, err := annotationutil.ReadHandoffs(node.Annotations[annotationutil.HandoffKey])
+	if err != nil {
+		return err
+	}
+
+	snapshot := annotationutil.Snapshot(raw)
+	h.Entries = slices.DeleteFunc(h.Entries, func(e annotationutil.Handoff) bool {
+		return e.NodeUID == node.UID && (e.State == annotationutil.Suspended ||
+			e.State == annotationutil.Creating && e.Snapshot == snapshot)
+	})
+
+	return h.Store(node.Annotations)
 }

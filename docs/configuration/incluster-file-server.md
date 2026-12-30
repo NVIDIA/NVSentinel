@@ -28,6 +28,22 @@ Port on which the nginx access-log Prometheus exporter listens. You configure it
 
 Port on which the log-cleanup sidecar exposes its Prometheus metrics. You configure it under `incluster-file-server:`, not `global`. Default: `9002`.
 
+### Image
+
+Image for the nginx container.
+
+```yaml
+incluster-file-server:
+  image:
+    repository: docker.io/nginx/nginx-unprivileged
+    tag: "1.30.9-alpine"
+    pullPolicy: IfNotPresent
+```
+
+If you mirror images into a private registry, change this value. The chart mounts its own `/etc/nginx/nginx.conf` and `/etc/nginx/conf.d/default.conf`, so a replacement image needs an nginx built with `ngx_http_dav_module`, and images for every node architecture you run.
+
+**Upgrading:** earlier releases defaulted to `docker.io/bitnamilegacy/nginx`. A Bitnami nginx image reads its configuration from `/opt/bitnami/nginx/conf`, so with this chart it does not serve the file server. If you pin `image` to a Bitnami nginx image or a mirror of one, change it to `nginx/nginx-unprivileged` or a mirror of it before you upgrade.
+
 ### Persistence
 
 Configures the PersistentVolumeClaim that stores the diagnostic log bundles.
@@ -166,7 +182,7 @@ Kubernetes sets the group ownership of the volume to `fsGroup`. It also adds tha
 
 `fsGroupChangePolicy: OnRootMismatch` re-applies ownership only when the volume root does not already match. This avoids a recursive `chown` over a large log archive on every pod start.
 
-`readOnlyRootFilesystem` is `false` because nginx writes its temporary files to the container filesystem.
+`readOnlyRootFilesystem` defaults to `false`. nginx writes only to the data volume and to emptyDir volumes at `/tmp`, `/var/cache/nginx` and `/var/log/nginx`, so you can set it to `true`.
 
 ### Resources
 

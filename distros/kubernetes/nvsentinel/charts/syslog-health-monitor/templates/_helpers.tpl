@@ -73,8 +73,12 @@ spec:
       {{- end }}
       labels:
         {{- include "syslog-health-monitor.selectorLabels" $root | nindent 8 }}
+        nvsentinel.nvidia.com/managed: "true"
         nvsentinel.dgxc.nvidia.com/kata: {{ $kataLabel | quote }}
     spec:
+      serviceAccountName: {{ include "syslog-health-monitor.fullname" $root }}
+      # The monitor does not call the Kubernetes API.
+      automountServiceAccountToken: false
       {{- with $root.Values.global.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
