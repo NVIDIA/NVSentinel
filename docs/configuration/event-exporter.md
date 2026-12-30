@@ -278,7 +278,7 @@ event-exporter:
     workers: 10
 ```
 
-Each worker takes events independently, processes them (unmarshal, transform, publish), and reports the result. The exporter advances resume tokens in strict order, independent of which worker finishes first. Thus, more workers increase throughput and do not change the delivery guarantees. With concurrent publishing, events can arrive at the sink out of order.
+Each worker takes events independently, processes them (unmarshal, transform, publish), and reports the result. The exporter advances resume tokens in strict order, independent of which worker finishes first. Thus, more workers increase throughput and keep the at-least-once delivery guarantees, with the exception of [rejected events](#rejected-events). With concurrent publishing, events can arrive at the sink out of order.
 
 The default of `10` handles clusters up to ~3,300 nodes at typical event rates.
 
@@ -418,7 +418,7 @@ The multiplier for the exponential backoff calculation.
 
 #### skipStatusCodes
 
-The HTTP status codes with which the sink rejects one event, and not all events. The default is an empty list. Allowed codes are `400`, `413` and `422`. If the list contains another code, the exporter does not start. For more information, see [Rejected Events](#rejected-events).
+The HTTP status codes that mean that the sink rejected the event itself. The default is an empty list. Allowed codes are `400`, `413` and `422`. If the list contains another code, the exporter does not start. For more information, see [Rejected Events](#rejected-events).
 
 ### Rejected Events
 
@@ -433,7 +433,7 @@ event-exporter:
       skipStatusCodes: [413, 422]
 ```
 
-If the sink answers with a listed code, the exporter skips the event, unless it already skipped 10 events in a row. Earlier attempts for the event can already have failed for another reason, for example a timeout. To skip an event, the exporter stops the attempts and does these steps:
+If the sink answers with a listed code, the exporter skips the event. Earlier attempts for the event can already have failed for another reason, for example a timeout. To skip an event, the exporter stops the attempts and does these steps:
 
 1. It increments `health_events_exporter_events_rejected_total`.
 2. It writes the error log line `Sink rejected event, skipping it` with the status, the record ID, the node and the check name.
@@ -441,17 +441,9 @@ If the sink answers with a listed code, the exporter skips the event, unless it 
 
 > **Warning:** A skipped event does not reach the sink. After the resume token advances past the event, the live stream does not send it again. The health event stays in the datastore until it expires there. Create an alert for when the counter increases.
 
-**A limit protects against a sink that rejects all events.** The exporter skips at most 10 events in a row. If the sink accepts an event, the count starts again. Above the limit, the exporter writes the warning log line `Skip limit reached, retrying the rejected event`. It then handles a rejection as an outage: it retries, and then it exits.
-
-A restart also starts the count again. Thus, a wrong endpoint that answers with a listed code can cause a loss of 10 events of the live stream for each restart.
-
-**The limit does not find a sink that rejects one type of event.** Each accepted event starts the count again. Use the counter to find this problem.
+**List a code only if your sink uses it for a problem with the event itself.** The exporter does not know why the sink answered with a listed code. The sink can reject all events with a listed code, for example after a schema change. A proxy or a wrong endpoint can do the same. In these cases, the exporter skips all events. Then the counter increases and `health_events_exporter_events_published_total` with the status `success` does not.
 
 **It applies to backfill too.** Backfill does not count a skipped event as processed. The log line is `Sink rejected backfill event, skipping it`, and it has no record ID. If a backfill runs again, it sends the event again, and the counter increases again.
-
-**The limit can stop a backfill at each start.** If the sink rejects more than 10 backfill events in a row, the exporter exits. The next start runs the backfill again from the beginning, and the live stream starts only after the backfill completes.
-
-To continue, exclude these events with an [event filter](#event-filter). As an alternative, disable the [backfill](#backfill-configuration), but then the exporter can miss older events. On PostgreSQL, the live stream can also contain the rejected events, and the exporter can exit again. There the resume token advances, so each restart continues after the skipped events.
 
 ### Retry Examples
 

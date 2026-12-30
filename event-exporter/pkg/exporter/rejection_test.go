@@ -185,17 +185,17 @@ func TestWorkerPool_RejectedEvent_StillAdvancesResumeToken(t *testing.T) {
 	assert.Equal(t, [][]byte{{0}, {1}, {2}}, source.getTokens())
 }
 
-func TestProcessEvent_SinkRejectsEverything_FailsAfterLimit(t *testing.T) {
-	s := &scriptedSink{answers: repeat(status(http.StatusBadRequest), 100)}
-	exp := exporterWithSink(s, http.StatusBadRequest)
-	event := fakeEvent{healthEvent: &pb.HealthEvent{}}
+func TestProcessEvent_SinkRejectsEverything_SkipsEachEvent(t *testing.T) {
+	const events = 50
 
-	for i := range maxSkipsInARow {
-		require.NoError(t, exp.processEvent(t.Context(), event), "rejection %d is within the limit", i+1)
+	s := &scriptedSink{answers: repeat(status(http.StatusBadRequest), events)}
+	exp := exporterWithSink(s, http.StatusBadRequest)
+
+	for i := range events {
+		require.NoError(t, exp.processEvent(t.Context(), fakeEvent{healthEvent: &pb.HealthEvent{}}), "event %d", i+1)
 	}
 
-	require.Error(t, exp.processEvent(t.Context(), event), "the next rejection must count as an outage")
-	assert.Equal(t, maxSkipsInARow+testMaxRetries+1, s.calls)
+	assert.Equal(t, events, s.calls, "each event must be sent once")
 }
 
 // captureLogs returns the log records of fn with the given message.
@@ -241,42 +241,6 @@ func TestProcessEvent_RejectedEvent_LogsWhichEventWasSkipped(t *testing.T) {
 	assert.Equal(t, "uuid-1", records[0]["recordID"])
 	assert.Equal(t, "node-1", records[0]["node"])
 	assert.Equal(t, "check-1", records[0]["checkName"])
-}
-
-func TestAsRejection_SkipLimitReached_LogsOnce(t *testing.T) {
-	exp := exporterWithSink(&scriptedSink{}, http.StatusBadRequest)
-
-	reject := func(times int) []map[string]any {
-		return captureLogs(t, "Skip limit reached, retrying the rejected event", func() {
-			for range times {
-				exp.asRejection(t.Context(), status(http.StatusBadRequest))
-			}
-		})
-	}
-
-	assert.Empty(t, reject(maxSkipsInARow))
-
-	records := reject(1)
-	require.Len(t, records, 1)
-	assert.Equal(t, "WARN", records[0]["level"])
-	assert.InDelta(t, 400, records[0]["status"], 0)
-
-	assert.Empty(t, reject(testMaxRetries))
-}
-
-func TestProcessEvent_AcceptedEvent_ResetsSkipLimit(t *testing.T) {
-	answers := repeat(status(http.StatusBadRequest), maxSkipsInARow)
-	answers = append(answers, nil)
-	answers = append(answers, repeat(status(http.StatusBadRequest), maxSkipsInARow)...)
-
-	s := &scriptedSink{answers: answers}
-	exp := exporterWithSink(s, http.StatusBadRequest)
-
-	for i := range answers {
-		require.NoError(t, exp.processEvent(t.Context(), fakeEvent{healthEvent: &pb.HealthEvent{}}), "event %d", i+1)
-	}
-
-	assert.Equal(t, len(answers), s.calls)
 }
 
 type fakeCursor struct {
@@ -325,17 +289,6 @@ func TestProcessBackfillCursor_UnlistedStatus_StopsBackfill(t *testing.T) {
 	require.Error(t, err)
 	assert.Zero(t, count)
 	assert.Equal(t, testMaxRetries+1, s.calls)
-}
-
-func TestProcessBackfillCursor_SinkRejectsEverything_StopsBackfill(t *testing.T) {
-	s := &scriptedSink{answers: repeat(status(http.StatusBadRequest), 100)}
-
-	count, err := exporterWithSink(s, http.StatusBadRequest).
-		processBackfillCursor(t.Context(), &fakeCursor{remaining: 2 * maxSkipsInARow})
-
-	require.Error(t, err)
-	assert.Zero(t, count)
-	assert.Equal(t, maxSkipsInARow+testMaxRetries+1, s.calls)
 }
 
 // A rejected event is a request to the sink too, so it must wait for the rate limit.

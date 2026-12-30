@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
-	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -48,8 +47,6 @@ type HealthEventsExporter struct {
 	workers        int
 	// filter is nil when no expression is configured, meaning export everything.
 	filter *celevent.Filter
-	// skipsInARow counts the events skipped since the sink last accepted one, over all workers.
-	skipsInARow atomic.Int32
 }
 
 func New(
@@ -527,12 +524,11 @@ func (e *HealthEventsExporter) publishWithRetry(ctx context.Context, event *pb.H
 			slog.DebugContext(ctx, "Publish succeeded", "attempt", attempt)
 			metrics.PublishDuration.Observe(time.Since(startTime).Seconds())
 			metrics.EventsPublished.WithLabelValues(metrics.StatusSuccess).Inc()
-			e.skipsInARow.Store(0)
 
 			return true, nil
 		}
 
-		if rejected := e.asRejection(ctx, publishErr); rejected != nil {
+		if rejected := e.asRejection(publishErr); rejected != nil {
 			return false, rejected
 		}
 
