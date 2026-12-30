@@ -363,11 +363,12 @@ func (r *ValidationRequestReconciler) verifyHandoff(ctx context.Context, n *core
 	return nil
 }
 
-// A deleted request cannot be verified later by the Node watch. Retire only
-// a success whose marker was already consumed, not a live handoff.
-func (r *ValidationRequestReconciler) retireDeletedSuccess(ctx context.Context, n *corev1.Node,
+// Verify a terminal request before deletion makes that impossible. Retire
+// only its saved identity, never a live handoff.
+func (r *ValidationRequestReconciler) retireDeletedIdentity(ctx context.Context, n *corev1.Node,
 	vr *v1alpha1.ValidationRequest) (bool, error) {
-	if vr.Status.Phase != v1alpha1.PhaseSucceeded || n.Annotations[a.ValidationLabelsKey] == "" {
+	if n.Annotations[a.ValidationLabelsKey] == "" ||
+		(vr.Status.Phase != v1alpha1.PhaseSucceeded && vr.Status.Phase != v1alpha1.PhaseFailed) {
 		return false, nil
 	}
 

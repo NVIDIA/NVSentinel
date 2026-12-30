@@ -308,17 +308,17 @@ func (r *ValidationRequestReconciler) releaseNodesFromDeletedRequest(ctx context
 
 func (r *ValidationRequestReconciler) releaseDeleted(ctx context.Context, node *corev1.Node,
 	vr *v1alpha1.ValidationRequest, gate *v1alpha1.SchedulingGateConfig) (bool, error) {
-	retired, err := r.retireDeletedSuccess(ctx, node, vr)
+	retired, err := r.retireDeletedIdentity(ctx, node, vr)
 	if err != nil {
 		return false, err
 	}
 
-	// Only a verified success can delegate label cleanup to the Node watch.
-	deferred := vr.Status.Phase == v1alpha1.PhaseSucceeded && deferRelease(node) &&
-		registeredRequest(node, vr.Name) != nil
+	// Canceling a failure retires its identity but cannot authorize later label cleanup.
+	deferred := vr.Status.Phase == v1alpha1.PhaseSucceeded &&
+		(retired || (deferRelease(node) && registeredRequest(node, vr.Name) != nil))
 
 	changed, err := releaseNodeFromSession(node, vr.Name, nil, gate)
-	if err == nil && (deferred || retired) {
+	if err == nil && deferred {
 		err = deferLabelCleanup(node)
 	}
 

@@ -255,6 +255,39 @@ var _ = Describe("Recovering consumed v1.38 handoffs", func() {
 		expectGateRetained(name)
 	}, Entry("failure first", false), Entry("success first", true))
 
+	DescribeTable("deleting a failed request before handoff acceptance", func(quarantined bool) {
+		save(&vr, v1alpha1.PhaseFailed)
+		_, err := registerSession(&n, vr.Name, []string{"basic"})
+		Expect(err).NotTo(HaveOccurred())
+		_, err = markNodeSessionEntryFailed(&n, vr.Name)
+		Expect(err).NotTo(HaveOccurred())
+		if quarantined {
+			n.Annotations[quarantineRecord] = releaseQuarantineEvent
+		}
+		Expect(k8sClient.Update(ctx, &n)).To(Succeed())
+
+		Expect(k8sClient.Delete(ctx, &vr)).To(Succeed())
+		_, err = f.reconciler.Reconcile(ctx, f.request)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, f.request.NamespacedName, &vr))).To(BeTrue())
+		n = getNode(ctx, name)
+		Expect(n.Annotations).NotTo(HaveKey(a.ValidationSessionKey))
+		snapshot, err := a.ReadLabelSnapshot(n.Annotations)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(snapshot.Pending).To(BeEmpty())
+		Expect(snapshot.CleanupPending).To(BeFalse())
+		if quarantined {
+			expectGateRetained(name)
+			Expect(n.Labels).To(HaveKeyWithValue("fault", "held"))
+			Expect(n.Annotations).To(HaveKeyWithValue(quarantineRecord, releaseQuarantineEvent))
+		} else {
+			expectGateReleased(name)
+			Expect(n.Labels).NotTo(HaveKey("fault"))
+			Expect(n.Annotations).NotTo(HaveKey(a.ValidationLabelsKey))
+		}
+	}, Entry("releases the last hold on a ready node", false),
+		Entry("does not delegate label cleanup during a new quarantine", true))
+
 	It("does not retire an unrelated saved identity on deletion", func() {
 		save(&vr, v1alpha1.PhaseSucceeded)
 		vr.Annotations[a.RecoveryKey] = "unrelated"
