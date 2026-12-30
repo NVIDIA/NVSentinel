@@ -540,13 +540,24 @@ func parseDuration(name, value string, least time.Duration) (time.Duration, erro
 // RequirePortable reports the first enabled rule that is a stage rule. A datastore other than MongoDB runs only
 // portable rules, so the analyzer does not start there with a stage rule.
 func (c *TomlConfig) RequirePortable() error {
-	for _, rule := range c.Rules {
-		if rule.EvaluateRule && !rule.IsPortable() {
-			return fmt.Errorf("rule %q is a stage rule; give it match and [rules.history]", rule.Name)
-		}
+	if stage := c.StageRules(); len(stage) > 0 {
+		return fmt.Errorf("rule %q is a stage rule; give it match and [rules.history]", stage[0])
 	}
 
 	return nil
+}
+
+// StageRules returns the names of the enabled stage rules, in configuration order. Stage rules are deprecated.
+func (c *TomlConfig) StageRules() []string {
+	var names []string
+
+	for _, rule := range c.Rules {
+		if rule.EvaluateRule && !rule.IsPortable() {
+			names = append(names, rule.Name)
+		}
+	}
+
+	return names
 }
 
 // AllPortable reports whether the configuration has rules and every one is a portable rule.

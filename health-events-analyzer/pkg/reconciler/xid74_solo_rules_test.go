@@ -56,8 +56,7 @@ const (
 var xid74PCI = map[string]string{xid74GPUA: "0000:17:00", xid74GPUB: "0000:2a:00"}
 
 // xidEventSpec describes one stored XID event of a scenario. age is how many seconds the event
-// precedes the incoming event. The values-tilt.yaml copies of the rules look back 60 seconds, so
-// every age stays well inside that window.
+// precedes the incoming event. Every age stays well inside the window of the rules.
 type xidEventSpec struct {
 	gpu  string
 	xid  string
@@ -66,7 +65,7 @@ type xidEventSpec struct {
 }
 
 // TestXID74SoloRules_EventsOnTwoGPUs_DecideOnTheReportingGPU runs the four XID 74 solo rules, as
-// shipped in the chart values.yaml and in values-tilt.yaml, against a real MongoDB through the
+// shipped in the stage form of the chart values.yaml, against a real MongoDB through the
 // reconciler's own query path. Each rule must decide from the registers of the incoming XID 74
 // and from the other errors of the GPU that reported it. The derived event carries the incoming
 // event's entities, so a rule that decides from another GPU's history names the wrong GPU.
@@ -85,7 +84,7 @@ func TestXID74SoloRules_EventsOnTwoGPUs_DecideOnTheReportingGPU(t *testing.T) {
 	// Only REG1 bit 0 is set, which none of the four rules accepts.
 	nonMatching := map[string]string{"REG1": "00000000000000000000000000000001"}
 
-	for _, source := range shippedRuleSources(t) {
+	for _, source := range stageRuleSources(t) {
 		t.Run(source.name, func(t *testing.T) {
 			rules := loadShippedRules(t, source.path)
 
@@ -264,6 +263,13 @@ func shippedRuleSources(t *testing.T) []ruleSource {
 		{name: "values.yaml", path: filepath.Join(chart, "charts", "health-events-analyzer", "values.yaml")},
 		{name: "values-tilt.yaml", path: filepath.Join(chart, "values-tilt.yaml")},
 	}
+}
+
+// stageRuleSources are the shipped values files with stage rules in config. values-tilt.yaml has none.
+func stageRuleSources(t *testing.T) []ruleSource {
+	t.Helper()
+
+	return shippedRuleSources(t)[:1]
 }
 
 // loadShippedRules reads the rules from the config block of a values file, with every Helm

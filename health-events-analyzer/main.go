@@ -190,6 +190,11 @@ func run() error {
 
 	ff.Set("portable_rules", tomlConfig.AllPortable())
 
+	if stage := tomlConfig.StageRules(); len(stage) > 0 {
+		slog.Warn("Stage rules are deprecated. Port them to portable rules in portableConfig, "+
+			"and set health-events-analyzer.ruleFormat to portable", "rules", stage)
+	}
+
 	reconcilerCfg := reconciler.HealthEventsAnalyzerReconcilerConfig{
 		DataStoreConfig:           databaseConfig,
 		Pipeline:                  pipeline,

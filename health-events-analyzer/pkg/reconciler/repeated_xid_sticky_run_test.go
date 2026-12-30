@@ -35,8 +35,8 @@ type stickyRunCase struct {
 	fires bool
 }
 
-// TestRepeatedXIDErrorOnSameGPU_StickyRuns runs RepeatedXIDErrorOnSameGPU, as shipped in the chart
-// values.yaml and in values-tilt.yaml, against a real MongoDB.
+// TestRepeatedXIDErrorOnSameGPU_StickyRuns runs RepeatedXIDErrorOnSameGPU, as shipped in the stage
+// form of the chart values.yaml, against a real MongoDB.
 //
 // A sticky XID that recurs within the sticky window continues the current burst, so without the
 // split a GPU that raised Xid 109 every 90 minutes all day formed one burst and never fired. A
@@ -60,18 +60,9 @@ func TestRepeatedXIDErrorOnSameGPU_StickyRuns(t *testing.T) {
 			// A non-sticky XID past the burst window is never joined into a run.
 			{name: "Xid 48 every 90 minutes fires", xid: "48", every: 5400, count: 5, fires: true},
 		},
-		// Burst window 15 s, sticky window 30 s, lookback 120 s, 2 bursts.
-		"values-tilt.yaml": {
-			// 0, 20 and 40 s from the first event: two sticky windows.
-			{name: "Xid 109 every 20 seconds for 40 seconds fires", xid: "109", every: 20, count: 3, fires: true},
-			// 0 and 20 s: one sticky window.
-			{name: "Xid 109 twice 20 seconds apart does not fire", xid: "109", every: 20, count: 2},
-			{name: "Xid 48 every 10 seconds for 100 seconds does not fire", xid: "48", every: 10, count: 11},
-			{name: "Xid 109 every 10 seconds for 100 seconds does not fire", xid: "109", every: 10, count: 11},
-		},
 	}
 
-	for _, source := range shippedRuleSources(t) {
+	for _, source := range stageRuleSources(t) {
 		t.Run(source.name, func(t *testing.T) {
 			rule, ok := loadShippedRules(t, source.path)["RepeatedXIDErrorOnSameGPU"]
 			require.True(t, ok)
