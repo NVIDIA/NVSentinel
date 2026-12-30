@@ -16,8 +16,9 @@
 // outage events it has raised, so it still sends their healthy events and does
 // not send the unhealthy ones again; the end of the last delivered Xid window,
 // so it neither skips nor repeats an Xid line; the latest failed GPU reset
-// delivered, so it is not sent again; and the boot ID, so it can tell a reboot
-// from a restart.
+// delivered, so it is not sent again; the boot ID, so it can tell a reboot from a
+// restart; and the open DCGM watch faults and the GPU inventory, so it can clear
+// the faults of a GPU that moved or was replaced.
 package statefile
 
 import (
@@ -31,6 +32,14 @@ import (
 // GPUOutageState retains the optional PCI address from the fault event.
 type GPUOutageState struct {
 	PCI string `json:"pci,omitempty"`
+}
+
+// WatchFault is an open DCGM watch fault of one GPU. It retains the optional PCI
+// address from the fault event, so the healthy event can name the same entities.
+type WatchFault struct {
+	CheckName string `json:"checkName"`
+	ErrorCode string `json:"errorCode"`
+	PCI       string `json:"pci,omitempty"`
 }
 
 // State is what is saved.
@@ -56,6 +65,15 @@ type State struct {
 	// DCGMGPUCollection maps raised actionable collection failures by GPU UUID.
 	// The empty key denotes a node-level failure without entities.
 	DCGMGPUCollection map[string]GPUOutageState `json:"dcgmGpuCollection,omitempty"`
+	// DCGMWatchFaults maps the open DCGM watch faults by GPU UUID. A fault sent with
+	// more than one PCI address has an entry for each.
+	DCGMWatchFaults map[string][]WatchFault `json:"dcgmWatchFaults,omitempty"`
+	// DCGMInventory maps the UUID of each GPU seen to its PCI address, to find
+	// the GPUs that were replaced while the monitor was down.
+	DCGMInventory map[string]string `json:"dcgmInventory,omitempty"`
+	// DCGMReplacedGPUs maps the UUID of each replaced GPU that still has an open
+	// fault to the PCI address where the new GPU is.
+	DCGMReplacedGPUs map[string]string `json:"dcgmReplacedGPUs,omitempty"`
 }
 
 // File is a state file. An empty path disables it: ReadSavedState returns an empty

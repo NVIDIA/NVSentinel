@@ -72,6 +72,13 @@ func newDCGMHarness(t *testing.T, edit func(*Config)) *dcgmHarness {
 	return h
 }
 
+// restart replaces the monitor with one that continues from the saved state.
+func (h *dcgmHarness) restart() {
+	cfg := h.m.cfg
+	cfg.SavedState = h.saved
+	h.m = New(cfg)
+}
+
 func mustDCGMPolicy(t *testing.T, suppressed []string, overrides map[string]string) *DCGMPolicy {
 	t.Helper()
 
@@ -1515,6 +1522,9 @@ func TestDCGMGuardProtection_BusyFilterTruncationAndTimerResets(t *testing.T) {
 			DCGMGPUCollection: map[string]statefile.GPUOutageState{
 				"GPU-1": {PCI: "0000:1a:00.0"},
 			},
+			DCGMInventory:    map[string]string{"GPU-1": "0000:1a:00.0"},
+			DCGMReplacedGPUs: map[string]string{"GPU-0": "0000:1a:00.0"},
+			DCGMWatchFaults:  memFaultOf("GPU-0", "0000:1a:00.0"),
 		}
 		h := newDCGMHarness(t, func(cfg *Config) {
 			cfg.DCGM.Enabled = false
@@ -1526,6 +1536,9 @@ func TestDCGMGuardProtection_BusyFilterTruncationAndTimerResets(t *testing.T) {
 
 		assert.True(t, h.saved.DCGMConnectivity)
 		assert.Equal(t, savedIn.DCGMGPUCollection, h.saved.DCGMGPUCollection)
+		assert.Equal(t, savedIn.DCGMInventory, h.saved.DCGMInventory)
+		assert.Equal(t, savedIn.DCGMReplacedGPUs, h.saved.DCGMReplacedGPUs)
+		assert.Equal(t, savedIn.DCGMWatchFaults, h.saved.DCGMWatchFaults)
 	})
 }
 
