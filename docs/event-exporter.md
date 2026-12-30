@@ -29,7 +29,7 @@ The Event Exporter runs as a deployment in the cluster. It does these steps:
 5. Tracks progress with resume tokens for reliable delivery
 6. Retries failed publishes with exponential backoff
 
-The exporter persists resume tokens, so delivery is at least once. After a restart, the exporter can publish some events again. On MongoDB, it can also skip events if its resume token becomes too old for the oplog. For more information, see [Resume Token Storage](configuration/event-exporter.md#resume-token-storage).
+The exporter persists resume tokens, so delivery is at least once. The exception is an event that the sink rejects with a status in `skipStatusCodes`. For more information, see [Rejected Events](configuration/event-exporter.md#rejected-events). After a restart, the exporter can publish some events again. On MongoDB, it can also skip events if its resume token becomes too old for the oplog. For more information, see [Resume Token Storage](configuration/event-exporter.md#resume-token-storage).
 
 ## Configuration
 
@@ -146,7 +146,7 @@ When the exporter starts without a resume token, for example on the first deploy
 
 ### Resume Token Tracking
 
-Persists progress in the datastore for at-least-once delivery. On MongoDB, a resume token that becomes too old for the oplog can cause skipped events. For the details, see [Resume Token Storage](configuration/event-exporter.md#resume-token-storage).
+Persists progress in the datastore for at-least-once delivery. The exporter does not deliver [rejected events](#rejected-events) that you configure it to skip. On MongoDB, a resume token that becomes too old for the oplog can cause skipped events. For the details, see [Resume Token Storage](configuration/event-exporter.md#resume-token-storage).
 
 ### OIDC Authentication
 

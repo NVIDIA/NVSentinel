@@ -429,13 +429,13 @@ event-exporter:
       skipStatusCodes: [413, 422]
 ```
 
-The exporter sends the event one time. If the sink answers with a listed code, the exporter does these steps:
+If the sink answers with a listed code, the exporter does not retry the event. It does these steps:
 
 1. It writes the error log line `Sink rejected event, skipping it` with the status, the record ID, the node and the check name.
 2. It increments `health_events_exporter_events_rejected_total`.
 3. It completes the event, so the resume token advances.
 
-> **Warning:** A skipped event does not reach the sink, and the live stream does not send it again. The health event stays in the datastore until it expires there. Create an alert for when the counter increases.
+> **Warning:** A skipped event does not reach the sink. After the resume token advances past the event, the live stream does not send it again. The health event stays in the datastore until it expires there. Create an alert for when the counter increases.
 
 **A limit protects against a sink that rejects all events.** The exporter skips at most 10 events in a row. If the sink accepts an event, the count starts again. Above the limit, the exporter handles a rejection as an outage: it retries, and then it exits. A restart also starts the count again. Thus, a wrong endpoint that answers with a listed code can cause a loss of 10 events for each restart.
 
