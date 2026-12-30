@@ -252,7 +252,7 @@ backfill:
 
 The exporter persists its change stream resume token in the datastore. After a restart, the exporter continues after the last event in the token. The token advances past an event only after the exporter processed that event and all earlier events. For example, a worker can publish a later event before an earlier event completes. If the exporter stops at that time, it publishes the later event again after the restart. Delivery is at least once, so the sink must handle duplicate events.
 
-The token also advances past an event that the sink rejects with a status in [skipStatusCodes](#skipstatuscodes).
+The exception to at-least-once delivery is an event that the exporter skips because of [skipStatusCodes](#skipstatuscodes). The token advances past this event, but the event does not reach the sink.
 
 ```yaml
 event-exporter:
@@ -278,7 +278,7 @@ event-exporter:
     workers: 10
 ```
 
-Each worker takes events independently, processes them (unmarshal, transform, publish), and reports the result. The exporter advances resume tokens in strict order, independent of which worker finishes first. Thus, more workers increase throughput and keep the at-least-once delivery guarantees. With concurrent publishing, events can arrive at the sink out of order.
+Each worker takes events independently, processes them (unmarshal, transform, publish), and reports the result. The exporter advances resume tokens in strict order, independent of which worker finishes first. Thus, more workers increase throughput and do not change the delivery guarantees. With concurrent publishing, events can arrive at the sink out of order.
 
 The default of `10` handles clusters up to ~3,300 nodes at typical event rates.
 
@@ -433,7 +433,7 @@ event-exporter:
       skipStatusCodes: [413, 422]
 ```
 
-If the sink answers with a listed code, the exporter stops the attempts for this event. Earlier attempts can already have failed for another reason, for example a timeout. The exporter then does these steps:
+If the sink answers with a listed code, the exporter skips the event, unless it already skipped 10 events in a row. Earlier attempts for the event can already have failed for another reason, for example a timeout. To skip an event, the exporter stops the attempts and does these steps:
 
 1. It increments `health_events_exporter_events_rejected_total`.
 2. It writes the error log line `Sink rejected event, skipping it` with the status, the record ID, the node and the check name.
