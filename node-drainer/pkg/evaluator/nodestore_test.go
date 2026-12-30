@@ -108,6 +108,7 @@ func TestEvaluateFault_Faults_DecideWithoutWriting(t *testing.T) {
 		evaluator func(t *testing.T) *NodeDrainEvaluator
 		event     *protos.HealthEvent // nil is a fault of unitNode with no overrides
 		method    string              // the method of the session
+		ruleSet   string              // the rule set of the session
 		joins     bool                // the fault joins a drain record of the session
 		// passLabels are the labels of the live Node that the pass read. nil gives the Node of the cache.
 		passLabels map[string]string
@@ -163,6 +164,12 @@ func TestEvaluateFault_Faults_DecideWithoutWriting(t *testing.T) {
 			method: model.DrainMethodCustom, wantAction: ActionWait,
 			wantCounted: metrics.ErrorTypeRecordedCustomDrainUnavailable,
 		},
+		{
+			name: "a recorded built-in rule set that is gone keeps the method and counts", evaluator: unitBuiltIn,
+			method: model.DrainMethodBuiltIn, ruleSet: "removed",
+			wantMethod: model.DrainMethodBuiltIn, wantRuleSet: "removed",
+			wantCounted: metrics.ErrorTypeRecordedRuleSetMissing,
+		},
 	}
 
 	for _, tt := range tests {
@@ -186,7 +193,7 @@ func TestEvaluateFault_Faults_DecideWithoutWriting(t *testing.T) {
 				node = labelledNode(unitNode, tt.passLabels)
 			}
 
-			decision, early, err := e.EvaluateFault(t.Context(), event, node, tt.method,
+			decision, early, err := e.EvaluateFault(t.Context(), event, node, tt.method, tt.ruleSet,
 				func(*protos.Entity) bool { return tt.joins })
 			unitRequireNoReads(t, e)
 
@@ -204,6 +211,10 @@ func TestEvaluateFault_Faults_DecideWithoutWriting(t *testing.T) {
 				require.Nil(t, early)
 				require.Equal(t, tt.wantMethod, decision.GetMethod())
 				require.Equal(t, tt.wantRuleSet, decision.GetRuleSet())
+
+				if tt.wantCounted != "" {
+					require.Equal(t, countedBefore+1, counterValue(t, metrics.ProcessingErrors, tt.wantCounted, unitNode))
+				}
 
 				return
 			}
@@ -250,6 +261,11 @@ func TestEvaluateRecordedDrain_RecordedMethods_GiveTheNextStepOfTheRecord(t *tes
 			name: "a recorded custom drain with custom drain off waits and counts", evaluator: unitBuiltIn,
 			decision:   &protos.DrainDecision{Method: model.DrainMethodCustom},
 			wantAction: ActionWait, wantCounted: metrics.ErrorTypeRecordedCustomDrainUnavailable,
+		},
+		{
+			name: "a recorded built-in rule set that is gone drains and counts", evaluator: unitBuiltIn,
+			decision:   &protos.DrainDecision{Method: model.DrainMethodBuiltIn, RuleSet: "removed"},
+			wantAction: ActionUpdateStatus, wantCounted: metrics.ErrorTypeRecordedRuleSetMissing,
 		},
 	}
 
