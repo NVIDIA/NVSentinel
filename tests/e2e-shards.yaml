@@ -103,6 +103,15 @@ all:
   # gpu_reset_test.go: the test skips itself.
   - TestGPUResetScale
 
+  # helpers/kwok_test.go: unit tests of the test helpers.
+  - TestWaitForFailedKwokProbePod_ContextAlreadyDone_CreatesNoPod
+  - TestWaitForFailedKwokProbePod_ContextCanceled_DeletesPod
+  - TestWaitForFailedKwokProbePod_CreateFails_ReturnsOnlyCreateError
+  - TestWaitForFailedKwokProbePod_DeleteFails
+  - TestWaitForFailedKwokProbePod_PodLeavesPendingLater_WaitsForSamePod
+  - TestWaitForFailedKwokProbePod_StageBecomesActive_ReturnsAfterFailedPod
+  - TestWaitForFailedKwokProbePod_StageNeverActive_TimesOutAndDeletesPods
+
   # helpers/label_watcher_test.go: unit tests of the test helpers.
   - TestHandleLabelAbsent_PrematureRemoval
   - TestHandleLabelAbsent_SuccessfulRemoval
