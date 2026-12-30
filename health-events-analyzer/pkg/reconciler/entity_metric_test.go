@@ -33,22 +33,15 @@ func TestCanonicalPCIValue(t *testing.T) {
 	assert.False(t, ok)
 }
 
-func TestMetricSafeEntities(t *testing.T) {
+func TestMetricSafeEntities_NoConfiguredTypes_KeepNothing(t *testing.T) {
 	got := metricSafeEntities(&config.TomlConfig{}, &protos.HealthEvent{
 		EntitiesImpacted: []*protos.Entity{
 			{EntityType: "PCI", EntityValue: "0000:19:00.0"},
-			{EntityType: "GPU_UUID", EntityValue: "GPU-abc"},
 			{EntityType: "GPC", EntityValue: "1"},
-			{EntityType: "SM", EntityValue: "0"},
-			{EntityType: "REG0", EntityValue: "1010"},
 		},
 	})
 
-	assert.Equal(t, []*protos.Entity{
-		{EntityType: "PCI", EntityValue: "0000:19:00"},
-		{EntityType: "GPC", EntityValue: "1"},
-		{EntityType: "SM", EntityValue: "0"},
-	}, got)
+	assert.Empty(t, got)
 }
 
 func TestMetricSafeEntities_ConfiguredTypes_KeepOnlyThoseTypes(t *testing.T) {

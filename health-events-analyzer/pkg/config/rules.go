@@ -102,16 +102,12 @@ func (r *HealthEventsAnalyzerRule) compileWhen() error {
 	return nil
 }
 
-// DefaultRuleMatchedEntityTypes are the entity types that rule_matched_entity_total uses as labels when the
-// configuration lists none.
-var DefaultRuleMatchedEntityTypes = []string{"PCI", "GPU", "GPC", "TPC", "SM", "NVLINK", "NIC", "NICPort", "NVSwitch"}
-
 type TomlConfig struct {
 	// Registers rule_matched_entity_total. Off by default because entity
 	// labels raise cardinality (GPU × GPC × TPC × SM per node).
 	RuleMatchedEntityMetricEnabled bool `toml:"ruleMatchedEntityMetricEnabled"`
-	// RuleMatchedEntityTypes are the entity types that rule_matched_entity_total uses as labels. Empty means
-	// DefaultRuleMatchedEntityTypes.
+	// RuleMatchedEntityTypes are the entity types that rule_matched_entity_total uses as labels. The chart sets
+	// them. With none, the metric records nothing.
 	RuleMatchedEntityTypes []string                   `toml:"ruleMatchedEntityTypes"`
 	Rules                  []HealthEventsAnalyzerRule `toml:"rules"`
 }
@@ -119,12 +115,7 @@ type TomlConfig struct {
 // MetricEntityType reports whether rule_matched_entity_total uses the entity type as a label. The comparison
 // ignores case.
 func (c *TomlConfig) MetricEntityType(entityType string) bool {
-	types := c.RuleMatchedEntityTypes
-	if len(types) == 0 {
-		types = DefaultRuleMatchedEntityTypes
-	}
-
-	for _, t := range types {
+	for _, t := range c.RuleMatchedEntityTypes {
 		if strings.EqualFold(strings.TrimSpace(t), entityType) {
 			return true
 		}
@@ -186,6 +177,11 @@ func LoadTomlConfig(path string) (*TomlConfig, error) {
 
 	if err := cfg.Compile(); err != nil {
 		return nil, fmt.Errorf("invalid rule in TOML config %s: %w", path, err)
+	}
+
+	if cfg.RuleMatchedEntityMetricEnabled && len(cfg.RuleMatchedEntityTypes) == 0 {
+		slog.Warn("rule_matched_entity_total is enabled, but ruleMatchedEntityTypes lists no entity type, "+
+			"so the metric records nothing", "path", path)
 	}
 
 	return &cfg, nil

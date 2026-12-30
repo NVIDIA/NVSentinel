@@ -28,10 +28,10 @@ tests:
       - matchRegex:
           path: data["config.toml"]
           pattern: 'ruleMatchedEntityTypes = \["PCI","ACCEL"\]'
-  - it: leaves the key out when the list is empty, so the analyzer uses its default
+  - it: renders an empty list
     set:
       ruleMatchedEntityTypes: []
     asserts:
-      - notMatchRegex:
+      - matchRegex:
           path: data["config.toml"]
-          pattern: ruleMatchedEntityTypes
+          pattern: 'ruleMatchedEntityTypes = \[\]'

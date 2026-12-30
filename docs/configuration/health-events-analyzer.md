@@ -158,7 +158,7 @@ If you enable it, a match on an entity-keyed rule increments this counter:
 rule_matched_entity_total{rule_name, node_name, entity_type, entity_value}
 ```
 
-`entity_type` and `entity_value` come from the impacted entities of the triggering health event. The counter exports only the entity types in `ruleMatchedEntityTypes`, with the spelling of the producer. The comparison ignores case. By default, these are PCI, GPU, GPC, TPC, SM, NVLINK, NIC, NICPort, and NVSwitch:
+`entity_type` and `entity_value` come from the impacted entities of the triggering health event. The counter exports only the entity types in `ruleMatchedEntityTypes`, with the spelling of the producer. The comparison ignores case. The default of the chart is PCI, GPU, GPC, TPC, SM, NVLINK, NIC, NICPort, and NVSwitch. With an empty list, the counter records nothing:
 
 ```yaml
 health-events-analyzer:
