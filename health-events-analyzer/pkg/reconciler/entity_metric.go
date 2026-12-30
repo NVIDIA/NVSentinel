@@ -70,21 +70,21 @@ func canonicalPCIValue(value string) (string, bool) {
 	return fmt.Sprintf("%04x:%02x:%02x", domain, bus, device), true
 }
 
-func canonicalMetricEntityValue(entityType, entityValue string) (string, bool) {
-	switch strings.ToLower(entityType) {
-	case "gpu", "gpc", "tpc", "sm", "nvlink", "nicport":
-		return entityValue, true
-	case "pci":
-		return canonicalPCIValue(entityValue)
-	case "nic", "nvswitch":
-		if len(entityValue) == 0 || len(entityValue) > 64 {
-			return "", false
-		}
+// maxMetricEntityValue is the longest entity value that rule_matched_entity_total uses as a label.
+const maxMetricEntityValue = 64
 
-		return entityValue, true
-	default:
+// canonicalMetricEntityValue returns the label value of an entity. A PCI address is rewritten to
+// domain:bus:device. Any other value is used as received, up to maxMetricEntityValue bytes.
+func canonicalMetricEntityValue(entityType, entityValue string) (string, bool) {
+	if strings.EqualFold(entityType, "PCI") {
+		return canonicalPCIValue(entityValue)
+	}
+
+	if len(entityValue) == 0 || len(entityValue) > maxMetricEntityValue {
 		return "", false
 	}
+
+	return entityValue, true
 }
 
 func ruleSelectsOnEntity(rule config.HealthEventsAnalyzerRule) bool {
@@ -103,19 +103,19 @@ func ruleSelectsOnEntity(rule config.HealthEventsAnalyzerRule) bool {
 }
 
 // metricSafeEntities returns copies of the triggering event's impacted
-// entities that are safe Prometheus labels. Only PCI, GPU, GPC, TPC, SM,
-// NVLINK, NIC, NICPort, and NVSwitch are kept, using the producer spelling.
-// GPU UUID is omitted. PCI is rewritten to domain:bus:device; other values
-// are used as received. Malformed PCI and overlong NIC/NVSwitch values are
-// dropped.
-func metricSafeEntities(event *protos.HealthEvent) []*protos.Entity {
+// entities that are safe Prometheus labels. Only the entity types of the
+// configuration are kept, using the producer spelling. GPU UUID is never
+// kept. PCI is rewritten to domain:bus:device; other values are used as
+// received. Malformed PCI and overlong values are dropped.
+func metricSafeEntities(cfg *config.TomlConfig, event *protos.HealthEvent) []*protos.Entity {
 	out := make([]*protos.Entity, 0, len(event.GetEntitiesImpacted()))
 
 	for _, entity := range event.GetEntitiesImpacted() {
 		entityType := entity.GetEntityType()
 		entityValue := entity.GetEntityValue()
 
-		if entityType == "" || entityValue == "" || strings.EqualFold(entityType, "GPU_UUID") {
+		if entityType == "" || entityValue == "" || strings.EqualFold(entityType, "GPU_UUID") ||
+			!cfg.MetricEntityType(entityType) {
 			continue
 		}
 
@@ -140,7 +140,7 @@ func (r *Reconciler) recordMatchedEntityMetric(ruleName, nodeName string, event 
 		return
 	}
 
-	for _, entity := range metricSafeEntities(event) {
+	for _, entity := range metricSafeEntities(r.config.HealthEventsAnalyzerRules, event) {
 		ruleMatchedEntityTotal.WithLabelValues(
 			ruleName, nodeName, entity.GetEntityType(), entity.GetEntityValue()).Inc()
 	}

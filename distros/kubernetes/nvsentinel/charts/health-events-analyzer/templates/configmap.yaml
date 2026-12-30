@@ -21,6 +21,9 @@ metadata:
 data:
   config.toml: |
     ruleMatchedEntityMetricEnabled = {{ .Values.ruleMatchedEntityMetricEnabled | default false }}
+    {{- with .Values.ruleMatchedEntityTypes }}
+    ruleMatchedEntityTypes = {{ toJson . }}
+    {{- end }}
     {{- $datastore := (.Values.global | default dict).datastore | default dict }}
     {{- $postgresql := eq ($datastore.provider | default "") "postgresql" }}
     {{- if not (has .Values.ruleFormat (list "stage" "portable")) }}

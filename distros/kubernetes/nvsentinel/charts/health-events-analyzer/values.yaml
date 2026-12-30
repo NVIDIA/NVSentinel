@@ -55,6 +55,11 @@ ruleConcurrency: 1
 # GPU UUID is never used as entity_value; PCI or GPU index is exported instead.
 ruleMatchedEntityMetricEnabled: false
 
+# The entity types that rule_matched_entity_total uses as entity_type labels, matched without
+# regard to case. A PCI address is exported as domain:bus:device. A value of any other type is
+# exported as received, up to 64 characters. GPU_UUID cannot be listed.
+ruleMatchedEntityTypes: ["PCI", "GPU", "GPC", "TPC", "SM", "NVLINK", "NIC", "NICPort", "NVSwitch"]
+
 # Enable flags for the rules to be evaluated.
 enableMultipleRemediationsRule: true
 enableRepeatedXIDErrorOnSameGPURule: true
