@@ -293,7 +293,7 @@ func TestNodeStoreRemediation_FaultClearsDuringPending_NeverCreatesTheRequest(t 
 	scenarioCompleteJobs(t, node)
 
 	failed := scenarioWaitState(t, s, node, seq, v1alpha1.RecordStateFailed, "the record of the cleared fault must fail")
-	assert.True(t, failed.Abandoned, "the record ended before its maintenance CR existed")
+	assert.True(t, failed.RequestNotCreated, "the record ended before its maintenance CR existed")
 	scenarioNever(t, func() string {
 		return scenarioRequestsDiff(node, rebootNodeGVR) + scenarioRequestsDiff(node, scenarioGPUResets)
 	})
@@ -560,7 +560,7 @@ func TestNodeStoreRemediation_CappedAtTheCreate_NeverCreatesARequest(t *testing.
 
 	capped := scenarioWaitState(t, s, node, seq, v1alpha1.RecordStateFailed,
 		"the count before the second create passes the cap")
-	assert.True(t, capped.Abandoned, "the record ended before its maintenance CR existed")
+	assert.True(t, capped.RequestNotCreated, "the record ended before its maintenance CR existed")
 	require.Zero(t, creates.Fail.Load(), "the create at the cap fails")
 
 	// The pass that writes Failed creates no maintenance CR before the write.

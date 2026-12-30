@@ -215,7 +215,7 @@ func TestNodeHealthIdle_EachHold_NeverDeletes(t *testing.T) {
 		}},
 		{name: "escalation with no record", status: func(s *nhv1alpha1.NodeHealthStatus) {
 			s.FaultRemediation.Escalations = []nhv1alpha1.Escalation{
-				{Key: "GPU|79", Ladder: []string{"RESTART_VM", "CONTACT_SUPPORT"}, Tier: 2, Ended: true},
+				{FaultKey: "GPU|79", Ladder: []string{"RESTART_VM", "CONTACT_SUPPORT"}, Tier: 2, Ended: true},
 			}
 		}},
 		{name: "quarantine annotation", annotations: map[string]string{

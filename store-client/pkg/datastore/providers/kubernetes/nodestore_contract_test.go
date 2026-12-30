@@ -1060,10 +1060,10 @@ func TestRecordRemediation_Sections_WriteTheWholeSection(t *testing.T) {
 					{Action: "RESTART_BM", Fault: 2, Started: 2, State: datastore.RecordStateSucceeded,
 						Request: "maintenance-gpu-node-2", Escalated: true, Finished: 3},
 					{Action: "RESTART_BM", Fault: 3, Started: 3, State: datastore.RecordStateFailed,
-						Request: "maintenance-gpu-node-3", Finished: 3, Abandoned: true},
+						Request: "maintenance-gpu-node-3", Finished: 3, RequestNotCreated: true},
 				},
 				Stopped: []datastore.OrderKey{3},
-				Escalations: []datastore.Escalation{{Key: "fault-b", Ladder: []string{"COMPONENT_RESET", "RESTART_BM"},
+				Escalations: []datastore.Escalation{{FaultKey: "fault-b", Ladder: []string{"COMPONENT_RESET", "RESTART_BM"},
 					Tier: 2, Request: "maintenance-gpu-node-2", Ended: true, DryRun: true}},
 			}),
 			want: &v1alpha1.FaultRemediationStatus{
@@ -1074,10 +1074,10 @@ func TestRecordRemediation_Sections_WriteTheWholeSection(t *testing.T) {
 					{Action: "RESTART_BM", Fault: 2, StartedSeq: 2, State: v1alpha1.RecordStateSucceeded,
 						Request: "maintenance-gpu-node-2", Escalated: true, FinishedSeq: 3},
 					{Action: "RESTART_BM", Fault: 3, StartedSeq: 3, State: v1alpha1.RecordStateFailed,
-						Request: "maintenance-gpu-node-3", FinishedSeq: 3, Abandoned: true},
+						Request: "maintenance-gpu-node-3", FinishedSeq: 3, RequestNotCreated: true},
 				},
 				Stopped: []int64{3},
-				Escalations: []v1alpha1.Escalation{{Key: "fault-b", Ladder: []string{"COMPONENT_RESET", "RESTART_BM"},
+				Escalations: []v1alpha1.Escalation{{FaultKey: "fault-b", Ladder: []string{"COMPONENT_RESET", "RESTART_BM"},
 					Tier: 2, Request: "maintenance-gpu-node-2", Ended: true, DryRun: true}},
 				EscalationsSession: 1,
 			},
@@ -1422,7 +1422,7 @@ func TestWrites_FieldsOfANewerRelease_StayAndGenerationDoesNotChange(t *testing.
 // An older fault-remediation that starts a new session keeps the escalations of the earlier session, because it does
 // not know them. The view leaves them out, so a ladder does not point at a record that the reset removed.
 func TestView_EscalationsOfAnEarlierSession_AreLeftOut(t *testing.T) {
-	escalations := []v1alpha1.Escalation{{Key: "fault-a", Ladder: []string{"RESTART_BM"}, Tier: 1,
+	escalations := []v1alpha1.Escalation{{FaultKey: "fault-a", Ladder: []string{"RESTART_BM"}, Tier: 1,
 		Request: "maintenance-1"}}
 
 	tests := []struct {
@@ -1431,7 +1431,7 @@ func TestView_EscalationsOfAnEarlierSession_AreLeftOut(t *testing.T) {
 		want    []datastore.Escalation
 	}{
 		{name: "escalations of the session", session: 2,
-			want: []datastore.Escalation{{Key: "fault-a", Ladder: []string{"RESTART_BM"}, Tier: 1,
+			want: []datastore.Escalation{{FaultKey: "fault-a", Ladder: []string{"RESTART_BM"}, Tier: 1,
 				Request: "maintenance-1"}}},
 		{name: "escalations of an earlier session", session: 1},
 	}

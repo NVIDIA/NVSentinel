@@ -311,8 +311,8 @@ spec:
                           description: Ended is true when the ladder ended and the
                             node stays with the operator.
                           type: boolean
-                        key:
-                          description: 'Key is the key of the fault: its component
+                        faultKey:
+                          description: 'FaultKey is the key of the fault: its component
                             class, check, entities and error code.'
                           minLength: 1
                           type: string
@@ -335,7 +335,7 @@ spec:
                           minimum: 1
                           type: integer
                       required:
-                      - key
+                      - faultKey
                       - ladder
                       - tier
                       type: object
@@ -354,11 +354,6 @@ spec:
                       description: RemediationRecord is one remediation attempt of
                         a quarantine session.
                       properties:
-                        abandoned:
-                          description: |-
-                            Abandoned is true for a Failed record that ended before its maintenance CR existed, for example because a record
-                            of a superseding group covered its fault, or because the attempt cap stopped it.
-                          type: boolean
                         action:
                           description: Action is the remediation action, such as RESTART_BM.
                           type: string
@@ -386,6 +381,11 @@ spec:
                         request:
                           description: Request is the name of the maintenance CR.
                           type: string
+                        requestNotCreated:
+                          description: |-
+                            RequestNotCreated is true for a Failed record that ended before its maintenance CR existed, for example because a
+                            record of a superseding group covered its fault, or because the attempt cap stopped it.
+                          type: boolean
                         ruleSet:
                           description: RuleSet is the remediation rule set that selected
                             the action. Empty is the default rule set.

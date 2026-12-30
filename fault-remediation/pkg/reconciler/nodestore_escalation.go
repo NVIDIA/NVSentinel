@@ -42,7 +42,7 @@ func (r *FaultRemediationReconciler) escalating() bool {
 
 // ladderOf returns the escalation of the fault with the key in the section, or nil.
 func ladderOf(s *datastore.RemediationStatus, key string) *datastore.Escalation {
-	if i := slices.IndexFunc(s.Escalations, func(e datastore.Escalation) bool { return e.Key == key }); i >= 0 {
+	if i := slices.IndexFunc(s.Escalations, func(e datastore.Escalation) bool { return e.FaultKey == key }); i >= 0 {
 		return &s.Escalations[i]
 	}
 
@@ -96,7 +96,7 @@ func (r *FaultRemediationReconciler) recordLadder(ctx context.Context, p *nodePa
 	slog.InfoContext(ctx, "Starting the escalation ladder of the fault", "node", p.name, "fault", key,
 		"ladder", tiers, "request", rec.Request)
 
-	next.Escalations = append(next.Escalations, datastore.Escalation{Key: key, Ladder: tiers, Tier: 1,
+	next.Escalations = append(next.Escalations, datastore.Escalation{FaultKey: key, Ladder: tiers, Tier: 1,
 		Request: rec.Request, DryRun: r.dryRun})
 }
 
@@ -156,10 +156,11 @@ func (r *FaultRemediationReconciler) decideLadder(ctx context.Context, p *nodePa
 func (r *FaultRemediationReconciler) dropLadder(ctx context.Context, p *nodePass, d *decisions,
 	e *datastore.Escalation) {
 	slog.InfoContext(ctx, "The escalation of the fault has no record of its tier, starting the ladder again",
-		"node", p.name, "fault", e.Key, "tier", e.Tier, "request", e.Request)
+		"node", p.name, "fault", e.FaultKey, "tier", e.Tier, "request", e.Request)
 
-	key := e.Key
-	d.next.Escalations = slices.DeleteFunc(d.next.Escalations, func(x datastore.Escalation) bool { return x.Key == key })
+	key := e.FaultKey
+	d.next.Escalations = slices.DeleteFunc(d.next.Escalations,
+		func(x datastore.Escalation) bool { return x.FaultKey == key })
 }
 
 // tierRecord returns the counting record of the maintenance CR of the current tier of e, or nil.
@@ -187,7 +188,7 @@ func (r *FaultRemediationReconciler) keepEnd(ctx context.Context, p *nodePass, d
 	}
 
 	slog.InfoContext(ctx, "The record of the tier of the fault has no end, setting it to now", "node", p.name,
-		"fault", e.Key, "tier", e.Tier, "request", rec.Request, "end", p.v.Latest)
+		"fault", e.FaultKey, "tier", e.Tier, "request", rec.Request, "end", p.v.Latest)
 
 	rec.Finished, d.ended = p.v.Latest, true
 	d.next.ReportAgainUpTo = max(d.next.ReportAgainUpTo, p.v.Latest)
@@ -205,7 +206,7 @@ func (r *FaultRemediationReconciler) endedTierOutcome(ctx context.Context, p *no
 		return outcomeFailed
 	}
 
-	if rec.State != datastore.RecordStateFailed || rec.Abandoned || !lastMaintenanceTier(e) {
+	if rec.State != datastore.RecordStateFailed || rec.RequestNotCreated || !lastMaintenanceTier(e) {
 		return outcomeSucceeded
 	}
 
@@ -265,7 +266,7 @@ func (r *FaultRemediationReconciler) climbLadder(ctx context.Context, p *nodePas
 		return outcomeFailed, true
 	}
 
-	if rec.Abandoned {
+	if rec.RequestNotCreated {
 		logNoTierResult(ctx, p.name, e)
 
 		return r.startTier(ctx, p, d, f, drain, e, e.Tier, e.Tier > 1), true
@@ -275,11 +276,11 @@ func (r *FaultRemediationReconciler) climbLadder(ctx context.Context, p *nodePas
 
 	switch step {
 	case escalation.StepReturned:
-		logReturnedTier(ctx, p.name, e.Key, e.Tier, e.Ladder[e.Tier-1], state)
+		logReturnedTier(ctx, p.name, e.FaultKey, e.Tier, e.Ladder[e.Tier-1], state)
 
 		return r.startTier(ctx, p, d, f, drain, e, e.Tier, false), true
 	case escalation.StepNarrowDrain:
-		holdNarrowDrain(ctx, p.name, e.Key, e.Tier, e.Ladder[e.Tier-1], e.Ladder[e.Tier])
+		holdNarrowDrain(ctx, p.name, e.FaultKey, e.Tier, e.Ladder[e.Tier-1], e.Ladder[e.Tier])
 
 		return r.startTier(ctx, p, d, f, drain, e, e.Tier, false), true
 	case escalation.StepEnd:
@@ -293,7 +294,7 @@ func (r *FaultRemediationReconciler) climbLadder(ctx context.Context, p *nodePas
 	case escalation.StepNext:
 	}
 
-	logNextTier(ctx, p.name, e.Key, e.Tier+1, e.Ladder[e.Tier], rec.Action)
+	logNextTier(ctx, p.name, e.FaultKey, e.Tier+1, e.Ladder[e.Tier], rec.Action)
 
 	return r.startTier(ctx, p, d, f, drain, e, e.Tier+1, true), true
 }
@@ -330,7 +331,7 @@ func (r *FaultRemediationReconciler) tierState(ctx context.Context, p *nodePass,
 // no result of a maintenance CR does not escalate (ADR-083).
 func logNoTierResult(ctx context.Context, node string, e *datastore.Escalation) {
 	slog.InfoContext(ctx, "The tier of the fault ended with no maintenance CR, repeating its tier",
-		"node", node, "fault", e.Key, "tier", e.Tier, "action", e.Ladder[e.Tier-1])
+		"node", node, "fault", e.FaultKey, "tier", e.Tier, "action", e.Ladder[e.Tier-1])
 }
 
 // endNodeLadder ends the ladder of e and returns remediation-failed: the node stays with the operator. fault-quarantine
@@ -339,7 +340,7 @@ func (r *FaultRemediationReconciler) endNodeLadder(ctx context.Context, node str
 	reason string) candidateOutcome {
 	e.Ended = true
 
-	countLadderEnd(ctx, node, e.Key, reason)
+	countLadderEnd(ctx, node, e.FaultKey, reason)
 
 	return outcomeFailed
 }
@@ -396,7 +397,7 @@ func (r *FaultRemediationReconciler) clearLadders(v *datastore.NodeView, next *d
 	}
 
 	next.Escalations = slices.DeleteFunc(next.Escalations, func(e datastore.Escalation) bool {
-		if open[e.Key] {
+		if open[e.FaultKey] {
 			return false
 		}
 
@@ -422,7 +423,7 @@ func endCappedTier(next *datastore.RemediationStatus, rec *datastore.Remediation
 // sameLadders reports whether two lists of escalations are equal.
 func sameLadders(a, b []datastore.Escalation) bool {
 	return slices.EqualFunc(a, b, func(x, y datastore.Escalation) bool {
-		return x.Key == y.Key && slices.Equal(x.Ladder, y.Ladder) && x.Tier == y.Tier && x.Request == y.Request &&
+		return x.FaultKey == y.FaultKey && slices.Equal(x.Ladder, y.Ladder) && x.Tier == y.Tier && x.Request == y.Request &&
 			x.Ended == y.Ended && x.DryRun == y.DryRun
 	})
 }

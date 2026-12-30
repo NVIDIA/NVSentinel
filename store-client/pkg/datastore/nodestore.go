@@ -321,8 +321,8 @@ type RemediationStatus struct {
 // Escalation is the escalation ladder of one fault: the tiers that fault-remediation runs for the fault, in order,
 // and the tier that it runs now.
 type Escalation struct {
-	// Key is the key of the fault: its component class, check, entities and error code.
-	Key string
+	// FaultKey is the key of the fault: its component class, check, entities and error code.
+	FaultKey string
 
 	// Ladder holds the actions of the tiers, from the first tier.
 	Ladder []string
@@ -377,8 +377,8 @@ type RemediationRecord struct {
 	// record has not ended. A write of a fault with a larger key came after the end.
 	Finished OrderKey
 
-	// Abandoned is true for a Failed record that ended before its maintenance CR existed.
-	Abandoned bool
+	// RequestNotCreated is true for a Failed record that ended before its maintenance CR existed.
+	RequestNotCreated bool
 }
 
 // Quarantine is the start of a quarantine session.

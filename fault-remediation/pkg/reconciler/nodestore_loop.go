@@ -454,7 +454,7 @@ func (r *FaultRemediationReconciler) advancePending(ctx context.Context, p *node
 			"it fails with no maintenance CR", "node", p.name, "request", rec.Request)
 
 		endRecord(p, rec, datastore.RecordStateFailed)
-		rec.Abandoned = true
+		rec.RequestNotCreated = true
 
 		return true
 	}
@@ -639,7 +639,7 @@ func (r *FaultRemediationReconciler) createRequest(ctx context.Context, p *nodeP
 
 		if capped {
 			endRecord(p, rec, datastore.RecordStateFailed)
-			rec.Abandoned = true
+			rec.RequestNotCreated = true
 			endCappedTier(next, rec)
 
 			return true

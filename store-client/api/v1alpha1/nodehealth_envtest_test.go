@@ -353,7 +353,7 @@ func TestNodeHealth_Schema_BoundsEachStatusList(t *testing.T) {
 	remediation := v1alpha1.RemediationRecord{
 		Action: "RESTART_BM", Fault: 1, StartedSeq: 1, State: v1alpha1.RecordStatePending,
 	}
-	escalation := v1alpha1.Escalation{Key: "fault", Ladder: []string{"RESTART_BM"}, Tier: 1}
+	escalation := v1alpha1.Escalation{FaultKey: "fault", Ladder: []string{"RESTART_BM"}, Tier: 1}
 
 	tests := []struct {
 		name string
