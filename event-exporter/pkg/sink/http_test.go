@@ -17,6 +17,7 @@ package sink
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -117,6 +118,54 @@ func TestPublish(t *testing.T) {
 
 			if (err != nil) != tt.wantErr {
 				t.Errorf("Publish() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestPublish_TokenAfterFailure(t *testing.T) {
+	tests := []struct {
+		name          string
+		failureStatus int
+		wantToken     string
+	}{
+		{name: "rejected token is replaced", failureStatus: http.StatusUnauthorized, wantToken: "Bearer token-2"},
+		{name: "forbidden keeps the token", failureStatus: http.StatusForbidden, wantToken: "Bearer token-1"},
+		{name: "server error keeps the token", failureStatus: http.StatusInternalServerError, wantToken: "Bearer token-1"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tokenRequests := 0
+			tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				tokenRequests++
+				fmt.Fprintf(w, `{"access_token": "token-%d", "expires_in": 3600}`, tokenRequests)
+			}))
+			defer tokenServer.Close()
+
+			var gotTokens []string
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotTokens = append(gotTokens, r.Header.Get("Authorization"))
+				if len(gotTokens) == 1 {
+					w.WriteHeader(tt.failureStatus)
+				}
+			}))
+			defer server.Close()
+
+			tokenProvider := auth.NewTokenProvider(tokenServer.URL, "client-id", "client-secret", "scope", false)
+			sink := NewHTTPSink(server.URL, 10*time.Second, tokenProvider, false, 1)
+
+			if err := sink.Publish(context.Background(), &transformer.CloudEvent{}); err == nil {
+				t.Fatal("first Publish() error = nil, want an error")
+			}
+
+			if err := sink.Publish(context.Background(), &transformer.CloudEvent{}); err != nil {
+				t.Fatalf("second Publish() error = %v", err)
+			}
+
+			if gotTokens[1] != tt.wantToken {
+				t.Errorf("second Publish() sent %q, want %q", gotTokens[1], tt.wantToken)
 			}
 		})
 	}
