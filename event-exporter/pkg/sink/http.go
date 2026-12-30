@@ -101,6 +101,10 @@ func (s *HTTPSink) Publish(ctx context.Context, event *transformer.CloudEvent) e
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusUnauthorized {
+		s.tokenProvider.DiscardToken(token)
+	}
+
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 	}
