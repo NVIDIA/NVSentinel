@@ -290,17 +290,7 @@ func (r *ValidationRequestReconciler) releaseNodesFromDeletedRequest(ctx context
 
 			retainedCriterion = criterion
 
-			// Only a successful request retained for this quarantine can
-			// delegate cleanup. Deleting a running or failed request cannot.
-			deferred := validationRequest.Status.Phase == v1alpha1.PhaseSucceeded && deferRelease(node) &&
-				registeredRequest(node, validationRequest.Name) != nil
-
-			changed, err := releaseNodeFromSession(node, validationRequest.Name, nil, schedulingGate)
-			if err == nil && deferred && node.Annotations[annotationutil.ValidationSessionKey] == "" {
-				err = annotationutil.SetLabelCleanup(node.Annotations, true)
-			}
-
-			return changed, err
+			return r.releaseDeleted(ctx, node, validationRequest, schedulingGate)
 		})
 		if err != nil {
 			return fmt.Errorf("remove deleted request %q from node %q: %w", validationRequest.Name, ns.Name, err)
@@ -314,6 +304,33 @@ func (r *ValidationRequestReconciler) releaseNodesFromDeletedRequest(ctx context
 	}
 
 	return nil
+}
+
+func (r *ValidationRequestReconciler) releaseDeleted(ctx context.Context, node *corev1.Node,
+	vr *v1alpha1.ValidationRequest, gate *v1alpha1.SchedulingGateConfig) (bool, error) {
+	retired, err := r.retireDeletedSuccess(ctx, node, vr)
+	if err != nil {
+		return false, err
+	}
+
+	// Only a verified success can delegate label cleanup to the Node watch.
+	deferred := vr.Status.Phase == v1alpha1.PhaseSucceeded && deferRelease(node) &&
+		registeredRequest(node, vr.Name) != nil
+
+	changed, err := releaseNodeFromSession(node, vr.Name, nil, gate)
+	if err == nil && (deferred || retired) {
+		err = deferLabelCleanup(node)
+	}
+
+	return changed || retired, err
+}
+
+func deferLabelCleanup(node *corev1.Node) error {
+	if node.Annotations[annotationutil.ValidationSessionKey] != "" {
+		return nil
+	}
+
+	return annotationutil.SetLabelCleanup(node.Annotations, true)
 }
 
 // Return a gate only if the node is ready. A criterion that fails to
@@ -357,7 +374,7 @@ func releaseNodeFromSession(node *corev1.Node, validationRequestName string, sup
 	}
 
 	// Clear older failures now, but keep the successful request as the Node
-	// watch's retry key when quarantine can end without another validation.
+	// watch's retry key until quarantine or a saved identity clears.
 	keepForRetry := supersedeTests != nil && deferRelease(node)
 	remaining, sessionBecameEmpty := removeSessionEntry(entries, validationRequestName, supersedeTests, keepForRetry)
 

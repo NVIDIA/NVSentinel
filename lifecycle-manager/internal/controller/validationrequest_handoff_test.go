@@ -21,6 +21,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -114,7 +115,13 @@ var _ = DescribeTable("Validation handoff after upgrade", func(checkGate func(st
 	Entry("releases a matching success only once", expectGateReleased, upgradeCase{}),
 	Entry("restores only labels after v1.38 already released the node", expectGateRetained, upgradeCase{
 		consumed: true, labelsOnly: true}),
-	Entry("retains a failure after v1.38 removed the marker", expectGateRetained, upgradeCase{consumed: true, failed: true}),
+	Entry("retains a registered failure after v1.38 removed the marker", expectGateRetained, upgradeCase{
+		consumed: true, failed: true, setup: func(_ *releaseFixture, n *corev1.Node, vr *v1alpha1.ValidationRequest) {
+			_, err := registerSession(n, vr.Name, vr.Spec.Tests)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = markNodeSessionEntryFailed(n, vr.Name)
+			Expect(err).NotTo(HaveOccurred())
+		}}),
 	Entry("rejects the wrong request UID after v1.38 removed the marker", expectGateRetained, upgradeCase{
 		consumed: true, mismatch: true, setup: func(_ *releaseFixture, _ *corev1.Node, vr *v1alpha1.ValidationRequest) {
 			vr.UID = "replacement"
@@ -155,6 +162,133 @@ var _ = DescribeTable("Validation handoff after upgrade", func(checkGate func(st
 			Expect(err).NotTo(HaveOccurred())
 		}}),
 )
+
+var _ = Describe("Recovering consumed v1.38 handoffs", func() {
+	const name = "consumed-node"
+	var f *releaseFixture
+	var n corev1.Node
+	var vr v1alpha1.ValidationRequest
+
+	BeforeEach(func() {
+		f = newReleaseFixture("consumed-request", releaseFixtureOptions{}, name)
+		vr = f.running()
+		n = getNode(ctx, name)
+		n.Labels["fault"] = "held"
+	})
+
+	// v1.38 removed the marker and session entry, but did not know about the label snapshot.
+	save := func(req *v1alpha1.ValidationRequest, phase v1alpha1.Phase) {
+		GinkgoHelper()
+		req.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "Node", Name: name, UID: n.UID}}
+		if req.Annotations == nil {
+			req.Annotations = map[string]string{}
+		}
+		req.Annotations[a.RecoveryKey] = req.Name
+		Expect(k8sClient.Update(ctx, req)).To(Succeed())
+		req.Status.Phase = phase
+		Expect(k8sClient.Status().Update(ctx, req)).To(Succeed())
+		snapshot, err := a.ReadLabelSnapshot(n.Annotations)
+		Expect(err).NotTo(HaveOccurred())
+		snapshot.Labels["fault"] = a.RuleLabel{Value: "held", Revision: 1}
+		snapshot.Track(a.Handoff{NodeUID: n.UID, RequestUID: req.UID, RecoveryID: req.Name,
+			Session: "session-" + req.Name, RequestName: req.Name, State: a.Confirmed, Tests: []string{"basic"}})
+		Expect(snapshot.Store(n.Annotations)).To(Succeed())
+		if req.Name == vr.Name {
+			delete(n.Annotations, a.ValidationSessionKey)
+			delete(n.Annotations, annotationActiveValidationRequest)
+		}
+		Expect(k8sClient.Update(ctx, &n)).To(Succeed())
+	}
+
+	otherSuccess := func() *v1alpha1.ValidationRequest {
+		other := &v1alpha1.ValidationRequest{ObjectMeta: metav1.ObjectMeta{Name: "other-success"}, Spec: vr.Spec}
+		Expect(k8sClient.Create(ctx, other)).To(Succeed())
+		DeferCleanup(func() { cleanupValidationRequestTest(ctx, other.Name, nil) })
+		save(other, v1alpha1.PhaseSucceeded)
+		return other
+	}
+
+	It("preserves a later operator cordon when release preceded the status update", func() {
+		save(&vr, v1alpha1.PhaseRunning)
+		Expect(updateObjectStatusForAllTestGroups(ctx, &vr, testSuccessCondType)).To(Succeed())
+		Expect(f.reconcile().Status.Phase).To(Equal(v1alpha1.PhaseSucceeded))
+		expectGateRetained(name)
+		f.reconcile()
+		expectGateRetained(name)
+		n = getNode(ctx, name)
+		Expect(n.Labels).NotTo(HaveKey("fault"))
+		Expect(n.Annotations).NotTo(HaveKey(a.ValidationSessionKey))
+	})
+
+	It("retries a newer success after the older saved identity clears", func() {
+		older := otherSuccess()
+		Expect(updateObjectStatusForAllTestGroups(ctx, &vr, testSuccessCondType)).To(Succeed())
+		Expect(f.reconcile().Status.Phase).To(Equal(v1alpha1.PhaseSucceeded))
+		expectGateRetained(name)
+		_, err := f.reconciler.acceptHandoff(ctx, older)
+		Expect(err).NotTo(HaveOccurred())
+		n = getNode(ctx, name)
+		Expect(n.Labels).To(HaveKeyWithValue("fault", "held"))
+		Expect(f.reconciler.nodeToValidationRequest(ctx, &n)).To(ContainElement(f.request))
+		f.reconcile()
+		expectGateReleased(name)
+		Expect(getNode(ctx, name).Labels).NotTo(HaveKey("fault"))
+	})
+
+	DescribeTable("does not recreate a failed session superseded by the same tests", func(successFirst bool) {
+		save(&vr, v1alpha1.PhaseFailed)
+		first, second := &vr, otherSuccess()
+		if successFirst {
+			first, second = second, first
+		}
+		for _, req := range []*v1alpha1.ValidationRequest{first, second} {
+			_, err := f.reconciler.acceptHandoff(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+		}
+		n = getNode(ctx, name)
+		Expect(n.Annotations).NotTo(HaveKey(a.ValidationSessionKey))
+		for _, req := range f.reconciler.nodeToValidationRequest(ctx, &n) {
+			_, err := f.reconciler.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+		}
+		Expect(getNode(ctx, name).Labels).NotTo(HaveKey("fault"))
+		expectGateRetained(name)
+	}, Entry("failure first", false), Entry("success first", true))
+
+	It("does not retire an unrelated saved identity on deletion", func() {
+		save(&vr, v1alpha1.PhaseSucceeded)
+		vr.Annotations[a.RecoveryKey] = "unrelated"
+		Expect(k8sClient.Update(ctx, &vr)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, &vr)).To(Succeed())
+		_, err := f.reconciler.Reconcile(ctx, f.request)
+		Expect(err).To(MatchError(ContainSubstring("handoff identity changed")))
+		n = getNode(ctx, name)
+		Expect(confirmedRequests(&n)).To(ConsistOf(vr.Name))
+		expectGateRetained(name)
+	})
+
+	It("retires only the deleted success during a new quarantine", func() {
+		n.Annotations[quarantineRecord] = releaseQuarantineEvent
+		save(&vr, v1alpha1.PhaseSucceeded)
+		other := otherSuccess()
+		Expect(k8sClient.Delete(ctx, &vr)).To(Succeed())
+		_, err := f.reconciler.Reconcile(ctx, f.request)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, f.request.NamespacedName, &vr))).To(BeTrue())
+		n = getNode(ctx, name)
+		Expect(confirmedRequests(&n)).To(ConsistOf(other.Name))
+		Expect(n.Annotations).To(HaveKey(quarantineRecord))
+		Expect(n.Labels).To(HaveKeyWithValue("fault", "held"))
+		expectGateRetained(name)
+		clearQuarantine(name)
+		_, err = f.reconciler.acceptHandoff(ctx, other)
+		Expect(err).NotTo(HaveOccurred())
+		n = getNode(ctx, name)
+		Expect(n.Annotations).NotTo(HaveKey(a.ValidationLabelsKey))
+		Expect(n.Labels).NotTo(HaveKey("fault"))
+		expectGateRetained(name)
+	})
+})
 
 var _ = It("restores only the handed-off labels when no scheduling gate is configured", func() {
 	const name = "label-only"
