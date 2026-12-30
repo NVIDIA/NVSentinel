@@ -35,6 +35,7 @@ func TestPublish(t *testing.T) {
 		serverStatus int
 		tokenStatus  int
 		wantErr      bool
+		wantStatus   int
 		validateFunc func(t *testing.T, r *http.Request)
 	}{
 		{
@@ -72,6 +73,13 @@ func TestPublish(t *testing.T) {
 			serverStatus: http.StatusInternalServerError,
 			tokenStatus:  http.StatusOK,
 			wantErr:      true,
+		},
+		{
+			name:         "request entity too large",
+			serverStatus: http.StatusRequestEntityTooLarge,
+			tokenStatus:  http.StatusOK,
+			wantErr:      true,
+			wantStatus:   http.StatusRequestEntityTooLarge,
 		},
 		{
 			name:         "token fetch failure",
@@ -120,6 +128,17 @@ func TestPublish(t *testing.T) {
 
 			if (err != nil) != tt.wantErr {
 				t.Errorf("Publish() error = %v, wantErr %v", err, tt.wantErr)
+			}
+
+			if tt.wantStatus != 0 {
+				var statusErr *StatusError
+				if !errors.As(err, &statusErr) {
+					t.Fatalf("Publish() error = %v, want a StatusError", err)
+				}
+
+				if statusErr.Code != tt.wantStatus {
+					t.Errorf("status = %d, want %d", statusErr.Code, tt.wantStatus)
+				}
 			}
 		})
 	}
@@ -262,31 +281,5 @@ func TestPublish_StatusAfterRedirect(t *testing.T) {
 				t.Errorf("status = %d, want %d", statusErr.Code, http.StatusBadRequest)
 			}
 		})
-	}
-}
-
-func TestPublish_ErrorStatus_IsStatusError(t *testing.T) {
-	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, `{"access_token": "token", "expires_in": 3600}`)
-	}))
-	defer tokenServer.Close()
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusRequestEntityTooLarge)
-	}))
-	defer server.Close()
-
-	tokenProvider := auth.NewTokenProvider(tokenServer.URL, "client-id", "client-secret", "scope", false)
-	sink := NewHTTPSink(server.URL, 10*time.Second, tokenProvider, false, 1)
-
-	err := sink.Publish(context.Background(), &transformer.CloudEvent{})
-
-	var statusErr *StatusError
-	if !errors.As(err, &statusErr) {
-		t.Fatalf("Publish() error = %v, want a StatusError", err)
-	}
-
-	if statusErr.Code != http.StatusRequestEntityTooLarge {
-		t.Errorf("status = %d, want %d", statusErr.Code, http.StatusRequestEntityTooLarge)
 	}
 }

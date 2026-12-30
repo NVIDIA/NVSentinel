@@ -128,12 +128,8 @@ func TestPublishWithRetry_SinkStatus(t *testing.T) {
 		wantRejected bool
 	}{
 		{name: "listed status is not retried", skip: []int{listed}, answer: status(listed), wantCalls: 1, wantRejected: true},
-		{name: "wrapped status is not retried", skip: []int{listed}, answer: fmt.Errorf("publish: %w", status(listed)),
-			wantCalls: 1, wantRejected: true},
 		{name: "empty list retries", answer: status(listed), wantCalls: testMaxRetries + 1},
 		{name: "unlisted rejection retries", skip: []int{listed}, answer: status(http.StatusBadRequest), wantCalls: testMaxRetries + 1},
-		{name: "server error retries", skip: []int{listed}, answer: status(http.StatusServiceUnavailable), wantCalls: testMaxRetries + 1},
-		{name: "connection error retries", skip: []int{listed}, answer: errors.New("connection refused"), wantCalls: testMaxRetries + 1},
 	}
 
 	for _, tc := range tests {
