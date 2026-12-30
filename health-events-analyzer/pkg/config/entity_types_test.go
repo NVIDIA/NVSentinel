@@ -30,7 +30,8 @@ func TestLoadTomlConfig_RuleMatchedEntityTypes(t *testing.T) {
 		want    []string
 		wantErr string
 	}{
-		{name: "configured types", toml: "ruleMatchedEntityTypes = [\"PCI\", \"ACCEL\"]\n", want: []string{"PCI", "ACCEL"}},
+		// The form that the chart renders with toJson.
+		{name: "configured types", toml: "ruleMatchedEntityTypes = [\"PCI\",\"ACCEL\"]\n", want: []string{"PCI", "ACCEL"}},
 		{name: "empty type", toml: "ruleMatchedEntityTypes = [\"PCI\", \" \"]\n", wantErr: "empty entity type"},
 		{name: "duplicate type", toml: "ruleMatchedEntityTypes = [\"GPU\", \"gpu\"]\n", wantErr: "twice"},
 	}
