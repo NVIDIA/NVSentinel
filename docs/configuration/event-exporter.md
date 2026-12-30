@@ -250,7 +250,7 @@ backfill:
 
 ## Resume Token Storage
 
-The exporter persists its change stream resume token in the datastore. After a restart, the exporter continues after the last event in the token. The token advances past an event only after the exporter processed that event and all earlier events. For example, a worker can publish a later event before an earlier event completes. If the exporter stops at that time, it publishes the later event again after the restart. Delivery is at least once, so the sink must handle duplicate events.
+The exporter persists its change stream resume token in the datastore. After a restart, the exporter continues after the last event in the token. The token advances past an event only after the exporter processed that event and all earlier events. For example, a worker can publish a later event before an earlier event completes. If the exporter stops at that time, it publishes the later event again after the restart. Delivery is at least once, so the sink must handle duplicate events. An event that the sink rejects with a status in [skipStatusCodes](#skipstatuscodes) also counts as processed.
 
 ```yaml
 event-exporter:
@@ -391,13 +391,14 @@ event-exporter:
       initialBackoff: "1s"
       maxBackoff: "5m"
       backoffMultiplier: 2.0
+      skipStatusCodes: []
 ```
 
 ### Parameters
 
 #### maxRetries
 
-The maximum number of retry attempts for a failed export. After this number, the exporter stops the retries.
+The maximum number of retry attempts for a failed export. After this number, the exporter exits. After the restart, it tries the same event again.
 
 #### initialBackoff
 
@@ -410,6 +411,37 @@ The maximum delay between retry attempts. This value limits the exponential back
 #### backoffMultiplier
 
 The multiplier for the exponential backoff calculation.
+
+#### skipStatusCodes
+
+The HTTP status codes with which the sink rejects one event, and not all events. The default is an empty list. Allowed codes are `400`, `413` and `422`. If the list contains another code, the exporter does not start. For more information, see [Rejected Events](#rejected-events).
+
+### Rejected Events
+
+A sink can reject one event each time, for example with `413` because the event is too large. By default, the exporter handles this response as an outage. It retries, exits, and tries the same event again after the restart. The resume token stays before that event.
+
+To skip such events, add the status code to `skipStatusCodes`:
+
+```yaml
+event-exporter:
+  exporter:
+    failureHandling:
+      skipStatusCodes: [413, 422]
+```
+
+The exporter sends the event one time. If the sink answers with a listed code, the exporter does these steps:
+
+1. It writes the error log line `Sink rejected event, skipping it` with the status, the record ID, the node and the check name.
+2. It increments `health_events_exporter_events_rejected_total`.
+3. It completes the event, so the resume token advances.
+
+> **Warning:** A skipped event does not reach the sink, and the live stream does not send it again. The health event stays in the datastore until it expires there. Create an alert for when the counter increases.
+
+**A limit protects against a sink that rejects all events.** The exporter skips at most 10 events in a row. If the sink accepts an event, the count starts again. Above the limit, the exporter handles a rejection as an outage: it retries, and then it exits. A restart also starts the count again. Thus, a wrong endpoint that answers with a listed code can cause a loss of 10 events for each restart.
+
+**The limit does not find a sink that rejects one type of event.** Each accepted event starts the count again. Use the counter to find this problem.
+
+**It applies to backfill too.** Backfill does not count a skipped event as processed. The log line is `Sink rejected backfill event, skipping it`, and it has no record ID. If a backfill runs again, it sends the event again, and the counter increases again.
 
 ### Retry Examples
 
@@ -441,7 +473,7 @@ The external event sink must:
 2. Accept `Content-Type: application/cloudevents+json` header
 3. Validate the `Authorization: Bearer {token}` header. Verify the token authenticity and validity with your auth provider (the example shows only the expected header format)
 4. Return HTTP 2xx status codes for successful ingestion
-5. Return HTTP 4xx/5xx status codes for failures
+5. Return HTTP 4xx/5xx status codes for failures. If you use [skipStatusCodes](#skipstatuscodes), return a listed code only for a problem with the event itself
 6. Handle CloudEvents 1.0 JSON format
 
 ### Example Sink Implementation

@@ -17,6 +17,7 @@ package sink
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -168,5 +169,31 @@ func TestPublish_TokenAfterFailure(t *testing.T) {
 				t.Errorf("second Publish() sent %q, want %q", gotTokens[1], tt.wantToken)
 			}
 		})
+	}
+}
+
+func TestPublish_ErrorStatus_IsStatusError(t *testing.T) {
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"access_token": "token", "expires_in": 3600}`)
+	}))
+	defer tokenServer.Close()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+	}))
+	defer server.Close()
+
+	tokenProvider := auth.NewTokenProvider(tokenServer.URL, "client-id", "client-secret", "scope", false)
+	sink := NewHTTPSink(server.URL, 10*time.Second, tokenProvider, false, 1)
+
+	err := sink.Publish(context.Background(), &transformer.CloudEvent{})
+
+	var statusErr *StatusError
+	if !errors.As(err, &statusErr) {
+		t.Fatalf("Publish() error = %v, want a StatusError", err)
+	}
+
+	if statusErr.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("status = %d, want %d", statusErr.Code, http.StatusRequestEntityTooLarge)
 	}
 }

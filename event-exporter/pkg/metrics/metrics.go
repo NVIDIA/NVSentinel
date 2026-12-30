@@ -78,6 +78,15 @@ var (
 		},
 	)
 
+	EventsRejected = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "health_events_exporter_events_rejected_total",
+			Help: "Total number of events skipped because the sink rejected them with a status " +
+				"listed in skip_status_codes.",
+		},
+		[]string{"status"},
+	)
+
 	FilterErrors = promauto.NewCounter(
 		prometheus.CounterOpts{
 			Name: "health_events_exporter_filter_errors_total",

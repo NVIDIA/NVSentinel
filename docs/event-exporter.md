@@ -156,6 +156,10 @@ Supports the OAuth2 client credentials flow with automatic token refresh for sec
 
 Retries failed publishes with configurable exponential backoff (about 48 minutes of backoff by default).
 
+### Rejected Events
+
+Optionally skips an event that the sink rejects, so that one event does not stop the stream. By default, the exporter does not skip rejected events. For the details, see [Rejected Events](configuration/event-exporter.md#rejected-events).
+
 ### Custom Metadata
 
 Adds custom metadata (for example, cluster, environment and region) to every event for filtering and routing.

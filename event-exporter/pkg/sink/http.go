@@ -106,7 +106,7 @@ func (s *HTTPSink) Publish(ctx context.Context, event *transformer.CloudEvent) e
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
+		return &StatusError{Code: resp.StatusCode}
 	}
 
 	slog.DebugContext(ctx, "Event published successfully", "status", resp.StatusCode)
@@ -117,4 +117,13 @@ func (s *HTTPSink) Publish(ctx context.Context, event *transformer.CloudEvent) e
 func (s *HTTPSink) Close(ctx context.Context) error {
 	s.client.CloseIdleConnections()
 	return nil
+}
+
+// StatusError reports a sink response outside the 2xx range.
+type StatusError struct {
+	Code int
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("unexpected status code: %d", e.Code)
 }

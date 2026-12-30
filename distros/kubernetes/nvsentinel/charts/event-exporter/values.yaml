@@ -94,6 +94,10 @@ exporter:
     initialBackoff: "1s"
     maxBackoff: "5m"
     backoffMultiplier: 2.0
+    # Sink responses that reject the event itself. The exporter skips such an event without
+    # a retry, and the event does not reach the sink. Allowed: 400, 413, 422.
+    # Empty: retry, then exit, as for every other error.
+    skipStatusCodes: []
 
   # Selects which events reach the sink. Empty exports everything, today's behaviour.
   # CEL over the health event; must return a boolean, and is compiled at startup so a
