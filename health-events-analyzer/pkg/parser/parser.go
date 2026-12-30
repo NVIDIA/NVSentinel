@@ -216,6 +216,10 @@ func findField(structValue reflect.Value, fieldName string) reflect.Value {
 	structType := structValue.Type()
 	for i := 0; i < structValue.NumField(); i++ {
 		field := structType.Field(i)
+		if !field.IsExported() {
+			continue
+		}
+
 		if strings.EqualFold(field.Name, fieldName) {
 			return structValue.Field(i)
 		}

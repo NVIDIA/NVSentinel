@@ -496,6 +496,7 @@ def cli(
         connectivity_failure_threshold=connectivity_failure_threshold,
         connectivity_success_threshold=connectivity_success_threshold,
         connectivity_failure_window_seconds=connectivity_failure_window_seconds,
+        dcgm_source=f"{dcgm_mode} {dcgm_addr}",
         token_path=platform_connector_token_path or None,
         enabled_field_watches=_enabled_field_watches(thermal_margin_enabled, power_brake_enabled, uptime_limit.enabled),
         health_watches_enabled=health_watches_enabled,
