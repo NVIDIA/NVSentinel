@@ -444,6 +444,38 @@ func TestE2E_QuarantineKeepsFailing_WatcherStopsAndColdStartQuarantinesTheNode(t
 	assert.Equal(t, string(model.Quarantined), f.dbClient.status(eventID))
 }
 
+// One HTTP 500 on the uncordon of a recovered node must not leave the node cordoned until the next start. The event
+// watcher tries the healthy health event again and ends the quarantine, with no restart.
+func TestE2E_UncordonFailsOnOneInternalError_WatcherTriesAgainAndEndsTheQuarantine(t *testing.T) {
+	ctx, cancel := context.WithTimeout(e2eTestContext, 60*time.Second)
+	defer cancel()
+
+	f := startLiveWatcher(t, ctx, failedQuarantineTestConfig())
+	f.quarantineWithFirstEvent(t)
+	require.True(t, f.node(t, ctx).Spec.Unschedulable)
+
+	f.transport.remaining.Store(1)
+
+	recoveryID := generateTestID()
+	f.changeStream.EventsChan <- &TestEvent{
+		Data: createHealthEventBSON(recoveryID, f.nodeName, "GpuNvlinkWatch", true, false, nil, model.StatusInProgress),
+	}
+
+	require.Eventually(t, func() bool {
+		return f.dbClient.status(recoveryID) == string(model.UnQuarantined) && f.changeStream.checkpoints.Load() == 2
+	}, eventuallyTimeout, statusCheckPollInterval)
+	assert.Equal(t, int32(1), f.transport.failed.Load())
+
+	node := f.node(t, ctx)
+	assert.False(t, node.Spec.Unschedulable)
+	assert.NotContains(t, node.Spec.Taints, corev1.Taint{
+		Key: "nvidia.com/nvlink-failure", Value: "true", Effect: corev1.TaintEffectNoSchedule,
+	})
+	assert.NotContains(t, node.Annotations, common.QuarantineHealthEventAnnotationKey)
+
+	f.requireStillRunning(t)
+}
+
 // laterEventTestConfig adds a second rule, so that a later event adds a taint to a quarantined node.
 func laterEventTestConfig() config.TomlConfig {
 	tomlConfig := failedQuarantineTestConfig()
