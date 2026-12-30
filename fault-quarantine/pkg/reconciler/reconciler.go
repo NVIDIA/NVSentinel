@@ -140,6 +140,9 @@ type Reconciler struct {
 	// lastCountedCordon is the time of the last node update of this start that applied a cordon which the circuit
 	// breaker counted, in Unix nanoseconds. It is zero until there is one.
 	lastCountedCordon atomic.Int64
+	// failedCordon is the cordon that the circuit breaker counted for a health event whose node update has not worked
+	// yet. It is nil when there is none.
+	failedCordon atomic.Pointer[countedCordon]
 
 	// Kubernetes mode (ADR-067, nodestore_loop.go). All four are zero with a database.
 	nodeStore    datastore.NodeStore
@@ -679,7 +682,7 @@ func (r *Reconciler) ProcessEvent(
 ) (*model.Status, error) {
 	span := tracing.SpanFromContext(ctx)
 
-	if shouldHalt, err := r.checkCircuitBreakerAndHalt(ctx); shouldHalt {
+	if shouldHalt, err := r.checkCircuitBreakerAndHaltWithout(ctx, r.cordonOfFailedTry(event)); shouldHalt {
 		span.SetAttributes(attribute.String("fault_quarantine.event.processing_status", EventProcessingStatusHalted))
 
 		return nil, err
@@ -724,13 +727,20 @@ func (r *Reconciler) ProcessEvent(
 
 // checkCircuitBreakerAndHalt checks if circuit breaker is tripped and returns true if processing should halt
 func (r *Reconciler) checkCircuitBreakerAndHalt(ctx context.Context) (bool, error) {
+	return r.checkCircuitBreakerAndHaltWithout(ctx, "")
+}
+
+// checkCircuitBreakerAndHaltWithout is checkCircuitBreakerAndHalt for a health event that is tried again. The breaker
+// leaves out the cordon that it counted for failedCordonNode in the try that failed (cordonOfFailedTry). An empty
+// failedCordonNode leaves out nothing.
+func (r *Reconciler) checkCircuitBreakerAndHaltWithout(ctx context.Context, failedCordonNode string) (bool, error) {
 	span := tracing.SpanFromContext(ctx)
 
 	if !r.breakerActive() {
 		return false, nil
 	}
 
-	tripped, err := r.cb.IsTripped(ctx)
+	tripped, err := r.cb.IsTrippedWithout(ctx, failedCordonNode)
 	if err != nil {
 		slog.ErrorContext(ctx, "Error checking if circuit breaker is tripped", "error", err)
 		tracing.RecordError(span, err)
@@ -1590,7 +1600,28 @@ func (r *Reconciler) breakerWindow() (time.Duration, bool) {
 func (r *Reconciler) recordCordonEventInCircuitBreaker(event *model.HealthEventWithStatus) {
 	if r.countsInCircuitBreaker(event) {
 		r.cb.AddCordonEvent(event.HealthEvent.NodeName)
+		r.failedCordon.Store(&countedCordon{eventID: event.HealthEvent.GetId(), nodeName: event.HealthEvent.NodeName})
 	}
+}
+
+// countedCordon is a cordon that the circuit breaker counted for the health event eventID.
+type countedCordon struct {
+	eventID  string
+	nodeName string
+}
+
+// cordonOfFailedTry returns the node of the event when the circuit breaker counted its cordon in an earlier try of the
+// same event and the node update of that try did not work. The breaker counts a cordon before the node update. So the
+// cordon of the failed try is still in the window when the event watcher tries the event again, and on a cluster one
+// cordon below the threshold it would trip the breaker on its own next try. It returns "" for any other event.
+func (r *Reconciler) cordonOfFailedTry(event *model.HealthEventWithStatus) string {
+	failed := r.failedCordon.Load()
+	if failed == nil || failed.eventID == "" || failed.eventID != event.HealthEvent.GetId() ||
+		failed.nodeName != event.HealthEvent.NodeName {
+		return ""
+	}
+
+	return failed.nodeName
 }
 
 // countsInCircuitBreaker reports whether the circuit breaker counts the cordon of the event. It does not in dry run,
@@ -1602,10 +1633,12 @@ func (r *Reconciler) countsInCircuitBreaker(event *model.HealthEventWithStatus) 
 
 // noteAppliedCordon notes the time at which the node got a cordon that the circuit breaker counted. The breaker counts
 // the cordon before the node update, so a cordon that fails is counted too, and it is not noted here. A failed start
-// waits only for the cordons that nodes got (waitOutBreakerWindow).
+// waits only for the cordons that nodes got (waitOutBreakerWindow). The cordon is no longer one of a failed try
+// (cordonOfFailedTry).
 func (r *Reconciler) noteAppliedCordon(event *model.HealthEventWithStatus) {
 	if r.countsInCircuitBreaker(event) {
 		r.lastCountedCordon.Store(time.Now().UnixNano())
+		r.failedCordon.Store(nil)
 	}
 }
 

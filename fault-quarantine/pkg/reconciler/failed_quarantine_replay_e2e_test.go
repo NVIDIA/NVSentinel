@@ -189,7 +189,9 @@ func failedQuarantineTestConfig() config.TomlConfig {
 }
 
 type liveWatcherFixture struct {
-	reconciler   *Reconciler
+	reconciler *Reconciler
+	// breaker is nil unless the fixture was started with startLiveWatcherWithBreaker.
+	breaker      breaker.CircuitBreaker
 	watcher      *eventwatcher.EventWatcher
 	changeStream *checkpointCountingWatcher
 	dbClient     *liveEventDatabaseClient
@@ -211,6 +213,16 @@ func startLiveWatcher(
 ) *liveWatcherFixture {
 	t.Helper()
 
+	return startLiveWatcherWithBreaker(t, ctx, tomlConfig, nil, options...)
+}
+
+// startLiveWatcherWithBreaker is startLiveWatcher with the circuit breaker on when breakerConfig is set.
+func startLiveWatcherWithBreaker(
+	t *testing.T, ctx context.Context, tomlConfig config.TomlConfig, breakerConfig *breaker.CircuitBreakerConfig,
+	options ...func(*eventwatcher.EventWatcher),
+) *liveWatcherFixture {
+	t.Helper()
+
 	nodeName := "e2e-live-failure-" + generateShortTestID()
 	createE2ETestNode(ctx, t, nodeName, nil, nil, nil, false)
 	t.Cleanup(func() {
@@ -228,10 +240,13 @@ func startLiveWatcher(
 	clientset, err := kubernetes.NewForConfig(restConfig)
 	require.NoError(t, err)
 
-	r, _, _, _ := setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{TomlConfig: tomlConfig, Clientset: clientset})
+	r, _, _, cb := setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{
+		TomlConfig: tomlConfig, Clientset: clientset, CircuitBreakerConfig: breakerConfig,
+	})
 
 	fixture := &liveWatcherFixture{
 		reconciler:   r,
+		breaker:      cb,
 		changeStream: &checkpointCountingWatcher{MockChangeStreamWatcher: testutils.NewMockChangeStreamWatcher()},
 		dbClient:     &liveEventDatabaseClient{&coldStartDatabaseClient{statuses: make(map[string]string)}},
 		transport:    transport,
@@ -365,6 +380,38 @@ func TestE2E_QuarantineFailsOnOneInternalError_WatcherTriesAgainAndQuarantinesTh
 	})
 
 	f.requireStillRunning(t)
+}
+
+// The circuit breaker counts a cordon before the node update, so it counts the cordon of a try that fails too. On a
+// cluster one cordon below the threshold of the breaker, that cordon must not trip the breaker when the event watcher
+// tries the event again. The node would stay schedulable until someone resets the breaker.
+func TestE2E_QuarantineFailsOnOneInternalError_ItsCordonDoesNotTripTheBreakerOnTheNextTry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(e2eTestContext, 60*time.Second)
+	defer cancel()
+
+	// One percent of up to 100 nodes is one node, so the breaker lets one cordon through.
+	f := startLiveWatcherWithBreaker(t, ctx, failedQuarantineTestConfig(),
+		&breaker.CircuitBreakerConfig{Namespace: "default", Percentage: 1, Duration: time.Minute})
+
+	totalNodes, _, err := f.reconciler.k8sClient.NodeInformer.GetNodeCounts()
+	require.NoError(t, err)
+	require.LessOrEqual(t, totalNodes, 100, "the threshold of the breaker must be one node")
+
+	f.transport.remaining.Store(1)
+
+	eventID := generateTestID()
+	f.sendLiveEvent(eventID, "GpuNvlinkWatch")
+
+	require.Eventually(t, func() bool {
+		return f.dbClient.status(eventID) == string(model.Quarantined) && f.changeStream.checkpoints.Load() == 1
+	}, eventuallyTimeout, statusCheckPollInterval, "the failed cordon tripped the breaker on its own next try")
+	assert.Equal(t, int32(1), f.transport.failed.Load())
+	assert.True(t, f.node(t, ctx).Spec.Unschedulable)
+	assert.Equal(t, breaker.StateClosed, f.breaker.CurrentState())
+
+	tripped, err := f.breaker.IsTripped(ctx)
+	require.NoError(t, err)
+	assert.True(t, tripped, "the cordon that the node got must count for the next health event")
 }
 
 // If the cordon still fails when the retry window ends, the event watcher stops and leaves the event

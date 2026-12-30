@@ -47,6 +47,10 @@ func (*cursorModeBreakerStub) IsTripped(context.Context) (bool, error) {
 	return false, nil
 }
 
+func (*cursorModeBreakerStub) IsTrippedWithout(context.Context, string) (bool, error) {
+	return false, nil
+}
+
 func (*cursorModeBreakerStub) ForceState(context.Context, breaker.State) error {
 	return nil
 }
