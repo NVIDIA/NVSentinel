@@ -161,6 +161,7 @@ The Event Exporter uses the OAuth 2.0 Client Credentials grant:
 2. Caches the token until it expires
 3. Includes the token in the `Authorization: Bearer {token}` header of event POSTs
 4. Automatically refreshes expired tokens
+5. Requests a new token if the sink rejects the token with HTTP 401. The next retry of the event uses the new token
 
 ## HTTP Proxy
 
