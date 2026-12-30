@@ -8,17 +8,17 @@
 
 **Common Causes:**
 
-1. Malformed MongoDB aggregation queries in the Health Events Analyzer configuration
-2. MongoDB connection errors (network issues, service unavailable, authentication failures)
+1. Malformed MongoDB aggregation queries in the `stage` rules of the Health Events Analyzer configuration (MongoDB only)
+2. Datastore connection errors (network issues, service unavailable, authentication failures)
 
 ## Overview
 
-The Health Events Analyzer (HEA) processes health events from MongoDB. It applies the rules that the `health-events-analyzer-config` ConfigMap defines. These rules contain MongoDB aggregation pipeline queries. Errors can occur because of:
+The Health Events Analyzer (HEA) processes health events from the datastore, MongoDB or PostgreSQL. It applies the rules that the `health-events-analyzer-config` ConfigMap defines. A `stage` rule contains MongoDB aggregation pipeline queries, and runs only on MongoDB. A portable rule that does not compile stops the analyzer at startup, so it does not cause this alert. Errors can occur because of:
 
 - Syntax errors in the aggregation pipeline queries
 - Typos in field names (for example, `generatedtimestap` instead of `generatedtimestamp`)
 - Invalid MongoDB operators (for example, `$notequal` instead of `$ne`)
-- MongoDB connectivity issues
+- Datastore connectivity issues
 
 ## Diagnosis Steps
 
@@ -58,11 +58,13 @@ kubectl -n nvsentinel logs deployment/health-events-analyzer -f | \
 # If no errors appear, the fix was successful
 ```
 
-### Issue 2: MongoDB Connection Error
+### Issue 2: Datastore Connection Error
 
-The Health Events Analyzer connects to MongoDB to listen for inserted health events and to run the rule queries. It publishes new health events to platform-connectors over gRPC, the same as any other health monitor. Connection errors stop event processing. They also increase the `health_event_analyzer_event_processing_errors` metric for the `execute_pipeline_error` error type.
+The Health Events Analyzer connects to the datastore to listen for inserted health events and to run the rule queries. It publishes new health events to platform-connectors over gRPC, the same as any other health monitor. Connection errors stop event processing. They also increase the `health_event_analyzer_event_processing_errors` metric: for the `execute_pipeline_error` error type when a `stage` rule fails, and for the `rule_query_error` error type when the history query of a portable rule fails.
 
 To diagnose and correct MongoDB connection issues, follow the [MongoDB Connection Error runbook](mongodb-connection-error.md).
+
+To examine the PostgreSQL connection, see [PostgreSQL Provider](../postgresql-provider.md).
 
 If the MongoDB pods are healthy, examine the Health Events Analyzer pod for connectivity errors:
 

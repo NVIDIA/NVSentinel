@@ -2,7 +2,7 @@
 
 ## Overview
 
-The Health Events Analyzer evaluates MongoDB aggregation pipeline rules on incoming health events. When a rule matches, the analyzer emits a derived event with a recommended action. For example, repeated XID 48 errors on the same GPU in 24 hours cause a `CONTACT_SUPPORT` recommendation. This document describes the main Helm configuration options for system administrators.
+The Health Events Analyzer evaluates rules on incoming health events, with MongoDB or PostgreSQL as the datastore. When a rule matches, the analyzer emits a derived event with a recommended action. For example, repeated XID 48 errors on the same GPU in 24 hours cause a `CONTACT_SUPPORT` recommendation. This document describes the main Helm configuration options for system administrators.
 
 ## Configuration Reference
 
@@ -76,7 +76,7 @@ The observability-only mode. NVSentinel persists and exports derived events, but
 
 ### Operator Recovery
 
-Recovery is disabled by default. To use it with MongoDB, enable Node watches and namespaced Event reporting. Then add a `[rules.recovery]` mapping to each configured aggregation rule that needs operator recovery:
+Recovery is disabled by default. Recovery works only with MongoDB and `stage` rules. A portable rule with `[rules.recovery]` stops the analyzer at startup. To use recovery, enable Node watches and namespaced Event reporting. Then add a `[rules.recovery]` mapping to each `stage` rule that needs operator recovery:
 
 ```yaml
 health-events-analyzer:
@@ -91,7 +91,7 @@ scope = "entity"
 entity_types = ["GPU_UUID"]
 ```
 
-For node-wide rules, use `scope = "node"` without `entity_types`. Each annotation key must be unique. In the annotation, write the time when the hardware verification completed. The analyzer keeps the annotation and reports the result as a Kubernetes Event. NVSentinel does not support healthy-source triggers or recovery with PostgreSQL. For commands, entity selection, timestamps, and result handling, see the [operator guide](../health-events-analyzer-recovery.md).
+For node-wide rules, use `scope = "node"` without `entity_types`. Each annotation key must be unique. In the annotation, write the time when the hardware verification completed. The analyzer keeps the annotation and reports the result as a Kubernetes Event. NVSentinel does not support healthy-source triggers. For commands, entity selection, timestamps, and result handling, see the [operator guide](../health-events-analyzer-recovery.md).
 
 ### Concurrent Event Processing
 
@@ -106,7 +106,7 @@ health-events-analyzer:
 
 #### Scaling Workers by Datastore Event Rate
 
-For each health event, the analyzer runs rule aggregation queries on the datastore. The I/O round trips for one health event take approximately 17.5 ms on average. One worker can process a maximum of approximately 57 events/second. Throughput increases linearly with the number of workers ($\approx \text{Workers} \times 57\text{ events/s}$).
+For each health event, the analyzer runs the queries of its rules on the datastore. The I/O round trips for one health event take approximately 17.5 ms on average. One worker can process a maximum of approximately 57 events/second. Throughput increases linearly with the number of workers ($\approx \text{Workers} \times 57\text{ events/s}$).
 
 Use this reference table to configure `workers` and `maxInFlight` for the cluster size and the expected event rate:
 
@@ -158,7 +158,14 @@ If you enable it, a match on an entity-keyed rule increments this counter:
 rule_matched_entity_total{rule_name, node_name, entity_type, entity_value}
 ```
 
-`entity_type` and `entity_value` come from the impacted entities of the triggering health event. The counter exports only PCI, GPU, GPC, TPC, SM, NVLINK, NIC, NICPort, and NVSwitch, with the spelling of the producer. It never exports a GPU UUID, and it uses the PCI or GPU index instead. Node-scoped rules (for example, `MultipleRemediations`) do not emit this series. `RepeatedXIDErrorOnSameGPU` does. With PostgreSQL, the built-in XID burst detector also emits this series, with the rule name `RepeatedXidError`.
+`entity_type` and `entity_value` come from the impacted entities of the triggering health event. The counter exports only the entity types in `ruleMatchedEntityTypes`, with the spelling of the producer. The comparison ignores case. The default of the chart is PCI, GPU, GPC, TPC, SM, NVLINK, NIC, NICPort, and NVSwitch. With an empty list, the counter records nothing:
+
+```yaml
+health-events-analyzer:
+  ruleMatchedEntityTypes: ["PCI", "GPU", "GPC", "TPC", "SM", "NVLINK", "NIC", "NICPort", "NVSwitch"]
+```
+
+The counter exports a PCI address as domain:bus:device, and it drops a PCI value that is not an address. It exports a value of any other type as received, and it drops a value that is longer than 64 bytes. The default types do not include `GPU_UUID`, so a rule that selects on a GPU exports the PCI or GPU index. A type with one value for each device, such as `GPU_UUID`, adds a series for each device. Node-scoped rules (for example, `MultipleRemediations`) do not emit this series. `RepeatedXIDErrorOnSameGPU` does.
 
 ### Client Certificate Mount Path
 
@@ -226,6 +233,8 @@ This table summarises each flag, the XID or event type that it covers, and the r
 | `enableRepeatedNICDriverErrorRule` | RepeatedNICDriverError | `CONTACT_SUPPORT` | Non-fatal NIC driver kernel-log pattern (for example, TX/RX timeout or NAPI lockup) three or more times on the same node within 1 hour |
 | `enableRepeatedNICDegradationRule` | RepeatedNICDegradation | `CONTACT_SUPPORT` | Non-fatal NIC counter degradation three or more times on the same NIC port within 1 hour |
 
+The XID rules that compare GPUs identify a GPU by its `GPU_UUID` entity. If syslog-health-monitor cannot find the UUID of the GPU, the XID health event has only a `PCI` entity. These rules do not count that health event.
+
 ## Rule Configuration
 
 ### Rule Structure
@@ -247,6 +256,15 @@ stage = [
 ```
 
 The full default ruleset, with all the definitions of the aggregation pipeline stages, is in the `values.yaml` file of the chart at `distros/kubernetes/nvsentinel/charts/health-events-analyzer/values.yaml`. When you write or review custom rules, refer to that file.
+
+A `stage` rule runs only on MongoDB. A portable rule runs on MongoDB and on PostgreSQL. Refer to [Health Events Analyzer Portable Rules](health-events-analyzer-portable-rules.md).
+
+The chart holds the default rules in both forms: `config` holds the `stage` rules and `portableConfig` holds the portable rules. Both forms give the same results. The Helm value `health-events-analyzer.ruleFormat` selects the rules that the analyzer runs:
+
+- `stage`, the default: the analyzer runs `config`.
+- `portable`: the analyzer runs `portableConfig`.
+
+With PostgreSQL as the datastore, the analyzer always runs `portableConfig`. If the rules that it loads on PostgreSQL include an enabled `stage` rule, the analyzer does not start, and the error names the rule. The metric `nvsentinel_feature_flag_enabled{service="health-events-analyzer", flag="portable_rules"}` is `1` when every loaded rule is a portable rule. If you change a default rule, change it in `config` and in `portableConfig`.
 
 ### Skip Rules That Cannot Match
 
@@ -275,7 +293,7 @@ The analyzer handles `when` as follows:
 
 ### MultipleRemediations Rule
 
-The `MultipleRemediations` rule matches when NVSentinel performed five or more remediations on the same node in the last 7 days. Unlike other rules, **it applies a node condition that NVSentinel does not automatically clear**, because the rule does not emit healthy derived events.
+The `MultipleRemediations` rule matches when NVSentinel performed five or more remediations on the same node in the last 7 days. It counts unhealthy events that Fault Remediation marked as remediated. Healthy events that end or narrow a quarantine carry the same mark, to close them for cold start, and are not counted. Unlike other rules, **it applies a node condition that NVSentinel does not automatically clear**, because the rule does not emit healthy derived events.
 
 After you correct the underlying hardware issue, remove the condition manually:
 

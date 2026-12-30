@@ -36,7 +36,7 @@ workflow="$dir/../.github/workflows/e2e-test.yml"
 # One "<job> <arch> <tags>" line for each job in the matrix. The same expressions as E2E_JOB_ID and
 # TEST_TAGS in the workflow.
 matrix=$(yq '.jobs["e2e-test"].strategy.matrix.include[] | [.arch, .datastore, .platform_connector // ""] | join(" ")' "$workflow" |
-    awk '{ print $1 "-" $2 ($3 == "deployment" ? "-deployment-pc" : ""), $1, $1 "_group" ($2 ~ /mongodb/ ? ",mongodb" : "") }')
+    awk '{ print $1 "-" $2 ($3 == "deployment" ? "-deployment-pc" : ""), $1, $1 "_group" ($2 ~ /mongodb/ ? ",mongodb" : "") ($2 == "postgresql" ? ",postgresql" : "") }')
 
 if ! awk -v job="$job" '$1 == job { found = 1 } END { exit !found }' <<< "$matrix"; then
     echo "Error: job $job is not in the matrix of $workflow" >&2

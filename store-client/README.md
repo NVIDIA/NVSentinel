@@ -424,7 +424,7 @@ Choose the right API for your use case:
 - Resume tokens
 
 ⚠️ **Limitations**:
-- Complex aggregation pipelines (`$group`, `$setWindowFields`, `$facet`) not supported via DatabaseClient
+- `DatabaseClient.Aggregate` returns an error: MongoDB aggregation pipelines run only on MongoDB. health-events-analyzer does not need them on PostgreSQL: its portable rules use the history queries of `HealthEventStore`
 - Change streams use polling (1-second latency) vs. MongoDB's real-time streams
 - Transactions not fully implemented yet
 
