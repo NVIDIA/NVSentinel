@@ -70,7 +70,7 @@ func canonicalPCIValue(value string) (string, bool) {
 	return fmt.Sprintf("%04x:%02x:%02x", domain, bus, device), true
 }
 
-// maxMetricEntityValue is the longest entity value that rule_matched_entity_total uses as a label.
+// maxMetricEntityValue is the longest entity value, in bytes, that rule_matched_entity_total uses as a label.
 const maxMetricEntityValue = 64
 
 // canonicalMetricEntityValue returns the label value of an entity. A PCI address is rewritten to
@@ -104,9 +104,9 @@ func ruleSelectsOnEntity(rule config.HealthEventsAnalyzerRule) bool {
 
 // metricSafeEntities returns copies of the triggering event's impacted
 // entities that are safe Prometheus labels. Only the entity types of the
-// configuration are kept, using the producer spelling. GPU UUID is never
-// kept. PCI is rewritten to domain:bus:device; other values are used as
-// received. Malformed PCI and overlong values are dropped.
+// configuration are kept, using the producer spelling. PCI is rewritten to
+// domain:bus:device; other values are used as received. Malformed PCI and
+// overlong values are dropped.
 func metricSafeEntities(cfg *config.TomlConfig, event *protos.HealthEvent) []*protos.Entity {
 	out := make([]*protos.Entity, 0, len(event.GetEntitiesImpacted()))
 
@@ -114,8 +114,7 @@ func metricSafeEntities(cfg *config.TomlConfig, event *protos.HealthEvent) []*pr
 		entityType := entity.GetEntityType()
 		entityValue := entity.GetEntityValue()
 
-		if entityType == "" || entityValue == "" || strings.EqualFold(entityType, "GPU_UUID") ||
-			!cfg.MetricEntityType(entityType) {
+		if entityType == "" || entityValue == "" || !cfg.MetricEntityType(entityType) {
 			continue
 		}
 

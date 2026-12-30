@@ -106,10 +106,6 @@ func (r *HealthEventsAnalyzerRule) compileWhen() error {
 // configuration lists none.
 var DefaultRuleMatchedEntityTypes = []string{"PCI", "GPU", "GPC", "TPC", "SM", "NVLINK", "NIC", "NICPort", "NVSwitch"}
 
-// unlabelledEntityType is never a label of rule_matched_entity_total: one series per GPU UUID raises the
-// cardinality without bound.
-const unlabelledEntityType = "GPU_UUID"
-
 type TomlConfig struct {
 	// Registers rule_matched_entity_total. Off by default because entity
 	// labels raise cardinality (GPU × GPC × TPC × SM per node).
@@ -148,9 +144,6 @@ func validateMetricEntityTypes(types []string) error {
 			return fmt.Errorf("ruleMatchedEntityTypes has an empty entity type")
 		case seen[key]:
 			return fmt.Errorf("ruleMatchedEntityTypes lists %q twice", t)
-		case strings.EqualFold(key, unlabelledEntityType):
-			return fmt.Errorf("ruleMatchedEntityTypes cannot list %s: it adds a series for each GPU",
-				unlabelledEntityType)
 		}
 
 		seen[key] = true

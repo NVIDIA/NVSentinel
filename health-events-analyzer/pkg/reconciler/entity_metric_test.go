@@ -59,15 +59,17 @@ func TestMetricSafeEntities_ConfiguredTypes_KeepOnlyThoseTypes(t *testing.T) {
 			{EntityType: "ACCEL", EntityValue: "3"},
 			{EntityType: "accel_link", EntityValue: strings.Repeat("x", maxMetricEntityValue+1)},
 			{EntityType: "Queue", EntityValue: "q7"},
+			{EntityType: "GPU_UUID", EntityValue: "GPU-abc"},
 		},
 	}
 
-	cfg := &config.TomlConfig{RuleMatchedEntityTypes: []string{"pci", "Accel", "ACCEL_LINK", "QUEUE"}}
+	cfg := &config.TomlConfig{RuleMatchedEntityTypes: []string{"pci", "Accel", "ACCEL_LINK", "QUEUE", "GPU_UUID"}}
 
 	assert.Equal(t, []*protos.Entity{
 		{EntityType: "PCI", EntityValue: "0000:19:00"},
 		{EntityType: "ACCEL", EntityValue: "3"},
 		{EntityType: "Queue", EntityValue: "q7"},
+		{EntityType: "GPU_UUID", EntityValue: "GPU-abc"},
 	}, metricSafeEntities(cfg, event), "listed types in any case; GPC is not listed; an overlong value is dropped")
 }
 

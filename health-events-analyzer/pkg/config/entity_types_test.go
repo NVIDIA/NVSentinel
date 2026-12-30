@@ -45,7 +45,6 @@ func TestLoadTomlConfig_RuleMatchedEntityTypes(t *testing.T) {
 		},
 		{name: "empty type", toml: "ruleMatchedEntityTypes = [\"PCI\", \" \"]\n", wantErr: "empty entity type"},
 		{name: "duplicate type", toml: "ruleMatchedEntityTypes = [\"GPU\", \"gpu\"]\n", wantErr: "twice"},
-		{name: "GPU UUID", toml: "ruleMatchedEntityTypes = [\"GPU_UUID\"]\n", wantErr: "cannot list GPU_UUID"},
 	}
 
 	for _, tc := range tests {

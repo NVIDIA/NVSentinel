@@ -165,7 +165,7 @@ health-events-analyzer:
   ruleMatchedEntityTypes: ["PCI", "GPU", "GPC", "TPC", "SM", "NVLINK", "NIC", "NICPort", "NVSwitch"]
 ```
 
-The counter exports a PCI address as domain:bus:device, and it drops a PCI value that is not an address. It exports a value of any other type as received, and it drops a value that is longer than 64 characters. It never exports a GPU UUID, and `ruleMatchedEntityTypes` cannot list `GPU_UUID`. A rule that selects on a GPU exports the PCI or GPU index instead. Node-scoped rules (for example, `MultipleRemediations`) do not emit this series. `RepeatedXIDErrorOnSameGPU` does.
+The counter exports a PCI address as domain:bus:device, and it drops a PCI value that is not an address. It exports a value of any other type as received, and it drops a value that is longer than 64 bytes. The default types do not include `GPU_UUID`, so a rule that selects on a GPU exports the PCI or GPU index. A type with one value for each device, such as `GPU_UUID`, adds a series for each device. Node-scoped rules (for example, `MultipleRemediations`) do not emit this series. `RepeatedXIDErrorOnSameGPU` does.
 
 ### Client Certificate Mount Path
 
