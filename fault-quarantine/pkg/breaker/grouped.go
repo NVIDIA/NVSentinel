@@ -82,14 +82,47 @@ type groupClient struct {
 	counts GroupCounts
 }
 
-func (c *groupClient) GetTotalNodes(context.Context) (int, error) {
-	total, _, err := c.counts(c.group)
-	return total, err
+// groupCountsKey is the context key of the counts that one check of a breaker uses.
+type groupCountsKey struct{}
+
+// groupCountsRead is one read of the counts of a breaker.
+type groupCountsRead struct {
+	total, cordoned int
+	err             error
 }
 
-func (c *groupClient) GetCordonedNodes(context.Context) (int, error) {
-	_, cordoned, err := c.counts(c.group)
-	return cordoned, err
+// withOneRead reads the counts of the breaker one time and returns a context that has
+// them. A check that uses this context computes the threshold and compares the quarantined
+// nodes with the same read, also when the nodes change during the check.
+func (c *groupClient) withOneRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, groupCountsKey{}, c.read())
+}
+
+func (c *groupClient) read() groupCountsRead {
+	total, cordoned, err := c.counts(c.group)
+
+	return groupCountsRead{total: total, cordoned: cordoned, err: err}
+}
+
+// readFor returns the counts that the context has. A context with no counts gets a new read.
+func (c *groupClient) readFor(ctx context.Context) groupCountsRead {
+	if read, ok := ctx.Value(groupCountsKey{}).(groupCountsRead); ok {
+		return read
+	}
+
+	return c.read()
+}
+
+func (c *groupClient) GetTotalNodes(ctx context.Context) (int, error) {
+	read := c.readFor(ctx)
+
+	return read.total, read.err
+}
+
+func (c *groupClient) GetCordonedNodes(ctx context.Context) (int, error) {
+	read := c.readFor(ctx)
+
+	return read.cordoned, read.err
 }
 
 // groupedBreaker (the grouped breaker) has one breaker for each node group, the fallback
@@ -105,6 +138,10 @@ type groupedBreaker struct {
 	breakers map[string]*slidingWindowBreaker
 	// nodeGroups has the names of the breakers that are node groups.
 	nodeGroups map[string]struct{}
+
+	// clients has the client of each breaker. IsTripped reads the counts of a breaker one
+	// time for each check with it.
+	clients map[string]*groupClient
 
 	lookup GroupLookup
 	client K8sClientOperations
@@ -151,6 +188,7 @@ func NewGroupedBreaker(
 	g := &groupedBreaker{
 		breakers:           make(map[string]*slidingWindowBreaker, len(specs)),
 		nodeGroups:         make(map[string]struct{}, len(groups)),
+		clients:            make(map[string]*groupClient, len(specs)),
 		lookup:             lookup,
 		client:             cluster.K8sClient,
 		store:              store,
@@ -164,7 +202,8 @@ func NewGroupedBreaker(
 		cfg.Group = spec.Name
 		cfg.ConfigMapName = cluster.ConfigMapName
 		cfg.ConfigMapNamespace = cluster.ConfigMapNamespace
-		cfg.K8sClient = &groupClient{K8sClientOperations: cluster.K8sClient, group: spec.Name, counts: counts}
+		client := &groupClient{K8sClientOperations: cluster.K8sClient, group: spec.Name, counts: counts}
+		cfg.K8sClient = client
 
 		b, err := newWindowBreaker(cfg)
 		if err != nil {
@@ -173,6 +212,7 @@ func NewGroupedBreaker(
 
 		g.order = append(g.order, spec.Name)
 		g.breakers[spec.Name] = b
+		g.clients[spec.Name] = client
 
 		if cfg.role == roleNodeGroup {
 			g.nodeGroups[spec.Name] = struct{}{}
@@ -351,7 +391,7 @@ func (g *groupedBreaker) IsTripped(ctx context.Context) (bool, error) {
 	}
 
 	for _, name := range g.order {
-		reached, bound, err := g.breakers[name].evaluate(ctx)
+		reached, bound, err := g.breakers[name].evaluate(g.clients[name].withOneRead(ctx))
 		if err != nil {
 			return false, fmt.Errorf("circuit breaker %q: %w", name, err)
 		}

@@ -38,6 +38,9 @@ type groupFixture struct {
 	totals   map[string]int
 	cordoned map[string]int
 	countErr error
+	// afterCount runs after each read of the counts of a group. A test uses it to change
+	// the counts between two reads.
+	afterCount func(group string)
 
 	cluster  Config
 	groups   []GroupSpec
@@ -79,9 +82,14 @@ func (f *groupFixture) lookup(node string) string {
 
 func (f *groupFixture) counts(group string) (int, int, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	total, cordoned, err, afterCount := f.totals[group], f.cordoned[group], f.countErr, f.afterCount
+	f.mu.Unlock()
 
-	return f.totals[group], f.cordoned[group], f.countErr
+	if afterCount != nil {
+		afterCount(group)
+	}
+
+	return total, cordoned, err
 }
 
 func (f *groupFixture) place(group string, nodes ...string) {
@@ -410,6 +418,46 @@ func TestIsTripped_GroupedBreakerCountError_ReturnsError(t *testing.T) {
 	require.Error(t, err)
 	require.False(t, tripped)
 	require.ErrorContains(t, err, `"lpu"`)
+}
+
+func TestIsTripped_GroupedBreakerCountsChangeDuringACheck_UsesOneReadOfTheCounts(t *testing.T) {
+	f := newGroupFixture(t)
+	f.groups[0].Config.TripMaxCordonedPercentage = 50
+	f.setCounts("lpu", 4, 0)
+
+	// The group grows after the first read of its counts. Each of the two states is below
+	// 50 percent: 0 of 4, and 3 of 40.
+	var grow sync.Once
+
+	f.afterCount = func(group string) {
+		if group == "lpu" {
+			grow.Do(func() { f.setCounts("lpu", 40, 3) })
+		}
+	}
+
+	b := f.build(t)
+
+	requireTripped(t, b, false, "the threshold of 4 nodes is not compared with the count of 40 nodes")
+	requireTripped(t, b, false, "3 of 40 nodes is below the bound")
+
+	f.setCounts("lpu", 40, 20)
+	requireTripped(t, b, true, "20 of 40 nodes reaches the bound")
+	require.Equal(t, "lpu/maxCordonedPercentage", f.trippedBy(t))
+}
+
+func TestGroupClient_ContextWithNoCounts_ReadsTheCounts(t *testing.T) {
+	f := newGroupFixture(t)
+	f.setCounts("lpu", 20, 5)
+
+	client := &groupClient{group: "lpu", counts: f.counts}
+
+	total, err := client.GetTotalNodes(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 20, total)
+
+	cordoned, err := client.GetCordonedNodes(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 5, cordoned)
 }
 
 func TestIsTripped_GroupedBreakerTripWriteFails_StaysTrippedAndWritesAgain(t *testing.T) {
