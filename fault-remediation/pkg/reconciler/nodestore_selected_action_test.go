@@ -273,3 +273,55 @@ func TestQualifies_AnotherFault_IsACandidateBeforeTheRuleSets(t *testing.T) {
 		}
 	}
 }
+
+// TestQualifies_BrokenRule_WaitsOnlyForAFaultThatCanBeDrained checks that an evaluation error keeps the record Pending
+// only while the fault can still become a candidate. A fault with a failed or stopped drain never does, and step 5 does
+// not report its error, so nothing would bring the node back.
+func TestQualifies_BrokenRule_WaitsOnlyForAFaultThatCanBeDrained(t *testing.T) {
+	fault := unitReboot(20, "48")
+	withState := func(state datastore.RecordState) *datastore.DrainStatus {
+		drain := unitDrained(nil, fault)
+		drain.Drains[0].State = state
+
+		return drain
+	}
+
+	tests := []struct {
+		name  string
+		drain *datastore.DrainStatus
+		want  bool
+	}{
+		{name: "drained", drain: unitDrained(nil, fault), want: true},
+		{name: "skipped", drain: &datastore.DrainStatus{Session: unitSession,
+			Skipped: []datastore.OrderKey{fault.Order}}, want: true},
+		{name: "not decided", drain: &datastore.DrainStatus{Session: unitSession}, want: true},
+		{name: "drain runs", drain: withState(datastore.RecordStateRunning), want: true},
+		{name: "drain failed", drain: withState(datastore.RecordStateFailed)},
+		{name: "drain stopped", drain: &datastore.DrainStatus{Session: unitSession,
+			Stopped: []datastore.OrderKey{fault.Order}}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := unitReconciler(unitRepairActions(), 0, &MockNodeAnnotationManager{})
+
+			evaluator, err := ruleset.Compile([]config.RemediationRuleSet{
+				actionRuleSet("partner-repair", ruleset.KindNode, unitBrokenRule, "EXTERNAL_REPAIR"),
+			})
+			require.NoError(t, err)
+
+			r.Config.RuleSets = evaluator
+
+			v := unitView([]datastore.NodeFault{fault}, tt.drain, datastore.RemediationRecord{
+				Action: "EXTERNAL_REPAIR", RuleSet: "partner-repair", Fault: 10, Started: fault.Order,
+				State: datastore.RecordStatePending,
+			})
+			next := copySection(v.Remediation)
+			p := &nodePass{name: "unit-node", v: v, node: unitNode(), held: unitHeld(fault)}
+
+			_, gc, wait := r.qualifyingFault(p, &next.Remediations[0], next)
+			assert.Nil(t, gc, "a fault with an evaluation error does not take the place of the record")
+			assert.Equal(t, tt.want, wait)
+		})
+	}
+}

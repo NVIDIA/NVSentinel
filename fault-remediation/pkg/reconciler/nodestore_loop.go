@@ -472,9 +472,9 @@ func (r *FaultRemediationReconciler) advancePending(ctx context.Context, p *node
 // Another fault qualifies only when no stop rule set matches it (see ruleSetMatch), and its action is the action that a
 // rule set selects for it, if any. Step 5 decides the rule sets after step 4, so such a fault has no decision yet. A
 // fault that a rule set stops does not qualify, and step 5 then records its stop. An evaluation error also keeps the
-// fault out, and wait is true while no other fault qualifies. Step 5
-// reports the error, so the node backs off. The own fault keeps the decision of the pass that added the record, as in
-// database mode.
+// fault out, and wait is true while no other fault qualifies, unless the drain of the fault failed or stopped. Step 5
+// reports the error of a drained fault, so the node backs off. The own fault keeps the decision of the pass that added
+// the record, as in database mode.
 func (r *FaultRemediationReconciler) qualifyingFault(p *nodePass, rec *datastore.RemediationRecord,
 	next *datastore.RemediationStatus) (q datastore.NodeFault, gc *common.EquivalenceGroupConfig, wait bool) {
 	for _, f := range p.v.Faults {
@@ -498,7 +498,8 @@ func (r *FaultRemediationReconciler) qualifyingFault(p *nodePass, rec *datastore
 }
 
 // qualifies returns the group config of the open fault f when f qualifies for the Pending record rec, or nil. later is
-// true when f can qualify later: node-drainer has not decided it, or the evaluation of the rule sets failed for it.
+// true when f can qualify later: node-drainer has not decided it, or the evaluation of the rule sets failed for it and
+// its drain did not fail or stop.
 //
 // The own fault keeps the decision of the pass that added the record. Another fault must be a candidate of step 5, so a
 // rule set gives no action to a fault with the action NONE, and an evaluation error of a stopped fault does not keep
@@ -514,8 +515,15 @@ func (r *FaultRemediationReconciler) qualifies(p *nodePass, rec *datastore.Remed
 		}
 
 		sel, failed := r.ruleSetMatch(p.node, f)
-		if sel.stop || failed {
-			return nil, failed
+		if failed {
+			// Step 5 reports the error only for a drained fault. A failed or stopped drain never makes f a candidate.
+			_, drained := drainOf(p.v, f.Order, r.dryRun)
+
+			return nil, drained || drainPending(p.v, f.Order, r.dryRun)
+		}
+
+		if sel.stop {
+			return nil, false
 		}
 
 		if sel.action != "" {
