@@ -104,6 +104,24 @@ If a character-device node is missing for 3 consecutive polls, the check emits a
 
 The per-port `issm` expectation is opt-in through [`charDeviceCheck.issm`](#chardevicecheckissm), and it is **off by default**. The reason is that the creation of `issm` nodes is architecture- and provider-dependent. Some platforms, for example GB300, legitimately create none. `umad` and `uverbs` are always required.
 
+#### InfiniBandPartitionCheck
+
+**Not enabled by default.** Add it to `enabledChecks` to use it.
+
+Reports an InfiniBand port that the subnet manager left out of a partition its peer ports are in. Such a port stays ACTIVE/LinkUp at full rate, so every other check passes, but it cannot exchange traffic with that partition's members. Once traffic flows, the counters show only `local_ack_timeout_err` and retries, on the healthy rails as well, because packets with a P_Key mismatch are dropped at the receiver without a counter on the sender's side.
+
+The check reads `/sys/class/infiniband/<dev>/ports/<port>/pkeys/*`, which needs no MAD access. Every minute, it reads the P_Key table of each ACTIVE InfiniBand port of a compute NIC (or of a NIC pinned by [`nicInclusionRegexOverride`](#nicinclusionregexoverride)). It then groups the ports into peers by role, `rate` and `sm_lid`, so that a port at another speed or behind another subnet manager, whose table legitimately differs, is not compared with the rails. Role keeps a pinned NIC that the GPU metadata places in another role out of the rails' group. In a group of at least 3 ports, a partition that more than half the ports hold as full members is expected on every port of the group. The check reports a port that does not hold it as a full member, whether the partition is absent from its table or held only as a limited member. Example message:
+
+```text
+Device mlx5_5 port 1: not a full member of InfiniBand partition 0x1100 (absent from its P_Key table; full member on 7 of the 8 ports in its peer group). Partition membership is set by the subnet manager.
+```
+
+- The event is non-fatal and recommends no action (`RecommendedAction_NONE`). The node cannot know the intended partition layout, per-port partitioning can be intentional, and the fix belongs on the subnet manager, not the node.
+- The check reports a finding once the same finding has been read twice in a row. It emits a healthy event only when the port is a full member of every partition it was reported for. A reported partition stays reported when it stops being a majority partition, for example because one of its holders left it.
+- If a port stops being compared (it is no longer ACTIVE, or its peer group falls below 3 ports), the check holds its finding until the port can be compared again.
+- If any port or table cannot be read, the check skips that read rather than compare a smaller group.
+- State is kept in memory only. After a pod restart, the check reports a finding that still holds again.
+
 #### EthernetStateCheck
 
 Same as `InfiniBandStateCheck` but for Ethernet/RoCE devices (reads `link_layer = Ethernet`). Monitors `operstate` in addition to `state` and `phys_state`.
