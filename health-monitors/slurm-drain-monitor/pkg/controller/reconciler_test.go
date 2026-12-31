@@ -105,7 +105,7 @@ func setupTest(t *testing.T, patterns []config.Pattern, pub *mockDrainPublisher)
 	pr, err := parser.New("; ", patterns)
 	require.NoError(t, err)
 
-	reconciler := controller.NewDrainReconciler(k8sClient, pr, pub)
+	reconciler := controller.NewDrainReconciler(k8sClient, k8sClient, pr, pub)
 
 	return &testSetup{
 		ctx:        ctx,
