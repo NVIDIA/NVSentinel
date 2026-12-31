@@ -106,7 +106,7 @@ func (s *HTTPSink) Publish(ctx context.Context, event *transformer.CloudEvent) e
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
+		return statusError(resp)
 	}
 
 	slog.DebugContext(ctx, "Event published successfully", "status", resp.StatusCode)
@@ -117,4 +117,25 @@ func (s *HTTPSink) Publish(ctx context.Context, event *transformer.CloudEvent) e
 func (s *HTTPSink) Close(ctx context.Context) error {
 	s.client.CloseIdleConnections()
 	return nil
+}
+
+// StatusError reports a response outside the 2xx range to the POST that carried the event.
+type StatusError struct {
+	Code int
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("unexpected status code: %d", e.Code)
+}
+
+// statusError returns a StatusError only if resp answers the POST that carried the event. After a
+// 301, 302 or 303 redirect the client sends a GET without the event. The status of that response
+// says nothing about the event, so it stays a plain error, which the exporter handles like every
+// other failed publish.
+func statusError(resp *http.Response) error {
+	if resp.Request != nil && resp.Request.Method == http.MethodPost {
+		return &StatusError{Code: resp.StatusCode}
+	}
+
+	return fmt.Errorf("unexpected status code: %d in a response that does not answer the POST", resp.StatusCode)
 }
