@@ -16,6 +16,7 @@ package evaluator
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -24,6 +25,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/timestamppb"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -874,6 +876,59 @@ func TestEvaluateEventWithDatabase_AlreadyQuarantined_StaleDrainDoesNotCoverRunn
 	require.Equal(t, ActionWait, result.Action)
 	require.Equal(t, 1, client.existsCalls, "the running CR makes the event wait")
 	require.Equal(t, model.DrainMethodCustom, result.DrainDecision.GetMethod())
+}
+
+// TestEvaluateEventWithDatabase_CustomDrain_ReportOfListedFault covers an event that the quarantine annotation does not
+// list by its ID. A stop rule stopped the first report, and its label is gone, so no drain covers the event.
+func TestEvaluateEventWithDatabase_CustomDrain_ReportOfListedFault(t *testing.T) {
+	const nodeName = "repeat-node"
+
+	listedAt := time.Date(2027, time.January, 1, 8, 0, 0, 0, time.UTC)
+	listed := &protos.HealthEvent{Id: otherEventID, NodeName: nodeName, GeneratedTimestamp: timestamppb.New(listedAt)}
+
+	tests := []struct {
+		name       string
+		quarantine any
+		reportedAt time.Time
+		wantAction DrainAction
+	}{
+		{
+			name:       "repeat report starts its own drain",
+			quarantine: []*protos.HealthEvent{listed},
+			reportedAt: listedAt.Add(time.Minute),
+			wantAction: ActionCreateCR,
+		},
+		{
+			name:       "report of an earlier quarantine is cancelled",
+			quarantine: []*protos.HealthEvent{listed},
+			reportedAt: listedAt.Add(-time.Minute),
+			wantAction: ActionCancel,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw, err := json.Marshal(tt.quarantine)
+			require.NoError(t, err)
+
+			node := labelledNode(nodeName, nil)
+			node.Annotations = map[string]string{common.QuarantineHealthEventAnnotationKey: string(raw)}
+			evaluator, _ := newDecisionEvaluator(t, true, "", nil, map[string]*v1.Node{nodeName: node})
+
+			event := alreadyQuarantinedEvent(nodeName)
+			event.HealthEvent.GeneratedTimestamp = timestamppb.New(tt.reportedAt)
+			store := &completedDrainStore{HealthEventStore: &sessionStore{}, event: datastore.HealthEventWithStatus{
+				HealthEvent: listed,
+				HealthEventStatus: datastore.HealthEventStatus{
+					UserPodsEvictionStatus: datastore.OperationStatus{Status: datastore.Stopped},
+				},
+			}}
+
+			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), event, nil, store, (&decisionRecorder{}).record)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantAction, result.Action)
+		})
+	}
 }
 
 // TestEvaluateEventWithDatabase_AlreadyDrained_RecordsScopeOnly

@@ -1308,7 +1308,8 @@ func (e *NodeDrainEvaluator) evaluateCustomDrain(ctx context.Context, healthEven
 	}
 
 	if !crExists {
-		return e.evaluateOtherCustomDrains(ctx, nodeName, crName, partialDrainEntity, drainInProgress, completedCRs)
+		return e.evaluateOtherCustomDrains(ctx, healthEvent.HealthEvent, crName, partialDrainEntity, drainInProgress,
+			completedCRs)
 	}
 
 	span := tracing.SpanFromContext(ctx)
@@ -1345,8 +1346,10 @@ func (e *NodeDrainEvaluator) evaluateCustomDrain(ctx context.Context, healthEven
 
 // An event without its own CR waits for a running drain. Only a completed CR of the live quarantine
 // can cover it, and only an event still in that quarantine can start a drain.
-func (e *NodeDrainEvaluator) evaluateOtherCustomDrains(ctx context.Context, nodeName, crName string,
+func (e *NodeDrainEvaluator) evaluateOtherCustomDrains(ctx context.Context, event *protos.HealthEvent, crName string,
 	partialDrainEntity *protos.Entity, drainInProgress bool, completedCRs []string) (*DrainActionResult, error) {
+	nodeName := event.NodeName
+
 	if drainInProgress {
 		slog.InfoContext(ctx, "Another drain CR is in progress for this node, waiting",
 			"node", nodeName)
@@ -1369,13 +1372,11 @@ func (e *NodeDrainEvaluator) evaluateOtherCustomDrains(ctx context.Context, node
 		}, nil
 	}
 
-	// A repeat report can share the first report's completed drain without its own annotation entry.
 	var active, covered bool
 
-	for _, event := range events {
-		name := customdrain.GenerateCRName(nodeName, event.GetId())
-		active = active || name == crName
-		covered = covered || slices.Contains(completedCRs, name)
+	for _, listed := range events {
+		active = active || listed.GetId() == event.GetId() || repeatsListedFault(event, listed)
+		covered = covered || slices.Contains(completedCRs, customdrain.GenerateCRName(nodeName, listed.GetId()))
 	}
 
 	if !covered {
@@ -1395,6 +1396,22 @@ func (e *NodeDrainEvaluator) evaluateOtherCustomDrains(ctx context.Context, node
 		DrainSucceededFrom: customDrainCompletedFrom,
 		drainedByOtherCR:   true,
 	}, nil
+}
+
+// repeatsListedFault reports whether the event reports the fault of a listed event again. fault-quarantine lists only
+// the first report of a fault. A report that is older than the listed one is from an earlier quarantine.
+// fault-remediation applies the same rule before it acts on the event (activeQuarantineContainsEvent).
+func repeatsListedFault(event, listed *protos.HealthEvent) bool {
+	if event.GetGeneratedTimestamp().AsTime().Before(listed.GetGeneratedTimestamp().AsTime()) {
+		return false
+	}
+
+	fault := annotation.NewHealthEventsAnnotationMap()
+	fault.AddOrUpdateEvent(listed)
+
+	_, repeats := fault.GetEvent(event)
+
+	return repeats
 }
 
 // The informer can still show the previous quarantine when the datastore delivers a new fault.

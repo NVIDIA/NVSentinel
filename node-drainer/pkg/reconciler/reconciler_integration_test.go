@@ -29,6 +29,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -3867,6 +3868,8 @@ func TestReconciler_CustomDrain_CROfAnotherEvent(t *testing.T) {
 		// others are the CRs of other events of the node when the event is processed.
 		others          []otherCR
 		nodeQuarantined model.Status
+		// repeat makes the quarantine annotation list an earlier report of the fault, not the event.
+		repeat bool
 		// wantErr is empty when the pass marks the event AlreadyDrained.
 		wantErr   string
 		wantOwnCR bool
@@ -3904,6 +3907,13 @@ func TestReconciler_CustomDrain_CROfAnotherEvent(t *testing.T) {
 			wantErr:         "waiting for custom drain CR to complete",
 			wantOwnCR:       true,
 		},
+		{
+			name:            "repeat report creates its CR when no CR covers the listed report",
+			nodeQuarantined: model.AlreadyQuarantined,
+			repeat:          true,
+			wantErr:         "waiting for custom drain CR to complete",
+			wantOwnCR:       true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -3911,7 +3921,17 @@ func TestReconciler_CustomDrain_CROfAnotherEvent(t *testing.T) {
 			nodeName := testutils.GenerateTestNodeName("other-cr")
 			otherEventID := func(i int) string { return fmt.Sprintf("%s-other-%d", nodeName, i) }
 
-			quarantine := []*protos.HealthEvent{{Id: nodeName + "-event", NodeName: nodeName}}
+			event := createHealthEvent(healthEventOptions{nodeName: nodeName, nodeQuarantined: tt.nodeQuarantined})
+			reported := event["healthevent"].(*protos.HealthEvent)
+			reported.GeneratedTimestamp = timestamppb.Now()
+
+			listed := proto.Clone(reported).(*protos.HealthEvent)
+			if tt.repeat {
+				listed.Id = nodeName + "-first"
+				listed.GeneratedTimestamp = timestamppb.New(reported.GeneratedTimestamp.AsTime().Add(-time.Minute))
+			}
+
+			quarantine := []*protos.HealthEvent{listed}
 
 			for i, other := range tt.others {
 				if other.inQuarantine {
@@ -3945,7 +3965,6 @@ func TestReconciler_CustomDrain_CROfAnotherEvent(t *testing.T) {
 				}
 			}
 
-			event := createHealthEvent(healthEventOptions{nodeName: nodeName, nodeQuarantined: tt.nodeQuarantined})
 			setup.mockDB.storeEvent(nodeName, event)
 
 			// The datastore has no record of the other events, so only a CR can cover the event.
