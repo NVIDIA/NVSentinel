@@ -54,8 +54,22 @@ func NewNodeInformer(k8sClient kubernetes.Interface) (*NodeInformer, error) {
 			node := obj.(*v1.Node)
 			ni.handleNodeAdd(node)
 		},
+		UpdateFunc: func(oldObj, newObj any) {
+			oldNode, oldOK := oldObj.(*v1.Node)
+			newNode, newOK := newObj.(*v1.Node)
+
+			if oldOK && newOK {
+				ni.handleNodeUpdate(oldNode, newNode)
+			}
+		},
 		DeleteFunc: func(obj any) {
-			node := obj.(*v1.Node)
+			node, ok := nodeFromDeleteEvent(obj)
+			if !ok {
+				slog.Error("AWS node informer: unexpected delete object", "type", fmt.Sprintf("%T", obj))
+
+				return
+			}
+
 			ni.handleNodeDelete(node)
 		},
 	})
@@ -119,33 +133,72 @@ func (ni *NodeInformer) GetNodeName(instanceID string) (string, bool) {
 }
 
 func (ni *NodeInformer) handleNodeAdd(node *v1.Node) {
-	instanceID := extractInstanceID(node)
-	if instanceID == "" {
+	ni.remapNode(nil, node)
+}
+
+func (ni *NodeInformer) handleNodeUpdate(oldNode, newNode *v1.Node) {
+	replaced := oldNode.UID != newNode.UID
+	if !replaced && oldNode.Spec.ProviderID == newNode.Spec.ProviderID {
 		return
 	}
 
-	ni.mu.Lock()
-	ni.nodeNameToInstanceIDMap[instanceID] = node.Name
-	ni.mu.Unlock()
-
-	slog.Info("Node added to AWS instance map",
-		"node", node.Name,
-		"instanceID", instanceID)
+	ni.remapNode(oldNode, newNode)
 }
 
 func (ni *NodeInformer) handleNodeDelete(node *v1.Node) {
-	instanceID := extractInstanceID(node)
-	if instanceID == "" {
-		return
+	ni.remapNode(node, nil)
+}
+
+// remapNode drops the mapping of oldNode and maps newNode under one lock, so a reader never
+// sees the instance missing in between. Either node may be nil.
+func (ni *NodeInformer) remapNode(oldNode, newNode *v1.Node) {
+	var oldInstanceID, newInstanceID string
+
+	if oldNode != nil {
+		oldInstanceID = extractInstanceID(oldNode)
+	}
+
+	if newNode != nil {
+		newInstanceID = extractInstanceID(newNode)
 	}
 
 	ni.mu.Lock()
-	delete(ni.nodeNameToInstanceIDMap, instanceID)
+
+	// A late delete of an old node must not drop an instance that a newer node now owns.
+	mappedNode, ok := ni.nodeNameToInstanceIDMap[oldInstanceID]
+	removed := oldInstanceID != "" && ok && mappedNode == oldNode.Name
+
+	if removed {
+		delete(ni.nodeNameToInstanceIDMap, oldInstanceID)
+	}
+
+	if newInstanceID != "" {
+		ni.nodeNameToInstanceIDMap[newInstanceID] = newNode.Name
+	}
+
 	ni.mu.Unlock()
 
-	slog.Info("Node removed from AWS instance map",
-		"node", node.Name,
-		"instanceID", instanceID)
+	if removed {
+		slog.Info("Node removed from AWS instance map",
+			"node", oldNode.Name,
+			"instanceID", oldInstanceID)
+	}
+
+	if newInstanceID != "" {
+		slog.Info("Node added to AWS instance map",
+			"node", newNode.Name,
+			"instanceID", newInstanceID)
+	}
+}
+
+func nodeFromDeleteEvent(obj any) (*v1.Node, bool) {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
+
+	node, ok := obj.(*v1.Node)
+
+	return node, ok && node != nil
 }
 
 func extractInstanceID(node *v1.Node) string {
