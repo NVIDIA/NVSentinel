@@ -132,12 +132,12 @@ func (a *AdaptedMongoStore) Ping(ctx context.Context) error {
 	return a.databaseClient.Ping(ctx)
 }
 
-// Close stops the health events cleaner, then closes the connection. The connection is closed
-// even when the cleaner does not stop in time.
+// Close stops the health events cleaner, then closes the connections of both clients. The
+// connections are closed even when the cleaner does not stop in time.
 func (a *AdaptedMongoStore) Close(ctx context.Context) error {
 	stopErr := a.eventsCleaner.stop(ctx)
 
-	return errors.Join(stopErr, a.databaseClient.Close(ctx))
+	return errors.Join(stopErr, a.databaseClient.Close(ctx), a.collectionClient.Close(ctx))
 }
 
 // Provider returns the datastore provider type

@@ -16,6 +16,7 @@ package mongodb
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -93,4 +94,30 @@ func TestAdaptedChangeStreamWatcher_MarkProcessedDelegatesToken(t *testing.T) {
 	require.NoError(t, adapted.MarkProcessed(context.Background(), token))
 	require.Len(t, watcher.marked, 1)
 	assert.Equal(t, token, watcher.marked[0])
+}
+
+type closeRecorder struct {
+	client.CollectionClient
+
+	err    error
+	closed int
+}
+
+func (c *closeRecorder) Close(context.Context) error {
+	c.closed++
+
+	return c.err
+}
+
+func TestAdaptedMongoStore_Close_ClosesBothClients(t *testing.T) {
+	errDatabase, errCollection := errors.New("database client"), errors.New("collection client")
+	database, collection := &closeRecorder{err: errDatabase}, &closeRecorder{err: errCollection}
+	store := &AdaptedMongoStore{databaseClient: database, collectionClient: collection}
+
+	err := store.Close(t.Context())
+
+	require.ErrorIs(t, err, errDatabase)
+	require.ErrorIs(t, err, errCollection)
+	assert.Equal(t, 1, database.closed)
+	assert.Equal(t, 1, collection.closed)
 }
