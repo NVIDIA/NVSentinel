@@ -80,6 +80,8 @@ NVSwitch errors related to the high-speed NVLink interconnect fabric:
 - NVLink connection failures
 - Fabric-level issues that affect multi-GPU communication
 
+For an error on an NVLink, the monitor reads the GPU behind the link from the metadata file. If the file does not list the link, the health event has the NVSwitch and the NVLink, but no GPU. The file lists only the links that were up when Metadata Collector ran, so this can occur for a failed link.
+
 ### GPU Fallen Off Bus
 
 The system cannot access a GPU. This critical failure requires immediate attention.

@@ -58,28 +58,9 @@ func (sxidHandler *SXIDHandler) ProcessLine(message string) (*pb.HealthEvents, e
 	}
 
 	// A switch-scope SXid is about the NVSwitch itself, so there is no link,
-	// GPU or GPU UUID to attach — and no topology lookup to fail or require.
+	// GPU or GPU UUID to attach, and no topology lookup.
 	if sxidErrorEvent.Link >= 0 {
-		gpuID, gpuInfo, err := sxidHandler.getGPUID(sxidErrorEvent.PCI, sxidErrorEvent.Link)
-		if err != nil {
-			slog.Error("Error finding GPU ID",
-				"pci", sxidErrorEvent.PCI,
-				"link", sxidErrorEvent.Link,
-				"error", err.Error())
-
-			return nil, fmt.Errorf(
-				"error in finding GPU ID with PCI %s and NVLink %d: %w",
-				sxidErrorEvent.PCI,
-				sxidErrorEvent.Link,
-				err,
-			)
-		}
-
-		entities = append(entities,
-			&pb.Entity{EntityType: "NVLINK", EntityValue: strconv.Itoa(sxidErrorEvent.Link)},
-			&pb.Entity{EntityType: "GPU", EntityValue: strconv.Itoa(gpuID)},
-			&pb.Entity{EntityType: "GPU_UUID", EntityValue: gpuInfo.UUID},
-		)
+		entities = append(entities, sxidHandler.linkEntities(sxidErrorEvent.PCI, sxidErrorEvent.Link)...)
 	}
 
 	sxidCounterMetric.WithLabelValues(
@@ -162,14 +143,24 @@ func (sxidHandler *SXIDHandler) extractInfoFromNVSwitchErrorMsg(line string) (*s
 	}, nil
 }
 
-func (sxidHandler *SXIDHandler) getGPUID(
-	pciAddress string,
-	nvlink int,
-) (int, *model.GPUInfo, error) {
+// linkEntities returns the NVLink and the GPU behind it. The metadata file lists only the links that were up when the
+// metadata collector ran, so the GPU of a failed link can be unknown. The error is then reported without the GPU,
+// because the caller skips a journal line for good when the handler returns an error.
+func (sxidHandler *SXIDHandler) linkEntities(pciAddress string, nvlink int) []*pb.Entity {
+	entities := []*pb.Entity{{EntityType: "NVLINK", EntityValue: strconv.Itoa(nvlink)}}
+
 	gpuInfo, _, err := sxidHandler.metadataReader.GetGPUByNVSwitchLink(pciAddress, nvlink)
 	if err != nil {
-		return -1, nil, fmt.Errorf("failed to lookup GPU from metadata: %w", err)
+		slog.Warn("GPU of the NVLink is unknown, reporting the SXID without it",
+			"pci", pciAddress,
+			"link", nvlink,
+			"error", err)
+
+		return entities
 	}
 
-	return gpuInfo.GPUID, gpuInfo, nil
+	return append(entities,
+		&pb.Entity{EntityType: "GPU", EntityValue: strconv.Itoa(gpuInfo.GPUID)},
+		&pb.Entity{EntityType: "GPU_UUID", EntityValue: gpuInfo.UUID},
+	)
 }
