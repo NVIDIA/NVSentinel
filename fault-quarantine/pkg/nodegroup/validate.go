@@ -149,14 +149,31 @@ type renamedKeyError struct {
 func (e renamedKeyError) Error() string {
 	lines := strings.Split(e.err.Error(), "\n")
 	for i, line := range lines {
+		// Only a line of the shared validation starts with its key. The other lines are
+		// the source of an expression of the operator, and they stay as they are.
 		if rest, ok := strings.CutPrefix(line, sharedKeyPrefix); ok {
-			line = nodeGroupsKey + "[" + rest
+			lines[i] = nodeGroupsKey + "[" + renameDuplicateEntry(rest)
 		}
-
-		lines[i] = strings.Replace(line, sharedDuplicateText+sharedKeyPrefix, sharedDuplicateText+nodeGroupsKey+"[", 1)
 	}
 
 	return strings.Join(lines, "\n")
+}
+
+// renameDuplicateEntry shows the entry at the end of a duplicate name error with the
+// nodeGroups key. The shared validation ends that error with the key and the index of the
+// first entry that has the name. A line that does not end in that form stays as it is.
+func renameDuplicateEntry(line string) string {
+	at := strings.LastIndex(line, sharedDuplicateText+sharedKeyPrefix)
+	if at < 0 {
+		return line
+	}
+
+	index, isEntry := strings.CutSuffix(line[at+len(sharedDuplicateText+sharedKeyPrefix):], "]")
+	if !isEntry || index == "" || strings.Trim(index, "0123456789") != "" {
+		return line
+	}
+
+	return line[:at] + sharedDuplicateText + nodeGroupsKey + "[" + index + "]"
 }
 
 func (e renamedKeyError) Unwrap() error { return e.err }

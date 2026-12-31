@@ -240,6 +240,37 @@ func TestValidate_ExpressionWithTheTextOfTheSharedKey_KeepsTheExpression(t *test
 
 	require.ErrorContains(t, err, `nodeGroups[0] "lpu"`)
 	require.ErrorContains(t, err, `| ruleSets[0] == "x"`)
+
+	// The text of the duplicate name error in an expression stays also.
+	err = Validate([]config.NodeGroup{group("lpu", withRule(`ruleSets[0] == "same name as ruleSets[0]"`))})
+
+	require.ErrorContains(t, err, `nodeGroups[0] "lpu"`)
+	require.ErrorContains(t, err, `| ruleSets[0] == "same name as ruleSets[0]"`)
+}
+
+// Only the entry at the end of a duplicate name error has the nodeGroups key.
+func TestRenameDuplicateEntry_LineOfTheSharedValidation_RenamesOnlyTheEntryAtTheEnd(t *testing.T) {
+	tests := []struct {
+		name string
+		line string
+		want string
+	}{
+		{"the entry at the end", `1] "lpu": duplicate name: same name as ruleSets[0]`, `1] "lpu": duplicate name: same name as nodeGroups[0]`},
+		{"an index of two digits", `12] "lpu": same name as ruleSets[10]`, `12] "lpu": same name as nodeGroups[10]`},
+		{"only the last entry", `1] "same name as ruleSets[0]": same name as ruleSets[0]`, `1] "same name as ruleSets[0]": same name as nodeGroups[0]`},
+		{"no entry", `0] "lpu": name is required`, `0] "lpu": name is required`},
+		{"a short line with no entry", `0]`, `0]`},
+		{"text after the entry", `0] "lpu": same name as ruleSets[0]'`, `0] "lpu": same name as ruleSets[0]'`},
+		{"an index that is not a number", `0] "lpu": same name as ruleSets[x]`, `0] "lpu": same name as ruleSets[x]`},
+		{"no index", `0] "lpu": same name as ruleSets[]`, `0] "lpu": same name as ruleSets[]`},
+		{"no end of the index", `0] "lpu": same name as ruleSets[0`, `0] "lpu": same name as ruleSets[0`},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, renameDuplicateEntry(tc.line))
+		})
+	}
 }
 
 // Each problem of a rule has one report.
