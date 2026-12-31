@@ -236,12 +236,14 @@ class TestWatcherStartup:
     def test_disabled_health_watches_report_no_watch_and_a_disabled_check(
         self, watchers: list[dcgm.DCGMWatcher], monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        watcher = _watcher(watchers, health_watches_enabled=False)
+        watcher = _watcher(watchers, health_watches_enabled=False, imex_monitoring_enabled=True)
 
         dcgm_group = _initialize_monitoring(watcher, monkeypatch, [0])
 
         assert _sample("gpu_health_monitor_check_enabled", {"check": HEALTH_WATCH, "reason": "disabled"}) == 0
         assert _sample("gpu_health_monitor_dcgm_watch_enabled", {"watch": "DCGM_HEALTH_WATCH_PCIE"}) == 0
+        # Disabled health watches take precedence over the IMEX setting.
+        assert _sample("gpu_health_monitor_dcgm_watch_enabled", {"watch": "DCGM_HEALTH_WATCH_IMEX"}) == 0
         dcgm_group.health.Set.assert_not_called()
 
     def test_initialize_reports_discovered_gpus_and_sets_the_reported_mask(

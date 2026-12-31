@@ -80,17 +80,20 @@ check_last_completed = Gauge(
 )
 check_last_success = Gauge(
     "gpu_health_monitor_check_last_success_timestamp_seconds",
-    "Unix timestamp of the last attempt of an enabled check that evaluated usable data for every GPU, 0 until then",
+    "Unix timestamp of the last successful attempt of an enabled check, 0 until then; DcgmHealthWatch succeeds on "
+    "a complete DCGM health check response, which does not confirm samples for every watch and GPU, and the field "
+    "checks succeed on usable data for every GPU",
     labelnames=["check"],
 )
 check_failures = Counter(
     "gpu_health_monitor_check_failures",
-    "Number of attempts of an enabled check that did not evaluate usable data for every GPU",
+    "Number of attempts of an enabled check that did not succeed",
     labelnames=["check", "reason"],
 )
 dcgm_watch_enabled = Gauge(
     "gpu_health_monitor_dcgm_watch_enabled",
-    "Whether a DCGM health watch is in the mask that the monitor sets (1) or not (0)",
+    "Whether a DCGM health watch is in the mask that the monitor requests (1) or not (0); 0 for every watch "
+    "when HealthWatchesEnabled is false; not a confirmation from DCGM",
     labelnames=["watch"],
 )
 gpus_discovered = Gauge(

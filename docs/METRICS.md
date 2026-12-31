@@ -502,15 +502,15 @@ The `number_of_fields` and `number_of_health_watches` gauges describe the bindin
 
 #### Check Coverage Metrics
 
-The liveness probe tracks the polling loop, and the loop is live when DCGM cannot be reached. A healthy node also publishes few health events. These metrics show, for each check, if it is enabled, when it last ran, and when it last evaluated usable data for every GPU.
+The liveness probe tracks the polling loop, and the loop is live when DCGM cannot be reached. A healthy node also publishes few health events. These metrics show, for each check, if it is enabled, when it last ran, and when it last had a successful attempt.
 
 | Metric Name | Type | Labels | Description |
 |------------|------|--------|-------------|
 | `gpu_health_monitor_check_enabled` | Gauge | `check`, `reason` | `1` if the check is enabled, `0` if not. The monitor sets it at startup. `reason` is `enabled`, `disabled` or `unsupported`. `unsupported` means that the check is configured, but the installed DCGM does not provide its field |
 | `gpu_health_monitor_check_last_completed_timestamp_seconds` | Gauge | `check` | Unix timestamp of monitor startup or the last attempt of the check, successful or not. An attempt that fails because DCGM cannot be reached also advances it |
-| `gpu_health_monitor_check_last_success_timestamp_seconds` | Gauge | `check` | Unix timestamp of the last attempt that evaluated usable data for every GPU. The value is `0` until the first success |
-| `gpu_health_monitor_check_failures_total` | Counter | `check`, `reason` | Number of attempts that did not evaluate usable data for every GPU |
-| `gpu_health_monitor_dcgm_watch_enabled` | Gauge | `watch` | `1` if the DCGM health watch is in the mask that the monitor sets, `0` if not. `DCGM_HEALTH_WATCH_CONNECTX` is always `0`. `DCGM_HEALTH_WATCH_IMEX` follows the IMEX monitoring setting |
+| `gpu_health_monitor_check_last_success_timestamp_seconds` | Gauge | `check` | Unix timestamp of the last successful attempt of the check. The meaning of a success depends on the check. The value is `0` until the first success |
+| `gpu_health_monitor_check_failures_total` | Counter | `check`, `reason` | Number of attempts of the check that did not succeed |
+| `gpu_health_monitor_dcgm_watch_enabled` | Gauge | `watch` | `1` if the DCGM health watch is in the mask that the monitor requests from DCGM, `0` if not. The gauge shows the requested mask. It does not confirm that DCGM registered or evaluated the watch. `DCGM_HEALTH_WATCH_CONNECTX` is always `0` |
 | `gpu_health_monitor_gpus_discovered` | Gauge | - | Number of GPUs that DCGM reported at the last successful connection |
 
 The `check` label has one of these values:
@@ -524,11 +524,16 @@ The `check` label has one of these values:
 
 The monitor creates the timestamp series only for an enabled check.
 
-An attempt is a success only when the monitor has usable inputs for every GPU that DCGM reports. A detected GPU fault is a success, because the check evaluated the data. A GPU that has not yet failed for the configured number of consecutive polls also has usable inputs. One GPU without usable data holds back the success of the check for the node.
+If `dcgmhealthcheck.HealthWatchesEnabled` is `false`, the monitor requests no DCGM health watch, and every `gpu_health_monitor_dcgm_watch_enabled` series is `0`. This includes `DCGM_HEALTH_WATCH_IMEX`, also when `dcgmhealthcheck.ImexMonitoringEnabled` is `true`. In that case, `nvsentinel_feature_flag_enabled` with `flag="imex_monitoring_enabled"` is `1`, and the monitor logs a warning. If `HealthWatchesEnabled` is `true`, `DCGM_HEALTH_WATCH_IMEX` follows `ImexMonitoringEnabled`.
+
+The meaning of a success depends on the check:
+
+- `DcgmHealthWatch`: DCGM returned a complete health check response for the GPUs that it reports. The monitor does not read the samples of the native watches. DCGM can return a successful response when the data of a watch is missing or not watched, for example PCIe or thermal data. Thus, a success does not mean that each watch had samples for every GPU.
+- `GpuThermalMarginWatch`, `GpuPowerBrakeWatch` and `GpuUptimeLimitWatch`: the monitor had usable inputs for every GPU that DCGM reports. A detected GPU fault is a success, because the check evaluated the data. A GPU that has not yet failed for the configured number of consecutive polls also has usable inputs. One GPU without usable data holds back the success of the check for the node.
 
 For `GpuThermalMarginWatch` and `GpuPowerBrakeWatch`, a usable input is a field sample that DCGM took after the previous sample of the same GPU. The sample time must also be within two poll intervals of the monitor clock, before or after it. After a restart or a reconnect, DCGM can return a sample that it took before. That sample is not a usable input, so a GPU that stopped producing data does not look covered. The health evaluation of the GPU does not change.
 
-A success means that the check had data for every GPU. It does not mean that the GPUs are healthy. Use `dcgm_health_active_events` to find active GPU faults. The absence of active health events does not mean that the checks cover every GPU.
+A success means that the check ran as described above. It does not mean that the GPUs are healthy. Use `dcgm_health_active_events` to find active GPU faults. The absence of active health events does not mean that the checks cover every GPU.
 
 The `reason` label of `gpu_health_monitor_check_failures_total` has one of these values:
 
@@ -560,9 +565,9 @@ These metrics describe the checks that run on the GPUs that DCGM reports. If DCG
 To find GPUs that DCGM does not report, compare `gpu_health_monitor_gpus_discovered` with the labeler device counts for the same node. Use the device class that counts GPUs:
 
 1. Compare `gpu_health_monitor_gpus_discovered` with `labeler_device_count_current` for the same `node`. A lower DCGM count means that DCGM does not report a GPU that labeler counts.
-2. Compare `labeler_device_count_current` for the node with `labeler_device_count_expected` for the hardware partition of the node. A lower current count means that the node has fewer GPUs than other nodes of its partition.
+2. Compare `labeler_device_count_current` for the node with `labeler_device_count_expected` for the hardware partition of the node. A lower current count means that the node has fewer GPUs than the expected count of its partition.
 
-`labeler_device_count_expected` is a baseline for a partition, not a count of the GPUs that the hardware has. If labeler learns the expected count, it is the highest count among the nodes of the partition, so it is also low when every node of the partition has lost a GPU. If a node has no partition, labeler reports no expected count for it. A missing baseline does not mean that DCGM reports every GPU.
+`labeler_device_count_expected` is a baseline for a partition, not a count of the GPUs that the hardware has. An override sets it, or labeler learns it. A learned count does not fall automatically. For example, it can stay at eight when every node of the partition drops to seven GPUs. If a node has no partition, labeler reports no expected count for it. A missing baseline does not mean that DCGM reports every GPU. For how labeler sets the expected count, refer to [Expected Device Counts](configuration/labeler.md#expected-device-counts).
 
 ---
 
