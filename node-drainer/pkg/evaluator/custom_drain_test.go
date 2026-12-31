@@ -857,7 +857,7 @@ func TestEvaluateEventWithDatabase_AlreadyQuarantined_StaleDrainDoesNotCoverRunn
 	event := alreadyQuarantinedEvent(nodeName)
 	cached := nodeQuarantinedFor(t, nodeName, otherEventID)
 	live := nodeQuarantinedFor(t, nodeName, event.HealthEvent.Id)
-	store := &completedDrainStore{event: datastore.HealthEventWithStatus{
+	store := &completedDrainStore{HealthEventStore: &sessionStore{}, event: datastore.HealthEventWithStatus{
 		HealthEvent: &protos.HealthEvent{Id: otherEventID, NodeName: nodeName},
 		HealthEventStatus: datastore.HealthEventStatus{
 			UserPodsEvictionStatus: datastore.OperationStatus{Status: datastore.StatusSucceeded},

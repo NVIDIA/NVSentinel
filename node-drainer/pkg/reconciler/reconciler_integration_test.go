@@ -3852,7 +3852,7 @@ func TestReconciler_CustomDrainMultipleEventsOnSameNode(t *testing.T) {
 // TestReconciler_CustomDrain_CROfAnotherEvent checks which completed CRs cover an event.
 // A cancelled CR that the plugin finalizer keeps does not block the next drain.
 func TestReconciler_CustomDrain_CROfAnotherEvent(t *testing.T) {
-	setup := setupCustomDrain(t, testCustomDrainConfig("scheduler=slurm"), nil)
+	setup := setupCustomDrain(t, testCustomDrainConfig("scheduler=slurm"), nil, nil)
 	createNamespace(setup.ctx, t, setup.client, "default")
 
 	type otherCR struct {
