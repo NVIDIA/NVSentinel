@@ -30,6 +30,15 @@ type Handler interface {
 	ProcessLine(message string) (*pb.HealthEvents, error)
 }
 
+// PostRebootRecovery is implemented by a handler whose faults a reboot clears
+// only in part. After a reboot the monitor sends the healthy event of that
+// check with this component class, scoped to these error codes, and sends
+// none when the list is empty: a healthy event without error codes would
+// clear every code of the check.
+type PostRebootRecovery interface {
+	PostRebootRecovery() (componentClass string, errorCodes []string)
+}
+
 type ErrorResolution struct {
 	RecommendedAction pb.RecommendedAction
 }

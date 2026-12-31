@@ -17,6 +17,7 @@ package nicdriver
 import (
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -91,6 +92,33 @@ func newWithDeps(
 //
 // BDF lookup is best-effort entity enrichment only; it does not gate event
 // emission because some mlx5 log lines do not include a PCI address.
+// PostRebootRecovery returns the NIC component class and the enabled fatal
+// patterns whose recommended action is a reboot. Only those faults are cleared
+// after a reboot. A fault that asks for a replacement stays, so a reboot does
+// not hide it and a remediation that reboots does not loop on it.
+func (h *NICDriverHandler) PostRebootRecovery() (string, []string) {
+	all := slices.Clone(h.patterns)
+	if h.lockup != nil {
+		all = append(all, h.lockup.pattern)
+	}
+
+	var codes []string
+
+	for _, p := range all {
+		if p.IsFatal && rebootClears(p.RecommendedAction) {
+			codes = append(codes, p.Name)
+		}
+	}
+
+	slices.Sort(codes)
+
+	return componentClassNIC, codes
+}
+
+func rebootClears(action pb.RecommendedAction) bool {
+	return action == pb.RecommendedAction_RESTART_VM || action == pb.RecommendedAction_RESTART_BM
+}
+
 func (h *NICDriverHandler) ProcessLine(message string) (*pb.HealthEvents, error) {
 	if h.lockup != nil {
 		if m := h.lockup.observe(message); m != nil {
