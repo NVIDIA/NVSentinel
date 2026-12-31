@@ -29,6 +29,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/health/schemas"
 	"github.com/aws/aws-sdk-go-v2/service/health/types"
 	"github.com/aws/smithy-go/transport/http/protocol/awsjson"
+	"golang.org/x/sync/errgroup"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -40,6 +41,10 @@ import (
 	"github.com/nvidia/nvsentinel/health-monitors/csp-health-monitor/pkg/metrics"
 	"github.com/nvidia/nvsentinel/health-monitors/csp-health-monitor/pkg/model"
 )
+
+// maxConcurrentEvents limits how many events are processed at once, so that a
+// large maintenance wave does not run into AWS Health API throttling.
+const maxConcurrentEvents = 10
 
 const (
 	INSTANCE_NETWORK_MAINTENANCE_SCHEDULED       = "AWS_EC2_INSTANCE_NETWORK_MAINTENANCE_SCHEDULED"
@@ -404,24 +409,22 @@ func (c *AWSClient) handleMaintenanceEvents(
 
 	slog.Info("Found AWS maintenance scheduled events", "count", len(eventArnsMap))
 
-	var wg sync.WaitGroup
+	var wg errgroup.Group
+
+	wg.SetLimit(maxConcurrentEvents)
 
 	var mu sync.Mutex
 
 	var errs []error
 
-	for eventID, event := range eventArnsMap {
-		wg.Add(1)
-
-		go func(eventID string, eventData types.Event) {
+	for eventID, eventData := range eventArnsMap {
+		wg.Go(func() error {
 			defer func() {
 				if r := recover(); r != nil {
 					slog.Error("Panic recovered while processing AWS Health event",
 						"eventID", eventID,
 						"panic", r)
 				}
-
-				wg.Done()
 			}()
 
 			instanceIDs := c.nodeInformer.GetInstanceIDs()
@@ -438,10 +441,12 @@ func (c *AWSClient) handleMaintenanceEvents(
 
 				mu.Unlock()
 			}
-		}(eventID, event)
+
+			return nil
+		})
 	}
 
-	wg.Wait()
+	_ = wg.Wait() // errors are collected in errs
 
 	return errors.Join(errs...)
 }
@@ -546,7 +551,8 @@ func (c *AWSClient) processAWSHealthEvent(
 			"eventArn", eventArn,
 			"error", err)
 
-		return fmt.Errorf("error getting affected entities for event: %w", err)
+		// Entities from the pages already read are still processed below.
+		errs = append(errs, fmt.Errorf("error getting affected entities for event: %w", err))
 	}
 
 	for _, entity := range affectedEntities {
@@ -605,30 +611,40 @@ func (c *AWSClient) getAffectedEntities(
 ) ([]types.AffectedEntity, error) {
 	slog.Debug("Fetching affected entities for event", "eventArn", eventARN)
 
-	start := time.Now()
-	detailedEvents, err := c.awsClient.DescribeAffectedEntities(ctx, &health.DescribeAffectedEntitiesInput{
+	paginator := health.NewDescribeAffectedEntitiesPaginator(c.awsClient, &health.DescribeAffectedEntitiesInput{
 		Filter: &types.EntityFilter{
 			EventArns: []string{eventARN},
 		},
 	})
 
-	metrics.CSPAPIDuration.WithLabelValues(string(model.CSPAWS), "describe_affected_entities").
-		Observe(time.Since(start).Seconds())
+	var entities []types.AffectedEntity
 
-	if err != nil {
-		metrics.CSPAPIErrors.WithLabelValues(string(model.CSPAWS), "DescribeAffectedEntities").Inc()
-		return nil, fmt.Errorf("error describing affected entities: %w", err)
+	start := time.Now()
+
+	defer func() {
+		metrics.CSPAPIDuration.WithLabelValues(string(model.CSPAWS), "describe_affected_entities").
+			Observe(time.Since(start).Seconds())
+	}()
+
+	for paginator.HasMorePages() {
+		page, err := paginator.NextPage(ctx)
+		if err != nil {
+			metrics.CSPAPIErrors.WithLabelValues(string(model.CSPAWS), "DescribeAffectedEntities").Inc()
+			return entities, fmt.Errorf("error describing affected entities: %w", err)
+		}
+
+		entities = append(entities, page.Entities...)
 	}
 
-	if len(detailedEvents.Entities) == 0 {
+	if len(entities) == 0 {
 		slog.Debug("No affected entities found for event", "eventARN", eventARN)
 	}
 
 	slog.Debug("Found affected entities for event",
-		"count", len(detailedEvents.Entities),
+		"count", len(entities),
 		"eventARN", eventARN)
 
-	return detailedEvents.Entities, nil
+	return entities, nil
 }
 
 func (c *AWSClient) processActiveEvent(
@@ -762,19 +778,27 @@ func (c *AWSClient) pollEventsAPI(ctx context.Context, startTime time.Time) ([]t
 		},
 	}
 
-	events, err := c.awsClient.DescribeEvents(ctx, &health.DescribeEventsInput{
+	paginator := health.NewDescribeEventsPaginator(c.awsClient, &health.DescribeEventsInput{
 		Filter: filter,
 	})
-	if err != nil {
-		metrics.CSPAPIErrors.WithLabelValues(string(model.CSPAWS), "DescribeEvents_api_error").Inc()
 
-		slog.Error("Error while fetching maintenance events", "error", err)
+	var events []types.Event
 
-		return nil, fmt.Errorf("error while fetching maintenance events: %w", err)
+	for paginator.HasMorePages() {
+		page, err := paginator.NextPage(ctx)
+		if err != nil {
+			metrics.CSPAPIErrors.WithLabelValues(string(model.CSPAWS), "DescribeEvents_api_error").Inc()
+
+			slog.Error("Error while fetching maintenance events", "error", err)
+
+			return nil, fmt.Errorf("error while fetching maintenance events: %w", err)
+		}
+
+		events = append(events, page.Events...)
 	}
 
-	if len(events.Events) > 0 {
-		slog.Debug("Found scheduled maintenance events", "count", len(events.Events))
+	if len(events) > 0 {
+		slog.Debug("Found scheduled maintenance events", "count", len(events))
 	} else {
 		slog.Debug("No scheduled maintenance events found")
 	}
@@ -782,7 +806,7 @@ func (c *AWSClient) pollEventsAPI(ctx context.Context, startTime time.Time) ([]t
 	metrics.CSPAPIDuration.WithLabelValues(string(model.CSPAWS), "describe_events").
 		Observe(time.Since(pollStart).Seconds())
 
-	return events.Events, nil
+	return events, nil
 }
 
 func (c *AWSClient) checkStatusOfKnownEvents(ctx context.Context, activeEvent model.MaintenanceEvent) (

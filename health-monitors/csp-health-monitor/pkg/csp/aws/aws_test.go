@@ -16,10 +16,12 @@ package aws
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -440,6 +442,107 @@ func TestMultipleAffectedEntities(t *testing.T) {
 
 	assert.Equal(t, 3, receivedEvents, "Should have received 3 maintenance events")
 	assert.Equal(t, 3, len(affectedNodes), "Should have affected 3 distinct nodes")
+}
+
+// TestPaginatedResponses tests that events and affected entities beyond the
+// first page of the AWS Health API responses are read.
+func TestPaginatedResponses(t *testing.T) {
+	mockAWSClient := new(MockAWSHealthClient)
+	client := &AWSClient{awsClient: mockAWSClient}
+
+	onFirstPage := func(token *string) bool { return token == nil }
+	onSecondPage := func(token *string) bool { return aws.ToString(token) == "page-2" }
+
+	for _, page := range []struct {
+		matches   func(*string) bool
+		arn       string
+		nextToken *string
+	}{
+		{matches: onFirstPage, arn: "arn-1", nextToken: aws.String("page-2")},
+		{matches: onSecondPage, arn: "arn-2"},
+	} {
+		mockAWSClient.On("DescribeEvents", mock.Anything,
+			mock.MatchedBy(func(in *health.DescribeEventsInput) bool { return page.matches(in.NextToken) })).
+			Return(&health.DescribeEventsOutput{
+				Events:    []types.Event{{Arn: aws.String(page.arn)}},
+				NextToken: page.nextToken,
+			}, nil).Once()
+		mockAWSClient.On("DescribeAffectedEntities", mock.Anything,
+			mock.MatchedBy(func(in *health.DescribeAffectedEntitiesInput) bool { return page.matches(in.NextToken) })).
+			Return(&health.DescribeAffectedEntitiesOutput{
+				Entities:  []types.AffectedEntity{{EntityArn: aws.String(page.arn)}},
+				NextToken: page.nextToken,
+			}, nil).Once()
+	}
+
+	events, err := client.pollEventsAPI(context.Background(), pollStartTime)
+	require.NoError(t, err)
+	require.Len(t, events, 2)
+	assert.Equal(t, "arn-1", aws.ToString(events[0].Arn))
+	assert.Equal(t, "arn-2", aws.ToString(events[1].Arn))
+
+	entities, err := client.getAffectedEntities(context.Background(), "event-arn")
+	require.NoError(t, err)
+	require.Len(t, entities, 2)
+	assert.Equal(t, "arn-1", aws.ToString(entities[0].EntityArn))
+	assert.Equal(t, "arn-2", aws.ToString(entities[1].EntityArn))
+}
+
+// TestAffectedEntitiesLaterPageFails tests that a failing later page does not
+// discard the entities the earlier pages returned.
+func TestAffectedEntitiesLaterPageFails(t *testing.T) {
+	mockAWSClient := new(MockAWSHealthClient)
+	client := &AWSClient{awsClient: mockAWSClient}
+	throttled := errors.New("throttled")
+
+	mockAWSClient.On("DescribeAffectedEntities", mock.Anything, mock.Anything).
+		Return(&health.DescribeAffectedEntitiesOutput{
+			Entities:  []types.AffectedEntity{{EntityArn: aws.String("arn-1")}},
+			NextToken: aws.String("page-2"),
+		}, nil).Once()
+	mockAWSClient.On("DescribeAffectedEntities", mock.Anything, mock.Anything).
+		Return((*health.DescribeAffectedEntitiesOutput)(nil), throttled).Once()
+
+	entities, err := client.getAffectedEntities(context.Background(), "event-arn")
+	require.ErrorIs(t, err, throttled)
+	require.Len(t, entities, 1)
+}
+
+// TestEventProcessingConcurrencyLimit tests that a large maintenance wave is
+// processed by at most maxConcurrentEvents workers and that no event is skipped.
+func TestEventProcessingConcurrencyLimit(t *testing.T) {
+	mockAWSClient := new(MockAWSHealthClient)
+	client := &AWSClient{awsClient: mockAWSClient, nodeInformer: &NodeInformer{}}
+
+	var events []types.Event
+	for i := range maxConcurrentEvents * 3 {
+		events = append(events, types.Event{
+			Arn:           aws.String(fmt.Sprintf("arn-%d", i)),
+			EventTypeCode: aws.String(MAINTENANCE_SCHEDULED),
+		})
+	}
+
+	var running, peak atomic.Int32
+
+	mockAWSClient.On("DescribeEvents", mock.Anything, mock.Anything).
+		Return(&health.DescribeEventsOutput{Events: events}, nil)
+	mockAWSClient.On("DescribeEventDetails", mock.Anything, mock.Anything).
+		Run(func(mock.Arguments) {
+			now := running.Add(1)
+			defer running.Add(-1)
+
+			for old := peak.Load(); now > old && !peak.CompareAndSwap(old, now); old = peak.Load() {
+			}
+
+			time.Sleep(20 * time.Millisecond)
+		}).
+		Return(&health.DescribeEventDetailsOutput{}, nil)
+	mockAWSClient.On("DescribeAffectedEntities", mock.Anything, mock.Anything).
+		Return(&health.DescribeAffectedEntitiesOutput{}, nil)
+
+	require.NoError(t, client.handleMaintenanceEvents(context.Background(), nil, pollStartTime))
+	assert.LessOrEqual(t, peak.Load(), int32(maxConcurrentEvents))
+	mockAWSClient.AssertNumberOfCalls(t, "DescribeAffectedEntities", len(events))
 }
 
 // TestCompletedEvent tests that completed maintenance events generate recovery health events
