@@ -131,15 +131,37 @@ const (
 	defaultConnMaxLifetime = time.Hour
 )
 
+// defaultConnMaxIdleTime is how long a pooled connection stays open with no
+// use. Every node runs its own platform connector, so a connection that each
+// one kept open while it had nothing to write would use one PostgreSQL
+// connection per node, and a fleet larger than max_connections would lock out
+// its own nodes and the central components. A connection that is in use keeps
+// being reused, so this only closes connections that are quiet.
+const defaultConnMaxIdleTime = 10 * time.Second
+
 // ConfigureConnectionPool applies the shared PostgreSQL connection pool
-// settings to db: the max open connections resolved by resolveMaxOpenConns
-// plus the default idle-connection count and connection lifetime. It is used
-// by NewPostgreSQLStore and by the client factory so both paths honor the
-// same pool configuration.
+// settings to db. These are the max open connections that resolveMaxOpenConns
+// resolves, the idle time that resolveConnMaxIdleTime resolves, and the
+// default idle-connection count and connection lifetime. It is used by
+// NewPostgreSQLStore and by the client factory so both paths honor the same
+// pool configuration.
 func ConfigureConnectionPool(db *sql.DB, options map[string]string) {
 	db.SetMaxOpenConns(resolveMaxOpenConns(options))
 	db.SetMaxIdleConns(defaultMaxIdleConns)
 	db.SetConnMaxLifetime(defaultConnMaxLifetime)
+	db.SetConnMaxIdleTime(resolveConnMaxIdleTime(options))
+}
+
+// resolveConnMaxIdleTime returns the idle time after which the pool closes a
+// connection, from the shared datastore.ConnMaxIdleTime resolution (the
+// connMaxIdleTime option, then the DATASTORE_CONN_MAX_IDLE_TIME environment
+// variable), or defaultConnMaxIdleTime. Zero keeps idle connections open.
+func resolveConnMaxIdleTime(options map[string]string) time.Duration {
+	if idle, ok := datastore.ConnMaxIdleTime(options); ok {
+		return idle
+	}
+
+	return defaultConnMaxIdleTime
 }
 
 // resolveMaxOpenConns returns the connection pool limit: the shared

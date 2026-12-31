@@ -1,0 +1,83 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+suite: datastore PostgreSQL connection idle time
+templates:
+  - templates/configmap-datastore.yaml
+tests:
+  - it: leaves the idle time to the components when it is not set
+    set:
+      global.datastore:
+        provider: postgresql
+        connection:
+          host: postgres.example.com
+          port: 5432
+          database: nvsentinel
+          username: nvsentinel
+    asserts:
+      - notExists:
+          path: data.DATASTORE_CONN_MAX_IDLE_TIME
+
+  - it: passes a configured idle time to the components
+    set:
+      global.datastore:
+        provider: postgresql
+        connection:
+          host: postgres.example.com
+          port: 5432
+          database: nvsentinel
+          username: nvsentinel
+        connMaxIdleTime: 30s
+    asserts:
+      - equal:
+          path: data.DATASTORE_CONN_MAX_IDLE_TIME
+          value: "30s"
+
+  - it: passes an explicit zero through, which keeps idle connections open
+    set:
+      global.datastore:
+        provider: postgresql
+        connection:
+          host: postgres.example.com
+          port: 5432
+          database: nvsentinel
+          username: nvsentinel
+        connMaxIdleTime: 0
+    asserts:
+      - equal:
+          path: data.DATASTORE_CONN_MAX_IDLE_TIME
+          value: "0"
+
+  - it: renders nothing for MongoDB, whose pool does not read it
+    set:
+      global.datastore:
+        provider: mongodb
+        credentialsFromSecret:
+          name: mongodb-credentials
+        connection:
+          database: nvsentinel
+        connMaxIdleTime: 30s
+    asserts:
+      - notExists:
+          path: data.DATASTORE_CONN_MAX_IDLE_TIME
+
+  - it: leaves values-postgresql.yaml on the component default
+    values:
+      - ../values-postgresql.yaml
+    asserts:
+      - notExists:
+          path: data.DATASTORE_CONN_MAX_IDLE_TIME
+      - equal:
+          path: data.DATASTORE_PROVIDER
+          value: postgresql
