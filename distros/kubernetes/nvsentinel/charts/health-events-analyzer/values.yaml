@@ -91,7 +91,7 @@ clientCertMountPath: /etc/ssl/client-certs
 # Pod priority for this component. Overridden by the matching global when that is set.
 priorityClassName: ""
 
-# Required permissions for rules with recovery.annotation_key (MongoDB only).
+# Required permissions for rules with recovery.annotation_key.
 # Nodes are read-only; recovery results are reported as namespace-scoped Events.
 nodeRecovery:
   enabled: false
@@ -100,9 +100,11 @@ nodeRecovery:
 # deployment (the deployment platform connector; needs platformConnector.deployment.enabled).
 publishTo: socket
 
-# The rules that the analyzer runs: stage (config, MongoDB aggregation stages) or portable (portableConfig, which
-# runs on MongoDB and PostgreSQL). With PostgreSQL as the datastore, the analyzer always runs portableConfig.
-ruleFormat: stage
+# The rules that the analyzer runs: stage (config, MongoDB aggregation stages, deprecated) or portable
+# (portableConfig, which runs on MongoDB and PostgreSQL). Empty runs portableConfig, unless config differs from
+# its default: then the analyzer keeps running config and logs a deprecation warning. With PostgreSQL as the
+# datastore, the analyzer always runs portableConfig.
+ruleFormat: ""
 
 # The default rules in the stage form, which runs only on MongoDB.
 config: |

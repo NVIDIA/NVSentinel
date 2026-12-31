@@ -259,12 +259,15 @@ The full default ruleset, with all the definitions of the aggregation pipeline s
 
 A `stage` rule runs only on MongoDB. A portable rule runs on MongoDB and on PostgreSQL. Refer to [Health Events Analyzer Portable Rules](health-events-analyzer-portable-rules.md).
 
-The chart holds the default rules in both forms: `config` holds the `stage` rules and `portableConfig` holds the portable rules. Both forms give the same results. The Helm value `health-events-analyzer.ruleFormat` selects the rules that the analyzer runs:
+The chart holds the default rules in both forms: `config` holds the `stage` rules and `portableConfig` holds the portable rules. Both forms give the same results. `stage` rules are deprecated. The Helm value `health-events-analyzer.ruleFormat` selects the rules that the analyzer runs:
 
-- `stage`, the default: the analyzer runs `config`.
+- Empty, the default: the analyzer runs `portableConfig`. If `config` differs from the default of the chart, the analyzer runs `config`, so that your custom `stage` rules keep running.
 - `portable`: the analyzer runs `portableConfig`.
+- `stage`: the analyzer runs `config`.
 
-With PostgreSQL as the datastore, the analyzer always runs `portableConfig`. If the rules that it loads on PostgreSQL include an enabled `stage` rule, the analyzer does not start, and the error names the rule. The metric `nvsentinel_feature_flag_enabled{service="health-events-analyzer", flag="portable_rules"}` is `1` when every loaded rule is a portable rule. If you change a default rule, change it in `config` and in `portableConfig`.
+When the analyzer runs an enabled `stage` rule, it logs a deprecation warning that names the rule. To move a custom rule, write it in the portable form in `portableConfig`, and set `ruleFormat` to `portable`.
+
+With PostgreSQL as the datastore, the analyzer always runs `portableConfig`. If the rules that it loads on PostgreSQL include an enabled `stage` rule, the analyzer does not start, and the error names the rule. The metric `nvsentinel_feature_flag_enabled{service="health-events-analyzer", flag="portable_rules"}` is `1` when every loaded rule is a portable rule. To change a default rule, change it in `portableConfig`.
 
 ### Skip Rules That Cannot Match
 

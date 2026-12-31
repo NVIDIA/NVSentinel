@@ -28,7 +28,7 @@ The Health Events Analyzer reads each new health event from the change stream of
 
 1. **Ingests raw events** from any other health monitor registered in the cluster. Examples are the GPU Health Monitor, Syslog Health Monitor, NIC Health Monitor and CSP Health Monitor. Platform Connectors stores these events in the collection
 2. **Queries the history** of the node over configurable time windows (hours to days) to find patterns across health events on the same node or GPU
-3. **Evaluates rules** that the Helm values supply as TOML. Each rule targets a specific pattern, for example repeated failures, die-level clustering, XID 74 register decoding or multiple remediations. On PostgreSQL, the Analyzer runs the portable rules of the `portableConfig:` block. On MongoDB, it runs the MongoDB aggregation stages of the `config:` block, or the portable rules if `ruleFormat` is `portable`
+3. **Evaluates rules** that the Helm values supply as TOML. Each rule targets a specific pattern, for example repeated failures, die-level clustering, XID 74 register decoding or multiple remediations. On PostgreSQL, the Analyzer runs the portable rules of the `portableConfig:` block. On MongoDB, it runs the portable rules unless `ruleFormat` is `stage`, or `ruleFormat` is empty and you changed the `stage` rules of the `config:` block
 4. **Emits derived events** when a rule matches. Each derived event has its own `checkName` (the rule name). It follows the standard Fault Quarantine → Node Drainer → Fault Remediation pipeline, the same as a health event from any other health monitor
 5. **Applies the configured processing strategy** — `EXECUTE_REMEDIATION` for live operation or `STORE_ONLY` for shadow-mode observation with no side effects
 

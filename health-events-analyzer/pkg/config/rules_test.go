@@ -57,6 +57,8 @@ func loadRulesFromValuesYAML(t *testing.T, path string) *config.TomlConfig {
 	return configtest.LoadValuesRules(t, path, "config")
 }
 
+// configSources are the values files that ship stage rules in config. values-tilt.yaml ships only portable
+// rules, which TestTiltPortableRules_MatchTheChartRules checks.
 func configSources(repoRoot string) []struct {
 	name string
 	path string
@@ -69,12 +71,6 @@ func configSources(repoRoot string) []struct {
 			name: "chart values.yaml",
 			path: filepath.Join(
 				repoRoot, "distros", "kubernetes", "nvsentinel", "charts", "health-events-analyzer", "values.yaml",
-			),
-		},
-		{
-			name: "tilt values-tilt.yaml",
-			path: filepath.Join(
-				repoRoot, "distros", "kubernetes", "nvsentinel", "values-tilt.yaml",
 			),
 		},
 	}

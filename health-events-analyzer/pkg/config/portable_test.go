@@ -265,6 +265,30 @@ aggregate = "count"
 	assert.False(t, matched)
 }
 
+// TestStageRules_ListsOnlyEnabledStageRules checks the rules that the deprecation warning names.
+func TestStageRules_ListsOnlyEnabledStageRules(t *testing.T) {
+	cfg, err := config.LoadTomlConfig(writeTOML(t, `
+[[rules]]
+name = "stage-enabled"
+evaluate_rule = true
+stage = ['{"$match": {}}']
+
+[[rules]]
+name = "stage-disabled"
+evaluate_rule = false
+stage = ['{"$match": {}}']
+
+[[rules]]
+name = "portable"
+evaluate_rule = true
+match = "true"
+`))
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"stage-enabled"}, cfg.StageRules())
+	require.ErrorContains(t, cfg.RequirePortable(), `rule "stage-enabled" is a stage rule`)
+}
+
 // TestPortableRule_WithRecovery_Loads checks that a portable rule takes [rules.recovery], as a stage rule does.
 func TestPortableRule_WithRecovery_Loads(t *testing.T) {
 	rule := loadRule(t, "match = \"count >= 2\"\n[rules.history]\nwindow = \"1h\"\naggregate = \"count\"\n"+
