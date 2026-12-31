@@ -25,6 +25,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -101,18 +102,58 @@ func quarantineInDryRun(ctx context.Context, t *testing.T, nodeName string, rule
 		node.Annotations[common.QuarantineHealthEventDryRunAnnotationKey], "dry run should mark its annotations")
 }
 
+func requireNodeNever(
+	ctx context.Context,
+	t *testing.T,
+	nodeName string,
+	window time.Duration,
+	msg string,
+	violated func(*corev1.Node) bool,
+) {
+	t.Helper()
+
+	var (
+		mu     sync.Mutex
+		getErr error
+	)
+
+	require.Never(t, func() bool {
+		node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+		if err != nil {
+			mu.Lock()
+			getErr = err
+			mu.Unlock()
+
+			return true
+		}
+
+		return violated(node)
+	}, window, statusCheckPollInterval, msg)
+
+	mu.Lock()
+	err := getErr
+	mu.Unlock()
+	require.NoError(t, err)
+
+	// Perform one final synchronous read in case require.Never returned while a poll was in flight.
+	node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.False(t, violated(node), msg)
+}
+
 func requireDryRunRecordKept(ctx context.Context, t *testing.T, nodeName string) {
 	t.Helper()
 
-	// The handlers run on informer events; give them time to act before checking they did not.
-	time.Sleep(time.Second)
+	// The handlers run on informer events; confirm they never remove the dry-run record.
+	requireNodeNever(ctx, t, nodeName, 2*time.Second, "dry-run record should be kept", func(node *corev1.Node) bool {
+		_, uncordonedManually := node.Annotations[common.QuarantinedNodeUncordonedManuallyAnnotationKey]
+		_, untaintedManually := node.Annotations[common.QuarantinedNodeIsUntaintedManuallyAnnotationKey]
 
-	node, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
-	require.NoError(t, err)
-	assert.NotEmpty(t, node.Annotations[common.QuarantineHealthEventAnnotationKey], "dry-run record should be kept")
-	assert.NotEmpty(t, node.Annotations[common.QuarantineHealthEventDryRunAnnotationKey])
-	assert.NotContains(t, node.Annotations, common.QuarantinedNodeUncordonedManuallyAnnotationKey)
-	assert.NotContains(t, node.Annotations, common.QuarantinedNodeIsUntaintedManuallyAnnotationKey)
+		return node.Annotations[common.QuarantineHealthEventAnnotationKey] == "" ||
+			node.Annotations[common.QuarantineHealthEventDryRunAnnotationKey] == "" ||
+			uncordonedManually ||
+			untaintedManually
+	})
 }
 
 func TestE2E_DryRunDoesNotFeedCircuitBreaker(t *testing.T) {
@@ -207,7 +248,7 @@ func TestE2E_DryRunExternalCordonChangeKeepsQuarantineRecord(t *testing.T) {
 	defer cancel()
 
 	nodeName := newDryRunTestNode(ctx, t, "e2e-dryrun-external-")
-	_, watcher, getStatus, _ := setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{
+	r, watcher, getStatus, _ := setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{
 		TomlConfig: dryRunRules(true, false),
 		DryRun:     true,
 	})
@@ -226,7 +267,10 @@ func TestE2E_DryRunExternalCordonChangeKeepsQuarantineRecord(t *testing.T) {
 		patch := fmt.Sprintf(`{"spec":{"unschedulable":%t}}`, unschedulable)
 		_, err := e2eTestClient.CoreV1().Nodes().Patch(ctx, nodeName, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
 		require.NoError(t, err)
-		time.Sleep(500 * time.Millisecond)
+		require.Eventually(t, func() bool {
+			n, err := r.k8sClient.NodeInformer.GetNode(nodeName)
+			return err == nil && n.Spec.Unschedulable == unschedulable
+		}, statusCheckTimeout, statusCheckPollInterval, "informer cache should observe unschedulable=%t", unschedulable)
 	}
 
 	requireDryRunRecordKept(ctx, t, nodeName)
@@ -423,12 +467,11 @@ func TestE2E_LiveQuarantineRemovesLeftoverDryRunMarker(t *testing.T) {
 
 	// A restart must keep the real quarantine.
 	setupE2EReconcilerWithOptions(t, ctx, E2EReconcilerConfig{TomlConfig: dryRunRules(true, false), DryRun: false})
-	time.Sleep(time.Second)
 
-	n, err := e2eTestClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
-	require.NoError(t, err)
-	assert.True(t, n.Spec.Unschedulable)
-	assert.NotEmpty(t, n.Annotations[common.QuarantineHealthEventAnnotationKey], "the real quarantine record should survive a restart")
+	requireNodeNever(ctx, t, nodeName, 2*time.Second, "the real quarantine record should survive a restart",
+		func(n *corev1.Node) bool {
+			return !n.Spec.Unschedulable || n.Annotations[common.QuarantineHealthEventAnnotationKey] == ""
+		})
 }
 
 // Dry run must skip an event no ruleset matches, as a live run does. Recording it would
