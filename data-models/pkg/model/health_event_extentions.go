@@ -59,7 +59,8 @@ const (
 	// MetadataForcePublish set to "true" makes the platform connector write this repeat of an open fault,
 	// once for each fault on each monitor connection.
 	MetadataForcePublish = "forcePublish"
-	// MetadataDetailEntities lists the entity types that are not part of the identity of the fault.
+	// MetadataDetailEntities lists the entity types that are not part of the identity of the fault. Database
+	// mode also leaves them out when it matches a recovery to a fault (ADR-085, NamesIdentity).
 	MetadataDetailEntities = "detailEntities"
 	// MetadataKeepMetadata lists the metadata keys that the platform connector stores with the fault.
 	MetadataKeepMetadata = "keepMetadata"

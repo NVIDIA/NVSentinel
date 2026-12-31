@@ -449,9 +449,9 @@ func isNoHealthFailureMessage(msg string) bool {
 }
 
 func (r *K8sConnector) addMessageIfNotExist(messages []string, healthEvent *protos.HealthEvent) []string {
-	newMessage := r.constructHealthEventMessage(healthEvent)
+	newMessage := r.constructConditionMessage(healthEvent)
 
-	for _, msg := range messages {
+	for i, msg := range messages {
 		if fmt.Sprintf("%s;", msg) == newMessage {
 			return messages
 		}
@@ -461,6 +461,13 @@ func (r *K8sConnector) addMessageIfNotExist(messages []string, healthEvent *prot
 		// the text, so without this a saturated message would gain the fault
 		// again, move it, and count as a change on every repeat.
 		if messagesMatchByIdentity(msg, newMessage[:len(newMessage)-1]) {
+			// A repeat whose detailEntities differ from the entry's replaces it,
+			// such as one for an entry written before detail entities had their
+			// own form, so that a recovery clears it by the repeat's identity.
+			if !slices.Equal(detailEntityTokens(newMessage), detailEntityTokens(msg)) {
+				messages[i] = newMessage[:len(newMessage)-1]
+			}
+
 			return messages
 		}
 	}
@@ -505,6 +512,12 @@ func messagesMatchByIdentity(a, b string) bool {
 
 	if aRA != bRA || !slices.Equal(aErr, bErr) || len(aEnt) != len(bEnt) {
 		return false
+	}
+
+	// A detail entity names the same entity as TYPE=VALUE and as TYPE:VALUE,
+	// the form of entries written before detail entities had their own.
+	for i := range aEnt {
+		aEnt[i], bEnt[i] = colonForm(aEnt[i]), colonForm(bEnt[i])
 	}
 
 	slices.Sort(aEnt)
@@ -570,8 +583,7 @@ func deduplicateMessagesByIdentity(messages []string) []string {
 // byte-truncated before the Recommended Action marker) to prevent false
 // positives against complete but shorter entity values.
 func entityMatchesMessage(msg string, entity *protos.Entity) bool {
-	fullToken := fmt.Sprintf("%s:%s ", entity.EntityType, entity.EntityValue)
-	if strings.Contains(msg, fullToken) {
+	if containsEntityToken(msg, entity) {
 		return true
 	}
 
@@ -589,6 +601,8 @@ func entityMatchesMessage(msg string, entity *protos.Entity) bool {
 	tokens := strings.Fields(prefix)
 
 	for i, tok := range tokens {
+		tok = colonForm(tok) // a detail entity, TYPE=VALUE, also ends a cut entry
+
 		if !strings.HasPrefix(tok, typePrefix) {
 			continue
 		}
@@ -605,13 +619,57 @@ func entityMatchesMessage(msg string, entity *protos.Entity) bool {
 	return false
 }
 
+// containsEntityToken reports whether msg has the complete token of entity, as
+// TYPE:VALUE or as the detail entity TYPE=VALUE.
+func containsEntityToken(msg string, entity *protos.Entity) bool {
+	fullToken := fmt.Sprintf("%s:%s ", entity.EntityType, entity.EntityValue)
+	detailToken := entity.EntityType + detailEntitySeparator + entity.EntityValue + " "
+
+	return strings.Contains(msg, fullToken) || strings.Contains(msg, detailToken)
+}
+
+// entitiesMatchMessage reports whether a healthy event that names entities
+// clears msg. For an entry that keeps its whole identity, the event must name
+// every identity entity of the entry, and the entry must have one. The
+// identity entities are the entity tokens except the detail entities, which
+// the entry writes as TYPE=VALUE (constructHealthEventMessage). Extra entities
+// in the event do not matter, so a recovery that names more than the fault
+// still clears it, while a recovery that names fewer identity entities, or
+// another value for one of them (another GPU at the same index, PCI address or
+// UUID), does not. This is the rule of fault-quarantine and of Kubernetes mode
+// (ADR-085). A message without identity entity tokens is not cleared by an
+// event with entities.
+//
+// Compaction keeps the identity and the Recommended Action of every entry, so
+// an entry without the Recommended Action was cut at the byte limit and may
+// have lost entities. Such an entry keeps the earlier rule: it must contain
+// every entity of the event.
 func entitiesMatchMessage(msg string, entities []*protos.Entity) bool {
 	if len(entities) == 0 {
 		return false
 	}
 
-	for _, entity := range entities {
-		if !entityMatchesMessage(msg, entity) {
+	if !strings.Contains(msg, recommendedActionMarker) {
+		for _, entity := range entities {
+			if !entityMatchesMessage(msg, entity) {
+				return false
+			}
+		}
+
+		return true
+	}
+
+	_, tokens, _ := extractMessageIdentity(msg)
+	tokens = slices.DeleteFunc(tokens, isDetailEntityToken)
+
+	if len(tokens) == 0 {
+		return false
+	}
+
+	for _, tok := range tokens {
+		if !slices.ContainsFunc(entities, func(entity *protos.Entity) bool {
+			return tokenNamesEntity(tok, entity)
+		}) {
 			return false
 		}
 	}
@@ -619,10 +677,34 @@ func entitiesMatchMessage(msg string, entities []*protos.Entity) bool {
 	return true
 }
 
-// removeImpactedEntitiesMessagesScoped removes messages that mention all
-// supplied entities. When errorCodes is non-empty, the message must also carry
-// a matching ErrorCode token; this prevents an "X cancels Y" rule from
-// clearing an unrelated fault Z on the same entity.
+// tokenNamesEntity reports whether a message's entity token names entity. A
+// shortened token (ending in the truncation suffix, such as a GPU_UUID cut to
+// make room) names the entity whose token it is a prefix of, when it keeps
+// part of the value. A complete token must match exactly, so a shorter value
+// does not match a longer one.
+func tokenNamesEntity(tok string, entity *protos.Entity) bool {
+	typePrefix := entity.EntityType + ":"
+	entityToken := typePrefix + entity.EntityValue
+
+	if tok == entityToken {
+		return true
+	}
+
+	candidate, cut := strings.CutSuffix(tok, truncationSuffix)
+	if !cut {
+		return false
+	}
+
+	return len(candidate) > len(typePrefix) &&
+		strings.HasPrefix(candidate, typePrefix) &&
+		strings.HasPrefix(entityToken, candidate)
+}
+
+// removeImpactedEntitiesMessagesScoped removes messages whose entities are all
+// among the supplied entities (entitiesMatchMessage). When errorCodes is
+// non-empty, the message must also carry a matching ErrorCode token; this
+// prevents an "X cancels Y" rule from clearing an unrelated fault Z on the
+// same entity.
 func (r *K8sConnector) removeImpactedEntitiesMessagesScoped(
 	messages []string,
 	entities []*protos.Entity,
@@ -1024,7 +1106,22 @@ func (r *K8sConnector) fetchHealthEventMessage(healthEvent *protos.HealthEvent) 
 	return message
 }
 
+// constructHealthEventMessage returns the message of a Kubernetes Event for
+// healthEvent. Every entity is written as TYPE:VALUE.
 func (r *K8sConnector) constructHealthEventMessage(healthEvent *protos.HealthEvent) string {
+	return buildHealthEventMessage(healthEvent, nil)
+}
+
+// constructConditionMessage returns the node condition entry for healthEvent.
+// A detail entity is written as TYPE=VALUE, so that recovery matching can leave
+// it out of the identity of the entry (entitiesMatchMessage).
+func (r *K8sConnector) constructConditionMessage(healthEvent *protos.HealthEvent) string {
+	return buildHealthEventMessage(healthEvent, model.DetailEntityTypes(healthEvent))
+}
+
+// buildHealthEventMessage writes the entities whose type is in detail as
+// TYPE=VALUE, and the others as TYPE:VALUE.
+func buildHealthEventMessage(healthEvent *protos.HealthEvent, detail []string) string {
 	var message strings.Builder
 
 	for _, errorCode := range healthEvent.ErrorCode {
@@ -1032,7 +1129,12 @@ func (r *K8sConnector) constructHealthEventMessage(healthEvent *protos.HealthEve
 	}
 
 	for _, entity := range healthEvent.EntitiesImpacted {
-		fmt.Fprintf(&message, "%s:%s ", entity.EntityType, entity.EntityValue)
+		separator := ":"
+		if slices.Contains(detail, entity.EntityType) {
+			separator = detailEntitySeparator
+		}
+
+		fmt.Fprintf(&message, "%s%s%s ", entity.EntityType, separator, entity.EntityValue)
 	}
 
 	if healthEvent.Message != "" {
@@ -1409,15 +1511,54 @@ func totalMessageLength(messages []string) int {
 }
 
 // isStructuredEntityToken reports whether a whitespace-delimited token matches
-// the TYPE:VALUE pattern produced by constructHealthEventMessage.
+// the TYPE:VALUE or the detail TYPE=VALUE pattern produced by
+// constructHealthEventMessage.
 func isStructuredEntityToken(token string) bool {
 	if strings.HasPrefix(token, "ErrorCode:") {
 		return false
 	}
 
+	if isDetailEntityToken(token) {
+		return true
+	}
+
 	colonIdx := strings.Index(token, ":")
 
 	return colonIdx > 0 && colonIdx < len(token)-1
+}
+
+// detailEntitySeparator separates the type and the value of a detail entity in
+// a message.
+const detailEntitySeparator = "="
+
+// isDetailEntityToken reports whether token is a detail entity, TYPE=VALUE,
+// whose separator comes before any colon.
+func isDetailEntityToken(token string) bool {
+	eq := strings.Index(token, detailEntitySeparator)
+	colon := strings.Index(token, ":")
+
+	return eq > 0 && eq < len(token)-1 && (colon < 0 || eq < colon)
+}
+
+// colonForm returns a detail entity token as TYPE:VALUE, and any other token
+// unchanged.
+func colonForm(token string) string {
+	if !isDetailEntityToken(token) {
+		return token
+	}
+
+	return strings.Replace(token, detailEntitySeparator, ":", 1)
+}
+
+// detailEntityTokens returns the detail entity tokens of the identity of msg,
+// sorted.
+func detailEntityTokens(msg string) []string {
+	_, entities, _ := extractMessageIdentity(msg)
+
+	detail := slices.DeleteFunc(entities, func(entity string) bool { return !isDetailEntityToken(entity) })
+	slices.Sort(detail)
+
+	return detail
 }
 
 func splitIdentityAndDiagnostic(beforeRA string) (string, string) {
@@ -1438,8 +1579,8 @@ func splitIdentityAndDiagnostic(beforeRA string) (string, string) {
 
 // shortIdentityUUIDLen is how many characters of a GPU_UUID value an entry keeps
 // when it is shrunk to make room. A healthy event with the complete UUID still
-// matches the shortened token by its prefix, and every other entity of the event
-// must also be in the entry; the shortened UUID preserves the token used by
+// matches the shortened token by its prefix, and must also name every other
+// entity of the entry; the shortened UUID preserves the token used by
 // deduplication.
 const shortIdentityUUIDLen = 8
 

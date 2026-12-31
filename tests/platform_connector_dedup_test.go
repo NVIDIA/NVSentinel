@@ -20,6 +20,7 @@ package tests
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
@@ -35,6 +36,8 @@ type platformConnectorDedupContextKey string
 const (
 	keyPlatformConnectorDedupNodeName platformConnectorDedupContextKey = "platformConnectorDedupNodeName"
 	platformConnectorDedupCheckName   string                           = "PlatformConnectorDedupTestXIDError"
+	// platformConnectorDedupWindow is the suppressionWindow of values-tilt.yaml.
+	platformConnectorDedupWindow = 3 * time.Minute
 )
 
 func TestPlatformConnectorDeduplicatesRepeatedHealthEvents(t *testing.T) {
@@ -216,6 +219,121 @@ func TestPlatformConnectorDeduplicatesRepeatedHealthEvents(t *testing.T) {
 				return summary.Total == 0 && !node.Spec.Unschedulable
 			}, helpers.EventuallyWaitTimeout, helpers.WaitInterval,
 				"quarantine annotation should be cleared and node should be uncordoned")
+		}
+
+		helpers.RestoreQuarantineConfig(ctx, t, c)
+
+		return ctx
+	})
+
+	testEnv.Test(t, feature.Feature())
+}
+
+// A recovery that names more entities than the fault clears the fault in
+// fault-quarantine (ADR-085). The deduplication stage must forget the fault at
+// the same time, so that a repeat within the window quarantines the node again.
+func TestPlatformConnectorRecoveryWithExtraEntitiesEndsDeduplication(t *testing.T) {
+	feature := features.New("Platform Connector - Recovery ends deduplication of its fault").
+		WithLabel("suite", "platform-connector").
+		WithLabel("component", "dedup")
+
+	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		client, err := c.NewClient()
+		require.NoError(t, err, "failed to create kubernetes client")
+
+		ctx = helpers.ApplyQuarantineConfig(ctx, t, c, "data/syslog-xid-cordon-configmap.yaml")
+
+		return context.WithValue(ctx, keyPlatformConnectorDedupNodeName, helpers.SelectTestNodeFromUnusedPool(ctx, t, client))
+	})
+
+	feature.Assess("A repeat after the recovery quarantines the node again",
+		func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+			client, err := c.NewClient()
+			require.NoError(t, err, "failed to create kubernetes client")
+
+			nodeName, ok := ctx.Value(keyPlatformConnectorDedupNodeName).(string)
+			require.True(t, ok && nodeName != "", "missing %s in test context", keyPlatformConnectorDedupNodeName)
+
+			xid := helpers.SyslogXIDEventOptions{
+				NodeName:          nodeName,
+				XID:               "154",
+				PCI:               "0002:00:00",
+				GPUUUID:           "GPU-" + uuid.NewString(),
+				RecommendedAction: pb.RecommendedAction_RESTART_VM,
+				PID:               123456,
+				ProcessName:       "nvidia-smi",
+				Detail:            "GPU recovery action required.",
+			}
+			waitForXID154Faults := func(want int, cordoned bool) {
+				require.Eventually(t, func() bool {
+					summary, err := helpers.SummarizeQuarantineAnnotation(ctx, client, nodeName)
+					if err != nil {
+						t.Logf("failed to count quarantine annotation events: %v", err)
+						return false
+					}
+
+					node, err := helpers.GetNodeByName(ctx, client, nodeName)
+					if err != nil {
+						t.Logf("failed to get node: %v", err)
+						return false
+					}
+
+					return summary.Total == want && summary.ByErrorCode["154"] == want &&
+						node.Spec.Unschedulable == cordoned
+				}, helpers.EventuallyWaitTimeout, helpers.WaitInterval,
+					"want %d XID 154 faults and cordoned=%v", want, cordoned)
+			}
+
+			first := xid
+			first.KernelTimestamp = 16450076
+			start := time.Now()
+			helpers.SendHealthEvent(ctx, t, helpers.NewSyslogXIDEvent(first).WithCheckName(platformConnectorDedupCheckName))
+			waitForXID154Faults(1, true)
+
+			t.Log("Sending a recovery that also names the GPC and TPC")
+			helpers.SendHealthEvent(ctx, t, helpers.NewHealthEvent(nodeName).
+				WithAgent("syslog-health-monitor").
+				WithCheckName(platformConnectorDedupCheckName).
+				WithComponentClass("GPU").
+				WithErrorCode("154").
+				WithHealthy(true).
+				WithFatal(false).
+				WithMessage("No Health Failures").
+				WithEntitiesImpacted(append(helpers.XIDEntities(xid.PCI, xid.GPUUUID, false),
+					helpers.EntityImpacted{EntityType: "GPC", EntityValue: "0"},
+					helpers.EntityImpacted{EntityType: "TPC", EntityValue: "1"})).
+				WithProcessingStrategy(int(pb.ProcessingStrategy_EXECUTE_REMEDIATION)))
+			waitForXID154Faults(0, false)
+
+			// Without the recovery, deduplication would keep this repeat out of
+			// fault-quarantine until the window ends.
+			require.Less(t, time.Since(start), platformConnectorDedupWindow,
+				"the repeat must arrive within the suppression window of the first fault")
+
+			repeat := xid
+			repeat.KernelTimestamp = 16450090
+			repeat.PID = 123457
+			helpers.SendHealthEvent(ctx, t, helpers.NewSyslogXIDEvent(repeat).WithCheckName(platformConnectorDedupCheckName))
+			waitForXID154Faults(1, true)
+
+			return ctx
+		})
+
+	feature.Teardown(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		client, err := c.NewClient()
+		require.NoError(t, err, "failed to create kubernetes client")
+
+		if nodeName, ok := ctx.Value(keyPlatformConnectorDedupNodeName).(string); ok && nodeName != "" {
+			helpers.SendHealthEvent(ctx, t, helpers.NewHealthEvent(nodeName).
+				WithAgent("syslog-health-monitor").
+				WithCheckName(platformConnectorDedupCheckName).
+				WithComponentClass("GPU").
+				WithHealthy(true).
+				WithFatal(false).
+				WithMessage("No Health Failures").
+				WithEntitiesImpacted([]helpers.EntityImpacted{}).
+				WithProcessingStrategy(int(pb.ProcessingStrategy_EXECUTE_REMEDIATION)))
+			helpers.WaitForNodesCordonState(ctx, t, client, []string{nodeName}, false)
 		}
 
 		helpers.RestoreQuarantineConfig(ctx, t, c)

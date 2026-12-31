@@ -319,11 +319,13 @@ List of `checkName` values that platform-connectors can deduplicate. Keep this l
 
 ### Healthy Event Behavior
 
-Deduplication does not downgrade healthy events. Before they continue downstream, they clear any matching unhealthy entries from the in-memory tracker. This keeps recovery and baseline events reliable, even when a previous healthy event did not update every downstream consumer. The deduplicator still deduplicates repeated unhealthy fault observations.
+Deduplication does not downgrade healthy events. Before they continue downstream, they clear unhealthy entries from the in-memory tracker of the same node and check by the rule of fault-quarantine. A healthy event with entities clears an entry when it names every entity of the entry, except the entity types in the `detailEntities` metadata of the entry. It can name more entities. A healthy event with error codes clears only entries with one of those codes. A healthy event with neither clears every entry of its check. A repeat of a cleared fault then quarantines the node again, even within the suppression window. This keeps recovery and baseline events reliable, even when a previous healthy event did not update every downstream consumer. The deduplicator still deduplicates repeated unhealthy fault observations.
 
 ### Operational Notes
 
 - Dedup state is in memory only. A restart of the platform-connectors pod clears it.
+- A healthy event that matches one error code of an entry with several codes clears the whole entry, while fault-quarantine keeps the other codes active. The next repeat of that fault is then not suppressed.
+- Each platform-connectors replica keeps its own tracker. A healthy event clears entries only on the replica that receives it.
 - platform-connectors exposes the dedup counter as `nvsentinel_platform_connector_dedup_store_and_analyse_total{check,err_code}`. It carries no node label, because the deployment platform connector runs the transformer for the whole fleet. The node is in the log line.
 - For the key, the deduplicator canonicalizes `entitiesImpacted` and `errorCode` as sets. Differences in order do not create distinct health events.
 
@@ -516,7 +518,7 @@ One node condition message can carry several health events. The connector compac
 
 If the result still does not fit, the connector removes diagnostic text. It also shortens GPU UUID values to 8 characters plus `...` when the same entry also has a GPU or PCI identifier. This form keeps the error code, entity tokens and recommended action. The connector uses this form only when it saves bytes.
 
-A healthy event with entities clears an entry when the entry's entities are a superset of the event's entities. If the event has error codes, the entry must also have one of them. A healthy event with no entities clears every entry, whatever its error codes. A shortened UUID in an entry matches the full UUID of the event by its prefix, and every other entity of the event must also be in the entry.
+A healthy event with entities clears an entry when it names every identity entity of the entry. Other entities in the event do not matter. The identity entities are the entity tokens of the entry, except the detail entities: the entity types that the health event listed in its `detailEntities` metadata, which the entry writes as `TYPE=VALUE`, such as `GPC=0 TPC=1 SM=0` for an XID 13. Kubernetes Events keep `TYPE:VALUE`. So a recovery that names only `PCI` and `GPU_UUID` clears an XID 13 entry that recorded its detail entities, and a recovery for another GPU, or without the GPU UUID, does not. A repeat of the fault with `detailEntities` replaces an entry written earlier as `GPC:0 TPC:1 SM:0`. Such an entry that never repeats still needs every entity named. If the event has error codes, the entry must also have one of them. A healthy event with no entities clears every entry, whatever its error codes. A shortened UUID in an entry matches the full UUID of the event by its prefix. An entry cut at the byte level (by a connector before this release, or when no single entry fits), which has lost its recommended action, keeps the earlier rule: it clears when it contains every entity of the healthy event.
 
 If the list still exceeds the limit, the connector keeps the entries that fit whole, in order, and appends `;...` to mark that others were omitted. An omitted entry does not hold the condition `True`: once the kept entries recover, the condition clears. Only when no single entry fits does the connector cut the first entry at the byte level. Lower this value to fit more health events into one condition. Raise it to keep more of the original text of each health event.
 

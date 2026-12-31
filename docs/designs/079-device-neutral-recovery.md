@@ -1,6 +1,6 @@
 # ADR-079: Health Monitors — Health Monitors Own Device Recovery
 
-Status: Proposed (tracking issue [#2418](https://github.com/NVIDIA/NVSentinel/issues/2418)). Implements the replaced-GPU recovery rows of the [component classification](070-vendor-neutral-core.md#component-classification) of ADR-070.
+Status: Proposed (tracking issue [#2418](https://github.com/NVIDIA/NVSentinel/issues/2418)). Implements the replaced-GPU recovery rows of the [component classification](070-vendor-neutral-core.md#component-classification) of ADR-070. Proposed to be superseded in part by [ADR-085](085-healthy-event-names-every-fault-entity.md): the rule that fault-quarantine uses to match a healthy event to a fault.
 
 ## Table of Contents
 
