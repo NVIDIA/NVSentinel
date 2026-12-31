@@ -109,6 +109,11 @@ func TestSetFaultQuarantineBreakerCordonedGauges_TwoGroups_EachGroupKeepsOneSeri
 	SetFaultQuarantineBreakerCordonedThresholdNodes("lpu", 4, "maxCordonedNodes")
 	require.Equal(t, map[string]float64{"default/maxCordonedNodes": 20, "lpu/maxCordonedNodes": 4},
 		series(t, FaultQuarantineBreakerCordonedThresholdNodes))
+
+	// The delete removes the series of one group only.
+	DeleteFaultQuarantineBreakerCordonedThresholdNodes("lpu")
+	require.Equal(t, map[string]float64{"default/maxCordonedNodes": 20},
+		series(t, FaultQuarantineBreakerCordonedThresholdNodes))
 }
 
 // Before the breaker metrics had a group label, the utilization was one gauge, so it had a
