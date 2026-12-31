@@ -173,6 +173,10 @@ func RetryableUpdateWithResult(
 	var lastErr error
 
 	for i := 1; i <= maxRetries; i++ {
+		if err := ctx.Err(); err != nil {
+			return 0, 0, fmt.Errorf("update cancelled: %w", err)
+		}
+
 		matched, modified, err := UpdateWithResult(ctx, client, filter, update)
 		if err == nil {
 			return matched, modified, nil
@@ -181,7 +185,13 @@ func RetryableUpdateWithResult(
 		lastErr = err
 
 		if i < maxRetries {
-			time.Sleep(retryDelay)
+			timer := time.NewTimer(retryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return 0, 0, fmt.Errorf("update cancelled: %w", ctx.Err())
+			case <-timer.C:
+			}
 		}
 	}
 
@@ -201,6 +211,10 @@ func RetryableDocumentUpsertWithResult(
 	var lastErr error
 
 	for i := 1; i <= maxRetries; i++ {
+		if err := ctx.Err(); err != nil {
+			return 0, 0, fmt.Errorf("document upsert cancelled: %w", err)
+		}
+
 		result, err := client.UpsertDocument(ctx, filter, document)
 		if err == nil {
 			// Determine if this was an insert or update based on UpsertedCount vs ModifiedCount
@@ -214,7 +228,13 @@ func RetryableDocumentUpsertWithResult(
 		lastErr = err
 
 		if i < maxRetries {
-			time.Sleep(retryDelay)
+			timer := time.NewTimer(retryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return 0, 0, fmt.Errorf("document upsert cancelled: %w", ctx.Err())
+			case <-timer.C:
+			}
 		}
 	}
 
