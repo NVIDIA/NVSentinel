@@ -518,7 +518,9 @@ func (sm *SyslogMonitor) handleBootIDChange(oldBootID, newBootID string) {
 }
 
 // tryFlushPostRebootBootIDClear emits one healthy event per check for
-// the pending bootID change and persists the new BootID + cleared
+// the pending bootID change (a check whose handler implements
+// types.PostRebootRecovery gets its event scoped to the error codes a reboot
+// clears, or none) and persists the new BootID + cleared
 // cursors only when all events land. When a batch was not delivered (socket
 // absent, retry window ended, publisher closed, any other send error) the
 // pending flag is left set so the next poll cycle retries; a batch the
@@ -540,7 +542,28 @@ func (sm *SyslogMonitor) tryFlushPostRebootBootIDClear() error {
 			RecommendedAction: pb.RecommendedAction_NONE,
 		}
 
+		recovery, scoped := sm.checkToHandlerMap[check.Name].(types.PostRebootRecovery)
+
+		var componentClass string
+
+		var errorCodes []string
+
+		if scoped {
+			componentClass, errorCodes = recovery.PostRebootRecovery()
+			if len(errorCodes) == 0 {
+				slog.Info("No post-reboot healthy event: a reboot clears none of this check's faults",
+					"check", check.Name)
+
+				continue
+			}
+		}
+
 		healthEvents := sm.prepareHealthEventWithAction(check, message, true, errRes)
+		if scoped {
+			healthEvents.Events[0].ComponentClass = componentClass
+			healthEvents.Events[0].ErrorCode = errorCodes
+		}
+
 		if err := sm.sendHealthEventWithRetry(healthEvents); err != nil {
 			if errors.Is(err, healthpub.ErrPublishRejected) {
 				// The connector refuses this batch for good; offering it

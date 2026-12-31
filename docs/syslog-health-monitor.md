@@ -96,7 +96,13 @@ After a successful GPU reset, Janitor writes a syslog message. The monitor then 
 
 The monitor also sends a healthy health event when XID 154 reports the recovery action `None`. This health event clears the XID conditions for the same PCI address and GPU UUID, when the UUID is available.
 
-Without Janitor, the reset message is not available. Thus, the conditions and the related cordons can stay until the node reboots. After a reboot, the monitor sends a healthy health event for each check. These health events clear the conditions from the previous boot.
+Without Janitor, the reset message is not available. Thus, the conditions and the related cordons can stay until the node reboots. After a reboot, the monitor sends a healthy health event for each check. These health events clear the conditions from the previous boot. The NIC driver check is the exception, see the next section.
+
+### Clearing NIC driver conditions
+
+After a reboot, the `SysLogsNICDriverError` check clears only the faults whose recommended action is a reboot (`RESTART_VM` or `RESTART_BM`). Its healthy health event carries the NIC component class and the error codes of those patterns. A fault that asks for a replacement (`REPLACE_VM`) stays, so a reboot does not hide a NIC that is still broken, and a remediation that reboots does not loop on it. When no enabled pattern asks for a reboot, the monitor sends no healthy health event for this check.
+
+All built-in fatal NIC patterns ask for `REPLACE_VM`, so a reboot clears none of them. On a cloud provider, replacing the VM recreates the Kubernetes node, which comes back without the cordon and the condition. On bare metal (the generic Janitor provider, which cannot terminate a node), the node object stays: after the NIC is repaired, uncordon the node and remove the `SysLogsNICDriverError` condition by hand.
 
 ## Key Features
 

@@ -84,7 +84,7 @@ Thus, a healthy event with no entities and no error code clears each fault of it
 These examples come from syslog-health-monitor:
 
 - An XID 74 health event names the PCI address, the GPU UUID, the NVLink and the registers `REG0` to `REG6`. Its `detailEntities` key lists the registers. Thus, two XID 74 health events on the same NVLink of one GPU, with other register values, report one fault. The healthy event that syslog-health-monitor sends after a GPU reset names no NVLink. Thus, it does not clear an XID 74 fault.
-- An SXID health event names the NVSwitch, its PCI address, the NVLink, the GPU and the GPU UUID. Its `detailEntities` key lists `NVLINK`. Thus, SXIDs with one error code on different NVLinks between one NVSwitch and one GPU report one fault. After a reboot, syslog-health-monitor sends a healthy event with no entities for each check, which clears these faults.
+- An SXID health event names the NVSwitch, its PCI address, the NVLink, the GPU and the GPU UUID. Its `detailEntities` key lists `NVLINK`. Thus, SXIDs with one error code on different NVLinks between one NVSwitch and one GPU report one fault. After a reboot, syslog-health-monitor sends a healthy event with no entities for each check, which clears these faults. The NIC driver check clears only the faults that a reboot fixes, see [Clearing NIC driver conditions](syslog-health-monitor.md#clearing-nic-driver-conditions).
 
 ### Replaced GPUs
 
