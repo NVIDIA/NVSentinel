@@ -18,20 +18,22 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"sort"
-	"strings"
 	"time"
 
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
 )
 
-// The keys of the health event that the analyzer event query reads. A document holds the check name in lowercase
-// or in camelCase, as the recovery identity index reads it.
-const (
-	sqlEventCheckName = "COALESCE(document->'healthevent'->>'checkname', document->'healthevent'->>'checkName')"
-	sqlEventMetadata  = "document->'healthevent'->'metadata'"
-)
+// analyzerEventsSQL selects the health events of an analyzer event query. A document holds the check name in
+// lowercase or in camelCase, as the recovery identity index reads it. $4 selects only healthy events, and $5 is a
+// JSON object of the metadata that each event must hold. The node is the node_name column, which an index starts
+// with.
+const analyzerEventsSQL = "SELECT created_at, document FROM health_events" +
+	" WHERE node_name = $1" +
+	" AND " + sqlEventAgent + " = $2" +
+	" AND COALESCE(document->'healthevent'->>'checkname', document->'healthevent'->>'checkName') = $3" +
+	" AND (NOT $4::boolean OR " + sqlIsHealthy + " = 'true')" +
+	" AND COALESCE(document->'healthevent'->'metadata', '{}'::jsonb) @> $5::jsonb"
 
 // ScanAnalyzerHealthEvents calls fn for each health event that q selects.
 func (p *PostgreSQLHealthEventStore) ScanAnalyzerHealthEvents(
@@ -41,10 +43,18 @@ func (p *PostgreSQLHealthEventStore) ScanAnalyzerHealthEvents(
 		return err
 	}
 
-	where, args := analyzerEventWhere(q)
+	metadata := q.Metadata
+	if metadata == nil {
+		metadata = map[string]string{}
+	}
 
-	//nolint:gosec // G202 false positive - the values are parameters, the SQL text is built from constants
-	rows, err := p.db.QueryContext(ctx, "SELECT created_at, document FROM health_events WHERE "+where, args...)
+	metadataJSON, err := json.Marshal(metadata)
+	if err != nil {
+		return fmt.Errorf("encode analyzer event metadata: %w", err)
+	}
+
+	rows, err := p.db.QueryContext(ctx, analyzerEventsSQL,
+		q.NodeName, datastore.HealthEventsAnalyzerAgent, q.CheckName, q.HealthyOnly, string(metadataJSON))
 	if err != nil {
 		return fmt.Errorf("failed to find analyzer health events: %w", err)
 	}
@@ -78,33 +88,4 @@ func (p *PostgreSQLHealthEventStore) ScanAnalyzerHealthEvents(
 	}
 
 	return nil
-}
-
-// analyzerEventWhere is the WHERE clause of q. The node is the node_name column, which an index starts with.
-func analyzerEventWhere(q datastore.AnalyzerEventQuery) (string, []any) {
-	args := []any{q.NodeName, datastore.HealthEventsAnalyzerAgent, q.CheckName}
-	terms := []string{
-		"node_name = $1",
-		sqlEventAgent + " = $2",
-		sqlEventCheckName + " = $3",
-	}
-
-	if q.HealthyOnly {
-		terms = append(terms, sqlIsHealthy+" = 'true'")
-	}
-
-	// Sorted, so that the same query gives the same SQL.
-	keys := make([]string, 0, len(q.Metadata))
-	for key := range q.Metadata {
-		keys = append(keys, key)
-	}
-
-	sort.Strings(keys)
-
-	for _, key := range keys {
-		args = append(args, key, q.Metadata[key])
-		terms = append(terms, fmt.Sprintf("%s->>$%d = $%d", sqlEventMetadata, len(args)-1, len(args)))
-	}
-
-	return strings.Join(terms, " AND "), args
 }
