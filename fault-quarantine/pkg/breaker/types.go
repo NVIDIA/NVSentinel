@@ -200,6 +200,23 @@ func (c Config) validateBounds() error {
 	return nil
 }
 
+// ValidateLimits checks the bounds and the window of c with the checks that
+// NewSlidingWindowBreaker applies, so that a caller can reject a configuration before it
+// builds a breaker. It does not read K8sClient or the ConfigMap fields.
+func (c Config) ValidateLimits() error {
+	if err := c.validateBounds(); err != nil {
+		return err
+	}
+
+	// One bucket per second of the window: a non-positive window makes zero or a negative bucket count,
+	// which panics when the ring buffer is allocated or indexed on the first cordon event.
+	if c.Window <= 0 {
+		return fmt.Errorf("circuit breaker window must be a positive duration, got %s", c.Window)
+	}
+
+	return nil
+}
+
 // slidingWindowBreaker implements CircuitBreaker using a ring buffer approach.
 // It tracks unique nodes that have been cordoned in time-based buckets and automatically
 // expires old events as the window slides forward.
