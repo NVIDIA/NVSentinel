@@ -211,7 +211,7 @@ The maximum number of historical events to process during backfill.
 
 #### batchSize
 
-The number of events to process in each batch during backfill.
+The number of events to read from the datastore with one query during backfill. The exporter publishes these events before it reads the next batch, from the oldest event to the newest event. If the value is zero or negative, the exporter uses 500.
 
 #### rateLimit
 

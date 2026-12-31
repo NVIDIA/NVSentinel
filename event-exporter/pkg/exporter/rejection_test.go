@@ -19,7 +19,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -31,7 +30,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/event-exporter/pkg/config"
 	"github.com/nvidia/nvsentinel/event-exporter/pkg/metrics"
@@ -106,6 +104,7 @@ func repeat(err error, n int) []error {
 
 func exporterWithSink(s sink.EventSink, skipStatusCodes ...int) *HealthEventsExporter {
 	cfg := &config.Config{}
+	cfg.Exporter.Backfill = config.BackfillConfig{MaxEvents: 1000, BatchSize: 100}
 	cfg.Exporter.FailureHandling = config.FailureHandlingConfig{
 		MaxRetries:        testMaxRetries,
 		InitialBackoff:    "1ms",
@@ -240,37 +239,12 @@ func TestProcessEvent_RejectedEvent_LogsWhichEventWasSkipped(t *testing.T) {
 	assert.Equal(t, "check-1", records[0]["checkName"])
 }
 
-type fakeCursor struct {
-	remaining int
-}
-
-func (c *fakeCursor) Next(context.Context) bool {
-	c.remaining--
-
-	return c.remaining >= 0
-}
-
-func (c *fakeCursor) Decode(v any) error {
-	target, ok := v.(*model.HealthEventWithStatus)
-	if !ok {
-		return fmt.Errorf("unexpected decode target %T", v)
-	}
-
-	target.HealthEvent = &pb.HealthEvent{}
-
-	return nil
-}
-
-func (c *fakeCursor) Close(context.Context) error    { return nil }
-func (c *fakeCursor) All(context.Context, any) error { return errors.New("not implemented") }
-func (c *fakeCursor) Err() error                     { return nil }
-
-func TestProcessBackfillCursor_RejectedEvent_ContinuesWithNextEvent(t *testing.T) {
+func TestProcessBackfillEvents_RejectedEvent_ContinuesWithNextEvent(t *testing.T) {
 	s := &scriptedSink{answers: []error{nil, status(http.StatusRequestEntityTooLarge)}}
 	exp := exporterWithSink(s, http.StatusRequestEntityTooLarge)
 	before := counterValue(t, backfillMetric)
 
-	count, err := exp.processBackfillCursor(t.Context(), &fakeCursor{remaining: 3})
+	count, err := backfill(t, exp, newFakeStore(3))
 
 	require.NoError(t, err)
 	assert.Equal(t, 2, count, "the rejected event is not counted as processed")
@@ -278,10 +252,10 @@ func TestProcessBackfillCursor_RejectedEvent_ContinuesWithNextEvent(t *testing.T
 	assert.Equal(t, 3, s.calls)
 }
 
-func TestProcessBackfillCursor_UnlistedStatus_StopsBackfill(t *testing.T) {
+func TestProcessBackfillEvents_UnlistedStatus_StopsBackfill(t *testing.T) {
 	s := &scriptedSink{answers: repeat(status(http.StatusRequestEntityTooLarge), 100)}
 
-	count, err := exporterWithSink(s).processBackfillCursor(t.Context(), &fakeCursor{remaining: 3})
+	count, err := backfill(t, exporterWithSink(s), newFakeStore(3))
 
 	require.Error(t, err)
 	assert.Zero(t, count)
@@ -289,7 +263,7 @@ func TestProcessBackfillCursor_UnlistedStatus_StopsBackfill(t *testing.T) {
 }
 
 // A rejected event is a request to the sink too, so it must wait for the rate limit.
-func TestProcessBackfillCursor_RejectedEvents_KeepRateLimit(t *testing.T) {
+func TestProcessBackfillEvents_RejectedEvents_KeepRateLimit(t *testing.T) {
 	const (
 		events    = 5
 		rateLimit = 50
@@ -300,7 +274,7 @@ func TestProcessBackfillCursor_RejectedEvents_KeepRateLimit(t *testing.T) {
 	exp.cfg.Exporter.Backfill.RateLimit = rateLimit
 
 	start := time.Now()
-	_, err := exp.processBackfillCursor(t.Context(), &fakeCursor{remaining: events})
+	_, err := backfill(t, exp, newFakeStore(events))
 
 	require.NoError(t, err)
 	// A ticker keeps at most one tick, so at least all but one of the waits take a full interval.

@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 
 	"github.com/nvidia/nvsentinel/commons/pkg/celevent"
+	"github.com/nvidia/nvsentinel/commons/pkg/eventutil"
 	"github.com/nvidia/nvsentinel/commons/pkg/tracing"
 	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
@@ -35,11 +36,21 @@ import (
 	"github.com/nvidia/nvsentinel/event-exporter/pkg/sink"
 	"github.com/nvidia/nvsentinel/event-exporter/pkg/transformer"
 	"github.com/nvidia/nvsentinel/store-client/pkg/client"
+	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
+	"github.com/nvidia/nvsentinel/store-client/pkg/query"
 )
+
+const storeCloseTimeout = 10 * time.Second
+
+// errMaxEventsReached stops the paged read of the backfill. It is not a failure.
+var errMaxEventsReached = errors.New("backfill reached max_events")
+
+// OpenStoreFunc opens the store that the backfill reads. The exporter closes it after the backfill.
+type OpenStoreFunc func(ctx context.Context) (datastore.DataStore, error)
 
 type HealthEventsExporter struct {
 	cfg            *config.Config
-	dbClient       client.DatabaseClient
+	openStore      OpenStoreFunc
 	source         client.ChangeStreamWatcher
 	transformer    transformer.EventTransformer
 	sink           sink.EventSink
@@ -51,7 +62,7 @@ type HealthEventsExporter struct {
 
 func New(
 	cfg *config.Config,
-	dbClient client.DatabaseClient,
+	openStore OpenStoreFunc,
 	source client.ChangeStreamWatcher,
 	transformer transformer.EventTransformer,
 	sink sink.EventSink,
@@ -67,7 +78,7 @@ func New(
 
 	return &HealthEventsExporter{
 		cfg:            cfg,
-		dbClient:       dbClient,
+		openStore:      openStore,
 		source:         source,
 		transformer:    transformer,
 		sink:           sink,
@@ -142,21 +153,22 @@ func (e *HealthEventsExporter) runBackfill(ctx context.Context) error {
 	metrics.BackfillInProgress.Set(1)
 	defer metrics.BackfillInProgress.Set(0)
 
-	cursor, err := e.queryBackfillEvents(ctx, backfillStart, startTime)
+	store, err := e.openStore(ctx)
 	if err != nil {
 		tracing.RecordError(span, err)
 		span.SetAttributes(
 			attribute.String("event_exporter.backfill.status", "failed"),
-			attribute.String("event_exporter.error.type", "backfill_query_error"),
+			attribute.String("event_exporter.error.type", "backfill_store_error"),
 			attribute.String("event_exporter.error.message", err.Error()),
 		)
-		slog.ErrorContext(ctx, "Failed to query backfill events", "error", err)
+		slog.ErrorContext(ctx, "Failed to open the backfill store", "error", err)
 
-		return fmt.Errorf("query backfill events: %w", err)
+		return fmt.Errorf("open backfill store: %w", err)
 	}
-	defer cursor.Close(ctx)
 
-	count, err := e.processBackfillCursor(ctx, cursor)
+	defer closeBackfillStore(ctx, store)
+
+	count, err := e.processBackfillEvents(ctx, store.HealthEventStore(), backfillStart, startTime)
 	if err != nil {
 		span.SetAttributes(
 			attribute.String("event_exporter.backfill.status", "partial_success"),
@@ -165,9 +177,9 @@ func (e *HealthEventsExporter) runBackfill(ctx context.Context) error {
 			attribute.String("event_exporter.error.message", err.Error()),
 		)
 		tracing.RecordError(span, err)
-		slog.ErrorContext(ctx, "Failed to process backfill cursor", "error", err)
+		slog.ErrorContext(ctx, "Failed to process backfill events", "error", err)
 
-		return fmt.Errorf("process backfill cursor: %w", err)
+		return fmt.Errorf("process backfill events: %w", err)
 	}
 
 	metrics.BackfillDuration.Observe(time.Since(startTime).Seconds())
@@ -176,12 +188,30 @@ func (e *HealthEventsExporter) runBackfill(ctx context.Context) error {
 	return nil
 }
 
-func (e *HealthEventsExporter) queryBackfillEvents(ctx context.Context, start, end time.Time) (client.Cursor, error) {
-	ctx, span := tracing.StartSpan(ctx, "event_exporter.backfill.query")
+// closeBackfillStore uses its own deadline, because ctx can already be cancelled.
+func closeBackfillStore(ctx context.Context, store datastore.DataStore) {
+	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeCloseTimeout)
+	defer cancel()
+
+	if err := store.Close(closeCtx); err != nil {
+		slog.WarnContext(ctx, "Failed to close the backfill store", "error", err)
+	}
+}
+
+// processBackfillEvents exports the events created in [start, end), oldest first, and returns the
+// number of processed events. It reads each page with a new query and publishes only after the page
+// is in memory. A slow or unavailable sink can hold one page for longer than MongoDB keeps an idle
+// cursor open, so one cursor for the whole backfill can fail before its end.
+func (e *HealthEventsExporter) processBackfillEvents(
+	ctx context.Context, store datastore.HealthEventStore, start, end time.Time,
+) (int, error) {
+	ctx, span := tracing.StartSpan(ctx, "event_exporter.backfill.process")
 	defer span.End()
 
-	if e.cfg.Exporter.Backfill.MaxEvents <= 0 {
-		err := fmt.Errorf("invalid MaxEvents value %d: must be positive", e.cfg.Exporter.Backfill.MaxEvents)
+	backfill := e.cfg.Exporter.Backfill
+
+	if backfill.MaxEvents <= 0 {
+		err := fmt.Errorf("invalid MaxEvents value %d: must be positive", backfill.MaxEvents)
 
 		tracing.RecordError(span, err)
 		span.SetAttributes(
@@ -189,179 +219,128 @@ func (e *HealthEventsExporter) queryBackfillEvents(ctx context.Context, start, e
 			attribute.String("event_exporter.error.message", err.Error()),
 		)
 
-		return nil, err
+		return 0, err
 	}
+
+	pageSize := min(backfill.GetBatchSize(), backfill.MaxEvents)
 
 	span.SetAttributes(
 		attribute.String("event_exporter.backfill.query.start", start.Format(time.RFC3339)),
 		attribute.String("event_exporter.backfill.query.end", end.Format(time.RFC3339)),
-		attribute.Int("event_exporter.backfill.query.max_events", e.cfg.Exporter.Backfill.MaxEvents),
+		attribute.Int("event_exporter.backfill.query.max_events", backfill.MaxEvents),
+		attribute.Int("event_exporter.backfill.query.batch_size", pageSize),
 	)
-
-	filter := map[string]any{
-		"createdAt": map[string]any{
-			"$gte": start,
-			"$lt":  end,
-		},
-	}
-
-	limit := int64(e.cfg.Exporter.Backfill.MaxEvents)
-	opts := &client.FindOptions{
-		Limit: &limit,
-	}
-
-	cursor, err := e.dbClient.Find(ctx, filter, opts)
-	if err != nil {
-		tracing.RecordError(span, err)
-
-		span.SetAttributes(
-			attribute.String("event_exporter.error.type", "find_events_error"),
-			attribute.String("event_exporter.error.message", err.Error()),
-		)
-
-		slog.ErrorContext(ctx, "Failed to query events", "error", err)
-
-		return nil, fmt.Errorf("query events: %w", err)
-	}
-
-	return cursor, nil
-}
-
-func (e *HealthEventsExporter) processBackfillCursor(ctx context.Context, cursor client.Cursor) (int, error) {
-	ctx, span := tracing.StartSpan(ctx, "event_exporter.backfill.process")
-	defer span.End()
 
 	var rateLimiter *time.Ticker
 
-	useRateLimiting := e.cfg.Exporter.Backfill.RateLimit > 0
-
-	if useRateLimiting {
-		rateLimiter = time.NewTicker(time.Second / time.Duration(e.cfg.Exporter.Backfill.RateLimit))
+	if backfill.RateLimit > 0 {
+		rateLimiter = time.NewTicker(time.Second / time.Duration(backfill.RateLimit))
 		defer rateLimiter.Stop()
 	} else {
 		slog.InfoContext(ctx, "Rate limiting disabled for backfill (RateLimit=0)")
 	}
 
-	count := 0
+	read, count := 0, 0
+	window := query.New().Build(query.And(query.Gte("createdAt", start), query.Lt("createdAt", end)))
 
-	for cursor.Next(ctx) {
-		if ctx.Err() != nil {
-			slog.ErrorContext(ctx, "Context done", "error", ctx.Err())
-			tracing.RecordError(span, ctx.Err())
-			span.SetAttributes(
-				attribute.String("event_exporter.error.type", "context_done_error"),
-				attribute.String("event_exporter.error.message", ctx.Err().Error()),
-			)
+	err := store.FindHealthEventsByQueryBatched(ctx, window, pageSize,
+		func(page []datastore.HealthEventWithStatus) error {
+			for i := range page {
+				processed, err := e.processBackfillEvent(ctx, page[i].RawEvent, rateLimiter)
+				count += processed
 
-			return count, ctx.Err()
-		}
+				if err != nil {
+					return err
+				}
 
-		healthEvent, err := e.decodeBackfillEvent(ctx, cursor)
-		if err != nil {
-			slog.ErrorContext(ctx, "Failed to decode backfill event", "error", err)
+				read++
+				if read == backfill.MaxEvents {
+					return errMaxEventsReached
+				}
+			}
 
-			tracing.RecordError(span, err)
-			span.AddEvent(
-				"decode_backfill_event_error",
-				trace.WithAttributes(
-					attribute.String("event_exporter.error.type", "decode_backfill_event_error"),
-					attribute.String("event_exporter.error.message", err.Error()),
-				),
-			)
+			return nil
+		})
+	if errors.Is(err, errMaxEventsReached) {
+		slog.InfoContext(ctx, "Backfill reached max_events", "maxEvents", backfill.MaxEvents)
 
-			continue
-		}
-
-		if healthEvent == nil {
-			slog.DebugContext(ctx, "Skipping nil health event")
-			continue
-		}
-
-		if !e.shouldExport(ctx, healthEvent) {
-			continue
-		}
-
-		processed, err := e.publishBackfillEvent(ctx, healthEvent)
-		if err != nil {
-			slog.ErrorContext(ctx, "Failed to publish backfill event", "error", err)
-			tracing.RecordError(span, err)
-			span.AddEvent(
-				"publish_event_error",
-				trace.WithAttributes(
-					attribute.String("event_exporter.error.type", "publish_event_error"),
-					attribute.String("event_exporter.error.message", err.Error()),
-				),
-			)
-
-			return count, err
-		}
-
-		count += processed
-
-		if err := e.waitForRateLimit(ctx, useRateLimiting, rateLimiter); err != nil {
-			slog.ErrorContext(ctx, "Failed to wait for rate limit", "error", err)
-			tracing.RecordError(span, err)
-			span.AddEvent(
-				"wait_for_rate_limit_error",
-				trace.WithAttributes(
-					attribute.String("event_exporter.error.type", "wait_for_rate_limit_error"),
-					attribute.String("event_exporter.error.message", err.Error()),
-				),
-			)
-
-			return count, fmt.Errorf("wait for rate limit: %w", err)
-		}
-	}
-
-	if err := cursor.Err(); err != nil {
-		slog.ErrorContext(ctx, "Failed to get cursor error", "error", err)
-		tracing.RecordError(span, err)
-		span.SetAttributes(
-			attribute.String("event_exporter.error.type", "cursor_error"),
-			attribute.String("event_exporter.error.message", err.Error()),
-		)
-
-		return count, fmt.Errorf("cursor error: %w", err)
+		err = nil
 	}
 
 	span.SetAttributes(attribute.Int("event_exporter.backfill.events_processed", count))
 
+	if err != nil {
+		tracing.RecordError(span, err)
+
+		return count, err
+	}
+
 	return count, nil
 }
 
-func (e *HealthEventsExporter) decodeBackfillEvent(ctx context.Context, cursor client.Cursor) (*pb.HealthEvent, error) {
-	var healthEventWithStatus model.HealthEventWithStatus
-	if err := cursor.Decode(&healthEventWithStatus); err != nil {
-		slog.WarnContext(ctx, "Failed to decode event", "error", err)
-		return nil, err
+// processBackfillEvent publishes one stored event and returns the number of processed events. An
+// event that cannot be decoded, or that the filter drops, returns 0 without an error.
+func (e *HealthEventsExporter) processBackfillEvent(
+	ctx context.Context, rawEvent datastore.Event, rateLimiter *time.Ticker,
+) (int, error) {
+	if err := ctx.Err(); err != nil {
+		slog.ErrorContext(ctx, "Context done", "error", err)
+		return 0, err
 	}
 
-	if healthEventWithStatus.HealthEvent == nil {
-		slog.DebugContext(ctx, "Skipping nil health event")
-		return nil, nil
+	healthEventWithStatus, err := eventutil.ParseHealthEventFromEvent(rawEvent)
+	if err != nil {
+		slog.ErrorContext(ctx, "Failed to decode backfill event", "error", err)
+		recordBackfillError(ctx, "decode_backfill_event_error", err)
+
+		return 0, nil
 	}
 
-	return healthEventWithStatus.HealthEvent, nil
+	if !e.shouldExport(ctx, healthEventWithStatus.HealthEvent) {
+		return 0, nil
+	}
+
+	processed, err := e.publishBackfillEvent(ctx, healthEventWithStatus.HealthEvent)
+	if err != nil {
+		slog.ErrorContext(ctx, "Failed to publish backfill event", "error", err)
+		recordBackfillError(ctx, "publish_event_error", err)
+
+		return processed, err
+	}
+
+	if err := waitForRateLimit(ctx, rateLimiter); err != nil {
+		recordBackfillError(ctx, "wait_for_rate_limit_error", err)
+
+		return processed, fmt.Errorf("wait for rate limit: %w", err)
+	}
+
+	return processed, nil
 }
 
-func (e *HealthEventsExporter) waitForRateLimit(
-	ctx context.Context,
-	useRateLimiting bool,
-	rateLimiter *time.Ticker,
-) error {
-	if useRateLimiting {
-		select {
-		case <-ctx.Done():
-			slog.ErrorContext(ctx, "Context done", "error", ctx.Err())
-			return ctx.Err()
-		case <-rateLimiter.C:
-		}
-	} else if ctx.Err() != nil {
-		slog.ErrorContext(ctx, "Context done", "error", ctx.Err())
+// recordBackfillError adds an error of one event to the span of the backfill.
+func recordBackfillError(ctx context.Context, errorType string, err error) {
+	span := trace.SpanFromContext(ctx)
+
+	tracing.RecordError(span, err)
+	span.AddEvent(errorType, trace.WithAttributes(
+		attribute.String("event_exporter.error.type", errorType),
+		attribute.String("event_exporter.error.message", err.Error()),
+	))
+}
+
+// waitForRateLimit waits for the next tick. A nil rateLimiter means no rate limit.
+func waitForRateLimit(ctx context.Context, rateLimiter *time.Ticker) error {
+	if rateLimiter == nil {
 		return ctx.Err()
 	}
 
-	return nil
+	select {
+	case <-ctx.Done():
+		slog.ErrorContext(ctx, "Context done", "error", ctx.Err())
+		return ctx.Err()
+	case <-rateLimiter.C:
+		return nil
+	}
 }
 
 func (e *HealthEventsExporter) streamEvents(ctx context.Context) error {

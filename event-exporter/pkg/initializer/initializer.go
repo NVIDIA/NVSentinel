@@ -72,7 +72,13 @@ func InitializeAll(ctx context.Context, params Params) (*Components, error) {
 
 	cloudEventsTransformer := transformer.NewCloudEventsTransformer(cfg.Exporter.Metadata)
 
-	datastoreBundle, hasResumeToken, err := initializeDatastore(ctx)
+	datastoreConfig, err := datastore.LoadDatastoreConfig()
+	if err != nil {
+		slog.Error("Failed to load datastore config", "error", err)
+		return nil, fmt.Errorf("failed to load datastore config: %w", err)
+	}
+
+	datastoreBundle, hasResumeToken, err := initializeDatastore(ctx, datastoreConfig)
 	if err != nil {
 		slog.Error("Failed to initialize datastore", "error", err)
 		return nil, fmt.Errorf("failed to initialize datastore: %w", err)
@@ -80,7 +86,9 @@ func InitializeAll(ctx context.Context, params Params) (*Components, error) {
 
 	exp, err := exporter.New(
 		cfg,
-		datastoreBundle.DatabaseClient,
+		func(ctx context.Context) (datastore.DataStore, error) {
+			return datastore.NewDataStore(ctx, *datastoreConfig)
+		},
 		datastoreBundle.ChangeStreamWatcher,
 		cloudEventsTransformer,
 		httpSink,
@@ -134,13 +142,9 @@ func initializeOIDC(cfg *config.Config, secretPath string) (*auth.TokenProvider,
 	return tokenProvider, nil
 }
 
-func initializeDatastore(ctx context.Context) (*helper.DatastoreClientBundle, bool, error) {
-	datastoreConfig, err := datastore.LoadDatastoreConfig()
-	if err != nil {
-		slog.Error("Failed to load datastore config", "error", err)
-		return nil, false, fmt.Errorf("failed to load datastore config: %w", err)
-	}
-
+func initializeDatastore(
+	ctx context.Context, datastoreConfig *datastore.DataStoreConfig,
+) (*helper.DatastoreClientBundle, bool, error) {
 	builder := client.GetPipelineBuilder()
 	pipeline := builder.BuildAllHealthEventInsertsPipeline()
 
