@@ -136,7 +136,7 @@ Monitors for GPU fallen off events, in which the GPU stops responding or the sys
 
 #### SysLogsNICDriverError
 
-Monitors the system logs for NIC driver error patterns, for example mlx5 TX/RX timeouts and NAPI soft lockups. NVSentinel correlates the detected errors with the syslog-detection-correlation logic. The NIC Health Monitor documentation describes this logic. Enable this check together with the `nicDriverDetection` configuration.
+Monitors the system logs for NIC driver error patterns, for example mlx5 TX/RX timeouts and NAPI soft lockups. NVSentinel correlates the detected errors with the syslog-detection-correlation logic. The NIC Health Monitor documentation describes this logic. Enable this check together with the `nicDriverDetection` configuration. After a reboot, the check clears only the faults whose recommended action is a reboot; see [Clearing NIC driver conditions](../syslog-health-monitor.md#clearing-nic-driver-conditions).
 
 #### SysLogsGPUStopChannelTimeout
 

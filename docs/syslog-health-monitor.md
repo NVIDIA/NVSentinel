@@ -96,7 +96,7 @@ After a successful GPU reset, Janitor writes a syslog message. The monitor then 
 
 The monitor also sends a healthy health event when XID 154 reports the recovery action `None`. This health event clears the XID conditions for the same PCI address and GPU UUID, when the UUID is available.
 
-Without Janitor, the reset message is not available. Thus, the conditions and the related cordons can stay until the node reboots. After a reboot, the monitor sends a healthy health event for each check. These health events clear the conditions from the previous boot.
+Without Janitor, the reset message is not available. Thus, the conditions and the related cordons can stay until the node reboots. After a reboot, the monitor sends a healthy health event for each check. These health events clear the conditions from the previous boot. The NIC driver check is the exception, see the next section.
 
 ### Clearing NIC driver conditions
 
