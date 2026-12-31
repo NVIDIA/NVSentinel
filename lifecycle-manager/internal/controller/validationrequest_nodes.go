@@ -135,7 +135,7 @@ func (r *ValidationRequestReconciler) addToSessionAndCheckEligibility(ctx contex
 		return false, false, fmt.Errorf("get node %q: %w", ns.Name, err)
 	}
 
-	if err := r.updateValidationSession(ctx, ns.Name, validationRequest.Name, resolvedTests); err != nil {
+	if err := r.updateValidationSession(ctx, ns.Name, validationRequest, resolvedTests); err != nil {
 		return true, false, fmt.Errorf("ensure session on node %q: %w", ns.Name, err)
 	}
 
@@ -162,10 +162,16 @@ func (r *ValidationRequestReconciler) addToSessionAndCheckEligibility(ctx contex
 	return true, true, nil
 }
 
-func (r *ValidationRequestReconciler) updateValidationSession(ctx context.Context, nodeName,
-	validationRequestName string, tests []string) error {
+func (r *ValidationRequestReconciler) updateValidationSession(ctx context.Context, nodeName string,
+	vr *v1alpha1.ValidationRequest, tests []string) error {
+	// acceptHandoff owns registration for recovery requests. A Pending replay
+	// must not recreate a session that v1.38 already released.
+	if vr.Annotations[annotationutil.RecoveryKey] != "" {
+		return nil
+	}
+
 	return r.patchNodeWithRetry(ctx, nodeName, func(node *corev1.Node) (bool, error) {
-		return registerSession(node, validationRequestName, tests)
+		return registerSession(node, vr.Name, tests)
 	})
 }
 

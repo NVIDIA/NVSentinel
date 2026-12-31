@@ -363,12 +363,11 @@ func (r *ValidationRequestReconciler) verifyHandoff(ctx context.Context, n *core
 	return nil
 }
 
-// Verify a terminal request before deletion makes that impossible. Retire
-// only its saved identity, never a live handoff.
+// After provider cleanup, verify the deleting request while its finalizer still
+// holds it. v1.38 can consume a marker before the request reaches a terminal phase.
 func (r *ValidationRequestReconciler) retireDeletedIdentity(ctx context.Context, n *corev1.Node,
 	vr *v1alpha1.ValidationRequest) (bool, error) {
-	if n.Annotations[a.ValidationLabelsKey] == "" ||
-		(vr.Status.Phase != v1alpha1.PhaseSucceeded && vr.Status.Phase != v1alpha1.PhaseFailed) {
+	if n.Annotations[a.ValidationLabelsKey] == "" {
 		return false, nil
 	}
 
@@ -439,9 +438,17 @@ func (r *ValidationRequestReconciler) finishHandoff(ctx context.Context, n *core
 		return r.releaseSucceeded(ctx, n, vr.Name, &incoming)
 	}
 
-	// v1.38 can release the session before persisting Succeeded. Leave
-	// the identity for terminal reconciliation without reclaiming the gate.
-	if snapshotOnly && entry == nil && vr.Status.Phase == v1alpha1.PhaseRunning {
+	// v1.38 can release before persisting Succeeded, even from Pending when
+	// all tests were skipped. Keep the identity without reclaiming the gate.
+	if snapshotOnly && entry == nil && vr.Status.Phase != v1alpha1.PhaseFailed {
+		if vr.Status.Phase == v1alpha1.PhasePending {
+			// A changed batch policy must not start new work on a released node.
+			groups, _, _ := buildInitialTestGroups(vr, r.Config, map[string]bool{n.Name: true})
+			if len(groups) != 0 {
+				return false, fmt.Errorf("cannot start %q without a validation session", vr.Name)
+			}
+		}
+
 		return false, nil
 	}
 
