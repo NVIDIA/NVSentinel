@@ -1,5 +1,4 @@
-//go:build amd64_group && mongodb
-// +build amd64_group,mongodb
+//go:build (amd64_group || arm64_group) && (mongodb || postgresql)
 
 // Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
 //
@@ -33,13 +32,16 @@ import (
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 )
 
+// analyzerContextKey is the type of the context keys of this file. The contextKey type of the syslog tests builds
+// only for amd64, and this file builds for both architectures.
+type analyzerContextKey string
+
 const (
-	keyOriginalArgsContextKey contextKey = "originalArgs"
+	keyOriginalArgsContextKey analyzerContextKey = "originalArgs"
 )
 
-// All tests in this file are not yet supported for PostgreSQL.
-// So we skip them for now using a build tag (mongodb) that excludes them from PostgreSQL tests.
-// Github Issue: https://github.com/NVIDIA/NVSentinel/issues/606
+// The tests in this file run on MongoDB, with the stage rules, and on PostgreSQL, with the portable rules. The
+// Kubernetes datastore keeps no history, so the analyzer does not run there.
 
 func TestMultipleRemediationsCompleted(t *testing.T) {
 	feature := features.New("TestMultipleRemediationsCompleted").
@@ -264,7 +266,6 @@ func TestRepeatedNICRules_RepeatedNonFatalSignals_TriggersExpectedEscalations(t 
 }
 
 func TestRepeatedXIDOnSameGPU(t *testing.T) {
-	// Works with both MongoDB ($setWindowFields pipeline) and PostgreSQL (XidBurstDetector).
 	feature := features.New("TestRepeatedXIDOnSameGPU").
 		WithLabel("suite", "health-event-analyzer")
 

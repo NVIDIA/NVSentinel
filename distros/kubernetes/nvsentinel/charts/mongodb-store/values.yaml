@@ -132,12 +132,19 @@ mongodb:
       repository: docker.io/alpine/kubectl
       tag: "1.37.2"
       pullPolicy: IfNotPresent
-    # mongosh image for MongoDB shell operations
+    # mongosh image for the mongo-client container of the create-mongodb-database
+    # Job. Its script runs under `sh -c` and uses cat, sleep and mongosh, and
+    # writes to /tmp. Leave repository and tag empty for the default,
+    # docker.io/percona/percona-server-mongodb:8.0.40-17, or set both. If only
+    # one is set, the other comes from ghcr.io/rtsp/docker-mongosh:2.5.2.
     mongosh:
-      repository: ghcr.io/rtsp/docker-mongosh
-      tag: "2.5.2"
+      repository: ""
+      tag: ""
       pullPolicy: IfNotPresent
 
+  # Selected by the metrics-access NetworkPolicy, which matches on this label.
+  podLabels:
+    nvsentinel.nvidia.com/managed: "true"
   global:
     imagePullSecrets: []
   image:
@@ -370,6 +377,14 @@ mongodb:
 
   arbiter:
     enabled: false
+    # Selected by the metrics-access NetworkPolicy, which matches on this label.
+    podLabels:
+      nvsentinel.nvidia.com/managed: "true"
+
+  hidden:
+    # Selected by the metrics-access NetworkPolicy, which matches on this label.
+    podLabels:
+      nvsentinel.nvidia.com/managed: "true"
 
   metrics:
     enabled: true
@@ -414,6 +429,9 @@ psmdbVersion: ""
 validateDeployedCrVersion: false
 
 psmdb-operator:
+  # Selected by the metrics-access NetworkPolicy, which matches on this label.
+  podLabels:
+    nvsentinel.nvidia.com/managed: "true"
   nodeSelector: {}
   tolerations: []
 
@@ -424,6 +442,21 @@ psmdb-db:
     rs0:
       name: rs0
       size: 3
+      # Selected by the metrics-access NetworkPolicy, which matches on this label.
+      # The operator adds a label here only if its own labels lack the key, so
+      # this must not be a key it sets, such as app.kubernetes.io/part-of.
+      labels:
+        nvsentinel.nvidia.com/managed: "true"
+      # Off by default; labelled so that enabling one keeps it in the policy.
+      arbiter:
+        labels:
+          nvsentinel.nvidia.com/managed: "true"
+      hidden:
+        labels:
+          nvsentinel.nvidia.com/managed: "true"
+      nonvoting:
+        labels:
+          nvsentinel.nvidia.com/managed: "true"
       # Must match mongodb-store.oplogSizeMB. The operator merges this into
       # mongod.conf. Overriding this block replaces the whole string; on an
       # IPv6 cluster, a custom string must also set net.ipv6: true.
@@ -529,7 +562,8 @@ psmdb:
       repository: docker.io/alpine/kubectl
       tag: "1.37.2"
       pullPolicy: IfNotPresent
+    # Same default, override rule and requirements as mongodb.helperImages.mongosh.
     mongosh:
-      repository: ghcr.io/rtsp/docker-mongosh
-      tag: "2.5.2"
+      repository: ""
+      tag: ""
       pullPolicy: IfNotPresent

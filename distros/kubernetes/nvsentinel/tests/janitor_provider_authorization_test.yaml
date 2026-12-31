@@ -294,6 +294,7 @@ tests:
             app.kubernetes.io/name: renamed
             app.kubernetes.io/instance: nvsentinel
             app.kubernetes.io/component: janitor
+            nvsentinel.nvidia.com/managed: "true"
         template: charts/janitor/templates/deployment.yaml
       - notExists:
           path: spec.selector.matchLabels["app.kubernetes.io/component"]

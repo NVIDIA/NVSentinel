@@ -149,13 +149,14 @@ func (b *PostgreSQLPipelineBuilder) BuildProcessableHealthEventInsertsPipeline()
 // unhealthy event inserts. This is used by health-events-analyzer for pattern analysis.
 // STORE_AND_ANALYSE source events are included as analyzer input; STORE_ONLY events
 // remain observability-only and are excluded.
-// For PostgreSQL, we need to handle both INSERT and UPDATE operations because platform-connectors
-// may insert a record and then immediately update it, causing the trigger to fire UPDATE events.
+// Only inserts pass, as on MongoDB. Every status write of fault-quarantine, node-drainer and
+// fault-remediation updates the record, and an update would deliver the same event to the analyzer
+// again, which then publishes its derived event again.
 func (b *PostgreSQLPipelineBuilder) BuildProcessableNonFatalUnhealthyInsertsPipeline() datastore.Pipeline {
 	return datastore.ToPipeline(
 		datastore.D(
 			datastore.E(opMatch, datastore.D(
-				datastore.E(fieldOperationType, datastore.D(datastore.E(opIn, datastore.A(opTypeInsert, "update")))),
+				datastore.E(fieldOperationType, opTypeInsert),
 				datastore.E("fullDocument.healthevent.agent", datastore.D(datastore.E(opNE, "health-events-analyzer"))),
 				datastore.E("fullDocument.healthevent.ishealthy", false),
 				datastore.E("$or", datastore.A(

@@ -799,8 +799,8 @@ mongodb-store:
         tag: "1.37.2"
         pullPolicy: IfNotPresent
       mongosh:
-        repository: ghcr.io/rtsp/docker-mongosh
-        tag: "2.5.2"
+        repository: ""   # empty: use the default image
+        tag: ""
         pullPolicy: IfNotPresent
   psmdb:
     helperImages:
@@ -809,8 +809,8 @@ mongodb-store:
         tag: "1.37.2"
         pullPolicy: IfNotPresent
       mongosh:
-        repository: ghcr.io/rtsp/docker-mongosh
-        tag: "2.5.2"
+        repository: ""   # empty: use the default image
+        tag: ""
         pullPolicy: IfNotPresent
 ```
 
@@ -829,4 +829,26 @@ If you mirror images into a private registry, change this value. A replacement i
 These containers run as UID and GID 1001 with all capabilities dropped. The Bitnami init containers use the `runAsUser`, `runAsGroup` and `seccompProfile` from `mongodb.podSecurityContext` instead when it is enabled and sets them. On OpenShift (`global.compatibility.openshift.adaptSecurityContext` set to `force`, or `auto` on a cluster with the OpenShift security API) the chart leaves the UID and GID unset, so OpenShift assigns them from the namespace's range. The kubectl init containers of the `create-mongodb-database` Job also run with a read-only root filesystem. The Job's `mongo-client` container is unchanged. The Bitnami init containers write temporary files to `/tmp`.
 
 ##### mongosh
-Image for MongoDB shell operations and database initialization.
+Image for the `mongo-client` container of the `create-mongodb-database` Job. The Job creates the database users, collections and indexes, and resizes the oplog.
+
+When `repository` and `tag` are both empty, the image is `docker.io/percona/percona-server-mongodb:8.0.40-17`. It is available for amd64 and arm64. The setup Job for an external MongoDB uses the same default. Its image values are in `global.datastore.setupJob.image`:
+
+```yaml
+global:
+  datastore:
+    setupJob:
+      image:
+        repository: registry.example.com/percona/percona-server-mongodb
+        tag: "8.0.40-17"
+        pullPolicy: IfNotPresent
+```
+
+To use another image, set both `repository` and `tag`. If you set only one, the chart takes the other from `ghcr.io/rtsp/docker-mongosh:2.5.2`, not from the default image. For example, if you set only `tag: "8.0.40-17"`, the image is `ghcr.io/rtsp/docker-mongosh:8.0.40-17`, which does not exist. This rule also applies to `global.datastore.setupJob.image`.
+
+If you mirror images into a private registry, change these values. A replacement image needs:
+
+- `mongosh`, and a POSIX `sh` with `cat` and `sleep`.
+- Current CA certificates in the system bundle. When `global.datastore.tls.enabled` is `true` and no Secret supplies a `ca.crt`, the setup Job for an external MongoDB verifies the server certificate against this bundle.
+- Images for every node architecture you run.
+
+Both Jobs set `HOME=/tmp`, because `mongosh` writes its runtime state to the home directory. The container runs as the user that the image sets. The default image sets UID 1001. On OpenShift, the security context constraints (SCC) assign an arbitrary UID instead, and `HOME=/tmp` keeps the home directory writable for `mongosh` there too.

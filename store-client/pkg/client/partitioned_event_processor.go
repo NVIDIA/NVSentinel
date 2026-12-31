@@ -299,6 +299,8 @@ func (p *PartitionedEventProcessor) parseEvent(event Event) (*model.HealthEventW
 		return nil, "", fmt.Errorf("failed to get document ID: %w", err)
 	}
 
+	healthEventWithStatus.RecordID = recordID(event)
+
 	return &healthEventWithStatus, eventID, nil
 }
 

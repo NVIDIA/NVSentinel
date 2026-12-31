@@ -59,7 +59,8 @@ var (
 			"NVHV<kind>CollectionFailure is sent")
 	stateFile = flag.String("state-file", "/var/lib/nvhv-health-monitor/state.json",
 		"Keeps which outage events (NVHVUnreachable, NVHV<kind>CollectionFailure, actionable DCGM outages) are raised, "+
-			"the Xid window position and the boot, so a restarted monitor continues where it stopped. Empty disables it")
+			"the Xid window position, the boot and the GPU inventory, so a restarted monitor continues where it stopped. "+
+			"Empty disables it")
 	processingStrategy = flag.String("processing-strategy", "STORE_ONLY",
 		"Processing strategy of every event but NVHVXIDError and DCGM checks: STORE_ONLY (record only) or "+
 			"EXECUTE_REMEDIATION. Faults of NVHV's other checks get no recovery event, so only use "+
