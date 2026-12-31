@@ -21,7 +21,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -40,6 +42,8 @@ type harness struct {
 	m       *Monitor
 	batches [][]*pb.HealthEvent
 	failing bool
+	// rejects says which batches the platform connector refuses for good.
+	rejects func([]*pb.HealthEvent) bool
 	now     time.Time
 
 	// verdicts answer Evaluate calls in turn; the last one repeats. evalErr
@@ -63,14 +67,18 @@ func (h *harness) config() Config {
 		RequestTimeout:         time.Minute,
 		Now:                    func() time.Time { return h.now },
 		Evaluate:               h.evaluate,
-		Publish: func(_ context.Context, events []*pb.HealthEvent) error {
+		Publish: func(_ context.Context, events []*pb.HealthEvent) (bool, error) {
 			if h.failing {
-				return errors.New("publish failed")
+				return false, errors.New("publish failed")
+			}
+
+			if h.rejects != nil && h.rejects(events) {
+				return false, nil
 			}
 
 			h.batches = append(h.batches, events)
 
-			return nil
+			return true, nil
 		},
 		Xid:    XidConfig{Enabled: true, Metadata: h, Resets: h},
 		BootID: "boot-1",
@@ -876,4 +884,51 @@ func TestPascalCase(t *testing.T) {
 	} {
 		assert.Equal(t, want, pascalCase(id), id)
 	}
+}
+
+func TestSkippedChecksFollowTheLatestVerdict(t *testing.T) {
+	skip := func(id, category, reason string) verdict.Result {
+		return verdict.Result{CheckID: id, Category: category, Skipped: true, SkipReason: reason}
+	}
+	count := func(category, reason string) float64 {
+		return testutil.ToFloat64(metrics.SkippedChecks.WithLabelValues("node-1", category, reason))
+	}
+	disabled := skip("ib_port_state", "infiniband", verdict.SkipReasonCheckDisabled)
+
+	h := newHarness()
+	h.pollVerdicts(&verdict.Verdict{
+		Results: []verdict.Result{
+			skip("gpu_xid_54", "xid", verdict.SkipReasonArchUnsupported),
+			skip("gpu_xid_54", "xid", verdict.SkipReasonArchUnsupported), // of a second GPU
+			result("gpu_count", verdict.Pass),
+		},
+		Skipped: []verdict.Result{skip("gpu_xid_74", "xid", verdict.SkipReasonArchUnsupported), disabled},
+	})
+
+	assert.Equal(t, 2, testutil.CollectAndCount(metrics.SkippedChecks), "one series per category and reason")
+	assert.InDelta(t, 2, count("xid", verdict.SkipReasonArchUnsupported), 0, "each check once, from both lists")
+	assert.InDelta(t, 1, count("infiniband", verdict.SkipReasonCheckDisabled), 0)
+
+	h.poll(result("gpu_xid_54", verdict.Pass), disabled)
+
+	assert.Equal(t, 1, testutil.CollectAndCount(metrics.SkippedChecks), "checks that run again drop out")
+	assert.InDelta(t, 1, count("infiniband", verdict.SkipReasonCheckDisabled), 0)
+}
+
+func TestEvaluateDurationTimesEveryCall(t *testing.T) {
+	calls := func() uint64 {
+		m := &dto.Metric{}
+		require.NoError(t, metrics.EvaluateDuration.WithLabelValues("node-1").(prometheus.Metric).Write(m))
+
+		return m.GetHistogram().GetSampleCount()
+	}
+
+	h := newHarness()
+	before := calls()
+
+	h.pollXid(result("gpu_count", verdict.Pass))
+	h.now = h.now.Add(15 * time.Second)
+	h.fail()
+
+	assert.Equal(t, before+2, calls(), "a successful and a failed call are both timed")
 }

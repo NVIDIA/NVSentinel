@@ -428,6 +428,23 @@ tests:
     asserts:
       - notFailedTemplate: {}
 
+  - it: with Xid on, passes the default 2h boot lookback window
+    set:
+      xid.enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --xid-boot-lookback-window=2h
+
+  - it: with Xid on, passes a custom boot lookback window
+    set:
+      xid.enabled: true
+      xid.bootLookbackWindow: 6h30m
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --xid-boot-lookback-window=6h30m
+
   - it: refuses an xid.enabled that is not a boolean
     set:
       xid.enabled: "false"

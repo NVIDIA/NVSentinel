@@ -765,6 +765,32 @@ func TestRebootClearsEveryXidFault(t *testing.T) {
 	assert.Equal(t, h.now.Add(-2*time.Hour), from, "the new boot is read from 2 hours back")
 }
 
+func TestRebootReadsFromTheConfiguredLookback(t *testing.T) {
+	for name, tc := range map[string]struct {
+		lookback time.Duration
+		want     time.Duration
+	}{
+		"shorter": {lookback: 10 * time.Minute, want: 10 * time.Minute},
+		"longer":  {lookback: 6 * time.Hour, want: 6 * time.Hour},
+		"unset":   {lookback: 0, want: DefaultBootLookback},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness()
+			h.now = start.Add(100_000 * time.Second)
+
+			cfg := h.config()
+			cfg.Xid.BootLookback = tc.lookback
+			cfg.SavedState = statefile.State{XidLastToMicros: start.UnixMicro(), BootID: "boot-0"}
+			h.m = New(cfg)
+			h.poll(xidPass)
+
+			from, to := h.lastWindow(t)
+			assert.Equal(t, h.now.Add(-tc.want), from)
+			assert.LessOrEqual(t, to.Sub(from), maxXidWindow, "a long lookback is read one window per poll")
+		})
+	}
+}
+
 func TestStateWithoutABootIsThisBoot(t *testing.T) {
 	h := newHarness()
 	h.now = start.Add(15 * time.Second)
@@ -807,4 +833,103 @@ func TestXidDisabledClearsARaisedXidCollectionFailure(t *testing.T) {
 	require.Len(t, h.events(), 1)
 	assert.Equal(t, "NVHVXIDCollectionFailure", h.events()[0].CheckName)
 	assert.True(t, h.events()[0].IsHealthy)
+}
+
+// xidCount is the XID event counter of GPU 1 on the test node for one code,
+// fatality and health, under the default STORE_ONLY strategy.
+func xidCount(code string, fatal, healthy bool) float64 {
+	return xidCountFor(code, gpu1, fatal, healthy, "STORE_ONLY")
+}
+
+func xidCountFor(code, gpu string, fatal, healthy bool, strategy string) float64 {
+	return testutil.ToFloat64(metrics.XIDEvents.WithLabelValues("node-1", code, gpu,
+		strconv.FormatBool(fatal), strconv.FormatBool(healthy), strategy))
+}
+
+// One count per XID line, labelled by the code, GPU, fatality, health and
+// strategy of its event.
+func TestXIDEventsCountedByLabels(t *testing.T) {
+	h := newHarness()
+	h.m.cfg.Xid.ProcessingStrategy = pb.ProcessingStrategy_EXECUTE_REMEDIATION
+	count := func(code, gpu string, fatal, healthy bool) float64 {
+		return xidCountFor(code, gpu, fatal, healthy, "EXECUTE_REMEDIATION")
+	}
+	fatal48 := count("48", gpu1, true, false)
+	warn13 := count("13", gpu1, false, false)
+	healthy154 := count("", gpu1, false, true)
+	nvlink := count("149.NETIR", gpu1, true, false)
+	noGPU := count("46", "", true, false)
+	otherStrategy := xidCount("48", true, false)
+
+	nvlinkLine := xidLine(149, 4)
+	nvlinkLine.NVLink5 = &verdict.NVLink5Detail{SubComponent: "NETIR"}
+	noGPUResult := xidResult("gpu_xid_46", verdict.Critical, xidLine(46, 5))
+	noGPUResult.ObservedStrings = map[string]string{} // no GPU UUID from NVHV
+
+	h.pollXid(
+		xidResult("gpu_xid_48", verdict.Critical, xidLine(48, 1), xidLine(48, 2)),
+		xidResult("gpu_xid_13", verdict.Warning, xidLine(13, 3)),
+		xidResult("gpu_xid_149", verdict.Critical, nvlinkLine),
+		xidResult("gpu_xid_154", verdict.Info, recoveryLine("0x0", 6)),
+	)
+	h.gpus = nil // an event without a GPU: none in NVHV's result or the metadata file
+	h.pollXid(noGPUResult)
+
+	assert.InDelta(t, 2, count("48", gpu1, true, false)-fatal48, 0, "one per XID line, not per result")
+	assert.InDelta(t, 1, count("13", gpu1, false, false)-warn13, 0, "a warning is not fatal")
+	assert.InDelta(t, 1, count("", gpu1, false, true)-healthy154, 0, "a recovery line is a healthy event without an error code")
+	assert.InDelta(t, 1, count("149.NETIR", gpu1, true, false)-nvlink, 0, "the sub-component is in the code")
+	assert.InDelta(t, 1, count("46", "", true, false)-noGPU, 0, "no GPU, an empty gpu_uuid")
+	assert.InDelta(t, 0, xidCount("48", true, false)-otherStrategy, 0, "the strategy of the event is its own label")
+}
+
+func TestXIDEventsNotCountedWhenPublishFailsThenOnceOnRetry(t *testing.T) {
+	h := newHarness()
+	before := xidCount("64", true, false)
+	fault := xidResult("gpu_xid_64", verdict.Critical, xidLine(64, 1))
+
+	h.failing = true
+	h.pollXid(fault)
+	assert.InDelta(t, 0, xidCount("64", true, false)-before, 0, "the window is read again, so the line is counted when delivered")
+
+	h.failing = false
+	h.pollXid(fault)
+	assert.InDelta(t, 1, xidCount("64", true, false)-before, 0)
+}
+
+// A window of two batches, of which the platform connector refuses the full one
+// for good: only the event of the other batch is counted, and nothing is sent again.
+func TestXIDEventsNotCountedWhenRejected(t *testing.T) {
+	h := newHarness()
+	h.rejects = func(events []*pb.HealthEvent) bool { return len(events) == xidBatchSize }
+	before := xidCount("64", true, false)
+
+	lines := make([]verdict.XidEvent, xidBatchSize+1)
+	for i := range lines {
+		lines[i] = xidLine(64, int64(i+1))
+		lines[i].Message += strconv.Itoa(i)
+	}
+
+	h.pollXid(xidResult("gpu_xid_64", verdict.Critical, lines...))
+	assert.InDelta(t, 1, xidCount("64", true, false)-before, 0)
+
+	_, end := h.lastWindow(t)
+	h.now = h.now.Add(15 * time.Second)
+	h.poll(xidPass)
+
+	from, _ := h.lastWindow(t)
+	assert.Equal(t, end, from, "the rejected window is not read again")
+}
+
+func TestXIDEventsNotCountedForInfoOrWhenXIDDisabled(t *testing.T) {
+	h := newHarness()
+	info := xidCount("157", false, false)
+
+	h.pollXid(xidResult("gpu_xid_informational", verdict.Info, xidLine(157, 1)))
+	assert.InDelta(t, 0, xidCount("157", false, false)-info, 0, "INFO results send no event")
+
+	h.m.cfg.Xid.Enabled = false
+	fatal48 := xidCount("48", true, false)
+	h.pollXid(xidResult("gpu_xid_48", verdict.Critical, xidLine(48, 2)))
+	assert.InDelta(t, 0, xidCount("48", true, false)-fatal48, 0)
 }

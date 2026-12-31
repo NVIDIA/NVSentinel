@@ -185,12 +185,15 @@ nvhv-health-monitor:
   xid:
     enabled: false
     processingStrategy: ""  # STORE_ONLY or EXECUTE_REMEDIATION; "" uses processingStrategy
+    bootLookbackWindow: "2h"
 ```
 
 - `enabled`: `true` or `false`. Any other value, such as a quoted `"false"`, fails the render. With `true`, the monitor publishes Xid faults, and clears them on a GPU reset, a reboot or Xid 154 back to None. With `false`, it drops every Xid result, but still moves its Xid window on every poll that NVHV answers. Thus, turning it on later publishes only the Xids logged since the last poll that NVHV answered.
 - `processingStrategy`: the processing strategy of `NVHVXIDError` health events only. Thus, you can act on Xids while the other checks stay `STORE_ONLY`. Outage events, `NVHVXIDCollectionFailure` included, keep `processingStrategy`. Switching to `STORE_ONLY` leaves raised Xid faults raised.
 
-To replace the Xid check of the syslog health monitor, remove `SysLogsXIDError` from `syslog-health-monitor.enabledChecks` in the same Helm release. See [Moving from the Syslog Health Monitor](../nvhv-health-monitor.md#moving-from-the-syslog-health-monitor).
+- `bootLookbackWindow`: how far back the first XID window after a node reboot starts, as a Go duration such as `30m` or `6h`. The monitor fails to start on a value that is not a duration. The monitor reads a longer window 30 minutes per poll, oldest first, so a window of 6 hours takes 12 polls to catch up. NVHV reads only the current boot, so a window longer than the boot reads the whole boot. When you move from the syslog health monitor, set it to the value of `syslog-health-monitor.bootLookbackWindow`. The syslog health monitor reads the whole boot with `0`; for the same here, use a window longer than the node's uptime.
+
+To replace the Xid check of the syslog health monitor, remove `SysLogsXIDError` from `syslog-health-monitor.enabledChecks` in the same Helm release. See [Switching from `syslog-health-monitor` to `nvhv-health-monitor`](#switching-from-syslog-health-monitor-to-nvhv-health-monitor).
 
 ### Publishing Target
 
@@ -433,3 +436,94 @@ nodeConditionCleanup:
 After the post-upgrade cleanup job finishes, set `nodeConditionCleanup.enabled: false` and `nodeConditionCleanup.deprecatedConditions: []`.
 
 6. If you cleared a DCGM outage with monitoring off, reset its saved state before you re-enable DCGM. Set `global.nvhvHealthMonitor.enabled: false` and wait for all `nvhv-health-monitor` pods to terminate. In `state.json` under `stateHostPath`, remove only the corresponding `dcgmConnectivity` or `dcgmGpuCollection` records. Preserve the Xid window and other outages. If Xid checks must continue, re-enable `nvhv-health-monitor` with `dcgm.enabled: false`.
+
+## Switching from `syslog-health-monitor` to `nvhv-health-monitor`
+
+Use one monitor for XIDs in a cluster. The umbrella chart enforces it: `helm template`, `install` and `upgrade` fail when `nvhv-health-monitor.xid.enabled` is `true` and `SysLogsXIDError` is in `syslog-health-monitor.enabledChecks`, whatever the processing strategies are.
+
+Before switching, check the [known limitations](../nvhv-health-monitor.md#known-limitations). NVHV is not supported on Kata nodes, and checks no XID on the GPUs that it does not know, such as L40. On a cluster with such nodes, keep `SysLogsXIDError`, and leave XID detection off.
+
+1. Wait for the active `SysLogsXIDError` faults to clear. If a fault persists, repair the node and verify its health before you continue.
+2. If the NVHV Health Monitor ran on these nodes before and is now off, first turn it on with `xid.enabled: false`, and wait until the metric `nvhv_health_monitor_unreachable` is `0` on every node. Otherwise, it reads XIDs from the end of its old window and can publish again the XIDs that the syslog health monitor already reported.
+3. Switch in one Helm upgrade:
+
+   ```yaml
+   nvhv-health-monitor:
+     xid:
+       enabled: true
+       processingStrategy: EXECUTE_REMEDIATION  # to act on XIDs, as the syslog health monitor does
+
+   syslog-health-monitor:
+     enabledChecks:  # SysLogsXIDError removed
+       - SysLogsSXIDError
+       - SysLogsGPUFallenOff
+     cancellations: []  # the default rule is for SysLogsXIDError
+   ```
+
+   **Note:** The NVHV Health Monitor reads XIDs from the end of its saved XID window, or from its start time when it has none, so it does not replay older XIDs. An XID logged after its last poll before the upgrade, or during the rollout, can be reported by both monitors, or by neither if one monitor stops before the other starts. Switch in a quiet period. `enabledChecks` replaces all the checks of the syslog health monitor, so keep every other check that you enabled, such as `SysLogsNICDriverError` or `SysLogsGPUStopChannelTimeout`. Remove every `cancellations` rule for `SysLogsXIDError`: the syslog health monitor does not start when a rule names a check that is not in `enabledChecks`, and the default has one for XID 162 and 163. Wait for `kubectl rollout status daemonset/syslog-health-monitor-regular -n nvsentinel` and `kubectl rollout status daemonset/nvhv-health-monitor -n nvsentinel` to complete.
+4. Verify on a node: an XID gives one `NVHVXIDError` event and no new `SysLogsXIDError` event, and the other checks of the syslog health monitor still publish.
+5. [Check for late faults](#check-for-late-faults) from `agent: syslog-health-monitor` and `checkName: SysLogsXIDError` before you remove their conditions in step 6.
+6. Remove the retired `SysLogsXIDError` node conditions from `Node.status.conditions` in a follow-up Helm upgrade with `nodeConditionCleanup`:
+
+   ```yaml
+   nodeConditionCleanup:
+     enabled: true
+     deprecatedConditions:
+       - SysLogsXIDError
+   ```
+
+   After the post-upgrade cleanup job finishes, set `nodeConditionCleanup.enabled: false` and `nodeConditionCleanup.deprecatedConditions: []`. Otherwise, later upgrades or rollbacks delete live conditions.
+
+## Rolling Back to `syslog-health-monitor`
+
+1. Wait for the active `NVHVXIDError` faults to clear. If a fault persists, repair the node and verify its health before you continue. With XID detection off, the monitor sends no healthy event for a fault that is still open, not even after a reboot.
+2. Remove the saved XID cursor of the syslog health monitor. Otherwise, it publishes again every XID that the NVHV Health Monitor handled meanwhile. The cursor is the `SysLogsXIDError` entry of `check_last_cursors` in `/var/run/nvsentinel/syslog_monitor/state.json` on each host. The monitor rewrites this file while it runs, so stop it first:
+
+   1. Stop the syslog health monitor on all nodes with a node selector that no node matches, and wait for its pods to terminate:
+
+      ```bash
+      kubectl patch daemonset syslog-health-monitor-regular -n nvsentinel \
+        -p '{"spec":{"template":{"spec":{"nodeSelector":{"nvsentinel-paused":"true"}}}}}'
+      kubectl wait --for=delete pod -l app.kubernetes.io/name=syslog-health-monitor -n nvsentinel --timeout=5m
+      ```
+
+   2. On each node, remove only the `SysLogsXIDError` cursor, and keep the cursors of the other checks. For example, with a debug pod whose image has `sh` and `jq`:
+
+      ```bash
+      kubectl debug node/<node> -n nvsentinel --profile=sysadmin --image=<image-with-sh-and-jq> -- \
+        sh -c 'f=/host/run/nvsentinel/syslog_monitor/state.json; jq "del(.check_last_cursors.SysLogsXIDError)" "$f" > "$f.tmp" && mv "$f.tmp" "$f"'
+      ```
+
+      Check the logs of each debug pod for errors, then delete the debug pods. A node without the file needs no change.
+
+   3. Remove the node selector. The syslog health monitor starts again with the checks that stayed:
+
+      ```bash
+      kubectl patch daemonset syslog-health-monitor-regular -n nvsentinel --type=json \
+        -p '[{"op":"remove","path":"/spec/template/spec/nodeSelector/nvsentinel-paused"}]'
+      ```
+
+3. In one Helm upgrade, set `nvhv-health-monitor.xid.enabled: false`, add `SysLogsXIDError` back to `syslog-health-monitor.enabledChecks`, together with the checks that stayed, and remove the `cancellations: []` override, so that the default rule for `SysLogsXIDError` applies again. Wait for both rollouts. The NVHV Health Monitor keeps moving its XID window with XID detection off, so a later switch publishes no old XID. An XID logged during the rollout can be missed, so roll back in a quiet period.
+
+   ```yaml
+   nvhv-health-monitor:
+     xid:
+       enabled: false
+
+   syslog-health-monitor:
+     enabledChecks:
+       - SysLogsXIDError
+       - SysLogsSXIDError
+       - SysLogsGPUFallenOff
+   ```
+
+4. Verify on a node: an XID gives one `SysLogsXIDError` event and no new `NVHVXIDError` event.
+5. [Check for late faults](#check-for-late-faults) from `agent: nvhv-health-monitor` and `checkName: NVHVXIDError`, for the XID check only. Preserve any DCGM faults.
+6. Remove the retired `NVHVXIDError` node condition in a follow-up Helm upgrade with `nodeConditionCleanup`, and turn it off afterwards as in the switch:
+
+   ```yaml
+   nodeConditionCleanup:
+     enabled: true
+     deprecatedConditions:
+       - NVHVXIDError
+   ```

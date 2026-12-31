@@ -30,6 +30,7 @@ const (
 	labelGPUUUID   = "gpu_uuid"
 	labelErrorCode = "error_code"
 	labelStrategy  = "processing_strategy"
+	labelCategory  = "category"
 )
 
 // Reasons of XidProcessingErrors.
@@ -65,6 +66,15 @@ var (
 		Help: "Total number of health events delivered to the platform connector",
 	}, []string{labelNode, labelCheckName, labelFatal, labelHealthy})
 
+	// XIDEvents counts XID health events delivered to the platform connector. A
+	// code with an NVLink5 sub-component has it as a suffix, such as 149.NETIR.
+	// error_code is empty for a healthy event, and gpu_uuid when the event names
+	// no GPU.
+	XIDEvents = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "nvhv_health_monitor_xid_events_total",
+		Help: "Total number of XID health events delivered to the platform connector",
+	}, []string{labelNode, labelErrorCode, labelGPUUUID, labelFatal, labelHealthy, labelStrategy})
+
 	// XidProcessingErrors counts Xid results and GPU resets that produced no event.
 	XidProcessingErrors = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "nvhv_health_monitor_xid_processing_errors_total",
@@ -82,6 +92,22 @@ var (
 		Name: "nvhv_health_monitor_dcgm_active_faults",
 		Help: "Active DCGM watch and outage faults (1 active, 0 cleared)",
 	}, []string{labelNode, labelCheckName, labelGPUUUID, labelErrorCode, labelFatal, labelStrategy})
+
+	// EvaluateDuration is how long each NVHV Evaluate call took, whether it
+	// succeeded or failed.
+	EvaluateDuration = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "nvhv_health_monitor_evaluate_duration_seconds",
+		Help:    "Duration of NVHV Evaluate calls in seconds, successful or not",
+		Buckets: []float64{0.1, 0.5, 1, 2, 5, 10, 30, 60, 120},
+	}, []string{labelNode})
+
+	// SkippedChecks counts the checks that NVHV's latest verdict skipped. reason
+	// is NVHV's skip reason, such as SIGNAL_UNAVAILABLE_ARCHITECTURE or
+	// CHECK_DISABLED. The monitor logs the names of the checks.
+	SkippedChecks = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "nvhv_health_monitor_skipped_checks",
+		Help: "Number of checks that NVHV skipped in its latest verdict, by category and skip reason",
+	}, []string{labelNode, labelCategory, labelReason})
 
 	// DCGMSuppressedIncidents counts DCGM error codes dropped by suppression.
 	DCGMSuppressedIncidents = promauto.NewCounterVec(prometheus.CounterOpts{

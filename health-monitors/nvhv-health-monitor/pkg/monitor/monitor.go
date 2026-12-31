@@ -42,10 +42,10 @@ const UnreachableCheckName = "NVHVUnreachable"
 // lines stay unreadable for longer than CollectionFailureAfter.
 const GPUResetUnreadableCheckName = "NVHVGPUResetUnreadable"
 
-// PublishFunc delivers one batch of events. It returns nil once the batch was
-// delivered or was refused for good (sending it again would get the same
-// answer); an error means it is offered again on the next poll.
-type PublishFunc func(ctx context.Context, events []*pb.HealthEvent) error
+// PublishFunc delivers one batch of events and reports whether it was accepted.
+// A batch refused for good is not accepted and gives no error (sending it again
+// would get the same answer); an error means it is offered again on the next poll.
+type PublishFunc func(ctx context.Context, events []*pb.HealthEvent) (accepted bool, err error)
 
 // EvaluateFunc asks NVHV for a verdict.
 type EvaluateFunc func(ctx context.Context, r verdict.Request) (*verdict.Verdict, error)
@@ -74,6 +74,10 @@ type XidConfig struct {
 	Metadata GPUMetadata
 	// Resets reads the GPU reset lines, at which the window is split.
 	Resets ResetReader
+	// BootLookback is how far back the first window after a reboot starts.
+	// DefaultBootLookback when unset. A longer lookback is read 30 minutes per
+	// poll, oldest first.
+	BootLookback time.Duration
 }
 
 // Config configures a Monitor.
@@ -111,10 +115,11 @@ type Config struct {
 	Now func() time.Time
 }
 
-// rebootLookback is how far back the first window after a reboot starts, so
-// Xids logged before the monitor started are not missed. NVHV and the GPU reset
-// reader read only the current boot, so the window can start before it.
-const rebootLookback = 2 * time.Hour
+// DefaultBootLookback is how far back the first window after a reboot starts
+// when XidConfig.BootLookback is unset, so Xids logged before the monitor
+// started are not missed. NVHV and the GPU reset reader read only the current
+// boot, so the window can start before it.
+const DefaultBootLookback = 2 * time.Hour
 
 // maxXidWindow caps one poll's window. One NVHV call returns every Xid of its
 // window, so a backlog after a long outage could outlast the request timeout or
@@ -163,6 +168,9 @@ type Monitor struct {
 	// check; a kind is absent while none of its checks fails to collect.
 	collection map[string]*collectionEpisode
 
+	// skipped holds the checks that NVHV's latest verdict skipped.
+	skipped map[skippedCheck]bool
+
 	// dcgm handles dcgm_health_* watches and DCGM outages when cfg.DCGM.Enabled
 	// is true; nil when DCGM support is disabled.
 	dcgm *dcgmTracker
@@ -186,6 +194,10 @@ func New(cfg Config) *Monitor {
 
 	if cfg.ProcessingStrategy == pb.ProcessingStrategy_UNSPECIFIED {
 		cfg.ProcessingStrategy = pb.ProcessingStrategy_STORE_ONLY
+	}
+
+	if cfg.Xid.BootLookback <= 0 {
+		cfg.Xid.BootLookback = DefaultBootLookback
 	}
 
 	if cfg.Xid.ProcessingStrategy == pb.ProcessingStrategy_UNSPECIFIED {
@@ -358,7 +370,7 @@ func (m *Monitor) publishFailedResets(ctx context.Context, failed []gpureset.Res
 		return true
 	}
 
-	if !m.publishXid(ctx, m.resetEvents(failed)) {
+	if _, ok := m.publishXid(ctx, m.resetEvents(failed)); !ok {
 		return false
 	}
 
@@ -403,6 +415,7 @@ func (m *Monitor) evaluate(ctx context.Context, seg segment) bool {
 	// journal lines, not the whole boot.
 	req := verdict.Request{XidFrom: &seg.from, XidTo: &seg.to}
 
+	callStart := time.Now()
 	v, err := m.cfg.Evaluate(callCtx, req)
 
 	cancel()
@@ -410,6 +423,8 @@ func (m *Monitor) evaluate(ctx context.Context, seg segment) bool {
 	if ctx.Err() != nil {
 		return false // shutting down; not an NVHV failure
 	}
+
+	metrics.EvaluateDuration.WithLabelValues(m.cfg.NodeName).Observe(time.Since(callStart).Seconds())
 
 	if err != nil {
 		slog.Warn("NVHV Evaluate failed", "error", err)
@@ -421,6 +436,7 @@ func (m *Monitor) evaluate(ctx context.Context, seg segment) bool {
 	}
 
 	metrics.Unreachable.WithLabelValues(m.cfg.NodeName).Set(0)
+	m.updateSkippedChecks(v)
 
 	m.failingSince = time.Time{}
 
@@ -442,9 +458,14 @@ func (m *Monitor) evaluate(ctx context.Context, seg segment) bool {
 			return false
 		}
 
-		if !m.publishXid(ctx, append(m.xidEvents(v.Results), m.resetEvents(seg.resets)...)) {
+		events := m.xidEvents(v.Results)
+
+		rejected, ok := m.publishXid(ctx, append(events, m.resetEvents(seg.resets)...))
+		if !ok {
 			return false
 		}
+
+		m.countXIDs(events, rejected)
 	}
 
 	m.lastTo = seg.to
@@ -461,19 +482,27 @@ func (m *Monitor) stampBatch(events []*pb.HealthEvent) {
 	}
 }
 
-// publishXid publishes Xid events in order, in batches.
-func (m *Monitor) publishXid(ctx context.Context, events []*pb.HealthEvent) bool {
+// publishXid publishes Xid events in order, in batches. It returns the events
+// that the platform connector refused for good, and whether the poll may go on.
+func (m *Monitor) publishXid(ctx context.Context, events []*pb.HealthEvent) ([]*pb.HealthEvent, bool) {
 	m.stampBatch(events)
 
+	var rejected []*pb.HealthEvent
+
 	for batch := range slices.Chunk(events, xidBatchSize) {
-		if err := m.cfg.Publish(ctx, batch); err != nil {
+		accepted, err := m.cfg.Publish(ctx, batch)
+		if err != nil {
 			slog.Warn("Publish failed; the Xid window is read again next poll", "events", len(events), "error", err)
 
-			return false
+			return nil, false
+		}
+
+		if !accepted {
+			rejected = append(rejected, batch...)
 		}
 	}
 
-	return true
+	return rejected, true
 }
 
 // handleReachable sends the healthy NVHVUnreachable event, once, after NVHV
@@ -493,7 +522,7 @@ func (m *Monitor) handleReachable(ctx context.Context) {
 // publishOne sends a single outage event and reports whether it was delivered;
 // a failure is logged and the caller retries on the next poll.
 func (m *Monitor) publishOne(ctx context.Context, e *pb.HealthEvent) bool {
-	if err := m.cfg.Publish(ctx, []*pb.HealthEvent{e}); err != nil {
+	if _, err := m.cfg.Publish(ctx, []*pb.HealthEvent{e}); err != nil {
 		slog.Warn("Publish failed; retrying next poll", "check", e.GetCheckName(), "error", err)
 
 		return false
@@ -574,7 +603,7 @@ func (m *Monitor) handleVerdict(ctx context.Context, v *verdict.Verdict) bool {
 		sortUnhealthyFirst(events)
 		m.stampBatch(events)
 
-		if err := m.cfg.Publish(ctx, events); err != nil {
+		if _, err := m.cfg.Publish(ctx, events); err != nil {
 			if m.dcgm != nil {
 				m.dcgm.outages.keepTimers(dp.outages)
 			}
@@ -705,7 +734,7 @@ func (m *Monitor) applySavedState(s statefile.State) {
 }
 
 // handleReboot clears the previous boot's Xid faults, then reads from
-// rebootLookback back. Until that HEALTHY event is delivered,
+// Xid.BootLookback back. Until that HEALTHY event is delivered,
 // polls stop and the old boot stays saved. It reports whether the poll may go on.
 func (m *Monitor) handleReboot(ctx context.Context) bool {
 	if !m.rebootPending {
@@ -722,7 +751,7 @@ func (m *Monitor) handleReboot(ctx context.Context) bool {
 	m.rebootPending = false
 	m.bootID = m.cfg.BootID
 
-	m.lastTo = m.cfg.Now().Add(-rebootLookback)
+	m.lastTo = m.cfg.Now().Add(-m.cfg.Xid.BootLookback)
 	m.lastFailedReset = 0
 
 	m.saveState()

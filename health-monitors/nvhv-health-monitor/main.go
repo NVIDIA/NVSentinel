@@ -32,6 +32,7 @@ import (
 	"github.com/nvidia/nvsentinel/commons/pkg/logger"
 	featureflags "github.com/nvidia/nvsentinel/commons/pkg/metrics"
 	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/initializer"
+	"github.com/nvidia/nvsentinel/health-monitors/nvhv-health-monitor/pkg/monitor"
 )
 
 const defaultAgentName = "nvhv-health-monitor"
@@ -71,6 +72,9 @@ var (
 	xidProcessingStrategy = flag.String("xid-processing-strategy", "",
 		"Processing strategy of NVHVXIDError events: STORE_ONLY or EXECUTE_REMEDIATION. Empty uses "+
 			"--processing-strategy")
+	xidBootLookback = flag.Duration("xid-boot-lookback-window", monitor.DefaultBootLookback,
+		"How far back the first Xid window after a node reboot starts, so that the Xids logged before the "+
+			"monitor started are not missed. Longer windows are read 30 minutes per poll, oldest first")
 	dcgmEnabled = flag.Bool("dcgm-enabled", false,
 		"Enable DCGM passive health-watch handling (dcgm_health_* watches and DCGM outage tracking)")
 	dcgmProcessingStrategy = flag.String("dcgm-processing-strategy", "",
@@ -124,6 +128,7 @@ func run() error {
 		ProcessingStrategy:      *processingStrategy,
 		XidEnabled:              *xidEnabled,
 		XidProcessingStrategy:   *xidProcessingStrategy,
+		XidBootLookback:         *xidBootLookback,
 		DCGMEnabled:             *dcgmEnabled,
 		DCGMProcessingStrategy:  *dcgmProcessingStrategy,
 		DCGMConfigPath:          *dcgmConfigPath,
