@@ -16,7 +16,10 @@ package aws
 
 import (
 	"context"
+	"log/slog"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -256,6 +259,52 @@ func TestHandleNodeUpdate(t *testing.T) {
 			oldProviderID: providerA,
 			want:          map[string]string{},
 		},
+		{
+			name:          "node replaced under the same provider id keeps the mapping",
+			mapped:        map[string]string{"i-0a1a1a1a1a1a1a1a1": "node-a"},
+			oldUID:        "uid-1",
+			newUID:        "uid-2",
+			oldProviderID: providerA,
+			newProviderID: providerA,
+			want:          map[string]string{"i-0a1a1a1a1a1a1a1a1": "node-a"},
+		},
+		{
+			name:          "provider id removed drops the mapping",
+			mapped:        map[string]string{"i-0a1a1a1a1a1a1a1a1": "node-a"},
+			oldProviderID: providerA,
+			want:          map[string]string{},
+		},
+		{
+			name:          "provider id changed to another cloud drops the mapping",
+			mapped:        map[string]string{"i-0a1a1a1a1a1a1a1a1": "node-a"},
+			oldProviderID: providerA,
+			newProviderID: "gce://project/zone/instance",
+			want:          map[string]string{},
+		},
+		{
+			name:          "provider id changed moves the mapping",
+			mapped:        map[string]string{"i-0a1a1a1a1a1a1a1a1": "node-a"},
+			oldProviderID: providerA,
+			newProviderID: providerB,
+			want:          map[string]string{"i-0b2b2b2b2b2b2b2b2": "node-a"},
+		},
+		{
+			name:          "old provider id not in the map still maps the new one",
+			mapped:        map[string]string{},
+			oldProviderID: providerA,
+			newProviderID: providerB,
+			want:          map[string]string{"i-0b2b2b2b2b2b2b2b2": "node-a"},
+		},
+		{
+			name:          "old provider id mapped to another node stays with that node",
+			mapped:        map[string]string{"i-0a1a1a1a1a1a1a1a1": "node-b"},
+			oldProviderID: providerA,
+			newProviderID: providerB,
+			want: map[string]string{
+				"i-0a1a1a1a1a1a1a1a1": "node-b",
+				"i-0b2b2b2b2b2b2b2b2": "node-a",
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -269,6 +318,91 @@ func TestHandleNodeUpdate(t *testing.T) {
 			ni.handleNodeUpdate(oldNode, newNode)
 
 			assert.Equal(t, tt.want, ni.nodeNameToInstanceIDMap)
+		})
+	}
+}
+
+// logProbe runs probe on every log call, so a test can read the map exactly where the informer logs.
+type logProbe struct {
+	slog.Handler
+	probe func()
+}
+
+func (h logProbe) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h logProbe) Handle(context.Context, slog.Record) error {
+	h.probe()
+
+	return nil
+}
+
+func TestHandleNodeUpdate_NodeStaysMappedForReaders(t *testing.T) {
+	const (
+		providerA = "aws:///us-east-1a/i-0a1a1a1a1a1a1a1a1"
+		providerB = "aws:///us-east-1b/i-0b2b2b2b2b2b2b2b2"
+		updates   = 2000
+	)
+
+	tests := []struct {
+		name        string
+		providerIDs []string
+		replaced    bool
+	}{
+		{name: "uid changes", providerIDs: []string{providerA}, replaced: true},
+		{name: "provider id changes", providerIDs: []string{providerA, providerB}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			nodeAt := func(i int) *v1.Node {
+				node := informerTestNode("node-a", tt.providerIDs[i%len(tt.providerIDs)])
+				node.UID = "uid"
+
+				if tt.replaced {
+					node.UID = types.UID(strconv.Itoa(i))
+				}
+
+				return node
+			}
+
+			ni := &NodeInformer{nodeNameToInstanceIDMap: map[string]string{}}
+			ni.handleNodeAdd(nodeAt(0))
+
+			var missing atomic.Int64
+
+			observe := func() {
+				if len(ni.GetInstanceIDs()) != 1 {
+					missing.Add(1)
+				}
+			}
+
+			previous := slog.Default()
+			slog.SetDefault(slog.New(logProbe{Handler: slog.DiscardHandler, probe: observe}))
+			t.Cleanup(func() { slog.SetDefault(previous) })
+
+			done := make(chan struct{})
+
+			var reader sync.WaitGroup
+
+			reader.Go(func() {
+				for {
+					select {
+					case <-done:
+						return
+					default:
+						observe()
+					}
+				}
+			})
+
+			for i := range updates {
+				ni.handleNodeUpdate(nodeAt(i), nodeAt(i+1))
+			}
+
+			close(done)
+			reader.Wait()
+
+			assert.Zero(t, missing.Load())
 		})
 	}
 }
