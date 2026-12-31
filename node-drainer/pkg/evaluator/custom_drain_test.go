@@ -904,6 +904,18 @@ func TestEvaluateEventWithDatabase_CustomDrain_ReportOfListedFault(t *testing.T)
 			reportedAt: listedAt.Add(-time.Minute),
 			wantAction: ActionCancel,
 		},
+		{
+			name:       "event listed without an ID starts its own drain",
+			quarantine: []*protos.HealthEvent{{NodeName: nodeName, GeneratedTimestamp: timestamppb.New(listedAt)}},
+			reportedAt: listedAt,
+			wantAction: ActionCreateCR,
+		},
+		{
+			name:       "event in an annotation of the old format starts its own drain",
+			quarantine: &protos.HealthEvent{NodeName: nodeName, GeneratedTimestamp: timestamppb.New(listedAt)},
+			reportedAt: listedAt,
+			wantAction: ActionCreateCR,
+		},
 	}
 
 	for _, tt := range tests {

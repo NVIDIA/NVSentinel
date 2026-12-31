@@ -16,6 +16,7 @@ package evaluator
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -1565,8 +1566,8 @@ func (e *NodeDrainEvaluator) isNodeAlreadyDrained(ctx context.Context, currentEv
 	return alreadyDrained, nil, err
 }
 
-// quarantineEvents returns the events in the quarantineHealthEvent annotation of the node that have an ID. The
-// second result is false when the node has no annotation.
+// quarantineEvents returns the events in the quarantineHealthEvent annotation of the node. An event that an old
+// fault-quarantine wrote can have no ID. The second result is false when the node has no annotation.
 func (e *NodeDrainEvaluator) quarantineEvents(ctx context.Context,
 	node *v1.Node) ([]*protos.HealthEvent, bool, error) {
 	quarantineHealthEventAnnotationStr, ok := node.Annotations[common.QuarantineHealthEventAnnotationKey]
@@ -1576,11 +1577,17 @@ func (e *NodeDrainEvaluator) quarantineEvents(ctx context.Context,
 		return nil, false, nil
 	}
 
-	var healthEventsMap annotation.HealthEventsAnnotationMap
+	healthEventsMap := annotation.NewHealthEventsAnnotationMap()
 
 	err := healthEventsMap.UnmarshalJSON([]byte(quarantineHealthEventAnnotationStr))
 	if err != nil {
-		return nil, true, fmt.Errorf("failed to unmarshal quarantine annotation for node %s: %w", node.Name, err)
+		// As in fault-quarantine, also accept the old format, a single event.
+		var single protos.HealthEvent
+		if json.Unmarshal([]byte(quarantineHealthEventAnnotationStr), &single) != nil {
+			return nil, true, fmt.Errorf("failed to unmarshal quarantine annotation for node %s: %w", node.Name, err)
+		}
+
+		healthEventsMap.AddOrUpdateEvent(&single)
 	}
 
 	slog.InfoContext(ctx, "HealthEvents which are part of quarantineHealthEvent annotation",
@@ -1591,8 +1598,6 @@ func (e *NodeDrainEvaluator) quarantineEvents(ctx context.Context,
 		if len(healthEventFromAnnotation.Id) == 0 {
 			slog.ErrorContext(ctx, "HealthEvent is missing ID for database lookup, expected for old events",
 				"message", healthEventFromAnnotation.Message)
-
-			continue
 		}
 
 		events = append(events, healthEventFromAnnotation)
