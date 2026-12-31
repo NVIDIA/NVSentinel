@@ -122,24 +122,31 @@ func (r *FaultRemediationReconciler) tryEscalation(ctx context.Context, e ladder
 // startLadder sets the first tier on an event with a ladder. A ladder from which every tier was dropped leaves the
 // event as it is, so its action takes the path of an unsupported action.
 func (r *FaultRemediationReconciler) startLadder(ctx context.Context, doc *events.HealthEventDoc, key string) {
-	ladder := escalation.Ladder(doc.HealthEvent)
-	if len(ladder) == 0 {
-		return
-	}
-
-	tiers, drops := escalation.Filter(doc.HealthEvent, ladder, r.Config.RemediationClient.GetConfig().RemediationActions)
-	for _, drop := range drops {
-		slog.WarnContext(ctx, "Dropped a tier of the escalation ladder",
-			"node", doc.HealthEvent.GetNodeName(), "fault", key, "action", drop.Action, "reason", drop.Reason)
-		metrics.EscalationTiersDropped.WithLabelValues(drop.Action, drop.Reason).Inc()
-	}
-
+	tiers := r.ladderTiers(ctx, doc.HealthEvent, key)
 	if len(tiers) == 0 {
 		return
 	}
 
 	doc.Action = tiers[0]
 	doc.Escalation = &annotation.EscalationTier{Key: key, Ladder: tiers, Tier: 1}
+}
+
+// ladderTiers returns the tiers of the ladder of the event that fault-remediation can run, and logs and counts each
+// tier that it drops. It returns nil for an event without a ladder.
+func (r *FaultRemediationReconciler) ladderTiers(ctx context.Context, he *protos.HealthEvent, key string) []string {
+	ladder := escalation.Ladder(he)
+	if len(ladder) == 0 {
+		return nil
+	}
+
+	tiers, drops := escalation.Filter(he, ladder, r.Config.RemediationClient.GetConfig().RemediationActions)
+	for _, drop := range drops {
+		slog.WarnContext(ctx, "Dropped a tier of the escalation ladder",
+			"node", he.GetNodeName(), "fault", key, "action", drop.Action, "reason", drop.Reason)
+		metrics.EscalationTiersDropped.WithLabelValues(drop.Action, drop.Reason).Inc()
+	}
+
+	return tiers
 }
 
 // continueLadder handles an event of a fault that is on its ladder. The event does not start a repair of its own. It
@@ -169,23 +176,30 @@ func (r *FaultRemediationReconciler) continueLadder(ctx context.Context, e ladde
 		return res, err, true
 	}
 
-	if r.returnedByExternalSystem(current.Action(), state) {
-		slog.InfoContext(ctx, "The external system returned the node and the fault is still there, repeating its tier",
-			"node", nodeName, "fault", key, "tier", current.Tier, "action", current.Action(), "crState", state)
-		repeatTier(e.doc, key, current)
+	return r.takeStep(ctx, e, key, current, state)
+}
 
-		return ctrl.Result{}, nil, false
-	}
-
-	if current.Tier == len(current.Ladder) {
-		res, err := r.endLadder(ctx, e, key, metrics.EscalationHeldLastTier)
-
-		return res, err, true
-	}
+// takeStep takes the step of escalation.NextStep for a fault whose current tier did not fix it. state is the state of
+// the CR of the tier.
+func (r *FaultRemediationReconciler) takeStep(ctx context.Context, e ladderEvent, key string,
+	current annotation.EscalationState, state crstatus.CRState) (ctrl.Result, error, bool) {
+	nodeName := e.doc.HealthEvent.GetNodeName()
+	returned := r.returnedByExternalSystem(current.Action(), state)
+	covers := func(action string) bool { return r.drainCoversTier(e.doc, action) }
 
 	next := annotation.EscalationTier{Key: key, Ladder: current.Ladder, Tier: current.Tier + 1, Follows: current.Request()}
 
-	if next.Action() == protos.RecommendedAction_CONTACT_SUPPORT.String() {
+	switch escalation.NextStep(current.Ladder, current.Tier, returned, covers) {
+	case escalation.StepReturned:
+		logReturnedTier(ctx, nodeName, key, current.Tier, current.Action(), state)
+		repeatTier(e.doc, key, current)
+
+		return ctrl.Result{}, nil, false
+	case escalation.StepEnd:
+		res, err := r.endLadder(ctx, e, key, metrics.EscalationHeldLastTier)
+
+		return res, err, true
+	case escalation.StepHandoff:
 		if err := r.annotationManager.RecordEscalationTier(ctx, nodeName, next, "", ""); err != nil {
 			return ctrl.Result{}, err, true
 		}
@@ -195,20 +209,15 @@ func (r *FaultRemediationReconciler) continueLadder(ctx context.Context, e ladde
 		res, err := r.endLadder(ctx, e, key, metrics.EscalationHeldHandoff)
 
 		return res, err, true
-	}
-
-	if !r.drainCoversTier(e.doc, next.Action()) {
-		slog.WarnContext(ctx, "The drain of the fault does not cover its next tier, repeating the current tier",
-			"node", nodeName, "fault", key, "tier", current.Tier, "action", current.Action(),
-			"nextAction", next.Action())
-		metrics.EscalationsHeld.WithLabelValues(metrics.EscalationHeldNarrowDrain).Inc()
+	case escalation.StepNarrowDrain:
+		holdNarrowDrain(ctx, nodeName, key, current.Tier, current.Action(), next.Action())
 		repeatTier(e.doc, key, current)
 
 		return ctrl.Result{}, nil, false
+	case escalation.StepNext:
 	}
 
-	slog.InfoContext(ctx, "Moving the fault to the next tier of its escalation ladder",
-		"node", nodeName, "fault", key, "tier", next.Tier, "action", next.Action(), "failedAction", current.Action())
+	logNextTier(ctx, nodeName, key, next.Tier, next.Action(), current.Action())
 
 	e.doc.Action = next.Action()
 	e.doc.Escalation = &next
@@ -340,10 +349,7 @@ func (r *FaultRemediationReconciler) endLadder(ctx context.Context, e ladderEven
 		return ctrl.Result{}, err
 	}
 
-	slog.WarnContext(ctx, "The escalation ladder of the fault ended, leaving the node to the operator",
-		"node", nodeName, "fault", key, "reason", reason)
-	metrics.EscalationsHeld.WithLabelValues(reason).Inc()
-	metrics.EventsProcessed.WithLabelValues(metrics.CRStatusSkipped, nodeName).Inc()
+	countLadderEnd(ctx, nodeName, key, reason)
 
 	if _, err := r.Config.StateManager.UpdateNVSentinelStateNodeLabel(ctx, nodeName,
 		statemanager.RemediationFailedLabelValue, false); err != nil {
@@ -491,4 +497,33 @@ func (r *FaultRemediationReconciler) groupHeldByAnotherCR(ctx context.Context, n
 	}
 
 	return crState == crstatus.CRStateInProgress, nil
+}
+
+// The helpers below log and count the steps of a ladder in the same way in database mode and Kubernetes mode.
+
+// logReturnedTier logs a tier that runs again because the external system returned the node with the fault still there.
+func logReturnedTier(ctx context.Context, node, key string, tier int, action string, state crstatus.CRState) {
+	slog.InfoContext(ctx, "The external system returned the node and the fault is still there, repeating its tier",
+		"node", node, "fault", key, "tier", tier, "action", action, "crState", state)
+}
+
+// holdNarrowDrain logs and counts a tier that runs again because the drain of the fault does not cover the next tier.
+func holdNarrowDrain(ctx context.Context, node, key string, tier int, action, nextAction string) {
+	slog.WarnContext(ctx, "The drain of the fault does not cover its next tier, repeating the current tier",
+		"node", node, "fault", key, "tier", tier, "action", action, "nextAction", nextAction)
+	metrics.EscalationsHeld.WithLabelValues(metrics.EscalationHeldNarrowDrain).Inc()
+}
+
+// logNextTier logs a fault that moves to the next tier of its ladder.
+func logNextTier(ctx context.Context, node, key string, tier int, action, failedAction string) {
+	slog.InfoContext(ctx, "Moving the fault to the next tier of its escalation ladder",
+		"node", node, "fault", key, "tier", tier, "action", action, "failedAction", failedAction)
+}
+
+// countLadderEnd logs and counts a ladder that ended with the operator.
+func countLadderEnd(ctx context.Context, node, key, reason string) {
+	slog.WarnContext(ctx, "The escalation ladder of the fault ended, leaving the node to the operator",
+		"node", node, "fault", key, "reason", reason)
+	metrics.EscalationsHeld.WithLabelValues(reason).Inc()
+	metrics.EventsProcessed.WithLabelValues(metrics.CRStatusSkipped, node).Inc()
 }

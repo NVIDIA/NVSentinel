@@ -490,14 +490,28 @@ func remediationOf(s *v1alpha1.FaultRemediationStatus) *datastore.RemediationSta
 
 	for _, rec := range s.Remediations {
 		r.Remediations = append(r.Remediations, datastore.RemediationRecord{
-			Target:  entityOf(rec.Target),
-			Action:  rec.Action,
-			RuleSet: rec.RuleSet,
-			Fault:   datastore.OrderKey(rec.Fault),
-			Started: datastore.OrderKey(rec.StartedSeq),
-			State:   datastore.RecordState(rec.State),
-			Request: rec.Request,
-			DryRun:  rec.DryRun,
+			Target:            entityOf(rec.Target),
+			Action:            rec.Action,
+			RuleSet:           rec.RuleSet,
+			Fault:             datastore.OrderKey(rec.Fault),
+			Started:           datastore.OrderKey(rec.StartedSeq),
+			State:             datastore.RecordState(rec.State),
+			Request:           rec.Request,
+			DryRun:            rec.DryRun,
+			Escalated:         rec.Escalated,
+			Finished:          datastore.OrderKey(rec.FinishedSeq),
+			RequestNotCreated: rec.RequestNotCreated,
+		})
+	}
+
+	if s.EscalationsSession != s.Session {
+		return r // an older writer started a new session and left the escalations of an earlier one
+	}
+
+	for _, e := range s.Escalations {
+		r.Escalations = append(r.Escalations, datastore.Escalation{
+			FaultKey: e.FaultKey, Ladder: slices.Clone(e.Ladder), Tier: int(e.Tier), Request: e.Request, Ended: e.Ended,
+			DryRun: e.DryRun,
 		})
 	}
 
@@ -748,7 +762,8 @@ func drainSection(d datastore.DrainStatus, open map[datastore.OrderKey]bool) *v1
 }
 
 // remediationSection returns the stored form of r. It keeps in stopped only the order keys that open holds, in their
-// order. It keeps the fault of each record, also when the fault is not open.
+// order. It keeps the fault of each record, also when the fault is not open. It marks the escalations with the session
+// of r.
 func remediationSection(
 	r datastore.RemediationStatus, open map[datastore.OrderKey]bool,
 ) *v1alpha1.FaultRemediationStatus {
@@ -760,8 +775,20 @@ func remediationSection(
 		section.Remediations = append(section.Remediations, v1alpha1.RemediationRecord{
 			Target: crdEntity(rec.Target), Action: rec.Action, RuleSet: rec.RuleSet, Fault: int64(rec.Fault),
 			StartedSeq: int64(rec.Started), State: v1alpha1.RecordState(rec.State), Request: rec.Request,
-			DryRun: rec.DryRun,
+			DryRun: rec.DryRun, Escalated: rec.Escalated, FinishedSeq: int64(rec.Finished),
+			RequestNotCreated: rec.RequestNotCreated,
 		})
+	}
+
+	for _, e := range r.Escalations {
+		section.Escalations = append(section.Escalations, v1alpha1.Escalation{
+			FaultKey: e.FaultKey, Ladder: slices.Clone(e.Ladder), Tier: int64(e.Tier), Request: e.Request, Ended: e.Ended,
+			DryRun: e.DryRun,
+		})
+	}
+
+	if len(section.Escalations) > 0 {
+		section.EscalationsSession = r.Session
 	}
 
 	return section

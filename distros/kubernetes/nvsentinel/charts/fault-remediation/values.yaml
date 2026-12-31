@@ -167,8 +167,6 @@ maxRemediationAttempts: 0
 # USE_ESCALATION_LADDER. fault-remediation drops a tier whose action has no entry in
 # maintenance.actions, except CONTACT_SUPPORT. maxRemediationAttempts counts only the first tier.
 # When escalation is off, fault-remediation runs only the first tier of a ladder.
-# Only database mode escalates. In Kubernetes mode, fault-remediation runs only
-# the first tier.
 escalation:
   enabled: false
 

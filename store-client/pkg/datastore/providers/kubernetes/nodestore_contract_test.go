@@ -1044,7 +1044,7 @@ func TestRecordDrain_Sections_WriteTheWholeSection(t *testing.T) {
 }
 
 // RecordRemediation writes the whole section of fault-remediation, as RecordDrain does for node-drainer. Started is
-// stored as startedSeq. The write removes each seq that is not open from stopped only. A record keeps its fault, also
+// stored as startedSeq, and Finished as finishedSeq. The write removes each seq that is not open from stopped only. A record keeps its fault, also
 // when the fault is not open. The CRD refuses a lower report-again request, and the store does not raise the value.
 func TestRecordRemediation_Sections_WriteTheWholeSection(t *testing.T) {
 	gpu, crdGPU := &datastore.Entity{EntityType: "GPU", EntityValue: "3"}, &v1alpha1.Entity{Type: "GPU", Value: "3"}
@@ -1057,20 +1057,29 @@ func TestRecordRemediation_Sections_WriteTheWholeSection(t *testing.T) {
 				Remediations: []datastore.RemediationRecord{
 					{Target: gpu, Action: "COMPONENT_RESET", RuleSet: "gpu", Fault: 1, Started: 3,
 						State: datastore.RecordStateRunning, Request: "maintenance-gpu-node-1", DryRun: true},
-					{Action: "RESTART_BM", Fault: 2, Started: 2, State: datastore.RecordStatePending,
-						Request: "maintenance-gpu-node-2"},
+					{Action: "RESTART_BM", Fault: 2, Started: 2, State: datastore.RecordStateSucceeded,
+						Request: "maintenance-gpu-node-2", Escalated: true, Finished: 3},
+					{Action: "RESTART_BM", Fault: 3, Started: 3, State: datastore.RecordStateFailed,
+						Request: "maintenance-gpu-node-3", Finished: 3, RequestNotCreated: true},
 				},
 				Stopped: []datastore.OrderKey{3},
+				Escalations: []datastore.Escalation{{FaultKey: "fault-b", Ladder: []string{"COMPONENT_RESET", "RESTART_BM"},
+					Tier: 2, Request: "maintenance-gpu-node-2", Ended: true, DryRun: true}},
 			}),
 			want: &v1alpha1.FaultRemediationStatus{
 				Session: 1, ReportAgainUpTo: 2,
 				Remediations: []v1alpha1.RemediationRecord{
 					{Target: crdGPU, Action: "COMPONENT_RESET", RuleSet: "gpu", Fault: 1, StartedSeq: 3,
 						State: v1alpha1.RecordStateRunning, Request: "maintenance-gpu-node-1", DryRun: true},
-					{Action: "RESTART_BM", Fault: 2, StartedSeq: 2, State: v1alpha1.RecordStatePending,
-						Request: "maintenance-gpu-node-2"},
+					{Action: "RESTART_BM", Fault: 2, StartedSeq: 2, State: v1alpha1.RecordStateSucceeded,
+						Request: "maintenance-gpu-node-2", Escalated: true, FinishedSeq: 3},
+					{Action: "RESTART_BM", Fault: 3, StartedSeq: 3, State: v1alpha1.RecordStateFailed,
+						Request: "maintenance-gpu-node-3", FinishedSeq: 3, RequestNotCreated: true},
 				},
 				Stopped: []int64{3},
+				Escalations: []v1alpha1.Escalation{{FaultKey: "fault-b", Ladder: []string{"COMPONENT_RESET", "RESTART_BM"},
+					Tier: 2, Request: "maintenance-gpu-node-2", Ended: true, DryRun: true}},
+				EscalationsSession: 1,
 			},
 		},
 		{
@@ -1408,6 +1417,39 @@ func TestWrites_FieldsOfANewerRelease_StayAndGenerationDoesNotChange(t *testing.
 		object.Status.FaultQuarantine)
 	assert.Equal(t, &v1alpha1.NodeDrainerStatus{Session: 3, ReportAgainUpTo: 1}, object.Status.NodeDrainer)
 	assert.Equal(t, &v1alpha1.FaultRemediationStatus{Session: 3, ReportAgainUpTo: 1}, object.Status.FaultRemediation)
+}
+
+// An older fault-remediation that starts a new session keeps the escalations of the earlier session, because it does
+// not know them. The view leaves them out, so a ladder does not point at a record that the reset removed.
+func TestView_EscalationsOfAnEarlierSession_AreLeftOut(t *testing.T) {
+	escalations := []v1alpha1.Escalation{{FaultKey: "fault-a", Ladder: []string{"RESTART_BM"}, Tier: 1,
+		Request: "maintenance-1"}}
+
+	tests := []struct {
+		name    string
+		session int64
+		want    []datastore.Escalation
+	}{
+		{name: "escalations of the session", session: 2,
+			want: []datastore.Escalation{{FaultKey: "fault-a", Ladder: []string{"RESTART_BM"}, Tier: 1,
+				Request: "maintenance-1"}}},
+		{name: "escalations of an earlier session", session: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node := contractNode(t, nil)
+			contractPatchStatus(t, node, map[string]any{"faultRemediation": v1alpha1.FaultRemediationStatus{
+				Session: 2, Escalations: escalations, EscalationsSession: tt.session,
+			}})
+
+			store := contractStoreOf(t, testConfig, datastore.ConsumerFaultRemediation)
+			contractWatch(t, store)
+
+			v := contractView(t, store, node)
+			require.NotNil(t, v.Remediation)
+			assert.Equal(t, tt.want, v.Remediation.Escalations)
+		})
+	}
 }
 
 // contractWithFuture returns section as JSON fields, with the field future of a newer release.

@@ -73,14 +73,15 @@ func checkOf(agent, check string, faults ...nhv1alpha1.Fault) nhv1alpha1.CheckEn
 }
 
 // endedStatus is the status after a session that ended: fault-quarantine released the node, and node-drainer and
-// fault-remediation reset their sections. It holds nothing.
+// fault-remediation reset their sections. It holds nothing. fault-remediation keeps the session of the escalations that
+// it removed.
 func endedStatus() nhv1alpha1.NodeHealthStatus {
 	return nhv1alpha1.NodeHealthStatus{
 		FaultQuarantine: &nhv1alpha1.FaultQuarantineStatus{
 			Session: 2, State: nhv1alpha1.QuarantineStateReleased, ReportAgainUpTo: 3, EndedUpTo: 10,
 		},
 		NodeDrainer:      &nhv1alpha1.NodeDrainerStatus{Session: 2, ReportAgainUpTo: 3},
-		FaultRemediation: &nhv1alpha1.FaultRemediationStatus{Session: 2, ReportAgainUpTo: 3},
+		FaultRemediation: &nhv1alpha1.FaultRemediationStatus{Session: 2, ReportAgainUpTo: 3, EscalationsSession: 2},
 	}
 }
 
@@ -211,6 +212,11 @@ func TestNodeHealthIdle_EachHold_NeverDeletes(t *testing.T) {
 		}},
 		{name: "remediation stopped with no record", status: func(s *nhv1alpha1.NodeHealthStatus) {
 			s.FaultRemediation.Stopped = []int64{5}
+		}},
+		{name: "escalation with no record", status: func(s *nhv1alpha1.NodeHealthStatus) {
+			s.FaultRemediation.Escalations = []nhv1alpha1.Escalation{
+				{FaultKey: "GPU|79", Ladder: []string{"RESTART_VM", "CONTACT_SUPPORT"}, Tier: 2, Ended: true},
+			}
 		}},
 		{name: "quarantine annotation", annotations: map[string]string{
 			fqcommon.QuarantineHealthEventAnnotationKey: quarantineAnnotation,

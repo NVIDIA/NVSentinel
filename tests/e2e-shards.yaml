@@ -138,6 +138,9 @@ amd64-mongodb:
   # fault_quarantine_test.go
   - TestPreCordonedNodeHandling
 
+  # fault_remediation_escalation_test.go
+  - TestEscalationLadderClimbsThenHandsOff
+
   # fault_remediation_rule_sets_test.go
   - TestFaultRemediationStopRuleSet
 
@@ -268,6 +271,9 @@ amd64-kubernetes:
   - TestDontCordonNodeWithManagedByNVSentinelFalse
   - TestFaultQuarantineWithProcessingStrategy
   - TestPreCordonedNodeHandling
+
+  # fault_remediation_escalation_test.go
+  - TestEscalationLadderClimbsThenHandsOff
 
   # fault_remediation_test.go
   - TestNewCRsAreCreatedAfterFaultsAreRemediated
