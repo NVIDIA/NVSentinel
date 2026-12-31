@@ -240,7 +240,25 @@ tests:
       - failedTemplate:
           errorPattern: 'remediation must set exactly one of stop: true or action'
 
-  - it: rejects action until a later release adds it
+  - it: renders an action rule set
+    set:
+      fault-remediation.ruleSets:
+        - name: vm-replace
+          match:
+            all:
+              - kind: Node
+                expression: '"example.com/platform" in node.metadata.labels'
+          remediation:
+            action: REPLACE_VM
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '(?s)\[\[ruleSets\]\]\s+name = "vm-replace"\s+\[\[ruleSets\.match\.all\]\].*\[ruleSets\.remediation\]\s+action = "REPLACE_VM"\n'
+      - notMatchRegex:
+          path: data["config.toml"]
+          pattern: 'action = "REPLACE_VM"\s+stop = true'
+
+  - it: rejects an action that is not a key of maintenance.actions
     set:
       fault-remediation.ruleSets:
         - name: hold
@@ -249,10 +267,10 @@ tests:
               - kind: Node
                 expression: "true"
           remediation:
-            action: RESTART_VM
+            action: EXTERNAL_REPAIR
     asserts:
       - failedTemplate:
-          errorPattern: 'fault-remediation\.ruleSets\[0\]\.remediation\.action is not supported in this release'
+          errorPattern: 'fault-remediation\.ruleSets\[0\]\.remediation\.action "EXTERNAL_REPAIR" is not a key of maintenance\.actions'
 
   - it: rejects an unknown key under remediation
     set:
@@ -267,4 +285,4 @@ tests:
             maxAttempts: 3
     asserts:
       - failedTemplate:
-          errorPattern: 'remediation has unknown key "maxAttempts". This release accepts only stop'
+          errorPattern: 'remediation has unknown key "maxAttempts". Set stop: true or action'

@@ -251,6 +251,39 @@ func TestNodeStoreRemediation_StopRuleSets_StopAFaultThatTakesThePlaceOfARecord(
 	})
 }
 
+// A rule set with an action does not give a repair to a fault with the action NONE (ADR-067 step 4). The own fault of a
+// Pending record clears while the log collector of the record runs. A drained NONE fault that fault-quarantine holds
+// matches a rule set that selects the action of the record. No maintenance CR must follow, and the record fails.
+func TestNodeStoreRemediation_ActionRuleSets_NoneFaultNeverTakesThePlaceOfARecord(t *testing.T) {
+	evaluator, err := ruleset.Compile([]config.RemediationRuleSet{
+		actionRuleSet("reboot-xid-95", ruleset.KindHealthEvent, `"95" in event.errorCode`, "RESTART_BM"),
+	})
+	require.NoError(t, err)
+
+	node := scenarioNode(t, "fr-none-stand-in")
+	s := startRemediation(t, remediationOptions{LogCollector: true, RuleSets: evaluator})
+
+	own := scenarioFault(node, protos.RecommendedAction_RESTART_BM)
+	seq := scenarioDrain(t, s, node, nil, own)
+
+	scenarioWaitState(t, s, node, seq, v1alpha1.RecordStatePending, "the drained fault gets a Pending record")
+	scenarioWaitJobs(t, node, 1)
+
+	none := scenarioFault(node, protos.RecommendedAction_NONE, scenarioOnGPU(scenarioGPU(2)), scenarioCode("95"))
+	s.apply(t, none)
+	noneSeq := scenarioSeqOf(t, s, node, none)
+	s.quarantine(t, node) // fault-quarantine holds both faults
+	s.apply(t, scenarioHealthy(own))
+	s.drained(t, node, nil, noneSeq)
+
+	// The log collector of the record ends. A NONE fault that fault-quarantine does not hold queues the next pass.
+	scenarioCompleteJobs(t, node)
+	s.apply(t, scenarioFault(node, protos.RecommendedAction_NONE, scenarioOnGPU(scenarioGPU(9))))
+
+	scenarioWaitState(t, s, node, seq, v1alpha1.RecordStateFailed, "the record of the cleared fault must fail")
+	scenarioNever(t, func() string { return scenarioRequestsDiff(node, rebootNodeGVR) })
+}
+
 // A fault with its own record keeps the decision of the record, as an event with a recorded decision does in database
 // mode. So only a candidate with no own record of the mode of fault-remediation runs the stop rule sets.
 func TestStopCandidate_Records_KeepTheirDecision(t *testing.T) {
@@ -289,7 +322,7 @@ func TestStopCandidate_Records_KeepTheirDecision(t *testing.T) {
 			p := &nodePass{name: "unit-stop", v: v, node: &corev1.Node{}, held: unitHeld(reset)}
 			d := &decisions{next: copySection(v.Remediation)}
 
-			outcome, decided := r.stopCandidate(t.Context(), p, d, reset)
+			outcome, decided, _ := r.ruleSetCandidate(t.Context(), p, d, reset)
 			assert.Equal(t, tt.want, decided && outcome == outcomeStopped)
 			assert.Equal(t, tt.want, slices.Contains(d.next.Stopped, reset.Order), "a stop lists the fault in stopped")
 		})

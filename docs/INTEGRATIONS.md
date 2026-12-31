@@ -599,7 +599,7 @@ The templates use Go template syntax. They can use `.HealthEvent` (the full heal
 | `.ApiGroup`          | string  | API group from the matching `maintenance.actions` entry |
 | `.Version`           | string  | API version from the matching `maintenance.actions` entry |
 | `.Kind`              | string  | Resource kind from the matching `maintenance.actions` entry |
-| `.RecommendedAction` | int     | Numeric action code, for example `2` (`COMPONENT_RESET`) or `15` (`RESTART_VM`) |
+| `.RecommendedAction` | int     | Numeric code of the action that the CR runs, for example `2` (`COMPONENT_RESET`) or `15` (`RESTART_VM`). A rule set or an escalation tier can select an action other than the action of the health event |
 | `.NodeName`          | string  | Name of the node that requires remediation   |
 | `.HealthEventID`     | string  | Unique ID of the triggering health event     |
 | `.Namespace`         | string  | Namespace from the matching `maintenance.actions` entry |

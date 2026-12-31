@@ -47,10 +47,15 @@ type ladderEvent struct {
 	store          datastore.HealthEventStore
 }
 
-// selectAction sets the action of the event. An event on an escalation ladder gets the action of its tier (see
-// tryEscalation), and any other event its recorded or own action. It returns (result, err, true) when the escalation
-// finishes the event.
+// selectAction sets the action of the event. A rule set's action wins: the event does not start or move a ladder, but
+// it waits for a tier that still owns the node (see tryHoldForLadder). An event on an escalation ladder gets the action
+// of its tier (see tryEscalation), and any other event its recorded or own action. It returns (result, err, true) when
+// the escalation finishes the event.
 func (r *FaultRemediationReconciler) selectAction(ctx context.Context, e ladderEvent) (ctrl.Result, error, bool) {
+	if e.doc.RuleSet != "" {
+		return r.tryHoldForLadder(ctx, e)
+	}
+
 	if res, err, done := r.tryEscalation(ctx, e); done {
 		return res, err, true
 	}
@@ -85,6 +90,83 @@ func (r *FaultRemediationReconciler) tryEscalation(ctx context.Context, e ladder
 		return ctrl.Result{}, nil, false
 	}
 
+	state, res, err, done := r.escalationStateOf(ctx, e)
+	if done {
+		return res, err, true
+	}
+
+	key := escalation.Key(e.doc.HealthEvent)
+
+	current, ok := state.Escalations[key]
+	if !ok {
+		r.startLadder(ctx, e.doc, key)
+
+		return ctrl.Result{}, nil, false
+	}
+
+	return r.continueLadder(ctx, e, key, current)
+}
+
+// tryHoldForLadder returns (result, err, true) when the ladder of the fault keeps an event whose action a rule set
+// selected. The rule set replaces the choice of the next tier. It does not take the node from a repair that has it:
+//   - A tier whose CR runs holds the event, and a tier that succeeded closes an event stored during its repair.
+//   - A tier that handed the node to the operator or to an external system keeps the node, until the external system
+//     returns it.
+//
+// Otherwise the tier is over, also when it was the last one, and the action of the rule set runs.
+func (r *FaultRemediationReconciler) tryHoldForLadder(ctx context.Context, e ladderEvent) (ctrl.Result, error, bool) {
+	if !r.Config.RemediationClient.GetConfig().Escalation.Enabled {
+		return ctrl.Result{}, nil, false
+	}
+
+	state, res, err, done := r.escalationStateOf(ctx, e)
+	if done {
+		return res, err, true
+	}
+
+	key := escalation.Key(e.doc.HealthEvent)
+
+	current, ok := state.Escalations[key]
+	if !ok {
+		return ctrl.Result{}, nil, false
+	}
+
+	return r.holdForTier(ctx, e, key, current)
+}
+
+// holdForTier is tryHoldForLadder for a fault that is on its ladder.
+func (r *FaultRemediationReconciler) holdForTier(ctx context.Context, e ladderEvent, key string,
+	current annotation.EscalationState) (ctrl.Result, error, bool) {
+	current, err := r.resolvePending(ctx, e.doc.HealthEvent.GetNodeName(), key, current)
+	if err != nil {
+		return ctrl.Result{}, err, true
+	}
+
+	if current.Request() == "" {
+		res, err := r.endLadder(ctx, e, key, metrics.EscalationHeldHandoff)
+
+		return res, err, true
+	}
+
+	crState, res, err, done := r.tierFailed(ctx, e, current)
+	if done {
+		return res, err, true
+	}
+
+	if escalation.IsHandoff(current.Action(), r.Config.RemediationClient.GetConfig().RemediationActions) &&
+		!r.returnedByExternalSystem(current.Action(), crState) {
+		res, err := r.endLadder(ctx, e, key, metrics.EscalationHeldLastTier)
+
+		return res, err, true
+	}
+
+	return ctrl.Result{}, nil, false
+}
+
+// escalationStateOf returns the remediation state of the node of the event. It returns (nil, result, err, true) when
+// the state cannot be read, or when the node is gone and the event is closed.
+func (r *FaultRemediationReconciler) escalationStateOf(ctx context.Context, e ladderEvent) (
+	*annotation.RemediationStateAnnotation, ctrl.Result, error, bool) {
 	nodeName := e.doc.HealthEvent.GetNodeName()
 
 	state := e.prepared
@@ -100,23 +182,14 @@ func (r *FaultRemediationReconciler) tryEscalation(ctx context.Context, e ladder
 
 		res, err := r.markEventTerminalAndProcessed(ctx, e.store, e.eventWithToken, e.watcher, nodeName, false)
 
-		return res, err, true
+		return nil, res, err, true
 	}
 
 	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to read the escalation state of node %s: %w", nodeName, err), true
+		return nil, ctrl.Result{}, fmt.Errorf("failed to read the escalation state of node %s: %w", nodeName, err), true
 	}
 
-	key := escalation.Key(e.doc.HealthEvent)
-
-	current, ok := state.Escalations[key]
-	if !ok {
-		r.startLadder(ctx, e.doc, key)
-
-		return ctrl.Result{}, nil, false
-	}
-
-	return r.continueLadder(ctx, e, key, current)
+	return state, ctrl.Result{}, nil, false
 }
 
 // startLadder sets the first tier on an event with a ladder. A ladder from which every tier was dropped leaves the

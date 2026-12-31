@@ -347,14 +347,21 @@ func TestHandleRemediationEvent_PartialDrainDoesNotCoverAction_KeepsFinishedCR(t
 // The check does not stop events that it covers. Each event reaches the CR check, which finds the node
 // deleted and closes the event.
 func TestHandleRemediationEvent_DrainCoversAction_Continues(t *testing.T) {
+	resetAndRestart := scopedResetConfig()
+	resetAndRestart.RemediationActions["RESTART_BM"] = config.MaintenanceResource{EquivalenceGroup: "restart"}
+
 	tests := []struct {
 		name     string
 		config   *config.TomlConfig
 		decision *protos.DrainDecision
+		skip     bool   // drainOverrides.skip, for which node-drainer records no drain decision
+		ruleSet  string // the rule set that selected RESTART_BM
 	}{
 		{name: "partial drain of the GPU that the action resets", config: scopedResetConfig(), decision: partialDrain("GPU-1")},
 		{name: "full drain before an action on the full node", decision: &protos.DrainDecision{Method: model.DrainMethodBuiltIn}},
 		{name: "event drained before drain decisions were recorded"},
+		{name: "skipped drain before a rule set's action on the full node", config: resetAndRestart, skip: true,
+			ruleSet: "restart"},
 	}
 
 	for _, tt := range tests {
@@ -377,6 +384,12 @@ func TestHandleRemediationEvent_DrainCoversAction_Continues(t *testing.T) {
 			}
 			mockWatcher := &MockChangeStreamWatcher{}
 			doc := componentResetDoc("covered-event", nodeName, "GPU-1", tt.decision)
+			doc.HealthEvent.DrainOverrides = &protos.BehaviourOverrides{Skip: tt.skip}
+
+			if tt.ruleSet != "" {
+				doc.RuleSet, doc.Action = tt.ruleSet, "RESTART_BM"
+			}
+
 			eventWithToken := datastore.EventWithToken{
 				Event:       testRawHealthEvent("covered-event", nodeName, protos.RecommendedAction_COMPONENT_RESET),
 				ResumeToken: []byte("resume-token"),

@@ -41,20 +41,24 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 
 {{/*
 fault-remediation.ruleSets.validate checks the remediation outcome. It prints nothing.
-Call it after nvsentinel.ruleSets.validate. This release accepts only stop: true.
-A stop rule set can use Node and HealthEvent rules, so a stop can depend on the fault.
+Call it after nvsentinel.ruleSets.validate, which checks that the outcome sets exactly one of
+stop: true and action. An action must be a key of maintenance.actions.
+A rule set can use Node and HealthEvent rules, so the outcome can depend on the fault.
 */}}
 {{- define "fault-remediation.ruleSets.validate" -}}
 {{- $path := .path -}}
+{{- $actions := .actions | default dict -}}
 {{- range $i, $ruleSet := .ruleSets -}}
 {{- $at := printf "%s[%d]" $path $i -}}
 {{- $remediation := $ruleSet.remediation -}}
-{{- if hasKey $remediation "action" -}}
-{{- fail (printf "%s.remediation.action is not supported in this release. Set remediation.stop to true." $at) -}}
-{{- end -}}
 {{- range $key, $_ := $remediation -}}
-{{- if ne $key "stop" -}}
-{{- fail (printf "%s.remediation has unknown key %q. This release accepts only stop." $at $key) -}}
+{{- if not (has $key (list "stop" "action")) -}}
+{{- fail (printf "%s.remediation has unknown key %q. Set stop: true or action." $at $key) -}}
+{{- end -}}
+{{- end -}}
+{{- if hasKey $remediation "action" -}}
+{{- if not (hasKey $actions (toString $remediation.action)) -}}
+{{- fail (printf "%s.remediation.action %q is not a key of maintenance.actions." $at (toString $remediation.action)) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

@@ -891,3 +891,30 @@ func TestRequestName_Templates_NeedAMetadataName(t *testing.T) {
 		})
 	}
 }
+
+// TestTemplateDataFromEvent_ActionCodeOfTheSelectedAction checks that .RecommendedAction is the code of the selected
+// action, not of the event, so a template that branches on the code renders the operation of the selected entry.
+func TestTemplateDataFromEvent_ActionCodeOfTheSelectedAction(t *testing.T) {
+	tests := []struct {
+		name     string
+		selected string
+		want     protos.RecommendedAction
+	}{
+		{name: "the action of the event", selected: "COMPONENT_RESET", want: protos.RecommendedAction_COMPONENT_RESET},
+		{name: "a built-in action selected in place of the event's", selected: "REPLACE_VM",
+			want: protos.RecommendedAction_REPLACE_VM},
+		{name: "a custom action", selected: "EXTERNAL_REPAIR", want: protos.RecommendedAction_CUSTOM},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			he := &protos.HealthEvent{NodeName: "node-a", RecommendedAction: protos.RecommendedAction_COMPONENT_RESET}
+
+			data := templateDataFromEvent(he, "event-a", "", "", tt.selected, "", config.MaintenanceResource{})
+			assert.Equal(t, tt.want, data.RecommendedAction)
+			assert.Equal(t, tt.selected, data.RecommendedActionName)
+			assert.Equal(t, protos.RecommendedAction_COMPONENT_RESET, data.HealthEvent.GetRecommendedAction(),
+				"the event itself is unchanged")
+		})
+	}
+}
