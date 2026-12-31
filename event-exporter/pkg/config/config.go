@@ -29,6 +29,7 @@ import (
 const (
 	defaultSinkTimeout    = 30 * time.Second
 	defaultBackfillMaxAge = 720 * time.Hour
+	defaultBatchSize      = 500
 	defaultInitialBackoff = 1 * time.Second
 	defaultMaxBackoff     = 60 * time.Second
 )
@@ -121,6 +122,18 @@ func (c *BackfillConfig) GetMaxAge() time.Duration {
 	}
 
 	return d
+}
+
+// GetBatchSize returns the number of events that the backfill reads with one query.
+func (c *BackfillConfig) GetBatchSize() int {
+	if c.BatchSize <= 0 {
+		slog.Warn("Backfill batch size is not positive, using the default",
+			"batchSize", c.BatchSize, "default", defaultBatchSize)
+
+		return defaultBatchSize
+	}
+
+	return c.BatchSize
 }
 
 func (c *FailureHandlingConfig) GetInitialBackoff() time.Duration {
