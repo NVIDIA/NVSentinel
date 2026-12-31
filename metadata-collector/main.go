@@ -244,6 +244,8 @@ func carryOverFailedSteps(path string, metadata *model.GPUMetadata, failedSteps 
 			}
 
 			metadata.NICTopology = previous.NICTopology
+			metadata.NICTopologyPCIAddresses = previous.NICTopologyPCIAddresses
+
 			for i := range metadata.GPUs {
 				metadata.GPUs[i].NUMANode = previous.GPUs[i].NUMANode
 			}

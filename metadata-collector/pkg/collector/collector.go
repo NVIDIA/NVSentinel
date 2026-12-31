@@ -39,11 +39,84 @@ type NICTopoCollector interface {
 	Collect(ctx context.Context) (*nic.TopoMatrix, error)
 }
 
-// defaultNICTopoCollector runs nvidia-smi and parses the output.
-type defaultNICTopoCollector struct{}
+const (
+	// maxTopoRuns bounds the nvidia-smi topo -m runs of one Collect.
+	maxTopoRuns = 3
+	// maxSettleReads bounds the reads of the RDMA device names while
+	// waiting for a rename to finish, one per settleInterval.
+	maxSettleReads = 5
+	settleInterval = time.Second
+)
 
-func (defaultNICTopoCollector) Collect(ctx context.Context) (*nic.TopoMatrix, error) {
-	output, err := nic.RunTopoCommand(ctx)
+// defaultNICTopoCollector runs nvidia-smi and parses the output.
+type defaultNICTopoCollector struct {
+	runTopo       func(context.Context) (string, error)
+	readAddresses func() (map[string]string, error)
+	sleep         func(context.Context, time.Duration) error
+}
+
+// Collect runs nvidia-smi topo -m and pairs each NIC in the matrix with
+// the PCI address it had during the run. RDMA devices can be renamed at
+// any time, so the device names are read before and after the run. If
+// they differ, Collect waits until two reads in a row agree and runs the
+// command again. If the names do not settle, it returns the last matrix
+// without PCI addresses. Renames that are undone within one run leave the
+// two reads equal and are not detected.
+func (d *defaultNICTopoCollector) Collect(ctx context.Context) (*nic.TopoMatrix, error) {
+	var unsettled *nic.TopoMatrix
+
+	for run := 1; run <= maxTopoRuns; run++ {
+		before, beforeErr := d.readAddresses()
+
+		matrix, err := d.collectMatrix(ctx)
+		if err != nil {
+			if unsettled != nil && ctx.Err() == nil {
+				slog.Warn("nvidia-smi topo -m failed after RDMA devices were renamed, "+
+					"publishing the previous NIC topology without PCI addresses", "error", err)
+
+				return unsettled, nil
+			}
+
+			return nil, err
+		}
+
+		after, afterErr := d.readAddresses()
+		if err := errors.Join(beforeErr, afterErr); err != nil {
+			slog.Warn("Could not read RDMA device PCI addresses, publishing the NIC topology without them",
+				"error", err)
+
+			return matrix, nil
+		}
+
+		if maps.Equal(before, after) {
+			matrix.PCIAddresses = pciAddressesOf(matrix.NICs, after)
+			return matrix, nil
+		}
+
+		unsettled = matrix
+
+		if run == maxTopoRuns {
+			break
+		}
+
+		settled, err := d.waitForSettledNames(ctx, after)
+		if err != nil {
+			return nil, err
+		}
+
+		if !settled {
+			break
+		}
+	}
+
+	slog.Warn("RDMA devices were renamed while nvidia-smi topo -m ran, " +
+		"publishing the NIC topology without PCI addresses")
+
+	return unsettled, nil
+}
+
+func (d *defaultNICTopoCollector) collectMatrix(ctx context.Context) (*nic.TopoMatrix, error) {
+	output, err := d.runTopo(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("run nvidia-smi topo -m: %w", err)
 	}
@@ -56,9 +129,59 @@ func (defaultNICTopoCollector) Collect(ctx context.Context) (*nic.TopoMatrix, er
 	return matrix, nil
 }
 
+// waitForSettledNames reads the RDMA device names every settleInterval
+// until two reads in a row agree, starting from last.
+func (d *defaultNICTopoCollector) waitForSettledNames(ctx context.Context, last map[string]string) (bool, error) {
+	for range maxSettleReads {
+		if err := d.sleep(ctx, settleInterval); err != nil {
+			return false, fmt.Errorf("wait for RDMA device names to settle: %w", err)
+		}
+
+		current, err := d.readAddresses()
+		if err == nil && maps.Equal(last, current) {
+			return true, nil
+		}
+
+		last = current
+	}
+
+	return false, nil
+}
+
+// pciAddressesOf returns the PCI address of each NIC that has one.
+func pciAddressesOf(nics []string, addresses map[string]string) map[string]string {
+	out := make(map[string]string, len(nics))
+
+	for _, name := range nics {
+		if addr, ok := addresses[name]; ok {
+			out[name] = addr
+		}
+	}
+
+	return out
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 // NewDefaultTopoCollector returns the production NICTopoCollector.
 func NewDefaultTopoCollector() NICTopoCollector {
-	return defaultNICTopoCollector{}
+	return &defaultNICTopoCollector{
+		runTopo: nic.RunTopoCommand,
+		readAddresses: func() (map[string]string, error) {
+			return nic.ReadPCIAddresses(nic.SysClassInfinibandPath)
+		},
+		sleep: sleepContext,
+	}
 }
 
 type nvmlClient interface {
@@ -204,6 +327,8 @@ func (c *Collector) populateNICTopology(ctx context.Context, metadata *model.GPU
 	for _, name := range matrix.NICs {
 		metadata.NICTopology[name] = projectRelationships(matrix.Relationships[name], metadata, columns)
 	}
+
+	metadata.NICTopologyPCIAddresses = matrix.PCIAddresses
 
 	slog.Info("Populated NIC topology matrix",
 		"gpus", len(matrix.GPUs),

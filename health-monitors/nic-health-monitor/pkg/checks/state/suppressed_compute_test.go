@@ -23,11 +23,20 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/nvidia/nvsentinel/data-models/pkg/model"
 	pb "github.com/nvidia/nvsentinel/data-models/pkg/protos"
 	"github.com/nvidia/nvsentinel/health-monitors/nic-health-monitor/pkg/checks"
 	"github.com/nvidia/nvsentinel/health-monitors/nic-health-monitor/pkg/config"
 	"github.com/nvidia/nvsentinel/health-monitors/nic-health-monitor/pkg/topology"
 )
+
+func multiPlaneMetadata() *model.GPUMetadata {
+	return &model.GPUMetadata{
+		GPUs:                    []model.GPUInfo{{PCIAddress: "0000:0f:00.0"}},
+		NICTopology:             map[string][]string{"mlx5_0": {"PIX"}},
+		NICTopologyPCIAddresses: map[string]string{"mlx5_0": "0000:03:00.0"},
+	}
+}
 
 // newMultiPlaneStateCheck models a compute device and its four-plane SMI
 // alias on the same PCI function. Only mlx5_0 appears in the topology matrix.
@@ -55,7 +64,7 @@ func newMultiPlaneStateCheck(
 
 		return names, err
 	}
-	classifier := buildClassifier(t, reader, []string{"0000:0f:00.0"}, map[string][]string{"mlx5_0": {"PIX"}})
+	classifier := loadClassifier(t, reader, multiPlaneMetadata())
 	require.Equal(t, topology.RoleCompute, classifier.RoleOf("mlx5_0"))
 	require.Equal(t, topology.RoleStorage, classifier.RoleOf("smi0"), "the alias must have no topology evidence")
 	cfg := &config.Config{StateCheck: config.StateCheckConfig{ReportSuppressedAfter: reportAfter}}
@@ -181,6 +190,24 @@ func TestState_SuppressedPort_MultiPlaneCard_StorageAliasWithoutComputeMemberSta
 		t.Run(layer, func(t *testing.T) {
 			check, node, clock := newMultiPlaneStateCheck(t, layer, false, testReportAfter)
 			delete(node.ib, "mlx5_0")
+			assert.Empty(t, runPoll(t, check))
+			assert.Empty(t, suppressionTimers(t, check))
+
+			clock.Advance(24 * time.Hour)
+			assert.Empty(t, runPoll(t, check), "a storage-only card must remain exempt")
+		})
+	}
+}
+
+func TestState_SuppressedPort_MultiPlaneCard_AliasClassifiedAloneStaysExempt(t *testing.T) {
+	for _, layer := range bothLayers {
+		t.Run(layer, func(t *testing.T) {
+			// The monitor starts while mlx5_0 is missing, so smi0 is classified
+			// alone on the function the file records for mlx5_0.
+			_, node, _ := newMultiPlaneStateCheck(t, layer, false, testReportAfter)
+			delete(node.ib, "mlx5_0")
+			check, clock := newLayerCheckWithMetadata(t, layer, node, multiPlaneMetadata(), testReportAfter,
+				freshStateManager(t), suppressedStart, false)
 			assert.Empty(t, runPoll(t, check))
 			assert.Empty(t, suppressionTimers(t, check))
 

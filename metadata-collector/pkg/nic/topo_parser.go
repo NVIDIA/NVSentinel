@@ -68,11 +68,15 @@ var (
 // GPUNUMANodes[i] is the NUMA Affinity value for GPUs[i], parsed from
 // the trailing column in each GPU data row. A value of -1 means the
 // column was missing or unparseable.
+//
+// PCIAddresses maps each NIC to its PCI address during the run. It is not
+// set by ParseTopoMatrix.
 type TopoMatrix struct {
 	GPUs          []string
 	NICs          []string
 	GPUNUMANodes  []int
 	Relationships map[string][]string
+	PCIAddresses  map[string]string
 }
 
 // RunTopoCommand runs `nvidia-smi topo -m` and returns its stdout.

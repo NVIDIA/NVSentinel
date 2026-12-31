@@ -98,7 +98,8 @@ func goodRun() *model.GPUMetadata {
 				{LinkID: 0, RemotePCIAddress: "0000:05:00.0", RemoteLinkID: 35},
 			}},
 		},
-		NICTopology: map[string][]string{"mlx5_0": {"PIX", "SYS"}},
+		NICTopology:             map[string][]string{"mlx5_0": {"PIX", "SYS"}},
+		NICTopologyPCIAddresses: map[string]string{"mlx5_0": "0000:0c:00.0"},
 	}
 }
 
@@ -110,6 +111,7 @@ func failedRun(steps ...string) *model.GPUMetadata {
 		switch step {
 		case collector.StepTopo:
 			metadata.NICTopology = nil
+			metadata.NICTopologyPCIAddresses = nil
 			for i := range metadata.GPUs {
 				metadata.GPUs[i].NUMANode = -1
 			}
@@ -178,6 +180,7 @@ func TestCarryOverFailedSteps(t *testing.T) {
 			carried:  []string{collector.StepTopo},
 			want: func(m *model.GPUMetadata) {
 				m.NICTopology = goodRun().NICTopology
+				m.NICTopologyPCIAddresses = goodRun().NICTopologyPCIAddresses
 				m.GPUs[0].NUMANode, m.GPUs[1].NUMANode = 0, 1
 			},
 		},
