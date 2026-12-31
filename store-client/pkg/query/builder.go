@@ -25,6 +25,11 @@ import (
 
 const (
 	mongoIDFieldName = "_id"
+
+	// healthEventNodeNameField is the node name of a health event in the stored document.
+	healthEventNodeNameField = "healthevent.nodename"
+	// healthEventNodeNameColumn is the health_events column that holds the same node name.
+	healthEventNodeNameColumn = "node_name"
 )
 
 // Builder provides a database-agnostic query builder
@@ -120,6 +125,16 @@ func Lte(field string, value any) Condition {
 // In creates an IN condition (field IN (values...))
 func In(field string, values []any) Condition {
 	return &inCondition{field: field, values: values}
+}
+
+// HealthEventNodeName creates a condition that matches the health events of one node. On
+// MongoDB it is the same filter as Eq on healthevent.nodename. On PostgreSQL it compares the
+// indexed node_name column, which the store fills from that field when it inserts the event,
+// so a lookup reads only the rows of the node. Eq on healthevent.nodename compares the
+// document instead, which the recovery identity index covers together with the agent, the
+// component class and the check name.
+func HealthEventNodeName(nodeName string) Condition {
+	return &healthEventNodeNameCondition{nodeName: nodeName}
 }
 
 // --- Logical Operators ---
@@ -333,6 +348,26 @@ func (c *inCondition) ToSQL(paramNum int) (string, []any, int) {
 	sql := fmt.Sprintf("%s IN (%s)", sqlField, strings.Join(placeholders, ", "))
 
 	return sql, args, paramNum + len(c.values)
+}
+
+// --- Health Event Node Name Condition ---
+
+type healthEventNodeNameCondition struct {
+	nodeName string
+}
+
+func (c *healthEventNodeNameCondition) ToMongo() map[string]any {
+	return Eq(healthEventNodeNameField, c.nodeName).ToMongo()
+}
+
+func (c *healthEventNodeNameCondition) ToSQL(paramNum int) (string, []any, int) {
+	// An event stored without a node name has an empty node_name but no name in the
+	// document, so an empty name keeps the document comparison.
+	if c.nodeName == "" {
+		return Eq(healthEventNodeNameField, c.nodeName).ToSQL(paramNum)
+	}
+
+	return fmt.Sprintf("%s = $%d", healthEventNodeNameColumn, paramNum), []any{c.nodeName}, paramNum + 1
 }
 
 // --- AND Condition ---

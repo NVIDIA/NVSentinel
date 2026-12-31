@@ -61,7 +61,6 @@ import (
 )
 
 const (
-	fieldNodeName        = "healthevent.nodename"
 	fieldNodeQuarantined = "healtheventstatus.nodequarantined"
 	fieldCreatedAt       = "createdAt"
 )
@@ -304,7 +303,7 @@ func isStatus(event *datastore.HealthEventWithStatus, status model.Status) bool 
 // or end one.
 func sessionBoundaryQuery(nodeName string) datastore.QueryBuilder {
 	return query.New().Build(query.And(
-		query.Eq(fieldNodeName, nodeName),
+		query.HealthEventNodeName(nodeName),
 		query.In(fieldNodeQuarantined, sessionMarkerStatuses()),
 	))
 }
@@ -314,7 +313,7 @@ func sessionBoundaryQuery(nodeName string) datastore.QueryBuilder {
 // time, such as another event of the same batch.
 func sessionEventsQuery(nodeName string, start time.Time) datastore.QueryBuilder {
 	return query.New().Build(query.And(
-		query.Eq(fieldNodeName, nodeName),
+		query.HealthEventNodeName(nodeName),
 		query.Gte(fieldCreatedAt, start),
 		query.In(fieldNodeQuarantined, sessionEventStatuses()),
 	))
@@ -324,7 +323,7 @@ func sessionEventsQuery(nodeName string, start time.Time) datastore.QueryBuilder
 // lastEnd, or all of them when lastEnd is nil. Greater-than leaves out an event that shares
 // the time of lastEnd, because such an event can belong to the session that lastEnd closed.
 func eventsAfterEndQuery(nodeName string, lastEnd *datastore.HealthEventWithStatus) datastore.QueryBuilder {
-	conditions := []query.Condition{query.Eq(fieldNodeName, nodeName)}
+	conditions := []query.Condition{query.HealthEventNodeName(nodeName)}
 	if lastEnd != nil {
 		conditions = append(conditions, query.Gt(fieldCreatedAt, lastEnd.CreatedAt))
 	}

@@ -33,14 +33,16 @@ type fakeSessionEndFinder struct {
 	events    []datastore.HealthEventWithStatus
 	err       error
 	callCount int
+	lastQuery datastore.QueryBuilder
 }
 
 // FindLatestHealthEventByQuery mimics the datastore's server-side sort+limit by
 // returning the configured event with the newest non-zero CreatedAt (or nil).
 func (f *fakeSessionEndFinder) FindLatestHealthEventByQuery(
-	_ context.Context, _ datastore.QueryBuilder,
+	_ context.Context, builder datastore.QueryBuilder,
 ) (*datastore.HealthEventWithStatus, error) {
 	f.callCount++
+	f.lastQuery = builder
 
 	if f.err != nil {
 		return nil, f.err
@@ -184,4 +186,27 @@ func TestQuarantineSessionEndedZeroTimestampSkipsLookup(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, ended)
 	assert.Equal(t, 0, finder.callCount, "zero-timestamp candidates should not trigger a lookup")
+}
+
+// On PostgreSQL the session-end lookup reads the node's rows through the indexed node_name column.
+// Comparing the node name inside each document read the whole health_events table instead.
+func TestLookupLatestSessionEnd_PostgreSQL_ScopesTheNodeByNodeNameColumn(t *testing.T) {
+	finder := &fakeSessionEndFinder{}
+
+	_, err := newQuarantineSessionResolver(finder).lookupLatestSessionEnd(context.Background(), "node-a")
+	require.NoError(t, err)
+	require.NotNil(t, finder.lastQuery)
+
+	sessionEnds := []any{string(model.UnQuarantined), string(model.Cancelled)}
+
+	sql, args := finder.lastQuery.ToSQL()
+	assert.Equal(t, "(node_name = $1) AND (COALESCE(document->'healtheventstatus'->>'nodequarantined', "+
+		"document->'healtheventstatus'->>'nodeQuarantined') IN ($2, $3))", sql)
+	assert.Equal(t, append([]any{"node-a"}, sessionEnds...), args)
+
+	// MongoDB keeps the filter on the document field.
+	assert.Equal(t, map[string]any{
+		"healthevent.nodename":              "node-a",
+		"healtheventstatus.nodequarantined": map[string]any{"$in": sessionEnds},
+	}, finder.lastQuery.ToMongo())
 }

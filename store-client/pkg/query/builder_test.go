@@ -487,3 +487,69 @@ func TestBuilder_RealWorldQueries(t *testing.T) {
 		assert.Equal(t, []any{"health-events-analyzer"}, args)
 	})
 }
+
+func TestHealthEventNodeName_PostgreSQLUsesNodeNameColumn(t *testing.T) {
+	documentNodeName := "COALESCE(document->'healthevent'->>'nodename', document->'healthevent'->>'nodeName')"
+
+	tests := []struct {
+		name         string
+		nodeName     string
+		expectedSQL  string
+		expectedArgs []any
+	}{
+		{
+			name:         "node name compares the node_name column",
+			nodeName:     "gpu-node-1",
+			expectedSQL:  "node_name = $1",
+			expectedArgs: []any{"gpu-node-1"},
+		},
+		{
+			name:         "empty node name compares the document",
+			nodeName:     "",
+			expectedSQL:  documentNodeName + " = $1",
+			expectedArgs: []any{""},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			builder := New().Build(HealthEventNodeName(tt.nodeName))
+
+			sql, args := builder.ToSQL()
+			assert.Equal(t, tt.expectedSQL, sql)
+			assert.Equal(t, tt.expectedArgs, args)
+
+			// MongoDB gets the same filter as Eq on the document field.
+			assert.Equal(t, New().Build(Eq("healthevent.nodename", tt.nodeName)).ToMongo(), builder.ToMongo())
+		})
+	}
+}
+
+func TestHealthEventNodeName_InNodeLookup(t *testing.T) {
+	// The session-end lookup of node-drainer's cold start.
+	statuses := []any{"UnQuarantined", "Cancelled"}
+	builder := New().Build(And(
+		HealthEventNodeName("gpu-node-1"),
+		In("healtheventstatus.nodequarantined", statuses),
+	))
+	quarantined := "COALESCE(document->'healtheventstatus'->>'nodequarantined', " +
+		"document->'healtheventstatus'->>'nodeQuarantined') IN "
+
+	sql, args := builder.ToSQL()
+	assert.Equal(t, "(node_name = $1) AND ("+quarantined+"($2, $3))", sql)
+	assert.Equal(t, []any{"gpu-node-1", "UnQuarantined", "Cancelled"}, args)
+
+	// An UPDATE numbers the filter after its SET values.
+	sql, args = builder.ToSQLWithOffset(4)
+	assert.Equal(t, "(node_name = $4) AND ("+quarantined+"($5, $6))", sql)
+	assert.Equal(t, []any{"gpu-node-1", "UnQuarantined", "Cancelled"}, args)
+
+	assert.Equal(t, map[string]any{
+		"healthevent.nodename":              "gpu-node-1",
+		"healtheventstatus.nodequarantined": map[string]any{"$in": statuses},
+	}, builder.ToMongo())
+	assert.Equal(t, New().Build(And(
+		Eq("healthevent.nodename", "gpu-node-1"),
+		In("healtheventstatus.nodequarantined", statuses),
+	)).ToMongo(), builder.ToMongo())
+}
