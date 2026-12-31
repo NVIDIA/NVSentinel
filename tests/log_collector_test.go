@@ -52,7 +52,42 @@ func TestLogCollectorFailure(t *testing.T) {
 		client, err := c.NewClient()
 		require.NoError(t, err, "failed to create kubernetes client")
 
+		quarantineBackup, err := helpers.BackupConfigMap(ctx, client, "fault-quarantine", helpers.NVSentinelNamespace)
+		require.NoError(t, err)
+
+		drainerBackup, err := helpers.BackupConfigMap(ctx, client, "node-drainer", helpers.NVSentinelNamespace)
+		require.NoError(t, err)
+
+		restoreCtx := context.WithValue(context.WithoutCancel(ctx), helpers.CELKeyConfigMapBackup, quarantineBackup)
+		restoreCtx = context.WithValue(restoreCtx, helpers.FRKeyNodeDrainerConfigMapBackup, drainerBackup)
+
+		// Teardown does not run after a failed Setup, so restore the configs only here. Each restore restarts a
+		// Deployment. The cleanups are separate, so that a failed restore does not stop the other one.
+		drainerAttempted := false
+
+		t.Cleanup(func() {
+			// If the fault-quarantine config fails to apply, the node-drainer config is unchanged.
+			if !drainerAttempted {
+				return
+			}
+
+			cleanupCtx, cancel := context.WithTimeout(restoreCtx, helpers.EventuallyWaitTimeout)
+			defer cancel()
+
+			helpers.RestoreNodeDrainerConfig(cleanupCtx, t, c)
+		})
+
+		t.Cleanup(func() {
+			cleanupCtx, cancel := context.WithTimeout(restoreCtx, helpers.EventuallyWaitTimeout)
+			defer cancel()
+
+			helpers.RestoreQuarantineConfig(cleanupCtx, t, c)
+		})
+
 		ctx = helpers.ApplyQuarantineConfig(ctx, t, c, "data/basic-matching-configmap.yaml")
+
+		// Set this before the call, because the call can change the config and then fail.
+		drainerAttempted = true
 		ctx = helpers.ApplyNodeDrainerConfig(ctx, t, c, "data/nd-all-modes.yaml")
 
 		// Clean up old log-collector jobs from previous tests to avoid confusion
@@ -148,9 +183,6 @@ func TestLogCollectorFailure(t *testing.T) {
 		namespaceName := ctx.Value(keyNamespace).(string)
 		err = helpers.DeleteNamespace(ctx, t, client, namespaceName)
 		assert.NoError(t, err, "failed to delete workloads namespace")
-
-		helpers.RestoreQuarantineConfig(ctx, t, c)
-		helpers.RestoreNodeDrainerConfig(ctx, t, c)
 
 		return ctx
 	})
