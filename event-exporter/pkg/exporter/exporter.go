@@ -16,8 +16,10 @@ package exporter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -60,6 +62,8 @@ func New(
 	if err != nil {
 		return nil, fmt.Errorf("compile filter expression: %w", err)
 	}
+
+	metrics.PreInitialize(cfg.Exporter.FailureHandling.SkipStatusCodes)
 
 	return &HealthEventsExporter{
 		cfg:            cfg,
@@ -277,7 +281,8 @@ func (e *HealthEventsExporter) processBackfillCursor(ctx context.Context, cursor
 			continue
 		}
 
-		if err := e.publishWithRetry(ctx, healthEvent); err != nil {
+		processed, err := e.publishBackfillEvent(ctx, healthEvent)
+		if err != nil {
 			slog.ErrorContext(ctx, "Failed to publish backfill event", "error", err)
 			tracing.RecordError(span, err)
 			span.AddEvent(
@@ -291,9 +296,7 @@ func (e *HealthEventsExporter) processBackfillCursor(ctx context.Context, cursor
 			return count, err
 		}
 
-		count++
-
-		metrics.BackfillEventsProcessed.Inc()
+		count += processed
 
 		if err := e.waitForRateLimit(ctx, useRateLimiting, rateLimiter); err != nil {
 			slog.ErrorContext(ctx, "Failed to wait for rate limit", "error", err)
@@ -443,7 +446,7 @@ func (e *HealthEventsExporter) consumeAndDispatch(
 
 // processEvent handles a single change stream event: unmarshal, skip if
 // invalid, or publish. Returns nil for skipped events (unmarshal errors,
-// nil documents) so the token writer advances the resume token. Returns
+// nil documents, events that the sink rejected) so the token writer advances the resume token. Returns
 // a non-nil error only for fatal publish failures.
 func (e *HealthEventsExporter) processEvent(ctx context.Context, rawEvent client.Event) error {
 	healthEventWithStatus, err := unmarshalHealthEventWithStatus(ctx, rawEvent)
@@ -471,7 +474,16 @@ func (e *HealthEventsExporter) processEvent(ctx context.Context, rawEvent client
 	ctx, span := tracing.StartSpanWithLinkFromTraceContext(ctx, traceID, parentSpanID, "event_exporter.process_event")
 	defer span.End()
 
-	return e.publishWithRetry(ctx, healthEventWithStatus.HealthEvent)
+	err = e.publishWithRetry(ctx, healthEventWithStatus.HealthEvent)
+
+	var rejected *rejectedError
+	if errors.As(err, &rejected) {
+		logSkippedStreamEvent(ctx, rejected, rawEvent, healthEventWithStatus.HealthEvent)
+
+		return nil
+	}
+
+	return err
 }
 
 func (e *HealthEventsExporter) publishWithRetry(ctx context.Context, event *pb.HealthEvent) error {
@@ -518,6 +530,10 @@ func (e *HealthEventsExporter) publishWithRetry(ctx context.Context, event *pb.H
 			return true, nil
 		}
 
+		if rejected := e.asRejection(publishErr); rejected != nil {
+			return false, rejected
+		}
+
 		attempt++
 		slog.WarnContext(ctx, "Publish failed, retrying",
 			"attempt", attempt,
@@ -530,6 +546,16 @@ func (e *HealthEventsExporter) publishWithRetry(ctx context.Context, event *pb.H
 
 		return false, nil
 	})
+
+	var rejected *rejectedError
+	if errors.As(err, &rejected) {
+		tracing.RecordError(span, rejected)
+		span.SetAttributes(attribute.String("event_exporter.publish.failed_reason", "rejected_by_sink"))
+		metrics.EventsRejected.WithLabelValues(strconv.Itoa(rejected.status)).Inc()
+
+		return rejected
+	}
+
 	if err != nil {
 		tracing.RecordError(span, err)
 		span.SetAttributes(

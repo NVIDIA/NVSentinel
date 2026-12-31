@@ -17,7 +17,9 @@ package sink
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -33,6 +35,7 @@ func TestPublish(t *testing.T) {
 		serverStatus int
 		tokenStatus  int
 		wantErr      bool
+		wantStatus   int
 		validateFunc func(t *testing.T, r *http.Request)
 	}{
 		{
@@ -70,6 +73,13 @@ func TestPublish(t *testing.T) {
 			serverStatus: http.StatusInternalServerError,
 			tokenStatus:  http.StatusOK,
 			wantErr:      true,
+		},
+		{
+			name:         "request entity too large",
+			serverStatus: http.StatusRequestEntityTooLarge,
+			tokenStatus:  http.StatusOK,
+			wantErr:      true,
+			wantStatus:   http.StatusRequestEntityTooLarge,
 		},
 		{
 			name:         "token fetch failure",
@@ -119,6 +129,17 @@ func TestPublish(t *testing.T) {
 			if (err != nil) != tt.wantErr {
 				t.Errorf("Publish() error = %v, wantErr %v", err, tt.wantErr)
 			}
+
+			if tt.wantStatus != 0 {
+				var statusErr *StatusError
+				if !errors.As(err, &statusErr) {
+					t.Fatalf("Publish() error = %v, want a StatusError", err)
+				}
+
+				if statusErr.Code != tt.wantStatus {
+					t.Errorf("status = %d, want %d", statusErr.Code, tt.wantStatus)
+				}
+			}
 		})
 	}
 }
@@ -166,6 +187,98 @@ func TestPublish_TokenAfterFailure(t *testing.T) {
 
 			if gotTokens[1] != tt.wantToken {
 				t.Errorf("second Publish() sent %q, want %q", gotTokens[1], tt.wantToken)
+			}
+		})
+	}
+}
+
+func TestPublish_StatusAfterRedirect(t *testing.T) {
+	tests := []struct {
+		name           string
+		redirectStatus int
+		wantMethod     string
+		wantEvent      bool
+		wantStatusErr  bool
+	}{
+		{
+			name:           "302 changes the POST to a GET without the event",
+			redirectStatus: http.StatusFound,
+			wantMethod:     http.MethodGet,
+		},
+		{
+			name:           "307 repeats the POST with the event",
+			redirectStatus: http.StatusTemporaryRedirect,
+			wantMethod:     http.MethodPost,
+			wantEvent:      true,
+			wantStatusErr:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprint(w, `{"access_token": "token", "expires_in": 3600}`)
+			}))
+			defer tokenServer.Close()
+
+			var (
+				gotMethod string
+				gotBody   []byte
+			)
+
+			mux := http.NewServeMux()
+			mux.HandleFunc("/events", func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, "/moved", tt.redirectStatus)
+			})
+			mux.HandleFunc("/moved", func(w http.ResponseWriter, r *http.Request) {
+				gotMethod = r.Method
+
+				var err error
+				if gotBody, err = io.ReadAll(r.Body); err != nil {
+					t.Errorf("Failed to read the redirected request: %v", err)
+				}
+
+				w.WriteHeader(http.StatusBadRequest)
+			})
+
+			server := httptest.NewServer(mux)
+			defer server.Close()
+
+			event := &transformer.CloudEvent{ID: "test-event-id"}
+
+			wantBody := ""
+			if tt.wantEvent {
+				sent, err := json.Marshal(event)
+				if err != nil {
+					t.Fatalf("Failed to marshal event: %v", err)
+				}
+
+				wantBody = string(sent)
+			}
+
+			tokenProvider := auth.NewTokenProvider(tokenServer.URL, "client-id", "client-secret", "scope", false)
+			sink := NewHTTPSink(server.URL+"/events", 10*time.Second, tokenProvider, false, 1)
+
+			err := sink.Publish(context.Background(), event)
+			if err == nil {
+				t.Fatal("Publish() error = nil, want an error")
+			}
+
+			if gotMethod != tt.wantMethod {
+				t.Errorf("redirected request method = %q, want %q", gotMethod, tt.wantMethod)
+			}
+
+			if string(gotBody) != wantBody {
+				t.Errorf("redirected request body = %q, want %q", gotBody, wantBody)
+			}
+
+			var statusErr *StatusError
+			if got := errors.As(err, &statusErr); got != tt.wantStatusErr {
+				t.Fatalf("Publish() error = %v, is a StatusError = %v, want %v", err, got, tt.wantStatusErr)
+			}
+
+			if tt.wantStatusErr && statusErr.Code != http.StatusBadRequest {
+				t.Errorf("status = %d, want %d", statusErr.Code, http.StatusBadRequest)
 			}
 		})
 	}
