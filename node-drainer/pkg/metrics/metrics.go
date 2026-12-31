@@ -40,6 +40,12 @@ const (
 	ErrorTypeRecordedBuiltInNoPodPolicies   = "recorded_builtin_no_pod_policies"
 	ErrorTypeRecordedDrainMethodUnknown     = "recorded_drain_method_unknown"
 	ErrorTypeRecordDrainDecision            = "record_drain_decision_error"
+	// ErrorTypeQuarantineSessionLookup means the quarantine session could not be read.
+	// node-drainer stores nothing and tries the event again.
+	ErrorTypeQuarantineSessionLookup = "quarantine_session_lookup_error"
+	// ErrorTypeRecordedRuleSetMissing means a recorded BuiltIn rule set is no longer configured.
+	// The method stays as recorded and the drain uses the top-level lists.
+	ErrorTypeRecordedRuleSetMissing = "recorded_rule_set_missing"
 )
 
 var (
@@ -187,9 +193,19 @@ var (
 		[]string{labelNode},
 	)
 
-	// RuleSets counts the wins and the evaluation errors of each stop rule set.
+	// RuleSets counts the wins and the evaluation errors of each stop and method rule set.
 	// node-drainer uses the default Prometheus registry.
 	RuleSets = ruleset.NewMetrics("node-drainer")
+
+	// SessionMethodReused counts events that kept the drain method an earlier event of the
+	// quarantine session selected. The label is that method.
+	SessionMethodReused = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "node_drainer_session_method_reused_total",
+			Help: "Events that used the drain method an earlier event of the quarantine session selected.",
+		},
+		[]string{"method"},
+	)
 
 	// CustomDrainCRDNotFound tracks failures when custom drain CRD is not found
 	CustomDrainCRDNotFound = promauto.NewCounterVec(

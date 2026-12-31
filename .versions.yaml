@@ -121,7 +121,7 @@ testing_tools:
 # Cluster Dependencies
 cluster:
   # renovate: datasource=helm depName=kube-prometheus-stack depType=cluster
-  prometheus_operator: '96.9.1'
+  prometheus_operator: '96.11.0'
   # renovate: datasource=helm depName=gpu-operator depType=cluster
   gpu_operator: 'v26.7.3'
   # renovate: datasource=helm depName=cert-manager depType=cluster

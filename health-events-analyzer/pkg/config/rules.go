@@ -105,8 +105,42 @@ func (r *HealthEventsAnalyzerRule) compileWhen() error {
 type TomlConfig struct {
 	// Registers rule_matched_entity_total. Off by default because entity
 	// labels raise cardinality (GPU × GPC × TPC × SM per node).
-	RuleMatchedEntityMetricEnabled bool                       `toml:"ruleMatchedEntityMetricEnabled"`
-	Rules                          []HealthEventsAnalyzerRule `toml:"rules"`
+	RuleMatchedEntityMetricEnabled bool `toml:"ruleMatchedEntityMetricEnabled"`
+	// RuleMatchedEntityTypes are the entity types that rule_matched_entity_total uses as labels. The chart sets
+	// them. With none, the metric records nothing.
+	RuleMatchedEntityTypes []string                   `toml:"ruleMatchedEntityTypes"`
+	Rules                  []HealthEventsAnalyzerRule `toml:"rules"`
+}
+
+// MetricEntityType reports whether rule_matched_entity_total uses the entity type as a label. The comparison
+// ignores case.
+func (c *TomlConfig) MetricEntityType(entityType string) bool {
+	for _, t := range c.RuleMatchedEntityTypes {
+		if strings.EqualFold(strings.TrimSpace(t), entityType) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func validateMetricEntityTypes(types []string) error {
+	seen := make(map[string]bool, len(types))
+
+	for _, t := range types {
+		key := strings.ToLower(strings.TrimSpace(t))
+
+		switch {
+		case key == "":
+			return fmt.Errorf("ruleMatchedEntityTypes has an empty entity type")
+		case seen[key]:
+			return fmt.Errorf("ruleMatchedEntityTypes lists %q twice", t)
+		}
+
+		seen[key] = true
+	}
+
+	return nil
 }
 
 // Compile compiles the when expression of every stage rule and every portable rule. LoadTomlConfig calls it, so
@@ -143,6 +177,11 @@ func LoadTomlConfig(path string) (*TomlConfig, error) {
 
 	if err := cfg.Compile(); err != nil {
 		return nil, fmt.Errorf("invalid rule in TOML config %s: %w", path, err)
+	}
+
+	if cfg.RuleMatchedEntityMetricEnabled && len(cfg.RuleMatchedEntityTypes) == 0 {
+		slog.Warn("rule_matched_entity_total is enabled, but ruleMatchedEntityTypes lists no entity type, "+
+			"so the metric records nothing", "path", path)
 	}
 
 	return &cfg, nil
@@ -197,9 +236,13 @@ func (c *TomlConfig) HasAnnotationRecovery() bool {
 	return false
 }
 
-// Validate checks the recovery contract. CEL expressions are compiled separately;
-// stages and processing strategies remain validated at evaluation/publication time.
+// Validate checks the entity types of rule_matched_entity_total and the recovery contract. CEL expressions are
+// compiled separately; stages and processing strategies remain validated at evaluation/publication time.
 func (c *TomlConfig) Validate() error {
+	if err := validateMetricEntityTypes(c.RuleMatchedEntityTypes); err != nil {
+		return err
+	}
+
 	keys := make(map[string]string)
 
 	for _, rule := range c.Rules {

@@ -94,7 +94,7 @@ In [Kubernetes mode](kubernetes-mode.md), fault-quarantine does not emit `fault_
 
 ## Node Drainer Module
 
-In [Kubernetes mode](kubernetes-mode.md), node-drainer does not emit `node_drainer_events_received_total`, `node_drainer_event_handling_duration_seconds`, `node_drainer_queue_items_assigned_total` and `node_drainer_cancelled_event_total`. `node_drainer_queue_depth` stays `0`. `node_drainer_pod_eviction_duration_seconds` and `node_drainer_awaiting_completion_event_timestamp_seconds` count from the start of the drain. For the queue of node-drainer, see [Node Queue Metrics](#node-queue-metrics).
+In [Kubernetes mode](kubernetes-mode.md), node-drainer does not emit `node_drainer_events_received_total`, `node_drainer_event_handling_duration_seconds`, `node_drainer_queue_items_assigned_total`, `node_drainer_cancelled_event_total` and `node_drainer_session_method_reused_total`. `node_drainer_queue_depth` stays `0`. `node_drainer_pod_eviction_duration_seconds` and `node_drainer_awaiting_completion_event_timestamp_seconds` count from the start of the drain. For the queue of node-drainer, see [Node Queue Metrics](#node-queue-metrics).
 
 ### Event Processing Metrics
 
@@ -104,7 +104,8 @@ In [Kubernetes mode](kubernetes-mode.md), node-drainer does not emit `node_drain
 | `node_drainer_events_replayed_total` | Counter | - | Total number of in-progress health events replayed at startup |
 | `node_drainer_events_processed_total` | Counter | `drain_status`, `node`, `drain_scope` | Total number of health events processed, by drain status outcome and drain scope. Drain status values: `drained`, `cancelled`, `skipped`, `stopped` |
 | `node_drainer_cancelled_event_total` | Counter | `node`, `check_name` | Total number of cancelled drain events (because of a manual uncordon or a healthy recovery) |
-| `node_drainer_processing_errors_total` | Counter | `error_type`, `node` | Total number of errors during event processing and node draining |
+| `node_drainer_processing_errors_total` | Counter | `error_type`, `node` | Total number of errors during event processing and node draining. The `quarantine_session_lookup_error` type means that node-drainer could not read the quarantine session of the node from the datastore. node-drainer does not drain for that health event, and tries the health event again |
+| `node_drainer_session_method_reused_total` | Counter | `method` | Total number of health events that use the drain method of an earlier health event in the same quarantine session. The values of `method` are `BuiltIn` and `Custom` |
 | `node_drainer_queue_items_assigned_total` | Counter | `priority`, `reason` | Total number of ready queue items assigned, by priority and reason |
 | `node_drainer_custom_drain_crd_not_found_total` | Counter | `node` | Total number of custom drain operations that failed because the CRD did not exist in the cluster |
 | `node_drainer_event_handling_duration_seconds` | Histogram | - | Histogram of event handling durations |
@@ -357,7 +358,7 @@ In Kubernetes mode, the DaemonSet adds the workqueue `nodeHealth`, for example `
 | `fatal_events_published_total` | Counter | `entity_value` | Total number of times the analyzer published a fatal health event for an entity |
 | `recovery_events_published_total` | Counter | `rule_name`, `node_name` | Total number of recovery health events that the platform connector accepted, including republishes that wait for storage |
 | `rule_matched_total` | Counter | `rule_name`, `node_name` | Total number of times a rule matched for a node |
-| `rule_matched_entity_total` | Counter | `rule_name`, `node_name`, `entity_type`, `entity_value` | Total number of times a rule matched, labeled by the entity that it selected on. The analyzer records it when ruleMatchedEntityMetricEnabled is set |
+| `rule_matched_entity_total` | Counter | `rule_name`, `node_name`, `entity_type`, `entity_value` | Total number of times a rule matched, labeled by the entity that it selected on. The analyzer records it when ruleMatchedEntityMetricEnabled is set, for the entity types in ruleMatchedEntityTypes |
 | `health_event_analyzer_rule_skipped_total` | Counter | `rule_name` | Total number of rule evaluations skipped because the when expression of the rule, or the gate of its match, was false |
 | `health_event_analyzer_rule_match_errors_total` | Counter | `rule_name` | Total number of times the match of a portable rule, or its gate, failed to evaluate. The rule did not match |
 | `health_event_analyzer_rule_query_duration_seconds` | Histogram | `rule_name`, `datastore` | Histogram of the durations of the history queries of portable rules. `datastore` is `mongodb` or `postgresql` |
@@ -380,6 +381,7 @@ In Kubernetes mode, the DaemonSet adds the workqueue `nodeHealth`, for example `
 | `health_events_exporter_publish_errors_total` | Counter | `error_type` | Total number of errors when the exporter publishes health events to the sink |
 | `health_events_exporter_token_refresh_errors_total` | Counter | - | Total number of OIDC token refresh errors |
 | `health_events_exporter_events_filtered_total` | Counter | - | Total number of health events that the exporter did not publish, because the filter expression evaluated to false |
+| `health_events_exporter_events_rejected_total` | Counter | `status` | Total number of health events that the exporter skipped, because the sink rejected them with an HTTP status in `skipStatusCodes` |
 | `health_events_exporter_filter_errors_total` | Counter | - | Total number of filter evaluation errors. The exporter exports the event anyway (the metric counts events that bypassed the filter) |
 | `health_events_exporter_resume_token_update_timestamp` | Gauge | - | Timestamp of the last resume token update (Unix seconds) |
 | `health_events_exporter_backfill_in_progress` | Gauge | - | 1 during backfill, 0 otherwise |

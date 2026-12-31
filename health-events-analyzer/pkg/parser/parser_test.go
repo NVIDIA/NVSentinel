@@ -435,3 +435,13 @@ func TestProcessValue(t *testing.T) {
 		})
 	}
 }
+
+func TestParseSequenceStage_UnexportedProtobufFieldReturnsError(t *testing.T) {
+	_, err := ParseSequenceStage(
+		`{"$match": {"x": "this.healthevent.state"}}`,
+		datamodels.HealthEventWithStatus{HealthEvent: &protos.HealthEvent{}},
+	)
+	if err == nil {
+		t.Fatal("expected error when referencing unexported protobuf field, got nil")
+	}
+}

@@ -76,7 +76,7 @@ The observability-only mode. NVSentinel persists and exports derived events, but
 
 ### Operator Recovery
 
-Recovery is disabled by default. Recovery works only with MongoDB and `stage` rules. A portable rule with `[rules.recovery]` stops the analyzer at startup. To use recovery, enable Node watches and namespaced Event reporting. Then add a `[rules.recovery]` mapping to each `stage` rule that needs operator recovery:
+Recovery is disabled by default. Recovery works on MongoDB and PostgreSQL, with `stage` rules and portable rules. To use recovery, enable Node watches and namespaced Event reporting. Then add a `[rules.recovery]` mapping to each rule that needs operator recovery:
 
 ```yaml
 health-events-analyzer:
@@ -158,7 +158,14 @@ If you enable it, a match on an entity-keyed rule increments this counter:
 rule_matched_entity_total{rule_name, node_name, entity_type, entity_value}
 ```
 
-`entity_type` and `entity_value` come from the impacted entities of the triggering health event. The counter exports only PCI, GPU, GPC, TPC, SM, NVLINK, NIC, NICPort, and NVSwitch, with the spelling of the producer. It never exports a GPU UUID, and it uses the PCI or GPU index instead. Node-scoped rules (for example, `MultipleRemediations`) do not emit this series. `RepeatedXIDErrorOnSameGPU` does.
+`entity_type` and `entity_value` come from the impacted entities of the triggering health event. The counter exports only the entity types in `ruleMatchedEntityTypes`, with the spelling of the producer. The comparison ignores case. The default of the chart is PCI, GPU, GPC, TPC, SM, NVLINK, NIC, NICPort, and NVSwitch. With an empty list, the counter records nothing:
+
+```yaml
+health-events-analyzer:
+  ruleMatchedEntityTypes: ["PCI", "GPU", "GPC", "TPC", "SM", "NVLINK", "NIC", "NICPort", "NVSwitch"]
+```
+
+The counter exports a PCI address as domain:bus:device, and it drops a PCI value that is not an address. It exports a value of any other type as received, and it drops a value that is longer than 64 bytes. The default types do not include `GPU_UUID`, so a rule that selects on a GPU exports the PCI or GPU index. A type with one value for each device, such as `GPU_UUID`, adds a series for each device. Node-scoped rules (for example, `MultipleRemediations`) do not emit this series. `RepeatedXIDErrorOnSameGPU` does.
 
 ### Client Certificate Mount Path
 
