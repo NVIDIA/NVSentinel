@@ -1236,8 +1236,14 @@ health-events-analyzer:
   # Registers rule_matched_entity_total{rule_name, node_name, entity_type, entity_value}.
   # Off by default: entity labels add a series per GPU/GPC/TPC/SM on each node.
   # rule_matched_total already reports that a rule fired without this.
-  # GPU UUID is never used as entity_value; PCI or GPU index is exported instead.
+  # The default entity types do not include GPU_UUID; PCI or GPU index is exported instead.
   ruleMatchedEntityMetricEnabled: false
+
+  # The entity types that rule_matched_entity_total uses as entity_type labels, matched without
+  # regard to case. A PCI address is exported as domain:bus:device. A value of any other type is
+  # exported as received, up to 64 bytes. A type with one value for each device, such as GPU_UUID,
+  # adds a series for each device. With an empty list, the metric records nothing.
+  ruleMatchedEntityTypes: ["PCI", "GPU", "GPC", "TPC", "SM", "NVLINK", "NIC", "NICPort", "NVSwitch"]
 
   # Processing strategy for health events (default: EXECUTE_REMEDIATION)
   # Valid values: EXECUTE_REMEDIATION, STORE_ONLY

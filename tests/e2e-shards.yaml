@@ -62,10 +62,11 @@
 # same job, and run in file order. TestMultipleRemediationsNotTriggered needs a node with no
 # remediations. The analyzer tests take nodes from the node pool, but other tests use the same nodes
 # without the pool. When the earlier analyzer tests run first, they take those nodes, as on main.
-# The tests in health_events_analyzer_test.go also run in the amd64 PostgreSQL job, which runs the
-# portable rules. Annotation recovery needs MongoDB, so its test is not in that job. In that job,
-# the fault remediation tests run first and remediate non-fatal health events on the pool nodes, so
-# TestMultipleRemediationsNotTriggered is not in that job.
+# The tests in health_events_analyzer_test.go build for both architectures. On arm64, they run in
+# the two PostgreSQL jobs, which run the portable rules. So the amd64 PostgreSQL job does not run
+# them, and it takes no longer than the other jobs. TestMultipleRemediationsNotTriggered is in the
+# deployment platform connector job: the earlier tests of that job remediate only fatal health
+# events.
 #
 # To balance the jobs, use the test durations in results/e2e-tests.json of each job.
 
@@ -225,21 +226,6 @@ amd64-postgresql:
   - TestDontCordonNodeWithManagedByNVSentinelFalse
   - TestFaultQuarantineWithProcessingStrategy
   - TestPreCordonedNodeHandling
-
-  # health_events_analyzer_test.go
-  - TestHealthEventsAnalyzerProcessingStrategyRuleOverride
-  - TestHealthEventsAnalyzerStoreOnlyStrategy
-  - TestMultipleRemediationsCompleted
-  - TestRepeatedNICRules_RepeatedNonFatalSignals_TriggersExpectedEscalations
-  - TestRepeatedXID31OnSameGPU
-  - TestRepeatedXIDOnSameGPU
-  - TestRepeatedXIDOnSameGPU_StickyRun
-  - TestSoloNoBurstRule
-  - TestXID74Reg0ECCParityError
-  - TestXID74Reg0SoloNVLinkError
-  - TestXID74Reg2Bit16Or19SetRule
-  - TestXID74Reg4ECCError
-  - TestXIDErrorOnGPCAndTPC
 
   # fault_remediation_inprogress_test.go
   - TestEventDuringInProgressCRIsRetriedAfterCompletion
@@ -459,6 +445,15 @@ arm64-postgresql:
   # gpu_reset_test.go
   - TestGPUReset
 
+  # health_events_analyzer_test.go
+  - TestMultipleRemediationsCompleted
+  - TestRepeatedNICRules_RepeatedNonFatalSignals_TriggersExpectedEscalations
+  - TestRepeatedXID31OnSameGPU
+  - TestRepeatedXIDOnSameGPU
+  - TestRepeatedXIDOnSameGPU_StickyRun
+  - TestSoloNoBurstRule
+  - TestXIDErrorOnGPCAndTPC
+
   # log_collector_test.go
   - TestLogCollectorFailure
 
@@ -506,3 +501,12 @@ arm64-postgresql-deployment-pc:
   - TestManualUncordonPropagation
   - TestNodeRecoveryDuringDrain
   - TestPartialRecoveryClearsStaleRemediationFailed
+
+  # health_events_analyzer_test.go
+  - TestHealthEventsAnalyzerProcessingStrategyRuleOverride
+  - TestHealthEventsAnalyzerStoreOnlyStrategy
+  - TestMultipleRemediationsNotTriggered
+  - TestXID74Reg0ECCParityError
+  - TestXID74Reg0SoloNVLinkError
+  - TestXID74Reg2Bit16Or19SetRule
+  - TestXID74Reg4ECCError

@@ -32,14 +32,15 @@ import (
 //
 // joins reports whether the fault joins a drain record of the session with its scope. Such a fault gets its decision
 // with no check of the method, as database mode marks a covered event AlreadyDrained before it selects a method. A
-// Running record checks its method again in each step of its drain. method is the method of the session, or "" when
-// the session has none yet; then the configuration chooses it now. It writes nothing and evaluates no pod, so the
-// caller records the decision before any drain.
+// Running record checks its method again in each step of its drain. method and ruleSet are the method and the rule set
+// of the session, or "" when the session has no method yet; then the configuration chooses it now. It writes nothing
+// and evaluates no pod, so the caller records the decision before any drain.
 //
-// node is the live Node that the pass read before it decides. The stop rule sets and customDrain.nodeSelector read
-// it, so a fault needs no Node read of its own. A Node cache that lags cannot choose the method of the session.
+// node is the live Node that the pass read before it decides. The stop rule sets, the method rule sets and
+// customDrain.nodeSelector read it, so a fault needs no Node read of its own. A Node cache that lags cannot
+// choose the method of the session.
 func (e *NodeDrainEvaluator) EvaluateFault(ctx context.Context, event *protos.HealthEvent, node *v1.Node,
-	method string, joins func(scope *protos.Entity) bool) (*protos.DrainDecision, *DrainActionResult, error) {
+	method, ruleSet string, joins func(scope *protos.Entity) bool) (*protos.DrainDecision, *DrainActionResult, error) {
 	if event.GetDrainOverrides().GetSkip() {
 		return nil, &DrainActionResult{Action: ActionMarkAlreadyDrained, Status: model.AlreadyDrained,
 			DrainSucceededFrom: drainSkippedFrom}, nil
@@ -60,11 +61,11 @@ func (e *NodeDrainEvaluator) EvaluateFault(ctx context.Context, event *protos.He
 	}
 
 	if joins(scope) {
-		return &protos.DrainDecision{Method: method, Scope: scope}, nil, nil
+		return &protos.DrainDecision{Method: method, RuleSet: ruleSet, Scope: scope}, nil, nil
 	}
 
 	if method != "" {
-		decision := &protos.DrainDecision{Method: method, Scope: scope}
+		decision := &protos.DrainDecision{Method: method, RuleSet: ruleSet, Scope: scope}
 		if wait := e.guardRecordedDrainMethod(ctx, event.GetNodeName(), decision); wait != nil {
 			return nil, wait, nil
 		}
@@ -72,9 +73,9 @@ func (e *NodeDrainEvaluator) EvaluateFault(ctx context.Context, event *protos.He
 		return decision, nil, nil
 	}
 
-	decision, _, wait := e.selectDrainMethod(ctx, healthEvent, scope, live)
+	decision, _, wait, err := e.selectDrainMethod(ctx, healthEvent, scope, live)
 
-	return decision, wait, nil
+	return decision, wait, err
 }
 
 // recordNothing is the recorder of evaluateStop in Kubernetes mode, where the loop records a stop in its section.
