@@ -15,6 +15,7 @@
 package parser
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -409,5 +410,41 @@ func TestCSVParser_NVL5PerMessageDriverVersionSelection(t *testing.T) {
 			assert.Equal(t, tc.wantResolution.String(), result.Result.Resolution,
 				"driver %q on same parser should select the matching NVL5 pattern", tc.driver)
 		})
+	}
+}
+
+// TestCSVParser_NVL5Action2 verifies that an RLW_RXPIPE error that matches the catalog's action 2 pattern gives
+// RESET_GPU, and that the same error without the promotion bit still gives no action.
+func TestCSVParser_NVL5Action2(t *testing.T) {
+	nvl5Rules, err := common.GetNVL5DecodingRules()
+	require.NoError(t, err)
+
+	cases := []struct {
+		name           string
+		driver         string
+		intrInfo       string
+		wantResolution pb.RecommendedAction
+	}{
+		{"pre-R575 not promoted", "570.148.08", "0x000000c2", pb.RecommendedAction_NONE},
+		{"pre-R575 promoted", "570.148.08", "0x000004c2", pb.RecommendedAction_COMPONENT_RESET},
+		{"R575+ not promoted", "580.105.08", "0x00000006", pb.RecommendedAction_NONE},
+		{"R575+ promoted", "580.105.08", "0x00000086", pb.RecommendedAction_COMPONENT_RESET},
+	}
+
+	for _, tc := range cases {
+		for _, errorStatus := range []string{"0x00000001", "0x00000002", "0x00000004"} {
+			t.Run(tc.name+" "+errorStatus, func(t *testing.T) {
+				parser := NewCSVParser("test-node", nil, nvl5Rules, func() string { return tc.driver })
+
+				result, err := parser.Parse(fmt.Sprintf(
+					"NVRM: Xid (PCI:0000:8a:00): 145, pid=1, name=test, RLW_RXPIPE Nonfatal XC0 i0 Link 12 "+
+						"(%s %s 0x00000000 0x00000000 0x00000000 0x00000000)", tc.intrInfo, errorStatus))
+				require.NoError(t, err)
+				require.True(t, result.Success)
+
+				assert.Equal(t, tc.wantResolution.String(), result.Result.Resolution)
+				assert.Equal(t, "RLW_RXPIPE", result.Result.Mnemonic)
+			})
+		}
 	}
 }
