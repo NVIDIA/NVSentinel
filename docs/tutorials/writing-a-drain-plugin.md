@@ -99,6 +99,7 @@ When the drain of the node is complete, your reconcile must set that condition. 
 1. **Make Reconcile idempotent.** controller-runtime can call it many times for the same `DrainRequest`. If the `DrainRequest` already has `DrainComplete=True`, make Reconcile a no-op.
 2. **Set `DrainComplete=True` only when the drain is complete.** Until then, requeue and check again.
 3. **One `DrainRequest` for each health event.** node-drainer deletes it after completion.
+4. **A `DrainRequest` that is deleted before completion is a cancelled drain.** node-drainer deletes it when it cancels the health event, for example when the fault clears during the drain. When `metadata.deletionTimestamp` is set, stop the drain of that `DrainRequest` and delete no more pods. node-drainer does not wait for a finalizer on it. It can create the `DrainRequest` of another health event for the same node while the finalizer is there.
 
 ---
 
@@ -247,6 +248,11 @@ func (r *DrainRequestReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	dr := &nvsentinelv1alpha1.DrainRequest{}
 	if err := r.Get(ctx, req.NamespacedName, dr); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	// A deleted DrainRequest is a cancelled drain: leave the remaining pods alone.
+	if !dr.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
 	}
 
 	// Idempotent: once we've reported completion there is nothing left to do.
@@ -732,7 +738,8 @@ Status="True".
   fields are pruned.) Keep the +kubebuilder:object:root and +kubebuilder:subresource:status markers
   on the DrainRequest type. Run `make generate` (deepcopy) and `make manifests` (CRD) before building.
 - In internal/controller/drainrequest_controller.go implement a reconciler that: gets the
-  DrainRequest and ignores NotFound; is a no-op once DrainComplete=True (idempotent); THEN evaluates
+  DrainRequest and ignores NotFound; is a no-op once DrainComplete=True (idempotent) or once
+  metadata.deletionTimestamp is set (a cancelled drain); THEN evaluates
   the gate — if time.Now().UTC().Weekday() is not in the configured DrainDays set, set a
   DrainDeferred=True condition (reason OutsideDrainWindow) and return ctrl.Result{RequeueAfter:
   durationUntilNextAllowedDay} WITHOUT deleting anything; otherwise evict EXACTLY the pods in
