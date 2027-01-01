@@ -381,6 +381,7 @@ In Kubernetes mode, the DaemonSet adds the workqueue `nodeHealth`, for example `
 | `health_events_exporter_publish_errors_total` | Counter | `error_type` | Total number of errors when the exporter publishes health events to the sink |
 | `health_events_exporter_token_refresh_errors_total` | Counter | - | Total number of OIDC token refresh errors |
 | `health_events_exporter_events_filtered_total` | Counter | - | Total number of health events that the exporter did not publish, because the filter expression evaluated to false |
+| `health_events_exporter_events_rejected_total` | Counter | `status` | Total number of health events that the exporter skipped, because the sink rejected them with an HTTP status in `skipStatusCodes` |
 | `health_events_exporter_filter_errors_total` | Counter | - | Total number of filter evaluation errors. The exporter exports the event anyway (the metric counts events that bypassed the filter) |
 | `health_events_exporter_resume_token_update_timestamp` | Gauge | - | Timestamp of the last resume token update (Unix seconds) |
 | `health_events_exporter_backfill_in_progress` | Gauge | - | 1 during backfill, 0 otherwise |

@@ -156,9 +156,11 @@ func (r HealthEventsAnalyzerRule) Matches(trigger Trigger, results Results) (boo
 }
 
 // QueryHistory runs the aggregate of a portable rule for the trigger. The window ends at the trigger's
-// generatedTimestamp. recordID is the record ID of the trigger, which solo leaves out of its look-up.
+// generatedTimestamp. recordID is the record ID of the trigger, which solo leaves out of its look-up. boundary,
+// when it is not nil, is the history boundary of an annotation recovery. It bounds the events that the filter
+// selects, but not the look-up of solo, as for a stage rule.
 func (r HealthEventsAnalyzerRule) QueryHistory(ctx context.Context, store datastore.HealthEventStore,
-	event *protos.HealthEvent, recordID string,
+	event *protos.HealthEvent, recordID string, boundary query.Condition,
 ) (Results, error) {
 	if !r.HasHistory() {
 		return Results{}, nil
@@ -170,9 +172,7 @@ func (r HealthEventsAnalyzerRule) QueryHistory(ctx context.Context, store datast
 		NodeName: event.GetNodeName(), From: to.Add(-h.window), To: to, TriggerID: recordID,
 	}
 
-	if h.filter != nil {
-		q.Condition = h.filter.Bind(event)
-	}
+	q.Condition = h.condition(event, boundary)
 
 	switch h.aggregate {
 	case AggregateCount:
@@ -204,6 +204,24 @@ func (r HealthEventsAnalyzerRule) QueryHistory(ctx context.Context, store datast
 	}
 
 	return nil, fmt.Errorf("rule %q: unknown aggregate %q", r.Name, h.aggregate)
+}
+
+// condition is the filter of the history bound to the trigger, and the recovery boundary when there is one. It is
+// nil when neither is set.
+func (h *history) condition(event *protos.HealthEvent, boundary query.Condition) query.Condition {
+	var filter query.Condition
+	if h.filter != nil {
+		filter = h.filter.Bind(event)
+	}
+
+	switch {
+	case boundary == nil:
+		return filter
+	case filter == nil:
+		return boundary
+	}
+
+	return query.And(filter, boundary)
 }
 
 func evalBool(program cel.Program, vars map[string]any) (bool, error) {
@@ -265,8 +283,6 @@ func (r HealthEventsAnalyzerRule) checkForm() error {
 		return errors.New("a portable rule has no when; match gives its trigger condition")
 	case strings.TrimSpace(r.Match) == "":
 		return errors.New("[rules.history] needs match")
-	case r.Recovery != nil:
-		return errors.New("[rules.recovery] is not supported on a portable rule")
 	}
 
 	return nil

@@ -76,7 +76,7 @@ The observability-only mode. NVSentinel persists and exports derived events, but
 
 ### Operator Recovery
 
-Recovery is disabled by default. Recovery works only with MongoDB and `stage` rules. A portable rule with `[rules.recovery]` stops the analyzer at startup. To use recovery, enable Node watches and namespaced Event reporting. Then add a `[rules.recovery]` mapping to each `stage` rule that needs operator recovery:
+Recovery is disabled by default. Recovery works on MongoDB and PostgreSQL, with `stage` rules and portable rules. To use recovery, enable Node watches and namespaced Event reporting. Then add a `[rules.recovery]` mapping to each rule that needs operator recovery:
 
 ```yaml
 health-events-analyzer:

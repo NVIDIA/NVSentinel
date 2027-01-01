@@ -122,10 +122,6 @@ func (r *Reconciler) Start(ctx context.Context) error {
 	}
 	defer ds.Close(ctx)
 
-	if r.config.HealthEventsAnalyzerRules.HasAnnotationRecovery() && ds.Provider() != datastore.ProviderMongoDB {
-		return fmt.Errorf("annotation recovery requires MongoDB and stage rules; the datastore is %s", ds.Provider())
-	}
-
 	r.datastore = ds
 
 	if ds.Provider() != datastore.ProviderMongoDB {
@@ -479,12 +475,23 @@ func (r *Reconciler) evaluatePortableRule(ctx context.Context, span trace.Span,
 	event *datamodels.HealthEventWithStatus, trigger config.Trigger) (bool, error) {
 	results := config.Results{}
 
+	boundary, recovered, err := r.portableRecoveryBoundary(ctx, rule, event.HealthEvent)
+	if err != nil {
+		return false, fmt.Errorf("apply recovery history boundary: %w", err)
+	}
+
+	if recovered {
+		slog.DebugContext(ctx, "The event is before the latest recovery of its identity; the rule does not match",
+			"rule_name", rule.Name, "node", event.HealthEvent.GetNodeName())
+
+		return false, nil
+	}
+
 	if rule.HasHistory() {
 		startTime := time.Now()
 
-		var err error
-
-		results, err = rule.QueryHistory(ctx, r.datastore.HealthEventStore(), event.HealthEvent, event.RecordID)
+		results, err = rule.QueryHistory(ctx, r.datastore.HealthEventStore(), event.HealthEvent, event.RecordID,
+			boundary)
 
 		duration := time.Since(startTime).Seconds()
 		ruleQueryDuration.WithLabelValues(rule.Name, string(r.datastore.Provider())).Observe(duration)
@@ -619,6 +626,12 @@ func (r *Reconciler) validateAllSequenceCriteria(ctx context.Context, rule confi
 		}
 	}
 
+	return r.runStagePipeline(ctx, span, rule, healthEventWithStatus, pipelineStages)
+}
+
+// runStagePipeline runs the aggregation pipeline of a stage rule and reports whether the rule matched.
+func (r *Reconciler) runStagePipeline(ctx context.Context, span trace.Span, rule config.HealthEventsAnalyzerRule,
+	healthEventWithStatus datamodels.HealthEventWithStatus, pipelineStages []map[string]any) (bool, error) {
 	var result []map[string]any
 
 	slog.DebugContext(ctx, "Executing aggregation pipeline",

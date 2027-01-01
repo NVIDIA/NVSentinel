@@ -17,63 +17,51 @@ package reconciler
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	datamodels "github.com/nvidia/nvsentinel/data-models/pkg/model"
 	"github.com/nvidia/nvsentinel/data-models/pkg/protos"
+	"github.com/nvidia/nvsentinel/health-events-analyzer/pkg/celquery"
 	"github.com/nvidia/nvsentinel/health-events-analyzer/pkg/config"
-	"github.com/nvidia/nvsentinel/store-client/pkg/client"
+	"github.com/nvidia/nvsentinel/store-client/pkg/datastore"
+	"github.com/nvidia/nvsentinel/store-client/pkg/query"
 )
 
 const recoveryGreaterThan = "$gt"
 
-func derivedFilter(rule config.HealthEventsAnalyzerRule, node string) map[string]any {
-	return map[string]any{"healthevent.agent": agentName, "healthevent.checkname": rule.Name, fieldNodeName: node}
+func derivedQuery(rule config.HealthEventsAnalyzerRule, node string) datastore.AnalyzerEventQuery {
+	return datastore.AnalyzerEventQuery{NodeName: node, CheckName: rule.Name}
 }
 
-// A malformed record fails this request. The annotation remains available for
-// retry and the controller reports a Warning Event; no per-record holdbacks.
-func (r *Reconciler) scanDerived(ctx context.Context, filter map[string]any,
+// scanDerived reads the derived events that q selects from the datastore. A malformed record fails this request.
+// The annotation remains available for retry and the controller reports a Warning Event; no per-record holdbacks.
+func (r *Reconciler) scanDerived(ctx context.Context, q datastore.AnalyzerEventQuery,
 	visit func(*datamodels.HealthEventWithStatus) error) error {
-	cursor, err := r.databaseClient.Find(ctx, filter, &client.FindOptions{Sort: map[string]any{"createdAt": -1}})
+	err := r.datastore.HealthEventStore().ScanAnalyzerHealthEvents(ctx, q,
+		func(stored datastore.AnalyzerHealthEvent) error {
+			if stored.HealthEvent == nil {
+				return fmt.Errorf("derived record is missing its health event")
+			}
+
+			if err := stored.HealthEvent.GeneratedTimestamp.CheckValid(); err != nil {
+				return fmt.Errorf("invalid derived generation time: %w", err)
+			}
+
+			return visit(&datamodels.HealthEventWithStatus{CreatedAt: stored.CreatedAt, HealthEvent: stored.HealthEvent})
+		})
 	if err != nil {
-		return fmt.Errorf("find derived events: %w", err)
-	}
-	defer func() {
-		if err := cursor.Close(ctx); err != nil {
-			slog.WarnContext(ctx, "Close recovery cursor", "error", err)
-		}
-	}()
-
-	for cursor.Next(ctx) {
-		var event datamodels.HealthEventWithStatus
-		if err := cursor.Decode(&event); err != nil {
-			return fmt.Errorf("decode derived event: %w", err)
-		}
-
-		if event.HealthEvent == nil {
-			return fmt.Errorf("derived record is missing its health event")
-		}
-
-		if err := event.HealthEvent.GeneratedTimestamp.CheckValid(); err != nil {
-			return fmt.Errorf("invalid derived generation time: %w", err)
-		}
-
-		if err := visit(&event); err != nil {
-			return err
-		}
+		return fmt.Errorf("read derived events: %w", err)
 	}
 
-	return cursor.Err()
+	return nil
 }
 
 func (r *Reconciler) derivedStatesForNode(ctx context.Context, rule config.HealthEventsAnalyzerRule,
 	node string) (map[string]*datamodels.HealthEventWithStatus, error) {
 	states := make(map[string]*datamodels.HealthEventWithStatus)
-	err := r.scanDerived(ctx, derivedFilter(rule, node), func(candidate *datamodels.HealthEventWithStatus) error {
+	err := r.scanDerived(ctx, derivedQuery(rule, node), func(candidate *datamodels.HealthEventWithStatus) error {
 		identity, ok := recoveryIdentityForEvent(rule, candidate.HealthEvent)
 		if !ok {
 			return nil
@@ -102,11 +90,11 @@ func derivedAfter(a, b *datamodels.HealthEventWithStatus) bool {
 
 func (r *Reconciler) recoveryStored(ctx context.Context, event *protos.HealthEvent,
 	rule config.HealthEventsAnalyzerRule, identity recoveryIdentity) (bool, error) {
-	filter := derivedFilter(rule, event.NodeName)
-	filter["healthevent.ishealthy"] = true
-	filter["healthevent.metadata."+annotationRequestKey] = event.Metadata[annotationRequestKey]
+	q := derivedQuery(rule, event.NodeName)
+	q.HealthyOnly = true
+	q.Metadata = map[string]string{annotationRequestKey: event.Metadata[annotationRequestKey]}
 	found := false
-	err := r.scanDerived(ctx, filter, func(candidate *datamodels.HealthEventWithStatus) error {
+	err := r.scanDerived(ctx, q, func(candidate *datamodels.HealthEventWithStatus) error {
 		other, ok := recoveryIdentityForEvent(rule, candidate.HealthEvent)
 		if ok && other.key == identity.key && candidate.HealthEvent.ComponentClass == event.ComponentClass &&
 			candidate.HealthEvent.Version == event.Version {
@@ -134,14 +122,16 @@ func (r *Reconciler) latestRecoveryTime(ctx context.Context, rule config.HealthE
 		return time.Time{}, err
 	}
 
-	filter := derivedFilter(rule, identity.nodeName)
-	filter["healthevent.ishealthy"] = true
-	filter["healthevent.metadata."+annotationNodeUIDKey] = string(node.UID)
-	filter["healthevent.metadata."+annotationMetadataKey] = rule.Recovery.AnnotationKey
+	q := derivedQuery(rule, identity.nodeName)
+	q.HealthyOnly = true
+	q.Metadata = map[string]string{
+		annotationNodeUIDKey:  string(node.UID),
+		annotationMetadataKey: rule.Recovery.AnnotationKey,
+	}
 
 	var latest time.Time
 
-	err = r.scanDerived(ctx, filter, func(candidate *datamodels.HealthEventWithStatus) error {
+	err = r.scanDerived(ctx, q, func(candidate *datamodels.HealthEventWithStatus) error {
 		other, ok := recoveryIdentityForEvent(rule, candidate.HealthEvent)
 		if !ok || other.key != identity.key {
 			return nil
@@ -166,29 +156,75 @@ func (r *Reconciler) latestRecoveryTime(ctx context.Context, rule config.HealthE
 	return latest, err
 }
 
-func (r *Reconciler) applyRecoveryBoundary(ctx context.Context, rule config.HealthEventsAnalyzerRule,
-	event *protos.HealthEvent, pipeline []map[string]any) error {
-	identity, ok := recoveryIdentityForEvent(rule, event)
+// recoveryBoundary returns the recovered identity of event and the time of its latest verified recovery, which is
+// zero when it has none. ok is false when the event has no recovered identity, and then the history has no
+// boundary.
+func (r *Reconciler) recoveryBoundary(ctx context.Context, rule config.HealthEventsAnalyzerRule,
+	event *protos.HealthEvent) (identity recoveryIdentity, verified time.Time, ok bool, err error) {
+	identity, ok = recoveryIdentityForEvent(rule, event)
 	if !ok {
-		return nil
+		return recoveryIdentity{}, time.Time{}, false, nil
 	}
 
-	verified, err := r.latestRecoveryTime(ctx, rule, identity)
+	verified, err = r.latestRecoveryTime(ctx, rule, identity)
 	if err != nil {
+		return recoveryIdentity{}, time.Time{}, false, err
+	}
+
+	return identity, verified, true, nil
+}
+
+// portableRecoveryBoundary is the history boundary of a portable rule with recovery, as a condition that the
+// store adds to the rule's filter. It is nil when the rule has no recovery or the event no recovered identity.
+// recovered reports that the event itself is at or before the latest verified recovery of its identity: the
+// rule must not match it, as a stage rule cannot, because its boundary leaves the event out of the history.
+func (r *Reconciler) portableRecoveryBoundary(ctx context.Context, rule config.HealthEventsAnalyzerRule,
+	event *protos.HealthEvent) (boundary query.Condition, recovered bool, err error) {
+	if rule.Recovery == nil {
+		return nil, false, nil
+	}
+
+	identity, verified, ok, err := r.recoveryBoundary(ctx, rule, event)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+
+	return celquery.RecoveryBoundary(identity.entities, verified), triggerRecovered(event, verified), nil
+}
+
+// triggerRecovered reports whether the event was generated at or before verified, the time of a verified
+// recovery. A zero verified means no recovery.
+func triggerRecovered(event *protos.HealthEvent, verified time.Time) bool {
+	return !verified.IsZero() && !event.GetGeneratedTimestamp().AsTime().After(verified)
+}
+
+func (r *Reconciler) applyRecoveryBoundary(ctx context.Context, rule config.HealthEventsAnalyzerRule,
+	event *protos.HealthEvent, pipeline []map[string]any) error {
+	identity, verified, ok, err := r.recoveryBoundary(ctx, rule, event)
+	if err != nil || !ok {
 		return err
 	}
 
+	addStageRecoveryBoundary(pipeline, identity.entities, verified)
+
+	return nil
+}
+
+// addStageRecoveryBoundary adds the history boundary of an annotation recovery to the first $match of a stage
+// pipeline: the events that have every entity of entities and, when verified is not zero, that were stored and
+// generated after it.
+func addStageRecoveryBoundary(pipeline []map[string]any, entities []*protos.Entity, verified time.Time) {
 	match := pipeline[0]["$match"].(map[string]any)
 
-	if len(identity.entities) > 0 {
-		entities := make([]any, 0, len(identity.entities))
-		for _, entity := range identity.entities {
-			entities = append(entities, map[string]any{"$elemMatch": map[string]any{
+	if len(entities) > 0 {
+		all := make([]any, 0, len(entities))
+		for _, entity := range entities {
+			all = append(all, map[string]any{"$elemMatch": map[string]any{
 				"entitytype": entity.EntityType, "entityvalue": entity.EntityValue,
 			}})
 		}
 
-		match["healthevent.entitiesimpacted"] = map[string]any{"$all": entities}
+		match["healthevent.entitiesimpacted"] = map[string]any{"$all": all}
 	}
 
 	if !verified.IsZero() {
@@ -201,6 +237,4 @@ func (r *Reconciler) applyRecoveryBoundary(ctx context.Context, rule config.Heal
 			},
 		}}}
 	}
-
-	return nil
 }
