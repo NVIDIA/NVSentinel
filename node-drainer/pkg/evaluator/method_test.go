@@ -186,10 +186,10 @@ func TestEvaluateEventWithDatabase_MethodRule_SessionReusesOldestMethod(t *testi
 			&datastore.DrainDecision{Method: model.DrainMethodBuiltIn, RuleSet: "training"}),
 		sessionDrainEvent("newer-method", start.Add(3*time.Minute), datastore.AlreadyQuarantined,
 			&datastore.DrainDecision{Method: model.DrainMethodCustom, RuleSet: "slurm"}),
-		sessionDrainEvent("event-b", start.Add(4*time.Minute), datastore.AlreadyQuarantined, nil),
+		sessionDrainEvent(laterEventID, start.Add(4*time.Minute), datastore.AlreadyQuarantined, nil),
 	}}
 
-	event := laterSessionEvent(nodeName, "event-b")
+	event := laterSessionEvent(nodeName, laterEventID)
 	event.HealthEvent.RecommendedAction = protos.RecommendedAction_COMPONENT_RESET
 	event.HealthEvent.EntitiesImpacted = []*protos.Entity{{EntityType: "GPU_UUID", EntityValue: "GPU-0"}}
 
@@ -440,12 +440,12 @@ func TestEvaluateEventWithDatabase_MethodRule_EventBeforeSessionStart(t *testing
 			first := sessionDrainEvent("first", start, datastore.Quarantined, tt.decision)
 			first.HealthEventStatus.UserPodsEvictionStatus.Status = tt.status
 			store := &sessionStore{events: []datastore.HealthEventWithStatus{
-				sessionDrainEvent("early", start.Add(-3*time.Millisecond), datastore.AlreadyQuarantined, nil),
+				sessionDrainEvent(laterEventID, start.Add(-3*time.Millisecond), datastore.AlreadyQuarantined, nil),
 				first,
 			}}
 			recorder := &decisionRecorder{}
 
-			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), laterSessionEvent(nodeName, "early"), nil,
+			result, err := evaluator.EvaluateEventWithDatabase(t.Context(), laterSessionEvent(nodeName, laterEventID), nil,
 				store, recorder.record)
 			require.NoError(t, err)
 			require.Equal(t, tt.wantAction, result.Action)
@@ -611,7 +611,8 @@ func sessionDrainEvent(id string, createdAt time.Time, status datastore.Status,
 }
 
 // laterEventID is the record id of the event under test when it follows the first event of its session.
-const laterEventID = "event-later"
+// quarantinedNode lists it in the quarantine annotation.
+const laterEventID = "event-1"
 
 // laterSessionEvent is an AlreadyQuarantined event, as fault-quarantine writes for a fault after the first
 // one of a session. Its node needs the quarantine annotation (quarantinedNode), or the event is cancelled.

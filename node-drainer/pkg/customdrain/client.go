@@ -163,9 +163,10 @@ func (c *Client) CreateDrainCR(ctx context.Context, data TemplateData,
 	return crName, nil
 }
 
-// ExistsForNode checks if any drain CR exists for the given node.
-// Returns (exists, drainComplete, error).
-func (c *Client) ExistsForNode(ctx context.Context, nodeName string) (bool, bool, error) {
+// DrainsForNode reports the drain CRs of the given node: whether one of them is in progress, and the names of the
+// complete ones when none is in progress. A CR that is deleted before it completes does not count: node-drainer
+// deletes it when it cancels the event, and it stays for as long as the plugin keeps a finalizer on it.
+func (c *Client) DrainsForNode(ctx context.Context, nodeName string) (bool, []string, error) {
 	gvk := schema.GroupVersionKind{
 		Group:   c.config.ApiGroup,
 		Version: c.config.Version,
@@ -174,7 +175,7 @@ func (c *Client) ExistsForNode(ctx context.Context, nodeName string) (bool, bool
 
 	mapping, err := c.restMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
 	if err != nil {
-		return false, false, fmt.Errorf("failed to get REST mapping for %s: %w", gvk, err)
+		return false, nil, fmt.Errorf("failed to get REST mapping for %s: %w", gvk, err)
 	}
 
 	selector := fmt.Sprintf("%s=%s", NodeNameLabelKey, nodeName)
@@ -184,20 +185,21 @@ func (c *Client) ExistsForNode(ctx context.Context, nodeName string) (bool, bool
 		Namespace(c.config.Namespace).
 		List(ctx, metav1.ListOptions{LabelSelector: selector})
 	if err != nil {
-		return false, false, fmt.Errorf("failed to list drain CRs for node %s: %w", nodeName, err)
+		return false, nil, fmt.Errorf("failed to list drain CRs for node %s: %w", nodeName, err)
 	}
 
-	if len(list.Items) == 0 {
-		return false, false, nil
-	}
+	completed := make([]string, 0, len(list.Items))
 
 	for _, item := range list.Items {
-		if !c.isCRComplete(item) {
-			return true, false, nil
+		switch {
+		case c.isCRComplete(item):
+			completed = append(completed, item.GetName())
+		case item.GetDeletionTimestamp() == nil:
+			return true, nil, nil
 		}
 	}
 
-	return true, true, nil
+	return false, completed, nil
 }
 
 func (c *Client) isCRComplete(cr unstructured.Unstructured) bool {

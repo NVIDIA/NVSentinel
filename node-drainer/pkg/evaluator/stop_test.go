@@ -408,7 +408,7 @@ func TestEvaluateEventWithDatabase_StopRule_DecidedEventReadsTheCache(t *testing
 				liveNodes: map[string]*v1.Node{nodeName: tt.live},
 				liveErr:   tt.liveErr,
 			}
-			client := &countingCustomDrainClient{nodeHasCR: true, eventCRExists: true}
+			client := &countingCustomDrainClient{drainInProgress: true, eventCRExists: true}
 			evaluator := newCustomStopEvaluator(t, "decided-"+strconv.Itoa(i), nodeInformers, client)
 			recorder := &decisionRecorder{}
 
@@ -502,7 +502,8 @@ func newPassNodeEvaluator(t *testing.T, ruleName string, withStopRules bool,
 
 func quarantinedNode(name string, labels map[string]string) *v1.Node {
 	node := labelledNode(name, labels)
-	node.Annotations = map[string]string{common.QuarantineHealthEventAnnotationKey: "[]"}
+	// Match the record ID of quarantinedEvent.
+	node.Annotations = map[string]string{common.QuarantineHealthEventAnnotationKey: `[{"id":"event-1"}]`}
 
 	return node
 }
