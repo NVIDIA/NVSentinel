@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -401,6 +402,79 @@ func (r *FaultRemediationReconciler) nodeHasActiveQuarantine(
 	}
 
 	return active, nil
+}
+
+// quarantineHoldsFailedEvent is nodeHasActiveQuarantine for an event whose last attempt failed. An event without an
+// ID matches by its fault alone, so it also matches a later quarantine of the same fault, for which the node may still
+// be draining. So when a quarantine opened or ended on the node after the event was stored, the event must be listed
+// itself.
+func (r *FaultRemediationReconciler) quarantineHoldsFailedEvent(ctx context.Context,
+	store datastore.HealthEventStore, healthEvent *protos.HealthEvent, recordID string) (bool, error) {
+	nodeName := healthEvent.GetNodeName()
+
+	node, err := r.readLiveNode(ctx, nodeName)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("failed to get live node state for %s: %w", nodeName, err)
+	}
+
+	activeEvents, err := activeQuarantineEvents(node.GetAnnotations())
+	if err != nil {
+		return false, fmt.Errorf("failed to read active quarantine events for node %s: %w", nodeName, err)
+	}
+
+	if slices.ContainsFunc(activeEvents, func(activeEvent *protos.HealthEvent) bool {
+		return activeEvent.GetId() == recordID
+	}) {
+		return true, nil
+	}
+
+	active, err := activeQuarantineContainsEvent(node.GetAnnotations(), healthEvent, recordID)
+	if err != nil || !active {
+		return false, err
+	}
+
+	changed, err := quarantineChangedAfter(ctx, store, nodeName, recordID)
+
+	return !changed, err
+}
+
+// quarantineChangedAfter reports whether the store has an event that opened or ended a quarantine of the node after the
+// given event was stored. Both records come from FindLatestHealthEventByQuery: with PostgreSQL it returns the time of
+// the insert, which is not the createdAt in the document of the event.
+func quarantineChangedAfter(ctx context.Context, store datastore.HealthEventStore,
+	nodeName, recordID string) (bool, error) {
+	stored, err := store.FindLatestHealthEventByQuery(ctx, query.New().Build(query.Eq("_id", recordID)))
+	if err != nil {
+		return false, fmt.Errorf("find event %s of node %s: %w", recordID, nodeName, err)
+	}
+
+	// The boundaries of a quarantine in package quarantinesession. fault-quarantine can fail to store Quarantined on the
+	// event that opens a quarantine, so the end of the quarantine before it counts too.
+	latest, err := store.FindLatestHealthEventByQuery(ctx, query.New().Build(query.And(
+		query.Eq("healthevent.nodename", nodeName),
+		query.In("healtheventstatus.nodequarantined",
+			[]any{string(model.Quarantined), string(model.UnQuarantined), string(model.Cancelled)}),
+	)))
+	if err != nil {
+		return false, fmt.Errorf("find the latest quarantine change of node %s: %w", nodeName, err)
+	}
+
+	if stored == nil || latest == nil {
+		return false, nil
+	}
+
+	// The given event can be the one that opened the quarantine. An event that shares the time of an end belongs to the
+	// quarantine that ended, as in package quarantinesession.
+	status := latest.HealthEventStatus.NodeQuarantined
+	if status != nil && *status != datastore.Quarantined {
+		return !latest.CreatedAt.Before(stored.CreatedAt), nil
+	}
+
+	return latest.CreatedAt.After(stored.CreatedAt), nil
 }
 
 // readLiveNode uses the API reader to bypass the informer cache.
@@ -1203,6 +1277,8 @@ func findHealthEventStatusByID(
 //     annotation: a durable terminal record written by cancellation cleanup
 //     (closeStaleEquivalentEvents). With a still-active quarantine, false only means the
 //     last remediation attempt failed and the event must remain retryable.
+//   - faultremediated=false and the quarantine of the event ended, while a later one holds the
+//     same fault but not this event (see quarantineHoldsFailedEvent).
 //
 // A missing record is treated as unresolved so the normal flow decides what to do with it.
 func (r *FaultRemediationReconciler) eventResolvedInStore(
@@ -1232,19 +1308,19 @@ func (r *FaultRemediationReconciler) eventResolvedInStore(
 	}
 
 	if status.FaultRemediated != nil {
-		activeQuarantine, err := r.nodeHasActiveQuarantine(ctx, healthEvent, eventID)
+		retryable, err := r.quarantineHoldsFailedEvent(ctx, healthEventStore, healthEvent, eventID)
 		if err != nil {
 			return false, fmt.Errorf("%w: %w", errQuarantineStateCheck, err)
 		}
 
-		return !activeQuarantine, nil
+		return !retryable, nil
 	}
 
 	return false, nil
 }
 
-// errQuarantineStateCheck marks a failed read of the node's live quarantine, so callers can
-// count it as quarantine_state_check_error.
+// errQuarantineStateCheck marks a failed check of the node's quarantine, on the node or in the
+// datastore, so callers can count it as quarantine_state_check_error.
 var errQuarantineStateCheck = errors.New("quarantine state check failed")
 
 // handleGroupConfigError handles an event whose equivalence group cannot be built, which happens
@@ -2046,6 +2122,24 @@ func unresolvedRemediationReadyEventsCondition(nodeName string) query.Condition 
 	return query.And(conditions...)
 }
 
+// failedRemediationEventsCondition matches drained/quarantined events that have a recorded action and the
+// result false. The last attempt of such an event failed, or the event was closed after its action was
+// recorded. The worker checks each one again before it creates a CR. After a failed attempt the workqueue
+// retries the event, but a restart empties the workqueue, and the change stream does not send the event
+// again once the resume token is past it. An event whose action was unsupported from the start, or that a
+// rule set stopped, has no recorded action and does not match.
+func failedRemediationEventsCondition() query.Condition {
+	return query.And(
+		query.In("healtheventstatus.nodequarantined",
+			[]any{string(model.Quarantined), string(model.AlreadyQuarantined)}),
+		query.In("healtheventstatus.userpodsevictionstatus.status",
+			[]any{string(model.StatusSucceeded), string(model.AlreadyDrained)}),
+		// Both stores keep the result as a wrapped bool: {"value": false}.
+		query.Eq("healtheventstatus.faultremediated.value", false),
+		query.Ne("healtheventstatus.remediationdecision.action", nil),
+	)
+}
+
 // handleExistingCRSkip finalizes an event covered by an equivalent maintenance CR that
 // reached a terminal state: logs, records metrics, writes the remediated status when the
 // completed CR covers the event, marks the event processed, and returns.
@@ -2715,6 +2809,8 @@ func (r *FaultRemediationReconciler) HandleColdStart(ctx context.Context) {
 	condition := query.Or(
 		// Quarantined + drained but not yet remediated
 		unresolvedRemediationReadyEventsCondition(""),
+		// Quarantined + drained, with an action that was decided but not done
+		failedRemediationEventsCondition(),
 		// Cancelled/unquarantined events that haven't been marked complete
 		query.And(
 			query.In("healtheventstatus.nodequarantined",

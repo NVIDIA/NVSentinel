@@ -116,7 +116,7 @@ Confirm that the reported archive size is not zero. Then go directly to step 4.
 
 The dump intentionally includes resolved and already remediated health events. This is safe:
 
-- At cold start, fault-remediation queues only the health events whose remediation is incomplete. Thus, it never processes finished health events again.
+- At cold start, fault-remediation does not queue health events that it marked as remediated. Thus, it does not remediate them again.
 - The names of maintenance CRs come from the health event ID. Thus, if fault-remediation processes a health event again, it finds the existing maintenance CR and does not create a duplicate.
 - The health events collection has a TTL index on the creation timestamp. Thus, the restored history expires on its original schedule.
 - The history also keeps the context of health-events-analyzer for rules that use past health events.

@@ -115,7 +115,7 @@ Use the logs to find why the CR creation failed. Common causes:
 - API server issues
 - Invalid CR template
 
-After you resolve the issue, remediate the node manually.
+After you resolve the issue, remediate the node manually. While the node stays quarantined, Fault Remediation can also retry the creation by itself, for example after a restart. That can reboot the node.
 
 Monitor the health check to see if it starts to pass. If all health checks of the node pass, NVSentinel uncordons the node automatically. If the health check does not pass, investigate with your organization's support team.
 
