@@ -7,13 +7,13 @@ require (
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.24.1
 	github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.15.0
 	github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute v1.0.0
-	github.com/aws/aws-sdk-go-v2/config v1.34.1
-	github.com/aws/aws-sdk-go-v2/service/ec2 v1.356.0
+	github.com/aws/aws-sdk-go-v2/config v1.34.3
+	github.com/aws/aws-sdk-go-v2/service/ec2 v1.358.0
 	github.com/go-logr/logr v1.4.4
-	github.com/nebius/gosdk v0.2.107
+	github.com/nebius/gosdk v0.2.110
 	github.com/nvidia/nvsentinel/api v0.0.0-00010101000000-000000000000
 	github.com/nvidia/nvsentinel/commons v0.0.0
-	github.com/oracle/oci-go-sdk/v65 v65.134.0
+	github.com/oracle/oci-go-sdk/v65 v65.134.1
 	github.com/stretchr/testify v1.12.1
 	go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.73.0
 	go.opentelemetry.io/otel v1.48.0
@@ -35,19 +35,19 @@ require (
 	cloud.google.com/go/compute/metadata v0.10.0 // indirect
 	github.com/Azure/azure-sdk-for-go/sdk/internal v1.13.1 // indirect
 	github.com/AzureAD/microsoft-authentication-library-for-go v1.10.1 // indirect
-	github.com/aws/aws-sdk-go-v2 v1.51.0 // indirect
-	github.com/aws/aws-sdk-go-v2/credentials v1.22.1 // indirect
-	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.15 // indirect
-	github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.18 // indirect
-	github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.8.18 // indirect
-	github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.18 // indirect
-	github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.30 // indirect
-	github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.14.18 // indirect
-	github.com/aws/aws-sdk-go-v2/service/signin v1.16.1 // indirect
-	github.com/aws/aws-sdk-go-v2/service/sso v1.41.1 // indirect
-	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.46.1 // indirect
-	github.com/aws/aws-sdk-go-v2/service/sts v1.57.1 // indirect
-	github.com/aws/smithy-go v1.31.0 // indirect
+	github.com/aws/aws-sdk-go-v2 v1.51.2 // indirect
+	github.com/aws/aws-sdk-go-v2/credentials v1.22.3 // indirect
+	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.17 // indirect
+	github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.20 // indirect
+	github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.8.20 // indirect
+	github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.20 // indirect
+	github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.32 // indirect
+	github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.14.20 // indirect
+	github.com/aws/aws-sdk-go-v2/service/signin v1.16.3 // indirect
+	github.com/aws/aws-sdk-go-v2/service/sso v1.41.3 // indirect
+	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.46.3 // indirect
+	github.com/aws/aws-sdk-go-v2/service/sts v1.57.3 // indirect
+	github.com/aws/smithy-go v1.32.0 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/cenkalti/backoff/v4 v4.3.0 // indirect
 	github.com/cenkalti/backoff/v7 v7.0.3 // indirect
@@ -95,7 +95,7 @@ require (
 	github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 // indirect
 	github.com/prometheus/client_golang v1.25.0 // indirect
 	github.com/prometheus/client_model v0.6.3 // indirect
-	github.com/prometheus/common v0.74.0 // indirect
+	github.com/prometheus/common v0.75.0 // indirect
 	github.com/prometheus/procfs v0.23.0 // indirect
 	github.com/sony/gobreaker/v2 v2.4.0 // indirect
 	github.com/stretchr/objx v0.8.0 // indirect

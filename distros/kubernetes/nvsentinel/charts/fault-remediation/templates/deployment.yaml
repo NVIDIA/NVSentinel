@@ -39,6 +39,7 @@ spec:
         {{- end }}
       labels:
         {{- include "fault-remediation.selectorLabels" . | nindent 8 }}
+        nvsentinel.nvidia.com/managed: "true"
     spec:
       {{- $pgClientCert := eq (include "nvsentinel.datastore.postgresClientCertEnabled" .) "true" }}
       {{- with ((.Values.global).imagePullSecrets | default .Values.imagePullSecrets) }}

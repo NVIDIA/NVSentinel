@@ -1,0 +1,53 @@
+// Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package config_test
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/nvidia/nvsentinel/health-events-analyzer/pkg/config"
+)
+
+func TestLoadTomlConfig_RuleMatchedEntityTypes(t *testing.T) {
+	tests := []struct {
+		name    string
+		toml    string
+		want    []string
+		wantErr string
+	}{
+		{name: "unset", toml: "ruleMatchedEntityMetricEnabled = true\n"},
+		// The form that the chart renders with toJson.
+		{name: "configured types", toml: "ruleMatchedEntityTypes = [\"PCI\",\"ACCEL\"]\n", want: []string{"PCI", "ACCEL"}},
+		{name: "empty type", toml: "ruleMatchedEntityTypes = [\"PCI\", \" \"]\n", wantErr: "empty entity type"},
+		{name: "duplicate type", toml: "ruleMatchedEntityTypes = [\"GPU\", \"gpu\"]\n", wantErr: "twice"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := config.LoadTomlConfig(writeTOML(t, tc.toml))
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, cfg.RuleMatchedEntityTypes)
+		})
+	}
+}

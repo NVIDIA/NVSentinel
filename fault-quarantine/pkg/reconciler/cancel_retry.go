@@ -65,9 +65,9 @@ const (
 	cleanedNodePollInterval = 10 * time.Millisecond
 )
 
-func newCancelQueue() workqueue.TypedRateLimitingInterface[string] {
+func newRetryQueue[T comparable]() workqueue.TypedRateLimitingInterface[T] {
 	return workqueue.NewTypedRateLimitingQueue(
-		workqueue.NewTypedItemExponentialFailureRateLimiter[string](cancelRetryBaseDelay, cancelRetryMaxDelay))
+		workqueue.NewTypedItemExponentialFailureRateLimiter[T](cancelRetryBaseDelay, cancelRetryMaxDelay))
 }
 
 // pendingSessionEnd is the state kept for a node while it waits in the queue.
@@ -251,42 +251,45 @@ func (r *Reconciler) queueSessionEnd(nodeName string, seen informer.ManualChange
 	r.cancelQueue.Add(nodeName)
 }
 
-// runCancelQueue runs the queue worker until ctx is done.
 func (r *Reconciler) runCancelQueue(ctx context.Context) {
-	go func() {
-		<-ctx.Done()
-		r.cancelQueue.ShutDown()
-	}()
+	runRetryQueue(ctx, r.cancelQueue, "cancel quarantine", func(ctx context.Context, name string) error {
+		_, err := r.endSession(ctx, name, sessionEndOptions{
+			lockTimeout: cancelAttemptTimeout, cancelTimeout: cancelAttemptTimeout,
+		})
 
-	for r.processNextSessionEnd(ctx) {
-	}
+		return err
+	})
 }
 
-func (r *Reconciler) processNextSessionEnd(ctx context.Context) bool {
-	nodeName, shutdown := r.cancelQueue.Get()
-	if shutdown {
-		return false
+// Cancellations and validation handoffs use separate workers so an unavailable
+// validation webhook cannot delay manual cleanup.
+func runRetryQueue[T comparable](ctx context.Context, q workqueue.TypedRateLimitingInterface[T],
+	action string, process func(context.Context, T) error) {
+	stop := context.AfterFunc(ctx, q.ShutDown)
+	defer stop()
+	defer q.ShutDown()
+
+	for ctx.Err() == nil {
+		item, shutdown := q.Get()
+		if shutdown {
+			return
+		}
+
+		attempt, cancel := context.WithTimeout(ctx, cancelAttemptTimeout)
+		err := process(attempt, item)
+
+		cancel()
+
+		if err != nil {
+			slog.ErrorContext(ctx, "Node operation failed, will retry", "action", action, "item", item,
+				"attempt", q.NumRequeues(item)+1, "error", err)
+			q.AddRateLimited(item)
+		} else {
+			q.Forget(item)
+		}
+
+		q.Done(item)
 	}
-
-	defer r.cancelQueue.Done(nodeName)
-
-	attemptCtx, cancel := context.WithTimeout(ctx, cancelAttemptTimeout)
-	defer cancel()
-
-	if _, err := r.endSession(attemptCtx, nodeName, sessionEndOptions{
-		lockTimeout:   cancelAttemptTimeout,
-		cancelTimeout: cancelAttemptTimeout,
-	}); err != nil {
-		slog.ErrorContext(ctx, "Failed to cancel the node's quarantine, will retry", "node", nodeName,
-			"attempt", r.cancelQueue.NumRequeues(nodeName)+1, "error", err)
-		r.cancelQueue.AddRateLimited(nodeName)
-
-		return true
-	}
-
-	r.cancelQueue.Forget(nodeName)
-
-	return true
 }
 
 type sessionEndOptions struct {

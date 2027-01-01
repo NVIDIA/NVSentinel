@@ -341,6 +341,14 @@ def test_health_server_binds_explicit_metrics_addr(tmp_path: Path) -> None:
     assert mock_start.call_args.kwargs["addr"] == "::"
 
 
+def test_dcgm_source_is_the_mode_and_address(tmp_path: Path) -> None:
+    """The event processor learns which DCGM it counts failures of."""
+    with patch("gpu_health_monitor.cli.platform_connector.PlatformConnectorConfig") as mock_config:
+        result, _, _ = _run_cli(tmp_path, ["--dcgm-mode", "local-managed"])
+    assert result.exit_code == 0, result.output
+    assert mock_config.call_args.kwargs["dcgm_source"] == "local-managed localhost:5555"
+
+
 def test_health_server_defaults_to_ipv4(tmp_path: Path) -> None:
     """Without --metrics-addr the server still binds 0.0.0.0 (backward compatible)."""
     result, mock_start, _ = _run_cli(tmp_path, [])

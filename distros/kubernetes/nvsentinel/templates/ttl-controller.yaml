@@ -96,6 +96,7 @@ spec:
         # janitor-provider NetworkPolicy must never admit it.
         app.kubernetes.io/name: nvsentinel-ttl-controller
         app.kubernetes.io/instance: {{ .Release.Name }}
+        nvsentinel.nvidia.com/managed: "true"
     spec:
       serviceAccountName: nvsentinel-ttl-controller
       {{- with ((.Values.global).imagePullSecrets | default ((.Values.janitor).imagePullSecrets)) }}

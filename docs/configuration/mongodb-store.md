@@ -592,6 +592,18 @@ NVSentinel does not resize an external MongoDB. The Job also skips the resize wh
 
 A completed Job is immutable. A change of `oplogSizeMB` (or of the replica-member list) creates a new Job. The Job skips one unreachable replica after 12 tries (~60s), so that a TTL update is not blocked. If the Job skips two or more members, the Job fails.
 
+### Connection log lines (Bitnami)
+
+With the default probe periods, the liveness and readiness probes open 45 connections to each member in a minute. mongod logs six lines for each connection, so the probes write most of the log of a member.
+
+The chart sets `mongodb.disableSystemLog: true`, and the Bitnami image writes it as `systemLog.quiet: true`. mongod then does not log `Connection accepted`, `Accepted TLS connection from peer`, `client metadata` and `Connection ended`, for the probes and for all other clients. It also does not log the `CMD:` line of a `collMod`, `drop`, `dropIndexes` or `validate` command, and the `Wrote oplog entry` line of a DDL command. Thus, a `collMod` leaves no line in the log unless it is a slow query.
+
+For each probe connection, mongod still logs `Ingress TLS handshake complete` and `Client connecting with server's own TLS certificate`. It also still logs the result of each authentication, slow queries, elections, and each collection and index that it creates or drops.
+
+To trace the connections of one client, set `mongodb.disableSystemLog: false`. The StatefulSet then rolls.
+
+The mongod parameter `enableDetailedConnectionHealthMetricLogLines=false` turns off `Ingress TLS handshake complete`. The chart does not set it, because mongod then also does not log `Successfully authenticated` and `Failed to authenticate`.
+
 ### HealthEvents TTL
 
 `collectionExpirySeconds` (default `2592000` / 30d). External MongoDB uses the same key. The init Job is `create-mongodb-database-<seconds>-<hash>` (`-l app.kubernetes.io/name=create-mongodb-database`).
@@ -787,8 +799,8 @@ mongodb-store:
         tag: "1.37.2"
         pullPolicy: IfNotPresent
       mongosh:
-        repository: ghcr.io/rtsp/docker-mongosh
-        tag: "2.5.2"
+        repository: ""   # empty: use the default image
+        tag: ""
         pullPolicy: IfNotPresent
   psmdb:
     helperImages:
@@ -797,8 +809,8 @@ mongodb-store:
         tag: "1.37.2"
         pullPolicy: IfNotPresent
       mongosh:
-        repository: ghcr.io/rtsp/docker-mongosh
-        tag: "2.5.2"
+        repository: ""   # empty: use the default image
+        tag: ""
         pullPolicy: IfNotPresent
 ```
 
@@ -817,4 +829,26 @@ If you mirror images into a private registry, change this value. A replacement i
 These containers run as UID and GID 1001 with all capabilities dropped. The Bitnami init containers use the `runAsUser`, `runAsGroup` and `seccompProfile` from `mongodb.podSecurityContext` instead when it is enabled and sets them. On OpenShift (`global.compatibility.openshift.adaptSecurityContext` set to `force`, or `auto` on a cluster with the OpenShift security API) the chart leaves the UID and GID unset, so OpenShift assigns them from the namespace's range. The kubectl init containers of the `create-mongodb-database` Job also run with a read-only root filesystem. The Job's `mongo-client` container is unchanged. The Bitnami init containers write temporary files to `/tmp`.
 
 ##### mongosh
-Image for MongoDB shell operations and database initialization.
+Image for the `mongo-client` container of the `create-mongodb-database` Job. The Job creates the database users, collections and indexes, and resizes the oplog.
+
+When `repository` and `tag` are both empty, the image is `docker.io/percona/percona-server-mongodb:8.0.40-17`. It is available for amd64 and arm64. The setup Job for an external MongoDB uses the same default. Its image values are in `global.datastore.setupJob.image`:
+
+```yaml
+global:
+  datastore:
+    setupJob:
+      image:
+        repository: registry.example.com/percona/percona-server-mongodb
+        tag: "8.0.40-17"
+        pullPolicy: IfNotPresent
+```
+
+To use another image, set both `repository` and `tag`. If you set only one, the chart takes the other from `ghcr.io/rtsp/docker-mongosh:2.5.2`, not from the default image. For example, if you set only `tag: "8.0.40-17"`, the image is `ghcr.io/rtsp/docker-mongosh:8.0.40-17`, which does not exist. This rule also applies to `global.datastore.setupJob.image`.
+
+If you mirror images into a private registry, change these values. A replacement image needs:
+
+- `mongosh`, and a POSIX `sh` with `cat` and `sleep`.
+- Current CA certificates in the system bundle. When `global.datastore.tls.enabled` is `true` and no Secret supplies a `ca.crt`, the setup Job for an external MongoDB verifies the server certificate against this bundle.
+- Images for every node architecture you run.
+
+Both Jobs set `HOME=/tmp`, because `mongosh` writes its runtime state to the home directory. The container runs as the user that the image sets. The default image sets UID 1001. On OpenShift, the security context constraints (SCC) assign an arbitrary UID instead, and `HOME=/tmp` keeps the home directory writable for `mongosh` there too.

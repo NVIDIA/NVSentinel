@@ -35,6 +35,12 @@ func TestRoundTrip(t *testing.T) {
 		DCGMGPUCollection: map[string]GPUOutageState{
 			"GPU-1": {PCI: "0000:1a:00.0"},
 		},
+		DCGMInventory:    map[string]string{"GPU-2": "0000:1a:00.0"},
+		DCGMReplacedGPUs: map[string]string{"GPU-1": "0000:1a:00.0"},
+		DCGMWatchFaults: map[string][]WatchFault{"GPU-1": {
+			{CheckName: "NVHVGpuMemWatch", ErrorCode: "DCGM_FR_ROW_REMAP_FAILURE"},
+			{CheckName: "NVHVGpuMemWatch", ErrorCode: "DCGM_FR_ROW_REMAP_FAILURE", PCI: "0000:1a:00.0"},
+		}},
 	}
 	require.NoError(t, f.WriteState(want))
 

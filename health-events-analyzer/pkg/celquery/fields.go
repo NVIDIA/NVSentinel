@@ -29,11 +29,12 @@ const (
 	kindStatusBool                   // a bool of the event status: a missing value reads as false
 	kindErrorCode0                   // the first error code: null when errorCode is missing or empty
 	kindEntityFirst                  // the first value of the entities of a type: null when there is none
+	kindEntityLast                   // the last value of the entities of a type, a register: null when there is none
 )
 
 // nullable reports whether a value of the kind can be null, so that it compares with the null literal.
 func (k fieldKind) nullable() bool {
-	return k == kindErrorCode0 || k == kindEntityFirst
+	return k == kindErrorCode0 || k == kindEntityFirst || k == kindEntityLast
 }
 
 // storedField is one entry of the field table: a field of a stored event, e in a filter, with its storage on
@@ -44,7 +45,7 @@ type storedField struct {
 	mongo string // the MongoDB path
 	sql   string // the PostgreSQL expression, as text
 
-	entityType string // for kindEntityFirst
+	entityType string // for kindEntityFirst and kindEntityLast
 }
 
 const (
@@ -113,6 +114,11 @@ var errorCode0 = &storedField{cel: "errorCode[0]", kind: kindErrorCode0, mongo: 
 
 func entityField(entityType string) *storedField {
 	return &storedField{cel: fmt.Sprintf("entity('%s')", entityType), kind: kindEntityFirst, entityType: entityType}
+}
+
+// registerField is e.register(R): the last value of the register entity R, as celevent reads it.
+func registerField(name string) *storedField {
+	return &storedField{cel: fmt.Sprintf("register('%s')", name), kind: kindEntityLast, entityType: name}
 }
 
 // eventField is a field of the trigger, event in a filter, that a filter can read as a constant.

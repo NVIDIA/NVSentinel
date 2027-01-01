@@ -60,8 +60,8 @@ const viewChangedRequeue = time.Second
 
 // errStoppedAtCancelCheck is the wait of a timeout eviction that stopped at its cancel check. The next pass runs the
 // session check, or reads the view again after a failed read.
-var errStoppedAtCancelCheck = errors.New(
-	"waiting for the session check: the timeout eviction stopped at its cancel check")
+var errStoppedAtCancelCheck = fmt.Errorf(
+	"%w: waiting for the session check: the timeout eviction stopped at its cancel check", queue.ErrDrainInProgress)
 
 // nodeStoreReady is the readiness of Kubernetes mode. RunNodeStore sets it after the informers and the NodeHealth cache
 // sync.
@@ -178,7 +178,7 @@ func (r *Reconciler) reconcileNode(ctx context.Context, name string) (time.Durat
 func onlyWaits(err error) bool {
 	var joined interface{ Unwrap() []error }
 	if !errors.As(err, &joined) {
-		return isRequeueSignal(err)
+		return errors.Is(err, queue.ErrDrainInProgress)
 	}
 
 	for _, e := range joined.Unwrap() {
@@ -544,9 +544,10 @@ func counts(recDryRun, dryRun bool) bool {
 // holds back no other fault. The stop rule sets and the choice of the drain method read the live Node of the pass.
 func (r *Reconciler) decideFault(ctx context.Context, p *pass, next *datastore.DrainStatus, f datastore.NodeFault,
 	now time.Time, made *decisions) {
-	decision, early, err := r.evaluator.EvaluateFault(ctx, f.Event, p.node, next.Method, func(scope *protos.Entity) bool {
-		return joinTarget(next, f, storeEntity(scope), r.DryRun) >= 0
-	})
+	decision, early, err := r.evaluator.EvaluateFault(ctx, f.Event, p.node, next.Method, next.RuleSet,
+		func(scope *protos.Entity) bool {
+			return joinTarget(next, f, storeEntity(scope), r.DryRun) >= 0
+		})
 	if err != nil {
 		metrics.ProcessingErrors.WithLabelValues("evaluate_event_error", p.v.Node).Inc()
 		p.errs = append(p.errs, fmt.Errorf("failed to decide fault %d of node %s: %w", f.Order, p.v.Node, err))
@@ -577,7 +578,8 @@ func (r *Reconciler) decideFault(ctx context.Context, p *pass, next *datastore.D
 	case evaluator.ActionWait, evaluator.ActionSkip, evaluator.ActionCreateCR, evaluator.ActionEvictImmediate,
 		evaluator.ActionEvictWithTimeout, evaluator.ActionCheckCompletion, evaluator.ActionUpdateStatus,
 		evaluator.ActionCancel:
-		p.errs = append(p.errs, fmt.Errorf("waiting for retry delay: %v", early.WaitDelay))
+		p.errs = append(p.errs, fmt.Errorf("%w: waiting for retry delay: %v", queue.ErrDrainInProgress,
+			early.WaitDelay))
 	}
 }
 
@@ -722,7 +724,7 @@ func (r *Reconciler) runDrains(ctx context.Context, p *pass) error {
 			continue
 		}
 
-		state, err := r.runDrain(ctx, p, d.Method, rec)
+		state, err := r.runDrain(ctx, p, d.Method, d.RuleSet, rec)
 		if err != nil {
 			p.errs = append(p.errs, err)
 		}
@@ -747,10 +749,10 @@ func (r *Reconciler) ownRunning(rec datastore.DrainRecord) bool {
 
 // runDrain runs the next step of one Running drain record. It returns Succeeded or Failed when the record ended, and ""
 // while the drain runs.
-func (r *Reconciler) runDrain(ctx context.Context, p *pass, method string, rec datastore.DrainRecord) (
+func (r *Reconciler) runDrain(ctx context.Context, p *pass, method, ruleSet string, rec datastore.DrainRecord) (
 	datastore.RecordState, error) {
 	action, err := r.evaluator.EvaluateRecordedDrain(ctx, recordEvent(p.v, rec),
-		&protos.DrainDecision{Method: method, Scope: protoEntity(rec.Scope)})
+		&protos.DrainDecision{Method: method, RuleSet: ruleSet, Scope: protoEntity(rec.Scope)})
 	if err != nil {
 		return "", fmt.Errorf("failed to evaluate the drain of node %s: %w", p.v.Node, err)
 	}
@@ -782,7 +784,7 @@ func (r *Reconciler) runDrain(ctx context.Context, p *pass, method string, rec d
 		evaluator.ActionStop:
 	}
 
-	return "", fmt.Errorf("waiting for retry delay: %v", action.WaitDelay)
+	return "", fmt.Errorf("%w: waiting for retry delay: %v", queue.ErrDrainInProgress, action.WaitDelay)
 }
 
 // recordEvent returns the event that the next step of a record evaluates: the node, and drainOverrides.force when the
@@ -971,7 +973,7 @@ func heldFaultOf(p *pass, rec datastore.DrainRecord) *protos.HealthEvent {
 
 // waitForCustomDrain returns the wait of a record whose custom drain runs, with the text of database mode.
 func waitForCustomDrain(name string) error {
-	return fmt.Errorf("waiting for custom drain CR to complete: %s", name)
+	return fmt.Errorf("%w: waiting for custom drain CR to complete: %s", queue.ErrDrainInProgress, name)
 }
 
 // finishDrains records the records that ended (ADR-067, "Drain result"). The state label moves before the write, as in

@@ -77,7 +77,7 @@ func TestRecoveryEventsPublished_CountsAcceptedSends(t *testing.T) {
 				config: HealthEventsAnalyzerReconcilerConfig{
 					Publisher: publisher.NewPublisher(sink, protos.ProcessingStrategy_EXECUTE_REMEDIATION),
 				},
-				databaseClient: db, recoveryPoll: time.Millisecond, recoveryRepublish: time.Millisecond,
+				datastore: recoveryTestDataStore{db: db}, recoveryPoll: time.Millisecond, recoveryRepublish: time.Millisecond,
 			}
 			rule := annotationRule()
 			rule.Name = t.Name()
@@ -148,7 +148,7 @@ func TestRecoveryEventsPublished_ExportsSeparateNodeSeries(t *testing.T) {
 		HealthEventsAnalyzerRules: &config.TomlConfig{Rules: []config.HealthEventsAnalyzerRule{rule}},
 		Publisher:                 publisher.NewPublisher(sink, protos.ProcessingStrategy_EXECUTE_REMEDIATION),
 	})
-	r.databaseClient = db
+	r.datastore = recoveryTestDataStore{db: db}
 
 	for _, node := range []string{"metric-accepted", "metric-rejected"} {
 		event := testRecoveryFault(node, "GPU-a")

@@ -53,8 +53,13 @@ type HealthEventsAnalyzerRule struct {
 	// stages only for events on which it is true, so it must be true for every event the stages
 	// can match. See commons/pkg/celevent for the fields it can read.
 	When string `toml:"when"`
+	// Match and History give a portable rule, which runs on every datastore (ADR-066). Match is a CEL expression
+	// over the trigger and the result of the aggregate that History runs. A rule has either Stage or Match.
+	Match   string         `toml:"match"`
+	History *HistoryConfig `toml:"history"`
 
-	when *celevent.Filter
+	when     *celevent.Filter
+	portable *portableRule
 }
 
 // Applies reports whether the rule's stages must run for event. A rule without a when
@@ -100,14 +105,52 @@ func (r *HealthEventsAnalyzerRule) compileWhen() error {
 type TomlConfig struct {
 	// Registers rule_matched_entity_total. Off by default because entity
 	// labels raise cardinality (GPU × GPC × TPC × SM per node).
-	RuleMatchedEntityMetricEnabled bool                       `toml:"ruleMatchedEntityMetricEnabled"`
-	Rules                          []HealthEventsAnalyzerRule `toml:"rules"`
+	RuleMatchedEntityMetricEnabled bool `toml:"ruleMatchedEntityMetricEnabled"`
+	// RuleMatchedEntityTypes are the entity types that rule_matched_entity_total uses as labels. The chart sets
+	// them. With none, the metric records nothing.
+	RuleMatchedEntityTypes []string                   `toml:"ruleMatchedEntityTypes"`
+	Rules                  []HealthEventsAnalyzerRule `toml:"rules"`
 }
 
-// Compile compiles the when expression of every rule. LoadTomlConfig calls it, so a malformed
-// expression stops the analyzer at startup instead of failing on every event.
+// MetricEntityType reports whether rule_matched_entity_total uses the entity type as a label. The comparison
+// ignores case.
+func (c *TomlConfig) MetricEntityType(entityType string) bool {
+	for _, t := range c.RuleMatchedEntityTypes {
+		if strings.EqualFold(strings.TrimSpace(t), entityType) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func validateMetricEntityTypes(types []string) error {
+	seen := make(map[string]bool, len(types))
+
+	for _, t := range types {
+		key := strings.ToLower(strings.TrimSpace(t))
+
+		switch {
+		case key == "":
+			return fmt.Errorf("ruleMatchedEntityTypes has an empty entity type")
+		case seen[key]:
+			return fmt.Errorf("ruleMatchedEntityTypes lists %q twice", t)
+		}
+
+		seen[key] = true
+	}
+
+	return nil
+}
+
+// Compile compiles the when expression of every stage rule and every portable rule. LoadTomlConfig calls it, so
+// a malformed rule stops the analyzer at startup instead of failing on every event.
 func (c *TomlConfig) Compile() error {
 	for i := range c.Rules {
+		if err := c.Rules[i].compilePortable(); err != nil {
+			return fmt.Errorf("rule %q: %w", c.Rules[i].Name, err)
+		}
+
 		if err := c.Rules[i].compileWhen(); err != nil {
 			return fmt.Errorf("rule %q: %w", c.Rules[i].Name, err)
 		}
@@ -124,8 +167,8 @@ func LoadTomlConfig(path string) (*TomlConfig, error) {
 		return nil, fmt.Errorf("failed to decode TOML config from %s: %w", path, err)
 	}
 
-	for _, key := range metadata.Undecoded() {
-		slog.Warn("Ignoring unknown analyzer configuration key", "key", key.String(), "path", path)
+	if err := checkUnknownKeys(cfg, metadata.Undecoded(), path); err != nil {
+		return nil, err
 	}
 
 	if err := cfg.Validate(); err != nil {
@@ -136,7 +179,47 @@ func LoadTomlConfig(path string) (*TomlConfig, error) {
 		return nil, fmt.Errorf("invalid rule in TOML config %s: %w", path, err)
 	}
 
+	if cfg.RuleMatchedEntityMetricEnabled && len(cfg.RuleMatchedEntityTypes) == 0 {
+		slog.Warn("rule_matched_entity_total is enabled, but ruleMatchedEntityTypes lists no entity type, "+
+			"so the metric records nothing", "path", path)
+	}
+
 	return &cfg, nil
+}
+
+// checkUnknownKeys rejects unknown keys in a configuration with a portable rule. A misspelt key must not change a
+// portable rule: with fliter for filter, the rule would count every health event in its window. TOML does not say
+// which rule holds the key, so the whole configuration is checked. A configuration of stage rules only logs the
+// unknown keys.
+func checkUnknownKeys(cfg TomlConfig, keys []toml.Key, path string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+
+	portable := false
+
+	for _, rule := range cfg.Rules {
+		if rule.IsPortable() {
+			portable = true
+
+			break
+		}
+	}
+
+	names := make([]string, len(keys))
+	for i, key := range keys {
+		names[i] = key.String()
+	}
+
+	if portable {
+		return fmt.Errorf("unknown analyzer configuration keys in %s: %s", path, strings.Join(names, ", "))
+	}
+
+	for _, name := range names {
+		slog.Warn("Ignoring unknown analyzer configuration key", "key", name, "path", path)
+	}
+
+	return nil
 }
 
 func (c *TomlConfig) HasAnnotationRecovery() bool {
@@ -153,9 +236,13 @@ func (c *TomlConfig) HasAnnotationRecovery() bool {
 	return false
 }
 
-// Validate checks the recovery contract. CEL expressions are compiled separately;
-// stages and processing strategies remain validated at evaluation/publication time.
+// Validate checks the entity types of rule_matched_entity_total and the recovery contract. CEL expressions are
+// compiled separately; stages and processing strategies remain validated at evaluation/publication time.
 func (c *TomlConfig) Validate() error {
+	if err := validateMetricEntityTypes(c.RuleMatchedEntityTypes); err != nil {
+		return err
+	}
+
 	keys := make(map[string]string)
 
 	for _, rule := range c.Rules {

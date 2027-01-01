@@ -730,7 +730,8 @@ func (m *Monitor) handleReboot(ctx context.Context) bool {
 	return true
 }
 
-// saveState writes the raised outage events, the Xid window end and the boot.
+// saveState writes the raised outage events, the Xid window end, the boot and
+// the GPU inventory.
 func (m *Monitor) saveState() {
 	if m.cfg.Save == nil {
 		return
@@ -759,6 +760,9 @@ func (m *Monitor) saveState() {
 		// Xid progress must not erase pending recoveries while DCGM is disabled.
 		s.DCGMConnectivity = m.cfg.SavedState.DCGMConnectivity
 		s.DCGMGPUCollection = m.cfg.SavedState.DCGMGPUCollection
+		s.DCGMInventory = m.cfg.SavedState.DCGMInventory
+		s.DCGMWatchFaults = m.cfg.SavedState.DCGMWatchFaults
+		s.DCGMReplacedGPUs = m.cfg.SavedState.DCGMReplacedGPUs
 	}
 
 	if err := m.cfg.Save(s); err != nil {
