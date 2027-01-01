@@ -135,7 +135,7 @@ func (r *ValidationRequestReconciler) addToSessionAndCheckEligibility(ctx contex
 		return false, false, fmt.Errorf("get node %q: %w", ns.Name, err)
 	}
 
-	if err := r.updateValidationSession(ctx, ns.Name, validationRequest.Name, resolvedTests); err != nil {
+	if err := r.updateValidationSession(ctx, ns.Name, validationRequest, resolvedTests); err != nil {
 		return true, false, fmt.Errorf("ensure session on node %q: %w", ns.Name, err)
 	}
 
@@ -162,10 +162,16 @@ func (r *ValidationRequestReconciler) addToSessionAndCheckEligibility(ctx contex
 	return true, true, nil
 }
 
-func (r *ValidationRequestReconciler) updateValidationSession(ctx context.Context, nodeName,
-	validationRequestName string, tests []string) error {
+func (r *ValidationRequestReconciler) updateValidationSession(ctx context.Context, nodeName string,
+	vr *v1alpha1.ValidationRequest, tests []string) error {
+	// acceptHandoff owns registration for recovery requests. A Pending replay
+	// must not recreate a session that v1.38 already released.
+	if vr.Annotations[annotationutil.RecoveryKey] != "" {
+		return nil
+	}
+
 	return r.patchNodeWithRetry(ctx, nodeName, func(node *corev1.Node) (bool, error) {
-		return registerSession(node, validationRequestName, tests)
+		return registerSession(node, vr.Name, tests)
 	})
 }
 
@@ -182,6 +188,12 @@ func registerSession(node *corev1.Node, validationRequestName string, tests []st
 	}
 
 	entries = append(entries, annotationutil.ValidationSessionEntry{Name: validationRequestName, Tests: tests})
+
+	// A new session takes responsibility for the snapshot, including after
+	// an earlier success delegated cleanup to the Node watch.
+	if err := annotationutil.SetLabelCleanup(node.Annotations, false); err != nil {
+		return false, err
+	}
 
 	if node.Annotations == nil {
 		node.Annotations = make(map[string]string)
@@ -226,7 +238,7 @@ func (r *ValidationRequestReconciler) releaseNodesFromSuccessfulRequest(ctx cont
 
 			tests := testsForRelease(node, validationRequest, supersedeTests)
 
-			return releaseNodeFromSession(node, validationRequest.Name, tests, r.Config.Validation.Spec.SchedulingGate)
+			return releaseNodeFromSession(node, validationRequest.Name, tests, r.releaseGate())
 		})
 		if err != nil {
 			return nil, fmt.Errorf("release node %q from successful request: %w", ns.Name, err)
@@ -284,7 +296,7 @@ func (r *ValidationRequestReconciler) releaseNodesFromDeletedRequest(ctx context
 
 			retainedCriterion = criterion
 
-			return releaseNodeFromSession(node, validationRequest.Name, nil, schedulingGate)
+			return r.releaseDeleted(ctx, node, validationRequest, schedulingGate)
 		})
 		if err != nil {
 			return fmt.Errorf("remove deleted request %q from node %q: %w", validationRequest.Name, ns.Name, err)
@@ -298,6 +310,33 @@ func (r *ValidationRequestReconciler) releaseNodesFromDeletedRequest(ctx context
 	}
 
 	return nil
+}
+
+func (r *ValidationRequestReconciler) releaseDeleted(ctx context.Context, node *corev1.Node,
+	vr *v1alpha1.ValidationRequest, gate *v1alpha1.SchedulingGateConfig) (bool, error) {
+	retired, err := r.retireDeletedIdentity(ctx, node, vr)
+	if err != nil {
+		return false, err
+	}
+
+	// Canceling a failure retires its identity but cannot authorize later label cleanup.
+	deferred := vr.Status.Phase == v1alpha1.PhaseSucceeded &&
+		(retired || (deferRelease(node) && registeredRequest(node, vr.Name) != nil))
+
+	changed, err := releaseNodeFromSession(node, vr.Name, nil, gate)
+	if err == nil && deferred {
+		err = deferLabelCleanup(node)
+	}
+
+	return changed || retired, err
+}
+
+func deferLabelCleanup(node *corev1.Node) error {
+	if node.Annotations[annotationutil.ValidationSessionKey] != "" {
+		return nil
+	}
+
+	return annotationutil.SetLabelCleanup(node.Annotations, true)
 }
 
 // Return a gate only if the node is ready. A criterion that fails to
@@ -320,7 +359,17 @@ func (r *ValidationRequestReconciler) schedulingGateForRelease(ctx context.Conte
 		return nil, criterion, nil
 	}
 
-	return r.Config.Validation.Spec.SchedulingGate, "", nil
+	return r.releaseGate(), "", nil
+}
+
+// A nil gate in releaseNodeFromSession means release was withheld. An omitted
+// cordon/taint policy still permits restoring labels from a verified handoff.
+func (r *ValidationRequestReconciler) releaseGate() *v1alpha1.SchedulingGateConfig {
+	if gate := r.Config.Validation.Spec.SchedulingGate; gate != nil {
+		return gate
+	}
+
+	return &v1alpha1.SchedulingGateConfig{}
 }
 
 func releaseNodeFromSession(node *corev1.Node, validationRequestName string, supersedeTests []string,
@@ -331,7 +380,7 @@ func releaseNodeFromSession(node *corev1.Node, validationRequestName string, sup
 	}
 
 	// Clear older failures now, but keep the successful request as the Node
-	// watch's retry key when quarantine can end without another validation.
+	// watch's retry key until quarantine or a saved identity clears.
 	keepForRetry := supersedeTests != nil && deferRelease(node)
 	remaining, sessionBecameEmpty := removeSessionEntry(entries, validationRequestName, supersedeTests, keepForRetry)
 
@@ -358,8 +407,8 @@ func releaseNodeFromSession(node *corev1.Node, validationRequestName string, sup
 		changed = true
 	}
 
-	if sessionBecameEmpty && !hasReleaseHold(node) && applySchedulingGateRelease(node, schedulingGate) {
-		changed = true
+	if sessionBecameEmpty && schedulingGate != nil && canRelease(node) {
+		return true, applySchedulingGateRelease(node, schedulingGate)
 	}
 
 	return changed, nil
@@ -542,27 +591,53 @@ func removeSessionEntry(entries []annotationutil.ValidationSessionEntry, validat
 	return remaining, len(entries) > 0 && len(remaining) == 0
 }
 
-func applySchedulingGateRelease(node *corev1.Node, schedulingGate *v1alpha1.SchedulingGateConfig) bool {
-	if schedulingGate == nil {
-		return false
+// A deleted request no longer owns the cordon or taints. Only finish the
+// deferred label restoration, after rechecking the live node on each retry.
+func (r *ValidationRequestReconciler) retryLabelCleanup(ctx context.Context, name string) error {
+	return r.patchNodeWithRetry(ctx, name, func(n *corev1.Node) (bool, error) {
+		snapshot, err := annotationutil.ReadLabelSnapshot(n.Annotations)
+		if err != nil || !snapshot.CleanupPending || !canRelease(n) {
+			return false, err
+		}
+
+		_, criterion, err := r.schedulingGateForRelease(ctx, n, "")
+		if err != nil || criterion != "" {
+			return false, err
+		}
+
+		restoreRuleLabels(n, snapshot.Labels)
+
+		return true, nil
+	})
+}
+
+func restoreRuleLabels(node *corev1.Node, labels annotationutil.RuleLabels) {
+	for key, label := range labels {
+		label.Restore(node.Labels, key)
 	}
 
-	changed := false
+	delete(node.Annotations, annotationutil.ValidationLabelsKey)
+}
+
+func applySchedulingGateRelease(node *corev1.Node, schedulingGate *v1alpha1.SchedulingGateConfig) error {
+	snapshot, err := annotationutil.ReadLabelSnapshot(node.Annotations)
+	if err != nil {
+		return err
+	}
+
+	restoreRuleLabels(node, snapshot.Labels)
 
 	if schedulingGate.Cordon.Remove && node.Spec.Unschedulable {
 		node.Spec.Unschedulable = false
-		changed = true
 
 		if len(schedulingGate.Cordon.LabelPrefix) != 0 {
 			releaseCordonLabels(node, schedulingGate.Cordon.LabelPrefix)
 		}
 	}
 
-	remainingTaints, taintsChanged := removeConfiguredTaints(node.Spec.Taints, schedulingGate.Taints)
-	node.Spec.Taints = remainingTaints
-	changed = changed || taintsChanged
+	node.Spec.Taints, _ = removeConfiguredTaints(node.Spec.Taints, schedulingGate.Taints)
 
-	return changed
+	return nil
 }
 
 func releaseCordonLabels(node *corev1.Node, prefix string) {

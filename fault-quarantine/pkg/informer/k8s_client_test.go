@@ -386,6 +386,8 @@ func TestCancelUnconfirmedHandoffs(t *testing.T) {
 			node, err := nodes.Get(ctx, name, metav1.GetOptions{})
 			require.NoError(t, err)
 			node.Annotations = map[string]string{common.QuarantineHealthEventAnnotationKey: "q", a.ValidationSessionKey: "keep"}
+			snapshot := a.LabelSnapshot{Labels: a.RuleLabels{"fault": {Value: "held", Revision: 1}}, CleanupPending: true}
+			require.NoError(t, snapshot.Store(node.Annotations))
 			old := a.Handoff{NodeUID: node.UID, Session: "s", RecoveryID: "h", RequestName: "previous",
 				RequestUID: "uid", Tests: []string{"basic"}, State: a.Confirmed}
 			current := a.Handoff{NodeUID: node.UID, Session: "s2", RecoveryID: "h2", RequestName: "cancel",
@@ -412,6 +414,10 @@ func TestCancelUnconfirmedHandoffs(t *testing.T) {
 			require.NoError(t, err)
 			require.NotContains(t, node.Annotations, common.QuarantineHealthEventAnnotationKey)
 			require.Equal(t, "keep", node.Annotations[a.ValidationSessionKey])
+			saved, err := a.ReadLabelSnapshot(node.Annotations)
+			require.NoError(t, err)
+			require.False(t, saved.CleanupPending)
+			require.Equal(t, snapshot.Labels, saved.Labels)
 			remaining, err := a.ReadHandoffs(node.Annotations[a.HandoffKey])
 			require.NoError(t, err)
 			require.Equal(t, []a.Handoff{old}, remaining.Entries)

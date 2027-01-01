@@ -61,6 +61,9 @@ type Handoff struct {
 	Tests       []string  `json:"tests"`
 	Snapshot    string    `json:"snapshot,omitempty"`
 
+	// Labels are also saved on the Node before an older controller can consume this entry.
+	Labels RuleLabels `json:"labels,omitempty"`
+
 	// Position follows CurrentRecovery, not the immutable request identity.
 	Position *RecoveryPosition `json:"recoveryPosition,omitempty"`
 }

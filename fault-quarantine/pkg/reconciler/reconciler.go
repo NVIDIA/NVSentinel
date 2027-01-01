@@ -2384,7 +2384,7 @@ func (r *Reconciler) finishRecovery(
 
 		span.SetAttributes(attribute.Bool("fault_quarantine.validation_request.created", true))
 	} else {
-		cleanup = r.checkUnconfirmedHandoffs
+		cleanup = r.cleanupWithoutValidation(&ruleLabelsToRemove)
 	}
 
 	if !r.breakerActive() {
@@ -2453,6 +2453,46 @@ func (r *Reconciler) checkUnconfirmedHandoffs(node *corev1.Node) error {
 	}
 
 	return nil
+}
+
+func (r *Reconciler) restoresRuleLabels() bool {
+	return r.nodeStore == nil && !r.config.DryRun && (r.validationClient == nil || r.validationClient.UsesHandoff())
+}
+
+func (r *Reconciler) cleanupWithoutValidation(removed *[]config.Label) validation.Cleanup {
+	if !r.restoresRuleLabels() {
+		return r.checkUnconfirmedHandoffs
+	}
+
+	return func(node *corev1.Node) error {
+		if err := r.checkUnconfirmedHandoffs(node); err != nil {
+			return err
+		}
+
+		raw := node.Annotations[common.QuarantineHealthEventAppliedLabelsAnnotationKey]
+
+		applied, err := informer.ParseAppliedLabelsAnnotation(raw)
+		if err != nil {
+			return err
+		}
+
+		// Only report deletions from the patch attempt that succeeds.
+		*removed = nil
+		guarded := r.k8sClient.TracksRuleLabels(node)
+
+		for _, label := range applied {
+			if guarded && label.Original == nil && !label.Introduced {
+				continue
+			}
+
+			record := annotationutil.RuleLabel{Value: label.Value, Original: label.Original}
+			if record.Restore(node.Labels, label.Key) {
+				*removed = append(*removed, config.Label{Key: label.Key, Value: label.Value})
+			}
+		}
+
+		return nil
+	}
 }
 
 func (r *Reconciler) buildUncordonLabelsToRemove(ruleLabelsToRemove []config.Label,
@@ -2535,7 +2575,7 @@ func (r *Reconciler) prepareUncordonParams(
 		}
 	}
 
-	labelsToBeRemoved, labelAnnotationsToRemove, err := appliedLabelsRemovalParams(annotations)
+	labelsToBeRemoved, labelAnnotationsToRemove, err := appliedLabelsRemovalParams(annotations, !r.restoresRuleLabels())
 	if err != nil {
 		return nil, nil, nil, false, nil, fmt.Errorf(
 			"failed to unmarshal labels annotation for node %s: %w", event.NodeName, err,
@@ -2694,8 +2734,6 @@ func (r *Reconciler) handleManualUncordon(
 
 	span.SetAttributes(attribute.String("fault_quarantine.node_name", nodeName))
 
-	// Remove the applied taints annotation (but keep the taints themselves on the node).
-	annotationsToRemove := appendIfPresent(annotations, nil, manualUnquarantineAnnotationKeys...)
 	labelsToRemove := []string{statemanager.NVSentinelStateLabelKey}
 
 	// The rule labels are deliberately left on the node, as the taints are: a
@@ -2719,12 +2757,10 @@ func (r *Reconciler) handleManualUncordon(
 		GuardValue: cordonlabels.ServiceName,
 	}
 
-	labelAnnotationsToRemove, _, err := appliedLabelCleanupParams(annotations)
+	annotationsToRemove, err := manualCleanupAnnotations(annotations)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read applied labels for manually uncordoned node %s: %w", nodeName, err)
 	}
-
-	annotationsToRemove = append(annotationsToRemove, labelAnnotationsToRemove...)
 
 	slog.DebugContext(ctx, "Prepared annotations to remove", "node", nodeName, "count", len(annotationsToRemove))
 
@@ -2779,14 +2815,10 @@ func (r *Reconciler) handleDryRunQuarantineOnNodeChange(
 		return nil, nil
 	}
 
-	annotationsToRemove := appendIfPresent(annotations, nil, manualUnquarantineAnnotationKeys...)
-
-	labelAnnotationsToRemove, _, err := appliedLabelCleanupParams(annotations)
+	annotationsToRemove, err := manualCleanupAnnotations(annotations)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read applied labels for dry-run quarantine on node %s: %w", nodeName, err)
 	}
-
-	annotationsToRemove = append(annotationsToRemove, labelAnnotationsToRemove...)
 
 	if err := r.k8sClient.HandleManualUntaintCleanup(ctx, nodeName, annotationsToRemove, nil, nil); err != nil {
 		countProcessingError(err, "dry_run_quarantine_cleanup_error")
@@ -2822,15 +2854,11 @@ func (r *Reconciler) handleManualUntaint(
 
 	labelsToRemove := []string{statemanager.NVSentinelStateLabelKey}
 
-	annotationsToRemove := appendIfPresent(annotations, nil, manualUnquarantineAnnotationKeys...)
-
 	// As on manual uncordon, the rule labels stay on the node by design.
-	labelAnnotationsToRemove, _, err := appliedLabelCleanupParams(annotations)
+	annotationsToRemove, err := manualCleanupAnnotations(annotations)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read applied labels for manually untainted node %s: %w", nodeName, err)
 	}
-
-	annotationsToRemove = append(annotationsToRemove, labelAnnotationsToRemove...)
 
 	slog.DebugContext(ctx, "Prepared annotations to remove", "node", nodeName, "count", len(annotationsToRemove))
 
@@ -2868,15 +2896,28 @@ func (r *Reconciler) handleManualUntaint(
 	return annotationsToRemove, nil
 }
 
-func appliedLabelsRemovalParams(annotations map[string]string) ([]config.Label, []string, error) {
+// Manual cleanup removes tracking annotations but keeps the rule labels and taints.
+func manualCleanupAnnotations(annotations map[string]string) ([]string, error) {
+	keys := appendIfPresent(annotations, nil, manualUnquarantineAnnotationKeys...)
+	_, labelKeys, err := appliedLabelsRemovalParams(annotations, false)
+
+	return append(keys, labelKeys...), err
+}
+
+func appliedLabelsRemovalParams(annotations map[string]string, removeLabels bool) ([]config.Label, []string, error) {
 	appliedLabelsJSON := annotations[common.QuarantineHealthEventAppliedLabelsAnnotationKey]
 	if appliedLabelsJSON == "" {
 		return nil, nil, nil
 	}
 
-	var persistedLabels []config.AppliedLabel
-	if err := json.Unmarshal([]byte(appliedLabelsJSON), &persistedLabels); err != nil {
+	persistedLabels, err := informer.ParseAppliedLabelsAnnotation(appliedLabelsJSON)
+	if err != nil {
 		return nil, nil, fmt.Errorf("unmarshal applied labels annotation: %w", err)
+	}
+
+	keys := []string{common.QuarantineHealthEventAppliedLabelsAnnotationKey}
+	if !removeLabels {
+		return nil, keys, nil
 	}
 
 	appliedLabels := make([]config.Label, 0, len(persistedLabels))
@@ -2884,21 +2925,5 @@ func appliedLabelsRemovalParams(annotations map[string]string) ([]config.Label, 
 		appliedLabels = append(appliedLabels, config.Label{Key: label.Key, Value: label.Value})
 	}
 
-	return appliedLabels, []string{common.QuarantineHealthEventAppliedLabelsAnnotationKey}, nil
-}
-
-func appliedLabelCleanupParams(annotations map[string]string) ([]string, []string, error) {
-	appliedLabels, annotationKeys, err := appliedLabelsRemovalParams(annotations)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	keys := make([]string, 0, len(appliedLabels))
-	for _, label := range appliedLabels {
-		if label.Key != "" {
-			keys = append(keys, label.Key)
-		}
-	}
-
-	return annotationKeys, keys, nil
+	return appliedLabels, keys, nil
 }

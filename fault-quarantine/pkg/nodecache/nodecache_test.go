@@ -290,11 +290,13 @@ func TestDerive_ValidationRuleSets_AreWalked(t *testing.T) {
 
 	require.Equal(t, map[string]string{"validate-me": "yes"}, cached)
 
-	annotations := map[string]string{annotation.HandoffKey: "pending", annotation.ValidationSessionKey: "other"}
+	annotations := map[string]string{
+		annotation.HandoffKey: "pending", annotation.ValidationLabelsKey: "labels", annotation.ValidationSessionKey: "other",
+	}
 	node := &v1.Node{Annotations: annotations}
 	_, err := keys.Transform()(node)
 	require.NoError(t, err)
-	require.Equal(t, map[string]string{annotation.HandoffKey: "pending"}, node.Annotations)
+	require.Equal(t, map[string]string{annotation.HandoffKey: "pending", annotation.ValidationLabelsKey: "labels"}, node.Annotations)
 
 	cfg.Validation.RuleSets[0].Match.All[0].Expression = "'" + annotation.ValidationSessionKey + "' in node.metadata.annotations"
 	node.Annotations[annotation.ValidationSessionKey] = "other"

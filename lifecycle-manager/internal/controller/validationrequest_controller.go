@@ -49,6 +49,9 @@ import (
 const (
 	annotationActiveValidationRequest = "nvsentinel.nvidia.com/active-validation-request"
 	finalizerName                     = "nvsentinel.nvidia.com/validation-request"
+	// ValidationRequests are cluster scoped. Use a distinct queue key for
+	// label cleanup that must survive deletion of the successful request.
+	labelCleanupNamespace = "validation-label-cleanup"
 	// Provider watches usually wake the request sooner.
 	providerCleanupRequeue = 30 * time.Second
 )
@@ -102,7 +105,9 @@ func (r *ValidationRequestReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.nodeToValidationRequest),
 			builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool {
 				_, ok := obj.GetAnnotations()[annotationutil.ValidationSessionKey]
-				return ok || obj.GetAnnotations()[annotationutil.HandoffKey] != ""
+
+				return ok || obj.GetAnnotations()[annotationutil.HandoffKey] != "" ||
+					obj.GetAnnotations()[annotationutil.ValidationLabelsKey] != ""
 			}))).
 		Named("validationrequest")
 
@@ -146,6 +151,15 @@ func (r *ValidationRequestReconciler) nodeToValidationRequest(ctx context.Contex
 
 	for _, name := range confirmedRequests(obj) {
 		requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Name: name}})
+	}
+
+	if len(requests) == 0 && obj.GetAnnotations()[quarantineRecord] == "" {
+		snapshot, err := annotationutil.ReadLabelSnapshot(obj.GetAnnotations())
+		if err == nil && snapshot.CleanupPending {
+			requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{
+				Namespace: labelCleanupNamespace, Name: obj.GetName(),
+			}})
+		}
 	}
 
 	return requests
@@ -218,6 +232,14 @@ node's session may also hold other, unrelated entries in any state.
 is marked failed.
 */
 func (r *ValidationRequestReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if req.Namespace == labelCleanupNamespace {
+		return ctrl.Result{}, r.retryLabelCleanup(ctx, req.Name)
+	}
+
+	return r.reconcileRequest(ctx, req)
+}
+
+func (r *ValidationRequestReconciler) reconcileRequest(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var validationRequest v1alpha1.ValidationRequest
 	if err := r.Get(ctx, req.NamespacedName, &validationRequest); err != nil {
 		return ctrl.Result{}, r.handleRequestReadError(ctx, req.Name, err)

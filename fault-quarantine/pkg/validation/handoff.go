@@ -363,7 +363,8 @@ func stage(n *corev1.Node, expected map[string]string, next a.Handoff) ([]a.Hand
 }
 
 func sameAttempt(e, p a.Handoff) bool {
-	return e.State == a.Creating && e.CurrentRecovery() == p.CurrentRecovery() && e.Session == p.Session &&
+	return p.RequestUID != "" && e.State == a.Creating && e.CurrentRecovery() == p.CurrentRecovery() &&
+		e.Session == p.Session &&
 		e.RecoveryID == p.RecoveryID && e.Snapshot == p.Snapshot && e.NodeUID == p.NodeUID && slices.Equal(e.Tests, p.Tests)
 }
 
@@ -377,9 +378,21 @@ func confirm(n *corev1.Node, expected map[string]string, pending []a.Handoff) er
 		return err
 	}
 
+	snapshot, err := a.ReadLabelSnapshot(n.Annotations)
+	if err != nil {
+		return err
+	}
+
+	labels, err := handoffLabels(n, snapshot.Labels)
+	if err != nil {
+		return err
+	}
+
+	snapshot.Labels.Merge(labels)
+
 	for _, p := range pending {
 		i := slices.IndexFunc(h.Entries, func(e a.Handoff) bool { return e.RequestName == p.RequestName })
-		if i < 0 || p.NodeUID != n.UID || p.RequestUID == "" {
+		if i < 0 || p.NodeUID != n.UID {
 			return fmt.Errorf("lost handoff for %q", p.RequestName)
 		}
 
@@ -389,12 +402,49 @@ func confirm(n *corev1.Node, expected map[string]string, pending []a.Handoff) er
 		}
 
 		e.RequestUID = p.RequestUID
+		e.Labels = labels
 		e.State = a.Confirmed
 		e.Snapshot = ""
 		e.Position = nil
+
+		snapshot.Track(*e)
 	}
 
-	return h.Store(n.Annotations)
+	if err := h.Store(n.Annotations); err != nil {
+		return err
+	}
+
+	return snapshot.Store(n.Annotations)
+}
+
+// A new validation inherits the earliest baseline and advances the revision
+// per key, even if the previous request is still waiting for registration.
+func handoffLabels(n *corev1.Node, held a.RuleLabels) (a.RuleLabels, error) {
+	raw := n.Annotations[common.QuarantineHealthEventAppliedLabelsAnnotationKey]
+
+	applied, err := informer.ParseAppliedLabelsAnnotation(raw)
+	if err != nil || len(applied) == 0 {
+		return nil, err
+	}
+
+	labels := a.RuleLabels{}
+
+	for _, label := range applied {
+		if label.Original == nil && !label.Introduced {
+			continue // No ownership information in a legacy quarantine.
+		}
+
+		previous, exists := held[label.Key]
+		original := label.Original
+
+		if exists {
+			original = previous.Original
+		}
+
+		labels[label.Key] = a.RuleLabel{Value: label.Value, Original: original, Revision: previous.Revision + 1}
+	}
+
+	return labels, nil
 }
 
 func (c *ValidationClient) ensureRequest(ctx context.Context, n *corev1.Node, e a.Handoff,

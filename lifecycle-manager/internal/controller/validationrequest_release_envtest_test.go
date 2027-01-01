@@ -357,7 +357,7 @@ var _ = Describe("Validation release readiness check", func() {
 		Expect(getNode(ctx, name).Annotations).NotTo(HaveKey(annotationutil.ValidationSessionKey))
 	})
 
-	DescribeTable("deferred release", func(withFailures bool) {
+	DescribeTable("deferred release", func(withFailures, deleteSucceeded bool) {
 		const name = "release-after-quarantine"
 		f := newReleaseFixture("deferred-release", releaseFixtureOptions{}, name)
 		// Operators may omit not-under-quarantine. The quarantine is still a hold.
@@ -374,27 +374,58 @@ var _ = Describe("Validation release readiness check", func() {
 			Expect(k8sClient.Update(ctx, &n)).To(Succeed())
 		}
 		n.Annotations[quarantineRecord] = releaseQuarantineEvent
+		n.Labels["fault"] = "held"
+		snapshot := annotationutil.RuleLabels{"fault": {Value: "held", Revision: 1}}
+		Expect((annotationutil.LabelSnapshot{Labels: snapshot}).Store(n.Annotations)).To(Succeed())
 		updateNode("older")
 		Expect(updateObjectStatusForAllTestGroups(ctx, &vr, testSuccessCondType)).To(Succeed())
 		Expect(f.reconcile().Status.Phase).To(Equal(v1alpha1.PhaseSucceeded))
 		expectGateRetained(name)
 		n = getNode(ctx, name)
 		Expect(n.Annotations[annotationutil.ValidationSessionKey]).NotTo(ContainSubstring("older"))
+		Expect(n.Annotations).To(HaveKey(annotationutil.ValidationLabelsKey))
+		Expect(n.Labels).To(HaveKeyWithValue("fault", "held"))
+		if deleteSucceeded {
+			Expect(k8sClient.Delete(ctx, &vr)).To(Succeed())
+			_, err := f.reconciler.Reconcile(ctx, f.request)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, f.request.NamespacedName, &vr))).To(BeTrue())
+			n = getNode(ctx, name)
+			Expect(n.Annotations).NotTo(HaveKey(annotationutil.ValidationSessionKey))
+			Expect(n.Labels).To(HaveKeyWithValue("fault", "held"))
+			clearQuarantine(name)
+			n = getNode(ctx, name)
+			requests := f.reconciler.nodeToValidationRequest(ctx, &n)
+			Expect(requests).To(HaveLen(1))
+			_, err = f.reconciler.Reconcile(ctx, requests[0])
+			Expect(err).NotTo(HaveOccurred())
+			n = getNode(ctx, name)
+			Expect(n.Annotations).NotTo(HaveKey(annotationutil.ValidationLabelsKey))
+			Expect(n.Labels).NotTo(HaveKey("fault"))
+			expectGateRetained(name)
+			return
+		}
 		delete(n.Annotations, quarantineRecord)
 		updateNode("newer")
 		Expect(f.reconciler.nodeToValidationRequest(ctx, &n)).To(ContainElement(f.request))
 		Expect(f.reconcile().Status.Phase).To(Equal(v1alpha1.PhaseSucceeded))
 		if !withFailures {
 			expectGateReleased(name)
+			n = getNode(ctx, name)
+			Expect(n.Annotations).NotTo(HaveKey(annotationutil.ValidationLabelsKey))
+			Expect(n.Labels).NotTo(HaveKey("fault"))
 			return
 		}
 		n = getNode(ctx, name)
+		Expect(n.Annotations).To(HaveKey(annotationutil.ValidationLabelsKey))
+		Expect(n.Labels).To(HaveKeyWithValue("fault", "held"))
 		Expect(n.Annotations[annotationutil.ValidationSessionKey]).To(ContainSubstring("newer"))
 		Expect(n.Annotations[annotationutil.ValidationSessionKey]).NotTo(ContainSubstring(vr.Name))
 		expectGateRetained(name)
 	},
-		Entry("rechecks a successful request when quarantine ends without another validation", false),
-		Entry("does not supersede a later failure when retrying a deferred release", true),
+		Entry("rechecks a successful request when quarantine ends without another validation", false, false),
+		Entry("does not supersede a later failure when retrying a deferred release", true, false),
+		Entry("restores labels after the successful request is deleted", false, true),
 	)
 
 	It("continues a running attempt when a new fault suspends its handoff", func() {
@@ -434,7 +465,7 @@ var _ = Describe("Validation release readiness check", func() {
 		Expect(n.Annotations).To(HaveKey(annotationutil.HandoffKey))
 		Expect(n.Annotations).NotTo(HaveKey(annotationutil.ValidationSessionKey))
 
-		if action != "confirm" {
+		if action == "uncordon" || action == "untaint" {
 			// The operator changed one gate and fault-quarantine cancelled B.
 			// Reconciling the already successful A must not remove the other gate.
 			delete(n.Annotations, releaseQuarantineAnnotation)
@@ -474,20 +505,43 @@ var _ = Describe("Validation release readiness check", func() {
 		n = getNode(ctx, name)
 		pending.Entries[0].State = annotationutil.Confirmed
 		pending.Entries[0].RequestUID = b.UID
+		original := "normal"
+		n.Labels["fault"] = "blocked"
+		pending.Entries[0].Labels = annotationutil.RuleLabels{
+			"fault": {Value: "blocked", Original: &original, Revision: 2},
+		}
 		delete(n.Annotations, releaseQuarantineAnnotation)
 		Expect(pending.Store(n.Annotations)).To(Succeed())
+		if action == "upgrade" {
+			// v1.38 registers B and consumes its marker without reading Labels.
+			snapshot := annotationutil.LabelSnapshot{Labels: pending.Entries[0].Labels}
+			snapshot.Track(pending.Entries[0])
+			Expect(snapshot.Store(n.Annotations)).To(Succeed())
+			delete(n.Annotations, annotationutil.HandoffKey)
+			_, err := registerSession(&n, b.Name, entry.Tests)
+			Expect(err).NotTo(HaveOccurred())
+		}
 		Expect(k8sClient.Update(ctx, &n)).To(Succeed())
 		Expect(f.reconciler.nodeToValidationRequest(ctx, &n)).To(ContainElement(req))
 		running := reconcileUntilPhase(ctx, f.reconciler, req, v1alpha1.PhaseRunning, maxReconcileIterations)
 		n = getNode(ctx, name)
 		Expect(n.Annotations).NotTo(HaveKey(annotationutil.HandoffKey))
 		Expect(n.Annotations[annotationutil.ValidationSessionKey]).To(ContainSubstring(b.Name))
+		saved, err := annotationutil.ReadLabelSnapshot(n.Annotations)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(saved.Labels).To(Equal(pending.Entries[0].Labels))
+		Expect(saved.Pending).To(BeEmpty())
+		Expect(n.Labels).To(HaveKeyWithValue("fault", "blocked"))
 		expectGateRetained(name)
 		Expect(updateObjectStatusForAllTestGroups(ctx, &running, testSuccessCondType)).To(Succeed())
 		reconcileUntilPhase(ctx, f.reconciler, req, v1alpha1.PhaseSucceeded, maxReconcileIterations)
+		n = getNode(ctx, name)
+		Expect(n.Labels).To(HaveKeyWithValue("fault", original))
+		Expect(n.Annotations).NotTo(HaveKey(annotationutil.ValidationLabelsKey))
 		expectGateReleased(name)
 	},
 		Entry("keeps the scheduling gate until B passes", "confirm"),
+		Entry("restores the original label when v1.38 registered B", "upgrade"),
 		Entry("preserves the taint after manual uncordon", "uncordon"),
 		Entry("preserves the cordon after manual untaint", "untaint"),
 	)

@@ -139,6 +139,26 @@ func TestHandoffDrainAdmission(t *testing.T) {
 	require.Equal(t, []string{"basic", "extended"}, tests)
 }
 
+func TestHandoffLabels_OutOfOrderRegistration(t *testing.T) {
+	const key = common.QuarantineHealthEventAppliedLabelsAnnotationKey
+	n := &corev1.Node{}
+	n.Annotations = map[string]string{key: `[{"key":"fault","value":"X","original":"normal"}]`}
+	first, err := handoffLabels(n, nil)
+	require.NoError(t, err)
+	require.Equal(t, "normal", *first["fault"].Original)
+
+	// The second quarantine ends while the first request is still pending.
+	n.Annotations[key] = `[{"key":"fault","value":"Y","original":"X"},{"key":"legacy","value":"unknown"}]`
+	second, err := handoffLabels(n, first)
+	require.NoError(t, err)
+	require.NotContains(t, second, "legacy")
+	require.Greater(t, second["fault"].Revision, first["fault"].Revision)
+
+	second.Merge(first)
+	require.Equal(t, "Y", second["fault"].Value)
+	require.Equal(t, "normal", *second["fault"].Original)
+}
+
 func TestSuspendedHandoff(t *testing.T) {
 	c := &ValidationClient{eventHandoff: true}
 	for _, additional := range []bool{false, true} {

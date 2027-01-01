@@ -84,6 +84,7 @@ func NewValidationClient(cfg config.TomlConfig, k8sClient *informer.FaultQuarant
 	if c != nil && c.resourceGVR.Group == "nvsentinel.nvidia.com" && c.resourceGVR.Resource == "validationrequests" &&
 		!k8sClient.DryRunMode {
 		c.eventHandoff = true
+		k8sClient.TrackRuleLabels = true
 	}
 
 	// An older pod can still stage a handoff after validation is disabled.

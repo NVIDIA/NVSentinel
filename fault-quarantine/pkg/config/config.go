@@ -40,6 +40,9 @@ type AppliedLabel struct {
 	Value    string `json:"value"`
 	Priority int    `json:"priority,omitempty"`
 	Order    int    `json:"order,omitempty"`
+	// An absent original and Introduced=false identify a legacy record with no baseline.
+	Original   *string `json:"original,omitempty"`
+	Introduced bool    `json:"introduced,omitempty"`
 }
 
 type Cordon struct {

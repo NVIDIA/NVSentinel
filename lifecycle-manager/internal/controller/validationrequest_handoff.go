@@ -39,8 +39,41 @@ const quarantineRecord = "quarantineHealthEvent"
 
 const confirmedRequestField = "handoff.confirmedRequest"
 
+type nodeHandoffSet struct {
+	a.Handoffs
+	markers int // Entries after the live markers exist only in the label snapshot.
+}
+
+// Older controllers consume confirmed entries without preserving their labels.
+// Include those requests in the watch and in the same identity checks as a
+// live handoff. Never copy a consumed entry back into the pending annotation.
+func nodeHandoffs(annotations map[string]string) (nodeHandoffSet, error) {
+	h, err := a.ReadHandoffs(annotations[a.HandoffKey])
+	if err != nil {
+		return nodeHandoffSet{}, err
+	}
+
+	snapshot, err := a.ReadLabelSnapshot(annotations)
+	if err != nil {
+		return nodeHandoffSet{}, err
+	}
+
+	markers := len(h.Entries)
+	for _, saved := range snapshot.Pending {
+		i := slices.IndexFunc(h.Entries, func(e a.Handoff) bool { return e.RequestName == saved.RequestName })
+		if i < 0 {
+			h.Entries = append(h.Entries, saved)
+		} else if live := h.Entries[i]; live.RequestUID != saved.RequestUID || live.NodeUID != saved.NodeUID ||
+			live.RecoveryID != saved.RecoveryID || live.State != a.Confirmed || !sameTests(live.Tests, saved.Tests) {
+			return nodeHandoffSet{}, fmt.Errorf("label snapshot identity changed for %q", saved.RequestName)
+		}
+	}
+
+	return nodeHandoffSet{Handoffs: h, markers: markers}, nil
+}
+
 func confirmedRequests(obj client.Object) []string {
-	h, err := a.ReadHandoffs(obj.GetAnnotations()[a.HandoffKey])
+	h, err := nodeHandoffs(obj.GetAnnotations())
 	if err != nil {
 		logf.Log.Error(err, "Invalid validation handoff", "node", obj.GetName())
 		return nil
@@ -80,7 +113,7 @@ func (r *ValidationRequestReconciler) handleRequestReadError(ctx context.Context
 
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
-		h, _ := a.ReadHandoffs(node.Annotations[a.HandoffKey])
+		h, _ := nodeHandoffs(node.Annotations)
 
 		for _, e := range h.Entries {
 			if e.RequestName == name {
@@ -94,15 +127,22 @@ func (r *ValidationRequestReconciler) handleRequestReadError(ctx context.Context
 }
 
 func deferRelease(n *corev1.Node) bool {
-	_, quarantine := n.Annotations[quarantineRecord]
-	return quarantine && n.Annotations[a.HandoffKey] == ""
+	// A live marker has its own release path. A saved identity alone can
+	// restore labels but cannot release another request's cordon or taints.
+	return n.Annotations[a.HandoffKey] == "" && hasReleaseHold(n)
 }
 
 func hasReleaseHold(n *corev1.Node) bool {
 	_, q := n.Annotations[quarantineRecord]
 	_, pending := n.Annotations[a.HandoffKey]
 
-	return q || pending
+	if q || pending {
+		return true
+	}
+
+	snapshot, err := a.ReadLabelSnapshot(n.Annotations)
+
+	return err != nil || len(snapshot.Pending) != 0
 }
 
 // Only the built-in quarantine check can ignore a fully recovered record.
@@ -186,17 +226,23 @@ func registeredRequest(n *corev1.Node, name string) *a.ValidationSessionEntry {
 	return nil
 }
 
-// Never supersede failures of a new default test that this request did not run.
+// A replayed completion cannot supersede newer failures. A registered request
+// can supersede only the tests it ran, even if the defaults have changed.
 func testsForRelease(n *corev1.Node, vr *v1alpha1.ValidationRequest, tests []string) []string {
-	if vr.Annotations[a.RecoveryKey] == "" || len(vr.Spec.Tests) != 0 {
+	if vr.Annotations[a.RecoveryKey] == "" {
 		return tests
 	}
 
-	if entry := registeredRequest(n, vr.Name); entry != nil {
-		return entry.Tests
+	entry := registeredRequest(n, vr.Name)
+	if entry == nil {
+		return nil
 	}
 
-	return nil
+	if len(vr.Spec.Tests) != 0 {
+		return tests
+	}
+
+	return entry.Tests
 }
 
 // Only native, single-node FQ requests carry a recovery identity. Reconcile
@@ -219,7 +265,7 @@ func (r *ValidationRequestReconciler) acceptHandoff(ctx context.Context, vr *v1a
 		wait = false
 		registered = nil
 
-		h, err := a.ReadHandoffs(n.Annotations[a.HandoffKey])
+		h, err := nodeHandoffs(n.Annotations)
 		if err != nil {
 			return false, err
 		}
@@ -238,9 +284,7 @@ func (r *ValidationRequestReconciler) acceptHandoff(ctx context.Context, vr *v1a
 				return false, err
 			}
 
-			h.Entries = slices.Delete(h.Entries, i, i+1)
-
-			return r.finishHandoff(ctx, n, vr, h)
+			return r.finishHandoff(ctx, n, vr, e, i >= h.markers)
 		}
 
 		// Manual cancellation can remove an unconfirmed entry after create.
@@ -291,7 +335,8 @@ func (r *ValidationRequestReconciler) verifyCurrentRequest(ctx context.Context, 
 		return fmt.Errorf("read pending request %q: %w", vr.Name, err)
 	}
 
-	if live.DeletionTimestamp != nil || live.UID != vr.UID || live.ResourceVersion != vr.ResourceVersion {
+	if live.UID != vr.UID || live.ResourceVersion != vr.ResourceVersion ||
+		!live.DeletionTimestamp.Equal(vr.DeletionTimestamp) {
 		return fmt.Errorf("handoff identity or version changed for %q", vr.Name)
 	}
 
@@ -318,33 +363,122 @@ func (r *ValidationRequestReconciler) verifyHandoff(ctx context.Context, n *core
 	return nil
 }
 
-func (r *ValidationRequestReconciler) finishHandoff(ctx context.Context, n *corev1.Node,
-	vr *v1alpha1.ValidationRequest, remaining a.Handoffs) (bool, error) {
-	tests := resolveValidationRequestTests(vr, r.Config)
-	if entry := registeredRequest(n, vr.Name); entry != nil && !sameTests(entry.Tests, tests) {
-		return false, fmt.Errorf("validation request %q already registered with different tests %v", vr.Name, entry.Tests)
+// After provider cleanup, verify the deleting request while its finalizer still
+// holds it. v1.38 can consume a marker before the request reaches a terminal phase.
+func (r *ValidationRequestReconciler) retireDeletedIdentity(ctx context.Context, n *corev1.Node,
+	vr *v1alpha1.ValidationRequest) (bool, error) {
+	if n.Annotations[a.ValidationLabelsKey] == "" {
+		return false, nil
 	}
 
-	if vr.Status.Phase == v1alpha1.PhaseSucceeded {
-		return r.releaseSucceeded(ctx, n, vr.Name, &remaining)
-	}
-
-	if _, err := registerSession(n, vr.Name, tests); err != nil {
+	h, err := nodeHandoffs(n.Annotations)
+	if err != nil {
 		return false, err
 	}
 
-	if vr.Status.Phase == v1alpha1.PhaseFailed {
-		if _, err := markNodeSessionEntryFailed(n, vr.Name); err != nil {
+	for _, e := range h.Entries[h.markers:] {
+		if e.RequestName != vr.Name {
+			continue
+		}
+
+		if err := r.verifyHandoff(ctx, n, e, vr); err != nil {
 			return false, err
 		}
+
+		_, err := consumeHandoff(n, e)
+
+		return true, err
+	}
+
+	return false, nil
+}
+
+// Consume only the matching marker. A snapshot-only match means the older
+// controller already consumed the marker and may have released the node.
+func consumeHandoff(n *corev1.Node, incoming a.Handoff) (bool, error) {
+	remaining, err := a.ReadHandoffs(n.Annotations[a.HandoffKey])
+	if err != nil {
+		return false, err
+	}
+
+	before := len(remaining.Entries)
+	remaining.Entries = slices.DeleteFunc(remaining.Entries, func(e a.Handoff) bool {
+		return e.RequestName == incoming.RequestName
+	})
+
+	snapshot, err := a.ReadLabelSnapshot(n.Annotations)
+	if err != nil {
+		return false, err
+	}
+
+	snapshot.Labels.Merge(incoming.Labels)
+	snapshot.Accept(incoming.RequestName)
+
+	if err := snapshot.Store(n.Annotations); err != nil {
+		return false, err
+	}
+
+	if len(remaining.Entries) == before {
+		return false, nil
 	}
 
 	return true, remaining.Store(n.Annotations)
 }
 
+func (r *ValidationRequestReconciler) finishHandoff(ctx context.Context, n *corev1.Node,
+	vr *v1alpha1.ValidationRequest, incoming a.Handoff, snapshotOnly bool) (bool, error) {
+	tests := resolveValidationRequestTests(vr, r.Config)
+	entry := registeredRequest(n, vr.Name)
+
+	if entry != nil && !sameTests(entry.Tests, tests) {
+		return false, fmt.Errorf("validation request %q already registered with different tests %v", vr.Name, entry.Tests)
+	}
+
+	if vr.Status.Phase == v1alpha1.PhaseSucceeded {
+		return r.releaseSucceeded(ctx, n, vr.Name, &incoming)
+	}
+
+	// v1.38 can release before persisting Succeeded, even from Pending when
+	// all tests were skipped. Keep the identity without reclaiming the gate.
+	if snapshotOnly && entry == nil && vr.Status.Phase != v1alpha1.PhaseFailed {
+		if vr.Status.Phase == v1alpha1.PhasePending {
+			// A changed batch policy must not start new work on a released node.
+			groups, _, _ := buildInitialTestGroups(vr, r.Config, map[string]bool{n.Name: true})
+			if len(groups) != 0 {
+				return false, fmt.Errorf("cannot start %q without a validation session", vr.Name)
+			}
+		}
+
+		return false, nil
+	}
+
+	if _, err := consumeHandoff(n, incoming); err != nil {
+		return false, err
+	}
+
+	return true, registerHandoff(n, vr, tests, snapshotOnly)
+}
+
+func registerHandoff(n *corev1.Node, vr *v1alpha1.ValidationRequest, tests []string, snapshotOnly bool) error {
+	// For a consumed failure, mark an existing entry but never recreate
+	// one that a later success has already superseded.
+	if !snapshotOnly || vr.Status.Phase != v1alpha1.PhaseFailed {
+		if _, err := registerSession(n, vr.Name, tests); err != nil {
+			return err
+		}
+	}
+
+	if vr.Status.Phase == v1alpha1.PhaseFailed {
+		_, err := markNodeSessionEntryFailed(n, vr.Name)
+		return err
+	}
+
+	return nil
+}
+
 // Keep the session or confirmed marker visible to the Node watch until ready.
 func (r *ValidationRequestReconciler) releaseSucceeded(ctx context.Context, n *corev1.Node,
-	name string, remaining *a.Handoffs) (bool, error) {
+	name string, incoming *a.Handoff) (bool, error) {
 	if _, quarantined := n.Annotations[quarantineRecord]; quarantined {
 		return false, nil
 	}
@@ -354,14 +488,20 @@ func (r *ValidationRequestReconciler) releaseSucceeded(ctx context.Context, n *c
 		return false, err
 	}
 
-	if remaining == nil {
+	if incoming == nil {
 		// A deferred release retires only this session entry, never newer failures.
 		return releaseNodeFromSession(n, name, nil, gate)
 	}
 
 	// An older controller may already have retired the session entry.
-	if err := remaining.Store(n.Annotations); err != nil {
+	marker, err := consumeHandoff(n, *incoming)
+	if err != nil {
 		return false, err
+	}
+
+	if !marker && registeredRequest(n, name) == nil {
+		// The old controller finished release. Do not undo a later cordon or taint.
+		gate = &v1alpha1.SchedulingGateConfig{}
 	}
 
 	if _, err := releaseNodeFromSession(n, name, nil, nil); err != nil {
@@ -369,10 +509,12 @@ func (r *ValidationRequestReconciler) releaseSucceeded(ctx context.Context, n *c
 	}
 
 	if canRelease(n) {
-		applySchedulingGateRelease(n, gate)
+		return true, applySchedulingGateRelease(n, gate)
 	}
 
-	return true, nil
+	// Another saved identity may be a superseded failure. It cannot
+	// authorize release, so keep this success's label cleanup retryable.
+	return true, deferLabelCleanup(n)
 }
 
 func canRelease(n *corev1.Node) bool {
