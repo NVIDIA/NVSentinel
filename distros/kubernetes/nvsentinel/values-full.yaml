@@ -2447,7 +2447,7 @@ event-exporter:
     # Failure handling configuration - retry and backoff behavior
     failureHandling:
       # Maximum retry attempts for failed event publishing
-      # After this many failures, the event is logged and skipped
+      # After this many failures, the exporter exits. After the restart, it tries the event again
       # Recommended: 17 retries = ~48 minutes with exponential backoff
       maxRetries: 17
       
@@ -2467,6 +2467,12 @@ event-exporter:
       #   Retry 1: 1s, Retry 2: 2s, Retry 3: 4s, Retry 4: 8s, etc.
       # Recommended: 2.0 for standard exponential backoff
       backoffMultiplier: 2.0
+
+      # Sink responses that reject the event itself, for example 413 for an event that is too large
+      # The exporter skips such an event without a retry, and the event does not reach the sink
+      # Allowed: 400, 413, 422. Empty: retry, then exit, as for every other error
+      # Example: [413, 422]
+      skipStatusCodes: []
 
     # Selects which events reach the sink. Empty exports everything, which is the
     # default and matches previous behaviour.

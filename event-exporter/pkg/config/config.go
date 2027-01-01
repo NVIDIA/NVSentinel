@@ -17,6 +17,8 @@ package config
 import (
 	"fmt"
 	"log/slog"
+	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -87,6 +89,8 @@ type FailureHandlingConfig struct {
 	InitialBackoff    string  `toml:"initial_backoff"`
 	MaxBackoff        string  `toml:"max_backoff"`
 	BackoffMultiplier float64 `toml:"backoff_multiplier"`
+	// SkipStatusCodes lists the sink responses that reject the event itself, so a retry cannot help.
+	SkipStatusCodes []int `toml:"skip_status_codes"`
 }
 
 func (c *SinkConfig) GetTimeout() time.Duration {
@@ -149,6 +153,24 @@ func (c *FailureHandlingConfig) GetMaxBackoff() time.Duration {
 	return d
 }
 
+// skippableStatusCodes are the responses that can say something about one event. Every other
+// status describes the sink, the credentials or the endpoint, so skipping on it loses good events.
+var skippableStatusCodes = []int{
+	http.StatusBadRequest,
+	http.StatusRequestEntityTooLarge,
+	http.StatusUnprocessableEntity,
+}
+
+func (c *FailureHandlingConfig) validateSkipStatusCodes() error {
+	for _, code := range c.SkipStatusCodes {
+		if !slices.Contains(skippableStatusCodes, code) {
+			return fmt.Errorf("skip_status_codes: %d is not one of %v", code, skippableStatusCodes)
+		}
+	}
+
+	return nil
+}
+
 func (c *Config) Validate() error {
 	if c.Exporter.Sink.Endpoint == "" {
 		return fmt.Errorf("sink endpoint is required")
@@ -178,6 +200,10 @@ func (c *Config) Validate() error {
 	// almost every event, silent total suppression at runtime is the worst outcome.
 	if _, err := c.Exporter.Filter.Compile(); err != nil {
 		return fmt.Errorf("filter expression is invalid: %w", err)
+	}
+
+	if err := c.Exporter.FailureHandling.validateSkipStatusCodes(); err != nil {
+		return fmt.Errorf("failure_handling is invalid: %w", err)
 	}
 
 	return nil

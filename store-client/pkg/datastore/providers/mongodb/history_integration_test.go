@@ -41,6 +41,16 @@ func TestCountHealthEvents_Integration_CountsTheHistory(t *testing.T) {
 	})
 }
 
+// ScanAnalyzerHealthEvents on a real MongoDB, on events stored as platform-connectors stores them.
+func TestScanAnalyzerHealthEvents_Integration_SelectsTheDerivedEvents(t *testing.T) {
+	dbClient, _ := newIntegrationClient(t)
+	store := NewMongoHealthEventStore(dbClient, nil)
+
+	historytest.RunAnalyzerEvents(t, store, func(t *testing.T, events []historytest.Event) []string {
+		return saveHistoryEvents(t, dbClient, store, events)
+	})
+}
+
 // saveHistoryEvents stores each event as platform-connectors does, and writes faultRemediated as
 // fault-remediation does. It returns the record IDs.
 func saveHistoryEvents(

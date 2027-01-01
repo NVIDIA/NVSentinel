@@ -252,6 +252,8 @@ backfill:
 
 The exporter persists its change stream resume token in the datastore. After a restart, the exporter continues after the last event in the token. The token advances past an event only after the exporter processed that event and all earlier events. For example, a worker can publish a later event before an earlier event completes. If the exporter stops at that time, it publishes the later event again after the restart. Delivery is at least once, so the sink must handle duplicate events.
 
+The exception to at-least-once delivery is an event that the exporter skips because of [skipStatusCodes](#skipstatuscodes). The token advances past this event, but the event does not reach the sink.
+
 ```yaml
 event-exporter:
   exporter:
@@ -276,7 +278,7 @@ event-exporter:
     workers: 10
 ```
 
-Each worker takes events independently, processes them (unmarshal, transform, publish), and reports the result. The exporter advances resume tokens in strict order, independent of which worker finishes first. Thus, more workers increase throughput and keep the at-least-once delivery guarantees. With concurrent publishing, events can arrive at the sink out of order.
+Each worker takes events independently, processes them (unmarshal, transform, publish), and reports the result. The exporter advances resume tokens in strict order, independent of which worker finishes first. Thus, more workers increase throughput and keep the at-least-once delivery guarantees, with the exception of [rejected events](#rejected-events). With concurrent publishing, events can arrive at the sink out of order.
 
 The default of `10` handles clusters up to ~3,300 nodes at typical event rates.
 
@@ -373,7 +375,9 @@ expression: "event.checkName != 'GpuPowerWatch'"
 
 **It fails open.** If an evaluation error occurs, the exporter exports the event and increments `health_events_exporter_filter_errors_total`. A drop of events because of a filter bug is silent data loss. An extra exported event is only noise, and the sink already tolerates noise. Create an alert for when that counter is not zero.
 
-**Filtered events still advance the resume token.** The exporter completes a filtered event and does not skip it, so the stream makes progress. This is important. A skipped event at the head of the stream stops the resume token, and each restart then delivers all later events again. With a filter that drops 99% of events, skipped events can stop all progress of the stream. The exporter completes filtered events, so this problem does not occur.
+**Filtered events still advance the resume token.** The exporter completes a filtered event, so the stream makes progress. This is important. If the exporter does not complete an event at the head of the stream, the resume token stops. Each restart then delivers all later events again.
+
+With a filter that drops 99% of events, this can stop all progress of the stream. The exporter completes filtered events, so this problem does not occur.
 
 **It applies to backfill too**, so a backfill run exports the same subset as the live stream.
 
@@ -391,13 +395,14 @@ event-exporter:
       initialBackoff: "1s"
       maxBackoff: "5m"
       backoffMultiplier: 2.0
+      skipStatusCodes: []
 ```
 
 ### Parameters
 
 #### maxRetries
 
-The maximum number of retry attempts for a failed export. After this number, the exporter stops the retries.
+The maximum number of retry attempts for a failed export. After this number, the exporter exits. After the restart, it tries the same event again.
 
 #### initialBackoff
 
@@ -410,6 +415,37 @@ The maximum delay between retry attempts. This value limits the exponential back
 #### backoffMultiplier
 
 The multiplier for the exponential backoff calculation.
+
+#### skipStatusCodes
+
+The HTTP status codes that mean that the sink rejected the event itself. The default is an empty list. Allowed codes are `400`, `413` and `422`. If the list contains another code, the exporter does not start. For more information, see [Rejected Events](#rejected-events).
+
+### Rejected Events
+
+A sink can reject one event each time, for example with `413` because the event is too large. By default, the exporter handles this response as an outage. It retries, exits, and tries the same event again after the restart. The resume token stays before that event.
+
+To skip such events, add the status code to `skipStatusCodes`:
+
+```yaml
+event-exporter:
+  exporter:
+    failureHandling:
+      skipStatusCodes: [413, 422]
+```
+
+If the sink answers with a listed code, the exporter skips the event. Earlier attempts for the event can already have failed for another reason, for example a timeout. To skip an event, the exporter stops the attempts and does these steps:
+
+1. It increments `health_events_exporter_events_rejected_total`.
+2. It writes the error log line `Sink rejected event, skipping it` with the status, the record ID, the node and the check name.
+3. It completes the event, so the resume token advances.
+
+> **Warning:** A skipped event does not reach the sink. After the resume token advances past the event, the live stream does not send it again. The health event stays in the datastore until it expires there. Create an alert for when the counter increases. The counter has the value `0` for each listed code from the start of the exporter. An alert on an increase does not see a skip before the first scrape of a new pod.
+
+**List a code only if your sink uses it for a problem with the event itself.** The exporter does not know why the sink answered with a listed code. The sink can reject all events with a listed code, for example after a schema change. A proxy or a wrong endpoint can do the same. In these cases, the exporter skips all events. Then the counter increases and `health_events_exporter_events_published_total` with the status `success` does not.
+
+**A redirect to a GET request does not cause a skip.** After a `301`, `302` or `303` redirect, the next request is a GET without the event. If the response to that request has a listed code, the exporter does not skip the event. It handles the response like every other failed export.
+
+**It applies to backfill too.** Backfill does not count a skipped event as processed. The log line is `Sink rejected backfill event, skipping it`, and it has no record ID. If a backfill runs again, it sends the event again, and the counter increases again.
 
 ### Retry Examples
 
@@ -441,7 +477,7 @@ The external event sink must:
 2. Accept `Content-Type: application/cloudevents+json` header
 3. Validate the `Authorization: Bearer {token}` header. Verify the token authenticity and validity with your auth provider (the example shows only the expected header format)
 4. Return HTTP 2xx status codes for successful ingestion
-5. Return HTTP 4xx/5xx status codes for failures
+5. Return HTTP 4xx/5xx status codes for failures. If you use [skipStatusCodes](#skipstatuscodes), return a listed code only for a problem with the event itself
 6. Handle CloudEvents 1.0 JSON format
 
 ### Example Sink Implementation
