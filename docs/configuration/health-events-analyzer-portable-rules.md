@@ -23,7 +23,7 @@ filter = "e.checkName == 'SysLogsNICDriverError' && !e.isHealthy && e.errorCode[
 aggregate = "count"
 ```
 
-A rule has either `stage` or `match`. A portable rule has no `when` and no `[rules.recovery]`. If a rule mixes the two forms, the analyzer does not start.
+A rule has either `stage` or `match`. A portable rule has no `when`. If a rule mixes the two forms, the analyzer does not start. A portable rule takes `[rules.recovery]` as a `stage` rule does.
 
 ## How the Analyzer Evaluates a Portable Rule
 

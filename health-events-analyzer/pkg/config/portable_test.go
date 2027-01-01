@@ -131,7 +131,7 @@ aggregate = "count"
 	assert.False(t, open, "the size guard closes the gate for a trigger without an error code")
 
 	store := &recordingStore{n: 3}
-	results, err := rule.QueryHistory(t.Context(), store, xid("48"), "record-1")
+	results, err := rule.QueryHistory(t.Context(), store, xid("48"), "record-1", nil)
 	require.NoError(t, err)
 
 	assert.Equal(t, datastore.HealthEventHistoryQuery{
@@ -161,7 +161,7 @@ aggregate = "distinct"
 keys = ["e.entity('GPC')", "e.errorCode[0]"]
 `)
 		store := &recordingStore{n: 2}
-		results, err := rule.QueryHistory(t.Context(), store, xid("13"), "")
+		results, err := rule.QueryHistory(t.Context(), store, xid("13"), "", nil)
 		require.NoError(t, err)
 
 		assert.Nil(t, store.query.Condition, "a rule without a filter counts every candidate")
@@ -184,7 +184,7 @@ split_sticky_runs = true
 target = "e.errorCode[0] == event.errorCode[0]"
 `)
 		store := &recordingStore{n: 5}
-		results, err := rule.QueryHistory(t.Context(), store, xid("109"), "")
+		results, err := rule.QueryHistory(t.Context(), store, xid("109"), "", nil)
 		require.NoError(t, err)
 
 		assert.Equal(t, 180*time.Second, store.bursts.Gap)
@@ -212,7 +212,7 @@ state_key = "e.errorCode[0]"
 active = "!e.isHealthy"
 `)
 		store := &recordingStore{n: 1}
-		results, err := rule.QueryHistory(t.Context(), store, xid("74", "GPU-A"), "record-7")
+		results, err := rule.QueryHistory(t.Context(), store, xid("74", "GPU-A"), "record-7", nil)
 		require.NoError(t, err)
 
 		assert.Equal(t, "record-7", store.query.TriggerID)
@@ -239,7 +239,7 @@ func TestPortableRule_WithoutHistory_DecidesOnTheTrigger(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, open)
 
-	results, err := rule.QueryHistory(t.Context(), &recordingStore{err: errors.New("no query expected")}, ev, "")
+	results, err := rule.QueryHistory(t.Context(), &recordingStore{err: errors.New("no query expected")}, ev, "", nil)
 	require.NoError(t, err)
 
 	matched, err := rule.Matches(config.NewTrigger(ev), results)
@@ -265,6 +265,17 @@ aggregate = "count"
 	assert.False(t, matched)
 }
 
+// TestPortableRule_WithRecovery_Loads checks that a portable rule takes [rules.recovery], as a stage rule does.
+func TestPortableRule_WithRecovery_Loads(t *testing.T) {
+	rule := loadRule(t, "match = \"count >= 2\"\n[rules.history]\nwindow = \"1h\"\naggregate = \"count\"\n"+
+		"[rules.recovery]\nannotation_key = \"recovery.example.com/repeated\"\nscope = \"entity\"\n"+
+		"entity_types = [\"GPU_UUID\"]")
+
+	require.True(t, rule.IsPortable())
+	require.NotNil(t, rule.Recovery)
+	assert.Equal(t, []string{"GPU_UUID"}, rule.Recovery.EntityTypes)
+}
+
 // TestPortableRule_InvalidRules_FailAtLoad checks that every check of a portable rule runs at load, and that the
 // error names the rule and the problem.
 func TestPortableRule_InvalidRules_FailAtLoad(t *testing.T) {
@@ -274,7 +285,6 @@ func TestPortableRule_InvalidRules_FailAtLoad(t *testing.T) {
 		{"stage and match", "stage = ['{}']\nmatch = \"true\"", "either stage or match"},
 		{"when and match", "when = \"true\"\nmatch = \"true\"", "no when"},
 		{"history without match", "[rules.history]\nwindow = \"1h\"\naggregate = \"count\"", "needs match"},
-		{"recovery", "match = \"true\"\n[rules.recovery]\nannotation_key = \"a.b/c\"\nscope = \"node\"", "[rules.recovery]"},
 		{"match is not boolean", `match = "1"`, "must return boolean"},
 		{"a result without history", `match = "count > 1"`, "undeclared reference to 'count'"},
 		{"a result of another aggregate", "match = \"bursts > 1\"\n[rules.history]\nwindow = \"1h\"\naggregate = \"count\"",

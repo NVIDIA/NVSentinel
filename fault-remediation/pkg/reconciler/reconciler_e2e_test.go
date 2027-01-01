@@ -338,6 +338,12 @@ func (m *MockHealthEventStore) CountSoloGroups(
 	return 0, nil
 }
 
+func (m *MockHealthEventStore) ScanAnalyzerHealthEvents(
+	context.Context, datastore.AnalyzerEventQuery, func(datastore.AnalyzerHealthEvent) error,
+) error {
+	return nil
+}
+
 func (m *MockHealthEventStore) FindHealthEventsByQueryBatched(ctx context.Context, builder datastore.QueryBuilder, batchSize int, fn func([]datastore.HealthEventWithStatus) error) error {
 	if m.FindHealthEventsByQueryBatchedFn != nil {
 		return m.FindHealthEventsByQueryBatchedFn(ctx, builder, batchSize, fn)

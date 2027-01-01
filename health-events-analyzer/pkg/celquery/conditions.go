@@ -32,6 +32,7 @@ import (
 const (
 	opExpr = "$expr"
 	opEq   = "$eq"
+	opGt   = "$gt"
 	opIn   = "$in"
 	opNor  = "$nor"
 )
