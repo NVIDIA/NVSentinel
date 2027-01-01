@@ -137,6 +137,13 @@ type Reconciler struct {
 	// pendingCancels tracks the queued nodes that aren't finished yet.
 	pendingCancels pendingCancellations
 
+	// lastCountedCordon is the time of the last node update of this start that applied a cordon which the circuit
+	// breaker counted, in Unix nanoseconds. It is zero until there is one.
+	lastCountedCordon atomic.Int64
+	// failedCordon is the cordon that the circuit breaker counted for a health event whose node update has not worked
+	// yet. It is nil when there is none.
+	failedCordon atomic.Pointer[countedCordon]
+
 	// Kubernetes mode (ADR-067, nodestore_loop.go). All four are zero with a database.
 	nodeStore    datastore.NodeStore
 	loop         *nodeloop.Loop
@@ -269,6 +276,11 @@ func (r *Reconciler) runDatabaseLoop(ctx context.Context, ds datastore.DataStore
 		r,              // Reconciler implements LastProcessedObjectIDStore interface
 	)
 	eventWatcher.SetHealthEventStore(ds.HealthEventStore(), ds.Provider())
+
+	if window, ok := r.breakerWindow(); ok {
+		eventWatcher.SetLiveEventRetryWindow(window)
+	}
+
 	r.eventWatcher = eventWatcher
 
 	r.SetupNodeInformerCallbacks()
@@ -380,7 +392,7 @@ func (r *Reconciler) configureColdStart(
 		effectiveColdStartAfter = time.Now().UTC()
 	}
 
-	r.eventWatcher.SetColdStartCallback(func(ctx context.Context) error {
+	recoverEvents := func(ctx context.Context) error {
 		coldStartUntil := time.Now().UTC()
 
 		completed, err := coldstart.Handle(ctx, coldstart.Dependencies{
@@ -416,7 +428,52 @@ func (r *Reconciler) configureColdStart(
 		}
 
 		return nil
+	}
+
+	r.eventWatcher.SetColdStartCallback(func(ctx context.Context) error {
+		err := recoverEvents(ctx)
+		if err != nil {
+			r.waitOutBreakerWindow(ctx)
+		}
+
+		return err
 	})
+}
+
+// waitOutBreakerWindow waits until the window of the circuit breaker has passed since the last cordon that a node got
+// in this start and that the breaker counted (noteAppliedCordon). A start that fails stops after it, and the next
+// start has an empty window. So the stop drops no such cordon that the breaker still counts, as for the stop after a
+// live health event (breakerWindow). Without the wait, each start cordons into an empty window, and the breaker never
+// counts the cordons of two starts together.
+//
+// It returns at once when no node got such a cordon in this start, which includes dry run, a disabled breaker and a
+// start whose only cordon failed, and when fault-quarantine shuts down.
+func (r *Reconciler) waitOutBreakerWindow(ctx context.Context) {
+	last := r.lastCountedCordon.Load()
+	if last == 0 {
+		return
+	}
+
+	window, ok := r.breakerWindow()
+	if !ok {
+		return
+	}
+
+	wait := time.Until(time.Unix(0, last).Add(window))
+	if wait <= 0 {
+		return
+	}
+
+	slog.WarnContext(ctx, "Startup failed after it cordoned a node; waiting for the circuit breaker window before "+
+		"the stop", "wait", wait)
+
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
 }
 
 // setupChangeStreamWatcher creates and unwraps the change stream watcher
@@ -625,7 +682,7 @@ func (r *Reconciler) ProcessEvent(
 ) (*model.Status, error) {
 	span := tracing.SpanFromContext(ctx)
 
-	if shouldHalt, err := r.checkCircuitBreakerAndHalt(ctx); shouldHalt {
+	if shouldHalt, err := r.checkCircuitBreakerAndHaltWithout(ctx, r.cordonOfFailedTry(event)); shouldHalt {
 		span.SetAttributes(attribute.String("fault_quarantine.event.processing_status", EventProcessingStatusHalted))
 
 		return nil, err
@@ -670,13 +727,20 @@ func (r *Reconciler) ProcessEvent(
 
 // checkCircuitBreakerAndHalt checks if circuit breaker is tripped and returns true if processing should halt
 func (r *Reconciler) checkCircuitBreakerAndHalt(ctx context.Context) (bool, error) {
+	return r.checkCircuitBreakerAndHaltWithout(ctx, "")
+}
+
+// checkCircuitBreakerAndHaltWithout is checkCircuitBreakerAndHalt for a health event that is tried again. The breaker
+// leaves out the cordon that it counted for failedCordonNode in the try that failed (cordonOfFailedTry). An empty
+// failedCordonNode leaves out nothing.
+func (r *Reconciler) checkCircuitBreakerAndHaltWithout(ctx context.Context, failedCordonNode string) (bool, error) {
 	span := tracing.SpanFromContext(ctx)
 
 	if !r.breakerActive() {
 		return false, nil
 	}
 
-	tripped, err := r.cb.IsTripped(ctx)
+	tripped, err := r.cb.IsTrippedWithout(ctx, failedCordonNode)
 	if err != nil {
 		slog.ErrorContext(ctx, "Error checking if circuit breaker is tripped", "error", err)
 		tracing.RecordError(span, err)
@@ -831,6 +895,18 @@ func (r *Reconciler) buildQuarantineStart(
 
 func shouldDeferRecoveryActions(ctx context.Context, err error) bool {
 	return coldstart.IsRecoveryContext(ctx) && err != nil && !coldstart.IsPermanentError(err)
+}
+
+// permanentIfRefused marks the error of a failed node update as permanent when the API server or an admission webhook
+// refused the content of the update. That is a 422, 400 or 403, as isRefusedContent tells it in Kubernetes mode. A
+// retry or a replay of the health event sends the same update and is refused the same way, so the event is not tried
+// again.
+func permanentIfRefused(err error) error {
+	if isRefusedContent(err) {
+		return coldstart.PermanentError(err)
+	}
+
+	return err
 }
 
 func recoveryEffectFilter(ctx context.Context) func(healthEventsAnnotation.HealthEventKey) bool {
@@ -1388,7 +1464,7 @@ func (r *Reconciler) applyQuarantine(
 				attribute.String("fault_quarantine.error.message", err.Error()),
 			)
 
-			return nil, err
+			return nil, permanentIfRefused(err)
 		}
 	}
 
@@ -1414,11 +1490,12 @@ func (r *Reconciler) applyQuarantine(
 			attribute.String("fault_quarantine.error.message", err.Error()),
 		)
 
-		return nil, err
+		return nil, permanentIfRefused(err)
 	}
 
 	slog.DebugContext(ctx, "QuarantineNodeAndSetAnnotations completed successfully", "node", event.HealthEvent.NodeName)
 
+	r.noteAppliedCordon(event)
 	r.updateQuarantineMetrics(event.HealthEvent.NodeName, start.taints, start.appliedLabels, start.cordon)
 
 	status := model.Quarantined
@@ -1506,11 +1583,62 @@ func (r *Reconciler) breakerActive() bool {
 	return r.config.CircuitBreakerEnabled && !r.config.DryRun
 }
 
+// breakerWindow returns the window of the circuit breaker, circuitBreaker.duration. The event watcher tries a live
+// health event that got no status again for this long before it stops. Nothing is cordoned while it waits, so the
+// restart after the stop drops no cordon that the breaker still counts. It reports false when the configuration has
+// no valid window. The event watcher then keeps its default, which is the default window of the breaker.
+func (r *Reconciler) breakerWindow() (time.Duration, bool) {
+	window, err := time.ParseDuration(r.config.TomlConfig.CircuitBreaker.Duration)
+	if err != nil || window <= 0 {
+		return 0, false
+	}
+
+	return window, true
+}
+
 // recordCordonEventInCircuitBreaker records a cordon event in the circuit breaker if enabled
 func (r *Reconciler) recordCordonEventInCircuitBreaker(event *model.HealthEventWithStatus) {
-	if r.breakerActive() &&
-		(event.HealthEvent.QuarantineOverrides == nil || !event.HealthEvent.QuarantineOverrides.Force) {
+	if r.countsInCircuitBreaker(event) {
 		r.cb.AddCordonEvent(event.HealthEvent.NodeName)
+		r.failedCordon.Store(&countedCordon{eventID: event.HealthEvent.GetId(), nodeName: event.HealthEvent.NodeName})
+	}
+}
+
+// countedCordon is a cordon that the circuit breaker counted for the health event eventID.
+type countedCordon struct {
+	eventID  string
+	nodeName string
+}
+
+// cordonOfFailedTry returns the node of the event when the circuit breaker counted its cordon in an earlier try of the
+// same event and the node update of that try did not work. The breaker counts a cordon before the node update. So the
+// cordon of the failed try is still in the window when the event watcher tries the event again, and on a cluster one
+// cordon below the threshold it would trip the breaker on its own next try. It returns "" for any other event.
+func (r *Reconciler) cordonOfFailedTry(event *model.HealthEventWithStatus) string {
+	failed := r.failedCordon.Load()
+	if failed == nil || failed.eventID == "" || failed.eventID != event.HealthEvent.GetId() ||
+		failed.nodeName != event.HealthEvent.NodeName {
+		return ""
+	}
+
+	return failed.nodeName
+}
+
+// countsInCircuitBreaker reports whether the circuit breaker counts the cordon of the event. It does not in dry run,
+// with the breaker off, or for an event with the force override.
+func (r *Reconciler) countsInCircuitBreaker(event *model.HealthEventWithStatus) bool {
+	return r.breakerActive() &&
+		(event.HealthEvent.QuarantineOverrides == nil || !event.HealthEvent.QuarantineOverrides.Force)
+}
+
+// noteAppliedCordon notes the time at which the node got a cordon that the circuit breaker counted. The breaker counts
+// the cordon before the node update, so a cordon that fails is counted too, and it is not noted here. A failed start
+// waits only for the cordons that nodes got (waitOutBreakerWindow). The cordon is no longer one of a failed try
+// (cordonOfFailedTry).
+func (r *Reconciler) noteAppliedCordon(event *model.HealthEventWithStatus) {
+	if r.countsInCircuitBreaker(event) {
+		r.lastCountedCordon.Store(time.Now().UnixNano())
+		r.failedCordon.Store(nil)
 	}
 }
 
@@ -1618,7 +1746,8 @@ func (r *Reconciler) handleUnhealthyEventOnQuarantinedNode(
 		if err := r.addEventToAnnotation(ctx, event); err != nil {
 			slog.ErrorContext(ctx, "Failed to update health events annotation", "error", err)
 
-			return true, errors.Join(evaluationErr, fmt.Errorf("%w: %w", errQuarantinedNodeNotUpdated, err))
+			return true, errors.Join(evaluationErr,
+				permanentIfRefused(fmt.Errorf("%w: %w", errQuarantinedNodeNotUpdated, err)))
 		}
 	} else {
 		slog.DebugContext(ctx, "All entities already tracked for check on node",
@@ -1691,8 +1820,12 @@ func (r *Reconciler) applyRuleActionsForEvent(
 	if _, err := r.k8sClient.QuarantineNodeAndSetAnnotations(
 		ctx, event.NodeName, update.taints, update.cordon, update.annotations, update.labels,
 	); err != nil {
-		return errors.Join(evaluationErr, fmt.Errorf("%w: apply session actions to node %s: %w",
-			errQuarantinedNodeNotUpdated, event.NodeName, err))
+		return errors.Join(evaluationErr, permanentIfRefused(fmt.Errorf("%w: apply session actions to node %s: %w",
+			errQuarantinedNodeNotUpdated, event.NodeName, err)))
+	}
+
+	if update.cordon {
+		r.noteAppliedCordon(&model.HealthEventWithStatus{HealthEvent: event})
 	}
 
 	r.updateSessionActionMetrics(update)
@@ -2069,7 +2202,9 @@ func (r *Reconciler) getHealthEventsFromAnnotation(
 				attribute.String("fault_quarantine.error.message", err.Error()),
 			)
 
-			return nil, nil, fmt.Errorf("failed to unmarshal annotation for node %s: %w", event.NodeName, err)
+			// The annotation fails in the same way on each try and on each replay.
+			return nil, nil, coldstart.PermanentError(
+				fmt.Errorf("failed to unmarshal annotation for node %s: %w", event.NodeName, err))
 		}
 	}
 
@@ -2633,7 +2768,8 @@ func quarantineAnnotationsOf(node *corev1.Node) map[string]string {
 
 // getNode bypasses the informer during recovery so reconciliation uses current node state.
 // A node deleted before replay is a permanent event error. Outside recovery the
-// client checks whether the informer has caught up with its writes.
+// client checks whether the informer has caught up with its writes, and a node
+// that neither the informer nor the API server has is a permanent event error too.
 func (r *Reconciler) getNode(ctx context.Context, nodeName string) (*corev1.Node, error) {
 	if coldstart.IsRecoveryContext(ctx) {
 		node, err := coldstart.GetRecoveryNode(ctx, nodeName, func() (*corev1.Node, error) {

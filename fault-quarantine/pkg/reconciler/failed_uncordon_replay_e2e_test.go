@@ -307,6 +307,10 @@ func (f *replayFixture) start(t *testing.T, ctx context.Context) *replayInstance
 	}
 
 	watcher := newTestEventProcessor(t, r, f.db, inst.changeStream)
+	// These tests show what the next start does with an event that the previous start left with no status, so the
+	// watcher does not try a failed live event again in the process.
+	watcher.SetLiveEventRetryWindow(0)
+
 	inst.recorder = &replayRecorder{EventWatcher: watcher}
 	watcher.SetColdStartCallback(func(ctx context.Context) error {
 		if f.fresh {

@@ -41,6 +41,12 @@ const (
 	recoveredEventDedupRetention      = 24 * time.Hour
 	liveRecoveryStoreRetryAttempts    = 4
 	liveRecoveryStoreRetryInitialWait = 100 * time.Millisecond
+	// A live health event that got no status is tried again for this long before the watcher stops. It is
+	// the default window of the circuit breaker, and the reconciler sets the window that the breaker has.
+	// The wait between two tries doubles from the initial wait up to the longest wait.
+	liveEventRetryWindow      = 5 * time.Minute
+	liveEventRetryInitialWait = time.Second
+	liveEventRetryMaxWait     = 30 * time.Second
 )
 
 type liveSkipCompletionError struct {
@@ -59,6 +65,15 @@ func (e *recoveryOverlapLookupError) Error() string       { return e.err.Error()
 func (e *recoveryOverlapLookupError) Unwrap() error       { return e.err }
 func (e *recoveryOverlapLookupError) withholdCheckpoint() {}
 
+// unfinishedLiveEventError is the failure of a live event that left the event with no status.
+type unfinishedLiveEventError struct {
+	err error
+}
+
+func (e *unfinishedLiveEventError) Error() string       { return e.err.Error() }
+func (e *unfinishedLiveEventError) Unwrap() error       { return e.err }
+func (e *unfinishedLiveEventError) withholdCheckpoint() {}
+
 // ErrRetryHandoff requires replay of a transient failure before FQ has
 // durably transferred the hold. Waiting for LM is never a reason to replay.
 var ErrRetryHandoff = errors.New("retry validation handoff")
@@ -70,6 +85,75 @@ var ErrHandoffQueued = errors.New("validation handoff queued")
 type checkpointWithholdingError interface {
 	error
 	withholdCheckpoint()
+}
+
+// liveEventRetryPolicy says for how long, and how often, the watcher tries a live health event again.
+type liveEventRetryPolicy struct {
+	window      time.Duration
+	initialWait time.Duration
+	maxWait     time.Duration
+}
+
+// liveEventRetry spaces out the tries of one live health event. The window starts at the first failure.
+// A nil liveEventRetry never retries, which is what a replayed event gets.
+type liveEventRetry struct {
+	policy   liveEventRetryPolicy
+	deadline time.Time
+	wait     time.Duration
+	tries    int
+}
+
+// next waits before the next try and logs the failure of the last one. It reports false when the
+// window is over or fault-quarantine shuts down, so the caller keeps the last error.
+//
+// A try ends with the window (tryContext). So when the wait reaches the end of the window, next waits
+// for the end and reports false, because a try that starts there cannot do anything.
+func (r *liveEventRetry) next(ctx context.Context, lastErr error) bool {
+	if r == nil || ctx.Err() != nil {
+		return false
+	}
+
+	now := time.Now()
+
+	if r.deadline.IsZero() {
+		r.deadline = now.Add(r.policy.window)
+		r.wait = r.policy.initialWait
+	}
+
+	remaining := r.deadline.Sub(now)
+	if remaining <= 0 {
+		return false
+	}
+
+	delay := min(r.wait, remaining)
+	windowEnds := delay == remaining
+	r.wait = min(r.wait*2, r.policy.maxWait)
+
+	if windowEnds {
+		slog.WarnContext(ctx, "Live health event got no status, waiting for the end of the retry window",
+			"wait", delay, "error", lastErr)
+	} else {
+		r.tries++
+
+		slog.WarnContext(ctx, "Live health event got no status, trying it again",
+			"retry", r.tries, "wait", delay, "error", lastErr)
+	}
+
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return !windowEnds
+	}
+}
+
+// tryContext returns the context of a try after the first one. It ends with the retry window, so a try that
+// starts late in the window cannot run past it.
+func (r *liveEventRetry) tryContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithDeadline(ctx, r.deadline)
 }
 
 type EventWatcher struct {
@@ -89,6 +173,8 @@ type EventWatcher struct {
 	healthEventStore datastore.HealthEventStore
 	// storeProvider tells which record ID format the store uses.
 	storeProvider datastore.DataStoreProvider
+	// liveEventRetry bounds the tries of a live health event that got no status.
+	liveEventRetry liveEventRetryPolicy
 }
 
 type LastProcessedObjectIDStore interface {
@@ -124,7 +210,18 @@ func NewEventWatcher(
 		databaseClient:                        databaseClient,
 		unprocessedEventsMetricUpdateInterval: unprocessedEventsMetricUpdateInterval,
 		lastProcessedObjectID:                 lastProcessedObjectID,
+		liveEventRetry: liveEventRetryPolicy{
+			window:      liveEventRetryWindow,
+			initialWait: liveEventRetryInitialWait,
+			maxWait:     liveEventRetryMaxWait,
+		},
 	}
+}
+
+// SetLiveEventRetryWindow sets for how long the watcher tries a live health event that got no status
+// again before it stops. With a window of zero the watcher stops at the first failure.
+func (w *EventWatcher) SetLiveEventRetryWindow(window time.Duration) {
+	w.liveEventRetry.window = window
 }
 
 func (w *EventWatcher) SetProcessEventCallback(callback func(ctx context.Context,
@@ -329,10 +426,26 @@ func (w *EventWatcher) processEvent(ctx context.Context, event client.Event) err
 	}
 
 	if err != nil {
-		return err
+		return unfinishedLiveEvent(ctx, processed, err)
 	}
 
 	return w.completeLiveEventIfSkipped(ctx, recordUUID, processed)
+}
+
+// unfinishedLiveEvent marks a failure that left a live event with no status after the retries, so that
+// the watcher stops in place of moving on to the next event. Cold start then replays the event on the
+// next startup. It is the only thing that replays an event with no status, and it runs only at startup.
+//
+// A permanent error fails the same way on a replay, and a shutdown is not a failure of the event, so
+// neither is marked.
+func unfinishedLiveEvent(ctx context.Context, processed bool, err error) error {
+	if processed || ctx.Err() != nil || coldstart.IsPermanentError(err) {
+		return err
+	}
+
+	metrics.ProcessingErrors.WithLabelValues("live_event_unfinished").Inc()
+
+	return &unfinishedLiveEventError{err: err}
 }
 
 func (w *EventWatcher) shouldSkipRecoveredLiveEvent(
@@ -644,7 +757,9 @@ func (w *EventWatcher) processHealthEvent(
 		sourceDocIDs = w.fetchDocIDsFn(ctx, healthEventWithStatus.HealthEvent.GetNodeName())
 	}
 
-	status, processErr := w.processEventCallback(ctx, healthEventWithStatus)
+	retry := w.newLiveEventRetry(ctx)
+
+	status, processErr := w.callbackWithLiveRetry(ctx, retry, healthEventWithStatus)
 	if withholdTransientRecoveryStatus(ctx, processErr) {
 		// A partial status would remove this event from the next cold-start query,
 		// permanently losing any rule action skipped by the transient failure.
@@ -654,8 +769,7 @@ func (w *EventWatcher) processHealthEvent(
 	}
 
 	if status != nil {
-		if err := w.updateNodeQuarantineStatus(ctx, recordUUID, status); err != nil {
-			metrics.ProcessingErrors.WithLabelValues("update_quarantine_status_error").Inc()
+		if err := w.updateStatusWithLiveRetry(ctx, retry, recordUUID, status); err != nil {
 			slog.ErrorContext(ctx, "Failed to update node quarantine status", "error", err)
 
 			return false, errors.Join(processErr, fmt.Errorf("failed to update node quarantine status: %w", err))
@@ -677,6 +791,112 @@ func (w *EventWatcher) processHealthEvent(
 func withholdTransientRecoveryStatus(ctx context.Context, err error) bool {
 	return errors.Is(err, ErrRetryHandoff) || errors.Is(err, ErrHandoffQueued) ||
 		(coldstart.IsRecoveryContext(ctx) && err != nil && !coldstart.IsPermanentError(err))
+}
+
+// newLiveEventRetry returns the retries of one live health event. A replayed event gets none, because
+// cold start counts its failure and the startup decides what to do with it.
+func (w *EventWatcher) newLiveEventRetry(ctx context.Context) *liveEventRetry {
+	if coldstart.IsRecoveryContext(ctx) {
+		return nil
+	}
+
+	return &liveEventRetry{policy: w.liveEventRetry}
+}
+
+// callbackWithLiveRetry runs the callback again while it fails and returns no status. That is the
+// failure that leaves a live event with nothing to replay it until the next startup. A permanent
+// error fails the same way on every try, so it is not tried again. Neither is ErrHandoffQueued: the
+// node carries the retry of that handoff, and the stream goes on.
+func (w *EventWatcher) callbackWithLiveRetry(
+	ctx context.Context,
+	retry *liveEventRetry,
+	healthEventWithStatus *model.HealthEventWithStatus,
+) (*model.Status, error) {
+	status, err := w.processEventCallback(ctx, healthEventWithStatus)
+
+	for status == nil && triedAgain(err) && retry.next(ctx, err) {
+		status, err = w.callbackInRetryWindow(ctx, retry, healthEventWithStatus)
+	}
+
+	return status, err
+}
+
+// callbackInRetryWindow runs the callback for a try after the first one. The try ends with the retry window.
+//
+// The callback can return no status and no error because the window ended. It does so when the circuit breaker
+// trips, because it then holds the health event until its context ends. The health event is not processed, so
+// that is an error here. With no error, the event watcher would record the health event as skipped for good.
+func (w *EventWatcher) callbackInRetryWindow(
+	ctx context.Context,
+	retry *liveEventRetry,
+	healthEventWithStatus *model.HealthEventWithStatus,
+) (*model.Status, error) {
+	tryCtx, cancel := retry.tryContext(ctx)
+	defer cancel()
+
+	status, err := w.processEventCallback(tryCtx, healthEventWithStatus)
+	if status == nil && err == nil && tryCtx.Err() != nil && ctx.Err() == nil {
+		return nil, fmt.Errorf("the retry window ended before the health event was processed: %w", tryCtx.Err())
+	}
+
+	return status, err
+}
+
+// triedAgain reports whether the watcher tries a live health event again after the callback failed with err.
+func triedAgain(err error) bool {
+	return err != nil && !coldstart.IsPermanentError(err) && !errors.Is(err, ErrHandoffQueued)
+}
+
+// updateStatusWithLiveRetry writes the status again while the write fails. The node already has the
+// result of the callback, so only the write is repeated and the status stays the one that the
+// callback returned.
+func (w *EventWatcher) updateStatusWithLiveRetry(
+	ctx context.Context,
+	retry *liveEventRetry,
+	recordUUID string,
+	status *model.Status,
+) error {
+	err := w.updateNodeQuarantineStatus(ctx, recordUUID, status)
+
+	for err != nil {
+		metrics.ProcessingErrors.WithLabelValues("update_quarantine_status_error").Inc()
+
+		if !retry.next(ctx, err) {
+			return err
+		}
+
+		tryCtx, cancel := retry.tryContext(ctx)
+		err = w.repeatStatusWrite(tryCtx, recordUUID, status)
+
+		cancel()
+	}
+
+	return nil
+}
+
+// repeatStatusWrite writes the status again unless the event was cancelled in the meantime. The
+// datastore can store a write and lose its answer, and a manual uncordon can then cancel the event
+// while the watcher waits. A second write would bring the cancelled event back as quarantined.
+func (w *EventWatcher) repeatStatusWrite(ctx context.Context, recordUUID string, status *model.Status) error {
+	filter := query.New().Build(query.And(
+		query.Eq("_id", recordUUID),
+		query.Eq("healtheventstatus.nodequarantined", string(model.Cancelled)),
+	))
+	limit := int64(1)
+
+	cancelled, err := w.databaseClient.CountDocuments(ctx, filter, &client.CountOptions{Limit: &limit})
+	if err != nil {
+		return fmt.Errorf("error reading the event before the status write is repeated: %w", err)
+	}
+
+	if cancelled > 0 {
+		slog.InfoContext(ctx, "Health event was cancelled while its status write was retried, leaving it cancelled",
+			"id", recordUUID)
+
+		return nil
+	}
+
+	return w.updateNodeQuarantineStatus(ctx, recordUUID, status)
 }
 
 func EmitNodeQuarantineDuration(status *model.Status, healthEventWithStatus *model.HealthEventWithStatus) {

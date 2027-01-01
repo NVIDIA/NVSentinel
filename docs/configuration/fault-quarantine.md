@@ -91,9 +91,19 @@ kubectl -n nvsentinel rollout status deployment/fault-quarantine --timeout=180s
 
 On a normal `RESUME` startup, fault-quarantine queries the datastore for processable health events that do not have a quarantine status. It replays these health events before it consumes live health events. Fault-quarantine suppresses a health event only when later health events together cover every check, entity, and error-code scope that the health event can change. Thus, only a later check-wide health event can suppress a check-wide health event. This conservative rule prevents old failures or recoveries from temporarily overwriting a newer node state.
 
-A health event gets no quarantine status if fault-quarantine cannot update the node for it, for example after an API server error. This includes a healthy health event when the node update that removes its check or ends the quarantine fails. The node stays quarantined until the next startup replays the health event. The API server or an admission webhook can refuse the node update of a healthy health event with the HTTP status 400, 403, or 422. A replay is refused in the same way, so the health event gets the status `AlreadyQuarantined`, and no startup replays it. The node stays quarantined until a later healthy health event for the check succeeds, or until you uncordon the node, as [Cancelling Break-Fix Workflows](../cancelling-breakfix.md) describes.
+A health event gets no quarantine status if fault-quarantine cannot update the node for it, for example after an API server error. This includes a healthy health event when the node update that removes its check or ends the quarantine fails. The node stays quarantined until a retry of the live health event succeeds or the next startup replays the health event. The API server or an admission webhook can refuse the node update of a healthy health event with the HTTP status 400, 403, or 422. A replay is refused in the same way, so the health event gets the status `AlreadyQuarantined`, and no startup replays it. The node stays quarantined until a later healthy health event for the check succeeds, or until you uncordon the node, as [Cancelling Break-Fix Workflows](../cancelling-breakfix.md) describes.
 
 For each replayed health event, recovery uses one current snapshot of the node from the API server. It does not use the informer cache. The live watcher opens first, so health events inserted during recovery stay queued for normal processing.
+
+A live health event can also end with no quarantine status. This occurs when fault-quarantine cannot update the node, for example because the API server returns an error, or cannot store the status. Fault-quarantine then retries the health event for the time window of the circuit breaker, which [`duration`](#duration) sets. The default is 5 minutes. It waits 1 second before the first retry and doubles the wait after each retry, up to 30 seconds. Fault-quarantine cancels a retry that is still running at the end of this time. During this time, fault-quarantine does not process later health events.
+
+If the health event still has no quarantine status at the end of this time, fault-quarantine stops, and Kubernetes restarts the pod. The log of the stopped container contains the message `live event requires replay before checkpointing`.
+
+Each startup replays the health event before it processes live health events. While the failure continues, the replay fails, and fault-quarantine stops again with the message `cold-start recovery failed`. A startup in which the replay of a fault fails does not replay healthy health events, so it does not uncordon nodes. Fault-quarantine processes live health events only after a startup completes. To find these stops, examine the restart count of the fault-quarantine pod.
+
+The replay can cordon other nodes before the startup fails. In that case, fault-quarantine stops only when the time window of the circuit breaker has passed since the last cordon. The circuit breaker counts cordons only in memory, so an earlier stop removes these cordons from its count.
+
+Fault-quarantine does not retry a live health event in three cases. In the first case, the node of the health event is not in the cluster. In the second case, the API server or an admission webhook refuses the node update with the HTTP status 400, 403, or 422. In the third case, fault-quarantine cannot parse the `quarantineHealthEvent` annotation of the node. In these cases, the health event keeps no quarantine status, and fault-quarantine continues with the next health event. A later startup replays the health event one time.
 
 Skipped, invalid, and superseded documents receive a terminal fault-quarantine recovery marker in their status. The detailed result stays available through the recovery metric. Successful quarantine updates already carry a terminal quarantine status. Later scans exclude both forms. Normal recovery does not advance a wall-clock checkpoint, because event creation time and datastore insertion order can differ.
 
@@ -238,7 +248,7 @@ The denominator is the managed node count, the same one that `percentage` uses. 
 
 #### duration
 
-Time window for tracking cordon events. The circuit breaker counts unique node cordons within this sliding window.
+Time window for tracking cordon events. The circuit breaker counts unique node cordons within this sliding window. Fault-quarantine also uses this time to retry a live health event that has no quarantine status. A startup that fails after a cordon also waits for this time before it stops. For more information, see [Change Stream Resume Token](#change-stream-resume-token).
 
 ### Observability
 

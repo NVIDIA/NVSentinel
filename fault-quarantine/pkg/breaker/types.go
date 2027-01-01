@@ -80,6 +80,9 @@ type CircuitBreaker interface {
 	ForgetDeletedNodes(ctx context.Context) error
 	// IsTripped checks if the breaker should prevent further cordoning
 	IsTripped(ctx context.Context) (bool, error)
+	// IsTrippedWithout is IsTripped for the next try of a cordon that failed: it leaves out the cordon that the
+	// sliding window still counts for nodeName from the failed try
+	IsTrippedWithout(ctx context.Context, nodeName string) (bool, error)
 	// ForceState manually sets the breaker state (CLOSED or TRIPPED)
 	ForceState(ctx context.Context, s State) error
 	// CurrentState returns the current breaker state

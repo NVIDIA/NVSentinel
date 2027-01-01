@@ -58,6 +58,9 @@ func (b trippedStartupBreaker) IsTripped(ctx context.Context) (bool, error) {
 
 	return true, nil
 }
+func (b trippedStartupBreaker) IsTrippedWithout(ctx context.Context, _ string) (bool, error) {
+	return b.IsTripped(ctx)
+}
 func (trippedStartupBreaker) ForceState(context.Context, breaker.State) error { return nil }
 func (trippedStartupBreaker) CurrentState() breaker.State                     { return breaker.StateTripped }
 func (trippedStartupBreaker) GetCursorMode(context.Context) (breaker.CursorMode, error) {

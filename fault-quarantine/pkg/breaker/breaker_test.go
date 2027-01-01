@@ -1538,3 +1538,66 @@ func TestIsTripped_NoManagedNodes_ReportsNoStandingGauges(t *testing.T) {
 	assert.Empty(t, collectMetrics(metrics.FaultQuarantineBreakerCordonedNodes.Collect))
 	assert.Empty(t, collectMetrics(metrics.FaultQuarantineBreakerCordonedThresholdNodes.Collect))
 }
+
+// The window counts a cordon before the node update, so it still holds the cordon of a try that failed when the event
+// is tried again. That cordon must not stop its own next try. It stays in the window, every other cordon still counts,
+// and a breaker that tripped stays tripped.
+func TestIsTrippedWithout_LeavesOutOnlyTheCordonOfTheFailedTry(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("the failed cordon reaches the threshold", func(t *testing.T) {
+		b := newTestBreaker(t, ctx, 2, 50, time.Second, "")
+		b.AddCordonEvent("failed-node")
+
+		tripped, err := b.IsTrippedWithout(ctx, "failed-node")
+		require.NoError(t, err)
+		require.False(t, tripped, "the cordon of the failed try stopped its own next try")
+		require.Equal(t, StateClosed, b.CurrentState())
+
+		tripped, err = b.IsTripped(ctx)
+		require.NoError(t, err)
+		require.True(t, tripped, "the cordon must stay in the window for the next health event")
+
+		tripped, err = b.IsTrippedWithout(ctx, "failed-node")
+		require.NoError(t, err)
+		require.True(t, tripped, "a breaker that tripped must stay tripped")
+	})
+
+	t.Run("the other cordons reach the threshold", func(t *testing.T) {
+		b := newTestBreaker(t, ctx, 10, 50, time.Second, "")
+
+		for i := range 5 {
+			b.AddCordonEvent(fmt.Sprintf("node%d", i))
+		}
+
+		b.AddCordonEvent("failed-node")
+
+		tripped, err := b.IsTrippedWithout(ctx, "failed-node")
+		require.NoError(t, err)
+		require.True(t, tripped, "five other cordons reach the threshold of five")
+	})
+
+	t.Run("the node has no cordon in the window", func(t *testing.T) {
+		b := newTestBreaker(t, ctx, 2, 50, time.Second, "")
+		b.AddCordonEvent("other-node")
+
+		tripped, err := b.IsTrippedWithout(ctx, "failed-node")
+		require.NoError(t, err)
+		require.True(t, tripped, "the cordon of another node must count")
+	})
+
+	t.Run("no GPU nodes are counted", func(t *testing.T) {
+		b := newNoGPUNodeBreaker(t, ctx)
+		b.cfg.K8sClient.(*testK8sClient).existingNodes = map[string]bool{"failed-node": true}
+
+		b.AddCordonEvent("failed-node")
+
+		tripped, err := b.IsTrippedWithout(ctx, "failed-node")
+		require.NoError(t, err)
+		require.False(t, tripped, "the cordon of the failed try stopped its own next try")
+
+		tripped, err = b.IsTripped(ctx)
+		require.NoError(t, err)
+		require.True(t, tripped, "the cordon must stay in the window for the next health event")
+	})
+}

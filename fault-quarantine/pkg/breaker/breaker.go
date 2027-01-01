@@ -371,6 +371,29 @@ func (b *slidingWindowBreaker) standingBoundReached(
 // The threshold is the lower of the configured percentage of GPU nodes and TripMaxNodes,
 // clamped to the fleet size. The breaker trips when the recent-cordon count reaches it.
 func (b *slidingWindowBreaker) IsTripped(ctx context.Context) (bool, error) {
+	return b.isTripped(ctx, "")
+}
+
+// IsTrippedWithout is IsTripped for the next try of a cordon that failed. The window counts a cordon before the node
+// update, so it still holds the cordon of nodeName from the try that failed. That cordon is left out here, so a
+// cordon that failed does not stop its own next try. It stays in the window: the node may have got it although the
+// update returned an error, and the next try records it again anyway.
+func (b *slidingWindowBreaker) IsTrippedWithout(ctx context.Context, nodeName string) (bool, error) {
+	return b.isTripped(ctx, nodeName)
+}
+
+// cordonsWithout returns the number of recent cordons without the one that the window holds for the node without, if
+// any. This method must be called with the mutex locked.
+func (b *slidingWindowBreaker) cordonsWithout(recentCordonedNodes int, without string) int {
+	if _, counted := b.nodeToIndex[without]; counted && without != "" {
+		return recentCordonedNodes - 1
+	}
+
+	return recentCordonedNodes
+}
+
+// isTripped is IsTripped without the cordon that the window holds for the node without, if any.
+func (b *slidingWindowBreaker) isTripped(ctx context.Context, without string) (bool, error) {
 	b.mu.RLock()
 
 	if b.state == StateTripped {
@@ -391,7 +414,7 @@ func (b *slidingWindowBreaker) IsTripped(ctx context.Context) (bool, error) {
 	metrics.SetFaultQuarantineBreakerNodes(b.group(), float64(totalNodes))
 
 	if totalNodes == 0 {
-		return b.isTrippedByRecentCordons(ctx)
+		return b.isTrippedByRecentCordons(ctx, without)
 	}
 
 	now := time.Now()
@@ -404,7 +427,7 @@ func (b *slidingWindowBreaker) IsTripped(ctx context.Context) (bool, error) {
 	// A threshold of 0 means no window bound is configured. Comparing against it with >=
 	// would trip on every evaluation with no cordons at all, so the rate check only
 	// applies when a window bound actually exists.
-	shouldTrip := bindingBound != boundNone && recentCordonedNodes >= threshold
+	shouldTrip := bindingBound != boundNone && b.cordonsWithout(recentCordonedNodes, without) >= threshold
 
 	b.mu.Unlock()
 
@@ -534,7 +557,7 @@ func (b *slidingWindowBreaker) getTotalNodes(ctx context.Context) (int, error) {
 // not match the nodes being quarantined. A cordoned node that has since been deleted is not
 // evidence of that: replacing the last managed node after quarantining it leaves a cordon in
 // the window and no managed nodes. Otherwise the breaker stays CLOSED.
-func (b *slidingWindowBreaker) isTrippedByRecentCordons(ctx context.Context) (bool, error) {
+func (b *slidingWindowBreaker) isTrippedByRecentCordons(ctx context.Context, without string) (bool, error) {
 	b.mu.Lock()
 	b.slideWindow(time.Now())
 	recentCordonedNodes := slices.Collect(maps.Keys(b.nodeToIndex))
@@ -545,6 +568,10 @@ func (b *slidingWindowBreaker) isTrippedByRecentCordons(ctx context.Context) (bo
 	presentNode := ""
 
 	for _, name := range recentCordonedNodes {
+		if name == without {
+			continue
+		}
+
 		exists, err := b.cfg.K8sClient.NodeExists(ctx, name)
 		if err != nil {
 			slog.ErrorContext(ctx, "Failed to check whether a cordoned node exists", "node", name, "error", err)
