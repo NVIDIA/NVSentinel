@@ -425,6 +425,7 @@ def cli(
             "ImexMonitoringEnabled is true, but dcgmhealthcheck.HealthWatchesEnabled is false; "
             "all passive DCGM health watches including IMEX are disabled"
         )
+    metrics.set_flag("imex_monitoring_enabled", imex_monitoring_enabled)
     if config.has_section("dcgmhealthcheck"):
         health_check_config = config["dcgmhealthcheck"]
         suppressed_error_codes_raw = health_check_config.get("SuppressedErrorCodes", fallback="")

@@ -14,7 +14,6 @@
 
 """Tests for GpuUptimeLimitWatch, the opt-in reboot before a known uptime-limited defect."""
 
-from collections.abc import Iterator
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -22,8 +21,16 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from gpu_health_monitor.dcgm_watcher import dcgm
+from gpu_health_monitor.dcgm_watcher import check_freshness, dcgm
+from gpu_health_monitor.tests.test_dcgm_watcher.freshness_metrics import (
+    NOW,
+    FakeClock,
+    failures,
+    last_completed,
+    last_success,
+)
 
+CHECK = check_freshness.GPU_UPTIME_LIMIT_WATCH
 AFFECTED_VBIOS = "97.00.82.00.4B"
 OTHER_VBIOS = "97.00.90.00.01"
 LIMIT_HOURS = 1512.0
@@ -41,6 +48,7 @@ def _make_watcher(
     max_uptime_hours: float = LIMIT_HOURS,
     stagger_hours: float = 0.0,
     node_name: str = NODE_A,
+    clock: FakeClock | None = None,
 ) -> dcgm.DCGMWatcher:
     return dcgm.DCGMWatcher(
         dcgm.types.DCGMWatcherConfig(
@@ -54,15 +62,8 @@ def _make_watcher(
             node_name=node_name,
         ),
         callbacks=[],
+        clock=clock or FakeClock(),
     )
-
-
-@pytest.fixture
-def watchers() -> Iterator[list[dcgm.DCGMWatcher]]:
-    created: list[dcgm.DCGMWatcher] = []
-    yield created
-    for watcher in created:
-        watcher._callback_thread_pool.shutdown()
 
 
 @pytest.fixture
@@ -159,14 +160,21 @@ def test_only_affected_gpus_fail_on_a_mixed_node(watchers, uptime) -> None:
 
 def test_gpu_with_unknown_vbios_is_not_evaluated(watchers, uptime) -> None:
     """Past the limit, a GPU without a vBIOS version is neither failed nor reported healthy."""
-    watcher = _make_watcher()
+    clock = FakeClock()
+    watcher = _make_watcher(clock=clock)
     watchers.append(watcher)
     watcher._gpu_vbios = {0: AFFECTED_VBIOS, 2: ""}
+    clock.now = NOW + 1
+    before = failures(CHECK, "missing_metadata")
 
     result = watcher._evaluate_uptime_limit([0, 1, 2])
 
     assert result.evaluated_gpu_ids == {0}
     assert set(result.entity_failures) == {0}
+    # GPU 0 is evaluated, but the check does not cover GPUs 1 and 2.
+    assert last_completed(CHECK) == NOW + 1
+    assert last_success(CHECK) == 0
+    assert failures(CHECK, "missing_metadata") == before + 1
 
 
 def test_no_known_versions_returns_none(watchers, uptime) -> None:
@@ -181,11 +189,18 @@ def test_no_known_versions_returns_none(watchers, uptime) -> None:
 def test_unreadable_uptime_returns_none(watchers, uptime, error: Exception) -> None:
     """Without the uptime the check cannot decide, so it neither fails nor clears a GPU."""
     uptime.side_effect = error
-    watcher = _make_watcher()
+    clock = FakeClock()
+    watcher = _make_watcher(clock=clock)
     watchers.append(watcher)
     watcher._gpu_vbios = {0: AFFECTED_VBIOS}
+    clock.now = NOW + 1
+    before = failures(CHECK, "dependency_error")
 
     assert watcher._evaluate_uptime_limit([0]) is None
+
+    assert last_completed(CHECK) == NOW + 1
+    assert last_success(CHECK) == 0
+    assert failures(CHECK, "dependency_error") == before + 1
 
 
 def test_read_node_uptime_seconds_uses_boottime(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -201,14 +216,20 @@ def test_read_node_uptime_seconds_uses_boottime(monkeypatch: pytest.MonkeyPatch)
 def test_gpus_with_unknown_vbios_are_healthy_within_the_limit(watchers, uptime) -> None:
     """Within the limit the versions do not matter, so a fault from before a reboot can clear."""
     uptime.return_value = 0.5 * HOUR
-    watcher = _make_watcher()
+    clock = FakeClock()
+    watcher = _make_watcher(clock=clock)
     watchers.append(watcher)
     watcher._gpu_vbios = {0: ""}
+    clock.now = NOW + 1
+    before = failures(CHECK, "missing_metadata")
 
     result = watcher._evaluate_uptime_limit([0, 1])
 
     assert result.status == dcgm.types.HealthStatus.PASS
     assert result.evaluated_gpu_ids == {0, 1}
+    # Within the limit, the check covers every GPU, also one with an unknown vBIOS version.
+    assert last_success(CHECK) == NOW + 1
+    assert failures(CHECK, "missing_metadata") == before
 
 
 def test_failed_gpu_clears_after_reconnect_with_a_fixed_vbios(watchers, uptime) -> None:
