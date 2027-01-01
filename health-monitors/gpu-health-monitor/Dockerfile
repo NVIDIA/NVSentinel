@@ -18,7 +18,7 @@ ARG VERSION="0.1.0"
 ARG GIT_COMMIT="none"
 ARG BUILD_DATE=$(date -u +%FT%TZ)
 
-FROM public.ecr.aws/docker/library/python:3.15-trixie@sha256:b856c51ddffa0dfb3a25c7351abd0218857495922cf37352959b17ee03c0c938 AS build
+FROM public.ecr.aws/docker/library/python:3.15-trixie@sha256:75ff2c421ef26d5a83ea3bfa5296d8fb66942745325809744f930547dc74067d AS build
 
 ARG VERSION
 
@@ -44,6 +44,11 @@ RUN poetry export --format requirements.txt --output constraints.txt --without-h
 # Makefile) used to produce image variants. Dependabot cannot update an ARG, so update the tag
 # and the digest together by hand.
 FROM nvcr.io/nvidia/cloud-native/dcgm:${DCGM_VERSION} AS runtime
+
+# The registry build cache reuses the apt layer below until the base image or this
+# value changes. Set it to the current date to install the latest Ubuntu security
+# fixes for the packages below, for example libexpat1.
+ARG APT_REFRESH_DATE=2026-12-28
 
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \

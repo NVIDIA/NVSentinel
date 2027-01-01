@@ -53,6 +53,7 @@ type Event struct {
 	ID        string
 	ErrorCode string // the only error code, or none when empty
 	Entities  []*protos.Entity
+	Metadata  map[string]string
 }
 
 // HealthEvent is the event that platform-connectors stores for e.
@@ -72,6 +73,7 @@ func (e Event) HealthEvent() *protos.HealthEvent {
 		IsFatal:            e.Fatal,
 		GeneratedTimestamp: timestamppb.New(e.At),
 		ProcessingStrategy: e.Strategy,
+		Metadata:           e.Metadata,
 	}
 }
 

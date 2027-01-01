@@ -15,6 +15,7 @@
 package reconciler
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -32,22 +33,40 @@ func TestCanonicalPCIValue(t *testing.T) {
 	assert.False(t, ok)
 }
 
-func TestMetricSafeEntities(t *testing.T) {
-	got := metricSafeEntities(&protos.HealthEvent{
+func TestMetricSafeEntities_NoConfiguredTypes_KeepNothing(t *testing.T) {
+	got := metricSafeEntities(&config.TomlConfig{}, &protos.HealthEvent{
 		EntitiesImpacted: []*protos.Entity{
 			{EntityType: "PCI", EntityValue: "0000:19:00.0"},
-			{EntityType: "GPU_UUID", EntityValue: "GPU-abc"},
 			{EntityType: "GPC", EntityValue: "1"},
-			{EntityType: "SM", EntityValue: "0"},
-			{EntityType: "REG0", EntityValue: "1010"},
 		},
 	})
 
+	assert.Empty(t, got)
+}
+
+func TestMetricSafeEntities_ConfiguredTypes_KeepOnlyThoseTypes(t *testing.T) {
+	event := &protos.HealthEvent{
+		EntitiesImpacted: []*protos.Entity{
+			{EntityType: "PCI", EntityValue: "0000:19:00.0"},
+			{EntityType: "GPC", EntityValue: "1"},
+			{EntityType: "ACCEL", EntityValue: "3"},
+			{EntityType: "accel_link", EntityValue: strings.Repeat("x", maxMetricEntityValue+1)},
+			{EntityType: "ACCEL_LINK", EntityValue: strings.Repeat("y", maxMetricEntityValue)},
+			{EntityType: "Queue", EntityValue: "q7"},
+			{EntityType: "GPU_UUID", EntityValue: "GPU-abc"},
+		},
+	}
+
+	cfg := &config.TomlConfig{RuleMatchedEntityTypes: []string{"pci", "Accel", "ACCEL_LINK", "QUEUE", "GPU_UUID"}}
+
 	assert.Equal(t, []*protos.Entity{
 		{EntityType: "PCI", EntityValue: "0000:19:00"},
-		{EntityType: "GPC", EntityValue: "1"},
-		{EntityType: "SM", EntityValue: "0"},
-	}, got)
+		{EntityType: "ACCEL", EntityValue: "3"},
+		{EntityType: "ACCEL_LINK", EntityValue: strings.Repeat("y", maxMetricEntityValue)},
+		{EntityType: "Queue", EntityValue: "q7"},
+		{EntityType: "GPU_UUID", EntityValue: "GPU-abc"},
+	}, metricSafeEntities(cfg, event),
+		"listed types in any case; GPC is not listed; a value over the limit is dropped, one at the limit is kept")
 }
 
 func TestRuleSelectsOnEntity(t *testing.T) {

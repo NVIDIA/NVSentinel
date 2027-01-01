@@ -15,6 +15,8 @@
 package metrics
 
 import (
+	"strconv"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
@@ -78,6 +80,15 @@ var (
 		},
 	)
 
+	EventsRejected = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "health_events_exporter_events_rejected_total",
+			Help: "Total number of events skipped because the sink rejected them with a status " +
+				"listed in skip_status_codes.",
+		},
+		[]string{"status"},
+	)
+
 	FilterErrors = promauto.NewCounter(
 		prometheus.CounterOpts{
 			Name: "health_events_exporter_filter_errors_total",
@@ -115,3 +126,12 @@ var (
 		},
 	)
 )
+
+// PreInitialize creates EventsRejected at zero for each status that the exporter can skip. A
+// series that first appears at 1 has no earlier sample, so an alert on an increase does not see
+// that skip.
+func PreInitialize(skipStatusCodes []int) {
+	for _, code := range skipStatusCodes {
+		EventsRejected.WithLabelValues(strconv.Itoa(code)).Add(0)
+	}
+}

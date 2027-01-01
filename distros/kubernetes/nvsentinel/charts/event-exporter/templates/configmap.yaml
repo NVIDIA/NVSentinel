@@ -58,6 +58,9 @@ data:
     initial_backoff = "{{ .Values.exporter.failureHandling.initialBackoff }}"
     max_backoff = "{{ .Values.exporter.failureHandling.maxBackoff }}"
     backoff_multiplier = {{ .Values.exporter.failureHandling.backoffMultiplier }}
+    {{- with .Values.exporter.failureHandling.skipStatusCodes }}
+    skip_status_codes = {{ toJson . }}
+    {{- end }}
 
     {{- with .Values.exporter.filter }}
     {{- if .expression }}

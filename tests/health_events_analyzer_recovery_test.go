@@ -1,4 +1,4 @@
-//go:build mongodb && (amd64_group || arm64_group)
+//go:build (mongodb || postgresql) && (amd64_group || arm64_group)
 
 // Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
 //
@@ -36,14 +36,25 @@ const annotationRecoveryCheck = "AnnotationRecoveryTest"
 const annotationRecoveryKey = "test.nvsentinel.nvidia.com/recover"
 
 // Runs in the existing MongoDB E2E matrix, including the direct-publisher variants.
+// TestHealthEventsAnalyzerAnnotationRecovery runs annotation recovery with a stage rule, which only MongoDB runs.
 func TestHealthEventsAnalyzerAnnotationRecovery(t *testing.T) {
+	testAnnotationRecovery(t, "data/health-events-analyzer-annotation.yaml")
+}
+
+// TestHealthEventsAnalyzerAnnotationRecovery_PortableRule runs the same recovery with the portable form of the rule,
+// which runs on every datastore.
+func TestHealthEventsAnalyzerAnnotationRecovery_PortableRule(t *testing.T) {
+	testAnnotationRecovery(t, "data/health-events-analyzer-annotation-portable.yaml")
+}
+
+func testAnnotationRecovery(t *testing.T, rules string) {
 	feature := features.New("operator annotation recovers a derived condition").WithLabel("suite", "health-event-analyzer")
 	var testCtx *helpers.HealthEventsAnalyzerTestContext
 	var request string
 	feature.Setup(func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		ctx = helpers.ApplyQuarantineConfig(ctx, t, c, "data/health-events-analyzer-recovery-quarantine.yaml")
 		ctx, testCtx = helpers.SetupHealthEventsAnalyzerTest(ctx, t, c,
-			"data/health-events-analyzer-annotation.yaml", "health-events-analyzer-recovery", "")
+			rules, "health-events-analyzer-recovery", "")
 		return ctx
 	})
 	feature.Assess("a request without a fault does not cordon a healthy node", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {

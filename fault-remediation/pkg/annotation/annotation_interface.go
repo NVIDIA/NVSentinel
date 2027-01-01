@@ -39,7 +39,8 @@ type NodeAnnotationManagerInterface interface {
 	RecordRemediationAttempt(ctx context.Context, nodeName string, group string) (int, error)
 	ClearRemediationState(ctx context.Context, nodeName string) error
 	KeepAttemptsForValidation(ctx context.Context, nodeName string) error
-	PrepareRemediationAttempt(ctx context.Context, nodeName string) (*RemediationStateAnnotation, error)
+	PrepareRemediationAttempt(ctx context.Context, nodeName string,
+		startedAt time.Time) (*RemediationStateAnnotation, error)
 	RemoveGroupsFromState(ctx context.Context, nodeName string, groups []string) error
 }
 
@@ -168,8 +169,9 @@ func (t EscalationTier) Action() string {
 
 // EquivalenceGroupState represents the state of a single equivalence group
 type EquivalenceGroupState struct {
-	MaintenanceCR string    `json:"maintenanceCR"`
-	CreatedAt     time.Time `json:"createdAt"`
+	MaintenanceCR string `json:"maintenanceCR"`
+	// CreatedAt dates the maintenance CR, or the last attempt when no CR remains.
+	CreatedAt time.Time `json:"createdAt"`
 
 	// Action that created the CR (e.g., "RESTART_BM")
 	// Required to look up the corresponding MaintenanceResource from the TomlConfig

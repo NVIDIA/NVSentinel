@@ -198,6 +198,12 @@ func (healthEventStore) CountSoloGroups(
 	return 0, ErrNoEventHistory
 }
 
+func (healthEventStore) ScanAnalyzerHealthEvents(
+	context.Context, datastore.AnalyzerEventQuery, func(datastore.AnalyzerHealthEvent) error,
+) error {
+	return ErrNoEventHistory
+}
+
 // CheckCRD checks that the installed NodeHealth CRD has each field of the NodeHealth type under path. Each
 // element of path names an object field, such as "spec" for the platform connector, or "status" and then
 // "faultQuarantine" for fault-quarantine. helm upgrade does not update CRDs, so each component calls it at
