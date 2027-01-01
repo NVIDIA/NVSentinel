@@ -171,6 +171,10 @@ func loadNVL5DecodingRules(xl *xlsxreader.XlsxFile) (map[int][]NVL5DecodingRule,
 
 		if rule != nil {
 			nvl5DecodingMap[rule.XIDNumber] = append(nvl5DecodingMap[rule.XIDNumber], *rule)
+
+			if action2Rule, ok := nvl5Action2Rule(row, *rule); ok {
+				nvl5DecodingMap[rule.XIDNumber] = append(nvl5DecodingMap[rule.XIDNumber], action2Rule)
+			}
 		}
 
 		rowIndex++
@@ -222,6 +226,20 @@ func parseNVL5Row(row xlsxreader.Row) (*NVL5DecodingRule, error) {
 	rule.Mnemonic = strings.TrimSpace(columnValues["B"])
 
 	return rule, nil
+}
+
+// nvl5Action2Rule returns the second rule of a row, or false when the row has none. The catalog marks some errors as
+// promotable: RLW_RXPIPE (XID 145) is IGNORE, but RESET_GPU when IntrInfo matches the action 2 pattern. Only the
+// patterns and the action differ from the first rule of the row.
+func nvl5Action2Rule(row xlsxreader.Row, rule NVL5DecodingRule) (NVL5DecodingRule, bool) {
+	// Column G: '(V1(<R575)) Decode for action 2'
+	// Column H: '(V2(>=R575)) Decode for action 2'
+	// Column I: 'Action 2'
+	rule.IntrInfoBinaryV1 = cellByColumn(row, "G")
+	rule.IntrInfoBinaryV2 = cellByColumn(row, "H")
+	rule.Resolution = cellByColumn(row, "I")
+
+	return rule, rule.Resolution != ""
 }
 
 // IsDriverVersionR575OrNewer checks if the NVIDIA driver version is R575 or newer.

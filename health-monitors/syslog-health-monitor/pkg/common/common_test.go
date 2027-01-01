@@ -150,7 +150,7 @@ func TestGetNVL5DecodingRules(t *testing.T) {
 	}
 
 	// Test concrete values from xlsx for XID 145
-	assert.Len(t, rules[145], 33, "XID 145 should have 33 rules")
+	assert.Len(t, rules[145], 36, "XID 145 should have 33 rules and 3 action 2 rules")
 
 	// Verify first rule (RLW_CTRL) - concrete values from xlsx
 	rule0 := rules[145][0]
@@ -168,6 +168,17 @@ func TestGetNVL5DecodingRules(t *testing.T) {
 	assert.Equal(t, "XID_154_EVAL", rule1.Resolution)
 	assert.Equal(t, "------000000----------0010000010", rule1.IntrInfoBinaryV1) // V1
 	assert.Equal(t, "------000000-------------0000100", rule1.IntrInfoBinaryV2)  // V2
+
+	// Verify the action 2 rule of the first RLW_RXPIPE row (Columns G, H and I)
+	assert.Equal(t, NVL5DecodingRule{
+		XIDNumber:        145,
+		IntrInfoBinaryV1: "------000000---------10011000010",
+		IntrInfoBinaryV2: "------000000------------10000110",
+		ErrorStatusHex:   []string{"0x00000001"},
+		Resolution:       "RESET_GPU",
+		Severity:         "Non-fatal*",
+		Mnemonic:         "RLW_RXPIPE",
+	}, rules[145][16])
 }
 
 func TestIsDriverVersionR575OrNewer(t *testing.T) {
